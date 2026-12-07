@@ -153,7 +153,8 @@ pub struct EffectInfo {
     pub id: EffectId,
     pub def: Option<DefId>,
     pub name: String,
-    /// Row label (unique): plain name for std/entry, qualified otherwise.
+    /// Row label (unique): plain name for std/entry, qualified otherwise,
+    /// with a `#id` suffix when that would collide with another effect's.
     pub label: String,
     pub params: Vec<String>,
     pub param_kinds: Vec<Kind>,
@@ -1096,7 +1097,13 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
                     // and clock are certified thread-safe; the context-bound
                     // RNG, user effects and capability handles are not.
                     let thread_safe = is_std && matches!(e.name.as_str(), "Console" | "FS" | "Clock");
-                    let label = format!("{}{}", qual_prefix, e.name);
+                    // Row labels identify effects, so they must be unique:
+                    // an entry-module `Throw` next to std's `Throw` gets its
+                    // own label (shown as `Throw`; see `types::label_name`).
+                    let mut label = format!("{}{}", qual_prefix, e.name);
+                    if r.effects.iter().any(|x| x.label == label) {
+                        label = format!("{}#{}", label, eid.0);
+                    }
                     let mut uses = Vec::new();
                     for op in &e.ops {
                         op.params.iter().for_each(|(_, t)| type_var_uses(t, &mut uses));
@@ -1532,6 +1539,16 @@ fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>) {
                     let what = format!("`type {}`", t.name);
                     let fix = format!("Declare it as a parameter: `type {}[{}] = ...`.", t.name, t.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
                     undeclared(diags, source, &uses, &t.params, &what, &fix);
+                    kind_clashes(&uses, source, diags);
+                }
+                ItemKind::Struct(st) => {
+                    // A struct's fields, like a `type`'s constructor fields,
+                    // may only use the declared parameters.
+                    let mut uses = Vec::new();
+                    st.fields.iter().for_each(|f| type_var_uses(&f.ty, &mut uses));
+                    let what = format!("`struct {}`", st.name);
+                    let fix = format!("Declare it as a parameter: `struct {}[{}] {{ ... }}`.", st.name, st.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
+                    undeclared(diags, source, &uses, &st.params, &what, &fix);
                     kind_clashes(&uses, source, diags);
                 }
                 ItemKind::Alias(a) => {

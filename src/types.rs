@@ -102,6 +102,38 @@ pub fn label_base(label: &str) -> (&str, bool) {
     }
 }
 
+/// The display name of an effect row label: the effect's name without the
+/// instance marker (`@`) or the uniqueness suffix (`#n`) that a label gets
+/// when its name collides with another effect's (an entry-module `Throw`
+/// next to std's `Throw`).
+pub fn label_name(label: &str) -> &str {
+    let b = label_base(label).0;
+    b.split('#').next().unwrap_or(b)
+}
+
+/// A row label as written in messages and descriptions: [`label_name`]
+/// plus the instance marker, if any.
+pub fn label_shown(label: &str) -> String {
+    let (_, inst) = label_base(label);
+    if inst {
+        format!("{}@", label_name(label))
+    } else {
+        label_name(label).to_string()
+    }
+}
+
+/// The full identity of an effect label, as effect-elaboration evidence
+/// (`Mask[L]` / `Dup[L]`, PLAN_V1 §1.2): the effect itself (never its
+/// name, which another module's effect may share), its type arguments
+/// (`Throw[Int]` and `Throw[String]` are distinct labels) and, for a named
+/// handler's capability `E@s`, the scoped instance `s`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectLabel {
+    pub effect: EffectId,
+    pub args: Vec<Ty>,
+    pub instance: Option<Ty>,
+}
+
 /// A kind-general predicate (bound) on a type or row: trait constraints
 /// plus the built-in `OneShot[e]`, `ThreadSafe[e]` (effect rows) and
 /// `Send[a]`, `Data[a]` (types).
@@ -423,11 +455,45 @@ impl Subst {
             (Ty::Gen(x), Ty::Gen(y)) => x != y,
             (Ty::Con(c1, a1), Ty::Con(c2, a2)) => c1 != c2 || a1.len() != a2.len() || a1.iter().zip(a2).any(|(x, y)| self.apart(x, y)),
             (Ty::Tuple(a1), Ty::Tuple(a2)) => a1.len() != a2.len() || a1.iter().zip(a2).any(|(x, y)| self.apart(x, y)),
-            (Ty::Fn(p1, r1, _), Ty::Fn(p2, r2, _)) => p1.len() != p2.len() || p1.iter().zip(p2).any(|(x, y)| self.apart(x, y)) || self.apart(r1, r2),
-            (Ty::Record(_), Ty::Record(_)) => false,
-            (Ty::RowEmpty | Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) => false,
+            (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) => {
+                p1.len() != p2.len() || p1.iter().zip(p2).any(|(x, y)| self.apart(x, y)) || self.apart(r1, r2) || self.rows_apart(e1, e2)
+            }
+            (Ty::Record(r1), Ty::Record(r2)) => self.rows_apart(r1, r2),
+            (Ty::RowEmpty | Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) => self.rows_apart(&a, &b),
             _ => true,
         }
+    }
+
+    /// Whether two rows (effect or record) can never be equal. In a scoped
+    /// row each label's occurrences form a sequence fixed by the explicit
+    /// prefix, so the first `min` occurrences of a label must agree
+    /// pairwise whatever the tails become; a closed row cannot gain a
+    /// label the other row is known to have; and once the explicit labels
+    /// balance, distinct rigid/empty tails never meet (audit M1).
+    pub fn rows_apart(&self, a: &Ty, b: &Ty) -> bool {
+        let (la, ta) = self.zonk(a).row_parts();
+        let (lb, tb) = self.zonk(b).row_parts();
+        let names: Vec<&String> = la.iter().chain(lb.iter()).map(|(l, _)| l).collect();
+        let mut balanced = true;
+        for n in names {
+            let oa: Vec<&Vec<Ty>> = la.iter().filter(|(l, _)| l == n).map(|(_, x)| x).collect();
+            let ob: Vec<&Vec<Ty>> = lb.iter().filter(|(l, _)| l == n).map(|(_, x)| x).collect();
+            if oa.iter().zip(&ob).any(|(x, y)| x.len() != y.len() || x.iter().zip(y.iter()).any(|(p, q)| self.apart(p, q))) {
+                return true;
+            }
+            if (oa.len() < ob.len() && matches!(ta, Ty::RowEmpty | Ty::Rigid(_))) || (ob.len() < oa.len() && matches!(tb, Ty::RowEmpty | Ty::Rigid(_))) {
+                return true;
+            }
+            if oa.len() != ob.len() {
+                balanced = false;
+            }
+        }
+        balanced
+            && match (&ta, &tb) {
+                (Ty::RowEmpty, Ty::Rigid(_)) | (Ty::Rigid(_), Ty::RowEmpty) => true,
+                (Ty::Rigid(x), Ty::Rigid(y)) => x != y,
+                _ => false,
+            }
     }
 
     /// Whether the label arguments `a` and `b` are identical (equal after
@@ -1135,7 +1201,8 @@ impl<'a> TyPrinter<'a> {
         let mut parts: Vec<String> = labels
             .iter()
             .map(|(l, a)| {
-                let (base, inst) = label_base(l);
+                let (_, inst) = label_base(l);
+                let base = label_name(l);
                 let (a, instance) = if inst && !a.is_empty() { (&a[..a.len() - 1], a.last()) } else { (&a[..], None) };
                 let mut out = if a.is_empty() {
                     base.to_string()
@@ -1232,7 +1299,7 @@ impl<'a> TyPrinter<'a> {
                 d.kind = "row".into();
                 let (mut labels, tail) = t.row_parts();
                 labels.sort_by(|a, b| a.0.cmp(&b.0));
-                d.labels = labels.iter().map(|(l, _)| (l.clone(), None)).collect();
+                d.labels = labels.iter().map(|(l, _)| (label_shown(l), None)).collect();
                 d.open = !matches!(tail, Ty::RowEmpty);
             }
         }

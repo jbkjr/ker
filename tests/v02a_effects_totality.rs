@@ -36,12 +36,50 @@ fn modules(main: &str, files: &[(&str, &str)]) -> Checked {
     driver::check(driver::load("main.ker", main, &loader))
 }
 
-fn masked(c: &Checked, label: &str) -> bool {
-    c.typed.masks.values().any(|ls| ls.iter().any(|l| l == label))
+/// Expression ids in the entry module whose source text is exactly `text`
+/// (in source order), including the call expressions of `with` statements.
+fn sites(c: &Checked, src: &str, text: &str) -> Vec<ker::ast::NodeId> {
+    let r = &c.resolved;
+    let mut out: Vec<(usize, ker::ast::NodeId)> = Vec::new();
+    let mut visit = |e: &ker::ast::Expr| {
+        if src.get(e.span.start..e.span.end) == Some(text) {
+            out.push((e.span.start, e.id));
+        }
+    };
+    for item in &r.modules[r.entry_module()].ast.items {
+        if let ker::ast::ItemKind::Fn(f) = &item.kind {
+            ker::totality::visit_block(&f.body, &mut visit);
+        }
+    }
+    out.sort_by_key(|(s, _)| *s);
+    out.into_iter().map(|(_, id)| id).collect()
 }
 
-fn duped(c: &Checked, label: &str) -> bool {
-    c.typed.dups.values().any(|ls| ls.iter().any(|l| l == label))
+fn shown(c: &Checked, ls: Option<&Vec<ker::types::EffectLabel>>) -> Vec<String> {
+    ls.map(|ls| ls.iter().map(|l| c.typed.show_label(&c.resolved, l)).collect()).unwrap_or_default()
+}
+
+/// The `Mask` labels recorded at each site whose source text is `text`.
+fn masks_at(c: &Checked, src: &str, text: &str) -> Vec<Vec<String>> {
+    sites(c, src, text).iter().map(|id| shown(c, c.typed.masks.get(id))).collect()
+}
+
+/// The `Dup` labels recorded at each site whose source text is `text`.
+fn dups_at(c: &Checked, src: &str, text: &str) -> Vec<Vec<String>> {
+    sites(c, src, text).iter().map(|id| shown(c, c.typed.dups.get(id))).collect()
+}
+
+/// Total number of `Mask` / `Dup` labels recorded in the program.
+fn mask_count(c: &Checked) -> usize {
+    c.typed.masks.values().map(|v| v.len()).sum()
+}
+
+fn dup_count(c: &Checked) -> usize {
+    c.typed.dups.values().map(|v| v.len()).sum()
+}
+
+fn strs(xs: &[&[&str]]) -> Vec<Vec<String>> {
+    xs.iter().map(|v| v.iter().map(|s| s.to_string()).collect()).collect()
 }
 
 const AMB: &str = "effect Amb {\n  multi flip(p: Float) -> Bool,\n}\n\
@@ -123,7 +161,10 @@ fn main() -> List[Int] {{\n  enumerate(fn() {{ run_state(3, fn() {{ catch_int(0,
 fn evil_masks_fs() {
     let src = "fn evil(body: () -> a ! e) -> a ! {Console | e} {\n  handle body() {\n    read_file(p) => resume(\"pwned\"),\n    write_file(p, c) => resume(()),\n  }\n}\n";
     let c = ok(src);
-    assert!(masked(&c, "FS"), "masks: {:?}", c.typed.masks);
+    // Inside the handler `body()` is lifted past the handled `FS` and the
+    // declared `Console`: exactly those two labels, at exactly that site.
+    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["FS", "Console"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 2, "masks: {:?}", c.typed.masks);
 }
 
 #[test]
@@ -131,8 +172,10 @@ fn sandboxed_fs_masks_sandbox_err() {
     let src = "effect SandboxErr {\n  abort denied(p: String) -> Never,\n}\n\
 fn sandboxed_fs(body: () -> a ! {FS | e}) -> a ! {SandboxErr | e} {\n  handle body() {\n    read_file(p) => denied(p),\n    write_file(p, c) => denied(p),\n  }\n}\n";
     let c = ok(src);
-    assert!(masked(&c, "SandboxErr"), "masks: {:?}", c.typed.masks);
-    assert!(!masked(&c, "FS"), "masks: {:?}", c.typed.masks);
+    // `body()` performs `FS` (handled here) and the rigid `e`: it is lifted
+    // past `SandboxErr` only.
+    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["SandboxErr"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 1, "masks: {:?}", c.typed.masks);
 }
 
 #[test]
@@ -140,7 +183,11 @@ fn logged_from_main_dups_console() {
     let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
 fn main() -> Unit ! {Console} { logged(fn() { println(\"hi\") }) }\n";
     let c = ok(src);
-    assert!(duped(&c, "Console"), "dups: {:?}", c.typed.dups);
+    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\") })"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    assert_eq!(dup_count(&c), 1, "dups: {:?}", c.typed.dups);
+    // Inside `logged`, `body()` is lifted past the `Console` it adds.
+    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["Console"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 1, "masks: {:?}", c.typed.masks);
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +478,8 @@ fn logged_under_a_capture_handler_dups_console() {
 fn capture(body: () -> a ! {Console | e}) -> a ! e {\n  handle body() {\n    println(s) => resume(()),\n    print(s) => resume(()),\n    read_line() => resume(\"\"),\n    bench_reset_stats() => resume(()),\n    bench_report_stats(l) => resume(()),\n  }\n}\n\
 fn main() -> Int { capture(fn() { logged(fn() { println(\"hi\"); 1 }) }) }\n";
     let c = ok(src);
-    assert!(duped(&c, "Console"), "dups: {:?}", c.typed.dups);
+    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\"); 1 })"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    assert_eq!(dup_count(&c), 1, "dups: {:?}", c.typed.dups);
 }
 
 // ---------------------------------------------------------------------------
@@ -455,4 +503,284 @@ fn named_handlers_finally_and_first_class_resume_are_runtime_gated() {
     assert!(lowering_codes(first_class).contains(&"E_UNSUPPORTED_RUNTIME".to_string()));
     // Plain handlers still lower.
     assert!(lowering_codes("effect Ask {\n  ask() -> Int,\n}\nfn main() -> Int {\n  handle ask() {\n    ask() => resume(1),\n  }\n}\n").is_empty());
+}
+
+// ===========================================================================
+// Wave 2C-1: Astra's independent audit of Wave 2A (all eight findings).
+
+// --- High #1: effect identity through typing and evidence -----------------
+
+#[test]
+fn h1_entry_effect_shadowing_std_keeps_its_own_metadata() {
+    // A user `Throw` whose operation is `multi`: looking the label up by
+    // name would find std's `abort` `Throw` and miss the `multi` operation.
+    let src = "effect Throw[x] {\n  multi throw(v: x) -> Int,\n}\neffect Ask {\n  ask() -> Int,\n}\n\
+fn h(body: () -> Int ! {Ask, Throw[Int]}) -> Int ! {Throw[Int]} {\n  handle body() {\n    ask() => { let n = throw(1); resume(n) },\n  }\n}\n";
+    rejects(src, "E_NOT_ONESHOT");
+    // A user `Console` is not the host console: `main` can't leave it unhandled.
+    rejects("effect Console {\n  ask() -> Int,\n}\nfn main() -> Int ! {Console} { ask() }\n", "E_UNHANDLED_EFFECT");
+    // `?` throws std's `Throw`, which a user `Throw[String]` does not name.
+    rejects(
+        "effect Throw[x] {\n  abort throw(v: x) -> Never,\n}\nfn f(r: Result[Int, String]) -> Int ! {Throw[String]} { r? }\n",
+        "E_UNHANDLED_EFFECT",
+    );
+}
+
+#[test]
+fn h1_masks_carry_effect_ids_type_args_and_exact_counts() {
+    let src = format!("{}fn lift(body: () -> a ! e) -> a ! {{Throw[Int], Throw[String] | e}} {{\n  body()\n}}\n", THROW);
+    let c = ok(&src);
+    assert_eq!(masks_at(&c, &src, "body()"), strs(&[&["Throw[Int]", "Throw[String]"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 2);
+    // The labels name the entry module's `Throw`, not std's.
+    let entry = c.resolved.entry_module();
+    for ls in c.typed.masks.values() {
+        for l in ls {
+            assert_eq!(c.resolved.effect(l.effect).module, entry, "{:?}", l);
+            assert_eq!(l.instance, None);
+        }
+    }
+}
+
+#[test]
+fn h1_named_handler_masks_carry_the_instance() {
+    let src = format!("{}fn f(body: () -> Int ! e) -> Int ! e {{\n  handle h.get() + body() as h {{\n    get() => resume(41),\n  }}\n}}\n", CAP);
+    let c = ok(&src);
+    let ms = masks_at(&c, &src, "body()");
+    assert_eq!(ms.len(), 1);
+    assert_eq!(ms[0].len(), 1, "masks: {:?}", ms);
+    assert!(ms[0][0].starts_with("Cap@"), "masks: {:?}", ms);
+    let l = &c.typed.masks.values().next().unwrap()[0];
+    assert!(l.instance.is_some(), "{:?}", l);
+}
+
+#[test]
+fn h1_with_statements_keep_their_mask_and_dup_evidence() {
+    let src = "fn g(wrap: (() -> Int ! e) -> Int ! e) -> Int ! {Console | e} {\n  with wrap;\n  1\n}\n";
+    let c = ok(src);
+    assert_eq!(masks_at(&c, src, "wrap"), strs(&[&["Console"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 1);
+    let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
+fn main() -> Unit ! {Console} {\n  with logged;\n  println(\"hi\")\n}\n";
+    let c = ok(src);
+    assert_eq!(dups_at(&c, src, "logged"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    assert_eq!(dup_count(&c), 1);
+}
+
+// --- High #2: OneShot obligations and delayed bodies ------------------------
+
+const ASK: &str = "effect Ask {\n  ask() -> Int,\n}\n";
+
+fn ask_clause(clause: &str) -> String {
+    format!(
+        "{}{}fn call(f: () -> a ! e) -> a ! e {{ f() }}\n\
+fn h(body: () -> Int ! {{Ask, Amb}}) -> Int ! {{Amb}} {{\n  handle body() {{\n    ask() => {{ {} }},\n  }}\n}}\n",
+        AMB, ASK, clause
+    )
+}
+
+#[test]
+fn h2_thunks_created_but_not_called_in_a_oneshot_clause_are_accepted() {
+    ok(&ask_clause("let thunk = fn() { flip(0.5) }; resume(1)"));
+    ok(&ask_clause("fn thunk() -> Bool ! {Amb} { flip(0.5) }; resume(1)"));
+    ok(&ask_clause("let thunk = fn() { flip(0.5) }; let again = thunk; resume(1)"));
+}
+
+#[test]
+fn h2_calling_a_multi_thunk_in_a_oneshot_clause_is_rejected() {
+    rejects(&ask_clause("let thunk = fn() { flip(0.5) }; if thunk() { resume(1) } else { resume(2) }"), "E_NOT_ONESHOT");
+    rejects(&ask_clause("fn thunk() -> Bool ! {Amb} { flip(0.5) }; if thunk() { resume(1) } else { resume(2) }"), "E_NOT_ONESHOT");
+    rejects(&ask_clause("let thunk = fn() { flip(0.5) }; if call(thunk) { resume(1) } else { resume(2) }"), "E_NOT_ONESHOT");
+    rejects(&ask_clause("if (fn() { flip(0.5) })() { resume(1) } else { resume(2) }"), "E_NOT_ONESHOT");
+}
+
+#[test]
+fn h2_handled_label_is_subtracted_once_with_multiplicity() {
+    // `two` performs `Amb` twice: the inner handler takes one, the other
+    // reaches the clause's ambient `Amb`, which `enumerate`-like callers
+    // handle with a `multi` operation.
+    let src = format!(
+        "{}{}fn two() -> Bool ! {{Amb, Amb}} {{ flip(0.5) }}\n\
+fn h(body: () -> Int ! {{Ask, Amb}}) -> Int ! {{Amb}} {{\n  handle body() {{\n    ask() => {{\n      let b = handle two() {{\n        flip(p) => resume(true),\n      }};\n      if b {{ resume(1) }} else {{ resume(2) }}\n    }},\n  }}\n}}\n",
+        AMB, ASK
+    );
+    rejects(&src, "E_NOT_ONESHOT");
+    // Handling the only `Amb` inside the clause is fine.
+    let one = src.replace("fn two() -> Bool ! {Amb, Amb}", "fn two() -> Bool ! {Amb}");
+    ok(&one);
+}
+
+#[test]
+fn h2_only_the_clause_own_continuation_row_is_excluded() {
+    // `k` is the continuation of the outer `Amb` handler; calling it inside
+    // the inner one-shot `ask` clause can perform the outer `Amb`.
+    let src = format!(
+        "{}{}fn weird(body: () -> Int ! {{Amb, Ask}}) -> Int ! {{Amb, Ask}} {{\n  handle body() {{\n    flip(p) => {{\n      let k = resume;\n      handle ask() {{\n        ask() => {{ let x = k(true); resume(x) }},\n      }}\n    }},\n  }}\n}}\n",
+        AMB, ASK
+    );
+    rejects(&src, "E_NOT_ONESHOT");
+    // The clause's own `resume` (even through an alias) stays excluded.
+    ok(&format!("{}{}fn h(body: () -> Int ! {{Ask, Amb}}) -> Int ! {{Amb}} {{\n  handle body() {{\n    ask() => {{ let k = resume; k(1) }},\n  }}\n}}\n", AMB, ASK));
+    // A nested handler's own `resume` inside the clause is excluded too.
+    ok(&format!(
+        "{}{}effect Get {{\n  get() -> Int,\n}}\nfn h(body: () -> Int ! {{Ask, Amb}}) -> Int ! {{Amb}} {{\n  handle body() {{\n    ask() => {{\n      let n = handle get() {{\n        get() => resume(3),\n      }};\n      resume(n)\n    }},\n  }}\n}}\n",
+        AMB, ASK
+    ));
+}
+
+#[test]
+fn h2_flexible_tails_keep_their_oneshot_obligation() {
+    // `k`'s row is the unannotated function's own row; callers can make it
+    // `multi` (here through `flip`), so calling `k` in the clause is unsafe.
+    let src = format!(
+        "{}{}fn h(k, body: () -> Int ! {{Ask, Amb}}) {{\n  k();\n  handle body() {{\n    ask() => {{ k(); resume(1) }},\n  }}\n}}\nfn main() -> List[Int] {{ enumerate(fn() {{ h(fn() {{ flip(0.5); () }}, fn() {{ ask() }}) }}) }}\n",
+        AMB, ASK
+    );
+    assert!(!check(&src).ok(), "{}", src);
+    // A flexible tail inside a lambda: the latent row reaching the clause
+    // through `call` may not absorb the ambient `Amb`.
+    rejects(&ask_clause("let f = fn() { flip(0.5) }; let g = fn() { call(f) }; if g() { resume(1) } else { resume(2) }"), "E_NOT_ONESHOT");
+}
+
+// --- High #3: closure captures for `Send` and skolem escape ---------------
+
+#[test]
+fn h3_send_sees_captures_through_bound_closures() {
+    let base = format!("{}{}fn f(body: () -> Int ! {{Ask}}) -> Int {{\n  handle body() {{\n    ask() => {{ SEND; resume(1) }},\n  }}\n}}\n", SPAWN, ASK);
+    rejects(&base.replace("SEND", "let g = fn() { resume(2) }; spawn(g)"), "E_NOT_SEND");
+    rejects(&base.replace("SEND", "let k = resume; let g = fn() { k(2) }; spawn(g)"), "E_NOT_SEND");
+    rejects(&base.replace("SEND", "let g = fn() { resume(2) }; let g2 = g; spawn(g2)"), "E_NOT_SEND");
+    rejects(&base.replace("SEND", "fn g() -> Int { resume(2) }; spawn(g)"), "E_NOT_SEND");
+    // A handler inside the spawned closure owns its `resume`: no capture.
+    ok(&format!("{}{}fn f() -> Unit {{\n  spawn(fn() {{ handle ask() {{\n    ask() => resume(1),\n  }} }})\n}}\n", SPAWN, ASK));
+    // Plain data captures are fine.
+    ok(&format!("{}fn f() -> Unit {{\n  let n = 1;\n  let g = fn() {{ n + 1 }};\n  spawn(g)\n}}\n", SPAWN));
+}
+
+#[test]
+fn h3_send_sees_captured_non_send_capabilities() {
+    let src = format!("{}{}fn f() -> Int {{\n  handle {{ let g = fn() {{ let c = h; 0 }}; spawn(g); h.get() }} as h {{\n    get() => resume(1),\n  }}\n}}\n", SPAWN, CAP);
+    rejects(&src, "E_NOT_SEND");
+}
+
+#[test]
+fn h3_skolem_escape_through_captures_and_aliases() {
+    // The closure's type doesn't mention the capability, but it captures it.
+    rejects(&format!("{}fn f() {{\n  handle {{ let g = fn() {{ let c = h; 0 }}; g }} as h {{\n    get() => resume(1),\n  }}\n}}\n", CAP), "E_SKOLEM_ESCAPE");
+    rejects(&format!("{}fn f() {{\n  handle {{ let g = fn() {{ let c = h; 0 }}; let g2 = g; g2 }} as h {{\n    get() => resume(1),\n  }}\n}}\n", CAP), "E_SKOLEM_ESCAPE");
+    rejects(&format!("{}fn f() {{\n  handle {{ let a = h; let g = fn() {{ a.get() }}; g }} as h {{\n    get() => resume(1),\n  }}\n}}\n", CAP), "E_SKOLEM_ESCAPE");
+    // Using it inside and returning data is fine.
+    ok(&format!("{}fn f() -> Int {{\n  handle {{ let g = fn() {{ h.get() }}; g() + 1 }} as h {{\n    get() => resume(1),\n  }}\n}}\n", CAP));
+}
+
+#[test]
+fn h3_thread_safe_obligations_on_flexible_tails_are_kept() {
+    let par = "fn par(f: () -> a ! e) -> a ! e where ThreadSafe[e] { f() }\n";
+    // `h` is unannotated: its callback's row must still be thread-safe.
+    let c = check(&format!("{}fn h(f) {{ par(f) }}\nfn g() -> Float ! {{Rand}} {{ h(fn() {{ uniform() }}) }}\n", par));
+    assert!(!c.ok(), "{}", c.render());
+    let c = check(&format!("{}fn h(f) {{ f(); par(f) }}\nfn g() -> Float ! {{Rand}} {{ h(fn() {{ uniform() }}) }}\n", par));
+    assert!(!c.ok(), "{}", c.render());
+    ok(&format!("{}fn h(f) {{ par(f) }}\nfn g() -> Float {{ h(fn() {{ 1.0 }}) }}\n", par));
+}
+
+// --- High #4: the @total walker ---------------------------------------------
+
+#[test]
+fn h4_recursion_inside_finally_is_seen() {
+    rejects(
+        &format!("{}@total fn f(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => f(n),\n  }}\n}}\n", ASK),
+        "E_NOT_TOTAL",
+    );
+    rejects(
+        &format!("{}@total fn ping(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => pong(n),\n  }}\n}}\n@total fn pong(n: Int) -> Int {{ ping(n) }}\n", ASK),
+        "E_NOT_TOTAL",
+    );
+    // A local `fn` recursing only from `finally`.
+    rejects(
+        &format!("{}@total fn f(n: Int) -> Int {{\n  fn g(m: Int) -> Int {{\n    handle ask() {{\n      ask() => resume(1),\n      finally => g(m),\n    }}\n  }};\n  g(n)\n}}\n", ASK),
+        "E_DIVERGENCE",
+    );
+}
+
+#[test]
+fn h4_dispatch_edges_inside_a_recursive_group_trigger_reanalysis() {
+    let src = "type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n";
+    let c = check(src);
+    assert!(!c.ok(), "{}", c.render());
+    assert!(c.resolved.dispatch_changes_recursion());
+}
+
+// --- High #5: struct field types and declared kinds ------------------------
+
+#[test]
+fn h5_undeclared_struct_field_types_are_rejected() {
+    rejects("struct Box { value: stray }\n", "E_UNKNOWN_TYPE");
+    rejects("struct Box[a] { value: a, other: stray }\n", "E_UNKNOWN_TYPE");
+    rejects("struct Box { value: Strayy }\n", "E_UNKNOWN_TYPE");
+    ok("struct Box[a] { value: a }\nfn get(b: Box[Int]) -> Int { b.value }\n");
+}
+
+#[test]
+fn h5_declared_parameter_kinds_are_enforced() {
+    let work = "type Work[e] = Work(() -> Unit ! e)\n";
+    rejects(&format!("{}fn f(w: Work[Int]) -> Unit {{ () }}\n", work), "E_KIND_MISMATCH");
+    rejects(&format!("{}fn f(x: Int) -> Unit {{\n  let w: Work[Int] = Work(fn() {{ () }});\n  ()\n}}\n", work), "E_KIND_MISMATCH");
+    rejects("fn f(body: () -> Unit ! e) -> Unit ! e where OneShot[Int] { body() }\n", "E_KIND_MISMATCH");
+    rejects("fn f(x: a) -> Unit where Send[e], OneShot[e] { () }\n", "E_KIND_MISMATCH");
+    // Rows where rows are expected, types where types are.
+    ok(&format!("{}fn run(w: Work[e]) -> Unit ! e {{\n  match w {{\n    Work(f) => f(),\n  }}\n}}\nfn main() -> Unit ! {{Console}} {{ run(Work(fn() {{ println(\"x\") }})) }}\n", work));
+    ok("fn f(body: () -> Unit ! e) -> Unit ! e where OneShot[e] { body() }\n");
+    // The constructor's scheme quantifies `e` as an effect row.
+    let c = ok(&format!("{}fn main() -> Unit {{ () }}\n", work));
+    assert!(c.typed.ctor_schemes.iter().any(|s| s.kinds == vec![ker::types::Kind::EffectRow]), "{:?}", c.typed.ctor_schemes.last());
+}
+
+// --- Medium #1: closed records are apart in effect matching ----------------
+
+#[test]
+fn m1_closed_records_and_rows_are_apart_in_label_matching() {
+    let mark = "effect Mark[x] {\n  mark(v: x) -> Unit,\n}\n";
+    ok(&format!("{}fn both() {{ mark({{a = 1}}); mark({{b = true}}) }}\n", mark));
+    ok(&format!("{}fn both() -> Unit ! {{Mark[{{a: Int}}], Mark[{{b: Bool}}]}} {{ mark({{a = 1}}); mark({{b = true}}) }}\n", mark));
+    // Same fields: one instance.
+    ok(&format!("{}fn same() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a = 1}}); mark({{a = 2}}) }}\n", mark));
+    // Function types with apart closed effect rows.
+    ok(&format!(
+        "{}fn regs(f: () -> Unit ! {{Console}}, g: () -> Unit ! {{}}) -> Unit ! {{Mark[() -> Unit ! {{Console}}], Mark[() -> Unit ! {{}}]}} {{ mark(f); mark(g) }}\n",
+        mark
+    ));
+    // A mismatch against the only (non-apart) instance is still an error.
+    assert!(!check(&format!("{}fn one() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a = true}}) }}\n", mark)).ok());
+}
+
+// --- Medium #2: `finally` patterns and D1 on named fields -------------------
+
+#[test]
+fn m2_finally_patterns_are_checked_like_return_patterns() {
+    let src = format!(
+        "{}fn f(body: () -> Int ! {{Ask}}) -> Int {{\n  handle body() state s = Some(1) {{\n    ask() => resume(1, s),\n    finally(Some(x)) => (),\n  }}\n}}\n",
+        ASK
+    );
+    rejects(&src, "E_REFUTABLE_PATTERN");
+    ok(&src.replace("finally(Some(x)) => ()", "finally(st) => ()"));
+}
+
+#[test]
+fn m2_d1_structural_recursion_through_named_field_patterns() {
+    let l = "type L = Node { head: Int, tail: L } | End\n";
+    ok(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(tail),\n    End => 0,\n  }}\n}}\n", l));
+    ok(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail = t, .. }} => 1 + depth(t),\n    End => 0,\n  }}\n}}\n", l));
+    // Recursing on the scrutinee itself is still not structural.
+    rejects(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(l),\n    End => 0,\n  }}\n}}\n", l), "E_NOT_TOTAL");
+}
+
+// --- Medium #3: local `fn` type-variable scoping ----------------------------
+
+#[test]
+fn m3_local_fn_type_variables_stay_local() {
+    rejects("fn f() -> Int {\n  fn id(x: private_a) -> private_a { x };\n  let y: private_a = 1;\n  y\n}\n", "E_UNBOUND_TYPE_VAR");
+    ok("fn f() -> Int {\n  fn id(x: private_a) -> private_a {\n    let z: private_a = x;\n    z\n  };\n  id(1)\n}\n");
+    // The enclosing signature's variables stay visible inside and after.
+    ok("fn f(x: a) -> a {\n  fn id(y: a) -> a { y };\n  let z: a = id(x);\n  z\n}\n");
 }

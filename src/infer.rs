@@ -94,12 +94,16 @@ pub struct Typed {
     /// Use of a generalized local `fn` (expression id) → the types its
     /// quantified variables take there (in `local_schemes` order).
     pub local_insts: HashMap<NodeId, Vec<Ty>>,
-    /// Effect elaboration (PLAN_V1 §1.2, skip-depth 1): call expression →
-    /// labels its callee's row is lifted past over a rigid tail (`Mask[L]`).
-    pub masks: HashMap<NodeId, Vec<String>>,
-    /// Call expression → labels contracted at the call site (`Dup[L]`:
-    /// the instantiated row repeats a label the ambient row has once).
-    pub dups: HashMap<NodeId, Vec<String>>,
+    /// Effect elaboration (PLAN_V1 §1.2, skip-depth 1): call expression
+    /// (for `with f(args); rest`, the `with` call expression) → the labels
+    /// its callee's row is lifted past over a rigid tail (`Mask[L]`), each
+    /// with its full identity `(EffectId, type args, instance)`, in ambient
+    /// row order (one entry per label occurrence).
+    pub masks: HashMap<NodeId, Vec<EffectLabel>>,
+    /// Call (or `with`) expression → labels contracted at the call site
+    /// (`Dup[L]`: the instantiated row repeats a label the ambient row has
+    /// once), one entry per contracted occurrence.
+    pub dups: HashMap<NodeId, Vec<EffectLabel>>,
     /// `{ x = e }` expressions that assign the in-scope `var` `x`.
     pub brace_eq_assigns: HashSet<NodeId>,
     /// Fable Twist B: what crosses each `with` continuation (keyed by the
@@ -203,6 +207,20 @@ pub fn match_gen(pat: &Ty, ty: &Ty, out: &mut Vec<Option<Ty>>) -> bool {
 }
 
 impl Typed {
+    /// `Throw[Int]`, `Cap@s`: an elaboration label as written in messages.
+    pub fn show_label(&self, r: &Resolved, l: &EffectLabel) -> String {
+        let mut p = TyPrinter::new(r, &self.subst);
+        let mut out = r.effect(l.effect).name.clone();
+        if !l.args.is_empty() {
+            let a: Vec<String> = l.args.iter().map(|t| p.ty(t)).collect();
+            out = format!("{}[{}]", out, a.join(", "));
+        }
+        if let Some(i) = &l.instance {
+            out = format!("{}@{}", out, p.ty(i));
+        }
+        out
+    }
+
     /// Find the instance of `tr` for a concrete (variable-free) type.
     pub fn instance_for(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         let trait_info = r.trait_(tr);
@@ -416,8 +434,9 @@ struct SigInfo {
 struct TailGoal {
     amb_var: u32,
     tail: Ty,
-    /// Unconsumed ambient labels in front of `amb_var` at the call.
-    front: Vec<String>,
+    /// Unconsumed ambient labels (with their arguments) in front of
+    /// `amb_var` at the call.
+    front: Vec<(String, Vec<Ty>)>,
     call: Option<NodeId>,
     span: Span,
     source: SourceId,
@@ -436,9 +455,14 @@ struct OpenHandler {
 /// clause of a non-`multi` operation, or the body, `return` and `finally`
 /// of a handler with `finally`), as written at each call: labels and any
 /// rigid tail. `depth` is the number of enclosing handlers when the region
-/// began; effects handled by inner handlers are not collected.
+/// began; effects handled by inner handlers are not collected (each inner
+/// handler subtracts one matching label occurrence). `nest` is the handler
+/// nesting position the region belongs to: a continuation captured at
+/// position `p` is excluded only from regions with `nest <= p` (its own
+/// clause and the clauses nested in it never see a handler deeper than it).
 struct Collector {
     depth: usize,
+    nest: usize,
     labels: Vec<(String, Span)>,
     tails: Vec<(Ty, Span)>,
 }
@@ -473,12 +497,29 @@ pub struct Infer<'r> {
     tail_goals: Vec<TailGoal>,
     open_handlers: Vec<OpenHandler>,
     collectors: Vec<Collector>,
-    /// Labels of the handlers enclosing the current expression.
-    handled: Vec<String>,
+    /// Labels (with arguments) of the handlers enclosing the current
+    /// expression.
+    handled: Vec<(String, Vec<Ty>)>,
+    /// Handler nesting position of the innermost `handle` being checked.
+    nest: usize,
+    /// The nesting position of each clause's continuation (its `resume`
+    /// binder), and of `let k = resume` aliases of it.
+    cont_pos: HashMap<NodeId, usize>,
+    /// The value of each `let x = v` binder and the body of each local
+    /// `fn`, for closure capture analysis (audit H3).
+    let_values: HashMap<NodeId, &'r Expr>,
+    local_fn_bodies: HashMap<NodeId, &'r Block>,
+    /// The `resume` binders of the clauses enclosing the current expression.
+    active_conts: Vec<NodeId>,
+    /// `ThreadSafe`/`OneShot` obligations on the definition's own flexible
+    /// row: checked (and the row closed) when the definition is done.
+    deferred_rows: Vec<(Pred, Span, SourceId)>,
     /// Built-in predicates waiting to be checked, with their use site.
     pending_preds: Vec<(Pred, Span, SourceId)>,
     /// Built-in predicates the current definition may assume.
     pred_givens: Vec<Pred>,
+    /// Set while deferred row obligations are being closed.
+    closing_rows: bool,
     /// The current definition may infer `Diverge` into its row.
     div_infer: bool,
     /// The current definition is `@total`.
@@ -539,7 +580,14 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         open_handlers: Vec::new(),
         collectors: Vec::new(),
         handled: Vec::new(),
+        nest: 0,
+        cont_pos: HashMap::new(),
+        let_values: HashMap::new(),
+        local_fn_bodies: HashMap::new(),
+        active_conts: Vec::new(),
+        deferred_rows: Vec::new(),
         pending_preds: Vec::new(),
+        closing_rows: false,
         pred_givens: Vec::new(),
         div_infer: false,
         total: false,
@@ -638,7 +686,9 @@ impl<'r> Infer<'r> {
             let fields: Vec<Ty> = c.fields.iter().map(|f| self.texpr_in(f, m, &mut scope, Mode::Fixed)).collect();
             let result = Ty::Con(TyCon::Adt(c.type_id), gens);
             let ty = if fields.is_empty() { result } else { Ty::Fn(fields, Box::new(result), Box::new(Ty::RowEmpty)) };
-            self.out.ctor_schemes.push(Scheme { kinds: vec![Kind::Type; ti.params.len()], names: ti.params.clone(), bounds: vec![], preds: vec![], ty });
+            // Declared parameter kinds: `type Work[e] = Work(() -> Unit ! e)`
+            // quantifies `e` as an effect row.
+            self.out.ctor_schemes.push(Scheme { kinds: ti.param_kinds.clone(), names: ti.params.clone(), bounds: vec![], preds: vec![], ty });
         }
         // Operations.
         for o in &r.ops {
@@ -691,7 +741,8 @@ impl<'r> Infer<'r> {
                 .iter()
                 .filter_map(|(tr, v)| Some((r.trait_named(tr)?, scope.get(*v)?.clone())))
                 .collect();
-            self.out.builtin_schemes.push(Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty });
+            let kinds = self.var_kinds_of(&te, r.std_module, &names);
+            self.out.builtin_schemes.push(Scheme { kinds, names, bounds, preds: vec![], ty });
         }
         // Associated types: the trait's own, then its supertraits'.
         for t in &r.traits {
@@ -775,7 +826,8 @@ impl<'r> Infer<'r> {
                     let t = self.texpr_in(te, imp.module, &mut scope, Mode::Fixed);
                     self.impl_assoc.insert((imp.id, n.clone()), t);
                 }
-                self.out.impl_heads.insert(imp.id, Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty: head });
+                let kinds = self.var_kinds_of(&decl.ty, imp.module, &names);
+                self.out.impl_heads.insert(imp.id, Scheme { kinds, names, bounds, preds: vec![], ty: head });
             }
         }
         // D2: negatively recursive types; D3: self-referential effects. Both
@@ -1178,6 +1230,83 @@ impl<'r> Infer<'r> {
     // -----------------------------------------------------------------------
     // Type expressions
 
+    /// The kind of each of `names` as `te` uses it: row positions (`! e`,
+    /// `{.. | r}`) and the row parameters of type constructors and aliases
+    /// (`Work[e]`) give rows; everything else is a type.
+    fn var_kinds_of(&self, te: &TypeExpr, m: usize, names: &[String]) -> Vec<Kind> {
+        fn go(r: &Resolved, te: &TypeExpr, m: usize, out: &mut Vec<(String, Kind)>) {
+            match te {
+                TypeExpr::Var(v, _) => out.push((v.clone(), Kind::Type)),
+                TypeExpr::Named { path, args, .. } => {
+                    let kinds = r.type_param_kinds(m, path);
+                    for (i, a) in args.iter().enumerate() {
+                        match (kinds.get(i).copied().filter(|k| k.is_row()), a) {
+                            (Some(k), TypeExpr::Var(v, _)) => out.push((v.clone(), k)),
+                            _ => go(r, a, m, out),
+                        }
+                    }
+                }
+                TypeExpr::Tuple(items, _) => items.iter().for_each(|a| go(r, a, m, out)),
+                TypeExpr::Fn { params, ret, row, .. } => {
+                    params.iter().for_each(|a| go(r, a, m, out));
+                    go(r, ret, m, out);
+                    if let Some(rw) = row {
+                        for l in &rw.labels {
+                            l.args.iter().for_each(|a| go(r, a, m, out));
+                            if let Some(i) = &l.instance {
+                                go(r, i, m, out);
+                            }
+                        }
+                        if let Some(v) = &rw.rest {
+                            out.push((v.clone(), Kind::EffectRow));
+                        }
+                    }
+                }
+                TypeExpr::Record { fields, rest, .. } => {
+                    fields.iter().for_each(|(_, a)| go(r, a, m, out));
+                    if let Some(v) = rest {
+                        out.push((v.clone(), Kind::RecordRow));
+                    }
+                }
+                TypeExpr::Infer(_) => {}
+            }
+        }
+        let mut uses = Vec::new();
+        go(self.r, te, m, &mut uses);
+        names.iter().map(|n| uses.iter().find(|(x, _)| x == n).map(|(_, k)| *k).unwrap_or(Kind::Type)).collect()
+    }
+
+    /// The subject of a bound `Tr[T]` in a signature, checked against the
+    /// trait's declared parameter kind (`OneShot[e]` takes an effect row,
+    /// `Send[a]` a type): `OneShot[Int]` or a row variable given to a
+    /// type-kinded trait is `E_KIND_MISMATCH`.
+    fn bound_subject(&mut self, tr: TraitId, te: &TypeExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> Ty {
+        let ti = self.r.trait_(tr);
+        let want = ti.param_kinds.first().copied().unwrap_or(Kind::Type);
+        let tname = ti.name.clone();
+        match te {
+            TypeExpr::Var(v, span) => {
+                let have = match scope.get(v) {
+                    Some(Ty::Var(x)) => Some(self.s.var_kind(*x)),
+                    Some(Ty::Rigid(x)) => Some(self.s.rigid_kind(*x)),
+                    _ => None,
+                };
+                if let Some(k) = have.filter(|k| *k != want) {
+                    let msg = format!("`{}` takes {}, but `{}` is {} in this signature.", tname, want.describe(), v, k.describe());
+                    self.error_in(m, "E_KIND_MISMATCH", *span, msg).hint = Some(format!("Constrain a variable of the right kind with `{}`.", tname));
+                    return Ty::Error;
+                }
+                self.tyvar(v, scope, mode, want, *span)
+            }
+            other if want.is_row() => {
+                let msg = format!("`{}` takes {}, but `{}` is a type.", tname, want.describe(), crate::fmt::type_to_string(other));
+                self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some(format!("Write `{}[e]` for a row variable `e` of the signature.", tname));
+                Ty::Error
+            }
+            other => self.texpr_in(other, m, scope, mode),
+        }
+    }
+
     fn texpr(&mut self, te: &TypeExpr) -> Ty {
         let mut scope = std::mem::take(&mut self.tvs);
         let t = self.texpr_in(te, self.module, &mut scope, Mode::Flex);
@@ -1277,25 +1406,33 @@ impl<'r> Infer<'r> {
                 Ty::Record(Box::new(Ty::row(labels, tail)))
             }
             TypeExpr::Named { path, args: arg_exprs, span } => {
-                // Review S11: an alias parameter used as an effect/record row
-                // takes a row variable, not a type.
-                let row_params: Vec<Kind> = match self.r.lookup_type(m, path) {
-                    Some(TypeRef::Alias(a)) => self.r.aliases[a.index()].param_kinds.clone(),
-                    _ => vec![],
+                // Review S11 / audit H5: a parameter declared (or inferred) as
+                // an effect/record row (an alias's, or a type's such as `e` in
+                // `type Work[e] = Work(() -> Unit ! e)`) takes a row
+                // variable, not a type.
+                let (row_params, decl_name, decl_params): (Vec<Kind>, String, Vec<String>) = match self.r.lookup_type(m, path) {
+                    Some(TypeRef::Alias(a)) => {
+                        let al = &self.r.aliases[a.index()];
+                        (al.param_kinds.clone(), al.name.clone(), al.params.clone())
+                    }
+                    Some(TypeRef::Type(t)) => {
+                        let ti = self.r.ty(t);
+                        (ti.param_kinds.clone(), ti.name.clone(), ti.params.clone())
+                    }
+                    None => (vec![], String::new(), vec![]),
                 };
                 let mut args: Vec<Ty> = Vec::with_capacity(arg_exprs.len());
                 for (i, a) in arg_exprs.iter().enumerate() {
                     if let Some(rk) = row_params.get(i).copied().filter(|k| k.is_row()) {
                         match a {
                             TypeExpr::Var(v, vspan) => args.push(self.tyvar(v, scope, mode, rk, *vspan)),
+                            TypeExpr::Infer(_) if mode != Mode::Fixed => args.push(self.s.fresh(rk)),
                             other => {
-                                let TypeRef::Alias(al) = self.r.lookup_type(m, path).unwrap() else { unreachable!() };
-                                let al = &self.r.aliases[al.index()];
                                 let msg = format!(
                                     "The parameter `{}` of `{}` is {}, but `{}` is a type.",
-                                    al.params[i],
+                                    decl_params.get(i).map(|x| x.as_str()).unwrap_or("?"),
+                                    decl_name,
                                     rk.describe(),
-                                    al.name,
                                     crate::fmt::type_to_string(other)
                                 );
                                 self.error_in(m, "E_KIND_MISMATCH", other.span(), msg).hint = Some("Pass a row variable (such as `e`) for this parameter.".into());
@@ -1569,11 +1706,7 @@ impl<'r> Infer<'r> {
                         // The built-in predicates are kind-general: a bare
                         // variable keeps the kind the signature gave it
                         // (`OneShot[e]` over a row, `Send[a]` over a type).
-                        let general = r.trait_(tr).builtin_pred.is_some();
-                        let t = match &b.ty {
-                            TypeExpr::Var(name, _) if general && scope.contains_key(name) => scope[name].clone(),
-                            _ => self.texpr_in(&b.ty, m, &mut scope, mode),
-                        };
+                        let t = self.bound_subject(tr, &b.ty, m, &mut scope, mode);
                         // `Iterable[c, Item = Int]`: associated-type equalities.
                         for (n, te, _) in &b.assoc_eqs {
                             let owner = self.trait_assoc.get(&tr).and_then(|v| v.iter().find(|(x, _)| x == n).map(|(_, o)| *o));
@@ -2004,14 +2137,17 @@ impl<'r> Infer<'r> {
         (labels.into_iter().map(|(l, _)| l).collect(), !matches!(tail, Ty::RowEmpty))
     }
 
-    /// The current computation performs `row`; it must fit the ambient row.
-    fn use_effects(&mut self, row: &Ty, span: Span, what: &str) {
-        self.use_effects_at(row, span, what, None, true);
-    }
-
     /// Record the effects of `row` in every active `OneShot` region
     /// (labels handled by handlers inside the region are not collected).
     fn collect(&mut self, row: &Ty, span: Span) {
+        self.collect_from(row, span, None);
+    }
+
+    /// `collect` for the latent row of a continuation captured at handler
+    /// position `cont` (audit H2): it is excluded from its own clause's
+    /// region (and regions nested in that clause at the same position),
+    /// but collected by every region of a handler nested inside it.
+    fn collect_from(&mut self, row: &Ty, span: Span, cont: Option<usize>) {
         if self.collectors.is_empty() {
             return;
         }
@@ -2028,10 +2164,19 @@ impl<'r> Infer<'r> {
             }
         }
         for c in self.collectors.iter_mut() {
-            let inner: Vec<&String> = self.handled[c.depth.min(self.handled.len())..].iter().collect();
-            for (l, _) in &labels {
-                if !inner.contains(&l) {
-                    c.labels.push((l.clone(), span));
+            if cont.is_some_and(|p| p >= c.nest) {
+                continue;
+            }
+            // Each handler inside the region handles one occurrence of its
+            // own label (audit H2: `{Amb, Amb}` under one `Amb` handler
+            // still performs an `Amb` in the region).
+            let mut inner: Vec<Option<&(String, Vec<Ty>)>> = self.handled[c.depth.min(self.handled.len())..].iter().rev().map(Some).collect();
+            for (l, args) in &labels {
+                let s = &self.s;
+                let hit = inner.iter_mut().find(|h| h.is_some_and(|(hl, ha)| hl == l && !s.args_apart(args, ha)));
+                match hit {
+                    Some(h) => *h = None,
+                    None => c.labels.push((l.clone(), span)),
                 }
             }
             if let Ty::Rigid(_) = tail {
@@ -2079,7 +2224,7 @@ impl<'r> Infer<'r> {
                     if pick.is_some() {
                         consumed[j] = true;
                     } else {
-                        dups.push(label_base(l).0.to_string());
+                        dups.push((l.clone(), al[j].1.clone()));
                     }
                     let target = al[j].1.clone();
                     if !self.s.identical(&args, &target) {
@@ -2090,7 +2235,7 @@ impl<'r> Infer<'r> {
                             Some(h) => h.seen.push((args.clone(), span)),
                             None => {
                                 if self.s.unify_args(&args, &target).is_err() {
-                                    missing.push(label_base(l).0.to_string());
+                                    missing.push(label_name(l).to_string());
                                 }
                             }
                         }
@@ -2124,9 +2269,9 @@ impl<'r> Infer<'r> {
                 }
                 continue;
             }
-            missing.push(label_base(l).0.to_string());
+            missing.push(label_name(l).to_string());
         }
-        let front: Vec<String> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE).map(|((l, _), _)| label_base(l).0.to_string()).collect();
+        let front: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE).map(|(x, _)| x.clone()).collect();
         let mut masks = Vec::new();
         match &ct {
             Ty::RowEmpty | Ty::Error => {}
@@ -2137,8 +2282,13 @@ impl<'r> Infer<'r> {
             Ty::Var(_) => {
                 // A flexible callee tail takes the rest of the ambient row
                 // (unification: no masking).
+                // A failed unification (the tail was already bound by a
+                // sibling call, audit M1) is reported, never ignored.
                 let rest: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|(_, c)| !**c).map(|(x, _)| x.clone()).collect();
-                let _ = self.s.unify(&ct, &Ty::row(rest, at.clone()));
+                let rest = Ty::row(rest, at.clone());
+                if self.s.unify(&ct, &rest).is_err() {
+                    missing.push(self.show_row(&ct));
+                }
             }
             _ => {
                 if at == ct {
@@ -2151,6 +2301,8 @@ impl<'r> Infer<'r> {
             }
         }
         if let Some(id) = call {
+            let masks: Vec<EffectLabel> = masks.iter().filter_map(|(l, a)| self.evidence(l, a)).collect();
+            let dups: Vec<EffectLabel> = dups.iter().filter_map(|(l, a)| self.evidence(l, a)).collect();
             if !masks.is_empty() {
                 self.out.masks.entry(id).or_default().extend(masks);
             }
@@ -2159,6 +2311,17 @@ impl<'r> Infer<'r> {
             }
         }
         missing
+    }
+
+    /// The full identity of the row label `l` with arguments `args` (for
+    /// `E@s`, the last argument is the instance). Labels resolve to their
+    /// effect by the unique row label, never by name.
+    fn evidence(&self, l: &str, args: &[Ty]) -> Option<EffectLabel> {
+        let (base, inst) = label_base(l);
+        let effect = self.r.effect_by_label(base)?;
+        let mut args: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
+        let instance = if inst { args.pop() } else { None };
+        Some(EffectLabel { effect, args, instance })
     }
 
     /// Discharge queued tail obligations: the ambient tail becomes the
@@ -2181,7 +2344,8 @@ impl<'r> Infer<'r> {
                 continue;
             }
             let mut masks = g.front;
-            masks.extend(labels.into_iter().filter(|(l, _)| l != DIVERGE).map(|(l, _)| label_base(&l).0.to_string()));
+            masks.extend(labels.into_iter().filter(|(l, _)| l != DIVERGE));
+            let masks: Vec<EffectLabel> = masks.iter().filter_map(|(l, a)| self.evidence(l, a)).collect();
             if let (Some(id), false) = (g.call, masks.is_empty()) {
                 self.out.masks.entry(id).or_default().extend(masks);
             }
@@ -2595,8 +2759,11 @@ impl<'r> Infer<'r> {
                                 self.expr(a, Some(p));
                             }
                         }
-                        // `resume`'s latent row is excluded from `OneShot`
-                        // regions (PLAN_V1 §1.2).
+                        // `resume`'s latent row is excluded from its own
+                        // clause's `OneShot` region (PLAN_V1 §1.2), not from
+                        // the regions of handlers nested in that clause.
+                        let pos = self.cont_pos.get(b).copied();
+                        self.collect_from(&row, e.span, Some(pos.unwrap_or(usize::MAX)));
                         self.use_effects_at(&row, e.span, "resume", None, false);
                         *ret
                     }
@@ -3228,6 +3395,15 @@ impl<'r> Infer<'r> {
         // closure) is a genuinely unknown row; instantiated rows are open
         // at use and merely absorb the ambient row.
         self.flex_local = matches!(self.r.res.get(&callee.id), Some(Res::Local(_)));
+        if is_cont {
+            // A first-class continuation: excluded only from the regions of
+            // the clause it came from; of unknown origin, collected by all.
+            let pos = match self.r.res.get(&callee.id) {
+                Some(Res::Local(LocalId(b))) => self.cont_pos.get(b).copied(),
+                _ => None,
+            };
+            self.collect_from(&row, e.span, pos);
+        }
         self.use_effects_at(&row, e.span, &name, Some(e.id), !is_cont);
         self.flex_local = false;
         if matches!(self.s.shallow(&ret), Ty::Con(TyCon::Never, _)) {
@@ -3297,7 +3473,7 @@ impl<'r> Infer<'r> {
                     }
                 }
                 match tail {
-                    Ty::Var(v) => self.s.bind_var(v, Ty::RowEmpty),
+                    Ty::Var(_) => self.flexible_row_obligation(p, &tail, span, source),
                     Ty::Rigid(_) if !self.pred_given(&Pred::OneShot(tail.clone())) => {
                         let shown = self.show_row(&tail);
                         let msg = format!("This needs `OneShot` effects, but `{}` may contain `multi` operations.", shown);
@@ -3310,11 +3486,13 @@ impl<'r> Infer<'r> {
                 let (labels, tail) = self.s.zonk(t).row_parts();
                 for (l, _) in &labels {
                     if !self.thread_safe_label(l) {
-                        let msg = format!("This needs thread-safe effects, but the capability `{}` is not marked thread-safe.", label_base(l).0);
+                        let msg = format!("This needs thread-safe effects, but the capability `{}` is not marked thread-safe.", label_name(l));
                         self.error("E_NOT_THREADSAFE", span, msg).hint = Some("Handle the effect before crossing the thread boundary.".into());
                     }
                 }
-                if let Ty::Rigid(_) = tail {
+                if let Ty::Var(_) = tail {
+                    self.flexible_row_obligation(p, &tail, span, source);
+                } else if let Ty::Rigid(_) = tail {
                     if !self.pred_given(&Pred::ThreadSafe(tail.clone())) {
                         let shown = self.show_row(&tail);
                         self.error("E_NOT_THREADSAFE", span, format!("This needs thread-safe effects, but `{}` may contain capabilities that aren't.", shown)).hint =
@@ -3348,6 +3526,103 @@ impl<'r> Infer<'r> {
         self.source = saved;
     }
 
+    /// A `OneShot`/`ThreadSafe` obligation on a row whose tail is still a
+    /// variable (audit H2/H3): the obligation is never dropped. The
+    /// definition's own row (the ambient tail) may still grow, so it is
+    /// checked again when the definition is done; any other flexible tail
+    /// is closed now, so it can never absorb a `multi` or thread-affine
+    /// effect later.
+    fn flexible_row_obligation(&mut self, p: &Pred, tail: &Ty, span: Span, source: SourceId) {
+        let Ty::Var(v) = tail else { return };
+        let (_, amb_tail) = self.s.zonk(&self.ambient).row_parts();
+        if amb_tail == *tail && !self.closing_rows {
+            self.deferred_rows.push((p.clone(), span, source));
+        } else {
+            self.s.bind_var(*v, Ty::RowEmpty);
+        }
+    }
+
+    /// Check the deferred row obligations, closing what is still flexible.
+    fn close_deferred_rows(&mut self, from: usize) {
+        let ps: Vec<_> = self.deferred_rows.drain(from.min(self.deferred_rows.len())..).collect();
+        let was = std::mem::replace(&mut self.closing_rows, true);
+        for (p, span, src) in ps {
+            self.check_pred(&p, span, src);
+        }
+        self.closing_rows = was;
+    }
+
+    /// The local binders a value may hold on to (audit H3): the binders it
+    /// names, everything a closure in it mentions, and — through `let`
+    /// aliases and local `fn`s — what those closures capture in turn.
+    /// Continuation binders used as `resume(...)` inside a closure count too.
+    fn value_refs(&self, e: &'r Expr, out: &mut Vec<NodeId>) {
+        let r = self.r;
+        match &e.kind {
+            ExprKind::Var(_) => {
+                if let Some(Res::Local(LocalId(b))) = r.res.get(&e.id) {
+                    self.follow_ref(*b, out);
+                }
+            }
+            ExprKind::Lambda(_, body) => self.block_refs(body, out),
+            ExprKind::Block(b) => {
+                if let Some(t) = &b.tail {
+                    self.value_refs(t, out);
+                }
+            }
+            ExprKind::If(_, then, els) => {
+                if let Some(t) = &then.tail {
+                    self.value_refs(t, out);
+                }
+                if let Some(x) = els {
+                    self.value_refs(x, out);
+                }
+            }
+            ExprKind::Match(_, arms) => arms.iter().for_each(|a| self.value_refs(&a.body, out)),
+            ExprKind::Tuple(xs) | ExprKind::Array(xs) => xs.iter().for_each(|x| self.value_refs(x, out)),
+            ExprKind::Record(fs) | ExprKind::StructLit { fields: fs, .. } => fs.iter().for_each(|f| self.value_refs(&f.value, out)),
+            ExprKind::RecordUpdate(b, fs) => {
+                self.value_refs(b, out);
+                fs.iter().for_each(|f| self.value_refs(&f.value, out));
+            }
+            ExprKind::Ascribe(x, _) | ExprKind::Field(x, _, _) => self.value_refs(x, out),
+            ExprKind::Index(x, _) => self.value_refs(x, out),
+            // A constructor application holds its arguments; another call's
+            // result is described by its type.
+            ExprKind::Call(c, args) if matches!(c.kind, ExprKind::Ctor(_)) => args.iter().for_each(|a| self.value_refs(a, out)),
+            _ => {}
+        }
+    }
+
+    fn follow_ref(&self, b: NodeId, out: &mut Vec<NodeId>) {
+        if out.contains(&b) {
+            return;
+        }
+        out.push(b);
+        if let Some(v) = self.let_values.get(&b).copied() {
+            self.value_refs(v, out);
+        }
+        if let Some(body) = self.local_fn_bodies.get(&b).copied() {
+            self.block_refs(body, out);
+        }
+    }
+
+    fn block_refs(&self, body: &'r Block, out: &mut Vec<NodeId>) {
+        let r = self.r;
+        let mut found = Vec::new();
+        crate::totality::visit_block(body, &mut |y| {
+            if let Some(b) = r.resume_of.get(&y.id) {
+                found.push(*b);
+            }
+            if let (ExprKind::Var(_), Some(Res::Local(LocalId(b)))) = (&y.kind, r.res.get(&y.id)) {
+                found.push(*b);
+            }
+        });
+        for b in found {
+            self.follow_ref(b, out);
+        }
+    }
+
     /// Why a type is not `Send` (sealed auto-trait), if it isn't.
     fn not_send(&self, t: &Ty) -> Option<String> {
         let mut why = None;
@@ -3361,7 +3636,7 @@ impl<'r> Infer<'r> {
                 Ty::Fn(_, _, row) => {
                     for (l, _) in self.s.zonk(row).row_parts().0 {
                         if !self.thread_safe_label(&l) {
-                            why = Some(format!("it is a closure performing `{}`, which is not thread-safe", label_base(&l).0));
+                            why = Some(format!("it is a closure performing `{}`, which is not thread-safe", label_name(&l)));
                             break;
                         }
                     }
@@ -3376,7 +3651,6 @@ impl<'r> Infer<'r> {
     /// `Send` capture analysis: an argument passed where `Send[t]` is
     /// required must not capture a continuation.
     fn send_captures(&mut self, t: &Ty, params: &[Ty], args: &[&'r Expr]) {
-        let r = self.r;
         let zt = self.s.zonk(t);
         for (a, p) in args.iter().zip(params) {
             let zp = self.s.zonk(p);
@@ -3385,28 +3659,31 @@ impl<'r> Infer<'r> {
             if !hit {
                 continue;
             }
-            let mut captured = None;
-            crate::totality::visit_expr(a, &mut |y| {
-                if captured.is_some() {
-                    return;
+            // Everything the argument may hold on to, through `let`-bound
+            // closures and local `fn`s too (audit H3). Only binders from
+            // outside the argument matter: a handler inside a spawned
+            // closure owns its own `resume`.
+            let mut refs = Vec::new();
+            self.value_refs(a, &mut refs);
+            for b in refs {
+                let name = self.scope.iter().rev().find(|(id, _)| *id == b).map(|(_, n)| n.clone());
+                let is_cont = self.active_conts.contains(&b);
+                if !is_cont && name.is_none() {
+                    continue;
                 }
-                if r.resume_of.contains_key(&y.id) {
-                    captured = Some(y.span);
+                let bt = self.out.binder_types.get(&b).map(|t| self.s.zonk(t)).unwrap_or(Ty::Error);
+                let mut cont = is_cont;
+                bt.walk(&mut |z| cont |= matches!(z, Ty::Con(TyCon::Cont, _)));
+                if cont {
+                    self.error("E_NOT_SEND", a.span, "This closure must be `Send` (safe to move to another thread), but it captures a continuation (`resume`), which can't leave its handler.").hint =
+                        Some("Resume inside the handler clause instead of capturing the continuation.".into());
+                    break;
                 }
-                if let Some(Res::Local(LocalId(b))) = r.res.get(&y.id) {
-                    let cont = r.clause_op.contains_key(b) || self.out.binder_types.get(b).is_some_and(|bt| {
-                        let mut c = false;
-                        self.s.zonk(bt).walk(&mut |z| c |= matches!(z, Ty::Con(TyCon::Cont, _)));
-                        c
-                    });
-                    if cont {
-                        captured = Some(y.span);
-                    }
+                if let Some(why) = self.not_send(&bt) {
+                    let msg = format!("This value must be `Send` (safe to move to another thread), but it captures `{}`, and {}.", name.unwrap_or_default(), why);
+                    self.error("E_NOT_SEND", a.span, msg);
+                    break;
                 }
-            });
-            if let Some(sp) = captured {
-                self.error("E_NOT_SEND", sp, "This closure must be `Send` (safe to move to another thread), but it captures a continuation (`resume`), which can't leave its handler.").hint =
-                    Some("Resume inside the handler clause instead of capturing the continuation.".into());
             }
         }
     }
@@ -3417,6 +3694,7 @@ impl<'r> Infer<'r> {
         for (p, span, src) in ps {
             self.check_pred(&p, span, src);
         }
+        self.close_deferred_rows(0);
     }
 
     fn lambda(&mut self, params: &'r [Param], body: &'r Block, expected: Option<&Ty>) -> Ty {
@@ -3443,6 +3721,9 @@ impl<'r> Infer<'r> {
             None => (self.s.fresh_ty(), self.s.fresh_erow()),
         };
         let saved = std::mem::replace(&mut self.ambient, row.clone());
+        // A delayed body is its own `OneShot` world (audit H2): creating a
+        // thunk performs nothing; calling it collects its latent row.
+        let outer_collectors = std::mem::take(&mut self.collectors);
         self.ctx.push(EffCtx::Lambda);
         let mark = self.scope.len();
         for (p, t) in params.iter().zip(&ptys) {
@@ -3456,6 +3737,7 @@ impl<'r> Infer<'r> {
         self.ret_stack.pop();
         self.scope.truncate(mark);
         self.ctx.pop();
+        self.collectors = outer_collectors;
         self.ambient = saved;
         Ty::Fn(ptys, Box::new(ret), Box::new(row))
     }
@@ -3478,6 +3760,16 @@ impl<'r> Infer<'r> {
                         None => self.expr(value, None),
                     };
                     self.pat(pat, &t);
+                    if let PatKind::Var(_) = &pat.kind {
+                        self.let_values.insert(pat.id, value);
+                    }
+                    if let (PatKind::Var(_), ExprKind::Var(_)) = (&pat.kind, &value.kind) {
+                        if let Some(Res::Local(LocalId(b))) = self.r.res.get(&value.id) {
+                            if let Some(p) = self.cont_pos.get(b).copied() {
+                                self.cont_pos.insert(pat.id, p);
+                            }
+                        }
+                    }
                     if !pat.is_irrefutable_syntax() {
                         self.irrefutable.push(PendingIrrefutable { pat, ty: t, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "let" });
                     }
@@ -3627,7 +3919,9 @@ impl<'r> Infer<'r> {
             ExprKind::Var(p) => p.to_text(),
             _ => "with".into(),
         };
-        self.use_effects(&row, expr.span, &name);
+        // The `with` call expression is the call site of the elaborated
+        // `f(args, fn() { rest })`: its `Mask`/`Dup` evidence is kept there.
+        self.use_effects_at(&row, expr.span, &name, Some(expr.id), true);
         self.out.with_info.insert(expr.id, (Ty::Fn(k_params, Box::new(lam_ret), Box::new(lam_row)), ret.clone()));
         self.out.expr_types.insert(expr.id, ret.clone());
         ret
@@ -3636,6 +3930,10 @@ impl<'r> Infer<'r> {
     fn local_fn(&mut self, f: &'r FnDecl) {
         let n0 = self.s.var_count();
         let (was_active, mark) = self.s.trail_start();
+        // The local `fn`'s own annotation variables (`fn id(x: a) -> a`) are
+        // in scope in its signature and body only, not in the rest of the
+        // enclosing block.
+        let outer_tvs = self.tvs.clone();
         let params: Vec<Ty> = f
             .params
             .iter()
@@ -3664,11 +3962,19 @@ impl<'r> Infer<'r> {
         let row = if f.attrs.iter().any(|a| a.kind == AttrKind::Total) { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         self.bind(f.id, &f.name, fty.clone());
+        self.local_fn_bodies.insert(f.id, &f.body);
         let saved = std::mem::replace(&mut self.ambient, row);
+        let outer_collectors = std::mem::take(&mut self.collectors);
+        let rows_mark = self.deferred_rows.len();
         self.ctx.push(EffCtx::Fn { name: f.name.clone(), ret_end: f.ret.as_ref().map(|t| t.span().end), row: f.row.clone(), local: true });
         self.fn_body(f, &params, &ret, DivKey::Local(f.id));
+        // The local `fn`'s own row is generalized below: close its deferred
+        // row obligations first.
+        self.close_deferred_rows(rows_mark);
         self.ctx.pop();
+        self.collectors = outer_collectors;
         self.ambient = saved;
+        self.tvs = outer_tvs;
         self.resolve_tail_goals();
         self.generalize_local(f, &fty, n0, mark);
         self.s.trail_end(was_active);
@@ -3805,10 +4111,12 @@ impl<'r> Infer<'r> {
             self.open_handlers.push(OpenHandler { label: label.clone(), args: eff_args.clone(), seen: Vec::new() });
         }
         let has_finally = h.finally.is_some();
+        self.nest += 1;
+        let pos = self.nest;
         if has_finally {
-            self.collectors.push(Collector { depth: self.handled.len() + 1, labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { depth: self.handled.len() + 1, nest: pos + 1, labels: vec![], tails: vec![] });
         }
-        self.handled.push(label.clone());
+        self.handled.push((label.clone(), label_args.clone()));
         let bt = self.expr(body, None);
         self.handled.pop();
         let body_region = if has_finally { self.collectors.pop() } else { None };
@@ -3821,7 +4129,7 @@ impl<'r> Infer<'r> {
         let result = self.expected_or_fresh(expected);
         // Return clause.
         if has_finally {
-            self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
         }
         match &h.ret {
             Some((p, rb)) => {
@@ -3888,13 +4196,16 @@ impl<'r> Infer<'r> {
             }
             let kty = Ty::Fn(kparams, Box::new(result.clone()), Box::new(outer.clone()));
             self.out.binder_types.insert(c.resume_id, kty);
+            self.cont_pos.insert(c.resume_id, pos);
             // A clause of a non-`multi` operation must itself be `OneShot`:
             // its own effects (not `resume`'s latent row) may not include
             // `multi` operations (PLAN_V1 §1.2).
             if modifier != OpMod::Multi {
-                self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+                self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
             }
+            self.active_conts.push(c.resume_id);
             self.expr(&c.body, Some(&result));
+            self.active_conts.pop();
             if modifier != OpMod::Multi {
                 let region = self.collectors.pop().expect("clause collector");
                 let mlabel = if modifier.as_str().is_empty() { "one-shot" } else { modifier.as_str() };
@@ -3916,10 +4227,15 @@ impl<'r> Infer<'r> {
                 self.bind(*id, name, st.clone());
             }
             if let Some(p) = &fin.param {
+                // Like a `return` pattern: irrefutable, and destructuring a
+                // negatively recursive type needs `Diverge` (D2).
                 let st = state_ty.clone().unwrap_or(Ty::unit());
                 self.pat(p, &st);
+                if !p.is_irrefutable_syntax() {
+                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: st, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`finally` clause" });
+                }
             }
-            self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
             self.expr(&fin.body, None);
             let fin_region = self.collectors.pop().expect("finally collector");
             self.scope.truncate(mark);
@@ -3944,6 +4260,18 @@ impl<'r> Infer<'r> {
             // will handle without unifying them yet (`Throw[() -> Int ! {Cap@s}]`).
             if !escaped {
                 escaped = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| mentions_rigid(&self.s.zonk(a), v))));
+            }
+            // A closure whose type doesn't mention the instance may still
+            // capture the capability, directly or through `let` aliases
+            // (audit H3).
+            if !escaped {
+                let mut refs = Vec::new();
+                self.value_refs(body, &mut refs);
+                if let Some((_, rb)) = &h.ret {
+                    self.value_refs(rb, &mut refs);
+                }
+                let cap_id = h.as_name.as_ref().map(|(id, _, _)| *id);
+                escaped = refs.iter().any(|b| Some(*b) == cap_id || self.out.binder_types.get(b).is_some_and(|t| mentions_rigid(&self.s.zonk(t), v)));
             }
             if escaped {
                 let name = h.as_name.as_ref().map(|(_, n, _)| n.clone()).unwrap_or_default();
@@ -3985,6 +4313,7 @@ impl<'r> Infer<'r> {
             e.id,
             HandlerInfo { effect, effect_args: eff_args, state_ty, body_ty: bt, result_ty: result.clone(), outer_row: outer },
         );
+        self.nest -= 1;
         result
     }
 
@@ -4008,7 +4337,7 @@ impl<'r> Infer<'r> {
         }
         if let Some((i, j)) = apart {
             let mut pr = TyPrinter::new(self.r, &self.s);
-            let base = label_base(&oh.label).0.to_string();
+            let base = label_name(&oh.label).to_string();
             let show = |g: &Vec<Ty>, pr: &mut TyPrinter| format!("{}[{}]", base, g.iter().map(|t| pr.ty(t)).collect::<Vec<_>>().join(", "));
             let (a, b) = (show(&groups[i], &mut pr), show(&groups[j], &mut pr));
             let msg = format!("This handler for `{}` is ambiguous: its body performs both `{}` and `{}`, and an unannotated handler handles only one instance.", base, a, b);
@@ -4910,6 +5239,12 @@ impl<'r> Infer<'r> {
             *a = z(a);
             *b = z(b);
         }
+        for ls in self.out.masks.values_mut().chain(self.out.dups.values_mut()) {
+            for l in ls.iter_mut() {
+                l.args = l.args.iter().map(&mut z).collect();
+                l.instance = l.instance.as_ref().map(&mut z);
+            }
+        }
         for h in self.out.handlers.values_mut() {
             h.effect_args = h.effect_args.iter().map(&mut z).collect();
             h.state_ty = h.state_ty.as_ref().map(&mut z);
@@ -4935,7 +5270,7 @@ impl<'r> Infer<'r> {
                         .filter(|l| l != DIVERGE && !r.effect_by_label(l).map(|e| r.effect(e).host).unwrap_or(false))
                         .collect();
                     if !bad.is_empty() {
-                        let msg = format!("`main` performs {} but nothing handles it. Only Console, FS, Clock, Rand (and Div) are provided by the runtime.", bad.iter().map(|b| format!("`{}`", b)).collect::<Vec<_>>().join(", "));
+                        let msg = format!("`main` performs {} but nothing handles it. Only Console, FS, Clock, Rand (and Div) are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
                         self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
                     }
                 }

@@ -431,7 +431,10 @@ fn non_structural(r: &Resolved, f: &FnDecl, target: Target) -> Option<(Span, Non
         return calls.iter().find(|c| c.dispatched).map(|c| (c.span, NonTotal::UncheckedDispatch));
     }
     if calls.is_empty() {
-        return None;
+        // The function is recursive (the caller saw the edge), but no
+        // recursive call was collected: fail closed rather than call it
+        // structural.
+        return Some((f.name_span, NonTotal::NotStructural));
     }
     for i in 0..f.params.len() {
         if calls.iter().all(|c| c.args.get(i).copied().flatten() == Some((i, true))) {
@@ -476,6 +479,16 @@ fn mutual_non_structural(r: &Resolved, scc: &[DefId], at: DefId) -> Option<(Span
                 return Some((r.fn_decl(at)?.name_span, NonTotal::NotStructural));
             }
             calls.extend(cs.into_iter().map(|c| (fi, gi, c)));
+        }
+    }
+    // Every member of a recursive group calls into the group. If the walk
+    // collected no call out of some member, an edge was not seen: fail
+    // closed instead of accepting the (vacuous) assignment search.
+    for (fi, f) in scc.iter().enumerate() {
+        if !calls.iter().any(|(from, _, _)| *from == fi) {
+            let span = r.fn_decl(*f).map(|fd| fd.name_span).unwrap_or(r.def(*f).span);
+            let span = if *f == at { span } else { r.fn_decl(at)?.name_span };
+            return Some((span, NonTotal::NotStructural));
         }
     }
     // Search the assignments (bounded).
@@ -625,60 +638,12 @@ impl Walk<'_, '_> {
                 }
             }
             _ => {
-                // Generic traversal of direct children.
-                let mut children: Vec<&Expr> = Vec::new();
-                match &e.kind {
-                    ExprKind::Call(c, args) => {
-                        children.push(c);
-                        children.extend(args.iter());
-                    }
-                    ExprKind::Field(b, _, _) => children.push(b),
-                    ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                        children.push(a);
-                        children.push(b);
-                    }
-                    ExprKind::Unary(_, x) | ExprKind::Assert(x) | ExprKind::Ascribe(x, _) => children.push(x),
-                    ExprKind::Handle(b, h) => {
-                        children.push(b);
-                        if let Some((_, _, i)) = &h.state {
-                            children.push(i);
-                        }
-                        if let Some((_, rb)) = &h.ret {
-                            children.push(rb);
-                        }
-                        children.extend(h.clauses.iter().map(|c| &c.body));
-                    }
-                    ExprKind::Record(fs) => children.extend(fs.iter().map(|x| &x.value)),
-                    ExprKind::RecordUpdate(b, fs) => {
-                        children.push(b);
-                        children.extend(fs.iter().map(|x| &x.value));
-                    }
-                    ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => children.extend(xs.iter()),
-                    ExprKind::Interp(parts) => children.extend(parts.iter().filter_map(|p| if let InterpPart::Expr { expr: x, .. } = p { Some(x) } else { None })),
-                    ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => children.push(x),
-                    ExprKind::Dict(entries) => {
-                        for (k, v) in entries {
-                            children.push(k);
-                            children.push(v);
-                        }
-                    }
-                    ExprKind::StructLit { base, fields, .. } => {
-                        children.extend(base.iter().map(|b| &**b));
-                        children.extend(fields.iter().map(|x| &x.value));
-                    }
-                    ExprKind::For { iter, body, .. } => {
-                        children.push(iter);
-                        self.block(body, env);
-                    }
-                    ExprKind::While { cond, body } => {
-                        children.push(cond);
-                        self.block(body, env);
-                    }
-                    _ => {}
-                }
-                for c in children {
-                    self.expr(c, env);
-                }
+                // Every other expression: its direct children, through the
+                // shared visitor (which also walks `finally` clauses).
+                for_each_child(e, &mut |c| match c {
+                    Child::Expr(x) => self.expr(x, env),
+                    Child::Block(b) => self.block(b, env),
+                });
             }
         }
     }
@@ -698,6 +663,13 @@ fn bind_pattern(p: &Pat, (idx, strict): (usize, bool), env: &mut SubEnv) {
                 for (b, _) in a.binders() {
                     env.insert(b, (idx, true));
                 }
+            }
+        }
+        // `Node { tail }` / `Node { tail = t, .. }`: every field binder is a
+        // strict subterm, like a positional constructor's.
+        PatKind::Struct(..) => {
+            for (b, _) in p.binders() {
+                env.insert(b, (idx, true));
             }
         }
         _ => {}
