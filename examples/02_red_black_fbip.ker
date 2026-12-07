@@ -29,7 +29,7 @@ fn ins(t: Tree[k], x: k) -> Tree[k] where Ord[k] {
   }
 }
 
-pub fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
+@total pub fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
   requires black_height(t) >= 0
   ensures black_height(result) >= 0 && member(result, x)
 {
@@ -40,7 +40,7 @@ pub fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
 }
 
 // Black height if t satisfies the red-black invariants, else -1.
-pub fn black_height(t: Tree[k]) -> Int {
+@total pub fn black_height(t: Tree[k]) -> Int {
   match t {
     Leaf => 0,
     Node(color, l, _, r) => {
@@ -64,21 +64,21 @@ fn is_red(t: Tree[k]) -> Bool {
   }
 }
 
-pub fn member(t: Tree[k], x: k) -> Bool where Ord[k] {
+@total pub fn member(t: Tree[k], x: k) -> Bool where Ord[k] {
   match t {
     Leaf => false,
     Node(_, l, v, r) => if x < v { member(l, x) } else if x > v { member(r, x) } else { true },
   }
 }
 
-pub fn to_list(t: Tree[k], acc: List[k]) -> List[k] {
+@total pub fn to_list(t: Tree[k], acc: List[k]) -> List[k] {
   match t {
     Leaf => acc,
     Node(_, l, v, r) => to_list(l, Cons(v, to_list(r, acc))),
   }
 }
 
-pub fn increasing(xs: List[k]) -> Bool where Ord[k] {
+@total pub fn increasing(xs: List[k]) -> Bool where Ord[k] {
   match xs {
     Cons(x, rest @ Cons(y, _)) => x < y && increasing(rest),
     _ => true,

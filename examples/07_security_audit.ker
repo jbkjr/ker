@@ -4,14 +4,14 @@
 use std::map
 
 // Provably PURE & TOTAL: mathematically impossible to read files, print, or access randomness.
-pub fn score_portfolio(weights: Array[Float], returns: Array[Float]) -> Float
+@total pub fn score_portfolio(weights: Array[Float], returns: Array[Float]) -> Float
   requires len(weights) == len(returns)
 {
   dot(weights, returns)
 }
 
 // Explicit capability boundary: only FS and Console are permitted.
-pub fn save_report(path: String, score: Float) -> Unit ! {FS, Console} {
+@total pub fn save_report(path: String, score: Float) -> Unit ! {FS, Console} {
   let body = "portfolio_score=" ++ show(score);
   write_file(path, body);
   println("wrote " ++ path)
@@ -24,7 +24,7 @@ effect SandboxErr {
   denied(msg: String) -> a,
 }
 
-pub fn sandboxed_fs(files0: map::Map[String, String], body: () -> a ! {FS, SandboxErr | e}) -> (a, map::Map[String, String]) ! {SandboxErr | e} {
+@total pub fn sandboxed_fs(files0: map::Map[String, String], body: () -> a ! {FS, SandboxErr | e}) -> (a, map::Map[String, String]) ! {SandboxErr | e} {
   handle body() {
     let files = files0,
     return(x) => (x, files),
@@ -43,7 +43,7 @@ pub fn sandboxed_fs(files0: map::Map[String, String], body: () -> a ! {FS, Sandb
   }
 }
 
-pub fn run_silently(body: () -> a ! {Console | e}) -> (a, String) ! e {
+@total pub fn run_silently(body: () -> a ! {Console | e}) -> (a, String) ! e {
   handle body() {
     let log = "",
     return(x) => (x, log),

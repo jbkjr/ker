@@ -6,7 +6,7 @@ effect Dist {
   reject() -> a,
 }
 
-pub fn model() -> Bool ! {Dist} {
+@total pub fn model() -> Bool ! {Dist} {
   let rain = flip(0.2);
   let sprinkler = flip(if rain { 0.01 } else { 0.4 });
   let p_wet = if sprinkler && rain {
@@ -22,7 +22,7 @@ pub fn model() -> Bool ! {Dist} {
 }
 
 // Exact inference: multi-shot resume explores both branches of every flip.
-pub fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
+@total pub fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
   handle body() {
     return(q) => (if q { 1.0 } else { 0.0 }, 1.0),
     flip(p) => {
@@ -34,14 +34,14 @@ pub fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
   }
 }
 
-pub fn posterior(body: () -> Bool ! {Dist | e}) -> Float ! e {
+@total pub fn posterior(body: () -> Bool ! {Dist | e}) -> Float ! e {
   let (hit, mass) = enumerate(body);
   hit / mass
 }
 
 // Rejection sampling: exact same model, different handler. Randomness is itself a typed effect.
 // The body's row names Rand too: its flips are answered with uniform() draws (no subsumption past labels, DESIGN.md §4.2).
-pub fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} {
+@total pub fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} {
   handle body() {
     return(q) => Some(q),
     flip(p) => resume(uniform() < p),
@@ -49,7 +49,7 @@ pub fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} 
   }
 }
 
-pub fn estimate(n: Int, body: () -> Bool ! {Dist, Rand | e}) -> Float ! {Rand | e}
+@total pub fn estimate(n: Int, body: () -> Bool ! {Dist, Rand | e}) -> Float ! {Rand | e}
   requires n > 0
 {
   let (hits, kept) = range(0, n) |> fold((0, 0), fn(acc, _) {

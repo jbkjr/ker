@@ -966,6 +966,27 @@ impl<'r> Enc<'r> {
                 }
                 self.n(*rest as u64);
             }
+            PatKind::Struct(path, fields, rest) => {
+                self.tag("structp");
+                match self.r.pat_ctor.get(&p.id) {
+                    Some(c) => self.value_ref(ValueRef::Ctor(*c)),
+                    None => self.s(&path.to_text()),
+                }
+                let mut fs: Vec<&(String, Option<Pat>, NodeId)> = fields.iter().collect();
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                self.n(fs.len() as u64);
+                for (name, sub, id) in fs {
+                    self.s(name);
+                    match sub {
+                        Some(sp) => self.pat(sp),
+                        None => {
+                            self.tag("pun");
+                            self.bind(*id);
+                        }
+                    }
+                }
+                self.n(*rest as u64);
+            }
         }
     }
 }

@@ -150,13 +150,15 @@ void kt_ctx_free(KtCtx *c) {
     kt_resource_drain(c); bulk_free(c); free(c->slab); free(c);
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
-int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span) {
+int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span,const char **message) {
     if (code) *code=c->error.code;
     if (span) *span=c->error.span;
+    if (message) *message=c->error.static_message;
     return c->error.code!=0;
 }
 int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
-    if (!c || !owner(c) || c->active || c->poisoned || c->draining) return K_TRAP;
+    if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_OK)
+        return K_TRAP;
     KtBoundary b; b.outer=c->boundary;
     c->boundary=&b; c->active=1; c->status=K_OK;
     /* Only context-owned mutable state is read after the jump. */
@@ -164,9 +166,38 @@ int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
     c->boundary=b.outer; c->active=0;
     return (int32_t)c->status;
 }
+void kt_ctx_abort_discard(KtCtx *c) {
+    if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_ABORT) return;
+    KtHeader *packet=c->abort.packet;
+    c->abort=(KtAbort){0}; c->status=K_OK;
+    kt_drop(c,packet);
+}
+int32_t kt_finalizer_run(KtCtx *c,KtEntry entry,void *arg) {
+    if (!c || !owner(c) || c->poisoned || c->draining) return K_TRAP;
+    KtBoundary fb; fb.outer=c->finalizer_boundary;
+    c->finalizer_boundary=&fb;
+    int trapped=0;
+    if (setjmp(fb.jump)==0) entry(c,arg); else trapped=1;
+    c->finalizer_boundary=fb.outer;
+    return trapped?K_TRAP:(int32_t)c->status;
+}
+void kt_finalizer_finish(KtCtx *c) {
+    if (c && c->finalizer_trapped && !c->finalizer_boundary) {
+        KtError err=c->deferred_trap;
+        c->finalizer_trapped=0; c->deferred_trap=(KtError){0};
+        kt_trap(c,err.code,err.span,err.static_message);
+    }
+}
 _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
+    if (!c->poisoned && !c->draining && c->finalizer_boundary) {
+        if (!c->finalizer_trapped) {
+            c->finalizer_trapped=1; c->deferred_trap=(KtError){code,span,msg};
+        }
+        longjmp(c->finalizer_boundary->jump,1);
+    }
     if (!c->poisoned) {
         c->poisoned=1; c->status=K_TRAP; c->error=(KtError){code,span,msg};
+        c->finalizer_boundary=NULL; c->finalizer_trapped=0; c->deferred_trap=(KtError){0};
         kt_resource_drain(c); bulk_free(c);
         c->prompts=NULL; c->abort=(KtAbort){0};
     }
@@ -177,15 +208,23 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
 KtResource *kt_resource_reserve(KtCtx *c) {
     KtResource *r=mem_new(c,sizeof *r); *r=(KtResource){0}; return r;
 }
-static void arm(KtCtx *c,KtResource *r,unsigned kind) {
-    if (r->armed || c->draining) kt_trap(c,KT_ERR_INVALID,0,"resource arm");
+static void arm_check(KtCtx *c,KtResource *r) {
+    if (!c || !r || r->armed || c->draining) kt_trap(c,KT_ERR_INVALID,0,"resource arm");
+}
+static void arm_commit(KtCtx *c,KtResource *r,unsigned kind) {
     r->kind=kind; r->armed=1; r->next=c->resources; c->resources=r;
 }
 void kt_resource_arm(KtCtx *c,KtResource *r,KtNativeRelease f,void *p) {
-    r->release=f; r->arg=p; arm(c,r,RES_NATIVE);
+    arm_check(c,r); if (!f) kt_trap(c,KT_ERR_INVALID,0,"resource release");
+    r->release=f; r->arg=p; arm_commit(c,r,RES_NATIVE);
 }
-void kt_resource_arm_fd(KtCtx *c,KtResource *r,int fd) { r->fd=fd; arm(c,r,RES_FD); }
-void kt_resource_arm_lock(KtCtx *c,KtResource *r,pthread_mutex_t *m) { r->arg=m; arm(c,r,RES_LOCK); }
+void kt_resource_arm_fd(KtCtx *c,KtResource *r,int fd) {
+    arm_check(c,r); r->fd=fd; arm_commit(c,r,RES_FD);
+}
+void kt_resource_arm_lock(KtCtx *c,KtResource *r,pthread_mutex_t *m) {
+    arm_check(c,r); if (!m) kt_trap(c,KT_ERR_INVALID,0,"resource lock");
+    r->arg=m; arm_commit(c,r,RES_LOCK);
+}
 void kt_resource_disarm(KtCtx *c,KtResource *r) {
     if (r->armed) {
         KtResource **p=&c->resources;
@@ -210,19 +249,27 @@ void kt_resource_drain(KtCtx *c) {
     c->draining=0;
 }
 KtStats kt_stats(const KtCtx *c) { return c->slab->stats; }
+void kt_ctx_set_sip_key(KtCtx *c,uint64_t k0,uint64_t k1) {
+    if (c->slab->stats.live_blocks) kt_trap(c,KT_ERR_INVALID,0,"sip key already in use");
+    c->sip_key[0]=k0; c->sip_key[1]=k1;
+}
 void kt_fail_after(KtCtx *c,uint64_t n) { c->slab->fail_after=n; }
 void kt_ctx_set_image(KtCtx *c,const KtImage *im) {
     if (c->slab->stats.live_blocks) kt_trap(c,KT_ERR_INVALID,0,"image already in use");
     c->image=im;
 }
 
-typedef struct { uint8_t live; uint64_t hash; KtValue key,value; } Entry;
+typedef KtDictEntry Entry;
+#define ENTRY_LIVE (UINT64_C(1)<<63) /* bucket selection uses only low hash bits */
+#define ENTRY_HASH_MASK (ENTRY_LIVE-1)
 typedef struct Page {
     KtHeader h;
     uint32_t live,used,entry_cap,index_cap,occupied;
+    /* Tags repeated per page for independent COW page ownership/scanning. */
+    uint8_t key_kind,val_kind;
     /* entry region then index region, both naturally aligned */
 } Page;
-struct KtDict { KtHeader h; Page *page; const KtOrd *ord; uint32_t index_kind; };
+struct KtDict { KtHeader h; Page *page; const KtOrd *ord; uint8_t index_kind,key_kind,val_kind; };
 typedef struct Node {
     KtHeader h;
     uint16_t height,count,cap,kind;
@@ -241,7 +288,8 @@ static const KtTypeDesc builtin[]={
     {sizeof(Node),_Alignof(Node),0,KT_SCAN_NODE},
     {sizeof(KtShape),_Alignof(KtShape),0,KT_SCAN_SHAPE},
     {sizeof(KtLease),_Alignof(KtLease),0,KT_SCAN_LEASE},
-    {sizeof(KtTensor),_Alignof(KtTensor),0,KT_SCAN_TENSOR}
+    {sizeof(KtTensor),_Alignof(KtTensor),0,KT_SCAN_TENSOR},
+    {sizeof(KtOrd),_Alignof(KtOrd),0,KT_SCAN_ORD}
 };
 static const KtTypeDesc *desc(KtCtx *c,uint32_t id) {
     if (id<KT_D_BUILTIN_COUNT) return &builtin[id];
@@ -294,6 +342,24 @@ KtValue kt_ref(KtHeader *p) { return (KtValue){KT_REF,{.p=p}}; }
 KtValue kt_unit(void) { return (KtValue){KT_UNIT,{.i=0}}; }
 void kt_value_retain(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_retain(c,v.u.p); }
 void kt_value_drop(KtCtx *c,KtValue v) { if (v.tag==KT_REF) kt_drop(c,v.u.p); }
+static uint64_t raw_value(KtValue v) {
+    uint64_t raw;
+    memcpy(&raw,&v.u,sizeof raw);
+    return raw;
+}
+static KtValue unpack_value(uint8_t kind,uint64_t raw) {
+    KtValue v={.tag=kind};
+    switch (kind) {
+    case KT_UNIT: case KT_INT: memcpy(&v.u.i,&raw,sizeof raw); break;
+    case KT_FLOAT: memcpy(&v.u.f,&raw,sizeof raw); break;
+    case KT_REF: memcpy(&v.u.p,&raw,sizeof raw); break;
+    }
+    return v;
+}
+static int entry_live(const Entry *e) { return (e->hash_and_live&ENTRY_LIVE)!=0; }
+static uint64_t entry_hash(const Entry *e) { return e->hash_and_live&ENTRY_HASH_MASK; }
+static KtValue entry_key(const Page *p,const Entry *e) { return unpack_value(p->key_kind,e->key_raw); }
+static KtValue entry_value(const Page *p,const Entry *e) { return unpack_value(p->val_kind,e->val_raw); }
 static Entry *entries(Page *p) { return (Entry *)(p+1); }
 static const Entry *centries(const Page *p) { return (const Entry *)(p+1); }
 static uint32_t *indices(Page *p) { return (uint32_t *)(entries(p)+p->entry_cap); }
@@ -335,15 +401,23 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
             f(c,p,a);
         } break;
     case KT_SCAN_STORAGE: { KtStorage *s=(KtStorage *)h; f(c,(KtHeader *)s->lease,a); break; }
-    case KT_SCAN_DICT: f(c,(KtHeader *)((KtDict *)h)->page,a); break;
+    case KT_SCAN_DICT: {
+        KtDict *d=(KtDict *)h;
+        f(c,&d->page->h,a); f(c,(KtHeader *)&d->ord->h,a); break;
+    }
     case KT_SCAN_PAGE: {
         Page *p=(Page *)h;
-        for (uint32_t i=0;i<p->used;i++) if (entries(p)[i].live) {
-            visit_val(c,entries(p)[i].key,f,a); visit_val(c,entries(p)[i].value,f,a);
+        for (uint32_t i=0;i<p->used;i++) if (entry_live(&entries(p)[i])) {
+            visit_val(c,entry_key(p,&entries(p)[i]),f,a);
+            visit_val(c,entry_value(p,&entries(p)[i]),f,a);
         }
         break;
     }
-    case KT_SCAN_SORTED: f(c,(KtHeader *)((KtSortedDict *)h)->node,a); break;
+    case KT_SCAN_SORTED: {
+        KtSortedDict *d=(KtSortedDict *)h;
+        f(c,&d->node->h,a); f(c,(KtHeader *)&d->ord->h,a); break;
+    }
+    case KT_SCAN_ORD: f(c,((KtOrd *)h)->data_owner,a); break;
     case KT_SCAN_NODE: {
         Node *n=(Node *)h;
         for (unsigned i=0;i<nkeys(n);i++) visit_val(c,key_at(n,i),f,a);
@@ -370,7 +444,7 @@ static void destroy(KtCtx *c,Block *work) {
         Block *b=work; work=b->link;
         KtHeader *h=(KtHeader *)((unsigned char *)b+64);
         scan(c,h,drop_visit,&work);
-        if (h->desc_id==KT_D_STORAGE) mem_free(c,((KtStorage *)h)->data);
+        /* Inline data is freed with its header; external data belongs to its owner. */
         mem_free(c,h);
     }
 }
@@ -426,12 +500,14 @@ KtStorage *kt_storage_new(KtCtx *c,uint16_t dtype,const void *src,size_t bytes) 
         (dtype==KT_DTYPE_STRING && !utf8(src,bytes)) ||
         (dtype!=KT_DTYPE_F64 && dtype!=KT_DTYPE_STRING && dtype!=KT_DTYPE_BYTES))
         kt_trap(c,KT_ERR_INVALID,0,"storage");
-    KtStorage *s=(KtStorage *)cell(c,sizeof *s,KT_D_STORAGE,0);
+    KtStorage *s=(KtStorage *)cell(c,sum(c,sizeof *s,bytes),KT_D_STORAGE,0);
     s->lease=NULL; s->bytes=s->capacity=bytes; s->epoch=0; s->borrows=0;
-    s->dtype=dtype; s->flags=0; s->data=mem_new(c,bytes);
+    s->dtype=dtype; s->flags=KT_STORAGE_INLINE; s->data=(unsigned char *)s+sizeof *s;
     if (dtype==KT_DTYPE_F64) {
-        double *p=s->data; const double *q=src;
-        for (size_t i=0;i<bytes/8;i++) p[i]=q[i];
+        double *p=s->data; const unsigned char *q=src;
+        for (size_t i=0;i<bytes/8;i++) {
+            double v; memcpy(&v,q+i*sizeof v,sizeof v); p[i]=v;
+        }
     } else if (bytes) memcpy(s->data,src,bytes);
     return s;
 }
@@ -441,16 +517,19 @@ const double *kt_array_f64(const KtStorage *s,size_t *n) {
     return s->data;
 }
 int kt_storage_donatable(const KtStorage *s) {
-    return kt_unique(&s->h) && !s->borrows && (!s->lease ||
-        (kt_unique(&s->lease->h) && !s->lease->released && !s->lease->fence &&
-         s->lease->epoch==s->epoch && (s->lease->flags&KT_LEASE_EXCLUSIVE)));
+    if (!s || !kt_unique(&s->h) || s->borrows) return 0;
+    if (s->flags&KT_STORAGE_INLINE) return 1;
+    return s->lease && kt_unique(&s->lease->h) && !s->lease->released &&
+           !s->lease->fence && s->lease->epoch==s->epoch &&
+           (s->lease->flags&KT_LEASE_EXCLUSIVE) &&
+           !(s->lease->flags&KT_LEASE_IMMUTABLE);
 }
 KtShape *kt_shape_new(KtCtx *c,uint32_t n,const int64_t *dims,const int64_t *strides) {
     KtShape *s=(KtShape *)cell(c,sum(c,sizeof *s,mul(c,n,16)),KT_D_SHAPE,0);
     s->ndim=n; s->reserved=0;
     for (uint32_t i=0;i<n;i++) {
         if (dims[i]<0) kt_trap(c,KT_ERR_INVALID,0,"negative dimension");
-        s->dims_strides[i]=dims[i]; s->dims_strides[n+i]=strides[i];
+        s->dims_strides[i]=dims[i]; s->dims_strides[(size_t)n+(size_t)i]=strides[i];
     } return s;
 }
 KtTensor *kt_tensor_new(KtCtx *c,KtStorage *s,KtShape *shape,uint64_t offset) {
@@ -458,7 +537,7 @@ KtTensor *kt_tensor_new(KtCtx *c,KtStorage *s,KtShape *shape,uint64_t offset) {
     int empty=0;
     for (uint32_t i=0;i<shape->ndim;i++) if (!shape->dims_strides[i]) empty=1;
     for (uint32_t i=0;i<shape->ndim && !empty;i++) {
-        int64_t stride=shape->dims_strides[shape->ndim+i];
+        int64_t stride=shape->dims_strides[(size_t)shape->ndim+(size_t)i];
         uint64_t mag=stride<0?0-(uint64_t)stride:(uint64_t)stride;
         uint64_t d=(uint64_t)shape->dims_strides[i]-1;
         uint64_t extent=mul(c,mul(c,mag,d),elem);
@@ -537,10 +616,20 @@ static uint64_t hash(const KtCtx *c,const KtOrd *o,KtValue v) {
 
 #define EMPTY UINT32_MAX
 #define DELETED (UINT32_MAX-1)
+KtOrd *kt_ord_new(KtCtx *c,KtKeyKind kind,KtCompare compare,KtHash h,
+                  const void *data,KtHeader *data_owner) {
+    if ((unsigned)kind>KT_KEY_GENERIC || (kind==KT_KEY_GENERIC && !compare))
+        kt_trap(c,KT_ERR_INVALID,0,"Ord kind");
+    KtOrd *o=(KtOrd *)cell(c,sizeof *o,KT_D_ORD,0);
+    o->kind=kind; o->cmp=compare; o->hash=h; o->data=data; o->data_owner=data_owner;
+    kt_retain(c,data_owner);
+    return o;
+}
 static int ordered(const KtOrd *o) { return o->kind==KT_KEY_GENERIC && !o->hash; }
-static Page *page_new(KtCtx *c,uint32_t ec,uint32_t ic) {
+static Page *page_new(KtCtx *c,uint32_t ec,uint32_t ic,uint8_t key_kind,uint8_t val_kind) {
     Page *p=(Page *)cell(c,sum(c,sizeof(Page),sum(c,mul(c,ec,sizeof(Entry)),mul(c,ic,4))),KT_D_PAGE,0);
     p->live=p->used=p->occupied=0; p->entry_cap=ec; p->index_cap=ic;
+    p->key_kind=key_kind; p->val_kind=val_kind;
     for (uint32_t i=0;i<ic;i++) indices(p)[i]=EMPTY;
     return p;
 }
@@ -552,9 +641,9 @@ static Probe probe(const Page *p,const KtOrd *o,KtValue key,uint64_t h) {
         uint32_t lo=0,hi=p->live;
         while (lo<hi) {
             uint32_t m=lo+(hi-lo)/2;
-            if (cmp(o,page_entry(p,idx[m])->key,key)<0) lo=m+1; else hi=m;
+            if (cmp(o,entry_key(p,page_entry(p,idx[m])),key)<0) lo=m+1; else hi=m;
         }
-        if (lo<p->live && !cmp(o,page_entry(p,idx[lo])->key,key)) return (Probe){idx[lo],lo};
+        if (lo<p->live && !cmp(o,entry_key(p,page_entry(p,idx[lo])),key)) return (Probe){idx[lo],lo};
         return (Probe){EMPTY,lo};
     }
     uint32_t mask=p->index_cap-1,slot=(uint32_t)h&mask,tomb=EMPTY;
@@ -564,7 +653,7 @@ static Probe probe(const Page *p,const KtOrd *o,KtValue key,uint64_t h) {
         if (id==DELETED) { if (tomb==EMPTY) tomb=slot; }
         else {
             const Entry *e=page_entry(p,id);
-            if (e->hash==h && !cmp(o,e->key,key)) return (Probe){id,slot};
+            if (entry_hash(e)==h && !cmp(o,entry_key(p,e),key)) return (Probe){id,slot};
         }
         slot=(slot+1)&mask;
     }
@@ -579,11 +668,12 @@ static void page_append(Page *p,const KtOrd *o,Probe q,Entry e) {
     idx[q.slot]=id; ++p->live;
 }
 static void page_replace(KtCtx *c,Page *p,uint32_t id,KtValue k,KtValue v) {
-    Entry *e=&entries(p)[id]; kt_value_drop(c,k); kt_value_drop(c,e->value); e->value=v;
+    Entry *e=&entries(p)[id]; kt_value_drop(c,k); kt_value_drop(c,entry_value(p,e));
+    e->val_raw=raw_value(v);
 }
 static void page_erase(KtCtx *c,Page *p,const KtOrd *o,Probe q) {
-    Entry *e=&entries(p)[q.id]; kt_value_drop(c,e->key); kt_value_drop(c,e->value);
-    e->live=0; --p->live;
+    Entry *e=&entries(p)[q.id]; kt_value_drop(c,entry_key(p,e)); kt_value_drop(c,entry_value(p,e));
+    e->hash_and_live=0; --p->live;
     uint32_t *idx=indices(p);
     if (ordered(o)) {
         memmove(idx+q.slot,idx+q.slot+1,(p->live-q.slot)*sizeof *idx);
@@ -591,32 +681,46 @@ static void page_erase(KtCtx *c,Page *p,const KtOrd *o,Probe q) {
     } else idx[q.slot]=DELETED;
 }
 static Page *page_clone(KtCtx *c,Page *p) {
-    Page *q=page_new(c,p->entry_cap,p->index_cap);
+    Page *q=page_new(c,p->entry_cap,p->index_cap,p->key_kind,p->val_kind);
     q->live=p->live; q->used=p->used; q->occupied=p->occupied;
     memcpy(entries(q),entries(p),p->used*sizeof(Entry));
     memcpy(indices(q),indices(p),p->index_cap*sizeof(uint32_t));
-    for (uint32_t i=0;i<q->used;i++) if (entries(q)[i].live) {
-        kt_value_retain(c,entries(q)[i].key); kt_value_retain(c,entries(q)[i].value);
+    for (uint32_t i=0;i<q->used;i++) if (entry_live(&entries(q)[i])) {
+        kt_value_retain(c,entry_key(q,&entries(q)[i]));
+        kt_value_retain(c,entry_value(q,&entries(q)[i]));
     }
     return q;
 }
 static Page *page_rebuild(KtCtx *c,Page *p,const KtOrd *o,uint32_t ec,uint32_t ic) {
-    Page *q=page_new(c,ec,ic);
+    Page *q=page_new(c,ec,ic,p->key_kind,p->val_kind);
     for (uint32_t i=0;i<p->used;i++) {
-        Entry e=entries(p)[i]; if (!e.live) continue;
-        kt_value_retain(c,e.key); kt_value_retain(c,e.value);
-        page_append(q,o,probe(q,o,e.key,e.hash),e);
+        Entry e=entries(p)[i];
+        if (!entry_live(&e)) continue;
+        KtValue k=entry_key(p,&e);
+        kt_value_retain(c,k); kt_value_retain(c,entry_value(p,&e));
+        page_append(q,o,probe(q,o,k,entry_hash(&e)),e);
     }
     kt_drop(c,&p->h); return q;
 }
-KtDict *kt_dict_new(KtCtx *c,const KtOrd *o) {
+KtDict *kt_dict_new(KtCtx *c,const KtOrd *o,uint32_t key_kind,uint32_t val_kind) {
+    if (!o || key_kind>KT_REF || val_kind>KT_REF ||
+        (unsigned)o->kind>KT_KEY_GENERIC ||
+        (o->kind==KT_KEY_INT && key_kind!=KT_INT) ||
+        (o->kind==KT_KEY_FLOAT && key_kind!=KT_FLOAT) ||
+        ((o->kind==KT_KEY_STRING || o->kind==KT_KEY_BYTES) && key_kind!=KT_REF) ||
+        (o->kind==KT_KEY_GENERIC && !o->cmp))
+        kt_trap(c,KT_ERR_INVALID,0,"dict kind");
     KtDict *d=(KtDict *)cell(c,sizeof *d,KT_D_DICT,0);
-    d->ord=o; d->index_kind=ordered(o); d->page=page_new(c,4,8); return d;
+    d->ord=o; d->index_kind=ordered(o); d->key_kind=key_kind; d->val_kind=val_kind;
+    kt_retain(c,(KtHeader *)&o->h);
+    d->page=page_new(c,4,8,d->key_kind,d->val_kind); return d;
 }
 static KtDict *dict_mut(KtCtx *c,KtDict *d) {
     if (!kt_unique(&d->h)) {
         KtDict *n=(KtDict *)cell(c,sizeof *n,KT_D_DICT,0);
         n->ord=d->ord; n->index_kind=d->index_kind; n->page=d->page;
+        n->key_kind=d->key_kind; n->val_kind=d->val_kind;
+        kt_retain(c,(KtHeader *)&n->ord->h);
         kt_retain(c,&n->page->h); kt_drop(c,&d->h); d=n;
     }
     if (!kt_unique(&d->page->h)) {
@@ -629,7 +733,9 @@ static uint32_t twice(KtCtx *c,uint32_t x) {
     return x*2;
 }
 KtDict *kt_dict_put(KtCtx *c,KtDict *d,KtValue k,KtValue v) {
-    uint64_t h=d->index_kind?0:hash(c,d->ord,k);
+    if (k.tag!=d->key_kind || v.tag!=d->val_kind)
+        kt_trap(c,KT_ERR_INVALID,0,"dict entry kind");
+    uint64_t h=d->index_kind?0:hash(c,d->ord,k)&ENTRY_HASH_MASK;
     Probe q=probe(d->page,d->ord,k,h);
     d=dict_mut(c,d);
     Page *p=d->page;
@@ -643,44 +749,58 @@ KtDict *kt_dict_put(KtCtx *c,KtDict *d,KtValue k,KtValue v) {
         d->page=p=page_rebuild(c,p,d->ord,ec,ic);
         q=probe(p,d->ord,k,h);
     }
-    page_append(p,d->ord,q,(Entry){1,h,k,v}); return d;
+    page_append(p,d->ord,q,(Entry){raw_value(k),raw_value(v),h|ENTRY_LIVE}); return d;
 }
 KtDict *kt_dict_remove(KtCtx *c,KtDict *d,KtValue k) {
-    Probe q=probe(d->page,d->ord,k,d->index_kind?0:hash(c,d->ord,k));
+    if (k.tag!=d->key_kind) return d;
+    Probe q=probe(d->page,d->ord,k,d->index_kind?0:hash(c,d->ord,k)&ENTRY_HASH_MASK);
     if (q.id==EMPTY) return d;
     d=dict_mut(c,d); page_erase(c,d->page,d->ord,q); return d;
 }
 int kt_dict_get(const KtCtx *c,const KtDict *d,KtValue k,KtValue *v) {
-    Probe q=probe(d->page,d->ord,k,d->index_kind?0:hash(c,d->ord,k));
+    if (k.tag!=d->key_kind) return 0;
+    Probe q=probe(d->page,d->ord,k,d->index_kind?0:hash(c,d->ord,k)&ENTRY_HASH_MASK);
     if (q.id==EMPTY) return 0;
-    if (v) *v=page_entry(d->page,q.id)->value;
+    if (v) *v=entry_value(d->page,page_entry(d->page,q.id));
     return 1;
 }
 size_t kt_dict_size(const KtDict *d) { return d->page->live; }
 int kt_dict_next(const KtDict *d,size_t *pos,KtValue *k,KtValue *v) {
     while (*pos<d->page->used) {
         const Entry *e=page_entry(d->page,(uint32_t)(*pos)++);
-        if (e->live) { if (k) *k=e->key; if (v) *v=e->value; return 1; }
+        if (entry_live(e)) {
+            if (k) *k=entry_key(d->page,e);
+            if (v) *v=entry_value(d->page,e);
+            return 1;
+        }
     } return 0;
 }
-static int default_value_cmp(KtValue a,KtValue b) {
+static int ord_compatible(const KtOrd *a,const KtOrd *b) {
+    if (a==b) return 1;
+    if (!a || !b || a->kind!=b->kind) return 0;
+    if (a->kind!=KT_KEY_GENERIC) return 1;
+    return a->cmp==b->cmp && a->data==b->data;
+}
+static int default_value_cmp(KtCtx *c,KtValue a,KtValue b) {
     if (a.tag!=b.tag) return ucmp(a.tag,b.tag);
     switch (a.tag) {
     case KT_UNIT: return 0;
     case KT_INT: return (a.u.i>b.u.i)-(a.u.i<b.u.i);
     case KT_FLOAT: return ucmp(kt_float_order(a.u.f),kt_float_order(b.u.f));
-    case KT_REF: return a.u.p!=b.u.p;
-    } return 1;
+    case KT_REF: kt_trap(c,KT_ERR_INVALID,0,"missing ref value comparator");
+    } kt_trap(c,KT_ERR_INVALID,0,"value tag");
 }
-static int default_value_eq_cmp(KtValue a,KtValue b) {
+static int default_value_eq_cmp(KtCtx *c,KtValue a,KtValue b) {
     if (a.tag==KT_FLOAT && b.tag==KT_FLOAT) return a.u.f==b.u.f?0:1;
-    return default_value_cmp(a,b);
+    return default_value_cmp(c,a,b);
 }
-int kt_dict_eq(const KtCtx *c,const KtDict *a,const KtDict *b,KtCompare eq,const void *data) {
-    if (a->page->live!=b->page->live) return 0;
+int kt_dict_eq(KtCtx *c,const KtDict *a,const KtDict *b,KtCompare eq,const void *data) {
+    if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible dict Ord");
+    if (a->key_kind!=b->key_kind || a->val_kind!=b->val_kind ||
+        a->page->live!=b->page->live) return 0;
     size_t pos=0; KtValue k,v,w;
     while (kt_dict_next(a,&pos,&k,&v))
-        if (!kt_dict_get(c,b,k,&w) || (eq?eq(v,w,data):default_value_eq_cmp(v,w))) return 0;
+        if (!kt_dict_get(c,b,k,&w) || (eq?eq(v,w,data):default_value_eq_cmp(c,v,w))) return 0;
     return 1;
 }
 
@@ -846,12 +966,14 @@ static Insert insert(KtCtx *c,const KtOrd *o,Node *n,KtValue k,KtValue v) {
 }
 KtSortedDict *kt_sorted_new(KtCtx *c,const KtOrd *o) {
     KtSortedDict *d=(KtSortedDict *)cell(c,sizeof *d,KT_D_SORTED,0);
-    d->ord=o; d->size=0; d->node=node_new(c,o,0,4); return d;
+    d->ord=o; d->size=0; kt_retain(c,(KtHeader *)&o->h);
+    d->node=node_new(c,o,0,4); return d;
 }
 static KtSortedDict *sorted_mut(KtCtx *c,KtSortedDict *d) {
     if (!kt_unique(&d->h)) {
         KtSortedDict *q=(KtSortedDict *)cell(c,sizeof *q,KT_D_SORTED,0);
-        q->ord=d->ord; q->size=d->size; q->node=d->node; kt_retain(c,&q->node->h);
+        q->ord=d->ord; q->size=d->size; q->node=d->node;
+        kt_retain(c,(KtHeader *)&q->ord->h); kt_retain(c,&q->node->h);
         kt_drop(c,&d->h); return q;
     } return d;
 }
@@ -962,24 +1084,26 @@ int kt_sorted_max(const KtSortedDict *d,KtValue *k,KtValue *v) {
     if (v) *v=values(n)[n->count-1];
     return 1;
 }
-int kt_sorted_cmp(const KtSortedDict *a,const KtSortedDict *b,KtCompare vcmp,const void *data) {
+int kt_sorted_cmp(KtCtx *c,const KtSortedDict *a,const KtSortedDict *b,KtCompare vcmp,const void *data) {
+    if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible sorted Ord");
     KtSortedIter ia,ib; kt_sorted_iter(a,&ia); kt_sorted_iter(b,&ib);
     KtValue k,v,k2,v2;
     for (;;) {
         int x=kt_sorted_next(&ia,&k,&v),y=kt_sorted_next(&ib,&k2,&v2);
         if (!x || !y) return x-y;
         int r=cmp(a->ord,k,k2); if (r) return r;
-        r=vcmp?vcmp(v,v2,data):default_value_cmp(v,v2); if (r) return r;
+        r=vcmp?vcmp(v,v2,data):default_value_cmp(c,v,v2); if (r) return r;
     }
 }
 
-int kt_sorted_eq(const KtSortedDict *a,const KtSortedDict *b,KtCompare eq,const void *data) {
+int kt_sorted_eq(KtCtx *c,const KtSortedDict *a,const KtSortedDict *b,KtCompare eq,const void *data) {
+    if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible sorted Ord");
     if (a->size!=b->size) return 0;
     KtSortedIter ia,ib; kt_sorted_iter(a,&ia); kt_sorted_iter(b,&ib);
     KtValue k,v,k2,v2;
     while (kt_sorted_next(&ia,&k,&v)) {
         if (!kt_sorted_next(&ib,&k2,&v2) || cmp(a->ord,k,k2) ||
-            (eq?eq(v,v2,data):default_value_eq_cmp(v,v2))) return 0;
+            (eq?eq(v,v2,data):default_value_eq_cmp(c,v,v2))) return 0;
     }
     return 1;
 }
@@ -993,6 +1117,14 @@ void kt_prompt_push(KtCtx *c,KtPrompt *p,uint64_t label,KtEvidence ev,KtValue st
     *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL};
     c->prompts=p;
 }
+KtPrompt *kt_prompt_find(const KtCtx *c,uint64_t label_key,size_t skip_depth) {
+    for (KtPrompt *p=c->prompts;p;p=p->parent) {
+        if (p->label_key!=label_key) continue;
+        if (!skip_depth) return p;
+        --skip_depth;
+    }
+    return NULL;
+}
 KtValue kt_prompt_take(KtCtx *c,KtPrompt *p) {
     if (!p->occupied) kt_trap(c,KT_ERR_INVALID,0,"empty state");
     p->occupied=0; return p->state_slot;
@@ -1002,7 +1134,10 @@ void kt_prompt_resume(KtCtx *c,KtPrompt *p,KtValue v,KtValue state,KtValue *out)
     p->state_slot=state; p->occupied=1; *out=v; c->status=K_OK;
 }
 void kt_abort_set(KtCtx *c,KtPrompt *p,uint32_t op,KtHeader *packet) {
-    if (c->status!=K_OK) kt_trap(c,KT_ERR_INVALID,0,"pending status");
+    if (c->status!=K_OK || !p) kt_trap(c,KT_ERR_INVALID,0,"pending status");
+    int live=0;
+    for (KtPrompt *q=c->prompts;q;q=q->parent) if (q==p) { live=1; break; }
+    if (!live) kt_trap(c,KT_ERR_INVALID,0,"inactive abort target");
     c->abort=(KtAbort){p,p->generation,op,packet}; c->status=K_ABORT;
 }
 KtHeader *kt_abort_claim(KtCtx *c,KtPrompt *p,uint32_t *op) {
@@ -1025,6 +1160,8 @@ KtValue kt_tape_fold(KtCtx *c,KtPrompt *p,KtValue v) {
 }
 void kt_prompt_pop(KtCtx *c,KtPrompt *p) {
     if (c->prompts!=p) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
+    if (c->status==K_ABORT && c->abort.target==p)
+        kt_trap(c,KT_ERR_INVALID,0,"popped pending abort target");
     while (p->tape) {
         KtTape *t=p->tape; p->tape=t->next;
         for (size_t i=0;i<t->n;i++) kt_value_drop(c,t->caps[i]);

@@ -784,6 +784,9 @@ pub enum PatKind {
     Tuple(Vec<Pat>),
     /// `{x, y = p, ..}`; `None` sub-pattern means field punning.
     Record(Vec<(String, Option<Pat>, NodeId)>, bool),
+    /// `Config { host, port = p, .. }`: a named-field struct or variant
+    /// pattern (`None` sub-pattern means punning; `true` means `..`).
+    Struct(Path, Vec<(String, Option<Pat>, NodeId)>, bool),
 }
 
 impl Pat {
@@ -802,7 +805,7 @@ impl Pat {
                 p.collect_binders(out);
             }
             PatKind::Ctor(_, ps) | PatKind::Tuple(ps) => ps.iter().for_each(|p| p.collect_binders(out)),
-            PatKind::Record(fs, _) => {
+            PatKind::Record(fs, _) | PatKind::Struct(_, fs, _) => {
                 for (name, p, id) in fs {
                     match p {
                         Some(p) => p.collect_binders(out),

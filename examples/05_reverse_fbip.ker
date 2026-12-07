@@ -1,32 +1,32 @@
 // Flagship (e): Perceus FBIP in-place list reversal & memory reuse verification.
 // On a uniquely owned list, `reverse_acc` reuses every Cons cell in place (0 fresh cons allocations!).
 
-pub fn build_list(n: Int, acc: List[Int]) -> List[Int]
+@total pub fn build_list(n: Int, acc: List[Int]) -> List[Int]
   requires n >= 0
   decreases n
 {
   if n == 0 { acc } else { build_list(n - 1, Cons(n, acc)) }
 }
 
-pub fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
+@total pub fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
   match xs {
     Nil => acc,
     Cons(h, t) => reverse_acc(t, Cons(h, acc)),
   }
 }
 
-pub fn reverse(xs: List[Int]) -> List[Int] {
+@total pub fn reverse(xs: List[Int]) -> List[Int] {
   reverse_acc(xs, Nil)
 }
 
-pub fn list_sum(xs: List[Int], acc: Int) -> Int {
+@total pub fn list_sum(xs: List[Int], acc: Int) -> Int {
   match xs {
     Nil => acc,
     Cons(h, t) => list_sum(t, acc + h),
   }
 }
 
-pub fn list_len(xs: List[Int], acc: Int) -> Int {
+@total pub fn list_len(xs: List[Int], acc: Int) -> Int {
   match xs {
     Nil => acc,
     Cons(_, t) => list_len(t, acc + 1),

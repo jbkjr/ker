@@ -70,6 +70,12 @@ pub struct Typed {
     /// Use of a generalized local `fn` (expression id) → the types its
     /// quantified variables take there (in `local_schemes` order).
     pub local_insts: HashMap<NodeId, Vec<Ty>>,
+    /// Effect elaboration (PLAN_V1 §1.2, skip-depth 1): call expression →
+    /// labels its callee's row is lifted past over a rigid tail (`Mask[L]`).
+    pub masks: HashMap<NodeId, Vec<String>>,
+    /// Call expression → labels contracted at the call site (`Dup[L]`:
+    /// the instantiated row repeats a label the ambient row has once).
+    pub dups: HashMap<NodeId, Vec<String>>,
     pub subst: Subst,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -249,6 +255,7 @@ struct PendingMatch<'r> {
     ctx: Option<EffCtx>,
     span: Span,
     source: SourceId,
+    div: DivCtx,
 }
 
 struct PendingIrrefutable<'r> {
@@ -258,6 +265,15 @@ struct PendingIrrefutable<'r> {
     ctx: Option<EffCtx>,
     source: SourceId,
     what: &'static str,
+    div: DivCtx,
+}
+
+/// The definition a deferred check belongs to, for hidden `Diverge`.
+#[derive(Clone, Copy)]
+struct DivCtx {
+    def: Option<DefId>,
+    infer: bool,
+    total: bool,
 }
 
 #[derive(Clone)]
@@ -280,7 +296,48 @@ struct SigInfo {
     row_inferred: bool,
     givens: Vec<(TraitId, Ty)>,
     wanted_bounds: Vec<(TraitId, Ty, Span)>,
+    /// Built-in predicates from the signature's bounds (`OneShot[e]`, ...).
+    preds: Vec<Pred>,
     scope: HashMap<String, Ty>,
+    /// Hidden `Diverge` (PLAN_V1 §1.3): may the body's divergence be
+    /// inferred into the row (an unmarked private `fn`)?
+    div_infer: bool,
+    /// `@total`: D1 must prove termination.
+    total: bool,
+}
+
+/// A row-weakening obligation queued while the ambient tail was still
+/// flexible (PLAN_V1 §1.2): the callee's rigid tail `tail` must end up as
+/// the ambient tail; the labels in front of it at that point are masked.
+#[derive(Clone)]
+struct TailGoal {
+    amb_var: u32,
+    tail: Ty,
+    /// Unconsumed ambient labels in front of `amb_var` at the call.
+    front: Vec<String>,
+    call: Option<NodeId>,
+    span: Span,
+    source: SourceId,
+}
+
+/// An unannotated handler of a parametric effect whose type arguments are
+/// still open: the instances performed in its body (three-valued label
+/// matching resolves them at the end of the `handle`).
+struct OpenHandler {
+    label: String,
+    args: Vec<Ty>,
+    seen: Vec<(Vec<Ty>, Span)>,
+}
+
+/// Effects performed inside a region that must be `OneShot` (a handler
+/// clause of a non-`multi` operation, or the body, `return` and `finally`
+/// of a handler with `finally`), as written at each call: labels and any
+/// rigid tail. `depth` is the number of enclosing handlers when the region
+/// began; effects handled by inner handlers are not collected.
+struct Collector {
+    depth: usize,
+    labels: Vec<(String, Span)>,
+    tails: Vec<(Ty, Span)>,
 }
 
 pub struct Infer<'r> {
@@ -309,6 +366,25 @@ pub struct Infer<'r> {
     fn_has_fn: HashMap<TypeId, bool>,
     let_vars: Vec<Ty>,
     reported_too_large: bool,
+    // v0.2a effects.
+    tail_goals: Vec<TailGoal>,
+    open_handlers: Vec<OpenHandler>,
+    collectors: Vec<Collector>,
+    /// Labels of the handlers enclosing the current expression.
+    handled: Vec<String>,
+    /// Built-in predicates waiting to be checked, with their use site.
+    pending_preds: Vec<(Pred, Span, SourceId)>,
+    /// Built-in predicates the current definition may assume.
+    pred_givens: Vec<Pred>,
+    /// The current definition may infer `Diverge` into its row.
+    div_infer: bool,
+    /// The current definition is `@total`.
+    total: bool,
+    /// Unmarked private definitions whose body needs `Diverge`.
+    needs_div: HashSet<DefId>,
+    /// Restrict `Flex` type expressions to type variables already in scope
+    /// (local annotations: `_` asks for inference).
+    strict_tvs: bool,
 }
 
 pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
@@ -336,6 +412,16 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         fn_has_fn: HashMap::new(),
         let_vars: Vec::new(),
         reported_too_large: false,
+        tail_goals: Vec::new(),
+        open_handlers: Vec::new(),
+        collectors: Vec::new(),
+        handled: Vec::new(),
+        pending_preds: Vec::new(),
+        pred_givens: Vec::new(),
+        div_infer: false,
+        total: false,
+        needs_div: HashSet::new(),
+        strict_tvs: false,
     };
     inf.init_tables();
     inf.check_coherence();
@@ -389,6 +475,7 @@ impl<'r> Infer<'r> {
             if !e.params.is_empty() {
                 self.s.set_label_arity(&e.label, e.params.len());
             }
+            self.s.set_label_arity(&instanced_label(&e.label), e.params.len() + 1);
         }
         // Review S1: check every alias body once (malformed arity inside an
         // alias is an error even when the alias is never used).
@@ -397,7 +484,7 @@ impl<'r> Infer<'r> {
                 continue;
             }
             let mut scope: HashMap<String, Ty> = HashMap::new();
-            for (p, k) in al.params.iter().zip(alias_param_kinds(al)) {
+            for (p, k) in al.params.iter().zip(al.param_kinds.clone()) {
                 let v = self.s.fresh(k);
                 scope.insert(p.clone(), v);
             }
@@ -415,7 +502,7 @@ impl<'r> Infer<'r> {
             let fields: Vec<Ty> = c.fields.iter().map(|f| self.texpr_in(f, m, &mut scope, Mode::Fixed)).collect();
             let result = Ty::Con(TyCon::Adt(c.type_id), gens);
             let ty = if fields.is_empty() { result } else { Ty::Fn(fields, Box::new(result), Box::new(Ty::RowEmpty)) };
-            self.out.ctor_schemes.push(Scheme { kinds: vec![Kind::Type; ti.params.len()], names: ti.params.clone(), bounds: vec![], ty });
+            self.out.ctor_schemes.push(Scheme { kinds: vec![Kind::Type; ti.params.len()], names: ti.params.clone(), bounds: vec![], preds: vec![], ty });
         }
         // Operations.
         for o in &r.ops {
@@ -442,7 +529,7 @@ impl<'r> Infer<'r> {
             let ret = self.texpr_in(&o.sig.ret, e.module, &mut scope, Mode::Fixed);
             let eff_args: Vec<Ty> = (0..e.params.len()).map(|i| Ty::Gen(i as u32)).collect();
             let row = Ty::RowExt(e.label.clone(), eff_args, Box::new(Ty::RowEmpty));
-            self.out.op_schemes.push(Scheme { kinds, names, bounds: vec![], ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
+            self.out.op_schemes.push(Scheme { kinds, names, bounds: vec![], preds: vec![], ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
         }
         // Builtins.
         for b in &r.builtins {
@@ -454,13 +541,21 @@ impl<'r> Infer<'r> {
                 scope.insert(v.clone(), Ty::Gen(names.len() as u32));
                 names.push(v);
             }
-            let ty = self.texpr_in(&te, r.std_module, &mut scope, Mode::Fixed);
+            // Builtins are total: their own row carries no hidden `Diverge`
+            // (closed callback parameters still do).
+            let ty = match self.texpr_in(&te, r.std_module, &mut scope, Mode::Fixed) {
+                Ty::Fn(p, ret, row) => {
+                    let (ls, t) = row.row_parts();
+                    Ty::Fn(p, ret, Box::new(Ty::row(ls.into_iter().filter(|(l, _)| l != DIVERGE).collect(), t)))
+                }
+                other => other,
+            };
             let bounds = b
                 .bounds
                 .iter()
                 .filter_map(|(tr, v)| Some((r.trait_named(tr)?, scope.get(*v)?.clone())))
                 .collect();
-            self.out.builtin_schemes.push(Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, ty });
+            self.out.builtin_schemes.push(Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty });
         }
         // Trait methods.
         for t in &r.traits {
@@ -487,11 +582,16 @@ impl<'r> Infer<'r> {
                 }
                 let params: Vec<Ty> = m.params.iter().map(|(_, pt)| self.texpr_in(pt, t.module, &mut scope, Mode::Fixed)).collect();
                 let ret = self.texpr_in(&m.ret, t.module, &mut scope, Mode::Fixed);
-                let row = match &m.row {
+                let mut row = match &m.row {
                     Some(rw) => self.row_in(rw, t.module, &mut scope, Mode::Fixed),
                     None => Ty::RowEmpty,
                 };
-                self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
+                // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked trait method
+                // may diverge; `@total` promises termination.
+                if !m.attrs.iter().any(|a| a.kind == AttrKind::Total) {
+                    row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
+                }
+                self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], preds: vec![], ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
             }
         }
         // Impl heads.
@@ -512,7 +612,7 @@ impl<'r> Infer<'r> {
                         Some((t, self.texpr_in(&b.ty, imp.module, &mut scope, Mode::Fixed)))
                     })
                     .collect();
-                self.out.impl_heads.insert(imp.id, Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, ty: head });
+                self.out.impl_heads.insert(imp.id, Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty: head });
             }
         }
         // D2: negatively recursive types; D3: self-referential effects. Both
@@ -652,12 +752,19 @@ impl<'r> Infer<'r> {
                 _ => None,
             };
             if mode != Mode::Fixed && have.is_some_and(|k| k != kind) {
-                let (was, now) = if kind == Kind::Row { ("a type", "an effect/record row") } else { ("an effect/record row", "a type") };
+                let (was, now) = (have.unwrap().describe(), kind.describe());
                 self.error("E_KIND_MISMATCH", span, format!("`{}` is used as {} here, but it is {} elsewhere in this signature.", name, now, was)).hint =
                     Some("Use different names for type variables and row variables (for example `a` for a type and `e` for effects).".into());
                 return Ty::Error;
             }
             return t.clone();
+        }
+        if mode == Mode::Flex && self.strict_tvs {
+            // A local annotation may only mention the definition's own type
+            // variables; `_` asks for an inferred type.
+            let msg = format!("The type variable `{}` is not bound here: local annotations can only use the type variables of the enclosing signature.", name);
+            self.error("E_UNBOUND_TYPE_VAR", span, msg).hint = Some(format!("Write `_` to let the checker infer this type, or add `{}` to the function's signature.", name));
+            return Ty::Error;
         }
         let t = match mode {
             Mode::Flex => self.s.fresh(kind),
@@ -665,6 +772,14 @@ impl<'r> Infer<'r> {
             Mode::Fixed => Ty::Error,
         };
         scope.insert(name.to_string(), t.clone());
+        t
+    }
+
+    /// A local annotation (`let x: T`, lambda parameters, `e : T`).
+    fn texpr_local(&mut self, te: &TypeExpr) -> Ty {
+        let prev = std::mem::replace(&mut self.strict_tvs, true);
+        let t = self.texpr(te);
+        self.strict_tvs = prev;
         t
     }
 
@@ -677,8 +792,14 @@ impl<'r> Infer<'r> {
         }
         match te {
             TypeExpr::Var(v, span) => self.tyvar(v, scope, mode, Kind::Type, *span),
-            // `_` (v0.2a; rejected by resolve until local inference lands).
-            TypeExpr::Infer(_) => Ty::Error,
+            // `_`: a type left for inference.
+            TypeExpr::Infer(span) => match mode {
+                Mode::Flex | Mode::Rigid => self.s.fresh_ty(),
+                Mode::Fixed => {
+                    self.error_in(m, "E_INFER_IN_DECLARATION", *span, "`_` (an inferred type) can't appear in a type declaration.").hint = Some("Write the type out.".into());
+                    Ty::Error
+                }
+            },
             TypeExpr::Tuple(items, _) => {
                 if items.is_empty() {
                     Ty::unit()
@@ -686,18 +807,24 @@ impl<'r> Infer<'r> {
                     Ty::Tuple(items.iter().map(|i| self.texpr_depth(i, m, scope, mode, depth + 1)).collect())
                 }
             }
-            TypeExpr::Fn { params, ret, row, .. } => {
+            TypeExpr::Fn { params, ret, row, is_total, .. } => {
                 let p = params.iter().map(|i| self.texpr_depth(i, m, scope, mode, depth + 1)).collect();
                 let r = self.texpr_depth(ret, m, scope, mode, depth + 1);
+                // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked function type
+                // with no row, `(a) -> b`, may diverge (`! {Diverge}`); a
+                // written row (`! e`, `! {FS}`) is preserved exactly and
+                // `total (a) -> b` is `! {}`.
+                let row_written = row.is_some();
                 let row = match row {
                     Some(rw) => self.row_in(rw, m, scope, mode),
                     None => Ty::RowEmpty,
                 };
+                let row = if *is_total || row_written { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
                 Ty::Fn(p, Box::new(r), Box::new(row))
             }
             TypeExpr::Record { fields, rest, span } => {
                 let tail = match rest {
-                    Some(v) => self.tyvar(v, scope, mode, Kind::Row, *span),
+                    Some(v) => self.tyvar(v, scope, mode, Kind::RecordRow, *span),
                     None => Ty::RowEmpty,
                 };
                 let labels: Vec<(String, Vec<Ty>)> = fields.iter().map(|(n, t)| (field_label(n), vec![self.texpr_depth(t, m, scope, mode, depth + 1)])).collect();
@@ -706,21 +833,22 @@ impl<'r> Infer<'r> {
             TypeExpr::Named { path, args: arg_exprs, span } => {
                 // Review S11: an alias parameter used as an effect/record row
                 // takes a row variable, not a type.
-                let row_params: Vec<bool> = match self.r.lookup_type(m, path) {
-                    Some(TypeRef::Alias(a)) => alias_param_kinds(&self.r.aliases[a.index()]).into_iter().map(|k| k == Kind::Row).collect(),
+                let row_params: Vec<Kind> = match self.r.lookup_type(m, path) {
+                    Some(TypeRef::Alias(a)) => self.r.aliases[a.index()].param_kinds.clone(),
                     _ => vec![],
                 };
                 let mut args: Vec<Ty> = Vec::with_capacity(arg_exprs.len());
                 for (i, a) in arg_exprs.iter().enumerate() {
-                    if row_params.get(i).copied().unwrap_or(false) {
+                    if let Some(rk) = row_params.get(i).copied().filter(|k| k.is_row()) {
                         match a {
-                            TypeExpr::Var(v, vspan) => args.push(self.tyvar(v, scope, mode, Kind::Row, *vspan)),
+                            TypeExpr::Var(v, vspan) => args.push(self.tyvar(v, scope, mode, rk, *vspan)),
                             other => {
                                 let TypeRef::Alias(al) = self.r.lookup_type(m, path).unwrap() else { unreachable!() };
                                 let al = &self.r.aliases[al.index()];
                                 let msg = format!(
-                                    "The parameter `{}` of `{}` is an effect/record row, but `{}` is a type.",
+                                    "The parameter `{}` of `{}` is {}, but `{}` is a type.",
                                     al.params[i],
+                                    rk.describe(),
                                     al.name,
                                     crate::fmt::type_to_string(other)
                                 );
@@ -743,16 +871,7 @@ impl<'r> Infer<'r> {
                             self.error_in(m, "E_TYPE_ARITY", *span, msg);
                             return Ty::Error;
                         }
-                        let con = match ti.builtin {
-                            Some(BuiltinType::Int) => TyCon::Int,
-                            Some(BuiltinType::Float) => TyCon::Float,
-                            Some(BuiltinType::Bool) => TyCon::Bool,
-                            Some(BuiltinType::String) => TyCon::String,
-                            Some(BuiltinType::Unit) => TyCon::Unit,
-                            Some(BuiltinType::Array) => TyCon::Array,
-                            Some(BuiltinType::Map) => TyCon::Map,
-                            None => TyCon::Adt(tid),
-                        };
+                        let con = ti.builtin.map(|b| b.tycon()).unwrap_or(TyCon::Adt(tid));
                         Ty::Con(con, args)
                     }
                     Some(TypeRef::Alias(a)) => {
@@ -778,14 +897,18 @@ impl<'r> Infer<'r> {
     }
 
     fn row_in(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode) -> Ty {
-        let tail = match &rw.rest {
-            Some(v) => self.tyvar(v, scope, mode, Kind::Row, rw.span),
+        self.row_in_depth(rw, m, scope, mode, 0)
+    }
+
+    fn row_in_depth(&mut self, rw: &RowExpr, m: usize, scope: &mut HashMap<String, Ty>, mode: Mode, depth: usize) -> Ty {
+        let mut tail = match &rw.rest {
+            Some(v) => self.tyvar(v, scope, mode, Kind::EffectRow, rw.span),
             None => Ty::RowEmpty,
         };
         let mut labels = Vec::new();
         for l in &rw.labels {
             if let Some(e) = self.r.lookup_effect(m, &l.name) {
-                let args: Vec<Ty> = l.args.iter().map(|a| self.texpr_in(a, m, scope, mode)).collect();
+                let mut args: Vec<Ty> = l.args.iter().map(|a| self.texpr_in(a, m, scope, mode)).collect();
                 let ei = self.r.effect(e);
                 if args.len() != ei.params.len() {
                     // Review S12: `effect E[a]` must be written `E[T]` in rows.
@@ -793,7 +916,58 @@ impl<'r> Infer<'r> {
                     self.error_in(m, "E_TYPE_ARITY", l.span, msg);
                     continue;
                 }
-                labels.push((ei.label.clone(), args));
+                let label = match &l.instance {
+                    // `E@s`: the instance is the last argument.
+                    Some(inst) => {
+                        args.push(self.texpr_in(inst, m, scope, mode));
+                        instanced_label(&ei.label)
+                    }
+                    None => ei.label.clone(),
+                };
+                labels.push((label, args));
+            } else if let Some(a) = self.r.lookup_row_alias(m, &l.name) {
+                // Row alias: splice its labels (and tail) in.
+                if self.r.cyclic_row_aliases.contains(&a) || l.instance.is_some() || depth > 32 {
+                    continue;
+                }
+                let info = self.r.row_alias(a).clone();
+                if info.params.len() != l.args.len() {
+                    let msg = format!("The row alias `{}` takes {} argument(s), but I see {}.", info.name, info.params.len(), l.args.len());
+                    self.error_in(m, "E_TYPE_ARITY", l.span, msg);
+                    continue;
+                }
+                let mut uses = Vec::new();
+                row_var_uses(&info.row, &mut uses);
+                for lab in &info.row.labels {
+                    lab.args.iter().for_each(|t| type_var_uses(t, &mut uses));
+                }
+                let kinds = param_kinds_from(&info.params, &uses);
+                let mut inner: HashMap<String, Ty> = HashMap::new();
+                for ((p, k), a) in info.params.iter().zip(kinds).zip(&l.args) {
+                    let t = match (k.is_row(), a) {
+                        (true, TypeExpr::Var(v, vspan)) => self.tyvar(v, scope, mode, Kind::EffectRow, *vspan),
+                        (true, other) => {
+                            let msg = format!("The parameter `{}` of `{}` is an effect row, but `{}` is a type.", p, info.name, crate::fmt::type_to_string(other));
+                            self.error_in(m, "E_KIND_MISMATCH", other.span(), msg);
+                            Ty::Error
+                        }
+                        (false, a) => self.texpr_in(a, m, scope, mode),
+                    };
+                    inner.insert(p.clone(), t);
+                }
+                let expanded = self.row_in_depth(&info.row, info.module, &mut inner, Mode::Fixed, depth + 1);
+                let (ls, t) = expanded.row_parts();
+                labels.extend(ls);
+                match (&tail, t) {
+                    (_, Ty::RowEmpty) => {}
+                    (Ty::RowEmpty, t) => tail = t,
+                    (_, t) => {
+                        if self.s.unify(&tail, &t).is_err() {
+                            let msg = format!("The row alias `{}` brings its own row tail, which conflicts with this row's tail.", info.name);
+                            self.error_in(m, "E_KIND_MISMATCH", l.span, msg);
+                        }
+                    }
+                }
             }
         }
         Ty::row(labels, tail)
@@ -815,6 +989,9 @@ impl<'r> Infer<'r> {
         for (tr, t) in &sc.bounds {
             self.wanted.push(Wanted { tr: *tr, ty: t.instantiate(&args), span, source: self.source, origin: Origin::Use(origin.to_string()) });
         }
+        for p in &sc.preds {
+            self.pending_preds.push((p.map(&mut |t| t.instantiate(&args)), span, self.source));
+        }
         let ty = sc.ty.instantiate(&args);
         if open {
             self.open_row(ty)
@@ -830,7 +1007,7 @@ impl<'r> Infer<'r> {
             Ty::Fn(p, r, row) => {
                 let (labels, tail) = row.row_parts();
                 if tail == Ty::RowEmpty {
-                    let fresh = self.s.fresh_row();
+                    let fresh = self.s.fresh_erow();
                     Ty::Fn(p, r, Box::new(Ty::row(labels, fresh)))
                 } else {
                     Ty::Fn(p, r, row)
@@ -908,7 +1085,7 @@ impl<'r> Infer<'r> {
                         None => self.s.fresh_ty(),
                     })
                     .collect();
-                let (ret, row, row_inferred) = match &f.ret {
+                let (ret, mut row, row_inferred) = match &f.ret {
                     Some(t) => {
                         let ret = self.texpr_in(t, m, &mut scope, mode);
                         let row = match &f.row {
@@ -917,14 +1094,34 @@ impl<'r> Infer<'r> {
                         };
                         (ret, row, false)
                     }
-                    None => (self.s.fresh_ty(), self.s.fresh_row(), true),
+                    None => (self.s.fresh_ty(), self.s.fresh_erow(), true),
                 };
+                // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked `pub fn`
+                // declares that it may diverge (never inferred across the
+                // module boundary); an unmarked private `fn` has it inferred
+                // from its body (D1 within the module); `@total` adds none
+                // and D1 must prove termination.
+                let total = f.attrs.iter().any(|a| a.kind == AttrKind::Total);
+                let div_infer = !total && !di.is_pub;
+                if !total && di.is_pub {
+                    row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
+                }
                 let mut givens = Vec::new();
                 let mut wanted_bounds = Vec::new();
+                let mut preds = Vec::new();
                 for b in &f.bounds {
                     if let Some(tr) = r.lookup_trait(m, &b.trait_name) {
-                        let t = self.texpr_in(&b.ty, m, &mut scope, mode);
-                        if rigid {
+                        // The built-in predicates are kind-general: a bare
+                        // variable keeps the kind the signature gave it
+                        // (`OneShot[e]` over a row, `Send[a]` over a type).
+                        let general = r.trait_(tr).builtin_pred.is_some();
+                        let t = match &b.ty {
+                            TypeExpr::Var(name, _) if general && scope.contains_key(name) => scope[name].clone(),
+                            _ => self.texpr_in(&b.ty, m, &mut scope, mode),
+                        };
+                        if let Some(bp) = r.trait_(tr).builtin_pred {
+                            preds.push(builtin_pred(bp, t));
+                        } else if rigid {
                             givens.push((tr, t));
                         } else {
                             wanted_bounds.push((tr, t, b.span));
@@ -950,13 +1147,14 @@ impl<'r> Infer<'r> {
                             }
                         });
                     }
-                    let sc = self.generalize_rigid(&fty, &givens, &rigid_vars);
+                    let mut sc = self.generalize_rigid(&fty, &givens, &rigid_vars);
+                    sc.preds = preds.iter().map(|p| p.map(&mut |t| gen_rigid(t, &rigid_vars))).collect();
                     self.pre_schemes.insert(d, (sc.clone(), rigid_vars.clone()));
                     self.out.schemes.insert(d, sc);
                 } else {
                     self.mono.insert(d, fty);
                 }
-                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred, givens, wanted_bounds, scope });
+                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred, givens, wanted_bounds, preds, scope, div_infer, total });
             }
             DefKind::ImplMethod => {
                 let f = r.fn_decl(d).unwrap();
@@ -1012,7 +1210,9 @@ impl<'r> Infer<'r> {
                 let sc = self.generalize_rigid(&fty, &givens, &rigid_vars);
                 self.pre_schemes.insert(d, (sc.clone(), rigid_vars.clone()));
                 self.out.schemes.insert(d, sc);
-                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], scope });
+                // An impl method has its trait method's row: it may diverge
+                // only when the trait method is unmarked.
+                self.sigs.insert(d, SigInfo { params, ret, row, row_inferred: false, givens, wanted_bounds: vec![], preds: vec![], scope, div_infer: false, total: false });
             }
             DefKind::Let => {
                 let ItemKind::Let(l) = &r.item(d).kind else { return };
@@ -1052,7 +1252,7 @@ impl<'r> Infer<'r> {
                 _ => "t".into(),
             })
             .collect();
-        Scheme { kinds, names, bounds: bounds.iter().map(|(t, b)| (*t, b.map_vars(&mut map.clone()))).collect(), ty: ty.map_vars(&mut map.clone()) }
+        Scheme { kinds, names, bounds: bounds.iter().map(|(t, b)| (*t, b.map_vars(&mut map.clone()))).collect(), preds: vec![], ty: ty.map_vars(&mut map.clone()) }
     }
 
     fn infer_def(&mut self, d: DefId) {
@@ -1065,6 +1265,9 @@ impl<'r> Infer<'r> {
                 let Some(sig) = self.sigs.get(&d).cloned() else { return };
                 self.tvs = sig.scope.clone();
                 self.givens = sig.givens.clone();
+                self.pred_givens = sig.preds.clone();
+                self.div_infer = sig.div_infer;
+                self.total = sig.total;
                 for (tr, t, span) in &sig.wanted_bounds {
                     self.wanted.push(Wanted { tr: *tr, ty: t.clone(), span: *span, source: self.source, origin: Origin::Bound });
                 }
@@ -1076,6 +1279,10 @@ impl<'r> Infer<'r> {
                     local: false,
                 });
                 self.fn_body(f, &sig.params, &sig.ret, DivKey::Def(d));
+                self.resolve_tail_goals();
+                self.check_pending_preds();
+                self.div_infer = false;
+                self.total = false;
                 if let Some(reason) = self.div.get(&DivKey::Def(d)) {
                     self.out.div_reasons.insert(d, reason.message.clone());
                 }
@@ -1086,18 +1293,22 @@ impl<'r> Infer<'r> {
                 self.ambient = Ty::RowEmpty;
                 self.ctx.push(EffCtx::Let(l.name.clone()));
                 self.expr(&l.value, Some(&t));
+                self.resolve_tail_goals();
+                self.check_pending_preds();
                 self.out.def_types.insert(d, t);
             }
             DefKind::Test => {
                 let ItemKind::Test(t) = &r.item(d).kind else { return };
-                self.ambient = Ty::row(vec![("Div".into(), vec![])], Ty::RowEmpty);
+                self.ambient = Ty::row(vec![(DIVERGE.into(), vec![])], Ty::RowEmpty);
                 self.ctx.push(EffCtx::Test(t.name.clone()));
                 self.block(&t.body, None);
+                self.resolve_tail_goals();
+                self.check_pending_preds();
                 self.out.def_types.insert(d, Ty::unit());
             }
             DefKind::Prop => {
                 let ItemKind::Prop(p) = &r.item(d).kind else { return };
-                self.ambient = Ty::row(vec![("Div".into(), vec![])], Ty::RowEmpty);
+                self.ambient = Ty::row(vec![(DIVERGE.into(), vec![])], Ty::RowEmpty);
                 self.ctx.push(EffCtx::Prop(p.name.clone()));
                 let mut params = Vec::new();
                 for prm in &p.params {
@@ -1112,6 +1323,8 @@ impl<'r> Infer<'r> {
                     params.push(t);
                 }
                 self.block(&p.body, Some(&Ty::bool()));
+                self.resolve_tail_goals();
+                self.check_pending_preds();
                 self.out.def_types.insert(d, Ty::Fn(params, Box::new(Ty::bool()), Box::new(Ty::RowEmpty)));
             }
             _ => {}
@@ -1134,7 +1347,7 @@ impl<'r> Infer<'r> {
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
-            self.require_div(&reason.message, reason.span, "add `! {Div}` to the signature, or a `decreases` clause with a measure that shrinks on every call");
+            self.require_div(&reason.message, reason.span, "remove `@total` (or let the function diverge), or add a `decreases` clause with a measure that shrinks on every call");
         }
         for c in &f.contracts {
             self.contract_recursion(f, c, key);
@@ -1204,25 +1417,54 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// May a missing `Diverge` be inferred into the current definition's
+    /// row (an unmarked private `fn`, at its own top level)?
+    fn div_inferable(&self) -> bool {
+        self.div_infer && matches!(self.ctx.last(), Some(EffCtx::Fn { local: false, .. }))
+    }
+
     fn require_div(&mut self, message: &str, span: Span, fix: &str) {
-        let row = Ty::RowExt("Div".into(), vec![], Box::new(self.s.fresh_row()));
-        let amb = self.ambient.clone();
-        if self.s.unify(&row, &amb).is_err() {
-            let (code, msg, repair) = match self.ctx.last().cloned() {
-                Some(EffCtx::Fn { ret_end, row: declared, .. }) => {
-                    let repair = self.row_repair(ret_end, declared.as_ref(), &["Div".to_string()]);
-                    ("E_DIVERGENCE", format!("{} This function is declared total (no `Div` in its effects).", message), repair)
-                }
-                Some(EffCtx::Contract(k)) => ("E_IMPURE_CONTRACT", format!("{} Contracts (`{}`) must be pure and total.", message, k.as_str()), None),
-                Some(EffCtx::Assert) => ("E_IMPURE_CONTRACT", format!("{} Assertions must be pure and total.", message), None),
-                Some(EffCtx::Let(n)) => ("E_DIVERGENCE", format!("{} The constant `{}` must be total.", message, n), None),
-                _ => ("E_DIVERGENCE", message.to_string(), None),
-            };
-            let d = self.error(code, span, msg);
-            d.hint = Some(format!("To fix this, {}.", fix));
-            if let Some(rp) = repair {
-                d.repairs.push(rp);
+        let z = self.s.zonk(&self.ambient);
+        let (labels, tail) = z.row_parts();
+        if labels.iter().any(|(l, _)| l == DIVERGE) {
+            return;
+        }
+        if let Ty::Var(v) = tail {
+            let fresh = self.s.fresh_erow();
+            self.s.bind_var(v, Ty::RowExt(DIVERGE.into(), vec![], Box::new(fresh)));
+            return;
+        }
+        if self.div_inferable() {
+            if let Some(d) = self.def {
+                self.needs_div.insert(d);
             }
+            return;
+        }
+        let (code, msg, repair) = match self.ctx.last().cloned() {
+            Some(EffCtx::Fn { local: false, .. }) if self.total => {
+                let repair = self.def.and_then(|d| self.r.fn_decl(d)).and_then(|f| f.attrs.iter().find(|a| a.kind == AttrKind::Total)).map(|a| RepairEdit {
+                    description: "remove `@total` (the function may diverge)".into(),
+                    start: a.span.start,
+                    end: a.span.end + 1,
+                    replacement: String::new(),
+                    required_digest: String::new(),
+                    applicability: "maybe-incorrect".into(),
+                });
+                ("E_NOT_TOTAL", format!("{} This function is marked `@total`, so it must always finish.", message), repair)
+            }
+            Some(EffCtx::Fn { ret_end, row: declared, .. }) => {
+                let repair = self.row_repair(ret_end, declared.as_ref(), &[DIVERGE.to_string()]);
+                ("E_DIVERGENCE", format!("{} This function is declared total (no `Diverge` in its effects).", message), repair)
+            }
+            Some(EffCtx::Contract(k)) => ("E_IMPURE_CONTRACT", format!("{} Contracts (`{}`) must be pure and total.", message, k.as_str()), None),
+            Some(EffCtx::Assert) => ("E_IMPURE_CONTRACT", format!("{} Assertions must be pure and total.", message), None),
+            Some(EffCtx::Let(n)) => ("E_DIVERGENCE", format!("{} The constant `{}` must be total.", message, n), None),
+            _ => ("E_DIVERGENCE", message.to_string(), None),
+        };
+        let d = self.error(code, span, msg);
+        d.hint = Some(format!("To fix this, {}.", fix));
+        if let Some(rp) = repair {
+            d.repairs.push(rp);
         }
     }
 
@@ -1262,23 +1504,177 @@ impl<'r> Infer<'r> {
 
     /// The current computation performs `row`; it must fit the ambient row.
     fn use_effects(&mut self, row: &Ty, span: Span, what: &str) {
+        self.use_effects_at(row, span, what, None, true);
+    }
+
+    /// Record the effects of `row` in every active `OneShot` region
+    /// (labels handled by handlers inside the region are not collected).
+    fn collect(&mut self, row: &Ty, span: Span) {
+        if self.collectors.is_empty() {
+            return;
+        }
+        let (labels, tail) = self.s.zonk(row).row_parts();
+        for c in self.collectors.iter_mut() {
+            let inner: Vec<&String> = self.handled[c.depth.min(self.handled.len())..].iter().collect();
+            for (l, _) in &labels {
+                if !inner.contains(&l) {
+                    c.labels.push((l.clone(), span));
+                }
+            }
+            if let Ty::Rigid(_) = tail {
+                c.tails.push((tail.clone(), span));
+            }
+        }
+    }
+
+    /// Row weakening `row <= ambient` with effect elaboration (PLAN_V1
+    /// §1.2): labels match by three-valued matching (identical, apart or
+    /// undetermined); a repeated label contracts onto one ambient label
+    /// (`Dup[L]`); a rigid callee tail is lifted past the ambient labels in
+    /// front of it (`Mask[L]`), and the obligation is queued while the
+    /// ambient tail is still flexible. Returns the labels that don't fit.
+    fn weaken(&mut self, callee: &Ty, amb: &Ty, span: Span, call: Option<NodeId>) -> Vec<String> {
+        let (cl, ct) = self.s.zonk(callee).row_parts();
+        let (mut al, mut at) = self.s.zonk(amb).row_parts();
+        let mut consumed = vec![false; al.len()];
+        let mut missing = Vec::new();
+        let mut dups = Vec::new();
+        for (l, args) in &cl {
+            let args: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
+            if l == DIVERGE {
+                // `Diverge` is idempotent.
+                if al.iter().any(|(x, _)| x == DIVERGE) {
+                    continue;
+                }
+            } else {
+                let cands: Vec<usize> = (0..al.len()).filter(|j| al[*j].0 == *l).collect();
+                // An unannotated handler of this effect (its instance still
+                // open) catches every instance performed inside it, unless a
+                // nearer handler takes exactly this instance; it then checks
+                // that it saw only one (`close_handler`).
+                let open_j = cands.iter().copied().find(|j| self.open_handlers.iter().any(|h| h.label == *l && h.args.iter().map(|a| self.s.zonk(a)).collect::<Vec<_>>() == al[*j].1));
+                let pick = cands
+                    .iter()
+                    .copied()
+                    .find(|j| !consumed[*j] && open_j.is_none_or(|o| *j < o) && self.s.identical(&args, &al[*j].1))
+                    .or(open_j)
+                    .or_else(|| cands.iter().copied().find(|j| !consumed[*j] && !self.s.args_apart(&args, &al[*j].1)));
+                let dup = if pick.is_none() { cands.iter().copied().find(|j| !self.s.args_apart(&args, &al[*j].1)) } else { None };
+                if let Some(j) = pick.or(dup) {
+                    if pick.is_some() {
+                        consumed[j] = true;
+                    } else {
+                        dups.push(label_base(l).0.to_string());
+                    }
+                    let target = al[j].1.clone();
+                    if !self.s.identical(&args, &target) {
+                        // Undetermined: an open handler collects the
+                        // instance; otherwise the arguments unify.
+                        let s = &self.s;
+                        match self.open_handlers.iter_mut().rev().find(|h| h.label == *l && h.args.iter().map(|a| s.zonk(a)).collect::<Vec<_>>() == target) {
+                            Some(h) => h.seen.push((args.clone(), span)),
+                            None => {
+                                if self.s.unify_args(&args, &target).is_err() {
+                                    missing.push(label_base(l).0.to_string());
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // No ambient label: extend a flexible ambient tail.
+            if let Ty::Var(v) = at {
+                let fresh = self.s.fresh_erow();
+                self.s.bind_var(v, Ty::RowExt(l.clone(), args.clone(), Box::new(fresh.clone())));
+                al.push((l.clone(), args));
+                consumed.push(true);
+                at = fresh;
+                continue;
+            }
+            if l == DIVERGE && self.div_inferable() {
+                if let Some(d) = self.def {
+                    self.needs_div.insert(d);
+                }
+                continue;
+            }
+            missing.push(label_base(l).0.to_string());
+        }
+        let front: Vec<String> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE).map(|((l, _), _)| label_base(l).0.to_string()).collect();
+        let mut masks = Vec::new();
+        match &ct {
+            Ty::RowEmpty | Ty::Error => {}
+            Ty::Var(v) if at == ct => {
+                let _ = v;
+                masks = front;
+            }
+            Ty::Var(_) => {
+                // A flexible callee tail takes the rest of the ambient row
+                // (unification: no masking).
+                let rest: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|(_, c)| !**c).map(|(x, _)| x.clone()).collect();
+                let _ = self.s.unify(&ct, &Ty::row(rest, at.clone()));
+            }
+            _ => {
+                if at == ct {
+                    masks = front;
+                } else if let Ty::Var(av) = at {
+                    self.tail_goals.push(TailGoal { amb_var: av, tail: ct.clone(), front, call, span, source: self.source });
+                } else {
+                    missing.push(self.show_row(&ct));
+                }
+            }
+        }
+        if let Some(id) = call {
+            if !masks.is_empty() {
+                self.out.masks.entry(id).or_default().extend(masks);
+            }
+            if !dups.is_empty() {
+                self.out.dups.entry(id).or_default().extend(dups);
+            }
+        }
+        missing
+    }
+
+    /// Discharge queued tail obligations: the ambient tail becomes the
+    /// callee's rigid tail and every label in front of it is masked.
+    fn resolve_tail_goals(&mut self) {
+        let goals = std::mem::take(&mut self.tail_goals);
+        for g in goals {
+            let (labels, tail) = self.s.zonk(&Ty::Var(g.amb_var)).row_parts();
+            let ok = if tail == g.tail {
+                true
+            } else if let Ty::Var(v) = tail {
+                self.s.unify(&Ty::Var(v), &g.tail).is_ok()
+            } else {
+                false
+            };
+            if !ok {
+                self.source = g.source;
+                let msg = format!("This call may perform any effect in `{}`, but the effects available here are fixed and don't include them.", self.show_row(&g.tail));
+                self.error("E_UNHANDLED_EFFECT", g.span, msg).hint = Some(format!("Allow `{}` in the enclosing row (`! {{... | {}}}`).", self.show_row(&g.tail), self.show_row(&g.tail)));
+                continue;
+            }
+            let mut masks = g.front;
+            masks.extend(labels.into_iter().filter(|(l, _)| l != DIVERGE).map(|(l, _)| label_base(&l).0.to_string()));
+            if let (Some(id), false) = (g.call, masks.is_empty()) {
+                self.out.masks.entry(id).or_default().extend(masks);
+            }
+        }
+    }
+
+    /// `use_effects` for a call: `collect` records the effects in active
+    /// `OneShot` regions (not for `resume`, whose latent row is excluded).
+    fn use_effects_at(&mut self, row: &Ty, span: Span, what: &str, call: Option<NodeId>, collect: bool) {
+        if collect {
+            self.collect(row, span);
+        }
         let amb = self.ambient.clone();
-        let saved = self.s.clone();
-        if self.s.unify(row, &amb).is_ok() {
-            return;
-        }
-        self.s = saved;
-        let (needed, _) = self.labels_of(row);
-        let (allowed, _) = self.labels_of(&amb);
-        let mut missing: Vec<String> = needed.iter().filter(|l| !allowed.contains(l)).cloned().collect();
-        missing.dedup();
+        let mut missing = self.weaken(row, &amb, span, call);
         if missing.is_empty() {
-            // Mismatch in effect arguments; fall back to a type error.
-            let msg = format!("`{}` needs effects {}, which don't match the effects available here ({}).", what, self.show_row(row), self.show_row(&amb));
-            self.error("E_EFFECT_MISMATCH", span, msg);
-            let _ = self.s.unify(row, &amb);
             return;
         }
+        missing.dedup();
+        let missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
         let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(" and ");
         let ctx = self.ctx.last().cloned();
         let explain = |l: &str| -> &'static str {
@@ -1287,11 +1683,23 @@ impl<'r> Infer<'r> {
                 "FS" => "reads or writes files",
                 "Clock" => "reads the clock",
                 "Rand" => "uses randomness",
-                "Div" => "might not terminate",
+                "Diverge" => "might not terminate",
                 _ => "performs this effect",
             }
         };
         let why = explain(&missing[0]);
+        if missing.len() == 1 && missing[0] == "Diverge" && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
+            // Hidden `Diverge`: the caller must terminate.
+            let who = match &ctx {
+                Some(EffCtx::Fn { name, .. }) if self.total => format!("`{}` is marked `@total`", name),
+                Some(EffCtx::Fn { name, .. }) => format!("`{}` must terminate", name),
+                Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
+                _ => "this code must terminate".to_string(),
+            };
+            let msg = format!("{}, but it calls `{}`, which might not terminate.", who, what);
+            self.error("E_DIVERGENCE", span, msg).hint = Some(format!("Mark `{}` `@total` (D1 must then prove it terminates), or let the caller diverge.", what));
+            return;
+        }
         match ctx {
             Some(EffCtx::Fn { name, ret_end, row: declared, local }) => {
                 let kind = if declared.is_some() { "only allows the effects it declares" } else { "is declared pure (`-> T` with no `!` means no effects)" };
@@ -1437,6 +1845,11 @@ impl<'r> Infer<'r> {
                 self.instantiate(&sc, e.span, name, true)
             }
             ValueRef::Op(o) => {
+                let eff = r.op(o).effect;
+                if r.effect(eff).is_cap {
+                    let msg = format!("`{}` is an operation of the capability effect `{}`, so it is performed through a named handler: `h.{}(...)`.", name, r.effect(eff).name, r.op(o).name);
+                    self.error("E_CAP_OPERATION", e.span, msg).hint = Some(format!("Handle `{}` with `handle ... as h {{ ... }}` and call `h.{}(...)` inside.", r.effect(eff).name, r.op(o).name));
+                }
                 let sc = self.out.op_schemes[o.index()].clone();
                 let args: Vec<Ty> = sc.kinds.iter().map(|k| self.s.fresh(*k)).collect();
                 let ty = sc.ty.instantiate(&args);
@@ -1444,7 +1857,7 @@ impl<'r> Infer<'r> {
                 match ty {
                     Ty::Fn(p, rt, row) => {
                         let (labels, _) = row.row_parts();
-                        let fresh = self.s.fresh_row();
+                        let fresh = self.s.fresh_erow();
                         Ty::Fn(p, rt, Box::new(Ty::row(labels, fresh)))
                     }
                     other => other,
@@ -1472,6 +1885,11 @@ impl<'r> Infer<'r> {
             ExprKind::Bool(_) => Ty::bool(),
             ExprKind::Unit => Ty::unit(),
             ExprKind::Var(p) | ExprKind::Ctor(p) => match r.res.get(&e.id).copied() {
+                // First-class `resume`: a continuation (never `Send`).
+                Some(Res::Local(LocalId(b))) if r.clause_op.contains_key(&b) => {
+                    let k = self.out.binder_types.get(&b).cloned().unwrap_or(Ty::Error);
+                    Ty::Con(TyCon::Cont, vec![k])
+                }
                 Some(Res::Local(LocalId(b))) => self.local_use(e, b),
                 Some(Res::Value(v)) => self.value_ref_type(e, v, &p.to_text()),
                 None => Ty::Error,
@@ -1504,8 +1922,11 @@ impl<'r> Infer<'r> {
             }
             ExprKind::Field(base, name, nspan) => {
                 let bt = self.expr(base, None);
+                if let Ty::Con(TyCon::Cap(eff), cargs) = self.s.shallow(&bt) {
+                    return self.cap_op(eff, &cargs, name, *nspan, e);
+                }
                 let ft = self.s.fresh_ty();
-                let rest = self.s.fresh_row();
+                let rest = self.s.fresh_rrow();
                 let want = Ty::Record(Box::new(Ty::RowExt(field_label(name), vec![ft.clone()], Box::new(rest))));
                 if self.s.unify(&want, &bt).is_err() {
                     let bz = self.s.zonk(&bt);
@@ -1580,7 +2001,7 @@ impl<'r> Infer<'r> {
                     self.expr(&a.body, Some(&t));
                     self.scope.truncate(mark);
                 }
-                self.matches.push(PendingMatch { arms, scrut: st, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), span: e.span, source: self.source });
+                self.matches.push(PendingMatch { arms, scrut: st, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), span: e.span, source: self.source, div: self.div_ctx() });
                 t
             }
             ExprKind::Handle(body, h) => self.handle(e, body, h, expected),
@@ -1591,7 +2012,7 @@ impl<'r> Infer<'r> {
             }
             ExprKind::RecordUpdate(base, fields) => {
                 let bt = self.expr(base, expected);
-                let rest = self.s.fresh_row();
+                let rest = self.s.fresh_rrow();
                 let mut labels = Vec::new();
                 let mut tys = Vec::new();
                 for f in fields {
@@ -1628,7 +2049,7 @@ impl<'r> Infer<'r> {
                 Ty::Tuple(tys)
             }
             ExprKind::Ascribe(x, te) => {
-                let t = self.texpr(te);
+                let t = self.texpr_local(te);
                 self.expr(x, Some(&t));
                 t
             }
@@ -1707,7 +2128,9 @@ impl<'r> Infer<'r> {
                                 self.expr(a, Some(p));
                             }
                         }
-                        self.use_effects(&row, e.span, "resume");
+                        // `resume`'s latent row is excluded from `OneShot`
+                        // regions (PLAN_V1 §1.2).
+                        self.use_effects_at(&row, e.span, "resume", None, false);
                         *ret
                     }
                     _ => Ty::Error,
@@ -1771,12 +2194,18 @@ impl<'r> Infer<'r> {
     }
 
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let pmark = self.pending_preds.len();
         let ft = self.expr(callee, None);
+        let callee_preds: Vec<(Pred, Span, SourceId)> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
         let name = match &callee.kind {
             ExprKind::Var(p) | ExprKind::Ctor(p) => p.to_text(),
             _ => "this function".to_string(),
         };
-        let fz = self.s.shallow(&ft);
+        // Calling a first-class continuation runs `resume`.
+        let (fz, is_cont) = match self.s.shallow(&ft) {
+            Ty::Con(TyCon::Cont, a) if a.len() == 1 => (self.s.shallow(&a[0]), true),
+            other => (other, false),
+        };
         let (params, ret, row) = match fz {
             Ty::Fn(p, r, row) => (p, *r, *row),
             Ty::Error => {
@@ -1788,7 +2217,7 @@ impl<'r> Infer<'r> {
             Ty::Var(_) => {
                 let p: Vec<Ty> = args.iter().map(|_| self.s.fresh_ty()).collect();
                 let r = self.expected_or_fresh(expected);
-                let row = self.s.fresh_row();
+                let row = self.s.fresh_erow();
                 let _ = self.s.unify(&ft, &Ty::Fn(p.clone(), Box::new(r.clone()), Box::new(row.clone())));
                 (p, r, row)
             }
@@ -1818,8 +2247,197 @@ impl<'r> Infer<'r> {
                 self.expr(a, Some(p));
             }
         }
-        self.use_effects(&row, e.span, &name);
+        for (p, _, _) in &callee_preds {
+            if let Pred::Send(t) = p {
+                self.send_captures(t, &params, args);
+            }
+        }
+        for (p, sp, src) in callee_preds {
+            self.check_pred(&p, sp, src);
+        }
+        self.use_effects_at(&row, e.span, &name, Some(e.id), !is_cont);
+        if matches!(self.s.shallow(&ret), Ty::Con(TyCon::Never, _)) {
+            // A call that never returns (an `abort` operation) fits any type.
+            return self.expected_or_fresh(expected);
+        }
         ret
+    }
+
+    /// `h.op` on a named handler `h : E@s`: the operation, performing the
+    /// instanced label `E@s`.
+    fn cap_op(&mut self, eff: EffectId, cargs: &[Ty], name: &str, span: Span, e: &'r Expr) -> Ty {
+        let r = self.r;
+        let Some(o) = r.effect(eff).ops.iter().copied().find(|o| r.op(*o).name == name) else {
+            let msg = format!("The capability `{}` has no operation `{}`.", r.effect(eff).name, name);
+            self.error("E_RECORD_FIELD", span, msg);
+            return Ty::Error;
+        };
+        let sc = self.out.op_schemes[o.index()].clone();
+        let np = r.effect(eff).params.len();
+        let mut args: Vec<Ty> = cargs.iter().take(np).cloned().collect();
+        for k in sc.kinds.iter().skip(np) {
+            args.push(self.s.fresh(*k));
+        }
+        let ty = sc.ty.instantiate(&args);
+        let ty = match ty {
+            Ty::Fn(p, rt, _) => {
+                let fresh = self.s.fresh_erow();
+                Ty::Fn(p, rt, Box::new(Ty::RowExt(instanced_label(&r.effect(eff).label), cargs.to_vec(), Box::new(fresh))))
+            }
+            other => other,
+        };
+        self.out.insts.insert(e.id, Inst { target: Target::Value(ValueRef::Op(o)), ty: ty.clone() });
+        ty
+    }
+
+    /// Is the built-in predicate `p` assumed by the current definition?
+    fn pred_given(&self, p: &Pred) -> bool {
+        let z = self.s.zonk(p.subject());
+        self.pred_givens.iter().any(|g| std::mem::discriminant(g) == std::mem::discriminant(p) && self.s.zonk(g.subject()) == z)
+    }
+
+    /// The `multi` operation of the effect behind `label`, if any.
+    fn multi_op(&self, label: &str) -> Option<(String, String)> {
+        let e = self.r.effect_by_label(label_base(label).0)?;
+        let ei = self.r.effect(e);
+        ei.ops.iter().find(|o| self.r.op(**o).sig.op_mod() == OpMod::Multi).map(|o| (ei.name.clone(), self.r.op(*o).name.clone()))
+    }
+
+    fn thread_safe_label(&self, label: &str) -> bool {
+        label == DIVERGE || self.r.effect_by_label(label_base(label).0).is_some_and(|e| self.r.effect(e).thread_safe)
+    }
+
+    /// Check a built-in predicate at a use. `OneShot[e]` closes a still
+    /// flexible tail to the labels actually used (tail closure: it never
+    /// absorbs an ambient `multi` effect).
+    fn check_pred(&mut self, p: &Pred, span: Span, source: SourceId) {
+        let saved = self.source;
+        self.source = source;
+        match p {
+            Pred::OneShot(t) => {
+                let (labels, tail) = self.s.zonk(t).row_parts();
+                for (l, _) in &labels {
+                    if let Some((eff, op)) = self.multi_op(l) {
+                        let msg = format!("This needs `OneShot` effects (each continuation resumed at most once), but `{}` has the `multi` operation `{}`, which may resume more than once.", eff, op);
+                        self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Handle `{}` inside, or move this call out of the `multi` region.", eff));
+                    }
+                }
+                match tail {
+                    Ty::Var(v) => self.s.bind_var(v, Ty::RowEmpty),
+                    Ty::Rigid(_) if !self.pred_given(&Pred::OneShot(tail.clone())) => {
+                        let shown = self.show_row(&tail);
+                        let msg = format!("This needs `OneShot` effects, but `{}` may contain `multi` operations.", shown);
+                        self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Add `where OneShot[{}]` to the signature.", shown));
+                    }
+                    _ => {}
+                }
+            }
+            Pred::ThreadSafe(t) => {
+                let (labels, tail) = self.s.zonk(t).row_parts();
+                for (l, _) in &labels {
+                    if !self.thread_safe_label(l) {
+                        let msg = format!("This needs thread-safe effects, but the capability `{}` is not marked thread-safe.", label_base(l).0);
+                        self.error("E_NOT_THREADSAFE", span, msg).hint = Some("Handle the effect before crossing the thread boundary.".into());
+                    }
+                }
+                if let Ty::Rigid(_) = tail {
+                    if !self.pred_given(&Pred::ThreadSafe(tail.clone())) {
+                        let shown = self.show_row(&tail);
+                        self.error("E_NOT_THREADSAFE", span, format!("This needs thread-safe effects, but `{}` may contain capabilities that aren't.", shown)).hint =
+                            Some(format!("Add `where ThreadSafe[{}]` to the signature.", shown));
+                    }
+                }
+            }
+            Pred::Send(t) => {
+                let z = self.s.zonk(t);
+                if let Some(why) = self.not_send(&z) {
+                    let msg = format!("This value must be `Send` (safe to move to another thread), but {}.", why);
+                    self.error("E_NOT_SEND", span, msg);
+                }
+            }
+            Pred::Data(t) => {
+                let z = self.s.zonk(t);
+                let mut bad = false;
+                z.walk(&mut |x| bad |= matches!(x, Ty::Fn(..) | Ty::Con(TyCon::Cont | TyCon::Cap(_), _)));
+                if bad {
+                    let msg = format!("This needs plain data, but `{}` contains functions, continuations or capabilities.", self.show(&z));
+                    self.error("E_NOT_DATA", span, msg);
+                }
+            }
+            Pred::Trait(..) | Pred::AssocEq(..) => {}
+        }
+        self.source = saved;
+    }
+
+    /// Why a type is not `Send` (sealed auto-trait), if it isn't.
+    fn not_send(&self, t: &Ty) -> Option<String> {
+        let mut why = None;
+        t.walk(&mut |x| {
+            if why.is_some() {
+                return;
+            }
+            match x {
+                Ty::Con(TyCon::Cont, _) => why = Some("it contains a continuation (`resume`)".to_string()),
+                Ty::Con(TyCon::Cap(e), _) if !self.r.effect(*e).thread_safe => why = Some(format!("it contains the thread-affine capability `{}`", self.r.effect(*e).name)),
+                Ty::Fn(_, _, row) => {
+                    for (l, _) in self.s.zonk(row).row_parts().0 {
+                        if !self.thread_safe_label(&l) {
+                            why = Some(format!("it is a closure performing `{}`, which is not thread-safe", label_base(&l).0));
+                            break;
+                        }
+                    }
+                }
+                Ty::Rigid(_) if !self.pred_given(&Pred::Send(x.clone())) => why = Some(format!("`{}` is a type parameter without a `Send` bound", self.s.rigid_name(match x { Ty::Rigid(v) => *v, _ => 0 }))),
+                _ => {}
+            }
+        });
+        why
+    }
+
+    /// `Send` capture analysis: an argument passed where `Send[t]` is
+    /// required must not capture a continuation.
+    fn send_captures(&mut self, t: &Ty, params: &[Ty], args: &[&'r Expr]) {
+        let r = self.r;
+        let zt = self.s.zonk(t);
+        for (a, p) in args.iter().zip(params) {
+            let zp = self.s.zonk(p);
+            let mut hit = zp == zt;
+            zp.walk(&mut |x| hit |= *x == zt);
+            if !hit {
+                continue;
+            }
+            let mut captured = None;
+            crate::totality::visit_expr(a, &mut |y| {
+                if captured.is_some() {
+                    return;
+                }
+                if r.resume_of.contains_key(&y.id) {
+                    captured = Some(y.span);
+                }
+                if let Some(Res::Local(LocalId(b))) = r.res.get(&y.id) {
+                    let cont = r.clause_op.contains_key(b) || self.out.binder_types.get(b).is_some_and(|bt| {
+                        let mut c = false;
+                        self.s.zonk(bt).walk(&mut |z| c |= matches!(z, Ty::Con(TyCon::Cont, _)));
+                        c
+                    });
+                    if cont {
+                        captured = Some(y.span);
+                    }
+                }
+            });
+            if let Some(sp) = captured {
+                self.error("E_NOT_SEND", sp, "This closure must be `Send` (safe to move to another thread), but it captures a continuation (`resume`), which can't leave its handler.").hint =
+                    Some("Resume inside the handler clause instead of capturing the continuation.".into());
+            }
+        }
+    }
+
+    /// Check the predicates still pending at the end of a definition.
+    fn check_pending_preds(&mut self) {
+        let ps = std::mem::take(&mut self.pending_preds);
+        for (p, span, src) in ps {
+            self.check_pred(&p, span, src);
+        }
     }
 
     fn lambda(&mut self, params: &'r [Param], body: &'r Block, expected: Option<&Ty>) -> Ty {
@@ -1831,11 +2449,11 @@ impl<'r> Infer<'r> {
         for (i, p) in params.iter().enumerate() {
             let t = match (&p.ty, &exp) {
                 (Some(te), Some((ep, _, _))) => {
-                    let ann = self.texpr(te);
+                    let ann = self.texpr_local(te);
                     self.unify_at(&ep[i], &ann, p.span);
                     ann
                 }
-                (Some(te), None) => self.texpr(te),
+                (Some(te), None) => self.texpr_local(te),
                 (None, Some((ep, _, _))) => ep[i].clone(),
                 (None, None) => self.s.fresh_ty(),
             };
@@ -1843,7 +2461,7 @@ impl<'r> Infer<'r> {
         }
         let (ret, row) = match &exp {
             Some((_, r, row)) => (r.clone(), row.clone()),
-            None => (self.s.fresh_ty(), self.s.fresh_row()),
+            None => (self.s.fresh_ty(), self.s.fresh_erow()),
         };
         let saved = std::mem::replace(&mut self.ambient, row.clone());
         self.ctx.push(EffCtx::Lambda);
@@ -1872,7 +2490,7 @@ impl<'r> Infer<'r> {
                 Stmt::Let { pat, ty, value, .. } => {
                     let t = match ty {
                         Some(te) => {
-                            let ann = self.texpr(te);
+                            let ann = self.texpr_local(te);
                             self.expr(value, Some(&ann));
                             ann
                         }
@@ -1880,7 +2498,7 @@ impl<'r> Infer<'r> {
                     };
                     self.pat(pat, &t);
                     if !pat.is_irrefutable_syntax() {
-                        self.irrefutable.push(PendingIrrefutable { pat, ty: t, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, what: "let" });
+                        self.irrefutable.push(PendingIrrefutable { pat, ty: t, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "let" });
                     }
                 }
                 Stmt::With { pat: None, expr, .. } => {
@@ -1946,7 +2564,7 @@ impl<'r> Infer<'r> {
         let n = args.len() + 1;
         let params: Vec<Ty> = (0..n).map(|_| self.s.fresh_ty()).collect();
         let ret = self.expected_or_fresh(expected);
-        let row = self.s.fresh_row();
+        let row = self.s.fresh_erow();
         let want = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         if self.s.unify(&ft, &want).is_err() {
             let msg = format!("`with` needs a function whose last parameter is a function, but this is `{}`.", self.show(&ft));
@@ -1961,7 +2579,7 @@ impl<'r> Infer<'r> {
             Ty::Fn(p, r, rw) if p.is_empty() => (*r, *rw),
             other => {
                 let r = self.s.fresh_ty();
-                let rw = self.s.fresh_row();
+                let rw = self.s.fresh_erow();
                 let thunk = Ty::Fn(vec![], Box::new(r.clone()), Box::new(rw.clone()));
                 if self.s.unify(&params[n - 1], &thunk).is_err() && other != Ty::Error {
                     let msg = format!(
@@ -2015,8 +2633,10 @@ impl<'r> Infer<'r> {
                 };
                 (ret, row)
             }
-            None => (self.s.fresh_ty(), self.s.fresh_row()),
+            None => (self.s.fresh_ty(), self.s.fresh_erow()),
         };
+        // Hidden `Diverge`: an unmarked local `fn` may diverge.
+        let row = if f.attrs.iter().any(|a| a.kind == AttrKind::Total) { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         self.bind(f.id, &f.name, fty.clone());
         let saved = std::mem::replace(&mut self.ambient, row);
@@ -2024,6 +2644,7 @@ impl<'r> Infer<'r> {
         self.fn_body(f, &params, &ret, DivKey::Local(f.id));
         self.ctx.pop();
         self.ambient = saved;
+        self.resolve_tail_goals();
         self.generalize_local(f, &fty, n0, mark);
         self.s.trail_end(was_active);
     }
@@ -2112,16 +2733,71 @@ impl<'r> Infer<'r> {
             let _ = name;
             t
         });
+        // A named handler `handle ... as h` mints a fresh skolem instance
+        // `s`: the body sees the capability `h : E@s` and performs the
+        // instanced label `E@s`, which nothing else can name.
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
+        let mut skolem: Option<u32> = None;
+        let (label, label_args) = match effect {
+            Some(eff) => {
+                let ei = r.effect(eff);
+                match &h.as_name {
+                    Some((_, name, _)) => {
+                        let sk = self.s.fresh_rigid(&format!("{}@{}", ei.name, name), Kind::Type);
+                        if let Ty::Rigid(v) = sk {
+                            skolem = Some(v);
+                        }
+                        let mut la = eff_args.clone();
+                        la.push(sk);
+                        (instanced_label(&ei.label), la)
+                    }
+                    None => {
+                        if ei.is_cap {
+                            let msg = format!("`{}` is a capability effect, so its handler must be named: `handle ... as h {{ ... }}`.", ei.name);
+                            self.error("E_CAP_UNNAMED", e.span, msg);
+                        }
+                        (ei.label.clone(), eff_args.clone())
+                    }
+                }
+            }
+            None => (String::new(), vec![]),
+        };
         // Body runs with the handled effect added.
         let inner = match effect {
-            Some(eff) => Ty::RowExt(r.effect(eff).label.clone(), eff_args.clone(), Box::new(outer.clone())),
+            Some(_) => Ty::RowExt(label.clone(), label_args.clone(), Box::new(outer.clone())),
             None => outer.clone(),
         };
         self.ambient = inner;
+        let scope_mark = self.scope.len();
+        if let (Some(eff), Some((id, name, _))) = (effect, &h.as_name) {
+            self.bind(*id, name, Ty::Con(TyCon::Cap(eff), label_args.clone()));
+        }
+        // An unannotated handler of a parametric effect resolves its
+        // instance from what the body performs (ambiguity check below).
+        let opened = effect.is_some() && h.as_name.is_none() && !eff_args.is_empty();
+        if opened {
+            self.open_handlers.push(OpenHandler { label: label.clone(), args: eff_args.clone(), seen: Vec::new() });
+        }
+        let has_finally = h.finally.is_some();
+        if has_finally {
+            self.collectors.push(Collector { depth: self.handled.len() + 1, labels: vec![], tails: vec![] });
+        }
+        self.handled.push(label.clone());
         let bt = self.expr(body, None);
+        self.handled.pop();
+        let body_region = if has_finally { self.collectors.pop() } else { None };
+        self.scope.truncate(scope_mark);
+        if opened {
+            let oh = self.open_handlers.pop().expect("open handler");
+            self.close_handler(e, oh);
+        }
         self.ambient = outer.clone();
         let result = self.expected_or_fresh(expected);
         // Return clause.
+        if has_finally {
+            self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+        }
         match &h.ret {
             Some((p, rb)) => {
                 let mark = self.scope.len();
@@ -2131,7 +2807,7 @@ impl<'r> Infer<'r> {
                 }
                 self.pat(p, &bt);
                 if !p.is_irrefutable_syntax() {
-                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: bt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, what: "return clause" });
+                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: bt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "return clause" });
                 }
                 self.expr(rb, Some(&result));
                 self.scope.truncate(mark);
@@ -2143,6 +2819,7 @@ impl<'r> Infer<'r> {
                 }
             }
         }
+        let ret_region = if has_finally { self.collectors.pop() } else { None };
         // Operation clauses.
         let mut covered: Vec<OpId> = Vec::new();
         for (c, o) in h.clauses.iter().zip(&ops) {
@@ -2152,6 +2829,7 @@ impl<'r> Infer<'r> {
                 self.error("E_DUPLICATE_CLAUSE", c.op.span, msg);
             }
             covered.push(*o);
+            let modifier = r.op(*o).sig.op_mod();
             let sc = self.out.op_schemes[o.index()].clone();
             let np = eff_args.len();
             let mut args = eff_args.clone();
@@ -2170,7 +2848,7 @@ impl<'r> Infer<'r> {
             for (p, t) in c.params.iter().zip(&ptys) {
                 self.pat(p, t);
                 if !p.is_irrefutable_syntax() {
-                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: t.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, what: "handler clause" });
+                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: t.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "handler clause" });
                 }
             }
             let mut kparams = vec![ret_b];
@@ -2180,9 +2858,66 @@ impl<'r> Infer<'r> {
             }
             let kty = Ty::Fn(kparams, Box::new(result.clone()), Box::new(outer.clone()));
             self.out.binder_types.insert(c.resume_id, kty);
+            // A clause of a non-`multi` operation must itself be `OneShot`:
+            // its own effects (not `resume`'s latent row) may not include
+            // `multi` operations (PLAN_V1 §1.2).
+            if modifier != OpMod::Multi {
+                self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+            }
             self.expr(&c.body, Some(&result));
+            if modifier != OpMod::Multi {
+                let region = self.collectors.pop().expect("clause collector");
+                let what = format!("The clause for `{}` (a one-shot `{}` operation)", r.op(*o).name, modifier.as_str());
+                self.check_oneshot_region(region, &what);
+            }
+            if modifier == OpMod::Fun && !tail_resumptive(r, &c.body) {
+                let msg = format!("`{}` is a `fun` operation, so its clause must be tail-resumptive: it must end by calling `resume(...)` exactly once, in tail position.", r.op(*o).name);
+                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint = Some("Declare the operation `ctl` if the clause needs to do more than resume.".into());
+            }
             self.scope.truncate(mark);
         }
+        // `finally`: runs once when the handler is left; the body, the
+        // `return` clause and `finally` itself must be `OneShot`, or a
+        // `multi` effect could run it twice.
+        if let Some(fin) = &h.finally {
+            let mark = self.scope.len();
+            if let Some(p) = &fin.param {
+                let st = state_ty.clone().unwrap_or(Ty::unit());
+                self.pat(p, &st);
+            }
+            self.collectors.push(Collector { depth: self.handled.len(), labels: vec![], tails: vec![] });
+            self.expr(&fin.body, None);
+            let fin_region = self.collectors.pop().expect("finally collector");
+            self.scope.truncate(mark);
+            if let Some(b) = body_region {
+                self.check_oneshot_region(b, "The body of a handler with `finally`");
+            }
+            if let Some(rr) = ret_region {
+                self.check_oneshot_region(rr, "The `return` clause of a handler with `finally`");
+            }
+            self.check_oneshot_region(fin_region, "A `finally` clause");
+        }
+        // Skolem escape: the instance `s` of a named handler may not leave
+        // the `handle` in its result type, the outer environment (older
+        // type variables), closures or effect-label arguments.
+        if let Some(v) = skolem {
+            let mut escaped = mentions_rigid(&self.s.zonk(&result), v) || mentions_rigid(&self.s.zonk(&outer), v);
+            if !escaped {
+                let older: Vec<u32> = self.s.trail_since(trail_mark).iter().copied().filter(|u| *u < n0).collect();
+                escaped = older.iter().any(|u| mentions_rigid(&self.s.zonk(&Ty::Var(*u)), v));
+            }
+            // An enclosing unannotated handler records the instances it
+            // will handle without unifying them yet (`Throw[() -> Int ! {Cap@s}]`).
+            if !escaped {
+                escaped = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| mentions_rigid(&self.s.zonk(a), v))));
+            }
+            if escaped {
+                let name = h.as_name.as_ref().map(|(_, n, _)| n.clone()).unwrap_or_default();
+                let msg = format!("The capability `{}` escapes its `handle`: a value that can still use it (directly, in a closure, or in an effect's type) outlives the handler.", name);
+                self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some(format!("Use `{}` only inside the handled body, and return plain data from it.", name));
+            }
+        }
+        self.s.trail_end(was_trail);
         if let Some(eff) = effect {
             let missing: Vec<OpId> = r.effect(eff).ops.iter().copied().filter(|o| !covered.contains(o)).collect();
             if !missing.is_empty() {
@@ -2217,6 +2952,64 @@ impl<'r> Infer<'r> {
             HandlerInfo { effect, effect_args: eff_args, state_ty, body_ty: bt, result_ty: result.clone(), outer_row: outer },
         );
         result
+    }
+
+    /// Resolve an unannotated handler's instance from the instances its
+    /// body performed: two apart instances are ambiguous.
+    fn close_handler(&mut self, e: &'r Expr, oh: OpenHandler) {
+        let mut groups: Vec<Vec<Ty>> = Vec::new();
+        for (args, _) in &oh.seen {
+            let z: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
+            if !groups.iter().any(|g| self.s.identical(g, &z)) {
+                groups.push(z);
+            }
+        }
+        let mut apart = None;
+        for i in 0..groups.len() {
+            for j in i + 1..groups.len() {
+                if apart.is_none() && self.s.args_apart(&groups[i], &groups[j]) {
+                    apart = Some((i, j));
+                }
+            }
+        }
+        if let Some((i, j)) = apart {
+            let mut pr = TyPrinter::new(self.r, &self.s);
+            let base = label_base(&oh.label).0.to_string();
+            let show = |g: &Vec<Ty>, pr: &mut TyPrinter| format!("{}[{}]", base, g.iter().map(|t| pr.ty(t)).collect::<Vec<_>>().join(", "));
+            let (a, b) = (show(&groups[i], &mut pr), show(&groups[j], &mut pr));
+            let msg = format!("This handler for `{}` is ambiguous: its body performs both `{}` and `{}`, and an unannotated handler handles only one instance.", base, a, b);
+            self.error("E_AMBIGUOUS_HANDLER", e.span, msg).hint = Some("Handle each instance with its own `handle`, or annotate the body so only one instance reaches this handler.".into());
+            return;
+        }
+        for (args, span) in oh.seen {
+            if let Err(err) = self.s.unify_args(&oh.args, &args) {
+                let (a, b) = (Ty::Tuple(oh.args.clone()), Ty::Tuple(args.clone()));
+                self.report_mismatch(&a, &b, span, err);
+            }
+        }
+    }
+
+    /// Report `multi` effects (and rigid tails without `OneShot`) collected
+    /// in a region that must be one-shot.
+    fn check_oneshot_region(&mut self, region: Collector, what: &str) {
+        let mut reported: HashSet<String> = HashSet::new();
+        for (l, span) in region.labels {
+            if let Some((eff, op)) = self.multi_op(&l) {
+                if reported.insert(eff.clone()) {
+                    let msg = format!("{} must be one-shot, but it performs `{}`, whose `multi` operation `{}` may resume more than once.", what, eff, op);
+                    self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Perform `{}` outside this region, or handle it inside.", eff));
+                }
+            }
+        }
+        for (t, span) in region.tails {
+            if !self.pred_given(&Pred::OneShot(t.clone())) {
+                let shown = self.show_row(&t);
+                if reported.insert(shown.clone()) {
+                    let msg = format!("{} must be one-shot, but it may perform any effect in `{}`, including `multi` operations.", what, shown);
+                    self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Add `where OneShot[{}]` to the signature.", shown));
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2273,6 +3066,32 @@ impl<'r> Infer<'r> {
                     self.pat(a, f);
                 }
             }
+            PatKind::Struct(_, fields, _) => {
+                let Some(c) = r.pat_ctor.get(&p.id).copied() else {
+                    for (name, sub, id) in fields {
+                        match sub {
+                            Some(sp) => self.pat(sp, &Ty::Error),
+                            None => self.bind(*id, name, Ty::Error),
+                        }
+                    }
+                    return;
+                };
+                let sc = self.out.ctor_schemes[c.index()].clone();
+                let targs: Vec<Ty> = sc.kinds.iter().map(|k| self.s.fresh(*k)).collect();
+                let (ftys, result) = match sc.ty.instantiate(&targs) {
+                    Ty::Fn(f, res, _) => (f, *res),
+                    other => (vec![], other),
+                };
+                self.unify_at(expected, &result, p.span);
+                let names = r.ctor(c).field_names.clone().unwrap_or_default();
+                for (name, sub, id) in fields {
+                    let t = names.iter().position(|n| n == name).and_then(|i| ftys.get(i).cloned()).unwrap_or(Ty::Error);
+                    match sub {
+                        Some(sp) => self.pat(sp, &t),
+                        None => self.bind(*id, name, t),
+                    }
+                }
+            }
             PatKind::Tuple(items) => {
                 let tys: Vec<Ty> = items.iter().map(|_| self.s.fresh_ty()).collect();
                 self.unify_at(expected, &Ty::Tuple(tys.clone()), p.span);
@@ -2281,7 +3100,7 @@ impl<'r> Infer<'r> {
                 }
             }
             PatKind::Record(fields, rest) => {
-                let tail = if *rest { self.s.fresh_row() } else { Ty::RowEmpty };
+                let tail = if *rest { self.s.fresh_rrow() } else { Ty::RowEmpty };
                 let tys: Vec<Ty> = fields.iter().map(|_| self.s.fresh_ty()).collect();
                 let labels = fields.iter().zip(&tys).map(|((n, _, _), t)| (field_label(n), vec![t.clone()])).collect();
                 self.unify_at(expected, &Ty::Record(Box::new(Ty::row(labels, tail))), p.span);
@@ -2588,6 +3407,38 @@ impl<'r> Infer<'r> {
         self.solve();
         self.check_pending();
         self.solve();
+        // Hidden `Diverge` inferred for unmarked private functions: one
+        // diverging member makes the whole recursive group diverge.
+        if scc.iter().any(|d| self.needs_div.contains(d)) {
+            for d in scc {
+                let Some(sig) = self.sigs.get(d).cloned() else { continue };
+                if sig.div_infer {
+                    self.needs_div.insert(*d);
+                    let add = |t: &Ty| match t {
+                        Ty::Fn(p, r, row) => Ty::Fn(p.clone(), r.clone(), Box::new(Ty::RowExt(DIVERGE.into(), vec![], row.clone()))),
+                        other => other.clone(),
+                    };
+                    if let Some((sc, rigid)) = self.pre_schemes.get(d).cloned() {
+                        let sc2 = Scheme { ty: add(&sc.ty), ..sc };
+                        self.out.schemes.insert(*d, sc2.clone());
+                        self.pre_schemes.insert(*d, (sc2, rigid));
+                    } else if let Some(m) = self.mono.get(d).cloned() {
+                        let z = self.s.zonk(&m);
+                        if !z.row_parts_fn_has(DIVERGE) {
+                            self.mono.insert(*d, add(&z));
+                        }
+                    }
+                } else if sig.total && !self.needs_div.contains(d) && scc.len() > 1 {
+                    let r = self.r;
+                    let f = r.fn_decl(*d);
+                    self.source = r.def(*d).source;
+                    let span = f.map(|f| f.name_span).unwrap_or(r.def(*d).span);
+                    let others: Vec<String> = scc.iter().filter(|x| self.needs_div.contains(x)).map(|x| format!("`{}`", r.def(*x).name)).collect();
+                    let msg = format!("`{}` is marked `@total`, but it is mutually recursive with {}, which might not terminate.", r.def(*d).name, others.join(", "));
+                    self.error("E_DIVERGENCE", span, msg);
+                }
+            }
+        }
         // Environment variables (from monomorphic top-level lets).
         let mut env_vars = Vec::new();
         for t in &self.let_vars.clone() {
@@ -2653,6 +3504,7 @@ impl<'r> Infer<'r> {
                 kinds,
                 names,
                 bounds: bounds.iter().map(|(t, b)| (*t, b.map_vars(&mut map.clone()))).collect(),
+                preds: vec![],
                 ty: ty.map_vars(&mut map.clone()),
             };
             if let Ty::Fn(_, _, row) = &sc.ty {
@@ -2729,7 +3581,7 @@ impl<'r> Infer<'r> {
                 _ => m.arms.iter().find_map(|a| self.negative_ctor_in(&a.pat)),
             };
             if let Some(tid) = neg {
-                self.d2_div(tid, m.span, &m.ambient, &m.ctx);
+                self.d2_div(tid, m.span, &m.ambient, &m.ctx, m.div);
             }
         }
         for p in &irref {
@@ -2737,7 +3589,7 @@ impl<'r> Infer<'r> {
             // D2 also covers destructuring in `let`, handler-clause and
             // return-clause patterns.
             if let Some(tid) = self.negative_ctor_in(p.pat) {
-                self.d2_div(tid, p.pat.span, &p.ambient, &p.ctx);
+                self.d2_div(tid, p.pat.span, &p.ambient, &p.ctx, p.div);
             }
             let report = {
                 let ck = exhaust::Checker { r: self.r, s: &self.s, fields_of: &fields_fn };
@@ -2766,21 +3618,42 @@ impl<'r> Infer<'r> {
             PatKind::As(_, inner) => self.negative_ctor_in(inner),
             PatKind::Tuple(ps) => ps.iter().find_map(|x| self.negative_ctor_in(x)),
             PatKind::Record(fs, _) => fs.iter().filter_map(|(_, x, _)| x.as_ref()).find_map(|x| self.negative_ctor_in(x)),
+            PatKind::Struct(_, fs, _) => {
+                if let Some(Ty::Con(TyCon::Adt(tid), _)) = self.out.pat_types.get(&p.id).map(|t| self.s.zonk(t)) {
+                    if self.out.negative_types.contains(&tid) {
+                        return Some(tid);
+                    }
+                }
+                fs.iter().filter_map(|(_, x, _)| x.as_ref()).find_map(|x| self.negative_ctor_in(x))
+            }
             _ => None,
         }
     }
 
     /// Require `Div` for destructuring the negatively recursive type `tid`,
     /// in the effect context where the pattern was checked.
-    fn d2_div(&mut self, tid: TypeId, span: Span, ambient: &Ty, ctx: &Option<EffCtx>) {
+    fn d2_div(&mut self, tid: TypeId, span: Span, ambient: &Ty, ctx: &Option<EffCtx>, div: DivCtx) {
         let saved_amb = std::mem::replace(&mut self.ambient, ambient.clone());
         let saved_ctx = std::mem::take(&mut self.ctx);
+        let saved_div = self.div_ctx();
+        self.set_div_ctx(div);
         self.ctx.extend(ctx.iter().cloned());
         let name = self.r.ty(tid).name.clone();
         let msg = format!("Matching on `{}` may not terminate: `{}` contains a function that can take a `{}` (a negatively recursive type).", name, name, name);
-        self.require_div(&msg, span, "allow `Div` in the enclosing function's effects");
+        self.require_div(&msg, span, "remove `@total` (or allow `Diverge` in the enclosing function's effects)");
+        self.set_div_ctx(saved_div);
         self.ctx = saved_ctx;
         self.ambient = saved_amb;
+    }
+
+    fn div_ctx(&self) -> DivCtx {
+        DivCtx { def: self.def, infer: self.div_infer, total: self.total }
+    }
+
+    fn set_div_ctx(&mut self, d: DivCtx) {
+        self.def = d.def;
+        self.div_infer = d.infer;
+        self.total = d.total;
     }
 
     fn after_comma(&self, source: SourceId, end: usize) -> usize {
@@ -2999,7 +3872,7 @@ impl<'r> Infer<'r> {
                     let bad: Vec<String> = labels
                         .into_iter()
                         .map(|(l, _)| l)
-                        .filter(|l| l != "Div" && !r.effect_by_label(l).map(|e| r.effect(e).host).unwrap_or(false))
+                        .filter(|l| l != DIVERGE && !r.effect_by_label(l).map(|e| r.effect(e).host).unwrap_or(false))
                         .collect();
                     if !bad.is_empty() {
                         let msg = format!("`main` performs {} but nothing handles it. Only Console, FS, Clock, Rand (and Div) are provided by the runtime.", bad.iter().map(|b| format!("`{}`", b)).collect::<Vec<_>>().join(", "));
@@ -3121,14 +3994,6 @@ pub fn type_vars_of(t: &TypeExpr) -> Vec<String> {
     let mut out = Vec::new();
     go(t, &mut out);
     out
-}
-
-/// The kind of each alias parameter, from how the body uses it: a row when
-/// it is an effect-row or record tail (`alias R[e] = () -> Int ! e`).
-fn alias_param_kinds(al: &AliasInfo) -> Vec<Kind> {
-    let mut uses = Vec::new();
-    type_var_uses(&al.ty, &mut uses);
-    al.params.iter().map(|p| if uses.iter().any(|(n, k, _)| n == p && *k == Kind::Row) { Kind::Row } else { Kind::Type }).collect()
 }
 
 /// Bounds for [`reach`] on non-regular nesting (`T[a] = Mk(T[List[a]])`),
@@ -3421,5 +4286,64 @@ fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<(NodeId, Span)>) {
         (DefKind::Test, ItemKind::Test(tt)) => block(&tt.body, out),
         (DefKind::Prop, ItemKind::Prop(p)) => block(&p.body, out),
         _ => {}
+    }
+}
+
+/// The predicate of a built-in predicate trait applied to `t`.
+fn builtin_pred(bp: BuiltinPred, t: Ty) -> Pred {
+    match bp {
+        BuiltinPred::OneShot => Pred::OneShot(t),
+        BuiltinPred::ThreadSafe => Pred::ThreadSafe(t),
+        BuiltinPred::Send => Pred::Send(t),
+        BuiltinPred::Data => Pred::Data(t),
+    }
+}
+
+/// `t` with the rigid variables `rigid` replaced by `Gen(i)`.
+fn gen_rigid(t: &Ty, rigid: &[Ty]) -> Ty {
+    t.map_vars(&mut |x| match x {
+        Ty::Rigid(_) => rigid.iter().position(|r| r == x).map(|i| Ty::Gen(i as u32)),
+        _ => None,
+    })
+}
+
+/// Does `t` mention the rigid variable `v` (in types, rows or label arguments)?
+fn mentions_rigid(t: &Ty, v: u32) -> bool {
+    let mut found = false;
+    t.walk(&mut |x| {
+        if *x == Ty::Rigid(v) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Is a `fun` clause body tail-resumptive: it ends in `resume(...)` (in
+/// every branch) and calls `resume` nowhere else?
+fn tail_resumptive(r: &Resolved, e: &Expr) -> bool {
+    let no_resume = |x: &Expr| {
+        let mut found = false;
+        crate::totality::visit_expr(x, &mut |y| {
+            if r.resume_of.contains_key(&y.id) || matches!(r.res.get(&y.id), Some(Res::Local(LocalId(b))) if r.clause_op.contains_key(b)) {
+                found = true;
+            }
+        });
+        !found
+    };
+    match &e.kind {
+        ExprKind::Resume(args) => args.iter().all(|a| no_resume(a)),
+        ExprKind::Block(b) => {
+            let mut stmts_ok = true;
+            for st in &b.stmts {
+                match st {
+                    Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => stmts_ok &= no_resume(value),
+                    _ => stmts_ok = false,
+                }
+            }
+            stmts_ok && b.tail.as_ref().is_some_and(|t| tail_resumptive(r, t))
+        }
+        ExprKind::If(c, t, Some(els)) => no_resume(c) && t.tail.as_ref().is_some_and(|x| tail_resumptive(r, x)) && t.stmts.is_empty() && tail_resumptive(r, els),
+        ExprKind::Match(sc, arms) => no_resume(sc) && arms.iter().all(|a| a.guard.as_ref().is_none_or(|g| no_resume(g)) && tail_resumptive(r, &a.body)),
+        _ => false,
     }
 }

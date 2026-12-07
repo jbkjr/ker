@@ -1344,6 +1344,31 @@ impl<'a> Printer<'a> {
                 }
                 self.w("}");
             }
+            PatKind::Struct(path, fields, rest) => {
+                self.w(&path.to_text());
+                if fields.is_empty() && !*rest {
+                    self.w(" {}");
+                    return;
+                }
+                self.w(" { ");
+                for (i, (n, sub, _)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.w(", ");
+                    }
+                    self.w(n);
+                    if let Some(sp) = sub {
+                        self.w(" = ");
+                        self.pat(sp);
+                    }
+                }
+                if *rest {
+                    if !fields.is_empty() {
+                        self.w(", ");
+                    }
+                    self.w("..");
+                }
+                self.w(" }");
+            }
         }
     }
 }

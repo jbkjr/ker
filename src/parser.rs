@@ -1709,6 +1709,11 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Resume) => {
                 self.bump();
+                if !self.at(&Tok::LParen) {
+                    // First-class `resume`: the clause's continuation as a value.
+                    let span = Span::new(start, self.prev_end());
+                    return Ok(self.mk(ExprKind::Var(Path { qual: vec![], name: "resume".into(), span }), start));
+                }
                 self.expect(&Tok::LParen, "after `resume`")?;
                 let args = self.expr_list(&Tok::RParen, "to close `resume(...)`")?;
                 Ok(self.mk(ExprKind::Resume(args), start))
@@ -2047,6 +2052,27 @@ impl<'a> Parser<'a> {
             }
             Tok::Upper(_) => {
                 let path = self.upper_path("for a constructor")?;
+                if self.eat(&Tok::LBrace) {
+                    // `Config { host, port = p, .. }`: a named-field pattern.
+                    let mut fields = Vec::new();
+                    let mut rest = false;
+                    while !self.at(&Tok::RBrace) {
+                        if self.eat(&Tok::DotDot) {
+                            rest = true;
+                            break;
+                        }
+                        let (name, _) = self.expect_lower("for a field name in this pattern")?;
+                        let sub = if self.eat(&Tok::Eq) { Some(self.pat()?) } else { None };
+                        let id = self.id();
+                        fields.push((name, sub, id));
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RBrace, "to close the named-field pattern")?;
+                    let id = self.id();
+                    return Ok(Pat { id, kind: PatKind::Struct(path, fields, rest), span: Span::new(start, self.prev_end()) });
+                }
                 let mut args = Vec::new();
                 if self.eat(&Tok::LParen) {
                     while !self.at(&Tok::RParen) {

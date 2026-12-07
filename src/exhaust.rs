@@ -80,6 +80,28 @@ impl Checker<'_> {
                 }
                 None => DPat::Wild,
             },
+            // Named fields are matched by position; unmentioned fields
+            // (`..`) are wildcards.
+            PatKind::Struct(_, fields, _) => match self.r.pat_ctor.get(&p.id) {
+                Some(c) => {
+                    let targs = match &ty {
+                        Ty::Con(TyCon::Adt(_), a) => a.clone(),
+                        _ => vec![],
+                    };
+                    let ftys = (self.fields_of)(*c, &targs);
+                    let names = self.r.ctor(*c).field_names.clone().unwrap_or_default();
+                    let sub = ftys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, fty)| match names.get(i).and_then(|n| fields.iter().find(|(f, _, _)| f == n)) {
+                            Some((_, Some(sp), _)) => self.lower(sp, fty),
+                            _ => DPat::Wild,
+                        })
+                        .collect();
+                    DPat::Con(Head::Ctor(*c), sub)
+                }
+                None => DPat::Wild,
+            },
             PatKind::Tuple(items) => {
                 let tys = match &ty {
                     Ty::Tuple(t) if t.len() == items.len() => t.clone(),

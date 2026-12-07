@@ -21,7 +21,7 @@ fn add_grad(g: map::Map[Int, Float], id: Int, delta: Float) -> map::Map[Int, Flo
 //   1. Computes the forward primal value with a fresh node id.
 //   2. Calls `resume` to execute the rest of the network and receive `(loss, upstream_grads)`.
 //   3. Accumulates local chain-rule derivatives back into `grads` as the call stack unwinds.
-pub fn backprop(n_inputs: Int, body: () -> Var ! {RevAD | e}) -> (Float, map::Map[Int, Float]) ! e {
+@total pub fn backprop(n_inputs: Int, body: () -> Var ! {RevAD | e}) -> (Float, map::Map[Int, Float]) ! e {
   handle body() {
     let next_id = n_inputs,
     return(Var(loss_id, loss_val)) => (loss_val, map::insert(map::empty(), loss_id, 1.0)),

@@ -339,13 +339,19 @@ fn handling_div_is_rejected() {
     assert!(d.message.contains("cannot be handled"), "{}", d.message);
 }
 
+// v0.2a (hidden `Diverge`, PLAN_V1 §1.3): an unmarked private `fn` now has
+// its divergence inferred, so v0.1's "unmarked means total" case is written
+// with `@total`, whose failed D1 proof is `E_NOT_TOTAL`; the repair drops
+// the attribute.
 #[test]
 fn undeclared_divergence_is_rejected_with_repair() {
-    let c = check("fn spin(n: Int) -> Int { spin(n + 1) }\n");
-    let d = only_diag(&c, "E_DIVERGENCE");
+    let src = "@total fn spin(n: Int) -> Int { spin(n + 1) }\n";
+    let c = check(src);
+    let d = only_diag(&c, "E_NOT_TOTAL");
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("decreases")));
-    let fixed = d.repairs[0].apply("fn spin(n: Int) -> Int { spin(n + 1) }\n").unwrap();
-    assert!(check(&fixed).ok());
+    let fixed = d.repairs[0].apply(src).unwrap();
+    assert!(check(&fixed).ok(), "{}", fixed);
+    assert!(check("fn spin(n: Int) -> Int { spin(n + 1) }\n").ok());
     assert!(check("fn spin(n: Int) -> Int ! {Div} { spin(n + 1) }\n").ok());
 }
 
@@ -491,8 +497,9 @@ fn audit_reports_capabilities_with_provenance() {
     assert_eq!(chain("greet", "Console"), ["greet", "shout", "Console.println"]);
     assert_eq!(chain("load", "FS"), ["load", "FS.read_file"]);
     assert_eq!(chain("roll", "Rand"), ["roll", "Rand.uniform"]);
-    assert_eq!(entry("caller").effects, ["Div"]);
-    assert_eq!(chain("caller", "Div"), ["caller", "spin", "possible non-termination"]);
+    // v0.2a: the may-diverge effect is `Diverge` (`Div` stays a source alias).
+    assert_eq!(entry("caller").effects, ["Diverge"]);
+    assert_eq!(chain("caller", "Diverge"), ["caller", "spin", "possible non-termination"]);
     for n in ["greet", "load", "roll", "spin", "caller"] {
         assert!(!entry(n).pure_total, "{} is not PURE/TOTAL", n);
     }
@@ -701,14 +708,16 @@ fn a6_resume_inside_a_with_thunk_is_multi_shot() {
     assert!(!all.iter().any(|b| ir_has_resume_kind(b, core_ir::ResumeKind::Tail) || ir_has_resume_kind(b, core_ir::ResumeKind::Once)));
 }
 
+// v0.2a: unmarked private functions infer `Diverge`, so the v0.1 "declared
+// total" cases below are marked `@total` (a failed proof is `E_NOT_TOTAL`).
 #[test]
 fn a7_negative_recursion_through_let_destructuring_needs_div() {
-    rejects("type T = Mk((T) -> Int)\nfn a(x: T) -> Int { let Mk(k) = x; 7 }\n", "E_DIVERGENCE");
+    rejects("type T = Mk((T) -> Int)\n@total fn a(x: T) -> Int { let Mk(k) = x; 7 }\n", "E_NOT_TOTAL");
 }
 
 #[test]
 fn a8_self_referential_effects_through_aliases_need_div() {
-    rejects("alias Act = () -> Int ! {E}\neffect E { do_it(k: Act) -> Int, }\nfn sample() -> Int { handle 1 { do_it(k) => 2, } }\n", "E_DIVERGENCE");
+    rejects("alias Act = () -> Int ! {E}\neffect E { do_it(k: Act) -> Int, }\n@total fn sample() -> Int { handle 1 { do_it(k) => 2, } }\n", "E_NOT_TOTAL");
 }
 
 #[test]
@@ -719,8 +728,9 @@ fn a9_contracts_cannot_call_their_own_recursive_group() {
 
 #[test]
 fn a10_decreases_cannot_be_bypassed_by_first_class_or_local_calls() {
-    rejects("fn a(x: Int) -> Int\n  decreases x\n{\n  let f = a;\n  if x == 0 { 0 } else { f(x - 1) }\n}\n", "E_DIVERGENCE");
-    rejects("fn a(x: Int) -> Int\n  decreases x\n{\n  fn h(y: Int) -> Int { a(y) };\n  h(x)\n}\n", "E_DIVERGENCE");
+    // v0.2a: `@total` (unmarked private functions infer `Diverge`).
+    rejects("@total fn a(x: Int) -> Int\n  decreases x\n{\n  let f = a;\n  if x == 0 { 0 } else { f(x - 1) }\n}\n", "E_NOT_TOTAL");
+    rejects("@total fn a(x: Int) -> Int\n  decreases x\n{\n  fn h(y: Int) -> Int { a(y) };\n  h(x)\n}\n", "E_NOT_TOTAL");
     accepts("fn a(x: Int) -> Int\n  decreases x\n{\n  if x <= 0 { 0 } else { a(x - 1) }\n}\n");
 }
 

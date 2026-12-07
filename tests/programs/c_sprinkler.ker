@@ -51,7 +51,7 @@ fn mass(xs: List[(Bool, Float)], only_true: Bool) -> Float {
   }
 }
 
-fn posterior(m: () -> Bool ! {Dist}) -> Float {
+fn posterior(m: total () -> Bool ! {Dist}) -> Float {
   let results = enumerate(m);
   mass(results, true) / mass(results, false)
 }

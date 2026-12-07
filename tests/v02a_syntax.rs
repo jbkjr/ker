@@ -775,9 +775,8 @@ fn new_forms_are_clean_unsupported_errors_until_their_wave() {
         ("fn f(x) { \"x = {x}\" }", "interpolation"),
         ("fn f(x) { x? }", "`?`"),
         ("fn f(a, b) { a % b }", "`%`"),
-        ("@total fn f() { 1 }", "`@total`"),
-        ("struct S { x: Int }", "`struct`"),
-        ("row R = {Console}", "`row`"),
+        // `@total`, `struct` and `row` left this list in Wave 2A (they
+        // check now; see tests/v02a_effects_totality.rs).
         ("fn f(x) { while x { break }; 1 }", "`while`"),
         ("fn f((a, b): (Int, Int)) -> Int { a + b }", "destructuring"),
     ] {

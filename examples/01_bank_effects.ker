@@ -13,7 +13,7 @@ effect Fail {
 }
 
 // The effect row is the function's entire authority: Store and Fail, nothing else.
-pub fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail}
+@total pub fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail}
   requires amount > 0
 {
   save(from, load(from) - amount);
@@ -22,7 +22,7 @@ pub fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail}
 }
 
 // Test double for Store using handler-local state: resume(value, new_state).
-pub fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
+@total pub fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
   handle body() {
     let bank = bank0,
     return(x) => (x, bank),
@@ -32,7 +32,7 @@ pub fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
 }
 
 // Exceptions: never calling resume aborts the handled computation cleanly.
-pub fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
+@total pub fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
   handle body() {
     return(x) => Ok(x),
     fail(msg) => Err(msg),
@@ -40,14 +40,14 @@ pub fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
 }
 
 // Fail handled inside Store: a failed transfer keeps its partial writes.
-pub fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank) {
+@total pub fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank) {
   with in_memory(bank);
   with attempt();
   transfer("alice", "bob", amount)
 }
 
 // Fail handled outside Store: the store state dies with the failed run.
-pub fn atomic(bank: Bank, amount: Int) -> Result[Bank, String] {
+@total pub fn atomic(bank: Bank, amount: Int) -> Result[Bank, String] {
   with attempt();
   let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) });
   after

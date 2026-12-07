@@ -268,7 +268,7 @@ fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>])
     let mut seen: HashSet<DefId> = HashSet::from([start]);
     let mut q = VecDeque::from([start]);
     while let Some(d) = q.pop_front() {
-        let leaf = if label == "Div" {
+        let leaf = if label == crate::types::DIVERGE {
             c.typed.div_reasons.get(&d).map(|_| "possible non-termination".to_string())
         } else {
             direct_ops(r, d).into_iter().find(|(l, _)| l == label).map(|(_, op)| op)
@@ -542,8 +542,8 @@ fn matches_pattern(c: &Checked, sc: &Scheme, te: &TypeExpr, has_row: bool) -> bo
                     return false;
                 }
             }
-            let rv = s.fresh_row();
-            let rv2 = s.fresh_row();
+            let rv = s.fresh_erow();
+            let rv2 = s.fresh_erow();
             (Ty::Fn(pp, pr, Box::new(rv)), Ty::Fn(tp, tr, Box::new(rv2)))
         }
         other => other,
@@ -552,7 +552,7 @@ fn matches_pattern(c: &Checked, sc: &Scheme, te: &TypeExpr, has_row: bool) -> bo
 }
 
 fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &mut Subst) -> Option<Ty> {
-    use crate::resolve::{BuiltinType, TypeRef};
+    use crate::resolve::TypeRef;
     use crate::types::TyCon;
     Some(match te {
         TypeExpr::Var(v, _) => vars.get(v).cloned()?,
@@ -569,12 +569,12 @@ fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &m
                     let labels: Vec<(String, Vec<Ty>)> = rw.labels.iter().map(|l| r.lookup_effect(r.entry_module(), &l.name).map(|e| (r.effect(e).label.clone(), vec![]))).collect::<Option<_>>()?;
                     Ty::row(labels, Ty::RowEmpty)
                 }
-                None => s.fresh_row(),
+                None => s.fresh_erow(),
             };
             Ty::Fn(p, Box::new(rt), Box::new(row))
         }
         TypeExpr::Record { fields, rest, .. } => {
-            let tail = if rest.is_some() { s.fresh_row() } else { Ty::RowEmpty };
+            let tail = if rest.is_some() { s.fresh_rrow() } else { Ty::RowEmpty };
             let labels = fields.iter().map(|(n, t)| Some((crate::types::field_label(n), vec![pattern_ty(r, t, vars, s)?]))).collect::<Option<Vec<_>>>()?;
             Ty::Record(Box::new(Ty::row(labels, tail)))
         }
@@ -583,16 +583,7 @@ fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &m
             match r.lookup_type(r.entry_module(), path)? {
                 TypeRef::Type(tid) => {
                     let ti = r.ty(tid);
-                    let con = match ti.builtin {
-                        Some(BuiltinType::Int) => TyCon::Int,
-                        Some(BuiltinType::Float) => TyCon::Float,
-                        Some(BuiltinType::Bool) => TyCon::Bool,
-                        Some(BuiltinType::String) => TyCon::String,
-                        Some(BuiltinType::Unit) => TyCon::Unit,
-                        Some(BuiltinType::Array) => TyCon::Array,
-                        Some(BuiltinType::Map) => TyCon::Map,
-                        None => TyCon::Adt(tid),
-                    };
+                    let con = ti.builtin.map(|b| b.tycon()).unwrap_or(TyCon::Adt(tid));
                     Ty::Con(con, args)
                 }
                 TypeRef::Alias(_) => return None,

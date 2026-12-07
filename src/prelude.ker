@@ -38,20 +38,20 @@ pub effect Rand {
 
 /// Number-like types: `+`, `-`, `*` and unary `-`.
 pub trait Num[a] {
-  add(x: a, y: a) -> a,
-  sub(x: a, y: a) -> a,
-  mul(x: a, y: a) -> a,
-  neg(x: a) -> a,
+  @total add(x: a, y: a) -> a,
+  @total sub(x: a, y: a) -> a,
+  @total mul(x: a, y: a) -> a,
+  @total neg(x: a) -> a,
 }
 
 /// Types with real division: `/`.
 pub trait Real[a] {
-  div(x: a, y: a) -> a,
+  @total div(x: a, y: a) -> a,
 }
 
 /// Types that can be joined with `++`.
 pub trait Concat[a] {
-  concat(x: a, y: a) -> a,
+  @total concat(x: a, y: a) -> a,
 }
 
 impl Num[Array[a]] where Num[a] {
@@ -92,7 +92,7 @@ fn list_append(xs: List[a], ys: List[a]) -> List[a] {
 }
 
 /// Apply `f` to every element, left to right.
-pub fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e {
+@total pub fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e {
   map_from(xs, f, 0, [])
 }
 
@@ -103,7 +103,7 @@ fn map_from(xs: Array[a], f: (a) -> b ! e, i: Int, acc: Array[b]) -> Array[b] ! 
 }
 
 /// Keep the elements for which `keep` returns true.
-pub fn filter(xs: Array[a], keep: (a) -> Bool ! e) -> Array[a] ! e {
+@total pub fn filter(xs: Array[a], keep: (a) -> Bool ! e) -> Array[a] ! e {
   filter_from(xs, keep, 0, [])
 }
 
@@ -119,7 +119,7 @@ fn filter_from(xs: Array[a], keep: (a) -> Bool ! e, i: Int, acc: Array[a]) -> Ar
 }
 
 /// Combine the elements left to right, starting from `init`.
-pub fn fold(xs: Array[a], init: b, f: (b, a) -> b ! e) -> b ! e {
+@total pub fn fold(xs: Array[a], init: b, f: (b, a) -> b ! e) -> b ! e {
   fold_from(xs, init, f, 0)
 }
 
@@ -130,7 +130,7 @@ fn fold_from(xs: Array[a], acc: b, f: (b, a) -> b ! e, i: Int) -> b ! e
 }
 
 /// True when `p` holds for every element (stops at the first failure).
-pub fn all(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+@total pub fn all(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
   all_from(xs, p, 0)
 }
 
@@ -141,7 +141,7 @@ fn all_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
 }
 
 /// True when `p` holds for some element (stops at the first success).
-pub fn any(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+@total pub fn any(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
   any_from(xs, p, 0)
 }
 
@@ -152,7 +152,7 @@ fn any_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
 }
 
 /// Combine two arrays element by element (stops at the shorter one).
-pub fn zip_with(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e) -> Array[c] ! e {
+@total pub fn zip_with(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e) -> Array[c] ! e {
   zip_from(xs, ys, f, 0, [])
 }
 
@@ -163,7 +163,7 @@ fn zip_from(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e, i: Int, acc: Array[c
 }
 
 /// `[f(0), f(1), ..., f(n - 1)]`.
-pub fn tabulate(n: Int, f: (Int) -> a ! e) -> Array[a] ! e {
+@total pub fn tabulate(n: Int, f: (Int) -> a ! e) -> Array[a] ! e {
   tabulate_from(n, f, 0, [])
 }
 
@@ -181,7 +181,7 @@ fn splitmix_mix(x: Int) -> Int {
 
 /// Run `action` with a deterministic SplitMix64 random-number generator,
 /// handling `Rand` completely (so tests stay hermetic).
-pub fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
+@total pub fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
   handle action() {
     let s = seed,
     uniform() => {

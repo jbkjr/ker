@@ -192,15 +192,18 @@ fn s2_rem_bound_does_not_prove_a_false_postcondition() {
 // ---------------------------------------------------------------------------
 // S3: trait dispatch is a call of the selected impl method
 
+// v0.2a (hidden `Diverge`, PLAN_V1 §1.3): an unmarked trait method may
+// diverge, so the v0.1 premise "trait methods are total" is now written
+// `@total` on the method; the impls must then prove termination.
 #[test]
 fn s3_recursion_through_trait_dispatch_needs_div() {
-    rejects("type T = K\ntrait Go[a] { go(x: a) -> Int, }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total go(x: a) -> Int, }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // Operators dispatch too.
     rejects("type V = V(Int)\nimpl Num[V] {\n  fn add(a, b) = a + b\n  fn sub(a, b) = a\n  fn mul(a, b) = a\n  fn neg(a) = a\n}\nfn main() -> Int { match V(1) + V(2) { V(n) => n, } }\n", "E_DIVERGENCE");
     // Through a generic helper whose bound selects the impl.
-    rejects("type T = K\ntrait Go[a] { go(x: a) -> Int, }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total go(x: a) -> Int, }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // A `decreases` measure is only checked on direct calls.
-    rejects("type T = K\ntrait Go[a] { go(x: a, n: Int) -> Int, }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total go(x: a, n: Int) -> Int, }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
 }
 
 #[test]
@@ -209,18 +212,19 @@ fn s3_dispatch_recursion_with_div_is_not_audited_pure_total() {
     let a = tools::audit(&c);
     let e = a.entries.iter().find(|e| e.name == "Go[T].go").expect("Go[T].go in the audit");
     assert!(!e.pure_total, "{:?}", e.effects);
-    assert!(e.effects.iter().any(|l| l == "Div"), "{:?}", e.effects);
+    // v0.2a: the effect is `Diverge` (`Div` remains a source alias).
+    assert!(e.effects.iter().any(|l| l == "Diverge"), "{:?}", e.effects);
 }
 
 #[test]
 fn s3_contract_reaching_its_own_function_through_dispatch_is_rejected() {
-    let c = rejects("type T = K\ntrait Ask[a] { ask(x: a) -> Int, }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
+    let c = rejects("type T = K\ntrait Ask[a] { @total ask(x: a) -> Int, }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
     assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));
 }
 
 #[test]
 fn s3_structural_dispatch_and_polymorphic_impls_stay_total() {
-    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { size(x: a) -> Int, }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
+    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { @total size(x: a) -> Int, }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
     let c = accepts(src);
     assert!(tools::audit(&c).entries.iter().find(|e| e.name == "Size[Tree].size").unwrap().pure_total);
     assert_eq!(value(src), "3");
@@ -259,8 +263,10 @@ fn long_chain(last: &str, extra: &str) -> String {
 
 #[test]
 fn s5_negative_recursion_behind_long_chains_needs_div() {
-    rejects(&long_chain("(T0) -> Int", "fn f(x: T0) -> Int { let K0(k) = x; 1 }\n"), "E_DIVERGENCE");
-    rejects(&long_chain("() -> Int ! E", "effect E { op(x: T0) -> Int, }\nfn f() -> Int { handle 1 { op(x) => 2, } }\n"), "E_DIVERGENCE");
+    // v0.2a: `@total` (an unmarked private `fn` infers `Diverge`); the failed
+    // proof is `E_NOT_TOTAL`.
+    rejects(&long_chain("(T0) -> Int", "@total fn f(x: T0) -> Int { let K0(k) = x; 1 }\n"), "E_NOT_TOTAL");
+    rejects(&long_chain("() -> Int ! E", "effect E { op(x: T0) -> Int, }\n@total fn f() -> Int { handle 1 { op(x) => 2, } }\n"), "E_NOT_TOTAL");
     // Non-regular but function-free types are fine.
     accepts("type Nest[a] = Nil | Cons(a, Nest[List[a]])\nfn f(x: Nest[Int]) -> Int { match x { Nil => 0, Cons(_, _) => 1, } }\nfn g(x: Nest[Int]) -> Bool = x == x\n");
 }
@@ -400,17 +406,19 @@ fn s14_local_fn_contracts_get_static_diagnostics() {
 
 #[test]
 fn s15_unrelated_impl_does_not_make_a_constant_cycle() {
-    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
+    // v0.2a: constants must be total, so the trait method is `@total`.
+    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { @total pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
     assert_eq!(value(src), "2");
     rejects(&src.replace("pick(Aa)", "pick(Bb)"), "E_CYCLIC_CONSTANT");
     rejects("let a: Int = a\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
     // Through a generic helper's bound.
-    rejects("type A = Aa\ntrait Pick[t] { pick(x: t) -> Int, }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
+    rejects("type A = Aa\ntrait Pick[t] { @total pick(x: t) -> Int, }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
 }
 
 #[test]
 fn s15_constants_are_initialized_after_what_dispatch_reads() {
-    let src = "type A = Aa\ntrait Pick[t] { pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
+    // v0.2a: constants must be total, so the trait method is `@total`.
+    let src = "type A = Aa\ntrait Pick[t] { @total pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
     assert_eq!(value(src), "5");
 }
 
@@ -749,7 +757,7 @@ fn n6_type_query_with_unknown_effect_label_matches_nothing() {
 /// to `impl T[K] { fn m(x) = <k_body> }`, called from `f`.
 fn w_chain(n: usize, k_body: &str, f: &str) -> String {
     format!(
-        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ m(x: a) -> Int, }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
+        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ @total m(x: a) -> Int, }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
         k_body,
         f.replace("CHAIN", &format!("{}K{}", "W(".repeat(n), ")".repeat(n)))
     )
@@ -758,7 +766,8 @@ fn w_chain(n: usize, k_body: &str, f: &str) -> String {
 #[test]
 fn d1_dispatch_through_a_33_level_impl_chain_reaches_the_terminal_impl() {
     // The terminal impl calls back into `f`: divergent, not PURE/TOTAL.
-    rejects(&w_chain(33, "f()", "fn f() -> Int = m(CHAIN)"), "E_DIVERGENCE");
+    // v0.2a: `@total` marks the trait method and `f` (v0.1 assumed both).
+    rejects(&w_chain(33, "f()", "@total fn f() -> Int = m(CHAIN)"), "E_DIVERGENCE");
     // The same recursion through a contract.
     let c = rejects(&w_chain(33, "f()", "fn f() -> Int requires m(CHAIN) == 0 = 1"), "E_IMPURE_CONTRACT");
     assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));
@@ -826,7 +835,9 @@ fn d3_audit_reports_effects_of_returned_closures() {
     assert!(make_j.get("effects").is_some() && make_j.get("provenance").is_some() && make_j.get("digest").is_some());
     // Closures inside tuples and data types count; a callback parameter of
     // the returned closure does not.
-    let nested = "type Box = B(() -> String ! {FS})\nfn make() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
+    let nested = "type Box = B(() -> String ! {FS})\nfn make() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> total (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
+    // (v0.2a: `total` — a row-less function type now carries the hidden
+    // `Diverge`, which v0.1 treated as total.)
     let a = tools::audit(&accepts(nested));
     let e = |n: &str| a.entries.iter().find(|e| e.name == n).unwrap().clone();
     assert_eq!(e("wrap").latent_effects, vec!["FS"]);

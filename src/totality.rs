@@ -45,19 +45,31 @@ pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
         let g = r.graph_with_dispatch();
         let scc: Vec<DefId> = g.scc(d.id).iter().copied().filter(|x| matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod)).collect();
         if scc.len() > 1 {
-            let others: Vec<String> = scc.iter().filter(|x| **x != d.id).map(|x| format!("`{}`", r.def(*x).name)).collect();
-            out.insert(
-                DivKey::Def(d.id),
-                DivReason {
-                    source: d.source,
-                    span: f.name_span,
-                    message: format!("`{}` is mutually recursive with {}, so I can't show that it always finishes.", f.name, others.join(", ")),
-                },
-            );
+            if let Some((span, why)) = mutual_non_structural(r, &scc, d.id) {
+                let others: Vec<String> = scc.iter().filter(|x| **x != d.id).map(|x| format!("`{}`", r.def(*x).name)).collect();
+                let message = match why {
+                    NonTotal::NotStructural => format!("`{}` is mutually recursive with {}, and I can't find an argument that gets structurally smaller on every call around the cycle, so it might run forever.", f.name, others.join(", ")),
+                    other => non_total_message(&f.name, other),
+                };
+                out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message });
+            }
         } else if g.deps(d.id).contains(&d.id) {
             let target = Target::Def(d.id);
             if let Some((span, why)) = non_structural(r, f, target) {
                 out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message: non_total_message(&f.name, why) });
+            }
+        }
+        // A `while` loop has no structural bound (a finite `for` over a
+        // built-in collection does).
+        if let std::collections::hash_map::Entry::Vacant(slot) = out.entry(DivKey::Def(d.id)) {
+            let mut w = None;
+            visit_block(&f.body, &mut |e| {
+                if w.is_none() && matches!(e.kind, ExprKind::While { .. }) {
+                    w = Some(e.span);
+                }
+            });
+            if let Some(span) = w {
+                slot.insert(DivReason { source: d.source, span, message: format!("`{}` contains a `while` loop, which might run forever.", f.name) });
             }
         }
         // Local functions inside this definition.
@@ -407,6 +419,63 @@ fn non_structural(r: &Resolved, f: &FnDecl, target: Target) -> Option<(Span, Non
         }
     }
     calls.first().map(|c| (c.span, NonTotal::NotStructural))
+}
+
+/// Mutual structural recursion (D1 over a recursive group): `None` when
+/// some choice of one parameter per member shrinks structurally on every
+/// call between members (`even(n)`/`odd(n)` on `Nat`), otherwise the span
+/// of an offending call and why. Run-time measures are checked on direct
+/// self-calls only, so they don't justify mutual recursion.
+fn mutual_non_structural(r: &Resolved, scc: &[DefId], at: DefId) -> Option<(Span, NonTotal)> {
+    let mut calls: Vec<(usize, usize, Call)> = Vec::new();
+    let mut arity: Vec<usize> = Vec::new();
+    for (fi, f) in scc.iter().enumerate() {
+        let fd = r.fn_decl(*f)?;
+        arity.push(fd.params.len());
+        if fd.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+            return Some((fd.name_span, NonTotal::NotStructural));
+        }
+        let mut env = SubEnv::new();
+        for (i, p) in fd.params.iter().enumerate() {
+            env.insert(p.id, (i, false));
+        }
+        for (gi, g) in scc.iter().enumerate() {
+            let mut cs = Vec::new();
+            let mut bad = None;
+            let mut indirect = None;
+            let mut w = Walk { r, t: Target::Def(*g), calls: &mut cs, bad: &mut bad, indirect: &mut indirect, in_local_fn: false };
+            w.block(&fd.body, &env);
+            if *f == at {
+                if let Some(span) = bad {
+                    return Some((span, NonTotal::FirstClass));
+                }
+                if let Some(span) = indirect {
+                    return Some((span, NonTotal::ViaDispatch));
+                }
+            } else if bad.is_some() || indirect.is_some() {
+                return Some((r.fn_decl(at)?.name_span, NonTotal::NotStructural));
+            }
+            calls.extend(cs.into_iter().map(|c| (fi, gi, c)));
+        }
+    }
+    // Search the assignments (bounded).
+    let total: usize = arity.iter().try_fold(1usize, |acc, n| acc.checked_mul(*n)).unwrap_or(usize::MAX);
+    if total == 0 || total > 65_536 {
+        return calls.first().map(|(_, _, c)| (c.span, NonTotal::NotStructural));
+    }
+    let mut choice = vec![0usize; scc.len()];
+    for k in 0..total {
+        let mut rest = k;
+        for (i, n) in arity.iter().enumerate() {
+            choice[i] = rest % n;
+            rest /= n;
+        }
+        if calls.iter().all(|(fi, gi, c)| c.args.get(choice[*gi]).copied().flatten() == Some((choice[*fi], true))) {
+            return None;
+        }
+    }
+    let first = calls.iter().find(|(fi, _, _)| scc[*fi] == at).or(calls.first());
+    first.map(|(_, _, c)| (c.span, NonTotal::NotStructural))
 }
 
 fn arg_info(r: &Resolved, e: &Expr, env: &SubEnv) -> Option<(usize, bool)> {

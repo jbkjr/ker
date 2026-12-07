@@ -4,24 +4,146 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diag::TypeDesc;
-use crate::resolve::{Resolved, TraitId, TypeId};
+use crate::resolve::{EffectId, Resolved, TraitId, TypeId};
 
+/// The three kinds of v0.2 (PLAN_V1 §1.4.3): ordinary types, record rows
+/// (labels are field names) and effect rows (labels are effects).
+/// Capability instances (`ReadDir@s`) are skolem `Type`s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Type,
-    Row,
+    RecordRow,
+    EffectRow,
+}
+
+impl Kind {
+    pub fn is_row(self) -> bool {
+        match self {
+            Kind::Type => false,
+            Kind::RecordRow | Kind::EffectRow => true,
+        }
+    }
+
+    /// How the kind reads in a message.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Kind::Type => "a type",
+            Kind::RecordRow => "a record row",
+            Kind::EffectRow => "an effect row",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TyCon {
+    /// `Int` (the same type as `I64`).
     Int,
+    /// `Float` (the same type as `F64`).
     Float,
+    I32,
+    F32,
+    U8,
+    Char,
+    Bytes,
+    /// The empty type: the result of `abort` operations and `return`.
+    Never,
     Bool,
     String,
     Unit,
     Array,
     Map,
     Adt(TypeId),
+    /// A first-class continuation (`resume` used as a value). The single
+    /// argument is its function type `(T[, S]) -> R ! row`. Never `Send`.
+    Cont,
+    /// The handle `h` of a named handler `handle ... as h` for effect `E`:
+    /// arguments are the effect's type arguments followed by the skolem
+    /// instance `s`. Shown as `E@s`.
+    Cap(EffectId),
+}
+
+impl crate::resolve::BuiltinType {
+    /// The type constructor of a built-in type.
+    pub fn tycon(self) -> TyCon {
+        use crate::resolve::BuiltinType as B;
+        match self {
+            B::Int => TyCon::Int,
+            B::Float => TyCon::Float,
+            B::Bool => TyCon::Bool,
+            B::String => TyCon::String,
+            B::Unit => TyCon::Unit,
+            B::Array => TyCon::Array,
+            B::Map => TyCon::Map,
+            B::I32 => TyCon::I32,
+            B::F32 => TyCon::F32,
+            B::U8 => TyCon::U8,
+            B::Char => TyCon::Char,
+            B::Bytes => TyCon::Bytes,
+            B::Never => TyCon::Never,
+        }
+    }
+}
+
+/// Internal name of the hidden may-diverge effect (`Div` is accepted as a
+/// legacy spelling in source rows).
+pub const DIVERGE: &str = "Diverge";
+
+/// Row label of an instanced effect `E@s`: the effect's label followed by
+/// `@`; its arguments are the effect's type arguments plus the instance.
+pub fn instanced_label(label: &str) -> String {
+    format!("{}@", label)
+}
+
+/// The effect label without an instance marker, and whether it had one.
+pub fn label_base(label: &str) -> (&str, bool) {
+    match label.strip_suffix('@') {
+        Some(b) => (b, true),
+        None => (label, false),
+    }
+}
+
+/// A kind-general predicate (bound) on a type or row: trait constraints
+/// plus the built-in `OneShot[e]`, `ThreadSafe[e]` (effect rows) and
+/// `Send[a]`, `Data[a]` (types).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pred {
+    Trait(TraitId, Ty),
+    /// `Iterable[c, Item = Int]` (associated types land in v0.2b).
+    AssocEq(TraitId, Ty, String, Ty),
+    OneShot(Ty),
+    ThreadSafe(Ty),
+    Send(Ty),
+    Data(Ty),
+}
+
+impl Pred {
+    pub fn subject(&self) -> &Ty {
+        match self {
+            Pred::Trait(_, t) | Pred::AssocEq(_, t, _, _) | Pred::OneShot(t) | Pred::ThreadSafe(t) | Pred::Send(t) | Pred::Data(t) => t,
+        }
+    }
+
+    pub fn map(&self, f: &mut impl FnMut(&Ty) -> Ty) -> Pred {
+        match self {
+            Pred::Trait(tr, t) => Pred::Trait(*tr, f(t)),
+            Pred::AssocEq(tr, t, n, x) => Pred::AssocEq(*tr, f(t), n.clone(), f(x)),
+            Pred::OneShot(t) => Pred::OneShot(f(t)),
+            Pred::ThreadSafe(t) => Pred::ThreadSafe(f(t)),
+            Pred::Send(t) => Pred::Send(f(t)),
+            Pred::Data(t) => Pred::Data(f(t)),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Pred::Trait(..) => "trait",
+            Pred::AssocEq(..) => "associated type",
+            Pred::OneShot(_) => "OneShot",
+            Pred::ThreadSafe(_) => "ThreadSafe",
+            Pred::Send(_) => "Send",
+            Pred::Data(_) => "Data",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +270,14 @@ impl Ty {
     }
 
     /// Labels and tail of a (zonked) row.
+    /// For a function type: does its effect row mention `label`?
+    pub fn row_parts_fn_has(&self, label: &str) -> bool {
+        match self {
+            Ty::Fn(_, _, row) => row.row_parts().0.iter().any(|(l, _)| l == label),
+            _ => false,
+        }
+    }
+
     pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
         let mut labels = Vec::new();
         let mut cur = self;
@@ -170,12 +300,15 @@ pub struct Scheme {
     /// Display names of the quantified variables (`a`, `k`, `e`).
     pub names: Vec<String>,
     pub bounds: Vec<(TraitId, Ty)>,
+    /// Built-in kind-general predicates (`OneShot[e]`, `Send[a]`, ...);
+    /// trait constraints stay in `bounds`.
+    pub preds: Vec<Pred>,
     pub ty: Ty,
 }
 
 impl Scheme {
     pub fn mono(ty: Ty) -> Scheme {
-        Scheme { kinds: vec![], names: vec![], bounds: vec![], ty }
+        Scheme { kinds: vec![], names: vec![], bounds: vec![], preds: vec![], ty }
     }
 }
 
@@ -267,8 +400,40 @@ impl Subst {
         self.fresh(Kind::Type)
     }
 
-    pub fn fresh_row(&mut self) -> Ty {
-        self.fresh(Kind::Row)
+    /// A fresh effect-row variable.
+    pub fn fresh_erow(&mut self) -> Ty {
+        self.fresh(Kind::EffectRow)
+    }
+
+    /// A fresh record-row variable.
+    pub fn fresh_rrow(&mut self) -> Ty {
+        self.fresh(Kind::RecordRow)
+    }
+
+    /// Whether `a` and `b` can never be equal, whatever their variables
+    /// become: their constructors differ at some position (rigid
+    /// variables only equal themselves). The "apart" case of three-valued
+    /// label matching.
+    pub fn apart(&self, a: &Ty, b: &Ty) -> bool {
+        let a = self.shallow(a);
+        let b = self.shallow(b);
+        match (&a, &b) {
+            (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Error, _) | (_, Ty::Error) => false,
+            (Ty::Rigid(x), Ty::Rigid(y)) => x != y,
+            (Ty::Gen(x), Ty::Gen(y)) => x != y,
+            (Ty::Con(c1, a1), Ty::Con(c2, a2)) => c1 != c2 || a1.len() != a2.len() || a1.iter().zip(a2).any(|(x, y)| self.apart(x, y)),
+            (Ty::Tuple(a1), Ty::Tuple(a2)) => a1.len() != a2.len() || a1.iter().zip(a2).any(|(x, y)| self.apart(x, y)),
+            (Ty::Fn(p1, r1, _), Ty::Fn(p2, r2, _)) => p1.len() != p2.len() || p1.iter().zip(p2).any(|(x, y)| self.apart(x, y)) || self.apart(r1, r2),
+            (Ty::Record(_), Ty::Record(_)) => false,
+            (Ty::RowEmpty | Ty::RowExt(..), Ty::RowEmpty | Ty::RowExt(..)) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the label arguments `a` and `b` are identical (equal after
+    /// substitution): the "identical" case of three-valued matching.
+    pub fn identical(&self, a: &[Ty], b: &[Ty]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.zonk(x) == self.zonk(y))
     }
 
     pub fn fresh_rigid(&mut self, name: &str, kind: Kind) -> Ty {
@@ -657,8 +822,18 @@ impl Subst {
             (Ty::Record(r1), Ty::Record(r2)) => self.unify(r1, r2),
             (Ty::RowEmpty, Ty::RowEmpty) => Ok(()),
             (Ty::RowExt(l, args, tail), other) | (other, Ty::RowExt(l, args, tail)) if matches!(other, Ty::RowExt(..) | Ty::RowEmpty | Ty::Rigid(_)) => {
+                // `Diverge` is idempotent: `{Diverge, Diverge | e} == {Diverge | e}`.
+                if l == DIVERGE && self.row_has(tail, DIVERGE) {
+                    return self.unify(tail, other);
+                }
+                if l == DIVERGE && self.row_has(other, DIVERGE) {
+                    let (_, rest) = self.rewrite_row(other, l, &[])?;
+                    if self.row_has(&rest, DIVERGE) {
+                        return self.unify(&Ty::RowExt(l.clone(), vec![], tail.clone()), &rest);
+                    }
+                }
                 let tail_var = self.row_tail_var(tail);
-                let (args2, tail2) = self.rewrite_row(other, l)?;
+                let (args2, tail2) = self.rewrite_row(other, l, args)?;
                 if let Some(tv) = tail_var {
                     if self.is_bound(tv) {
                         return Err(UnifyError::RecursiveRow);
@@ -688,25 +863,85 @@ impl Subst {
     }
 
     /// Find `label` in `row`, returning its arguments and the remaining row.
-    fn rewrite_row(&mut self, row: &Ty, label: &str) -> Result<(Vec<Ty>, Ty), UnifyError> {
-        let row = self.shallow(row);
-        match &row {
-            Ty::RowExt(l, args, tail) if l == label => Ok((args.clone(), (**tail).clone())),
-            Ty::RowExt(l, args, tail) => {
-                let (a, t) = self.rewrite_row(tail, label)?;
-                Ok((a, Ty::RowExt(l.clone(), args.clone(), Box::new(t))))
+    /// Effect labels may occur more than once (`{Throw[IoError],
+    /// Throw[JsonError]}`): the occurrence is chosen by three-valued
+    /// matching against `want` — an identical one first, otherwise the
+    /// first one that is not apart. When every occurrence is apart, an open
+    /// row is extended with a new occurrence.
+    fn rewrite_row(&mut self, row: &Ty, label: &str, want: &[Ty]) -> Result<(Vec<Ty>, Ty), UnifyError> {
+        // Collect the spine.
+        let mut spine: Vec<(String, Vec<Ty>)> = Vec::new();
+        let mut cur = self.shallow(row);
+        loop {
+            match cur {
+                Ty::RowExt(l, a, t) => {
+                    spine.push((l, a));
+                    cur = self.shallow(&t);
+                }
+                other => {
+                    cur = other;
+                    break;
+                }
             }
+        }
+        let is_field = label.starts_with(FIELD_PREFIX);
+        let candidates: Vec<usize> = spine.iter().enumerate().filter(|(_, (l, _))| l == label).map(|(i, _)| i).collect();
+        let pick = if is_field || candidates.len() <= 1 {
+            candidates.first().copied().filter(|i| is_field || !self.args_apart(&spine[*i].1, want) || !matches!(cur, Ty::Var(_)))
+        } else {
+            candidates
+                .iter()
+                .copied()
+                .find(|i| self.identical(&spine[*i].1, want))
+                .or_else(|| candidates.iter().copied().find(|i| !self.args_apart(&spine[*i].1, want)))
+                .or_else(|| if matches!(cur, Ty::Var(_)) { None } else { candidates.first().copied() })
+        };
+        if let Some(i) = pick {
+            let (_, args) = spine.remove(i);
+            return Ok((args, Ty::row(spine, cur)));
+        }
+        match cur {
             Ty::Var(v) => {
-                let v = *v;
                 // Arity of the label's arguments is unknown here; the caller
                 // unifies them, so create them lazily via an arity probe.
                 let n = self.label_arity_hint(label);
                 let args: Vec<Ty> = (0..n).map(|_| self.fresh_ty()).collect();
-                let rest = self.fresh_row();
+                let rest = self.fresh(self.kinds[v as usize]);
                 self.set_binding(v, Ty::RowExt(label.to_string(), args.clone(), Box::new(rest.clone())));
-                Ok((args, rest))
+                Ok((args, Ty::row(spine, rest)))
             }
-            _ => Err(UnifyError::MissingLabel(label.to_string(), row.clone())),
+            other => Err(UnifyError::MissingLabel(label.to_string(), Ty::row(spine, other))),
+        }
+    }
+
+    /// Unify two label argument lists pairwise.
+    pub fn unify_args(&mut self, a: &[Ty], b: &[Ty]) -> Result<(), UnifyError> {
+        if a.len() != b.len() {
+            return Err(UnifyError::Arity(a.len(), b.len()));
+        }
+        for (x, y) in a.iter().zip(b) {
+            self.unify(x, y)?;
+        }
+        Ok(())
+    }
+
+    pub fn args_apart(&self, a: &[Ty], b: &[Ty]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).any(|(x, y)| self.apart(x, y))
+    }
+
+    /// Whether the row `row` (after substitution) mentions `label`.
+    pub fn row_has(&self, row: &Ty, label: &str) -> bool {
+        let mut cur = self.shallow(row);
+        loop {
+            match cur {
+                Ty::RowExt(l, _, t) => {
+                    if l == label {
+                        return true;
+                    }
+                    cur = self.shallow(&t);
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -784,7 +1019,7 @@ impl<'a> TyPrinter<'a> {
                     format!("{}{}", letter, i / 26)
                 }
             }
-            Kind::Row => {
+            Kind::RecordRow | Kind::EffectRow => {
                 let i = self.next_row;
                 self.next_row += 1;
                 if i == 0 {
@@ -816,12 +1051,29 @@ impl<'a> TyPrinter<'a> {
                 let name = match c {
                     TyCon::Int => "Int".to_string(),
                     TyCon::Float => "Float".to_string(),
+                    TyCon::I32 => "I32".to_string(),
+                    TyCon::F32 => "F32".to_string(),
+                    TyCon::U8 => "U8".to_string(),
+                    TyCon::Char => "Char".to_string(),
+                    TyCon::Bytes => "Bytes".to_string(),
+                    TyCon::Never => "Never".to_string(),
                     TyCon::Bool => "Bool".to_string(),
                     TyCon::String => "String".to_string(),
                     TyCon::Unit => "Unit".to_string(),
                     TyCon::Array => "Array".to_string(),
                     TyCon::Map => "Map".to_string(),
                     TyCon::Adt(id) => self.r.ty(*id).name.clone(),
+                    TyCon::Cont => "Cont".to_string(),
+                    TyCon::Cap(e) => {
+                        let name = self.r.effect(*e).name.clone();
+                        let n = args.len();
+                        let inst = args.last().map(|x| self.ty_z(x)).unwrap_or_default();
+                        if n <= 1 {
+                            return format!("{}@{}", name, inst);
+                        }
+                        let a: Vec<String> = args[..n - 1].iter().map(|x| self.ty_z(x)).collect();
+                        return format!("{}[{}]@{}", name, a.join(", "), inst);
+                    }
                 };
                 if args.is_empty() {
                     name
@@ -883,12 +1135,19 @@ impl<'a> TyPrinter<'a> {
         let mut parts: Vec<String> = labels
             .iter()
             .map(|(l, a)| {
-                if a.is_empty() {
-                    l.clone()
+                let (base, inst) = label_base(l);
+                let (a, instance) = if inst && !a.is_empty() { (&a[..a.len() - 1], a.last()) } else { (&a[..], None) };
+                let mut out = if a.is_empty() {
+                    base.to_string()
                 } else {
                     let args: Vec<String> = a.iter().map(|x| self.ty_z(x)).collect();
-                    format!("{}[{}]", l, args.join(", "))
+                    format!("{}[{}]", base, args.join(", "))
+                };
+                if let Some(i) = instance {
+                    out.push('@');
+                    out.push_str(&self.ty_z(i));
                 }
+                out
             })
             .collect();
         parts.sort();
@@ -988,7 +1247,7 @@ mod tests {
     #[test]
     fn row_unification_is_order_independent() {
         let mut s = Subst::new();
-        let tail = s.fresh_row();
+        let tail = s.fresh_erow();
         let a = Ty::row(vec![("Console".into(), vec![]), ("FS".into(), vec![])], Ty::RowEmpty);
         let b = Ty::row(vec![("FS".into(), vec![])], tail.clone());
         s.unify(&a, &b).unwrap();
@@ -1005,7 +1264,7 @@ mod tests {
     #[test]
     fn recursive_row_rejected() {
         let mut s = Subst::new();
-        let r = s.fresh_row();
+        let r = s.fresh_erow();
         let a = Ty::RowExt("A".into(), vec![], Box::new(r.clone()));
         let b = Ty::RowExt("B".into(), vec![], Box::new(r));
         assert!(s.unify(&a, &b).is_err());

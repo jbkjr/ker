@@ -29,11 +29,11 @@ impl Num[Dual] {
   }
 }
 
-pub fn cubic(x: a) -> a where Num[a] {
+@total pub fn cubic(x: a) -> a where Num[a] {
   x * x * x - x * x
 }
 
-pub fn deriv(f: (Dual) -> Dual ! e, x: Float) -> Float ! e {
+@total pub fn deriv(f: (Dual) -> Dual ! e, x: Float) -> Float ! e {
   let Dual(_, dx) = f(Dual(x, 1.0));
   dx
 }

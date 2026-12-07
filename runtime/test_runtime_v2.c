@@ -8,8 +8,14 @@
 #include <fcntl.h>
 #include <errno.h>
 
-static const KtOrd ints={KT_KEY_INT,NULL,NULL,NULL}, floats={KT_KEY_FLOAT,NULL,NULL,NULL},
-                   strings={KT_KEY_STRING,NULL,NULL,NULL}, bytes_ord={KT_KEY_BYTES,NULL,NULL,NULL};
+static const KtOrd ints={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_INT},
+                   floats={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_FLOAT},
+                   strings={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_STRING},
+                   bytes_ord={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_BYTES};
+_Static_assert(sizeof(KtDictEntry)==24,"compact Dict entry");
+static void test_key(KtCtx *c) {
+    kt_ctx_set_sip_key(c,UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908));
+}
 static double from_bits(uint64_t u) { double x; memcpy(&x,&u,8); return x; }
 static uint64_t bits(double x) { uint64_t u; memcpy(&u,&x,8); return u; }
 static void no_leaks(KtCtx *c) { assert(kt_stats(c).live_blocks==0); }
@@ -49,8 +55,38 @@ static void rc_test(KtCtx *c) {
     puts("PASS RC/100k iterative drop, unique FBIP reversal, shared preservation");
 }
 static void storage_test(KtCtx *c) {
+    uint64_t before=allocations(c), frees=kt_stats(c).frees;
+    KtStorage *string=kt_storage_new(c,KT_DTYPE_STRING,"hello",5);
+    assert(allocations(c)==before+1 && kt_stats(c).live_blocks==1);
+    assert(string->flags&KT_STORAGE_INLINE);
+    assert(string->data==(unsigned char *)string+64 && !memcmp(string->data,"hello",5));
+    kt_drop(c,&string->h);
+    assert(kt_stats(c).frees==frees+1); no_leaks(c);
+    unsigned char b[]={0,1,255};
+    before=allocations(c);
+    KtStorage *bytes=kt_storage_new(c,KT_DTYPE_BYTES,b,sizeof b);
+    assert(allocations(c)==before+1 && bytes->data==(unsigned char *)bytes+64);
+    assert(!memcmp(bytes->data,b,sizeof b)); kt_drop(c,&bytes->h); no_leaks(c);
+    /* A non-inline storage header must not free the external pointer and is NOT donatable without a lease. */
+    KtStorage *external=kt_storage_new(c,KT_DTYPE_BYTES,NULL,0);
+    external->flags=0; external->data=b; external->bytes=external->capacity=sizeof b;
+    assert(!kt_storage_donatable(external));
+    KtLease lease={0}; atomic_init(&lease.h.rc,1);
+    lease.h.desc_id=KT_D_LEASE; lease.epoch=7; external->epoch=7;
+    external->lease=&lease;
+    lease.flags=KT_LEASE_EXCLUSIVE|KT_LEASE_IMMUTABLE;
+    assert(!kt_storage_donatable(external));
+    lease.flags=KT_LEASE_EXCLUSIVE;
+    assert(kt_storage_donatable(external));
+    external->lease=NULL;
+    kt_drop(c,&external->h); assert(b[2]==255); no_leaks(c);
+    /* Unaligned byte-backed F64 import must not UB under strict aliasing or alignment checks. */
     double a[]={1.5,2.5,3.5};
-    KtStorage *s=kt_storage_new(c,KT_DTYPE_F64,a,sizeof a);
+    unsigned char unaligned[sizeof a + 1];
+    memcpy(unaligned + 1, a, sizeof a);
+    before=allocations(c);
+    KtStorage *s=kt_storage_new(c,KT_DTYPE_F64,unaligned+1,sizeof a);
+    assert(allocations(c)==before+1 && s->data==(unsigned char *)s+64);
     size_t n=0; const double *p=kt_array_f64(s,&n);
     assert(n==3 && ((uintptr_t)p%64)==0 && ((uintptr_t)s%64)==0);
     assert((uintptr_t)(p+1)-(uintptr_t)p==8 && p[2]==3.5 && p==s->data);
@@ -60,7 +96,7 @@ static void storage_test(KtCtx *c) {
     KtTensor *t=kt_tensor_new(c,s,shape,16);
     assert(t->byte_offset==16 && t->ndim==1);
     kt_drop(c,&t->h); no_leaks(c);
-    puts("PASS 64-byte aligned typed storage, stride 8, negative stride tensor");
+    puts("PASS one-allocation inline String/Bytes/F64, external data ownership, alignment and tensor");
 }
 typedef struct { int fd; pthread_mutex_t lock; int order[4],count; } TrapData;
 typedef struct { TrapData *d; int id; } Observer;
@@ -92,7 +128,8 @@ static void trap_entry(KtCtx *c,void *arg) {
 static void healthy(KtCtx *c,void *arg) { (void)arg; kt_drop(c,&kt_cons(c,NULL,1)->h); }
 static void traps(KtCtx *healthy_ctx) {
     KtCtx *c=kt_ctx_new(); assert(c);
-    assert(memcmp(c->sip_key,healthy_ctx->sip_key,16)!=0);
+    test_key(c);
+    assert(!memcmp(c->sip_key,healthy_ctx->sip_key,16));
     assert(!memcmp(c->rng,healthy_ctx->rng,sizeof c->rng));
     kt_rng_seed(c,0); kt_rng_seed(healthy_ctx,0);
     assert(kt_rng_next(c)==UINT64_C(0xe220a8397b1dcdaf));
@@ -102,7 +139,12 @@ static void traps(KtCtx *healthy_ctx) {
     assert(kt_ctx_run(c,trap_entry,&f)==K_TRAP);
     assert(f.d.count==2 && f.d.order[0]==2 && f.d.order[1]==1);
     assert(kt_ctx_poisoned(c) && !kt_ctx_poisoned(healthy_ctx)); no_leaks(c);
-    uint32_t code,span; assert(kt_ctx_error(c,&code,&span) && code==KT_ERR_OOM && span==0);
+    uint32_t code,span; const char *message=NULL;
+    assert(kt_ctx_error(c,&code,&span,&message) && code==KT_ERR_OOM && span==0);
+    assert(message && !strcmp(message,"allocation failure"));
+    assert(kt_ctx_error(c,NULL,NULL,NULL));
+    message=NULL; assert(kt_ctx_error(c,NULL,NULL,&message) && !strcmp(message,"allocation failure"));
+    assert(!kt_ctx_error(healthy_ctx,&code,&span,&message) && !code && !span && !message);
     assert(kt_ctx_run(c,healthy,NULL)==K_TRAP);
     assert(kt_ctx_run(healthy_ctx,healthy,NULL)==K_OK); no_leaks(healthy_ctx);
     assert(!pthread_mutex_destroy(&f.d.lock)); kt_ctx_free(c);
@@ -111,9 +153,9 @@ static void traps(KtCtx *healthy_ctx) {
 static int custom_cmp(KtValue a,KtValue b,const void *data) {
     (void)data; int64_t x=a.u.i/10,y=b.u.i/10; return (x>y)-(x<y);
 }
-static const KtOrd custom={KT_KEY_GENERIC,custom_cmp,NULL,NULL};
+static const KtOrd custom={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_GENERIC,.cmp=custom_cmp};
 static void dict_test(KtCtx *c) {
-    KtDict *d=kt_dict_new(c,&floats);
+    KtDict *d=kt_dict_new(c,&floats,KT_FLOAT,KT_INT);
     double nan1=from_bits(UINT64_C(0x7ff8000000000001)),nan2=from_bits(UINT64_C(0xfff8000000000002));
     d=kt_dict_put(c,d,kt_float(0.0),kt_int(1));
     d=kt_dict_put(c,d,kt_float(nan1),kt_int(2));
@@ -139,7 +181,7 @@ static void dict_test(KtCtx *c) {
     assert(count==6 && bits(k.u.f)==(1ULL<<63));
     i=0; assert(kt_dict_next(snap,&i,&k,&v) && bits(k.u.f)==0);
     kt_drop(c,(KtHeader *)d); kt_drop(c,(KtHeader *)snap);
-    d=kt_dict_new(c,&ints);
+    d=kt_dict_new(c,&ints,KT_INT,KT_INT);
     for (int j=0;j<50000;j++) d=kt_dict_put(c,d,kt_int(j),kt_int(j+1));
     for (int j=0;j<50000;j++) assert(kt_dict_get(c,d,kt_int(j),&v) && v.u.i==j+1);
     for (int j=0;j<50000;j+=2) d=kt_dict_remove(c,d,kt_int(j));
@@ -147,7 +189,7 @@ static void dict_test(KtCtx *c) {
     i=0; for (int j=1;j<50000;j+=2) assert(kt_dict_next(d,&i,&k,&v) && k.u.i==j);
     for (int j=0;j<50000;j+=2) assert(kt_dict_next(d,&i,&k,&v) && k.u.i==j && v.u.i==-j);
     assert(!kt_dict_next(d,&i,&k,&v)); kt_drop(c,(KtHeader *)d);
-    d=kt_dict_new(c,&custom);
+    d=kt_dict_new(c,&custom,KT_INT,KT_INT);
     for (int j=99;j>=0;j--) d=kt_dict_put(c,d,kt_int(j),kt_int(j));
     assert(kt_dict_size(d)==10 && kt_dict_get(c,d,kt_int(55),&v) && v.u.i==50);
     i=0; for (int j=99;j>=9;j-=10) assert(kt_dict_next(d,&i,&k,&v) && k.u.i==j);
@@ -161,8 +203,8 @@ static int exact_cmp(KtValue a,KtValue b,const void *p) {
     (void)p; return (a.u.i>b.u.i)-(a.u.i<b.u.i);
 }
 static void collision_refs(KtCtx *c) {
-    const KtOrd ord={KT_KEY_GENERIC,exact_cmp,collision,NULL};
-    KtDict *d=kt_dict_new(c,&ord);
+    const KtOrd ord={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_GENERIC,.cmp=exact_cmp,.hash=collision};
+    KtDict *d=kt_dict_new(c,&ord,KT_INT,KT_REF);
     for (int i=0;i<1000;i++) d=kt_dict_put(c,d,kt_int(i),kt_ref(&kt_cons(c,NULL,i)->h));
     KtDict *s=d; kt_retain(c,(KtHeader *)s);
     for (int i=0;i<1000;i+=2) d=kt_dict_remove(c,d,kt_int(i));
@@ -185,6 +227,75 @@ static void collision_refs(KtCtx *c) {
     }
     kt_drop(c,(KtHeader *)tree); kt_drop(c,(KtHeader *)saved); no_leaks(c);
     puts("PASS forced hash collisions, tombstone probing and ref-valued Dict/SortedDict snapshot ownership");
+}
+static int captured_cmp(KtValue a,KtValue b,const void *data) {
+    const KtCons *p=data;
+    assert(p->head==42);
+    return exact_cmp(a,b,NULL);
+}
+static void raw_ref_dict_test(KtCtx *c) {
+    KtDict *d=kt_dict_new(c,&strings,KT_REF,KT_REF);
+    KtStorage *first=kt_storage_new(c,KT_DTYPE_STRING,"first",5);
+    KtCons *val=kt_cons(c,NULL,1);
+    d=kt_dict_put(c,d,kt_ref(&first->h),kt_ref(&val->h));
+    KtDict *saved=d; kt_retain(c,(KtHeader *)saved);
+    KtStorage *equal=kt_storage_new(c,KT_DTYPE_STRING,"first",5);
+    KtCons *replacement=kt_cons(c,NULL,2);
+    d=kt_dict_put(c,d,kt_ref(&equal->h),kt_ref(&replacement->h));
+    for (unsigned i=0;i<32;i++) {
+        char key[8]; int n=snprintf(key,sizeof key,"k%u",i);
+        d=kt_dict_put(c,d,kt_ref(&kt_storage_new(c,KT_DTYPE_STRING,key,(size_t)n)->h),
+                      kt_ref(&kt_cons(c,NULL,i)->h));
+    }
+    KtValue k,v; size_t pos=0;
+    assert(kt_dict_next(d,&pos,&k,&v) && k.tag==KT_REF && k.u.p==&first->h &&
+           v.tag==KT_REF && v.u.p==&replacement->h);
+    assert(kt_dict_get(c,saved,k,&v) && v.u.p==&val->h);
+    assert(kt_dict_get(c,d,k,&v) && v.u.p==&replacement->h);
+    d=kt_dict_remove(c,d,k); /* borrowed key; snapshot still holds original */
+    assert(!kt_dict_get(c,d,k,NULL) && kt_dict_get(c,saved,k,&v));
+    kt_drop(c,(KtHeader *)d); kt_drop(c,(KtHeader *)saved); no_leaks(c);
+    puts("PASS compact Dict ref key/value identity across overwrite, growth, snapshot and deletion");
+}
+static void ord_test(KtCtx *c) {
+    assert(atomic_load(&ints.h.rc)==0);
+    KtDict *d=kt_dict_new(c,&ints,KT_INT,KT_UNIT);
+    d=kt_dict_put(c,d,kt_int(INT64_MIN),kt_unit());
+    KtValue v;
+    assert(kt_dict_get(c,d,kt_int(INT64_MIN),&v) && v.tag==KT_UNIT);
+    kt_mark_shared(c,(KtHeader *)d);
+    kt_drop(c,(KtHeader *)d);
+    assert(atomic_load(&ints.h.rc)==0); no_leaks(c);
+    KtCons *capture=kt_cons(c,NULL,42);
+    KtOrd *ord=kt_ord_new(c,KT_KEY_GENERIC,captured_cmp,collision,capture,&capture->h);
+    assert(atomic_load(&ord->h.rc)==1 && atomic_load(&capture->h.rc)==2);
+    kt_drop(c,&capture->h);
+    d=kt_dict_new(c,ord,KT_INT,KT_FLOAT);
+    KtSortedDict *tree=kt_sorted_new(c,ord);
+    assert(atomic_load(&ord->h.rc)==3);
+    kt_drop(c,&ord->h); /* only the maps own the evidence now */
+    double nan=from_bits(UINT64_C(0x7ff800000000002a));
+    d=kt_dict_put(c,d,kt_int(10),kt_float(nan));
+    tree=kt_sorted_put(c,tree,kt_int(10),kt_int(100));
+    KtDict *saved=d; kt_retain(c,(KtHeader *)saved);
+    KtSortedDict *saved_tree=tree; kt_retain(c,(KtHeader *)saved_tree);
+    d=kt_dict_put(c,d,kt_int(20),kt_float(-0.0));
+    tree=kt_sorted_put(c,tree,kt_int(20),kt_int(200));
+    assert(atomic_load(&ord->h.rc)==4);
+    assert(kt_dict_get(c,d,kt_int(10),&v) && v.tag==KT_FLOAT && bits(v.u.f)==bits(nan));
+    assert(kt_dict_get(c,d,kt_int(20),&v) && bits(v.u.f)==(UINT64_C(1)<<63));
+    assert(!kt_dict_get(c,saved,kt_int(20),NULL));
+    assert(kt_sorted_get(saved_tree,kt_int(10),&v) && v.u.i==100);
+    kt_drop(c,(KtHeader *)saved);
+    kt_drop(c,(KtHeader *)saved_tree);
+    assert(atomic_load(&ord->h.rc)==2);
+    kt_mark_shared(c,(KtHeader *)d);
+    assert(atomic_load(&ord->h.rc)==-2 && atomic_load(&capture->h.rc)==-1);
+    kt_drop(c,(KtHeader *)d);
+    assert(atomic_load(&ord->h.rc)==-1);
+    assert(kt_sorted_get(tree,kt_int(20),&v) && v.u.i==200);
+    kt_drop(c,(KtHeader *)tree); no_leaks(c);
+    puts("PASS immortal/heap Ord with owned capture, Dict/SortedDict COW and shared graph lifetime");
 }
 static void verify_ints(const KtSortedDict *d,int step,int offset,int n) {
     KtSortedIter it; kt_sorted_iter(d,&it);
@@ -321,7 +432,7 @@ static void fail_tree(KtCtx *c,void *arg) {
 }
 static void fail_dict(KtCtx *c,void *arg) {
     (void)arg;
-    KtDict *d=kt_dict_new(c,&strings);
+    KtDict *d=kt_dict_new(c,&strings,KT_REF,KT_INT);
     for (int i=0;i<64;i++) d=kt_dict_put(c,d,string_key(c,i,KT_DTYPE_STRING),kt_int(i));
     KtDict *s=d; kt_retain(c,(KtHeader *)s);
     for (int i=0;i<64;i++) {
@@ -331,15 +442,29 @@ static void fail_dict(KtCtx *c,void *arg) {
     kt_drop(c,(KtHeader *)s); kt_drop(c,(KtHeader *)d);
 }
 static void exhaustive_faults(KtEntry f) {
-    KtCtx *trial=kt_ctx_new(); assert(trial);
+    KtCtx *trial=kt_ctx_new(); assert(trial); test_key(trial);
     assert(kt_ctx_run(trial,f,NULL)==K_OK); no_leaks(trial);
     uint64_t n=allocations(trial); kt_ctx_free(trial);
     for (uint64_t i=0;i<n;i++) {
-        KtCtx *c=kt_ctx_new(); assert(c); kt_fail_after(c,i);
+        KtCtx *c=kt_ctx_new(); assert(c); test_key(c); kt_fail_after(c,i);
         assert(kt_ctx_run(c,f,NULL)==K_TRAP && kt_ctx_poisoned(c));
         no_leaks(c); assert(c->error.code==KT_ERR_OOM); kt_ctx_free(c);
     }
     printf("  allocation failure positions exercised: %llu\n",(unsigned long long)n);
+}
+static void deterministic_test(void) {
+    KtCtx *a=kt_ctx_new(),*b=kt_ctx_new();
+    assert(a && b);
+    test_key(a); test_key(b);
+    assert(!memcmp(a->sip_key,b->sip_key,sizeof a->sip_key));
+    assert(kt_siphash13(a->sip_key,NULL,0)==UINT64_C(0xabac0158050fc4dc));
+    assert(kt_ctx_run(a,fail_dict,NULL)==K_OK && kt_ctx_run(b,fail_dict,NULL)==K_OK);
+    KtStats x=kt_stats(a),y=kt_stats(b);
+    assert(x.allocations==y.allocations && x.reuses==y.reuses && x.frees==y.frees &&
+           x.node_copies==y.node_copies && x.system_allocations==y.system_allocations &&
+           x.live_blocks==y.live_blocks);
+    no_leaks(a); no_leaks(b); kt_ctx_free(a); kt_ctx_free(b);
+    puts("PASS explicitly seeded deterministic SipHash and map allocation statistics");
 }
 static void reject_entry_test(KtCtx *c) {
     pthread_t t; assert(!pthread_create(&t,NULL,wrong_thread,c));
@@ -352,7 +477,15 @@ static KtValue plus(KtCtx *c,KtValue x,KtValue *caps,size_t n) {
     (void)c; assert(n==1); return kt_int(x.u.i+caps[0].u.i);
 }
 static void tape_test(KtCtx *c) {
-    KtPrompt p,q; kt_prompt_push(c,&p,1,NULL,kt_int(0),NULL);
+    KtPrompt p,q,r,s; kt_prompt_push(c,&p,1,NULL,kt_int(0),NULL);
+    kt_prompt_push(c,&q,2,NULL,kt_unit(),NULL);
+    kt_prompt_push(c,&r,1,NULL,kt_unit(),NULL);
+    kt_prompt_push(c,&s,3,NULL,kt_unit(),NULL);
+    assert(kt_prompt_find(c,1,0)==&r && kt_prompt_find(c,1,1)==&p);
+    assert(!kt_prompt_find(c,1,2) && !kt_prompt_find(c,4,0));
+    assert(kt_prompt_find(c,2,0)==&q && !kt_prompt_find(c,2,1));
+    kt_prompt_pop(c,&s); kt_prompt_pop(c,&r); kt_prompt_pop(c,&q);
+    assert(kt_prompt_find(c,1,0)==&p && !kt_prompt_find(c,1,1));
     KtValue state=kt_prompt_take(c,&p),out; assert(state.u.i==0);
     KtValue cap=kt_int(1);
     kt_tape_push(c,&p,plus,&cap,1); kt_prompt_resume(c,&p,kt_int(7),kt_int(1),&out);
@@ -366,15 +499,128 @@ static void tape_test(KtCtx *c) {
     for (int i=0;i<1000000;i++) kt_tape_push(c,&p,plus,&cap,1);
     assert(kt_tape_fold(c,&p,kt_int(0)).u.i==1000000);
     kt_prompt_pop(c,&p); no_leaks(c);
-    puts("PASS prompt state, targeted abort, 41 witness, million-record iterative tape");
+    puts("PASS prompt interned label matching/skip depth, state, targeted abort and million-record tape");
+}
+static void orig_release(void *p) { *(int *)p += 10; }
+static void bogus_release(void *p) { *(int *)p += 1000; }
+static void double_arm_entry(KtCtx *c,void *arg) {
+    int *hits=arg;
+    KtResource *r=kt_resource_reserve(c);
+    kt_resource_arm(c,r,orig_release,hits);
+    kt_resource_arm(c,r,bogus_release,hits); /* must trap before overwriting release/arg */
+}
+static void pop_abort_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    KtPrompt p; kt_prompt_push(c,&p,7,NULL,kt_unit(),NULL);
+    KtHeader *pkt=&kt_cons(c,NULL,1)->h;
+    kt_abort_set(c,&p,1,pkt);
+    kt_prompt_pop(c,&p); /* must trap rather than leaving dangling abort target */
+}
+static void escape_abort_entry(KtCtx *c,void *arg) {
+    KtPrompt *p=arg;
+    kt_prompt_push(c,p,9,NULL,kt_unit(),NULL);
+    KtHeader *pkt=&kt_cons(c,NULL,99)->h;
+    kt_abort_set(c,p,5,pkt);
+    /* intentionally leave status=K_ABORT; test discards cleanly afterwards */
+}
+typedef struct { int log[4], count; } FinState;
+static void fin_inner(KtCtx *c,void *arg) {
+    FinState *s=arg; s->log[s->count++]=1;
+    kt_trap(c,KT_ERR_INVALID,11,"first finalizer trap");
+}
+static void fin_outer(KtCtx *c,void *arg) {
+    FinState *s=arg; s->log[s->count++]=2;
+    kt_trap(c,KT_ERR_OVERFLOW,22,"second finalizer trap");
+}
+static void fin_drain_entry(KtCtx *c,void *arg) {
+    FinState *s=arg;
+    assert(kt_finalizer_run(c,fin_inner,s)==K_TRAP);
+    assert(kt_finalizer_run(c,fin_outer,s)==K_TRAP);
+    kt_finalizer_finish(c);
+    abort(); /* unreachable */
+}
+static int cons_cmp(KtValue a,KtValue b,const void *data) {
+    (void)data;
+    int64_t x=((const KtCons *)a.u.p)->head, y=((const KtCons *)b.u.p)->head;
+    return (x>y)-(x<y);
+}
+static void missing_ref_cmp_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    KtSortedDict *a=kt_sorted_new(c,&ints),*b=kt_sorted_new(c,&ints);
+    a=kt_sorted_put(c,a,kt_int(1),kt_ref(&kt_cons(c,NULL,1)->h));
+    b=kt_sorted_put(c,b,kt_int(1),kt_ref(&kt_cons(c,NULL,2)->h));
+    (void)kt_sorted_cmp(c,a,b,NULL,NULL);
+}
+static void incompat_ord_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    const KtOrd alt={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_GENERIC,.cmp=exact_cmp,.hash=collision};
+    KtDict *a=kt_dict_new(c,&custom,KT_INT,KT_INT);
+    KtDict *b=kt_dict_new(c,&alt,KT_INT,KT_INT);
+    (void)kt_dict_eq(c,a,b,NULL,NULL);
+}
+static void review_fixes_test(KtCtx *healthy_ctx) {
+    /* 1. Double-arm drains original callback, never replacement */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        int hits=0;
+        assert(kt_ctx_run(c,double_arm_entry,&hits)==K_TRAP && kt_ctx_poisoned(c));
+        assert(hits==10); no_leaks(c); kt_ctx_free(c);
+    }
+    /* 2. Popping pending abort target traps cleanly */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        assert(kt_ctx_run(c,pop_abort_entry,NULL)==K_TRAP && kt_ctx_poisoned(c));
+        no_leaks(c); kt_ctx_free(c);
+    }
+    /* 3. Unclaimed abort blocks re-entry until discarded, with zero leaks */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        KtPrompt p;
+        assert(kt_ctx_run(c,escape_abort_entry,&p)==K_ABORT);
+        assert(kt_ctx_run(c,healthy,NULL)==K_TRAP); /* rejected while status!=K_OK */
+        kt_ctx_abort_discard(c);
+        kt_prompt_pop(c,&p);
+        assert(kt_ctx_run(c,healthy,NULL)==K_OK);
+        no_leaks(c); kt_ctx_free(c);
+    }
+    /* 4. Finalizer drain runs outer language finalizer after inner trap and keeps first error */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        FinState s={0};
+        assert(kt_ctx_run(c,fin_drain_entry,&s)==K_TRAP && kt_ctx_poisoned(c));
+        assert(s.count==2 && s.log[0]==1 && s.log[1]==2);
+        uint32_t code=0,span=0; const char *msg=NULL;
+        assert(kt_ctx_error(c,&code,&span,&msg) && code==KT_ERR_INVALID && span==11 &&
+               msg && !strcmp(msg,"first finalizer trap"));
+        no_leaks(c); kt_ctx_free(c);
+    }
+    /* 5. Ref-valued SortedDict cmp requires explicit vcmp and is antisymmetric */
+    {
+        KtSortedDict *a=kt_sorted_new(healthy_ctx,&ints),*b=kt_sorted_new(healthy_ctx,&ints);
+        a=kt_sorted_put(healthy_ctx,a,kt_int(1),kt_ref(&kt_cons(healthy_ctx,NULL,10)->h));
+        b=kt_sorted_put(healthy_ctx,b,kt_int(1),kt_ref(&kt_cons(healthy_ctx,NULL,20)->h));
+        assert(kt_sorted_cmp(healthy_ctx,a,b,cons_cmp,NULL)<0);
+        assert(kt_sorted_cmp(healthy_ctx,b,a,cons_cmp,NULL)>0);
+        assert(!kt_sorted_eq(healthy_ctx,a,b,cons_cmp,NULL));
+        kt_drop(healthy_ctx,(KtHeader *)a); kt_drop(healthy_ctx,(KtHeader *)b);
+        no_leaks(healthy_ctx);
+        KtCtx *c=kt_ctx_new(); assert(c);
+        assert(kt_ctx_run(c,missing_ref_cmp_entry,NULL)==K_TRAP && kt_ctx_poisoned(c));
+        no_leaks(c); kt_ctx_free(c);
+        KtCtx *c2=kt_ctx_new(); assert(c2);
+        assert(kt_ctx_run(c2,incompat_ord_entry,NULL)==K_TRAP && kt_ctx_poisoned(c2));
+        no_leaks(c2); kt_ctx_free(c2);
+    }
+    puts("PASS Astra review fixes: unaligned F64, donatable lease, double-arm, abort-pop, finalizer drain, ref Ord/compat");
 }
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
     uint64_t key[]={UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908)};
     assert(kt_siphash13(key,NULL,0)==UINT64_C(0xabac0158050fc4dc));
-    rc_test(c); storage_test(c); traps(c); dict_test(c); collision_refs(c); sorted_int_test(c);
+    test_key(c); rc_test(c); storage_test(c); traps(c); dict_test(c); collision_refs(c); raw_ref_dict_test(c); ord_test(c); sorted_int_test(c);
     edge_keys(c); sorted_float_test(c); sorted_strings(c,&strings,KT_DTYPE_STRING);
-    sorted_strings(c,&bytes_ord,KT_DTYPE_BYTES); generic_test(c); reject_entry_test(c); tape_test(c);
+    sorted_strings(c,&bytes_ord,KT_DTYPE_BYTES); generic_test(c); deterministic_test(); reject_entry_test(c); tape_test(c);
+    review_fixes_test(c);
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

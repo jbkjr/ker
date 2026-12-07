@@ -30,6 +30,10 @@ pub fn lower_program(c: &Checked) -> Result<Program, Vec<Diagnostic>> {
     if !c.ok() {
         return Err(c.errors().cloned().collect());
     }
+    let gated = runtime_gate(c);
+    if !gated.is_empty() {
+        return Err(gated);
+    }
     let mut l = Lowerer::new(c);
     l.declare();
     l.roots();
@@ -407,7 +411,7 @@ impl<'r> Lowerer<'r> {
             Ty::Var(v) => Some(match cx.mono.get(&(false, *v)) {
                 Some(t) => t.clone(),
                 None => match s.var_kind(*v) {
-                    Kind::Row => Ty::RowEmpty,
+                    Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
                     Kind::Type => Ty::unit(),
                 },
             }),
@@ -439,6 +443,9 @@ impl<'r> Lowerer<'r> {
                         Some(id) => IrType::Adt(*id, args.iter().map(|x| self.ir_with(x, leaf)).collect()),
                         None => IrType::Erased,
                     },
+                    // v0.2a scalars, `Never`, continuations and capability
+                    // handles have no runtime representation before Wave 3.
+                    TyCon::I32 | TyCon::F32 | TyCon::U8 | TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,
@@ -506,7 +513,7 @@ impl<'r> Lowerer<'r> {
 
     fn default_args(&self, d: DefId) -> Vec<Ty> {
         match self.t.schemes.get(&d) {
-            Some(sc) => sc.kinds.iter().map(|k| if *k == Kind::Row { Ty::RowEmpty } else { Ty::unit() }).collect(),
+            Some(sc) => sc.kinds.iter().map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() }).collect(),
             None => vec![],
         }
     }
@@ -521,7 +528,7 @@ impl<'r> Lowerer<'r> {
             .iter()
             .enumerate()
             .map(|(i, k)| match k {
-                Kind::Row => Ty::RowEmpty,
+                Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
                 Kind::Type => out.get(i).cloned().flatten().filter(|t| !matches!(t, Ty::RowEmpty | Ty::RowExt(..))).unwrap_or(Ty::unit()),
             })
             .collect()
@@ -1328,7 +1335,7 @@ impl<'r> Lowerer<'r> {
         match_gen(&sc.ty, &cty, &mut out);
         (1..sc.kinds.len())
             .map(|j| match sc.kinds[j] {
-                Kind::Row => Ty::RowEmpty,
+                Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
                 Kind::Type => out.get(j).cloned().flatten().filter(|t| !matches!(t, Ty::RowEmpty | Ty::RowExt(..))).unwrap_or(Ty::unit()),
             })
             .collect()
@@ -1713,7 +1720,7 @@ impl<'r> Lowerer<'r> {
                 }
                 tree
             }
-            PatKind::Ctor(..) => {
+            PatKind::Ctor(..) | PatKind::Struct(..) => {
                 let (tid, targs) = match &occ.ty {
                     Ty::Con(TyCon::Adt(t), a) => (*t, a.clone()),
                     _ => return DTree::Fail,
@@ -1728,14 +1735,29 @@ impl<'r> Lowerer<'r> {
                     let sub_rows: Vec<MRow<'r>> = rows
                         .iter()
                         .filter_map(|row| {
+                            let mut r2 = row.clone();
                             let sub: Vec<Option<&'r Pat>> = match row.cols[j] {
                                 Some(p) => match (&p.kind, self.r.pat_ctor.get(&p.id)) {
                                     (PatKind::Ctor(_, args), Some(pc)) if pc == c => args.iter().map(Some).collect(),
+                                    // Named fields by position; a punned field
+                                    // binds the field's occurrence directly.
+                                    (PatKind::Struct(_, fps, _), Some(pc)) if pc == c => {
+                                        let names = self.r.ctor(*c).field_names.clone().unwrap_or_default();
+                                        (0..n)
+                                            .map(|fi| match names.get(fi).and_then(|nm| fps.iter().find(|(f, _, _)| f == nm)) {
+                                                Some((_, Some(sp), _)) => Some(sp),
+                                                Some((_, None, id)) => {
+                                                    r2.binds.push((*id, focc[fi].local, self.ir(&focc[fi].ty)));
+                                                    None
+                                                }
+                                                None => None,
+                                            })
+                                            .collect()
+                                    }
                                     _ => return None,
                                 },
                                 None => vec![None; n],
                             };
-                            let mut r2 = row.clone();
                             r2.cols.splice(j..j + 1, sub);
                             Some(r2)
                         })
@@ -2062,4 +2084,56 @@ fn resume_tail(e: &Expr) -> bool {
         ExprKind::Match(s, arms) => none(s) && arms.iter().all(|a| a.guard.as_ref().map(|g| none(g)).unwrap_or(true) && resume_tail(&a.body)),
         _ => false,
     }
+}
+
+/// Wave 2A forms that type-check but have no runtime yet (the evaluator
+/// oracle for them lands in Wave 3): named handlers, `finally` and
+/// first-class continuations. Reported instead of being lowered wrongly.
+fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
+    use crate::totality::{visit_block, visit_expr};
+    let r = &c.resolved;
+    let mut out = Vec::new();
+    for d in &r.defs {
+        let item = r.item(d.id);
+        let mut found: Vec<(Span, &'static str)> = Vec::new();
+        let mut f = |e: &Expr| match &e.kind {
+            ExprKind::Handle(_, h) => {
+                if let Some((_, _, sp)) = &h.as_name {
+                    found.push((*sp, "A named handler (`handle ... as h`)"));
+                }
+                if let Some(fin) = &h.finally {
+                    found.push((fin.span, "A `finally` clause"));
+                }
+            }
+            ExprKind::Var(_) => {
+                if let Some(Res::Local(crate::resolve::LocalId(b))) = r.res.get(&e.id) {
+                    if r.clause_op.contains_key(b) {
+                        found.push((e.span, "A first-class `resume` (continuation value)"));
+                    }
+                }
+            }
+            _ => {}
+        };
+        match (d.kind, &item.kind) {
+            (DefKind::Fn | DefKind::ImplMethod, _) => {
+                if let Some(fd) = r.fn_decl(d.id) {
+                    for ct in &fd.contracts {
+                        visit_expr(&ct.expr, &mut f);
+                    }
+                    visit_block(&fd.body, &mut f);
+                }
+            }
+            (DefKind::Let, ItemKind::Let(l)) => visit_expr(&l.value, &mut f),
+            (DefKind::Test, ItemKind::Test(t)) => visit_block(&t.body, &mut f),
+            (DefKind::Prop, ItemKind::Prop(p)) => visit_block(&p.body, &mut f),
+            _ => {}
+        }
+        for (span, what) in found {
+            out.push(
+                Diagnostic::error("E_UNSUPPORTED_RUNTIME", d.source, span, format!("{} type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).", what))
+                    .with_hint("Use `ker check` for now."),
+            );
+        }
+    }
+    out
 }

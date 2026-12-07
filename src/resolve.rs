@@ -20,7 +20,7 @@ macro_rules! id_type {
     )*};
 }
 
-id_type!(DefId, TypeId, CtorId, EffectId, OpId, TraitId, ImplId, AliasId, BuiltinId);
+id_type!(DefId, TypeId, CtorId, EffectId, OpId, TraitId, ImplId, AliasId, BuiltinId, RowAliasId);
 
 /// A local binder (parameter, `let`/pattern variable, local `fn`, handler
 /// state, `resume`, `result`), identified by its binding node.
@@ -105,6 +105,12 @@ pub struct DefInfo {
 pub enum BuiltinType {
     Int,
     Float,
+    I32,
+    F32,
+    U8,
+    Char,
+    Bytes,
+    Never,
     Bool,
     String,
     Unit,
@@ -118,6 +124,10 @@ pub struct TypeInfo {
     pub def: Option<DefId>,
     pub name: String,
     pub params: Vec<String>,
+    /// Kind of each parameter, inferred from its uses in the fields.
+    pub param_kinds: Vec<Kind>,
+    /// Declared with `struct` (one constructor named like the type).
+    pub is_struct: bool,
     pub ctors: Vec<CtorId>,
     pub opaque: bool,
     pub module: usize,
@@ -131,6 +141,8 @@ pub struct CtorInfo {
     pub tag: u32,
     pub name: String,
     pub fields: Vec<TypeExpr>,
+    /// Field names of a `struct` or a named-field variant.
+    pub field_names: Option<Vec<String>>,
     pub span: Span,
 }
 
@@ -142,10 +154,17 @@ pub struct EffectInfo {
     /// Row label (unique): plain name for std/entry, qualified otherwise.
     pub label: String,
     pub params: Vec<String>,
+    pub param_kinds: Vec<Kind>,
     pub ops: Vec<OpId>,
     pub is_div: bool,
     /// Built-in host effect (`Console`, `FS`, `Clock`, `Rand`).
     pub host: bool,
+    /// `cap effect`: only used instanced (`ReadDir@s`), handled by `as h`.
+    pub is_cap: bool,
+    /// Capability metadata for `ThreadSafe[e]`: may this effect be
+    /// performed from another thread? Host effects carry explicit metadata;
+    /// user effects and capability handles are thread-affine.
+    pub thread_safe: bool,
     pub module: usize,
 }
 
@@ -167,7 +186,32 @@ pub struct TraitInfo {
     pub methods: Vec<OpSig>,
     /// `Eq`, `Ord`, `Show`: built in and derived structurally.
     pub structural: bool,
+    pub param_kinds: Vec<Kind>,
+    /// A built-in kind-general predicate (`OneShot`, `ThreadSafe`, `Send`,
+    /// `Data`) rather than an ordinary trait.
+    pub builtin_pred: Option<BuiltinPred>,
     pub module: usize,
+}
+
+/// The built-in kind-general predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinPred {
+    OneShot,
+    ThreadSafe,
+    Send,
+    Data,
+}
+
+/// `row Console = {Stdout, Stderr, Stdin}`.
+#[derive(Clone, Debug)]
+pub struct RowAliasInfo {
+    pub id: RowAliasId,
+    pub name: String,
+    pub params: Vec<String>,
+    pub row: RowExpr,
+    pub module: usize,
+    pub source: SourceId,
+    pub name_span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +230,7 @@ pub struct AliasInfo {
     pub def: DefId,
     pub name: String,
     pub params: Vec<String>,
+    pub param_kinds: Vec<Kind>,
     pub ty: TypeExpr,
     pub module: usize,
 }
@@ -270,13 +315,24 @@ pub struct ModScope {
     pub effects: HashMap<String, EffectId>,
     pub traits: HashMap<String, TraitId>,
     pub modules: HashMap<String, ModRef>,
+    /// Row aliases (they share the effect-label namespace).
+    pub rows: HashMap<String, RowAliasId>,
 }
 
 impl ModScope {
+    /// Add `other`'s names, which shadow existing ones. A row alias and an
+    /// effect share one namespace, so each also hides the other kind.
     fn absorb(&mut self, other: &ModScope) {
         self.values.extend(other.values.iter().map(|(k, v)| (k.clone(), *v)));
         self.types.extend(other.types.iter().map(|(k, v)| (k.clone(), *v)));
+        for k in other.effects.keys() {
+            self.rows.remove(k);
+        }
+        for k in other.rows.keys() {
+            self.effects.remove(k);
+        }
         self.effects.extend(other.effects.iter().map(|(k, v)| (k.clone(), *v)));
+        self.rows.extend(other.rows.iter().map(|(k, v)| (k.clone(), *v)));
         self.traits.extend(other.traits.iter().map(|(k, v)| (k.clone(), *v)));
         self.modules.extend(other.modules.iter().map(|(k, v)| (k.clone(), *v)));
     }
@@ -430,6 +486,7 @@ pub struct Resolved {
     pub traits: Vec<TraitInfo>,
     pub impls: Vec<ImplInfo>,
     pub aliases: Vec<AliasInfo>,
+    pub row_aliases: Vec<RowAliasInfo>,
     pub builtins: Vec<BuiltinFn>,
     /// Effective scope of each module.
     pub scopes: Vec<ModScope>,
@@ -438,8 +495,10 @@ pub struct Resolved {
     pub map_scope: ModScope,
     /// Var/Ctor expression id → meaning.
     pub res: HashMap<NodeId, Res>,
-    /// Constructor pattern id → constructor.
+    /// Constructor pattern id → constructor (also named-field patterns).
     pub pat_ctor: HashMap<NodeId, CtorId>,
+    /// Struct / named-variant literal expression id → constructor.
+    pub struct_ctor: HashMap<NodeId, CtorId>,
     /// Handler clause (by its `resume_id`) → operation.
     pub clause_op: HashMap<NodeId, OpId>,
     /// `resume(...)` expression → binder of the enclosing clause's `resume`.
@@ -461,6 +520,8 @@ pub struct Resolved {
     pub dispatch_graph: Option<DepGraph>,
     /// Aliases that expand to themselves (reported as `E_CYCLIC_ALIAS`).
     pub cyclic_aliases: HashSet<AliasId>,
+    /// Row aliases that expand to themselves (`E_CYCLIC_ALIAS`).
+    pub cyclic_row_aliases: HashSet<RowAliasId>,
     pub diagnostics: Vec<Diagnostic>,
     pub ty_int: TypeId,
     pub ty_float: TypeId,
@@ -572,6 +633,27 @@ impl Resolved {
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.effects.get(&path.name).copied(),
             Qual::Effect(_) => None,
+        }
+    }
+
+    pub fn lookup_row_alias(&self, m: usize, path: &Path) -> Option<RowAliasId> {
+        match self.scope_for_qual(m, &path.qual)? {
+            Qual::Scope(s) => s.rows.get(&path.name).copied(),
+            Qual::Effect(_) => None,
+        }
+    }
+
+    pub fn row_alias(&self, a: RowAliasId) -> &RowAliasInfo {
+        &self.row_aliases[a.index()]
+    }
+
+    /// Kind of each parameter of a type constructor or alias named by
+    /// `path` (empty when unknown).
+    pub fn type_param_kinds(&self, m: usize, path: &Path) -> Vec<Kind> {
+        match self.lookup_type(m, path) {
+            Some(TypeRef::Type(t)) => self.ty(t).param_kinds.clone(),
+            Some(TypeRef::Alias(a)) => self.aliases[a.index()].param_kinds.clone(),
+            None => vec![],
         }
     }
 
@@ -691,6 +773,12 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     let builtin_types = [
         ("Int", BuiltinType::Int, 0),
         ("Float", BuiltinType::Float, 0),
+        ("I32", BuiltinType::I32, 0),
+        ("F32", BuiltinType::F32, 0),
+        ("U8", BuiltinType::U8, 0),
+        ("Char", BuiltinType::Char, 0),
+        ("Bytes", BuiltinType::Bytes, 0),
+        ("Never", BuiltinType::Never, 0),
         ("Bool", BuiltinType::Bool, 0),
         ("String", BuiltinType::String, 0),
         ("Unit", BuiltinType::Unit, 0),
@@ -705,7 +793,8 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
             1 => vec!["a".to_string()],
             _ => vec!["k".to_string(), "v".to_string()],
         };
-        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt) });
+        let param_kinds = vec![Kind::Type; params.len()];
+        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, param_kinds, is_struct: false, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt) });
         prelude.types.insert(name.to_string(), TypeRef::Type(id));
         match bt {
             BuiltinType::Int => r.ty_int = id,
@@ -715,27 +804,47 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
             BuiltinType::Unit => r.ty_unit = id,
             BuiltinType::Array => r.ty_array = id,
             BuiltinType::Map => r.ty_map = id,
+            BuiltinType::I32 | BuiltinType::F32 | BuiltinType::U8 | BuiltinType::Char | BuiltinType::Bytes | BuiltinType::Never => {}
         }
     }
-    // Div: unhandleable, no operations.
+    // `I64` and `F64` are the same types as `Int` and `Float`.
+    prelude.types.insert("I64".into(), TypeRef::Type(r.ty_int));
+    prelude.types.insert("F64".into(), TypeRef::Type(r.ty_float));
+    // Diverge: the hidden may-diverge effect. Unhandleable, no operations;
+    // `Div` is the legacy v0.1 spelling.
     let div = EffectId(0);
     r.effects.push(EffectInfo {
         id: div,
         def: None,
-        name: "Div".into(),
-        label: "Div".into(),
+        name: crate::types::DIVERGE.into(),
+        label: crate::types::DIVERGE.into(),
         params: vec![],
+        param_kinds: vec![],
         ops: vec![],
         is_div: true,
         host: false,
+        is_cap: false,
+        thread_safe: true,
         module: r.std_module,
     });
     r.div_effect = div;
     prelude.effects.insert("Div".into(), div);
+    prelude.effects.insert(crate::types::DIVERGE.into(), div);
     // Structural traits.
     for name in ["Eq", "Ord", "Show"] {
         let id = TraitId(r.traits.len() as u32);
-        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: true, module: r.std_module });
+        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: true, param_kinds: vec![Kind::Type], builtin_pred: None, module: r.std_module });
+        prelude.traits.insert(name.into(), id);
+    }
+    // Built-in kind-general predicates (sealed: no user impls).
+    for (name, pred, kind) in [
+        ("OneShot", BuiltinPred::OneShot, Kind::EffectRow),
+        ("ThreadSafe", BuiltinPred::ThreadSafe, Kind::EffectRow),
+        ("Send", BuiltinPred::Send, Kind::Type),
+        ("Data", BuiltinPred::Data, Kind::Type),
+    ] {
+        let id = TraitId(r.traits.len() as u32);
+        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: false, param_kinds: vec![kind], builtin_pred: Some(pred), module: r.std_module });
         prelude.traits.insert(name.into(), id);
     }
     // Builtin functions.
@@ -790,34 +899,88 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
             };
             v02a_item_gate(&item.kind, source, &mut diags);
             match &item.kind {
-                ItemKind::Use(_) | ItemKind::Struct(_) | ItemKind::Row(_) => {}
-                ItemKind::Type(t) => {
-                    let d = add_def(&mut r, DefKind::Type, t.name.clone(), t.vis.is_pub(), None, item.span);
+                ItemKind::Use(_) => {}
+                ItemKind::Row(ra) => {
+                    let id = RowAliasId(r.row_aliases.len() as u32);
+                    r.row_aliases.push(RowAliasInfo { id, name: ra.name.clone(), params: ra.params.clone(), row: ra.row.clone(), module: m, source, name_span: ra.name_span });
+                    dup(&mut diags, own[m].rows.contains_key(&ra.name) || own[m].effects.contains_key(&ra.name), &ra.name, ra.name_span);
+                    own[m].rows.insert(ra.name.clone(), id);
+                    if ra.vis.is_pub() {
+                        r.exports[m].rows.insert(ra.name.clone(), id);
+                    }
+                }
+                ItemKind::Type(_) | ItemKind::Struct(_) => {
+                    // A `struct` is a type with one named-field constructor
+                    // named like the type.
+                    let (name, name_span, vis, opaque, params, variants): (String, Span, Visibility, bool, Vec<String>, Vec<(String, Vec<TypeExpr>, Option<Vec<String>>, Span)>) = match &item.kind {
+                        ItemKind::Type(t) => (
+                            t.name.clone(),
+                            t.name_span,
+                            t.vis,
+                            t.opaque,
+                            t.params.clone(),
+                            t.variants
+                                .iter()
+                                .map(|v| {
+                                    let names = match &v.fields {
+                                        VariantFields::Named(fs) => Some(fs.iter().map(|f| f.name.clone()).collect()),
+                                        VariantFields::Tuple(_) => None,
+                                    };
+                                    (v.name.clone(), v.fields.types().into_iter().cloned().collect(), names, v.span)
+                                })
+                                .collect(),
+                        ),
+                        ItemKind::Struct(st) => (
+                            st.name.clone(),
+                            st.name_span,
+                            st.vis,
+                            st.opaque,
+                            st.params.clone(),
+                            vec![(st.name.clone(), st.fields.iter().map(|f| f.ty.clone()).collect(), Some(st.fields.iter().map(|f| f.name.clone()).collect()), st.name_span)],
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let is_struct = matches!(item.kind, ItemKind::Struct(_));
+                    let d = add_def(&mut r, DefKind::Type, name.clone(), vis.is_pub(), None, item.span);
                     let tid = TypeId(r.types.len() as u32);
                     r.defs[d.index()].type_id = Some(tid);
                     let mut ctors = Vec::new();
-                    for (tag, v) in t.variants.iter().enumerate() {
+                    let mut uses = Vec::new();
+                    for (tag, (vname, fields, names, vspan)) in variants.into_iter().enumerate() {
+                        if let Some(ns) = &names {
+                            let mut seen = HashSet::new();
+                            for n in ns {
+                                if !seen.insert(n.clone()) {
+                                    diags.push(Diagnostic::error("E_DUPLICATE", source, vspan, format!("The field `{}` is declared more than once in `{}`.", n, vname)));
+                                }
+                            }
+                        }
+                        fields.iter().for_each(|f| type_var_uses(f, &mut uses));
                         let cid = CtorId(r.ctors.len() as u32);
-                        r.ctors.push(CtorInfo { id: cid, type_id: tid, tag: tag as u32, name: v.name.clone(), fields: v.fields.types().into_iter().cloned().collect(), span: v.span });
+                        r.ctors.push(CtorInfo { id: cid, type_id: tid, tag: tag as u32, name: vname.clone(), fields, field_names: names, span: vspan });
                         ctors.push(cid);
-                        dup(&mut diags, own[m].values.contains_key(&v.name), &v.name, v.span);
-                        own[m].values.insert(v.name.clone(), ValueRef::Ctor(cid));
-                        if t.vis.is_pub() && !t.opaque {
-                            r.exports[m].values.insert(v.name.clone(), ValueRef::Ctor(cid));
+                        dup(&mut diags, own[m].values.contains_key(&vname), &vname, vspan);
+                        own[m].values.insert(vname.clone(), ValueRef::Ctor(cid));
+                        if vis.is_pub() && !opaque {
+                            r.exports[m].values.insert(vname.clone(), ValueRef::Ctor(cid));
                         }
                     }
-                    r.types.push(TypeInfo { id: tid, def: Some(d), name: t.name.clone(), params: t.params.clone(), ctors, opaque: t.opaque, module: m, builtin: None });
-                    dup(&mut diags, own[m].types.contains_key(&t.name), &t.name, t.name_span);
-                    own[m].types.insert(t.name.clone(), TypeRef::Type(tid));
-                    if t.vis.is_pub() {
-                        r.exports[m].types.insert(t.name.clone(), TypeRef::Type(tid));
+                    let param_kinds = param_kinds_from(&params, &uses);
+                    r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None });
+                    dup(&mut diags, own[m].types.contains_key(&name), &name, name_span);
+                    own[m].types.insert(name.clone(), TypeRef::Type(tid));
+                    if vis.is_pub() {
+                        r.exports[m].types.insert(name.clone(), TypeRef::Type(tid));
                     }
                 }
                 ItemKind::Alias(a) => {
                     let d = add_def(&mut r, DefKind::Alias, a.name.clone(), a.vis.is_pub(), None, item.span);
                     let aid = AliasId(r.aliases.len() as u32);
                     r.defs[d.index()].alias_id = Some(aid);
-                    r.aliases.push(AliasInfo { id: aid, def: d, name: a.name.clone(), params: a.params.clone(), ty: a.ty.clone(), module: m });
+                    let mut uses = Vec::new();
+                    type_var_uses(&a.ty, &mut uses);
+                    let param_kinds = param_kinds_from(&a.params, &uses);
+                    r.aliases.push(AliasInfo { id: aid, def: d, name: a.name.clone(), params: a.params.clone(), param_kinds, ty: a.ty.clone(), module: m });
                     dup(&mut diags, own[m].types.contains_key(&a.name), &a.name, a.name_span);
                     own[m].types.insert(a.name.clone(), TypeRef::Alias(aid));
                     if a.vis.is_pub() {
@@ -840,9 +1003,22 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                         }
                     }
                     let host = is_std && matches!(e.name.as_str(), "Console" | "FS" | "Clock" | "Rand");
+                    // Thread-safety metadata: the host console, file system
+                    // and clock are certified thread-safe; the context-bound
+                    // RNG, user effects and capability handles are not.
+                    let thread_safe = is_std && matches!(e.name.as_str(), "Console" | "FS" | "Clock");
                     let label = format!("{}{}", qual_prefix, e.name);
-                    r.effects.push(EffectInfo { id: eid, def: Some(d), name: e.name.clone(), label, params: e.params.clone(), ops, is_div: false, host, module: m });
-                    dup(&mut diags, own[m].effects.contains_key(&e.name), &e.name, e.name_span);
+                    let mut uses = Vec::new();
+                    for op in &e.ops {
+                        op.params.iter().for_each(|(_, t)| type_var_uses(t, &mut uses));
+                        type_var_uses(&op.ret, &mut uses);
+                        if let Some(rw) = &op.row {
+                            row_var_uses(rw, &mut uses);
+                        }
+                    }
+                    let param_kinds = param_kinds_from(&e.params, &uses);
+                    r.effects.push(EffectInfo { id: eid, def: Some(d), name: e.name.clone(), label, params: e.params.clone(), param_kinds, ops, is_div: false, host, is_cap: e.is_cap, thread_safe, module: m });
+                    dup(&mut diags, own[m].effects.contains_key(&e.name) || own[m].rows.contains_key(&e.name), &e.name, e.name_span);
                     own[m].effects.insert(e.name.clone(), eid);
                     if e.vis.is_pub() {
                         r.exports[m].effects.insert(e.name.clone(), eid);
@@ -852,7 +1028,13 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                     let d = add_def(&mut r, DefKind::Trait, t.name.clone(), t.vis.is_pub(), None, item.span);
                     let tid = TraitId(r.traits.len() as u32);
                     r.defs[d.index()].trait_id = Some(tid);
-                    r.traits.push(TraitInfo { id: tid, def: Some(d), name: t.name.clone(), param: t.param.clone(), methods: t.methods.clone(), structural: false, module: m });
+                    let mut uses = Vec::new();
+                    for meth in &t.methods {
+                        meth.params.iter().for_each(|(_, ty)| type_var_uses(ty, &mut uses));
+                        type_var_uses(&meth.ret, &mut uses);
+                    }
+                    let param_kinds = param_kinds_from(std::slice::from_ref(&t.param), &uses);
+                    r.traits.push(TraitInfo { id: tid, def: Some(d), name: t.name.clone(), param: t.param.clone(), methods: t.methods.clone(), structural: false, param_kinds, builtin_pred: None, module: m });
                     for (i, meth) in t.methods.iter().enumerate() {
                         dup(&mut diags, own[m].values.contains_key(&meth.name), &meth.name, meth.span);
                         own[m].values.insert(meth.name.clone(), ValueRef::Method(tid, i as u32));
@@ -904,11 +1086,16 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
         }
     }
 
-    // Build effective scopes: prelude, then module aliases, own items, imports.
+    // Build effective scopes: prelude, then own items and imports. Module
+    // definitions and explicit imports silently shadow the prelude (so the
+    // prelude can grow without breaking programs). Modules are processed
+    // dependencies first, so `pub use` re-exports are visible to importers;
+    // the module graph must be acyclic (`E_MODULE_CYCLE`).
     let std = r.std_module;
     let mut std_layer = prelude.clone();
     std_layer.absorb(&r.exports[std]);
-    for m in 0..n_mod {
+    let order = module_order(&r, &mut diags);
+    for m in order {
         let mut scope = std_layer.clone();
         if m == std {
             scope.absorb(&own[m]);
@@ -922,7 +1109,13 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                 .collect();
             let source = r.modules[m].source;
             for u in uses {
-                apply_use(&r, &u, &mut scope, source, &mut diags);
+                let mut imported = ModScope::default();
+                apply_use(&r, &u, &scope, &mut imported, source, &mut diags);
+                scope.absorb(&imported);
+                if u.vis.is_pub() {
+                    // `pub use`: re-export what was imported.
+                    r.exports[m].absorb(&imported);
+                }
             }
             // Own items win over imports.
             scope.absorb(&own[m]);
@@ -953,7 +1146,7 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     let mut out = WalkOut::default();
     for d in 0..r.defs.len() {
         let def = DefId(d as u32);
-        let mut w = Walker { r: &r, module: r.def(def).module, source: r.def(def).source, def, locals: Vec::new(), resume: Vec::new(), result: None, edges: BTreeSet::new(), out: &mut out };
+        let mut w = Walker { r: &r, module: r.def(def).module, source: r.def(def).source, def, locals: Vec::new(), resume: Vec::new(), resume_abort: Vec::new(), result: None, edges: BTreeSet::new(), out: &mut out };
         w.walk_def();
         edges[d] = std::mem::take(&mut w.edges);
     }
@@ -968,6 +1161,7 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     r.graph = DepGraph::new(edges);
     check_declared_type_vars(&r, &mut diags);
     r.cyclic_aliases = check_alias_cycles(&r, &mut diags);
+    r.cyclic_row_aliases = check_row_aliases(&r, &mut diags);
     // C1 (`check_cyclic_constants`) needs the trait-dispatch edges, which
     // only type checking can find; the driver runs it afterwards.
     r.diagnostics = diags;
@@ -983,11 +1177,28 @@ pub fn v02a_unsupported(source: SourceId, span: Span, what: &str) -> Diagnostic 
 /// Report the declaration-level v0.2a features of an item that are not yet
 /// checked (structs, row aliases, `pub use`, attributes, operation
 /// modifiers, capability effects, associated types, ...).
+/// The diagnostic for an attribute reserved for a later milestone.
+fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
+    let milestone = match a.kind {
+        AttrKind::Total => return None,
+        AttrKind::Fbip(_) => "v0.2b",
+        AttrKind::Tco => "v0.3",
+        AttrKind::Kernel => "v0.8",
+    };
+    Some(Diagnostic::error(
+        "E_RESERVED_ATTRIBUTE",
+        source,
+        a.span,
+        format!("The attribute `{}` is reserved: its checker is supported in milestone {} (it is not available in Ker v0.2a).", a.to_text(), milestone),
+    ))
+}
+
 fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>) {
+    let mut reserved: Vec<Diagnostic> = Vec::new();
     let mut gate = |span: Span, what: &str| diags.push(v02a_unsupported(source, span, what));
-    let fn_gate = |f: &FnDecl, gate: &mut dyn FnMut(Span, &str)| {
+    let fn_gate = |f: &FnDecl, gate: &mut dyn FnMut(Span, &str), reserved: &mut Vec<Diagnostic>| {
         for a in &f.attrs {
-            gate(a.span, &format!("The attribute `{}`", a.to_text()));
+            reserved.extend(reserved_attr(source, a));
         }
         for c in &f.contracts {
             if c.kind.is_spec() {
@@ -996,15 +1207,15 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
         }
     };
     match kind {
-        ItemKind::Use(u) if u.vis.is_pub() => gate(u.span, "A `pub use` re-export"),
-        ItemKind::Struct(st) => gate(st.name_span, "A `struct` declaration"),
-        ItemKind::Row(ra) => gate(ra.name_span, "A `row` alias"),
-        ItemKind::Type(t) => {
-            for v in &t.variants {
-                if v.fields.is_named() {
-                    gate(v.span, "A variant with named fields");
-                }
+        ItemKind::Struct(st) => {
+            if let Some(d) = st.derives.first() {
+                gate(d.span, "`derive (...)`");
             }
+            if let Some(i) = st.invariants.first() {
+                gate(i.span, "An `invariant`");
+            }
+        }
+        ItemKind::Type(t) => {
             if let Some(d) = t.derives.first() {
                 gate(d.span, "`derive (...)`");
             }
@@ -1013,12 +1224,12 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
             }
         }
         ItemKind::Effect(e) => {
-            if e.is_cap {
-                gate(e.name_span, "A `cap effect`");
-            }
             for op in &e.ops {
-                if op.modifier.is_some() || !op.attrs.is_empty() {
-                    gate(op.span, "An operation modifier (`ctl`/`fun`/`abort`/`multi`) or attribute");
+                for a in &op.attrs {
+                    match reserved_attr(source, a) {
+                        Some(d) => reserved.push(d),
+                        None => gate(a.span, "An attribute on an effect operation"),
+                    }
                 }
             }
         }
@@ -1030,8 +1241,11 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
                 gate(*sp, "An associated type");
             }
             for m in &t.methods {
-                if m.default_body.is_some() || !m.attrs.is_empty() {
-                    gate(m.span, "A default method body or method attribute");
+                if m.default_body.is_some() {
+                    gate(m.span, "A default method body");
+                }
+                for a in &m.attrs {
+                    reserved.extend(reserved_attr(source, a));
                 }
             }
         }
@@ -1040,12 +1254,72 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
                 gate(*sp, "An associated type");
             }
             for f in &i.methods {
-                fn_gate(f, &mut gate);
+                fn_gate(f, &mut gate, &mut reserved);
             }
         }
-        ItemKind::Fn(f) => fn_gate(f, &mut gate),
+        ItemKind::Fn(f) => fn_gate(f, &mut gate, &mut reserved),
         _ => {}
     }
+    diags.extend(reserved);
+}
+
+/// Kind of each declared parameter: the kind of its first use (a record
+/// rest is a record row, an effect-row rest an effect row), else `Type`.
+pub fn param_kinds_from(params: &[String], uses: &[(String, Kind, Span)]) -> Vec<Kind> {
+    params.iter().map(|p| uses.iter().find(|(n, _, _)| n == p).map(|(_, k, _)| *k).unwrap_or(Kind::Type)).collect()
+}
+
+/// Modules in dependency order (each after the modules it `use`s), with
+/// `E_MODULE_CYCLE` reported for every `use` that closes a cycle. The
+/// module graph within a package must be a DAG.
+fn module_order(r: &Resolved, diags: &mut Vec<Diagnostic>) -> Vec<usize> {
+    let n = r.modules.len();
+    let find = |p: &[String]| r.modules.iter().position(|m| m.path == p);
+    // Edges: module → (used module, span of the `use`).
+    let mut edges: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
+    for (m, module) in r.modules.iter().enumerate() {
+        for item in &module.ast.items {
+            if let ItemKind::Use(u) = &item.kind {
+                if u.path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
+                    continue;
+                }
+                let target = find(&u.path).or_else(|| if u.path.len() >= 2 { find(&u.path[..u.path.len() - 1]) } else { None });
+                if let Some(t) = target {
+                    edges[m].push((t, u.span));
+                }
+            }
+        }
+    }
+    let graph = DepGraph::new(edges.iter().map(|es| es.iter().map(|(t, _)| DefId(*t as u32)).collect()).collect());
+    for comp in &graph.sccs {
+        let cyclic = comp.len() > 1 || edges[comp[0].index()].iter().any(|(t, _)| *t == comp[0].index());
+        if !cyclic {
+            continue;
+        }
+        let members: Vec<usize> = comp.iter().map(|d| d.index()).collect();
+        let names: Vec<String> = members.iter().map(|m| if r.modules[*m].path.is_empty() { "<main>".to_string() } else { r.modules[*m].path.join("::") }).collect();
+        for m in &members {
+            for (t, span) in &edges[*m] {
+                if members.contains(t) {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_MODULE_CYCLE",
+                            r.modules[*m].source,
+                            *span,
+                            format!("This `use` closes a cycle between modules ({}): modules in a package must form an acyclic graph.", names.join(", ")),
+                        )
+                        .with_hint("Move the shared definitions into a module that both can `use`."),
+                    );
+                }
+            }
+        }
+    }
+    // Tarjan emits components dependencies first.
+    let mut order: Vec<usize> = graph.sccs.iter().flat_map(|c| c.iter().map(|d| d.index())).collect();
+    // The prelude comes first regardless.
+    order.retain(|m| *m != r.std_module);
+    order.insert(0, r.std_module);
+    order
 }
 
 /// Every type-variable occurrence in a type, with the kind its position
@@ -1065,7 +1339,7 @@ pub fn type_var_uses(t: &TypeExpr, out: &mut Vec<(String, Kind, Span)>) {
         TypeExpr::Record { fields, rest, span } => {
             fields.iter().for_each(|(_, a)| type_var_uses(a, out));
             if let Some(v) = rest {
-                out.push((v.clone(), Kind::Row, *span));
+                out.push((v.clone(), Kind::RecordRow, *span));
             }
         }
         TypeExpr::Infer(_) => {}
@@ -1080,7 +1354,7 @@ pub fn row_var_uses(rw: &RowExpr, out: &mut Vec<(String, Kind, Span)>) {
         }
     }
     if let Some(v) = &rw.rest {
-        out.push((v.clone(), Kind::Row, rw.span));
+        out.push((v.clone(), Kind::EffectRow, rw.span));
     }
 }
 
@@ -1095,7 +1369,7 @@ pub fn kind_clashes(uses: &[(String, Kind, Span)], source: SourceId, diags: &mut
                 first.insert(name, *kind);
             }
             Some(k) if k != kind && reported.insert(name) => {
-                let (was, now) = if *k == Kind::Type { ("a type", "an effect/record row") } else { ("an effect/record row", "a type") };
+                let (was, now) = (k.describe(), kind.describe());
                 diags.push(
                     Diagnostic::error("E_KIND_MISMATCH", source, *span, format!("`{}` is used as {} here, but as {} elsewhere in this signature.", name, now, was))
                         .with_hint("Use different names for type variables and row variables (for example `a` for a type and `e` for effects)."),
@@ -1268,6 +1542,59 @@ fn check_alias_cycles(r: &Resolved, diags: &mut Vec<Diagnostic>) -> HashSet<Alia
     cyclic
 }
 
+/// Row aliases: every label must name an effect or another row alias, an
+/// instance (`@s`) may not be applied to a row alias, and expansion must
+/// terminate (`E_CYCLIC_ALIAS`). Returns the aliases on a cycle.
+fn check_row_aliases(r: &Resolved, diags: &mut Vec<Diagnostic>) -> HashSet<RowAliasId> {
+    let mut cyclic = HashSet::new();
+    for ra in &r.row_aliases {
+        for l in &ra.row.labels {
+            if r.lookup_effect(ra.module, &l.name).is_some() {
+                continue;
+            }
+            if r.lookup_row_alias(ra.module, &l.name).is_some() {
+                if l.instance.is_some() {
+                    diags.push(row_alias_instance(ra.source, l.span, &l.name.to_text()));
+                }
+                continue;
+            }
+            diags.push(Diagnostic::error("E_UNKNOWN_EFFECT", ra.source, l.span, format!("I can't find an effect named `{}`.", l.name.to_text())));
+        }
+        // Depth-first over the aliases this one mentions.
+        let mut stack: Vec<(RowAliasId, Vec<String>)> = vec![(ra.id, vec![ra.name.clone()])];
+        let mut seen: HashSet<RowAliasId> = HashSet::new();
+        while let Some((a, chain)) = stack.pop() {
+            let info = r.row_alias(a);
+            for l in &info.row.labels {
+                if let Some(b) = r.lookup_row_alias(info.module, &l.name) {
+                    if b == ra.id {
+                        let mut chain = chain.clone();
+                        chain.push(ra.name.clone());
+                        if cyclic.insert(ra.id) {
+                            diags.push(
+                                Diagnostic::error("E_CYCLIC_ALIAS", ra.source, ra.name_span, format!("The row alias `{}` expands to itself ({}).", ra.name, chain.join(" -> ")))
+                                    .with_hint("A row alias is only an abbreviation for a set of effects; it cannot contain itself."),
+                            );
+                        }
+                    } else if seen.insert(b) {
+                        let mut chain = chain.clone();
+                        chain.push(r.row_alias(b).name.clone());
+                        stack.push((b, chain));
+                    }
+                }
+            }
+        }
+    }
+    cyclic
+}
+
+/// `E_HANDLE_ROW_ALIAS`: a row alias abbreviates several effects, so it can
+/// be neither instanced (`FS@s`) nor handled as one effect.
+pub fn row_alias_instance(source: SourceId, span: Span, name: &str) -> Diagnostic {
+    Diagnostic::error("E_HANDLE_ROW_ALIAS", source, span, format!("`{}` is a row alias (a set of effects), so it can't be instanced with `@` or handled directly.", name))
+        .with_hint("Instance or handle each effect in the alias separately.")
+}
+
 /// C1: a top-level constant whose initializer can reach the constant itself
 /// (directly, through functions, or through trait dispatch into an impl)
 /// would read its own slot before it is initialized.
@@ -1331,7 +1658,10 @@ pub fn check_cyclic_constants(r: &Resolved, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-fn apply_use(r: &Resolved, u: &UseDecl, scope: &mut ModScope, source: SourceId, diags: &mut Vec<Diagnostic>) {
+/// Import what `u` names. Every imported name goes into `imported` (the
+/// caller adds it to the module's scope, and to its exports for `pub use`);
+/// `scope` is the module's scope so far (for module references).
+fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScope, source: SourceId, diags: &mut Vec<Diagnostic>) {
     let path = &u.path;
     let find_module = |p: &[String]| r.modules.iter().position(|m| m.path == p);
     let import_from = |from: &ModScope, name: &str, scope: &mut ModScope| -> bool {
@@ -1351,6 +1681,10 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope: &mut ModScope, source: SourceId, 
                     scope.values.insert(r.op(*o).name.clone(), ValueRef::Op(*o));
                 }
             }
+            found = true;
+        }
+        if let Some(a) = from.rows.get(name) {
+            scope.rows.insert(name.to_string(), *a);
             found = true;
         }
         if let Some(t) = from.traits.get(name) {
@@ -1384,7 +1718,7 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope: &mut ModScope, source: SourceId, 
             let mut ok = import_from(&target, name, scope);
             if !ok && path.len() == 1 {
                 // Builtins live in the prelude layer.
-                ok = scope.values.contains_key(name) || scope.types.contains_key(name);
+                ok = scope_in.values.contains_key(name) || scope_in.types.contains_key(name);
             }
             if !ok {
                 diags.push(Diagnostic::error("E_UNKNOWN_IMPORT", source, *span, format!("`{}` has no public item named `{}`.", path.join("::"), name)));
@@ -1442,6 +1776,8 @@ struct Walker<'a> {
     def: DefId,
     locals: Vec<(String, NodeId)>,
     resume: Vec<NodeId>,
+    /// Parallel to `resume`: whether the clause handles an `abort` operation.
+    resume_abort: Vec<bool>,
     result: Option<NodeId>,
     edges: BTreeSet<DefId>,
     out: &'a mut WalkOut,
@@ -1558,6 +1894,11 @@ impl Walker<'_> {
                     }
                 }
             }
+            (ItemKind::Struct(st), _) => {
+                for f in &st.fields {
+                    self.walk_type(&f.ty);
+                }
+            }
             (ItemKind::Alias(a), _) => self.walk_type(&a.ty),
             (ItemKind::Effect(e), _) => {
                 for op in &e.ops {
@@ -1668,12 +2009,9 @@ impl Walker<'_> {
                 }
             }
             TypeExpr::Var(..) => {}
-            TypeExpr::Infer(span) => self.unsupported(*span, "The inferred type `_`"),
+            TypeExpr::Infer(_) => {}
             TypeExpr::Tuple(items, _) => items.iter().for_each(|i| self.walk_type(i)),
-            TypeExpr::Fn { params, ret, row, is_total, span } => {
-                if *is_total {
-                    self.unsupported(*span, "A `total` function type");
-                }
+            TypeExpr::Fn { params, ret, row, .. } => {
                 params.iter().for_each(|p| self.walk_type(p));
                 self.walk_type(ret);
                 if let Some(r) = row {
@@ -1692,6 +2030,14 @@ impl Walker<'_> {
                         self.edges.insert(d);
                     }
                 }
+                None if self.r.lookup_row_alias(self.module, &l.name).is_some() => {
+                    if l.instance.is_some() {
+                        let d = row_alias_instance(self.source, l.span, &l.name.to_text());
+                        self.out.diags.push(d);
+                    }
+                    let a = self.r.lookup_row_alias(self.module, &l.name).unwrap();
+                    self.walk_row_alias(a, &mut HashSet::new());
+                }
                 None => {
                     let names: Vec<String> = self.r.scopes[self.module].effects.keys().cloned().collect();
                     let sugg = suggest(&l.name.name, names.iter());
@@ -1706,7 +2052,24 @@ impl Walker<'_> {
                 self.walk_type(a);
             }
             if let Some(i) = &l.instance {
-                self.unsupported(i.span(), "A capability instance `@s`");
+                self.walk_type(i);
+            }
+        }
+    }
+
+    /// Dependency edges to the effects a row alias expands to.
+    fn walk_row_alias(&mut self, a: RowAliasId, seen: &mut HashSet<RowAliasId>) {
+        if !seen.insert(a) {
+            return;
+        }
+        let info = self.r.row_alias(a).clone();
+        for l in &info.row.labels {
+            if let Some(e) = self.r.lookup_effect(info.module, &l.name) {
+                if let Some(d) = self.r.effect(e).def {
+                    self.edges.insert(d);
+                }
+            } else if let Some(b) = self.r.lookup_row_alias(info.module, &l.name) {
+                self.walk_row_alias(b, seen);
             }
         }
     }
@@ -1845,14 +2208,12 @@ impl Walker<'_> {
                     self.expr(init);
                 }
                 let hmark = self.locals.len();
-                if let Some((id, n, sp)) = &h.as_name {
-                    self.unsupported(*sp, "A named handler (`handle ... as h`)");
+                if let Some((id, n, _)) = &h.as_name {
                     self.bind(*id, n);
                 }
                 self.expr(body);
                 self.locals.truncate(hmark);
                 if let Some(f) = &h.finally {
-                    self.unsupported(f.span, "A `finally` clause");
                     let mark = self.locals.len();
                     if let Some(p) = &f.param {
                         self.pat(p);
@@ -1879,8 +2240,14 @@ impl Walker<'_> {
                                 self.edges.insert(d);
                             }
                         }
+                        _ if !c.op.qual.is_empty()
+                            && self.r.lookup_row_alias(self.module, &Path { qual: c.op.qual[..c.op.qual.len() - 1].to_vec(), name: c.op.qual.last().unwrap().clone(), span: c.op.span }).is_some() =>
+                        {
+                            let d = row_alias_instance(self.source, c.op.span, &c.op.qual.join("::"));
+                            self.out.diags.push(d);
+                        }
                         _ => {
-                            if c.op.qual.first().map(|s| s.as_str()) == Some("Div") {
+                            if matches!(c.op.qual.first().map(|s| s.as_str()), Some("Div" | "Diverge")) {
                                 self.err(
                                     "E_HANDLE_DIV",
                                     c.op.span,
@@ -1901,9 +2268,19 @@ impl Walker<'_> {
                     for p in &c.params {
                         self.pat(p);
                     }
+                    // An `abort` operation never resumes: its clause has no
+                    // continuation to call.
+                    let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).sig.op_mod() == OpMod::Abort);
+                    if !abort {
+                        // `resume` is also a first-class value in the clause
+                        // (a continuation, never `Send`).
+                        self.locals.push(("resume".to_string(), c.resume_id));
+                    }
                     self.resume.push(c.resume_id);
+                    self.resume_abort.push(abort);
                     self.expr(&c.body);
                     self.resume.pop();
+                    self.resume_abort.pop();
                     self.locals.truncate(mark);
                 }
             }
@@ -1971,6 +2348,10 @@ impl Walker<'_> {
             }
             ExprKind::Resume(args) => {
                 match self.resume.last() {
+                    Some(_) if self.resume_abort.last() == Some(&true) => {
+                        self.err("E_RESUME_IN_ABORT", e.span, "This clause handles an `abort` operation, which never resumes, so it can't call `resume`.".into())
+                            .hint = Some("Return the handler's result directly, or declare the operation `ctl` if it should resume.".into());
+                    }
                     Some(b) => {
                         self.out.resume_of.insert(e.id, *b);
                     }
@@ -2066,6 +2447,54 @@ impl Walker<'_> {
                     }
                 }
                 args.iter().for_each(|a| self.pat(a));
+            }
+            PatKind::Struct(path, fields, rest) => {
+                match self.r.lookup_value(self.module, path) {
+                    Some(ValueRef::Ctor(c)) => {
+                        self.out.pat_ctor.insert(p.id, c);
+                        self.edge_value(ValueRef::Ctor(c));
+                        let ci = self.r.ctor(c).clone();
+                        match &ci.field_names {
+                            None => {
+                                let msg = format!("`{}` has positional fields, so match it as `{}(...)`, not with named fields.", ci.name, path.to_text());
+                                self.err("E_NOT_A_STRUCT", path.span, msg);
+                            }
+                            Some(names) => {
+                                let mut seen = std::collections::HashSet::new();
+                                for (n, sub, _) in fields {
+                                    let span = sub.as_ref().map(|x| x.span).unwrap_or(path.span);
+                                    if !names.contains(n) {
+                                        let msg = format!("`{}` has no field named `{}`.", ci.name, n);
+                                        let sugg = suggest(n, names.iter());
+                                        let d = self.err("E_UNKNOWN_FIELD", span, msg);
+                                        if let Some(s) = sugg {
+                                            d.hint = Some(format!("Did you mean `{}`?", s));
+                                        }
+                                    } else if !seen.insert(n.clone()) {
+                                        let msg = format!("The field `{}` appears twice in this pattern.", n);
+                                        self.err("E_DUPLICATE", span, msg);
+                                    }
+                                }
+                                let missing: Vec<&String> = names.iter().filter(|n| !fields.iter().any(|(f, _, _)| f == *n)).collect();
+                                if !rest && !missing.is_empty() {
+                                    let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", ");
+                                    let msg = format!("This pattern for `{}` doesn't mention {}.", ci.name, list);
+                                    self.err("E_MISSING_FIELD", p.span, msg).hint = Some("Match the missing fields, or add `..` to ignore the rest.".into());
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let msg = format!("I can't find a struct or constructor named `{}`.", path.to_text());
+                        self.err("E_UNBOUND", path.span, msg);
+                    }
+                }
+                for (name, sub, id) in fields {
+                    match sub {
+                        Some(sp) => self.pat(sp),
+                        None => self.bind(*id, name),
+                    }
+                }
             }
             PatKind::Tuple(items) => items.iter().for_each(|i| self.pat(i)),
             PatKind::Record(fields, _) => {

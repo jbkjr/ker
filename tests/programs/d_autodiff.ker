@@ -34,7 +34,7 @@ fn cubic(x) {
   x * x * x - x
 }
 
-fn derivative(f: (Dual) -> Dual, x: Float) -> Float {
+fn derivative(f: total (Dual) -> Dual, x: Float) -> Float {
   match f(Dual(x, 1.0)) {
     Dual(_, d) => d,
   }
