@@ -285,7 +285,7 @@ fn reverse_mode_autodiff_training_converges() {
 fn bank_handler_order_decides_rollback() {
     let src = example_with_main(
         "01_bank_effects",
-        "fn main() -> (Result[Unit, String], Int, Result[Int, String], Int) {\n  let bank = map::from_array([(\"alice\", 100), (\"bob\", 0)]);\n  let (r, after) = leaky(bank, 140);\n  let ok = match atomic(bank, 60) {\n    Ok(b) => map::find_or(b, \"bob\", 0),\n    Err(_) => -1,\n  };\n  let failed = match atomic(bank, 140) {\n    Ok(_) => Ok(0),\n    Err(e) => Err(e),\n  };\n  (r, map::find_or(after, \"alice\", 0), failed, ok)\n}",
+        "fn main() -> (Result[Unit, String], Int, Result[Int, String], Int) {\n  let bank = [\"alice\": 100, \"bob\": 0];\n  let (r, after) = leaky(bank, 140);\n  let ok = match atomic(bank, 60) {\n    Ok(b) => b.get_or(\"bob\", 0),\n    Err(_) => -1,\n  };\n  let failed = match atomic(bank, 140) {\n    Ok(_) => Ok(0),\n    Err(e) => Err(e),\n  };\n  (r, after.get_or(\"alice\", 0), failed, ok)\n}",
     );
     // leaky: the failed transfer's partial write survives; atomic: it is rolled back.
     assert_eq!(value(&src), "(Err(\"overdraft: alice\"), -40, Err(\"overdraft: alice\"), 60)");
@@ -378,20 +378,23 @@ fn deep_recursion_and_long_tail_loops_do_not_overflow() {
 // Values, Show, Compare and host effects
 
 #[test]
-fn show_compare_and_map_get_follow_the_design() {
-    let src = "fn main() -> (String, Bool, Bool, Bool, Option[String], Option[String], String) {\n  let m = map::from_array([(1, \"a\"), (2, \"b\")]);\n  let nan = 0.0 / 0.0;\n  (\n    show(0.1 + 0.2),\n    nan == nan,\n    [1, 2] < [1, 3],\n    Some(3) == Some(3),\n    map::get(m, 2),\n    map::get(m, 9),\n    show([Some(1.0), None]),\n  )\n}\n";
+fn show_compare_and_dict_get_follow_the_design() {
+    let src = "fn main() -> (String, Bool, Bool, Bool, Option[String], Option[String], String) {\n  let m = [1: \"a\", 2: \"b\"];\n  let nan = 0.0 / 0.0;\n  (\n    show(0.1 + 0.2),\n    nan == nan,\n    [1, 2] < [1, 3],\n    Some(3) == Some(3),\n    m.get(2),\n    dict::get(m, 9),\n    show([Some(1.0), None]),\n  )\n}\n";
     assert_eq!(value(src), "(\"0.30000000000000004\", false, true, true, Some(\"b\"), None, \"[Some(1.0), None]\")");
 }
 
 #[test]
 fn console_and_fs_go_through_the_host() {
-    let src = "fn main() -> String ! {Console, FS} {\n  let name = read_line();\n  write_file(\"/data/greeting.txt\", \"hello \" ++ name);\n  println(\"saved\");\n  read_file(\"/data/greeting.txt\")\n}\n";
+    let src = "fn main() -> String ! {Console, FS, Throw[IoError]} {\n  let name = read_line();\n  fs::write_text(\"/data/greeting.txt\", \"hello \" ++ name);\n  println(\"saved\");\n  fs::read_text(\"/data/greeting.txt\")\n}\n";
     let ran = run_with(src, CaptureHost::with_stdin(&["Ada"])).unwrap();
     assert_eq!(ran.value, "\"hello Ada\"");
     assert_eq!(ran.host.stdout, "saved\n");
     assert_eq!(ran.host.files.get("/data/greeting.txt").map(String::as_str), Some("hello Ada"));
-    let e = trap("fn main() -> String ! {FS} {\n  read_file(\"/missing.txt\")\n}\n");
-    assert_eq!((e.category.as_str(), e.code.as_str()), ("io", "E_IO"));
+    // A missing file is a value, not a trap: `read_file` returns `Result[String, IoError]`.
+    let missing = "fn main() -> (Bool, String, String) ! {FS} {\n  match read_file(\"/missing.txt\") {\n    Ok(_) => (false, \"\", \"\"),\n    Err(e) => (e.kind() == NotFound, e.path(), e.message()),\n  }\n}\n";
+    assert_eq!(value(missing), "(true, \"/missing.txt\", \"no such file\")");
+    let e = trap("fn main() -> String ! {FS, Throw[IoError]} {\n  fs::read_text(\"/missing.txt\")\n}\n");
+    assert_eq!(e.code.as_str(), "E_UNHANDLED_THROW", "{:?}", e);
 }
 
 // ---------------------------------------------------------------------------
@@ -878,10 +881,10 @@ fn repl_commands_list_test_audit_iface_reset_and_quit() {
 #[test]
 fn repl_load_adds_a_files_declarations_and_skips_main() {
     let path = example_path("01_bank_effects");
-    let out = repl_session(&[&format!(":load {}", path.display()), "atomic(map::from_array([(\"alice\", 10)]), 50)", ":test"]);
+    let out = repl_session(&[&format!(":load {}", path.display()), "atomic([\"alice\": 10], 50)", ":test"]);
     assert!(out.contains("(skipped `fn main`"), "{}", out);
     assert!(out.contains("defined fn transfer(from: String, to: String, amount: Int) -> Unit ! {Fail, Store}"), "{}", out);
-    assert!(out.contains("Err(\"overdraft: alice\") : Result[Map[String, Int], String]"), "{}", out);
+    assert!(out.contains("Err(\"overdraft: alice\") : Result[Dict[String, Int], String]"), "{}", out);
     assert!(out.contains("1 passed, 0 failed"), "{}", out);
 }
 
@@ -1095,13 +1098,13 @@ fn c8_replay_selects_exactly_one_prop() {
 }
 
 #[test]
-fn c9_map_counterexamples_shrink_their_keys() {
-    let r = run_tests_src("prop \"empty\" (m: Map[Int, Int]) {\n  map::len(m) == 0\n}\n", 42);
-    let cx = r.outcomes[0].counterexample.as_ref().expect("non-empty maps exist");
-    assert_eq!(cx.shrunk_counterexample, vec!["map{0 => 0}".to_string()]);
-    let r = run_tests_src("prop \"no big keys\" (m: Map[Int, Bool]) {\n  map::len(m) < 2\n}\n", 42);
-    let cx = r.outcomes[0].counterexample.as_ref().expect("two-entry maps exist");
-    assert_eq!(cx.shrunk_counterexample, vec!["map{0 => false, 1 => false}".to_string()], "keys shrink as far as distinctness allows");
+fn c9_dict_counterexamples_shrink_to_distinct_keys() {
+    let r = run_tests_src("prop \"empty\" (m: Dict[Int, Int]) {\n  dict::len(m) == 0\n}\n", 42);
+    let cx = r.outcomes[0].counterexample.as_ref().expect("non-empty dicts exist");
+    assert_eq!(cx.shrunk_counterexample, vec!["[0: 0]".to_string()]);
+    let r = run_tests_src("prop \"no big keys\" (m: Dict[Int, Bool]) {\n  dict::len(m) < 2\n}\n", 42);
+    let cx = r.outcomes[0].counterexample.as_ref().expect("two-entry dicts exist");
+    assert_eq!(cx.shrunk_counterexample, vec!["[0: false, 1: false]".to_string()], "keys shrink as far as distinctness allows");
 }
 
 #[test]

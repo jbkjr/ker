@@ -179,15 +179,17 @@ fn v2_gate(program: &Program, reachable: &[bool]) -> Result<(), NativeError> {
                             if matches!(
                                 op,
                                 BuiltinOp::Num(..)
-                                    | BuiltinOp::StrByteLen
-                                    | BuiltinOp::StrCharLen
                                     | BuiltinOp::StrChars
                                     | BuiltinOp::FormatSpec
                                     | BuiltinOp::DebugTrace
-                                    | BuiltinOp::MapEntries
                                     | BuiltinOp::OpenReadDir
                                     | BuiltinOp::OpenWriteDir
                                     | BuiltinOp::FloorMod
+                                    | BuiltinOp::StrTrim
+                                    | BuiltinOp::StrSplit
+                                    | BuiltinOp::StrJoin
+                                    | BuiltinOp::ParseInt
+                                    | BuiltinOp::ParseFloat
                             ) =>
                         {
                             Some(format!("the builtin `{}`", op.name()))

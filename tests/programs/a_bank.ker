@@ -34,12 +34,12 @@ fn transfer(from: String, to: String, amount: Int) ! {Store, Fail} {
 }
 
 /// Run `action` against an in-memory store holding two accounts.
-fn in_memory(alice: Int, bob: Int, action: () -> a ! {Store | e}) -> (a, Map[String, Int]) ! e {
-  handle action() state s = map::from_array([("alice", alice), ("bob", bob)]) {
+fn in_memory(alice: Int, bob: Int, action: () -> a ! {Store | e}) -> (a, Dict[String, Int]) ! e {
+  handle action() state s = ["alice": alice, "bob": bob] {
     return(x) => (x, s),
-    get_balance(acct) => resume(map::find_or(s, acct, 0)),
+    get_balance(acct) => resume(dict::get_or(s, acct, 0)),
     set_balance(acct, amount) => {
-      s = map::insert(s, acct, amount)
+      s = dict::insert(s, acct, amount)
       resume()
     }
   }
@@ -54,12 +54,12 @@ fn attempt(action: () -> a ! {Fail | e}) -> Result[a, String] ! e {
 }
 
 /// Store outside, failure inside: the deposit survives a failed withdrawal.
-fn leaky(amount: Int) -> (Result[Unit, String], Map[String, Int]) {
+fn leaky(amount: Int) -> (Result[Unit, String], Dict[String, Int]) {
   in_memory(100, 50, fn() { attempt(fn() { transfer("alice", "bob", amount) }) })
 }
 
 /// Failure outside, store inside: a failure discards the whole store.
-fn atomic(amount: Int) -> Result[((), Map[String, Int]), String] {
+fn atomic(amount: Int) -> Result[((), Dict[String, Int]), String] {
   attempt(fn() {
     in_memory(100, 50, fn() { transfer("alice", "bob", amount) })
   })
@@ -75,19 +75,19 @@ test "atomic transfer rolls back on failure" {
 test "leaky transfer keeps the deposit" {
   let (r, store) = leaky(500)
   assert r == Err("insufficient funds in alice")
-  assert map::find_or(store, "bob", 0) == 550
+  assert dict::get_or(store, "bob", 0) == 550
 }
 
 test "successful transfer moves money" {
   let (r, store) = leaky(30)
   assert r == Ok(())
-  assert map::find_or(store, "alice", 0) == 70
-  assert map::find_or(store, "bob", 0) == 80
+  assert dict::get_or(store, "alice", 0) == 70
+  assert dict::get_or(store, "bob", 0) == 80
 }
 
 fn main() ! Console {
   let (r, store) = leaky(500)
-  println("leaky(500): " ++ show(r) ++ ", bob = " ++ show(map::find_or(store, "bob", 0)))
+  println("leaky(500): " ++ show(r) ++ ", bob = " ++ show(dict::get_or(store, "bob", 0)))
   match atomic(500) {
     Ok(_) => println("atomic(500): ok"),
     Err(msg) => println("atomic(500) rolled back: " ++ msg),

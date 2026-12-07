@@ -295,10 +295,10 @@ fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec<Ty>> {
     }
     let std_adt = std_adt_name(r, ty);
     match (name, ty) {
-        ("Iterable", Ty::Con(TyCon::Array | TyCon::Map, _)) => Some(vec![]),
+        ("Iterable", Ty::Con(TyCon::Array, _)) => Some(vec![]),
         ("Iterable", _) if matches!(std_adt, Some("List" | "Dict" | "Set" | "SortedDict" | "SortedSet")) => Some(vec![]),
         ("Iterator", Ty::Con(TyCon::Adt(_), _)) if std_adt == Some("Cursor") => Some(vec![]),
-        ("Index" | "IndexSet", Ty::Con(TyCon::Array | TyCon::Map, _)) => Some(vec![]),
+        ("Index" | "IndexSet", Ty::Con(TyCon::Array, _)) => Some(vec![]),
         ("Index" | "IndexSet", _) if matches!(std_adt, Some("Dict" | "SortedDict")) => Some(vec![]),
         // Arithmetic (v0.2a): `+ - *` on every numeric scalar, unary `-` on
         // the signed ones, `/` and `Real` only on floats (never `Div[Int]`:
@@ -327,7 +327,7 @@ fn is_num_literal(e: &Expr) -> bool {
 
 /// `std` functions that dispatch on the head type of their first argument
 /// (`map(xs, f)` on a `List` is `list::map(xs, f)`).
-const HEAD_REDIRECTS: [&str; 8] = ["map", "filter", "fold", "any", "all", "len", "to_array", "to_list"];
+const HEAD_REDIRECTS: [&str; 9] = ["map", "filter", "fold", "any", "all", "len", "to_array", "to_list", "sort"];
 
 /// The name of a `std` data type at the head of `ty`.
 fn std_adt_name<'a>(r: &'a Resolved, ty: &Ty) -> Option<&'a str> {
@@ -353,7 +353,7 @@ fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> Option<Ty> {
     match (ti.name.as_str(), name) {
         ("Iterable", "Item") => match (ty, std_adt) {
             (Ty::Con(TyCon::Array, _), _) | (_, Some("List" | "Set" | "SortedSet")) => Some(args[0].clone()),
-            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(pair()),
+            (_, Some("Dict" | "SortedDict")) => Some(pair()),
             _ => None,
         },
         ("Iterable", "Iter") => {
@@ -367,12 +367,12 @@ fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> Option<Ty> {
         }
         ("Index" | "IndexSet", "Key") => match (ty, std_adt) {
             (Ty::Con(TyCon::Array, _), _) => Some(Ty::int()),
-            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(args[0].clone()),
+            (_, Some("Dict" | "SortedDict")) => Some(args[0].clone()),
             _ => None,
         },
         ("Index" | "IndexSet", "Val") => match (ty, std_adt) {
             (Ty::Con(TyCon::Array, _), _) => Some(args[0].clone()),
-            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(args[1].clone()),
+            (_, Some("Dict" | "SortedDict")) => Some(args[1].clone()),
             _ => None,
         },
         _ => None,
@@ -1065,7 +1065,7 @@ impl<'r> Infer<'r> {
                 out
             }
             _ => {
-                self.error("E_UNSUPPORTED_V02A", span, "An associated-type projection like `c::Item` can only appear in a function signature, on one of its type variables.");
+                self.error("E_UNSUPPORTED", span, "An associated-type projection like `c::Item` can only appear in a function signature, on one of its type variables.");
                 Ty::Error
             }
         }
@@ -3036,6 +3036,29 @@ impl<'r> Infer<'r> {
     /// after reporting an error.
     fn field_access(&mut self, bt: &Ty, name: &str, nspan: Span) -> Option<Ty> {
         let r = self.r;
+        // `t.0`, `t.1`, ...: a tuple element.
+        if let Ok(i) = name.parse::<usize>() {
+            let bz = self.s.zonk(bt);
+            return match &bz {
+                Ty::Tuple(ts) if i < ts.len() => Some(ts[i].clone()),
+                Ty::Tuple(ts) => {
+                    let msg = format!("This tuple has {} element{}, so `.{}` is out of range (tuple positions start at `.0`).", ts.len(), if ts.len() == 1 { "" } else { "s" }, i);
+                    self.error("E_TUPLE_INDEX", nspan, msg);
+                    None
+                }
+                Ty::Error => None,
+                Ty::Var(_) => {
+                    let msg = format!("`.{}` reads a tuple element, but the type here is not known yet.", i);
+                    self.error("E_TUPLE_INDEX", nspan, msg).hint = Some("Annotate the tuple's type (for example `fn(p: (Int, Int)) { p.0 }`).".into());
+                    None
+                }
+                _ => {
+                    let msg = format!("`.{}` reads a tuple element, but this is `{}`.", i, self.show(bt));
+                    self.error("E_TUPLE_INDEX", nspan, msg);
+                    None
+                }
+            };
+        }
         if let Ty::Con(TyCon::Adt(tid), args) = self.s.shallow(bt) {
             let ti = r.ty(tid);
             let fields: Vec<String> = match ti.ctors.as_slice() {
@@ -3440,7 +3463,6 @@ impl<'r> Infer<'r> {
                     (_, Some("SortedDict")) if p.name == "len" => Some("sorted_dict"),
                     (_, Some("Set")) if p.name == "len" => Some("set"),
                     (_, Some("SortedSet")) if p.name == "len" => Some("sorted_set"),
-                    (Ty::Con(TyCon::Map, _), _) if p.name == "len" => Some("map"),
                     (_, Some("List")) => Some("list"),
                     (_, Some("Option")) => Some("option"),
                     (_, Some("Result")) => Some("result"),
@@ -3516,6 +3538,8 @@ impl<'r> Infer<'r> {
                         "Set" => Some("set"),
                         "SortedDict" => Some("sorted_dict"),
                         "SortedSet" => Some("sorted_set"),
+                        "Error" => Some("error"),
+                        "IoError" => Some("io_error"),
                         _ => None,
                     };
                     if let Some(sc) = sub.and_then(|s| r.std_sub(s)) {
@@ -3530,8 +3554,10 @@ impl<'r> Infer<'r> {
                 }
                 cands.push(&r.scopes[r.std_module]);
             }
-            Ty::Con(TyCon::Map, _) => {
-                cands.push(&r.map_scope);
+            Ty::Con(TyCon::String, _) => {
+                if let Some(sc) = r.std_sub("str") {
+                    cands.push(sc);
+                }
                 cands.push(&r.scopes[r.std_module]);
             }
             Ty::Con(..) | Ty::Tuple(_) => cands.push(&r.scopes[r.std_module]),
@@ -3591,12 +3617,69 @@ impl<'r> Infer<'r> {
         }
         // Opening a read directory reads the file system; opening a write
         // directory writes it (reading never requires `WriteFS`).
-        let fs_label = if bn == "open_write_dir" { "WriteFS" } else { "ReadFS" };
-        let fs_row = Ty::RowExt(fs_label.into(), vec![], Box::new(row));
+        // A directory that cannot be opened throws its `IoError`.
+        let fs_row = self.open_dir_row(bn, row);
         let fty = Ty::Fn(vec![Ty::string(), cb], Box::new(ret.clone()), Box::new(fs_row.clone()));
         self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
         self.out.expr_types.insert(callee.id, fty);
         self.use_effects_at(&fs_row, e.span, bn, Some(e.id), true);
+        ret
+    }
+
+    /// The row of opening a directory capability: `ReadFS` (`WriteFS` for a
+    /// writable one), and `Throw[IoError]` for a directory that can't be
+    /// opened, over `row`.
+    fn open_dir_row(&mut self, bn: &str, row: Ty) -> Ty {
+        let fs_label = if bn == "open_write_dir" { "WriteFS" } else { "ReadFS" };
+        let mut fs_row = Ty::RowExt(fs_label.into(), vec![], Box::new(row));
+        if let (Some(label), Some(io)) = (self.throw_label(), self.std_type("IoError")) {
+            fs_row = Ty::RowExt(label, vec![Ty::Con(TyCon::Adt(io), vec![])], Box::new(fs_row));
+        }
+        fs_row
+    }
+
+    /// `with dir <- fs::open_read_dir(path); rest`: `open_dir` with the rest
+    /// of the block as the callback (its pattern binds the capability).
+    #[allow(clippy::too_many_arguments)]
+    fn with_open_dir(&mut self, expr: &'r Expr, callee: &'r Expr, bi: BuiltinId, path: &'r Expr, pat: Option<&'r Pat>, b: &'r Block, rest: usize, expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        let bn = r.builtins[bi.index()].name;
+        let eff_name = if bn == "open_read_dir" { "ReadDir" } else { "WriteDir" };
+        let Some(eff) = r.effects.iter().find(|x| x.name == eff_name && r.modules[x.module].is_std()).map(|x| x.id) else { return Ty::Error };
+        self.expr(path, Some(&Ty::string()));
+        let sk = self.s.fresh_rigid("dir", Kind::Type);
+        let cap = Ty::Con(TyCon::Cap(eff), vec![sk.clone()]);
+        let ret = self.expected_or_fresh(expected);
+        let row = self.s.fresh_erow();
+        let label = instanced_label(&r.effect(eff).label);
+        let lam_row = Ty::RowExt(label, vec![sk.clone()], Box::new(row.clone()));
+        let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
+        self.ctx.push(EffCtx::Lambda);
+        let mark = self.scope.len();
+        if let Some(p) = pat {
+            self.pat(p, &cap);
+            if !p.is_irrefutable_syntax() {
+                self.irrefutable.push(PendingIrrefutable { pat: p, ty: cap.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`with` binding" });
+            }
+        }
+        self.block_from(b, rest, Some(&ret));
+        self.scope.truncate(mark);
+        self.ctx.pop();
+        self.ambient = saved;
+        let mut escapes = false;
+        self.s.zonk(&ret).walk(&mut |x| escapes |= *x == sk);
+        if escapes {
+            let msg = format!("The `{}` capability can't escape the `{}` call that opened it.", eff_name, bn);
+            self.error("E_SKOLEM_ESCAPE", expr.span, msg).hint = Some("Return plain data from the rest of the block.".into());
+        }
+        let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(lam_row));
+        let fs_row = self.open_dir_row(bn, row);
+        let fty = Ty::Fn(vec![Ty::string(), cb.clone()], Box::new(ret.clone()), Box::new(fs_row.clone()));
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone() });
+        self.out.expr_types.insert(callee.id, fty);
+        self.use_effects_at(&fs_row, expr.span, bn, Some(expr.id), true);
+        self.out.with_info.insert(expr.id, (cb, ret.clone()));
+        self.out.expr_types.insert(expr.id, ret.clone());
         ret
     }
 
@@ -4135,6 +4218,13 @@ impl<'r> Infer<'r> {
             ExprKind::Call(f, a) => (f, a.iter().collect()),
             _ => (expr, vec![]),
         };
+        // `with dir <- fs::open_read_dir(path)`: the rest of the block is the
+        // callback that receives the scoped capability.
+        if let Some(Res::Value(ValueRef::Builtin(bi))) = self.r.res.get(&callee.id) {
+            if matches!(self.r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 1 {
+                return self.with_open_dir(expr, callee, *bi, args[0], pat, b, rest, expected);
+            }
+        }
         let ft = self.expr(callee, None);
         let n = args.len() + 1;
         let params: Vec<Ty> = (0..n).map(|_| self.s.fresh_ty()).collect();

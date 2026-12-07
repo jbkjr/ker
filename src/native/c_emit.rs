@@ -530,8 +530,11 @@ impl Emit<'_> {
                             source,
                             span,
                         } => format!(
-                            "internal: {message} [{}:{}..{}]",
-                            self.p.sources[*source as usize], span.start, span.end
+                            "{}: {message} [{}:{}..{}]",
+                            if message.starts_with(crate::eval::KEY_ERROR_PREFIX) { "key" } else { "internal" },
+                            self.p.sources[*source as usize],
+                            span.start,
+                            span.end
                         ),
                         IrExpr::Hole {
                             name, source, span, ..
@@ -928,14 +931,8 @@ impl Emit<'_> {
             IntSub => (format!("kt_sub({}, {})", i(self, 0), i(self, 1)), true),
             IntMul => (format!("kt_mul({}, {})", i(self, 0), i(self, 1)), true),
             IntNeg => (format!("kt_sub(0, {})", i(self, 0)), true),
-            IntAbs => (format!("kt_abs({})", i(self, 0)), true),
             IntQuot => (format!("kt_quot({}, {})", i(self, 0), i(self, 1)), true),
             IntRem => (format!("kt_rem({}, {})", i(self, 0), i(self, 1)), true),
-            IntMin | IntMax => {
-                let (x, y) = (i(self, 0), i(self, 1));
-                let o = if op == IntMin { "<" } else { ">" };
-                (format!("kt_int({x} {o} {y} ? {x} : {y})"), false)
-            }
             WrappingAdd => (wrap(self, "+"), false),
             WrappingSub => (wrap(self, "-"), false),
             WrappingMul => (wrap(self, "*"), false),
@@ -950,7 +947,6 @@ impl Emit<'_> {
             FloatMul => (farith(self, "*"), false),
             FloatDiv => (farith(self, "/"), false),
             FloatNeg => (format!("kt_float(-({}))", f(self, 0)), false),
-            FloatAbs => (format!("kt_float(fabs({}))", f(self, 0)), false),
             Sqrt => (format!("kt_float(sqrt({}))", f(self, 0)), false),
             Exp => (format!("kt_float(exp({}))", f(self, 0)), false),
             Log => (format!("kt_float(log({}))", f(self, 0)), false),
@@ -981,9 +977,17 @@ impl Emit<'_> {
                 };
                 (call, false)
             }
+            TotalCmp => {
+                let ty = self.p.std_type("Ordering").map_or(0, |x| x.0);
+                (format!("kt_total_cmp({}, {}, {ty})", b(self, 0), b(self, 1)), false)
+            }
             Show => (format!("kt_show_value({})", b(self, 0)), true),
             StrConcat => (format!("kt_str_concat({}, {})", b(self, 0), b(self, 1)), false),
-            StrLen => (format!("kt_str_len({})", b(self, 0)), true),
+            StrStartsWith => (format!("kt_str_starts_with({}, {})", b(self, 0), b(self, 1)), false),
+            StrEndsWith => (format!("kt_str_ends_with({}, {})", b(self, 0), b(self, 1)), false),
+            StrContains => (format!("kt_str_contains({}, {})", b(self, 0), b(self, 1)), false),
+            StrCharLen => (format!("kt_str_len({})", b(self, 0)), true),
+            StrByteLen => (format!("kt_int((int64_t)kt_len({}))", b(self, 0)), false),
             StrSlice => (
                 format!("kt_str_slice({}, {}, {})", b(self, 0), i(self, 1), i(self, 2)),
                 true,
@@ -995,32 +999,8 @@ impl Emit<'_> {
             Sum => (format!("kt_sum({})", b(self, 0)), false),
             Dot => (format!("kt_dot({}, {})", b(self, 0), b(self, 1)), true),
             Scale => (format!("kt_scale({}, {})", f(self, 0), b(self, 1)), false),
-            MapEmpty => ("kt_map_empty()".into(), false),
-            MapFromArray => (format!("kt_map_from_array({})", b(self, 0)), false),
-            MapInsert => (
-                format!("kt_map_change({}, {}, {}, 0)", b(self, 0), b(self, 1), b(self, 2)),
-                false,
-            ),
-            MapRemove => (
-                format!("kt_map_change({}, {}, kt_unit(), 1)", b(self, 0), b(self, 1)),
-                false,
-            ),
-            MapGet => (
-                format!(
-                    "kt_map_get({}, {}, {})",
-                    b(self, 0),
-                    b(self, 1),
-                    self.p.std_type("Option").map_or(0, |x| x.0)
-                ),
-                false,
-            ),
-            MapFindOr => (
-                format!("kt_map_find({}, {}, {})", b(self, 0), b(self, 1), b(self, 2)),
-                false,
-            ),
-            MapLen => (format!("kt_int((int64_t)({}.u.h->n / 2))", b(self, 0)), false),
             // Refused by `super::v2_gate` before emission.
-            Num(..) | StrByteLen | StrCharLen | StrChars | FormatSpec | DebugTrace | MapEntries | OpenReadDir | OpenWriteDir | FloorMod => ("kt_trap(\"IR v2 builtin\")".to_string(), true),
+            Num(..) | StrChars | FormatSpec | DebugTrace | OpenReadDir | OpenWriteDir | FloorMod | StrTrim | StrSplit | StrJoin | ParseInt | ParseFloat => ("kt_trap(\"IR v2 builtin\")".to_string(), true),
             ArraySet | ArrayPush => unreachable!(),
         };
         self.line(format!("V {v} = {call};"));

@@ -208,7 +208,7 @@ fn integer_edge_cases_agree() {
 const ASK_LOG: &str = "effect Ask {\n  ask() -> Int,\n}\n\neffect Log {\n  log(msg: String) -> Unit,\n}\n\n\
 fn outer(body: () -> a ! {Ask | e}) -> a ! e {\n  handle body() {\n    ask() => resume(100),\n  }\n}\n\n\
 fn inner(body: () -> a ! {Ask, Ask | e}) -> a ! {Ask | e} {\n  handle body() {\n    ask() => resume(ask() + 1),\n  }\n}\n\n\
-fn logs(body: () -> a ! {Log | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n * 10),\n    log(m) => {\n      n = n + str_len(m)\n      resume()\n    }\n  }\n}\n\n";
+fn logs(body: () -> a ! {Log | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n * 10),\n    log(m) => {\n      n = n + str::char_len(m)\n      resume()\n    }\n  }\n}\n\n";
 
 #[test]
 fn nested_same_effect_handlers_shadow_and_pass_through() {
@@ -242,7 +242,7 @@ fn aborting_handlers_release_live_heap_values() {
     let src = "effect Fail {\n  fail(msg: String) -> a,\n}\n\n\
 fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {\n  handle body() {\n    return(x) => Ok(x),\n    fail(msg) => Err(msg),\n  }\n}\n\n\
 fn work(n: Int) -> Int ! {Fail} {\n  let xs = range(0, n);\n  let label = \"items:\" ++ show(len(xs));\n  let ys = map(xs, fn(x) { show(x) ++ label });\n  if n > 3 { fail(\"too many: \" ++ show(len(ys))) } else { len(ys) }\n}\n\n\
-fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  println(show(attempt(fn() { work(10) })));\n  println(show(attempt(fn() { let big = to_array(range(0, 100)); let s = show(big); if str_len(s) > 5 { fail(str_slice(s, 0, 5)) } else { 0 } })));\n  let kept = [\"a\", \"b\"];\n  println(show(attempt(fn() { let more = push(kept, \"c\"); fail(show(more)) })));\n  println(show(kept))\n}\n";
+fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  println(show(attempt(fn() { work(10) })));\n  println(show(attempt(fn() { let big = to_array(range(0, 100)); let s = show(big); if str::char_len(s) > 5 { fail(str::slice(s, 0, 5)) } else { 0 } })));\n  let kept = [\"a\", \"b\"];\n  println(show(attempt(fn() { let more = push(kept, \"c\"); fail(show(more)) })));\n  println(show(kept))\n}\n";
     let (out, ending) = parity_src(&dir, "abort", src, true);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "Ok(2)\nErr(\"too many: 10\")\nErr(\"[0, 1\")\nErr(\"[\\\"a\\\", \\\"b\\\", \\\"c\\\"]\")\n[\"a\", \"b\"]\n");
@@ -251,19 +251,19 @@ fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  
 #[test]
 fn utf8_strings_slice_by_scalar_values() {
     let dir = TempDir::new("utf8");
-    let src = "fn main() -> Unit ! {Console} {\n  let s = \"héllo wörld 🙂 中文\";\n  println(show(str_len(s)));\n  println(str_slice(s, 1, 4));\n  println(str_slice(s, 12, 13));\n  println(show(str_slice(s, 14, 16)));\n  println(show(str_slice(s, 3, 3)));\n  println(show(s));\n  println(show(\"tab\\there \\\"q\\\" back\\\\slash\\nnl\"))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  let s = \"héllo wörld 🙂 中文\";\n  println(show(str::char_len(s)));\n  println(str::slice(s, 1, 4));\n  println(str::slice(s, 12, 13));\n  println(show(str::slice(s, 14, 16)));\n  println(show(str::slice(s, 3, 3)));\n  println(show(s));\n  println(show(\"tab\\there \\\"q\\\" back\\\\slash\\nnl\"))\n}\n";
     let (out, ending) = parity_src(&dir, "utf8", src, true);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "16\néll\n🙂\n\"中文\"\n\"\"\n\"héllo wörld 🙂 中文\"\n\"tab\\there \\\"q\\\" back\\\\slash\\nnl\"\n");
 }
 
 #[test]
-fn map_and_array_equality_and_ordering_agree() {
+fn sorted_dict_and_array_equality_and_ordering_agree() {
     let dir = TempDir::new("compare");
-    let src = "fn main() -> Unit ! {Console} {\n  let a = map::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")]);\n  let b = map::insert(map::insert(map::insert(map::empty(), 1, \"a\"), 2, \"b\"), 3, \"c\");\n  println(show(a));\n  println(show(a == b));\n  println(show(a < map::insert(b, 4, \"d\")));\n  println(show(map::insert(b, 0, \"z\") < a));\n  println(show(map::remove(a, 2) == b));\n  println(show([1, 2, 3] == [1, 2, 3]));\n  println(show([1, 2] < [1, 2, 0]));\n  println(show([2] > [1, 9, 9]));\n  println(show(\"abc\" < \"abd\"));\n  println(show(\"é\" > \"z\"));\n  println(show((\"x\", 1.5) < (\"x\", 2.0)));\n  println(show({x: 1, y: 2} == {y: 2, x: 1}));\n  println(show([0.0 / 0.0] == [0.0 / 0.0]));\n  println(show(map::get(a, 2)));\n  println(show(map::get(a, 9)))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  let a = sorted_dict::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")]);\n  let b = sorted_dict::insert(sorted_dict::insert(sorted_dict::insert(sorted_dict::empty(), 1, \"a\"), 2, \"b\"), 3, \"c\");\n  println(show(sorted_dict::entries(a)));\n  println(show(a == b));\n  println(show(a < sorted_dict::insert(b, 4, \"d\")));\n  println(show(sorted_dict::insert(b, 0, \"z\") < a));\n  println(show(sorted_dict::insert(a, 2, \"q\") == b));\n  println(show([1, 2, 3] == [1, 2, 3]));\n  println(show([1, 2] < [1, 2, 0]));\n  println(show([2] > [1, 9, 9]));\n  println(show(\"abc\" < \"abd\"));\n  println(show(\"é\" > \"z\"));\n  println(show((\"x\", 1.5) < (\"x\", 2.0)));\n  println(show({x: 1, y: 2} == {y: 2, x: 1}));\n  println(show([0.0 / 0.0] == [0.0 / 0.0]));\n  println(show(sorted_dict::get(a, 2)));\n  println(show(sorted_dict::get(a, 9)))\n}\n";
     let (out, ending) = parity_src(&dir, "compare", src, true);
     assert_eq!(ending, Ending::Exit0);
-    assert_eq!(out, "map{1 => \"a\", 2 => \"b\", 3 => \"c\"}\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nSome(\"b\")\nNone\n");
+    assert_eq!(out, "[(1, \"a\"), (2, \"b\"), (3, \"c\")]\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nSome(\"b\")\nNone\n");
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn traps_agree_on_category_and_prior_output() {
         ("rem_zero", "  let z = 0;\n  println(show(rem(7, z)))", "arithmetic"),
         ("oob", "  let xs = [1, 2, 3];\n  println(show(xs[5]))", "bounds"),
         ("negative_index", "  let xs = [1, 2, 3];\n  println(show(xs[0 - 1]))", "bounds"),
-        ("slice", "  println(str_slice(\"héllo\", 2, 9))", "bounds"),
+        ("slice", "  println(str::slice(\"héllo\", 2, 9))", "bounds"),
         ("to_int", "  println(show(to_int(0.0 / 0.0)))", "conversion"),
     ];
     std::thread::scope(|s| {
@@ -290,7 +290,7 @@ fn traps_agree_on_category_and_prior_output() {
             });
         }
     });
-    let src = "fn need(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(need(2)));\n  let n = rem(str_len(\"abc\") * 7, 5) - 2;\n  println(show(need(n)))\n}\n";
+    let src = "fn need(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(need(2)));\n  let n = rem(str::char_len(\"abc\") * 7, 5) - 2;\n  println(show(need(n)))\n}\n";
     let (out, ending) = parity_src(&dir, "contract", src, false);
     assert_eq!((out.as_str(), ending), ("2\n", Ending::Trap("contract:requires".into())));
 }
@@ -354,10 +354,10 @@ impl Rng {
             4 => format!("rem({}, {})", self.int(vars, d), self.nonzero(9)),
             5 => format!("quot({}, {})", self.int(vars, d), self.nonzero(9)),
             6 => format!("(if {} {{ {} }} else {{ {} }})", self.boolean(vars, d), self.int(vars, d), self.int(vars, d)),
-            7 => format!("max_int({}, {})", self.int(vars, d), self.int(vars, d)),
-            8 => format!("min_int({}, {})", self.int(vars, d), self.int(vars, d)),
+            7 => format!("max({}, {})", self.int(vars, d), self.int(vars, d)),
+            8 => format!("min({}, {})", self.int(vars, d), self.int(vars, d)),
             9 => format!("bit_xor({}, {})", self.int(vars, d), self.int(vars, d)),
-            _ => format!("abs_int({})", self.int(vars, d)),
+            _ => format!("abs({})", self.int(vars, d)),
         }
     }
 
@@ -385,7 +385,7 @@ impl Rng {
             1 => format!("({} - {})", self.float(vars, d), self.float(vars, d)),
             2 => format!("({} * {})", self.float(vars, d), self.float(vars, d)),
             3 => format!("({} / {}.0)", self.float(vars, d), self.range(1, 9)),
-            4 => format!("sqrt(abs_float({}))", self.float(vars, d)),
+            4 => format!("sqrt(abs({}))", self.float(vars, d)),
             _ => format!("(to_float({}) / 7.0)", self.int(vars, d)),
         }
     }
@@ -419,9 +419,9 @@ fn pure_program(rng: &mut Rng) -> String {
     s.push_str(&format!("  println(show(fold(ys, {}, fn(acc, v) {{ rem({}, 1000003) }})));\n", rng.lit(-5, 5), rng.int(&vars(&["acc", "v", "a"]), 2)));
     s.push_str(&format!("  println(show(steps({}, a)));\n", rng.range(0, 12)));
     s.push_str("  println(show((a, h2(a), \"s\" ++ show(b))));\n");
-    s.push_str(&format!("  let m = map::from_array(map(xs, fn(v) {{ (rem({}, 5), show(v)) }}));\n", rng.int(&vars(&["v", "a"]), 2)));
-    s.push_str("  println(show(m));\n");
-    s.push_str(&format!("  println(show(map::get(m, {})));\n", rng.range(-4, 4)));
+    s.push_str(&format!("  let m = sorted_dict::from_array(map(xs, fn(v) {{ (rem({}, 5), show(v)) }}));\n", rng.int(&vars(&["v", "a"]), 2)));
+    s.push_str("  println(show(sorted_dict::entries(m)));\n");
+    s.push_str(&format!("  println(show(sorted_dict::get(m, {})));\n", rng.range(-4, 4)));
     s.push_str(&format!("  println(show(ys == map(xs, fn(v) {{ {} }})));\n", rng.int(&vars(&["a", "v"]), 1)));
     s.push_str("  println(show(ys < xs));\n");
     s.push_str(&format!("  println(show({}))\n", rng.float(&vars(&["a", "b"]), 3)));

@@ -75,7 +75,7 @@ fn to_list(t: Tree[k]) -> List[k] {
 /// Strictly increasing?
 fn increasing(xs: List[k]) -> Bool where Ord[k] {
   match xs {
-    Cons(a, rest @ Cons(b, _)) => a < b and increasing(rest),
+    Cons(a, Cons(b, _) as rest) => a < b and increasing(rest),
     _ => true,
   }
 }

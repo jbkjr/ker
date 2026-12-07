@@ -11,6 +11,7 @@
 //   reads and writes an outer `var`
 
 struct Pos { x: Int, y: Int }
+
 struct Robot { name: String, pos: Pos, fuel: Int }
 
 effect Log { log(msg: String) -> Unit }
@@ -50,11 +51,15 @@ fn simulate(robots: Array[Robot], steps: Int) -> Array[Robot] ! Console {
 }
 
 fn parse_fuel(s: String) -> Result[Int, IoError] {
-  if s == "" { Err(IoError("empty fuel field")) } else { Ok(str::len(s)) }
+  if s == "" {
+    Err(io_error::new(InvalidInput, "", "empty fuel field"))
+  } else {
+    Ok(str::len(s))
+  }
 }
 
 /// `?` throws the `IoError`; the declared `Throw[Error]` converts it.
-fn load(name: String, fuel: String) -> Robot ! {Throw[Error]} {
+fn load(name: String, fuel: String) -> Robot ! Throw[Error] {
   Robot { name, pos: Pos { x: 0, y: 0 }, fuel: parse_fuel(fuel)? }
 }
 
@@ -67,9 +72,12 @@ fn first_index(xs: Array[Int], pred: (Int) -> Bool) -> Int {
   -1
 }
 
-fn main() -> Unit ! Console {
+fn main() ! Console {
   let loaded = handle [load("ada", "xxx"), load("bob", "x")] {
-    throw(e) => match e { Error(m) => { println("load failed: {m}"); [] } },
+    throw(e) => {
+      println("load failed: {e.message()}")
+      []
+    }
   }
   println("simulating {len(loaded)} robots:")
   let rs = simulate(loaded, 2)
@@ -89,7 +97,7 @@ fn main() -> Unit ! Console {
 
   let bad = handle load("cy", "") {
     return(r) => r.name,
-    throw(e) => match e { Error(m) => "error: {m}" },
+    throw(e) => "error: {e.message()}",
   }
   println(bad)
 }

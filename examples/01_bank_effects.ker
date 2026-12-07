@@ -1,14 +1,15 @@
 // Flagship (a): Algebraic effects, deterministic mocking, handler-local state, and transactional rollback.
-use std::map
 
-alias Bank = map::Map[String, Int]
+alias Bank = Dict[String, Int]
 
 effect Store {
   load(key: String) -> Int
   save(key: String, value: Int) -> Unit
 }
 
-effect Fail { fail(msg: String) -> a }
+/// A refused transfer: an `abort` operation never resumes, so performing it
+/// ends the handled computation.
+effect Fail { abort fail(msg: String) }
 
 // The effect row is the function's entire authority: Store and Fail, nothing else.
 pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
@@ -16,7 +17,7 @@ pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
 {
   save(from, load(from) - amount)
   save(to, load(to) + amount)
-  if load(from) < 0 { fail("overdraft: " ++ from) } else { () }
+  if load(from) < 0 { fail("overdraft: {from}") }
 }
 
 // Test double for Store using handler-local state: each clause sees `bank`
@@ -24,16 +25,16 @@ pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
 pub total fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
   handle body() state bank = bank0 {
     return(x) => (x, bank),
-    load(k) => resume(map::find_or(bank, k, 0)),
+    load(k) => resume(bank.get_or(k, 0)),
     save(k, v) => {
-      bank = map::insert(bank, k, v)
+      bank = dict::insert(bank, k, v)
       resume()
     }
   }
 }
 
-// Exceptions: never calling resume aborts the handled computation cleanly.
-pub total fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
+// Turn a refusal into a value (like the prelude's `attempt` for `Throw`).
+pub total fn refusable(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
   handle body() {
     return(x) => Ok(x),
     fail(msg) => Err(msg),
@@ -43,29 +44,29 @@ pub total fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
 // Fail handled inside Store: a failed transfer keeps its partial writes.
 pub total fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank) {
   with in_memory(bank)
-  with attempt()
+  with refusable()
   transfer("alice", "bob", amount)
 }
 
 // Fail handled outside Store: the store state dies with the failed run.
 pub total fn atomic(bank: Bank, amount: Int) -> Result[Bank, String] {
-  with attempt()
+  with refusable()
   let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) })
   after
 }
 
 test "handler order decides whether a failed transfer rolls back" {
-  let bank = map::from_array([("alice", 100), ("bob", 0)])
+  let bank = ["alice": 100, "bob": 0]
   let (r, after) = leaky(bank, 140)
   assert r == Err("overdraft: alice")
-  assert map::find_or(after, "alice", 0) == -40
+  assert after["alice"] == -40
   assert atomic(bank, 140) == Err("overdraft: alice")
 }
 
 fn main() ! Console {
-  let bank = map::from_array([("alice", 100), ("bob", 0)])
+  let bank = ["alice": 100, "bob": 0]
   match atomic(bank, 60) {
-    Ok(after) => println("bob now has " ++ show(map::find_or(after, "bob", 0))),
-    Err(msg) => println("refused: " ++ msg),
+    Ok(after) => println("bob now has {after["bob"]}"),
+    Err(msg) => println("refused: {msg}"),
   }
 }

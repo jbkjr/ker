@@ -120,7 +120,6 @@ pub enum BuiltinType {
     String,
     Unit,
     Array,
-    Map,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +265,7 @@ pub struct AliasInfo {
 pub struct BuiltinFn {
     pub id: BuiltinId,
     pub name: &'static str,
-    /// `Some("map")` for `map::insert` and friends.
+    /// `Some("str")` for `str::len` and friends.
     pub module: Option<&'static str>,
     pub sig: &'static str,
     pub bounds: &'static [(&'static str, &'static str)],
@@ -276,41 +275,38 @@ pub struct BuiltinFn {
 /// Every built-in function: (name, module, signature, bounds, doc).
 pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("show", None, "(a) -> String", &[("Show", "a")], "Render any function-free value as text."),
+    ("cmp", None, "(a, a) -> Ordering", &[("Ord", "a")], "Total order (NumPy order on Float leaves at any depth: `-0.0` equals `0.0`, `NaN` equals `NaN` and sorts last)."),
     ("approx", None, "(Float, Float, Float) -> Bool", &[], "approx(a, b, tol): |a - b| <= tol."),
     ("to_float", None, "(Int) -> Float", &[], "Convert an Int to a Float."),
     ("to_int", None, "(Float) -> Int", &[], "Truncate toward zero; traps on NaN or overflow."),
     ("quot", None, "(Int, Int) -> Int", &[], "Integer division truncating toward zero; traps on zero."),
     ("rem", None, "(Int, Int) -> Int", &[], "Remainder (sign of the dividend); traps on zero."),
-    ("abs_int", None, "(Int) -> Int", &[], "Absolute value; traps on the minimum Int."),
-    ("abs_float", None, "(Float) -> Float", &[], "Absolute value."),
-    ("min_int", None, "(Int, Int) -> Int", &[], "Smaller of two Ints."),
-    ("max_int", None, "(Int, Int) -> Int", &[], "Larger of two Ints."),
     ("bit_xor", None, "(Int, Int) -> Int", &[], "Bitwise exclusive or."),
     ("bit_and", None, "(Int, Int) -> Int", &[], "Bitwise and."),
     ("bit_shr", None, "(Int, Int) -> Int", &[], "Logical shift right; traps unless 0 <= n < 64."),
     ("bit_shl", None, "(Int, Int) -> Int", &[], "Shift left; traps unless 0 <= n < 64."),
-    ("str_len", None, "(String) -> Int", &[], "Number of Unicode scalar values."),
-    ("str_slice", None, "(String, Int, Int) -> String", &[], "Characters [start, end); traps when out of range."),
-    ("len", None, "(Array[a]) -> Int", &[], "Number of elements."),
+    ("len", None, "(Array[a]) -> Int", &[], "Number of elements (`len(s)` on a String is `str::len`, its UTF-8 byte length)."),
     ("range", Some("array"), "(Int, Int) -> Array[Int]", &[], "array::range(lo, hi) = [lo, lo + 1, ..., hi - 1] (the eager form of the lazy `range`)."),
     ("sum", Some("array"), "(Array[Float]) -> Float", &[], "Sum of a Float array."),
     ("dot", Some("array"), "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
     ("scale", Some("array"), "(Float, Array[Float]) -> Array[Float]", &[], "Multiply every element by a factor."),
-    ("len", Some("str"), "(String) -> Int", &[], "Length in UTF-8 bytes."),
+    ("len", Some("str"), "(String) -> Int", &[], "Length in UTF-8 bytes (O(1))."),
     ("char_len", Some("str"), "(String) -> Int", &[], "Number of Unicode scalar values."),
     ("chars", Some("str"), "(String) -> Array[String]", &[], "The Unicode scalar values, each as a one-character string."),
+    ("slice", Some("str"), "(String, Int, Int) -> String", &[], "str::slice(s, start, end): the Unicode scalar values [start, end); traps when out of range."),
+    ("starts_with", Some("str"), "(String, String) -> Bool", &[], "Whether the string begins with `prefix`."),
+    ("ends_with", Some("str"), "(String, String) -> Bool", &[], "Whether the string ends with `suffix`."),
+    ("contains", Some("str"), "(String, String) -> Bool", &[], "Whether `sub` occurs in the string."),
+    ("trim", Some("str"), "(String) -> String", &[], "The string without leading and trailing whitespace."),
+    ("split", Some("str"), "(String, String) -> Array[String]", &[], "The pieces between occurrences of `sep` (Python `str.split(sep)`; traps on an empty `sep`)."),
+    ("join", Some("str"), "(Array[String], String) -> String", &[], "str::join(xs, sep): the strings with `sep` between them."),
+    ("parse_int", Some("prim"), "(String) -> Option[Int]", &[], "Internal: the decimal Int in the (trimmed) string, if any."),
+    ("parse_float", Some("prim"), "(String) -> Option[Float]", &[], "Internal: the Float in the (trimmed) string, if any."),
+    ("set", Some("prim"), "(Array[a], Int, a) -> Array[a]", &[], "Internal: a copy with one element replaced (in place when unique); traps when out of range."),
     ("debug_trace", None, "(String, a) -> a", &[("Show", "a")], "Dev-only: print `label: value` to stderr and return the value (a compile error in `--release`)."),
     ("open_read_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_read_dir(path); scoped read-only directory capability `ReadDir@s`."),
     ("open_write_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_write_dir(path); scoped writable directory capability `WriteDir@s`."),
-    ("set", None, "(Array[a], Int, a) -> Array[a]", &[], "Copy with one element replaced (in place when unique); traps when out of range."),
     ("push", None, "(Array[a], a) -> Array[a]", &[], "Copy with one element appended (in place when unique)."),
-    ("empty", Some("map"), "() -> Map[k, v]", &[("Ord", "k")], "The empty map."),
-    ("from_array", Some("map"), "(Array[(k, v)]) -> Map[k, v]", &[("Ord", "k")], "Build a map; later pairs win."),
-    ("insert", Some("map"), "(Map[k, v], k, v) -> Map[k, v]", &[("Ord", "k")], "Add or replace a key."),
-    ("get", Some("map"), "(Map[k, v], k) -> Option[v]", &[("Ord", "k")], "Look up a key."),
-    ("find_or", Some("map"), "(Map[k, v], k, v) -> v", &[("Ord", "k")], "Look up a key with a default."),
-    ("remove", Some("map"), "(Map[k, v], k) -> Map[k, v]", &[("Ord", "k")], "Delete a key (no-op when absent)."),
-    ("len", Some("map"), "(Map[k, v]) -> Int", &[], "Number of keys."),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -331,7 +327,6 @@ pub enum TypeRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModRef {
     Module(usize),
-    Map,
     /// A `std` sub-module (`dict`, `array`, `fs`, ...): index into
     /// [`Resolved::std_subs`].
     StdSub(u32),
@@ -367,7 +362,11 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
     }]
 }
 
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats", "str"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error"];
+
+/// A `std` sub-module only the prelude itself can name (compiler helpers
+/// behind public prelude functions, such as `prim::parse_int`).
+pub const STD_PRIVATE_SUB: &str = "prim";
 
 #[derive(Clone, Debug, Default)]
 pub struct ModScope {
@@ -553,7 +552,6 @@ pub struct Resolved {
     pub scopes: Vec<ModScope>,
     /// Public exports of each module.
     pub exports: Vec<ModScope>,
-    pub map_scope: ModScope,
     /// Var/Ctor expression id → meaning.
     pub res: HashMap<NodeId, Res>,
     /// Constructor pattern id → constructor (also named-field patterns).
@@ -610,7 +608,6 @@ pub struct Resolved {
     pub ty_string: TypeId,
     pub ty_unit: TypeId,
     pub ty_array: TypeId,
-    pub ty_map: TypeId,
     pub div_effect: EffectId,
     pub std_module: usize,
 }
@@ -769,7 +766,6 @@ impl Resolved {
         }
         for seg in segs {
             match scope.modules.get(seg)? {
-                ModRef::Map => scope = &self.map_scope,
                 ModRef::Module(i) => scope = &self.exports[*i],
                 ModRef::StdSub(i) => scope = &self.std_subs[*i as usize].1,
             }
@@ -846,7 +842,9 @@ pub fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> 
     let limit = (name.len() / 3).clamp(1, 3);
     let mut best: Option<(usize, String)> = None;
     for c in candidates {
-        if c == name {
+        // `main` is the entry point, never what a misspelt call meant
+        // (`mian` aside, it is what edit distance offers for `min`/`max`).
+        if c == name || c == "main" {
             continue;
         }
         let d = edit_distance(name, c);
@@ -855,6 +853,50 @@ pub fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> 
         }
     }
     best.map(|(_, n)| n)
+}
+
+/// Names a Python programmer (or a v0.1/v0.2a program) reaches for that Ker
+/// spells differently: a hint, and a direct replacement when one exists.
+/// Checked before edit-distance suggestions, which would offer `sqrt` for
+/// `sort`-like typos or `le` for `len`-like ones.
+fn renamed_name_hint(qual: &[&str], name: &str) -> Option<(String, Option<String>)> {
+    let to = |r: &str, why: &str| Some((format!("{} Use `{}`.", why, r), Some(r.to_string())));
+    if qual == ["map"] {
+        return Some((
+            "`std::map` was removed: use `Dict[k, v]` (`[k: v]` literals, `d[k]`, `d.get(k)`, `d.get_or(k, default)`, `dict::insert`) or `SortedDict[k, v]` for key order.".into(),
+            None,
+        ));
+    }
+    if matches!(qual, ["dict"] | ["sorted_dict"]) && name == "find_or" {
+        return to(&format!("{}::get_or", qual[0]), "`find_or` was renamed `get_or`.");
+    }
+    if !qual.is_empty() {
+        return None;
+    }
+    match name {
+        "sorted" => to("sort", "Ker's `sort` returns a new sorted array (Python's `sorted`)."),
+        "abs_int" | "abs_float" => to("abs", "`abs` is generic over numbers."),
+        "min_int" => to("min", "`min` is generic over `Ord`."),
+        "max_int" => to("max", "`max` is generic over `Ord`."),
+        "str_len" => to("str::char_len", "`str_len` was removed; `str::char_len` counts characters (`len(s)` counts UTF-8 bytes)."),
+        "str_slice" => to("str::slice", "`str_slice` moved into the `str` module."),
+        "find_or" => to("dict::get_or", "`find_or` was renamed `get_or` (or call `d.get_or(key, default)`)."),
+        "append" => to("push", "Ker arrays are values: `push(xs, x)` returns the longer array."),
+        "length" | "size" | "count" => to("len", "Ker spells it `len`."),
+        "startswith" | "starts_with" => to("str::starts_with", "String functions live in `str` (or call `s.starts_with(prefix)`)."),
+        "endswith" | "ends_with" => to("str::ends_with", "String functions live in `str` (or call `s.ends_with(suffix)`)."),
+        "strip" | "trim" => to("str::trim", "String functions live in `str` (or call `s.trim()`)."),
+        "split" | "join" | "contains" | "parse_int" | "parse_float" => {
+            to(&format!("str::{}", name), &format!("String functions live in `str` (or call `s.{}(...)`).", name))
+        }
+        "int" => Some(("Ker has no `int(...)`: `to_int(x)` truncates a Float, `str::parse_int(s)` parses text into a `Result`.".into(), None)),
+        "float" => Some(("Ker has no `float(...)`: `to_float(n)` converts an Int, `str::parse_float(s)` parses text into a `Result`.".into(), None)),
+        "str" => to("show", "Ker turns a value into text with `show` (or `\"{x}\"` interpolation)."),
+        "items" => to("dict::entries", "A dict's key/value pairs are `dict::entries(d)`."),
+        "set" => Some(("`set(xs, i, v)` was removed: on a `var`, write `xs[i] = v`.".into(), None)),
+        "dot" | "scale" => to(&format!("array::{}", name), &format!("`{}` moved to `array::{}` (it is no longer in the bare prelude).", name, name)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -893,7 +935,6 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
         ("String", BuiltinType::String, 0),
         ("Unit", BuiltinType::Unit, 0),
         ("Array", BuiltinType::Array, 1),
-        ("Map", BuiltinType::Map, 2),
     ];
     let mut prelude = ModScope::default();
     for (name, bt, arity) in builtin_types {
@@ -913,7 +954,6 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
             BuiltinType::String => r.ty_string = id,
             BuiltinType::Unit => r.ty_unit = id,
             BuiltinType::Array => r.ty_array = id,
-            BuiltinType::Map => r.ty_map = id,
             BuiltinType::I8
             | BuiltinType::I16
             | BuiltinType::I32
@@ -976,17 +1016,12 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
             None => {
                 prelude.values.insert(name.to_string(), ValueRef::Builtin(id));
             }
-            Some("map") => {
-                r.map_scope.values.insert(name.to_string(), ValueRef::Builtin(id));
-            }
             Some(sub) => {
                 let i = std_sub_index(&mut r, sub);
                 r.std_subs[i].1.values.insert(name.to_string(), ValueRef::Builtin(id));
             }
         }
     }
-    r.map_scope.types.insert("Map".into(), TypeRef::Type(r.ty_map));
-    prelude.modules.insert("map".into(), ModRef::Map);
     for sub in STD_SUBS {
         let i = std_sub_index(&mut r, sub);
         prelude.modules.insert(sub.to_string(), ModRef::StdSub(i as u32));
@@ -1252,6 +1287,8 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
         let mut scope = std_layer.clone();
         if m == std {
             scope.absorb(&own[m]);
+            let i = std_sub_index(&mut r, STD_PRIVATE_SUB);
+            scope.modules.insert(STD_PRIVATE_SUB.to_string(), ModRef::StdSub(i as u32));
         } else {
             scope.absorb(&own[m]);
             let uses: Vec<UseDecl> = r.modules[m]
@@ -1375,7 +1412,7 @@ fn std_sub_index(r: &mut Resolved, name: &str) -> usize {
 /// The diagnostic for v0.2a syntax that parses (and formats) but that the
 /// checker and evaluator do not support yet: it lands in a later v0.2a wave.
 pub fn v02a_unsupported(source: SourceId, span: Span, what: &str) -> Diagnostic {
-    Diagnostic::error("E_UNSUPPORTED_V02A", source, span, format!("{} is recognized by the parser but not yet supported by the checker (it lands later in Ker v0.2a).", what))
+    Diagnostic::error("E_UNSUPPORTED", source, span, format!("{} is recognized by the parser but not yet supported by the checker (it lands later in Ker v0.2a).", what))
 }
 
 /// Report the declaration-level v0.2a features of an item that are not yet
@@ -1873,11 +1910,10 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
         }
         found
     };
-    // std and std::map.
+    // std and its sub-modules.
     if path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
         let target: &ModScope = match path.get(1).map(|s| s.as_str()) {
             None => &r.exports[r.std_module],
-            Some("map") if path.len() == 2 => &r.map_scope,
             Some(sub) if path.len() == 2 && r.std_sub(sub).is_some() => {
                 let i = r.std_subs.iter().position(|(n, _)| n == sub).unwrap();
                 scope.modules.insert(sub.to_string(), ModRef::StdSub(i as u32));
@@ -1896,9 +1932,6 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
             }
         };
         let target = target.clone();
-        if path.len() == 2 && path[1] == "map" {
-            scope.modules.insert("map".into(), ModRef::Map);
-        }
         for (name, span) in &u.items {
             let mut ok = import_from(&target, name, scope);
             if !ok && path.len() == 1 {
@@ -2536,7 +2569,14 @@ impl Walker<'_> {
                         let sugg = suggest(&path.name, names.iter());
                         let msg = format!("I can't find a type named `{}`.", path.to_text());
                         let d = self.err("E_UNKNOWN_TYPE", *span, msg);
-                        if let Some(s) = sugg {
+                        if path.qual.is_empty() && matches!(path.name.as_str(), "Map" | "dict" | "list") {
+                            d.hint = Some(match path.name.as_str() {
+                                "Map" => "`Map` was removed: use `Dict[k, v]` (insertion-ordered) or `SortedDict[k, v]` (key-ordered).",
+                                "dict" => "Ker spells the type `Dict[k, v]`.",
+                                _ => "Ker spells the types `Array[a]` (contiguous) and `List[a]` (linked).",
+                            }
+                            .into());
+                        } else if let Some(s) = sugg {
                             d.hint = Some(format!("Did you mean `{}`?", s));
                             d.repairs.push(crate::diag::RepairEdit {
                                 description: format!("use `{}`", s),
@@ -2799,8 +2839,19 @@ impl Walker<'_> {
                 let what = if upper { "constructor" } else { "variable or function" };
                 let msg = format!("I can't find a {} named `{}`.", what, path.to_text());
                 let d = self.err("E_UNBOUND", path.span, msg);
-                if path.qual.is_empty() && ["sum", "dot", "scale"].contains(&path.name.as_str()) {
-                    d.hint = Some(format!("`{}` moved to `array::{}` (it is no longer in the bare prelude).", path.name, path.name));
+                let quals: Vec<&str> = path.qual.iter().map(String::as_str).collect();
+                if let Some((hint, replacement)) = renamed_name_hint(&quals, &path.name) {
+                    d.hint = Some(hint);
+                    if let Some(r) = replacement {
+                        d.repairs.push(crate::diag::RepairEdit {
+                            description: format!("use `{}`", r),
+                            start: path.span.start,
+                            end: path.span.end,
+                            replacement: r,
+                            required_digest: String::new(),
+                            applicability: "maybe-incorrect".into(),
+                        });
+                    }
                 } else if let Some(s) = sugg {
                     d.hint = Some(format!("Did you mean `{}`?", s));
                     d.repairs.push(crate::diag::RepairEdit {

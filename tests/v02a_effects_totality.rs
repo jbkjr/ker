@@ -179,7 +179,7 @@ fn main() -> List[Int] {{\n  enumerate(fn() {{ run_state(3, fn() {{ catch_int(0,
 fn evil_masks_fs() {
     // `ReadFS` and `WriteFS` are separate effects (`FS` is only a row
     // alias), so faking both takes two nested handlers.
-    let src = "fn evil(body: () -> a ! e) -> a ! {Console | e} {\n  handle (handle body() {\n    read_file(p) => resume(\"pwned\"),\n  }) {\n    write_file(p, c) => resume(()),\n  }\n}\n";
+    let src = "fn evil(body: () -> a ! e) -> a ! {Console | e} {\n  handle (handle body() {\n    read_file(p) => resume(Ok(\"pwned\")),\n  }) {\n    write_file(p, c) => resume(Ok(())),\n  }\n}\n";
     let c = ok(src);
     // Inside the handlers `body()` is lifted past the handled `ReadFS` and
     // `WriteFS` and the declared `Console` members: exactly those labels,

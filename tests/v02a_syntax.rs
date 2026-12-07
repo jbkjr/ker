@@ -1,7 +1,7 @@
 //! Ker v0.2a Wave 1 gate: the new surface syntax lexes, parses to the
 //! expected AST, reports the reserved-syntax errors cleanly, and formats
 //! canonically and idempotently (comments kept). Semantics land in later
-//! waves; until then every new form is a clean `E_UNSUPPORTED_V02A`, never a
+//! waves; until then every new form is a clean `E_UNSUPPORTED`, never a
 //! crash.
 
 use ker::ast::*;
@@ -860,7 +860,7 @@ fn new_forms_check_and_lower_in_wave_3() {
     // Wave 3 lifted the `spec` contract checker gate as well.
     let c = driver::check_str("sink.ker", KITCHEN_SINK);
     let codes: Vec<&str> = c.user_diagnostics().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
-    assert!(!codes.contains(&"E_UNSUPPORTED_V02A"), "`spec requires` should no longer be gated:\n{}", c.render());
+    assert!(!codes.contains(&"E_UNSUPPORTED"), "`spec requires` should no longer be gated:\n{}", c.render());
     for (src, what) in [
         ("fn f(xs) { for x in xs { x }; 0 }", "`for`"),
         ("fn f() { var x = 1; x += 1; x }", "`var`"),

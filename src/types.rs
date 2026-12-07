@@ -57,7 +57,6 @@ pub enum TyCon {
     String,
     Unit,
     Array,
-    Map,
     Adt(TypeId),
     /// A first-class continuation (`resume` used as a value). The single
     /// argument is its function type `(T[, S]) -> R ! row`. Never `Send`.
@@ -105,7 +104,6 @@ impl crate::resolve::BuiltinType {
             B::String => TyCon::String,
             B::Unit => TyCon::Unit,
             B::Array => TyCon::Array,
-            B::Map => TyCon::Map,
             B::I8 => TyCon::I8,
             B::I16 => TyCon::I16,
             B::I32 => TyCon::I32,
@@ -1169,7 +1167,6 @@ impl<'a> TyPrinter<'a> {
                     TyCon::String => "String".to_string(),
                     TyCon::Unit => "Unit".to_string(),
                     TyCon::Array => "Array".to_string(),
-                    TyCon::Map => "Map".to_string(),
                     TyCon::Adt(id) => self.r.ty(*id).name.clone(),
                     TyCon::Cont => "Cont".to_string(),
                     TyCon::Cap(e) => {

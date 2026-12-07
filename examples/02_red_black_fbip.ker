@@ -80,7 +80,7 @@ pub total fn to_list(t: Tree[k], acc: List[k]) -> List[k] {
 
 pub total fn increasing(xs: List[k]) -> Bool where Ord[k] {
   match xs {
-    Cons(x, rest @ Cons(y, _)) => x < y and increasing(rest),
+    Cons(x, Cons(y, _) as rest) => x < y and increasing(rest),
     _ => true,
   }
 }

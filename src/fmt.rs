@@ -1435,9 +1435,9 @@ impl<'a> Printer<'a> {
             PatKind::Wild => self.w("_"),
             PatKind::Var(n) => self.w(n),
             PatKind::As(n, inner) => {
-                self.w(n);
-                self.w(" @ ");
                 self.pat(inner);
+                self.w(" as ");
+                self.w(n);
             }
             PatKind::Int(i) => self.w(&i.to_string()),
             PatKind::Float(f) => self.w(&float_literal(*f)),

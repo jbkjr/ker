@@ -2,8 +2,6 @@
 // Zero mutable tapes, zero global graphs — forward pass happens before `resume`, backward pass runs after `resume`!
 // Trains a 2-parameter linear model y = w*x + b via gradient descent and checks exact gradients on fan-out expressions.
 
-use std::map
-
 type Var = Var(Int, Float)
 
 effect RevAD {
@@ -13,8 +11,8 @@ effect RevAD {
   vrelu(a: Var) -> Var
 }
 
-fn add_grad(g: map::Map[Int, Float], id: Int, delta: Float) -> map::Map[Int, Float] {
-  map::insert(g, id, map::find_or(g, id, 0.0) + delta)
+fn add_grad(g: Dict[Int, Float], id: Int, delta: Float) -> Dict[Int, Float] {
+  dict::insert(g, id, g.get_or(id, 0.0) + delta)
 }
 
 // Pure reverse-mode backpropagation handler:
@@ -24,28 +22,28 @@ fn add_grad(g: map::Map[Int, Float], id: Int, delta: Float) -> map::Map[Int, Flo
 pub total fn backprop(
   n_inputs: Int,
   body: () -> Var ! {RevAD | e},
-) -> (Float, map::Map[Int, Float]) ! e {
+) -> (Float, Dict[Int, Float]) ! e {
   handle body() state next_id = n_inputs {
-    return(Var(loss_id, loss_val)) => (loss_val, map::insert(map::empty(), loss_id, 1.0)),
+    return(Var(loss_id, loss_val)) => (loss_val, [loss_id: 1.0]),
     vadd(Var(ia, va), Var(ib, vb)) => {
       let id = next_id
       next_id = id + 1
       let (loss, g) = resume(Var(id, va + vb))
-      let dy = map::find_or(g, id, 0.0)
+      let dy = g.get_or(id, 0.0)
       (loss, add_grad(add_grad(g, ia, dy), ib, dy))
     }
     vsub(Var(ia, va), Var(ib, vb)) => {
       let id = next_id
       next_id = id + 1
       let (loss, g) = resume(Var(id, va - vb))
-      let dy = map::find_or(g, id, 0.0)
+      let dy = g.get_or(id, 0.0)
       (loss, add_grad(add_grad(g, ia, dy), ib, 0.0 - dy))
     }
     vmul(Var(ia, va), Var(ib, vb)) => {
       let id = next_id
       next_id = id + 1
       let (loss, g) = resume(Var(id, va * vb))
-      let dy = map::find_or(g, id, 0.0)
+      let dy = g.get_or(id, 0.0)
       (loss, add_grad(add_grad(g, ia, dy * vb), ib, dy * va))
     }
     vrelu(Var(ia, va)) => {
@@ -53,7 +51,7 @@ pub total fn backprop(
       let id = next_id
       next_id = id + 1
       let (loss, g) = resume(Var(id, out))
-      let dy = map::find_or(g, id, 0.0)
+      let dy = g.get_or(id, 0.0)
       let g1 = if va > 0.0 { add_grad(g, ia, dy) } else { g }
       (loss, g1)
     }
@@ -83,8 +81,8 @@ fn train(steps: Int, lr: Float, w: Float, b: Float) -> (Float, Float, Float)
   if steps <= 0 {
     (w, b, loss)
   } else {
-    let dw = map::find_or(grads, 0, 0.0)
-    let db = map::find_or(grads, 1, 0.0)
+    let dw = grads.get_or(0, 0.0)
+    let db = grads.get_or(1, 0.0)
     train(steps - 1, lr, w - lr * dw, b - lr * db)
   }
 }
@@ -96,7 +94,7 @@ test "reverse-mode AD matches exact derivatives on fan-out expressions" {
     vadd(vmul(x, x), x)
   })
   assert approx(val, 12.0, 1e-6)
-  assert approx(map::find_or(grads, 0, 0.0), 7.0, 1e-6)
+  assert approx(grads[0], 7.0, 1e-6)
 }
 
 test "gradient descent with effect-based backprop converges to true line" {
@@ -109,7 +107,7 @@ test "gradient descent with effect-based backprop converges to true line" {
 fn main() ! Console {
   let (w, b, loss) = train(120, 0.1, 0.0, 0.0)
   println("Trained via pure effect-handler backprop:")
-  println("  w    = " ++ show(w) ++ " (true: 2.5)")
-  println("  b    = " ++ show(b) ++ " (true: -1.0)")
-  println("  loss = " ++ show(loss))
+  println("  w    = {w} (true: 2.5)")
+  println("  b    = {b} (true: -1.0)")
+  println("  loss = {loss}")
 }

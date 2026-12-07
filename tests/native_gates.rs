@@ -294,7 +294,7 @@ fn main() -> Unit ! {Console} {
   let free = abort(2);
   println("quote: \" slash: \\ newline: \n */");
   let xs = [free, 4];
-  let ys = set(xs, 0, 5);
+  let ys = tabulate(len(xs), fn(j) { if j == 0 { 5 } else { xs[j] } });
   let zs = push(ys, 6);
   assert xs == [3,4];
   assert zs == [5,4,6];
@@ -360,16 +360,18 @@ fn main() -> Unit ! {Console} {
     let x = 0.0 / 0.0;
     assert not ([x] == [x]);
     assert not ([x] <= [x]);
-    let m = map::from_array([(-0.0, 2), (0.0, 3), (x, 4)]);
-    assert map::find_or(m, -0.0, 0) == 2;
-    assert map::find_or(m, 0.0, 0) == 3;
-    assert map::find_or(m, x, 0) == 4;
+    // Dict keys use the NumPy total order: -0.0 and 0.0 are one key, NaN is a key.
+    let m = dict::from_array([(-0.0, 2), (0.0, 3), (x, 4)]);
+    assert m.get_or(-0.0, 0) == 3;
+    assert m.get_or(0.0, 0) == 3;
+    assert m.get_or(x, 0) == 4;
+    assert dict::len(m) == 2;
     let a = {z: [1, 2], a: "abc"};
     println(show(a));
     println(show(m));
     println(show(-0.0) ++ " " ++ show(0.00001) ++ " " ++ show(1e16));
-    assert str_len("aé😀") == 3;
-    assert str_slice("aé😀", 1, 3) == "é😀";
+    assert str::char_len("aé😀") == 3;
+    assert str::slice("aé😀", 1, 3) == "é😀";
     println(show([1.5, 1e-4, 1e-5, 1.0/0.0, x]))
 }
 "#,
@@ -496,9 +498,9 @@ fn no_stats(action: () -> a ! {RuntimeStats | e}) -> a ! e {
 }
 fn sandbox(action: () -> a ! {FS | e}) -> a ! e {
     handle handle action() {
-        read_file(path) => resume("sandbox data"),
+        read_file(path) => resume(Ok("sandbox data")),
     } {
-        write_file(path, contents) => resume(()),
+        write_file(path, contents) => resume(Ok(())),
     }
 }
 fn main() -> Unit ! {Console, Clock, Rand} {
@@ -509,8 +511,11 @@ fn main() -> Unit ! {Console, Clock, Rand} {
         read_line()
     });
     let b = sandbox(fn() {
-        write_file("/not-a-real-test-path", "ignored");
-        read_file("/not-a-real-test-path")
+        let _ = write_file("/not-a-real-test-path", "ignored");
+        match read_file("/not-a-real-test-path") {
+            Ok(s) => s,
+            Err(e) => e.message(),
+        }
     });
     let c = seeded(17, fn() { (uniform(), rand_int(1, 5)) });
     let d = seeded(17, fn() { (uniform(), rand_int(1, 5)) });
@@ -894,7 +899,7 @@ fn large_frame_source(calls: usize) -> String {
     let call = format!("    let _ = f({});\n", vec!["n"; 16].join(", "));
     s += &call.repeat(calls);
     s += "    len(u)\n  } else {\n    let r = wide(n - 1, f);\n";
-    s += "    match keep { Cons(h, _) => r + h + str_len(label), Nil => r }\n  }\n}\n";
+    s += "    match keep { Cons(h, _) => r + h + str::char_len(label), Nil => r }\n  }\n}\n";
     s += "fn main() -> Unit ! {Console} { println(show(wide(100000000, g))) }\n";
     s
 }
@@ -1008,7 +1013,7 @@ fn frame_stress_source() -> String {
     let mut s = String::from(
         r#"effect Tick { tick(a: Int, b: Int, c: Int) -> Int, note(s: String) -> Unit, }
 type T = A(Int) | B(Int, String) | C(T, T, Int) | D
-fn sz(t: T) -> Int { match t { A(x) => x, B(x, s) => x + str_len(s), C(l, r, n) => sz(l) + sz(r) + n, D => 0 } }
+fn sz(t: T) -> Int { match t { A(x) => x, B(x, s) => x + str::char_len(s), C(l, r, n) => sz(l) + sz(r) + n, D => 0 } }
 fn ticks(n: Int) -> Int ! {Tick} {
   let x0 = n;
 "#,
@@ -1019,7 +1024,7 @@ fn ticks(n: Int) -> Int ! {Tick} {
             s += &format!("  note(show(x{i}));\n");
         }
     }
-    s += "  x40\n}\nfn performs() -> Int {\n  handle ticks(3) state s = 0 { return(x) => x + s, tick(a, b, c) => { s = s + c\n resume(wrapping_add(a, b)) } note(m) => { s = s + str_len(m)\n resume() } }\n}\n";
+    s += "  x40\n}\nfn performs() -> Int {\n  handle ticks(3) state s = 0 { return(x) => x + s, tick(a, b, c) => { s = s + c\n resume(wrapping_add(a, b)) } note(m) => { s = s + str::char_len(m)\n resume() } }\n}\n";
     s += "fn cells() -> Int {\n  let a = show(1);\n  let b = [1, 2];\n";
     for i in 0..8 {
         let k = (i * 7) % 40 + 1;
@@ -1031,7 +1036,7 @@ fn ticks(n: Int) -> Int ! {Tick} {
         s += &format!("  let u{i} = {{..r{i}, f00: a ++ \"!\"}};\n");
         s += &format!("  let v{i} = [{}];\n", vec![format!("a, u{i}.f00"); k].join(", "));
     }
-    let sum: Vec<String> = (0..8).map(|i| format!("len(v{i}) + str_len(u{i}.f00)")).collect();
+    let sum: Vec<String> = (0..8).map(|i| format!("len(v{i}) + str::char_len(u{i}.f00)")).collect();
     s += &format!("  {}\n}}\n", sum.join(" + "));
     s += "fn constructs() -> Int {\n  let t0 = D;\n";
     for i in 1..=40 {
@@ -1050,22 +1055,22 @@ fn ticks(n: Int) -> Int ! {Tick} {
         let k = i % 12;
         let params: Vec<String> = (0..k).map(|j| format!("p{j}: Int")).collect();
         let mut terms: Vec<String> = (0..k).map(|j| format!("p{j}")).collect();
-        terms.extend(["a".to_string(), "str_len(s)".to_string()]);
+        terms.extend(["a".to_string(), "str::char_len(s)".to_string()]);
         let args: Vec<String> = (0..k).map(|j| j.to_string()).collect();
         s += &format!("  let f{i} = fn({}) {{ {} }};\n", params.join(", "), terms.join(" + "));
         s += &format!("  let r{i} = f{i}({});\n", args.join(", "));
     }
     let sum: Vec<String> = (0..24).map(|i| format!("r{i}")).collect();
     s += &format!("  {}\n}}\n", sum.join(" + "));
-    s += "fn builtins() -> Int {\n  let s0 = \"a\";\n  let xs0 = [1, 2, 3];\n  let m0 = map::from_array([(1, \"a\")]);\n";
+    s += "fn builtins() -> Int {\n  let s0 = \"a\";\n  let xs0 = [1, 2, 3];\n  let m0 = [1: \"a\"];\n";
     for i in 1..=12 {
         let h = i - 1;
         s += &format!("  let s{i} = s{h} ++ show({i}) ++ show(xs{h} == xs{h}) ++ show(s{h} < \"b\");\n");
-        s += &format!("  let xs{i} = push(set(xs{h}, 0, len(xs{h})), str_len(s{i}));\n");
-        s += &format!("  let m{i} = map::insert(m{h}, {i} + len(xs{i}), str_slice(s{i}, 0, 1));\n");
-        s += &format!("  let q{i} = map::find_or(m{i}, {i}, \"z\") ++ show(map::get(m{i}, 1)) ++ show((1.5 * to_float({i}), {i}, s{h}));\n");
+        s += &format!("  let xs{i} = push(tabulate(len(xs{h}), fn(j) {{ if j == 0 {{ len(xs{h}) }} else {{ xs{h}[j] }} }}), str::char_len(s{i}));\n");
+        s += &format!("  let m{i} = dict::insert(m{h}, {i} + len(xs{i}), str::slice(s{i}, 0, 1));\n");
+        s += &format!("  let q{i} = m{i}.get_or({i}, \"z\") ++ show(m{i}.get(1)) ++ show((1.5 * to_float({i}), {i}, s{h}));\n");
     }
-    s += "  str_len(s12) + len(xs12) + map::len(m12) + str_len(q12)\n}\n";
+    s += "  str::char_len(s12) + len(xs12) + dict::len(m12) + str::char_len(q12)\n}\n";
     s += "fn main() -> Unit ! {Console} {\n  println(show(performs()) ++ \" \" ++ show(cells()) ++ \" \" ++ show(constructs()) ++ \" \" ++ show(indirect()) ++ \" \" ++ show(builtins()))\n}\n";
     s
 }
@@ -1198,7 +1203,7 @@ fn large_cells_and_wide_closure_calls() {
         r#"
 fn apply(f: (Int, Int) -> Int, x: Int) -> Int {{ f(x, x + 1) }}
 fn total(xs: Array[String], i: Int, acc: Int) -> Int decreases len(xs) - i {{
-  if i >= len(xs) {{ acc }} else {{ total(xs, i + 1, acc + str_len(xs[i])) }}
+  if i >= len(xs) {{ acc }} else {{ total(xs, i + 1, acc + str::char_len(xs[i])) }}
 }}
 fn main() -> Unit ! {{Console}} {{
   let a = show(1) ++ "a";
@@ -1208,8 +1213,8 @@ fn main() -> Unit ! {{Console}} {{
   let r = {{{}}};
   let xs = [{}, "lit", a];
   let q0 = len(b);
-{}  let f = fn(x: Int, y: Int) {{ x + y + str_len(a) + len(b) + str_len(c) + {} + len(xs) + str_len(r.f03) }};
-  let g = fn(x: Int, y: Int) {{ x * y + str_len(a) + q0 + q1 + q2 + q3 + q4 + q5 + q6 }};
+{}  let f = fn(x: Int, y: Int) {{ x + y + str::char_len(a) + len(b) + str::char_len(c) + {} + len(xs) + str::char_len(r.f03) }};
+  let g = fn(x: Int, y: Int) {{ x * y + str::char_len(a) + q0 + q1 + q2 + q3 + q4 + q5 + q6 }};
   println(show(apply(f, 10)) ++ " " ++ show(apply(g, 3)) ++ " " ++ show(total(xs, 0, 0)) ++ " " ++ r.f00 ++ r.f19 ++ " " ++ show(r.f18));
   println(show(t))
 }}
@@ -1251,7 +1256,7 @@ fn read_line_strips_one_carriage_return() {
 fn echo(n: Int) -> Unit ! {Console} decreases n {
   if n > 0 {
     let line = read_line();
-    println(show(str_len(line)) ++ ":" ++ line);
+    println(show(str::char_len(line)) ++ ":" ++ line);
     echo(n - 1)
   } else { () }
 }

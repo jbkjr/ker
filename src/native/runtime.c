@@ -21,7 +21,7 @@ typedef struct KtLit { size_t n; const char *s; } KtLit;
 typedef V (*Fn)(Ev *, V *);
 typedef V (*ClauseFn)(Ev *, V *, V *);
 enum { K_UNIT, K_INT, K_FLOAT, K_BOOL, K_LITERAL, K_NULLARY, K_HEAP, K_TRAP, K_ABORT };
-enum { H_ADT, H_TUPLE, H_RECORD, H_ARRAY, H_MAP, H_STRING, H_CLOSURE };
+enum { H_ADT, H_TUPLE, H_RECORD, H_ARRAY, H_STRING, H_CLOSURE };
 struct V {
     uint64_t kind;
     union {
@@ -195,7 +195,11 @@ static int kt_cmp(V a, V b, int total) {
     for (;;) {
         if (a.kind == K_INT || a.kind == K_BOOL) result = (a.u.i > b.u.i) - (a.u.i < b.u.i);
         else if (a.kind == K_FLOAT) {
-            if (total) {
+            if (total == 2) {
+                /* NumPy total order (`cmp`): -0.0 == 0.0, NaN == NaN, NaN last. */
+                int na = isnan(a.u.f), nb = isnan(b.u.f);
+                result = na || nb ? na - nb : (a.u.f > b.u.f) - (a.u.f < b.u.f);
+            } else if (total) {
                 uint64_t x = kt_bits(a.u.f), y = kt_bits(b.u.f), mask = UINT64_C(1) << 63;
                 x = (x & mask) ? ~x : x ^ mask; y = (y & mask) ? ~y : y ^ mask;
                 result = (x > y) - (x < y);
@@ -250,6 +254,11 @@ compare_next: ;
 done:
     if (stack != small) free(stack);
     return result;
+}
+/* `cmp(a, b)` as a std `Ordering` (type `ty`: Less, Equal, Greater). */
+static V kt_total_cmp(V a, V b, uint32_t ty) {
+    int c = kt_cmp(a, b, 2);
+    return kt_nullary(ty, (uint32_t)(c < 0 ? 0 : c == 0 ? 1 : 2));
 }
 static V kt_compare(V a, V b, int op) {
     int c = kt_cmp(a, b, 0);
@@ -407,7 +416,6 @@ static H *kt_show_open(Buf *b, V v, const char **end, int *bad) {
     case H_TUPLE: kt_put(b, "("); break;
     case H_ARRAY: kt_put(b, "["); *end = "]"; break;
     case H_RECORD: kt_put(b, "{"); *end = "}"; break;
-    case H_MAP: kt_put(b, "map{"); *end = "}"; break;
     default: *bad = 1; return NULL;
     }
     return h;
@@ -434,7 +442,7 @@ static int kt_show(Buf *b, V v) {
             size_t i = f->next;
             if (i == f->h->n) { kt_put(b, f->end); depth--; continue; }
             f->next++;
-            if (i) kt_put(b, f->h->kind == H_MAP && i % 2 ? " => " : ", ");
+            if (i) kt_put(b, ", ");
             if (f->h->kind == H_RECORD) { kt_put(b, f->h->x.labels[i]); kt_put(b, ": "); }
             v = f->h->data[i];
             goto show_next;
@@ -558,56 +566,21 @@ static V kt_range(int64_t start, int64_t end) {
     for (size_t i = 0; i < h->n; i++) h->data[i] = kt_int(kt_signed((uint64_t)start + i));
     return kt_heap(h);
 }
-static V kt_map_empty(void) { return kt_heap(kt_alloc(H_MAP, 0)); }
-static size_t kt_map_pos(H *h, V k, int *found) {
-    size_t lo = 0, hi = h->n / 2;
-    while (lo < hi) { size_t m = lo + (hi - lo) / 2; int c = kt_cmp(h->data[2 * m], k, 1); if (c < 0) lo = m + 1; else hi = m; }
-    *found = lo < h->n / 2 && kt_cmp(h->data[2 * lo], k, 1) == 0;
-    return 2 * lo;
+/* `str::starts_with` / `str::ends_with` / `str::contains` (bytewise). */
+static V kt_str_starts_with(V s, V p) {
+    size_t n = kt_len(s), m = kt_len(p);
+    return kt_bool(m <= n && (!m || memcmp(kt_chars(s), kt_chars(p), m) == 0));
 }
-/* Borrows all arguments. */
-static V kt_map_change(V map, V key, V val, int remove) {
-    H *src = map.u.h;
-    int found;
-    size_t p = kt_map_pos(src, key, &found), n = src->n;
-    if (remove && !found) return kt_dup(map);
-    if (remove) n -= 2; else if (!found) n = kt_plus(n, 2);
-    H *h = kt_alloc(H_MAP, n);
-    h->n = (uint32_t)n;
-    size_t dst = 0;
-    for (size_t i = 0; i < src->n;) {
-        if (i == p) {
-            if (!remove) { h->data[dst++] = kt_dup(key); h->data[dst++] = kt_dup(val); }
-            if (found) { i += 2; continue; }
-        }
-        h->data[dst++] = kt_dup(src->data[i++]);
-        h->data[dst++] = kt_dup(src->data[i++]);
-    }
-    if (p == src->n && !remove) { h->data[dst++] = kt_dup(key); h->data[dst++] = kt_dup(val); }
-    return kt_heap(h);
+static V kt_str_ends_with(V s, V p) {
+    size_t n = kt_len(s), m = kt_len(p);
+    return kt_bool(m <= n && (!m || memcmp(kt_chars(s) + (n - m), kt_chars(p), m) == 0));
 }
-static V kt_map_from_array(V a) {
-    V m = kt_map_empty();
-    H *h = a.u.h;
-    for (size_t i = 0; i < h->n; i++) {
-        H *p = h->data[i].u.h;
-        V next = kt_map_change(m, p->data[0], p->data[1], 0);
-        kt_drop(m);
-        m = next;
-    }
-    return m;
-}
-static V kt_map_get(V a, V key, uint32_t option_ty) {
-    int found;
-    size_t p = kt_map_pos(a.u.h, key, &found);
-    if (!found) return kt_nullary(option_ty, 0);
-    V v = kt_dup(a.u.h->data[p + 1]);
-    return kt_construct(H_ADT, option_ty, 1, 1, &v, NULL, NULL);
-}
-static V kt_map_find(V a, V key, V fallback) {
-    int found;
-    size_t p = kt_map_pos(a.u.h, key, &found);
-    return kt_dup(found ? a.u.h->data[p + 1] : fallback);
+static V kt_str_contains(V s, V p) {
+    size_t n = kt_len(s), m = kt_len(p);
+    if (!m) return kt_bool(1);
+    for (size_t i = 0; i + m <= n; i++)
+        if (memcmp(kt_chars(s) + i, kt_chars(p), m) == 0) return kt_bool(1);
+    return kt_bool(0);
 }
 static inline V kt_add(int64_t a, int64_t b) { int64_t c; if (__builtin_add_overflow(a, b, &c)) return kt_trap("arithmetic: integer overflow"); return kt_int(c); }
 static inline V kt_sub(int64_t a, int64_t b) { int64_t c; if (__builtin_sub_overflow(a, b, &c)) return kt_trap("arithmetic: integer overflow"); return kt_int(c); }

@@ -813,7 +813,7 @@ fn d2_cyclic_and_growing_impl_bounds_fail_fast_with_e_trait_too_complex() {
 
 #[test]
 fn d3_audit_reports_effects_of_returned_closures() {
-    let src = "fn make() -> () -> String ! {FS} = fn() { read_file(\"/etc/hosts\") }\nfn main() -> String ! {FS} = make()()\n";
+    let src = "fn make() -> () -> Result[String, IoError] ! {FS} = fn() { read_file(\"/etc/hosts\") }\nfn main() -> Result[String, IoError] ! {FS} = make()()\n";
     let a = tools::audit(&accepts(src));
     let make = a.entries.iter().find(|e| e.name == "make").unwrap();
     assert!(!make.pure_total, "make returns an FS closure");
@@ -843,7 +843,7 @@ fn d3_audit_reports_effects_of_returned_closures() {
     assert!(make_j.get("effects").is_some() && make_j.get("provenance").is_some() && make_j.get("digest").is_some());
     // Closures inside tuples and data types count; a callback parameter of
     // the returned closure does not.
-    let nested = "type Box = B(() -> String ! {ReadFS})\nfn make() -> () -> String ! {ReadFS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> total (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
+    let nested = "type Box = B(() -> Result[String, IoError] ! {ReadFS})\nfn make() -> () -> Result[String, IoError] ! {ReadFS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> total (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
     // (v0.2a: `total` — a row-less function type now carries the hidden
     // `Diverge`, which v0.1 treated as total.)
     let a = tools::audit(&accepts(nested));
@@ -876,7 +876,7 @@ fn d3_audit_reports_effects_of_returned_closures() {
     let ba = tools::audit(&accepts(bomb_src));
     assert!(t0.elapsed() < Duration::from_millis(250), "audit took {:?}", t0.elapsed());
     assert!(ba.entries.iter().find(|e| e.name == "keep").unwrap().pure_total);
-    let phantom_src = "type Phantom[a] = P\nfn phantom_fs() -> Phantom[() -> Unit ! {ReadFS}] = P\ntype Swap[a, b] = Sw(Swap[b, a]) | Hold(b)\nfn make_fs() -> () -> String ! {ReadFS} = fn() { read_file(\"x\") }\nfn swapped() -> Swap[() -> String ! {ReadFS}, Int] = Sw(Hold(make_fs()))\n";
+    let phantom_src = "type Phantom[a] = P\nfn phantom_fs() -> Phantom[() -> Unit ! {ReadFS}] = P\ntype Swap[a, b] = Sw(Swap[b, a]) | Hold(b)\nfn make_fs() -> () -> Result[String, IoError] ! {ReadFS} = fn() { read_file(\"x\") }\nfn swapped() -> Swap[() -> Result[String, IoError] ! {ReadFS}, Int] = Sw(Hold(make_fs()))\n";
     let pha = tools::audit(&accepts(phantom_src));
     let pe = |n: &str| pha.entries.iter().find(|e| e.name == n).unwrap().clone();
     assert!(pe("phantom_fs").pure_total, "{:?}", pe("phantom_fs").latent_effects);
@@ -884,7 +884,7 @@ fn d3_audit_reports_effects_of_returned_closures() {
     assert!(!pe("swapped").pure_total);
     assert_eq!(pe("swapped").latent_effects, vec!["ReadFS"]);
     // Top-level closure constants must participate in provenance chains.
-    let const_src = "let c = fn() { read_file(\"x\") }\nfn make() -> () -> String ! {ReadFS} = c\nfn main() -> String ! {ReadFS} = make()()\n";
+    let const_src = "let c = fn() { read_file(\"x\") }\nfn make() -> () -> Result[String, IoError] ! {ReadFS} = c\nfn main() -> Result[String, IoError] ! {ReadFS} = make()()\n";
     let ca = tools::audit(&accepts(const_src));
     let ce = |n: &str| ca.entries.iter().find(|e| e.name == n).unwrap().clone();
     assert_eq!(ce("make").latent_provenance, vec![("ReadFS".to_string(), vec!["make".to_string(), "c".to_string(), "ReadFS.read_file".to_string()])]);

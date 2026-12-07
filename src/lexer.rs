@@ -453,15 +453,20 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 i += 1;
             }
+            // Right after a `.` a number is a tuple index (`t.0.1` is `t`,
+            // `.0`, `.1`), never a float literal.
+            let tuple_index = matches!(out.tokens.last(), Some(Token { tok: Tok::Dot, span }) if span.end == start);
             let mut is_float = false;
-            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            if tuple_index {
+                // Keep `0` and `.1` apart; no fraction or exponent.
+            } else if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                 is_float = true;
                 i += 1;
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                 }
             }
-            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+            if !tuple_index && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
                 let mut j = i + 1;
                 if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
                     j += 1;

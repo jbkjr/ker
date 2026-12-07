@@ -121,7 +121,7 @@ pub struct UseDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Path {
-    /// Qualifier segments (`map` in `map::insert`); empty when unqualified.
+    /// Qualifier segments (`dict` in `dict::insert`); empty when unqualified.
     pub qual: Vec<String>,
     pub name: String,
     pub span: Span,
@@ -510,7 +510,7 @@ pub struct PropDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeExpr {
-    /// `Int`, `Tree[k]`, `map::Map[k, v]`.
+    /// `Int`, `Tree[k]`, `dict::Dict[k, v]`.
     Named { path: Path, args: Vec<TypeExpr>, span: Span },
     /// Type variable `a`.
     Var(String, Span),
@@ -635,7 +635,7 @@ pub enum ExprKind {
     Str(String),
     Bool(bool),
     Unit,
-    /// Lowercase name, possibly qualified (`map::insert`).
+    /// Lowercase name, possibly qualified (`dict::insert`).
     Var(Path),
     /// Constructor name (`Some`, `Leaf`), possibly qualified.
     Ctor(Path),

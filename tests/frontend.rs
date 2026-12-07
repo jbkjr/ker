@@ -319,7 +319,7 @@ fn pure_fn_cannot_print() {
 #[test]
 fn pure_fn_cannot_read_files() {
     // Reading needs only `ReadFS`, never `WriteFS`.
-    assert_pure_rejects("fn load(p: String) -> String {\n  read_file(p)\n}\n", "ReadFS");
+    assert_pure_rejects("fn load(p: String) -> Result[String, IoError] {\n  read_file(p)\n}\n", "ReadFS");
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn hash_handles_mutual_recursion() {
 // Audit, query, iface
 // ---------------------------------------------------------------------------
 
-const AUDIT_SRC: &str = "fn double(x: Int) -> Int { x * 2 }\nfn shout(s: String) -> Unit ! {Console} { println(s) }\nfn greet() -> Unit ! {Console} { shout(\"hi\") }\nfn load(p: String) -> String ! {FS} { read_file(p) }\nfn roll() -> Float ! {Rand} { uniform() }\nfn spin(n: Int) -> Int ! {Div} { spin(n + 1) }\nfn caller(n: Int) -> Int ! {Div} { spin(n) + double(n) }\n";
+const AUDIT_SRC: &str = "fn double(x: Int) -> Int { x * 2 }\nfn shout(s: String) -> Unit ! {Console} { println(s) }\nfn greet() -> Unit ! {Console} { shout(\"hi\") }\nfn load(p: String) -> Result[String, IoError] ! {FS} { read_file(p) }\nfn roll() -> Float ! {Rand} { uniform() }\nfn spin(n: Int) -> Int ! {Div} { spin(n + 1) }\nfn caller(n: Int) -> Int ! {Div} { spin(n) + double(n) }\n";
 
 #[test]
 fn audit_reports_capabilities_with_provenance() {
@@ -549,7 +549,8 @@ fn query_by_type_and_effect() {
     assert_eq!(query_names(&c, "(Int) -> Int ! {}"), ["double"]);
     assert_eq!(query_names(&c, "(Int) -> Int ! {Div}"), ["caller", "spin"]);
     assert_eq!(query_names(&c, "(String) -> Unit"), ["shout"]);
-    assert_eq!(query_names(&c, "(a) -> a"), ["caller", "double", "load", "spin"]);
+    // `load` returns `Result[String, IoError]`, so it no longer fits `(a) -> a`.
+    assert_eq!(query_names(&c, "(a) -> a"), ["caller", "double", "spin"]);
     assert_eq!(query_names(&c, "! {Console}"), ["greet", "shout"]);
     assert_eq!(query_names(&c, "! {FS}"), ["load"]);
     assert_eq!(query_names(&c, "exact ! {}"), ["double"]);
@@ -627,7 +628,6 @@ fn is_monomorphic(t: &core_ir::IrType) -> bool {
         Param(_) => false,
         Int | Float | Bool | String | Unit | Erased => true,
         Array(a) => is_monomorphic(a),
-        Map(k, v) => is_monomorphic(k) && is_monomorphic(v),
         Tuple(ts) | Adt(_, ts) => ts.iter().all(is_monomorphic),
         Record(fs) => fs.iter().all(|(_, t)| is_monomorphic(t)),
         Fn(ps, r) | Cont(ps, r) => ps.iter().all(is_monomorphic) && is_monomorphic(r),

@@ -1,4 +1,4 @@
-//! Ker v0.1 — a small, capability-secure, effect-typed functional language.
+//! Ker v0.2 — a small, capability-secure, effect-typed functional language.
 //!
 //! Pipeline: [`lexer`] → [`parser`] → [`resolve`] → [`infer`] (types,
 //! effects, totality, contracts, holes) → [`lower`] → frozen [`core_ir`],

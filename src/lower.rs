@@ -497,7 +497,6 @@ impl<'r> Lowerer<'r> {
                     TyCon::String => IrType::String,
                     TyCon::Unit => IrType::Unit,
                     TyCon::Array => IrType::Array(Box::new(a(0))),
-                    TyCon::Map => IrType::Map(Box::new(a(0)), Box::new(a(1))),
                     TyCon::Adt(tid) => match self.type_map.get(tid) {
                         Some(id) => IrType::Adt(*id, args.iter().map(|x| self.ir_with(x, leaf)).collect()),
                         None => IrType::Erased,
@@ -581,7 +580,6 @@ impl<'r> Lowerer<'r> {
                 }
             }
             IrType::Array(x) => format!("Array[{}]", self.type_name(x)),
-            IrType::Map(k, v) => format!("Map[{}, {}]", self.type_name(k), self.type_name(v)),
             IrType::Tuple(ts) => format!("({})", list(ts)),
             IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, x)| format!("{}: {}", n, self.type_name(x))).collect::<Vec<_>>().join(", ")),
             IrType::Fn(ps, r) => format!("({}) -> {}", list(ps), self.type_name(r)),
@@ -1528,9 +1526,32 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Perform { effect: eff, op: op.index as u32, args, effect_args, target: None }, ret, b)
             }
             ValueRef::Builtin(bi) if matches!(r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 2 => {
+                // `match open(path) { Ok(dir) => k(dir), Err(e) => throw(e) }`:
+                // a directory that cannot be opened throws its `IoError`.
                 let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
-                let d = self.bind_rhs(cx, IrRhs::Builtin { op, args: vec![args[0].clone()], arg_types: vec![IrType::String] }, IrType::Erased, b);
-                self.bind_rhs(cx, IrRhs::CallIndirect { callee: args[1].clone(), args: vec![d] }, ret, b)
+                let (Some(rtid), Some(etid)) = (self.std_tid("Result"), self.std_tid("IoError")) else { return Atom::Unit };
+                let ridx = self.type_map[&rtid];
+                let io_ty = IrType::Adt(self.type_map[&etid], vec![]);
+                let res_ty = IrType::Adt(ridx, vec![IrType::Erased, io_ty.clone()]);
+                let opened = self.bind_rhs(cx, IrRhs::Builtin { op, args: vec![args[0].clone()], arg_types: vec![IrType::String] }, res_ty.clone(), b);
+                let l = self.as_local(cx, opened, res_ty.clone(), b);
+                let throw_eff = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.id);
+                let Some(teff) = throw_eff.and_then(|t| self.effect_map.get(&t).copied()) else { return Atom::Unit };
+                let (dv, ev) = (cx.fresh(), cx.fresh());
+                let mut okb = Vec::new();
+                let called = self.bind_rhs(cx, IrRhs::CallIndirect { callee: args[1].clone(), args: vec![Atom::Local(dv)] }, ret.clone(), &mut okb);
+                let mut errb = Vec::new();
+                let thrown = self.bind_rhs(cx, IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(ev)], effect_args: vec![io_ty.clone()], target: None }, ret.clone(), &mut errb);
+                let sw = IrExpr::Switch {
+                    scrut: Atom::Local(l),
+                    ty: res_ty,
+                    arms: vec![
+                        SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 0 }, bindings: vec![(dv, IrType::Erased)], body: wrap(okb, IrExpr::Atom(called)) },
+                        SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 1 }, bindings: vec![(ev, io_ty)], body: wrap(errb, IrExpr::Atom(thrown)) },
+                    ],
+                    default: None,
+                };
+                self.bind_expr(cx, sw, ret, b)
             }
             ValueRef::Builtin(bi) => {
                 if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
@@ -1667,23 +1688,22 @@ impl<'r> Lowerer<'r> {
             return None;
         }
         let cinst = self.conc(cx, inst);
-        if bf.name == "show" && bf.module.is_none() {
-            if let (Some(tr), Ty::Fn(ps, ..)) = (r.trait_named("Show"), &cinst) {
-                if let Some(Instance::Impl(imp, iargs)) = ps.first().and_then(|p| self.t.instance_for(r, tr, p)) {
-                    if let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == "show") {
-                        return Some(self.instance(*md, iargs));
-                    }
+        // `show(x)` / `cmp(x, y)` where `x`'s type has a hand-written `Show`
+        // / `Ord` impl: call it. With such impls only nested inside `x`, the
+        // builtin runs and calls them through the registered core impls.
+        for (bname, trn, ct) in [("show", "Show", CoreTrait::Show), ("cmp", "Ord", CoreTrait::Ord)] {
+            if bf.name != bname || bf.module.is_some() {
+                continue;
+            }
+            let (Some(tr), Ty::Fn(ps, ..)) = (r.trait_named(trn), &cinst) else { continue };
+            let Some(p) = ps.first() else { continue };
+            if let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, p) {
+                if let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == bname) {
+                    return Some(self.instance(*md, iargs));
                 }
             }
-        }
-        // `show` of a value with hand-written `Show` impls nested inside.
-        if bf.name == "show" && bf.module.is_none() {
-            if let (Some(tr), Ty::Fn(ps, ..)) = (r.trait_named("Show"), &cinst) {
-                if let Some(p) = ps.first() {
-                    if !self.t.mentions_core_override(r, tr, p, false) || self.register_core_impls(tr, CoreTrait::Show, p) {
-                        return None;
-                    }
-                }
+            if !self.t.mentions_core_override(r, tr, p, false) || self.register_core_impls(tr, ct, p) {
+                return None;
             }
         }
         for (trn, _) in bf.bounds {
@@ -2311,23 +2331,23 @@ fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (Some("str"), "len") => StrByteLen,
         (Some("str"), "char_len") => StrCharLen,
         (Some("str"), "chars") => StrChars,
-        (Some(_), "empty") => MapEmpty,
-        (Some(_), "from_array") => MapFromArray,
-        (Some(_), "insert") => MapInsert,
-        (Some(_), "get") => MapGet,
-        (Some(_), "find_or") => MapFindOr,
-        (Some(_), "remove") => MapRemove,
-        (Some(_), "len") => MapLen,
+        (Some("str"), "slice") => StrSlice,
+        (Some("str"), "starts_with") => StrStartsWith,
+        (Some("str"), "ends_with") => StrEndsWith,
+        (Some("str"), "contains") => StrContains,
+        (Some("str"), "trim") => StrTrim,
+        (Some("str"), "split") => StrSplit,
+        (Some("str"), "join") => StrJoin,
+        (Some("prim"), "parse_int") => ParseInt,
+        (Some("prim"), "parse_float") => ParseFloat,
+        (Some("prim"), "set") => ArraySet,
         (_, "show") => Show,
+        (None, "cmp") => TotalCmp,
         (_, "approx") => Approx,
         (_, "to_float") => ToFloat,
         (_, "to_int") => ToInt,
         (_, "quot") => IntQuot,
         (_, "rem") => IntRem,
-        (_, "abs_int") => IntAbs,
-        (_, "abs_float") => FloatAbs,
-        (_, "min_int") => IntMin,
-        (_, "max_int") => IntMax,
         (_, "sqrt") => Sqrt,
         (_, "exp") => Exp,
         (_, "log") => Log,
@@ -2338,17 +2358,14 @@ fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (_, "bit_and") => BitAnd,
         (_, "bit_shr") => BitShr,
         (_, "bit_shl") => BitShl,
-        (_, "str_len") => StrLen,
         (_, "debug_trace") => DebugTrace,
         (Some("fs"), "open_read_dir") => OpenReadDir,
         (Some("fs"), "open_write_dir") => OpenWriteDir,
-        (_, "str_slice") => StrSlice,
         (_, "len") => ArrayLen,
         (_, "range") => Range,
         (_, "sum") => Sum,
         (_, "dot") => Dot,
         (_, "scale") => Scale,
-        (_, "set") => ArraySet,
         (_, "push") => ArrayPush,
         _ => Show,
     }
@@ -2630,8 +2647,6 @@ fn has_control_or_assign(e: &Expr) -> bool {
 enum PlaceStep {
     /// `xs[i]` on an `Array`.
     ArrayIndex(Atom),
-    /// `m[k]` on a `Map`.
-    MapIndex(Atom),
     /// `d[k]` on a `Dict` / `SortedDict` (std function names).
     DictIndex { key: Atom, get: &'static str, insert: &'static str },
     /// `.f` on a record.
@@ -2778,7 +2793,6 @@ impl<'r> Lowerer<'r> {
                     let k = self.atom(cx, ix, b);
                     match &cur_ty {
                         Ty::Con(TyCon::Array, a) => (PlaceStep::ArrayIndex(k), a.first().cloned().unwrap_or(Ty::Error)),
-                        Ty::Con(TyCon::Map, a) => (PlaceStep::MapIndex(k), a.get(1).cloned().unwrap_or(Ty::Error)),
                         t => {
                             let sorted = self.std_head(t) == Some("SortedDict");
                             let v = match t {
@@ -2857,14 +2871,6 @@ impl<'r> Lowerer<'r> {
         let (fty, tty) = (self.ir(from), self.ir(to));
         match step {
             PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![base, i.clone()], arg_types: vec![fty, IrType::Int] }, tty, b),
-            PlaceStep::MapIndex(k) => {
-                let kty = match from {
-                    Ty::Con(_, a) => self.ir(&a[0]),
-                    _ => IrType::Erased,
-                };
-                let o = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapGet, args: vec![base, k.clone()], arg_types: vec![fty, kty] }, IrType::Erased, b);
-                self.unwrap_or_trap(cx, o, tty, "KeyError: the key is not in the map".into(), span, b)
-            }
             PlaceStep::DictIndex { key, get, .. } => {
                 let kt = match from {
                     Ty::Con(_, a) => a[0].clone(),
@@ -2885,7 +2891,6 @@ impl<'r> Lowerer<'r> {
         let fty = self.ir(from);
         match step {
             PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArraySet, args: vec![base, i.clone(), v], arg_types: vec![fty.clone(), IrType::Int, self.ir(to)] }, fty, b),
-            PlaceStep::MapIndex(k) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapInsert, args: vec![base, k.clone(), v], arg_types: vec![fty.clone(), IrType::Erased, self.ir(to)] }, fty, b),
             PlaceStep::DictIndex { key, insert, .. } => {
                 let kt = match from {
                     Ty::Con(_, a) => a[0].clone(),
@@ -3053,7 +3058,6 @@ impl<'r> Lowerer<'r> {
         };
         let arr = match (&it_ty, head.as_deref()) {
             (Ty::Con(TyCon::Array, _), _) => Some(coll.clone()),
-            (Ty::Con(TyCon::Map, _), _) => Some(self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapEntries, args: vec![coll.clone()], arg_types: vec![self.ir(&it_ty)] }, IrType::Array(Box::new(item_ir.clone())), b)),
             (_, Some("Dict")) => Some(to_array(self, cx, b, "dict__entries")),
             (_, Some("SortedDict")) => Some(to_array(self, cx, b, "sorted_dict__entries")),
             (_, Some("Set")) => Some(to_array(self, cx, b, "set__to_array")),
@@ -3143,7 +3147,6 @@ impl<'r> Lowerer<'r> {
 
     fn dict_lit(&mut self, cx: &mut FnCx, e: &'r Expr, entries: &'r [(Expr, Expr)], b: &mut Binds) -> Atom {
         let ty = self.ety_surface(cx, e);
-        let ir_ty = self.ir(&ty);
         let (kt, vt) = match &ty {
             Ty::Con(_, a) if a.len() == 2 => (a[0].clone(), a[1].clone()),
             _ => (Ty::Error, Ty::Error),
@@ -3156,15 +3159,12 @@ impl<'r> Lowerer<'r> {
             pairs.push(self.bind_rhs(cx, IrRhs::Tuple(vec![ka, va]), self.ir(&pair_ty), b));
         }
         let arr = self.bind_rhs(cx, IrRhs::ArrayLit(pairs), IrType::Array(Box::new(self.ir(&pair_ty))), b);
-        if let Ty::Con(TyCon::Map, _) = ty {
-            return self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapFromArray, args: vec![arr], arg_types: vec![IrType::Erased] }, ir_ty, b);
-        }
         let name = if self.std_head(&ty) == Some("SortedDict") { "sorted_dict__from_array" } else { "dict__from_array" };
         let f = Ty::Fn(vec![Ty::array(pair_ty)], Box::new(ty.clone()), Box::new(Ty::RowEmpty));
         self.std_call(cx, name, f, vec![arr], b)
     }
 
-    /// `c[k]` on a map or dict (an array index is a plain `ArrayGet`).
+    /// `c[k]` on a dict (an array index is a plain `ArrayGet`).
     fn index_read(&mut self, cx: &mut FnCx, e: &'r Expr, base: &'r Expr, idx: &'r Expr, b: &mut Binds) -> Atom {
         let bt = self.ety_surface(cx, base);
         let x = self.atom(cx, base, b);
@@ -3172,7 +3172,6 @@ impl<'r> Lowerer<'r> {
         let vt = self.ety_surface(cx, e);
         let step = match &bt {
             Ty::Con(TyCon::Array, _) | Ty::Error => PlaceStep::ArrayIndex(i),
-            Ty::Con(TyCon::Map, _) => PlaceStep::MapIndex(i),
             t => {
                 let sorted = self.std_head(t) == Some("SortedDict");
                 PlaceStep::DictIndex { key: i, get: if sorted { "sorted_dict__get" } else { "dict__get" }, insert: "" }

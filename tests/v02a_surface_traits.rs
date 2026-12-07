@@ -370,7 +370,7 @@ fn twist_c_converts_to_the_declared_throw_error_through_to_error() {
     // No `ToError[Bad]`.
     rejects(&format!("{}fn load(s: String) -> Int ! {{Throw[Error]}} {{ parse_bad(s)? }}\n", PARSE), "E_NO_IMPL");
     // A user `ToError` impl makes it convertible.
-    ok(&format!("{}impl ToError[Bad] {{ fn to_error(b) {{ Error(\"bad\") }} }}\nfn load(s: String) -> Int ! {{Throw[Error]}} {{ parse_bad(s)? }}\n", PARSE));
+    ok(&format!("{}impl ToError[Bad] {{ fn to_error(b) {{ error::new(\"bad\") }} }}\nfn load(s: String) -> Int ! {{Throw[Error]}} {{ parse_bad(s)? }}\n", PARSE));
     // `fs::read_text` throws `IoError`; a `Throw[Error]` row accepts it.
     let c = ok("fn rd(p: String) -> String ! {FS, Throw[Error]} { fs::read_text(p) }\n");
     assert_eq!(c.typed.throw_conversions.len(), 1);
@@ -382,17 +382,21 @@ fn twist_c_converts_to_the_declared_throw_error_through_to_error() {
 
 #[test]
 fn read_dir_and_write_dir_are_scoped_capabilities() {
-    ok("fn f() -> String ! {FS} { fs::open_read_dir(\"data\", fn(dir) { dir.read_at(\"a.txt\") }) }\n");
-    ok("fn f() -> Array[String] ! {FS} { fs::open_read_dir(\"data\", fn(dir) { dir.list_at(\".\") }) }\n");
-    ok("fn f() -> Unit ! {FS} { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) }\n");
+    // Opening can fail (`Throw[IoError]`); each operation returns a `Result`.
+    ok("fn f() -> Result[String, IoError] ! {FS, Throw[IoError]} { fs::open_read_dir(\"data\", fn(dir) { dir.read_at(\"a.txt\") }) }\n");
+    ok("fn f() -> Result[Array[String], IoError] ! {FS, Throw[IoError]} { fs::open_read_dir(\"data\", fn(dir) { dir.list_at(\".\") }) }\n");
+    ok("fn f() -> Result[Unit, IoError] ! {FS, Throw[IoError]} { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) }\n");
+    // The `with` form binds the capability, not `Unit`.
+    ok("fn f() -> Result[String, IoError] ! {FS, Throw[IoError]} {\n  with dir <- fs::open_read_dir(\"data\")\n  dir.read_at(\"a.txt\")\n}\n");
+    rejects("fn f() -> Result[String, IoError] ! {FS} { fs::open_read_dir(\"data\", fn(dir) { dir.read_at(\"a.txt\") }) }\n", "E_UNHANDLED_EFFECT");
     // Opening a directory needs `FS`.
-    rejects("fn f() -> String { fs::open_read_dir(\"data\", fn(dir) { dir.read_at(\"a.txt\") }) }\n", "E_UNHANDLED_EFFECT");
+    rejects("fn f() -> Result[String, IoError] ! {Throw[IoError]} { fs::open_read_dir(\"data\", fn(dir) { dir.read_at(\"a.txt\") }) }\n", "E_UNHANDLED_EFFECT");
     // The capability can't escape the call that opened it.
-    rejects("fn f() -> Unit ! {FS} { let d = fs::open_read_dir(\"data\", fn(dir) { dir }); () }\n", "E_SKOLEM_ESCAPE");
-    rejects("fn f() -> String ! {FS} { fs::open_read_dir(\"data\", fn(dir) { dir.write_at(\"a\") }) }\n", "E_RECORD_FIELD");
+    rejects("fn f() -> Unit ! {FS, Throw[IoError]} { let d = fs::open_read_dir(\"data\", fn(dir) { dir }); () }\n", "E_SKOLEM_ESCAPE");
+    rejects("fn f() -> String ! {FS, Throw[IoError]} { fs::open_read_dir(\"data\", fn(dir) { dir.write_at(\"a\") }) }\n", "E_RECORD_FIELD");
     // It runs (the evaluator confines it to the opened directory; see
     // tests/v02a_eval_oracle.rs).
-    let c = ok("fn main() -> Unit ! {FS} { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) }\n");
+    let c = ok("fn main() -> Unit ! {FS} {\n  let _ = attempt(fn() { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) })\n}\n");
     lower::lower_program(&c).expect("lowers");
 }
 
@@ -466,8 +470,10 @@ fn orphan_rule_and_overlap() {
 fn num_array_is_deleted_and_array_math_moved_to_array_module() {
     rejects("fn f() -> Array[Float] { [1.0] + [2.0] }\n", "E_NO_IMPL");
     ok("fn f() -> Float { array::sum([1.0, 2.0]) + array::dot([1.0], [2.0]) }\nfn g() -> Array[Float] { array::scale(2.0, [1.0]) }\n");
-    let c = rejects("fn f() -> Float { sum([1.0, 2.0]) }\n", "E_UNBOUND");
-    assert!(diag(&c, "E_UNBOUND").hint.as_deref().is_some_and(|h| h.contains("array::sum")));
+    // `sum` is the generic prelude fold again (Add + FromInt); `dot`/`scale` stay moved.
+    ok("fn f() -> Float { sum([1.0, 2.0]) }\nfn g() -> Int { sum([1, 2]) }\n");
+    let c = rejects("fn f() -> Float { dot([1.0], [2.0]) }\n", "E_UNBOUND");
+    assert!(diag(&c, "E_UNBOUND").hint.as_deref().is_some_and(|h| h.contains("array::dot")));
     let src = "fn main() -> Unit ! {Console} {\n  println(show(array::sum([1.0, 2.5])));\n  println(show(array::dot([1.0, 2.0], [3.0, 4.0])))\n}\n";
     assert_eq!(output(src), "3.5\n11.0\n");
 }
@@ -738,12 +744,12 @@ fn console_and_fs_are_row_aliases_of_split_effects() {
     ok("fn f() -> Unit ! {Stdout} { println(\"o\") }\n");
     rejects("fn f() -> Unit ! {Stdout} { eprintln(\"e\") }\n", "E_UNHANDLED_EFFECT");
     rejects("fn f() -> String ! {Stdout} { read_line() }\n", "E_UNHANDLED_EFFECT");
-    ok("fn f(p: String) -> Unit ! {FS} { write_file(p, read_file(p)) }\n");
-    rejects("fn f(p: String) -> Unit ! {ReadFS} { write_file(p, \"x\") }\n", "E_UNHANDLED_EFFECT");
+    ok("fn f(p: String) -> Result[Unit, IoError] ! {FS} {\n  match read_file(p) {\n    Ok(s) => write_file(p, s),\n    Err(e) => Err(e),\n  }\n}\n");
+    rejects("fn f(p: String) -> Result[Unit, IoError] ! {ReadFS} { write_file(p, \"x\") }\n", "E_UNHANDLED_EFFECT");
     // A row alias is not one effect: it can't be handled as one.
-    rejects("fn f(body: () -> String ! {FS}) -> String {\n  handle body() {\n    FS::read_file(p) => resume(\"\"),\n  }\n}\n", "E_HANDLE_ROW_ALIAS");
+    rejects("fn f(body: () -> String ! {FS}) -> String {\n  handle body() {\n    FS::read_file(p) => resume(Ok(\"\")),\n  }\n}\n", "E_HANDLE_ROW_ALIAS");
     // Handling each member separately works.
-    ok("fn f(body: () -> String ! {FS | e}) -> String ! e {\n  handle handle body() {\n    read_file(p) => resume(\"\"),\n  } {\n    write_file(p, c) => resume(()),\n  }\n}\n");
+    ok("fn f(body: () -> String ! {FS | e}) -> String ! e {\n  handle handle body() {\n    read_file(p) => resume(Ok(\"\")),\n  } {\n    write_file(p, c) => resume(Ok(())),\n  }\n}\n");
     // Rows print with the alias folded back.
     let c = ok("fn f() -> Unit ! {Stdout, Stderr, Stdin} { println(\"o\") }\n");
     assert_eq!(sig(&c, "f"), "fn f() -> Unit ! {Console}");
@@ -793,14 +799,14 @@ fn range_is_lazy_and_iterable() {
 #[test]
 fn attempt_and_the_policy_combinators() {
     let out = output(
-        "fn main() -> Unit ! {Stdout, Clock} {\n  println(show(attempt(fn() { 1 })));\n  println(show(attempt(fn() { if true { throw(\"no\") } else { 2 } })));\n  println(show(transactional(fn(body) { body() + 1 }, fn() { 41 })));\n  println(show(with_timeout(60000, fn() { checkpoint(); 7 })));\n  println(show(attempt(fn() { with_temp_dir(fn() { write_file(\"a\", \"hi\"); read_file(\"a\") }) })));\n  println(show(attempt(fn() { with_temp_dir(fn() { read_file(\"missing\") }) })))\n}\n",
+        "fn main() -> Unit ! {Stdout, Clock} {\n  println(show(attempt(fn() { 1 })));\n  println(show(attempt(fn() { if true { throw(\"no\") } else { 2 } })));\n  println(show(transactional(fn(body) { body() + 1 }, fn() { 41 })));\n  println(show(with_timeout(60000, fn() { checkpoint(); 7 })));\n  println(show(attempt(fn() { with_temp_dir(fn() { fs::write_text(\"a\", \"hi\"); fs::read_text(\"a\") }) })));\n  println(show(attempt(fn() { with_temp_dir(fn() { fs::read_text(\"missing\") }) })))\n}\n",
     );
     assert_eq!(
         out,
-        "Ok(1)\nErr(\"no\")\nOk(42)\nOk(7)\nOk(\"hi\")\nErr(IoError(\"no such file in the temporary directory: missing\"))\n"
+        "Ok(1)\nErr(\"no\")\nOk(42)\nOk(7)\nOk(\"hi\")\nErr(IoError(NotFound, \"missing\", \"no such file in the temporary directory\"))\n"
     );
     // `with_temp_dir` discharges both file effects: no FS is left over.
-    ok("fn f() -> Result[String, IoError] { attempt(fn() { with_temp_dir(fn() { write_file(\"a\", \"x\"); read_file(\"a\") }) }) }\n");
+    ok("fn f() -> Result[String, IoError] { attempt(fn() { with_temp_dir(fn() { fs::write_text(\"a\", \"x\"); fs::read_text(\"a\") }) }) }\n");
     // `with_timeout` needs the clock.
     rejects("fn f() -> Result[Int, Timeout] { with_timeout(10, fn() { 1 }) }\n", "E_UNHANDLED_EFFECT");
 }

@@ -113,8 +113,6 @@ pub enum IrType {
     Cap(EffectIdx),
     /// Persistent array (copy-on-write; updated in place when unique).
     Array(Box<IrType>),
-    /// Persistent ordered map, keys compared structurally.
-    Map(Box<IrType>, Box<IrType>),
     Tuple(Vec<IrType>),
     /// Fields sorted by label.
     Record(Vec<(String, IrType)>),
@@ -159,7 +157,6 @@ impl IrType {
         match self {
             IrType::Param(i) => args.get(*i as usize).cloned().unwrap_or(IrType::Erased),
             IrType::Array(t) => IrType::Array(Box::new(t.subst(args))),
-            IrType::Map(k, v) => IrType::Map(Box::new(k.subst(args)), Box::new(v.subst(args))),
             IrType::Tuple(ts) => IrType::Tuple(ts.iter().map(|t| t.subst(args)).collect()),
             IrType::Record(fs) => IrType::Record(fs.iter().map(|(n, t)| (n.clone(), t.subst(args))).collect()),
             IrType::Adt(id, ts) => IrType::Adt(*id, ts.iter().map(|t| t.subst(args)).collect()),
@@ -283,7 +280,6 @@ fn types_match(a: &IrType, b: &IrType) -> bool {
     match (a, b) {
         (IrType::Erased, _) | (_, IrType::Erased) => true,
         (IrType::Array(x), IrType::Array(y)) => types_match(x, y),
-        (IrType::Map(k1, v1), IrType::Map(k2, v2)) => types_match(k1, k2) && types_match(v1, v2),
         (IrType::Tuple(x), IrType::Tuple(y)) | (IrType::Adt(_, x), IrType::Adt(_, y)) if x.len() == y.len() => {
             (!matches!((a, b), (IrType::Adt(i, _), IrType::Adt(j, _)) if i != j)) && x.iter().zip(y).all(|(p, q)| types_match(p, q))
         }
@@ -711,9 +707,6 @@ pub enum BuiltinOp {
     IntQuot,
     /// `rem`: remainder with the dividend's sign; traps on zero.
     IntRem,
-    IntAbs,
-    IntMin,
-    IntMax,
     WrappingAdd,
     WrappingSub,
     WrappingMul,
@@ -729,7 +722,6 @@ pub enum BuiltinOp {
     FloatMul,
     FloatDiv,
     FloatNeg,
-    FloatAbs,
     Sqrt,
     Exp,
     Log,
@@ -742,12 +734,18 @@ pub enum BuiltinOp {
     /// Structural comparison of two values of `arg_types[0]` (no functions).
     /// Ordering: numbers numerically, `false < true`, strings by Unicode
     /// scalar values, arrays/tuples/lists lexicographically, constructors by
-    /// tag then fields, records by sorted fields, maps by sorted entries.
+    /// tag then fields, records by sorted fields.
     Compare(CmpOp),
+    /// `cmp(x, y)`: the total order of two values of `arg_types[0]`, as a
+    /// std `Ordering` (tag 0 = Less, 1 = Equal, 2 = Greater). Structural like
+    /// `Compare`, but every Float leaf uses the NumPy total order (`-0.0`
+    /// equals `0.0`; `NaN` equals `NaN` and sorts last), at any depth.
+    TotalCmp,
     /// Structural rendering of `arg_types[0]` (see DESIGN.md §Show).
     Show,
     StrConcat,
-    StrLen,
+    /// `str::slice(s, start, end)`: by Unicode scalar values; traps when out
+    /// of range.
     StrSlice,
     ArrayConcat,
     ArrayLen,
@@ -760,14 +758,6 @@ pub enum BuiltinOp {
     Sum,
     Dot,
     Scale,
-    MapEmpty,
-    MapFromArray,
-    MapInsert,
-    /// Returns `Option[v]` (std `Option`: tag 0 = None, 1 = Some).
-    MapGet,
-    MapFindOr,
-    MapRemove,
-    MapLen,
     // ---- v0.2a (IR v2) ------------------------------------------------
     /// Fixed-width scalar arithmetic (checked, wrapping, saturating).
     Num(NumOp, ScalarKind),
@@ -783,14 +773,28 @@ pub enum BuiltinOp {
     /// `debug_trace(label, value)`: print `label: show(value)` to stderr and
     /// return `value`.
     DebugTrace,
-    /// The entries of a `Map` as an array of pairs, in key order.
-    MapEntries,
     /// `fs::open_read_dir(path)`: a confined read-only directory handle.
     OpenReadDir,
     /// `fs::open_write_dir(path)`: a confined writable directory handle.
     OpenWriteDir,
     /// `Int` floored modulo (`%`, `floor_mod`); traps on zero.
     FloorMod,
+    /// `str::starts_with(s, prefix)`.
+    StrStartsWith,
+    /// `str::ends_with(s, suffix)`.
+    StrEndsWith,
+    /// `str::contains(s, sub)`.
+    StrContains,
+    /// `str::trim(s)`: without leading/trailing Unicode whitespace.
+    StrTrim,
+    /// `str::split(s, sep)`: Python `s.split(sep)`; traps on an empty `sep`.
+    StrSplit,
+    /// `str::join(xs, sep)`.
+    StrJoin,
+    /// `prim::parse_int(s)`: `Option[Int]` of the trimmed decimal text.
+    ParseInt,
+    /// `prim::parse_float(s)`: `Option[Float]` of the trimmed text.
+    ParseFloat,
 }
 
 impl BuiltinOp {
@@ -816,11 +820,10 @@ impl BuiltinOp {
     pub fn arity(self) -> usize {
         use BuiltinOp::*;
         match self {
-            MapEmpty => 0,
             Num(op, _) => op.arity(),
-            IntNeg | IntAbs | FloatNeg | FloatAbs | Sqrt | Exp | Log | ToFloat | ToInt | Show | StrLen | ArrayLen | Sum | MapFromArray | MapLen => 1,
-            StrByteLen | StrCharLen | StrChars | MapEntries | OpenReadDir | OpenWriteDir => 1,
-            Approx | StrSlice | ArraySet | MapInsert | MapFindOr => 3,
+            IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
+            StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | ParseInt | ParseFloat => 1,
+            Approx | StrSlice | ArraySet => 3,
             _ => 2,
         }
     }
@@ -1268,7 +1271,6 @@ impl fmt::Display for IrType {
             IrType::Bytes => write!(f, "Bytes"),
             IrType::Cap(e) => write!(f, "Cap[E{}]", e.0),
             IrType::Array(t) => write!(f, "Array[{}]", t),
-            IrType::Map(k, v) => write!(f, "Map[{}, {}]", k, v),
             IrType::Tuple(ts) => {
                 write!(f, "(")?;
                 list(f, ts)?;

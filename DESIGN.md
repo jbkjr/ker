@@ -140,7 +140,7 @@ test "dividing by zero fails" {
 }
 
 prop "max is an upper bound" (a: Int, b: Int) {
-  max_int(a, b) >= a and max_int(a, b) >= b
+  max(a, b) >= a and max(a, b) >= b
 }
 
 fn main() ! Console {
@@ -197,7 +197,7 @@ read or write code at an earlier one.
 ### 4.1 Types
 
 Base types `Int`, `Float`, `Bool`, `String`, `Unit` (`()`); `Array[a]`,
-`Map[k, v]` (persistent, ordered); tuples; records `{x: Int, y: Float}`
+`Dict[k, v]` (insertion-ordered) and `SortedDict[k, v]` (key-ordered); tuples; records `{x: Int, y: Float}`
 (open records `{x: Int | r}` in signatures); user ADTs; functions
 `(a, b) -> c ! row`. There are no implicit numeric conversions; `to_float`
 and `to_int` convert explicitly.

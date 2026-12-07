@@ -1,6 +1,6 @@
 // Ker standard prelude (module `std`), available in every file with no
-// imports. First-order primitives (`len`, `push`, `quot`, `show`, `map::*`,
-// ...) are compiler builtins; everything higher-order is ordinary Ker code
+// imports. First-order primitives (`len`, `push`, `quot`, `show`, `cmp`,
+// `str::*`, ...) are compiler builtins; everything higher-order is ordinary Ker code
 // below, so effects and handlers never cross a native boundary.
 
 pub type Option[a] = None | Some(a)
@@ -28,11 +28,13 @@ pub effect Stdin { read_line() -> String }
 /// grants all three streams and a handler handles each one separately.
 pub row Console = {Stdout, Stderr, Stdin}
 
-/// Reading files.
-pub effect ReadFS { read_file(path: String) -> String }
+/// Reading files. A failure is a value (`Err(IoError)`), never a trap.
+pub effect ReadFS { read_file(path: String) -> Result[String, IoError] }
 
-/// Creating and replacing files.
-pub effect WriteFS { write_file(path: String, content: String) -> Unit }
+/// Creating and replacing files. A failure is a value (`Err(IoError)`).
+pub effect WriteFS {
+  write_file(path: String, content: String) -> Result[Unit, IoError]
+}
 
 /// File system access: a row alias, so reading never requires `WriteFS`.
 pub row FS = {ReadFS, WriteFS}
@@ -316,9 +318,9 @@ fn zip_from(
   i: Int,
   acc: Array[c],
 ) -> Array[c] ! e
-  decreases min_int(len(xs), len(ys)) - i
+  decreases min(len(xs), len(ys)) - i
 {
-  if i >= min_int(len(xs), len(ys)) {
+  if i >= min(len(xs), len(ys)) {
     acc
   } else {
     zip_from(xs, ys, f, i + 1, push(acc, f(xs[i], ys[i])))
@@ -372,20 +374,9 @@ pub total fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
 /// The result of `cmp`.
 pub type Ordering = Less | Equal | Greater
 
-/// Total order (NumPy order on floats: `NaN` sorts last).
-pub total fn cmp(x: a, y: a) -> Ordering where Ord[a] {
-  if x < y {
-    Less
-  } else if y < x {
-    Greater
-  } else if x <= x {
-    if y <= y { Equal } else { Less }
-  } else if y <= y {
-    Greater
-  } else {
-    Equal
-  }
-}
+// `cmp(x, y)` is a compiler builtin: the total order, structural with the
+// NumPy order at every Float leaf (so `(nan, 1)` sorts before `(nan, 2)`),
+// calling hand-written `Ord` impls where a type has one.
 
 /// IEEE-754 `<` (false whenever either side is `NaN`).
 pub total fn lt(x: a, y: a) -> Bool where Ord[a] {
@@ -412,6 +403,78 @@ pub total fn eq(x: a, y: a) -> Bool where Eq[a] {
   x == y
 }
 
+/// The smaller of two values by `cmp` (the first when they are equal).
+pub total fn min(x: a, y: a) -> a where Ord[a] {
+  match cmp(x, y) {
+    Greater => y,
+    _ => x,
+  }
+}
+
+/// The larger of two values by `cmp` (the first when they are equal).
+pub total fn max(x: a, y: a) -> a where Ord[a] {
+  match cmp(x, y) {
+    Less => y,
+    _ => x,
+  }
+}
+
+/// Absolute value (`Int` traps on the minimum Int; `abs(-0.0)` is `0.0`).
+pub total fn abs(x: a) -> a where Sub[a], Ord[a], FromInt[a] {
+  if x <= 0 { 0 - x } else { x }
+}
+
+/// The sum of the elements (`0` for an empty array).
+pub total fn sum(xs: Array[a]) -> a where Add[a], FromInt[a] {
+  fold(xs, from_int(0), fn(acc, x) { acc + x })
+}
+
+/// The elements in ascending `cmp` order (a stable merge sort; `NaN` sorts
+/// last). On a `List`, `sort` is `list::sort`.
+pub total fn sort(xs: Array[a]) -> Array[a] where Ord[a] {
+  sort_range(xs, 0, len(xs))
+}
+
+total fn array__sort(xs: Array[a]) -> Array[a] where Ord[a] {
+  sort_range(xs, 0, len(xs))
+}
+
+fn sort_range(xs: Array[a], lo: Int, hi: Int) -> Array[a] where Ord[a]
+  decreases hi - lo
+{
+  if hi - lo <= 1 {
+    if hi > lo { [xs[lo]] } else { [] }
+  } else {
+    let mid = lo + quot(hi - lo, 2)
+    merge_sorted(sort_range(xs, lo, mid), sort_range(xs, mid, hi), 0, 0, [])
+  }
+}
+
+fn merge_sorted(
+  xs: Array[a],
+  ys: Array[a],
+  i: Int,
+  j: Int,
+  acc: Array[a],
+) -> Array[a] where Ord[a]
+  decreases len(xs) - i + len(ys) - j
+{
+  if i >= len(xs) {
+    if j >= len(ys) {
+      acc
+    } else {
+      merge_sorted(xs, ys, i, j + 1, push(acc, ys[j]))
+    }
+  } else if j >= len(ys) {
+    merge_sorted(xs, ys, i + 1, j, push(acc, xs[i]))
+  } else {
+    match cmp(ys[j], xs[i]) {
+      Less => merge_sorted(xs, ys, i, j + 1, push(acc, ys[j])),
+      _ => merge_sorted(xs, ys, i + 1, j, push(acc, xs[i])),
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Integer division (v0.2a). `/` is real division only; `quot`/`rem`
 // truncate toward zero; `floor_div`/`floor_mod` (and infix `%`) floor like
@@ -436,11 +499,58 @@ pub total fn floor_mod(a: Int, b: Int) -> Int {
 /// Raise a typed error. `expr?` on a `Result[a, e]` performs `throw`.
 pub effect Throw[e] { abort throw(err: e) }
 
-/// The standard error type.
-pub type Error = Error(String)
+/// The standard error type: a message (`error::new("...")`,
+/// `e.message()`). Opaque, so it can grow fields without breaking callers.
+pub opaque type Error = Error(String) derive(Eq, Ord, Show, Display)
 
-/// An I/O failure.
-pub type IoError = IoError(String)
+/// An error carrying `msg`.
+total fn error__new(msg: String) -> Error {
+  Error(msg)
+}
+
+/// The message of an error.
+total fn error__message(e: Error) -> String {
+  let Error(m) = e
+  m
+}
+
+/// What kind of I/O failure an `IoError` is.
+pub type IoErrorKind =
+  | NotFound
+  | PermissionDenied
+  | PathEscape
+  | AlreadyExists
+  | InvalidInput
+  | Other
+
+/// An I/O failure: its kind, the path involved and a message
+/// (`e.kind()`, `e.path()`, `e.message()`). Opaque.
+pub opaque type IoError =
+  | IoError(IoErrorKind, String, String)
+  derive(Eq, Ord, Show, Display)
+
+/// An I/O error of `kind` on `path`.
+total fn io_error__new(kind: IoErrorKind, path: String, msg: String) -> IoError {
+  IoError(kind, path, msg)
+}
+
+/// The kind of an I/O error.
+total fn io_error__kind(e: IoError) -> IoErrorKind {
+  let IoError(k, _, _) = e
+  k
+}
+
+/// The path an I/O error is about.
+total fn io_error__path(e: IoError) -> String {
+  let IoError(_, p, _) = e
+  p
+}
+
+/// The message of an I/O error.
+total fn io_error__message(e: IoError) -> String {
+  let IoError(_, _, m) = e
+  m
+}
 
 /// Conversion into `Error`: a function declaring `Throw[Error]` accepts
 /// `Throw[t]` in its body whenever `ToError[t]` holds.
@@ -456,9 +566,8 @@ impl ToError[Error] {
 
 impl ToError[IoError] {
   fn to_error(x) {
-    match x {
-      IoError(m) => Error("I/O error: " ++ m),
-    }
+    let IoError(_, p, m) = x
+    if p == "" { Error("I/O error: {m}") } else { Error("I/O error: {p}: {m}") }
   }
 }
 
@@ -522,6 +631,27 @@ total fn list__len(xs: List[a]) -> Int {
 
 total fn list__to_array(xs: List[a]) -> Array[a] {
   list__fold(xs, [], fn(acc, x) { push(acc, x) })
+}
+
+/// The elements in ascending `cmp` order (stable).
+total fn list__sort(xs: List[a]) -> List[a] where Ord[a] {
+  to_list(sort_range(list__to_array(xs), 0, list__len(xs)))
+}
+
+/// The decimal `Int` in `s` (surrounding whitespace allowed), or an error.
+total fn str__parse_int(s: String) -> Result[Int, Error] {
+  match prim::parse_int(s) {
+    Some(n) => Ok(n),
+    None => Err(Error("invalid integer: {show(s)}")),
+  }
+}
+
+/// The `Float` in `s` (surrounding whitespace allowed), or an error.
+total fn str__parse_float(s: String) -> Result[Float, Error] {
+  match prim::parse_float(s) {
+    Some(x) => Ok(x),
+    None => Err(Error("invalid float: {show(s)}")),
+  }
 }
 
 total fn option__map(o: Option[a], f: (a) -> b ! e) -> Option[b] ! e {
@@ -624,7 +754,7 @@ total fn dict__insert(d: Dict[k, v], key: k, val: v) -> Dict[k, v] where Ord[k] 
     DictRepr(push(es, (key, val)))
   } else {
     let (k0, _) = es[i]
-    DictRepr(set(es, i, (k0, val)))
+    DictRepr(prim::set(es, i, (k0, val)))
   }
 }
 
@@ -639,7 +769,8 @@ total fn dict__get(d: Dict[k, v], key: k) -> Option[v] where Ord[k] {
   }
 }
 
-total fn dict__find_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
+/// The value at `key`, or `default` when it is absent.
+total fn dict__get_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
   match dict__get(d, key) {
     Some(val) => val,
     None => default,
@@ -773,7 +904,7 @@ total fn sorted_dict__insert(
   let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es))
   if found {
     let (k0, _) = es[i]
-    SortedDictRepr(set(es, i, (k0, val)))
+    SortedDictRepr(prim::set(es, i, (k0, val)))
   } else {
     SortedDictRepr(insert_at(es, i, (key, val)))
   }
@@ -798,6 +929,35 @@ total fn sorted_dict__len(d: SortedDict[k, v]) -> Int {
 total fn sorted_dict__entries(d: SortedDict[k, v]) -> Array[(k, v)] {
   let SortedDictRepr(es) = d
   es
+}
+
+/// The keys, in ascending order.
+total fn sorted_dict__keys(d: SortedDict[k, v]) -> Array[k] {
+  let SortedDictRepr(es) = d
+  sdict_keys(es)
+}
+
+/// The values, in key order.
+total fn sorted_dict__values(d: SortedDict[k, v]) -> Array[v] {
+  let SortedDictRepr(es) = d
+  map(es, fn(e) {
+    let (_, val) = e
+    val
+  })
+}
+
+/// The value at `key`, or `default` when it is absent.
+total fn sorted_dict__get_or(d: SortedDict[k, v], key: k, default: v) -> v where Ord[k] {
+  match sorted_dict__get(d, key) {
+    Some(val) => val,
+    None => default,
+  }
+}
+
+total fn sorted_dict__contains(d: SortedDict[k, v], key: k) -> Bool where Ord[k] {
+  let SortedDictRepr(es) = d
+  let (found, _) = sorted_search(sdict_keys(es), key, 0, len(es))
+  found
 }
 
 total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
@@ -869,21 +1029,34 @@ total fn sorted_set__from_array(xs: Array[k]) -> SortedSet[k] where Ord[k] {
 
 /// A read-only directory handle.
 pub cap effect ReadDir {
-  read_at(path: String) -> String
-  list_at(path: String) -> Array[String]
+  read_at(path: String) -> Result[String, IoError]
+  list_at(path: String) -> Result[Array[String], IoError]
 }
 
 /// A writable directory handle (create/replace files beneath it).
-pub cap effect WriteDir { write_at(path: String, content: String) -> Unit }
+pub cap effect WriteDir {
+  write_at(path: String, content: String) -> Result[Unit, IoError]
+}
 
-/// Read a whole file as text (reading never requires `WriteFS`).
-fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
+/// Read a whole file as text, returning a failure as `Err(IoError)`.
+fn fs__try_read_text(path: String) -> Result[String, IoError] ! ReadFS {
   read_file(path)
 }
 
-/// Read a whole file as text, returning I/O failures as values.
-fn fs__try_read_text(path: String) -> Result[String, IoError] ! ReadFS {
-  attempt(fn() { fs__read_text(path) })
+/// Read a whole file as text, throwing a failure (reading never requires
+/// `WriteFS`).
+fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
+  read_file(path)?
+}
+
+/// Create or replace a file, returning a failure as `Err(IoError)`.
+fn fs__try_write_text(path: String, content: String) -> Result[Unit, IoError] ! WriteFS {
+  write_file(path, content)
+}
+
+/// Create or replace a file, throwing a failure.
+fn fs__write_text(path: String, content: String) ! {WriteFS, Throw[IoError]} {
+  write_file(path, content)?
 }
 
 // ---------------------------------------------------------------------------
@@ -948,27 +1121,27 @@ pub total fn with_timeout(
 
 /// The private store behind `with_temp_dir`.
 effect TempFiles {
-  temp_read(path: String) -> String
-  temp_write(path: String, content: String) -> Unit
+  temp_read(path: String) -> Result[String, IoError]
+  temp_write(path: String, content: String) -> Result[Unit, IoError]
 }
 
 /// Run `body` in a fresh, empty, in-memory directory: its `ReadFS` and
 /// `WriteFS` operations see only the files it wrote itself, nothing touches
 /// the real file system, and every file is discarded when it returns.
-/// Reading a file it never wrote throws an `IoError`.
-pub total fn with_temp_dir(body: () -> a ! {ReadFS, WriteFS | r}) -> a ! {Throw[IoError] | r} {
+/// Reading a file it never wrote is `Err` with kind `NotFound`.
+pub total fn with_temp_dir(body: () -> a ! {ReadFS, WriteFS | r}) -> a ! r {
   handle handle handle body() {
     read_file(p) => resume(temp_read(p)),
   } {
     write_file(p, c) => resume(temp_write(p, c)),
   } state files = dict__empty() {
     temp_read(p) => match dict__get(files, p) {
-      Some(c) => resume(c),
-      None => throw(IoError("no such file in the temporary directory: " ++ p)),
+      Some(c) => resume(Ok(c)),
+      None => resume(Err(IoError(NotFound, p, "no such file in the temporary directory"))),
     },
     temp_write(p, c) => {
       files = dict__insert(files, p, c)
-      resume()
+      resume(Ok(()))
     }
   }
 }

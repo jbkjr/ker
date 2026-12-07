@@ -89,9 +89,16 @@ fn aliased_double_resume_traps() {
     assert_eq!(out(multi), "[1, 2]\n");
 }
 
-const SANDBOX: &str = r#"fn fake_reads(body: () -> a ! {ReadFS | e}) -> a ! e {
+const SANDBOX: &str = r#"fn text(r: Result[String, IoError]) -> String {
+  match r {
+    Ok(s) => s,
+    Err(e) => e.message(),
+  }
+}
+
+fn fake_reads(body: () -> a ! {ReadFS | e}) -> a ! e {
   handle body() {
-    read_file(p) => resume("<" ++ p ++ ">"),
+    read_file(p) => resume(Ok("<" ++ p ++ ">")),
   }
 }
 
@@ -100,7 +107,7 @@ fn logged_writes(body: () -> a ! {WriteFS | e}) -> (a, Array[String]) ! e {
     return(x) => (x, log),
     write_file(p, c) => {
       log = log ++ [p ++ "=" ++ c]
-      resume()
+      resume(Ok(()))
     }
   }
 }
@@ -108,14 +115,14 @@ fn logged_writes(body: () -> a ! {WriteFS | e}) -> (a, Array[String]) ! e {
 
 #[test]
 fn sandboxed_fs_with_one_handler() {
-    let src = format!("{}fn main() -> Unit ! Console {{\n  println(fake_reads(fn() {{ read_file(\"a\") ++ read_file(\"b\") }}))\n}}\n", SANDBOX);
+    let src = format!("{}fn main() -> Unit ! Console {{\n  println(fake_reads(fn() {{ text(read_file(\"a\")) ++ text(read_file(\"b\")) }}))\n}}\n", SANDBOX);
     assert_eq!(out(&src), "<a><b>\n");
 }
 
 #[test]
 fn sandboxed_fs_with_two_handlers() {
     let src = format!(
-        "{}fn main() -> Unit ! Console {{\n  let r = logged_writes(fn() {{\n    fake_reads(fn() {{\n      write_file(\"out\", read_file(\"in\"))\n      write_file(\"n\", \"2\")\n      7\n    }})\n  }})\n  println(show(r))\n}}\n",
+        "{}fn main() -> Unit ! Console {{\n  let r = logged_writes(fn() {{\n    fake_reads(fn() {{\n      let _ = write_file(\"out\", text(read_file(\"in\")))\n      let _ = write_file(\"n\", \"2\")\n      7\n    }})\n  }})\n  println(show(r))\n}}\n",
         SANDBOX
     );
     assert_eq!(out(&src), "(7, [\"out=<in>\", \"n=2\"])\n");
@@ -308,7 +315,7 @@ fn main() -> Unit ! Console {
 #[test]
 fn twist_c_converts_at_the_declared_boundary() {
     let src = r#"fn parse(s: String) -> Result[Int, IoError] {
-  if s == "bad" { Err(IoError("cannot parse")) } else { Ok(1) }
+  if s == "bad" { Err(io_error::new(InvalidInput, "", "cannot parse")) } else { Ok(1) }
 }
 
 fn load(s: String) -> Int ! {Throw[Error]} {
@@ -320,7 +327,7 @@ fn load(s: String) -> Int ! {Throw[Error]} {
 fn safe(s: String) -> String {
   handle load(s) {
     return(x) => "ok {x}",
-    throw(e) => match e { Error(m) => "err {m}" },
+    throw(e) => "err {e.message()}",
   }
 }
 
@@ -337,7 +344,7 @@ fn main() -> Unit ! Console {
 fn unhandled_throw_exits_1_and_a_trap_exits_3() {
     // The checker refuses an unhandled `Throw` in `main`, so run a function
     // that throws as the entry directly.
-    let mut p = program("fn boom() -> Int ! {Throw[Error]} { throw(Error(\"boom\")) }\nfn main() -> Int { handle boom() { throw(e) => 0 } }\n");
+    let mut p = program("fn boom() -> Int ! {Throw[Error]} { throw(error::new(\"boom\")) }\nfn main() -> Int { handle boom() { throw(e) => 0 } }\n");
     let boom = p.functions.iter().find(|f| f.name == "boom").map(|f| f.id).expect("boom");
     p.entry = Some(boom);
     let mut host = CaptureHost::default();
@@ -422,11 +429,10 @@ fn directory_capabilities_are_confined() {
     std::fs::create_dir_all(&dir).unwrap();
     let d = dir.to_string_lossy().replace('\\', "/");
     let src = format!(
-        "fn main() -> Unit ! {{Console, FS}} {{\n  fs::open_write_dir(\"{d}\", fn(dir) {{ dir.write_at(\"a.txt\", \"hi\") }})\n  println(show(fs::open_read_dir(\"{d}\", fn(dir) {{ (dir.read_at(\"a.txt\"), dir.list_at(\".\")) }})))\n  println(fs::open_read_dir(\"{d}\", fn(dir) {{ dir.read_at(\"../escape.txt\") }}))\n}}\n"
+        "fn main() -> Unit ! {{Console, FS}} {{\n  let r = attempt(fn() {{\n    let _ = fs::open_write_dir(\"{d}\", fn(dir) {{ dir.write_at(\"a.txt\", \"hi\") }})\n    println(show(fs::open_read_dir(\"{d}\", fn(dir) {{ (dir.read_at(\"a.txt\"), dir.list_at(\".\")) }})))\n    match fs::open_read_dir(\"{d}\", fn(dir) {{ dir.read_at(\"../escape.txt\") }}) {{\n      Ok(_) => \"escaped\",\n      Err(e) => show(e.kind()),\n    }}\n  }})\n  println(show(r))\n}}\n"
     );
-    let (e, so) = trap(&src);
-    assert_eq!(so, "(\"hi\", [\"a.txt\"])\n");
-    assert_eq!(e.code, "E_IO", "{}", e);
+    // Host I/O failures are values: an escape is `Err(PathEscape)`, not a trap.
+    assert_eq!(out(&src), "(Ok(\"hi\"), Ok([\"a.txt\"]))\nOk(\"PathEscape\")\n");
     let _ = std::fs::remove_file(dir.join("a.txt"));
     let _ = std::fs::remove_dir(&dir);
 }
@@ -645,4 +651,300 @@ fn main() -> Unit ! Console {
 }
 "#;
     assert_eq!(out(src), "[\"start\", \"hi\"]\n");
+}
+
+// ---------------------------------------------------------------------------
+// v0.2a freeze closure, Track 1B
+
+fn codes(src: &str) -> Vec<String> {
+    driver::check_str("oracle.ker", src).diagnostics.iter().map(|d| d.code.clone()).collect()
+}
+
+/// `src` fails to check with `code`; the diagnostic's hint.
+fn rejected_hint(src: &str, code: &str) -> String {
+    let c = driver::check_str("oracle.ker", src);
+    let d = c.diagnostics.iter().find(|d| d.code == code).unwrap_or_else(|| panic!("expected {} for:\n{}\n{}", code, src, c.render()));
+    d.hint.clone().unwrap_or_default()
+}
+
+#[test]
+fn with_dir_binds_the_capability_and_io_failures_are_values() {
+    let dir = std::env::temp_dir().join(format!("ker-oracle-with-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"fn read_two(d: String) -> (Result[String, IoError], String) ! {{ReadFS, Throw[IoError]}} {{
+  with dir <- fs::open_read_dir(d)
+  let escaped = match dir.read_at("../escape.txt") {{
+    Ok(_) => "escaped",
+    Err(e) => show(e.kind()),
+  }}
+  (dir.read_at("a.txt"), escaped)
+}}
+
+fn main() -> Unit ! {{Console, FS}} {{
+  let _ = attempt(fn() {{ fs::open_write_dir("{d}", fn(w) {{ w.write_at("a.txt", "hi") }}) }})
+  println(show(attempt(fn() {{ read_two("{d}") }})))
+  match attempt(fn() {{ read_two("{d}/nope") }}) {{
+    Ok(_) => println("opened"),
+    Err(e) => println(show(e.kind())),
+  }}
+}}
+"#
+    );
+    assert_eq!(out(&src), "Ok((Ok(\"hi\"), \"PathEscape\"))\nNotFound\n");
+    let _ = std::fs::remove_file(dir.join("a.txt"));
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn fs_text_helpers_return_or_throw_io_errors() {
+    let src = r#"fn main() -> Unit ! {Console, FS} {
+  match fs::try_read_text("/nonexistent") {
+    Ok(_) => println("read"),
+    Err(e) => println(show(e.kind()) ++ " " ++ e.path()),
+  }
+  println(show(attempt(fn() { fs::write_text("/out.txt", "x"); fs::read_text("/out.txt") })))
+  match attempt(fn() { fs::read_text("/missing") }) {
+    Ok(_) => println("read"),
+    Err(e) => println(show(e.kind())),
+  }
+  println(show(fs::try_write_text("/y.txt", "y")))
+}
+"#;
+    assert_eq!(out(src), "NotFound /nonexistent\nOk(\"x\")\nNotFound\nOk(())\n");
+}
+
+#[test]
+fn error_and_io_error_are_opaque_with_accessors() {
+    let src = r#"fn conv() -> Int ! {Throw[Error]} {
+  let r: Result[Int, IoError] = Err(io_error::new(PermissionDenied, "/p", "no"))
+  r?
+}
+
+fn main() -> Unit ! Console {
+  let e = error::new("boom")
+  let io = io_error::new(PermissionDenied, "/p", "denied")
+  println(e.message())
+  println(show((io.kind() == PermissionDenied, io.path(), io.message(), io_error::kind(io) == NotFound)))
+  println(handle conv() {
+    return(x) => "ok",
+    throw(err) => err.message(),
+  })
+}
+"#;
+    assert_eq!(out(src), "boom\n(true, \"/p\", \"denied\", false)\nI/O error: /p: no\n");
+    // Outside `std` the representations are hidden.
+    assert!(codes("fn f(e: Error) -> String {\n  let Error(m) = e\n  m\n}\n").iter().any(|c| c == "E_UNBOUND"));
+    assert!(codes("fn f() -> IoError {\n  IoError(NotFound, \"\", \"\")\n}\n").iter().any(|c| c == "E_UNBOUND"));
+    assert!(codes("fn f() -> Error {\n  Error(\"x\")\n}\n").iter().any(|c| c == "E_UNBOUND"));
+}
+
+#[test]
+fn tuple_projection_reads_fields_and_works_in_ensures() {
+    let src = r#"fn split(x: Int) -> (Int, Int)
+  ensures result.1 >= 0
+{
+  (quot(x, 3), rem(abs(x), 3))
+}
+
+fn main() -> Unit ! Console {
+  let t = ((1, 2), 3)
+  let p = split(-10)
+  println(show((t.0.1, t.1, (t.0).0, p.0, p.1)))
+  println(show(map([(1, "a"), (2, "b")], fn(e) { e.1 })))
+}
+"#;
+    assert_eq!(out(src), "(2, 3, 1, -3, 1)\n[\"a\", \"b\"]\n");
+    assert!(codes("fn f(t: (Int, Int)) -> Int {\n  t.2\n}\n").iter().any(|c| c == "E_TUPLE_INDEX"));
+    assert!(codes("fn f(x: Int) -> Int {\n  x.0\n}\n").iter().any(|c| c == "E_TUPLE_INDEX"));
+}
+
+#[test]
+fn as_patterns_name_the_whole_match_and_at_patterns_migrate() {
+    let src = r#"fn tail_of(xs: List[Int]) -> (Int, List[Int]) {
+  match xs {
+    Cons(x, Cons(_, _) as rest) => (x, rest),
+    Cons(x, Nil) as all => (x, all),
+    Nil => (0, Nil),
+  }
+}
+
+fn main() -> Unit ! Console {
+  println(show(tail_of(Cons(1, Cons(2, Nil)))))
+  println(show(tail_of(Cons(7, Nil))))
+  println(match Some(3) {
+    Some(n) as whole => show((n, whole)),
+    None => "",
+  })
+}
+"#;
+    assert_eq!(out(src), "(1, Cons(2, Nil))\n(7, Cons(7, Nil))\n(3, Some(3))\n");
+    let c = driver::check_str("oracle.ker", "fn f(o: Option[Int]) -> Int {\n  match o {\n    whole @ Some(n) => n,\n    None => 0,\n  }\n}\n");
+    assert!(!c.ok());
+    assert!(c.render().contains("as whole"), "{}", c.render());
+}
+
+#[test]
+fn generic_numeric_prelude_and_sort() {
+    let src = r#"fn main() -> Unit ! Console {
+  let nan = 0.0 / 0.0
+  println(show(sort([3.2, 1.5, nan])))
+  println(show((sort([3, 1, 2]), array::sort([2, 1]), list::sort(Cons(2, Cons(1, Nil))))))
+  println(show((abs(-4), abs(-2.5), min(3, 1), max(1.5, 0.5), sum([1, 2, 3]), sum([0.5, 0.25]))))
+  println(show(sort([(2, "b"), (1, "z"), (1, "a")])))
+}
+"#;
+    assert_eq!(
+        out(src),
+        "[1.5, 3.2, NaN]\n([1, 2, 3], [1, 2], Cons(1, Cons(2, Nil)))\n(4, 2.5, 1, 1.5, 6, 0.75)\n[(1, \"a\"), (1, \"z\"), (2, \"b\")]\n"
+    );
+}
+
+#[test]
+fn string_parsing_and_text_helpers_work_as_calls_and_dot_calls() {
+    let src = r#"fn main() -> Unit ! Console {
+  println(show((str::parse_int("42"), str::parse_int("-7"), str::parse_float("2.5"))))
+  match str::parse_int("4x2") {
+    Ok(_) => println("parsed"),
+    Err(e) => println(e.message()),
+  }
+  println(show(("hello".starts_with("he"), "hello".ends_with("lo"), str::starts_with("hello", "lo"), "hello".contains("ell"))))
+  println(show(("  hi \n".trim(), "a,b,,c".split(","), str::join(["a", "b", "c"], "-"))))
+  println(show(("héllo".char_len(), len("héllo"), "héllo".slice(1, 3))))
+}
+"#;
+    assert_eq!(
+        out(src),
+        "(Ok(42), Ok(-7), Ok(2.5))\ninvalid integer: \"4x2\"\n(true, true, false, true)\n(\"hi\", [\"a\", \"b\", \"\", \"c\"], \"a-b-c\")\n(5, 6, \"él\")\n"
+    );
+}
+
+#[test]
+fn dict_get_or_and_sorted_dict_views() {
+    let src = r#"fn main() -> Unit ! Console {
+  let d = ["b": 2, "a": 1]
+  println(show((d.get_or("a", 0), d.get_or("z", 0), dict::get_or(d, "b", 0))))
+  let s = sorted_dict::from_array([(2, "b"), (1, "a"), (3, "c")])
+  println(show((sorted_dict::keys(s), sorted_dict::values(s), sorted_dict::entries(s))))
+  println(show((sorted_dict::get_or(s, 9, "none"), s.get_or(1, "none"))))
+}
+"#;
+    assert_eq!(
+        out(src),
+        "(1, 0, 2)\n([1, 2, 3], [\"a\", \"b\", \"c\"], [(1, \"a\"), (2, \"b\"), (3, \"c\")])\n(\"none\", \"a\")\n"
+    );
+}
+
+#[test]
+fn removed_names_are_gone_with_migration_hints() {
+    let cases = [
+        ("fn f() -> Int { abs_int(-1) }\n", "abs"),
+        ("fn f() -> Float { abs_float(-1.0) }\n", "abs"),
+        ("fn f() -> Int { min_int(1, 2) }\n", "min"),
+        ("fn f() -> Int { max_int(1, 2) }\n", "max"),
+        ("fn f() -> Int { str_len(\"x\") }\n", "str::char_len"),
+        ("fn f() -> String { str_slice(\"xy\", 0, 1) }\n", "str::slice"),
+        ("fn f() -> Array[Int] { set([1], 0, 2) }\n", "xs[i] = v"),
+        ("fn f() -> Array[Int] { sorted([2, 1]) }\n", "`sort`"),
+        ("fn f() -> Int { dict::find_or([1: 2], 1, 0) }\n", "dict::get_or"),
+        ("fn f() -> Int { map::len(map::empty()) }\n", "Dict"),
+        ("fn f() -> Bool { startswith(\"ab\", \"a\") }\n", "str::starts_with"),
+    ];
+    for (src, needle) in cases {
+        let hint = rejected_hint(src, "E_UNBOUND");
+        assert!(hint.contains(needle), "{} -> hint {:?}", src, hint);
+    }
+    assert!(rejected_hint("fn f(m: Map[Int, Int]) -> Int { 0 }\n", "E_UNKNOWN_TYPE").contains("Dict"));
+    // Edit distance never offers the entry point (`man` is one edit from `main`).
+    let hint = rejected_hint("fn main() -> Int { man(1, 2) }\n", "E_UNBOUND");
+    assert!(!hint.contains("`main`"), "{}", hint);
+}
+
+#[test]
+fn h4_an_escaped_one_shot_continuation_traps_without_finally() {
+    // The one-shot `grab` continuation escapes its handler (no `finally` is
+    // involved); resuming it after the handler returned is E_PROMPT_EXITED,
+    // not a silent re-entry.
+    let src = r#"effect Grab { grab() -> Int }
+
+effect Stash { stash(k: (Int) -> Unit ! {Console, Stash}) -> Unit }
+
+fn main() -> Unit ! Console {
+  handle {
+    handle println("got {grab()}") {
+      grab() => stash(fn(x) { resume(x) }),
+    }
+    println("inner handler returned")
+  } state saved = None {
+    return(u) => match saved {
+      Some(k) => handle k(5) {
+        stash(k2) => resume(()),
+      },
+      None => (),
+    },
+    stash(k) => {
+      saved = Some(k)
+      resume(())
+    }
+  }
+}
+"#;
+    let (e, so) = trap(src);
+    assert_eq!(so, "inner handler returned\n");
+    assert_eq!(e.code, "E_PROMPT_EXITED", "{}", e);
+}
+
+#[test]
+fn m1_nested_nan_keys_are_one_key_per_tuple() {
+    let src = r#"fn main() -> Unit ! Console {
+  let nan = 0.0 / 0.0
+  println(show((cmp((nan, 1), (nan, 2)), cmp((nan, 1), (nan, 1)))))
+  let d = dict::insert(dict::insert(dict::insert([:], (nan, 1), "a"), (nan, 2), "b"), (nan, 1), "c")
+  println(show((dict::len(d), d.get((nan, 1)), d.get((nan, 2)))))
+  let s = sorted_dict::insert(sorted_dict::insert(sorted_dict::empty(), (nan, 2), "b"), (nan, 1), "a")
+  println(show(sorted_dict::entries(s)))
+}
+"#;
+    assert_eq!(out(src), "(Less, Equal)\n(2, Some(\"c\"), Some(\"b\"))\n[((NaN, 1), \"a\"), ((NaN, 2), \"b\")]\n");
+}
+
+#[test]
+fn m3_u64_values_above_i64_max_format_correctly() {
+    let src = r#"fn main() -> Unit ! Console {
+  let big: U64 = 9223372036854775807
+  let x = big + 1
+  println("{x}|{x:,}|{x:>25}|{x:x}|{x:#b}")
+  println(show(x))
+}
+"#;
+    assert_eq!(
+        out(src),
+        "9223372036854775808|9,223,372,036,854,775,808|      9223372036854775808|8000000000000000|0b1000000000000000000000000000000000000000000000000000000000000000\n9223372036854775808\n"
+    );
+}
+
+#[test]
+fn missing_dict_keys_trap_in_the_key_category() {
+    let (e, so) = trap("fn main() -> Unit ! Console {\n  let d: Dict[String, Int] = [\"a\": 1]\n  println(\"before\")\n  println(show(d[\"zzz\"]))\n}\n");
+    assert_eq!(so, "before\n");
+    assert_eq!((e.category.as_str(), e.code.as_str()), ("key", "E_KEY_NOT_FOUND"), "{}", e);
+}
+
+#[test]
+fn prop_generated_dicts_respect_key_invariants() {
+    // Generated and shrunk `Dict`/`SortedDict` values keep distinct keys
+    // (and `SortedDict` keeps them sorted): a `prop` never sees a value no
+    // program could build.
+    let c = driver::check_str(
+        "oracle.ker",
+        "prop \"distinct\" (d: Dict[Int, Bool]) {\n  let ks = dict::keys(d)\n  len(sort(ks)) == dict::len(d) and all(ks, fn(k) { len(filter(ks, fn(j) { j == k })) == 1 })\n}\n\nprop \"sorted\" (s: SortedDict[Int, Int]) {\n  sorted_dict::keys(s) == sort(sorted_dict::keys(s))\n}\n\nprop \"small\" (d: Dict[Int, Bool]) {\n  dict::len(d) < 2\n}\n",
+    );
+    assert!(c.ok(), "{}", c.render());
+    let p = lower::lower_program(&c).unwrap();
+    let r = eval::run_tests(&p, &eval::TestOptions { seed: 42, ..Default::default() });
+    let outcome = |n: &str| r.outcomes.iter().find(|o| o.name == n).unwrap();
+    assert!(outcome("distinct").passed && outcome("sorted").passed, "{}", r.render(&[], None));
+    let cx = outcome("small").counterexample.as_ref().expect("two-entry dicts exist");
+    assert_eq!(cx.shrunk_counterexample, vec!["[0: false, 1: false]".to_string()]);
 }

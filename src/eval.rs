@@ -26,13 +26,13 @@
 //!   as tail recursion (and tail-resumptive handlers) run in constant stack.
 //!
 //! A liveness pre-pass marks the last use of each local; such values are
-//! moved out of the activation instead of copied, so `push`, `set` and
-//! `map::insert` on a uniquely referenced collection update it in place (the
+//! moved out of the activation instead of copied, so `push`, `xs[i] = v`
+//! and `dict::insert` on a uniquely referenced collection update it in place (the
 //! observable semantics stay purely functional).
 //!
 //! Builtins follow DESIGN.md §6.3 exactly (`Show` is Rust's `{:?}` for
-//! `Float`; `Compare` is structural with IEEE NaN at the leaves; map keys use
-//! IEEE totalOrder for Floats; checked `Int` arithmetic). Runtime errors carry
+//! `Float`; `Compare` is structural with IEEE NaN at the leaves; `Dict` and
+//! `SortedDict` keys use the NumPy total order (`key_cmp`); checked `Int` arithmetic). Runtime errors carry
 //! a [`TrapCategory`] (§6.4) shared with the native back end:
 //!
 //! | category | codes |
@@ -43,7 +43,9 @@
 //! | `contract:requires` … `contract:decreases` | `E_CONTRACT_REQUIRES`, `E_CONTRACT_ENSURES`, `E_CONTRACT_ASSERT`, `E_CONTRACT_DECREASES` |
 //! | `hole` | `E_HOLE` |
 //! | `unhandled-effect` | `E_UNHANDLED_EFFECT` |
-//! | `io` | `E_IO` (host file system) |
+//! | `io` | `E_IO` (a failed `Stdin` read; file-system failures are `Err(IoError)` values, never traps) |
+//! | `key` | `E_KEY_NOT_FOUND` (`d[k]` of a missing `Dict`/`SortedDict` key) |
+//! | `continuation` | `E_ONESHOT_VIOLATED`, `E_PROMPT_EXITED` |
 //! | `internal` | `E_TRAP` (IR `Trap`), `E_TRAP_INTERNAL`, `E_NO_MAIN`, `E_PROP_GEN` |
 //!
 //! Builtin traps carry the source and span of the enclosing IR function (the
@@ -109,7 +111,6 @@ pub enum Value<'p> {
     /// Type, constructor tag, fields.
     Ctor(TypeIdx, u32, Rc<[Value<'p>]>),
     Array(Rc<Vec<Value<'p>>>),
-    Map(Rc<BTreeMap<MapKey<'p>, Value<'p>>>),
     Closure(Rc<ClosureValue<'p>>),
     Cont(Rc<ContValue<'p>>),
     /// Text a hand-written `Show` impl produced for a value nested inside
@@ -166,30 +167,6 @@ pub struct ContValue<'p> {
 impl fmt::Debug for ContValue<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<continuation of {} frames, {:?}>", self.frames.borrow().len(), self.state.get())
-    }
-}
-
-/// A map key: ordered structurally, with IEEE totalOrder for Floats.
-#[derive(Clone, Debug)]
-pub struct MapKey<'p>(pub Value<'p>);
-
-impl PartialEq for MapKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for MapKey<'_> {}
-
-impl PartialOrd for MapKey<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MapKey<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare(&self.0, &other.0, true).unwrap_or(Ordering::Equal)
     }
 }
 
@@ -253,17 +230,6 @@ pub fn compare(a: &Value, b: &Value, total: bool) -> Option<Ordering> {
                 // Loop on the last field instead of recursing (long lists).
                 a = &f1[n - 1];
                 b = &f2[n - 1];
-            }
-            (Value::Map(x), Value::Map(y)) => {
-                for ((k1, v1), (k2, v2)) in x.iter().zip(y.iter()) {
-                    if let Some(o) = first_unequal(&k1.0, &k2.0, total) {
-                        return o;
-                    }
-                    if let Some(o) = first_unequal(v1, v2, total) {
-                        return o;
-                    }
-                }
-                return Some(x.len().cmp(&y.len()));
             }
             _ => return None,
         }
@@ -361,6 +327,15 @@ pub fn key_cmp(a: &Value, b: &Value) -> Ordering {
         }
         (Value::Array(xs), Value::Array(ys)) => {
             for (x, y) in xs.iter().zip(ys.iter()) {
+                let o = key_cmp(x, y);
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            xs.len().cmp(&ys.len())
+        }
+        (Value::Record(xs), Value::Record(ys)) => {
+            for ((_, x), (_, y)) in xs.iter().zip(ys.iter()) {
                 let o = key_cmp(x, y);
                 if o != Ordering::Equal {
                     return o;
@@ -505,19 +480,6 @@ pub fn show(prog: &Program, v: &Value) -> String {
                         items(&mut work, fields);
                     }
                 }
-                Value::Map(m) => {
-                    out.push_str("map{");
-                    work.push(W::S("}"));
-                    let entries: Vec<(&MapKey, &Value)> = m.iter().collect();
-                    for i in (0..entries.len()).rev() {
-                        work.push(W::V(entries[i].1));
-                        work.push(W::S(" => "));
-                        work.push(W::V(&entries[i].0 .0));
-                        if i > 0 {
-                            work.push(W::S(", "));
-                        }
-                    }
-                }
                 Value::Closure(_) => out.push_str("<fn>"),
                 Value::Cont(_) => out.push_str("<continuation>"),
             },
@@ -536,7 +498,6 @@ pub fn type_name(prog: &Program, t: &IrType) -> String {
         IrType::String => "String".into(),
         IrType::Unit => "Unit".into(),
         IrType::Array(t) => format!("Array[{}]", type_name(prog, t)),
-        IrType::Map(k, v) => format!("Map[{}, {}]", type_name(prog, k), type_name(prog, v)),
         IrType::Tuple(ts) => format!("({})", list(ts)),
         IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, t)| format!("{}: {}", n, type_name(prog, t))).collect::<Vec<_>>().join(", ")),
         IrType::Adt(i, args) => {
@@ -556,8 +517,68 @@ pub fn type_name(prog: &Program, t: &IrType) -> String {
     }
 }
 
+/// Format a `U64` above `i64::MAX` with a Python format spec (the integer
+/// rules of `fmt_spec::format_value`, on the unsigned magnitude).
+fn format_wide_u64(n: u64, spec_str: &str) -> Result<String, String> {
+    use crate::fmt_spec::{Align, Sign};
+    let spec = crate::fmt_spec::parse_format_spec(spec_str)?;
+    if let Some('f' | 'e' | 'E' | 'g' | 'G' | '%') = spec.ty {
+        return crate::fmt_spec::format_value(crate::fmt_spec::FmtVal::Float(n as f64), spec_str);
+    }
+    if spec.precision.is_some() {
+        return Err("precision not allowed on integer format".into());
+    }
+    let ty = spec.ty.unwrap_or('d');
+    let (base, raw, group_len) = match ty {
+        'd' => ("", format!("{n}"), 3),
+        'x' => (if spec.alt { "0x" } else { "" }, format!("{n:x}"), 4),
+        'X' => (if spec.alt { "0X" } else { "" }, format!("{n:X}"), 4),
+        'b' => (if spec.alt { "0b" } else { "" }, format!("{n:b}"), 4),
+        'o' => (if spec.alt { "0o" } else { "" }, format!("{n:o}"), 4),
+        _ => return Err(format!("format type `{ty}` not supported for Int")),
+    };
+    let digits = match spec.grouping {
+        Some(',') if ty != 'd' => return Err("`,` grouping is only valid for decimal formats".into()),
+        Some(sep) => {
+            let lead = raw.len() % group_len;
+            let mut out = String::from(&raw[..lead]);
+            for (i, chunk) in raw.as_bytes()[lead..].chunks(group_len).enumerate() {
+                if lead > 0 || i > 0 {
+                    out.push(sep);
+                }
+                out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            }
+            out
+        }
+        None => raw,
+    };
+    let sign = match spec.sign {
+        Some(Sign::Plus) => "+",
+        Some(Sign::Space) => " ",
+        _ => "",
+    };
+    let body = format!("{sign}{base}{digits}");
+    let pad = spec.width.unwrap_or(0).saturating_sub(body.chars().count());
+    if pad == 0 {
+        return Ok(body);
+    }
+    if spec.zero_pad && spec.align.is_none() && spec.fill.is_none() {
+        return Ok(format!("{sign}{base}{}{digits}", "0".repeat(pad)));
+    }
+    let fill = spec.fill.unwrap_or(' ').to_string();
+    Ok(match spec.align.unwrap_or(Align::Right) {
+        Align::Left => format!("{body}{}", fill.repeat(pad)),
+        Align::Right => format!("{}{body}", fill.repeat(pad)),
+        Align::Center => format!("{}{body}{}", fill.repeat(pad / 2), fill.repeat(pad - pad / 2)),
+    })
+}
+
 // ===========================================================================
 // Errors
+
+/// The message prefix of the IR `Trap` that `d[k]` lowers to for a missing
+/// key (category `key`, code `E_KEY_NOT_FOUND`).
+pub const KEY_ERROR_PREFIX: &str = "KeyError:";
 
 /// Runtime trap categories shared by both back ends (DESIGN.md §6.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +597,8 @@ pub enum TrapCategory {
     UnhandledEffect,
     /// A host file-system operation failed.
     Io,
+    /// A `Dict`/`SortedDict` lookup `d[k]` of a key that is not present.
+    Key,
     /// A continuation misuse: a one-shot continuation resumed twice, or a
     /// continuation resumed after its handler was left.
     Continuation,
@@ -598,6 +621,7 @@ impl TrapCategory {
             TrapCategory::Hole => "hole",
             TrapCategory::UnhandledEffect => "unhandled-effect",
             TrapCategory::Io => "io",
+            TrapCategory::Key => "key",
             TrapCategory::Internal => "internal",
         }
     }
@@ -611,6 +635,7 @@ impl TrapCategory {
             TrapCategory::Hole => "TYPED HOLE REACHED".into(),
             TrapCategory::UnhandledEffect => "UNHANDLED EFFECT".into(),
             TrapCategory::Io => "RUNTIME ERROR: I/O".into(),
+            TrapCategory::Key => "RUNTIME ERROR: KEY NOT FOUND".into(),
             TrapCategory::Continuation => "RUNTIME ERROR: CONTINUATION".into(),
             TrapCategory::Internal => "RUNTIME ERROR".into(),
         }
@@ -622,6 +647,7 @@ impl TrapCategory {
             TrapCategory::Contract(ContractKind::Ensures) => Some("This function returned a value that breaks its own postcondition."),
             TrapCategory::Contract(ContractKind::Decreases) => Some("A recursive call did not make the termination measure smaller (or it went negative)."),
             TrapCategory::Hole => Some("Fill the hole; `ker check` lists ranked candidates for it."),
+            TrapCategory::Key => Some("Use `dict::get` (an `Option`) or `dict::get_or` when the key may be absent."),
             TrapCategory::Arithmetic => Some("Int arithmetic is checked. Use `wrapping_add`/`wrapping_mul` for modular arithmetic, or test the divisor first."),
             _ => None,
         }
@@ -764,6 +790,73 @@ impl EvalStats {
     }
 }
 
+/// The `std::IoErrorKind` of a failed file operation (constructor tags in
+/// declaration order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoKind {
+    NotFound,
+    PermissionDenied,
+    PathEscape,
+    AlreadyExists,
+    InvalidInput,
+    Other,
+}
+
+impl IoKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            IoKind::NotFound => "NotFound",
+            IoKind::PermissionDenied => "PermissionDenied",
+            IoKind::PathEscape => "PathEscape",
+            IoKind::AlreadyExists => "AlreadyExists",
+            IoKind::InvalidInput => "InvalidInput",
+            IoKind::Other => "Other",
+        }
+    }
+
+    fn tag(self) -> u32 {
+        self as u32
+    }
+}
+
+/// A failed host file operation, surfaced to the program as `Err(IoError)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostIoError {
+    pub kind: IoKind,
+    pub message: String,
+}
+
+impl HostIoError {
+    pub fn from_io(e: &std::io::Error, message: String) -> HostIoError {
+        use std::io::ErrorKind as K;
+        let kind = match e.kind() {
+            K::NotFound => IoKind::NotFound,
+            K::PermissionDenied => IoKind::PermissionDenied,
+            K::AlreadyExists => IoKind::AlreadyExists,
+            K::InvalidInput | K::InvalidData => IoKind::InvalidInput,
+            _ => IoKind::Other,
+        };
+        HostIoError { kind, message }
+    }
+
+    /// A confined-directory failure on `path`: a path that leaves the
+    /// directory (`..`, an absolute path, a symlink or mount crossing) is
+    /// `PathEscape`.
+    pub fn from_os_fs(e: &crate::os_fs::OsFsError, path: &str) -> HostIoError {
+        use crate::os_fs::OsFsErrorKind as K;
+        let kind = match e.kind {
+            K::InvalidPath if path.starts_with('/') || path.split('/').any(|c| c == "..") => IoKind::PathEscape,
+            K::SymlinkEscape | K::MountCrossing => IoKind::PathEscape,
+            K::InvalidPath => IoKind::InvalidInput,
+            K::NotFound => IoKind::NotFound,
+            K::PermissionDenied => IoKind::PermissionDenied,
+            K::AlreadyExists => IoKind::AlreadyExists,
+            K::IsDirectory | K::NotDirectory | K::Unsupported | K::Other(_) => IoKind::Other,
+        };
+        HostIoError { kind, message: e.message.clone() }
+    }
+}
+
 /// The world outside the program: what unhandled host operations do.
 pub trait HostEnv: Send {
     fn println(&mut self, s: &str);
@@ -781,8 +874,9 @@ pub trait HostEnv: Send {
     fn bench_reset_stats(&mut self) {}
     /// `stats` counts from the last `bench_reset_stats` (or program start).
     fn bench_report_stats(&mut self, label: &str, stats: &EvalStats);
-    fn read_file(&mut self, path: &str) -> Result<String, String>;
-    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String>;
+    /// A failure becomes the program's `Err(IoError)` (never a trap).
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError>;
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError>;
     fn now_ms(&mut self) -> i64;
     /// Uniform in `[0, 1)`.
     fn uniform(&mut self) -> f64;
@@ -879,12 +973,12 @@ impl HostEnv for StdHost {
         eprintln!("{}", stats.report_line(label));
     }
 
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        std::fs::read_to_string(path).map_err(|e| HostIoError::from_io(&e, format!("cannot read: {}", e)))
     }
 
-    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
-        std::fs::write(path, content).map_err(|e| format!("cannot write {}: {}", path, e))
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
+        std::fs::write(path, content).map_err(|e| HostIoError::from_io(&e, format!("cannot write: {}", e)))
     }
 
     fn now_ms(&mut self) -> i64 {
@@ -969,11 +1063,11 @@ impl HostEnv for CaptureHost {
         self.stats_log.push(stats.report_line(label));
     }
 
-    fn read_file(&mut self, path: &str) -> Result<String, String> {
-        self.files.get(path).cloned().ok_or_else(|| format!("cannot read {}: no such file", path))
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        self.files.get(path).cloned().ok_or_else(|| HostIoError { kind: IoKind::NotFound, message: "no such file".into() })
     }
 
-    fn write_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
         self.files.insert(path.to_string(), content.to_string());
         Ok(())
     }
@@ -1300,6 +1394,7 @@ struct Machine<'p, 'h> {
     bench_mark: EvalStats,
     empty: Rc<[Value<'p>]>,
     option_ty: Option<TypeIdx>,
+    ordering_ty: Option<TypeIdx>,
     /// Hand-written core-trait impls by type (`Program::core_impls`).
     core: HashMap<(TypeIdx, CoreTrait), FnId>,
 }
@@ -1310,6 +1405,7 @@ impl<'p, 'h> Machine<'p, 'h> {
     fn new(prog: &'p Program, moves: &'p Moves, host: &'h mut dyn HostEnv) -> Machine<'p, 'h> {
         register_collections(prog);
         let option_ty = prog.types.iter().find(|t| t.name == "Option" || t.name == "std::Option").map(|t| t.id);
+        let ordering_ty = prog.types.iter().find(|t| t.name == "Ordering" || t.name == "std::Ordering").map(|t| t.id);
         Machine {
             prog,
             moves,
@@ -1326,6 +1422,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             bench_mark: EvalStats::default(),
             empty: Rc::from(Vec::new()),
             option_ty,
+            ordering_ty,
             core: prog.core_impls.iter().map(|c| ((c.ty, c.trait_), c.func)).collect(),
         }
     }
@@ -1419,6 +1516,40 @@ impl<'p, 'h> Machine<'p, 'h> {
                 seq(self, &xv, &yv)
             }
             _ => Ok(compare(a, b, false)),
+        }
+    }
+
+    /// `cmp` with hand-written `Ord` impls nested inside the values: the
+    /// NumPy total order at the leaves, the impls where a type has one.
+    fn total_cmp_hooked(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<Ordering> {
+        let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Ordering> {
+            for (x, y) in xs.iter().zip(ys) {
+                match m.total_cmp_hooked(x, y)? {
+                    Ordering::Equal => {}
+                    other => return Ok(other),
+                }
+            }
+            Ok(xs.len().cmp(&ys.len()))
+        };
+        match (a, b) {
+            (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Ord)) => {
+                let o = self.compare_hooked(a, b, false)?;
+                Ok(o.unwrap_or(Ordering::Equal))
+            }
+            (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
+                if t1 != t2 {
+                    return Ok(t1.cmp(t2));
+                }
+                seq(self, f1, f2)
+            }
+            (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
+            (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
+            (Value::Record(xs), Value::Record(ys)) => {
+                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                seq(self, &xv, &yv)
+            }
+            _ => Ok(key_cmp(a, b)),
         }
     }
 
@@ -1716,7 +1847,14 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
             }
             IrExpr::Trap { message, source, span } => {
-                let mut err = self.trap(TrapCategory::Internal, "E_TRAP", message.clone());
+                // `d[k]` of a missing key is a user-reachable failure with
+                // its own category (Fable #5); every other IR `Trap` marks
+                // code a checked program cannot reach.
+                let mut err = if message.starts_with(KEY_ERROR_PREFIX) {
+                    self.trap(TrapCategory::Key, "E_KEY_NOT_FOUND", message.clone())
+                } else {
+                    self.trap(TrapCategory::Internal, "E_TRAP", message.clone())
+                };
                 if *span != Span::DUMMY {
                     err.source = Some(*source);
                     err.span = Some(*span);
@@ -1933,7 +2071,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let found = self.stack.iter().rposition(|f| matches!(f, Frame::Handler(h) if h.prompt == *p));
                 if found.is_none() {
                     self.pending_ev.clear();
-                    return Err(self.trap(TrapCategory::UnhandledEffect, "E_PROMPT_EXITED", format!("`{}.{}` was performed through a handle whose handler has already returned.", e.name, opname)));
+                    return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", format!("`{}.{}` was performed through a handle whose handler has already returned.", e.name, opname)));
                 }
                 found
             }
@@ -1977,9 +2115,15 @@ impl<'p, 'h> Machine<'p, 'h> {
             _ => return Err(self.internal("continuation does not start at a handler")),
         };
         let multi = e.ops.get(op as usize).is_some_and(|o| o.multi);
-        let fins = has_fins(&frames);
+        // A one-shot continuation always gets a `ClauseEnd`: when the clause
+        // returns without resuming it, it is unwound (running any `finally`
+        // clauses it holds), so resuming it later — after it escaped the
+        // clause — traps `E_PROMPT_EXITED` instead of re-entering a handler
+        // that has already returned (Sol H4). A `multi` continuation is only
+        // tracked when it holds `finally` clauses.
+        let track = !multi || has_fins(&frames);
         let k = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi, state: std::cell::Cell::new(ContState::Live) });
-        if fins {
+        if track {
             self.stack.push(Frame::ClauseEnd(k.clone()));
         }
         argv.extend(args);
@@ -2000,7 +2144,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 return Err(self.trap(TrapCategory::Continuation, "E_ONESHOT_VIOLATED", "A one-shot continuation was resumed a second time. Only an operation declared `multi` may resume its continuation more than once."));
             }
             ContState::Unwound => {
-                return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", "A continuation was resumed after its handler was left (its `finally` already ran)."));
+                return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", "A continuation was resumed after the handler clause that captured it returned (any `finally` clauses it held already ran)."));
             }
             _ => {}
         }
@@ -2089,17 +2233,13 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             ("ReadFS", "read_file") => {
                 let p = str_arg(0).ok_or_else(|| bad(self))?;
-                match self.host.read_file(&p) {
-                    Ok(s) => Ok(Value::Str(Rc::from(s))),
-                    Err(m) => Err(self.trap(TrapCategory::Io, "E_IO", m)),
-                }
+                let r = self.host.read_file(&p).map(|s| Value::Str(Rc::from(s)));
+                self.io_result(r, &p)
             }
             ("WriteFS", "write_file") => {
                 let (p, c) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
-                match self.host.write_file(&p, &c) {
-                    Ok(()) => Ok(Value::Unit),
-                    Err(m) => Err(self.trap(TrapCategory::Io, "E_IO", m)),
-                }
+                let r = self.host.write_file(&p, &c).map(|()| Value::Unit);
+                self.io_result(r, &p)
             }
             ("Clock", "now_ms") => Ok(Value::Int(self.host.now_ms())),
             ("Rand", "uniform") => Ok(Value::Float(self.host.uniform())),
@@ -2141,13 +2281,6 @@ impl<'p, 'h> Machine<'p, 'h> {
         match v {
             Value::Array(a) => Ok(a),
             _ => Err(self.internal("expected an Array")),
-        }
-    }
-
-    fn map(&self, v: Value<'p>) -> R<Rc<BTreeMap<MapKey<'p>, Value<'p>>>> {
-        match v {
-            Value::Map(m) => Ok(m),
-            _ => Err(self.internal("expected a Map")),
         }
     }
 
@@ -2210,10 +2343,6 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let x = self.int(&a)?;
                 self.checked(x.checked_neg(), || format!("-({})", x))?
             }
-            IntAbs => {
-                let x = self.int(&a)?;
-                self.checked(x.checked_abs(), || format!("abs_int({})", x))?
-            }
             IntQuot => {
                 let (x, y) = (self.int(&a)?, self.int(&b)?);
                 if y == 0 {
@@ -2228,8 +2357,6 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
                 Value::Int(x.wrapping_rem(y))
             }
-            IntMin => Value::Int(self.int(&a)?.min(self.int(&b)?)),
-            IntMax => Value::Int(self.int(&a)?.max(self.int(&b)?)),
             WrappingAdd => Value::Int(self.int(&a)?.wrapping_add(self.int(&b)?)),
             WrappingSub => Value::Int(self.int(&a)?.wrapping_sub(self.int(&b)?)),
             WrappingMul => Value::Int(self.int(&a)?.wrapping_mul(self.int(&b)?)),
@@ -2250,7 +2377,6 @@ impl<'p, 'h> Machine<'p, 'h> {
             FloatMul => Value::Float(self.float(&a)? * self.float(&b)?),
             FloatDiv => Value::Float(self.float(&a)? / self.float(&b)?),
             FloatNeg => Value::Float(-self.float(&a)?),
-            FloatAbs => Value::Float(self.float(&a)?.abs()),
             Sqrt => Value::Float(self.float(&a)?.sqrt()),
             Exp => Value::Float(self.float(&a)?.exp()),
             Log => Value::Float(self.float(&a)?.ln()),
@@ -2278,6 +2404,16 @@ impl<'p, 'h> Machine<'p, 'h> {
                     CmpOp::Ge => matches!(o, Some(Ordering::Greater | Ordering::Equal)),
                 })
             }
+            TotalCmp => {
+                let o = if self.core.is_empty() { key_cmp(&a, &b) } else { self.total_cmp_hooked(&a, &b)? };
+                let Some(ty) = self.ordering_ty else { return Err(self.internal("std Ordering is missing")) };
+                let tag = match o {
+                    Ordering::Less => 0,
+                    Ordering::Equal => 1,
+                    Ordering::Greater => 2,
+                };
+                Value::Ctor(ty, tag, self.empty.clone())
+            }
             Show if !self.core.is_empty() => {
                 let v = self.shown(&a)?;
                 Value::Str(Rc::from(show(self.prog, &v)))
@@ -2290,13 +2426,41 @@ impl<'p, 'h> Machine<'p, 'h> {
                 s.push_str(&y);
                 Value::Str(Rc::from(s))
             }
-            StrLen => Value::Int(self.string(&a)?.chars().count() as i64),
+            StrStartsWith => Value::Bool(self.string(&a)?.starts_with(&*self.string(&b)?)),
+            StrEndsWith => Value::Bool(self.string(&a)?.ends_with(&*self.string(&b)?)),
+            StrContains => Value::Bool(self.string(&a)?.contains(&*self.string(&b)?)),
+            StrTrim => Value::Str(Rc::from(self.string(&a)?.trim())),
+            StrSplit => {
+                let (s, sep) = (self.string(&a)?, self.string(&b)?);
+                if sep.is_empty() {
+                    return Err(self.trap(TrapCategory::Bounds, "E_TRAP_EMPTY_SEPARATOR", "str::split: the separator is empty."));
+                }
+                self.stats.allocs += 1;
+                Value::Array(Rc::new(s.split(&*sep).map(|p| Value::Str(Rc::from(p))).collect()))
+            }
+            StrJoin => {
+                let xs = self.array(a)?;
+                let sep = self.string(&b)?;
+                let mut parts = Vec::with_capacity(xs.len());
+                for x in xs.iter() {
+                    parts.push(self.string(x)?);
+                }
+                Value::Str(Rc::from(parts.iter().map(|p| &**p).collect::<Vec<&str>>().join(&*sep)))
+            }
+            ParseInt => {
+                let s = self.string(&a)?;
+                self.option(s.trim().parse::<i64>().ok().map(Value::Int))?
+            }
+            ParseFloat => {
+                let s = self.string(&a)?;
+                self.option(s.trim().parse::<f64>().ok().map(Value::Float))?
+            }
             StrSlice => {
                 let s = self.string(&a)?;
                 let (start, end) = (self.int(&b)?, self.int(&c)?);
                 let n = s.chars().count() as i64;
                 if start < 0 || end < start || end > n {
-                    return Err(self.trap(TrapCategory::Bounds, "E_TRAP_BOUNDS", format!("str_slice: range [{}, {}) is out of bounds for a string of {} characters.", start, end, n)));
+                    return Err(self.trap(TrapCategory::Bounds, "E_TRAP_BOUNDS", format!("str::slice: range [{}, {}) is out of bounds for a string of {} characters.", start, end, n)));
                 }
                 let byte = |ci: i64| s.char_indices().nth(ci as usize).map(|(b, _)| b).unwrap_or(s.len());
                 let (bs, be) = (byte(start), byte(end));
@@ -2365,49 +2529,6 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.stats.allocs += 1;
                 Value::Array(Rc::new(out))
             }
-            MapEmpty => Value::Map(Rc::new(BTreeMap::new())),
-            MapFromArray => {
-                let arr = self.array(a)?;
-                let mut m = BTreeMap::new();
-                for pair in arr.iter() {
-                    match pair {
-                        Value::Tuple(kv) if kv.len() == 2 => {
-                            m.insert(MapKey(kv[0].clone()), kv[1].clone());
-                        }
-                        _ => return Err(self.internal("map::from_array expects pairs")),
-                    }
-                }
-                self.stats.allocs += 1;
-                Value::Map(Rc::new(m))
-            }
-            MapInsert => {
-                let mut m = self.map(a)?;
-                Rc::make_mut(&mut m).insert(MapKey(b), c);
-                Value::Map(m)
-            }
-            MapGet => {
-                let m = self.map(a)?;
-                let found = m.get(&MapKey(b)).cloned();
-                self.option(found)?
-            }
-            MapFindOr => {
-                let m = self.map(a)?;
-                m.get(&MapKey(b)).cloned().unwrap_or(c)
-            }
-            MapRemove => {
-                let mut m = self.map(a)?;
-                let key = MapKey(b);
-                if m.contains_key(&key) {
-                    Rc::make_mut(&mut m).remove(&key);
-                }
-                Value::Map(m)
-            }
-            MapLen => Value::Int(self.map(a)?.len() as i64),
-            MapEntries => {
-                let m = self.map(a)?;
-                self.stats.allocs += 1;
-                Value::Array(Rc::new(m.iter().map(|(k, v)| Value::Tuple(Rc::from(vec![k.0.clone(), v.clone()]))).collect()))
-            }
             Num(op, kind) => self.num(op, kind, a, b)?,
             StrByteLen => Value::Int(self.string(&a)?.len() as i64),
             StrCharLen => Value::Int(self.string(&a)?.chars().count() as i64),
@@ -2419,19 +2540,29 @@ impl<'p, 'h> Machine<'p, 'h> {
             FormatSpec => {
                 let spec = self.string(&b)?;
                 let shown;
-                let fv = match &a {
-                    Value::Int(n) => crate::fmt_spec::FmtVal::Int(*n),
-                    Value::U64(n) => crate::fmt_spec::FmtVal::Int(*n as i64),
-                    Value::Float(x) => crate::fmt_spec::FmtVal::Float(*x),
-                    Value::F32(x) => crate::fmt_spec::FmtVal::Float(*x as f64),
-                    Value::Bool(b) => crate::fmt_spec::FmtVal::Bool(*b),
-                    Value::Str(s) => crate::fmt_spec::FmtVal::Str(s),
-                    other => {
-                        shown = show(self.prog, other);
-                        crate::fmt_spec::FmtVal::Str(&shown)
+                let formatted = match &a {
+                    // Above `i64::MAX` an `Int` would wrap negative (Sol M3):
+                    // format the unsigned magnitude here. (Post-merge glue:
+                    // a `FmtVal::UInt(u64)` in `fmt_spec.rs` replaces
+                    // `format_wide_u64`.)
+                    Value::U64(n) if *n > i64::MAX as u64 => format_wide_u64(*n, &spec),
+                    _ => {
+                        let fv = match &a {
+                            Value::Int(n) => crate::fmt_spec::FmtVal::Int(*n),
+                            Value::U64(n) => crate::fmt_spec::FmtVal::Int(*n as i64),
+                            Value::Float(x) => crate::fmt_spec::FmtVal::Float(*x),
+                            Value::F32(x) => crate::fmt_spec::FmtVal::Float(*x as f64),
+                            Value::Bool(b) => crate::fmt_spec::FmtVal::Bool(*b),
+                            Value::Str(s) => crate::fmt_spec::FmtVal::Str(s),
+                            other => {
+                                shown = show(self.prog, other);
+                                crate::fmt_spec::FmtVal::Str(&shown)
+                            }
+                        };
+                        crate::fmt_spec::format_value(fv, &spec)
                     }
                 };
-                match crate::fmt_spec::format_value(fv, &spec) {
+                match formatted {
                     Ok(s) => Value::Str(Rc::from(s)),
                     Err(m) => return Err(self.trap(TrapCategory::Conversion, "E_FORMAT_SPEC", m)),
                 }
@@ -2446,10 +2577,17 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let path = self.string(&a)?;
                 let p = std::path::Path::new(&*path);
                 let d = if op == OpenReadDir { crate::os_fs::ReadDir::open(p).map(DirValue::Read) } else { crate::os_fs::WriteDir::open(p).map(DirValue::Write) };
-                match d {
-                    Ok(d) => Value::Dir(Rc::new(d)),
-                    Err(e) => return Err(self.trap(TrapCategory::Io, "E_IO", format!("cannot open directory {}: {}", path, e.message))),
-                }
+                // `Err(IoError)` on failure: the lowering throws it.
+                let r = d.map(|d| Value::Dir(Rc::new(d))).map_err(|e| {
+                    let mut he = HostIoError::from_os_fs(&e, &path);
+                    if he.kind == IoKind::PathEscape {
+                        // The root itself may be any path.
+                        he.kind = IoKind::InvalidInput;
+                    }
+                    he.message = format!("cannot open directory: {}", he.message);
+                    he
+                });
+                self.io_result(r, &path)?
             }
             FloorMod => {
                 let (x, y) = (self.int(&a)?, self.int(&b)?);
@@ -2584,16 +2722,34 @@ impl<'p, 'h> Machine<'p, 'h> {
                 _ => Err(self.internal(format!("`{}` received arguments of the wrong type", op))),
             }
         };
-        let io = |m: &Self, e: crate::os_fs::OsFsError| m.trap(TrapCategory::Io, "E_IO", e.message);
-        match (d, op) {
-            (DirValue::Read(r), "read_at") => r.read_text(&s(0)?).map(|t| Value::Str(Rc::from(t))).map_err(|e| io(self, e)),
-            (DirValue::Read(r), "list_at") => r.list_dir(&s(0)?).map(|xs| Value::Array(Rc::new(xs.into_iter().map(|x| Value::Str(Rc::from(x))).collect()))).map_err(|e| io(self, e)),
+        let p = s(0)?;
+        let io = |e: crate::os_fs::OsFsError| HostIoError::from_os_fs(&e, &p);
+        let r = match (d, op) {
+            (DirValue::Read(r), "read_at") => r.read_text(&p).map(|t| Value::Str(Rc::from(t))).map_err(io),
+            (DirValue::Read(r), "list_at") => r.list_dir(&p).map(|xs| Value::Array(Rc::new(xs.into_iter().map(|x| Value::Str(Rc::from(x))).collect()))).map_err(io),
             (DirValue::Write(w), "write_at") => {
-                let (p, c) = (s(0)?, s(1)?);
-                w.write_text(&p, &c).map(|_| Value::Unit).map_err(|e| io(self, e))
+                let c = s(1)?;
+                w.write_text(&p, &c).map(|_| Value::Unit).map_err(io)
             }
-            _ => Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("this directory handle does not provide `{}`", op))),
-        }
+            _ => return Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("this directory handle does not provide `{}`", op))),
+        };
+        self.io_result(r, &p)
+    }
+
+    /// A host I/O outcome as the program's `Result[_, IoError]`.
+    fn io_result(&self, r: Result<Value<'p>, HostIoError>, path: &str) -> R<Value<'p>> {
+        let prog = self.prog;
+        let (Some(rt), Some(et), Some(kt)) = (prog.std_type("Result"), prog.std_type("IoError"), prog.std_type("IoErrorKind")) else {
+            return Err(self.internal("std Result / IoError is missing"));
+        };
+        Ok(match r {
+            Ok(v) => Value::Ctor(rt, 0, Rc::from(vec![v])),
+            Err(e) => {
+                let kind = Value::Ctor(kt, e.kind.tag(), self.empty.clone());
+                let err = Value::Ctor(et, 0, Rc::from(vec![kind, Value::Str(Rc::from(path)), Value::Str(Rc::from(e.message))]));
+                Value::Ctor(rt, 1, Rc::from(vec![err]))
+            }
+        })
     }
 }
 
@@ -2923,10 +3079,6 @@ fn type_reaches(prog: &Program, t: &IrType, idx: TypeIdx) -> bool {
                 }
             }
             IrType::Array(t) => stack.push(t),
-            IrType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
             IrType::Tuple(ts) => stack.extend(ts.iter()),
             IrType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
             IrType::Fn(ps, r) | IrType::Cont(ps, r) => {
@@ -2946,7 +3098,6 @@ fn program_label<'p>(prog: &'p Program, n: &str) -> &'p str {
         match t {
             IrType::Record(fs) => fs.iter().find(|(l, _)| l == n).map(|(l, _)| l.as_str()).or_else(|| fs.iter().find_map(|(_, t)| find(t, n))),
             IrType::Array(t) => find(t, n),
-            IrType::Map(k, v) => find(k, n).or_else(|| find(v, n)),
             IrType::Tuple(ts) | IrType::Adt(_, ts) => ts.iter().find_map(|t| find(t, n)),
             IrType::Fn(ps, r) | IrType::Cont(ps, r) => ps.iter().find_map(|t| find(t, n)).or_else(|| find(r, n)),
             _ => None,
@@ -3018,10 +3169,6 @@ impl<'p> Inhabit<'p> {
                         }
                     }
                     IrType::Array(e) => stack.push((**e).clone()),
-                    IrType::Map(k, v) => {
-                        stack.push((**k).clone());
-                        stack.push((**v).clone());
-                    }
                     IrType::Tuple(ts) => stack.extend(ts.iter().cloned()),
                     IrType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t.clone())),
                     _ => {}
@@ -3087,7 +3234,7 @@ impl<'p> Inhabit<'p> {
 /// The rank of a type under the current (partial) analysis.
 fn type_rank(ranks: &HashMap<String, (IrType, Vec<Option<u32>>)>, t: &IrType) -> Option<u32> {
     match t {
-        IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::String | IrType::Array(_) | IrType::Map(..) => Some(0),
+        IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::String | IrType::Array(_) => Some(0),
         IrType::Tuple(ts) => ts.iter().try_fold(0u32, |a, t| type_rank(ranks, t).map(|b| a.max(b))),
         IrType::Record(fs) => fs.iter().try_fold(0u32, |a, (_, t)| type_rank(ranks, t).map(|b| a.max(b))),
         IrType::Adt(idx, args) => ranks.get(&inst_key(*idx, args)).and_then(|e| e.1.iter().flatten().min().copied()),
@@ -3151,18 +3298,6 @@ impl<'p> Gen<'p, '_> {
                 self.depth -= 1;
                 Value::Array(Rc::new(xs))
             }
-            IrType::Map(k, v) => {
-                let n = if self.depth > 6 || !self.inhabit.finite(k) || !self.inhabit.finite(v) { 0 } else { self.rng.below(size.min(16) as u64 + 1) };
-                self.depth += 1;
-                let mut m = BTreeMap::new();
-                for _ in 0..n {
-                    let kv = self.gen(k, size)?;
-                    let vv = self.gen(v, size)?;
-                    m.insert(MapKey(kv), vv);
-                }
-                self.depth -= 1;
-                Value::Map(Rc::new(m))
-            }
             IrType::Adt(idx, args) => self.gen_adt(*idx, args, size)?,
             other => return Err(format!("`prop` cannot generate values of type `{}`; take data parameters and build functions inside the property.", type_name(self.prog, other))),
         })
@@ -3211,8 +3346,34 @@ impl<'p> Gen<'p, '_> {
             fields.push(self.gen(&ft, fsize)?);
         }
         self.depth -= 1;
-        Ok(Value::Ctor(idx, choice as u32, Rc::from(fields)))
+        Ok(normalize_collection(Value::Ctor(idx, choice as u32, Rc::from(fields))))
     }
+}
+
+/// Restore the `std::dict` invariants on a generated or shrunk collection:
+/// keys are distinct under `key_cmp` (the first occurrence wins), and the
+/// sorted kinds keep them in `key_cmp` order. Without this a `prop` over
+/// `Dict[k, v]` could see `[0: false, 0: false]`, a value no program can build.
+fn normalize_collection(v: Value<'_>) -> Value<'_> {
+    let Value::Ctor(idx, tag, fields) = &v else { return v };
+    let Some(kind) = collection_kind(*idx) else { return v };
+    let Some(Value::Array(es)) = fields.first() else { return v };
+    fn key<'a, 'p>(e: &'a Value<'p>) -> &'a Value<'p> {
+        match e {
+            Value::Tuple(kv) if kv.len() == 2 => &kv[0],
+            other => other,
+        }
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(es.len());
+    for e in es.iter() {
+        if !out.iter().any(|o| key_cmp(key(o), key(e)) == Ordering::Equal) {
+            out.push(e.clone());
+        }
+    }
+    if matches!(kind, "SortedDict" | "SortedSet") {
+        out.sort_by(|a, b| key_cmp(key(a), key(b)));
+    }
+    Value::Ctor(*idx, *tag, Rc::from(vec![Value::Array(Rc::new(out))]))
 }
 
 // ---- shrinking ------------------------------------------------------------
@@ -3299,7 +3460,6 @@ fn minimal<'p>(inh: &Inhabit<'p>, t: &IrType) -> Option<Value<'p>> {
             Value::Record(Rc::from(vals))
         }
         IrType::Array(_) => Value::Array(Rc::new(Vec::new())),
-        IrType::Map(..) => Value::Map(Rc::new(BTreeMap::new())),
         IrType::Adt(idx, args) => {
             let td = prog.types.get(idx.index())?;
             let ranks = inh.ctor_ranks(*idx, args);
@@ -3370,42 +3530,6 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
             let t: &IrType = t;
             shrink_seq(xs, &|e| shrink_value(inh, e, t)).into_iter().map(|v| Value::Array(Rc::new(v))).collect()
         }
-        (Value::Map(m), IrType::Map(kt, vt)) => {
-            let mut out = Vec::new();
-            if !m.is_empty() {
-                out.push(Value::Map(Rc::new(BTreeMap::new())));
-            }
-            if m.len() > 1 {
-                for k in m.keys().take(32) {
-                    let mut c = (**m).clone();
-                    c.remove(k);
-                    out.push(Value::Map(Rc::new(c)));
-                }
-            }
-            // Shrink a key in place (Review C9); a candidate key that collides
-            // with another entry would drop an entry, which the removal
-            // candidates above already cover, so it is skipped.
-            for (k, val) in m.iter().take(32) {
-                for cand in shrink_value(inh, &k.0, kt) {
-                    let ck = MapKey(cand);
-                    if m.contains_key(&ck) {
-                        continue;
-                    }
-                    let mut c = (**m).clone();
-                    c.remove(k);
-                    c.insert(ck, val.clone());
-                    out.push(Value::Map(Rc::new(c)));
-                }
-            }
-            for (k, val) in m.iter().take(32) {
-                for cand in shrink_value(inh, val, vt) {
-                    let mut c = (**m).clone();
-                    c.insert(k.clone(), cand);
-                    out.push(Value::Map(Rc::new(c)));
-                }
-            }
-            out
-        }
         (Value::Ctor(_, tag, fields), IrType::Adt(idx, args)) => {
             let Some(td) = prog.types.get(idx.index()) else { return vec![] };
             let mut out = Vec::new();
@@ -3433,7 +3557,7 @@ fn shrink_value<'p>(inh: &Inhabit<'p>, v: &Value<'p>, ty: &IrType) -> Vec<Value<
                 for c in shrink_value(inh, &fields[i], &ft) {
                     let mut v = fields.to_vec();
                     v[i] = c;
-                    out.push(Value::Ctor(*idx, *tag, Rc::from(v)));
+                    out.push(normalize_collection(Value::Ctor(*idx, *tag, Rc::from(v))));
                 }
             }
             out

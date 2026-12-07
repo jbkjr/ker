@@ -1641,7 +1641,12 @@ impl<'a> Parser<'a> {
                 }
                 Tok::Dot => {
                     self.bump();
-                    let (name, nspan) = self.expect_lower("for a field name after `.`")?;
+                    // `t.0`: a tuple element (the lexer never reads a number
+                    // right after `.` as a float, so `t.0.1` chains).
+                    let (name, nspan) = match self.peek().clone() {
+                        Tok::Int(n) if n >= 0 => (n.to_string(), self.bump().span),
+                        _ => self.expect_lower("for a field name after `.`")?,
+                    };
                     let span = Span::new(e.span.start, self.prev_end());
                     let id = self.id();
                     e = Expr { id, kind: ExprKind::Field(Box::new(e), name, nspan), span };
@@ -2300,17 +2305,32 @@ impl<'a> Parser<'a> {
         self.nested(|p| p.pat_inner())
     }
 
+    /// A pattern, optionally named whole with `pat as name` (Python's
+    /// as-pattern: `Cons(x, rest) as whole`).
     fn pat_inner(&mut self) -> PResult<Pat> {
+        let start = self.span().start;
+        let mut pat = self.pat_atom()?;
+        while self.at_kw(Kw::As) {
+            self.bump();
+            let (name, nspan) = self.expect_lower("for the name after `as` (as in `Cons(x, rest) as whole`)")?;
+            let id = self.id();
+            pat = Pat { id, kind: PatKind::As(name, Box::new(pat)), span: Span::new(start, nspan.end) };
+        }
+        Ok(pat)
+    }
+
+    fn pat_atom(&mut self) -> PResult<Pat> {
         let start = self.span().start;
         let tok = self.peek().clone();
         let kind = match tok {
             Tok::Lower(s) => {
-                self.bump();
+                let name_span = self.bump().span;
                 if s == "_" {
                     PatKind::Wild
-                } else if self.eat(&Tok::At) {
-                    let inner = self.pat()?;
-                    PatKind::As(s, Box::new(inner))
+                } else if self.at(&Tok::At) {
+                    // The old `name @ pat` spelling: point at the new one.
+                    let at = self.span();
+                    return self.error(Span::new(name_span.start, at.end), format!("Ker names a whole pattern with `as` after it, not `@` before it: write `<pattern> as {}`.", s));
                 } else {
                     PatKind::Var(s)
                 }
@@ -2534,7 +2554,7 @@ mod tests {
     fn parses_core_forms() {
         let m = parse_ok(
             r#"
-use std::map::{insert, Map}
+use std::dict::{insert, Dict}
 pub type Tree[k] = Leaf | Node(Tree[k], k, Tree[k])
 effect Fail { fail(msg: String) -> a }
 fn f(x, y: Int) -> Int ! {Console | e} where Ord[a] requires x > 0 {
