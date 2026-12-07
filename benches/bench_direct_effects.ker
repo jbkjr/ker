@@ -15,7 +15,7 @@ fn run_loop(i: Int, n: Int) -> Unit ! {Acc}
   }
 }
 
-fn main() -> Unit ! {Console} {
+fn main() -> Unit ! {Console, RuntimeStats} {
   bench_reset_stats();
   let (_, total) = handle run_loop(1, 1000000) {
     let acc = 0,

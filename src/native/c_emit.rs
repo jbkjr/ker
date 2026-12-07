@@ -1126,16 +1126,18 @@ fn hosts(p: &Program, out: &mut String) -> Result<(), NativeError> {
         writeln!(out, "case {}: switch (op) {{", e.id.0).unwrap();
         for (i, o) in e.ops.iter().enumerate() {
             let body = match (e.name.rsplit("::").next().unwrap(), o.name.as_str()) {
-                ("Console", "println") => "fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stdout); fputc('\\n', stdout); return kt_unit();",
-                ("Console", "print") => "fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stdout); fflush(stdout); return kt_unit();",
-                ("Console", "read_line") => "return kt_read(stdin, 1);",
-                ("Console", "bench_reset_stats") => "kt_reset(); return kt_unit();",
-                ("Console", "bench_report_stats") => "kt_report(a[0]); return kt_unit();",
+                ("Stdout", "println") => "fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stdout); fputc('\\n', stdout); return kt_unit();",
+                ("Stdout", "print") => "fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stdout); fflush(stdout); return kt_unit();",
+                ("Stderr", "eprintln") => "fflush(stdout); fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stderr); fputc('\\n', stderr); return kt_unit();",
+                ("Stderr", "eprint") => "fflush(stdout); fwrite(kt_chars(a[0]), 1, kt_len(a[0]), stderr); return kt_unit();",
+                ("Stdin", "read_line") => "return kt_read(stdin, 1);",
+                ("RuntimeStats", "bench_reset_stats") => "kt_reset(); return kt_unit();",
+                ("RuntimeStats", "bench_report_stats") => "kt_report(a[0]); return kt_unit();",
                 ("Clock", "now_ms") => "return kt_now();",
                 ("Rand", "uniform") => "return kt_float((double)(kt_rand() >> 11) * 0x1p-53);",
                 ("Rand", "rand_int") => "return kt_rand_int(a[0].u.i, a[1].u.i);",
-                ("FS", "read_file") => "return kt_read_file(a[0]);",
-                ("FS", "write_file") => "return kt_write_file(a[0], a[1]);",
+                ("ReadFS", "read_file") => "return kt_read_file(a[0]);",
+                ("WriteFS", "write_file") => "return kt_write_file(a[0], a[1]);",
                 _ => {
                     return Err(NativeError::new(
                         "E_NATIVE_UNSUPPORTED",

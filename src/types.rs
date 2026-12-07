@@ -40,9 +40,15 @@ pub enum TyCon {
     Int,
     /// `Float` (the same type as `F64`).
     Float,
+    /// Fixed-width scalars (ordinary `Kind::Type` types; `Int` is `I64`).
+    I8,
+    I16,
     I32,
     F32,
     U8,
+    U16,
+    U32,
+    U64,
     Char,
     Bytes,
     /// The empty type: the result of `abort` operations and `return`.
@@ -62,6 +68,32 @@ pub enum TyCon {
     Cap(EffectId),
 }
 
+impl TyCon {
+    /// The numeric scalars: `Int`/`I64`, `Float`/`F64` and the fixed-width
+    /// `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, `F32`.
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self, TyCon::Int | TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64)
+    }
+
+    pub fn is_unsigned(&self) -> bool {
+        matches!(self, TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, TyCon::Float | TyCon::F32)
+    }
+
+    /// Fixed-width scalars other than `Int` and `Float` (they type-check in
+    /// v0.2a; running them lands with the Wave 3 back ends).
+    pub fn is_sized_scalar(&self) -> bool {
+        self.is_numeric() && !matches!(self, TyCon::Int | TyCon::Float)
+    }
+}
+
 impl crate::resolve::BuiltinType {
     /// The type constructor of a built-in type.
     pub fn tycon(self) -> TyCon {
@@ -74,7 +106,12 @@ impl crate::resolve::BuiltinType {
             B::Unit => TyCon::Unit,
             B::Array => TyCon::Array,
             B::Map => TyCon::Map,
+            B::I8 => TyCon::I8,
+            B::I16 => TyCon::I16,
             B::I32 => TyCon::I32,
+            B::U16 => TyCon::U16,
+            B::U32 => TyCon::U32,
+            B::U64 => TyCon::U64,
             B::F32 => TyCon::F32,
             B::U8 => TyCon::U8,
             B::Char => TyCon::Char,
@@ -1117,9 +1154,14 @@ impl<'a> TyPrinter<'a> {
                 let name = match c {
                     TyCon::Int => "Int".to_string(),
                     TyCon::Float => "Float".to_string(),
+                    TyCon::I8 => "I8".to_string(),
+                    TyCon::I16 => "I16".to_string(),
                     TyCon::I32 => "I32".to_string(),
                     TyCon::F32 => "F32".to_string(),
                     TyCon::U8 => "U8".to_string(),
+                    TyCon::U16 => "U16".to_string(),
+                    TyCon::U32 => "U32".to_string(),
+                    TyCon::U64 => "U64".to_string(),
                     TyCon::Char => "Char".to_string(),
                     TyCon::Bytes => "Bytes".to_string(),
                     TyCon::Never => "Never".to_string(),
@@ -1197,8 +1239,25 @@ impl<'a> TyPrinter<'a> {
     }
 
     fn row_z(&mut self, t: &Ty) -> String {
-        let (labels, tail) = t.row_parts();
-        let mut parts: Vec<String> = labels
+        let (mut labels, tail) = t.row_parts();
+        // Show a `std` row alias (`Console`, `FS`) by name when the row
+        // carries every effect it stands for.
+        let mut folded: Vec<String> = Vec::new();
+        for ra in self.r.row_aliases.iter().filter(|a| self.r.modules[a.module].is_std() && a.params.is_empty() && a.row.rest.is_none()) {
+            let members: Option<Vec<String>> = ra
+                .row
+                .labels
+                .iter()
+                .map(|l| if l.args.is_empty() && l.instance.is_none() { self.r.lookup_effect(ra.module, &l.name).map(|e| self.r.effect(e).label.clone()) } else { None })
+                .collect();
+            let Some(members) = members else { continue };
+            if !members.is_empty() && members.iter().all(|m| labels.iter().any(|(l, a)| l == m && a.is_empty())) {
+                labels.retain(|(l, a)| !(a.is_empty() && members.contains(l)));
+                folded.push(ra.name.clone());
+            }
+        }
+        let mut parts: Vec<String> = folded;
+        parts.extend(labels
             .iter()
             .map(|(l, a)| {
                 let (_, inst) = label_base(l);
@@ -1215,8 +1274,7 @@ impl<'a> TyPrinter<'a> {
                     out.push_str(&self.ty_z(i));
                 }
                 out
-            })
-            .collect();
+            }));
         parts.sort();
         match tail {
             Ty::RowEmpty | Ty::Error => format!("{{{}}}", parts.join(", ")),

@@ -50,7 +50,8 @@
 //! IR records no finer location for primitives); contract traps carry the
 //! contract's blame span; holes and `Trap`s carry their own spans.
 //!
-//! Host effects (`Console`, `FS`, `Clock`, `Rand`) that no handler intercepts
+//! Host effects (`Stdout`, `Stderr`, `Stdin`, `ReadFS`, `WriteFS`, `Clock`,
+//! `Rand`, `RuntimeStats`) that no handler intercepts
 //! go to a [`HostEnv`]: [`StdHost`] uses the real process, [`CaptureHost`] is
 //! an in-memory double for tests and hermetic runs.
 //!
@@ -502,7 +503,7 @@ impl std::error::Error for EvalError {}
 // ===========================================================================
 // Host environment
 
-/// Evaluator counters, reported by `Console.bench_report_stats`.
+/// Evaluator counters, reported by `RuntimeStats.bench_report_stats`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvalStats {
     /// Machine steps (IR expressions evaluated).
@@ -540,6 +541,12 @@ impl EvalStats {
 pub trait HostEnv: Send {
     fn println(&mut self, s: &str);
     fn print(&mut self, s: &str);
+    /// Text for standard error (`Stderr.eprint`; `eprintln` adds the
+    /// newline). Defaults to the process's standard error.
+    fn eprint(&mut self, s: &str) {
+        use std::io::Write;
+        let _ = write!(std::io::stderr().lock(), "{}", s);
+    }
     /// One line of input without its terminator (`\n`, and one `\r` before
     /// it or before end of input), or an error for unreadable or non-UTF-8
     /// input (the evaluator traps on it, like the native runtime).
@@ -685,6 +692,8 @@ pub fn line_from_bytes(mut buf: Vec<u8>) -> Result<String, String> {
 #[derive(Clone, Debug)]
 pub struct CaptureHost {
     pub stdout: String,
+    /// Text written through `Stderr`.
+    pub stderr: String,
     /// Lines written by `bench_report_stats`.
     pub stats_log: Vec<String>,
     pub stdin: VecDeque<String>,
@@ -695,7 +704,7 @@ pub struct CaptureHost {
 
 impl CaptureHost {
     pub fn new() -> CaptureHost {
-        CaptureHost { stdout: String::new(), stats_log: Vec::new(), stdin: VecDeque::new(), files: BTreeMap::new(), clock_ms: 0, rng: SplitMix64(DEFAULT_SEED) }
+        CaptureHost { stdout: String::new(), stderr: String::new(), stats_log: Vec::new(), stdin: VecDeque::new(), files: BTreeMap::new(), clock_ms: 0, rng: SplitMix64(DEFAULT_SEED) }
     }
 
     pub fn with_stdin(lines: &[&str]) -> CaptureHost {
@@ -719,6 +728,10 @@ impl HostEnv for CaptureHost {
 
     fn print(&mut self, s: &str) {
         self.stdout.push_str(s);
+    }
+
+    fn eprint(&mut self, s: &str) {
+        self.stderr.push_str(s);
     }
 
     fn read_line(&mut self) -> Result<String, String> {
@@ -1354,39 +1367,49 @@ impl<'p, 'h> Machine<'p, 'h> {
         };
         let bad = |m: &Self| m.internal(format!("`{}.{}` received arguments of the wrong type", ename, oname));
         match (ename, oname) {
-            ("Console", "println") => {
+            ("Stdout", "println") => {
                 let s = str_arg(0).ok_or_else(|| bad(self))?;
                 self.host.println(&s);
                 Ok(Value::Unit)
             }
-            ("Console", "print") => {
+            ("Stdout", "print") => {
                 let s = str_arg(0).ok_or_else(|| bad(self))?;
                 self.host.print(&s);
                 Ok(Value::Unit)
             }
-            ("Console", "read_line") => match self.host.read_line() {
+            ("Stderr", "eprintln") => {
+                let s = str_arg(0).ok_or_else(|| bad(self))?;
+                self.host.eprint(&format!("{}\n", s));
+                Ok(Value::Unit)
+            }
+            ("Stderr", "eprint") => {
+                let s = str_arg(0).ok_or_else(|| bad(self))?;
+                self.host.eprint(&s);
+                Ok(Value::Unit)
+            }
+            ("Stdin", "read_line") => match self.host.read_line() {
                 Ok(line) => Ok(Value::Str(Rc::from(line))),
                 Err(m) => Err(self.trap(TrapCategory::Io, "E_IO", m)),
             },
-            ("Console", "bench_reset_stats") => {
+            ("RuntimeStats", "bench_reset_stats") => {
                 self.bench_mark = self.stats;
                 self.host.bench_reset_stats();
                 Ok(Value::Unit)
             }
-            ("Console", "bench_report_stats") => {
+            ("RuntimeStats", "bench_report_stats") => {
                 let label = str_arg(0).ok_or_else(|| bad(self))?;
                 let stats = self.stats.since(&self.bench_mark);
                 self.host.bench_report_stats(&label, &stats);
                 Ok(Value::Unit)
             }
-            ("FS", "read_file") => {
+            ("ReadFS", "read_file") => {
                 let p = str_arg(0).ok_or_else(|| bad(self))?;
                 match self.host.read_file(&p) {
                     Ok(s) => Ok(Value::Str(Rc::from(s))),
                     Err(m) => Err(self.trap(TrapCategory::Io, "E_IO", m)),
                 }
             }
-            ("FS", "write_file") => {
+            ("WriteFS", "write_file") => {
                 let (p, c) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
                 match self.host.write_file(&p, &c) {
                     Ok(()) => Ok(Value::Unit),

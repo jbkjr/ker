@@ -105,9 +105,14 @@ pub struct DefInfo {
 pub enum BuiltinType {
     Int,
     Float,
+    I8,
+    I16,
     I32,
     F32,
     U8,
+    U16,
+    U32,
+    U64,
     Char,
     Bytes,
     Never,
@@ -160,7 +165,8 @@ pub struct EffectInfo {
     pub param_kinds: Vec<Kind>,
     pub ops: Vec<OpId>,
     pub is_div: bool,
-    /// Built-in host effect (`Console`, `FS`, `Clock`, `Rand`).
+    /// Built-in host effect (`Stdout`, `Stderr`, `Stdin`, `ReadFS`, `WriteFS`,
+    /// `Clock`, `Rand`, `RuntimeStats`).
     pub host: bool,
     /// `cap effect`: only used instanced (`ReadDir@s`), handled by `as h`.
     pub is_cap: bool,
@@ -279,12 +285,6 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("abs_float", None, "(Float) -> Float", &[], "Absolute value."),
     ("min_int", None, "(Int, Int) -> Int", &[], "Smaller of two Ints."),
     ("max_int", None, "(Int, Int) -> Int", &[], "Larger of two Ints."),
-    ("sqrt", None, "(Float) -> Float", &[], "Square root (IEEE)."),
-    ("exp", None, "(Float) -> Float", &[], "e to the power x (IEEE)."),
-    ("log", None, "(Float) -> Float", &[], "Natural logarithm (IEEE)."),
-    ("wrapping_add", None, "(Int, Int) -> Int", &[], "Two's-complement addition (never traps)."),
-    ("wrapping_sub", None, "(Int, Int) -> Int", &[], "Two's-complement subtraction (never traps)."),
-    ("wrapping_mul", None, "(Int, Int) -> Int", &[], "Two's-complement multiplication (never traps)."),
     ("bit_xor", None, "(Int, Int) -> Int", &[], "Bitwise exclusive or."),
     ("bit_and", None, "(Int, Int) -> Int", &[], "Bitwise and."),
     ("bit_shr", None, "(Int, Int) -> Int", &[], "Logical shift right; traps unless 0 <= n < 64."),
@@ -292,7 +292,7 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("str_len", None, "(String) -> Int", &[], "Number of Unicode scalar values."),
     ("str_slice", None, "(String, Int, Int) -> String", &[], "Characters [start, end); traps when out of range."),
     ("len", None, "(Array[a]) -> Int", &[], "Number of elements."),
-    ("range", None, "(Int, Int) -> Array[Int]", &[], "range(lo, hi) = [lo, lo + 1, ..., hi - 1]."),
+    ("range", Some("array"), "(Int, Int) -> Array[Int]", &[], "array::range(lo, hi) = [lo, lo + 1, ..., hi - 1] (the eager form of the lazy `range`)."),
     ("sum", Some("array"), "(Array[Float]) -> Float", &[], "Sum of a Float array."),
     ("dot", Some("array"), "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
     ("scale", Some("array"), "(Float, Array[Float]) -> Array[Float]", &[], "Multiply every element by a factor."),
@@ -336,7 +336,34 @@ pub enum ModRef {
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "runtime_stats"];
+/// The one method a hand-written impl of a core trait provides (v0.2a): the
+/// owner of a nominal type may replace the derived `Eq`, `Ord`, `Show`,
+/// `Display` or `Arbitrary` with its own. These methods are not values in
+/// scope (`eq`, `cmp`, `show` stay the prelude's generic functions); `==`,
+/// `<`, `show(...)` and friends dispatch to them.
+fn core_trait_methods(name: &str) -> Vec<OpSig> {
+    let (m, params, ret, row): (&str, &[(&str, &str)], &str, Option<&str>) = match name {
+        "Eq" => ("eq", &[("x", "a"), ("y", "a")], "Bool", None),
+        "Ord" => ("cmp", &[("x", "a"), ("y", "a")], "Ordering", None),
+        "Show" => ("show", &[("x", "a")], "String", None),
+        "Display" => ("display", &[("x", "a")], "String", None),
+        _ => ("arbitrary", &[("size", "Int")], "a", Some("{Rand}")),
+    };
+    let mut next = 0u32;
+    let ty = |t: &str, next: &mut u32| crate::parser::parse_type_str(t, next).expect("core trait signature");
+    vec![OpSig {
+        name: m.into(),
+        params: params.iter().map(|(n, t)| (n.to_string(), ty(t, &mut next))).collect(),
+        ret: ty(ret, &mut next),
+        row: row.map(|rw| crate::parser::parse_row_str(rw, &mut next).expect("core trait row")),
+        span: Span::DUMMY,
+        modifier: None,
+        attrs: vec![Attr { kind: AttrKind::Total, span: Span::DUMMY }],
+        default_body: None,
+    }]
+}
+
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats"];
 
 #[derive(Clone, Debug, Default)]
 pub struct ModScope {
@@ -850,9 +877,14 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
     let builtin_types = [
         ("Int", BuiltinType::Int, 0),
         ("Float", BuiltinType::Float, 0),
+        ("I8", BuiltinType::I8, 0),
+        ("I16", BuiltinType::I16, 0),
         ("I32", BuiltinType::I32, 0),
         ("F32", BuiltinType::F32, 0),
         ("U8", BuiltinType::U8, 0),
+        ("U16", BuiltinType::U16, 0),
+        ("U32", BuiltinType::U32, 0),
+        ("U64", BuiltinType::U64, 0),
         ("Char", BuiltinType::Char, 0),
         ("Bytes", BuiltinType::Bytes, 0),
         ("Never", BuiltinType::Never, 0),
@@ -881,7 +913,17 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
             BuiltinType::Unit => r.ty_unit = id,
             BuiltinType::Array => r.ty_array = id,
             BuiltinType::Map => r.ty_map = id,
-            BuiltinType::I32 | BuiltinType::F32 | BuiltinType::U8 | BuiltinType::Char | BuiltinType::Bytes | BuiltinType::Never => {}
+            BuiltinType::I8
+            | BuiltinType::I16
+            | BuiltinType::I32
+            | BuiltinType::F32
+            | BuiltinType::U8
+            | BuiltinType::U16
+            | BuiltinType::U32
+            | BuiltinType::U64
+            | BuiltinType::Char
+            | BuiltinType::Bytes
+            | BuiltinType::Never => {}
         }
     }
     // `I64` and `F64` are the same types as `Int` and `Float`.
@@ -910,7 +952,8 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
     // Structural traits.
     for name in ["Eq", "Ord", "Show", "Display", "Arbitrary"] {
         let id = TraitId(r.traits.len() as u32);
-        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: true, param_kinds: vec![Kind::Type], builtin_pred: None, module: r.std_module, supertraits: vec![], assoc_types: vec![] });
+        let methods = core_trait_methods(name);
+        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods, structural: true, param_kinds: vec![Kind::Type], builtin_pred: None, module: r.std_module, supertraits: vec![], assoc_types: vec![] });
         prelude.traits.insert(name.into(), id);
     }
     // Built-in kind-general predicates (sealed: no user impls).
@@ -1092,11 +1135,12 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
                             r.exports[m].values.insert(op.name.clone(), ValueRef::Op(oid));
                         }
                     }
-                    let host = is_std && matches!(e.name.as_str(), "Console" | "FS" | "Clock" | "Rand");
-                    // Thread-safety metadata: the host console, file system
-                    // and clock are certified thread-safe; the context-bound
-                    // RNG, user effects and capability handles are not.
-                    let thread_safe = is_std && matches!(e.name.as_str(), "Console" | "FS" | "Clock");
+                    let host = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats");
+                    // Thread-safety metadata: the host console streams, file
+                    // system and clock are certified thread-safe; the
+                    // context-bound RNG, the runtime counters, user effects
+                    // and capability handles are not.
+                    let thread_safe = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock");
                     // Row labels identify effects, so they must be unique:
                     // an entry-module `Throw` next to std's `Throw` gets its
                     // own label (shown as `Throw`; see `types::label_name`).
@@ -2043,7 +2087,7 @@ impl Walker<'_> {
     /// first argument (`map` on a `List` runs `list::map`): depend on every
     /// variant.
     fn edge_head_variants(&mut self, name: &str) {
-        for sub in ["list", "option", "result"] {
+        for sub in ["list", "option", "result", "range"] {
             if let Some(v) = self.r.std_sub(sub).and_then(|s| s.values.get(name)).copied() {
                 self.edge_value(v);
             }
@@ -2084,10 +2128,7 @@ impl Walker<'_> {
                         self.edges.insert(d);
                     }
                     let tr = self.r.trait_(t);
-                    if tr.structural {
-                        self.err("E_COHERENCE", i.trait_name.span, format!("`{}` is derived automatically for every function-free type; it can't be implemented by hand.", tr.name)).hint =
-                            Some("For an `opaque` type, opt in with `derive(...)` on the type instead.".into());
-                    } else if !tr.methods.iter().any(|m| m.name == f.name) {
+                    if !tr.methods.iter().any(|m| m.name == f.name) {
                         self.err("E_UNKNOWN_METHOD", f.name_span, format!("The trait `{}` has no method named `{}`.", tr.name, f.name));
                     }
                 }
@@ -2101,11 +2142,10 @@ impl Walker<'_> {
                     }
                     let tr = self.r.trait_(t).clone();
                     if tr.structural && tr.builtin_pred.is_none() {
-                        self.err("E_COHERENCE", i.trait_name.span, format!("`{}` is derived automatically for every function-free type; it can't be implemented by hand.", tr.name)).hint =
-                            Some("For an `opaque` type, opt in with `derive(...)` on the type instead.".into());
+                        self.check_core_impl(i, &tr.name);
                     }
                     for m in &tr.methods {
-                        if !i.methods.iter().any(|f| f.name == m.name) && !tr.structural && m.default_body.is_none() {
+                        if !i.methods.iter().any(|f| f.name == m.name) && m.default_body.is_none() {
                             let ins = format!("\n  fn {}({}) {{\n    ?todo\n  }}\n", m.name, m.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
                             let end = item.span.end.saturating_sub(1);
                             self.err("E_MISSING_METHOD", item.span, format!("This impl of `{}` is missing the method `{}`.", tr.name, m.name))
@@ -2329,6 +2369,51 @@ impl Walker<'_> {
 
     /// The orphan rule: an impl lives in the package of its trait or of its
     /// head's nominal type, never on a structural record (PLAN_V1 §1.4).
+    /// A hand-written `impl Eq[T]` (or `Ord`, `Show`, `Display`,
+    /// `Arbitrary`) replaces the derived instance, so only `T`'s owner may
+    /// write it: `T` must be a nominal type declared in this module (never
+    /// a builtin, a record, or another module's type), and not also
+    /// `derive(...)` the same trait.
+    fn check_core_impl(&mut self, i: &ImplDecl, trn: &str) {
+        let mut ty = i.ty.clone();
+        let mut module = self.module;
+        for _ in 0..32 {
+            match &ty {
+                TypeExpr::Named { path, .. } => match self.r.lookup_type(module, path) {
+                    Some(TypeRef::Alias(a)) => {
+                        let al = &self.r.aliases[a.index()];
+                        module = al.module;
+                        ty = al.ty.clone();
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        let owned = match &ty {
+            TypeExpr::Named { path, .. } => match self.r.lookup_type(module, path) {
+                Some(TypeRef::Type(tid)) => {
+                    let ti = self.r.ty(tid);
+                    (ti.builtin.is_none() && ti.module == self.module).then(|| (ti.name.clone(), ti.derives.iter().any(|d| d == trn)))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match owned {
+            None => {
+                let msg = format!("`{}` is derived automatically for every function-free type; only the module that declares a nominal type can replace it with an `impl`.", trn);
+                self.err("E_COHERENCE", i.trait_name.span, msg).hint =
+                    Some("Write the `impl` next to the type's own declaration (for an `opaque` type, `derive(...)` there opts in to the derived one).".into());
+            }
+            Some((name, true)) => {
+                let msg = format!("`{}` both derives `{}` and implements it by hand; keep one.", name, trn);
+                self.err("E_COHERENCE", i.trait_name.span, msg).hint = Some(format!("Remove `{}` from the `derive(...)` list to use this impl.", trn));
+            }
+            Some(_) => {}
+        }
+    }
+
     fn check_orphan(&mut self, i: &ImplDecl, tr: TraitId) {
         if self.r.modules[self.module].is_std() {
             return;
@@ -2792,7 +2877,10 @@ impl Walker<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Hole(_) => {}
+            // A numeric literal may run a `FromInt`/`FromFloat` impl.
+            ExprKind::Int(_) => self.edge_trait("FromInt"),
+            ExprKind::Float(_) => self.edge_trait("FromFloat"),
+            ExprKind::BigInt(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Hole(_) => {}
             ExprKind::Var(p) | ExprKind::Ctor(p) => self.resolve_value(e, p),
             ExprKind::ResultRef => match self.result {
                 Some(b) => {
@@ -2822,7 +2910,7 @@ impl Walker<'_> {
             }
             ExprKind::Unary(op, x) => {
                 if *op == UnOp::Neg {
-                    self.edge_trait("Num");
+                    self.edge_trait("Neg");
                 }
                 self.expr(x)
             }
@@ -2853,8 +2941,10 @@ impl Walker<'_> {
             }
             ExprKind::Binary(op, l, r) => {
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => self.edge_trait("Num"),
-                    BinOp::Div => self.edge_trait("Real"),
+                    BinOp::Add => self.edge_trait("Add"),
+                    BinOp::Sub => self.edge_trait("Sub"),
+                    BinOp::Mul => self.edge_trait("Mul"),
+                    BinOp::Div => self.edge_trait("Div"),
                     BinOp::Concat => self.edge_trait("Concat"),
                     _ => {}
                 }

@@ -1,37 +1,88 @@
 // Flagship (d): Forward-mode automatic differentiation via single-parameter traits.
-// One polymorphic `cubic` runs at Int and Dual (exact derivative). (v0.2a: there is no
-// `Num[Array[a]]`; elementwise array math lives in `array::*`.)
+// One polymorphic definition runs at Int, Float and Dual (exact derivative). Arithmetic is
+// one pure trait per operator (`Add`, `Sub`, `Mul`, `Div`, `Neg`, `Real`), and numeric
+// literals are polymorphic (`FromInt`, `FromFloat`). (There is no `Add[Array[a]]`;
+// elementwise array math lives in `array::*`.)
 
 type Dual = Dual(Float, Float)
 
 // a + da·ε with ε² = 0: the second component carries the exact derivative.
-impl Num[Dual] {
+impl Add[Dual] {
   fn add(x, y) {
     let Dual(a, da) = x;
     let Dual(b, db) = y;
     Dual(a + b, da + db)
   }
+}
 
+impl Sub[Dual] {
   fn sub(x, y) {
     let Dual(a, da) = x;
     let Dual(b, db) = y;
     Dual(a - b, da - db)
   }
+}
 
+impl Mul[Dual] {
   fn mul(x, y) {
     let Dual(a, da) = x;
     let Dual(b, db) = y;
     Dual(a * b, a * db + da * b)
   }
+}
 
+impl Div[Dual] {
+  fn div(x, y) {
+    let Dual(a, da) = x;
+    let Dual(b, db) = y;
+    Dual(a / b, (da * b - a * db) / (b * b))
+  }
+}
+
+impl Neg[Dual] {
   fn neg(x) {
     let Dual(a, da) = x;
     Dual(-a, -da)
   }
 }
 
-@total pub fn cubic(x: a) -> a where Num[a] {
+impl Real[Dual] {
+  fn sqrt(x) {
+    let Dual(a, da) = x;
+    Dual(sqrt(a), da / (2.0 * sqrt(a)))
+  }
+
+  fn exp(x) {
+    let Dual(a, da) = x;
+    Dual(exp(a), da * exp(a))
+  }
+
+  fn log(x) {
+    let Dual(a, da) = x;
+    Dual(log(a), da / a)
+  }
+}
+
+// Constants have zero derivative.
+impl FromInt[Dual] {
+  fn from_int(n) {
+    Dual(to_float(n), 0.0)
+  }
+}
+
+impl FromFloat[Dual] {
+  fn from_float(c) {
+    Dual(c, 0.0)
+  }
+}
+
+@total pub fn cubic(x: a) -> a where Mul[a], Sub[a] {
   x * x * x - x * x
+}
+
+// Literals take the type of `x`: `3.0` is `from_float(3.0)` at Dual.
+@total pub fn poly(x: a) -> a where Add[a], Sub[a], Mul[a], FromFloat[a] {
+  3.0 * x * x - 2.0 * x + 1.0
 }
 
 @total pub fn deriv(f: (Dual) -> Dual ! e, x: Float) -> Float ! e {
@@ -44,7 +95,14 @@ test "one definition runs at Int and Dual" {
   assert approx(deriv(cubic, 2.0), 8.0, 1e-6)
 }
 
+test "polymorphic literals run at Float and Dual" {
+  assert approx(poly(2.0), 9.0, 1e-9);
+  assert approx(deriv(poly, 2.0), 10.0, 1e-9);
+  assert approx(deriv(fn(x) { sqrt(x) * exp(x) / log(x) }, 2.0), (exp(2.0) * (sqrt(2.0) + 1.0 / (2.0 * sqrt(2.0))) * log(2.0) - sqrt(2.0) * exp(2.0) / 2.0) / (log(2.0) * log(2.0)), 1e-9)
+}
+
 fn main() -> Unit ! {Console} {
   println("cubic(3) = " ++ show(cubic(3)));
-  println("d/dx (x^3 - x^2) at x=2 = " ++ show(deriv(cubic, 2.0)))
+  println("d/dx (x^3 - x^2) at x=2 = " ++ show(deriv(cubic, 2.0)));
+  println("d/dx (3x^2 - 2x + 1) at x=2 = " ++ show(deriv(poly, 2.0)))
 }

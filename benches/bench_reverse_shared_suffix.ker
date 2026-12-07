@@ -29,7 +29,7 @@ fn checksum(xs: List[Int], idx: Int, acc: Int) -> Int {
   }
 }
 
-fn main() -> Unit ! {Console} {
+fn main() -> Unit ! {Console, RuntimeStats} {
   let shared_suffix = build_list(4000, Nil);
   let full = prepend_n(6000, shared_suffix);
   bench_reset_stats();

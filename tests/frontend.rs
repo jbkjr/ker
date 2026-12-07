@@ -221,14 +221,14 @@ fn flagship_d_autodiff_has_three_cubic_instances() {
     let (c, p) = flagship("d_autodiff");
     let mut names: Vec<&str> = p.instances_of("cubic").iter().map(|f| f.name.as_str()).collect();
     names.sort();
-    // v0.2a deleted `impl Num[Array[a]]`, so the array instance is gone.
+    // v0.2a has no `Mul[Array[a]]`, so there is no array instance.
     assert_eq!(names, ["cubic<Dual>", "cubic<Int>"]);
     // Each instance uses its own arithmetic: no dictionaries at run time.
     let dual = p.find_function("cubic<Dual>").unwrap();
     assert!(dual.params.iter().all(|(_, t)| matches!(t, core_ir::IrType::Adt(..))));
     let int = p.find_function("cubic<Int>").unwrap();
     assert_eq!(int.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), vec![core_ir::IrType::Int]);
-    assert!(tools::iface(&c).contains("fn cubic(x: a) -> a where Num[a]"));
+    assert!(tools::iface(&c).contains("fn cubic(x: a) -> a where Mul[a], Sub[a]"));
 }
 
 #[test]
@@ -312,12 +312,14 @@ fn assert_pure_rejects(src: &str, effect: &str) {
 
 #[test]
 fn pure_fn_cannot_print() {
-    assert_pure_rejects("fn greet(name: String) -> Unit {\n  println(\"hi \" ++ name)\n}\n", "Console");
+    // `println` needs only `Stdout` (one effect of the `Console` row alias).
+    assert_pure_rejects("fn greet(name: String) -> Unit {\n  println(\"hi \" ++ name)\n}\n", "Stdout");
 }
 
 #[test]
 fn pure_fn_cannot_read_files() {
-    assert_pure_rejects("fn load(p: String) -> String {\n  read_file(p)\n}\n", "FS");
+    // Reading needs only `ReadFS`, never `WriteFS`.
+    assert_pure_rejects("fn load(p: String) -> String {\n  read_file(p)\n}\n", "ReadFS");
 }
 
 #[test]
@@ -497,9 +499,12 @@ fn audit_reports_capabilities_with_provenance() {
 
     assert!(entry("double").pure_total);
     assert!(entry("double").effects.is_empty());
-    assert_eq!(entry("greet").effects, ["Console"]);
-    assert_eq!(chain("greet", "Console"), ["greet", "shout", "Console.println"]);
-    assert_eq!(chain("load", "FS"), ["load", "FS.read_file"]);
+    // `! {Console}` grants the three streams of the row alias; the audit
+    // lists each, with where it is performed (or that it is only declared).
+    assert_eq!(entry("greet").effects, ["Stderr", "Stdin", "Stdout"]);
+    assert_eq!(chain("greet", "Stdout"), ["greet", "shout", "Stdout.println"]);
+    assert_eq!(chain("greet", "Stdin"), ["greet", "(declared in the signature)"]);
+    assert_eq!(chain("load", "ReadFS"), ["load", "ReadFS.read_file"]);
     assert_eq!(chain("roll", "Rand"), ["roll", "Rand.uniform"]);
     // v0.2a: the may-diverge effect is `Diverge` (`Div` stays a source alias).
     assert_eq!(entry("caller").effects, ["Diverge"]);
@@ -513,8 +518,8 @@ fn audit_reports_capabilities_with_provenance() {
     let defs = j.get("definitions").and_then(Json::as_array).unwrap();
     assert_eq!(defs.len(), 7);
     let greet = defs.iter().find(|d| d.get("name").and_then(Json::as_str) == Some("greet")).unwrap();
-    let prov = &greet.get("provenance").and_then(Json::as_array).unwrap()[0];
-    assert_eq!(prov.get("effect").and_then(Json::as_str), Some("Console"));
+    let prov = &greet.get("provenance").and_then(Json::as_array).unwrap()[2];
+    assert_eq!(prov.get("effect").and_then(Json::as_str), Some("Stdout"));
     assert_eq!(prov.get("chain").and_then(Json::as_array).map(|c| c.len()), Some(3));
 }
 
@@ -522,7 +527,7 @@ fn audit_reports_capabilities_with_provenance() {
 fn audit_of_flagship_programs() {
     let c = check_program("c_sprinkler");
     let a = tools::audit(&c);
-    assert_eq!(a.program, ["Console", "Rand"]);
+    assert_eq!(a.program, ["Rand", "Stderr", "Stdin", "Stdout"]);
     let main = a.entries.iter().find(|e| e.name == "main").unwrap();
     let rand = main.provenance.iter().find(|(e, _)| e == "Rand").unwrap();
     assert_eq!(rand.1, ["main", "estimate", "sample", "Rand.uniform"]);
@@ -530,7 +535,7 @@ fn audit_of_flagship_programs() {
 
     let c = check_program("a_bank");
     let a = tools::audit(&c);
-    assert_eq!(a.program, ["Console"]);
+    assert_eq!(a.program, ["Stderr", "Stdin", "Stdout"]);
     let transfer = a.entries.iter().find(|e| e.name == "transfer").unwrap();
     assert_eq!(transfer.effects, ["Fail", "Store"]);
 }
@@ -564,10 +569,10 @@ fn query_by_type_and_effect() {
 fn iface_shows_inferred_signatures() {
     let c = check_program("d_autodiff");
     let text = tools::iface(&c);
-    assert!(text.contains("fn cubic(x: a) -> a where Num[a]"), "{}", text);
+    assert!(text.contains("fn cubic(x: a) -> a where Mul[a], Sub[a]"), "{}", text);
     assert!(text.contains("fn derivative(f: (Dual) -> Dual, x: Float) -> Float"), "{}", text);
     assert!(text.contains("fn main() -> Unit ! {Console}"), "{}", text);
-    assert!(text.contains("impl Num[Dual]"));
+    assert!(text.contains("impl Mul[Dual]"));
     // Bodies are not part of an interface.
     assert!(!text.contains("x * x"), "{}", text);
 

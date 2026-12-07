@@ -166,6 +166,8 @@ pub struct TypeDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant {
+    /// `@attr(...)` attributes written before the constructor name.
+    pub attrs: Vec<MetaAttr>,
     pub name: String,
     pub fields: VariantFields,
     pub span: Span,
@@ -174,10 +176,50 @@ pub struct Variant {
 /// A named field of a `struct` or of a named-field variant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDef {
+    /// `@attr(...)` attributes written before the field name.
+    pub attrs: Vec<MetaAttr>,
     pub name: String,
     pub name_span: Span,
     pub ty: TypeExpr,
     pub span: Span,
+}
+
+/// A data attribute on a struct field or a variant, such as
+/// `@codec(rename = "user_id")` (v0.2a grammar seam). It is parsed,
+/// formatted and hashed, and carries no meaning yet, so schema and codec
+/// annotations can arrive later without changing the frozen grammar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetaAttr {
+    pub name: String,
+    /// `None` for a bare `@name`; `Some` (possibly empty) for `@name(...)`.
+    pub args: Option<Vec<MetaArg>>,
+    pub span: Span,
+}
+
+/// One argument of a [`MetaAttr`]: `value` or `key = value`, where the
+/// value is a single literal or name, kept as its exact source text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetaArg {
+    pub key: Option<String>,
+    pub value: String,
+    pub span: Span,
+}
+
+impl MetaAttr {
+    pub fn to_text(&self) -> String {
+        let mut s = format!("@{}", self.name);
+        if let Some(args) = &self.args {
+            let a: Vec<String> = args
+                .iter()
+                .map(|a| match &a.key {
+                    Some(k) => format!("{} = {}", k, a.value),
+                    None => a.value.clone(),
+                })
+                .collect();
+            s.push_str(&format!("({})", a.join(", ")));
+        }
+        s
+    }
 }
 
 /// `Point(Float, Float)` (or a nullary `Empty`) vs `Rect { w: Float, h: Float }`.
@@ -578,6 +620,10 @@ pub enum UnOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Int(i64),
+    /// An integer literal too large for `Int`: its exact digits (`_`
+    /// removed). Kept so a future arbitrary-precision `from_int` (`BigInt`,
+    /// `Decimal`) never loses precision; the checker rejects it today.
+    BigInt(String),
     Float(f64),
     Str(String),
     Bool(bool),

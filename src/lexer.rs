@@ -144,6 +144,10 @@ pub enum Tok {
     Lower(String),
     Upper(String),
     Int(i64),
+    /// An integer literal too large for `Int` (64 bits): its digits, with
+    /// `_` separators removed, kept exactly so a later arbitrary-precision
+    /// `from_int` never loses precision. The checker rejects it for now.
+    BigInt(String),
     Float(f64),
     Str(String),
     /// A string with at least one `{expr}` interpolation.
@@ -209,6 +213,7 @@ impl Tok {
         match self {
             Tok::Lower(s) | Tok::Upper(s) => format!("`{}`", s),
             Tok::Int(i) => format!("the number `{}`", i),
+            Tok::BigInt(s) => format!("the number `{}`", s),
             Tok::Float(f) => format!("the number `{}`", f),
             Tok::Str(_) | Tok::Interp(_) => "a string".into(),
             Tok::Bool(b) => format!("`{}`", b),
@@ -228,6 +233,7 @@ impl Tok {
             Tok::Lower(_)
                 | Tok::Upper(_)
                 | Tok::Int(_)
+                | Tok::BigInt(_)
                 | Tok::Float(_)
                 | Tok::Str(_)
                 | Tok::Interp(_)
@@ -297,6 +303,8 @@ pub enum TriviaKind {
     Whitespace,
     LineComment,
     DocComment,
+    /// `#!/usr/bin/env ker` on the first line (byte offset 0 only).
+    Shebang,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +344,16 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
     let err = |out: &mut Lexed, span: Span, msg: String| {
         out.diagnostics.push(Diagnostic::error("E_LEX", source, span, msg));
     };
+    // A shebang line (`#!/usr/bin/env ker`) at byte offset 0 is leading
+    // trivia, kept as a comment so the formatter reprints it verbatim.
+    if lo == 0 && src.starts_with("#!") {
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let text = src[..i].trim_end_matches('\r').to_string();
+        out.trivia.push(Trivia { kind: TriviaKind::Shebang, span: Span::new(0, i) });
+        out.comments.push(Comment { doc: false, span: Span::new(0, text.len()), text });
+    }
     while i < bytes.len() {
         let c = bytes[i];
         let start = i;
@@ -476,14 +494,9 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             } else {
                 match text.parse::<i64>() {
                     Ok(v) => out.tokens.push(Token { tok: Tok::Int(v), span }),
-                    Err(_) => {
-                        err(
-                            &mut out,
-                            span,
-                            format!("The number `{}` does not fit in a 64-bit integer (Int ranges from -9223372036854775808 to 9223372036854775807).", &src[start..i]),
-                        );
-                        out.tokens.push(Token { tok: Tok::Int(0), span });
-                    }
+                    // Too large for 64 bits: keep the exact digits (the
+                    // checker decides; arbitrary precision lands later).
+                    Err(_) => out.tokens.push(Token { tok: Tok::BigInt(text), span }),
                 }
             }
             continue;

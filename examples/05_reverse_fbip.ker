@@ -47,7 +47,7 @@ prop "reverse twice is identity" (n: Int) {
   reverse(reverse(xs)) == build_list(k, Nil)
 }
 
-fn main() -> Unit ! {Console} {
+fn main() -> Unit ! {Console, RuntimeStats} {
   let n = 10000;
   let xs = build_list(n, Nil);
   bench_reset_stats();

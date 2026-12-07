@@ -714,15 +714,73 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
+    /// Zero or more data attributes `@name` / `@name(arg, key = arg)` on a
+    /// struct field or a variant. Each argument is one literal or name.
+    fn meta_attrs(&mut self) -> PResult<Vec<MetaAttr>> {
+        let mut out = Vec::new();
+        while self.at(&Tok::At) {
+            let start = self.bump().span.start;
+            let name = match self.peek().clone() {
+                Tok::Lower(s) => {
+                    self.bump();
+                    s
+                }
+                other => {
+                    let span = self.span();
+                    return self.error(span, format!("I was expecting an attribute name after `@` (like `@codec(rename = \"id\")`), but found {}.", other.describe()));
+                }
+            };
+            let args = if self.eat(&Tok::LParen) {
+                let mut args = Vec::new();
+                while !self.at(&Tok::RParen) {
+                    let astart = self.span().start;
+                    let key = match (self.peek().clone(), self.peek_at(1)) {
+                        (Tok::Lower(k), Tok::Eq) => {
+                            self.bump();
+                            self.bump();
+                            Some(k)
+                        }
+                        _ => None,
+                    };
+                    let vstart = self.span().start;
+                    self.eat(&Tok::Minus);
+                    match self.peek() {
+                        Tok::Str(_) | Tok::Int(_) | Tok::BigInt(_) | Tok::Float(_) | Tok::Bool(_) | Tok::Lower(_) | Tok::Upper(_) => {
+                            self.bump();
+                        }
+                        other => {
+                            let msg = format!("An attribute argument is one literal or name (like `rename = \"id\"`), but found {}.", other.describe());
+                            let span = self.span();
+                            return self.error(span, msg);
+                        }
+                    }
+                    let value = self.src[vstart..self.prev_end()].to_string();
+                    args.push(MetaArg { key, value, span: Span::new(astart, self.prev_end()) });
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen, "to close the attribute's arguments")?;
+                Some(args)
+            } else {
+                None
+            };
+            out.push(MetaAttr { name, args, span: Span::new(start, self.prev_end()) });
+        }
+        Ok(out)
+    }
+
     /// `{ name: Type, ... }` field definitions (`{` not yet consumed).
     fn field_defs(&mut self, context: &str) -> PResult<Vec<FieldDef>> {
         self.expect(&Tok::LBrace, context)?;
         let mut fields = Vec::new();
         while !self.at(&Tok::RBrace) {
+            let fstart = self.span().start;
+            let attrs = self.meta_attrs()?;
             let (name, name_span) = self.expect_lower("for a field name")?;
             self.expect(&Tok::Colon, "after the field name (fields need a type, like `port: Int`)")?;
             let ty = self.ty()?;
-            fields.push(FieldDef { name, name_span, ty, span: Span::new(name_span.start, self.prev_end()) });
+            fields.push(FieldDef { attrs, name, name_span, ty, span: Span::new(fstart, self.prev_end()) });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -770,7 +828,9 @@ impl<'a> Parser<'a> {
         self.eat(&Tok::Bar);
         let mut variants = Vec::new();
         loop {
-            let (vname, vspan) = self.expect_upper("for a constructor name")?;
+            let vstart = self.span().start;
+            let attrs = self.meta_attrs()?;
+            let (vname, _) = self.expect_upper("for a constructor name")?;
             let fields = if self.eat(&Tok::LParen) {
                 let mut fields = Vec::new();
                 while !self.at(&Tok::RParen) {
@@ -786,7 +846,7 @@ impl<'a> Parser<'a> {
             } else {
                 VariantFields::Tuple(Vec::new())
             };
-            variants.push(Variant { name: vname, fields, span: Span::new(vspan.start, self.prev_end()) });
+            variants.push(Variant { attrs, name: vname, fields, span: Span::new(vstart, self.prev_end()) });
             if !self.eat(&Tok::Bar) {
                 break;
             }
@@ -1226,7 +1286,7 @@ impl<'a> Parser<'a> {
                 let span = self.span();
                 self.shape_reserved(span, "A bare `[...]` in a type")
             }
-            Tok::Int(_) => {
+            Tok::Int(_) | Tok::BigInt(_) => {
                 let span = self.span();
                 self.shape_reserved(span, "An integer literal in a type")
             }
@@ -1536,6 +1596,13 @@ impl<'a> Parser<'a> {
             let e = self.nested(|p| p.unary())?;
             let span = Span::new(start, e.span.end);
             let id = self.id();
+            // `-9223372036854775808` is `Int`'s minimum, although its
+            // magnitude alone does not fit.
+            if let (UnOp::Neg, ExprKind::BigInt(digits)) = (op, &e.kind) {
+                if digits.trim_start_matches('0') == "9223372036854775808" {
+                    return Ok(Expr { id, kind: ExprKind::Int(i64::MIN), span });
+                }
+            }
             return Ok(Expr { id, kind: ExprKind::Unary(op, Box::new(e)), span });
         }
         self.postfix_expr()
@@ -1717,6 +1784,10 @@ impl<'a> Parser<'a> {
             Tok::Int(i) => {
                 self.bump();
                 Ok(self.mk(ExprKind::Int(i), start))
+            }
+            Tok::BigInt(digits) => {
+                self.bump();
+                Ok(self.mk(ExprKind::BigInt(digits), start))
             }
             Tok::Float(f) => {
                 self.bump();
@@ -2183,6 +2254,14 @@ impl<'a> Parser<'a> {
                         self.bump();
                         PatKind::Int(i.wrapping_neg())
                     }
+                    Tok::BigInt(d) if d.trim_start_matches('0') == "9223372036854775808" => {
+                        self.bump();
+                        PatKind::Int(i64::MIN)
+                    }
+                    Tok::BigInt(d) => {
+                        let span = self.span();
+                        return self.error(span, big_int_message(&format!("-{}", d)));
+                    }
                     Tok::Float(f) => {
                         self.bump();
                         PatKind::Float(-f)
@@ -2196,6 +2275,10 @@ impl<'a> Parser<'a> {
             Tok::Int(i) => {
                 self.bump();
                 PatKind::Int(i)
+            }
+            Tok::BigInt(d) => {
+                let span = self.span();
+                return self.error(span, big_int_message(&d));
             }
             Tok::Float(f) => {
                 self.bump();
@@ -2389,6 +2472,11 @@ fn is_valid_format_spec(s: &str) -> bool {
         i += 1;
     }
     i == chars.len()
+}
+
+/// An integer literal that does not fit in `Int`.
+pub fn big_int_message(digits: &str) -> String {
+    format!("The number `{}` does not fit in a 64-bit integer (Int ranges from -9223372036854775808 to 9223372036854775807).", digits)
 }
 
 #[cfg(test)]

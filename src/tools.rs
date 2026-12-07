@@ -10,7 +10,7 @@ use crate::hash::{self, Digests};
 use crate::infer::type_vars_of;
 use crate::json::Json;
 use crate::resolve::{DefId, DefKind, Res, Resolved, ValueRef};
-use crate::types::{Kind, Scheme, Subst, Ty, TyCon, TyPrinter};
+use crate::types::{label_name, Kind, Scheme, Subst, Ty, TyCon, TyPrinter};
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -298,6 +298,21 @@ fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>])
             }
         }
     }
+    // A label the signature grants (`! {Console}` grants `Stdout`, `Stderr`
+    // and `Stdin`; so does a returned `() -> String ! {FS}` for its closure)
+    // that no callee and no function argument performs.
+    let mentions = |t: &Ty| {
+        let mut hit = false;
+        t.walk(&mut |t| hit |= matches!(t, Ty::RowExt(l, _, _) if l == label));
+        hit
+    };
+    let (from_args, in_result) = match c.typed.schemes.get(&start).map(|sc| &sc.ty) {
+        Some(Ty::Fn(params, ret, _)) => (params.iter().any(|p| mentions(p)), mentions(ret)),
+        _ => (false, false),
+    };
+    if !from_args && (in_result || r.fn_decl(start).is_some_and(|f| f.row.is_some())) {
+        return vec![r.def(start).name.clone(), "(declared in the signature)".to_string()];
+    }
     vec![r.def(start).name.clone(), "(effect from a function argument or handler)".to_string()]
 }
 
@@ -423,11 +438,43 @@ impl Audit {
 #[derive(Clone, Debug, PartialEq)]
 enum RowQuery {
     /// Performs at least these effects.
-    Includes(Vec<String>),
+    Includes(Vec<Vec<String>>),
     /// Performs exactly these effects (and nothing polymorphic).
-    Exact(Vec<String>),
+    Exact(Vec<Vec<String>>),
     /// Performs only effects from this set.
-    Subset(Vec<String>),
+    Subset(Vec<Vec<String>>),
+}
+
+/// Each query label as the set of effect names it stands for: an effect is
+/// itself, a row alias (`Console`, `FS`) its expansion. A function
+/// "includes" an alias when it performs any effect of it.
+fn expand_query_labels(c: &Checked, names: Vec<String>) -> Vec<Vec<String>> {
+    let r = &c.resolved;
+    let m = r.entry_module();
+    names
+        .into_iter()
+        .map(|n| {
+            let Some(a) = r.lookup_row_alias(m, &Path::simple(n.clone(), crate::span::Span::new(0, 0))) else { return vec![n] };
+            let mut out = Vec::new();
+            let mut stack = vec![a];
+            let mut seen = HashSet::new();
+            while let Some(a) = stack.pop() {
+                if !seen.insert(a) {
+                    continue;
+                }
+                let info = r.row_alias(a);
+                for l in &info.row.labels {
+                    match r.lookup_row_alias(info.module, &l.name) {
+                        Some(b) => stack.push(b),
+                        None => out.push(l.name.name.clone()),
+                    }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -466,11 +513,11 @@ pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
     let digests = hash::digest_program(r);
     let trimmed = q.trim();
     let row_q = if let Some(rest) = trimmed.strip_prefix("exact") {
-        Some(RowQuery::Exact(parse_row_labels(rest)?))
+        Some(RowQuery::Exact(expand_query_labels(c, parse_row_labels(rest)?)))
     } else if let Some(rest) = trimmed.strip_prefix("subset") {
-        Some(RowQuery::Subset(parse_row_labels(rest)?))
+        Some(RowQuery::Subset(expand_query_labels(c, parse_row_labels(rest)?)))
     } else if trimmed.starts_with('!') {
-        Some(RowQuery::Includes(parse_row_labels(trimmed)?))
+        Some(RowQuery::Includes(expand_query_labels(c, parse_row_labels(trimmed)?)))
     } else {
         None
     };
@@ -482,13 +529,19 @@ pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
                     continue;
                 }
                 let Some((labels, poly)) = row_of(c, d) else { continue };
+                // Match by effect name: a shadowed user effect's label
+                // carries a `#id` suffix (and an instanced one an `@`) that
+                // queries never spell.
+                let labels: Vec<String> = labels.iter().map(|l| label_name(l).to_string()).collect();
+                let hits_all = |groups: &[Vec<String>]| groups.iter().all(|g| g.iter().any(|w| labels.contains(w)));
+                let within = |groups: &[Vec<String>]| labels.iter().all(|l| groups.iter().any(|g| g.contains(l)));
                 let ok = match &rq {
-                    RowQuery::Includes(want) => want.iter().all(|w| labels.contains(w)),
-                    RowQuery::Exact(want) => !poly && labels == *want,
+                    RowQuery::Includes(want) => hits_all(want),
+                    RowQuery::Exact(want) => !poly && hits_all(want) && within(want),
                     // Review N4: an effect-polymorphic function can perform
                     // whatever its caller allows, so it is not confined to a
                     // closed capability set.
-                    RowQuery::Subset(allowed) => !poly && labels.iter().all(|l| allowed.contains(l)),
+                    RowQuery::Subset(allowed) => !poly && within(allowed),
                 };
                 if ok {
                     hits.push(hit(c, &digests, d));

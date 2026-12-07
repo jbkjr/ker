@@ -115,6 +115,11 @@ pub struct Typed {
     /// Fable Twist C: call expression → error types `t` of `Throw[t]`
     /// labels converted to the declared `Throw[Error]` through `ToError[t]`.
     pub throw_conversions: HashMap<NodeId, Vec<Ty>>,
+    /// Fable Twist C witnesses: for each function whose declared row has
+    /// `Throw[Error]`, the exact error types `t` (in first-use order, no
+    /// repeats) its body converts through `ToError[t]`. Wave 3 lowers each
+    /// to one conversion handler at that function's boundary.
+    pub throw_witnesses: HashMap<DefId, Vec<Ty>>,
     /// Receiver dot-calls `x.f(args)` (call expression id) that are not
     /// field reads.
     pub dot_calls: HashMap<NodeId, DotCall>,
@@ -225,11 +230,20 @@ impl Typed {
     pub fn instance_for(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         let trait_info = r.trait_(tr);
         if trait_info.structural {
+            // An owner's hand-written impl replaces the derived instance.
+            if let Some(i) = self.explicit_instance(r, tr, ty) {
+                return Some(i);
+            }
             return if ty.contains_fn() { None } else { Some(Instance::Builtin) };
         }
         if builtin_instance(r, tr, ty).is_some() {
             return Some(Instance::Builtin);
         }
+        self.explicit_instance(r, tr, ty)
+    }
+
+    /// The user impl of `tr` whose head matches `ty`, if any.
+    fn explicit_instance(&self, r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Instance> {
         for imp in &r.impls {
             if imp.trait_id != Some(tr) {
                 continue;
@@ -242,6 +256,25 @@ impl Typed {
             }
         }
         None
+    }
+
+    /// Whether `ty` mentions (at its head too unless `below_head`) a type
+    /// whose owner replaced the derived core trait `tr` (`Eq`, `Ord`,
+    /// `Show`, ...) with a hand-written impl. The derived structural
+    /// runtime operations can't call such an impl yet.
+    pub fn mentions_core_override(&self, r: &Resolved, tr: TraitId, ty: &Ty, below_head: bool) -> bool {
+        let mut found = false;
+        let mut first = true;
+        ty.walk(&mut |t| {
+            let head = std::mem::replace(&mut first, false);
+            if found || (head && below_head) {
+                return;
+            }
+            if let Ty::Con(TyCon::Adt(_), _) = t {
+                found |= matches!(self.explicit_instance(r, tr, t), Some(Instance::Impl(..)));
+            }
+        });
+        found
     }
 
     /// Scheme of a value reference (for instance matching during lowering).
@@ -269,11 +302,28 @@ fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec<Ty>> {
         ("Iterator", Ty::Con(TyCon::Adt(_), _)) if std_adt == Some("Cursor") => Some(vec![]),
         ("Index" | "IndexSet", Ty::Con(TyCon::Array | TyCon::Map, _)) => Some(vec![]),
         ("Index" | "IndexSet", _) if matches!(std_adt, Some("Dict" | "SortedDict")) => Some(vec![]),
-        ("Num", Ty::Con(TyCon::Int | TyCon::Float, _)) => Some(vec![]),
-        ("Real", Ty::Con(TyCon::Float, _)) => Some(vec![]),
+        // Arithmetic (v0.2a): `+ - *` on every numeric scalar, unary `-` on
+        // the signed ones, `/` and `Real` only on floats (never `Div[Int]`:
+        // `7 / 2` stays `E_INT_DIV`), and literals at every numeric scalar.
+        ("Add" | "Sub" | "Mul" | "FromInt", Ty::Con(c, _)) if c.is_numeric() => Some(vec![]),
+        ("Neg", Ty::Con(c, _)) if c.is_numeric() && !c.is_unsigned() => Some(vec![]),
+        ("Div" | "Real" | "FromFloat", Ty::Con(TyCon::Float | TyCon::F32, _)) => Some(vec![]),
+        // Explicit overflow behavior on the fixed-width integers (`Int`'s
+        // `Checked`/`Saturating` are ordinary prelude impls).
+        ("Wrapping", Ty::Con(c, _)) if c.is_integer() => Some(vec![]),
+        ("Checked" | "Saturating", Ty::Con(c, _)) if c.is_integer() && *c != TyCon::Int => Some(vec![]),
         ("Concat", Ty::Con(TyCon::String, _)) => Some(vec![]),
         ("Concat", Ty::Con(TyCon::Array, _)) => Some(vec![]),
         _ => None,
+    }
+}
+
+/// A numeric literal, possibly negated (`3`, `2.5`, `-1`).
+fn is_num_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Unary(UnOp::Neg, x) => matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(_)),
+        _ => false,
     }
 }
 
@@ -359,6 +409,21 @@ enum Origin {
 const MAX_GOAL_DEPTH: usize = 256;
 /// ... and the most goals it expands for one constraint.
 const MAX_GOAL_STEPS: usize = 4096;
+
+/// A polymorphic numeric literal (`3` is `from_int(3)`, `2.5` is
+/// `from_float(2.5)`) awaiting its type: an `OpGoal` that is solved once the
+/// definition is checked, so `3.0 * x * x - 2.0 * x + 1.0` works at `Float`
+/// and at a user `Dual` alike. Unconstrained literals default to `Int`
+/// (`Float` when any float literal shares the type); variables are never
+/// coerced.
+#[derive(Clone, Debug)]
+struct LitGoal {
+    id: NodeId,
+    ty: Ty,
+    float: bool,
+    span: Span,
+    source: SourceId,
+}
 
 #[derive(Clone, Debug)]
 struct Wanted {
@@ -484,6 +549,17 @@ pub struct Infer<'r> {
     scope: Vec<(NodeId, String)>,
     // Per-SCC state.
     wanted: Vec<Wanted>,
+    /// Numeric literals whose type is not yet known to be `Int`/`Float`,
+    /// settled at the end of each definition (see [`Self::finish_literals`]).
+    lit_goals: Vec<LitGoal>,
+    /// The literal (or negated literal) about to be checked as an operand
+    /// of `+ - * /` or unary `-`: only there does a literal whose type is
+    /// still unknown become a deferred goal (an `OpGoal`); elsewhere it is
+    /// `Int`/`Float` at once, as before.
+    op_literal: Option<NodeId>,
+    /// The declared effect row of the named function being checked (Twist
+    /// C converts `Throw[t]` to `Throw[Error]` only into this row).
+    boundary_row: Option<Ty>,
     matches: Vec<PendingMatch<'r>>,
     irrefutable: Vec<PendingIrrefutable<'r>>,
     holes: Vec<HoleRec>,
@@ -567,6 +643,9 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         givens: Vec::new(),
         scope: Vec::new(),
         wanted: Vec::new(),
+        lit_goals: Vec::new(),
+        op_literal: None,
+        boundary_row: None,
         matches: Vec::new(),
         irrefutable: Vec::new(),
         holes: Vec::new(),
@@ -1876,10 +1955,14 @@ impl<'r> Infer<'r> {
         let r = self.r;
         self.enter_def(d);
         let di = r.def(d).clone();
+        self.boundary_row = None;
         match di.kind {
             DefKind::Fn | DefKind::ImplMethod => {
                 let f = r.fn_decl(d).unwrap();
                 let Some(sig) = self.sigs.get(&d).cloned() else { return };
+                if f.row.is_some() {
+                    self.boundary_row = Some(sig.row.clone());
+                }
                 self.tvs = sig.scope.clone();
                 self.givens = self.with_supers(sig.givens.clone());
                 self.pred_givens = sig.preds.clone();
@@ -1906,6 +1989,7 @@ impl<'r> Infer<'r> {
                 self.fn_body(f, &sig.params, &sig.ret, DivKey::Def(d));
                 self.resolve_tail_goals();
                 self.check_pending_preds();
+                self.finish_literals();
                 self.div_infer = false;
                 self.total = false;
                 if let Some(reason) = self.div.get(&DivKey::Def(d)) {
@@ -1920,6 +2004,7 @@ impl<'r> Infer<'r> {
                 self.expr(&l.value, Some(&t));
                 self.resolve_tail_goals();
                 self.check_pending_preds();
+                self.finish_literals();
                 self.out.def_types.insert(d, t);
             }
             DefKind::Test => {
@@ -1929,6 +2014,7 @@ impl<'r> Infer<'r> {
                 self.block(&t.body, None);
                 self.resolve_tail_goals();
                 self.check_pending_preds();
+                self.finish_literals();
                 self.out.def_types.insert(d, Ty::unit());
             }
             DefKind::Prop => {
@@ -1950,6 +2036,7 @@ impl<'r> Infer<'r> {
                 self.block(&p.body, Some(&Ty::bool()));
                 self.resolve_tail_goals();
                 self.check_pending_preds();
+                self.finish_literals();
                 self.out.def_types.insert(d, Ty::Fn(params, Box::new(Ty::bool()), Box::new(Ty::RowEmpty)));
             }
             _ => {}
@@ -2185,6 +2272,19 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// Whether checking is directly in a named function's body: the nearest
+    /// function context is the definition itself, not a lambda or a local
+    /// `fn`.
+    fn at_fn_boundary(&self) -> bool {
+        self.boundary_row.is_some()
+            && self
+                .ctx
+                .iter()
+                .rev()
+                .find(|c| matches!(c, EffCtx::Fn { .. } | EffCtx::Lambda))
+                .is_some_and(|c| matches!(c, EffCtx::Fn { local: false, .. }))
+    }
+
     /// Row weakening `row <= ambient` with effect elaboration (PLAN_V1
     /// §1.2): labels match by three-valued matching (identical, apart or
     /// undetermined); a repeated label contracts onto one ambient label
@@ -2242,14 +2342,30 @@ impl<'r> Infer<'r> {
                     }
                     continue;
                 }
-                // Fable Twist C: `Throw[t]` where the ambient row declares
-                // `Throw[Error]` converts through `ToError[t]`.
-                if Some(l) == throw_label.as_ref() && args.len() == 1 && error_ty.is_some() && cands.iter().any(|j| al[*j].1.len() == 1 && self.s.zonk(&al[*j].1[0]) == *error_ty.as_ref().unwrap()) {
+                // Fable Twist C: `Throw[t]` converts through `ToError[t]`
+                // only at a named function's boundary: directly in its body
+                // (not in a lambda or local `fn`, whose throws may escape
+                // it), into the `Throw[Error]` its declared row carries (not
+                // one an inner `handle` adds).
+                let at_boundary = self.at_fn_boundary();
+                let own_from = self.boundary_row.as_ref().map(|b| al.len().saturating_sub(self.s.zonk(b).row_parts().0.len()));
+                let converts = at_boundary
+                    && Some(l) == throw_label.as_ref()
+                    && args.len() == 1
+                    && error_ty.is_some()
+                    && own_from.is_some_and(|from| cands.iter().any(|j| *j >= from && al[*j].1.len() == 1 && self.s.zonk(&al[*j].1[0]) == *error_ty.as_ref().unwrap()));
+                if converts {
                     if let Some(te) = self.r.trait_named("ToError") {
                         self.wanted.push(Wanted { tr: te, ty: args[0].clone(), span, source: self.source, origin: Origin::Use("converting to the declared `Throw[Error]`".into()) });
                     }
                     if let Some(id) = call {
                         self.out.throw_conversions.entry(id).or_default().push(args[0].clone());
+                    }
+                    if let Some(d) = self.def {
+                        let ws = self.out.throw_witnesses.entry(d).or_default();
+                        if !ws.contains(&args[0]) {
+                            ws.push(args[0].clone());
+                        }
                     }
                     continue;
                 }
@@ -2369,8 +2485,12 @@ impl<'r> Infer<'r> {
         let ctx = self.ctx.last().cloned();
         let explain = |l: &str| -> &'static str {
             match l {
-                "Console" => "prints or reads text",
-                "FS" => "reads or writes files",
+                "Stdout" => "prints text",
+                "Stderr" => "prints to standard error",
+                "Stdin" => "reads input",
+                "ReadFS" => "reads files",
+                "WriteFS" => "writes files",
+                "RuntimeStats" => "reads the runtime's allocation counters",
                 "Clock" => "reads the clock",
                 "Rand" => "uses randomness",
                 "Diverge" => "might not terminate",
@@ -2569,8 +2689,13 @@ impl<'r> Infer<'r> {
     fn expr_inner(&mut self, e: &'r Expr, expected: Option<&Ty>) -> Ty {
         let r = self.r;
         match &e.kind {
-            ExprKind::Int(_) => Ty::int(),
-            ExprKind::Float(_) => Ty::float(),
+            ExprKind::Int(_) => self.literal(e, false, expected),
+            ExprKind::BigInt(digits) => {
+                let d = self.error("E_INT_LITERAL_RANGE", e.span, crate::parser::big_int_message(digits));
+                d.hint = Some("Arbitrary-precision integers (`BigInt`) land in a later release; the literal's exact digits are kept for them.".into());
+                Ty::int()
+            }
+            ExprKind::Float(_) => self.literal(e, true, expected),
             ExprKind::Str(_) => Ty::string(),
             ExprKind::Bool(_) => Ty::bool(),
             ExprKind::Unit => Ty::unit(),
@@ -2630,8 +2755,11 @@ impl<'r> Infer<'r> {
             }
             ExprKind::Unary(UnOp::Neg, x) => {
                 let t = self.expected_or_fresh(expected);
+                if self.op_literal == Some(e.id) && is_num_literal(x) {
+                    self.op_literal = Some(x.id);
+                }
                 self.expr(x, Some(&t));
-                self.trait_op(e, "Num", 3, &t, Origin::BinOp { op: BinOp::Sub, expr: e.span, lhs: x.span, rhs: x.span });
+                self.trait_op(e, "Neg", 0, &t, Origin::BinOp { op: BinOp::Sub, expr: e.span, lhs: x.span, rhs: x.span });
                 t
             }
             ExprKind::Binary(op, l, rhs) => self.binary(e, *op, l, rhs, expected),
@@ -3092,10 +3220,123 @@ impl<'r> Infer<'r> {
         ok
     }
 
+    /// An integer (`float: false`) or float literal. Its type is `Int` /
+    /// `Float` when the expected type already says so (or rules numbers out,
+    /// so the mismatch is reported here as before); otherwise it is open and
+    /// recorded as a [`LitGoal`].
+    fn literal(&mut self, e: &'r Expr, float: bool, expected: Option<&Ty>) -> Ty {
+        let base = if float { Ty::float() } else { Ty::int() };
+        let Some(exp) = expected else { return base };
+        match self.s.shallow(exp) {
+            Ty::Con(TyCon::Int, _) if !float => base,
+            Ty::Con(TyCon::Float, _) if float => base,
+            Ty::Error => base,
+            // Another numeric scalar: a builtin conversion (`1` at `Float`).
+            t @ Ty::Con(c, _) if c.is_numeric() && (!float || c.is_float()) => {
+                self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
+                t
+            }
+            // A data type with a `FromInt`/`FromFloat` impl.
+            t @ Ty::Con(TyCon::Adt(_), _) => {
+                let tr = self.r.trait_named(if float { "FromFloat" } else { "FromInt" });
+                if tr.is_some_and(|tr| self.has_instance(tr, &t)) {
+                    self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
+                    t
+                } else {
+                    base
+                }
+            }
+            // A type parameter: converted through its `FromInt`/`FromFloat`
+            // bound (without one, `finish_literals` reports the mismatch
+            // and suggests the bound).
+            t @ Ty::Rigid(_) => {
+                self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
+                t
+            }
+            Ty::Var(_) if self.op_literal == Some(e.id) => {
+                let t = self.s.fresh_ty();
+                self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
+                t
+            }
+            // Strings, arrays, functions...: not numbers at all (and a
+            // literal outside an operator, at a type nothing knows yet, is
+            // `Int`/`Float`).
+            _ => base,
+        }
+    }
+
+    /// Whether the current definition's bounds give `FromInt[t]` (or
+    /// `FromFloat[t]`) for the type parameter `t`.
+    fn literal_given(&self, float: bool, t: &Ty) -> bool {
+        let Some(tr) = self.r.trait_named(if float { "FromFloat" } else { "FromInt" }) else { return false };
+        self.givens.iter().any(|(gt, gty)| *gt == tr && self.s.zonk(gty) == *t)
+    }
+
+    /// Settle this definition's numeric literals: default each still-open
+    /// literal type (`Float` if any float literal shares it, else `Int`),
+    /// then require `FromInt[t]` / `FromFloat[t]` wherever a literal ended
+    /// up at a type other than its own, recording the conversion (an
+    /// `OpGoal` instance the lowering resolves like any method use).
+    fn finish_literals(&mut self) {
+        let goals = std::mem::take(&mut self.lit_goals);
+        if goals.is_empty() {
+            return;
+        }
+        let mut float_vars: HashSet<u32> = HashSet::new();
+        for g in &goals {
+            if let (Ty::Var(v), true) = (self.s.shallow(&g.ty), g.float) {
+                float_vars.insert(v);
+            }
+        }
+        for g in &goals {
+            if let Ty::Var(v) = self.s.shallow(&g.ty) {
+                let d = if float_vars.contains(&v) { Ty::float() } else { Ty::int() };
+                let _ = self.s.unify(&Ty::Var(v), &d);
+            }
+        }
+        let (Some(from_int), Some(from_float)) = (self.r.trait_named("FromInt"), self.r.trait_named("FromFloat")) else { return };
+        let saved_source = self.source;
+        let mut residual = Vec::new();
+        let mut proved = HashSet::new();
+        for g in goals {
+            let t = self.s.zonk(&g.ty);
+            let base_matches = matches!((&t, g.float), (Ty::Con(TyCon::Int, _), false) | (Ty::Con(TyCon::Float, _), true));
+            if base_matches || t == Ty::Error {
+                continue;
+            }
+            self.source = g.source;
+            let numeric_ok = match &t {
+                Ty::Con(c, _) if c.is_numeric() => !g.float || c.is_float(),
+                Ty::Con(TyCon::Adt(_), _) => true,
+                Ty::Rigid(_) => self.literal_given(g.float, &t),
+                _ => false,
+            };
+            if !numeric_ok {
+                let what = if g.float { "a float literal" } else { "an integer literal" };
+                let shown = self.show(&t);
+                let msg = format!("This is {}, but it is used as a `{}`.", what, shown);
+                let rigid = matches!(t, Ty::Rigid(_));
+                let d = self.error("E_TYPE_MISMATCH", g.span, msg);
+                d.expected = Some(shown.clone());
+                d.actual = Some(if g.float { "Float".into() } else { "Int".into() });
+                if rigid {
+                    d.hint = Some(format!("A literal works at a type parameter with the bound `where {}[{}]`.", if g.float { "FromFloat" } else { "FromInt" }, shown));
+                }
+                continue;
+            }
+            let (tr, lit_ty) = if g.float { (from_float, Ty::float()) } else { (from_int, Ty::int()) };
+            self.out.insts.insert(g.id, Inst { target: Target::Value(ValueRef::Method(tr, 0)), ty: Ty::Fn(vec![lit_ty], Box::new(t.clone()), Box::new(Ty::RowEmpty)) });
+            let what = if g.float { "this float literal" } else { "this integer literal" };
+            self.solve_one(Wanted { tr, ty: t, span: g.span, source: g.source, origin: Origin::Use(what.into()) }, &mut residual, &mut proved);
+        }
+        self.wanted.extend(residual);
+        self.source = saved_source;
+    }
+
     fn trait_op(&mut self, e: &'r Expr, trait_name: &str, method: u32, t: &Ty, origin: Origin) {
         let Some(tr) = self.r.trait_named(trait_name) else { return };
-        let fty = match method {
-            3 if trait_name == "Num" => Ty::Fn(vec![t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty)),
+        let fty = match trait_name {
+            "Neg" => Ty::Fn(vec![t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty)),
             _ => Ty::Fn(vec![t.clone(), t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty)),
         };
         self.out.insts.insert(e.id, Inst { target: Target::Value(ValueRef::Method(tr, method)), ty: fty });
@@ -3129,14 +3370,42 @@ impl<'r> Infer<'r> {
             }
             BinOp::Concat | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 let t = self.expected_or_fresh(expected);
-                self.expr(l, Some(&t));
-                self.expr(rhs, Some(&t));
+                let arith = op != BinOp::Concat;
+                let goals_before = self.lit_goals.len();
+                for x in [l, rhs] {
+                    if arith && is_num_literal(x) {
+                        self.op_literal = Some(x.id);
+                    }
+                    self.expr(x, Some(&t));
+                    self.op_literal = None;
+                }
+                // `1 + "a"`: the literal left operand stayed open and the
+                // right one made it a non-number. Blame the right operand,
+                // as when the literal was `Int` outright.
+                if arith && is_num_literal(l) && !is_num_literal(rhs) && self.lit_goals.len() == goals_before + 1 {
+                    let (float, gty) = (self.lit_goals[goals_before].float, self.lit_goals[goals_before].ty.clone());
+                    let base = if float { Ty::float() } else { Ty::int() };
+                    let not_a_number = match self.s.shallow(&gty) {
+                        Ty::Var(_) | Ty::Rigid(_) | Ty::Error => false,
+                        Ty::Con(c, _) if c.is_numeric() => false,
+                        t @ Ty::Con(TyCon::Adt(_), _) => {
+                            let tr = self.r.trait_named(if float { "FromFloat" } else { "FromInt" });
+                            !tr.is_some_and(|tr| self.has_instance(tr, &t))
+                        }
+                        _ => true,
+                    };
+                    if not_a_number {
+                        let actual = self.s.zonk(&gty);
+                        self.lit_goals.pop();
+                        self.unify_at(&base, &actual, rhs.span);
+                    }
+                }
                 let (tr, m) = match op {
                     BinOp::Concat => ("Concat", 0),
-                    BinOp::Add => ("Num", 0),
-                    BinOp::Sub => ("Num", 1),
-                    BinOp::Mul => ("Num", 2),
-                    _ => ("Real", 0),
+                    BinOp::Add => ("Add", 0),
+                    BinOp::Sub => ("Sub", 0),
+                    BinOp::Mul => ("Mul", 0),
+                    _ => ("Div", 0),
                 };
                 self.trait_op(e, tr, m, &t, origin);
                 t
@@ -3176,6 +3445,7 @@ impl<'r> Infer<'r> {
                     Some("List") => Some("list"),
                     Some("Option") => Some("option"),
                     Some("Result") => Some("result"),
+                    Some("Range") => Some("range"),
                     _ => None,
                 };
                 let target = sub.and_then(|s| r.std_sub(s)?.values.get(&p.name).copied()).unwrap_or(v);
@@ -3320,7 +3590,10 @@ impl<'r> Infer<'r> {
             let msg = format!("The `{}` capability can't escape the `{}` call that opened it.", eff_name, bn);
             self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some("Return plain data from the callback.".into());
         }
-        let fs_row = Ty::RowExt("FS".into(), vec![], Box::new(row));
+        // Opening a read directory reads the file system; opening a write
+        // directory writes it (reading never requires `WriteFS`).
+        let fs_label = if bn == "open_write_dir" { "WriteFS" } else { "ReadFS" };
+        let fs_row = Ty::RowExt(fs_label.into(), vec![], Box::new(row));
         let fty = Ty::Fn(vec![Ty::string(), cb], Box::new(ret.clone()), Box::new(fs_row.clone()));
         self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
         self.out.expr_types.insert(callee.id, fty);
@@ -3846,10 +4119,10 @@ impl<'r> Infer<'r> {
         self.expr(value, Some(&cur));
         if let Some(op) = op {
             let (trn, bop) = match op {
-                AssignOp::Add => ("Num", BinOp::Add),
-                AssignOp::Sub => ("Num", BinOp::Sub),
-                AssignOp::Mul => ("Num", BinOp::Mul),
-                AssignOp::Div => ("Real", BinOp::Div),
+                AssignOp::Add => ("Add", BinOp::Add),
+                AssignOp::Sub => ("Sub", BinOp::Sub),
+                AssignOp::Mul => ("Mul", BinOp::Mul),
+                AssignOp::Div => ("Div", BinOp::Div),
             };
             if let Some(tr) = r.trait_named(trn) {
                 self.wanted.push(Wanted { tr, ty: cur, span, source: self.source, origin: Origin::Compound { op: bop, span } });
@@ -4008,6 +4281,11 @@ impl<'r> Infer<'r> {
         }
         for w in &self.wanted {
             self.s.free_vars(&w.ty, &mut esc);
+        }
+        // A literal's type is settled (defaulted) with its definition, never
+        // generalized.
+        for g in &self.lit_goals {
+            self.s.free_vars(&g.ty, &mut esc);
         }
         for t in self.tvs.values() {
             self.s.free_vars(t, &mut esc);
@@ -4526,6 +4804,11 @@ impl<'r> Infer<'r> {
         let r = self.r;
         let ti = r.trait_(tr);
         if ti.structural {
+            if let Ty::Con(TyCon::Adt(_), _) = t {
+                if let Some(goals) = self.explicit_goals(tr, t) {
+                    return Ok(goals);
+                }
+            }
             return match t {
                 Ty::Con(TyCon::Adt(tid), args) => {
                     // Honest `opaque`: outside its module an opaque type
@@ -4548,6 +4831,13 @@ impl<'r> Infer<'r> {
         if let Some(subs) = builtin_instance(r, tr, t) {
             return Ok(subs.into_iter().map(|x| (tr, x)).collect());
         }
+        self.explicit_goals(tr, t).ok_or(())
+    }
+
+    /// The bounds of the user impl of `tr` matching `t` (unifying with its
+    /// head), or `None` when no impl matches.
+    fn explicit_goals(&mut self, tr: TraitId, t: &Ty) -> Option<Vec<(TraitId, Ty)>> {
+        let r = self.r;
         for imp in &r.impls {
             if imp.trait_id != Some(tr) {
                 continue;
@@ -4557,11 +4847,11 @@ impl<'r> Infer<'r> {
             let h = head.ty.instantiate(&args);
             let saved = self.s.clone();
             if self.s.unify(&h, t).is_ok() {
-                return Ok(head.bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect());
+                return Some(head.bounds.iter().map(|(bt, b)| (*bt, b.instantiate(&args))).collect());
             }
             self.s = saved;
         }
-        Err(())
+        None
     }
 
     /// Simplify wanted constraints; keep those stuck on unification variables.
@@ -4750,7 +5040,8 @@ impl<'r> Infer<'r> {
                 format!("`{}` doesn't work on `{}`: there is no `{}[{}]`.", op.as_str(), tn, trn, tn),
                 match trn.as_str() {
                     "Concat" => "`++` joins Strings, Arrays and Lists. Use `show(x)` to turn other values into text.",
-                    "Num" => "Arithmetic works on Int, Float and types with an `impl Num` (elementwise array math is `array::scale`, `array::dot`, `array::sum`).",
+                    "Add" | "Sub" | "Mul" | "Neg" => "Arithmetic works on Int, Float, the fixed-width scalars and types with an `impl Add`/`Sub`/`Mul`/`Neg` (elementwise array math is `array::scale`, `array::dot`, `array::sum`).",
+                    "Div" => "`/` is real division: it works on Float, F32 and types with an `impl Div`.",
                     _ => "Implement the trait for this type, or convert the value.",
                 },
             ),
@@ -4772,8 +5063,8 @@ impl<'r> Infer<'r> {
                     continue;
                 }
                 let default = match self.r.trait_(w.tr).name.as_str() {
-                    "Num" => Ty::int(),
-                    "Real" => Ty::float(),
+                    "Add" | "Sub" | "Mul" | "Neg" | "FromInt" => Ty::int(),
+                    "Div" | "Real" | "FromFloat" => Ty::float(),
                     "Concat" => Ty::string(),
                     _ => Ty::unit(),
                 };
@@ -4789,6 +5080,7 @@ impl<'r> Infer<'r> {
     // SCC completion
 
     fn finish_scc(&mut self, scc: &[DefId]) {
+        self.finish_literals();
         self.retry_assoc();
         self.solve();
         self.retry_assoc();
@@ -5270,7 +5562,7 @@ impl<'r> Infer<'r> {
                         .filter(|l| l != DIVERGE && !r.effect_by_label(l).map(|e| r.effect(e).host).unwrap_or(false))
                         .collect();
                     if !bad.is_empty() {
-                        let msg = format!("`main` performs {} but nothing handles it. Only Console, FS, Clock, Rand (and Div) are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
+                        let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand and RuntimeStats (and Div) are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
                         self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
                     }
                 }

@@ -831,3 +831,95 @@ fn new_forms_check_and_are_clean_unsupported_runtime_errors_until_wave_3() {
         assert!(errs.iter().any(|d| d.code == "E_UNSUPPORTED_RUNTIME"), "{} ({}): {:?}", src, what, errs.iter().map(|d| &d.code).collect::<Vec<_>>());
     }
 }
+
+// ===========================================================================
+// Wave 2C-2 pre-freeze seams: shebang, field/variant attributes, integer
+// literals beyond `i64`.
+
+fn module_hash_of(src: &str) -> String {
+    let c = driver::check_str("h.ker", src);
+    assert!(c.ok(), "{}", c.render());
+    hash::module_hash(&c.resolved, c.resolved.entry_module(), &hash::digest_program(&c.resolved))
+}
+
+#[test]
+fn a_leading_shebang_is_trivia() {
+    let src = "#!/usr/bin/env ker run\nfn main() -> Int { 1 }\n";
+    assert_tiles(src);
+    assert_eq!(toks(src)[0], Tok::Kw(Kw::Fn));
+    parse_ok(src);
+    let c = driver::check_str("s.ker", src);
+    assert!(c.ok(), "{}", c.render());
+    // The formatter keeps it, first.
+    canonical("#!/usr/bin/env ker run\nfn main() -> Int {\n  1\n}\n");
+    assert!(fmt(src).starts_with("#!/usr/bin/env ker run\n"));
+    // Only at offset 0: elsewhere `#!` is not a comment.
+    assert!(!error_codes("fn main() -> Int { 1 }\n#!/usr/bin/env ker\n").is_empty());
+    assert!(!error_codes(" #!/usr/bin/env ker\nfn main() -> Int { 1 }\n").is_empty());
+    // A shebang-only file is an empty module.
+    assert!(parse_ok("#!/usr/bin/env ker").items.is_empty());
+}
+
+#[test]
+fn fields_and_variants_take_attributes() {
+    let src = "struct User {\n  @codec(rename = \"user_id\") id: Int,\n  @deprecated name: String,\n  @doc(\"a\", -1, 2.5, flag) age: Int,\n}\n\ntype Shape = @tag(1) Circle(Float) | @tag(2) Rect { w: Float, h: Float } | Empty\n";
+    let m = parse_ok(src);
+    let ItemKind::Struct(st) = &m.items[0].kind else { panic!("{:?}", m.items[0].kind) };
+    let id = &st.fields[0];
+    assert_eq!(id.attrs.len(), 1);
+    assert_eq!(id.attrs[0].name, "codec");
+    let args = id.attrs[0].args.as_ref().unwrap();
+    assert_eq!(args[0].key.as_deref(), Some("rename"));
+    assert_eq!(args[0].value, "\"user_id\"");
+    assert_eq!(st.fields[1].attrs[0].name, "deprecated");
+    assert!(st.fields[1].attrs[0].args.is_none());
+    let vals: Vec<&str> = st.fields[2].attrs[0].args.as_ref().unwrap().iter().map(|a| a.value.as_str()).collect();
+    assert_eq!(vals, ["\"a\"", "-1", "2.5", "flag"]);
+    // The span covers the attribute too.
+    assert!(src[id.span.start..id.span.end].starts_with("@codec"), "{:?}", &src[id.span.start..id.span.end]);
+    let ItemKind::Type(t) = &m.items[1].kind else { panic!() };
+    assert_eq!(t.variants[0].attrs[0].to_text(), "@tag(1)");
+    assert_eq!(t.variants[1].attrs[0].to_text(), "@tag(2)");
+    assert!(t.variants[2].attrs.is_empty());
+    // Canonical formatting keeps them; they check (no semantics yet).
+    canonical(src);
+    let c = driver::check_str("a.ker", src);
+    assert!(c.ok(), "{}", c.render());
+    // An attribute needs a name.
+    assert!(!error_codes("struct U {\n  @ id: Int,\n}\n").is_empty());
+}
+
+#[test]
+fn field_attributes_hash_only_when_present() {
+    let plain = "struct User {\n  id: Int,\n}\n";
+    let with = "struct User {\n  @codec(rename = \"user_id\") id: Int,\n}\n";
+    let other = "struct User {\n  @codec(rename = \"uid\") id: Int,\n}\n";
+    assert_ne!(module_hash_of(plain), module_hash_of(with));
+    assert_ne!(module_hash_of(with), module_hash_of(other));
+    // Formatting does not change the meaning.
+    assert_eq!(module_hash_of(with), module_hash_of(&fmt(with)));
+}
+
+#[test]
+fn integer_literals_beyond_i64_keep_their_text() {
+    let e = tail_of("123456789012345678901234567890");
+    assert!(matches!(&e.kind, ExprKind::BigInt(d) if d == "123456789012345678901234567890"), "{:?}", e.kind);
+    // Underscores are separators.
+    let e = tail_of("18_446_744_073_709_551_616");
+    assert!(matches!(&e.kind, ExprKind::BigInt(d) if d == "18446744073709551616"), "{:?}", e.kind);
+    // `i64::MIN` is a negated literal that folds.
+    let e = tail_of("-9223372036854775808");
+    assert!(matches!(e.kind, ExprKind::Int(i64::MIN)), "{:?}", e.kind);
+    assert!(matches!(tail_of("9223372036854775807").kind, ExprKind::Int(i64::MAX)));
+    // The formatter prints the digits back.
+    canonical("fn f() {\n  123456789012345678901234567890\n}\n");
+    // Checking rejects it (until a big-integer type exists), with a hint.
+    let c = driver::check_str("b.ker", "fn f() -> Int { 9223372036854775808 }\n");
+    let d = c.errors().find(|d| d.code == "E_INT_LITERAL_RANGE").unwrap_or_else(|| panic!("{}", c.render()));
+    assert!(d.hint.is_some());
+    let c = driver::check_str("b.ker", "fn f() -> Int { -9223372036854775808 }\n");
+    assert!(c.ok(), "{}", c.render());
+    // In a pattern only `i64::MIN` is allowed.
+    parse_ok("fn f(x: Int) -> Int { match x { -9223372036854775808 => 0, _ => 1 } }\n");
+    assert!(!error_codes("fn f(x: Int) -> Int { match x { 99999999999999999999 => 0, _ => 1 } }\n").is_empty());
+}

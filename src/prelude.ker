@@ -9,20 +9,44 @@ pub type Result[a, e] = Ok(a) | Err(e)
 
 pub type List[a] = Nil | Cons(a, List[a])
 
-/// Text input and output. The `bench_*` operations report runtime
-/// allocation statistics (used by benchmarks).
-pub effect Console {
+/// Standard output.
+pub effect Stdout {
   println(s: String) -> Unit,
   print(s: String) -> Unit,
-  read_line() -> String,
-  bench_reset_stats() -> Unit,
-  bench_report_stats(label: String) -> Unit,
 }
 
-/// File system access.
-pub effect FS {
+/// Standard error.
+pub effect Stderr {
+  eprintln(s: String) -> Unit,
+  eprint(s: String) -> Unit,
+}
+
+/// Standard input.
+pub effect Stdin {
+  read_line() -> String,
+}
+
+/// Text input and output: a row alias (a set of effects), so `! {Console}`
+/// grants all three streams and a handler handles each one separately.
+pub row Console = {Stdout, Stderr, Stdin}
+
+/// Reading files.
+pub effect ReadFS {
   read_file(path: String) -> String,
+}
+
+/// Creating and replacing files.
+pub effect WriteFS {
   write_file(path: String, content: String) -> Unit,
+}
+
+/// File system access: a row alias, so reading never requires `WriteFS`.
+pub row FS = {ReadFS, WriteFS}
+
+/// Runtime allocation counters (`std::runtime_stats`), used by benchmarks.
+pub effect RuntimeStats {
+  bench_reset_stats() -> Unit,
+  bench_report_stats(label: String) -> Unit,
 }
 
 /// Wall-clock time.
@@ -36,18 +60,129 @@ pub effect Rand {
   rand_int(lo: Int, hi: Int) -> Int,
 }
 
-/// Number-like types: `+`, `-`, `*` and unary `-` (pure and `@total`).
-/// There is no `Num[Array[a]]`: elementwise arithmetic lives in `array::*`.
-pub trait Num[a] {
+// ---------------------------------------------------------------------------
+// Arithmetic (v0.2a): one pure, `@total` single-parameter trait per
+// operator. `Int` and the fixed-width integers have `+ - *` (and unary `-`
+// when signed) but never `/`: `7 / 2` is `E_INT_DIV`. There is no
+// `Add[Array[a]]`: elementwise arithmetic lives in `array::*`.
+//
+// Numeric literals are polymorphic: `3` is `from_int(3)` and `2.5` is
+// `from_float(2.5)` at whatever type the context needs, so
+// `3.0 * x * x - 2.0 * x + 1.0` runs at `Float` and at a user `Dual`. A
+// literal nothing constrains defaults to `Int` (`Float` for a float
+// literal); variables are never converted.
+
+/// `x + y`.
+pub trait Add[a] {
   @total fn add(x: a, y: a) -> a
+}
+
+/// `x - y`.
+pub trait Sub[a] {
   @total fn sub(x: a, y: a) -> a
+}
+
+/// `x * y`.
+pub trait Mul[a] {
   @total fn mul(x: a, y: a) -> a
+}
+
+/// `x / y`: real division (`Float`, `F32` and user types; never `Int`).
+pub trait Div[a] {
+  @total fn div(x: a, y: a) -> a
+}
+
+/// Unary `-x`.
+pub trait Neg[a] {
   @total fn neg(x: a) -> a
 }
 
-/// Types with real division: `/`.
-pub trait Real[a] {
-  @total fn div(x: a, y: a) -> a
+/// Real numbers: field arithmetic plus the elementary functions.
+pub trait Real[a] : Add[a], Sub[a], Mul[a], Div[a], Neg[a] {
+  @total fn sqrt(x: a) -> a
+  @total fn exp(x: a) -> a
+  @total fn log(x: a) -> a
+}
+
+/// Integer literals at type `a`: `3` means `from_int(3)`.
+pub trait FromInt[a] {
+  @total fn from_int(n: Int) -> a
+}
+
+/// Float literals at type `a`: `2.5` means `from_float(2.5)`.
+pub trait FromFloat[a] {
+  @total fn from_float(x: Float) -> a
+}
+
+// Fixed-width integers (`Int`/`I64`, `I8`, `I16`, `I32`, `U8`, `U16`,
+// `U32`, `U64`): `+ - *` trap on overflow; these make the alternative
+// explicit. (The non-`Int` widths type-check in v0.2a and run in Wave 3.)
+
+/// Two's-complement arithmetic that wraps around (never traps).
+pub trait Wrapping[a] {
+  @total fn wrapping_add(x: a, y: a) -> a
+  @total fn wrapping_sub(x: a, y: a) -> a
+  @total fn wrapping_mul(x: a, y: a) -> a
+}
+
+/// Arithmetic that returns `None` instead of overflowing.
+pub trait Checked[a] {
+  @total fn checked_add(x: a, y: a) -> Option[a]
+  @total fn checked_sub(x: a, y: a) -> Option[a]
+  @total fn checked_mul(x: a, y: a) -> Option[a]
+}
+
+/// Arithmetic that clamps to the type's range instead of overflowing.
+pub trait Saturating[a] {
+  @total fn saturating_add(x: a, y: a) -> a
+  @total fn saturating_sub(x: a, y: a) -> a
+  @total fn saturating_mul(x: a, y: a) -> a
+}
+
+impl Checked[Int] {
+  fn checked_add(x, y) {
+    let s = wrapping_add(x, y);
+    if (x >= 0) == (y >= 0) && (s >= 0) != (x >= 0) { None } else { Some(s) }
+  }
+
+  fn checked_sub(x, y) {
+    let d = wrapping_sub(x, y);
+    if (x >= 0) != (y >= 0) && (d >= 0) != (x >= 0) { None } else { Some(d) }
+  }
+
+  fn checked_mul(x, y) {
+    if x == 0 || y == 0 {
+      Some(0)
+    } else if (x == -1 && y == -9223372036854775808) || (y == -1 && x == -9223372036854775808) {
+      None
+    } else {
+      let p = wrapping_mul(x, y);
+      if quot(p, y) == x { Some(p) } else { None }
+    }
+  }
+}
+
+impl Saturating[Int] {
+  fn saturating_add(x, y) {
+    match checked_add(x, y) {
+      Some(s) => s,
+      None => if x < 0 { -9223372036854775808 } else { 9223372036854775807 },
+    }
+  }
+
+  fn saturating_sub(x, y) {
+    match checked_sub(x, y) {
+      Some(d) => d,
+      None => if x < 0 { -9223372036854775808 } else { 9223372036854775807 },
+    }
+  }
+
+  fn saturating_mul(x, y) {
+    match checked_mul(x, y) {
+      Some(p) => p,
+      None => if (x < 0) != (y < 0) { -9223372036854775808 } else { 9223372036854775807 },
+    }
+  }
 }
 
 /// Types that can be joined with `++`.
@@ -714,23 +849,189 @@ pub cap effect WriteDir {
   write_at(path: String, content: String) -> Unit,
 }
 
-/// Read a whole file as text.
-fn fs__read_text(path: String) -> String ! {FS, Throw[IoError]} {
+/// Read a whole file as text (reading never requires `WriteFS`).
+fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
   read_file(path)
 }
 
 /// Read a whole file as text, returning I/O failures as values.
-fn fs__try_read_text(path: String) -> Result[String, IoError] ! {FS} {
-  Ok(read_file(path))
+fn fs__try_read_text(path: String) -> Result[String, IoError] ! {ReadFS} {
+  attempt(fn() { fs__read_text(path) })
 }
 
 // ---------------------------------------------------------------------------
-// `std::runtime_stats`: allocation counters for benchmarks.
+// `std::runtime_stats`: allocation counters for benchmarks, a host effect of
+// their own (`RuntimeStats`), outside `Console`.
 
-fn runtime_stats__reset() -> Unit ! {Console} {
+/// Restart the allocation counters.
+fn runtime_stats__reset() -> Unit ! {RuntimeStats} {
   bench_reset_stats()
 }
 
-fn runtime_stats__report(label: String) -> Unit ! {Console} {
+/// Report the allocations since the last `reset`, under `label`.
+fn runtime_stats__report(label: String) -> Unit ! {RuntimeStats} {
   bench_report_stats(label)
+}
+
+// ---------------------------------------------------------------------------
+// Errors as values and named handler-order policies (v0.2a). Which handler
+// sits outside which decides what survives a failure; these name the
+// common orders so call sites cannot get them backwards.
+
+/// Run `body`, returning its value as `Ok` or the error it throws as `Err`.
+@total pub fn attempt(body: () -> a ! {Throw[e] | r}) -> Result[a, e] ! r {
+  handle body() {
+    return(x) => Ok(x),
+    throw(err) => Err(err),
+  }
+}
+
+/// All-or-nothing state: run `body` under the state handler `with_state`
+/// (for example `fn(b) { in_memory(bank, b) }`) with errors handled
+/// *outside* it, so a failed run's state is discarded with it and only
+/// `Err(e)` escapes. (Handling `Throw` inside the state handler instead
+/// would keep the partial writes.)
+@total pub fn transactional(with_state: (() -> a ! h) -> b ! {Throw[e] | r}, body: () -> a ! h) -> Result[b, e] ! r {
+  attempt(fn() { with_state(body) })
+}
+
+/// The error of a `with_timeout` run that passed its deadline (the limit in
+/// milliseconds).
+pub type Timeout = Timeout(Int)
+
+/// Cooperative cancellation points for `with_timeout`.
+pub effect Deadline {
+  checkpoint() -> Unit,
+}
+
+/// Run `body` with a deadline `limit_ms` milliseconds from now: each
+/// `checkpoint()` it performs past the deadline abandons the run with
+/// `Err(Timeout(limit_ms))`.
+@total pub fn with_timeout(limit_ms: Int, body: () -> a ! {Deadline | r}) -> Result[a, Timeout] ! {Clock | r} {
+  let start = now_ms();
+  handle body() {
+    return(x) => Ok(x),
+    checkpoint() => if now_ms() - start > limit_ms { Err(Timeout(limit_ms)) } else { resume(()) },
+  }
+}
+
+/// The private store behind `with_temp_dir`.
+effect TempFiles {
+  temp_read(path: String) -> String,
+  temp_write(path: String, content: String) -> Unit,
+}
+
+/// Run `body` in a fresh, empty, in-memory directory: its `ReadFS` and
+/// `WriteFS` operations see only the files it wrote itself, nothing touches
+/// the real file system, and every file is discarded when it returns.
+/// Reading a file it never wrote throws an `IoError`.
+@total pub fn with_temp_dir(body: () -> a ! {ReadFS, WriteFS | r}) -> a ! {Throw[IoError] | r} {
+  handle (handle (handle body() {
+    read_file(p) => resume(temp_read(p)),
+  }) {
+    write_file(p, c) => resume(temp_write(p, c)),
+  }) {
+    let files = dict__empty(),
+    temp_read(p) => match dict__get(files, p) {
+      Some(c) => resume(c, files),
+      None => throw(IoError("no such file in the temporary directory: " ++ p)),
+    },
+    temp_write(p, c) => resume((), dict__insert(files, p, c)),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy integer ranges (v0.2a). `range(a, b)` never allocates: a `for` loop
+// walks it through `Iterable`/`Iterator`, `map`, `filter`, `fold`, `any`,
+// `all`, `len`, `to_array` and `to_list` take it directly (`range::map`,
+// ...), and `to_array(range(a, b))` materializes it.
+
+/// The integers `cur, cur + 1, ..., end - 1`, one at a time. (Built and
+/// matched positionally here, since struct literals reach the evaluator in
+/// Wave 3.)
+pub struct Range { cur: Int, end: Int }
+
+/// `start, start + 1, ..., end - 1` (empty when `end <= start`).
+@total pub fn range(start: Int, end: Int) -> Range {
+  Range(start, end)
+}
+
+impl Iterator[Range] {
+  type Item = Int;
+
+  fn next(self) {
+    let Range(cur, end) = self;
+    if cur < end { Some((cur, Range(cur + 1, end))) } else { None }
+  }
+}
+
+impl Iterable[Range] {
+  type Item = Int;
+  type Iter = Range;
+
+  fn iter(self) {
+    self
+  }
+}
+
+@total fn range__len(r: Range) -> Int {
+  let Range(cur, end) = r;
+  if end > cur { end - cur } else { 0 }
+}
+
+@total fn range__to_array(r: Range) -> Array[Int] {
+  let Range(cur, end) = r;
+  array::range(cur, end)
+}
+
+@total fn range__to_list(r: Range) -> List[Int] {
+  let Range(cur, end) = r;
+  range_list_from(end - 1, cur, Nil)
+}
+
+fn range_list_from(i: Int, lo: Int, acc: List[Int]) -> List[Int]
+  decreases i - lo + 1
+{
+  if i < lo { acc } else { range_list_from(i - 1, lo, Cons(i, acc)) }
+}
+
+@total fn range__fold(r: Range, init: b, f: (b, Int) -> b ! e) -> b ! e {
+  let Range(cur, end) = r;
+  range_fold_from(cur, end, init, f)
+}
+
+fn range_fold_from(i: Int, end: Int, acc: b, f: (b, Int) -> b ! e) -> b ! e
+  decreases end - i
+{
+  if i >= end { acc } else { range_fold_from(i + 1, end, f(acc, i), f) }
+}
+
+@total fn range__map(r: Range, f: (Int) -> b ! e) -> Array[b] ! e {
+  range__fold(r, [], fn(acc, i) { push(acc, f(i)) })
+}
+
+@total fn range__filter(r: Range, keep: (Int) -> Bool ! e) -> Array[Int] ! e {
+  range__fold(r, [], fn(acc, i) { if keep(i) { push(acc, i) } else { acc } })
+}
+
+@total fn range__any(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
+  let Range(cur, end) = r;
+  range_any_from(cur, end, p)
+}
+
+fn range_any_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
+  decreases end - i
+{
+  if i >= end { false } else if p(i) { true } else { range_any_from(i + 1, end, p) }
+}
+
+@total fn range__all(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
+  let Range(cur, end) = r;
+  range_all_from(cur, end, p)
+}
+
+fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
+  decreases end - i
+{
+  if i >= end { true } else if p(i) { range_all_from(i + 1, end, p) } else { false }
 }

@@ -143,9 +143,12 @@ fn derive_on_a_transparent_type_is_a_redundancy_warning() {
     let c = ok("struct P { x: Int } derive(Eq, Show)\n");
     let w: Vec<&str> = c.diagnostics.iter().filter(|d| d.code == "W_REDUNDANT_DERIVE").map(|d| d.code.as_str()).collect();
     assert_eq!(w.len(), 2, "{}", c.render());
-    rejects("struct P { x: Int } derive(Num)\n", "E_NOT_DERIVABLE");
+    rejects("struct P { x: Int } derive(Add)\n", "E_NOT_DERIVABLE");
     rejects("struct P { x: Int } derive(Nope)\n", "E_UNKNOWN_TRAIT");
-    rejects("struct P { x: Int }\nimpl Eq[P] { }\n", "E_COHERENCE");
+    // The owner may replace a derived core trait, but must provide its method,
+    // and may not both derive and implement it.
+    rejects("struct P { x: Int }\nimpl Eq[P] { }\n", "E_MISSING_METHOD");
+    rejects("struct P { x: Int } derive(Eq)\nimpl Eq[P] { fn eq(a, b) { true } }\n", "E_COHERENCE");
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +426,7 @@ fn supertraits_need_their_impls_and_are_given() {
 
 #[test]
 fn orphan_rule_and_overlap() {
-    rejects("impl Num[Array[Int]] { fn add(x, y) { x } fn sub(x, y) { x } fn mul(x, y) { x } fn neg(x) { x } }\n", "E_ORPHAN_IMPL");
+    rejects("impl Add[Array[Int]] { fn add(x, y) { x } }\n", "E_ORPHAN_IMPL");
     rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\n", "E_ORPHAN_IMPL");
     rejects("trait Pick[a] { fn pick(x: a) -> Int }\nalias R = {x: Int}\nimpl Pick[R] { fn pick(r) { 1 } }\n", "E_ORPHAN_IMPL");
     // Own trait on a std type, or a std trait on an own type: fine.
@@ -602,4 +605,294 @@ fn debug_trace_is_a_compile_error_in_release() {
     let c = driver::check_with(driver::load("t.ker", src, &driver::no_loader), CheckOptions { release: true });
     assert!(codes(&c).contains(&"E_DEBUG_TRACE_IN_RELEASE".to_string()), "{}", c.render());
     runtime_gated("fn main() -> Int { debug_trace(\"x\", 1) }\n");
+}
+
+// ===========================================================================
+// Wave 2C-2: arithmetic trait split, effect split, lazy ranges and policy
+// combinators, owner impls of the core traits, Twist C witnesses, sized
+// scalars, row-query labels.
+
+/// The entry module's definition named `name`.
+fn def_named(c: &Checked, name: &str) -> ker::resolve::DefId {
+    let r = &c.resolved;
+    r.defs.iter().find(|d| d.name == name && d.module == r.entry_module()).unwrap_or_else(|| panic!("no def {}", name)).id
+}
+
+fn sig(c: &Checked, name: &str) -> String {
+    ker::tools::signature(c, def_named(c, name))
+}
+
+// --- Arithmetic traits -------------------------------------------------------
+
+#[test]
+fn arithmetic_is_split_into_add_sub_mul_div_neg() {
+    let c = ok("fn twice(x) = x + x\nfn sq(x) = x * x\nfn half(x) = x / 2.0\nfn neg(x) = -x\n");
+    assert_eq!(sig(&c, "twice"), "fn twice(x: a) -> a where Add[a]");
+    assert_eq!(sig(&c, "sq"), "fn sq(x: a) -> a where Mul[a]");
+    assert_eq!(sig(&c, "neg"), "fn neg(x: a) -> a where Neg[a]");
+    // A literal's type is never generalized: `x / 2.0` defaults to `Float`
+    // (annotate `where Div[a], FromFloat[a]` for the polymorphic version).
+    assert_eq!(sig(&c, "half"), "fn half(x: Float) -> Float");
+    ok("fn half(x: a) -> a where Div[a], FromFloat[a] { x / 2.0 }\n");
+    // Each operator needs exactly its own bound.
+    let c = rejects("fn f(x: a) -> a where Add[a] { x * x }\n", "E_MISSING_BOUND");
+    assert!(diag(&c, "E_MISSING_BOUND").message.contains("Mul"), "{}", c.render());
+    ok("fn f(x: a) -> a where Add[a], Mul[a] { x * x + x }\n");
+    // `Num` is gone.
+    rejects("fn f(x: a) -> a where Num[a] { x }\n", "E_UNKNOWN_TRAIT");
+}
+
+#[test]
+fn there_is_never_a_div_on_integers() {
+    rejects("fn f(a: Int, b: Int) -> Int { a / b }\n", "E_INT_DIV");
+    rejects("fn h(x: a) -> a where Div[a] { x / x }\nfn g() -> Int { h(3) }\n", "E_NO_IMPL");
+    rejects("fn f(a: I32, b: I32) -> I32 { a / b }\n", "E_NO_IMPL");
+    ok("fn f(a: Float, b: Float) -> Float { a / b }\nfn g(a: F32, b: F32) -> F32 { a / b }\n");
+}
+
+#[test]
+fn polymorphic_literals_default_and_never_coerce_variables() {
+    // Literals in operators take the other operand's type.
+    ok("fn poly(x: a) -> a where Add[a], Sub[a], Mul[a], FromFloat[a] { 3.0 * x * x - 2.0 * x + 1.0 }\n");
+    ok("fn f(x: Float) -> Float { 2 * x + 1 }\n");
+    ok("fn f(x: I32) -> I32 { x * 2 + 1 }\n");
+    // A mixed literal expression defaults to `Float`.
+    ok("fn f() -> Float { 1 + 2.0 }\n");
+    // Unconstrained literals default to `Int` / `Float`.
+    let c = ok("fn f() = 1 + 2\nfn g() = 1.5 * 2.0\n");
+    assert_eq!(sig(&c, "f"), "fn f() -> Int");
+    assert_eq!(sig(&c, "g"), "fn g() -> Float");
+    // A variable is never converted: only literals are.
+    rejects("fn f(n: Int) -> Float { let x = n; x + 1.0 }\n", "E_TYPE_MISMATCH");
+    // A float literal never becomes an integer.
+    rejects("fn f(x: Int) -> Int { x + 1.5 }\n", "E_TYPE_MISMATCH");
+    // A literal at a type parameter needs `FromInt` (with a hint).
+    let c = rejects("fn f(x: a) -> a where Add[a] { x + 1 }\n", "E_TYPE_MISMATCH");
+    assert!(diag(&c, "E_TYPE_MISMATCH").hint.as_deref().is_some_and(|h| h.contains("FromInt")), "{}", c.render());
+    ok("fn f(x: a) -> a where Add[a], FromInt[a] { x + 1 }\n");
+    // `1 + "a"` blames the string, as before.
+    let c = rejects("fn f() = 1 + \"a\"\n", "E_TYPE_MISMATCH");
+    assert_eq!(diag(&c, "E_TYPE_MISMATCH").span.start, 13);
+}
+
+const DUAL: &str = "type D = D(Float, Float)\n\
+impl Add[D] { fn add(a, b) { let D(x, dx) = a; let D(y, dy) = b; D(x + y, dx + dy) } }\n\
+impl Mul[D] { fn mul(a, b) { let D(x, dx) = a; let D(y, dy) = b; D(x * y, x * dy + dx * y) } }\n\
+impl FromInt[D] { fn from_int(n) { D(to_float(n), 0.0) } }\n\
+impl FromFloat[D] { fn from_float(c) { D(c, 0.0) } }\n\
+fn poly(x: a) -> a where Add[a], Mul[a], FromFloat[a] { 3.0 * x * x + 1.0 }\n";
+
+#[test]
+fn literals_convert_through_from_int_and_from_float_on_user_types() {
+    let c = ok(&format!("{}fn f(x: D) -> D {{ x * 2 + 1 }}\n", DUAL));
+    // The two literals record `from_int` conversions (method instances).
+    let from_int = c.resolved.trait_named("FromInt").unwrap();
+    let n = c.typed.insts.values().filter(|i| matches!(i.target, ker::infer::Target::Value(ker::resolve::ValueRef::Method(t, 0)) if t == from_int)).count();
+    assert!(n >= 2, "{} from_int instances", n);
+    // Without `FromInt[D]` an integer literal at `D` is a mismatch.
+    rejects(&format!("{}fn f(x: D) -> D {{ x * 2 }}\n", DUAL.replace("impl FromInt[D] { fn from_int(n) { D(to_float(n), 0.0) } }\n", "")), "E_TYPE_MISMATCH");
+    // It runs, on `Float` and on the dual numbers.
+    let out = output(&format!(
+        "{}fn main() -> Unit ! {{Stdout}} {{\n  println(show(poly(2.0)));\n  let D(v, dv) = poly(D(2.0, 1.0));\n  println(show(v) ++ \" \" ++ show(dv))\n}}\n",
+        DUAL
+    ));
+    assert_eq!(out, "13.0\n13.0 12.0\n");
+}
+
+#[test]
+fn neg_is_not_defined_on_unsigned_scalars() {
+    ok("fn f(x: I16) -> I16 { -x }\nfn g(x: F32) -> F32 { -x }\n");
+    rejects("fn f(x: U32) -> U32 { -x }\n", "E_NO_IMPL");
+    rejects("fn f(x: U8) -> U8 { -x }\n", "E_NO_IMPL");
+}
+
+// --- Effects -----------------------------------------------------------------
+
+#[test]
+fn console_and_fs_are_row_aliases_of_split_effects() {
+    ok("fn f() -> Unit ! {Console} { println(\"o\"); eprintln(\"e\"); let _ = read_line(); () }\n");
+    ok("fn f() -> Unit ! {Stdout} { println(\"o\") }\n");
+    rejects("fn f() -> Unit ! {Stdout} { eprintln(\"e\") }\n", "E_UNHANDLED_EFFECT");
+    rejects("fn f() -> String ! {Stdout} { read_line() }\n", "E_UNHANDLED_EFFECT");
+    ok("fn f(p: String) -> Unit ! {FS} { write_file(p, read_file(p)) }\n");
+    rejects("fn f(p: String) -> Unit ! {ReadFS} { write_file(p, \"x\") }\n", "E_UNHANDLED_EFFECT");
+    // A row alias is not one effect: it can't be handled as one.
+    rejects("fn f(body: () -> String ! {FS}) -> String {\n  handle body() {\n    FS::read_file(p) => resume(\"\"),\n  }\n}\n", "E_HANDLE_ROW_ALIAS");
+    // Handling each member separately works.
+    ok("fn f(body: () -> String ! {FS | e}) -> String ! e {\n  handle handle body() {\n    read_file(p) => resume(\"\"),\n  } {\n    write_file(p, c) => resume(()),\n  }\n}\n");
+    // Rows print with the alias folded back.
+    let c = ok("fn f() -> Unit ! {Stdout, Stderr, Stdin} { println(\"o\") }\n");
+    assert_eq!(sig(&c, "f"), "fn f() -> Unit ! {Console}");
+}
+
+#[test]
+fn fs_read_text_throws_io_error_and_try_read_text_returns_it() {
+    ok("fn rd(p: String) -> String ! {ReadFS, Throw[IoError]} { fs::read_text(p) }\n");
+    rejects("fn rd(p: String) -> String ! {ReadFS} { fs::read_text(p) }\n", "E_UNHANDLED_EFFECT");
+    ok("fn rd(p: String) -> Result[String, IoError] ! {ReadFS} { fs::try_read_text(p) }\n");
+    rejects("fn rd(p: String) -> Result[String, IoError] { fs::try_read_text(p) }\n", "E_UNHANDLED_EFFECT");
+}
+
+#[test]
+fn runtime_stats_is_its_own_effect() {
+    rejects("fn main() -> Unit ! {Console} { runtime_stats::reset() }\n", "E_UNHANDLED_EFFECT");
+    rejects("fn main() -> Unit ! {Console} { bench_reset_stats() }\n", "E_UNHANDLED_EFFECT");
+    ok("fn main() -> Unit ! {RuntimeStats} { runtime_stats::reset(); runtime_stats::report(\"x\") }\n");
+}
+
+#[test]
+fn stderr_output_is_captured_separately() {
+    let src = "fn main() -> Unit ! {Console} { println(\"out\"); eprintln(\"err\") }\n";
+    let c = ok(src);
+    let p = lower::lower_program(&c).unwrap();
+    let mut host = CaptureHost::default();
+    eval::run_main_with(&p, &mut host).unwrap();
+    assert_eq!(host.stdout, "out\n");
+    assert_eq!(host.stderr, "err\n");
+}
+
+// --- Lazy ranges and combinators ----------------------------------------------
+
+#[test]
+fn range_is_lazy_and_iterable() {
+    ok("fn f() -> Range { range(0, 3) }\n");
+    rejects("fn f() -> Array[Int] { range(0, 3) }\n", "E_TYPE_MISMATCH");
+    ok("fn f() -> Array[Int] { array::range(0, 3) }\nfn g() -> Array[Int] { to_array(range(0, 3)) }\n");
+    // `for` walks it through `Iterable[Range]` (the loop itself runs in Wave 3).
+    ok("fn f() -> Int {\n  var s = 0;\n  for i in range(0, 4) { s += i };\n  s\n}\n");
+    let out = output(
+        "fn main() -> Unit ! {Stdout} {\n  let r = range(2, 6);\n  println(show(to_array(r)));\n  println(show(len(r)));\n  println(show(fold(r, 0, fn(a, x) { a + x })));\n  println(show(map(r, fn(x) { x * x })));\n  println(show(filter(r, fn(x) { rem(x, 2) == 0 })));\n  println(show(any(r, fn(x) { x == 5 })));\n  println(show(all(r, fn(x) { x > 2 })));\n  println(show(to_list(range(0, 3))));\n  println(show(to_array(range(5, 1))))\n}\n",
+    );
+    assert_eq!(out, "[2, 3, 4, 5]\n4\n14\n[4, 9, 16, 25]\n[2, 4]\ntrue\nfalse\nCons(0, Cons(1, Cons(2, Nil)))\n[]\n");
+}
+
+#[test]
+fn attempt_and_the_policy_combinators() {
+    let out = output(
+        "fn main() -> Unit ! {Stdout, Clock} {\n  println(show(attempt(fn() { 1 })));\n  println(show(attempt(fn() { if true { throw(\"no\") } else { 2 } })));\n  println(show(transactional(fn(body) { body() + 1 }, fn() { 41 })));\n  println(show(with_timeout(60000, fn() { checkpoint(); 7 })));\n  println(show(attempt(fn() { with_temp_dir(fn() { write_file(\"a\", \"hi\"); read_file(\"a\") }) })));\n  println(show(attempt(fn() { with_temp_dir(fn() { read_file(\"missing\") }) })))\n}\n",
+    );
+    assert_eq!(
+        out,
+        "Ok(1)\nErr(\"no\")\nOk(42)\nOk(7)\nOk(\"hi\")\nErr(IoError(\"no such file in the temporary directory: missing\"))\n"
+    );
+    // `with_temp_dir` discharges both file effects: no FS is left over.
+    ok("fn f() -> Result[String, IoError] { attempt(fn() { with_temp_dir(fn() { write_file(\"a\", \"x\"); read_file(\"a\") }) }) }\n");
+    // `with_timeout` needs the clock.
+    rejects("fn f() -> Result[Int, Timeout] { with_timeout(10, fn() { 1 }) }\n", "E_UNHANDLED_EFFECT");
+}
+
+// --- Owner impls of the core traits -------------------------------------------
+
+const MONEY: &str = "type Money = Money(Int, String)\n\
+impl Eq[Money] { fn eq(x, y) { let Money(a, _) = x; let Money(b, _) = y; a == b } }\n\
+impl Ord[Money] { fn cmp(x, y) { let Money(a, _) = x; let Money(b, _) = y; cmp(b, a) } }\n\
+impl Show[Money] { fn show(m) { let Money(a, c) = m; show(a) ++ \" \" ++ c } }\n";
+
+#[test]
+fn owner_impls_replace_the_derived_core_traits() {
+    ok(MONEY);
+    ok(&format!("{}impl Display[Money] {{ fn display(m) {{ \"$\" }} }}\nimpl Arbitrary[Money] {{ fn arbitrary(size) {{ Money(rand_int(0, size), \"USD\") }} }}\n", MONEY));
+    let out = output(&format!(
+        "{}fn same(x: a, y: a) -> Bool where Eq[a] {{ x == y }}\n\
+fn main() -> Unit ! {{Stdout}} {{\n  let a = Money(5, \"USD\");\n  let b = Money(5, \"EUR\");\n  let c = Money(6, \"USD\");\n  println(show(a == b));\n  println(show(a != b));\n  println(show(same(a, c)));\n  println(show(a < c));\n  println(show(a > c));\n  println(show(a <= b));\n  println(show(a >= c));\n  println(show(a));\n  println(show(map([a, c], show)))\n}}\n",
+        MONEY
+    ));
+    // `Ord` is reversed by the impl, `Eq` ignores the currency, `Show` is custom.
+    assert_eq!(out, "true\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\n5 USD\n[\"5 USD\", \"6 USD\"]\n");
+}
+
+#[test]
+fn core_impls_keep_the_orphan_overlap_and_owner_rules() {
+    // Not the owner: builtins, records, another module's type.
+    rejects("impl Eq[Int] { fn eq(x, y) { true } }\n", "E_COHERENCE");
+    rejects("impl Show[{x: Int}] { fn show(r) { \"r\" } }\n", "E_COHERENCE");
+    let c = modules("use lib\nimpl Eq[lib::T] { fn eq(x, y) { true } }\n", &[("lib.ker", "pub type T = T(Int)\n")]);
+    assert!(c.errors().any(|d| d.code == "E_COHERENCE"), "{}", c.render());
+    // Two impls overlap; deriving and implementing at once is ambiguous.
+    rejects("type T = T(Int)\nimpl Eq[T] { fn eq(x, y) { true } }\nimpl Eq[T] { fn eq(x, y) { false } }\n", "E_COHERENCE");
+    rejects("type T = T(Int) derive(Show)\nimpl Show[T] { fn show(x) { \"t\" } }\n", "E_COHERENCE");
+    // The method must be there, with the right type.
+    rejects("type T = T(Int)\nimpl Eq[T] { }\n", "E_MISSING_METHOD");
+    rejects("type T = T(Int)\nimpl Eq[T] { fn eq(x, y) { 1 } }\n", "E_TYPE_MISMATCH");
+    rejects("type T = T(Int)\nimpl Eq[T] { fn equal(x, y) { true } }\n", "E_UNKNOWN_METHOD");
+    // An owner impl makes an otherwise non-derivable type comparable.
+    ok("type F = F(() -> Int)\nimpl Eq[F] { fn eq(x, y) { true } }\nfn f(a: F, b: F) -> Bool { a == b }\n");
+}
+
+#[test]
+fn an_opaque_types_owner_impl_is_visible_outside_its_module() {
+    let lib = "pub opaque type Id = Id(Int)\npub fn id(n: Int) -> Id { Id(n) }\n";
+    let main = "use lib\nfn f(a: lib::Id, b: lib::Id) -> Bool { a == b }\n";
+    let c = modules(main, &[("lib.ker", lib)]);
+    assert!(c.errors().any(|d| d.code == "E_NOT_COMPARABLE"), "{}", c.render());
+    let c = modules(main, &[("lib.ker", &format!("{}impl Eq[Id] {{ fn eq(x, y) {{ true }} }}\n", lib))]);
+    assert!(c.ok(), "{}", c.render());
+}
+
+#[test]
+fn derived_operations_over_an_overridden_type_are_runtime_gated() {
+    runtime_gated(&format!("{}fn main() -> Bool {{ [Money(1, \"a\")] == [Money(1, \"b\")] }}\n", MONEY));
+    runtime_gated(&format!("{}fn main() -> String {{ show(Some(Money(1, \"a\"))) }}\n", MONEY));
+    runtime_gated(&format!("{}fn main() -> Bool {{ (Money(1, \"a\"), 2) < (Money(2, \"a\"), 1) }}\n", MONEY));
+    runtime_gated("type M = M(Int)\nimpl Arbitrary[M] { fn arbitrary(size) { M(size) } }\nprop \"p\"(m: M) { m == m }\n");
+    // Derived uses of other types are unaffected.
+    assert_eq!(output(&format!("{}fn main() -> Unit ! {{Stdout}} {{ println(show([1, 2] == [1, 2])) }}\n", MONEY)), "true\n");
+}
+
+// --- Twist C -------------------------------------------------------------------
+
+#[test]
+fn twist_c_converts_only_at_a_declared_function_boundary() {
+    let src = format!(
+        "{}fn load(s: String) -> Int ! {{Throw[Error]}} {{\n  let a = parse(s)?;\n  let b = parse(s)?;\n  if a > b {{ throw(\"bigger\") }} else {{ a + b }}\n}}\n",
+        PARSE
+    );
+    let c = ok(&src);
+    let load = def_named(&c, "load");
+    let ws: Vec<String> = c.typed.throw_witnesses[&load].iter().map(|t| ker::types::TyPrinter::new(&c.resolved, &c.typed.subst).ty(t)).collect();
+    // Exactly the converted error types, each once, in first-use order.
+    assert_eq!(ws, ["IoError", "String"]);
+    assert_eq!(c.typed.throw_witnesses.len(), 1, "{:?}", c.typed.throw_witnesses);
+    // Inside a handler body the throw still reaches the boundary.
+    ok(&format!("{}effect Ask {{\n  ask() -> Int,\n}}\nfn f(s: String) -> Int ! {{Throw[Error]}} {{\n  handle ask() + parse(s)? {{\n    ask() => resume(1),\n  }}\n}}\n", PARSE));
+    // A lambda is not the boundary: its throw would escape the function.
+    rejects(&format!("{}fn f(s: String) -> () -> Int ! {{Throw[Error]}} {{\n  fn() {{ parse(s)? }}\n}}\n", PARSE), "E_UNHANDLED_EFFECT");
+    rejects("fn run(k: () -> Int ! {Throw[Error]}) -> Int ! {Throw[Error]} { k() }\nfn f() -> Int ! {Throw[Error]} { run(fn() { throw(\"x\") }) }\n", "E_UNHANDLED_EFFECT");
+    // Nor is a function whose row was inferred.
+    rejects("fn g() -> Int ! {Throw[Error]} { 1 }\nfn f() = { let _ = g(); throw(\"x\") }\nfn h() -> Int ! {Throw[String]} { f() }\n", "E_UNHANDLED_EFFECT");
+}
+
+// --- Sized scalars -------------------------------------------------------------
+
+#[test]
+fn sized_scalars_are_ordinary_types_with_overflow_aware_ops() {
+    ok("fn f(a: I8, b: I16, c: U16, d: U32, e: U64) -> (I8, I16, U16, U32, U64) { (a + a, b * b, c - c, d + 1, e * 2) }\n");
+    ok("fn f(x: U32, y: U32) -> Option[U32] { checked_add(x, y) }\nfn g(x: U16, y: U16) -> U16 { saturating_sub(x, y) }\nfn h(x: I8, y: I8) -> I8 { wrapping_mul(x, y) }\n");
+    rejects("fn f(x: U16, y: U32) -> U32 { x + y }\n", "E_TYPE_MISMATCH");
+    rejects("fn f(x: U64) -> U64 { x + 1.0 }\n", "E_TYPE_MISMATCH");
+    rejects("fn f() -> U8 { sqrt(4) }\n", "E_NO_IMPL");
+    // No runtime representation before Wave 3.
+    runtime_gated("fn main() -> U32 { let x: U32 = 7; x + 1 }\n");
+    // `Int` itself gets checked and saturating arithmetic from the prelude.
+    let out = output(
+        "fn main() -> Unit ! {Stdout} {\n  println(show(checked_add(9223372036854775807, 1)));\n  println(show(checked_add(40, 2)));\n  println(show(checked_mul(-9223372036854775808, -1)));\n  println(show(saturating_add(9223372036854775807, 5)));\n  println(show(saturating_sub(-9223372036854775808, 5)));\n  println(show(wrapping_add(9223372036854775807, 1)))\n}\n",
+    );
+    assert_eq!(out, "None\nSome(42)\nNone\n9223372036854775807\n-9223372036854775808\n-9223372036854775808\n");
+}
+
+// --- Row queries -----------------------------------------------------------------
+
+#[test]
+fn row_queries_match_shadowed_effects_by_name_and_expand_aliases() {
+    // The entry module's own `Stdout` gets an `#id` label; a query by name
+    // still finds it.
+    let c = ok("effect Stdout {\n  emit(s: String) -> Unit,\n}\nfn mine() -> Unit ! {Stdout} { emit(\"x\") }\nfn host() -> Unit ! {Stderr} { eprintln(\"x\") }\n");
+    let names = |q: &str| -> Vec<String> { ker::tools::query(&c, q).unwrap().hits.into_iter().map(|h| h.name).collect() };
+    assert_eq!(names("! {Stdout}"), ["mine"]);
+    assert_eq!(names("exact ! {Stdout}"), ["mine"]);
+    // `Console` names a group: any member matches an `includes` query
+    // (by name, like any other label).
+    assert_eq!(names("! {Console}"), ["host", "mine"]);
+    assert_eq!(names("subset ! {Console}"), ["host", "mine"]);
+    assert_eq!(names("subset ! {Stderr}"), ["host"]);
 }

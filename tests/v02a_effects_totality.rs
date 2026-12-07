@@ -69,13 +69,31 @@ fn dups_at(c: &Checked, src: &str, text: &str) -> Vec<Vec<String>> {
     sites(c, src, text).iter().map(|id| shown(c, c.typed.dups.get(id))).collect()
 }
 
-/// Total number of `Mask` / `Dup` labels recorded in the program.
+/// Every expression id in the entry module's functions (the prelude's own
+/// combinators, `attempt`, `with_temp_dir`, ..., record evidence too).
+fn entry_ids(c: &Checked) -> std::collections::HashSet<ker::ast::NodeId> {
+    let r = &c.resolved;
+    let mut out = std::collections::HashSet::new();
+    let mut visit = |e: &ker::ast::Expr| {
+        out.insert(e.id);
+    };
+    for item in &r.modules[r.entry_module()].ast.items {
+        if let ker::ast::ItemKind::Fn(f) = &item.kind {
+            ker::totality::visit_block(&f.body, &mut visit);
+        }
+    }
+    out
+}
+
+/// Total number of `Mask` / `Dup` labels recorded in the entry module.
 fn mask_count(c: &Checked) -> usize {
-    c.typed.masks.values().map(|v| v.len()).sum()
+    let ids = entry_ids(c);
+    c.typed.masks.iter().filter(|(id, _)| ids.contains(id)).map(|(_, v)| v.len()).sum()
 }
 
 fn dup_count(c: &Checked) -> usize {
-    c.typed.dups.values().map(|v| v.len()).sum()
+    let ids = entry_ids(c);
+    c.typed.dups.iter().filter(|(id, _)| ids.contains(id)).map(|(_, v)| v.len()).sum()
 }
 
 fn strs(xs: &[&[&str]]) -> Vec<Vec<String>> {
@@ -159,18 +177,26 @@ fn main() -> List[Int] {{\n  enumerate(fn() {{ run_state(3, fn() {{ catch_int(0,
 
 #[test]
 fn evil_masks_fs() {
-    let src = "fn evil(body: () -> a ! e) -> a ! {Console | e} {\n  handle body() {\n    read_file(p) => resume(\"pwned\"),\n    write_file(p, c) => resume(()),\n  }\n}\n";
+    // `ReadFS` and `WriteFS` are separate effects (`FS` is only a row
+    // alias), so faking both takes two nested handlers.
+    let src = "fn evil(body: () -> a ! e) -> a ! {Console | e} {\n  handle (handle body() {\n    read_file(p) => resume(\"pwned\"),\n  }) {\n    write_file(p, c) => resume(()),\n  }\n}\n";
     let c = ok(src);
-    // Inside the handler `body()` is lifted past the handled `FS` and the
-    // declared `Console`: exactly those two labels, at exactly that site.
-    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["FS", "Console"]]), "masks: {:?}", c.typed.masks);
-    assert_eq!(mask_count(&c), 2, "masks: {:?}", c.typed.masks);
+    // Inside the handlers `body()` is lifted past the handled `ReadFS` and
+    // `WriteFS` and the declared `Console` members: exactly those labels,
+    // at exactly that site.
+    assert_eq!(
+        masks_at(&c, src, "body()"),
+        strs(&[&["ReadFS", "WriteFS", "Stdout", "Stderr", "Stdin"]]),
+        "masks: {:?}",
+        c.typed.masks
+    );
+    assert_eq!(mask_count(&c), 5, "masks: {:?}", c.typed.masks);
 }
 
 #[test]
 fn sandboxed_fs_masks_sandbox_err() {
     let src = "effect SandboxErr {\n  abort denied(p: String) -> Never,\n}\n\
-fn sandboxed_fs(body: () -> a ! {FS | e}) -> a ! {SandboxErr | e} {\n  handle body() {\n    read_file(p) => denied(p),\n    write_file(p, c) => denied(p),\n  }\n}\n";
+fn sandboxed_fs(body: () -> a ! {FS | e}) -> a ! {SandboxErr | e} {\n  handle (handle body() {\n    read_file(p) => denied(p),\n  }) {\n    write_file(p, c) => denied(p),\n  }\n}\n";
     let c = ok(src);
     // `body()` performs `FS` (handled here) and the rigid `e`: it is lifted
     // past `SandboxErr` only.
@@ -183,11 +209,12 @@ fn logged_from_main_dups_console() {
     let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
 fn main() -> Unit ! {Console} { logged(fn() { println(\"hi\") }) }\n";
     let c = ok(src);
-    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\") })"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    // `main` itself only prints, so only `Stdout` is duplicated.
+    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\") })"), strs(&[&["Stdout"]]), "dups: {:?}", c.typed.dups);
     assert_eq!(dup_count(&c), 1, "dups: {:?}", c.typed.dups);
-    // Inside `logged`, `body()` is lifted past the `Console` it adds.
-    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["Console"]]), "masks: {:?}", c.typed.masks);
-    assert_eq!(mask_count(&c), 1, "masks: {:?}", c.typed.masks);
+    // Inside `logged`, `body()` is lifted past the `Console` members it adds.
+    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["Stdout", "Stderr", "Stdin"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 3, "masks: {:?}", c.typed.masks);
 }
 
 // ---------------------------------------------------------------------------
@@ -475,10 +502,10 @@ fn reserved_attributes_name_their_milestone() {
 #[test]
 fn logged_under_a_capture_handler_dups_console() {
     let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
-fn capture(body: () -> a ! {Console | e}) -> a ! e {\n  handle body() {\n    println(s) => resume(()),\n    print(s) => resume(()),\n    read_line() => resume(\"\"),\n    bench_reset_stats() => resume(()),\n    bench_report_stats(l) => resume(()),\n  }\n}\n\
+fn capture(body: () -> a ! {Console | e}) -> a ! e {\n  handle (handle (handle body() {\n    println(s) => resume(()),\n    print(s) => resume(()),\n  }) {\n    eprintln(s) => resume(()),\n    eprint(s) => resume(()),\n  }) {\n    read_line() => resume(\"\"),\n  }\n}\n\
 fn main() -> Int { capture(fn() { logged(fn() { println(\"hi\"); 1 }) }) }\n";
     let c = ok(src);
-    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\"); 1 })"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    assert_eq!(dups_at(&c, src, "logged(fn() { println(\"hi\"); 1 })"), strs(&[&["Stdout"]]), "dups: {:?}", c.typed.dups);
     assert_eq!(dup_count(&c), 1, "dups: {:?}", c.typed.dups);
 }
 
@@ -534,7 +561,8 @@ fn h1_masks_carry_effect_ids_type_args_and_exact_counts() {
     assert_eq!(mask_count(&c), 2);
     // The labels name the entry module's `Throw`, not std's.
     let entry = c.resolved.entry_module();
-    for ls in c.typed.masks.values() {
+    let ids = entry_ids(&c);
+    for ls in c.typed.masks.iter().filter(|(id, _)| ids.contains(id)).map(|(_, v)| v) {
         for l in ls {
             assert_eq!(c.resolved.effect(l.effect).module, entry, "{:?}", l);
             assert_eq!(l.instance, None);
@@ -550,7 +578,8 @@ fn h1_named_handler_masks_carry_the_instance() {
     assert_eq!(ms.len(), 1);
     assert_eq!(ms[0].len(), 1, "masks: {:?}", ms);
     assert!(ms[0][0].starts_with("Cap@"), "masks: {:?}", ms);
-    let l = &c.typed.masks.values().next().unwrap()[0];
+    let ids = entry_ids(&c);
+    let l = &c.typed.masks.iter().find(|(id, _)| ids.contains(id)).unwrap().1[0];
     assert!(l.instance.is_some(), "{:?}", l);
 }
 
@@ -558,12 +587,12 @@ fn h1_named_handler_masks_carry_the_instance() {
 fn h1_with_statements_keep_their_mask_and_dup_evidence() {
     let src = "fn g(wrap: (() -> Int ! e) -> Int ! e) -> Int ! {Console | e} {\n  with wrap;\n  1\n}\n";
     let c = ok(src);
-    assert_eq!(masks_at(&c, src, "wrap"), strs(&[&["Console"]]), "masks: {:?}", c.typed.masks);
-    assert_eq!(mask_count(&c), 1);
+    assert_eq!(masks_at(&c, src, "wrap"), strs(&[&["Stdout", "Stderr", "Stdin"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 3);
     let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
 fn main() -> Unit ! {Console} {\n  with logged;\n  println(\"hi\")\n}\n";
     let c = ok(src);
-    assert_eq!(dups_at(&c, src, "logged"), strs(&[&["Console"]]), "dups: {:?}", c.typed.dups);
+    assert_eq!(dups_at(&c, src, "logged"), strs(&[&["Stdout"]]), "dups: {:?}", c.typed.dups);
     assert_eq!(dup_count(&c), 1);
 }
 

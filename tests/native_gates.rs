@@ -478,23 +478,34 @@ fn host_evidence_interception() {
     let p = source(
         r#"
 fn silently(action: () -> a ! {Console | e}) -> a ! e {
-    handle action() {
+    handle handle handle action() {
         println(s) => resume(()),
         print(s) => resume(()),
+    } {
+        eprintln(s) => resume(()),
+        eprint(s) => resume(()),
+    } {
         read_line() => resume("injected"),
+    }
+}
+fn no_stats(action: () -> a ! {RuntimeStats | e}) -> a ! e {
+    handle action() {
         bench_reset_stats() => resume(()),
         bench_report_stats(label) => resume(()),
     }
 }
 fn sandbox(action: () -> a ! {FS | e}) -> a ! e {
-    handle action() {
+    handle handle action() {
         read_file(path) => resume("sandbox data"),
+    } {
         write_file(path, contents) => resume(()),
     }
 }
 fn main() -> Unit ! {Console, Clock, Rand} {
     let a = silently(fn() {
         println("MUST NOT PRINT");
+        eprintln("MUST NOT PRINT");
+        no_stats(fn() { bench_reset_stats(); bench_report_stats("MUST NOT PRINT") });
         read_line()
     });
     let b = sandbox(fn() {
@@ -734,7 +745,7 @@ effect Log { log(x: Int) -> Unit, }
 fn emit(i: Int, n: Int) -> Unit ! {Log} decreases n - i + 1 {
   if i > n { () } else { log(i); emit(i + 1, n) }
 }
-fn main() -> Unit ! {Console} {
+fn main() -> Unit ! {Console, RuntimeStats} {
   bench_reset_stats();
   let xs = handle emit(1, 2000) {
     let buf = [],

@@ -128,7 +128,7 @@ const EXAMPLES: [(&str, &str, bool); 6] = [
     ("00_hello", "sum_of_squares([1, 2, 3, 4, 5]) = 55\narea(Circle(2.0)) = 12.566370614359172\narea(Rect(3.0, 4.0)) = 12.0\n", false),
     ("01_bank_effects", "bob now has 60\n", true),
     ("02_red_black_fbip", "black_height = 2\nsorted = Cons(2, Cons(4, Cons(7, Cons(10, Cons(12, Cons(15, Cons(20, Nil)))))))\n", true),
-    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\n", false),
+    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\nd/dx (3x^2 - 2x + 1) at x=2 = 10.0\n", false),
     ("05_reverse_fbip", "sum = 50005000\n", true),
     (
         "07_security_audit",
@@ -242,7 +242,7 @@ fn aborting_handlers_release_live_heap_values() {
     let src = "effect Fail {\n  fail(msg: String) -> a,\n}\n\n\
 fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {\n  handle body() {\n    return(x) => Ok(x),\n    fail(msg) => Err(msg),\n  }\n}\n\n\
 fn work(n: Int) -> Int ! {Fail} {\n  let xs = range(0, n);\n  let label = \"items:\" ++ show(len(xs));\n  let ys = map(xs, fn(x) { show(x) ++ label });\n  if n > 3 { fail(\"too many: \" ++ show(len(ys))) } else { len(ys) }\n}\n\n\
-fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  println(show(attempt(fn() { work(10) })));\n  println(show(attempt(fn() { let big = range(0, 100); let s = show(big); if str_len(s) > 5 { fail(str_slice(s, 0, 5)) } else { 0 } })));\n  let kept = [\"a\", \"b\"];\n  println(show(attempt(fn() { let more = push(kept, \"c\"); fail(show(more)) })));\n  println(show(kept))\n}\n";
+fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  println(show(attempt(fn() { work(10) })));\n  println(show(attempt(fn() { let big = to_array(range(0, 100)); let s = show(big); if str_len(s) > 5 { fail(str_slice(s, 0, 5)) } else { 0 } })));\n  let kept = [\"a\", \"b\"];\n  println(show(attempt(fn() { let more = push(kept, \"c\"); fail(show(more)) })));\n  println(show(kept))\n}\n";
     let (out, ending) = parity_src(&dir, "abort", src, true);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "Ok(2)\nErr(\"too many: 10\")\nErr(\"[0, 1\")\nErr(\"[\\\"a\\\", \\\"b\\\", \\\"c\\\"]\")\n[\"a\", \"b\"]\n");
@@ -408,7 +408,7 @@ fn pure_program(rng: &mut Rng) -> String {
     s.push_str("fn main() -> Unit ! {Console} {\n");
     s.push_str(&format!("  let a = {};\n", rng.int(&[], 3)));
     s.push_str(&format!("  let b = {};\n", rng.int(&vars(&["a"]), 3)));
-    s.push_str(&format!("  let xs = range(0, {});\n", rng.range(0, 8)));
+    s.push_str(&format!("  let xs = to_array(range(0, {}));\n", rng.range(0, 8)));
     s.push_str(&format!("  let ys = map(xs, fn(v) {{ {} }});\n", rng.int(&vars(&["a", "v"]), 2)));
     s.push_str("  println(show(a) ++ \" \" ++ show(b));\n");
     s.push_str("  println(show(h1(a, b)));\n");

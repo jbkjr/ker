@@ -199,10 +199,12 @@ impl<'r> Enc<'r> {
                 for v in &t.variants {
                     self.s(&v.name);
                     self.n(v.fields.len() as u64);
+                    self.meta_attrs(&v.attrs);
                     if let VariantFields::Named(fs) = &v.fields {
                         self.tag("named");
                         for f in fs {
                             self.s(&f.name);
+                            self.meta_attrs(&f.attrs);
                         }
                     }
                     for f in v.fields.types() {
@@ -219,6 +221,7 @@ impl<'r> Enc<'r> {
                 self.n(st.fields.len() as u64);
                 for f in &st.fields {
                     self.s(&f.name);
+                    self.meta_attrs(&f.attrs);
                     self.ty(&f.ty);
                 }
                 self.derives_invariants(&st.derives, &st.invariants);
@@ -272,6 +275,19 @@ impl<'r> Enc<'r> {
                 self.block(&p.body);
             }
             (other, _) => self.s(&other.name()),
+        }
+    }
+
+    /// Data attributes on a field or variant (absent ones hash as nothing,
+    /// so existing digests are unchanged).
+    fn meta_attrs(&mut self, attrs: &[MetaAttr]) {
+        if attrs.is_empty() {
+            return;
+        }
+        self.tag("attrs");
+        self.n(attrs.len() as u64);
+        for a in attrs {
+            self.s(&a.to_text());
         }
     }
 
@@ -622,6 +638,10 @@ impl<'r> Enc<'r> {
             ExprKind::Str(s) => {
                 self.tag("str");
                 self.s(s);
+            }
+            ExprKind::BigInt(digits) => {
+                self.tag("bigint");
+                self.s(digits);
             }
             ExprKind::Bool(b) => {
                 self.tag("bool");

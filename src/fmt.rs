@@ -146,7 +146,12 @@ pub fn float_literal(f: f64) -> String {
 }
 
 fn field_def_to_string(f: &FieldDef) -> String {
-    format!("{}: {}", f.name, type_to_string(&f.ty))
+    format!("{}{}: {}", meta_attrs_text(&f.attrs), f.name, type_to_string(&f.ty))
+}
+
+/// `@a(...) @b ` (with a trailing space) or `""`.
+fn meta_attrs_text(attrs: &[MetaAttr]) -> String {
+    attrs.iter().map(|a| a.to_text() + " ").collect()
 }
 
 /// ` derive(A, B)` or `""`.
@@ -299,7 +304,7 @@ impl<'a> Printer<'a> {
                     .variants
                     .iter()
                     .map(|v| {
-                        let mut s = v.name.clone();
+                        let mut s = meta_attrs_text(&v.attrs) + &v.name;
                         match &v.fields {
                             VariantFields::Tuple(fs) if !fs.is_empty() => {
                                 s.push('(');
@@ -992,6 +997,7 @@ impl<'a> Printer<'a> {
     fn expr_inner(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Int(i) => self.w(&i.to_string()),
+            ExprKind::BigInt(digits) => self.w(digits),
             ExprKind::Float(f) => self.w(&float_literal(*f)),
             ExprKind::Str(s) => self.w(&escape_source_string(s)),
             ExprKind::Interp(parts) => {

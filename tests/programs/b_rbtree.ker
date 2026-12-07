@@ -98,7 +98,7 @@ prop "insert keeps keys sorted" (xs: Array[Int]) {
 }
 
 fn main() -> Unit ! {Console} {
-  let t = from_array(range(0, 20));
+  let t = from_array(to_array(range(0, 20)));
   println("black height: " ++ show(black_height(t)));
   println("sorted: " ++ show(increasing(to_list(t))))
 }

@@ -159,7 +159,7 @@ const EXAMPLE_OUTPUT: [(&str, &str); 8] = [
     ("01_bank_effects", "bob now has 60\n"),
     ("02_red_black_fbip", "black_height = 2\nsorted = Cons(2, Cons(4, Cons(7, Cons(10, Cons(12, Cons(15, Cons(20, Nil)))))))\n"),
     ("03_bayesian_inference", "Exact P(rain | wet)       = 0.3576876756322762\nMonte Carlo (seed=42)     = 0.3607218921645555\n"),
-    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\n"),
+    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\nd/dx (3x^2 - 2x + 1) at x=2 = 10.0\n"),
     ("05_reverse_fbip", "sum = 50005000\n"),
     (
         "07_security_audit",
@@ -652,10 +652,13 @@ fn audit_json_lists_the_capability_manifest() {
     let j = json_of(&o);
     assert_eq!(jint(&j, "schema_version"), 1);
     assert_eq!(jstr(&j, "tool"), "ker audit");
-    assert_eq!(strings(jarr(&j, "program")), ["Console"]);
+    // `main` only prints: the manifest names the one `Console` member it uses.
+    assert_eq!(strings(jarr(&j, "program")), ["Stdout"]);
     let defs = jarr(&j, "definitions");
     let main = defs.iter().find(|d| jstr(d, "name") == "main").unwrap();
-    assert_eq!(strings(jarr(main, "effects")), ["Console"]);
+    assert_eq!(strings(jarr(main, "effects")), ["Stdout"]);
+    let save = defs.iter().find(|d| jstr(d, "name") == "save_report").unwrap();
+    assert_eq!(strings(jarr(save, "effects")), ["Stdout", "WriteFS"]);
     let sandbox = defs.iter().find(|d| jstr(d, "name") == "sandboxed_fs").unwrap();
     assert!(jstr(sandbox, "signature").contains("{FS, SandboxErr | e}"), "{}", jstr(sandbox, "signature"));
     let o = ker(&["audit", "examples/00_hello.ker"]);
@@ -724,7 +727,7 @@ fn iface_prints_signatures_only() {
     let o = ker(&["iface", "examples/00_hello.ker"]);
     assert_eq!(code(&o), 0);
     let s = stdout(&o);
-    assert!(s.contains("fn square(x: a) -> a where Num[a]"), "{}", s);
+    assert!(s.contains("fn square(x: a) -> a where Mul[a]"), "{}", s);
     assert!(s.contains("fn total(xs: Array[Int]) -> Int"), "{}", s);
     assert!(s.contains("fn main() -> Unit ! {Console}"), "{}", s);
     assert!(!s.contains("fold("), "bodies leaked into the interface:\n{}", s);
@@ -807,7 +810,7 @@ fn repl_type_command_shows_types_and_effects_without_running() {
         "defined fn double(n: Int) -> Int\n\
          fn double(n: Int) -> Int\n\
          fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e\n\
-         println(\"never printed\") : Unit ! {Console}\n\
+         println(\"never printed\") : Unit ! {Stdout}\n\
          double(4) + 1 : Int\n"
     );
 }

@@ -22,7 +22,7 @@ fn checksum(xs: List[Int], idx: Int, acc: Int) -> Int {
   }
 }
 
-fn main() -> Unit ! {Console} {
+fn main() -> Unit ! {Console, RuntimeStats} {
   let xs = build_list(100000, Nil);
   bench_reset_stats();
   let rev = reverse_acc(xs, Nil);

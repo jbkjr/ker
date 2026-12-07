@@ -579,7 +579,7 @@ impl<'r> Prover<'r> {
         match &e.kind {
             ExprKind::Int(n) => AV::Int(Iv::konst(*n)),
             ExprKind::Bool(b) => AV::Bool(Some(*b)),
-            ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Unit => AV::Top,
+            ExprKind::BigInt(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Unit => AV::Top,
             ExprKind::Hole(_) => {
                 // Running into a hole traps.
                 self.trap = true;

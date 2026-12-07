@@ -313,6 +313,11 @@ impl<'r> Lowerer<'r> {
                     cx.name = name.clone();
                     let mut params = Vec::new();
                     for prm in &p.params {
+                        if let (Some(tr), Some(st)) = (self.r.trait_named("Arbitrary"), self.t.binder_types.get(&prm.id)) {
+                            if self.t.mentions_core_override(self.r, tr, &self.t.subst.zonk(st), false) {
+                                self.core_override_unsupported(d.id, prm.span, "Generating a property input with a hand-written `Arbitrary` impl");
+                            }
+                        }
                         let ty = self.binder_ty(&cx, prm.id);
                         let l = cx.fresh();
                         cx.env.insert(prm.id, Bind::Local(l, ty.clone()));
@@ -445,7 +450,7 @@ impl<'r> Lowerer<'r> {
                     },
                     // v0.2a scalars, `Never`, continuations and capability
                     // handles have no runtime representation before Wave 3.
-                    TyCon::I32 | TyCon::F32 | TyCon::U8 | TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
+                    TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::F32 | TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64 | TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,
@@ -1027,8 +1032,9 @@ impl<'r> Lowerer<'r> {
     fn atom(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
         let r = self.r;
         match &e.kind {
-            ExprKind::Int(n) => Atom::Int(*n),
-            ExprKind::Float(x) => Atom::Float(*x),
+            ExprKind::Int(n) => self.literal(cx, e, Atom::Int(*n), b),
+            ExprKind::BigInt(_) => unreachable!("an out-of-range integer literal reached lowering; the checker rejects it"),
+            ExprKind::Float(x) => self.literal(cx, e, Atom::Float(*x), b),
             ExprKind::Str(s) => Atom::Str(s.clone()),
             ExprKind::Bool(v) => Atom::Bool(*v),
             ExprKind::Unit => Atom::Unit,
@@ -1068,6 +1074,9 @@ impl<'r> Lowerer<'r> {
                 match self.t.insts.get(&e.id).cloned() {
                     Some(inst) => match inst.target {
                         Target::Compare(_) => {
+                            if let Some(a) = self.core_compare(cx, *op, &x, &y, l, e.span, b) {
+                                return a;
+                            }
                             let cmp = match op {
                                 BinOp::Eq => CmpOp::Eq,
                                 BinOp::Ne => CmpOp::Ne,
@@ -1088,10 +1097,13 @@ impl<'r> Lowerer<'r> {
                 }
             }
             ExprKind::Unary(UnOp::Neg, x) => {
-                match &x.kind {
-                    ExprKind::Int(n) => return Atom::Int(n.wrapping_neg()),
-                    ExprKind::Float(f) => return Atom::Float(-f),
-                    _ => {}
+                // Fold `-literal` at the literal's own type.
+                if !self.t.insts.contains_key(&x.id) {
+                    match &x.kind {
+                        ExprKind::Int(n) => return Atom::Int(n.wrapping_neg()),
+                        ExprKind::Float(f) => return Atom::Float(-f),
+                        _ => {}
+                    }
                 }
                 let a = self.atom(cx, x, b);
                 let ty = self.ety(cx, x);
@@ -1307,6 +1319,9 @@ impl<'r> Lowerer<'r> {
                         self.bind_rhs(cx, IrRhs::Perform { effect: eff, op: op.index as u32, args }, ret, b)
                     }
                     ValueRef::Builtin(bi) => {
+                        if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
+                            return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args }, ret, b);
+                        }
                         let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
                         self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
                     }
@@ -1316,10 +1331,7 @@ impl<'r> Lowerer<'r> {
                     }
                 }
             }
-            None => {
-                let _ = span;
-                Atom::Unit
-            }
+            None => Atom::Unit,
         }
     }
 
@@ -1366,13 +1378,116 @@ impl<'r> Lowerer<'r> {
         }
     }
 
+    /// A numeric literal: itself at its own type, otherwise its recorded
+    /// `from_int`/`from_float` conversion (folded for `Float`, an impl call
+    /// for a user type such as `Dual`).
+    fn literal(&mut self, cx: &mut FnCx, e: &'r Expr, lit: Atom, b: &mut Binds) -> Atom {
+        let Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty }) = self.t.insts.get(&e.id).cloned() else { return lit };
+        let self_ty = self.method_self_ty(cx, tr, i, &ty);
+        match (&lit, &self_ty) {
+            (Atom::Int(n), Ty::Con(TyCon::Float, _)) => return Atom::Float(*n as f64),
+            (_, Ty::Con(TyCon::Int | TyCon::Float, _)) => return lit,
+            _ => {}
+        }
+        let (lit_ty, ret) = (if matches!(lit, Atom::Float(_)) { IrType::Float } else { IrType::Int }, self.ety(cx, e));
+        let rhs = self.method_call(cx, tr, i, &ty, vec![lit], vec![lit_ty]);
+        self.bind_rhs(cx, rhs, ret, b)
+    }
+
+    /// Report that a use of a derived core trait can't run because a type
+    /// inside it has a hand-written impl the structural runtime can't call.
+    fn core_override_unsupported(&mut self, d: DefId, span: Span, what: &str) {
+        self.diags.push(
+            Diagnostic::error("E_UNSUPPORTED_RUNTIME", self.r.def(d).source, span, format!("{} type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).", what))
+                .with_hint("Hand-written `Eq`/`Ord`/`Show` impls run when the value itself is compared or shown; inside a container or a built-in collection they need Wave 3. Use `ker check` for now."),
+        );
+    }
+
+    /// `==`, `!=`, `<`, ... at a type whose owner wrote `impl Eq` / `impl
+    /// Ord`: call that impl (`<` is `cmp(x, y) == Less`, `<=` is
+    /// `cmp(x, y) != Greater`, ...). `None` means the derived structural
+    /// comparison applies.
+    #[allow(clippy::too_many_arguments)]
+    fn core_compare(&mut self, cx: &mut FnCx, op: BinOp, x: &Atom, y: &Atom, l: &Expr, span: Span, b: &mut Binds) -> Option<Atom> {
+        let r = self.r;
+        let is_eq = matches!(op, BinOp::Eq | BinOp::Ne);
+        let tr = r.trait_named(if is_eq { "Eq" } else { "Ord" })?;
+        let lt_s = self.ety_surface(cx, l);
+        let lt = self.ety(cx, l);
+        if !matches!(self.t.instance_for(r, tr, &lt_s), Some(Instance::Impl(..))) {
+            if self.t.mentions_core_override(r, tr, &lt_s, true) {
+                let what = if is_eq { "Comparing values that contain a type with a hand-written `Eq` impl" } else { "Ordering values that contain a type with a hand-written `Ord` impl" };
+                self.core_override_unsupported(cx.def, span, what);
+            }
+            return None;
+        }
+        let ord = match r.lookup_type(r.std_module, &Path::simple("Ordering", Span::DUMMY)) {
+            Some(crate::resolve::TypeRef::Type(tid)) => Ty::Con(TyCon::Adt(tid), vec![]),
+            _ => return None,
+        };
+        let ret = if is_eq { Ty::bool() } else { ord.clone() };
+        let fty = Ty::Fn(vec![lt_s.clone(), lt_s], Box::new(ret.clone()), Box::new(Ty::RowEmpty));
+        let rhs = self.method_call(cx, tr, 0, &fty, vec![x.clone(), y.clone()], vec![lt.clone(), lt]);
+        let ret_ir = self.cty(cx, &ret);
+        let res = self.bind_rhs(cx, rhs, ret_ir.clone(), b);
+        let (want, cmp) = match op {
+            BinOp::Eq => return Some(res),
+            BinOp::Ne => return Some(self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![res, Atom::Bool(false)], arg_types: vec![IrType::Bool, IrType::Bool] }, IrType::Bool, b)),
+            BinOp::Lt => ("Less", CmpOp::Eq),
+            BinOp::Gt => ("Greater", CmpOp::Eq),
+            BinOp::Le => ("Greater", CmpOp::Ne),
+            _ => ("Less", CmpOp::Ne),
+        };
+        let Some(ValueRef::Ctor(c)) = r.lookup_value(r.std_module, &Path::simple(want, Span::DUMMY)) else { return None };
+        let (ty, tag, _) = self.ctor_info(c);
+        let k = self.bind_rhs(cx, IrRhs::Construct { ty, tag, args: vec![] }, ret_ir.clone(), b);
+        Some(self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(cmp), args: vec![res, k], arg_types: vec![ret_ir.clone(), ret_ir] }, IrType::Bool, b))
+    }
+
+    /// `show(x)` where `x`'s type has a hand-written `impl Show`: the impl's
+    /// function (called instead of the builtin). Any other builtin bounded
+    /// by `Eq`/`Ord`/`Show` (maps, sorting, ...) at a type that mentions
+    /// such an impl is reported as not runnable yet.
+    fn core_builtin(&mut self, cx: &FnCx, bi: crate::resolve::BuiltinId, inst: &Ty, span: Span) -> Option<FnId> {
+        let r = self.r;
+        let bf = &r.builtins[bi.index()];
+        if bf.bounds.is_empty() {
+            return None;
+        }
+        let cinst = self.conc(cx, inst);
+        if bf.name == "show" && bf.module.is_none() {
+            if let (Some(tr), Ty::Fn(ps, ..)) = (r.trait_named("Show"), &cinst) {
+                if let Some(Instance::Impl(imp, iargs)) = ps.first().and_then(|p| self.t.instance_for(r, tr, p)) {
+                    if let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == "show") {
+                        return Some(self.instance(*md, iargs));
+                    }
+                }
+            }
+        }
+        for (trn, _) in bf.bounds {
+            let Some(tr) = r.trait_named(trn) else { continue };
+            if r.trait_(tr).structural && self.t.mentions_core_override(r, tr, &cinst, false) {
+                self.core_override_unsupported(cx.def, span, "This built-in, at a type with a hand-written core-trait impl,");
+                break;
+            }
+        }
+        None
+    }
+
     fn method_call(&mut self, cx: &FnCx, tr: TraitId, i: u32, inst: &Ty, args: Vec<Atom>, arg_tys: Vec<IrType>) -> IrRhs {
         let r = self.r;
         let self_ty = self.method_self_ty(cx, tr, i, inst);
         let mname = r.trait_(tr).methods.get(i as usize).map(|m| m.name.clone()).unwrap_or_default();
         match self.t.instance_for(r, tr, &self_ty) {
             Some(Instance::Builtin) => {
-                let op = builtin_method_op(&r.trait_(tr).name, &mname, &self_ty);
+                let tn = r.trait_(tr).name.as_str();
+                // `from_int` at `Int` and `from_float` at `Float` are the
+                // identity.
+                let identity = matches!((tn, &self_ty), ("FromInt", Ty::Con(TyCon::Int, _)) | ("FromFloat", Ty::Con(TyCon::Float, _)));
+                if identity && args.len() == 1 {
+                    return IrRhs::Atom(args[0].clone());
+                }
+                let op = builtin_method_op(tn, &mname, &self_ty);
                 IrRhs::Builtin { op, args, arg_types: arg_tys }
             }
             Some(Instance::Impl(imp, mut iargs)) => match r.impls[imp.index()].methods.iter().find(|(n, _)| *n == mname) {
@@ -1395,6 +1510,11 @@ impl<'r> Lowerer<'r> {
             IrType::Fn(ps, rt) => (ps.clone(), (**rt).clone()),
             _ => (vec![], fty.clone()),
         };
+        if let ValueRef::Builtin(bi) = v {
+            if let Some(f) = self.core_builtin(cx, bi, inst, Span::DUMMY) {
+                return f;
+            }
+        }
         if let ValueRef::Method(tr, i) = v {
             let self_ty = self.method_self_ty(cx, tr, i, inst);
             if let Some(Instance::Impl(imp, mut iargs)) = self.t.instance_for(r, tr, &self_ty) {
@@ -1960,11 +2080,18 @@ fn builtin_method_op(trait_name: &str, method: &str, t: &Ty) -> BuiltinOp {
     use BuiltinOp::*;
     let float = matches!(t, Ty::Con(TyCon::Float, _));
     match (trait_name, method) {
-        ("Num", "add") => if float { FloatAdd } else { IntAdd },
-        ("Num", "sub") => if float { FloatSub } else { IntSub },
-        ("Num", "mul") => if float { FloatMul } else { IntMul },
-        ("Num", "neg") => if float { FloatNeg } else { IntNeg },
-        ("Real", "div") => FloatDiv,
+        ("Add", "add") => if float { FloatAdd } else { IntAdd },
+        ("Sub", "sub") => if float { FloatSub } else { IntSub },
+        ("Mul", "mul") => if float { FloatMul } else { IntMul },
+        ("Neg", "neg") => if float { FloatNeg } else { IntNeg },
+        ("Div", "div") => FloatDiv,
+        ("Real", "sqrt") => Sqrt,
+        ("Real", "exp") => Exp,
+        ("Real", "log") => Log,
+        ("FromInt", "from_int") => ToFloat,
+        ("Wrapping", "wrapping_add") => WrappingAdd,
+        ("Wrapping", "wrapping_sub") => WrappingSub,
+        ("Wrapping", "wrapping_mul") => WrappingMul,
         ("Concat", _) => if matches!(t, Ty::Con(TyCon::Array, _)) { ArrayConcat } else { StrConcat },
         _ => Show,
     }
@@ -2143,10 +2270,19 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let is_array = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Con(TyCon::Array, _) | Ty::Error)).unwrap_or(true);
     let is_record = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Record(_) | Ty::Tuple(_) | Ty::Error | Ty::Var(_))).unwrap_or(true);
+    // `I8`...`U64`, `F32`: no runtime representation until Wave 3.
+    let is_sized = |id: NodeId| {
+        t.expr_types.get(&id).is_some_and(|ty| {
+            let mut found = false;
+            t.subst.zonk(ty).walk(&mut |x| found |= matches!(x, Ty::Con(c, _) if c.is_sized_scalar()));
+            found
+        })
+    };
     for d in &r.defs {
         let item = r.item(d.id);
         let mut found: Vec<(Span, &'static str)> = Vec::new();
         let mut f = |e: &Expr| match &e.kind {
+            _ if is_sized(e.id) => found.push((e.span, "A fixed-width scalar (`I8`...`U64`, `F32`) value")),
             ExprKind::Interp(_) => found.push((e.span, "String interpolation")),
             ExprKind::For { .. } => found.push((e.span, "A `for` loop")),
             ExprKind::While { .. } => found.push((e.span, "A `while` loop")),

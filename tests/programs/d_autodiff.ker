@@ -3,25 +3,31 @@
 /// a + b·ε where ε² = 0.
 type Dual = Dual(Float, Float)
 
-impl Num[Dual] {
+impl Add[Dual] {
   fn add(x, y) {
     match (x, y) {
       (Dual(a, b), Dual(c, d)) => Dual(a + c, b + d),
     }
   }
+}
 
+impl Sub[Dual] {
   fn sub(x, y) {
     match (x, y) {
       (Dual(a, b), Dual(c, d)) => Dual(a - c, b - d),
     }
   }
+}
 
+impl Mul[Dual] {
   fn mul(x, y) {
     match (x, y) {
       (Dual(a, b), Dual(c, d)) => Dual(a * c, a * d + b * c),
     }
   }
+}
 
+impl Neg[Dual] {
   fn neg(x) {
     match x {
       Dual(a, b) => Dual(-a, -b),

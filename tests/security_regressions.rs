@@ -199,7 +199,7 @@ fn s2_rem_bound_does_not_prove_a_false_postcondition() {
 fn s3_recursion_through_trait_dispatch_needs_div() {
     rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // Operators dispatch too.
-    rejects("type V = V(Int)\nimpl Num[V] {\n  fn add(a, b) = a + b\n  fn sub(a, b) = a\n  fn mul(a, b) = a\n  fn neg(a) = a\n}\nfn main() -> Int { match V(1) + V(2) { V(n) => n, } }\n", "E_DIVERGENCE");
+    rejects("type V = V(Int)\nimpl Add[V] {\n  fn add(a, b) = a + b\n}\nfn main() -> Int { match V(1) + V(2) { V(n) => n, } }\n", "E_DIVERGENCE");
     // Through a generic helper whose bound selects the impl.
     rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // A `decreases` measure is only checked on direct calls.
@@ -228,7 +228,7 @@ fn s3_structural_dispatch_and_polymorphic_impls_stay_total() {
     let c = accepts(src);
     assert!(tools::audit(&c).entries.iter().find(|e| e.name == "Size[Tree].size").unwrap().pure_total);
     assert_eq!(value(src), "3");
-    // `impl Num[Array[a]]` and friends keep checking.
+    // The per-operator arithmetic impls on `Dual` keep checking.
     let ex = driver::check_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/04_autodiff.ker")).unwrap();
     assert!(ex.ok(), "{}", ex.render());
 }
@@ -817,13 +817,21 @@ fn d3_audit_reports_effects_of_returned_closures() {
     let a = tools::audit(&accepts(src));
     let make = a.entries.iter().find(|e| e.name == "make").unwrap();
     assert!(!make.pure_total, "make returns an FS closure");
-    assert_eq!(make.latent_effects, vec!["FS"]);
-    assert_eq!(make.latent_provenance, vec![("FS".to_string(), vec!["make".to_string(), "FS.read_file".to_string()])]);
+    // `FS` is the row alias `{ReadFS, WriteFS}`: the manifest lists both
+    // members the signature grants, and traces the one the closure uses.
+    assert_eq!(make.latent_effects, vec!["ReadFS", "WriteFS"]);
+    assert_eq!(
+        make.latent_provenance,
+        vec![
+            ("ReadFS".to_string(), vec!["make".to_string(), "ReadFS.read_file".to_string()]),
+            ("WriteFS".to_string(), vec!["make".to_string(), "(declared in the signature)".to_string()]),
+        ]
+    );
     let main = a.entries.iter().find(|e| e.name == "main").unwrap();
-    assert_eq!(main.provenance, vec![("FS".to_string(), vec!["main".to_string(), "make".to_string(), "FS.read_file".to_string()])]);
+    assert_eq!(main.provenance[0], ("ReadFS".to_string(), vec!["main".to_string(), "make".to_string(), "ReadFS.read_file".to_string()]));
     let text = a.render();
-    assert!(text.contains("make  EXECUTION-PURE; RETURNS CLOSURE WITH FS"), "{}", text);
-    assert!(text.contains("FS: main -> make -> FS.read_file"), "{}", text);
+    assert!(text.contains("make  EXECUTION-PURE; RETURNS CLOSURE WITH ReadFS, WriteFS"), "{}", text);
+    assert!(text.contains("ReadFS: main -> make -> ReadFS.read_file"), "{}", text);
     // The JSON form keeps its fields and adds the latent ones.
     let dir = Scratch::new("d3");
     dir.write("closure.ker", src);
@@ -831,21 +839,21 @@ fn d3_audit_reports_effects_of_returned_closures() {
     let defs = j.get("definitions").and_then(|d| d.as_array()).unwrap();
     let make_j = defs.iter().find(|d| d.get("name").and_then(|n| n.as_str()) == Some("make")).unwrap();
     assert_eq!(make_j.get("pure_total"), Some(&Json::Bool(false)));
-    assert_eq!(make_j.get("latent_effects").and_then(|l| l.as_array()).map(|l| l.len()), Some(1));
+    assert_eq!(make_j.get("latent_effects").and_then(|l| l.as_array()).map(|l| l.len()), Some(2));
     assert!(make_j.get("effects").is_some() && make_j.get("provenance").is_some() && make_j.get("digest").is_some());
     // Closures inside tuples and data types count; a callback parameter of
     // the returned closure does not.
-    let nested = "type Box = B(() -> String ! {FS})\nfn make() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> total (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
+    let nested = "type Box = B(() -> String ! {ReadFS})\nfn make() -> () -> String ! {ReadFS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> total (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
     // (v0.2a: `total` — a row-less function type now carries the hidden
     // `Diverge`, which v0.1 treated as total.)
     let a = tools::audit(&accepts(nested));
     let e = |n: &str| a.entries.iter().find(|e| e.name == n).unwrap().clone();
-    assert_eq!(e("wrap").latent_effects, vec!["FS"]);
-    assert_eq!(e("wrap").latent_provenance[0].1, vec!["wrap", "make", "FS.read_file"]);
+    assert_eq!(e("wrap").latent_effects, vec!["ReadFS"]);
+    assert_eq!(e("wrap").latent_provenance[0].1, vec!["wrap", "make", "ReadFS.read_file"]);
     assert!(e("takes").pure_total, "{:?}", e("takes").latent_effects);
     // Effect-polymorphic returned closures must not be marked PURE/TOTAL
     // (Daybreak Blue v0.1.1 re-verification follow-up).
-    let poly_src = "fn make() -> (() -> Unit ! e) -> Unit ! e = fn(g) { g() }\nfn load() -> Unit ! {FS} { let _ = read_file(\"x\"); () }\nfn main() -> Unit ! {FS} = make()(load)\n";
+    let poly_src = "fn make() -> (() -> Unit ! e) -> Unit ! e = fn(g) { g() }\nfn load() -> Unit ! {ReadFS} { let _ = read_file(\"x\"); () }\nfn main() -> Unit ! {ReadFS} = make()(load)\n";
     let pa = tools::audit(&accepts(poly_src));
     let pmake = pa.entries.iter().find(|e| e.name == "make").unwrap();
     assert!(!pmake.pure_total, "polymorphic returned closure must not be pure_total");
@@ -868,17 +876,17 @@ fn d3_audit_reports_effects_of_returned_closures() {
     let ba = tools::audit(&accepts(bomb_src));
     assert!(t0.elapsed() < Duration::from_millis(250), "audit took {:?}", t0.elapsed());
     assert!(ba.entries.iter().find(|e| e.name == "keep").unwrap().pure_total);
-    let phantom_src = "type Phantom[a] = P\nfn phantom_fs() -> Phantom[() -> Unit ! {FS}] = P\ntype Swap[a, b] = Sw(Swap[b, a]) | Hold(b)\nfn make_fs() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn swapped() -> Swap[() -> String ! {FS}, Int] = Sw(Hold(make_fs()))\n";
+    let phantom_src = "type Phantom[a] = P\nfn phantom_fs() -> Phantom[() -> Unit ! {ReadFS}] = P\ntype Swap[a, b] = Sw(Swap[b, a]) | Hold(b)\nfn make_fs() -> () -> String ! {ReadFS} = fn() { read_file(\"x\") }\nfn swapped() -> Swap[() -> String ! {ReadFS}, Int] = Sw(Hold(make_fs()))\n";
     let pha = tools::audit(&accepts(phantom_src));
     let pe = |n: &str| pha.entries.iter().find(|e| e.name == n).unwrap().clone();
     assert!(pe("phantom_fs").pure_total, "{:?}", pe("phantom_fs").latent_effects);
     assert!(pe("phantom_fs").latent_effects.is_empty());
     assert!(!pe("swapped").pure_total);
-    assert_eq!(pe("swapped").latent_effects, vec!["FS"]);
+    assert_eq!(pe("swapped").latent_effects, vec!["ReadFS"]);
     // Top-level closure constants must participate in provenance chains.
-    let const_src = "let c = fn() { read_file(\"x\") }\nfn make() -> () -> String ! {FS} = c\nfn main() -> String ! {FS} = make()()\n";
+    let const_src = "let c = fn() { read_file(\"x\") }\nfn make() -> () -> String ! {ReadFS} = c\nfn main() -> String ! {ReadFS} = make()()\n";
     let ca = tools::audit(&accepts(const_src));
     let ce = |n: &str| ca.entries.iter().find(|e| e.name == n).unwrap().clone();
-    assert_eq!(ce("make").latent_provenance, vec![("FS".to_string(), vec!["make".to_string(), "c".to_string(), "FS.read_file".to_string()])]);
-    assert_eq!(ce("main").provenance, vec![("FS".to_string(), vec!["main".to_string(), "make".to_string(), "c".to_string(), "FS.read_file".to_string()])]);
+    assert_eq!(ce("make").latent_provenance, vec![("ReadFS".to_string(), vec!["make".to_string(), "c".to_string(), "ReadFS.read_file".to_string()])]);
+    assert_eq!(ce("main").provenance, vec![("ReadFS".to_string(), vec!["main".to_string(), "make".to_string(), "c".to_string(), "ReadFS.read_file".to_string()])]);
 }
