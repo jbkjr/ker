@@ -671,3 +671,424 @@ fn main() {
     assert_eq!(count_checks(&p_default, "g", false, true), 1);
     assert_eq!(count_checks(&p_release, "g", false, true), 0);
 }
+
+// ---------------------------------------------------------------------------
+// 8. Freeze Closure Track 1A Regressions (Sol H1, H2, H3, L1, M2 + CLI)
+
+#[test]
+fn sol_h1_early_return_joined_with_fallthrough_never_falsely_proved() {
+    // Exact Sol H1 reproducer: `if b { return 2 }; 1` must NOT be `Proved`!
+    let src = "\
+fn f(b: Bool) -> Int
+  ensures result == 1
+{
+  if b { return 2 }
+  1
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let ens = c.contracts.iter().find(|r| r.fn_name == "f" && r.kind.is_ensures()).unwrap();
+    assert_eq!(ens.status, ContractStatus::RuntimeCheck, "early return must prevent false Proved");
+
+    // Calling f(true) under `--contracts=verify-proved` must trap with ordinary
+    // postcondition failure, NEVER `E_PROVER_SOUNDNESS_BUG`!
+    let dir = TempDir::new("sol-h1");
+    dir.write(
+        "ret_trap.ker",
+        &format!("{}fn main() -> Unit ! {{Stdout}} {{\n  println(show(f(true)))\n}}\n", src),
+    );
+    let o = ker_in(&dir.0, &["run", "--contracts=verify-proved", "ret_trap.ker"]);
+    assert_eq!(code(&o), 3, "expected postcondition trap exit 3; stderr:\n{}", stderr(&o));
+    assert!(stderr(&o).contains("E_CONTRACT_ENSURES"), "stderr:\n{}", stderr(&o));
+    assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "stderr:\n{}", stderr(&o));
+
+    // Calling f(false) succeeds cleanly.
+    dir.write(
+        "ret_ok.ker",
+        &format!("{}fn main() -> Unit ! {{Stdout}} {{\n  println(show(f(false)))\n}}\n", src),
+    );
+    let o = ker_in(&dir.0, &["run", "--contracts=verify-proved", "ret_ok.ker"]);
+    assert_eq!(code(&o), 0, "stderr:\n{}", stderr(&o));
+    assert_eq!(stdout(&o), "1\n");
+
+    // Early return inside a summarized callee must also propagate to caller.
+    let summary_src = "\
+fn helper(b: Bool) -> Int {
+  if b { return 2 }
+  1
+}
+fn caller(b: Bool) -> Int
+  ensures result == 1
+{
+  helper(b)
+}
+";
+    let cs = check(summary_src);
+    assert!(cs.ok(), "{}", cs.render());
+    let ens_c = cs.contracts.iter().find(|r| r.fn_name == "caller" && r.kind.is_ensures()).unwrap();
+    assert_eq!(ens_c.status, ContractStatus::RuntimeCheck);
+
+    // Unconditional early return before dead fallthrough uses returned value alone.
+    let uncond_ok = check("fn u() -> Int\n  ensures result == 2\n{\n  return 2\n  1\n}\n");
+    assert!(uncond_ok.ok(), "{}", uncond_ok.render());
+    let u_ens = uncond_ok.contracts.iter().find(|r| r.fn_name == "u" && r.kind.is_ensures()).unwrap();
+    assert_eq!(u_ens.status, ContractStatus::Proved);
+}
+
+#[test]
+fn sol_h2_var_assignment_and_loops_invalidate_abstract_state() {
+    // Exact Sol H2 reproducer: must NOT be `Proved`!
+    let exact = "\
+fn g(x: Int) -> Int
+  ensures result == 1
+{
+  var n = x
+  assert n == 1
+  n = 2
+  n
+}
+";
+    let c = check(exact);
+    let g_ens = c.contracts.iter().find(|r| r.fn_name == "g" && r.kind.is_ensures()).unwrap();
+    assert_ne!(g_ens.status, ContractStatus::Proved, "mutated var must never stay Proved");
+    assert_eq!(g_ens.status, ContractStatus::FailedStatic);
+
+    // Branch, compound, and loop mutations stay `RuntimeCheck` and never trigger
+    // `E_PROVER_SOUNDNESS_BUG` under `--contracts=verify-proved`.
+    let dynamic = "\
+fn g_branch(x: Int, b: Bool) -> Int
+  ensures result == 1
+{
+  var n = x
+  assert n == 1
+  if b { n = 2 }
+  n
+}
+
+fn g_compound(x: Int) -> Int
+  ensures result == 1
+{
+  var n = x
+  assert n == 1
+  n += 1
+  n
+}
+
+fn g_loop(x: Int) -> Int
+  ensures result == 1
+{
+  var n = x
+  assert n == 1
+  var i = 0
+  while i < 1 {
+    n = 2
+    i += 1
+  }
+  n
+}
+";
+    let cd = check(dynamic);
+    assert!(cd.ok(), "{}", cd.render());
+    for name in ["g_branch", "g_compound", "g_loop"] {
+        let r = cd.contracts.iter().find(|r| r.fn_name == name && r.kind.is_ensures()).unwrap();
+        assert_eq!(r.status, ContractStatus::RuntimeCheck, "{} must be RuntimeCheck", name);
+    }
+
+    let dir = TempDir::new("sol-h2");
+    for (fname, call) in [
+        ("branch.ker", "g_branch(1, true)"),
+        ("compound.ker", "g_compound(1)"),
+        ("loop.ker", "g_loop(1)"),
+    ] {
+        dir.write(
+            fname,
+            &format!("{}fn main() -> Unit ! {{Stdout}} {{\n  println(show({}))\n}}\n", dynamic, call),
+        );
+        let o = ker_in(&dir.0, &["run", "--contracts=verify-proved", fname]);
+        assert_eq!(code(&o), 3, "{} stderr:\n{}", fname, stderr(&o));
+        assert!(stderr(&o).contains("E_CONTRACT_ENSURES"), "{} stderr:\n{}", fname, stderr(&o));
+        assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "{} stderr:\n{}", fname, stderr(&o));
+    }
+
+    // Nested block mutation must also survive the block.
+    let nested = "\
+fn g_nested(x: Int) -> Int
+  ensures result == 1
+{
+  var n = x
+  assert n == 1
+  {
+    n = 2
+  }
+  n
+}
+";
+    let cn = check(nested);
+    let n_ens = cn.contracts.iter().find(|r| r.fn_name == "g_nested" && r.kind.is_ensures()).unwrap();
+    assert_ne!(n_ens.status, ContractStatus::Proved);
+}
+
+#[test]
+fn sol_h3_ordinary_contracts_close_all_four_o1_bypasses() {
+    // 1a. HOF helper passed a recursive function.
+    let hof_helper = "\
+total fn rec_ok(n: Int) -> Bool
+  decreases n
+{
+  if n <= 0 { true } else { rec_ok(n - 1) }
+}
+fn apply(f: total (Int) -> Bool, x: Int) -> Bool {
+  f(x)
+}
+fn bad(n: Int) -> Int
+  requires apply(rec_ok, n)
+{
+  n
+}
+";
+    let c1a = check(hof_helper);
+    assert!(error_codes(&c1a).contains(&"E_RECURSIVE_CONTRACT".to_string()), "{}", c1a.render());
+
+    // 1b. Calling a function-typed parameter directly inside an ordinary contract.
+    let hof_param = "\
+fn bad(p: total (Int) -> Bool, x: Int) -> Int
+  requires p(x)
+{
+  x
+}
+";
+    let c1b = check(hof_param);
+    assert!(error_codes(&c1b).contains(&"E_RECURSIVE_CONTRACT".to_string()), "{}", c1b.render());
+
+    // 2a. Non-recursive helper containing a self-recursive local `fn`.
+    let local_rec = "\
+fn helper(n: Int) -> Bool {
+  fn down(k: Int) -> Bool {
+    if k <= 0 { true } else { down(k - 1) }
+  }
+  down(n)
+}
+fn bad(n: Int) -> Int
+  requires helper(n)
+{
+  n
+}
+";
+    let c2a = check(local_rec);
+    assert!(error_codes(&c2a).contains(&"E_RECURSIVE_CONTRACT".to_string()), "{}", c2a.render());
+
+    // 2b. Non-recursive helper containing mutually recursive local `fn`s.
+    let local_mut_rec = "\
+fn helper(n: Int) -> Bool {
+  fn is_even(k: Int) -> Bool {
+    if k <= 0 { true } else { is_odd(k - 1) }
+  }
+  fn is_odd(k: Int) -> Bool {
+    if k <= 0 { false } else { is_even(k - 1) }
+  }
+  is_even(n)
+}
+fn bad(n: Int) -> Int
+  requires helper(n)
+{
+  n
+}
+";
+    let c2b = check(local_mut_rec);
+    assert!(error_codes(&c2b).contains(&"E_RECURSIVE_CONTRACT".to_string()), "{}", c2b.render());
+
+    // 3. `str_slice` in an ordinary contract (O(n) UTF-8 indexing/slicing).
+    let str_slice_src = "\
+fn bad(s: String) -> String
+  requires len(str_slice(s, 0, 1)) >= 0
+{
+  s
+}
+";
+    let c3 = check(str_slice_src);
+    assert!(error_codes(&c3).contains(&"E_RECURSIVE_CONTRACT".to_string()), "{}", c3.render());
+
+    // 4. Structural equality/ordering on non-scalar or recursive types.
+    for (label, src) in [
+        ("Array == ", "fn bad(xs: Array[Int], ys: Array[Int]) -> Int\n  requires xs == ys\n{\n  len(xs)\n}\n"),
+        ("Array eq()", "fn bad(xs: Array[Int], ys: Array[Int]) -> Int\n  requires eq(xs, ys)\n{\n  len(xs)\n}\n"),
+        ("String ==", "fn bad(a: String, b: String) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
+        ("List ==", "fn bad(xs: List[Int], ys: List[Int]) -> Int\n  requires xs == ys\n{\n  0\n}\n"),
+        ("Dict ==", "fn bad(a: Dict[String, Int], b: Dict[String, Int]) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
+        ("SortedDict ==", "fn bad(a: SortedDict[String, Int], b: SortedDict[String, Int]) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
+        ("Polymorphic Eq[a]", "fn bad(x: a, y: a) -> Bool where Eq[a]\n  requires x == y\n{\n  true\n}\n"),
+    ] {
+        let c4 = check(src);
+        assert!(
+            error_codes(&c4).contains(&"E_RECURSIVE_CONTRACT".to_string()),
+            "case `{}` should emit E_RECURSIVE_CONTRACT:\n{}",
+            label,
+            c4.render()
+        );
+    }
+
+    // Flat scalars, tuples, flat structs, and non-recursive enums remain accepted!
+    let flat_ok = "\
+type Color = Red | Black
+struct Pt { x: Int, y: Int }
+
+fn f_color(c: Color) -> Color
+  requires c == Red or c == Black
+  ensures (result == Black)
+{
+  Black
+}
+
+fn f_pt(p: Pt, q: Pt) -> Pt
+  requires p == q
+{
+  p
+}
+";
+    let cok = check(flat_ok);
+    assert!(cok.ok(), "{}", cok.render());
+
+    // `spec requires` / `spec ensures` still allow all four!
+    let spec_ok = "\
+total fn rec_ok(n: Int) -> Bool
+  decreases n
+{
+  if n <= 0 { true } else { rec_ok(n - 1) }
+}
+fn apply(f: total (Int) -> Bool, x: Int) -> Bool {
+  f(x)
+}
+fn ok_spec(p: total (Int) -> Bool, xs: Array[Int], ys: Array[Int], s: String, n: Int) -> Array[Int]
+  spec requires p(n) and apply(rec_ok, n) and xs == ys and len(str_slice(s, 0, 1)) >= 0
+  spec ensures result == xs
+{
+  xs
+}
+";
+    let cspec = check(spec_ok);
+    assert!(cspec.ok(), "{}", cspec.render());
+}
+
+#[test]
+fn sol_l1_vacuous_contract_reflexivity_precision() {
+    // Non-reflexive types MUST emit ZERO `W_VACUOUS_CONTRACT`:
+    // (a) Array[Float]
+    let arr_flt = check("fn f(xs: Array[Float]) -> Array[Float]\n  spec requires xs == xs\n{\n  xs\n}\n");
+    assert!(arr_flt.ok(), "{}", arr_flt.render());
+    assert!(!warning_codes(&arr_flt).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", arr_flt.render());
+
+    // (b) Generic `a where Eq[a]`
+    let generic_eq = check("fn f(x: a) -> a where Eq[a]\n  spec requires x == x\n{\n  x\n}\n");
+    assert!(generic_eq.ok(), "{}", generic_eq.render());
+    assert!(!warning_codes(&generic_eq).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", generic_eq.render());
+
+    // (c) Custom `impl Eq[T]`
+    let custom_eq = "\
+struct Weird { n: Int }
+impl Eq[Weird] {
+  fn eq(a: Weird, b: Weird) -> Bool {
+    a.n != b.n
+  }
+}
+fn f(w: Weird) -> Weird
+  requires w == w
+{
+  w
+}
+";
+    let cust = check(custom_eq);
+    assert!(cust.ok(), "{}", cust.render());
+    assert!(!warning_codes(&cust).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", cust.render());
+
+    // Statically reflexive `Int` and `requires true` STILL emit `W_VACUOUS_CONTRACT`.
+    let vac = check("fn f(x: Int) -> Int\n  requires true\n  ensures result == result\n{\n  x\n}\n");
+    assert!(vac.ok(), "{}", vac.render());
+    let vac_count = warning_codes(&vac).iter().filter(|c| c.as_str() == "W_VACUOUS_CONTRACT").count();
+    assert_eq!(vac_count, 2, "{}", vac.render());
+}
+
+#[test]
+fn sol_m2_audit_may_trap_detects_format_spec_and_trapping_custom_impls() {
+    let src = "\
+struct BadEq { n: Int }
+impl Eq[BadEq] {
+  fn eq(a: BadEq, b: BadEq) -> Bool {
+    quot(a.n, b.n) == 1
+  }
+}
+
+struct GoodEq { n: Int }
+impl Eq[GoodEq] {
+  fn eq(a: GoodEq, b: GoodEq) -> Bool {
+    a.n == b.n
+  }
+}
+
+struct BadShow { n: Int }
+impl Show[BadShow] {
+  fn show(x: BadShow) -> String {
+    show(quot(1, x.n))
+  }
+}
+
+fn bad_fmt() -> String {
+  \"{1:.2d}\"
+}
+
+fn calls_bad_fmt() -> String {
+  bad_fmt()
+}
+
+fn plain_interp(n: Int) -> String {
+  \"val={n}\"
+}
+
+fn cmp_bad_arr(xs: Array[BadEq], ys: Array[BadEq]) -> Bool {
+  xs == ys
+}
+
+fn cmp_good_arr(xs: Array[GoodEq], ys: Array[GoodEq]) -> Bool {
+  xs == ys
+}
+
+fn show_bad_arr(xs: Array[BadShow]) -> String {
+  show(xs)
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let entry = |name: &str| a.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {}", name));
+
+    assert!(entry("bad_fmt").may_trap, "non-empty format spec can trap E_FORMAT_SPEC");
+    assert!(entry("calls_bad_fmt").may_trap, "transitive callee with format spec may trap");
+    assert!(!entry("plain_interp").may_trap, "plain Int interpolation without format spec is trap-free");
+    assert!(entry("cmp_bad_arr").may_trap, "structural Array == with trapping custom Eq may trap");
+    assert!(!entry("cmp_good_arr").may_trap, "structural Array == with trap-free custom Eq is trap-free");
+    assert!(entry("show_bad_arr").may_trap, "show on Array of trapping custom Show may trap");
+}
+
+#[test]
+fn cli_version_and_subcommand_help() {
+    let dir = TempDir::new("cli-help");
+    let expected_ver = format!("ker {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0-alpha");
+
+    let ov = ker_in(&dir.0, &["--version"]);
+    assert_eq!(code(&ov), 0);
+    assert_eq!(stdout(&ov).trim(), expected_ver);
+
+    let oh = ker_in(&dir.0, &["--help"]);
+    assert_eq!(code(&oh), 0);
+    assert!(stdout(&oh).starts_with(&expected_ver), "{}", stdout(&oh));
+
+    for cmd in ["check", "run", "build", "test", "fmt", "hash", "graph", "audit", "query", "iface", "ir", "repl"] {
+        for flag in ["--help", "-h"] {
+            let o = ker_in(&dir.0, &[cmd, flag]);
+            assert_eq!(code(&o), 0, "ker {} {} failed; stderr:\n{}", cmd, flag, stderr(&o));
+            assert!(stdout(&o).starts_with(&expected_ver), "ker {} {} stdout:\n{}", cmd, flag, stdout(&o));
+            assert!(stderr(&o).is_empty(), "ker {} {} unexpected stderr:\n{}", cmd, flag, stderr(&o));
+        }
+    }
+}

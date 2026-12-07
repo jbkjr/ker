@@ -2,7 +2,7 @@
 
 Ker is a compiled functional programming language designed so you get **Python-like clarity, strong static guarantees, and C-level native speed** without choosing between them. Values are immutable by default, side effects appear right in function signatures, and ordinary loops and local variables work naturally without borrow-checker annotations.
 
-> **Quick command map:** `ker run file.ker` runs a program, `ker check file.ker` checks types/effects/contracts, `ker test file.ker` runs unit tests and property tests, `ker fmt file.ker` formats code canonically, `ker audit file.ker` lists every side effect and capability a program can use, and `ker repl` starts an interactive session.
+> **Quick command map:** `ker run file.ker` runs a program, `ker check file.ker` checks types/effects/contracts, `ker test file.ker` runs unit tests and property tests, `ker fmt file.ker` prints canonically formatted source to stdout (`ker fmt --write file.ker` edits in place; `--check` verifies formatting), `ker audit file.ker` lists every side effect and capability a program can use, and `ker repl` starts an interactive session. Run `ker <command> --help` for options.
 
 ---
 
@@ -89,17 +89,21 @@ Square brackets `[...]` are for collections (arrays and dicts); curly braces `{.
 |---|---|---|---|
 | `Array[a]` | `[1, 2, 3]` | Index `0..len-1` | Contiguous COW buffer; negative index is an error (`xs.last()`) |
 | `Dict[k, v]` | `["a": 1, "b": 2]`, empty `[:]` | **Insertion order** (like Python 3.7+) | Deterministic iteration, HashDoS-resistant, `Eq` is order-independent |
-| `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order** | `range(lo, hi)`, `min_entry()`, `max_entry()`, canonical `Eq`/`Ord`/`Show`, usable as map key |
+| `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order** | `range(lo, hi)` (half-open `[lo, hi)` → `Array[(k, v)]`), `min_entry()`, `max_entry()`, canonical `Eq`/`Ord`/`Show`, usable as map key |
 
 ```ker
 fn demo_dicts() -> Dict[String, Int] {
   let scores = ["alice": 95, "bob": 88]
   var counts: Dict[String, Int] = [:]
-  counts["alice"] = scores.find_or("alice", 0) + 1
+  for (name, score) in scores {
+    counts[name] = score + 1
+  }
   counts
 }
 ```
 
+- **Iterating dicts (`for (k, v) in d`):** Unlike Python's keys-only `for k in d`, iterating a `Dict` or `SortedDict` yields `(key, value)` pairs directly: `for (k, v) in d { ... }`.
+- **Sorted range queries:** `SortedDict::range(lo, hi)` (or `sd.range(lo, hi)`) is **half-open `[lo, hi)`** — it includes keys `k >= lo` and excludes `k >= hi` — and returns `Array[(k, v)]` in sorted key order.
 - **Float keys (`-0.0` and `NaN`):** `==` and `<` on `Float` obey IEEE-754 (`NaN != NaN`), while `Ord[Float]::cmp` (used by `Dict`, `SortedDict`, and `sort`) uses NumPy total order (`-0.0` equivalent to `+0.0`, all `NaN`s equal and sorted last, preserving the first-inserted key representative).
 - **Sets:** `Set[k]` (insertion-ordered) and `SortedSet[k]` (sorted).
 
@@ -164,8 +168,8 @@ fn run_demo() -> (Int, Int) {
 }
 ```
 
-- **`finally => cleanup()`** runs deterministically on normal return, abort/`Throw`, or cancellation, with the handler's `state` variable directly in scope.
-- **Scoped capabilities (`cap effect`):** `with dir <- fs::open_read_dir("./data")` mints a confined handle (`dir.read_at(path)`, `dir.list_at(".")`) enforced by the OS kernel (`openat2` / dirfd traversal) so code holding `dir` can never escape `./data` via `..` or symlinks.
+- **`finally => cleanup()` & `where OneShot[e]`:** A `finally` clause runs deterministically on normal return, abort/`Throw`, or cancellation, with the handler's `state` variable directly in scope. When adding `finally` to a handler polymorphic over an outer effect row `e`, add `where OneShot[e]` (for example `fn with_resource(body: () -> a ! {MyEff | e}) -> a ! e where OneShot[e]`) so the compiler knows outer effects cannot resume the block multiple times and duplicate cleanup.
+- **Scoped capabilities (`cap effect`):** `with dir <- fs::open_read_dir("./data")` mints a confined handle (`dir.read_at(path)`, `dir.list_at(".")`, returning `Result[_, IoError]` on fallible I/O ops) enforced by the OS kernel (`openat2` / dirfd traversal) so code holding `dir` can never escape `./data` via `..` or symlinks.
 
 ---
 
@@ -174,7 +178,7 @@ fn run_demo() -> (Int, Int) {
 - **`requires` / `ensures` / `invariant`:** Non-recursive $O(1)$ pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound automatically inside `ensures`, and remains an ordinary variable name everywhere else!).
 - **`spec requires` / `spec ensures` / `spec invariant`:** Arbitrary (even recursive) specifications checked in `ker test`, `ker prop`, and debug builds, erased in `--release`.
 - **`total fn`:** Guarantees termination (structural recursion or `decreases` measure) and forbids hidden divergence. Performance assertions use `@fbip`, `@tco`, and `@kernel`.
-- **First-class `test` and `prop`:**
+- **First-class `test` and `prop`:** `test` blocks use `assert` statements; **`prop` bodies return `Bool` directly** (do not use `assert` inside `prop`, because the runner shrinks failing inputs by testing when the `Bool` expression returns `false`):
 
 ```ker
 total fn abs_val(x: Int) -> Int
@@ -186,5 +190,9 @@ total fn abs_val(x: Int) -> Int
 test "abs_val basic" {
   assert abs_val(-5) == 5
   assert abs_val(0) == 0
+}
+
+prop "abs_val is non-negative and even" (x: Int) {
+  x <= -1000000 or (abs_val(x) >= 0 and abs_val(0 - x) == abs_val(x))
 }
 ```

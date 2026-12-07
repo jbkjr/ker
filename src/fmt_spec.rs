@@ -184,6 +184,49 @@ fn group_digits(digits: &str, sep: char, group_len: usize) -> String {
     out
 }
 
+fn group_and_zero_pad(
+    prefix: &str,
+    int_digits: &str,
+    suffix: &str,
+    sep: char,
+    group_len: usize,
+    spec: FormatSpec,
+) -> String {
+    let grouped_len = |d: usize| d + d.saturating_sub(1) / group_len;
+    let use_zero_pad = spec.zero_pad && spec.align.is_none() && spec.fill.is_none();
+    let padded_digits = if use_zero_pad {
+        if let Some(w) = spec.width {
+            let fixed = prefix.chars().count() + suffix.chars().count();
+            let target = w.saturating_sub(fixed);
+            let mut d = int_digits.len();
+            while grouped_len(d) < target {
+                d += 1;
+            }
+            if d > int_digits.len() {
+                let mut s = String::with_capacity(d);
+                for _ in 0..(d - int_digits.len()) {
+                    s.push('0');
+                }
+                s.push_str(int_digits);
+                s
+            } else {
+                int_digits.to_string()
+            }
+        } else {
+            int_digits.to_string()
+        }
+    } else {
+        int_digits.to_string()
+    };
+    let grouped = group_digits(&padded_digits, sep, group_len);
+    let body = if suffix.is_empty() {
+        grouped
+    } else {
+        format!("{grouped}{suffix}")
+    };
+    apply_alignment(prefix, &body, spec, true)
+}
+
 fn apply_alignment(prefix: &str, body: &str, spec: FormatSpec, default_right: bool) -> String {
     let total_chars = prefix.chars().count() + body.chars().count();
     let Some(w) = spec.width else {
@@ -195,17 +238,6 @@ fn apply_alignment(prefix: &str, body: &str, spec: FormatSpec, default_right: bo
     let pad_n = w - total_chars;
     if spec.zero_pad && spec.align.is_none() && spec.fill.is_none() && default_right {
         // Sign/base-aware zero padding (like Python `04d` -> `-005`, `#06x` -> `0x002a`).
-        if let Some(sep) = spec.grouping {
-            // For grouped zero-padding, pad digits then re-group cleanly.
-            let mut out = String::with_capacity(w);
-            out.push_str(prefix);
-            for _ in 0..pad_n {
-                out.push('0');
-            }
-            out.push_str(body);
-            let _ = sep;
-            return out;
-        }
         let mut out = String::with_capacity(w);
         out.push_str(prefix);
         for _ in 0..pad_n {
@@ -279,17 +311,16 @@ fn format_int(n: i64, spec: FormatSpec) -> Result<String, String> {
         'o' => (if spec.alt { "0o" } else { "" }, format!("{mag:o}"), 4),
         _ => return Err(format!("format type `{ty}` not supported for Int")),
     };
-    let digits = match spec.grouping {
+    let prefix = format!("{}{}", sign_prefix(is_neg, spec.sign), base_prefix);
+    match spec.grouping {
         Some(sep) => {
             if sep == ',' && ty != 'd' {
                 return Err("`,` grouping is only valid for decimal formats".into());
             }
-            group_digits(&raw_digits, sep, group_len)
+            Ok(group_and_zero_pad(&prefix, &raw_digits, "", sep, group_len, spec))
         }
-        None => raw_digits,
-    };
-    let prefix = format!("{}{}", sign_prefix(is_neg, spec.sign), base_prefix);
-    Ok(apply_alignment(&prefix, &digits, spec, true))
+        None => Ok(apply_alignment(&prefix, &raw_digits, spec, true)),
+    }
 }
 
 fn normalize_exp(s: String, upper: bool) -> String {
@@ -339,19 +370,30 @@ fn format_float(x: f64, spec: FormatSpec) -> Result<String, String> {
         Some('g') | Some('G') => {
             let upper = spec.ty == Some('G');
             let sig = prec.max(1);
-            let exp = if mag == 0.0 { 0 } else { mag.log10().floor() as i32 };
+            // Round to `sig` significant digits first via scientific notation so
+            // rounding-induced exponent bumps (e.g. `999.9` with `.3g` -> `1e+03`)
+            // match Python 3 verbatim.
+            let sci = format!("{mag:.p$e}", p = sig - 1);
+            let exp: i32 = sci
+                .split_once('e')
+                .and_then(|(_, e)| e.parse::<i32>().ok())
+                .unwrap_or(0);
             if exp < -4 || exp >= sig as i32 {
                 let raw = if upper {
                     format!("{mag:.p$E}", p = sig - 1)
                 } else {
-                    format!("{mag:.p$e}", p = sig - 1)
+                    sci
                 };
                 let norm = normalize_exp(raw, upper);
+                let m = if upper { 'E' } else { 'e' };
+                let (mant, rest) = norm.split_once(m).unwrap();
                 if spec.alt {
-                    norm
+                    if mant.contains('.') {
+                        norm
+                    } else {
+                        format!("{mant}.{m}{rest}")
+                    }
                 } else {
-                    let m = if upper { 'E' } else { 'e' };
-                    let (mant, rest) = norm.split_once(m).unwrap();
                     let trimmed = if mant.contains('.') {
                         mant.trim_end_matches('0').trim_end_matches('.')
                     } else {
@@ -362,7 +404,9 @@ fn format_float(x: f64, spec: FormatSpec) -> Result<String, String> {
             } else {
                 let frac = (sig as i32 - 1 - exp).max(0) as usize;
                 let s = format!("{mag:.frac$}");
-                if spec.alt || !s.contains('.') {
+                if spec.alt {
+                    if s.contains('.') { s } else { format!("{s}.") }
+                } else if !s.contains('.') {
                     s
                 } else {
                     s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -371,19 +415,15 @@ fn format_float(x: f64, spec: FormatSpec) -> Result<String, String> {
         }
         _ => unreachable!(),
     };
-    let body = match spec.grouping {
+    match spec.grouping {
         Some(sep) => {
-            if let Some((int_part, frac_part)) = body.split_once('.') {
-                format!("{}.{}", group_digits(int_part, sep, 3), frac_part)
-            } else if let Some((int_part, rest)) = body.split_once('%') {
-                format!("{}%{}", group_digits(int_part, sep, 3), rest)
-            } else {
-                group_digits(&body, sep, 3)
-            }
+            // Grouping applies ONLY to the integer digits before `.`, `e`/`E`, or `%`.
+            let split_idx = body.find(|c: char| !c.is_ascii_digit()).unwrap_or(body.len());
+            let (int_digits, suffix) = body.split_at(split_idx);
+            Ok(group_and_zero_pad(pfx, int_digits, suffix, sep, 3, spec))
         }
-        None => body,
-    };
-    Ok(apply_alignment(pfx, &body, spec, true))
+        None => Ok(apply_alignment(pfx, &body, spec, true)),
+    }
 }
 
 fn format_str(s: &str, spec: FormatSpec) -> Result<String, String> {
@@ -442,6 +482,33 @@ mod tests {
         assert_eq!(format_value(FmtVal::Float(f64::NEG_INFINITY), ".2f").unwrap(), "-inf");
         assert_eq!(format_value(FmtVal::Float(123.456), ".4g").unwrap(), "123.5");
         assert_eq!(format_value(FmtVal::Float(123456.0), ".3g").unwrap(), "1.23e+05");
+    }
+
+    #[test]
+    fn python_edge_cases() {
+        // Sol L2 edge case 1: zero-padded grouped integers avoid leading separator.
+        assert_eq!(format_value(FmtVal::Int(1234), "010,d").unwrap(), "00,001,234");
+        assert_eq!(format_value(FmtVal::Int(1234), "09,d").unwrap(), "0,001,234");
+        assert_eq!(format_value(FmtVal::Int(1234), "08,d").unwrap(), "0,001,234");
+        assert_eq!(format_value(FmtVal::Int(1234), "07,d").unwrap(), "001,234");
+        assert_eq!(format_value(FmtVal::Int(-1234), "010,d").unwrap(), "-0,001,234");
+        assert_eq!(format_value(FmtVal::Int(42), "#010_x").unwrap(), "0x000_002a");
+        assert_eq!(format_value(FmtVal::Int(42), "#07_x").unwrap(), "0x0_002a");
+        assert_eq!(format_value(FmtVal::Float(1234.5), "012,.2f").unwrap(), "0,001,234.50");
+        assert_eq!(format_value(FmtVal::Float(1234.5), "011,.2f").unwrap(), "0,001,234.50");
+
+        // Sol L2 edge case 2: `.g` rounding that bumps exponent switches to scientific notation.
+        assert_eq!(format_value(FmtVal::Float(999.9), ".3g").unwrap(), "1e+03");
+        assert_eq!(format_value(FmtVal::Float(999.9), "#.3g").unwrap(), "1.00e+03");
+        assert_eq!(format_value(FmtVal::Float(999.99), ".4g").unwrap(), "1000");
+        assert_eq!(format_value(FmtVal::Float(999.99), "#.4g").unwrap(), "1000.");
+        assert_eq!(format_value(FmtVal::Float(0.00009999), ".3g").unwrap(), "0.0001");
+        assert_eq!(format_value(FmtVal::Float(0.00009999), "#.3g").unwrap(), "0.000100");
+
+        // Sol L2 edge case 3: grouping only applies to mantissa integer digits before `e`/`E`.
+        assert_eq!(format_value(FmtVal::Float(1.0), ",.0e").unwrap(), "1e+00");
+        assert_eq!(format_value(FmtVal::Float(1.0), ",.0E").unwrap(), "1E+00");
+        assert_eq!(format_value(FmtVal::Float(1.0), "010,.0e").unwrap(), "00,001e+00");
     }
 
     #[test]
