@@ -1,6 +1,7 @@
 //! Stage M4 hardening: one or more permanent regression tests per finding
-//! in `REVIEW_FINDINGS.md` (M4B `S*`, M4A `F*` front-end/CLI items, and the
-//! Neon `N4`/`N6` query fixes). Each test is named after its finding.
+//! in `REVIEW_FINDINGS.md` (M4B `S*`, M4A `F*` front-end/CLI items, the
+//! Neon `N4`/`N6` query fixes, and the Daybreak Blue `D1`–`D3` fixes). Each
+//! test is named after its finding.
 //!
 //! Library tests check snippets with `driver::check_str`; anything that
 //! needs deep recursion, big inputs, stdin or the native back end drives
@@ -739,4 +740,134 @@ fn n4_subset_query_excludes_effect_polymorphic_functions() {
 fn n6_type_query_with_unknown_effect_label_matches_nothing() {
     assert_eq!(hits("() -> Int ! {Bogus}"), Vec::<String>::new());
     assert_eq!(hits("() -> Int"), vec!["pure1"]);
+}
+
+// ---------------------------------------------------------------------------
+// D1–D3: Daybreak Blue M4 cyber audit (fixed in v0.1.1)
+
+/// `T[W[...K]]` dispatch through `n` levels of `impl T[W[a]] where T[a]`
+/// to `impl T[K] { fn m(x) = <k_body> }`, called from `f`.
+fn w_chain(n: usize, k_body: &str, f: &str) -> String {
+    format!(
+        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ m(x: a) -> Int, }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
+        k_body,
+        f.replace("CHAIN", &format!("{}K{}", "W(".repeat(n), ")".repeat(n)))
+    )
+}
+
+#[test]
+fn d1_dispatch_through_a_33_level_impl_chain_reaches_the_terminal_impl() {
+    // The terminal impl calls back into `f`: divergent, not PURE/TOTAL.
+    rejects(&w_chain(33, "f()", "fn f() -> Int = m(CHAIN)"), "E_DIVERGENCE");
+    // The same recursion through a contract.
+    let c = rejects(&w_chain(33, "f()", "fn f() -> Int requires m(CHAIN) == 0 = 1"), "E_IMPURE_CONTRACT");
+    assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));
+    // Editing the terminal impl changes `f`'s dep_digest.
+    let dep_of_f = |src: &str| {
+        let c = accepts(src);
+        let f = def_id(&c, "f");
+        hash::digest_program(&c.resolved).deps[&f].clone()
+    };
+    let zero = w_chain(33, "0", "fn f() -> Int = m(CHAIN)");
+    assert_ne!(dep_of_f(&zero), dep_of_f(&w_chain(33, "1", "fn f() -> Int = m(CHAIN)")));
+    // Long terminating chains still check, run and audit as total.
+    let c = accepts(&w_chain(100, "0", "fn f() -> Int = m(CHAIN)"));
+    assert!(tools::audit(&c).entries.iter().find(|e| e.name == "f").unwrap().pure_total);
+    assert_eq!(value(&zero), "0");
+}
+
+/// Check `src` in-process; it must fail with `E_TRAIT_TOO_COMPLEX` in under
+/// a second.
+fn rejects_quickly_as_too_complex(src: &str) {
+    let start = Instant::now();
+    let c = check(src);
+    let took = start.elapsed();
+    assert!(!c.ok() && codes(&c).iter().any(|x| x == "E_TRAIT_TOO_COMPLEX"), "expected E_TRAIT_TOO_COMPLEX, got {:?}\n{}", codes(&c), src);
+    assert!(took < Duration::from_secs(1), "took {:?}:\n{}", took, src);
+}
+
+#[test]
+fn d2_cyclic_and_growing_impl_bounds_fail_fast_with_e_trait_too_complex() {
+    let mark = |bound: &str| format!("type W[a] = W(a)\ntrait Mark[a] {{ mark(x: a) -> Int, }}\nimpl Mark[W[a]] where {} {{ fn mark(x) = 1 }}\nfn main() -> Int = mark(W(1))\n", bound);
+    rejects_quickly_as_too_complex(&mark("Mark[W[a]]"));
+    rejects_quickly_as_too_complex(&mark("Mark[W[W[a]]]"));
+    // Through the real binary as well: a nonzero exit, never `ok`.
+    let dir = Scratch::new("d2");
+    dir.write("grow.ker", &mark("Mark[W[W[a]]]"));
+    let (o, _) = ker_timed(&dir.0, &["check", "--json", "grow.ker"], Duration::from_secs(10));
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(diag_codes(&json_of(&o)).iter().any(|c| c == "E_TRAIT_TOO_COMPLEX"), "{}", stdout(&o));
+    // Well-founded bounds keep working.
+    let ok = "type W[a] = W(a)\ntrait Mark[a] { mark(x: a) -> Int, }\nimpl Mark[Int] { fn mark(x) = 0 }\nimpl Mark[W[a]] where Mark[a] { fn mark(x) = match x { W(y) => 1 + mark(y), } }\nfn main() -> Int = mark(W(W(W(5))))\n";
+    assert_eq!(value(ok), "3");
+}
+
+#[test]
+fn d3_audit_reports_effects_of_returned_closures() {
+    let src = "fn make() -> () -> String ! {FS} = fn() { read_file(\"/etc/hosts\") }\nfn main() -> String ! {FS} = make()()\n";
+    let a = tools::audit(&accepts(src));
+    let make = a.entries.iter().find(|e| e.name == "make").unwrap();
+    assert!(!make.pure_total, "make returns an FS closure");
+    assert_eq!(make.latent_effects, vec!["FS"]);
+    assert_eq!(make.latent_provenance, vec![("FS".to_string(), vec!["make".to_string(), "FS.read_file".to_string()])]);
+    let main = a.entries.iter().find(|e| e.name == "main").unwrap();
+    assert_eq!(main.provenance, vec![("FS".to_string(), vec!["main".to_string(), "make".to_string(), "FS.read_file".to_string()])]);
+    let text = a.render();
+    assert!(text.contains("make  EXECUTION-PURE; RETURNS CLOSURE WITH FS"), "{}", text);
+    assert!(text.contains("FS: main -> make -> FS.read_file"), "{}", text);
+    // The JSON form keeps its fields and adds the latent ones.
+    let dir = Scratch::new("d3");
+    dir.write("closure.ker", src);
+    let j = json_of(&ker_in(&dir.0, &["audit", "--json", "closure.ker"]));
+    let defs = j.get("definitions").and_then(|d| d.as_array()).unwrap();
+    let make_j = defs.iter().find(|d| d.get("name").and_then(|n| n.as_str()) == Some("make")).unwrap();
+    assert_eq!(make_j.get("pure_total"), Some(&Json::Bool(false)));
+    assert_eq!(make_j.get("latent_effects").and_then(|l| l.as_array()).map(|l| l.len()), Some(1));
+    assert!(make_j.get("effects").is_some() && make_j.get("provenance").is_some() && make_j.get("digest").is_some());
+    // Closures inside tuples and data types count; a callback parameter of
+    // the returned closure does not.
+    let nested = "type Box = B(() -> String ! {FS})\nfn make() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn wrap() -> (Int, Box) = (1, B(make()))\nfn takes() -> (() -> Unit ! {Console}) -> Int = fn(g) { 1 }\n";
+    let a = tools::audit(&accepts(nested));
+    let e = |n: &str| a.entries.iter().find(|e| e.name == n).unwrap().clone();
+    assert_eq!(e("wrap").latent_effects, vec!["FS"]);
+    assert_eq!(e("wrap").latent_provenance[0].1, vec!["wrap", "make", "FS.read_file"]);
+    assert!(e("takes").pure_total, "{:?}", e("takes").latent_effects);
+    // Effect-polymorphic returned closures must not be marked PURE/TOTAL
+    // (Daybreak Blue v0.1.1 re-verification follow-up).
+    let poly_src = "fn make() -> (() -> Unit ! e) -> Unit ! e = fn(g) { g() }\nfn load() -> Unit ! {FS} { let _ = read_file(\"x\"); () }\nfn main() -> Unit ! {FS} = make()(load)\n";
+    let pa = tools::audit(&accepts(poly_src));
+    let pmake = pa.entries.iter().find(|e| e.name == "make").unwrap();
+    assert!(!pmake.pure_total, "polymorphic returned closure must not be pure_total");
+    assert!(pmake.latent_polymorphic);
+    assert!(pmake.latent_effects.is_empty());
+    let ptext = pa.render();
+    assert!(ptext.contains("make  EXECUTION-PURE; RETURNS CLOSURE WITH polymorphic effects"), "{}", ptext);
+    let pdir = Scratch::new("d3_poly");
+    pdir.write("poly.ker", poly_src);
+    let pj = json_of(&ker_in(&pdir.0, &["audit", "--json", "poly.ker"]));
+    let pdefs = pj.get("definitions").and_then(|d| d.as_array()).unwrap();
+    let pmake_j = pdefs.iter().find(|d| d.get("name").and_then(|n| n.as_str()) == Some("make")).unwrap();
+    assert_eq!(pmake_j.get("pure_total"), Some(&Json::Bool(false)));
+    assert_eq!(pmake_j.get("latent_polymorphic"), Some(&Json::Bool(true)));
+    // Polymorphic-recursive ADT must audit in bounded time (no exponential
+    // blowup), phantom type params must not cause false positives, and
+    // swapped-param recursive ADTs must still report stored closures.
+    let bomb_src = "type Bomb[a] = More(Bomb[(a, a, a, a)]) | Stop\nfn keep(x: Bomb[Unit]) -> Bomb[Unit] = x\n";
+    let t0 = Instant::now();
+    let ba = tools::audit(&accepts(bomb_src));
+    assert!(t0.elapsed() < Duration::from_millis(250), "audit took {:?}", t0.elapsed());
+    assert!(ba.entries.iter().find(|e| e.name == "keep").unwrap().pure_total);
+    let phantom_src = "type Phantom[a] = P\nfn phantom_fs() -> Phantom[() -> Unit ! {FS}] = P\ntype Swap[a, b] = Sw(Swap[b, a]) | Hold(b)\nfn make_fs() -> () -> String ! {FS} = fn() { read_file(\"x\") }\nfn swapped() -> Swap[() -> String ! {FS}, Int] = Sw(Hold(make_fs()))\n";
+    let pha = tools::audit(&accepts(phantom_src));
+    let pe = |n: &str| pha.entries.iter().find(|e| e.name == n).unwrap().clone();
+    assert!(pe("phantom_fs").pure_total, "{:?}", pe("phantom_fs").latent_effects);
+    assert!(pe("phantom_fs").latent_effects.is_empty());
+    assert!(!pe("swapped").pure_total);
+    assert_eq!(pe("swapped").latent_effects, vec!["FS"]);
+    // Top-level closure constants must participate in provenance chains.
+    let const_src = "let c = fn() { read_file(\"x\") }\nfn make() -> () -> String ! {FS} = c\nfn main() -> String ! {FS} = make()()\n";
+    let ca = tools::audit(&accepts(const_src));
+    let ce = |n: &str| ca.entries.iter().find(|e| e.name == n).unwrap().clone();
+    assert_eq!(ce("make").latent_provenance, vec![("FS".to_string(), vec!["make".to_string(), "c".to_string(), "FS.read_file".to_string()])]);
+    assert_eq!(ce("main").provenance, vec![("FS".to_string(), vec!["main".to_string(), "make".to_string(), "c".to_string(), "FS.read_file".to_string()])]);
 }

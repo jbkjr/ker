@@ -167,7 +167,8 @@ pub fn check(front: Frontend) -> Checked {
     // Trait dispatch is a call of the impl method the types select (review
     // S3/S9/S15). Record those edges; if they close new recursive groups,
     // redo totality (D1) and the contract checks (A9) over them.
-    let (edges, uses) = infer::dispatch_edges(&resolved, &typed);
+    let infer::DispatchEdges { edges, uses, diagnostics: mut ddiags } = infer::dispatch_edges(&resolved, &typed);
+    diags.append(&mut ddiags);
     resolved.set_dispatch(edges, uses);
     if resolved.dispatch_changes_recursion() {
         div = totality::analyze(&resolved);

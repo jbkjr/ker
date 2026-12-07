@@ -333,8 +333,12 @@ in its type, and the type is checked.
   effect-polymorphic, and for each effect a provenance chain to the
   operation that needs it (`greet -> shout -> Console.println`;
   `caller -> spin -> possible non-termination`), plus the host effects the
-  whole program can reach from `main`. Each entry carries its content digest
-  so a reviewer can pin what was audited.
+  whole program can reach from `main`. Effects of functions a definition
+  returns (directly or inside tuples, records, arrays and data types) are
+  reported separately as latent effects (`EXECUTION-PURE; RETURNS CLOSURE
+  WITH FS`, with the chain into the closure), and provenance follows callees
+  that return such closures (`main -> make -> FS.read_file`). Each entry
+  carries its content digest so a reviewer can pin what was audited.
 * **Memory safety.** No null, no unchecked indexing (array access traps),
   checked Int arithmetic (overflow, division by zero and
   `i64::MIN / -1` trap), and no user-visible pointers. The native back end
@@ -625,7 +629,10 @@ unformatted input.
 
 `{schema_version, tool: "ker audit", file, program: [host effects],
 definitions: [{name, signature, pure_total, effects, polymorphic,
-provenance: [{effect, chain}], digest}]}`.
+provenance: [{effect, chain}], latent_effects, latent_polymorphic,
+latent_provenance: [{effect, chain}], digest}]}`. `pure_total` is true
+only when `effects` and `latent_effects` are both empty and neither the
+execution row nor any returned closure's row is open/polymorphic.
 
 ---
 
@@ -645,6 +652,8 @@ Errors: `E_LEX`, `E_PARSE`, `E_DUPLICATE`, `E_UNBOUND`, `E_UNKNOWN_TYPE`,
 `E_IMPURE_CONSTANT`, `E_CYCLIC_CONSTANT` (a top-level `let` that depends
 on itself), `E_CYCLIC_ALIAS`, `E_KIND_MISMATCH` (a type variable used both as a type and as an effect row),
 `E_TYPE_TOO_DEEP`, `E_TYPE_TOO_LARGE` (type-node budget exceeded),
+`E_TRAIT_TOO_COMPLEX` (impl `where` bounds that form a cycle, or trait
+solving or dispatch selection past its depth or step budget),
 `E_MAIN_SIGNATURE`, `E_MONO_LIMIT` (more than 20,000 instances per definition
 or concrete type-argument budget exceeded), `E_INTERNAL_IR`, `E_UNIMPL`.
 Warnings: `W_REDUNDANT_ARM`, typed holes.

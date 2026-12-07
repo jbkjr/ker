@@ -225,6 +225,14 @@ enum Origin {
     Bound,
 }
 
+/// Review D2: longest chain of impl bounds the solver follows for one
+/// constraint (a structural constraint needs one level per level of type
+/// nesting; source types nest at most about as deep as the parser's limit),
+/// also the longest chain of impls one dispatch use selects (review D1) ...
+const MAX_GOAL_DEPTH: usize = 256;
+/// ... and the most goals it expands for one constraint.
+const MAX_GOAL_STEPS: usize = 4096;
+
 #[derive(Clone, Debug)]
 struct Wanted {
     tr: TraitId,
@@ -2285,35 +2293,116 @@ impl<'r> Infer<'r> {
 
     /// Simplify wanted constraints; keep those stuck on unification variables.
     fn solve(&mut self) {
-        let mut work = std::mem::take(&mut self.wanted);
+        let mut roots = std::mem::take(&mut self.wanted);
         let mut residual = Vec::new();
-        let mut guard = 0;
-        while let Some(w) = work.pop() {
-            guard += 1;
-            if guard > 100_000 {
-                break;
-            }
+        let mut proved: HashSet<(TraitId, Ty)> = HashSet::new();
+        while let Some(w) = roots.pop() {
+            self.solve_one(w, &mut residual, &mut proved);
+        }
+        self.wanted = residual;
+    }
+
+    /// Prove one wanted constraint depth-first through impl bounds. Review
+    /// D2: the goals on the current derivation path are tracked, so an impl
+    /// whose bounds need the goal again (`impl Mark[W[a]] where Mark[W[a]]`)
+    /// is a cycle, and the path depth, the steps and the goal sizes are
+    /// bounded, so bounds that keep growing the type (`where
+    /// Mark[W[W[a]]]`) stop quickly. Either is reported as
+    /// `E_TRAIT_TOO_COMPLEX`; nothing is silently dropped. Goals without
+    /// unification variables that were fully proved are not proved again.
+    fn solve_one(&mut self, root: Wanted, residual: &mut Vec<Wanted>, proved: &mut HashSet<(TraitId, Ty)>) {
+        /// A goal being proved and its sub-goals still to prove.
+        struct Frame {
+            key: (TraitId, Ty),
+            ground: bool,
+            ok: bool,
+            subs: Vec<Wanted>,
+        }
+        let mut path: Vec<Frame> = Vec::new();
+        let mut on_path: HashSet<(TraitId, Ty)> = HashSet::new();
+        let mut steps = 0usize;
+        let mut next = Some(root);
+        loop {
+            let w = match next.take() {
+                Some(w) => w,
+                // The innermost goal's next sub-goal, finishing goals whose
+                // sub-goals are all done.
+                None => loop {
+                    let Some(top) = path.last_mut() else { return };
+                    if let Some(w) = top.subs.pop() {
+                        break w;
+                    }
+                    let done = path.pop().expect("non-empty path");
+                    on_path.remove(&done.key);
+                    if !done.ok {
+                        if let Some(parent) = path.last_mut() {
+                            parent.ok = false;
+                        }
+                    } else if done.ground {
+                        proved.insert(done.key);
+                    }
+                },
+            };
+            steps += 1;
             let t = self.s.shallow(&w.ty);
             match &t {
-                Ty::Var(_) => residual.push(w),
+                Ty::Var(_) => {
+                    if let Some(top) = path.last_mut() {
+                        top.ok = false;
+                    }
+                    residual.push(w);
+                }
                 Ty::Error => {}
                 Ty::Rigid(_) => {
                     let ok = self.givens.iter().any(|(gt, gty)| *gt == w.tr && self.s.zonk(gty) == t);
                     if !ok {
+                        if let Some(top) = path.last_mut() {
+                            top.ok = false;
+                        }
                         self.report_missing_bound(&w, &t);
                     }
                 }
-                _ => match self.instance_goals(w.tr, &t) {
-                    Ok(subs) => {
-                        for (tr, ty) in subs {
-                            work.push(Wanted { tr, ty, span: w.span, source: w.source, origin: w.origin.clone() });
+                _ => {
+                    let key = (w.tr, self.s.zonk(&t));
+                    if proved.contains(&key) {
+                        continue;
+                    }
+                    let cycle = on_path.contains(&key);
+                    if cycle || path.len() >= MAX_GOAL_DEPTH || steps > MAX_GOAL_STEPS || key.1.exceeds(MAX_TYPE_NODES, MAX_TYPE_DEPTH) {
+                        self.report_too_complex(&w, &key.1, cycle);
+                        return;
+                    }
+                    match self.instance_goals(w.tr, &t) {
+                        Ok(subs) => {
+                            let mut ground = true;
+                            key.1.walk(&mut |x| ground &= !matches!(x, Ty::Var(_)));
+                            let subs = subs.into_iter().map(|(tr, ty)| Wanted { tr, ty, span: w.span, source: w.source, origin: w.origin.clone() }).collect();
+                            on_path.insert(key.clone());
+                            path.push(Frame { key, ground, ok: true, subs });
+                        }
+                        Err(()) => {
+                            if let Some(top) = path.last_mut() {
+                                top.ok = false;
+                            }
+                            self.report_no_instance(&w, &t);
                         }
                     }
-                    Err(()) => self.report_no_instance(&w, &t),
-                },
+                }
             }
         }
-        self.wanted = residual;
+    }
+
+    /// Review D2: proving a constraint ran into a cycle or past the solver's
+    /// budget.
+    fn report_too_complex(&mut self, w: &Wanted, t: &Ty, cycle: bool) {
+        let goal = format!("{}[{}]", self.r.trait_(w.tr).name, self.show(t));
+        self.source = w.source;
+        let msg = if cycle {
+            format!("Proving `{}` needs `{}` itself again (the impls' `where` bounds form a cycle), so it can never be proved.", goal, goal)
+        } else {
+            format!("Proving the trait constraints here gets too deep or too large (reached `{}`): the impls' `where` bounds keep asking for more.", goal)
+        };
+        self.error("E_TRAIT_TOO_COMPLEX", w.span, msg).hint = Some("Change the impl's `where` bounds so each one needs a smaller type than the impl head.".into());
     }
 
     fn report_missing_bound(&mut self, w: &Wanted, t: &Ty) {
@@ -3064,21 +3153,26 @@ fn mentions_adt(r: &Resolved, cs: &[Scheme], t: &Ty, tid: TypeId) -> bool {
 /// at that call through the callee's bounds); in a top-level constant,
 /// which has no caller, it conservatively reaches every impl of the trait.
 ///
-/// Returns the edges per definition and the targets of each use.
-pub fn dispatch_edges(r: &Resolved, t: &Typed) -> (HashMap<DefId, std::collections::BTreeSet<DefId>>, HashMap<NodeId, crate::resolve::DispatchUse>) {
+/// Returns the edges per definition, the targets of each use, and an
+/// `E_TRAIT_TOO_COMPLEX` error for each use whose impl selection exceeded
+/// the budget (review D1; such a use conservatively reaches every impl
+/// method instead of silently dropping edges).
+pub fn dispatch_edges(r: &Resolved, t: &Typed) -> DispatchEdges {
     let mut edges: HashMap<DefId, std::collections::BTreeSet<DefId>> = HashMap::new();
     let mut uses: HashMap<NodeId, crate::resolve::DispatchUse> = HashMap::new();
+    let mut diagnostics = Vec::new();
     for d in &r.defs {
-        let mut ids: Vec<NodeId> = Vec::new();
+        let mut ids: Vec<(NodeId, Span)> = Vec::new();
         collect_expr_ids(r, d.id, &mut ids);
         let is_const = d.kind == DefKind::Let;
         let mut out: std::collections::BTreeSet<DefId> = std::collections::BTreeSet::new();
-        for id in ids {
+        for (id, span) in ids {
             let Some(inst) = t.insts.get(&id) else { continue };
             let Target::Value(v) = inst.target else { continue };
             let ity = t.subst.zonk(&inst.ty);
             let mut all: Vec<DefId> = Vec::new();
             let mut direct = None;
+            let mut too_complex = false;
             match v {
                 ValueRef::Method(tr, i) => {
                     let self_ty = t.method_schemes.get(&(tr, i)).and_then(|sc| {
@@ -3087,7 +3181,10 @@ pub fn dispatch_edges(r: &Resolved, t: &Typed) -> (HashMap<DefId, std::collectio
                         m.first().cloned().flatten()
                     });
                     let mname = r.trait_(tr).methods.get(i as usize).map(|m| m.name.clone()).unwrap_or_default();
-                    direct = select_impls(r, t, tr, self_ty.as_ref(), Some(&mname), is_const, &mut all, 0);
+                    match select_impls(r, t, tr, self_ty.as_ref(), Some(&mname), is_const, &mut all) {
+                        Ok(m) => direct = m,
+                        Err(TooComplex) => too_complex = true,
+                    }
                 }
                 ValueRef::Def(g) => {
                     let Some(sc) = t.schemes.get(&g) else { continue };
@@ -3102,10 +3199,18 @@ pub fn dispatch_edges(r: &Resolved, t: &Typed) -> (HashMap<DefId, std::collectio
                             Ty::Gen(k) => m.get(*k as usize).cloned().flatten(),
                             other => Some(other.instantiate(&args)),
                         };
-                        select_impls(r, t, *tr, bty.as_ref(), None, is_const, &mut all, 0);
+                        if select_impls(r, t, *tr, bty.as_ref(), None, is_const, &mut all).is_err() {
+                            too_complex = true;
+                        }
                     }
                 }
                 _ => continue,
+            }
+            if too_complex {
+                // Fail closed: the use may reach any impl method.
+                all.extend(r.impls.iter().flat_map(|imp| imp.methods.iter().map(|(_, md)| *md)));
+                let msg = "Working out which trait impls this use runs needs too many steps (the impls' `where` bounds keep selecting more impls), so I can't check what it may call.";
+                diagnostics.push(Diagnostic::error("E_TRAIT_TOO_COMPLEX", r.source_of(d.id), span, msg).with_hint("Use the method at a smaller type, or simplify the impls' `where` bounds."));
             }
             if !all.is_empty() {
                 all.sort();
@@ -3118,58 +3223,86 @@ pub fn dispatch_edges(r: &Resolved, t: &Typed) -> (HashMap<DefId, std::collectio
             edges.insert(d.id, out);
         }
     }
-    (edges, uses)
+    DispatchEdges { edges, uses, diagnostics }
 }
 
+/// The result of [`dispatch_edges`].
+pub struct DispatchEdges {
+    pub edges: HashMap<DefId, std::collections::BTreeSet<DefId>>,
+    pub uses: HashMap<NodeId, crate::resolve::DispatchUse>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Distinct `(trait, type, method)` impl selections one use may expand
+/// (review D1). Real programs need a handful; a chain of nested types needs
+/// one per level.
+const MAX_DISPATCH_STEPS: usize = 4096;
+
+/// Impl selection for one use exceeded [`MAX_DISPATCH_STEPS`],
+/// [`MAX_GOAL_DEPTH`] or the type size limits.
+struct TooComplex;
+
 /// Impl methods of `tr` that a use at `ty` may run: the method `only` (or
-/// every method) of the selected impl, plus everything its bounds select.
-/// Returns the method `only` of the selected impl, if one is selected.
-#[allow(clippy::too_many_arguments)]
-fn select_impls(r: &Resolved, t: &Typed, tr: TraitId, ty: Option<&Ty>, only: Option<&str>, is_const: bool, out: &mut Vec<DefId>, depth: usize) -> Option<DefId> {
-    let all_of = |imp: &ImplInfo, out: &mut Vec<DefId>| {
+/// every method) of the selected impl, plus, transitively, everything its
+/// bounds select. Returns the method `only` of the selected impl, if one is
+/// selected. A visited worklist handles chains of any finite length (review
+/// D1: a fixed depth cutoff silently dropped the last impl of a long chain);
+/// past the budget it fails instead of returning a partial set.
+fn select_impls(r: &Resolved, t: &Typed, tr: TraitId, ty: Option<&Ty>, only: Option<&str>, is_const: bool, out: &mut Vec<DefId>) -> Result<Option<DefId>, TooComplex> {
+    let all_of = |imp: &ImplInfo, only: Option<&str>, out: &mut Vec<DefId>| {
         for (n, md) in &imp.methods {
             if only.is_none_or(|o| o == n) {
                 out.push(*md);
             }
         }
     };
-    let resolved = ty.filter(|x| !matches!(x, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error));
-    let Some(ty) = resolved else {
-        if is_const {
-            // No caller decides this instance: any impl may run.
-            for imp in r.impls.iter().filter(|i| i.trait_id == Some(tr)) {
-                all_of(imp, out);
+    let mut seen: HashSet<(TraitId, Ty, Option<&str>)> = HashSet::new();
+    let mut work: Vec<(TraitId, Option<Ty>, Option<&str>, usize)> = vec![(tr, ty.cloned(), only, 0)];
+    let mut direct = None;
+    while let Some((tr, ty, only, depth)) = work.pop() {
+        let is_root = depth == 0;
+        let Some(ty) = ty.filter(|x| !matches!(x, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error)) else {
+            if is_const {
+                // No caller decides this instance: any impl may run.
+                for imp in r.impls.iter().filter(|i| i.trait_id == Some(tr)) {
+                    all_of(imp, only, out);
+                }
+            }
+            continue;
+        };
+        if !seen.insert((tr, ty.clone(), only)) {
+            continue;
+        }
+        if depth > MAX_GOAL_DEPTH || seen.len() > MAX_DISPATCH_STEPS || ty.exceeds(MAX_TYPE_NODES, MAX_TYPE_DEPTH) {
+            return Err(TooComplex);
+        }
+        let Some(Instance::Impl(imp, args)) = t.instance_for(r, tr, &ty) else { continue };
+        let info = &r.impls[imp.index()];
+        all_of(info, only, out);
+        if is_root {
+            direct = only.and_then(|o| info.methods.iter().find(|(n, _)| n == o).map(|(_, md)| *md));
+        }
+        if let Some(head) = t.impl_heads.get(&imp) {
+            for (btr, bty) in &head.bounds {
+                // The impl's methods may use any method of the bound.
+                work.push((*btr, Some(bty.instantiate(&args)), None, depth + 1));
             }
         }
-        return None;
-    };
-    if depth > 32 {
-        return None;
     }
-    let Some(Instance::Impl(imp, args)) = t.instance_for(r, tr, ty) else { return None };
-    let info = &r.impls[imp.index()];
-    all_of(info, out);
-    if let Some(head) = t.impl_heads.get(&imp) {
-        for (btr, bty) in &head.bounds {
-            let inst = bty.instantiate(&args);
-            // The impl's methods may use any method of the bound.
-            select_impls(r, t, *btr, Some(&inst), None, is_const, out, depth + 1);
-        }
-    }
-    only.and_then(|o| info.methods.iter().find(|(n, _)| n == o).map(|(_, md)| *md))
+    Ok(direct)
 }
 
 /// Ids of every expression inside definition `d` (its body, contracts and
 /// local functions; for an impl method, only that method).
-fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<NodeId>) {
-    fn expr(e: &Expr, out: &mut Vec<NodeId>) {
-        out.push(e.id);
+fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<(NodeId, Span)>) {
+    fn expr(e: &Expr, out: &mut Vec<(NodeId, Span)>) {
+        out.push((e.id, e.span));
         crate::totality::for_each_child(e, &mut |c| match c {
             crate::totality::Child::Expr(x) => expr(x, out),
             crate::totality::Child::Block(b) => block(b, out),
         });
     }
-    fn block(b: &Block, out: &mut Vec<NodeId>) {
+    fn block(b: &Block, out: &mut Vec<(NodeId, Span)>) {
         for s in &b.stmts {
             match s {
                 Stmt::Let { value, .. } => expr(value, out),
@@ -3181,7 +3314,7 @@ fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<NodeId>) {
             expr(t, out);
         }
     }
-    fn fn_decl(f: &FnDecl, out: &mut Vec<NodeId>) {
+    fn fn_decl(f: &FnDecl, out: &mut Vec<(NodeId, Span)>) {
         for c in &f.contracts {
             expr(&c.expr, out);
         }

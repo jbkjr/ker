@@ -62,3 +62,31 @@ Ker is designed to run untrusted libraries and AI-generated modules safely at na
 3. **Deeply nested syntax / parser DoS:** Deeply nested parentheses/blocks/matches must degrade gracefully (bounded recursion depth or clean error) rather than crashing uncontrollably.
 4. **JSON protocol escaping & stale-digest enforcement:** Control characters, quotes, backslashes, and Unicode inside identifiers/messages/holes must produce strictly valid JSON (`json.loads` succeeds cleanly). Applying a repair edit with a mismatched `required_digest` must be rejected.
 5. **Semantic hash integrity:** Canonical SHA-256 digests must not collide trivially between distinct AST structures (length-delimited canonical serialization prevents concatenation ambiguity!).
+
+---
+
+## T5. Misuse Within Granted Authority (Confused Deputies, Path Traversal, Handler-Order Inversion)
+
+**Security Invariant:** A capability is used only for the purpose and scope it was granted. Code holding authority cannot be steered by less-trusted inputs or modules into exercising that authority on their behalf, outside its scope, or in an order that breaks a policy the program states. `ker audit` reports every place authority flows, including authority carried by returned or captured closures.
+
+**Adversarial attack vectors to test:**
+1. **Confused deputy:** A trusted function holding `FS` takes a caller-chosen path or callback and performs the operation for an untrusted caller, or a pure-looking API returns an `FS`-capable closure (`EXECUTION-PURE; RETURNS CLOSURE WITH FS` must appear in `ker audit`; Daybreak Blue D3).
+2. **Path traversal and scope escape:** `../`, absolute paths, symlinks, and TOCTOU swaps against scoped `ReadDir`/`WriteDir` handles; confinement must be OS-level beneath-root, not string prefix checks.
+3. **Handler hijacking:** A downstream handler intercepting a scoped capability (`ReadDir@s`) it was not given; scoped named handlers must mint a fresh, unforgeable instance.
+4. **Handler-order inversion:** Reordering nested handlers so a policy silently weakens (the `01_bank_effects.ker` `atomic` vs `leaky` rollback); named policy combinators (`transactional`, `with_timeout`, `with_temp_dir`) must keep their documented order.
+5. **Authority-widening repairs:** A repair edit that adds `! {FS}`, weakens `@total`, or widens a `pub` bound must be classified `authority-change` / `widens-api`, never applied automatically, and ranked below boundary-preserving alternatives.
+6. **Audit under-reporting through dispatch:** Trait dispatch, generic bounds, and long impl chains must never drop an edge from totality, contracts, `ker audit`, or `dep_digest` (Daybreak Blue D1/D2: fail with `E_TRAIT_TOO_COMPLEX` rather than omit).
+
+---
+
+## T6. Foreign / FFI & Cross-Runtime Buffer Trust Boundary
+
+**Security Invariant:** Foreign code (`extern "C"`, embedders using the `--shared` C ABI, DLPack peers such as NumPy or PyTorch) is part of the trusted computing base. That trust is explicit and auditable, it is never erased by wrappers, and foreign code cannot change a pure Ker value or leak host resources.
+
+**Adversarial attack vectors to test:**
+1. **Taint erasure:** Wrapping an `extern "C"` call in a Ker function that looks pure; the `Foreign` taint must survive every wrapper, and only `trust.ker` entries pinned by digest may declare `trusted pure` (for example audited BLAS wrappers). `ker audit` reports Ker LOC against foreign symbols.
+2. **Buffer aliasing across runtimes:** Mutating a NumPy/PyTorch array after zero-copy import must not alter a pure Ker `Tensor`; foreign-writable buffers are copied, or borrowed under a lease/fence that forbids Perceus in-place reuse while shared.
+3. **Lease and lifetime misuse:** Foreign code retaining a borrowed `KtStorage` past its lease, double-releasing it, or racing a donated buffer; checked under ASan/TSan.
+4. **Thread-affinity smuggling:** Foreign callbacks, context-bound RNG, and thread-affine handles crossing threads via `spawn`/`par_map`; each `extern "C"` declaration carries explicit `ThreadSafe` metadata and is not `ThreadSafe` unless certified.
+5. **Trap cleanup in embedded hosts:** A Ker trap inside a `--shared` embedding must run the runtime's emergency unwinder (close file descriptors, release foreign leases, unlock runtime locks, poison the `KtCtx`) so no host resource leaks back to the embedder.
+6. **ABI and cache integrity:** Foreign library digests and the runtime ABI hash must be part of test-cache keys, so a swapped foreign library is never served a stale cached result.

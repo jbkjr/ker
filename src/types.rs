@@ -24,7 +24,7 @@ pub enum TyCon {
     Adt(TypeId),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     /// Unification variable.
     Var(u32),
@@ -114,6 +114,27 @@ impl Ty {
             }
             _ => {}
         }
+    }
+
+    /// Does this type have more than `max_nodes` nodes or nest deeper than
+    /// `max_depth`? Stops as soon as either limit is passed.
+    pub fn exceeds(&self, max_nodes: usize, max_depth: usize) -> bool {
+        fn go(t: &Ty, nodes: &mut usize, depth: usize, max_depth: usize) -> bool {
+            if *nodes == 0 || depth > max_depth {
+                return true;
+            }
+            *nodes -= 1;
+            let kids = |ts: &[Ty], nodes: &mut usize| ts.iter().any(|x| go(x, nodes, depth + 1, max_depth));
+            match t {
+                Ty::Con(_, a) | Ty::Tuple(a) => kids(a, nodes),
+                Ty::Fn(p, r, e) => kids(p, nodes) || go(r, nodes, depth + 1, max_depth) || go(e, nodes, depth + 1, max_depth),
+                Ty::Record(r) => go(r, nodes, depth + 1, max_depth),
+                Ty::RowExt(_, a, r) => kids(a, nodes) || go(r, nodes, depth + 1, max_depth),
+                _ => false,
+            }
+        }
+        let mut nodes = max_nodes;
+        go(self, &mut nodes, 1, max_depth)
     }
 
     pub fn contains_fn(&self) -> bool {

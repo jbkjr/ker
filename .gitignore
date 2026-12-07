@@ -2,3 +2,6 @@
 *.ker.c
 .DS_Store
 *.dSYM
+
+# Downloaded reference PDFs stay out of git
+docs/references/

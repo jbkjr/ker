@@ -10,7 +10,7 @@ use crate::hash::{self, Digests};
 use crate::infer::type_vars_of;
 use crate::json::Json;
 use crate::resolve::{DefId, DefKind, Res, Resolved, ValueRef};
-use crate::types::{Kind, Scheme, Subst, Ty, TyPrinter};
+use crate::types::{Kind, Scheme, Subst, Ty, TyCon, TyPrinter};
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -76,10 +76,22 @@ pub struct AuditEntry {
     /// Row variable present: the definition also performs whatever its
     /// function arguments perform.
     pub polymorphic: bool,
+    /// No effects performed or returned: `effects` and `latent_effects`
+    /// are empty and both execution and returned closure rows are closed.
     pub pure_total: bool,
     /// Per effect: a call chain ending at the operation (or reason) that
     /// introduces it.
     pub provenance: Vec<(String, Vec<String>)>,
+    /// Effects of functions the definition returns (directly or inside
+    /// tuples, records, arrays and data types): calling it performs none of
+    /// them, but its caller gets a closure that does (review D3).
+    pub latent_effects: Vec<String>,
+    /// True if any function inside the definition's result type carries an
+    /// open/polymorphic effect row variable (review D3 follow-up).
+    pub latent_polymorphic: bool,
+    /// Per latent effect: the chain to the operation inside the returned
+    /// closure.
+    pub latent_provenance: Vec<(String, Vec<String>)>,
     pub digest: String,
 }
 
@@ -100,6 +112,133 @@ fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
     Some((ls, !matches!(tail, Ty::RowEmpty)))
 }
 
+/// For every ADT in `c`, compute which of its type parameters actually appear
+/// in a value/result position of some reachable constructor field (least fixed
+/// point, ignoring unused/phantom parameters and function-parameter positions).
+/// Because this operates on `TypeId`s without expanding instantiations, even
+/// polymorphic-recursive ADTs (`type Bomb[a] = More(Bomb[(a, a, a, a)]) | Stop`)
+/// finish in linear time with zero type-size blowup.
+fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
+    let mut used: Vec<Vec<bool>> = c.resolved.types.iter().map(|ti| vec![false; ti.params.len()]).collect();
+    fn mark_positive(t: &Ty, used: &[Vec<bool>], out: &mut [bool]) -> bool {
+        let mut changed = false;
+        let mut work = vec![t];
+        while let Some(cur) = work.pop() {
+            match cur {
+                Ty::Gen(i) => {
+                    if let Some(slot) = out.get_mut(*i as usize) {
+                        if !*slot {
+                            *slot = true;
+                            changed = true;
+                        }
+                    }
+                }
+                Ty::Fn(_, ret, _) => work.push(ret),
+                Ty::Con(TyCon::Adt(tid), args) => {
+                    for (i, arg) in args.iter().enumerate() {
+                        if used[tid.index()].get(i).copied().unwrap_or(false) {
+                            work.push(arg);
+                        }
+                    }
+                }
+                Ty::Con(_, args) | Ty::Tuple(args) => work.extend(args.iter()),
+                Ty::Record(row) => work.push(row),
+                Ty::RowExt(_, args, rest) => {
+                    work.extend(args.iter());
+                    work.push(rest);
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+    loop {
+        let mut changed = false;
+        for ti in &c.resolved.types {
+            let mut next = used[ti.id.index()].clone();
+            for ctor in &ti.ctors {
+                if let Some(Ty::Fn(fields, _, _)) = c.typed.ctor_schemes.get(ctor.index()).map(|sc| &sc.ty) {
+                    for f in fields {
+                        if mark_positive(f, &used, &mut next) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            used[ti.id.index()] = next;
+        }
+        if !changed {
+            break;
+        }
+    }
+    used
+}
+
+/// Effect labels and row-polymorphism of the functions inside definition `d`'s
+/// result type, and of what those functions return in turn (review D3).
+/// Parameters of a returned function are skipped: effects of a callback it
+/// calls show up in its own row.
+fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -> (Vec<String>, bool) {
+    let root = match c.resolved.def(d).kind {
+        DefKind::Let => match c
+            .typed
+            .schemes
+            .get(&d)
+            .map(|sc| c.typed.subst.zonk(&sc.ty))
+            .or_else(|| c.typed.def_types.get(&d).map(|t| c.typed.subst.zonk(t)))
+        {
+            Some(t) => t,
+            None => return (vec![], false),
+        },
+        _ => match c.typed.schemes.get(&d).map(|sc| c.typed.subst.zonk(&sc.ty)) {
+            Some(Ty::Fn(_, ret, _)) => *ret,
+            _ => return (vec![], false),
+        },
+    };
+    let mut labels: BTreeSet<String> = BTreeSet::new();
+    let mut latent_poly = false;
+    let mut seen_adts: HashSet<crate::resolve::TypeId> = HashSet::new();
+    let mut work = vec![root];
+    while let Some(t) = work.pop() {
+        match t {
+            Ty::Fn(_, r, row) => {
+                let (ls, tail) = row.row_parts();
+                labels.extend(ls.into_iter().map(|(l, _)| l));
+                if !matches!(tail, Ty::RowEmpty) {
+                    latent_poly = true;
+                }
+                work.push(*r);
+            }
+            Ty::Con(TyCon::Adt(tid), args) => {
+                // Only traverse type arguments that actually appear in a
+                // reachable constructor field (avoids phantom false positives),
+                // and expand each ADT's constructor fields at most once without
+                // instantiating (avoids polymorphic-recursive ADT blowup).
+                for (i, arg) in args.into_iter().enumerate() {
+                    if used_params[tid.index()].get(i).copied().unwrap_or(false) {
+                        work.push(arg);
+                    }
+                }
+                if seen_adts.insert(tid) {
+                    for ctor in &c.resolved.ty(tid).ctors {
+                        if let Some(Ty::Fn(fields, _, _)) = c.typed.ctor_schemes.get(ctor.index()).map(|sc| &sc.ty) {
+                            work.extend(fields.iter().cloned());
+                        }
+                    }
+                }
+            }
+            Ty::Con(_, args) | Ty::Tuple(args) => work.extend(args),
+            Ty::Record(row) => work.push(*row),
+            Ty::RowExt(_, args, rest) => {
+                work.extend(args);
+                work.push(*rest);
+            }
+            _ => {}
+        }
+    }
+    (labels.into_iter().collect(), latent_poly)
+}
+
 /// Effects a definition performs directly (operations it names).
 fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -112,6 +251,7 @@ fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
     let item = r.item(d);
     match &item.kind {
         ItemKind::Fn(f) => crate::totality::visit_block(&f.body, &mut visit),
+        ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
         ItemKind::Impl(imp) => {
             if let Some(f) = r.def(d).method.and_then(|m| imp.methods.get(m)) {
                 crate::totality::visit_block(&f.body, &mut visit)
@@ -122,7 +262,7 @@ fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
     out
 }
 
-fn provenance(c: &Checked, start: DefId, label: &str) -> Vec<String> {
+fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>]) -> Vec<String> {
     let r = &c.resolved;
     let mut prev: HashMap<DefId, DefId> = HashMap::new();
     let mut seen: HashSet<DefId> = HashSet::from([start]);
@@ -145,10 +285,13 @@ fn provenance(c: &Checked, start: DefId, label: &str) -> Vec<String> {
             return chain;
         }
         for dep in r.graph_with_dispatch().deps(d) {
-            if !is_fn(r, *dep) || seen.contains(dep) {
+            if (!is_fn(r, *dep) && r.def(*dep).kind != DefKind::Let) || seen.contains(dep) {
                 continue;
             }
-            if row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| l == label)).unwrap_or(false) {
+            // Follow callees that perform the effect, and callees that
+            // return a closure performing it (review D3).
+            let performs = row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| l == label)).unwrap_or(false);
+            if performs || latent_effects(c, *dep, used_params).0.iter().any(|l| l == label) {
                 seen.insert(*dep);
                 prev.insert(*dep, d);
                 q.push_back(*dep);
@@ -161,21 +304,27 @@ fn provenance(c: &Checked, start: DefId, label: &str) -> Vec<String> {
 pub fn audit(c: &Checked) -> Audit {
     let r = &c.resolved;
     let digests = hash::digest_program(r);
+    let used_params = adt_used_params(c);
     let mut entries = Vec::new();
     for d in user_defs(c) {
         if !is_fn(r, d) {
             continue;
         }
         let Some((effects, polymorphic)) = row_of(c, d) else { continue };
-        let provenance = effects.iter().map(|l| (l.clone(), provenance(c, d, l))).collect();
+        let chains = |ls: &[String]| ls.iter().map(|l| (l.clone(), provenance(c, d, l, &used_params))).collect();
+        let (latent, latent_polymorphic) = latent_effects(c, d, &used_params);
+        let (provenance, latent_provenance) = (chains(&effects), chains(&latent));
         entries.push(AuditEntry {
             def: d,
             name: r.def(d).name.clone(),
             signature: signature(c, d),
-            pure_total: effects.is_empty() && !polymorphic,
+            pure_total: effects.is_empty() && !polymorphic && latent.is_empty() && !latent_polymorphic,
             effects,
             polymorphic,
             provenance,
+            latent_effects: latent,
+            latent_polymorphic,
+            latent_provenance,
             digest: digests.def_digest(d).to_string(),
         });
     }
@@ -186,6 +335,10 @@ pub fn audit(c: &Checked) -> Audit {
         _ => vec![],
     };
     Audit { file: c.sources.get(c.entry).name.clone(), entries, program }
+}
+
+fn provenance_json(p: &[(String, Vec<String>)]) -> Json {
+    Json::Array(p.iter().map(|(l, ch)| Json::obj().with("effect", l.as_str()).with("chain", ch.clone())).collect())
 }
 
 impl Audit {
@@ -208,11 +361,27 @@ impl Audit {
                     }
                     s.push_str("effects of its function arguments");
                 }
+                if s.is_empty() {
+                    s.push_str("EXECUTION-PURE");
+                }
+                if !e.latent_effects.is_empty() || e.latent_polymorphic {
+                    let mut ls = e.latent_effects.join(", ");
+                    if e.latent_polymorphic {
+                        if !ls.is_empty() {
+                            ls.push_str(" + ");
+                        }
+                        ls.push_str("polymorphic effects");
+                    }
+                    s.push_str(&format!("; RETURNS CLOSURE WITH {}", ls));
+                }
                 s
             };
             out.push_str(&format!("  {:width$}  {}\n", e.name, caps, width = width));
             for (l, chain) in &e.provenance {
                 out.push_str(&format!("  {:width$}    {}: {}\n", "", l, chain.join(" -> "), width = width));
+            }
+            for (l, chain) in &e.latent_provenance {
+                out.push_str(&format!("  {:width$}    {} (returned closure): {}\n", "", l, chain.join(" -> "), width = width));
             }
         }
         out
@@ -236,10 +405,10 @@ impl Audit {
                                 .with("pure_total", e.pure_total)
                                 .with("effects", e.effects.clone())
                                 .with("polymorphic", e.polymorphic)
-                                .with(
-                                    "provenance",
-                                    Json::Array(e.provenance.iter().map(|(l, ch)| Json::obj().with("effect", l.as_str()).with("chain", ch.clone())).collect()),
-                                )
+                                .with("provenance", provenance_json(&e.provenance))
+                                .with("latent_effects", e.latent_effects.clone())
+                                .with("latent_polymorphic", e.latent_polymorphic)
+                                .with("latent_provenance", provenance_json(&e.latent_provenance))
                                 .with("digest", e.digest.as_str())
                         })
                         .collect(),
