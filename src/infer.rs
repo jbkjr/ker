@@ -2074,7 +2074,7 @@ impl<'r> Infer<'r> {
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
-            self.require_div(&reason.message, reason.span, "drop `total` from `total fn` (or let the function diverge), or add a `decreases` clause with a measure that shrinks on every call");
+            self.require_div(&reason.message, reason.span, "add a `decreases` clause with a measure that shrinks on every call, or drop `total` from `total fn`");
         }
         for c in &f.contracts {
             self.contract_recursion(f, c, key);
@@ -2178,7 +2178,7 @@ impl<'r> Infer<'r> {
                     end: kw.end + 1,
                     replacement: String::new(),
                     required_digest: String::new(),
-                    applicability: "machine-applicable".into(),
+                    applicability: "authority-change".into(),
                 });
                 ("E_NOT_TOTAL", format!("{} This function is declared `total fn`, so it must always finish.", message), repair)
             }
@@ -2220,7 +2220,7 @@ impl<'r> Infer<'r> {
             end,
             replacement: text,
             required_digest: String::new(),
-            applicability: "machine-applicable".into(),
+            applicability: "authority-change".into(),
         })
     }
 
@@ -2523,7 +2523,7 @@ impl<'r> Infer<'r> {
                 let kind = if declared.is_some() { "only allows the effects it declares" } else { "is declared pure (`-> T` with no `!` means no effects)" };
                 let msg = format!("`{}` {}, but it calls `{}`, which needs {} (it {}).", name, kind, what, list, why);
                 let repair = if local { None } else { self.row_repair(ret_end, declared.as_ref(), &missing) };
-                let hint = format!("Add {} to the signature of `{}` (`! {{{}}}`), or handle the effect inside it.", list, name, missing.join(", "));
+                let hint = format!("Handle {} inside `{}`, or add {} to its signature (`! {{{}}}`).", list, name, list, missing.join(", "));
                 let d = self.error("E_UNHANDLED_EFFECT", span, msg);
                 d.hint = Some(hint);
                 if let Some(rp) = repair {
@@ -4961,7 +4961,8 @@ impl<'r> Infer<'r> {
                     Some(b) => (b.span.end, format!(", {}[{}]", trn, tn)),
                     None => (f.signature_end(), format!(" where {}[{}]", trn, tn)),
                 };
-                repair = Some(RepairEdit { description: format!("add the bound `{}[{}]`", trn, tn), start: at, end: at, replacement: text, required_digest: String::new(), applicability: "machine-applicable".into() });
+                let app = if f.vis.is_pub() { "widens-api" } else { "maybe-incorrect" };
+                repair = Some(RepairEdit { description: format!("add the bound `{}[{}]`", trn, tn), start: at, end: at, replacement: text, required_digest: String::new(), applicability: app.into() });
             }
         }
         let d = self.error("E_MISSING_BOUND", w.span, msg);
@@ -5465,9 +5466,24 @@ impl<'r> Infer<'r> {
             .map(|(i, c)| HoleCandidate { expr: c.3, ty: c.4, required_effects: c.5, remaining_holes: c.6, rank: (i + 1) as u32 })
             .collect();
         let mut d = Diagnostic::new("H_HOLE", Severity::Warning, h.source, h.span, format!("Found the hole `?{}`: it needs a value of type `{}`.", h.name, expected_s));
-        if let Some(c) = candidates.first() {
+        let complete: Vec<&HoleCandidate> = candidates.iter().filter(|c| c.remaining_holes.is_empty()).collect();
+        if complete.len() == 1 {
+            let c = complete[0];
             d.hint = Some(format!("Try `{}`.", c.expr));
-            d.repairs.push(RepairEdit { description: format!("fill with `{}`", c.expr), start: h.span.start, end: h.span.end, replacement: c.expr.clone(), required_digest: String::new(), applicability: if c.remaining_holes.is_empty() { "maybe-incorrect".into() } else { "has-placeholders".into() } });
+            d.repairs.push(RepairEdit {
+                description: format!("fill with `{}`", c.expr),
+                start: h.span.start,
+                end: h.span.end,
+                replacement: c.expr.clone(),
+                required_digest: String::new(),
+                applicability: "maybe-incorrect".into(),
+            });
+        } else if !candidates.is_empty() {
+            d.hint = Some(format!(
+                "{} candidates match (top: `{}`); inspect `holes` in `ker check --json` before choosing.",
+                candidates.len(),
+                candidates[0].expr
+            ));
         }
         self.diags.push(d);
         self.out.holes.push(HoleGoal { name: h.name, source: h.source, span: h.span, expected_type: expected_s, allowed_row: allowed, scope: scope_out, candidates });
@@ -6020,6 +6036,14 @@ fn tail_resumptive(r: &Resolved, e: &Expr) -> bool {
             for st in &b.stmts {
                 match st {
                     Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => stmts_ok &= no_resume(value),
+                    Stmt::Assign { target, value, .. } => {
+                        stmts_ok &= no_resume(value);
+                        for seg in &target.segs {
+                            if let PlaceSeg::Index(idx) = seg {
+                                stmts_ok &= no_resume(idx);
+                            }
+                        }
+                    }
                     _ => stmts_ok = false,
                 }
             }

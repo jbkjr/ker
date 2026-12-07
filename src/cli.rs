@@ -13,13 +13,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::core_ir::{IrExpr, IrRhs, Program};
-use crate::driver::{self, Checked};
+use crate::diag::Diagnostic;
+use crate::driver::{self, CheckOptions, Checked};
 use crate::eval::{self, StdHost, TestOptions};
 use crate::hash;
 use crate::json::Json;
 use crate::lower;
 use crate::native::{self, NativeError, NativeOptions};
-use crate::span::Span;
+use crate::span::{SourceId, Span};
 use crate::tools;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,17 +31,22 @@ ker 0.1.0 — a capability-secure, effect-typed functional language
 usage: ker <command> [options] <file.ker>
 
 commands:
-  run [--eval|--native] FILE   run `main` (default: the reference evaluator, instant startup,
-                               multi-shot handlers). --native compiles to C first; options
-                               --native-only (no evaluator fallback), --no-reuse, --asan and
-                               --opt <0-3> imply --native; --stats works on both
-  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--json] FILE
+  run [--eval|--native] [--allow-eval-fallback] [--contracts=default|verify-proved] FILE
+                               run `main` (default: the reference evaluator, instant startup,
+                               multi-shot handlers). --native compiles to C first and fails on
+                               unsupported features unless --allow-eval-fallback is passed;
+                               --native-only, --no-reuse, --asan and --opt <0-3> imply --native;
+                               --stats works on both
+  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE
                                run every `test` and `prop` (seeded, shrinking, replayable);
+                               refuses programs with unfilled `?hole`s;
                                --exact matches the whole name instead of a substring
-  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] FILE
+  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE
                                compile to a native executable (refuses programs with holes)
   repl                         interactive session: expressions, `let`, declarations, :help
-  check [--json] [--release] FILE  type- and effect-check (JSON: versioned diagnostics + holes)
+  check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE
+                               type- and effect-check (--strict rejects `?hole`s;
+                               JSON: versioned diagnostics + holes)
   fmt [--check|--write] FILE   format canonically (prints to stdout by default)
   hash [--json] FILE           content digests of every definition
   graph [--json] FILE          dependency graph with definition and dependency digests
@@ -135,13 +141,13 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let rest = &args[1..];
     let spec: (&[&str], &[&str]) = match cmd.as_str() {
-        "check" => (&["--json", "--release"], &[]),
+        "check" => (&["--json", "--release", "--strict"], &["--contracts"]),
         "hash" | "audit" | "query" | "graph" => (&["--json"], &[]),
         "fmt" => (&["--check", "--write"], &[]),
         "iface" | "ir" | "repl" => (&[], &[]),
-        "run" => (&["--eval", "--native", "--native-only", "--no-reuse", "--stats", "--asan"], &["--opt"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release"], &["--out", "--opt"]),
-        "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter"]),
+        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release"], &["--out", "--opt", "--contracts"]),
+        "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter", "--contracts"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
             return 0;
@@ -184,6 +190,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return code;
         }
     }
+    let verify_proved = match contracts_verify_proved(&opts, err) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     if cmd == "test" {
         if let Err(code) = test_numbers(&opts, err) {
             return code;
@@ -194,7 +204,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     }
     if cmd == "run" && opts.has("--eval") {
-        let native_only: Vec<&str> = ["--native", "--native-only", "--no-reuse", "--asan", "--opt"].into_iter().filter(|f| opts.has(f) || opts.value(f).is_some()).collect();
+        let native_only: Vec<&str> = ["--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--asan", "--opt"].into_iter().filter(|f| opts.has(f) || opts.value(f).is_some()).collect();
         if !native_only.is_empty() {
             let _ = writeln!(err, "error: --eval runs the reference evaluator, so it cannot be combined with {}", native_only.join(", "));
             return 2;
@@ -233,20 +243,25 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     }
     match cmd.as_str() {
-        "check" => with_checked_opts(opts.file(0), opts.has("--release"), err, |c, _err| {
-            if json {
-                let _ = writeln!(out, "{}", c.report_json().to_pretty());
-            } else {
-                let _ = write!(out, "{}", c.render());
-                for h in c.holes() {
-                    let _ = writeln!(out, "{}", h.render(&c.sources));
+        "check" => with_checked_opts(
+            opts.file(0),
+            CheckOptions { release: opts.has("--release"), strict: opts.has("--strict"), contracts_verify_proved: verify_proved },
+            err,
+            |c, _err| {
+                if json {
+                    let _ = writeln!(out, "{}", c.report_json().to_pretty());
+                } else {
+                    let _ = write!(out, "{}", c.render());
+                    for h in c.holes() {
+                        let _ = writeln!(out, "{}", h.render(&c.sources));
+                    }
+                    if c.ok() {
+                        let _ = writeln!(out, "ok: no errors");
+                    }
                 }
-                if c.ok() {
-                    let _ = writeln!(out, "ok: no errors");
-                }
-            }
-            exit_ok(c)
-        }),
+                exit_ok(c)
+            },
+        ),
         "fmt" => cmd_fmt(&opts, out, err),
         "hash" => with_checked(opts.file(0), err, |c, _err| {
             let r = &c.resolved;
@@ -318,23 +333,43 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let _ = write!(out, "{}", p);
             0
         }),
-        "run" => with_lowered(opts.file(0), err, |c, p, err| cmd_run(c, p, &opts, err)),
-        "build" => with_lowered_opts(opts.file(0), opts.has("--release"), err, |c, p, err| cmd_build(c, p, &opts, out, err)),
-        "test" if json => with_checked(opts.file(0), err, |c, err| {
-            // Review C5: `--json` callers always get a versioned document on stdout.
-            if !c.ok() {
-                let _ = writeln!(out, "{}", test_compile_failure_json(c, "check", &c.diagnostics).to_pretty());
-                return 1;
-            }
-            match lower::lower_program(c) {
-                Ok(p) => cmd_test(c, &p, &opts, out, err),
-                Err(diags) => {
-                    let _ = writeln!(out, "{}", test_compile_failure_json(c, "lower", &diags).to_pretty());
-                    1
+        "run" => with_lowered_opts(
+            opts.file(0),
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            err,
+            |c, p, err| cmd_run(c, p, &opts, err),
+        ),
+        "build" => with_lowered_opts(
+            opts.file(0),
+            CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved },
+            err,
+            |c, p, err| cmd_build(c, p, &opts, out, err),
+        ),
+        "test" if json => with_checked_opts(
+            opts.file(0),
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            err,
+            |c, err| {
+                // Review C5: `--json` callers always get a versioned document on stdout.
+                if !c.ok() {
+                    let _ = writeln!(out, "{}", test_compile_failure_json(c, "check", &c.diagnostics).to_pretty());
+                    return 1;
                 }
-            }
-        }),
-        "test" => with_lowered(opts.file(0), err, |c, p, err| cmd_test(c, p, &opts, out, err)),
+                match lower::lower_program(c) {
+                    Ok(p) => cmd_test(c, &p, &opts, out, err),
+                    Err(diags) => {
+                        let _ = writeln!(out, "{}", test_compile_failure_json(c, "lower", &diags).to_pretty());
+                        1
+                    }
+                }
+            },
+        ),
+        "test" => with_lowered_opts(
+            opts.file(0),
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            err,
+            |c, p, err| cmd_test(c, p, &opts, out, err),
+        ),
         "repl" => crate::repl::run_repl(),
         _ => usage(err),
     }
@@ -395,13 +430,13 @@ fn header(tool: &str, c: &Checked) -> Json {
 }
 
 fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
-    with_checked_opts(path, false, err, f)
+    with_checked_opts(path, CheckOptions::default(), err, f)
 }
 
-/// `with_checked` for a build profile (`--release`: `debug_trace` is an error).
-fn with_checked_opts(path: Option<&str>, release: bool, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
+/// `with_checked` for a build profile (`--release`, `--strict`, `--contracts`).
+fn with_checked_opts(path: Option<&str>, check_opts: CheckOptions, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
     let Some(path) = path else { return usage(err) };
-    match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, driver::CheckOptions { release })) {
+    match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, check_opts)) {
         Ok(c) => f(&c, err),
         Err(e) => {
             let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
@@ -413,11 +448,11 @@ fn with_checked_opts(path: Option<&str>, release: bool, err: &mut dyn Write, f: 
 /// Check and lower; compile errors are reported on `err` (exit 1). Warnings
 /// in user code (redundant arms, holes) are shown too.
 fn with_lowered(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
-    with_lowered_opts(path, false, err, f)
+    with_lowered_opts(path, CheckOptions::default(), err, f)
 }
 
-fn with_lowered_opts(path: Option<&str>, release: bool, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
-    with_checked_opts(path, release, err, |c, err| {
+fn with_lowered_opts(path: Option<&str>, check_opts: CheckOptions, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
+    with_checked_opts(path, check_opts, err, |c, err| {
         if !c.ok() {
             let _ = write!(err, "{}", c.render());
             let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());
@@ -557,6 +592,17 @@ fn graph(c: &Checked, json: bool) -> String {
 // ---------------------------------------------------------------------------
 // run / build / test
 
+fn contracts_verify_proved(opts: &Opts, err: &mut dyn Write) -> Result<bool, i32> {
+    match opts.value("--contracts") {
+        None | Some("default") => Ok(false),
+        Some("verify-proved") => Ok(true),
+        Some(v) => {
+            let _ = writeln!(err, "error: --contracts takes `default` or `verify-proved` (got `{}`)", v);
+            Err(2)
+        }
+    }
+}
+
 fn opt_level(opts: &Opts, err: &mut dyn Write) -> Result<u8, i32> {
     match opts.value("--opt") {
         None => Ok(2),
@@ -580,7 +626,7 @@ fn render_native_error(e: &NativeError, c: &Checked) -> String {
         }
     }
     if e.code == "E_UNIMPL" || e.code == "E_NATIVE_UNSUPPORTED" {
-        s.push_str("\nhint: `ker run FILE` runs any checked program on the reference evaluator.\n");
+        s.push_str("\nhint: pass `--allow-eval-fallback` to fall back to the reference evaluator, or run `ker run --eval FILE` directly.\n");
     }
     s
 }
@@ -689,9 +735,9 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
                 }
             }
         }
-        Err(e) if !opts.has("--native-only") && (e.code == "E_NATIVE_UNSUPPORTED" || e.code == "E_UNIMPL") => {
+        Err(e) if opts.has("--allow-eval-fallback") && !opts.has("--native-only") && (e.code == "E_NATIVE_UNSUPPORTED" || e.code == "E_UNIMPL") => {
             let _ = write!(err, "{}", render_native_error(&e, c));
-            let _ = writeln!(err, "note: falling back to the reference evaluator (pass --native-only to fail instead).");
+            let _ = writeln!(err, "note: falling back to the reference evaluator because `--allow-eval-fallback` was passed.");
             run_on_evaluator(c, p, stats, err)
         }
         Err(e) => {
@@ -728,6 +774,14 @@ pub fn ir_holes(p: &Program) -> Vec<(String, u32, Span)> {
     out
 }
 
+fn collect_holes(c: &Checked, p: &Program) -> Vec<(String, u32, Span)> {
+    let mut holes: Vec<(String, u32, Span)> = c.holes().iter().map(|h| (h.name.clone(), h.source.0, h.span)).collect();
+    holes.extend(ir_holes(p));
+    holes.sort_by_key(|h| (h.1, h.2.start));
+    holes.dedup();
+    holes
+}
+
 fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(path) = opts.file(0) else { return usage(err) };
     if p.entry.is_none() {
@@ -736,10 +790,7 @@ fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &m
     }
     // Review C7: every hole blocks a build, including holes in functions the
     // lowering dropped as unreachable (`ir_holes` only sees reachable code).
-    let mut holes: Vec<(String, u32, Span)> = c.holes().iter().map(|h| (h.name.clone(), h.source.0, h.span)).collect();
-    holes.extend(ir_holes(p));
-    holes.sort_by_key(|h| (h.1, h.2.start));
-    holes.dedup();
+    let holes = collect_holes(c, p);
     if !holes.is_empty() {
         for (name, src, span) in &holes {
             if let Some(f) = c.sources.files().get(*src as usize) {
@@ -803,6 +854,33 @@ fn cmd_test(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mu
         Ok(n) => n,
         Err(code) => return code,
     };
+    let holes = collect_holes(c, p);
+    if !holes.is_empty() {
+        let path = opts.file(0).unwrap_or("<file>");
+        let mut hole_diags: Vec<Diagnostic> = holes
+            .iter()
+            .map(|(name, src, span)| {
+                let mut d = Diagnostic::error(
+                    "E_HOLE_IN_TEST",
+                    SourceId(*src),
+                    *span,
+                    format!("The program still contains the typed hole `?{}`. `ker test` refuses programs with unfilled holes.", name),
+                )
+                .with_hint(format!("Fill `?{}` first (run `ker check --json {}` to see ranked candidates).", name, path));
+                d.stamp(&c.sources);
+                d
+            })
+            .collect();
+        crate::diag::sort_diagnostics(&mut hole_diags);
+        if opts.has("--json") {
+            let _ = writeln!(out, "{}", test_compile_failure_json(c, "holes", &hole_diags).to_pretty());
+        } else {
+            for d in &hole_diags {
+                let _ = writeln!(err, "{}", d.render(&c.sources));
+            }
+        }
+        return 1;
+    }
     let topts = TestOptions {
         seed,
         samples,

@@ -119,6 +119,8 @@ pub struct Checked {
     pub div: HashMap<DivKey, DivReason>,
     pub typed: Typed,
     pub contracts: Vec<ContractReport>,
+    /// Build/check options used for this check.
+    pub opts: CheckOptions,
     /// All diagnostics, stamped with source digests and sorted.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -161,6 +163,10 @@ impl Checked {
 pub struct CheckOptions {
     /// A `--release` build: `debug_trace` is a compile error.
     pub release: bool,
+    /// `--strict`: any user `?hole` is a compile error (`E_HOLE_IN_STRICT`).
+    pub strict: bool,
+    /// `--contracts=verify-proved`: retain statically proved checks at runtime.
+    pub contracts_verify_proved: bool,
 }
 
 /// Run every analysis.
@@ -188,8 +194,21 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     resolve::check_cyclic_constants(&resolved, &mut diags);
     diags.append(&mut typed.diagnostics);
-    let (contract_reports, mut cdiags) = contracts::analyze(&resolved, &typed);
+    let (contract_reports, mut cdiags) = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
+    if opts.strict && !typed.holes.is_empty() {
+        for h in &typed.holes {
+            diags.push(
+                Diagnostic::error(
+                    "E_HOLE_IN_STRICT",
+                    h.source,
+                    h.span,
+                    format!("Typed hole `?{}` is not allowed under `--strict` (needs `{}`).", h.name, h.expected_type),
+                )
+                .with_hint("Fill the hole before running `--strict`, or run `ker check --json` without `--strict` to inspect candidates."),
+            );
+        }
+    }
     for d in diags.iter_mut() {
         d.stamp(&sources);
     }
@@ -198,7 +217,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     diag::sort_diagnostics(&mut diags);
     diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
-    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, diagnostics: diags }
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, opts, diagnostics: diags }
 }
 
 /// Convenience: check a single in-memory source with no extra modules.

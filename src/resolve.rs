@@ -1396,14 +1396,9 @@ fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
 fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>) {
     let mut reserved: Vec<Diagnostic> = Vec::new();
     let mut gate = |span: Span, what: &str| diags.push(v02a_unsupported(source, span, what));
-    let fn_gate = |f: &FnDecl, gate: &mut dyn FnMut(Span, &str), reserved: &mut Vec<Diagnostic>| {
+    let fn_gate = |f: &FnDecl, _gate: &mut dyn FnMut(Span, &str), reserved: &mut Vec<Diagnostic>| {
         for a in &f.attrs {
             reserved.extend(reserved_attr(source, a));
-        }
-        for c in &f.contracts {
-            if c.kind.is_spec() {
-                gate(c.span, &format!("`{}`", c.kind.as_str()));
-            }
         }
     };
     match kind {
