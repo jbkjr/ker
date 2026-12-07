@@ -1,0 +1,600 @@
+//! Monomorphization: declarations, roots and the instance work queue,
+//! type specialization to Core IR types, instance limits, globals, trait
+//! default methods and core-trait impl tables.
+
+use super::*;
+
+impl<'r> Lowerer<'r> {
+    // -----------------------------------------------------------------------
+    // Declarations
+
+    pub(super) fn declare(&mut self) {
+        let r = self.r;
+        for ti in &r.types {
+            if ti.builtin.is_some() {
+                continue;
+            }
+            let id = TypeIdx(self.prog.types.len() as u32);
+            self.type_map.insert(ti.id, id);
+            self.prog.types.push(TypeDef { id, name: ti.name.clone(), params: ti.params.clone(), ctors: vec![] });
+        }
+        for ti in &r.types {
+            let Some(&id) = self.type_map.get(&ti.id) else { continue };
+            let ctors = ti
+                .ctors
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let fields = match &self.t.ctor_schemes[c.index()].ty {
+                        Ty::Fn(fs, _, _) => fs.iter().map(|f| self.decl_ty(f, usize::MAX)).collect(),
+                        _ => vec![],
+                    };
+                    CtorDef { name: r.ctor(*c).name.clone(), tag: i as u32, fields, field_names: r.ctor(*c).field_names.clone(), is_struct: ti.is_struct }
+                })
+                .collect();
+            self.prog.types[id.index()].ctors = ctors;
+        }
+        for e in &r.effects {
+            if e.is_div {
+                continue;
+            }
+            let id = EffectIdx(self.prog.effects.len() as u32);
+            self.effect_map.insert(e.id, id);
+            let np = e.params.len();
+            let ops = e
+                .ops
+                .iter()
+                .map(|o| {
+                    let (params, ret) = match &self.t.op_schemes[o.index()].ty {
+                        Ty::Fn(ps, ret, _) => (ps.iter().map(|p| self.decl_ty(p, np)).collect(), self.decl_ty(ret, np)),
+                        _ => (vec![], IrType::Erased),
+                    };
+                    OpDef { name: r.op(*o).name.clone(), params, ret, multi: r.op(*o).sig.op_mod() == crate::ast::OpMod::Multi }
+                })
+                .collect();
+            self.prog.effects.push(EffectDef { id, name: e.name.clone(), params: e.params.clone(), ops, host: e.host, cap: e.is_cap });
+        }
+    }
+
+    /// Declaration types: `Gen(i)` becomes `Param(i)` when `i < params`.
+    fn decl_ty(&self, t: &Ty, params: usize) -> IrType {
+        let mapped = t.map_vars(&mut |x| match x {
+            Ty::Gen(i) if (*i as usize) < params => None,
+            Ty::Gen(_) => Some(Ty::Error),
+            _ => None,
+        });
+        self.ir_gen(&mapped)
+    }
+
+    fn ir_gen(&self, t: &Ty) -> IrType {
+        match t {
+            Ty::Gen(i) => IrType::Param(*i),
+            other => self.ir_with(other, &|t| match t {
+                Ty::Gen(i) => Some(IrType::Param(*i)),
+                _ => None,
+            }),
+        }
+    }
+
+    pub(super) fn roots(&mut self) {
+        let r = self.r;
+        // Globals in dependency order (including what trait dispatch runs).
+        for scc in &r.graph_with_dispatch().sccs {
+            for d in scc {
+                if r.def(*d).kind == DefKind::Let && !r.def(*d).is_std {
+                    self.global(*d);
+                }
+            }
+        }
+        let entry = r.entry_module();
+        if let Some(ValueRef::Def(m)) = r.scopes[entry].values.get("main").copied() {
+            if r.def(m).kind == DefKind::Fn && r.def(m).module == entry {
+                let args = self.default_args(m);
+                let fid = self.instance(m, args);
+                self.prog.entry = Some(fid);
+            }
+        }
+        for d in &r.defs {
+            if d.is_std {
+                continue;
+            }
+            match (&d.kind, &r.item(d.id).kind) {
+                (DefKind::Test, ItemKind::Test(t)) => {
+                    let mut cx = self.root_cx(d.id, "test");
+                    let fid = self.alloc_fn();
+                    let name = self.unique(&format!("test#{}", self.prog.tests.len()));
+                    cx.name = name.clone();
+                    let body = self.block_tail(&mut cx, &t.body, 0);
+                    self.set_fn(fid, name, Some(format!("test {:?}", t.name)), FnKind::Test, vec![], vec![], IrType::Unit, body, &cx, d.span);
+                    self.prog.tests.push(TestDef { name: t.name.clone(), func: fid, source: d.source.0, span: d.span });
+                }
+                (DefKind::Prop, ItemKind::Prop(p)) => {
+                    let mut cx = self.root_cx(d.id, "prop");
+                    let fid = self.alloc_fn();
+                    let name = self.unique(&format!("prop#{}", self.prog.props.len()));
+                    cx.name = name.clone();
+                    let mut params = Vec::new();
+                    for prm in &p.params {
+                        if let (Some(tr), Some(st)) = (self.r.trait_named("Arbitrary"), self.t.binder_types.get(&prm.id)) {
+                            if self.t.mentions_core_override(self.r, tr, &self.t.subst.zonk(st), false) {
+                                self.core_override_unsupported(d.id, prm.span, "Generating a property input with a hand-written `Arbitrary` impl");
+                            }
+                        }
+                        let ty = self.binder_ty(&cx, prm.id);
+                        let l = cx.fresh();
+                        cx.env.insert(prm.id, Bind::Local(l, ty.clone()));
+                        params.push((l, ty));
+                    }
+                    let body = self.with_param_pats(&mut cx, &p.params, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.block_tail(c, &p.body, 0)));
+                    let ptys = params.iter().map(|(_, t)| t.clone()).collect();
+                    self.set_fn(fid, name, Some(format!("prop {:?}", p.name)), FnKind::Prop, vec![], params, IrType::Bool, body, &cx, d.span);
+                    self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, source: d.source.0, span: d.span });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn drain(&mut self) {
+        while let Some(p) = self.queue.pop_front() {
+            if !self.diags.is_empty() {
+                return;
+            }
+            self.lower_instance(p);
+        }
+    }
+
+    /// Report `E_MONO_LIMIT` for `d` (once) and return a stand-in function;
+    /// the program is rejected, so no further instances are created.
+    fn mono_limit(&mut self, d: DefId, why: String) -> FnId {
+        if let Some(f) = self.mono_failed {
+            return f;
+        }
+        let di = self.r.def(d);
+        self.diags.push(
+            Diagnostic::error("E_MONO_LIMIT", di.source, di.span, format!("`{}` {}. Ker compiles generic code by specialization, so recursion must call itself at the same (or bounded) types.", di.name, why))
+                .with_hint("Make the recursion monomorphic (call itself at the same types), or wrap the growing value in a data type."),
+        );
+        self.queue.clear();
+        let f = self.alloc_fn();
+        self.mono_failed = Some(f);
+        f
+    }
+
+    fn root_cx(&self, d: DefId, name: &str) -> FnCx {
+        FnCx { name: name.to_string(), def: d, source: self.r.def(d).source.0, next: 0, env: HashMap::new(), mono: HashMap::new(), measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() }
+    }
+
+    pub(super) fn alloc_fn(&mut self) -> FnId {
+        let id = FnId(self.prog.functions.len() as u32);
+        self.prog.functions.push(Function {
+            id,
+            name: String::new(),
+            origin: None,
+            kind: FnKind::Def,
+            captures: vec![],
+            params: vec![],
+            ret: IrType::Unit,
+            body: IrExpr::Atom(Atom::Unit),
+            num_locals: 0,
+            source: 0,
+            span: Span::DUMMY,
+        });
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_fn(&mut self, fid: FnId, name: String, origin: Option<String>, kind: FnKind, captures: Vec<(LocalId, IrType)>, params: Vec<(LocalId, IrType)>, ret: IrType, body: IrExpr, cx: &FnCx, span: Span) {
+        self.prog.functions[fid.index()] = Function { id: fid, name, origin, kind, captures, params, ret, body, num_locals: cx.next, source: cx.source, span };
+    }
+
+    pub(super) fn unique(&mut self, base: &str) -> String {
+        let n = self.names.entry(base.to_string()).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            base.to_string()
+        } else {
+            format!("{}~{}", base, *n - 1)
+        }
+    }
+
+    pub(super) fn child_name(&mut self, parent: &str, suffix: &str) -> String {
+        let key = format!("{}#{}", parent, suffix);
+        let n = self.names.entry(key.clone()).or_insert(0);
+        *n += 1;
+        format!("{}{}", key, *n)
+    }
+
+    // -----------------------------------------------------------------------
+    // Types
+
+    /// Apply the instance substitution; leftover unification variables
+    /// default to `Unit` (rows to `{}`); leftover rigid variables stay (they
+    /// become `Erased`).
+    pub(super) fn conc(&self, cx: &FnCx, t: &Ty) -> Ty {
+        let s = &self.t.subst;
+        let z = s.zonk(t);
+        z.map_vars(&mut |x| match x {
+            Ty::Var(v) => Some(match cx.mono.get(&(false, *v)) {
+                Some(t) => t.clone(),
+                None => match s.var_kind(*v) {
+                    Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
+                    Kind::Type => Ty::unit(),
+                },
+            }),
+            Ty::Rigid(v) => cx.mono.get(&(true, *v)).cloned(),
+            _ => None,
+        })
+    }
+
+    pub(super) fn ir(&self, t: &Ty) -> IrType {
+        self.ir_with(t, &|_| None)
+    }
+
+    fn ir_with(&self, t: &Ty, leaf: &dyn Fn(&Ty) -> Option<IrType>) -> IrType {
+        if let Some(x) = leaf(t) {
+            return x;
+        }
+        match t {
+            Ty::Con(c, args) => {
+                let a = |i: usize| args.get(i).map(|x| self.ir_with(x, leaf)).unwrap_or(IrType::Erased);
+                match c {
+                    TyCon::Int => IrType::Int,
+                    TyCon::Float => IrType::Float,
+                    TyCon::Bool => IrType::Bool,
+                    TyCon::String => IrType::String,
+                    TyCon::Unit => IrType::Unit,
+                    TyCon::Array => IrType::Array(Box::new(a(0))),
+                    TyCon::Adt(tid) => match self.type_map.get(tid) {
+                        Some(id) => IrType::Adt(*id, args.iter().map(|x| self.ir_with(x, leaf)).collect()),
+                        None => IrType::Erased,
+                    },
+                    TyCon::I8 => IrType::I8,
+                    TyCon::I16 => IrType::I16,
+                    TyCon::I32 => IrType::I32,
+                    TyCon::U8 => IrType::U8,
+                    TyCon::U16 => IrType::U16,
+                    TyCon::U32 => IrType::U32,
+                    TyCon::U64 => IrType::U64,
+                    TyCon::F32 => IrType::F32,
+                    // `Never`, continuations and capability handles are
+                    // statically known only (handles are opaque at run time).
+                    TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
+                }
+            }
+            Ty::Tuple(items) if items.is_empty() => IrType::Unit,
+            Ty::Tuple(items) => IrType::Tuple(items.iter().map(|x| self.ir_with(x, leaf)).collect()),
+            Ty::Record(row) => {
+                let (labels, _) = row.row_parts();
+                let mut fs: Vec<(String, IrType)> = labels.into_iter().map(|(l, a)| (label_display(&l).to_string(), a.first().map(|x| self.ir_with(x, leaf)).unwrap_or(IrType::Erased))).collect();
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                IrType::Record(fs)
+            }
+            Ty::Fn(ps, r, _) => IrType::Fn(ps.iter().map(|x| self.ir_with(x, leaf)).collect(), Box::new(self.ir_with(r, leaf))),
+            _ => IrType::Erased,
+        }
+    }
+
+    pub(super) fn cty(&self, cx: &FnCx, t: &Ty) -> IrType {
+        self.ir(&self.conc(cx, t))
+    }
+
+    pub(super) fn ety(&self, cx: &FnCx, e: &Expr) -> IrType {
+        match self.t.expr_types.get(&e.id) {
+            Some(t) => self.cty(cx, t),
+            None => IrType::Erased,
+        }
+    }
+
+    pub(super) fn ety_surface(&self, cx: &FnCx, e: &Expr) -> Ty {
+        match self.t.expr_types.get(&e.id) {
+            Some(t) => self.conc(cx, t),
+            None => Ty::Error,
+        }
+    }
+
+    pub(super) fn binder_ty(&self, cx: &FnCx, id: NodeId) -> IrType {
+        match self.t.binder_types.get(&id) {
+            Some(t) => self.cty(cx, t),
+            None => IrType::Erased,
+        }
+    }
+
+    /// The effect's type arguments at a use of operation `o` (instantiated
+    /// at `inst`): part of the perform's runtime identity.
+    pub(super) fn op_effect_args(&self, cx: &FnCx, o: crate::resolve::OpId, inst: &Ty) -> Vec<IrType> {
+        let r = self.r;
+        let np = r.effect(r.op(o).effect).params.len();
+        if np == 0 {
+            return vec![];
+        }
+        let sc = &self.t.op_schemes[o.index()];
+        let cinst = self.conc(cx, inst);
+        let mut out = Vec::new();
+        match_gen(&sc.ty, &cinst, &mut out);
+        (0..np).map(|i| out.get(i).cloned().flatten().map(|t| self.ir(&t)).unwrap_or(IrType::Erased)).collect()
+    }
+
+    /// A readable rendering of an IR type for instance names.
+    pub(super) fn type_name(&self, t: &IrType) -> String {
+        let list = |ts: &[IrType]| ts.iter().map(|x| self.type_name(x)).collect::<Vec<_>>().join(", ");
+        match t {
+            IrType::Adt(id, args) => {
+                let n = self.prog.types[id.index()].name.clone();
+                if args.is_empty() {
+                    n
+                } else {
+                    format!("{}[{}]", n, list(args))
+                }
+            }
+            IrType::Array(x) => format!("Array[{}]", self.type_name(x)),
+            IrType::Tuple(ts) => format!("({})", list(ts)),
+            IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, x)| format!("{}: {}", n, self.type_name(x))).collect::<Vec<_>>().join(", ")),
+            IrType::Fn(ps, r) => format!("({}) -> {}", list(ps), self.type_name(r)),
+            IrType::Cont(ps, r) => format!("cont({}) -> {}", list(ps), self.type_name(r)),
+            other => other.to_string(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Instances
+
+    fn default_args(&self, d: DefId) -> Vec<Ty> {
+        match self.t.schemes.get(&d) {
+            Some(sc) => sc.kinds.iter().map(|k| if k.is_row() { Ty::RowEmpty } else { Ty::unit() }).collect(),
+            None => vec![],
+        }
+    }
+
+    /// Type arguments of definition `d` used at (caller-relative) type `inst`.
+    pub(super) fn inst_args(&self, cx: &FnCx, d: DefId, inst: &Ty) -> Vec<Ty> {
+        let Some(sc) = self.t.schemes.get(&d) else { return vec![] };
+        let cty = self.conc(cx, inst);
+        let mut out = Vec::new();
+        match_gen(&sc.ty, &cty, &mut out);
+        sc.kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| match k {
+                Kind::RecordRow | Kind::EffectRow => Ty::RowEmpty,
+                Kind::Type => out.get(i).cloned().flatten().filter(|t| !matches!(t, Ty::RowEmpty | Ty::RowExt(..))).unwrap_or(Ty::unit()),
+            })
+            .collect()
+    }
+
+    pub(super) fn instance(&mut self, d: DefId, args: Vec<Ty>) -> FnId {
+        if let Some(f) = self.mono_failed {
+            return f;
+        }
+        // Review F2: bound the type arguments before rendering or storing
+        // them (polymorphic recursion can grow them exponentially).
+        let (mut depth, mut nodes) = (0usize, 0usize);
+        for a in &args {
+            let (dd, nn) = ty_extent(a, MAX_MONO_TYPE_NODES + 1);
+            depth = depth.max(dd);
+            nodes += nn;
+        }
+        if depth > MAX_MONO_TYPE_DEPTH || nodes > MAX_MONO_TYPE_NODES {
+            return self.mono_limit(d, format!("is instantiated at types too large to specialize (more than {} levels or {} nodes; polymorphic recursion?)", MAX_MONO_TYPE_DEPTH, MAX_MONO_TYPE_NODES));
+        }
+        let kinds = self.t.schemes.get(&d).map(|s| s.kinds.clone()).unwrap_or_default();
+        let targs: Vec<IrType> = args.iter().zip(kinds.iter().chain(std::iter::repeat(&Kind::Type))).filter(|(_, k)| **k == Kind::Type).map(|(t, _)| self.ir(t)).collect();
+        let key = format!("{}|{}", d.0, targs.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+        if let Some(f) = self.instances.get(&key) {
+            return *f;
+        }
+        let count = self.instance_counts.entry(d).or_insert(0);
+        *count += 1;
+        if *count > MAX_INSTANCES {
+            return self.mono_limit(d, format!("needs more than {} type instances (polymorphic recursion?)", MAX_INSTANCES));
+        }
+        let fid = self.alloc_fn();
+        let base = self.r.def(d).name.clone();
+        let name = if targs.is_empty() { base } else { format!("{}<{}>", base, targs.iter().map(|t| self.type_name(t)).collect::<Vec<_>>().join(", ")) };
+        let name = self.unique(&name);
+        self.prog.functions[fid.index()].name = name;
+        self.instances.insert(key, fid);
+        self.queue.push_back(Pending { fid, def: d, args });
+        fid
+    }
+
+    fn lower_instance(&mut self, p: Pending) {
+        let r = self.r;
+        let d = p.def;
+        let Some(f) = r.fn_decl(d) else { return };
+        let mut mono = HashMap::new();
+        if let Some(vars) = self.t.generic_vars.get(&d) {
+            for (v, a) in vars.iter().zip(&p.args) {
+                match v {
+                    Ty::Var(x) => {
+                        mono.insert((false, *x), a.clone());
+                    }
+                    Ty::Rigid(x) => {
+                        mono.insert((true, *x), a.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let name = self.prog.functions[p.fid.index()].name.clone();
+        let mut cx = FnCx { name: name.clone(), def: d, source: r.def(d).source.0, next: 0, env: HashMap::new(), mono, measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
+        let fty = match self.t.schemes.get(&d) {
+            Some(sc) => sc.ty.instantiate(&p.args),
+            None => Ty::Error,
+        };
+        let (ptys, ret) = match self.conc(&cx, &fty) {
+            Ty::Fn(ps, ret, _) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(&ret)),
+            _ => (f.params.iter().map(|p| self.binder_ty(&cx, p.id)).collect(), IrType::Erased),
+        };
+        let mut params = Vec::new();
+        for (prm, ty) in f.params.iter().zip(ptys) {
+            let l = cx.fresh();
+            cx.env.insert(prm.id, Bind::Local(l, ty.clone()));
+            params.push((l, ty));
+        }
+        let plocals: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
+        let witnesses: Vec<Ty> = self.t.throw_witnesses.get(&d).map(|ws| ws.iter().map(|t| self.conc(&cx, t)).collect()).unwrap_or_default();
+        let body = if witnesses.is_empty() {
+            self.fn_body(&mut cx, f, &plocals, &params, &ret, RecTarget::Def(d), Some(d), &[])
+        } else {
+            // Fable Twist C: one `Throw[t]` → `Throw[Error]` conversion
+            // handler per witness, at this function's boundary.
+            let ids: Vec<NodeId> = f.params.iter().map(|p| p.id).collect();
+            let ptys: Vec<IrType> = params.iter().map(|(_, t)| t.clone()).collect();
+            let ret2 = ret.clone();
+            let ids2 = ids.clone();
+            self.throw_boundary(&mut cx, witnesses, ids, ret.clone(), f.span, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| {
+                let pl: Vec<LocalId> = ids2.iter().map(|id| match c.env.get(id) {
+                    Some(Bind::Local(l, _)) => *l,
+                    _ => LocalId(0),
+                }).collect();
+                let ps: Vec<(LocalId, IrType)> = pl.iter().copied().zip(ptys).collect();
+                s.fn_body(c, f, &pl, &ps, &ret2, RecTarget::Def(d), Some(d), &[])
+            }))
+        };
+        let kind = if r.def(d).kind == DefKind::ImplMethod { FnKind::Method } else { FnKind::Def };
+        let origin = Some(r.def(d).qualified.clone());
+        let span = f.span;
+        self.set_fn(p.fid, name, origin, kind, vec![], params, ret, body, &cx, span);
+    }
+
+    pub(super) fn global(&mut self, d: DefId) -> GlobalId {
+        if let Some(g) = self.globals.get(&d) {
+            return *g;
+        }
+        let r = self.r;
+        let id = GlobalId(self.prog.globals.len() as u32);
+        self.globals.insert(d, id);
+        let ItemKind::Let(l) = &r.item(d).kind else {
+            return id;
+        };
+        let mut cx = self.root_cx(d, &format!("{}#init", l.name));
+        let ty = self.t.def_types.get(&d).map(|t| self.cty(&cx, t)).unwrap_or(IrType::Erased);
+        let fid = self.alloc_fn();
+        self.prog.globals.push(Global { id, name: r.def(d).qualified.clone(), ty: ty.clone(), init: fid });
+        let name = self.unique(&format!("{}#init", r.def(d).qualified));
+        cx.name = name.clone();
+        let body = self.tail(&mut cx, &l.value);
+        self.set_fn(fid, name, Some(r.def(d).qualified.clone()), FnKind::Def, vec![], vec![], ty, body, &cx, r.def(d).span);
+        id
+    }
+
+    /// The default body of trait method `i` of `tr`, lowered at the
+    /// instance type the use `inst` gives it (an impl that doesn't write
+    /// the method inherits it).
+    pub(super) fn default_method(&mut self, cx: &FnCx, tr: TraitId, i: u32, inst: &Ty) -> Option<FnId> {
+        let r = self.r;
+        let td = r.trait_(tr).def?;
+        let ItemKind::Trait(decl) = &r.item(td).kind else { return None };
+        let op = decl.methods.get(i as usize)?;
+        let body = op.default_body.as_ref()?;
+        let ids = r.default_params.get(&(tr, i)).cloned().unwrap_or_default();
+        let ms = self.t.method_schemes.get(&(tr, i))?;
+        let cinst = self.conc(cx, inst);
+        let mut targs = Vec::new();
+        match_gen(&ms.ty, &cinst, &mut targs);
+        // The generic body's own rigid variables: match the scheme against
+        // the parameter types it was checked at.
+        let pts: Vec<Ty> = ids.iter().map(|id| self.t.binder_types.get(id).map(|t| self.t.subst.zonk(t)).unwrap_or(Ty::Error)).collect();
+        let mut rigid = Vec::new();
+        if let Ty::Fn(sps, ..) = &ms.ty {
+            for (sp, pt) in sps.iter().zip(&pts) {
+                match_gen(sp, pt, &mut rigid);
+            }
+        }
+        let mut mono = cx.mono.clone();
+        for (j, rv) in rigid.iter().enumerate() {
+            if let (Some(Ty::Rigid(v)), Some(Some(t))) = (rv, targs.get(j)) {
+                mono.insert((true, *v), t.clone());
+            }
+        }
+        let (ptys, ret) = match &cinst {
+            Ty::Fn(ps, rt, _) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(rt)),
+            _ => (ids.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
+        };
+        let key = format!("{}#{}|{}", tr.0, i, IrType::Fn(ptys.clone(), Box::new(ret.clone())));
+        if let Some(f) = self.defaults.get(&key) {
+            return Some(*f);
+        }
+        let fid = self.alloc_fn();
+        self.defaults.insert(key, fid);
+        let name = self.unique(&format!("{}.{}<{}>", r.trait_(tr).name, op.name, self.type_name(ptys.first().unwrap_or(&IrType::Unit))));
+        let mut dcx = FnCx { name: name.clone(), def: td, source: r.def(td).source.0, next: 0, env: HashMap::new(), mono, measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
+        let mut params = Vec::new();
+        for (id, t) in ids.iter().zip(&ptys) {
+            let l = dcx.fresh();
+            dcx.env.insert(*id, Bind::Local(l, t.clone()));
+            params.push((l, t.clone()));
+        }
+        let b = self.fn_block(&mut dcx, body, ret.clone());
+        self.set_fn(fid, name, Some(format!("{}.{} (default)", r.trait_(tr).name, op.name)), FnKind::Method, vec![], params, ret, b, &dcx, op.span);
+        Some(fid)
+    }
+
+    /// Record the hand-written impls of core trait `tr` on the data types
+    /// inside `t` (for the evaluator's structural comparison / `show`).
+    /// False when one is generic (its instance depends on type arguments
+    /// the runtime doesn't carry).
+    pub(super) fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty) -> bool {
+        let r = self.r;
+        let mut found: Vec<Ty> = Vec::new();
+        t.walk(&mut |x| {
+            if let Ty::Con(TyCon::Adt(_), _) = x {
+                if !found.contains(x) {
+                    found.push(x.clone());
+                }
+            }
+        });
+        let mname = match ct {
+            CoreTrait::Eq => "eq",
+            CoreTrait::Ord => "cmp",
+            CoreTrait::Show => "show",
+        };
+        let mut ok = true;
+        for x in found {
+            let Ty::Con(TyCon::Adt(tid), _) = &x else { continue };
+            let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, &x) else { continue };
+            let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == mname).cloned() else { continue };
+            if !iargs.is_empty() {
+                ok = false;
+                continue;
+            }
+            let Some(ty) = self.type_map.get(tid).copied() else { continue };
+            if self.prog.core_impls.iter().any(|c| c.ty == ty && c.trait_ == ct) {
+                continue;
+            }
+            let func = self.instance(md, iargs);
+            self.prog.core_impls.push(CoreImpl { ty, trait_: ct, func });
+        }
+        ok
+    }
+}
+
+/// Nesting depth and node count of a type, counting stops after `cap` nodes.
+fn ty_extent(t: &Ty, cap: usize) -> (usize, usize) {
+    let mut nodes = 0usize;
+    let mut depth = 0usize;
+    let mut stack: Vec<(&Ty, usize)> = vec![(t, 1)];
+    while let Some((t, d)) = stack.pop() {
+        nodes += 1;
+        depth = depth.max(d);
+        if nodes > cap {
+            break;
+        }
+        match t {
+            Ty::Con(_, a) | Ty::Tuple(a) => stack.extend(a.iter().map(|x| (x, d + 1))),
+            Ty::Fn(p, r, e) => {
+                stack.extend(p.iter().map(|x| (x, d + 1)));
+                stack.push((r, d + 1));
+                stack.push((e, d + 1));
+            }
+            Ty::Record(r) => stack.push((r, d + 1)),
+            Ty::RowExt(_, a, r) => {
+                stack.extend(a.iter().map(|x| (x, d + 1)));
+                stack.push((r, d));
+            }
+            _ => {}
+        }
+    }
+    (depth, nodes)
+}

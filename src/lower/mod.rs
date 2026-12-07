@@ -1,0 +1,230 @@
+//! Lowering a checked program to the frozen [`core_ir`](crate::core_ir):
+//! monomorphization, A-normalization, closure conversion (lambdas, local
+//! functions, handler bodies and clauses), decision-tree compilation of
+//! pattern matches, trait-method resolution and contract checks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use crate::ast::{self, *};
+use crate::contracts::ContractStatus;
+use crate::core_ir::*;
+use crate::core_ir::{ContractKind, Handler as IrHandler, OpClause};
+use crate::ast::Handler;
+use crate::diag::Diagnostic;
+use crate::driver::Checked;
+use crate::infer::{match_gen, Instance, Target, Typed};
+use crate::resolve::{CtorId, DefId, DefKind, EffectId, LocalId as RLocal, Res, Resolved, TraitId, TypeId, ValueRef};
+use crate::span::Span;
+use crate::types::{label_display, Kind, Ty, TyCon};
+use crate::infer::Inst;
+
+mod mono;
+mod expr;
+mod matching;
+mod handlers;
+mod desugar;
+
+/// Maximum number of instances of one definition (guards polymorphic
+/// recursion; review F9: counted per definition, not program-wide).
+const MAX_INSTANCES: usize = 20_000;
+/// Maximum nesting depth and size of one instance's type arguments
+/// (review F2: `f((x, x), n - 1)` doubles its argument type at every level).
+const MAX_MONO_TYPE_DEPTH: usize = 64;
+const MAX_MONO_TYPE_NODES: usize = 4_096;
+
+/// Lower a checked program. Fails when the program has errors.
+pub fn lower_program(c: &Checked) -> Result<Program, Vec<Diagnostic>> {
+    lower_program_with(c, false, false)
+}
+
+/// Lower a checked program for a build profile: `release` erases `spec`
+/// contracts; `verify_proved` keeps the checks the prover discharged (as
+/// `proved` checks, whose failure is a prover soundness bug).
+pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Result<Program, Vec<Diagnostic>> {
+    if !c.ok() {
+        return Err(c.errors().cloned().collect());
+    }
+    let mut l = Lowerer::new(c);
+    l.release = release;
+    l.verify_proved = verify_proved;
+    l.declare();
+    l.roots();
+    l.drain();
+    if !l.diags.is_empty() {
+        return Err(l.diags);
+    }
+    let prog = l.prog;
+    if let Err(errs) = verify(&prog) {
+        let entry = c.entry;
+        return Err(errs.into_iter().map(|e| Diagnostic::error("E_INTERNAL_IR", entry, Span::DUMMY, format!("internal error: invalid Core IR: {}", e))).collect());
+    }
+    Ok(prog)
+}
+
+type Binds = Vec<(LocalId, IrType, IrRhs)>;
+
+fn wrap(binds: Binds, tail: IrExpr) -> IrExpr {
+    binds.into_iter().rev().fold(tail, |body, (var, ty, rhs)| IrExpr::Let { var, ty, rhs, body: Box::new(body) })
+}
+
+#[derive(Clone, Debug)]
+enum Bind {
+    Local(LocalId, IrType),
+    LocalFn { func: FnId, captures: Vec<NodeId> },
+    /// A generalized local `fn` (review S13): lifted once per distinct
+    /// instantiation, when first used. `token` identifies this binding
+    /// (the same declaration lowered in another instance of the enclosing
+    /// function gets a new one).
+    PolyLocalFn { captures: Vec<NodeId>, token: u32 },
+    /// A `var` crossing a `with` continuation (Fable Twist B): read and
+    /// written through the scoped state handler whose handle is bound at
+    /// `key`.
+    Cell { key: NodeId, effect: EffectIdx, get: u32, set: u32, ty: IrType },
+}
+
+/// How control leaves a `with` continuation (`break`, `continue`,
+/// `return`): the abortive operation `op` of the site's scoped handler.
+#[derive(Clone, Debug)]
+struct Escape {
+    key: NodeId,
+    effect: EffectIdx,
+    op: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RecTarget {
+    Def(DefId),
+    Local(NodeId),
+}
+
+#[derive(Clone, Debug)]
+struct Measure {
+    func: FnId,
+    /// Env key holding the current measure value.
+    key: NodeId,
+    target: RecTarget,
+    captures: Vec<NodeId>,
+    message: String,
+    blame: Span,
+}
+
+struct FnCx {
+    name: String,
+    def: DefId,
+    source: u32,
+    next: u32,
+    env: HashMap<NodeId, Bind>,
+    /// Generic variable (rigid?, id) → concrete type for this instance.
+    mono: HashMap<(bool, u32), Ty>,
+    measure: Option<Measure>,
+    /// Keys of the local-`fn` bindings in `env` (possibly repeated), so a
+    /// lifted child copies them without scanning every local (each lift
+    /// would otherwise cost O(locals): quadratic in long functions).
+    fn_keys: Vec<NodeId>,
+    /// `var` binders (and handler clause state): every read copies.
+    vars: HashSet<NodeId>,
+    /// Enclosing structured loops, innermost last.
+    loops: Vec<u32>,
+    /// The loop a `return` breaks out of.
+    ret_loop: Option<u32>,
+    /// Inside a `with` continuation that control may leave.
+    escape: Option<Escape>,
+    /// Keys of the `Bind::Cell` bindings in `env` (copied into lifted
+    /// children like `fn_keys`).
+    cell_keys: Vec<NodeId>,
+}
+
+impl FnCx {
+    fn fresh(&mut self) -> LocalId {
+        let l = LocalId(self.next);
+        self.next += 1;
+        l
+    }
+}
+
+struct Pending {
+    fid: FnId,
+    def: DefId,
+    args: Vec<Ty>,
+}
+
+pub struct Lowerer<'r> {
+    r: &'r Resolved,
+    t: &'r Typed,
+    prog: Program,
+    type_map: HashMap<TypeId, TypeIdx>,
+    effect_map: HashMap<EffectId, EffectIdx>,
+    instances: HashMap<String, FnId>,
+    wrappers: HashMap<String, FnId>,
+    globals: HashMap<DefId, GlobalId>,
+    queue: VecDeque<Pending>,
+    names: HashMap<String, u32>,
+    status: HashMap<(DefId, usize), ContractStatus>,
+    diags: Vec<Diagnostic>,
+    /// Instances created per definition (review F9).
+    instance_counts: HashMap<DefId, usize>,
+    /// Stand-in returned once instantiation has failed (lowering then stops).
+    mono_failed: Option<FnId>,
+    /// Generalized local `fn` binder → its declaration (review S13).
+    poly_decls: HashMap<NodeId, &'r FnDecl>,
+    /// (binding token, instantiation) → lifted instance.
+    poly_insts: HashMap<(u32, String), FnId>,
+    poly_tokens: u32,
+    /// Handler state: each operation clause's `resume` binder → that
+    /// clause's state binder (a clause-scoped `var`: SSA-rebound when only
+    /// the clause's top-level statements assign it, a mutable slot
+    /// otherwise; `resume(v)` passes its current value on).
+    resume_state: HashMap<NodeId, NodeId>,
+    /// Release build: `spec` contracts are erased.
+    release: bool,
+    /// Keep statically proved checks (marked `proved`).
+    verify_proved: bool,
+    /// Next structured-loop id.
+    next_loop: u32,
+    /// Synthetic binder keys (counting down from `u32::MAX`).
+    next_synth: u32,
+    /// Lowered trait default methods, by trait, method and instance.
+    defaults: HashMap<String, FnId>,
+}
+
+impl<'r> Lowerer<'r> {
+    fn new(c: &'r Checked) -> Lowerer<'r> {
+        let status = c.contracts.iter().map(|x| ((x.def, x.index), x.status)).collect();
+        Lowerer {
+            r: &c.resolved,
+            t: &c.typed,
+            prog: Program {
+                types: vec![],
+                effects: vec![],
+                functions: vec![],
+                globals: vec![],
+                tests: vec![],
+                props: vec![],
+                entry: None,
+                source_digest: c.sources.get(c.entry).sha256_digest().to_string(),
+                sources: c.sources.files().iter().map(|f| f.name.clone()).collect(),
+                core_impls: vec![],
+            },
+            type_map: HashMap::new(),
+            effect_map: HashMap::new(),
+            instances: HashMap::new(),
+            wrappers: HashMap::new(),
+            globals: HashMap::new(),
+            queue: VecDeque::new(),
+            names: HashMap::new(),
+            status,
+            diags: Vec::new(),
+            instance_counts: HashMap::new(),
+            mono_failed: None,
+            poly_decls: HashMap::new(),
+            poly_insts: HashMap::new(),
+            poly_tokens: 0,
+            resume_state: HashMap::new(),
+            release: false,
+            verify_proved: false,
+            next_loop: 0,
+            next_synth: 0,
+            defaults: HashMap::new(),
+        }
+    }
+}
