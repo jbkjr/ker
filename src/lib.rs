@@ -1,0 +1,30 @@
+//! Ker v0.1 — a small, capability-secure, effect-typed functional language.
+//!
+//! Pipeline: [`lexer`] → [`parser`] → [`resolve`] → [`infer`] (types,
+//! effects, totality, contracts, holes) → [`lower`] → frozen [`core_ir`],
+//! consumed by the reference evaluator ([`eval`]) and the native backend
+//! ([`native`]). [`driver`] ties the stages together for tools.
+
+pub mod ast;
+pub mod cli;
+pub mod contracts;
+pub mod core_ir;
+pub mod diag;
+pub mod driver;
+pub mod eval;
+pub mod exhaust;
+pub mod fmt;
+pub mod hash;
+pub mod infer;
+pub mod json;
+pub mod lexer;
+pub mod lower;
+pub mod native;
+pub mod parser;
+pub mod repl;
+pub mod resolve;
+pub mod sha256;
+pub mod span;
+pub mod tools;
+pub mod totality;
+pub mod types;

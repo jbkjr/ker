@@ -1,0 +1,16 @@
+[package]
+name = "ker"
+version = "0.1.0"
+edition = "2021"
+description = "Ker: a small, capability-secure, effect-typed functional language"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[[bin]]
+name = "ker"
+path = "src/main.rs"
+
+[lib]
+name = "ker"
+path = "src/lib.rs"

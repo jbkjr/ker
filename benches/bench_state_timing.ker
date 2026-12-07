@@ -1,0 +1,46 @@
+// Benchmark 6: Uninstrumented kernel timing for 10x 1,000,000-step direct State effect loops.
+// Measures pure kernel time via Clock::now_ms() to compare directly against C11 and Python 3.
+
+effect Acc {
+  step(i: Int) -> Int,
+}
+
+fn run_loop(i: Int, n: Int) -> Unit ! {Acc}
+  decreases n - i + 1
+{
+  if i > n { () }
+  else {
+    let _ = step(i);
+    run_loop(i + 1, n)
+  }
+}
+
+fn run_once(n: Int) -> Int {
+  let (_, total) = handle run_loop(1, n) {
+    let acc = 0,
+    return(u) => (u, acc),
+    step(i)   => {
+      let next = acc + bit_xor(i * 3 + 1, bit_and(acc, 1023));
+      resume(next, next)
+    },
+  };
+  total
+}
+
+fn run_many(k: Int, n: Int, acc: Int) -> Int
+  decreases k
+{
+  if k <= 0 { acc }
+  else { run_many(k - 1, n, bit_xor(acc, run_once(n))) }
+}
+
+fn main() -> Unit ! {Console, Clock} {
+  let n = 1000000;
+  let reps = 10;
+  let _ = run_once(n);
+  let t0 = now_ms();
+  let chk = run_many(reps, n, 0);
+  let t1 = now_ms();
+  let single = run_once(n);
+  println("n=" ++ show(n) ++ " reps=" ++ show(reps) ++ " elapsed_ms=" ++ show(t1 - t0) ++ " single=" ++ show(single) ++ " chk=" ++ show(chk))
+}

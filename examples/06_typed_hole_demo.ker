@@ -1,0 +1,11 @@
+// Flagship (f): AI-Agent Steering Protocol demo — typed hole `?base_case` inside `reverse_acc`.
+// Run: `ker check --json examples/06_typed_hole_demo.ker`
+// The compiler reports the exact expected type (`List[Int]`), ambient row (`{}`),
+// and ranks `acc` #1 among in-scope candidates.
+
+pub fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => ?base_case,
+    Cons(h, t) => reverse_acc(t, Cons(h, acc)),
+  }
+}

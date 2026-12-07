@@ -1,0 +1,816 @@
+//! Command-line interface.
+//!
+//! Front-end commands (`check`, `fmt`, `hash`, `audit`, `query`, `iface`,
+//! `ir`, `graph`), execution (`run` on the reference evaluator or the native
+//! back end, `build`), `test` (tests and shrinking properties) and `repl`.
+//!
+//! Exit codes: `0` success; `1` compile errors, failed tests or a failed
+//! build; `2` usage or I/O errors; `3` a runtime trap under the evaluator.
+//! `run --native` forwards the native program's own exit code.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::core_ir::{IrExpr, IrRhs, Program};
+use crate::driver::{self, Checked};
+use crate::eval::{self, StdHost, TestOptions};
+use crate::hash;
+use crate::json::Json;
+use crate::lower;
+use crate::native::{self, NativeError, NativeOptions};
+use crate::span::Span;
+use crate::tools;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const USAGE: &str = "\
+ker 0.1.0 — a capability-secure, effect-typed functional language
+
+usage: ker <command> [options] <file.ker>
+
+commands:
+  run [--eval|--native] FILE   run `main` (default: the reference evaluator, instant startup,
+                               multi-shot handlers). --native compiles to C first; options
+                               --native-only (no evaluator fallback), --no-reuse, --asan and
+                               --opt <0-3> imply --native; --stats works on both
+  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--json] FILE
+                               run every `test` and `prop` (seeded, shrinking, replayable);
+                               --exact matches the whole name instead of a substring
+  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] FILE
+                               compile to a native executable (refuses programs with holes)
+  repl                         interactive session: expressions, `let`, declarations, :help
+  check [--json] FILE          type- and effect-check (JSON: versioned diagnostics + holes)
+  fmt [--check|--write] FILE   format canonically (prints to stdout by default)
+  hash [--json] FILE           content digests of every definition
+  graph [--json] FILE          dependency graph with definition and dependency digests
+  audit [--json] FILE          capability manifest with call-chain provenance
+  query [--json] Q FILE        search by type (`(Int) -> Int`) or effects (`! {Console}`,
+                               `exact ! {}`, `subset ! {Console, Rand}`)
+  iface FILE                   signatures only (inferred types, effects, contracts)
+  ir FILE                      print the Core IR
+
+exit codes: 0 ok, 1 errors / failed tests, 2 usage or I/O, 3 runtime trap
+";
+
+/// Entry point used by `main.rs`.
+pub fn main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Unlocked handles: the evaluator thread writes program output to stdout.
+    run(&args, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// Parsed command-line options of one command.
+struct Opts {
+    flags: Vec<String>,
+    values: HashMap<String, String>,
+    positional: Vec<String>,
+}
+
+impl Opts {
+    fn has(&self, f: &str) -> bool {
+        self.flags.iter().any(|x| x == f)
+    }
+
+    fn value(&self, f: &str) -> Option<&str> {
+        self.values.get(f).map(|s| s.as_str())
+    }
+
+    fn file(&self, i: usize) -> Option<&str> {
+        self.positional.get(i).map(|s| s.as_str())
+    }
+}
+
+fn parse_opts(args: &[String], bools: &[&str], valued: &[&str]) -> Result<Opts, String> {
+    let mut o = Opts { flags: Vec::new(), values: HashMap::new(), positional: Vec::new() };
+    let mut i = 0;
+    let mut only_positional = false;
+    while i < args.len() {
+        let a = &args[i];
+        i += 1;
+        if only_positional || !a.starts_with('-') || a == "-" {
+            o.positional.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            only_positional = true;
+            continue;
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (a.clone(), None),
+        };
+        let name = match name.as_str() {
+            "-o" => "--out".to_string(),
+            "--sanitize" => "--asan".to_string(),
+            _ => name,
+        };
+        if valued.contains(&name.as_str()) {
+            let v = match inline {
+                Some(v) => v,
+                None => {
+                    let Some(v) = args.get(i) else { return Err(format!("option `{}` needs a value", name)) };
+                    i += 1;
+                    v.clone()
+                }
+            };
+            o.values.insert(name, v);
+        } else if bools.contains(&name.as_str()) {
+            if inline.is_some() {
+                return Err(format!("option `{}` does not take a value", name));
+            }
+            o.flags.push(name);
+        } else {
+            return Err(format!("unknown option `{}`", a));
+        }
+    }
+    Ok(o)
+}
+
+/// Run a command; returns the exit code.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(cmd) = args.first() else {
+        let _ = write!(err, "{}", USAGE);
+        return 2;
+    };
+    let rest = &args[1..];
+    let spec: (&[&str], &[&str]) = match cmd.as_str() {
+        "check" | "hash" | "audit" | "query" | "graph" => (&["--json"], &[]),
+        "fmt" => (&["--check", "--write"], &[]),
+        "iface" | "ir" | "repl" => (&[], &[]),
+        "run" => (&["--eval", "--native", "--native-only", "--no-reuse", "--stats", "--asan"], &["--opt"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only"], &["--out", "--opt"]),
+        "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter"]),
+        "help" | "--help" | "-h" => {
+            let _ = write!(out, "{}", USAGE);
+            return 0;
+        }
+        "version" | "--version" | "-V" => {
+            // Review S17: `version` takes no arguments or options.
+            if let Some(extra) = rest.first() {
+                let what = if extra.starts_with('-') { "unknown option" } else { "unexpected argument" };
+                let _ = writeln!(err, "error: {} `{}` (`ker {}` takes no arguments)\n\n{}", what, extra, cmd, USAGE);
+                return 2;
+            }
+            let _ = writeln!(out, "ker {}", VERSION);
+            return 0;
+        }
+        other => {
+            let _ = writeln!(err, "unknown command `{}`\n\n{}", other, USAGE);
+            return 2;
+        }
+    };
+    let opts = match parse_opts(rest, spec.0, spec.1) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = writeln!(err, "error: {} (for `ker {}`)\n\n{}", e, cmd, USAGE);
+            return 2;
+        }
+    };
+    // Review C3: every command takes a fixed number of positional arguments,
+    // and option values are validated before any file is read.
+    let arity = match cmd.as_str() {
+        "repl" => 0,
+        "query" => 2,
+        _ => 1,
+    };
+    if let Some(extra) = opts.positional.get(arity) {
+        let _ = writeln!(err, "error: unexpected argument `{}` (`ker {}` takes {} file argument{})\n\n{}", extra, cmd, arity, if arity == 1 { "" } else { "s" }, USAGE);
+        return 2;
+    }
+    if opts.value("--opt").is_some() {
+        if let Err(code) = opt_level(&opts, err) {
+            return code;
+        }
+    }
+    if cmd == "test" {
+        if let Err(code) = test_numbers(&opts, err) {
+            return code;
+        }
+        if opts.has("--exact") && opts.value("--filter").is_none() {
+            let _ = writeln!(err, "error: --exact needs --filter NAME");
+            return 2;
+        }
+    }
+    if cmd == "run" && opts.has("--eval") {
+        let native_only: Vec<&str> = ["--native", "--native-only", "--no-reuse", "--asan", "--opt"].into_iter().filter(|f| opts.has(f) || opts.value(f).is_some()).collect();
+        if !native_only.is_empty() {
+            let _ = writeln!(err, "error: --eval runs the reference evaluator, so it cannot be combined with {}", native_only.join(", "));
+            return 2;
+        }
+    }
+    let json = opts.has("--json");
+    // Review F12: with `--json`, a file that cannot be read still produces a
+    // versioned JSON document on stdout (exit 2).
+    if json {
+        let tool = match cmd.as_str() {
+            "check" => "ker",
+            "hash" => "ker hash",
+            "audit" => "ker audit",
+            "query" => "ker query",
+            "test" => "ker test",
+            _ => "ker graph",
+        };
+        let path = if cmd == "query" { opts.file(1) } else { opts.file(0) };
+        if let Some(path) = path {
+            if let Err(e) = std::fs::read_to_string(path) {
+                let msg = format!("cannot read {}: {}", path, e);
+                let doc = Json::obj()
+                    .with("schema_version", 1i64)
+                    .with("tool", tool)
+                    .with("tool_version", VERSION)
+                    .with("file", path)
+                    .with("ok", false)
+                    .with("code", "E_IO")
+                    .with("error", msg.as_str())
+                    .with("error_count", 1i64)
+                    .with("diagnostics", Json::Array(Vec::new()));
+                let _ = writeln!(out, "{}", doc.to_pretty());
+                let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&msg));
+                return 2;
+            }
+        }
+    }
+    match cmd.as_str() {
+        "check" => with_checked(opts.file(0), err, |c, _err| {
+            if json {
+                let _ = writeln!(out, "{}", c.report_json().to_pretty());
+            } else {
+                let _ = write!(out, "{}", c.render());
+                for h in c.holes() {
+                    let _ = writeln!(out, "{}", h.render(&c.sources));
+                }
+                if c.ok() {
+                    let _ = writeln!(out, "ok: no errors");
+                }
+            }
+            exit_ok(c)
+        }),
+        "fmt" => cmd_fmt(&opts, out, err),
+        "hash" => with_checked(opts.file(0), err, |c, _err| {
+            let r = &c.resolved;
+            let d = hash::digest_program(r);
+            let module = hash::module_hash(r, r.entry_module(), &d);
+            let defs = sorted_user_defs(c);
+            if json {
+                let items: Vec<Json> = defs
+                    .iter()
+                    .map(|x| Json::obj().with("name", x.name.as_str()).with("kind", x.kind.as_str()).with("def_digest", d.def_digest(x.id)).with("dep_digest", d.dep_digest(x.id)))
+                    .collect();
+                let j = header("ker hash", c).with("module_hash", module).with("definitions", Json::Array(items));
+                let _ = writeln!(out, "{}", j.to_pretty());
+            } else {
+                let _ = writeln!(out, "module {}", module);
+                for x in defs {
+                    let _ = writeln!(out, "{:<10} {:<24} def {}  deps {}", x.kind.as_str(), x.name, &d.def_digest(x.id)[..16], &d.dep_digest(x.id)[..16]);
+                }
+            }
+            exit_ok(c)
+        }),
+        "graph" => with_checked(opts.file(0), err, |c, _err| {
+            let _ = write!(out, "{}", graph(c, json));
+            exit_ok(c)
+        }),
+        "audit" => with_checked(opts.file(0), err, |c, _err| {
+            let a = tools::audit(c);
+            if json {
+                let _ = writeln!(out, "{}", a.to_json().to_pretty());
+            } else {
+                let _ = write!(out, "{}", a.render());
+            }
+            exit_ok(c)
+        }),
+        "query" => {
+            let (Some(q), path) = (opts.file(0), opts.file(1)) else { return usage(err) };
+            with_checked(path, err, |c, err| {
+                // Review C5: an ill-typed file has no trustworthy types to search.
+                if !c.ok() {
+                    if json {
+                        let _ = writeln!(out, "{}", c.report_json().to_pretty());
+                    } else {
+                        let _ = write!(err, "{}", c.render());
+                        let _ = writeln!(err, "{} error(s); nothing was searched.", c.errors().count());
+                    }
+                    return 1;
+                }
+                match tools::query(c, q) {
+                Ok(res) => {
+                    if json {
+                        let _ = writeln!(out, "{}", res.to_json().to_pretty());
+                    } else {
+                        let _ = write!(out, "{}", res.render());
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {}", e);
+                    2
+                }
+                }
+            })
+        }
+        "iface" => with_checked(opts.file(0), err, |c, _err| {
+            let _ = write!(out, "{}", tools::iface(c));
+            exit_ok(c)
+        }),
+        "ir" => with_lowered(opts.file(0), err, |_c, p, _err| {
+            let _ = write!(out, "{}", p);
+            0
+        }),
+        "run" => with_lowered(opts.file(0), err, |c, p, err| cmd_run(c, p, &opts, err)),
+        "build" => with_lowered(opts.file(0), err, |c, p, err| cmd_build(c, p, &opts, out, err)),
+        "test" if json => with_checked(opts.file(0), err, |c, err| {
+            // Review C5: `--json` callers always get a versioned document on stdout.
+            if !c.ok() {
+                let _ = writeln!(out, "{}", test_compile_failure_json(c, "check", &c.diagnostics).to_pretty());
+                return 1;
+            }
+            match lower::lower_program(c) {
+                Ok(p) => cmd_test(c, &p, &opts, out, err),
+                Err(diags) => {
+                    let _ = writeln!(out, "{}", test_compile_failure_json(c, "lower", &diags).to_pretty());
+                    1
+                }
+            }
+        }),
+        "test" => with_lowered(opts.file(0), err, |c, p, err| cmd_test(c, p, &opts, out, err)),
+        "repl" => crate::repl::run_repl(),
+        _ => usage(err),
+    }
+}
+
+fn exit_ok(c: &Checked) -> i32 {
+    if c.ok() {
+        0
+    } else {
+        1
+    }
+}
+
+fn usage(err: &mut dyn Write) -> i32 {
+    let _ = write!(err, "{}", USAGE);
+    2
+}
+
+/// The `ker test --json` document for a program that failed to compile:
+/// the same schema as a test report (no tests ran) plus the diagnostics.
+fn test_compile_failure_json(c: &Checked, phase: &str, diags: &[crate::diag::Diagnostic]) -> Json {
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    header("ker test", c)
+        .with("ok", false)
+        .with("phase", phase)
+        .with("passed", 0i64)
+        .with("failed", 0i64)
+        .with("setup_error", Json::Null)
+        .with("tests", Json::Array(Vec::new()))
+        .with("error_count", errors)
+        .with("diagnostics", Json::Array(diags.iter().map(|d| d.to_json(&c.sources)).collect()))
+}
+
+/// `--seed` and `--samples` of `ker test`, validated.
+fn test_numbers(opts: &Opts, err: &mut dyn Write) -> Result<(u64, u32), i32> {
+    let seed = match opts.value("--seed").map(|s| s.parse::<u64>()) {
+        None => eval::DEFAULT_SEED,
+        Some(Ok(s)) => s,
+        Some(Err(_)) => {
+            let _ = writeln!(err, "error: --seed takes a non-negative integer");
+            return Err(2);
+        }
+    };
+    let samples = match opts.value("--samples").map(|s| s.parse::<u32>()) {
+        None => eval::DEFAULT_SAMPLES,
+        Some(Ok(n)) if n > 0 => n,
+        Some(_) => {
+            let _ = writeln!(err, "error: --samples takes a positive integer");
+            return Err(2);
+        }
+    };
+    Ok((seed, samples))
+}
+
+fn header(tool: &str, c: &Checked) -> Json {
+    let f = c.sources.get(c.entry);
+    Json::obj().with("schema_version", 1i64).with("tool", tool).with("tool_version", VERSION).with("file", f.name.as_str()).with("source_digest", f.sha256_digest())
+}
+
+fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
+    let Some(path) = path else { return usage(err) };
+    match driver::check_path(Path::new(path)) {
+        Ok(c) => f(&c, err),
+        Err(e) => {
+            let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
+            2
+        }
+    }
+}
+
+/// Check and lower; compile errors are reported on `err` (exit 1). Warnings
+/// in user code (redundant arms, holes) are shown too.
+fn with_lowered(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
+    with_checked(path, err, |c, err| {
+        if !c.ok() {
+            let _ = write!(err, "{}", c.render());
+            let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());
+            return 1;
+        }
+        match lower::lower_program(c) {
+            Ok(p) => f(c, &p, err),
+            Err(diags) => {
+                for d in diags {
+                    let _ = writeln!(err, "{}", d.render(&c.sources));
+                }
+                1
+            }
+        }
+    })
+}
+
+/// Do two paths name the same file? Existing files are compared by identity
+/// (device and inode on Unix, which also sees through case-insensitive file
+/// systems, symlinks and `./`); otherwise by canonicalized parent directory
+/// plus file name.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    fn norm(p: &Path) -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let parent = match p.parent() {
+            Some(x) if !x.as_os_str().is_empty() => x.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Some(parent.canonicalize().ok()?.join(p.file_name()?))
+    }
+    match (norm(a), norm(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn sorted_user_defs(c: &Checked) -> Vec<&crate::resolve::DefInfo> {
+    let mut defs: Vec<_> = c.resolved.defs.iter().filter(|x| !x.is_std).collect();
+    defs.sort_by_key(|x| (x.module, x.item, x.method));
+    defs
+}
+
+fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(path) = opts.file(0) else { return usage(err) };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "error: cannot read {}: {}", path, e);
+            return 2;
+        }
+    };
+    match crate::fmt::format_source(&text) {
+        Ok(formatted) => {
+            if opts.has("--check") {
+                if formatted == text {
+                    0
+                } else {
+                    let _ = writeln!(err, "{} is not formatted", path);
+                    1
+                }
+            } else if opts.has("--write") {
+                if formatted != text {
+                    if let Err(e) = std::fs::write(path, &formatted) {
+                        let _ = writeln!(err, "error: cannot write {}: {}", path, e);
+                        return 2;
+                    }
+                }
+                0
+            } else {
+                let _ = write!(out, "{}", formatted);
+                0
+            }
+        }
+        Err(diags) => {
+            let mut sm = crate::span::SourceMap::new();
+            sm.add(path, vec![], text.as_str());
+            for d in diags {
+                let _ = writeln!(err, "{}", d.render(&sm));
+            }
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// graph
+
+fn graph(c: &Checked, json: bool) -> String {
+    let r = &c.resolved;
+    let d = hash::digest_program(r);
+    let module = hash::module_hash(r, r.entry_module(), &d);
+    let defs = sorted_user_defs(c);
+    let dep_names = |x: &crate::resolve::DefInfo| -> Vec<String> {
+        let mut v: Vec<String> = r.graph.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if json {
+        let nodes: Vec<Json> = defs
+            .iter()
+            .map(|x| {
+                Json::obj()
+                    .with("name", x.name.as_str())
+                    .with("kind", x.kind.as_str())
+                    .with("def_digest", d.def_digest(x.id))
+                    .with("dep_digest", d.dep_digest(x.id))
+                    .with("recursive", r.graph.is_recursive(x.id))
+                    .with("deps", dep_names(x))
+            })
+            .collect();
+        let edges: usize = defs.iter().map(|x| dep_names(x).len()).sum();
+        format!("{}\n", header("ker graph", c).with("module_hash", module).with("node_count", defs.len()).with("edge_count", edges).with("nodes", Json::Array(nodes)).to_pretty())
+    } else {
+        let mut s = format!("module {}\n", module);
+        for x in defs {
+            let deps = dep_names(x);
+            let rec = if r.graph.is_recursive(x.id) { " (recursive)" } else { "" };
+            s.push_str(&format!("{} {}{}  def {}  deps {}\n", x.kind.as_str(), x.name, rec, &d.def_digest(x.id)[..16], &d.dep_digest(x.id)[..16]));
+            if !deps.is_empty() {
+                s.push_str(&format!("    -> {}\n", deps.join(", ")));
+            }
+        }
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run / build / test
+
+fn opt_level(opts: &Opts, err: &mut dyn Write) -> Result<u8, i32> {
+    match opts.value("--opt") {
+        None => Ok(2),
+        Some(v) => match v.parse::<u8>() {
+            Ok(n) if n <= 3 => Ok(n),
+            _ => {
+                let _ = writeln!(err, "error: --opt takes 0, 1, 2 or 3 (got `{}`)", v);
+                Err(2)
+            }
+        },
+    }
+}
+
+fn render_native_error(e: &NativeError, c: &Checked) -> String {
+    let mut s = format!("error[{}]: {}\n", e.code, e.message);
+    if let (Some(src), Some(span)) = (e.source, e.span) {
+        if let Some(f) = c.sources.files().get(src as usize) {
+            let lc = f.line_col(span.start);
+            s.push_str(&format!("  --> {}:{}:{}\n\n", crate::diag::escape_controls(&f.name), lc.line, lc.col));
+            s.push_str(&crate::diag::render_snippet(f, span));
+        }
+    }
+    if e.code == "E_UNIMPL" || e.code == "E_NATIVE_UNSUPPORTED" {
+        s.push_str("\nhint: `ker run FILE` runs any checked program on the reference evaluator.\n");
+    }
+    s
+}
+
+fn native_exit(e: &NativeError) -> i32 {
+    match e.code.as_str() {
+        "E_CC_NOT_FOUND" | "E_IO" => 2,
+        _ => 1,
+    }
+}
+
+fn run_on_evaluator(c: &Checked, p: &Program, stats: bool, err: &mut dyn Write) -> i32 {
+    let mut host = StdHost::new();
+    match eval::run_main_with(p, &mut host) {
+        Ok(outcome) => {
+            if stats {
+                let _ = writeln!(err, "{}", outcome.stats.report_line("total"));
+            }
+            0
+        }
+        Err(e) => {
+            let _ = std::io::stdout().flush();
+            let _ = write!(err, "{}", e.render(&p.sources, Some(&c.sources)));
+            3
+        }
+    }
+}
+
+/// A private per-run temporary directory, removed with everything in it
+/// when dropped.
+struct RunDir {
+    path: PathBuf,
+}
+
+impl RunDir {
+    fn create(tag: &str) -> std::io::Result<RunDir> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("ker-{}-{}-{}", tag, std::process::id(), nanos));
+        std::fs::create_dir(&path)?;
+        Ok(RunDir { path })
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
+fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
+    if p.entry.is_none() {
+        let _ = writeln!(err, "error: {} has no `main` function to run.\nhint: add `fn main() -> Unit ! {{Console}} {{ ... }}`, or use `ker test` to run its tests.", c.sources.get(c.entry).name);
+        return 1;
+    }
+    for d in c.user_diagnostics().filter(|d| !d.is_error()) {
+        let _ = writeln!(err, "{}", d.render(&c.sources));
+    }
+    let stats = opts.has("--stats");
+    // Review C3: native-only options select the native back end on their own
+    // (`--eval` with any of them is rejected up front in `run`).
+    let native = ["--native", "--native-only", "--no-reuse", "--asan"].iter().any(|f| opts.has(f)) || opts.value("--opt").is_some();
+    if !native {
+        return run_on_evaluator(c, p, stats, err);
+    }
+    let opt = match opt_level(opts, err) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    // Review C10: the binary and every sidecar the toolchain writes next to it
+    // (the C file, macOS `.dSYM` bundles under --asan) live in one per-run
+    // directory that is removed as a whole.
+    let dir = match RunDir::create("run") {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = writeln!(err, "error: cannot create a temporary directory: {}", e);
+            return 2;
+        }
+    };
+    let nopts = NativeOptions { output: dir.path.join("main"), opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats, ..NativeOptions::default() };
+    match native::build_binary(p, &nopts) {
+        Ok(report) => {
+            for w in &report.warnings {
+                let _ = writeln!(err, "warning: {}", w);
+            }
+            let status = std::process::Command::new(&report.binary_path).status();
+            drop(dir);
+            match status {
+                Ok(s) => exit_code(s),
+                Err(e) => {
+                    let _ = writeln!(err, "error: cannot run the native binary: {}", e);
+                    2
+                }
+            }
+        }
+        Err(e) if !opts.has("--native-only") && (e.code == "E_NATIVE_UNSUPPORTED" || e.code == "E_UNIMPL") => {
+            let _ = write!(err, "{}", render_native_error(&e, c));
+            let _ = writeln!(err, "note: falling back to the reference evaluator (pass --native-only to fail instead).");
+            run_on_evaluator(c, p, stats, err)
+        }
+        Err(e) => {
+            let _ = write!(err, "{}", render_native_error(&e, c));
+            native_exit(&e)
+        }
+    }
+}
+
+/// Every `?hole` in the lowered program (all reachable from an entry point).
+pub fn ir_holes(p: &Program) -> Vec<(String, u32, Span)> {
+    let mut out = Vec::new();
+    let mut work: Vec<&IrExpr> = p.functions.iter().map(|f| &f.body).collect();
+    while let Some(e) = work.pop() {
+        match e {
+            IrExpr::Let { rhs, body, .. } => {
+                if let IrRhs::Expr(inner) = rhs {
+                    work.push(inner);
+                }
+                work.push(body);
+            }
+            IrExpr::Switch { arms, default, .. } => {
+                work.extend(arms.iter().map(|a| &a.body));
+                if let Some(d) = default {
+                    work.push(d);
+                }
+            }
+            IrExpr::Hole { name, source, span, .. } => out.push((name.clone(), *source, *span)),
+            IrExpr::Atom(_) | IrExpr::Trap { .. } => {}
+        }
+    }
+    out.sort_by_key(|h| (h.1, h.2.start));
+    out.dedup();
+    out
+}
+
+fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(path) = opts.file(0) else { return usage(err) };
+    if p.entry.is_none() {
+        let _ = writeln!(err, "error: {} has no `main` function to build.\nhint: add `fn main() -> Unit ! {{Console}} {{ ... }}`, or use `ker test` to run its tests.", c.sources.get(c.entry).name);
+        return 1;
+    }
+    // Review C7: every hole blocks a build, including holes in functions the
+    // lowering dropped as unreachable (`ir_holes` only sees reachable code).
+    let mut holes: Vec<(String, u32, Span)> = c.holes().iter().map(|h| (h.name.clone(), h.source.0, h.span)).collect();
+    holes.extend(ir_holes(p));
+    holes.sort_by_key(|h| (h.1, h.2.start));
+    holes.dedup();
+    if !holes.is_empty() {
+        for (name, src, span) in &holes {
+            if let Some(f) = c.sources.files().get(*src as usize) {
+                let lc = f.line_col(span.start);
+                let _ = writeln!(err, "-- CANNOT BUILD: TYPED HOLE ------------------------------ {}:{}:{}\n", crate::diag::escape_controls(&f.name), lc.line, lc.col);
+                let _ = writeln!(err, "The program still contains the hole `?{}`. A native binary cannot be built until it is filled.\n", name);
+                let _ = write!(err, "{}", crate::diag::render_snippet(f, *span));
+            }
+        }
+        let _ = writeln!(err, "\nhint: `ker check --json {}` lists ranked candidates for each hole; `ker run` can still execute the program up to the hole.", path);
+        return 1;
+    }
+    let opt = match opt_level(opts, err) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let output = match opts.value("--out") {
+        Some(o) => PathBuf::from(o),
+        None => PathBuf::from(Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a.out".into())),
+    };
+    // Review F7: never let the binary (or the kept C file) overwrite the
+    // program's own source, e.g. `ker build prog` for an extensionless file.
+    let kept_c = {
+        let mut p = output.as_os_str().to_os_string();
+        p.push(".c");
+        PathBuf::from(p)
+    };
+    for (target, what) in [(&output, "the output binary"), (&kept_c, "the kept C file")] {
+        if (what == "the output binary" || opts.has("--keep-c")) && same_file(Path::new(path), target) {
+            let _ = writeln!(
+                err,
+                "error: {} `{}` would overwrite the source file `{}`.\nhint: choose another output with `--out PATH` (or give the source a `.ker` extension).",
+                what,
+                target.display(),
+                path
+            );
+            return 2;
+        }
+    }
+    let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), keep_c: opts.has("--keep-c"), stats: opts.has("--stats"), ..NativeOptions::default() };
+    match native::build_binary(p, &nopts) {
+        Ok(r) => {
+            for w in &r.warnings {
+                let _ = writeln!(err, "warning: {}", w);
+            }
+            let _ = writeln!(out, "built {} ({} functions, {} bytes of C, {} in {} ms)", r.binary_path.display(), r.functions, r.c_bytes, r.compiler, r.compile_ms);
+            if let Some(cpath) = &r.c_path {
+                let _ = writeln!(out, "kept C source: {}", cpath.display());
+            }
+            0
+        }
+        Err(e) => {
+            let _ = write!(err, "{}", render_native_error(&e, c));
+            native_exit(&e)
+        }
+    }
+}
+
+fn cmd_test(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (seed, samples) = match test_numbers(opts, err) {
+        Ok(n) => n,
+        Err(code) => return code,
+    };
+    let topts = TestOptions {
+        seed,
+        samples,
+        filter: opts.value("--filter").map(|s| s.to_string()),
+        exact: opts.has("--exact"),
+        file: opts.file(0).map(|s| s.to_string()),
+        prop_param_names: eval::prop_param_names(c),
+        ..TestOptions::default()
+    };
+    let report = eval::run_tests(p, &topts);
+    if opts.has("--json") {
+        let _ = writeln!(out, "{}", report.to_json(&p.sources, Some(&c.sources)).to_pretty());
+    } else {
+        let _ = write!(out, "{}", report.render(&p.sources, Some(&c.sources)));
+    }
+    if report.ok() {
+        0
+    } else {
+        1
+    }
+}

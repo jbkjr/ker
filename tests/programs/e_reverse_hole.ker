@@ -1,0 +1,16 @@
+// Program E: accumulator-style list reversal.
+
+fn reverse(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => ?acc_hole,
+    Cons(x, rest) => reverse(rest, Cons(x, acc)),
+  }
+}
+
+test "reverse" {
+  assert reverse(Cons(1, Cons(2, Cons(3, Nil))), Nil) == Cons(3, Cons(2, Cons(1, Nil)))
+}
+
+fn main() -> Unit ! {Console} {
+  println(show(reverse(Cons(1, Cons(2, Cons(3, Nil))), Nil)))
+}

@@ -1,0 +1,992 @@
+//! Types, rows and unification (Hindley–Milner with Leijen-style
+//! scoped-label rows shared by records and effects).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::diag::TypeDesc;
+use crate::resolve::{Resolved, TraitId, TypeId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Type,
+    Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TyCon {
+    Int,
+    Float,
+    Bool,
+    String,
+    Unit,
+    Array,
+    Map,
+    Adt(TypeId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ty {
+    /// Unification variable.
+    Var(u32),
+    /// Rigid (skolem) variable from an annotation, impl head or handler clause.
+    Rigid(u32),
+    /// Quantified variable inside a [`Scheme`].
+    Gen(u32),
+    Con(TyCon, Vec<Ty>),
+    /// Parameters, result, effect row.
+    Fn(Vec<Ty>, Box<Ty>, Box<Ty>),
+    Tuple(Vec<Ty>),
+    /// Record over a row whose labels are field names (one argument each).
+    Record(Box<Ty>),
+    RowEmpty,
+    /// `{label[args] | rest}`. Effect labels carry the effect's type
+    /// arguments; record labels carry exactly one field type.
+    RowExt(String, Vec<Ty>, Box<Ty>),
+    /// Already reported; unifies with anything.
+    Error,
+}
+
+impl Ty {
+    pub fn int() -> Ty {
+        Ty::Con(TyCon::Int, vec![])
+    }
+    pub fn float() -> Ty {
+        Ty::Con(TyCon::Float, vec![])
+    }
+    pub fn bool() -> Ty {
+        Ty::Con(TyCon::Bool, vec![])
+    }
+    pub fn string() -> Ty {
+        Ty::Con(TyCon::String, vec![])
+    }
+    pub fn unit() -> Ty {
+        Ty::Con(TyCon::Unit, vec![])
+    }
+    pub fn array(t: Ty) -> Ty {
+        Ty::Con(TyCon::Array, vec![t])
+    }
+
+    pub fn row(labels: Vec<(String, Vec<Ty>)>, tail: Ty) -> Ty {
+        labels.into_iter().rev().fold(tail, |acc, (l, a)| Ty::RowExt(l, a, Box::new(acc)))
+    }
+
+    /// Replace `Gen(i)` with `args[i]`.
+    pub fn instantiate(&self, args: &[Ty]) -> Ty {
+        match self {
+            Ty::Gen(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Error),
+            Ty::Var(_) | Ty::Rigid(_) | Ty::RowEmpty | Ty::Error => self.clone(),
+            Ty::Con(c, a) => Ty::Con(*c, a.iter().map(|t| t.instantiate(args)).collect()),
+            Ty::Fn(p, r, e) => Ty::Fn(p.iter().map(|t| t.instantiate(args)).collect(), Box::new(r.instantiate(args)), Box::new(e.instantiate(args))),
+            Ty::Tuple(a) => Ty::Tuple(a.iter().map(|t| t.instantiate(args)).collect()),
+            Ty::Record(r) => Ty::Record(Box::new(r.instantiate(args))),
+            Ty::RowExt(l, a, r) => Ty::RowExt(l.clone(), a.iter().map(|t| t.instantiate(args)).collect(), Box::new(r.instantiate(args))),
+        }
+    }
+
+    /// Generic substitution over variables.
+    pub fn map_vars(&self, f: &mut impl FnMut(&Ty) -> Option<Ty>) -> Ty {
+        if let Some(t) = f(self) {
+            return t;
+        }
+        match self {
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => self.clone(),
+            Ty::Con(c, a) => Ty::Con(*c, a.iter().map(|t| t.map_vars(f)).collect()),
+            Ty::Fn(p, r, e) => Ty::Fn(p.iter().map(|t| t.map_vars(f)).collect(), Box::new(r.map_vars(f)), Box::new(e.map_vars(f))),
+            Ty::Tuple(a) => Ty::Tuple(a.iter().map(|t| t.map_vars(f)).collect()),
+            Ty::Record(r) => Ty::Record(Box::new(r.map_vars(f))),
+            Ty::RowExt(l, a, r) => Ty::RowExt(l.clone(), a.iter().map(|t| t.map_vars(f)).collect(), Box::new(r.map_vars(f))),
+        }
+    }
+
+    pub fn walk(&self, f: &mut impl FnMut(&Ty)) {
+        f(self);
+        match self {
+            Ty::Con(_, a) | Ty::Tuple(a) => a.iter().for_each(|t| t.walk(f)),
+            Ty::Fn(p, r, e) => {
+                p.iter().for_each(|t| t.walk(f));
+                r.walk(f);
+                e.walk(f);
+            }
+            Ty::Record(r) => r.walk(f),
+            Ty::RowExt(_, a, r) => {
+                a.iter().for_each(|t| t.walk(f));
+                r.walk(f);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn contains_fn(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |t| {
+            if matches!(t, Ty::Fn(..)) {
+                found = true
+            }
+        });
+        found
+    }
+
+    /// Labels and tail of a (zonked) row.
+    pub fn row_parts(&self) -> (Vec<(String, Vec<Ty>)>, Ty) {
+        let mut labels = Vec::new();
+        let mut cur = self;
+        loop {
+            match cur {
+                Ty::RowExt(l, a, r) => {
+                    labels.push((l.clone(), a.clone()));
+                    cur = r;
+                }
+                other => return (labels, other.clone()),
+            }
+        }
+    }
+}
+
+/// Polymorphic type: `forall Gen(0..n). bounds => ty`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scheme {
+    pub kinds: Vec<Kind>,
+    /// Display names of the quantified variables (`a`, `k`, `e`).
+    pub names: Vec<String>,
+    pub bounds: Vec<(TraitId, Ty)>,
+    pub ty: Ty,
+}
+
+impl Scheme {
+    pub fn mono(ty: Ty) -> Scheme {
+        Scheme { kinds: vec![], names: vec![], bounds: vec![], ty }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum UnifyError {
+    Mismatch(Ty, Ty),
+    Occurs(Ty, Ty),
+    MissingLabel(String, Ty),
+    RecursiveRow,
+    Arity(usize, usize),
+}
+
+/// Largest type (in nodes) the checker will build, and its deepest nesting
+/// (review F1: a few lines such as `fn f1(x) { f0(f0(x)) }` repeated can
+/// describe a type with 2^(2^n) nodes; such types are reported as
+/// `E_TYPE_TOO_LARGE` instead of being materialized).
+pub const MAX_TYPE_NODES: usize = 32_768;
+pub const MAX_TYPE_DEPTH: usize = 1_024;
+/// Display limits for types in messages (see [`Subst::zonk_display`]).
+pub const MAX_DISPLAY_NODES: usize = 256;
+pub const MAX_DISPLAY_DEPTH: usize = 32;
+
+/// The substitution / unifier state.
+#[derive(Clone, Debug, Default)]
+pub struct Subst {
+    bindings: Vec<Option<Ty>>,
+    kinds: Vec<Kind>,
+    rigid_names: Vec<String>,
+    rigid_kinds: Vec<Kind>,
+    /// Number of type arguments carried by each effect label.
+    label_arity: HashMap<String, usize>,
+    /// Set when a type exceeded [`MAX_TYPE_NODES`] / [`MAX_TYPE_DEPTH`]
+    /// (it was replaced by `Ty::Error`); the checker reports it.
+    too_large: std::cell::Cell<bool>,
+    /// While a local `fn` is being checked: every variable bound since,
+    /// so generalization can tell which new variables escaped into older
+    /// types (review S13). `None` when no local `fn` is in progress.
+    trail: Option<Vec<u32>>,
+}
+
+impl Subst {
+    /// Number of variables created so far (the next variable's id).
+    pub fn var_count(&self) -> u32 {
+        self.bindings.len() as u32
+    }
+
+    /// Start recording bindings; returns whether recording was already on
+    /// and the position to read from (see [`Subst::trail_since`]).
+    pub fn trail_start(&mut self) -> (bool, usize) {
+        match &self.trail {
+            Some(t) => (true, t.len()),
+            None => {
+                self.trail = Some(Vec::new());
+                (false, 0)
+            }
+        }
+    }
+
+    /// Variables bound since `mark` (possibly repeated).
+    pub fn trail_since(&self, mark: usize) -> &[u32] {
+        self.trail.as_ref().map(|t| t.get(mark..).unwrap_or(&[])).unwrap_or(&[])
+    }
+
+    /// Stop recording, unless an enclosing recording is still active.
+    pub fn trail_end(&mut self, was_active: bool) {
+        if !was_active {
+            self.trail = None;
+        }
+    }
+
+    fn set_binding(&mut self, v: u32, t: Ty) {
+        self.bindings[v as usize] = Some(t);
+        if let Some(trail) = &mut self.trail {
+            trail.push(v);
+        }
+    }
+
+    pub fn new() -> Subst {
+        Subst::default()
+    }
+
+    pub fn fresh(&mut self, kind: Kind) -> Ty {
+        self.bindings.push(None);
+        self.kinds.push(kind);
+        Ty::Var((self.bindings.len() - 1) as u32)
+    }
+
+    pub fn fresh_ty(&mut self) -> Ty {
+        self.fresh(Kind::Type)
+    }
+
+    pub fn fresh_row(&mut self) -> Ty {
+        self.fresh(Kind::Row)
+    }
+
+    pub fn fresh_rigid(&mut self, name: &str, kind: Kind) -> Ty {
+        self.rigid_names.push(name.to_string());
+        self.rigid_kinds.push(kind);
+        Ty::Rigid((self.rigid_names.len() - 1) as u32)
+    }
+
+    pub fn var_kind(&self, v: u32) -> Kind {
+        self.kinds[v as usize]
+    }
+
+    pub fn rigid_kind(&self, v: u32) -> Kind {
+        self.rigid_kinds[v as usize]
+    }
+
+    pub fn rigid_name(&self, v: u32) -> &str {
+        &self.rigid_names[v as usize]
+    }
+
+    pub fn is_bound(&self, v: u32) -> bool {
+        self.bindings[v as usize].is_some()
+    }
+
+    pub fn bind_var(&mut self, v: u32, t: Ty) {
+        self.set_binding(v, t);
+    }
+
+    /// Follow variable bindings at the top level only.
+    pub fn shallow(&self, t: &Ty) -> Ty {
+        let mut cur = t.clone();
+        while let Ty::Var(v) = cur {
+            match &self.bindings[v as usize] {
+                Some(b) => cur = b.clone(),
+                None => break,
+            }
+        }
+        cur
+    }
+
+    /// Fully apply the substitution. A result larger than [`MAX_TYPE_NODES`]
+    /// nodes or deeper than [`MAX_TYPE_DEPTH`] is `Ty::Error` (and recorded,
+    /// see [`Subst::take_too_large`]).
+    pub fn zonk(&self, t: &Ty) -> Ty {
+        let mut budget = MAX_TYPE_NODES;
+        match self.zonk_in(t, &mut budget, 0) {
+            Some(z) => z,
+            None => {
+                self.too_large.set(true);
+                Ty::Error
+            }
+        }
+    }
+
+    fn zonk_in(&self, t: &Ty, budget: &mut usize, depth: usize) -> Option<Ty> {
+        if let Ty::Var(v) = t {
+            return match &self.bindings[*v as usize] {
+                Some(b) => self.zonk_in(b, budget, depth),
+                None => Some(t.clone()),
+            };
+        }
+        if *budget == 0 || depth > MAX_TYPE_DEPTH {
+            return None;
+        }
+        *budget -= 1;
+        let d = depth + 1;
+        let all = |xs: &[Ty], budget: &mut usize| -> Option<Vec<Ty>> { xs.iter().map(|x| self.zonk_in(x, budget, d)).collect() };
+        Some(match t {
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => t.clone(),
+            Ty::Con(c, a) => Ty::Con(*c, all(a, budget)?),
+            Ty::Fn(p, r, e) => {
+                let p = all(p, budget)?;
+                let r = self.zonk_in(r, budget, d)?;
+                Ty::Fn(p, Box::new(r), Box::new(self.zonk_in(e, budget, d)?))
+            }
+            Ty::Tuple(a) => Ty::Tuple(all(a, budget)?),
+            Ty::Record(r) => Ty::Record(Box::new(self.zonk_in(r, budget, d)?)),
+            Ty::RowExt(l, a, r) => {
+                let a = all(a, budget)?;
+                // A row tail continues the same row: no extra depth.
+                Ty::RowExt(l.clone(), a, Box::new(self.zonk_in(r, budget, depth)?))
+            }
+        })
+    }
+
+    /// [`Subst::zonk`] for showing a type in a message: parts past
+    /// [`MAX_DISPLAY_NODES`] nodes or [`MAX_DISPLAY_DEPTH`] levels are cut
+    /// off (shown as `?`), so reporting an error about a huge type stays
+    /// cheap (review F1). Never marks the type as too large.
+    pub fn zonk_display(&self, t: &Ty) -> Ty {
+        let mut budget = MAX_DISPLAY_NODES;
+        self.zonk_cut(t, &mut budget, 0)
+    }
+
+    fn zonk_cut(&self, t: &Ty, budget: &mut usize, depth: usize) -> Ty {
+        if let Ty::Var(v) = t {
+            return match &self.bindings[*v as usize] {
+                Some(b) => self.zonk_cut(b, budget, depth),
+                None => t.clone(),
+            };
+        }
+        if *budget == 0 || depth > MAX_DISPLAY_DEPTH {
+            return Ty::Error;
+        }
+        *budget -= 1;
+        let d = depth + 1;
+        let all = |xs: &[Ty], budget: &mut usize| -> Vec<Ty> { xs.iter().map(|x| self.zonk_cut(x, budget, d)).collect() };
+        match t {
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => t.clone(),
+            Ty::Con(c, a) => Ty::Con(*c, all(a, budget)),
+            Ty::Fn(p, r, e) => {
+                let p = all(p, budget);
+                let r = self.zonk_cut(r, budget, d);
+                Ty::Fn(p, Box::new(r), Box::new(self.zonk_cut(e, budget, d)))
+            }
+            Ty::Tuple(a) => Ty::Tuple(all(a, budget)),
+            Ty::Record(r) => Ty::Record(Box::new(self.zonk_cut(r, budget, d))),
+            Ty::RowExt(l, a, r) => {
+                let a = all(a, budget);
+                Ty::RowExt(l.clone(), a, Box::new(self.zonk_cut(r, budget, depth)))
+            }
+        }
+    }
+
+    /// [`Subst::zonk`] for many types at once while no variable is bound
+    /// (review F1): the expanded size of every bound variable is computed
+    /// once and kept in `memo`, so a type over the limits costs O(1)
+    /// instead of exhausting a fresh budget each time.
+    pub fn zonk_memo(&self, t: &Ty, memo: &mut HashMap<u32, (usize, usize)>) -> Ty {
+        let (nodes, height) = self.extent(t, memo);
+        if nodes > MAX_TYPE_NODES || height > MAX_TYPE_DEPTH + 1 {
+            self.too_large.set(true);
+            return Ty::Error;
+        }
+        self.zonk(t)
+    }
+
+    /// (nodes, height) of `t` fully expanded, as [`Subst::zonk`] counts
+    /// them, saturating just past the limits. Iterative over variables.
+    fn extent(&self, t: &Ty, memo: &mut HashMap<u32, (usize, usize)>) -> (usize, usize) {
+        const SAT: (usize, usize) = (MAX_TYPE_NODES + 1, MAX_TYPE_DEPTH + 2);
+        let mut stack: Vec<(u32, bool)> = Vec::new();
+        Self::direct_vars(t, &mut |v| stack.push((v, false)));
+        let mut active: HashSet<u32> = HashSet::new();
+        while let Some((v, done)) = stack.pop() {
+            if memo.contains_key(&v) {
+                continue;
+            }
+            match &self.bindings[v as usize] {
+                None => {
+                    memo.insert(v, (0, 0));
+                }
+                Some(b) if done => {
+                    active.remove(&v);
+                    let e = self.shallow_extent(b, memo).unwrap_or(SAT);
+                    memo.insert(v, e);
+                }
+                Some(b) => {
+                    if !active.insert(v) {
+                        // Cyclic (cannot happen after the occurs check).
+                        memo.insert(v, SAT);
+                        continue;
+                    }
+                    stack.push((v, true));
+                    Self::direct_vars(b, &mut |c| {
+                        if !memo.contains_key(&c) {
+                            stack.push((c, false));
+                        }
+                    });
+                }
+            }
+        }
+        self.shallow_extent(t, memo).unwrap_or(SAT)
+    }
+
+    /// Variables in `t`'s own structure (not through bindings).
+    fn direct_vars(t: &Ty, f: &mut dyn FnMut(u32)) {
+        let mut work = vec![t];
+        while let Some(t) = work.pop() {
+            match t {
+                Ty::Var(v) => f(*v),
+                Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {}
+                Ty::Con(_, a) | Ty::Tuple(a) => work.extend(a.iter()),
+                Ty::Fn(p, r, e) => {
+                    work.extend(p.iter());
+                    work.push(r);
+                    work.push(e);
+                }
+                Ty::Record(r) => work.push(r),
+                Ty::RowExt(_, a, r) => {
+                    work.extend(a.iter());
+                    work.push(r);
+                }
+            }
+        }
+    }
+
+    /// Extent of `t` given the extents of its variables (`None` if one is
+    /// missing).
+    fn shallow_extent(&self, t: &Ty, memo: &HashMap<u32, (usize, usize)>) -> Option<(usize, usize)> {
+        let cap = |(n, h): (usize, usize)| (n.min(MAX_TYPE_NODES + 1), h.min(MAX_TYPE_DEPTH + 2));
+        let node = |xs: &[&Ty]| -> Option<(usize, usize)> {
+            let mut n = 1usize;
+            let mut h = 0usize;
+            for x in xs {
+                let (xn, xh) = self.shallow_extent(x, memo)?;
+                n = n.saturating_add(xn);
+                h = h.max(xh);
+            }
+            Some(cap((n, h + 1)))
+        };
+        match t {
+            Ty::Var(v) => memo.get(v).copied(),
+            Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => Some((1, 1)),
+            Ty::Con(_, a) | Ty::Tuple(a) => node(&a.iter().collect::<Vec<_>>()),
+            Ty::Fn(p, r, e) => {
+                let mut xs: Vec<&Ty> = p.iter().collect();
+                xs.push(r);
+                xs.push(e);
+                node(&xs)
+            }
+            Ty::Record(r) => node(&[&**r]),
+            Ty::RowExt(_, a, r) => {
+                // A row tail continues the same row: no extra depth.
+                let (an, ah) = node(&a.iter().collect::<Vec<_>>())?;
+                let (rn, rh) = self.shallow_extent(r, memo)?;
+                Some(cap((an.saturating_add(rn), ah.max(rh))))
+            }
+        }
+    }
+
+    /// Whether some type exceeded the size limits since the last call.
+    pub fn take_too_large(&self) -> bool {
+        self.too_large.replace(false)
+    }
+
+    /// Whether a type has exceeded the size limits since the last
+    /// [`Subst::take_too_large`].
+    pub fn is_too_large(&self) -> bool {
+        self.too_large.get()
+    }
+
+    /// Visit every node reachable from `t` through the substitution, each
+    /// bound variable's binding once (linear in the shared representation,
+    /// however large the zonked type would be).
+    fn visit_shared(&self, t: &Ty, f: &mut impl FnMut(&Ty) -> bool) {
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut stack: Vec<&Ty> = vec![t];
+        while let Some(t) = stack.pop() {
+            if !f(t) {
+                return;
+            }
+            match t {
+                Ty::Var(v) => {
+                    if seen.insert(*v) {
+                        if let Some(b) = &self.bindings[*v as usize] {
+                            stack.push(b);
+                        }
+                    }
+                }
+                Ty::Con(_, a) | Ty::Tuple(a) => stack.extend(a.iter()),
+                Ty::Fn(p, r, e) => {
+                    stack.extend(p.iter());
+                    stack.push(r);
+                    stack.push(e);
+                }
+                Ty::Record(r) => stack.push(r),
+                Ty::RowExt(_, a, r) => {
+                    stack.extend(a.iter());
+                    stack.push(r);
+                }
+                Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {}
+            }
+        }
+    }
+
+    /// Unbound variables of `t` (after substitution), in a stable order.
+    pub fn free_vars(&self, t: &Ty, out: &mut Vec<u32>) {
+        let mut found: Vec<u32> = Vec::new();
+        self.visit_shared(t, &mut |x| {
+            if let Ty::Var(v) = x {
+                if self.bindings[*v as usize].is_none() && !found.contains(v) {
+                    found.push(*v);
+                }
+            }
+            true
+        });
+        // Order of first appearance in the zonked type, for stable names.
+        let z = self.zonk(t);
+        let mut ordered: Vec<u32> = Vec::new();
+        z.walk(&mut |x| {
+            if let Ty::Var(v) = x {
+                if !ordered.contains(v) {
+                    ordered.push(*v);
+                }
+            }
+        });
+        for v in ordered.into_iter().chain(found) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+
+    fn occurs(&self, v: u32, t: &Ty) -> bool {
+        let mut found = false;
+        self.visit_shared(t, &mut |x| {
+            if *x == Ty::Var(v) {
+                found = true;
+            }
+            !found
+        });
+        found
+    }
+
+    /// Follow variable bindings at the top level, also returning the last
+    /// bound variable on the way (if any).
+    fn shallow_last(&self, t: &Ty) -> (Option<u32>, Ty) {
+        let mut last = None;
+        let mut cur = t.clone();
+        while let Ty::Var(v) = cur {
+            match &self.bindings[v as usize] {
+                Some(b) => {
+                    last = Some(v);
+                    cur = b.clone();
+                }
+                None => break,
+            }
+        }
+        (last, cur)
+    }
+
+    pub fn unify(&mut self, a: &Ty, b: &Ty) -> Result<(), UnifyError> {
+        let (la, a) = self.shallow_last(a);
+        let (lb, b) = self.shallow_last(b);
+        if let (Some(x), Some(y)) = (la, lb) {
+            if x == y {
+                return Ok(());
+            }
+        }
+        let r = self.unify_shallow(a, b);
+        // Two bound variables whose bindings unified are now equal: link
+        // them, so unifying them again (shared subterms) is immediate
+        // instead of re-walking both structures (review F1).
+        if let (Ok(()), Some(x), Some(y)) = (&r, la, lb) {
+            self.set_binding(x, Ty::Var(y));
+        }
+        r
+    }
+
+    fn unify_shallow(&mut self, a: Ty, b: Ty) -> Result<(), UnifyError> {
+        match (&a, &b) {
+            (Ty::Error, _) | (_, Ty::Error) => Ok(()),
+            (Ty::Var(x), Ty::Var(y)) if x == y => Ok(()),
+            (Ty::Var(x), other) | (other, Ty::Var(x)) => {
+                if self.occurs(*x, other) {
+                    return Err(UnifyError::Occurs(Ty::Var(*x), other.clone()));
+                }
+                self.set_binding(*x, other.clone());
+                Ok(())
+            }
+            (Ty::Rigid(x), Ty::Rigid(y)) if x == y => Ok(()),
+            (Ty::Gen(x), Ty::Gen(y)) if x == y => Ok(()),
+            (Ty::Con(c1, a1), Ty::Con(c2, a2)) if c1 == c2 && a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (Ty::Fn(p1, r1, e1), Ty::Fn(p2, r2, e2)) => {
+                if p1.len() != p2.len() {
+                    return Err(UnifyError::Arity(p1.len(), p2.len()));
+                }
+                for (x, y) in p1.iter().zip(p2) {
+                    self.unify(x, y)?;
+                }
+                self.unify(r1, r2)?;
+                self.unify(e1, e2)
+            }
+            (Ty::Tuple(a1), Ty::Tuple(a2)) if a1.len() == a2.len() => {
+                for (x, y) in a1.iter().zip(a2) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (Ty::Record(r1), Ty::Record(r2)) => self.unify(r1, r2),
+            (Ty::RowEmpty, Ty::RowEmpty) => Ok(()),
+            (Ty::RowExt(l, args, tail), other) | (other, Ty::RowExt(l, args, tail)) if matches!(other, Ty::RowExt(..) | Ty::RowEmpty | Ty::Rigid(_)) => {
+                let tail_var = self.row_tail_var(tail);
+                let (args2, tail2) = self.rewrite_row(other, l)?;
+                if let Some(tv) = tail_var {
+                    if self.is_bound(tv) {
+                        return Err(UnifyError::RecursiveRow);
+                    }
+                }
+                if args.len() != args2.len() {
+                    return Err(UnifyError::Mismatch(a.clone(), b.clone()));
+                }
+                for (x, y) in args.iter().zip(&args2) {
+                    self.unify(x, y)?;
+                }
+                self.unify(tail, &tail2)
+            }
+            _ => Err(UnifyError::Mismatch(a.clone(), b.clone())),
+        }
+    }
+
+    fn row_tail_var(&self, row: &Ty) -> Option<u32> {
+        let mut cur = self.shallow(row);
+        loop {
+            match cur {
+                Ty::RowExt(_, _, r) => cur = self.shallow(&r),
+                Ty::Var(v) => return Some(v),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Find `label` in `row`, returning its arguments and the remaining row.
+    fn rewrite_row(&mut self, row: &Ty, label: &str) -> Result<(Vec<Ty>, Ty), UnifyError> {
+        let row = self.shallow(row);
+        match &row {
+            Ty::RowExt(l, args, tail) if l == label => Ok((args.clone(), (**tail).clone())),
+            Ty::RowExt(l, args, tail) => {
+                let (a, t) = self.rewrite_row(tail, label)?;
+                Ok((a, Ty::RowExt(l.clone(), args.clone(), Box::new(t))))
+            }
+            Ty::Var(v) => {
+                let v = *v;
+                // Arity of the label's arguments is unknown here; the caller
+                // unifies them, so create them lazily via an arity probe.
+                let n = self.label_arity_hint(label);
+                let args: Vec<Ty> = (0..n).map(|_| self.fresh_ty()).collect();
+                let rest = self.fresh_row();
+                self.set_binding(v, Ty::RowExt(label.to_string(), args.clone(), Box::new(rest.clone())));
+                Ok((args, rest))
+            }
+            _ => Err(UnifyError::MissingLabel(label.to_string(), row.clone())),
+        }
+    }
+
+    fn label_arity_hint(&self, label: &str) -> usize {
+        if label.starts_with(FIELD_PREFIX) {
+            1
+        } else {
+            self.label_arity.get(label).copied().unwrap_or(0)
+        }
+    }
+
+    /// Register how many type arguments an effect label carries.
+    pub fn set_label_arity(&mut self, label: &str, n: usize) {
+        self.label_arity.insert(label.to_string(), n);
+    }
+}
+
+/// Prefix used for record-field labels so they never collide with effect
+/// labels in the arity table.
+pub const FIELD_PREFIX: &str = ".";
+
+pub fn field_label(name: &str) -> String {
+    format!("{}{}", FIELD_PREFIX, name)
+}
+
+pub fn label_display(label: &str) -> &str {
+    label.strip_prefix(FIELD_PREFIX).unwrap_or(label)
+}
+
+// ---------------------------------------------------------------------------
+// Printing
+
+/// Pretty-printer with stable variable names (`a`, `b`, ... for types,
+/// `e`, `e1`, ... for rows).
+pub struct TyPrinter<'a> {
+    pub r: &'a Resolved,
+    pub s: &'a Subst,
+    names: HashMap<(u8, u32), String>,
+    next_ty: usize,
+    next_row: usize,
+    pub gen_names: Vec<String>,
+    /// Nested descriptions still allowed in the current [`TyPrinter::desc`].
+    desc_left: usize,
+}
+
+/// Limits for the structured description of a type in a diagnostic
+/// (review F1): at most this many nested nodes get their own description,
+/// and a nested node's `display` is cut to this many bytes, so the JSON for
+/// one error about a huge type stays small.
+pub const MAX_DESC_NODES: usize = 32;
+pub const MAX_DESC_DISPLAY: usize = 160;
+
+impl<'a> TyPrinter<'a> {
+    pub fn new(r: &'a Resolved, s: &'a Subst) -> TyPrinter<'a> {
+        TyPrinter { r, s, names: HashMap::new(), next_ty: 0, next_row: 0, gen_names: vec![], desc_left: 0 }
+    }
+
+    pub fn with_gen_names(mut self, names: Vec<String>) -> Self {
+        self.gen_names = names;
+        self
+    }
+
+    fn var_name(&mut self, key: (u8, u32), kind: Kind) -> String {
+        if let Some(n) = self.names.get(&key) {
+            return n.clone();
+        }
+        let n = match kind {
+            Kind::Type => {
+                let i = self.next_ty;
+                self.next_ty += 1;
+                let letter = (b'a' + (i % 26) as u8) as char;
+                if i < 26 {
+                    letter.to_string()
+                } else {
+                    format!("{}{}", letter, i / 26)
+                }
+            }
+            Kind::Row => {
+                let i = self.next_row;
+                self.next_row += 1;
+                if i == 0 {
+                    "e".to_string()
+                } else {
+                    format!("e{}", i)
+                }
+            }
+        };
+        self.names.insert(key, n.clone());
+        n
+    }
+
+    pub fn ty(&mut self, t: &Ty) -> String {
+        let t = self.s.zonk_display(t);
+        self.ty_z(&t)
+    }
+
+    fn ty_z(&mut self, t: &Ty) -> String {
+        match t {
+            Ty::Var(v) => {
+                let k = self.s.var_kind(*v);
+                self.var_name((0, *v), k)
+            }
+            Ty::Rigid(v) => self.s.rigid_name(*v).to_string(),
+            Ty::Gen(i) => self.gen_names.get(*i as usize).cloned().unwrap_or_else(|| format!("t{}", i)),
+            Ty::Error => "?".into(),
+            Ty::Con(c, args) => {
+                let name = match c {
+                    TyCon::Int => "Int".to_string(),
+                    TyCon::Float => "Float".to_string(),
+                    TyCon::Bool => "Bool".to_string(),
+                    TyCon::String => "String".to_string(),
+                    TyCon::Unit => "Unit".to_string(),
+                    TyCon::Array => "Array".to_string(),
+                    TyCon::Map => "Map".to_string(),
+                    TyCon::Adt(id) => self.r.ty(*id).name.clone(),
+                };
+                if args.is_empty() {
+                    name
+                } else {
+                    let a: Vec<String> = args.iter().map(|x| self.ty_z(x)).collect();
+                    format!("{}[{}]", name, a.join(", "))
+                }
+            }
+            Ty::Tuple(items) => {
+                let a: Vec<String> = items.iter().map(|x| self.ty_z(x)).collect();
+                format!("({})", a.join(", "))
+            }
+            Ty::Fn(p, r, e) => {
+                let a: Vec<String> = p.iter().map(|x| self.ty_z(x)).collect();
+                let ret = self.ty_z(r);
+                let ret = if matches!(**r, Ty::Fn(..)) { format!("({})", ret) } else { ret };
+                let row = self.row_z(e);
+                if row == "{}" {
+                    format!("({}) -> {}", a.join(", "), ret)
+                } else {
+                    format!("({}) -> {} ! {}", a.join(", "), ret, row)
+                }
+            }
+            Ty::Record(r) => {
+                let (mut labels, tail) = r.row_parts();
+                labels.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut parts: Vec<String> = labels
+                    .iter()
+                    .map(|(l, a)| format!("{}: {}", label_display(l), a.first().map(|x| self.ty_z(x)).unwrap_or_default()))
+                    .collect();
+                let tail_s = match &tail {
+                    Ty::RowEmpty => None,
+                    other => Some(self.ty_z(other)),
+                };
+                match tail_s {
+                    None => format!("{{{}}}", parts.join(", ")),
+                    Some(t) => {
+                        if parts.is_empty() {
+                            format!("{{| {}}}", t)
+                        } else {
+                            let last = parts.pop().unwrap();
+                            parts.push(format!("{} | {}", last, t));
+                            format!("{{{}}}", parts.join(", "))
+                        }
+                    }
+                }
+            }
+            Ty::RowEmpty | Ty::RowExt(..) => self.row_z(t),
+        }
+    }
+
+    pub fn row(&mut self, t: &Ty) -> String {
+        let t = self.s.zonk_display(t);
+        self.row_z(&t)
+    }
+
+    fn row_z(&mut self, t: &Ty) -> String {
+        let (labels, tail) = t.row_parts();
+        let mut parts: Vec<String> = labels
+            .iter()
+            .map(|(l, a)| {
+                if a.is_empty() {
+                    l.clone()
+                } else {
+                    let args: Vec<String> = a.iter().map(|x| self.ty_z(x)).collect();
+                    format!("{}[{}]", l, args.join(", "))
+                }
+            })
+            .collect();
+        parts.sort();
+        match tail {
+            Ty::RowEmpty | Ty::Error => format!("{{{}}}", parts.join(", ")),
+            other => {
+                let v = self.ty_z(&other);
+                if parts.is_empty() {
+                    v
+                } else {
+                    format!("{{{} | {}}}", parts.join(", "), v)
+                }
+            }
+        }
+    }
+
+    /// Machine-readable description.
+    pub fn desc(&mut self, t: &Ty) -> TypeDesc {
+        let t = self.s.zonk_display(t);
+        self.desc_z(&t)
+    }
+
+    fn desc_z(&mut self, t: &Ty) -> TypeDesc {
+        self.desc_left = MAX_DESC_NODES;
+        let display = self.ty_z(t);
+        self.desc_with(t, display)
+    }
+
+    fn desc_node(&mut self, t: &Ty) -> TypeDesc {
+        let mut display = self.ty_z(t);
+        if display.len() > MAX_DESC_DISPLAY {
+            let mut cut = MAX_DESC_DISPLAY;
+            while !display.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            display.truncate(cut);
+            display.push('…');
+        }
+        if self.desc_left == 0 {
+            // Out of budget: name the node, but describe no further.
+            return TypeDesc { display, kind: "truncated".into(), name: None, args: vec![], labels: vec![], row: None, open: false };
+        }
+        self.desc_left -= 1;
+        self.desc_with(t, display)
+    }
+
+    fn desc_with(&mut self, t: &Ty, display: String) -> TypeDesc {
+        let mut d = TypeDesc { display, kind: String::new(), name: None, args: vec![], labels: vec![], row: None, open: false };
+        match t {
+            Ty::Var(_) => {
+                d.kind = "var".into();
+                d.name = Some(d.display.clone());
+            }
+            Ty::Rigid(_) | Ty::Gen(_) => {
+                d.kind = "rigid".into();
+                d.name = Some(d.display.clone());
+            }
+            Ty::Error => d.kind = "error".into(),
+            Ty::Con(_, args) => {
+                d.kind = "con".into();
+                d.name = Some(d.display.split('[').next().unwrap_or("").to_string());
+                d.args = args.iter().map(|a| self.desc_node(a)).collect();
+            }
+            Ty::Tuple(items) => {
+                d.kind = "tuple".into();
+                d.args = items.iter().map(|a| self.desc_node(a)).collect();
+            }
+            Ty::Fn(p, r, e) => {
+                d.kind = "fn".into();
+                d.args = p.iter().map(|a| self.desc_node(a)).collect();
+                d.args.push(self.desc_node(r));
+                d.row = Some(Box::new(self.desc_node(e)));
+            }
+            Ty::Record(r) => {
+                d.kind = "record".into();
+                let (mut labels, tail) = r.row_parts();
+                labels.sort_by(|a, b| a.0.cmp(&b.0));
+                d.labels = labels.iter().map(|(l, a)| (label_display(l).to_string(), a.first().map(|x| self.desc_node(x)))).collect();
+                d.open = !matches!(tail, Ty::RowEmpty);
+            }
+            Ty::RowEmpty | Ty::RowExt(..) => {
+                d.kind = "row".into();
+                let (mut labels, tail) = t.row_parts();
+                labels.sort_by(|a, b| a.0.cmp(&b.0));
+                d.labels = labels.iter().map(|(l, _)| (l.clone(), None)).collect();
+                d.open = !matches!(tail, Ty::RowEmpty);
+            }
+        }
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_unification_is_order_independent() {
+        let mut s = Subst::new();
+        let tail = s.fresh_row();
+        let a = Ty::row(vec![("Console".into(), vec![]), ("FS".into(), vec![])], Ty::RowEmpty);
+        let b = Ty::row(vec![("FS".into(), vec![])], tail.clone());
+        s.unify(&a, &b).unwrap();
+        assert_eq!(s.zonk(&tail), Ty::row(vec![("Console".into(), vec![])], Ty::RowEmpty));
+    }
+
+    #[test]
+    fn missing_label_fails_on_closed_row() {
+        let mut s = Subst::new();
+        let a = Ty::row(vec![("Console".into(), vec![])], Ty::RowEmpty);
+        assert!(s.unify(&a, &Ty::RowEmpty).is_err());
+    }
+
+    #[test]
+    fn recursive_row_rejected() {
+        let mut s = Subst::new();
+        let r = s.fresh_row();
+        let a = Ty::RowExt("A".into(), vec![], Box::new(r.clone()));
+        let b = Ty::RowExt("B".into(), vec![], Box::new(r));
+        assert!(s.unify(&a, &b).is_err());
+    }
+}

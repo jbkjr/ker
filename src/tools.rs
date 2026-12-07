@@ -1,0 +1,541 @@
+//! AI-agent engines over a checked program: capability `audit`, type and
+//! effect `query`, and signature-only `iface`.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::ast::*;
+use crate::contracts::ContractStatus;
+use crate::driver::Checked;
+use crate::hash::{self, Digests};
+use crate::infer::type_vars_of;
+use crate::json::Json;
+use crate::resolve::{DefId, DefKind, Res, Resolved, ValueRef};
+use crate::types::{Kind, Scheme, Subst, Ty, TyPrinter};
+
+// ---------------------------------------------------------------------------
+// Signatures
+
+/// `fn name(p: T, ...) -> R ! {row} where Tr[a]` from a definition's scheme.
+pub fn signature(c: &Checked, d: DefId) -> String {
+    let r = &c.resolved;
+    let di = r.def(d);
+    let Some(sc) = c.typed.schemes.get(&d) else {
+        return match c.typed.def_types.get(&d) {
+            Some(t) => format!("{} {}: {}", di.kind.as_str(), di.name, TyPrinter::new(r, &c.typed.subst).ty(t)),
+            None => format!("{} {}", di.kind.as_str(), di.name),
+        };
+    };
+    let mut pr = TyPrinter::new(r, &c.typed.subst).with_gen_names(sc.names.clone());
+    let Ty::Fn(params, ret, row) = &sc.ty else {
+        return format!("{} {}: {}", di.kind.as_str(), di.name, pr.ty(&sc.ty));
+    };
+    let names: Vec<String> = match r.fn_decl(d) {
+        Some(f) => f.params.iter().map(|p| p.name.clone()).collect(),
+        None => (0..params.len()).map(|i| format!("x{}", i + 1)).collect(),
+    };
+    let ps: Vec<String> = names.iter().zip(params).map(|(n, t)| format!("{}: {}", n, pr.ty(t))).collect();
+    let row_s = pr.row(row);
+    let mut s = format!("fn {}({}) -> {}", di.name, ps.join(", "), pr.ty(ret));
+    if row_s != "{}" {
+        s.push_str(" ! ");
+        s.push_str(&row_s);
+    }
+    if !sc.bounds.is_empty() {
+        let bs: Vec<String> = sc.bounds.iter().map(|(t, b)| format!("{}[{}]", r.trait_(*t).name, pr.ty(b))).collect();
+        s.push_str(" where ");
+        s.push_str(&bs.join(", "));
+    }
+    s
+}
+
+fn location(c: &Checked, d: DefId) -> (String, usize, usize) {
+    let di = c.resolved.def(d);
+    let f = c.sources.get(di.source);
+    let lc = f.line_col(di.span.start);
+    (f.name.clone(), lc.line, lc.col)
+}
+
+fn user_defs(c: &Checked) -> Vec<DefId> {
+    c.resolved.defs.iter().filter(|d| !d.is_std).map(|d| d.id).collect()
+}
+
+fn is_fn(r: &Resolved, d: DefId) -> bool {
+    matches!(r.def(d).kind, DefKind::Fn | DefKind::ImplMethod)
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+
+#[derive(Clone, Debug)]
+pub struct AuditEntry {
+    pub def: DefId,
+    pub name: String,
+    pub signature: String,
+    /// Concrete effect labels the definition may perform.
+    pub effects: Vec<String>,
+    /// Row variable present: the definition also performs whatever its
+    /// function arguments perform.
+    pub polymorphic: bool,
+    pub pure_total: bool,
+    /// Per effect: a call chain ending at the operation (or reason) that
+    /// introduces it.
+    pub provenance: Vec<(String, Vec<String>)>,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Audit {
+    pub file: String,
+    pub entries: Vec<AuditEntry>,
+    /// Effects reachable from `main` (the program's capability set).
+    pub program: Vec<String>,
+}
+
+fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
+    let row = c.typed.fn_rows.get(&d)?;
+    let (labels, tail) = row.row_parts();
+    let mut ls: Vec<String> = labels.into_iter().map(|(l, _)| l).collect();
+    ls.sort();
+    ls.dedup();
+    Some((ls, !matches!(tail, Ty::RowEmpty)))
+}
+
+/// Effects a definition performs directly (operations it names).
+fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut visit = |e: &Expr| {
+        if let Some(Res::Value(ValueRef::Op(o))) = r.res.get(&e.id) {
+            let op = r.op(*o);
+            out.push((r.effect(op.effect).label.clone(), format!("{}.{}", r.effect(op.effect).name, op.name)));
+        }
+    };
+    let item = r.item(d);
+    match &item.kind {
+        ItemKind::Fn(f) => crate::totality::visit_block(&f.body, &mut visit),
+        ItemKind::Impl(imp) => {
+            if let Some(f) = r.def(d).method.and_then(|m| imp.methods.get(m)) {
+                crate::totality::visit_block(&f.body, &mut visit)
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn provenance(c: &Checked, start: DefId, label: &str) -> Vec<String> {
+    let r = &c.resolved;
+    let mut prev: HashMap<DefId, DefId> = HashMap::new();
+    let mut seen: HashSet<DefId> = HashSet::from([start]);
+    let mut q = VecDeque::from([start]);
+    while let Some(d) = q.pop_front() {
+        let leaf = if label == "Div" {
+            c.typed.div_reasons.get(&d).map(|_| "possible non-termination".to_string())
+        } else {
+            direct_ops(r, d).into_iter().find(|(l, _)| l == label).map(|(_, op)| op)
+        };
+        if let Some(leaf) = leaf {
+            let mut chain = vec![leaf];
+            let mut cur = d;
+            chain.push(r.def(cur).name.clone());
+            while let Some(p) = prev.get(&cur) {
+                cur = *p;
+                chain.push(r.def(cur).name.clone());
+            }
+            chain.reverse();
+            return chain;
+        }
+        for dep in r.graph_with_dispatch().deps(d) {
+            if !is_fn(r, *dep) || seen.contains(dep) {
+                continue;
+            }
+            if row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| l == label)).unwrap_or(false) {
+                seen.insert(*dep);
+                prev.insert(*dep, d);
+                q.push_back(*dep);
+            }
+        }
+    }
+    vec![r.def(start).name.clone(), "(effect from a function argument or handler)".to_string()]
+}
+
+pub fn audit(c: &Checked) -> Audit {
+    let r = &c.resolved;
+    let digests = hash::digest_program(r);
+    let mut entries = Vec::new();
+    for d in user_defs(c) {
+        if !is_fn(r, d) {
+            continue;
+        }
+        let Some((effects, polymorphic)) = row_of(c, d) else { continue };
+        let provenance = effects.iter().map(|l| (l.clone(), provenance(c, d, l))).collect();
+        entries.push(AuditEntry {
+            def: d,
+            name: r.def(d).name.clone(),
+            signature: signature(c, d),
+            pure_total: effects.is_empty() && !polymorphic,
+            effects,
+            polymorphic,
+            provenance,
+            digest: digests.def_digest(d).to_string(),
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let entry_mod = r.entry_module();
+    let program = match r.scopes[entry_mod].values.get("main") {
+        Some(ValueRef::Def(m)) => row_of(c, *m).map(|(l, _)| l).unwrap_or_default(),
+        _ => vec![],
+    };
+    Audit { file: c.sources.get(c.entry).name.clone(), entries, program }
+}
+
+impl Audit {
+    pub fn render(&self) -> String {
+        let mut out = format!("capability audit: {}\n", self.file);
+        if self.program.is_empty() {
+            out.push_str("program (main) needs: nothing\n\n");
+        } else {
+            out.push_str(&format!("program (main) needs: {}\n\n", self.program.join(", ")));
+        }
+        let width = self.entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
+        for e in &self.entries {
+            let caps = if e.pure_total {
+                "PURE/TOTAL".to_string()
+            } else {
+                let mut s = e.effects.join(", ");
+                if e.polymorphic {
+                    if !s.is_empty() {
+                        s.push_str(" + ");
+                    }
+                    s.push_str("effects of its function arguments");
+                }
+                s
+            };
+            out.push_str(&format!("  {:width$}  {}\n", e.name, caps, width = width));
+            for (l, chain) in &e.provenance {
+                out.push_str(&format!("  {:width$}    {}: {}\n", "", l, chain.join(" -> "), width = width));
+            }
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj()
+            .with("schema_version", crate::diag::SCHEMA_VERSION)
+            .with("tool", "ker audit")
+            .with("file", self.file.as_str())
+            .with("program", self.program.clone())
+            .with(
+                "definitions",
+                Json::Array(
+                    self.entries
+                        .iter()
+                        .map(|e| {
+                            Json::obj()
+                                .with("name", e.name.as_str())
+                                .with("signature", e.signature.as_str())
+                                .with("pure_total", e.pure_total)
+                                .with("effects", e.effects.clone())
+                                .with("polymorphic", e.polymorphic)
+                                .with(
+                                    "provenance",
+                                    Json::Array(e.provenance.iter().map(|(l, ch)| Json::obj().with("effect", l.as_str()).with("chain", ch.clone())).collect()),
+                                )
+                                .with("digest", e.digest.as_str())
+                        })
+                        .collect(),
+                ),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Query
+
+#[derive(Clone, Debug, PartialEq)]
+enum RowQuery {
+    /// Performs at least these effects.
+    Includes(Vec<String>),
+    /// Performs exactly these effects (and nothing polymorphic).
+    Exact(Vec<String>),
+    /// Performs only effects from this set.
+    Subset(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryHit {
+    pub def: DefId,
+    pub name: String,
+    pub kind: String,
+    pub signature: String,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub span: crate::span::Span,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryResult {
+    pub query: String,
+    pub hits: Vec<QueryHit>,
+}
+
+fn parse_row_labels(text: &str) -> Result<Vec<String>, String> {
+    let t = text.trim();
+    let t = t.strip_prefix('!').unwrap_or(t).trim();
+    let inner = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')).ok_or_else(|| format!("expected an effect row like `! {{Console}}`, found `{}`", text))?;
+    let mut out: Vec<String> = inner.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Run a query: a type pattern (`(Int) -> Int`, `(List[a]) -> List[a]`),
+/// an effect query (`! {Console}`), `exact ! {}` or `subset ! {Console, Rand}`.
+pub fn query(c: &Checked, q: &str) -> Result<QueryResult, String> {
+    let r = &c.resolved;
+    let digests = hash::digest_program(r);
+    let trimmed = q.trim();
+    let row_q = if let Some(rest) = trimmed.strip_prefix("exact") {
+        Some(RowQuery::Exact(parse_row_labels(rest)?))
+    } else if let Some(rest) = trimmed.strip_prefix("subset") {
+        Some(RowQuery::Subset(parse_row_labels(rest)?))
+    } else if trimmed.starts_with('!') {
+        Some(RowQuery::Includes(parse_row_labels(trimmed)?))
+    } else {
+        None
+    };
+    let mut hits = Vec::new();
+    match row_q {
+        Some(rq) => {
+            for d in user_defs(c) {
+                if !is_fn(r, d) {
+                    continue;
+                }
+                let Some((labels, poly)) = row_of(c, d) else { continue };
+                let ok = match &rq {
+                    RowQuery::Includes(want) => want.iter().all(|w| labels.contains(w)),
+                    RowQuery::Exact(want) => !poly && labels == *want,
+                    // Review N4: an effect-polymorphic function can perform
+                    // whatever its caller allows, so it is not confined to a
+                    // closed capability set.
+                    RowQuery::Subset(allowed) => !poly && labels.iter().all(|l| allowed.contains(l)),
+                };
+                if ok {
+                    hits.push(hit(c, &digests, d));
+                }
+            }
+        }
+        None => {
+            let mut next = 0u32;
+            let te = crate::parser::parse_type_str(trimmed, &mut next).map_err(|d| format!("cannot parse the type pattern: {}", d.message))?;
+            let has_row = matches!(&te, TypeExpr::Fn { row: Some(_), .. });
+            for d in user_defs(c) {
+                if !is_fn(r, d) {
+                    continue;
+                }
+                let Some(sc) = c.typed.schemes.get(&d) else { continue };
+                if matches_pattern(c, sc, &te, has_row) {
+                    hits.push(hit(c, &digests, d));
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| (a.name.as_str(), a.file.as_str(), a.line).cmp(&(b.name.as_str(), b.file.as_str(), b.line)));
+    Ok(QueryResult { query: q.to_string(), hits })
+}
+
+fn hit(c: &Checked, digests: &Digests, d: DefId) -> QueryHit {
+    let (file, line, col) = location(c, d);
+    let di = c.resolved.def(d);
+    QueryHit { def: d, name: di.name.clone(), kind: di.kind.as_str().to_string(), signature: signature(c, d), file, line, col, span: di.span, digest: digests.def_digest(d).to_string() }
+}
+
+/// Does the scheme unify with the pattern? Pattern type variables are
+/// flexible; a pattern without `!` matches any effects.
+fn matches_pattern(c: &Checked, sc: &Scheme, te: &TypeExpr, has_row: bool) -> bool {
+    let r = &c.resolved;
+    let mut s: Subst = c.typed.subst.clone();
+    let args: Vec<Ty> = sc.kinds.iter().map(|k| s.fresh(*k)).collect();
+    let ty = sc.ty.instantiate(&args);
+    let mut vars: HashMap<String, Ty> = HashMap::new();
+    for v in type_vars_of(te) {
+        let fresh = s.fresh(Kind::Type);
+        vars.insert(v, fresh);
+    }
+    let Some(pat) = pattern_ty(r, te, &mut vars, &mut s) else { return false };
+    let (pat, ty) = match (pat, ty) {
+        (Ty::Fn(pp, pr, prow), Ty::Fn(tp, tr, trow)) => {
+            if has_row {
+                let want: BTreeSet<String> = prow.row_parts().0.into_iter().map(|(l, _)| l).collect();
+                let have: BTreeSet<String> = s.zonk(&trow).row_parts().0.into_iter().map(|(l, _)| l).collect();
+                if want != have {
+                    return false;
+                }
+            }
+            let rv = s.fresh_row();
+            let rv2 = s.fresh_row();
+            (Ty::Fn(pp, pr, Box::new(rv)), Ty::Fn(tp, tr, Box::new(rv2)))
+        }
+        other => other,
+    };
+    s.unify(&pat, &ty).is_ok()
+}
+
+fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &mut Subst) -> Option<Ty> {
+    use crate::resolve::{BuiltinType, TypeRef};
+    use crate::types::TyCon;
+    Some(match te {
+        TypeExpr::Var(v, _) => vars.get(v).cloned()?,
+        TypeExpr::Tuple(items, _) if items.is_empty() => Ty::unit(),
+        TypeExpr::Tuple(items, _) => Ty::Tuple(items.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?),
+        TypeExpr::Fn { params, ret, row, .. } => {
+            let p = params.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?;
+            let rt = pattern_ty(r, ret, vars, s)?;
+            let row = match row {
+                Some(rw) => {
+                    // Review N6: an unknown effect label matches nothing
+                    // (instead of being dropped from the pattern).
+                    let labels: Vec<(String, Vec<Ty>)> = rw.labels.iter().map(|l| r.lookup_effect(r.entry_module(), &l.name).map(|e| (r.effect(e).label.clone(), vec![]))).collect::<Option<_>>()?;
+                    Ty::row(labels, Ty::RowEmpty)
+                }
+                None => s.fresh_row(),
+            };
+            Ty::Fn(p, Box::new(rt), Box::new(row))
+        }
+        TypeExpr::Record { fields, rest, .. } => {
+            let tail = if rest.is_some() { s.fresh_row() } else { Ty::RowEmpty };
+            let labels = fields.iter().map(|(n, t)| Some((crate::types::field_label(n), vec![pattern_ty(r, t, vars, s)?]))).collect::<Option<Vec<_>>>()?;
+            Ty::Record(Box::new(Ty::row(labels, tail)))
+        }
+        TypeExpr::Named { path, args, .. } => {
+            let args: Vec<Ty> = args.iter().map(|a| pattern_ty(r, a, vars, s)).collect::<Option<_>>()?;
+            match r.lookup_type(r.entry_module(), path)? {
+                TypeRef::Type(tid) => {
+                    let ti = r.ty(tid);
+                    let con = match ti.builtin {
+                        Some(BuiltinType::Int) => TyCon::Int,
+                        Some(BuiltinType::Float) => TyCon::Float,
+                        Some(BuiltinType::Bool) => TyCon::Bool,
+                        Some(BuiltinType::String) => TyCon::String,
+                        Some(BuiltinType::Unit) => TyCon::Unit,
+                        Some(BuiltinType::Array) => TyCon::Array,
+                        Some(BuiltinType::Map) => TyCon::Map,
+                        None => TyCon::Adt(tid),
+                    };
+                    Ty::Con(con, args)
+                }
+                TypeRef::Alias(_) => return None,
+            }
+        }
+    })
+}
+
+impl QueryResult {
+    pub fn render(&self) -> String {
+        let mut out = format!("query: {}\n", self.query);
+        if self.hits.is_empty() {
+            out.push_str("  (no matches)\n");
+        }
+        for h in &self.hits {
+            out.push_str(&format!("  {}:{}:{}  {}\n      digest {}\n", h.file, h.line, h.col, h.signature, &h.digest[..16.min(h.digest.len())]));
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj().with("schema_version", crate::diag::SCHEMA_VERSION).with("tool", "ker query").with("query", self.query.as_str()).with(
+            "results",
+            Json::Array(
+                self.hits
+                    .iter()
+                    .map(|h| {
+                        Json::obj()
+                            .with("name", h.name.as_str())
+                            .with("kind", h.kind.as_str())
+                            .with("signature", h.signature.as_str())
+                            .with("file", h.file.as_str())
+                            .with("line", h.line)
+                            .with("col", h.col)
+                            .with("span", Json::obj().with("start", h.span.start).with("end", h.span.end))
+                            .with("digest", h.digest.as_str())
+                    })
+                    .collect(),
+            ),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interface
+
+/// Signature-only view of the entry module (and its non-std modules):
+/// declarations, inferred function signatures with effects and bounds, and
+/// contracts with their static status. Bodies are omitted.
+pub fn iface(c: &Checked) -> String {
+    let r = &c.resolved;
+    let mut out = String::new();
+    for (mi, m) in r.modules.iter().enumerate() {
+        if m.is_std() {
+            continue;
+        }
+        let title = if m.path.is_empty() { c.sources.get(m.source).name.clone() } else { m.path.join("::") };
+        out.push_str(&format!("// interface of {}\n", title));
+        let mut defs: Vec<&crate::resolve::DefInfo> = r.defs.iter().filter(|d| d.module == mi).collect();
+        defs.sort_by_key(|d| (d.item, d.method));
+        let mut last_item = usize::MAX;
+        for d in defs {
+            let item = &m.ast.items[d.item];
+            match (&item.kind, d.kind) {
+                (ItemKind::Type(_) | ItemKind::Alias(_) | ItemKind::Effect(_) | ItemKind::Trait(_), _) => {
+                    let text = c.sources.get(m.source).slice(item.span).to_string();
+                    out.push('\n');
+                    out.push_str(&strip_bodies_decl(&text));
+                    out.push('\n');
+                }
+                (ItemKind::Fn(f), DefKind::Fn) => {
+                    out.push('\n');
+                    let vis = if f.is_pub { "pub " } else { "" };
+                    out.push_str(vis);
+                    out.push_str(&signature(c, d.id));
+                    out.push('\n');
+                    for (i, k) in f.contracts.iter().enumerate() {
+                        let status = c.contracts.iter().find(|x| x.def == d.id && x.index == i).map(|x| x.status);
+                        let tag = match status {
+                            Some(ContractStatus::Proved) => "  // proved",
+                            Some(ContractStatus::FailedStatic) => "  // FAILS",
+                            Some(ContractStatus::RuntimeCheck) => "  // checked at run time",
+                            None => "",
+                        };
+                        out.push_str(&format!("  {} {}{}\n", k.kind.as_str(), crate::fmt::expr_to_string(&k.expr), tag));
+                    }
+                    if let Some(reason) = c.typed.div_reasons.get(&d.id) {
+                        out.push_str(&format!("  // may diverge: {}\n", reason));
+                    }
+                }
+                (ItemKind::Impl(imp), DefKind::Impl) => {
+                    if last_item != d.item {
+                        out.push_str(&format!("\nimpl {}[{}]\n", imp.trait_name.to_text(), crate::fmt::type_to_string(&imp.ty)));
+                    }
+                }
+                (ItemKind::Impl(_), DefKind::ImplMethod) => {
+                    out.push_str(&format!("  {}\n", signature(c, d.id)));
+                }
+                (ItemKind::Let(_), _) => {
+                    let ty = c.typed.def_types.get(&d.id).map(|t| TyPrinter::new(r, &c.typed.subst).ty(t)).unwrap_or_else(|| "?".into());
+                    out.push_str(&format!("\nlet {}: {}\n", d.name, ty));
+                }
+                (ItemKind::Test(_), _) => out.push_str(&format!("\ntest {:?}\n", d.name)),
+                (ItemKind::Prop(_), _) => out.push_str(&format!("\nprop {:?}\n", d.name)),
+                _ => {}
+            }
+            last_item = d.item;
+        }
+    }
+    out
+}
+
+/// Declarations have no bodies; keep their text but drop doc comments' blank noise.
+fn strip_bodies_decl(text: &str) -> String {
+    text.trim_end().to_string()
+}

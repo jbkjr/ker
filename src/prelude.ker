@@ -1,0 +1,196 @@
+// Ker standard prelude (module `std`), available in every file with no
+// imports. First-order primitives (`len`, `push`, `quot`, `show`, `map::*`,
+// ...) are compiler builtins; everything higher-order is ordinary Ker code
+// below, so effects and handlers never cross a native boundary.
+
+pub type Option[a] = None | Some(a)
+
+pub type Result[a, e] = Ok(a) | Err(e)
+
+pub type List[a] = Nil | Cons(a, List[a])
+
+/// Text input and output. The `bench_*` operations report runtime
+/// allocation statistics (used by benchmarks).
+pub effect Console {
+  println(s: String) -> Unit,
+  print(s: String) -> Unit,
+  read_line() -> String,
+  bench_reset_stats() -> Unit,
+  bench_report_stats(label: String) -> Unit,
+}
+
+/// File system access.
+pub effect FS {
+  read_file(path: String) -> String,
+  write_file(path: String, content: String) -> Unit,
+}
+
+/// Wall-clock time.
+pub effect Clock {
+  now_ms() -> Int,
+}
+
+/// Randomness. Use `seeded` to make it deterministic (and hermetic).
+pub effect Rand {
+  uniform() -> Float,
+  rand_int(lo: Int, hi: Int) -> Int,
+}
+
+/// Number-like types: `+`, `-`, `*` and unary `-`.
+pub trait Num[a] {
+  add(x: a, y: a) -> a,
+  sub(x: a, y: a) -> a,
+  mul(x: a, y: a) -> a,
+  neg(x: a) -> a,
+}
+
+/// Types with real division: `/`.
+pub trait Real[a] {
+  div(x: a, y: a) -> a,
+}
+
+/// Types that can be joined with `++`.
+pub trait Concat[a] {
+  concat(x: a, y: a) -> a,
+}
+
+impl Num[Array[a]] where Num[a] {
+  fn add(x, y) {
+    zip_with(x, y, fn(p, q) { add(p, q) })
+  }
+
+  fn sub(x, y) {
+    zip_with(x, y, fn(p, q) { sub(p, q) })
+  }
+
+  fn mul(x, y) {
+    zip_with(x, y, fn(p, q) { mul(p, q) })
+  }
+
+  fn neg(x) {
+    map(x, fn(p) { neg(p) })
+  }
+}
+
+impl Real[Array[Float]] {
+  fn div(x, y) {
+    zip_with(x, y, fn(p, q) { p / q })
+  }
+}
+
+impl Concat[List[a]] {
+  fn concat(x, y) {
+    list_append(x, y)
+  }
+}
+
+fn list_append(xs: List[a], ys: List[a]) -> List[a] {
+  match xs {
+    Nil => ys,
+    Cons(x, rest) => Cons(x, list_append(rest, ys)),
+  }
+}
+
+/// Apply `f` to every element, left to right.
+pub fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e {
+  map_from(xs, f, 0, [])
+}
+
+fn map_from(xs: Array[a], f: (a) -> b ! e, i: Int, acc: Array[b]) -> Array[b] ! e
+  decreases len(xs) - i
+{
+  if i >= len(xs) { acc } else { map_from(xs, f, i + 1, push(acc, f(xs[i]))) }
+}
+
+/// Keep the elements for which `keep` returns true.
+pub fn filter(xs: Array[a], keep: (a) -> Bool ! e) -> Array[a] ! e {
+  filter_from(xs, keep, 0, [])
+}
+
+fn filter_from(xs: Array[a], keep: (a) -> Bool ! e, i: Int, acc: Array[a]) -> Array[a] ! e
+  decreases len(xs) - i
+{
+  if i >= len(xs) {
+    acc
+  } else {
+    let x = xs[i];
+    if keep(x) { filter_from(xs, keep, i + 1, push(acc, x)) } else { filter_from(xs, keep, i + 1, acc) }
+  }
+}
+
+/// Combine the elements left to right, starting from `init`.
+pub fn fold(xs: Array[a], init: b, f: (b, a) -> b ! e) -> b ! e {
+  fold_from(xs, init, f, 0)
+}
+
+fn fold_from(xs: Array[a], acc: b, f: (b, a) -> b ! e, i: Int) -> b ! e
+  decreases len(xs) - i
+{
+  if i >= len(xs) { acc } else { fold_from(xs, f(acc, xs[i]), f, i + 1) }
+}
+
+/// True when `p` holds for every element (stops at the first failure).
+pub fn all(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+  all_from(xs, p, 0)
+}
+
+fn all_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
+  decreases len(xs) - i
+{
+  if i >= len(xs) { true } else if p(xs[i]) { all_from(xs, p, i + 1) } else { false }
+}
+
+/// True when `p` holds for some element (stops at the first success).
+pub fn any(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+  any_from(xs, p, 0)
+}
+
+fn any_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
+  decreases len(xs) - i
+{
+  if i >= len(xs) { false } else if p(xs[i]) { true } else { any_from(xs, p, i + 1) }
+}
+
+/// Combine two arrays element by element (stops at the shorter one).
+pub fn zip_with(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e) -> Array[c] ! e {
+  zip_from(xs, ys, f, 0, [])
+}
+
+fn zip_from(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e, i: Int, acc: Array[c]) -> Array[c] ! e
+  decreases min_int(len(xs), len(ys)) - i
+{
+  if i >= min_int(len(xs), len(ys)) { acc } else { zip_from(xs, ys, f, i + 1, push(acc, f(xs[i], ys[i]))) }
+}
+
+/// `[f(0), f(1), ..., f(n - 1)]`.
+pub fn tabulate(n: Int, f: (Int) -> a ! e) -> Array[a] ! e {
+  tabulate_from(n, f, 0, [])
+}
+
+fn tabulate_from(n: Int, f: (Int) -> a ! e, i: Int, acc: Array[a]) -> Array[a] ! e
+  decreases n - i
+{
+  if i >= n { acc } else { tabulate_from(n, f, i + 1, push(acc, f(i))) }
+}
+
+fn splitmix_mix(x: Int) -> Int {
+  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687);
+  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685);
+  bit_xor(z2, bit_shr(z2, 31))
+}
+
+/// Run `action` with a deterministic SplitMix64 random-number generator,
+/// handling `Rand` completely (so tests stay hermetic).
+pub fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
+  handle action() {
+    let s = seed,
+    uniform() => {
+      let next = wrapping_add(s, -7046029254386353131);
+      resume(to_float(bit_shr(splitmix_mix(next), 11)) * 1.1102230246251565e-16, next)
+    },
+    rand_int(lo, hi) => {
+      let next = wrapping_add(s, -7046029254386353131);
+      resume(lo + rem(bit_shr(splitmix_mix(next), 1), hi - lo + 1), next)
+    },
+  }
+}

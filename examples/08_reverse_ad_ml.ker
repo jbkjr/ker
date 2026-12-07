@@ -1,0 +1,105 @@
+// Flagship (h): Reverse-mode Automatic Differentiation (backpropagation!) as a pure algebraic effect handler.
+// Zero mutable tapes, zero global graphs — forward pass happens before `resume`, backward pass runs after `resume`!
+// Trains a 2-parameter linear model y = w*x + b via gradient descent and checks exact gradients on fan-out expressions.
+
+use std::map
+
+type Var = Var(Int, Float)
+
+effect RevAD {
+  vadd(a: Var, b: Var) -> Var,
+  vsub(a: Var, b: Var) -> Var,
+  vmul(a: Var, b: Var) -> Var,
+  vrelu(a: Var) -> Var,
+}
+
+fn add_grad(g: map::Map[Int, Float], id: Int, delta: Float) -> map::Map[Int, Float] {
+  map::insert(g, id, map::find_or(g, id, 0.0) + delta)
+}
+
+// Pure reverse-mode backpropagation handler:
+//   1. Computes the forward primal value with a fresh node id.
+//   2. Calls `resume` to execute the rest of the network and receive `(loss, upstream_grads)`.
+//   3. Accumulates local chain-rule derivatives back into `grads` as the call stack unwinds.
+pub fn backprop(n_inputs: Int, body: () -> Var ! {RevAD | e}) -> (Float, map::Map[Int, Float]) ! e {
+  handle body() {
+    let next_id = n_inputs,
+    return(Var(loss_id, loss_val)) => (loss_val, map::insert(map::empty(), loss_id, 1.0)),
+    vadd(Var(ia, va), Var(ib, vb)) => {
+      let (loss, g) = resume(Var(next_id, va + vb), next_id + 1);
+      let dy = map::find_or(g, next_id, 0.0);
+      (loss, add_grad(add_grad(g, ia, dy), ib, dy))
+    },
+    vsub(Var(ia, va), Var(ib, vb)) => {
+      let (loss, g) = resume(Var(next_id, va - vb), next_id + 1);
+      let dy = map::find_or(g, next_id, 0.0);
+      (loss, add_grad(add_grad(g, ia, dy), ib, 0.0 - dy))
+    },
+    vmul(Var(ia, va), Var(ib, vb)) => {
+      let (loss, g) = resume(Var(next_id, va * vb), next_id + 1);
+      let dy = map::find_or(g, next_id, 0.0);
+      (loss, add_grad(add_grad(g, ia, dy * vb), ib, dy * va))
+    },
+    vrelu(Var(ia, va)) => {
+      let out = if va > 0.0 { va } else { 0.0 };
+      let (loss, g) = resume(Var(next_id, out), next_id + 1);
+      let dy = map::find_or(g, next_id, 0.0);
+      let g1 = if va > 0.0 { add_grad(g, ia, dy) } else { g };
+      (loss, g1)
+    },
+  }
+}
+
+fn sq_err(w: Var, b: Var, x: Float, y: Float) -> Var ! {RevAD} {
+  let pred = vadd(vmul(w, Var(-1, x)), b);
+  let diff = vsub(pred, Var(-2, y));
+  vmul(diff, diff)
+}
+
+// Fit y = 2.5 * x - 1.0 on 4 points via pure functional gradient descent.
+fn loss_fn(w: Var, b: Var) -> Var ! {RevAD} {
+  let e0 = sq_err(w, b, 0.0, -1.0);
+  let e1 = sq_err(w, b, 1.0, 1.5);
+  let e2 = sq_err(w, b, 2.0, 4.0);
+  let e3 = sq_err(w, b, 3.0, 6.5);
+  let total = vadd(vadd(e0, e1), vadd(e2, e3));
+  vmul(total, Var(-3, 0.25))
+}
+
+fn train(steps: Int, lr: Float, w: Float, b: Float) -> (Float, Float, Float)
+  decreases steps
+{
+  let (loss, grads) = backprop(2, fn() { loss_fn(Var(0, w), Var(1, b)) });
+  if steps <= 0 {
+    (w, b, loss)
+  } else {
+    let dw = map::find_or(grads, 0, 0.0);
+    let db = map::find_or(grads, 1, 0.0);
+    train(steps - 1, lr, w - lr * dw, b - lr * db)
+  }
+}
+
+test "reverse-mode AD matches exact derivatives on fan-out expressions" {
+  // f(x) = x*x + x  =>  f(3) = 12, f'(3) = 7
+  let (val, grads) = backprop(1, fn() {
+    let x = Var(0, 3.0);
+    vadd(vmul(x, x), x)
+  });
+  assert approx(val, 12.0, 1e-6);
+  assert approx(map::find_or(grads, 0, 0.0), 7.0, 1e-6)
+}
+
+test "gradient descent with effect-based backprop converges to true line" {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0);
+  assert loss < 0.0001;
+  assert approx(w, 2.5, 0.01);
+  assert approx(b, -1.0, 0.01)
+}
+
+fn main() -> Unit ! {Console} {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0);
+  println("Trained via pure effect-handler backprop:");
+  println("  w    = " ++ show(w) ++ " (true: 2.5)");
+  println("  b    = " ++ show(b) ++ " (true: -1.0)");
+  println("  loss = " ++ show(loss))
+}

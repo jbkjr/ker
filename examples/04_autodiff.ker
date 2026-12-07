@@ -1,0 +1,51 @@
+// Flagship (d): Forward-mode automatic differentiation via single-parameter traits.
+// One polymorphic `cubic` runs at Int, Dual (exact derivative), and Array[Float] (elementwise).
+
+type Dual = Dual(Float, Float)
+
+// a + da·ε with ε² = 0: the second component carries the exact derivative.
+impl Num[Dual] {
+  fn add(x, y) {
+    let Dual(a, da) = x;
+    let Dual(b, db) = y;
+    Dual(a + b, da + db)
+  }
+
+  fn sub(x, y) {
+    let Dual(a, da) = x;
+    let Dual(b, db) = y;
+    Dual(a - b, da - db)
+  }
+
+  fn mul(x, y) {
+    let Dual(a, da) = x;
+    let Dual(b, db) = y;
+    Dual(a * b, a * db + da * b)
+  }
+
+  fn neg(x) {
+    let Dual(a, da) = x;
+    Dual(-a, -da)
+  }
+}
+
+pub fn cubic(x: a) -> a where Num[a] {
+  x * x * x - x * x
+}
+
+pub fn deriv(f: (Dual) -> Dual ! e, x: Float) -> Float ! e {
+  let Dual(_, dx) = f(Dual(x, 1.0));
+  dx
+}
+
+test "one definition runs at Int, Dual and Array[Float]" {
+  assert cubic(3) == 18;
+  assert approx(deriv(cubic, 2.0), 8.0, 1e-6);
+  assert cubic([1.0, 2.0, 3.0]) == [0.0, 4.0, 18.0]
+}
+
+fn main() -> Unit ! {Console} {
+  println("cubic(3) = " ++ show(cubic(3)));
+  println("d/dx (x^3 - x^2) at x=2 = " ++ show(deriv(cubic, 2.0)));
+  println("cubic([1.0, 2.0, 3.0]) = " ++ show(cubic([1.0, 2.0, 3.0])))
+}

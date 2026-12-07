@@ -1,0 +1,70 @@
+// Flagship (a): Algebraic effects, deterministic mocking, handler-local state, and transactional rollback.
+use std::map
+
+alias Bank = map::Map[String, Int]
+
+effect Store {
+  load(key: String) -> Int,
+  save(key: String, value: Int) -> Unit,
+}
+
+effect Fail {
+  fail(msg: String) -> a,
+}
+
+// The effect row is the function's entire authority: Store and Fail, nothing else.
+pub fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail}
+  requires amount > 0
+{
+  save(from, load(from) - amount);
+  save(to, load(to) + amount);
+  if load(from) < 0 { fail("overdraft: " ++ from) } else { () }
+}
+
+// Test double for Store using handler-local state: resume(value, new_state).
+pub fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
+  handle body() {
+    let bank = bank0,
+    return(x) => (x, bank),
+    load(k) => resume(map::find_or(bank, k, 0), bank),
+    save(k, v) => resume((), map::insert(bank, k, v)),
+  }
+}
+
+// Exceptions: never calling resume aborts the handled computation cleanly.
+pub fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
+  handle body() {
+    return(x) => Ok(x),
+    fail(msg) => Err(msg),
+  }
+}
+
+// Fail handled inside Store: a failed transfer keeps its partial writes.
+pub fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank) {
+  with in_memory(bank);
+  with attempt();
+  transfer("alice", "bob", amount)
+}
+
+// Fail handled outside Store: the store state dies with the failed run.
+pub fn atomic(bank: Bank, amount: Int) -> Result[Bank, String] {
+  with attempt();
+  let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) });
+  after
+}
+
+test "handler order decides whether a failed transfer rolls back" {
+  let bank = map::from_array([("alice", 100), ("bob", 0)]);
+  let (r, after) = leaky(bank, 140);
+  assert r == Err("overdraft: alice");
+  assert map::find_or(after, "alice", 0) == -40;
+  assert atomic(bank, 140) == Err("overdraft: alice")
+}
+
+fn main() -> Unit ! {Console} {
+  let bank = map::from_array([("alice", 100), ("bob", 0)]);
+  match atomic(bank, 60) {
+    Ok(after) => println("bob now has " ++ show(map::find_or(after, "bob", 0))),
+    Err(msg) => println("refused: " ++ msg),
+  }
+}

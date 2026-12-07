@@ -1,0 +1,199 @@
+//! Ties the front-end stages together: loading (with multi-file `use`),
+//! parsing, resolution, totality, type/effect checking and contracts.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use crate::ast::ItemKind;
+use crate::contracts::{self, ContractReport};
+use crate::diag::{self, Diagnostic, HoleGoal};
+use crate::infer::{self, Typed};
+use crate::json::Json;
+use crate::parser;
+use crate::resolve::{self, LoadedModule, Resolved, STD_MODULE};
+use crate::span::{SourceId, SourceMap};
+use crate::totality::{self, DivKey, DivReason};
+
+/// The standard prelude, written in Ker.
+pub const PRELUDE_SRC: &str = include_str!("prelude.ker");
+pub const PRELUDE_NAME: &str = "<std>/prelude.ker";
+
+/// Finds the text of a non-std module by path (`use a::b` → `a/b.ker`).
+pub type ModuleLoader<'a> = dyn Fn(&[String]) -> Option<(String, String)> + 'a;
+
+/// Loaded and parsed sources, before semantic analysis.
+pub struct Frontend {
+    pub sources: SourceMap,
+    pub modules: Vec<LoadedModule>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub entry: SourceId,
+}
+
+/// Load the entry text plus every module it (transitively) `use`s.
+pub fn load(name: &str, text: &str, loader: &ModuleLoader) -> Frontend {
+    let mut sources = SourceMap::new();
+    let mut modules = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut next_id = 0u32;
+    let mut add = |sources: &mut SourceMap, modules: &mut Vec<LoadedModule>, diagnostics: &mut Vec<Diagnostic>, name: &str, path: Vec<String>, text: &str| -> SourceId {
+        let id = sources.add(name, path.clone(), text);
+        let parsed = parser::parse_module(text, id, &mut next_id);
+        diagnostics.extend(parsed.diagnostics);
+        modules.push(LoadedModule { path, source: id, ast: parsed.module, comments: parsed.comments });
+        id
+    };
+    add(&mut sources, &mut modules, &mut diagnostics, PRELUDE_NAME, vec![STD_MODULE.to_string()], PRELUDE_SRC);
+    let entry = add(&mut sources, &mut modules, &mut diagnostics, name, vec![], text);
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::from([1]);
+    while let Some(mi) = queue.pop_front() {
+        let uses: Vec<Vec<String>> = modules[mi]
+            .ast
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                ItemKind::Use(u) if u.path.first().map(|s| s.as_str()) != Some(STD_MODULE) => Some(u.path.clone()),
+                _ => None,
+            })
+            .collect();
+        for path in uses {
+            // `use a::b` may name module `a::b` or item `b` of module `a`.
+            let candidates: Vec<Vec<String>> = if path.len() >= 2 { vec![path.clone(), path[..path.len() - 1].to_vec()] } else { vec![path.clone()] };
+            for cand in candidates {
+                if seen.contains(&cand) {
+                    break;
+                }
+                if let Some((fname, ftext)) = loader(&cand) {
+                    seen.insert(cand.clone());
+                    add(&mut sources, &mut modules, &mut diagnostics, &fname, cand, &ftext);
+                    queue.push_back(modules.len() - 1);
+                    break;
+                }
+            }
+        }
+    }
+    Frontend { sources, modules, diagnostics, entry }
+}
+
+/// Loader resolving module paths relative to a directory.
+pub fn dir_loader(base: PathBuf) -> impl Fn(&[String]) -> Option<(String, String)> {
+    move |path: &[String]| {
+        let mut p = base.clone();
+        for (i, seg) in path.iter().enumerate() {
+            if i + 1 == path.len() {
+                p.push(format!("{}.ker", seg));
+            } else {
+                p.push(seg);
+            }
+        }
+        let text = std::fs::read_to_string(&p).ok()?;
+        Some((p.display().to_string(), text))
+    }
+}
+
+/// Loader over an in-memory set of files (`"a/b.ker"` → text).
+pub fn memory_loader(files: Vec<(String, String)>) -> impl Fn(&[String]) -> Option<(String, String)> {
+    move |path: &[String]| {
+        let want = format!("{}.ker", path.join("/"));
+        files.iter().find(|(n, _)| *n == want || n.ends_with(&format!("/{}", want))).cloned()
+    }
+}
+
+pub fn no_loader(_: &[String]) -> Option<(String, String)> {
+    None
+}
+
+/// Load a file from disk, resolving `use` relative to its directory.
+pub fn load_path(path: &Path) -> Result<Frontend, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let loader = dir_loader(base);
+    Ok(load(&path.display().to_string(), &text, &loader))
+}
+
+/// A fully analysed program.
+pub struct Checked {
+    pub sources: SourceMap,
+    pub entry: SourceId,
+    pub resolved: Resolved,
+    pub div: HashMap<DivKey, DivReason>,
+    pub typed: Typed,
+    pub contracts: Vec<ContractReport>,
+    /// All diagnostics, stamped with source digests and sorted.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Checked {
+    pub fn ok(&self) -> bool {
+        !self.diagnostics.iter().any(|d| d.is_error())
+    }
+
+    pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics.iter().filter(|d| d.is_error())
+    }
+
+    pub fn holes(&self) -> &[HoleGoal] {
+        &self.typed.holes
+    }
+
+    /// Diagnostics in the entry file and its non-std modules.
+    pub fn user_diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+        let std_src = self.resolved.modules[self.resolved.std_module].source;
+        self.diagnostics.iter().filter(move |d| d.source != std_src)
+    }
+
+    pub fn report_json(&self) -> Json {
+        diag::report_json(&self.sources, self.entry, &self.diagnostics, &self.typed.holes)
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for d in &self.diagnostics {
+            out.push_str(&d.render(&self.sources));
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Run every analysis.
+pub fn check(front: Frontend) -> Checked {
+    let Frontend { sources, modules, diagnostics: mut diags, entry } = front;
+    infer::register_sources(&sources);
+    let mut resolved = resolve::resolve(modules);
+    diags.append(&mut resolved.diagnostics);
+    let mut div = totality::analyze(&resolved);
+    let mut typed = infer::infer_program(&resolved, &div);
+    // Trait dispatch is a call of the impl method the types select (review
+    // S3/S9/S15). Record those edges; if they close new recursive groups,
+    // redo totality (D1) and the contract checks (A9) over them.
+    let (edges, uses) = infer::dispatch_edges(&resolved, &typed);
+    resolved.set_dispatch(edges, uses);
+    if resolved.dispatch_changes_recursion() {
+        div = totality::analyze(&resolved);
+        typed = infer::infer_program(&resolved, &div);
+    }
+    resolve::check_cyclic_constants(&resolved, &mut diags);
+    diags.append(&mut typed.diagnostics);
+    let (contract_reports, mut cdiags) = contracts::analyze(&resolved, &typed);
+    diags.append(&mut cdiags);
+    for d in diags.iter_mut() {
+        d.stamp(&sources);
+    }
+    for h in typed.holes.iter_mut() {
+        h.candidates.sort_by_key(|c| c.rank);
+    }
+    diag::sort_diagnostics(&mut diags);
+    diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, diagnostics: diags }
+}
+
+/// Convenience: check a single in-memory source with no extra modules.
+pub fn check_str(name: &str, text: &str) -> Checked {
+    check(load(name, text, &no_loader))
+}
+
+/// Convenience: check a file on disk.
+pub fn check_path(path: &Path) -> Result<Checked, String> {
+    Ok(check(load_path(path)?))
+}

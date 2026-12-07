@@ -1,0 +1,104 @@
+// Program B: a red-black tree (Okasaki) with contracts and a property test.
+
+type Color = Red | Black
+
+type Tree[k] = Leaf | Node(Color, Tree[k], k, Tree[k])
+
+/// Restore the red-black invariant after an insertion.
+fn balance(c: Color, l: Tree[k], x: k, r: Tree[k]) -> Tree[k] {
+  match (c, l, x, r) {
+    (Black, Node(Red, Node(Red, a, xv, b), yv, cc), zv, d) => Node(Red, Node(Black, a, xv, b), yv, Node(Black, cc, zv, d)),
+    (Black, Node(Red, a, xv, Node(Red, b, yv, cc)), zv, d) => Node(Red, Node(Black, a, xv, b), yv, Node(Black, cc, zv, d)),
+    (Black, a, xv, Node(Red, Node(Red, b, yv, cc), zv, d)) => Node(Red, Node(Black, a, xv, b), yv, Node(Black, cc, zv, d)),
+    (Black, a, xv, Node(Red, b, yv, Node(Red, cc, zv, d))) => Node(Red, Node(Black, a, xv, b), yv, Node(Black, cc, zv, d)),
+    (col, left, v, right) => Node(col, left, v, right),
+  }
+}
+
+fn ins(t: Tree[k], x: k) -> Tree[k] where Ord[k] {
+  match t {
+    Leaf => Node(Red, Leaf, x, Leaf),
+    Node(c, l, y, r) => if x < y {
+      balance(c, ins(l, x), y, r)
+    } else if x > y {
+      balance(c, l, y, ins(r, x))
+    } else {
+      t
+    },
+  }
+}
+
+fn blacken(t: Tree[k]) -> Tree[k] {
+  match t {
+    Node(_, l, x, r) => Node(Black, l, x, r),
+    Leaf => Leaf,
+  }
+}
+
+/// Black height, or -1 when the invariant is broken.
+fn black_height(t: Tree[k]) -> Int {
+  match t {
+    Leaf => 1,
+    Node(c, l, _, r) => {
+      let hl = black_height(l);
+      let hr = black_height(r);
+      if hl < 0 || hl != hr { -1 } else if c == Black { hl + 1 } else { hl }
+    },
+  }
+}
+
+fn member(t: Tree[k], x: k) -> Bool where Ord[k] {
+  match t {
+    Leaf => false,
+    Node(_, l, y, r) => if x < y { member(l, x) } else if x > y { member(r, x) } else { true },
+  }
+}
+
+pub fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
+  requires black_height(t) >= 0
+  ensures member(result, x)
+{
+  blacken(ins(t, x))
+}
+
+fn to_list_acc(t: Tree[k], acc: List[k]) -> List[k] {
+  match t {
+    Leaf => acc,
+    Node(_, l, x, r) => to_list_acc(l, Cons(x, to_list_acc(r, acc))),
+  }
+}
+
+fn to_list(t: Tree[k]) -> List[k] {
+  to_list_acc(t, Nil)
+}
+
+/// Strictly increasing?
+fn increasing(xs: List[k]) -> Bool where Ord[k] {
+  match xs {
+    Cons(a, rest @ Cons(b, _)) => a < b && increasing(rest),
+    _ => true,
+  }
+}
+
+fn from_array(xs: Array[Int]) -> Tree[Int] {
+  fold(xs, Leaf, fn(t, x) { insert(t, x) })
+}
+
+test "inserting keeps keys sorted and balanced" {
+  let t = from_array([5, 3, 8, 1, 4, 7, 9, 2, 6]);
+  assert increasing(to_list(t));
+  assert black_height(t) >= 0;
+  assert member(t, 6);
+  assert not member(t, 10)
+}
+
+prop "insert keeps keys sorted" (xs: Array[Int]) {
+  let t = from_array(xs);
+  increasing(to_list(t)) && black_height(t) >= 0
+}
+
+fn main() -> Unit ! {Console} {
+  let t = from_array(range(0, 20));
+  println("black height: " ++ show(black_height(t)));
+  println("sorted: " ++ show(increasing(to_list(t))))
+}

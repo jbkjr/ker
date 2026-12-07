@@ -1,0 +1,100 @@
+// Program C: Bayesian inference over the classic sprinkler network.
+// One model, two interpretations: exact enumeration (multi-shot handler)
+// and Monte Carlo rejection sampling (uses `Rand`).
+
+/// Probabilistic choice and conditioning.
+effect Dist {
+  flip(p: Float) -> Bool,
+  reject() -> a,
+}
+
+/// P(rain | grass is wet).
+fn model() -> Bool ! {Dist} {
+  let rain = flip(0.2);
+  let sprinkler = if rain { flip(0.01) } else { flip(0.4) };
+  let wet = if sprinkler && rain {
+    flip(0.99)
+  } else if sprinkler {
+    flip(0.9)
+  } else if rain {
+    flip(0.8)
+  } else {
+    false
+  };
+  if wet { rain } else { reject() }
+}
+
+fn scale_weights(xs: List[(a, Float)], w: Float) -> List[(a, Float)] {
+  match xs {
+    Nil => Nil,
+    Cons((x, p), rest) => Cons((x, p * w), scale_weights(rest, w)),
+  }
+}
+
+/// Exact inference: resume every `flip` twice and weight the branches.
+fn enumerate(m: () -> a ! {Dist | e}) -> List[(a, Float)] ! e {
+  handle m() {
+    return(x) => Cons((x, 1.0), Nil),
+    flip(p) => scale_weights(resume(true), p) ++ scale_weights(resume(false), 1.0 - p),
+    reject() => Nil,
+  }
+}
+
+fn mass(xs: List[(Bool, Float)], only_true: Bool) -> Float {
+  match xs {
+    Nil => 0.0,
+    Cons((b, w), rest) => if b || not only_true {
+      w + mass(rest, only_true)
+    } else {
+      mass(rest, only_true)
+    },
+  }
+}
+
+fn posterior(m: () -> Bool ! {Dist}) -> Float {
+  let results = enumerate(m);
+  mass(results, true) / mass(results, false)
+}
+
+/// One run of the model with real coin flips; `None` when rejected.
+fn sample(m: () -> a ! {Dist, Rand | e}) -> Option[a] ! {Rand | e} {
+  handle m() {
+    return(x) => Some(x),
+    flip(p) => resume(uniform() < p),
+    reject() => None,
+  }
+}
+
+/// Monte Carlo estimate of P(true) from `n` runs.
+fn estimate(m: () -> Bool ! {Dist, Rand | e}, n: Int) -> Float ! {Rand | e} {
+  let runs = tabulate(n, fn(_) { sample(m) });
+  let hits = fold(runs, 0, fn(acc, r) {
+    match r {
+      Some(true) => acc + 1,
+      _ => acc,
+    }
+  });
+  let kept = fold(runs, 0, fn(acc, r) {
+    match r {
+      Some(_) => acc + 1,
+      None => acc,
+    }
+  });
+  to_float(hits) / to_float(kept)
+}
+
+test "exact posterior" {
+  assert approx(posterior(model), 0.3577, 0.0001)
+}
+
+test "seeded sampling is deterministic" {
+  let a = seeded(42, fn() { estimate(model, 1000) });
+  with seeded(42);
+  let b = estimate(model, 1000);
+  assert a == b
+}
+
+fn main() -> Unit ! {Console, Rand} {
+  println("exact:  " ++ show(posterior(model)));
+  println("approx: " ++ show(estimate(model, 10000)))
+}

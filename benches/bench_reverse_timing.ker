@@ -1,0 +1,44 @@
+// Benchmark 5: Uninstrumented kernel timing for 50x unique list reversals (N = 100,000).
+// Measures pure kernel time using Clock::now_ms() (no process startup overhead)
+// and verifies the exact checksum matches the C11 and Python 3 baselines.
+
+fn build_list(n: Int, acc: List[Int]) -> List[Int]
+  decreases n
+{
+  if n <= 0 { acc }
+  else { build_list(n - 1, Cons(n, acc)) }
+}
+
+fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => reverse_acc(t, Cons(h, acc)),
+  }
+}
+
+fn reverse_many(k: Int, xs: List[Int]) -> List[Int]
+  decreases k
+{
+  if k <= 0 { xs }
+  else { reverse_many(k - 1, reverse_acc(xs, Nil)) }
+}
+
+fn checksum(xs: List[Int], idx: Int, acc: Int) -> Int {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => checksum(t, idx + 1, acc + h * bit_and(idx, 7)),
+  }
+}
+
+fn main() -> Unit ! {Console, Clock} {
+  let n = 100000;
+  let reps = 50;
+  let xs0 = build_list(n, Nil);
+  // Warmup (2 reversals => restores original order)
+  let xs1 = reverse_many(4, xs0);
+  let t0 = now_ms();
+  let xs2 = reverse_many(reps, xs1);
+  let t1 = now_ms();
+  let chk = checksum(xs2, 1, 0);
+  println("n=" ++ show(n) ++ " reps=" ++ show(reps) ++ " elapsed_ms=" ++ show(t1 - t0) ++ " checksum=" ++ show(chk))
+}

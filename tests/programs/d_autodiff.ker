@@ -1,0 +1,59 @@
+// Program D: forward-mode automatic differentiation with dual numbers.
+
+/// a + b·ε where ε² = 0.
+type Dual = Dual(Float, Float)
+
+impl Num[Dual] {
+  fn add(x, y) {
+    match (x, y) {
+      (Dual(a, b), Dual(c, d)) => Dual(a + c, b + d),
+    }
+  }
+
+  fn sub(x, y) {
+    match (x, y) {
+      (Dual(a, b), Dual(c, d)) => Dual(a - c, b - d),
+    }
+  }
+
+  fn mul(x, y) {
+    match (x, y) {
+      (Dual(a, b), Dual(c, d)) => Dual(a * c, a * d + b * c),
+    }
+  }
+
+  fn neg(x) {
+    match x {
+      Dual(a, b) => Dual(-a, -b),
+    }
+  }
+}
+
+/// Works for any number-like type: no annotations needed.
+fn cubic(x) {
+  x * x * x - x
+}
+
+fn derivative(f: (Dual) -> Dual, x: Float) -> Float {
+  match f(Dual(x, 1.0)) {
+    Dual(_, d) => d,
+  }
+}
+
+test "cubic at Int" {
+  assert cubic(3) == 24
+}
+
+test "derivative of cubic" {
+  assert approx(derivative(cubic, 2.0), 11.0, 1e-9)
+}
+
+test "cubic over arrays" {
+  assert cubic([1.0, 2.0]) == [0.0, 6.0]
+}
+
+fn main() -> Unit ! {Console} {
+  println("cubic(3) = " ++ show(cubic(3)));
+  println("cubic'(2.0) = " ++ show(derivative(cubic, 2.0)));
+  println("cubic([1.0, 2.0]) = " ++ show(cubic([1.0, 2.0])))
+}

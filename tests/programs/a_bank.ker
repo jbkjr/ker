@@ -1,0 +1,95 @@
+// Program A: bank transfers built from two user-defined effects.
+//
+// `Store` is "where balances live"; `Fail` aborts a transaction.
+// The order in which the handlers are stacked decides whether a failed
+// transfer leaks a half-finished update (`leaky`) or rolls back (`atomic`).
+
+/// Balances, provided by whichever handler is installed.
+effect Store {
+  get_balance(acct: String) -> Int,
+  set_balance(acct: String, amount: Int) -> Unit,
+}
+
+/// Abort the current transaction with a message.
+effect Fail {
+  fail(msg: String) -> a,
+}
+
+fn deposit(acct: String, amount: Int) -> Unit ! {Store} {
+  set_balance(acct, get_balance(acct) + amount)
+}
+
+/// Withdraw `amount` from `acct`, failing on overdraft.
+fn withdraw(acct: String, amount: Int) -> Unit ! {Store, Fail} {
+  let current = get_balance(acct);
+  if current < amount {
+    fail("insufficient funds in " ++ acct)
+  } else {
+    set_balance(acct, current - amount)
+  }
+}
+
+/// Credit first, then debit: the order makes a failure visible.
+fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail} {
+  deposit(to, amount);
+  withdraw(from, amount)
+}
+
+/// Run `action` against an in-memory store holding two accounts.
+fn in_memory(alice: Int, bob: Int, action: () -> a ! {Store | e}) -> (a, Map[String, Int]) ! e {
+  handle action() {
+    let s = map::from_array([("alice", alice), ("bob", bob)]),
+    return(x) => (x, s),
+    get_balance(acct) => resume(map::find_or(s, acct, 0), s),
+    set_balance(acct, amount) => resume((), map::insert(s, acct, amount)),
+  }
+}
+
+/// Turn `Fail` into a `Result`.
+fn attempt(action: () -> a ! {Fail | e}) -> Result[a, String] ! e {
+  handle action() {
+    return(x) => Ok(x),
+    fail(msg) => Err(msg),
+  }
+}
+
+/// Store outside, failure inside: the deposit survives a failed withdrawal.
+fn leaky(amount: Int) -> (Result[Unit, String], Map[String, Int]) {
+  in_memory(100, 50, fn() { attempt(fn() { transfer("alice", "bob", amount) }) })
+}
+
+/// Failure outside, store inside: a failure discards the whole store.
+fn atomic(amount: Int) -> Result[((), Map[String, Int]), String] {
+  attempt(fn() {
+    in_memory(100, 50, fn() { transfer("alice", "bob", amount) })
+  })
+}
+
+test "atomic transfer rolls back on failure" {
+  match atomic(500) {
+    Ok(_) => assert false,
+    Err(msg) => assert msg == "insufficient funds in alice",
+  }
+}
+
+test "leaky transfer keeps the deposit" {
+  let (r, store) = leaky(500);
+  assert r == Err("insufficient funds in alice");
+  assert map::find_or(store, "bob", 0) == 550
+}
+
+test "successful transfer moves money" {
+  let (r, store) = leaky(30);
+  assert r == Ok(());
+  assert map::find_or(store, "alice", 0) == 70;
+  assert map::find_or(store, "bob", 0) == 80
+}
+
+fn main() -> Unit ! {Console} {
+  let (r, store) = leaky(500);
+  println("leaky(500): " ++ show(r) ++ ", bob = " ++ show(map::find_or(store, "bob", 0)));
+  match atomic(500) {
+    Ok(_) => println("atomic(500): ok"),
+    Err(msg) => println("atomic(500) rolled back: " ++ msg),
+  }
+}
