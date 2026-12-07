@@ -1,0 +1,1136 @@
+//! Small-step abstract machine, frames, delimited continuations, effect
+//! handling (`perform`/`resume`/`handle`/`mask`/`dup`), and the liveness
+//! pre-pass.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+
+use crate::core_ir::*;
+use crate::host::{EvalStats, HostEnv};
+use crate::span::Span;
+
+use super::trap::{EvalError, TrapCategory, KEY_ERROR_PREFIX};
+use super::value::{compare, is_unordered, key_cmp, register_collections, show, type_name, ClosureValue, Value};
+
+/// The life cycle of a continuation, tracked explicitly (never inferred
+/// from `Rc` counts, so an aliased one-shot continuation can't be resumed
+/// twice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContState {
+    /// Not resumed yet.
+    Live,
+    /// Resumed (a one-shot continuation can't be resumed again).
+    Used,
+    /// Its handler was left without resuming it (`finally` ran): its
+    /// prompt no longer exists.
+    Unwound,
+}
+
+/// A captured delimited continuation: the frames from a `perform` up to and
+/// including the handler that caught it.
+pub struct ContValue<'p> {
+    frames: std::cell::RefCell<Vec<Frame<'p>>>,
+    /// May be resumed more than once (the operation is `multi`).
+    multi: bool,
+    state: std::cell::Cell<ContState>,
+}
+
+impl fmt::Debug for ContValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<continuation of {} frames, {:?}>", self.frames.borrow().len(), self.state.get())
+    }
+}
+
+// ===========================================================================
+// Liveness: which locals die at each right-hand side (moved, not copied)
+
+#[derive(Default)]
+pub(crate) struct Moves {
+    map: HashMap<usize, Vec<u32>>,
+}
+
+impl Moves {
+    pub(crate) fn build(prog: &Program) -> Moves {
+        let mut m = Moves::default();
+        let empty = HashSet::new();
+        for f in &prog.functions {
+            live(&f.body, &empty, &mut m.map, &mut Vec::new());
+        }
+        m
+    }
+
+    fn get(&self, r: &IrRhs) -> Option<&[u32]> {
+        self.map.get(&(r as *const IrRhs as usize)).map(|v| v.as_slice())
+    }
+}
+
+fn atom_local(a: &Atom, out: &mut Vec<u32>) {
+    if let Atom::Local(l) = a {
+        out.push(l.0);
+    }
+}
+
+/// Every local an rhs reads directly (with repetitions).
+fn rhs_locals(r: &IrRhs, out: &mut Vec<u32>) {
+    let all = |xs: &[Atom], out: &mut Vec<u32>| xs.iter().for_each(|a| atom_local(a, out));
+    match r {
+        IrRhs::Atom(a) | IrRhs::FieldGet { base: a, .. } | IrRhs::ContractCheck { cond: a, .. } | IrRhs::Assign { value: a, .. } | IrRhs::Break { value: a, .. } => atom_local(a, out),
+        IrRhs::Construct { args, .. } | IrRhs::Tuple(args) | IrRhs::ArrayLit(args) | IrRhs::CallDirect { args, .. } | IrRhs::Builtin { args, .. } => all(args, out),
+        IrRhs::Perform { args, target, .. } => {
+            all(args, out);
+            if let Some(t) = target {
+                atom_local(t, out);
+            }
+        }
+        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => rhs_locals(body, out),
+        IrRhs::Loop { .. } | IrRhs::Continue { .. } => {}
+        IrRhs::Record(fs) => fs.iter().for_each(|(_, a)| atom_local(a, out)),
+        IrRhs::RecordUpdate { base, fields } => {
+            atom_local(base, out);
+            fields.iter().for_each(|(_, a)| atom_local(a, out));
+        }
+        IrRhs::MakeClosure { captures, .. } => all(captures, out),
+        IrRhs::CallIndirect { callee, args } => {
+            atom_local(callee, out);
+            all(args, out);
+        }
+        IrRhs::Handle(h) => {
+            if let Some((_, init)) = &h.state {
+                atom_local(init, out);
+            }
+            if let Some(f) = &h.finally {
+                all(&f.captures, out);
+            }
+            all(&h.body.captures, out);
+            if let Some(r) = &h.ret {
+                all(&r.captures, out);
+            }
+            for c in &h.clauses {
+                all(&c.handler.captures, out);
+            }
+        }
+        IrRhs::Resume { k, args } => {
+            atom_local(k, out);
+            all(args, out);
+        }
+        IrRhs::Expr(_) => {}
+    }
+}
+
+/// Enclosing loops during liveness: id, live at the loop head, live after
+/// the loop.
+type LoopCx = Vec<(u32, HashSet<u32>, HashSet<u32>)>;
+
+/// Live-variable analysis over one expression: returns the locals live on
+/// entry and records, for each rhs, the locals it reads for the last time.
+/// `Assign` kills its target; loops iterate to a fixpoint (a value read in
+/// the next iteration is never moved out).
+fn live(e: &IrExpr, after: &HashSet<u32>, out: &mut HashMap<usize, Vec<u32>>, cx: &mut LoopCx) -> HashSet<u32> {
+    let mut chain: Vec<(LocalId, &IrRhs)> = Vec::new();
+    let mut cur = e;
+    while let IrExpr::Let { var, rhs, body, .. } = cur {
+        chain.push((*var, rhs));
+        cur = body;
+    }
+    let mut set: HashSet<u32> = match cur {
+        IrExpr::Atom(a) => {
+            let mut s = after.clone();
+            if let Atom::Local(l) = a {
+                s.insert(l.0);
+            }
+            s
+        }
+        IrExpr::Switch { scrut, arms, default, .. } => {
+            let mut s = HashSet::new();
+            if let Atom::Local(l) = scrut {
+                s.insert(l.0);
+            }
+            for arm in arms {
+                let mut a = live(&arm.body, after, out, cx);
+                for (l, _) in &arm.bindings {
+                    a.remove(&l.0);
+                }
+                s.extend(a);
+            }
+            if let Some(d) = default {
+                s.extend(live(d, after, out, cx));
+            }
+            s
+        }
+        IrExpr::Trap { .. } | IrExpr::Hole { .. } => HashSet::new(),
+        IrExpr::Let { .. } => unreachable!("let chains are unrolled above"),
+    };
+    for (var, rhs) in chain.into_iter().rev() {
+        set.remove(&var.0);
+        match rhs {
+            IrRhs::Expr(inner) => {
+                set = live(inner, &set, out, cx);
+                continue;
+            }
+            IrRhs::Loop { id, body } => {
+                let after_loop = set.clone();
+                let mut head: HashSet<u32> = HashSet::new();
+                loop {
+                    cx.push((*id, head.clone(), after_loop.clone()));
+                    let mut next = live(body, &head, out, cx);
+                    cx.pop();
+                    next.extend(head.iter().copied());
+                    if next == head {
+                        break;
+                    }
+                    head = next;
+                }
+                set = head;
+                continue;
+            }
+            IrRhs::Break { id, .. } => {
+                // What follows a `break` is dead; control goes past its loop.
+                set = cx.iter().rev().find(|(l, _, _)| l == id).map(|(_, _, a)| a.clone()).unwrap_or_default();
+            }
+            IrRhs::Continue { id } => {
+                set = cx.iter().rev().find(|(l, _, _)| l == id).map(|(_, h, _)| h.clone()).unwrap_or_default();
+            }
+            IrRhs::Assign { var: target, .. } => {
+                set.remove(&target.0);
+            }
+            _ => {}
+        }
+        let mut uses = Vec::new();
+        rhs_locals(rhs, &mut uses);
+        let dead: Vec<u32> = uses.iter().copied().filter(|l| !set.contains(l) && uses.iter().filter(|x| *x == l).count() == 1).collect();
+        // A masked call reads its operands through the inner rhs.
+        let mut r = rhs;
+        loop {
+            let key = r as *const IrRhs as usize;
+            if !dead.is_empty() {
+                out.insert(key, dead.clone());
+            } else {
+                out.remove(&key);
+            }
+            match r {
+                IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => r = body,
+                _ => break,
+            }
+        }
+        set.extend(uses);
+    }
+    set
+}
+
+// ===========================================================================
+// The machine
+
+#[derive(Clone)]
+enum Frame<'p> {
+    /// When the pending call / nested expression returns `v`: bind it to
+    /// `var` and continue with `body`. `env` is the suspended activation's
+    /// locals; `None` means "the activation that is current when control
+    /// returns here" (a nested non-tail expression of the same function).
+    Let { var: LocalId, body: &'p IrExpr, env: Option<Vec<Value<'p>>>, func: FnId, tail: bool },
+    /// A handler installation: the delimiter for `perform`.
+    Handler(HandlerFrame<'p>),
+    /// `let var = loop id { body } in after`, in the current activation:
+    /// a value returned here finishes one iteration (start the next).
+    Loop { id: u32, var: LocalId, body: &'p IrExpr, after: &'p IrExpr, tail: bool },
+    /// Evidence: performs of this label from above skip one more handler.
+    Mask(&'p EffectKey),
+    /// Evidence: cancels one pending `Mask` skip of this label.
+    Dup(&'p EffectKey),
+    /// Running `finally` clauses: when the current one returns, run the
+    /// next of `pending` (the last entry first), then `then`.
+    Drain { pending: Vec<Fin<'p>>, then: Then<'p> },
+    /// A clause that may abort a continuation holding `finally` clauses:
+    /// when the clause returns and the continuation was never resumed, it
+    /// is unwound (its `finally` clauses run, innermost first).
+    ClauseEnd(Rc<ContValue<'p>>),
+}
+
+/// What to do after a drain of `finally` clauses.
+#[derive(Clone)]
+enum Then<'p> {
+    Return(Value<'p>),
+    Call(FnId, Vec<Value<'p>>),
+}
+
+/// A pending `finally`: the shared once-only clause and the handler state
+/// it sees.
+type Fin<'p> = (Rc<FinState<'p>>, Option<Value<'p>>);
+
+/// A handler installation's `finally` clause. Shared by every copy of the
+/// installation (multi-shot resumes), so it runs once per dynamic entry.
+struct FinState<'p> {
+    func: FnId,
+    caps: Vec<Value<'p>>,
+    done: std::cell::Cell<bool>,
+}
+
+#[derive(Clone)]
+struct HandlerFrame<'p> {
+    /// Fresh per installation, so nested installations of the same effect
+    /// are distinct; scoped performs name it.
+    prompt: u64,
+    effect: EffectIdx,
+    /// The effect's type arguments (part of its identity).
+    args: &'p [IrType],
+    /// Reached only by performs that target `prompt`.
+    scoped: bool,
+    caps: Rc<HandlerCaps<'p>>,
+    state: Option<Value<'p>>,
+    fin: Option<Rc<FinState<'p>>>,
+}
+
+/// Collect the not-yet-run `finally` clauses of `frames` (bottom to top),
+/// marking them done, into `out` (whose last entry runs first). Live
+/// continuations held by `ClauseEnd` frames are unwound with them.
+fn collect_fins<'p>(frames: &[Frame<'p>], out: &mut Vec<Fin<'p>>) {
+    for f in frames {
+        match f {
+            Frame::Handler(h) => {
+                if let Some(fin) = &h.fin {
+                    if !fin.done.get() {
+                        fin.done.set(true);
+                        out.push((fin.clone(), h.state.clone()));
+                    }
+                }
+            }
+            Frame::Drain { pending, .. } => out.extend(pending.iter().cloned()),
+            Frame::ClauseEnd(k) => {
+                if k.state.get() == ContState::Live {
+                    k.state.set(ContState::Unwound);
+                    let inner = std::mem::take(&mut *k.frames.borrow_mut());
+                    collect_fins(&inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_fins(frames: &[Frame]) -> bool {
+    frames.iter().any(|f| match f {
+        Frame::Handler(h) => h.fin.as_ref().is_some_and(|f| !f.done.get()),
+        Frame::Drain { pending, .. } => !pending.is_empty(),
+        Frame::ClauseEnd(k) => k.state.get() == ContState::Live,
+        _ => false,
+    })
+}
+
+struct HandlerCaps<'p> {
+    ret: Option<(FnId, Vec<Value<'p>>)>,
+    /// Indexed by operation (clauses are sorted and complete).
+    clauses: Vec<(FnId, Vec<Value<'p>>)>,
+}
+
+enum Step<'p> {
+    Eval(&'p IrExpr),
+    Return(Value<'p>),
+}
+
+pub(crate) struct Machine<'p, 'h> {
+    pub(crate) prog: &'p Program,
+    moves: &'p Moves,
+    pub(super) host: &'h mut dyn HostEnv,
+    /// `None` until the global's initializer has run.
+    globals: Vec<Option<Value<'p>>>,
+    /// Set when an operand reads a global before its initializer finished
+    /// (impossible in checked programs: cyclic constants are rejected
+    /// statically); the run loop turns it into a trap.
+    uninit_read: std::cell::Cell<Option<GlobalId>>,
+    stack: Vec<Frame<'p>>,
+    env: Vec<Value<'p>>,
+    func: FnId,
+    tail: bool,
+    next_prompt: u64,
+    /// Evidence frames for the call being set up (pushed after its return
+    /// frame).
+    pending_ev: Vec<Frame<'p>>,
+    pub(crate) stats: EvalStats,
+    pub(super) bench_mark: EvalStats,
+    pub(super) empty: Rc<[Value<'p>]>,
+    pub(super) option_ty: Option<TypeIdx>,
+    pub(super) ordering_ty: Option<TypeIdx>,
+    /// Hand-written core-trait impls by type (`Program::core_impls`).
+    pub(super) core: HashMap<(TypeIdx, CoreTrait), FnId>,
+}
+
+pub(super) type R<T> = Result<T, EvalError>;
+
+impl<'p, 'h> Machine<'p, 'h> {
+    pub(crate) fn new(prog: &'p Program, moves: &'p Moves, host: &'h mut dyn HostEnv) -> Machine<'p, 'h> {
+        register_collections(prog);
+        let option_ty = prog.types.iter().find(|t| t.name == "Option" || t.name == "std::Option").map(|t| t.id);
+        let ordering_ty = prog.types.iter().find(|t| t.name == "Ordering" || t.name == "std::Ordering").map(|t| t.id);
+        Machine {
+            prog,
+            moves,
+            host,
+            globals: Vec::new(),
+            uninit_read: std::cell::Cell::new(None),
+            stack: Vec::new(),
+            env: Vec::new(),
+            func: FnId(0),
+            tail: true,
+            next_prompt: 0,
+            pending_ev: Vec::new(),
+            stats: EvalStats::default(),
+            bench_mark: EvalStats::default(),
+            empty: Rc::from(Vec::new()),
+            option_ty,
+            ordering_ty,
+            core: prog.core_impls.iter().map(|c| ((c.ty, c.trait_), c.func)).collect(),
+        }
+    }
+
+    /// Call `func(args)` from inside a builtin, on a stack of its own (the
+    /// current activation is restored afterwards).
+    fn call_nested(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
+        let stack = std::mem::take(&mut self.stack);
+        let env = std::mem::take(&mut self.env);
+        let ev = std::mem::take(&mut self.pending_ev);
+        let (f, tail) = (self.func, self.tail);
+        let r = self.enter(func, args).and_then(|s| self.run(s));
+        self.stack = stack;
+        self.env = env;
+        self.pending_ev = ev;
+        self.func = f;
+        self.tail = tail;
+        r
+    }
+
+    /// `v` with every nested value whose type has a hand-written `Show`
+    /// replaced by that impl's text.
+    pub(super) fn shown(&mut self, v: &Value<'p>) -> R<Value<'p>> {
+        Ok(match v {
+            Value::Ctor(ty, tag, fs) => {
+                if let Some(f) = self.core.get(&(*ty, CoreTrait::Show)).copied() {
+                    match self.call_nested(f, vec![v.clone()])? {
+                        Value::Str(s) => return Ok(Value::Shown(s)),
+                        other => return Ok(other),
+                    }
+                }
+                let fs: Vec<Value<'p>> = fs.iter().map(|x| self.shown(x)).collect::<R<_>>()?;
+                Value::Ctor(*ty, *tag, Rc::from(fs))
+            }
+            Value::Tuple(xs) => Value::Tuple(Rc::from(xs.iter().map(|x| self.shown(x)).collect::<R<Vec<_>>>()?)),
+            Value::Array(xs) => Value::Array(Rc::new(xs.iter().map(|x| self.shown(x)).collect::<R<Vec<_>>>()?)),
+            Value::Record(fs) => Value::Record(Rc::from(fs.iter().map(|(l, x)| Ok((*l, self.shown(x)?))).collect::<R<Vec<_>>>()?)),
+            other => other.clone(),
+        })
+    }
+
+    /// Structural comparison that calls hand-written `Eq` (when `eq_only`)
+    /// or `Ord` impls on the values nested inside.
+    pub(super) fn compare_hooked(&mut self, a: &Value<'p>, b: &Value<'p>, eq_only: bool) -> R<Option<Ordering>> {
+        let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Option<Ordering>> {
+            for (x, y) in xs.iter().zip(ys) {
+                match m.compare_hooked(x, y, eq_only)? {
+                    Some(Ordering::Equal) => {}
+                    other => return Ok(other),
+                }
+            }
+            Ok(Some(xs.len().cmp(&ys.len())))
+        };
+        match (a, b) {
+            (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && (self.core.contains_key(&(*t1, CoreTrait::Eq)) || self.core.contains_key(&(*t1, CoreTrait::Ord))) => {
+                let prog = self.prog;
+                if eq_only {
+                    if let Some(f) = self.core.get(&(*t1, CoreTrait::Eq)).copied() {
+                        let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
+                        // Unequal values have no order here: only `==`/`!=` ask.
+                        return Ok(Some(if matches!(r, Value::Bool(true)) { Ordering::Equal } else { Ordering::Less }));
+                    }
+                }
+                match self.core.get(&(*t1, CoreTrait::Ord)).copied() {
+                    Some(f) => match self.call_nested(f, vec![a.clone(), b.clone()])? {
+                        Value::Ctor(ot, tag, _) => {
+                            let name = prog.types.get(ot.index()).and_then(|t| t.ctors.get(tag as usize)).map(|c| c.name.as_str()).unwrap_or("");
+                            Ok(Some(match name {
+                                "Less" => Ordering::Less,
+                                "Greater" => Ordering::Greater,
+                                _ => Ordering::Equal,
+                            }))
+                        }
+                        _ => Ok(compare(a, b, false)),
+                    },
+                    None => Ok(compare(a, b, false)),
+                }
+            }
+            (Value::Ctor(ty, _, _), Value::Ctor(..)) if is_unordered(*ty) => Ok(compare(a, b, false)),
+            (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
+                if t1 != t2 {
+                    return Ok(Some(t1.cmp(t2)));
+                }
+                seq(self, f1, f2)
+            }
+            (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
+            (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
+            (Value::Record(xs), Value::Record(ys)) => {
+                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                seq(self, &xv, &yv)
+            }
+            _ => Ok(compare(a, b, false)),
+        }
+    }
+
+    /// `cmp` with hand-written `Ord` impls nested inside the values: the
+    /// NumPy total order at the leaves, the impls where a type has one.
+    pub(super) fn total_cmp_hooked(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<Ordering> {
+        let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Ordering> {
+            for (x, y) in xs.iter().zip(ys) {
+                match m.total_cmp_hooked(x, y)? {
+                    Ordering::Equal => {}
+                    other => return Ok(other),
+                }
+            }
+            Ok(xs.len().cmp(&ys.len()))
+        };
+        match (a, b) {
+            (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Ord)) => {
+                let o = self.compare_hooked(a, b, false)?;
+                Ok(o.unwrap_or(Ordering::Equal))
+            }
+            (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
+                if t1 != t2 {
+                    return Ok(t1.cmp(t2));
+                }
+                seq(self, f1, f2)
+            }
+            (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
+            (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
+            (Value::Record(xs), Value::Record(ys)) => {
+                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                seq(self, &xv, &yv)
+            }
+            _ => Ok(key_cmp(a, b)),
+        }
+    }
+
+    pub(crate) fn init_globals(&mut self) -> R<()> {
+        let prog = self.prog;
+        self.globals = vec![None; prog.globals.len()];
+        for g in &prog.globals {
+            let v = self.call(g.init, Vec::new())?;
+            if let Some(slot) = self.globals.get_mut(g.id.index()) {
+                *slot = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `func(args)` to completion on a fresh stack.
+    pub(crate) fn call(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
+        self.stack.clear();
+        let r = self.enter(func, args).and_then(|s| self.run(s));
+        self.stack.clear();
+        self.env.clear();
+        r
+    }
+
+    fn run(&mut self, mut step: Step<'p>) -> R<Value<'p>> {
+        loop {
+            let r = match step {
+                Step::Eval(e) => {
+                    self.stats.steps += 1;
+                    let r = self.eval(e);
+                    if let Some(g) = self.uninit_read.take() {
+                        Err(self.uninit_global(g))
+                    } else {
+                        r
+                    }
+                }
+                Step::Return(v) => match self.stack.pop() {
+                    None => return Ok(v),
+                    Some(f) => self.pop_frame(f, v),
+                },
+            };
+            step = match r {
+                Ok(s) => s,
+                Err(e) => return Err(self.unwind(e)),
+            };
+        }
+    }
+
+    /// Deliver `v` to the frame `f` just popped.
+    fn pop_frame(&mut self, f: Frame<'p>, v: Value<'p>) -> R<Step<'p>> {
+        match f {
+            Frame::Let { var, body, env, func, tail } => {
+                if let Some(env) = env {
+                    self.env = env;
+                    self.func = func;
+                }
+                self.tail = tail;
+                self.bind(var, v);
+                Ok(Step::Eval(body))
+            }
+            Frame::Handler(h) => {
+                // The handled computation returned normally: `finally`
+                // (once), then the `return` clause outside the handler.
+                let then = match &h.caps.ret {
+                    Some((f, caps)) => {
+                        let mut args = caps.clone();
+                        args.push(v);
+                        if let Some(s) = h.state.clone() {
+                            args.push(s);
+                        }
+                        Then::Call(*f, args)
+                    }
+                    None => Then::Return(v),
+                };
+                match h.fin {
+                    Some(fin) if !fin.done.get() => {
+                        fin.done.set(true);
+                        self.drain(vec![(fin, h.state)], then)
+                    }
+                    _ => self.then(then),
+                }
+            }
+            Frame::Loop { id, var, body, after, tail } => {
+                // The body finished an iteration normally: the next one.
+                self.stack.push(Frame::Loop { id, var, body, after, tail });
+                self.tail = false;
+                Ok(Step::Eval(body))
+            }
+            Frame::Mask(_) | Frame::Dup(_) => Ok(Step::Return(v)),
+            Frame::Drain { pending, then } => self.drain(pending, then),
+            Frame::ClauseEnd(k) => {
+                if k.state.get() == ContState::Live {
+                    k.state.set(ContState::Unwound);
+                    let frames = std::mem::take(&mut *k.frames.borrow_mut());
+                    let mut fins = Vec::new();
+                    collect_fins(&frames, &mut fins);
+                    drop(frames);
+                    // `collect_fins` lists bottom to top; the innermost runs first.
+                    self.drain(fins, Then::Return(v))
+                } else {
+                    Ok(Step::Return(v))
+                }
+            }
+        }
+    }
+
+    /// Run the pending `finally` clauses (last entry first), then `then`.
+    fn drain(&mut self, mut pending: Vec<Fin<'p>>, then: Then<'p>) -> R<Step<'p>> {
+        match pending.pop() {
+            None => self.then(then),
+            Some((fin, state)) => {
+                self.stack.push(Frame::Drain { pending, then });
+                let mut args = fin.caps.clone();
+                if let Some(s) = state {
+                    args.push(s);
+                }
+                self.enter(fin.func, args)
+            }
+        }
+    }
+
+    fn then(&mut self, then: Then<'p>) -> R<Step<'p>> {
+        match then {
+            Then::Return(v) => Ok(Step::Return(v)),
+            Then::Call(f, args) => self.enter(f, args),
+        }
+    }
+
+    /// A trap unwinds the whole stack: every pending `finally` still runs
+    /// (innermost first, each on its own stack); the first error wins.
+    fn unwind(&mut self, err: EvalError) -> EvalError {
+        let frames = std::mem::take(&mut self.stack);
+        self.pending_ev.clear();
+        let mut fins = Vec::new();
+        collect_fins(&frames, &mut fins);
+        drop(frames);
+        while let Some((fin, state)) = fins.pop() {
+            let mut args = fin.caps.clone();
+            if let Some(s) = state {
+                args.push(s);
+            }
+            // A trap in a `finally` is dropped: the first error wins.
+            let _ = self.enter(fin.func, args).and_then(|s| self.run(s));
+            self.stack.clear();
+        }
+        err
+    }
+
+    // ---- errors ---------------------------------------------------------
+
+    pub(super) fn trap(&self, category: TrapCategory, code: &str, message: impl Into<String>) -> EvalError {
+        let f = self.prog.functions.get(self.func.index());
+        EvalError { category, code: code.to_string(), message: message.into(), source: f.map(|f| f.source), span: f.map(|f| f.span), is_unhandled_throw: false }
+    }
+
+    fn uninit_global(&self, g: GlobalId) -> EvalError {
+        let name = self.prog.globals.get(g.index()).map(|g| g.name.as_str()).unwrap_or("?");
+        self.trap(TrapCategory::Internal, "E_TRAP_UNINIT_GLOBAL", format!("the top-level constant `{}` was read before its initializer finished", name))
+    }
+
+    pub(super) fn internal(&self, message: impl Into<String>) -> EvalError {
+        self.trap(TrapCategory::Internal, "E_TRAP_INTERNAL", format!("internal evaluator error: {}", message.into()))
+    }
+
+    // ---- locals ---------------------------------------------------------
+
+    fn bind(&mut self, var: LocalId, v: Value<'p>) {
+        if let Some(slot) = self.env.get_mut(var.index()) {
+            *slot = v;
+        }
+    }
+
+    fn atom(&self, a: &Atom) -> Value<'p> {
+        match a {
+            Atom::Local(l) => self.env.get(l.index()).cloned().unwrap_or_default(),
+            Atom::Global(g) => match self.globals.get(g.index()) {
+                Some(Some(v)) => v.clone(),
+                _ => {
+                    self.uninit_read.set(Some(*g));
+                    Value::Unit
+                }
+            },
+            Atom::Int(n) => Value::Int(*n),
+            Atom::Float(x) => Value::Float(*x),
+            Atom::Bool(b) => Value::Bool(*b),
+            Atom::Str(s) => Value::Str(Rc::from(s.as_str())),
+            Atom::Unit => Value::Unit,
+        }
+    }
+
+    /// An operand: moved out of the activation at its last use.
+    pub(super) fn arg(&mut self, a: &Atom, mv: Option<&[u32]>) -> Value<'p> {
+        if let (Atom::Local(l), Some(m)) = (a, mv) {
+            if m.contains(&l.0) {
+                if let Some(slot) = self.env.get_mut(l.index()) {
+                    return std::mem::take(slot);
+                }
+            }
+        }
+        self.atom(a)
+    }
+
+    fn args(&mut self, xs: &[Atom], mv: Option<&[u32]>) -> Vec<Value<'p>> {
+        xs.iter().map(|a| self.arg(a, mv)).collect()
+    }
+
+    // ---- control --------------------------------------------------------
+
+    fn enter(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Step<'p>> {
+        let prog = self.prog;
+        let Some(f) = prog.functions.get(func.index()) else {
+            return Err(self.internal(format!("call to unknown function {}", func.0)));
+        };
+        if f.captures.len() + f.params.len() != args.len() {
+            return Err(self.internal(format!("`{}` expects {} arguments, got {}", f.name, f.captures.len() + f.params.len(), args.len())));
+        }
+        let mut env = vec![Value::Poison; f.num_locals as usize];
+        for ((l, _), v) in f.captures.iter().chain(&f.params).zip(args) {
+            if let Some(slot) = env.get_mut(l.index()) {
+                *slot = v;
+            }
+        }
+        self.env = env;
+        self.func = func;
+        self.tail = true;
+        self.stats.calls += 1;
+        Ok(Step::Eval(&f.body))
+    }
+
+    /// Suspend the current activation until the pending value arrives.
+    fn push_ret(&mut self, var: LocalId, body: &'p IrExpr) {
+        let env = std::mem::take(&mut self.env);
+        self.stack.push(Frame::Let { var, body, env: Some(env), func: self.func, tail: self.tail });
+        self.stack.append(&mut self.pending_ev);
+    }
+
+    /// Unwind nested-expression frames of the current activation to loop
+    /// `id`; then leave it with `value` (`break`) or start its next
+    /// iteration (`continue`).
+    fn break_to(&mut self, id: u32, value: Option<Value<'p>>) -> R<Step<'p>> {
+        loop {
+            match self.stack.pop() {
+                Some(Frame::Let { env: None, .. }) => {}
+                Some(Frame::Loop { id: lid, var, body, after, tail }) if lid == id => {
+                    return match value {
+                        Some(v) => {
+                            self.tail = tail;
+                            self.bind(var, v);
+                            Ok(Step::Eval(after))
+                        }
+                        None => {
+                            self.stack.push(Frame::Loop { id, var, body, after, tail });
+                            self.tail = false;
+                            Ok(Step::Eval(body))
+                        }
+                    };
+                }
+                Some(Frame::Loop { .. }) => {}
+                _ => return Err(self.internal(format!("break/continue of loop {} outside it", id))),
+            }
+        }
+    }
+
+    fn eval(&mut self, e: &'p IrExpr) -> R<Step<'p>> {
+        match e {
+            IrExpr::Atom(a) => Ok(Step::Return(self.atom(a))),
+            IrExpr::Let { var, rhs, body, .. } => self.eval_let(*var, rhs, body),
+            IrExpr::Switch { scrut, arms, default, .. } => {
+                let v = self.atom(scrut);
+                for arm in arms {
+                    let hit = match (&arm.pat, &v) {
+                        (SwitchPat::Ctor { tag, .. }, Value::Ctor(_, t, fields)) => {
+                            if t == tag {
+                                for ((l, _), fv) in arm.bindings.iter().zip(fields.iter()) {
+                                    self.bind(*l, fv.clone());
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        (SwitchPat::Int(n), Value::Int(m)) => n == m,
+                        (SwitchPat::Float(x), Value::Float(y)) => x == y,
+                        (SwitchPat::Str(s), Value::Str(t)) => s.as_str() == &**t,
+                        (SwitchPat::Bool(b), Value::Bool(c)) => b == c,
+                        _ => return Err(self.internal("switch on a value of the wrong shape")),
+                    };
+                    if hit {
+                        return Ok(Step::Eval(&arm.body));
+                    }
+                }
+                match default {
+                    Some(d) => Ok(Step::Eval(d)),
+                    None => Err(self.internal("no switch arm matched")),
+                }
+            }
+            IrExpr::Trap { message, source, span } => {
+                // `d[k]` of a missing key is a user-reachable failure with
+                // its own category (Fable #5); every other IR `Trap` marks
+                // code a checked program cannot reach.
+                let mut err = if message.starts_with(KEY_ERROR_PREFIX) {
+                    self.trap(TrapCategory::Key, "E_KEY_NOT_FOUND", message.clone())
+                } else {
+                    self.trap(TrapCategory::Internal, "E_TRAP", message.clone())
+                };
+                if *span != Span::DUMMY {
+                    err.source = Some(*source);
+                    err.span = Some(*span);
+                }
+                Err(err)
+            }
+            IrExpr::Hole { name, ty, source, span } => Err(EvalError {
+                category: TrapCategory::Hole,
+                code: "E_HOLE".into(),
+                message: format!("The program reached the typed hole `?{}`, which still needs a value of type `{}`.", name, type_name(self.prog, ty)),
+                source: Some(*source),
+                span: Some(*span),
+                is_unhandled_throw: false,
+            }),
+        }
+    }
+
+    fn eval_let(&mut self, var: LocalId, rhs: &'p IrRhs, body: &'p IrExpr) -> R<Step<'p>> {
+        let tail_ret = self.tail && self.pending_ev.is_empty() && matches!(body, IrExpr::Atom(Atom::Local(l)) if *l == var);
+        self.eval_rhs(var, rhs, body, tail_ret)
+    }
+
+    fn eval_rhs(&mut self, var: LocalId, rhs: &'p IrRhs, body: &'p IrExpr, tail_ret: bool) -> R<Step<'p>> {
+        let moves = self.moves;
+        let mv = moves.get(rhs);
+        let v = match rhs {
+            IrRhs::Atom(a) => self.arg(a, mv),
+            IrRhs::Construct { ty, tag, args } => {
+                if args.is_empty() {
+                    Value::Ctor(*ty, *tag, self.empty.clone())
+                } else {
+                    self.stats.allocs += 1;
+                    let fields = self.args(args, mv);
+                    Value::Ctor(*ty, *tag, Rc::from(fields))
+                }
+            }
+            IrRhs::Tuple(xs) => {
+                self.stats.allocs += 1;
+                let xs = self.args(xs, mv);
+                Value::Tuple(Rc::from(xs))
+            }
+            IrRhs::Record(fs) => {
+                self.stats.allocs += 1;
+                let fields: Vec<(&'p str, Value<'p>)> = fs.iter().map(|(n, a)| (n.as_str(), self.arg(a, mv))).collect();
+                Value::Record(Rc::from(fields))
+            }
+            IrRhs::RecordUpdate { base, fields } => {
+                self.stats.allocs += 1;
+                let Value::Record(old) = self.arg(base, mv) else { return Err(self.internal("record update on a non-record")) };
+                let mut new: Vec<(&'p str, Value<'p>)> = old.to_vec();
+                for (label, a) in fields {
+                    let v = self.arg(a, mv);
+                    match new.iter_mut().find(|(n, _)| *n == label.as_str()) {
+                        Some(slot) => slot.1 = v,
+                        None => return Err(self.internal(format!("record has no field `{}`", label))),
+                    }
+                }
+                Value::Record(Rc::from(new))
+            }
+            IrRhs::ArrayLit(xs) => {
+                self.stats.allocs += 1;
+                Value::Array(Rc::new(self.args(xs, mv)))
+            }
+            IrRhs::FieldGet { base, field } => {
+                let b = self.arg(base, mv);
+                match (&b, field) {
+                    (Value::Tuple(xs), Field::Index(i)) => xs.get(*i as usize).cloned().ok_or_else(|| self.internal("tuple index out of range"))?,
+                    (Value::Record(fs), Field::Label(l)) => fs.iter().find(|(n, _)| *n == l.as_str()).map(|(_, v)| v.clone()).ok_or_else(|| self.internal(format!("record has no field `{}`", l)))?,
+                    (Value::Ctor(_, _, fs), Field::Ctor(i)) => fs.get(*i as usize).cloned().ok_or_else(|| self.internal("constructor field out of range"))?,
+                    _ => return Err(self.internal("field access on a value of the wrong shape")),
+                }
+            }
+            IrRhs::MakeClosure { func, captures } => {
+                self.stats.allocs += 1;
+                let captures = self.args(captures, mv);
+                Value::Closure(Rc::new(ClosureValue { func: *func, captures }))
+            }
+            IrRhs::Builtin { op, args, .. } => self.builtin(*op, args, mv)?,
+            IrRhs::ContractCheck { kind, cond, message, source, blame, proved, .. } => match self.atom(cond) {
+                Value::Bool(true) => Value::Unit,
+                Value::Bool(false) => {
+                    let code = match kind {
+                        _ if *proved => "E_PROVER_SOUNDNESS_BUG",
+                        ContractKind::Requires => "E_CONTRACT_REQUIRES",
+                        ContractKind::Ensures => "E_CONTRACT_ENSURES",
+                        ContractKind::Assert => "E_CONTRACT_ASSERT",
+                        ContractKind::Decreases => "E_CONTRACT_DECREASES",
+                        ContractKind::Invariant => "E_CONTRACT_INVARIANT",
+                    };
+                    let message = if *proved { format!("{} (this check was statically proved, so the prover is unsound here; please report it)", message) } else { message.clone() };
+                    return Err(EvalError { category: TrapCategory::Contract(*kind), code: code.into(), message, source: Some(*source), span: Some(*blame), is_unhandled_throw: false });
+                }
+                _ => return Err(self.internal("contract condition is not a Bool")),
+            },
+            IrRhs::CallDirect { func, args } => {
+                let argv = self.args(args, mv);
+                if !tail_ret {
+                    self.push_ret(var, body);
+                }
+                return self.enter(*func, argv);
+            }
+            IrRhs::CallIndirect { callee, args } => {
+                let Value::Closure(c) = self.arg(callee, mv) else { return Err(self.internal("call of a non-function")) };
+                let mut argv = c.captures.clone();
+                argv.extend(self.args(args, mv));
+                if !tail_ret {
+                    self.push_ret(var, body);
+                }
+                return self.enter(c.func, argv);
+            }
+            IrRhs::Perform { effect, op, args, effect_args, target } => {
+                let argv = self.args(args, mv);
+                let target = target.as_ref().map(|t| self.arg(t, mv));
+                return self.perform(var, body, *effect, *op, effect_args, target, argv, tail_ret);
+            }
+            IrRhs::Handle(h) => return self.handle(var, body, h, mv, tail_ret),
+            IrRhs::Resume { k, args } => {
+                let kv = self.arg(k, mv);
+                let argv = self.args(args, mv);
+                return self.resume(var, body, kv, argv, tail_ret);
+            }
+            IrRhs::Expr(inner) => {
+                self.stack.push(Frame::Let { var, body, env: None, func: self.func, tail: self.tail });
+                self.stack.append(&mut self.pending_ev);
+                self.tail = false;
+                return Ok(Step::Eval(inner));
+            }
+            IrRhs::Loop { id, body: lb } => {
+                self.stack.push(Frame::Loop { id: *id, var, body: lb, after: body, tail: self.tail });
+                self.tail = false;
+                return Ok(Step::Eval(lb));
+            }
+            IrRhs::Assign { var: target, value } => {
+                let v = self.arg(value, mv);
+                self.bind(*target, v);
+                Value::Unit
+            }
+            IrRhs::Break { id, value } => {
+                let v = self.arg(value, mv);
+                return self.break_to(*id, Some(v));
+            }
+            IrRhs::Continue { id } => return self.break_to(*id, None),
+            IrRhs::Mask { label, body: inner } | IrRhs::Dup { label, body: inner } => {
+                if matches!(**inner, IrRhs::CallDirect { .. } | IrRhs::CallIndirect { .. } | IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::Mask { .. } | IrRhs::Dup { .. }) {
+                    self.pending_ev.push(if matches!(rhs, IrRhs::Mask { .. }) { Frame::Mask(label) } else { Frame::Dup(label) });
+                    return self.eval_rhs(var, inner, body, false);
+                }
+                return self.eval_rhs(var, inner, body, tail_ret);
+            }
+        };
+        self.bind(var, v);
+        Ok(Step::Eval(body))
+    }
+
+    fn handle(&mut self, var: LocalId, body: &'p IrExpr, h: &'p Handler, mv: Option<&[u32]>, tail_ret: bool) -> R<Step<'p>> {
+        let state = h.state.as_ref().map(|(_, a)| self.arg(a, mv));
+        let ret = h.ret.as_ref().map(|c| (c.func, self.args(&c.captures, mv)));
+        let mut clauses = Vec::with_capacity(h.clauses.len());
+        for c in &h.clauses {
+            clauses.push((c.handler.func, self.args(&c.handler.captures, mv)));
+        }
+        let fin = match &h.finally {
+            Some(c) => Some(Rc::new(FinState { func: c.func, caps: self.args(&c.captures, mv), done: std::cell::Cell::new(false) })),
+            None => None,
+        };
+        let mut body_caps = self.args(&h.body.captures, mv);
+        if !tail_ret {
+            self.push_ret(var, body);
+        }
+        self.next_prompt += 1;
+        self.stats.handlers += 1;
+        let prompt = self.next_prompt;
+        self.stack.push(Frame::Handler(HandlerFrame { prompt, effect: h.effect, args: &h.effect_args, scoped: h.scoped, caps: Rc::new(HandlerCaps { ret, clauses }), state, fin }));
+        if h.scoped {
+            body_caps.push(Value::Prompt(prompt));
+        }
+        self.enter(h.body.func, body_caps)
+    }
+
+    /// The handler a perform of `(effect, args)` reaches: the innermost
+    /// matching ambient handler, after the pending `Mask` skips (each
+    /// cancelled by a `Dup` above it) pass over handlers.
+    fn find_handler(&self, effect: EffectIdx, args: &[IrType]) -> Option<usize> {
+        let mut skip = 0u32;
+        let mut look = |f: &Frame<'p>| -> bool {
+            match f {
+                Frame::Mask(k) if k.matches(effect, args) => skip += 1,
+                Frame::Dup(k) if k.matches(effect, args) => skip = skip.saturating_sub(1),
+                Frame::Handler(h) if !h.scoped && h.effect == effect && type_args_match(h.args, args) => {
+                    if skip == 0 {
+                        return true;
+                    }
+                    skip -= 1;
+                }
+                _ => {}
+            }
+            false
+        };
+        for f in self.pending_ev.iter().rev() {
+            look(f);
+        }
+        (0..self.stack.len()).rev().find(|&i| look(&self.stack[i]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn perform(&mut self, var: LocalId, body: &'p IrExpr, effect: EffectIdx, op: u32, effect_args: &'p [IrType], target: Option<Value<'p>>, args: Vec<Value<'p>>, tail_ret: bool) -> R<Step<'p>> {
+        self.stats.performs += 1;
+        let prog = self.prog;
+        let Some(e) = prog.effects.get(effect.index()) else { return Err(self.internal("unknown effect")) };
+        let opname = e.ops.get(op as usize).map(|o| o.name.as_str()).unwrap_or("?");
+        let found = match &target {
+            None => self.find_handler(effect, effect_args),
+            Some(Value::Prompt(p)) => {
+                let found = self.stack.iter().rposition(|f| matches!(f, Frame::Handler(h) if h.prompt == *p));
+                if found.is_none() {
+                    self.pending_ev.clear();
+                    return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", format!("`{}.{}` was performed through a handle whose handler has already returned.", e.name, opname)));
+                }
+                found
+            }
+            Some(Value::Dir(d)) => {
+                self.pending_ev.clear();
+                let d = d.clone();
+                let v = self.dir_op(&d, opname, args)?;
+                self.bind(var, v);
+                return Ok(Step::Eval(body));
+            }
+            Some(_) => return Err(self.internal("perform through a value that is not a handle")),
+        };
+        let Some(i) = found else {
+            self.pending_ev.clear();
+            if e.host {
+                let v = self.host_op(e, op, args)?;
+                self.bind(var, v);
+                return Ok(Step::Eval(body));
+            }
+            let base = e.name.rsplit("::").next().unwrap_or(&e.name);
+            if base == "Throw" && opname == "throw" {
+                let shown = args.first().map(|v| match v {
+                    Value::Str(s) => s.to_string(),
+                    v => show(prog, v),
+                });
+                let mut err = self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_THROW", format!("Uncaught error: {}", shown.unwrap_or_default()));
+                err.is_unhandled_throw = true;
+                return Err(err);
+            }
+            return Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("`{}.{}` was performed, but no handler for `{}` is installed.", e.name, opname, e.name)));
+        };
+        if !tail_ret {
+            self.push_ret(var, body);
+        }
+        let frames = self.stack.split_off(i);
+        let (func, mut argv, state) = match &frames[0] {
+            Frame::Handler(h) => match h.caps.clauses.get(op as usize) {
+                Some((f, caps)) => (*f, caps.clone(), h.state.clone()),
+                None => return Err(self.internal("handler has no clause for this operation")),
+            },
+            _ => return Err(self.internal("continuation does not start at a handler")),
+        };
+        let multi = e.ops.get(op as usize).is_some_and(|o| o.multi);
+        // A one-shot continuation always gets a `ClauseEnd`: when the clause
+        // returns without resuming it, it is unwound (running any `finally`
+        // clauses it holds), so resuming it later — after it escaped the
+        // clause — traps `E_PROMPT_EXITED` instead of re-entering a handler
+        // that has already returned (Sol H4). A `multi` continuation is only
+        // tracked when it holds `finally` clauses.
+        let track = !multi || has_fins(&frames);
+        let k = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi, state: std::cell::Cell::new(ContState::Live) });
+        if track {
+            self.stack.push(Frame::ClauseEnd(k.clone()));
+        }
+        argv.extend(args);
+        argv.push(Value::Cont(k));
+        if let Some(s) = state {
+            argv.push(s);
+        }
+        self.enter(func, argv)
+    }
+
+    fn resume(&mut self, var: LocalId, body: &'p IrExpr, k: Value<'p>, mut args: Vec<Value<'p>>, tail_ret: bool) -> R<Step<'p>> {
+        let Value::Cont(c) = k else { return Err(self.internal("resume of a non-continuation")) };
+        if args.is_empty() || args.len() > 2 {
+            return Err(self.internal("resume takes a value and an optional state"));
+        }
+        match c.state.get() {
+            ContState::Used if !c.multi => {
+                return Err(self.trap(TrapCategory::Continuation, "E_ONESHOT_VIOLATED", "A one-shot continuation was resumed a second time. Only an operation declared `multi` may resume its continuation more than once."));
+            }
+            ContState::Unwound => {
+                return Err(self.trap(TrapCategory::Continuation, "E_PROMPT_EXITED", "A continuation was resumed after the handler clause that captured it returned (any `finally` clauses it held already ran)."));
+            }
+            _ => {}
+        }
+        let new_state = if args.len() == 2 { args.pop() } else { None };
+        let v = args.pop().unwrap_or_default();
+        if tail_ret {
+            // A tail resume makes the clause's own `ClauseEnd` a no-op.
+            if let Some(Frame::ClauseEnd(top)) = self.stack.last() {
+                if Rc::ptr_eq(top, &c) {
+                    self.stack.pop();
+                }
+            }
+        } else {
+            self.push_ret(var, body);
+        }
+        self.stats.resumes += 1;
+        c.state.set(ContState::Used);
+        // One-shot continuations are moved out; a multi-shot one is copied
+        // unless this is its last reference.
+        let mut frames = if c.multi && Rc::strong_count(&c) > 1 { c.frames.borrow().clone() } else { std::mem::take(&mut *c.frames.borrow_mut()) };
+        match frames.first_mut() {
+            Some(Frame::Handler(h)) => {
+                if let Some(s) = new_state {
+                    h.state = Some(s);
+                }
+            }
+            _ => return Err(self.internal("continuation does not start at a handler")),
+        }
+        self.stack.extend(frames);
+        Ok(Step::Return(v))
+    }
+
+}

@@ -1,0 +1,355 @@
+//! Host environment abstraction (`HostEnv`), real-process `StdHost`,
+//! hermetic `CaptureHost`, `SplitMix64` RNG, and confined directory capability
+//! handles wrapping [`crate::os_fs`].
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+
+use crate::eval::DEFAULT_SEED;
+
+/// A directory capability: read-only or writable, confined beneath its root
+/// by [`crate::os_fs`] (no `..`, no symlinks, no mount crossings).
+pub enum DirValue {
+    Read(crate::os_fs::ReadDir),
+    Write(crate::os_fs::WriteDir),
+}
+
+impl fmt::Debug for DirValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DirValue::Read(_) => write!(f, "<ReadDir>"),
+            DirValue::Write(_) => write!(f, "<WriteDir>"),
+        }
+    }
+}
+
+/// Evaluator counters, reported by `RuntimeStats.bench_report_stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvalStats {
+    /// Machine steps (IR expressions evaluated).
+    pub steps: u64,
+    pub calls: u64,
+    /// Heap values built (constructors with fields, tuples, records, arrays, closures).
+    pub allocs: u64,
+    pub performs: u64,
+    pub resumes: u64,
+    pub handlers: u64,
+}
+
+impl EvalStats {
+    pub(crate) fn since(&self, mark: &EvalStats) -> EvalStats {
+        EvalStats {
+            steps: self.steps - mark.steps,
+            calls: self.calls - mark.calls,
+            allocs: self.allocs - mark.allocs,
+            performs: self.performs - mark.performs,
+            resumes: self.resumes - mark.resumes,
+            handlers: self.handlers - mark.handlers,
+        }
+    }
+
+    /// One line: `[stats label] mode=eval steps=… calls=… …`.
+    pub fn report_line(&self, label: &str) -> String {
+        format!(
+            "[stats {}] mode=eval (reference evaluator; reuse counters need --native) steps={} calls={} allocs={} performs={} resumes={} handlers={}",
+            label, self.steps, self.calls, self.allocs, self.performs, self.resumes, self.handlers
+        )
+    }
+}
+
+/// The `std::IoErrorKind` of a failed file operation (constructor tags in
+/// declaration order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoKind {
+    NotFound,
+    PermissionDenied,
+    PathEscape,
+    AlreadyExists,
+    InvalidInput,
+    Other,
+}
+
+impl IoKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            IoKind::NotFound => "NotFound",
+            IoKind::PermissionDenied => "PermissionDenied",
+            IoKind::PathEscape => "PathEscape",
+            IoKind::AlreadyExists => "AlreadyExists",
+            IoKind::InvalidInput => "InvalidInput",
+            IoKind::Other => "Other",
+        }
+    }
+
+    pub(crate) fn tag(self) -> u32 {
+        self as u32
+    }
+}
+
+/// A failed host file operation, surfaced to the program as `Err(IoError)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostIoError {
+    pub kind: IoKind,
+    pub message: String,
+}
+
+impl HostIoError {
+    pub fn from_io(e: &std::io::Error, message: String) -> HostIoError {
+        use std::io::ErrorKind as K;
+        let kind = match e.kind() {
+            K::NotFound => IoKind::NotFound,
+            K::PermissionDenied => IoKind::PermissionDenied,
+            K::AlreadyExists => IoKind::AlreadyExists,
+            K::InvalidInput | K::InvalidData => IoKind::InvalidInput,
+            _ => IoKind::Other,
+        };
+        HostIoError { kind, message }
+    }
+
+    /// A confined-directory failure on `path`: a path that leaves the
+    /// directory (`..`, an absolute path, a symlink or mount crossing) is
+    /// `PathEscape`.
+    pub fn from_os_fs(e: &crate::os_fs::OsFsError, path: &str) -> HostIoError {
+        use crate::os_fs::OsFsErrorKind as K;
+        let kind = match e.kind {
+            K::InvalidPath if path.starts_with('/') || path.split('/').any(|c| c == "..") => IoKind::PathEscape,
+            K::SymlinkEscape | K::MountCrossing => IoKind::PathEscape,
+            K::InvalidPath => IoKind::InvalidInput,
+            K::NotFound => IoKind::NotFound,
+            K::PermissionDenied => IoKind::PermissionDenied,
+            K::AlreadyExists => IoKind::AlreadyExists,
+            K::IsDirectory | K::NotDirectory | K::Unsupported | K::Other(_) => IoKind::Other,
+        };
+        HostIoError { kind, message: e.message.clone() }
+    }
+}
+
+/// The world outside the program: what unhandled host operations do.
+pub trait HostEnv: Send {
+    fn println(&mut self, s: &str);
+    fn print(&mut self, s: &str);
+    /// Text for standard error (`Stderr.eprint`; `eprintln` adds the
+    /// newline). Defaults to the process's standard error.
+    fn eprint(&mut self, s: &str) {
+        use std::io::Write;
+        let _ = write!(std::io::stderr().lock(), "{}", s);
+    }
+    /// One line of input without its terminator (`\n`, and one `\r` before
+    /// it or before end of input), or an error for unreadable or non-UTF-8
+    /// input (the evaluator traps on it, like the native runtime).
+    fn read_line(&mut self) -> Result<String, String>;
+    fn bench_reset_stats(&mut self) {}
+    /// `stats` counts from the last `bench_reset_stats` (or program start).
+    fn bench_report_stats(&mut self, label: &str, stats: &EvalStats);
+    /// A failure becomes the program's `Err(IoError)` (never a trap).
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError>;
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError>;
+    fn now_ms(&mut self) -> i64;
+    /// Uniform in `[0, 1)`.
+    fn uniform(&mut self) -> f64;
+    /// Uniform in `[lo, hi]` (`lo <= hi` is checked by the evaluator).
+    fn rand_int(&mut self, lo: i64, hi: i64) -> i64;
+}
+
+/// SplitMix64: the generator behind host randomness and property tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitMix64(pub u64);
+
+impl SplitMix64 {
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `[0, 1)`.
+    pub fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
+    /// Uniform in `[0, n)` (`0` when `n == 0`).
+    pub fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next_u64() % n
+        }
+    }
+
+    /// Uniform in `[lo, hi]`.
+    pub fn range_i64(&mut self, lo: i64, hi: i64) -> i64 {
+        if lo >= hi {
+            return lo;
+        }
+        let span = (hi as i128 - lo as i128 + 1) as u128;
+        if span > u64::MAX as u128 {
+            return self.next_u64() as i64;
+        }
+        (lo as i128 + (self.next_u64() as u128 % span) as i128) as i64
+    }
+}
+
+/// The real process: stdout, stdin, the file system, the wall clock and a
+/// time-seeded generator. Stats lines go to stderr.
+pub struct StdHost {
+    rng: SplitMix64,
+}
+
+impl StdHost {
+    pub fn new() -> StdHost {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)) }
+    }
+}
+
+impl Default for StdHost {
+    fn default() -> Self {
+        StdHost::new()
+    }
+}
+
+impl HostEnv for StdHost {
+    fn println(&mut self, s: &str) {
+        use std::io::Write;
+        let out = std::io::stdout();
+        let mut l = out.lock();
+        let _ = writeln!(l, "{}", s);
+    }
+
+    fn print(&mut self, s: &str) {
+        use std::io::Write;
+        let out = std::io::stdout();
+        let mut l = out.lock();
+        let _ = write!(l, "{}", s);
+        let _ = l.flush();
+    }
+
+    fn read_line(&mut self) -> Result<String, String> {
+        use std::io::{BufRead, Write};
+        let _ = std::io::stdout().flush();
+        // Review F10: raw bytes up to `\n`, validated as UTF-8 (never lossily
+        // dropped), with the same terminator rule as the native runtime.
+        let mut buf = Vec::new();
+        std::io::stdin().lock().read_until(b'\n', &mut buf).map_err(|e| format!("read_line: {}", e))?;
+        line_from_bytes(buf)
+    }
+
+    fn bench_report_stats(&mut self, label: &str, stats: &EvalStats) {
+        eprintln!("{}", stats.report_line(label));
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        std::fs::read_to_string(path).map_err(|e| HostIoError::from_io(&e, format!("cannot read: {}", e)))
+    }
+
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
+        std::fs::write(path, content).map_err(|e| HostIoError::from_io(&e, format!("cannot write: {}", e)))
+    }
+
+    fn now_ms(&mut self) -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    }
+
+    fn uniform(&mut self) -> f64 {
+        self.rng.next_f64()
+    }
+
+    fn rand_int(&mut self, lo: i64, hi: i64) -> i64 {
+        self.rng.range_i64(lo, hi)
+    }
+}
+
+/// A line read by `read_line`: drop the `\n` terminator and at most one
+/// `\r` before it (or before end of input), then require UTF-8. Shared by
+/// every host so the evaluator matches the native runtime byte for byte.
+pub fn line_from_bytes(mut buf: Vec<u8>) -> Result<String, String> {
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf).map_err(|_| "read_line: the input is not valid UTF-8".to_string())
+}
+
+/// An in-memory host: captured stdout, scripted stdin, a virtual file
+/// system, a deterministic clock (advancing 1 ms per read) and a seeded
+/// generator.
+#[derive(Clone, Debug)]
+pub struct CaptureHost {
+    pub stdout: String,
+    /// Text written through `Stderr`.
+    pub stderr: String,
+    /// Lines written by `bench_report_stats`.
+    pub stats_log: Vec<String>,
+    pub stdin: VecDeque<String>,
+    pub files: BTreeMap<String, String>,
+    pub clock_ms: i64,
+    pub rng: SplitMix64,
+}
+
+impl CaptureHost {
+    pub fn new() -> CaptureHost {
+        CaptureHost { stdout: String::new(), stderr: String::new(), stats_log: Vec::new(), stdin: VecDeque::new(), files: BTreeMap::new(), clock_ms: 0, rng: SplitMix64(DEFAULT_SEED) }
+    }
+
+    pub fn with_stdin(lines: &[&str]) -> CaptureHost {
+        let mut h = CaptureHost::new();
+        h.stdin = lines.iter().map(|s| s.to_string()).collect();
+        h
+    }
+}
+
+impl Default for CaptureHost {
+    fn default() -> Self {
+        CaptureHost::new()
+    }
+}
+
+impl HostEnv for CaptureHost {
+    fn println(&mut self, s: &str) {
+        self.stdout.push_str(s);
+        self.stdout.push('\n');
+    }
+
+    fn print(&mut self, s: &str) {
+        self.stdout.push_str(s);
+    }
+
+    fn eprint(&mut self, s: &str) {
+        self.stderr.push_str(s);
+    }
+
+    fn read_line(&mut self) -> Result<String, String> {
+        line_from_bytes(self.stdin.pop_front().unwrap_or_default().into_bytes())
+    }
+
+    fn bench_report_stats(&mut self, label: &str, stats: &EvalStats) {
+        self.stats_log.push(stats.report_line(label));
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        self.files.get(path).cloned().ok_or_else(|| HostIoError { kind: IoKind::NotFound, message: "no such file".into() })
+    }
+
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
+        self.files.insert(path.to_string(), content.to_string());
+        Ok(())
+    }
+
+    fn now_ms(&mut self) -> i64 {
+        let t = self.clock_ms;
+        self.clock_ms += 1;
+        t
+    }
+
+    fn uniform(&mut self) -> f64 {
+        self.rng.next_f64()
+    }
+
+    fn rand_int(&mut self, lo: i64, hi: i64) -> i64 {
+        self.rng.range_i64(lo, hi)
+    }
+}
