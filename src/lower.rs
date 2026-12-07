@@ -3,7 +3,7 @@
 //! functions, handler bodies and clauses), decision-tree compilation of
 //! pattern matches, trait-method resolution and contract checks.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::{self, *};
 use crate::contracts::ContractStatus;
@@ -167,6 +167,10 @@ pub struct Lowerer<'r> {
     /// (binding token, instantiation) → lifted instance.
     poly_insts: HashMap<(u32, String), FnId>,
     poly_tokens: u32,
+    /// C1 handler state: each operation clause's `resume` binder → that
+    /// clause's state binder (a clause-scoped `var` threaded functionally:
+    /// `s = e` rebinds it, `resume(v)` passes its current value on).
+    resume_state: HashMap<NodeId, NodeId>,
 }
 
 impl<'r> Lowerer<'r> {
@@ -200,6 +204,7 @@ impl<'r> Lowerer<'r> {
             poly_decls: HashMap::new(),
             poly_insts: HashMap::new(),
             poly_tokens: 0,
+            resume_state: HashMap::new(),
         }
     }
 
@@ -753,8 +758,13 @@ impl<'r> Lowerer<'r> {
                     }
                     _ => None,
                 },
-                ExprKind::ResultRef => r.result_of.get(&e.id).copied(),
-                ExprKind::Resume(_) => r.resume_of.get(&e.id).copied(),
+                ExprKind::Resume(_) => {
+                    let k = r.resume_of.get(&e.id).copied();
+                    if let Some(st) = k.and_then(|k| self.resume_state.get(&k)) {
+                        refs.push(*st);
+                    }
+                    k
+                }
                 _ => None,
             };
             if let Some(b) = b {
@@ -847,11 +857,14 @@ impl<'r> Lowerer<'r> {
             ExprKind::If(c, then, els) => {
                 let mut b = Vec::new();
                 let a = self.atom(cx, c, &mut b);
+                let snap = self.state_snapshot(cx);
                 let yes = self.block_tail(cx, then, 0);
+                self.state_restore(cx, &snap);
                 let no = match els {
                     Some(x) => self.tail(cx, x),
                     None => IrExpr::Atom(Atom::Unit),
                 };
+                self.state_restore(cx, &snap);
                 wrap(b, bool_switch(a, yes, no))
             }
             ExprKind::Match(s, arms) => {
@@ -867,7 +880,9 @@ impl<'r> Lowerer<'r> {
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), l, rhs) => {
                 let mut b = Vec::new();
                 let a = self.atom(cx, l, &mut b);
+                let snap = self.state_snapshot(cx);
                 let other = self.tail(cx, rhs);
+                self.state_restore(cx, &snap);
                 let sw = if *op == BinOp::And { bool_switch(a, other, IrExpr::Atom(Atom::Bool(false))) } else { bool_switch(a, IrExpr::Atom(Atom::Bool(true)), other) };
                 wrap(b, sw)
             }
@@ -904,8 +919,45 @@ impl<'r> Lowerer<'r> {
                         }
                     }
                 }
+                Stmt::Assign { target, op, value, .. } if target.segs.is_empty() => {
+                    // C1: `s = e` / `s += e` on a handler clause's state
+                    // rebinds it for the rest of the clause (the runtime gate
+                    // lets no other assignment through).
+                    let Some(Res::Local(RLocal(st))) = r.res.get(&target.id).copied() else { continue };
+                    let ty = match cx.env.get(&st) {
+                        Some(Bind::Local(_, t)) => t.clone(),
+                        _ => self.binder_ty(cx, st),
+                    };
+                    let v = self.atom(cx, value, &mut b);
+                    let new = match op {
+                        None => v,
+                        Some(op) => {
+                            let cur = match cx.env.get(&st) {
+                                Some(Bind::Local(l, _)) => Atom::Local(*l),
+                                _ => Atom::Unit,
+                            };
+                            let sty = self.t.binder_types.get(&st).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
+                            let trn = match op {
+                                AssignOp::Add => "Add",
+                                AssignOp::Sub => "Sub",
+                                AssignOp::Mul => "Mul",
+                                AssignOp::Div => "Div",
+                            };
+                            match r.trait_named(trn) {
+                                Some(tr) => {
+                                    let fty = Ty::Fn(vec![sty.clone(), sty.clone()], Box::new(sty), Box::new(Ty::RowEmpty));
+                                    let rhs = self.method_call(cx, tr, 0, &fty, vec![cur, v], vec![ty.clone(), ty.clone()]);
+                                    self.bind_rhs(cx, rhs, ty.clone(), &mut b)
+                                }
+                                None => v,
+                            }
+                        }
+                    };
+                    let l = self.as_local(cx, new, ty.clone(), &mut b);
+                    cx.env.insert(st, Bind::Local(l, ty));
+                }
                 Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::With { pat: Some(_), .. } => {
-                    unreachable!("v0.2a statement reached lowering; resolve rejects it with E_UNSUPPORTED_V02A")
+                    unreachable!("v0.2a statement reached lowering; the runtime gate rejects it with E_UNSUPPORTED_RUNTIME")
                 }
                 Stmt::With { expr, .. } => {
                     let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
@@ -1039,11 +1091,18 @@ impl<'r> Lowerer<'r> {
             ExprKind::Bool(v) => Atom::Bool(*v),
             ExprKind::Unit => Atom::Unit,
             ExprKind::Var(_) | ExprKind::Ctor(_) => self.var_ref(cx, e, b),
-            ExprKind::ResultRef => match r.result_of.get(&e.id).and_then(|id| cx.env.get(id)) {
-                Some(Bind::Local(l, _)) => Atom::Local(*l),
-                _ => Atom::Unit,
-            },
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(_) | ExprKind::Binary(BinOp::And | BinOp::Or, ..) | ExprKind::Hole(_) => {
+                if !matches!(e.kind, ExprKind::Block(_)) && self.branch_assigns_state(e) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_UNSUPPORTED_RUNTIME",
+                            crate::span::SourceId(cx.source),
+                            e.span,
+                            "Changing the handler state inside a branch that more code follows type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).",
+                        )
+                        .with_hint("Compute the new state as a value (`s = if c { a } else { b }`), or move the code after the branch into each branch."),
+                    );
+                }
                 let ty = self.ety(cx, e);
                 let t = self.tail(cx, e);
                 self.bind_expr(cx, t, ty, b)
@@ -1153,11 +1212,6 @@ impl<'r> Lowerer<'r> {
                 let ty = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::Record(fs), ty, b)
             }
-            ExprKind::BraceEq { name, value, .. } => {
-                let a = self.atom(cx, value, b);
-                let ty = self.ety(cx, e);
-                self.bind_rhs(cx, IrRhs::Record(vec![(name.clone(), a)]), ty, b)
-            }
             ExprKind::RecordUpdate(base, fields) => {
                 let a = self.atom(cx, base, b);
                 let mut fs: Vec<(String, Atom)> = fields.iter().map(|f| (f.name.clone(), self.atom(cx, &f.value, b))).collect();
@@ -1198,7 +1252,18 @@ impl<'r> Lowerer<'r> {
                     Some(Bind::Local(l, _)) => Atom::Local(*l),
                     _ => Atom::Unit,
                 };
-                let xs = args.iter().map(|x| self.atom(cx, x, b)).collect();
+                let mut xs: Vec<Atom> = args.iter().map(|x| self.atom(cx, x, b)).collect();
+                // `resume()` is `resume(())`.
+                if xs.is_empty() {
+                    xs.push(Atom::Unit);
+                }
+                // C1: pass the clause's current state on to the continuation.
+                if let Some(st) = r.resume_of.get(&e.id).and_then(|k| self.resume_state.get(k)) {
+                    match cx.env.get(st) {
+                        Some(Bind::Local(l, _)) => xs.push(Atom::Local(*l)),
+                        _ => xs.push(Atom::Unit),
+                    }
+                }
                 let ty = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::Resume { k, args: xs }, ty, b)
             }
@@ -1566,6 +1631,51 @@ impl<'r> Lowerer<'r> {
     // -----------------------------------------------------------------------
     // Handlers
 
+    /// The current bindings of every handler-state binder (C1), so a branch
+    /// that assigns the state can be undone before lowering its sibling.
+    fn state_snapshot(&self, cx: &FnCx) -> Vec<(NodeId, Option<Bind>)> {
+        if self.resume_state.is_empty() {
+            return Vec::new();
+        }
+        let mut ids: Vec<NodeId> = self.resume_state.values().copied().filter(|id| cx.env.contains_key(id)).collect();
+        ids.sort();
+        ids.dedup();
+        ids.into_iter().map(|id| (id, cx.env.get(&id).cloned())).collect()
+    }
+
+    fn state_restore(&self, cx: &mut FnCx, snap: &[(NodeId, Option<Bind>)]) {
+        for (id, b) in snap {
+            match b {
+                Some(b) => cx.env.insert(*id, b.clone()),
+                None => cx.env.remove(id),
+            };
+        }
+    }
+
+    /// Does a branch of `e` assign a handler clause's state?
+    fn branch_assigns_state(&self, e: &Expr) -> bool {
+        if self.resume_state.is_empty() {
+            return false;
+        }
+        let r = self.r;
+        let states: HashSet<NodeId> = self.resume_state.values().copied().collect();
+        let mut found = false;
+        let mut check = |b: &Block| {
+            for s in &b.stmts {
+                if let Stmt::Assign { target, .. } = s {
+                    if let Some(Res::Local(RLocal(x))) = r.res.get(&target.id) {
+                        found |= states.contains(x);
+                    }
+                }
+            }
+        };
+        crate::totality::visit_expr(e, &mut |x: &Expr| match &x.kind {
+            ExprKind::Block(b) | ExprKind::If(_, b, _) | ExprKind::Lambda(_, b) => check(b),
+            _ => {}
+        });
+        found
+    }
+
     fn handle(&mut self, cx: &mut FnCx, e: &'r Expr, body: &'r Expr, h: &'r Handler, b: &mut Binds) -> Atom {
         let r = self.r;
         let Some(info) = self.t.handlers.get(&e.id) else { return Atom::Unit };
@@ -1580,6 +1690,11 @@ impl<'r> Lowerer<'r> {
             _ => None,
         };
         let state_ty = state.as_ref().map(|(t, _)| t.clone());
+        if h.state.is_some() {
+            for c in &h.clauses {
+                self.resume_state.insert(c.resume_id, c.state_id);
+            }
+        }
         let Some(eff) = info.effect else {
             // No operation clauses: run the body, then the return clause.
             let v = self.atom(cx, body, b);
@@ -1627,10 +1742,15 @@ impl<'r> Lowerer<'r> {
                 params.push((None, self.ir(&st)));
                 psty.push(st);
             }
-            let kty = match self.t.binder_types.get(&c.resume_id).map(|t| self.cty(cx, t)) {
+            let mut kty = match self.t.binder_types.get(&c.resume_id).map(|t| self.cty(cx, t)) {
                 Some(IrType::Fn(ps, rt)) => IrType::Cont(ps, rt),
                 _ => IrType::Cont(vec![IrType::Erased], Box::new(result_ty.clone())),
             };
+            // The surface `resume(v)` takes only the result; in Core IR the
+            // continuation also takes the clause's final state.
+            if let (IrType::Cont(ps, _), Some(st)) = (&mut kty, &state_ty) {
+                ps.push(st.clone());
+            }
             params.push((Some(c.resume_id), kty));
             if let Some(st) = &state_ty {
                 params.push((Some(c.state_id), st.clone()));
@@ -1659,11 +1779,14 @@ impl<'r> Lowerer<'r> {
     }
 
     fn arm_body(&mut self, cx: &mut FnCx, body: ArmBody<'r>) -> IrExpr {
-        match body {
+        let snap = self.state_snapshot(cx);
+        let out = match body {
             ArmBody::Expr(e) => self.tail(cx, e),
             ArmBody::Rest(blk, i) => self.block_tail(cx, blk, i),
             ArmBody::Cont(k) => k(self, cx),
-        }
+        };
+        self.state_restore(cx, &snap);
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -2240,15 +2363,26 @@ fn resume_tail(e: &Expr) -> bool {
 /// first-class continuations. Reported instead of being lowered wrongly.
 /// v0.2a surface forms that type-check but don't run yet (Wave 3): the
 /// statements of a block (and of local functions inside it).
-fn gate_stmts(b: &Block, found: &mut Vec<(Span, &'static str)>) {
+///
+/// Assigning a whole handler clause's state (`s = e`, `s += e`) runs: it is
+/// threaded through the clause into `resume` (C1). `states` holds those
+/// binders.
+fn gate_stmts(b: &Block, r: &Resolved, states: &HashSet<NodeId>, found: &mut Vec<(Span, &'static str)>) {
     for s in &b.stmts {
         match s {
             Stmt::Var { span, .. } => found.push((*span, "A `var` binding")),
-            Stmt::Assign { span, .. } => found.push((*span, "An assignment")),
+            Stmt::Assign { target, span, .. } => {
+                let state = matches!(r.res.get(&target.id), Some(Res::Local(RLocal(x))) if states.contains(x));
+                if !state {
+                    found.push((*span, "An assignment"));
+                } else if !target.segs.is_empty() {
+                    found.push((*span, "Updating part of the handler state (`s[k] = v`, `s.f = v`)"));
+                }
+            }
             Stmt::With { pat: Some(p), .. } => found.push((p.span, "`with pat <- f(...)`")),
             Stmt::Fn(f) => {
                 gate_params(&f.params, found);
-                gate_stmts(&f.body, found);
+                gate_stmts(&f.body, r, states, found);
             }
             _ => {}
         }
@@ -2278,6 +2412,25 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
             found
         })
     };
+    // Handler clause state binders (C1), whose whole-value assignment runs.
+    let mut states: HashSet<NodeId> = HashSet::new();
+    for d in &r.defs {
+        let mut collect = |e: &Expr| {
+            if let ExprKind::Handle(_, h) = &e.kind {
+                if h.state.is_some() {
+                    states.extend(h.clauses.iter().map(|c| c.state_id));
+                }
+            }
+        };
+        match &r.item(d.id).kind {
+            ItemKind::Fn(fd) => crate::totality::visit_block(&fd.body, &mut collect),
+            ItemKind::Impl(i) => i.methods.iter().for_each(|m| crate::totality::visit_block(&m.body, &mut collect)),
+            ItemKind::Test(tb) => crate::totality::visit_block(&tb.body, &mut collect),
+            ItemKind::Prop(p) => crate::totality::visit_block(&p.body, &mut collect),
+            ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut collect),
+            _ => {}
+        }
+    }
     for d in &r.defs {
         let item = r.item(d.id);
         let mut found: Vec<(Span, &'static str)> = Vec::new();
@@ -2291,7 +2444,6 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
             ExprKind::Try(_) => found.push((e.span, "Postfix `?`")),
             ExprKind::StructLit { .. } => found.push((e.span, "A struct literal")),
             ExprKind::Dict(_) => found.push((e.span, "A dict literal")),
-            ExprKind::BraceEq { .. } if r.brace_eq_assigns.contains(&e.id) => found.push((e.span, "An assignment `{ x = e }`")),
             ExprKind::Binary(BinOp::Mod, ..) => found.push((e.span, "`%`")),
             ExprKind::Binary(BinOp::Pipe, ..) if r.pipe_placeholders.contains(&e.id) => found.push((e.span, "A `_` pipe placeholder")),
             ExprKind::Index(base, _) if !is_array(base.id) => found.push((e.span, "Indexing a map or dict with `[...]`")),
@@ -2303,9 +2455,6 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
                 }
                 if let Some(fin) = &h.finally {
                     found.push((fin.span, "A `finally` clause"));
-                }
-                if r.state_var_handlers.contains(&e.id) {
-                    found.push((e.span, "Handler state as a clause-scoped `var`"));
                 }
             }
             ExprKind::Call(..) => {
@@ -2363,9 +2512,9 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
         }
         let mut nested: Vec<(Span, &'static str)> = Vec::new();
         for b in top {
-            gate_stmts(b, &mut nested);
+            gate_stmts(b, r, &states, &mut nested);
             visit_block(b, &mut |e: &Expr| match &e.kind {
-                ExprKind::Block(b) | ExprKind::Lambda(_, b) | ExprKind::If(_, b, _) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => gate_stmts(b, &mut nested),
+                ExprKind::Block(b) | ExprKind::Lambda(_, b) | ExprKind::If(_, b, _) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => gate_stmts(b, r, &states, &mut nested),
                 _ => {}
             });
         }

@@ -76,11 +76,21 @@ pub fn pat_to_string(pat: &Pat) -> String {
     p.out
 }
 
-/// Signature line of a function (no body, no contracts).
+/// Signature line of a function (no body, no contracts; attributes inline).
 pub fn fn_signature(f: &FnDecl) -> String {
     let mut p = Printer::new(&[], "");
-    p.fn_header(f);
+    p.fn_header(f, false);
     p.out
+}
+
+/// Is `t` the plain type `Unit` (the implied result of `fn f() ! E`)?
+fn is_unit_name(t: &TypeExpr) -> bool {
+    matches!(t, TypeExpr::Named { path, args, .. } if path.qual.is_empty() && path.name == "Unit" && args.is_empty())
+}
+
+/// Is `t` the plain type `Never` (the implied result of an `abort` operation)?
+fn is_never_name(t: &TypeExpr) -> bool {
+    matches!(t, TypeExpr::Named { path, args, .. } if path.qual.is_empty() && path.name == "Never" && args.is_empty())
 }
 
 pub fn escape_string(s: &str) -> String {
@@ -164,6 +174,8 @@ fn derive_text(derives: &[Path]) -> String {
 
 const INLINE_BLOCK_MAX: usize = 60;
 const INLINE_LINE_MAX: usize = 80;
+/// A function signature longer than this is wrapped, one parameter per line.
+const SIGNATURE_MAX: usize = 95;
 
 struct Printer<'a> {
     out: String,
@@ -242,6 +254,21 @@ impl<'a> Printer<'a> {
     }
 
     /// Attach a comment that starts on the same source line after `end`.
+    /// `end`, or just past a `,`/`;` separator that follows it on the same
+    /// line (separators are optional now, so never skip a newline).
+    fn past_sep(&self, end: usize) -> usize {
+        let bytes = self.src.as_bytes();
+        let mut i = end;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b',' || bytes[i] == b';') {
+            i + 1
+        } else {
+            end
+        }
+    }
+
     fn trailing_comment(&mut self, end: usize) {
         self.last_end = self.last_end.max(end);
         if self.next < self.comments.len() {
@@ -371,7 +398,7 @@ impl<'a> Printer<'a> {
                         self.newline();
                         self.w(text);
                         self.w(",");
-                        self.trailing_comment(f.span.end + 1);
+                        self.trailing_comment(self.past_sep(f.span.end));
                     }
                     self.comments_before(body_end + 1);
                     self.indent -= 2;
@@ -439,6 +466,9 @@ impl<'a> Printer<'a> {
                         self.comments_before(m.span.start);
                         self.newline();
                         self.attrs(&m.attrs);
+                        if m.is_total {
+                            self.w("total ");
+                        }
                         self.w("fn ");
                         self.op_sig_body(m);
                         if let Some(b) = &m.default_body {
@@ -469,8 +499,7 @@ impl<'a> Printer<'a> {
                     self.w(n);
                     self.w(" = ");
                     self.ty(t);
-                    self.w(";");
-                    self.trailing_comment(sp.end + 1);
+                    self.trailing_comment(self.past_sep(sp.end));
                 }
                 for (k, m) in i.methods.iter().enumerate() {
                     if k > 0 || !i.assoc_types.is_empty() {
@@ -550,9 +579,21 @@ impl<'a> Printer<'a> {
     }
 
     fn op_list(&mut self, ops: &[OpSig], end: usize) {
-        if ops.is_empty() && !self.has_comment_in(self.last_end, end) {
+        let comment_free = !self.has_comment_in(self.last_end, end);
+        if ops.is_empty() && comment_free {
             self.w(" {}");
             return;
+        }
+        // A one-operation effect fits on one line: `effect Meter { tail tick() -> Unit }`.
+        if ops.len() == 1 && comment_free {
+            let mut p = self.sub();
+            p.op_sig(&ops[0]);
+            let line = format!(" {{ {} }}", p.out);
+            if self.out.lines().last().map(|l| l.len()).unwrap_or(0) + line.len() <= INLINE_LINE_MAX {
+                self.w(&line);
+                self.last_end = self.last_end.max(end);
+                return;
+            }
         }
         self.w(" {");
         self.indent += 2;
@@ -560,8 +601,7 @@ impl<'a> Printer<'a> {
             self.comments_before(op.span.start);
             self.newline();
             self.op_sig(op);
-            self.w(",");
-            self.trailing_comment(op.span.end + 1);
+            self.trailing_comment(self.past_sep(op.span.end));
         }
         self.comments_before(end);
         self.indent -= 2;
@@ -592,8 +632,11 @@ impl<'a> Printer<'a> {
             self.w(": ");
             self.ty(t);
         }
-        self.w(") -> ");
-        self.ty(&op.ret);
+        self.w(")");
+        if !(op.modifier == Some(OpMod::Abort) && is_never_name(&op.ret)) {
+            self.w(" -> ");
+            self.ty(&op.ret);
+        }
         if let Some(r) = &op.row {
             self.w(" ! ");
             self.row(r);
@@ -642,17 +685,63 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn fn_header(&mut self, f: &FnDecl) {
-        self.attrs(&f.attrs);
+    /// `[@attrs] [pub] [total] fn name(params) [-> Ret] [! row] [where ...]`.
+    /// With `own_line`, each attribute goes on its own line above `fn`, and
+    /// a signature longer than [`SIGNATURE_MAX`] puts one parameter per line.
+    fn fn_header(&mut self, f: &FnDecl, own_line: bool) {
+        // Attributes share one line above the `fn` (inline where a nested
+        // signature has no line of its own).
+        for (i, a) in f.attrs.iter().enumerate() {
+            if i > 0 {
+                self.w(" ");
+            }
+            self.w(&a.to_text());
+        }
+        if !f.attrs.is_empty() {
+            if own_line {
+                self.newline();
+            } else {
+                self.w(" ");
+            }
+        }
         self.w(f.vis.prefix());
+        if f.is_total {
+            self.w("total ");
+        }
         self.w("fn ");
         self.w(&f.name);
-        self.w("(");
-        self.params(&f.params);
-        self.w(")");
-        if let Some(r) = &f.ret {
+        let mut params = self.sub();
+        params.params(&f.params);
+        let mut rest = self.sub();
+        rest.fn_ret_row(f);
+        rest.bounds(&f.bounds);
+        let line = self.out.lines().last().map(|l| l.len()).unwrap_or(0) + params.out.len() + rest.out.len() + 2;
+        if own_line && line > SIGNATURE_MAX && !f.params.is_empty() {
+            self.w("(");
+            self.indent += 2;
+            for p in &f.params {
+                self.newline();
+                self.params(std::slice::from_ref(p));
+                self.w(",");
+            }
+            self.indent -= 2;
+            self.newline();
+            self.w(")");
+        } else {
+            self.w("(");
+            self.w(&params.out);
+            self.w(")");
+        }
+        self.w(&rest.out);
+    }
+
+    /// ` -> Ret ! row`; `-> Unit` is implied (and omitted) when a row follows.
+    fn fn_ret_row(&mut self, f: &FnDecl) {
+        let Some(r) = &f.ret else { return };
+        let row = f.row.as_ref();
+        if !(row.is_some() && is_unit_name(r)) {
             self.w(" -> ");
-            let needs_parens = matches!(r, TypeExpr::Fn { .. }) && f.row.is_some();
+            let needs_parens = matches!(r, TypeExpr::Fn { .. }) && row.is_some();
             if needs_parens {
                 self.w("(");
             }
@@ -660,16 +749,38 @@ impl<'a> Printer<'a> {
             if needs_parens {
                 self.w(")");
             }
-            if let Some(row) = &f.row {
-                self.w(" ! ");
-                self.row(row);
-            }
         }
-        self.bounds(&f.bounds);
+        if let Some(row) = row {
+            self.w(" ! ");
+            self.row(row);
+        }
+    }
+
+    /// The body of `fn f(x) = expr` when it still fits on the line.
+    fn expr_body(&self, f: &FnDecl) -> Option<String> {
+        if !f.expr_body || !f.contracts.is_empty() || !f.body.stmts.is_empty() || self.has_comment_in(f.body.span.start, f.body.span.end) {
+            return None;
+        }
+        let tail = f.body.tail.as_ref()?;
+        if tail.is_block_like() || matches!(tail.kind, ExprKind::Lambda(..)) {
+            return None;
+        }
+        let s = self.inline_expr(tail);
+        let line = self.out.lines().last().map(|l| l.len()).unwrap_or(0) + 3 + s.len();
+        if s.contains('\n') || line > INLINE_LINE_MAX {
+            return None;
+        }
+        Some(s)
     }
 
     fn fn_decl(&mut self, f: &FnDecl) {
-        self.fn_header(f);
+        self.fn_header(f, true);
+        if let Some(body) = self.expr_body(f) {
+            self.w(" = ");
+            self.w(&body);
+            self.last_end = self.last_end.max(f.body.span.end);
+            return;
+        }
         if f.contracts.is_empty() {
             self.w(" ");
         } else {
@@ -773,7 +884,12 @@ impl<'a> Printer<'a> {
                 return;
             }
         }
-        self.w("{");
+        // A single closed, unqualified effect needs no braces: `! Console`,
+        // `! Throw[Error]`.
+        let bare = r.labels.len() == 1 && r.rest.is_none() && r.labels[0].name.qual.is_empty();
+        if !bare {
+            self.w("{");
+        }
         for (i, l) in r.labels.iter().enumerate() {
             if i > 0 {
                 self.w(", ");
@@ -798,7 +914,9 @@ impl<'a> Printer<'a> {
             self.w(" | ");
             self.w(v);
         }
-        self.w("}");
+        if !bare {
+            self.w("}");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -868,7 +986,6 @@ impl<'a> Printer<'a> {
                 }
                 self.w(" = ");
                 self.expr(value, 0);
-                self.w(";");
             }
             Stmt::With { pat, expr, .. } => {
                 self.w("with ");
@@ -877,7 +994,6 @@ impl<'a> Printer<'a> {
                     self.w(" <- ");
                 }
                 self.expr(expr, 9);
-                self.w(";");
             }
             Stmt::Var { name, ty, value, .. } => {
                 self.w("var ");
@@ -888,7 +1004,6 @@ impl<'a> Printer<'a> {
                 }
                 self.w(" = ");
                 self.expr(value, 0);
-                self.w(";");
             }
             Stmt::Assign { target, op, value, .. } => {
                 self.w(&target.name);
@@ -905,15 +1020,9 @@ impl<'a> Printer<'a> {
                 self.w(op.map(|o| o.as_str()).unwrap_or("="));
                 self.w(" ");
                 self.expr(value, 0);
-                self.w(";");
             }
             Stmt::Fn(f) => self.fn_decl(f),
-            Stmt::Expr(e) => {
-                self.expr(e, 0);
-                if !e.is_block_like() {
-                    self.w(";");
-                }
-            }
+            Stmt::Expr(e) => self.expr(e, 0),
         }
     }
 
@@ -979,7 +1088,7 @@ impl<'a> Printer<'a> {
             }
             self.w(&f.name);
             if !f.punned {
-                self.w(" = ");
+                self.w(": ");
                 self.expr(&f.value, 0);
             }
         }
@@ -1068,10 +1177,10 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Dict(entries) => {
                 if entries.is_empty() {
-                    self.w("{:}");
+                    self.w("[:]");
                     return;
                 }
-                self.w("{");
+                self.w("[");
                 for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 {
                         self.w(", ");
@@ -1080,14 +1189,7 @@ impl<'a> Printer<'a> {
                     self.w(": ");
                     self.expr(v, 0);
                 }
-                self.w("}");
-            }
-            ExprKind::BraceEq { name, value, .. } => {
-                self.w("{ ");
-                self.w(name);
-                self.w(" = ");
-                self.expr(value, 0);
-                self.w(" }");
+                self.w("]");
             }
             ExprKind::Bool(b) => self.w(if *b { "true" } else { "false" }),
             ExprKind::Unit => self.w("()"),
@@ -1096,7 +1198,6 @@ impl<'a> Printer<'a> {
                 self.w("?");
                 self.w(h);
             }
-            ExprKind::ResultRef => self.w("result"),
             ExprKind::Call(f, args) => {
                 self.expr(f, 9);
                 self.w("(");
@@ -1122,11 +1223,20 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Binary(op, l, r) => {
                 let p = op.precedence();
-                self.expr(l, p);
+                // Comparisons share one level; a comparison nested in
+                // another keeps its parentheses on either side, since
+                // `x >= 0 == (y >= 0)` reads badly.
+                // Likewise an `and` under an `or` keeps its parentheses.
+                let lp = if p == BinOp::Eq.precedence() { p + 1 } else { p };
+                let is_and = |e: &Expr| matches!(e.kind, ExprKind::Binary(BinOp::And, ..));
+                let and_ctx = BinOp::And.precedence() + 1;
+                let lp = if *op == BinOp::Or && is_and(l) { and_ctx } else { lp };
+                let rp = if *op == BinOp::Or && is_and(r) { and_ctx } else { p + 1 };
+                self.expr(l, lp);
                 self.w(" ");
                 self.w(op.as_str());
                 self.w(" ");
-                self.expr(r, p + 1);
+                self.expr(r, rp);
             }
             ExprKind::Lambda(params, body) => {
                 self.w("fn(");
@@ -1151,7 +1261,7 @@ impl<'a> Printer<'a> {
                     }
                     self.w(" => ");
                     self.expr(&a.body, 0);
-                    self.w(",");
+                    self.arm_comma(&a.body);
                     self.trailing_comment(a.span.end);
                 }
                 self.comments_before(e.span.end.saturating_sub(1));
@@ -1166,7 +1276,7 @@ impl<'a> Printer<'a> {
                     self.w(" as ");
                     self.w(name);
                 }
-                if let (Some((_, name, init)), StateSyntax::Head) = (&h.state, h.state_syntax) {
+                if let Some((_, name, init)) = &h.state {
                     self.w(" state ");
                     self.w(name);
                     self.w(" = ");
@@ -1175,16 +1285,6 @@ impl<'a> Printer<'a> {
                 self.w(" {");
                 self.indent += 2;
                 let mut first = true;
-                if let (Some((_, name, init)), StateSyntax::LegacyLet) = (&h.state, h.state_syntax) {
-                    self.element_line(init.span.start, first);
-                    first = false;
-                    self.w("let ");
-                    self.w(name);
-                    self.w(" = ");
-                    self.expr(init, 0);
-                    self.w(",");
-                    self.trailing_comment(init.span.end);
-                }
                 if let Some((p, b)) = &h.ret {
                     self.element_line(p.span.start, first);
                     first = false;
@@ -1192,7 +1292,7 @@ impl<'a> Printer<'a> {
                     self.pat(p);
                     self.w(") => ");
                     self.expr(b, 0);
-                    self.w(",");
+                    self.arm_comma(b);
                     self.trailing_comment(b.span.end);
                 }
                 for c in &h.clauses {
@@ -1208,20 +1308,14 @@ impl<'a> Printer<'a> {
                     }
                     self.w(") => ");
                     self.expr(&c.body, 0);
-                    self.w(",");
+                    self.arm_comma(&c.body);
                     self.trailing_comment(c.span.end);
                 }
                 if let Some(f) = &h.finally {
                     self.element_line(f.span.start, first);
-                    self.w("finally");
-                    if let Some(p) = &f.param {
-                        self.w("(");
-                        self.pat(p);
-                        self.w(")");
-                    }
-                    self.w(" => ");
+                    self.w("finally => ");
                     self.expr(&f.body, 0);
-                    self.w(",");
+                    self.arm_comma(&f.body);
                     self.trailing_comment(f.span.end);
                 }
                 self.comments_before(h.span.end.saturating_sub(1));
@@ -1231,20 +1325,20 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Block(b) => self.block_auto(b),
             ExprKind::Record(fields) => {
-                self.w("{");
+                self.w("{ ");
                 self.field_inits(fields);
-                self.w("}");
+                self.w(" }");
             }
             ExprKind::RecordUpdate(base, fields) => {
-                self.w("{..");
+                self.w("{ ..");
                 self.expr(base, 0);
                 for f in fields {
                     self.w(", ");
                     self.w(&f.name);
-                    self.w(" = ");
+                    self.w(": ");
                     self.expr(&f.value, 0);
                 }
-                self.w("}");
+                self.w(" }");
             }
             ExprKind::Array(items) => {
                 self.w("[");
@@ -1272,6 +1366,13 @@ impl<'a> Printer<'a> {
                 self.expr_list(args);
                 self.w(")");
             }
+        }
+    }
+
+    /// `,` after a match arm or handler clause, except after a braced body.
+    fn arm_comma(&mut self, body: &Expr) {
+        if !matches!(body.kind, ExprKind::Block(_)) {
+            self.w(",");
         }
     }
 
@@ -1370,14 +1471,18 @@ impl<'a> Printer<'a> {
                 self.w(")");
             }
             PatKind::Record(fields, rest) => {
-                self.w("{");
+                if fields.is_empty() && !*rest {
+                    self.w("{}");
+                    return;
+                }
+                self.w("{ ");
                 for (i, (n, sub, _)) in fields.iter().enumerate() {
                     if i > 0 {
                         self.w(", ");
                     }
                     self.w(n);
                     if let Some(sp) = sub {
-                        self.w(" = ");
+                        self.w(": ");
                         self.pat(sp);
                     }
                 }
@@ -1387,7 +1492,7 @@ impl<'a> Printer<'a> {
                     }
                     self.w("..");
                 }
-                self.w("}");
+                self.w(" }");
             }
             PatKind::Struct(path, fields, rest) => {
                 self.w(&path.to_text());
@@ -1402,7 +1507,7 @@ impl<'a> Printer<'a> {
                     }
                     self.w(n);
                     if let Some(sp) = sub {
-                        self.w(" = ");
+                        self.w(": ");
                         self.pat(sp);
                     }
                 }
@@ -1430,7 +1535,7 @@ mod tests {
         assert_eq!(once, twice);
         assert!(once.contains("// header"));
         assert!(once.contains("// lead"));
-        assert!(once.contains("let y = x + 1; // trailing"));
+        assert!(once.contains("let y = x + 1 // trailing"));
         assert!(once.contains("\n\n  y * 2"));
     }
 

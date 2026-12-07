@@ -81,12 +81,12 @@ fn area(s: Shape) -> Float {
 }
 
 fn configure(host: String) -> Config {
-  let c = Config { host, port = 80 };
-  Config { ..c, port = 8080 }
+  let c = Config { host, port: 80 };
+  Config { ..c, port: 8080 }
 }
 
 fn port_of(c: Config) -> Int { c.port }
-fn circle() -> Shape { Circle { r = 2.0 } }
+fn circle() -> Shape { Circle { r: 2.0 } }
 fn x_of(i: Item) -> Int { i.pos.x }
 "#;
 
@@ -97,26 +97,26 @@ fn structs_punning_update_named_variants_and_field_reads_check() {
 
 #[test]
 fn struct_literal_errors() {
-    rejects("struct P { x: Int, y: Int }\nfn f() -> P { P { x = 1 } }\n", "E_MISSING_FIELD");
-    rejects("struct P { x: Int }\nfn f() -> P { P { x = 1, z = 2 } }\n", "E_UNKNOWN_FIELD");
-    rejects("struct P { x: Int }\nfn f() -> P { P { x = 1, x = 2 } }\n", "E_DUPLICATE");
-    rejects("type Q = Q(Int)\nfn f() -> Q { Q { x = 1 } }\n", "E_NOT_A_STRUCT");
-    rejects("struct P { x: Int }\nfn f() -> P { P { x = \"no\" } }\n", "E_TYPE_MISMATCH");
+    rejects("struct P { x: Int, y: Int }\nfn f() -> P { P { x: 1 } }\n", "E_MISSING_FIELD");
+    rejects("struct P { x: Int }\nfn f() -> P { P { x: 1, z: 2 } }\n", "E_UNKNOWN_FIELD");
+    rejects("struct P { x: Int }\nfn f() -> P { P { x: 1, x: 2 } }\n", "E_DUPLICATE");
+    rejects("type Q = Q(Int)\nfn f() -> Q { Q { x: 1 } }\n", "E_NOT_A_STRUCT");
+    rejects("struct P { x: Int }\nfn f() -> P { P { x: \"no\" } }\n", "E_TYPE_MISMATCH");
     rejects("struct P { x: Int }\nfn f(p: P) -> Int { p.z }\n", "E_RECORD_FIELD");
     // `{ ..base }` copies a struct; a multi-variant base could be another variant.
-    rejects("type S = A { v: Int } | B { v: Int }\nfn f(s: S) -> S { A { ..s, v = 1 } }\n", "E_STRUCT_UPDATE");
+    rejects("type S = A { v: Int } | B { v: Int }\nfn f(s: S) -> S { A { ..s, v: 1 } }\n", "E_STRUCT_UPDATE");
 }
 
 #[test]
 fn struct_literals_and_field_reads_are_runtime_gated() {
-    runtime_gated("struct P { x: Int }\nfn main() -> Int { let p = P { x = 1 }; 0 }\n");
+    runtime_gated("struct P { x: Int }\nfn main() -> Int { let p = P { x: 1 }; 0 }\n");
     runtime_gated("struct P { x: Int }\nfn get(p: P) -> Int { p.x }\nfn main() -> Int { get(P(1)) }\n");
 }
 
 // ---------------------------------------------------------------------------
 // Honest `opaque` and `derive`
 
-const UTIL: &str = "pub opaque struct S { v: Int }\npub opaque struct T { v: Int } derive(Eq)\npub fn mk() -> S { S { v = 1 } }\npub fn mkt() -> T { T { v = 1 } }\npub fn v_of(s: S) -> Int { s.v }\n";
+const UTIL: &str = "pub opaque struct S { v: Int }\npub opaque struct T { v: Int } derive(Eq)\npub fn mk() -> S { S { v: 1 } }\npub fn mkt() -> T { T { v: 1 } }\npub fn v_of(s: S) -> Int { s.v }\n";
 
 #[test]
 fn opaque_fields_are_private_and_derive_nothing_outside_their_module() {
@@ -286,6 +286,10 @@ fn with_binds_a_pattern() {
 // ---------------------------------------------------------------------------
 // Fable Twist D: handler state as a clause-scoped `var`
 
+fn prelude_state_handlers() -> usize {
+    ok("fn z() -> Int { 0 }\n").typed.state_var_handlers.len()
+}
+
 const TICK: &str = "effect Tick {\n  tick() -> Unit,\n  get() -> Int,\n}\n";
 
 #[test]
@@ -294,7 +298,8 @@ fn handler_state_is_a_clause_scoped_var() {
         "{}fn counter(f: () -> Unit ! {{Tick}}) -> (Unit, Int) {{\n  handle f() state n = 0 {{\n    tick() => {{ n += 1; resume(()) }},\n    get() => resume(n),\n    return(x) => (x, n),\n  }}\n}}\n",
         TICK
     ));
-    assert_eq!(c.typed.state_var_handlers.len(), 1);
+    // (The prelude's own stateful handlers count too.)
+    assert_eq!(c.typed.state_var_handlers.len(), prelude_state_handlers() + 1);
     // Changing the state after `resume` could never be observed.
     rejects(
         &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Unit {{\n  handle b() state n = 0 {{\n    tick() => {{ resume(()); n += 1 }},\n    get() => resume(n),\n    return(x) => x,\n  }}\n}}\n", TICK),
@@ -305,27 +310,41 @@ fn handler_state_is_a_clause_scoped_var() {
         &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Int {{\n  handle b() state n = 0 {{\n    tick() => resume(()),\n    get() => resume(n),\n    return(x) => {{ n += 1; n }},\n  }}\n}}\n", TICK),
         "E_IMMUTABLE_ASSIGN",
     );
-    // A clause passing the state to `resume(v, s)` selects the v0.1
-    // protocol, where the state is immutable.
+    // The v0.1 two-argument `resume(v, s)` is gone.
     rejects(
-        &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Int {{\n  handle b() state n = 0 {{\n    tick() => {{ n += 1; resume((), n) }},\n    get() => resume(n, n),\n    return(x) => n,\n  }}\n}}\n", TICK),
-        "E_IMMUTABLE_ASSIGN",
+        &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Int {{\n  handle b() state n = 0 {{\n    tick() => resume((), n + 1),\n    get() => resume(n, n),\n    return(x) => n,\n  }}\n}}\n", TICK),
+        "E_RESUME_STATE_ARG",
     );
 }
 
 #[test]
-fn legacy_two_argument_resume_keeps_immutable_state() {
+fn resume_unit_is_sugar_and_takes_only_the_result() {
     let c = ok(&format!(
-        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => resume((), n + 1),\n    get() => resume(n, n),\n    return(x) => n,\n  }}\n}}\n",
+        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{\n      n = n + 1\n      resume()\n    }}\n    get() => resume(n),\n    return(x) => n,\n  }}\n}}\n",
         TICK
     ));
-    assert!(c.typed.state_var_handlers.is_empty());
+    // (The prelude's own stateful handlers count too.)
+    assert_eq!(c.typed.state_var_handlers.len(), prelude_state_handlers() + 1);
+    // `resume()` is `resume(())`, so it only fits a Unit-returning operation.
+    rejects(
+        &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Int {{\n  handle b() state n = 0 {{\n    tick() => resume(),\n    get() => resume(),\n    return(x) => n,\n  }}\n}}\n", TICK),
+        "E_TYPE_MISMATCH",
+    );
 }
 
 #[test]
-fn var_mode_handlers_are_runtime_gated() {
+fn var_mode_handlers_lower_and_run() {
+    // Assignment before `resume`, compound assignment, and per-branch
+    // assignment in tail-position `if` all thread the state.
+    let out = output(&format!(
+        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{\n      if n < 2 {{\n        n += 1\n        resume()\n      }} else {{\n        n = n * 10\n        resume()\n      }}\n    }}\n    get() => resume(n * 100),\n    return(x) => n,\n  }}\n}}\nfn main() -> Unit ! {{Console}} {{\n  println(show(counter(fn() {{\n    tick()\n    tick()\n    let _ = get()\n    tick()\n  }})))\n}}\n",
+        TICK
+    ));
+    assert_eq!(out, "20\n");
+    // An assignment inside a branch whose value is used later (here the
+    // statement `if`) is not lowered yet.
     runtime_gated(&format!(
-        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{ n += 1; resume(()) }},\n    get() => resume(n),\n    return(x) => n,\n  }}\n}}\nfn main() -> Int {{ counter(fn() {{ tick() }}) }}\n",
+        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{\n      if n < 2 {{ n = n + 1 }}\n      resume()\n    }}\n    get() => resume(n),\n    return(x) => n,\n  }}\n}}\nfn main() -> Int {{ counter(fn() {{ tick() }}) }}\n",
         TICK
     ));
 }
@@ -484,18 +503,18 @@ fn indexing_routes_through_index() {
     let _ = c;
     rejects("fn f(d: Dict[String, Int]) -> Int { d[1] }\n", "E_TYPE_MISMATCH");
     rejects("struct P { x: Int }\nfn f(p: P) -> Int { p[0] }\n", "E_TYPE_MISMATCH");
-    runtime_gated("fn main() -> Int { let d: Dict[String, Int] = {\"a\": 1}; d[\"a\"] }\n");
+    runtime_gated("fn main() -> Int { let d: Dict[String, Int] = [\"a\": 1]; d[\"a\"] }\n");
 }
 
 #[test]
 fn dict_literals_take_their_type_from_the_expected_type() {
-    ok("fn f() -> Dict[String, Int] { {\"a\": 1, \"b\": 2} }\nfn g() -> SortedDict[String, Int] { {\"a\": 1} }\nfn h() -> Dict[String, Int] { {:} }\n");
+    ok("fn f() -> Dict[String, Int] { [\"a\": 1, \"b\": 2] }\nfn g() -> SortedDict[String, Int] { [\"a\": 1] }\nfn h() -> Dict[String, Int] { [:] }\n");
     // Defaults to `Dict`.
-    let c = ok("fn f() -> Int { let d = {\"a\": 1}; dict::len(d) }\n");
+    let c = ok("fn f() -> Int { let d = [\"a\": 1]; dict::len(d) }\n");
     let _ = c;
-    rejects("fn f() -> Dict[String, Int] { {\"a\": \"b\"} }\n", "E_TYPE_MISMATCH");
+    rejects("fn f() -> Dict[String, Int] { [\"a\": \"b\"] }\n", "E_TYPE_MISMATCH");
     // Keys need `Ord`.
-    rejects("fn f() -> Int { let h = fn(x: Int) { x }; let d = {h: 1}; 0 }\n", "E_NO_IMPL");
+    rejects("fn f() -> Int { let h = fn(x: Int) { x }; let d = [h: 1]; 0 }\n", "E_NO_IMPL");
 }
 
 #[test]
@@ -559,11 +578,11 @@ fn pipe_placeholder() {
 }
 
 #[test]
-fn brace_eq_assigns_an_in_scope_var_otherwise_builds_a_record() {
-    let c = ok("fn f(o: Option[Int]) -> Int {\n  var x = 0;\n  match o {\n    Some(v) => { x = v },\n    None => (),\n  };\n  x\n}\n");
-    assert_eq!(c.typed.brace_eq_assigns.len(), 1);
-    let c = ok("fn f() -> {x: Int} { { x = 1 } }\n");
-    assert!(c.typed.brace_eq_assigns.is_empty());
+fn brace_eq_is_always_an_assignment_block() {
+    ok("fn f(o: Option[Int]) -> Int {\n  var x = 0\n  match o {\n    Some(v) => { x = v }\n    None => {}\n  }\n  x\n}\n");
+    // With no `var x` in scope, `{ x = 1 }` is not a record: records use `:`.
+    rejects("fn f() -> {x: Int} { { x = 1 } }\n", "E_UNBOUND");
+    ok("fn f() -> {x: Int} { { x: 1 } }\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -574,7 +593,7 @@ fn invariants_are_pure_bools_and_plain_ones_are_o1() {
     let c = ok("struct Config { host: String, port: Int }\n  invariant port > 0\n");
     assert!(c.typed.invariants.iter().all(|i| i.cheap && !i.spec));
     rejects("struct Config { port: Int }\n  invariant port\n", "E_TYPE_MISMATCH");
-    let looped = "@total fn rec(n: Int) -> Bool\n  decreases n\n{\n  if n <= 0 { true } else { rec(n - 1) }\n}\n";
+    let looped = "total fn rec(n: Int) -> Bool\n  decreases n\n{\n  if n <= 0 { true } else { rec(n - 1) }\n}\n";
     rejects(&format!("{}struct S {{ n: Int }}\n  invariant rec(n)\n", looped), "E_INVARIANT_NOT_O1");
     let c = ok(&format!("{}struct S {{ n: Int }}\n  spec invariant rec(n)\n", looped));
     assert!(c.typed.invariants.iter().any(|i| i.spec && !i.cheap));
@@ -895,4 +914,53 @@ fn row_queries_match_shadowed_effects_by_name_and_expand_aliases() {
     assert_eq!(names("! {Console}"), ["host", "mine"]);
     assert_eq!(names("subset ! {Console}"), ["host", "mine"]);
     assert_eq!(names("subset ! {Stderr}"), ["host"]);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2D: gestalt polish
+
+#[test]
+fn unused_values_are_errors() {
+    // The lost-update bug: values are immutable, so a discarded result is
+    // almost always a mistake.
+    let c = rejects("fn f(d: Dict[String, Int]) -> Dict[String, Int] {\n  dict::insert(d, \"a\", 1)\n  d\n}\n", "E_UNUSED_VALUE");
+    let d = diag(&c, "E_UNUSED_VALUE");
+    assert!(d.hint.as_deref().is_some_and(|h| h.contains("let _ = ...")), "{:?}", d.hint);
+    rejects("fn f(x: Int) -> Int {\n  x + 1\n  x\n}\n", "E_UNUSED_VALUE");
+    ok("fn f(d: Dict[String, Int]) -> Dict[String, Int] {\n  let _ = dict::insert(d, \"a\", 1)\n  d\n}\n");
+    // Unit and Never statements are fine.
+    ok("fn f() -> Int ! {Console} {\n  println(\"x\")\n  1\n}\n");
+    ok("effect Bail { abort bail(msg: String) }\nfn f() -> Int ! Bail {\n  bail(\"no\")\n  1\n}\n");
+}
+
+#[test]
+fn result_names_the_return_value_only_in_ensures() {
+    ok("fn f(x: Int) -> Int\n  ensures result > x\n{\n  x + 1\n}\n");
+    ok("fn f() -> Int {\n  let result = 3\n  result\n}\n");
+    let c = rejects("fn f() -> Int { result }\n", "E_RESULT_OUTSIDE_ENSURES");
+    assert!(diag(&c, "E_RESULT_OUTSIDE_ENSURES").hint.as_deref().is_some_and(|h| h.contains("let result")));
+    // A parameter named `result` shadows the return value in `ensures`:
+    // the postcondition below is about the argument, so it holds.
+    let out = output("fn f(result: Int) -> Int\n  ensures result == 5\n{\n  0\n}\n\nfn main() ! Console {\n  println(show(f(5)))\n}\n");
+    assert_eq!(out, "0\n");
+}
+
+#[test]
+fn abort_ops_default_to_never_and_total_fn_is_checked() {
+    ok("effect Bail { abort bail(msg: String) }\nfn f(x: Int) -> Int ! Bail {\n  if x < 0 { bail(\"negative\") } else { x }\n}\n");
+    // `total fn` on trait and impl methods.
+    ok("trait Size[a] { total fn size(x: a) -> Int }\nimpl Size[Int] { total fn size(x) { 1 } }\nfn g() -> Int { size(3) }\n");
+    // A failed termination proof drops `total` as its repair.
+    let src = "pub total fn spin(n: Int) -> Int { spin(n + 1) }\n";
+    let c = rejects(src, "E_NOT_TOTAL");
+    let r = &diag(&c, "E_NOT_TOTAL").repairs[0];
+    assert_eq!((&src[r.start..r.end], r.replacement.as_str()), ("total ", ""));
+}
+
+#[test]
+fn finally_reads_handler_state_by_name() {
+    let src = "effect Tick { tick() -> Unit }\n\nfn count(body: () -> Unit ! {Tick, Console}) -> Int ! Console {\n  handle body() state n = 0 {\n    return(u) => n,\n    tick() => {\n      n += 1\n      resume()\n    }\n    finally => println(\"ticks: {n}\"),\n  }\n}\n\nfn main() ! Console {\n  let _ = count(fn() { tick() })\n}\n";
+    ok(src);
+    // `finally` itself still waits for Wave 3 at run time.
+    runtime_gated(src);
 }

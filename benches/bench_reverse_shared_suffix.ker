@@ -4,15 +4,13 @@
 fn build_list(n: Int, acc: List[Int]) -> List[Int]
   decreases n
 {
-  if n <= 0 { acc }
-  else { build_list(n - 1, Cons(n, acc)) }
+  if n <= 0 { acc } else { build_list(n - 1, Cons(n, acc)) }
 }
 
 fn prepend_n(n: Int, tail: List[Int]) -> List[Int]
   decreases n
 {
-  if n <= 0 { tail }
-  else { prepend_n(n - 1, Cons(n + 100000, tail)) }
+  if n <= 0 { tail } else { prepend_n(n - 1, Cons(n + 100000, tail)) }
 }
 
 fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
@@ -29,13 +27,13 @@ fn checksum(xs: List[Int], idx: Int, acc: Int) -> Int {
   }
 }
 
-fn main() -> Unit ! {Console, RuntimeStats} {
-  let shared_suffix = build_list(4000, Nil);
-  let full = prepend_n(6000, shared_suffix);
-  bench_reset_stats();
-  let rev = reverse_acc(full, Nil);
-  bench_report_stats("shared_suffix_6k_4k");
-  let c_suf = checksum(shared_suffix, 1, 0);
-  let c_rev = checksum(rev, 1, 0);
+fn main() ! {Console, RuntimeStats} {
+  let shared_suffix = build_list(4000, Nil)
+  let full = prepend_n(6000, shared_suffix)
+  bench_reset_stats()
+  let rev = reverse_acc(full, Nil)
+  bench_report_stats("shared_suffix_6k_4k")
+  let c_suf = checksum(shared_suffix, 1, 0)
+  let c_rev = checksum(rev, 1, 0)
   println("suffix=" ++ show(c_suf) ++ " rev=" ++ show(c_rev))
 }

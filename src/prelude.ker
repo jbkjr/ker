@@ -11,57 +11,49 @@ pub type List[a] = Nil | Cons(a, List[a])
 
 /// Standard output.
 pub effect Stdout {
-  println(s: String) -> Unit,
-  print(s: String) -> Unit,
+  println(s: String) -> Unit
+  print(s: String) -> Unit
 }
 
 /// Standard error.
 pub effect Stderr {
-  eprintln(s: String) -> Unit,
-  eprint(s: String) -> Unit,
+  eprintln(s: String) -> Unit
+  eprint(s: String) -> Unit
 }
 
 /// Standard input.
-pub effect Stdin {
-  read_line() -> String,
-}
+pub effect Stdin { read_line() -> String }
 
 /// Text input and output: a row alias (a set of effects), so `! {Console}`
 /// grants all three streams and a handler handles each one separately.
 pub row Console = {Stdout, Stderr, Stdin}
 
 /// Reading files.
-pub effect ReadFS {
-  read_file(path: String) -> String,
-}
+pub effect ReadFS { read_file(path: String) -> String }
 
 /// Creating and replacing files.
-pub effect WriteFS {
-  write_file(path: String, content: String) -> Unit,
-}
+pub effect WriteFS { write_file(path: String, content: String) -> Unit }
 
 /// File system access: a row alias, so reading never requires `WriteFS`.
 pub row FS = {ReadFS, WriteFS}
 
 /// Runtime allocation counters (`std::runtime_stats`), used by benchmarks.
 pub effect RuntimeStats {
-  bench_reset_stats() -> Unit,
-  bench_report_stats(label: String) -> Unit,
+  bench_reset_stats() -> Unit
+  bench_report_stats(label: String) -> Unit
 }
 
 /// Wall-clock time.
-pub effect Clock {
-  now_ms() -> Int,
-}
+pub effect Clock { now_ms() -> Int }
 
 /// Randomness. Use `seeded` to make it deterministic (and hermetic).
 pub effect Rand {
-  uniform() -> Float,
-  rand_int(lo: Int, hi: Int) -> Int,
+  uniform() -> Float
+  rand_int(lo: Int, hi: Int) -> Int
 }
 
 // ---------------------------------------------------------------------------
-// Arithmetic (v0.2a): one pure, `@total` single-parameter trait per
+// Arithmetic (v0.2a): one pure, `total fn` single-parameter trait per
 // operator. `Int` and the fixed-width integers have `+ - *` (and unary `-`
 // when signed) but never `/`: `7 / 2` is `E_INT_DIV`. There is no
 // `Add[Array[a]]`: elementwise arithmetic lives in `array::*`.
@@ -74,44 +66,44 @@ pub effect Rand {
 
 /// `x + y`.
 pub trait Add[a] {
-  @total fn add(x: a, y: a) -> a
+  total fn add(x: a, y: a) -> a
 }
 
 /// `x - y`.
 pub trait Sub[a] {
-  @total fn sub(x: a, y: a) -> a
+  total fn sub(x: a, y: a) -> a
 }
 
 /// `x * y`.
 pub trait Mul[a] {
-  @total fn mul(x: a, y: a) -> a
+  total fn mul(x: a, y: a) -> a
 }
 
 /// `x / y`: real division (`Float`, `F32` and user types; never `Int`).
 pub trait Div[a] {
-  @total fn div(x: a, y: a) -> a
+  total fn div(x: a, y: a) -> a
 }
 
 /// Unary `-x`.
 pub trait Neg[a] {
-  @total fn neg(x: a) -> a
+  total fn neg(x: a) -> a
 }
 
 /// Real numbers: field arithmetic plus the elementary functions.
 pub trait Real[a] : Add[a], Sub[a], Mul[a], Div[a], Neg[a] {
-  @total fn sqrt(x: a) -> a
-  @total fn exp(x: a) -> a
-  @total fn log(x: a) -> a
+  total fn sqrt(x: a) -> a
+  total fn exp(x: a) -> a
+  total fn log(x: a) -> a
 }
 
 /// Integer literals at type `a`: `3` means `from_int(3)`.
 pub trait FromInt[a] {
-  @total fn from_int(n: Int) -> a
+  total fn from_int(n: Int) -> a
 }
 
 /// Float literals at type `a`: `2.5` means `from_float(2.5)`.
 pub trait FromFloat[a] {
-  @total fn from_float(x: Float) -> a
+  total fn from_float(x: Float) -> a
 }
 
 // Fixed-width integers (`Int`/`I64`, `I8`, `I16`, `I32`, `U8`, `U16`,
@@ -120,43 +112,43 @@ pub trait FromFloat[a] {
 
 /// Two's-complement arithmetic that wraps around (never traps).
 pub trait Wrapping[a] {
-  @total fn wrapping_add(x: a, y: a) -> a
-  @total fn wrapping_sub(x: a, y: a) -> a
-  @total fn wrapping_mul(x: a, y: a) -> a
+  total fn wrapping_add(x: a, y: a) -> a
+  total fn wrapping_sub(x: a, y: a) -> a
+  total fn wrapping_mul(x: a, y: a) -> a
 }
 
 /// Arithmetic that returns `None` instead of overflowing.
 pub trait Checked[a] {
-  @total fn checked_add(x: a, y: a) -> Option[a]
-  @total fn checked_sub(x: a, y: a) -> Option[a]
-  @total fn checked_mul(x: a, y: a) -> Option[a]
+  total fn checked_add(x: a, y: a) -> Option[a]
+  total fn checked_sub(x: a, y: a) -> Option[a]
+  total fn checked_mul(x: a, y: a) -> Option[a]
 }
 
 /// Arithmetic that clamps to the type's range instead of overflowing.
 pub trait Saturating[a] {
-  @total fn saturating_add(x: a, y: a) -> a
-  @total fn saturating_sub(x: a, y: a) -> a
-  @total fn saturating_mul(x: a, y: a) -> a
+  total fn saturating_add(x: a, y: a) -> a
+  total fn saturating_sub(x: a, y: a) -> a
+  total fn saturating_mul(x: a, y: a) -> a
 }
 
 impl Checked[Int] {
   fn checked_add(x, y) {
-    let s = wrapping_add(x, y);
-    if (x >= 0) == (y >= 0) && (s >= 0) != (x >= 0) { None } else { Some(s) }
+    let s = wrapping_add(x, y)
+    if (x >= 0) == (y >= 0) and (s >= 0) != (x >= 0) { None } else { Some(s) }
   }
 
   fn checked_sub(x, y) {
-    let d = wrapping_sub(x, y);
-    if (x >= 0) != (y >= 0) && (d >= 0) != (x >= 0) { None } else { Some(d) }
+    let d = wrapping_sub(x, y)
+    if (x >= 0) != (y >= 0) and (d >= 0) != (x >= 0) { None } else { Some(d) }
   }
 
   fn checked_mul(x, y) {
-    if x == 0 || y == 0 {
+    if x == 0 or y == 0 {
       Some(0)
-    } else if (x == -1 && y == -9223372036854775808) || (y == -1 && x == -9223372036854775808) {
+    } else if (x == -1 and y == -9223372036854775808) or (y == -1 and x == -9223372036854775808) {
       None
     } else {
-      let p = wrapping_mul(x, y);
+      let p = wrapping_mul(x, y)
       if quot(p, y) == x { Some(p) } else { None }
     }
   }
@@ -187,7 +179,7 @@ impl Saturating[Int] {
 
 /// Types that can be joined with `++`.
 pub trait Concat[a] {
-  @total fn concat(x: a, y: a) -> a
+  total fn concat(x: a, y: a) -> a
 }
 
 // ---------------------------------------------------------------------------
@@ -208,19 +200,19 @@ pub trait Iterator[it] {
 pub trait Iterable[c] {
   type Item
   type Iter
-  @total fn iter(self: c) -> Iter
+  total fn iter(self: c) -> Iter
 }
 
 /// `c[k]` (a missing key or an out-of-range index traps).
 pub trait Index[c] {
   type Key
   type Val
-  @total fn index(self: c, k: Key) -> Val
+  total fn index(self: c, k: Key) -> Val
 }
 
 /// `c[k] = v`: a copy of `c` with the entry at `k` replaced.
 pub trait IndexSet[c] : Index[c] {
-  @total fn set_at(self: c, k: Key, v: Val) -> c
+  total fn set_at(self: c, k: Key, v: Val) -> c
 }
 
 impl Concat[List[a]] {
@@ -237,7 +229,7 @@ fn list_append(xs: List[a], ys: List[a]) -> List[a] {
 }
 
 /// Apply `f` to every element, left to right.
-@total pub fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e {
+pub total fn map(xs: Array[a], f: (a) -> b ! e) -> Array[b] ! e {
   map_from(xs, f, 0, [])
 }
 
@@ -248,7 +240,7 @@ fn map_from(xs: Array[a], f: (a) -> b ! e, i: Int, acc: Array[b]) -> Array[b] ! 
 }
 
 /// Keep the elements for which `keep` returns true.
-@total pub fn filter(xs: Array[a], keep: (a) -> Bool ! e) -> Array[a] ! e {
+pub total fn filter(xs: Array[a], keep: (a) -> Bool ! e) -> Array[a] ! e {
   filter_from(xs, keep, 0, [])
 }
 
@@ -258,13 +250,17 @@ fn filter_from(xs: Array[a], keep: (a) -> Bool ! e, i: Int, acc: Array[a]) -> Ar
   if i >= len(xs) {
     acc
   } else {
-    let x = xs[i];
-    if keep(x) { filter_from(xs, keep, i + 1, push(acc, x)) } else { filter_from(xs, keep, i + 1, acc) }
+    let x = xs[i]
+    if keep(x) {
+      filter_from(xs, keep, i + 1, push(acc, x))
+    } else {
+      filter_from(xs, keep, i + 1, acc)
+    }
   }
 }
 
 /// Combine the elements left to right, starting from `init`.
-@total pub fn fold(xs: Array[a], init: b, f: (b, a) -> b ! e) -> b ! e {
+pub total fn fold(xs: Array[a], init: b, f: (b, a) -> b ! e) -> b ! e {
   fold_from(xs, init, f, 0)
 }
 
@@ -275,40 +271,62 @@ fn fold_from(xs: Array[a], acc: b, f: (b, a) -> b ! e, i: Int) -> b ! e
 }
 
 /// True when `p` holds for every element (stops at the first failure).
-@total pub fn all(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+pub total fn all(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
   all_from(xs, p, 0)
 }
 
 fn all_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
   decreases len(xs) - i
 {
-  if i >= len(xs) { true } else if p(xs[i]) { all_from(xs, p, i + 1) } else { false }
+  if i >= len(xs) {
+    true
+  } else if p(xs[i]) {
+    all_from(xs, p, i + 1)
+  } else {
+    false
+  }
 }
 
 /// True when `p` holds for some element (stops at the first success).
-@total pub fn any(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
+pub total fn any(xs: Array[a], p: (a) -> Bool ! e) -> Bool ! e {
   any_from(xs, p, 0)
 }
 
 fn any_from(xs: Array[a], p: (a) -> Bool ! e, i: Int) -> Bool ! e
   decreases len(xs) - i
 {
-  if i >= len(xs) { false } else if p(xs[i]) { true } else { any_from(xs, p, i + 1) }
+  if i >= len(xs) {
+    false
+  } else if p(xs[i]) {
+    true
+  } else {
+    any_from(xs, p, i + 1)
+  }
 }
 
 /// Combine two arrays element by element (stops at the shorter one).
-@total pub fn zip_with(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e) -> Array[c] ! e {
+pub total fn zip_with(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e) -> Array[c] ! e {
   zip_from(xs, ys, f, 0, [])
 }
 
-fn zip_from(xs: Array[a], ys: Array[b], f: (a, b) -> c ! e, i: Int, acc: Array[c]) -> Array[c] ! e
+fn zip_from(
+  xs: Array[a],
+  ys: Array[b],
+  f: (a, b) -> c ! e,
+  i: Int,
+  acc: Array[c],
+) -> Array[c] ! e
   decreases min_int(len(xs), len(ys)) - i
 {
-  if i >= min_int(len(xs), len(ys)) { acc } else { zip_from(xs, ys, f, i + 1, push(acc, f(xs[i], ys[i]))) }
+  if i >= min_int(len(xs), len(ys)) {
+    acc
+  } else {
+    zip_from(xs, ys, f, i + 1, push(acc, f(xs[i], ys[i])))
+  }
 }
 
 /// `[f(0), f(1), ..., f(n - 1)]`.
-@total pub fn tabulate(n: Int, f: (Int) -> a ! e) -> Array[a] ! e {
+pub total fn tabulate(n: Int, f: (Int) -> a ! e) -> Array[a] ! e {
   tabulate_from(n, f, 0, [])
 }
 
@@ -319,24 +337,23 @@ fn tabulate_from(n: Int, f: (Int) -> a ! e, i: Int, acc: Array[a]) -> Array[a] !
 }
 
 fn splitmix_mix(x: Int) -> Int {
-  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687);
-  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685);
+  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687)
+  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685)
   bit_xor(z2, bit_shr(z2, 31))
 }
 
 /// Run `action` with a deterministic SplitMix64 random-number generator,
 /// handling `Rand` completely (so tests stay hermetic).
-@total pub fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
-  handle action() {
-    let s = seed,
+pub total fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
+  handle action() state s = seed {
     uniform() => {
-      let next = wrapping_add(s, -7046029254386353131);
-      resume(to_float(bit_shr(splitmix_mix(next), 11)) * 1.1102230246251565e-16, next)
-    },
+      s = wrapping_add(s, -7046029254386353131)
+      resume(to_float(bit_shr(splitmix_mix(s), 11)) * 1.1102230246251565e-16)
+    }
     rand_int(lo, hi) => {
-      let next = wrapping_add(s, -7046029254386353131);
-      resume(lo + rem(bit_shr(splitmix_mix(next), 1), hi - lo + 1), next)
-    },
+      s = wrapping_add(s, -7046029254386353131)
+      resume(lo + rem(bit_shr(splitmix_mix(s), 1), hi - lo + 1))
+    }
   }
 }
 
@@ -356,7 +373,7 @@ fn splitmix_mix(x: Int) -> Int {
 pub type Ordering = Less | Equal | Greater
 
 /// Total order (NumPy order on floats: `NaN` sorts last).
-@total pub fn cmp(x: a, y: a) -> Ordering where Ord[a] {
+pub total fn cmp(x: a, y: a) -> Ordering where Ord[a] {
   if x < y {
     Less
   } else if y < x {
@@ -371,27 +388,27 @@ pub type Ordering = Less | Equal | Greater
 }
 
 /// IEEE-754 `<` (false whenever either side is `NaN`).
-@total pub fn lt(x: a, y: a) -> Bool where Ord[a] {
+pub total fn lt(x: a, y: a) -> Bool where Ord[a] {
   x < y
 }
 
 /// IEEE-754 `<=`.
-@total pub fn le(x: a, y: a) -> Bool where Ord[a] {
+pub total fn le(x: a, y: a) -> Bool where Ord[a] {
   x <= y
 }
 
 /// IEEE-754 `>`.
-@total pub fn gt(x: a, y: a) -> Bool where Ord[a] {
+pub total fn gt(x: a, y: a) -> Bool where Ord[a] {
   x > y
 }
 
 /// IEEE-754 `>=`.
-@total pub fn ge(x: a, y: a) -> Bool where Ord[a] {
+pub total fn ge(x: a, y: a) -> Bool where Ord[a] {
   x >= y
 }
 
 /// IEEE-754 equality (`eq(nan, nan)` is false).
-@total pub fn eq(x: a, y: a) -> Bool where Eq[a] {
+pub total fn eq(x: a, y: a) -> Bool where Eq[a] {
   x == y
 }
 
@@ -401,25 +418,23 @@ pub type Ordering = Less | Equal | Greater
 // Python: `-1 % 5 == 4`, `1 % -5 == -4`, `floor_div(1, -5) == -1`.
 
 /// Division rounding toward negative infinity; traps on zero.
-@total pub fn floor_div(a: Int, b: Int) -> Int {
-  let q = quot(a, b);
-  let r = rem(a, b);
-  if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q }
+pub total fn floor_div(a: Int, b: Int) -> Int {
+  let q = quot(a, b)
+  let r = rem(a, b)
+  if r != 0 and (r < 0) != (b < 0) { q - 1 } else { q }
 }
 
 /// Floored modulo (the sign of the divisor), as `%`; traps on zero.
-@total pub fn floor_mod(a: Int, b: Int) -> Int {
-  let r = rem(a, b);
-  if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+pub total fn floor_mod(a: Int, b: Int) -> Int {
+  let r = rem(a, b)
+  if r != 0 and (r < 0) != (b < 0) { r + b } else { r }
 }
 
 // ---------------------------------------------------------------------------
 // Typed errors (v0.2a).
 
 /// Raise a typed error. `expr?` on a `Result[a, e]` performs `throw`.
-pub effect Throw[e] {
-  abort throw(err: e) -> Never,
-}
+pub effect Throw[e] { abort throw(err: e) }
 
 /// The standard error type.
 pub type Error = Error(String)
@@ -459,67 +474,71 @@ impl ToError[String] {
 // `Option`, `Result`); these are the `List`/`Option`/`Result` versions,
 // also reachable as `list::map`, `option::map`, ...
 
-@total fn list__map(xs: List[a], f: (a) -> b ! e) -> List[b] ! e {
+total fn list__map(xs: List[a], f: (a) -> b ! e) -> List[b] ! e {
   match xs {
     Nil => Nil,
     Cons(x, rest) => Cons(f(x), list__map(rest, f)),
   }
 }
 
-@total fn list__filter(xs: List[a], keep: (a) -> Bool ! e) -> List[a] ! e {
+total fn list__filter(xs: List[a], keep: (a) -> Bool ! e) -> List[a] ! e {
   match xs {
     Nil => Nil,
-    Cons(x, rest) => if keep(x) { Cons(x, list__filter(rest, keep)) } else { list__filter(rest, keep) },
+    Cons(x, rest) => if keep(x) {
+      Cons(x, list__filter(rest, keep))
+    } else {
+      list__filter(rest, keep)
+    },
   }
 }
 
-@total fn list__fold(xs: List[a], init: b, f: (b, a) -> b ! e) -> b ! e {
+total fn list__fold(xs: List[a], init: b, f: (b, a) -> b ! e) -> b ! e {
   match xs {
     Nil => init,
     Cons(x, rest) => list__fold(rest, f(init, x), f),
   }
 }
 
-@total fn list__any(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
+total fn list__any(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
   match xs {
     Nil => false,
     Cons(x, rest) => if p(x) { true } else { list__any(rest, p) },
   }
 }
 
-@total fn list__all(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
+total fn list__all(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
   match xs {
     Nil => true,
     Cons(x, rest) => if p(x) { list__all(rest, p) } else { false },
   }
 }
 
-@total fn list__len(xs: List[a]) -> Int {
+total fn list__len(xs: List[a]) -> Int {
   match xs {
     Nil => 0,
     Cons(_, rest) => 1 + list__len(rest),
   }
 }
 
-@total fn list__to_array(xs: List[a]) -> Array[a] {
+total fn list__to_array(xs: List[a]) -> Array[a] {
   list__fold(xs, [], fn(acc, x) { push(acc, x) })
 }
 
-@total fn option__map(o: Option[a], f: (a) -> b ! e) -> Option[b] ! e {
+total fn option__map(o: Option[a], f: (a) -> b ! e) -> Option[b] ! e {
   match o {
     None => None,
     Some(x) => Some(f(x)),
   }
 }
 
-@total fn option__filter(o: Option[a], keep: (a) -> Bool ! e) -> Option[a] ! e {
+total fn option__filter(o: Option[a], keep: (a) -> Bool ! e) -> Option[a] ! e {
   match o {
     None => None,
     Some(x) => if keep(x) { Some(x) } else { None },
   }
 }
 
-@total fn result__map(r: Result[a, x], f: (a) -> b ! e) -> Result[b, x] ! e {
+total fn result__map(r: Result[a, x], f: (a) -> b ! e) -> Result[b, x] ! e {
   match r {
     Ok(v) => Ok(f(v)),
     Err(err) => Err(err),
@@ -527,7 +546,7 @@ impl ToError[String] {
 }
 
 /// The elements of an array as a list.
-@total pub fn to_list(xs: Array[a]) -> List[a] {
+pub total fn to_list(xs: Array[a]) -> List[a] {
   fold(xs, Nil, fn(acc, x) { Cons(x, acc) }) |> list_reverse_onto(Nil)
 }
 
@@ -539,12 +558,12 @@ fn list_reverse_onto(xs: List[a], acc: List[a]) -> List[a] {
 }
 
 /// The elements of an array (a copy).
-@total pub fn to_array(xs: Array[a]) -> Array[a] {
+pub total fn to_array(xs: Array[a]) -> Array[a] {
   xs
 }
 
 /// The last element; traps on an empty array (`xs[-1]` in Python).
-@total pub fn last(xs: Array[a]) -> a {
+pub total fn last(xs: Array[a]) -> a {
   xs[len(xs) - 1]
 }
 
@@ -559,9 +578,13 @@ pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Show, Display)
 
 pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Show, Display)
 
-pub opaque type SortedDict[k, v] = SortedDictRepr(Array[(k, v)]) derive(Eq, Ord, Show, Display)
+pub opaque type SortedDict[k, v] =
+  | SortedDictRepr(Array[(k, v)])
+  derive(Eq, Ord, Show, Display)
 
-pub opaque type SortedSet[k] = SortedSetRepr(Array[k]) derive(Eq, Ord, Show, Display)
+pub opaque type SortedSet[k] =
+  | SortedSetRepr(Array[k])
+  derive(Eq, Ord, Show, Display)
 
 fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
   decreases len(es) - i
@@ -569,7 +592,7 @@ fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
   if i >= len(es) {
     -1
   } else {
-    let (k2, _) = es[i];
+    let (k2, _) = es[i]
     match cmp(k2, key) {
       Equal => i,
       _ => dict_index_from(es, key, i + 1),
@@ -590,48 +613,48 @@ fn set_index_from(xs: Array[k], key: k, i: Int) -> Int where Ord[k]
   }
 }
 
-@total fn dict__empty() -> Dict[k, v] {
+total fn dict__empty() -> Dict[k, v] {
   DictRepr([])
 }
 
-@total fn dict__insert(d: Dict[k, v], key: k, val: v) -> Dict[k, v] where Ord[k] {
-  let DictRepr(es) = d;
-  let i = dict_index_from(es, key, 0);
+total fn dict__insert(d: Dict[k, v], key: k, val: v) -> Dict[k, v] where Ord[k] {
+  let DictRepr(es) = d
+  let i = dict_index_from(es, key, 0)
   if i < 0 {
     DictRepr(push(es, (key, val)))
   } else {
-    let (k0, _) = es[i];
+    let (k0, _) = es[i]
     DictRepr(set(es, i, (k0, val)))
   }
 }
 
-@total fn dict__get(d: Dict[k, v], key: k) -> Option[v] where Ord[k] {
-  let DictRepr(es) = d;
-  let i = dict_index_from(es, key, 0);
+total fn dict__get(d: Dict[k, v], key: k) -> Option[v] where Ord[k] {
+  let DictRepr(es) = d
+  let i = dict_index_from(es, key, 0)
   if i < 0 {
     None
   } else {
-    let (_, val) = es[i];
+    let (_, val) = es[i]
     Some(val)
   }
 }
 
-@total fn dict__find_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
+total fn dict__find_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
   match dict__get(d, key) {
     Some(val) => val,
     None => default,
   }
 }
 
-@total fn dict__contains(d: Dict[k, v], key: k) -> Bool where Ord[k] {
-  let DictRepr(es) = d;
+total fn dict__contains(d: Dict[k, v], key: k) -> Bool where Ord[k] {
+  let DictRepr(es) = d
   dict_index_from(es, key, 0) >= 0
 }
 
-@total fn dict__remove(d: Dict[k, v], key: k) -> Dict[k, v] where Ord[k] {
-  let DictRepr(es) = d;
+total fn dict__remove(d: Dict[k, v], key: k) -> Dict[k, v] where Ord[k] {
+  let DictRepr(es) = d
   DictRepr(filter(es, fn(e) {
-    let (k2, _) = e;
+    let (k2, _) = e
     match cmp(k2, key) {
       Equal => false,
       _ => true,
@@ -639,72 +662,72 @@ fn set_index_from(xs: Array[k], key: k, i: Int) -> Int where Ord[k]
   }))
 }
 
-@total fn dict__len(d: Dict[k, v]) -> Int {
-  let DictRepr(es) = d;
+total fn dict__len(d: Dict[k, v]) -> Int {
+  let DictRepr(es) = d
   len(es)
 }
 
-@total fn dict__entries(d: Dict[k, v]) -> Array[(k, v)] {
-  let DictRepr(es) = d;
+total fn dict__entries(d: Dict[k, v]) -> Array[(k, v)] {
+  let DictRepr(es) = d
   es
 }
 
-@total fn dict__keys(d: Dict[k, v]) -> Array[k] {
-  let DictRepr(es) = d;
+total fn dict__keys(d: Dict[k, v]) -> Array[k] {
+  let DictRepr(es) = d
   map(es, fn(e) {
-    let (key, _) = e;
+    let (key, _) = e
     key
   })
 }
 
-@total fn dict__values(d: Dict[k, v]) -> Array[v] {
-  let DictRepr(es) = d;
+total fn dict__values(d: Dict[k, v]) -> Array[v] {
+  let DictRepr(es) = d
   map(es, fn(e) {
-    let (_, val) = e;
+    let (_, val) = e
     val
   })
 }
 
-@total fn dict__from_array(es: Array[(k, v)]) -> Dict[k, v] where Ord[k] {
+total fn dict__from_array(es: Array[(k, v)]) -> Dict[k, v] where Ord[k] {
   fold(es, DictRepr([]), fn(d, e) {
-    let (key, val) = e;
+    let (key, val) = e
     dict__insert(d, key, val)
   })
 }
 
-@total fn dict__map_values(d: Dict[k, v], f: (v) -> w ! e) -> Dict[k, w] ! e {
-  let DictRepr(es) = d;
+total fn dict__map_values(d: Dict[k, v], f: (v) -> w ! e) -> Dict[k, w] ! e {
+  let DictRepr(es) = d
   DictRepr(map(es, fn(entry) {
-    let (key, val) = entry;
+    let (key, val) = entry
     (key, f(val))
   }))
 }
 
-@total fn set__empty() -> Set[k] {
+total fn set__empty() -> Set[k] {
   SetRepr([])
 }
 
-@total fn set__insert(s: Set[k], x: k) -> Set[k] where Ord[k] {
-  let SetRepr(xs) = s;
+total fn set__insert(s: Set[k], x: k) -> Set[k] where Ord[k] {
+  let SetRepr(xs) = s
   if set_index_from(xs, x, 0) < 0 { SetRepr(push(xs, x)) } else { s }
 }
 
-@total fn set__contains(s: Set[k], x: k) -> Bool where Ord[k] {
-  let SetRepr(xs) = s;
+total fn set__contains(s: Set[k], x: k) -> Bool where Ord[k] {
+  let SetRepr(xs) = s
   set_index_from(xs, x, 0) >= 0
 }
 
-@total fn set__len(s: Set[k]) -> Int {
-  let SetRepr(xs) = s;
+total fn set__len(s: Set[k]) -> Int {
+  let SetRepr(xs) = s
   len(xs)
 }
 
-@total fn set__to_array(s: Set[k]) -> Array[k] {
-  let SetRepr(xs) = s;
+total fn set__to_array(s: Set[k]) -> Array[k] {
+  let SetRepr(xs) = s
   xs
 }
 
-@total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
+total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
   fold(xs, SetRepr([]), fn(s, x) { set__insert(s, x) })
 }
 
@@ -715,7 +738,7 @@ fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where 
   if lo >= hi {
     (false, lo)
   } else {
-    let mid = lo + quot(hi - lo, 2);
+    let mid = lo + quot(hi - lo, 2)
     match cmp(keys[mid], key) {
       Equal => (true, mid),
       Less => sorted_search(keys, key, mid + 1, hi),
@@ -724,77 +747,83 @@ fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where 
   }
 }
 
-@total fn insert_at(xs: Array[a], i: Int, x: a) -> Array[a] {
-  tabulate(len(xs) + 1, fn(j) { if j < i { xs[j] } else if j == i { x } else { xs[j - 1] } })
+total fn insert_at(xs: Array[a], i: Int, x: a) -> Array[a] {
+  tabulate(len(xs) + 1, fn(j) {
+    if j < i { xs[j] } else if j == i { x } else { xs[j - 1] }
+  })
 }
 
-@total fn sdict_keys(es: Array[(k, v)]) -> Array[k] {
+total fn sdict_keys(es: Array[(k, v)]) -> Array[k] {
   map(es, fn(e) {
-    let (key, _) = e;
+    let (key, _) = e
     key
   })
 }
 
-@total fn sorted_dict__empty() -> SortedDict[k, v] {
+total fn sorted_dict__empty() -> SortedDict[k, v] {
   SortedDictRepr([])
 }
 
-@total fn sorted_dict__insert(d: SortedDict[k, v], key: k, val: v) -> SortedDict[k, v] where Ord[k] {
-  let SortedDictRepr(es) = d;
-  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es));
+total fn sorted_dict__insert(
+  d: SortedDict[k, v],
+  key: k,
+  val: v,
+) -> SortedDict[k, v] where Ord[k] {
+  let SortedDictRepr(es) = d
+  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es))
   if found {
-    let (k0, _) = es[i];
+    let (k0, _) = es[i]
     SortedDictRepr(set(es, i, (k0, val)))
   } else {
     SortedDictRepr(insert_at(es, i, (key, val)))
   }
 }
 
-@total fn sorted_dict__get(d: SortedDict[k, v], key: k) -> Option[v] where Ord[k] {
-  let SortedDictRepr(es) = d;
-  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es));
+total fn sorted_dict__get(d: SortedDict[k, v], key: k) -> Option[v] where Ord[k] {
+  let SortedDictRepr(es) = d
+  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es))
   if found {
-    let (_, val) = es[i];
+    let (_, val) = es[i]
     Some(val)
   } else {
     None
   }
 }
 
-@total fn sorted_dict__len(d: SortedDict[k, v]) -> Int {
-  let SortedDictRepr(es) = d;
+total fn sorted_dict__len(d: SortedDict[k, v]) -> Int {
+  let SortedDictRepr(es) = d
   len(es)
 }
 
-@total fn sorted_dict__entries(d: SortedDict[k, v]) -> Array[(k, v)] {
-  let SortedDictRepr(es) = d;
+total fn sorted_dict__entries(d: SortedDict[k, v]) -> Array[(k, v)] {
+  let SortedDictRepr(es) = d
   es
 }
 
-@total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
+total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
   fold(es, SortedDictRepr([]), fn(d, e) {
-    let (key, val) = e;
+    let (key, val) = e
     sorted_dict__insert(d, key, val)
   })
 }
 
 /// The entry with the smallest key.
-@total fn sorted_dict__min_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
-  let SortedDictRepr(es) = d;
+total fn sorted_dict__min_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
+  let SortedDictRepr(es) = d
   if len(es) == 0 { None } else { Some(es[0]) }
 }
 
 /// The entry with the largest key.
-@total fn sorted_dict__max_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
-  let SortedDictRepr(es) = d;
+total fn sorted_dict__max_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
+  let SortedDictRepr(es) = d
   if len(es) == 0 { None } else { Some(es[len(es) - 1]) }
 }
 
 /// The entries with `lo <= key < hi`, in key order.
-@total fn sorted_dict__range(d: SortedDict[k, v], lo: k, hi: k) -> Array[(k, v)] where Ord[k] {
-  let SortedDictRepr(es) = d;
+total fn sorted_dict__range(d: SortedDict[k, v], lo: k, hi: k) -> Array[(k, v)] where Ord[k] {
+  let SortedDictRepr(es) = d
   filter(es, fn(e) {
-    let (key, _) = e;
+    let (key, _) = e
     match (cmp(key, lo), cmp(key, hi)) {
       (Less, _) => false,
       (_, Less) => true,
@@ -803,33 +832,33 @@ fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where 
   })
 }
 
-@total fn sorted_set__empty() -> SortedSet[k] {
+total fn sorted_set__empty() -> SortedSet[k] {
   SortedSetRepr([])
 }
 
-@total fn sorted_set__insert(s: SortedSet[k], x: k) -> SortedSet[k] where Ord[k] {
-  let SortedSetRepr(xs) = s;
-  let (found, i) = sorted_search(xs, x, 0, len(xs));
+total fn sorted_set__insert(s: SortedSet[k], x: k) -> SortedSet[k] where Ord[k] {
+  let SortedSetRepr(xs) = s
+  let (found, i) = sorted_search(xs, x, 0, len(xs))
   if found { s } else { SortedSetRepr(insert_at(xs, i, x)) }
 }
 
-@total fn sorted_set__contains(s: SortedSet[k], x: k) -> Bool where Ord[k] {
-  let SortedSetRepr(xs) = s;
-  let (found, _) = sorted_search(xs, x, 0, len(xs));
+total fn sorted_set__contains(s: SortedSet[k], x: k) -> Bool where Ord[k] {
+  let SortedSetRepr(xs) = s
+  let (found, _) = sorted_search(xs, x, 0, len(xs))
   found
 }
 
-@total fn sorted_set__to_array(s: SortedSet[k]) -> Array[k] {
-  let SortedSetRepr(xs) = s;
+total fn sorted_set__to_array(s: SortedSet[k]) -> Array[k] {
+  let SortedSetRepr(xs) = s
   xs
 }
 
-@total fn sorted_set__len(s: SortedSet[k]) -> Int {
-  let SortedSetRepr(xs) = s;
+total fn sorted_set__len(s: SortedSet[k]) -> Int {
+  let SortedSetRepr(xs) = s
   len(xs)
 }
 
-@total fn sorted_set__from_array(xs: Array[k]) -> SortedSet[k] where Ord[k] {
+total fn sorted_set__from_array(xs: Array[k]) -> SortedSet[k] where Ord[k] {
   fold(xs, SortedSetRepr([]), fn(s, x) { sorted_set__insert(s, x) })
 }
 
@@ -840,14 +869,12 @@ fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where 
 
 /// A read-only directory handle.
 pub cap effect ReadDir {
-  read_at(path: String) -> String,
-  list_at(path: String) -> Array[String],
+  read_at(path: String) -> String
+  list_at(path: String) -> Array[String]
 }
 
 /// A writable directory handle (create/replace files beneath it).
-pub cap effect WriteDir {
-  write_at(path: String, content: String) -> Unit,
-}
+pub cap effect WriteDir { write_at(path: String, content: String) -> Unit }
 
 /// Read a whole file as text (reading never requires `WriteFS`).
 fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
@@ -855,7 +882,7 @@ fn fs__read_text(path: String) -> String ! {ReadFS, Throw[IoError]} {
 }
 
 /// Read a whole file as text, returning I/O failures as values.
-fn fs__try_read_text(path: String) -> Result[String, IoError] ! {ReadFS} {
+fn fs__try_read_text(path: String) -> Result[String, IoError] ! ReadFS {
   attempt(fn() { fs__read_text(path) })
 }
 
@@ -864,12 +891,12 @@ fn fs__try_read_text(path: String) -> Result[String, IoError] ! {ReadFS} {
 // their own (`RuntimeStats`), outside `Console`.
 
 /// Restart the allocation counters.
-fn runtime_stats__reset() -> Unit ! {RuntimeStats} {
+fn runtime_stats__reset() ! RuntimeStats {
   bench_reset_stats()
 }
 
 /// Report the allocations since the last `reset`, under `label`.
-fn runtime_stats__report(label: String) -> Unit ! {RuntimeStats} {
+fn runtime_stats__report(label: String) ! RuntimeStats {
   bench_report_stats(label)
 }
 
@@ -879,7 +906,7 @@ fn runtime_stats__report(label: String) -> Unit ! {RuntimeStats} {
 // common orders so call sites cannot get them backwards.
 
 /// Run `body`, returning its value as `Ok` or the error it throws as `Err`.
-@total pub fn attempt(body: () -> a ! {Throw[e] | r}) -> Result[a, e] ! r {
+pub total fn attempt(body: () -> a ! {Throw[e] | r}) -> Result[a, e] ! r {
   handle body() {
     return(x) => Ok(x),
     throw(err) => Err(err),
@@ -891,7 +918,10 @@ fn runtime_stats__report(label: String) -> Unit ! {RuntimeStats} {
 /// *outside* it, so a failed run's state is discarded with it and only
 /// `Err(e)` escapes. (Handling `Throw` inside the state handler instead
 /// would keep the partial writes.)
-@total pub fn transactional(with_state: (() -> a ! h) -> b ! {Throw[e] | r}, body: () -> a ! h) -> Result[b, e] ! r {
+pub total fn transactional(
+  with_state: (() -> a ! h) -> b ! {Throw[e] | r},
+  body: () -> a ! h,
+) -> Result[b, e] ! r {
   attempt(fn() { with_state(body) })
 }
 
@@ -900,15 +930,16 @@ fn runtime_stats__report(label: String) -> Unit ! {RuntimeStats} {
 pub type Timeout = Timeout(Int)
 
 /// Cooperative cancellation points for `with_timeout`.
-pub effect Deadline {
-  checkpoint() -> Unit,
-}
+pub effect Deadline { checkpoint() -> Unit }
 
 /// Run `body` with a deadline `limit_ms` milliseconds from now: each
 /// `checkpoint()` it performs past the deadline abandons the run with
 /// `Err(Timeout(limit_ms))`.
-@total pub fn with_timeout(limit_ms: Int, body: () -> a ! {Deadline | r}) -> Result[a, Timeout] ! {Clock | r} {
-  let start = now_ms();
+pub total fn with_timeout(
+  limit_ms: Int,
+  body: () -> a ! {Deadline | r},
+) -> Result[a, Timeout] ! {Clock | r} {
+  let start = now_ms()
   handle body() {
     return(x) => Ok(x),
     checkpoint() => if now_ms() - start > limit_ms { Err(Timeout(limit_ms)) } else { resume(()) },
@@ -917,26 +948,28 @@ pub effect Deadline {
 
 /// The private store behind `with_temp_dir`.
 effect TempFiles {
-  temp_read(path: String) -> String,
-  temp_write(path: String, content: String) -> Unit,
+  temp_read(path: String) -> String
+  temp_write(path: String, content: String) -> Unit
 }
 
 /// Run `body` in a fresh, empty, in-memory directory: its `ReadFS` and
 /// `WriteFS` operations see only the files it wrote itself, nothing touches
 /// the real file system, and every file is discarded when it returns.
 /// Reading a file it never wrote throws an `IoError`.
-@total pub fn with_temp_dir(body: () -> a ! {ReadFS, WriteFS | r}) -> a ! {Throw[IoError] | r} {
-  handle (handle (handle body() {
+pub total fn with_temp_dir(body: () -> a ! {ReadFS, WriteFS | r}) -> a ! {Throw[IoError] | r} {
+  handle handle handle body() {
     read_file(p) => resume(temp_read(p)),
-  }) {
+  } {
     write_file(p, c) => resume(temp_write(p, c)),
-  }) {
-    let files = dict__empty(),
+  } state files = dict__empty() {
     temp_read(p) => match dict__get(files, p) {
-      Some(c) => resume(c, files),
+      Some(c) => resume(c),
       None => throw(IoError("no such file in the temporary directory: " ++ p)),
     },
-    temp_write(p, c) => resume((), dict__insert(files, p, c)),
+    temp_write(p, c) => {
+      files = dict__insert(files, p, c)
+      resume()
+    }
   }
 }
 
@@ -952,40 +985,40 @@ effect TempFiles {
 pub struct Range { cur: Int, end: Int }
 
 /// `start, start + 1, ..., end - 1` (empty when `end <= start`).
-@total pub fn range(start: Int, end: Int) -> Range {
+pub total fn range(start: Int, end: Int) -> Range {
   Range(start, end)
 }
 
 impl Iterator[Range] {
-  type Item = Int;
+  type Item = Int
 
   fn next(self) {
-    let Range(cur, end) = self;
+    let Range(cur, end) = self
     if cur < end { Some((cur, Range(cur + 1, end))) } else { None }
   }
 }
 
 impl Iterable[Range] {
-  type Item = Int;
-  type Iter = Range;
+  type Item = Int
+  type Iter = Range
 
   fn iter(self) {
     self
   }
 }
 
-@total fn range__len(r: Range) -> Int {
-  let Range(cur, end) = r;
+total fn range__len(r: Range) -> Int {
+  let Range(cur, end) = r
   if end > cur { end - cur } else { 0 }
 }
 
-@total fn range__to_array(r: Range) -> Array[Int] {
-  let Range(cur, end) = r;
+total fn range__to_array(r: Range) -> Array[Int] {
+  let Range(cur, end) = r
   array::range(cur, end)
 }
 
-@total fn range__to_list(r: Range) -> List[Int] {
-  let Range(cur, end) = r;
+total fn range__to_list(r: Range) -> List[Int] {
+  let Range(cur, end) = r
   range_list_from(end - 1, cur, Nil)
 }
 
@@ -995,8 +1028,8 @@ fn range_list_from(i: Int, lo: Int, acc: List[Int]) -> List[Int]
   if i < lo { acc } else { range_list_from(i - 1, lo, Cons(i, acc)) }
 }
 
-@total fn range__fold(r: Range, init: b, f: (b, Int) -> b ! e) -> b ! e {
-  let Range(cur, end) = r;
+total fn range__fold(r: Range, init: b, f: (b, Int) -> b ! e) -> b ! e {
+  let Range(cur, end) = r
   range_fold_from(cur, end, init, f)
 }
 
@@ -1006,32 +1039,46 @@ fn range_fold_from(i: Int, end: Int, acc: b, f: (b, Int) -> b ! e) -> b ! e
   if i >= end { acc } else { range_fold_from(i + 1, end, f(acc, i), f) }
 }
 
-@total fn range__map(r: Range, f: (Int) -> b ! e) -> Array[b] ! e {
+total fn range__map(r: Range, f: (Int) -> b ! e) -> Array[b] ! e {
   range__fold(r, [], fn(acc, i) { push(acc, f(i)) })
 }
 
-@total fn range__filter(r: Range, keep: (Int) -> Bool ! e) -> Array[Int] ! e {
-  range__fold(r, [], fn(acc, i) { if keep(i) { push(acc, i) } else { acc } })
+total fn range__filter(r: Range, keep: (Int) -> Bool ! e) -> Array[Int] ! e {
+  range__fold(r, [], fn(acc, i) {
+    if keep(i) { push(acc, i) } else { acc }
+  })
 }
 
-@total fn range__any(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
-  let Range(cur, end) = r;
+total fn range__any(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
+  let Range(cur, end) = r
   range_any_from(cur, end, p)
 }
 
 fn range_any_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
   decreases end - i
 {
-  if i >= end { false } else if p(i) { true } else { range_any_from(i + 1, end, p) }
+  if i >= end {
+    false
+  } else if p(i) {
+    true
+  } else {
+    range_any_from(i + 1, end, p)
+  }
 }
 
-@total fn range__all(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
-  let Range(cur, end) = r;
+total fn range__all(r: Range, p: (Int) -> Bool ! e) -> Bool ! e {
+  let Range(cur, end) = r
   range_all_from(cur, end, p)
 }
 
 fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
   decreases end - i
 {
-  if i >= end { true } else if p(i) { range_all_from(i + 1, end, p) } else { false }
+  if i >= end {
+    true
+  } else if p(i) {
+    range_all_from(i + 1, end, p)
+  } else {
+    false
+  }
 }

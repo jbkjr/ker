@@ -261,7 +261,7 @@ pub fn show(prog: &Program, v: &Value) -> String {
             W::S(s) => out.push_str(s),
             W::Label(l) => {
                 out.push_str(l);
-                out.push_str(" = ");
+                out.push_str(": ");
             }
             W::V(v) => match v {
                 Value::Int(n) => out.push_str(&n.to_string()),

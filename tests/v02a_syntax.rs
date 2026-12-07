@@ -205,18 +205,18 @@ fn plain_strings_and_brace_escapes() {
 #[test]
 fn nested_interpolation_expressions() {
     // Strings (themselves interpolated) and braces inside `{...}`.
-    let e = tail_of("\"a {f(\"b{c}\", {k = 1}.k)} d\"");
+    let e = tail_of("\"a {f(\"b{c}\", {k: 1}.k)} d\"");
     let ExprKind::Interp(parts) = &e.kind else { panic!() };
     let InterpPart::Expr { expr: call, spec: None } = &parts[1] else { panic!() };
     let ExprKind::Call(_, args) = &call.kind else { panic!("{:?}", call.kind) };
     assert!(matches!(&args[0].kind, ExprKind::Interp(_)));
     assert!(matches!(&args[1].kind, ExprKind::Field(..)));
-    canonical("fn f(c) {\n  \"a {g(\"b{c}\", {k = 1}.k)} d {match c {\n    _ => 1,\n  }}\"\n}\n".split_once(" {match").map(|_| "fn f(c) {\n  \"a {g(\"b{c}\", {k = 1}.k)} d\"\n}\n").unwrap());
+    canonical("fn f(c) {\n  \"a {g(\"b{c}\", {k: 1}.k)} d {match c {\n    _ => 1,\n  }}\"\n}\n".split_once(" {match").map(|_| "fn f(c) {\n  \"a {g(\"b{c}\", { k: 1 }.k)} d\"\n}\n").unwrap());
     // A record right after `{` keeps a separating space so it is not `{{`.
-    let out = fmt("fn f() { \"{ {a = 1}.a }\" }");
-    assert!(out.contains("\"{ {a = 1}.a}\""), "{}", out);
+    let out = fmt("fn f() { \"{ {a: 1}.a }\" }");
+    assert!(out.contains("\"{ { a: 1 }.a}\""), "{}", out);
     // Struct literals are allowed inside an interpolation in a loop head.
-    parse_ok("fn f() { for c in \"{Config { a = 1 }}\" { c } }");
+    parse_ok("fn f() { for c in \"{Config { a: 1 }}\" { c } }");
 }
 
 #[test]
@@ -261,7 +261,6 @@ fn deeply_nested_interpolation_is_an_error_not_a_crash() {
 fn python_floor_division_in_a_comment_warns() {
     for src in [
         "fn f(a) {\n  a // 2\n}\n",
-        "fn f(x, y) {\n  x // y\n}\n",
         "fn f(t, n) {\n  t // (n + 1)\n}\n",
         "fn f(t, xs) {\n  t // len(xs) + 1\n}\n",
         "fn f(xs) {\n  xs[0] // 2;\n}\n",
@@ -283,6 +282,8 @@ fn ordinary_comments_do_not_warn() {
         "fn f() {\n  let x = 1; // note\n  x\n}\n",
         "fn f(x) {\n  g(x) // explain this call\n}\n",
         "fn f(x) {\n  x // the result\n}\n",
+        "fn f(x, y) {\n  x // y\n}\n",
+        "fn f() {\n  var total = 0 // accumulator\n  total\n}\n",
         "fn f() {\n  // 2\n  1\n}\n",
         "fn f() {\n  if true { 1 } else { 2 } // 3\n}\n",
         "fn f(x) {\n  x /// doc-ish\n}\n",
@@ -318,7 +319,7 @@ fn var_and_place_assignments() {
     assert!(matches!(&target.segs[0], PlaceSeg::Index(e) if is_var(e, "i")));
     assert!(matches!(&target.segs[1], PlaceSeg::Field(n, _) if n == "pos"));
     assert!(matches!(&target.segs[2], PlaceSeg::Field(n, _) if n == "x"));
-    canonical("fn f(xs, grid, i, j, q, cfg) {\n  var total: Int = 0;\n  total += xs[i];\n  grid[i][j] = total % 7;\n  grid[i, j] *= 2;\n  cfg.port = 8080;\n  q[i].pos.x += 1;\n  total\n}\n");
+    canonical("fn f(xs, grid, i, j, q, cfg) {\n  var total: Int = 0\n  total += xs[i]\n  grid[i][j] = total % 7\n  grid[i, j] *= 2\n  cfg.port = 8080\n  q[i].pos.x += 1\n  total\n}\n");
 }
 
 #[test]
@@ -333,8 +334,8 @@ fn bad_assignment_targets() {
 fn block_starting_with_an_assignment_is_not_a_record() {
     let e = tail_of("{ x = 1; x }");
     assert!(matches!(&e.kind, ExprKind::Block(b) if matches!(b.stmts[0], Stmt::Assign { .. })));
-    assert!(matches!(&tail_of("{x = 1, y = 2}").kind, ExprKind::Record(fs) if fs.len() == 2));
-    assert!(matches!(&tail_of("{x = f(a, b)}").kind, ExprKind::Record(_)));
+    assert!(matches!(&tail_of("{x: 1, y: 2}").kind, ExprKind::Record(fs) if fs.len() == 2));
+    assert!(matches!(&tail_of("{x: f(a, b)}").kind, ExprKind::Record(_)));
     assert!(matches!(&tail_of("{ x = f(a, b); }").kind, ExprKind::Block(_)));
 }
 
@@ -358,7 +359,7 @@ fn loops_and_early_exit() {
     assert!(matches!(cond.kind, ExprKind::Bool(true)));
     assert!(matches!(&wb.stmts[0], Stmt::Expr(x) if matches!(x.kind, ExprKind::Return(None))));
     canonical(
-        "fn f(xs) {\n  var n = 0;\n  for x in xs {\n    if x < 0 { continue }\n    n += x;\n  }\n  while n > 100 {\n    n -= 100;\n    if n == 7 { break }\n  }\n  return n;\n}\n",
+        "fn f(xs) {\n  var n = 0\n  for x in xs {\n    if x < 0 { continue }\n    n += x\n  }\n  while n > 100 {\n    n -= 100\n    if n == 7 { break }\n  }\n  return n\n}\n",
     );
     assert_error("fn f(xs) { for x xs { x } }", "E_PARSE");
 }
@@ -384,7 +385,7 @@ fn two_form_with() {
     assert!(matches!(&b.stmts[0], Stmt::With { pat: None, .. }));
     assert!(matches!(&b.stmts[1], Stmt::With { pat: Some(p), .. } if matches!(&p.kind, PatKind::Var(n) if n == "x")));
     assert!(matches!(&b.stmts[2], Stmt::With { pat: Some(p), expr, .. } if matches!(p.kind, PatKind::Tuple(_)) && matches!(expr.kind, ExprKind::Try(_))));
-    canonical("fn f() {\n  with seeded(1);\n  with dir <- fs::open_read_dir(\"./data\");\n  with (a, b) <- pair();\n  a + b\n}\n");
+    canonical("fn f() {\n  with seeded(1)\n  with dir <- fs::open_read_dir(\"./data\")\n  with (a, b) <- pair()\n  a + b\n}\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -441,27 +442,27 @@ fn named_field_variants() {
 
 #[test]
 fn struct_literals() {
-    let e = tail_of("Config { host, port = 80 }");
+    let e = tail_of("Config { host, port: 80 }");
     let ExprKind::StructLit { path, base, fields } = &e.kind else { panic!("{:?}", e.kind) };
     assert_eq!(path.to_text(), "Config");
     assert!(base.is_none());
     assert!(fields[0].punned && is_var(&fields[0].value, "host"));
     assert!(!fields[1].punned && matches!(fields[1].value.kind, ExprKind::Int(80)));
-    let e = tail_of("Config { ..cfg, port = 8080 }");
+    let e = tail_of("Config { ..cfg, port: 8080 }");
     assert!(matches!(&e.kind, ExprKind::StructLit { base: Some(b), fields, .. } if is_var(b, "cfg") && fields.len() == 1));
-    let e = tail_of("geo::Circle { r = 1.0 }");
+    let e = tail_of("geo::Circle { r: 1.0 }");
     assert!(matches!(&e.kind, ExprKind::StructLit { path, .. } if path.to_text() == "geo::Circle"));
     assert!(matches!(&tail_of("Unit {}").kind, ExprKind::StructLit { fields, base: None, .. } if fields.is_empty()));
     // The record update form without a path is unchanged.
-    assert!(matches!(&tail_of("{..cfg, port = 8080}").kind, ExprKind::RecordUpdate(..)));
-    canonical("fn f(host, port, cfg) {\n  [Config { host, port }, Config { host = \"x\", port = 80 }, Config { ..cfg, port = 8080 }, Config { ..cfg }, Unit {}]\n}\n");
+    assert!(matches!(&tail_of("{..cfg, port: 8080}").kind, ExprKind::RecordUpdate(..)));
+    canonical("fn f(host, port, cfg) {\n  [Config { host, port }, Config { host: \"x\", port: 80 }, Config { ..cfg, port: 8080 }, Config { ..cfg }, Unit {}]\n}\n");
 }
 
 #[test]
 fn struct_literals_are_not_allowed_in_condition_heads() {
     for src in [
-        "fn f(c) { if c == Config { a = 1 } { 1 } else { 2 } }",
-        "fn f(c) { while c == Config { a = 1, b = 2 } { 1 } }",
+        "fn f(c) { if c == Config { a: 1 } { 1 } else { 2 } }",
+        "fn f(c) { while c == Config { a: 1, b: 2 } { 1 } }",
         "fn f() { for x in Items { ..base } { x } }",
         "fn f() { match Config { a, b } { _ => 1 } }",
     ] {
@@ -475,9 +476,9 @@ fn struct_literals_are_not_allowed_in_condition_heads() {
     parse_ok("fn f(x) { match x == Red { true => 1, false => 0 } }");
     // Parenthesized (or nested in a call) struct literals are fine, and the
     // formatter keeps the parentheses it needs.
-    canonical("fn f(c) {\n  if (c == Config { a = 1 }) { 1 } else { 2 }\n}\n");
-    canonical("fn f(c) {\n  if ok(Config { a = 1 }) { 1 } else { 2 }\n}\n");
-    canonical("fn f(xs) {\n  for x in (Range { lo = 0, hi = 3 }) {\n    g(x);\n  }\n}\n");
+    canonical("fn f(c) {\n  if (c == Config { a: 1 }) { 1 } else { 2 }\n}\n");
+    canonical("fn f(c) {\n  if ok(Config { a: 1 }) { 1 } else { 2 }\n}\n");
+    canonical("fn f(xs) {\n  for x in (Range { lo: 0, hi: 3 }) {\n    g(x)\n  }\n}\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -509,7 +510,7 @@ fn row_aliases() {
 
 #[test]
 fn effect_modifiers_and_capabilities() {
-    let src = "pub cap effect ReadDir {\n  tail list(path: String) -> Array[String],\n  abort fail(msg: String) -> Never,\n  multi flip(p: Float) -> Bool,\n  plain() -> Int,\n  abort(msg: String) -> Int,\n}\n";
+    let src = "pub cap effect ReadDir {\n  tail list(path: String) -> Array[String]\n  abort fail(msg: String)\n  multi flip(p: Float) -> Bool\n  plain() -> Int\n  abort(msg: String) -> Int\n}\n";
     let m = parse_ok(src);
     let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
     assert!(e.is_cap && e.vis == Visibility::Pub);
@@ -533,20 +534,23 @@ fn effect_modifiers_and_capabilities() {
 
 #[test]
 fn attributes() {
-    let m = parse_ok("@total fn a() { 1 }\n@fbip fn b() { 1 }\n@fbip(0) fn c() { 1 }\n@tco @kernel pub fn d() { 1 }\nfn e() {\n  @total fn inner(x) { x }\n  inner(1)\n}\n");
-    assert_eq!(fn_named(&m, "a").attrs.iter().map(|a| a.kind).collect::<Vec<_>>(), vec![AttrKind::Total]);
+    let m = parse_ok("total fn a() { 1 }\n@fbip fn b() { 1 }\n@fbip(0) fn c() { 1 }\n@tco @kernel pub fn d() { 1 }\nfn e() {\n  total fn inner(x) { x }\n  inner(1)\n}\n");
+    assert!(fn_named(&m, "a").is_total && fn_named(&m, "a").attrs.is_empty());
+    assert!(!fn_named(&m, "b").is_total);
     assert_eq!(fn_named(&m, "b").attrs[0].kind, AttrKind::Fbip(None));
     assert_eq!(fn_named(&m, "c").attrs[0].kind, AttrKind::Fbip(Some(0)));
     let d = fn_named(&m, "d");
     assert_eq!(d.attrs.iter().map(|a| a.kind).collect::<Vec<_>>(), vec![AttrKind::Tco, AttrKind::Kernel]);
     assert_eq!(d.vis, Visibility::Pub);
-    assert!(matches!(&fn_named(&m, "e").body.stmts[0], Stmt::Fn(f) if f.attrs[0].kind == AttrKind::Total));
-    canonical("@total fn a() {\n  1\n}\n\n@fbip(0) @tco pub fn c() {\n  1\n}\n");
+    assert!(matches!(&fn_named(&m, "e").body.stmts[0], Stmt::Fn(f) if f.is_total && f.attrs.is_empty()));
+    canonical("total fn a() {\n  1\n}\n\n@fbip(0) @tco\npub fn c() {\n  1\n}\n");
     // Attributes on effect operations, trait methods and impl methods.
-    canonical("effect E {\n  @total tail get() -> Int,\n}\n\nimpl Show[T] {\n  @total fn show(x) {\n    \"T\"\n  }\n}\n");
-    let e = assert_error("@foo fn f() { 1 }", "E_PARSE");
-    assert!(e.message.contains("@total"), "{}", e.message);
-    assert_error("@total @total fn f() { 1 }", "E_PARSE");
+    canonical("effect E { tail get() -> Int }\n\nimpl Show[T] {\n  total fn show(x) {\n    \"T\"\n  }\n}\n");
+    assert_error("@foo fn f() { 1 }", "E_PARSE");
+    // `@total` is gone: totality is the `total fn` modifier.
+    let e = assert_error("@total fn f() { 1 }", "E_PARSE");
+    assert!(e.message.contains("Write `total fn` instead of `@total fn`"), "{}", e.message);
+    assert_error("trait T[a] { @total fn f(x: a) -> a }", "E_PARSE");
     assert_error("@total type T = A", "E_PARSE");
     assert_error("@fbip(-1) fn f() { 1 }", "E_PARSE");
 }
@@ -556,41 +560,40 @@ fn attributes() {
 
 #[test]
 fn handler_state_name_and_finally() {
-    let e = tail_of("handle body() state bank = bank0 { return(x) => (x, bank), load(k) => resume(k, bank), finally(b) => close(b) }");
+    let e = tail_of("handle body() state bank = bank0 { return(x) => (x, bank), load(k) => resume(k), finally => close(bank) }");
     let ExprKind::Handle(_, h) = &e.kind else { panic!() };
     assert!(matches!(&h.state, Some((_, n, init)) if n == "bank" && is_var(init, "bank0")));
-    assert_eq!(h.state_syntax, StateSyntax::Head);
     assert!(h.as_name.is_none());
-    let f = h.finally.as_ref().unwrap();
-    assert!(matches!(&f.param, Some(p) if matches!(&p.kind, PatKind::Var(n) if n == "b")));
+    assert!(matches!(&h.finally.as_ref().unwrap().body.kind, ExprKind::Call(..)));
     let e = tail_of("handle body() as h { finally => done(), ask() => resume(1) }");
     let ExprKind::Handle(_, h) = &e.kind else { panic!() };
     assert!(matches!(&h.as_name, Some((_, n, _)) if n == "h"));
-    assert!(h.finally.as_ref().unwrap().param.is_none());
+    assert!(h.finally.is_some());
     // Either order is accepted; `as` prints first.
     let out = fmt("fn f() { handle body() state s = s0 as h { return(x) => x } }");
     assert!(out.contains("handle body() as h state s = s0 {"), "{}", out);
-    canonical("fn f(s0) {\n  handle body() as h state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s, s),\n    finally(s) => close(s),\n  }\n}\n");
-    // v0.1's `let` state inside the braces still parses and round-trips.
-    let e = tail_of("handle body() { let s = 0, get() => resume(s, s) }");
-    let ExprKind::Handle(_, h) = &e.kind else { panic!() };
-    assert_eq!(h.state_syntax, StateSyntax::LegacyLet);
-    canonical("fn f() {\n  handle body() {\n    let s = 0,\n    get() => resume(s, s),\n  }\n}\n");
+    canonical("fn f(s0) {\n  handle body() as h state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s),\n    put(t) => {\n      s = t\n      resume()\n    }\n    finally => close(s),\n  }\n}\n");
+    // v0.1's `let` state inside the braces, two-argument `resume` and
+    // `finally(s)` are gone, each with a crisp error.
+    let e = assert_error("fn f() { handle body() { let s = 0, get() => resume(s) } }", "E_PARSE");
+    assert!(e.message.contains("state s = "), "{}", e.message);
+    let e = assert_error("fn f() { handle body() state s = 0 { get() => resume(s, s + 1) } }", "E_RESUME_STATE_ARG");
+    assert!(e.message.contains("clause-scoped `var`"), "{}", e.message);
+    let e = assert_error("fn f() { handle body() state s = 0 { finally(t) => t } }", "E_PARSE");
+    assert!(e.message.contains("`finally` takes no parameter"), "{}", e.message);
     assert_error("fn f() { handle b() state s = 1 { let t = 2, x() => 1 } }", "E_PARSE");
     assert_error("fn f() { handle b() { finally => 1, finally => 2 } }", "E_PARSE");
 }
 
 #[test]
-fn head_state_is_the_same_program_as_legacy_let_state() {
-    let head = "effect Counter { tick() -> Unit }\n\nfn count(body: () -> a ! {Counter | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n),\n    tick() => resume((), n + 1),\n  }\n}\n\nfn main() -> (Int, Int) {\n  count(fn() { tick(); tick(); 7 })\n}\n";
-    let legacy = head.replace("handle body() state n = 0 {\n", "handle body() {\n    let n = 0,\n");
-    let a = driver::check_str("head.ker", head);
-    let b = driver::check_str("legacy.ker", &legacy);
+fn handler_state_is_a_clause_scoped_var_and_resume_unit_is_sugar() {
+    let src = "effect Counter { tick() -> Unit }\n\nfn count(body: () -> a ! {Counter | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n),\n    tick() => {\n      n = n + 1\n      resume()\n    }\n  }\n}\n\nfn main() -> (Int, Int) {\n  count(fn() {\n    tick()\n    tick()\n    7\n  })\n}\n";
+    let a = driver::check_str("count.ker", src);
     assert!(a.ok(), "{}", a.render());
+    // `resume()` and `resume(())` are the same program.
+    let b = driver::check_str("count2.ker", &src.replace("resume()", "resume(())"));
     assert!(b.ok(), "{}", b.render());
-    let ha = hash::module_hash(&a.resolved, a.resolved.entry_module(), &hash::digest_program(&a.resolved));
-    let hb = hash::module_hash(&b.resolved, b.resolved.entry_module(), &hash::digest_program(&b.resolved));
-    assert_eq!(ha, hb, "the two state spellings must be one program");
+    canonical(src);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,13 +601,13 @@ fn head_state_is_the_same_program_as_legacy_let_state() {
 
 #[test]
 fn traits_with_supertraits_assoc_types_and_defaults() {
-    let src = "pub trait IndexSet[c] : Index[c] {\n  type Key\n  type Val\n  @total fn set_at(self: c, k: Key, v: Val) -> c\n  fn lt(self: c, other: c) -> Bool {\n    true\n  }\n}\n";
+    let src = "pub trait IndexSet[c] : Index[c] {\n  type Key\n  type Val\n  total fn set_at(self: c, k: Key, v: Val) -> c\n  fn lt(self: c, other: c) -> Bool {\n    true\n  }\n}\n";
     let m = parse_ok(src);
     let ItemKind::Trait(t) = &m.items[0].kind else { panic!() };
     assert_eq!(t.supertraits.len(), 1);
     assert_eq!(t.supertraits[0].trait_name.to_text(), "Index");
     assert_eq!(t.assoc_types.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["Key", "Val"]);
-    assert_eq!(t.methods[0].attrs[0].kind, AttrKind::Total);
+    assert!(t.methods[0].is_total && t.methods[0].attrs.is_empty());
     assert!(t.methods[0].default_body.is_none() && t.methods[1].default_body.is_some());
     canonical(src);
     parse_ok("trait Iterator[it] { type Item fn next(self: it) -> Option[(Item, it)] }\ntrait Ord2[a] : Eq[a], Show[a] { fn cmp(x: a, y: a) -> Int }\n");
@@ -617,7 +620,7 @@ fn associated_type_bounds_and_impls() {
     assert_eq!(f.bounds.len(), 2);
     assert!(matches!(&f.bounds[0].assoc_eqs[..], [(n, TypeExpr::Named { path, .. }, _)] if n == "Item" && path.name == "Int"));
     assert!(matches!(&f.bounds[1].assoc_eqs[..], [(n, TypeExpr::Var(v, _), _)] if n == "Scalar" && v == "t"));
-    let src = "impl Iterable[Array[a]] {\n  type Item = a;\n  type Iter = ArrayIter[a];\n\n  fn iter(self) {\n    self\n  }\n}\n";
+    let src = "impl Iterable[Array[a]] {\n  type Item = a\n  type Iter = ArrayIter[a]\n\n  fn iter(self) {\n    self\n  }\n}\n";
     let m = parse_ok(src);
     let ItemKind::Impl(i) = &m.items[0].kind else { panic!() };
     assert_eq!(i.assoc_types.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(), vec!["Item", "Iter"]);
@@ -663,7 +666,7 @@ fn total_function_types_and_inferred_types() {
     canonical("fn apply(f: total (Int) -> Int, g: total (Int, Int) -> Int ! e) -> Int {\n  f(g(1, 2))\n}\n");
     let b = body("fn f() {\n  let xs: Array[_] = [];\n  xs\n}\n");
     assert!(matches!(&b.stmts[0], Stmt::Let { ty: Some(TypeExpr::Named { args, .. }), .. } if matches!(args[0], TypeExpr::Infer(_))));
-    canonical("fn f() {\n  let xs: Array[_] = [];\n  xs\n}\n");
+    canonical("fn f() {\n  let xs: Array[_] = []\n  xs\n}\n");
     assert_error("fn f(x: total Int) { 1 }", "E_PARSE");
     // `total` stays a name everywhere else.
     parse_ok("fn total(total) { total }");
@@ -743,7 +746,7 @@ fn reserved_slice_syntax() {
 }
 
 #[test]
-fn raw_strings_format_specs_dict_literals_and_match_brace_eq() {
+fn raw_strings_format_specs_dict_literals_and_assignment_blocks() {
     // Raw strings: no escapes, no interpolation.
     assert!(matches!(&tail_of("r\"\\d{4}\"").kind, ExprKind::Str(s) if s == "\\d{4}"));
     assert!(matches!(&tail_of("r#\"say \"hi\" \\n {x}\"#").kind, ExprKind::Str(s) if s == "say \"hi\" \\n {x}"));
@@ -760,14 +763,14 @@ fn raw_strings_format_specs_dict_literals_and_match_brace_eq() {
     // Literal WITH format spec is intentional and accepted; bad format spec errors.
     parse_ok("fn f() { \"{3.14159:.2f}\" }");
     assert_error("fn f(x) { \"{x:Int}\" }", "E_FORMAT_SPEC");
-    // Dict literals `{:}` and `{"a": 1, "b": 2}`.
-    assert!(matches!(&tail_of("{:}").kind, ExprKind::Dict(es) if es.is_empty()));
-    assert!(matches!(&tail_of("{\"a\": 1, \"b\": 2}").kind, ExprKind::Dict(es) if es.len() == 2));
-    canonical("fn f() {\n  ({:}, {\"a\": 1, \"b\": 2})\n}\n");
-    // Match arm `{ x = v }` (no comma, no semicolon) parses as `BraceEq`.
-    let e = tail_of("match opt { Some(v) => { x = v }, None => { x = 0, } }");
+    // Dict literals use square brackets: `[:]` and `["a": 1, "b": 2]`.
+    assert!(matches!(&tail_of("[:]").kind, ExprKind::Dict(es) if es.is_empty()));
+    assert!(matches!(&tail_of("[\"a\": 1, \"b\": 2]").kind, ExprKind::Dict(es) if es.len() == 2));
+    canonical("fn f() {\n  ([:], [\"a\": 1, \"b\": 2])\n}\n");
+    // A match arm `{ x = v }` is always an assignment block; `{ x: v }` is a record.
+    let e = tail_of("match opt { Some(v) => { x = v }, None => { x: 0 } }");
     let ExprKind::Match(_, arms) = &e.kind else { panic!() };
-    assert!(matches!(&arms[0].body.kind, ExprKind::BraceEq { name, .. } if name == "x"));
+    assert!(matches!(&arms[0].body.kind, ExprKind::Block(b) if matches!(&b.stmts[..], [Stmt::Assign { .. }])));
     assert!(matches!(&arms[1].body.kind, ExprKind::Record(fs) if fs.len() == 1));
 }
 
@@ -781,24 +784,69 @@ fn derive_accepts_any_trait_path() {
 // ---------------------------------------------------------------------------
 // Whole-file formatting and the semantic gate
 
-const KITCHEN_SINK: &str = "// v0.2a surface tour\n\
-use std::dict\n\
-pub use geo::{Shape, area}\n\
-\n\
-pub row Console = {Stdout, Stderr, Stdin}\n\
-\n\
-pub cap effect ReadDir {\n  tail list(path: String) -> Array[String],\n  abort fail(msg: String) -> Never, // no resume\n}\n\
-\n\
-pub struct Config { host: String, port: Int } derive(Eq, Show)\n  invariant port > 0\n\
-\n\
-type Shape = Circle { r: Float } | Rect { w: Float, h: Float } | Empty\n\
-\n\
-pub trait Iterable[c] {\n  type Item\n  type Iter\n  @total fn iter(self: c) -> Iter\n}\n\
-\n\
-/// Sums with a loop.\n\
-@total pub(pkg) fn total_of(xs: Array[Int], f: total (Int) -> Int) -> Int\n  spec requires len(xs) >= 0\n{\n  var total = 0; // accumulator\n  for x in xs {\n    if x < 0 { continue }\n    total += f(x) % 10;\n  }\n  while total > 100 {\n    total -= 100;\n  }\n  total\n}\n\
-\n\
-fn main(cfg: Config) -> String ! {Console, ReadDir@s} {\n  with dir <- open(\"./data\");\n  let c2 = Config { ..cfg, port = 8080 };\n  let n = parse(\"42\")? |> add(1, _);\n  handle run(dir) as h state seen = 0 {\n    return(x) => x,\n    finally(s) => log(\"seen {s} items, {{done}}\"),\n  }\n  \"host = {c2.host}, n = {n}\"\n}\n";
+const KITCHEN_SINK: &str = r#"// v0.2a surface tour
+use std::dict
+pub use geo::{Shape, area}
+
+pub row Console = {Stdout, Stderr, Stdin}
+
+pub cap effect ReadDir {
+  tail list(path: String) -> Array[String]
+  abort fail(msg: String) // no resume
+}
+
+effect Meter { tail tick() -> Unit }
+
+pub struct Config { host: String, port: Int }
+  invariant port > 0
+
+type Shape = Circle { r: Float } | Rect { w: Float, h: Float } | Empty
+
+pub trait Iterable[c] {
+  type Item
+  type Iter
+  total fn iter(self: c) -> Iter
+}
+
+/// Sums with a loop.
+pub(pkg) total fn total_of(xs: Array[Int], f: total (Int) -> Int) -> Int
+  spec requires len(xs) >= 0
+{
+  var total = 0 // accumulator
+  for x in xs {
+    if x < 0 { continue }
+    total += f(x) % 10
+  }
+  while total > 100 {
+    total -= 100
+  }
+  total
+}
+
+total fn double(x: Int) -> Int = x * 2
+
+@tco
+fn greet(name: String) ! Console {
+  println("hello {name}")
+}
+
+fn main(cfg: Config) -> String ! {Console, ReadDir@s} {
+  with dir <- open("./data")
+  let c2 = Config { ..cfg, port: 8080 }
+  let n = parse("42")? |> add(1, _)
+  let big = (n > 0 and c2.port != 0) or not ready()
+  let index = [c2.host: n]
+  handle run(dir) as h state seen = 0 {
+    return(x) => x,
+    list(p) => {
+      seen += 1
+      resume([])
+    }
+    finally => log("seen {seen} items, {{done}}"),
+  }
+  "host = {c2.host}, n = {n}"
+}
+"#;
 
 #[test]
 fn kitchen_sink_formats_canonically_with_comments() {
@@ -922,4 +970,136 @@ fn integer_literals_beyond_i64_keep_their_text() {
     // In a pattern only `i64::MIN` is allowed.
     parse_ok("fn f(x: Int) -> Int { match x { -9223372036854775808 => 0, _ => 1 } }\n");
     assert!(!error_codes("fn f(x: Int) -> Int { match x { 99999999999999999999 => 0, _ => 1 } }\n").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2D: gestalt polish
+
+#[test]
+fn and_or_are_keywords_and_c_style_operators_are_errors() {
+    let e = tail_of("a and b or not c");
+    assert!(matches!(&e.kind, ExprKind::Binary(BinOp::Or, l, _) if matches!(l.kind, ExprKind::Binary(BinOp::And, ..))));
+    let toks: Vec<Tok> = lex("a and b or c", SourceId(0)).tokens.iter().map(|t| t.tok.clone()).collect();
+    assert!(toks.contains(&Tok::Kw(Kw::And)) && toks.contains(&Tok::Kw(Kw::Or)));
+    for (src, op, word) in [("fn f(a, b) { a && b }", "&&", "and"), ("fn f(a, b) { a || b }", "||", "or")] {
+        let e = assert_error(src, "E_LEX");
+        assert!(e.message.contains("Ker uses `and` / `or` / `not` instead of `&&` / `||`"), "{}", e.message);
+        let r = &e.repairs[0];
+        assert_eq!((&src[r.start..r.end], r.replacement.as_str(), r.applicability.as_str()), (op, word, "machine-applicable"));
+    }
+    // An `and` under an `or` keeps its parentheses; comparisons nested in
+    // comparisons keep theirs on both sides.
+    canonical("fn f(a, b, c) {\n  (a and b) or not c\n}\n");
+    canonical("fn f(x, y) {\n  (x >= 0) == (y >= 0)\n}\n");
+    assert_eq!(fmt("fn f(a, b, c) { a or b or c }"), "fn f(a, b, c) {\n  a or b or c\n}\n");
+}
+
+#[test]
+fn result_is_an_ordinary_name_to_the_lexer() {
+    let toks: Vec<Tok> = lex("result", SourceId(0)).tokens.iter().map(|t| t.tok.clone()).collect();
+    assert!(matches!(&toks[0], Tok::Lower(s) if s == "result"));
+    parse_ok("fn f() {\n  let result = 1\n  result\n}\n");
+    parse_ok("fn f(x: Int) -> Int\n  ensures result > x\n{\n  x + 1\n}\n");
+}
+
+#[test]
+fn total_fn_replaces_the_total_attribute_everywhere() {
+    let m = parse_ok("pub total fn a() -> Int { 1 }\npub(pkg) total fn b() -> Int { 1 }\ntrait T[x] { total fn m(v: x) -> Int }\nimpl T[Int] { total fn m(v) { v } }\n");
+    assert!(fn_named(&m, "a").is_total && fn_named(&m, "b").is_total);
+    canonical("pub total fn a() -> Int {\n  1\n}\n\npub(pkg) total fn b() -> Int {\n  1\n}\n");
+    // `total` is still an ordinary name elsewhere.
+    parse_ok("fn f() {\n  let total = 1\n  total\n}\n");
+    for src in ["@total fn f() { 1 }", "@total pub fn f() { 1 }", "impl T[Int] { @total fn m(v) { v } }", "fn g() {\n  @total fn h() { 1 }\n  h()\n}\n"] {
+        let e = assert_error(src, "E_PARSE");
+        assert!(e.message.contains("Write `total fn` instead of `@total fn`"), "{}: {}", src, e.message);
+    }
+}
+
+#[test]
+fn newlines_end_statements_with_continuation_rules() {
+    let b = body("fn f(x) {\n  let y = x + 1\n  y * 2\n}\n");
+    assert_eq!(b.stmts.len(), 1);
+    assert!(matches!(&b.tail.as_deref().unwrap().kind, ExprKind::Binary(BinOp::Mul, ..)));
+    // A line starting with `|>`, `and`, `or`, `++` or `.` continues the previous one.
+    for src in [
+        "fn f(xs) {\n  xs\n    |> g\n}\n",
+        "fn f(a, b) {\n  a\n    and b\n}\n",
+        "fn f(a, b) {\n  a\n    or b\n}\n",
+        "fn f(a, b) {\n  a\n    ++ b\n}\n",
+        "fn f(p) {\n  p\n    .x\n}\n",
+    ] {
+        let b = body(src);
+        assert!(b.stmts.is_empty() && b.tail.is_some(), "one expression expected: {}", src);
+    }
+    // A line starting with `(`, `[` or `-` starts a new statement.
+    let b = body("fn f(g, x) {\n  let h = g\n  (x)\n}\n");
+    assert!(matches!(&b.stmts[0], Stmt::Let { value, .. } if is_var(value, "g")));
+    let b = body("fn f(xs) {\n  let a = xs\n  [1]\n}\n");
+    assert!(matches!(&b.tail.as_deref().unwrap().kind, ExprKind::Array(_)));
+    let b = body("fn f(x) {\n  let a = x\n  -1\n}\n");
+    assert!(matches!(&b.stmts[0], Stmt::Let { value, .. } if is_var(value, "x")));
+    // `return` on its own line returns Unit; the next line is a new statement.
+    let b = body("fn f(x) {\n  if x { return }\n  1\n}\n");
+    assert_eq!(b.stmts.len(), 1);
+    // An assignment needs its `=` on the same line as the target.
+    assert_error("fn f() {\n  var x = 1\n  x\n    = 2\n  x\n}\n", "E_PARSE");
+    // Inside `()` and `[]`, newlines are insignificant.
+    parse_ok("fn f(a, b) {\n  let s = g(\n    a,\n    b\n  )\n  let xs = [\n    a,\n    b\n  ]\n  (a\n    + b)\n}\n");
+    // `;` still separates statements on one line; fmt drops it.
+    assert_eq!(fmt("fn f(x) { let y = x; y }"), "fn f(x) {\n  let y = x\n  y\n}\n");
+    assert_eq!(fmt("fn f(x) {\n  let y = x;\n  y\n}\n"), "fn f(x) {\n  let y = x\n  y\n}\n");
+}
+
+#[test]
+fn dict_and_record_literal_errors() {
+    for src in ["fn f() { {:} }", "fn f() { {\"a\": 1} }", "fn f() { {1: 2} }"] {
+        let e = assert_error(src, "E_PARSE");
+        assert!(e.message.contains("Dict literals use square brackets (`[\"a\": 1]`, empty `[:]`)"), "{}: {}", src, e.message);
+    }
+    for src in ["fn f() { Config { port = 80 } }", "fn f() { { x = 1, y = 2 } }", "fn f(c) { { ..c, x = 1 } }", "fn f(p) { match p { P { x = a } => a } }"] {
+        let e = assert_error(src, "E_PARSE");
+        assert!(e.message.contains("Struct and record fields use `:` (e.g. `Config { port: 80 }`), not `=`."), "{}: {}", src, e.message);
+        assert_eq!(e.repairs[0].replacement, ":");
+    }
+    // `{}` is the empty block (Unit), never an empty record.
+    assert!(matches!(&tail_of("{}").kind, ExprKind::Block(b) if b.stmts.is_empty() && b.tail.is_none()));
+    // Record literals, updates and patterns use `:`, with punning.
+    assert!(matches!(&tail_of("{ x: 1, y }").kind, ExprKind::Record(fs) if fs.len() == 2));
+    canonical("fn f(b, y) {\n  let r = { x: 1, y }\n  let s = { ..b, x: 2 }\n  match r {\n    { x: 1, .. } => s,\n    { x, y } => b,\n  }\n}\n");
+}
+
+#[test]
+fn signatures_drop_unit_and_braces_and_wrap_when_long() {
+    let m = parse_ok("fn main() ! Console {\n  println(\"hi\")\n}\n");
+    let f = fn_named(&m, "main");
+    assert!(matches!(&f.ret, Some(TypeExpr::Named { path, args, .. }) if path.to_text() == "Unit" && args.is_empty()));
+    canonical("fn main() ! Console {\n  println(\"hi\")\n}\n");
+    canonical("fn f(k: () -> Int ! e) -> Int ! e {\n  k()\n}\n");
+    canonical("fn f() -> Int ! {Console, Rand} {\n  1\n}\n");
+    assert_eq!(fmt("fn f() -> Unit ! {Throw[Error]} { () }"), "fn f() ! Throw[Error] {\n  ()\n}\n");
+    // Over ~95 columns, one parameter per line with a trailing comma.
+    canonical("pub fn configure_everything(\n  hostname: String,\n  port_number: Int,\n  timeout_ms: Int,\n  retries: Int,\n) -> Result[Int, String] ! Console {\n  Ok(1)\n}\n");
+    assert_eq!(fmt("fn f(\n  a: Int,\n) -> Int {\n  a\n}\n"), "fn f(a: Int) -> Int {\n  a\n}\n");
+}
+
+#[test]
+fn block_bodied_arms_and_clauses_take_no_comma() {
+    canonical("fn f(o) {\n  match o {\n    Some(x) => {\n      let y = x\n      y\n    }\n    None => 0,\n  }\n}\n");
+    // A comma after a block body is still accepted, and dropped.
+    assert_eq!(
+        fmt("fn f(o) { match o { Some(x) => { let y = x; y }, None => 0 } }"),
+        "fn f(o) {\n  match o {\n    Some(x) => {\n      let y = x\n      y\n    }\n    None => 0,\n  }\n}\n"
+    );
+}
+
+#[test]
+fn effect_ops_are_newline_separated_and_abort_implies_never() {
+    let m = parse_ok("effect E {\n  tail get() -> Int\n  abort stop(msg: String)\n}\n");
+    let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
+    assert_eq!(e.ops.len(), 2);
+    assert!(matches!(&e.ops[1].ret, TypeExpr::Named { path, .. } if path.to_text() == "Never"));
+    canonical("effect E {\n  tail get() -> Int\n  abort stop(msg: String)\n}\n");
+    // Commas are still accepted, and dropped; a one-op effect fits on a line.
+    assert_eq!(fmt("effect E { get() -> Int, }"), "effect E { get() -> Int }\n");
+    assert_eq!(fmt("effect E { abort stop(msg: String) -> Never }"), "effect E { abort stop(msg: String) }\n");
 }

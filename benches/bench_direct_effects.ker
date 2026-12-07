@@ -1,30 +1,28 @@
 // Benchmark 4 (Gate 4): Direct tail-resumptive State effect handler (N = 1,000,000).
 // Compiled via evidence passing with ZERO continuation allocations.
 
-effect Acc {
-  step(i: Int) -> Int,
-}
+effect Acc { step(i: Int) -> Int }
 
-fn run_loop(i: Int, n: Int) -> Unit ! {Acc}
+fn run_loop(i: Int, n: Int) ! Acc
   decreases n - i + 1
 {
-  if i > n { () }
-  else {
-    let _ = step(i);
+  if i > n {
+    ()
+  } else {
+    let _ = step(i)
     run_loop(i + 1, n)
   }
 }
 
-fn main() -> Unit ! {Console, RuntimeStats} {
-  bench_reset_stats();
-  let (_, total) = handle run_loop(1, 1000000) {
-    let acc = 0,
+fn main() ! {Console, RuntimeStats} {
+  bench_reset_stats()
+  let (_, total) = handle run_loop(1, 1000000) state acc = 0 {
     return(u) => (u, acc),
-    step(i)   => {
-      let next = acc + bit_xor(i * 3 + 1, bit_and(acc, 1023));
-      resume(next, next)
-    },
-  };
-  bench_report_stats("direct_state_effect_1m");
+    step(i) => {
+      acc = acc + bit_xor(i * 3 + 1, bit_and(acc, 1023))
+      resume(acc)
+    }
+  }
+  bench_report_stats("direct_state_effect_1m")
   println("result=" ++ show(total))
 }

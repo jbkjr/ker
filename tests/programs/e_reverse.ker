@@ -11,6 +11,6 @@ test "reverse" {
   assert reverse(Cons(1, Cons(2, Cons(3, Nil))), Nil) == Cons(3, Cons(2, Cons(1, Nil)))
 }
 
-fn main() -> Unit ! {Console} {
+fn main() ! Console {
   println(show(reverse(Cons(1, Cons(2, Cons(3, Nil))), Nil)))
 }

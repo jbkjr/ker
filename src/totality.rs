@@ -225,7 +225,7 @@ pub fn for_each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Expr(cond));
             f(Child::Block(body));
         }
-        ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => f(Child::Expr(x)),
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) => f(Child::Expr(x)),
         ExprKind::Dict(entries) => {
             for (k, v) in entries {
                 f(Child::Expr(k));
@@ -308,7 +308,7 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(cond, f);
             visit_block(body, f);
         }
-        ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => visit_expr(x, f),
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) => visit_expr(x, f),
         ExprKind::Dict(entries) => {
             for (k, v) in entries {
                 visit_expr(k, f);

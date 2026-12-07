@@ -104,12 +104,10 @@ pub struct Typed {
     /// (`Dup[L]`: the instantiated row repeats a label the ambient row has
     /// once), one entry per contracted occurrence.
     pub dups: HashMap<NodeId, Vec<EffectLabel>>,
-    /// `{ x = e }` expressions that assign the in-scope `var` `x`.
-    pub brace_eq_assigns: HashSet<NodeId>,
     /// Fable Twist B: what crosses each `with` continuation (keyed by the
     /// `with` call expression id). Absent: nothing crosses (pure fast path).
     pub with_crossings: HashMap<NodeId, WithCrossing>,
-    /// Handlers whose `state` is a clause-scoped `var` (`resume(v)` takes
+    /// Handlers with a `state` (a clause-scoped `var`; `resume(v)` takes
     /// only the result), keyed by the `handle` expression id.
     pub state_var_handlers: HashSet<NodeId>,
     /// Fable Twist C: call expression → error types `t` of `Throw[t]`
@@ -460,6 +458,7 @@ struct DivCtx {
     def: Option<DefId>,
     infer: bool,
     total: bool,
+    total_kw: Option<Span>,
 }
 
 #[derive(Clone)]
@@ -488,7 +487,7 @@ struct SigInfo {
     /// Hidden `Diverge` (PLAN_V1 §1.3): may the body's divergence be
     /// inferred into the row (an unmarked private `fn`)?
     div_infer: bool,
-    /// `@total`: D1 must prove termination.
+    /// `total fn`: D1 must prove termination.
     total: bool,
 }
 
@@ -562,6 +561,9 @@ pub struct Infer<'r> {
     boundary_row: Option<Ty>,
     matches: Vec<PendingMatch<'r>>,
     irrefutable: Vec<PendingIrrefutable<'r>>,
+    /// Expression statements, checked once their types are known: a
+    /// discarded value that is not `()` is `E_UNUSED_VALUE`.
+    unused: Vec<(Ty, Span, SourceId)>,
     holes: Vec<HoleRec>,
     mono: HashMap<DefId, Ty>,
     sigs: HashMap<DefId, SigInfo>,
@@ -598,8 +600,10 @@ pub struct Infer<'r> {
     closing_rows: bool,
     /// The current definition may infer `Diverge` into its row.
     div_infer: bool,
-    /// The current definition is `@total`.
+    /// The current definition is `total fn`.
     total: bool,
+    /// Its `total` keyword, for the `E_NOT_TOTAL` repair.
+    total_kw: Option<Span>,
     /// Unmarked private definitions whose body needs `Diverge`.
     needs_div: HashSet<DefId>,
     /// Restrict `Flex` type expressions to type variables already in scope
@@ -648,6 +652,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         boundary_row: None,
         matches: Vec::new(),
         irrefutable: Vec::new(),
+        unused: Vec::new(),
         holes: Vec::new(),
         mono: HashMap::new(),
         sigs: HashMap::new(),
@@ -670,6 +675,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         pred_givens: Vec::new(),
         div_infer: false,
         total: false,
+        total_kw: None,
         needs_div: HashSet::new(),
         strict_tvs: false,
         ret_stack: Vec::new(),
@@ -681,7 +687,6 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         trait_assoc: HashMap::new(),
         impl_assoc: HashMap::new(),
     };
-    inf.out.brace_eq_assigns = r.brace_eq_assigns.clone();
     inf.out.with_crossings = r.with_crossings.clone();
     inf.out.state_var_handlers = r.state_var_handlers.clone();
     inf.init_tables();
@@ -876,8 +881,8 @@ impl<'r> Infer<'r> {
                     None => Ty::RowEmpty,
                 };
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked trait method
-                // may diverge; `@total` promises termination.
-                if !m.attrs.iter().any(|a| a.kind == AttrKind::Total) {
+                // may diverge; `total fn` promises termination.
+                if !m.is_total {
                     row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
                 }
                 self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], preds, ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
@@ -1165,7 +1170,7 @@ impl<'r> Infer<'r> {
                 }
                 let Ty::Fn(params, ret, row) = ms.ty.instantiate(&args) else { continue };
                 self.givens = self.with_supers(vec![(t.id, head.clone())]);
-                self.total = op.attrs.iter().any(|a| a.kind == AttrKind::Total);
+                self.total = op.is_total;
                 self.div_infer = false;
                 self.ambient = *row;
                 self.ctx.push(EffCtx::Fn { name: op.name.clone(), ret_end: None, row: op.row.clone(), local: false });
@@ -1770,9 +1775,9 @@ impl<'r> Infer<'r> {
                 // Hidden `Diverge` (PLAN_V1 §1.3): an unmarked `pub fn`
                 // declares that it may diverge (never inferred across the
                 // module boundary); an unmarked private `fn` has it inferred
-                // from its body (D1 within the module); `@total` adds none
-                // and D1 must prove termination.
-                let total = f.attrs.iter().any(|a| a.kind == AttrKind::Total);
+                // from its body (D1 within the module); `total fn` adds
+                // none and D1 must prove termination.
+                let total = f.is_total;
                 let div_infer = !total && !di.is_pub;
                 if !total && di.is_pub {
                     row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
@@ -1976,6 +1981,7 @@ impl<'r> Infer<'r> {
                     .collect();
                 self.div_infer = sig.div_infer;
                 self.total = sig.total;
+                self.total_kw = f.total_kw;
                 for (tr, t, span) in &sig.wanted_bounds {
                     self.wanted.push(Wanted { tr: *tr, ty: t.clone(), span: *span, source: self.source, origin: Origin::Bound });
                 }
@@ -1992,6 +1998,7 @@ impl<'r> Infer<'r> {
                 self.finish_literals();
                 self.div_infer = false;
                 self.total = false;
+                self.total_kw = None;
                 if let Some(reason) = self.div.get(&DivKey::Def(d)) {
                     self.out.div_reasons.insert(d, reason.message.clone());
                 }
@@ -2067,7 +2074,7 @@ impl<'r> Infer<'r> {
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
-            self.require_div(&reason.message, reason.span, "remove `@total` (or let the function diverge), or add a `decreases` clause with a measure that shrinks on every call");
+            self.require_div(&reason.message, reason.span, "drop `total` from `total fn` (or let the function diverge), or add a `decreases` clause with a measure that shrinks on every call");
         }
         for c in &f.contracts {
             self.contract_recursion(f, c, key);
@@ -2164,15 +2171,16 @@ impl<'r> Infer<'r> {
         }
         let (code, msg, repair) = match self.ctx.last().cloned() {
             Some(EffCtx::Fn { local: false, .. }) if self.total => {
-                let repair = self.def.and_then(|d| self.r.fn_decl(d)).and_then(|f| f.attrs.iter().find(|a| a.kind == AttrKind::Total)).map(|a| RepairEdit {
-                    description: "remove `@total` (the function may diverge)".into(),
-                    start: a.span.start,
-                    end: a.span.end + 1,
+                // Drop the `total` keyword (and the space after it).
+                let repair = self.total_kw.map(|kw| RepairEdit {
+                    description: "drop `total`".into(),
+                    start: kw.start,
+                    end: kw.end + 1,
                     replacement: String::new(),
                     required_digest: String::new(),
-                    applicability: "maybe-incorrect".into(),
+                    applicability: "machine-applicable".into(),
                 });
-                ("E_NOT_TOTAL", format!("{} This function is marked `@total`, so it must always finish.", message), repair)
+                ("E_NOT_TOTAL", format!("{} This function is declared `total fn`, so it must always finish.", message), repair)
             }
             Some(EffCtx::Fn { ret_end, row: declared, .. }) => {
                 let repair = self.row_repair(ret_end, declared.as_ref(), &[DIVERGE.to_string()]);
@@ -2501,13 +2509,13 @@ impl<'r> Infer<'r> {
         if missing.len() == 1 && missing[0] == "Diverge" && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
             // Hidden `Diverge`: the caller must terminate.
             let who = match &ctx {
-                Some(EffCtx::Fn { name, .. }) if self.total => format!("`{}` is marked `@total`", name),
+                Some(EffCtx::Fn { name, .. }) if self.total => format!("`{}` is declared `total fn`", name),
                 Some(EffCtx::Fn { name, .. }) => format!("`{}` must terminate", name),
                 Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
                 _ => "this code must terminate".to_string(),
             };
             let msg = format!("{}, but it calls `{}`, which might not terminate.", who, what);
-            self.error("E_DIVERGENCE", span, msg).hint = Some(format!("Mark `{}` `@total` (D1 must then prove it terminates), or let the caller diverge.", what));
+            self.error("E_DIVERGENCE", span, msg).hint = Some(format!("Declare `{}` as `total fn` (D1 must then prove it terminates), or let the caller diverge.", what));
             return;
         }
         match ctx {
@@ -2709,10 +2717,6 @@ impl<'r> Infer<'r> {
                 Some(Res::Value(v)) => self.value_ref_type(e, v, &p.to_text()),
                 None => Ty::Error,
             },
-            ExprKind::ResultRef => match r.result_of.get(&e.id) {
-                Some(b) => self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error),
-                None => Ty::Error,
-            },
             ExprKind::Hole(name) => {
                 let t = self.expected_or_fresh(expected);
                 self.holes.push(HoleRec {
@@ -2865,19 +2869,20 @@ impl<'r> Infer<'r> {
             | ExprKind::Return(_)
             | ExprKind::Try(_)
             | ExprKind::StructLit { .. }
-            | ExprKind::Dict(_)
-            | ExprKind::BraceEq { .. } => self.expr_v02a(e, expected),
+            | ExprKind::Dict(_) => self.expr_v02a(e, expected),
             ExprKind::Resume(args) => {
                 let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
                 let kt = self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error);
                 match self.s.shallow(&kt) {
                     Ty::Fn(params, ret, row) => {
-                        if params.len() != args.len() {
-                            let msg = if params.len() == 2 {
-                                "This handler has state, so `resume` takes two arguments: the operation's result and the new state.".to_string()
-                            } else {
-                                format!("`resume` takes {} argument(s) here, but I see {}.", params.len(), args.len())
-                            };
+                        if args.is_empty() && params.len() == 1 {
+                            // `resume()` is `resume(())`.
+                            if self.s.unify(&params[0], &Ty::unit()).is_err() {
+                                let msg = format!("`resume()` resumes with `()`, but this operation returns `{}`: write `resume(value)`.", self.show(&params[0]));
+                                self.error("E_TYPE_MISMATCH", e.span, msg);
+                            }
+                        } else if params.len() != args.len() {
+                            let msg = format!("`resume` takes {} argument(s) here, but I see {}.", params.len(), args.len());
                             self.error("E_ARITY", e.span, msg);
                             for a in args {
                                 self.expr(a, None);
@@ -3009,19 +3014,6 @@ impl<'r> Infer<'r> {
                     self.wanted.push(Wanted { tr: o, ty: k.clone(), span: e.span, source: self.source, origin: Origin::Use("a dict literal".into()) });
                 }
                 Ty::Con(TyCon::Adt(tid), vec![k, v])
-            }
-            ExprKind::BraceEq { target_id, name, value, .. } => {
-                if r.brace_eq_assigns.contains(&e.id) {
-                    // `{ x = e }` assigning the in-scope `var` `x`.
-                    let bt = match r.res.get(target_id) {
-                        Some(Res::Local(LocalId(b))) => self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error),
-                        _ => Ty::Error,
-                    };
-                    self.expr(value, Some(&bt));
-                    return Ty::unit();
-                }
-                let vt = self.expr(value, None);
-                Ty::Record(Box::new(Ty::row(vec![(field_label(name), vec![vt])], Ty::RowEmpty)))
             }
             _ => Ty::Error,
         }
@@ -4066,7 +4058,8 @@ impl<'r> Infer<'r> {
                 Stmt::Assign { target, op, value, span } => self.assign(target, *op, value, *span),
                 Stmt::Fn(f) => self.local_fn(f),
                 Stmt::Expr(x) => {
-                    self.expr(x, None);
+                    let t = self.expr(x, None);
+                    self.unused.push((t, x.span, self.source));
                 }
             }
         }
@@ -4232,7 +4225,7 @@ impl<'r> Infer<'r> {
             None => (self.s.fresh_ty(), self.s.fresh_erow()),
         };
         // Hidden `Diverge`: an unmarked local `fn` may diverge.
-        let row = if f.attrs.iter().any(|a| a.kind == AttrKind::Total) { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
+        let row = if f.is_total { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
         let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         self.bind(f.id, &f.name, fty.clone());
         self.local_fn_bodies.insert(f.id, &f.body);
@@ -4462,14 +4455,10 @@ impl<'r> Infer<'r> {
                     self.irrefutable.push(PendingIrrefutable { pat: p, ty: t.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "handler clause" });
                 }
             }
-            let mut kparams = vec![ret_b];
+            let kparams = vec![ret_b];
             if let (Some((_, name, _)), Some(st)) = (&h.state, &state_ty) {
-                // Twist D: a clause-scoped `var` state is not passed to
-                // `resume` (which takes only the result); the v0.1 protocol
-                // passes the new state as `resume(v, s)`.
-                if !r.state_var_handlers.contains(&e.id) {
-                    kparams.push(st.clone());
-                }
+                // C1: the state is a clause-scoped `var`; `resume` takes only
+                // the operation's result.
                 self.bind(c.state_id, name, st.clone());
             }
             let kty = Ty::Fn(kparams, Box::new(result.clone()), Box::new(outer.clone()));
@@ -4503,15 +4492,6 @@ impl<'r> Infer<'r> {
             let mark = self.scope.len();
             if let (Some((id, name, _)), Some(st)) = (&h.state, &state_ty) {
                 self.bind(*id, name, st.clone());
-            }
-            if let Some(p) = &fin.param {
-                // Like a `return` pattern: irrefutable, and destructuring a
-                // negatively recursive type needs `Diverge` (D2).
-                let st = state_ty.clone().unwrap_or(Ty::unit());
-                self.pat(p, &st);
-                if !p.is_irrefutable_syntax() {
-                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: st, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`finally` clause" });
-                }
             }
             self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
             self.expr(&fin.body, None);
@@ -5114,7 +5094,7 @@ impl<'r> Infer<'r> {
                     self.source = r.def(*d).source;
                     let span = f.map(|f| f.name_span).unwrap_or(r.def(*d).span);
                     let others: Vec<String> = scc.iter().filter(|x| self.needs_div.contains(x)).map(|x| format!("`{}`", r.def(*x).name)).collect();
-                    let msg = format!("`{}` is marked `@total`, but it is mutually recursive with {}, which might not terminate.", r.def(*d).name, others.join(", "));
+                    let msg = format!("`{}` is declared `total fn`, but it is mutually recursive with {}, which might not terminate.", r.def(*d).name, others.join(", "));
                     self.error("E_DIVERGENCE", span, msg);
                 }
             }
@@ -5218,6 +5198,17 @@ impl<'r> Infer<'r> {
     }
 
     fn check_pending(&mut self) {
+        // A1: a statement's value must be `()` (or never produced). Values
+        // are immutable, so a dropped result is usually a lost update.
+        for (t, span, source) in std::mem::take(&mut self.unused) {
+            let t = self.s.zonk(&t);
+            if matches!(t, Ty::Error | Ty::Var(_) | Ty::Con(TyCon::Never, _)) || t == Ty::unit() {
+                continue;
+            }
+            self.source = source;
+            let msg = format!("This statement produces a value of type `{}` that is never used.", self.show(&t));
+            self.error("E_UNUSED_VALUE", span, msg).hint = Some("Use `let _ = ...` to explicitly discard this value, or assign it back (Ker values are immutable).".into());
+        }
         let matches = std::mem::take(&mut self.matches);
         let irref = std::mem::take(&mut self.irrefutable);
         let out_ctor: Vec<Scheme> = self.out.ctor_schemes.clone();
@@ -5321,20 +5312,21 @@ impl<'r> Infer<'r> {
         self.ctx.extend(ctx.iter().cloned());
         let name = self.r.ty(tid).name.clone();
         let msg = format!("Matching on `{}` may not terminate: `{}` contains a function that can take a `{}` (a negatively recursive type).", name, name, name);
-        self.require_div(&msg, span, "remove `@total` (or allow `Diverge` in the enclosing function's effects)");
+        self.require_div(&msg, span, "drop `total` from `total fn` (or allow `Diverge` in the enclosing function's effects)");
         self.set_div_ctx(saved_div);
         self.ctx = saved_ctx;
         self.ambient = saved_amb;
     }
 
     fn div_ctx(&self) -> DivCtx {
-        DivCtx { def: self.def, infer: self.div_infer, total: self.total }
+        DivCtx { def: self.def, infer: self.div_infer, total: self.total, total_kw: self.total_kw }
     }
 
     fn set_div_ctx(&mut self, d: DivCtx) {
         self.def = d.def;
         self.div_infer = d.infer;
         self.total = d.total;
+        self.total_kw = d.total_kw;
     }
 
     fn after_comma(&self, source: SourceId, end: usize) -> usize {

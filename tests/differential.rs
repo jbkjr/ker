@@ -208,7 +208,7 @@ fn integer_edge_cases_agree() {
 const ASK_LOG: &str = "effect Ask {\n  ask() -> Int,\n}\n\neffect Log {\n  log(msg: String) -> Unit,\n}\n\n\
 fn outer(body: () -> a ! {Ask | e}) -> a ! e {\n  handle body() {\n    ask() => resume(100),\n  }\n}\n\n\
 fn inner(body: () -> a ! {Ask, Ask | e}) -> a ! {Ask | e} {\n  handle body() {\n    ask() => resume(ask() + 1),\n  }\n}\n\n\
-fn logs(body: () -> a ! {Log | e}) -> (a, Int) ! e {\n  handle body() {\n    let n = 0,\n    return(x) => (x, n * 10),\n    log(m) => resume((), n + str_len(m)),\n  }\n}\n\n";
+fn logs(body: () -> a ! {Log | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n * 10),\n    log(m) => {\n      n = n + str_len(m)\n      resume()\n    }\n  }\n}\n\n";
 
 #[test]
 fn nested_same_effect_handlers_shadow_and_pass_through() {
@@ -228,7 +228,7 @@ fn nested_same_effect_handlers_shadow_and_pass_through() {
 fn non_identity_return_clauses_agree() {
     let dir = TempDir::new("return");
     let src = "effect Tick {\n  tick() -> Unit,\n}\n\n\
-fn count(body: () -> a ! {Tick | e}) -> (a, Int) ! e {\n  handle body() {\n    let n = 0,\n    return(x) => (x, n * 10),\n    tick() => resume((), n + 1),\n  }\n}\n\n\
+fn count(body: () -> a ! {Tick | e}) -> (a, Int) ! e {\n  handle body() state n = 0 {\n    return(x) => (x, n * 10),\n    tick() => {\n      n = n + 1\n      resume()\n    }\n  }\n}\n\n\
 fn label(body: () -> Int ! e) -> String ! e {\n  handle body() {\n    return(x) => \"got \" ++ show(x * 2),\n  }\n}\n\n\
 fn main() -> Unit ! {Console} {\n  println(show(count(fn() { tick(); tick(); println(\"mid\"); tick(); \"done\" })));\n  println(label(fn() { 21 }));\n  println(show(count(fn() { label(fn() { tick(); 4 }) })))\n}\n";
     let (out, ending) = parity_src(&dir, "return", src, true);
@@ -260,7 +260,7 @@ fn utf8_strings_slice_by_scalar_values() {
 #[test]
 fn map_and_array_equality_and_ordering_agree() {
     let dir = TempDir::new("compare");
-    let src = "fn main() -> Unit ! {Console} {\n  let a = map::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")]);\n  let b = map::insert(map::insert(map::insert(map::empty(), 1, \"a\"), 2, \"b\"), 3, \"c\");\n  println(show(a));\n  println(show(a == b));\n  println(show(a < map::insert(b, 4, \"d\")));\n  println(show(map::insert(b, 0, \"z\") < a));\n  println(show(map::remove(a, 2) == b));\n  println(show([1, 2, 3] == [1, 2, 3]));\n  println(show([1, 2] < [1, 2, 0]));\n  println(show([2] > [1, 9, 9]));\n  println(show(\"abc\" < \"abd\"));\n  println(show(\"é\" > \"z\"));\n  println(show((\"x\", 1.5) < (\"x\", 2.0)));\n  println(show({x = 1, y = 2} == {y = 2, x = 1}));\n  println(show([0.0 / 0.0] == [0.0 / 0.0]));\n  println(show(map::get(a, 2)));\n  println(show(map::get(a, 9)))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  let a = map::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")]);\n  let b = map::insert(map::insert(map::insert(map::empty(), 1, \"a\"), 2, \"b\"), 3, \"c\");\n  println(show(a));\n  println(show(a == b));\n  println(show(a < map::insert(b, 4, \"d\")));\n  println(show(map::insert(b, 0, \"z\") < a));\n  println(show(map::remove(a, 2) == b));\n  println(show([1, 2, 3] == [1, 2, 3]));\n  println(show([1, 2] < [1, 2, 0]));\n  println(show([2] > [1, 9, 9]));\n  println(show(\"abc\" < \"abd\"));\n  println(show(\"é\" > \"z\"));\n  println(show((\"x\", 1.5) < (\"x\", 2.0)));\n  println(show({x: 1, y: 2} == {y: 2, x: 1}));\n  println(show([0.0 / 0.0] == [0.0 / 0.0]));\n  println(show(map::get(a, 2)));\n  println(show(map::get(a, 9)))\n}\n";
     let (out, ending) = parity_src(&dir, "compare", src, true);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "map{1 => \"a\", 2 => \"b\", 3 => \"c\"}\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nSome(\"b\")\nNone\n");
@@ -368,8 +368,8 @@ impl Rng {
             1 => format!("({} == {})", self.int(vars, d), self.int(vars, d)),
             2 => format!("({} >= {})", self.int(vars, d), self.int(vars, d)),
             3 => format!("({} != {})", self.int(vars, d), self.int(vars, d)),
-            4 if depth > 0 => format!("({} && {})", self.boolean(vars, d), self.boolean(vars, d)),
-            5 if depth > 0 => format!("({} || {})", self.boolean(vars, d), self.boolean(vars, d)),
+            4 if depth > 0 => format!("({} and {})", self.boolean(vars, d), self.boolean(vars, d)),
+            5 if depth > 0 => format!("({} or {})", self.boolean(vars, d), self.boolean(vars, d)),
             _ => if self.below(2) == 0 { "true" } else { "false" }.to_string(),
         }
     }
@@ -430,7 +430,7 @@ fn pure_program(rng: &mut Rng) -> String {
 }
 
 const STATE_PRELUDE: &str = "effect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\neffect Fail {\n  fail(msg: String) -> a,\n}\n\n\
-fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() {\n    let s = s0,\n    return(x) => (x, s),\n    get() => resume(s, s),\n    put(v) => resume((), v),\n  }\n}\n\n\
+fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s),\n    put(v) => {\n      s = v\n      resume()\n    }\n  }\n}\n\n\
 fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {\n  handle body() {\n    return(x) => Ok(x),\n    fail(msg) => Err(msg),\n  }\n}\n\n\
 fn bump(k: Int) -> Int ! {State} {\n  put(rem(get() + k, 1000003));\n  get()\n}\n\n";
 

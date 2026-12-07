@@ -5,8 +5,7 @@
 fn build_list(n: Int, acc: List[Int]) -> List[Int]
   decreases n
 {
-  if n <= 0 { acc }
-  else { build_list(n - 1, Cons(n, acc)) }
+  if n <= 0 { acc } else { build_list(n - 1, Cons(n, acc)) }
 }
 
 fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
@@ -23,12 +22,12 @@ fn checksum(xs: List[Int], idx: Int, acc: Int) -> Int {
   }
 }
 
-fn main() -> Unit ! {Console, RuntimeStats} {
-  let xs = build_list(10000, Nil);
-  bench_reset_stats();
-  let rev = reverse_acc(xs, Nil);
-  bench_report_stats("shared_reverse_10k");
-  let c_orig = checksum(xs, 1, 0);
-  let c_rev = checksum(rev, 1, 0);
+fn main() ! {Console, RuntimeStats} {
+  let xs = build_list(10000, Nil)
+  bench_reset_stats()
+  let rev = reverse_acc(xs, Nil)
+  bench_report_stats("shared_reverse_10k")
+  let c_orig = checksum(xs, 1, 0)
+  let c_rev = checksum(rev, 1, 0)
   println("orig=" ++ show(c_orig) ++ " rev=" ++ show(c_rev))
 }

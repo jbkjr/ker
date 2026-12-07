@@ -335,13 +335,13 @@ const FACT: &str = "pub fn fact(n: Int) -> Int {\n  if n <= 1 { 1 } else { n * f
 #[test]
 fn unmarked_pub_fn_may_diverge() {
     ok(FACT);
-    rejects(&format!("{}@total pub fn six() -> Int {{ fact(3) }}\n", FACT), "E_DIVERGENCE");
+    rejects(&format!("{}pub total fn six() -> Int {{ fact(3) }}\n", FACT), "E_DIVERGENCE");
     ok(&format!("{}pub fn six() -> Int {{ fact(3) }}\n", FACT));
 }
 
 #[test]
 fn total_rejects_unbounded_recursion() {
-    rejects("@total fn spin(n: Int) -> Int { spin(n + 1) }\n", "E_NOT_TOTAL");
+    rejects("total fn spin(n: Int) -> Int { spin(n + 1) }\n", "E_NOT_TOTAL");
     ok("fn spin(n: Int) -> Int { spin(n + 1) }\n");
     // Legacy `Div` still names Diverge.
     ok("fn spin(n: Int) -> Int ! {Div} { spin(n + 1) }\n");
@@ -349,51 +349,51 @@ fn total_rejects_unbounded_recursion() {
 
 #[test]
 fn total_accepts_structural_recursion() {
-    ok("type Nat = Z | S(Nat)\n@total fn plus(a: Nat, b: Nat) -> Nat {\n  match a {\n    Z => b,\n    S(m) => S(plus(m, b)),\n  }\n}\n");
+    ok("type Nat = Z | S(Nat)\ntotal fn plus(a: Nat, b: Nat) -> Nat {\n  match a {\n    Z => b,\n    S(m) => S(plus(m, b)),\n  }\n}\n");
 }
 
 #[test]
 fn private_helpers_infer_divergence() {
     let src = "type Nat = Z | S(Nat)\nfn count(n: Nat) -> Int {\n  match n {\n    Z => 0,\n    S(m) => 1 + count(m),\n  }\n}\nfn loop_(n: Int) -> Int { loop_(n) }\n";
-    ok(&format!("{}@total fn a() -> Int {{ count(S(Z)) }}\n", src));
-    rejects(&format!("{}@total fn b() -> Int {{ loop_(1) }}\n", src), "E_DIVERGENCE");
+    ok(&format!("{}total fn a() -> Int {{ count(S(Z)) }}\n", src));
+    rejects(&format!("{}total fn b() -> Int {{ loop_(1) }}\n", src), "E_DIVERGENCE");
 }
 
 #[test]
 fn total_map_callbacks() {
-    ok("@total fn incr(xs: Array[Int]) -> Array[Int] { map(xs, fn(x) { x + 1 }) }\n");
-    rejects(&format!("{}@total fn facts(xs: Array[Int]) -> Array[Int] {{ map(xs, fact) }}\n", FACT), "E_DIVERGENCE");
+    ok("total fn incr(xs: Array[Int]) -> Array[Int] { map(xs, fn(x) { x + 1 }) }\n");
+    rejects(&format!("{}total fn facts(xs: Array[Int]) -> Array[Int] {{ map(xs, fact) }}\n", FACT), "E_DIVERGENCE");
     ok(&format!("{}fn facts(xs: Array[Int]) -> Array[Int] {{ map(xs, fact) }}\n", FACT));
 }
 
 #[test]
 fn total_callback_types() {
     // A row-less callback may diverge; `total` makes it terminate.
-    rejects("@total fn ap(f: (Int) -> Int, x: Int) -> Int { f(x) }\n", "E_DIVERGENCE");
-    ok("@total fn ap(f: total (Int) -> Int, x: Int) -> Int { f(x) }\n");
-    ok("@total fn ap(f: (Int) -> Int ! e, x: Int) -> Int ! e { f(x) }\n");
+    rejects("total fn ap(f: (Int) -> Int, x: Int) -> Int { f(x) }\n", "E_DIVERGENCE");
+    ok("total fn ap(f: total (Int) -> Int, x: Int) -> Int { f(x) }\n");
+    ok("total fn ap(f: (Int) -> Int ! e, x: Int) -> Int ! e { f(x) }\n");
 }
 
 #[test]
 fn mutual_structural_recursion_is_total() {
     ok("type Nat = Z | S(Nat)\n\
-@total fn even(n: Nat) -> Bool {\n  match n {\n    Z => true,\n    S(m) => odd(m),\n  }\n}\n\
-@total fn odd(n: Nat) -> Bool {\n  match n {\n    Z => false,\n    S(m) => even(m),\n  }\n}\n");
+total fn even(n: Nat) -> Bool {\n  match n {\n    Z => true,\n    S(m) => odd(m),\n  }\n}\n\
+total fn odd(n: Nat) -> Bool {\n  match n {\n    Z => false,\n    S(m) => even(m),\n  }\n}\n");
 }
 
 #[test]
 fn mutual_non_structural_recursion_is_not_total() {
-    rejects("@total fn ping(n: Int) -> Int { pong(n) }\n@total fn pong(n: Int) -> Int { ping(n) }\n", "E_NOT_TOTAL");
+    rejects("total fn ping(n: Int) -> Int { pong(n) }\ntotal fn pong(n: Int) -> Int { ping(n) }\n", "E_NOT_TOTAL");
     // Structural on one edge only: `odd` passes `n` back unchanged.
     rejects(
-        "type Nat = Z | S(Nat)\n@total fn even(n: Nat) -> Bool {\n  match n {\n    Z => true,\n    S(m) => odd(m),\n  }\n}\n@total fn odd(n: Nat) -> Bool { even(n) }\n",
+        "type Nat = Z | S(Nat)\ntotal fn even(n: Nat) -> Bool {\n  match n {\n    Z => true,\n    S(m) => odd(m),\n  }\n}\ntotal fn odd(n: Nat) -> Bool { even(n) }\n",
         "E_NOT_TOTAL",
     );
 }
 
 #[test]
 fn while_is_not_total() {
-    rejects("@total fn w(n: Int) -> Int {\n  var i = 0;\n  while i < n {\n    i += 1;\n  };\n  i\n}\n", "E_NOT_TOTAL");
+    rejects("total fn w(n: Int) -> Int {\n  var i = 0;\n  while i < n {\n    i += 1;\n  };\n  i\n}\n", "E_NOT_TOTAL");
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +458,7 @@ const SHAPE: &str = "type Shape = Circle { r: Float } | Rect { w: Float, h: Floa
 #[test]
 fn named_field_patterns_with_punning_and_rest() {
     let c = ok(&format!(
-        "{}fn area(s: Shape) -> Float {{\n  match s {{\n    Circle {{ r }} => r * r,\n    Rect {{ w, h, .. }} => w * h,\n    Empty => 0.0,\n  }}\n}}\nfn width(s: Shape) -> Float {{\n  match s {{\n    Rect {{ w = x, .. }} => x,\n    _ => 0.0,\n  }}\n}}\nfn main() -> Float {{ area(Rect(1.0, 2.0)) + width(Circle(1.0)) }}\n",
+        "{}fn area(s: Shape) -> Float {{\n  match s {{\n    Circle {{ r }} => r * r,\n    Rect {{ w, h, .. }} => w * h,\n    Empty => 0.0,\n  }}\n}}\nfn width(s: Shape) -> Float {{\n  match s {{\n    Rect {{ w: x, .. }} => x,\n    _ => 0.0,\n  }}\n}}\nfn main() -> Float {{ area(Rect(1.0, 2.0)) + width(Circle(1.0)) }}\n",
         SHAPE
     ));
     assert!(c.ok());
@@ -718,23 +718,23 @@ fn h3_thread_safe_obligations_on_flexible_tails_are_kept() {
 #[test]
 fn h4_recursion_inside_finally_is_seen() {
     rejects(
-        &format!("{}@total fn f(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => f(n),\n  }}\n}}\n", ASK),
+        &format!("{}total fn f(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => f(n),\n  }}\n}}\n", ASK),
         "E_NOT_TOTAL",
     );
     rejects(
-        &format!("{}@total fn ping(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => pong(n),\n  }}\n}}\n@total fn pong(n: Int) -> Int {{ ping(n) }}\n", ASK),
+        &format!("{}total fn ping(n: Int) -> Int {{\n  handle ask() {{\n    ask() => resume(1),\n    finally => pong(n),\n  }}\n}}\ntotal fn pong(n: Int) -> Int {{ ping(n) }}\n", ASK),
         "E_NOT_TOTAL",
     );
     // A local `fn` recursing only from `finally`.
     rejects(
-        &format!("{}@total fn f(n: Int) -> Int {{\n  fn g(m: Int) -> Int {{\n    handle ask() {{\n      ask() => resume(1),\n      finally => g(m),\n    }}\n  }};\n  g(n)\n}}\n", ASK),
+        &format!("{}total fn f(n: Int) -> Int {{\n  fn g(m: Int) -> Int {{\n    handle ask() {{\n      ask() => resume(1),\n      finally => g(m),\n    }}\n  }};\n  g(n)\n}}\n", ASK),
         "E_DIVERGENCE",
     );
 }
 
 #[test]
 fn h4_dispatch_edges_inside_a_recursive_group_trigger_reanalysis() {
-    let src = "type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n";
+    let src = "type T = K\ntrait Go[a] { total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n";
     let c = check(src);
     assert!(!c.ok(), "{}", c.render());
     assert!(c.resolved.dispatch_changes_recursion());
@@ -770,17 +770,17 @@ fn h5_declared_parameter_kinds_are_enforced() {
 #[test]
 fn m1_closed_records_and_rows_are_apart_in_label_matching() {
     let mark = "effect Mark[x] {\n  mark(v: x) -> Unit,\n}\n";
-    ok(&format!("{}fn both() {{ mark({{a = 1}}); mark({{b = true}}) }}\n", mark));
-    ok(&format!("{}fn both() -> Unit ! {{Mark[{{a: Int}}], Mark[{{b: Bool}}]}} {{ mark({{a = 1}}); mark({{b = true}}) }}\n", mark));
+    ok(&format!("{}fn both() {{ mark({{a: 1}}); mark({{b: true}}) }}\n", mark));
+    ok(&format!("{}fn both() -> Unit ! {{Mark[{{a: Int}}], Mark[{{b: Bool}}]}} {{ mark({{a: 1}}); mark({{b: true}}) }}\n", mark));
     // Same fields: one instance.
-    ok(&format!("{}fn same() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a = 1}}); mark({{a = 2}}) }}\n", mark));
+    ok(&format!("{}fn same() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a: 1}}); mark({{a: 2}}) }}\n", mark));
     // Function types with apart closed effect rows.
     ok(&format!(
         "{}fn regs(f: () -> Unit ! {{Console}}, g: () -> Unit ! {{}}) -> Unit ! {{Mark[() -> Unit ! {{Console}}], Mark[() -> Unit ! {{}}]}} {{ mark(f); mark(g) }}\n",
         mark
     ));
     // A mismatch against the only (non-apart) instance is still an error.
-    assert!(!check(&format!("{}fn one() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a = true}}) }}\n", mark)).ok());
+    assert!(!check(&format!("{}fn one() -> Unit ! {{Mark[{{a: Int}}]}} {{ mark({{a: true}}) }}\n", mark)).ok());
 }
 
 // --- Medium #2: `finally` patterns and D1 on named fields -------------------
@@ -788,20 +788,21 @@ fn m1_closed_records_and_rows_are_apart_in_label_matching() {
 #[test]
 fn m2_finally_patterns_are_checked_like_return_patterns() {
     let src = format!(
-        "{}fn f(body: () -> Int ! {{Ask}}) -> Int {{\n  handle body() state s = Some(1) {{\n    ask() => resume(1, s),\n    finally(Some(x)) => (),\n  }}\n}}\n",
+        "{}fn f(body: () -> Int ! {{Ask}}) -> Int {{\n  handle body() state s = Some(1) {{\n    ask() => resume(1),\n    finally => match s {{\n      Some(x) => (),\n      None => (),\n    }},\n  }}\n}}\n",
         ASK
     );
-    rejects(&src, "E_REFUTABLE_PATTERN");
-    ok(&src.replace("finally(Some(x)) => ()", "finally(st) => ()"));
+    // `finally` reads the state by name; it takes no parameter.
+    ok(&src);
+    rejects(&src.replace("finally => match s", "finally(Some(x)) => match s"), "E_PARSE");
 }
 
 #[test]
 fn m2_d1_structural_recursion_through_named_field_patterns() {
     let l = "type L = Node { head: Int, tail: L } | End\n";
-    ok(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(tail),\n    End => 0,\n  }}\n}}\n", l));
-    ok(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail = t, .. }} => 1 + depth(t),\n    End => 0,\n  }}\n}}\n", l));
+    ok(&format!("{}total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(tail),\n    End => 0,\n  }}\n}}\n", l));
+    ok(&format!("{}total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail: t, .. }} => 1 + depth(t),\n    End => 0,\n  }}\n}}\n", l));
     // Recursing on the scrutinee itself is still not structural.
-    rejects(&format!("{}@total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(l),\n    End => 0,\n  }}\n}}\n", l), "E_NOT_TOTAL");
+    rejects(&format!("{}total fn depth(l: L) -> Int {{\n  match l {{\n    Node {{ tail, .. }} => 1 + depth(l),\n    End => 0,\n  }}\n}}\n", l), "E_NOT_TOTAL");
 }
 
 // --- Medium #3: local `fn` type-variable scoping ----------------------------

@@ -54,11 +54,15 @@ All syntax below lands in **`v0.2a`** (becoming additive-only at `v0.2b` until t
      - `with f(args); rest` → `f(args, fn() { rest })`
      - `with x <- f(args); rest` → `f(args, fn(x) { rest })`
    - Scoped capabilities use the exact same form: `with dir <- fs::open_read_dir("./data");`.
-   - Stateful handlers use `state` (zero `with` overloading):
+   - Stateful handlers use `state` (single protocol — clause-scoped `var` + 1-arg `resume(v)` / nullary `resume()`, zero `with` overloading):
      ```ker
      handle body() state bank = bank0 {
        return(x) => (x, bank),
-       load(k)   => resume(dict::find_or(bank, k, 0), bank),
+       load(k) => resume(dict::find_or(bank, k, 0)),
+       save(k, v) => {
+         bank = dict::insert(bank, k, v)
+         resume()
+       }
      }
      ```
 5. **Collections, Indexing, Lazy `range`, & Floor Division:**
@@ -245,3 +249,23 @@ Zero Day-1 friction, full higher-order totality, and zero `abi_iface_hash` leaka
 2. **Totality (`Diverge`):** **Hide `Diverge` internally** (unmarked `fn`s & closed arrows allow it, open `! e` arrows preserve `e`, `@total` contributes no `Diverge` — zero Day-1 friction AND 100% sound higher-order totality!). *(3/3 unanimous)*
 3. **Multi-Shot Effects (`Many`):** **Compile all 4 shapes natively** (`Tail`, `Never`, `Once`, `Many`) with one-shot default `ctl`, explicit `multi`, and `OneShot[e]` enforced on `finally` AND non-`multi` handler clauses. *(3/3 unanimous)*
 4. **Python-Shaped Surface + Pareto `Dict`/`SortedDict` + Pure Value `Tensor` + Versioned Internal IRs:** `for`/`while`, local `var`, early `return`, `xs[i]=v`, `grid[i][j]=v`, `"{x}"`, nominal `struct`s, IEEE `Eq[Float]` + independent NumPy `Ord[Float]`, Python insertion-ordered paged-SipHash `Dict` (no `Hash` trait) + Prefix-Head Wide B+ Tree `SortedDict`, linear-time pure-Ker `std::regex`, pure value `Tensor`, `ker new`/`ker doc`/`ker repl`, and freezing source + packages + JSON protocol at v1.0 while keeping `Mir`/`LIR` evolvable. *(Locked by Jack, 2026-12-07)*
+
+---
+
+## 7. Locked Post-Council Surface & Reach Updates (5-Model Councils + Jack, 2026-12-07)
+
+All decisions below were debated by the full **5-Model Council** (Fable `xhigh`, Opus `high`, Astra `xhigh`, Sol `high`, and unbiased fresh-context Neon `xhigh`) and explicitly locked by Jack:
+
+1. **Gestalt Surface & Beauty Polish (Locked in `v0.2a-wave2d`):**
+   - **Comments:** `//` line comments + `floor_div(a, b)` + `%` Python floored mod + `W_PYTHON_FLOOR_DIV` lint + `r#"..."#` raw strings.
+   - **Statements:** Newline-terminated statements (`;` legal same-line, `{ ... }` braces stay), `E_UNUSED_VALUE` compile error on discarded non-`Unit` expression statements (`let _ = e`), newline-separated `effect` ops and `type Item = a` in `impl`.
+   - **Structs/Records vs Dicts (B2-Swift):** `:` for structs & records everywhere (`Config { host: "x", port: 80 }`, `Config { ..cfg, port: 8080 }`, `{ x: 1 }`), Swift-style `["a": 1]` / `[:]` for `Dict` literals, `ExprKind::BraceEq` deleted, `{}` in expression/`match` position always empty `Unit` block.
+   - **One Handler-State Protocol (C1):** Head `handle body() state n = 0 { ... }` with clause-scoped `var` + 1-arg `resume(v)` / nullary `resume()` + `finally => ...` seeing `state` directly by name (legacy `let s = init,` and 2-arg `resume(v, s)` deleted).
+   - **Unified Booleans (D1):** `and` / `or` / `not` (keeping `!=`, migration diagnostic on `&&`/`||`).
+   - **Signatures & Hygiene:** `result` demoted from hard keyword (contextual only in `ensures`/`spec ensures`), `pub total fn` replaces `@total pub fn`, decoupled `! row` without `-> Unit` (`fn main() ! Console {`), short single-label `! Console`, optional `-> Never` on `abort` ops, generic prelude `attempt`, wrapped `ker fmt` with `@attrs` on own line.
+2. **Real-World Reach & Pareto Shrinkers (Locked for `v0.2b`–`v0.8`):**
+   - **Isolate `KtCtx` + Task-Boundary Trap Containment:** Per-`KtCtx` memory cap (`kt_ctx_set_memory_limit`, already verified in `runtime_v2`), Erlang-style supervised task/isolate-boundary trap containment (`Err(Trapped { category, span })`, zero shared mutable state, NO `try/catch` inside a computation — `v0.6`), portable C11 core / OS-adapter split for WASM/WASI/Windows, opaque versioned export ABI + `ker build --shared --emit-header --emit-python`.
+   - **Data Plumbing & Value-Semantic Graphs:** Compiler-derived `Encode`/`Decode` on `Data` enforcing `opaque` invariants on decode + JSON Schema (`v0.6`), bounded-memory streaming (`fold_lines`/`fold_chunks` + `Yield`), `std::csv`, `std::bigint`, full fixed-width ints (`I8/I16/U16/U32/U64` + `Bytes` pack/unpack), `#!` shebang, arbitrary-precision int literal text, field/variant `@attr(...)`, `std::arena` (`Arena[T]` + `Id[T]`), `Shared@s[T]` RCU snapshot cell, `edition = "2026"` in `ker.toml`, attenuable `Net` (`Conn@s` / host allowlist).
+   - **Named/Default Args & Struct Field Defaults:** Land before `v0.8` `std::tensor` freezes APIs (zero dynamic `kwargs`, zero overloading).
+   - **Numerical Computing (`v0.8`):** Do NOT restrict default tensor dtype around Apple Metal's lack of `F64`; expand StableHLO gate with `gather`, `concatenate`, `select`, `convolution` (MLP, CNN, Transformer + `grad`); convene a dedicated 5-model Numerical Computing Council right before `v0.8` while preserving DLPack/StableHLO/PyTorch/JAX interop.
+3. **Engineering Cadence:** Periodic codebase-hygiene & modularity reviews at major milestone freezes (`v0.2a`, `v0.2b`, `v0.4`, `v0.6`).

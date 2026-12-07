@@ -344,15 +344,16 @@ fn handling_div_is_rejected() {
 
 // v0.2a (hidden `Diverge`, PLAN_V1 §1.3): an unmarked private `fn` now has
 // its divergence inferred, so v0.1's "unmarked means total" case is written
-// with `@total`, whose failed D1 proof is `E_NOT_TOTAL`; the repair drops
-// the attribute.
+// as `total fn`, whose failed D1 proof is `E_NOT_TOTAL`; the repair drops
+// the `total` keyword.
 #[test]
 fn undeclared_divergence_is_rejected_with_repair() {
-    let src = "@total fn spin(n: Int) -> Int { spin(n + 1) }\n";
+    let src = "total fn spin(n: Int) -> Int { spin(n + 1) }\n";
     let c = check(src);
     let d = only_diag(&c, "E_NOT_TOTAL");
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("decreases")));
     let fixed = d.repairs[0].apply(src).unwrap();
+    assert_eq!(fixed, "fn spin(n: Int) -> Int { spin(n + 1) }\n");
     assert!(check(&fixed).ok(), "{}", fixed);
     assert!(check("fn spin(n: Int) -> Int { spin(n + 1) }\n").ok());
     assert!(check("fn spin(n: Int) -> Int ! {Div} { spin(n + 1) }\n").ok());
@@ -721,12 +722,12 @@ fn a6_resume_inside_a_with_thunk_is_multi_shot() {
 // total" cases below are marked `@total` (a failed proof is `E_NOT_TOTAL`).
 #[test]
 fn a7_negative_recursion_through_let_destructuring_needs_div() {
-    rejects("type T = Mk((T) -> Int)\n@total fn a(x: T) -> Int { let Mk(k) = x; 7 }\n", "E_NOT_TOTAL");
+    rejects("type T = Mk((T) -> Int)\ntotal fn a(x: T) -> Int { let Mk(k) = x; 7 }\n", "E_NOT_TOTAL");
 }
 
 #[test]
 fn a8_self_referential_effects_through_aliases_need_div() {
-    rejects("alias Act = () -> Int ! {E}\neffect E { do_it(k: Act) -> Int, }\n@total fn sample() -> Int { handle 1 { do_it(k) => 2, } }\n", "E_NOT_TOTAL");
+    rejects("alias Act = () -> Int ! {E}\neffect E { do_it(k: Act) -> Int, }\ntotal fn sample() -> Int { handle 1 { do_it(k) => 2, } }\n", "E_NOT_TOTAL");
 }
 
 #[test]
@@ -738,8 +739,8 @@ fn a9_contracts_cannot_call_their_own_recursive_group() {
 #[test]
 fn a10_decreases_cannot_be_bypassed_by_first_class_or_local_calls() {
     // v0.2a: `@total` (unmarked private functions infer `Diverge`).
-    rejects("@total fn a(x: Int) -> Int\n  decreases x\n{\n  let f = a;\n  if x == 0 { 0 } else { f(x - 1) }\n}\n", "E_NOT_TOTAL");
-    rejects("@total fn a(x: Int) -> Int\n  decreases x\n{\n  fn h(y: Int) -> Int { a(y) };\n  h(x)\n}\n", "E_NOT_TOTAL");
+    rejects("total fn a(x: Int) -> Int\n  decreases x\n{\n  let f = a;\n  if x == 0 { 0 } else { f(x - 1) }\n}\n", "E_NOT_TOTAL");
+    rejects("total fn a(x: Int) -> Int\n  decreases x\n{\n  fn h(y: Int) -> Int { a(y) };\n  h(x)\n}\n", "E_NOT_TOTAL");
     accepts("fn a(x: Int) -> Int\n  decreases x\n{\n  if x <= 0 { 0 } else { a(x - 1) }\n}\n");
 }
 
@@ -749,8 +750,8 @@ fn a11_record_headed_impls_dispatch_on_exact_labels() {
     // type, never a structural record, so record-headed impls (exact or
     // open) are rejected outright. Exact-label dispatch moved to nominal
     // structs.
-    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_ORPHAN_IMPL");
-    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_ORPHAN_IMPL");
+    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y: 7}) }\n", "E_ORPHAN_IMPL");
+    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y: 7}) }\n", "E_ORPHAN_IMPL");
     let c = accepts("trait Pick[a] { fn pick(x: a) -> Int }\ntype X = X(Int)\ntype Y = Y(Int)\nimpl Pick[X] { fn pick(r) { 1 } }\nimpl Pick[Y] { fn pick(r) { 2 } }\nfn main() -> Int { pick(Y(7)) }\n");
     lower_ok(&c);
 }
@@ -809,20 +810,28 @@ fn expression_bodied_functions_desugar_to_blocks() {
     let c = accepts(src);
     lower_ok(&c);
     let long = "fn square(x) { x * x }\n\nfn cube(x: Int) -> Int { x * square(x) }\n\nfn pos(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n";
+    // fmt keeps the short form for short, contract-free functions and
+    // expands it when there are contracts.
     let formatted = formats_idempotently(src);
-    assert_eq!(formatted, formats_idempotently(long));
-    assert!(formatted.contains("fn square(x) {"), "{}", formatted);
+    assert_eq!(formatted, "fn square(x) = x * x\n\nfn cube(x: Int) -> Int = x * square(x)\n\nfn pos(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n");
+    assert_eq!(formats_idempotently(long), "fn square(x) {\n  x * x\n}\n\nfn cube(x: Int) -> Int {\n  x * square(x)\n}\n\nfn pos(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n");
     assert_eq!(def_digests(&c), def_digests(&accepts(long)), "the shorthand hashes like the braced form");
     rejects("fn f(x: Int) -> Int =\n", "E_PARSE");
 }
 
 #[test]
 fn brace_free_single_effect_is_a_closed_row() {
-    let src = "fn hi() -> Unit ! Console { println(\"hi\") }\nfn main() -> Unit ! Console { hi() }\n";
+    let src = "fn hi() -> Unit ! Console { println(\"hi\") }\nfn main() -> Unit ! {Console} { hi() }\n";
     let c = accepts(src);
     lower_ok(&c);
+    // A single closed effect prints without braces, and `-> Unit` is
+    // implied by a row with no return type.
     let formatted = formats_idempotently(src);
-    assert!(formatted.contains("-> Unit ! {Console} {"), "{}", formatted);
+    assert_eq!(formatted, "fn hi() ! Console {\n  println(\"hi\")\n}\n\nfn main() ! Console {\n  hi()\n}\n");
+    assert_eq!(def_digests(&c), def_digests(&accepts(&formatted)), "`! Console` is `-> Unit ! {{Console}}`");
+    // Multiple effects and open rows keep their braces.
+    let f = formats_idempotently("fn f() -> Unit ! {Console, Rand} { () }\nfn g(k: () -> Unit ! e) -> Unit ! {Console | e} { k() }\n");
+    assert!(f.contains("fn f() ! {Console, Rand} {") && f.contains("! {Console | e} {"), "{}", f);
     // Closed: a body that also uses another effect is rejected.
     rejects("fn f() -> Unit ! Console { let _ = uniform(); println(\"x\") }\n", "E_UNHANDLED_EFFECT");
 }

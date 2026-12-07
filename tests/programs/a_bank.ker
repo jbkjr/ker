@@ -6,22 +6,20 @@
 
 /// Balances, provided by whichever handler is installed.
 effect Store {
-  get_balance(acct: String) -> Int,
-  set_balance(acct: String, amount: Int) -> Unit,
+  get_balance(acct: String) -> Int
+  set_balance(acct: String, amount: Int) -> Unit
 }
 
 /// Abort the current transaction with a message.
-effect Fail {
-  fail(msg: String) -> a,
-}
+effect Fail { fail(msg: String) -> a }
 
-fn deposit(acct: String, amount: Int) -> Unit ! {Store} {
+fn deposit(acct: String, amount: Int) ! Store {
   set_balance(acct, get_balance(acct) + amount)
 }
 
 /// Withdraw `amount` from `acct`, failing on overdraft.
-fn withdraw(acct: String, amount: Int) -> Unit ! {Store, Fail} {
-  let current = get_balance(acct);
+fn withdraw(acct: String, amount: Int) ! {Store, Fail} {
+  let current = get_balance(acct)
   if current < amount {
     fail("insufficient funds in " ++ acct)
   } else {
@@ -30,18 +28,20 @@ fn withdraw(acct: String, amount: Int) -> Unit ! {Store, Fail} {
 }
 
 /// Credit first, then debit: the order makes a failure visible.
-fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail} {
-  deposit(to, amount);
+fn transfer(from: String, to: String, amount: Int) ! {Store, Fail} {
+  deposit(to, amount)
   withdraw(from, amount)
 }
 
 /// Run `action` against an in-memory store holding two accounts.
 fn in_memory(alice: Int, bob: Int, action: () -> a ! {Store | e}) -> (a, Map[String, Int]) ! e {
-  handle action() {
-    let s = map::from_array([("alice", alice), ("bob", bob)]),
+  handle action() state s = map::from_array([("alice", alice), ("bob", bob)]) {
     return(x) => (x, s),
-    get_balance(acct) => resume(map::find_or(s, acct, 0), s),
-    set_balance(acct, amount) => resume((), map::insert(s, acct, amount)),
+    get_balance(acct) => resume(map::find_or(s, acct, 0)),
+    set_balance(acct, amount) => {
+      s = map::insert(s, acct, amount)
+      resume()
+    }
   }
 }
 
@@ -73,21 +73,21 @@ test "atomic transfer rolls back on failure" {
 }
 
 test "leaky transfer keeps the deposit" {
-  let (r, store) = leaky(500);
-  assert r == Err("insufficient funds in alice");
+  let (r, store) = leaky(500)
+  assert r == Err("insufficient funds in alice")
   assert map::find_or(store, "bob", 0) == 550
 }
 
 test "successful transfer moves money" {
-  let (r, store) = leaky(30);
-  assert r == Ok(());
-  assert map::find_or(store, "alice", 0) == 70;
+  let (r, store) = leaky(30)
+  assert r == Ok(())
+  assert map::find_or(store, "alice", 0) == 70
   assert map::find_or(store, "bob", 0) == 80
 }
 
-fn main() -> Unit ! {Console} {
-  let (r, store) = leaky(500);
-  println("leaky(500): " ++ show(r) ++ ", bob = " ++ show(map::find_or(store, "bob", 0)));
+fn main() ! Console {
+  let (r, store) = leaky(500)
+  println("leaky(500): " ++ show(r) ++ ", bob = " ++ show(map::find_or(store, "bob", 0)))
   match atomic(500) {
     Ok(_) => println("atomic(500): ok"),
     Err(msg) => println("atomic(500) rolled back: " ++ msg),

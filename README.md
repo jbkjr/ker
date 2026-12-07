@@ -3,7 +3,7 @@
 Ker is a small functional programming language. Version 0.1 has:
 
 - **Inferred types and plain-English error messages.** Ordinary functions need no type annotations, and errors explain what went wrong and suggest a fix.
-- **Pure by default.** A function can print, read files, use randomness or the clock only if its signature says so (for example `-> Unit ! {Console}`). The checker rejects anything else, and `ker audit` lists exactly which capabilities each function uses.
+- **Pure by default.** A function can print, read files, use randomness or the clock only if its signature says so (for example `fn main() ! Console`). The checker rejects anything else, and `ker audit` lists exactly which capabilities each function uses.
 - **Effect handlers.** One mechanism (`effect` + `handle`) covers exceptions, state, dependency injection, test doubles and probabilistic inference.
 - **Two ways to run a program.** A reference interpreter (instant start, supports every feature) and a native compiler that emits C and builds it with `clang -O3`. The native backend uses reference counting with in-place reuse: when a list or tree has only one owner, "copying" it actually updates the existing memory.
 - **Tooling for programs and agents.** Machine-readable diagnostics, typed holes (`?name`) that report the expected type and candidate fills, type-based search, content hashes and a canonical formatter.

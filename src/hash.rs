@@ -665,13 +665,6 @@ impl<'r> Enc<'r> {
                     self.s(&p.to_text());
                 }
             },
-            ExprKind::ResultRef => match r.result_of.get(&e.id).and_then(|b| self.binders.get(b).copied()) {
-                Some(i) => {
-                    self.tag("local");
-                    self.n(i);
-                }
-                None => self.tag("result"),
-            },
             ExprKind::Hole(h) => {
                 self.tag("hole");
                 self.s(h);
@@ -786,10 +779,6 @@ impl<'r> Enc<'r> {
                 }
                 if let Some(f) = &h.finally {
                     self.tag("finally");
-                    match &f.param {
-                        Some(p) => self.pat(p),
-                        None => self.tag("noparam"),
-                    }
                     self.expr(&f.body);
                 }
             }
@@ -905,11 +894,6 @@ impl<'r> Enc<'r> {
                     self.expr(k);
                     self.expr(v);
                 }
-            }
-            ExprKind::BraceEq { name, value, .. } => {
-                self.tag("brace_eq");
-                self.s(name);
-                self.expr(value);
             }
             ExprKind::Resume(args) => {
                 self.tag("resume");

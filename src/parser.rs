@@ -90,6 +90,10 @@ struct Parser<'a> {
     no_struct: bool,
     /// Spans of `_` placeholders not (yet) claimed by a `|>` call.
     placeholders: Vec<Span>,
+    /// Directly inside a `{ ... }` block, where a newline ends a statement
+    /// (A1). False inside `( )`, `[ ]`, record braces, match arms and
+    /// handler clauses, where newlines are insignificant.
+    nl: bool,
 }
 
 fn is_item_start(t: &Tok, next: &Tok) -> bool {
@@ -112,6 +116,7 @@ fn is_item_start(t: &Tok, next: &Tok) -> bool {
         ) | Tok::At
     ) || matches!((t, next), (Tok::Lower(w), Tok::Upper(_)) if w == "row")
         || matches!((t, next), (Tok::Lower(w), Tok::Kw(Kw::Effect)) if w == "cap")
+        || matches!((t, next), (Tok::Lower(w), Tok::Kw(Kw::Fn)) if w == "total")
 }
 
 /// Can this token start an expression (used after `return`)?
@@ -121,7 +126,7 @@ fn starts_expr(t: &Tok) -> bool {
 
 impl<'a> Parser<'a> {
     fn new(toks: &'a [Token], source: SourceId, diags: Vec<Diagnostic>, next_id: &'a mut u32, src: &'a str) -> Parser<'a> {
-        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new() }
+        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false }
     }
 
     fn id(&mut self) -> NodeId {
@@ -149,6 +154,33 @@ impl<'a> Parser<'a> {
         } else {
             self.toks[self.pos - 1].span.end
         }
+    }
+
+    /// Is there a line break between the previous token and the next one?
+    fn nl_before(&self) -> bool {
+        self.nl_before_at(self.pos)
+    }
+
+    /// Is there a newline between token `i - 1` and token `i`?
+    fn nl_before_at(&self, i: usize) -> bool {
+        if i == 0 || i >= self.toks.len() {
+            return false;
+        }
+        let (a, b) = (self.toks[i - 1].span.end, self.toks[i].span.start);
+        a < b && self.src.as_bytes().get(a..b.min(self.src.len())).is_some_and(|gap| gap.contains(&b'\n'))
+    }
+
+    /// Does a newline end the current statement before the next token?
+    fn stmt_break(&self) -> bool {
+        self.nl && self.nl_before()
+    }
+
+    /// Run `f` with newline sensitivity set to `on`.
+    fn with_nl<T>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        let old = std::mem::replace(&mut self.nl, on);
+        let r = f(self);
+        self.nl = old;
+        r
     }
 
     fn bump(&mut self) -> Token {
@@ -207,10 +239,11 @@ impl<'a> Parser<'a> {
         r
     }
 
-    /// Run `f` with struct literals allowed again (inside brackets).
+    /// Run `f` with struct literals allowed again (inside brackets, where
+    /// newlines are insignificant too).
     fn struct_ok<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
         let old = std::mem::replace(&mut self.no_struct, false);
-        let r = f(self);
+        let r = self.with_nl(false, f);
         self.no_struct = old;
         r
     }
@@ -241,6 +274,7 @@ impl<'a> Parser<'a> {
                 }
                 Tok::Semi if depth == 0 => return false,
                 Tok::Eof => return false,
+                _ if depth == 0 && i > self.pos && self.nl && self.nl_before_at(i) => return false,
                 _ if depth == 0 && t == tok => return true,
                 _ => {}
             }
@@ -249,69 +283,11 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// With the next token `{`, does the brace read as a dict literal
-    /// (`{:}` or `{ key: value, ... }`) rather than a record or block?
-    fn brace_is_dict(&self) -> bool {
-        if !self.at(&Tok::LBrace) {
-            return false;
-        }
-        if self.peek_at(1) == &Tok::Colon && self.peek_at(2) == &Tok::RBrace {
-            return true;
-        }
-        let mut depth = 0i32;
-        let mut i = self.pos + 1;
-        while i < self.toks.len() {
-            match &self.toks[i].tok {
-                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
-                Tok::RParen | Tok::RBracket => {
-                    if depth == 0 {
-                        return false;
-                    }
-                    depth -= 1;
-                }
-                Tok::RBrace => {
-                    if depth == 0 {
-                        return false;
-                    }
-                    depth -= 1;
-                }
-                Tok::Colon if depth == 0 => return true,
-                Tok::Semi
-                | Tok::Eq
-                | Tok::Comma
-                | Tok::DotDot
-                | Tok::Kw(
-                    Kw::Let
-                        | Kw::Var
-                        | Kw::With
-                        | Kw::Fn
-                        | Kw::For
-                        | Kw::While
-                        | Kw::If
-                        | Kw::Match
-                        | Kw::Handle
-                        | Kw::Return
-                        | Kw::Break
-                        | Kw::Continue,
-                )
-                | Tok::Eof
-                    if depth == 0 =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        false
-    }
-
-    /// With the next token `{`, is it `{ ident = expr }` with no comma and no semicolon?
-    fn brace_is_single_no_comma_eq(&self) -> bool {
-        if !self.at(&Tok::LBrace)
-            || !matches!(self.peek_at(1), Tok::Lower(_))
-            || self.peek_at(2) != &Tok::Eq
-        {
+    /// With the next token `{`, is the brace a v0.1 record with `=` fields
+    /// (`{ x = 1, y = 2 }`): a top-level `,` after `{ name =`? (A lone
+    /// `{ x = v }` is a block assigning `x`.)
+    fn brace_is_eq_record(&self) -> bool {
+        if !(matches!(self.peek_at(1), Tok::Lower(_)) && self.peek_at(2) == &Tok::Eq) {
             return false;
         }
         let mut depth = 0i32;
@@ -320,9 +296,10 @@ impl<'a> Parser<'a> {
             match &self.toks[i].tok {
                 Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
                 Tok::RParen | Tok::RBracket => depth -= 1,
-                Tok::RBrace if depth == 0 => return true,
+                Tok::RBrace if depth == 0 => return false,
                 Tok::RBrace => depth -= 1,
-                Tok::Comma | Tok::Semi | Tok::Eof if depth == 0 => return false,
+                Tok::Comma if depth == 0 => return true,
+                Tok::Semi | Tok::Eof if depth == 0 => return false,
                 _ => {}
             }
             i += 1;
@@ -330,51 +307,19 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Parse a match-arm or handler-clause body: recognizes `{ ident = expr }`
-    /// (no comma, no semicolon) as `ExprKind::BraceEq` so resolve/infer can
-    /// treat it as an assignment when `ident` is an in-scope `var`.
-    fn arm_expr(&mut self) -> PResult<Expr> {
-        if self.brace_is_single_no_comma_eq() {
-            let start = self.bump().span.start; // `{`
-            let (name, name_span) = self.expect_lower("for a field or variable name")?;
-            self.expect(&Tok::Eq, "after the name")?;
-            let value = self.struct_ok(|p| p.expr())?;
-            self.expect(&Tok::RBrace, "to close `{ ... }`")?;
-            let target_id = self.id();
-            return Ok(self.mk(ExprKind::BraceEq { target_id, name, name_span, value: Box::new(value) }, start));
-        }
-        self.expr()
+    /// Dict literals moved to square brackets: report `{:}` / `{"a": 1}`.
+    fn brace_dict_error<T>(&mut self) -> PResult<T> {
+        let span = self.span();
+        self.error(span, "Dict literals use square brackets (`[\"a\": 1]`, empty `[:]`); curly braces are for blocks and records.")
     }
 
-    /// With the next token `{`, does the brace read as a record or struct
-    /// body (`{}`, `{..b}`, `{x, ...}`, `{x = 1, ...}` or `{x = 1}`) rather than
-    /// a block (`{x = 1; ...}`)? `punned` also accepts `{x}` and `{x, y}`.
-    fn brace_is_fields(&self, punned: bool) -> bool {
-        match (self.peek_at(1), self.peek_at(2)) {
-            (Tok::RBrace, _) | (Tok::DotDot, _) => true,
-            (Tok::Lower(_), Tok::Comma) => punned,
-            (Tok::Lower(_), Tok::RBrace) => punned,
-            (Tok::Lower(_), Tok::Eq) => {
-                // Scan the first field's value for `,` / `}` vs `;`.
-                let mut depth = 0i32;
-                let mut i = self.pos + 3;
-                while i < self.toks.len() {
-                    match &self.toks[i].tok {
-                        Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
-                        Tok::RParen | Tok::RBracket => depth -= 1,
-                        Tok::RBrace if depth == 0 => return true,
-                        Tok::RBrace => depth -= 1,
-                        Tok::Comma if depth == 0 => return true,
-                        Tok::Semi if depth == 0 => return false,
-                        Tok::Eof => return false,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                false
-            }
-            _ => false,
-        }
+    /// The `=`-instead-of-`:` field diagnostic.
+    fn field_eq_error<T>(&mut self, span: Span) -> PResult<T> {
+        self.diags.push(
+            Diagnostic::error("E_PARSE", self.source, span, "Struct and record fields use `:` (e.g. `Config { port: 80 }`), not `=`.")
+                .with_repair("use `:`", span, ":", "machine-applicable"),
+        );
+        Err(())
     }
 
     /// Fail when `extra` more levels would exceed [`MAX_PARSE_DEPTH`].
@@ -401,7 +346,7 @@ impl<'a> Parser<'a> {
         } else {
             let found = self.peek().describe();
             let span = self.span();
-            let hint = if *t == Tok::Semi { " Statements inside a block are separated by `;`." } else { "" };
+            let hint = if *t == Tok::Semi { " A statement ends at a newline or `;`." } else { "" };
             self.error(span, format!("I was expecting `{}` {}, but found {}.{}", t.punct_str(), context, found, hint))
         }
     }
@@ -490,9 +435,10 @@ impl<'a> Parser<'a> {
         let start = self.span().start;
         let attrs = self.attrs()?;
         let vis = self.visibility()?;
+        let is_total = self.eat_total_fn();
         if self.eat_kw(Kw::Use) {
             if let Some(a) = attrs.first() {
-                return self.error(a.span, "Attributes like `@total` go on functions, not on `use`.");
+                return self.error(a.span, "Attributes like `@fbip` go on functions, not on `use`.");
             }
             let u = self.use_decl(start, vis)?;
             return Ok(Item { kind: ItemKind::Use(u), span: Span::new(start, self.prev_end()) });
@@ -551,7 +497,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Fn) => {
                 self.bump();
-                ItemKind::Fn(self.fn_decl(vis, attrs, start)?)
+                ItemKind::Fn(self.fn_decl(vis, attrs, is_total, start)?)
             }
             Tok::Kw(Kw::Let) => {
                 self.bump();
@@ -609,7 +555,17 @@ impl<'a> Parser<'a> {
         Ok(Visibility::Pub)
     }
 
-    /// Zero or more `@total`, `@fbip`, `@fbip(n)`, `@tco`, `@kernel`.
+    /// The `total` modifier right before `fn` (`pub total fn`, `total fn`).
+    /// `total` before `fn`: the keyword's span when present.
+    fn eat_total_fn(&mut self) -> Option<Span> {
+        if self.at_word("total") && self.peek_at(1) == &Tok::Kw(Kw::Fn) {
+            Some(self.bump().span)
+        } else {
+            None
+        }
+    }
+
+    /// Zero or more `@fbip`, `@fbip(n)`, `@tco`, `@kernel`.
     fn attrs(&mut self) -> PResult<Vec<Attr>> {
         let mut out: Vec<Attr> = Vec::new();
         while self.at(&Tok::At) {
@@ -618,12 +574,15 @@ impl<'a> Parser<'a> {
                 Tok::Lower(s) => s,
                 other => {
                     let span = self.span();
-                    return self.error(span, format!("I was expecting an attribute name after `@` (`@total`, `@fbip`, `@tco`, `@kernel`), but found {}.", other.describe()));
+                    return self.error(span, format!("I was expecting an attribute name after `@` (`@fbip`, `@tco`, `@kernel`), but found {}.", other.describe()));
                 }
             };
             let nspan = self.bump().span;
             let kind = match name.as_str() {
-                "total" => AttrKind::Total,
+                "total" => {
+                    let span = Span::new(start, nspan.end);
+                    return self.error(span, "Write `total fn` instead of `@total fn` (`pub total fn f(...)`; totality is a modifier, not an attribute).");
+                }
                 "tco" => AttrKind::Tco,
                 "kernel" => AttrKind::Kernel,
                 "fbip" => {
@@ -645,7 +604,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {
-                    return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@total`, `@fbip`, `@fbip(n)`, `@tco` and `@kernel`.", name));
+                    return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@fbip`, `@fbip(n)`, `@tco` and `@kernel` (totality is `total fn`).", name));
                 }
             };
             let span = Span::new(start, self.prev_end());
@@ -865,7 +824,7 @@ impl<'a> Parser<'a> {
 
     /// An effect operation or trait method signature. `start` is where its
     /// attributes / modifier began.
-    fn op_sig(&mut self, start: usize, attrs: Vec<Attr>, modifier: Option<OpMod>) -> PResult<OpSig> {
+    fn op_sig(&mut self, start: usize, attrs: Vec<Attr>, modifier: Option<OpMod>, is_total: bool) -> PResult<OpSig> {
         let (name, _) = self.expect_lower("for an operation name")?;
         self.expect(&Tok::LParen, "after the operation name")?;
         let mut params = Vec::new();
@@ -879,10 +838,16 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RParen, "to close the parameters")?;
-        self.expect(&Tok::Arrow, "before the result type")?;
-        let ret = self.ty()?;
+        // An `abort` operation never returns: `-> Never` may be omitted.
+        let ret = if modifier == Some(OpMod::Abort) && !self.at(&Tok::Arrow) {
+            let at = self.prev_end();
+            TypeExpr::Named { path: Path::simple("Never", Span::new(at, at)), args: Vec::new(), span: Span::new(at, at) }
+        } else {
+            self.expect(&Tok::Arrow, "before the result type")?;
+            self.ty()?
+        };
         let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
-        Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, default_body: None })
+        Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None })
     }
 
     /// `tail` / `abort` / `multi` before an operation name. Bare is at-most-once.
@@ -922,13 +887,15 @@ impl<'a> Parser<'a> {
         let params = self.type_params()?;
         self.expect(&Tok::LBrace, "to start the effect's operations")?;
         let mut ops = Vec::new();
+        // Operations are newline-separated like trait methods; a `,` or `;`
+        // between them is tolerated.
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
             let attrs = self.attrs()?;
             let modifier = self.op_modifier()?;
-            ops.push(self.op_sig(start, attrs, modifier)?);
-            if !self.eat(&Tok::Comma) && !self.eat(&Tok::Semi) {
-                break;
+            ops.push(self.op_sig(start, attrs, modifier, false)?);
+            if !self.eat(&Tok::Comma) {
+                self.eat(&Tok::Semi);
             }
         }
         self.expect(&Tok::RBrace, "to close the effect")?;
@@ -963,12 +930,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let attrs = self.attrs()?;
+            let is_total = self.eat_total_fn();
             if !self.eat_kw(Kw::Fn) {
                 let found = self.peek().describe();
                 let span = self.span();
                 return self.error(span, format!("I was expecting `fn` before a trait method (write `fn name(...) -> Ret`), but found {}.", found));
             }
-            let mut sig = self.op_sig(start, attrs, None)?;
+            let mut sig = self.op_sig(start, attrs, None, is_total.is_some())?;
             if self.at(&Tok::LBrace) {
                 sig.default_body = Some(self.block()?);
                 sig.span = Span::new(start, self.prev_end());
@@ -1073,17 +1041,18 @@ impl<'a> Parser<'a> {
             let start = self.span().start;
             if self.eat_kw(Kw::Type) {
                 let (n, _) = self.expect_upper("for the associated type's name")?;
-                self.expect(&Tok::Eq, "after the associated type's name (as in `type Item = a;`)")?;
+                self.expect(&Tok::Eq, "after the associated type's name (as in `type Item = a`)")?;
                 let t = self.ty()?;
                 assoc_types.push((n, t, Span::new(start, self.prev_end())));
-                if !self.eat(&Tok::Semi) && !self.eat(&Tok::Comma) && !self.at(&Tok::RBrace) {
-                    self.expect(&Tok::Semi, "after the associated type")?;
+                if !self.eat(&Tok::Semi) {
+                    self.eat(&Tok::Comma);
                 }
                 continue;
             }
             let attrs = self.attrs()?;
+            let is_total = self.eat_total_fn();
             self.expect(&Tok::Kw(Kw::Fn), "to start a method")?;
-            methods.push(self.fn_decl(Visibility::Private, attrs, start)?);
+            methods.push(self.fn_decl(Visibility::Private, attrs, is_total, start)?);
         }
         self.expect(&Tok::RBrace, "to close the impl")?;
         Ok(ImplDecl { trait_name, ty, bounds, assoc_types, methods })
@@ -1124,18 +1093,39 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn fn_decl(&mut self, vis: Visibility, attrs: Vec<Attr>, start: usize) -> PResult<FnDecl> {
+    fn fn_decl(&mut self, vis: Visibility, attrs: Vec<Attr>, total_kw: Option<Span>, start: usize) -> PResult<FnDecl> {
+        let is_total = total_kw.is_some();
         let (name, name_span) = self.expect_lower("for the function name")?;
         self.expect(&Tok::LParen, "after the function name")?;
-        let params = self.params()?;
+        // The signature is one logical line: newlines inside it never end a
+        // statement (a local `fn` sits in a newline-sensitive block).
+        let saved_nl = std::mem::replace(&mut self.nl, false);
+        let params = self.params();
+        let params = match params {
+            Ok(p) => p,
+            Err(()) => {
+                self.nl = saved_nl;
+                return Err(());
+            }
+        };
         let mut ret = None;
         let mut row = None;
-        if self.eat(&Tok::Arrow) {
-            ret = Some(self.ty_no_arrow_row()?);
+        let sig: PResult<()> = (|| {
+            if self.eat(&Tok::Arrow) {
+                ret = Some(self.ty_no_arrow_row()?);
+            }
             if self.eat(&Tok::Bang) {
+                // `fn main() ! Console`: an omitted `-> Ret` is `-> Unit`.
+                if ret.is_none() {
+                    let at = self.toks[self.pos - 1].span.start;
+                    ret = Some(TypeExpr::Named { path: Path::simple("Unit", Span::new(at, at)), args: Vec::new(), span: Span::new(at, at) });
+                }
                 row = Some(self.row()?);
             }
-        }
+            Ok(())
+        })();
+        self.nl = saved_nl;
+        sig?;
         let bounds = self.bounds()?;
         let mut contracts = Vec::new();
         loop {
@@ -1159,16 +1149,18 @@ impl<'a> Parser<'a> {
         }
         // `fn square(x) = x * x` is shorthand for `fn square(x) { x * x }`.
         // `=` never continues a type, bound or contract expression, so the
-        // form is unambiguous; the formatter prints the braced form.
-        let body = if self.eat(&Tok::Eq) {
-            let e = self.expr()?;
+        // form is unambiguous; the formatter keeps it while it stays short.
+        let expr_body = self.eat(&Tok::Eq);
+        let body = if expr_body {
+            // Like a statement, the body ends at the end of its line.
+            let e = self.with_nl(true, |p| p.expr())?;
             let span = e.span;
             Block { stmts: Vec::new(), tail: Some(Box::new(e)), span }
         } else {
             self.block()?
         };
         let id = self.id();
-        Ok(FnDecl { vis, attrs, id, name, name_span, params, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()) })
+        Ok(FnDecl { vis, attrs, is_total, total_kw, expr_body, id, name, name_span, params, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()) })
     }
 
     // -----------------------------------------------------------------------
@@ -1369,13 +1361,18 @@ impl<'a> Parser<'a> {
     }
 
     fn block_rest(&mut self, start: usize) -> PResult<Block> {
-        self.struct_ok(|p| p.block_rest_inner(start))
+        let old = std::mem::replace(&mut self.no_struct, false);
+        let r = self.with_nl(true, |p| p.block_rest_inner(start));
+        self.no_struct = old;
+        r
     }
 
-    /// After a statement: `;`, or nothing before the closing `}`.
+    /// After a statement: a newline, `;`, or nothing before the closing `}`.
     fn end_stmt(&mut self, what: &str) -> PResult<()> {
-        if !self.eat(&Tok::Semi) && !self.at(&Tok::RBrace) {
-            self.expect(&Tok::Semi, what)?;
+        if !self.eat(&Tok::Semi) && !self.at(&Tok::RBrace) && !self.nl_before() {
+            let found = self.peek().describe();
+            let span = self.span();
+            return self.error(span, format!("I was expecting a newline or `;` {}, but found {}.", what, found));
         }
         Ok(())
     }
@@ -1429,31 +1426,38 @@ impl<'a> Parser<'a> {
             }
             if self.at(&Tok::At) {
                 let attrs = self.attrs()?;
+                let is_total = self.eat_total_fn();
                 if !(self.at_kw(Kw::Fn) && matches!(self.peek_at(1), Tok::Lower(_))) {
                     let span = attrs.last().map(|a| a.span).unwrap_or_else(|| self.span());
-                    return self.error(span, "Attributes like `@total` go on functions (`@total fn f(...)`).");
+                    return self.error(span, "Attributes like `@fbip` go on functions (`@fbip fn f(...)`).");
                 }
                 self.bump();
-                let f = self.fn_decl(Visibility::Private, attrs, sstart)?;
+                let f = self.fn_decl(Visibility::Private, attrs, is_total, sstart)?;
                 stmts.push(Stmt::Fn(Box::new(f)));
                 self.eat(&Tok::Semi);
                 continue;
             }
-            if self.at_kw(Kw::Fn) && matches!(self.peek_at(1), Tok::Lower(_)) {
+            let local_total = self.at_word("total") && self.peek_at(1) == &Tok::Kw(Kw::Fn) && matches!(self.peek_at(2), Tok::Lower(_));
+            if local_total || (self.at_kw(Kw::Fn) && matches!(self.peek_at(1), Tok::Lower(_))) {
+                let is_total = self.eat_total_fn();
                 self.bump();
-                let f = self.fn_decl(Visibility::Private, Vec::new(), sstart)?;
+                let f = self.fn_decl(Visibility::Private, Vec::new(), is_total, sstart)?;
                 stmts.push(Stmt::Fn(Box::new(f)));
                 self.eat(&Tok::Semi);
                 continue;
             }
             let e = self.expr()?;
-            let assign = match self.peek() {
-                Tok::Eq => Some(None),
-                Tok::PlusEq => Some(Some(AssignOp::Add)),
-                Tok::MinusEq => Some(Some(AssignOp::Sub)),
-                Tok::StarEq => Some(Some(AssignOp::Mul)),
-                Tok::SlashEq => Some(Some(AssignOp::Div)),
-                _ => None,
+            let assign = if self.nl_before() {
+                None
+            } else {
+                match self.peek() {
+                    Tok::Eq => Some(None),
+                    Tok::PlusEq => Some(Some(AssignOp::Add)),
+                    Tok::MinusEq => Some(Some(AssignOp::Sub)),
+                    Tok::StarEq => Some(Some(AssignOp::Mul)),
+                    Tok::SlashEq => Some(Some(AssignOp::Div)),
+                    _ => None,
+                }
             };
             if let Some(op) = assign {
                 let target = self.place_of(e)?;
@@ -1469,14 +1473,14 @@ impl<'a> Parser<'a> {
             } else if self.at(&Tok::RBrace) {
                 tail = Some(Box::new(e));
                 break;
-            } else if e.is_block_like() {
+            } else if self.nl_before() || e.is_block_like() {
                 stmts.push(Stmt::Expr(e));
             } else {
                 let found = self.peek().describe();
                 let span = self.span();
                 return self.error(
                     span,
-                    format!("I was expecting `;` or `}}` after this expression, but found {}. Statements inside a block are separated by `;`.", found),
+                    format!("I was expecting a newline, `;` or `}}` after this expression, but found {}. A statement ends at a newline (or `;` on the same line).", found),
                 );
             }
         }
@@ -1521,8 +1525,8 @@ impl<'a> Parser<'a> {
     fn peek_binop(&self) -> Option<BinOp> {
         Some(match self.peek() {
             Tok::PipeGt => BinOp::Pipe,
-            Tok::OrOr => BinOp::Or,
-            Tok::AndAnd => BinOp::And,
+            Tok::Kw(Kw::Or) => BinOp::Or,
+            Tok::Kw(Kw::And) => BinOp::And,
             Tok::EqEq => BinOp::Eq,
             Tok::Ne => BinOp::Ne,
             Tok::Lt => BinOp::Lt,
@@ -1543,6 +1547,12 @@ impl<'a> Parser<'a> {
         let mut lhs = self.unary()?;
         let mut chain = 0;
         loop {
+            // A1: in a block, a line starting with anything but a
+            // continuation operator (`|>`, `and`, `or`, `++`) starts a new
+            // statement (so a leading `-` is a negation, not a subtraction).
+            if self.stmt_break() && !matches!(self.peek(), Tok::PipeGt | Tok::Kw(Kw::And | Kw::Or) | Tok::PlusPlus) {
+                break;
+            }
             if self.at(&Tok::At) {
                 let span = self.span();
                 return self.error_code(
@@ -1612,6 +1622,11 @@ impl<'a> Parser<'a> {
         let mut e = self.primary()?;
         let mut chain = 0;
         loop {
+            // A1: a line starting with `(`, `[` or `?` starts a new statement;
+            // a leading `.` continues the expression.
+            if self.stmt_break() && !self.at(&Tok::Dot) {
+                break;
+            }
             if matches!(self.peek(), Tok::LParen | Tok::Dot | Tok::LBracket | Tok::Question) {
                 chain += 1;
                 self.check_depth(chain)?;
@@ -1855,32 +1870,60 @@ impl<'a> Parser<'a> {
             }
             Tok::LBracket => {
                 self.bump();
-                let items = self.expr_list(&Tok::RBracket, "to close the array")?;
-                Ok(self.mk(ExprKind::Array(items), start))
-            }
-            Tok::LBrace => {
-                if self.brace_is_dict() {
+                // `[:]` is the empty dict; `[k: v, ...]` a dict; otherwise an array.
+                if self.at(&Tok::Colon) && self.peek_at(1) == &Tok::RBracket {
                     self.bump();
-                    return self.struct_ok(|p| {
-                        let mut entries = Vec::new();
-                        if p.eat(&Tok::Colon) {
-                            p.expect(&Tok::RBrace, "to close empty dict literal `{:}`")?;
-                            return Ok(p.mk(ExprKind::Dict(entries), start));
-                        }
-                        while !p.at(&Tok::RBrace) {
-                            let k = p.expr()?;
-                            p.expect(&Tok::Colon, "between dict key and value (write `key: value`)")?;
-                            let v = p.expr()?;
-                            entries.push((k, v));
-                            if !p.eat(&Tok::Comma) {
+                    self.bump();
+                    return Ok(self.mk(ExprKind::Dict(Vec::new()), start));
+                }
+                self.struct_ok(|p| {
+                    if p.eat(&Tok::RBracket) {
+                        return Ok(p.mk(ExprKind::Array(Vec::new()), start));
+                    }
+                    let first = p.expr()?;
+                    if p.eat(&Tok::Colon) {
+                        let v = p.expr()?;
+                        let mut entries = vec![(first, v)];
+                        while p.eat(&Tok::Comma) {
+                            if p.at(&Tok::RBracket) {
                                 break;
                             }
+                            let k = p.expr()?;
+                            p.expect(&Tok::Colon, "between the dict key and value (write `key: value`)")?;
+                            let v = p.expr()?;
+                            entries.push((k, v));
                         }
-                        p.expect(&Tok::RBrace, "to close the dict literal")?;
-                        Ok(p.mk(ExprKind::Dict(entries), start))
-                    });
+                        p.expect(&Tok::RBracket, "to close the dict literal")?;
+                        return Ok(p.mk(ExprKind::Dict(entries), start));
+                    }
+                    let mut items = vec![first];
+                    while p.eat(&Tok::Comma) {
+                        if p.at(&Tok::RBracket) {
+                            break;
+                        }
+                        items.push(p.expr()?);
+                    }
+                    p.expect(&Tok::RBracket, "to close the array")?;
+                    Ok(p.mk(ExprKind::Array(items), start))
+                })
+            }
+            Tok::LBrace => {
+                // `{:}` / `{"a": 1}`: v0.1 dict literals.
+                let dictish = match (self.peek_at(1), self.peek_at(2)) {
+                    (Tok::Colon, Tok::RBrace) => true,
+                    (Tok::Str(_) | Tok::Interp(_) | Tok::Int(_) | Tok::Float(_) | Tok::Bool(_), Tok::Colon) => true,
+                    _ => false,
+                };
+                if dictish {
+                    return self.brace_dict_error();
                 }
-                let is_record = self.brace_is_fields(false);
+                if self.brace_is_eq_record() {
+                    let span = self.toks[self.pos + 2].span;
+                    return self.field_eq_error(span);
+                }
+                // `{ ..base, f: v }` and `{ f: v, ... }` are records; anything
+                // else (including `{}` and `{ x = v }`) is a block.
+                let is_record = matches!((self.peek_at(1), self.peek_at(2)), (Tok::DotDot, _) | (Tok::Lower(_), Tok::Colon));
                 self.bump();
                 if !is_record {
                     let b = self.block_rest(start)?;
@@ -1901,7 +1944,7 @@ impl<'a> Parser<'a> {
                     }
                     let mut fields = Vec::new();
                     while !p.at(&Tok::RBrace) {
-                        fields.push(p.field_init(false)?);
+                        fields.push(p.field_init(true)?);
                         if !p.eat(&Tok::Comma) {
                             break;
                         }
@@ -1946,7 +1989,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Return) => {
                 self.bump();
-                let value = if starts_expr(self.peek()) { Some(Box::new(self.expr()?)) } else { None };
+                let value = if starts_expr(self.peek()) && !self.stmt_break() { Some(Box::new(self.expr()?)) } else { None };
                 Ok(self.mk(ExprKind::Return(value), start))
             }
             Tok::Kw(Kw::Match) => {
@@ -1960,7 +2003,7 @@ impl<'a> Parser<'a> {
                         let pat = p.pat()?;
                         let guard = if p.eat_kw(Kw::If) { Some(p.expr()?) } else { None };
                         p.expect(&Tok::FatArrow, "after the pattern")?;
-                        let body = p.arm_expr()?;
+                        let body = p.expr()?;
                         let span = Span::new(astart, p.prev_end());
                         let block_like = body.is_block_like();
                         arms.push(Arm { pat, guard, body, span });
@@ -1991,11 +2034,15 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(&Tok::LParen, "after `resume`")?;
                 let args = self.expr_list(&Tok::RParen, "to close `resume(...)`")?;
+                if args.len() > 1 {
+                    let span = Span::new(start, self.prev_end());
+                    return self.error_code(
+                        "E_RESUME_STATE_ARG",
+                        span,
+                        "`resume` takes only the operation's result. Handler state is a clause-scoped `var`: declare it with `handle body() state s = init { ... }`, then write `s = next; resume(v)`.",
+                    );
+                }
                 Ok(self.mk(ExprKind::Resume(args), start))
-            }
-            Tok::Kw(Kw::Result) => {
-                self.bump();
-                Ok(self.mk(ExprKind::ResultRef, start))
             }
             Tok::Lower(s) if s == "_" && self.peek_at(1) != &Tok::ColonColon => {
                 let span = self.bump().span;
@@ -2020,11 +2067,11 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     let path = Path { qual, name, span: Span::new(start, self.prev_end()) };
-                    if is_upper && self.at(&Tok::LBrace) {
+                    if is_upper && self.at(&Tok::LBrace) && !self.stmt_break() {
                         if !self.no_struct {
                             return self.struct_lit(path, start);
                         }
-                        if self.brace_is_fields(true) {
+                        if matches!((self.peek_at(1), self.peek_at(2)), (Tok::DotDot, _) | (Tok::Lower(_), Tok::Colon | Tok::Comma)) {
                             let span = Span::new(start, self.span().end);
                             return self.error(
                                 span,
@@ -2046,7 +2093,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `Path { ..base, field = value, punned }` (at the `{`).
+    /// `Path { ..base, field: value, punned }` (at the `{`).
     fn struct_lit(&mut self, path: Path, start: usize) -> PResult<Expr> {
         self.bump();
         self.struct_ok(|p| {
@@ -2074,7 +2121,6 @@ impl<'a> Parser<'a> {
     fn handler(&mut self, body: Expr, start: usize) -> PResult<Expr> {
         let mut as_name = None;
         let mut state = None;
-        let mut state_syntax = StateSyntax::Head;
         loop {
             if self.at_kw(Kw::As) && matches!(self.peek_at(1), Tok::Lower(_)) {
                 let kw = self.bump().span;
@@ -2105,17 +2151,13 @@ impl<'a> Parser<'a> {
         let r: PResult<()> = self.struct_ok(|p| {
             while !p.at(&Tok::RBrace) {
                 let cstart = p.span().start;
-                let mut block_like = false;
-                if p.eat_kw(Kw::Let) {
-                    let (n, _) = p.expect_lower("for the handler state name")?;
-                    p.expect(&Tok::Eq, "after the state name")?;
-                    let init = p.expr()?;
-                    if state.is_some() {
-                        return p.error(Span::new(cstart, p.prev_end()), "A handler has at most one state (write it once, as `handle body() state s = init { ... }`).");
-                    }
-                    let id = p.id();
-                    state = Some((id, n, init));
-                    state_syntax = StateSyntax::LegacyLet;
+                let block_like;
+                if p.at_kw(Kw::Let) {
+                    let span = p.span();
+                    return p.error(
+                        span,
+                        "Handler state is declared in the handler head, not with `let` inside the braces: write `handle body() state s = init { ... }`, then update it in a clause with `s = next` before `resume(v)`.",
+                    );
                 } else if p.eat_kw(Kw::Return) {
                     p.expect(&Tok::LParen, "after `return`")?;
                     let pat = p.pat()?;
@@ -2126,21 +2168,18 @@ impl<'a> Parser<'a> {
                     ret = Some((pat, b));
                 } else if p.at_word("finally") && matches!(p.peek_at(1), Tok::FatArrow | Tok::LParen) {
                     p.bump();
-                    let param = if p.eat(&Tok::LParen) {
-                        let pat = p.pat()?;
-                        p.expect(&Tok::RParen, "to close the `finally` pattern")?;
-                        Some(pat)
-                    } else {
-                        None
-                    };
+                    if p.at(&Tok::LParen) {
+                        let span = p.span();
+                        return p.error(span, "`finally` takes no parameter: write `finally => ...` and read the handler `state` by its name.");
+                    }
                     p.expect(&Tok::FatArrow, "after `finally`")?;
-                    let body = p.arm_expr()?;
+                    let body = p.expr()?;
                     block_like = body.is_block_like();
                     let span = Span::new(cstart, p.prev_end());
                     if finally.is_some() {
                         return p.error(span, "A handler has at most one `finally` clause.");
                     }
-                    finally = Some(FinallyClause { param, body, span });
+                    finally = Some(FinallyClause { body, span });
                 } else {
                     let op = p.op_path()?;
                     p.expect(&Tok::LParen, "after the operation name")?;
@@ -2153,7 +2192,7 @@ impl<'a> Parser<'a> {
                     }
                     p.expect(&Tok::RParen, "to close the operation's parameters")?;
                     p.expect(&Tok::FatArrow, "after the operation pattern")?;
-                    let body = p.arm_expr()?;
+                    let body = p.expr()?;
                     block_like = body.is_block_like();
                     let resume_id = p.id();
                     let state_id = p.id();
@@ -2167,7 +2206,7 @@ impl<'a> Parser<'a> {
         });
         r?;
         let hend = self.expect(&Tok::RBrace, "to close the handler")?.end;
-        let handler = Handler { state, state_syntax, as_name, ret, clauses, finally, span: Span::new(hstart, hend) };
+        let handler = Handler { state, as_name, ret, clauses, finally, span: Span::new(hstart, hend) };
         Ok(self.mk(ExprKind::Handle(Box::new(body), Box::new(handler)), start))
     }
 
@@ -2193,17 +2232,46 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `name = value`, or (when `punning`) a bare `name` meaning `name = name`.
+    /// `name: value`, or (when `punning`) a bare `name` meaning `name: name`.
     fn field_init(&mut self, punning: bool) -> PResult<FieldInit> {
         let (name, name_span) = self.expect_lower("for a field name")?;
-        if punning && !self.at(&Tok::Eq) {
+        if self.at(&Tok::Eq) {
+            let span = self.span();
+            return self.field_eq_error(span);
+        }
+        if punning && !self.at(&Tok::Colon) {
             let id = self.id();
             let value = Expr { id, kind: ExprKind::Var(Path::simple(name.clone(), name_span)), span: name_span };
             return Ok(FieldInit { name, name_span, value, punned: true });
         }
-        self.expect(&Tok::Eq, "after the field name")?;
+        self.expect(&Tok::Colon, "after the field name (as in `port: 80`)")?;
         let value = self.expr()?;
         Ok(FieldInit { name, name_span, value, punned: false })
+    }
+
+    /// The fields of a record or named-field pattern after `{`:
+    /// `x`, `x: pat`, `..` (the `{` already consumed; returns at `}`).
+    fn field_pats(&mut self, context: &str) -> PResult<(Vec<(String, Option<Pat>, NodeId)>, bool)> {
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while !self.at(&Tok::RBrace) {
+            if self.eat(&Tok::DotDot) {
+                rest = true;
+                break;
+            }
+            let (name, _) = self.expect_lower(context)?;
+            if self.at(&Tok::Eq) {
+                let span = self.span();
+                return self.field_eq_error(span);
+            }
+            let sub = if self.eat(&Tok::Colon) { Some(self.pat()?) } else { None };
+            let id = self.id();
+            fields.push((name, sub, id));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        Ok((fields, rest))
     }
 
     fn if_expr(&mut self) -> PResult<Expr> {
@@ -2319,43 +2387,15 @@ impl<'a> Parser<'a> {
             }
             Tok::LBrace => {
                 self.bump();
-                let mut fields = Vec::new();
-                let mut rest = false;
-                while !self.at(&Tok::RBrace) {
-                    if self.eat(&Tok::DotDot) {
-                        rest = true;
-                        break;
-                    }
-                    let (name, _) = self.expect_lower("for a field name in this record pattern")?;
-                    let sub = if self.eat(&Tok::Eq) { Some(self.pat()?) } else { None };
-                    let id = self.id();
-                    fields.push((name, sub, id));
-                    if !self.eat(&Tok::Comma) {
-                        break;
-                    }
-                }
+                let (fields, rest) = self.field_pats("for a field name in this record pattern")?;
                 self.expect(&Tok::RBrace, "to close the record pattern")?;
                 PatKind::Record(fields, rest)
             }
             Tok::Upper(_) => {
                 let path = self.upper_path("for a constructor")?;
                 if self.eat(&Tok::LBrace) {
-                    // `Config { host, port = p, .. }`: a named-field pattern.
-                    let mut fields = Vec::new();
-                    let mut rest = false;
-                    while !self.at(&Tok::RBrace) {
-                        if self.eat(&Tok::DotDot) {
-                            rest = true;
-                            break;
-                        }
-                        let (name, _) = self.expect_lower("for a field name in this pattern")?;
-                        let sub = if self.eat(&Tok::Eq) { Some(self.pat()?) } else { None };
-                        let id = self.id();
-                        fields.push((name, sub, id));
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                    }
+                    // `Config { host, port: p, .. }`: a named-field pattern.
+                    let (fields, rest) = self.field_pats("for a field name in this pattern")?;
                     self.expect(&Tok::RBrace, "to close the named-field pattern")?;
                     let id = self.id();
                     return Ok(Pat { id, kind: PatKind::Struct(path, fields, rest), span: Span::new(start, self.prev_end()) });
@@ -2498,8 +2538,8 @@ use std::map::{insert, Map}
 pub type Tree[k] = Leaf | Node(Tree[k], k, Tree[k])
 effect Fail { fail(msg: String) -> a }
 fn f(x, y: Int) -> Int ! {Console | e} where Ord[a] requires x > 0 {
-  let p = {a = 1, b = 2};
-  let q = {..p, a = 3};
+  let p = { a: 1, b: 2 };
+  let q = { ..p, a: 3 };
   with seeded(1);
   match x { 0 => 1, n if n > 2 => { n }, _ => x |> g(1) }
 }

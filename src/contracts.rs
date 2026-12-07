@@ -426,10 +426,7 @@ impl<'r> Prover<'r> {
     fn local(&self, e: &Expr) -> Option<NodeId> {
         match self.r.res.get(&e.id) {
             Some(Res::Local(LocalId(b))) => Some(*b),
-            _ => match e.kind {
-                ExprKind::ResultRef => self.r.result_of.get(&e.id).copied(),
-                _ => None,
-            },
+            _ => None,
         }
     }
 
@@ -585,7 +582,7 @@ impl<'r> Prover<'r> {
                 self.trap = true;
                 AV::Top
             }
-            ExprKind::Var(_) | ExprKind::ResultRef => match self.local(e) {
+            ExprKind::Var(_) => match self.local(e) {
                 Some(b) => env.get(&b).cloned().unwrap_or(AV::Top),
                 None => AV::Top,
             },
@@ -810,8 +807,7 @@ impl<'r> Prover<'r> {
             | ExprKind::Try(_)
             | ExprKind::Placeholder
             | ExprKind::StructLit { .. }
-            | ExprKind::Dict(_)
-            | ExprKind::BraceEq { .. } => {
+            | ExprKind::Dict(_) => {
                 self.trap = true;
                 AV::Top
             }

@@ -358,7 +358,8 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
         row: row.map(|rw| crate::parser::parse_row_str(rw, &mut next).expect("core trait row")),
         span: Span::DUMMY,
         modifier: None,
-        attrs: vec![Attr { kind: AttrKind::Total, span: Span::DUMMY }],
+        attrs: vec![],
+        is_total: true,
         default_body: None,
     }]
 }
@@ -583,11 +584,8 @@ pub struct Resolved {
     pub std_subs: Vec<(String, ModScope)>,
     /// Binders declared `var` (including handler state in var mode).
     pub var_binders: HashSet<NodeId>,
-    /// Handler state binders that are read-only (`return`/`finally`, and
-    /// every clause of a legacy two-argument-`resume` handler).
+    /// Handler state binders that are read-only (`return` and `finally`).
     pub readonly_state: HashSet<NodeId>,
-    /// `{ x = e }` expressions that assign an in-scope `var`.
-    pub brace_eq_assigns: HashSet<NodeId>,
     /// `with` statement (its call expression id) → what crosses it.
     pub with_crossings: HashMap<NodeId, WithCrossing>,
     /// `handle ... state s = init` written in var mode: `s` is a
@@ -1323,7 +1321,7 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
             locals: Vec::new(),
             resume: Vec::new(),
             resume_abort: Vec::new(),
-            result: None,
+            result_ids: HashSet::new(),
             edges: BTreeSet::new(),
             out: &mut out,
             frames: Vec::new(),
@@ -1344,7 +1342,6 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
     r.struct_ctor = out.struct_ctor;
     r.var_binders = out.var_binders;
     r.readonly_state = out.readonly_state;
-    r.brace_eq_assigns = out.brace_eq_assigns;
     r.with_crossings = out.with_crossings;
     r.state_var_handlers = out.state_var_handlers;
     r.pipe_placeholders = out.pipe_placeholders;
@@ -1384,7 +1381,6 @@ pub fn v02a_unsupported(source: SourceId, span: Span, what: &str) -> Diagnostic 
 /// The diagnostic for an attribute reserved for a later milestone.
 fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
     let milestone = match a.kind {
-        AttrKind::Total => return None,
         AttrKind::Fbip(_) => "v0.2b",
         AttrKind::Tco => "v0.3",
         AttrKind::Kernel => "v0.8",
@@ -1961,7 +1957,6 @@ struct WalkOut {
     local_fns: HashMap<NodeId, DefId>,
     var_binders: HashSet<NodeId>,
     readonly_state: HashSet<NodeId>,
-    brace_eq_assigns: HashSet<NodeId>,
     with_crossings: HashMap<NodeId, WithCrossing>,
     state_var_handlers: HashSet<NodeId>,
     pipe_placeholders: HashSet<NodeId>,
@@ -2018,7 +2013,8 @@ struct Walker<'a> {
     resume: Vec<NodeId>,
     /// Parallel to `resume`: whether the clause handles an `abort` operation.
     resume_abort: Vec<bool>,
-    result: Option<NodeId>,
+    /// Binders of `result` in `ensures` clauses.
+    result_ids: HashSet<NodeId>,
     edges: BTreeSet<DefId>,
     out: &'a mut WalkOut,
     frames: Vec<Frame>,
@@ -2027,18 +2023,6 @@ struct Walker<'a> {
     /// Parallel to `resume`: the clause's state `var` (var-mode handlers)
     /// and whether the clause may already have resumed.
     clause_state: Vec<(Option<NodeId>, bool)>,
-}
-
-/// Does a clause body call `resume` with two arguments (the v0.1 state
-/// protocol `resume(v, s)`)?
-fn has_two_arg_resume(e: &Expr) -> bool {
-    let mut found = false;
-    crate::totality::visit_expr(e, &mut |x| {
-        if let ExprKind::Resume(args) = &x.kind {
-            found |= args.len() == 2;
-        }
-    });
-    found
 }
 
 impl Walker<'_> {
@@ -2490,10 +2474,16 @@ impl Walker<'_> {
         }
         for c in &f.contracts {
             if c.kind.is_ensures() {
+                // `result` is an ordinary name bound to the return value
+                // inside `ensures` (a parameter named `result` shadows it).
+                let mark = self.locals.len();
+                if self.lookup_local("result").is_none() {
+                    self.bind(c.result_id, "result");
+                    self.result_ids.insert(c.result_id);
+                }
                 self.out.binders.insert(c.result_id, "result".into());
-                let prev = self.result.replace(c.result_id);
                 self.expr(&c.expr);
-                self.result = prev;
+                self.locals.truncate(mark);
             } else {
                 self.expr(&c.expr);
             }
@@ -2648,10 +2638,10 @@ impl Walker<'_> {
     fn assign_local(&mut self, b: NodeId, name: &str, span: Span) {
         if self.out.readonly_state.contains(&b) {
             let msg = format!(
-                "The handler state `{}` is read-only here: it can be changed only inside an operation clause of a handler whose `resume` takes just the operation's result.",
+                "The handler state `{}` is read-only here: it can be changed only inside an operation clause, before `resume(v)`.",
                 name
             );
-            self.err("E_IMMUTABLE_ASSIGN", span, msg).hint = Some("In `return(...)` and `finally` the state is final. A v0.1 handler passing the new state as `resume(v, s)` keeps its state immutable.".into());
+            self.err("E_IMMUTABLE_ASSIGN", span, msg).hint = Some("In `return(...)` and `finally` the state is final; change it in an operation clause, before `resume(v)`.".into());
             return;
         }
         if !self.out.var_binders.contains(&b) {
@@ -2766,6 +2756,14 @@ impl Walker<'_> {
         if path.qual.is_empty() {
             if let Some(b) = self.lookup_local(&path.name) {
                 self.out.res.insert(e.id, Res::Local(LocalId(b)));
+                if self.result_ids.contains(&b) {
+                    self.out.result_of.insert(e.id, b);
+                }
+                return;
+            }
+            if path.name == "result" && self.r.lookup_value(self.module, path).is_none() {
+                let d = self.err("E_RESULT_OUTSIDE_ENSURES", e.span, "`result` names a function's return value only inside an `ensures` clause.".into());
+                d.hint = Some("Outside `ensures`, `result` is an ordinary name: bind it first (`let result = ...`).".into());
                 return;
             }
         }
@@ -2882,14 +2880,6 @@ impl Walker<'_> {
             ExprKind::Float(_) => self.edge_trait("FromFloat"),
             ExprKind::BigInt(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit | ExprKind::Hole(_) => {}
             ExprKind::Var(p) | ExprKind::Ctor(p) => self.resolve_value(e, p),
-            ExprKind::ResultRef => match self.result {
-                Some(b) => {
-                    self.out.result_of.insert(e.id, b);
-                }
-                None => {
-                    self.err("E_RESULT_OUTSIDE_ENSURES", e.span, "`result` can only be used inside an `ensures` clause.".into());
-                }
-            },
             ExprKind::Call(f, args) => {
                 if let ExprKind::Field(_, name, _) = &f.kind {
                     self.edge_dot_call(name);
@@ -3058,16 +3048,6 @@ impl Walker<'_> {
                     self.expr(v);
                 }
             }
-            ExprKind::BraceEq { target_id, name, name_span, value } => {
-                self.expr(value);
-                if let Some(b) = self.lookup_local(name) {
-                    if self.out.var_binders.contains(&b) || self.out.readonly_state.contains(&b) {
-                        self.out.res.insert(*target_id, Res::Local(LocalId(b)));
-                        self.out.brace_eq_assigns.insert(e.id);
-                        self.assign_local(b, name, *name_span);
-                    }
-                }
-            }
             ExprKind::Resume(args) => {
                 match self.resume.last() {
                     Some(_) if self.resume_abort.last() == Some(&true) => {
@@ -3091,9 +3071,8 @@ impl Walker<'_> {
         if let Some((_, _, init)) = &h.state {
             self.expr(init);
         }
-        // Handler state: a clause-scoped `var` (var mode) unless the handler
-        // uses the v0.1 protocol (`let s = init,` or `resume(v, s)`).
-        let var_mode = h.state.is_some() && h.state_syntax == StateSyntax::Head && !h.clauses.iter().any(|c| has_two_arg_resume(&c.body));
+        // Handler state (C1): a clause-scoped `var` in every operation clause.
+        let var_mode = h.state.is_some();
         if var_mode {
             self.out.state_var_handlers.insert(e.id);
         }
@@ -3114,9 +3093,6 @@ impl Walker<'_> {
             self.frames.push(Frame::HandleRet);
             if let Some((id, n)) = &state_name {
                 self.bind(*id, n);
-            }
-            if let Some(p) = &f.param {
-                self.pat(p);
             }
             self.expr(&f.body);
             self.frames.pop();

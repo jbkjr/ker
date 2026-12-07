@@ -22,14 +22,14 @@ fn area(s: Shape) -> Float {
 }
 
 test "day 1 math and shapes" {
-  assert sum_of_squares([1, 2, 3, 4, 5]) == 55;
-  assert approx(area(Circle(2.0)), 12.566370614359172, 0.0001);
+  assert sum_of_squares([1, 2, 3, 4, 5]) == 55
+  assert approx(area(Circle(2.0)), 12.566370614359172, 0.0001)
   assert area(Rect(3.0, 4.0)) == 12.0
 }
 
-fn main() -> Unit ! {Console} {
-  let nums = [1, 2, 3, 4, 5];
-  println("sum_of_squares(" ++ show(nums) ++ ") = " ++ show(sum_of_squares(nums)));
-  println("area(Circle(2.0)) = " ++ show(area(Circle(2.0))));
+fn main() ! Console {
+  let nums = [1, 2, 3, 4, 5]
+  println("sum_of_squares(" ++ show(nums) ++ ") = " ++ show(sum_of_squares(nums)))
+  println("area(Circle(2.0)) = " ++ show(area(Circle(2.0))))
   println("area(Rect(3.0, 4.0)) = " ++ show(area(Rect(3.0, 4.0))))
 }

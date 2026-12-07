@@ -19,8 +19,8 @@ fn sum_of_squares(xs) {
   xs |> map(square) |> total
 }
 
-fn main() -> Unit ! Console {
-  let nums = [1, 2, 3, 4, 5];
+fn main() ! Console {
+  let nums = [1, 2, 3, 4, 5]
   println("Sum of squares: " ++ show(sum_of_squares(nums)))
 }
 ```
@@ -56,21 +56,19 @@ In Python, *any* function can secretly print, read your SSH keys, roll random nu
 
 ```ker
 effect Store {
-  load(key: String) -> Int,
-  save(key: String, value: Int) -> Unit,
+  load(key: String) -> Int
+  save(key: String, value: Int) -> Unit
 }
 
-effect Fail {
-  fail(msg: String) -> a,
-}
+effect Fail { fail(msg: String) -> a }
 
 // Guaranteed: this function can ONLY talk to Store and Fail.
 // It mathematically CANNOT touch files, the network, or the clock.
-fn transfer(from: String, to: String, amount: Int) -> Unit ! {Store, Fail}
+fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
   requires amount > 0
 {
-  save(from, load(from) - amount);
-  save(to, load(to) + amount);
+  save(from, load(from) - amount)
+  save(to, load(to) + amount)
   if load(from) < 0 { fail("overdraft: " ++ from) }
 }
 ```
@@ -80,12 +78,17 @@ Think of `handle` as a supercharged Python `with` + `try/except`: you decide *ho
 ```ker
 use std::map
 
-fn in_memory(bank0: map::Map[String, Int], body: () -> a ! {Store | e}) -> (a, map::Map[String, Int]) ! e {
-  handle body() {
-    let bank = bank0,
-    return(x)  => (x, bank),
-    load(k)    => resume(map::find_or(bank, k, 0), bank),
-    save(k, v) => resume((), map::insert(bank, k, v)),
+fn in_memory(
+  bank0: map::Map[String, Int],
+  body: () -> a ! {Store | e},
+) -> (a, map::Map[String, Int]) ! e {
+  handle body() state bank = bank0 {
+    return(x) => (x, bank),
+    load(k) => resume(map::find_or(bank, k, 0)),
+    save(k, v) => {
+      bank = map::insert(bank, k, v) // update the state, then resume
+      resume()
+    }
   }
 }
 ```
@@ -100,12 +103,15 @@ Even better: **tests in Ker are deterministic by typing.** If you write a `test`
 Because handlers can resume a computation *more than once*, a 5-line Bayesian network runs through **exact mathematical enumeration** AND **seeded Monte Carlo sampling** without changing the model:
 
 ```ker
-effect Dist { flip(p: Float) -> Bool, reject() -> a }
+effect Dist {
+  flip(p: Float) -> Bool
+  reject() -> a
+}
 
-fn model() -> Bool ! {Dist} {
-  let rain      = flip(0.2);
-  let sprinkler = flip(if rain { 0.01 } else { 0.4 });
-  let p_wet     = if sprinkler && rain { 0.99 } else if sprinkler { 0.9 } else if rain { 0.8 } else { 0.0 };
+fn model() -> Bool ! Dist {
+  let rain = flip(0.2)
+  let sprinkler = flip(if rain { 0.01 } else { 0.4 })
+  let p_wet = if sprinkler and rain { 0.99 } else if sprinkler { 0.9 } else if rain { 0.8 } else { 0.0 }
   if flip(p_wet) { rain } else { reject() }
 }
 ```

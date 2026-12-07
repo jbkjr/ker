@@ -30,7 +30,6 @@ pub enum Kw {
     Requires,
     Ensures,
     Decreases,
-    Result,
     Test,
     Prop,
     Assert,
@@ -39,6 +38,8 @@ pub enum Kw {
     Opaque,
     With,
     Not,
+    And,
+    Or,
     For,
     While,
     Break,
@@ -52,11 +53,12 @@ pub enum Kw {
 /// Words the parser treats as keywords only in specific positions:
 /// `state` (handler head), `finally` (handler clause), `tail`/`abort`/`multi`
 /// (operation modifiers), `spec` (before `requires`/`ensures`/`invariant`),
-/// `invariant`/`derive` (after a `struct`/`type`), `total` (`@total`,
-/// `total (a) -> b`), `cap` (`cap effect`), `row` (item start) and `pkg`
-/// (`pub(pkg)`).
+/// `invariant`/`derive` (after a `struct`/`type`), `total` (`total fn`,
+/// `total (a) -> b`), `cap` (`cap effect`), `row` (item start), `pkg`
+/// (`pub(pkg)`) and `result` (the return value inside `ensures`; an
+/// ordinary name everywhere else).
 pub const CONTEXTUAL_KEYWORDS: &[&str] =
-    &["state", "finally", "tail", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "row", "pkg"];
+    &["state", "finally", "tail", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "row", "pkg", "result"];
 
 impl Kw {
     pub fn from_str(s: &str) -> Option<Kw> {
@@ -78,7 +80,6 @@ impl Kw {
             "requires" => Kw::Requires,
             "ensures" => Kw::Ensures,
             "decreases" => Kw::Decreases,
-            "result" => Kw::Result,
             "test" => Kw::Test,
             "prop" => Kw::Prop,
             "assert" => Kw::Assert,
@@ -87,6 +88,8 @@ impl Kw {
             "opaque" => Kw::Opaque,
             "with" => Kw::With,
             "not" => Kw::Not,
+            "and" => Kw::And,
+            "or" => Kw::Or,
             "for" => Kw::For,
             "while" => Kw::While,
             "break" => Kw::Break,
@@ -118,7 +121,6 @@ impl Kw {
             Kw::Requires => "requires",
             Kw::Ensures => "ensures",
             Kw::Decreases => "decreases",
-            Kw::Result => "result",
             Kw::Test => "test",
             Kw::Prop => "prop",
             Kw::Assert => "assert",
@@ -127,6 +129,8 @@ impl Kw {
             Kw::Opaque => "opaque",
             Kw::With => "with",
             Kw::Not => "not",
+            Kw::And => "and",
+            Kw::Or => "or",
             Kw::For => "for",
             Kw::While => "while",
             Kw::Break => "break",
@@ -182,8 +186,6 @@ pub enum Tok {
     Slash,
     PlusPlus,
     PipeGt,
-    OrOr,
-    AndAnd,
     Bar,
     Bang,
     At,
@@ -242,7 +244,6 @@ impl Tok {
                 | Tok::RParen
                 | Tok::RBracket
                 | Tok::Question
-                | Tok::Kw(Kw::Result)
         )
     }
 
@@ -275,8 +276,6 @@ impl Tok {
             Tok::Slash => "/",
             Tok::PlusPlus => "++",
             Tok::PipeGt => "|>",
-            Tok::OrOr => "||",
-            Tok::AndAnd => "&&",
             Tok::Bar => "|",
             Tok::Bang => "!",
             Tok::At => "@",
@@ -383,7 +382,7 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
                                 Span::new(start, start + text.len()),
                                 format!("`// {}` after a value is a comment in Ker, not Python floor division.", operand),
                             )
-                            .with_hint("Use `floor_div(a, b)` for floor division (or `quot(a, b)` to truncate toward zero); put a `;` before the comment if it really is a comment."),
+                            .with_hint("Use `floor_div(a, b)` for floor division (or `quot(a, b)` to truncate toward zero); if it really is a comment, reword it or move it to its own line."),
                         );
                     }
                 }
@@ -652,8 +651,16 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             ">=" => (Some(Tok::Ge), 2),
             "++" => (Some(Tok::PlusPlus), 2),
             "|>" => (Some(Tok::PipeGt), 2),
-            "||" => (Some(Tok::OrOr), 2),
-            "&&" => (Some(Tok::AndAnd), 2),
+            "||" | "&&" => {
+                // v0.1 boolean operators: reported, then read as the keyword
+                // so parsing continues with the intended meaning.
+                let (kw, word) = if two == "&&" { (Kw::And, "and") } else { (Kw::Or, "or") };
+                let span = Span::new(start, i + 2);
+                out.diagnostics.push(
+                    Diagnostic::error("E_LEX", source, span, format!("Ker uses `and` / `or` / `not` instead of `&&` / `||`. Write `{}` here.", word)).with_repair(format!("use `{}`", word), span, word, "machine-applicable"),
+                );
+                (Some(Tok::Kw(kw)), 2)
+            }
             _ => {
                 let t = match c {
                     b'(' => Some(Tok::LParen),
@@ -690,7 +697,7 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             None => {
                 let ch = src[i..].chars().next().unwrap_or('?');
                 i += ch.len_utf8();
-                let hint = if ch == '&' { " Did you mean `&&`?" } else { "" };
+                let hint = if ch == '&' { " Did you mean `and`?" } else { "" };
                 err(&mut out, Span::new(start, i), format!("I don't know what to do with the character `{}`.{}", ch, hint));
                 out.trivia.push(Trivia { kind: TriviaKind::Whitespace, span: Span::new(start, i) });
             }
@@ -774,6 +781,11 @@ fn looks_like_floor_div(body: &str) -> bool {
                 Some(e) => j = e,
                 None => return false,
             }
+        } else if b[j..].trim_start().is_empty() {
+            // A lone word (`x // accumulator`) is the common trailing
+            // comment now that statements end at a newline; only a number,
+            // a parenthesised operand or a call/index looks like `a // b`.
+            return false;
         }
     } else if first == b'(' {
         match balanced_end(bytes, 0) {

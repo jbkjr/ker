@@ -334,7 +334,7 @@ fn nested_same_effect_handlers_innermost_wins_and_clause_runs_outside() {
 #[test]
 fn return_clause_transforms_the_result_with_handler_state() {
     let src = "effect Tick {\n  tick() -> Unit,\n}\n\n\
-               fn count_ticks(body: () -> a ! {Tick}) -> (a, Int) {\n  handle body() {\n    let n = 0,\n    return(x) => (x, n * 10),\n    tick() => resume((), n + 1),\n  }\n}\n\n\
+               fn count_ticks(body: () -> a ! {Tick}) -> (a, Int) {\n  handle body() state n = 0 {\n    return(x) => (x, n * 10),\n    tick() => {\n      n = n + 1\n      resume()\n    }\n  }\n}\n\n\
                fn main() -> (String, Int) {\n  count_ticks(fn() {\n    tick();\n    tick();\n    tick();\n    \"done\"\n  })\n}\n";
     assert_eq!(value(src), "(\"done\", 30)");
 }
@@ -351,7 +351,7 @@ fn abort_handler_discards_the_continuation() {
 
 const CHOOSE_STATE: &str = "effect Choose {\n  choose() -> Bool,\n}\n\neffect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\n\
 fn all_choices(body: () -> a ! {Choose | e}) -> Array[a] ! e {\n  handle body() {\n    return(x) => [x],\n    choose() => resume(true) ++ resume(false),\n  }\n}\n\n\
-fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() {\n    let s = s0,\n    return(x) => (x, s),\n    get() => resume(s, s),\n    put(v) => resume((), v),\n  }\n}\n\n\
+fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s),\n    put(v) => {\n      s = v\n      resume()\n    }\n  }\n}\n\n\
 fn program() -> Int ! {Choose, State} {\n  let a = if choose() { 1 } else { 2 };\n  put(get() + a);\n  let b = if choose() { 10 } else { 20 };\n  put(get() + b);\n  get()\n}\n\n";
 
 #[test]

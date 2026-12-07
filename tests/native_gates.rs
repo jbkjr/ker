@@ -364,7 +364,7 @@ fn main() -> Unit ! {Console} {
     assert map::find_or(m, -0.0, 0) == 2;
     assert map::find_or(m, 0.0, 0) == 3;
     assert map::find_or(m, x, 0) == 4;
-    let a = {z = [1, 2], a = "abc"};
+    let a = {z: [1, 2], a: "abc"};
     println(show(a));
     println(show(m));
     println(show(-0.0) ++ " " ++ show(0.00001) ++ " " ++ show(1e16));
@@ -375,7 +375,7 @@ fn main() -> Unit ! {Console} {
 "#,
     );
     let r = run(&p, true, true, true);
-    assert!(r.contains("{a = \"abc\", z = [1, 2]}"), "{r}");
+    assert!(r.contains("{a: \"abc\", z: [1, 2]}"), "{r}");
     assert!(r.contains("-0.0 1e-5 1e16"), "{r}");
     assert!(r.contains("[1.5, 0.0001, 1e-5, inf, NaN]"), "{r}");
     assert_eq!(stat(&r, "exit", "live_bytes"), 0);
@@ -747,10 +747,12 @@ fn emit(i: Int, n: Int) -> Unit ! {Log} decreases n - i + 1 {
 }
 fn main() -> Unit ! {Console, RuntimeStats} {
   bench_reset_stats();
-  let xs = handle emit(1, 2000) {
-    let buf = [],
+  let xs = handle emit(1, 2000) state buf = [] {
     return(u) => buf,
-    log(x) => resume((), push(buf, x)),
+    log(x) => {
+      buf = push(buf, x)
+      resume()
+    }
   };
   bench_report_stats("push");
   assert len(xs) == 2000;
@@ -1017,16 +1019,16 @@ fn ticks(n: Int) -> Int ! {Tick} {
             s += &format!("  note(show(x{i}));\n");
         }
     }
-    s += "  x40\n}\nfn performs() -> Int {\n  handle ticks(3) { let s = 0, return(x) => x + s, tick(a, b, c) => resume(wrapping_add(a, b), s + c), note(m) => resume((), s + str_len(m)), }\n}\n";
+    s += "  x40\n}\nfn performs() -> Int {\n  handle ticks(3) state s = 0 { return(x) => x + s, tick(a, b, c) => { s = s + c\n resume(wrapping_add(a, b)) } note(m) => { s = s + str_len(m)\n resume() } }\n}\n";
     s += "fn cells() -> Int {\n  let a = show(1);\n  let b = [1, 2];\n";
     for i in 0..8 {
         let k = (i * 7) % 40 + 1;
         let fields: Vec<String> = (0..k)
-            .map(|j| format!("f{j:02} = {}", ["a".to_string(), "b".to_string(), j.to_string()][j % 3]))
+            .map(|j| format!("f{j:02}: {}", ["a".to_string(), "b".to_string(), j.to_string()][j % 3]))
             .collect();
         s += &format!("  let t{i} = ({}, {i});\n", vec![format!("a, b, {i}"); k].join(", "));
         s += &format!("  let r{i} = {{{}}};\n", fields.join(", "));
-        s += &format!("  let u{i} = {{..r{i}, f00 = a ++ \"!\"}};\n");
+        s += &format!("  let u{i} = {{..r{i}, f00: a ++ \"!\"}};\n");
         s += &format!("  let v{i} = [{}];\n", vec![format!("a, u{i}.f00"); k].join(", "));
     }
     let sum: Vec<String> = (0..8).map(|i| format!("len(v{i}) + str_len(u{i}.f00)")).collect();
@@ -1188,7 +1190,7 @@ fn large_cells_and_wide_closure_calls() {
     // (19 + 2 and 8 + 2 values). Exact output, no sanitizer report, no leak.
     let tuple: Vec<String> = (1..7).map(|i| format!("a, b, {i}, c")).collect();
     let record: Vec<String> = (0..20)
-        .map(|i| format!("f{i:02} = {}", ["a".to_string(), "b".to_string(), i.to_string(), "c".to_string()][i % 4]))
+        .map(|i| format!("f{i:02}: {}", ["a".to_string(), "b".to_string(), i.to_string(), "c".to_string()][i % 4]))
         .collect();
     let qs: Vec<String> = (1..12).map(|i| format!("  let q{i} = q{} + 1;\n", i - 1)).collect();
     let sum: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
@@ -1274,7 +1276,7 @@ fn self_comparison_compiles_without_warnings() {
     // `x == x` is the program's business: no C diagnostic about it.
     let p = source(
         r#"
-fn same(x: Int, s: String, b: Bool) -> Bool { x == x && x <= x && s == s && b == b }
+fn same(x: Int, s: String, b: Bool) -> Bool { x == x and x <= x and s == s and b == b }
 fn main() -> Unit ! {Console} {
   let x = 3;
   println(show(x == x) ++ " " ++ show(x != x) ++ " " ++ show(same(x, "a", false)))

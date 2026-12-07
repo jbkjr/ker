@@ -4,7 +4,7 @@
 use std::map
 
 // Provably PURE & TOTAL: mathematically impossible to read files, print, or access randomness.
-@total pub fn score_portfolio(weights: Array[Float], returns: Array[Float]) -> Float
+pub total fn score_portfolio(weights: Array[Float], returns: Array[Float]) -> Float
   requires len(weights) == len(returns)
 {
   array::dot(weights, returns)
@@ -12,34 +12,34 @@ use std::map
 
 // Explicit capability boundary: it may write files and print, nothing else
 // (not even read a file).
-@total pub fn save_report(path: String, score: Float) -> Unit ! {WriteFS, Stdout} {
-  let body = "portfolio_score=" ++ show(score);
-  write_file(path, body);
+pub total fn save_report(path: String, score: Float) ! {WriteFS, Stdout} {
+  let body = "portfolio_score=" ++ show(score)
+  write_file(path, body)
   println("wrote " ++ path)
 }
 
 // Built-in sandboxing via effect handlers: run FS-using code inside a virtual in-memory filesystem
 // that restricts paths to "/sandbox/" and never touches the real disk! The clauses raise
 // SandboxErr outside the handler, so the body's row names it too (DESIGN.md §4.2).
-effect SandboxErr {
-  denied(msg: String) -> a,
-}
+effect SandboxErr { denied(msg: String) -> a }
 
 // The virtual disk behind `sandboxed_fs`: `ReadFS` and `WriteFS` are
 // separate effects, so each gets its own handler, and both forward to this
 // one stateful store.
 effect Vfs {
-  vfs_read(p: String) -> String,
-  vfs_write(p: String, content: String) -> Unit,
+  vfs_read(p: String) -> String
+  vfs_write(p: String, content: String) -> Unit
 }
 
-@total pub fn sandboxed_fs(files0: map::Map[String, String], body: () -> a ! {FS, SandboxErr | e}) -> (a, map::Map[String, String]) ! {SandboxErr | e} {
+pub total fn sandboxed_fs(
+  files0: map::Map[String, String],
+  body: () -> a ! {FS, SandboxErr | e},
+) -> (a, map::Map[String, String]) ! {SandboxErr | e} {
   handle handle handle body() {
     read_file(p) => resume(vfs_read(p)),
   } {
     write_file(p, content) => resume(vfs_write(p, content)),
-  } {
-    let files = files0,
+  } state files = files0 {
     return(x) => (x, files),
     // Each clause resumes in tail position (so the native back end can run
     // it); a denied path raises SandboxErr, which never returns, before the
@@ -47,60 +47,68 @@ effect Vfs {
     vfs_read(p) => resume(match map::get(files, p) {
       Some(txt) => txt,
       None => denied("sandbox missing file: " ++ p),
-    }, files),
-    vfs_write(p, content) => resume((), if str_len(p) >= 9 && str_slice(p, 0, 9) == "/sandbox/" {
-      map::insert(files, p, content)
-    } else {
-      denied("sandbox blocked write outside /sandbox/: " ++ p)
     }),
+    vfs_write(p, content) => {
+      files = if str_len(p) >= 9 and str_slice(p, 0, 9) == "/sandbox/" {
+        map::insert(files, p, content)
+      } else {
+        denied("sandbox blocked write outside /sandbox/: " ++ p)
+      }
+      resume()
+    }
   }
 }
 
 // Collect everything `body` prints (stdout and stderr alike) instead of
 // printing it, and give it an empty line whenever it reads one.
-@total pub fn run_silently(body: () -> a ! {Console | e}) -> (a, String) ! e {
+pub total fn run_silently(body: () -> a ! {Console | e}) -> (a, String) ! e {
   handle handle handle body() {
     read_line() => resume(""),
   } {
     eprintln(s) => resume(println(s)),
     eprint(s) => resume(print(s)),
-  } {
-    let log = "",
+  } state log = "" {
     return(x) => (x, log),
-    println(s) => resume((), log ++ s ++ "\n"),
-    print(s) => resume((), log ++ s),
+    println(s) => {
+      log = log ++ s ++ "\n"
+      resume()
+    }
+    print(s) => {
+      log = log ++ s
+      resume()
+    }
   }
 }
 
 test "sandbox allows /sandbox/ writes and blocks /etc/passwd" {
-  let score = score_portfolio([0.6, 0.4], [0.1, 0.05]);
+  let score = score_portfolio([0.6, 0.4], [0.1, 0.05])
   let ok_run = handle run_silently(fn() {
     sandboxed_fs(map::empty(), fn() { save_report("/sandbox/out.txt", score) })
   }) {
     return(((_, files), _)) => Ok(map::find_or(files, "/sandbox/out.txt", "")),
     denied(msg) => Err(msg),
-  };
+  }
   let blocked_run = handle run_silently(fn() {
     sandboxed_fs(map::empty(), fn() { save_report("/etc/passwd", score) })
   }) {
     return(_) => Ok("allowed"),
     denied(msg) => Err(msg),
-  };
-  assert ok_run == Ok("portfolio_score=0.08");
+  }
+  assert ok_run == Ok("portfolio_score=0.08")
   assert blocked_run == Err("sandbox blocked write outside /sandbox/: /etc/passwd")
 }
 
 // The same report code against the sandbox: `main` needs only Stdout, never the real FS.
-fn sandbox_demo(path: String, score: Float) -> Result[String, String] ! {Stdout} {
+fn sandbox_demo(path: String, score: Float) -> Result[String, String] ! Stdout {
   handle sandboxed_fs(map::empty(), fn() { save_report(path, score) }) {
     return((_, files)) => Ok(map::find_or(files, path, "")),
     denied(msg) => Err(msg),
   }
 }
 
-fn main() -> Unit ! {Stdout} {
-  let score = score_portfolio([0.6, 0.4], [0.1, 0.05]);
-  println("score = " ++ show(score));
-  println("write /sandbox/out.txt -> " ++ show(sandbox_demo("/sandbox/out.txt", score)));
+fn main() ! Stdout {
+  let score = score_portfolio([0.6, 0.4], [0.1, 0.05])
+  println("score = " ++ show(score))
+  println("write /sandbox/out.txt -> " ++ show(sandbox_demo("/sandbox/out.txt", score)))
   println("write /etc/passwd -> " ++ show(sandbox_demo("/etc/passwd", score)))
 }

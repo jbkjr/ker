@@ -185,7 +185,7 @@ fn s2_rem_bound_does_not_prove_a_false_postcondition() {
     assert_eq!(contract_statuses(&c, "f"), vec![ContractStatus::RuntimeCheck]);
     assert_eq!(trap(src).category.as_str(), "contract:ensures");
     // A true bound is still proved: |rem(a, b)| < |b|.
-    let ok = accepts("fn g(a: Int) -> Int ensures result < 10 && result > -10 = rem(a, 10)\nfn main() -> Int = g(25)\n");
+    let ok = accepts("fn g(a: Int) -> Int ensures result < 10 and result > -10 = rem(a, 10)\nfn main() -> Int = g(25)\n");
     assert_eq!(contract_statuses(&ok, "g"), vec![ContractStatus::Proved]);
 }
 
@@ -197,13 +197,13 @@ fn s2_rem_bound_does_not_prove_a_false_postcondition() {
 // `@total` on the method; the impls must then prove termination.
 #[test]
 fn s3_recursion_through_trait_dispatch_needs_div() {
-    rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // Operators dispatch too.
     rejects("type V = V(Int)\nimpl Add[V] {\n  fn add(a, b) = a + b\n}\nfn main() -> Int { match V(1) + V(2) { V(n) => n, } }\n", "E_DIVERGENCE");
     // Through a generic helper whose bound selects the impl.
-    rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { total fn go(x: a) -> Int }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // A `decreases` measure is only checked on direct calls.
-    rejects("type T = K\ntrait Go[a] { @total fn go(x: a, n: Int) -> Int }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { total fn go(x: a, n: Int) -> Int }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
 }
 
 #[test]
@@ -218,13 +218,13 @@ fn s3_dispatch_recursion_with_div_is_not_audited_pure_total() {
 
 #[test]
 fn s3_contract_reaching_its_own_function_through_dispatch_is_rejected() {
-    let c = rejects("type T = K\ntrait Ask[a] { @total fn ask(x: a) -> Int }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
+    let c = rejects("type T = K\ntrait Ask[a] { total fn ask(x: a) -> Int }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
     assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));
 }
 
 #[test]
 fn s3_structural_dispatch_and_polymorphic_impls_stay_total() {
-    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { @total fn size(x: a) -> Int }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
+    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { total fn size(x: a) -> Int }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
     let c = accepts(src);
     assert!(tools::audit(&c).entries.iter().find(|e| e.name == "Size[Tree].size").unwrap().pure_total);
     assert_eq!(value(src), "3");
@@ -265,8 +265,8 @@ fn long_chain(last: &str, extra: &str) -> String {
 fn s5_negative_recursion_behind_long_chains_needs_div() {
     // v0.2a: `@total` (an unmarked private `fn` infers `Diverge`); the failed
     // proof is `E_NOT_TOTAL`.
-    rejects(&long_chain("(T0) -> Int", "@total fn f(x: T0) -> Int { let K0(k) = x; 1 }\n"), "E_NOT_TOTAL");
-    rejects(&long_chain("() -> Int ! E", "effect E { op(x: T0) -> Int, }\n@total fn f() -> Int { handle 1 { op(x) => 2, } }\n"), "E_NOT_TOTAL");
+    rejects(&long_chain("(T0) -> Int", "total fn f(x: T0) -> Int { let K0(k) = x; 1 }\n"), "E_NOT_TOTAL");
+    rejects(&long_chain("() -> Int ! E", "effect E { op(x: T0) -> Int, }\ntotal fn f() -> Int { handle 1 { op(x) => 2, } }\n"), "E_NOT_TOTAL");
     // Non-regular but function-free types are fine.
     accepts("type Nest[a] = Nil | Cons(a, Nest[List[a]])\nfn f(x: Nest[Int]) -> Int { match x { Nil => 0, Cons(_, _) => 1, } }\nfn g(x: Nest[Int]) -> Bool = x == x\n");
 }
@@ -333,12 +333,12 @@ fn s9_dep_digest_follows_the_selected_impl() {
 
 #[test]
 fn s10_record_initializer_order_is_hashed() {
-    let a = main_digests("fn main() -> Unit ! Console { let r = { x = println(\"x\"), y = println(\"y\") }; () }\n");
-    let b = main_digests("fn main() -> Unit ! Console { let r = { y = println(\"y\"), x = println(\"x\") }; () }\n");
+    let a = main_digests("fn main() -> Unit ! Console { let r = { x: println(\"x\"), y: println(\"y\") }; () }\n");
+    let b = main_digests("fn main() -> Unit ! Console { let r = { y: println(\"y\"), x: println(\"x\") }; () }\n");
     assert_ne!(a.0, b.0);
     // Record *types* are still order-insensitive.
-    let t1 = main_digests("fn f(r: {x: Int, y: Int}) -> Int = r.x\nfn main() -> Int = f({ x = 1, y = 2 })\n");
-    let t2 = main_digests("fn f(r: {y: Int, x: Int}) -> Int = r.x\nfn main() -> Int = f({ x = 1, y = 2 })\n");
+    let t1 = main_digests("fn f(r: {x: Int, y: Int}) -> Int = r.x\nfn main() -> Int = f({ x: 1, y: 2 })\n");
+    let t2 = main_digests("fn f(r: {y: Int, x: Int}) -> Int = r.x\nfn main() -> Int = f({ x: 1, y: 2 })\n");
     assert_eq!(t1.1, t2.1);
 }
 
@@ -407,18 +407,18 @@ fn s14_local_fn_contracts_get_static_diagnostics() {
 #[test]
 fn s15_unrelated_impl_does_not_make_a_constant_cycle() {
     // v0.2a: constants must be total, so the trait method is `@total`.
-    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
+    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
     assert_eq!(value(src), "2");
     rejects(&src.replace("pick(Aa)", "pick(Bb)"), "E_CYCLIC_CONSTANT");
     rejects("let a: Int = a\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
     // Through a generic helper's bound.
-    rejects("type A = Aa\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
+    rejects("type A = Aa\ntrait Pick[t] { total fn pick(x: t) -> Int }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
 }
 
 #[test]
 fn s15_constants_are_initialized_after_what_dispatch_reads() {
     // v0.2a: constants must be total, so the trait method is `@total`.
-    let src = "type A = Aa\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
+    let src = "type A = Aa\ntrait Pick[t] { total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
     assert_eq!(value(src), "5");
 }
 
@@ -757,7 +757,7 @@ fn n6_type_query_with_unknown_effect_label_matches_nothing() {
 /// to `impl T[K] { fn m(x) = <k_body> }`, called from `f`.
 fn w_chain(n: usize, k_body: &str, f: &str) -> String {
     format!(
-        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ @total fn m(x: a) -> Int }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
+        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ total fn m(x: a) -> Int }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
         k_body,
         f.replace("CHAIN", &format!("{}K{}", "W(".repeat(n), ")".repeat(n)))
     )
@@ -767,7 +767,7 @@ fn w_chain(n: usize, k_body: &str, f: &str) -> String {
 fn d1_dispatch_through_a_33_level_impl_chain_reaches_the_terminal_impl() {
     // The terminal impl calls back into `f`: divergent, not PURE/TOTAL.
     // v0.2a: `@total` marks the trait method and `f` (v0.1 assumed both).
-    rejects(&w_chain(33, "f()", "@total fn f() -> Int = m(CHAIN)"), "E_DIVERGENCE");
+    rejects(&w_chain(33, "f()", "total fn f() -> Int = m(CHAIN)"), "E_DIVERGENCE");
     // The same recursion through a contract.
     let c = rejects(&w_chain(33, "f()", "fn f() -> Int requires m(CHAIN) == 0 = 1"), "E_IMPURE_CONTRACT");
     assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));

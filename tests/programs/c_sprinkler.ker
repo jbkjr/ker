@@ -4,15 +4,15 @@
 
 /// Probabilistic choice and conditioning.
 effect Dist {
-  flip(p: Float) -> Bool,
-  reject() -> a,
+  flip(p: Float) -> Bool
+  reject() -> a
 }
 
 /// P(rain | grass is wet).
-fn model() -> Bool ! {Dist} {
-  let rain = flip(0.2);
-  let sprinkler = if rain { flip(0.01) } else { flip(0.4) };
-  let wet = if sprinkler && rain {
+fn model() -> Bool ! Dist {
+  let rain = flip(0.2)
+  let sprinkler = if rain { flip(0.01) } else { flip(0.4) }
+  let wet = if sprinkler and rain {
     flip(0.99)
   } else if sprinkler {
     flip(0.9)
@@ -20,7 +20,7 @@ fn model() -> Bool ! {Dist} {
     flip(0.8)
   } else {
     false
-  };
+  }
   if wet { rain } else { reject() }
 }
 
@@ -43,7 +43,7 @@ fn enumerate(m: () -> a ! {Dist | e}) -> List[(a, Float)] ! e {
 fn mass(xs: List[(Bool, Float)], only_true: Bool) -> Float {
   match xs {
     Nil => 0.0,
-    Cons((b, w), rest) => if b || not only_true {
+    Cons((b, w), rest) => if b or not only_true {
       w + mass(rest, only_true)
     } else {
       mass(rest, only_true)
@@ -51,8 +51,8 @@ fn mass(xs: List[(Bool, Float)], only_true: Bool) -> Float {
   }
 }
 
-fn posterior(m: total () -> Bool ! {Dist}) -> Float {
-  let results = enumerate(m);
+fn posterior(m: total () -> Bool ! Dist) -> Float {
+  let results = enumerate(m)
   mass(results, true) / mass(results, false)
 }
 
@@ -67,19 +67,19 @@ fn sample(m: () -> a ! {Dist, Rand | e}) -> Option[a] ! {Rand | e} {
 
 /// Monte Carlo estimate of P(true) from `n` runs.
 fn estimate(m: () -> Bool ! {Dist, Rand | e}, n: Int) -> Float ! {Rand | e} {
-  let runs = tabulate(n, fn(_) { sample(m) });
+  let runs = tabulate(n, fn(_) { sample(m) })
   let hits = fold(runs, 0, fn(acc, r) {
     match r {
       Some(true) => acc + 1,
       _ => acc,
     }
-  });
+  })
   let kept = fold(runs, 0, fn(acc, r) {
     match r {
       Some(_) => acc + 1,
       None => acc,
     }
-  });
+  })
   to_float(hits) / to_float(kept)
 }
 
@@ -88,13 +88,13 @@ test "exact posterior" {
 }
 
 test "seeded sampling is deterministic" {
-  let a = seeded(42, fn() { estimate(model, 1000) });
-  with seeded(42);
-  let b = estimate(model, 1000);
+  let a = seeded(42, fn() { estimate(model, 1000) })
+  with seeded(42)
+  let b = estimate(model, 1000)
   assert a == b
 }
 
-fn main() -> Unit ! {Console, Rand} {
-  println("exact:  " ++ show(posterior(model)));
+fn main() ! {Console, Rand} {
+  println("exact:  " ++ show(posterior(model)))
   println("approx: " ++ show(estimate(model, 10000)))
 }

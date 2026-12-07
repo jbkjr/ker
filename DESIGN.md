@@ -86,10 +86,10 @@ core forms):
 | `a ++ b` | `Concat.concat` (String, Array, List) |
 | `==`, `<`, … | structural comparison (§7.3) |
 | `x \|> f(a)` | `f(x, a)` |
-| `a && b`, `a \|\| b` | `if` (short-circuit) |
+| `a and b`, `a or b` | `if` (short-circuit); `&&` / `\|\|` are errors with a repair |
 | `not x` | `x == false` |
 | `with f(args); rest` | `f(args, fn() { rest })` |
-| `{..r, x = 1}` (record update) | record construction from the old fields |
+| `{ ..r, x: 1 }` (record update) | record construction from the old fields |
 | `assert e` | contract check (`Assert`) |
 | `if c { a } else { b }` | `match` on Bool |
 
@@ -106,7 +106,7 @@ alias Point = {x: Float, y: Float} // records are structural
 alias Pair[a] = (a, a)
 
 effect Fail {
-  fail(msg: String) -> a, // an operation may be polymorphic
+  fail(msg: String) -> a // an operation may be polymorphic
 }
 
 trait Area[t] {
@@ -122,7 +122,7 @@ impl Area[Shape] {
   }
 }
 
-fn safe_div(a: Float, b: Float) -> Float ! {Fail}
+fn safe_div(a: Float, b: Float) -> Float ! Fail
   requires true
 {
   if b == 0.0 { fail("division by zero") } else { a / b }
@@ -140,10 +140,10 @@ test "dividing by zero fails" {
 }
 
 prop "max is an upper bound" (a: Int, b: Int) {
-  max_int(a, b) >= a && max_int(a, b) >= b
+  max_int(a, b) >= a and max_int(a, b) >= b
 }
 
-fn main() -> Unit ! {Console} {
+fn main() ! Console {
   println(show(attempt(fn() { safe_div(1.0, 4.0) })))
 }
 ```
@@ -230,11 +230,13 @@ local `fn` definitions.
 
 * A signature `-> T` with no `!` means *no effects and total*. `! {E1, E2}`
   lists effects; `! e` or `! {E | e}` is effect-polymorphic.
-* `handle body { [let s = init,] [return(x) => …,] op(args) => …, … }`
+* `handle body [state s = init] { [return(x) => …,] op(args) => …, … [finally => …] }`
   installs a deep handler around `body`. In a clause, `resume(v)`
-  (stateless) or `resume(v, s2)` (stateful) continues the computation;
-  the continuation reinstalls the handler. The `return` clause receives the
-  body's value (and state). Every operation of the effect must have a clause
+  (`resume()` is `resume(())`) continues the computation; the continuation
+  reinstalls the handler. Handler state is a clause-scoped `var`: a clause
+  updates it with `s = next` *before* `resume` (`E_STATE_AFTER_RESUME`
+  after), and the continuation carries the new value. The `return` clause
+  and `finally` read the state by name. Every operation of the effect must have a clause
   (`E_MISSING_OP`); clauses run outside the handler.
 * Typing: if the handler's effect is `E` and the surrounding row is `ρ`,
   the body runs with `{E | ρ}`, clauses run with `ρ`, and the handle

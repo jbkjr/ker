@@ -82,10 +82,10 @@ impl Visibility {
     }
 }
 
-/// `@total`, `@fbip`, `@fbip(0)`, `@tco`, `@kernel` (v0.2a reserves all four).
+/// `@fbip`, `@fbip(0)`, `@tco`, `@kernel`. Totality is the `total fn`
+/// modifier (Wave 2D), not an attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttrKind {
-    Total,
     /// `@fbip` (`None`) or `@fbip(n)`: at most `n` fresh allocations.
     Fbip(Option<u32>),
     Tco,
@@ -101,7 +101,6 @@ pub struct Attr {
 impl Attr {
     pub fn to_text(&self) -> String {
         match self.kind {
-            AttrKind::Total => "@total".into(),
             AttrKind::Fbip(None) => "@fbip".into(),
             AttrKind::Fbip(Some(n)) => format!("@fbip({})", n),
             AttrKind::Tco => "@tco".into(),
@@ -332,6 +331,8 @@ pub struct OpSig {
     /// Explicit modifier as written (`None` = bare, which means `Once`).
     pub modifier: Option<OpMod>,
     pub attrs: Vec<Attr>,
+    /// `total fn` (trait methods only).
+    pub is_total: bool,
     /// Default method body (traits only).
     pub default_body: Option<Block>,
 }
@@ -444,8 +445,14 @@ pub struct Contract {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
     pub vis: Visibility,
-    /// `@total`, `@fbip(0)`, ...
+    /// `@fbip(0)`, `@tco`, ...
     pub attrs: Vec<Attr>,
+    /// `total fn`: the function must terminate (no `Div` in its row).
+    pub is_total: bool,
+    /// The `total` keyword (for the repair that drops it).
+    pub total_kw: Option<Span>,
+    /// Written `fn f(x) = expr` (kept so `ker fmt` round-trips the short form).
+    pub expr_body: bool,
     /// Binder id of the function name (used for local `fn`s).
     pub id: NodeId,
     pub name: String,
@@ -580,8 +587,8 @@ impl BinOp {
     pub fn as_str(self) -> &'static str {
         match self {
             BinOp::Pipe => "|>",
-            BinOp::Or => "||",
-            BinOp::And => "&&",
+            BinOp::Or => "or",
+            BinOp::And => "and",
             BinOp::Eq => "==",
             BinOp::Ne => "!=",
             BinOp::Lt => "<",
@@ -650,9 +657,8 @@ pub enum ExprKind {
     Tuple(Vec<Expr>),
     Ascribe(Box<Expr>, TypeExpr),
     Assert(Box<Expr>),
+    /// `resume(v)`, or `resume()` for `resume(())`.
     Resume(Vec<Expr>),
-    /// `result` inside `ensures`.
-    ResultRef,
     /// `"hello {name}"`: an interpolated string (plain strings stay `Str`).
     Interp(Vec<InterpPart>),
     /// `for pat in iter { body }`.
@@ -667,15 +673,11 @@ pub enum ExprKind {
     Try(Box<Expr>),
     /// `_` as an argument of the call on the right of `|>`.
     Placeholder,
-    /// `Config { host, port = 80 }`, `Config { ..cfg, port = 8080 }`,
-    /// `Rect { w = 1.0, h = 2.0 }`.
+    /// `Config { host, port: 80 }`, `Config { ..cfg, port: 8080 }`,
+    /// `Rect { w: 1.0, h: 2.0 }`.
     StructLit { path: Path, base: Option<Box<Expr>>, fields: Vec<FieldInit> },
-    /// `{"a": 1, "b": 2}` or `{:}` (empty dict literal).
+    /// `["a": 1, "b": 2]` or `[:]` (empty dict literal).
     Dict(Vec<(Expr, Expr)>),
-    /// `{ x = e }` (no comma, no semicolon) directly after `=>` in a match arm
-    /// or handler clause: resolves to block assignment when `x` is an in-scope
-    /// `var`, otherwise to a 1-field record `{ x = e }`.
-    BraceEq { target_id: NodeId, name: String, name_span: Span, value: Box<Expr> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -703,35 +705,22 @@ pub struct Arm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Handler {
-    /// Handler state — binder id, name, initial value. Written either
-    /// `handle body() state s = init { ... }` (v0.2a) or, during the v0.1
-    /// migration, `let s = init,` inside the braces (see `state_syntax`).
+    /// Handler state — binder id, name, initial value, written
+    /// `handle body() state s = init { ... }`. Each operation clause sees it
+    /// as a clause-scoped `var` (`s = next` before `resume(v)`).
     pub state: Option<(NodeId, String, Expr)>,
-    pub state_syntax: StateSyntax,
     /// `handle body() as h { ... }`: binder id, name, span.
     pub as_name: Option<(NodeId, String, Span)>,
     pub ret: Option<(Pat, Expr)>,
     pub clauses: Vec<OpClause>,
-    /// `finally => e` / `finally(s) => e`.
+    /// `finally => e` (reads the handler `state` by name).
     pub finally: Option<FinallyClause>,
     /// From `{` to `}`.
     pub span: Span,
 }
 
-/// How handler state was written (kept so `ker fmt` round-trips v0.1 code).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum StateSyntax {
-    /// `handle body() state s = init { ... }`.
-    #[default]
-    Head,
-    /// v0.1 `let s = init,` inside the handler braces.
-    LegacyLet,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinallyClause {
-    /// The final state pattern in `finally(s) => ...`.
-    pub param: Option<Pat>,
     pub body: Expr,
     pub span: Span,
 }
@@ -850,9 +839,9 @@ pub enum PatKind {
     Unit,
     Ctor(Path, Vec<Pat>),
     Tuple(Vec<Pat>),
-    /// `{x, y = p, ..}`; `None` sub-pattern means field punning.
+    /// `{ x, y: p, .. }`; `None` sub-pattern means field punning.
     Record(Vec<(String, Option<Pat>, NodeId)>, bool),
-    /// `Config { host, port = p, .. }`: a named-field struct or variant
+    /// `Config { host, port: p, .. }`: a named-field struct or variant
     /// pattern (`None` sub-pattern means punning; `true` means `..`).
     Struct(Path, Vec<(String, Option<Pat>, NodeId)>, bool),
 }
@@ -897,7 +886,8 @@ impl Pat {
 }
 
 impl Expr {
-    /// `if`, `match`, `handle`, loops and blocks end a statement without `;`.
+    /// `if`, `match`, `handle`, loops and blocks end a statement without `;`
+    /// even on the same line.
     pub fn is_block_like(&self) -> bool {
         matches!(
             self.kind,
@@ -907,7 +897,6 @@ impl Expr {
                 | ExprKind::Block(_)
                 | ExprKind::For { .. }
                 | ExprKind::While { .. }
-                | ExprKind::BraceEq { .. }
         )
     }
 

@@ -435,7 +435,7 @@ static int kt_show(Buf *b, V v) {
             if (i == f->h->n) { kt_put(b, f->end); depth--; continue; }
             f->next++;
             if (i) kt_put(b, f->h->kind == H_MAP && i % 2 ? " => " : ", ");
-            if (f->h->kind == H_RECORD) { kt_put(b, f->h->x.labels[i]); kt_put(b, " = "); }
+            if (f->h->kind == H_RECORD) { kt_put(b, f->h->x.labels[i]); kt_put(b, ": "); }
             v = f->h->data[i];
             goto show_next;
         }

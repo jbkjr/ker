@@ -282,10 +282,12 @@ effect Ask { ask(x: Int) -> Int, }
 fn body() -> Int ! {Ask} { ask(1) + ask(2) }
 fn main() -> Unit ! {Console} {
     let n = 5;
-    let v = handle body() {
-        let s = 0,
+    let v = handle body() state s = 0 {
         return(x) => x + s + n,
-        ask(x) => resume(x + n, s + 1),
+        ask(x) => {
+            s = s + 1
+            resume(x + n)
+        }
     };
     println(show(v))
 }

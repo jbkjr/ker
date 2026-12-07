@@ -54,7 +54,7 @@ test "derivative of cubic" {
   assert approx(derivative(cubic, 2.0), 11.0, 1e-9)
 }
 
-fn main() -> Unit ! {Console} {
-  println("cubic(3) = " ++ show(cubic(3)));
+fn main() ! Console {
+  println("cubic(3) = " ++ show(cubic(3)))
   println("cubic'(2.0) = " ++ show(derivative(cubic, 2.0)))
 }
