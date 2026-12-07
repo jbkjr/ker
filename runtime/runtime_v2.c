@@ -1131,8 +1131,37 @@ size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
     }
     return skip>0?(size_t)skip:0;
 }
+static size_t evidence_skip_for_gen(KtEvidence ev,uint64_t label_key,uint64_t gen) {
+    uint64_t cancels=0, skips=0;
+    for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
+        if (f->label_key!=label_key) continue;
+        if (f->delta<0) {
+            uint64_t d=(uint64_t)0-(uint64_t)f->delta;
+            cancels=cancels>UINT64_MAX-d?UINT64_MAX:cancels+d;
+        } else if (f->delta>0) {
+            uint64_t rem=(uint64_t)f->delta;
+            if (cancels>0) {
+                uint64_t take=cancels<rem?cancels:rem;
+                cancels-=take; rem-=take;
+            }
+            /* below_gen==0 is a legacy sentinel for 3-field C initializers (unbounded). */
+            if (rem>0 && (f->below_gen==0 || f->below_gen>gen))
+                skips=skips>UINT64_MAX-rem?UINT64_MAX:skips+rem;
+        }
+    }
+    return skips>(uint64_t)SIZE_MAX?SIZE_MAX:(size_t)skips;
+}
 KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
-    return kt_prompt_find(c,label_key,kt_evidence_skip(ev,label_key));
+    size_t skipped=0;
+    for (KtPrompt *p=c->prompts; p; p=p->parent) {
+        if (p->label_key!=label_key) continue;
+        if (evidence_skip_for_gen(ev,label_key,p->generation)>skipped) {
+            ++skipped;
+            continue;
+        }
+        return p;
+    }
+    return NULL;
 }
 void kt_prompt_push(KtCtx *c,KtPrompt *p,uint64_t label,KtEvidence ev,KtValue state,const KtClause *clauses) {
     if (c->next_generation==UINT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"prompt generation");

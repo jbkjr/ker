@@ -285,7 +285,7 @@ fn check_json_is_deterministic_and_round_trips() {
 // ---------------------------------------------------------------------------
 
 /// A pure function calling a host operation is rejected with a friendly
-/// message and a machine-applicable repair that makes the file check.
+/// message and an `authority-change` repair that makes the file check.
 fn assert_pure_rejects(src: &str, effect: &str) {
     let c = check(src);
     let d = only_diag(&c, "E_UNHANDLED_EFFECT");
@@ -297,7 +297,7 @@ fn assert_pure_rejects(src: &str, effect: &str) {
     let diag = &j.get("diagnostics").and_then(Json::as_array).unwrap()[0];
     assert_eq!(diag.get("code").and_then(Json::as_str), Some("E_UNHANDLED_EFFECT"));
     let repair = &diag.get("repairs").and_then(Json::as_array).unwrap()[0];
-    assert_eq!(repair.get("applicability").and_then(Json::as_str), Some("machine-applicable"));
+    assert_eq!(repair.get("applicability").and_then(Json::as_str), Some("authority-change"));
     assert_eq!(repair.get("replacement").and_then(Json::as_str), Some(format!(" ! {{{}}}", effect).as_str()));
     assert_eq!(repair.get("required_digest").and_then(Json::as_str), Some(sha256::sha256_hex(src.as_bytes()).as_str()));
 

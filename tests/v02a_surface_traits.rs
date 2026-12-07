@@ -626,7 +626,7 @@ fn a_local_closure_called_in_a_oneshot_region_does_not_absorb_multi_effects() {
 fn debug_trace_is_a_compile_error_in_release() {
     let src = "fn f(x: Int) -> Int { debug_trace(\"x\", x) + 1 }\n";
     ok(src);
-    let c = driver::check_with(driver::load("t.ker", src, &driver::no_loader), CheckOptions { release: true });
+    let c = driver::check_with(driver::load("t.ker", src, &driver::no_loader), CheckOptions { release: true, ..CheckOptions::default() });
     assert!(codes(&c).contains(&"E_DEBUG_TRACE_IN_RELEASE".to_string()), "{}", c.render());
     assert_eq!(output("fn main() -> Unit ! {Console} { println(show(debug_trace(\"x\", 1) + 1)) }\n"), "2\n");
 }

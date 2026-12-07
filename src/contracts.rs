@@ -8,13 +8,13 @@
 //! Call sites are checked too: a call whose constant arguments violate the
 //! callee's `requires` is an error at the call (the caller is to blame).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::diag::Diagnostic;
 use crate::infer::Typed;
 use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, ValueRef};
-use crate::span::{SourceId, Span};
+use crate::span::{SourceId, SourceMap, Span};
 use crate::totality::Child;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +193,10 @@ impl Env {
 struct Prover<'r> {
     r: &'r Resolved,
     typed: &'r Typed,
+    sources: &'r SourceMap,
+    /// Definitions that are recursive, contain loops, call O(n) builtins, or
+    /// transitively reach one. Ordinary (non-`spec`) contracts cannot call them.
+    non_o1: HashSet<DefId>,
     /// Result value of a non-recursive function, and whether running its
     /// body (or checking its contracts) may trap.
     summaries: HashMap<DefId, (AV, bool)>,
@@ -206,21 +210,57 @@ struct Prover<'r> {
     /// an unknown callee, ...). A condition that may trap is never `Proved`:
     /// erasing it would erase the trap.
     trap: bool,
-    /// Local `fn` declarations by binder (review S14).
-    local_fns: HashMap<NodeId, &'r FnDecl>,
+    /// Local `fn` declarations by binder (review S14), with their defining source.
+    local_fns: HashMap<NodeId, (&'r FnDecl, SourceId)>,
     /// Functions whose preconditions are being evaluated (a contract that
     /// reaches its own function is rejected elsewhere; here it is unknown).
     checking: Vec<NodeId>,
 }
 
-pub fn analyze(r: &Resolved, typed: &Typed) -> (Vec<ContractReport>, Vec<Diagnostic>) {
-    let mut local_fns: HashMap<NodeId, &FnDecl> = HashMap::new();
+pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<ContractReport>, Vec<Diagnostic>) {
+    let mut local_fns: HashMap<NodeId, (&FnDecl, SourceId)> = HashMap::new();
     for d in &r.defs {
-        collect_local_fns(r.item(d.id), &mut local_fns);
+        let mut found = HashMap::new();
+        collect_local_fns(r.item(d.id), &mut found);
+        for (id, f) in found {
+            local_fns.insert(id, (f, d.source));
+        }
     }
-    let mut p = Prover { r, typed, summaries: HashMap::new(), in_progress: Vec::new(), diags: Vec::new(), source: SourceId(0), report_calls: false, trap: false, local_fns, checking: Vec::new() };
+    let non_o1 = compute_non_o1_defs(r);
+    let mut p = Prover {
+        r,
+        typed,
+        sources,
+        non_o1,
+        summaries: HashMap::new(),
+        in_progress: Vec::new(),
+        diags: Vec::new(),
+        source: SourceId(0),
+        report_calls: false,
+        trap: false,
+        local_fns,
+        checking: Vec::new(),
+    };
     let mut reports = Vec::new();
     for d in &r.defs {
+        // Vacuous invariant lint on user structs and sum types.
+        if !d.is_std {
+            match &r.item(d.id).kind {
+                ItemKind::Struct(st) => {
+                    for inv in &st.invariants {
+                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
+                        p.check_vacuous(kind_label, &st.name, &inv.expr, inv.span, d.source);
+                    }
+                }
+                ItemKind::Type(t) => {
+                    for inv in &t.invariants {
+                        let kind_label = if inv.is_spec { "spec invariant" } else { "invariant" };
+                        p.check_vacuous(kind_label, &t.name, &inv.expr, inv.span, d.source);
+                    }
+                }
+                _ => {}
+            }
+        }
         if !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
             continue;
         }
@@ -230,37 +270,126 @@ pub fn analyze(r: &Resolved, typed: &Typed) -> (Vec<ContractReport>, Vec<Diagnos
         for prm in &f.params {
             env.insert(prm.id, AV::Top);
         }
+        // Preconditions: `requires` (O(1), may be proved and assumed) and
+        // `spec requires` (arbitrary pure predicate, NEVER proved, NEVER assumed).
         for (i, c) in f.contracts.iter().enumerate() {
-            if c.kind != ContractKind::Requires {
-                continue;
+            match c.kind {
+                ContractKind::Requires => {
+                    if !d.is_std {
+                        p.check_o1_contract(&f.name, Some(d.id), None, c, d.source);
+                        p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
+                    }
+                    let (v, may_trap) = p.eval_cond(&c.expr, &mut env.clone());
+                    let status = status_of(&v, may_trap);
+                    if status == ContractStatus::FailedStatic && !d.is_std {
+                        p.diags.push(
+                            Diagnostic::error(
+                                "E_CONTRACT_FAILS",
+                                d.source,
+                                c.span,
+                                format!("This precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name),
+                            )
+                            .with_hint("Fix the condition, or remove the function."),
+                        );
+                    }
+                    reports.push(ContractReport {
+                        def: d.id,
+                        fn_name: f.name.clone(),
+                        index: i,
+                        kind: c.kind,
+                        source: d.source,
+                        span: c.span,
+                        status,
+                        detail: describe(status, "precondition"),
+                    });
+                    p.assume(&c.expr, true, &mut env);
+                }
+                ContractKind::SpecRequires => {
+                    if !d.is_std {
+                        p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
+                    }
+                    // Never mark `spec` contracts as Proved and NEVER assume them!
+                    let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                    let status = if v == AV::Bool(Some(false)) { ContractStatus::FailedStatic } else { ContractStatus::RuntimeCheck };
+                    if status == ContractStatus::FailedStatic && !d.is_std {
+                        p.diags.push(
+                            Diagnostic::error(
+                                "E_CONTRACT_FAILS",
+                                d.source,
+                                c.span,
+                                format!("This spec precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name),
+                            )
+                            .with_hint("Fix the `spec requires` condition, or remove the function."),
+                        );
+                    }
+                    reports.push(ContractReport {
+                        def: d.id,
+                        fn_name: f.name.clone(),
+                        index: i,
+                        kind: c.kind,
+                        source: d.source,
+                        span: c.span,
+                        status,
+                        detail: describe(status, "spec precondition"),
+                    });
+                }
+                ContractKind::Ensures | ContractKind::SpecEnsures | ContractKind::Decreases => {}
             }
-            let (v, may_trap) = p.eval_cond(&c.expr, &mut env.clone());
-            let status = status_of(&v, may_trap);
-            if status == ContractStatus::FailedStatic && !d.is_std {
-                p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", d.source, c.span, format!("This precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the condition, or remove the function."));
-            }
-            reports.push(ContractReport { def: d.id, fn_name: f.name.clone(), index: i, kind: c.kind, source: d.source, span: c.span, status, detail: describe(status, "precondition") });
-            p.assume(&c.expr, true, &mut env);
         }
-        let ensures: Vec<(usize, &Contract)> = f.contracts.iter().enumerate().filter(|(_, c)| c.kind != ContractKind::Requires).collect();
+        let ensures: Vec<(usize, &Contract)> = f.contracts.iter().enumerate().filter(|(_, c)| !c.kind.is_requires()).collect();
         if ensures.is_empty() {
             continue;
         }
         let result = p.eval_block(&f.body, &mut env.clone());
         for (i, c) in ensures {
-            let status = if c.kind == ContractKind::Decreases {
-                ContractStatus::RuntimeCheck
-            } else {
-                let mut e2 = env.clone();
-                e2.insert(c.result_id, result.clone());
-                let (v, may_trap) = p.eval_cond(&c.expr, &mut e2);
-                status_of(&v, may_trap)
+            let (status, what) = match c.kind {
+                ContractKind::Decreases => (ContractStatus::RuntimeCheck, "termination measure"),
+                ContractKind::Ensures => {
+                    if !d.is_std {
+                        p.check_o1_contract(&f.name, Some(d.id), None, c, d.source);
+                        p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
+                    }
+                    let mut e2 = env.clone();
+                    e2.insert(c.result_id, result.clone());
+                    let (v, may_trap) = p.eval_cond(&c.expr, &mut e2);
+                    (status_of(&v, may_trap), "postcondition")
+                }
+                ContractKind::SpecEnsures => {
+                    if !d.is_std {
+                        p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, d.source);
+                    }
+                    let mut e2 = env.clone();
+                    e2.insert(c.result_id, result.clone());
+                    let (v, _) = p.eval_cond(&c.expr, &mut e2);
+                    // Never mark `spec` contracts as Proved.
+                    let st = if v == AV::Bool(Some(false)) { ContractStatus::FailedStatic } else { ContractStatus::RuntimeCheck };
+                    (st, "spec postcondition")
+                }
+                ContractKind::Requires | ContractKind::SpecRequires => unreachable!(),
             };
             if status == ContractStatus::FailedStatic && !d.is_std {
-                p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", d.source, c.span, format!("This postcondition of `{}` can never hold for the value the body returns.", f.name)).with_hint("Fix the body or the `ensures` condition."));
+                let loc = format_loc(p.sources, d.source, c.span);
+                p.diags.push(
+                    Diagnostic::error(
+                        "E_CONTRACT_FAILS",
+                        d.source,
+                        c.span,
+                        format!("This {} of `{}` can never hold for the value the body returns.", what, f.name),
+                    )
+                    .with_hint(format!("Fix the body or the `{}` condition.", c.kind.as_str()))
+                    .with_note(format!("The {} is declared on `{}` at {}; the callee `{}` is to blame.", what, f.name, loc, f.name)),
+                );
             }
-            let what = if c.kind == ContractKind::Decreases { "termination measure" } else { "postcondition" };
-            reports.push(ContractReport { def: d.id, fn_name: f.name.clone(), index: i, kind: c.kind, source: d.source, span: c.span, status, detail: describe(status, what) });
+            reports.push(ContractReport {
+                def: d.id,
+                fn_name: f.name.clone(),
+                index: i,
+                kind: c.kind,
+                source: d.source,
+                span: c.span,
+                status,
+                detail: describe(status, what),
+            });
         }
     }
     // Review S14: local functions get the same static contract diagnostics
@@ -293,6 +422,7 @@ pub fn analyze(r: &Resolved, typed: &Typed) -> (Vec<ContractReport>, Vec<Diagnos
             (DefKind::Fn | DefKind::ImplMethod, _) => {
                 if let Some(f) = r.fn_decl(d.id) {
                     for c in &f.contracts {
+                        // NEVER assume `SpecRequires`!
                         if c.kind == ContractKind::Requires {
                             p.assume(&c.expr, true, &mut env);
                         }
@@ -325,36 +455,221 @@ fn status_of(v: &AV, may_trap: bool) -> ContractStatus {
     }
 }
 
-/// `E_CONTRACT_FAILS` for a local function's always-false contracts.
+/// `E_CONTRACT_FAILS`, `E_RECURSIVE_CONTRACT`, and `W_VACUOUS_CONTRACT` for a local function.
 fn static_contracts(p: &mut Prover, f: &FnDecl, source: SourceId) {
     let mut env = Env::new();
     for prm in &f.params {
         env.insert(prm.id, AV::Top);
     }
     for c in &f.contracts {
-        if c.kind != ContractKind::Requires {
-            continue;
+        match c.kind {
+            ContractKind::Requires => {
+                p.check_o1_contract(&f.name, None, Some(f.id), c, source);
+                p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
+                let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                if v == AV::Bool(Some(false)) {
+                    p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the condition, or remove the function."));
+                }
+                p.assume(&c.expr, true, &mut env);
+            }
+            ContractKind::SpecRequires => {
+                p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
+                let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
+                if v == AV::Bool(Some(false)) {
+                    p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This spec precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the `spec requires` condition, or remove the function."));
+                }
+            }
+            _ => {}
         }
-        let (v, _) = p.eval_cond(&c.expr, &mut env.clone());
-        if v == AV::Bool(Some(false)) {
-            p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This precondition of `{}` is always false, so `{}` can never be called.", f.name, f.name)).with_hint("Fix the condition, or remove the function."));
-        }
-        p.assume(&c.expr, true, &mut env);
     }
-    if !f.contracts.iter().any(|c| c.kind == ContractKind::Ensures) {
+    if !f.contracts.iter().any(|c| c.kind.is_ensures()) {
         return;
     }
     let result = p.eval_block(&f.body, &mut env.clone());
     for c in &f.contracts {
-        if c.kind != ContractKind::Ensures {
+        if !c.kind.is_ensures() {
             continue;
         }
+        if c.kind == ContractKind::Ensures {
+            p.check_o1_contract(&f.name, None, Some(f.id), c, source);
+        }
+        p.check_vacuous(c.kind.as_str(), &f.name, &c.expr, c.span, source);
         let mut e2 = env.clone();
         e2.insert(c.result_id, result.clone());
         let (v, _) = p.eval_cond(&c.expr, &mut e2);
         if v == AV::Bool(Some(false)) {
-            p.diags.push(Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This postcondition of `{}` can never hold for the value the body returns.", f.name)).with_hint("Fix the body or the `ensures` condition."));
+            let loc = format_loc(p.sources, source, c.span);
+            let what = if c.kind.is_spec() { "spec postcondition" } else { "postcondition" };
+            p.diags.push(
+                Diagnostic::error("E_CONTRACT_FAILS", source, c.span, format!("This {} of `{}` can never hold for the value the body returns.", what, f.name))
+                    .with_hint(format!("Fix the body or the `{}` condition.", c.kind.as_str()))
+                    .with_note(format!("The {} is declared on `{}` at {}; the callee `{}` is to blame.", what, f.name, loc, f.name)),
+            );
         }
+    }
+}
+
+fn format_loc(sources: &SourceMap, source: SourceId, span: Span) -> String {
+    let file = sources.get(source);
+    let lc = file.line_col(span.start);
+    format!("{}:{}:{}", crate::diag::escape_controls(&file.name), lc.line, lc.col)
+}
+
+/// Builtins whose runtime cost is O(n) in a collection or string length.
+fn is_on_builtin(name: &str, module: Option<&str>) -> bool {
+    match (module, name) {
+        (Some("array"), "sum" | "dot" | "scale" | "range") => true,
+        (Some("map"), "from_array") => true,
+        (_, "map" | "filter" | "fold" | "reduce" | "sum" | "dot" | "scale" | "sort" | "reverse" | "to_array" | "to_list" | "concat" | "join" | "chars" | "char_len" | "char_count" | "str_len") => true,
+        _ => false,
+    }
+}
+
+/// Standard-library definitions that traverse collections in O(n) time
+/// (defense-in-depth alongside transitive recursion / loop detection).
+fn is_on_std_name(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "filter"
+            | "fold"
+            | "reduce"
+            | "sum"
+            | "dot"
+            | "scale"
+            | "sort"
+            | "reverse"
+            | "to_array"
+            | "to_list"
+            | "concat"
+            | "join"
+            | "chars"
+            | "char_len"
+            | "char_count"
+            | "all"
+            | "any"
+            | "zip_with"
+            | "tabulate"
+    )
+}
+
+/// Precompute every definition that is recursive, contains a loop, calls an
+/// O(n) collection-traversal builtin/std helper, or transitively calls one.
+fn compute_non_o1_defs(r: &Resolved) -> HashSet<DefId> {
+    let g = r.graph_with_dispatch();
+    let mut non_o1: HashSet<DefId> = HashSet::new();
+    for d in &r.defs {
+        if g.is_recursive(d.id) {
+            non_o1.insert(d.id);
+            continue;
+        }
+        if d.is_std && is_on_std_name(&d.name) {
+            non_o1.insert(d.id);
+            continue;
+        }
+        if let Some(f) = r.fn_decl(d.id) {
+            let mut hit = false;
+            crate::totality::visit_block(&f.body, &mut |x| {
+                if hit {
+                    return;
+                }
+                match &x.kind {
+                    ExprKind::For { .. } | ExprKind::While { .. } => hit = true,
+                    ExprKind::Var(_) => {
+                        if let Some(Res::Value(ValueRef::Builtin(b))) = r.res.get(&x.id) {
+                            let bi = &r.builtins[b.index()];
+                            if is_on_builtin(bi.name, bi.module) {
+                                hit = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if hit {
+                non_o1.insert(d.id);
+            }
+        }
+    }
+    // Fixed-point reverse propagation over the call+dispatch graph.
+    loop {
+        let mut changed = false;
+        for d in &r.defs {
+            if non_o1.contains(&d.id) {
+                continue;
+            }
+            if g.deps(d.id).iter().any(|dep| non_o1.contains(dep)) {
+                non_o1.insert(d.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    non_o1
+}
+
+fn local_fn_non_o1(r: &Resolved, f: &FnDecl, non_o1: &HashSet<DefId>) -> bool {
+    let mut hit = false;
+    crate::totality::visit_block(&f.body, &mut |x| {
+        if hit {
+            return;
+        }
+        if let Some(u) = r.dispatch_uses.get(&x.id) {
+            if u.all.iter().any(|y| non_o1.contains(y)) {
+                hit = true;
+                return;
+            }
+        }
+        match &x.kind {
+            ExprKind::For { .. } | ExprKind::While { .. } => hit = true,
+            ExprKind::Var(_) => match r.res.get(&x.id) {
+                Some(Res::Local(LocalId(b))) if *b == f.id => hit = true,
+                Some(Res::Value(ValueRef::Def(d))) if non_o1.contains(d) => hit = true,
+                Some(Res::Value(ValueRef::Builtin(b))) => {
+                    let bi = &r.builtins[b.index()];
+                    if is_on_builtin(bi.name, bi.module) {
+                        hit = true;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+    hit
+}
+
+fn unwrap_trivial<'a>(mut e: &'a Expr) -> &'a Expr {
+    loop {
+        match &e.kind {
+            ExprKind::Block(b) if b.stmts.is_empty() => {
+                if let Some(t) = &b.tail {
+                    e = t;
+                } else {
+                    return e;
+                }
+            }
+            ExprKind::Ascribe(inner, _) => e = inner,
+            _ => return e,
+        }
+    }
+}
+
+fn same_pure_atom(r: &Resolved, a: &Expr, b: &Expr) -> bool {
+    let a = unwrap_trivial(a);
+    let b = unwrap_trivial(b);
+    match (&a.kind, &b.kind) {
+        (ExprKind::Int(x), ExprKind::Int(y)) => x == y,
+        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+        (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
+        (ExprKind::Unit, ExprKind::Unit) => true,
+        (ExprKind::Var(pa), ExprKind::Var(pb)) => match (r.res.get(&a.id), r.res.get(&b.id)) {
+            (Some(ra), Some(rb)) => ra == rb,
+            _ => pa.qual == pb.qual && pa.name == pb.name,
+        },
+        _ => false,
     }
 }
 
@@ -423,6 +738,128 @@ fn describe(s: ContractStatus, what: &str) -> String {
 }
 
 impl<'r> Prover<'r> {
+    /// Reject non-O(1) constructs in ordinary (non-`spec`) `requires`/`ensures`:
+    /// loops, recursive functions (including transitive recursion), and O(n)
+    /// collection-traversal builtins/helpers.
+    fn check_o1_contract(&mut self, fn_name: &str, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>, c: &Contract, source: SourceId) {
+        let r = self.r;
+        let g = r.graph_with_dispatch();
+        let mut violation: Option<(Span, String)> = None;
+        crate::totality::visit_expr(&c.expr, &mut |x| {
+            if violation.is_some() {
+                return;
+            }
+            if let Some(u) = r.dispatch_uses.get(&x.id) {
+                if let Some(y) = u.all.iter().find(|y| self.non_o1.contains(y) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(y))) {
+                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*y).name)));
+                    return;
+                }
+            }
+            match &x.kind {
+                ExprKind::For { .. } => {
+                    violation = Some((x.span, "contains a `for` loop".into()));
+                }
+                ExprKind::While { .. } => {
+                    violation = Some((x.span, "contains a `while` loop".into()));
+                }
+                ExprKind::Binary(BinOp::Concat, ..) => {
+                    violation = Some((x.span, "uses `++` (O(n) concatenation)".into()));
+                }
+                ExprKind::Block(b) => {
+                    for s in &b.stmts {
+                        if let Stmt::Fn(lf) = s {
+                            if local_fn_non_o1(r, lf, &self.non_o1) {
+                                violation = Some((lf.span, format!("defines recursive or O(n) local function `{}`", lf.name)));
+                                return;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Var(_) => match r.res.get(&x.id) {
+                    Some(Res::Value(ValueRef::Builtin(b))) => {
+                        let bi = &r.builtins[b.index()];
+                        if is_on_builtin(bi.name, bi.module) {
+                            let full = match bi.module {
+                                Some(m) => format!("{}::{}", m, bi.name),
+                                None => bi.name.to_string(),
+                            };
+                            violation = Some((x.span, format!("calls `{}` (an O(n) collection traversal)", full)));
+                        }
+                    }
+                    Some(Res::Value(ValueRef::Def(callee))) => {
+                        if self.non_o1.contains(callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(callee)) {
+                            violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*callee).name)));
+                        }
+                    }
+                    Some(Res::Local(LocalId(b))) => {
+                        if Some(*b) != enclosing_local {
+                            if let Some((lf, _)) = self.local_fns.get(b) {
+                                if local_fn_non_o1(r, lf, &self.non_o1) {
+                                    violation = Some((x.span, format!("calls local function `{}` (recursive or O(n))", lf.name)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        if let Some((vspan, why)) = violation {
+            let spec_kw = match c.kind {
+                ContractKind::Requires => "spec requires",
+                ContractKind::Ensures => "spec ensures",
+                _ => "spec requires",
+            };
+            self.diags.push(
+                Diagnostic::error(
+                    "E_RECURSIVE_CONTRACT",
+                    source,
+                    vspan,
+                    format!(
+                        "This `{}` on `{}` {} — ordinary contracts must be non-recursive O(1) pure predicates.",
+                        c.kind.as_str(),
+                        fn_name,
+                        why
+                    ),
+                )
+                .with_hint(format!(
+                    "Use `{}` for recursive or O(n) specifications (checked in `ker test`, `ker prop`, and debug builds; erased in `--release` and never assumed by the prover).",
+                    spec_kw
+                )),
+            );
+        }
+    }
+
+    /// Warn (`W_VACUOUS_CONTRACT`) on trivially vacuous contracts such as
+    /// `requires true`, `ensures true`, `ensures result == result`, `invariant true`.
+    fn check_vacuous(&mut self, kind_label: &str, owner: &str, expr: &Expr, span: Span, source: SourceId) {
+        let e = unwrap_trivial(expr);
+        let why = match &e.kind {
+            ExprKind::Bool(true) => Some("it is literally `true`"),
+            ExprKind::Unary(UnOp::Not, inner) if matches!(unwrap_trivial(inner).kind, ExprKind::Bool(false)) => Some("`not false` is always `true`"),
+            ExprKind::Binary(BinOp::Eq | BinOp::Le | BinOp::Ge, a, b) if same_pure_atom(self.r, a, b) => {
+                // On IEEE floats, `x == x` checks `!is_nan(x)` and is NOT vacuous.
+                let is_float = self.typed.expr_types.get(&a.id).is_some_and(|t| {
+                    matches!(self.typed.subst.zonk(t), crate::types::Ty::Con(crate::types::TyCon::Float | crate::types::TyCon::F32, _))
+                });
+                if is_float { None } else { Some("comparing a pure value to itself is always `true`") }
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            self.diags.push(
+                Diagnostic::warning(
+                    "W_VACUOUS_CONTRACT",
+                    source,
+                    span,
+                    format!("This `{}` on `{}` is vacuous ({}).", kind_label, owner, why),
+                )
+                .with_hint("Write a meaningful property or remove this vacuous contract."),
+            );
+        }
+    }
+
     fn local(&self, e: &Expr) -> Option<NodeId> {
         match self.r.res.get(&e.id) {
             Some(Res::Local(LocalId(b))) => Some(*b),
@@ -820,8 +1257,8 @@ impl<'r> Prover<'r> {
             (ExprKind::Var(_) | ExprKind::Ctor(_), Some(Res::Value(v))) => Some(*v),
             (ExprKind::Var(_), Some(Res::Local(LocalId(b)))) if self.local_fns.contains_key(b) => {
                 // Review S14: call-site checks for local functions too.
-                let f = self.local_fns[b];
-                self.check_call_site(e, f, &vals);
+                let (f, f_src) = self.local_fns[b];
+                self.check_call_site(e, f, f_src, &vals);
                 // Its body is not summarized (it may capture); assume a trap.
                 self.trap = true;
                 return AV::Top;
@@ -851,7 +1288,7 @@ impl<'r> Prover<'r> {
                     self.trap = true;
                     return AV::Top;
                 }
-                self.check_call_site(e, f, &vals);
+                self.check_call_site(e, f, self.r.def(d).source, &vals);
                 let (v, body_traps) = self.summary(d);
                 if body_traps {
                     self.trap = true;
@@ -871,17 +1308,17 @@ impl<'r> Prover<'r> {
     /// report a certain violation (during the main walk) and record that the
     /// call may trap unless every precondition is known to hold. A callee
     /// with postconditions may trap on them too.
-    fn check_call_site(&mut self, e: &Expr, f: &FnDecl, vals: &[AV]) {
+    fn check_call_site(&mut self, e: &Expr, f: &FnDecl, callee_source: SourceId, vals: &[AV]) {
         if self.checking.contains(&f.id) || self.checking.len() > 16 {
             self.trap = true;
             return;
         }
         self.checking.push(f.id);
-        self.check_call_site_inner(e, f, vals);
+        self.check_call_site_inner(e, f, callee_source, vals);
         self.checking.pop();
     }
 
-    fn check_call_site_inner(&mut self, e: &Expr, f: &FnDecl, vals: &[AV]) {
+    fn check_call_site_inner(&mut self, e: &Expr, f: &FnDecl, callee_source: SourceId, vals: &[AV]) {
         let mut callee_env = Env::new();
         for (p, v) in f.params.iter().zip(vals) {
             callee_env.insert(p.id, v.clone());
@@ -908,18 +1345,22 @@ impl<'r> Prover<'r> {
                 self.trap = true;
             }
             if self.report_calls {
-                        if v == AV::Bool(Some(false)) {
-                            let cond = crate::fmt::expr_to_string(&c.expr);
-                            let d = Diagnostic::error(
-                                "E_CONTRACT_VIOLATION",
-                                self.source,
-                                e.span,
-                                format!("This call to `{}` always breaks its precondition `requires {}`.", f.name, cond),
-                            )
-                            .with_hint(format!("Pass arguments that satisfy `{}`.", cond))
-                            .with_note(format!("The precondition is declared on `{}`; the caller is to blame.", f.name));
-                            self.diags.push(d);
-                        }
+                if v == AV::Bool(Some(false)) {
+                    let cond = crate::fmt::expr_to_string(&c.expr);
+                    let callee_loc = format_loc(self.sources, callee_source, c.span);
+                    let d = Diagnostic::error(
+                        "E_CONTRACT_VIOLATION",
+                        self.source,
+                        e.span,
+                        format!("This call to `{}` always breaks its precondition `requires {}`.", f.name, cond),
+                    )
+                    .with_hint(format!("Pass arguments that satisfy `{}`.", cond))
+                    .with_note(format!(
+                        "Precondition `requires {}` is declared on `{}` at {} (bytes {}..{}); the caller is to blame.",
+                        cond, f.name, callee_loc, c.span.start, c.span.end
+                    ));
+                    self.diags.push(d);
+                }
             }
         }
     }
@@ -948,7 +1389,7 @@ impl<'r> Prover<'r> {
             }
         }
         let v = self.eval_block(&f.body, &mut env);
-        let traps = std::mem::replace(&mut self.trap, outer_trap);
+        let traps = std::mem::replace(&mut self.trap, outer_trap) || f.contracts.iter().any(|c| c.kind.is_spec());
         self.report_calls = quiet;
         self.in_progress.pop();
         // Summaries computed under requires-assumptions are only valid when

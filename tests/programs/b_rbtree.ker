@@ -55,8 +55,8 @@ fn member(t: Tree[k], x: k) -> Bool where Ord[k] {
 }
 
 pub fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
-  requires black_height(t) >= 0
-  ensures member(result, x)
+  spec requires black_height(t) >= 0
+  spec ensures member(result, x)
 {
   blacken(ins(t, x))
 }

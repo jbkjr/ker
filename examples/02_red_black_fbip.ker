@@ -30,8 +30,8 @@ fn ins(t: Tree[k], x: k) -> Tree[k] where Ord[k] {
 }
 
 pub total fn insert(t: Tree[k], x: k) -> Tree[k] where Ord[k]
-  requires black_height(t) >= 0
-  ensures black_height(result) >= 0 and member(result, x)
+  spec requires black_height(t) >= 0
+  spec ensures black_height(result) >= 0 and member(result, x)
 {
   match ins(t, x) {
     Node(_, l, v, r) => Node(Black, l, v, r),

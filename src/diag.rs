@@ -74,6 +74,16 @@ impl TypeDesc {
 
 /// A structured, digest-guarded source edit. Consumers must refuse to apply
 /// it unless the file's current SHA-256 equals `required_digest`.
+///
+/// Applicability classes (Anti-Goodhart v1.1):
+/// - `machine-applicable`: safe mechanical fixes ONLY (syntax migrations like
+///   `&& -> and`, `= -> :`, `to_float`, local non-authority fixes).
+/// - `authority-change`: adding effects to a row (`! {ReadFS}`), dropping
+///   `total` from a `total fn`, or widening effect/divergence authority.
+/// - `widens-api`: adding trait bounds (`where T[a]`) to a `pub` function or
+///   widening an exported signature/visibility.
+/// - `maybe-incorrect`: plausible local fix that may not match author intent.
+/// - `has-placeholders`: template edit containing `?hole` placeholders.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepairEdit {
     pub description: String,
@@ -81,7 +91,8 @@ pub struct RepairEdit {
     pub end: usize,
     pub replacement: String,
     pub required_digest: String,
-    /// `machine-applicable`, `maybe-incorrect` or `has-placeholders`.
+    /// `machine-applicable`, `authority-change`, `widens-api`,
+    /// `maybe-incorrect`, or `has-placeholders`.
     pub applicability: String,
 }
 

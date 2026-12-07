@@ -751,10 +751,18 @@ impl<'r> Lowerer<'r> {
         let status = |s: &Self, i: usize| def.and_then(|d| s.status.get(&(d, i)).copied()).unwrap_or(ContractStatus::RuntimeCheck);
         for (i, c) in f.contracts.iter().enumerate() {
             match c.kind {
-                ast::ContractKind::Requires if status(self, i) != ContractStatus::Proved => {
+                ast::ContractKind::Requires | ast::ContractKind::SpecRequires => {
+                    let is_spec = c.kind.is_spec();
+                    if is_spec && self.release {
+                        continue;
+                    }
+                    let is_proved = !is_spec && status(self, i) == ContractStatus::Proved;
+                    if is_proved && !self.verify_proved {
+                        continue;
+                    }
                     let a = self.atom(cx, &c.expr, &mut b);
-                    let msg = format!("precondition of `{}` failed: requires {}", f.name, crate::fmt::expr_to_string(&c.expr));
-                    self.check(cx, ContractKind::Requires, a, msg, c.span, &mut b);
+                    let msg = format!("precondition of `{}` failed: {} {}", f.name, c.kind.as_str(), crate::fmt::expr_to_string(&c.expr));
+                    self.check_with(cx, ContractKind::Requires, a, msg, c.span, is_spec, is_proved, &mut b);
                 }
                 ast::ContractKind::Decreases => {
                     // Measure function over the same parameters (and captures).
@@ -777,7 +785,25 @@ impl<'r> Lowerer<'r> {
                 _ => {}
             }
         }
-        let ensures: Vec<(usize, &Contract)> = f.contracts.iter().enumerate().filter(|(i, c)| c.kind == ast::ContractKind::Ensures && status(self, *i) != ContractStatus::Proved).collect();
+        let ensures: Vec<(usize, &Contract, bool, bool)> = f
+            .contracts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                if !c.kind.is_ensures() {
+                    return None;
+                }
+                let is_spec = c.kind.is_spec();
+                if is_spec && self.release {
+                    return None;
+                }
+                let is_proved = !is_spec && status(self, i) == ContractStatus::Proved;
+                if is_proved && !self.verify_proved {
+                    return None;
+                }
+                Some((i, c, is_spec, is_proved))
+            })
+            .collect();
         if ensures.is_empty() {
             let tail = self.fn_block(cx, &f.body, ret.clone());
             return wrap(b, tail);
@@ -785,18 +811,22 @@ impl<'r> Lowerer<'r> {
         let body = self.fn_block(cx, &f.body, ret.clone());
         let res = self.bind_expr(cx, body, ret.clone(), &mut b);
         let res_local = self.as_local(cx, res.clone(), ret.clone(), &mut b);
-        for (_, c) in ensures {
+        for (_, c, is_spec, is_proved) in ensures {
             cx.env.insert(c.result_id, Bind::Local(res_local, ret.clone()));
             let a = self.atom(cx, &c.expr, &mut b);
-            let msg = format!("postcondition of `{}` failed: ensures {}", f.name, crate::fmt::expr_to_string(&c.expr));
-            self.check(cx, ContractKind::Ensures, a, msg, c.span, &mut b);
+            let msg = format!("postcondition of `{}` failed: {} {}", f.name, c.kind.as_str(), crate::fmt::expr_to_string(&c.expr));
+            self.check_with(cx, ContractKind::Ensures, a, msg, c.span, is_spec, is_proved, &mut b);
         }
         wrap(b, IrExpr::Atom(res))
     }
 
     fn check(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, b: &mut Binds) {
+        self.check_with(cx, kind, cond, message, blame, false, false, b);
+    }
+
+    fn check_with(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, spec: bool, proved: bool, b: &mut Binds) {
         let l = cx.fresh();
-        b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame, caller: None, spec: false, proved: false }));
+        b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame, caller: None, spec, proved }));
     }
 
     /// Bind a nested expression, splicing a plain `Let` chain.

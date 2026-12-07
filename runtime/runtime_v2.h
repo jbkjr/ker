@@ -179,7 +179,11 @@ typedef KtValue (*KtPost)(KtCtx *, KtValue, KtValue *, size_t);
  * NEVER hash that tuple: a collision would confuse distinct capabilities. */
 struct KtPrompt { KtPrompt *parent; KtEvidence outer_evidence; uint64_t label_key, generation;
                   KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape; };
-typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; } KtEvFrame;
+typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; uint64_t below_gen; } KtEvFrame;
+static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta) {
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0) };
+    return (KtEvidence)f;
+}
 size_t kt_evidence_skip(KtEvidence, uint64_t label_key);
 KtPrompt *kt_prompt_find_ev(const KtCtx *, KtEvidence, uint64_t label_key);
 void kt_prompt_push(KtCtx *, KtPrompt *, uint64_t, KtEvidence, KtValue, const KtClause *);

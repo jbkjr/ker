@@ -92,12 +92,28 @@ pub struct AuditEntry {
     /// Per latent effect: the chain to the operation inside the returned
     /// closure.
     pub latent_provenance: Vec<(String, Vec<String>)>,
+    /// Termination status: `"proved"`, `"guarded"` (runtime `decreases`), or `"may-diverge"`.
+    pub termination: String,
+    /// True if the definition may trap (overflow, indexing, contracts, `assert`,
+    /// unknown callees, etc.); false only for trivially trap-free pure code.
+    pub may_trap: bool,
+    /// True if this definition or any transitive callee calls `debug_trace`.
+    pub debug_trace: bool,
+    /// All leaf operations reachable from this definition (both direct and via
+    /// returned closures), deduplicated and sorted (e.g. `["ReadFS.read_file", "Stdout.println"]`).
+    pub leaf_sinks: Vec<String>,
+    /// Built-in host effects (`Stdout`, `Stderr`, `Stdin`, `ReadFS`, `WriteFS`,
+    /// `Clock`, `Rand`, `RuntimeStats`) that this definition installs a `handle` over.
+    pub intercepts_host: Vec<String>,
     pub digest: String,
+    pub dep_digest: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Audit {
     pub file: String,
+    pub source_digest: String,
+    pub tool_version: String,
     pub entries: Vec<AuditEntry>,
     /// Effects reachable from `main` (the program's capability set).
     pub program: Vec<String>,
@@ -239,13 +255,23 @@ fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -> (Vec<Stri
     (labels.into_iter().collect(), latent_poly)
 }
 
-/// Effects a definition performs directly (operations it names).
-fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
+/// Effects a definition performs directly (operations it names, including
+/// scoped `cap effect` operations recorded in `typed.insts`).
+fn direct_ops(c: &Checked, d: DefId) -> Vec<(String, String)> {
+    let r = &c.resolved;
     let mut out = Vec::new();
     let mut visit = |e: &Expr| {
-        if let Some(Res::Value(ValueRef::Op(o))) = r.res.get(&e.id) {
-            let op = r.op(*o);
-            out.push((r.effect(op.effect).label.clone(), format!("{}.{}", r.effect(op.effect).name, op.name)));
+        let op_id = match r.res.get(&e.id) {
+            Some(Res::Value(ValueRef::Op(o))) => Some(*o),
+            _ => match c.typed.insts.get(&e.id).map(|i| &i.target) {
+                Some(crate::infer::Target::Value(ValueRef::Op(o))) => Some(*o),
+                _ => None,
+            },
+        };
+        if let Some(o) = op_id {
+            let op = r.op(o);
+            let eff = r.effect(op.effect);
+            out.push((eff.label.clone(), format!("{}.{}", eff.name, op.name)));
         }
     };
     let item = r.item(d);
@@ -262,6 +288,281 @@ fn direct_ops(r: &Resolved, d: DefId) -> Vec<(String, String)> {
     out
 }
 
+fn label_matches(a: &str, b: &str) -> bool {
+    a == b || label_name(a) == label_name(b)
+}
+
+/// All leaf operations reachable from `start` whose effect label escapes in
+/// `effects` or `latent` (direct calls and returned closures), sorted & deduped.
+fn leaf_sinks(c: &Checked, start: DefId, effects: &[String], latent: &[String], used_params: &[Vec<bool>]) -> Vec<String> {
+    if effects.is_empty() && latent.is_empty() {
+        return Vec::new();
+    }
+    let r = &c.resolved;
+    let want: Vec<&str> = effects.iter().chain(latent.iter()).map(|s| s.as_str()).collect();
+    let wants = |l: &str| want.iter().any(|w| label_matches(l, w));
+    let mut sinks: BTreeSet<String> = BTreeSet::new();
+    let mut seen: HashSet<DefId> = HashSet::from([start]);
+    let mut q = VecDeque::from([start]);
+    while let Some(d) = q.pop_front() {
+        for (l, op) in direct_ops(c, d) {
+            if wants(&l) {
+                sinks.insert(op);
+            }
+        }
+        for dep in r.graph_with_dispatch().deps(d) {
+            if (!is_fn(r, *dep) && r.def(*dep).kind != DefKind::Let) || seen.contains(dep) {
+                continue;
+            }
+            let performs = row_of(c, *dep).map(|(ls, _)| ls.iter().any(|l| wants(l))).unwrap_or(false);
+            let lat = latent_effects(c, *dep, used_params).0.iter().any(|l| wants(l));
+            if performs || lat {
+                seen.insert(*dep);
+                q.push_back(*dep);
+            }
+        }
+    }
+    sinks.into_iter().collect()
+}
+
+/// Built-in host effects that definition `d` installs a `handle` over.
+fn intercepts_host(c: &Checked, d: DefId) -> Vec<String> {
+    let r = &c.resolved;
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut visit = |e: &Expr| {
+        if matches!(e.kind, ExprKind::Handle(..)) {
+            if let Some(hi) = c.typed.handlers.get(&e.id) {
+                if let Some(eff) = hi.effect {
+                    let info = r.effect(eff);
+                    if info.host {
+                        hosts.insert(info.name.clone());
+                    }
+                }
+            }
+        }
+    };
+    let item = r.item(d);
+    match &item.kind {
+        ItemKind::Fn(f) => crate::totality::visit_block(&f.body, &mut visit),
+        ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
+        ItemKind::Impl(imp) => {
+            if let Some(f) = r.def(d).method.and_then(|m| imp.methods.get(m)) {
+                crate::totality::visit_block(&f.body, &mut visit);
+            }
+        }
+        _ => {}
+    }
+    hosts.into_iter().collect()
+}
+
+fn propagate_reverse(r: &Resolved, set: &mut HashSet<DefId>) {
+    let g = r.graph_with_dispatch();
+    loop {
+        let mut changed = false;
+        for d in &r.defs {
+            if set.contains(&d.id) {
+                continue;
+            }
+            if g.deps(d.id).iter().any(|dep| set.contains(dep)) {
+                set.insert(d.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Definitions that rely (directly or transitively) on a runtime-checked
+/// `decreases` measure for termination.
+fn compute_guarded_defs(r: &Resolved) -> HashSet<DefId> {
+    let mut set = HashSet::new();
+    for d in &r.defs {
+        if let Some(f) = r.fn_decl(d.id) {
+            if f.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+                set.insert(d.id);
+                continue;
+            }
+            let mut local_dec = false;
+            crate::totality::visit_block(&f.body, &mut |e| {
+                if let ExprKind::Block(b) = &e.kind {
+                    for s in &b.stmts {
+                        if let Stmt::Fn(lf) = s {
+                            if lf.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+                                local_dec = true;
+                            }
+                        }
+                    }
+                }
+            });
+            if local_dec {
+                set.insert(d.id);
+            }
+        }
+    }
+    propagate_reverse(r, &mut set);
+    set
+}
+
+/// Definitions that directly or transitively call `debug_trace`.
+fn compute_debug_trace_defs(r: &Resolved) -> HashSet<DefId> {
+    let mut set = HashSet::new();
+    let is_dt = |e: &Expr| matches!(r.res.get(&e.id), Some(Res::Value(ValueRef::Builtin(b))) if r.builtins[b.index()].name == "debug_trace");
+    for d in &r.defs {
+        let mut hit = false;
+        let mut visit = |e: &Expr| {
+            if is_dt(e) {
+                hit = true;
+            }
+        };
+        match &r.item(d.id).kind {
+            ItemKind::Fn(f) => {
+                for c in &f.contracts {
+                    crate::totality::visit_expr(&c.expr, &mut visit);
+                }
+                crate::totality::visit_block(&f.body, &mut visit);
+            }
+            ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut visit),
+            ItemKind::Impl(imp) => {
+                if let Some(f) = d.method.and_then(|m| imp.methods.get(m)) {
+                    for c in &f.contracts {
+                        crate::totality::visit_expr(&c.expr, &mut visit);
+                    }
+                    crate::totality::visit_block(&f.body, &mut visit);
+                }
+            }
+            _ => {}
+        }
+        if hit {
+            set.insert(d.id);
+        }
+    }
+    propagate_reverse(r, &mut set);
+    set
+}
+
+fn is_trap_free_builtin(name: &str, module: Option<&str>) -> bool {
+    matches!(
+        (module, name),
+        (
+            None,
+            "approx"
+                | "to_float"
+                | "abs_float"
+                | "min_int"
+                | "max_int"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "bit_xor"
+                | "bit_and"
+                | "len"
+                | "str_len"
+                | "show"
+                | "push"
+        ) | (Some("map"), "empty" | "len")
+    )
+}
+
+/// Definitions that may trap at runtime (conservatively `true` when unknown).
+fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
+    let r = &c.resolved;
+    let mut set = HashSet::new();
+    let types_with_invariants: HashSet<crate::resolve::TypeId> = c.typed.invariants.iter().map(|i| i.type_id).collect();
+    let is_float = |e: &Expr| {
+        c.typed
+            .expr_types
+            .get(&e.id)
+            .is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Float | TyCon::F32, _)))
+    };
+    let check_block = |b: &Block| -> bool {
+        let mut traps = false;
+        let scan_stmts = |blk: &Block, traps: &mut bool| {
+            for s in &blk.stmts {
+                if let Stmt::Assign { target, op, .. } = s {
+                    if op.is_some() || target.segs.iter().any(|seg| matches!(seg, PlaceSeg::Index(_))) {
+                        *traps = true;
+                    }
+                }
+            }
+        };
+        scan_stmts(b, &mut traps);
+        crate::totality::visit_block(b, &mut |e| {
+            if traps {
+                return;
+            }
+            match &e.kind {
+                ExprKind::Block(inner) => scan_stmts(inner, &mut traps),
+                ExprKind::Index(..)
+                | ExprKind::Assert(_)
+                | ExprKind::Hole(_)
+                | ExprKind::Handle(..)
+                | ExprKind::Resume(_)
+                | ExprKind::For { .. }
+                | ExprKind::While { .. }
+                | ExprKind::Try(_) => {
+                    traps = true;
+                }
+                ExprKind::Binary(BinOp::Mod, ..) => traps = true,
+                ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..) => {
+                    if !is_float(e) {
+                        traps = true;
+                    }
+                }
+                ExprKind::Unary(UnOp::Neg, _) => {
+                    if !is_float(e) {
+                        traps = true;
+                    }
+                }
+                ExprKind::StructLit { .. } => {
+                    if let Some(t) = c.typed.expr_types.get(&e.id) {
+                        if let Ty::Con(TyCon::Adt(tid), _) = c.typed.subst.zonk(t) {
+                            if types_with_invariants.contains(&tid) {
+                                traps = true;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    let Some((callee, _)) = e.call_parts() else { return };
+                    match r.res.get(&callee.id) {
+                        Some(Res::Value(ValueRef::Builtin(b))) => {
+                            let bi = &r.builtins[b.index()];
+                            if !is_trap_free_builtin(bi.name, bi.module) {
+                                traps = true;
+                            }
+                        }
+                        Some(Res::Value(ValueRef::Def(_))) => {}
+                        Some(Res::Value(ValueRef::Ctor(cid))) => {
+                            if types_with_invariants.contains(&r.ctor(*cid).type_id) {
+                                traps = true;
+                            }
+                        }
+                        _ => {
+                            if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
+                                traps = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+        traps
+    };
+    for d in &r.defs {
+        if let Some(f) = r.fn_decl(d.id) {
+            let poly = row_of(c, d.id).map(|(_, p)| p).unwrap_or(false);
+            if !f.contracts.is_empty() || poly || check_block(&f.body) {
+                set.insert(d.id);
+            }
+        }
+    }
+    propagate_reverse(r, &mut set);
+    set
+}
+
 fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>]) -> Vec<String> {
     let r = &c.resolved;
     let mut prev: HashMap<DefId, DefId> = HashMap::new();
@@ -271,7 +572,7 @@ fn provenance(c: &Checked, start: DefId, label: &str, used_params: &[Vec<bool>])
         let leaf = if label == crate::types::DIVERGE {
             c.typed.div_reasons.get(&d).map(|_| "possible non-termination".to_string())
         } else {
-            direct_ops(r, d).into_iter().find(|(l, _)| l == label).map(|(_, op)| op)
+            direct_ops(c, d).into_iter().find(|(l, _)| label_matches(l, label)).map(|(_, op)| op)
         };
         if let Some(leaf) = leaf {
             let mut chain = vec![leaf];
@@ -320,6 +621,9 @@ pub fn audit(c: &Checked) -> Audit {
     let r = &c.resolved;
     let digests = hash::digest_program(r);
     let used_params = adt_used_params(c);
+    let guarded_defs = compute_guarded_defs(r);
+    let debug_trace_defs = compute_debug_trace_defs(r);
+    let may_trap_defs = compute_may_trap_defs(c);
     let mut entries = Vec::new();
     for d in user_defs(c) {
         if !is_fn(r, d) {
@@ -329,6 +633,18 @@ pub fn audit(c: &Checked) -> Audit {
         let chains = |ls: &[String]| ls.iter().map(|l| (l.clone(), provenance(c, d, l, &used_params))).collect();
         let (latent, latent_polymorphic) = latent_effects(c, d, &used_params);
         let (provenance, latent_provenance) = (chains(&effects), chains(&latent));
+        let may_div = effects.iter().any(|l| l == crate::types::DIVERGE)
+            || c.typed.div_reasons.contains_key(&d)
+            || c.div.contains_key(&crate::totality::DivKey::Def(d));
+        let termination = if may_div {
+            "may-diverge".to_string()
+        } else if guarded_defs.contains(&d) {
+            "guarded".to_string()
+        } else {
+            "proved".to_string()
+        };
+        let sinks = leaf_sinks(c, d, &effects, &latent, &used_params);
+        let host_intercepts = intercepts_host(c, d);
         entries.push(AuditEntry {
             def: d,
             name: r.def(d).name.clone(),
@@ -340,7 +656,13 @@ pub fn audit(c: &Checked) -> Audit {
             latent_effects: latent,
             latent_polymorphic,
             latent_provenance,
+            termination,
+            may_trap: may_trap_defs.contains(&d),
+            debug_trace: debug_trace_defs.contains(&d),
+            leaf_sinks: sinks,
+            intercepts_host: host_intercepts,
             digest: digests.def_digest(d).to_string(),
+            dep_digest: digests.dep_digest(d).to_string(),
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -349,7 +671,14 @@ pub fn audit(c: &Checked) -> Audit {
         Some(ValueRef::Def(m)) => row_of(c, *m).map(|(l, _)| l).unwrap_or_default(),
         _ => vec![],
     };
-    Audit { file: c.sources.get(c.entry).name.clone(), entries, program }
+    let entry_file = c.sources.get(c.entry);
+    Audit {
+        file: entry_file.name.clone(),
+        source_digest: entry_file.sha256_digest().to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        entries,
+        program,
+    }
 }
 
 fn provenance_json(p: &[(String, Vec<String>)]) -> Json {
@@ -359,6 +688,7 @@ fn provenance_json(p: &[(String, Vec<String>)]) -> Json {
 impl Audit {
     pub fn render(&self) -> String {
         let mut out = format!("capability audit: {}\n", self.file);
+        out.push_str(&format!("source digest: {} (ker {})\n", self.source_digest, self.tool_version));
         if self.program.is_empty() {
             out.push_str("program (main) needs: nothing\n\n");
         } else {
@@ -392,6 +722,14 @@ impl Audit {
                 s
             };
             out.push_str(&format!("  {:width$}  {}\n", e.name, caps, width = width));
+            let dt = if e.debug_trace { ", debug_trace: true" } else { "" };
+            out.push_str(&format!("  {:width$}    termination: {}, may_trap: {}{}\n", "", e.termination, e.may_trap, dt, width = width));
+            if !e.leaf_sinks.is_empty() {
+                out.push_str(&format!("  {:width$}    leaf sinks: {}\n", "", e.leaf_sinks.join(", "), width = width));
+            }
+            if !e.intercepts_host.is_empty() {
+                out.push_str(&format!("  {:width$}    intercepts host: {}\n", "", e.intercepts_host.join(", "), width = width));
+            }
             for (l, chain) in &e.provenance {
                 out.push_str(&format!("  {:width$}    {}: {}\n", "", l, chain.join(" -> "), width = width));
             }
@@ -406,7 +744,9 @@ impl Audit {
         Json::obj()
             .with("schema_version", crate::diag::SCHEMA_VERSION)
             .with("tool", "ker audit")
+            .with("tool_version", self.tool_version.as_str())
             .with("file", self.file.as_str())
+            .with("source_digest", self.source_digest.as_str())
             .with("program", self.program.clone())
             .with(
                 "definitions",
@@ -424,7 +764,13 @@ impl Audit {
                                 .with("latent_effects", e.latent_effects.clone())
                                 .with("latent_polymorphic", e.latent_polymorphic)
                                 .with("latent_provenance", provenance_json(&e.latent_provenance))
+                                .with("termination", e.termination.as_str())
+                                .with("may_trap", e.may_trap)
+                                .with("debug_trace", e.debug_trace)
+                                .with("leaf_sinks", e.leaf_sinks.clone())
+                                .with("intercepts_host", e.intercepts_host.clone())
                                 .with("digest", e.digest.as_str())
+                                .with("dep_digest", e.dep_digest.as_str())
                         })
                         .collect(),
                 ),

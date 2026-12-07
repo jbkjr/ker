@@ -1,126 +1,190 @@
-# Welcome to Ker — A Zero-Jargon Guide (for Python & Math Folks)
+# Ker Tutorial — Day-1 Guide for Python & ML Engineers
 
-Ker (named after mathematical $\ker f$ and "small trusted kernel") is designed to feel as approachable as Python on Day 1, while quietly giving you mathematical certainty, capability security, AI-agent superpowers, and C-tier native speed whenever you need them.
+Ker is a compiled functional programming language designed so you get **Python-like clarity, strong static guarantees, and C-level native speed** without choosing between them. Values are immutable by default, side effects appear right in function signatures, and ordinary loops and local variables work naturally without borrow-checker annotations.
 
-You unlock Ker in **four gentle layers** — you never have to learn Layer 3 just to write a Day-1 script.
+> **Quick command map:** `ker run file.ker` runs a program, `ker check file.ker` checks types/effects/contracts, `ker test file.ker` runs unit tests and property tests, `ker fmt file.ker` formats code canonically, `ker audit file.ker` lists every side effect and capability a program can use, and `ker repl` starts an interactive session.
 
 ---
 
-## Layer 1 (Day 1): Clean Math & Python-Friendly Basics
+## 1. Functions, Values, and Basic Types
 
-No imports, no classes, no ceremony. Types are inferred for ordinary functions, and pipelines (`|>`) read left-to-right just like chaining transformations on data:
+Primitive types: `Int` (64-bit signed, traps on overflow; also `I8`/`I16`/`I32`/`U8`/`U16`/`U32`/`U64`), `Float` (IEEE-754 64-bit; also `F32`), `Bool`, `String` (UTF-8), `Bytes`, `Unit` (`()`).
 
 ```ker
-fn square(x) = x * x
-
-fn total(xs) = fold(xs, 0, fn(acc, x) { acc + x })
-
-fn sum_of_squares(xs) {
-  xs |> map(square) |> total
-}
+fn square(x: Float) -> Float = x * x
 
 fn main() ! Console {
-  let nums = [1, 2, 3, 4, 5]
-  println("Sum of squares: " ++ show(sum_of_squares(nums)))
+  let y = square(3.5)
+  println("3.5^2 = {y:.2f}")
 }
 ```
 
-**Notice two small, intentional differences from Python:**
-1. **No silent `Int` division traps:** `Int` has `quot(a, b)` and `rem(a, b)`, while `/` is for `Float` (because $\mathbb{Z}$ isn't a field!). If you forget and write `5 / 2`, Ker explains it in plain English and suggests `quot(5, 2)` or `to_float(5) / to_float(2)`.
-2. **Checked math:** Integer overflow traps cleanly instead of silently wrapping around into a security bug.
+### Key Day-1 rules (and differences from Python)
+- **Statements:** Newlines end statements (`;` is optional for multiple statements on one line). Blocks use `{ ... }`, and the final expression is the block's value. Discarding a non-`Unit` expression is a compile error — write `let _ = expr` if you genuinely want to discard a result.
+- **Booleans:** `and`, `or`, `not` (with `==`, `!=`, `<`, `<=`, `>`, `>=`).
+- **Division & modulo:** `/` is real (`Float`) division. Dividing `Int` by `Int` with `/` is a compile error — write `floor_div(a, b)` for Python-style floored integer division (or `quot(a, b)` for truncation toward zero), or `to_float(a) / to_float(b)`. `%` is Python-style floored modulo (`-1 % 5 == 4`).
+- **Comments:** `// line comment` and `/// doc comment`. Writing `a // 2` triggers a helpful lint warning in case you meant `floor_div(a, 2)`.
+- **String length:** `len(s)` returns the **$O(1)$ UTF-8 byte length** (so `len("héllo") == 6`). For Unicode characters, use `str::char_len(s)` or `for ch in str::chars(s)`.
+- **Strings, raw strings, and interpolation:**
+  - `"{name}: {loss:.4f}"` interpolates expressions with Python format specs (`.4f`, `04d`, `>10`, `.2e`, `.1%`).
+  - Escape literal braces with `{{` and `}}`.
+  - Use raw strings `r"\d{4}"` or `r#"say "hi""#` for regexes and literal strings (no escapes, no interpolation). A bare literal like `"{4}"` inside a normal string is a compile error (`E_INTERP_LITERAL`) so regex quantifiers never silently interpolate.
 
 ---
 
-## Layer 2 (Day 2): Data Shapes Without `None` Crashes
+## 2. Structs, Records, Sum Types (`type`), and Pattern Matching
 
-Instead of juggling `None`, fragile dicts, and runtime `AttributeError`s, you describe exact data shapes with `type` and unpack them with `match`:
+Structs and structural records use **`:`** everywhere (declarations, literals, updates, and patterns):
 
 ```ker
-type Shape = Circle(Float) | Rect(Float, Float)
+struct Point {
+  x: Float,
+  y: Float,
+}
 
-fn area(s: Shape) -> Float {
+type Shape =
+  | Circle { radius: Float }
+  | Rect { width: Float, height: Float }
+
+total fn area(s: Shape) -> Float {
   match s {
-    Circle(r)  => 3.141592653589793 * r * r,
-    Rect(w, h) => w * h,
+    Circle { radius } => 3.141592653589793 * radius * radius,
+    Rect { width, height } => width * height,
   }
 }
 ```
 
-If you add `Triangle(Float, Float)` later and forget to update `area`, **Ker catches it before your code ever runs** and tells you the exact missing case (`Triangle(_, _)`).
+- **Construction & update:** `Point { x: 1.0, y: 2.0 }`, shorthand `Point { x, y }`, immutable copy-with-update `Point { ..p, x: 5.0 }` (or `{ ..r, x: 5.0 }` for anonymous records `{ x: 1.0, y: 2.0 }`).
+- **Methods:** Any function in `Point`'s module taking `Point` first can be called with dot syntax: `p.norm()`.
+- **Encapsulation (`opaque`):** `pub opaque struct Secret { ... }` hides fields outside its module and does **not** auto-derive `Eq`/`Ord`/`Show`. The owning module opts in via `derive(Eq, Show)` or an explicit `impl`.
 
 ---
 
-## Layer 3 (Week 1): Effects — Safe Side Effects & Effortless Testing
+## 3. Local `var`, Loops, and Value Semantics
 
-In Python, *any* function can secretly print, read your SSH keys, roll random numbers, or call the internet. In Ker, functions are **pure by default**. Any side effect appears right in the signature after `!`:
+Everything in Ker has **value semantics** (no surprise aliasing bugs), yet updating local state in loops looks familiar:
 
 ```ker
-effect Store {
-  load(key: String) -> Int
-  save(key: String, value: Int) -> Unit
-}
-
-effect Fail { fail(msg: String) -> a }
-
-// Guaranteed: this function can ONLY talk to Store and Fail.
-// It mathematically CANNOT touch files, the network, or the clock.
-fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
-  requires amount > 0
-{
-  save(from, load(from) - amount)
-  save(to, load(to) + amount)
-  if load(from) < 0 { fail("overdraft: " ++ from) }
+total fn sum_squares(n: Int) -> Int {
+  var total = 0
+  for i in range(0, n) {
+    total += i * i
+  }
+  total
 }
 ```
 
-Think of `handle` as a supercharged Python `with` + `try/except`: you decide *how* an effect runs. Want to test `transfer` against a pure in-memory dictionary with zero mocks or databases? Swap the handler:
+- `var x = init` declares a block-local mutable binding; `=`, `+=`, `-=`, `*=`, `/=` work as expected.
+- Nested field and index updates work directly on `var` bindings: `cfg.port = 8080`, `grid[i][j] = v`, `particles[i].pos.x += dx`. Under the hood, Ker updates uniquely-owned values **in place** (zero copy via Perceus FBIP) and copies only when another variable still holds a snapshot!
+- **Snapshot semantics for `for` loops:** `for x in xs { xs = xs.push(x) }` iterates over the snapshot of `xs` taken when the loop began.
+- **Closures vs `with`:** Lambdas (`fn(x) { ... }`) capture a read-only snapshot of outer `var`s. Inside `with` continuations (Section 5), mutating an outer `var` and using `return`/`break`/`continue` work naturally.
+
+---
+
+## 4. Collections: `Array`, `Dict`, and `SortedDict`
+
+Square brackets `[...]` are for collections (arrays and dicts); curly braces `{...}` are for blocks, structs, and records:
+
+| Collection | Literal | Ordering | Notes |
+|---|---|---|---|
+| `Array[a]` | `[1, 2, 3]` | Index `0..len-1` | Contiguous COW buffer; negative index is an error (`xs.last()`) |
+| `Dict[k, v]` | `["a": 1, "b": 2]`, empty `[:]` | **Insertion order** (like Python 3.7+) | Deterministic iteration, HashDoS-resistant, `Eq` is order-independent |
+| `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order** | `range(lo, hi)`, `min_entry()`, `max_entry()`, canonical `Eq`/`Ord`/`Show`, usable as map key |
 
 ```ker
-use std::map
+fn demo_dicts() -> Dict[String, Int] {
+  let scores = ["alice": 95, "bob": 88]
+  var counts: Dict[String, Int] = [:]
+  counts["alice"] = scores.find_or("alice", 0) + 1
+  counts
+}
+```
 
-fn in_memory(
-  bank0: map::Map[String, Int],
-  body: () -> a ! {Store | e},
-) -> (a, map::Map[String, Int]) ! e {
-  handle body() state bank = bank0 {
-    return(x) => (x, bank),
-    load(k) => resume(map::find_or(bank, k, 0)),
-    save(k, v) => {
-      bank = map::insert(bank, k, v) // update the state, then resume
+- **Float keys (`-0.0` and `NaN`):** `==` and `<` on `Float` obey IEEE-754 (`NaN != NaN`), while `Ord[Float]::cmp` (used by `Dict`, `SortedDict`, and `sort`) uses NumPy total order (`-0.0` equivalent to `+0.0`, all `NaN`s equal and sorted last, preserving the first-inserted key representative).
+- **Sets:** `Set[k]` (insertion-ordered) and `SortedSet[k]` (sorted).
+
+---
+
+## 5. Effects, `with`, Capabilities, and Errors (`Throw` + `?`)
+
+Side effects appear after `!` in a function's signature. Single effects don't need braces:
+
+```ker
+fn greet(name: String) ! Stdout {
+  println("hi {name}")
+}
+```
+
+If a function has no `! ...` clause, it is **pure** — guaranteed to perform no I/O, throw no unhandled errors, and access no ambient state.
+
+### Typed errors with `Throw`, `?`, and `attempt`
+- `?` turns `Result[a, e]` into `a ! Throw[e]`.
+- When a function declares `Throw[Error]`, any `Throw[t]` inside its body where `ToError[t]` is implemented converts automatically at the function boundary.
+- `with attempt()` is the exact inverse of `?`: it converts `Throw[e]` back into `Result[a, e]`.
+- Unhandled `Throw` in `main` prints a clean error message and exits with code **`1`** (fatal traps like out-of-bounds or overflow exit with **`3`**).
+
+```ker
+fn check_port(n: Int) -> Result[Int, String] {
+  if n > 0 and n < 65536 { Ok(n) } else { Err("invalid port") }
+}
+
+fn load_port(n: Int) -> Int ! Throw[Error] {
+  check_port(n)?
+}
+
+fn try_load(n: Int) -> Result[Int, Error] {
+  with attempt()
+  load_port(n)
+}
+```
+
+### Handling effects & scoped capabilities
+Handlers rhyme with `match`, and `with` flattens nested callbacks cleanly:
+
+```ker
+effect Meter {
+  tail tick() -> Unit
+}
+
+total fn counted(body: () -> a ! {Meter | e}) -> (a, Int) ! e {
+  handle body() state n = 0 {
+    return(x) => (x, n),
+    tick() => {
+      n += 1
       resume()
-    }
+    },
   }
+}
+
+fn run_demo() -> (Int, Int) {
+  with counted()
+  tick()
+  tick()
+  42
 }
 ```
 
-Even better: **tests in Ker are deterministic by typing.** If you write a `test` block and forget to handle `Rand`, `Clock`, or `FS`, it won't even compile—making flaky tests structurally impossible.
+- **`finally => cleanup()`** runs deterministically on normal return, abort/`Throw`, or cancellation, with the handler's `state` variable directly in scope.
+- **Scoped capabilities (`cap effect`):** `with dir <- fs::open_read_dir("./data")` mints a confined handle (`dir.read_at(path)`, `dir.list_at(".")`) enforced by the OS kernel (`openat2` / dirfd traversal) so code holding `dir` can never escape `./data` via `..` or symlinks.
 
 ---
 
-## Layer 4 (Power Mode): Mathematician & AI-Agent Superpowers
+## 6. Contracts, Totality, and Testing
 
-### 1. One Probabilistic Model, Two Inference Algorithms (Just Swap Handlers!)
-Because handlers can resume a computation *more than once*, a 5-line Bayesian network runs through **exact mathematical enumeration** AND **seeded Monte Carlo sampling** without changing the model:
+- **`requires` / `ensures` / `invariant`:** Non-recursive $O(1)$ pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound automatically inside `ensures`, and remains an ordinary variable name everywhere else!).
+- **`spec requires` / `spec ensures` / `spec invariant`:** Arbitrary (even recursive) specifications checked in `ker test`, `ker prop`, and debug builds, erased in `--release`.
+- **`total fn`:** Guarantees termination (structural recursion or `decreases` measure) and forbids hidden divergence. Performance assertions use `@fbip`, `@tco`, and `@kernel`.
+- **First-class `test` and `prop`:**
 
 ```ker
-effect Dist {
-  flip(p: Float) -> Bool
-  reject() -> a
+total fn abs_val(x: Int) -> Int
+  ensures result >= 0
+{
+  if x < 0 { 0 - x } else { x }
 }
 
-fn model() -> Bool ! Dist {
-  let rain = flip(0.2)
-  let sprinkler = flip(if rain { 0.01 } else { 0.4 })
-  let p_wet = if sprinkler and rain { 0.99 } else if sprinkler { 0.9 } else if rain { 0.8 } else { 0.0 }
-  if flip(p_wet) { rain } else { reject() }
+test "abs_val basic" {
+  assert abs_val(-5) == 5
+  assert abs_val(0) == 0
 }
 ```
-
-### 2. Contracts, Property Tests & Typed Holes (`?blank`)
-* Add `requires` / `ensures` to check mathematical invariants automatically.
-* Add `prop "name" (xs: Array[Int]) { ... }` to automatically fuzz-test properties and shrink counterexamples to the smallest failing input.
-* Stuck in the middle of an expression? Write `?todo`, run `ker check --json`, and Ker hands you (or your AI agent) the exact required type, allowed effects, and ranked in-scope expressions that fit!
-
-### 3. Security Audit & Native Speed for Free
-* `ker audit file.ker` prints the exact capability manifest of every function (proving which parts of your codebase are 100% pure and sealed off from `FS`/`Console`/`Rand`).
-* `ker build file.ker` compiles immutable Ker code down to native machine code (`clang -O3`) where uniquely owned lists and trees are **secretly reused in place**—giving you C-level speed with zero tracing-GC pauses and zero borrow-checker fights.

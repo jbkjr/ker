@@ -212,8 +212,8 @@ fn typed_hole_example_checks_with_a_ranked_hole_and_cannot_run_or_build() {
     assert_eq!(jstr(first, "expr"), "acc");
     assert_eq!(code(&ker(&["fmt", "--check", path])), 0);
     let o = ker(&["test", path]);
-    assert_eq!(code(&o), 0);
-    assert!(stdout(&o).contains("0 passed, 0 failed"), "{}", stdout(&o));
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).contains("?base_case"), "{}", stderr(&o));
     let o = ker(&["run", path]);
     assert_eq!(code(&o), 1);
     assert!(stderr(&o).contains("has no `main` function to run"), "{}", stderr(&o));
@@ -986,8 +986,13 @@ fn c3_native_options_imply_native_and_bad_arguments_are_usage_errors() {
     assert_eq!(code(&o), 1, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).is_empty(), "{}", stdout(&o));
     assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
-    // --opt alone also selects native (and falls back with a note).
+    // --opt alone also selects native and fails loudly unless --allow-eval-fallback is passed.
     let o = ker_in(&dir.0, &["run", "--opt", "1", "multi.ker"]);
+    assert_eq!(code(&o), 1, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("--allow-eval-fallback"), "{}", stderr(&o));
+    // With --allow-eval-fallback, native falls back to the reference evaluator with a note.
+    let o = ker_in(&dir.0, &["run", "--opt", "1", "--allow-eval-fallback", "multi.ker"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stderr(&o).contains("falling back to the reference evaluator"), "{}", stderr(&o));
     assert_eq!(stdout(&o), "[1, 2]\n");
