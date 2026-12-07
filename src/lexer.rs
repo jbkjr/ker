@@ -2,11 +2,11 @@
 //! or one trivia item (whitespace, `//` comment, `///` doc comment), so the
 //! formatter can preserve comments.
 //!
-//! v0.2a hard keywords add `for`, `while`, `break`, `continue` and `var`.
-//! The rest of the v0.2a vocabulary is contextual (see
+//! v0.2a hard keywords add `for`, `while`, `break`, `continue`, `var`, `in`,
+//! `as` and `struct`. The rest of the v0.2a vocabulary is contextual (see
 //! [`CONTEXTUAL_KEYWORDS`]): those words stay ordinary identifiers (`total`,
-//! `state`, `row`, `abort`, `in`, ... are common variable and operation
-//! names) and the parser recognizes them only where they cannot be one.
+//! `state`, `row`, `abort`, `tail`, ...) and the parser recognizes them only
+//! where they cannot be one.
 
 use crate::diag::Diagnostic;
 use crate::span::{SourceId, Span};
@@ -44,16 +44,19 @@ pub enum Kw {
     Break,
     Continue,
     Var,
+    In,
+    As,
+    Struct,
 }
 
 /// Words the parser treats as keywords only in specific positions:
-/// `in` (after a `for` pattern), `state`/`as` (handler head), `finally`
-/// (handler clause), `fun`/`ctl`/`abort`/`multi` (operation modifiers),
-/// `spec` (before `requires`/`ensures`), `invariant`/`derive` (after a
-/// `struct`/`type`), `total` (`@total`, `total (a) -> b`), `cap`
-/// (`cap effect`), `struct` and `row` (item starts) and `pkg` (`pub(pkg)`).
+/// `state` (handler head), `finally` (handler clause), `tail`/`abort`/`multi`
+/// (operation modifiers), `spec` (before `requires`/`ensures`/`invariant`),
+/// `invariant`/`derive` (after a `struct`/`type`), `total` (`@total`,
+/// `total (a) -> b`), `cap` (`cap effect`), `row` (item start) and `pkg`
+/// (`pub(pkg)`).
 pub const CONTEXTUAL_KEYWORDS: &[&str] =
-    &["in", "state", "as", "finally", "fun", "ctl", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "struct", "row", "pkg"];
+    &["state", "finally", "tail", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "row", "pkg"];
 
 impl Kw {
     pub fn from_str(s: &str) -> Option<Kw> {
@@ -89,6 +92,9 @@ impl Kw {
             "break" => Kw::Break,
             "continue" => Kw::Continue,
             "var" => Kw::Var,
+            "in" => Kw::In,
+            "as" => Kw::As,
+            "struct" => Kw::Struct,
             _ => return None,
         })
     }
@@ -126,6 +132,9 @@ impl Kw {
             Kw::Break => "break",
             Kw::Continue => "continue",
             Kw::Var => "var",
+            Kw::In => "in",
+            Kw::As => "as",
+            Kw::Struct => "struct",
         }
     }
 }
@@ -365,6 +374,42 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
             out.trivia.push(Trivia { kind, span: Span::new(start, i) });
             out.comments.push(Comment { doc, text, span: Span::new(start, start + src[start..i].trim_end_matches('\r').len()) });
             continue;
+        }
+        // Raw strings: `r"..."` or `r#"..."#` (no escapes, no interpolation).
+        if c == b'r' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (i + 1);
+                let content_start = j + 1;
+                i = content_start;
+                let mut closed = false;
+                let mut content_end = bytes.len();
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut k = 0;
+                        while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            content_end = i;
+                            i = i + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    let ch = src[i..].chars().next().unwrap_or('\u{fffd}');
+                    i += ch.len_utf8();
+                }
+                let span = Span::new(start, i);
+                if !closed {
+                    err(&mut out, span, "This raw string is missing its closing delimiter.".into());
+                }
+                out.tokens.push(Token { tok: Tok::Str(src[content_start..content_end].to_string()), span });
+                continue;
+            }
         }
         // Identifiers and keywords.
         if c.is_ascii_alphabetic() || c == b'_' {

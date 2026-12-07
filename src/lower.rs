@@ -1141,6 +1141,11 @@ impl<'r> Lowerer<'r> {
                 let ty = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::Record(fs), ty, b)
             }
+            ExprKind::BraceEq { name, value, .. } => {
+                let a = self.atom(cx, value, b);
+                let ty = self.ety(cx, e);
+                self.bind_rhs(cx, IrRhs::Record(vec![(name.clone(), a)]), ty, b)
+            }
             ExprKind::RecordUpdate(base, fields) => {
                 let a = self.atom(cx, base, b);
                 let mut fs: Vec<(String, Atom)> = fields.iter().map(|f| (f.name.clone(), self.atom(cx, &f.value, b))).collect();
@@ -1172,7 +1177,8 @@ impl<'r> Lowerer<'r> {
             | ExprKind::Return(_)
             | ExprKind::Try(_)
             | ExprKind::Placeholder
-            | ExprKind::StructLit { .. } => {
+            | ExprKind::StructLit { .. }
+            | ExprKind::Dict(_) => {
                 unreachable!("v0.2a expression reached lowering; resolve rejects it with E_UNSUPPORTED_V02A")
             }
             ExprKind::Resume(args) => {
@@ -2044,7 +2050,17 @@ fn rc_block(b: &Block, stored: &mut bool) -> usize {
     for (i, s) in b.stmts.iter().enumerate() {
         n += match s {
             Stmt::Let { value, .. } | Stmt::Var { value, .. } => rc_expr(value, stored),
-            Stmt::Assign { target, value, .. } => target.indices.iter().map(|i| rc_expr(i, stored)).sum::<usize>() + rc_expr(value, stored),
+            Stmt::Assign { target, value, .. } => {
+                target
+                    .segs
+                    .iter()
+                    .filter_map(|seg| match seg {
+                        PlaceSeg::Index(i) => Some(rc_expr(i, stored)),
+                        PlaceSeg::Field(..) => None,
+                    })
+                    .sum::<usize>()
+                    + rc_expr(value, stored)
+            }
             Stmt::With { expr, .. } => {
                 // The rest of the block becomes a lambda handed to `expr`,
                 // which may call it any number of times (or keep it): a

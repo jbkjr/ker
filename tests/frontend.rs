@@ -665,7 +665,7 @@ fn accepts(src: &str) -> Checked {
 
 #[test]
 fn a1_extra_trait_method_type_params_are_rigid_in_impls() {
-    let trait_src = "type Box = Boxed\ntrait Pick[a] { pick(x: a, y: b) -> b, }\n";
+    let trait_src = "type Box = Boxed\ntrait Pick[a] { fn pick(x: a, y: b) -> b }\n";
     rejects(&format!("{}impl Pick[Box] {{ fn pick(x, y) {{ 1 }} }}\nfn main() -> Bool {{ pick(Boxed, false) }}\n", trait_src), "E_TYPE_MISMATCH");
     let ok = accepts(&format!("{}impl Pick[Box] {{ fn pick(x, y) {{ y }} }}\nfn main() -> Bool {{ pick(Boxed, false) }}\nfn n() -> Int {{ pick(Boxed, 42) }}\n", trait_src));
     lower_ok(&ok);
@@ -736,9 +736,9 @@ fn a10_decreases_cannot_be_bypassed_by_first_class_or_local_calls() {
 
 #[test]
 fn a11_record_headed_impls_dispatch_on_exact_labels() {
-    let c = accepts("trait Pick[a] { pick(x: a) -> Int, }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n");
+    let c = accepts("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n");
     lower_ok(&c);
-    rejects("trait Pick[a] { pick(x: a) -> Int, }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_COHERENCE");
+    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_COHERENCE");
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn c1_cyclic_top_level_constants_are_rejected_statically() {
         "let a: Int = b + 1\nlet b: Int = a\n",
         "let a: Int = f()\nfn f() -> Int { a }\n",
         "let a: Int = g(1)\nfn g(x: Int) -> Int { let h = fn(y: Int) { y + a }; h(x) }\n",
-        "type Box = Boxed\ntrait Get[t] { get(x: t) -> Int, }\nimpl Get[Box] { fn get(x) { a + 1 } }\nlet a: Int = get(Boxed)\n",
+        "type Box = Boxed\ntrait Get[t] { fn get(x: t) -> Int }\nimpl Get[Box] { fn get(x) { a + 1 } }\nlet a: Int = get(Boxed)\n",
     ] {
         rejects(src, "E_CYCLIC_CONSTANT");
     }

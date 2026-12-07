@@ -38,20 +38,20 @@ pub effect Rand {
 
 /// Number-like types: `+`, `-`, `*` and unary `-`.
 pub trait Num[a] {
-  @total add(x: a, y: a) -> a,
-  @total sub(x: a, y: a) -> a,
-  @total mul(x: a, y: a) -> a,
-  @total neg(x: a) -> a,
+  @total fn add(x: a, y: a) -> a
+  @total fn sub(x: a, y: a) -> a
+  @total fn mul(x: a, y: a) -> a
+  @total fn neg(x: a) -> a
 }
 
 /// Types with real division: `/`.
 pub trait Real[a] {
-  @total div(x: a, y: a) -> a,
+  @total fn div(x: a, y: a) -> a
 }
 
 /// Types that can be joined with `++`.
 pub trait Concat[a] {
-  @total concat(x: a, y: a) -> a,
+  @total fn concat(x: a, y: a) -> a
 }
 
 impl Num[Array[a]] where Num[a] {

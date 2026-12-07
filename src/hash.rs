@@ -275,7 +275,7 @@ impl<'r> Enc<'r> {
         }
     }
 
-    fn derives_invariants(&mut self, derives: &[Path], invariants: &[Expr]) {
+    fn derives_invariants(&mut self, derives: &[Path], invariants: &[Invariant]) {
         if !derives.is_empty() {
             self.tag("derive");
             let mut names: Vec<String> = derives.iter().map(|p| p.to_text()).collect();
@@ -288,8 +288,9 @@ impl<'r> Enc<'r> {
         if !invariants.is_empty() {
             self.tag("invariant");
             self.n(invariants.len() as u64);
-            for e in invariants {
-                self.expr(e);
+            for inv in invariants {
+                self.n(inv.is_spec as u64);
+                self.expr(&inv.expr);
             }
         }
     }
@@ -572,9 +573,18 @@ impl<'r> Enc<'r> {
                     self.tag("assign");
                     self.s(op.map(|o| o.as_str()).unwrap_or("="));
                     self.place(target);
-                    self.n(target.indices.len() as u64);
-                    for i in &target.indices {
-                        self.expr(i);
+                    self.n(target.segs.len() as u64);
+                    for seg in &target.segs {
+                        match seg {
+                            PlaceSeg::Field(name, _) => {
+                                self.tag("f");
+                                self.s(name);
+                            }
+                            PlaceSeg::Index(i) => {
+                                self.tag("i");
+                                self.expr(i);
+                            }
+                        }
                     }
                     self.expr(value);
                 }
@@ -816,8 +826,9 @@ impl<'r> Enc<'r> {
                             self.tag("lit");
                             self.s(s);
                         }
-                        InterpPart::Expr(x) => {
+                        InterpPart::Expr { expr: x, spec } => {
                             self.tag("expr");
+                            self.s(spec.as_deref().unwrap_or(""));
                             self.expr(x);
                         }
                     }
@@ -866,6 +877,19 @@ impl<'r> Enc<'r> {
                     self.s(&f.name);
                     self.expr(&f.value);
                 }
+            }
+            ExprKind::Dict(entries) => {
+                self.tag("dict");
+                self.n(entries.len() as u64);
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
+                }
+            }
+            ExprKind::BraceEq { name, value, .. } => {
+                self.tag("brace_eq");
+                self.s(name);
+                self.expr(value);
             }
             ExprKind::Resume(args) => {
                 self.tag("resume");

@@ -149,12 +149,12 @@ fn field_def_to_string(f: &FieldDef) -> String {
     format!("{}: {}", f.name, type_to_string(&f.ty))
 }
 
-/// ` derive (A, B)` or `""`.
+/// ` derive(A, B)` or `""`.
 fn derive_text(derives: &[Path]) -> String {
     if derives.is_empty() {
         return String::new();
     }
-    format!(" derive ({})", derives.iter().map(|p| p.to_text()).collect::<Vec<_>>().join(", "))
+    format!(" derive({})", derives.iter().map(|p| p.to_text()).collect::<Vec<_>>().join(", "))
 }
 
 const INLINE_BLOCK_MAX: usize = 60;
@@ -418,8 +418,8 @@ impl<'a> Printer<'a> {
                         self.bound(b);
                     }
                 }
-                if t.assoc_types.is_empty() && t.methods.iter().all(|m| m.default_body.is_none()) {
-                    self.op_list(&t.methods, item.span.end);
+                if t.assoc_types.is_empty() && t.methods.is_empty() && !self.has_comment_in(self.last_end, item.span.end) {
+                    self.w(" {}");
                 } else {
                     self.w(" {");
                     self.indent += 2;
@@ -428,26 +428,19 @@ impl<'a> Printer<'a> {
                         self.newline();
                         self.w("type ");
                         self.w(n);
-                        self.w(";");
-                        self.trailing_comment(sp.end + 1);
+                        self.trailing_comment(sp.end);
                     }
                     for m in &t.methods {
                         self.comments_before(m.span.start);
                         self.newline();
-                        match &m.default_body {
-                            Some(b) => {
-                                self.w("fn ");
-                                self.op_sig(m);
-                                self.w(" ");
-                                self.block_multiline(b);
-                                self.trailing_comment(m.span.end);
-                            }
-                            None => {
-                                self.op_sig(m);
-                                self.w(",");
-                                self.trailing_comment(m.span.end + 1);
-                            }
+                        self.attrs(&m.attrs);
+                        self.w("fn ");
+                        self.op_sig_body(m);
+                        if let Some(b) = &m.default_body {
+                            self.w(" ");
+                            self.block_multiline(b);
                         }
+                        self.trailing_comment(m.span.end);
                     }
                     self.comments_before(item.span.end);
                     self.indent -= 2;
@@ -525,7 +518,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn invariants(&mut self, invs: &[Expr]) {
+    fn invariants(&mut self, invs: &[Invariant]) {
         if invs.is_empty() {
             return;
         }
@@ -533,8 +526,12 @@ impl<'a> Printer<'a> {
         for inv in invs {
             self.comments_before(inv.span.start);
             self.newline();
-            self.w("invariant ");
-            self.expr(inv, 0);
+            if inv.is_spec {
+                self.w("spec invariant ");
+            } else {
+                self.w("invariant ");
+            }
+            self.expr(&inv.expr, 0);
             self.trailing_comment(inv.span.end);
         }
         self.indent -= 2;
@@ -570,9 +567,16 @@ impl<'a> Printer<'a> {
     fn op_sig(&mut self, op: &OpSig) {
         self.attrs(&op.attrs);
         if let Some(m) = op.modifier {
-            self.w(m.as_str());
-            self.w(" ");
+            let s = m.as_str();
+            if !s.is_empty() {
+                self.w(s);
+                self.w(" ");
+            }
         }
+        self.op_sig_body(op);
+    }
+
+    fn op_sig_body(&mut self, op: &OpSig) {
         self.w(&op.name);
         self.w("(");
         for (i, (n, t)) in op.params.iter().enumerate() {
@@ -883,8 +887,14 @@ impl<'a> Printer<'a> {
             }
             Stmt::Assign { target, op, value, .. } => {
                 self.w(&target.name);
-                for idx in &target.indices {
-                    self.index(idx);
+                for seg in &target.segs {
+                    match seg {
+                        PlaceSeg::Field(name, _) => {
+                            self.w(".");
+                            self.w(name);
+                        }
+                        PlaceSeg::Index(idx) => self.index(idx),
+                    }
                 }
                 self.w(" ");
                 self.w(op.map(|o| o.as_str()).unwrap_or("="));
@@ -895,7 +905,9 @@ impl<'a> Printer<'a> {
             Stmt::Fn(f) => self.fn_decl(f),
             Stmt::Expr(e) => {
                 self.expr(e, 0);
-                self.w(";");
+                if !e.is_block_like() {
+                    self.w(";");
+                }
             }
         }
     }
@@ -987,13 +999,17 @@ impl<'a> Printer<'a> {
                 for part in parts {
                     match part {
                         InterpPart::Lit(l) => push_source_str(&mut s, l),
-                        InterpPart::Expr(x) => {
+                        InterpPart::Expr { expr: x, spec } => {
                             let inner = self.inline_expr(x);
                             s.push('{');
                             if inner.starts_with('{') {
                                 s.push(' ');
                             }
                             s.push_str(&inner);
+                            if let Some(sp) = spec {
+                                s.push(':');
+                                s.push_str(sp);
+                            }
                             s.push('}');
                         }
                     }
@@ -1042,6 +1058,29 @@ impl<'a> Printer<'a> {
                     }
                 }
                 self.field_inits(fields);
+                self.w(" }");
+            }
+            ExprKind::Dict(entries) => {
+                if entries.is_empty() {
+                    self.w("{:}");
+                    return;
+                }
+                self.w("{");
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.w(", ");
+                    }
+                    self.expr(k, 0);
+                    self.w(": ");
+                    self.expr(v, 0);
+                }
+                self.w("}");
+            }
+            ExprKind::BraceEq { name, value, .. } => {
+                self.w("{ ");
+                self.w(name);
+                self.w(" = ");
+                self.expr(value, 0);
                 self.w(" }");
             }
             ExprKind::Bool(b) => self.w(if *b { "true" } else { "false" }),

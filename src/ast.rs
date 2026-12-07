@@ -143,6 +143,14 @@ impl Path {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Invariant {
+    /// `spec invariant` (checked in test/debug only, erased in release, never assumed).
+    pub is_spec: bool,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub vis: Visibility,
     pub opaque: bool,
@@ -150,10 +158,10 @@ pub struct TypeDecl {
     pub name_span: Span,
     pub params: Vec<String>,
     pub variants: Vec<Variant>,
-    /// `derive (Eq, Show)`: any trait path; derivability is semantic.
+    /// `derive(Eq, Show)`: any trait path; derivability is semantic.
     pub derives: Vec<Path>,
-    /// `invariant expr` clauses.
-    pub invariants: Vec<Expr>,
+    /// `invariant expr` / `spec invariant expr` clauses.
+    pub invariants: Vec<Invariant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,7 +212,7 @@ impl VariantFields {
     }
 }
 
-/// `pub opaque struct Pair[a, b] { fst: a, snd: b } derive (Eq) invariant ...`.
+/// `pub opaque struct Pair[a, b] { fst: a, snd: b } derive(Eq) invariant ...`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructDecl {
     pub vis: Visibility,
@@ -214,7 +222,7 @@ pub struct StructDecl {
     pub params: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub derives: Vec<Path>,
-    pub invariants: Vec<Expr>,
+    pub invariants: Vec<Invariant>,
 }
 
 /// `pub row Console = {Stdout, Stderr, Stdin}`, `row MyRow[e] = {ReadFS | e}`.
@@ -247,24 +255,24 @@ pub struct EffectDecl {
     pub ops: Vec<OpSig>,
 }
 
-/// Effect operation modifier. A bare `op(...)` is `ctl`.
+/// Effect operation modifier. A bare `op(...)` is at-most-once (`Once`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpMod {
-    /// At-most-once (one-shot) control operation (the default).
-    Ctl,
-    /// Tail-resumptive.
-    Fun,
-    /// Unwinds to the handler; no `resume`.
+    /// At-most-once (one-shot) control operation (the default, written bare).
+    Once,
+    /// Tail-resumptive (`tail`).
+    Tail,
+    /// Unwinds to the handler; no `resume` (`abort`).
     Abort,
-    /// May resume more than once.
+    /// May resume more than once (`multi`).
     Multi,
 }
 
 impl OpMod {
     pub fn as_str(self) -> &'static str {
         match self {
-            OpMod::Ctl => "ctl",
-            OpMod::Fun => "fun",
+            OpMod::Once => "",
+            OpMod::Tail => "tail",
             OpMod::Abort => "abort",
             OpMod::Multi => "multi",
         }
@@ -279,7 +287,7 @@ pub struct OpSig {
     pub ret: TypeExpr,
     pub row: Option<RowExpr>,
     pub span: Span,
-    /// Explicit modifier as written (`None` = bare, which means `ctl`).
+    /// Explicit modifier as written (`None` = bare, which means `Once`).
     pub modifier: Option<OpMod>,
     pub attrs: Vec<Attr>,
     /// Default method body (traits only).
@@ -288,7 +296,7 @@ pub struct OpSig {
 
 impl OpSig {
     pub fn op_mod(&self) -> OpMod {
-        self.modifier.unwrap_or(OpMod::Ctl)
+        self.modifier.unwrap_or(OpMod::Once)
     }
 }
 
@@ -616,12 +624,18 @@ pub enum ExprKind {
     /// `Config { host, port = 80 }`, `Config { ..cfg, port = 8080 }`,
     /// `Rect { w = 1.0, h = 2.0 }`.
     StructLit { path: Path, base: Option<Box<Expr>>, fields: Vec<FieldInit> },
+    /// `{"a": 1, "b": 2}` or `{:}` (empty dict literal).
+    Dict(Vec<(Expr, Expr)>),
+    /// `{ x = e }` (no comma, no semicolon) directly after `=>` in a match arm
+    /// or handler clause: resolves to block assignment when `x` is an in-scope
+    /// `var`, otherwise to a 1-field record `{ x = e }`.
+    BraceEq { target_id: NodeId, name: String, name_span: Span, value: Box<Expr> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InterpPart {
     Lit(String),
-    Expr(Expr),
+    Expr { expr: Expr, spec: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -709,15 +723,23 @@ pub enum Stmt {
     Assign { target: Place, op: Option<AssignOp>, value: Expr, span: Span },
 }
 
-/// An assignable place: a `var` name followed by zero or more indices.
+/// One segment of an assignable place path: `.field` or `[idx]`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaceSeg {
+    Field(String, Span),
+    Index(Expr),
+}
+
+/// An assignable place: a `var` name followed by zero or more field/index segments
+/// (`x`, `xs[i]`, `cfg.port`, `q[i].pos.x`, `grid[i][j]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     /// Node id of the root variable reference (resolved like an `ExprKind::Var`).
     pub id: NodeId,
     pub name: String,
     pub name_span: Span,
-    /// `grid[i][j]` → `[i, j]`, outermost first.
-    pub indices: Vec<Expr>,
+    /// Outermost-to-innermost field/index segments (`q[i].pos.x` -> `[Index(i), Field("pos"), Field("x")]`).
+    pub segs: Vec<PlaceSeg>,
     pub span: Span,
 }
 
@@ -829,11 +851,17 @@ impl Pat {
 }
 
 impl Expr {
-    /// `if`, `match`, `handle` and blocks end a statement without `;`.
+    /// `if`, `match`, `handle`, loops and blocks end a statement without `;`.
     pub fn is_block_like(&self) -> bool {
         matches!(
             self.kind,
-            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Handle(..) | ExprKind::Block(_) | ExprKind::For { .. } | ExprKind::While { .. }
+            ExprKind::If(..)
+                | ExprKind::Match(..)
+                | ExprKind::Handle(..)
+                | ExprKind::Block(_)
+                | ExprKind::For { .. }
+                | ExprKind::While { .. }
+                | ExprKind::BraceEq { .. }
         )
     }
 

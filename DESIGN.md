@@ -110,7 +110,7 @@ effect Fail {
 }
 
 trait Area[t] {
-  area(x: t) -> Float,
+  fn area(x: t) -> Float
 }
 
 impl Area[Shape] {

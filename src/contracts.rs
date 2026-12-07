@@ -372,7 +372,11 @@ fn collect_local_fns<'a>(item: &'a Item, out: &mut HashMap<NodeId, &'a FnDecl>) 
                 }
                 Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, out),
                 Stmt::Assign { target, value, .. } => {
-                    target.indices.iter().for_each(|i| expr(i, out));
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            expr(i, out);
+                        }
+                    }
                     expr(value, out);
                 }
                 Stmt::With { expr: e, .. } | Stmt::Expr(e) => expr(e, out),
@@ -532,8 +536,10 @@ impl<'r> Prover<'r> {
                     env2.insert(*id, AV::Top);
                 }
                 Stmt::Assign { target, value, .. } => {
-                    for i in &target.indices {
-                        self.eval(i, env2);
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            self.eval(i, env2);
+                        }
                     }
                     self.eval(value, env2);
                     self.trap = true;
@@ -803,7 +809,9 @@ impl<'r> Prover<'r> {
             | ExprKind::Return(_)
             | ExprKind::Try(_)
             | ExprKind::Placeholder
-            | ExprKind::StructLit { .. } => {
+            | ExprKind::StructLit { .. }
+            | ExprKind::Dict(_)
+            | ExprKind::BraceEq { .. } => {
                 self.trap = true;
                 AV::Top
             }

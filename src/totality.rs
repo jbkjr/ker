@@ -131,7 +131,11 @@ fn collect_local(r: &Resolved, source: SourceId, b: &Block, out: &mut HashMap<Di
             }
             Stmt::Let { value, .. } | Stmt::Var { value, .. } => collect_local_expr(r, source, value, out),
             Stmt::Assign { target, value, .. } => {
-                target.indices.iter().for_each(|i| collect_local_expr(r, source, i, out));
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        collect_local_expr(r, source, i, out);
+                    }
+                }
                 collect_local_expr(r, source, value, out);
             }
             Stmt::With { expr, .. } => collect_local_expr(r, source, expr, out),
@@ -209,7 +213,7 @@ pub fn for_each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
         }
         ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter().for_each(|x| f(Child::Expr(x))),
         ExprKind::Interp(parts) => parts.iter().for_each(|p| {
-            if let InterpPart::Expr(x) = p {
+            if let InterpPart::Expr { expr: x, .. } = p {
                 f(Child::Expr(x))
             }
         }),
@@ -221,7 +225,13 @@ pub fn for_each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
             f(Child::Expr(cond));
             f(Child::Block(body));
         }
-        ExprKind::Return(Some(x)) | ExprKind::Try(x) => f(Child::Expr(x)),
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => f(Child::Expr(x)),
+        ExprKind::Dict(entries) => {
+            for (k, v) in entries {
+                f(Child::Expr(k));
+                f(Child::Expr(v));
+            }
+        }
         ExprKind::StructLit { base, fields, .. } => {
             if let Some(b) = base {
                 f(Child::Expr(b));
@@ -286,7 +296,7 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter().for_each(|x| visit_expr(x, f)),
         ExprKind::Interp(parts) => parts.iter().for_each(|p| {
-            if let InterpPart::Expr(x) = p {
+            if let InterpPart::Expr { expr: x, .. } = p {
                 visit_expr(x, f)
             }
         }),
@@ -298,7 +308,13 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(cond, f);
             visit_block(body, f);
         }
-        ExprKind::Return(Some(x)) | ExprKind::Try(x) => visit_expr(x, f),
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => visit_expr(x, f),
+        ExprKind::Dict(entries) => {
+            for (k, v) in entries {
+                visit_expr(k, f);
+                visit_expr(v, f);
+            }
+        }
         ExprKind::StructLit { base, fields, .. } => {
             if let Some(b) = base {
                 visit_expr(b, f);
@@ -314,7 +330,11 @@ pub fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
         match s {
             Stmt::Let { value, .. } | Stmt::Var { value, .. } => visit_expr(value, f),
             Stmt::Assign { target, value, .. } => {
-                target.indices.iter().for_each(|i| visit_expr(i, f));
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        visit_expr(i, f);
+                    }
+                }
                 visit_expr(value, f);
             }
             Stmt::With { expr, .. } => visit_expr(expr, f),
@@ -511,7 +531,11 @@ impl Walk<'_, '_> {
                 Stmt::With { expr, .. } => self.expr(expr, &env),
                 Stmt::Var { value, .. } => self.expr(value, &env),
                 Stmt::Assign { target, value, .. } => {
-                    target.indices.iter().for_each(|i| self.expr(i, &env));
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            self.expr(i, &env);
+                        }
+                    }
                     self.expr(value, &env);
                 }
                 Stmt::Fn(fd) => {
@@ -630,8 +654,14 @@ impl Walk<'_, '_> {
                         children.extend(fs.iter().map(|x| &x.value));
                     }
                     ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => children.extend(xs.iter()),
-                    ExprKind::Interp(parts) => children.extend(parts.iter().filter_map(|p| if let InterpPart::Expr(x) = p { Some(x) } else { None })),
-                    ExprKind::Return(Some(x)) | ExprKind::Try(x) => children.push(x),
+                    ExprKind::Interp(parts) => children.extend(parts.iter().filter_map(|p| if let InterpPart::Expr { expr: x, .. } = p { Some(x) } else { None })),
+                    ExprKind::Return(Some(x)) | ExprKind::Try(x) | ExprKind::BraceEq { value: x, .. } => children.push(x),
+                    ExprKind::Dict(entries) => {
+                        for (k, v) in entries {
+                            children.push(k);
+                            children.push(v);
+                        }
+                    }
                     ExprKind::StructLit { base, fields, .. } => {
                         children.extend(base.iter().map(|b| &**b));
                         children.extend(fields.iter().map(|x| &x.value));

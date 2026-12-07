@@ -2069,7 +2069,7 @@ impl<'r> Infer<'r> {
             // and yield the error type so nothing cascades.
             ExprKind::Interp(parts) => {
                 for p in parts {
-                    if let InterpPart::Expr(x) = p {
+                    if let InterpPart::Expr { expr: x, .. } = p {
                         self.expr(x, None);
                     }
                 }
@@ -2107,6 +2107,17 @@ impl<'r> Infer<'r> {
                     self.expr(&f.value, None);
                 }
                 Ty::Error
+            }
+            ExprKind::Dict(entries) => {
+                for (k, v) in entries {
+                    self.expr(k, None);
+                    self.expr(v, None);
+                }
+                Ty::Error
+            }
+            ExprKind::BraceEq { name, value, .. } => {
+                let vt = self.expr(value, None);
+                Ty::Record(Box::new(Ty::row(vec![(field_label(name), vec![vt])], Ty::RowEmpty)))
             }
             ExprKind::Resume(args) => {
                 let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
@@ -2524,8 +2535,10 @@ impl<'r> Infer<'r> {
                     self.bind(*id, name, t);
                 }
                 Stmt::Assign { target, value, .. } => {
-                    for idx in &target.indices {
-                        self.expr(idx, None);
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(idx) = seg {
+                            self.expr(idx, None);
+                        }
                     }
                     self.expr(value, None);
                 }
@@ -2867,12 +2880,13 @@ impl<'r> Infer<'r> {
             self.expr(&c.body, Some(&result));
             if modifier != OpMod::Multi {
                 let region = self.collectors.pop().expect("clause collector");
-                let what = format!("The clause for `{}` (a one-shot `{}` operation)", r.op(*o).name, modifier.as_str());
+                let mlabel = if modifier.as_str().is_empty() { "one-shot" } else { modifier.as_str() };
+                let what = format!("The clause for `{}` (a `{}` operation)", r.op(*o).name, mlabel);
                 self.check_oneshot_region(region, &what);
             }
-            if modifier == OpMod::Fun && !tail_resumptive(r, &c.body) {
-                let msg = format!("`{}` is a `fun` operation, so its clause must be tail-resumptive: it must end by calling `resume(...)` exactly once, in tail position.", r.op(*o).name);
-                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint = Some("Declare the operation `ctl` if the clause needs to do more than resume.".into());
+            if modifier == OpMod::Tail && !tail_resumptive(r, &c.body) {
+                let msg = format!("`{}` is a `tail` operation, so its clause must be tail-resumptive: it must end by calling `resume(...)` exactly once, in tail position.", r.op(*o).name);
+                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint = Some("Omit `tail` on the operation if the clause needs to do more than resume.".into());
             }
             self.scope.truncate(mark);
         }
@@ -4259,7 +4273,11 @@ fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<(NodeId, Span)>) {
             match s {
                 Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, out),
                 Stmt::Assign { target, value, .. } => {
-                    target.indices.iter().for_each(|i| expr(i, out));
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            expr(i, out);
+                        }
+                    }
                     expr(value, out);
                 }
                 Stmt::With { expr: e, .. } | Stmt::Expr(e) => expr(e, out),

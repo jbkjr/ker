@@ -1121,6 +1121,6 @@ fn c10_native_runs_leave_nothing_in_the_temp_dir() {
 fn a5_a11_runtime_contract_check_and_record_dispatch() {
     let e = trap("fn ignore(k: () -> Int) -> Int { 9 }\nfn f() -> Int\n  ensures result == 1\n{\n  with ignore;\n  1\n}\nfn main() -> Int { f() }\n");
     assert_eq!(e.category.as_str(), "contract:ensures", "{}", e);
-    let src = "trait Pick[a] { pick(x: a) -> Int, }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nimpl Pick[{x: Int, y: Int}] { fn pick(r) { r.x + r.y } }\nfn main() -> (Int, Int, Int) { (pick({y = 7}), pick({x = 7}), pick({y = 7, x = 30})) }\n";
+    let src = "trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nimpl Pick[{x: Int, y: Int}] { fn pick(r) { r.x + r.y } }\nfn main() -> (Int, Int, Int) { (pick({y = 7}), pick({x = 7}), pick({y = 7, x = 30})) }\n";
     assert_eq!(value(src), "(2, 1, 37)");
 }

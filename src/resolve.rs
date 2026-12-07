@@ -2308,7 +2308,7 @@ impl Walker<'_> {
             ExprKind::Interp(parts) => {
                 self.unsupported(e.span, "String interpolation");
                 for p in parts {
-                    if let InterpPart::Expr(x) = p {
+                    if let InterpPart::Expr { expr: x, .. } = p {
                         self.expr(x);
                     }
                 }
@@ -2346,11 +2346,24 @@ impl Walker<'_> {
                 }
                 fields.iter().for_each(|f| self.expr(&f.value));
             }
+            ExprKind::Dict(entries) => {
+                self.unsupported(e.span, "A dict literal");
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
+                }
+            }
+            ExprKind::BraceEq { target_id, name, value, .. } => {
+                if let Some(b) = self.lookup_local(name) {
+                    self.out.res.insert(*target_id, Res::Local(LocalId(b)));
+                }
+                self.expr(value);
+            }
             ExprKind::Resume(args) => {
                 match self.resume.last() {
                     Some(_) if self.resume_abort.last() == Some(&true) => {
                         self.err("E_RESUME_IN_ABORT", e.span, "This clause handles an `abort` operation, which never resumes, so it can't call `resume`.".into())
-                            .hint = Some("Return the handler's result directly, or declare the operation `ctl` if it should resume.".into());
+                            .hint = Some("Return the handler's result directly, or omit `abort` on the operation if it should resume.".into());
                     }
                     Some(b) => {
                         self.out.resume_of.insert(e.id, *b);
@@ -2401,7 +2414,11 @@ impl Walker<'_> {
                             self.err("E_UNBOUND", target.name_span, msg);
                         }
                     }
-                    target.indices.iter().for_each(|i| self.expr(i));
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            self.expr(i);
+                        }
+                    }
                     self.expr(value);
                 }
                 Stmt::Fn(f) => {

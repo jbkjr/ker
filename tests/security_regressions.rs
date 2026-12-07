@@ -197,18 +197,18 @@ fn s2_rem_bound_does_not_prove_a_false_postcondition() {
 // `@total` on the method; the impls must then prove termination.
 #[test]
 fn s3_recursion_through_trait_dispatch_needs_div() {
-    rejects("type T = K\ntrait Go[a] { @total go(x: a) -> Int, }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // Operators dispatch too.
     rejects("type V = V(Int)\nimpl Num[V] {\n  fn add(a, b) = a + b\n  fn sub(a, b) = a\n  fn mul(a, b) = a\n  fn neg(a) = a\n}\nfn main() -> Int { match V(1) + V(2) { V(n) => n, } }\n", "E_DIVERGENCE");
     // Through a generic helper whose bound selects the impl.
-    rejects("type T = K\ntrait Go[a] { @total go(x: a) -> Int, }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total fn go(x: a) -> Int }\nfn helper(x: a) -> Int where Go[a] = go(x)\nimpl Go[T] { fn go(x) = helper(x) }\nfn main() -> Int { go(K) }\n", "E_DIVERGENCE");
     // A `decreases` measure is only checked on direct calls.
-    rejects("type T = K\ntrait Go[a] { @total go(x: a, n: Int) -> Int, }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
+    rejects("type T = K\ntrait Go[a] { @total fn go(x: a, n: Int) -> Int }\nimpl Go[T] { fn go(x, n) decreases n { if n <= 0 { 0 } else { go(x, n - 1) } } }\nfn main() -> Int { go(K, 3) }\n", "E_DIVERGENCE");
 }
 
 #[test]
 fn s3_dispatch_recursion_with_div_is_not_audited_pure_total() {
-    let c = accepts("type T = K\ntrait Go[a] { go(x: a) -> Int ! {Div}, }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int ! {Div} { go(K) }\n");
+    let c = accepts("type T = K\ntrait Go[a] { fn go(x: a) -> Int ! {Div} }\nimpl Go[T] { fn go(x) { go(x) } }\nfn main() -> Int ! {Div} { go(K) }\n");
     let a = tools::audit(&c);
     let e = a.entries.iter().find(|e| e.name == "Go[T].go").expect("Go[T].go in the audit");
     assert!(!e.pure_total, "{:?}", e.effects);
@@ -218,13 +218,13 @@ fn s3_dispatch_recursion_with_div_is_not_audited_pure_total() {
 
 #[test]
 fn s3_contract_reaching_its_own_function_through_dispatch_is_rejected() {
-    let c = rejects("type T = K\ntrait Ask[a] { @total ask(x: a) -> Int, }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
+    let c = rejects("type T = K\ntrait Ask[a] { @total fn ask(x: a) -> Int }\nimpl Ask[T] { fn ask(x) = f() }\nfn f() -> Int requires ask(K) == 1 { 1 }\nfn main() -> Int = f()\n", "E_IMPURE_CONTRACT");
     assert!(codes(&c).iter().any(|x| x == "E_DIVERGENCE"), "{:?}", codes(&c));
 }
 
 #[test]
 fn s3_structural_dispatch_and_polymorphic_impls_stay_total() {
-    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { @total size(x: a) -> Int, }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
+    let src = "type Tree = Leaf | Node(Tree, Tree)\ntrait Size[a] { @total fn size(x: a) -> Int }\nimpl Size[Tree] { fn size(t) = match t { Leaf => 1, Node(l, r) => size(l) + size(r), } }\nfn main() -> Int { size(Node(Leaf, Node(Leaf, Leaf))) }\n";
     let c = accepts(src);
     assert!(tools::audit(&c).entries.iter().find(|e| e.name == "Size[Tree].size").unwrap().pure_total);
     assert_eq!(value(src), "3");
@@ -325,8 +325,8 @@ fn main_digests(src: &str) -> (String, String) {
 
 #[test]
 fn s9_dep_digest_follows_the_selected_impl() {
-    let one = main_digests("type T = K\ntrait P[a] { pick(x: a) -> Int, }\nimpl P[T] { fn pick(x) = 1 }\nfn main() -> Unit ! Console = println(show(pick(K)))\n");
-    let two = main_digests("type T = K\ntrait P[a] { pick(x: a) -> Int, }\nimpl P[T] { fn pick(x) = 2 }\nfn main() -> Unit ! Console = println(show(pick(K)))\n");
+    let one = main_digests("type T = K\ntrait P[a] { fn pick(x: a) -> Int }\nimpl P[T] { fn pick(x) = 1 }\nfn main() -> Unit ! Console = println(show(pick(K)))\n");
+    let two = main_digests("type T = K\ntrait P[a] { fn pick(x: a) -> Int }\nimpl P[T] { fn pick(x) = 2 }\nfn main() -> Unit ! Console = println(show(pick(K)))\n");
     assert_eq!(one.0, two.0, "main's own text is unchanged");
     assert_ne!(one.1, two.1, "editing the impl main dispatches to must change main's dep_digest");
 }
@@ -407,18 +407,18 @@ fn s14_local_fn_contracts_get_static_diagnostics() {
 #[test]
 fn s15_unrelated_impl_does_not_make_a_constant_cycle() {
     // v0.2a: constants must be total, so the trait method is `@total`.
-    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { @total pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
+    let src = "type A = Aa\ntype B = Bb\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = 2 }\nimpl Pick[B] { fn pick(x) = a }\nlet a: Int = pick(Aa)\nfn main() -> Int = a\n";
     assert_eq!(value(src), "2");
     rejects(&src.replace("pick(Aa)", "pick(Bb)"), "E_CYCLIC_CONSTANT");
     rejects("let a: Int = a\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
     // Through a generic helper's bound.
-    rejects("type A = Aa\ntrait Pick[t] { @total pick(x: t) -> Int, }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
+    rejects("type A = Aa\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nfn via(x: t) -> Int where Pick[t] = pick(x)\nimpl Pick[A] { fn pick(x) = a }\nlet a: Int = via(Aa)\nfn main() -> Int = a\n", "E_CYCLIC_CONSTANT");
 }
 
 #[test]
 fn s15_constants_are_initialized_after_what_dispatch_reads() {
     // v0.2a: constants must be total, so the trait method is `@total`.
-    let src = "type A = Aa\ntrait Pick[t] { @total pick(x: t) -> Int, }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
+    let src = "type A = Aa\ntrait Pick[t] { @total fn pick(x: t) -> Int }\nimpl Pick[A] { fn pick(x) = c }\nlet a: Int = pick(Aa)\nlet c: Int = 5\nfn main() -> Int = a\n";
     assert_eq!(value(src), "5");
 }
 
@@ -757,7 +757,7 @@ fn n6_type_query_with_unknown_effect_label_matches_nothing() {
 /// to `impl T[K] { fn m(x) = <k_body> }`, called from `f`.
 fn w_chain(n: usize, k_body: &str, f: &str) -> String {
     format!(
-        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ @total m(x: a) -> Int, }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
+        "type K = K\ntype W[a] = W(a)\ntrait T[a] {{ @total fn m(x: a) -> Int }}\nimpl T[W[a]] where T[a] {{ fn m(x) = match x {{ W(y) => m(y), }} }}\nimpl T[K] {{ fn m(x) = {} }}\n{}\nfn main() -> Int = f()\n",
         k_body,
         f.replace("CHAIN", &format!("{}K{}", "W(".repeat(n), ")".repeat(n)))
     )
@@ -797,7 +797,7 @@ fn rejects_quickly_as_too_complex(src: &str) {
 
 #[test]
 fn d2_cyclic_and_growing_impl_bounds_fail_fast_with_e_trait_too_complex() {
-    let mark = |bound: &str| format!("type W[a] = W(a)\ntrait Mark[a] {{ mark(x: a) -> Int, }}\nimpl Mark[W[a]] where {} {{ fn mark(x) = 1 }}\nfn main() -> Int = mark(W(1))\n", bound);
+    let mark = |bound: &str| format!("type W[a] = W(a)\ntrait Mark[a] {{ fn mark(x: a) -> Int }}\nimpl Mark[W[a]] where {} {{ fn mark(x) = 1 }}\nfn main() -> Int = mark(W(1))\n", bound);
     rejects_quickly_as_too_complex(&mark("Mark[W[a]]"));
     rejects_quickly_as_too_complex(&mark("Mark[W[W[a]]]"));
     // Through the real binary as well: a nonzero exit, never `ok`.
@@ -807,7 +807,7 @@ fn d2_cyclic_and_growing_impl_bounds_fail_fast_with_e_trait_too_complex() {
     assert_eq!(code(&o), 1, "{}", stdout(&o));
     assert!(diag_codes(&json_of(&o)).iter().any(|c| c == "E_TRAIT_TOO_COMPLEX"), "{}", stdout(&o));
     // Well-founded bounds keep working.
-    let ok = "type W[a] = W(a)\ntrait Mark[a] { mark(x: a) -> Int, }\nimpl Mark[Int] { fn mark(x) = 0 }\nimpl Mark[W[a]] where Mark[a] { fn mark(x) = match x { W(y) => 1 + mark(y), } }\nfn main() -> Int = mark(W(W(W(5))))\n";
+    let ok = "type W[a] = W(a)\ntrait Mark[a] { fn mark(x: a) -> Int }\nimpl Mark[Int] { fn mark(x) = 0 }\nimpl Mark[W[a]] where Mark[a] { fn mark(x) = match x { W(y) => 1 + mark(y), } }\nfn main() -> Int = mark(W(W(W(5))))\n";
     assert_eq!(value(ok), "3");
 }
 

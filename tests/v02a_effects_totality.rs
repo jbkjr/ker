@@ -183,7 +183,7 @@ fn g() -> Int {{\n  handle both(5, true) {{\n    throw(v) => v,\n  }}\n}}\n",
 
 #[test]
 fn fun_clause_must_be_tail_resumptive() {
-    let base = "effect Get {\n  fun get() -> Int,\n}\nfn f(body: () -> Int ! {Get}) -> Int {\n  handle body() {\n    get() => CLAUSE,\n  }\n}\n";
+    let base = "effect Get {\n  tail get() -> Int,\n}\nfn f(body: () -> Int ! {Get}) -> Int {\n  handle body() {\n    get() => CLAUSE,\n  }\n}\n";
     ok(&base.replace("CLAUSE", "resume(1)"));
     rejects(&base.replace("CLAUSE", "1 + resume(1)"), "E_NOT_TAIL_RESUMPTIVE");
 }

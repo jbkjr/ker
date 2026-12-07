@@ -96,9 +96,21 @@ fn is_item_start(t: &Tok, next: &Tok) -> bool {
     matches!(
         t,
         Tok::Kw(
-            Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Prop | Kw::Use | Kw::Pub | Kw::Opaque
+            Kw::Fn
+                | Kw::Type
+                | Kw::Struct
+                | Kw::Alias
+                | Kw::Effect
+                | Kw::Trait
+                | Kw::Impl
+                | Kw::Let
+                | Kw::Test
+                | Kw::Prop
+                | Kw::Use
+                | Kw::Pub
+                | Kw::Opaque
         ) | Tok::At
-    ) || matches!((t, next), (Tok::Lower(w), Tok::Upper(_)) if w == "row" || w == "struct")
+    ) || matches!((t, next), (Tok::Lower(w), Tok::Upper(_)) if w == "row")
         || matches!((t, next), (Tok::Lower(w), Tok::Kw(Kw::Effect)) if w == "cap")
 }
 
@@ -235,6 +247,103 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         false
+    }
+
+    /// With the next token `{`, does the brace read as a dict literal
+    /// (`{:}` or `{ key: value, ... }`) rather than a record or block?
+    fn brace_is_dict(&self) -> bool {
+        if !self.at(&Tok::LBrace) {
+            return false;
+        }
+        if self.peek_at(1) == &Tok::Colon && self.peek_at(2) == &Tok::RBrace {
+            return true;
+        }
+        let mut depth = 0i32;
+        let mut i = self.pos + 1;
+        while i < self.toks.len() {
+            match &self.toks[i].tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Tok::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Tok::Colon if depth == 0 => return true,
+                Tok::Semi
+                | Tok::Eq
+                | Tok::Comma
+                | Tok::DotDot
+                | Tok::Kw(
+                    Kw::Let
+                        | Kw::Var
+                        | Kw::With
+                        | Kw::Fn
+                        | Kw::For
+                        | Kw::While
+                        | Kw::If
+                        | Kw::Match
+                        | Kw::Handle
+                        | Kw::Return
+                        | Kw::Break
+                        | Kw::Continue,
+                )
+                | Tok::Eof
+                    if depth == 0 =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// With the next token `{`, is it `{ ident = expr }` with no comma and no semicolon?
+    fn brace_is_single_no_comma_eq(&self) -> bool {
+        if !self.at(&Tok::LBrace)
+            || !matches!(self.peek_at(1), Tok::Lower(_))
+            || self.peek_at(2) != &Tok::Eq
+        {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut i = self.pos + 3;
+        while i < self.toks.len() {
+            match &self.toks[i].tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket => depth -= 1,
+                Tok::RBrace if depth == 0 => return true,
+                Tok::RBrace => depth -= 1,
+                Tok::Comma | Tok::Semi | Tok::Eof if depth == 0 => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Parse a match-arm or handler-clause body: recognizes `{ ident = expr }`
+    /// (no comma, no semicolon) as `ExprKind::BraceEq` so resolve/infer can
+    /// treat it as an assignment when `ident` is an in-scope `var`.
+    fn arm_expr(&mut self) -> PResult<Expr> {
+        if self.brace_is_single_no_comma_eq() {
+            let start = self.bump().span.start; // `{`
+            let (name, name_span) = self.expect_lower("for a field or variable name")?;
+            self.expect(&Tok::Eq, "after the name")?;
+            let value = self.struct_ok(|p| p.expr())?;
+            self.expect(&Tok::RBrace, "to close `{ ... }`")?;
+            let target_id = self.id();
+            return Ok(self.mk(ExprKind::BraceEq { target_id, name, name_span, value: Box::new(value) }, start));
+        }
+        self.expr()
     }
 
     /// With the next token `{`, does the brace read as a record or struct
@@ -389,7 +498,7 @@ impl<'a> Parser<'a> {
             return Ok(Item { kind: ItemKind::Use(u), span: Span::new(start, self.prev_end()) });
         }
         let opaque = self.eat_kw(Kw::Opaque);
-        let at_struct = self.at_word("struct") && matches!(self.peek_at(1), Tok::Upper(_));
+        let at_struct = self.at_kw(Kw::Struct);
         if opaque && !self.at_kw(Kw::Type) && !at_struct {
             let span = self.span();
             return self.error(span, "Only a `type` or a `struct` can be `opaque`.");
@@ -408,7 +517,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ItemKind::Type(self.type_decl(vis, opaque)?)
             }
-            Tok::Lower(_) if at_struct => {
+            Tok::Kw(Kw::Struct) => {
                 self.bump();
                 ItemKind::Struct(self.struct_decl(vis, opaque)?)
             }
@@ -489,6 +598,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.bump();
                 return Ok(Visibility::PubPkg);
+            }
+            if self.peek_word_at(1, "crate") && self.peek_at(2) == &Tok::RParen {
+                let span = Span::new(self.span().start, self.toks[self.pos + 2].span.end);
+                return self.error(span, "Package-private visibility in Ker is `pub(pkg)`, not `pub(crate)`.");
             }
             let span = self.span();
             return self.error(span, "The only restricted visibility is `pub(pkg)`.");
@@ -618,8 +731,8 @@ impl<'a> Parser<'a> {
         Ok(fields)
     }
 
-    /// Trailing `derive (A, b::C)` and `invariant expr` clauses.
-    fn derives_and_invariants(&mut self) -> PResult<(Vec<Path>, Vec<Expr>)> {
+    /// Trailing `derive(A, b::C)` and `invariant expr` / `spec invariant expr` clauses.
+    fn derives_and_invariants(&mut self) -> PResult<(Vec<Path>, Vec<Invariant>)> {
         let mut derives = Vec::new();
         if self.at_word("derive") && self.peek_at(1) == &Tok::LParen {
             self.bump();
@@ -630,12 +743,22 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            self.expect(&Tok::RParen, "to close `derive (...)`")?;
+            self.expect(&Tok::RParen, "to close `derive(...)`")?;
         }
         let mut invariants = Vec::new();
-        while self.at_word("invariant") {
-            self.bump();
-            invariants.push(self.expr()?);
+        loop {
+            let is_spec = self.at_word("spec") && self.peek_word_at(1, "invariant");
+            if is_spec || self.at_word("invariant") {
+                let start = self.bump().span.start;
+                if is_spec {
+                    self.bump();
+                }
+                let expr = self.expr()?;
+                let span = Span::new(start, expr.span.end);
+                invariants.push(Invariant { is_spec, expr, span });
+            } else {
+                break;
+            }
         }
         Ok((derives, invariants))
     }
@@ -702,20 +825,36 @@ impl<'a> Parser<'a> {
         Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, default_body: None })
     }
 
-    /// `ctl` / `fun` / `abort` / `multi` before an operation name.
-    fn op_modifier(&mut self) -> Option<OpMod> {
-        let m = match self.peek() {
-            Tok::Lower(w) if matches!(self.peek_at(1), Tok::Lower(_)) => match w.as_str() {
-                "ctl" => OpMod::Ctl,
-                "fun" => OpMod::Fun,
-                "abort" => OpMod::Abort,
-                "multi" => OpMod::Multi,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        self.bump();
-        Some(m)
+    /// `tail` / `abort` / `multi` before an operation name. Bare is at-most-once.
+    fn op_modifier(&mut self) -> PResult<Option<OpMod>> {
+        if let Tok::Lower(w) = self.peek().clone() {
+            if matches!(self.peek_at(1), Tok::Lower(_)) {
+                match w.as_str() {
+                    "tail" => {
+                        self.bump();
+                        return Ok(Some(OpMod::Tail));
+                    }
+                    "abort" => {
+                        self.bump();
+                        return Ok(Some(OpMod::Abort));
+                    }
+                    "multi" => {
+                        self.bump();
+                        return Ok(Some(OpMod::Multi));
+                    }
+                    "ctl" => {
+                        let span = self.span();
+                        return self.error(span, "Effect operations are at-most-once by default; omit `ctl` and write the operation name directly.");
+                    }
+                    "fun" => {
+                        let span = self.span();
+                        return self.error(span, "Tail-resumptive effect operations use `tail`, not `fun`.");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn effect_decl(&mut self, vis: Visibility, is_cap: bool) -> PResult<EffectDecl> {
@@ -726,7 +865,7 @@ impl<'a> Parser<'a> {
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
             let attrs = self.attrs()?;
-            let modifier = self.op_modifier();
+            let modifier = self.op_modifier()?;
             ops.push(self.op_sig(start, attrs, modifier)?);
             if !self.eat(&Tok::Comma) && !self.eat(&Tok::Semi) {
                 break;
@@ -759,28 +898,24 @@ impl<'a> Parser<'a> {
             if self.eat_kw(Kw::Type) {
                 let (n, _) = self.expect_upper("for the associated type's name")?;
                 assoc_types.push((n, Span::new(start, self.prev_end())));
-                if !self.eat(&Tok::Semi) && !self.eat(&Tok::Comma) && !self.at(&Tok::RBrace) {
-                    self.expect(&Tok::Semi, "after the associated type")?;
-                }
+                self.eat(&Tok::Semi);
+                self.eat(&Tok::Comma);
                 continue;
             }
             let attrs = self.attrs()?;
-            self.eat_kw(Kw::Fn);
+            if !self.eat_kw(Kw::Fn) {
+                let found = self.peek().describe();
+                let span = self.span();
+                return self.error(span, format!("I was expecting `fn` before a trait method (write `fn name(...) -> Ret`), but found {}.", found));
+            }
             let mut sig = self.op_sig(start, attrs, None)?;
             if self.at(&Tok::LBrace) {
                 sig.default_body = Some(self.block()?);
                 sig.span = Span::new(start, self.prev_end());
             }
             methods.push(sig);
-            if !self.eat(&Tok::Comma)
-                && !self.eat(&Tok::Semi)
-                && !self.at_kw(Kw::Fn)
-                && !self.at_kw(Kw::Type)
-                && !self.at(&Tok::At)
-                && !matches!(self.peek(), Tok::Lower(_))
-            {
-                break;
-            }
+            self.eat(&Tok::Comma);
+            self.eat(&Tok::Semi);
         }
         self.expect(&Tok::RBrace, "to close the trait")?;
         Ok(TraitDecl { vis, name, name_span, param: params.into_iter().next().unwrap(), supertraits, assoc_types, methods })
@@ -1289,26 +1424,28 @@ impl<'a> Parser<'a> {
         Ok(Block { stmts, tail, span: Span::new(start, end) })
     }
 
-    /// Turn the left side of `=` / `+=` into a place: `x`, `xs[i]`, `grid[i][j]`.
+    /// Turn the left side of `=` / `+=` into a place: `x`, `xs[i]`, `cfg.port`,
+    /// `q[i].pos.x`, `grid[i][j]`.
     fn place_of(&mut self, e: Expr) -> PResult<Place> {
         let span = e.span;
-        let mut indices = Vec::new();
+        let mut segs = Vec::new();
         let mut cur = e;
         loop {
             match cur.kind {
                 ExprKind::Index(base, idx) => {
-                    indices.push(*idx);
+                    segs.push(PlaceSeg::Index(*idx));
+                    cur = *base;
+                }
+                ExprKind::Field(base, name, nspan) => {
+                    segs.push(PlaceSeg::Field(name, nspan));
                     cur = *base;
                 }
                 ExprKind::Var(path) if path.qual.is_empty() => {
-                    indices.reverse();
-                    return Ok(Place { id: cur.id, name: path.name, name_span: path.span, indices, span });
-                }
-                ExprKind::Field(..) => {
-                    return self.error(span, "Fields cannot be assigned in place. Rebuild the value with an update: `cfg = {..cfg, port = 8080};` (or `Config { ..cfg, port = 8080 }`).");
+                    segs.reverse();
+                    return Ok(Place { id: cur.id, name: path.name, name_span: path.span, segs, span });
                 }
                 _ => {
-                    return self.error(span, "You can only assign to a `var` name or an indexed place like `xs[i]` or `grid[i][j]`. Use `==` to compare.");
+                    return self.error(span, "You can only assign to a `var` name or a field/index path like `cfg.port`, `xs[i]`, or `q[i].pos.x`. Use `==` to compare.");
                 }
             }
         }
@@ -1345,7 +1482,16 @@ impl<'a> Parser<'a> {
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
         let mut lhs = self.unary()?;
         let mut chain = 0;
-        while let Some(op) = self.peek_binop() {
+        loop {
+            if self.at(&Tok::At) {
+                let span = self.span();
+                return self.error_code(
+                    "E_RESERVED_MATMUL",
+                    span,
+                    "The `@` matrix-multiplication operator is reserved for `std::tensor` (Ker v0.8). Use `array::dot(a, b)` or `matmul(a, b)`.",
+                );
+            }
+            let Some(op) = self.peek_binop() else { break };
             let prec = op.precedence();
             if prec < min_prec {
                 break;
@@ -1497,9 +1643,27 @@ impl<'a> Parser<'a> {
         Expr { id, kind, span: Span::new(start, self.prev_end()) }
     }
 
-    /// Parse the expression inside an interpolation `{...}` at `span`.
-    fn interp_expr(&mut self, span: Span) -> PResult<Expr> {
-        let lexed = lex_range(self.src, span.start, span.end, self.source);
+    /// Parse the expression (and optional Python format spec `:spec`) inside an
+    /// interpolation `{...}` at `span`.
+    fn interp_expr(&mut self, span: Span) -> PResult<(Expr, Option<String>)> {
+        let (expr_span, spec) = match split_interp_format_spec(self.src, span) {
+            Some((es, ss)) => {
+                let spec_str = &self.src[ss.start..ss.end];
+                if !is_valid_format_spec(spec_str) {
+                    return self.error_code(
+                        "E_FORMAT_SPEC",
+                        ss,
+                        format!("`{}` is not a valid format specifier (examples: `.4f`, `04d`, `>10`, `.2e`, `.1%`, `,`).", spec_str),
+                    );
+                }
+                (es, Some(spec_str.to_string()))
+            }
+            None => (span, None),
+        };
+        if self.src[expr_span.start..expr_span.end].trim().is_empty() {
+            return self.error(span, "This interpolation is missing an expression before `:`.");
+        }
+        let lexed = lex_range(self.src, expr_span.start, expr_span.end, self.source);
         let lex_errors = lexed.diagnostics.iter().any(|d| d.is_error());
         self.diags.extend(lexed.diagnostics.iter().cloned());
         if lex_errors {
@@ -1526,7 +1690,24 @@ impl<'a> Parser<'a> {
         };
         self.diags.extend(diags);
         self.placeholders.extend(placeholders);
-        result
+        let expr = result?;
+        if spec.is_none()
+            && matches!(
+                expr.kind,
+                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Unit
+            )
+        {
+            return self.error_code(
+                "E_INTERP_LITERAL",
+                span,
+                format!(
+                    "Bare literal `{{{}}}` inside a string interpolation is usually accidental (for example a regex quantifier like `\"\\d{{4}}\"`). Write `{{{{{}}}}}` for literal braces or use a raw string `r\"...\"`.",
+                    &self.src[expr_span.start..expr_span.end].trim(),
+                    &self.src[expr_span.start..expr_span.end].trim()
+                ),
+            );
+        }
+        Ok((expr, spec))
     }
 
     fn primary(&mut self) -> PResult<Expr> {
@@ -1551,7 +1732,10 @@ impl<'a> Parser<'a> {
                 for part in parts {
                     match part {
                         InterpTok::Lit(s) => out.push(InterpPart::Lit(s)),
-                        InterpTok::Expr(sp) => out.push(InterpPart::Expr(self.interp_expr(sp)?)),
+                        InterpTok::Expr(sp) => {
+                            let (expr, spec) = self.interp_expr(sp)?;
+                            out.push(InterpPart::Expr { expr, spec });
+                        }
                     }
                 }
                 Ok(self.mk(ExprKind::Interp(out), start))
@@ -1604,6 +1788,27 @@ impl<'a> Parser<'a> {
                 Ok(self.mk(ExprKind::Array(items), start))
             }
             Tok::LBrace => {
+                if self.brace_is_dict() {
+                    self.bump();
+                    return self.struct_ok(|p| {
+                        let mut entries = Vec::new();
+                        if p.eat(&Tok::Colon) {
+                            p.expect(&Tok::RBrace, "to close empty dict literal `{:}`")?;
+                            return Ok(p.mk(ExprKind::Dict(entries), start));
+                        }
+                        while !p.at(&Tok::RBrace) {
+                            let k = p.expr()?;
+                            p.expect(&Tok::Colon, "between dict key and value (write `key: value`)")?;
+                            let v = p.expr()?;
+                            entries.push((k, v));
+                            if !p.eat(&Tok::Comma) {
+                                break;
+                            }
+                        }
+                        p.expect(&Tok::RBrace, "to close the dict literal")?;
+                        Ok(p.mk(ExprKind::Dict(entries), start))
+                    });
+                }
                 let is_record = self.brace_is_fields(false);
                 self.bump();
                 if !is_record {
@@ -1645,12 +1850,11 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::For) => {
                 self.bump();
                 let pat = self.pat()?;
-                if !self.at_word("in") {
+                if !self.eat_kw(Kw::In) {
                     let found = self.peek().describe();
                     let span = self.span();
                     return self.error(span, format!("I was expecting `in` after the `for` pattern (as in `for x in xs {{ ... }}`), but found {}.", found));
                 }
-                self.bump();
                 let iter = self.head_expr()?;
                 let body = self.block()?;
                 Ok(self.mk(ExprKind::For { pat, iter: Box::new(iter), body }, start))
@@ -1685,7 +1889,7 @@ impl<'a> Parser<'a> {
                         let pat = p.pat()?;
                         let guard = if p.eat_kw(Kw::If) { Some(p.expr()?) } else { None };
                         p.expect(&Tok::FatArrow, "after the pattern")?;
-                        let body = p.expr()?;
+                        let body = p.arm_expr()?;
                         let span = Span::new(astart, p.prev_end());
                         let block_like = body.is_block_like();
                         arms.push(Arm { pat, guard, body, span });
@@ -1801,7 +2005,7 @@ impl<'a> Parser<'a> {
         let mut state = None;
         let mut state_syntax = StateSyntax::Head;
         loop {
-            if self.at_word("as") && matches!(self.peek_at(1), Tok::Lower(_)) {
+            if self.at_kw(Kw::As) && matches!(self.peek_at(1), Tok::Lower(_)) {
                 let kw = self.bump().span;
                 let (n, sp) = self.expect_lower("for the handler's name")?;
                 if as_name.is_some() {
@@ -1859,7 +2063,7 @@ impl<'a> Parser<'a> {
                         None
                     };
                     p.expect(&Tok::FatArrow, "after `finally`")?;
-                    let body = p.expr()?;
+                    let body = p.arm_expr()?;
                     block_like = body.is_block_like();
                     let span = Span::new(cstart, p.prev_end());
                     if finally.is_some() {
@@ -1878,7 +2082,7 @@ impl<'a> Parser<'a> {
                     }
                     p.expect(&Tok::RParen, "to close the operation's parameters")?;
                     p.expect(&Tok::FatArrow, "after the operation pattern")?;
-                    let body = p.expr()?;
+                    let body = p.arm_expr()?;
                     block_like = body.is_block_like();
                     let resume_id = p.id();
                     let state_id = p.id();
@@ -2093,6 +2297,98 @@ impl<'a> Parser<'a> {
         let id = self.id();
         Ok(Pat { id, kind, span: Span::new(start, self.prev_end()) })
     }
+}
+
+/// Split an interpolation `{expr:spec}` at a top-level single `:` (ignoring `::`,
+/// nested brackets `()[]{}` and string literals).
+fn split_interp_format_spec(src: &str, span: Span) -> Option<(Span, Span)> {
+    let bytes = src.as_bytes();
+    let mut i = span.start;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    while i < span.end {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b':' if depth == 0 => {
+                let next_colon = i + 1 < span.end && bytes[i + 1] == b':';
+                let prev_colon = i > span.start && bytes[i - 1] == b':';
+                if !next_colon && !prev_colon {
+                    return Some((Span::new(span.start, i), Span::new(i + 1, span.end)));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Validate a Python-style format specifier:
+/// `[[fill]align][sign][#][0][width][grouping][.precision][type]`.
+fn is_valid_format_spec(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let is_align = |c: char| matches!(c, '<' | '>' | '^');
+    if i + 1 < chars.len() && is_align(chars[i + 1]) {
+        i += 2;
+    } else if i < chars.len() && is_align(chars[i]) {
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '#' {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], ',' | '_') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    if i < chars.len() && matches!(chars[i], 'd' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'b' | 'o' | '%' | 's') {
+        i += 1;
+    }
+    i == chars.len()
 }
 
 #[cfg(test)]

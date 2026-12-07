@@ -117,7 +117,10 @@ fn assert_tiles(src: &str) {
 
 #[test]
 fn hard_keywords_and_new_operators_lex() {
-    assert_eq!(toks("for while break continue var"), vec![Tok::Kw(Kw::For), Tok::Kw(Kw::While), Tok::Kw(Kw::Break), Tok::Kw(Kw::Continue), Tok::Kw(Kw::Var)]);
+    assert_eq!(
+        toks("for while break continue var in as struct"),
+        vec![Tok::Kw(Kw::For), Tok::Kw(Kw::While), Tok::Kw(Kw::Break), Tok::Kw(Kw::Continue), Tok::Kw(Kw::Var), Tok::Kw(Kw::In), Tok::Kw(Kw::As), Tok::Kw(Kw::Struct)]
+    );
     assert_eq!(toks("% += -= *= /= <-"), vec![Tok::Percent, Tok::PlusEq, Tok::MinusEq, Tok::StarEq, Tok::SlashEq, Tok::LArrow]);
     // `->`, `==`, `<=` and `//` comments are unaffected.
     assert_eq!(toks("-> == <= a//b"), vec![Tok::Arrow, Tok::EqEq, Tok::Le, lower("a")]);
@@ -132,9 +135,9 @@ fn contextual_keywords_stay_identifiers() {
     // ... so existing programs that use them as names still check cleanly.
     let src = "effect Bail { abort(msg: String) -> Int }\n\
                fn total(xs: Array[Int]) -> Int { fold(xs, 0, fn(acc, x) { acc + x }) }\n\
-               fn f(struct: Int, state: Int, row: Int, in: Int, as: Int, spec: Int, cap: Int) -> Int {\n  \
-               let derive = struct + state + row + in + as + spec + cap;\n  derive\n}\n\
-               fn main() -> Int { f(1, 2, 3, 4, 5, 6, total([7])) }\n";
+               fn f(state: Int, row: Int, tail: Int, spec: Int, cap: Int) -> Int {\n  \
+               let derive = state + row + tail + spec + cap;\n  derive\n}\n\
+               fn main() -> Int { f(1, 2, 3, 4, total([7])) }\n";
     let c = driver::check_str("ctx.ker", src);
     assert!(c.ok(), "{}", c.render());
 }
@@ -172,14 +175,14 @@ fn interpolated_strings_parse_into_parts() {
     let ExprKind::Interp(parts) = &e.kind else { panic!("{:?}", e.kind) };
     assert_eq!(parts.len(), 4);
     assert!(matches!(&parts[0], InterpPart::Lit(s) if s == "hello "));
-    assert!(matches!(&parts[1], InterpPart::Expr(x) if is_var(x, "name")));
+    assert!(matches!(&parts[1], InterpPart::Expr { expr: x, spec: None } if is_var(x, "name")));
     assert!(matches!(&parts[2], InterpPart::Lit(s) if s == ", sum = "));
-    assert!(matches!(&parts[3], InterpPart::Expr(x) if is_var(x, "total")));
+    assert!(matches!(&parts[3], InterpPart::Expr { expr: x, spec: None } if is_var(x, "total")));
     // Spans of the inner expressions are absolute offsets in the file.
     let src = "fn f() { \"a{xs[0] + 1}b\" }";
     let tail = body(src).tail.unwrap();
     let ExprKind::Interp(parts) = &tail.kind else { panic!() };
-    let InterpPart::Expr(x) = &parts[1] else { panic!() };
+    let InterpPart::Expr { expr: x, spec: None } = &parts[1] else { panic!() };
     assert_eq!(&src[x.span.start..x.span.end], "xs[0] + 1");
 }
 
@@ -194,7 +197,7 @@ fn plain_strings_and_brace_escapes() {
     let e = tail_of("\"{{{x}}}\"");
     let ExprKind::Interp(parts) = &e.kind else { panic!() };
     assert!(matches!(&parts[0], InterpPart::Lit(s) if s == "{"));
-    assert!(matches!(&parts[1], InterpPart::Expr(x) if is_var(x, "x")));
+    assert!(matches!(&parts[1], InterpPart::Expr { expr: x, spec: None } if is_var(x, "x")));
     assert!(matches!(&parts[2], InterpPart::Lit(s) if s == "}"));
     canonical("fn f(x) {\n  \"{{{x}}}\"\n}\n");
 }
@@ -204,7 +207,7 @@ fn nested_interpolation_expressions() {
     // Strings (themselves interpolated) and braces inside `{...}`.
     let e = tail_of("\"a {f(\"b{c}\", {k = 1}.k)} d\"");
     let ExprKind::Interp(parts) = &e.kind else { panic!() };
-    let InterpPart::Expr(call) = &parts[1] else { panic!() };
+    let InterpPart::Expr { expr: call, spec: None } = &parts[1] else { panic!() };
     let ExprKind::Call(_, args) = &call.kind else { panic!("{:?}", call.kind) };
     assert!(matches!(&args[0].kind, ExprKind::Interp(_)));
     assert!(matches!(&args[1].kind, ExprKind::Field(..)));
@@ -296,24 +299,30 @@ fn ordinary_comments_do_not_warn() {
 #[test]
 fn var_and_place_assignments() {
     let b = body(
-        "fn f(xs, grid, d, k, i, j) {\n  var total = 0;\n  var n: Int = 1;\n  total = 3;\n  total += 1;\n  total -= 1;\n  total *= 2;\n  total /= 2;\n  xs[i] = 5;\n  d[k] = 1;\n  grid[i][j] = 9;\n  grid[i][j] += 1;\n  total\n}\n",
+        "fn f(xs, grid, d, k, i, j, q, cfg) {\n  var total = 0;\n  var n: Int = 1;\n  total = 3;\n  total += 1;\n  total -= 1;\n  total *= 2;\n  total /= 2;\n  xs[i] = 5;\n  d[k] = 1;\n  grid[i][j] = 9;\n  grid[i][j] += 1;\n  cfg.port = 8080;\n  q[i].pos.x += 1;\n  total\n}\n",
     );
     assert!(matches!(&b.stmts[0], Stmt::Var { name, ty: None, .. } if name == "total"));
     assert!(matches!(&b.stmts[1], Stmt::Var { name, ty: Some(_), .. } if name == "n"));
     let ops: Vec<Option<AssignOp>> = b.stmts[2..7].iter().map(|s| if let Stmt::Assign { op, .. } = s { *op } else { panic!() }).collect();
     assert_eq!(ops, vec![None, Some(AssignOp::Add), Some(AssignOp::Sub), Some(AssignOp::Mul), Some(AssignOp::Div)]);
     let Stmt::Assign { target, .. } = &b.stmts[7] else { panic!() };
-    assert_eq!((target.name.as_str(), target.indices.len()), ("xs", 1));
+    assert_eq!((target.name.as_str(), target.segs.len()), ("xs", 1));
     let Stmt::Assign { target, op, .. } = &b.stmts[10] else { panic!() };
-    assert_eq!((target.name.as_str(), target.indices.len(), *op), ("grid", 2, Some(AssignOp::Add)));
-    assert!(is_var(&target.indices[0], "i") && is_var(&target.indices[1], "j"));
-    canonical("fn f(xs, grid, i, j) {\n  var total: Int = 0;\n  total += xs[i];\n  grid[i][j] = total % 7;\n  grid[i, j] *= 2;\n  total\n}\n");
+    assert_eq!((target.name.as_str(), target.segs.len(), *op), ("grid", 2, Some(AssignOp::Add)));
+    assert!(matches!(&target.segs[0], PlaceSeg::Index(e) if is_var(e, "i")));
+    assert!(matches!(&target.segs[1], PlaceSeg::Index(e) if is_var(e, "j")));
+    let Stmt::Assign { target, .. } = &b.stmts[11] else { panic!() };
+    assert!(target.name == "cfg" && matches!(&target.segs[0], PlaceSeg::Field(n, _) if n == "port"));
+    let Stmt::Assign { target, op, .. } = &b.stmts[12] else { panic!() };
+    assert_eq!((target.name.as_str(), target.segs.len(), *op), ("q", 3, Some(AssignOp::Add)));
+    assert!(matches!(&target.segs[0], PlaceSeg::Index(e) if is_var(e, "i")));
+    assert!(matches!(&target.segs[1], PlaceSeg::Field(n, _) if n == "pos"));
+    assert!(matches!(&target.segs[2], PlaceSeg::Field(n, _) if n == "x"));
+    canonical("fn f(xs, grid, i, j, q, cfg) {\n  var total: Int = 0;\n  total += xs[i];\n  grid[i][j] = total % 7;\n  grid[i, j] *= 2;\n  cfg.port = 8080;\n  q[i].pos.x += 1;\n  total\n}\n");
 }
 
 #[test]
 fn bad_assignment_targets() {
-    let e = assert_error("fn f(c) { c.port = 1; }", "E_PARSE");
-    assert!(e.message.contains("..cfg"), "{}", e.message);
     let e = assert_error("fn f(x) { g(x) = 1; }", "E_PARSE");
     assert!(e.message.contains("assign"), "{}", e.message);
     assert_error("fn f() { var (a, b) = (1, 2); }", "E_PARSE");
@@ -349,7 +358,7 @@ fn loops_and_early_exit() {
     assert!(matches!(cond.kind, ExprKind::Bool(true)));
     assert!(matches!(&wb.stmts[0], Stmt::Expr(x) if matches!(x.kind, ExprKind::Return(None))));
     canonical(
-        "fn f(xs) {\n  var n = 0;\n  for x in xs {\n    if x < 0 { continue };\n    n += x;\n  };\n  while n > 100 {\n    n -= 100;\n    if n == 7 { break }\n  };\n  return n;\n}\n",
+        "fn f(xs) {\n  var n = 0;\n  for x in xs {\n    if x < 0 { continue }\n    n += x;\n  }\n  while n > 100 {\n    n -= 100;\n    if n == 7 { break }\n  }\n  return n;\n}\n",
     );
     assert_error("fn f(xs) { for x xs { x } }", "E_PARSE");
 }
@@ -402,19 +411,21 @@ fn struct_declarations() {
     let ItemKind::Struct(e) = &m.items[3].kind else { panic!() };
     assert!(e.fields.is_empty());
     canonical(
-        "pub struct Config { host: String, port: Int } derive (Eq, Show)\n  invariant port > 0\n\npub opaque struct Token { raw: String }\n\nstruct Pair[a, b] { fst: a, snd: b }\n\nstruct Empty {}\n",
+        "pub struct Config { host: String, port: Int } derive(Eq, Show)\n  invariant port > 0\n\npub opaque struct Token { raw: String }\n\nstruct Pair[a, b] { fst: a, snd: b }\n\nstruct Empty {}\n",
     );
     // Long or commented structs go multi-line, comments kept.
     canonical(
-        "pub struct Settings {\n  // where to connect\n  host_name_for_the_service: String,\n  port: Int, // tcp\n  retries_before_giving_up: Int,\n} derive (Arbitrary)\n",
+        "pub struct Settings {\n  // where to connect\n  host_name_for_the_service: String,\n  port: Int, // tcp\n  retries_before_giving_up: Int,\n} derive(Arbitrary)\n",
     );
+    // `spec invariant` alongside `invariant`.
+    canonical("pub struct Sorted { xs: Array[Int] }\n  invariant len(xs) >= 0\n  spec invariant is_sorted(xs)\n");
     assert_error("opaque fn f() { 1 }", "E_PARSE");
     assert_error("struct Config { host }", "E_PARSE");
 }
 
 #[test]
 fn named_field_variants() {
-    let m = parse_ok("type Shape = Circle { r: Float } | Rect { w: Float, h: Float } | Point(Float, Float) | Empty derive (Eq)\n");
+    let m = parse_ok("type Shape = Circle { r: Float } | Rect { w: Float, h: Float } | Point(Float, Float) | Empty derive(Eq)\n");
     let ItemKind::Type(t) = &m.items[0].kind else { panic!() };
     assert!(matches!(&t.variants[0].fields, VariantFields::Named(fs) if fs.len() == 1 && fs[0].name == "r"));
     assert!(matches!(&t.variants[1].fields, VariantFields::Named(fs) if fs.len() == 2));
@@ -423,9 +434,9 @@ fn named_field_variants() {
     assert_eq!(t.variants[1].fields.types().len(), 2);
     assert_eq!(t.derives.len(), 1);
     // Over 80 columns: one variant per line.
-    canonical("type Shape =\n  | Circle { r: Float }\n  | Rect { w: Float, h: Float }\n  | Point(Float, Float)\n  | Empty\n  derive (Eq)\n");
-    canonical("type Shape = Circle { r: Float } | Rect { w: Float, h: Float } derive (Eq)\n");
-    canonical("type Tree[a] =\n  | Leaf\n  | Node { left: Tree[a], value: a, right: Tree[a] }\n  | Pending(a) // later\n  derive (Eq, Show)\n  invariant true\n");
+    canonical("type Shape =\n  | Circle { r: Float }\n  | Rect { w: Float, h: Float }\n  | Point(Float, Float)\n  | Empty\n  derive(Eq)\n");
+    canonical("type Shape = Circle { r: Float } | Rect { w: Float, h: Float } derive(Eq)\n");
+    canonical("type Tree[a] =\n  | Leaf\n  | Node { left: Tree[a], value: a, right: Tree[a] }\n  | Pending(a) // later\n  derive(Eq, Show)\n  invariant true\n");
 }
 
 #[test]
@@ -481,7 +492,8 @@ fn visibility_and_pub_use() {
     let uses: Vec<Visibility> = m.items.iter().filter_map(|i| if let ItemKind::Use(u) = &i.kind { Some(u.vis) } else { None }).collect();
     assert_eq!(uses, vec![Visibility::Pub, Visibility::Pub, Visibility::Private]);
     canonical("pub use a::b\npub use a::{x, Y}\n\npub(pkg) fn f() {\n  1\n}\n\npub(pkg) struct S { x: Int }\n");
-    assert_error("pub(crate) fn f() { 1 }", "E_PARSE");
+    let e = assert_error("pub(crate) fn f() { 1 }", "E_PARSE");
+    assert!(e.message.contains("pub(pkg)"), "{}", e.message);
 }
 
 #[test]
@@ -497,16 +509,19 @@ fn row_aliases() {
 
 #[test]
 fn effect_modifiers_and_capabilities() {
-    let src = "pub cap effect ReadDir {\n  fun list(path: String) -> Array[String],\n  ctl ask() -> Int,\n  abort fail(msg: String) -> Never,\n  multi flip(p: Float) -> Bool,\n  plain() -> Int,\n  abort(msg: String) -> Int,\n}\n";
+    let src = "pub cap effect ReadDir {\n  tail list(path: String) -> Array[String],\n  abort fail(msg: String) -> Never,\n  multi flip(p: Float) -> Bool,\n  plain() -> Int,\n  abort(msg: String) -> Int,\n}\n";
     let m = parse_ok(src);
     let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
     assert!(e.is_cap && e.vis == Visibility::Pub);
     let mods: Vec<Option<OpMod>> = e.ops.iter().map(|o| o.modifier).collect();
-    assert_eq!(mods, vec![Some(OpMod::Fun), Some(OpMod::Ctl), Some(OpMod::Abort), Some(OpMod::Multi), None, None]);
-    // A bare operation is `ctl`; an operation may still be *named* `abort`.
-    assert_eq!(e.ops[4].op_mod(), OpMod::Ctl);
-    assert_eq!(e.ops[5].name, "abort");
+    assert_eq!(mods, vec![Some(OpMod::Tail), Some(OpMod::Abort), Some(OpMod::Multi), None, None]);
+    // A bare operation is at-most-once (`Once`); an operation may still be *named* `abort`.
+    assert_eq!(e.ops[3].op_mod(), OpMod::Once);
+    assert_eq!(e.ops[4].name, "abort");
     canonical(src);
+    // `ctl` and `fun` are rejected with clear messages.
+    assert_error("effect E { ctl ask() -> Int }", "E_PARSE");
+    assert_error("effect E { fun get() -> Int }", "E_PARSE");
     // Capability instances in rows.
     let f = fn_named(&parse_ok("fn f() -> Int ! {ReadDir@s, Console, State[Int]@t | e} { 1 }"), "f").clone();
     let row = f.row.unwrap();
@@ -528,7 +543,7 @@ fn attributes() {
     assert!(matches!(&fn_named(&m, "e").body.stmts[0], Stmt::Fn(f) if f.attrs[0].kind == AttrKind::Total));
     canonical("@total fn a() {\n  1\n}\n\n@fbip(0) @tco pub fn c() {\n  1\n}\n");
     // Attributes on effect operations, trait methods and impl methods.
-    canonical("effect E {\n  @total fun get() -> Int,\n}\n\nimpl Show[T] {\n  @total fn show(x) {\n    \"T\"\n  }\n}\n");
+    canonical("effect E {\n  @total tail get() -> Int,\n}\n\nimpl Show[T] {\n  @total fn show(x) {\n    \"T\"\n  }\n}\n");
     let e = assert_error("@foo fn f() { 1 }", "E_PARSE");
     assert!(e.message.contains("@total"), "{}", e.message);
     assert_error("@total @total fn f() { 1 }", "E_PARSE");
@@ -583,7 +598,7 @@ fn head_state_is_the_same_program_as_legacy_let_state() {
 
 #[test]
 fn traits_with_supertraits_assoc_types_and_defaults() {
-    let src = "pub trait IndexSet[c] : Index[c] {\n  type Key;\n  type Val;\n  @total set_at(self: c, k: Key, v: Val) -> c,\n  fn lt(self: c, other: c) -> Bool {\n    true\n  }\n}\n";
+    let src = "pub trait IndexSet[c] : Index[c] {\n  type Key\n  type Val\n  @total fn set_at(self: c, k: Key, v: Val) -> c\n  fn lt(self: c, other: c) -> Bool {\n    true\n  }\n}\n";
     let m = parse_ok(src);
     let ItemKind::Trait(t) = &m.items[0].kind else { panic!() };
     assert_eq!(t.supertraits.len(), 1);
@@ -592,10 +607,8 @@ fn traits_with_supertraits_assoc_types_and_defaults() {
     assert_eq!(t.methods[0].attrs[0].kind, AttrKind::Total);
     assert!(t.methods[0].default_body.is_none() && t.methods[1].default_body.is_some());
     canonical(src);
-    // `fn` keyword and `;` separators as in the spec are accepted too.
-    parse_ok("trait Iterator[it] { type Item; fn next(self: it) -> Option[(Item, it)]; }\ntrait Ord2[a] : Eq[a], Show[a] { fn cmp(x: a, y: a) -> Int; }\n");
-    // Plain v0.1 traits keep their compact form.
-    canonical("trait Num[a] {\n  add(x: a, y: a) -> a,\n}\n");
+    parse_ok("trait Iterator[it] { type Item fn next(self: it) -> Option[(Item, it)] }\ntrait Ord2[a] : Eq[a], Show[a] { fn cmp(x: a, y: a) -> Int }\n");
+    canonical("trait Num[a] {\n  fn add(x: a, y: a) -> a\n}\n");
 }
 
 #[test]
@@ -724,8 +737,38 @@ fn reserved_slice_syntax() {
     // No `f[T](x)` type application: `f[Int](x)` is an index then a call.
     let e = tail_of("f[Int](x)");
     assert!(matches!(&e.kind, ExprKind::Call(callee, _) if matches!(callee.kind, ExprKind::Index(..))));
-    // No infix `@`.
-    assert_error("fn f(a, b) { a @ b }", "E_PARSE");
+    // Infix `@` is reserved for matrix multiplication.
+    let e = assert_error("fn f(a, b) { a @ b }", "E_RESERVED_MATMUL");
+    assert!(e.message.contains("matmul"), "{}", e.message);
+}
+
+#[test]
+fn raw_strings_format_specs_dict_literals_and_match_brace_eq() {
+    // Raw strings: no escapes, no interpolation.
+    assert!(matches!(&tail_of("r\"\\d{4}\"").kind, ExprKind::Str(s) if s == "\\d{4}"));
+    assert!(matches!(&tail_of("r#\"say \"hi\" \\n {x}\"#").kind, ExprKind::Str(s) if s == "say \"hi\" \\n {x}"));
+    // Bare literal inside normal interpolation is E_INTERP_LITERAL.
+    assert_error("fn f() { \"\\d{4}\" }", "E_INTERP_LITERAL");
+    assert_error("fn f() { \"{0}\" }", "E_INTERP_LITERAL");
+    // Format specifiers inside interpolation.
+    let e = tail_of("\"loss = {loss:.4f}, n = {n:04d}, p = {p:.1%}\"");
+    let ExprKind::Interp(parts) = &e.kind else { panic!() };
+    assert!(matches!(&parts[1], InterpPart::Expr { expr, spec: Some(sp) } if is_var(expr, "loss") && sp == ".4f"));
+    assert!(matches!(&parts[3], InterpPart::Expr { expr, spec: Some(sp) } if is_var(expr, "n") && sp == "04d"));
+    assert!(matches!(&parts[5], InterpPart::Expr { expr, spec: Some(sp) } if is_var(expr, "p") && sp == ".1%"));
+    canonical("fn f(loss, n) {\n  \"loss = {loss:.4f}, n = {n:>8}\"\n}\n");
+    // Literal WITH format spec is intentional and accepted; bad format spec errors.
+    parse_ok("fn f() { \"{3.14159:.2f}\" }");
+    assert_error("fn f(x) { \"{x:Int}\" }", "E_FORMAT_SPEC");
+    // Dict literals `{:}` and `{"a": 1, "b": 2}`.
+    assert!(matches!(&tail_of("{:}").kind, ExprKind::Dict(es) if es.is_empty()));
+    assert!(matches!(&tail_of("{\"a\": 1, \"b\": 2}").kind, ExprKind::Dict(es) if es.len() == 2));
+    canonical("fn f() {\n  ({:}, {\"a\": 1, \"b\": 2})\n}\n");
+    // Match arm `{ x = v }` (no comma, no semicolon) parses as `BraceEq`.
+    let e = tail_of("match opt { Some(v) => { x = v }, None => { x = 0, } }");
+    let ExprKind::Match(_, arms) = &e.kind else { panic!() };
+    assert!(matches!(&arms[0].body.kind, ExprKind::BraceEq { name, .. } if name == "x"));
+    assert!(matches!(&arms[1].body.kind, ExprKind::Record(fs) if fs.len() == 1));
 }
 
 #[test]
@@ -744,18 +787,18 @@ pub use geo::{Shape, area}\n\
 \n\
 pub row Console = {Stdout, Stderr, Stdin}\n\
 \n\
-pub cap effect ReadDir {\n  fun list(path: String) -> Array[String],\n  abort fail(msg: String) -> Never, // no resume\n}\n\
+pub cap effect ReadDir {\n  tail list(path: String) -> Array[String],\n  abort fail(msg: String) -> Never, // no resume\n}\n\
 \n\
-pub struct Config { host: String, port: Int } derive (Eq, Show)\n  invariant port > 0\n\
+pub struct Config { host: String, port: Int } derive(Eq, Show)\n  invariant port > 0\n\
 \n\
 type Shape = Circle { r: Float } | Rect { w: Float, h: Float } | Empty\n\
 \n\
-pub trait Iterable[c] {\n  type Item;\n  type Iter;\n  @total iter(self: c) -> Iter,\n}\n\
+pub trait Iterable[c] {\n  type Item\n  type Iter\n  @total fn iter(self: c) -> Iter\n}\n\
 \n\
 /// Sums with a loop.\n\
-@total pub(pkg) fn total_of(xs: Array[Int], f: total (Int) -> Int) -> Int\n  spec requires len(xs) >= 0\n{\n  var total = 0; // accumulator\n  for x in xs {\n    if x < 0 { continue };\n    total += f(x) % 10;\n  };\n  while total > 100 {\n    total -= 100;\n  };\n  total\n}\n\
+@total pub(pkg) fn total_of(xs: Array[Int], f: total (Int) -> Int) -> Int\n  spec requires len(xs) >= 0\n{\n  var total = 0; // accumulator\n  for x in xs {\n    if x < 0 { continue }\n    total += f(x) % 10;\n  }\n  while total > 100 {\n    total -= 100;\n  }\n  total\n}\n\
 \n\
-fn main(cfg: Config) -> String ! {Console, ReadDir@s} {\n  with dir <- open(\"./data\");\n  let c2 = Config { ..cfg, port = 8080 };\n  let n = parse(\"42\")? |> add(1, _);\n  handle run(dir) as h state seen = 0 {\n    return(x) => x,\n    finally(s) => log(\"seen {s} items, {{done}}\"),\n  };\n  \"host = {c2.host}, n = {n}\"\n}\n";
+fn main(cfg: Config) -> String ! {Console, ReadDir@s} {\n  with dir <- open(\"./data\");\n  let c2 = Config { ..cfg, port = 8080 };\n  let n = parse(\"42\")? |> add(1, _);\n  handle run(dir) as h state seen = 0 {\n    return(x) => x,\n    finally(s) => log(\"seen {s} items, {{done}}\"),\n  }\n  \"host = {c2.host}, n = {n}\"\n}\n";
 
 #[test]
 fn kitchen_sink_formats_canonically_with_comments() {

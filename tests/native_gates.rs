@@ -288,7 +288,7 @@ fn arithmetic_and_bounds_traps() {
 fn identifiers_literals_and_arrays() {
     let p = source(
         r#"
-fn int(struct: Int, free: Int) -> Int { struct + free }
+fn int(union: Int, free: Int) -> Int { union + free }
 type Marker = NULL
 fn abort(value: Int) -> Int { match NULL { NULL => int(value, 1) } }
 fn main() -> Unit ! {Console} {
