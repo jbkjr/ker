@@ -2,7 +2,7 @@
 
 Ker is a compiled functional programming language designed so you get **Python-like clarity, strong static guarantees, and C-level native speed** without choosing between them. Values are immutable by default, side effects appear right in function signatures, and ordinary loops and local variables work naturally without borrow-checker annotations.
 
-> **Quick command map:** `ker run file.ker` runs a program, `ker check file.ker` checks types/effects/contracts, `ker test file.ker` runs unit tests and property tests, `ker fmt file.ker` formats code canonically, `ker audit file.ker` lists every side effect and capability a program can use, and `ker repl` starts an interactive session.
+> **Quick command map:** `ker run file.ker` runs a program, `ker check file.ker` checks types/effects/contracts, `ker test file.ker` runs unit tests and property tests, `ker fmt file.ker` prints canonically formatted source to stdout (`ker fmt --write file.ker` edits in place; `--check` verifies formatting), `ker audit file.ker` lists every side effect and capability a program can use, and `ker repl` starts an interactive session. Run `ker <command> --help` for options.
 
 ---
 
@@ -24,7 +24,8 @@ fn main() ! Console {
 - **Booleans:** `and`, `or`, `not` (with `==`, `!=`, `<`, `<=`, `>`, `>=`).
 - **Division & modulo:** `/` is real (`Float`) division. Dividing `Int` by `Int` with `/` is a compile error — write `floor_div(a, b)` for Python-style floored integer division (or `quot(a, b)` for truncation toward zero), or `to_float(a) / to_float(b)`. `%` is Python-style floored modulo (`-1 % 5 == 4`).
 - **Comments:** `// line comment` and `/// doc comment`. Writing `a // 2` triggers a helpful lint warning in case you meant `floor_div(a, 2)`.
-- **String length:** `len(s)` returns the **$O(1)$ UTF-8 byte length** (so `len("héllo") == 6`). For Unicode characters, use `str::char_len(s)` or `for ch in str::chars(s)`.
+- **String length & utilities:** `len(s)` returns the **$O(1)$ UTF-8 byte length** (so `len("héllo") == 6`). For Unicode characters, use `str::char_len(s)` or `for ch in str::chars(s)`. Common helpers live in `str::` (and work with dot syntax): `s.trim()`, `s.split(sep)`, `str::join(parts, sep)`, `s.starts_with(p)`, `s.ends_with(p)`, `s.contains(sub)`, `s.slice(lo, hi)`, `str::parse_int(s)` (→ `Result[Int, String]`), `str::parse_float(s)`.
+- **Numeric helpers:** `abs(x)`, `min(a, b)`, `max(a, b)`, `sum(xs)`, and `sort(xs)` (stable ascending sort returning a new `Array`) are available in the prelude.
 - **Strings, raw strings, and interpolation:**
   - `"{name}: {loss:.4f}"` interpolates expressions with Python format specs (`.4f`, `04d`, `>10`, `.2e`, `.1%`).
   - Escape literal braces with `{{` and `}}`.
@@ -54,6 +55,7 @@ total fn area(s: Shape) -> Float {
 }
 ```
 
+- **Tuples & pattern bindings:** Tuples support both destructuring (`let (a, b) = pair`) and positional access (`pair.0`, `pair.1`). Inside `match`, use `pat as name` to bind the matched value while also destructuring it (e.g., `Some(x) as opt => ...`).
 - **Construction & update:** `Point { x: 1.0, y: 2.0 }`, shorthand `Point { x, y }`, immutable copy-with-update `Point { ..p, x: 5.0 }` (or `{ ..r, x: 5.0 }` for anonymous records `{ x: 1.0, y: 2.0 }`).
 - **Methods:** Any function in `Point`'s module taking `Point` first can be called with dot syntax: `p.norm()`.
 - **Encapsulation (`opaque`):** `pub opaque struct Secret { ... }` hides fields outside its module and does **not** auto-derive `Eq`/`Ord`/`Show`. The owning module opts in via `derive(Eq, Show)` or an explicit `impl`.
@@ -89,17 +91,21 @@ Square brackets `[...]` are for collections (arrays and dicts); curly braces `{.
 |---|---|---|---|
 | `Array[a]` | `[1, 2, 3]` | Index `0..len-1` | Contiguous COW buffer; negative index is an error (`xs.last()`) |
 | `Dict[k, v]` | `["a": 1, "b": 2]`, empty `[:]` | **Insertion order** (like Python 3.7+) | Deterministic iteration, HashDoS-resistant, `Eq` is order-independent |
-| `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order** | `range(lo, hi)`, `min_entry()`, `max_entry()`, canonical `Eq`/`Ord`/`Show`, usable as map key |
+| `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order** | `range(lo, hi)` (half-open `[lo, hi)` → `Array[(k, v)]`), `min_entry()`, `max_entry()`, canonical `Eq`/`Ord`/`Show`, usable as map key |
 
 ```ker
 fn demo_dicts() -> Dict[String, Int] {
   let scores = ["alice": 95, "bob": 88]
   var counts: Dict[String, Int] = [:]
-  counts["alice"] = scores.find_or("alice", 0) + 1
+  for (name, score) in scores {
+    counts[name] = score + 1
+  }
   counts
 }
 ```
 
+- **Iterating dicts (`for (k, v) in d`):** Unlike Python's keys-only `for k in d`, iterating a `Dict` or `SortedDict` yields `(key, value)` pairs directly: `for (k, v) in d { ... }`. You can also call `d.keys()`, `d.values()`, and `d.entries()` (on both `Dict` and `SortedDict`).
+- **Sorted range queries:** `SortedDict::range(lo, hi)` (or `sd.range(lo, hi)`) is **half-open `[lo, hi)`** — it includes keys `k >= lo` and excludes `k >= hi` — and returns `Array[(k, v)]` in sorted key order.
 - **Float keys (`-0.0` and `NaN`):** `==` and `<` on `Float` obey IEEE-754 (`NaN != NaN`), while `Ord[Float]::cmp` (used by `Dict`, `SortedDict`, and `sort`) uses NumPy total order (`-0.0` equivalent to `+0.0`, all `NaN`s equal and sorted last, preserving the first-inserted key representative).
 - **Sets:** `Set[k]` (insertion-ordered) and `SortedSet[k]` (sorted).
 
@@ -121,7 +127,8 @@ If a function has no `! ...` clause, it is **pure** — guaranteed to perform no
 - `?` turns `Result[a, e]` into `a ! Throw[e]`.
 - When a function declares `Throw[Error]`, any `Throw[t]` inside its body where `ToError[t]` is implemented converts automatically at the function boundary.
 - `with attempt()` is the exact inverse of `?`: it converts `Throw[e]` back into `Result[a, e]`.
-- Unhandled `Throw` in `main` prints a clean error message and exits with code **`1`** (fatal traps like out-of-bounds or overflow exit with **`3`**).
+- **`Error` and `IoError`:** Both `Error` and `IoError` are `opaque` standard types; inspect them with `err.message()`, `io_err.kind()` (`IoErrorKind`), and `io_err.path()` (`Option[String]`). Host I/O operations (`read_file`, `write_file`, `fs::open_read_dir`, `dir.read_at`, `dir.list_at`) return `Result[_, IoError]`, so compose them cleanly with `?`.
+- **Unhandled `Throw`:** Unhandled `Throw` in `main` prints a clean error message and exits with code **`1`** (fatal traps like out-of-bounds or overflow exit with **`3`**).
 
 ```ker
 fn check_port(n: Int) -> Result[Int, String] {
@@ -164,8 +171,8 @@ fn run_demo() -> (Int, Int) {
 }
 ```
 
-- **`finally => cleanup()`** runs deterministically on normal return, abort/`Throw`, or cancellation, with the handler's `state` variable directly in scope.
-- **Scoped capabilities (`cap effect`):** `with dir <- fs::open_read_dir("./data")` mints a confined handle (`dir.read_at(path)`, `dir.list_at(".")`) enforced by the OS kernel (`openat2` / dirfd traversal) so code holding `dir` can never escape `./data` via `..` or symlinks.
+- **`finally => cleanup()` & `where OneShot[e]`:** A `finally` clause runs deterministically on normal return, abort/`Throw`, or cancellation, with the handler's `state` variable directly in scope. When adding `finally` to a handler polymorphic over an outer effect row `e`, add `where OneShot[e]` (for example `fn with_resource(body: () -> a ! {MyEff | e}) -> a ! e where OneShot[e]`) so the compiler knows outer effects cannot resume the block multiple times and duplicate cleanup.
+- **Scoped capabilities (`cap effect`):** `with dir <- fs::open_read_dir("./data")` mints a confined handle (`dir.read_at(path)`, `dir.list_at(".")`, returning `Result[_, IoError]` on fallible I/O ops) enforced by the OS kernel (`openat2` / dirfd traversal) so code holding `dir` can never escape `./data` via `..` or symlinks.
 
 ---
 
@@ -174,7 +181,7 @@ fn run_demo() -> (Int, Int) {
 - **`requires` / `ensures` / `invariant`:** Non-recursive $O(1)$ pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound automatically inside `ensures`, and remains an ordinary variable name everywhere else!).
 - **`spec requires` / `spec ensures` / `spec invariant`:** Arbitrary (even recursive) specifications checked in `ker test`, `ker prop`, and debug builds, erased in `--release`.
 - **`total fn`:** Guarantees termination (structural recursion or `decreases` measure) and forbids hidden divergence. Performance assertions use `@fbip`, `@tco`, and `@kernel`.
-- **First-class `test` and `prop`:**
+- **First-class `test` and `prop`:** `test` blocks use `assert` statements; **`prop` bodies return `Bool` directly** (do not use `assert` inside `prop`, because the runner shrinks failing inputs by testing when the `Bool` expression returns `false`):
 
 ```ker
 total fn abs_val(x: Int) -> Int
@@ -186,5 +193,9 @@ total fn abs_val(x: Int) -> Int
 test "abs_val basic" {
   assert abs_val(-5) == 5
   assert abs_val(0) == 0
+}
+
+prop "abs_val is non-negative and even" (x: Int) {
+  x <= -1000000 or (abs_val(x) >= 0 and abs_val(0 - x) == abs_val(x))
 }
 ```

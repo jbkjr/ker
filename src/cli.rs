@@ -25,39 +25,41 @@ use crate::tools;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "\
-ker 0.1.0 — a capability-secure, effect-typed functional language
-
-usage: ker <command> [options] <file.ker>
-
-commands:
-  run [--eval|--native] [--allow-eval-fallback] [--contracts=default|verify-proved] FILE
-                               run `main` (default: the reference evaluator, instant startup,
-                               multi-shot handlers). --native compiles to C first and fails on
-                               unsupported features unless --allow-eval-fallback is passed;
-                               --native-only, --no-reuse, --asan and --opt <0-3> imply --native;
-                               --stats works on both
-  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE
-                               run every `test` and `prop` (seeded, shrinking, replayable);
-                               refuses programs with unfilled `?hole`s;
-                               --exact matches the whole name instead of a substring
-  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE
-                               compile to a native executable (refuses programs with holes)
-  repl                         interactive session: expressions, `let`, declarations, :help
-  check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE
-                               type- and effect-check (--strict rejects `?hole`s;
-                               JSON: versioned diagnostics + holes)
-  fmt [--check|--write] FILE   format canonically (prints to stdout by default)
-  hash [--json] FILE           content digests of every definition
-  graph [--json] FILE          dependency graph with definition and dependency digests
-  audit [--json] FILE          capability manifest with call-chain provenance
-  query [--json] Q FILE        search by type (`(Int) -> Int`) or effects (`! {Console}`,
-                               `exact ! {}`, `subset ! {Console, Rand}`)
-  iface FILE                   signatures only (inferred types, effects, contracts)
-  ir FILE                      print the Core IR
-
-exit codes: 0 ok, 1 errors / failed tests, 2 usage or I/O, 3 runtime trap
-";
+const USAGE: &str = concat!(
+    "ker ",
+    env!("CARGO_PKG_VERSION"),
+    " — a capability-secure, effect-typed functional language\n\
+\n\
+usage: ker <command> [options] <file.ker>\n\
+\n\
+commands:\n\
+  run [--eval|--native] [--allow-eval-fallback] [--contracts=default|verify-proved] FILE\n\
+                               run `main` (default: the reference evaluator, instant startup,\n\
+                               multi-shot handlers). --native compiles to C first and fails on\n\
+                               unsupported features unless --allow-eval-fallback is passed;\n\
+                               --native-only, --no-reuse, --asan and --opt <0-3> imply --native;\n\
+                               --stats works on both\n\
+  test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE\n\
+                               run every `test` and `prop` (seeded, shrinking, replayable);\n\
+                               refuses programs with unfilled `?hole`s;\n\
+                               --exact matches the whole name instead of a substring\n\
+  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE\n\
+                               compile to a native executable (refuses programs with holes)\n\
+  repl                         interactive session: expressions, `let`, declarations, :help\n\
+  check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE\n\
+                               type- and effect-check (--strict rejects `?hole`s;\n\
+                               JSON: versioned diagnostics + holes)\n\
+  fmt [--check|--write] FILE   format canonically (prints to stdout by default)\n\
+  hash [--json] FILE           content digests of every definition\n\
+  graph [--json] FILE          dependency graph with definition and dependency digests\n\
+  audit [--json] FILE          capability manifest with call-chain provenance\n\
+  query [--json] Q FILE        search by type (`(Int) -> Int`) or effects (`! {Console}`,\n\
+                               `exact ! {}`, `subset ! {Console, Rand}`)\n\
+  iface FILE                   signatures only (inferred types, effects, contracts)\n\
+  ir FILE                      print the Core IR\n\
+\n\
+exit codes: 0 ok, 1 errors / failed tests, 2 usage or I/O, 3 runtime trap\n"
+);
 
 /// Entry point used by `main.rs`.
 pub fn main() -> i32 {
@@ -108,9 +110,17 @@ fn parse_opts(args: &[String], bools: &[&str], valued: &[&str]) -> Result<Opts, 
         };
         let name = match name.as_str() {
             "-o" => "--out".to_string(),
+            "-h" => "--help".to_string(),
             "--sanitize" => "--asan".to_string(),
             _ => name,
         };
+        if name == "--help" {
+            if inline.is_some() {
+                return Err(format!("option `{}` does not take a value", name));
+            }
+            o.flags.push(name);
+            continue;
+        }
         if valued.contains(&name.as_str()) {
             let v = match inline {
                 Some(v) => v,
@@ -174,6 +184,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 2;
         }
     };
+    if opts.has("--help") {
+        let _ = write!(out, "{}", USAGE);
+        return 0;
+    }
     // Review C3: every command takes a fixed number of positional arguments,
     // and option values are validated before any file is read.
     let arity = match cmd.as_str() {

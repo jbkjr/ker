@@ -414,8 +414,8 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
         } break;
     case KT_SCAN_STORAGE: { KtStorage *s=(KtStorage *)h; f(c,(KtHeader *)s->lease,a); break; }
     case KT_SCAN_DICT: {
-        KtDict *d=(KtDict *)h;
-        f(c,&d->page->h,a); f(c,(KtHeader *)&d->ord->h,a); break;
+        KtDict *dict=(KtDict *)h;
+        f(c,&dict->page->h,a); f(c,(KtHeader *)&dict->ord->h,a); break;
     }
     case KT_SCAN_PAGE: {
         Page *p=(Page *)h;
@@ -426,8 +426,8 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
         break;
     }
     case KT_SCAN_SORTED: {
-        KtSortedDict *d=(KtSortedDict *)h;
-        f(c,&d->node->h,a); f(c,(KtHeader *)&d->ord->h,a); break;
+        KtSortedDict *sdict=(KtSortedDict *)h;
+        f(c,&sdict->node->h,a); f(c,(KtHeader *)&sdict->ord->h,a); break;
     }
     case KT_SCAN_ORD: f(c,((KtOrd *)h)->data_owner,a); break;
     case KT_SCAN_NODE: {
@@ -1125,38 +1125,41 @@ void kt_sorted_show(KtCtx *c,const KtSortedDict *d,KtShowEntry f,void *data) {
 }
 
 size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
-    int64_t skip=0;
-    for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
-        if (f->label_key==label_key) skip+=f->delta;
-    }
-    return skip>0?(size_t)skip:0;
-}
-static size_t evidence_skip_for_gen(KtEvidence ev,uint64_t label_key,uint64_t gen) {
-    uint64_t cancels=0, skips=0;
+    uint64_t skip=0;
     for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
         if (f->label_key!=label_key) continue;
-        if (f->delta<0) {
+        if (f->delta>0) {
+            uint64_t d=(uint64_t)f->delta;
+            skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+        } else if (f->delta<0) {
             uint64_t d=(uint64_t)0-(uint64_t)f->delta;
-            cancels=cancels>UINT64_MAX-d?UINT64_MAX:cancels+d;
-        } else if (f->delta>0) {
-            uint64_t rem=(uint64_t)f->delta;
-            if (cancels>0) {
-                uint64_t take=cancels<rem?cancels:rem;
-                cancels-=take; rem-=take;
-            }
-            /* below_gen==0 is a legacy sentinel for 3-field C initializers (unbounded). */
-            if (rem>0 && (f->below_gen==0 || f->below_gen>gen))
-                skips=skips>UINT64_MAX-rem?UINT64_MAX:skips+rem;
+            skip=skip>d?skip-d:0;
         }
     }
-    return skips>(uint64_t)SIZE_MAX?SIZE_MAX:(size_t)skips;
+    return skip>(uint64_t)SIZE_MAX?SIZE_MAX:(size_t)skip;
 }
 KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
-    size_t skipped=0;
+    const KtEvFrame *f=(const KtEvFrame *)ev;
+    uint64_t skip=0;
     for (KtPrompt *p=c->prompts; p; p=p->parent) {
+        while (f) {
+            /* below_gen==0 is a legacy sentinel for 3-field C initializers (before all prompts). */
+            uint64_t eff_below=f->below_gen?f->below_gen:UINT64_MAX;
+            if (eff_below<=p->generation) break;
+            if (f->label_key==label_key) {
+                if (f->delta>0) {
+                    uint64_t d=(uint64_t)f->delta;
+                    skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+                } else if (f->delta<0) {
+                    uint64_t d=(uint64_t)0-(uint64_t)f->delta;
+                    skip=skip>d?skip-d:0;
+                }
+            }
+            f=f->parent;
+        }
         if (p->label_key!=label_key) continue;
-        if (evidence_skip_for_gen(ev,label_key,p->generation)>skipped) {
-            ++skipped;
+        if (skip>0) {
+            --skip;
             continue;
         }
         return p;

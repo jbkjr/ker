@@ -659,13 +659,15 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         KtPrompt p1,p2;
         kt_prompt_push(healthy_ctx,&p1,0xAA,NULL,kt_unit(),NULL);
         kt_prompt_push(healthy_ctx,&p2,0xAA,NULL,kt_unit(),NULL);
+        /* Normative innermost-out merge-walk: dup sits OUTSIDE mask (`dup { mask { perform } }`). */
         KtEvFrame mask1={NULL,0xAA,+1,0};
-        KtEvFrame dup1={&mask1,0xAA,-1,0};
+        KtEvFrame dup_outer={NULL,0xAA,-1,0};
+        KtEvFrame mask_inner={&dup_outer,0xAA,+1,0};
         KtEvFrame other={&mask1,0xBB,+1,0};
         assert(kt_prompt_find_ev(healthy_ctx,NULL,0xAA)==&p2);
         assert(kt_prompt_find_ev(healthy_ctx,&mask1,0xAA)==&p1);
         assert(kt_prompt_find_ev(healthy_ctx,&other,0xAA)==&p1);
-        assert(kt_prompt_find_ev(healthy_ctx,&dup1,0xAA)==&p2);
+        assert(kt_prompt_find_ev(healthy_ctx,&mask_inner,0xAA)==&p2);
         /* Fable H1: mask pushed BEFORE inner prompt p3 must NOT skip p3! */
         KtEvFrame gen_mask;
         KtEvidence ev_m=kt_ev_push_mask(healthy_ctx,&gen_mask,NULL,0xAA,+1);

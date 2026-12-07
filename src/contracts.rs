@@ -197,6 +197,9 @@ struct Prover<'r> {
     /// Definitions that are recursive, contain loops, call O(n) builtins, or
     /// transitively reach one. Ordinary (non-`spec`) contracts cannot call them.
     non_o1: HashSet<DefId>,
+    /// Local `fn` declarations that are recursive (directly or mutually),
+    /// contain loops, call O(n) builtins/helpers, or make higher-order calls.
+    non_o1_locals: HashSet<NodeId>,
     /// Result value of a non-recursive function, and whether running its
     /// body (or checking its contracts) may trap.
     summaries: HashMap<DefId, (AV, bool)>,
@@ -210,6 +213,12 @@ struct Prover<'r> {
     /// an unknown callee, ...). A condition that may trap is never `Proved`:
     /// erasing it would erase the trap.
     trap: bool,
+    /// Joined abstract value of every `return` executed in the current
+    /// function body (reset per function and saved/restored across nested
+    /// lambdas, local `fn`s, summaries and condition checks).
+    returned: Option<AV>,
+    /// Whether the current control-flow path has definitely exited via `return`.
+    diverged: bool,
     /// Local `fn` declarations by binder (review S14), with their defining source.
     local_fns: HashMap<NodeId, (&'r FnDecl, SourceId)>,
     /// Functions whose preconditions are being evaluated (a contract that
@@ -226,18 +235,21 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
             local_fns.insert(id, (f, d.source));
         }
     }
-    let non_o1 = compute_non_o1_defs(r);
+    let (non_o1, non_o1_locals) = compute_non_o1(r, typed, &local_fns);
     let mut p = Prover {
         r,
         typed,
         sources,
         non_o1,
+        non_o1_locals,
         summaries: HashMap::new(),
         in_progress: Vec::new(),
         diags: Vec::new(),
         source: SourceId(0),
         report_calls: false,
         trap: false,
+        returned: None,
+        diverged: false,
         local_fns,
         checking: Vec::new(),
     };
@@ -340,7 +352,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         if ensures.is_empty() {
             continue;
         }
-        let result = p.eval_block(&f.body, &mut env.clone());
+        let result = p.eval_fn_body(&f.body, &mut env.clone());
         for (i, c) in ensures {
             let (status, what) = match c.kind {
                 ContractKind::Decreases => (ContractStatus::RuntimeCheck, "termination measure"),
@@ -427,7 +439,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
                             p.assume(&c.expr, true, &mut env);
                         }
                     }
-                    p.eval_block(&f.body, &mut env);
+                    p.eval_fn_body(&f.body, &mut env);
                 }
             }
             (DefKind::Let, ItemKind::Let(l)) => {
@@ -485,7 +497,7 @@ fn static_contracts(p: &mut Prover, f: &FnDecl, source: SourceId) {
     if !f.contracts.iter().any(|c| c.kind.is_ensures()) {
         return;
     }
-    let result = p.eval_block(&f.body, &mut env.clone());
+    let result = p.eval_fn_body(&f.body, &mut env.clone());
     for c in &f.contracts {
         if !c.kind.is_ensures() {
             continue;
@@ -518,9 +530,10 @@ fn format_loc(sources: &SourceMap, source: SourceId, span: Span) -> String {
 /// Builtins whose runtime cost is O(n) in a collection or string length.
 fn is_on_builtin(name: &str, module: Option<&str>) -> bool {
     match (module, name) {
-        (Some("array"), "sum" | "dot" | "scale" | "range") => true,
-        (Some("map"), "from_array") => true,
-        (_, "map" | "filter" | "fold" | "reduce" | "sum" | "dot" | "scale" | "sort" | "reverse" | "to_array" | "to_list" | "concat" | "join" | "chars" | "char_len" | "char_count" | "str_len") => true,
+        (Some("array"), "sum" | "dot" | "scale" | "range" | "sort") => true,
+        (Some("dict" | "sorted_dict" | "set" | "sorted_set"), "from_array" | "keys" | "values" | "entries" | "range") => true,
+        (Some("str"), "slice" | "chars" | "char_len" | "split" | "join" | "trim" | "contains" | "starts_with" | "ends_with" | "parse_int" | "parse_float") => true,
+        (_, "map" | "filter" | "fold" | "reduce" | "sum" | "dot" | "scale" | "sort" | "reverse" | "to_array" | "to_list" | "concat" | "join" | "chars" | "char_len" | "char_count" | "slice") => true,
         _ => false,
     }
 }
@@ -546,6 +559,9 @@ fn is_on_std_name(name: &str) -> bool {
             | "chars"
             | "char_len"
             | "char_count"
+            | "str_slice"
+            | "str__slice"
+            | "slice"
             | "all"
             | "any"
             | "zip_with"
@@ -553,11 +569,394 @@ fn is_on_std_name(name: &str) -> bool {
     )
 }
 
-/// Precompute every definition that is recursive, contains a loop, calls an
-/// O(n) collection-traversal builtin/std helper, or transitively calls one.
-fn compute_non_o1_defs(r: &Resolved) -> HashSet<DefId> {
+/// Stdlib polymorphic comparison helpers whose O(1) cost depends on the
+/// instantiated argument type at the call site.
+fn is_std_compare_wrapper(r: &Resolved, d: DefId) -> bool {
+    let di = r.def(d);
+    di.is_std && matches!(di.name.as_str(), "eq" | "cmp" | "lt" | "le" | "gt" | "ge")
+}
+
+/// Is `ty` a fixed-size scalar or non-recursive flat value whose structural
+/// `==`/`!=`/`<`/`<=`/`>`/`>=` comparison is O(1)?
+fn is_o1_comparable_ty(
+    r: &Resolved,
+    typed: &Typed,
+    ty: &crate::types::Ty,
+    non_o1: Option<&HashSet<DefId>>,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) -> bool {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(c, args) => match c {
+            TyCon::Int
+            | TyCon::Float
+            | TyCon::I8
+            | TyCon::I16
+            | TyCon::I32
+            | TyCon::F32
+            | TyCon::U8
+            | TyCon::U16
+            | TyCon::U32
+            | TyCon::U64
+            | TyCon::Char
+            | TyCon::Bool
+            | TyCon::Unit
+            | TyCon::Never => true,
+            TyCon::String | TyCon::Bytes | TyCon::Array | TyCon::Cont | TyCon::Cap(_) => false,
+            TyCon::Adt(tid) => {
+                if !visiting.insert(*tid) {
+                    return false;
+                }
+                let tinfo = r.ty(*tid);
+                if tinfo.module == r.std_module && tinfo.ctors.is_empty() && tinfo.name != "Range" {
+                    visiting.remove(tid);
+                    return false;
+                }
+                if let Some(non_o1_set) = non_o1 {
+                    for tr_name in ["Eq", "Ord"] {
+                        if let Some(tr) = r.trait_named(tr_name) {
+                            if let Some(crate::infer::Instance::Impl(imp, _)) = typed.instance_for(r, tr, &z) {
+                                if r.impls[imp.index()].methods.iter().any(|(_, md)| non_o1_set.contains(md)) {
+                                    visiting.remove(tid);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                let ok = r.ty(*tid).ctors.iter().all(|cid| {
+                    let Some(sc) = typed.ctor_schemes.get(cid.index()) else {
+                        return true;
+                    };
+                    match &sc.ty {
+                        Ty::Fn(fields, _, _) => fields.iter().all(|ft| {
+                            let inst = ft.instantiate(args);
+                            is_o1_comparable_ty(r, typed, &inst, non_o1, visiting)
+                        }),
+                        _ => true,
+                    }
+                });
+                visiting.remove(tid);
+                ok
+            }
+        },
+        Ty::Tuple(ts) => ts.iter().all(|t| is_o1_comparable_ty(r, typed, t, non_o1, visiting)),
+        Ty::Record(row) => {
+            let (fields, tail) = row.row_parts();
+            tail == Ty::RowEmpty && fields.iter().all(|(_, fts)| fts.iter().all(|t| is_o1_comparable_ty(r, typed, t, non_o1, visiting)))
+        }
+        Ty::Error => true,
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Fn(..) | Ty::RowEmpty | Ty::RowExt(..) => false,
+    }
+}
+
+/// Is `ty` statically guaranteed reflexive for `==` / `<=` / `>=`?
+/// Excludes `Float`/`F32`, type variables, containers/fields containing them,
+/// recursive ADTs, and any type with a hand-written `Eq`/`Ord` impl.
+fn is_reflexive_ty(
+    r: &Resolved,
+    typed: &Typed,
+    tr_id: Option<crate::resolve::TraitId>,
+    ty: &crate::types::Ty,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) -> bool {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(c, args) => match c {
+            TyCon::Int
+            | TyCon::I8
+            | TyCon::I16
+            | TyCon::I32
+            | TyCon::U8
+            | TyCon::U16
+            | TyCon::U32
+            | TyCon::U64
+            | TyCon::Bool
+            | TyCon::String
+            | TyCon::Char
+            | TyCon::Unit
+            | TyCon::Bytes
+            | TyCon::Never => true,
+            TyCon::Float | TyCon::F32 | TyCon::Cont | TyCon::Cap(_) => false,
+            TyCon::Array => args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting)),
+            TyCon::Adt(tid) => {
+                if let Some(tr) = tr_id {
+                    if matches!(typed.instance_for(r, tr, &z), Some(crate::infer::Instance::Impl(..))) {
+                        return false;
+                    }
+                }
+                let tinfo = r.ty(*tid);
+                if tinfo.module == r.std_module && tinfo.ctors.is_empty() {
+                    return match tinfo.name.as_str() {
+                        "Dict" | "SortedDict" | "Set" | "SortedSet" => {
+                            args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting))
+                        }
+                        "Error" | "IoError" | "Range" => true,
+                        _ => false,
+                    };
+                }
+                if !visiting.insert(*tid) {
+                    return false;
+                }
+                let ok = r.ty(*tid).ctors.iter().all(|cid| {
+                    let Some(sc) = typed.ctor_schemes.get(cid.index()) else {
+                        return true;
+                    };
+                    match &sc.ty {
+                        Ty::Fn(fields, _, _) => fields.iter().all(|ft| {
+                            let inst = ft.instantiate(args);
+                            is_reflexive_ty(r, typed, tr_id, &inst, visiting)
+                        }),
+                        _ => true,
+                    }
+                });
+                visiting.remove(tid);
+                ok
+            }
+        },
+        Ty::Tuple(ts) => ts.iter().all(|t| is_reflexive_ty(r, typed, tr_id, t, visiting)),
+        Ty::Record(row) => {
+            let (fields, tail) = row.row_parts();
+            tail == Ty::RowEmpty && fields.iter().all(|(_, fts)| fts.iter().all(|t| is_reflexive_ty(r, typed, tr_id, t, visiting)))
+        }
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Fn(..) | Ty::RowEmpty | Ty::RowExt(..) | Ty::Error => false,
+    }
+}
+
+/// Does a call expression invoke an unknown/first-class callee (function
+/// parameter, closure variable, or computed expression) rather than a static
+/// def, constructor, builtin, trait method, dot-call, or known local `fn`?
+fn is_higher_order_call(r: &Resolved, typed: &Typed, local_fns: &HashMap<NodeId, (&FnDecl, SourceId)>, e: &Expr) -> bool {
+    if typed.dot_calls.contains_key(&e.id) {
+        return false;
+    }
+    let Some((callee, _)) = e.call_parts() else {
+        return false;
+    };
+    match r.res.get(&callee.id) {
+        Some(Res::Value(_)) => false,
+        Some(Res::Local(LocalId(b))) if local_fns.contains_key(b) => false,
+        _ => true,
+    }
+}
+
+/// Operand type of a comparison operator or a call to a std comparison helper.
+fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&'a crate::types::Ty> {
+    if let Some(crate::infer::DotCall::Fn(ValueRef::Def(cd))) = typed.dot_calls.get(&e.id) {
+        if is_std_compare_wrapper(r, *cd) {
+            if let ExprKind::Call(callee, _) = &e.kind {
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    return typed.expr_types.get(&base.id);
+                }
+            }
+        }
+        return None;
+    }
+    let (callee, args) = e.call_parts()?;
+    let target_def = match r.res.get(&callee.id) {
+        Some(Res::Value(ValueRef::Def(cd))) => Some(*cd),
+        _ => match typed.insts.get(&callee.id).map(|i| i.target) {
+            Some(crate::infer::Target::Value(ValueRef::Def(cd))) => Some(cd),
+            _ => None,
+        },
+    };
+    if let Some(cd) = target_def {
+        if is_std_compare_wrapper(r, cd) {
+            return args.first().and_then(|a| typed.expr_types.get(&a.id));
+        }
+    }
+    None
+}
+
+/// Collect custom `Eq`/`Ord` impl methods reachable through structural comparison on `ty`.
+fn collect_compare_impl_defs(
+    r: &Resolved,
+    typed: &Typed,
+    ty: &crate::types::Ty,
+    out: &mut Vec<DefId>,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(TyCon::Adt(tid), args) => {
+            for tr_name in ["Eq", "Ord"] {
+                if let Some(tr) = r.trait_named(tr_name) {
+                    if let Some(crate::infer::Instance::Impl(imp, _)) = typed.instance_for(r, tr, &z) {
+                        out.extend(r.impls[imp.index()].methods.iter().map(|(_, md)| *md));
+                    }
+                }
+            }
+            if visiting.insert(*tid) {
+                for cid in &r.ty(*tid).ctors {
+                    if let Some(sc) = typed.ctor_schemes.get(cid.index()) {
+                        if let Ty::Fn(fields, _, _) = &sc.ty {
+                            for ft in fields {
+                                let inst = ft.instantiate(args);
+                                collect_compare_impl_defs(r, typed, &inst, out, visiting);
+                            }
+                        }
+                    }
+                }
+                visiting.remove(tid);
+            }
+        }
+        Ty::Con(_, args) | Ty::Tuple(args) => {
+            for a in args {
+                collect_compare_impl_defs(r, typed, a, out, visiting);
+            }
+        }
+        Ty::Record(row) => {
+            let (fields, _) = row.row_parts();
+            for (_, fts) in fields {
+                for ft in fts {
+                    collect_compare_impl_defs(r, typed, &ft, out, visiting);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Precompute every top-level definition and local `fn` that is recursive
+/// (directly or mutually), contains a loop, calls an O(n) builtin/std helper,
+/// performs a higher-order call or O(n) structural comparison, or transitively
+/// reaches one.
+fn compute_non_o1(
+    r: &Resolved,
+    typed: &Typed,
+    local_fns: &HashMap<NodeId, (&FnDecl, SourceId)>,
+) -> (HashSet<DefId>, HashSet<NodeId>) {
     let g = r.graph_with_dispatch();
     let mut non_o1: HashSet<DefId> = HashSet::new();
+    let mut non_o1_locals: HashSet<NodeId> = HashSet::new();
+    let mut local_to_local: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut local_to_def: HashMap<NodeId, Vec<DefId>> = HashMap::new();
+    let mut def_to_local: HashMap<DefId, Vec<NodeId>> = HashMap::new();
+    let mut extra_def_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
+
+    let scan_body = |b: &Block,
+                     is_std: bool,
+                     direct_hit: &mut bool,
+                     loc_deps: &mut Vec<NodeId>,
+                     def_deps: &mut Vec<DefId>| {
+        crate::totality::visit_block(b, &mut |x| {
+            if let Some(u) = r.dispatch_uses.get(&x.id) {
+                def_deps.extend(u.all.iter().copied());
+            }
+            match &x.kind {
+                ExprKind::For { .. } | ExprKind::While { .. } | ExprKind::Binary(BinOp::Concat, ..) => {
+                    *direct_hit = true;
+                }
+                ExprKind::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, _) => {
+                    if let Some(ty) = typed.expr_types.get(&a.id) {
+                        if !is_std && !is_o1_comparable_ty(r, typed, ty, None, &mut HashSet::new()) {
+                            *direct_hit = true;
+                        }
+                        collect_compare_impl_defs(r, typed, ty, def_deps, &mut HashSet::new());
+                    }
+                }
+                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    if is_higher_order_call(r, typed, local_fns, x) {
+                        *direct_hit = true;
+                    }
+                    if let Some(crate::infer::DotCall::Fn(vref)) = typed.dot_calls.get(&x.id) {
+                        match vref {
+                            ValueRef::Builtin(bi_id) => {
+                                let bi = &r.builtins[bi_id.index()];
+                                if is_on_builtin(bi.name, bi.module) {
+                                    *direct_hit = true;
+                                }
+                            }
+                            ValueRef::Def(cd) => def_deps.push(*cd),
+                            _ => {}
+                        }
+                    }
+                    if let Some(arg_ty) = compare_call_arg_ty(r, typed, x) {
+                        if !is_std && !is_o1_comparable_ty(r, typed, arg_ty, None, &mut HashSet::new()) {
+                            *direct_hit = true;
+                        }
+                        collect_compare_impl_defs(r, typed, arg_ty, def_deps, &mut HashSet::new());
+                    }
+                    if let Some((callee, _)) = x.call_parts() {
+                        if let Some(inst) = typed.insts.get(&callee.id) {
+                            match inst.target {
+                                crate::infer::Target::Value(ValueRef::Builtin(bi_id)) => {
+                                    let bi = &r.builtins[bi_id.index()];
+                                    if is_on_builtin(bi.name, bi.module) {
+                                        *direct_hit = true;
+                                    }
+                                }
+                                crate::infer::Target::Value(ValueRef::Def(cd)) => def_deps.push(cd),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ExprKind::Block(inner) => {
+                    for s in &inner.stmts {
+                        if let Stmt::Fn(lf) = s {
+                            loc_deps.push(lf.id);
+                        }
+                    }
+                }
+                ExprKind::Var(_) => match r.res.get(&x.id) {
+                    Some(Res::Value(ValueRef::Builtin(bi_id))) => {
+                        let bi = &r.builtins[bi_id.index()];
+                        if is_on_builtin(bi.name, bi.module) {
+                            *direct_hit = true;
+                        }
+                    }
+                    Some(Res::Value(ValueRef::Def(cd))) => def_deps.push(*cd),
+                    Some(Res::Local(LocalId(lb))) if local_fns.contains_key(lb) => loc_deps.push(*lb),
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        for s in &b.stmts {
+            if let Stmt::Fn(lf) = s {
+                loc_deps.push(lf.id);
+            }
+        }
+    };
+
+    // 1. Local functions: direct triggers and call edges.
+    for (&lid, (lf, _)) in local_fns {
+        let mut hit = false;
+        let mut ldeps = Vec::new();
+        let mut ddeps = Vec::new();
+        scan_body(&lf.body, false, &mut hit, &mut ldeps, &mut ddeps);
+        if hit {
+            non_o1_locals.insert(lid);
+        }
+        local_to_local.insert(lid, ldeps);
+        local_to_def.insert(lid, ddeps);
+    }
+
+    // Detect direct and mutual recursion among local `fn`s.
+    for &start in local_fns.keys() {
+        if non_o1_locals.contains(&start) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<NodeId> = local_to_local.get(&start).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                non_o1_locals.insert(start);
+                break;
+            }
+            if seen.insert(cur) {
+                if let Some(nexts) = local_to_local.get(&cur) {
+                    stack.extend(nexts.iter().copied());
+                }
+            }
+        }
+    }
+
+    // 2. Top-level definitions: direct triggers and call edges.
     for d in &r.defs {
         if g.is_recursive(d.id) {
             non_o1.insert(d.id);
@@ -567,38 +966,48 @@ fn compute_non_o1_defs(r: &Resolved) -> HashSet<DefId> {
             non_o1.insert(d.id);
             continue;
         }
+        if is_std_compare_wrapper(r, d.id) {
+            continue;
+        }
         if let Some(f) = r.fn_decl(d.id) {
             let mut hit = false;
-            crate::totality::visit_block(&f.body, &mut |x| {
-                if hit {
-                    return;
-                }
-                match &x.kind {
-                    ExprKind::For { .. } | ExprKind::While { .. } => hit = true,
-                    ExprKind::Var(_) => {
-                        if let Some(Res::Value(ValueRef::Builtin(b))) = r.res.get(&x.id) {
-                            let bi = &r.builtins[b.index()];
-                            if is_on_builtin(bi.name, bi.module) {
-                                hit = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            });
+            let mut ldeps = Vec::new();
+            let mut ddeps = Vec::new();
+            scan_body(&f.body, d.is_std, &mut hit, &mut ldeps, &mut ddeps);
             if hit {
                 non_o1.insert(d.id);
             }
+            if !ldeps.is_empty() {
+                def_to_local.insert(d.id, ldeps);
+            }
+            if !ddeps.is_empty() {
+                extra_def_deps.insert(d.id, ddeps);
+            }
         }
     }
-    // Fixed-point reverse propagation over the call+dispatch graph.
+
+    // 3. Joint fixed-point propagation across top-level defs and local `fn`s.
     loop {
         let mut changed = false;
-        for d in &r.defs {
-            if non_o1.contains(&d.id) {
+        for (&lid, ldeps) in &local_to_local {
+            if non_o1_locals.contains(&lid) {
                 continue;
             }
-            if g.deps(d.id).iter().any(|dep| non_o1.contains(dep)) {
+            let reaches_loc = ldeps.iter().any(|x| non_o1_locals.contains(x));
+            let reaches_def = local_to_def.get(&lid).is_some_and(|ds| ds.iter().any(|d| non_o1.contains(d)));
+            if reaches_loc || reaches_def {
+                non_o1_locals.insert(lid);
+                changed = true;
+            }
+        }
+        for d in &r.defs {
+            if non_o1.contains(&d.id) || is_std_compare_wrapper(r, d.id) {
+                continue;
+            }
+            let reaches_graph = g.deps(d.id).iter().any(|dep| non_o1.contains(dep));
+            let reaches_extra = extra_def_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| non_o1.contains(dep)));
+            let reaches_local = def_to_local.get(&d.id).is_some_and(|ls| ls.iter().any(|lid| non_o1_locals.contains(lid)));
+            if reaches_graph || reaches_extra || reaches_local {
                 non_o1.insert(d.id);
                 changed = true;
             }
@@ -607,38 +1016,8 @@ fn compute_non_o1_defs(r: &Resolved) -> HashSet<DefId> {
             break;
         }
     }
-    non_o1
-}
 
-fn local_fn_non_o1(r: &Resolved, f: &FnDecl, non_o1: &HashSet<DefId>) -> bool {
-    let mut hit = false;
-    crate::totality::visit_block(&f.body, &mut |x| {
-        if hit {
-            return;
-        }
-        if let Some(u) = r.dispatch_uses.get(&x.id) {
-            if u.all.iter().any(|y| non_o1.contains(y)) {
-                hit = true;
-                return;
-            }
-        }
-        match &x.kind {
-            ExprKind::For { .. } | ExprKind::While { .. } => hit = true,
-            ExprKind::Var(_) => match r.res.get(&x.id) {
-                Some(Res::Local(LocalId(b))) if *b == f.id => hit = true,
-                Some(Res::Value(ValueRef::Def(d))) if non_o1.contains(d) => hit = true,
-                Some(Res::Value(ValueRef::Builtin(b))) => {
-                    let bi = &r.builtins[b.index()];
-                    if is_on_builtin(bi.name, bi.module) {
-                        hit = true;
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    });
-    hit
+    (non_o1, non_o1_locals)
 }
 
 fn unwrap_trivial<'a>(mut e: &'a Expr) -> &'a Expr {
@@ -729,6 +1108,48 @@ fn collect_local_fns<'a>(item: &'a Item, out: &mut HashMap<NodeId, &'a FnDecl>) 
     }
 }
 
+/// Collect every local `var` binder mutated anywhere inside `b` (excluding
+/// nested `fn` and lambda bodies, which cannot mutate outer `var`s).
+fn collect_assigned_vars_block(r: &Resolved, b: &Block, out: &mut HashSet<NodeId>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => collect_assigned_vars_expr(r, value, out),
+            Stmt::Assign { target, value, .. } => {
+                if let Some(Res::Local(LocalId(id))) = r.res.get(&target.id) {
+                    out.insert(*id);
+                }
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        collect_assigned_vars_expr(r, i, out);
+                    }
+                }
+                collect_assigned_vars_expr(r, value, out);
+            }
+            Stmt::With { expr, .. } => {
+                if let Some(wc) = r.with_crossings.get(&expr.id) {
+                    out.extend(wc.vars.iter().copied());
+                }
+                collect_assigned_vars_expr(r, expr, out);
+            }
+            Stmt::Fn(_) => {}
+            Stmt::Expr(e) => collect_assigned_vars_expr(r, e, out),
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_assigned_vars_expr(r, t, out);
+    }
+}
+
+fn collect_assigned_vars_expr(r: &Resolved, e: &Expr, out: &mut HashSet<NodeId>) {
+    if matches!(e.kind, ExprKind::Lambda(..)) {
+        return;
+    }
+    crate::totality::for_each_child(e, &mut |c| match c {
+        Child::Expr(x) => collect_assigned_vars_expr(r, x, out),
+        Child::Block(b) => collect_assigned_vars_block(r, b, out),
+    });
+}
+
 fn describe(s: ContractStatus, what: &str) -> String {
     match s {
         ContractStatus::Proved => format!("{} proved statically; check erased", what),
@@ -739,8 +1160,9 @@ fn describe(s: ContractStatus, what: &str) -> String {
 
 impl<'r> Prover<'r> {
     /// Reject non-O(1) constructs in ordinary (non-`spec`) `requires`/`ensures`:
-    /// loops, recursive functions (including transitive recursion), and O(n)
-    /// collection-traversal builtins/helpers.
+    /// loops, recursive functions (including transitive and local recursion),
+    /// higher-order calls, O(n) collection/string builtins, and structural
+    /// comparisons on non-scalar or recursive types.
     fn check_o1_contract(&mut self, fn_name: &str, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>, c: &Contract, source: SourceId) {
         let r = self.r;
         let g = r.graph_with_dispatch();
@@ -765,10 +1187,73 @@ impl<'r> Prover<'r> {
                 ExprKind::Binary(BinOp::Concat, ..) => {
                     violation = Some((x.span, "uses `++` (O(n) concatenation)".into()));
                 }
+                ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, _) => {
+                    if let Some(ty) = self.typed.expr_types.get(&a.id) {
+                        if !is_o1_comparable_ty(r, self.typed, ty, Some(&self.non_o1), &mut HashSet::new()) {
+                            violation = Some((x.span, format!("uses `{}` on a non-scalar or recursive type (O(n) structural comparison)", op.as_str())));
+                        }
+                    }
+                }
+                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    if is_higher_order_call(r, self.typed, &self.local_fns, x) {
+                        violation = Some((x.span, "calls a higher-order function parameter or closure (unbounded cost)".into()));
+                        return;
+                    }
+                    if let Some(arg_ty) = compare_call_arg_ty(r, self.typed, x) {
+                        if !is_o1_comparable_ty(r, self.typed, arg_ty, Some(&self.non_o1), &mut HashSet::new()) {
+                            violation = Some((x.span, "compares a non-scalar or recursive type (O(n) structural comparison)".into()));
+                            return;
+                        }
+                    }
+                    if let Some(crate::infer::DotCall::Fn(vref)) = self.typed.dot_calls.get(&x.id) {
+                        match vref {
+                            ValueRef::Builtin(b) => {
+                                let bi = &r.builtins[b.index()];
+                                if is_on_builtin(bi.name, bi.module) {
+                                    let full = match bi.module {
+                                        Some(m) => format!("{}::{}", m, bi.name),
+                                        None => bi.name.to_string(),
+                                    };
+                                    violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
+                                    return;
+                                }
+                            }
+                            ValueRef::Def(callee) => {
+                                if self.non_o1.contains(callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(callee)) {
+                                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*callee).name)));
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((callee, _)) = x.call_parts() {
+                        if let Some(inst) = self.typed.insts.get(&callee.id) {
+                            match inst.target {
+                                crate::infer::Target::Value(ValueRef::Builtin(b)) => {
+                                    let bi = &r.builtins[b.index()];
+                                    if is_on_builtin(bi.name, bi.module) {
+                                        let full = match bi.module {
+                                            Some(m) => format!("{}::{}", m, bi.name),
+                                            None => bi.name.to_string(),
+                                        };
+                                        violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
+                                    }
+                                }
+                                crate::infer::Target::Value(ValueRef::Def(cd)) => {
+                                    if self.non_o1.contains(&cd) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(&cd)) {
+                                        violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(cd).name)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 ExprKind::Block(b) => {
                     for s in &b.stmts {
                         if let Stmt::Fn(lf) = s {
-                            if local_fn_non_o1(r, lf, &self.non_o1) {
+                            if self.non_o1_locals.contains(&lf.id) {
                                 violation = Some((lf.span, format!("defines recursive or O(n) local function `{}`", lf.name)));
                                 return;
                             }
@@ -783,7 +1268,7 @@ impl<'r> Prover<'r> {
                                 Some(m) => format!("{}::{}", m, bi.name),
                                 None => bi.name.to_string(),
                             };
-                            violation = Some((x.span, format!("calls `{}` (an O(n) collection traversal)", full)));
+                            violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
                         }
                     }
                     Some(Res::Value(ValueRef::Def(callee))) => {
@@ -794,7 +1279,7 @@ impl<'r> Prover<'r> {
                     Some(Res::Local(LocalId(b))) => {
                         if Some(*b) != enclosing_local {
                             if let Some((lf, _)) = self.local_fns.get(b) {
-                                if local_fn_non_o1(r, lf, &self.non_o1) {
+                                if self.non_o1_locals.contains(b) {
                                     violation = Some((x.span, format!("calls local function `{}` (recursive or O(n))", lf.name)));
                                 }
                             }
@@ -838,12 +1323,15 @@ impl<'r> Prover<'r> {
         let why = match &e.kind {
             ExprKind::Bool(true) => Some("it is literally `true`"),
             ExprKind::Unary(UnOp::Not, inner) if matches!(unwrap_trivial(inner).kind, ExprKind::Bool(false)) => Some("`not false` is always `true`"),
-            ExprKind::Binary(BinOp::Eq | BinOp::Le | BinOp::Ge, a, b) if same_pure_atom(self.r, a, b) => {
-                // On IEEE floats, `x == x` checks `!is_nan(x)` and is NOT vacuous.
-                let is_float = self.typed.expr_types.get(&a.id).is_some_and(|t| {
-                    matches!(self.typed.subst.zonk(t), crate::types::Ty::Con(crate::types::TyCon::Float | crate::types::TyCon::F32, _))
+            ExprKind::Binary(op @ (BinOp::Eq | BinOp::Le | BinOp::Ge), a, b) if same_pure_atom(self.r, a, b) => {
+                // Only warn when the operand's type is statically known reflexive:
+                // excludes `Float`/`F32`, containers of floats, type variables, and
+                // any type with a custom `Eq`/`Ord` impl.
+                let tr_id = self.r.trait_named(if *op == BinOp::Eq { "Eq" } else { "Ord" });
+                let reflexive = self.typed.expr_types.get(&a.id).is_some_and(|t| {
+                    is_reflexive_ty(self.r, self.typed, tr_id, t, &mut HashSet::new())
                 });
-                if is_float { None } else { Some("comparing a pure value to itself is always `true`") }
+                if reflexive { Some("comparing a pure value to itself is always `true`") } else { None }
             }
             _ => None,
         };
@@ -870,19 +1358,44 @@ impl<'r> Prover<'r> {
     /// Evaluate a contract condition: its abstract value and whether
     /// evaluating it may trap.
     fn eval_cond(&mut self, e: &Expr, env: &mut Env) -> (AV, bool) {
-        let outer = std::mem::replace(&mut self.trap, false);
+        let outer_trap = std::mem::replace(&mut self.trap, false);
+        let outer_ret = self.returned.take();
+        let outer_div = std::mem::replace(&mut self.diverged, false);
         let v = self.eval(e, env);
-        let may_trap = std::mem::replace(&mut self.trap, outer);
+        let may_trap = std::mem::replace(&mut self.trap, outer_trap);
+        self.returned = outer_ret;
+        self.diverged = outer_div;
         (v, may_trap)
     }
 
-    /// Run `f` without letting traps inside it count (code that is only
-    /// defined here, such as a lambda or local function body).
+    /// Run `f` without letting traps, returns or divergence inside it count
+    /// (code that is only defined here, such as a lambda or local function body).
     fn not_run<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let outer = self.trap;
+        let outer_trap = self.trap;
+        let outer_ret = self.returned.take();
+        let outer_div = std::mem::replace(&mut self.diverged, false);
         let v = f(self);
-        self.trap = outer;
+        self.trap = outer_trap;
+        self.returned = outer_ret;
+        self.diverged = outer_div;
         v
+    }
+
+    /// Evaluate a function body, joining any early `return` values with the
+    /// fallthrough result (or returning the joined `return` values alone when
+    /// the body cannot fall through).
+    fn eval_fn_body(&mut self, b: &Block, env: &mut Env) -> AV {
+        let outer_ret = self.returned.take();
+        let outer_div = std::mem::replace(&mut self.diverged, false);
+        let fallthrough = self.eval_block(b, env);
+        let body_div = std::mem::replace(&mut self.diverged, outer_div);
+        let ret = std::mem::replace(&mut self.returned, outer_ret);
+        match (body_div, ret) {
+            (true, Some(r)) => r,
+            (true, None) => AV::Top,
+            (false, Some(r)) => fallthrough.join(r),
+            (false, None) => fallthrough,
+        }
     }
 
     /// The (zonked) type a built-in operator is used at, when known.
@@ -936,9 +1449,16 @@ impl<'r> Prover<'r> {
     }
 
     fn eval_block(&mut self, b: &Block, env: &mut Env) -> AV {
+        let mut assigned = HashSet::new();
+        collect_assigned_vars_block(self.r, b, &mut assigned);
+        let outer_mut: Vec<NodeId> = assigned.into_iter().filter(|id| env.get(id).is_some()).collect();
         let mark = env.mark();
         let v = self.eval_block_in(b, env);
+        let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
         env.undo(mark);
+        for (id, val) in after {
+            env.insert(id, val);
+        }
         v
     }
 
@@ -948,7 +1468,11 @@ impl<'r> Prover<'r> {
         // `f`: its tail is not the block's value (`f` decides what to
         // return), so the block's value is unknown.
         let mut after_with = false;
+        let mut with_vars: Vec<NodeId> = Vec::new();
         for s in &b.stmts {
+            if self.diverged {
+                break;
+            }
             match s {
                 Stmt::Let { pat, value, .. } => {
                     let v = self.eval(value, env2);
@@ -959,23 +1483,39 @@ impl<'r> Prover<'r> {
                         _ => bind_top(pat, env2),
                     }
                 }
-                Stmt::With { expr, .. } => {
+                Stmt::With { pat, expr, .. } => {
                     self.eval(expr, env2);
+                    if let Some(p) = pat {
+                        bind_top(p, env2);
+                    }
+                    if let Some(wc) = self.r.with_crossings.get(&expr.id) {
+                        for &v in &wc.vars {
+                            if env2.get(&v).is_some() {
+                                env2.insert(v, AV::Top);
+                                with_vars.push(v);
+                            }
+                        }
+                    }
                     after_with = true;
                 }
-                // v0.2a `var` / assignment (rejected by resolve until their
-                // wave lands): a `var` may change, so it is unknown.
                 Stmt::Var { id, value, .. } => {
-                    self.eval(value, env2);
-                    env2.insert(*id, AV::Top);
+                    let v = self.eval(value, env2);
+                    env2.insert(*id, v);
                 }
-                Stmt::Assign { target, value, .. } => {
+                Stmt::Assign { target, op, value, .. } => {
                     for seg in &target.segs {
                         if let PlaceSeg::Index(i) = seg {
                             self.eval(i, env2);
                         }
                     }
-                    self.eval(value, env2);
+                    let v = self.eval(value, env2);
+                    if let Some(Res::Local(LocalId(base))) = self.r.res.get(&target.id) {
+                        if op.is_none() && target.segs.is_empty() {
+                            env2.insert(*base, v);
+                        } else {
+                            env2.insert(*base, AV::Top);
+                        }
+                    }
                     self.trap = true;
                 }
                 Stmt::Fn(f) => {
@@ -991,18 +1531,28 @@ impl<'r> Prover<'r> {
                         if self.eval(c, env2) != AV::Bool(Some(true)) {
                             self.trap = true;
                         }
-                        self.assume(c, true, env2);
+                        if !self.diverged {
+                            self.assume(c, true, env2);
+                        }
                     } else {
                         self.eval(x, env2);
                     }
                 }
             }
         }
-        let v = match &b.tail {
-            Some(t) => self.eval(t, env2),
-            None => AV::Top,
+        let v = if self.diverged {
+            AV::Top
+        } else {
+            match &b.tail {
+                Some(t) => self.eval(t, env2),
+                None => AV::Top,
+            }
         };
         if after_with {
+            for v in with_vars {
+                env2.insert(v, AV::Top);
+            }
+            self.diverged = false;
             AV::Top
         } else {
             v
@@ -1053,15 +1603,42 @@ impl<'r> Prover<'r> {
                 match op {
                     BinOp::And | BinOp::Or => {
                         let x = self.eval(a, env);
+                        if self.diverged {
+                            return AV::Top;
+                        }
+                        let mut b_mut = HashSet::new();
+                        collect_assigned_vars_expr(self.r, b, &mut b_mut);
+                        let outer_mut: Vec<NodeId> = b_mut.into_iter().filter(|id| env.get(id).is_some()).collect();
+                        let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                         let m = env.mark();
                         self.assume(a, *op == BinOp::And, env);
                         // `b` runs only when `a` does not decide the result.
                         let skipped = x == AV::Bool(Some(*op == BinOp::Or));
-                        let before = self.trap;
+                        let guaranteed = x == AV::Bool(Some(*op == BinOp::And));
+                        let before_trap = self.trap;
+                        let before_ret = if skipped { Some(self.returned.clone()) } else { None };
                         let y = self.eval(b, env);
+                        let b_div = self.diverged;
+                        let post_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                         env.undo(m);
                         if skipped {
-                            self.trap = before;
+                            self.trap = before_trap;
+                            self.diverged = false;
+                            if let Some(r) = before_ret {
+                                self.returned = r;
+                            }
+                        } else if guaranteed {
+                            self.diverged = b_div;
+                            if !b_div {
+                                for (id, v) in post_mut {
+                                    env.insert(id, v);
+                                }
+                            }
+                        } else {
+                            self.diverged = false;
+                            for ((id, pre), (_, post)) in pre_mut.into_iter().zip(post_mut) {
+                                env.insert(id, pre.join(post));
+                            }
                         }
                         return match (op, x, y) {
                             (BinOp::And, AV::Bool(Some(false)), _) | (BinOp::And, _, AV::Bool(Some(false))) => AV::Bool(Some(false)),
@@ -1107,57 +1684,153 @@ impl<'r> Prover<'r> {
             }
             ExprKind::If(c, then, els) => {
                 let cv = self.eval(c, env);
-                // Each branch runs under its refinement, undone afterwards.
-                let then_v = |p: &mut Self, env: &mut Env| {
+                if self.diverged {
+                    return AV::Top;
+                }
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_block(self.r, then, &mut mutated);
+                if let Some(x) = els {
+                    collect_assigned_vars_expr(self.r, x, &mut mutated);
+                }
+                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+                let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+                let run_then = |p: &mut Self, env: &mut Env| -> (AV, bool, Vec<(NodeId, AV)>) {
                     let m = env.mark();
+                    p.diverged = false;
                     p.assume(c, true, env);
                     let v = p.eval_block(then, env);
+                    let div = p.diverged;
+                    let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                     env.undo(m);
-                    v
+                    (v, div, after)
                 };
-                let else_v = |p: &mut Self, env: &mut Env, x: &Expr| {
+                let run_else = |p: &mut Self, env: &mut Env, x: &Expr| -> (AV, bool, Vec<(NodeId, AV)>) {
                     let m = env.mark();
+                    p.diverged = false;
                     p.assume(c, false, env);
                     let v = p.eval(x, env);
+                    let div = p.diverged;
+                    let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                     env.undo(m);
-                    v
+                    (v, div, after)
                 };
                 match cv {
-                    AV::Bool(Some(true)) => then_v(self, env),
+                    AV::Bool(Some(true)) => {
+                        let (v, div, after) = run_then(self, env);
+                        self.diverged = div;
+                        if !div {
+                            for (id, val) in after {
+                                env.insert(id, val);
+                            }
+                        }
+                        v
+                    }
                     AV::Bool(Some(false)) => match els {
-                        Some(x) => else_v(self, env, x),
-                        None => AV::Top,
+                        Some(x) => {
+                            let (v, div, after) = run_else(self, env, x);
+                            self.diverged = div;
+                            if !div {
+                                for (id, val) in after {
+                                    env.insert(id, val);
+                                }
+                            }
+                            v
+                        }
+                        None => {
+                            self.diverged = false;
+                            AV::Top
+                        }
                     },
                     _ => {
-                        let a = then_v(self, env);
-                        match els {
-                            Some(x) => {
-                                let b = else_v(self, env, x);
-                                a.join(b)
+                        let (a, then_div, then_after) = run_then(self, env);
+                        let (b, else_div, else_after) = match els {
+                            Some(x) => run_else(self, env, x),
+                            None => (AV::Top, false, pre_mut),
+                        };
+                        match (then_div, else_div) {
+                            (true, true) => {
+                                self.diverged = true;
+                                AV::Top
                             }
-                            None => AV::Top,
+                            (true, false) => {
+                                self.diverged = false;
+                                for (id, val) in else_after {
+                                    env.insert(id, val);
+                                }
+                                b
+                            }
+                            (false, true) => {
+                                self.diverged = false;
+                                for (id, val) in then_after {
+                                    env.insert(id, val);
+                                }
+                                a
+                            }
+                            (false, false) => {
+                                self.diverged = false;
+                                for ((id, tv), (_, ev)) in then_after.into_iter().zip(else_after) {
+                                    env.insert(id, tv.join(ev));
+                                }
+                                if els.is_some() { a.join(b) } else { AV::Top }
+                            }
                         }
                     }
                 }
             }
             ExprKind::Match(s, arms) => {
                 self.eval(s, env);
+                if self.diverged {
+                    return AV::Top;
+                }
+                let mut mutated = HashSet::new();
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_assigned_vars_expr(self.r, g, &mut mutated);
+                    }
+                    collect_assigned_vars_expr(self.r, &a.body, &mut mutated);
+                }
+                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
                 let mut acc: Option<AV> = None;
+                let mut mut_acc: Option<Vec<(NodeId, AV)>> = None;
+                let mut all_div = !arms.is_empty();
                 for a in arms {
                     let m = env.mark();
+                    self.diverged = false;
                     bind_top(&a.pat, env);
                     if let Some(g) = &a.guard {
                         self.eval(g, env);
-                        self.assume(g, true, env);
+                        if !self.diverged {
+                            self.assume(g, true, env);
+                        }
                     }
-                    let v = self.eval(&a.body, env);
+                    let v = if self.diverged { AV::Top } else { self.eval(&a.body, env) };
+                    let arm_div = self.diverged;
+                    let arm_after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                     env.undo(m);
-                    acc = Some(match acc {
-                        None => v,
-                        Some(p) => p.join(v),
-                    });
+                    if !arm_div {
+                        all_div = false;
+                        acc = Some(match acc {
+                            None => v,
+                            Some(p) => p.join(v),
+                        });
+                        mut_acc = Some(match mut_acc {
+                            None => arm_after,
+                            Some(prev) => prev.into_iter().zip(arm_after).map(|((id, p), (_, q))| (id, p.join(q))).collect(),
+                        });
+                    }
                 }
-                acc.unwrap_or(AV::Top)
+                if all_div {
+                    self.diverged = true;
+                    AV::Top
+                } else {
+                    self.diverged = false;
+                    if let Some(joined) = mut_acc {
+                        for (id, val) in joined {
+                            env.insert(id, val);
+                        }
+                    }
+                    acc.unwrap_or(AV::Top)
+                }
             }
             ExprKind::Block(b) => self.eval_block(b, env),
             ExprKind::Lambda(params, body) => {
@@ -1170,27 +1843,56 @@ impl<'r> Prover<'r> {
                 AV::Top
             }
             ExprKind::Handle(body, h) => {
-                // Handlers run arbitrary clauses; assume the worst.
+                // Handlers run arbitrary clauses; assume the worst and
+                // invalidate any outer `var` mutated inside the handler.
                 self.trap = true;
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_expr(self.r, body, &mut mutated);
+                if let Some((_, rb)) = &h.ret {
+                    collect_assigned_vars_expr(self.r, rb, &mut mutated);
+                }
+                for c in &h.clauses {
+                    collect_assigned_vars_expr(self.r, &c.body, &mut mutated);
+                }
+                if let Some(fin) = &h.finally {
+                    collect_assigned_vars_expr(self.r, &fin.body, &mut mutated);
+                }
+                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+                for &id in &outer_mut {
+                    env.insert(id, AV::Top);
+                }
                 if let Some((id, _, init)) = &h.state {
                     self.eval(init, env);
                     env.insert(*id, AV::Top);
                 }
+                self.diverged = false;
                 self.eval(body, env);
                 if let Some((p, rb)) = &h.ret {
                     let m = env.mark();
+                    self.diverged = false;
                     bind_top(p, env);
                     self.eval(rb, env);
                     env.undo(m);
                 }
                 for c in &h.clauses {
                     let m = env.mark();
+                    self.diverged = false;
                     for p in &c.params {
                         bind_top(p, env);
                     }
                     self.eval(&c.body, env);
                     env.undo(m);
                 }
+                if let Some(fin) = &h.finally {
+                    let m = env.mark();
+                    self.diverged = false;
+                    self.eval(&fin.body, env);
+                    env.undo(m);
+                }
+                for &id in &outer_mut {
+                    env.insert(id, AV::Top);
+                }
+                self.diverged = false;
                 AV::Top
             }
             ExprKind::Field(b, _, _) => {
@@ -1233,21 +1935,96 @@ impl<'r> Prover<'r> {
                 }
                 AV::Top
             }
-            // v0.2a forms (rejected by resolve until their wave lands):
-            // assume the worst.
-            ExprKind::Interp(_)
-            | ExprKind::For { .. }
-            | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
-            | ExprKind::Return(_)
-            | ExprKind::Try(_)
-            | ExprKind::Placeholder
-            | ExprKind::StructLit { .. }
-            | ExprKind::Dict(_) => {
+            ExprKind::Return(opt_e) => {
+                let rv = match opt_e {
+                    Some(x) => self.eval(x, env),
+                    None => AV::Top,
+                };
+                self.returned = Some(match self.returned.take() {
+                    Some(prev) => prev.join(rv),
+                    None => rv,
+                });
+                self.diverged = true;
+                AV::Top
+            }
+            ExprKind::While { cond, body } => {
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_expr(self.r, cond, &mut mutated);
+                collect_assigned_vars_block(self.r, body, &mut mutated);
+                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+                for &id in &outer_mut {
+                    env.insert(id, AV::Top);
+                }
+                self.eval(cond, env);
+                if !self.diverged {
+                    let m = env.mark();
+                    self.assume(cond, true, env);
+                    self.eval_block(body, env);
+                    env.undo(m);
+                    for &id in &outer_mut {
+                        env.insert(id, AV::Top);
+                    }
+                    self.diverged = false;
+                }
                 self.trap = true;
                 AV::Top
             }
+            ExprKind::For { pat, iter, body } => {
+                self.eval(iter, env);
+                if self.diverged {
+                    return AV::Top;
+                }
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_block(self.r, body, &mut mutated);
+                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+                for &id in &outer_mut {
+                    env.insert(id, AV::Top);
+                }
+                let m = env.mark();
+                bind_top(pat, env);
+                self.diverged = false;
+                self.eval_block(body, env);
+                env.undo(m);
+                for &id in &outer_mut {
+                    env.insert(id, AV::Top);
+                }
+                self.diverged = false;
+                self.trap = true;
+                AV::Top
+            }
+            ExprKind::Interp(parts) => {
+                for part in parts {
+                    if let InterpPart::Expr { expr, .. } = part {
+                        self.eval(expr, env);
+                    }
+                }
+                self.trap = true;
+                AV::Top
+            }
+            ExprKind::Try(x) => {
+                self.eval(x, env);
+                self.trap = true;
+                AV::Top
+            }
+            ExprKind::StructLit { base, fields, .. } => {
+                if let Some(b) = base {
+                    self.eval(b, env);
+                }
+                for f in fields {
+                    self.eval(&f.value, env);
+                }
+                self.trap = true;
+                AV::Top
+            }
+            ExprKind::Dict(entries) => {
+                for (k, v) in entries {
+                    self.eval(k, env);
+                    self.eval(v, env);
+                }
+                self.trap = true;
+                AV::Top
+            }
+            ExprKind::Break | ExprKind::Continue | ExprKind::Placeholder => AV::Top,
         }
     }
 
@@ -1388,7 +2165,7 @@ impl<'r> Prover<'r> {
                 self.assume(&c.expr, true, &mut env);
             }
         }
-        let v = self.eval_block(&f.body, &mut env);
+        let v = self.eval_fn_body(&f.body, &mut env);
         let traps = std::mem::replace(&mut self.trap, outer_trap) || f.contracts.iter().any(|c| c.kind.is_spec());
         self.report_calls = quiet;
         self.in_progress.pop();
@@ -1495,19 +2272,26 @@ fn builtin_may_trap(name: &str, module: Option<&str>, vals: &[AV]) -> bool {
         let (lo, hi) = bounds(i);
         lo <= x as i128 && x as i128 <= hi
     };
-    if module.is_some() {
-        // `map::*` are total.
-        return false;
+    if let Some(m) = module {
+        return !matches!(
+            (m, name),
+            (
+                "dict" | "sorted_dict" | "set" | "sorted_set",
+                "empty" | "len" | "get" | "get_or" | "insert" | "remove" | "contains" | "keys" | "values" | "entries" | "min_entry" | "max_entry" | "range"
+            ) | (
+                "str",
+                "len" | "char_len" | "chars" | "parse_int" | "parse_float" | "starts_with" | "ends_with" | "trim" | "contains" | "join"
+            ) | ("array", "len" | "scale" | "sum" | "sort")
+        );
     }
     match name {
-        "quot" | "rem" => may_be(iv(1), 0) || (may_be(iv(0), i64::MIN) && may_be(iv(1), -1)),
-        "abs_int" => may_be(iv(0), i64::MIN),
+        "quot" | "rem" | "floor_div" | "floor_mod" => may_be(iv(1), 0) || (may_be(iv(0), i64::MIN) && may_be(iv(1), -1)),
         "bit_shl" | "bit_shr" => {
             let (lo, hi) = bounds(iv(1));
             lo < 0 || hi > 63
         }
-        "show" | "approx" | "to_float" | "abs_float" | "min_int" | "max_int" | "sqrt" | "exp" | "log" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "bit_xor" | "bit_and" | "str_len" | "len" | "sum" | "scale" | "push" => false,
-        // `to_int`, `str_slice`, `range`, `dot`, `set` and anything new.
+        "show" | "cmp" | "approx" | "to_float" | "sqrt" | "exp" | "log" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "bit_xor" | "bit_and" | "len" | "push" => false,
+        // `to_int`, `abs` (i64::MIN overflows), `range`, `dot`, `set`, and anything unknown.
         _ => true,
     }
 }

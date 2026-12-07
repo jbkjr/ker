@@ -448,27 +448,89 @@ fn is_trap_free_builtin(name: &str, module: Option<&str>) -> bool {
         (
             None,
             "approx"
+                | "cmp"
                 | "to_float"
-                | "abs_float"
-                | "min_int"
-                | "max_int"
                 | "wrapping_add"
                 | "wrapping_sub"
                 | "wrapping_mul"
                 | "bit_xor"
                 | "bit_and"
                 | "len"
-                | "str_len"
                 | "show"
                 | "push"
-        ) | (Some("map"), "empty" | "len")
+        ) | (Some("dict" | "sorted_dict" | "set" | "sorted_set"), "empty" | "len")
+          | (Some("str"), "len" | "char_len" | "parse_int" | "parse_float" | "starts_with" | "ends_with" | "trim" | "contains")
     )
+}
+
+/// Collect custom core-trait impl methods (`Eq`, `Ord`, `Show`, `Display`)
+/// reachable through `ty` (including nested containers and ADT fields), and
+/// report whether `ty` contains an unresolved/polymorphic type variable whose
+/// concrete impl is unknown.
+fn collect_core_trait_deps(
+    c: &Checked,
+    tr_names: &[&str],
+    ty: &Ty,
+    out_deps: &mut Vec<DefId>,
+    poly_hit: &mut bool,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) {
+    let r = &c.resolved;
+    let z = c.typed.subst.zonk(ty);
+    match &z {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => {
+            *poly_hit = true;
+        }
+        Ty::Con(TyCon::Adt(tid), args) => {
+            for tr_name in tr_names {
+                if let Some(tr) = r.trait_named(tr_name) {
+                    if let Some(crate::infer::Instance::Impl(imp, _)) = c.typed.instance_for(r, tr, &z) {
+                        out_deps.extend(r.impls[imp.index()].methods.iter().map(|(_, md)| *md));
+                    }
+                }
+            }
+            for a in args {
+                collect_core_trait_deps(c, tr_names, a, out_deps, poly_hit, visiting);
+            }
+            if visiting.insert(*tid) {
+                for cid in &r.ty(*tid).ctors {
+                    if let Some(sc) = c.typed.ctor_schemes.get(cid.index()) {
+                        if let Ty::Fn(fields, _, _) = &sc.ty {
+                            for ft in fields {
+                                let inst = ft.instantiate(args);
+                                collect_core_trait_deps(c, tr_names, &inst, out_deps, poly_hit, visiting);
+                            }
+                        }
+                    }
+                }
+                visiting.remove(tid);
+            }
+        }
+        Ty::Con(_, args) | Ty::Tuple(args) => {
+            for a in args {
+                collect_core_trait_deps(c, tr_names, a, out_deps, poly_hit, visiting);
+            }
+        }
+        Ty::Record(row) => {
+            let (fields, tail) = row.row_parts();
+            if tail != Ty::RowEmpty {
+                *poly_hit = true;
+            }
+            for (_, fts) in fields {
+                for ft in fts {
+                    collect_core_trait_deps(c, tr_names, &ft, out_deps, poly_hit, visiting);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Definitions that may trap at runtime (conservatively `true` when unknown).
 fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
     let r = &c.resolved;
     let mut set = HashSet::new();
+    let mut extra_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
     let types_with_invariants: HashSet<crate::resolve::TypeId> = c.typed.invariants.iter().map(|i| i.type_id).collect();
     let is_float = |e: &Expr| {
         c.typed
@@ -476,7 +538,11 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
             .get(&e.id)
             .is_some_and(|t| matches!(c.typed.subst.zonk(t), Ty::Con(TyCon::Float | TyCon::F32, _)))
     };
-    let check_block = |b: &Block| -> bool {
+    let is_std_compare_wrapper = |d: DefId| {
+        let di = r.def(d);
+        di.is_std && matches!(di.name.as_str(), "eq" | "cmp" | "lt" | "le" | "gt" | "ge")
+    };
+    let check_block = |b: &Block, is_std_wrapper: bool, deps: &mut Vec<DefId>| -> bool {
         let mut traps = false;
         let scan_stmts = |blk: &Block, traps: &mut bool| {
             for s in &blk.stmts {
@@ -489,9 +555,6 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
         };
         scan_stmts(b, &mut traps);
         crate::totality::visit_block(b, &mut |e| {
-            if traps {
-                return;
-            }
             match &e.kind {
                 ExprKind::Block(inner) => scan_stmts(inner, &mut traps),
                 ExprKind::Index(..)
@@ -504,10 +567,40 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                 | ExprKind::Try(_) => {
                     traps = true;
                 }
+                ExprKind::Interp(parts) => {
+                    for part in parts {
+                        if let InterpPart::Expr { expr, spec } = part {
+                            if spec.as_ref().is_some_and(|s| !s.is_empty()) {
+                                traps = true;
+                            } else if let Some(ty) = c.typed.expr_types.get(&expr.id) {
+                                let mut poly = false;
+                                collect_core_trait_deps(c, &["Display", "Show"], ty, deps, &mut poly, &mut HashSet::new());
+                                if poly {
+                                    traps = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 ExprKind::Binary(BinOp::Mod, ..) => traps = true,
                 ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, ..) => {
                     if !is_float(e) {
                         traps = true;
+                    }
+                }
+                ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, _) => {
+                    if !is_std_wrapper {
+                        if let Some(ty) = c.typed.expr_types.get(&a.id) {
+                            let trs: &[&str] = match op {
+                                BinOp::Eq | BinOp::Ne => &["Eq"],
+                                _ => &["Ord"],
+                            };
+                            let mut poly = false;
+                            collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
+                            if poly {
+                                traps = true;
+                            }
+                        }
                     }
                 }
                 ExprKind::Unary(UnOp::Neg, _) => {
@@ -525,15 +618,97 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                     }
                 }
                 ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
-                    let Some((callee, _)) = e.call_parts() else { return };
+                    let Some((callee, args)) = e.call_parts() else { return };
+                    // Receiver dot-call (e.g. `x.show()`, `xs.eq(ys)`, `xs.cmp(ys)`).
+                    if let Some(dc) = c.typed.dot_calls.get(&e.id) {
+                        let recv_ty = match &callee.kind {
+                            ExprKind::Field(base, _, _) => c.typed.expr_types.get(&base.id),
+                            _ => None,
+                        };
+                        match dc {
+                            crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => {
+                                let bi = &r.builtins[b.index()];
+                                if !is_trap_free_builtin(bi.name, bi.module) {
+                                    traps = true;
+                                } else if bi.name == "show" {
+                                    if let Some(ty) = recv_ty {
+                                        let mut poly = false;
+                                        collect_core_trait_deps(c, &["Show"], ty, deps, &mut poly, &mut HashSet::new());
+                                        if poly {
+                                            traps = true;
+                                        }
+                                    }
+                                }
+                            }
+                            crate::infer::DotCall::Fn(ValueRef::Def(cd)) => {
+                                let di = r.def(*cd);
+                                let trs: Option<&[&str]> = if di.is_std {
+                                    match di.name.as_str() {
+                                        "eq" => Some(&["Eq"]),
+                                        "cmp" | "lt" | "le" | "gt" | "ge" => Some(&["Ord"]),
+                                        "to_string" | "display" => Some(&["Display", "Show"]),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(trs) = trs {
+                                    if let Some(ty) = recv_ty {
+                                        let mut poly = false;
+                                        collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
+                                        if poly {
+                                            traps = true;
+                                        }
+                                    }
+                                } else {
+                                    deps.push(*cd);
+                                }
+                            }
+                            _ => {
+                                if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
+                                    traps = true;
+                                }
+                            }
+                        }
+                        return;
+                    }
                     match r.res.get(&callee.id) {
                         Some(Res::Value(ValueRef::Builtin(b))) => {
                             let bi = &r.builtins[b.index()];
                             if !is_trap_free_builtin(bi.name, bi.module) {
                                 traps = true;
+                            } else if bi.name == "show" {
+                                if let Some(arg0) = args.first().and_then(|a| c.typed.expr_types.get(&a.id)) {
+                                    let mut poly = false;
+                                    collect_core_trait_deps(c, &["Show"], arg0, deps, &mut poly, &mut HashSet::new());
+                                    if poly {
+                                        traps = true;
+                                    }
+                                }
                             }
                         }
-                        Some(Res::Value(ValueRef::Def(_))) => {}
+                        Some(Res::Value(ValueRef::Def(cd))) => {
+                            let di = r.def(*cd);
+                            let trs: Option<&[&str]> = if di.is_std {
+                                match di.name.as_str() {
+                                    "eq" => Some(&["Eq"]),
+                                    "cmp" | "lt" | "le" | "gt" | "ge" => Some(&["Ord"]),
+                                    "to_string" | "display" => Some(&["Display", "Show"]),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(trs) = trs {
+                                if let Some(arg0) = args.first().and_then(|a| c.typed.expr_types.get(&a.id)) {
+                                    let mut poly = false;
+                                    collect_core_trait_deps(c, trs, arg0, deps, &mut poly, &mut HashSet::new());
+                                    if poly {
+                                        traps = true;
+                                    }
+                                }
+                            }
+                        }
                         Some(Res::Value(ValueRef::Ctor(cid))) => {
                             if types_with_invariants.contains(&r.ctor(*cid).type_id) {
                                 traps = true;
@@ -554,12 +729,34 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
     for d in &r.defs {
         if let Some(f) = r.fn_decl(d.id) {
             let poly = row_of(c, d.id).map(|(_, p)| p).unwrap_or(false);
-            if !f.contracts.is_empty() || poly || check_block(&f.body) {
+            let mut deps = Vec::new();
+            let direct_trap = check_block(&f.body, is_std_compare_wrapper(d.id), &mut deps);
+            if !f.contracts.is_empty() || poly || direct_trap {
                 set.insert(d.id);
+            }
+            if !deps.is_empty() {
+                extra_deps.insert(d.id, deps);
             }
         }
     }
-    propagate_reverse(r, &mut set);
+    let g = r.graph_with_dispatch();
+    loop {
+        let mut changed = false;
+        for d in &r.defs {
+            if set.contains(&d.id) || is_std_compare_wrapper(d.id) {
+                continue;
+            }
+            let via_graph = g.deps(d.id).iter().any(|dep| set.contains(dep));
+            let via_extra = extra_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| set.contains(dep)));
+            if via_graph || via_extra {
+                set.insert(d.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     set
 }
 
