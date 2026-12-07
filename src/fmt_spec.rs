@@ -4,6 +4,8 @@
 //! Designed for bit-for-bit parity between the Rust reference evaluator (`eval.rs`,
 //! v0.2a Wave 3) and the C11 runtime (`runtime_v2.c`, v0.2b).
 
+use crate::span::Span;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -461,6 +463,98 @@ pub fn format_value(val: FmtVal<'_>, spec_str: &str) -> Result<String, String> {
         FmtVal::Str(s) => format_str(s, spec),
         FmtVal::Bool(b) => format_str(if b { "true" } else { "false" }, spec),
     }
+}
+
+/// Split an interpolation `{expr:spec}` at a top-level single `:` (ignoring `::`,
+/// nested brackets `()[]{}` and string literals).
+pub fn split_interp_format_spec(src: &str, span: Span) -> Option<(Span, Span)> {
+    let bytes = src.as_bytes();
+    let mut i = span.start;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    while i < span.end {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b':' if depth == 0 => {
+                let next_colon = i + 1 < span.end && bytes[i + 1] == b':';
+                let prev_colon = i > span.start && bytes[i - 1] == b':';
+                if !next_colon && !prev_colon {
+                    return Some((Span::new(span.start, i), Span::new(i + 1, span.end)));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Validate a Python-style format specifier:
+/// `[[fill]align][sign][#][0][width][grouping][.precision][type]`.
+pub fn is_valid_format_spec(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let is_align = |c: char| matches!(c, '<' | '>' | '^');
+    if i + 1 < chars.len() && is_align(chars[i + 1]) {
+        i += 2;
+    } else if i < chars.len() && is_align(chars[i]) {
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '#' {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], ',' | '_') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    if i < chars.len() && matches!(chars[i], 'd' | 'f' | 'e' | 'E' | 'g' | 'G' | 'x' | 'X' | 'b' | 'o' | '%' | 's') {
+        i += 1;
+    }
+    i == chars.len()
 }
 
 #[cfg(test)]

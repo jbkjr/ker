@@ -1,0 +1,536 @@
+//! `handle`, `with`, `resume`, `finally`, handler state and `Throw` / `?`
+//! boundary inference.
+
+use std::collections::HashSet;
+
+use crate::ast::*;
+use crate::diag::RepairEdit;
+use crate::resolve::*;
+use crate::types::*;
+
+use super::tables::std_adt_name;
+use super::{Collector, EffCtx, HandlerInfo, Infer, OpenHandler, PendingIrrefutable};
+
+impl<'r> Infer<'r> {
+    /// Postfix `e?`: unwrap a `Result[a, err]`, throwing `err` (`Throw[err]`)
+    /// on `Err`.
+    pub(super) fn try_expr(&mut self, e: &'r Expr, x: &'r Expr) -> Ty {
+        let t = self.expr(x, None);
+        let (Some(result), Some(label)) = (self.std_type("Result"), self.throw_label()) else { return Ty::Error };
+        let (ok, err) = match self.s.shallow(&t) {
+            Ty::Con(TyCon::Adt(tid), a) if tid == result => (a[0].clone(), a[1].clone()),
+            Ty::Error => return Ty::Error,
+            Ty::Var(_) => {
+                let (ok, err) = (self.s.fresh_ty(), self.s.fresh_ty());
+                let _ = self.s.unify(&t, &Ty::Con(TyCon::Adt(result), vec![ok.clone(), err.clone()]));
+                (ok, err)
+            }
+            other => {
+                let is_option = Some(&other).and_then(|o| std_adt_name(self.r, o)) == Some("Option");
+                let msg = if is_option {
+                    "`?` needs a `Result`: an `Option` carries no error to throw.".to_string()
+                } else {
+                    format!("`?` needs a `Result[a, e]`, but this is `{}`.", self.show(&other))
+                };
+                let d = self.error("E_TYPE_MISMATCH", x.span, msg);
+                if is_option {
+                    d.hint = Some("`match` on it, or turn it into a `Result` (`Some(v) => Ok(v), None => Err(...)`) first.".into());
+                }
+                return Ty::Error;
+            }
+        };
+        let row = Ty::RowExt(label, vec![err], Box::new(Ty::RowEmpty));
+        self.use_effects_at(&row, e.span, "?", Some(e.id), true);
+        ok
+    }
+
+
+    pub(super) fn resume_expr(&mut self, e: &'r Expr, args: &'r [Expr]) -> Ty {
+        let r = self.r;
+        let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
+        let kt = self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error);
+        match self.s.shallow(&kt) {
+            Ty::Fn(params, ret, row) => {
+                if args.is_empty() && params.len() == 1 {
+                    // `resume()` is `resume(())`.
+                    if self.s.unify(&params[0], &Ty::unit()).is_err() {
+                        let msg = format!("`resume()` resumes with `()`, but this operation returns `{}`: write `resume(value)`.", self.show(&params[0]));
+                        self.error("E_TYPE_MISMATCH", e.span, msg);
+                    }
+                } else if params.len() != args.len() {
+                    let msg = format!("`resume` takes {} argument(s) here, but I see {}.", params.len(), args.len());
+                    self.error("E_ARITY", e.span, msg);
+                    for a in args {
+                        self.expr(a, None);
+                    }
+                } else {
+                    for (a, p) in args.iter().zip(&params) {
+                        self.expr(a, Some(p));
+                    }
+                }
+                // `resume`'s latent row is excluded from its own
+                // clause's `OneShot` region (PLAN_V1 §1.2), not from
+                // the regions of handlers nested in that clause.
+                let pos = self.cont_pos.get(b).copied();
+                self.collect_from(&row, e.span, Some(pos.unwrap_or(usize::MAX)));
+                self.use_effects_at(&row, e.span, "resume", None, false);
+                *ret
+            }
+            _ => Ty::Error,
+        }
+    }
+
+
+    pub(super) fn with_stmt(&mut self, expr: &'r Expr, pat: Option<&'r Pat>, b: &'r Block, rest: usize, expected: Option<&Ty>) -> Ty {
+        let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
+            ExprKind::Call(f, a) => (f, a.iter().collect()),
+            _ => (expr, vec![]),
+        };
+        // `with dir <- fs::open_read_dir(path)`: the rest of the block is the
+        // callback that receives the scoped capability.
+        if let Some(Res::Value(ValueRef::Builtin(bi))) = self.r.res.get(&callee.id) {
+            if matches!(self.r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 1 {
+                return self.with_open_dir(expr, callee, *bi, args[0], pat, b, rest, expected);
+            }
+        }
+        let ft = self.expr(callee, None);
+        let n = args.len() + 1;
+        let params: Vec<Ty> = (0..n).map(|_| self.s.fresh_ty()).collect();
+        let ret = self.expected_or_fresh(expected);
+        let row = self.s.fresh_erow();
+        let want = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
+        if self.s.unify(&ft, &want).is_err() {
+            let msg = format!("`with` needs a function whose last parameter is a function, but this is `{}`.", self.show(&ft));
+            self.error("E_TYPE_MISMATCH", expr.span, msg);
+        }
+        for (a, p) in args.iter().zip(&params) {
+            self.expr(a, Some(p));
+        }
+        // A4: `with f(args); rest` is `f(args, fn() { rest })`, so the last
+        // parameter must accept a thunk; `with p <- f(args); rest` is
+        // `f(args, fn(p) { rest })`.
+        let nk = pat.is_some() as usize;
+        let k_params: Vec<Ty>;
+        let (lam_ret, lam_row) = match self.s.shallow(&params[n - 1]) {
+            Ty::Fn(p, r, rw) if p.len() == nk => {
+                k_params = p;
+                (*r, *rw)
+            }
+            other => {
+                let r = self.s.fresh_ty();
+                let rw = self.s.fresh_erow();
+                k_params = (0..nk).map(|_| self.s.fresh_ty()).collect();
+                let thunk = Ty::Fn(k_params.clone(), Box::new(r.clone()), Box::new(rw.clone()));
+                if self.s.unify(&params[n - 1], &thunk).is_err() && other != Ty::Error {
+                    let msg = format!(
+                        "`with` passes the rest of the block as a function `() -> ...` in the last argument, but that parameter has type `{}`.",
+                        self.show(&params[n - 1])
+                    );
+                    let d = self.error("E_TYPE_MISMATCH", expr.span, msg);
+                    d.expected = Some("a function `() -> ...` as the last parameter".into());
+                    d.hint = Some("Use `with` only with functions whose last parameter is a function, such as `fn(k: () -> a) -> a`.".into());
+                }
+                (r, rw)
+            }
+        };
+        let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
+        self.ctx.push(EffCtx::Lambda);
+        let mark = self.scope.len();
+        if let (Some(p), Some(pt)) = (pat, k_params.first()) {
+            self.pat(p, pt);
+            if !p.is_irrefutable_syntax() {
+                self.irrefutable.push(PendingIrrefutable { pat: p, ty: pt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`with` binding" });
+            }
+        }
+        self.block_from(b, rest, Some(&lam_ret));
+        self.scope.truncate(mark);
+        self.ctx.pop();
+        self.ambient = saved;
+        let name = match &callee.kind {
+            ExprKind::Var(p) => p.to_text(),
+            _ => "with".into(),
+        };
+        // The `with` call expression is the call site of the elaborated
+        // `f(args, fn() { rest })`: its `Mask`/`Dup` evidence is kept there.
+        self.use_effects_at(&row, expr.span, &name, Some(expr.id), true);
+        self.out.with_info.insert(expr.id, (Ty::Fn(k_params, Box::new(lam_ret), Box::new(lam_row)), ret.clone()));
+        self.out.expr_types.insert(expr.id, ret.clone());
+        ret
+    }
+
+
+    pub(super) fn handle(&mut self, e: &'r Expr, body: &'r Expr, h: &'r Handler, expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        let outer = self.ambient.clone();
+        // Which effect?
+        let ops: Vec<Option<OpId>> = h.clauses.iter().map(|c| r.clause_op.get(&c.resume_id).copied()).collect();
+        let effect = ops.iter().flatten().next().map(|o| r.op(*o).effect);
+        if let Some(eff) = effect {
+            for (c, o) in h.clauses.iter().zip(&ops) {
+                if let Some(o) = o {
+                    if r.op(*o).effect != eff {
+                        let msg = format!("One `handle` can only handle one effect, but `{}` belongs to `{}` while the others belong to `{}`.", c.op.to_text(), r.effect(r.op(*o).effect).name, r.effect(eff).name);
+                        self.error("E_HANDLER_MIXED", c.op.span, msg);
+                    }
+                }
+            }
+        }
+        let eff_args: Vec<Ty> = match effect {
+            Some(eff) => r.effect(eff).params.iter().map(|_| self.s.fresh_ty()).collect(),
+            None => vec![],
+        };
+        // State.
+        let state_ty = h.state.as_ref().map(|(id, name, init)| {
+            let t = self.expr(init, None);
+            self.out.binder_types.insert(*id, t.clone());
+            let _ = name;
+            t
+        });
+        // A named handler `handle ... as h` mints a fresh skolem instance
+        // `s`: the body sees the capability `h : E@s` and performs the
+        // instanced label `E@s`, which nothing else can name.
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
+        let mut skolem: Option<u32> = None;
+        let (label, label_args) = match effect {
+            Some(eff) => {
+                let ei = r.effect(eff);
+                match &h.as_name {
+                    Some((_, name, _)) => {
+                        let sk = self.s.fresh_rigid(&format!("{}@{}", ei.name, name), Kind::Type);
+                        if let Ty::Rigid(v) = sk {
+                            skolem = Some(v);
+                        }
+                        let mut la = eff_args.clone();
+                        la.push(sk);
+                        (instanced_label(&ei.label), la)
+                    }
+                    None => {
+                        if ei.is_cap {
+                            let msg = format!("`{}` is a capability effect, so its handler must be named: `handle ... as h {{ ... }}`.", ei.name);
+                            self.error("E_CAP_UNNAMED", e.span, msg);
+                        }
+                        (ei.label.clone(), eff_args.clone())
+                    }
+                }
+            }
+            None => (String::new(), vec![]),
+        };
+        // Body runs with the handled effect added.
+        let inner = match effect {
+            Some(_) => Ty::RowExt(label.clone(), label_args.clone(), Box::new(outer.clone())),
+            None => outer.clone(),
+        };
+        self.ambient = inner;
+        let scope_mark = self.scope.len();
+        if let (Some(eff), Some((id, name, _))) = (effect, &h.as_name) {
+            self.bind(*id, name, Ty::Con(TyCon::Cap(eff), label_args.clone()));
+        }
+        // An unannotated handler of a parametric effect resolves its
+        // instance from what the body performs (ambiguity check below).
+        let opened = effect.is_some() && h.as_name.is_none() && !eff_args.is_empty();
+        if opened {
+            self.open_handlers.push(OpenHandler { label: label.clone(), args: eff_args.clone(), seen: Vec::new() });
+        }
+        let has_finally = h.finally.is_some();
+        self.nest += 1;
+        let pos = self.nest;
+        if has_finally {
+            self.collectors.push(Collector { depth: self.handled.len() + 1, nest: pos + 1, labels: vec![], tails: vec![] });
+        }
+        self.handled.push((label.clone(), label_args.clone()));
+        let bt = self.expr(body, None);
+        self.handled.pop();
+        let body_region = if has_finally { self.collectors.pop() } else { None };
+        self.scope.truncate(scope_mark);
+        if opened {
+            let oh = self.open_handlers.pop().expect("open handler");
+            self.close_handler(e, oh);
+        }
+        self.ambient = outer.clone();
+        let result = self.expected_or_fresh(expected);
+        // Return clause.
+        if has_finally {
+            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+        }
+        match &h.ret {
+            Some((p, rb)) => {
+                let mark = self.scope.len();
+                if let (Some((id, name, _)), Some(st)) = (&h.state, &state_ty) {
+                    self.scope.push((*id, name.clone()));
+                    let _ = st;
+                }
+                self.pat(p, &bt);
+                if !p.is_irrefutable_syntax() {
+                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: bt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "return clause" });
+                }
+                self.expr(rb, Some(&result));
+                self.scope.truncate(mark);
+            }
+            None => {
+                if !self.s.unify(&result, &bt).is_ok() {
+                    let msg = format!("Without a `return(...)` clause the handler returns the body's value (`{}`), but `{}` is expected.", self.show(&bt), self.show(&result));
+                    self.error("E_TYPE_MISMATCH", body.span, msg);
+                }
+            }
+        }
+        let ret_region = if has_finally { self.collectors.pop() } else { None };
+        // Operation clauses.
+        let mut covered: Vec<OpId> = Vec::new();
+        for (c, o) in h.clauses.iter().zip(&ops) {
+            let Some(o) = o else { continue };
+            if covered.contains(o) {
+                let msg = format!("The operation `{}` is handled twice.", r.op(*o).name);
+                self.error("E_DUPLICATE_CLAUSE", c.op.span, msg);
+            }
+            covered.push(*o);
+            let modifier = r.op(*o).sig.op_mod();
+            let sc = self.out.op_schemes[o.index()].clone();
+            let np = eff_args.len();
+            let mut args = eff_args.clone();
+            for i in np..sc.kinds.len() {
+                args.push(self.s.fresh_rigid(&sc.names[i], sc.kinds[i]));
+            }
+            let (ptys, ret_b) = match sc.ty.instantiate(&args) {
+                Ty::Fn(p, rt, _) => (p, *rt),
+                _ => (vec![], Ty::Error),
+            };
+            let mark = self.scope.len();
+            if c.params.len() != ptys.len() {
+                let msg = format!("The operation `{}` takes {} argument(s), but this clause has {}.", r.op(*o).name, ptys.len(), c.params.len());
+                self.error("E_ARITY", c.op.span, msg);
+            }
+            for (p, t) in c.params.iter().zip(&ptys) {
+                self.pat(p, t);
+                if !p.is_irrefutable_syntax() {
+                    self.irrefutable.push(PendingIrrefutable { pat: p, ty: t.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "handler clause" });
+                }
+            }
+            let kparams = vec![ret_b];
+            if let (Some((_, name, _)), Some(st)) = (&h.state, &state_ty) {
+                // C1: the state is a clause-scoped `var`; `resume` takes only
+                // the operation's result.
+                self.bind(c.state_id, name, st.clone());
+            }
+            let kty = Ty::Fn(kparams, Box::new(result.clone()), Box::new(outer.clone()));
+            self.out.binder_types.insert(c.resume_id, kty);
+            self.cont_pos.insert(c.resume_id, pos);
+            // A clause of a non-`multi` operation must itself be `OneShot`:
+            // its own effects (not `resume`'s latent row) may not include
+            // `multi` operations (PLAN_V1 §1.2).
+            if modifier != OpMod::Multi {
+                self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+            }
+            self.active_conts.push(c.resume_id);
+            self.expr(&c.body, Some(&result));
+            self.active_conts.pop();
+            if modifier != OpMod::Multi {
+                let region = self.collectors.pop().expect("clause collector");
+                let mlabel = if modifier.as_str().is_empty() { "one-shot" } else { modifier.as_str() };
+                let what = format!("The clause for `{}` (a `{}` operation)", r.op(*o).name, mlabel);
+                self.check_oneshot_region(region, &what);
+            }
+            if modifier == OpMod::Tail && !tail_resumptive(r, &c.body) {
+                let msg = format!("`{}` is a `tail` operation, so its clause must be tail-resumptive: it must end by calling `resume(...)` exactly once, in tail position.", r.op(*o).name);
+                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint = Some("Omit `tail` on the operation if the clause needs to do more than resume.".into());
+            }
+            self.scope.truncate(mark);
+        }
+        // `finally`: runs once when the handler is left; the body, the
+        // `return` clause and `finally` itself must be `OneShot`, or a
+        // `multi` effect could run it twice.
+        if let Some(fin) = &h.finally {
+            let mark = self.scope.len();
+            if let (Some((id, name, _)), Some(st)) = (&h.state, &state_ty) {
+                self.bind(*id, name, st.clone());
+            }
+            self.collectors.push(Collector { depth: self.handled.len(), nest: pos, labels: vec![], tails: vec![] });
+            self.expr(&fin.body, None);
+            let fin_region = self.collectors.pop().expect("finally collector");
+            self.scope.truncate(mark);
+            if let Some(b) = body_region {
+                self.check_oneshot_region(b, "The body of a handler with `finally`");
+            }
+            if let Some(rr) = ret_region {
+                self.check_oneshot_region(rr, "The `return` clause of a handler with `finally`");
+            }
+            self.check_oneshot_region(fin_region, "A `finally` clause");
+        }
+        // Skolem escape: the instance `s` of a named handler may not leave
+        // the `handle` in its result type, the outer environment (older
+        // type variables), closures or effect-label arguments.
+        if let Some(v) = skolem {
+            let mut escaped = mentions_rigid(&self.s.zonk(&result), v) || mentions_rigid(&self.s.zonk(&outer), v);
+            if !escaped {
+                let older: Vec<u32> = self.s.trail_since(trail_mark).iter().copied().filter(|u| *u < n0).collect();
+                escaped = older.iter().any(|u| mentions_rigid(&self.s.zonk(&Ty::Var(*u)), v));
+            }
+            // An enclosing unannotated handler records the instances it
+            // will handle without unifying them yet (`Throw[() -> Int ! {Cap@s}]`).
+            if !escaped {
+                escaped = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| mentions_rigid(&self.s.zonk(a), v))));
+            }
+            // A closure whose type doesn't mention the instance may still
+            // capture the capability, directly or through `let` aliases
+            // (audit H3).
+            if !escaped {
+                let mut refs = Vec::new();
+                self.value_refs(body, &mut refs);
+                if let Some((_, rb)) = &h.ret {
+                    self.value_refs(rb, &mut refs);
+                }
+                let cap_id = h.as_name.as_ref().map(|(id, _, _)| *id);
+                escaped = refs.iter().any(|b| Some(*b) == cap_id || self.out.binder_types.get(b).is_some_and(|t| mentions_rigid(&self.s.zonk(t), v)));
+            }
+            if escaped {
+                let name = h.as_name.as_ref().map(|(_, n, _)| n.clone()).unwrap_or_default();
+                let msg = format!("The capability `{}` escapes its `handle`: a value that can still use it (directly, in a closure, or in an effect's type) outlives the handler.", name);
+                self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some(format!("Use `{}` only inside the handled body, and return plain data from it.", name));
+            }
+        }
+        self.s.trail_end(was_trail);
+        if let Some(eff) = effect {
+            let missing: Vec<OpId> = r.effect(eff).ops.iter().copied().filter(|o| !covered.contains(o)).collect();
+            if !missing.is_empty() {
+                let names: Vec<String> = missing.iter().map(|o| format!("`{}`", r.op(*o).name)).collect();
+                let msg = format!("This handler for `{}` doesn't handle {}. A handler must cover every operation of its effect.", r.effect(eff).name, names.join(", "));
+                let stubs: String = missing
+                    .iter()
+                    .map(|o| {
+                        let op = r.op(*o);
+                        let ps: Vec<&str> = op.sig.params.iter().map(|_| "_").collect();
+                        format!("{}({}) => ?todo, ", op.name, ps.join(", "))
+                    })
+                    .collect();
+                let at = h.span.end.saturating_sub(1);
+                let d = self.error("E_MISSING_OP", e.span, msg);
+                d.repairs.push(RepairEdit {
+                    description: "add the missing clauses".into(),
+                    start: at,
+                    end: at,
+                    replacement: stubs,
+                    required_digest: String::new(),
+                    applicability: "has-placeholders".into(),
+                });
+            }
+            if self.out.self_ref_effects.contains(&eff) {
+                let msg = format!("Handling `{}` may not terminate: its operations mention `{}` itself, so a handler can loop forever.", r.effect(eff).name, r.effect(eff).name);
+                self.require_div(&msg, e.span, "allow `Div` in the enclosing function's effects");
+            }
+        }
+        self.out.handlers.insert(
+            e.id,
+            HandlerInfo { effect, effect_args: eff_args, state_ty, body_ty: bt, result_ty: result.clone(), outer_row: outer },
+        );
+        self.nest -= 1;
+        result
+    }
+
+    /// Resolve an unannotated handler's instance from the instances its
+    /// body performed: two apart instances are ambiguous.
+    fn close_handler(&mut self, e: &'r Expr, oh: OpenHandler) {
+        let mut groups: Vec<Vec<Ty>> = Vec::new();
+        for (args, _) in &oh.seen {
+            let z: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
+            if !groups.iter().any(|g| self.s.identical(g, &z)) {
+                groups.push(z);
+            }
+        }
+        let mut apart = None;
+        for i in 0..groups.len() {
+            for j in i + 1..groups.len() {
+                if apart.is_none() && self.s.args_apart(&groups[i], &groups[j]) {
+                    apart = Some((i, j));
+                }
+            }
+        }
+        if let Some((i, j)) = apart {
+            let mut pr = TyPrinter::new(self.r, &self.s);
+            let base = label_name(&oh.label).to_string();
+            let show = |g: &Vec<Ty>, pr: &mut TyPrinter| format!("{}[{}]", base, g.iter().map(|t| pr.ty(t)).collect::<Vec<_>>().join(", "));
+            let (a, b) = (show(&groups[i], &mut pr), show(&groups[j], &mut pr));
+            let msg = format!("This handler for `{}` is ambiguous: its body performs both `{}` and `{}`, and an unannotated handler handles only one instance.", base, a, b);
+            self.error("E_AMBIGUOUS_HANDLER", e.span, msg).hint = Some("Handle each instance with its own `handle`, or annotate the body so only one instance reaches this handler.".into());
+            return;
+        }
+        for (args, span) in oh.seen {
+            if let Err(err) = self.s.unify_args(&oh.args, &args) {
+                let (a, b) = (Ty::Tuple(oh.args.clone()), Ty::Tuple(args.clone()));
+                self.report_mismatch(&a, &b, span, err);
+            }
+        }
+    }
+
+    /// Report `multi` effects (and rigid tails without `OneShot`) collected
+    /// in a region that must be one-shot.
+    fn check_oneshot_region(&mut self, region: Collector, what: &str) {
+        let mut reported: HashSet<String> = HashSet::new();
+        for (l, span) in region.labels {
+            if let Some((eff, op)) = self.multi_op(&l) {
+                if reported.insert(eff.clone()) {
+                    let msg = format!("{} must be one-shot, but it performs `{}`, whose `multi` operation `{}` may resume more than once.", what, eff, op);
+                    self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Perform `{}` outside this region, or handle it inside.", eff));
+                }
+            }
+        }
+        for (t, span) in region.tails {
+            if !self.pred_given(&Pred::OneShot(t.clone())) {
+                let shown = self.show_row(&t);
+                if reported.insert(shown.clone()) {
+                    let msg = format!("{} must be one-shot, but it may perform any effect in `{}`, including `multi` operations.", what, shown);
+                    self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Add `where OneShot[{}]` to the signature.", shown));
+                }
+            }
+        }
+    }
+
+}
+
+/// Does `t` mention the rigid variable `v` (in types, rows or label arguments)?
+fn mentions_rigid(t: &Ty, v: u32) -> bool {
+    let mut found = false;
+    t.walk(&mut |x| {
+        if *x == Ty::Rigid(v) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Is a `fun` clause body tail-resumptive: it ends in `resume(...)` (in
+/// every branch) and calls `resume` nowhere else?
+fn tail_resumptive(r: &Resolved, e: &Expr) -> bool {
+    let no_resume = |x: &Expr| {
+        let mut found = false;
+        crate::totality::visit_expr(x, &mut |y| {
+            if r.resume_of.contains_key(&y.id) || matches!(r.res.get(&y.id), Some(Res::Local(LocalId(b))) if r.clause_op.contains_key(b)) {
+                found = true;
+            }
+        });
+        !found
+    };
+    match &e.kind {
+        ExprKind::Resume(args) => args.iter().all(|a| no_resume(a)),
+        ExprKind::Block(b) => {
+            let mut stmts_ok = true;
+            for st in &b.stmts {
+                match st {
+                    Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => stmts_ok &= no_resume(value),
+                    Stmt::Assign { target, value, .. } => {
+                        stmts_ok &= no_resume(value);
+                        for seg in &target.segs {
+                            if let PlaceSeg::Index(idx) = seg {
+                                stmts_ok &= no_resume(idx);
+                            }
+                        }
+                    }
+                    _ => stmts_ok = false,
+                }
+            }
+            stmts_ok && b.tail.as_ref().is_some_and(|t| tail_resumptive(r, t))
+        }
+        ExprKind::If(c, t, Some(els)) => no_resume(c) && t.tail.as_ref().is_some_and(|x| tail_resumptive(r, x)) && t.stmts.is_empty() && tail_resumptive(r, els),
+        ExprKind::Match(sc, arms) => no_resume(sc) && arms.iter().all(|a| a.guard.as_ref().is_none_or(|g| no_resume(g)) && tail_resumptive(r, &a.body)),
+        _ => false,
+    }
+}
