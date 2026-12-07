@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::diag::TypeDesc;
-use crate::resolve::{EffectId, Resolved, TraitId, TypeId};
+use crate::ids::{EffectId, TraitId, TypeId};
+use crate::resolve::Resolved;
 
 /// The three kinds of v0.2 (PLAN_V1 §1.4.3): ordinary types, record rows
 /// (labels are field names) and effect rows (labels are effects).

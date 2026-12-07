@@ -17,6 +17,7 @@ pub mod fmt;
 pub mod fmt_spec;
 pub mod hash;
 pub mod host;
+pub mod ids;
 pub mod infer;
 pub mod json;
 pub mod lexer;
