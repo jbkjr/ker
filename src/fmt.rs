@@ -99,6 +99,43 @@ pub fn escape_string(s: &str) -> String {
     out
 }
 
+/// A string literal as Ker source: like [`escape_string`] but with literal
+/// braces doubled (`{{`, `}}`), since `{` starts an interpolation.
+pub fn escape_source_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    push_source_str(&mut out, s);
+    out.push('"');
+    out
+}
+
+fn push_source_str(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// Would `e`, printed in an `if`/`while`/`for`/`match`/`handle` head, expose
+/// a struct literal whose `{` the parser would take for the body? Such a
+/// head is printed in parentheses.
+fn exposes_struct_lit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::StructLit { .. } => true,
+        ExprKind::Binary(_, l, r) => exposes_struct_lit(l) || exposes_struct_lit(r),
+        ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::Field(x, ..) | ExprKind::Index(x, _) | ExprKind::Call(x, _) | ExprKind::Assert(x) => exposes_struct_lit(x),
+        ExprKind::Return(Some(x)) => exposes_struct_lit(x),
+        _ => false,
+    }
+}
+
 pub fn float_literal(f: f64) -> String {
     let s = format!("{:?}", f);
     if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
@@ -106,6 +143,18 @@ pub fn float_literal(f: f64) -> String {
     } else {
         format!("{}.0", s)
     }
+}
+
+fn field_def_to_string(f: &FieldDef) -> String {
+    format!("{}: {}", f.name, type_to_string(&f.ty))
+}
+
+/// ` derive (A, B)` or `""`.
+fn derive_text(derives: &[Path]) -> String {
+    if derives.is_empty() {
+        return String::new();
+    }
+    format!(" derive ({})", derives.iter().map(|p| p.to_text()).collect::<Vec<_>>().join(", "))
 }
 
 const INLINE_BLOCK_MAX: usize = 60;
@@ -228,6 +277,7 @@ impl<'a> Printer<'a> {
     fn item(&mut self, item: &Item) {
         match &item.kind {
             ItemKind::Use(u) => {
+                self.w(u.vis.prefix());
                 self.w("use ");
                 self.w(&u.path.join("::"));
                 if !u.items.is_empty() {
@@ -238,9 +288,7 @@ impl<'a> Printer<'a> {
                 }
             }
             ItemKind::Type(t) => {
-                if t.is_pub {
-                    self.w("pub ");
-                }
+                self.w(t.vis.prefix());
                 if t.opaque {
                     self.w("opaque ");
                 }
@@ -252,17 +300,31 @@ impl<'a> Printer<'a> {
                     .iter()
                     .map(|v| {
                         let mut s = v.name.clone();
-                        if !v.fields.is_empty() {
-                            s.push('(');
-                            s.push_str(&v.fields.iter().map(type_to_string).collect::<Vec<_>>().join(", "));
-                            s.push(')');
+                        match &v.fields {
+                            VariantFields::Tuple(fs) if !fs.is_empty() => {
+                                s.push('(');
+                                s.push_str(&fs.iter().map(type_to_string).collect::<Vec<_>>().join(", "));
+                                s.push(')');
+                            }
+                            VariantFields::Tuple(_) => {}
+                            VariantFields::Named(fs) => {
+                                s.push_str(" { ");
+                                s.push_str(&fs.iter().map(field_def_to_string).collect::<Vec<_>>().join(", "));
+                                s.push_str(" }");
+                                if fs.is_empty() {
+                                    s = format!("{} {{}}", v.name);
+                                }
+                            }
                         }
                         s
                     })
                     .collect();
-                let one_line = format!(" = {}", variants.join(" | "));
-                if self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && !self.has_comment_in(item.span.start, item.span.end) {
+                let derive = derive_text(&t.derives);
+                let one_line = format!(" = {}{}", variants.join(" | "), derive);
+                let comment_free = !self.has_comment_in(item.span.start, item.span.end);
+                if self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && comment_free {
                     self.w(&one_line);
+                    self.invariants(&t.invariants);
                 } else {
                     self.w(" =");
                     self.indent += 2;
@@ -273,13 +335,57 @@ impl<'a> Printer<'a> {
                         self.w(text);
                         self.trailing_comment(v.span.end);
                     }
+                    if !t.derives.is_empty() {
+                        self.newline();
+                        self.w(derive.trim_start());
+                    }
                     self.indent -= 2;
+                    self.invariants(&t.invariants);
                 }
             }
-            ItemKind::Alias(a) => {
-                if a.is_pub {
-                    self.w("pub ");
+            ItemKind::Struct(st) => {
+                self.w(st.vis.prefix());
+                if st.opaque {
+                    self.w("opaque ");
                 }
+                self.w("struct ");
+                self.w(&st.name);
+                self.type_params(&st.params);
+                let fields: Vec<String> = st.fields.iter().map(field_def_to_string).collect();
+                let one_line = if fields.is_empty() { " {}".to_string() } else { format!(" {{ {} }}", fields.join(", ")) };
+                let body_end = st.fields.last().map(|f| f.span.end).unwrap_or(st.name_span.end);
+                if fields.is_empty()
+                    || (self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && !self.has_comment_in(item.span.start, body_end + 1))
+                {
+                    self.w(&one_line);
+                } else {
+                    self.w(" {");
+                    self.indent += 2;
+                    for (f, text) in st.fields.iter().zip(&fields) {
+                        self.comments_before(f.span.start);
+                        self.newline();
+                        self.w(text);
+                        self.w(",");
+                        self.trailing_comment(f.span.end + 1);
+                    }
+                    self.comments_before(body_end + 1);
+                    self.indent -= 2;
+                    self.newline();
+                    self.w("}");
+                }
+                self.w(&derive_text(&st.derives));
+                self.invariants(&st.invariants);
+            }
+            ItemKind::Row(r) => {
+                self.w(r.vis.prefix());
+                self.w("row ");
+                self.w(&r.name);
+                self.type_params(&r.params);
+                self.w(" = ");
+                self.row(&r.row);
+            }
+            ItemKind::Alias(a) => {
+                self.w(a.vis.prefix());
                 self.w("alias ");
                 self.w(&a.name);
                 self.type_params(&a.params);
@@ -287,8 +393,9 @@ impl<'a> Printer<'a> {
                 self.ty(&a.ty);
             }
             ItemKind::Effect(e) => {
-                if e.is_pub {
-                    self.w("pub ");
+                self.w(e.vis.prefix());
+                if e.is_cap {
+                    self.w("cap ");
                 }
                 self.w("effect ");
                 self.w(&e.name);
@@ -296,15 +403,57 @@ impl<'a> Printer<'a> {
                 self.op_list(&e.ops, item.span.end);
             }
             ItemKind::Trait(t) => {
-                if t.is_pub {
-                    self.w("pub ");
-                }
+                self.w(t.vis.prefix());
                 self.w("trait ");
                 self.w(&t.name);
                 self.w("[");
                 self.w(&t.param);
                 self.w("]");
-                self.op_list(&t.methods, item.span.end);
+                if !t.supertraits.is_empty() {
+                    self.w(" : ");
+                    for (i, b) in t.supertraits.iter().enumerate() {
+                        if i > 0 {
+                            self.w(", ");
+                        }
+                        self.bound(b);
+                    }
+                }
+                if t.assoc_types.is_empty() && t.methods.iter().all(|m| m.default_body.is_none()) {
+                    self.op_list(&t.methods, item.span.end);
+                } else {
+                    self.w(" {");
+                    self.indent += 2;
+                    for (n, sp) in &t.assoc_types {
+                        self.comments_before(sp.start);
+                        self.newline();
+                        self.w("type ");
+                        self.w(n);
+                        self.w(";");
+                        self.trailing_comment(sp.end + 1);
+                    }
+                    for m in &t.methods {
+                        self.comments_before(m.span.start);
+                        self.newline();
+                        match &m.default_body {
+                            Some(b) => {
+                                self.w("fn ");
+                                self.op_sig(m);
+                                self.w(" ");
+                                self.block_multiline(b);
+                                self.trailing_comment(m.span.end);
+                            }
+                            None => {
+                                self.op_sig(m);
+                                self.w(",");
+                                self.trailing_comment(m.span.end + 1);
+                            }
+                        }
+                    }
+                    self.comments_before(item.span.end);
+                    self.indent -= 2;
+                    self.newline();
+                    self.w("}");
+                }
             }
             ItemKind::Impl(i) => {
                 self.w("impl ");
@@ -315,8 +464,18 @@ impl<'a> Printer<'a> {
                 self.bounds(&i.bounds);
                 self.w(" {");
                 self.indent += 2;
+                for (n, t, sp) in &i.assoc_types {
+                    self.comments_before(sp.start);
+                    self.newline();
+                    self.w("type ");
+                    self.w(n);
+                    self.w(" = ");
+                    self.ty(t);
+                    self.w(";");
+                    self.trailing_comment(sp.end + 1);
+                }
                 for (k, m) in i.methods.iter().enumerate() {
-                    if k > 0 {
+                    if k > 0 || !i.assoc_types.is_empty() {
                         self.pending_blank = true;
                     }
                     self.comments_before(m.span.start);
@@ -331,9 +490,7 @@ impl<'a> Printer<'a> {
             }
             ItemKind::Fn(f) => self.fn_decl(f),
             ItemKind::Let(l) => {
-                if l.is_pub {
-                    self.w("pub ");
-                }
+                self.w(l.vis.prefix());
                 self.w("let ");
                 self.w(&l.name);
                 if let Some(t) = &l.ty {
@@ -345,13 +502,13 @@ impl<'a> Printer<'a> {
             }
             ItemKind::Test(t) => {
                 self.w("test ");
-                self.w(&escape_string(&t.name));
+                self.w(&escape_source_string(&t.name));
                 self.w(" ");
                 self.block_multiline(&t.body);
             }
             ItemKind::Prop(pr) => {
                 self.w("prop ");
-                self.w(&escape_string(&pr.name));
+                self.w(&escape_source_string(&pr.name));
                 self.w(" (");
                 self.params(&pr.params);
                 self.w(") ");
@@ -365,6 +522,28 @@ impl<'a> Printer<'a> {
             self.w("[");
             self.w(&params.join(", "));
             self.w("]");
+        }
+    }
+
+    fn invariants(&mut self, invs: &[Expr]) {
+        if invs.is_empty() {
+            return;
+        }
+        self.indent += 2;
+        for inv in invs {
+            self.comments_before(inv.span.start);
+            self.newline();
+            self.w("invariant ");
+            self.expr(inv, 0);
+            self.trailing_comment(inv.span.end);
+        }
+        self.indent -= 2;
+    }
+
+    fn attrs(&mut self, attrs: &[Attr]) {
+        for a in attrs {
+            self.w(&a.to_text());
+            self.w(" ");
         }
     }
 
@@ -389,6 +568,11 @@ impl<'a> Printer<'a> {
     }
 
     fn op_sig(&mut self, op: &OpSig) {
+        self.attrs(&op.attrs);
+        if let Some(m) = op.modifier {
+            self.w(m.as_str());
+            self.w(" ");
+        }
         self.w(&op.name);
         self.w("(");
         for (i, (n, t)) in op.params.iter().enumerate() {
@@ -416,11 +600,21 @@ impl<'a> Printer<'a> {
             if i > 0 {
                 self.w(", ");
             }
-            self.w(&b.trait_name.to_text());
-            self.w("[");
-            self.ty(&b.ty);
-            self.w("]");
+            self.bound(b);
         }
+    }
+
+    fn bound(&mut self, b: &Bound) {
+        self.w(&b.trait_name.to_text());
+        self.w("[");
+        self.ty(&b.ty);
+        for (n, t, _) in &b.assoc_eqs {
+            self.w(", ");
+            self.w(n);
+            self.w(" = ");
+            self.ty(t);
+        }
+        self.w("]");
     }
 
     fn params(&mut self, params: &[Param]) {
@@ -428,7 +622,10 @@ impl<'a> Printer<'a> {
             if i > 0 {
                 self.w(", ");
             }
-            self.w(&p.name);
+            match &p.pat {
+                Some(pat) => self.pat(pat),
+                None => self.w(&p.name),
+            }
             if let Some(t) = &p.ty {
                 self.w(": ");
                 self.ty(t);
@@ -437,9 +634,8 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_header(&mut self, f: &FnDecl) {
-        if f.is_pub {
-            self.w("pub ");
-        }
+        self.attrs(&f.attrs);
+        self.w(f.vis.prefix());
         self.w("fn ");
         self.w(&f.name);
         self.w("(");
@@ -513,7 +709,10 @@ impl<'a> Printer<'a> {
                 }
                 self.w(")");
             }
-            TypeExpr::Fn { params, ret, row, .. } => {
+            TypeExpr::Fn { params, ret, row, is_total, .. } => {
+                if *is_total {
+                    self.w("total ");
+                }
                 self.w("(");
                 for (i, a) in params.iter().enumerate() {
                     if i > 0 {
@@ -554,6 +753,7 @@ impl<'a> Printer<'a> {
                 }
                 self.w("}");
             }
+            TypeExpr::Infer(_) => self.w("_"),
         }
     }
 
@@ -579,6 +779,10 @@ impl<'a> Printer<'a> {
                     self.ty(a);
                 }
                 self.w("]");
+            }
+            if let Some(inst) = &l.instance {
+                self.w("@");
+                self.ty(inst);
             }
         }
         if let Some(v) = &r.rest {
@@ -657,9 +861,35 @@ impl<'a> Printer<'a> {
                 self.expr(value, 0);
                 self.w(";");
             }
-            Stmt::With { expr, .. } => {
+            Stmt::With { pat, expr, .. } => {
                 self.w("with ");
+                if let Some(p) = pat {
+                    self.pat(p);
+                    self.w(" <- ");
+                }
                 self.expr(expr, 9);
+                self.w(";");
+            }
+            Stmt::Var { name, ty, value, .. } => {
+                self.w("var ");
+                self.w(name);
+                if let Some(t) = ty {
+                    self.w(": ");
+                    self.ty(t);
+                }
+                self.w(" = ");
+                self.expr(value, 0);
+                self.w(";");
+            }
+            Stmt::Assign { target, op, value, .. } => {
+                self.w(&target.name);
+                for idx in &target.indices {
+                    self.index(idx);
+                }
+                self.w(" ");
+                self.w(op.map(|o| o.as_str()).unwrap_or("="));
+                self.w(" ");
+                self.expr(value, 0);
                 self.w(";");
             }
             Stmt::Fn(f) => self.fn_decl(f),
@@ -677,13 +907,16 @@ impl<'a> Printer<'a> {
         match &e.kind {
             ExprKind::Binary(op, ..) => op.precedence(),
             ExprKind::Unary(..) => 8,
-            ExprKind::Call(..) | ExprKind::Field(..) | ExprKind::Index(..) => 9,
+            ExprKind::Call(..) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Try(_) => 9,
             ExprKind::Lambda(..)
             | ExprKind::If(..)
             | ExprKind::Match(..)
             | ExprKind::Handle(..)
             | ExprKind::Block(_)
-            | ExprKind::Assert(_) => 0,
+            | ExprKind::Assert(_)
+            | ExprKind::For { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Return(Some(_)) => 0,
             _ => 10,
         }
     }
@@ -700,6 +933,41 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `[i]`, or `[i, j]` for a tuple index.
+    fn index(&mut self, i: &Expr) {
+        self.w("[");
+        match &i.kind {
+            ExprKind::Tuple(items) => self.expr_list(items),
+            _ => self.expr(i, 0),
+        }
+        self.w("]");
+    }
+
+    /// An `if`/`while`/`for`/`match`/`handle` head, parenthesized when a
+    /// struct literal would otherwise be read as the body.
+    fn head(&mut self, e: &Expr) {
+        if exposes_struct_lit(e) {
+            self.w("(");
+            self.expr(e, 0);
+            self.w(")");
+        } else {
+            self.expr(e, 0);
+        }
+    }
+
+    fn field_inits(&mut self, fields: &[FieldInit]) {
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                self.w(", ");
+            }
+            self.w(&f.name);
+            if !f.punned {
+                self.w(" = ");
+                self.expr(&f.value, 0);
+            }
+        }
+    }
+
     fn expr_list(&mut self, items: &[Expr]) {
         for (i, a) in items.iter().enumerate() {
             if i > 0 {
@@ -713,7 +981,69 @@ impl<'a> Printer<'a> {
         match &e.kind {
             ExprKind::Int(i) => self.w(&i.to_string()),
             ExprKind::Float(f) => self.w(&float_literal(*f)),
-            ExprKind::Str(s) => self.w(&escape_string(s)),
+            ExprKind::Str(s) => self.w(&escape_source_string(s)),
+            ExprKind::Interp(parts) => {
+                let mut s = String::from("\"");
+                for part in parts {
+                    match part {
+                        InterpPart::Lit(l) => push_source_str(&mut s, l),
+                        InterpPart::Expr(x) => {
+                            let inner = self.inline_expr(x);
+                            s.push('{');
+                            if inner.starts_with('{') {
+                                s.push(' ');
+                            }
+                            s.push_str(&inner);
+                            s.push('}');
+                        }
+                    }
+                }
+                s.push('"');
+                self.w(&s);
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.w("for ");
+                self.pat(pat);
+                self.w(" in ");
+                self.head(iter);
+                self.w(" ");
+                self.block_multiline(body);
+            }
+            ExprKind::While { cond, body } => {
+                self.w("while ");
+                self.head(cond);
+                self.w(" ");
+                self.block_multiline(body);
+            }
+            ExprKind::Break => self.w("break"),
+            ExprKind::Continue => self.w("continue"),
+            ExprKind::Return(None) => self.w("return"),
+            ExprKind::Return(Some(x)) => {
+                self.w("return ");
+                self.expr(x, 0);
+            }
+            ExprKind::Try(x) => {
+                self.expr(x, 9);
+                self.w("?");
+            }
+            ExprKind::Placeholder => self.w("_"),
+            ExprKind::StructLit { path, base, fields } => {
+                self.w(&path.to_text());
+                if base.is_none() && fields.is_empty() {
+                    self.w(" {}");
+                    return;
+                }
+                self.w(" { ");
+                if let Some(b) = base {
+                    self.w("..");
+                    self.expr(b, 0);
+                    if !fields.is_empty() {
+                        self.w(", ");
+                    }
+                }
+                self.field_inits(fields);
+                self.w(" }");
+            }
             ExprKind::Bool(b) => self.w(if *b { "true" } else { "false" }),
             ExprKind::Unit => self.w("()"),
             ExprKind::Var(p) | ExprKind::Ctor(p) => self.w(&p.to_text()),
@@ -735,9 +1065,7 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Index(b, i) => {
                 self.expr(b, 9);
-                self.w("[");
-                self.expr(i, 0);
-                self.w("]");
+                self.index(i);
             }
             ExprKind::Unary(op, x) => {
                 self.w(match op {
@@ -764,7 +1092,7 @@ impl<'a> Printer<'a> {
             ExprKind::If(..) => self.if_expr(e),
             ExprKind::Match(scrut, arms) => {
                 self.w("match ");
-                self.expr(scrut, 0);
+                self.head(scrut);
                 self.w(" {");
                 self.indent += 2;
                 let mut first = true;
@@ -788,11 +1116,21 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Handle(body, h) => {
                 self.w("handle ");
-                self.expr(body, 0);
+                self.head(body);
+                if let Some((_, name, _)) = &h.as_name {
+                    self.w(" as ");
+                    self.w(name);
+                }
+                if let (Some((_, name, init)), StateSyntax::Head) = (&h.state, h.state_syntax) {
+                    self.w(" state ");
+                    self.w(name);
+                    self.w(" = ");
+                    self.head(init);
+                }
                 self.w(" {");
                 self.indent += 2;
                 let mut first = true;
-                if let Some((_, name, init)) = &h.state {
+                if let (Some((_, name, init)), StateSyntax::LegacyLet) = (&h.state, h.state_syntax) {
                     self.element_line(init.span.start, first);
                     first = false;
                     self.w("let ");
@@ -828,6 +1166,19 @@ impl<'a> Printer<'a> {
                     self.w(",");
                     self.trailing_comment(c.span.end);
                 }
+                if let Some(f) = &h.finally {
+                    self.element_line(f.span.start, first);
+                    self.w("finally");
+                    if let Some(p) = &f.param {
+                        self.w("(");
+                        self.pat(p);
+                        self.w(")");
+                    }
+                    self.w(" => ");
+                    self.expr(&f.body, 0);
+                    self.w(",");
+                    self.trailing_comment(f.span.end);
+                }
                 self.comments_before(h.span.end.saturating_sub(1));
                 self.indent -= 2;
                 self.newline();
@@ -836,14 +1187,7 @@ impl<'a> Printer<'a> {
             ExprKind::Block(b) => self.block_auto(b),
             ExprKind::Record(fields) => {
                 self.w("{");
-                for (i, f) in fields.iter().enumerate() {
-                    if i > 0 {
-                        self.w(", ");
-                    }
-                    self.w(&f.name);
-                    self.w(" = ");
-                    self.expr(&f.value, 0);
-                }
+                self.field_inits(fields);
                 self.w("}");
             }
             ExprKind::RecordUpdate(base, fields) => {
@@ -888,7 +1232,10 @@ impl<'a> Printer<'a> {
 
     fn if_inline(&self, e: &Expr) -> Option<String> {
         let ExprKind::If(c, t, els) = &e.kind else { return None };
-        let cs = self.inline_expr(c);
+        let mut cs = self.inline_expr(c);
+        if exposes_struct_lit(c) {
+            cs = format!("({})", cs);
+        }
         if cs.contains('\n') {
             return None;
         }
@@ -921,7 +1268,7 @@ impl<'a> Printer<'a> {
     fn if_multiline(&mut self, e: &Expr) {
         let ExprKind::If(c, t, els) = &e.kind else { return };
         self.w("if ");
-        self.expr(c, 0);
+        self.head(c);
         self.w(" ");
         self.block_multiline(t);
         if let Some(els) = els {
@@ -948,7 +1295,7 @@ impl<'a> Printer<'a> {
             }
             PatKind::Int(i) => self.w(&i.to_string()),
             PatKind::Float(f) => self.w(&float_literal(*f)),
-            PatKind::Str(s) => self.w(&escape_string(s)),
+            PatKind::Str(s) => self.w(&escape_source_string(s)),
             PatKind::Bool(b) => self.w(if *b { "true" } else { "false" }),
             PatKind::Unit => self.w("()"),
             PatKind::Ctor(path, args) => {

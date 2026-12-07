@@ -677,6 +677,8 @@ impl<'r> Infer<'r> {
         }
         match te {
             TypeExpr::Var(v, span) => self.tyvar(v, scope, mode, Kind::Type, *span),
+            // `_` (v0.2a; rejected by resolve until local inference lands).
+            TypeExpr::Infer(_) => Ty::Error,
             TypeExpr::Tuple(items, _) => {
                 if items.is_empty() {
                     Ty::unit()
@@ -1104,6 +1106,9 @@ impl<'r> Infer<'r> {
                         None => self.s.fresh_ty(),
                     };
                     self.bind(prm.id, &prm.name, t.clone());
+                    if let Some(pat) = &prm.pat {
+                        self.pat(pat, &t);
+                    }
                     params.push(t);
                 }
                 self.block(&p.body, Some(&Ty::bool()));
@@ -1123,6 +1128,9 @@ impl<'r> Infer<'r> {
         let mark = self.scope.len();
         for (p, t) in f.params.iter().zip(params) {
             self.bind(p.id, &p.name, t.clone());
+            if let Some(pat) = &p.pat {
+                self.pat(pat, t);
+            }
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
@@ -1133,10 +1141,10 @@ impl<'r> Infer<'r> {
             let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
             self.ctx.push(EffCtx::Contract(c.kind));
             match c.kind {
-                ContractKind::Requires => {
+                ContractKind::Requires | ContractKind::SpecRequires => {
                     self.expr(&c.expr, Some(&Ty::bool()));
                 }
-                ContractKind::Ensures => {
+                ContractKind::Ensures | ContractKind::SpecEnsures => {
                     self.out.binder_types.insert(c.result_id, ret.clone());
                     self.scope.push((c.result_id, "result".into()));
                     self.expr(&c.expr, Some(&Ty::bool()));
@@ -1635,6 +1643,50 @@ impl<'r> Infer<'r> {
                 self.ambient = saved;
                 Ty::unit()
             }
+            // v0.2a forms: resolve rejects them (`E_UNSUPPORTED_V02A`) until
+            // their wave lands. Type their parts so every node has a type,
+            // and yield the error type so nothing cascades.
+            ExprKind::Interp(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        self.expr(x, None);
+                    }
+                }
+                Ty::string()
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.expr(iter, None);
+                let mark = self.scope.len();
+                self.pat(pat, &Ty::Error);
+                self.block(body, None);
+                self.scope.truncate(mark);
+                Ty::unit()
+            }
+            ExprKind::While { cond, body } => {
+                self.expr(cond, Some(&Ty::bool()));
+                self.block(body, None);
+                Ty::unit()
+            }
+            ExprKind::Break | ExprKind::Continue | ExprKind::Placeholder => Ty::Error,
+            ExprKind::Return(x) => {
+                if let Some(x) = x {
+                    self.expr(x, None);
+                }
+                Ty::Error
+            }
+            ExprKind::Try(x) => {
+                self.expr(x, None);
+                Ty::Error
+            }
+            ExprKind::StructLit { base, fields, .. } => {
+                if let Some(b) = base {
+                    self.expr(b, None);
+                }
+                for f in fields {
+                    self.expr(&f.value, None);
+                }
+                Ty::Error
+            }
             ExprKind::Resume(args) => {
                 let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
                 let kt = self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error);
@@ -1692,6 +1744,14 @@ impl<'r> Infer<'r> {
                 }
                 self.out.insts.insert(e.id, Inst { target: Target::Compare(op), ty: Ty::Fn(vec![lt.clone(), lt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty)) });
                 Ty::bool()
+            }
+            // `%` (v0.2a; rejected by resolve until `floor_mod` lands):
+            // operands and result share one type.
+            BinOp::Mod => {
+                let t = self.expected_or_fresh(expected);
+                self.expr(l, Some(&t));
+                self.expr(rhs, Some(&t));
+                t
             }
             BinOp::Concat | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 let t = self.expected_or_fresh(expected);
@@ -1790,6 +1850,9 @@ impl<'r> Infer<'r> {
         let mark = self.scope.len();
         for (p, t) in params.iter().zip(&ptys) {
             self.bind(p.id, &p.name, t.clone());
+            if let Some(pat) = &p.pat {
+                self.pat(pat, t);
+            }
         }
         self.block(body, Some(&ret));
         self.scope.truncate(mark);
@@ -1820,10 +1883,33 @@ impl<'r> Infer<'r> {
                         self.irrefutable.push(PendingIrrefutable { pat, ty: t, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, what: "let" });
                     }
                 }
-                Stmt::With { expr, .. } => {
+                Stmt::With { pat: None, expr, .. } => {
                     let t = self.with_stmt(expr, b, i + 1, expected);
                     self.scope.truncate(mark);
                     return t;
+                }
+                // v0.2a forms below are rejected by resolve until their wave
+                // lands; type their parts so later passes see every node.
+                Stmt::With { pat: Some(p), expr, .. } => {
+                    self.expr(expr, None);
+                    self.pat(p, &Ty::Error);
+                }
+                Stmt::Var { id, name, ty, value, .. } => {
+                    let t = match ty {
+                        Some(te) => {
+                            let ann = self.texpr(te);
+                            self.expr(value, Some(&ann));
+                            ann
+                        }
+                        None => self.expr(value, None),
+                    };
+                    self.bind(*id, name, t);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    for idx in &target.indices {
+                        self.expr(idx, None);
+                    }
+                    self.expr(value, None);
                 }
                 Stmt::Fn(f) => self.local_fn(f),
                 Stmt::Expr(x) => {
@@ -3007,6 +3093,7 @@ pub fn type_vars_of(t: &TypeExpr) -> Vec<String> {
             }
             TypeExpr::Named { args, .. } => args.iter().for_each(|a| go(a, out)),
             TypeExpr::Tuple(items, _) => items.iter().for_each(|a| go(a, out)),
+            TypeExpr::Infer(_) => {}
             TypeExpr::Fn { params, ret, row, .. } => {
                 params.iter().for_each(|a| go(a, out));
                 go(ret, out);
@@ -3305,7 +3392,11 @@ fn collect_expr_ids(r: &Resolved, d: DefId, out: &mut Vec<(NodeId, Span)>) {
     fn block(b: &Block, out: &mut Vec<(NodeId, Span)>) {
         for s in &b.stmts {
             match s {
-                Stmt::Let { value, .. } => expr(value, out),
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, out),
+                Stmt::Assign { target, value, .. } => {
+                    target.indices.iter().for_each(|i| expr(i, out));
+                    expr(value, out);
+                }
                 Stmt::With { expr: e, .. } | Stmt::Expr(e) => expr(e, out),
                 Stmt::Fn(f) => fn_decl(f, out),
             }

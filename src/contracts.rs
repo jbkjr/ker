@@ -370,7 +370,11 @@ fn collect_local_fns<'a>(item: &'a Item, out: &mut HashMap<NodeId, &'a FnDecl>) 
                     }
                     block(&f.body, out);
                 }
-                Stmt::Let { value, .. } => expr(value, out),
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, out),
+                Stmt::Assign { target, value, .. } => {
+                    target.indices.iter().for_each(|i| expr(i, out));
+                    expr(value, out);
+                }
                 Stmt::With { expr: e, .. } | Stmt::Expr(e) => expr(e, out),
             }
         }
@@ -521,6 +525,19 @@ impl<'r> Prover<'r> {
                     self.eval(expr, env2);
                     after_with = true;
                 }
+                // v0.2a `var` / assignment (rejected by resolve until their
+                // wave lands): a `var` may change, so it is unknown.
+                Stmt::Var { id, value, .. } => {
+                    self.eval(value, env2);
+                    env2.insert(*id, AV::Top);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    for i in &target.indices {
+                        self.eval(i, env2);
+                    }
+                    self.eval(value, env2);
+                    self.trap = true;
+                }
                 Stmt::Fn(f) => {
                     let m = env2.mark();
                     for p in &f.params {
@@ -618,6 +635,10 @@ impl<'r> Prover<'r> {
                 }
                 let x = self.eval(a, env);
                 let y = self.eval(b, env);
+                if *op == BinOp::Mod {
+                    // Modulo by zero traps.
+                    self.trap = true;
+                }
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat) {
                     use crate::types::{Ty, TyCon};
                     match self.operand_ty(e) {
@@ -772,6 +793,20 @@ impl<'r> Prover<'r> {
                 }
                 AV::Top
             }
+            // v0.2a forms (rejected by resolve until their wave lands):
+            // assume the worst.
+            ExprKind::Interp(_)
+            | ExprKind::For { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::Try(_)
+            | ExprKind::Placeholder
+            | ExprKind::StructLit { .. } => {
+                self.trap = true;
+                AV::Top
+            }
         }
     }
 
@@ -854,6 +889,12 @@ impl<'r> Prover<'r> {
                     continue;
                 }
                 ContractKind::Decreases => continue,
+                // `spec` contracts are checked only in test/debug runs and
+                // are never assumed: treat them as possible traps.
+                ContractKind::SpecRequires | ContractKind::SpecEnsures => {
+                    self.trap = true;
+                    continue;
+                }
                 ContractKind::Requires => {}
             }
             let quiet = std::mem::replace(&mut self.report_calls, false);

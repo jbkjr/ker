@@ -788,43 +788,44 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                     diags.push(Diagnostic::error("E_DUPLICATE", source, span, format!("`{}` is defined more than once in this module.", name)));
                 }
             };
+            v02a_item_gate(&item.kind, source, &mut diags);
             match &item.kind {
-                ItemKind::Use(_) => {}
+                ItemKind::Use(_) | ItemKind::Struct(_) | ItemKind::Row(_) => {}
                 ItemKind::Type(t) => {
-                    let d = add_def(&mut r, DefKind::Type, t.name.clone(), t.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Type, t.name.clone(), t.vis.is_pub(), None, item.span);
                     let tid = TypeId(r.types.len() as u32);
                     r.defs[d.index()].type_id = Some(tid);
                     let mut ctors = Vec::new();
                     for (tag, v) in t.variants.iter().enumerate() {
                         let cid = CtorId(r.ctors.len() as u32);
-                        r.ctors.push(CtorInfo { id: cid, type_id: tid, tag: tag as u32, name: v.name.clone(), fields: v.fields.clone(), span: v.span });
+                        r.ctors.push(CtorInfo { id: cid, type_id: tid, tag: tag as u32, name: v.name.clone(), fields: v.fields.types().into_iter().cloned().collect(), span: v.span });
                         ctors.push(cid);
                         dup(&mut diags, own[m].values.contains_key(&v.name), &v.name, v.span);
                         own[m].values.insert(v.name.clone(), ValueRef::Ctor(cid));
-                        if t.is_pub && !t.opaque {
+                        if t.vis.is_pub() && !t.opaque {
                             r.exports[m].values.insert(v.name.clone(), ValueRef::Ctor(cid));
                         }
                     }
                     r.types.push(TypeInfo { id: tid, def: Some(d), name: t.name.clone(), params: t.params.clone(), ctors, opaque: t.opaque, module: m, builtin: None });
                     dup(&mut diags, own[m].types.contains_key(&t.name), &t.name, t.name_span);
                     own[m].types.insert(t.name.clone(), TypeRef::Type(tid));
-                    if t.is_pub {
+                    if t.vis.is_pub() {
                         r.exports[m].types.insert(t.name.clone(), TypeRef::Type(tid));
                     }
                 }
                 ItemKind::Alias(a) => {
-                    let d = add_def(&mut r, DefKind::Alias, a.name.clone(), a.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Alias, a.name.clone(), a.vis.is_pub(), None, item.span);
                     let aid = AliasId(r.aliases.len() as u32);
                     r.defs[d.index()].alias_id = Some(aid);
                     r.aliases.push(AliasInfo { id: aid, def: d, name: a.name.clone(), params: a.params.clone(), ty: a.ty.clone(), module: m });
                     dup(&mut diags, own[m].types.contains_key(&a.name), &a.name, a.name_span);
                     own[m].types.insert(a.name.clone(), TypeRef::Alias(aid));
-                    if a.is_pub {
+                    if a.vis.is_pub() {
                         r.exports[m].types.insert(a.name.clone(), TypeRef::Alias(aid));
                     }
                 }
                 ItemKind::Effect(e) => {
-                    let d = add_def(&mut r, DefKind::Effect, e.name.clone(), e.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Effect, e.name.clone(), e.vis.is_pub(), None, item.span);
                     let eid = EffectId(r.effects.len() as u32);
                     r.defs[d.index()].effect_id = Some(eid);
                     let mut ops = Vec::new();
@@ -834,7 +835,7 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                         ops.push(oid);
                         dup(&mut diags, own[m].values.contains_key(&op.name), &op.name, op.span);
                         own[m].values.insert(op.name.clone(), ValueRef::Op(oid));
-                        if e.is_pub {
+                        if e.vis.is_pub() {
                             r.exports[m].values.insert(op.name.clone(), ValueRef::Op(oid));
                         }
                     }
@@ -843,24 +844,24 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                     r.effects.push(EffectInfo { id: eid, def: Some(d), name: e.name.clone(), label, params: e.params.clone(), ops, is_div: false, host, module: m });
                     dup(&mut diags, own[m].effects.contains_key(&e.name), &e.name, e.name_span);
                     own[m].effects.insert(e.name.clone(), eid);
-                    if e.is_pub {
+                    if e.vis.is_pub() {
                         r.exports[m].effects.insert(e.name.clone(), eid);
                     }
                 }
                 ItemKind::Trait(t) => {
-                    let d = add_def(&mut r, DefKind::Trait, t.name.clone(), t.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Trait, t.name.clone(), t.vis.is_pub(), None, item.span);
                     let tid = TraitId(r.traits.len() as u32);
                     r.defs[d.index()].trait_id = Some(tid);
                     r.traits.push(TraitInfo { id: tid, def: Some(d), name: t.name.clone(), param: t.param.clone(), methods: t.methods.clone(), structural: false, module: m });
                     for (i, meth) in t.methods.iter().enumerate() {
                         dup(&mut diags, own[m].values.contains_key(&meth.name), &meth.name, meth.span);
                         own[m].values.insert(meth.name.clone(), ValueRef::Method(tid, i as u32));
-                        if t.is_pub {
+                        if t.vis.is_pub() {
                             r.exports[m].values.insert(meth.name.clone(), ValueRef::Method(tid, i as u32));
                         }
                     }
                     own[m].traits.insert(t.name.clone(), tid);
-                    if t.is_pub {
+                    if t.vis.is_pub() {
                         r.exports[m].traits.insert(t.name.clone(), tid);
                     }
                 }
@@ -878,18 +879,18 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                     r.impls.push(ImplInfo { id: iid, def: d, trait_id: None, module: m, methods });
                 }
                 ItemKind::Fn(f) => {
-                    let d = add_def(&mut r, DefKind::Fn, f.name.clone(), f.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Fn, f.name.clone(), f.vis.is_pub(), None, item.span);
                     dup(&mut diags, own[m].values.contains_key(&f.name), &f.name, f.name_span);
                     own[m].values.insert(f.name.clone(), ValueRef::Def(d));
-                    if f.is_pub {
+                    if f.vis.is_pub() {
                         r.exports[m].values.insert(f.name.clone(), ValueRef::Def(d));
                     }
                 }
                 ItemKind::Let(l) => {
-                    let d = add_def(&mut r, DefKind::Let, l.name.clone(), l.is_pub, None, item.span);
+                    let d = add_def(&mut r, DefKind::Let, l.name.clone(), l.vis.is_pub(), None, item.span);
                     dup(&mut diags, own[m].values.contains_key(&l.name), &l.name, l.name_span);
                     own[m].values.insert(l.name.clone(), ValueRef::Def(d));
-                    if l.is_pub {
+                    if l.vis.is_pub() {
                         r.exports[m].values.insert(l.name.clone(), ValueRef::Def(d));
                     }
                 }
@@ -973,6 +974,80 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     r
 }
 
+/// The diagnostic for v0.2a syntax that parses (and formats) but that the
+/// checker and evaluator do not support yet: it lands in a later v0.2a wave.
+pub fn v02a_unsupported(source: SourceId, span: Span, what: &str) -> Diagnostic {
+    Diagnostic::error("E_UNSUPPORTED_V02A", source, span, format!("{} is recognized by the parser but not yet supported by the checker (it lands later in Ker v0.2a).", what))
+}
+
+/// Report the declaration-level v0.2a features of an item that are not yet
+/// checked (structs, row aliases, `pub use`, attributes, operation
+/// modifiers, capability effects, associated types, ...).
+fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>) {
+    let mut gate = |span: Span, what: &str| diags.push(v02a_unsupported(source, span, what));
+    let fn_gate = |f: &FnDecl, gate: &mut dyn FnMut(Span, &str)| {
+        for a in &f.attrs {
+            gate(a.span, &format!("The attribute `{}`", a.to_text()));
+        }
+        for c in &f.contracts {
+            if c.kind.is_spec() {
+                gate(c.span, &format!("`{}`", c.kind.as_str()));
+            }
+        }
+    };
+    match kind {
+        ItemKind::Use(u) if u.vis.is_pub() => gate(u.span, "A `pub use` re-export"),
+        ItemKind::Struct(st) => gate(st.name_span, "A `struct` declaration"),
+        ItemKind::Row(ra) => gate(ra.name_span, "A `row` alias"),
+        ItemKind::Type(t) => {
+            for v in &t.variants {
+                if v.fields.is_named() {
+                    gate(v.span, "A variant with named fields");
+                }
+            }
+            if let Some(d) = t.derives.first() {
+                gate(d.span, "`derive (...)`");
+            }
+            if let Some(i) = t.invariants.first() {
+                gate(i.span, "An `invariant`");
+            }
+        }
+        ItemKind::Effect(e) => {
+            if e.is_cap {
+                gate(e.name_span, "A `cap effect`");
+            }
+            for op in &e.ops {
+                if op.modifier.is_some() || !op.attrs.is_empty() {
+                    gate(op.span, "An operation modifier (`ctl`/`fun`/`abort`/`multi`) or attribute");
+                }
+            }
+        }
+        ItemKind::Trait(t) => {
+            if let Some(b) = t.supertraits.first() {
+                gate(b.span, "A supertrait");
+            }
+            if let Some((_, sp)) = t.assoc_types.first() {
+                gate(*sp, "An associated type");
+            }
+            for m in &t.methods {
+                if m.default_body.is_some() || !m.attrs.is_empty() {
+                    gate(m.span, "A default method body or method attribute");
+                }
+            }
+        }
+        ItemKind::Impl(i) => {
+            if let Some((_, _, sp)) = i.assoc_types.first() {
+                gate(*sp, "An associated type");
+            }
+            for f in &i.methods {
+                fn_gate(f, &mut gate);
+            }
+        }
+        ItemKind::Fn(f) => fn_gate(f, &mut gate),
+        _ => {}
+    }
+}
+
 /// Every type-variable occurrence in a type, with the kind its position
 /// demands (`a` in `Tree[a]` is a type; `e` in `! {IO | e}` or `{x: Int | r}`
 /// is a row) and the span to blame.
@@ -993,12 +1068,16 @@ pub fn type_var_uses(t: &TypeExpr, out: &mut Vec<(String, Kind, Span)>) {
                 out.push((v.clone(), Kind::Row, *span));
             }
         }
+        TypeExpr::Infer(_) => {}
     }
 }
 
 pub fn row_var_uses(rw: &RowExpr, out: &mut Vec<(String, Kind, Span)>) {
     for l in &rw.labels {
         l.args.iter().for_each(|a| type_var_uses(a, out));
+        if let Some(i) = &l.instance {
+            type_var_uses(i, out);
+        }
     }
     if let Some(v) = &rw.rest {
         out.push((v.clone(), Kind::Row, rw.span));
@@ -1050,7 +1129,7 @@ fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>) {
             match &item.kind {
                 ItemKind::Type(t) => {
                     let mut uses = Vec::new();
-                    t.variants.iter().flat_map(|v| v.fields.iter()).for_each(|f| type_var_uses(f, &mut uses));
+                    t.variants.iter().flat_map(|v| v.fields.types()).for_each(|f| type_var_uses(f, &mut uses));
                     let what = format!("`type {}`", t.name);
                     let fix = format!("Declare it as a parameter: `type {}[{}] = ...`.", t.name, t.params.iter().map(|p| p.as_str()).chain(std::iter::once("{}")).collect::<Vec<_>>().join(", "));
                     undeclared(diags, source, &uses, &t.params, &what, &fix);
@@ -1124,7 +1203,7 @@ fn check_alias_cycles(r: &Resolved, diags: &mut Vec<Diagnostic>) -> HashSet<Alia
                 }
             }
             TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, a)| named(a, out)),
-            TypeExpr::Var(..) => {}
+            TypeExpr::Var(..) | TypeExpr::Infer(_) => {}
         }
     }
     let edges: Vec<Vec<AliasId>> = r
@@ -1468,13 +1547,13 @@ impl Walker<'_> {
                     if let Some(t) = &prm.ty {
                         self.walk_type(t);
                     }
-                    self.bind(prm.id, &prm.name);
+                    self.bind_param(prm);
                 }
                 self.block(&p.body);
             }
             (ItemKind::Type(t), _) => {
                 for v in &t.variants {
-                    for f in &v.fields {
+                    for f in v.fields.types() {
                         self.walk_type(f);
                     }
                 }
@@ -1523,10 +1602,10 @@ impl Walker<'_> {
             self.walk_bound(b);
         }
         for p in &f.params {
-            self.bind(p.id, &p.name);
+            self.bind_param(p);
         }
         for c in &f.contracts {
-            if c.kind == ContractKind::Ensures {
+            if c.kind.is_ensures() {
                 self.out.binders.insert(c.result_id, "result".into());
                 let prev = self.result.replace(c.result_id);
                 self.expr(&c.expr);
@@ -1589,8 +1668,12 @@ impl Walker<'_> {
                 }
             }
             TypeExpr::Var(..) => {}
+            TypeExpr::Infer(span) => self.unsupported(*span, "The inferred type `_`"),
             TypeExpr::Tuple(items, _) => items.iter().for_each(|i| self.walk_type(i)),
-            TypeExpr::Fn { params, ret, row, .. } => {
+            TypeExpr::Fn { params, ret, row, is_total, span } => {
+                if *is_total {
+                    self.unsupported(*span, "A `total` function type");
+                }
                 params.iter().for_each(|p| self.walk_type(p));
                 self.walk_type(ret);
                 if let Some(r) = row {
@@ -1622,6 +1705,24 @@ impl Walker<'_> {
             for a in &l.args {
                 self.walk_type(a);
             }
+            if let Some(i) = &l.instance {
+                self.unsupported(i.span(), "A capability instance `@s`");
+            }
+        }
+    }
+
+    fn unsupported(&mut self, span: Span, what: &str) {
+        let d = v02a_unsupported(self.source, span, what);
+        self.out.diags.push(d);
+    }
+
+    /// Bind a parameter: its (possibly synthesized) name, then the names
+    /// of a destructuring pattern.
+    fn bind_param(&mut self, p: &Param) {
+        self.bind(p.id, &p.name);
+        if let Some(pat) = &p.pat {
+            self.unsupported(pat.span, "A destructuring parameter");
+            self.pat(pat);
         }
     }
 
@@ -1700,6 +1801,7 @@ impl Walker<'_> {
             }
             ExprKind::Binary(op, l, r) => {
                 match op {
+                    BinOp::Mod => self.unsupported(e.span, "The `%` operator"),
                     BinOp::Add | BinOp::Sub | BinOp::Mul => self.edge_trait("Num"),
                     BinOp::Div => self.edge_trait("Real"),
                     BinOp::Concat => self.edge_trait("Concat"),
@@ -1714,7 +1816,7 @@ impl Walker<'_> {
                     if let Some(t) = &p.ty {
                         self.walk_type(t);
                     }
-                    self.bind(p.id, &p.name);
+                    self.bind_param(p);
                 }
                 self.block(body);
                 self.locals.truncate(mark);
@@ -1742,7 +1844,22 @@ impl Walker<'_> {
                 if let Some((_, _, init)) = &h.state {
                     self.expr(init);
                 }
+                let hmark = self.locals.len();
+                if let Some((id, n, sp)) = &h.as_name {
+                    self.unsupported(*sp, "A named handler (`handle ... as h`)");
+                    self.bind(*id, n);
+                }
                 self.expr(body);
+                self.locals.truncate(hmark);
+                if let Some(f) = &h.finally {
+                    self.unsupported(f.span, "A `finally` clause");
+                    let mark = self.locals.len();
+                    if let Some(p) = &f.param {
+                        self.pat(p);
+                    }
+                    self.expr(&f.body);
+                    self.locals.truncate(mark);
+                }
                 let state_name = h.state.as_ref().map(|(id, n, _)| (*id, n.clone()));
                 if let Some((p, b)) = &h.ret {
                     let mark = self.locals.len();
@@ -1811,6 +1928,47 @@ impl Walker<'_> {
                 self.walk_type(t);
             }
             ExprKind::Assert(x) => self.expr(x),
+            ExprKind::Interp(parts) => {
+                self.unsupported(e.span, "String interpolation");
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        self.expr(x);
+                    }
+                }
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.unsupported(e.span, "A `for` loop");
+                self.expr(iter);
+                let mark = self.locals.len();
+                self.pat(pat);
+                self.block(body);
+                self.locals.truncate(mark);
+            }
+            ExprKind::While { cond, body } => {
+                self.unsupported(e.span, "A `while` loop");
+                self.expr(cond);
+                self.block(body);
+            }
+            ExprKind::Break => self.unsupported(e.span, "`break`"),
+            ExprKind::Continue => self.unsupported(e.span, "`continue`"),
+            ExprKind::Return(x) => {
+                self.unsupported(e.span, "`return`");
+                if let Some(x) = x {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Try(x) => {
+                self.unsupported(e.span, "The postfix `?` operator");
+                self.expr(x);
+            }
+            ExprKind::Placeholder => self.unsupported(e.span, "The pipe placeholder `_`"),
+            ExprKind::StructLit { base, fields, .. } => {
+                self.unsupported(e.span, "A struct literal");
+                if let Some(b) = base {
+                    self.expr(b);
+                }
+                fields.iter().for_each(|f| self.expr(&f.value));
+            }
             ExprKind::Resume(args) => {
                 match self.resume.last() {
                     Some(b) => {
@@ -1836,7 +1994,35 @@ impl Walker<'_> {
                     self.expr(value);
                     self.pat(pat);
                 }
-                Stmt::With { expr, .. } => self.expr(expr),
+                Stmt::With { pat, expr, span } => {
+                    self.expr(expr);
+                    if let Some(p) = pat {
+                        self.unsupported(*span, "`with pat <- ...`");
+                        self.pat(p);
+                    }
+                }
+                Stmt::Var { id, name, ty, value, span, .. } => {
+                    self.unsupported(*span, "A `var` binding");
+                    if let Some(t) = ty {
+                        self.walk_type(t);
+                    }
+                    self.expr(value);
+                    self.bind(*id, name);
+                }
+                Stmt::Assign { target, value, span, .. } => {
+                    self.unsupported(*span, "Assignment");
+                    match self.lookup_local(&target.name) {
+                        Some(b) => {
+                            self.out.res.insert(target.id, Res::Local(LocalId(b)));
+                        }
+                        None => {
+                            let msg = format!("I can't find a variable named `{}` to assign to.", target.name);
+                            self.err("E_UNBOUND", target.name_span, msg);
+                        }
+                    }
+                    target.indices.iter().for_each(|i| self.expr(i));
+                    self.expr(value);
+                }
                 Stmt::Fn(f) => {
                     self.bind(f.id, &f.name);
                     self.out.local_fns.insert(f.id, self.def);

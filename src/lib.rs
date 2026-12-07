@@ -20,6 +20,7 @@ pub mod json;
 pub mod lexer;
 pub mod lower;
 pub mod native;
+pub mod os_fs;
 pub mod parser;
 pub mod repl;
 pub mod resolve;

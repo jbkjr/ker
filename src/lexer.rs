@@ -1,6 +1,12 @@
 //! Lossless lexer. Every byte of the input is covered by exactly one token
 //! or one trivia item (whitespace, `//` comment, `///` doc comment), so the
 //! formatter can preserve comments.
+//!
+//! v0.2a hard keywords add `for`, `while`, `break`, `continue` and `var`.
+//! The rest of the v0.2a vocabulary is contextual (see
+//! [`CONTEXTUAL_KEYWORDS`]): those words stay ordinary identifiers (`total`,
+//! `state`, `row`, `abort`, `in`, ... are common variable and operation
+//! names) and the parser recognizes them only where they cannot be one.
 
 use crate::diag::Diagnostic;
 use crate::span::{SourceId, Span};
@@ -33,7 +39,21 @@ pub enum Kw {
     Opaque,
     With,
     Not,
+    For,
+    While,
+    Break,
+    Continue,
+    Var,
 }
+
+/// Words the parser treats as keywords only in specific positions:
+/// `in` (after a `for` pattern), `state`/`as` (handler head), `finally`
+/// (handler clause), `fun`/`ctl`/`abort`/`multi` (operation modifiers),
+/// `spec` (before `requires`/`ensures`), `invariant`/`derive` (after a
+/// `struct`/`type`), `total` (`@total`, `total (a) -> b`), `cap`
+/// (`cap effect`), `struct` and `row` (item starts) and `pkg` (`pub(pkg)`).
+pub const CONTEXTUAL_KEYWORDS: &[&str] =
+    &["in", "state", "as", "finally", "fun", "ctl", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "struct", "row", "pkg"];
 
 impl Kw {
     pub fn from_str(s: &str) -> Option<Kw> {
@@ -64,6 +84,11 @@ impl Kw {
             "opaque" => Kw::Opaque,
             "with" => Kw::With,
             "not" => Kw::Not,
+            "for" => Kw::For,
+            "while" => Kw::While,
+            "break" => Kw::Break,
+            "continue" => Kw::Continue,
+            "var" => Kw::Var,
             _ => return None,
         })
     }
@@ -96,6 +121,11 @@ impl Kw {
             Kw::Opaque => "opaque",
             Kw::With => "with",
             Kw::Not => "not",
+            Kw::For => "for",
+            Kw::While => "while",
+            Kw::Break => "break",
+            Kw::Continue => "continue",
+            Kw::Var => "var",
         }
     }
 }
@@ -107,6 +137,8 @@ pub enum Tok {
     Int(i64),
     Float(f64),
     Str(String),
+    /// A string with at least one `{expr}` interpolation.
+    Interp(Vec<InterpTok>),
     Bool(bool),
     Hole(String),
     Kw(Kw),
@@ -142,7 +174,24 @@ pub enum Tok {
     Bar,
     Bang,
     At,
+    Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    /// `<-` in `with pat <- f(args);`.
+    LArrow,
+    /// Postfix `?` (a `?name` hole is lexed as [`Tok::Hole`]).
+    Question,
     Eof,
+}
+
+/// Piece of an interpolated string token: literal text (escapes and `{{`
+/// `}}` already decoded) or the byte range of an expression between braces.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InterpTok {
+    Lit(String),
+    Expr(Span),
 }
 
 impl Tok {
@@ -152,13 +201,34 @@ impl Tok {
             Tok::Lower(s) | Tok::Upper(s) => format!("`{}`", s),
             Tok::Int(i) => format!("the number `{}`", i),
             Tok::Float(f) => format!("the number `{}`", f),
-            Tok::Str(_) => "a string".into(),
+            Tok::Str(_) | Tok::Interp(_) => "a string".into(),
             Tok::Bool(b) => format!("`{}`", b),
             Tok::Hole(h) => format!("the hole `?{}`", h),
             Tok::Kw(k) => format!("the keyword `{}`", k.as_str()),
             Tok::Eof => "the end of the file".into(),
             other => format!("`{}`", other.punct_str()),
         }
+    }
+
+    /// Tokens that can end an operand (`x`, `1`, `)`, `]`, `"s"`, `?`...).
+    /// Used to tell postfix `expr?` from a `?hole` and to spot Python
+    /// floor division hidden in a `//` comment.
+    pub fn ends_value(&self) -> bool {
+        matches!(
+            self,
+            Tok::Lower(_)
+                | Tok::Upper(_)
+                | Tok::Int(_)
+                | Tok::Float(_)
+                | Tok::Str(_)
+                | Tok::Interp(_)
+                | Tok::Bool(_)
+                | Tok::Hole(_)
+                | Tok::RParen
+                | Tok::RBracket
+                | Tok::Question
+                | Tok::Kw(Kw::Result)
+        )
     }
 
     pub fn punct_str(&self) -> &'static str {
@@ -195,6 +265,13 @@ impl Tok {
             Tok::Bar => "|",
             Tok::Bang => "!",
             Tok::At => "@",
+            Tok::Percent => "%",
+            Tok::PlusEq => "+=",
+            Tok::MinusEq => "-=",
+            Tok::StarEq => "*=",
+            Tok::SlashEq => "/=",
+            Tok::LArrow => "<-",
+            Tok::Question => "?",
             _ => "?",
         }
     }
@@ -236,9 +313,17 @@ pub struct Lexed {
 }
 
 pub fn lex(src: &str, source: SourceId) -> Lexed {
+    lex_range(src, 0, src.len(), source)
+}
+
+/// Lex `src[lo..hi]` with spans that stay absolute offsets into `src`
+/// (used for the expressions inside string interpolations). The final
+/// `Eof` token sits at `hi`.
+pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
+    let src = &src[..hi];
     let bytes = src.as_bytes();
     let mut out = Lexed::default();
-    let mut i = 0usize;
+    let mut i = lo;
     let err = |out: &mut Lexed, span: Span, msg: String| {
         out.diagnostics.push(Diagnostic::error("E_LEX", source, span, msg));
     };
@@ -260,6 +345,22 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
             }
             let text = src[start..i].trim_end_matches('\r').to_string();
             let doc = text.starts_with("///") && !text.starts_with("////");
+            if !doc {
+                if let Some(prev) = out.tokens.last() {
+                    if prev.tok.ends_value() && !src[prev.span.end..start].contains('\n') && looks_like_floor_div(&text[2..]) {
+                        let operand = text[2..].trim();
+                        out.diagnostics.push(
+                            Diagnostic::warning(
+                                "W_PYTHON_FLOOR_DIV",
+                                source,
+                                Span::new(start, start + text.len()),
+                                format!("`// {}` after a value is a comment in Ker, not Python floor division.", operand),
+                            )
+                            .with_hint("Use `floor_div(a, b)` for floor division (or `quot(a, b)` to truncate toward zero); put a `;` before the comment if it really is a comment."),
+                        );
+                    }
+                }
+            }
             let kind = if doc { TriviaKind::DocComment } else { TriviaKind::LineComment };
             out.trivia.push(Trivia { kind, span: Span::new(start, i) });
             out.comments.push(Comment { doc, text, span: Span::new(start, start + src[start..i].trim_end_matches('\r').len()) });
@@ -342,10 +443,11 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
             }
             continue;
         }
-        // Strings.
+        // Strings, possibly interpolated.
         if c == b'"' {
             i += 1;
             let mut value = String::new();
+            let mut parts: Vec<InterpTok> = Vec::new();
             let mut closed = false;
             while i < bytes.len() {
                 let b = bytes[i];
@@ -356,6 +458,52 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
                 }
                 if b == b'\n' {
                     break;
+                }
+                if b == b'{' && bytes.get(i + 1) == Some(&b'{') {
+                    value.push('{');
+                    i += 2;
+                    continue;
+                }
+                if b == b'}' && bytes.get(i + 1) == Some(&b'}') {
+                    value.push('}');
+                    i += 2;
+                    continue;
+                }
+                if b == b'}' {
+                    err(&mut out, Span::new(i, i + 1), "A single `}` in a string must be written `}}` (braces mark interpolation, as in `\"sum = {total}\"`).".into());
+                    value.push('}');
+                    i += 1;
+                    continue;
+                }
+                if b == b'{' {
+                    match skip_braced(bytes, i + 1, 0) {
+                        Ok(close) => {
+                            if src[i + 1..close].trim().is_empty() {
+                                err(&mut out, Span::new(i, close + 1), "This interpolation `{}` is empty. Put an expression inside, or write `{{` for a literal brace.".into());
+                            } else {
+                                if !value.is_empty() {
+                                    parts.push(InterpTok::Lit(std::mem::take(&mut value)));
+                                }
+                                parts.push(InterpTok::Expr(Span::new(i + 1, close)));
+                            }
+                            i = close + 1;
+                        }
+                        Err(stop) if stop < bytes.len() && bytes[stop] != b'\n' => {
+                            err(
+                                &mut out,
+                                Span::new(i, stop),
+                                format!("Strings are nested inside interpolations more than {} levels deep here. Split the expression with `let`.", MAX_INTERP_NESTING),
+                            );
+                            // Skip the rest of the line: it cannot be lexed reliably.
+                            i = (stop..bytes.len()).find(|&k| bytes[k] == b'\n').unwrap_or(bytes.len());
+                            break;
+                        }
+                        Err(stop) => {
+                            err(&mut out, Span::new(i, stop), "This interpolation is missing its closing `}` (write `{{` for a literal brace).".into());
+                            i = stop;
+                        }
+                    }
+                    continue;
                 }
                 if b == b'\\' {
                     let esc = bytes.get(i + 1).copied();
@@ -393,11 +541,26 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
             if !closed {
                 err(&mut out, span, "This string is missing its closing `\"`.".into());
             }
-            out.tokens.push(Token { tok: Tok::Str(value), span });
+            let tok = if parts.is_empty() {
+                Tok::Str(value)
+            } else {
+                if !value.is_empty() {
+                    parts.push(InterpTok::Lit(value));
+                }
+                Tok::Interp(parts)
+            };
+            out.tokens.push(Token { tok, span });
             continue;
         }
-        // Holes.
+        // `expr?` (postfix try) right after a value; otherwise a `?name` hole.
         if c == b'?' {
+            let after_value = out.tokens.last().map(|t| t.tok.ends_value() && t.span.end == start).unwrap_or(false);
+            let names_hole = bytes.get(i + 1).map(|b| b.is_ascii_lowercase() || *b == b'_').unwrap_or(false);
+            if after_value || !names_hole {
+                i += 1;
+                out.tokens.push(Token { tok: Tok::Question, span: Span::new(start, i) });
+                continue;
+            }
             i += 1;
             let ns = i;
             if i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i] == b'_') {
@@ -414,8 +577,13 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
             continue;
         }
         // Punctuation.
-        let two = if i + 1 < bytes.len() { &src[i..i + 2] } else { "" };
+        let two = if i + 1 < bytes.len() && src.is_char_boundary(i + 2) { &src[i..i + 2] } else { "" };
         let (tok, len) = match two {
+            "+=" => (Some(Tok::PlusEq), 2),
+            "-=" => (Some(Tok::MinusEq), 2),
+            "*=" => (Some(Tok::StarEq), 2),
+            "/=" => (Some(Tok::SlashEq), 2),
+            "<-" => (Some(Tok::LArrow), 2),
             "::" => (Some(Tok::ColonColon), 2),
             ".." => (Some(Tok::DotDot), 2),
             "->" => (Some(Tok::Arrow), 2),
@@ -450,6 +618,7 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
                     b'|' => Some(Tok::Bar),
                     b'!' => Some(Tok::Bang),
                     b'@' => Some(Tok::At),
+                    b'%' => Some(Tok::Percent),
                     _ => None,
                 };
                 (t, 1)
@@ -471,6 +640,111 @@ pub fn lex(src: &str, source: SourceId) -> Lexed {
     }
     out.tokens.push(Token { tok: Tok::Eof, span: Span::new(src.len(), src.len()) });
     out
+}
+
+/// How deeply strings may nest inside interpolations (`"{f("{g("…")}")}"`)
+/// before the lexer gives up (it scans them recursively).
+pub const MAX_INTERP_NESTING: usize = 64;
+
+/// From just after an interpolation's `{`, find its matching `}`, skipping
+/// nested braces and nested (possibly interpolated) strings. `Err(pos)` is
+/// where scanning stopped: a newline, the end of input, or (anywhere else)
+/// nesting deeper than [`MAX_INTERP_NESTING`].
+fn skip_braced(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usize> {
+    if nesting >= MAX_INTERP_NESTING {
+        return Err(i);
+    }
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => return Err(i),
+            b'"' => i = skip_string(bytes, i, nesting + 1)?,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Err(i)
+}
+
+/// From a string's opening `"`, return the index just after its closing `"`.
+fn skip_string(bytes: &[u8], mut i: usize, nesting: usize) -> Result<usize, usize> {
+    i += 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok(i + 1),
+            b'\n' => return Err(i),
+            b'\\' => i += 2,
+            b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
+            b'{' => i = skip_braced(bytes, i + 1, nesting)? + 1,
+            _ => i += 1,
+        }
+    }
+    Err(i)
+}
+
+/// Does the text of a `//` comment that follows a value read like the right
+/// operand of Python's `a // b` (`2`, `n`, `(a + b)`, `len(xs) + 1`) rather
+/// than prose (`the total`)? One operand, then the end of the comment or an
+/// operator/closing punctuation.
+fn looks_like_floor_div(body: &str) -> bool {
+    let b = body.trim();
+    let bytes = b.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    let mut j;
+    if first.is_ascii_digit() {
+        j = 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.') {
+            j += 1;
+        }
+    } else if first.is_ascii_alphabetic() || first == b'_' {
+        j = 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.' || bytes[j] == b':') {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'(') || bytes.get(j) == Some(&b'[') {
+            match balanced_end(bytes, j) {
+                Some(e) => j = e,
+                None => return false,
+            }
+        }
+    } else if first == b'(' {
+        match balanced_end(bytes, 0) {
+            Some(e) => j = e,
+            None => return false,
+        }
+    } else {
+        return false;
+    }
+    let rest = b[j..].trim_start();
+    rest.is_empty() || rest.starts_with(|c: char| matches!(c, ';' | ')' | ']' | ',' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | '|' | '&'))
+}
+
+/// Index just after the bracket group opening at `bytes[open]`.
+fn balanced_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (k, &c) in bytes.iter().enumerate().skip(open) {
+        match c {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

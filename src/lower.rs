@@ -892,6 +892,9 @@ impl<'r> Lowerer<'r> {
                         }
                     }
                 }
+                Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::With { pat: Some(_), .. } => {
+                    unreachable!("v0.2a statement reached lowering; resolve rejects it with E_UNSUPPORTED_V02A")
+                }
                 Stmt::With { expr, .. } => {
                     let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
                         ExprKind::Call(f, a) => (f, a.iter().collect()),
@@ -1049,6 +1052,7 @@ impl<'r> Lowerer<'r> {
                     None => self.call_resolved(cx, callee, atoms, tys, ret, e.span, b),
                 }
             }
+            ExprKind::Binary(BinOp::Mod, ..) => unreachable!("`%` reached lowering; resolve rejects it with E_UNSUPPORTED_V02A"),
             ExprKind::Binary(op, l, rhs) => {
                 let x = self.atom(cx, l, b);
                 let y = self.atom(cx, rhs, b);
@@ -1152,6 +1156,17 @@ impl<'r> Lowerer<'r> {
                 let msg = format!("assertion failed: {}", crate::fmt::expr_to_string(x));
                 self.check(cx, ContractKind::Assert, a, msg, e.span, b);
                 Atom::Unit
+            }
+            ExprKind::Interp(_)
+            | ExprKind::For { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Return(_)
+            | ExprKind::Try(_)
+            | ExprKind::Placeholder
+            | ExprKind::StructLit { .. } => {
+                unreachable!("v0.2a expression reached lowering; resolve rejects it with E_UNSUPPORTED_V02A")
             }
             ExprKind::Resume(args) => {
                 let k = match r.resume_of.get(&e.id).and_then(|id| cx.env.get(id)) {
@@ -2006,7 +2021,8 @@ fn rc_block(b: &Block, stored: &mut bool) -> usize {
     let mut n = 0;
     for (i, s) in b.stmts.iter().enumerate() {
         n += match s {
-            Stmt::Let { value, .. } => rc_expr(value, stored),
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => rc_expr(value, stored),
+            Stmt::Assign { target, value, .. } => target.indices.iter().map(|i| rc_expr(i, stored)).sum::<usize>() + rc_expr(value, stored),
             Stmt::With { expr, .. } => {
                 // The rest of the block becomes a lambda handed to `expr`,
                 // which may call it any number of times (or keep it): a

@@ -117,7 +117,11 @@ fn collect_local(r: &Resolved, source: SourceId, b: &Block, out: &mut HashMap<Di
                 }
                 collect_local(r, source, &f.body, out);
             }
-            Stmt::Let { value, .. } => collect_local_expr(r, source, value, out),
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => collect_local_expr(r, source, value, out),
+            Stmt::Assign { target, value, .. } => {
+                target.indices.iter().for_each(|i| collect_local_expr(r, source, i, out));
+                collect_local_expr(r, source, value, out);
+            }
             Stmt::With { expr, .. } => collect_local_expr(r, source, expr, out),
             Stmt::Expr(e) => collect_local_expr(r, source, e, out),
         }
@@ -182,6 +186,9 @@ pub fn for_each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
             for c in &h.clauses {
                 f(Child::Expr(&c.body));
             }
+            if let Some(fin) = &h.finally {
+                f(Child::Expr(&fin.body));
+            }
         }
         ExprKind::Record(fs) => fs.iter().for_each(|x| f(Child::Expr(&x.value))),
         ExprKind::RecordUpdate(b, fs) => {
@@ -189,6 +196,26 @@ pub fn for_each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(Child<'a>)) {
             fs.iter().for_each(|x| f(Child::Expr(&x.value)));
         }
         ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter().for_each(|x| f(Child::Expr(x))),
+        ExprKind::Interp(parts) => parts.iter().for_each(|p| {
+            if let InterpPart::Expr(x) = p {
+                f(Child::Expr(x))
+            }
+        }),
+        ExprKind::For { iter, body, .. } => {
+            f(Child::Expr(iter));
+            f(Child::Block(body));
+        }
+        ExprKind::While { cond, body } => {
+            f(Child::Expr(cond));
+            f(Child::Block(body));
+        }
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) => f(Child::Expr(x)),
+        ExprKind::StructLit { base, fields, .. } => {
+            if let Some(b) = base {
+                f(Child::Expr(b));
+            }
+            fields.iter().for_each(|x| f(Child::Expr(&x.value)));
+        }
         _ => {}
     }
 }
@@ -236,6 +263,9 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             for c in &h.clauses {
                 visit_expr(&c.body, f);
             }
+            if let Some(fin) = &h.finally {
+                visit_expr(&fin.body, f);
+            }
         }
         ExprKind::Record(fs) => fs.iter().for_each(|x| visit_expr(&x.value, f)),
         ExprKind::RecordUpdate(b, fs) => {
@@ -243,6 +273,26 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             fs.iter().for_each(|x| visit_expr(&x.value, f));
         }
         ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter().for_each(|x| visit_expr(x, f)),
+        ExprKind::Interp(parts) => parts.iter().for_each(|p| {
+            if let InterpPart::Expr(x) = p {
+                visit_expr(x, f)
+            }
+        }),
+        ExprKind::For { iter, body, .. } => {
+            visit_expr(iter, f);
+            visit_block(body, f);
+        }
+        ExprKind::While { cond, body } => {
+            visit_expr(cond, f);
+            visit_block(body, f);
+        }
+        ExprKind::Return(Some(x)) | ExprKind::Try(x) => visit_expr(x, f),
+        ExprKind::StructLit { base, fields, .. } => {
+            if let Some(b) = base {
+                visit_expr(b, f);
+            }
+            fields.iter().for_each(|x| visit_expr(&x.value, f));
+        }
         _ => {}
     }
 }
@@ -250,7 +300,11 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 pub fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
-            Stmt::Let { value, .. } => visit_expr(value, f),
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => visit_expr(value, f),
+            Stmt::Assign { target, value, .. } => {
+                target.indices.iter().for_each(|i| visit_expr(i, f));
+                visit_expr(value, f);
+            }
             Stmt::With { expr, .. } => visit_expr(expr, f),
             Stmt::Fn(fd) => {
                 for c in &fd.contracts {
@@ -386,6 +440,11 @@ impl Walk<'_, '_> {
                     }
                 }
                 Stmt::With { expr, .. } => self.expr(expr, &env),
+                Stmt::Var { value, .. } => self.expr(value, &env),
+                Stmt::Assign { target, value, .. } => {
+                    target.indices.iter().for_each(|i| self.expr(i, &env));
+                    self.expr(value, &env);
+                }
                 Stmt::Fn(fd) => {
                     let outer = std::mem::replace(&mut self.in_local_fn, true);
                     for c in &fd.contracts {
@@ -502,6 +561,20 @@ impl Walk<'_, '_> {
                         children.extend(fs.iter().map(|x| &x.value));
                     }
                     ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => children.extend(xs.iter()),
+                    ExprKind::Interp(parts) => children.extend(parts.iter().filter_map(|p| if let InterpPart::Expr(x) = p { Some(x) } else { None })),
+                    ExprKind::Return(Some(x)) | ExprKind::Try(x) => children.push(x),
+                    ExprKind::StructLit { base, fields, .. } => {
+                        children.extend(base.iter().map(|b| &**b));
+                        children.extend(fields.iter().map(|x| &x.value));
+                    }
+                    ExprKind::For { iter, body, .. } => {
+                        children.push(iter);
+                        self.block(body, env);
+                    }
+                    ExprKind::While { cond, body } => {
+                        children.push(cond);
+                        self.block(body, env);
+                    }
                     _ => {}
                 }
                 for c in children {

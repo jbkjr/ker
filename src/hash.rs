@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 
 use crate::ast::*;
+use crate::span::Span;
 use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, TypeRef, ValueRef};
 use crate::sha256::{sha256, to_hex};
 
@@ -107,6 +108,16 @@ pub fn module_hash(r: &Resolved, module: usize, digests: &Digests) -> String {
     to_hex(&sha256(&buf))
 }
 
+/// Visibility as hashed: private 0 and `pub` 1 (the v0.1 encoding of
+/// `is_pub`), `pub(pkg)` 2.
+fn vis_code(v: Visibility) -> u64 {
+    match v {
+        Visibility::Private => 0,
+        Visibility::Pub => 1,
+        Visibility::PubPkg => 2,
+    }
+}
+
 fn put_u64(buf: &mut Vec<u8>, n: u64) {
     buf.extend_from_slice(&n.to_be_bytes());
 }
@@ -152,7 +163,7 @@ impl<'r> Enc<'r> {
         let item = r.item(d);
         match (&item.kind, di.kind) {
             (ItemKind::Fn(f), DefKind::Fn) => {
-                self.n(f.is_pub as u64);
+                self.n(vis_code(f.vis));
                 self.fn_decl(f);
             }
             (ItemKind::Impl(imp), DefKind::ImplMethod) => {
@@ -175,12 +186,12 @@ impl<'r> Enc<'r> {
                 }
             }
             (ItemKind::Let(l), _) => {
-                self.n(l.is_pub as u64);
+                self.n(vis_code(l.vis));
                 self.opt_ty(l.ty.as_ref());
                 self.expr(&l.value);
             }
             (ItemKind::Type(t), _) => {
-                self.n(t.is_pub as u64);
+                self.n(vis_code(t.vis));
                 self.n(t.opaque as u64);
                 self.tyvars = t.params.clone();
                 self.n(t.params.len() as u64);
@@ -188,26 +199,67 @@ impl<'r> Enc<'r> {
                 for v in &t.variants {
                     self.s(&v.name);
                     self.n(v.fields.len() as u64);
-                    for f in &v.fields {
+                    if let VariantFields::Named(fs) = &v.fields {
+                        self.tag("named");
+                        for f in fs {
+                            self.s(&f.name);
+                        }
+                    }
+                    for f in v.fields.types() {
                         self.ty(f);
                     }
                 }
+                self.derives_invariants(&t.derives, &t.invariants);
+            }
+            (ItemKind::Struct(st), _) => {
+                self.n(vis_code(st.vis));
+                self.n(st.opaque as u64);
+                self.tyvars = st.params.clone();
+                self.n(st.params.len() as u64);
+                self.n(st.fields.len() as u64);
+                for f in &st.fields {
+                    self.s(&f.name);
+                    self.ty(&f.ty);
+                }
+                self.derives_invariants(&st.derives, &st.invariants);
+            }
+            (ItemKind::Row(ra), _) => {
+                self.n(vis_code(ra.vis));
+                self.tyvars = ra.params.clone();
+                self.n(ra.params.len() as u64);
+                self.opt_row(Some(&ra.row));
             }
             (ItemKind::Alias(a), _) => {
-                self.n(a.is_pub as u64);
+                self.n(vis_code(a.vis));
                 self.tyvars = a.params.clone();
                 self.n(a.params.len() as u64);
                 self.ty(&a.ty);
             }
             (ItemKind::Effect(e), _) => {
-                self.n(e.is_pub as u64);
+                self.n(vis_code(e.vis));
+                if e.is_cap {
+                    self.tag("cap");
+                }
                 self.tyvars = e.params.clone();
                 self.n(e.params.len() as u64);
                 self.op_sigs(&e.ops);
             }
             (ItemKind::Trait(t), _) => {
-                self.n(t.is_pub as u64);
+                self.n(vis_code(t.vis));
                 self.tyvars = vec![t.param.clone()];
+                if !t.supertraits.is_empty() {
+                    self.tag("super");
+                    self.bounds(&t.supertraits);
+                }
+                if !t.assoc_types.is_empty() {
+                    self.tag("assoc");
+                    let mut names: Vec<&str> = t.assoc_types.iter().map(|(n, _)| n.as_str()).collect();
+                    names.sort();
+                    self.n(names.len() as u64);
+                    for n in names {
+                        self.s(n);
+                    }
+                }
                 self.op_sigs(&t.methods);
             }
             (ItemKind::Test(t), _) => {
@@ -223,9 +275,49 @@ impl<'r> Enc<'r> {
         }
     }
 
+    fn derives_invariants(&mut self, derives: &[Path], invariants: &[Expr]) {
+        if !derives.is_empty() {
+            self.tag("derive");
+            let mut names: Vec<String> = derives.iter().map(|p| p.to_text()).collect();
+            names.sort();
+            self.n(names.len() as u64);
+            for n in names {
+                self.s(&n);
+            }
+        }
+        if !invariants.is_empty() {
+            self.tag("invariant");
+            self.n(invariants.len() as u64);
+            for e in invariants {
+                self.expr(e);
+            }
+        }
+    }
+
+    fn attrs(&mut self, attrs: &[Attr]) {
+        if attrs.is_empty() {
+            return;
+        }
+        self.tag("attrs");
+        let mut names: Vec<String> = attrs.iter().map(|a| a.to_text()).collect();
+        names.sort();
+        self.n(names.len() as u64);
+        for n in names {
+            self.s(&n);
+        }
+    }
+
     fn op_sigs(&mut self, ops: &[OpSig]) {
         self.n(ops.len() as u64);
         for o in ops {
+            self.attrs(&o.attrs);
+            if let Some(m) = o.modifier {
+                self.tag(m.as_str());
+            }
+            if let Some(b) = &o.default_body {
+                self.tag("default");
+                self.block(b);
+            }
             self.s(&o.name);
             self.n(o.params.len() as u64);
             for (_, t) in &o.params {
@@ -237,6 +329,7 @@ impl<'r> Enc<'r> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) {
+        self.attrs(&f.attrs);
         self.params(&f.params);
         self.opt_ty(f.ret.as_ref());
         self.opt_row(f.row.as_ref());
@@ -255,6 +348,10 @@ impl<'r> Enc<'r> {
         for p in ps {
             self.bind(p.id);
             self.opt_ty(p.ty.as_ref());
+            if let Some(pat) = &p.pat {
+                self.tag("ppat");
+                self.pat(pat);
+            }
         }
     }
 
@@ -264,6 +361,15 @@ impl<'r> Enc<'r> {
             let saved = std::mem::take(&mut self.buf);
             self.path_trait(&b.trait_name);
             self.ty(&b.ty);
+            if !b.assoc_eqs.is_empty() {
+                self.tag("assoc_eq");
+                let mut eqs: Vec<&(String, TypeExpr, Span)> = b.assoc_eqs.iter().collect();
+                eqs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (n, t, _) in eqs {
+                    self.s(n);
+                    self.ty(t);
+                }
+            }
             enc.push(std::mem::replace(&mut self.buf, saved));
         }
         enc.sort();
@@ -334,8 +440,8 @@ impl<'r> Enc<'r> {
                     self.ty(i);
                 }
             }
-            TypeExpr::Fn { params, ret, row, .. } => {
-                self.tag("fn");
+            TypeExpr::Fn { params, ret, row, is_total, .. } => {
+                self.tag(if *is_total { "totalfn" } else { "fn" });
                 self.n(params.len() as u64);
                 for p in params {
                     self.ty(p);
@@ -357,6 +463,7 @@ impl<'r> Enc<'r> {
                     None => self.tag("closed"),
                 }
             }
+            TypeExpr::Infer(_) => self.tag("infer"),
         }
     }
 
@@ -384,6 +491,10 @@ impl<'r> Enc<'r> {
             self.n(l.args.len() as u64);
             for a in &l.args {
                 self.ty(a);
+            }
+            if let Some(i) = &l.instance {
+                self.tag("instance");
+                self.ty(i);
             }
         }
         match &row.rest {
@@ -443,9 +554,29 @@ impl<'r> Enc<'r> {
                     self.expr(value);
                     self.pat(pat);
                 }
-                Stmt::With { expr, .. } => {
+                Stmt::With { pat, expr, .. } => {
                     self.tag("with");
                     self.expr(expr);
+                    if let Some(p) = pat {
+                        self.tag("bind");
+                        self.pat(p);
+                    }
+                }
+                Stmt::Var { id, ty, value, .. } => {
+                    self.tag("var");
+                    self.opt_ty(ty.as_ref());
+                    self.expr(value);
+                    self.bind(*id);
+                }
+                Stmt::Assign { target, op, value, .. } => {
+                    self.tag("assign");
+                    self.s(op.map(|o| o.as_str()).unwrap_or("="));
+                    self.place(target);
+                    self.n(target.indices.len() as u64);
+                    for i in &target.indices {
+                        self.expr(i);
+                    }
+                    self.expr(value);
                 }
                 Stmt::Fn(f) => {
                     self.tag("localfn");
@@ -579,6 +710,10 @@ impl<'r> Enc<'r> {
             }
             ExprKind::Handle(body, h) => {
                 self.tag("handle");
+                if let Some((id, _, _)) = &h.as_name {
+                    self.tag("named");
+                    self.bind(*id);
+                }
                 match &h.state {
                     Some((id, _, init)) => {
                         self.tag("state");
@@ -618,6 +753,14 @@ impl<'r> Enc<'r> {
                 self.n(clauses.len() as u64);
                 for (_, b) in clauses {
                     self.buf.extend(b);
+                }
+                if let Some(f) = &h.finally {
+                    self.tag("finally");
+                    match &f.param {
+                        Some(p) => self.pat(p),
+                        None => self.tag("noparam"),
+                    }
+                    self.expr(&f.body);
                 }
             }
             ExprKind::Block(b) => self.block(b),
@@ -664,6 +807,66 @@ impl<'r> Enc<'r> {
                 self.tag("assert");
                 self.expr(x);
             }
+            ExprKind::Interp(parts) => {
+                self.tag("interp");
+                self.n(parts.len() as u64);
+                for p in parts {
+                    match p {
+                        InterpPart::Lit(s) => {
+                            self.tag("lit");
+                            self.s(s);
+                        }
+                        InterpPart::Expr(x) => {
+                            self.tag("expr");
+                            self.expr(x);
+                        }
+                    }
+                }
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.tag("for");
+                self.expr(iter);
+                self.pat(pat);
+                self.block(body);
+            }
+            ExprKind::While { cond, body } => {
+                self.tag("while");
+                self.expr(cond);
+                self.block(body);
+            }
+            ExprKind::Break => self.tag("break"),
+            ExprKind::Continue => self.tag("continue"),
+            ExprKind::Return(x) => {
+                self.tag("return");
+                match x {
+                    Some(x) => self.expr(x),
+                    None => self.tag("unitv"),
+                }
+            }
+            ExprKind::Try(x) => {
+                self.tag("try");
+                self.expr(x);
+            }
+            ExprKind::Placeholder => self.tag("placeholder"),
+            ExprKind::StructLit { path, base, fields } => {
+                self.tag("struct");
+                match r.res.get(&e.id) {
+                    Some(Res::Value(v)) => self.value_ref(*v),
+                    _ => self.s(&path.to_text()),
+                }
+                match base {
+                    Some(b) => {
+                        self.tag("base");
+                        self.expr(b);
+                    }
+                    None => self.tag("nobase"),
+                }
+                self.n(fields.len() as u64);
+                for f in fields {
+                    self.s(&f.name);
+                    self.expr(&f.value);
+                }
+            }
             ExprKind::Resume(args) => {
                 self.tag("resume");
                 match r.resume_of.get(&e.id).and_then(|b| self.binders.get(b).copied()) {
@@ -674,6 +877,27 @@ impl<'r> Enc<'r> {
                 for a in args {
                     self.expr(a);
                 }
+            }
+        }
+    }
+
+    /// The root variable of an assignment target.
+    fn place(&mut self, pl: &Place) {
+        match self.r.res.get(&pl.id) {
+            Some(Res::Local(LocalId(b))) => match self.binders.get(b).copied() {
+                Some(i) => {
+                    self.tag("local");
+                    self.n(i);
+                }
+                None => {
+                    self.tag("free");
+                    self.s(&pl.name);
+                }
+            },
+            Some(Res::Value(v)) => self.value_ref(*v),
+            None => {
+                self.tag("unresolved");
+                self.s(&pl.name);
             }
         }
     }

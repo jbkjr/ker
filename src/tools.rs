@@ -556,6 +556,7 @@ fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &m
     use crate::types::TyCon;
     Some(match te {
         TypeExpr::Var(v, _) => vars.get(v).cloned()?,
+        TypeExpr::Infer(_) => s.fresh_ty(),
         TypeExpr::Tuple(items, _) if items.is_empty() => Ty::unit(),
         TypeExpr::Tuple(items, _) => Ty::Tuple(items.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?),
         TypeExpr::Fn { params, ret, row, .. } => {
@@ -664,7 +665,7 @@ pub fn iface(c: &Checked) -> String {
                 }
                 (ItemKind::Fn(f), DefKind::Fn) => {
                     out.push('\n');
-                    let vis = if f.is_pub { "pub " } else { "" };
+                    let vis = if f.vis.is_pub() { "pub " } else { "" };
                     out.push_str(vis);
                     out.push_str(&signature(c, d.id));
                     out.push('\n');

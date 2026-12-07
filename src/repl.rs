@@ -262,6 +262,9 @@ fn classify(text: &str) -> InputKind {
         // `fn(x) { ... }` is a lambda expression, `fn name(...)` a declaration.
         [Tok::Kw(Kw::Fn), Tok::LParen, ..] => InputKind::Expr,
         [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Prop | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
+        [Tok::At, ..] => InputKind::Decl,
+        [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" => InputKind::Decl,
+        [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
         _ => InputKind::Expr,
     }
 }
@@ -278,6 +281,8 @@ fn item_kind(k: &ItemKind) -> (&'static str, &'static str) {
         ItemKind::Test(_) => ("test", "test"),
         ItemKind::Prop(_) => ("test", "prop"),
         ItemKind::Use(_) => ("use", "use"),
+        ItemKind::Struct(_) => ("type", "struct"),
+        ItemKind::Row(_) => ("effect", "row"),
     }
 }
 

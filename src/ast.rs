@@ -1,4 +1,4 @@
-//! Surface syntax tree. Sugar (`|>`, `with`) is kept so the formatter can
+//! Surface syntax tree. Sugar (`|>`, `with`, loops, `var`, interpolation) is kept so the formatter can
 //! reproduce it; later passes desugar locally. Every expression, pattern and
 //! binder carries a [`NodeId`] unique across the whole compilation.
 
@@ -31,6 +31,10 @@ pub enum ItemKind {
     Let(LetDecl),
     Test(TestDecl),
     Prop(PropDecl),
+    /// `struct Config { host: String, port: Int }` (v0.2a).
+    Struct(StructDecl),
+    /// `row Console = {Stdout, Stderr, Stdin}` (v0.2a).
+    Row(RowAliasDecl),
 }
 
 impl ItemKind {
@@ -46,12 +50,70 @@ impl ItemKind {
             ItemKind::Let(l) => l.name.clone(),
             ItemKind::Test(t) => t.name.clone(),
             ItemKind::Prop(p) => p.name.clone(),
+            ItemKind::Struct(s) => s.name.clone(),
+            ItemKind::Row(r) => r.name.clone(),
+        }
+    }
+}
+
+/// Item visibility: private (default), `pub(pkg)` or `pub`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Visibility {
+    #[default]
+    Private,
+    /// `pub(pkg)`: visible inside the defining package only.
+    PubPkg,
+    Pub,
+}
+
+impl Visibility {
+    /// Visible outside its module (`pub` or `pub(pkg)`).
+    pub fn is_pub(self) -> bool {
+        !matches!(self, Visibility::Private)
+    }
+
+    /// Source text including the trailing space (`""` for private).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Visibility::Private => "",
+            Visibility::PubPkg => "pub(pkg) ",
+            Visibility::Pub => "pub ",
+        }
+    }
+}
+
+/// `@total`, `@fbip`, `@fbip(0)`, `@tco`, `@kernel` (v0.2a reserves all four).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttrKind {
+    Total,
+    /// `@fbip` (`None`) or `@fbip(n)`: at most `n` fresh allocations.
+    Fbip(Option<u32>),
+    Tco,
+    Kernel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attr {
+    pub kind: AttrKind,
+    pub span: Span,
+}
+
+impl Attr {
+    pub fn to_text(&self) -> String {
+        match self.kind {
+            AttrKind::Total => "@total".into(),
+            AttrKind::Fbip(None) => "@fbip".into(),
+            AttrKind::Fbip(Some(n)) => format!("@fbip({})", n),
+            AttrKind::Tco => "@tco".into(),
+            AttrKind::Kernel => "@kernel".into(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UseDecl {
+    /// `pub use` re-exports.
+    pub vis: Visibility,
     /// `use a::b` → path `[a, b]`, items empty. `use a::b::{x, T}` → path `[a, b]`, items `[x, T]`.
     pub path: Vec<String>,
     pub items: Vec<(String, Span)>,
@@ -82,24 +144,92 @@ impl Path {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
     pub opaque: bool,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<String>,
     pub variants: Vec<Variant>,
+    /// `derive (Eq, Show)`: any trait path; derivability is semantic.
+    pub derives: Vec<Path>,
+    /// `invariant expr` clauses.
+    pub invariants: Vec<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant {
     pub name: String,
-    pub fields: Vec<TypeExpr>,
+    pub fields: VariantFields,
     pub span: Span,
+}
+
+/// A named field of a `struct` or of a named-field variant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDef {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// `Point(Float, Float)` (or a nullary `Empty`) vs `Rect { w: Float, h: Float }`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VariantFields {
+    Tuple(Vec<TypeExpr>),
+    Named(Vec<FieldDef>),
+}
+
+impl VariantFields {
+    /// Field types in declaration order, whichever form.
+    pub fn types(&self) -> Vec<&TypeExpr> {
+        match self {
+            VariantFields::Tuple(ts) => ts.iter().collect(),
+            VariantFields::Named(fs) => fs.iter().map(|f| &f.ty).collect(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            VariantFields::Tuple(ts) => ts.len(),
+            VariantFields::Named(fs) => fs.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_named(&self) -> bool {
+        matches!(self, VariantFields::Named(_))
+    }
+}
+
+/// `pub opaque struct Pair[a, b] { fst: a, snd: b } derive (Eq) invariant ...`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructDecl {
+    pub vis: Visibility,
+    pub opaque: bool,
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<String>,
+    pub fields: Vec<FieldDef>,
+    pub derives: Vec<Path>,
+    pub invariants: Vec<Expr>,
+}
+
+/// `pub row Console = {Stdout, Stderr, Stdin}`, `row MyRow[e] = {ReadFS | e}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowAliasDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<String>,
+    pub row: RowExpr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AliasDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<String>,
@@ -108,11 +238,37 @@ pub struct AliasDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
+    /// `cap effect`: a scoped capability, instanced as `ReadDir@s`.
+    pub is_cap: bool,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<String>,
     pub ops: Vec<OpSig>,
+}
+
+/// Effect operation modifier. A bare `op(...)` is `ctl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpMod {
+    /// At-most-once (one-shot) control operation (the default).
+    Ctl,
+    /// Tail-resumptive.
+    Fun,
+    /// Unwinds to the handler; no `resume`.
+    Abort,
+    /// May resume more than once.
+    Multi,
+}
+
+impl OpMod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpMod::Ctl => "ctl",
+            OpMod::Fun => "fun",
+            OpMod::Abort => "abort",
+            OpMod::Multi => "multi",
+        }
+    }
 }
 
 /// An operation signature in an `effect` or a method in a `trait`.
@@ -123,14 +279,29 @@ pub struct OpSig {
     pub ret: TypeExpr,
     pub row: Option<RowExpr>,
     pub span: Span,
+    /// Explicit modifier as written (`None` = bare, which means `ctl`).
+    pub modifier: Option<OpMod>,
+    pub attrs: Vec<Attr>,
+    /// Default method body (traits only).
+    pub default_body: Option<Block>,
+}
+
+impl OpSig {
+    pub fn op_mod(&self) -> OpMod {
+        self.modifier.unwrap_or(OpMod::Ctl)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraitDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
     pub name: String,
     pub name_span: Span,
     pub param: String,
+    /// `trait IndexSet[c] : Index[c]`.
+    pub supertraits: Vec<Bound>,
+    /// `type Item;`
+    pub assoc_types: Vec<(String, Span)>,
     pub methods: Vec<OpSig>,
 }
 
@@ -138,6 +309,8 @@ pub struct TraitDecl {
 pub struct Bound {
     pub trait_name: Path,
     pub ty: TypeExpr,
+    /// Associated-type equalities: `Iterable[c, Item = Int]`.
+    pub assoc_eqs: Vec<(String, TypeExpr, Span)>,
     pub span: Span,
 }
 
@@ -146,15 +319,30 @@ pub struct ImplDecl {
     pub trait_name: Path,
     pub ty: TypeExpr,
     pub bounds: Vec<Bound>,
+    /// `type Item = a;`
+    pub assoc_types: Vec<(String, TypeExpr, Span)>,
     pub methods: Vec<FnDecl>,
 }
 
+/// A function or lambda parameter. A simple `x` / `x: T` parameter has
+/// `pat == None` and binds `name` with binder `id`. An irrefutable
+/// destructuring parameter (`Dual(a, da): Dual`) has `pat == Some(..)`;
+/// `name` is then a synthesized hidden binder (`$0`, `$1`, ...) that later
+/// passes destructure with `let pat = name`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
     pub id: NodeId,
     pub name: String,
     pub ty: Option<TypeExpr>,
     pub span: Span,
+    pub pat: Option<Pat>,
+}
+
+impl Param {
+    /// True for a plain identifier parameter.
+    pub fn is_simple(&self) -> bool {
+        self.pat.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +350,10 @@ pub enum ContractKind {
     Requires,
     Ensures,
     Decreases,
+    /// `spec requires`: arbitrary pure predicate, checked in test/debug only.
+    SpecRequires,
+    /// `spec ensures`.
+    SpecEnsures,
 }
 
 impl ContractKind {
@@ -170,7 +362,23 @@ impl ContractKind {
             ContractKind::Requires => "requires",
             ContractKind::Ensures => "ensures",
             ContractKind::Decreases => "decreases",
+            ContractKind::SpecRequires => "spec requires",
+            ContractKind::SpecEnsures => "spec ensures",
         }
+    }
+
+    pub fn is_spec(self) -> bool {
+        matches!(self, ContractKind::SpecRequires | ContractKind::SpecEnsures)
+    }
+
+    /// `requires` or `spec requires`.
+    pub fn is_requires(self) -> bool {
+        matches!(self, ContractKind::Requires | ContractKind::SpecRequires)
+    }
+
+    /// `ensures` or `spec ensures`.
+    pub fn is_ensures(self) -> bool {
+        matches!(self, ContractKind::Ensures | ContractKind::SpecEnsures)
     }
 }
 
@@ -185,7 +393,9 @@ pub struct Contract {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
+    /// `@total`, `@fbip(0)`, ...
+    pub attrs: Vec<Attr>,
     /// Binder id of the function name (used for local `fn`s).
     pub id: NodeId,
     pub name: String,
@@ -218,7 +428,7 @@ impl FnDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LetDecl {
-    pub is_pub: bool,
+    pub vis: Visibility,
     pub name: String,
     pub name_span: Span,
     pub ty: Option<TypeExpr>,
@@ -249,8 +459,11 @@ pub enum TypeExpr {
     Var(String, Span),
     /// `()` is `Unit`; `(a, b)` a tuple.
     Tuple(Vec<TypeExpr>, Span),
-    Fn { params: Vec<TypeExpr>, ret: Box<TypeExpr>, row: Option<RowExpr>, span: Span },
+    /// `(a) -> b ! e`; `is_total` for `total (a) -> b`.
+    Fn { params: Vec<TypeExpr>, ret: Box<TypeExpr>, row: Option<RowExpr>, span: Span, is_total: bool },
     Record { fields: Vec<(String, TypeExpr)>, rest: Option<String>, span: Span },
+    /// `_`: a type left for inference.
+    Infer(Span),
 }
 
 impl TypeExpr {
@@ -260,7 +473,8 @@ impl TypeExpr {
             | TypeExpr::Var(_, span)
             | TypeExpr::Tuple(_, span)
             | TypeExpr::Fn { span, .. }
-            | TypeExpr::Record { span, .. } => *span,
+            | TypeExpr::Record { span, .. }
+            | TypeExpr::Infer(span) => *span,
         }
     }
 }
@@ -269,6 +483,8 @@ impl TypeExpr {
 pub struct RowLabel {
     pub name: Path,
     pub args: Vec<TypeExpr>,
+    /// Scoped capability instance: `ReadDir@s`.
+    pub instance: Option<TypeExpr>,
     pub span: Span,
 }
 
@@ -306,6 +522,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `%`: Python floored modulo.
+    Mod,
 }
 
 impl BinOp {
@@ -325,6 +543,7 @@ impl BinOp {
             BinOp::Sub => "-",
             BinOp::Mul => "*",
             BinOp::Div => "/",
+            BinOp::Mod => "%",
         }
     }
 
@@ -337,7 +556,7 @@ impl BinOp {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
             BinOp::Concat => 5,
             BinOp::Add | BinOp::Sub => 6,
-            BinOp::Mul | BinOp::Div => 7,
+            BinOp::Mul | BinOp::Div | BinOp::Mod => 7,
         }
     }
 }
@@ -380,6 +599,29 @@ pub enum ExprKind {
     Resume(Vec<Expr>),
     /// `result` inside `ensures`.
     ResultRef,
+    /// `"hello {name}"`: an interpolated string (plain strings stay `Str`).
+    Interp(Vec<InterpPart>),
+    /// `for pat in iter { body }`.
+    For { pat: Pat, iter: Box<Expr>, body: Block },
+    /// `while cond { body }`.
+    While { cond: Box<Expr>, body: Block },
+    Break,
+    Continue,
+    /// `return` / `return expr`.
+    Return(Option<Box<Expr>>),
+    /// Postfix `expr?`.
+    Try(Box<Expr>),
+    /// `_` as an argument of the call on the right of `|>`.
+    Placeholder,
+    /// `Config { host, port = 80 }`, `Config { ..cfg, port = 8080 }`,
+    /// `Rect { w = 1.0, h = 2.0 }`.
+    StructLit { path: Path, base: Option<Box<Expr>>, fields: Vec<FieldInit> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InterpPart {
+    Lit(String),
+    Expr(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -387,6 +629,8 @@ pub struct FieldInit {
     pub name: String,
     pub name_span: Span,
     pub value: Expr,
+    /// `Config { host }`: `value` is the synthesized variable `host`.
+    pub punned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,10 +643,36 @@ pub struct Arm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Handler {
-    /// `let s = init` — binder id, name, initial value.
+    /// Handler state — binder id, name, initial value. Written either
+    /// `handle body() state s = init { ... }` (v0.2a) or, during the v0.1
+    /// migration, `let s = init,` inside the braces (see `state_syntax`).
     pub state: Option<(NodeId, String, Expr)>,
+    pub state_syntax: StateSyntax,
+    /// `handle body() as h { ... }`: binder id, name, span.
+    pub as_name: Option<(NodeId, String, Span)>,
     pub ret: Option<(Pat, Expr)>,
     pub clauses: Vec<OpClause>,
+    /// `finally => e` / `finally(s) => e`.
+    pub finally: Option<FinallyClause>,
+    /// From `{` to `}`.
+    pub span: Span,
+}
+
+/// How handler state was written (kept so `ker fmt` round-trips v0.1 code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StateSyntax {
+    /// `handle body() state s = init { ... }`.
+    #[default]
+    Head,
+    /// v0.1 `let s = init,` inside the handler braces.
+    LegacyLet,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinallyClause {
+    /// The final state pattern in `finally(s) => ...`.
+    pub param: Option<Pat>,
+    pub body: Expr,
     pub span: Span,
 }
 
@@ -428,16 +698,62 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let { pat: Pat, ty: Option<TypeExpr>, value: Expr, span: Span },
-    /// `with f(args);` — the rest of the block becomes a trailing lambda argument.
-    With { expr: Expr, span: Span },
+    /// `with f(args);` or `with pat <- f(args);` — the rest of the block
+    /// becomes a trailing lambda argument (taking `pat` when present).
+    With { pat: Option<Pat>, expr: Expr, span: Span },
     Fn(Box<FnDecl>),
     Expr(Expr),
+    /// `var x = init;` / `var x: T = init;` — binder id, name.
+    Var { id: NodeId, name: String, name_span: Span, ty: Option<TypeExpr>, value: Expr, span: Span },
+    /// `x = v;`, `x += v;`, `xs[i] = v;`, `grid[i][j] += v;`.
+    Assign { target: Place, op: Option<AssignOp>, value: Expr, span: Span },
+}
+
+/// An assignable place: a `var` name followed by zero or more indices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// Node id of the root variable reference (resolved like an `ExprKind::Var`).
+    pub id: NodeId,
+    pub name: String,
+    pub name_span: Span,
+    /// `grid[i][j]` → `[i, j]`, outermost first.
+    pub indices: Vec<Expr>,
+    pub span: Span,
+}
+
+/// Compound assignment operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssignOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl AssignOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssignOp::Add => "+=",
+            AssignOp::Sub => "-=",
+            AssignOp::Mul => "*=",
+            AssignOp::Div => "/=",
+        }
+    }
+
+    pub fn bin_op(self) -> BinOp {
+        match self {
+            AssignOp::Add => BinOp::Add,
+            AssignOp::Sub => BinOp::Sub,
+            AssignOp::Mul => BinOp::Mul,
+            AssignOp::Div => BinOp::Div,
+        }
+    }
 }
 
 impl Stmt {
     pub fn span(&self) -> Span {
         match self {
-            Stmt::Let { span, .. } | Stmt::With { span, .. } => *span,
+            Stmt::Let { span, .. } | Stmt::With { span, .. } | Stmt::Var { span, .. } | Stmt::Assign { span, .. } => *span,
             Stmt::Fn(f) => f.span,
             Stmt::Expr(e) => e.span,
         }
@@ -512,7 +828,10 @@ impl Pat {
 impl Expr {
     /// `if`, `match`, `handle` and blocks end a statement without `;`.
     pub fn is_block_like(&self) -> bool {
-        matches!(self.kind, ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Handle(..) | ExprKind::Block(_))
+        matches!(
+            self.kind,
+            ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Handle(..) | ExprKind::Block(_) | ExprKind::For { .. } | ExprKind::While { .. }
+        )
     }
 
     /// For `a |> f(b)` returns `(f, [a, b])`; for a plain call `(f, args)`.
