@@ -128,7 +128,7 @@ const EXAMPLES: [(&str, &str, bool); 6] = [
     ("00_hello", "sum_of_squares([1, 2, 3, 4, 5]) = 55\narea(Circle(2.0)) = 12.566370614359172\narea(Rect(3.0, 4.0)) = 12.0\n", false),
     ("01_bank_effects", "bob now has 60\n", true),
     ("02_red_black_fbip", "black_height = 2\nsorted = Cons(2, Cons(4, Cons(7, Cons(10, Cons(12, Cons(15, Cons(20, Nil)))))))\n", true),
-    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\ncubic([1.0, 2.0, 3.0]) = [0.0, 4.0, 18.0]\n", false),
+    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\n", false),
     ("05_reverse_fbip", "sum = 50005000\n", true),
     (
         "07_security_audit",

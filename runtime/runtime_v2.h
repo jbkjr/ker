@@ -9,6 +9,8 @@ void kt_ctx_free(KtCtx *);
 int32_t kt_ctx_poisoned(const KtCtx *);
 /* Diagnostic message is static storage; all out-parameters may be NULL. */
 int32_t kt_ctx_error(const KtCtx *, uint32_t *, uint32_t *, const char **);
+/* Per-context isolate memory cap (SIZE_MAX = unlimited; enforced in slab_alloc). */
+void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
 /* Embedders may define KER_RT_EMBEDDER_ONLY before including this header.
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY
@@ -73,7 +75,7 @@ struct KtImage { const KtTypeDesc *descs; uint32_t ndescs; };
 struct KtLease { KtHeader h; KtHeader *producer; uint64_t device, fence, epoch;
                  uint32_t released, flags; };
 struct KtShape { KtHeader h; uint32_t ndim, reserved; int64_t dims_strides[]; };
-struct KtBoundary { jmp_buf jump; KtBoundary *outer; };
+struct KtBoundary { jmp_buf jump; KtBoundary *outer; KtPrompt *saved_prompts; };
 typedef void (*KtNativeRelease)(void *); /* trusted native, non-reentrant, noexcept */
 typedef void (*KtEntry)(KtCtx *, void *);
 typedef struct { uint64_t allocations, reuses, frees, node_copies, system_allocations, live_blocks; } KtStats;
@@ -177,6 +179,9 @@ typedef KtValue (*KtPost)(KtCtx *, KtValue, KtValue *, size_t);
  * NEVER hash that tuple: a collision would confuse distinct capabilities. */
 struct KtPrompt { KtPrompt *parent; KtEvidence outer_evidence; uint64_t label_key, generation;
                   KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape; };
+typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; } KtEvFrame;
+size_t kt_evidence_skip(KtEvidence, uint64_t label_key);
+KtPrompt *kt_prompt_find_ev(const KtCtx *, KtEvidence, uint64_t label_key);
 void kt_prompt_push(KtCtx *, KtPrompt *, uint64_t, KtEvidence, KtValue, const KtClause *);
 /* Borrow the skip_depth-th matching label (0 = nearest), or NULL.
  * Count only equal labels, not unrelated prompts (Mask/Dup). */

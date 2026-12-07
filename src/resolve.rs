@@ -132,6 +132,8 @@ pub struct TypeInfo {
     pub opaque: bool,
     pub module: usize,
     pub builtin: Option<BuiltinType>,
+    /// Trait names written in `derive(...)` (last path segment).
+    pub derives: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +193,23 @@ pub struct TraitInfo {
     /// `Data`) rather than an ordinary trait.
     pub builtin_pred: Option<BuiltinPred>,
     pub module: usize,
+    /// `trait IndexSet[c] : Index[c]` (resolved after scopes are built).
+    pub supertraits: Vec<TraitId>,
+    /// Associated type names (`type Item`).
+    pub assoc_types: Vec<String>,
+}
+
+/// What crosses one `with` continuation (Fable Twist B): `var`s mutated
+/// inside the continuation but declared outside it, and control transfers
+/// (`break`, `continue`, `return`) that leave it. Wave 3 elaborates these to
+/// a scoped tail `State@s` and a scoped `abort`; a `with` with nothing
+/// crossing stays on the pure SSA fast path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WithCrossing {
+    pub vars: Vec<NodeId>,
+    pub breaks: bool,
+    pub continues: bool,
+    pub returns: bool,
 }
 
 /// The built-in kind-general predicates.
@@ -273,9 +292,12 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("str_slice", None, "(String, Int, Int) -> String", &[], "Characters [start, end); traps when out of range."),
     ("len", None, "(Array[a]) -> Int", &[], "Number of elements."),
     ("range", None, "(Int, Int) -> Array[Int]", &[], "range(lo, hi) = [lo, lo + 1, ..., hi - 1]."),
-    ("sum", None, "(Array[Float]) -> Float", &[], "Sum of a Float array."),
-    ("dot", None, "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
-    ("scale", None, "(Float, Array[Float]) -> Array[Float]", &[], "Multiply every element by a factor."),
+    ("sum", Some("array"), "(Array[Float]) -> Float", &[], "Sum of a Float array."),
+    ("dot", Some("array"), "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
+    ("scale", Some("array"), "(Float, Array[Float]) -> Array[Float]", &[], "Multiply every element by a factor."),
+    ("debug_trace", None, "(String, a) -> a", &[("Show", "a")], "Dev-only: print `label: value` to stderr and return the value (a compile error in `--release`)."),
+    ("open_read_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_read_dir(path); scoped read-only directory capability `ReadDir@s`."),
+    ("open_write_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_write_dir(path); scoped writable directory capability `WriteDir@s`."),
     ("set", None, "(Array[a], Int, a) -> Array[a]", &[], "Copy with one element replaced (in place when unique); traps when out of range."),
     ("push", None, "(Array[a], a) -> Array[a]", &[], "Copy with one element appended (in place when unique)."),
     ("empty", Some("map"), "() -> Map[k, v]", &[("Ord", "k")], "The empty map."),
@@ -306,7 +328,14 @@ pub enum TypeRef {
 pub enum ModRef {
     Module(usize),
     Map,
+    /// A `std` sub-module (`dict`, `array`, `fs`, ...): index into
+    /// [`Resolved::std_subs`].
+    StdSub(u32),
 }
+
+/// The `std` sub-modules. Their functions are prelude definitions named
+/// `<sub>__<name>` (or builtins with `module: Some(sub)`).
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "runtime_stats"];
 
 #[derive(Clone, Debug, Default)]
 pub struct ModScope {
@@ -522,6 +551,29 @@ pub struct Resolved {
     pub cyclic_aliases: HashSet<AliasId>,
     /// Row aliases that expand to themselves (`E_CYCLIC_ALIAS`).
     pub cyclic_row_aliases: HashSet<RowAliasId>,
+    /// `std` sub-module scopes (see [`STD_SUBS`]).
+    pub std_subs: Vec<(String, ModScope)>,
+    /// Binders declared `var` (including handler state in var mode).
+    pub var_binders: HashSet<NodeId>,
+    /// Handler state binders that are read-only (`return`/`finally`, and
+    /// every clause of a legacy two-argument-`resume` handler).
+    pub readonly_state: HashSet<NodeId>,
+    /// `{ x = e }` expressions that assign an in-scope `var`.
+    pub brace_eq_assigns: HashSet<NodeId>,
+    /// `with` statement (its call expression id) → what crosses it.
+    pub with_crossings: HashMap<NodeId, WithCrossing>,
+    /// `handle ... state s = init` written in var mode: `s` is a
+    /// clause-scoped `var` and `resume` takes only the operation's result.
+    pub state_var_handlers: HashSet<NodeId>,
+    /// `x |> f(a, _)`: pipe expressions whose call has a `_` placeholder.
+    pub pipe_placeholders: HashSet<NodeId>,
+    /// Field of a `struct` (or single-variant named type) → the binder its
+    /// name has inside an `invariant`.
+    pub field_binders: HashMap<(CtorId, usize), NodeId>,
+    /// Trait default method → binders of its parameters.
+    pub default_params: HashMap<(TraitId, u32), Vec<NodeId>>,
+    /// Release build (`--release`): `debug_trace` is a compile error.
+    pub release: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub ty_int: TypeId,
     pub ty_float: TypeId,
@@ -690,6 +742,7 @@ impl Resolved {
             match scope.modules.get(seg)? {
                 ModRef::Map => scope = &self.map_scope,
                 ModRef::Module(i) => scope = &self.exports[*i],
+                ModRef::StdSub(i) => scope = &self.std_subs[*i as usize].1,
             }
         }
         Some(Qual::Scope(scope))
@@ -710,6 +763,24 @@ impl Resolved {
                 }
             }
         }
+    }
+
+    /// The scope of a `std` sub-module, by name.
+    pub fn std_sub(&self, name: &str) -> Option<&ModScope> {
+        self.std_subs.iter().find(|(n, _)| n == name).map(|(_, s)| s)
+    }
+
+    /// Supertraits of `t`, transitively (excluding `t`).
+    pub fn all_supertraits(&self, t: TraitId) -> Vec<TraitId> {
+        let mut out: Vec<TraitId> = Vec::new();
+        let mut work = self.trait_(t).supertraits.clone();
+        while let Some(x) = work.pop() {
+            if x != t && !out.contains(&x) {
+                out.push(x);
+                work.extend(self.trait_(x).supertraits.iter().copied());
+            }
+        }
+        out
     }
 
     pub fn is_std_def(&self, d: DefId) -> bool {
@@ -761,7 +832,12 @@ pub fn suggest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> 
 // Construction
 
 pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
-    let mut r = Resolved { modules, ..Default::default() };
+    resolve_with(modules, false)
+}
+
+/// Resolve for a build profile: `release` makes `debug_trace` an error.
+pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
+    let mut r = Resolved { modules, release, ..Default::default() };
     r.std_module = r.modules.iter().position(|m| m.is_std()).expect("prelude module must be loaded");
     let n_mod = r.modules.len();
     r.scopes = vec![ModScope::default(); n_mod];
@@ -794,7 +870,7 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
             _ => vec!["k".to_string(), "v".to_string()],
         };
         let param_kinds = vec![Kind::Type; params.len()];
-        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, param_kinds, is_struct: false, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt) });
+        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, param_kinds, is_struct: false, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt), derives: vec![] });
         prelude.types.insert(name.to_string(), TypeRef::Type(id));
         match bt {
             BuiltinType::Int => r.ty_int = id,
@@ -831,9 +907,9 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     prelude.effects.insert("Div".into(), div);
     prelude.effects.insert(crate::types::DIVERGE.into(), div);
     // Structural traits.
-    for name in ["Eq", "Ord", "Show"] {
+    for name in ["Eq", "Ord", "Show", "Display", "Arbitrary"] {
         let id = TraitId(r.traits.len() as u32);
-        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: true, param_kinds: vec![Kind::Type], builtin_pred: None, module: r.std_module });
+        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: true, param_kinds: vec![Kind::Type], builtin_pred: None, module: r.std_module, supertraits: vec![], assoc_types: vec![] });
         prelude.traits.insert(name.into(), id);
     }
     // Built-in kind-general predicates (sealed: no user impls).
@@ -844,7 +920,7 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
         ("Data", BuiltinPred::Data, Kind::Type),
     ] {
         let id = TraitId(r.traits.len() as u32);
-        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: false, param_kinds: vec![kind], builtin_pred: Some(pred), module: r.std_module });
+        r.traits.push(TraitInfo { id, def: None, name: name.into(), param: "a".into(), methods: vec![], structural: false, param_kinds: vec![kind], builtin_pred: Some(pred), module: r.std_module, supertraits: vec![], assoc_types: vec![] });
         prelude.traits.insert(name.into(), id);
     }
     // Builtin functions.
@@ -855,13 +931,21 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
             None => {
                 prelude.values.insert(name.to_string(), ValueRef::Builtin(id));
             }
-            Some(_) => {
+            Some("map") => {
                 r.map_scope.values.insert(name.to_string(), ValueRef::Builtin(id));
+            }
+            Some(sub) => {
+                let i = std_sub_index(&mut r, sub);
+                r.std_subs[i].1.values.insert(name.to_string(), ValueRef::Builtin(id));
             }
         }
     }
     r.map_scope.types.insert("Map".into(), TypeRef::Type(r.ty_map));
     prelude.modules.insert("map".into(), ModRef::Map);
+    for sub in STD_SUBS {
+        let i = std_sub_index(&mut r, sub);
+        prelude.modules.insert(sub.to_string(), ModRef::StdSub(i as u32));
+    }
 
     // Collect items.
     for m in 0..n_mod {
@@ -966,7 +1050,12 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                         }
                     }
                     let param_kinds = param_kinds_from(&params, &uses);
-                    r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None });
+                    let derives: Vec<String> = match &item.kind {
+                        ItemKind::Type(t) => t.derives.iter().map(|p| p.name.clone()).collect(),
+                        ItemKind::Struct(st) => st.derives.iter().map(|p| p.name.clone()).collect(),
+                        _ => vec![],
+                    };
+                    r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None, derives });
                     dup(&mut diags, own[m].types.contains_key(&name), &name, name_span);
                     own[m].types.insert(name.clone(), TypeRef::Type(tid));
                     if vis.is_pub() {
@@ -1034,7 +1123,8 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                         type_var_uses(&meth.ret, &mut uses);
                     }
                     let param_kinds = param_kinds_from(std::slice::from_ref(&t.param), &uses);
-                    r.traits.push(TraitInfo { id: tid, def: Some(d), name: t.name.clone(), param: t.param.clone(), methods: t.methods.clone(), structural: false, param_kinds, builtin_pred: None, module: m });
+                    let assoc_types = t.assoc_types.iter().map(|(n, _)| n.clone()).collect();
+                    r.traits.push(TraitInfo { id: tid, def: Some(d), name: t.name.clone(), param: t.param.clone(), methods: t.methods.clone(), structural: false, param_kinds, builtin_pred: None, module: m, supertraits: vec![], assoc_types });
                     for (i, meth) in t.methods.iter().enumerate() {
                         dup(&mut diags, own[m].values.contains_key(&meth.name), &meth.name, meth.span);
                         own[m].values.insert(meth.name.clone(), ValueRef::Method(tid, i as u32));
@@ -1064,6 +1154,17 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
                     let d = add_def(&mut r, DefKind::Fn, f.name.clone(), f.vis.is_pub(), None, item.span);
                     dup(&mut diags, own[m].values.contains_key(&f.name), &f.name, f.name_span);
                     own[m].values.insert(f.name.clone(), ValueRef::Def(d));
+                    // `std` sub-module functions: `dict__insert` is `dict::insert`.
+                    if is_std {
+                        if let Some((sub, rest)) = f.name.split_once("__") {
+                            if STD_SUBS.contains(&sub) && !rest.is_empty() {
+                                let i = std_sub_index(&mut r, sub);
+                                r.std_subs[i].1.values.insert(rest.to_string(), ValueRef::Def(d));
+                                r.defs[d.index()].name = format!("{}::{}", sub, rest);
+                                r.defs[d.index()].qualified = format!("{}::{}", sub, rest);
+                            }
+                        }
+                    }
                     if f.vis.is_pub() {
                         r.exports[m].values.insert(f.name.clone(), ValueRef::Def(d));
                     }
@@ -1123,6 +1224,23 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
         r.scopes[m] = scope;
     }
 
+    // Resolve supertraits.
+    for t in 0..r.traits.len() {
+        let Some(d) = r.traits[t].def else { continue };
+        let m = r.def(d).module;
+        let source = r.def(d).source;
+        if let ItemKind::Trait(decl) = &r.item(d).kind {
+            let mut sups = Vec::new();
+            for b in decl.supertraits.clone() {
+                match r.lookup_trait(m, &b.trait_name) {
+                    Some(st) => sups.push(st),
+                    None => diags.push(Diagnostic::error("E_UNKNOWN_TRAIT", source, b.trait_name.span, format!("I can't find a trait named `{}`.", b.trait_name.to_text()))),
+                }
+            }
+            r.traits[t].supertraits = sups;
+        }
+    }
+
     // Resolve impl trait names.
     for i in 0..r.impls.len() {
         let def = r.impls[i].def;
@@ -1146,7 +1264,21 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     let mut out = WalkOut::default();
     for d in 0..r.defs.len() {
         let def = DefId(d as u32);
-        let mut w = Walker { r: &r, module: r.def(def).module, source: r.def(def).source, def, locals: Vec::new(), resume: Vec::new(), resume_abort: Vec::new(), result: None, edges: BTreeSet::new(), out: &mut out };
+        let mut w = Walker {
+            r: &r,
+            module: r.def(def).module,
+            source: r.def(def).source,
+            def,
+            locals: Vec::new(),
+            resume: Vec::new(),
+            resume_abort: Vec::new(),
+            result: None,
+            edges: BTreeSet::new(),
+            out: &mut out,
+            frames: Vec::new(),
+            var_depth: HashMap::new(),
+            clause_state: Vec::new(),
+        };
         w.walk_def();
         edges[d] = std::mem::take(&mut w.edges);
     }
@@ -1158,6 +1290,15 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     r.result_of = out.result_of;
     r.binders = out.binders;
     r.local_fns = out.local_fns;
+    r.struct_ctor = out.struct_ctor;
+    r.var_binders = out.var_binders;
+    r.readonly_state = out.readonly_state;
+    r.brace_eq_assigns = out.brace_eq_assigns;
+    r.with_crossings = out.with_crossings;
+    r.state_var_handlers = out.state_var_handlers;
+    r.pipe_placeholders = out.pipe_placeholders;
+    r.field_binders = out.field_binders;
+    r.default_params = out.default_params;
     r.graph = DepGraph::new(edges);
     check_declared_type_vars(&r, &mut diags);
     r.cyclic_aliases = check_alias_cycles(&r, &mut diags);
@@ -1166,6 +1307,18 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
     // only type checking can find; the driver runs it afterwards.
     r.diagnostics = diags;
     r
+}
+
+/// Index of the `std` sub-module `name` in [`Resolved::std_subs`] (created
+/// on first use).
+fn std_sub_index(r: &mut Resolved, name: &str) -> usize {
+    match r.std_subs.iter().position(|(n, _)| n == name) {
+        Some(i) => i,
+        None => {
+            r.std_subs.push((name.to_string(), ModScope::default()));
+            r.std_subs.len() - 1
+        }
+    }
 }
 
 /// The diagnostic for v0.2a syntax that parses (and formats) but that the
@@ -1207,22 +1360,6 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
         }
     };
     match kind {
-        ItemKind::Struct(st) => {
-            if let Some(d) = st.derives.first() {
-                gate(d.span, "`derive (...)`");
-            }
-            if let Some(i) = st.invariants.first() {
-                gate(i.span, "An `invariant`");
-            }
-        }
-        ItemKind::Type(t) => {
-            if let Some(d) = t.derives.first() {
-                gate(d.span, "`derive (...)`");
-            }
-            if let Some(i) = t.invariants.first() {
-                gate(i.span, "An `invariant`");
-            }
-        }
         ItemKind::Effect(e) => {
             for op in &e.ops {
                 for a in &op.attrs {
@@ -1234,25 +1371,13 @@ fn v02a_item_gate(kind: &ItemKind, source: SourceId, diags: &mut Vec<Diagnostic>
             }
         }
         ItemKind::Trait(t) => {
-            if let Some(b) = t.supertraits.first() {
-                gate(b.span, "A supertrait");
-            }
-            if let Some((_, sp)) = t.assoc_types.first() {
-                gate(*sp, "An associated type");
-            }
             for m in &t.methods {
-                if m.default_body.is_some() {
-                    gate(m.span, "A default method body");
-                }
                 for a in &m.attrs {
                     reserved.extend(reserved_attr(source, a));
                 }
             }
         }
         ItemKind::Impl(i) => {
-            if let Some((_, _, sp)) = i.assoc_types.first() {
-                gate(*sp, "An associated type");
-            }
             for f in &i.methods {
                 fn_gate(f, &mut gate, &mut reserved);
             }
@@ -1698,6 +1823,11 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
         let target: &ModScope = match path.get(1).map(|s| s.as_str()) {
             None => &r.exports[r.std_module],
             Some("map") if path.len() == 2 => &r.map_scope,
+            Some(sub) if path.len() == 2 && r.std_sub(sub).is_some() => {
+                let i = r.std_subs.iter().position(|(n, _)| n == sub).unwrap();
+                scope.modules.insert(sub.to_string(), ModRef::StdSub(i as u32));
+                &r.std_subs[i].1
+            }
             Some(other) if path.len() == 2 && u.items.is_empty() => {
                 // `use std::show` imports one name (already in scope).
                 if !r.exports[r.std_module].values.contains_key(other) && !r.scopes[r.std_module].values.contains_key(other) {
@@ -1757,16 +1887,65 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
     diags.push(Diagnostic::error("E_UNKNOWN_MODULE", source, u.span, format!("I can't find the module `{}` (looked for `{}.ker`).", path.join("::"), path.join("/"))));
 }
 
+
 #[derive(Default)]
 struct WalkOut {
     res: HashMap<NodeId, Res>,
     pat_ctor: HashMap<NodeId, CtorId>,
+    struct_ctor: HashMap<NodeId, CtorId>,
     clause_op: HashMap<NodeId, OpId>,
     resume_of: HashMap<NodeId, NodeId>,
     result_of: HashMap<NodeId, NodeId>,
     binders: HashMap<NodeId, String>,
     local_fns: HashMap<NodeId, DefId>,
+    var_binders: HashSet<NodeId>,
+    readonly_state: HashSet<NodeId>,
+    brace_eq_assigns: HashSet<NodeId>,
+    with_crossings: HashMap<NodeId, WithCrossing>,
+    state_var_handlers: HashSet<NodeId>,
+    pipe_placeholders: HashSet<NodeId>,
+    field_binders: HashMap<(CtorId, usize), NodeId>,
+    default_params: HashMap<(TraitId, u32), Vec<NodeId>>,
+    next_synth: u32,
     diags: Vec<Diagnostic>,
+}
+
+/// First synthetic binder id (invariant fields, default-method parameters):
+/// far above any id the parser hands out.
+const SYNTH_BASE: u32 = 0x4000_0000;
+
+/// A scope boundary the walker is inside of (innermost last): it decides
+/// what `var` mutation and `break`/`continue`/`return` may cross.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Frame {
+    /// A top-level function, test or property body.
+    Fn,
+    Lambda,
+    LocalFn,
+    HandleBody,
+    HandleClause,
+    /// A `return(...)` or `finally` clause.
+    HandleRet,
+    /// The continuation of a `with` (its call expression id).
+    With(NodeId),
+    Loop,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Control {
+    Break,
+    Continue,
+    Return,
+}
+
+impl Control {
+    fn as_str(self) -> &'static str {
+        match self {
+            Control::Break => "break",
+            Control::Continue => "continue",
+            Control::Return => "return",
+        }
+    }
 }
 
 struct Walker<'a> {
@@ -1781,6 +1960,24 @@ struct Walker<'a> {
     result: Option<NodeId>,
     edges: BTreeSet<DefId>,
     out: &'a mut WalkOut,
+    frames: Vec<Frame>,
+    /// `var` binder → number of frames when it was declared.
+    var_depth: HashMap<NodeId, usize>,
+    /// Parallel to `resume`: the clause's state `var` (var-mode handlers)
+    /// and whether the clause may already have resumed.
+    clause_state: Vec<(Option<NodeId>, bool)>,
+}
+
+/// Does a clause body call `resume` with two arguments (the v0.1 state
+/// protocol `resume(v, s)`)?
+fn has_two_arg_resume(e: &Expr) -> bool {
+    let mut found = false;
+    crate::totality::visit_expr(e, &mut |x| {
+        if let ExprKind::Resume(args) = &x.kind {
+            found |= args.len() == 2;
+        }
+    });
+    found
 }
 
 impl Walker<'_> {
@@ -1796,6 +1993,12 @@ impl Walker<'_> {
 
     fn lookup_local(&self, name: &str) -> Option<NodeId> {
         self.locals.iter().rev().find(|(n, _)| n == name).map(|(_, id)| *id)
+    }
+
+    fn synth(&mut self) -> NodeId {
+        let id = NodeId(SYNTH_BASE + self.out.next_synth);
+        self.out.next_synth += 1;
+        id
     }
 
     fn edge_value(&mut self, v: ValueRef) {
@@ -1819,6 +2022,39 @@ impl Walker<'_> {
         }
     }
 
+    /// A `std` value named `name` may be redirected by the head type of its
+    /// first argument (`map` on a `List` runs `list::map`): depend on every
+    /// variant.
+    fn edge_head_variants(&mut self, name: &str) {
+        for sub in ["list", "option", "result"] {
+            if let Some(v) = self.r.std_sub(sub).and_then(|s| s.values.get(name)).copied() {
+                self.edge_value(v);
+            }
+        }
+    }
+
+    /// `x.f(...)` may call a function `f` defined with the receiver's type
+    /// (in any module) or a trait method `f`: depend on every candidate.
+    fn edge_dot_call(&mut self, name: &str) {
+        let mut cands: Vec<ValueRef> = Vec::new();
+        for m in 0..self.r.modules.len() {
+            if let Some(v) = self.r.scopes[m].values.get(name) {
+                cands.push(*v);
+            }
+        }
+        for (_, sc) in &self.r.std_subs {
+            if let Some(v) = sc.values.get(name) {
+                cands.push(*v);
+            }
+        }
+        for v in cands {
+            if matches!(v, ValueRef::Def(_) | ValueRef::Method(..)) {
+                self.edge_value(v);
+            }
+        }
+        self.edge_head_variants(name);
+    }
+
     fn walk_def(&mut self) {
         let di = self.r.def(self.def).clone();
         let item = self.r.item(self.def).clone();
@@ -1832,7 +2068,8 @@ impl Walker<'_> {
                     }
                     let tr = self.r.trait_(t);
                     if tr.structural {
-                        self.err("E_COHERENCE", i.trait_name.span, format!("`{}` is derived automatically for every function-free type; it can't be implemented by hand.", tr.name));
+                        self.err("E_COHERENCE", i.trait_name.span, format!("`{}` is derived automatically for every function-free type; it can't be implemented by hand.", tr.name)).hint =
+                            Some("For an `opaque` type, opt in with `derive(...)` on the type instead.".into());
                     } else if !tr.methods.iter().any(|m| m.name == f.name) {
                         self.err("E_UNKNOWN_METHOD", f.name_span, format!("The trait `{}` has no method named `{}`.", tr.name, f.name));
                     }
@@ -1846,8 +2083,12 @@ impl Walker<'_> {
                         self.edges.insert(d);
                     }
                     let tr = self.r.trait_(t).clone();
+                    if tr.structural && tr.builtin_pred.is_none() {
+                        self.err("E_COHERENCE", i.trait_name.span, format!("`{}` is derived automatically for every function-free type; it can't be implemented by hand.", tr.name)).hint =
+                            Some("For an `opaque` type, opt in with `derive(...)` on the type instead.".into());
+                    }
                     for m in &tr.methods {
-                        if !i.methods.iter().any(|f| f.name == m.name) && !tr.structural {
+                        if !i.methods.iter().any(|f| f.name == m.name) && !tr.structural && m.default_body.is_none() {
                             let ins = format!("\n  fn {}({}) {{\n    ?todo\n  }}\n", m.name, m.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
                             let end = item.span.end.saturating_sub(1);
                             self.err("E_MISSING_METHOD", item.span, format!("This impl of `{}` is missing the method `{}`.", tr.name, m.name))
@@ -1861,6 +2102,20 @@ impl Walker<'_> {
                                     applicability: "has-placeholders".into(),
                                 });
                         }
+                    }
+                    for (n, te, sp) in &i.assoc_types {
+                        if !tr.assoc_types.contains(n) {
+                            self.err("E_UNKNOWN_ASSOC_TYPE", *sp, format!("The trait `{}` has no associated type `{}`.", tr.name, n));
+                        }
+                        self.walk_type(te);
+                    }
+                    for n in &tr.assoc_types {
+                        if !i.assoc_types.iter().any(|(x, _, _)| x == n) {
+                            self.err("E_MISSING_ASSOC_TYPE", item.span, format!("This impl of `{}` must define the associated type `{}` (`type {} = ...`).", tr.name, n, n));
+                        }
+                    }
+                    if !tr.structural && tr.builtin_pred.is_none() {
+                        self.check_orphan(i, t);
                     }
                 }
                 self.walk_type(&i.ty);
@@ -1877,8 +2132,13 @@ impl Walker<'_> {
                 }
                 self.expr(&l.value);
             }
-            (ItemKind::Test(t), _) => self.block(&t.body),
+            (ItemKind::Test(t), _) => {
+                self.frames.push(Frame::Fn);
+                self.block(&t.body);
+                self.frames.pop();
+            }
             (ItemKind::Prop(p), _) => {
+                self.frames.push(Frame::Fn);
                 for prm in &p.params {
                     if let Some(t) = &prm.ty {
                         self.walk_type(t);
@@ -1886,6 +2146,7 @@ impl Walker<'_> {
                     self.bind_param(prm);
                 }
                 self.block(&p.body);
+                self.frames.pop();
             }
             (ItemKind::Type(t), _) => {
                 for v in &t.variants {
@@ -1893,10 +2154,23 @@ impl Walker<'_> {
                         self.walk_type(f);
                     }
                 }
+                self.check_derives(&t.derives, t.opaque, &t.name);
+                if !t.invariants.is_empty() {
+                    let tid = di.type_id.unwrap();
+                    let ctors = self.r.ty(tid).ctors.clone();
+                    let single = if ctors.len() == 1 { Some(ctors[0]) } else { None };
+                    self.walk_invariants(&t.invariants, single);
+                }
             }
             (ItemKind::Struct(st), _) => {
                 for f in &st.fields {
                     self.walk_type(&f.ty);
+                }
+                self.check_derives(&st.derives, st.opaque, &st.name);
+                if !st.invariants.is_empty() {
+                    let tid = di.type_id.unwrap();
+                    let c = self.r.ty(tid).ctors.first().copied();
+                    self.walk_invariants(&st.invariants, c);
                 }
             }
             (ItemKind::Alias(a), _) => self.walk_type(&a.ty),
@@ -1912,13 +2186,44 @@ impl Walker<'_> {
                 }
             }
             (ItemKind::Trait(t), _) => {
-                for op in &t.methods {
-                    for (_, ty) in &op.params {
-                        self.walk_type(ty);
+                for b in &t.supertraits {
+                    if let Some(st) = self.r.lookup_trait(self.module, &b.trait_name) {
+                        if let Some(d) = self.r.trait_(st).def {
+                            self.edges.insert(d);
+                        }
                     }
-                    self.walk_type(&op.ret);
+                }
+                let tid = di.trait_id.unwrap();
+                // Associated types in scope: the trait's own and its
+                // supertraits' (`IndexSet` sees `Index`'s `Key`).
+                let mut assoc = t.assoc_types.clone();
+                for st in self.r.all_supertraits(tid) {
+                    for n in &self.r.trait_(st).assoc_types {
+                        assoc.push((n.clone(), Span::DUMMY));
+                    }
+                }
+                for (mi, op) in t.methods.iter().enumerate() {
+                    for (_, ty) in &op.params {
+                        self.walk_type_in_trait(ty, &assoc);
+                    }
+                    self.walk_type_in_trait(&op.ret, &assoc);
                     if let Some(row) = &op.row {
                         self.walk_row(row);
+                    }
+                    if let Some(body) = &op.default_body {
+                        // A default method body: checked once, generically.
+                        let mark = self.locals.len();
+                        self.frames.push(Frame::Fn);
+                        let mut ids = Vec::new();
+                        for (n, _) in &op.params {
+                            let id = self.synth();
+                            self.bind(id, n);
+                            ids.push(id);
+                        }
+                        self.out.default_params.insert((tid, mi as u32), ids);
+                        self.block(body);
+                        self.frames.pop();
+                        self.locals.truncate(mark);
                     }
                 }
             }
@@ -1926,7 +2231,141 @@ impl Walker<'_> {
         }
     }
 
-    fn walk_fn(&mut self, f: &FnDecl, _local: bool) {
+    /// A type inside a trait declaration: bare associated type names
+    /// (`Item`) are projections on the trait parameter.
+    fn walk_type_in_trait(&mut self, t: &TypeExpr, assoc: &[(String, Span)]) {
+        match t {
+            TypeExpr::Named { path, args, .. } if path.qual.is_empty() && args.is_empty() && assoc.iter().any(|(n, _)| *n == path.name) => {}
+            TypeExpr::Named { path, args, span } => {
+                if self.r.lookup_type(self.module, path).is_none() {
+                    self.walk_type(t);
+                    return;
+                }
+                let _ = span;
+                self.walk_type(&TypeExpr::Named { path: path.clone(), args: vec![], span: *span });
+                args.iter().for_each(|a| self.walk_type_in_trait(a, assoc));
+            }
+            TypeExpr::Tuple(items, _) => items.iter().for_each(|i| self.walk_type_in_trait(i, assoc)),
+            TypeExpr::Fn { params, ret, row, .. } => {
+                params.iter().for_each(|p| self.walk_type_in_trait(p, assoc));
+                self.walk_type_in_trait(ret, assoc);
+                if let Some(r) = row {
+                    self.walk_row(r);
+                }
+            }
+            TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, f)| self.walk_type_in_trait(f, assoc)),
+            TypeExpr::Var(..) | TypeExpr::Infer(_) => {}
+        }
+    }
+
+    /// `derive(...)`: only the structural core traits are derivable. On a
+    /// transparent type they are derived anyway (`W_REDUNDANT_DERIVE`); on
+    /// an `opaque` type `derive` is how the owner opts in.
+    fn check_derives(&mut self, derives: &[Path], opaque: bool, name: &str) {
+        for p in derives {
+            match self.r.lookup_trait(self.module, p) {
+                None => {
+                    let msg = format!("I can't find a trait named `{}` to derive.", p.to_text());
+                    self.err("E_UNKNOWN_TRAIT", p.span, msg);
+                }
+                Some(t) if !self.r.trait_(t).structural => {
+                    let msg = format!("`{}` can't be derived: only `Eq`, `Ord`, `Show`, `Display` and `Arbitrary` are derivable.", p.to_text());
+                    self.err("E_NOT_DERIVABLE", p.span, msg).hint = Some(format!("Write `impl {}[{}] {{ ... }}` instead.", p.to_text(), name));
+                }
+                Some(_) if !opaque => {
+                    let d = Diagnostic::warning(
+                        "W_REDUNDANT_DERIVE",
+                        self.source,
+                        p.span,
+                        format!("`{}` is a transparent type, so it already derives `{}` automatically; `derive({})` is redundant.", name, p.name, p.name),
+                    )
+                    .with_hint("`derive(...)` matters only on `opaque` types, which derive nothing outside their module unless they opt in.");
+                    self.out.diags.push(d);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// `invariant e` / `spec invariant e`: the fields are in scope.
+    fn walk_invariants(&mut self, invs: &[Invariant], ctor: Option<CtorId>) {
+        let mark = self.locals.len();
+        if let Some(c) = ctor {
+            let names = self.r.ctor(c).field_names.clone().unwrap_or_default();
+            for (i, n) in names.iter().enumerate() {
+                let id = match self.out.field_binders.get(&(c, i)) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self.synth();
+                        self.out.field_binders.insert((c, i), id);
+                        id
+                    }
+                };
+                self.bind(id, n);
+            }
+        }
+        for inv in invs {
+            self.expr(&inv.expr);
+        }
+        self.locals.truncate(mark);
+    }
+
+    /// The orphan rule: an impl lives in the package of its trait or of its
+    /// head's nominal type, never on a structural record (PLAN_V1 §1.4).
+    fn check_orphan(&mut self, i: &ImplDecl, tr: TraitId) {
+        if self.r.modules[self.module].is_std() {
+            return;
+        }
+        let trait_local = !self.r.modules[self.r.trait_(tr).module].is_std();
+        let mut ty = i.ty.clone();
+        let mut module = self.module;
+        let mut depth = 0;
+        // Look through aliases.
+        loop {
+            depth += 1;
+            match &ty {
+                TypeExpr::Named { path, .. } if depth < 32 => match self.r.lookup_type(module, path) {
+                    Some(TypeRef::Alias(a)) => {
+                        let al = &self.r.aliases[a.index()];
+                        module = al.module;
+                        ty = al.ty.clone();
+                    }
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        let trn = self.r.trait_(tr).name.clone();
+        match &ty {
+            TypeExpr::Record { .. } => {
+                let msg = format!("`impl {}[...]` can't target a structural record type: records are lightweight local data, not nominal types.", trn);
+                self.err("E_ORPHAN_IMPL", i.ty.span(), msg).hint = Some("Declare a nominal `struct` (or `type`) and implement the trait for it.".into());
+            }
+            _ => {
+                let head_local = match &ty {
+                    TypeExpr::Named { path, .. } => match self.r.lookup_type(module, path) {
+                        Some(TypeRef::Type(tid)) => {
+                            let ti = self.r.ty(tid);
+                            ti.builtin.is_none() && !self.r.modules[ti.module].is_std()
+                        }
+                        _ => true,
+                    },
+                    _ => false,
+                };
+                if !trait_local && !head_local {
+                    let msg = format!(
+                        "This impl of `{}` is an orphan: neither the trait `{}` nor the type `{}` is defined in this package.",
+                        trn,
+                        trn,
+                        crate::fmt::type_to_string(&i.ty)
+                    );
+                    self.err("E_ORPHAN_IMPL", i.ty.span(), msg).hint = Some("Implement it for your own type (wrap the value in a `struct`), or define your own trait.".into());
+                }
+            }
+        }
+    }
+
+    fn walk_fn(&mut self, f: &FnDecl, local: bool) {
         let mark = self.locals.len();
         for p in &f.params {
             if let Some(t) = &p.ty {
@@ -1942,6 +2381,8 @@ impl Walker<'_> {
         for b in &f.bounds {
             self.walk_bound(b);
         }
+        self.frames.push(if local { Frame::LocalFn } else { Frame::Fn });
+        let saved_clause = std::mem::take(&mut self.clause_state);
         for p in &f.params {
             self.bind_param(p);
         }
@@ -1956,6 +2397,8 @@ impl Walker<'_> {
             }
         }
         self.block(&f.body);
+        self.clause_state = saved_clause;
+        self.frames.pop();
         self.locals.truncate(mark);
     }
 
@@ -1964,6 +2407,14 @@ impl Walker<'_> {
             Some(t) => {
                 if let Some(d) = self.r.trait_(t).def {
                     self.edges.insert(d);
+                }
+                let tr = self.r.trait_(t).clone();
+                for (n, te, sp) in &b.assoc_eqs {
+                    if !tr.assoc_types.contains(n) {
+                        let msg = format!("The trait `{}` has no associated type `{}`.", tr.name, n);
+                        self.err("E_UNKNOWN_ASSOC_TYPE", *sp, msg);
+                    }
+                    self.walk_type(te);
                 }
             }
             None => {
@@ -1985,6 +2436,10 @@ impl Walker<'_> {
                     }
                     Some(TypeRef::Alias(a)) => {
                         self.edges.insert(self.r.aliases[a.index()].def);
+                    }
+                    None if path.qual.len() == 1 && path.qual[0].chars().next().is_some_and(|c| c.is_lowercase()) && args.is_empty() && self.r.lookup_type(self.module, &Path::simple(path.qual[0].clone(), path.span)).is_none() && !self.r.scopes[self.module].modules.contains_key(&path.qual[0]) => {
+                        // `c::Item`: an associated-type projection on a type
+                        // variable (checked by the type checker).
                     }
                     None => {
                         let names: Vec<String> = self.r.scopes[self.module].types.keys().cloned().collect();
@@ -2074,18 +2529,134 @@ impl Walker<'_> {
         }
     }
 
-    fn unsupported(&mut self, span: Span, what: &str) {
-        let d = v02a_unsupported(self.source, span, what);
-        self.out.diags.push(d);
-    }
-
     /// Bind a parameter: its (possibly synthesized) name, then the names
-    /// of a destructuring pattern.
+    /// of an irrefutable destructuring pattern (refutable ones are
+    /// `E_REFUTABLE_PARAM`, decided with the types).
     fn bind_param(&mut self, p: &Param) {
         self.bind(p.id, &p.name);
         if let Some(pat) = &p.pat {
-            self.unsupported(pat.span, "A destructuring parameter");
             self.pat(pat);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // `var`, control flow and handler state
+
+    /// An assignment to local binder `b` (named `name`) at `span`.
+    fn assign_local(&mut self, b: NodeId, name: &str, span: Span) {
+        if self.out.readonly_state.contains(&b) {
+            let msg = format!(
+                "The handler state `{}` is read-only here: it can be changed only inside an operation clause of a handler whose `resume` takes just the operation's result.",
+                name
+            );
+            self.err("E_IMMUTABLE_ASSIGN", span, msg).hint = Some("In `return(...)` and `finally` the state is final. A v0.1 handler passing the new state as `resume(v, s)` keeps its state immutable.".into());
+            return;
+        }
+        if !self.out.var_binders.contains(&b) {
+            let msg = format!("`{}` is not a `var`, so it can't be assigned.", name);
+            self.err("E_IMMUTABLE_ASSIGN", span, msg).hint = Some(format!("Declare it with `var {} = ...` to make it mutable, or bind a new value with `let`.", name));
+            return;
+        }
+        let depth = self.var_depth.get(&b).copied().unwrap_or(0).min(self.frames.len());
+        let mut crossed = Vec::new();
+        for f in self.frames[depth..].to_vec() {
+            let what = match f {
+                Frame::With(id) => {
+                    crossed.push(id);
+                    continue;
+                }
+                Frame::Lambda => "a lambda",
+                Frame::LocalFn => "a local `fn`",
+                Frame::HandleBody => "a `handle` body",
+                Frame::HandleClause => "a handler clause",
+                Frame::HandleRet => "a handler's `return`/`finally` clause",
+                Frame::Fn | Frame::Loop => continue,
+            };
+            let msg = format!("`{}` is a `var` declared outside {}, which sees only a read-only snapshot of it, so it can't be assigned here.", name, what);
+            self.err("E_VAR_CAPTURE_MUT", span, msg).hint =
+                Some(format!("Return the new value instead (`{} = f(...)` outside), or declare the `var` inside {}.", name, what));
+            return;
+        }
+        for id in crossed {
+            let c = self.out.with_crossings.entry(id).or_default();
+            if !c.vars.contains(&b) {
+                c.vars.push(b);
+            }
+        }
+        if let Some((Some(sb), true)) = self.clause_state.last() {
+            if *sb == b {
+                let msg = format!("The handler state `{}` is changed after `resume`: the continuation has already run with the old value, so this change could never be seen.", name);
+                self.err("E_STATE_AFTER_RESUME", span, msg).hint = Some(format!("Update `{}` before calling `resume(...)`.", name));
+            }
+        }
+    }
+
+    /// `break`, `continue` or `return` at `span`.
+    fn control(&mut self, kind: Control, span: Span) {
+        let mut crossed = Vec::new();
+        let mut handle = false;
+        let record = |out: &mut WalkOut, crossed: &[NodeId]| {
+            for id in crossed {
+                let c = out.with_crossings.entry(*id).or_default();
+                match kind {
+                    Control::Break => c.breaks = true,
+                    Control::Continue => c.continues = true,
+                    Control::Return => c.returns = true,
+                }
+            }
+        };
+        for f in self.frames.iter().rev() {
+            match f {
+                Frame::With(id) => crossed.push(*id),
+                Frame::Loop if kind != Control::Return => {
+                    if handle {
+                        break;
+                    }
+                    record(self.out, &crossed);
+                    return;
+                }
+                Frame::Loop => {}
+                Frame::HandleBody | Frame::HandleClause | Frame::HandleRet => {
+                    if kind == Control::Return {
+                        let msg = "`return` can't leave a `handle` body or handler clause: the handler decides how its computation ends.".to_string();
+                        self.err("E_CONTROL_BOUNDARY", span, msg).hint = Some("Produce a value and return it after the `handle` instead.".into());
+                        return;
+                    }
+                    handle = true;
+                }
+                Frame::Fn | Frame::Lambda | Frame::LocalFn => {
+                    if kind == Control::Return {
+                        record(self.out, &crossed);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        if kind == Control::Return {
+            self.err("E_RETURN_OUTSIDE_FN", span, "`return` can only be used inside a function body.".into());
+        } else if handle && self.frames.contains(&Frame::Loop) {
+            let msg = format!("`{}` can't leave a `handle` body or handler clause to reach the enclosing loop.", kind.as_str());
+            self.err("E_CONTROL_BOUNDARY", span, msg).hint = Some("Return a value from the handler and decide after it whether to leave the loop.".into());
+        } else {
+            let msg = format!("`{}` can only be used inside a `for` or `while` loop (a lambda or local `fn` body starts a new function).", kind.as_str());
+            self.err("E_BREAK_OUTSIDE_LOOP", span, msg);
+        }
+    }
+
+    fn mark_resumed(&mut self) {
+        if let Some(top) = self.clause_state.last_mut() {
+            top.1 = true;
+        }
+    }
+
+    fn resumed_flag(&self) -> bool {
+        self.clause_state.last().is_some_and(|c| c.1)
+    }
+
+    fn set_resumed(&mut self, v: bool) {
+        if let Some(top) = self.clause_state.last_mut() {
+            top.1 = v;
         }
     }
 
@@ -2105,6 +2676,18 @@ impl Walker<'_> {
                         self.err("E_NOT_A_VALUE", path.span, msg);
                         return;
                     }
+                    if self.r.def(d).is_std && path.qual.is_empty() {
+                        self.edge_head_variants(&path.name);
+                    }
+                }
+                if let ValueRef::Builtin(b) = v {
+                    if self.r.builtins[b.index()].module.is_none() {
+                        self.edge_head_variants(&path.name);
+                    }
+                    if self.r.release && self.r.builtins[b.index()].name == "debug_trace" {
+                        let d = self.err("E_DEBUG_TRACE_IN_RELEASE", path.span, "`debug_trace` is a development aid, so it is a compile error in a `--release` build.".into());
+                        d.hint = Some("Remove the `debug_trace(...)` call (keep its value argument).".into());
+                    }
                 }
                 self.edge_value(v);
                 self.out.res.insert(e.id, Res::Value(v));
@@ -2118,7 +2701,9 @@ impl Walker<'_> {
                 let what = if upper { "constructor" } else { "variable or function" };
                 let msg = format!("I can't find a {} named `{}`.", what, path.to_text());
                 let d = self.err("E_UNBOUND", path.span, msg);
-                if let Some(s) = sugg {
+                if path.qual.is_empty() && ["sum", "dot", "scale"].contains(&path.name.as_str()) {
+                    d.hint = Some(format!("`{}` moved to `array::{}` (it is no longer in the bare prelude).", path.name, path.name));
+                } else if let Some(s) = sugg {
                     d.hint = Some(format!("Did you mean `{}`?", s));
                     d.repairs.push(crate::diag::RepairEdit {
                         description: format!("use `{}`", s),
@@ -2131,6 +2716,59 @@ impl Walker<'_> {
                 } else if path.name == "print_line" || path.name == "print_ln" {
                     d.hint = Some("Use `println`.".into());
                 }
+            }
+        }
+    }
+
+    /// `Config { host, port = 1 }` / `Config { ..base, port = 1 }`.
+    fn struct_lit(&mut self, e: &Expr, path: &Path, base: Option<&Expr>, fields: &[FieldInit]) {
+        if let Some(b) = base {
+            self.expr(b);
+        }
+        for f in fields {
+            self.expr(&f.value);
+        }
+        let c = match self.r.lookup_value(self.module, path) {
+            Some(ValueRef::Ctor(c)) => c,
+            _ => {
+                let msg = format!("I can't find a struct or constructor named `{}`.", path.to_text());
+                self.err("E_UNBOUND", path.span, msg);
+                return;
+            }
+        };
+        self.edge_value(ValueRef::Ctor(c));
+        let ci = self.r.ctor(c).clone();
+        let Some(names) = &ci.field_names else {
+            let msg = format!("`{}` has positional fields, so build it as `{}(...)`, not with named fields.", ci.name, path.to_text());
+            self.err("E_NOT_A_STRUCT", path.span, msg);
+            return;
+        };
+        self.out.struct_ctor.insert(e.id, c);
+        let mut seen = HashSet::new();
+        for f in fields {
+            if !names.contains(&f.name) {
+                let msg = format!("`{}` has no field named `{}`.", ci.name, f.name);
+                let sugg = suggest(&f.name, names.iter());
+                let d = self.err("E_UNKNOWN_FIELD", f.name_span, msg);
+                if let Some(s) = sugg {
+                    d.hint = Some(format!("Did you mean `{}`?", s));
+                }
+            } else if !seen.insert(f.name.clone()) {
+                let msg = format!("The field `{}` appears twice in this literal.", f.name);
+                self.err("E_DUPLICATE", f.name_span, msg);
+            }
+        }
+        if base.is_some() {
+            if self.r.ty(ci.type_id).ctors.len() != 1 {
+                let msg = format!("`{{ ..base, ... }}` copies a struct, but `{}` is one variant of `{}`, so the base might be another variant.", ci.name, self.r.ty(ci.type_id).name);
+                self.err("E_STRUCT_UPDATE", e.span, msg).hint = Some("Match on the base and rebuild the variant.".into());
+            }
+        } else {
+            let missing: Vec<&String> = names.iter().filter(|n| !fields.iter().any(|f| f.name == **n)).collect();
+            if !missing.is_empty() {
+                let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", ");
+                let msg = format!("This `{}` literal doesn't set {}.", ci.name, list);
+                self.err("E_MISSING_FIELD", e.span, msg).hint = Some("Give every field a value, or copy the rest from another value with `..base`.".into());
             }
         }
     }
@@ -2148,8 +2786,17 @@ impl Walker<'_> {
                 }
             },
             ExprKind::Call(f, args) => {
+                if let ExprKind::Field(_, name, _) = &f.kind {
+                    self.edge_dot_call(name);
+                }
                 self.expr(f);
                 args.iter().for_each(|a| self.expr(a));
+                // Calling the clause's `resume` as a first-class value.
+                if let (ExprKind::Var(_), Some(k)) = (&f.kind, self.resume.last()) {
+                    if self.out.res.get(&f.id) == Some(&Res::Local(LocalId(*k))) {
+                        self.mark_resumed();
+                    }
+                }
             }
             ExprKind::Field(b, _, _) => self.expr(b),
             ExprKind::Index(b, i) => {
@@ -2162,9 +2809,33 @@ impl Walker<'_> {
                 }
                 self.expr(x)
             }
+            ExprKind::Binary(BinOp::Pipe, l, rhs) => {
+                if let ExprKind::Call(f, args) = &rhs.kind {
+                    let holes = args.iter().filter(|a| matches!(a.kind, ExprKind::Placeholder)).count();
+                    if holes > 0 {
+                        if holes > 1 {
+                            self.err("E_PLACEHOLDER", rhs.span, "Only one `_` placeholder is allowed in the call on the right of `|>`.".into());
+                        } else {
+                            self.out.pipe_placeholders.insert(e.id);
+                        }
+                        self.expr(l);
+                        if let ExprKind::Field(_, name, _) = &f.kind {
+                            self.edge_dot_call(name);
+                        }
+                        self.expr(f);
+                        for a in args {
+                            if !matches!(a.kind, ExprKind::Placeholder) {
+                                self.expr(a);
+                            }
+                        }
+                        return;
+                    }
+                }
+                self.expr(l);
+                self.expr(rhs);
+            }
             ExprKind::Binary(op, l, r) => {
                 match op {
-                    BinOp::Mod => self.unsupported(e.span, "The `%` operator"),
                     BinOp::Add | BinOp::Sub | BinOp::Mul => self.edge_trait("Num"),
                     BinOp::Div => self.edge_trait("Real"),
                     BinOp::Concat => self.edge_trait("Concat"),
@@ -2179,21 +2850,33 @@ impl Walker<'_> {
                     if let Some(t) = &p.ty {
                         self.walk_type(t);
                     }
+                }
+                self.frames.push(Frame::Lambda);
+                for p in params {
                     self.bind_param(p);
                 }
                 self.block(body);
+                self.frames.pop();
                 self.locals.truncate(mark);
             }
             ExprKind::If(c, t, els) => {
                 self.expr(c);
+                let before = self.resumed_flag();
                 self.block(t);
+                let after_then = self.resumed_flag();
+                self.set_resumed(before);
                 if let Some(e) = els {
                     self.expr(e);
                 }
+                let after_else = self.resumed_flag();
+                self.set_resumed(after_then || after_else);
             }
             ExprKind::Match(s, arms) => {
                 self.expr(s);
+                let before = self.resumed_flag();
+                let mut any = before;
                 for a in arms {
+                    self.set_resumed(before);
                     let mark = self.locals.len();
                     self.pat(&a.pat);
                     if let Some(g) = &a.guard {
@@ -2201,89 +2884,11 @@ impl Walker<'_> {
                     }
                     self.expr(&a.body);
                     self.locals.truncate(mark);
+                    any |= self.resumed_flag();
                 }
+                self.set_resumed(any);
             }
-            ExprKind::Handle(body, h) => {
-                if let Some((_, _, init)) = &h.state {
-                    self.expr(init);
-                }
-                let hmark = self.locals.len();
-                if let Some((id, n, _)) = &h.as_name {
-                    self.bind(*id, n);
-                }
-                self.expr(body);
-                self.locals.truncate(hmark);
-                if let Some(f) = &h.finally {
-                    let mark = self.locals.len();
-                    if let Some(p) = &f.param {
-                        self.pat(p);
-                    }
-                    self.expr(&f.body);
-                    self.locals.truncate(mark);
-                }
-                let state_name = h.state.as_ref().map(|(id, n, _)| (*id, n.clone()));
-                if let Some((p, b)) = &h.ret {
-                    let mark = self.locals.len();
-                    if let Some((id, n)) = &state_name {
-                        self.bind(*id, n);
-                    }
-                    self.pat(p);
-                    self.expr(b);
-                    self.locals.truncate(mark);
-                }
-                for c in &h.clauses {
-                    // Resolve the operation.
-                    match self.r.lookup_value(self.module, &c.op) {
-                        Some(ValueRef::Op(o)) => {
-                            self.out.clause_op.insert(c.resume_id, o);
-                            if let Some(d) = self.r.effect(self.r.op(o).effect).def {
-                                self.edges.insert(d);
-                            }
-                        }
-                        _ if !c.op.qual.is_empty()
-                            && self.r.lookup_row_alias(self.module, &Path { qual: c.op.qual[..c.op.qual.len() - 1].to_vec(), name: c.op.qual.last().unwrap().clone(), span: c.op.span }).is_some() =>
-                        {
-                            let d = row_alias_instance(self.source, c.op.span, &c.op.qual.join("::"));
-                            self.out.diags.push(d);
-                        }
-                        _ => {
-                            if matches!(c.op.qual.first().map(|s| s.as_str()), Some("Div" | "Diverge")) {
-                                self.err(
-                                    "E_HANDLE_DIV",
-                                    c.op.span,
-                                    "The `Div` effect (possible non-termination) cannot be handled: no handler can know whether a computation will finish.".into(),
-                                )
-                                .hint = Some("Remove this handler; prove termination instead (structural recursion or a `decreases` clause).".into());
-                            } else {
-                                let msg = format!("`{}` is not an effect operation I know.", c.op.to_text());
-                                self.err("E_UNKNOWN_OP", c.op.span, msg);
-                            }
-                        }
-                    }
-                    let mark = self.locals.len();
-                    self.out.binders.insert(c.resume_id, "resume".into());
-                    if let Some((_, n)) = &state_name {
-                        self.bind(c.state_id, n);
-                    }
-                    for p in &c.params {
-                        self.pat(p);
-                    }
-                    // An `abort` operation never resumes: its clause has no
-                    // continuation to call.
-                    let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).sig.op_mod() == OpMod::Abort);
-                    if !abort {
-                        // `resume` is also a first-class value in the clause
-                        // (a continuation, never `Send`).
-                        self.locals.push(("resume".to_string(), c.resume_id));
-                    }
-                    self.resume.push(c.resume_id);
-                    self.resume_abort.push(abort);
-                    self.expr(&c.body);
-                    self.resume.pop();
-                    self.resume_abort.pop();
-                    self.locals.truncate(mark);
-                }
-            }
+            ExprKind::Handle(body, h) => self.handle(e, body, h),
             ExprKind::Block(b) => self.block(b),
             ExprKind::Record(fields) => {
                 let mut seen = std::collections::HashSet::new();
@@ -2306,7 +2911,6 @@ impl Walker<'_> {
             }
             ExprKind::Assert(x) => self.expr(x),
             ExprKind::Interp(parts) => {
-                self.unsupported(e.span, "String interpolation");
                 for p in parts {
                     if let InterpPart::Expr { expr: x, .. } = p {
                         self.expr(x);
@@ -2314,50 +2918,48 @@ impl Walker<'_> {
                 }
             }
             ExprKind::For { pat, iter, body } => {
-                self.unsupported(e.span, "A `for` loop");
                 self.expr(iter);
                 let mark = self.locals.len();
+                self.frames.push(Frame::Loop);
                 self.pat(pat);
                 self.block(body);
+                self.frames.pop();
                 self.locals.truncate(mark);
             }
             ExprKind::While { cond, body } => {
-                self.unsupported(e.span, "A `while` loop");
                 self.expr(cond);
+                self.frames.push(Frame::Loop);
                 self.block(body);
+                self.frames.pop();
             }
-            ExprKind::Break => self.unsupported(e.span, "`break`"),
-            ExprKind::Continue => self.unsupported(e.span, "`continue`"),
+            ExprKind::Break => self.control(Control::Break, e.span),
+            ExprKind::Continue => self.control(Control::Continue, e.span),
             ExprKind::Return(x) => {
-                self.unsupported(e.span, "`return`");
                 if let Some(x) = x {
                     self.expr(x);
                 }
+                self.control(Control::Return, e.span);
             }
-            ExprKind::Try(x) => {
-                self.unsupported(e.span, "The postfix `?` operator");
-                self.expr(x);
+            ExprKind::Try(x) => self.expr(x),
+            ExprKind::Placeholder => {
+                self.err("E_PLACEHOLDER", e.span, "`_` as a value is only allowed as an argument of the call on the right of `|>` (`x |> sub(10, _)`).".into());
             }
-            ExprKind::Placeholder => self.unsupported(e.span, "The pipe placeholder `_`"),
-            ExprKind::StructLit { base, fields, .. } => {
-                self.unsupported(e.span, "A struct literal");
-                if let Some(b) = base {
-                    self.expr(b);
-                }
-                fields.iter().for_each(|f| self.expr(&f.value));
-            }
+            ExprKind::StructLit { path, base, fields } => self.struct_lit(e, path, base.as_deref(), fields),
             ExprKind::Dict(entries) => {
-                self.unsupported(e.span, "A dict literal");
                 for (k, v) in entries {
                     self.expr(k);
                     self.expr(v);
                 }
             }
-            ExprKind::BraceEq { target_id, name, value, .. } => {
-                if let Some(b) = self.lookup_local(name) {
-                    self.out.res.insert(*target_id, Res::Local(LocalId(b)));
-                }
+            ExprKind::BraceEq { target_id, name, name_span, value } => {
                 self.expr(value);
+                if let Some(b) = self.lookup_local(name) {
+                    if self.out.var_binders.contains(&b) || self.out.readonly_state.contains(&b) {
+                        self.out.res.insert(*target_id, Res::Local(LocalId(b)));
+                        self.out.brace_eq_assigns.insert(e.id);
+                        self.assign_local(b, name, *name_span);
+                    }
+                }
             }
             ExprKind::Resume(args) => {
                 match self.resume.last() {
@@ -2373,12 +2975,124 @@ impl Walker<'_> {
                     }
                 }
                 args.iter().for_each(|a| self.expr(a));
+                self.mark_resumed();
             }
+        }
+    }
+
+    fn handle(&mut self, e: &Expr, body: &Expr, h: &Handler) {
+        if let Some((_, _, init)) = &h.state {
+            self.expr(init);
+        }
+        // Handler state: a clause-scoped `var` (var mode) unless the handler
+        // uses the v0.1 protocol (`let s = init,` or `resume(v, s)`).
+        let var_mode = h.state.is_some() && h.state_syntax == StateSyntax::Head && !h.clauses.iter().any(|c| has_two_arg_resume(&c.body));
+        if var_mode {
+            self.out.state_var_handlers.insert(e.id);
+        }
+        let hmark = self.locals.len();
+        if let Some((id, n, _)) = &h.as_name {
+            self.bind(*id, n);
+        }
+        self.frames.push(Frame::HandleBody);
+        self.expr(body);
+        self.frames.pop();
+        self.locals.truncate(hmark);
+        let state_name = h.state.as_ref().map(|(id, n, _)| (*id, n.clone()));
+        if let Some((id, _)) = &state_name {
+            self.out.readonly_state.insert(*id);
+        }
+        if let Some(f) = &h.finally {
+            let mark = self.locals.len();
+            self.frames.push(Frame::HandleRet);
+            if let Some((id, n)) = &state_name {
+                self.bind(*id, n);
+            }
+            if let Some(p) = &f.param {
+                self.pat(p);
+            }
+            self.expr(&f.body);
+            self.frames.pop();
+            self.locals.truncate(mark);
+        }
+        if let Some((p, b)) = &h.ret {
+            let mark = self.locals.len();
+            self.frames.push(Frame::HandleRet);
+            if let Some((id, n)) = &state_name {
+                self.bind(*id, n);
+            }
+            self.pat(p);
+            self.expr(b);
+            self.frames.pop();
+            self.locals.truncate(mark);
+        }
+        for c in &h.clauses {
+            // Resolve the operation.
+            match self.r.lookup_value(self.module, &c.op) {
+                Some(ValueRef::Op(o)) => {
+                    self.out.clause_op.insert(c.resume_id, o);
+                    if let Some(d) = self.r.effect(self.r.op(o).effect).def {
+                        self.edges.insert(d);
+                    }
+                }
+                _ if !c.op.qual.is_empty()
+                    && self.r.lookup_row_alias(self.module, &Path { qual: c.op.qual[..c.op.qual.len() - 1].to_vec(), name: c.op.qual.last().unwrap().clone(), span: c.op.span }).is_some() =>
+                {
+                    let d = row_alias_instance(self.source, c.op.span, &c.op.qual.join("::"));
+                    self.out.diags.push(d);
+                }
+                _ => {
+                    if matches!(c.op.qual.first().map(|s| s.as_str()), Some("Div" | "Diverge")) {
+                        self.err(
+                            "E_HANDLE_DIV",
+                            c.op.span,
+                            "The `Div` effect (possible non-termination) cannot be handled: no handler can know whether a computation will finish.".into(),
+                        )
+                        .hint = Some("Remove this handler; prove termination instead (structural recursion or a `decreases` clause).".into());
+                    } else {
+                        let msg = format!("`{}` is not an effect operation I know.", c.op.to_text());
+                        self.err("E_UNKNOWN_OP", c.op.span, msg);
+                    }
+                }
+            }
+            let mark = self.locals.len();
+            self.frames.push(Frame::HandleClause);
+            self.out.binders.insert(c.resume_id, "resume".into());
+            if let Some((_, n)) = &state_name {
+                self.bind(c.state_id, n);
+                if var_mode {
+                    self.out.var_binders.insert(c.state_id);
+                    self.var_depth.insert(c.state_id, self.frames.len());
+                } else {
+                    self.out.readonly_state.insert(c.state_id);
+                }
+            }
+            for p in &c.params {
+                self.pat(p);
+            }
+            // An `abort` operation never resumes: its clause has no
+            // continuation to call.
+            let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).sig.op_mod() == OpMod::Abort);
+            if !abort {
+                // `resume` is also a first-class value in the clause
+                // (a continuation, never `Send`).
+                self.locals.push(("resume".to_string(), c.resume_id));
+            }
+            self.resume.push(c.resume_id);
+            self.resume_abort.push(abort);
+            self.clause_state.push((if var_mode { Some(c.state_id) } else { None }, false));
+            self.expr(&c.body);
+            self.clause_state.pop();
+            self.resume.pop();
+            self.resume_abort.pop();
+            self.frames.pop();
+            self.locals.truncate(mark);
         }
     }
 
     fn block(&mut self, b: &Block) {
         let mark = self.locals.len();
+        let fmark = self.frames.len();
         for s in &b.stmts {
             match s {
                 Stmt::Let { pat, ty, value, .. } => {
@@ -2388,38 +3102,45 @@ impl Walker<'_> {
                     self.expr(value);
                     self.pat(pat);
                 }
-                Stmt::With { pat, expr, span } => {
+                Stmt::With { pat, expr, .. } => {
                     self.expr(expr);
+                    // The rest of the block is the continuation.
+                    self.frames.push(Frame::With(expr.id));
                     if let Some(p) = pat {
-                        self.unsupported(*span, "`with pat <- ...`");
                         self.pat(p);
                     }
                 }
-                Stmt::Var { id, name, ty, value, span, .. } => {
-                    self.unsupported(*span, "A `var` binding");
+                Stmt::Var { id, name, ty, value, .. } => {
                     if let Some(t) = ty {
                         self.walk_type(t);
                     }
                     self.expr(value);
                     self.bind(*id, name);
+                    self.out.var_binders.insert(*id);
+                    self.var_depth.insert(*id, self.frames.len());
                 }
-                Stmt::Assign { target, value, span, .. } => {
-                    self.unsupported(*span, "Assignment");
-                    match self.lookup_local(&target.name) {
-                        Some(b) => {
-                            self.out.res.insert(target.id, Res::Local(LocalId(b)));
-                        }
-                        None => {
-                            let msg = format!("I can't find a variable named `{}` to assign to.", target.name);
-                            self.err("E_UNBOUND", target.name_span, msg);
-                        }
-                    }
+                Stmt::Assign { target, value, .. } => {
                     for seg in &target.segs {
                         if let PlaceSeg::Index(i) = seg {
                             self.expr(i);
                         }
                     }
                     self.expr(value);
+                    match self.lookup_local(&target.name) {
+                        Some(b) => {
+                            self.out.res.insert(target.id, Res::Local(LocalId(b)));
+                            self.assign_local(b, &target.name, target.name_span);
+                        }
+                        None => {
+                            let msg = if self.r.lookup_value(self.module, &Path::simple(target.name.clone(), target.name_span)).is_some() {
+                                format!("`{}` is a top-level definition, not a local `var`, so it can't be assigned.", target.name)
+                            } else {
+                                format!("I can't find a variable named `{}` to assign to.", target.name)
+                            };
+                            let code = if msg.starts_with('`') { "E_IMMUTABLE_ASSIGN" } else { "E_UNBOUND" };
+                            self.err(code, target.name_span, msg);
+                        }
+                    }
                 }
                 Stmt::Fn(f) => {
                     self.bind(f.id, &f.name);
@@ -2432,6 +3153,7 @@ impl Walker<'_> {
         if let Some(t) = &b.tail {
             self.expr(t);
         }
+        self.frames.truncate(fmark);
         self.locals.truncate(mark);
     }
 

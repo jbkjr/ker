@@ -203,7 +203,6 @@ fn bank_and_examples() {
             vec![
                 "cubic(3) = 24",
                 "cubic'(2.0) = 11.0",
-                "cubic([1.0, 2.0]) = [0.0, 6.0]",
             ],
         ),
     ] {

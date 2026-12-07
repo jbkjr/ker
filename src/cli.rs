@@ -37,10 +37,10 @@ commands:
   test [--seed N] [--samples N] [--filter TEXT [--exact]] [--json] FILE
                                run every `test` and `prop` (seeded, shrinking, replayable);
                                --exact matches the whole name instead of a substring
-  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] FILE
+  build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] FILE
                                compile to a native executable (refuses programs with holes)
   repl                         interactive session: expressions, `let`, declarations, :help
-  check [--json] FILE          type- and effect-check (JSON: versioned diagnostics + holes)
+  check [--json] [--release] FILE  type- and effect-check (JSON: versioned diagnostics + holes)
   fmt [--check|--write] FILE   format canonically (prints to stdout by default)
   hash [--json] FILE           content digests of every definition
   graph [--json] FILE          dependency graph with definition and dependency digests
@@ -135,11 +135,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let rest = &args[1..];
     let spec: (&[&str], &[&str]) = match cmd.as_str() {
-        "check" | "hash" | "audit" | "query" | "graph" => (&["--json"], &[]),
+        "check" => (&["--json", "--release"], &[]),
+        "hash" | "audit" | "query" | "graph" => (&["--json"], &[]),
         "fmt" => (&["--check", "--write"], &[]),
         "iface" | "ir" | "repl" => (&[], &[]),
         "run" => (&["--eval", "--native", "--native-only", "--no-reuse", "--stats", "--asan"], &["--opt"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only"], &["--out", "--opt"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release"], &["--out", "--opt"]),
         "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
@@ -232,7 +233,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     }
     match cmd.as_str() {
-        "check" => with_checked(opts.file(0), err, |c, _err| {
+        "check" => with_checked_opts(opts.file(0), opts.has("--release"), err, |c, _err| {
             if json {
                 let _ = writeln!(out, "{}", c.report_json().to_pretty());
             } else {
@@ -318,7 +319,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             0
         }),
         "run" => with_lowered(opts.file(0), err, |c, p, err| cmd_run(c, p, &opts, err)),
-        "build" => with_lowered(opts.file(0), err, |c, p, err| cmd_build(c, p, &opts, out, err)),
+        "build" => with_lowered_opts(opts.file(0), opts.has("--release"), err, |c, p, err| cmd_build(c, p, &opts, out, err)),
         "test" if json => with_checked(opts.file(0), err, |c, err| {
             // Review C5: `--json` callers always get a versioned document on stdout.
             if !c.ok() {
@@ -394,8 +395,13 @@ fn header(tool: &str, c: &Checked) -> Json {
 }
 
 fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
+    with_checked_opts(path, false, err, f)
+}
+
+/// `with_checked` for a build profile (`--release`: `debug_trace` is an error).
+fn with_checked_opts(path: Option<&str>, release: bool, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
     let Some(path) = path else { return usage(err) };
-    match driver::check_path(Path::new(path)) {
+    match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, driver::CheckOptions { release })) {
         Ok(c) => f(&c, err),
         Err(e) => {
             let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
@@ -407,7 +413,11 @@ fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked
 /// Check and lower; compile errors are reported on `err` (exit 1). Warnings
 /// in user code (redundant arms, holes) are shown too.
 fn with_lowered(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
-    with_checked(path, err, |c, err| {
+    with_lowered_opts(path, false, err, f)
+}
+
+fn with_lowered_opts(path: Option<&str>, release: bool, err: &mut dyn Write, f: impl FnOnce(&Checked, &Program, &mut dyn Write) -> i32) -> i32 {
+    with_checked_opts(path, release, err, |c, err| {
         if !c.ok() {
             let _ = write!(err, "{}", c.render());
             let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());

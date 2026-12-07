@@ -36,7 +36,8 @@ pub effect Rand {
   rand_int(lo: Int, hi: Int) -> Int,
 }
 
-/// Number-like types: `+`, `-`, `*` and unary `-`.
+/// Number-like types: `+`, `-`, `*` and unary `-` (pure and `@total`).
+/// There is no `Num[Array[a]]`: elementwise arithmetic lives in `array::*`.
 pub trait Num[a] {
   @total fn add(x: a, y: a) -> a
   @total fn sub(x: a, y: a) -> a
@@ -54,28 +55,37 @@ pub trait Concat[a] {
   @total fn concat(x: a, y: a) -> a
 }
 
-impl Num[Array[a]] where Num[a] {
-  fn add(x, y) {
-    zip_with(x, y, fn(p, q) { add(p, q) })
-  }
+// ---------------------------------------------------------------------------
+// Collections (v0.2a): a `for` loop walks an `Iterable`, `e[i]` reads
+// through `Index` and `e[i] = v` writes through `IndexSet`. Arrays, `List`,
+// maps and the `std::dict` types have built-in instances.
 
-  fn sub(x, y) {
-    zip_with(x, y, fn(p, q) { sub(p, q) })
-  }
+/// A position in a built-in collection (its `Iterable` cursor).
+pub opaque type Cursor[c] = Cursor(c, Int)
 
-  fn mul(x, y) {
-    zip_with(x, y, fn(p, q) { mul(p, q) })
-  }
-
-  fn neg(x) {
-    map(x, fn(p) { neg(p) })
-  }
+/// One step of iteration: the next item and the rest, or `None`.
+pub trait Iterator[it] {
+  type Item
+  fn next(self: it) -> Option[(Item, it)]
 }
 
-impl Real[Array[Float]] {
-  fn div(x, y) {
-    zip_with(x, y, fn(p, q) { p / q })
-  }
+/// Collections a `for` loop can walk.
+pub trait Iterable[c] {
+  type Item
+  type Iter
+  @total fn iter(self: c) -> Iter
+}
+
+/// `c[k]` (a missing key or an out-of-range index traps).
+pub trait Index[c] {
+  type Key
+  type Val
+  @total fn index(self: c, k: Key) -> Val
+}
+
+/// `c[k] = v`: a copy of `c` with the entry at `k` replaced.
+pub trait IndexSet[c] : Index[c] {
+  @total fn set_at(self: c, k: Key, v: Val) -> c
 }
 
 impl Concat[List[a]] {
@@ -193,4 +203,534 @@ fn splitmix_mix(x: Int) -> Int {
       resume(lo + rem(bit_shr(splitmix_mix(next), 1), hi - lo + 1), next)
     },
   }
+}
+
+// ---------------------------------------------------------------------------
+// Ordering (v0.2a). `Eq`, `Ord`, `Show`, `Display` and `Arbitrary` are the
+// five lean core traits, derived structurally for every function-free
+// transparent type (an `opaque` type derives nothing outside its module
+// unless its owner writes `derive(...)`).
+//
+// One float contract: `==`, `!=`, `<`, `<=`, `>`, `>=` (and `eq`, `lt`, `le`,
+// `gt`, `ge`) are IEEE-754 on `Float`, so `nan == nan` and `lt(1.0, nan)` are
+// both false. `cmp` is the NumPy total order (`-0.0` equals `0.0`, `NaN`
+// equals `NaN` and sorts last), used for keys and sorting. `Ord` is
+// independent of `Eq`.
+
+/// The result of `cmp`.
+pub type Ordering = Less | Equal | Greater
+
+/// Total order (NumPy order on floats: `NaN` sorts last).
+@total pub fn cmp(x: a, y: a) -> Ordering where Ord[a] {
+  if x < y {
+    Less
+  } else if y < x {
+    Greater
+  } else if x <= x {
+    if y <= y { Equal } else { Less }
+  } else if y <= y {
+    Greater
+  } else {
+    Equal
+  }
+}
+
+/// IEEE-754 `<` (false whenever either side is `NaN`).
+@total pub fn lt(x: a, y: a) -> Bool where Ord[a] {
+  x < y
+}
+
+/// IEEE-754 `<=`.
+@total pub fn le(x: a, y: a) -> Bool where Ord[a] {
+  x <= y
+}
+
+/// IEEE-754 `>`.
+@total pub fn gt(x: a, y: a) -> Bool where Ord[a] {
+  x > y
+}
+
+/// IEEE-754 `>=`.
+@total pub fn ge(x: a, y: a) -> Bool where Ord[a] {
+  x >= y
+}
+
+/// IEEE-754 equality (`eq(nan, nan)` is false).
+@total pub fn eq(x: a, y: a) -> Bool where Eq[a] {
+  x == y
+}
+
+// ---------------------------------------------------------------------------
+// Integer division (v0.2a). `/` is real division only; `quot`/`rem`
+// truncate toward zero; `floor_div`/`floor_mod` (and infix `%`) floor like
+// Python: `-1 % 5 == 4`, `1 % -5 == -4`, `floor_div(1, -5) == -1`.
+
+/// Division rounding toward negative infinity; traps on zero.
+@total pub fn floor_div(a: Int, b: Int) -> Int {
+  let q = quot(a, b);
+  let r = rem(a, b);
+  if r != 0 && (r < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Floored modulo (the sign of the divisor), as `%`; traps on zero.
+@total pub fn floor_mod(a: Int, b: Int) -> Int {
+  let r = rem(a, b);
+  if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// Typed errors (v0.2a).
+
+/// Raise a typed error. `expr?` on a `Result[a, e]` performs `throw`.
+pub effect Throw[e] {
+  abort throw(err: e) -> Never,
+}
+
+/// The standard error type.
+pub type Error = Error(String)
+
+/// An I/O failure.
+pub type IoError = IoError(String)
+
+/// Conversion into `Error`: a function declaring `Throw[Error]` accepts
+/// `Throw[t]` in its body whenever `ToError[t]` holds.
+pub trait ToError[e] {
+  fn to_error(self: e) -> Error
+}
+
+impl ToError[Error] {
+  fn to_error(x) {
+    x
+  }
+}
+
+impl ToError[IoError] {
+  fn to_error(x) {
+    match x {
+      IoError(m) => Error("I/O error: " ++ m),
+    }
+  }
+}
+
+impl ToError[String] {
+  fn to_error(x) {
+    Error(x)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Head-type collection helpers. `map`, `filter`, `fold`, `any`, `all` and
+// `len` resolve by the head type of their first argument (`Array`, `List`,
+// `Option`, `Result`); these are the `List`/`Option`/`Result` versions,
+// also reachable as `list::map`, `option::map`, ...
+
+@total fn list__map(xs: List[a], f: (a) -> b ! e) -> List[b] ! e {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => Cons(f(x), list__map(rest, f)),
+  }
+}
+
+@total fn list__filter(xs: List[a], keep: (a) -> Bool ! e) -> List[a] ! e {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => if keep(x) { Cons(x, list__filter(rest, keep)) } else { list__filter(rest, keep) },
+  }
+}
+
+@total fn list__fold(xs: List[a], init: b, f: (b, a) -> b ! e) -> b ! e {
+  match xs {
+    Nil => init,
+    Cons(x, rest) => list__fold(rest, f(init, x), f),
+  }
+}
+
+@total fn list__any(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
+  match xs {
+    Nil => false,
+    Cons(x, rest) => if p(x) { true } else { list__any(rest, p) },
+  }
+}
+
+@total fn list__all(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
+  match xs {
+    Nil => true,
+    Cons(x, rest) => if p(x) { list__all(rest, p) } else { false },
+  }
+}
+
+@total fn list__len(xs: List[a]) -> Int {
+  match xs {
+    Nil => 0,
+    Cons(_, rest) => 1 + list__len(rest),
+  }
+}
+
+@total fn list__to_array(xs: List[a]) -> Array[a] {
+  list__fold(xs, [], fn(acc, x) { push(acc, x) })
+}
+
+@total fn option__map(o: Option[a], f: (a) -> b ! e) -> Option[b] ! e {
+  match o {
+    None => None,
+    Some(x) => Some(f(x)),
+  }
+}
+
+@total fn option__filter(o: Option[a], keep: (a) -> Bool ! e) -> Option[a] ! e {
+  match o {
+    None => None,
+    Some(x) => if keep(x) { Some(x) } else { None },
+  }
+}
+
+@total fn result__map(r: Result[a, x], f: (a) -> b ! e) -> Result[b, x] ! e {
+  match r {
+    Ok(v) => Ok(f(v)),
+    Err(err) => Err(err),
+  }
+}
+
+/// The elements of an array as a list.
+@total pub fn to_list(xs: Array[a]) -> List[a] {
+  fold(xs, Nil, fn(acc, x) { Cons(x, acc) }) |> list_reverse_onto(Nil)
+}
+
+fn list_reverse_onto(xs: List[a], acc: List[a]) -> List[a] {
+  match xs {
+    Nil => acc,
+    Cons(x, rest) => list_reverse_onto(rest, Cons(x, acc)),
+  }
+}
+
+/// The elements of an array (a copy).
+@total pub fn to_array(xs: Array[a]) -> Array[a] {
+  xs
+}
+
+/// The last element; traps on an empty array (`xs[-1]` in Python).
+@total pub fn last(xs: Array[a]) -> a {
+  xs[len(xs) - 1]
+}
+
+// ---------------------------------------------------------------------------
+// `std::dict` (v0.2a). Key identity is `cmp(a, b) == Equal` (never `==`),
+// so `NaN` keys and `-0.0`/`0.0` behave. `Dict`/`Set` keep insertion order
+// (Python rule: overwriting an equivalent key keeps its position and its
+// original key); `SortedDict`/`SortedSet` keep keys sorted by `cmp`. There
+// is no `Ord[Dict]`.
+
+pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Show, Display)
+
+pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Show, Display)
+
+pub opaque type SortedDict[k, v] = SortedDictRepr(Array[(k, v)]) derive(Eq, Ord, Show, Display)
+
+pub opaque type SortedSet[k] = SortedSetRepr(Array[k]) derive(Eq, Ord, Show, Display)
+
+fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
+  decreases len(es) - i
+{
+  if i >= len(es) {
+    -1
+  } else {
+    let (k2, _) = es[i];
+    match cmp(k2, key) {
+      Equal => i,
+      _ => dict_index_from(es, key, i + 1),
+    }
+  }
+}
+
+fn set_index_from(xs: Array[k], key: k, i: Int) -> Int where Ord[k]
+  decreases len(xs) - i
+{
+  if i >= len(xs) {
+    -1
+  } else {
+    match cmp(xs[i], key) {
+      Equal => i,
+      _ => set_index_from(xs, key, i + 1),
+    }
+  }
+}
+
+@total fn dict__empty() -> Dict[k, v] {
+  DictRepr([])
+}
+
+@total fn dict__insert(d: Dict[k, v], key: k, val: v) -> Dict[k, v] where Ord[k] {
+  let DictRepr(es) = d;
+  let i = dict_index_from(es, key, 0);
+  if i < 0 {
+    DictRepr(push(es, (key, val)))
+  } else {
+    let (k0, _) = es[i];
+    DictRepr(set(es, i, (k0, val)))
+  }
+}
+
+@total fn dict__get(d: Dict[k, v], key: k) -> Option[v] where Ord[k] {
+  let DictRepr(es) = d;
+  let i = dict_index_from(es, key, 0);
+  if i < 0 {
+    None
+  } else {
+    let (_, val) = es[i];
+    Some(val)
+  }
+}
+
+@total fn dict__find_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
+  match dict__get(d, key) {
+    Some(val) => val,
+    None => default,
+  }
+}
+
+@total fn dict__contains(d: Dict[k, v], key: k) -> Bool where Ord[k] {
+  let DictRepr(es) = d;
+  dict_index_from(es, key, 0) >= 0
+}
+
+@total fn dict__remove(d: Dict[k, v], key: k) -> Dict[k, v] where Ord[k] {
+  let DictRepr(es) = d;
+  DictRepr(filter(es, fn(e) {
+    let (k2, _) = e;
+    match cmp(k2, key) {
+      Equal => false,
+      _ => true,
+    }
+  }))
+}
+
+@total fn dict__len(d: Dict[k, v]) -> Int {
+  let DictRepr(es) = d;
+  len(es)
+}
+
+@total fn dict__entries(d: Dict[k, v]) -> Array[(k, v)] {
+  let DictRepr(es) = d;
+  es
+}
+
+@total fn dict__keys(d: Dict[k, v]) -> Array[k] {
+  let DictRepr(es) = d;
+  map(es, fn(e) {
+    let (key, _) = e;
+    key
+  })
+}
+
+@total fn dict__values(d: Dict[k, v]) -> Array[v] {
+  let DictRepr(es) = d;
+  map(es, fn(e) {
+    let (_, val) = e;
+    val
+  })
+}
+
+@total fn dict__from_array(es: Array[(k, v)]) -> Dict[k, v] where Ord[k] {
+  fold(es, DictRepr([]), fn(d, e) {
+    let (key, val) = e;
+    dict__insert(d, key, val)
+  })
+}
+
+@total fn dict__map_values(d: Dict[k, v], f: (v) -> w ! e) -> Dict[k, w] ! e {
+  let DictRepr(es) = d;
+  DictRepr(map(es, fn(entry) {
+    let (key, val) = entry;
+    (key, f(val))
+  }))
+}
+
+@total fn set__empty() -> Set[k] {
+  SetRepr([])
+}
+
+@total fn set__insert(s: Set[k], x: k) -> Set[k] where Ord[k] {
+  let SetRepr(xs) = s;
+  if set_index_from(xs, x, 0) < 0 { SetRepr(push(xs, x)) } else { s }
+}
+
+@total fn set__contains(s: Set[k], x: k) -> Bool where Ord[k] {
+  let SetRepr(xs) = s;
+  set_index_from(xs, x, 0) >= 0
+}
+
+@total fn set__len(s: Set[k]) -> Int {
+  let SetRepr(xs) = s;
+  len(xs)
+}
+
+@total fn set__to_array(s: Set[k]) -> Array[k] {
+  let SetRepr(xs) = s;
+  xs
+}
+
+@total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
+  fold(xs, SetRepr([]), fn(s, x) { set__insert(s, x) })
+}
+
+/// Binary search: the index of `key` (`found`) or where it would go.
+fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where Ord[k]
+  decreases hi - lo
+{
+  if lo >= hi {
+    (false, lo)
+  } else {
+    let mid = lo + quot(hi - lo, 2);
+    match cmp(keys[mid], key) {
+      Equal => (true, mid),
+      Less => sorted_search(keys, key, mid + 1, hi),
+      Greater => sorted_search(keys, key, lo, mid),
+    }
+  }
+}
+
+@total fn insert_at(xs: Array[a], i: Int, x: a) -> Array[a] {
+  tabulate(len(xs) + 1, fn(j) { if j < i { xs[j] } else if j == i { x } else { xs[j - 1] } })
+}
+
+@total fn sdict_keys(es: Array[(k, v)]) -> Array[k] {
+  map(es, fn(e) {
+    let (key, _) = e;
+    key
+  })
+}
+
+@total fn sorted_dict__empty() -> SortedDict[k, v] {
+  SortedDictRepr([])
+}
+
+@total fn sorted_dict__insert(d: SortedDict[k, v], key: k, val: v) -> SortedDict[k, v] where Ord[k] {
+  let SortedDictRepr(es) = d;
+  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es));
+  if found {
+    let (k0, _) = es[i];
+    SortedDictRepr(set(es, i, (k0, val)))
+  } else {
+    SortedDictRepr(insert_at(es, i, (key, val)))
+  }
+}
+
+@total fn sorted_dict__get(d: SortedDict[k, v], key: k) -> Option[v] where Ord[k] {
+  let SortedDictRepr(es) = d;
+  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es));
+  if found {
+    let (_, val) = es[i];
+    Some(val)
+  } else {
+    None
+  }
+}
+
+@total fn sorted_dict__len(d: SortedDict[k, v]) -> Int {
+  let SortedDictRepr(es) = d;
+  len(es)
+}
+
+@total fn sorted_dict__entries(d: SortedDict[k, v]) -> Array[(k, v)] {
+  let SortedDictRepr(es) = d;
+  es
+}
+
+@total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
+  fold(es, SortedDictRepr([]), fn(d, e) {
+    let (key, val) = e;
+    sorted_dict__insert(d, key, val)
+  })
+}
+
+/// The entry with the smallest key.
+@total fn sorted_dict__min_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
+  let SortedDictRepr(es) = d;
+  if len(es) == 0 { None } else { Some(es[0]) }
+}
+
+/// The entry with the largest key.
+@total fn sorted_dict__max_entry(d: SortedDict[k, v]) -> Option[(k, v)] {
+  let SortedDictRepr(es) = d;
+  if len(es) == 0 { None } else { Some(es[len(es) - 1]) }
+}
+
+/// The entries with `lo <= key < hi`, in key order.
+@total fn sorted_dict__range(d: SortedDict[k, v], lo: k, hi: k) -> Array[(k, v)] where Ord[k] {
+  let SortedDictRepr(es) = d;
+  filter(es, fn(e) {
+    let (key, _) = e;
+    match (cmp(key, lo), cmp(key, hi)) {
+      (Less, _) => false,
+      (_, Less) => true,
+      _ => false,
+    }
+  })
+}
+
+@total fn sorted_set__empty() -> SortedSet[k] {
+  SortedSetRepr([])
+}
+
+@total fn sorted_set__insert(s: SortedSet[k], x: k) -> SortedSet[k] where Ord[k] {
+  let SortedSetRepr(xs) = s;
+  let (found, i) = sorted_search(xs, x, 0, len(xs));
+  if found { s } else { SortedSetRepr(insert_at(xs, i, x)) }
+}
+
+@total fn sorted_set__contains(s: SortedSet[k], x: k) -> Bool where Ord[k] {
+  let SortedSetRepr(xs) = s;
+  let (found, _) = sorted_search(xs, x, 0, len(xs));
+  found
+}
+
+@total fn sorted_set__to_array(s: SortedSet[k]) -> Array[k] {
+  let SortedSetRepr(xs) = s;
+  xs
+}
+
+@total fn sorted_set__len(s: SortedSet[k]) -> Int {
+  let SortedSetRepr(xs) = s;
+  len(xs)
+}
+
+@total fn sorted_set__from_array(xs: Array[k]) -> SortedSet[k] where Ord[k] {
+  fold(xs, SortedSetRepr([]), fn(s, x) { sorted_set__insert(s, x) })
+}
+
+// ---------------------------------------------------------------------------
+// `std::fs` (v0.2a). Reading never requires writing. The attenuated
+// directory capabilities `ReadDir`/`WriteDir` are scoped (`ReadDir@s`):
+// `with dir <- fs::open_read_dir("./data");` mints a fresh instance.
+
+/// A read-only directory handle.
+pub cap effect ReadDir {
+  read_at(path: String) -> String,
+  list_at(path: String) -> Array[String],
+}
+
+/// A writable directory handle (create/replace files beneath it).
+pub cap effect WriteDir {
+  write_at(path: String, content: String) -> Unit,
+}
+
+/// Read a whole file as text.
+fn fs__read_text(path: String) -> String ! {FS, Throw[IoError]} {
+  read_file(path)
+}
+
+/// Read a whole file as text, returning I/O failures as values.
+fn fs__try_read_text(path: String) -> Result[String, IoError] ! {FS} {
+  Ok(read_file(path))
+}
+
+// ---------------------------------------------------------------------------
+// `std::runtime_stats`: allocation counters for benchmarks.
+
+fn runtime_stats__reset() -> Unit ! {Console} {
+  bench_reset_stats()
+}
+
+fn runtime_stats__report(label: String) -> Unit ! {Console} {
+  bench_report_stats(label)
 }

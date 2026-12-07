@@ -1,5 +1,6 @@
 // Flagship (d): Forward-mode automatic differentiation via single-parameter traits.
-// One polymorphic `cubic` runs at Int, Dual (exact derivative), and Array[Float] (elementwise).
+// One polymorphic `cubic` runs at Int and Dual (exact derivative). (v0.2a: there is no
+// `Num[Array[a]]`; elementwise array math lives in `array::*`.)
 
 type Dual = Dual(Float, Float)
 
@@ -38,14 +39,12 @@ impl Num[Dual] {
   dx
 }
 
-test "one definition runs at Int, Dual and Array[Float]" {
+test "one definition runs at Int and Dual" {
   assert cubic(3) == 18;
-  assert approx(deriv(cubic, 2.0), 8.0, 1e-6);
-  assert cubic([1.0, 2.0, 3.0]) == [0.0, 4.0, 18.0]
+  assert approx(deriv(cubic, 2.0), 8.0, 1e-6)
 }
 
 fn main() -> Unit ! {Console} {
   println("cubic(3) = " ++ show(cubic(3)));
-  println("d/dx (x^3 - x^2) at x=2 = " ++ show(deriv(cubic, 2.0)));
-  println("cubic([1.0, 2.0, 3.0]) = " ++ show(cubic([1.0, 2.0, 3.0])))
+  println("d/dx (x^3 - x^2) at x=2 = " ++ show(deriv(cubic, 2.0)))
 }

@@ -808,10 +808,11 @@ fn kitchen_sink_formats_canonically_with_comments() {
 }
 
 #[test]
-fn new_forms_are_clean_unsupported_errors_until_their_wave() {
+fn new_forms_check_and_are_clean_unsupported_runtime_errors_until_wave_3() {
+    // Wave 2B lifted the checker gates; only `spec` contracts stay gated.
     let c = driver::check_str("sink.ker", KITCHEN_SINK);
     let codes: Vec<&str> = c.user_diagnostics().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
-    assert!(codes.contains(&"E_UNSUPPORTED_V02A"), "{}", c.render());
+    assert!(codes.contains(&"E_UNSUPPORTED_V02A"), "`spec requires` is still gated:\n{}", c.render());
     for (src, what) in [
         ("fn f(xs) { for x in xs { x }; 0 }", "`for`"),
         ("fn f() { var x = 1; x += 1; x }", "`var`"),
@@ -824,14 +825,9 @@ fn new_forms_are_clean_unsupported_errors_until_their_wave() {
         ("fn f((a, b): (Int, Int)) -> Int { a + b }", "destructuring"),
     ] {
         let c = driver::check_str("gate.ker", src);
-        assert!(
-            c.user_diagnostics().any(|d| d.code == "E_UNSUPPORTED_V02A"),
-            "{} ({}) should be E_UNSUPPORTED_V02A:\n{}",
-            src,
-            what,
-            c.render()
-        );
-        // Never lowered: the program has errors.
-        assert!(ker::lower::lower_program(&c).is_err());
+        assert!(c.ok(), "{} ({}) should check:\n{}", src, what, c.render());
+        // The evaluator support lands in Wave 3: lowering refuses cleanly.
+        let errs = ker::lower::lower_program(&c).expect_err(what);
+        assert!(errs.iter().any(|d| d.code == "E_UNSUPPORTED_RUNTIME"), "{} ({}): {:?}", src, what, errs.iter().map(|d| &d.code).collect::<Vec<_>>());
     }
 }

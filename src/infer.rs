@@ -20,6 +20,30 @@ pub struct Inst {
     pub ty: Ty,
 }
 
+/// How a receiver dot-call `x.f(args)` was resolved (PLAN_V1 §2.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DotCall {
+    /// `f` names a function `Type::f(x, args)` (or a `std` head-type
+    /// function) taking the receiver first.
+    Fn(ValueRef),
+    /// `f` is a trait method on the receiver's head type.
+    Method(TraitId, u32),
+}
+
+/// A type's `invariant` / `spec invariant` clause, checked as a pure `Bool`
+/// with the fields in scope.
+#[derive(Clone, Debug)]
+pub struct InvariantInfo {
+    pub type_id: TypeId,
+    pub expr: NodeId,
+    /// `spec invariant`: checked in test/debug builds, erased in release,
+    /// never assumed.
+    pub spec: bool,
+    /// O(1) and non-recursive (no loops, lambdas or calls to recursive
+    /// definitions), so it can be checked at every construction.
+    pub cheap: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Target {
     Value(ValueRef),
@@ -76,6 +100,23 @@ pub struct Typed {
     /// Call expression → labels contracted at the call site (`Dup[L]`:
     /// the instantiated row repeats a label the ambient row has once).
     pub dups: HashMap<NodeId, Vec<String>>,
+    /// `{ x = e }` expressions that assign the in-scope `var` `x`.
+    pub brace_eq_assigns: HashSet<NodeId>,
+    /// Fable Twist B: what crosses each `with` continuation (keyed by the
+    /// `with` call expression id). Absent: nothing crosses (pure fast path).
+    pub with_crossings: HashMap<NodeId, WithCrossing>,
+    /// Handlers whose `state` is a clause-scoped `var` (`resume(v)` takes
+    /// only the result), keyed by the `handle` expression id.
+    pub state_var_handlers: HashSet<NodeId>,
+    /// Fable Twist C: call expression → error types `t` of `Throw[t]`
+    /// labels converted to the declared `Throw[Error]` through `ToError[t]`.
+    pub throw_conversions: HashMap<NodeId, Vec<Ty>>,
+    /// Receiver dot-calls `x.f(args)` (call expression id) that are not
+    /// field reads.
+    pub dot_calls: HashMap<NodeId, DotCall>,
+    pub invariants: Vec<InvariantInfo>,
+    /// `for` loops (expression id) → the element type.
+    pub for_items: HashMap<NodeId, Ty>,
     pub subst: Subst,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -203,11 +244,71 @@ fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec<Ty>> {
     if !r.modules[r.trait_(tr).module].is_std() && !r.trait_(tr).structural {
         return None;
     }
+    let std_adt = std_adt_name(r, ty);
     match (name, ty) {
+        ("Iterable", Ty::Con(TyCon::Array | TyCon::Map, _)) => Some(vec![]),
+        ("Iterable", _) if matches!(std_adt, Some("List" | "Dict" | "Set" | "SortedDict" | "SortedSet")) => Some(vec![]),
+        ("Iterator", Ty::Con(TyCon::Adt(_), _)) if std_adt == Some("Cursor") => Some(vec![]),
+        ("Index" | "IndexSet", Ty::Con(TyCon::Array | TyCon::Map, _)) => Some(vec![]),
+        ("Index" | "IndexSet", _) if matches!(std_adt, Some("Dict" | "SortedDict")) => Some(vec![]),
         ("Num", Ty::Con(TyCon::Int | TyCon::Float, _)) => Some(vec![]),
         ("Real", Ty::Con(TyCon::Float, _)) => Some(vec![]),
         ("Concat", Ty::Con(TyCon::String, _)) => Some(vec![]),
         ("Concat", Ty::Con(TyCon::Array, _)) => Some(vec![]),
+        _ => None,
+    }
+}
+
+/// `std` functions that dispatch on the head type of their first argument
+/// (`map(xs, f)` on a `List` is `list::map(xs, f)`).
+const HEAD_REDIRECTS: [&str; 8] = ["map", "filter", "fold", "any", "all", "len", "to_array", "to_list"];
+
+/// The name of a `std` data type at the head of `ty`.
+fn std_adt_name<'a>(r: &'a Resolved, ty: &Ty) -> Option<&'a str> {
+    match ty {
+        Ty::Con(TyCon::Adt(tid), _) if r.modules[r.ty(*tid).module].is_std() => Some(r.ty(*tid).name.as_str()),
+        _ => None,
+    }
+}
+
+/// Associated types of the built-in instances: `Iterable` (`Item`, `Iter`),
+/// `Iterator` (`Item`) and `Index` (`Key`, `Val`).
+fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> Option<Ty> {
+    let ti = r.trait_(tr);
+    if !r.modules[ti.module].is_std() {
+        return None;
+    }
+    let std_adt = std_adt_name(r, ty);
+    let args: &[Ty] = match ty {
+        Ty::Con(_, a) => a,
+        _ => &[],
+    };
+    let pair = || Ty::Tuple(vec![args[0].clone(), args[1].clone()]);
+    match (ti.name.as_str(), name) {
+        ("Iterable", "Item") => match (ty, std_adt) {
+            (Ty::Con(TyCon::Array, _), _) | (_, Some("List" | "Set" | "SortedSet")) => Some(args[0].clone()),
+            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(pair()),
+            _ => None,
+        },
+        ("Iterable", "Iter") => {
+            builtin_instance(r, tr, ty)?;
+            let cursor = r.types.iter().find(|t| t.name == "Cursor" && r.modules[t.module].is_std())?;
+            Some(Ty::Con(TyCon::Adt(cursor.id), vec![ty.clone()]))
+        }
+        ("Iterator", "Item") if std_adt == Some("Cursor") => {
+            let it = r.trait_named("Iterable")?;
+            builtin_assoc(r, it, "Item", &args[0])
+        }
+        ("Index" | "IndexSet", "Key") => match (ty, std_adt) {
+            (Ty::Con(TyCon::Array, _), _) => Some(Ty::int()),
+            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(args[0].clone()),
+            _ => None,
+        },
+        ("Index" | "IndexSet", "Val") => match (ty, std_adt) {
+            (Ty::Con(TyCon::Array, _), _) => Some(args[0].clone()),
+            (Ty::Con(TyCon::Map, _), _) | (_, Some("Dict" | "SortedDict")) => Some(args[1].clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -227,6 +328,8 @@ enum EffCtx {
 #[derive(Clone, Debug)]
 enum Origin {
     BinOp { op: BinOp, expr: Span, lhs: Span, rhs: Span },
+    /// A compound assignment `x op= v`.
+    Compound { op: BinOp, span: Span },
     Use(String),
     Bound,
 }
@@ -385,6 +488,26 @@ pub struct Infer<'r> {
     /// Restrict `Flex` type expressions to type variables already in scope
     /// (local annotations: `_` asks for inference).
     strict_tvs: bool,
+    // v0.2a surface.
+    /// Return types of the enclosing functions and lambdas (innermost last).
+    ret_stack: Vec<Ty>,
+    /// `where Tr[c, Item = T]`: associated-type equalities the current
+    /// definition may assume.
+    assoc_givens: Vec<(TraitId, Ty, String, Ty)>,
+    /// Abstract associated types of rigid variables (`c::Item`).
+    assoc_skolems: HashMap<(TraitId, u32, String), Ty>,
+    /// Projection skolems minted while reading a signature (their
+    /// `AssocEq` predicates join the definition's scheme).
+    proj_log: Vec<Pred>,
+    /// Associated-type goals stuck on a unification variable.
+    assoc_deferred: Vec<(Pred, Span, SourceId)>,
+    /// The call being collected calls a local function.
+    flex_local: bool,
+    /// Trait → its associated types (own, then supertraits') in the order of
+    /// their `Gen` slots (after the trait parameter) in method schemes.
+    trait_assoc: HashMap<TraitId, Vec<(String, TraitId)>>,
+    /// `type Item = T` in an impl, over the impl head's `Gen` variables.
+    impl_assoc: HashMap<(ImplId, String), Ty>,
 }
 
 pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
@@ -422,15 +545,28 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         total: false,
         needs_div: HashSet::new(),
         strict_tvs: false,
+        ret_stack: Vec::new(),
+        assoc_givens: Vec::new(),
+        assoc_skolems: HashMap::new(),
+        proj_log: Vec::new(),
+        assoc_deferred: Vec::new(),
+        flex_local: false,
+        trait_assoc: HashMap::new(),
+        impl_assoc: HashMap::new(),
     };
+    inf.out.brace_eq_assigns = r.brace_eq_assigns.clone();
+    inf.out.with_crossings = r.with_crossings.clone();
+    inf.out.state_var_handlers = r.state_var_handlers.clone();
     inf.init_tables();
     inf.check_coherence();
+    inf.check_supertrait_impls();
     for scc in &r.graph.sccs {
         let members: Vec<DefId> = scc.iter().copied().filter(|d| r.def(*d).kind.is_value()).collect();
         if !members.is_empty() {
             inf.infer_scc(&members);
         }
     }
+    inf.check_defaults_and_invariants();
     inf.finish_program();
     inf.report_too_large(None);
     let mut out = inf.out;
@@ -557,13 +693,36 @@ impl<'r> Infer<'r> {
                 .collect();
             self.out.builtin_schemes.push(Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty });
         }
+        // Associated types: the trait's own, then its supertraits'.
+        for t in &r.traits {
+            let mut v: Vec<(String, TraitId)> = t.assoc_types.iter().map(|n| (n.clone(), t.id)).collect();
+            for st in r.all_supertraits(t.id) {
+                for n in &r.trait_(st).assoc_types {
+                    if !v.iter().any(|(x, _)| x == n) {
+                        v.push((n.clone(), st));
+                    }
+                }
+            }
+            self.trait_assoc.insert(t.id, v);
+        }
         // Trait methods.
         for t in &r.traits {
+            let assoc = self.trait_assoc.get(&t.id).cloned().unwrap_or_default();
             for (i, m) in t.methods.iter().enumerate() {
                 let mut scope: HashMap<String, Ty> = HashMap::new();
                 let mut names = vec![t.param.clone()];
                 let mut kinds = vec![Kind::Type];
                 scope.insert(t.param.clone(), Ty::Gen(0));
+                // Associated types (`Item`) are scheme variables tied to the
+                // trait parameter by `AssocEq` (slots 1..=n).
+                let mut preds = Vec::new();
+                for (n, owner) in &assoc {
+                    let g = Ty::Gen(names.len() as u32);
+                    scope.insert(n.clone(), g.clone());
+                    preds.push(Pred::AssocEq(*owner, Ty::Gen(0), n.clone(), g));
+                    names.push(n.clone());
+                    kinds.push(Kind::Type);
+                }
                 // Method-level variables may appear anywhere in the
                 // signature (parameters, result or effect row); each is
                 // quantified with the kind of its position.
@@ -591,7 +750,7 @@ impl<'r> Infer<'r> {
                 if !m.attrs.iter().any(|a| a.kind == AttrKind::Total) {
                     row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
                 }
-                self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], preds: vec![], ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
+                self.out.method_schemes.insert((t.id, i as u32), Scheme { kinds, names, bounds: vec![(t.id, Ty::Gen(0))], preds, ty: Ty::Fn(params, Box::new(ret), Box::new(row)) });
             }
         }
         // Impl heads.
@@ -612,6 +771,10 @@ impl<'r> Infer<'r> {
                         Some((t, self.texpr_in(&b.ty, imp.module, &mut scope, Mode::Fixed)))
                     })
                     .collect();
+                for (n, te, _) in &decl.assoc_types {
+                    let t = self.texpr_in(te, imp.module, &mut scope, Mode::Fixed);
+                    self.impl_assoc.insert((imp.id, n.clone()), t);
+                }
                 self.out.impl_heads.insert(imp.id, Scheme { kinds: vec![Kind::Type; names.len()], names, bounds, preds: vec![], ty: head });
             }
         }
@@ -727,6 +890,289 @@ impl<'r> Infer<'r> {
     fn instantiate_scheme_plain(&mut self, sc: &Scheme) -> Ty {
         let args: Vec<Ty> = sc.kinds.iter().map(|k| self.s.fresh(*k)).collect();
         sc.ty.instantiate(&args)
+    }
+
+    // -----------------------------------------------------------------------
+    // Associated types and supertraits
+
+    /// The trait whose associated type `name` a projection on `subj` means:
+    /// one the definition's bounds mention, else any trait declaring it.
+    fn assoc_owner(&self, subj: &Ty, name: &str) -> Option<TraitId> {
+        let r = self.r;
+        let declares = |t: TraitId| self.trait_assoc.get(&t).and_then(|v| v.iter().find(|(n, _)| n == name).map(|(_, o)| *o));
+        for (t, g) in &self.givens {
+            if self.s.zonk(g) == self.s.zonk(subj) {
+                if let Some(o) = declares(*t) {
+                    return Some(o);
+                }
+            }
+        }
+        r.traits.iter().find(|t| t.assoc_types.iter().any(|n| n == name)).map(|t| t.id)
+    }
+
+    /// `c::Item` in a signature.
+    fn projection(&mut self, subj: &Ty, name: &str, span: Span) -> Ty {
+        let Some(tr) = self.assoc_owner(subj, name) else {
+            let msg = format!("No trait declares an associated type named `{}`.", name);
+            self.error("E_UNKNOWN_ASSOC_TYPE", span, msg);
+            return Ty::Error;
+        };
+        match self.s.zonk(subj) {
+            Ty::Rigid(v) => {
+                let t = self.assoc_skolem(tr, v, name);
+                self.proj_log.push(Pred::AssocEq(tr, subj.clone(), name.to_string(), t.clone()));
+                t
+            }
+            Ty::Var(_) => {
+                let out = self.s.fresh_ty();
+                self.proj_log.push(Pred::AssocEq(tr, subj.clone(), name.to_string(), out.clone()));
+                out
+            }
+            _ => {
+                self.error("E_UNSUPPORTED_V02A", span, "An associated-type projection like `c::Item` can only appear in a function signature, on one of its type variables.");
+                Ty::Error
+            }
+        }
+    }
+
+    /// The abstract associated type `name` of the rigid variable `v`.
+    fn assoc_skolem(&mut self, tr: TraitId, v: u32, name: &str) -> Ty {
+        let key = (tr, v, name.to_string());
+        if let Some(t) = self.assoc_skolems.get(&key) {
+            return t.clone();
+        }
+        let shown = format!("{}::{}", self.show(&Ty::Rigid(v)), name);
+        let t = self.s.fresh_rigid(&shown, Kind::Type);
+        self.assoc_skolems.insert(key, t.clone());
+        t
+    }
+
+    /// The associated type `name` of the instance of `tr` for the concrete
+    /// type `ty`.
+    fn assoc_type(&mut self, tr: TraitId, ty: &Ty, name: &str) -> Option<Ty> {
+        let r = self.r;
+        if let Some(t) = builtin_assoc(r, tr, name, ty) {
+            return Some(t);
+        }
+        for imp in &r.impls {
+            if imp.trait_id != Some(tr) {
+                continue;
+            }
+            let Some(head) = self.out.impl_heads.get(&imp.id).cloned() else { continue };
+            let args: Vec<Ty> = head.kinds.iter().map(|k| self.s.fresh(*k)).collect();
+            let h = head.ty.instantiate(&args);
+            let saved = self.s.clone();
+            if self.s.unify(&h, ty).is_ok() {
+                return self.impl_assoc.get(&(imp.id, name.to_string())).map(|a| a.instantiate(&args));
+            }
+            self.s = saved;
+        }
+        None
+    }
+
+    /// Solve `AssocEq(tr, subj, name, out)`; `false` while `subj` is still a
+    /// unification variable.
+    fn solve_assoc(&mut self, tr: TraitId, subj: &Ty, name: &str, out: &Ty, span: Span) -> bool {
+        let z = self.s.zonk(subj);
+        match &z {
+            Ty::Var(_) => false,
+            Ty::Error => true,
+            Ty::Rigid(v) => {
+                let given = self.assoc_givens.iter().find(|(t, s, n, _)| *t == tr && self.s.zonk(s) == z && n == name).map(|g| g.3.clone());
+                let t = match given {
+                    Some(t) => t,
+                    None => self.assoc_skolem(tr, *v, name),
+                };
+                self.unify_at(&t, out, span);
+                true
+            }
+            _ => {
+                if let Some(t) = self.assoc_type(tr, &z, name) {
+                    self.unify_at(&t, out, span);
+                }
+                true
+            }
+        }
+    }
+
+    /// Retry associated-type goals that were stuck on unification variables.
+    fn retry_assoc(&mut self) {
+        let goals = std::mem::take(&mut self.assoc_deferred);
+        for (p, span, src) in goals {
+            if let Pred::AssocEq(tr, subj, n, out) = &p {
+                let saved = self.source;
+                self.source = src;
+                if !self.solve_assoc(*tr, subj, n, out, span) {
+                    self.assoc_deferred.push((p.clone(), span, src));
+                }
+                self.source = saved;
+            }
+        }
+    }
+
+    /// Default method bodies, checked once and generically (against a
+    /// rigid trait parameter whose only instance is the trait itself), and
+    /// type invariants (pure `Bool` expressions with the fields in scope).
+    fn check_defaults_and_invariants(&mut self) {
+        let r = self.r;
+        for t in &r.traits {
+            let Some(td) = t.def else { continue };
+            let ItemKind::Trait(decl) = &r.item(td).kind else { continue };
+            for (mi, op) in decl.methods.iter().enumerate() {
+                let Some(body) = &op.default_body else { continue };
+                let Some(ms) = self.out.method_schemes.get(&(t.id, mi as u32)).cloned() else { continue };
+                self.enter_def(td);
+                let head = self.s.fresh_rigid(&t.param, Kind::Type);
+                let Ty::Rigid(hv) = head else { continue };
+                let assoc = self.trait_assoc.get(&t.id).cloned().unwrap_or_default();
+                let mut args = vec![head.clone()];
+                for (n, owner) in &assoc {
+                    args.push(self.assoc_skolem(*owner, hv, n));
+                }
+                for i in args.len()..ms.kinds.len() {
+                    args.push(self.s.fresh_rigid(&ms.names[i], ms.kinds[i]));
+                }
+                let Ty::Fn(params, ret, row) = ms.ty.instantiate(&args) else { continue };
+                self.givens = self.with_supers(vec![(t.id, head.clone())]);
+                self.total = op.attrs.iter().any(|a| a.kind == AttrKind::Total);
+                self.div_infer = false;
+                self.ambient = *row;
+                self.ctx.push(EffCtx::Fn { name: op.name.clone(), ret_end: None, row: op.row.clone(), local: false });
+                let ids = r.default_params.get(&(t.id, mi as u32)).cloned().unwrap_or_default();
+                for ((id, (n, _)), pt) in ids.iter().zip(&op.params).zip(&params) {
+                    self.bind(*id, n, pt.clone());
+                }
+                self.ret_stack.push((*ret).clone());
+                self.block(body, Some(&ret));
+                self.ret_stack.pop();
+                self.resolve_tail_goals();
+                self.check_pending_preds();
+                self.finish_scc(&[]);
+                self.total = false;
+            }
+        }
+        for ti in &r.types {
+            let Some(d) = ti.def else { continue };
+            let invs = match &r.item(d).kind {
+                ItemKind::Type(t) => &t.invariants,
+                ItemKind::Struct(st) => &st.invariants,
+                _ => continue,
+            };
+            if invs.is_empty() {
+                continue;
+            }
+            self.enter_def(d);
+            let rig: Vec<Ty> = ti.params.iter().zip(&ti.param_kinds).map(|(p, k)| self.s.fresh_rigid(p, *k)).collect();
+            if let [c] = ti.ctors.as_slice() {
+                let ftys = self.fields_of(*c, &rig);
+                let names = r.ctor(*c).field_names.clone().unwrap_or_default();
+                for (i, n) in names.iter().enumerate() {
+                    if let (Some(id), Some(ft)) = (r.field_binders.get(&(*c, i)), ftys.get(i)) {
+                        self.bind(*id, n, ft.clone());
+                    }
+                }
+            }
+            // Pure and total, like contracts and assertions.
+            self.ambient = Ty::RowEmpty;
+            self.ctx.push(EffCtx::Assert);
+            for inv in invs {
+                self.expr(&inv.expr, Some(&Ty::bool()));
+                let cheap = self.invariant_cheap(&inv.expr);
+                if !inv.is_spec && !cheap {
+                    let msg = "An `invariant` is checked whenever a value is built (in release builds too), so it must be O(1) and non-recursive: no loops, lambdas, handlers or calls to recursive functions.";
+                    self.error("E_INVARIANT_NOT_O1", inv.expr.span, msg).hint = Some("Use `spec invariant` for a property checked only in test/debug builds (and never assumed).".into());
+                }
+                self.out.invariants.push(InvariantInfo { type_id: ti.id, expr: inv.expr.id, spec: inv.is_spec, cheap });
+            }
+            self.ctx.pop();
+            self.resolve_tail_goals();
+            self.check_pending_preds();
+            self.finish_scc(&[]);
+        }
+    }
+
+    /// O(1) and non-recursive: no loops, lambdas, handlers, local functions
+    /// or calls to recursive definitions.
+    fn invariant_cheap(&self, e: &Expr) -> bool {
+        let r = self.r;
+        let mut cheap = true;
+        crate::totality::visit_expr(e, &mut |x| match &x.kind {
+            ExprKind::For { .. } | ExprKind::While { .. } | ExprKind::Lambda(..) | ExprKind::Handle(..) => cheap = false,
+            ExprKind::Block(b) if b.stmts.iter().any(|s| matches!(s, Stmt::Fn(_))) => cheap = false,
+            ExprKind::Var(_) => {
+                if let Some(Res::Value(ValueRef::Def(d))) = r.res.get(&x.id) {
+                    let scc = &r.graph.sccs[r.graph.scc_of[d.index()]];
+                    if scc.len() > 1 || r.graph.edges[d.index()].contains(d) {
+                        cheap = false;
+                    }
+                }
+            }
+            _ => {}
+        });
+        cheap
+    }
+
+    /// Givens closed under supertraits (`IndexSet[c]` gives `Index[c]`).
+    fn with_supers(&self, givens: Vec<(TraitId, Ty)>) -> Vec<(TraitId, Ty)> {
+        let mut out = givens.clone();
+        for (t, ty) in givens {
+            for st in self.r.all_supertraits(t) {
+                if !out.iter().any(|(x, y)| *x == st && *y == ty) {
+                    out.push((st, ty.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Is there any instance of `tr` that could answer for `ty`?
+    fn has_instance(&mut self, tr: TraitId, ty: &Ty) -> bool {
+        let r = self.r;
+        if r.trait_(tr).structural || builtin_instance(r, tr, &self.s.zonk(ty)).is_some() {
+            return true;
+        }
+        for imp in &r.impls {
+            if imp.trait_id != Some(tr) {
+                continue;
+            }
+            let Some(head) = self.out.impl_heads.get(&imp.id).cloned() else { continue };
+            let h = self.instantiate_scheme_plain(&head);
+            let saved = self.s.clone();
+            let ok = self.s.unify(&h, ty).is_ok();
+            self.s = saved;
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `impl IndexSet[T]` needs `Index[T]` (every supertrait) too.
+    fn check_supertrait_impls(&mut self) {
+        let r = self.r;
+        for imp in &r.impls {
+            let Some(tr) = imp.trait_id else { continue };
+            let supers = r.all_supertraits(tr);
+            if supers.is_empty() {
+                continue;
+            }
+            let Some(head) = self.out.impl_heads.get(&imp.id).cloned() else { continue };
+            let h = self.instantiate_scheme_plain(&head);
+            for st in supers {
+                if !self.has_instance(st, &h) {
+                    self.source = r.def(imp.def).source;
+                    let msg = format!(
+                        "`{}` requires `{}` (its supertrait), but there is no `impl {}[{}]`.",
+                        r.trait_(tr).name,
+                        r.trait_(st).name,
+                        r.trait_(st).name,
+                        self.show(&h)
+                    );
+                    let span = r.def(imp.def).span;
+                    self.error("E_MISSING_SUPERTRAIT_IMPL", span, msg).hint = Some(format!("Add `impl {}[...]` for this type first.", r.trait_(st).name));
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -889,6 +1335,13 @@ impl<'r> Infer<'r> {
                         let body = al.ty.clone();
                         let am = al.module;
                         self.texpr_depth(&body, am, &mut inner, Mode::Fixed, depth + 1)
+                    }
+                    // An associated type inside its trait (`Item`).
+                    None if path.qual.is_empty() && args.is_empty() && scope.contains_key(&path.name) => scope[&path.name].clone(),
+                    // A projection `c::Item` on a type variable.
+                    None if path.qual.len() == 1 && args.is_empty() && scope.contains_key(&path.qual[0]) => {
+                        let subj = scope[&path.qual[0]].clone();
+                        self.projection(&subj, &path.name, *span)
                     }
                     None => Ty::Error,
                 }
@@ -1064,6 +1517,8 @@ impl<'r> Infer<'r> {
         self.givens.clear();
         self.scope.clear();
         self.ctx.clear();
+        self.ret_stack.clear();
+        self.assoc_givens.clear();
     }
 
     fn prepare(&mut self, d: DefId) {
@@ -1119,6 +1574,14 @@ impl<'r> Infer<'r> {
                             TypeExpr::Var(name, _) if general && scope.contains_key(name) => scope[name].clone(),
                             _ => self.texpr_in(&b.ty, m, &mut scope, mode),
                         };
+                        // `Iterable[c, Item = Int]`: associated-type equalities.
+                        for (n, te, _) in &b.assoc_eqs {
+                            let owner = self.trait_assoc.get(&tr).and_then(|v| v.iter().find(|(x, _)| x == n).map(|(_, o)| *o));
+                            let et = self.texpr_in(te, m, &mut scope, mode);
+                            if let Some(o) = owner {
+                                preds.push(Pred::AssocEq(o, t.clone(), n.clone(), et));
+                            }
+                        }
                         if let Some(bp) = r.trait_(tr).builtin_pred {
                             preds.push(builtin_pred(bp, t));
                         } else if rigid {
@@ -1126,6 +1589,12 @@ impl<'r> Infer<'r> {
                         } else {
                             wanted_bounds.push((tr, t, b.span));
                         }
+                    }
+                }
+                // Projections (`c::Item`) read from the signature.
+                for p in std::mem::take(&mut self.proj_log) {
+                    if !preds.contains(&p) {
+                        preds.push(p);
                     }
                 }
                 let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
@@ -1138,7 +1607,11 @@ impl<'r> Infer<'r> {
                             }
                         }
                     });
-                    for (_, t) in &givens {
+                    let pred_tys: Vec<Ty> = preds.iter().flat_map(|p| match p {
+                        Pred::AssocEq(_, a, _, b) => vec![a.clone(), b.clone()],
+                        other => vec![other.subject().clone()],
+                    }).collect();
+                    for t in givens.iter().map(|(_, t)| t).chain(pred_tys.iter()) {
                         t.walk(&mut |x| {
                             if let Ty::Rigid(_) = x {
                                 if !rigid_vars.contains(x) {
@@ -1179,7 +1652,18 @@ impl<'r> Infer<'r> {
                         // body against skolems, and quantify them in the
                         // method's scheme after the impl head's variables.
                         let mut args = vec![head.clone()];
-                        for i in 1..ms.kinds.len() {
+                        // Associated types: the impl's `type Item = ...` (or,
+                        // for a supertrait's, that instance's).
+                        let assoc = self.trait_assoc.get(&imp.trait_id.unwrap()).cloned().unwrap_or_default();
+                        for (n, owner) in &assoc {
+                            let own = self.impl_assoc.get(&(imp.id, n.clone())).map(|t| t.instantiate(&rigid_vars));
+                            let t = match own {
+                                Some(t) => t,
+                                None => self.assoc_type(*owner, &head, n).unwrap_or(Ty::Error),
+                            };
+                            args.push(t);
+                        }
+                        for i in (1 + assoc.len())..ms.kinds.len() {
                             let v = self.s.fresh_rigid(&ms.names[i], ms.kinds[i]);
                             rigid_vars.push(v.clone());
                             args.push(v);
@@ -1264,8 +1748,16 @@ impl<'r> Infer<'r> {
                 let f = r.fn_decl(d).unwrap();
                 let Some(sig) = self.sigs.get(&d).cloned() else { return };
                 self.tvs = sig.scope.clone();
-                self.givens = sig.givens.clone();
+                self.givens = self.with_supers(sig.givens.clone());
                 self.pred_givens = sig.preds.clone();
+                self.assoc_givens = sig
+                    .preds
+                    .iter()
+                    .filter_map(|p| match p {
+                        Pred::AssocEq(t, a, n, b) => Some((*t, a.clone(), n.clone(), b.clone())),
+                        _ => None,
+                    })
+                    .collect();
                 self.div_infer = sig.div_infer;
                 self.total = sig.total;
                 for (tr, t, span) in &sig.wanted_bounds {
@@ -1331,6 +1823,14 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// A destructuring parameter: it must be irrefutable (`E_REFUTABLE_PARAM`).
+    fn param_pat(&mut self, pat: &'r Pat, t: &Ty) {
+        self.pat(pat, t);
+        if !pat.is_irrefutable_syntax() {
+            self.irrefutable.push(PendingIrrefutable { pat, ty: t.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "parameter" });
+        }
+    }
+
     fn bind(&mut self, id: NodeId, name: &str, t: Ty) {
         self.out.binder_types.insert(id, t);
         self.scope.push((id, name.to_string()));
@@ -1342,7 +1842,7 @@ impl<'r> Infer<'r> {
         for (p, t) in f.params.iter().zip(params) {
             self.bind(p.id, &p.name, t.clone());
             if let Some(pat) = &p.pat {
-                self.pat(pat, t);
+                self.param_pat(pat, t);
             }
         }
         if let Some(reason) = self.div.get(&key) {
@@ -1370,7 +1870,9 @@ impl<'r> Infer<'r> {
             self.ctx.pop();
             self.ambient = saved;
         }
+        self.ret_stack.push(ret.clone());
         self.block(&f.body, Some(ret));
+        self.ret_stack.pop();
         self.scope.truncate(mark);
     }
 
@@ -1513,7 +2015,18 @@ impl<'r> Infer<'r> {
         if self.collectors.is_empty() {
             return;
         }
-        let (labels, tail) = self.s.zonk(row).row_parts();
+        let (labels, mut tail) = self.s.zonk(row).row_parts();
+        // `OneShot` tail closure: a local closure's still-flexible latent row
+        // called inside a one-shot region performs only the labels it has
+        // now; it may not absorb the ambient row (which can hold `multi`
+        // effects handled further out).
+        if let (Ty::Var(v), true) = (&tail, self.flex_local) {
+            let (_, amb_tail) = self.s.zonk(&self.ambient).row_parts();
+            if amb_tail != tail {
+                self.s.bind_var(*v, Ty::RowEmpty);
+                tail = Ty::RowEmpty;
+            }
+        }
         for c in self.collectors.iter_mut() {
             let inner: Vec<&String> = self.handled[c.depth.min(self.handled.len())..].iter().collect();
             for (l, _) in &labels {
@@ -1539,6 +2052,8 @@ impl<'r> Infer<'r> {
         let mut consumed = vec![false; al.len()];
         let mut missing = Vec::new();
         let mut dups = Vec::new();
+        let throw_label = self.throw_label();
+        let error_ty = self.std_type("Error").map(|t| Ty::Con(TyCon::Adt(t), vec![]));
         for (l, args) in &cl {
             let args: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
             if l == DIVERGE {
@@ -1579,6 +2094,17 @@ impl<'r> Infer<'r> {
                                 }
                             }
                         }
+                    }
+                    continue;
+                }
+                // Fable Twist C: `Throw[t]` where the ambient row declares
+                // `Throw[Error]` converts through `ToError[t]`.
+                if Some(l) == throw_label.as_ref() && args.len() == 1 && error_ty.is_some() && cands.iter().any(|j| al[*j].1.len() == 1 && self.s.zonk(&al[*j].1[0]) == *error_ty.as_ref().unwrap()) {
+                    if let Some(te) = self.r.trait_named("ToError") {
+                        self.wanted.push(Wanted { tr: te, ty: args[0].clone(), span, source: self.source, origin: Origin::Use("converting to the declared `Throw[Error]`".into()) });
+                    }
+                    if let Some(id) = call {
+                        self.out.throw_conversions.entry(id).or_default().push(args[0].clone());
                     }
                     continue;
                 }
@@ -1916,6 +2442,12 @@ impl<'r> Infer<'r> {
                 let (callee, args) = e.call_parts().unwrap();
                 self.call(e, callee, &args, expected)
             }
+            ExprKind::Binary(BinOp::Pipe, lhs, rhs) if r.pipe_placeholders.contains(&e.id) => {
+                // `x |> f(a, _)` is `f(a, x)`.
+                let ExprKind::Call(f, a) = &rhs.kind else { return Ty::Error };
+                let args: Vec<&'r Expr> = a.iter().map(|x| if matches!(x.kind, ExprKind::Placeholder) { &**lhs } else { x }).collect();
+                self.call(e, f, &args, expected)
+            }
             ExprKind::Binary(BinOp::Pipe, ..) => {
                 let (callee, args) = e.call_parts().unwrap();
                 self.call(e, callee, &args, expected)
@@ -1925,41 +2457,9 @@ impl<'r> Infer<'r> {
                 if let Ty::Con(TyCon::Cap(eff), cargs) = self.s.shallow(&bt) {
                     return self.cap_op(eff, &cargs, name, *nspan, e);
                 }
-                let ft = self.s.fresh_ty();
-                let rest = self.s.fresh_rrow();
-                let want = Ty::Record(Box::new(Ty::RowExt(field_label(name), vec![ft.clone()], Box::new(rest))));
-                if self.s.unify(&want, &bt).is_err() {
-                    let bz = self.s.zonk(&bt);
-                    let shown = self.show(&bt);
-                    let msg = match &bz {
-                        Ty::Record(_) => format!("This record has no field `{}`. Its type is `{}`.", name, shown),
-                        _ => format!("`.{}` needs a record, but this is `{}`.", name, shown),
-                    };
-                    let mut d = Diagnostic::error("E_RECORD_FIELD", self.source, *nspan, msg);
-                    if let Ty::Record(row) = &bz {
-                        let fields: Vec<String> = row.row_parts().0.into_iter().map(|(l, _)| label_display(&l).to_string()).collect();
-                        if let Some(s) = suggest(name, fields.iter()) {
-                            d.hint = Some(format!("Did you mean `{}`?", s));
-                            d.repairs.push(RepairEdit { description: format!("use `{}`", s), start: nspan.start, end: nspan.end, replacement: s, required_digest: String::new(), applicability: "maybe-incorrect".into() });
-                        }
-                    }
-                    self.diags.push(d);
-                    return Ty::Error;
-                }
-                ft
+                self.field_access(&bt, name, *nspan).unwrap_or(Ty::Error)
             }
-            ExprKind::Index(base, idx) => {
-                let elem = self.expected_or_fresh(expected);
-                let bt = self.expr(base, None);
-                if self.s.unify(&Ty::array(elem.clone()), &bt).is_err() {
-                    let msg = format!("Only arrays can be indexed with `[...]`, but this is `{}`.", self.show(&bt));
-                    let hint = if matches!(self.s.zonk(&bt), Ty::Con(TyCon::Map, _)) { Some("Use `map::get(m, key)` or `map::find_or(m, key, default)` for maps.") } else { None };
-                    let d = self.error("E_TYPE_MISMATCH", base.span, msg);
-                    d.hint = hint.map(|h| h.to_string());
-                }
-                self.expr(idx, Some(&Ty::int()));
-                elem
-            }
+            ExprKind::Index(base, idx) => self.index(e, base, idx, expected, false),
             ExprKind::Unary(UnOp::Not, x) => {
                 self.expr(x, Some(&Ty::bool()));
                 Ty::bool()
@@ -2064,61 +2564,17 @@ impl<'r> Infer<'r> {
                 self.ambient = saved;
                 Ty::unit()
             }
-            // v0.2a forms: resolve rejects them (`E_UNSUPPORTED_V02A`) until
-            // their wave lands. Type their parts so every node has a type,
-            // and yield the error type so nothing cascades.
-            ExprKind::Interp(parts) => {
-                for p in parts {
-                    if let InterpPart::Expr { expr: x, .. } = p {
-                        self.expr(x, None);
-                    }
-                }
-                Ty::string()
-            }
-            ExprKind::For { pat, iter, body } => {
-                self.expr(iter, None);
-                let mark = self.scope.len();
-                self.pat(pat, &Ty::Error);
-                self.block(body, None);
-                self.scope.truncate(mark);
-                Ty::unit()
-            }
-            ExprKind::While { cond, body } => {
-                self.expr(cond, Some(&Ty::bool()));
-                self.block(body, None);
-                Ty::unit()
-            }
-            ExprKind::Break | ExprKind::Continue | ExprKind::Placeholder => Ty::Error,
-            ExprKind::Return(x) => {
-                if let Some(x) = x {
-                    self.expr(x, None);
-                }
-                Ty::Error
-            }
-            ExprKind::Try(x) => {
-                self.expr(x, None);
-                Ty::Error
-            }
-            ExprKind::StructLit { base, fields, .. } => {
-                if let Some(b) = base {
-                    self.expr(b, None);
-                }
-                for f in fields {
-                    self.expr(&f.value, None);
-                }
-                Ty::Error
-            }
-            ExprKind::Dict(entries) => {
-                for (k, v) in entries {
-                    self.expr(k, None);
-                    self.expr(v, None);
-                }
-                Ty::Error
-            }
-            ExprKind::BraceEq { name, value, .. } => {
-                let vt = self.expr(value, None);
-                Ty::Record(Box::new(Ty::row(vec![(field_label(name), vec![vt])], Ty::RowEmpty)))
-            }
+            ExprKind::Interp(_)
+            | ExprKind::For { .. }
+            | ExprKind::While { .. }
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Placeholder
+            | ExprKind::Return(_)
+            | ExprKind::Try(_)
+            | ExprKind::StructLit { .. }
+            | ExprKind::Dict(_)
+            | ExprKind::BraceEq { .. } => self.expr_v02a(e, expected),
             ExprKind::Resume(args) => {
                 let Some(b) = r.resume_of.get(&e.id) else { return Ty::Error };
                 let kt = self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error);
@@ -2150,6 +2606,325 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// The v0.2a surface expressions (kept out of `expr_inner` so its
+    /// stack frame stays small for deeply nested programs).
+    fn expr_v02a(&mut self, e: &'r Expr, expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        match &e.kind {
+            // `"x = {x}"`: every interpolated value must be `Display`.
+            ExprKind::Interp(parts) => {
+                let disp = r.trait_named("Display");
+                for p in parts {
+                    if let InterpPart::Expr { expr: x, .. } = p {
+                        let t = self.expr(x, None);
+                        if let Some(d) = disp {
+                            self.wanted.push(Wanted { tr: d, ty: t, span: x.span, source: self.source, origin: Origin::Use("string interpolation".into()) });
+                        }
+                    }
+                }
+                Ty::string()
+            }
+            ExprKind::For { pat, iter, body } => {
+                let it = self.expr(iter, None);
+                let item = self.s.fresh_ty();
+                if let Some(tr) = r.trait_named("Iterable") {
+                    self.wanted.push(Wanted { tr, ty: it.clone(), span: iter.span, source: self.source, origin: Origin::Use("`for`".into()) });
+                    if !self.solve_assoc(tr, &it, "Item", &item, iter.span) {
+                        self.assoc_deferred.push((Pred::AssocEq(tr, it.clone(), "Item".into(), item.clone()), iter.span, self.source));
+                    }
+                }
+                let mark = self.scope.len();
+                self.pat(pat, &item);
+                if !pat.is_irrefutable_syntax() {
+                    self.irrefutable.push(PendingIrrefutable { pat, ty: item.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`for` loop" });
+                }
+                self.block(body, None);
+                self.scope.truncate(mark);
+                self.out.for_items.insert(e.id, item);
+                Ty::unit()
+            }
+            ExprKind::While { cond, body } => {
+                self.expr(cond, Some(&Ty::bool()));
+                self.block(body, None);
+                Ty::unit()
+            }
+            // Control transfers never produce a value here: they fit any type.
+            ExprKind::Break | ExprKind::Continue => self.expected_or_fresh(expected),
+            ExprKind::Placeholder => Ty::Error,
+            ExprKind::Return(x) => {
+                let rt = self.ret_stack.last().cloned();
+                match (x, rt) {
+                    (Some(x), Some(rt)) => {
+                        self.expr(x, Some(&rt));
+                    }
+                    (Some(x), None) => {
+                        self.expr(x, None);
+                    }
+                    (None, Some(rt)) => {
+                        self.unify_at(&rt, &Ty::unit(), e.span);
+                    }
+                    (None, None) => {}
+                }
+                self.expected_or_fresh(expected)
+            }
+            ExprKind::Try(x) => self.try_expr(e, x),
+            ExprKind::StructLit { base, fields, .. } => {
+                let Some(c) = r.struct_ctor.get(&e.id).copied() else {
+                    if let Some(b) = base {
+                        self.expr(b, None);
+                    }
+                    for f in fields {
+                        self.expr(&f.value, None);
+                    }
+                    return Ty::Error;
+                };
+                let tid = r.ctor(c).type_id;
+                let nparams = self.out.ctor_schemes[c.index()].kinds.len();
+                let args: Vec<Ty> = match expected.map(|t| self.s.shallow(t)) {
+                    Some(Ty::Con(TyCon::Adt(t), a)) if t == tid && a.len() == nparams => a,
+                    _ => (0..nparams).map(|_| self.s.fresh_ty()).collect(),
+                };
+                let result = Ty::Con(TyCon::Adt(tid), args.clone());
+                let ftys = self.fields_of(c, &args);
+                let names = r.ctor(c).field_names.clone().unwrap_or_default();
+                if let Some(b) = base {
+                    self.expr(b, Some(&result));
+                }
+                for f in fields {
+                    match names.iter().position(|n| *n == f.name) {
+                        Some(i) => self.expr(&f.value, ftys.get(i)),
+                        None => self.expr(&f.value, None),
+                    };
+                }
+                result
+            }
+            ExprKind::Dict(entries) => {
+                let dict = self.std_type("Dict");
+                let sorted = self.std_type("SortedDict");
+                let Some(dict) = dict else { return Ty::Error };
+                let (tid, k, v) = match expected.map(|t| self.s.shallow(t)) {
+                    Some(Ty::Con(TyCon::Adt(t), a)) if (t == dict || Some(t) == sorted) && a.len() == 2 => (t, a[0].clone(), a[1].clone()),
+                    _ => (dict, self.s.fresh_ty(), self.s.fresh_ty()),
+                };
+                for (kx, vx) in entries {
+                    self.expr(kx, Some(&k));
+                    self.expr(vx, Some(&v));
+                }
+                if let Some(o) = r.trait_named("Ord") {
+                    self.wanted.push(Wanted { tr: o, ty: k.clone(), span: e.span, source: self.source, origin: Origin::Use("a dict literal".into()) });
+                }
+                Ty::Con(TyCon::Adt(tid), vec![k, v])
+            }
+            ExprKind::BraceEq { target_id, name, value, .. } => {
+                if r.brace_eq_assigns.contains(&e.id) {
+                    // `{ x = e }` assigning the in-scope `var` `x`.
+                    let bt = match r.res.get(target_id) {
+                        Some(Res::Local(LocalId(b))) => self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error),
+                        _ => Ty::Error,
+                    };
+                    self.expr(value, Some(&bt));
+                    return Ty::unit();
+                }
+                let vt = self.expr(value, None);
+                Ty::Record(Box::new(Ty::row(vec![(field_label(name), vec![vt])], Ty::RowEmpty)))
+            }
+            _ => Ty::Error,
+        }
+    }
+
+    /// A `std` data type by name.
+    fn std_type(&self, name: &str) -> Option<TypeId> {
+        let r = self.r;
+        r.types.iter().find(|t| t.name == name && r.modules[t.module].is_std()).map(|t| t.id)
+    }
+
+    /// The label of `std`'s `Throw[e]`.
+    fn throw_label(&self) -> Option<String> {
+        let r = self.r;
+        r.effects.iter().find(|e| e.name == "Throw" && r.modules[e.module].is_std()).map(|e| e.label.clone())
+    }
+
+    /// `.name` on a value of type `bt`: a nominal struct's field (private
+    /// outside the module of an `opaque` type) or a record field. `None`
+    /// after reporting an error.
+    fn field_access(&mut self, bt: &Ty, name: &str, nspan: Span) -> Option<Ty> {
+        let r = self.r;
+        if let Ty::Con(TyCon::Adt(tid), args) = self.s.shallow(bt) {
+            let ti = r.ty(tid);
+            let fields: Vec<String> = match ti.ctors.as_slice() {
+                [c] => r.ctor(*c).field_names.clone().unwrap_or_default(),
+                _ => vec![],
+            };
+            if let Some(i) = fields.iter().position(|f| f == name) {
+                if ti.opaque && ti.module != self.module {
+                    let msg = format!("`{}` is opaque outside its module, so its field `{}` is private.", ti.name, name);
+                    self.error("E_PRIVATE_FIELD", nspan, msg).hint = Some(format!("Use the functions the module of `{}` exports.", ti.name));
+                    return None;
+                }
+                return self.fields_of(ti.ctors[0], &args).get(i).cloned();
+            }
+            let shown = self.show(bt);
+            let msg = if fields.is_empty() && ti.ctors.len() > 1 {
+                format!("`{}` has several variants, so `.{}` can't read a field from it; `match` on it instead.", shown, name)
+            } else {
+                format!("`{}` has no field `{}`.", shown, name)
+            };
+            let sugg = suggest(name, fields.iter());
+            let d = self.error("E_RECORD_FIELD", nspan, msg);
+            if let Some(s) = sugg {
+                d.hint = Some(format!("Did you mean `{}`?", s));
+                d.repairs.push(RepairEdit { description: format!("use `{}`", s), start: nspan.start, end: nspan.end, replacement: s, required_digest: String::new(), applicability: "maybe-incorrect".into() });
+            }
+            return None;
+        }
+        let ft = self.s.fresh_ty();
+        let rest = self.s.fresh_rrow();
+        let want = Ty::Record(Box::new(Ty::RowExt(field_label(name), vec![ft.clone()], Box::new(rest))));
+        if self.s.unify(&want, bt).is_err() {
+            let bz = self.s.zonk(bt);
+            if bz == Ty::Error {
+                return None;
+            }
+            let shown = self.show(bt);
+            let msg = match &bz {
+                Ty::Record(_) => format!("This record has no field `{}`. Its type is `{}`.", name, shown),
+                _ => format!("`.{}` needs a record or struct, but this is `{}`.", name, shown),
+            };
+            let mut d = Diagnostic::error("E_RECORD_FIELD", self.source, nspan, msg);
+            if let Ty::Record(row) = &bz {
+                let fields: Vec<String> = row.row_parts().0.into_iter().map(|(l, _)| label_display(&l).to_string()).collect();
+                if let Some(s) = suggest(name, fields.iter()) {
+                    d.hint = Some(format!("Did you mean `{}`?", s));
+                    d.repairs.push(RepairEdit { description: format!("use `{}`", s), start: nspan.start, end: nspan.end, replacement: s, required_digest: String::new(), applicability: "maybe-incorrect".into() });
+                }
+            }
+            self.diags.push(d);
+            return None;
+        }
+        Some(ft)
+    }
+
+    /// Does a value of type `bt` have a field `name` (without reporting)?
+    fn has_field(&self, bt: &Ty, name: &str) -> bool {
+        let r = self.r;
+        match self.s.zonk(bt) {
+            Ty::Con(TyCon::Adt(tid), _) => match r.ty(tid).ctors.as_slice() {
+                [c] => r.ctor(*c).field_names.as_ref().is_some_and(|f| f.iter().any(|x| x == name)),
+                _ => false,
+            },
+            Ty::Record(row) => row.row_parts().0.iter().any(|(l, _)| *l == field_label(name)),
+            _ => false,
+        }
+    }
+
+    /// `e[i]` (and, with `set`, the place `e[i] = v`), routed through
+    /// `Index` (`IndexSet`): arrays by `Int`, maps and dicts by key.
+    fn index(&mut self, e: &'r Expr, base: &'r Expr, idx: &'r Expr, expected: Option<&Ty>, set: bool) -> Ty {
+        let bt = self.expr(base, None);
+        self.index_at(e.span, &bt, base.span, idx, expected, set)
+    }
+
+    fn index_at(&mut self, span: Span, bt: &Ty, base_span: Span, idx: &'r Expr, expected: Option<&Ty>, set: bool) -> Ty {
+        let r = self.r;
+        let z = self.s.shallow(bt);
+        if let Ty::Con(TyCon::Array, a) = &z {
+            // `grid[i, j]` on an array of arrays.
+            if let ExprKind::Tuple(items) = &idx.kind {
+                if items.len() >= 2 && matches!(self.s.shallow(&a[0]), Ty::Con(TyCon::Array, _) | Ty::Var(_)) {
+                    let parts: Vec<String> = items.iter().map(|i| self.slice(i.span)).collect();
+                    let base_text = self.slice(base_span);
+                    let d = self.error("E_INDEX_TUPLE", idx.span, "Arrays are indexed one dimension at a time: `[i, j]` would index with a tuple.");
+                    d.hint = Some(format!("Write `{}[{}]`.", base_text, parts.join("][")));
+                    if !base_text.is_empty() && parts.iter().all(|p| !p.is_empty()) {
+                        d.repairs.push(RepairEdit {
+                            description: "index one dimension at a time".into(),
+                            start: base_span.start,
+                            end: span.end,
+                            replacement: format!("{}[{}]", base_text, parts.join("][")),
+                            required_digest: String::new(),
+                            applicability: "machine-applicable".into(),
+                        });
+                    }
+                    for i in items {
+                        self.expr(i, Some(&Ty::int()));
+                    }
+                    return self.expected_or_fresh(expected);
+                }
+            }
+            // `xs[-1]`: no Python-style negative indexing.
+            let negative = match &idx.kind {
+                ExprKind::Unary(UnOp::Neg, x) => matches!(x.kind, ExprKind::Int(_)),
+                ExprKind::Int(n) => *n < 0,
+                _ => false,
+            };
+            if negative {
+                let base_text = self.slice(base_span);
+                let d = self.error("E_NEGATIVE_INDEX", idx.span, "Array indices start at 0, so a negative index is always out of bounds (Ker has no Python-style negative indexing).");
+                d.hint = Some(format!("Use `last({})` for the last element, or `{}[len({}) - 1]`.", base_text, base_text, base_text));
+            }
+        }
+        if let Ty::Var(_) = z {
+            // An unknown container: arrays are the default.
+            let elem = self.expected_or_fresh(expected);
+            let _ = self.s.unify(&Ty::array(elem.clone()), bt);
+            self.expr(idx, Some(&Ty::int()));
+            return elem;
+        }
+        let (Some(tr), false) = (r.trait_named(if set { "IndexSet" } else { "Index" }), z == Ty::Error) else {
+            self.expr(idx, None);
+            return self.expected_or_fresh(expected);
+        };
+        if !self.has_instance(tr, &z) {
+            let msg = format!("Only arrays, maps and dicts (types with an `impl Index`) can be indexed with `[...]`, but this is `{}`.", self.show(bt));
+            self.error("E_TYPE_MISMATCH", base_span, msg);
+            self.expr(idx, None);
+            return self.expected_or_fresh(expected);
+        }
+        self.wanted.push(Wanted { tr, ty: bt.clone(), span, source: self.source, origin: Origin::Use("indexing with `[...]`".into()) });
+        let index_tr = r.trait_named("Index").unwrap_or(tr);
+        let key = self.s.fresh_ty();
+        let val = self.expected_or_fresh(expected);
+        for (n, out) in [("Key", &key), ("Val", &val)] {
+            if !self.solve_assoc(index_tr, bt, n, out, span) {
+                self.assoc_deferred.push((Pred::AssocEq(index_tr, bt.clone(), n.into(), out.clone()), span, self.source));
+            }
+        }
+        self.expr(idx, Some(&key));
+        val
+    }
+
+    /// Postfix `e?`: unwrap a `Result[a, err]`, throwing `err` (`Throw[err]`)
+    /// on `Err`.
+    fn try_expr(&mut self, e: &'r Expr, x: &'r Expr) -> Ty {
+        let t = self.expr(x, None);
+        let (Some(result), Some(label)) = (self.std_type("Result"), self.throw_label()) else { return Ty::Error };
+        let (ok, err) = match self.s.shallow(&t) {
+            Ty::Con(TyCon::Adt(tid), a) if tid == result => (a[0].clone(), a[1].clone()),
+            Ty::Error => return Ty::Error,
+            Ty::Var(_) => {
+                let (ok, err) = (self.s.fresh_ty(), self.s.fresh_ty());
+                let _ = self.s.unify(&t, &Ty::Con(TyCon::Adt(result), vec![ok.clone(), err.clone()]));
+                (ok, err)
+            }
+            other => {
+                let is_option = Some(&other).and_then(|o| std_adt_name(self.r, o)) == Some("Option");
+                let msg = if is_option {
+                    "`?` needs a `Result`: an `Option` carries no error to throw.".to_string()
+                } else {
+                    format!("`?` needs a `Result[a, e]`, but this is `{}`.", self.show(&other))
+                };
+                let d = self.error("E_TYPE_MISMATCH", x.span, msg);
+                if is_option {
+                    d.hint = Some("`match` on it, or turn it into a `Result` (`Some(v) => Ok(v), None => Err(...)`) first.".into());
+                }
+                return Ty::Error;
+            }
+        };
+        let row = Ty::RowExt(label, vec![err], Box::new(Ty::RowEmpty));
+        self.use_effects_at(&row, e.span, "?", Some(e.id), true);
+        ok
+    }
+
     fn trait_op(&mut self, e: &'r Expr, trait_name: &str, method: u32, t: &Ty, origin: Origin) {
         let Some(tr) = self.r.trait_named(trait_name) else { return };
         let fty = match method {
@@ -2179,13 +2954,11 @@ impl<'r> Infer<'r> {
                 self.out.insts.insert(e.id, Inst { target: Target::Compare(op), ty: Ty::Fn(vec![lt.clone(), lt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty)) });
                 Ty::bool()
             }
-            // `%` (v0.2a; rejected by resolve until `floor_mod` lands):
-            // operands and result share one type.
+            // `%`: floored modulo on Int (Python's `%`, `floor_mod`).
             BinOp::Mod => {
-                let t = self.expected_or_fresh(expected);
-                self.expr(l, Some(&t));
-                self.expr(rhs, Some(&t));
-                t
+                self.expr(l, Some(&Ty::int()));
+                self.expr(rhs, Some(&Ty::int()));
+                Ty::int()
             }
             BinOp::Concat | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 let t = self.expected_or_fresh(expected);
@@ -2205,6 +2978,47 @@ impl<'r> Infer<'r> {
     }
 
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        let callee_v = match r.res.get(&callee.id) {
+            Some(Res::Value(v)) => Some(*v),
+            _ => None,
+        };
+        // `fs::open_read_dir(path, fn(dir) { ... })`: a scoped capability.
+        if let (Some(ValueRef::Builtin(b)), 2) = (callee_v, args.len()) {
+            let bn = r.builtins[b.index()].name;
+            if bn == "open_read_dir" || bn == "open_write_dir" {
+                return self.open_dir(e, callee, b, args, expected);
+            }
+        }
+        // Receiver dot-call `x.f(args)` (not `(x.f)(args)`).
+        if let ExprKind::Field(base, fname, nspan) = &callee.kind {
+            if callee.span.end == nspan.end {
+                return self.dot_call(e, callee, base, fname, *nspan, args, expected);
+            }
+        }
+        // Head-type `std` functions: `map(xs, f)` on a `List` runs `list::map`.
+        if let (ExprKind::Var(p), Some(first), Some(v)) = (&callee.kind, args.first(), callee_v) {
+            let is_std = match v {
+                ValueRef::Def(d) => r.def(d).is_std,
+                ValueRef::Builtin(b) => r.builtins[b.index()].module.is_none(),
+                _ => false,
+            };
+            if p.qual.is_empty() && is_std && HEAD_REDIRECTS.contains(&p.name.as_str()) {
+                let t0 = self.expr(first, None);
+                let sub = match std_adt_name(r, &self.s.shallow(&t0)) {
+                    Some("List") => Some("list"),
+                    Some("Option") => Some("option"),
+                    Some("Result") => Some("result"),
+                    _ => None,
+                };
+                let target = sub.and_then(|s| r.std_sub(s)?.values.get(&p.name).copied()).unwrap_or(v);
+                let pmark = self.pending_preds.len();
+                let ft = self.value_ref_type(callee, target, &p.name);
+                self.out.expr_types.insert(callee.id, ft.clone());
+                let preds: Vec<(Pred, Span, SourceId)> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
+                return self.apply(e, callee, ft, preds, p.to_text(), Some((t0, first.span)), &args[1..], expected);
+            }
+        }
         let pmark = self.pending_preds.len();
         let ft = self.expr(callee, None);
         let callee_preds: Vec<(Pred, Span, SourceId)> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
@@ -2212,6 +3026,145 @@ impl<'r> Infer<'r> {
             ExprKind::Var(p) | ExprKind::Ctor(p) => p.to_text(),
             _ => "this function".to_string(),
         };
+        self.apply(e, callee, ft, callee_preds, name, None, args, expected)
+    }
+
+    /// `x.f(args)`: a field `f` must be called as `(x.f)(args)`; otherwise
+    /// `Type::f(x, args)` in the receiver type's defining module (for `std`
+    /// types, its sub-module or the prelude), else a trait method `f`.
+    #[allow(clippy::too_many_arguments)]
+    fn dot_call(&mut self, e: &'r Expr, callee: &'r Expr, base: &'r Expr, fname: &str, nspan: Span, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        let bt = self.expr(base, None);
+        let z = self.s.shallow(&bt);
+        if let Ty::Con(TyCon::Cap(eff), cargs) = &z {
+            let ft = self.cap_op(*eff, cargs, fname, nspan, callee);
+            self.out.expr_types.insert(callee.id, ft.clone());
+            return self.apply(e, callee, ft, vec![], format!("{}.{}", self.slice(base.span), fname), None, args, expected);
+        }
+        let type_args_err = |this: &mut Self| {
+            for a in args {
+                this.expr(a, None);
+            }
+            Ty::Error
+        };
+        if z == Ty::Error {
+            return type_args_err(self);
+        }
+        if self.has_field(&z, fname) {
+            let base_text = self.slice(base.span);
+            let msg = format!("`{}` is a field of `{}`, not a method, so `{}.{}(...)` doesn't call it.", fname, self.show(&bt), base_text, fname);
+            let d = self.error("E_FIELD_CALL", nspan, msg);
+            d.hint = Some(format!("To call the function stored in the field, write `({}.{})(...)`.", base_text, fname));
+            d.repairs.push(RepairEdit {
+                description: "parenthesize the field".into(),
+                start: callee.span.start,
+                end: callee.span.end,
+                replacement: format!("({}.{})", base_text, fname),
+                required_digest: String::new(),
+                applicability: "machine-applicable".into(),
+            });
+            return type_args_err(self);
+        }
+        // `Type::f` in the receiver type's defining module.
+        let mut cands: Vec<&ModScope> = Vec::new();
+        match &z {
+            Ty::Con(TyCon::Adt(tid), _) => {
+                let ti = r.ty(*tid);
+                if r.modules[ti.module].is_std() {
+                    let sub = match ti.name.as_str() {
+                        "List" => Some("list"),
+                        "Option" => Some("option"),
+                        "Result" => Some("result"),
+                        "Dict" => Some("dict"),
+                        "Set" => Some("set"),
+                        "SortedDict" => Some("sorted_dict"),
+                        "SortedSet" => Some("sorted_set"),
+                        _ => None,
+                    };
+                    if let Some(sc) = sub.and_then(|s| r.std_sub(s)) {
+                        cands.push(sc);
+                    }
+                }
+                cands.push(&r.scopes[ti.module]);
+            }
+            Ty::Con(TyCon::Array, _) => {
+                if let Some(sc) = r.std_sub("array") {
+                    cands.push(sc);
+                }
+                cands.push(&r.scopes[r.std_module]);
+            }
+            Ty::Con(TyCon::Map, _) => {
+                cands.push(&r.map_scope);
+                cands.push(&r.scopes[r.std_module]);
+            }
+            Ty::Con(..) | Ty::Tuple(_) => cands.push(&r.scopes[r.std_module]),
+            _ => {}
+        }
+        let found = cands.iter().find_map(|sc| match sc.values.get(fname) {
+            Some(v @ (ValueRef::Def(_) | ValueRef::Builtin(_))) => Some(*v),
+            _ => None,
+        });
+        let found = found.filter(|v| match v {
+            ValueRef::Def(d) => matches!(r.def(*d).kind, DefKind::Fn),
+            _ => true,
+        });
+        let (v, dc) = match found {
+            Some(v) => (v, DotCall::Fn(v)),
+            None => match r.lookup_value(self.module, &Path::simple(fname.to_string(), nspan)) {
+                Some(v @ ValueRef::Method(t, i)) => (v, DotCall::Method(t, i)),
+                _ => {
+                    let msg = format!("`{}` has no field or method named `{}`.", self.show(&bt), fname);
+                    self.error("E_NO_METHOD", nspan, msg).hint = Some(format!(
+                        "A dot-call `x.{}(...)` calls `{}(x, ...)` from the module that defines the type of `x`, or a trait method `{}`.",
+                        fname, fname, fname
+                    ));
+                    return type_args_err(self);
+                }
+            },
+        };
+        self.out.dot_calls.insert(e.id, dc);
+        let pmark = self.pending_preds.len();
+        let ft = self.value_ref_type(callee, v, fname);
+        self.out.expr_types.insert(callee.id, ft.clone());
+        let preds: Vec<(Pred, Span, SourceId)> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
+        self.apply(e, callee, ft, preds, fname.to_string(), Some((bt, base.span)), args, expected)
+    }
+
+    /// `fs::open_read_dir(path, fn(dir) { ... })` (and `open_write_dir`):
+    /// the callback receives a capability `ReadDir@s` for a fresh skolem `s`,
+    /// whose effect is handled by the call and may not escape it.
+    fn open_dir(&mut self, e: &'r Expr, callee: &'r Expr, b: BuiltinId, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let r = self.r;
+        let bn = r.builtins[b.index()].name;
+        let eff_name = if bn == "open_read_dir" { "ReadDir" } else { "WriteDir" };
+        let Some(eff) = r.effects.iter().find(|x| x.name == eff_name && r.modules[x.module].is_std()).map(|x| x.id) else { return Ty::Error };
+        self.expr(args[0], Some(&Ty::string()));
+        let sk = self.s.fresh_rigid("dir", Kind::Type);
+        let cap = Ty::Con(TyCon::Cap(eff), vec![sk.clone()]);
+        let ret = self.expected_or_fresh(expected);
+        let row = self.s.fresh_erow();
+        let label = instanced_label(&r.effect(eff).label);
+        let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(Ty::RowExt(label, vec![sk.clone()], Box::new(row.clone()))));
+        self.expr(args[1], Some(&cb));
+        let mut escapes = false;
+        self.s.zonk(&ret).walk(&mut |x| escapes |= *x == sk);
+        if escapes {
+            let msg = format!("The `{}` capability can't escape the `{}` call that opened it.", eff_name, bn);
+            self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some("Return plain data from the callback.".into());
+        }
+        let fs_row = Ty::RowExt("FS".into(), vec![], Box::new(row));
+        let fty = Ty::Fn(vec![Ty::string(), cb], Box::new(ret.clone()), Box::new(fs_row.clone()));
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
+        self.out.expr_types.insert(callee.id, fty);
+        self.use_effects_at(&fs_row, e.span, bn, Some(e.id), true);
+        ret
+    }
+
+    /// Apply a function of type `ft` (to `receiver` first, when given).
+    #[allow(clippy::too_many_arguments)]
+    fn apply(&mut self, e: &'r Expr, callee: &'r Expr, ft: Ty, callee_preds: Vec<(Pred, Span, SourceId)>, name: String, receiver: Option<(Ty, Span)>, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let nrecv = receiver.is_some() as usize;
         // Calling a first-class continuation runs `resume`.
         let (fz, is_cont) = match self.s.shallow(&ft) {
             Ty::Con(TyCon::Cont, a) if a.len() == 1 => (self.s.shallow(&a[0]), true),
@@ -2226,7 +3179,7 @@ impl<'r> Infer<'r> {
                 return Ty::Error;
             }
             Ty::Var(_) => {
-                let p: Vec<Ty> = args.iter().map(|_| self.s.fresh_ty()).collect();
+                let p: Vec<Ty> = (0..args.len() + nrecv).map(|_| self.s.fresh_ty()).collect();
                 let r = self.expected_or_fresh(expected);
                 let row = self.s.fresh_erow();
                 let _ = self.s.unify(&ft, &Ty::Fn(p.clone(), Box::new(r.clone()), Box::new(row.clone())));
@@ -2245,28 +3198,38 @@ impl<'r> Infer<'r> {
                 return Ty::Error;
             }
         };
-        if params.len() != args.len() {
-            let msg = format!("`{}` takes {} argument(s), but it was given {}.", name, params.len(), args.len());
+        if params.len() != args.len() + nrecv {
+            let msg = format!("`{}` takes {} argument(s), but it was given {}.", name, params.len(), args.len() + nrecv);
             let d = self.error("E_ARITY", e.span, msg);
             d.expected = Some(format!("{} argument(s)", params.len()));
-            d.actual = Some(format!("{} argument(s)", args.len()));
+            d.actual = Some(format!("{} argument(s)", args.len() + nrecv));
             for a in args {
                 self.expr(a, None);
             }
         } else {
-            for (a, p) in args.iter().zip(&params) {
+            if let Some((rt, rspan)) = &receiver {
+                self.unify_at(&params[0], rt, *rspan);
+            }
+            for (a, p) in args.iter().zip(&params[nrecv..]) {
                 self.expr(a, Some(p));
             }
         }
-        for (p, _, _) in &callee_preds {
-            if let Pred::Send(t) = p {
-                self.send_captures(t, &params, args);
+        if params.len() == args.len() + nrecv {
+            for (p, _, _) in &callee_preds {
+                if let Pred::Send(t) = p {
+                    self.send_captures(t, &params[nrecv..], args);
+                }
             }
         }
         for (p, sp, src) in callee_preds {
             self.check_pred(&p, sp, src);
         }
+        // Only a local function's latent row (a parameter or `let`-bound
+        // closure) is a genuinely unknown row; instantiated rows are open
+        // at use and merely absorb the ambient row.
+        self.flex_local = matches!(self.r.res.get(&callee.id), Some(Res::Local(_)));
         self.use_effects_at(&row, e.span, &name, Some(e.id), !is_cont);
+        self.flex_local = false;
         if matches!(self.s.shallow(&ret), Ty::Con(TyCon::Never, _)) {
             // A call that never returns (an `abort` operation) fits any type.
             return self.expected_or_fresh(expected);
@@ -2375,7 +3338,12 @@ impl<'r> Infer<'r> {
                     self.error("E_NOT_DATA", span, msg);
                 }
             }
-            Pred::Trait(..) | Pred::AssocEq(..) => {}
+            Pred::AssocEq(tr, subj, n, out) => {
+                if !self.solve_assoc(*tr, subj, n, out, span) {
+                    self.assoc_deferred.push((p.clone(), span, source));
+                }
+            }
+            Pred::Trait(..) => {}
         }
         self.source = saved;
     }
@@ -2480,10 +3448,12 @@ impl<'r> Infer<'r> {
         for (p, t) in params.iter().zip(&ptys) {
             self.bind(p.id, &p.name, t.clone());
             if let Some(pat) = &p.pat {
-                self.pat(pat, t);
+                self.param_pat(pat, t);
             }
         }
+        self.ret_stack.push(ret.clone());
         self.block(body, Some(&ret));
+        self.ret_stack.pop();
         self.scope.truncate(mark);
         self.ctx.pop();
         self.ambient = saved;
@@ -2512,21 +3482,15 @@ impl<'r> Infer<'r> {
                         self.irrefutable.push(PendingIrrefutable { pat, ty: t, ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "let" });
                     }
                 }
-                Stmt::With { pat: None, expr, .. } => {
-                    let t = self.with_stmt(expr, b, i + 1, expected);
+                Stmt::With { pat, expr, .. } => {
+                    let t = self.with_stmt(expr, pat.as_ref(), b, i + 1, expected);
                     self.scope.truncate(mark);
                     return t;
-                }
-                // v0.2a forms below are rejected by resolve until their wave
-                // lands; type their parts so later passes see every node.
-                Stmt::With { pat: Some(p), expr, .. } => {
-                    self.expr(expr, None);
-                    self.pat(p, &Ty::Error);
                 }
                 Stmt::Var { id, name, ty, value, .. } => {
                     let t = match ty {
                         Some(te) => {
-                            let ann = self.texpr(te);
+                            let ann = self.texpr_local(te);
                             self.expr(value, Some(&ann));
                             ann
                         }
@@ -2534,14 +3498,7 @@ impl<'r> Infer<'r> {
                     };
                     self.bind(*id, name, t);
                 }
-                Stmt::Assign { target, value, .. } => {
-                    for seg in &target.segs {
-                        if let PlaceSeg::Index(idx) = seg {
-                            self.expr(idx, None);
-                        }
-                    }
-                    self.expr(value, None);
-                }
+                Stmt::Assign { target, op, value, span } => self.assign(target, *op, value, *span),
                 Stmt::Fn(f) => self.local_fn(f),
                 Stmt::Expr(x) => {
                     self.expr(x, None);
@@ -2568,7 +3525,47 @@ impl<'r> Infer<'r> {
         t
     }
 
-    fn with_stmt(&mut self, expr: &'r Expr, b: &'r Block, rest: usize, expected: Option<&Ty>) -> Ty {
+    /// `x = v`, `x op= v` and place assignments `xs[i].f = v`: the place's
+    /// type is read through its segments (fields, then `IndexSet` indexing).
+    fn assign(&mut self, target: &'r Place, op: Option<AssignOp>, value: &'r Expr, span: Span) {
+        let r = self.r;
+        let mut cur = match r.res.get(&target.id) {
+            Some(Res::Local(LocalId(b))) => self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error),
+            _ => Ty::Error,
+        };
+        let mut place_span = target.name_span;
+        for seg in &target.segs {
+            cur = match seg {
+                PlaceSeg::Field(n, sp) => {
+                    place_span = Span { start: place_span.start, end: sp.end, ..place_span };
+                    if self.s.shallow(&cur) == Ty::Error {
+                        Ty::Error
+                    } else {
+                        self.field_access(&cur, n, *sp).unwrap_or(Ty::Error)
+                    }
+                }
+                PlaceSeg::Index(ix) => {
+                    let t = self.index_at(Span { start: place_span.start, end: ix.span.end, ..place_span }, &cur, place_span, ix, None, true);
+                    place_span = Span { start: place_span.start, end: ix.span.end + 1, ..place_span };
+                    t
+                }
+            };
+        }
+        self.expr(value, Some(&cur));
+        if let Some(op) = op {
+            let (trn, bop) = match op {
+                AssignOp::Add => ("Num", BinOp::Add),
+                AssignOp::Sub => ("Num", BinOp::Sub),
+                AssignOp::Mul => ("Num", BinOp::Mul),
+                AssignOp::Div => ("Real", BinOp::Div),
+            };
+            if let Some(tr) = r.trait_named(trn) {
+                self.wanted.push(Wanted { tr, ty: cur, span, source: self.source, origin: Origin::Compound { op: bop, span } });
+            }
+        }
+    }
+
+    fn with_stmt(&mut self, expr: &'r Expr, pat: Option<&'r Pat>, b: &'r Block, rest: usize, expected: Option<&Ty>) -> Ty {
         let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
             ExprKind::Call(f, a) => (f, a.iter().collect()),
             _ => (expr, vec![]),
@@ -2587,13 +3584,20 @@ impl<'r> Infer<'r> {
             self.expr(a, Some(p));
         }
         // A4: `with f(args); rest` is `f(args, fn() { rest })`, so the last
-        // parameter must accept a thunk.
+        // parameter must accept a thunk; `with p <- f(args); rest` is
+        // `f(args, fn(p) { rest })`.
+        let nk = pat.is_some() as usize;
+        let k_params: Vec<Ty>;
         let (lam_ret, lam_row) = match self.s.shallow(&params[n - 1]) {
-            Ty::Fn(p, r, rw) if p.is_empty() => (*r, *rw),
+            Ty::Fn(p, r, rw) if p.len() == nk => {
+                k_params = p;
+                (*r, *rw)
+            }
             other => {
                 let r = self.s.fresh_ty();
                 let rw = self.s.fresh_erow();
-                let thunk = Ty::Fn(vec![], Box::new(r.clone()), Box::new(rw.clone()));
+                k_params = (0..nk).map(|_| self.s.fresh_ty()).collect();
+                let thunk = Ty::Fn(k_params.clone(), Box::new(r.clone()), Box::new(rw.clone()));
                 if self.s.unify(&params[n - 1], &thunk).is_err() && other != Ty::Error {
                     let msg = format!(
                         "`with` passes the rest of the block as a function `() -> ...` in the last argument, but that parameter has type `{}`.",
@@ -2608,7 +3612,15 @@ impl<'r> Infer<'r> {
         };
         let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
         self.ctx.push(EffCtx::Lambda);
+        let mark = self.scope.len();
+        if let (Some(p), Some(pt)) = (pat, k_params.first()) {
+            self.pat(p, pt);
+            if !p.is_irrefutable_syntax() {
+                self.irrefutable.push(PendingIrrefutable { pat: p, ty: pt.clone(), ambient: self.ambient.clone(), ctx: self.ctx.last().cloned(), source: self.source, div: self.div_ctx(), what: "`with` binding" });
+            }
+        }
         self.block_from(b, rest, Some(&lam_ret));
+        self.scope.truncate(mark);
         self.ctx.pop();
         self.ambient = saved;
         let name = match &callee.kind {
@@ -2616,7 +3628,7 @@ impl<'r> Infer<'r> {
             _ => "with".into(),
         };
         self.use_effects(&row, expr.span, &name);
-        self.out.with_info.insert(expr.id, (Ty::Fn(vec![], Box::new(lam_ret), Box::new(lam_row)), ret.clone()));
+        self.out.with_info.insert(expr.id, (Ty::Fn(k_params, Box::new(lam_ret), Box::new(lam_row)), ret.clone()));
         self.out.expr_types.insert(expr.id, ret.clone());
         ret
     }
@@ -2866,7 +3878,12 @@ impl<'r> Infer<'r> {
             }
             let mut kparams = vec![ret_b];
             if let (Some((_, name, _)), Some(st)) = (&h.state, &state_ty) {
-                kparams.push(st.clone());
+                // Twist D: a clause-scoped `var` state is not passed to
+                // `resume` (which takes only the result); the v0.1 protocol
+                // passes the new state as `resume(v, s)`.
+                if !r.state_var_handlers.contains(&e.id) {
+                    kparams.push(st.clone());
+                }
                 self.bind(c.state_id, name, st.clone());
             }
             let kty = Ty::Fn(kparams, Box::new(result.clone()), Box::new(outer.clone()));
@@ -2895,6 +3912,9 @@ impl<'r> Infer<'r> {
         // `multi` effect could run it twice.
         if let Some(fin) = &h.finally {
             let mark = self.scope.len();
+            if let (Some((id, name, _)), Some(st)) = (&h.state, &state_ty) {
+                self.bind(*id, name, st.clone());
+            }
             if let Some(p) = &fin.param {
                 let st = state_ty.clone().unwrap_or(Ty::unit());
                 self.pat(p, &st);
@@ -3179,7 +4199,12 @@ impl<'r> Infer<'r> {
         if ti.structural {
             return match t {
                 Ty::Con(TyCon::Adt(tid), args) => {
-                    if self.adt_has_fn(*tid) {
+                    // Honest `opaque`: outside its module an opaque type
+                    // derives only what its owner opted into.
+                    let tinfo = r.ty(*tid);
+                    if tinfo.opaque && tinfo.module != self.module && !tinfo.derives.iter().any(|d| *d == ti.name) {
+                        Err(())
+                    } else if self.adt_has_fn(*tid) {
                         Err(())
                     } else {
                         Ok(args.iter().map(|a| (tr, a.clone())).collect())
@@ -3352,19 +4377,36 @@ impl<'r> Infer<'r> {
         let tn = self.show(t);
         let trn = r.trait_(w.tr).name.clone();
         self.source = w.source;
+        if let (Origin::Compound { op: BinOp::Div, span }, Ty::Con(TyCon::Int, _)) = (&w.origin, t) {
+            let d = self.error("E_INT_DIV", *span, "`/=` is real division, which isn't defined for Int (what should 7 / 2 be?).");
+            d.hint = Some("Write `x = floor_div(x, b)` for whole-number division (rounding down), or keep a Float.".into());
+            d.expected = Some("Float (or another Real type)".into());
+            d.actual = Some("Int".into());
+            return;
+        }
         if let Origin::BinOp { op: BinOp::Div, expr, lhs, rhs } = &w.origin {
             if matches!(t, Ty::Con(TyCon::Int, _)) {
                 let l = strip_parens(&self.slice(*lhs));
                 let rr = strip_parens(&self.slice(*rhs));
                 let msg = "`/` is real division, which isn't defined for Int (what should 7 / 2 be?).".to_string();
                 let d = self.error("E_INT_DIV", *expr, msg);
-                d.hint = Some("Use `quot(a, b)` for whole-number division (and `rem(a, b)` for the remainder), or convert with `to_float(a) / to_float(b)` for a Float result.".into());
+                d.hint = Some("Use `floor_div(a, b)` for whole-number division (rounding down; `floor_mod(a, b)` or `a % b` for the remainder; `quot`/`rem` truncate toward zero), or `to_float(a) / to_float(b)` for a Float result.".into());
                 d.expected = Some("Float (or another Real type)".into());
                 d.actual = Some("Int".into());
                 if !l.is_empty() && !rr.is_empty() {
-                    d.repairs.push(RepairEdit { description: "integer division with quot".into(), start: expr.start, end: expr.end, replacement: format!("quot({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
+                    d.repairs.push(RepairEdit { description: "whole-number division with floor_div".into(), start: expr.start, end: expr.end, replacement: format!("floor_div({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
+                    d.repairs.push(RepairEdit { description: "whole-number division with quot (truncating toward zero)".into(), start: expr.start, end: expr.end, replacement: format!("quot({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
                     d.repairs.push(RepairEdit { description: "Float division".into(), start: expr.start, end: expr.end, replacement: format!("{} / {}", float_of(&l), float_of(&rr)), required_digest: String::new(), applicability: "maybe-incorrect".into() });
                 }
+                return;
+            }
+        }
+        if let Ty::Con(TyCon::Adt(tid), _) = t {
+            let ti = r.ty(*tid);
+            if r.trait_(w.tr).structural && ti.opaque && ti.module != self.module && !ti.derives.contains(&trn) {
+                let code = if matches!(w.origin, Origin::BinOp { .. }) { "E_NOT_COMPARABLE" } else { "E_NO_IMPL" };
+                let msg = format!("`{}` is an opaque type, so outside its module it has only the traits its owner opted into, and `{}` isn't one of them.", ti.name, trn);
+                self.error(code, w.span, msg).hint = Some(format!("The module defining `{}` can add `derive({})` (or an `impl`).", ti.name, trn));
                 return;
             }
         }
@@ -3374,12 +4416,12 @@ impl<'r> Infer<'r> {
                 format!("Values of type `{}` can't be compared with `{}`.", tn, op.as_str()),
                 if t.contains_fn() { "Functions can't be compared or shown." } else { "Only function-free values can be compared." },
             ),
-            (Origin::BinOp { op, .. }, _) => (
+            (Origin::BinOp { op, .. } | Origin::Compound { op, .. }, _) => (
                 "E_NO_IMPL",
                 format!("`{}` doesn't work on `{}`: there is no `{}[{}]`.", op.as_str(), tn, trn, tn),
                 match trn.as_str() {
                     "Concat" => "`++` joins Strings, Arrays and Lists. Use `show(x)` to turn other values into text.",
-                    "Num" => "Arithmetic works on Int, Float, arrays of numbers, and types with an `impl Num`.",
+                    "Num" => "Arithmetic works on Int, Float and types with an `impl Num` (elementwise array math is `array::scale`, `array::dot`, `array::sum`).",
                     _ => "Implement the trait for this type, or convert the value.",
                 },
             ),
@@ -3418,9 +4460,12 @@ impl<'r> Infer<'r> {
     // SCC completion
 
     fn finish_scc(&mut self, scc: &[DefId]) {
+        self.retry_assoc();
         self.solve();
+        self.retry_assoc();
         self.check_pending();
         self.solve();
+        self.assoc_deferred.clear();
         // Hidden `Diverge` inferred for unmarked private functions: one
         // diverging member makes the whole recursive group diverge.
         if scc.iter().any(|d| self.needs_div.contains(d)) {
@@ -3611,7 +4656,8 @@ impl<'r> Infer<'r> {
             };
             if let Some(w) = report.missing {
                 let msg = format!("This pattern in a {} can fail to match: `{}` isn't covered. Use `match` for patterns that can fail.", p.what, w);
-                let d = self.error("E_REFUTABLE_PATTERN", p.pat.span, msg);
+                let code = if p.what == "parameter" { "E_REFUTABLE_PARAM" } else { "E_REFUTABLE_PATTERN" };
+                let d = self.error(code, p.pat.span, msg);
                 d.witness = Some(w);
             }
         }

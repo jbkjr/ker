@@ -221,7 +221,8 @@ fn flagship_d_autodiff_has_three_cubic_instances() {
     let (c, p) = flagship("d_autodiff");
     let mut names: Vec<&str> = p.instances_of("cubic").iter().map(|f| f.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["cubic<Array[Float]>", "cubic<Dual>", "cubic<Int>"]);
+    // v0.2a deleted `impl Num[Array[a]]`, so the array instance is gone.
+    assert_eq!(names, ["cubic<Dual>", "cubic<Int>"]);
     // Each instance uses its own arithmetic: no dictionaries at run time.
     let dual = p.find_function("cubic<Dual>").unwrap();
     assert!(dual.params.iter().all(|(_, t)| matches!(t, core_ir::IrType::Adt(..))));
@@ -415,12 +416,15 @@ fn tests_must_be_hermetic() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn int_division_suggests_quot() {
+fn int_division_suggests_floor_div() {
+    // v0.2a: the first repair is `floor_div` (Python's `//`); `quot` stays
+    // as a second, truncating alternative.
     let src = "fn avg(a: Int, b: Int) -> Int {\n  (a + b) / 2\n}\n";
     let c = check(src);
     let d = only_diag(&c, "E_INT_DIV");
-    assert!(d.hint.as_deref().is_some_and(|h| h.contains("quot")));
-    assert_eq!(d.repairs[0].replacement, "quot(a + b, 2)");
+    assert!(d.hint.as_deref().is_some_and(|h| h.contains("floor_div") && h.contains("to_float")));
+    assert_eq!(d.repairs[0].replacement, "floor_div(a + b, 2)");
+    assert_eq!(d.repairs[1].replacement, "quot(a + b, 2)");
     assert!(check(&d.repairs[0].apply(src).unwrap()).ok());
 }
 
@@ -736,9 +740,14 @@ fn a10_decreases_cannot_be_bypassed_by_first_class_or_local_calls() {
 
 #[test]
 fn a11_record_headed_impls_dispatch_on_exact_labels() {
-    let c = accepts("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n");
+    // v0.2a orphan rule (PLAN_V1 §1.4): an impl's head must be a nominal
+    // type, never a structural record, so record-headed impls (exact or
+    // open) are rejected outright. Exact-label dispatch moved to nominal
+    // structs.
+    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_ORPHAN_IMPL");
+    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_ORPHAN_IMPL");
+    let c = accepts("trait Pick[a] { fn pick(x: a) -> Int }\ntype X = X(Int)\ntype Y = Y(Int)\nimpl Pick[X] { fn pick(r) { 1 } }\nimpl Pick[Y] { fn pick(r) { 2 } }\nfn main() -> Int { pick(Y(7)) }\n");
     lower_ok(&c);
-    rejects("trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int | r}] { fn pick(q) { 1 } }\nimpl Pick[{y: Int | r}] { fn pick(q) { 2 } }\nfn main() -> Int { pick({y = 7}) }\n", "E_COHERENCE");
 }
 
 #[test]

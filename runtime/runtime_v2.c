@@ -31,6 +31,7 @@ struct KtSlab {
     SlabPage *pages;
     KtStats stats;
     uint64_t fail_after;
+    size_t live_bytes, max_bytes;
 };
 struct KtResource {
     KtResource *next;
@@ -78,6 +79,7 @@ static void *mem_new(KtCtx *c,size_t n) {
     if (s->fail_after==0) kt_trap(c,KT_ERR_OOM,0,"allocation failure");
     if (s->fail_after!=UINT64_MAX) --s->fail_after;
     size_t cap; unsigned k=size_class(n,&cap);
+    if (cap>s->max_bytes-s->live_bytes) kt_trap(c,KT_ERR_OOM,0,"context memory limit");
     Block *b;
     if (k<NCLASS) {
         if (!s->bins[k]) refill(c,k,cap);
@@ -92,6 +94,7 @@ static void *mem_new(KtCtx *c,size_t n) {
     }
     b->link=NULL; b->live=1; b->token=0;
     ++s->stats.allocations; ++s->stats.live_blocks;
+    s->live_bytes+=cap;
     void *p=(unsigned char *)b+64;
     ASAN_UNPOISON_MEMORY_REGION(p,b->size);
     if (n<b->size) ASAN_POISON_MEMORY_REGION((unsigned char *)p+n,b->size-n);
@@ -101,6 +104,7 @@ static void mem_free(KtCtx *c,void *p) {
     if (!p) return;
     KtSlab *s=c->slab; Block *b=block(p);
     b->live=0; b->token=0; ++s->stats.frees; --s->stats.live_blocks;
+    s->live_bytes-=b->size;
     size_t cap; unsigned k=size_class(b->size,&cap);
     if (k<NCLASS) { ASAN_POISON_MEMORY_REGION(p,b->size); b->link=s->bins[k]; s->bins[k]=b; }
     else {
@@ -117,7 +121,7 @@ static void bulk_free(KtCtx *c) {
     SlabPage *page=s->pages;
     while (page) { SlabPage *next=page->next; ASAN_UNPOISON_MEMORY_REGION(page,page->bytes); free(page); page=next; }
     s->pages=NULL; memset(s->bins,0,sizeof s->bins);
-    s->stats.frees+=s->stats.live_blocks; s->stats.live_blocks=0;
+    s->stats.frees+=s->stats.live_blocks; s->stats.live_blocks=0; s->live_bytes=0;
 }
 static int entropy(void *p,size_t n) {
     int fd=open("/dev/urandom",O_RDONLY);
@@ -138,7 +142,7 @@ KtCtx *kt_ctx_new(void) {
     if (!c->slab || !entropy(c->sip_key,sizeof c->sip_key)) {
         free(c->slab); free(c); return NULL;
     }
-    c->slab->owner=pthread_self(); c->slab->fail_after=UINT64_MAX;
+    c->slab->owner=pthread_self(); c->slab->fail_after=UINT64_MAX; c->slab->max_bytes=SIZE_MAX;
     c->rng[0]=UINT64_C(0x9e3779b97f4a7c15);
     c->next_generation=1; c->embedded=1;
     return c;
@@ -156,13 +160,20 @@ int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span,const char **m
     if (message) *message=c->error.static_message;
     return c->error.code!=0;
 }
+void kt_ctx_set_memory_limit(KtCtx *c,size_t max_bytes) {
+    if (!c || !owner(c) || c->poisoned) return;
+    c->slab->max_bytes=max_bytes;
+}
 int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
     if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_OK)
         return K_TRAP;
-    KtBoundary b; b.outer=c->boundary;
+    KtBoundary b; b.outer=c->boundary; b.saved_prompts=c->prompts;
     c->boundary=&b; c->active=1; c->status=K_OK;
     /* Only context-owned mutable state is read after the jump. */
-    if (setjmp(b.jump)==0) entry(c,arg);
+    if (setjmp(b.jump)==0) {
+        entry(c,arg);
+        if (c->finalizer_trapped && !c->finalizer_boundary) kt_finalizer_finish(c);
+    }
     c->boundary=b.outer; c->active=0;
     return (int32_t)c->status;
 }
@@ -174,11 +185,12 @@ void kt_ctx_abort_discard(KtCtx *c) {
 }
 int32_t kt_finalizer_run(KtCtx *c,KtEntry entry,void *arg) {
     if (!c || !owner(c) || c->poisoned || c->draining) return K_TRAP;
-    KtBoundary fb; fb.outer=c->finalizer_boundary;
+    KtBoundary fb; fb.outer=c->finalizer_boundary; fb.saved_prompts=c->prompts;
     c->finalizer_boundary=&fb;
     int trapped=0;
     if (setjmp(fb.jump)==0) entry(c,arg); else trapped=1;
     c->finalizer_boundary=fb.outer;
+    if (trapped) c->prompts=fb.saved_prompts;
     return trapped?K_TRAP:(int32_t)c->status;
 }
 void kt_finalizer_finish(KtCtx *c) {
@@ -1112,6 +1124,16 @@ void kt_sorted_show(KtCtx *c,const KtSortedDict *d,KtShowEntry f,void *data) {
     while (kt_sorted_next(&it,&k,&v)) f(c,k,v,data);
 }
 
+size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
+    int64_t skip=0;
+    for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
+        if (f->label_key==label_key) skip+=f->delta;
+    }
+    return skip>0?(size_t)skip:0;
+}
+KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
+    return kt_prompt_find(c,label_key,kt_evidence_skip(ev,label_key));
+}
 void kt_prompt_push(KtCtx *c,KtPrompt *p,uint64_t label,KtEvidence ev,KtValue state,const KtClause *clauses) {
     if (c->next_generation==UINT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"prompt generation");
     *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL};

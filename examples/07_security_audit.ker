@@ -7,7 +7,7 @@ use std::map
 @total pub fn score_portfolio(weights: Array[Float], returns: Array[Float]) -> Float
   requires len(weights) == len(returns)
 {
-  dot(weights, returns)
+  array::dot(weights, returns)
 }
 
 // Explicit capability boundary: only FS and Console are permitted.

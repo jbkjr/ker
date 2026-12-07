@@ -1280,6 +1280,12 @@ impl<'r> Lowerer<'r> {
             },
             Some(Res::Value(v)) => {
                 let inst = self.t.insts.get(&callee.id).map(|i| i.ty.clone()).unwrap_or(Ty::Error);
+                // A head-type `std` call (`map` on a `List`) runs the
+                // variant the checker selected (`list::map`).
+                let v = match self.t.insts.get(&callee.id).map(|i| i.target) {
+                    Some(Target::Value(t)) => t,
+                    _ => v,
+                };
                 match v {
                     ValueRef::Def(d) if r.def(d).kind == DefKind::Let => {
                         let g = self.global(d);
@@ -2105,14 +2111,56 @@ fn resume_tail(e: &Expr) -> bool {
 /// Wave 2A forms that type-check but have no runtime yet (the evaluator
 /// oracle for them lands in Wave 3): named handlers, `finally` and
 /// first-class continuations. Reported instead of being lowered wrongly.
+/// v0.2a surface forms that type-check but don't run yet (Wave 3): the
+/// statements of a block (and of local functions inside it).
+fn gate_stmts(b: &Block, found: &mut Vec<(Span, &'static str)>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Var { span, .. } => found.push((*span, "A `var` binding")),
+            Stmt::Assign { span, .. } => found.push((*span, "An assignment")),
+            Stmt::With { pat: Some(p), .. } => found.push((p.span, "`with pat <- f(...)`")),
+            Stmt::Fn(f) => {
+                gate_params(&f.params, found);
+                gate_stmts(&f.body, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn gate_params(ps: &[Param], found: &mut Vec<(Span, &'static str)>) {
+    for p in ps {
+        if let Some(pat) = &p.pat {
+            found.push((pat.span, "A destructuring parameter"));
+        }
+    }
+}
+
 fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
     use crate::totality::{visit_block, visit_expr};
     let r = &c.resolved;
+    let t = &c.typed;
     let mut out = Vec::new();
+    let is_array = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Con(TyCon::Array, _) | Ty::Error)).unwrap_or(true);
+    let is_record = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Record(_) | Ty::Tuple(_) | Ty::Error | Ty::Var(_))).unwrap_or(true);
     for d in &r.defs {
         let item = r.item(d.id);
         let mut found: Vec<(Span, &'static str)> = Vec::new();
         let mut f = |e: &Expr| match &e.kind {
+            ExprKind::Interp(_) => found.push((e.span, "String interpolation")),
+            ExprKind::For { .. } => found.push((e.span, "A `for` loop")),
+            ExprKind::While { .. } => found.push((e.span, "A `while` loop")),
+            ExprKind::Break | ExprKind::Continue => found.push((e.span, "`break`/`continue`")),
+            ExprKind::Return(_) => found.push((e.span, "`return`")),
+            ExprKind::Try(_) => found.push((e.span, "Postfix `?`")),
+            ExprKind::StructLit { .. } => found.push((e.span, "A struct literal")),
+            ExprKind::Dict(_) => found.push((e.span, "A dict literal")),
+            ExprKind::BraceEq { .. } if r.brace_eq_assigns.contains(&e.id) => found.push((e.span, "An assignment `{ x = e }`")),
+            ExprKind::Binary(BinOp::Mod, ..) => found.push((e.span, "`%`")),
+            ExprKind::Binary(BinOp::Pipe, ..) if r.pipe_placeholders.contains(&e.id) => found.push((e.span, "A `_` pipe placeholder")),
+            ExprKind::Index(base, _) if !is_array(base.id) => found.push((e.span, "Indexing a map or dict with `[...]`")),
+            ExprKind::Field(base, ..) if !is_record(base.id) => found.push((e.span, "A struct field read")),
+            ExprKind::Lambda(ps, _) if ps.iter().any(|p| p.pat.is_some()) => found.push((e.span, "A destructuring parameter")),
             ExprKind::Handle(_, h) => {
                 if let Some((_, _, sp)) = &h.as_name {
                     found.push((*sp, "A named handler (`handle ... as h`)"));
@@ -2120,16 +2168,36 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
                 if let Some(fin) = &h.finally {
                     found.push((fin.span, "A `finally` clause"));
                 }
+                if r.state_var_handlers.contains(&e.id) {
+                    found.push((e.span, "Handler state as a clause-scoped `var`"));
+                }
+            }
+            ExprKind::Call(..) => {
+                if t.dot_calls.contains_key(&e.id) {
+                    found.push((e.span, "A receiver dot-call `x.f(...)`"));
+                }
+                if t.throw_conversions.contains_key(&e.id) {
+                    found.push((e.span, "A `ToError` conversion at the declared `Throw[Error]` boundary"));
+                }
             }
             ExprKind::Var(_) => {
-                if let Some(Res::Local(crate::resolve::LocalId(b))) = r.res.get(&e.id) {
-                    if r.clause_op.contains_key(b) {
+                match r.res.get(&e.id) {
+                    Some(Res::Local(crate::resolve::LocalId(b))) if r.clause_op.contains_key(b) => {
                         found.push((e.span, "A first-class `resume` (continuation value)"));
                     }
+                    Some(Res::Value(ValueRef::Builtin(b))) if matches!(r.builtins[b.index()].name, "debug_trace" | "open_read_dir" | "open_write_dir") => {
+                        found.push((e.span, "This built-in"));
+                    }
+                    Some(Res::Value(ValueRef::Method(tr, i))) if r.trait_(*tr).methods.get(*i as usize).is_some_and(|m| m.default_body.is_some()) => {
+                        found.push((e.span, "A trait method with a default body"));
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         };
+        // Statements: the top-level body, then every nested block.
+        let mut top: Vec<&Block> = Vec::new();
         match (d.kind, &item.kind) {
             (DefKind::Fn | DefKind::ImplMethod, _) => {
                 if let Some(fd) = r.fn_decl(d.id) {
@@ -2137,13 +2205,37 @@ fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
                         visit_expr(&ct.expr, &mut f);
                     }
                     visit_block(&fd.body, &mut f);
+                    top.push(&fd.body);
                 }
             }
             (DefKind::Let, ItemKind::Let(l)) => visit_expr(&l.value, &mut f),
-            (DefKind::Test, ItemKind::Test(t)) => visit_block(&t.body, &mut f),
-            (DefKind::Prop, ItemKind::Prop(p)) => visit_block(&p.body, &mut f),
+            (DefKind::Test, ItemKind::Test(tb)) => {
+                visit_block(&tb.body, &mut f);
+                top.push(&tb.body);
+            }
+            (DefKind::Prop, ItemKind::Prop(p)) => {
+                visit_block(&p.body, &mut f);
+                top.push(&p.body);
+            }
             _ => {}
         }
+        if let Some(fd) = r.fn_decl(d.id).filter(|_| matches!(d.kind, DefKind::Fn | DefKind::ImplMethod)) {
+            gate_params(&fd.params, &mut found);
+        }
+        if let (DefKind::Prop, ItemKind::Prop(p)) = (d.kind, &item.kind) {
+            gate_params(&p.params, &mut found);
+        }
+        let mut nested: Vec<(Span, &'static str)> = Vec::new();
+        for b in top {
+            gate_stmts(b, &mut nested);
+            visit_block(b, &mut |e: &Expr| match &e.kind {
+                ExprKind::Block(b) | ExprKind::Lambda(_, b) | ExprKind::If(_, b, _) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => gate_stmts(b, &mut nested),
+                _ => {}
+            });
+        }
+        found.extend(nested);
+        found.sort_by_key(|(sp, _)| (sp.start, sp.end));
+        found.dedup_by_key(|(sp, _)| (sp.start, sp.end));
         for (span, what) in found {
             out.push(
                 Diagnostic::error("E_UNSUPPORTED_RUNTIME", d.source, span, format!("{} type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).", what))

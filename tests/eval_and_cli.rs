@@ -159,7 +159,7 @@ const EXAMPLE_OUTPUT: [(&str, &str); 8] = [
     ("01_bank_effects", "bob now has 60\n"),
     ("02_red_black_fbip", "black_height = 2\nsorted = Cons(2, Cons(4, Cons(7, Cons(10, Cons(12, Cons(15, Cons(20, Nil)))))))\n"),
     ("03_bayesian_inference", "Exact P(rain | wet)       = 0.3576876756322762\nMonte Carlo (seed=42)     = 0.3607218921645555\n"),
-    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\ncubic([1.0, 2.0, 3.0]) = [0.0, 4.0, 18.0]\n"),
+    ("04_autodiff", "cubic(3) = 18\nd/dx (x^3 - x^2) at x=2 = 8.0\n"),
     ("05_reverse_fbip", "sum = 50005000\n"),
     (
         "07_security_audit",
@@ -1121,6 +1121,9 @@ fn c10_native_runs_leave_nothing_in_the_temp_dir() {
 fn a5_a11_runtime_contract_check_and_record_dispatch() {
     let e = trap("fn ignore(k: () -> Int) -> Int { 9 }\nfn f() -> Int\n  ensures result == 1\n{\n  with ignore;\n  1\n}\nfn main() -> Int { f() }\n");
     assert_eq!(e.category.as_str(), "contract:ensures", "{}", e);
-    let src = "trait Pick[a] { fn pick(x: a) -> Int }\nimpl Pick[{x: Int}] { fn pick(r) { 1 } }\nimpl Pick[{y: Int}] { fn pick(r) { 2 } }\nimpl Pick[{x: Int, y: Int}] { fn pick(r) { r.x + r.y } }\nfn main() -> (Int, Int, Int) { (pick({y = 7}), pick({x = 7}), pick({y = 7, x = 30})) }\n";
+    // v0.2a orphan rule: record-headed impls are rejected (`E_ORPHAN_IMPL`),
+    // so dispatch is exercised on nominal types (positional constructors:
+    // struct literals are runtime-gated until Wave 3).
+    let src = "trait Pick[a] { fn pick(x: a) -> Int }\ntype X = X(Int)\ntype Y = Y(Int)\ntype XY = XY(Int, Int)\nimpl Pick[X] { fn pick(r) { 1 } }\nimpl Pick[Y] { fn pick(r) { 2 } }\nimpl Pick[XY] { fn pick(r) { match r { XY(x, y) => x + y } } }\nfn main() -> (Int, Int, Int) { (pick(Y(7)), pick(X(7)), pick(XY(30, 7))) }\n";
     assert_eq!(value(src), "(2, 1, 37)");
 }

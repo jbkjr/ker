@@ -558,6 +558,30 @@ static void incompat_ord_entry(KtCtx *c,void *arg) {
     KtDict *b=kt_dict_new(c,&alt,KT_INT,KT_INT);
     (void)kt_dict_eq(c,a,b,NULL,NULL);
 }
+static void fin_prompt_inner(KtCtx *c,void *arg) {
+    (void)arg;
+    KtPrompt inner;
+    kt_prompt_push(c,&inner,0xBEEF,NULL,kt_unit(),NULL);
+    kt_trap(c,KT_ERR_INVALID,77,"inner prompt finalizer trap");
+}
+static void fin_prompt_outer_entry(KtCtx *c,void *arg) {
+    int *saw_outer=(int *)arg;
+    KtPrompt outer;
+    kt_prompt_push(c,&outer,0xBEEF,NULL,kt_unit(),NULL);
+    int32_t r=kt_finalizer_run(c,fin_prompt_inner,NULL);
+    assert(r==K_TRAP);
+    /* Sol F1: ctx->prompts must be restored to &outer (never dangling inner!). */
+    assert(kt_prompt_find(c,0xBEEF,0)==&outer);
+    *saw_outer=1;
+    kt_prompt_pop(c,&outer);
+    /* Return normally: kt_ctx_run flushes deferred trap cleanly! */
+}
+static void mem_limit_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    KtHeader *h=NULL;
+    for (int i=0;i<64;i++) h=&kt_cons(c,h,i)->h;
+    kt_drop(c,h);
+}
 static void review_fixes_test(KtCtx *healthy_ctx) {
     /* 1. Double-arm drains original callback, never replacement */
     {
@@ -611,7 +635,42 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_ctx_run(c2,incompat_ord_entry,NULL)==K_TRAP && kt_ctx_poisoned(c2));
         no_leaks(c2); kt_ctx_free(c2);
     }
-    puts("PASS Astra review fixes: unaligned F64, donatable lease, double-arm, abort-pop, finalizer drain, ref Ord/compat");
+    /* 6. Sol F1: trapping inner finalizer restores ctx->prompts & flushes at kt_ctx_run exit */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        int saw_outer=0;
+        assert(kt_ctx_run(c,fin_prompt_outer_entry,&saw_outer)==K_TRAP && kt_ctx_poisoned(c));
+        assert(saw_outer==1);
+        uint32_t code=0,span=0; const char *msg=NULL;
+        assert(kt_ctx_error(c,&code,&span,&msg) && code==KT_ERR_INVALID && span==77);
+        no_leaks(c); kt_ctx_free(c);
+    }
+    /* 7. Council #1: per-KtCtx memory cap traps with KT_ERR_OOM and 0 leaks */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        kt_ctx_set_memory_limit(c,256);
+        assert(kt_ctx_run(c,mem_limit_entry,NULL)==K_TRAP && kt_ctx_poisoned(c));
+        uint32_t code=0; const char *msg=NULL;
+        assert(kt_ctx_error(c,&code,NULL,&msg) && code==KT_ERR_OOM && msg && !strcmp(msg,"context memory limit"));
+        no_leaks(c); kt_ctx_free(c);
+    }
+    /* 8. Sol F3: KtEvFrame Mask/Dup skip-depth lookup */
+    {
+        KtPrompt p1,p2;
+        kt_prompt_push(healthy_ctx,&p1,0xAA,NULL,kt_unit(),NULL);
+        kt_prompt_push(healthy_ctx,&p2,0xAA,NULL,kt_unit(),NULL);
+        KtEvFrame mask1={NULL,0xAA,+1};
+        KtEvFrame dup1={&mask1,0xAA,-1};
+        KtEvFrame other={&mask1,0xBB,+1};
+        assert(kt_prompt_find_ev(healthy_ctx,NULL,0xAA)==&p2);
+        assert(kt_prompt_find_ev(healthy_ctx,&mask1,0xAA)==&p1);
+        assert(kt_prompt_find_ev(healthy_ctx,&other,0xAA)==&p1);
+        assert(kt_prompt_find_ev(healthy_ctx,&dup1,0xAA)==&p2);
+        kt_prompt_pop(healthy_ctx,&p2);
+        kt_prompt_pop(healthy_ctx,&p1);
+        no_leaks(healthy_ctx);
+    }
+    puts("PASS Astra+Sol review fixes & isolate memory cap");
 }
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);

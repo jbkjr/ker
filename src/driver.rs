@@ -156,11 +156,23 @@ impl Checked {
     }
 }
 
+/// Build profile options for checking.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckOptions {
+    /// A `--release` build: `debug_trace` is a compile error.
+    pub release: bool,
+}
+
 /// Run every analysis.
 pub fn check(front: Frontend) -> Checked {
+    check_with(front, CheckOptions::default())
+}
+
+/// Run every analysis for a build profile.
+pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     let Frontend { sources, modules, diagnostics: mut diags, entry } = front;
     infer::register_sources(&sources);
-    let mut resolved = resolve::resolve(modules);
+    let mut resolved = resolve::resolve_with(modules, opts.release);
     diags.append(&mut resolved.diagnostics);
     let mut div = totality::analyze(&resolved);
     let mut typed = infer::infer_program(&resolved, &div);
