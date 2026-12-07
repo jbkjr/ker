@@ -1,4 +1,4 @@
-//! Core IR, version 1 — **FROZEN**.
+//! Core IR, version 2 (v0.2a Wave 3).
 //!
 //! The typed, monomorphic, A-normal-form program that both back ends
 //! consume: the reference evaluator (`eval`) and the native compiler
@@ -30,13 +30,33 @@
 //!   continuation reinstalls the handler (with the new state, if any).
 //! * **Records** list fields sorted by label, in types and values.
 //! * **Contracts** that could not be proved statically appear as
-//!   [`IrRhs::ContractCheck`]; proved ones are erased.
+//!   [`IrRhs::ContractCheck`]; proved ones are erased (or kept with
+//!   `proved: true` in `verify-proved` mode).
+//!
+//! Version 2 adds (all handled by the reference evaluator; the outgoing
+//! v0.1 native prototype refuses them with `E_NATIVE_UNSUPPORTED`):
+//!
+//! * **Mutable locals** for `var`: a local bound by `Let` may later be
+//!   overwritten by [`IrRhs::Assign`] (value semantics: every read copies,
+//!   continuations snapshot the activation).
+//! * **Structured loops**: [`IrRhs::Loop`] runs its body repeatedly in the
+//!   same activation (constant evaluator stack); a body that finishes
+//!   normally starts the next iteration, [`IrExpr::Continue`] does so early
+//!   and [`IrExpr::Break`] leaves the loop with a value. `return` is a break
+//!   out of a loop wrapping the whole function body.
+//! * **Exact effect identity**: [`IrRhs::Perform`] and [`Handler`] carry the
+//!   effect's type arguments, so `Throw[Int]` and `Throw[String]` handlers
+//!   never catch each other's operations; [`IrRhs::Mask`] / [`IrRhs::Dup`]
+//!   implement skip-depth-1 evidence lifting; scoped handlers (`cap effect`,
+//!   `handle ... as h`) mint a fresh prompt that `Perform { target }` names.
+//! * **`finally`** clauses on handlers, `multi` metadata on operations,
+//!   sized scalars, struct field names and positional constructor fields.
 
 use std::fmt;
 
 use crate::span::Span;
 
-pub const IR_VERSION: u32 = 1;
+pub const IR_VERSION: u32 = 2;
 
 macro_rules! ir_id {
     ($($(#[$m:meta])* $name:ident),*) => {$(
@@ -75,6 +95,22 @@ pub enum IrType {
     /// Immutable UTF-8 string.
     String,
     Unit,
+    /// Fixed-width scalars (v0.2a): checked arithmetic at their own width.
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
+    /// IEEE-754 single precision.
+    F32,
+    /// A Unicode scalar value.
+    Char,
+    /// Immutable byte string.
+    Bytes,
+    /// A scoped capability handle (`ReadDir@s`, `handle ... as h`).
+    Cap(EffectIdx),
     /// Persistent array (copy-on-write; updated in place when unique).
     Array(Box<IrType>),
     /// Persistent ordered map, keys compared structurally.
@@ -97,7 +133,25 @@ pub enum IrType {
 
 impl IrType {
     pub fn is_scalar(&self) -> bool {
-        matches!(self, IrType::Int | IrType::Float | IrType::Bool | IrType::Unit)
+        matches!(self, IrType::Int | IrType::Float | IrType::Bool | IrType::Unit | IrType::I8 | IrType::I16 | IrType::I32 | IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 | IrType::F32 | IrType::Char)
+    }
+
+    /// The fixed-width scalar kind of this type, if it has one (`Int` is
+    /// `I64`).
+    pub fn scalar_kind(&self) -> Option<ScalarKind> {
+        Some(match self {
+            IrType::Int => ScalarKind::I64,
+            IrType::I8 => ScalarKind::I8,
+            IrType::I16 => ScalarKind::I16,
+            IrType::I32 => ScalarKind::I32,
+            IrType::U8 => ScalarKind::U8,
+            IrType::U16 => ScalarKind::U16,
+            IrType::U32 => ScalarKind::U32,
+            IrType::U64 => ScalarKind::U64,
+            IrType::F32 => ScalarKind::F32,
+            IrType::Float => ScalarKind::F64,
+            _ => return None,
+        })
     }
 
     /// Replace `Param(i)` with `args[i]`.
@@ -113,6 +167,129 @@ impl IrType {
             IrType::Cont(ps, r) => IrType::Cont(ps.iter().map(|t| t.subst(args)).collect(), Box::new(r.subst(args))),
             other => other.clone(),
         }
+    }
+}
+
+/// A numeric scalar kind (arithmetic width and signedness).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F64,
+}
+
+impl ScalarKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ScalarKind::I8 => "I8",
+            ScalarKind::I16 => "I16",
+            ScalarKind::I32 => "I32",
+            ScalarKind::I64 => "Int",
+            ScalarKind::U8 => "U8",
+            ScalarKind::U16 => "U16",
+            ScalarKind::U32 => "U32",
+            ScalarKind::U64 => "U64",
+            ScalarKind::F32 => "F32",
+            ScalarKind::F64 => "Float",
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, ScalarKind::F32 | ScalarKind::F64)
+    }
+
+    /// Inclusive range of an integer kind (`U64` as `i128`).
+    pub fn int_range(self) -> (i128, i128) {
+        match self {
+            ScalarKind::I8 => (i8::MIN as i128, i8::MAX as i128),
+            ScalarKind::I16 => (i16::MIN as i128, i16::MAX as i128),
+            ScalarKind::I32 => (i32::MIN as i128, i32::MAX as i128),
+            ScalarKind::I64 => (i64::MIN as i128, i64::MAX as i128),
+            ScalarKind::U8 => (0, u8::MAX as i128),
+            ScalarKind::U16 => (0, u16::MAX as i128),
+            ScalarKind::U32 => (0, u32::MAX as i128),
+            ScalarKind::U64 => (0, u64::MAX as i128),
+            ScalarKind::F32 | ScalarKind::F64 => (0, 0),
+        }
+    }
+}
+
+/// An arithmetic operation on a fixed-width scalar ([`BuiltinOp::Num`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumOp {
+    Add,
+    Sub,
+    Mul,
+    /// Real division (floats only).
+    Div,
+    Neg,
+    /// From an `Int` literal (traps when out of range).
+    FromInt,
+    /// From a `Float` literal (`F32` rounds).
+    FromFloat,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    /// `Option` results.
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
+    Sqrt,
+    Exp,
+    Log,
+}
+
+impl NumOp {
+    pub fn arity(self) -> usize {
+        match self {
+            NumOp::Neg | NumOp::FromInt | NumOp::FromFloat | NumOp::Sqrt | NumOp::Exp | NumOp::Log => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// An effect's runtime identity: the effect plus its type arguments
+/// (`Throw[Int]` and `Throw[String]` are different labels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectKey {
+    pub effect: EffectIdx,
+    pub args: Vec<IrType>,
+}
+
+impl EffectKey {
+    /// Do two label instances name the same runtime effect? `Erased`
+    /// arguments (statically unknown) match anything.
+    pub fn matches(&self, effect: EffectIdx, args: &[IrType]) -> bool {
+        self.effect == effect && type_args_match(&self.args, args)
+    }
+}
+
+/// Type-argument lists equal up to `Erased`.
+pub fn type_args_match(a: &[IrType], b: &[IrType]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| types_match(x, y))
+}
+
+fn types_match(a: &IrType, b: &IrType) -> bool {
+    match (a, b) {
+        (IrType::Erased, _) | (_, IrType::Erased) => true,
+        (IrType::Array(x), IrType::Array(y)) => types_match(x, y),
+        (IrType::Map(k1, v1), IrType::Map(k2, v2)) => types_match(k1, k2) && types_match(v1, v2),
+        (IrType::Tuple(x), IrType::Tuple(y)) | (IrType::Adt(_, x), IrType::Adt(_, y)) if x.len() == y.len() => {
+            (!matches!((a, b), (IrType::Adt(i, _), IrType::Adt(j, _)) if i != j)) && x.iter().zip(y).all(|(p, q)| types_match(p, q))
+        }
+        (IrType::Record(x), IrType::Record(y)) => x.len() == y.len() && x.iter().zip(y).all(|((n1, t1), (n2, t2))| n1 == n2 && types_match(t1, t2)),
+        (IrType::Fn(p1, r1), IrType::Fn(p2, r2)) | (IrType::Cont(p1, r1), IrType::Cont(p2, r2)) => type_args_match(p1, p2) && types_match(r1, r2),
+        _ => a == b,
     }
 }
 
@@ -134,6 +311,27 @@ pub struct Program {
     pub source_digest: String,
     /// Source file names, indexed by the `source` fields below.
     pub sources: Vec<String>,
+    /// Hand-written `Eq` / `Ord` / `Show` impls of (non-generic) data
+    /// types that a structural comparison or `show` reaches inside a
+    /// container: the evaluator calls them there instead of the derived
+    /// behavior.
+    pub core_impls: Vec<CoreImpl>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreTrait {
+    Eq,
+    Ord,
+    Show,
+}
+
+/// A hand-written core-trait impl: `func` is `eq(x, y) -> Bool`,
+/// `cmp(x, y) -> Ordering` or `show(x) -> String` at type `ty`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreImpl {
+    pub ty: TypeIdx,
+    pub trait_: CoreTrait,
+    pub func: FnId,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +350,11 @@ pub struct CtorDef {
     pub tag: u32,
     /// Field types, possibly mentioning `Param`.
     pub fields: Vec<IrType>,
+    /// Field names of a named-field constructor (`struct P { x, y }`,
+    /// `Circle { r: Float }`), in field order; `Show` prints them.
+    pub field_names: Option<Vec<String>>,
+    /// The constructor of a nominal `struct` (shown as `P { x: 1 }`).
+    pub is_struct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +367,8 @@ pub struct EffectDef {
     /// Provided by the runtime when no handler is installed
     /// (Console, FS, Clock, Rand).
     pub host: bool,
+    /// A `cap effect`: only performed through a scoped handle.
+    pub cap: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +378,10 @@ pub struct OpDef {
     /// `Erased` (operation-polymorphic types such as `fail(msg) -> a`).
     pub params: Vec<IrType>,
     pub ret: IrType,
+    /// Declared `multi`: its continuation may be resumed more than once.
+    /// Any other operation's continuation is one-shot at run time
+    /// (`E_ONESHOT_VIOLATED`).
+    pub multi: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +408,8 @@ pub enum FnKind {
     Prop,
     /// A `decreases` measure.
     Measure,
+    /// A lifted `finally` clause.
+    HandlerFinally,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +511,9 @@ pub enum Field {
     Index(u32),
     /// Record field.
     Label(String),
+    /// Field `i` of the single constructor of a nominal type (`p.x` on a
+    /// `struct`).
+    Ctor(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -323,15 +537,43 @@ pub enum IrRhs {
     /// structural operations: comparisons, `Show`, maps).
     Builtin { op: BuiltinOp, args: Vec<Atom>, arg_types: Vec<IrType> },
     /// Perform an operation; evaluates to the value the handler resumes with.
-    Perform { effect: EffectIdx, op: u32, args: Vec<Atom> },
+    /// `effect_args` are the effect's type arguments (part of its runtime
+    /// identity); `target`, when present, is a scoped handle (a capability
+    /// value) naming the exact handler instance.
+    Perform { effect: EffectIdx, op: u32, args: Vec<Atom>, effect_args: Vec<IrType>, target: Option<Atom> },
     Handle(Box<Handler>),
     /// Resume a continuation: `args` = [value] or [value, new_state].
     Resume { k: Atom, args: Vec<Atom> },
-    /// Trap with `message` (blaming `blame`) unless `cond` is true.
+    /// Trap with `message` (blaming `blame`, the callee's contract, and
+    /// `caller`, the call site when known) unless `cond` is true. `spec`
+    /// marks a `spec requires`/`spec ensures` (erased in release builds);
+    /// `proved` marks a check the static prover discharged, kept only in
+    /// `verify-proved` mode (firing it is `E_PROVER_SOUNDNESS_BUG`).
     /// Evaluates to `Unit`.
-    ContractCheck { kind: ContractKind, cond: Atom, message: String, source: u32, blame: Span },
+    ContractCheck { kind: ContractKind, cond: Atom, message: String, source: u32, blame: Span, caller: Option<Span>, spec: bool, proved: bool },
     /// A nested non-tail expression (typically a `Switch`).
     Expr(Box<IrExpr>),
+    /// A structured loop: run `body` again each time it finishes normally
+    /// (or reaches [`IrExpr::Continue`]); [`IrExpr::Break`] leaves it.
+    Loop { id: u32, body: Box<IrExpr> },
+    /// Overwrite mutable local `var` (a `var` or handler-state binder).
+    /// Evaluates to `Unit`.
+    Assign { var: LocalId, value: Atom },
+    /// Leave the enclosing [`IrRhs::Loop`] `id` with `value` (which binds
+    /// that loop's `Let`). Never produces a value: the body of its own `Let`
+    /// is dead. May sit inside nested non-tail expressions of the same
+    /// function.
+    Break { id: u32, value: Atom },
+    /// Start the next iteration of the enclosing [`IrRhs::Loop`] `id`
+    /// (never produces a value).
+    Continue { id: u32 },
+    /// Run `body` (a call) with one more pending skip for `label`: its
+    /// performs of `label` pass over the innermost enclosing handler of
+    /// `label` outside this point (evidence lifting, `Mask[L]`).
+    Mask { label: EffectKey, body: Box<IrRhs> },
+    /// Run `body` (a call) cancelling one pending `Mask` skip of `label`
+    /// (row contraction at the call site, `Dup[L]`).
+    Dup { label: EffectKey, body: Box<IrRhs> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +587,8 @@ pub enum ContractKind {
     /// `decreases` measure: at each recursive call the new measure must be
     /// non-negative and smaller than the current one.
     Decreases,
+    /// A type's `invariant`, checked at construction.
+    Invariant,
 }
 
 impl ContractKind {
@@ -354,6 +598,7 @@ impl ContractKind {
             ContractKind::Ensures => "ensures",
             ContractKind::Assert => "assert",
             ContractKind::Decreases => "decreases",
+            ContractKind::Invariant => "invariant",
         }
     }
 }
@@ -392,7 +637,8 @@ impl ResumeKind {
 
 /// `handle body { let s = init, return(x) => ..., op(args) => ... }`.
 ///
-/// * `body`: `fn(captures) -> body_ty`, run with this handler installed.
+/// * `body`: `fn(captures [, handle]) -> body_ty`, run with this handler
+///   installed (`handle` only for a `scoped` handler).
 /// * `ret`: `fn(captures, value: body_ty [, state]) -> result_ty`; when
 ///   absent the body's value is the result (`body_ty == result_ty`).
 /// * each clause: `fn(captures, op args..., k: Cont [, state]) -> result_ty`,
@@ -401,11 +647,22 @@ impl ResumeKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Handler {
     pub effect: EffectIdx,
+    /// The handled effect's type arguments (runtime identity).
+    pub effect_args: Vec<IrType>,
     pub state: Option<(IrType, Atom)>,
+    /// A scoped handler (`handle ... as h`, a `cap effect`, an internal
+    /// prompt): installing it mints a fresh prompt, and `body` takes that
+    /// handle as its one parameter. Only `Perform`s that target the handle
+    /// reach it.
+    pub scoped: bool,
     pub body: Closure,
     pub body_ty: IrType,
     pub ret: Option<Closure>,
     pub clauses: Vec<OpClause>,
+    /// `finally`: `fn(captures [, state]) -> Unit`, run once per dynamic
+    /// installation when the handler is left (normal return, an abort by
+    /// one of its clauses, or a trap unwinding through it), innermost first.
+    pub finally: Option<Closure>,
     pub result_ty: IrType,
 }
 
@@ -511,12 +768,36 @@ pub enum BuiltinOp {
     MapFindOr,
     MapRemove,
     MapLen,
+    // ---- v0.2a (IR v2) ------------------------------------------------
+    /// Fixed-width scalar arithmetic (checked, wrapping, saturating).
+    Num(NumOp, ScalarKind),
+    /// `str::len`: UTF-8 byte length (O(1)).
+    StrByteLen,
+    /// `str::char_len`: number of Unicode scalar values.
+    StrCharLen,
+    /// `str::chars`: the scalar values, each as a one-character String.
+    StrChars,
+    /// `format(value, spec)`: a Python-subset format spec (`.4f`, `04d`,
+    /// `>10`) applied to an `Int`, `Float`, `String` or `Bool`.
+    FormatSpec,
+    /// `debug_trace(label, value)`: print `label: show(value)` to stderr and
+    /// return `value`.
+    DebugTrace,
+    /// The entries of a `Map` as an array of pairs, in key order.
+    MapEntries,
+    /// `fs::open_read_dir(path)`: a confined read-only directory handle.
+    OpenReadDir,
+    /// `fs::open_write_dir(path)`: a confined writable directory handle.
+    OpenWriteDir,
+    /// `Int` floored modulo (`%`, `floor_mod`); traps on zero.
+    FloorMod,
 }
 
 impl BuiltinOp {
     pub fn name(self) -> String {
         match self {
             BuiltinOp::Compare(c) => format!("compare{}", c.as_str()),
+            BuiltinOp::Num(op, k) => format!("num_{:?}_{}", op, k.name()).to_lowercase(),
             other => {
                 let s = format!("{:?}", other);
                 let mut out = String::new();
@@ -536,7 +817,9 @@ impl BuiltinOp {
         use BuiltinOp::*;
         match self {
             MapEmpty => 0,
+            Num(op, _) => op.arity(),
             IntNeg | IntAbs | FloatNeg | FloatAbs | Sqrt | Exp | Log | ToFloat | ToInt | Show | StrLen | ArrayLen | Sum | MapFromArray | MapLen => 1,
+            StrByteLen | StrCharLen | StrChars | MapEntries | OpenReadDir | OpenWriteDir => 1,
             Approx | StrSlice | ArraySet | MapInsert | MapFindOr => 3,
             _ => 2,
         }
@@ -590,7 +873,7 @@ pub fn drop_expr(e: IrExpr) {
         match &mut e {
             IrExpr::Let { rhs, body, .. } => {
                 stack.push(std::mem::replace(&mut **body, IrExpr::Atom(Atom::Unit)));
-                if let IrRhs::Expr(inner) = rhs {
+                if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
                     stack.push(std::mem::replace(&mut **inner, IrExpr::Atom(Atom::Unit)));
                 }
             }
@@ -626,7 +909,7 @@ impl Function {
                         if let Some(slot) = out.get_mut(var.index()) {
                             *slot = Some(ty.clone());
                         }
-                        if let IrRhs::Expr(inner) = rhs {
+                        if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
                             work.push(inner);
                         }
                         e = body;
@@ -664,7 +947,7 @@ pub fn verify(p: &Program) -> Result<(), Vec<String>> {
             errs.push(format!("function {} has id {}", i, f.id.0));
         }
         let n = f.num_locals as usize;
-        let mut v = Verifier { p, f, bound: vec![false; n], ever: vec![false; n], errs: &mut errs };
+        let mut v = Verifier { p, f, bound: vec![false; n], ever: vec![false; n], loops: Vec::new(), errs: &mut errs };
         for (l, _) in f.captures.iter().chain(&f.params) {
             v.bind(*l);
         }
@@ -714,6 +997,8 @@ struct Verifier<'a> {
     bound: Vec<bool>,
     /// Bound anywhere so far (each local is bound once per function).
     ever: Vec<bool>,
+    /// Enclosing loop ids (`Break`/`Continue` must name one).
+    loops: Vec<u32>,
     errs: &'a mut Vec<String>,
 }
 
@@ -863,8 +1148,11 @@ impl Verifier<'_> {
                     self.err(format!("builtin {} with {} args", op.name(), args.len()));
                 }
             }
-            IrRhs::Perform { effect, op, args } => {
+            IrRhs::Perform { effect, op, args, target, .. } => {
                 args.iter().for_each(|a| self.atom(a));
+                if let Some(t) = target {
+                    self.atom(t);
+                }
                 match self.p.effects.get(effect.index()).and_then(|e| e.ops.get(*op as usize)) {
                     Some(o) if o.params.len() == args.len() => {}
                     _ => self.err(format!("bad perform {}/{}", effect.0, op)),
@@ -874,10 +1162,13 @@ impl Verifier<'_> {
                 if let Some((_, init)) = &h.state {
                     self.atom(init);
                 }
-                self.closure(&h.body, 0);
+                self.closure(&h.body, h.scoped as usize);
                 let ns = h.state.is_some() as usize;
                 if let Some(r) = &h.ret {
                     self.closure(r, 1 + ns);
+                }
+                if let Some(fin) = &h.finally {
+                    self.closure(fin, ns);
                 }
                 match self.p.effects.get(h.effect.index()) {
                     Some(eff) => {
@@ -908,6 +1199,39 @@ impl Verifier<'_> {
                 self.expr(e);
                 self.bound = saved;
             }
+            IrRhs::Loop { id, body } => {
+                if self.loops.contains(id) {
+                    self.err(format!("loop id {} reused while active", id));
+                }
+                self.loops.push(*id);
+                let saved = self.bound.clone();
+                self.expr(body);
+                self.bound = saved;
+                self.loops.pop();
+            }
+            IrRhs::Assign { var, value } => {
+                self.atom(value);
+                if !self.bound.get(var.index()).copied().unwrap_or(false) {
+                    self.err(format!("assignment to %{} outside its scope", var.0));
+                }
+            }
+            IrRhs::Break { id, value } => {
+                self.atom(value);
+                if !self.loops.contains(id) {
+                    self.err(format!("break out of loop {} outside it", id));
+                }
+            }
+            IrRhs::Continue { id } => {
+                if !self.loops.contains(id) {
+                    self.err(format!("continue of loop {} outside it", id));
+                }
+            }
+            IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => {
+                if matches!(**body, IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Assign { .. } | IrRhs::Break { .. } | IrRhs::Continue { .. }) {
+                    self.err("mask/dup must wrap a call".into());
+                }
+                self.rhs(body);
+            }
         }
     }
 }
@@ -932,6 +1256,17 @@ impl fmt::Display for IrType {
             IrType::Bool => write!(f, "Bool"),
             IrType::String => write!(f, "String"),
             IrType::Unit => write!(f, "Unit"),
+            IrType::I8 => write!(f, "I8"),
+            IrType::I16 => write!(f, "I16"),
+            IrType::I32 => write!(f, "I32"),
+            IrType::U8 => write!(f, "U8"),
+            IrType::U16 => write!(f, "U16"),
+            IrType::U32 => write!(f, "U32"),
+            IrType::U64 => write!(f, "U64"),
+            IrType::F32 => write!(f, "F32"),
+            IrType::Char => write!(f, "Char"),
+            IrType::Bytes => write!(f, "Bytes"),
+            IrType::Cap(e) => write!(f, "Cap[E{}]", e.0),
             IrType::Array(t) => write!(f, "Array[{}]", t),
             IrType::Map(k, v) => write!(f, "Map[{}, {}]", k, v),
             IrType::Tuple(ts) => {
@@ -1016,23 +1351,30 @@ impl Program {
             IrRhs::FieldGet { base, field } => match field {
                 Field::Index(i) => write!(out, "{}.{}", base, i).unwrap(),
                 Field::Label(l) => write!(out, "{}.{}", base, l).unwrap(),
+                Field::Ctor(i) => write!(out, "{}.#{}", base, i).unwrap(),
             },
             IrRhs::MakeClosure { func, captures } => write!(out, "closure {}[{}]", self.fname(*func), atoms(captures)).unwrap(),
             IrRhs::CallDirect { func, args } => write!(out, "call {}({})", self.fname(*func), atoms(args)).unwrap(),
             IrRhs::CallIndirect { callee, args } => write!(out, "call_indirect {}({})", callee, atoms(args)).unwrap(),
             IrRhs::Builtin { op, args, .. } => write!(out, "builtin {}({})", op.name(), atoms(args)).unwrap(),
-            IrRhs::Perform { effect, op, args } => {
+            IrRhs::Perform { effect, op, args, effect_args, target } => {
                 let name = self.effects.get(effect.index()).map(|e| format!("{}.{}", e.name, e.ops.get(*op as usize).map(|o| o.name.as_str()).unwrap_or("?"))).unwrap_or_default();
-                write!(out, "perform {}({})", name, atoms(args)).unwrap()
+                let targs = if effect_args.is_empty() { String::new() } else { format!("[{}]", effect_args.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")) };
+                let at = target.as_ref().map(|t| format!("@{} ", t)).unwrap_or_default();
+                write!(out, "perform {}{}{}({})", at, name, targs, atoms(args)).unwrap()
             }
             IrRhs::Handle(h) => {
                 let ename = self.effects.get(h.effect.index()).map(|e| e.name.clone()).unwrap_or_default();
-                write!(out, "handle {} body={}", ename, self.closure_str(&h.body)).unwrap();
+                let targs = if h.effect_args.is_empty() { String::new() } else { format!("[{}]", h.effect_args.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")) };
+                write!(out, "handle{} {}{} body={}", if h.scoped { " scoped" } else { "" }, ename, targs, self.closure_str(&h.body)).unwrap();
                 if let Some((t, init)) = &h.state {
                     write!(out, " state: {} = {}", t, init).unwrap();
                 }
                 if let Some(r) = &h.ret {
                     write!(out, " return={}", self.closure_str(r)).unwrap();
+                }
+                if let Some(r) = &h.finally {
+                    write!(out, " finally={}", self.closure_str(r)).unwrap();
                 }
                 for c in &h.clauses {
                     let oname = self.effects.get(h.effect.index()).and_then(|e| e.ops.get(c.op as usize)).map(|o| o.name.clone()).unwrap_or_default();
@@ -1040,10 +1382,25 @@ impl Program {
                 }
             }
             IrRhs::Resume { k, args } => write!(out, "resume {}({})", k, atoms(args)).unwrap(),
-            IrRhs::ContractCheck { kind, cond, message, .. } => write!(out, "check {} {} {:?}", kind.as_str(), cond, message).unwrap(),
+            IrRhs::ContractCheck { kind, cond, message, spec, proved, .. } => {
+                write!(out, "check {}{}{} {} {:?}", if *spec { "spec " } else { "" }, kind.as_str(), if *proved { " (proved)" } else { "" }, cond, message).unwrap()
+            }
             IrRhs::Expr(e) => {
                 out.push('\n');
                 self.expr_str(e, ind + 1, out);
+            }
+            IrRhs::Loop { id, body } => {
+                writeln!(out, "loop#{}", id).unwrap();
+                self.expr_str(body, ind + 1, out);
+            }
+            IrRhs::Assign { var, value } => write!(out, "assign %{} := {}", var.0, value).unwrap(),
+            IrRhs::Break { id, value } => write!(out, "break#{} {}", id, value).unwrap(),
+            IrRhs::Continue { id } => write!(out, "continue#{}", id).unwrap(),
+            IrRhs::Mask { label, body } | IrRhs::Dup { label, body } => {
+                let kw = if matches!(r, IrRhs::Mask { .. }) { "mask" } else { "dup" };
+                let ename = self.effects.get(label.effect.index()).map(|e| e.name.clone()).unwrap_or_default();
+                write!(out, "{} {}[{}] ", kw, ename, label.args.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")).unwrap();
+                self.rhs_str(body, ind, out);
             }
         }
     }

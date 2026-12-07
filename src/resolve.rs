@@ -296,6 +296,9 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("sum", Some("array"), "(Array[Float]) -> Float", &[], "Sum of a Float array."),
     ("dot", Some("array"), "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
     ("scale", Some("array"), "(Float, Array[Float]) -> Array[Float]", &[], "Multiply every element by a factor."),
+    ("len", Some("str"), "(String) -> Int", &[], "Length in UTF-8 bytes."),
+    ("char_len", Some("str"), "(String) -> Int", &[], "Number of Unicode scalar values."),
+    ("chars", Some("str"), "(String) -> Array[String]", &[], "The Unicode scalar values, each as a one-character string."),
     ("debug_trace", None, "(String, a) -> a", &[("Show", "a")], "Dev-only: print `label: value` to stderr and return the value (a compile error in `--release`)."),
     ("open_read_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_read_dir(path); scoped read-only directory capability `ReadDir@s`."),
     ("open_write_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_write_dir(path); scoped writable directory capability `WriteDir@s`."),
@@ -364,7 +367,7 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
     }]
 }
 
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats", "str"];
 
 #[derive(Clone, Debug, Default)]
 pub struct ModScope {

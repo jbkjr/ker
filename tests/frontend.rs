@@ -607,7 +607,7 @@ fn multi_file_use_resolves_and_hashes() {
 
 #[test]
 fn core_ir_is_versioned_and_verified() {
-    assert_eq!(core_ir::IR_VERSION, 1);
+    assert_eq!(core_ir::IR_VERSION, 2);
     for name in PROGRAMS {
         let p = lower_ok(&check_program(name));
         core_ir::verify(&p).unwrap();
@@ -631,6 +631,7 @@ fn is_monomorphic(t: &core_ir::IrType) -> bool {
         Tuple(ts) | Adt(_, ts) => ts.iter().all(is_monomorphic),
         Record(fs) => fs.iter().all(|(_, t)| is_monomorphic(t)),
         Fn(ps, r) | Cont(ps, r) => ps.iter().all(is_monomorphic) && is_monomorphic(r),
+        I8 | I16 | I32 | U8 | U16 | U32 | U64 | F32 | Char | Bytes | Cap(_) => true,
     }
 }
 

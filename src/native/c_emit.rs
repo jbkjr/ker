@@ -815,6 +815,7 @@ impl Emit<'_> {
                 let (call, fallible) = match field {
                     Field::Index(i) => (format!("kt_field({base}, {i})"), false),
                     Field::Label(s) => (format!("kt_field_label({base}, {})", quote(s)), true),
+                    Field::Ctor(_) => return Err(unsupported(self.f, "a struct field read (IR v2)")),
                 };
                 self.line(format!("V {v} = {call};"));
                 self.release(&us[..1]);
@@ -884,6 +885,10 @@ impl Emit<'_> {
                 false
             }
             IrRhs::Expr(_) => return Err(unsupported(self.f, "unlowered nested expression")),
+            // IR v2 forms: `super::v2_gate` refuses them before emission.
+            IrRhs::Loop { .. } | IrRhs::Assign { .. } | IrRhs::Break { .. } | IrRhs::Continue { .. } | IrRhs::Mask { .. } | IrRhs::Dup { .. } => {
+                return Err(unsupported(self.f, "an IR v2 form (loops, `var`, evidence masks) the v0.1 native prototype does not support"))
+            }
         };
         if fallible {
             let x = self.exit(&v, st);
@@ -1014,6 +1019,8 @@ impl Emit<'_> {
                 false,
             ),
             MapLen => (format!("kt_int((int64_t)({}.u.h->n / 2))", b(self, 0)), false),
+            // Refused by `super::v2_gate` before emission.
+            Num(..) | StrByteLen | StrCharLen | StrChars | FormatSpec | DebugTrace | MapEntries | OpenReadDir | OpenWriteDir | FloorMod => ("kt_trap(\"IR v2 builtin\")".to_string(), true),
             ArraySet | ArrayPush => unreachable!(),
         };
         self.line(format!("V {v} = {call};"));

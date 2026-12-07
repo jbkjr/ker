@@ -1,0 +1,95 @@
+// Ker v0.2a showcase: the surface that runs on the reference evaluator
+// (`ker run`). Native code generation for these forms comes later, so this
+// example is evaluator-only.
+//
+// - nominal structs, field places and value semantics
+// - `var`, `for`/`while`, `break`/`continue`/`return`
+// - Dict / SortedDict literals and indexing
+// - interpolation with format specs
+// - typed errors: `?` and the `Throw[Error]` boundary (`ToError`)
+// - handlers with state, `finally`, and `with` blocks whose continuation
+//   reads and writes an outer `var`
+
+struct Pos { x: Int, y: Int }
+struct Robot { name: String, pos: Pos, fuel: Int }
+
+effect Log { log(msg: String) -> Unit }
+
+/// Number each log line, and report how many there were when done.
+fn numbered(body: () -> a ! {Log, Console}) -> a ! Console {
+  handle body() state n = 0 {
+    log(m) => {
+      n += 1
+      println("  [{n}] {m}")
+      resume()
+    }
+    finally => println("  ({n} log lines)"),
+  }
+}
+
+/// Move every robot `steps` times; a robot out of fuel stops early.
+fn simulate(robots: Array[Robot], steps: Int) -> Array[Robot] ! Console {
+  var rs = robots
+  var moved = 0
+  with numbered()
+  for i in range(0, len(rs)) {
+    var s = 0
+    while s < steps {
+      if rs[i].fuel == 0 {
+        log("{rs[i].name} is out of fuel")
+        break
+      }
+      rs[i].pos.x += 1
+      rs[i].fuel -= 1
+      moved += 1
+      s += 1
+    }
+  }
+  log("{moved} moves in total")
+  rs
+}
+
+fn parse_fuel(s: String) -> Result[Int, IoError] {
+  if s == "" { Err(IoError("empty fuel field")) } else { Ok(str::len(s)) }
+}
+
+/// `?` throws the `IoError`; the declared `Throw[Error]` converts it.
+fn load(name: String, fuel: String) -> Robot ! {Throw[Error]} {
+  Robot { name, pos: Pos { x: 0, y: 0 }, fuel: parse_fuel(fuel)? }
+}
+
+fn first_index(xs: Array[Int], pred: (Int) -> Bool) -> Int {
+  var i = 0
+  for x in xs {
+    if pred(x) { return i }
+    i += 1
+  }
+  -1
+}
+
+fn main() -> Unit ! Console {
+  let loaded = handle [load("ada", "xxx"), load("bob", "x")] {
+    throw(e) => match e { Error(m) => { println("load failed: {m}"); [] } },
+  }
+  println("simulating {len(loaded)} robots:")
+  let rs = simulate(loaded, 2)
+  for r in rs {
+    println("{r.name:<5} at ({r.pos.x}, {r.pos.y}) fuel {r.fuel:>2}")
+  }
+
+  var stock: Dict[String, Int] = ["bolts": 10, "nuts": 4]
+  stock["nuts"] += 3
+  stock["gears"] = 1
+  let ranked: SortedDict[Int, String] = [stock["bolts"]: "bolts", stock["nuts"]: "nuts", stock["gears"]: "gears"]
+  println("stock {stock}")
+  println("by count {ranked}")
+
+  let ratio = to_float(stock["nuts"]) / to_float(stock["bolts"])
+  println("nuts per bolt: {ratio:.3f}, first > 5 at index {first_index([1, 7, 9], fn(x) { x > 5 })}")
+
+  let bad = handle load("cy", "") {
+    return(r) => r.name,
+    throw(e) => match e { Error(m) => "error: {m}" },
+  }
+  println(bad)
+}

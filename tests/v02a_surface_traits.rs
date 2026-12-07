@@ -108,9 +108,9 @@ fn struct_literal_errors() {
 }
 
 #[test]
-fn struct_literals_and_field_reads_are_runtime_gated() {
-    runtime_gated("struct P { x: Int }\nfn main() -> Int { let p = P { x: 1 }; 0 }\n");
-    runtime_gated("struct P { x: Int }\nfn get(p: P) -> Int { p.x }\nfn main() -> Int { get(P(1)) }\n");
+fn struct_literals_and_field_reads_run() {
+    assert_eq!(output("struct P { x: Int, y: Int }\nfn main() -> Unit ! {Console} { let p = P { y: 2, x: 1 }; let q = P { ..p, x: 9 }; println(show((p.x, p.y, q.x, q.y))) }\n"), "(1, 2, 9, 2)\n");
+    assert_eq!(output("struct P { x: Int }\nfn get(p: P) -> Int { p.x }\nfn main() -> Unit ! {Console} { println(show(get(P(1)))) }\n"), "1\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -173,8 +173,8 @@ fn dot_calls_resolve_field_then_defining_module_then_trait_method() {
 }
 
 #[test]
-fn dot_calls_are_runtime_gated() {
-    runtime_gated("fn main() -> Int { [1, 2].len() }\n");
+fn dot_calls_run() {
+    assert_eq!(output("fn main() -> Unit ! {Console} { println(show([1, 2].len())) }\n"), "2\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -245,10 +245,10 @@ fn control_transfer_rules() {
 }
 
 #[test]
-fn loops_and_vars_are_runtime_gated() {
-    runtime_gated("fn main() -> Int { var x = 1; x += 1; x }\n");
-    runtime_gated("fn main() -> Int { for x in [1] { x }; 0 }\n");
-    runtime_gated("fn main() -> Int { 7 % 2 }\n");
+fn loops_and_vars_run() {
+    assert_eq!(output("fn main() -> Unit ! {Console} { var x = 1; x += 1; println(show(x)) }\n"), "2\n");
+    assert_eq!(output("fn main() -> Unit ! {Console} { var s = 0; for x in [1, 2, 3] { s += x }; println(show(s)) }\n"), "6\n");
+    assert_eq!(output("fn main() -> Unit ! {Console} { println(show((7 % 2, -7 % 2))) }\n"), "(1, 1)\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -342,11 +342,12 @@ fn var_mode_handlers_lower_and_run() {
     ));
     assert_eq!(out, "20\n");
     // An assignment inside a branch whose value is used later (here the
-    // statement `if`) is not lowered yet.
-    runtime_gated(&format!(
-        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{\n      if n < 2 {{ n = n + 1 }}\n      resume()\n    }}\n    get() => resume(n),\n    return(x) => n,\n  }}\n}}\nfn main() -> Int {{ counter(fn() {{ tick() }}) }}\n",
+    // statement `if`): the state is a mutable slot.
+    let out = output(&format!(
+        "{}fn counter(f: () -> Unit ! {{Tick}}) -> Int {{\n  handle f() state n = 0 {{\n    tick() => {{\n      if n < 2 {{ n = n + 1 }}\n      resume()\n    }}\n    get() => resume(n),\n    return(x) => n,\n  }}\n}}\nfn main() -> Unit ! {{Console}} {{ println(show(counter(fn() {{ tick(); tick(); tick() }}))) }}\n",
         TICK
     ));
+    assert_eq!(out, "2\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -389,7 +390,10 @@ fn read_dir_and_write_dir_are_scoped_capabilities() {
     // The capability can't escape the call that opened it.
     rejects("fn f() -> Unit ! {FS} { let d = fs::open_read_dir(\"data\", fn(dir) { dir }); () }\n", "E_SKOLEM_ESCAPE");
     rejects("fn f() -> String ! {FS} { fs::open_read_dir(\"data\", fn(dir) { dir.write_at(\"a\") }) }\n", "E_RECORD_FIELD");
-    runtime_gated("fn main() -> Unit ! {FS} { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) }\n");
+    // It runs (the evaluator confines it to the opened directory; see
+    // tests/v02a_eval_oracle.rs).
+    let c = ok("fn main() -> Unit ! {FS} { fs::open_write_dir(\"out\", fn(dir) { dir.write_at(\"a.txt\", \"hi\") }) }\n");
+    lower::lower_program(&c).expect("lowers");
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +427,8 @@ fn default_methods_associated_types_and_projections() {
     rejects(&CONTAINER.replace("  fn first(b) { b.items[0] }\n", ""), "E_MISSING_METHOD");
     // A projection on a type parameter is abstract.
     rejects(&format!("{}fn h(c: c) -> Int where Container[c] {{ first(c) }}\n", CONTAINER), "E_TYPE_MISMATCH");
-    runtime_gated(&format!("{}fn main() -> Bool {{ is_empty(Bag([1])) }}\n", CONTAINER));
+    // The default body runs at the impl's type.
+    assert_eq!(output(&format!("{}fn main() -> Unit ! {{Console}} {{ println(show((is_empty(Bag([1])), is_empty(Bag([]))))) }}\n", CONTAINER)), "(false, true)\n");
 }
 
 #[test]
@@ -503,7 +508,7 @@ fn indexing_routes_through_index() {
     let _ = c;
     rejects("fn f(d: Dict[String, Int]) -> Int { d[1] }\n", "E_TYPE_MISMATCH");
     rejects("struct P { x: Int }\nfn f(p: P) -> Int { p[0] }\n", "E_TYPE_MISMATCH");
-    runtime_gated("fn main() -> Int { let d: Dict[String, Int] = [\"a\": 1]; d[\"a\"] }\n");
+    assert_eq!(output("fn main() -> Unit ! {Console} { let d: Dict[String, Int] = [\"a\": 1]; println(show(d[\"a\"])) }\n"), "1\n");
 }
 
 #[test]
@@ -623,7 +628,7 @@ fn debug_trace_is_a_compile_error_in_release() {
     ok(src);
     let c = driver::check_with(driver::load("t.ker", src, &driver::no_loader), CheckOptions { release: true });
     assert!(codes(&c).contains(&"E_DEBUG_TRACE_IN_RELEASE".to_string()), "{}", c.render());
-    runtime_gated("fn main() -> Int { debug_trace(\"x\", 1) }\n");
+    assert_eq!(output("fn main() -> Unit ! {Console} { println(show(debug_trace(\"x\", 1) + 1)) }\n"), "2\n");
 }
 
 // ===========================================================================
@@ -849,10 +854,15 @@ fn an_opaque_types_owner_impl_is_visible_outside_its_module() {
 }
 
 #[test]
-fn derived_operations_over_an_overridden_type_are_runtime_gated() {
-    runtime_gated(&format!("{}fn main() -> Bool {{ [Money(1, \"a\")] == [Money(1, \"b\")] }}\n", MONEY));
-    runtime_gated(&format!("{}fn main() -> String {{ show(Some(Money(1, \"a\"))) }}\n", MONEY));
-    runtime_gated(&format!("{}fn main() -> Bool {{ (Money(1, \"a\"), 2) < (Money(2, \"a\"), 1) }}\n", MONEY));
+fn derived_operations_over_an_overridden_type_call_the_owner_impls() {
+    // Nested inside containers, the hand-written impls still decide (Wave 3).
+    let src = format!(
+        "{}fn main() -> Unit ! {{Stdout}} {{\n  println(show([Money(1, \"a\")] == [Money(1, \"b\")]))\n  println(show(Some(Money(1, \"a\"))))\n  println(show((Money(1, \"a\"), 2) < (Money(2, \"a\"), 1)))\n  println(\"{{[Money(3, \"x\")]}}\")\n}}\n",
+        MONEY
+    );
+    // `cmp` is reversed: Money(1) > Money(2).
+    assert_eq!(output(&src), "true\nSome(1 a)\nfalse\n[3 x]\n");
+    // A hand-written `Arbitrary` still waits.
     runtime_gated("type M = M(Int)\nimpl Arbitrary[M] { fn arbitrary(size) { M(size) } }\nprop \"p\"(m: M) { m == m }\n");
     // Derived uses of other types are unaffected.
     assert_eq!(output(&format!("{}fn main() -> Unit ! {{Stdout}} {{ println(show([1, 2] == [1, 2])) }}\n", MONEY)), "true\n");
@@ -890,8 +900,8 @@ fn sized_scalars_are_ordinary_types_with_overflow_aware_ops() {
     rejects("fn f(x: U16, y: U32) -> U32 { x + y }\n", "E_TYPE_MISMATCH");
     rejects("fn f(x: U64) -> U64 { x + 1.0 }\n", "E_TYPE_MISMATCH");
     rejects("fn f() -> U8 { sqrt(4) }\n", "E_NO_IMPL");
-    // No runtime representation before Wave 3.
-    runtime_gated("fn main() -> U32 { let x: U32 = 7; x + 1 }\n");
+    // They run at their own width (Wave 3).
+    assert_eq!(output("fn main() -> Unit ! {Console} { let x: U32 = 7; let y: U8 = 250; println(show((x + 1, wrapping_add(y, 10), saturating_add(y, 10), checked_add(y, 10)))) }\n"), "(8, 4, 255, None)\n");
     // `Int` itself gets checked and saturating arithmetic from the prelude.
     let out = output(
         "fn main() -> Unit ! {Stdout} {\n  println(show(checked_add(9223372036854775807, 1)));\n  println(show(checked_add(40, 2)));\n  println(show(checked_mul(-9223372036854775808, -1)));\n  println(show(saturating_add(9223372036854775807, 5)));\n  println(show(saturating_sub(-9223372036854775808, 5)));\n  println(show(wrapping_add(9223372036854775807, 1)))\n}\n",
@@ -961,6 +971,5 @@ fn abort_ops_default_to_never_and_total_fn_is_checked() {
 fn finally_reads_handler_state_by_name() {
     let src = "effect Tick { tick() -> Unit }\n\nfn count(body: () -> Unit ! {Tick, Console}) -> Int ! Console {\n  handle body() state n = 0 {\n    return(u) => n,\n    tick() => {\n      n += 1\n      resume()\n    }\n    finally => println(\"ticks: {n}\"),\n  }\n}\n\nfn main() ! Console {\n  let _ = count(fn() { tick() })\n}\n";
     ok(src);
-    // `finally` itself still waits for Wave 3 at run time.
-    runtime_gated(src);
+    assert_eq!(output(src), "ticks: 1\n");
 }

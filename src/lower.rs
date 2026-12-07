@@ -27,14 +27,19 @@ const MAX_MONO_TYPE_NODES: usize = 4_096;
 
 /// Lower a checked program. Fails when the program has errors.
 pub fn lower_program(c: &Checked) -> Result<Program, Vec<Diagnostic>> {
+    lower_program_with(c, false, false)
+}
+
+/// Lower a checked program for a build profile: `release` erases `spec`
+/// contracts; `verify_proved` keeps the checks the prover discharged (as
+/// `proved` checks, whose failure is a prover soundness bug).
+pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Result<Program, Vec<Diagnostic>> {
     if !c.ok() {
         return Err(c.errors().cloned().collect());
     }
-    let gated = runtime_gate(c);
-    if !gated.is_empty() {
-        return Err(gated);
-    }
     let mut l = Lowerer::new(c);
+    l.release = release;
+    l.verify_proved = verify_proved;
     l.declare();
     l.roots();
     l.drain();
@@ -64,6 +69,19 @@ enum Bind {
     /// (the same declaration lowered in another instance of the enclosing
     /// function gets a new one).
     PolyLocalFn { captures: Vec<NodeId>, token: u32 },
+    /// A `var` crossing a `with` continuation (Fable Twist B): read and
+    /// written through the scoped state handler whose handle is bound at
+    /// `key`.
+    Cell { key: NodeId, effect: EffectIdx, get: u32, set: u32, ty: IrType },
+}
+
+/// How control leaves a `with` continuation (`break`, `continue`,
+/// `return`): the abortive operation `op` of the site's scoped handler.
+#[derive(Clone, Debug)]
+struct Escape {
+    key: NodeId,
+    effect: EffectIdx,
+    op: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -96,6 +114,17 @@ struct FnCx {
     /// lifted child copies them without scanning every local (each lift
     /// would otherwise cost O(locals): quadratic in long functions).
     fn_keys: Vec<NodeId>,
+    /// `var` binders (and handler clause state): every read copies.
+    vars: HashSet<NodeId>,
+    /// Enclosing structured loops, innermost last.
+    loops: Vec<u32>,
+    /// The loop a `return` breaks out of.
+    ret_loop: Option<u32>,
+    /// Inside a `with` continuation that control may leave.
+    escape: Option<Escape>,
+    /// Keys of the `Bind::Cell` bindings in `env` (copied into lifted
+    /// children like `fn_keys`).
+    cell_keys: Vec<NodeId>,
 }
 
 impl FnCx {
@@ -115,6 +144,9 @@ enum ArmBody<'r> {
 enum ArmState<'r> {
     Inline(Option<ArmBody<'r>>),
     Join { func: FnId, captures: Vec<Atom>, params: Vec<NodeId> },
+    /// Lowered again at each use (it transfers control or assigns, so it
+    /// can't move into a join function).
+    Reuse(&'r Expr),
 }
 
 #[derive(Clone)]
@@ -167,10 +199,21 @@ pub struct Lowerer<'r> {
     /// (binding token, instantiation) → lifted instance.
     poly_insts: HashMap<(u32, String), FnId>,
     poly_tokens: u32,
-    /// C1 handler state: each operation clause's `resume` binder → that
-    /// clause's state binder (a clause-scoped `var` threaded functionally:
-    /// `s = e` rebinds it, `resume(v)` passes its current value on).
+    /// Handler state: each operation clause's `resume` binder → that
+    /// clause's state binder (a clause-scoped `var`: SSA-rebound when only
+    /// the clause's top-level statements assign it, a mutable slot
+    /// otherwise; `resume(v)` passes its current value on).
     resume_state: HashMap<NodeId, NodeId>,
+    /// Release build: `spec` contracts are erased.
+    release: bool,
+    /// Keep statically proved checks (marked `proved`).
+    verify_proved: bool,
+    /// Next structured-loop id.
+    next_loop: u32,
+    /// Synthetic binder keys (counting down from `u32::MAX`).
+    next_synth: u32,
+    /// Lowered trait default methods, by trait, method and instance.
+    defaults: HashMap<String, FnId>,
 }
 
 impl<'r> Lowerer<'r> {
@@ -189,6 +232,7 @@ impl<'r> Lowerer<'r> {
                 entry: None,
                 source_digest: c.sources.get(c.entry).sha256_digest().to_string(),
                 sources: c.sources.files().iter().map(|f| f.name.clone()).collect(),
+                core_impls: vec![],
             },
             type_map: HashMap::new(),
             effect_map: HashMap::new(),
@@ -205,6 +249,11 @@ impl<'r> Lowerer<'r> {
             poly_insts: HashMap::new(),
             poly_tokens: 0,
             resume_state: HashMap::new(),
+            release: false,
+            verify_proved: false,
+            next_loop: 0,
+            next_synth: 0,
+            defaults: HashMap::new(),
         }
     }
 
@@ -232,7 +281,7 @@ impl<'r> Lowerer<'r> {
                         Ty::Fn(fs, _, _) => fs.iter().map(|f| self.decl_ty(f, usize::MAX)).collect(),
                         _ => vec![],
                     };
-                    CtorDef { name: r.ctor(*c).name.clone(), tag: i as u32, fields }
+                    CtorDef { name: r.ctor(*c).name.clone(), tag: i as u32, fields, field_names: r.ctor(*c).field_names.clone(), is_struct: ti.is_struct }
                 })
                 .collect();
             self.prog.types[id.index()].ctors = ctors;
@@ -252,10 +301,10 @@ impl<'r> Lowerer<'r> {
                         Ty::Fn(ps, ret, _) => (ps.iter().map(|p| self.decl_ty(p, np)).collect(), self.decl_ty(ret, np)),
                         _ => (vec![], IrType::Erased),
                     };
-                    OpDef { name: r.op(*o).name.clone(), params, ret }
+                    OpDef { name: r.op(*o).name.clone(), params, ret, multi: r.op(*o).sig.op_mod() == crate::ast::OpMod::Multi }
                 })
                 .collect();
-            self.prog.effects.push(EffectDef { id, name: e.name.clone(), params: e.params.clone(), ops, host: e.host });
+            self.prog.effects.push(EffectDef { id, name: e.name.clone(), params: e.params.clone(), ops, host: e.host, cap: e.is_cap });
         }
     }
 
@@ -328,7 +377,7 @@ impl<'r> Lowerer<'r> {
                         cx.env.insert(prm.id, Bind::Local(l, ty.clone()));
                         params.push((l, ty));
                     }
-                    let body = self.block_tail(&mut cx, &p.body, 0);
+                    let body = self.with_param_pats(&mut cx, &p.params, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.block_tail(c, &p.body, 0)));
                     let ptys = params.iter().map(|(_, t)| t.clone()).collect();
                     self.set_fn(fid, name, Some(format!("prop {:?}", p.name)), FnKind::Prop, vec![], params, IrType::Bool, body, &cx, d.span);
                     self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, source: d.source.0, span: d.span });
@@ -365,7 +414,7 @@ impl<'r> Lowerer<'r> {
     }
 
     fn root_cx(&self, d: DefId, name: &str) -> FnCx {
-        FnCx { name: name.to_string(), def: d, source: self.r.def(d).source.0, next: 0, env: HashMap::new(), mono: HashMap::new(), measure: None, fn_keys: Vec::new() }
+        FnCx { name: name.to_string(), def: d, source: self.r.def(d).source.0, next: 0, env: HashMap::new(), mono: HashMap::new(), measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() }
     }
 
     fn alloc_fn(&mut self) -> FnId {
@@ -453,9 +502,17 @@ impl<'r> Lowerer<'r> {
                         Some(id) => IrType::Adt(*id, args.iter().map(|x| self.ir_with(x, leaf)).collect()),
                         None => IrType::Erased,
                     },
-                    // v0.2a scalars, `Never`, continuations and capability
-                    // handles have no runtime representation before Wave 3.
-                    TyCon::I8 | TyCon::I16 | TyCon::I32 | TyCon::F32 | TyCon::U8 | TyCon::U16 | TyCon::U32 | TyCon::U64 | TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
+                    TyCon::I8 => IrType::I8,
+                    TyCon::I16 => IrType::I16,
+                    TyCon::I32 => IrType::I32,
+                    TyCon::U8 => IrType::U8,
+                    TyCon::U16 => IrType::U16,
+                    TyCon::U32 => IrType::U32,
+                    TyCon::U64 => IrType::U64,
+                    TyCon::F32 => IrType::F32,
+                    // `Never`, continuations and capability handles are
+                    // statically known only (handles are opaque at run time).
+                    TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,
@@ -494,6 +551,21 @@ impl<'r> Lowerer<'r> {
             Some(t) => self.cty(cx, t),
             None => IrType::Erased,
         }
+    }
+
+    /// The effect's type arguments at a use of operation `o` (instantiated
+    /// at `inst`): part of the perform's runtime identity.
+    fn op_effect_args(&self, cx: &FnCx, o: crate::resolve::OpId, inst: &Ty) -> Vec<IrType> {
+        let r = self.r;
+        let np = r.effect(r.op(o).effect).params.len();
+        if np == 0 {
+            return vec![];
+        }
+        let sc = &self.t.op_schemes[o.index()];
+        let cinst = self.conc(cx, inst);
+        let mut out = Vec::new();
+        match_gen(&sc.ty, &cinst, &mut out);
+        (0..np).map(|i| out.get(i).cloned().flatten().map(|t| self.ir(&t)).unwrap_or(IrType::Erased)).collect()
     }
 
     /// A readable rendering of an IR type for instance names.
@@ -599,7 +671,7 @@ impl<'r> Lowerer<'r> {
             }
         }
         let name = self.prog.functions[p.fid.index()].name.clone();
-        let mut cx = FnCx { name: name.clone(), def: d, source: r.def(d).source.0, next: 0, env: HashMap::new(), mono, measure: None, fn_keys: Vec::new() };
+        let mut cx = FnCx { name: name.clone(), def: d, source: r.def(d).source.0, next: 0, env: HashMap::new(), mono, measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
         let fty = match self.t.schemes.get(&d) {
             Some(sc) => sc.ty.instantiate(&p.args),
             None => Ty::Error,
@@ -615,7 +687,25 @@ impl<'r> Lowerer<'r> {
             params.push((l, ty));
         }
         let plocals: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
-        let body = self.fn_body(&mut cx, f, &plocals, &params, &ret, RecTarget::Def(d), Some(d), &[]);
+        let witnesses: Vec<Ty> = self.t.throw_witnesses.get(&d).map(|ws| ws.iter().map(|t| self.conc(&cx, t)).collect()).unwrap_or_default();
+        let body = if witnesses.is_empty() {
+            self.fn_body(&mut cx, f, &plocals, &params, &ret, RecTarget::Def(d), Some(d), &[])
+        } else {
+            // Fable Twist C: one `Throw[t]` → `Throw[Error]` conversion
+            // handler per witness, at this function's boundary.
+            let ids: Vec<NodeId> = f.params.iter().map(|p| p.id).collect();
+            let ptys: Vec<IrType> = params.iter().map(|(_, t)| t.clone()).collect();
+            let ret2 = ret.clone();
+            let ids2 = ids.clone();
+            self.throw_boundary(&mut cx, witnesses, ids, ret.clone(), f.span, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| {
+                let pl: Vec<LocalId> = ids2.iter().map(|id| match c.env.get(id) {
+                    Some(Bind::Local(l, _)) => *l,
+                    _ => LocalId(0),
+                }).collect();
+                let ps: Vec<(LocalId, IrType)> = pl.iter().copied().zip(ptys).collect();
+                s.fn_body(c, f, &pl, &ps, &ret2, RecTarget::Def(d), Some(d), &[])
+            }))
+        };
         let kind = if r.def(d).kind == DefKind::ImplMethod { FnKind::Method } else { FnKind::Def };
         let origin = Some(r.def(d).qualified.clone());
         let span = f.span;
@@ -648,6 +738,15 @@ impl<'r> Lowerer<'r> {
 
     #[allow(clippy::too_many_arguments)]
     fn fn_body(&mut self, cx: &mut FnCx, f: &'r FnDecl, plocals: &[LocalId], params: &[(LocalId, IrType)], ret: &IrType, target: RecTarget, def: Option<DefId>, own_captures: &[NodeId]) -> IrExpr {
+        if f.params.iter().all(|p| p.pat.is_none()) {
+            return self.fn_body_core(cx, f, plocals, params, ret, target, def, own_captures);
+        }
+        let (pl, ps, rt, oc) = (plocals.to_vec(), params.to_vec(), ret.clone(), own_captures.to_vec());
+        self.with_param_pats(cx, &f.params, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.fn_body_core(c, f, &pl, &ps, &rt, target, def, &oc)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fn_body_core(&mut self, cx: &mut FnCx, f: &'r FnDecl, plocals: &[LocalId], params: &[(LocalId, IrType)], ret: &IrType, target: RecTarget, def: Option<DefId>, own_captures: &[NodeId]) -> IrExpr {
         let mut b: Binds = Vec::new();
         let status = |s: &Self, i: usize| def.and_then(|d| s.status.get(&(d, i)).copied()).unwrap_or(ContractStatus::RuntimeCheck);
         for (i, c) in f.contracts.iter().enumerate() {
@@ -680,10 +779,10 @@ impl<'r> Lowerer<'r> {
         }
         let ensures: Vec<(usize, &Contract)> = f.contracts.iter().enumerate().filter(|(i, c)| c.kind == ast::ContractKind::Ensures && status(self, *i) != ContractStatus::Proved).collect();
         if ensures.is_empty() {
-            let tail = self.block_tail(cx, &f.body, 0);
+            let tail = self.fn_block(cx, &f.body, ret.clone());
             return wrap(b, tail);
         }
-        let body = self.block_tail(cx, &f.body, 0);
+        let body = self.fn_block(cx, &f.body, ret.clone());
         let res = self.bind_expr(cx, body, ret.clone(), &mut b);
         let res_local = self.as_local(cx, res.clone(), ret.clone(), &mut b);
         for (_, c) in ensures {
@@ -697,7 +796,7 @@ impl<'r> Lowerer<'r> {
 
     fn check(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, b: &mut Binds) {
         let l = cx.fresh();
-        b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame }));
+        b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame, caller: None, spec: false, proved: false }));
     }
 
     /// Bind a nested expression, splicing a plain `Let` chain.
@@ -793,6 +892,11 @@ impl<'r> Lowerer<'r> {
                         }
                     }
                 }
+                Some(Bind::Cell { key, .. }) => {
+                    if !out.contains(key) {
+                        stack.push(*key);
+                    }
+                }
                 None => {}
             }
         }
@@ -815,11 +919,18 @@ impl<'r> Lowerer<'r> {
     ) -> (FnId, Vec<Atom>) {
         let fid = self.alloc_fn();
         let name = self.child_name(&cx.name, suffix);
-        let mut child = FnCx { name: name.clone(), def: cx.def, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measure: cx.measure.clone(), fn_keys: Vec::new() };
+        let mut child = FnCx { name: name.clone(), def: cx.def, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measure: cx.measure.clone(), fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
         for k in &cx.fn_keys {
             if let Some(v @ (Bind::LocalFn { .. } | Bind::PolyLocalFn { .. })) = cx.env.get(k) {
                 if child.env.insert(*k, v.clone()).is_none() {
                     child.fn_keys.push(*k);
+                }
+            }
+        }
+        for k in &cx.cell_keys {
+            if let Some(v @ Bind::Cell { .. }) = cx.env.get(k) {
+                if child.env.insert(*k, v.clone()).is_none() {
+                    child.cell_keys.push(*k);
                 }
             }
         }
@@ -857,14 +968,11 @@ impl<'r> Lowerer<'r> {
             ExprKind::If(c, then, els) => {
                 let mut b = Vec::new();
                 let a = self.atom(cx, c, &mut b);
-                let snap = self.state_snapshot(cx);
                 let yes = self.block_tail(cx, then, 0);
-                self.state_restore(cx, &snap);
                 let no = match els {
                     Some(x) => self.tail(cx, x),
                     None => IrExpr::Atom(Atom::Unit),
                 };
-                self.state_restore(cx, &snap);
                 wrap(b, bool_switch(a, yes, no))
             }
             ExprKind::Match(s, arms) => {
@@ -880,9 +988,7 @@ impl<'r> Lowerer<'r> {
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), l, rhs) => {
                 let mut b = Vec::new();
                 let a = self.atom(cx, l, &mut b);
-                let snap = self.state_snapshot(cx);
                 let other = self.tail(cx, rhs);
-                self.state_restore(cx, &snap);
                 let sw = if *op == BinOp::And { bool_switch(a, other, IrExpr::Atom(Atom::Bool(false))) } else { bool_switch(a, IrExpr::Atom(Atom::Bool(true)), other) };
                 wrap(b, sw)
             }
@@ -897,7 +1003,6 @@ impl<'r> Lowerer<'r> {
     }
 
     fn block_tail(&mut self, cx: &mut FnCx, blk: &'r Block, start: usize) -> IrExpr {
-        let r = self.r;
         let mut b: Binds = Vec::new();
         for i in start..blk.stmts.len() {
             match &blk.stmts[i] {
@@ -919,47 +1024,15 @@ impl<'r> Lowerer<'r> {
                         }
                     }
                 }
-                Stmt::Assign { target, op, value, .. } if target.segs.is_empty() => {
-                    // C1: `s = e` / `s += e` on a handler clause's state
-                    // rebinds it for the rest of the clause (the runtime gate
-                    // lets no other assignment through).
-                    let Some(Res::Local(RLocal(st))) = r.res.get(&target.id).copied() else { continue };
-                    let ty = match cx.env.get(&st) {
-                        Some(Bind::Local(_, t)) => t.clone(),
-                        _ => self.binder_ty(cx, st),
-                    };
-                    let v = self.atom(cx, value, &mut b);
-                    let new = match op {
-                        None => v,
-                        Some(op) => {
-                            let cur = match cx.env.get(&st) {
-                                Some(Bind::Local(l, _)) => Atom::Local(*l),
-                                _ => Atom::Unit,
-                            };
-                            let sty = self.t.binder_types.get(&st).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
-                            let trn = match op {
-                                AssignOp::Add => "Add",
-                                AssignOp::Sub => "Sub",
-                                AssignOp::Mul => "Mul",
-                                AssignOp::Div => "Div",
-                            };
-                            match r.trait_named(trn) {
-                                Some(tr) => {
-                                    let fty = Ty::Fn(vec![sty.clone(), sty.clone()], Box::new(sty), Box::new(Ty::RowEmpty));
-                                    let rhs = self.method_call(cx, tr, 0, &fty, vec![cur, v], vec![ty.clone(), ty.clone()]);
-                                    self.bind_rhs(cx, rhs, ty.clone(), &mut b)
-                                }
-                                None => v,
-                            }
-                        }
-                    };
-                    let l = self.as_local(cx, new, ty.clone(), &mut b);
-                    cx.env.insert(st, Bind::Local(l, ty));
-                }
-                Stmt::Var { .. } | Stmt::Assign { .. } | Stmt::With { pat: Some(_), .. } => {
-                    unreachable!("v0.2a statement reached lowering; the runtime gate rejects it with E_UNSUPPORTED_RUNTIME")
-                }
-                Stmt::With { expr, .. } => {
+                Stmt::Var { id, value, .. } => self.var_stmt(cx, *id, value, &mut b),
+                Stmt::Assign { target, op, value, span } => self.assign_stmt(cx, target, *op, value, *span, &mut b),
+                Stmt::With { expr, pat, .. } => {
+                    let r = self.r;
+                    let wc = self.t.with_crossings.get(&expr.id).or(r.with_crossings.get(&expr.id)).cloned().unwrap_or_default();
+                    if !wc.vars.is_empty() || wc.breaks || wc.continues || wc.returns {
+                        let res = self.with_crossing(cx, blk, i, expr, pat.as_ref(), &wc, &mut b);
+                        return wrap(b, IrExpr::Atom(res));
+                    }
                     let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
                         ExprKind::Call(f, a) => (f, a.iter().collect()),
                         _ => (expr, vec![]),
@@ -987,16 +1060,26 @@ impl<'r> Lowerer<'r> {
                         arg_atoms.push(self.atom(cx, a, &mut b));
                         arg_tys.push(self.ety(cx, a));
                     }
-                    let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "with", &caps, vec![], lam_ret, expr.span, |s, c, _, _| s.block_tail(c, blk, i + 1));
+                    let (lam_params, pat_ty) = match self.t.with_info.get(&expr.id).map(|(l, _)| self.conc(cx, l)) {
+                        Some(Ty::Fn(ps, ..)) if pat.is_some() => {
+                            let pt = ps.first().cloned().unwrap_or(Ty::Error);
+                            (vec![(None, self.ir(&pt))], pt)
+                        }
+                        _ => (vec![], Ty::Error),
+                    };
+                    let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "with", &caps, lam_params, lam_ret, expr.span, |s, c, ps, _| match pat {
+                        Some(p) => s.compile_match(c, ps[0], pat_ty, vec![(p, None, ArmBody::Rest(blk, i + 1))]),
+                        None => s.block_tail(c, blk, i + 1),
+                    });
                     let clo = self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: cap_atoms }, lam_ty.clone(), &mut b);
                     arg_atoms.push(clo);
                     arg_tys.push(lam_ty);
                     let res = self.call_resolved(cx, callee, arg_atoms, arg_tys, ret_ty, expr.span, &mut b);
+                    self.evidence_last(cx, expr.id, &res, &mut b);
                     return wrap(b, IrExpr::Atom(res));
                 }
                 Stmt::Fn(f) => self.local_fn(cx, f),
                 Stmt::Expr(x) => {
-                    let _ = r;
                     self.atom(cx, x, &mut b);
                 }
             }
@@ -1092,23 +1175,16 @@ impl<'r> Lowerer<'r> {
             ExprKind::Unit => Atom::Unit,
             ExprKind::Var(_) | ExprKind::Ctor(_) => self.var_ref(cx, e, b),
             ExprKind::If(..) | ExprKind::Match(..) | ExprKind::Block(_) | ExprKind::Binary(BinOp::And | BinOp::Or, ..) | ExprKind::Hole(_) => {
-                if !matches!(e.kind, ExprKind::Block(_)) && self.branch_assigns_state(e) {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E_UNSUPPORTED_RUNTIME",
-                            crate::span::SourceId(cx.source),
-                            e.span,
-                            "Changing the handler state inside a branch that more code follows type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).",
-                        )
-                        .with_hint("Compute the new state as a value (`s = if c { a } else { b }`), or move the code after the branch into each branch."),
-                    );
-                }
                 let ty = self.ety(cx, e);
                 let t = self.tail(cx, e);
                 self.bind_expr(cx, t, ty, b)
             }
             ExprKind::Ascribe(x, _) => self.atom(cx, x, b),
             ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                if let Some(a) = self.special_call(cx, e, b) {
+                    self.evidence_last(cx, e.id, &a, b);
+                    return a;
+                }
                 let (callee, args) = e.call_parts().unwrap();
                 let mut atoms = Vec::new();
                 let mut tys = Vec::new();
@@ -1119,12 +1195,20 @@ impl<'r> Lowerer<'r> {
                     tys.push(self.ety(cx, a));
                 }
                 let ret = self.ety(cx, e);
-                match pre_callee {
+                let res = match pre_callee {
                     Some(c) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b),
                     None => self.call_resolved(cx, callee, atoms, tys, ret, e.span, b),
-                }
+                };
+                self.evidence_last(cx, e.id, &res, b);
+                res
             }
-            ExprKind::Binary(BinOp::Mod, ..) => unreachable!("`%` reached lowering; resolve rejects it with E_UNSUPPORTED_V02A"),
+            ExprKind::Binary(BinOp::Mod, l, rhs) => {
+                let x = self.atom(cx, l, b);
+                let y = self.atom(cx, rhs, b);
+                let lt = self.ety(cx, l);
+                let ret = self.ety(cx, e);
+                self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FloorMod, args: vec![x, y], arg_types: vec![lt.clone(), lt] }, ret, b)
+            }
             ExprKind::Binary(op, l, rhs) => {
                 let x = self.atom(cx, l, b);
                 let y = self.atom(cx, rhs, b);
@@ -1180,14 +1264,22 @@ impl<'r> Lowerer<'r> {
             }
             ExprKind::Field(base, name, _) => {
                 let a = self.atom(cx, base, b);
-                let field = match self.ety(cx, base) {
-                    IrType::Tuple(_) => Field::Index(name.parse().unwrap_or(0)),
+                let bt = self.ety_surface(cx, base);
+                let field = match &bt {
+                    Ty::Tuple(_) => Field::Index(name.parse().unwrap_or(0)),
+                    Ty::Con(TyCon::Adt(_), _) => match self.field_step(&bt, name).0 {
+                        PlaceStep::CtorField { index, .. } => Field::Ctor(index),
+                        _ => Field::Label(name.clone()),
+                    },
                     _ => Field::Label(name.clone()),
                 };
                 let ty = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::FieldGet { base: a, field }, ty, b)
             }
             ExprKind::Index(base, idx) => {
+                if !matches!(self.ety_surface(cx, base), Ty::Con(TyCon::Array, _) | Ty::Error) {
+                    return self.index_read(cx, e, base, idx, b);
+                }
                 let x = self.atom(cx, base, b);
                 let i = self.atom(cx, idx, b);
                 let at = self.ety(cx, base);
@@ -1202,7 +1294,8 @@ impl<'r> Lowerer<'r> {
                     _ => (params.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
                 };
                 let ps: Vec<(Option<NodeId>, IrType)> = params.iter().zip(ptys).map(|(p, t)| (Some(p.id), t)).collect();
-                let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "lambda", &caps, ps, ret, e.span, |s, c, _, _| s.block_tail(c, body, 0));
+                let ret2 = ret.clone();
+                let (fid, cap_atoms) = self.lift(cx, FnKind::Lambda, "lambda", &caps, ps, ret, e.span, |s, c, _, _| s.with_param_pats(c, params, Box::new(move |s2: &mut Lowerer<'r>, c2: &mut FnCx| s2.fn_block(c2, body, ret2))));
                 self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: cap_atoms }, fty, b)
             }
             ExprKind::Handle(body, h) => self.handle(cx, e, body, h, b),
@@ -1235,18 +1328,25 @@ impl<'r> Lowerer<'r> {
                 self.check(cx, ContractKind::Assert, a, msg, e.span, b);
                 Atom::Unit
             }
-            ExprKind::Interp(_)
-            | ExprKind::For { .. }
-            | ExprKind::While { .. }
-            | ExprKind::Break
-            | ExprKind::Continue
-            | ExprKind::Return(_)
-            | ExprKind::Try(_)
-            | ExprKind::Placeholder
-            | ExprKind::StructLit { .. }
-            | ExprKind::Dict(_) => {
-                unreachable!("v0.2a expression reached lowering; resolve rejects it with E_UNSUPPORTED_V02A")
+            ExprKind::Interp(parts) => self.interp(cx, parts, b),
+            ExprKind::For { pat, iter, body } => self.for_loop(cx, e, pat, iter, body, b),
+            ExprKind::While { cond, body } => self.while_loop(cx, cond, body, b),
+            ExprKind::Break | ExprKind::Continue => {
+                self.emit_loop_exit(cx, matches!(e.kind, ExprKind::Break), b);
+                Atom::Unit
             }
+            ExprKind::Return(x) => {
+                let v = match x {
+                    Some(x) => self.atom(cx, x, b),
+                    None => Atom::Unit,
+                };
+                self.emit_return(cx, v, b);
+                Atom::Unit
+            }
+            ExprKind::Try(x) => self.try_expr(cx, e, x, b),
+            ExprKind::Placeholder => Atom::Unit,
+            ExprKind::StructLit { base, fields, .. } => self.struct_lit(cx, e, base.as_deref(), fields, b),
+            ExprKind::Dict(entries) => self.dict_lit(cx, e, entries, b),
             ExprKind::Resume(args) => {
                 let k = match r.resume_of.get(&e.id).and_then(|id| cx.env.get(id)) {
                     Some(Bind::Local(l, _)) => Atom::Local(*l),
@@ -1276,8 +1376,9 @@ impl<'r> Lowerer<'r> {
     fn var_ref(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Atom {
         let r = self.r;
         match r.res.get(&e.id).copied() {
+            Some(Res::Local(RLocal(id))) if r.clause_op.contains_key(&id) => self.resume_value(cx, e, id, b),
             Some(Res::Local(RLocal(id))) => match cx.env.get(&id).cloned() {
-                Some(Bind::Local(l, _)) => Atom::Local(l),
+                Some(Bind::Local(..) | Bind::Cell { .. }) => self.read_binder(cx, id, b),
                 Some(Bind::LocalFn { func, captures }) => {
                     let caps = self.capture_atoms(cx, &captures);
                     let ty = self.ety(cx, e);
@@ -1352,51 +1453,66 @@ impl<'r> Lowerer<'r> {
                     all.extend(args.iter().cloned());
                     self.bind_rhs(cx, IrRhs::CallDirect { func, args: all }, ret, b)
                 }
-                Some(Bind::Local(l, _)) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: Atom::Local(l), args }, ret, b),
+                Some(Bind::Local(..) | Bind::Cell { .. }) => {
+                    let f = self.read_binder(cx, id, b);
+                    self.bind_rhs(cx, IrRhs::CallIndirect { callee: f, args }, ret, b)
+                }
                 None => Atom::Unit,
             },
-            Some(Res::Value(v)) => {
-                let inst = self.t.insts.get(&callee.id).map(|i| i.ty.clone()).unwrap_or(Ty::Error);
-                // A head-type `std` call (`map` on a `List`) runs the
-                // variant the checker selected (`list::map`).
-                let v = match self.t.insts.get(&callee.id).map(|i| i.target) {
-                    Some(Target::Value(t)) => t,
-                    _ => v,
-                };
-                match v {
-                    ValueRef::Def(d) if r.def(d).kind == DefKind::Let => {
-                        let g = self.global(d);
-                        self.bind_rhs(cx, IrRhs::CallIndirect { callee: Atom::Global(g), args }, ret, b)
-                    }
-                    ValueRef::Def(d) => {
-                        let targs = self.inst_args(cx, d, &inst);
-                        let fid = self.instance(d, targs);
-                        self.decreases_check(cx, RecTarget::Def(d), &args, b);
-                        self.bind_rhs(cx, IrRhs::CallDirect { func: fid, args }, ret, b)
-                    }
-                    ValueRef::Ctor(c) => {
-                        let (ty, tag, _) = self.ctor_info(c);
-                        self.bind_rhs(cx, IrRhs::Construct { ty, tag, args }, ret, b)
-                    }
-                    ValueRef::Op(o) => {
-                        let op = r.op(o);
-                        let eff = self.effect_map[&op.effect];
-                        self.bind_rhs(cx, IrRhs::Perform { effect: eff, op: op.index as u32, args }, ret, b)
-                    }
-                    ValueRef::Builtin(bi) => {
-                        if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
-                            return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args }, ret, b);
-                        }
-                        let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
-                        self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
-                    }
-                    ValueRef::Method(tr, i) => {
-                        let rhs = self.method_call(cx, tr, i, &inst, args, arg_tys);
-                        self.bind_rhs(cx, rhs, ret, b)
-                    }
-                }
-            }
+            Some(Res::Value(v)) => self.call_value(cx, callee, v, args, arg_tys, ret, span, b),
             None => Atom::Unit,
+        }
+    }
+
+    /// Call value `v` named by `callee` (whose instantiation the checker
+    /// recorded) with evaluated arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn call_value(&mut self, cx: &mut FnCx, callee: &'r Expr, v: ValueRef, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
+        let r = self.r;
+        let inst = self.t.insts.get(&callee.id).map(|i| i.ty.clone()).unwrap_or(Ty::Error);
+        // A head-type `std` call (`map` on a `List`) runs the
+        // variant the checker selected (`list::map`).
+        let v = match self.t.insts.get(&callee.id).map(|i| i.target) {
+            Some(Target::Value(t)) => t,
+            _ => v,
+        };
+        match v {
+            ValueRef::Def(d) if r.def(d).kind == DefKind::Let => {
+                let g = self.global(d);
+                self.bind_rhs(cx, IrRhs::CallIndirect { callee: Atom::Global(g), args }, ret, b)
+            }
+            ValueRef::Def(d) => {
+                let targs = self.inst_args(cx, d, &inst);
+                let fid = self.instance(d, targs);
+                self.decreases_check(cx, RecTarget::Def(d), &args, b);
+                self.bind_rhs(cx, IrRhs::CallDirect { func: fid, args }, ret, b)
+            }
+            ValueRef::Ctor(c) => {
+                let (ty, tag, _) = self.ctor_info(c);
+                self.bind_rhs(cx, IrRhs::Construct { ty, tag, args }, ret, b)
+            }
+            ValueRef::Op(o) => {
+                let op = r.op(o);
+                let eff = self.effect_map[&op.effect];
+                let effect_args = self.op_effect_args(cx, o, &inst);
+                self.bind_rhs(cx, IrRhs::Perform { effect: eff, op: op.index as u32, args, effect_args, target: None }, ret, b)
+            }
+            ValueRef::Builtin(bi) if matches!(r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 2 => {
+                let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
+                let d = self.bind_rhs(cx, IrRhs::Builtin { op, args: vec![args[0].clone()], arg_types: vec![IrType::String] }, IrType::Erased, b);
+                self.bind_rhs(cx, IrRhs::CallIndirect { callee: args[1].clone(), args: vec![d] }, ret, b)
+            }
+            ValueRef::Builtin(bi) => {
+                if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
+                    return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args }, ret, b);
+                }
+                let op = builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module);
+                self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
+            }
+            ValueRef::Method(tr, i) => {
+                let rhs = self.method_call(cx, tr, i, &inst, args, arg_tys);
+                self.bind_rhs(cx, rhs, ret, b)
+            }
         }
     }
 
@@ -1480,7 +1596,8 @@ impl<'r> Lowerer<'r> {
         let lt_s = self.ety_surface(cx, l);
         let lt = self.ety(cx, l);
         if !matches!(self.t.instance_for(r, tr, &lt_s), Some(Instance::Impl(..))) {
-            if self.t.mentions_core_override(r, tr, &lt_s, true) {
+            let ct = if is_eq { CoreTrait::Eq } else { CoreTrait::Ord };
+            if self.t.mentions_core_override(r, tr, &lt_s, true) && !self.register_core_impls(tr, ct, &lt_s) {
                 let what = if is_eq { "Comparing values that contain a type with a hand-written `Eq` impl" } else { "Ordering values that contain a type with a hand-written `Ord` impl" };
                 self.core_override_unsupported(cx.def, span, what);
             }
@@ -1529,6 +1646,16 @@ impl<'r> Lowerer<'r> {
                 }
             }
         }
+        // `show` of a value with hand-written `Show` impls nested inside.
+        if bf.name == "show" && bf.module.is_none() {
+            if let (Some(tr), Ty::Fn(ps, ..)) = (r.trait_named("Show"), &cinst) {
+                if let Some(p) = ps.first() {
+                    if !self.t.mentions_core_override(r, tr, p, false) || self.register_core_impls(tr, CoreTrait::Show, p) {
+                        return None;
+                    }
+                }
+            }
+        }
         for (trn, _) in bf.bounds {
             let Some(tr) = r.trait_named(trn) else { continue };
             if r.trait_(tr).structural && self.t.mentions_core_override(r, tr, &cinst, false) {
@@ -1561,7 +1688,10 @@ impl<'r> Lowerer<'r> {
                     let fid = self.instance(*md, iargs);
                     IrRhs::CallDirect { func: fid, args }
                 }
-                None => IrRhs::Atom(Atom::Unit),
+                None => match self.default_method(cx, tr, i, inst) {
+                    Some(fid) => IrRhs::CallDirect { func: fid, args },
+                    None => IrRhs::Atom(Atom::Unit),
+                },
             },
             None => IrRhs::Atom(Atom::Unit),
         }
@@ -1588,6 +1718,9 @@ impl<'r> Lowerer<'r> {
                     iargs.extend(self.method_extra_args(cx, tr, i, inst));
                     return self.instance(*md, iargs);
                 }
+                if let Some(f) = self.default_method(cx, tr, i, inst) {
+                    return f;
+                }
             }
         }
         let key = format!("{:?}|{}", v, fty);
@@ -1604,7 +1737,7 @@ impl<'r> Lowerer<'r> {
         let name = self.unique(&format!("{}<{}>", label, self.type_name(fty)));
         let fid = self.alloc_fn();
         self.wrappers.insert(key, fid);
-        let mut wcx = FnCx { name: name.clone(), def: cx.def, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measure: None, fn_keys: Vec::new() };
+        let mut wcx = FnCx { name: name.clone(), def: cx.def, source: cx.source, next: 0, env: HashMap::new(), mono: cx.mono.clone(), measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
         let params: Vec<(LocalId, IrType)> = ptys.iter().map(|t| (wcx.fresh(), t.clone())).collect();
         let args: Vec<Atom> = params.iter().map(|(l, _)| Atom::Local(*l)).collect();
         let rhs = match v {
@@ -1614,7 +1747,8 @@ impl<'r> Lowerer<'r> {
             }
             ValueRef::Op(o) => {
                 let op = r.op(o);
-                IrRhs::Perform { effect: self.effect_map[&op.effect], op: op.index as u32, args }
+                let effect_args = self.op_effect_args(cx, o, inst);
+                IrRhs::Perform { effect: self.effect_map[&op.effect], op: op.index as u32, args, effect_args, target: None }
             }
             ValueRef::Builtin(bi) => IrRhs::Builtin { op: builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module), args, arg_types: ptys.clone() },
             ValueRef::Method(tr, i) => self.method_call(cx, tr, i, inst, args, ptys.clone()),
@@ -1630,51 +1764,6 @@ impl<'r> Lowerer<'r> {
 
     // -----------------------------------------------------------------------
     // Handlers
-
-    /// The current bindings of every handler-state binder (C1), so a branch
-    /// that assigns the state can be undone before lowering its sibling.
-    fn state_snapshot(&self, cx: &FnCx) -> Vec<(NodeId, Option<Bind>)> {
-        if self.resume_state.is_empty() {
-            return Vec::new();
-        }
-        let mut ids: Vec<NodeId> = self.resume_state.values().copied().filter(|id| cx.env.contains_key(id)).collect();
-        ids.sort();
-        ids.dedup();
-        ids.into_iter().map(|id| (id, cx.env.get(&id).cloned())).collect()
-    }
-
-    fn state_restore(&self, cx: &mut FnCx, snap: &[(NodeId, Option<Bind>)]) {
-        for (id, b) in snap {
-            match b {
-                Some(b) => cx.env.insert(*id, b.clone()),
-                None => cx.env.remove(id),
-            };
-        }
-    }
-
-    /// Does a branch of `e` assign a handler clause's state?
-    fn branch_assigns_state(&self, e: &Expr) -> bool {
-        if self.resume_state.is_empty() {
-            return false;
-        }
-        let r = self.r;
-        let states: HashSet<NodeId> = self.resume_state.values().copied().collect();
-        let mut found = false;
-        let mut check = |b: &Block| {
-            for s in &b.stmts {
-                if let Stmt::Assign { target, .. } = s {
-                    if let Some(Res::Local(RLocal(x))) = r.res.get(&target.id) {
-                        found |= states.contains(x);
-                    }
-                }
-            }
-        };
-        crate::totality::visit_expr(e, &mut |x: &Expr| match &x.kind {
-            ExprKind::Block(b) | ExprKind::If(_, b, _) | ExprKind::Lambda(_, b) => check(b),
-            _ => {}
-        });
-        found
-    }
 
     fn handle(&mut self, cx: &mut FnCx, e: &'r Expr, body: &'r Expr, h: &'r Handler, b: &mut Binds) -> Atom {
         let r = self.r;
@@ -1715,7 +1804,24 @@ impl<'r> Lowerer<'r> {
         let suffix = n.rsplit('#').next().unwrap_or("handle").to_string();
         // Body thunk.
         let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(body, v));
-        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, &format!("{}.body", suffix), &caps, vec![], body_ty.clone(), body.span, |s, c, _, _| s.tail(c, body));
+        // A named handler's body takes its handle.
+        let scoped = h.as_name.is_some() || r.effect(eff).is_cap;
+        let bparams: Vec<(Option<NodeId>, IrType)> = if scoped { vec![(h.as_name.as_ref().map(|(id, _, _)| *id), IrType::Erased)] } else { vec![] };
+        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, &format!("{}.body", suffix), &caps, bparams, body_ty.clone(), body.span, |s, c, _, _| s.tail(c, body));
+        // `finally`: `fn(captures [, state]) -> Unit`.
+        let finally = h.finally.as_ref().map(|fin| {
+            let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(&fin.body, v));
+            let mut params = Vec::new();
+            if let (Some((id, _, _)), Some(st)) = (&h.state, &state_ty) {
+                params.push((Some(*id), st.clone()));
+            }
+            let (f, fc) = self.lift(cx, FnKind::HandlerFinally, &format!("{}.finally", suffix), &caps, params, IrType::Unit, fin.span, |s, c, _, _| {
+                let mut b = Vec::new();
+                s.atom(c, &fin.body, &mut b);
+                wrap(b, IrExpr::Atom(Atom::Unit))
+            });
+            Closure { func: f, captures: fc }
+        });
         // Return clause.
         let ret = h.ret.as_ref().map(|(p, rb)| {
             let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(rb, v));
@@ -1757,10 +1863,20 @@ impl<'r> Lowerer<'r> {
             }
             let resume = resume_kind(&c.body);
             let opname = r.op(*o).name.clone();
-            let (f, fc) = self.lift(cx, FnKind::HandlerClause, &format!("{}.{}", suffix, opname), &caps, params, result_ty.clone(), c.span, move |s, lc, ps, _| s.bind_params_then(lc, &c.params, ps, psty, ArmBody::Expr(&c.body)));
+            let has_state = state_ty.is_some();
+            let (f, fc) = self.lift(cx, FnKind::HandlerClause, &format!("{}.{}", suffix, opname), &caps, params, result_ty.clone(), c.span, move |s, lc, ps, _| {
+                // State assigned only by the clause's own top-level
+                // statements stays SSA (rebound); assigned anywhere deeper
+                // (a branch, a loop) it is a mutable slot.
+                if has_state && state_assigned_nested(&c.body, c.state_id, s.r) {
+                    lc.vars.insert(c.state_id);
+                }
+                s.bind_params_then(lc, &c.params, ps, psty, ArmBody::Expr(&c.body))
+            });
             clauses.push(OpClause { op: oi as u32, handler: Closure { func: f, captures: fc }, resume });
         }
-        let handler = IrHandler { effect: self.effect_map[&eff], state, body: Closure { func: bf, captures: bcaps }, body_ty, ret, clauses, result_ty: result_ty.clone() };
+        let effect_args: Vec<IrType> = info.effect_args.iter().map(|t| self.cty(cx, t)).collect();
+        let handler = IrHandler { effect: self.effect_map[&eff], effect_args, scoped, finally, state, body: Closure { func: bf, captures: bcaps }, body_ty, ret, clauses, result_ty: result_ty.clone() };
         self.bind_rhs(cx, IrRhs::Handle(Box::new(handler)), result_ty, b)
     }
 
@@ -1779,13 +1895,11 @@ impl<'r> Lowerer<'r> {
     }
 
     fn arm_body(&mut self, cx: &mut FnCx, body: ArmBody<'r>) -> IrExpr {
-        let snap = self.state_snapshot(cx);
         let out = match body {
             ArmBody::Expr(e) => self.tail(cx, e),
             ArmBody::Rest(blk, i) => self.block_tail(cx, blk, i),
             ArmBody::Cont(k) => k(self, cx),
         };
-        self.state_restore(cx, &snap);
         out
     }
 
@@ -1801,6 +1915,7 @@ impl<'r> Lowerer<'r> {
         let mut states: Vec<ArmState<'r>> = Vec::new();
         for (i, (p, _, body)) in arms.into_iter().enumerate() {
             match body {
+                ArmBody::Expr(e) if counts[i] > 1 && has_control_or_assign(e) => states.push(ArmState::Reuse(e)),
                 ArmBody::Expr(e) if counts[i] > 1 => {
                     let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(e, v));
                     let binders: Vec<NodeId> = p.binders().into_iter().map(|(id, _)| id).collect();
@@ -1856,6 +1971,10 @@ impl<'r> Lowerer<'r> {
                 Some(b) => self.arm_body(cx, b),
                 None => IrExpr::Trap { message: "internal: match arm lowered twice".into(), source: cx.source, span: Span::DUMMY },
             },
+            ArmState::Reuse(e) => {
+                let e = *e;
+                self.arm_body(cx, ArmBody::Expr(e))
+            }
             ArmState::Join { func, captures, params } => {
                 let mut args = captures.clone();
                 let ps = params.clone();
@@ -2159,6 +2278,9 @@ fn visit_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
 fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
     use BuiltinOp::*;
     match (module, name) {
+        (Some("str"), "len") => StrByteLen,
+        (Some("str"), "char_len") => StrCharLen,
+        (Some("str"), "chars") => StrChars,
         (Some(_), "empty") => MapEmpty,
         (Some(_), "from_array") => MapFromArray,
         (Some(_), "insert") => MapInsert,
@@ -2187,6 +2309,9 @@ fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (_, "bit_shr") => BitShr,
         (_, "bit_shl") => BitShl,
         (_, "str_len") => StrLen,
+        (_, "debug_trace") => DebugTrace,
+        (Some("fs"), "open_read_dir") => OpenReadDir,
+        (Some("fs"), "open_write_dir") => OpenWriteDir,
         (_, "str_slice") => StrSlice,
         (_, "len") => ArrayLen,
         (_, "range") => Range,
@@ -2199,8 +2324,48 @@ fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
     }
 }
 
+fn scalar_kind(t: &Ty) -> Option<ScalarKind> {
+    Some(match t {
+        Ty::Con(TyCon::I8, _) => ScalarKind::I8,
+        Ty::Con(TyCon::I16, _) => ScalarKind::I16,
+        Ty::Con(TyCon::I32, _) => ScalarKind::I32,
+        Ty::Con(TyCon::U8, _) => ScalarKind::U8,
+        Ty::Con(TyCon::U16, _) => ScalarKind::U16,
+        Ty::Con(TyCon::U32, _) => ScalarKind::U32,
+        Ty::Con(TyCon::U64, _) => ScalarKind::U64,
+        Ty::Con(TyCon::F32, _) => ScalarKind::F32,
+        _ => return None,
+    })
+}
+
 fn builtin_method_op(trait_name: &str, method: &str, t: &Ty) -> BuiltinOp {
     use BuiltinOp::*;
+    if let Some(k) = scalar_kind(t) {
+        let op = match method {
+            "add" => NumOp::Add,
+            "sub" => NumOp::Sub,
+            "mul" => NumOp::Mul,
+            "div" => NumOp::Div,
+            "neg" => NumOp::Neg,
+            "from_int" => NumOp::FromInt,
+            "from_float" => NumOp::FromFloat,
+            "wrapping_add" => NumOp::WrappingAdd,
+            "wrapping_sub" => NumOp::WrappingSub,
+            "wrapping_mul" => NumOp::WrappingMul,
+            "checked_add" => NumOp::CheckedAdd,
+            "checked_sub" => NumOp::CheckedSub,
+            "checked_mul" => NumOp::CheckedMul,
+            "saturating_add" => NumOp::SaturatingAdd,
+            "saturating_sub" => NumOp::SaturatingSub,
+            "saturating_mul" => NumOp::SaturatingMul,
+            "sqrt" => NumOp::Sqrt,
+            "exp" => NumOp::Exp,
+            "log" => NumOp::Log,
+            _ => return Show,
+        };
+        let _ = trait_name;
+        return Num(op, k);
+    }
     let float = matches!(t, Ty::Con(TyCon::Float, _));
     match (trait_name, method) {
         ("Add", "add") => if float { FloatAdd } else { IntAdd },
@@ -2249,6 +2414,11 @@ fn resume_count(e: &Expr) -> (usize, bool) {
 fn rc_expr(e: &Expr, stored: &mut bool) -> usize {
     match &e.kind {
         ExprKind::Resume(args) => 1 + args.iter().map(|a| rc_expr(a, stored)).sum::<usize>(),
+        // `resume` as a first-class value may be called any number of times.
+        ExprKind::Var(p) if p.qual.is_empty() && p.name == "resume" => {
+            *stored = true;
+            0
+        }
         // A closure that uses the continuation may be called any number of
         // times (or kept): multi-shot, wherever the closure appears.
         ExprKind::Lambda(_, b) => {
@@ -2358,175 +2528,1185 @@ fn resume_tail(e: &Expr) -> bool {
     }
 }
 
-/// Wave 2A forms that type-check but have no runtime yet (the evaluator
-/// oracle for them lands in Wave 3): named handlers, `finally` and
-/// first-class continuations. Reported instead of being lowered wrongly.
-/// v0.2a surface forms that type-check but don't run yet (Wave 3): the
-/// statements of a block (and of local functions inside it).
-///
-/// Assigning a whole handler clause's state (`s = e`, `s += e`) runs: it is
-/// threaded through the clause into `resume` (C1). `states` holds those
-/// binders.
-fn gate_stmts(b: &Block, r: &Resolved, states: &HashSet<NodeId>, found: &mut Vec<(Span, &'static str)>) {
-    for s in &b.stmts {
-        match s {
-            Stmt::Var { span, .. } => found.push((*span, "A `var` binding")),
-            Stmt::Assign { target, span, .. } => {
-                let state = matches!(r.res.get(&target.id), Some(Res::Local(RLocal(x))) if states.contains(x));
-                if !state {
-                    found.push((*span, "An assignment"));
-                } else if !target.segs.is_empty() {
-                    found.push((*span, "Updating part of the handler state (`s[k] = v`, `s.f = v`)"));
-                }
-            }
-            Stmt::With { pat: Some(p), .. } => found.push((p.span, "`with pat <- f(...)`")),
-            Stmt::Fn(f) => {
-                gate_params(&f.params, found);
-                gate_stmts(&f.body, r, states, found);
-            }
-            _ => {}
-        }
-    }
-}
 
-fn gate_params(ps: &[Param], found: &mut Vec<(Span, &'static str)>) {
-    for p in ps {
-        if let Some(pat) = &p.pat {
-            found.push((pat.span, "A destructuring parameter"));
-        }
-    }
-}
+// ===========================================================================
+// v0.2a forms (Core IR v2): mutable locals, loops, places, literals, ...
 
-fn runtime_gate(c: &Checked) -> Vec<Diagnostic> {
-    use crate::totality::{visit_block, visit_expr};
-    let r = &c.resolved;
-    let t = &c.typed;
-    let mut out = Vec::new();
-    let is_array = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Con(TyCon::Array, _) | Ty::Error)).unwrap_or(true);
-    let is_record = |id: NodeId| t.expr_types.get(&id).map(|ty| matches!(t.subst.zonk(ty), Ty::Record(_) | Ty::Tuple(_) | Ty::Error | Ty::Var(_))).unwrap_or(true);
-    // `I8`...`U64`, `F32`: no runtime representation until Wave 3.
-    let is_sized = |id: NodeId| {
-        t.expr_types.get(&id).is_some_and(|ty| {
-            let mut found = false;
-            t.subst.zonk(ty).walk(&mut |x| found |= matches!(x, Ty::Con(c, _) if c.is_sized_scalar()));
-            found
-        })
+/// Is handler state `st` assigned anywhere but a top-level statement of
+/// clause body `body`?
+fn state_assigned_nested(body: &Expr, st: NodeId, r: &Resolved) -> bool {
+    let assigns = |b: &Block| b.stmts.iter().any(|s| matches!(s, Stmt::Assign { target, .. } if r.res.get(&target.id) == Some(&Res::Local(RLocal(st)))));
+    let top: Option<&Block> = match &body.kind {
+        ExprKind::Block(b) => Some(b),
+        _ => None,
     };
-    // Handler clause state binders (C1), whose whole-value assignment runs.
-    let mut states: HashSet<NodeId> = HashSet::new();
-    for d in &r.defs {
-        let mut collect = |e: &Expr| {
-            if let ExprKind::Handle(_, h) = &e.kind {
-                if h.state.is_some() {
-                    states.extend(h.clauses.iter().map(|c| c.state_id));
+    let mut found = false;
+    crate::totality::visit_expr(body, &mut |x: &Expr| {
+        if let ExprKind::Block(b) | ExprKind::If(_, b, _) | ExprKind::Lambda(_, b) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } = &x.kind {
+            if !top.is_some_and(|t| std::ptr::eq(t, b)) && assigns(b) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// Does `b` contain a `return` of its own function (not inside a nested
+/// lambda or local `fn`)?
+fn block_has_return(b: &Block) -> bool {
+    fn expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Return(_) => true,
+            ExprKind::Lambda(..) => false,
+            _ => {
+                let mut found = false;
+                crate::totality::for_each_child(e, &mut |c| {
+                    found |= match c {
+                        crate::totality::Child::Expr(x) => expr(x),
+                        crate::totality::Child::Block(b) => block(b),
+                    }
+                });
+                found
+            }
+        }
+    }
+    fn block(b: &Block) -> bool {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value),
+            Stmt::Assign { target, value, .. } => expr(value) || target.segs.iter().any(|g| matches!(g, PlaceSeg::Index(i) if expr(i))),
+            Stmt::With { expr: x, .. } => expr(x),
+            Stmt::Expr(x) => expr(x),
+            Stmt::Fn(_) => false,
+        }) || b.tail.as_ref().is_some_and(|t| expr(t))
+    }
+    block(b)
+}
+
+/// Does `e` transfer control (`break`/`continue`/`return`) or assign a
+/// variable? Such a match arm is inlined at each use instead of lifted
+/// into a join function.
+fn has_control_or_assign(e: &Expr) -> bool {
+    let mut found = false;
+    crate::totality::visit_expr(e, &mut |x: &Expr| {
+        found |= matches!(x.kind, ExprKind::Break | ExprKind::Continue | ExprKind::Return(_));
+        if let ExprKind::Block(b) | ExprKind::If(_, b, _) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } = &x.kind {
+            found |= b.stmts.iter().any(|s| matches!(s, Stmt::Assign { .. } | Stmt::With { .. }));
+        }
+    });
+    found
+}
+
+/// One step of an assignable place, with the types it moves between.
+enum PlaceStep {
+    /// `xs[i]` on an `Array`.
+    ArrayIndex(Atom),
+    /// `m[k]` on a `Map`.
+    MapIndex(Atom),
+    /// `d[k]` on a `Dict` / `SortedDict` (std function names).
+    DictIndex { key: Atom, get: &'static str, insert: &'static str },
+    /// `.f` on a record.
+    Label(String),
+    /// `.0` on a tuple of `n` components.
+    TupleIndex(u32, usize),
+    /// `.f` on the single constructor of a nominal type: field `i` of `n`.
+    CtorField { ty: TypeIdx, tag: u32, index: u32, n: usize },
+}
+
+impl<'r> Lowerer<'r> {
+    fn new_loop(&mut self) -> u32 {
+        self.next_loop += 1;
+        self.next_loop
+    }
+
+    /// A std definition by its prelude name (`dict__get`).
+    fn std_def(&self, name: &str) -> Option<DefId> {
+        let r = self.r;
+        match r.scopes[r.std_module].values.get(name) {
+            Some(ValueRef::Def(d)) => Some(*d),
+            _ => r.defs.iter().find(|d| d.is_std && d.name == name).map(|d| d.id),
+        }
+    }
+
+    /// The std type named `name` (`Option`, `Result`, `Ordering`).
+    fn std_tid(&self, name: &str) -> Option<TypeId> {
+        let r = self.r;
+        match r.lookup_type(r.std_module, &Path::simple(name, Span::DUMMY)) {
+            Some(crate::resolve::TypeRef::Type(t)) => Some(t),
+            _ => r.types.iter().find(|t| t.name == name && r.modules[t.module].is_std()).map(|t| t.id),
+        }
+    }
+
+    /// Call std function `name` at the (concrete) function type `fty`.
+    fn std_call(&mut self, cx: &mut FnCx, name: &str, fty: Ty, args: Vec<Atom>, b: &mut Binds) -> Atom {
+        let ret = match &fty {
+            Ty::Fn(_, r, _) => self.ir(r),
+            _ => IrType::Erased,
+        };
+        let Some(d) = self.std_def(name) else {
+            return self.bind_rhs(cx, IrRhs::Atom(Atom::Unit), ret, b);
+        };
+        let targs = self.inst_args(cx, d, &fty);
+        let fid = self.instance(d, targs);
+        self.bind_rhs(cx, IrRhs::CallDirect { func: fid, args }, ret, b)
+    }
+
+    /// The name of the std data type at the head of `t`.
+    fn std_head<'a>(&'a self, t: &Ty) -> Option<&'a str> {
+        let r = self.r;
+        match t {
+            Ty::Con(TyCon::Adt(tid), _) if r.modules[r.ty(*tid).module].is_std() => Some(r.ty(*tid).name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `opt` (an `Option[v]`) unwrapped, trapping with `message` on `None`.
+    fn unwrap_or_trap(&mut self, cx: &mut FnCx, opt: Atom, vty: IrType, message: String, span: Span, b: &mut Binds) -> Atom {
+        let Some(otid) = self.std_tid("Option") else { return opt };
+        let oidx = self.type_map[&otid];
+        let l = self.as_local(cx, opt, IrType::Adt(oidx, vec![vty.clone()]), b);
+        let x = cx.fresh();
+        let sw = IrExpr::Switch {
+            scrut: Atom::Local(l),
+            ty: IrType::Adt(oidx, vec![vty.clone()]),
+            arms: vec![SwitchArm { pat: SwitchPat::Ctor { ty: oidx, tag: 1 }, bindings: vec![(x, vty.clone())], body: IrExpr::Atom(Atom::Local(x)) }],
+            default: Some(Box::new(IrExpr::Trap { message, source: cx.source, span })),
+        };
+        self.bind_expr(cx, sw, vty, b)
+    }
+
+    // ---- variables ------------------------------------------------------
+
+    /// Read binder `id` (a `var` is copied, so later assignments don't
+    /// change an operand already computed).
+    fn read_binder(&mut self, cx: &mut FnCx, id: NodeId, b: &mut Binds) -> Atom {
+        match cx.env.get(&id).cloned() {
+            Some(Bind::Local(l, t)) => {
+                if cx.vars.contains(&id) {
+                    self.bind_rhs(cx, IrRhs::Atom(Atom::Local(l)), t, b)
+                } else {
+                    Atom::Local(l)
                 }
             }
-        };
-        match &r.item(d.id).kind {
-            ItemKind::Fn(fd) => crate::totality::visit_block(&fd.body, &mut collect),
-            ItemKind::Impl(i) => i.methods.iter().for_each(|m| crate::totality::visit_block(&m.body, &mut collect)),
-            ItemKind::Test(tb) => crate::totality::visit_block(&tb.body, &mut collect),
-            ItemKind::Prop(p) => crate::totality::visit_block(&p.body, &mut collect),
-            ItemKind::Let(l) => crate::totality::visit_expr(&l.value, &mut collect),
+            Some(Bind::Cell { key, effect, get, ty, .. }) => {
+                let h = self.cell_handle(cx, key);
+                self.bind_rhs(cx, IrRhs::Perform { effect, op: get, args: vec![], effect_args: vec![], target: Some(h) }, ty, b)
+            }
+            _ => Atom::Unit,
+        }
+    }
+
+    fn cell_handle(&self, cx: &FnCx, key: NodeId) -> Atom {
+        match cx.env.get(&key) {
+            Some(Bind::Local(l, _)) => Atom::Local(*l),
+            _ => Atom::Unit,
+        }
+    }
+
+    /// Overwrite binder `id` with `v`.
+    fn write_binder(&mut self, cx: &mut FnCx, id: NodeId, v: Atom, b: &mut Binds) {
+        match cx.env.get(&id).cloned() {
+            // A handler clause's SSA state: rebind it.
+            Some(Bind::Local(_, t)) if !cx.vars.contains(&id) => {
+                let l = self.as_local(cx, v, t.clone(), b);
+                cx.env.insert(id, Bind::Local(l, t));
+            }
+            Some(Bind::Local(l, _)) => {
+                self.bind_rhs(cx, IrRhs::Assign { var: l, value: v }, IrType::Unit, b);
+            }
+            Some(Bind::Cell { key, effect, set, .. }) => {
+                let h = self.cell_handle(cx, key);
+                self.bind_rhs(cx, IrRhs::Perform { effect, op: set, args: vec![v], effect_args: vec![], target: Some(h) }, IrType::Unit, b);
+            }
             _ => {}
         }
     }
-    for d in &r.defs {
-        let item = r.item(d.id);
-        let mut found: Vec<(Span, &'static str)> = Vec::new();
-        let mut f = |e: &Expr| match &e.kind {
-            _ if is_sized(e.id) => found.push((e.span, "A fixed-width scalar (`I8`...`U64`, `F32`) value")),
-            ExprKind::Interp(_) => found.push((e.span, "String interpolation")),
-            ExprKind::For { .. } => found.push((e.span, "A `for` loop")),
-            ExprKind::While { .. } => found.push((e.span, "A `while` loop")),
-            ExprKind::Break | ExprKind::Continue => found.push((e.span, "`break`/`continue`")),
-            ExprKind::Return(_) => found.push((e.span, "`return`")),
-            ExprKind::Try(_) => found.push((e.span, "Postfix `?`")),
-            ExprKind::StructLit { .. } => found.push((e.span, "A struct literal")),
-            ExprKind::Dict(_) => found.push((e.span, "A dict literal")),
-            ExprKind::Binary(BinOp::Mod, ..) => found.push((e.span, "`%`")),
-            ExprKind::Binary(BinOp::Pipe, ..) if r.pipe_placeholders.contains(&e.id) => found.push((e.span, "A `_` pipe placeholder")),
-            ExprKind::Index(base, _) if !is_array(base.id) => found.push((e.span, "Indexing a map or dict with `[...]`")),
-            ExprKind::Field(base, ..) if !is_record(base.id) => found.push((e.span, "A struct field read")),
-            ExprKind::Lambda(ps, _) if ps.iter().any(|p| p.pat.is_some()) => found.push((e.span, "A destructuring parameter")),
-            ExprKind::Handle(_, h) => {
-                if let Some((_, _, sp)) = &h.as_name {
-                    found.push((*sp, "A named handler (`handle ... as h`)"));
-                }
-                if let Some(fin) = &h.finally {
-                    found.push((fin.span, "A `finally` clause"));
-                }
-            }
-            ExprKind::Call(..) => {
-                if t.dot_calls.contains_key(&e.id) {
-                    found.push((e.span, "A receiver dot-call `x.f(...)`"));
-                }
-                if t.throw_conversions.contains_key(&e.id) {
-                    found.push((e.span, "A `ToError` conversion at the declared `Throw[Error]` boundary"));
-                }
-            }
-            ExprKind::Var(_) => {
-                match r.res.get(&e.id) {
-                    Some(Res::Local(crate::resolve::LocalId(b))) if r.clause_op.contains_key(b) => {
-                        found.push((e.span, "A first-class `resume` (continuation value)"));
+
+    fn var_stmt(&mut self, cx: &mut FnCx, id: NodeId, value: &'r Expr, b: &mut Binds) {
+        let a = self.atom(cx, value, b);
+        let ty = self.binder_ty(cx, id);
+        // A fresh slot of its own (never an alias of the initializer's local).
+        let l = cx.fresh();
+        b.push((l, ty.clone(), IrRhs::Atom(a)));
+        cx.env.insert(id, Bind::Local(l, ty));
+        cx.vars.insert(id);
+    }
+
+    /// `x = v`, `x op= v`, `xs[i] = v`, `q[i].pos.x += dx`, `cfg.port = p`:
+    /// read the path, compute the new leaf, rebuild each level bottom-up
+    /// (value semantics: nothing else sharing a level sees the change) and
+    /// store the root.
+    fn assign_stmt(&mut self, cx: &mut FnCx, target: &'r Place, op: Option<AssignOp>, value: &'r Expr, span: Span, b: &mut Binds) {
+        let r = self.r;
+        let Some(Res::Local(RLocal(root))) = r.res.get(&target.id).copied() else { return };
+        let root_ty = self.t.binder_types.get(&root).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
+        // Index operands first, left to right, then the value.
+        let mut steps: Vec<(PlaceStep, Ty, Ty)> = Vec::new();
+        let mut cur_ty = root_ty.clone();
+        for seg in &target.segs {
+            let (step, next) = match seg {
+                PlaceSeg::Index(ix) => {
+                    let k = self.atom(cx, ix, b);
+                    match &cur_ty {
+                        Ty::Con(TyCon::Array, a) => (PlaceStep::ArrayIndex(k), a.first().cloned().unwrap_or(Ty::Error)),
+                        Ty::Con(TyCon::Map, a) => (PlaceStep::MapIndex(k), a.get(1).cloned().unwrap_or(Ty::Error)),
+                        t => {
+                            let sorted = self.std_head(t) == Some("SortedDict");
+                            let v = match t {
+                                Ty::Con(_, a) => a.get(1).cloned().unwrap_or(Ty::Error),
+                                _ => Ty::Error,
+                            };
+                            let (get, insert) = if sorted { ("sorted_dict__get", "sorted_dict__insert") } else { ("dict__get", "dict__insert") };
+                            (PlaceStep::DictIndex { key: k, get, insert }, v)
+                        }
                     }
-                    Some(Res::Value(ValueRef::Builtin(b))) if matches!(r.builtins[b.index()].name, "debug_trace" | "open_read_dir" | "open_write_dir") => {
-                        found.push((e.span, "This built-in"));
-                    }
-                    Some(Res::Value(ValueRef::Method(tr, i))) if r.trait_(*tr).methods.get(*i as usize).is_some_and(|m| m.default_body.is_some()) => {
-                        found.push((e.span, "A trait method with a default body"));
-                    }
-                    _ => {}
                 }
+                PlaceSeg::Field(name, _) => self.field_step(&cur_ty, name),
+            };
+            steps.push((step, cur_ty.clone(), next.clone()));
+            cur_ty = next;
+        }
+        let v = self.atom(cx, value, b);
+        // Read down the path.
+        let mut levels: Vec<Atom> = vec![self.read_binder(cx, root, b)];
+        for (i, (step, from, to)) in steps.iter().enumerate() {
+            // The leaf is read only for a compound assignment.
+            if i + 1 == steps.len() && op.is_none() {
+                break;
             }
-            _ => {}
+            let base = levels[i].clone();
+            let x = self.place_get(cx, step, base, from, to, span, b);
+            levels.push(x);
+        }
+        let leaf_ty = cur_ty.clone();
+        let mut new = match op {
+            None => v,
+            Some(op) => {
+                let cur = levels.last().cloned().unwrap_or(Atom::Unit);
+                self.compound(cx, op, cur, v, &leaf_ty, b)
+            }
         };
-        // Statements: the top-level body, then every nested block.
-        let mut top: Vec<&Block> = Vec::new();
-        match (d.kind, &item.kind) {
-            (DefKind::Fn | DefKind::ImplMethod, _) => {
-                if let Some(fd) = r.fn_decl(d.id) {
-                    for ct in &fd.contracts {
-                        visit_expr(&ct.expr, &mut f);
+        // Rebuild bottom-up.
+        for (i, (step, from, to)) in steps.iter().enumerate().rev() {
+            let base = levels[i].clone();
+            new = self.place_set(cx, step, base, new, from, to, b);
+        }
+        self.write_binder(cx, root, new, b);
+    }
+
+    fn field_step(&self, t: &Ty, name: &str) -> (PlaceStep, Ty) {
+        let r = self.r;
+        match t {
+            Ty::Tuple(ts) => {
+                let i: u32 = name.parse().unwrap_or(0);
+                (PlaceStep::TupleIndex(i, ts.len()), ts.get(i as usize).cloned().unwrap_or(Ty::Error))
+            }
+            Ty::Record(row) => {
+                let (labels, _) = row.row_parts();
+                let ft = labels.into_iter().find(|(l, _)| label_display(l) == name).and_then(|(_, a)| a.into_iter().next()).unwrap_or(Ty::Error);
+                (PlaceStep::Label(name.to_string()), ft)
+            }
+            Ty::Con(TyCon::Adt(tid), args) => {
+                let c = r.ty(*tid).ctors.first().copied();
+                match c {
+                    Some(c) => {
+                        let names = r.ctor(c).field_names.clone().unwrap_or_default();
+                        let i = names.iter().position(|n| n == name).unwrap_or(0);
+                        let fields = self.fields_of(c, args);
+                        let (ty, tag, n) = self.ctor_info(c);
+                        (PlaceStep::CtorField { ty, tag, index: i as u32, n }, fields.get(i).cloned().unwrap_or(Ty::Error))
                     }
-                    visit_block(&fd.body, &mut f);
-                    top.push(&fd.body);
+                    None => (PlaceStep::Label(name.to_string()), Ty::Error),
                 }
             }
-            (DefKind::Let, ItemKind::Let(l)) => visit_expr(&l.value, &mut f),
-            (DefKind::Test, ItemKind::Test(tb)) => {
-                visit_block(&tb.body, &mut f);
-                top.push(&tb.body);
+            _ => (PlaceStep::Label(name.to_string()), Ty::Error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_get(&mut self, cx: &mut FnCx, step: &PlaceStep, base: Atom, from: &Ty, to: &Ty, span: Span, b: &mut Binds) -> Atom {
+        let (fty, tty) = (self.ir(from), self.ir(to));
+        match step {
+            PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![base, i.clone()], arg_types: vec![fty, IrType::Int] }, tty, b),
+            PlaceStep::MapIndex(k) => {
+                let kty = match from {
+                    Ty::Con(_, a) => self.ir(&a[0]),
+                    _ => IrType::Erased,
+                };
+                let o = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapGet, args: vec![base, k.clone()], arg_types: vec![fty, kty] }, IrType::Erased, b);
+                self.unwrap_or_trap(cx, o, tty, "KeyError: the key is not in the map".into(), span, b)
             }
-            (DefKind::Prop, ItemKind::Prop(p)) => {
-                visit_block(&p.body, &mut f);
-                top.push(&p.body);
+            PlaceStep::DictIndex { key, get, .. } => {
+                let kt = match from {
+                    Ty::Con(_, a) => a[0].clone(),
+                    _ => Ty::Error,
+                };
+                let opt = self.option_ty(to.clone());
+                let f = Ty::Fn(vec![from.clone(), kt], Box::new(opt), Box::new(Ty::RowEmpty));
+                let o = self.std_call(cx, get, f, vec![base, key.clone()], b);
+                self.unwrap_or_trap(cx, o, tty, "KeyError: the key is not in the dict".into(), span, b)
             }
-            _ => {}
+            PlaceStep::Label(l) => self.bind_rhs(cx, IrRhs::FieldGet { base, field: Field::Label(l.clone()) }, tty, b),
+            PlaceStep::TupleIndex(i, _) => self.bind_rhs(cx, IrRhs::FieldGet { base, field: Field::Index(*i) }, tty, b),
+            PlaceStep::CtorField { index, .. } => self.bind_rhs(cx, IrRhs::FieldGet { base, field: Field::Ctor(*index) }, tty, b),
         }
-        if let Some(fd) = r.fn_decl(d.id).filter(|_| matches!(d.kind, DefKind::Fn | DefKind::ImplMethod)) {
-            gate_params(&fd.params, &mut found);
+    }
+
+    fn place_set(&mut self, cx: &mut FnCx, step: &PlaceStep, base: Atom, v: Atom, from: &Ty, to: &Ty, b: &mut Binds) -> Atom {
+        let fty = self.ir(from);
+        match step {
+            PlaceStep::ArrayIndex(i) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArraySet, args: vec![base, i.clone(), v], arg_types: vec![fty.clone(), IrType::Int, self.ir(to)] }, fty, b),
+            PlaceStep::MapIndex(k) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapInsert, args: vec![base, k.clone(), v], arg_types: vec![fty.clone(), IrType::Erased, self.ir(to)] }, fty, b),
+            PlaceStep::DictIndex { key, insert, .. } => {
+                let kt = match from {
+                    Ty::Con(_, a) => a[0].clone(),
+                    _ => Ty::Error,
+                };
+                let f = Ty::Fn(vec![from.clone(), kt, to.clone()], Box::new(from.clone()), Box::new(Ty::RowEmpty));
+                self.std_call(cx, insert, f, vec![base, key.clone(), v], b)
+            }
+            PlaceStep::Label(l) => self.bind_rhs(cx, IrRhs::RecordUpdate { base, fields: vec![(l.clone(), v)] }, fty, b),
+            PlaceStep::TupleIndex(i, n) => {
+                let mut items = Vec::new();
+                for j in 0..*n as u32 {
+                    if j == *i {
+                        items.push(v.clone());
+                    } else {
+                        items.push(self.bind_rhs(cx, IrRhs::FieldGet { base: base.clone(), field: Field::Index(j) }, IrType::Erased, b));
+                    }
+                }
+                self.bind_rhs(cx, IrRhs::Tuple(items), fty, b)
+            }
+            PlaceStep::CtorField { ty, tag, index, n } => {
+                let mut items = Vec::new();
+                for j in 0..*n as u32 {
+                    if j == *index {
+                        items.push(v.clone());
+                    } else {
+                        items.push(self.bind_rhs(cx, IrRhs::FieldGet { base: base.clone(), field: Field::Ctor(j) }, IrType::Erased, b));
+                    }
+                }
+                self.bind_rhs(cx, IrRhs::Construct { ty: *ty, tag: *tag, args: items }, fty, b)
+            }
         }
-        if let (DefKind::Prop, ItemKind::Prop(p)) = (d.kind, &item.kind) {
-            gate_params(&p.params, &mut found);
+    }
+
+    fn option_ty(&self, t: Ty) -> Ty {
+        match self.std_tid("Option") {
+            Some(o) => Ty::Con(TyCon::Adt(o), vec![t]),
+            None => Ty::Error,
         }
-        let mut nested: Vec<(Span, &'static str)> = Vec::new();
-        for b in top {
-            gate_stmts(b, r, &states, &mut nested);
-            visit_block(b, &mut |e: &Expr| match &e.kind {
-                ExprKind::Block(b) | ExprKind::Lambda(_, b) | ExprKind::If(_, b, _) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => gate_stmts(b, r, &states, &mut nested),
-                _ => {}
+    }
+
+    /// `cur op v` through the operator's trait at type `t`.
+    fn compound(&mut self, cx: &mut FnCx, op: AssignOp, cur: Atom, v: Atom, t: &Ty, b: &mut Binds) -> Atom {
+        let r = self.r;
+        let ty = self.ir(t);
+        let trn = match op {
+            AssignOp::Add => "Add",
+            AssignOp::Sub => "Sub",
+            AssignOp::Mul => "Mul",
+            AssignOp::Div => "Div",
+        };
+        match r.trait_named(trn) {
+            Some(tr) => {
+                let fty = Ty::Fn(vec![t.clone(), t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty));
+                let rhs = self.method_call(cx, tr, 0, &fty, vec![cur, v], vec![ty.clone(), ty.clone()]);
+                self.bind_rhs(cx, rhs, ty, b)
+            }
+            None => v,
+        }
+    }
+
+    // ---- control --------------------------------------------------------
+
+    /// Leave the function with `v` (`return v`).
+    fn emit_return(&mut self, cx: &mut FnCx, v: Atom, b: &mut Binds) {
+        if let Some(id) = cx.ret_loop {
+            self.bind_rhs(cx, IrRhs::Break { id, value: v }, IrType::Unit, b);
+        } else if let Some(esc) = cx.escape.clone() {
+            self.escape(cx, &esc, 1, v, b);
+        }
+    }
+
+    /// `break` / `continue` of the innermost loop (`kind` 2 / 3 when it is
+    /// outside a `with` continuation).
+    fn emit_loop_exit(&mut self, cx: &mut FnCx, is_break: bool, b: &mut Binds) {
+        match cx.loops.last().copied() {
+            Some(id) => {
+                let rhs = if is_break { IrRhs::Break { id, value: Atom::Unit } } else { IrRhs::Continue { id } };
+                self.bind_rhs(cx, rhs, IrType::Unit, b);
+            }
+            None => {
+                if let Some(esc) = cx.escape.clone() {
+                    self.escape(cx, &esc, if is_break { 2 } else { 3 }, Atom::Unit, b);
+                }
+            }
+        }
+    }
+
+    fn escape(&mut self, cx: &mut FnCx, esc: &Escape, tag: i64, v: Atom, b: &mut Binds) {
+        let h = self.cell_handle(cx, esc.key);
+        self.bind_rhs(cx, IrRhs::Perform { effect: esc.effect, op: esc.op, args: vec![Atom::Int(tag), v], effect_args: vec![], target: Some(h) }, IrType::Erased, b);
+    }
+
+    /// A function body block, wrapped in the `return` loop when it returns
+    /// early.
+    fn fn_block(&mut self, cx: &mut FnCx, blk: &'r Block, ret: IrType) -> IrExpr {
+        if !block_has_return(blk) {
+            return self.block_tail(cx, blk, 0);
+        }
+        let id = self.new_loop();
+        let saved = cx.ret_loop.replace(id);
+        let saved_loops = std::mem::take(&mut cx.loops);
+        let inner = self.block_tail(cx, blk, 0);
+        cx.loops = saved_loops;
+        cx.ret_loop = saved;
+        let mut lb = Vec::new();
+        let v = self.bind_expr(cx, inner, ret.clone(), &mut lb);
+        self.bind_rhs(cx, IrRhs::Break { id, value: v }, IrType::Unit, &mut lb);
+        let body = wrap(lb, IrExpr::Atom(Atom::Unit));
+        let l = cx.fresh();
+        IrExpr::Let { var: l, ty: ret, rhs: IrRhs::Loop { id, body: Box::new(body) }, body: Box::new(IrExpr::Atom(Atom::Local(l))) }
+    }
+
+    fn while_loop(&mut self, cx: &mut FnCx, cond: &'r Expr, body: &'r Block, b: &mut Binds) -> Atom {
+        let id = self.new_loop();
+        cx.loops.push(id);
+        let mut lb = Vec::new();
+        let c = self.atom(cx, cond, &mut lb);
+        let yes = self.block_tail(cx, body, 0);
+        let mut nb = Vec::new();
+        self.bind_rhs(cx, IrRhs::Break { id, value: Atom::Unit }, IrType::Unit, &mut nb);
+        let no = wrap(nb, IrExpr::Atom(Atom::Unit));
+        cx.loops.pop();
+        let lbody = wrap(lb, bool_switch(c, yes, no));
+        self.bind_rhs(cx, IrRhs::Loop { id, body: Box::new(lbody) }, IrType::Unit, b)
+    }
+
+    /// `for pat in iter { body }`: arrays (and maps, lists, dicts, sets,
+    /// through a snapshot of their elements) by index; ranges by counter;
+    /// anything else through `Iterable::iter` / `Iterator::next`.
+    fn for_loop(&mut self, cx: &mut FnCx, e: &'r Expr, pat: &'r Pat, iter: &'r Expr, body: &'r Block, b: &mut Binds) -> Atom {
+        let it_ty = self.ety_surface(cx, iter);
+        let item_ty = self.t.for_items.get(&e.id).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
+        let item_ir = self.ir(&item_ty);
+        let coll = self.atom(cx, iter, b);
+        let head = self.std_head(&it_ty).map(|s| s.to_string());
+        let id = self.new_loop();
+        // Counter loops over a snapshot array or a range.
+        let counter = |s: &mut Self, cx: &mut FnCx, b: &mut Binds, arr: Option<Atom>, lo: Atom, hi: Atom| -> Atom {
+            let i = cx.fresh();
+            b.push((i, IrType::Int, IrRhs::Atom(lo)));
+            cx.loops.push(id);
+            let mut lb = Vec::new();
+            let c = s.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Lt), args: vec![Atom::Local(i), hi], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, &mut lb);
+            let mut yb = Vec::new();
+            let x = match &arr {
+                Some(a) => s.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![a.clone(), Atom::Local(i)], arg_types: vec![IrType::Array(Box::new(item_ir.clone())), IrType::Int] }, item_ir.clone(), &mut yb),
+                None => s.bind_rhs(cx, IrRhs::Atom(Atom::Local(i)), IrType::Int, &mut yb),
+            };
+            let i1 = s.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::IntAdd, args: vec![Atom::Local(i), Atom::Int(1)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Int, &mut yb);
+            s.bind_rhs(cx, IrRhs::Assign { var: i, value: i1 }, IrType::Unit, &mut yb);
+            let xl = s.as_local(cx, x, item_ir.clone(), &mut yb);
+            let m = s.compile_match(cx, xl, item_ty.clone(), vec![(pat, None, ArmBody::Rest(body, 0))]);
+            let yes = wrap(yb, m);
+            let mut nb = Vec::new();
+            s.bind_rhs(cx, IrRhs::Break { id, value: Atom::Unit }, IrType::Unit, &mut nb);
+            let no = wrap(nb, IrExpr::Atom(Atom::Unit));
+            cx.loops.pop();
+            let lbody = wrap(lb, bool_switch(c, yes, no));
+            s.bind_rhs(cx, IrRhs::Loop { id, body: Box::new(lbody) }, IrType::Unit, b)
+        };
+        let to_array = |s: &mut Self, cx: &mut FnCx, b: &mut Binds, name: &str| -> Atom {
+            let f = Ty::Fn(vec![it_ty.clone()], Box::new(Ty::array(item_ty.clone())), Box::new(Ty::RowEmpty));
+            s.std_call(cx, name, f, vec![coll.clone()], b)
+        };
+        let arr = match (&it_ty, head.as_deref()) {
+            (Ty::Con(TyCon::Array, _), _) => Some(coll.clone()),
+            (Ty::Con(TyCon::Map, _), _) => Some(self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapEntries, args: vec![coll.clone()], arg_types: vec![self.ir(&it_ty)] }, IrType::Array(Box::new(item_ir.clone())), b)),
+            (_, Some("Dict")) => Some(to_array(self, cx, b, "dict__entries")),
+            (_, Some("SortedDict")) => Some(to_array(self, cx, b, "sorted_dict__entries")),
+            (_, Some("Set")) => Some(to_array(self, cx, b, "set__to_array")),
+            (_, Some("SortedSet")) => Some(to_array(self, cx, b, "sorted_set__to_array")),
+            (_, Some("List")) => Some(to_array(self, cx, b, "list__to_array")),
+            _ => None,
+        };
+        if let Some(arr) = arr {
+            let n = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![arr.clone()], arg_types: vec![IrType::Array(Box::new(item_ir.clone()))] }, IrType::Int, b);
+            return counter(self, cx, b, Some(arr), Atom::Int(0), n);
+        }
+        if head.as_deref() == Some("Range") {
+            let lo = self.bind_rhs(cx, IrRhs::FieldGet { base: coll.clone(), field: Field::Ctor(0) }, IrType::Int, b);
+            let hi = self.bind_rhs(cx, IrRhs::FieldGet { base: coll.clone(), field: Field::Ctor(1) }, IrType::Int, b);
+            return counter(self, cx, b, None, lo, hi);
+        }
+        // The general protocol: `var it = iter(c); loop { match next(it) ... }`.
+        let r = self.r;
+        let (Some(itr), Some(nxt)) = (r.trait_named("Iterable"), r.trait_named("Iterator")) else { return Atom::Unit };
+        let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, itr, &it_ty) else { return Atom::Unit };
+        let Some((_, iter_md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == "iter").cloned() else { return Atom::Unit };
+        let iter_ret = match self.t.schemes.get(&iter_md).map(|sc| sc.ty.instantiate(&iargs)) {
+            Some(Ty::Fn(_, rt, _)) => self.conc(cx, &rt),
+            _ => Ty::Error,
+        };
+        let iter_fid = self.instance(iter_md, iargs);
+        let it0 = self.bind_rhs(cx, IrRhs::CallDirect { func: iter_fid, args: vec![coll] }, self.ir(&iter_ret), b);
+        let Some(Instance::Impl(nimp, nargs)) = self.t.instance_for(r, nxt, &iter_ret) else { return Atom::Unit };
+        let Some((_, next_md)) = r.impls[nimp.index()].methods.iter().find(|(n, _)| n == "next").cloned() else { return Atom::Unit };
+        let next_fid = self.instance(next_md, nargs);
+        let it = cx.fresh();
+        b.push((it, self.ir(&iter_ret), IrRhs::Atom(it0)));
+        cx.loops.push(id);
+        let mut lb = Vec::new();
+        let o = self.bind_rhs(cx, IrRhs::CallDirect { func: next_fid, args: vec![Atom::Local(it)] }, IrType::Erased, &mut lb);
+        let ol = self.as_local(cx, o, IrType::Erased, &mut lb);
+        let Some(otid) = self.std_tid("Option") else { return Atom::Unit };
+        let oidx = self.type_map[&otid];
+        let pair = cx.fresh();
+        let mut yb = Vec::new();
+        let x = self.bind_rhs(cx, IrRhs::FieldGet { base: Atom::Local(pair), field: Field::Index(0) }, item_ir.clone(), &mut yb);
+        let nx = self.bind_rhs(cx, IrRhs::FieldGet { base: Atom::Local(pair), field: Field::Index(1) }, self.ir(&iter_ret), &mut yb);
+        self.bind_rhs(cx, IrRhs::Assign { var: it, value: nx }, IrType::Unit, &mut yb);
+        let xl = self.as_local(cx, x, item_ir.clone(), &mut yb);
+        let m = self.compile_match(cx, xl, item_ty.clone(), vec![(pat, None, ArmBody::Rest(body, 0))]);
+        let yes = wrap(yb, m);
+        let mut nb = Vec::new();
+        self.bind_rhs(cx, IrRhs::Break { id, value: Atom::Unit }, IrType::Unit, &mut nb);
+        let no = wrap(nb, IrExpr::Atom(Atom::Unit));
+        cx.loops.pop();
+        let sw = IrExpr::Switch {
+            scrut: Atom::Local(ol),
+            ty: IrType::Erased,
+            arms: vec![SwitchArm { pat: SwitchPat::Ctor { ty: oidx, tag: 1 }, bindings: vec![(pair, IrType::Erased)], body: yes }],
+            default: Some(Box::new(no)),
+        };
+        let lbody = wrap(lb, sw);
+        self.bind_rhs(cx, IrRhs::Loop { id, body: Box::new(lbody) }, IrType::Unit, b)
+    }
+
+    // ---- literals and reads ---------------------------------------------
+
+    fn struct_lit(&mut self, cx: &mut FnCx, e: &'r Expr, base: Option<&'r Expr>, fields: &'r [FieldInit], b: &mut Binds) -> Atom {
+        let r = self.r;
+        let ty = self.ety(cx, e);
+        let Some(c) = r.struct_ctor.get(&e.id).copied() else { return Atom::Unit };
+        let (tyidx, tag, n) = self.ctor_info(c);
+        let names = r.ctor(c).field_names.clone().unwrap_or_default();
+        let base_atom = base.map(|x| self.atom(cx, x, b));
+        let mut given: Vec<(usize, Atom)> = Vec::new();
+        for f in fields {
+            let a = self.atom(cx, &f.value, b);
+            given.push((names.iter().position(|n| *n == f.name).unwrap_or(0), a));
+        }
+        let mut args = Vec::with_capacity(n);
+        for i in 0..n {
+            match given.iter().rev().find(|(j, _)| *j == i) {
+                Some((_, a)) => args.push(a.clone()),
+                None => match &base_atom {
+                    Some(ba) => args.push(self.bind_rhs(cx, IrRhs::FieldGet { base: ba.clone(), field: Field::Ctor(i as u32) }, IrType::Erased, b)),
+                    None => args.push(Atom::Unit),
+                },
+            }
+        }
+        self.bind_rhs(cx, IrRhs::Construct { ty: tyidx, tag, args }, ty, b)
+    }
+
+    fn dict_lit(&mut self, cx: &mut FnCx, e: &'r Expr, entries: &'r [(Expr, Expr)], b: &mut Binds) -> Atom {
+        let ty = self.ety_surface(cx, e);
+        let ir_ty = self.ir(&ty);
+        let (kt, vt) = match &ty {
+            Ty::Con(_, a) if a.len() == 2 => (a[0].clone(), a[1].clone()),
+            _ => (Ty::Error, Ty::Error),
+        };
+        let pair_ty = Ty::Tuple(vec![kt.clone(), vt.clone()]);
+        let mut pairs = Vec::new();
+        for (k, v) in entries {
+            let ka = self.atom(cx, k, b);
+            let va = self.atom(cx, v, b);
+            pairs.push(self.bind_rhs(cx, IrRhs::Tuple(vec![ka, va]), self.ir(&pair_ty), b));
+        }
+        let arr = self.bind_rhs(cx, IrRhs::ArrayLit(pairs), IrType::Array(Box::new(self.ir(&pair_ty))), b);
+        if let Ty::Con(TyCon::Map, _) = ty {
+            return self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::MapFromArray, args: vec![arr], arg_types: vec![IrType::Erased] }, ir_ty, b);
+        }
+        let name = if self.std_head(&ty) == Some("SortedDict") { "sorted_dict__from_array" } else { "dict__from_array" };
+        let f = Ty::Fn(vec![Ty::array(pair_ty)], Box::new(ty.clone()), Box::new(Ty::RowEmpty));
+        self.std_call(cx, name, f, vec![arr], b)
+    }
+
+    /// `c[k]` on a map or dict (an array index is a plain `ArrayGet`).
+    fn index_read(&mut self, cx: &mut FnCx, e: &'r Expr, base: &'r Expr, idx: &'r Expr, b: &mut Binds) -> Atom {
+        let bt = self.ety_surface(cx, base);
+        let x = self.atom(cx, base, b);
+        let i = self.atom(cx, idx, b);
+        let vt = self.ety_surface(cx, e);
+        let step = match &bt {
+            Ty::Con(TyCon::Array, _) | Ty::Error => PlaceStep::ArrayIndex(i),
+            Ty::Con(TyCon::Map, _) => PlaceStep::MapIndex(i),
+            t => {
+                let sorted = self.std_head(t) == Some("SortedDict");
+                PlaceStep::DictIndex { key: i, get: if sorted { "sorted_dict__get" } else { "dict__get" }, insert: "" }
+            }
+        };
+        self.place_get(cx, &step, x, &bt, &vt, e.span, b)
+    }
+
+    /// `"text {x} more {y:.2f}"`.
+    fn interp(&mut self, cx: &mut FnCx, parts: &'r [InterpPart], b: &mut Binds) -> Atom {
+        let mut acc: Option<Atom> = None;
+        for p in parts {
+            let piece = match p {
+                InterpPart::Lit(s) => Atom::Str(s.clone()),
+                InterpPart::Expr { expr, spec } => {
+                    let v = self.atom(cx, expr, b);
+                    let t = self.ety_surface(cx, expr);
+                    let ty = self.ir(&t);
+                    match spec {
+                        Some(sp) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FormatSpec, args: vec![v, Atom::Str(sp.clone())], arg_types: vec![ty, IrType::String] }, IrType::String, b),
+                        None => self.display(cx, v, &t, b),
+                    }
+                }
+            };
+            acc = Some(match acc {
+                None => piece,
+                Some(a) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::StrConcat, args: vec![a, piece], arg_types: vec![IrType::String, IrType::String] }, IrType::String, b),
             });
         }
-        found.extend(nested);
-        found.sort_by_key(|(sp, _)| (sp.start, sp.end));
-        found.dedup_by_key(|(sp, _)| (sp.start, sp.end));
-        for (span, what) in found {
-            out.push(
-                Diagnostic::error("E_UNSUPPORTED_RUNTIME", d.source, span, format!("{} type-checks in Ker v0.2a, but running it is not supported yet (the evaluator support lands in Wave 3).", what))
-                    .with_hint("Use `ker check` for now."),
-            );
+        acc.unwrap_or(Atom::Str(String::new()))
+    }
+
+    /// `Display` of a value: a hand-written `display`, the text itself for a
+    /// `String`, otherwise `show`.
+    fn display(&mut self, cx: &mut FnCx, v: Atom, t: &Ty, b: &mut Binds) -> Atom {
+        let r = self.r;
+        if let Ty::Con(TyCon::String, _) = t {
+            return v;
+        }
+        let ty = self.ir(t);
+        for (trn, m) in [("Display", "display"), ("Show", "show")] {
+            if let Some(tr) = r.trait_named(trn) {
+                if let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, t) {
+                    if let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == m).cloned() {
+                        let f = self.instance(md, iargs);
+                        return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args: vec![v] }, IrType::String, b);
+                    }
+                }
+            }
+        }
+        if let Some(tr) = r.trait_named("Show") {
+            if self.t.mentions_core_override(r, tr, t, false) && !self.register_core_impls(tr, CoreTrait::Show, t) {
+                self.core_override_unsupported(cx.def, Span::DUMMY, "Showing a value that contains a generic type with a hand-written `Show` impl");
+            }
+        }
+        self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Show, args: vec![v], arg_types: vec![ty] }, IrType::String, b)
+    }
+
+    /// `x?` on a `Result[a, e]`: `Ok(v)` gives `v`, `Err(err)` performs
+    /// `Throw[e].throw(err)`.
+    fn try_expr(&mut self, cx: &mut FnCx, e: &'r Expr, x: &'r Expr, b: &mut Binds) -> Atom {
+        let r = self.r;
+        let rt = self.ety_surface(cx, x);
+        let a = self.atom(cx, x, b);
+        let (ok_t, err_t) = match &rt {
+            Ty::Con(_, args) if args.len() == 2 => (args[0].clone(), args[1].clone()),
+            _ => (Ty::Error, Ty::Error),
+        };
+        let (ok_ir, err_ir) = (self.ir(&ok_t), self.ir(&err_t));
+        let Some(rtid) = self.std_tid("Result") else { return Atom::Unit };
+        let ridx = self.type_map[&rtid];
+        let throw_eff = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.id);
+        let Some(teff) = throw_eff.and_then(|t| self.effect_map.get(&t).copied()) else { return Atom::Unit };
+        let l = self.as_local(cx, a, self.ir(&rt), b);
+        let (okv, errv) = (cx.fresh(), cx.fresh());
+        let mut eb = Vec::new();
+        let perform = IrRhs::Perform { effect: teff, op: 0, args: vec![Atom::Local(errv)], effect_args: vec![err_ir.clone()], target: None };
+        let perform = self.with_evidence(cx, e.id, perform);
+        let res = self.bind_rhs(cx, perform, ok_ir.clone(), &mut eb);
+        let sw = IrExpr::Switch {
+            scrut: Atom::Local(l),
+            ty: self.ir(&rt),
+            arms: vec![
+                SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 0 }, bindings: vec![(okv, ok_ir.clone())], body: IrExpr::Atom(Atom::Local(okv)) },
+                SwitchArm { pat: SwitchPat::Ctor { ty: ridx, tag: 1 }, bindings: vec![(errv, err_ir)], body: wrap(eb, IrExpr::Atom(res)) },
+            ],
+            default: None,
+        };
+        self.bind_expr(cx, sw, ok_ir, b)
+    }
+
+    /// Wrap a call `rhs` of expression `id` in its `Mask` / `Dup` evidence.
+    fn with_evidence(&self, cx: &FnCx, id: NodeId, rhs: IrRhs) -> IrRhs {
+        let key = |s: &Self, l: &crate::types::EffectLabel| -> Option<EffectKey> {
+            let effect = *s.effect_map.get(&l.effect)?;
+            Some(EffectKey { effect, args: l.args.iter().map(|t| s.cty(cx, t)).collect() })
+        };
+        let mut out = rhs;
+        if let Some(ms) = self.t.masks.get(&id) {
+            for l in ms {
+                if let Some(k) = key(self, l) {
+                    out = IrRhs::Mask { label: k, body: Box::new(out) };
+                }
+            }
+        }
+        if let Some(ds) = self.t.dups.get(&id) {
+            for l in ds {
+                if let Some(k) = key(self, l) {
+                    out = IrRhs::Dup { label: k, body: Box::new(out) };
+                }
+            }
+        }
+        out
+    }
+
+    /// Apply the evidence of call expression `id` to the call just bound
+    /// as `res` (the last binding of `b`).
+    fn evidence_last(&self, cx: &FnCx, id: NodeId, res: &Atom, b: &mut Binds) {
+        if !self.t.masks.contains_key(&id) && !self.t.dups.contains_key(&id) {
+            return;
+        }
+        let Atom::Local(l) = res else { return };
+        let Some(last) = b.iter_mut().rev().find(|(v, _, _)| v == l) else { return };
+        if matches!(last.2, IrRhs::CallDirect { .. } | IrRhs::CallIndirect { .. } | IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. }) {
+            let rhs = std::mem::replace(&mut last.2, IrRhs::Atom(Atom::Unit));
+            last.2 = self.with_evidence(cx, id, rhs);
         }
     }
-    out
+
+}
+
+impl<'r> Lowerer<'r> {
+    /// Calls with v0.2a shapes: `x |> f(a, _)`, a capability operation
+    /// `h.op(args)` (performed at the handle), a receiver dot-call
+    /// `x.f(args)`.
+    fn special_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Option<Atom> {
+        let r = self.r;
+        if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
+            if !r.pipe_placeholders.contains(&e.id) {
+                return None;
+            }
+            let ExprKind::Call(f, args) = &rhs.kind else { return None };
+            let la = self.atom(cx, lhs, b);
+            let lt = self.ety(cx, lhs);
+            let is_name = matches!(f.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+            let pre = if is_name { None } else { Some(self.atom(cx, f, b)) };
+            let (mut atoms, mut tys) = (Vec::new(), Vec::new());
+            for a in args {
+                if matches!(a.kind, ExprKind::Placeholder) {
+                    atoms.push(la.clone());
+                    tys.push(lt.clone());
+                } else {
+                    atoms.push(self.atom(cx, a, b));
+                    tys.push(self.ety(cx, a));
+                }
+            }
+            let ret = self.ety(cx, e);
+            return Some(match pre {
+                Some(c) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b),
+                None => self.call_resolved(cx, f, atoms, tys, ret, e.span, b),
+            });
+        }
+        let ExprKind::Call(callee, args) = &e.kind else { return None };
+        let ExprKind::Field(base, _, _) = &callee.kind else { return None };
+        if let Some(Inst { target: Target::Value(ValueRef::Op(o)), ty }) = self.t.insts.get(&callee.id).cloned() {
+            let h = self.atom(cx, base, b);
+            let atoms: Vec<Atom> = args.iter().map(|a| self.atom(cx, a, b)).collect();
+            let op = r.op(o);
+            let effect = self.effect_map[&op.effect];
+            let effect_args = self.op_effect_args(cx, o, &ty);
+            let ret = self.ety(cx, e);
+            return Some(self.bind_rhs(cx, IrRhs::Perform { effect, op: op.index as u32, args: atoms, effect_args, target: Some(h) }, ret, b));
+        }
+        let dc = self.t.dot_calls.get(&e.id).copied()?;
+        let mut atoms = vec![self.atom(cx, base, b)];
+        let mut tys = vec![self.ety(cx, base)];
+        for a in args {
+            atoms.push(self.atom(cx, a, b));
+            tys.push(self.ety(cx, a));
+        }
+        let ret = self.ety(cx, e);
+        let v = match dc {
+            crate::infer::DotCall::Fn(v) => v,
+            crate::infer::DotCall::Method(tr, i) => ValueRef::Method(tr, i),
+        };
+        Some(self.call_value(cx, callee, v, atoms, tys, ret, e.span, b))
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    /// The std `Throw` effect.
+    fn throw_effect(&self) -> Option<EffectIdx> {
+        let r = self.r;
+        let id = r.effects.iter().find(|ef| ef.name == "Throw" && r.modules[ef.module].is_std()).map(|ef| ef.id)?;
+        self.effect_map.get(&id).copied()
+    }
+
+    /// Run `inner` under one handler per witness `t`, each converting
+    /// `Throw[t].throw(err)` to `Throw[Error].throw(to_error(err))`.
+    #[allow(clippy::type_complexity)]
+    fn throw_boundary(&mut self, cx: &mut FnCx, ws: Vec<Ty>, caps: Vec<NodeId>, ret: IrType, span: Span, inner: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r>) -> IrExpr {
+        let r = self.r;
+        let (Some(t), Some(throw), Some(tr), Some(err_tid)) = (ws.first().cloned(), self.throw_effect(), r.trait_named("ToError"), self.std_tid("Error")) else {
+            return inner(self, cx);
+        };
+        let rest = ws[1..].to_vec();
+        let (caps2, ret2) = (caps.clone(), ret.clone());
+        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, "throw.body", &caps, vec![], ret.clone(), span, move |s, c, _, _| s.throw_boundary(c, rest, caps2, ret2, span, inner));
+        let tt = self.ir(&t);
+        let err = Ty::Con(TyCon::Adt(err_tid), vec![]);
+        let err_ir = self.ir(&err);
+        let kty = IrType::Cont(vec![IrType::Erased], Box::new(ret.clone()));
+        let (tt2, ret3) = (tt.clone(), ret.clone());
+        let (cf, ccaps) = self.lift(cx, FnKind::HandlerClause, "throw.convert", &[], vec![(None, tt.clone()), (None, kty)], ret.clone(), span, move |s, c, ps, _| {
+            let mut b = Vec::new();
+            let fty = Ty::Fn(vec![t], Box::new(err), Box::new(Ty::RowEmpty));
+            let rhs = s.method_call(c, tr, 0, &fty, vec![Atom::Local(ps[0])], vec![tt2]);
+            let e2 = s.bind_rhs(c, rhs, err_ir.clone(), &mut b);
+            let res = s.bind_rhs(c, IrRhs::Perform { effect: throw, op: 0, args: vec![e2], effect_args: vec![err_ir], target: None }, ret3, &mut b);
+            wrap(b, IrExpr::Atom(res))
+        });
+        let h = IrHandler {
+            effect: throw,
+            effect_args: vec![tt],
+            state: None,
+            scoped: false,
+            body: Closure { func: bf, captures: bcaps },
+            body_ty: ret.clone(),
+            ret: None,
+            clauses: vec![OpClause { op: 0, handler: Closure { func: cf, captures: ccaps }, resume: ResumeKind::Never }],
+            finally: None,
+            result_ty: ret.clone(),
+        };
+        let l = cx.fresh();
+        IrExpr::Let { var: l, ty: ret, rhs: IrRhs::Handle(Box::new(h)), body: Box::new(IrExpr::Atom(Atom::Local(l))) }
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    fn synth_key(&mut self) -> NodeId {
+        self.next_synth += 1;
+        NodeId(u32::MAX - self.next_synth)
+    }
+
+    /// Fable Twist B: `with [pat <-] f(args); rest` where `var`s declared
+    /// outside cross into `rest`, or `break` / `continue` / `return` leave
+    /// it. A scoped handler of a synthetic effect (`get_i` / `set_i` per
+    /// var, an abortive `escape`) holds the vars as its state while `f`
+    /// runs the continuation; afterwards the vars are written back and the
+    /// escape (if any) is replayed here.
+    #[allow(clippy::too_many_arguments)]
+    fn with_crossing(&mut self, cx: &mut FnCx, blk: &'r Block, i: usize, expr: &'r Expr, pat: Option<&'r Pat>, wc: &crate::resolve::WithCrossing, b: &mut Binds) -> Atom {
+        let (callee, args): (&'r Expr, Vec<&'r Expr>) = match &expr.kind {
+            ExprKind::Call(f, a) => (f, a.iter().collect()),
+            _ => (expr, vec![]),
+        };
+        let (lam_sty, ret_ty) = match self.t.with_info.get(&expr.id) {
+            Some((l, rt)) => (self.conc(cx, l), self.cty(cx, rt)),
+            None => (Ty::Error, IrType::Erased),
+        };
+        let lam_ty = self.ir(&lam_sty);
+        let lam_ret = match &lam_ty {
+            IrType::Fn(_, rt) => (**rt).clone(),
+            _ => IrType::Erased,
+        };
+        // The synthetic effect.
+        let var_tys: Vec<IrType> = wc.vars.iter().map(|v| match cx.env.get(v) {
+            Some(Bind::Local(_, t)) | Some(Bind::Cell { ty: t, .. }) => t.clone(),
+            _ => self.binder_ty(cx, *v),
+        }).collect();
+        let n = wc.vars.len() as u32;
+        let effect = EffectIdx(self.prog.effects.len() as u32);
+        let mut ops = Vec::new();
+        for (j, t) in var_tys.iter().enumerate() {
+            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false });
+            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false });
+        }
+        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false });
+        let ename = format!("{}#with", cx.name);
+        self.prog.effects.push(EffectDef { id: effect, name: ename, params: vec![], ops, host: false, cap: true });
+        let st_ty = IrType::Tuple(var_tys.clone());
+        let res_ty = IrType::Tuple(vec![IrType::Int, IrType::Erased, st_ty.clone()]);
+        // Initial state: the vars' current values; explicit arguments next.
+        let init: Vec<Atom> = wc.vars.iter().map(|v| self.read_binder(cx, *v, b)).collect();
+        let init = self.bind_rhs(cx, IrRhs::Tuple(init), st_ty.clone(), b);
+        let mut arg_keys = Vec::new();
+        let mut arg_tys = Vec::new();
+        for a in &args {
+            let at = self.atom(cx, a, b);
+            let ty = self.ety(cx, a);
+            let l = self.as_local(cx, at, ty.clone(), b);
+            let k = self.synth_key();
+            cx.env.insert(k, Bind::Local(l, ty.clone()));
+            arg_keys.push(k);
+            arg_tys.push(ty);
+        }
+        let mut caps = self.captures_of(cx, &|f| {
+            crate::totality::visit_expr(callee, f);
+            for s in &blk.stmts[i + 1..] {
+                visit_stmt(s, f);
+            }
+            if let Some(t) = &blk.tail {
+                crate::totality::visit_expr(t, f);
+            }
+        });
+        caps.retain(|c| !wc.vars.contains(c));
+        let rest_caps = caps.clone();
+        caps.extend(arg_keys.iter().copied());
+        let hkey = self.synth_key();
+        let crossing = wc.vars.clone();
+        let var_tys2 = var_tys.clone();
+        let (pat_ty, lam_params) = match &lam_sty {
+            Ty::Fn(ps, ..) if pat.is_some() => {
+                let pt = ps.first().cloned().unwrap_or(Ty::Error);
+                let it = self.ir(&pt);
+                (pt, vec![(None, it)])
+            }
+            _ => (Ty::Error, vec![]),
+        };
+        let span = expr.span;
+        let ret_ty2 = ret_ty.clone();
+        // Body thunk: build the continuation closure and make the call.
+        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, "with.body", &caps, vec![(Some(hkey), IrType::Erased)], ret_ty.clone(), span, move |s, c, _, _| {
+            let mut bb = Vec::new();
+            let mut kcaps = rest_caps.clone();
+            kcaps.push(hkey);
+            let (kf, kc) = s.lift(c, FnKind::Lambda, "with", &kcaps, lam_params, lam_ret, span, move |s2, k, ps, _| {
+                for (j, v) in crossing.iter().enumerate() {
+                    k.env.insert(*v, Bind::Cell { key: hkey, effect, get: 2 * j as u32, set: 2 * j as u32 + 1, ty: var_tys2[j].clone() });
+                    k.cell_keys.push(*v);
+                }
+                k.escape = Some(Escape { key: hkey, effect, op: 2 * n });
+                match pat {
+                    Some(p) => s2.compile_match(k, ps[0], pat_ty, vec![(p, None, ArmBody::Rest(blk, i + 1))]),
+                    None => s2.block_tail(k, blk, i + 1),
+                }
+            });
+            let clo = s.bind_rhs(c, IrRhs::MakeClosure { func: kf, captures: kc }, lam_ty.clone(), &mut bb);
+            let mut atoms: Vec<Atom> = arg_keys.iter().map(|k| s.cell_handle(c, *k)).collect();
+            atoms.push(clo);
+            let mut tys = arg_tys.clone();
+            tys.push(lam_ty);
+            let res = s.call_resolved(c, callee, atoms, tys, ret_ty2, span, &mut bb);
+            s.evidence_last(c, expr.id, &res, &mut bb);
+            wrap(bb, IrExpr::Atom(res))
+        });
+        // Clauses: fn(captures, op args..., k, state) -> result.
+        let kty = IrType::Cont(vec![IrType::Erased, st_ty.clone()], Box::new(res_ty.clone()));
+        let mut clauses = Vec::new();
+        for j in 0..n {
+            let (st, rt, kt) = (st_ty.clone(), res_ty.clone(), kty.clone());
+            let (gf, _) = self.lift(cx, FnKind::HandlerClause, &format!("with.get_{}", j), &[], vec![(None, kt.clone()), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
+                let mut bb = Vec::new();
+                let x = s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[1]), field: Field::Index(j) }, IrType::Erased, &mut bb);
+                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[0]), args: vec![x, Atom::Local(ps[1])] }, rt, &mut bb);
+                wrap(bb, IrExpr::Atom(r2))
+            });
+            clauses.push(OpClause { op: 2 * j, handler: Closure { func: gf, captures: vec![] }, resume: ResumeKind::Tail });
+            let (st, rt, nv) = (st_ty.clone(), res_ty.clone(), n);
+            let (sf, _) = self.lift(cx, FnKind::HandlerClause, &format!("with.set_{}", j), &[], vec![(None, IrType::Erased), (None, kt), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
+                let mut bb = Vec::new();
+                let mut items = Vec::new();
+                for q in 0..nv {
+                    if q == j {
+                        items.push(Atom::Local(ps[0]));
+                    } else {
+                        items.push(s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[2]), field: Field::Index(q) }, IrType::Erased, &mut bb));
+                    }
+                }
+                let ns = s.bind_rhs(c, IrRhs::Tuple(items), st, &mut bb);
+                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[1]), args: vec![Atom::Unit, ns] }, rt, &mut bb);
+                wrap(bb, IrExpr::Atom(r2))
+            });
+            clauses.push(OpClause { op: 2 * j + 1, handler: Closure { func: sf, captures: vec![] }, resume: ResumeKind::Tail });
+        }
+        let rt = res_ty.clone();
+        let (ef, _) = self.lift(cx, FnKind::HandlerClause, "with.escape", &[], vec![(None, IrType::Int), (None, IrType::Erased), (None, kty), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
+            let mut bb = Vec::new();
+            let r2 = s.bind_rhs(c, IrRhs::Tuple(vec![Atom::Local(ps[0]), Atom::Local(ps[1]), Atom::Local(ps[3])]), rt, &mut bb);
+            wrap(bb, IrExpr::Atom(r2))
+        });
+        clauses.push(OpClause { op: 2 * n, handler: Closure { func: ef, captures: vec![] }, resume: ResumeKind::Never });
+        let rt = res_ty.clone();
+        let (rf, _) = self.lift(cx, FnKind::HandlerReturn, "with.return", &[], vec![(None, ret_ty.clone()), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
+            let mut bb = Vec::new();
+            let r2 = s.bind_rhs(c, IrRhs::Tuple(vec![Atom::Int(0), Atom::Local(ps[0]), Atom::Local(ps[1])]), rt, &mut bb);
+            wrap(bb, IrExpr::Atom(r2))
+        });
+        let h = IrHandler {
+            effect,
+            effect_args: vec![],
+            state: Some((st_ty.clone(), init)),
+            scoped: true,
+            body: Closure { func: bf, captures: bcaps },
+            body_ty: ret_ty.clone(),
+            ret: Some(Closure { func: rf, captures: vec![] }),
+            clauses,
+            finally: None,
+            result_ty: res_ty.clone(),
+        };
+        let out = self.bind_rhs(cx, IrRhs::Handle(Box::new(h)), res_ty, b);
+        // Write the vars back.
+        let st = self.bind_rhs(cx, IrRhs::FieldGet { base: out.clone(), field: Field::Index(2) }, st_ty, b);
+        for (j, v) in wc.vars.iter().enumerate() {
+            let x = self.bind_rhs(cx, IrRhs::FieldGet { base: st.clone(), field: Field::Index(j as u32) }, var_tys[j].clone(), b);
+            self.write_binder(cx, *v, x, b);
+        }
+        let val = self.bind_rhs(cx, IrRhs::FieldGet { base: out.clone(), field: Field::Index(1) }, ret_ty.clone(), b);
+        if !(wc.breaks || wc.continues || wc.returns) {
+            return val;
+        }
+        let tag = self.bind_rhs(cx, IrRhs::FieldGet { base: out, field: Field::Index(0) }, IrType::Int, b);
+        let mut arms = Vec::new();
+        for (t, want) in [(1i64, wc.returns), (2, wc.breaks), (3, wc.continues)] {
+            if !want {
+                continue;
+            }
+            let mut ab = Vec::new();
+            match t {
+                1 => self.emit_return(cx, val.clone(), &mut ab),
+                _ => self.emit_loop_exit(cx, t == 2, &mut ab),
+            }
+            arms.push(SwitchArm { pat: SwitchPat::Int(t), bindings: vec![], body: wrap(ab, IrExpr::Atom(val.clone())) });
+        }
+        let sw = IrExpr::Switch { scrut: tag, ty: IrType::Int, arms, default: Some(Box::new(IrExpr::Atom(val))) };
+        self.bind_expr(cx, sw, ret_ty, b)
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    /// `resume` used as a value: a closure that resumes the continuation
+    /// (passing the clause's current state along, as `resume(v)` does).
+    fn resume_value(&mut self, cx: &mut FnCx, e: &'r Expr, k: NodeId, b: &mut Binds) -> Atom {
+        let fty = self.ety(cx, e);
+        let (ptys, ret) = match &fty {
+            IrType::Fn(ps, rt) => (ps.clone(), (**rt).clone()),
+            _ => (vec![IrType::Erased], IrType::Erased),
+        };
+        let st = self.resume_state.get(&k).copied();
+        let mut caps = vec![k];
+        caps.extend(st);
+        let params: Vec<(Option<NodeId>, IrType)> = ptys.iter().map(|t| (None, t.clone())).collect();
+        let (f, fc) = self.lift(cx, FnKind::Lambda, "resume", &caps, params, ret.clone(), e.span, move |s, c, ps, _| {
+            let mut bb = Vec::new();
+            let mut args: Vec<Atom> = ps.iter().map(|l| Atom::Local(*l)).collect();
+            if args.is_empty() {
+                args.push(Atom::Unit);
+            }
+            let kv = s.cell_handle(c, k);
+            if let Some(st) = st {
+                args.push(s.cell_handle(c, st));
+            }
+            let r = s.bind_rhs(c, IrRhs::Resume { k: kv, args }, ret, &mut bb);
+            wrap(bb, IrExpr::Atom(r))
+        });
+        self.bind_rhs(cx, IrRhs::MakeClosure { func: f, captures: fc }, fty, b)
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    /// The default body of trait method `i` of `tr`, lowered at the
+    /// instance type the use `inst` gives it (an impl that doesn't write
+    /// the method inherits it).
+    fn default_method(&mut self, cx: &FnCx, tr: TraitId, i: u32, inst: &Ty) -> Option<FnId> {
+        let r = self.r;
+        let td = r.trait_(tr).def?;
+        let ItemKind::Trait(decl) = &r.item(td).kind else { return None };
+        let op = decl.methods.get(i as usize)?;
+        let body = op.default_body.as_ref()?;
+        let ids = r.default_params.get(&(tr, i)).cloned().unwrap_or_default();
+        let ms = self.t.method_schemes.get(&(tr, i))?;
+        let cinst = self.conc(cx, inst);
+        let mut targs = Vec::new();
+        match_gen(&ms.ty, &cinst, &mut targs);
+        // The generic body's own rigid variables: match the scheme against
+        // the parameter types it was checked at.
+        let pts: Vec<Ty> = ids.iter().map(|id| self.t.binder_types.get(id).map(|t| self.t.subst.zonk(t)).unwrap_or(Ty::Error)).collect();
+        let mut rigid = Vec::new();
+        if let Ty::Fn(sps, ..) = &ms.ty {
+            for (sp, pt) in sps.iter().zip(&pts) {
+                match_gen(sp, pt, &mut rigid);
+            }
+        }
+        let mut mono = cx.mono.clone();
+        for (j, rv) in rigid.iter().enumerate() {
+            if let (Some(Ty::Rigid(v)), Some(Some(t))) = (rv, targs.get(j)) {
+                mono.insert((true, *v), t.clone());
+            }
+        }
+        let (ptys, ret) = match &cinst {
+            Ty::Fn(ps, rt, _) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(rt)),
+            _ => (ids.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
+        };
+        let key = format!("{}#{}|{}", tr.0, i, IrType::Fn(ptys.clone(), Box::new(ret.clone())));
+        if let Some(f) = self.defaults.get(&key) {
+            return Some(*f);
+        }
+        let fid = self.alloc_fn();
+        self.defaults.insert(key, fid);
+        let name = self.unique(&format!("{}.{}<{}>", r.trait_(tr).name, op.name, self.type_name(ptys.first().unwrap_or(&IrType::Unit))));
+        let mut dcx = FnCx { name: name.clone(), def: td, source: r.def(td).source.0, next: 0, env: HashMap::new(), mono, measure: None, fn_keys: Vec::new(), vars: HashSet::new(), loops: Vec::new(), ret_loop: None, escape: None, cell_keys: Vec::new() };
+        let mut params = Vec::new();
+        for (id, t) in ids.iter().zip(&ptys) {
+            let l = dcx.fresh();
+            dcx.env.insert(*id, Bind::Local(l, t.clone()));
+            params.push((l, t.clone()));
+        }
+        let b = self.fn_block(&mut dcx, body, ret.clone());
+        self.set_fn(fid, name, Some(format!("{}.{} (default)", r.trait_(tr).name, op.name)), FnKind::Method, vec![], params, ret, b, &dcx, op.span);
+        Some(fid)
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    /// Destructure the parameters written as patterns (`fn((a, b)) { .. }`),
+    /// then continue with `k`.
+    #[allow(clippy::type_complexity)]
+    fn with_param_pats(&mut self, cx: &mut FnCx, ps: &'r [Param], k: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r>) -> IrExpr {
+        let Some(j) = ps.iter().position(|p| p.pat.is_some()) else { return k(self, cx) };
+        let p = &ps[j];
+        let Some(Bind::Local(l, _)) = cx.env.get(&p.id).cloned() else { return k(self, cx) };
+        let ty = self.t.binder_types.get(&p.id).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
+        let rest = &ps[j + 1..];
+        let pat = p.pat.as_ref().unwrap();
+        self.compile_match(cx, l, ty, vec![(pat, None, ArmBody::Cont(Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.with_param_pats(c, rest, k))))])
+    }
+}
+
+impl<'r> Lowerer<'r> {
+    /// Record the hand-written impls of core trait `tr` on the data types
+    /// inside `t` (for the evaluator's structural comparison / `show`).
+    /// False when one is generic (its instance depends on type arguments
+    /// the runtime doesn't carry).
+    fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty) -> bool {
+        let r = self.r;
+        let mut found: Vec<Ty> = Vec::new();
+        t.walk(&mut |x| {
+            if let Ty::Con(TyCon::Adt(_), _) = x {
+                if !found.contains(x) {
+                    found.push(x.clone());
+                }
+            }
+        });
+        let mname = match ct {
+            CoreTrait::Eq => "eq",
+            CoreTrait::Ord => "cmp",
+            CoreTrait::Show => "show",
+        };
+        let mut ok = true;
+        for x in found {
+            let Ty::Con(TyCon::Adt(tid), _) = &x else { continue };
+            let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, &x) else { continue };
+            let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == mname).cloned() else { continue };
+            if !iargs.is_empty() {
+                ok = false;
+                continue;
+            }
+            let Some(ty) = self.type_map.get(tid).copied() else { continue };
+            if self.prog.core_impls.iter().any(|c| c.ty == ty && c.trait_ == ct) {
+                continue;
+            }
+            let func = self.instance(md, iargs);
+            self.prog.core_impls.push(CoreImpl { ty, trait_: ct, func });
+        }
+        ok
+    }
 }

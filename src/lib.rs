@@ -14,6 +14,7 @@ pub mod driver;
 pub mod eval;
 pub mod exhaust;
 pub mod fmt;
+pub mod fmt_spec;
 pub mod hash;
 pub mod infer;
 pub mod json;

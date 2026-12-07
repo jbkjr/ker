@@ -37,11 +37,16 @@ Type an expression to evaluate it, or a declaration to define it.
 
   1 + 2                     evaluate an expression: prints `value : Type`
   let x = 40 + 2            define a top-level constant
+  var n = 0                 a session variable: `n += 1` / `n = 5` at the prompt
+                            redefines it (inside one input, `var` is a local)
+  var s = 0; for x in [1, 2] { s += x }; s
+                            statements run like a function body
   fn double(n) { n * 2 }    define a function (also type, alias, effect, trait,
                             impl, test, prop and use declarations)
 
 Commands:
   :type <expr>    (:t)      show an expression's type and effects without running it
+  :effects [expr] (:e)      an expression's effect row; alone, the effects in scope
   :list           (:ls)     show everything defined in this session
   :load <file>              add the declarations from a .ker file (its `main` is skipped)
   :test [--seed N] [--exact] [name]
@@ -255,16 +260,64 @@ enum InputKind {
     Expr,
 }
 
+/// `var name = value` alone (one statement): a session variable.
+fn session_var(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("var ")?.trim_start();
+    let (name, value) = rest.split_once('=')?;
+    let name = name.split(':').next()?.trim();
+    if !is_identifier(name) || value.contains(';') || value.trim().is_empty() {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+/// `name = rhs` or `name op= rhs` (one statement, a plain name).
+fn split_assignment(text: &str) -> Option<(&str, Option<char>, &str)> {
+    let i = text.find('=')?;
+    let (lhs, rhs) = (&text[..i], &text[i + 1..]);
+    if rhs.starts_with('=') || text.contains(';') {
+        return None;
+    }
+    let lhs = lhs.trim_end();
+    let (name, op) = match lhs.chars().last()? {
+        c @ ('+' | '-' | '*' | '/') => (lhs[..lhs.len() - 1].trim(), Some(c)),
+        _ => (lhs, None),
+    };
+    if !is_identifier(name) || rhs.trim().is_empty() {
+        return None;
+    }
+    Some((name, op, rhs.trim()))
+}
+
+/// Does `text` parse as an expression, or as the statements of a block
+/// (`var x = 1; x += 1; x`)? Prints the expression's parse errors if not.
+fn parses_as_body(text: &str, out: &mut dyn Write) -> bool {
+    let mut next_id = 0u32;
+    match parser::parse_expr_str(text, SourceId(0), &mut next_id) {
+        Ok(_) => true,
+        Err(diags) => {
+            let mut next_id = 0u32;
+            if parser::parse_expr_str(&format!("{{\n{}\n}}", text), SourceId(0), &mut next_id).is_ok() {
+                return true;
+            }
+            let _ = write!(out, "{}", render_parse_errors(INPUT_NAME, text, &diags));
+            false
+        }
+    }
+}
+
 fn classify(text: &str) -> InputKind {
     let lexed = lex(text, SourceId(0));
     let toks: Vec<&Tok> = lexed.tokens.iter().map(|t| &t.tok).collect();
     match toks.as_slice() {
         // `fn(x) { ... }` is a lambda expression, `fn name(...)` a declaration.
         [Tok::Kw(Kw::Fn), Tok::LParen, ..] => InputKind::Expr,
+        [Tok::Kw(Kw::Struct), ..] => InputKind::Decl,
         [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Prop | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
         [Tok::At, ..] => InputKind::Decl,
         [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
+        [Tok::Lower(w), Tok::Kw(Kw::Fn), Tok::Lower(_), ..] if w == "total" => InputKind::Decl,
         _ => InputKind::Expr,
     }
 }
@@ -381,6 +434,15 @@ impl Repl {
         if let Some(cmd) = text.strip_prefix(':') {
             return self.command(cmd.trim(), out);
         }
+        if let Some((name, value)) = session_var(text) {
+            // A session `var` is a constant redefined by each assignment.
+            self.define(&format!("let {} = {}", name, value), INPUT_NAME, false, out);
+            return Flow::Continue;
+        }
+        if let Some(def) = self.var_assignment(text) {
+            self.define(&def, INPUT_NAME, false, out);
+            return Flow::Continue;
+        }
         match classify(text) {
             InputKind::Decl => self.define(text, INPUT_NAME, false, out),
             InputKind::Expr => {
@@ -388,6 +450,18 @@ impl Repl {
             }
         }
         Flow::Continue
+    }
+
+    /// `x = e` / `x += e` on a session constant: its new definition, the
+    /// old one's expression updated in place.
+    fn var_assignment(&self, text: &str) -> Option<String> {
+        let (lhs, op, rhs) = split_assignment(text)?;
+        let d = self.decls.iter().find(|d| d.kind == "let" && d.name == lhs)?;
+        let old = d.text.split_once('=').map(|(_, v)| v.trim())?;
+        Some(match op {
+            None => format!("let {} = {}", lhs, rhs),
+            Some(op) => format!("let {} = {{\n  var v = ({})\n  v {}= ({})\n  v\n}}", lhs, old, op, rhs),
+        })
     }
 
     fn command(&mut self, cmd: &str, out: &mut dyn Write) -> Flow {
@@ -405,6 +479,13 @@ impl Repl {
                     let _ = writeln!(out, "usage: :type <expression>   (for example  :type map)");
                 } else {
                     self.type_of(arg, out);
+                }
+            }
+            "e" | "effects" => {
+                if arg.is_empty() {
+                    self.list_effects(out);
+                } else {
+                    self.type_or_effects(arg, true, out);
                 }
             }
             "ls" | "list" => {
@@ -597,9 +678,7 @@ impl Repl {
     /// Evaluate an expression and print `value : Type` (or `name : Type =
     /// value` for a constant). Returns whether it ran to completion.
     fn evaluate(&mut self, expr: &str, let_name: Option<&str>, out: &mut dyn Write) -> bool {
-        let mut next_id = 0u32;
-        if let Err(diags) = parser::parse_expr_str(expr, SourceId(0), &mut next_id) {
-            let _ = write!(out, "{}", render_parse_errors(INPUT_NAME, expr, &diags));
+        if !parses_as_body(expr, out) {
             return false;
         }
         let synth = Synth::build(&self.decls, &[], INPUT_NAME, Some(("main", expr)));
@@ -663,9 +742,12 @@ impl Repl {
 
     /// `:type`: an expression's type and effect row, without running it.
     fn type_of(&self, expr: &str, out: &mut dyn Write) {
-        let mut next_id = 0u32;
-        if let Err(diags) = parser::parse_expr_str(expr, SourceId(0), &mut next_id) {
-            let _ = write!(out, "{}", render_parse_errors(INPUT_NAME, expr, &diags));
+        self.type_or_effects(expr, false, out)
+    }
+
+    /// `:type` (the type and effects) or `:effects` (the effect row only).
+    fn type_or_effects(&self, expr: &str, effects_only: bool, out: &mut dyn Write) {
+        if !parses_as_body(expr, out) {
             return;
         }
         let synth = Synth::build(&self.decls, &[], INPUT_NAME, Some((TYPE_FN, expr)));
@@ -673,6 +755,20 @@ impl Repl {
         if !c.ok() {
             for d in c.user_diagnostics().filter(|d| d.is_error()) {
                 let _ = writeln!(out, "{}", render_diag(&synth, &c, d));
+            }
+            return;
+        }
+        if effects_only {
+            match entry_value(&c, TYPE_FN).and_then(|d| fn_result(&c, d)) {
+                Some((_, row)) if row != "{}" => {
+                    let _ = writeln!(out, "{} ! {}", expr, row);
+                }
+                Some(_) => {
+                    let _ = writeln!(out, "{} is pure (no effects)", expr);
+                }
+                None => {
+                    let _ = writeln!(out, "could not work out the effects of `{}`.", expr);
+                }
             }
             return;
         }
@@ -695,6 +791,23 @@ impl Repl {
             None => {
                 let _ = writeln!(out, "could not work out the type of `{}`.", expr);
             }
+        }
+    }
+
+    /// `:effects` alone: the effects this session declares and the ones the
+    /// runtime provides.
+    fn list_effects(&self, out: &mut dyn Write) {
+        let _ = writeln!(out, "provided by the runtime: Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats");
+        let Some(c) = self.checked_session(out) else { return };
+        let r = &c.resolved;
+        let mut any = false;
+        for e in r.effects.iter().filter(|e| e.module == r.entry_module()) {
+            let ops: Vec<String> = e.ops.iter().map(|o| r.op(*o).name.clone()).collect();
+            let _ = writeln!(out, "{}effect {} {{ {} }}", if e.is_cap { "cap " } else { "" }, e.name, ops.join(", "));
+            any = true;
+        }
+        if !any {
+            let _ = writeln!(out, "(this session declares no effects)");
         }
     }
 

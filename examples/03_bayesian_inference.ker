@@ -2,7 +2,7 @@
 // Classic Bayesian Sprinkler network: P(rain | grass is wet) = 0.16038 / 0.44838 ~= 0.35769.
 
 effect Dist {
-  flip(p: Float) -> Bool
+  multi flip(p: Float) -> Bool
   reject() -> a
 }
 

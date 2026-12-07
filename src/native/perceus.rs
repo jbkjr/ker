@@ -160,6 +160,9 @@ pub(super) fn operands(rhs: &IrRhs) -> Vec<Atom> {
                 .collect()
         }
         IrRhs::ContractCheck { cond, .. } => vec![cond.clone()],
+        IrRhs::Assign { value, .. } | IrRhs::Break { value, .. } => vec![value.clone()],
+        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => operands(body),
+        IrRhs::Loop { .. } | IrRhs::Continue { .. } => vec![],
         IrRhs::Handle(h) => h
             .state
             .iter()

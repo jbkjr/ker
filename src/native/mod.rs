@@ -112,7 +112,112 @@ mod verify_ir;
 /// Translate a program to a single self-contained C11 translation unit.
 pub fn compile_to_c(program: &Program, opts: &NativeOptions) -> Result<String, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
-    translate(program, opts)
+    if !program.core_impls.is_empty() {
+        return Err(NativeError::new("E_NATIVE_UNSUPPORTED", "hand-written Eq/Ord/Show impls reached inside a container run on the reference evaluator only (`ker run FILE`)"));
+    }
+    let mut program = program.clone();
+    strip_evidence(&mut program);
+    translate(&program, opts)
+}
+
+/// IR v2 `Mask`/`Dup` evidence wrappers are transparent to the v0.1 native
+/// prototype, whose handler lookup is innermost-by-effect (the v0.1
+/// semantics): replace each by the call it wraps. Everything else IR v2
+/// adds is refused by [`v2_gate`].
+fn strip_evidence(p: &mut Program) {
+    use crate::core_ir::{IrExpr, IrRhs};
+    for f in &mut p.functions {
+        let mut work: Vec<&mut IrExpr> = vec![&mut f.body];
+        while let Some(e) = work.pop() {
+            match e {
+                IrExpr::Let { rhs, body, .. } => {
+                    while let IrRhs::Mask { body: inner, .. } | IrRhs::Dup { body: inner, .. } = rhs {
+                        let inner = std::mem::replace(&mut **inner, IrRhs::Atom(crate::core_ir::Atom::Unit));
+                        *rhs = inner;
+                    }
+                    if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
+                        work.push(inner);
+                    }
+                    work.push(body);
+                }
+                IrExpr::Switch { arms, default, .. } => {
+                    for a in arms.iter_mut() {
+                        work.push(&mut a.body);
+                    }
+                    if let Some(d) = default {
+                        work.push(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Refuse, with `E_NATIVE_UNSUPPORTED`, every IR v2 form the outgoing v0.1
+/// native prototype cannot run (it is replaced wholesale in v0.2b): loops,
+/// `var` assignment, scoped handlers, `finally`, targeted performs, the new
+/// builtins and struct field reads.
+fn v2_gate(program: &Program, reachable: &[bool]) -> Result<(), NativeError> {
+    use crate::core_ir::{BuiltinOp, Field, IrExpr, IrRhs};
+    for f in &program.functions {
+        if !reachable.get(f.id.index()).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut work: Vec<&IrExpr> = vec![&f.body];
+        while let Some(e) = work.pop() {
+            match e {
+                IrExpr::Let { rhs, body, .. } => {
+                    let why = match rhs {
+                        IrRhs::Loop { .. } | IrRhs::Break { .. } | IrRhs::Continue { .. } => Some("a loop (`for`/`while`/`break`/`continue`/`return`)".to_string()),
+                        IrRhs::Assign { .. } => Some("a `var` assignment".to_string()),
+                        IrRhs::Handle(h) if h.scoped => Some("a scoped handler (`as h` / `cap effect`)".to_string()),
+                        IrRhs::Handle(h) if h.finally.is_some() => Some("a `finally` clause".to_string()),
+                        IrRhs::Perform { target: Some(_), .. } => Some("an operation on a capability handle".to_string()),
+                        IrRhs::FieldGet { field: Field::Ctor(_), .. } => Some("a struct field read".to_string()),
+                        IrRhs::Builtin { op, .. }
+                            if matches!(
+                                op,
+                                BuiltinOp::Num(..)
+                                    | BuiltinOp::StrByteLen
+                                    | BuiltinOp::StrCharLen
+                                    | BuiltinOp::StrChars
+                                    | BuiltinOp::FormatSpec
+                                    | BuiltinOp::DebugTrace
+                                    | BuiltinOp::MapEntries
+                                    | BuiltinOp::OpenReadDir
+                                    | BuiltinOp::OpenWriteDir
+                                    | BuiltinOp::FloorMod
+                            ) =>
+                        {
+                            Some(format!("the builtin `{}`", op.name()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(why) = why {
+                        return Err(NativeError {
+                            code: "E_NATIVE_UNSUPPORTED".into(),
+                            message: format!("native back end cannot compile {}: {} is an IR v2 form the v0.1 native prototype does not support (v0.2b replaces it); run it on the evaluator", f.name, why),
+                            source: Some(f.source),
+                            span: Some(f.span),
+                        });
+                    }
+                    if let IrRhs::Expr(inner) = rhs {
+                        work.push(inner);
+                    }
+                    work.push(body);
+                }
+                IrExpr::Switch { arms, default, .. } => {
+                    work.extend(arms.iter().map(|a| &a.body));
+                    if let Some(d) = default {
+                        work.push(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The back end proper, for a program that passed the IR verifier. Every
@@ -123,6 +228,7 @@ fn translate(program: &Program, opts: &NativeOptions) -> Result<String, NativeEr
     // Only functions reachable from `main` and the global initializers are
     // compiled (and held to the native ABI's restrictions).
     let analysis = effect_pass::analyze(program)?;
+    v2_gate(program, &analysis.reachable)?;
     let mut trees = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
         if !analysis.reachable[f.id.index()] {

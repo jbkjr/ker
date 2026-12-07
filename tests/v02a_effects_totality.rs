@@ -520,15 +520,22 @@ fn lowering_codes(src: &str) -> Vec<String> {
     }
 }
 
+fn run_main(src: &str) -> String {
+    let c = ok(src);
+    let p = ker::lower::lower_program(&c).unwrap_or_else(|ds| panic!("{:?}", ds.iter().map(|d| &d.code).collect::<Vec<_>>()));
+    let mut host = ker::eval::CaptureHost::default();
+    ker::eval::run_main_with(&p, &mut host).unwrap_or_else(|e| panic!("trap: {}", e));
+    host.stdout
+}
+
 #[test]
-fn named_handlers_finally_and_first_class_resume_are_runtime_gated() {
-    let named = format!("{}fn main() -> Int {{\n  handle h.get() as h {{\n    get() => resume(1),\n  }}\n}}\n", CAP);
-    assert!(lowering_codes(&named).contains(&"E_UNSUPPORTED_RUNTIME".to_string()));
-    let fin = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Int {\n  handle ask() {\n    ask() => resume(1),\n    finally => (),\n  }\n}\n";
-    assert!(lowering_codes(fin).contains(&"E_UNSUPPORTED_RUNTIME".to_string()));
-    let first_class = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Int {\n  handle ask() {\n    ask() => { let k = resume; k(1) },\n  }\n}\n";
-    assert!(lowering_codes(first_class).contains(&"E_UNSUPPORTED_RUNTIME".to_string()));
-    // Plain handlers still lower.
+fn named_handlers_finally_and_first_class_resume_run() {
+    let named = format!("{}fn main() -> Unit ! {{Console}} {{\n  println(show(handle h.get() as h {{\n    get() => resume(1),\n  }}))\n}}\n", CAP);
+    assert_eq!(run_main(&named), "1\n");
+    let fin = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Unit ! {Console} {\n  let x = handle ask() {\n    ask() => resume(1),\n    finally => println(\"finally\"),\n  }\n  println(show(x))\n}\n";
+    assert_eq!(run_main(fin), "finally\n1\n");
+    let first_class = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Unit ! {Console} {\n  println(show(handle ask() + 1 {\n    ask() => { let k = resume; k(1) },\n  }))\n}\n";
+    assert_eq!(run_main(first_class), "2\n");
     assert!(lowering_codes("effect Ask {\n  ask() -> Int,\n}\nfn main() -> Int {\n  handle ask() {\n    ask() => resume(1),\n  }\n}\n").is_empty());
 }
 

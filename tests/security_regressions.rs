@@ -278,8 +278,8 @@ fn s5_negative_recursion_behind_long_chains_needs_div() {
 fn s6_multishot_resumes_are_classified_many() {
     let dir = Scratch::new("s6");
     let progs = [
-        ("witharg.ker", "effect Ask { ask() -> Int, }\nfn twice(k: () -> Int) -> Int = k() + k()\nfn id(x: Int) -> Int = x\nfn get() -> Int { handle (10 + ask()) { ask() => id({ with twice; resume(1) }), } }\nfn main() -> Unit ! Console = println(show(get()))\n", "22\n"),
-        ("guard.ker", "effect Ask { ask() -> Int, }\nfn f() -> Int { handle ask() { ask() => match 1 { _ if resume(3) == 0 => 0, _ if resume(5) == 0 => 1, _ => 7, }, } }\nfn main() -> Unit ! Console = println(show(f()))\n", "7\n"),
+        ("witharg.ker", "effect Ask { multi ask() -> Int, }\nfn twice(k: () -> Int) -> Int = k() + k()\nfn id(x: Int) -> Int = x\nfn get() -> Int { handle (10 + ask()) { ask() => id({ with twice; resume(1) }), } }\nfn main() -> Unit ! Console = println(show(get()))\n", "22\n"),
+        ("guard.ker", "effect Ask { multi ask() -> Int, }\nfn f() -> Int { handle ask() { ask() => match 1 { _ if resume(3) == 0 => 0, _ if resume(5) == 0 => 1, _ => 7, }, } }\nfn main() -> Unit ! Console = println(show(f()))\n", "7\n"),
     ];
     for (name, src, out) in progs {
         dir.write(name, src);

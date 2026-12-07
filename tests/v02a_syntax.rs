@@ -856,7 +856,7 @@ fn kitchen_sink_formats_canonically_with_comments() {
 }
 
 #[test]
-fn new_forms_check_and_are_clean_unsupported_runtime_errors_until_wave_3() {
+fn new_forms_check_and_lower_in_wave_3() {
     // Wave 2B lifted the checker gates; only `spec` contracts stay gated.
     let c = driver::check_str("sink.ker", KITCHEN_SINK);
     let codes: Vec<&str> = c.user_diagnostics().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
@@ -874,9 +874,10 @@ fn new_forms_check_and_are_clean_unsupported_runtime_errors_until_wave_3() {
     ] {
         let c = driver::check_str("gate.ker", src);
         assert!(c.ok(), "{} ({}) should check:\n{}", src, what, c.render());
-        // The evaluator support lands in Wave 3: lowering refuses cleanly.
-        let errs = ker::lower::lower_program(&c).expect_err(what);
-        assert!(errs.iter().any(|d| d.code == "E_UNSUPPORTED_RUNTIME"), "{} ({}): {:?}", src, what, errs.iter().map(|d| &d.code).collect::<Vec<_>>());
+        // Wave 3: every form lowers to Core IR v2 (the evaluator runs it).
+        if let Err(errs) = ker::lower::lower_program(&c) {
+            panic!("{} ({}): {:?}", src, what, errs.iter().map(|d| &d.code).collect::<Vec<_>>());
+        }
     }
 }
 

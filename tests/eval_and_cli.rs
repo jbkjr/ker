@@ -349,7 +349,7 @@ fn abort_handler_discards_the_continuation() {
     assert_eq!(ran.host.stdout, "before\n", "code after an aborting operation must not run");
 }
 
-const CHOOSE_STATE: &str = "effect Choose {\n  choose() -> Bool,\n}\n\neffect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\n\
+const CHOOSE_STATE: &str = "effect Choose {\n  multi choose() -> Bool,\n}\n\neffect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\n\
 fn all_choices(body: () -> a ! {Choose | e}) -> Array[a] ! e {\n  handle body() {\n    return(x) => [x],\n    choose() => resume(true) ++ resume(false),\n  }\n}\n\n\
 fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s),\n    put(v) => {\n      s = v\n      resume()\n    }\n  }\n}\n\n\
 fn program() -> Int ! {Choose, State} {\n  let a = if choose() { 1 } else { 2 };\n  put(get() + a);\n  let b = if choose() { 10 } else { 20 };\n  put(get() + b);\n  get()\n}\n\n";
@@ -923,7 +923,7 @@ fn repl_binary_reads_piped_stdin() {
 // halves of A5 and A11.
 
 /// A multi-shot handler: the native back end rejects it (`E_NATIVE_UNSUPPORTED`).
-const MULTI_SHOT_SRC: &str = "effect Choose {\n  choose() -> Bool,\n}\n\nfn all(body: () -> Int ! {Choose}) -> Array[Int] {\n  handle body() {\n    return(x) => [x],\n    choose() => resume(true) ++ resume(false),\n  }\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(all(fn() { if choose() { 1 } else { 2 } })))\n}\n";
+const MULTI_SHOT_SRC: &str = "effect Choose {\n  multi choose() -> Bool,\n}\n\nfn all(body: () -> Int ! {Choose}) -> Array[Int] {\n  handle body() {\n    return(x) => [x],\n    choose() => resume(true) ++ resume(false),\n  }\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(all(fn() { if choose() { 1 } else { 2 } })))\n}\n";
 
 #[test]
 fn c1_a_global_read_before_initialization_traps_instead_of_reading_unit() {
