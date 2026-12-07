@@ -742,10 +742,22 @@ fn is_higher_order_call(r: &Resolved, typed: &Typed, local_fns: &HashMap<NodeId,
     }
 }
 
-/// Operand type of a comparison operator or a call to a std comparison helper.
+/// Operand type of a comparison operator or a call to a std comparison helper,
+/// builtin `cmp`, or `Eq`/`Ord` trait method.
 fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&'a crate::types::Ty> {
-    if let Some(crate::infer::DotCall::Fn(ValueRef::Def(cd))) = typed.dot_calls.get(&e.id) {
-        if is_std_compare_wrapper(r, *cd) {
+    let is_cmp_builtin = |b: crate::resolve::BuiltinId| {
+        let bi = &r.builtins[b.index()];
+        bi.module.is_none() && bi.name == "cmp"
+    };
+    let is_cmp_trait = |tr: crate::resolve::TraitId| matches!(r.trait_(tr).name.as_str(), "Eq" | "Ord");
+    if let Some(dc) = typed.dot_calls.get(&e.id) {
+        let is_cmp = match dc {
+            crate::infer::DotCall::Fn(ValueRef::Def(cd)) => is_std_compare_wrapper(r, *cd),
+            crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => is_cmp_builtin(*b),
+            crate::infer::DotCall::Method(tr, _) => is_cmp_trait(*tr),
+            _ => false,
+        };
+        if is_cmp {
             if let ExprKind::Call(callee, _) = &e.kind {
                 if let ExprKind::Field(base, _, _) = &callee.kind {
                     return typed.expr_types.get(&base.id);
@@ -755,17 +767,21 @@ fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&
         return None;
     }
     let (callee, args) = e.call_parts()?;
-    let target_def = match r.res.get(&callee.id) {
-        Some(Res::Value(ValueRef::Def(cd))) => Some(*cd),
+    let target_val = match r.res.get(&callee.id) {
+        Some(Res::Value(v)) => Some(*v),
         _ => match typed.insts.get(&callee.id).map(|i| i.target) {
-            Some(crate::infer::Target::Value(ValueRef::Def(cd))) => Some(cd),
+            Some(crate::infer::Target::Value(v)) => Some(v),
             _ => None,
         },
     };
-    if let Some(cd) = target_def {
-        if is_std_compare_wrapper(r, cd) {
-            return args.first().and_then(|a| typed.expr_types.get(&a.id));
-        }
+    let is_cmp = match target_val {
+        Some(ValueRef::Def(cd)) => is_std_compare_wrapper(r, cd),
+        Some(ValueRef::Builtin(b)) => is_cmp_builtin(b),
+        Some(ValueRef::Method(tr, _)) => is_cmp_trait(tr),
+        _ => false,
+    };
+    if is_cmp {
+        return args.first().and_then(|a| typed.expr_types.get(&a.id));
     }
     None
 }
@@ -788,6 +804,9 @@ fn collect_compare_impl_defs(
                         out.extend(r.impls[imp.index()].methods.iter().map(|(_, md)| *md));
                     }
                 }
+            }
+            for a in args {
+                collect_compare_impl_defs(r, typed, a, out, visiting);
             }
             if visiting.insert(*tid) {
                 for cid in &r.ty(*tid).ctors {
@@ -1790,6 +1809,7 @@ impl<'r> Prover<'r> {
                     collect_assigned_vars_expr(self.r, &a.body, &mut mutated);
                 }
                 let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+                let match_mark = env.mark();
                 let mut acc: Option<AV> = None;
                 let mut mut_acc: Option<Vec<(NodeId, AV)>> = None;
                 let mut all_div = !arms.is_empty();
@@ -1797,9 +1817,18 @@ impl<'r> Prover<'r> {
                     let m = env.mark();
                     self.diverged = false;
                     bind_top(&a.pat, env);
+                    let mut guard_after: Option<Vec<(NodeId, AV)>> = None;
+                    let mut guard_div = false;
                     if let Some(g) = &a.guard {
                         self.eval(g, env);
-                        if !self.diverged {
+                        guard_div = self.diverged;
+                        if !guard_div {
+                            guard_after = Some(
+                                outer_mut
+                                    .iter()
+                                    .map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top)))
+                                    .collect(),
+                            );
                             self.assume(g, true, env);
                         }
                     }
@@ -1807,6 +1836,16 @@ impl<'r> Prover<'r> {
                     let arm_div = self.diverged;
                     let arm_after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
                     env.undo(m);
+                    // A failed guard still runs before subsequent arms are tried:
+                    // join its mutations into the fallthrough environment for later arms.
+                    if !guard_div {
+                        if let Some(g_vals) = guard_after {
+                            for (id, gv) in g_vals {
+                                let prev = env.get(&id).cloned().unwrap_or(AV::Top);
+                                env.insert(id, prev.join(gv));
+                            }
+                        }
+                    }
                     if !arm_div {
                         all_div = false;
                         acc = Some(match acc {
@@ -1819,6 +1858,7 @@ impl<'r> Prover<'r> {
                         });
                     }
                 }
+                env.undo(match_mark);
                 if all_div {
                     self.diverged = true;
                     AV::Top

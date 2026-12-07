@@ -21,6 +21,7 @@ pub enum Sign {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FmtVal<'a> {
     Int(i64),
+    UInt(u64),
     Float(f64),
     Str(&'a str),
     Bool(bool),
@@ -246,7 +247,7 @@ fn apply_alignment(prefix: &str, body: &str, spec: FormatSpec, default_right: bo
         out.push_str(body);
         return out;
     }
-    let fill = spec.fill.unwrap_or(' ');
+    let fill = spec.fill.unwrap_or(if spec.zero_pad { '0' } else { ' ' });
     let align = spec.align.unwrap_or(if default_right { Align::Right } else { Align::Left });
     let combined = format!("{prefix}{body}");
     match align {
@@ -297,11 +298,20 @@ fn format_int(n: i64, spec: FormatSpec) -> Result<String, String> {
     if let Some('f' | 'e' | 'E' | 'g' | 'G' | '%') = spec.ty {
         return format_float(n as f64, spec);
     }
+    format_int_parts(n < 0, n.unsigned_abs(), spec)
+}
+
+fn format_uint(n: u64, spec: FormatSpec) -> Result<String, String> {
+    if let Some('f' | 'e' | 'E' | 'g' | 'G' | '%') = spec.ty {
+        return format_float(n as f64, spec);
+    }
+    format_int_parts(false, n, spec)
+}
+
+fn format_int_parts(is_neg: bool, mag: u64, spec: FormatSpec) -> Result<String, String> {
     if spec.precision.is_some() {
         return Err("precision not allowed on integer format".into());
     }
-    let is_neg = n < 0;
-    let mag: u64 = n.unsigned_abs();
     let ty = spec.ty.unwrap_or('d');
     let (base_prefix, raw_digits, group_len) = match ty {
         'd' => ("", format!("{mag}"), 3),
@@ -446,6 +456,7 @@ pub fn format_value(val: FmtVal<'_>, spec_str: &str) -> Result<String, String> {
     let spec = parse_format_spec(spec_str)?;
     match val {
         FmtVal::Int(n) => format_int(n, spec),
+        FmtVal::UInt(n) => format_uint(n, spec),
         FmtVal::Float(x) => format_float(x, spec),
         FmtVal::Str(s) => format_str(s, spec),
         FmtVal::Bool(b) => format_str(if b { "true" } else { "false" }, spec),
@@ -509,6 +520,19 @@ mod tests {
         assert_eq!(format_value(FmtVal::Float(1.0), ",.0e").unwrap(), "1e+00");
         assert_eq!(format_value(FmtVal::Float(1.0), ",.0E").unwrap(), "1E+00");
         assert_eq!(format_value(FmtVal::Float(1.0), "010,.0e").unwrap(), "00,001e+00");
+
+        // Sol re-audit: wide U64 grouped zero-pad & explicit align + zero-pad
+        assert_eq!(
+            format_value(FmtVal::UInt(u64::MAX), "030,d").unwrap(),
+            "00,018,446,744,073,709,551,615"
+        );
+        assert_eq!(format_value(FmtVal::Int(1234), ">08d").unwrap(), "00001234");
+        assert_eq!(format_value(FmtVal::Int(-5), ">08d").unwrap(), "000000-5");
+        assert_eq!(format_value(FmtVal::Int(1234), "<08d").unwrap(), "12340000");
+        assert_eq!(format_value(FmtVal::Int(1234), "^08d").unwrap(), "00123400");
+        assert_eq!(format_value(FmtVal::Int(1234), ">010,d").unwrap(), "000001,234");
+        assert_eq!(format_value(FmtVal::Float(12.5), ">08.1f").unwrap(), "000012.5");
+        assert_eq!(format_value(FmtVal::Str("hi"), "0>8s").unwrap(), "000000hi");
     }
 
     #[test]

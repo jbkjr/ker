@@ -24,7 +24,7 @@ fn main() ! Console {
 - **Booleans:** `and`, `or`, `not` (with `==`, `!=`, `<`, `<=`, `>`, `>=`).
 - **Division & modulo:** `/` is real (`Float`) division. Dividing `Int` by `Int` with `/` is a compile error — write `floor_div(a, b)` for Python-style floored integer division (or `quot(a, b)` for truncation toward zero), or `to_float(a) / to_float(b)`. `%` is Python-style floored modulo (`-1 % 5 == 4`).
 - **Comments:** `// line comment` and `/// doc comment`. Writing `a // 2` triggers a helpful lint warning in case you meant `floor_div(a, 2)`.
-- **String length & utilities:** `len(s)` returns the **$O(1)$ UTF-8 byte length** (so `len("héllo") == 6`). For Unicode characters, use `str::char_len(s)` or `for ch in str::chars(s)`. Common helpers live in `str::` (and work with dot syntax): `s.trim()`, `s.split(sep)`, `str::join(parts, sep)`, `s.starts_with(p)`, `s.ends_with(p)`, `s.contains(sub)`, `s.slice(lo, hi)`, `str::parse_int(s)` (→ `Result[Int, String]`), `str::parse_float(s)`.
+- **String length & utilities:** `len(s)` returns the **$O(1)$ UTF-8 byte length** (so `len("héllo") == 6`). For Unicode characters, use `str::char_len(s)` or `for ch in str::chars(s)`. Common helpers live in `str::` (and work with dot syntax): `s.trim()`, `s.split(sep)`, `str::join(parts, sep)`, `s.starts_with(p)`, `s.ends_with(p)`, `s.contains(sub)`, `s.slice(lo, hi)`, `str::parse_int(s)` (→ `Result[Int, Error]`), `str::parse_float(s)` (→ `Result[Float, Error]`).
 - **Numeric helpers:** `abs(x)`, `min(a, b)`, `max(a, b)`, `sum(xs)`, and `sort(xs)` (stable ascending sort returning a new `Array`) are available in the prelude.
 - **Strings, raw strings, and interpolation:**
   - `"{name}: {loss:.4f}"` interpolates expressions with Python format specs (`.4f`, `04d`, `>10`, `.2e`, `.1%`).
@@ -105,7 +105,7 @@ fn demo_dicts() -> Dict[String, Int] {
 ```
 
 - **Iterating dicts (`for (k, v) in d`):** Unlike Python's keys-only `for k in d`, iterating a `Dict` or `SortedDict` yields `(key, value)` pairs directly: `for (k, v) in d { ... }`. You can also call `d.keys()`, `d.values()`, and `d.entries()` (on both `Dict` and `SortedDict`).
-- **Sorted range queries:** `SortedDict::range(lo, hi)` (or `sd.range(lo, hi)`) is **half-open `[lo, hi)`** — it includes keys `k >= lo` and excludes `k >= hi` — and returns `Array[(k, v)]` in sorted key order.
+- **Sorted range queries:** `sorted_dict::range(sd, lo, hi)` (or `sd.range(lo, hi)`) is **half-open `[lo, hi)`** — it includes keys `k >= lo` and excludes `k >= hi` — and returns `Array[(k, v)]` in sorted key order.
 - **Float keys (`-0.0` and `NaN`):** `==` and `<` on `Float` obey IEEE-754 (`NaN != NaN`), while `Ord[Float]::cmp` (used by `Dict`, `SortedDict`, and `sort`) uses NumPy total order (`-0.0` equivalent to `+0.0`, all `NaN`s equal and sorted last, preserving the first-inserted key representative).
 - **Sets:** `Set[k]` (insertion-ordered) and `SortedSet[k]` (sorted).
 
@@ -127,7 +127,8 @@ If a function has no `! ...` clause, it is **pure** — guaranteed to perform no
 - `?` turns `Result[a, e]` into `a ! Throw[e]`.
 - When a function declares `Throw[Error]`, any `Throw[t]` inside its body where `ToError[t]` is implemented converts automatically at the function boundary.
 - `with attempt()` is the exact inverse of `?`: it converts `Throw[e]` back into `Result[a, e]`.
-- **`Error` and `IoError`:** Both `Error` and `IoError` are `opaque` standard types; inspect them with `err.message()`, `io_err.kind()` (`IoErrorKind`), and `io_err.path()` (`Option[String]`). Host I/O operations (`read_file`, `write_file`, `fs::open_read_dir`, `dir.read_at`, `dir.list_at`) return `Result[_, IoError]`, so compose them cleanly with `?`.
+- **`Error` and `IoError`:** Both `Error` and `IoError` are `opaque` standard types; inspect them with `err.message()`, `io_err.kind()` (`IoErrorKind`), and `io_err.path()` (`Option[String]`). Direct I/O operations (`read_file`, `write_file`, `dir.read_at`, `dir.list_at`) return `Result[_, IoError]` and compose cleanly with `?`. Scoped capability openers like `with dir <- fs::open_read_dir(path)` return the body's value and raise `Throw[IoError]` if opening fails (wrap with `with attempt()` to catch open errors as `Result`).
+- **Hermetic tests:** `test` and `prop` blocks disallow direct host filesystem/I/O effects (`E_NONHERMETIC_TEST`); test I/O logic through mock handlers or verify real filesystem paths with `ker run`.
 - **Unhandled `Throw`:** Unhandled `Throw` in `main` prints a clean error message and exits with code **`1`** (fatal traps like out-of-bounds or overflow exit with **`3`**).
 
 ```ker

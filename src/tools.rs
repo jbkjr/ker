@@ -630,10 +630,11 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                                 let bi = &r.builtins[b.index()];
                                 if !is_trap_free_builtin(bi.name, bi.module) {
                                     traps = true;
-                                } else if bi.name == "show" {
+                                } else if bi.module.is_none() && matches!(bi.name, "show" | "cmp") {
+                                    let trs: &[&str] = if bi.name == "show" { &["Show"] } else { &["Ord"] };
                                     if let Some(ty) = recv_ty {
                                         let mut poly = false;
-                                        collect_core_trait_deps(c, &["Show"], ty, deps, &mut poly, &mut HashSet::new());
+                                        collect_core_trait_deps(c, trs, ty, deps, &mut poly, &mut HashSet::new());
                                         if poly {
                                             traps = true;
                                         }
@@ -677,10 +678,11 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                             let bi = &r.builtins[b.index()];
                             if !is_trap_free_builtin(bi.name, bi.module) {
                                 traps = true;
-                            } else if bi.name == "show" {
+                            } else if bi.module.is_none() && matches!(bi.name, "show" | "cmp") {
+                                let trs: &[&str] = if bi.name == "show" { &["Show"] } else { &["Ord"] };
                                 if let Some(arg0) = args.first().and_then(|a| c.typed.expr_types.get(&a.id)) {
                                     let mut poly = false;
-                                    collect_core_trait_deps(c, &["Show"], arg0, deps, &mut poly, &mut HashSet::new());
+                                    collect_core_trait_deps(c, trs, arg0, deps, &mut poly, &mut HashSet::new());
                                     if poly {
                                         traps = true;
                                     }

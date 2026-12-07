@@ -12,62 +12,6 @@ use super::machine::{Machine, R};
 use super::trap::{EvalError, TrapCategory};
 use super::value::{compare, key_cmp, show, show_float, Value};
 
-/// Format a `U64` above `i64::MAX` with a Python format spec (the integer
-/// rules of `fmt_spec::format_value`, on the unsigned magnitude).
-fn format_wide_u64(n: u64, spec_str: &str) -> Result<String, String> {
-    use crate::fmt_spec::{Align, Sign};
-    let spec = crate::fmt_spec::parse_format_spec(spec_str)?;
-    if let Some('f' | 'e' | 'E' | 'g' | 'G' | '%') = spec.ty {
-        return crate::fmt_spec::format_value(crate::fmt_spec::FmtVal::Float(n as f64), spec_str);
-    }
-    if spec.precision.is_some() {
-        return Err("precision not allowed on integer format".into());
-    }
-    let ty = spec.ty.unwrap_or('d');
-    let (base, raw, group_len) = match ty {
-        'd' => ("", format!("{n}"), 3),
-        'x' => (if spec.alt { "0x" } else { "" }, format!("{n:x}"), 4),
-        'X' => (if spec.alt { "0X" } else { "" }, format!("{n:X}"), 4),
-        'b' => (if spec.alt { "0b" } else { "" }, format!("{n:b}"), 4),
-        'o' => (if spec.alt { "0o" } else { "" }, format!("{n:o}"), 4),
-        _ => return Err(format!("format type `{ty}` not supported for Int")),
-    };
-    let digits = match spec.grouping {
-        Some(',') if ty != 'd' => return Err("`,` grouping is only valid for decimal formats".into()),
-        Some(sep) => {
-            let lead = raw.len() % group_len;
-            let mut out = String::from(&raw[..lead]);
-            for (i, chunk) in raw.as_bytes()[lead..].chunks(group_len).enumerate() {
-                if lead > 0 || i > 0 {
-                    out.push(sep);
-                }
-                out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-            }
-            out
-        }
-        None => raw,
-    };
-    let sign = match spec.sign {
-        Some(Sign::Plus) => "+",
-        Some(Sign::Space) => " ",
-        _ => "",
-    };
-    let body = format!("{sign}{base}{digits}");
-    let pad = spec.width.unwrap_or(0).saturating_sub(body.chars().count());
-    if pad == 0 {
-        return Ok(body);
-    }
-    if spec.zero_pad && spec.align.is_none() && spec.fill.is_none() {
-        return Ok(format!("{sign}{base}{}{digits}", "0".repeat(pad)));
-    }
-    let fill = spec.fill.unwrap_or(' ').to_string();
-    Ok(match spec.align.unwrap_or(Align::Right) {
-        Align::Left => format!("{body}{}", fill.repeat(pad)),
-        Align::Right => format!("{}{body}", fill.repeat(pad)),
-        Align::Center => format!("{}{body}{}", fill.repeat(pad / 2), fill.repeat(pad - pad / 2)),
-    })
-}
-
 impl<'p, 'h> Machine<'p, 'h> {
     // ---- host effects ---------------------------------------------------
 
@@ -432,29 +376,19 @@ impl<'p, 'h> Machine<'p, 'h> {
             FormatSpec => {
                 let spec = self.string(&b)?;
                 let shown;
-                let formatted = match &a {
-                    // Above `i64::MAX` an `Int` would wrap negative (Sol M3):
-                    // format the unsigned magnitude here. (Post-merge glue:
-                    // a `FmtVal::UInt(u64)` in `fmt_spec.rs` replaces
-                    // `format_wide_u64`.)
-                    Value::U64(n) if *n > i64::MAX as u64 => format_wide_u64(*n, &spec),
-                    _ => {
-                        let fv = match &a {
-                            Value::Int(n) => crate::fmt_spec::FmtVal::Int(*n),
-                            Value::U64(n) => crate::fmt_spec::FmtVal::Int(*n as i64),
-                            Value::Float(x) => crate::fmt_spec::FmtVal::Float(*x),
-                            Value::F32(x) => crate::fmt_spec::FmtVal::Float(*x as f64),
-                            Value::Bool(b) => crate::fmt_spec::FmtVal::Bool(*b),
-                            Value::Str(s) => crate::fmt_spec::FmtVal::Str(s),
-                            other => {
-                                shown = show(self.prog, other);
-                                crate::fmt_spec::FmtVal::Str(&shown)
-                            }
-                        };
-                        crate::fmt_spec::format_value(fv, &spec)
+                let fv = match &a {
+                    Value::Int(n) => crate::fmt_spec::FmtVal::Int(*n),
+                    Value::U64(n) => crate::fmt_spec::FmtVal::UInt(*n),
+                    Value::Float(x) => crate::fmt_spec::FmtVal::Float(*x),
+                    Value::F32(x) => crate::fmt_spec::FmtVal::Float(*x as f64),
+                    Value::Bool(b) => crate::fmt_spec::FmtVal::Bool(*b),
+                    Value::Str(s) => crate::fmt_spec::FmtVal::Str(s),
+                    other => {
+                        shown = show(self.prog, other);
+                        crate::fmt_spec::FmtVal::Str(&shown)
                     }
                 };
-                match formatted {
+                match crate::fmt_spec::format_value(fv, &spec) {
                     Ok(s) => Value::Str(Rc::from(s)),
                     Err(m) => return Err(self.trap(TrapCategory::Conversion, "E_FORMAT_SPEC", m)),
                 }

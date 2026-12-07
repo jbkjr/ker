@@ -1092,3 +1092,141 @@ fn cli_version_and_subcommand_help() {
         }
     }
 }
+
+#[test]
+fn sol_reaudit_match_guard_mutation_prover_soundness() {
+    let dir = TempDir::new("sol-reaudit-guard");
+    let bad = "\
+fn f() -> Int
+  ensures result == 1
+{
+  var n = 1
+  match true {
+    _ if { n = 2; false } => 1,
+    _ => { return n },
+  }
+}
+fn main() ! Console {
+  println(show(f()))
+}
+";
+    let c = check(bad);
+    assert!(c.ok(), "{}", c.render());
+    assert!(
+        c.contracts.iter().any(|r| r.kind == ker::ast::ContractKind::Ensures && r.status != ContractStatus::Proved),
+        "failed guard mutation must prevent false Proved: {:?}",
+        c.contracts
+    );
+    let f_bad = dir.0.join("bad_guard.ker");
+    std::fs::write(&f_bad, bad).unwrap();
+    // Default execution traps with E_CONTRACT_ENSURES (never silently returns 2),
+    // and --contracts=verify-proved must NOT fire E_PROVER_SOUNDNESS_BUG.
+    let o_def = ker_in(&dir.0, &["run", f_bad.to_str().unwrap()]);
+    assert_eq!(code(&o_def), 3, "stderr: {}", stderr(&o_def));
+    assert!(stderr(&o_def).contains("E_CONTRACT_ENSURES"), "stderr: {}", stderr(&o_def));
+    let o_vp = ker_in(&dir.0, &["run", "--contracts=verify-proved", f_bad.to_str().unwrap()]);
+    assert_eq!(code(&o_vp), 3, "stderr: {}", stderr(&o_vp));
+    assert!(!stderr(&o_vp).contains("E_PROVER_SOUNDNESS_BUG"), "stderr: {}", stderr(&o_vp));
+
+    // And the true postcondition `result == 2` must NOT be falsely rejected as E_CONTRACT_FAILS!
+    let ok = bad.replace("ensures result == 1", "ensures result == 2");
+    let c_ok = check(&ok);
+    assert!(c_ok.ok(), "{}", c_ok.render());
+    let f_ok = dir.0.join("ok_guard.ker");
+    std::fs::write(&f_ok, ok).unwrap();
+    let o_ok = ker_in(&dir.0, &["run", "--contracts=verify-proved", f_ok.to_str().unwrap()]);
+    assert_eq!(code(&o_ok), 0, "stderr: {}", stderr(&o_ok));
+    assert_eq!(stdout(&o_ok).trim(), "2");
+}
+
+#[test]
+fn sol_reaudit_builtin_cmp_o1_and_audit_may_trap() {
+    // Builtin `cmp`, dot-call `a.cmp(b)`, and custom O(n) Ord impl must be rejected in ordinary contracts.
+    for (label, src) in [
+        (
+            "direct cmp(Array)",
+            "fn f(a: Array[Int], b: Array[Int]) -> Bool\n  requires (cmp(a, b) == Equal)\n{\n  true\n}\n",
+        ),
+        (
+            "dot a.cmp(b)",
+            "fn f(a: Array[Int], b: Array[Int]) -> Bool\n  requires (a.cmp(b) == Equal)\n{\n  true\n}\n",
+        ),
+        (
+            "custom O(n) Ord via cmp",
+            "\
+struct Wrap { xs: Array[Int] }
+impl Eq[Wrap] {
+  fn eq(a: Wrap, b: Wrap) -> Bool { a.xs == b.xs }
+}
+impl Ord[Wrap] {
+  fn cmp(a: Wrap, b: Wrap) -> Ordering { cmp(a.xs, b.xs) }
+}
+fn f(a: Wrap, b: Wrap) -> Bool
+  requires (cmp(a, b) == Equal)
+{
+  true
+}
+",
+        ),
+    ] {
+        let c = check(src);
+        assert!(
+            error_codes(&c).contains(&"E_RECURSIVE_CONTRACT".to_string()),
+            "{} must emit E_RECURSIVE_CONTRACT:\n{}",
+            label,
+            c.render()
+        );
+    }
+
+    // Direct `cmp` and dot `a.cmp(b)` with trapping custom Ord impl must report `may_trap: true` in audit!
+    let trap_ord = "\
+struct Bad { n: Int }
+impl Eq[Bad] {
+  fn eq(a: Bad, b: Bad) -> Bool { a.n == b.n }
+}
+impl Ord[Bad] {
+  fn cmp(a: Bad, b: Bad) -> Ordering {
+    cmp(quot(a.n, b.n), 1)
+  }
+}
+struct Good { n: Int }
+impl Eq[Good] {
+  fn eq(a: Good, b: Good) -> Bool { a.n == b.n }
+}
+impl Ord[Good] {
+  fn cmp(a: Good, b: Good) -> Ordering {
+    cmp(a.n, b.n)
+  }
+}
+fn call_direct(a: Bad, b: Bad) -> Ordering { cmp(a, b) }
+fn call_dot(a: Bad, b: Bad) -> Ordering { a.cmp(b) }
+fn call_good(a: Good, b: Good) -> Ordering { cmp(a, b) }
+";
+    let c = check(trap_ord);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let entry = |name: &str| a.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("missing {}", name));
+    assert!(entry("call_direct").may_trap, "direct cmp with trapping custom Ord must report may_trap");
+    assert!(entry("call_dot").may_trap, "dot a.cmp(b) with trapping custom Ord must report may_trap");
+    assert!(!entry("call_good").may_trap, "direct cmp with trap-free custom Ord stays trap-free");
+}
+
+#[test]
+fn sol_reaudit_u64_and_align_zero_pad_formatting() {
+    let dir = TempDir::new("sol-reaudit-fmt");
+    let src = "\
+fn main() ! Console {
+  let x: U64 = 9223372036854775807 * 2 + 1
+  let n = 1234
+  println(\"{x:030,d}\")
+  println(\"{n:>08d}\")
+}
+";
+    let p = dir.0.join("wide.ker");
+    std::fs::write(&p, src).unwrap();
+    let o = ker_in(&dir.0, &["run", p.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "stderr: {}", stderr(&o));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines, vec!["00,018,446,744,073,709,551,615", "00001234"]);
+}
