@@ -1,0 +1,32 @@
+// Effectful 3-cycle (performs => trampolined, not merged). g has a TRMC self site,
+// so g is no bounce candidate: f -> g and g -> f are plain C calls?
+use std::list::{List, Cons, Nil}
+effect St { get() -> Int }
+
+fn llen(xs: List[Int], acc: Int) -> Int { match xs { Nil => acc, Cons(_, r) => llen(r, acc + 1) } }
+
+@tco
+fn f(n: Int, a: Int) -> List[Int] ! St {
+  if n <= 0 { Cons(a, Nil) } else if n % 2 == 0 { g(n - 1, a + get()) } else { h(n - 1, a + 1) }
+}
+
+fn h(n: Int, a: Int) -> List[Int] ! St {
+  if n <= 0 { Nil } else { f(n - 1, a) }
+}
+
+fn g(n: Int, a: Int) -> List[Int] ! St {
+  if n % 100000 == 7 { Cons(n, g(n - 2, a)) } else { f(n - 1, a) }
+}
+
+fn run(n: Int) -> Int {
+  handle llen(f(n, 0), 0) state s = 1 {
+    return(x) => x,
+    get() => resume(s),
+  }
+}
+
+fn main() ! Console {
+  println("small = {run(100)}")
+  println("mid = {run(100000)}")
+  println("big = {run(10000000)}")
+}

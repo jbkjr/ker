@@ -1,0 +1,22 @@
+effect C { ctl c(x: Int) -> Int }
+effect Q { ctl q() -> Int }
+
+// Q's clause holds its continuation k_q (which contains the `finally`
+// handler) and performs `c`. The C clause drops its own continuation, so
+// the Q clause (and with it k_q) is cancelled: "fin" must run once.
+fn run() -> Int ! {Console, Throw[String]} {
+  handle {
+    handle {
+      handle { q() } { finally => println("fin") }
+    } {
+      q() => { let z = c(0); resume(z) },
+    }
+  } {
+    c(x) => if x == 0 { throw("boom") } else { resume(x) },
+  }
+}
+fn main() -> Unit ! Console {
+  let r = { with attempt()
+ run() }
+  println("r={r}")
+}

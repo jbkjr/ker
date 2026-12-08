@@ -1476,3 +1476,198 @@ fn rc2_large_tail_cycles_fit_one_mib() {
         assert_eq!(stats(&out, "exit")["live_bytes"], 0, "h01 d=300 [{cc}]");
     }
 }
+
+// ---------------------------------------------------------------------------
+// v0.3-rc3: Fable's rc2 re-audit.
+
+fn rc3(name: &str) -> PathBuf {
+    root().join("tests/rc3").join(format!("{name}.ker"))
+}
+
+/// Fable rc2 BLOCKER: a clause holding its own continuation (which owns a
+/// `finally`) performs an outer `ctl` operation whose clause drops its
+/// continuation; cancelling that chain reaches the inner clause's end, so
+/// the `finally` runs exactly once (a plain clause through a helper, a
+/// `ctl` clause, a thousand times in a loop, and with the outer clause
+/// aborting, throwing or adding a `finally` of its own).
+#[test]
+fn rc3_dropped_continuation_runs_nested_clause_finally() {
+    for (name, want) in [
+        ("min_tail_yield_drop_finally", "fin\nr=-1\n"),
+        ("min_nested_k_drop_finally", "fin\nr=-1\n"),
+        ("v_loop_count", "fins=1000\n"),
+        ("v_abort_outer", "fin\nr=70\n"),
+        ("v_throw_outer", "fin\nr=Err(\"boom\")\n"),
+        ("v_nested_with_direct_finally", "fin\nouter fin\nr=-1\n"),
+    ] {
+        let (out, _, _) = same(&rc3(name), 0);
+        assert_eq!(out, want, "{name}");
+    }
+}
+
+/// The rc2 audit's generator (`gen_n2.py`): nested `ctl` clauses, each
+/// holding its own continuation (with a `finally` in the innermost body)
+/// while it performs the next outer operation, directly or through a
+/// helper, in tail or non-tail position; the outermost clause drops,
+/// aborts, throws or resumes. All 75 variants agree with the evaluator.
+fn gen_n2(depth: usize, mode: &str, direct_fin: bool, via_helper: bool, post: bool) -> String {
+    let effs: Vec<String> = (0..=depth).map(|i| format!("effect E{i} {{ ctl e{i}(x: Int) -> Int }}")).collect();
+    let helpers: Vec<String> = (0..=depth).map(|i| format!("fn h{i}(x: Int) -> Int ! E{i} {{ e{i}(x) }}")).collect();
+    let mut body = format!("handle {{ let xs = [1, 2]; e{depth}(1) + len(xs) }} {{ finally => println(\"fin body\") }}");
+    for i in (1..=depth).rev() {
+        let call = if via_helper { format!("h{}(x + {i})", i - 1) } else { format!("e{}(x + {i})", i - 1) };
+        let clause = if post {
+            format!("{{ let z = {call}; let r = resume(z); println(\"post {i} r={{r}}\"); r + 1 }}")
+        } else {
+            format!("{{ let z = {call}; resume(z) }}")
+        };
+        body = format!("handle {{ {body} }} {{ return(v) => v, e{i}(x) => {clause} }}");
+    }
+    if direct_fin {
+        body = format!("handle {{ {body} }} {{ finally => println(\"fin direct\") }}");
+    }
+    let outer = match mode {
+        "drop" => "0 - 1",
+        "abort" => "stop(7)",
+        "throw" => "throw(\"t\")",
+        "resume" => "{ let r = resume(x * 10); r + 1000 }",
+        _ => "len([x, x])",
+    };
+    format!(
+        "{}\neffect Stop {{ stop(x: Int) -> Never }}\n{}\nfn run() -> Int ! {{Console, Throw[String]}} {{\n  handle {{\n    handle {{\n      {body}\n    }} {{\n      return(v) => v,\n      e0(x) => if x < 0 {{ resume(x) }} else {{ {outer} }},\n    }}\n  }} {{ stop(n) => n * 100 }}\n}}\nfn main() -> Unit ! Console {{\n  let r = {{ with attempt()\n    run() }}\n  println(\"r={{r}}\")\n}}\n",
+        effs.join("\n"),
+        helpers.join("\n")
+    )
+}
+
+#[test]
+fn rc3_nested_clause_continuations_generator_75_of_75() {
+    let t = Temp::new("rc3-gen-n2");
+    let mut files = Vec::new();
+    for depth in [1, 2, 3] {
+        for mode in ["drop", "abort", "throw", "resume", "dropheap"] {
+            for (df, vh, post) in [(false, false, false), (false, false, true), (false, true, false), (false, true, true), (true, false, false)] {
+                let name = format!("n_d{depth}_{mode}_{}_{}_{}", if df { "df" } else { "nf" }, if vh { "vh" } else { "dir" }, if post { "post" } else { "tail" });
+                files.push(t.file(&format!("{name}.ker"), &gen_n2(depth, mode, df, vh, post)));
+            }
+        }
+    }
+    assert_eq!(files.len(), 75);
+    std::thread::scope(|s| {
+        for chunk in files.chunks(10) {
+            s.spawn(move || {
+                for f in chunk {
+                    let (out, _, _) = same(f, 0);
+                    assert!(out.contains("fin body"), "{}: the innermost finally did not run:\n{out}", f.display());
+                }
+            });
+        }
+    });
+}
+
+/// Runs `file` natively in a 1 MiB stack like [`deep_1mib`], expecting the
+/// evaluator's output (a program may capture continuations elsewhere).
+fn deep_1mib_like_eval(file: &Path) {
+    let (ec, want, ee) = eval(file);
+    assert_eq!(ec, 0, "{}: eval\n{ee}", file.display());
+    for (cc, opt, asan) in compilers().into_iter().flat_map(|cc| if cc == "cc" { vec![(cc, "0", true), (cc, "2", true)] } else { vec![(cc, "2", false)] }) {
+        let (code, out, err) = native_1mib(file, cc, opt, asan);
+        let tag = format!("{} [{cc} -O{opt} asan={asan}]", file.display());
+        assert_eq!(code, 0, "{tag}: exit {code}\n{out}\n{err}");
+        assert_eq!(program_output(&out), want, "{tag}");
+        assert_eq!(stats(&out, "exit")["live_bytes"], 0, "{tag}: leaked\n{out}");
+    }
+}
+
+/// Fable rc2 H1: an `@tco` cycle whose member has a TRMC self call runs
+/// through the trampoline (the member gives its self loop up), ten million
+/// steps in 1 MiB. H2: an unrelated `multi` handler no longer turns frames
+/// on for an aborting indirect tail cycle that cannot yield. M2: an
+/// indirect tail cycle passes 64 user arguments.
+#[test]
+fn rc3_tail_cycles_trmc_member_unrelated_multi_and_64_args() {
+    for name in ["p01_tramp_trmc_member", "q07_abort_cycle_with_unrelated_multi", "q04_64_user_args"] {
+        let (code, codes) = check_codes(&rc3(name));
+        assert_eq!((code, codes), (0, vec![]), "{name}");
+    }
+    deep_1mib_like_eval(&rc3("p01_tramp_trmc_member"));
+    deep_1mib_like_eval(&rc3("q07_abort_cycle_with_unrelated_multi"));
+    // q04's 62-value interpolation has a frame bound (from its C text)
+    // too large for the sanitizer margin in 1 MiB, as with h01 at d=300:
+    // 1 MiB without the sanitizers, and a million steps under them on the
+    // default stack (native and eval agree, no leak).
+    let q04 = rc3("q04_64_user_args");
+    let (_, want, _) = eval(&q04);
+    for cc in compilers() {
+        let (code, out, err) = native_1mib(&q04, cc, "2", false);
+        assert_eq!(code, 0, "q04 [{cc}]: {out}\n{err}");
+        assert_eq!(program_output(&out), want, "q04 [{cc}]");
+        assert_eq!(stats(&out, "exit")["live_bytes"], 0, "q04 [{cc}]");
+    }
+    same(&q04, 0);
+    let (out, _, _) = same(&rc3("p01_tramp_trmc_member"), 0);
+    assert_eq!(out, "small = 2\nmid = 2\nbig = 101\n");
+    let (out, _, _) = same(&rc3("q07_abort_cycle_with_unrelated_multi"), 0);
+    assert_eq!(out, "u = 3\n0\n0\n0\n");
+}
+
+/// Fable rc2 H1 (the checker half): a tail call between `@tco` cycle
+/// members is accepted only when both ends run through the trampoline, so
+/// no accepted `@tco` call falls back to C recursion. Here the callee is
+/// out of the trampoline (it needs continuation frames), so the native
+/// build reports `E_TCO` instead of overflowing.
+#[test]
+fn rc3_tco_rejects_a_trampoline_callee_outside_the_trampoline() {
+    let t = Temp::new("rc3-tco-callee");
+    let f = t.file(
+        "callee_frames.ker",
+        r#"effect C { ctl c(x: Int) -> Int }
+
+@tco
+fn f(n: Int, a: Int) -> Int ! C {
+  if n <= 0 { a } else if n % 2 == 0 { g(n - 1, a + c(1)) } else { h(n - 1, a + 1) }
+}
+fn h(n: Int, a: Int) -> Int ! C { if n <= 0 { a } else { f(n - 1, a) } }
+fn g(n: Int, a: Int) -> Int ! C { f(n - 1, a + c(0)) }
+
+fn main() ! Console {
+  let r = handle f(100, 0) { c(x) => resume(x) + 0 }
+  println("{r}")
+}
+"#,
+    );
+    let (ec, eo, ee) = eval(&f);
+    assert_eq!(ec, 0, "{eo}{ee}");
+    let o = ker(&["run", "--native-only"], &f);
+    let err = text(&o.stderr);
+    if o.status.code() == Some(1) {
+        assert!(err.contains("E_TCO"), "{err}");
+    } else {
+        // Accepted: then it must have run like the evaluator.
+        assert_eq!(o.status.code(), Some(0), "{err}");
+        assert_eq!(program_output(&text(&o.stdout)), eo);
+    }
+}
+
+/// Fable rc2 M1: a `finally` that calls a closure that cannot yield (no
+/// value of its type may capture a continuation) compiles natively again,
+/// even with a capturing clause in the program; one that can (`n_b1c`, or a
+/// `finally` that performs a `ctl` operation) is still refused. L2: the
+/// refusal of a `finally`-only handler names its enclosing function as such.
+#[test]
+fn rc3_finally_calling_a_non_yielding_closure() {
+    let (out, _, _) = same(&rc3("r41_metered_cleanup_capturing"), 0);
+    assert_eq!(out, "asked\ncleanup 1\n-1\n");
+    let (out, _, _) = same(&rc3("r32_fin_closure_direct_drop"), 0);
+    assert_eq!(out, "fin\n2\n");
+    let f = rc3("t01_closure_finally_cross");
+    let (ec, _, ee) = eval(&f);
+    assert_eq!(ec, 0, "{ee}");
+    let o = ker(&["run", "--native-only"], &f);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(err.contains("a `finally` clause of a handler in `main` may capture a continuation"), "{err}");
+    assert!(!err.contains("the `main` handler"), "{err}");
+    let o = ker(&["run", "--native-only"], &rc2("n_b1c"));
+    assert!(text(&o.stderr).contains("a `finally` clause of the `Nop` handler"), "{}", text(&o.stderr));
+}

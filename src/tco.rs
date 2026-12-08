@@ -190,11 +190,112 @@ fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
     })
 }
 
-/// Whether the C emitter keeps continuation frames for `fun` (mirrors
-/// `c_emit_v2::needs_frames`): such a function is no trampoline step.
-pub(crate) fn needs_frames(sigs: &[Signature], fun: &Fun) -> bool {
-    (sigs[fun.sig.index()].status.abort || fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })))
+/// Whether the C emitter keeps continuation frames for `fun`: it claims
+/// yields of its own prompt, or it can abort and some call it makes may
+/// raise a yield that passes through it (`yielding`, from
+/// [`yielding_funcs`]). Such a function is no trampoline step. rc3 (Fable
+/// H2): judged per function, so a `multi` handler elsewhere in the program
+/// no longer turns frames on for code that cannot see a yield.
+pub(crate) fn needs_frames(sigs: &[Signature], fun: &Fun, yielding: &BTreeSet<Sym>, me: &Sym) -> bool {
+    (fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. }))
+        || (sigs[fun.sig.index()].status.abort && yielding.contains(me)))
         && fun.blocks.iter().any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
+}
+
+/// The functions a yield (a captured continuation) may be raised in or pass
+/// out of: a fixpoint over the call graph from every `YieldStart`. A
+/// `Perform` yields when a clause of some handler of its effect does; a
+/// closure call when a thunk bound to its closure signature does, or when it
+/// may resume a claimed continuation of that signature; a call through a
+/// function pointer or an aborting primitive when any function does.
+/// Conservative: a handler is not credited with claiming its own yields.
+/// Empty when no handler claims yields.
+pub(crate) fn yielding_funcs(
+    funcs: &BTreeMap<Sym, Fun>,
+    layouts: &[LayoutDef],
+    handlers: &[HandlerDesc],
+) -> BTreeSet<Sym> {
+    let claims = funcs.values().any(|f| f.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
+    if !claims {
+        return BTreeSet::new();
+    }
+    let closure_sig = |l: Layout| match layouts.get(l.index()).map(|d| &d.kind) {
+        Some(LayoutKind::Runtime(RtObj::Closure(cs))) => Some(*cs),
+        _ => None,
+    };
+    // Closure thunks by signature, continuation signatures, function values.
+    let mut thunks: BTreeMap<Sig, BTreeSet<Sym>> = BTreeMap::new();
+    let mut cont_sigs: BTreeSet<Sig> = BTreeSet::new();
+    let mut fn_values: BTreeSet<Sym> = BTreeSet::new();
+    for fun in funcs.values() {
+        for b in &fun.blocks {
+            for (_, op, _) in &b.insts {
+                match op {
+                    Op::MakeClosure { clo, code, .. } => {
+                        if let Some(cs) = closure_sig(*clo) {
+                            thunks.entry(cs).or_default().insert(code.clone());
+                        }
+                        fn_values.insert(code.clone());
+                    }
+                    Op::FnRef(s) => {
+                        fn_values.insert(s.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if let Term::ClaimYield { arms, .. } = &b.end.0 {
+                for (_, _, (ab, _)) in arms {
+                    for p in &fun.blocks[ab.index()].params {
+                        if let Rep::Ref(l) = fun.vals[p.index()].rep {
+                            if let Some(cs) = closure_sig(l) {
+                                cont_sigs.insert(cs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut y: BTreeSet<Sym> = BTreeSet::new();
+    loop {
+        let before = y.len();
+        let target_yields = |t: &Target, y: &BTreeSet<Sym>| -> bool {
+            match t {
+                Target::Direct(g) => y.contains(g),
+                Target::Extern(_) => false,
+                Target::Closure(_, cs) => {
+                    cont_sigs.contains(cs) || thunks.get(cs).is_some_and(|ts| ts.iter().any(|t| y.contains(t)))
+                }
+                Target::Indirect(..) => fn_values.iter().any(|s| y.contains(s)),
+                Target::Prim(p) => primitive(*p).is_some_and(|pr| pr.sig.status.abort) && !y.is_empty(),
+            }
+        };
+        for (name, fun) in funcs {
+            if y.contains(name) {
+                continue;
+            }
+            let yields = fun.blocks.iter().any(|b| {
+                b.insts.iter().any(|(_, op, _)| match op {
+                    Op::YieldStart { .. } => true,
+                    Op::Call(t, _) => target_yields(t, &y),
+                    _ => false,
+                }) || match &b.end.0 {
+                    Term::Invoke { callee, .. } | Term::TailCall(callee, _) => target_yields(callee, &y),
+                    Term::Perform { label, op_idx, .. } => handlers.iter().any(|h| {
+                        h.label.effect == label.effect
+                            && h.clauses.get(*op_idx as usize).is_some_and(|c| y.contains(c))
+                    }),
+                    _ => false,
+                }
+            });
+            if yields {
+                y.insert(name.clone());
+            }
+        }
+        if y.len() == before {
+            return y;
+        }
+    }
 }
 
 /// Evidence passed around a loop must be one the caller of the whole loop
@@ -287,7 +388,12 @@ pub struct LoopReport {
 }
 
 /// Turns self and mutual direct tail calls into loops (see the module docs).
-pub fn form_tail_loops(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signature]) -> LoopReport {
+pub fn form_tail_loops(
+    funcs: &mut BTreeMap<Sym, Fun>,
+    sigs: &[Signature],
+    layouts: &[LayoutDef],
+    handlers: &[HandlerDesc],
+) -> LoopReport {
     let names: Vec<Sym> = funcs.keys().cloned().collect();
     let mut sites: BTreeMap<Sym, Vec<TailSite>> = BTreeMap::new();
     let mut graph: BTreeMap<Sym, BTreeSet<Sym>> = BTreeMap::new();
@@ -312,7 +418,7 @@ pub fn form_tail_loops(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signature]) -> Lo
     let mut report = LoopReport::default();
     let mut comps: Vec<Vec<Sym>> = Vec::new();
     let mut tramp: Vec<Vec<Sym>> = Vec::new();
-    let yield_program = funcs.values().any(|f| f.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
+    let yielding = yielding_funcs(funcs, layouts, handlers);
     for comp in sccs(&names, &graph) {
         let cyclic = comp.len() > 1 || graph.get(&comp[0]).is_some_and(|e| e.contains(&comp[0]));
         if !cyclic {
@@ -340,7 +446,7 @@ pub fn form_tail_loops(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signature]) -> Lo
                 let s = &sigs[f.sig.index()];
                 s.params.len() <= TAIL_REQ_MAX_ARGS
                     && s.params.iter().all(|p| word_packable(p.rep) && p.mode != Mode::Borrowed)
-                    && !(yield_program && needs_frames(sigs, f))
+                    && !needs_frames(sigs, f, &yielding, m)
                     && sites[m].iter().filter(|st| matches!(&st.callee, Target::Direct(g) if members.contains(g))).all(|st| hoist_ok(f, &st.callee, &st.args, &st.hoist))
             });
             if fits {
@@ -1084,8 +1190,10 @@ pub fn word_packable(rep: Rep) -> bool {
 }
 
 /// Most arguments a tail request carries (the emitted request is sized to
-/// the program's widest one; rc2 Fable H5: no longer 8).
-pub const TAIL_REQ_MAX_ARGS: usize = 64;
+/// the program's widest one; rc2 Fable H5: no longer 8). rc3 (Fable M2):
+/// 64 user arguments plus the hidden evidence parameter of an effectful
+/// step, so the documented limit of 64 arguments holds.
+pub const TAIL_REQ_MAX_ARGS: usize = 65;
 
 /// Turns tail calls through closures into `TailCall(Closure(..))` (an owned
 /// closure is consumed by it: the C driver drops it once the callee has

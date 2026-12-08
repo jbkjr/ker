@@ -2061,3 +2061,113 @@ fn rc4_handler_state_unwinding_matrix_zero_divergences() {
         assert_eq!(got, Some(want), "{name}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// v0.3-rc3: Fable's rc2 re-audit (H3, L1, H4).
+
+/// A library with nullary constructor results (immortal values), a list
+/// export, and a small `add` next to a large unrelated private function.
+fn rc3_handle_lib() -> String {
+    let mut src = String::from(
+        "use std::list::{List, Cons, Nil}\n\ntype Tree = Leaf | Node(Tree, Int, Tree)\n\n\
+         fn upto(n: Int, acc: List[Int]) -> List[Int] {\n  if n == 0 { acc } else { upto(n - 1, Cons(n, acc)) }\n}\n\
+         pub fn mk_list(n: Int) -> List[Int] {\n  upto(n, Nil)\n}\n\
+         pub fn hsum(xs: List[Int]) -> Int {\n  match xs { Nil => 0, Cons(x, r) => x + hsum(r) }\n}\n\
+         pub fn mk_tree(n: Int) -> Tree {\n  if n == 0 { Leaf } else { Node(Leaf, n, Leaf) }\n}\n\
+         pub fn mk_opt(n: Int) -> Option[Int] {\n  if n == 0 { None } else { Some(n) }\n}\n\
+         pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n\n\
+         effect Ask { ctl ask(x: Int) -> Int }\n\nfn big() -> Int {\n  var t = 0\n",
+    );
+    for i in 0..150 {
+        src.push_str(&format!("  t += handle {{ ask({i}) + ask({}) }} {{ ask(x) => {{ let v = resume(x * 2); v + 1 }} }}\n", i + 1));
+    }
+    src.push_str("  t\n}\n");
+    src
+}
+
+const RC3_HANDLE_DRIVER: &str = r#"#include "rc3h.h"
+#include <pthread.h>
+#include <stdio.h>
+static int add_ok = 0;
+static void *add_thread(void *arg) {
+    (void)arg;
+    KtCtx *c = kt_ctx_new();
+    int64_t o = 0;
+    add_ok = c && kt_export_add(c, 20, 22, &o) == KT_STATUS_OK && o == 42;
+    kt_ctx_free(c);
+    return NULL;
+}
+int main(void) {
+    KtCtx *c = kt_ctx_new(), *d = kt_ctx_new();
+    KtOpaqueHandle *t1 = NULL, *t2 = NULL, *p = NULL, *nil = NULL, *xs = NULL;
+    int64_t o = 0;
+    uint32_t code = 0;
+    if (!c || !d) return 2;
+    /* nullary results drop cleanly, once per time they were returned */
+    if (kt_export_mk_tree(c, 0, &t1) != KT_STATUS_OK || kt_export_mk_tree(c, 0, &t2) != KT_STATUS_OK) return 3;
+    if (kt_export_mk_opt(c, 0, &p) != KT_STATUS_OK || !p) return 4;
+    if (kt_handle_drop(c, t1) != KT_STATUS_OK || kt_handle_drop(c, t2) != KT_STATUS_OK) return 5;
+    if (kt_handle_drop(c, p) != KT_STATUS_OK || kt_ctx_poisoned(c)) return 6;
+    /* a live list still works after its Nil siblings were dropped */
+    if (kt_export_mk_list(c, 4, &xs) != KT_STATUS_OK || kt_export_hsum(c, xs, &o) != KT_STATUS_OK || o != 10) return 7;
+    if (kt_handle_drop(c, xs) != KT_STATUS_OK) return 8;
+    /* a third drop of a twice-returned Leaf traps */
+    if (kt_handle_drop(c, t1) != KT_STATUS_TRAP || !kt_ctx_poisoned(c)) return 9;
+    kt_ctx_error(c, &code, NULL, NULL);
+    if (code != 3U) { printf("drop code %u\n", code); return 10; } /* KT_ERR_INVALID */
+    kt_ctx_free(c);
+    /* a nullary result from one context is rejected by another */
+    c = kt_ctx_new();
+    if (!c || kt_export_mk_list(c, 0, &nil) != KT_STATUS_OK) return 11;
+    if (kt_export_hsum(d, nil, &o) != KT_STATUS_TRAP || !kt_ctx_poisoned(d)) return 12;
+    if (kt_ctx_poisoned(c) || kt_export_hsum(c, nil, &o) != KT_STATUS_OK || o != 0) return 13;
+    if (kt_handle_drop(c, nil) != KT_STATUS_OK) return 14;
+    kt_ctx_free(c);
+    kt_ctx_free(d);
+    /* `add` needs only its own stack, not the large private function's */
+    pthread_attr_t at;
+    pthread_t th;
+    if (pthread_attr_init(&at) || pthread_attr_setstacksize(&at, 512 * 1024)) return 15;
+    if (pthread_create(&th, &at, add_thread, NULL) || pthread_join(th, NULL) || !add_ok) return 16;
+    pthread_attr_destroy(&at);
+    puts("C_RC3_HANDLES_OK");
+    return 0;
+}
+"#;
+
+const RC3_HANDLE_PY: &str = r#"
+import sys, threading
+sys.path.insert(0, sys.argv[1])
+import rc3h
+with rc3h.KerContext() as a, rc3h.KerContext() as b:
+    for _ in range(3):
+        rc3h_leaf = a.mk_tree(0)
+        rc3h_leaf.close()
+        a.mk_opt(0).close()
+    nil = a.mk_list(0)
+    assert a.hsum(nil) == 0 and a.hsum(a.mk_list(3)) == 6
+    nil.close()
+    assert not a.poisoned and not b.poisoned
+res = []
+def run():
+    with rc3h.KerContext() as c:
+        res.append(c.add(20, 22))
+threading.stack_size(512 * 1024)
+t = threading.Thread(target=run)
+t.start(); t.join()
+assert res == [42], res
+print("PY_RC3_HANDLES_OK")
+"#;
+
+/// Fable rc2 H3/L1: a nullary constructor result (an immortal value) drops
+/// with status OK once per time it was returned, a further drop traps, and
+/// another context rejects it. H4: a small export runs on a 512 KiB host
+/// thread even though the library holds a large unrelated function.
+#[test]
+fn rc3_immortal_handles_and_per_export_stack_c_and_python() {
+    let t = Temp::new("rc3h");
+    let (_, _, gen) = shared_lib(&t, "rc3h", &rc3_handle_lib());
+    let (out, _) = run_c_host(&t, "rc3h_driver", &gen, &[("rc3h_driver.c", RC3_HANDLE_DRIVER)]);
+    assert!(out.contains("C_RC3_HANDLES_OK"), "{out}");
+    assert!(run_python(&t, "python rc3h", RC3_HANDLE_PY).contains("PY_RC3_HANDLES_OK"));
+}

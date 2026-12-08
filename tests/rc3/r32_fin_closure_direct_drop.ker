@@ -1,0 +1,10 @@
+effect O { ctl op(x: Int) -> Int }
+
+fn main() ! Console {
+  let g = fn() { println("fin") }
+  let r = handle { op(1) + 1 } {
+    op(x) => if x == 2 { 0 - 1 } else { resume(x) },
+    finally => g(),
+  }
+  println(show(r))
+}

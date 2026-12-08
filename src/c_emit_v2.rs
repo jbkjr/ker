@@ -1021,6 +1021,9 @@ struct Emitter<'a> {
     /// The largest single generated frame bound (`KT_STACK_MAX_FRAME`): the
     /// stack margin never shrinks below it plus the runtime pad.
     max_frame: u64,
+    /// rc3 (Fable H4): each emitted function's frame bound, so a shared
+    /// export's margin counts only what it can reach.
+    frame_of: BTreeMap<Sym, u64>,
     /// Serial for the labels of forced basic-block boundaries.
     cut_serial: usize,
     /// Straight-line statements since the last basic-block boundary.
@@ -1031,6 +1034,10 @@ struct Emitter<'a> {
     /// v0.3: some handler claims yields (`Term::ClaimYield`), so functions
     /// that may see one pass save continuation frames.
     yield_program: bool,
+    /// v0.3 rc3: the functions a yield may be raised in or pass out of
+    /// (`crate::tco::yielding_funcs`); only those (and claiming handlers)
+    /// keep continuation frames.
+    yielding: BTreeSet<Sym>,
     /// Closure signatures continuations are called through (`KT_D_CONT`).
     cont_sigs: BTreeSet<Sig>,
     /// The frame sites of the function being emitted, with its index.
@@ -1193,7 +1200,8 @@ impl<'a> Emitter<'a> {
 
         let (sig_order, cyclic_sigs) = compute_sig_order(lir);
         let pod_order = compute_pod_order(lir);
-        let (tail_bounce, tail_clo_sigs) = compute_tail_bounce(lir, yield_program);
+        let yielding = crate::tco::yielding_funcs(&lir.funcs, &lir.layouts, &lir.handlers);
+        let (tail_bounce, tail_clo_sigs) = compute_tail_bounce(lir, &yielding);
 
         Self {
             lir,
@@ -1213,10 +1221,12 @@ impl<'a> Emitter<'a> {
             closure_envs,
             stack_extra: 0,
             max_frame: 0,
+            frame_of: BTreeMap::new(),
             cut_serial: 0,
             run: 0,
             handler_caps: collect_handler_caps(lir),
             yield_program,
+            yielding,
             cont_sigs,
             frames: None,
             cur_block: 0,
@@ -2849,7 +2859,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 _ => None,
             })
             .collect();
-        let frames = if self.yield_program && needs_frames(self.lir, fun) {
+        let frames = if self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym) {
             Some(analyze_frames(self.lir, fun, &own_prompts)?)
         } else {
             None
@@ -2857,7 +2867,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         // v0.3 tail recursion modulo cons: the body runs as a loop that
         // writes each recursive result through `*kt_holep`; a wrapper under
         // the function's own name owns the result under construction.
-        let trmc_sites = if frames.is_none() {
+        // A trampoline step gives its loop sites up (`compute_tail_bounce`).
+        let trmc_sites = if frames.is_none() && !self.tail_bounce.contains(sym) {
             crate::tco::emitter_loop_sites(fun, sym, &self.lir.sigs, &self.lir.layouts)
         } else {
             vec![]
@@ -3102,6 +3113,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let frame = frame_bytes(self.out.len() - body_start, structs);
         self.stack_extra = self.stack_extra.saturating_add(frame).min(MAX_STACK_EXTRA);
         self.max_frame = self.max_frame.max(frame).min(MAX_STACK_EXTRA);
+        self.frame_of.insert(sym.clone(), frame);
         let check = if check_stack { format!("\n    KT_STACK_CHECK(kt_ctx, {frame}U);") } else { String::new() };
         self.out.insert_str(body_start, &format!(" /* frame <= {frame} */\n    (void)kt_ctx;{check}"));
         if let Some(ff) = &frames {
@@ -5165,21 +5177,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     }
 
     /// C condition (true = valid) for a non-NULL opaque handle `p` of
-    /// layout `l`: one of the layout's immortal singletons, or a live heap
-    /// object of this context; then its descriptor must match.
+    /// layout `l`: a live heap object of this context, or an immortal
+    /// singleton this context handed out and the host has not dropped
+    /// (rc3: `kt_handle_valid`, so another context's handle is rejected);
+    /// then its descriptor must match.
     fn handle_checks(&self, l: Layout, p: &str) -> Result<(String, String), Vec<String>> {
-        let immortals: Vec<String> = self
-            .immortal_singletons
-            .iter()
-            .filter(|(k, _)| *k == l)
-            .map(|(k, tag)| format!("{p} == &kt_immortal_{}_{tag}.h", k.0))
-            .collect();
-        let owned = if immortals.is_empty() {
-            format!("kt_ctx_owns_header(kt_ctx, {p})")
-        } else {
-            format!("({} || kt_ctx_owns_header(kt_ctx, {p}))", immortals.join(" || "))
-        };
-        Ok((owned, self.desc_mismatch(l, p)?))
+        Ok((format!("kt_handle_valid(kt_ctx, {p})"), self.desc_mismatch(l, p)?))
     }
 
     /// Shared-library exports with the `bindgen` ABI:
@@ -5348,7 +5351,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         // The host owns every handle it receives (kt_handle_drop).
                         self.out.push_str("    if (kt_f->has_out) kt_retain(kt_ctx, kt_r);\n");
                     }
-                    self.out.push_str("    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;\n");
+                    // rc3 (Fable H3/L1): record an immortal handle so the
+                    // host can drop it once, here only.
+                    self.out.push_str(
+                        "    if (kt_f->has_out) kt_handle_issue(kt_ctx, kt_r);\n    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;\n",
+                    );
                 }
                 AbiTy::Dual => {
                     let (a, b) = self.dual_members(sig.result.rep);
@@ -5374,9 +5381,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             if rty != AbiTy::Unit {
                 self.out.push_str("    kt_frame.has_out = (kt_out != NULL);\n");
             }
+            let (stack_sum, stack_max) = self.export_stack(&sym);
             let _ = writeln!(
                 self.out,
-                "    int32_t kt_st = kt_ctx_run_margin(kt_ctx, {thunk}, &kt_frame, KT_STACK_MARGIN, KT_STACK_MIN_MARGIN);"
+                "    int32_t kt_st = kt_ctx_run_margin(kt_ctx, {thunk}, &kt_frame, KT_EXPORT_MARGIN({stack_sum}U), KT_EXPORT_MIN_MARGIN({stack_max}U));"
             );
             if rty != AbiTy::Unit {
                 self.out.push_str("    if (kt_st == K_OK && kt_out) {\n        *kt_out = kt_frame.out;\n    }\n");
@@ -5384,6 +5392,102 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             self.out.push_str("    return kt_st;\n}\n\n");
         }
         Ok(())
+    }
+
+    /// rc3 (Fable H4): the stack an export of a shared library needs below
+    /// its limit, as `(sum, max)` of the frame bounds of the functions it
+    /// can reach (its `KT_STACK_EXTRA` and `KT_STACK_MAX_FRAME`), so an
+    /// unrelated large function (say `main`) does not inflate it. Reached:
+    /// direct calls, the clauses of every handler of an effect it performs,
+    /// finalizers, closures and function values it makes, and every global
+    /// initializer. A call through a closure or function pointer reaches
+    /// every thunk of its signature (a closure may come back from the host
+    /// as a handle) or every function value; resuming a continuation may run
+    /// any frame function, so it counts the whole library.
+    fn export_stack(&self, root: &Sym) -> (u64, u64) {
+        let lir = self.lir;
+        let mut thunks: BTreeMap<Sig, BTreeSet<&Sym>> = BTreeMap::new();
+        let mut fn_values: BTreeSet<&Sym> = BTreeSet::new();
+        for fun in lir.funcs.values() {
+            for b in &fun.blocks {
+                for (_, op, _) in &b.insts {
+                    match op {
+                        Op::MakeClosure { clo, code, .. } => {
+                            if let LayoutKind::Runtime(RtObj::Closure(cs)) = lir.layouts[clo.index()].kind {
+                                thunks.entry(cs).or_default().insert(code);
+                            }
+                            fn_values.insert(code);
+                        }
+                        Op::FnRef(s) => {
+                            fn_values.insert(s);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let whole = (self.stack_extra, self.max_frame);
+        let mut seen: BTreeSet<Sym> = BTreeSet::new();
+        let mut stack: Vec<Sym> = vec![root.clone()];
+        stack.extend(lir.globals.iter().map(|g| g.init.clone()));
+        let target = |t: &Target, stack: &mut Vec<Sym>| -> bool {
+            match t {
+                Target::Direct(g) => stack.push(g.clone()),
+                Target::Closure(_, cs) => {
+                    if self.cont_sigs.contains(cs) {
+                        return false;
+                    }
+                    stack.extend(thunks.get(cs).into_iter().flatten().map(|s| (*s).clone()));
+                }
+                Target::Indirect(..) => stack.extend(fn_values.iter().map(|s| (*s).clone())),
+                Target::Extern(_) | Target::Prim(_) => {}
+            }
+            true
+        };
+        while let Some(s) = stack.pop() {
+            if seen.contains(&s) {
+                continue;
+            }
+            let Some(fun) = lir.funcs.get(&s) else { continue };
+            seen.insert(s);
+            for b in &fun.blocks {
+                for (_, op, _) in &b.insts {
+                    let ok = match op {
+                        Op::Call(t, _) | Op::ArmFinally(_, t, _) => target(t, &mut stack),
+                        Op::MakeClosure { code, .. } => {
+                            stack.push(code.clone());
+                            true
+                        }
+                        Op::FnRef(g) | Op::TapePush { post: g, .. } => {
+                            stack.push(g.clone());
+                            true
+                        }
+                        _ => true,
+                    };
+                    if !ok {
+                        return whole;
+                    }
+                }
+                let ok = match &b.end.0 {
+                    Term::Invoke { callee, .. } | Term::TailCall(callee, _) => target(callee, &mut stack),
+                    Term::Perform { label, .. } => {
+                        for h in &lir.handlers {
+                            if h.label.effect == label.effect {
+                                stack.extend(h.clauses.iter().cloned());
+                            }
+                        }
+                        true
+                    }
+                    _ => true,
+                };
+                if !ok {
+                    return whole;
+                }
+            }
+        }
+        let frames = seen.iter().filter_map(|s| self.frame_of.get(s).copied());
+        let (sum, max) = frames.fold((0u64, 0u64), |(a, m), f| (a.saturating_add(f), m.max(f)));
+        (sum.min(MAX_STACK_EXTRA), max.min(MAX_STACK_EXTRA))
     }
 
     /// The stack-guard policy shared by executables and shared libraries:
@@ -5420,6 +5524,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
 #define KT_STACK_MIN_MARGIN ((size_t)KT_STACK_MAX_FRAME + ((size_t)128 << 10))
 #endif
 #define KT_STACK_MARGIN (((size_t)1 << 20) + KT_STACK_PAD + (size_t)KT_STACK_EXTRA)
+/* rc3: a shared-library export keeps the margin of what it can reach. */
+#define KT_EXPORT_MARGIN(extra) (((size_t)1 << 20) + KT_STACK_PAD + (size_t)(extra))
+#ifdef KT_STACK_ASAN
+#define KT_EXPORT_MIN_MARGIN(mf) (2 * (size_t)(mf) + ((size_t)192 << 10))
+#else
+#define KT_EXPORT_MIN_MARGIN(mf) ((size_t)(mf) + ((size_t)128 << 10))
+#endif
 
 "#
         );
@@ -6080,12 +6191,21 @@ impl Emitter<'_> {
             } else {
                 format!("kt_unwind_{fn_idx}")
             };
-            let flags = if site.prompts.is_empty() {
-                "(uint32_t)KT_FRAME_FLAG_CANCEL"
-            } else if site.prompts.iter().any(|(p, _)| fin_prompts.contains(p)) {
-                "(uint32_t)(KT_FRAME_FLAG_PROMPT | KT_FRAME_FLAG_FINALLY | KT_FRAME_FLAG_CANCEL)"
+            let mut flag_names: Vec<&str> = Vec::new();
+            if !site.prompts.is_empty() {
+                flag_names.push("KT_FRAME_FLAG_PROMPT");
+                if site.prompts.iter().any(|(p, _)| fin_prompts.contains(p)) {
+                    flag_names.push("KT_FRAME_FLAG_FINALLY");
+                }
+            }
+            flag_names.push("KT_FRAME_FLAG_CANCEL");
+            if site.owns_cont {
+                flag_names.push("KT_FRAME_FLAG_OWNS_CONT");
+            }
+            let flags = if flag_names.len() == 1 {
+                format!("(uint32_t){}", flag_names[0])
             } else {
-                "(uint32_t)(KT_FRAME_FLAG_PROMPT | KT_FRAME_FLAG_CANCEL)"
+                format!("(uint32_t)({})", flag_names.join(" | "))
             };
             let pl_ty = format!("KtFr_{fn_idx}_{i}");
             // ---- suspension
@@ -6500,6 +6620,11 @@ struct FrameSite {
     replay: Vec<(usize, usize)>,
     /// The entry evidence parameter (rebound to the resume evidence).
     entry_ev: Option<V>,
+    /// A clause's own detached continuation is saved in the frame: it may
+    /// still owe `finally` hooks that only its clause's end runs, so a
+    /// cancelled chain holding this frame must be resumed in cancel mode,
+    /// never just dropped (`KT_FRAME_FLAG_OWNS_CONT`).
+    owns_cont: bool,
 }
 
 /// The yield sites of a frame function.
@@ -6586,8 +6711,8 @@ pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
     if lir.tco.is_empty() {
         return Vec::new();
     }
-    let yield_program = lir.funcs.values().any(|f| f.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
-    let (bounce, _) = compute_tail_bounce(lir, yield_program);
+    let yielding = crate::tco::yielding_funcs(&lir.funcs, &lir.layouts, &lir.handlers);
+    let (bounce, _) = compute_tail_bounce(lir, &yielding);
     let callees = |fun: &Fun| -> BTreeSet<Sym> {
         let mut out = BTreeSet::new();
         for b in &fun.blocks {
@@ -6621,7 +6746,12 @@ pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
         let Some(fun) = lir.funcs.get(f) else { continue };
         let from_f = reach(f);
         let cycle = |g: &Sym| from_f.contains(g) && reach(g).contains(f);
-        let looped = crate::tco::emitter_loop_sites(fun, f, &lir.sigs, &lir.layouts);
+        // A trampoline step keeps no loop sites (see `emit_function`).
+        let looped = if bounce.contains(f) {
+            Vec::new()
+        } else {
+            crate::tco::emitter_loop_sites(fun, f, &lir.sigs, &lir.layouts)
+        };
         let covered = |b: usize, inst: Option<usize>| looped.iter().any(|s| s.block.index() == b && s.inst == inst);
         let mut why: Option<String> = None;
         for (bi, b) in fun.blocks.iter().enumerate() {
@@ -6636,7 +6766,9 @@ pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
                 Term::Invoke { callee: Target::Direct(g), .. } if cycle(g) && !covered(bi, None) => {
                     why.get_or_insert_with(|| "a recursive call was not compiled as a loop".into());
                 }
-                Term::TailCall(Target::Direct(g), _) if cycle(g) && !bounce.contains(f) => {
+                // rc3 (Fable H1): a tail request needs both ends in the
+                // trampoline; a callee outside it is a plain C call.
+                Term::TailCall(Target::Direct(g), _) if cycle(g) && !(bounce.contains(f) && bounce.contains(g)) => {
                     why.get_or_insert_with(|| "a recursive tail call could not be compiled as a loop or a trampoline step".into());
                 }
                 _ => {}
@@ -6649,47 +6781,94 @@ pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
     out
 }
 
-fn compute_tail_bounce(lir: &Lir, yield_program: bool) -> (BTreeSet<Sym>, BTreeSet<Sig>) {
+fn compute_tail_bounce(lir: &Lir, yielding: &BTreeSet<Sym>) -> (BTreeSet<Sym>, BTreeSet<Sig>) {
     let packs = |reps: &mut dyn Iterator<Item = Rep>| -> bool {
         let reps: Vec<Rep> = reps.collect();
         reps.len() <= crate::tco::TAIL_REQ_MAX_ARGS && reps.iter().all(|r| crate::tco::word_packable(*r))
     };
-    let candidate = |sym: &Sym, fun: &Fun| -> bool {
+    let fits = |sym: &Sym, fun: &Fun| -> bool {
         let sig = &lir.sigs[fun.sig.index()];
-        !(yield_program && needs_frames(lir, fun))
-            && crate::tco::emitter_loop_sites(fun, sym, &lir.sigs, &lir.layouts).is_empty()
-            && packs(&mut sig.params.iter().map(|p| p.rep))
+        !needs_frames(lir, fun, yielding, sym) && packs(&mut sig.params.iter().map(|p| p.rep))
     };
     let clo_ok = |cs: &Sig| packs(&mut lir.sigs[cs.index()].params.iter().map(|p| p.rep));
-    let cands: BTreeSet<Sym> = lir.funcs.iter().filter(|(s, f)| candidate(s, f)).map(|(s, _)| s.clone()).collect();
+    // Plain candidates have no loop sites of their own. A function with
+    // loop sites (a TRMC or unique-parameter self loop) joins only a direct
+    // tail cycle through an `@tco` function, and then gives its loop sites
+    // up (rc3, Fable H1: the cycle's guarantee wins over a self loop).
+    let mut cands: BTreeSet<Sym> = BTreeSet::new();
+    let mut loopers: BTreeSet<Sym> = BTreeSet::new();
+    for (s, f) in &lir.funcs {
+        if !fits(s, f) {
+            continue;
+        }
+        if crate::tco::emitter_loop_sites(f, s, &lir.sigs, &lir.layouts).is_empty() {
+            cands.insert(s.clone());
+        } else {
+            loopers.insert(s.clone());
+        }
+    }
     let mut set: BTreeSet<Sym> = BTreeSet::new();
     let mut clo_sigs = BTreeSet::new();
     // A cycle of direct tail calls (a component `form_tail_loops` left
     // unmerged) runs through the trampoline: seed its members.
-    let direct: BTreeMap<&Sym, BTreeSet<&Sym>> = cands
+    let all: BTreeSet<&Sym> = cands.iter().chain(loopers.iter()).collect();
+    let direct: BTreeMap<&Sym, BTreeSet<&Sym>> = all
         .iter()
-        .map(|s| {
+        .map(|&s| {
             let gs = lir.funcs[s]
                 .blocks
                 .iter()
                 .filter_map(|b| match &b.end.0 {
-                    Term::TailCall(Target::Direct(g), _) if cands.contains(g) => Some(g),
+                    Term::TailCall(Target::Direct(g), _) if all.contains(g) => Some(g),
                     _ => None,
                 })
                 .collect();
             (s, gs)
         })
         .collect();
-    for s in &cands {
-        let mut seen: BTreeSet<&Sym> = BTreeSet::new();
-        let mut stack: Vec<&Sym> = direct[s].iter().copied().collect();
-        while let Some(g) = stack.pop() {
-            if seen.insert(g) {
-                stack.extend(direct[g].iter().copied());
+    let reach: BTreeMap<&Sym, BTreeSet<&Sym>> = all
+        .iter()
+        .map(|&s| {
+            let mut seen: BTreeSet<&Sym> = BTreeSet::new();
+            let mut stack: Vec<&Sym> = direct[s].iter().copied().collect();
+            while let Some(g) = stack.pop() {
+                if seen.insert(g) {
+                    stack.extend(direct[g].iter().copied());
+                }
             }
+            (s, seen)
+        })
+        .collect();
+    for &s in &all {
+        if !reach[s].contains(s) {
+            continue;
         }
-        if seen.contains(s) {
+        let tco_cycle = || reach[s].iter().any(|g| lir.tco.contains(*g) && reach[g].contains(s));
+        if cands.contains(s) || tco_cycle() {
             set.insert(s.clone());
+        }
+    }
+    // A looper left out cuts its cycle: members reached only through it
+    // are no longer in a trampolined cycle.
+    loop {
+        let before = set.len();
+        let keep: BTreeSet<Sym> = set
+            .iter()
+            .filter(|s| {
+                let mut seen: BTreeSet<&Sym> = BTreeSet::new();
+                let mut stack: Vec<&Sym> = direct[*s].iter().copied().filter(|g| set.contains(*g)).collect();
+                while let Some(g) = stack.pop() {
+                    if seen.insert(g) {
+                        stack.extend(direct[g].iter().copied().filter(|h| set.contains(*h)));
+                    }
+                }
+                seen.contains(*s) || cands.contains(*s)
+            })
+            .cloned()
+            .collect();
+        set = keep;
+        if set.len() == before {
+            break;
         }
     }
     for s in &cands {
@@ -6722,17 +6901,13 @@ fn compute_tail_bounce(lir: &Lir, yield_program: bool) -> (BTreeSet<Sym>, BTreeS
     (set, clo_sigs)
 }
 
-fn needs_frames(lir: &Lir, fun: &Fun) -> bool {
+fn needs_frames(lir: &Lir, fun: &Fun, yielding: &BTreeSet<Sym>, me: &Sym) -> bool {
     // A function suspends when a yield can pass through it: either it can
-    // abort (the yield escapes to a caller's handler) or it claims yields of
-    // its own prompt (a handler whose `abort` status is fully discharged
-    // still captures its own body's frame into the continuation).
-    (lir.sigs[fun.sig.index()].status.abort
-        || fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })))
-        && fun
-            .blocks
-            .iter()
-            .any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
+    // abort and one of its calls may yield (the yield escapes to a caller's
+    // handler), or it claims yields of its own prompt (a handler whose
+    // `abort` status is fully discharged still captures its own body's
+    // frame into the continuation).
+    crate::tco::needs_frames(&lir.sigs, fun, yielding, me)
 }
 
 fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<FrameFn, Vec<String>> {
@@ -6828,6 +7003,7 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
             claims.insert(*prompt, bi);
         }
     }
+    let clause_conts = clause_cont_values(lir, fun);
     let mut out = FrameFn {
         sites: Vec::new(),
         site_of_block: BTreeMap::new(),
@@ -6881,6 +7057,7 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
                 .find(|a| fun.vals[a.index()].rep == Rep::Evidence),
             replay: Vec::new(),
             entry_ev: None,
+            owns_cont: false,
         };
         let mut ev_needed: Vec<V> = Vec::new();
         for &v in &across {
@@ -6892,6 +7069,7 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
                 _ => site.saved.push(v),
             }
         }
+        site.owns_cont = site.saved.iter().any(|v| clause_conts.contains(v));
         ev_needed.extend(site.ev_arg);
         let mut replay: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
         for &(p, _) in &prompts {
@@ -6961,6 +7139,66 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
         out.sites.push(site);
     }
     Ok(out)
+}
+
+/// The values of `fun` that hold (an alias of) a continuation claimed by one
+/// of its `ClaimYield` arms: the arm's implicit `k` parameter, the operand of
+/// every `ContClauseEnd`, and whatever `Dup`, `Borrow` or a block edge passes
+/// them on to. Such a value is live until its clause ends.
+fn clause_cont_values(lir: &Lir, fun: &Fun) -> BTreeSet<V> {
+    let mut conts: BTreeSet<V> = BTreeSet::new();
+    for blk in &fun.blocks {
+        for (_, op, _) in &blk.insts {
+            if let Op::ContClauseEnd(k, _, _) = op {
+                conts.insert(*k);
+            }
+        }
+        if let Term::ClaimYield { prompt, arms, .. } = &blk.end.0 {
+            let stateful = fun.blocks.iter().flat_map(|b| b.insts.iter()).any(|(_, op, _)| {
+                matches!(op, Op::PushPrompt { prompt: p, handler, .. }
+                    if p == prompt && lir.handlers[handler.index()].state.is_some())
+            });
+            for (_, _, edge) in arms {
+                let params = &fun.blocks[edge.0.index()].params;
+                let implicit = params.len().saturating_sub(edge.1.len());
+                if let Some(ix) = implicit.checked_sub(1 + usize::from(stateful)) {
+                    conts.insert(params[ix]);
+                }
+            }
+        }
+    }
+    if conts.is_empty() {
+        return conts;
+    }
+    loop {
+        let before = conts.len();
+        for blk in &fun.blocks {
+            for (outs, op, _) in &blk.insts {
+                if let Op::Dup(v) | Op::Borrow(v) = op {
+                    if conts.contains(v) {
+                        conts.extend(outs.iter().copied());
+                    } else if outs.iter().any(|o| conts.contains(o)) {
+                        conts.insert(*v);
+                    }
+                }
+            }
+            for e in term_edges(&blk.end.0) {
+                let params = &fun.blocks[e.0.index()].params;
+                let off = params.len().saturating_sub(e.1.len());
+                for (i, a) in e.1.iter().enumerate() {
+                    let p = params[off + i];
+                    if conts.contains(a) {
+                        conts.insert(p);
+                    } else if conts.contains(&p) {
+                        conts.insert(*a);
+                    }
+                }
+            }
+        }
+        if conts.len() == before {
+            return conts;
+        }
+    }
 }
 
 /// Every successor block of a terminator.

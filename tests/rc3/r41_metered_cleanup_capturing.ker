@@ -1,0 +1,22 @@
+effect Tick { tick() -> Unit }
+effect Ask { ctl ask() -> Int }
+
+fn metered(body: () -> a ! {Tick | e}, cleanup: (Int) -> Unit ! e) -> a ! e where OneShot[e] {
+  handle body() state n: Int = 0 {
+    return(x) => x,
+    tick() => {
+      n += 1
+      resume()
+    }
+    finally => cleanup(n),
+  }
+}
+
+fn main() ! Console {
+  let r = handle {
+    metered(fn() { tick(); let a = ask(); tick(); a }, fn(n) { println("cleanup {n}") })
+  } {
+    ask() => { println("asked"); let k = 2; if k == 2 { 0 - 1 } else { resume(k) } },
+  }
+  println(show(r))
+}

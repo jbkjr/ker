@@ -228,6 +228,7 @@ void kt_ctx_free(KtCtx *c) {
         }
         free(c->globals); c->globals=NULL; c->nglobals=0;
     }
+    free(c->imm_handles);
     kt_resource_drain(c); bulk_free(c); free(c->slab); free(c);
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
@@ -358,6 +359,8 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
         c->finalizer_boundary=NULL; c->finalizer_trapped=0; c->deferred_trap=(KtError){0};
         free(c->globals); c->globals=NULL; c->nglobals=0;
         kt_resource_drain(c); bulk_free(c);
+        /* Issued handles went with the heap: none is valid after a trap. */
+        free(c->imm_handles); c->imm_handles=NULL; c->imm_handles_len=c->imm_handles_cap=0;
         c->prompts=NULL; c->abort=(KtAbort){0};
         /* Suspended frames and continuations went with the heap: none of
          * their unwind hooks (user finally code) runs after a trap. */
@@ -515,10 +518,39 @@ int kt_ctx_owns_header(const KtCtx *c,const KtHeader *h) {
     if (!b || !b->live || b->token) return 0;
     return atomic_load_explicit(&h->rc,memory_order_relaxed)>0;
 }
+struct KtImmHandle { const KtHeader *h; size_t n; };
+static struct KtImmHandle *imm_handle_find(const KtCtx *c,const KtHeader *h) {
+    for (size_t i=0;i<c->imm_handles_len;i++) if (c->imm_handles[i].h==h) return &c->imm_handles[i];
+    return NULL;
+}
+void kt_handle_issue(KtCtx *c,const KtHeader *h) {
+    if (!h || atomic_load_explicit(&h->rc,memory_order_relaxed)!=0) return;
+    struct KtImmHandle *e=imm_handle_find(c,h);
+    if (e) {
+        if (e->n==SIZE_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"handle count");
+        ++e->n; return;
+    }
+    if (c->imm_handles_len==c->imm_handles_cap) {
+        size_t cap=c->imm_handles_cap?2*c->imm_handles_cap:8;
+        struct KtImmHandle *t=realloc(c->imm_handles,cap*sizeof *t);
+        if (!t) kt_trap(c,KT_ERR_OOM,0,"handle table");
+        c->imm_handles=t; c->imm_handles_cap=cap;
+    }
+    c->imm_handles[c->imm_handles_len++]=(struct KtImmHandle){h,1};
+}
+int kt_handle_valid(const KtCtx *c,const KtHeader *h) {
+    if (!c || !h) return 0;
+    if (kt_ctx_owns_header(c,h)) return 1;
+    const struct KtImmHandle *e=imm_handle_find(c,h);
+    return e && e->n>0;
+}
 static void handle_drop_entry(KtCtx *c,void *arg) {
     KtHeader *h=arg;
-    if (!kt_ctx_owns_header(c,h)) kt_trap(c,KT_ERR_INVALID,0,"invalid handle: not a live object of this context");
-    kt_drop(c,h);
+    if (kt_ctx_owns_header(c,h)) { kt_drop(c,h); return; }
+    struct KtImmHandle *e=imm_handle_find(c,h);
+    if (!e || !e->n) kt_trap(c,KT_ERR_INVALID,0,"invalid handle: not a live object of this context");
+    /* An immortal object is never freed; only this handle's record goes. */
+    if (!--e->n) *e=c->imm_handles[--c->imm_handles_len];
 }
 int32_t kt_handle_drop(KtCtx *c,KtOpaqueHandle *h) {
     if (!c) return K_TRAP;
@@ -1732,9 +1764,12 @@ void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain,KtEvidence ev) {
     if (seg!=local) mem_free(c,seg);
 }
 /* Whether unwinding the chain would run user code: a finally clause of a
- * suspended handler, or a hook of a frame that is not a prompt frame. */
+ * suspended handler, a hook of a frame that is not a prompt frame, or a
+ * suspended clause that still holds its own continuation (whose finally
+ * clauses run when that clause is cancelled through its end). */
 static int chain_has_hooks(const KtContFrame *f) {
     for (;f;f=f->next) {
+        if (f->flags&KT_FRAME_FLAG_OWNS_CONT) return 1;
         if (f->unwind_fn && (!(f->flags&KT_FRAME_FLAG_PROMPT) || (f->flags&KT_FRAME_FLAG_FINALLY))) return 1;
     }
     return 0;

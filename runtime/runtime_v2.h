@@ -73,6 +73,11 @@ struct KtCtx {
     /* v0.3 (appended): a handler state handed to the head frame of the
      * continuation being resumed (kt_cont_set_resume_state). */
     KtValue resume_state; uint32_t has_resume_state;
+    /* rc3 (appended): handles to immortal objects (static nullary
+     * constructors such as `None`) this context's exports have handed out
+     * and the host has not dropped yet, with a count each (kt_handle_issue).
+     * A heap handle needs no entry: its live slab block is its record. */
+    struct KtImmHandle *imm_handles; size_t imm_handles_len, imm_handles_cap;
 };
 typedef struct {
     _Alignas(64) KtHeader h; KtLease *lease; void *data;
@@ -174,6 +179,13 @@ void kt_retain(KtCtx *, KtHeader *);
  * address is found inside one of the context's own allocations. Immortal
  * static objects are not heap objects: callers accept those separately. */
 int kt_ctx_owns_header(const KtCtx *, const KtHeader *);
+/* rc3: an export hands handle h to the host. An immortal object (rc 0) is
+ * recorded in the context's handle table, so kt_handle_drop can release it
+ * once and another context rejects it; a heap object needs no record. */
+void kt_handle_issue(KtCtx *, const KtHeader *);
+/* Whether h is a handle the host may pass back to this context: a live heap
+ * object it owns, or an issued immortal handle not yet dropped. */
+int kt_handle_valid(const KtCtx *, const KtHeader *);
 void kt_drop(KtCtx *, KtHeader *);
 void kt_drop_slow(KtCtx *, KtHeader *);
 void kt_mark_shared(KtCtx *, KtHeader *); /* exclusive graph access */
@@ -349,7 +361,12 @@ enum { KT_CONT_ACTIVE=0, KT_CONT_CLAIMED=1, KT_CONT_CONSUMED=2, KT_CONT_UNWOUND=
  * those prompts has a finally clause. A PROMPT frame without FINALLY has an
  * unwind_fn (it restores and pops its prompt) but owes no user code, so a
  * multi-shot continuation made only of such frames may outlive its clause. */
-enum { KT_FRAME_FLAG_PROMPT=1, KT_FRAME_FLAG_FINALLY=2, KT_FRAME_FLAG_CANCEL=4 };
+/* OWNS_CONT (rc3): the frame's saved locals hold a handler clause's own
+ * detached continuation, whose finally clauses run only when that clause
+ * ends. Unwinding a chain with such a frame resumes it in cancel mode (so the
+ * clause reaches its end and unwinds the continuation it holds, innermost
+ * first, under the clause's own evidence) instead of dropping its frames. */
+enum { KT_FRAME_FLAG_PROMPT=1, KT_FRAME_FLAG_FINALLY=2, KT_FRAME_FLAG_CANCEL=4, KT_FRAME_FLAG_OWNS_CONT=8 };
 /* CANCEL (rc2): the chain's resume_fn implements cancel mode. Unwinding such
  * a chain resumes it with is_multi == 2: kt_cont_frame_resume(c, NULL, ..., 2)
  * starts a cancel abort (aimed at no prompt) instead of returning a value, so

@@ -1,0 +1,37 @@
+effect T {
+  ctl tick(x: Int) -> Int
+  stop(v: Int) -> Never
+}
+
+fn run_t(body: () -> Int ! {T, Console}) -> Int ! Console {
+  handle body() {
+    return(v) => v * 10,
+    tick(x) => {
+      let r = resume(x * 2)
+      r + x
+    }
+    stop(v) => v,
+  }
+}
+
+fn main() ! Console {
+  let a = run_t(fn() {
+    handle { tick(1) + tick(2) } { finally => println("fin a") }
+  })
+  println("a = {a}")
+  let b = run_t(fn() {
+    let y = handle { let q = tick(1); stop(5 + q) } { finally => println("fin b") }
+    y + 1000
+  })
+  println("b = {b}")
+  let c = run_t(fn() {
+    let y = handle { let q = tick(3); q } { finally => { let z = tick(4); println("fin c z={z}") } }
+    y + 1000
+  })
+  println("c = {c}")
+  let d = run_t(fn() {
+    let y = handle { let q = tick(3); stop(q) } { finally => { let z = tick(4); println("fin d z={z}") } }
+    y + 1000
+  })
+  println("d = {d}")
+}

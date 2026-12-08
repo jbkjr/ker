@@ -1587,6 +1587,33 @@ static void rc2_audit_test(void) {
         assert(kt_stats(c).live_bytes==0);
         kt_ctx_free(c);
     }
+    /* rc3: an issued immortal (rc 0) handle drops once per issue, then traps;
+     * a context that never issued it rejects it */
+    {
+        static KtCons imm={.h={.desc_id=KT_D_CONS}};
+        KtCtx *a=kt_ctx_new(),*b=kt_ctx_new(); assert(a && b);
+        assert(!kt_handle_valid(a,&imm.h) && !kt_handle_valid(b,&imm.h));
+        kt_handle_issue(a,&imm.h); kt_handle_issue(a,&imm.h);
+        assert(kt_handle_valid(a,&imm.h) && !kt_handle_valid(b,&imm.h));
+        assert(kt_handle_drop(b,(KtOpaqueHandle *)(void *)&imm.h)==K_TRAP && kt_ctx_poisoned(b));
+        assert(kt_handle_drop(a,(KtOpaqueHandle *)(void *)&imm.h)==K_OK && kt_handle_valid(a,&imm.h));
+        assert(kt_handle_drop(a,(KtOpaqueHandle *)(void *)&imm.h)==K_OK && !kt_handle_valid(a,&imm.h));
+        assert(!kt_ctx_poisoned(a));
+        assert(kt_handle_drop(a,(KtOpaqueHandle *)(void *)&imm.h)==K_TRAP && kt_ctx_poisoned(a)); /* double drop */
+        kt_ctx_free(a); kt_ctx_free(b);
+        /* a heap object is checked by ownership, not the table; a trap clears the table */
+        KtCtx *c=kt_ctx_new(); assert(c);
+        KtHeader *x=NULL;
+        assert(kt_ctx_run(c,rc2_entry_cons,&x)==K_OK);
+        kt_handle_issue(c,x); kt_handle_issue(c,&imm.h);
+        assert(kt_handle_valid(c,x) && kt_handle_valid(c,&imm.h));
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)x)==K_OK && !kt_handle_valid(c,x));
+        assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)x)==K_TRAP);
+        assert(!kt_handle_valid(c,&imm.h));
+        assert(kt_stats(c).live_bytes==0);
+        kt_ctx_free(c);
+        puts("PASS rc3: immortal handle issue/drop/double-drop/cross-context");
+    }
     /* stack bounds of this thread contain the current frame */
     {
         uintptr_t lo=0,hi=0;

@@ -1,0 +1,21 @@
+effect C { ctl c(x: Int) -> Int }
+effect P { p() -> Int }
+
+fn helper() -> Int ! C { c(0) }
+
+// A plain (tail) clause of P calls a helper that performs the ctl op `c`.
+// The C clause (which can resume, so `c` captures a continuation) drops
+// its continuation here; the continuation holds the `finally` handler.
+// Expected (evaluator): "fin" is printed once, then r=-1.
+fn main() -> Unit ! Console {
+  let r = handle {
+    handle {
+      handle { p() } { finally => println("fin") }
+    } {
+      p() => resume(helper()),
+    }
+  } {
+    c(x) => if x == 0 { 0 - 1 } else { resume(x) },
+  }
+  println("r={r}")
+}

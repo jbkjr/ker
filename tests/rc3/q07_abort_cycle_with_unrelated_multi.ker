@@ -1,0 +1,27 @@
+// Doc-example indirect tail cycle whose closure may abort (never does), in a program that
+// also has an unrelated multi-shot handler somewhere else.
+effect Fail { fail(c: Int) -> Never }
+effect Pick { multi pick() -> Bool }
+
+fn bounce(n: Int, k: (Int) -> Int ! e) -> Int ! e {
+  if n == 0 { 0 } else { k(n - 1) }
+}
+
+fn hop(n: Int) -> Int ! Fail {
+  if n == 0 - 1 { fail(n) } else { bounce(n, hop) }
+}
+
+fn run(n: Int) -> Int {
+  handle hop(n) { fail(c) => c }
+}
+
+fn unrelated() -> Int {
+  handle { if pick() { 1 } else { 2 } } { pick() => resume(true) + resume(false) }
+}
+
+fn main() ! Console {
+  println("u = {unrelated()}")
+  println("{run(1000)}")
+  println("{run(1000000)}")
+  println("{run(10000000)}")
+}

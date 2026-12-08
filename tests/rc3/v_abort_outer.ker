@@ -1,0 +1,18 @@
+effect C { ctl c(x: Int) -> Int }
+effect Q { ctl q() -> Int }
+effect Stop { stop(x: Int) -> Never }
+
+fn main() -> Unit ! Console {
+  let r = handle {
+    handle {
+      handle {
+        handle { q() } { finally => println("fin") }
+      } {
+        q() => { let z = c(0); resume(z) },
+      }
+    } {
+      c(x) => if x == 0 { stop(7) } else { resume(x) },
+    }
+  } { stop(n) => n * 10 }
+  println("r={r}")
+}

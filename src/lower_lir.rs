@@ -1077,14 +1077,23 @@ struct YieldInfo<'a> {
     /// row names only the synthetic effect label, so a direct call is judged
     /// by its callee instead).
     defs: &'a BTreeSet<Sym>,
+    /// rc3 (Fable M1): the function types of every value a call through a
+    /// function value may reach that may yield when called: a lambda whose
+    /// body may, a reference to a yielding definition, a continuation. A
+    /// call of a function value yields only when its callee's type may be
+    /// one of these, whatever its row says (a `cleanup: (Int) -> Unit ! e`
+    /// in a `finally` cannot run a yielding `() -> a` body).
+    sources: &'a BTreeSet<T>,
 }
 
-/// The definitions of `mir` whose body may yield (a fixpoint over the call
-/// graph: a direct call yields when its callee does).
-fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>) -> BTreeSet<Sym> {
+/// The definitions of `mir` whose body may yield and the types of the
+/// function values that may (see [`YieldInfo::sources`]): a fixpoint over
+/// the call graph and the function values of the program, both growing.
+fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>) -> (BTreeSet<Sym>, BTreeSet<T>) {
     let mut defs = BTreeSet::new();
+    let mut sources = BTreeSet::new();
     if effects.is_empty() {
-        return defs;
+        return (defs, sources);
     }
     loop {
         let mut grew = false;
@@ -1092,15 +1101,68 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>)
             if defs.contains(s) {
                 continue;
             }
-            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs });
+            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs, sources: &sources });
             if y {
                 defs.insert(s.clone());
                 grew = true;
             }
         }
-        if !grew {
-            return defs;
+        for x in &mir.exprs {
+            if sources.contains(&x.ty) {
+                continue;
+            }
+            let src = match &x.op {
+                M::Lambda(_, body) => {
+                    may_yield(mir, *body, &YieldInfo { ops, effects, defs: &defs, sources: &sources })
+                }
+                M::Ref(s, _) if mir.externs.contains_key(s) => false,
+                M::Ref(s, _) if mir.defs.contains_key(s) => defs.contains(s),
+                M::Ref(..) => true,
+                _ => matches!(mir.types[x.ty.index()], Ty::Cont(..)),
+            };
+            if src {
+                sources.insert(x.ty);
+                grew = true;
+            }
         }
+        if !grew {
+            return (defs, sources);
+        }
+    }
+}
+
+/// Whether a value of function type `a` may be a value of type `b`: their
+/// shapes agree wherever both are known (a type variable, an associated
+/// type or a record matches anything; rows are ignored; a continuation is a
+/// one-argument function).
+fn fn_types_may_meet(mir: &Mir, a: T, b: T, depth: u32) -> bool {
+    if a == b || depth > 16 {
+        return true;
+    }
+    let fn_shape = |t: T| -> Option<(Vec<T>, T)> {
+        match &mir.types[t.index()] {
+            Ty::Fn(ps, r, _) => Some((ps.clone(), *r)),
+            Ty::Cont(arg, r, ..) => Some((vec![*arg], *r)),
+            _ => None,
+        }
+    };
+    let pair = |x: &[T], y: &[T]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| fn_types_may_meet(mir, *p, *q, depth + 1));
+    match (&mir.types[a.index()], &mir.types[b.index()]) {
+        (Ty::Var(_), _) | (_, Ty::Var(_)) | (Ty::Assoc(..), _) | (_, Ty::Assoc(..)) => true,
+        (Ty::Record(_), Ty::Record(_)) => true,
+        (Ty::Tuple(x), Ty::Tuple(y)) => pair(x, y),
+        (Ty::App(s, xs), Ty::App(t, ys)) => {
+            s == t
+                && xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(p, q)| match (p, q) {
+                    (Arg::Type(p), Arg::Type(q)) => fn_types_may_meet(mir, *p, *q, depth + 1),
+                    _ => true,
+                })
+        }
+        _ => match (fn_shape(a), fn_shape(b)) {
+            (Some((pa, ra)), Some((pb, rb))) => pair(&pa, &pb) && fn_types_may_meet(mir, ra, rb, depth + 1),
+            _ => false,
+        },
     }
 }
 
@@ -1124,12 +1186,20 @@ fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
             y.ops.contains(&(l.effect.clone(), op.clone())) || args.iter().any(|&a| rec(a))
         }
         M::Call(f, args) => {
-            let callee = match &mir.exprs[f.index()].op {
-                M::Ref(s, _) if mir.defs.contains_key(s) => y.defs.contains(s),
-                M::Ref(s, _) if mir.externs.contains_key(s) => false,
-                _ => !y.effects.is_empty() && !expr.row.labels.is_empty(),
+            let fx = &mir.exprs[f.index()];
+            let callee = match &fx.op {
+                M::Ref(s, _) if mir.defs.contains_key(s) => y.defs.contains(s) || row_yields(&expr.row),
+                M::Ref(s, _) if mir.externs.contains_key(s) => row_yields(&expr.row),
+                // A lambda called in place runs its body here.
+                M::Lambda(_, body) => rec(*body),
+                // rc3 (Fable M1): a function value yields only when a value
+                // that may yield can have its type (`YieldInfo::sources`).
+                _ if matches!(mir.types[fx.ty.index()], Ty::Fn(..)) => {
+                    y.sources.iter().any(|t| fn_types_may_meet(mir, *t, fx.ty, 0))
+                }
+                _ => (!y.effects.is_empty() && !expr.row.labels.is_empty()) || row_yields(&expr.row),
             };
-            callee || row_yields(&expr.row) || rec(*f) || args.iter().any(|&a| rec(a))
+            callee || rec(*f) || args.iter().any(|&a| rec(a))
         }
         M::CallExtern(_, args) => row_yields(&expr.row) || args.iter().any(|&a| rec(a)),
         // A lambda's body runs where it is called (its row is the call's).
@@ -2439,7 +2509,7 @@ impl<'a> LowerCtx<'a> {
             }
             loop {
                 let mut changed = false;
-                let ydefs = yielding_defs(self.mir, &yield_ops, &yield_effects);
+                let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects);
                 for &e in &keys {
                     let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                     let mut plan = self.handler_plans[&e].clone();
@@ -2452,7 +2522,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             _ => false,
                         };
-                        if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs }) {
+                        if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources }) {
                             *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
                             plan_changed = true;
                         }
@@ -2485,14 +2555,22 @@ impl<'a> LowerCtx<'a> {
             // an abort, or while a dropped continuation unwinds); it is not
             // a suspension point, so it must not capture a continuation that
             // escapes it.
-            let ydefs = yielding_defs(self.mir, &yield_ops, &yield_effects);
+            let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects);
             for &e in &keys {
                 let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                 if let Some(f) = h.finally {
-                    if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs }) {
+                    if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources }) {
                         let name = h.label.effect.2.path.last().map(|p| p.split('#').next().unwrap_or(p).to_string()).unwrap_or_default();
+                        // rc3 (Fable L2): a handler with only a `finally` clause has
+                        // a synthetic label named after its enclosing function.
+                        let synthetic = h.label.effect.2.path.last().is_some_and(|p| p.split('#').any(|s| s == "finally"));
+                        let whose = if synthetic {
+                            format!("a handler in `{name}`")
+                        } else {
+                            format!("the `{name}` handler")
+                        };
                         errors.push(format!(
-                            "E_NATIVE_UNSUPPORTED: a `finally` clause of the `{name}` handler may capture a continuation (it performs an operation, directly or through a call, whose clause resumes later)"
+                            "E_NATIVE_UNSUPPORTED: a `finally` clause of {whose} may capture a continuation (it performs an operation, directly or through a call, whose clause resumes later)"
                         ));
                     }
                 }
@@ -2820,7 +2898,7 @@ impl<'a> LowerCtx<'a> {
         }
         // v0.3: self and mutual tail calls become loops (verified below like
         // any other LIR).
-        self.tail_loops = crate::tco::form_tail_loops(&mut self.funcs, &self.sigs);
+        self.tail_loops = crate::tco::form_tail_loops(&mut self.funcs, &self.sigs, &self.ty_env.layouts, &self.handlers);
         crate::tco::form_indirect_tail_calls(&mut self.funcs, &self.sigs);
         // Fixpoint inference of `unique_result` for internal fresh-constructing functions
         // (e.g. `build_list`), verified independently afterwards by `verify_lir_for_emission`.
