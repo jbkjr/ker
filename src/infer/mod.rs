@@ -401,7 +401,23 @@ pub(super) struct Collector {
     pub(super) depth: usize,
     pub(super) nest: usize,
     pub(super) labels: Vec<(String, Span)>,
-    pub(super) tails: Vec<(Ty, Span)>,
+    /// Row tails (rigid, or still flexible) of the effects collected, each
+    /// with the labels of the handlers inside the region it is under that
+    /// the labels in front of it did not use up (rc2 Neon HIGH-3: a
+    /// flexible tail may later resolve to labels those handlers handle).
+    pub(super) tails: Vec<(Ty, Span, Vec<(String, Vec<Ty>)>)>,
+}
+
+/// A `OneShot` region's obligation on a row tail still flexible when the
+/// region ended (rc2 Neon HIGH-3): checked when the definition is done, once
+/// the tail has had every chance to resolve. `handled` are the labels of the
+/// handlers inside the region the tail was under.
+pub(super) struct OneShotTail {
+    pub(super) tail: Ty,
+    pub(super) handled: Vec<(String, Vec<Ty>)>,
+    pub(super) span: Span,
+    pub(super) source: SourceId,
+    pub(super) what: String,
 }
 
 
@@ -533,6 +549,8 @@ pub struct Infer<'r> {
     /// `ThreadSafe`/`OneShot` obligations on the definition's own flexible
     /// row: checked (and the row closed) when the definition is done.
     pub(super) deferred_rows: Vec<(Pred, Span, SourceId)>,
+    /// `OneShot` region obligations on still-flexible tails (rc2).
+    pub(super) oneshot_tails: Vec<OneShotTail>,
     /// Built-in predicates waiting to be checked, with their use site.
     pub(super) pending_preds: Vec<(Pred, Span, SourceId)>,
     /// Built-in predicates the current definition may assume.
@@ -617,6 +635,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         diverging: HashSet::new(),
         self_cmps: Vec::new(),
         deferred_rows: Vec::new(),
+        oneshot_tails: Vec::new(),
         pending_preds: Vec::new(),
         closing_rows: false,
         pred_givens: Vec::new(),

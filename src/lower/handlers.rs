@@ -96,7 +96,7 @@ impl<'r> Lowerer<'r> {
                         psty.push(st);
                     }
                     let mut kty = match self.t.binder_types.get(&c.resume_id).map(|t| self.cty(cx, t)) {
-                        Some(IrType::Fn(ps, rt)) => IrType::Cont(ps, rt),
+                        Some(IrType::Fn(ps, rt) | IrType::Cont(ps, rt)) => IrType::Cont(ps, rt),
                         _ => IrType::Cont(vec![IrType::Erased], Box::new(result_ty.clone())),
                     };
                     // The surface `resume(v)` takes only the result; in Core IR the
@@ -599,7 +599,11 @@ impl<'r> Lowerer<'r> {
     /// `resume` used as a value: a closure that resumes the continuation
     /// (passing the clause's current state along, as `resume(v)` does).
     pub(super) fn resume_value(&mut self, cx: &mut FnCx, e: &'r Expr, k: NodeId, b: &mut Binds) -> Atom {
-        let fty = self.ety(cx, e);
+        // `resume` as a value is a closure over the continuation.
+        let fty = match self.ety(cx, e) {
+            IrType::Cont(ps, rt) => IrType::Fn(ps, rt),
+            t => t,
+        };
         let (ptys, ret) = match &fty {
             IrType::Fn(ps, rt) => (ps.clone(), (**rt).clone()),
             _ => (vec![IrType::Erased], IrType::Erased),

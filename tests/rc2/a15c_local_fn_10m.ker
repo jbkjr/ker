@@ -1,0 +1,12 @@
+// A nested fn that tail-calls the outer @tco function, itself called in
+// tail position: the pair forms one tail cycle, run as a loop.
+@tco
+fn f(n: Int, acc: Int) -> Int {
+  fn go(m: Int, a: Int) -> Int { f(m, a) }
+  if n == 0 { acc } else { go(n - 1, acc + 1) }
+}
+
+fn main() ! Console {
+  println("r = {f(10, 0)}")
+  println("r = {f(10000000, 0)}")
+}

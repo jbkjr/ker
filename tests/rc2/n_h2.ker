@@ -1,0 +1,12 @@
+effect Pause { multi pause() -> Int }
+
+fn main() ! {Console} {
+  let r = handle { pause() + 10 } {
+    pause() => {
+      let ks = [resume]
+      let k = ks[0]
+      k(32)
+    },
+  }
+  println(show(r))
+}

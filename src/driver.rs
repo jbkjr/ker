@@ -227,6 +227,30 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     Checked { sources, entry, resolved, div, typed, contracts: contract_reports, obligations, opts, diagnostics: diags }
 }
 
+/// `ker check`'s back-end `@tco` check (rc2 Fable H5): a program that
+/// checks cleanly and has `@tco` functions is lowered as a build would, and
+/// each `@tco` function the back end does not compile as a loop gets
+/// `E_TCO`, so `ker check` and `ker build` agree.
+pub fn check_tco_backend(c: &mut Checked) {
+    let tco = c.resolved.defs.iter().any(|d| c.resolved.fn_decl(d.id).is_some_and(|f| f.attrs.iter().any(|a| matches!(a.kind, crate::ast::AttrKind::Tco))));
+    if !c.ok() || !tco {
+        return;
+    }
+    let Ok(program) = crate::lower::lower_program_with(c, c.opts.release, c.opts.contracts_verify_proved) else { return };
+    let mut added = false;
+    for e in crate::native::tco_check(&program) {
+        let (Some(src), Some(span)) = (e.source, e.span) else { continue };
+        let mut d = Diagnostic::error(&e.code, SourceId(src), span, e.message.clone())
+            .with_hint("Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`); otherwise remove `@tco`.");
+        d.stamp(&c.sources);
+        c.diagnostics.push(d);
+        added = true;
+    }
+    if added {
+        diag::sort_diagnostics(&mut c.diagnostics);
+    }
+}
+
 /// Convenience: check a single in-memory source with no extra modules.
 pub fn check_str(name: &str, text: &str) -> Checked {
     check(load(name, text, &no_loader))

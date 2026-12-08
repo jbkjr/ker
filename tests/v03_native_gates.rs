@@ -1226,3 +1226,253 @@ fn effect_throughput_tail_once_and_many() {
         assert!(ops_per_sec >= 20_000, "{name}: {ops_per_sec} ops/sec");
     }
 }
+
+// ---------------------------------------------------------------------------
+// v0.3-rc2 audit fixes (the Neon static and Fable runtime audits): one
+// reproducer per finding, kept in `tests/rc2/`.
+
+fn rc2(name: &str) -> PathBuf {
+    root().join("tests/rc2").join(format!("{name}.ker"))
+}
+
+/// `ker check --json`: exit code and the diagnostic codes reported.
+fn check_codes(file: &Path) -> (i32, Vec<String>) {
+    let o = ker(&["check", "--json"], file);
+    let out = text(&o.stdout) + &text(&o.stderr);
+    let mut codes: Vec<String> = out
+        .split("\"code\"")
+        .skip(1)
+        .filter_map(|r| {
+            let r = r.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+            Some(r.split('"').next()?.to_string())
+        })
+        .collect();
+    codes.sort();
+    codes.dedup();
+    (o.status.code().unwrap_or(-1), codes)
+}
+
+/// Each program prints the same on both back ends (exit 0, ASan/UBSan
+/// clean, native heap empty at exit).
+fn all_same(names: &[&str]) {
+    for name in names {
+        same(&rc2(name), 0);
+    }
+}
+
+/// Runs `file` natively in a 1 MiB stack, with `cc` at `-O0` and `-O2`
+/// under ASan and with GNU GCC at `-O2` when one is installed: exit 0,
+/// output `want`, an empty heap and no continuation allocated.
+fn deep_1mib(file: &Path, want: &str) {
+    for (cc, opt, asan) in compilers().into_iter().flat_map(|cc| if cc == "cc" { vec![(cc, "0", true), (cc, "2", true)] } else { vec![(cc, "2", false)] }) {
+        let (code, out, err) = native_1mib(file, cc, opt, asan);
+        let tag = format!("{} [{cc} -O{opt} asan={asan}]", file.display());
+        assert_eq!(code, 0, "{tag}: exit {code}\n{out}\n{err}");
+        assert_eq!(program_output(&out), want, "{tag}");
+        let s = stats(&out, "exit");
+        assert_eq!(s["live_bytes"], 0, "{tag}: leaked\n{out}");
+        assert_eq!(s["continuation_allocs"], 0, "{tag}: captured a continuation\n{out}");
+    }
+}
+
+/// Neon BLOCKER (`kt_trap` use after free), Fable H4 (a `Never` path in a
+/// clause) and the handler-state write rule: traps tear down, and a throw
+/// out of a tail clause leaves the handler state as it was.
+#[test]
+fn rc2_trap_teardown_and_never_paths() {
+    all_same(&["e10_ic_shadow", "e11_clause_never_state", "e12_n100", "e14b_no_never", "e14c_abort_path"]);
+    // A trap after a resume that wrote the state: exit 3 on both.
+    same(&rc2("e13_trap_resume_state_uaf"), 3);
+}
+
+/// Fable H4: a tail clause with an abortive path runs as a direct call
+/// (no continuation) in constant stack, for a million performs and for a
+/// hundred thousand throws out of a `finally` handler.
+#[test]
+fn rc2_never_path_clauses_run_deep_in_one_mib() {
+    deep_1mib(&rc2("e14_never_path_clause_stack"), "small = Ok(65)\nbig = Ok(1000003)\n");
+    deep_1mib(
+        &rc2("e12_n100000"),
+        "fin len=7\na = Err(\"thrown at 7 len=8\")\nfin len=99999\nb = Err(\"thrown at 99999 len=100000\")\n",
+    );
+}
+
+/// Fable H1: borrow inference never lends a value across a perform, an
+/// invoke or a handled body that may yield, including through a type
+/// parameter; Fable M1: an `@fbip(0)` function after a `multi` resume is
+/// still correct.
+#[test]
+fn rc2_borrow_inference_shapes() {
+    all_same(&[
+        "min25",
+        "min_H1a_perform_heap_arg",
+        "min_H1b_console_walk",
+        "min_H1c_lend_across_invoke",
+        "min_H1d_handle_body_yield",
+        "min_H1e_var",
+        "min_H1f_effectful_closure",
+        "min_H1g_parametric",
+        "min_M1_fbip_multishot_alloc",
+    ]);
+}
+
+/// Neon BLOCKER-1 (`finally` and continuations that may yield) and
+/// BLOCKER-2 (a dropped continuation unwinds its `finally` frames once).
+#[test]
+fn rc2_finally_and_dropped_continuations() {
+    all_same(&["n_b1a2", "n_b1a3", "n_b1b2", "n_b1b3", "n_b2a", "n_b2a2", "n_b2a3", "n_b2b", "n_b2b2"]);
+    // A `finally` that resumes more than once, or a one-shot region that
+    // performs a `multi` operation: rejected statically.
+    for name in ["n_b1a", "n_b1b"] {
+        let (code, codes) = check_codes(&rc2(name));
+        assert_eq!((code, codes), (1, vec!["E_NOT_ONESHOT".to_string()]), "{name}");
+    }
+}
+
+/// Neon HIGH-1/HIGH-2 and Fable H2: continuations stored in arrays, dicts,
+/// variants and tuples, and one escaping its handler.
+#[test]
+fn rc2_continuations_in_containers() {
+    all_same(&["n_h1", "n_h2", "n_h2d", "n_h2e", "n_h2f", "min_multi_escape"]);
+}
+
+/// Statically refused natively, run by the evaluator: a `finally` clause
+/// that may capture a continuation (n_b1c) and a first-class continuation
+/// of a stateful handler resumed from outside its clause (n_h2g).
+#[test]
+fn rc2_documented_native_refusals() {
+    for name in ["n_b1c", "n_h2g"] {
+        let f = rc2(name);
+        let (ec, _, ee) = eval(&f);
+        assert_eq!(ec, 0, "{name}: eval\n{ee}");
+        let o = ker(&["run", "--native-only"], &f);
+        assert_eq!(o.status.code(), Some(1), "{name}");
+        assert!(text(&o.stderr).contains("E_NATIVE_UNSUPPORTED"), "{name}: {}", text(&o.stderr));
+    }
+}
+
+/// Neon HIGH-3: a function value called in the body of a handler with
+/// `finally` must be one-shot, wherever the value comes from (a parameter
+/// called before the region, a tuple field, a higher-order call). An
+/// unannotated function closes its row (as in any one-shot region); a
+/// `where OneShot[e]` given keeps it polymorphic.
+#[test]
+fn rc2_oneshot_holes_are_closed() {
+    for (name, want) in [("n_h3b", "E_UNHANDLED_EFFECT"), ("n_h3c", "E_UNHANDLED_EFFECT"), ("n_h3d", "E_UNHANDLED_EFFECT"), ("n_h3e", "E_NOT_ONESHOT")] {
+        let (code, codes) = check_codes(&rc2(name));
+        assert_eq!((code, codes), (1, vec![want.to_string()]), "{name}");
+    }
+    let (out, _, _) = same(&rc2("oneshot_where_given"), 0);
+    assert_eq!(out, "fin\n1\n");
+}
+
+/// Fable H3: a `ctl` generator resuming through a tail closure runs in
+/// constant C stack (a million yields in 1 MiB, no continuation).
+#[test]
+fn rc2_tail_closure_resume_runs_in_constant_stack() {
+    deep_1mib(&rc2("min_gen_stack"), "1000000\n");
+    deep_1mib(&rc2("g5_09_generator_general_1e6"), "2997\n2999997\n");
+}
+
+/// Fable H5 / Neon `@tco` findings: what `@tco` rejects (a `return` under
+/// `ensures` or a lambda, TRMC through a mutual call), what it accepts
+/// (local `fn`s and pipes), and what the back end's check adds.
+#[test]
+fn rc2_tco_checker_boundaries() {
+    for name in ["a03_return_ensures", "a04_mutual_trmc", "a06_lambda_return"] {
+        let (code, codes) = check_codes(&rc2(name));
+        assert_eq!((code, codes), (1, vec!["E_TCO".to_string()]), "{name}");
+    }
+    for name in ["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "a16_pipe_false_pos", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail"] {
+        let (code, codes) = check_codes(&rc2(name));
+        assert_eq!((code, codes), (0, vec![]), "{name}");
+    }
+    all_same(&["a15_local_fn_false_pos", "a15b_local_fn_unannotated", "c07_nine_args", "c08_struct_arg_indirect", "a05_ctl_self_tail"]);
+    // A mutual cycle of `@fbip(0)` functions is not compiled as a loop:
+    // `ker check` and the native build both report `E_TCO`.
+    for name in ["a14_fbip_unique_mutual", "a14b_fbip_unique_mutual_10m"] {
+        let f = rc2(name);
+        let (code, codes) = check_codes(&f);
+        assert_eq!((code, codes), (1, vec!["E_TCO".to_string()]), "{name}");
+        let o = ker(&["run", "--native-only"], &f);
+        assert_eq!(o.status.code(), Some(1), "{name}");
+        assert!(text(&o.stderr).contains("E_TCO"), "{name}: {}", text(&o.stderr));
+    }
+}
+
+/// Fable H5: `@tco` programs that used C stack per step now run ten
+/// million steps in 1 MiB: a local `fn` in the cycle, a pipe, a borrowed
+/// parameter given an owned argument (a17, a18), indirect tail calls with
+/// nine arguments or a struct or tuple argument, and `list::len`.
+#[test]
+fn rc2_tco_runs_in_one_mib() {
+    for (name, want) in [
+        ("a15c_local_fn_10m", "r = 10\nr = 10000000\n"),
+        ("a16_pipe_false_pos", "r = 0\n"),
+        ("a17_borrowed_param_breaks_tco", "r = 15\nr = 1000\n"),
+        ("a18_borrowed_self_tco", "r = 0 11\nr = 1\n"),
+        ("c07b_nine_args_10m", "r = 10\nr = 10000000\n"),
+        ("c08a_struct_only", "r = 5005\nr = 45045\n"),
+        ("c08b_tuple_only", "r = 10\nr = 10000000\n"),
+        ("min_L1_list_len_opt0", "1000000\n"),
+    ] {
+        deep_1mib(&rc2(name), want);
+    }
+}
+
+/// A large mutual tail cycle (`m` members, each a match of eight arms
+/// with tail calls), `@tco` on its first member.
+fn big_scc(m: usize, steps: u64) -> String {
+    let mut out = vec![format!("// A mutual tail cycle of {m} members.")];
+    for i in 0..m {
+        if i == 0 {
+            out.push("@tco".into());
+        }
+        out.push(format!("fn g{i}(n: Int, a: Int, c: Int) -> Int {{"));
+        out.push(format!("  if n == 0 {{ a * 1000 + c % 1000 + {i} }} else {{ match n % 8 {{"));
+        for k in 0..8 {
+            let tgt = (i * 7 + k * 3 + 1) % m;
+            out.push(format!(
+                "    {k} => {{ let b = (a * {} + {i}) % 1000003; if b % 2 == 0 {{ g{tgt}(n - 1, b + 1, c) }} else {{ g{}(n - 1, b, c + 1) }} }},",
+                k + 3,
+                (tgt + 1) % m
+            ));
+        }
+        out.push(format!("    _ => g{}(n - 1, a, c),", (i + 1) % m));
+        out.push("  } }".into());
+        out.push("}".into());
+    }
+    out.push("fn main() ! Console {".into());
+    out.push("  println(\"small = {g0(100, 1, 0)}\")".into());
+    out.push(format!("  println(\"big = {{g0({steps}, 1, 0)}}\")"));
+    out.push("}".into());
+    out.join("\n") + "\n"
+}
+
+/// Fable H5 (SCC frame bloat): a 60-member tail cycle is not merged into
+/// one huge function but runs through the trampoline, ten million steps
+/// in 1 MiB, and `ker check` accepts its `@tco`. A smaller effectful cycle
+/// (h01) is not merged either, so a handler that recurses through it ten
+/// levels deep fits in 1 MiB everywhere, and 300 levels at `-O2`.
+#[test]
+fn rc2_large_tail_cycles_fit_one_mib() {
+    let t = Temp::new("rc2-scc");
+    let f = t.file("big_scc_60.ker", &big_scc(60, 10_000_000));
+    let (code, codes) = check_codes(&f);
+    assert_eq!((code, codes), (0, vec![]));
+    deep_1mib(&f, "small = 773693058\nbig = 401019194\n");
+
+    let src = std::fs::read_to_string(rc2("h01_merged_frame_bloat")).unwrap();
+    let lines = "  println(\"d=10: {go(1, 10)}\")\n  println(\"d=300: {go(1, 300)}\")\n  println(\"d=2000: {go(1, 2000)}\")\n";
+    assert!(src.contains(lines));
+    let line = "f4 st=5 a1=s a4=4 a2=[1] a0=false a3=s";
+    let d10 = t.file("h01_d10.ker", &src.replace(lines, "  println(\"d=10: {go(1, 10)}\")\n"));
+    deep_1mib(&d10, &format!("d=10: {line}\n"));
+    let d300 = t.file("h01_d300.ker", &src.replace(lines, "  println(\"d=300: {go(1, 300)}\")\n"));
+    for cc in compilers() {
+        let (code, out, err) = native_1mib(&d300, cc, "2", false);
+        assert_eq!(code, 0, "h01 d=300 [{cc}]: {out}\n{err}");
+        assert_eq!(program_output(&out), format!("d=300: {line}\n"), "h01 d=300 [{cc}]");
+        assert_eq!(stats(&out, "exit")["live_bytes"], 0, "h01 d=300 [{cc}]");
+    }
+}

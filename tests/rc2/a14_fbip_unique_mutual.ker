@@ -1,0 +1,26 @@
+// Mutual tail recursion between @fbip(0) functions consuming unique lists:
+// functions with unique parameters are not `loopable`, so the cycle is not merged.
+use std::list::{List, Cons, Nil}
+
+@tco
+@fbip(0)
+fn ra(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs { Nil => acc, Cons(x, r) => rb(r, Cons(x + 1, acc)) }
+}
+
+@tco
+@fbip(0)
+fn rb(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs { Nil => acc, Cons(x, r) => ra(r, Cons(x * 2, acc)) }
+}
+
+fn build(n: Int, acc: List[Int]) -> List[Int] = if n == 0 { acc } else { build(n - 1, Cons(n, acc)) }
+
+fn total(xs: List[Int], acc: Int) -> Int {
+  match xs { Nil => acc, Cons(x, r) => total(r, acc + x) }
+}
+
+fn main() ! Console {
+  println("r = {total(ra(build(10, Nil), Nil), 0)}")
+  println("r = {total(ra(build(1000000, Nil), Nil), 0)}")
+}

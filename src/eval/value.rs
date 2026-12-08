@@ -52,13 +52,15 @@ fn owns_nested(v: &Value) -> bool {
         Value::Record(fs) => Rc::strong_count(fs) == 1 && fs.iter().any(|(_, x)| is_nesting(x)),
         Value::Array(xs) => Rc::strong_count(xs) == 1 && xs.iter().any(is_nesting),
         Value::Closure(c) => Rc::strong_count(c) == 1 && c.captures.iter().any(is_nesting),
+        // rc2 (Neon LOW): a continuation's frames hold values too.
+        Value::Cont(k) => Rc::strong_count(k) == 1 && k.holds_frames(),
         _ => false,
     }
 }
 
 /// A value whose drop may recurse into further values.
 fn is_nesting(x: &Value) -> bool {
-    matches!(x, Value::Tuple(_) | Value::Record(_) | Value::Ctor(_, _, _) | Value::Array(_) | Value::Closure(_))
+    matches!(x, Value::Tuple(_) | Value::Record(_) | Value::Ctor(_, _, _) | Value::Array(_) | Value::Closure(_) | Value::Cont(_))
 }
 
 /// v0.3: dropping a value is iterative (an explicit stack), so a uniquely
@@ -99,6 +101,13 @@ impl<'p> Drop for Value<'p> {
                 Value::Closure(c) => {
                     if let Some(m) = Rc::get_mut(c) {
                         m.captures.iter_mut().for_each(&mut keep);
+                    }
+                }
+                Value::Cont(k) => {
+                    if let Some(m) = Rc::get_mut(k) {
+                        let mut vs = Vec::new();
+                        m.take_values(&mut vs);
+                        vs.iter_mut().for_each(&mut keep);
                     }
                 }
                 _ => {}

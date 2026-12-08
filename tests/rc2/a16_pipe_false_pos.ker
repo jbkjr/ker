@@ -1,0 +1,10 @@
+// @tco false positive? `x |> f` is a direct tail call, compiled as a loop
+// (runs 10^7 steps in a 1 MiB native stack without the annotation).
+@tco
+fn piped(n: Int) -> Int {
+  if n == 0 { 0 } else { n - 1 |> piped }
+}
+
+fn main() ! Console {
+  println("r = {piped(10000000)}")
+}

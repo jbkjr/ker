@@ -1,0 +1,14 @@
+effect Ask { ctl ask() -> String }
+effect Nop { nop() -> () }
+
+fn main() ! {Console} {
+  let r = handle {
+    handle {
+      handle { nop(); ask() } {
+        nop() => resume(()),
+        finally => throw(1),
+      }
+    } { ask() => "hello" ++ " world" }
+  } { throw(_) => "caught" }
+  println(r)
+}

@@ -1,0 +1,31 @@
+// Inline-cache stress: a tail loop performs `ask` (cached prompt lookup)
+// while helpers it calls install shadowing Ask handlers of their own, and
+// handlers for other labels, between performs.
+effect Ask { ask() -> Int }
+effect Oth { oth() -> Int }
+
+fn shadow(k: Int) -> Int {
+  handle ask() + ask() { ask() => resume(k) }
+}
+
+fn other(k: Int) -> Int ! Ask {
+  handle oth() + ask() { oth() => resume(k) }
+}
+
+fn loop(n: Int, acc: Int) -> Int ! Ask {
+  if n == 0 { acc } else {
+    let a = ask()
+    let b = shadow(n % 7)
+    let c = ask()
+    let d = other(n % 3)
+    let e = ask()
+    loop(n - 1, (acc + a * 7 + b + c * 3 + d + e) % 1000003)
+  }
+}
+
+fn main() ! Console {
+  let r = handle loop(10, 0) state s = 0 { ask() => { s += 1; resume(s) } }
+  println("r = {r}")
+  let r2 = handle loop(1000000, 0) state s = 0 { ask() => { s += 1; resume(s % 1000) } }
+  println("r2 = {r2}")
+}

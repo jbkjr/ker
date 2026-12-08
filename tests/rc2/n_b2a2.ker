@@ -1,0 +1,14 @@
+effect Ask { ctl ask() -> Int }
+effect Nop { nop() -> () }
+
+fn main() ! {Console} {
+  let r = handle {
+    handle {
+      handle { nop(); ask() } {
+        nop() => resume(()),
+        finally => throw(99),
+      }
+    } { throw(n) => n }
+  } { ask() => if 1 == 2 { resume(0) } else { 42 } }
+  println(show(r))
+}

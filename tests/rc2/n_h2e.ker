@@ -1,0 +1,18 @@
+effect Pause { multi pause() -> Int }
+type Box[a] = Box(a)
+
+fn main() ! {Console} {
+  let r = handle { pause() + 10 } {
+    pause() => {
+      let b = Box(resume)
+      match b { Box(k) => k(32) }
+    },
+  }
+  let r2 = handle { pause() + 1 } {
+    pause() => {
+      let o = Some(resume)
+      match o { Some(k) => k(2) + k(3), None => 0 }
+    },
+  }
+  println(show(r) ++ " " ++ show(r2))
+}

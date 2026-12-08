@@ -1,0 +1,18 @@
+effect Flip { ctl flip() -> Bool }
+effect Ask  { ask() -> Int }
+effect Step { step() -> Int }
+
+fn do_flip() -> Int ! {Flip, Ask} {
+  if flip() { ask() } else { ask() * 10 }
+}
+
+fn main() ! {Console} {
+  let r = handle {
+    handle {
+      handle {
+        handle { step() } { ask() => resume(999) }
+      } { step() => resume(do_flip()) }
+    } { ask() => resume(1) }
+  } { flip() => resume(true) * 1 }
+  println(show(r))
+}

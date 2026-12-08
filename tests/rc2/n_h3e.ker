@@ -1,0 +1,16 @@
+effect Flip { multi flip() -> Bool }
+effect Nop  { nop() -> () }
+
+fn run(fs: Array[() -> Int ! e]) -> Int ! {Console | e} {
+  handle { nop(); fs[0]() } {
+    nop() => resume(()),
+    finally => println("fin"),
+  }
+}
+
+fn main() ! {Console} {
+  let r = handle {
+    run([fn() { if flip() { 1 } else { 2 } }])
+  } { flip() => resume(true) + resume(false) }
+  println(show(r))
+}

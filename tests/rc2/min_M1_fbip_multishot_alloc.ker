@@ -1,0 +1,32 @@
+use std::list::{List, Cons, Nil}
+
+effect M { multi pick(x: Int) -> Int }
+
+@fbip(0)
+fn inc_all(xs: List[Int]) -> List[Int] {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => Cons(x + 1, inc_all(rest)),
+  }
+}
+
+fn upto(n: Int, acc: List[Int]) -> List[Int] {
+  if n == 0 { acc } else { upto(n - 1, Cons(n, acc)) }
+}
+
+fn body() -> String ! {M, RuntimeStats} {
+  let xs = upto(1000, Nil)
+  let k = pick(0)
+  let label = "inc_all_resume"
+  bench_reset_stats()
+  let ys = inc_all(xs)
+  bench_report_stats(label)
+  "{k}: {list::len(ys)}"
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let r = handle { body() } {
+    pick(x) => { let a = resume(1); let b = resume(2); a ++ " / " ++ b },
+  }
+  println(r)
+}

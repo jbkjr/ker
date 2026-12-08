@@ -2267,7 +2267,31 @@ static void v3_wave2a_test(void) {
     puts("PASS v0.3 Wave 3-2A: detached one-shot CONSUMED/EXPIRED, clause end, multi replay, resume state, uncaught Throw, finalizer yield backstop (0 leaks)");
 }
 
+/* A trap raised while a resumed continuation's handler state, a pending
+ * abort packet and a yield in flight are all held by the context: the heap
+ * goes with the trap, and freeing the context afterwards touches none of
+ * them (ASan: no use-after-free). */
+static void rc2_trap_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    KtPrompt p; kt_prompt_push(c,&p,0x3501,NULL,kt_unit(),NULL);
+    kt_cont_set_resume_state(c,kt_ref((KtHeader *)(void *)kt_str_new(c,"state",5)));
+    c->abort=(KtAbort){&p,p.generation,1,(KtHeader *)(void *)kt_str_new(c,"pkt",3)};
+    KtValue arg0=kt_ref((KtHeader *)(void *)kt_str_new(c,"arg",3));
+    kt_yield_start(c,&p,1,&arg0,1);
+    kt_yield_push_frame(c,kt_cont_frame_new(c,add10_resume,NULL,NULL,0,0,0));
+    kt_trap(c,KT_ERR_STACK,7,"trap inside a resumed frame");
+}
+static void rc2_trap_teardown_test(void) {
+    KtCtx *c=kt_ctx_new(); assert(c);
+    assert(kt_ctx_run(c,rc2_trap_entry,NULL)==K_TRAP && kt_ctx_poisoned(c));
+    assert(!c->has_resume_state && !c->abort.packet && !c->yield.frames && c->yield.nargs==0);
+    cont_no_leaks(c);
+    kt_ctx_free(c);
+    puts("PASS v0.3-rc2: trap teardown clears resume state, abort and yield (no use-after-free in kt_ctx_free)");
+}
+
 static void v03_wave1_tests(void) {
+    rc2_trap_teardown_test();
     v3_sprinkler_test();
     v3_var_many_test();
     v3_oneshot_alias_test();

@@ -1,0 +1,17 @@
+effect Pause { multi pause() -> Int, look() -> Int }
+
+fn main() ! {Console} {
+  let r = handle {
+    let a = pause()
+    a + look()
+  } state ks = [] {
+    return(v) => v,
+    pause() => {
+      ks = [resume]
+      let k = ks[0]
+      k(30) + 0
+    },
+    look() => resume(len(ks) + 11),
+  }
+  println("{r}")
+}

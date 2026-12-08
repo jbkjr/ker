@@ -31,6 +31,14 @@ use crate::mir::{SpanId, Sym};
 /// members' copies (the merge copies every member into every other).
 const MERGE_BLOCK_BUDGET: usize = 60_000;
 
+/// Most blocks one merged function of a mutual component may hold (its
+/// members' blocks summed). A larger component is not merged: its members
+/// make their tail calls to each other through the trampoline instead,
+/// when they can (rc2 Fable: a merged function's frame bound grows with
+/// every member copied into it, so a large cycle could not run even one
+/// step in a small stack).
+const MERGE_FRAME_BLOCKS: usize = 256;
+
 /// A call in tail position.
 #[derive(Clone, Debug)]
 pub(crate) struct TailSite {
@@ -182,6 +190,13 @@ fn loopable_in_c(fun: &Fun, sigs: &[Signature]) -> bool {
     })
 }
 
+/// Whether the C emitter keeps continuation frames for `fun` (mirrors
+/// `c_emit_v2::needs_frames`): such a function is no trampoline step.
+pub(crate) fn needs_frames(sigs: &[Signature], fun: &Fun) -> bool {
+    (sigs[fun.sig.index()].status.abort || fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })))
+        && fun.blocks.iter().any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
+}
+
 /// Evidence passed around a loop must be one the caller of the whole loop
 /// provided (an entry parameter), never a frame local to one iteration.
 fn args_loop_safe(fun: &Fun, args: &[V]) -> bool {
@@ -296,6 +311,8 @@ pub fn form_tail_loops(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signature]) -> Lo
     }
     let mut report = LoopReport::default();
     let mut comps: Vec<Vec<Sym>> = Vec::new();
+    let mut tramp: Vec<Vec<Sym>> = Vec::new();
+    let yield_program = funcs.values().any(|f| f.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
     for comp in sccs(&names, &graph) {
         let cyclic = comp.len() > 1 || graph.get(&comp[0]).is_some_and(|e| e.contains(&comp[0]));
         if !cyclic {
@@ -307,10 +324,57 @@ pub fn form_tail_loops(funcs: &mut BTreeMap<Sym, Fun>, sigs: &[Signature]) -> Lo
             s.result == first.result && s.status == first.status && s.fbip == first.fbip
         });
         let blocks: usize = comp.iter().map(|m| funcs[m].blocks.len()).sum();
-        if !compatible || blocks.saturating_mul(comp.len()) > MERGE_BLOCK_BUDGET {
+        if !compatible {
+            continue;
+        }
+        // Effect operations expand to much C per block (prompt lookup,
+        // inline caches), so a cycle that performs any is not merged either.
+        let performs = comp.iter().any(|m| funcs[m].blocks.iter().any(|b| matches!(b.end.0, Term::Perform { .. })));
+        if comp.len() > 1 && (blocks > MERGE_FRAME_BLOCKS || performs) {
+            // Trampoline steps: every member's parameters and every call's
+            // arguments fit a tail request, no callee borrows, and no
+            // member keeps continuation frames.
+            let members: BTreeSet<&Sym> = comp.iter().collect();
+            let fits = comp.iter().all(|m| {
+                let f = &funcs[m];
+                let s = &sigs[f.sig.index()];
+                s.params.len() <= TAIL_REQ_MAX_ARGS
+                    && s.params.iter().all(|p| word_packable(p.rep) && p.mode != Mode::Borrowed)
+                    && !(yield_program && needs_frames(sigs, f))
+                    && sites[m].iter().filter(|st| matches!(&st.callee, Target::Direct(g) if members.contains(g))).all(|st| hoist_ok(f, &st.callee, &st.args, &st.hoist))
+            });
+            if fits {
+                tramp.push(comp);
+                continue;
+            }
+        }
+        if blocks.saturating_mul(comp.len()) > MERGE_BLOCK_BUDGET {
             continue;
         }
         comps.push(comp);
+    }
+    // A component run through the trampoline: tail calls between members
+    // become `TailCall` (the emitter makes them tail requests); a member's
+    // tail calls to itself still become a loop.
+    for comp in &tramp {
+        let members: BTreeSet<&Sym> = comp.iter().collect();
+        for m in comp {
+            let fun = funcs.get_mut(m).expect("member");
+            let mut own = false;
+            for site in &sites[m] {
+                if let Target::Direct(g) = &site.callee {
+                    if members.contains(g) {
+                        apply_site(fun, site);
+                        own |= g == m;
+                    }
+                }
+            }
+            let mut fun = if own { merge_component(funcs, m, std::slice::from_ref(m)) } else { funcs[m].clone() };
+            eliminate_invariant_params(&mut fun);
+            compact(&mut fun);
+            report.looped.insert(m.clone(), comp.iter().cloned().collect());
+            funcs.insert(m.clone(), fun);
+        }
     }
     // Rewrite each member's tail calls within its component to `TailCall`.
     for comp in &comps {
@@ -766,7 +830,18 @@ enum Pos {
 
 struct TcoWalk<'a> {
     r: &'a Resolved,
+    /// The annotated function itself.
+    me: DefId,
     members: &'a [DefId],
+    /// Local `fn`s (by declaration) that reach the cycle: they are lifted
+    /// into functions whose tail calls join it, so they count as members
+    /// (rc2 Fable H5).
+    locals: BTreeSet<crate::ast::NodeId>,
+    /// The position a `return` puts its value in: the function's own tail
+    /// position, unless the `return` is under a barrier (a lambda, a
+    /// handler, a `with` callback, a `for` body, or an `ensures` checked
+    /// after the body; rc2 Fable H5).
+    ret_pos: Pos,
     bad: Vec<(Span, &'static str)>,
 }
 
@@ -775,25 +850,50 @@ impl TcoWalk<'_> {
         if self.r.dispatch_uses.get(&callee.id).is_some_and(|u| u.direct.is_some_and(|d| self.members.contains(&d))) {
             return true;
         }
-        matches!(self.r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(x))) if self.members.contains(x))
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Def(x))) => self.members.contains(x),
+            Some(Res::Local(crate::resolve::LocalId(b))) => self.locals.contains(b),
+            _ => false,
+        }
+    }
+
+    fn is_self(&self, callee: &Expr) -> bool {
+        self.r.dispatch_uses.get(&callee.id).is_some_and(|u| u.direct == Some(self.me))
+            || matches!(self.r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(x))) if *x == self.me)
+    }
+
+    /// Walk `e` with `return` aimed at `ret`.
+    fn under(&mut self, ret: Pos, walk: impl FnOnce(&mut Self)) {
+        let saved = std::mem::replace(&mut self.ret_pos, ret);
+        walk(self);
+        self.ret_pos = saved;
     }
 
     fn block(&mut self, b: &AstBlock, mut pos: Pos) {
+        let saved = self.ret_pos;
         for s in &b.stmts {
             match s {
                 Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => self.expr(value, Pos::Other),
                 // The rest of the block becomes a callback: nothing after a
-                // `with` is in the function's own tail position.
+                // `with` is in the function's own tail position, and a
+                // `return` there leaves only the callback.
                 Stmt::With { expr, .. } => {
                     self.expr(expr, Pos::Other);
                     pos = Pos::Other;
+                    self.ret_pos = Pos::Other;
                 }
-                Stmt::Fn(f) => self.block(&f.body, Pos::Other),
+                // A local `fn` that reaches the cycle is a member: its body
+                // is a tail context of its own; any other one is not.
+                Stmt::Fn(f) => {
+                    let p = if self.locals.contains(&f.id) { Pos::Tail } else { Pos::Other };
+                    self.under(p, |w| w.block(&f.body, p));
+                }
             }
         }
         if let Some(t) = &b.tail {
             self.expr(t, pos);
         }
+        self.ret_pos = saved;
     }
 
     fn call(&mut self, e: &Expr, callee: &Expr, args: &[Expr], pos: Pos) {
@@ -810,7 +910,10 @@ impl TcoWalk<'_> {
         if matches!(callee.kind, ExprKind::Ctor(_)) && pos == Pos::Tail {
             let last = args.len().saturating_sub(1);
             for (i, a) in args.iter().enumerate() {
-                let direct = matches!(&a.kind, ExprKind::Call(c, _) if self.is_member(c));
+                // Tail recursion modulo cons compiles direct self calls
+                // only (rc2 Fable H5: not `Cons(x, g(..))` with `g` another
+                // member of the cycle).
+                let direct = matches!(&a.kind, ExprKind::Call(c, _) if self.is_self(c));
                 self.expr(a, if i == last && direct { Pos::ConsLast } else { Pos::Other });
             }
             return;
@@ -825,11 +928,19 @@ impl TcoWalk<'_> {
             ExprKind::Call(c, args) => self.call(e, c, args, pos),
             ExprKind::Binary(BinOp::Pipe, a, b) => match &b.kind {
                 ExprKind::Call(c, args) if self.is_member(c) => {
-                    if pos == Pos::Other {
+                    if pos != Pos::Tail {
                         self.bad.push((e.span, "this recursive call is not in tail position"));
                     }
                     self.expr(a, Pos::Other);
                     args.iter().for_each(|x| self.expr(x, Pos::Other));
+                }
+                // `x |> f`: a direct call of `f` (rc2 Fable: not a use of
+                // `f` as a value).
+                ExprKind::Var(_) if self.is_member(b) => {
+                    if pos != Pos::Tail {
+                        self.bad.push((e.span, "this recursive call is not in tail position"));
+                    }
+                    self.expr(a, Pos::Other);
                 }
                 _ => {
                     self.expr(a, Pos::Other);
@@ -854,8 +965,17 @@ impl TcoWalk<'_> {
             }
             ExprKind::Block(b) => self.block(b, pos),
             ExprKind::Ascribe(x, _) => self.expr(x, pos),
-            ExprKind::Return(Some(x)) => self.expr(x, Pos::Tail),
-            ExprKind::Lambda(_, b) => self.block(b, Pos::Other),
+            ExprKind::Return(Some(x)) => {
+                let rp = self.ret_pos;
+                self.expr(x, rp)
+            }
+            ExprKind::Lambda(_, b) => self.under(Pos::Other, |w| w.block(b, Pos::Other)),
+            ExprKind::Handle(..) | ExprKind::For { .. } => self.under(Pos::Other, |w| {
+                crate::totality::for_each_child(e, &mut |c| match c {
+                    crate::totality::Child::Expr(x) => w.expr(x, Pos::Other),
+                    crate::totality::Child::Block(b) => w.block(b, Pos::Other),
+                })
+            }),
             ExprKind::Var(_) if self.is_member(e) => {
                 self.bad.push((e.span, "this function is used as a value, so calls through it are not compiled as loops"));
             }
@@ -863,6 +983,57 @@ impl TcoWalk<'_> {
                 crate::totality::Child::Expr(x) => self.expr(x, Pos::Other),
                 crate::totality::Child::Block(b) => self.block(b, Pos::Other),
             }),
+        }
+    }
+}
+
+/// The local `fn`s declared in `body` whose bodies call a member of the
+/// cycle, directly or through another such local `fn`.
+fn cycle_local_fns(r: &Resolved, body: &AstBlock, members: &[DefId]) -> BTreeSet<crate::ast::NodeId> {
+    let mut fns: Vec<&crate::ast::FnDecl> = Vec::new();
+    fn collect_expr<'b>(e: &'b Expr, out: &mut Vec<&'b crate::ast::FnDecl>) {
+        crate::totality::for_each_child(e, &mut |c| match c {
+            crate::totality::Child::Expr(x) => collect_expr(x, out),
+            crate::totality::Child::Block(x) => collect(x, out),
+        });
+    }
+    fn collect<'b>(b: &'b AstBlock, out: &mut Vec<&'b crate::ast::FnDecl>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Fn(f) => {
+                    out.push(f);
+                    collect(&f.body, out);
+                }
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => collect_expr(value, out),
+            }
+        }
+        if let Some(t) = &b.tail {
+            collect_expr(t, out);
+        }
+    }
+    collect(body, &mut fns);
+    let mut set = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        for f in &fns {
+            if set.contains(&f.id) {
+                continue;
+            }
+            let mut hit = false;
+            crate::totality::visit_block(&f.body, &mut |e| {
+                hit |= match r.res.get(&e.id) {
+                    Some(Res::Value(ValueRef::Def(x))) => members.contains(x),
+                    Some(Res::Local(crate::resolve::LocalId(b))) => set.contains(b),
+                    _ => false,
+                } || r.dispatch_uses.get(&e.id).is_some_and(|u| u.direct.is_some_and(|d| members.contains(&d)));
+            });
+            if hit {
+                set.insert(f.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            return set;
         }
     }
 }
@@ -885,8 +1056,10 @@ pub fn check_program(r: &Resolved) -> Vec<Diagnostic> {
         // A postcondition is checked after the body: nothing is in tail
         // position.
         let checked_after = f.contracts.iter().any(|c| c.kind == ContractKind::Ensures);
-        let mut w = TcoWalk { r, members: &members, bad: Vec::new() };
-        w.block(&f.body, if checked_after { Pos::Other } else { Pos::Tail });
+        let top = if checked_after { Pos::Other } else { Pos::Tail };
+        let locals = cycle_local_fns(r, &f.body, &members);
+        let mut w = TcoWalk { r, me: d.id, members: &members, locals, ret_pos: top, bad: Vec::new() };
+        w.block(&f.body, top);
         for (span, why) in w.bad {
             let extra = if checked_after { " (`ensures` is checked after the call returns)" } else { "" };
             out.push(
@@ -904,13 +1077,15 @@ pub fn check_program(r: &Resolved) -> Vec<Diagnostic> {
 }
 
 /// Whether a value of this representation travels in a tail request word
-/// (`KtTailWord`: an integer, a double or a pointer).
+/// (`KtTailWord`: an integer, a double, a pointer, a boxed value, or a
+/// plain struct or tuple by value; rc2 Fable H5).
 pub fn word_packable(rep: Rep) -> bool {
-    !matches!(rep, Rep::Erased | Rep::Pod(_) | Rep::FnPtr(_) | Rep::Prompt | Rep::Token(_))
+    !matches!(rep, Rep::FnPtr(_) | Rep::Prompt | Rep::Token(_))
 }
 
-/// Most arguments a tail request carries (`KT_TAIL_MAX_ARGS`).
-pub const TAIL_REQ_MAX_ARGS: usize = 8;
+/// Most arguments a tail request carries (the emitted request is sized to
+/// the program's widest one; rc2 Fable H5: no longer 8).
+pub const TAIL_REQ_MAX_ARGS: usize = 64;
 
 /// Turns tail calls through closures into `TailCall(Closure(..))` (an owned
 /// closure is consumed by it: the C driver drops it once the callee has

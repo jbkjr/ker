@@ -48,7 +48,7 @@ fn op_uses(o: &Op) -> Vec<V> {
     match o {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
         Op::ContResumeState(v) => vec![*v],
-        Op::ContClauseEnd(k, ev) => vec![*k, *ev],
+        Op::ContClauseEnd(k, ev, av) => [*k, *ev].into_iter().chain(*av).collect(),
         Op::YieldStart { prompt, args, .. } => {
             std::iter::once(*prompt).chain(args.iter().copied()).collect()
         }
@@ -511,6 +511,17 @@ impl Flow<'_> {
                 && !b.roots.is_empty()
                 && (a.roots.contains(&Root::Unknown) || b.roots.contains(&Root::Unknown)))
     }
+    /// rc2 (Fable H1): consuming an owned value with only known roots (made
+    /// in this function) cannot invalidate a borrow of unknown provenance
+    /// (a borrowed parameter's, or one projected from it): that borrow's
+    /// owner is outside this function, and a borrow derived from the
+    /// consumed value would carry its roots.
+    fn fresh_beside_opaque(fresh: &Info, borrow: &Info) -> bool {
+        !fresh.roots.is_empty()
+            && !fresh.roots.contains(&Root::Unknown)
+            && !borrow.roots.is_empty()
+            && borrow.roots.iter().all(|r| *r == Root::Unknown)
+    }
     fn has_immortal_tags(&self, rep: Rep) -> bool {
         match rep {
             Rep::Ref(k) => self
@@ -740,6 +751,7 @@ impl Flow<'_> {
                     if self.val(*b).mode == Mode::Borrowed
                         && (live.contains(b) || args.contains(b))
                         && Self::overlaps(&infos[i], bi)
+                        && !Self::fresh_beside_opaque(&infos[i], bi)
                         && !(alias_safe && args.contains(b) && !live.contains(b))
                     {
                         self.err("call consumes alias with live borrow");
@@ -854,14 +866,28 @@ impl Flow<'_> {
                 }
                 None
             }
-            Op::ContClauseEnd(k, ev) => {
+            Op::ContClauseEnd(k, ev, av) => {
                 self.expect(*ev, Val::copy(Rep::Evidence));
                 self.read(s, *ev);
                 if !matches!(self.lir.rt_obj_of(self.val(*k).rep), Some(RtObj::Closure(_))) {
                     self.err("ContClauseEnd requires a continuation closure");
                 }
                 self.read(s, *k);
-                None
+                match av {
+                    Some(av) => {
+                        let w = self.val(*av);
+                        if w.mode == Mode::Borrowed || !kt_value_marshalable(self.lir, w.rep) {
+                            self.err("ContClauseEnd answer must be owned or copy and marshalable");
+                        }
+                        if w.mode == Mode::Owned {
+                            self.consume(s, *av, live);
+                        } else {
+                            self.read(s, *av);
+                        }
+                        Some((w, Info::default()))
+                    }
+                    None => None,
+                }
             }
             Op::FnRef(sym) => {
                 let Some(fun) = self.lir.funcs.get(sym) else {
@@ -2413,6 +2439,7 @@ impl Flow<'_> {
                             if self.val(*b).mode == Mode::Borrowed
                                 && (live.contains(b) || args.contains(b))
                                 && Self::overlaps(&infos[i], bi)
+                                && !Self::fresh_beside_opaque(&infos[i], bi)
                             {
                                 self.err("Perform consumes alias with live borrow");
                             }

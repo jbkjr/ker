@@ -1,0 +1,16 @@
+effect Ask { ctl ask() -> Int }
+effect Nop { nop() -> () }
+
+fn do_ask() -> Int ! {Ask} { ask() }
+
+fn main() ! {Console} {
+  let r = handle {
+    handle { nop(); 1 } {
+      nop() => resume(()),
+      finally => { let _ = do_ask(); () },
+    }
+  } {
+    ask() => { println("ran ask"); resume(0) + 100 },
+  }
+  println(show(r))
+}

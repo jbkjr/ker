@@ -1,0 +1,16 @@
+use std::list::{List, Cons, Nil}
+
+effect O { ctl op(x: Int) -> Int }
+
+// only inspects xs: inferred borrowed
+fn callee(xs: List[Int]) -> Int ! O {
+  match xs { Nil => 0, Cons(x, r) => op(x) + callee(r) }
+}
+
+fn main() ! Console {
+  let v = Cons(1, Cons(2, Nil))
+  let r = handle { callee(v) } {
+    op(x) => if x == 2 { 0 - 1 } else { resume(x) },
+  }
+  println("r = {r}")
+}

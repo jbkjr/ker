@@ -1,0 +1,19 @@
+// Self tail recursion, @tco accepted: the list parameter is only inspected
+// (borrow inference: Borrowed), and the recursive call passes a fresh list
+// from a helper, which the caller must drop after the call returns.
+use std::list::{List, Cons, Nil}
+
+fn mk(x: Int) -> List[Int] { Cons(x % 1000 + 1, Nil) }
+
+@tco
+fn f(n: Int, xs: List[Int]) -> Int {
+  match xs {
+    Nil => 0,
+    Cons(x, _) => if n == 0 { x } else { f(n - 1, mk(x)) },
+  }
+}
+
+fn main() ! Console {
+  println("r = {f(10, Nil)} {f(10, mk(0))}")
+  println("r = {f(10000000, mk(0))}")
+}

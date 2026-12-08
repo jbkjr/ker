@@ -1,0 +1,21 @@
+use std::list::{List, Cons, Nil}
+
+effect L { log(s: Int) -> Unit }
+
+fn f(xs: List[Int]) -> Int ! L {
+  log(7)
+  match xs {
+    Nil => 0,
+    Cons(x, _) => x,
+  }
+}
+
+fn g() -> Int ! L {
+  let v = Cons(1, Nil)
+  f(v)
+}
+
+fn main() ! Console {
+  let r = handle { g() } { log(s) => { println("{s}"); resume() } }
+  println("{r}")
+}

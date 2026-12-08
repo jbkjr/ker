@@ -1,0 +1,13 @@
+use std::list::{List, Cons, Nil}
+
+effect E { op(x: Int) -> Int }
+
+fn callee(xs: List[Int]) -> Int ! E {
+  match xs { Nil => 0, Cons(x, r) => op(x) + callee(r) }
+}
+
+fn main() ! Console {
+  var v = Cons(1, Nil)
+  let r = handle { callee(v) } { op(x) => resume(x) }
+  println("{r}")
+}

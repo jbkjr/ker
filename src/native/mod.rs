@@ -181,12 +181,52 @@ fn fbip_error(program: &Program, errs: &[String]) -> Option<NativeError> {
     Some(err)
 }
 
+/// `E_TCO` for each `@tco` function the back end did not compile as a loop
+/// (`crate::c_emit_v2::tco_violations`, rc2 Fable H5): the source-level
+/// check accepted it, but a recursive call still uses C stack per step.
+fn tco_errors(program: &Program, lir: &crate::lir::Lir) -> Vec<NativeError> {
+    crate::c_emit_v2::tco_violations(lir)
+        .into_iter()
+        .map(|(sym, why)| {
+            let id = sym.2.path.last().and_then(|n| n.strip_prefix('f')).and_then(|r| r.split('_').next()?.parse::<usize>().ok());
+            let f = id.and_then(|i| program.functions.get(i));
+            let name = f.map(|f| f.origin.clone().unwrap_or_else(|| f.name.clone())).unwrap_or_else(|| format!("{sym:?}"));
+            let mut err = NativeError::new(
+                "E_TCO",
+                format!("`{name}` is marked `@tco`, but {why}: it would use stack space for every step instead of running as a loop"),
+            );
+            if let Some(f) = f {
+                err.source = Some(f.source);
+                err.span = Some(f.span);
+            }
+            err
+        })
+        .collect()
+}
+
+/// The back end's `@tco` check for `ker check` (rc2 Fable H5): lowers the
+/// program as a build would and reports `E_TCO` for every `@tco` function
+/// not compiled as a loop. A program the back end cannot lower for another
+/// reason reports nothing here (its build reports that).
+pub fn tco_check(program: &Program) -> Vec<NativeError> {
+    if !program.functions.iter().any(|f| f.tco) {
+        return Vec::new();
+    }
+    let opts = NativeOptions::default();
+    let Ok(lowered) = crate::lower_mir::lower_core_to_mir_full(program, &opts) else { return Vec::new() };
+    let Ok(lir) = crate::lower_lir::lower_mir_to_lir(&lowered.mir) else { return Vec::new() };
+    tco_errors(program, &lir)
+}
+
 /// Core IR → MIR → LIR → C11 (`runtime_v2.h`).
 fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let functions = lowered.mir.defs.len();
     let lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
+    if let Some(e) = tco_errors(program, &lir).into_iter().next() {
+        return Err(e);
+    }
     let mode = if opts.shared {
         crate::c_emit_v2::EmitMode::Shared
     } else {

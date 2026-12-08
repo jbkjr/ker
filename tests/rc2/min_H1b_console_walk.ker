@@ -1,0 +1,15 @@
+use std::list::{List, Cons, Nil}
+
+fn show_all(xs: List[Int]) -> Unit ! Console {
+  match xs {
+    Nil => (),
+    Cons(x, r) => {
+      println("{x}")
+      show_all(r)
+    },
+  }
+}
+
+fn main() ! Console {
+  show_all(Cons(1, Cons(2, Nil)))
+}

@@ -1,0 +1,11 @@
+// @tco false positive? A nested fn that tail-calls the outer function,
+// itself called in tail position.
+@tco
+fn f(n: Int, acc: Int) -> Int {
+  fn go(m: Int, a: Int) -> Int { f(m, a) }
+  if n == 0 { acc } else { go(n - 1, acc + 1) }
+}
+
+fn main() ! Console {
+  println("r = {f(10, 0)}")
+}

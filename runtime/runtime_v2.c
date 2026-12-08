@@ -362,6 +362,9 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
         /* Suspended frames and continuations went with the heap: none of
          * their unwind hooks (user finally code) runs after a trap. */
         c->yield=(KtYield){0};
+        /* Every other KtCtx field that can own a heap value went with the
+         * heap too: a later kt_ctx_free must not drop any of them. */
+        c->resume_state=kt_unit(); c->has_resume_state=0;
     }
     if (c->boundary) longjmp(c->boundary->jump,1);
     fprintf(stderr,"Ker trap %u at %u: %s\n",code,span,msg);
@@ -1540,7 +1543,19 @@ KtContFrame *kt_cont_frame_new(KtCtx *c,KtResumeFn resume,KtUnwindFn unwind,KtDr
     ++c->slab->stats.cont_allocs;
     return f;
 }
+/* The target of a cancel abort: never on any prompt stack, so no frame
+ * claims it (see KT_FRAME_FLAG_CANCEL). */
+static KtPrompt cancel_target;
+int kt_abort_is_cancel(const KtCtx *c) {
+    return c->status==K_ABORT && c->abort.target==&cancel_target;
+}
 KtValue kt_cont_frame_resume(KtCtx *c,KtContFrame *f,KtEvidence ev,KtPrompt *p,KtValue v,int is_multi) {
+    if (is_multi==2) {
+        if (f) return f->resume_fn(c,f,ev,p,v,2);
+        kt_value_drop(c,v);
+        if (c->status==K_OK) { c->abort=(KtAbort){&cancel_target,0,0,NULL}; c->status=K_ABORT; }
+        return kt_unit();
+    }
     return f?f->resume_fn(c,f,ev,p,v,is_multi?1:0):v;
 }
 void kt_yield_start(KtCtx *c,KtPrompt *target,uint32_t op,const KtValue *args,uint32_t nargs) {
@@ -1716,9 +1731,41 @@ void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain,KtEvidence ev) {
     while (i) run_unwind_hook(c,seg[--i],ev);
     if (seg!=local) mem_free(c,seg);
 }
+/* Whether unwinding the chain would run user code: a finally clause of a
+ * suspended handler, or a hook of a frame that is not a prompt frame. */
 static int chain_has_hooks(const KtContFrame *f) {
-    for (;f;f=f->next) if (f->unwind_fn) return 1;
+    for (;f;f=f->next) {
+        if (f->unwind_fn && (!(f->flags&KT_FRAME_FLAG_PROMPT) || (f->flags&KT_FRAME_FLAG_FINALLY))) return 1;
+    }
     return 0;
+}
+/* Unwinds a borrowed chain under evidence ev with the abort-in-flight rule
+ * of run_unwind_hook. A chain of emitted frames (KT_FRAME_FLAG_CANCEL) is
+ * resumed in cancel mode; returns 1 when it ran to completion instead, with
+ * *out (if not NULL, and no abort was in flight) owning its answer. */
+static int cont_unwind_chain(KtCtx *c,KtContFrame *chain,KtEvidence ev,KtValue *out) {
+    if (!chain) return 0;
+    if (!(chain->flags&KT_FRAME_FLAG_CANCEL)) { kt_cont_unwind_lifo(c,chain,ev); return 0; }
+    /* No finally clause anywhere in it: dropping the frames is the unwind. */
+    if (!chain_has_hooks(chain)) return 0;
+    if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"unwinding with a pending yield");
+    int had=c->status==K_ABORT;
+    KtAbort saved=c->abort;
+    if (had) { c->abort=(KtAbort){0}; c->status=K_OK; }
+    KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,kt_unit(),2);
+    if (c->status==K_YIELD)
+        kt_trap(c,KT_ERR_INVALID,0,"a continuation being unwound performed an operation its handler had already answered");
+    int done=0;
+    if (kt_abort_is_cancel(c)) { c->abort=(KtAbort){0}; c->status=K_OK; }
+    else if (c->status==K_OK) done=1;
+    if (!done) kt_value_drop(c,r);
+    if (had) {
+        if (c->status==K_ABORT) kt_drop(c,saved.packet);
+        else { c->abort=saved; c->status=K_ABORT; }
+    }
+    if (done && (had || !out)) { kt_value_drop(c,r); done=0; }
+    if (done) *out=r;
+    return done;
 }
 /* k is resumable and linked: detach it, unwind and drop its frames. A
  * parked k (no references left) is freed as well. Nothing touches k after
@@ -1729,21 +1776,25 @@ static void cont_unwind_now(KtCtx *c,KtCont *k) {
     k->prompt=NULL; k->state=KT_CONT_UNWOUND;
     KtContFrame *chain=k->frames; k->frames=NULL;
     if (parked) mem_free(c,k);
-    kt_cont_unwind_lifo(c,chain,NULL);
+    (void)cont_unwind_chain(c,chain,NULL,NULL);
     if (chain) kt_drop(c,&chain->hdr);
 }
 void kt_cont_unwind(KtCtx *c,KtCont *k) {
     if (k && k->linked && k->state==KT_CONT_ACTIVE) cont_unwind_now(c,k);
 }
-void kt_cont_clause_end(KtCtx *c,KtCont *k,KtEvidence ev) {
+int kt_cont_clause_end_v(KtCtx *c,KtCont *k,KtEvidence ev,KtValue *recovered) {
     if (!k || !(k->flags&KT_CONT_F_DETACHED) || k->state!=KT_CONT_ACTIVE || (k->flags&KT_CONT_F_RESUMED))
-        return;
+        return 0;
     /* A multi-shot continuation without finally blocks stays resumable. */
-    if (k->mode==KT_CONT_MULTI && !chain_has_hooks(k->frames)) return;
+    if (k->mode==KT_CONT_MULTI && !chain_has_hooks(k->frames)) return 0;
     k->state=KT_CONT_UNWOUND;
     KtContFrame *chain=k->frames; k->frames=NULL;
-    kt_cont_unwind_lifo(c,chain,ev);
+    int done=cont_unwind_chain(c,chain,ev,recovered);
     if (chain) kt_drop(c,&chain->hdr);
+    return done;
+}
+void kt_cont_clause_end(KtCtx *c,KtCont *k,KtEvidence ev) {
+    (void)kt_cont_clause_end_v(c,k,ev,NULL);
 }
 void kt_prompt_unwind_conts(KtCtx *c,KtPrompt *p) {
     while (p->active_conts) cont_unwind_now(c,p->active_conts);

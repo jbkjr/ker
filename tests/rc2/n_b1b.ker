@@ -1,0 +1,27 @@
+effect Flip { multi flip() -> Bool }
+effect S    { get() -> Int }
+
+fn do_flip() -> Int ! {Flip} { if flip() { 1 } else { 2 } }
+
+fn main() ! {Console} {
+  let r = handle {
+    handle {
+      handle {
+        let a = get()
+        let b = get()
+        a * 100 + b
+      } state s = 100 {
+        get() => resume(get()),
+        return(v) => v + s,
+      }
+    } state s = 10 {
+      get() => {
+        let d = do_flip()
+        s = s + d
+        resume(s)
+      },
+      return(v) => v + s * 1000,
+    }
+  } { flip() => resume(true) + resume(false) }
+  println(show(r))
+}

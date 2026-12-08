@@ -1,0 +1,12 @@
+type Spine[a] = End | Link(a, Spine[a])
+effect P { plain(x: Int) -> Int }
+
+fn ssum(s: Spine[Int]) -> Int {
+  match s { End => 0, Link(x, r) => x + ssum(r) }
+}
+
+fn main() ! Console {
+  let s = Link(1, Link(2, End))
+  let t = handle { let f = fn(x: Int) { plain(x) + ssum(s) }; f(1) } { plain(x) => resume(x) }
+  println(show(t))
+}

@@ -10,7 +10,7 @@ use crate::resolve::*;
 use crate::types::*;
 
 use super::tables::std_adt_name;
-use super::{Collector, EffCtx, HandlerInfo, Infer, OpenHandler, PendingIrrefutable, VarScope};
+use super::{Collector, EffCtx, HandlerInfo, Infer, OneShotTail, OpenHandler, PendingIrrefutable, VarScope};
 
 impl<'r> Infer<'r> {
     /// Postfix `e?`: unwrap a `Result[a, err]`, throwing `err` (`Throw[err]`)
@@ -588,14 +588,9 @@ impl<'r> Infer<'r> {
                 }
             }
         }
-        for (t, span) in region.tails {
-            if !self.pred_given(&Pred::OneShot(t.clone())) {
-                let shown = self.show_row(&t);
-                if reported.insert(shown.clone()) {
-                    let msg = format!("{} must be one-shot, but it may perform any effect in `{}`, including `multi` operations.", what, shown);
-                    self.error("E_NOT_ONESHOT", span, msg).hint = Some(format!("Add `where OneShot[{}]` to the signature.", shown));
-                }
-            }
+        for (tail, span, handled) in region.tails {
+            let ob = OneShotTail { tail, handled, span, source: self.source, what: what.to_string() };
+            self.check_oneshot_tail(ob, true, &mut reported);
         }
     }
 

@@ -279,7 +279,13 @@ impl<'r> Lowerer<'r> {
                     TyCon::Char => IrType::Char,
                     // `Never`, continuations and capability handles are
                     // statically known only (handles are opaque at run time).
-                    TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
+                    // A continuation's resume value and result are known
+                    // statically (v0.3): native code stores it as a closure.
+                    TyCon::Cont => match args.first() {
+                        Some(Ty::Fn(ps, r, _)) => IrType::Cont(ps.iter().map(|x| self.ir_with(x, leaf)).collect(), Box::new(self.ir_with(r, leaf))),
+                        _ => IrType::Erased,
+                    },
+                    TyCon::Bytes | TyCon::Never | TyCon::Cap(_) => IrType::Erased,
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,

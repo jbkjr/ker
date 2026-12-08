@@ -267,25 +267,32 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     }
     match cmd.as_str() {
-        "check" => with_checked_opts(
-            opts.file(0),
-            CheckOptions { release: opts.has("--release"), strict: opts.has("--strict"), contracts_verify_proved: verify_proved, shared_exports: false },
-            err,
-            |c, _err| {
-                if json {
-                    let _ = writeln!(out, "{}", c.report_json().to_pretty());
-                } else {
-                    let _ = write!(out, "{}", c.render());
-                    for h in c.holes() {
-                        let _ = writeln!(out, "{}", h.render(&c.sources));
-                    }
-                    if c.ok() {
-                        let _ = writeln!(out, "ok: no errors");
-                    }
+        "check" => {
+            let Some(path) = opts.file(0) else { return usage(err) };
+            let copts = CheckOptions { release: opts.has("--release"), strict: opts.has("--strict"), contracts_verify_proved: verify_proved, shared_exports: false };
+            let mut c = match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, copts)) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
+                    return 2;
                 }
-                exit_ok(c)
-            },
-        ),
+            };
+            // The back end's `@tco` check too (rc2), so `ker check` reports
+            // what `ker build` would.
+            driver::check_tco_backend(&mut c);
+            if json {
+                let _ = writeln!(out, "{}", c.report_json().to_pretty());
+            } else {
+                let _ = write!(out, "{}", c.render());
+                for h in c.holes() {
+                    let _ = writeln!(out, "{}", h.render(&c.sources));
+                }
+                if c.ok() {
+                    let _ = writeln!(out, "ok: no errors");
+                }
+            }
+            exit_ok(&c)
+        }
         "fmt" => cmd_fmt(&opts, out, err),
         "hash" => with_checked(opts.file(0), err, |c, _err| {
             let r = &c.resolved;

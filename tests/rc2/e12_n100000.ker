@@ -1,0 +1,23 @@
+// A plain clause that pushes to array state, then either resumes or throws.
+effect Log { log(x: Int) -> Unit }
+
+fn spin(i: Int, n: Int) -> Int ! Log {
+  if i == n { 0 } else { log(i); spin(i + 1, n) }
+}
+
+fn t1(n: Int, lim: Int) -> Result[Int, String] ! Console {
+  with attempt()
+  handle spin(0, n) state xs = [] {
+    return(v) => len(xs),
+    log(x) => {
+      xs = xs.push(x)
+      if x == lim { throw("thrown at {x} len={len(xs)}") } else { resume(()) }
+    },
+    finally => println("fin len={len(xs)}"),
+  }
+}
+
+fn main() ! Console {
+  println("a = {t1(10, 7)}")
+  println("b = {t1(100000, 100000 - 1)}")
+}

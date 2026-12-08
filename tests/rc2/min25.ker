@@ -1,0 +1,7 @@
+use std::list::{List, Cons, Nil}
+
+fn f0(a0: List[Int]) -> Int ! Console { println("x"); 5 }
+
+fn main() ! Console {
+  println("{f0(Cons(1, Nil))}")
+}

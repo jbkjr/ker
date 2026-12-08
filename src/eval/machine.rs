@@ -37,6 +37,28 @@ pub struct ContValue<'p> {
     state: std::cell::Cell<ContState>,
 }
 
+impl<'p> ContValue<'p> {
+    /// Moves the values this (uniquely owned, dropping) continuation's
+    /// frames hold into `out`, so dropping it does not recurse into them
+    /// (see `Value`'s iterative drop).
+    /// Whether any frames are left to drop (`take_values` empties them).
+    pub(super) fn holds_frames(&self) -> bool {
+        self.frames.try_borrow().map_or(true, |f| !f.is_empty())
+    }
+
+    pub(super) fn take_values(&mut self, out: &mut Vec<Value<'p>>) {
+        for f in self.frames.get_mut().drain(..) {
+            match f {
+                Frame::Let { env: Some(env), .. } => out.extend(env),
+                Frame::Handler(h) => out.extend(h.state),
+                Frame::Fin(_, v) => out.extend(v),
+                Frame::ClauseEnd(k) => out.push(Value::Cont(k)),
+                _ => {}
+            }
+        }
+    }
+}
+
 impl fmt::Debug for ContValue<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<continuation of {} frames, {:?}>", self.frames.borrow().len(), self.state.get())

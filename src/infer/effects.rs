@@ -2,6 +2,8 @@
 //! (`OneShot`/`ThreadSafe`/`Send`/`Data`), totality/divergence checking and
 //! scoped capabilities.
 
+use std::collections::HashSet;
+
 use crate::ast::*;
 use crate::diag::RepairEdit;
 use crate::resolve::*;
@@ -9,7 +11,7 @@ use crate::span::{SourceId, Span};
 use crate::totality::DivKey;
 use crate::types::*;
 
-use super::{DivCtx, EffCtx, Infer, Inst, Origin, PendingIrrefutable, TailGoal, Target, Wanted};
+use super::{DivCtx, EffCtx, Infer, Inst, OneShotTail, Origin, PendingIrrefutable, TailGoal, Target, Wanted};
 
 impl<'r> Infer<'r> {
     // -----------------------------------------------------------------------
@@ -189,13 +191,18 @@ impl<'r> Infer<'r> {
             return;
         }
         let (labels, mut tail) = self.s.zonk(row).row_parts();
-        // `OneShot` tail closure: a local closure's still-flexible latent row
-        // called inside a one-shot region performs only the labels it has
-        // now; it may not absorb the ambient row (which can hold `multi`
-        // effects handled further out).
-        if let (Ty::Var(v), true) = (&tail, self.flex_local) {
+        // `OneShot` tail closure: a function value's still-flexible latent
+        // row called inside a one-shot region performs only the labels it
+        // has now; it may not absorb the ambient row (which can hold `multi`
+        // effects handled further out). A value's row that already is the
+        // ambient row (rc2 Neon HIGH-3: `let _ = g()` before the region) is
+        // kept as an obligation on the definition's own row instead.
+        let mut ambient_tail = false;
+        if let Ty::Var(v) = &tail {
             let (_, amb_tail) = self.s.zonk(&self.ambient).row_parts();
-            if amb_tail != tail {
+            if amb_tail == tail {
+                ambient_tail = true;
+            } else if self.flex_local {
                 self.s.bind_var(*v, Ty::RowEmpty);
                 tail = Ty::RowEmpty;
             }
@@ -216,8 +223,11 @@ impl<'r> Infer<'r> {
                     None => c.labels.push((l.clone(), span)),
                 }
             }
-            if let Ty::Rigid(_) = tail {
-                c.tails.push((tail.clone(), span));
+            // rc2 (Neon HIGH-3): the ambient tail is kept too; it may still
+            // resolve to `multi` effects.
+            if matches!(tail, Ty::Rigid(_)) || ambient_tail {
+                let rest = inner.iter().flatten().map(|h| (*h).clone()).collect();
+                c.tails.push((tail.clone(), span, rest));
             }
         }
     }
@@ -952,7 +962,60 @@ impl<'r> Infer<'r> {
         for (p, span, src) in ps {
             self.check_pred(&p, span, src);
         }
+        self.close_oneshot_tails(0);
         self.close_deferred_rows(0);
+    }
+
+    /// Check a `OneShot` region's obligation on a collected row tail
+    /// (`check_oneshot_region`, rc2 Neon HIGH-3). The labels it has
+    /// resolved to, less those the handlers inside the region handle, may
+    /// not be `multi`; a rigid rest needs a `OneShot` given; a rest still
+    /// flexible is deferred to the end of the definition when `defer`, and
+    /// is otherwise closed like any `OneShot[e]` obligation (the
+    /// definition's own row is closed with it).
+    pub(super) fn check_oneshot_tail(&mut self, ob: OneShotTail, defer: bool, reported: &mut HashSet<String>) {
+        let saved = self.source;
+        self.source = ob.source;
+        let (labels, tail) = self.s.zonk(&ob.tail).row_parts();
+        let mut inner: Vec<Option<&(String, Vec<Ty>)>> = ob.handled.iter().map(Some).collect();
+        for (l, args) in &labels {
+            let s = &self.s;
+            if let Some(h) = inner.iter_mut().find(|h| h.is_some_and(|(hl, ha)| hl == l && !s.args_apart(args, ha))) {
+                *h = None;
+                continue;
+            }
+            if let Some((eff, op)) = self.multi_op(l) {
+                if reported.insert(eff.clone()) {
+                    let msg = format!("{} must be one-shot, but it calls a function that may perform `{}`, whose `multi` operation `{}` may resume more than once.", ob.what, eff, op);
+                    self.error("E_NOT_ONESHOT", ob.span, msg).hint = Some(format!("Perform `{}` outside this region, or handle it inside.", eff));
+                }
+            }
+        }
+        match tail {
+            Ty::Rigid(_) if !self.pred_given(&Pred::OneShot(tail.clone())) => {
+                let shown = self.show_row(&tail);
+                if reported.insert(shown.clone()) {
+                    let msg = format!("{} must be one-shot, but it may perform any effect in `{}`, including `multi` operations.", ob.what, shown);
+                    self.error("E_NOT_ONESHOT", ob.span, msg).hint = Some(format!("Add `where OneShot[{}]` to the signature.", shown));
+                }
+            }
+            Ty::Var(_) if defer => {
+                let handled = inner.iter().flatten().map(|h| (*h).clone()).collect();
+                self.oneshot_tails.push(OneShotTail { tail, handled, ..ob });
+            }
+            Ty::Var(_) => self.check_pred(&Pred::OneShot(tail), ob.span, ob.source),
+            _ => {}
+        }
+        self.source = saved;
+    }
+
+    /// Check the deferred `OneShot` tail obligations from `from` on.
+    pub(super) fn close_oneshot_tails(&mut self, from: usize) {
+        let obs: Vec<_> = self.oneshot_tails.drain(from.min(self.oneshot_tails.len())..).collect();
+        let mut reported = HashSet::new();
+        for ob in obs {
+            self.check_oneshot_tail(ob, false, &mut reported);
+        }
     }
 
 }

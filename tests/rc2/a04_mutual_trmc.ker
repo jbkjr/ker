@@ -1,0 +1,21 @@
+// @tco accepts Cons(x, g(..)) where g is another member of the cycle, but
+// TRMC only compiles self calls.
+use std::list::{List, Cons, Nil}
+
+@tco
+fn f(n: Int) -> List[Int] {
+  if n == 0 { Nil } else { Cons(n, g(n - 1)) }
+}
+
+fn g(n: Int) -> List[Int] {
+  f(n)
+}
+
+fn total(xs: List[Int], acc: Int) -> Int {
+  match xs { Nil => acc, Cons(x, r) => total(r, acc + x) }
+}
+
+fn main() ! Console {
+  println("r = {total(f(10), 0)}")
+  println("r = {total(f(1000000), 0)}")
+}

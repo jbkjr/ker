@@ -1,0 +1,14 @@
+// @tco with ensures: the checker treats the body as non-tail, but `return`
+// resets the position to Tail.
+@tco
+fn f(n: Int, acc: Int) -> Int
+  ensures result >= 0
+{
+  if n == 0 { return acc }
+  return f(n - 1, acc + 1)
+}
+
+fn main() ! Console {
+  println("r = {f(10, 0)}")
+  println("r = {f(1000000, 0)}")
+}

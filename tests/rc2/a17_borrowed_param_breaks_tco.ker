@@ -1,0 +1,23 @@
+// A mutual tail cycle where one member builds a heap value and passes it to
+// a member that only inspects it (borrow inference makes that parameter
+// Borrowed). The caller must then drop the temporary after the call, so the
+// call is no longer compiled as a tail call, although @tco accepts it.
+use std::list::{List, Cons, Nil}
+
+@tco
+fn a(n: Int, acc: Int) -> Int {
+  if n == 0 { acc } else { b(n - 1, Cons(acc % 1000, Nil)) }
+}
+
+@tco
+fn b(n: Int, xs: List[Int]) -> Int {
+  match xs {
+    Nil => 0,
+    Cons(x, _) => if n == 0 { x } else { a(n - 1, x + 3) },
+  }
+}
+
+fn main() ! Console {
+  println("r = {a(10, 0)}")
+  println("r = {a(10000000, 0)}")
+}

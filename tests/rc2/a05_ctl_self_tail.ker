@@ -1,0 +1,19 @@
+// @tco self tail call in a function that performs a `ctl` op (suspend status):
+// form_tail_loops skips suspending functions.
+effect E { ctl once() -> Int }
+
+@tco
+fn count(n: Int, acc: Int) -> Int ! E {
+  if n == 0 { acc } else { count(n - 1, acc + once()) }
+}
+
+fn run(n: Int) -> Int {
+  handle count(n, 0) {
+    once() => resume(1),
+  }
+}
+
+fn main() ! Console {
+  println("r = {run(10)}")
+  println("r = {run(1000000)}")
+}

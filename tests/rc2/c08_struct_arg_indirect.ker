@@ -1,0 +1,19 @@
+// Indirect tail cycle passing a small struct and a tuple (possibly unboxed Pod reps).
+struct V2 { x: Int, y: Int }
+
+fn bounce(n: Int, v: V2, k: (Int, V2) -> Int) -> Int {
+  if n == 0 { v.x * 1000 + v.y } else { k(n - 1, V2 { x: v.y, y: (v.x + 1) % 997 }) }
+}
+
+fn hop(n: Int, v: V2) -> Int { bounce(n, v, hop) }
+
+fn bt(n: Int, t: (Int, Float), k: (Int, (Int, Float)) -> Int) -> Int {
+  if n == 0 { t.0 } else { k(n - 1, (t.0 + 1, t.1 * 0.5)) }
+}
+
+fn ht(n: Int, t: (Int, Float)) -> Int { bt(n, t, ht) }
+
+fn main() ! Console {
+  println("r = {hop(10, V2 { x: 0, y: 0 })} {ht(10, (0, 1.0))}")
+  println("r = {hop(1000000, V2 { x: 0, y: 0 })} {ht(1000000, (0, 1.0))}")
+}

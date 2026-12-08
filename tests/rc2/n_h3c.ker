@@ -1,0 +1,18 @@
+effect Flip { multi flip() -> Bool }
+effect Nop  { nop() -> () }
+
+fn run(p) {
+  let (g, _) = p
+  let q = (g, 0)
+  handle { nop(); (q.0)() } {
+    nop() => resume(()),
+    finally => println("fin"),
+  }
+}
+
+fn main() ! {Console} {
+  let r = handle {
+    run((fn() { if flip() { 1 } else { 2 } }, 0))
+  } { flip() => resume(true) + resume(false) }
+  println(show(r))
+}

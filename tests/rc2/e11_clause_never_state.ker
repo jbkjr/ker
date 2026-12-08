@@ -1,0 +1,58 @@
+// Plain (Tail) clauses that modify heap/int state and then take a Never
+// path (throw, or an outer abort) instead of resuming. Only state committed
+// by a resume is visible to finally/return afterwards.
+effect Log { log(x: Int) -> Unit }
+effect Stop { stop(c: Int) -> Never }
+
+fn spin(i: Int, n: Int) -> Int ! Log {
+  if i == n { 0 } else { log(i); spin(i + 1, n) }
+}
+
+fn t1(lim: Int) -> Result[Int, String] ! Console {
+  with attempt()
+  handle spin(0, 100000) state xs = [] {
+    return(v) => len(xs),
+    log(x) => {
+      xs = xs.push(x)
+      if x == lim { throw("thrown at {x} len={len(xs)}") } else { resume(()) }
+    },
+    finally => println("t1 fin len={len(xs)} last={if len(xs) > 0 { xs[len(xs) - 1] } else { 0 - 1 }}"),
+  }
+}
+
+fn t2(lim: Int) -> Int ! Console {
+  handle {
+    handle spin(0, 100000) state c = 0 {
+      return(v) => c,
+      log(x) => {
+        c += 1000
+        if x == lim { stop(c) } else { c = c - 999; resume(()) }
+      },
+      finally => println("t2 inner fin c={c}"),
+    }
+  } {
+    stop(code) => code,
+    finally => println("t2 outer fin"),
+  }
+}
+
+fn drive(k: Int, acc: Int) -> Int ! Console {
+  if k == 0 { acc } else {
+    let r = handle {
+      handle spin(0, k % 9 + 1) state c = 0 {
+        return(v) => c,
+        log(x) => { c += 1; if c == 3 { stop(c * 10) } else { resume(()) } },
+      }
+    } { stop(code) => code }
+    drive(k - 1, acc + r)
+  }
+}
+
+fn main() ! Console {
+  println("t1 = {t1(7)}")
+  println("t1 = {t1(99999)}")
+  println("t1 = {t1(0 - 1)}")
+  println("t2 = {t2(5)}")
+  println("t2 = {t2(50000)}")
+  println("drive = {drive(100000, 0)}")
+}

@@ -1,0 +1,29 @@
+// A fatal trap (out-of-bounds index) inside the body after a resume of a
+// handler with heap state whose clause has a Never path (compiled with
+// continuations). Expected: exit 3, no finally output.
+effect Log { log(x: Int) -> Unit }
+
+fn body(k: Int) -> Int ! {Log, Console} {
+  log(1)
+  log(2)
+  println("before trap")
+  let ys = [1, 2, 3]
+  ys[k]
+}
+
+fn t(k: Int) -> Result[Int, String] ! Console {
+  with attempt()
+  handle body(k) state xs = [0] {
+    return(v) => v + len(xs),
+    log(x) => {
+      xs = xs.push(x)
+      if x == 99 { throw("never") } else { resume(()) }
+    },
+    finally => println("fin len={len(xs)}"),
+  }
+}
+
+fn main() ! Console {
+  println("ok = {t(1)}")
+  println("bad = {t(7)}")
+}

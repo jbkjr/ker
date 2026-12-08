@@ -1,0 +1,14 @@
+// @tco: a lambda body containing `return f(n-1)`; the lambda is then called
+// in a non-tail position, so the recursion is not a loop.
+@tco
+fn f(n: Int) -> Int {
+  if n == 0 { 0 } else {
+    let g = fn() { return f(n - 1) }
+    1 + g()
+  }
+}
+
+fn main() ! Console {
+  println("r = {f(10)}")
+  println("r = {f(1000000)}")
+}

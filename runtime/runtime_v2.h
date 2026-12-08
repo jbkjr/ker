@@ -345,7 +345,18 @@ KtValue kt_tape_fold(KtCtx *, KtPrompt *, KtValue);
  * and continuation with the rest of the heap. */
 enum { KT_CONT_ONESHOT=0, KT_CONT_MULTI=1 };
 enum { KT_CONT_ACTIVE=0, KT_CONT_CLAIMED=1, KT_CONT_CONSUMED=2, KT_CONT_UNWOUND=3 };
-enum { KT_FRAME_FLAG_PROMPT=1 }; /* the frame suspends an inner handler's prompt */
+/* PROMPT: the frame suspends an inner handler's prompt. FINALLY: one of
+ * those prompts has a finally clause. A PROMPT frame without FINALLY has an
+ * unwind_fn (it restores and pops its prompt) but owes no user code, so a
+ * multi-shot continuation made only of such frames may outlive its clause. */
+enum { KT_FRAME_FLAG_PROMPT=1, KT_FRAME_FLAG_FINALLY=2, KT_FRAME_FLAG_CANCEL=4 };
+/* CANCEL (rc2): the chain's resume_fn implements cancel mode. Unwinding such
+ * a chain resumes it with is_multi == 2: kt_cont_frame_resume(c, NULL, ..., 2)
+ * starts a cancel abort (aimed at no prompt) instead of returning a value, so
+ * each frame leaves through its ordinary abort path, running its finally
+ * clauses innermost first. A handler suspended in the chain that claims an
+ * abort a finally aimed at it carries on, and the rest of the chain then runs
+ * to completion (the reference evaluator's unwind rule). */
 /* A detached continuation (kt_yield_claim_detached) carries its handler's
  * frame at its head instead of staying linked to a live prompt; RESUMED
  * records that it has been resumed at least once. */
@@ -385,7 +396,8 @@ static inline void *kt_cont_frame_payload(KtContFrame *f) { return (void *)f->pa
 /* A new frame (rc 1, next NULL) with payload_bytes zeroed payload bytes. */
 KtContFrame *kt_cont_frame_new(KtCtx *, KtResumeFn, KtUnwindFn, KtDropFrameFn,
                                uint32_t pc, uint32_t flags, uint32_t payload_bytes);
-/* Resumes chain f with v (consumed) under evidence ev; NULL f returns v. */
+/* Resumes chain f with v (consumed) under evidence ev; NULL f returns v
+ * (with is_multi == 2, cancel mode: starts a cancel abort instead). */
 KtValue kt_cont_frame_resume(KtCtx *, KtContFrame *, KtEvidence, KtPrompt *, KtValue, int is_multi);
 /* Runs the unwind hooks of a borrowed chain, innermost first (see above),
  * under evidence ev. */
@@ -416,6 +428,14 @@ KtCont *kt_yield_claim_detached(KtCtx *, KtPrompt *, uint8_t mode, uint32_t *op,
  * is unwound now under evidence ev (its finally blocks run), so a later
  * resume traps KT_ERR_CONT_EXPIRED. Otherwise nothing. */
 void kt_cont_clause_end(KtCtx *, KtCont *, KtEvidence);
+/* kt_cont_clause_end for a clause that returned normally. Returns 1 when the
+ * unwound continuation ran to completion instead (a handler suspended in it
+ * caught an abort its finally raised): *recovered then owns its answer, which
+ * replaces the clause's. Status K_ABORT afterwards: the unwind aborted
+ * outwards. */
+int kt_cont_clause_end_v(KtCtx *, KtCont *, KtEvidence, KtValue *recovered);
+/* Is the abort in flight the cancel abort of an unwind (see CANCEL)? */
+int kt_abort_is_cancel(const KtCtx *);
 /* Hand the next resumed head frame a handler state (consumed). */
 void kt_cont_set_resume_state(KtCtx *, KtValue);
 /* Take the pending resume state, if any (1 = *out now owns it). */

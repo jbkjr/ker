@@ -1,0 +1,11 @@
+effect Pause { multi pause() -> Int }
+
+fn main() ! {Console} {
+  let r = handle { pause() + 10 } {
+    pause() => {
+      let d = dict::insert(dict::empty(), "k", resume)
+      match dict::get(d, "k") { Some(k) => k(32), None => 0 }
+    },
+  }
+  println(show(r))
+}

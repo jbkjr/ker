@@ -1,0 +1,20 @@
+use std::list::{List, Cons, Nil}
+
+effect L { log(s: String) -> Unit }
+
+// H1 with a type parameter: the list is only read, and a heap element is
+// returned to the caller, which still holds the list.
+fn first(xs: List[a], d: a) -> a ! L {
+  log("a")
+  match xs {
+    Nil => d,
+    Cons(x, _) => x,
+  }
+}
+
+fn main() ! Console {
+  let v = Cons("p", Cons("q", Nil))
+  let r = handle { first(v, "none") } { log(s) => { println(s); resume() } }
+  println(r)
+  println(show(v))
+}

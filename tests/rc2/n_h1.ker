@@ -1,0 +1,14 @@
+effect Pause { multi pause(x: Int) -> Int }
+
+fn main() ! {Console} {
+  let step = handle {
+    let a = pause(1)
+    fn(n: Int) { a + n }
+  } {
+    pause(x) => fn(n: Int) {
+      let f = resume(x + n)
+      f(10)
+    },
+  }
+  println(show(step(5)))
+}

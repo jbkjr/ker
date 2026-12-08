@@ -1884,7 +1884,18 @@ fn rhs_atoms(r: &IrRhs, f: &mut dyn FnMut(&Atom)) {
 
 /// How a clause body uses its continuation `k`: (most resumes on one
 /// path, whether `k` escapes, whether every path ends in a tail resume).
-fn k_usage(e: &IrExpr, k: LocalId) -> (u32, bool, bool) {
+/// rc2 (Fable H3): `let f = closure L[caps]; let r = f(args); r`, the
+/// closure called once, in tail position, and nowhere else: its call is
+/// lowered by inlining `L` (see `Lx::seq`), so a clause that resumes inside
+/// it (`let f = fn() { resume() }; f()`) is a tail resume, with no
+/// continuation captured and no C stack per operation.
+fn tail_closure_call<'e>(var: LocalId, body: &'e IrExpr) -> Option<&'e [Atom]> {
+    let IrExpr::Let { var: r, rhs: IrRhs::CallIndirect { callee: Atom::Local(c), args }, body: rest, .. } = body else { return None };
+    let is_var = |a: &Atom| matches!(a, Atom::Local(l) if *l == var);
+    (*c == var && !args.iter().any(is_var) && matches!(&**rest, IrExpr::Atom(Atom::Local(x)) if x == r)).then_some(args.as_slice())
+}
+
+fn k_usage(p: &ir::Program, e: &IrExpr, k: LocalId, aborts: &dyn Fn(ir::EffectIdx, u32) -> bool) -> (u32, bool, bool) {
     let is_k = |a: &Atom| matches!(a, Atom::Local(l) if *l == k);
     let mut count = 0u32;
     let mut escapes = false;
@@ -1893,6 +1904,22 @@ fn k_usage(e: &IrExpr, k: LocalId) -> (u32, bool, bool) {
         match cur {
             IrExpr::Let { var, rhs, body, .. } => {
                 match rhs {
+                    // rc2 (Fable H4): an abortive operation (`-> Never`, such
+                    // as `throw`) ends the path: the rest is unreachable, and
+                    // a clause whose other paths end in a tail `resume` is
+                    // still tail-resumptive.
+                    IrRhs::Perform { effect, op, args, .. } if aborts(*effect, *op) => {
+                        return (count, escapes || args.iter().any(is_k), count == 0);
+                    }
+                    IrRhs::MakeClosure { func, captures } if tail_closure_call(*var, body).is_some_and(|a| !a.iter().any(is_k)) && captures.iter().filter(|a| is_k(a)).count() == 1 => {
+                        let f = &p.functions[func.index()];
+                        let i = captures.iter().position(is_k).unwrap_or(0);
+                        let (m, esc, t) = match f.captures.get(i) {
+                            Some((kl, _)) => k_usage(p, &f.body, *kl, aborts),
+                            None => (0, true, false),
+                        };
+                        return (count + m, escapes || esc, t && count == 0);
+                    }
                     IrRhs::Resume { k: kk, args } if is_k(kk) => {
                         if args.iter().any(is_k) {
                             escapes = true;
@@ -1904,12 +1931,12 @@ fn k_usage(e: &IrExpr, k: LocalId) -> (u32, bool, bool) {
                         count += 1;
                     }
                     IrRhs::Expr(inner) => {
-                        let (m, esc, _) = k_usage(inner, k);
+                        let (m, esc, _) = k_usage(p, inner, k, aborts);
                         count += m;
                         escapes |= esc;
                     }
                     IrRhs::Loop { body: inner, .. } => {
-                        let (m, esc, _) = k_usage(inner, k);
+                        let (m, esc, _) = k_usage(p, inner, k, aborts);
                         if m > 0 {
                             count += 2;
                         }
@@ -1929,7 +1956,7 @@ fn k_usage(e: &IrExpr, k: LocalId) -> (u32, bool, bool) {
                 let mut best = 0;
                 let mut tail = true;
                 for b in arms.iter().map(|a| &a.body).chain(default.iter().map(|d| &**d)) {
-                    let (m, esc, t) = k_usage(b, k);
+                    let (m, esc, t) = k_usage(p, b, k, aborts);
                     best = best.max(m);
                     escapes |= esc;
                     tail &= t;
@@ -2515,6 +2542,40 @@ impl<'p> Lx<'p> {
         Ok(self.wrap_lets(lets, body, sp))
     }
 
+    /// Lower `f(args)` for `f = closure func[captures]` (see
+    /// [`tail_closure_call`]) by inlining `func`'s body: a captured clause
+    /// continuation stays the clause's continuation.
+    fn inline_tail_closure(&mut self, outer: &Scope, func: FnId, captures: &[Atom], args: &[Atom], exit: &Exit) -> R<E> {
+        let p = self.p;
+        let f = &p.functions[func.index()];
+        let mut sc = self.scope(func.index());
+        let mut lets = Vec::new();
+        for ((l, t), a) in f.captures.iter().zip(captures) {
+            if let Atom::Local(ol) = a {
+                if let Some(ci) = outer.conts.get(ol) {
+                    sc.conts.insert(*l, ci.clone());
+                    continue;
+                }
+            }
+            let e = self.atom_as(outer, a, t)?;
+            let ml = self.fresh_local();
+            lets.push((ml, e));
+            sc.bind(*l, ml, t.clone());
+        }
+        for ((l, t), a) in f.params.iter().zip(args) {
+            let e = self.atom_as(outer, a, t)?;
+            let ml = self.fresh_local();
+            lets.push((ml, e));
+            sc.bind(*l, ml, t.clone());
+        }
+        // The inlined body delivers the call's value to the clause's exit
+        // (its value type is the function's return type).
+        let body = self.seq(&mut sc, &f.body, &Exit::Value(f.ret.clone()))?;
+        let (bt, sp) = (f.ret.clone(), sc.sp);
+        let e = self.wrap_lets(lets, body, sp);
+        self.deliver(outer, e, &bt, exit)
+    }
+
     // ---- the let spine ----------------------------------------------------
 
     fn exit_ty(&mut self, sc: &Scope, x: &Exit) -> R<T> {
@@ -2660,6 +2721,12 @@ impl<'p> Lx<'p> {
                     }
                     match rhs {
                         IrRhs::Break { .. } | IrRhs::Continue { .. } => break self.jump(sc, rhs, exit)?,
+                        IrRhs::MakeClosure { func, captures }
+                            if captures.iter().any(|a| matches!(a, Atom::Local(l) if sc.conts.contains_key(l))) && tail_closure_call(*var, body).is_some() =>
+                        {
+                            let args = tail_closure_call(*var, body).unwrap_or(&[]);
+                            break self.inline_tail_closure(sc, *func, captures, args, exit)?;
+                        }
                         IrRhs::Resume { k: Atom::Local(kl), args } if matches!(&**body, IrExpr::Atom(Atom::Local(l)) if l == var) && sc.conts.contains_key(kl) => {
                             let (r, rt) = self.resume(sc, *kl, args)?;
                             break self.deliver(sc, r, &rt, exit)?;
@@ -3206,7 +3273,9 @@ impl<'p> Lx<'p> {
             }
             IrRhs::CallIndirect { callee, args } => {
                 let (ce, ct) = self.atom(sc, callee)?;
-                let IrType::Fn(ps, r) = &ct else { return Err(self.uns(sc, "native code cannot call a function value of unknown type")) };
+                // A continuation stored and read back (`resume` as a value)
+                // is called like any closure.
+                let (IrType::Fn(ps, r) | IrType::Cont(ps, r)) = &ct else { return Err(self.uns(sc, "native code cannot call a function value of unknown type")) };
                 let mut es = Vec::new();
                 for (a, t) in args.iter().zip(ps) {
                     es.push(self.atom_as(sc, a, t)?);
@@ -3651,7 +3720,8 @@ impl<'p> Lx<'p> {
         let op = &p.effects[h.effect.index()].ops[c.op as usize];
         let err = |why: &str| self.unsupported(f.source, f.span, format!("native handler clause `{}` {}; run it with the evaluator (`ker run --eval`)", op.name, why));
         let Some((k, _)) = f.params.get(op.params.len()) else { return Ok(ResumeKind::Never) };
-        let (max, escapes, tail) = k_usage(&f.body, *k);
+        let aborts = |e: ir::EffectIdx, o: u32| p.effects[e.index()].ops.get(o as usize).is_some_and(|x| x.abort);
+        let (max, escapes, tail) = k_usage(p, &f.body, *k, &aborts);
         // v0.3: a continuation that escapes or may resume more than once is
         // captured (`Many` for a `multi` operation; a one-shot one traps at
         // run time on a second resume).

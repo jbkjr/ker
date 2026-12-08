@@ -1,0 +1,25 @@
+// A plain (call-like) clause with a Never path (throw) and Int state:
+// 10^6 ops in a tail loop. Natively each op nests a continuation resume,
+// so the C stack grows per op; after the stack-overflow trap, teardown
+// drops the in-flight resume state that the trap already freed.
+effect Ctr { tick() -> Int }
+
+fn spin(i: Int, n: Int, acc: Int) -> Int ! Ctr {
+  if i == n { acc } else { spin(i + 1, n, (acc + tick()) % 1000003) }
+}
+
+fn run(n: Int) -> Result[Int, String] {
+  with attempt()
+  handle spin(0, n, 0) state s = 0 {
+    return(v) => v + s,
+    tick() => {
+      s += 1
+      resume(s)
+    },
+  }
+}
+
+fn main() ! Console {
+  println("small = {run(10)}")
+  println("big = {run(1000000)}")
+}

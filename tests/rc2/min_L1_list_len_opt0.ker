@@ -1,0 +1,10 @@
+use std::list::{List, Cons, Nil}
+
+fn upto(n: Int, acc: List[Int]) -> List[Int] {
+  if n == 0 { acc } else { upto(n - 1, Cons(n, acc)) }
+}
+
+fn main() ! Console {
+  let xs = upto(1000000, Nil)
+  println(show(list::len(xs)))
+}

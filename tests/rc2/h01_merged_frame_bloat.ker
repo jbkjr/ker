@@ -1,0 +1,28 @@
+// TCO merging copies every member into every other: frame bound ~450 KB per
+// merged function, so a modest non-tail recursion through the cycle traps.
+effect St { get() -> Int  put(v: Int) -> Unit }
+fn f0(n: Int, a0: Array[Int], a3: Bool, a2: Int, a1: String) -> String ! St {
+  if n == 0 { "f0 st={get()} a0={a0} a3={a3} a2={a2} a1={a1}" } else if n % 3 == 0 { put((get() + n) % 1000); f4(n - 1, "s", (n % 17), a0, (n % 2 == 0), ({ "{a1}x" })) } else if n % 3 == 1 { put((get() + n) % 1000); f4(n - 1, a1, ((a2 * 3 + a2) % 1000003), (if len(a0) > 6 { [] } else { a0.push(n % 10) }), (not a3), a1) } else { f1(n - 1, a0, (not a3), a2) }
+}
+fn f1(n: Int, a1: Array[Int], a0: Bool, a2: Int) -> String ! St {
+  if n == 0 { "f1 st={get()} a1={a1} a0={a0} a2={a2}" } else if n % 2 == 0 { f2(n - 1, 0.5, a0, (if len(a1) > 6 { [] } else { a1.push(n % 10) }), (a2 - a2 % 5), fn(z) { z * 3 % 1000 }, a1) } else { put((get() + n) % 1000); f3(n - 1, (if len(a1) > 6 { [] } else { a1.push(n % 10) }), (a2 + 1)) }
+}
+fn f2(n: Int, a2: Float, a4: Bool, a1: Array[Int], a5: Int, a3: (Int) -> Int, a0: Array[Int]) -> String ! St {
+  if n == 0 { "f2 st={get()} a2={a2} a4={a4} a1={a1} a5={a5} a3={a3(3)} a0={a0}" } else if n % 2 == 0 { f3(n - 1, (if len(a1) > 6 { [] } else { a1.push(n % 10) }), ((a5 * 3 + a5) % 1000003)) } else { put((get() + n) % 1000); f4(n - 1, "s", a5, a1, (not a4), "s") }
+}
+fn f3(n: Int, a0: Array[Int], a1: Int) -> String ! St {
+  if n == 0 { "f3 st={get()} a0={a0} a1={a1}" } else { f4(n - 1, "s", a1, (if len(a0) > 6 { [] } else { a0.push(n % 10) }), (n % 2 == 0), "s") }
+}
+fn f4(n: Int, a1: String, a4: Int, a2: Array[Int], a0: Bool, a3: String) -> String ! St {
+  if n == 0 { "f4 st={get()} a1={a1} a4={a4} a2={a2} a0={a0} a3={a3}" } else if n % 3 == 0 { put((get() + n) % 1000); f0(n - 1, a2, (not a0), (a4 - a4 % 5), "s") } else if n % 3 == 1 { put((get() + n) % 1000); f4(n - 1, ({ "{a3}x" }), a4, (if len(a2) > 6 { [] } else { a2.push(n % 10) }), (n % 2 == 0), a1) } else { put((get() + n) % 1000); f4(n - 1, a1, (a4 + 1), (if len(a2) > 6 { [] } else { a2.push(n % 10) }), a0, ({ "{a3}x" })) }
+}
+fn go(n: Int, d: Int) -> String {
+  handle f0(n, [], true, 1, "s") state s = 0 {
+    get() => { if s == 0 and d > 0 { s = len(go(1, d - 1)) % 7 + 1 }; resume(s) },
+    put(v) => { s = v; resume() },}
+}
+fn main() ! Console {
+  println("d=10: {go(1, 10)}")
+  println("d=300: {go(1, 300)}")
+  println("d=2000: {go(1, 2000)}")
+}

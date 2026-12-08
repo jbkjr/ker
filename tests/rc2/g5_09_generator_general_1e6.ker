@@ -1,0 +1,32 @@
+effect Gen { ctl yield(x: Int) -> Unit }
+effect Acc { add(x: Int) -> Unit }
+
+fn produce(n: Int) -> Unit ! Gen {
+  var i = 0
+  while i < n {
+    yield(i)
+    i += 1
+  }
+}
+
+fn consume(n: Int) -> Int {
+  handle {
+    handle produce(n) {
+      return(u) => 0,
+      yield(x) => {
+        add(x % 7)
+        let f = fn() { resume() }
+        f()
+      },
+    }
+  } state s = 0 {
+    return(u) => s,
+    add(x) => { s += x; resume() },
+  }
+}
+
+// a generator interleaving two producers (zip) via stored continuations
+fn main() -> Unit ! Console {
+  println(show(consume(1000)))
+  println(show(consume(1000000)))
+}

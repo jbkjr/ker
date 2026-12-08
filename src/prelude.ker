@@ -716,10 +716,13 @@ total fn list__all(xs: List[a], p: (a) -> Bool ! e) -> Bool ! e {
   }
 }
 
-total fn list__len(xs: List[a]) -> Int {
+total fn list__len(xs: List[a]) -> Int = list__len_from(xs, 0)
+
+// Tail recursive: a long list is measured in constant stack (rc2).
+total fn list__len_from(xs: List[a], acc: Int) -> Int {
   match xs {
-    Nil => 0,
-    Cons(_, rest) => 1 + list__len(rest),
+    Nil => acc,
+    Cons(_, rest) => list__len_from(rest, acc + 1),
   }
 }
 

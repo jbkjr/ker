@@ -79,6 +79,8 @@ fn main() ! Console {
 
 `ker check` accepts the annotation, but the native build performs the allocation verification. Checked integer addition may still overflow; zero allocation does not imply trap-free execution. Positive budgets (`@fbip(n)` for `n > 0`) and `@kernel` remain reserved for later milestones.
 
+The guarantee is stated *at entry*: it holds for a call whose consumed parameters are uniquely owned when the call starts, which the verifier establishes at each native call site. Reuse itself is still checked at run time, so a value that turns out to be shared is copied rather than overwritten. One case reaches an annotated function with shared input although every call site passes a unique value: a computation resumed from a `multi` continuation. Resuming shares everything the continuation captured with the continuation itself (so it can be resumed again), so an `@fbip(0)` function running in a resumed copy finds its input shared and falls back to allocating a copy, on every resume. The result is correct and memory safe, but the zero-allocation guarantee does not extend across a `multi` resume.
+
 ### 1.3 Guaranteed tail calls and `@tco`
 
 A call in tail position (the last thing a function does before returning) never grows the native stack:
@@ -121,12 +123,21 @@ fn main() ! Console {
 }
 ```
 
-Tail calls are optimized whether or not a function is annotated. `@tco` turns the optimization into a checked promise: every call from an `@tco` function back into its own recursive cycle must be a tail call (or a constructor around one, see 1.4). Otherwise `ker check` and every native build reject the program with `E_TCO`, naming the function and the offending call:
+A large cycle, or one whose members perform effect operations, is not merged into one loop (that would copy every member into every other); its members pass each step to the trampoline instead, which also runs in constant stack space. A step carries up to 64 arguments, including structs and tuples passed by value.
+
+Tail calls are optimized whether or not a function is annotated. `@tco` turns the optimization into a checked promise: every call from an `@tco` function back into its own recursive cycle must be a tail call (or a constructor around a direct call to the function itself, see 1.4). Otherwise `ker check` and every native build reject the program with `E_TCO`, naming the function and the offending call:
 
 ```text
 error[E_TCO]: `depth` is marked `@tco`, but this recursive call is not in tail position: it would use stack space for every step instead of running as a loop.
   --> depth.ker:3:30
 ```
+
+The check has two parts, and a program must pass both:
+
+- **Position (source).** A call is in tail position when the function's result is the call's value. `return f(x)` is a tail call of the function only where `return` leaves the function itself: inside a lambda, a handler, a `for` body or the rest of a block after `with` (each its own function natively), `return` leaves only that piece, so the call is not in the function's tail position. A function with an `ensures` postcondition checks it after its body returns, so none of its calls is in tail position. `x |> f` is a direct call of `f`. A local `fn` that calls back into the cycle counts as a member of it: its own call into the cycle must be a tail call, and so must every call of it.
+- **Compilation (native).** After lowering, the compiler checks that every call from the `@tco` function into its cycle became a loop jump, a constructor loop (1.4) or a trampoline step. A call it could not compile that way is `E_TCO` too, from `ker check` as well as from a build. One known case: a mutual cycle of `@fbip(0)` functions with uniquely owned parameters is not merged, because cycles are merged before the verifier proves those parameters unique (a single `@fbip(0)` function calling itself is fine). Drop `@fbip(0)` from the cycle's members (their cells are still reused in place whenever they are unique at run time), or drop `@tco` from the cycle.
+
+A tail call keeps constant stack space only while the call is made in tail position *at run time*: values the function owns are released before the call, and a heap argument the callee only reads is passed owned rather than borrowed when the caller would otherwise have to release it after the call returns (1.5).
 
 ### 1.4 Constructor tail calls (TRMC) with in-place reuse
 
@@ -167,7 +178,7 @@ Natively, the `inc_all` report shows `allocs=0 adt_reuses=3`; on a million-cell 
 
 ### 1.5 Borrowed parameters
 
-A function that only reads a heap parameter (matches it, reads its fields and passes them on to further reads) does not need to own it. The native compiler infers this across functions: such a parameter is *borrowed*, so the caller keeps its reference and neither side adjusts reference counts. Traversals such as summing a list, measuring its length or folding over a tree therefore run without a single retain or release on the structure they walk, and the caller can keep using the value afterwards. The inference is conservative. A parameter stays owned when the function stores it, returns it, passes it to a function that consumes it, or rebuilds the same type in its body (so the cell could be reused), and in `@fbip` functions and functions with contracts.
+A function that only reads a heap parameter (matches it, reads its fields and passes them on to further reads) does not need to own it. The native compiler infers this across functions: such a parameter is *borrowed*, so the caller keeps its reference and neither side adjusts reference counts. Traversals such as summing a list, measuring its length or folding over a tree therefore run without a single retain or release on the structure they walk, and the caller can keep using the value afterwards. The inference is conservative. A parameter stays owned when the function stores it, returns it, passes it to a function that consumes it, or rebuilds the same type in its body (so the cell could be reused), and in `@fbip` functions and functions with contracts. It also stays owned when a tail call within a recursive cycle passes it a value the caller owns (a freshly built list, say): borrowing would leave the caller to release that value after the call, so the call would no longer be a tail call.
 
 ---
 
@@ -396,7 +407,7 @@ The example's entry point is `int32_t kt_export_add_checked(KtCtx *ctx, int64_t 
 | `K_ABORT` = 1 | `KT_STATUS_ABORT` | Unhandled abort; reserved (exports cannot perform user effects). Discard it with `kt_ctx_abort_discard` before reusing the context. |
 | `K_TRAP` = 3 | `KT_STATUS_TRAP` | Fatal trap or rejected entry; inspect the context for diagnostics. |
 
-Status 2 (`K_YIELD` / `KT_STATUS_YIELD`) is reserved by the runtime interface; general native suspension is not supported in this milestone.
+Status 2 (`K_YIELD` / `KT_STATUS_YIELD`) is how a native program carries a captured continuation (a `ctl` or `multi` operation's clause) from the operation to its handler. It never leaves a library call: exports cannot perform user effects, so every operation is handled inside the call that performs it.
 
 ### 4.1 Context lifecycle
 

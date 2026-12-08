@@ -497,8 +497,14 @@ pub enum Op {
     ContResumeState(V),
     /// v0.3: the clause that claimed detached continuation `k` (borrowed)
     /// ends; unwinds it under evidence `ev` if it must not stay resumable
-    /// (`kt_cont_clause_end`).
-    ContClauseEnd(V, V),
+    /// (`kt_cont_clause_end`). On the clause's normal exit the third operand
+    /// is its answer (consumed; one output, owned like it): the unwind may
+    /// abort outwards (the answer is dropped, the output is zero and status
+    /// is K_ABORT), or a handler suspended in the unwound continuation may
+    /// catch an abort its `finally` raised and run the rest of it to
+    /// completion, whose answer then replaces the clause's (as in the
+    /// reference evaluator).
+    ContClauseEnd(V, V, Option<V>),
 }
 pub type Edge = (B, Vec<V>);
 #[derive(Debug, Clone, PartialEq, Eq)]

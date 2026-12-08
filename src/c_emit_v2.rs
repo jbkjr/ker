@@ -1667,7 +1667,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     RtObj::SortedDict | RtObj::Set => format!("({p}->desc_id != KT_D_SORTED)"),
                     RtObj::Ord => format!("({p}->desc_id != KT_D_ORD)"),
                     RtObj::Closure(cs) => {
-                        let envs: Vec<String> = self
+                        let mut envs: Vec<String> = self
                             .closure_envs
                             .get(&cs)
                             .map(|m| {
@@ -1681,6 +1681,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        if self.cont_sigs.contains(&cs) {
+                            // A first-class continuation called through this
+                            // signature is a closure value too.
+                            envs.push(format!("{p}->desc_id != KT_D_CONT"));
+                        }
                         if envs.is_empty() {
                             "1".to_string()
                         } else {
@@ -2114,11 +2119,41 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             // v0.3 tail requests: a `_tb` body returns a tail call as a
             // request (the step to run, its arguments, and a closure to
             // drop after it) to the driver loop under the function's name.
-            self.out.push_str(
-                "typedef union KtTailWord { int64_t i; double d; void *p; } KtTailWord;\n\
+            // A word holds any argument a request carries: a boxed value
+            // or a plain struct (Pod) by value too, and the request has a
+            // word for every argument of the widest step (rc2 Fable H5).
+            let mut reps: Vec<Rep> = Vec::new();
+            for sym in &self.tail_bounce {
+                let fun = &self.lir.funcs[sym];
+                reps.extend(self.lir.sigs[fun.sig.index()].params.iter().map(|p| p.rep));
+            }
+            for cs in &self.tail_clo_sigs {
+                reps.extend(self.lir.sigs[cs.index()].params.iter().map(|p| p.rep));
+            }
+            let width = self
+                .tail_bounce
+                .iter()
+                .map(|s| self.lir.sigs[self.lir.funcs[s].sig.index()].params.len())
+                .chain(self.tail_clo_sigs.iter().map(|cs| self.lir.sigs[cs.index()].params.len()))
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let mut pods: BTreeSet<String> = BTreeSet::new();
+            for r in reps {
+                if let Rep::Pod(_) = r {
+                    pods.insert(self.c_type(r));
+                }
+            }
+            let mut members = String::from("int64_t i; double d; void *p; KtValue v;");
+            for p in &pods {
+                let _ = write!(members, " {p} m_{p};");
+            }
+            let _ = write!(
+                self.out,
+                "typedef union KtTailWord {{ {members} }} KtTailWord;\n\
                  typedef struct KtTailReq KtTailReq;\n\
                  typedef void (*KtTailStep)(KtCtx *, KtTailReq *, KtTailReq *, void *);\n\
-                 struct KtTailReq { KtTailStep step; KtHeader *env; int drop_env; KtTailWord a[8]; };\n",
+                 struct KtTailReq {{ KtTailStep step; KtHeader *env; int drop_env; KtTailWord a[{width}]; }};\n",
             );
             for sym in self.tail_bounce.clone() {
                 let fun = &self.lir.funcs[&sym];
@@ -2150,6 +2185,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     fn tail_word_get(&self, rep: Rep, i: usize) -> String {
         let cty = self.c_type(rep);
         match rep {
+            Rep::Pod(_) => format!("kt_cur->a[{i}].m_{cty}"),
+            Rep::Erased => format!("kt_cur->a[{i}].v"),
             Rep::F64 | Rep::F32 => format!("({cty})kt_cur->a[{i}].d"),
             Rep::Ref(_) | Rep::Evidence => format!("({cty})kt_cur->a[{i}].p"),
             _ => format!("({cty})kt_cur->a[{i}].i"),
@@ -2159,6 +2196,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     /// The C statement storing `expr` (a `rep` value) in request word `i`.
     fn tail_word_set(&self, rep: Rep, i: usize, expr: &str) -> String {
         match rep {
+            Rep::Pod(_) => format!("kt_treq->a[{i}].m_{} = {expr};", self.c_type(rep)),
+            Rep::Erased => format!("kt_treq->a[{i}].v = {expr};"),
             Rep::F64 | Rep::F32 => format!("kt_treq->a[{i}].d = (double){expr};"),
             Rep::Ref(_) | Rep::Evidence => format!("kt_treq->a[{i}].p = (void *){expr};"),
             _ => format!("kt_treq->a[{i}].i = (int64_t){expr};"),
@@ -2862,6 +2901,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             params.push_str(", KtTailReq *kt_treq");
         }
         let inl = if frames.is_none() && !trmc && !tb && inline_clause(self.lir, sym) { "KT_INLINE_CLAUSE " } else { "" };
+        // An inlined clause is a leaf (`inline_clause`: no calls, at most
+        // four small blocks), so its frame is a few hundred bytes and it
+        // cannot recurse. Its callers (a checked function's perform site,
+        // or the clause table entry such a site calls) keep it within the
+        // stack margin, which holds a frame of up to `KT_STACK_MAX_FRAME`
+        // below the deepest check, so it skips its own check (rc2: the
+        // check reloads the limit on every step of a Tail loop).
+        let check_stack = inl.is_empty();
         let _ = write!(self.out, "KT_MAYBE_UNUSED static {inl}{ret} {impl_name}({params}) {{");
         // The frame bound comment and stack check go here once the body's
         // text (and so its bound) is known.
@@ -2968,6 +3015,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     fp.0
                 );
             }
+            for site in &fin_sites {
+                let _ = writeln!(self.out, "    KtFinAct_{fn_idx}_{0} kt_fin_act_{0};\n    (void)kt_fin_act_{0};", site.id);
+            }
             for (i, site) in ff.sites.iter().enumerate() {
                 match site.invoke_result {
                     Some(rep) => {
@@ -3052,10 +3102,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let frame = frame_bytes(self.out.len() - body_start, structs);
         self.stack_extra = self.stack_extra.saturating_add(frame).min(MAX_STACK_EXTRA);
         self.max_frame = self.max_frame.max(frame).min(MAX_STACK_EXTRA);
-        self.out.insert_str(
-            body_start,
-            &format!(" /* frame <= {frame} */\n    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx, {frame}U);"),
-        );
+        let check = if check_stack { format!("\n    KT_STACK_CHECK(kt_ctx, {frame}U);") } else { String::new() };
+        self.out.insert_str(body_start, &format!(" /* frame <= {frame} */\n    (void)kt_ctx;{check}"));
         if let Some(ff) = &frames {
             self.emit_frame_fns(fun, fn_idx, &cname, &impl_name, &plain_params, ff)?;
         }
@@ -3326,12 +3374,34 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 }
                 self.out.push_str("        kt_cont_set_resume_state(kt_ctx, kt_rst);\n    }\n");
             }
-            Op::ContClauseEnd(k, ev) => {
+            Op::ContClauseEnd(k, ev, None) => {
                 let _ = writeln!(
                     self.out,
                     "    kt_cont_clause_end(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{});",
                     k.0, ev.0
                 );
+            }
+            Op::ContClauseEnd(k, ev, Some(av)) => {
+                // The clause's answer survives unless unwinding the
+                // continuation aborts outwards (dropped: the caller sees
+                // K_ABORT) or runs it to completion (its answer replaces it).
+                let dst = outs[0];
+                let w = fun.vals[av.index()];
+                let cty = self.c_type(w.rep);
+                let z = self.zero_expr(w.rep);
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n        KtValue kt_crec = kt_unit();\n        int kt_crecd = kt_cont_clause_end_v(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{}, &kt_crec);\n        if (KT_LIKELY(kt_ctx->status == K_OK && !kt_crecd)) {{\n            kt_v_{} = kt_v_{};\n        }} else {{",
+                    k.0, ev.0, dst.0, av.0
+                );
+                if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                    let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", av.0))?;
+                    let _ = writeln!(self.out, "            kt_value_drop(kt_ctx, {packed});");
+                }
+                let _ = writeln!(self.out, "            kt_v_{} = {z};\n            if (kt_ctx->status == K_OK) {{", dst.0);
+                self.emit_kt_value_guard(w.rep, "kt_crec", "recovered continuation answer type/descriptor mismatch")?;
+                self.emit_consuming_unpack(&cty, "kt_crv", w.rep, "kt_crec", "                ")?;
+                let _ = writeln!(self.out, "                kt_v_{} = kt_crv;\n            }}\n        }}\n    }}", dst.0);
             }
             Op::Const(lit) => {
                 let dst = outs[0];
@@ -3882,6 +3952,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      \x20                   if (kt_saved_status == K_ABORT && kt_saved_abort.packet != NULL) {{\n\
                      \x20                       kt_drop(kt_ctx, kt_saved_abort.packet);\n\
                      \x20                   }}\n\
+                     \x20               }} else if (KT_UNLIKELY(kt_fin_st == K_YIELD || kt_ctx->status == K_YIELD)) {{\n\
+                     \x20                   kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"internal: a finally clause yielded (rc2 backstop)\");\n\
                      \x20               }} else {{\n\
                      \x20                   kt_ctx->status = kt_saved_status;\n\
                      \x20                   kt_ctx->abort = kt_saved_abort;\n\
@@ -4550,33 +4622,65 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         .take(4)
                         .collect()
                 };
-                self.out.push_str("        KtValue kt_pout = kt_unit();\n");
+                // Every path below sets `kt_pout` before it is read. A
+                // direct call whose result has the perform's own
+                // representation goes straight to the continuation instead
+                // (rc2: no boxing round trip through a stack slot whose
+                // address the generic call takes, no tag check).
+                self.out.push_str(if fast.is_empty() { "        KtValue kt_pout = kt_unit();\n" } else { "        KtValue kt_pout;\n" });
+                let res_cty = self.c_type(result.rep);
                 for (i, (hid, sym)) in fast.iter().enumerate() {
                     let sig = self.lir.sigs[self.lir.funcs[sym].sig.index()].clone();
                     let cname = self.fn_names[sym].1.clone();
                     let ret_ty = self.c_type(sig.result.rep);
                     let packed = self.pack_kt_value_expr(sig.result.rep, "kt_fres")?;
-                    let mut call_args = String::from("kt_ctx, kt_fcev, kt_pp");
+                    let inlined = inline_clause(self.lir, sym);
+                    let mut call_args = if inlined {
+                        String::from("kt_ctx, kt_pp->outer_evidence, kt_pp")
+                    } else {
+                        String::from("kt_ctx, kt_fcev, kt_pp")
+                    };
                     for a in args {
                         let _ = write!(call_args, ", kt_v_{}", a.0);
                     }
-                    let _ = writeln!(
-                        self.out,
-                        "        {}if (kt_pp->clauses == kt_clauses_{hid}) {{\n\
-                         \x20           KtEvFrame kt_fcb;\n\
-                         \x20           KtEvidence kt_fcev = kt_ev_push_barrier(kt_ctx, &kt_fcb, kt_pp->outer_evidence, kt_pp);\n\
-                         \x20           {ret_ty} kt_fres = {cname}({call_args});\n\
-                         \x20           if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{\n\
-                         \x20               kt_pout = {packed};\n\
-                         \x20           }} else {{\n\
+                    if inlined {
+                        // Pure leaf clause (no calls, performs, or prompts): never reads
+                        // evidence, so avoid an external `kt_ev_push_barrier` call per op.
+                        let _ = writeln!(
+                            self.out,
+                            "        {}if (kt_pp->clauses == kt_clauses_{hid}) {{\n\
+                             \x20           {ret_ty} kt_fres = {cname}({call_args});\n\
+                             \x20           if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{",
+                            if i == 0 { "" } else { "else " }
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "        {}if (kt_pp->clauses == kt_clauses_{hid}) {{\n\
+                             \x20           KtEvFrame kt_fcb;\n\
+                             \x20           KtEvidence kt_fcev = kt_ev_push_barrier(kt_ctx, &kt_fcb, kt_pp->outer_evidence, kt_pp);\n\
+                             \x20           {ret_ty} kt_fres = {cname}({call_args});\n\
+                             \x20           if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{",
+                            if i == 0 { "" } else { "else " }
+                        );
+                    }
+                    let direct = sig.result.rep == result.rep && sig.result.mode == result.mode && !matches!(result.rep, Rep::Pod(_));
+                    if direct {
+                        let _ = writeln!(self.out, "                {res_cty} kt_res = kt_fres;");
+                        self.emit_edge(fun, ok, &["kt_res"], "                ");
+                    } else {
+                        let _ = writeln!(self.out, "                kt_pout = {packed};");
+                    }
+                    self.out.push_str(
+                        "            } else {\n\
                          \x20               (void)kt_fres;\n\
-                         \x20           }}\n\
-                         \x20       }}",
-                        if i == 0 { "" } else { "else " }
+                         \x20               kt_pout = kt_unit();\n\
+                         \x20           }\n\
+                         \x20       }\n",
                     );
                 }
                 if !fast.is_empty() {
-                    self.out.push_str("        else {\n");
+                    self.out.push_str("        else {\n        kt_pout = kt_unit();\n");
                 }
                 let pargs_ptr = if args.is_empty() {
                     "NULL"
@@ -4632,7 +4736,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         "        kt_pv_{i} = kt_pout;\n    }}\nkt_sp_{i}: ;\n    if (KT_UNLIKELY(kt_ctx->status == K_YIELD)) {{\n        goto kt_ys_{i};\n    }}\n    {{\n        KtValue kt_pout = kt_pv_{i};"
                     );
                 }
-                let res_cty = self.c_type(result.rep);
                 self.out.push_str(
                     "        if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
                 );
@@ -5817,12 +5920,16 @@ impl Emitter<'_> {
         }
         // Finalizer boxes: a `finally` env moved into a rc-managed object
         // when its prompt is suspended, shared by every resumed copy so the
-        // clause runs once per dynamic entry.
+        // clause runs once per dynamic entry. Each activation that resumes
+        // the frame runs it through its own `KtFinAct` (rc2 Neon): a shallow
+        // copy of the env with this activation's evidence and prompt, so a
+        // resumed copy never re-points the shared box at its own frame.
         for site in fin_sites {
             let s = site.id;
             let _ = writeln!(
                 self.out,
-                "typedef struct {{\n    uint32_t done;\n    KtFinEnv_{fn_idx}_{s} env;\n}} KtFinBox_{fn_idx}_{s};"
+                "typedef struct {{\n    uint32_t done;\n    KtFinEnv_{fn_idx}_{s} env;\n}} KtFinBox_{fn_idx}_{s};\n\
+                 typedef struct {{\n    KtContFrame *box;\n    KtFinEnv_{fn_idx}_{s} env;\n}} KtFinAct_{fn_idx}_{s};"
             );
             let arg_exprs: Vec<String> = (0..site.args.len()).map(|ai| format!("kt_env->a{ai}")).collect();
             let call_expr =
@@ -5830,10 +5937,11 @@ impl Emitter<'_> {
             let _ = writeln!(
                 self.out,
                 "KT_MAYBE_UNUSED static void kt_finbox_tramp_{fn_idx}_{s}(KtCtx *kt_ctx, void *kt_raw) {{\n\
-                 \x20   KtFinBox_{fn_idx}_{s} *kt_b = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload((KtContFrame *)kt_raw);\n\
+                 \x20   KtFinAct_{fn_idx}_{s} *kt_act = (KtFinAct_{fn_idx}_{s} *)kt_raw;\n\
+                 \x20   KtFinBox_{fn_idx}_{s} *kt_b = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload(kt_act->box);\n\
                  \x20   if (kt_b->done) {{\n        return;\n    }}\n\
                  \x20   kt_b->done = 1U;\n\
-                 \x20   KtFinEnv_{fn_idx}_{s} *kt_env = &kt_b->env;\n\
+                 \x20   KtFinEnv_{fn_idx}_{s} *kt_env = &kt_act->env;\n\
                  \x20   (void)kt_env;\n\
                  \x20   (void)({call_expr});\n}}"
             );
@@ -5972,7 +6080,13 @@ impl Emitter<'_> {
             } else {
                 format!("kt_unwind_{fn_idx}")
             };
-            let flags = if site.prompts.is_empty() { "0U" } else { "(uint32_t)KT_FRAME_FLAG_PROMPT" };
+            let flags = if site.prompts.is_empty() {
+                "(uint32_t)KT_FRAME_FLAG_CANCEL"
+            } else if site.prompts.iter().any(|(p, _)| fin_prompts.contains(p)) {
+                "(uint32_t)(KT_FRAME_FLAG_PROMPT | KT_FRAME_FLAG_FINALLY | KT_FRAME_FLAG_CANCEL)"
+            } else {
+                "(uint32_t)(KT_FRAME_FLAG_PROMPT | KT_FRAME_FLAG_CANCEL)"
+            };
             let pl_ty = format!("KtFr_{fn_idx}_{i}");
             // ---- suspension
             let _ = writeln!(self.out, "kt_ys_{i}: ;");
@@ -6151,7 +6265,8 @@ impl Emitter<'_> {
                         }
                     }
                 }
-                // Finalizer boxes, re-pointed at this frame's evidence and prompt.
+                // Finalizer boxes, run through this activation's evidence and
+                // prompt (never written into the shared box).
                 for (q, _) in &site.prompts {
                     if !fin_prompts.contains(q) {
                         continue;
@@ -6174,13 +6289,15 @@ impl Emitter<'_> {
                             self.out,
                             "        case {s}U: {{\n\
                              \x20           KtFinBox_{fn_idx}_{s} *kt_fbp = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload(kt_fin_box_{n});\n\
-                             \x20           (void)kt_fbp;\n\
+                             \x20           kt_fin_act_{s}.box = kt_fin_box_{n};\n\
+                             \x20           kt_fin_act_{s}.env = kt_fbp->env;\n\
+                             \x20           kt_fin_arg_{n} = &kt_fin_act_{s};\n\
                              \x20           kt_fin_fn_{n} = kt_finbox_tramp_{fn_idx}_{s};"
                         );
                         let fsite = fin_sites.iter().find(|f| f.id == s).unwrap();
                         for (ai, a) in fsite.args.iter().enumerate() {
                             if matches!(fun.vals[a.index()].rep, Rep::Evidence | Rep::Prompt) {
-                                let _ = writeln!(self.out, "            kt_fbp->env.a{ai} = kt_v_{};", a.0);
+                                let _ = writeln!(self.out, "            kt_fin_act_{s}.env.a{ai} = kt_v_{};", a.0);
                             }
                         }
                         self.out.push_str("            break;\n        }\n");
@@ -6191,47 +6308,13 @@ impl Emitter<'_> {
                     .ev_arg
                     .map(|e| format!("kt_v_{}", e.0))
                     .unwrap_or_else(|| "(KtEvidence)NULL".to_string());
-                if !site.prompts.is_empty() {
-                    // Unwind: the inner chain first, then this frame's
-                    // finally clauses, innermost first, each prompt popped.
-                    let _ = writeln!(
-                        self.out,
-                        "    if (kt_rmulti == 2) {{\n        kt_cont_unwind_lifo(kt_ctx, kt_rf->next, {ev_arg});"
-                    );
-                    let span = fun.blocks[site.block].end.1 .0;
-                    for qi in (0..site.prompts.len()).rev() {
-                        let q = site.prompts[qi].0;
-                        if fin_prompts.contains(&q) {
-                            let mut act = site.prompts[..=qi].to_vec();
-                            self.emit_op(
-                                fun,
-                                fn_idx,
-                                site.block,
-                                0,
-                                &[],
-                                &Op::RunFinally(q),
-                                span,
-                                arm_site_map,
-                                fin_prompts,
-                                &mut act,
-                            )?;
-                        }
-                        let mut act = site.prompts[..=qi].to_vec();
-                        self.emit_op(
-                            fun,
-                            fn_idx,
-                            site.block,
-                            0,
-                            &[],
-                            &Op::PopPrompt(q),
-                            span,
-                            arm_site_map,
-                            fin_prompts,
-                            &mut act,
-                        )?;
-                    }
-                    let _ = writeln!(self.out, "        return {zret};\n    }}");
-                }
+                // Unwinding (kt_rmulti == 2) is a resume in cancel mode: the
+                // innermost frame gets a cancel abort instead of a value, so
+                // every frame leaves through its ordinary abort path (its
+                // finally clauses innermost first, each prompt popped), and a
+                // handler suspended here claims an abort aimed at it and
+                // carries on, as in the reference evaluator.
+                let _ = &zret;
                 for &v in &site.saved {
                     let n = v.0;
                     match self.saved_kind(fun, v) {
@@ -6326,7 +6409,7 @@ impl Emitter<'_> {
             self.out,
             "KT_MAYBE_UNUSED static KtValue kt_resume_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev, KtPrompt *kt_p, KtValue kt_v, int kt_multi) {{\n\
              \x20   (void)kt_p;\n\
-             \x20   {ret} kt_res = {impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_v, kt_multi ? 1 : 0);\n\
+             \x20   {ret} kt_res = {impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_v, kt_multi == 2 ? 2 : (kt_multi ? 1 : 0));\n\
              \x20   if (kt_ctx->status != K_OK) {{\n        (void)kt_res;\n        return kt_unit();\n    }}\n\
              \x20   return {packed};\n}}\n\
              KT_MAYBE_UNUSED static void kt_unwind_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev) {{\n\
@@ -6397,7 +6480,6 @@ impl Emitter<'_> {
 /// the values live across the call, the prompts pushed in this function, and
 /// how to rebuild the evidence the rest of the function runs under.
 struct FrameSite {
-    block: usize,
     /// `Invoke` (the callee's result rep) or `Perform` (`None`).
     invoke_result: Option<Rep>,
     /// Values saved in the frame (live across the call; never evidence,
@@ -6494,6 +6576,79 @@ fn perform_ic(fun: &Fun, bi: usize, frames: bool) -> bool {
 /// each such call then returns a request to the driver loop instead of
 /// growing the C stack. Frame (yield) functions, TRMC functions and those
 /// whose parameters don't fit a request word stay plain.
+/// rc2 (Fable H5): the single check behind `@tco`, on the LIR the emitter
+/// compiles. Every call an `@tco` function makes to a function of its own
+/// recursive cycle must have become a loop: a jump (`form_tail_loops`), a
+/// tail-recursion-modulo-cons or unique-parameter self loop
+/// (`emitter_loop_sites`), or a tail request of the trampoline
+/// (`compute_tail_bounce`). Returns each violating function with a reason.
+pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
+    if lir.tco.is_empty() {
+        return Vec::new();
+    }
+    let yield_program = lir.funcs.values().any(|f| f.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
+    let (bounce, _) = compute_tail_bounce(lir, yield_program);
+    let callees = |fun: &Fun| -> BTreeSet<Sym> {
+        let mut out = BTreeSet::new();
+        for b in &fun.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::Call(Target::Direct(g), _) = op {
+                    out.insert(g.clone());
+                }
+            }
+            match &b.end.0 {
+                Term::Invoke { callee: Target::Direct(g), .. } | Term::TailCall(Target::Direct(g), _) => {
+                    out.insert(g.clone());
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let graph: BTreeMap<&Sym, BTreeSet<Sym>> = lir.funcs.iter().map(|(s, f)| (s, callees(f))).collect();
+    let reach = |from: &Sym| -> BTreeSet<Sym> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<Sym> = graph.get(from).map(|c| c.iter().cloned().collect()).unwrap_or_default();
+        while let Some(s) = stack.pop() {
+            if seen.insert(s.clone()) {
+                stack.extend(graph.get(&s).into_iter().flatten().cloned());
+            }
+        }
+        seen
+    };
+    let mut out = Vec::new();
+    for f in &lir.tco {
+        let Some(fun) = lir.funcs.get(f) else { continue };
+        let from_f = reach(f);
+        let cycle = |g: &Sym| from_f.contains(g) && reach(g).contains(f);
+        let looped = crate::tco::emitter_loop_sites(fun, f, &lir.sigs, &lir.layouts);
+        let covered = |b: usize, inst: Option<usize>| looped.iter().any(|s| s.block.index() == b && s.inst == inst);
+        let mut why: Option<String> = None;
+        for (bi, b) in fun.blocks.iter().enumerate() {
+            for (ii, (_, op, _)) in b.insts.iter().enumerate() {
+                if let Op::Call(Target::Direct(g), _) = op {
+                    if cycle(g) && !covered(bi, Some(ii)) {
+                        why.get_or_insert_with(|| "a recursive call was not compiled as a loop".into());
+                    }
+                }
+            }
+            match &b.end.0 {
+                Term::Invoke { callee: Target::Direct(g), .. } if cycle(g) && !covered(bi, None) => {
+                    why.get_or_insert_with(|| "a recursive call was not compiled as a loop".into());
+                }
+                Term::TailCall(Target::Direct(g), _) if cycle(g) && !bounce.contains(f) => {
+                    why.get_or_insert_with(|| "a recursive tail call could not be compiled as a loop or a trampoline step".into());
+                }
+                _ => {}
+            }
+        }
+        if let Some(w) = why {
+            out.push((f.clone(), w));
+        }
+    }
+    out
+}
+
 fn compute_tail_bounce(lir: &Lir, yield_program: bool) -> (BTreeSet<Sym>, BTreeSet<Sig>) {
     let packs = |reps: &mut dyn Iterator<Item = Rep>| -> bool {
         let reps: Vec<Rep> = reps.collect();
@@ -6509,6 +6664,34 @@ fn compute_tail_bounce(lir: &Lir, yield_program: bool) -> (BTreeSet<Sym>, BTreeS
     let cands: BTreeSet<Sym> = lir.funcs.iter().filter(|(s, f)| candidate(s, f)).map(|(s, _)| s.clone()).collect();
     let mut set: BTreeSet<Sym> = BTreeSet::new();
     let mut clo_sigs = BTreeSet::new();
+    // A cycle of direct tail calls (a component `form_tail_loops` left
+    // unmerged) runs through the trampoline: seed its members.
+    let direct: BTreeMap<&Sym, BTreeSet<&Sym>> = cands
+        .iter()
+        .map(|s| {
+            let gs = lir.funcs[s]
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.end.0 {
+                    Term::TailCall(Target::Direct(g), _) if cands.contains(g) => Some(g),
+                    _ => None,
+                })
+                .collect();
+            (s, gs)
+        })
+        .collect();
+    for s in &cands {
+        let mut seen: BTreeSet<&Sym> = BTreeSet::new();
+        let mut stack: Vec<&Sym> = direct[s].iter().copied().collect();
+        while let Some(g) = stack.pop() {
+            if seen.insert(g) {
+                stack.extend(direct[g].iter().copied());
+            }
+        }
+        if seen.contains(s) {
+            set.insert(s.clone());
+        }
+    }
     for s in &cands {
         for b in &lir.funcs[s].blocks {
             if let Term::TailCall(Target::Closure(_, cs), _) = &b.end.0 {
@@ -6686,7 +6869,6 @@ fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<Fra
             across.extend(e.1.iter().copied());
         }
         let mut site = FrameSite {
-            block: bi,
             invoke_result,
             saved: Vec::new(),
             tokens: Vec::new(),

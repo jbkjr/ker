@@ -1,0 +1,18 @@
+use std::list::{List, Cons, Nil}
+
+effect L { log(s: String) -> Unit }
+
+fn f(xs: List[Int]) -> Int ! L {
+  log("a")
+  match xs {
+    Nil => 0,
+    Cons(x, _) => x,
+  }
+}
+
+fn main() ! Console {
+  let v = Cons(1, Nil)
+  let r = handle { f(v) } { log(s) => { println(s); resume() } }
+  println("{r}")
+  println(show(v))
+}

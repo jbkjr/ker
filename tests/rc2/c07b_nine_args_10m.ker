@@ -1,0 +1,13 @@
+// Indirect tail cycle with 9 arguments (above KT_TAIL_MAX_ARGS = 8).
+fn bounce9(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, k: (Int, Int, Int, Int, Int, Int, Int, Int, Int) -> Int) -> Int {
+  if n == 0 { a + b + c + d + e + f + g } else { k(n - 1, b, c, d, e, f, g, a + 1, 0) }
+}
+
+fn hop9(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
+  bounce9(n, a + h, b, c, d, e, f, g, hop9)
+}
+
+fn main() ! Console {
+  println("r = {hop9(10, 0, 0, 0, 0, 0, 0, 0, 0)}")
+  println("r = {hop9(10000000, 0, 0, 0, 0, 0, 0, 0, 0)}")
+}

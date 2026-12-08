@@ -1,0 +1,9 @@
+effect Amb { multi amb() -> Int }
+
+fn main() -> Unit ! Console {
+  let k = handle amb() * 2 {
+    return(x) => fn(z: Int) { x },
+    amb() => fn(z: Int) { resume(z)(z) },
+  }
+  println(show(k(21)))
+}

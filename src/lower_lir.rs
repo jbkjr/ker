@@ -963,6 +963,30 @@ fn mir_subexprs(mir: &Mir, e: E) -> Vec<E> {
     out
 }
 
+/// The direct calls in tail position of `body` (through `let` bodies and
+/// `match` arms), with their arguments.
+fn tail_direct_calls(mir: &Mir, body: E) -> Vec<(&Sym, &[E])> {
+    let mut out = Vec::new();
+    let mut stack = vec![body];
+    while let Some(e) = stack.pop() {
+        match &mir.exprs[e.index()].op {
+            // `let r = g(..); r`
+            M::Let(x, a, b) if matches!(mir.exprs[b.index()].op, M::Var(y) if y == *x) => stack.push(*a),
+            M::Let(_, _, b) => stack.push(*b),
+            M::Match(_, arms) => stack.extend(arms.iter().map(|(_, b)| *b)),
+            M::Call(f, args) => {
+                if let M::Ref(g, _) = &mir.exprs[f.index()].op {
+                    if mir.defs.contains_key(g) {
+                        out.push((g, args.as_slice()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// v0.3 borrow inference: whether `def`'s parameter `param` (a heap value)
 /// is only inspected in `body`: every use of it, or of a value matched out
 /// of it, is a `match` scrutinee, a `let` alias, or an argument to a
@@ -1042,28 +1066,71 @@ fn param_only_inspected(
     Some(aliases)
 }
 
+/// What may yield (capture a continuation), for [`may_yield`].
+struct YieldInfo<'a> {
+    /// Operations whose clause captures its continuation somewhere (by
+    /// effect and op).
+    ops: &'a BTreeSet<(Sym, Sym)>,
+    /// Effects with such a clause.
+    effects: &'a BTreeSet<Sym>,
+    /// Definitions whose body may yield, transitively (rc2: a lowered call's
+    /// row names only the synthetic effect label, so a direct call is judged
+    /// by its callee instead).
+    defs: &'a BTreeSet<Sym>,
+}
+
+/// The definitions of `mir` whose body may yield (a fixpoint over the call
+/// graph: a direct call yields when its callee does).
+fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>) -> BTreeSet<Sym> {
+    let mut defs = BTreeSet::new();
+    if effects.is_empty() {
+        return defs;
+    }
+    loop {
+        let mut grew = false;
+        for (s, d) in &mir.defs {
+            if defs.contains(s) {
+                continue;
+            }
+            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs });
+            if y {
+                defs.insert(s.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            return defs;
+        }
+    }
+}
+
 /// v0.3: may evaluating `e` raise a yield (capture a continuation) that
 /// escapes `e`? A direct `perform` yields when its operation's clause is a
-/// captured-continuation clause somewhere (`yield_ops`, by effect and op); a
-/// call yields when its latent row is open or names an effect with such a
-/// clause (`yield_effects`). Conservative: nested handlers are not credited
-/// with claiming their own yields.
-fn may_yield(
-    mir: &Mir,
-    e: E,
-    yield_ops: &BTreeSet<(Sym, Sym)>,
-    yield_effects: &BTreeSet<Sym>,
-) -> bool {
-    let rec = |x: E| may_yield(mir, x, yield_ops, yield_effects);
+/// captured-continuation clause somewhere (`y.ops`, by effect and op). A
+/// direct call yields when its callee's body may (`y.defs`, transitively);
+/// any other call (a closure, a continuation called as one, a function
+/// value) that is effectful may yield once anything captures a continuation.
+/// A row that is open or names an effect with such a clause yields too.
+/// Conservative: nested handlers are not credited with claiming their own
+/// yields.
+fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
+    let rec = |x: E| may_yield(mir, x, y);
     let expr = &mir.exprs[e.index()];
     let row_yields = |row: &Row| {
-        row.tail.is_some() || row.labels.iter().any(|l| yield_effects.contains(&l.effect))
+        row.tail.is_some() || row.labels.iter().any(|l| y.effects.contains(&l.effect))
     };
     match &expr.op {
         M::Perform(l, op, args) => {
-            yield_ops.contains(&(l.effect.clone(), op.clone())) || args.iter().any(|&a| rec(a))
+            y.ops.contains(&(l.effect.clone(), op.clone())) || args.iter().any(|&a| rec(a))
         }
-        M::Call(f, args) => row_yields(&expr.row) || rec(*f) || args.iter().any(|&a| rec(a)),
+        M::Call(f, args) => {
+            let callee = match &mir.exprs[f.index()].op {
+                M::Ref(s, _) if mir.defs.contains_key(s) => y.defs.contains(s),
+                M::Ref(s, _) if mir.externs.contains_key(s) => false,
+                _ => !y.effects.is_empty() && !expr.row.labels.is_empty(),
+            };
+            callee || row_yields(&expr.row) || rec(*f) || args.iter().any(|&a| rec(a))
+        }
         M::CallExtern(_, args) => row_yields(&expr.row) || args.iter().any(|&a| rec(a)),
         // A lambda's body runs where it is called (its row is the call's).
         M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) | M::Lambda(..) => false,
@@ -1128,6 +1195,12 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
     }
 }
 
+/// Is `e` a `perform` of an abortive operation (declared `-> Never`)?
+fn is_abort_perform(mir: &Mir, e: E) -> bool {
+    let M::Perform(l, op, _) = &mir.exprs[e.index()].op else { return false };
+    mir.effects.get(&l.effect).is_some_and(|d| d.ops.iter().any(|o| o.name == *op && o.abort))
+}
+
 /// Verify that every normally completing path in a `Tail` clause ends in `M::Resume(k, v, st)`
 /// with `k` occurring nowhere else.
 fn verify_tail_clause_shape(
@@ -1149,12 +1222,24 @@ fn verify_tail_clause_shape(
             }
             Ok(())
         }
+        // rc2 (Fable H4): a path ending in an abortive operation (`-> Never`,
+        // such as `throw`) never completes normally; the clause's state
+        // writes on it are never committed (only `resume` commits them).
+        M::Perform(..) if is_abort_perform(mir, e) => {
+            if mentions_local(mir, e, k) {
+                return Err("continuation passed to an operation".into());
+            }
+            Ok(())
+        }
         M::Let(l, a, b) => {
             if mentions_local(mir, *a, k) {
                 return Err("continuation used in non-tail let binding".into());
             }
             if *l == k {
                 return Err("continuation shadowed".into());
+            }
+            if is_abort_perform(mir, *a) {
+                return Ok(());
             }
             verify_tail_clause_shape(mir, *b, k, expect_state)
         }
@@ -2354,6 +2439,7 @@ impl<'a> LowerCtx<'a> {
             }
             loop {
                 let mut changed = false;
+                let ydefs = yielding_defs(self.mir, &yield_ops, &yield_effects);
                 for &e in &keys {
                     let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                     let mut plan = self.handler_plans[&e].clone();
@@ -2366,7 +2452,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             _ => false,
                         };
-                        if effectful && may_yield(self.mir, c.body, &yield_ops, &yield_effects) {
+                        if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs }) {
                             *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
                             plan_changed = true;
                         }
@@ -2399,13 +2485,14 @@ impl<'a> LowerCtx<'a> {
             // an abort, or while a dropped continuation unwinds); it is not
             // a suspension point, so it must not capture a continuation that
             // escapes it.
+            let ydefs = yielding_defs(self.mir, &yield_ops, &yield_effects);
             for &e in &keys {
                 let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                 if let Some(f) = h.finally {
-                    if may_yield(self.mir, f, &yield_ops, &yield_effects) {
+                    if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs }) {
+                        let name = h.label.effect.2.path.last().map(|p| p.split('#').next().unwrap_or(p).to_string()).unwrap_or_default();
                         errors.push(format!(
-                            "E_NATIVE_UNSUPPORTED: a `finally` clause of the {:?} handler may capture a continuation (it performs an operation whose clause resumes later)",
-                            h.label.effect
+                            "E_NATIVE_UNSUPPORTED: a `finally` clause of the `{name}` handler may capture a continuation (it performs an operation, directly or through a call, whose clause resumes later)"
                         ));
                     }
                 }
@@ -2567,10 +2654,69 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
+        // rc2 (Fable H5): a tail call within a recursive cycle that passes a
+        // value the caller owns (fresh, or an owned local) to a borrowed
+        // parameter leaves the caller a drop after the call, so the call is
+        // no longer a tail call and the cycle no longer runs as a loop. Such
+        // a parameter stays owned. `cycle` is the call graph's mutual
+        // reachability (direct calls).
+        let calls: BTreeMap<&Sym, BTreeSet<&Sym>> = mir
+            .defs
+            .iter()
+            .map(|(s, d)| {
+                let cs = mir_subexprs(mir, d.body)
+                    .into_iter()
+                    .filter_map(|e| match &mir.exprs[e.index()].op {
+                        M::Call(f, _) => match &mir.exprs[f.index()].op {
+                            M::Ref(g, _) if mir.defs.contains_key(g) => Some(g),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                (s, cs)
+            })
+            .collect();
+        let reach = |from: &Sym| -> BTreeSet<&Sym> {
+            let mut seen: BTreeSet<&Sym> = BTreeSet::new();
+            let mut stack: Vec<&Sym> = calls.get(from).map(|c| c.iter().copied().collect()).unwrap_or_default();
+            while let Some(s) = stack.pop() {
+                if seen.insert(s) {
+                    stack.extend(calls.get(s).into_iter().flatten().copied());
+                }
+            }
+            seen
+        };
+        let candidates: BTreeSet<&Sym> = assumed.iter().map(|(s, _)| s).collect();
+        let reach_of: BTreeMap<&Sym, BTreeSet<&Sym>> = candidates.iter().map(|s| (*s, reach(s))).collect();
+        let tail_calls: Vec<(&Sym, &Sym, &[E])> = mir
+            .defs
+            .iter()
+            .flat_map(|(d, def)| tail_direct_calls(mir, def.body).into_iter().map(move |(g, a)| (d, g, a)))
+            .filter(|(d, g, _)| reach_of.get(g).is_some_and(|r| r.contains(d)))
+            .collect();
         loop {
+            let mut owned_into: BTreeSet<(Sym, usize)> = BTreeSet::new();
+            for (d, g, args) in &tail_calls {
+                let lent: BTreeSet<Local> = assumed
+                    .iter()
+                    .filter(|(s, _)| s == *d)
+                    .filter_map(|(s, j)| param_only_inspected(mir, mir.defs[s].body, mir.defs[s].params[*j], &assumed, &|t| managed(self, t)))
+                    .flatten()
+                    .collect();
+                for (i, &a) in args.iter().enumerate() {
+                    let passes_loan = matches!(&mir.exprs[a.index()].op, M::Var(l) if lent.contains(l));
+                    if !passes_loan {
+                        owned_into.insert(((*g).clone(), i));
+                    }
+                }
+            }
             let drop: Vec<(Sym, usize)> = assumed
                 .iter()
                 .filter(|(sym, i)| {
+                    if owned_into.contains(&(sym.clone(), *i)) {
+                        return true;
+                    }
                     let def = &mir.defs[sym];
                     // An owned heap argument beside a borrowed one of unknown
                     // provenance is a possible alias the verifier rejects, so
@@ -4096,6 +4242,29 @@ impl FnBuilder<'_, '_, '_> {
                             "Perform {op_sym:?} result type mismatch: got {res_val:?}, expected {expected_res:?}"
                         )]);
                     }
+                    // rc2 (Fable H4): in a Tail clause, an abortive operation
+                    // ends its path (the clause's other paths end in a tail
+                    // `resume`, whose value has another type).
+                    if op_decl.abort && self.tail_clause.is_some() {
+                        let ok_v = self.rf.fresh_val(res_val);
+                        let ok_b = self.rf.new_block(vec![ok_v], true);
+                        let ab_b = self.current_abort_block(span);
+                        self.rf.terminate(
+                            self.cur_b,
+                            Term::Perform {
+                                evidence: ev,
+                                label: label.clone(),
+                                op_idx,
+                                args: arg_vs,
+                                result: res_val,
+                                ok: (ok_b, vec![]),
+                                abort: (ab_b, vec![]),
+                            },
+                            span,
+                        );
+                        self.rf.terminate(ok_b, Term::Trap(TrapCode::Internal, span), span);
+                        return Ok(None);
+                    }
                 } else if !arg_vs.is_empty() {
                     return Err(vec![format!(
                         "Perform {op_sym:?} passes {} args for undeclared effect {:?}",
@@ -5565,19 +5734,24 @@ impl FnBuilder<'_, '_, '_> {
             let av_opt = self.lower_expr(clause.body, &cenv)?;
             self.abort_stack.pop();
             if let Some(av) = av_opt {
+                let mut w = self.rf.vals[av.index()];
+                if w.mode == Mode::Borrowed {
+                    w.mode = Mode::Owned;
+                }
+                let av2 = self.rf.fresh_val(w);
                 self.rf.emit(
                     self.cur_b,
-                    vec![],
-                    RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev)),
+                    vec![av2],
+                    RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev, Some(av))),
                     span,
                 );
                 merge_reached = true;
                 self.rf
-                    .terminate(self.cur_b, Term::Jump((merge_b, vec![av])), span);
+                    .terminate(self.cur_b, Term::Jump((merge_b, vec![av2])), span);
             }
             self.cur_b = cl_ab;
             self.rf
-                .emit(cl_ab, vec![], RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev)), span);
+                .emit(cl_ab, vec![], RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev, None)), span);
             let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
             if let Some(&outer_ab) = self.abort_stack.last() {
                 self.rf.terminate(cl_ab, Term::Jump((outer_ab, vec![])), span);
@@ -6299,7 +6473,10 @@ impl FnBuilder<'_, '_, '_> {
         let mut free = BTreeSet::new();
         collect_free_locals(mir, handle_e, &mut bound, &mut free);
         let free: Vec<Local> = free.into_iter().collect();
-        let effectful = self.ctx.sigs[self.rf.sig.index()].status.abort;
+        // Neon rc1 LOW-1: also under an enclosing handler or evidence (a pure
+        // definition with nested handlers), so outer Mask/Dup evidence and a
+        // K_YIELD or K_ABORT out of the outlined handler are not lost.
+        let effectful = self.ctx.sigs[self.rf.sig.index()].status.abort || !self.abort_stack.is_empty() || self.cur_ev.is_some();
         let mut params = Vec::with_capacity(free.len() + 1);
         let mut args = Vec::with_capacity(free.len() + 1);
         if effectful {
@@ -6668,9 +6845,12 @@ pub(crate) fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
         Op::SetGlobal(_, v) | Op::ContResumeState(v) => *v = m[v],
-        Op::ContClauseEnd(k, ev) => {
+        Op::ContClauseEnd(k, ev, av) => {
             *k = m[k];
             *ev = m[ev];
+            if let Some(av) = av {
+                *av = m[av];
+            }
         }
         Op::YieldStart { prompt, args, .. } => {
             *prompt = m[prompt];
@@ -6841,7 +7021,7 @@ pub(crate) fn lir_op_uses(o: &Op) -> Vec<V> {
     match o {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
         Op::SetGlobal(_, v) | Op::ContResumeState(v) => vec![*v],
-        Op::ContClauseEnd(k, ev) => vec![*k, *ev],
+        Op::ContClauseEnd(k, ev, av) => [*k, *ev].into_iter().chain(*av).collect(),
         Op::YieldStart { prompt, args, .. } => {
             std::iter::once(*prompt).chain(args.iter().copied()).collect()
         }
@@ -7316,7 +7496,7 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
             | Op::Call(_, caps) => {
                 set.extend(caps.iter().copied());
             }
-            Op::TapeFold { value, .. } | Op::ContResumeState(value) => {
+            Op::TapeFold { value, .. } | Op::ContResumeState(value) | Op::ContClauseEnd(_, _, Some(value)) => {
                 set.insert(*value);
             }
             Op::YieldStart { args, .. } => {
@@ -7549,6 +7729,7 @@ fn insert_perceus_rc(
 
         // Handle terminator!
         let mut term = blocks[bi].end.0.clone();
+        let term_reads: BTreeSet<V> = lir_term_uses(&term).into_iter().collect();
         match &mut term {
             Term::Trap(..) => {}
             Term::ClaimYield {
@@ -7699,10 +7880,13 @@ fn insert_perceus_rc(
                     term_span,
                     &mut new_insts,
                 );
+                // rc2 (Fable H1): an owner whose loan the call itself reads
+                // (a borrowed argument) outlives the call: the ok and abort
+                // edges drop it (and a suspension saves it in the frame).
                 let pre_drops: Vec<V> = owned
                     .iter()
                     .copied()
-                    .filter(|v| !live_after_call.contains(v))
+                    .filter(|v| !live_after_call.contains(v) && !has_live_borrow_of(*v, &term_reads, &borrow_owners))
                     .collect();
                 for dv in pre_drops {
                     owned.remove(&dv);
@@ -7767,10 +7951,13 @@ fn insert_perceus_rc(
                         }
                     }
                 }
+                // rc2 (Fable H1): an owner whose loan the call itself reads
+                // (a borrowed argument) outlives the call: the ok and abort
+                // edges drop it (and a suspension saves it in the frame).
                 let pre_drops: Vec<V> = owned
                     .iter()
                     .copied()
-                    .filter(|v| !live_after_call.contains(v))
+                    .filter(|v| !live_after_call.contains(v) && !has_live_borrow_of(*v, &term_reads, &borrow_owners))
                     .collect();
                 for dv in pre_drops {
                     owned.remove(&dv);
@@ -8316,7 +8503,8 @@ fn rewrite_consuming_op_operands(
         Op::AbortPrompt {
             packet: Some(pkt), ..
         }
-        | Op::ContResumeState(pkt) => {
+        | Op::ContResumeState(pkt)
+        | Op::ContClauseEnd(_, _, Some(pkt)) => {
             consume_or_dup_single(pkt, &[], vals, owned, live_after, borrow_owners, span, out);
         }
         Op::YieldStart { args, .. } => {

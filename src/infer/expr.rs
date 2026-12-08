@@ -954,6 +954,23 @@ impl<'r> Infer<'r> {
 
     /// Apply a function of type `ft` (to `receiver` first, when given).
     #[allow(clippy::too_many_arguments)]
+    /// Whether a call's latent row is a function value's own unknown row
+    /// (see `apply`). Kept out of `apply`, which recurses once per nested
+    /// call: its temporaries would grow every level's frame.
+    #[inline(never)]
+    fn callee_row_flexible(&self, callee: &Expr, has_receiver: bool, row: &Ty, params: &[Ty]) -> bool {
+        let def_callee = has_receiver || matches!(callee.kind, ExprKind::Ctor(_)) || matches!(self.r.res.get(&callee.id), Some(Res::Value(_)));
+        let shared_tail = match self.s.zonk(row).row_parts().1 {
+            Ty::Var(v) => params.iter().any(|p| {
+                let mut hit = false;
+                self.s.zonk(p).walk(&mut |t| hit |= *t == Ty::Var(v));
+                hit
+            }),
+            _ => false,
+        };
+        !def_callee || shared_tail
+    }
+
     fn apply(&mut self, e: &'r Expr, callee: &'r Expr, ft: Ty, callee_preds: Vec<(Pred, Span, SourceId)>, name: String, receiver: Option<(Ty, Span)>, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
         let nrecv = receiver.is_some() as usize;
         // Calling a first-class continuation runs `resume`.
@@ -1015,10 +1032,12 @@ impl<'r> Infer<'r> {
         for (p, sp, src) in callee_preds {
             self.check_pred(&p, sp, src);
         }
-        // Only a local function's latent row (a parameter or `let`-bound
-        // closure) is a genuinely unknown row; instantiated rows are open
-        // at use and merely absorb the ambient row.
-        self.flex_local = matches!(self.r.res.get(&callee.id), Some(Res::Local(_)));
+        // Only a function value's latent row (a parameter or `let`-bound
+        // closure, or any callee that is not a definition: `(p.0)()`,
+        // `fs[0]()`, `mk()()`, rc2 Neon HIGH-3) is a genuinely unknown row;
+        // a definition's instantiated row is open at use and merely absorbs
+        // the ambient row, unless an argument shares it (`apply(p.0)`).
+        self.flex_local = self.callee_row_flexible(callee, receiver.is_some(), &row, &params);
         if is_cont {
             // A first-class continuation: excluded only from the regions of
             // the clause it came from; of unknown origin, collected by all.
@@ -1268,10 +1287,12 @@ impl<'r> Infer<'r> {
         let saved = std::mem::replace(&mut self.ambient, row);
         let outer_collectors = std::mem::take(&mut self.collectors);
         let rows_mark = self.deferred_rows.len();
+        let tails_mark = self.oneshot_tails.len();
         self.ctx.push(EffCtx::Fn { name: f.name.clone(), ret_end: f.ret.as_ref().map(|t| t.span().end), row: f.row.clone(), local: true });
         self.fn_body(f, &params, &ret, DivKey::Local(f.id));
         // The local `fn`'s own row is generalized below: close its deferred
         // row obligations first.
+        self.close_oneshot_tails(tails_mark);
         self.close_deferred_rows(rows_mark);
         self.ctx.pop();
         self.collectors = outer_collectors;
