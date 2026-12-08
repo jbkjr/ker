@@ -429,6 +429,22 @@ pub struct Function {
     pub num_locals: u32,
     pub source: u32,
     pub span: Span,
+    /// The surface `@fbip` annotation of the `fn` this was lowered from
+    /// (top-level functions, impl methods and local `fn`s): `None` when not
+    /// annotated, `Some(None)` for `@fbip` / `@fbip(0)` (fully in place: no
+    /// fresh allocations), `Some(Some(n))` for `@fbip(n)` with `n > 0`.
+    /// Always `None` for lambdas, handler pieces, join points, tests and
+    /// props. Printed by `ker ir`; enforced in a later stage (MIR/LIR).
+    pub fbip: Option<Option<u32>>,
+}
+
+/// The [`Function::fbip`] value for a declaration's attributes.
+pub fn fbip_of(attrs: &[crate::ast::Attr]) -> Option<Option<u32>> {
+    attrs.iter().find_map(|a| match a.kind {
+        crate::ast::AttrKind::Fbip(None) | crate::ast::AttrKind::Fbip(Some(0)) => Some(None),
+        crate::ast::AttrKind::Fbip(Some(n)) => Some(Some(n)),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1478,7 +1494,12 @@ impl fmt::Display for Program {
         for func in &self.functions {
             let caps = func.captures.iter().map(|(l, t)| format!("%{}: {}", l.0, t)).collect::<Vec<_>>().join(", ");
             let ps = func.params.iter().map(|(l, t)| format!("%{}: {}", l.0, t)).collect::<Vec<_>>().join(", ");
-            writeln!(f, "\nfn {} [{}]({}) -> {}  // {:?}", func.name, caps, ps, func.ret, func.kind)?;
+            let fbip = match func.fbip {
+                None => String::new(),
+                Some(None) => "@fbip ".to_string(),
+                Some(Some(n)) => format!("@fbip({}) ", n),
+            };
+            writeln!(f, "\n{}fn {} [{}]({}) -> {}  // {:?}", fbip, func.name, caps, ps, func.ret, func.kind)?;
             let mut s = String::new();
             self.expr_str(&func.body, 1, &mut s);
             write!(f, "{}", s)?;

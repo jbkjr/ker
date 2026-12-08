@@ -1240,3 +1240,427 @@ fn main() ! Console {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines, vec!["00,018,446,744,073,709,551,615", "00001234"]);
 }
+
+
+// ---------------------------------------------------------------------------
+// 9. Wave 2b-2B: `verify-proved` oracle for proved domain obligations, and
+//    prover-backed `ker audit` obligation / `ensures` counts.
+
+/// A `total fn` corpus whose index, key, divisor and `array::dot`
+/// obligations the prover discharges (loops over `range`, `indices`,
+/// `enumerate`, guards, `requires`, recursion with `decreases`, local
+/// `total fn`s, in-place updates).
+const TOTAL_DOMAIN_CORPUS: &str = r#"total fn dot_range(xs: Array[Int], ys: Array[Int]) -> Int
+  requires len(xs) == len(ys)
+{
+  var acc = 0
+  for i in range(0, len(xs)) {
+    acc = acc + xs[i] * ys[i]
+  }
+  acc
+}
+
+total fn dot_enum(xs: Array[Int], ys: Array[Int]) -> Int
+  requires len(xs) == len(ys)
+{
+  var acc = 0
+  for (i, x) in xs.enumerate() {
+    acc = acc + x * ys[i]
+  }
+  acc
+}
+
+total fn stencil(xs: Array[Int]) -> Array[Int] {
+  var out: Array[Int] = []
+  for i in range(1, len(xs) - 1) {
+    out = push(out, xs[i - 1] + xs[i] + xs[i + 1])
+  }
+  out
+}
+
+total fn ring(xs: Array[Int], k: Int) -> Int
+  requires len(xs) > 0
+{
+  xs[k % len(xs)]
+}
+
+total fn last_or(xs: Array[Int], d: Int) -> Int {
+  if len(xs) > 0 { xs[len(xs) - 1] } else { d }
+}
+
+total fn bsearch(xs: Array[Int], want: Int, lo: Int, hi: Int) -> Int
+  requires 0 <= lo and lo <= hi and hi <= len(xs)
+  decreases hi - lo
+{
+  if lo >= hi {
+    -1
+  } else {
+    let mid = int::quot(lo + hi, 2)
+    if xs[mid] == want {
+      mid
+    } else if xs[mid] < want {
+      bsearch(xs, want, mid + 1, hi)
+    } else {
+      bsearch(xs, want, lo, mid)
+    }
+  }
+}
+
+total fn search(xs: Array[Int], want: Int) -> Int {
+  bsearch(xs, want, 0, len(xs))
+}
+
+total fn count_of(d: Dict[String, Int], k: String) -> Int {
+  if d.contains(k) { d[k] + 1 } else { 0 }
+}
+
+total fn sorted_count(d: SortedDict[Int, Int], k: Int) -> Int
+  requires d.contains(k)
+{
+  d[k]
+}
+
+total fn safe_div(a: Int, b: Int) -> Int {
+  if b != 0 { int::quot(a, b) + int::rem(a, b) + a % b } else { 0 }
+}
+
+total fn dotf(a: Array[Float], b: Array[Float]) -> Float {
+  if len(a) == len(b) { array::dot(a, b) } else { 0.0 }
+}
+
+total fn with_local(xs: Array[Int]) -> Int {
+  total fn first(ys: Array[Int]) -> Int {
+    if len(ys) > 0 { ys[0] } else { 0 }
+  }
+  first(xs) + first([7])
+}
+
+total fn bump(xs0: Array[Int]) -> Array[Int] {
+  var xs = xs0
+  for i in range(0, len(xs)) {
+    xs[i] = xs[i] + 1
+  }
+  xs
+}
+
+test "total corpus runs under verify-proved" {
+  assert dot_range([1, 2, 3], [4, 5, 6]) == 32
+  assert dot_enum([1, 2, 3], [4, 5, 6]) == 32
+  assert stencil([1, 2, 3, 4, 5]) == [6, 9, 12]
+  assert stencil([]) == []
+  assert ring([10, 20, 30], -1) == 30
+  assert ring([10, 20, 30], 7) == 20
+  assert last_or([], 9) == 9
+  assert last_or([1, 2], 9) == 2
+  assert search([1, 3, 5, 7, 9], 7) == 3
+  assert search([1, 3, 5, 7, 9], 4) == -1
+  assert search([], 4) == -1
+  assert count_of(["a": 1], "a") == 2
+  assert count_of(["a": 1], "z") == 0
+  assert safe_div(-7, 2) == -3
+  assert safe_div(7, 0) == 0
+  assert dotf([1.0, 2.0], [3.0, 4.0]) == 11.0
+  assert dotf([1.0], []) == 0.0
+  assert with_local([5]) == 12
+  assert bump([1, 2]) == [2, 3]
+}
+
+fn main() -> Unit ! Console {
+  println(show(search([2, 4, 6], 6)))
+}
+"#;
+
+const DOMAIN_MSG: &str = "statically proved domain obligation failed";
+
+/// `proved` checks of domain obligations in every function lowered from
+/// `origin` (instances and lifted lambdas / local `fn`s), or in all
+/// functions when `origin` is `None`.
+fn domain_checks(p: &ker::core_ir::Program, origin: Option<&str>) -> usize {
+    let mut n = 0;
+    for f in p.functions.iter().filter(|f| origin.is_none() || f.origin.as_deref() == origin) {
+        let mut stack = vec![&f.body];
+        while let Some(e) = stack.pop() {
+            match e {
+                ker::core_ir::IrExpr::Let { rhs, body, .. } => {
+                    if let ker::core_ir::IrRhs::ContractCheck { proved, message, kind, .. } = rhs {
+                        if message.starts_with(DOMAIN_MSG) {
+                            assert!(*proved, "domain checks are only emitted as proved checks: {message}");
+                            assert_eq!(*kind, ker::core_ir::ContractKind::Assert);
+                            n += 1;
+                        }
+                    }
+                    if let ker::core_ir::IrRhs::Expr(inner) | ker::core_ir::IrRhs::Loop { body: inner, .. } = rhs {
+                        stack.push(inner);
+                    }
+                    stack.push(body);
+                }
+                ker::core_ir::IrExpr::Switch { arms, default, .. } => {
+                    stack.extend(arms.iter().map(|a| &a.body));
+                    if let Some(d) = default {
+                        stack.push(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn verify_proved_retains_proved_index_key_divisor_and_dot_checks() {
+    let src = "\
+total fn get(xs: Array[Int], i: Int) -> Int
+  requires 0 <= i and i < len(xs)
+{
+  xs[i]
+}
+
+total fn lookup(d: Dict[String, Int], k: String) -> Int {
+  if d.contains(k) { d[k] } else { 0 }
+}
+
+total fn sorted_lookup(d: SortedDict[Int, Int], k: Int) -> Int
+  requires d.contains(k)
+{
+  d[k]
+}
+
+total fn qr(a: Int, b: Int) -> Int
+  requires b != 0
+{
+  int::quot(a, b) + a % b + int::rem(a, b)
+}
+
+total fn dotp(a: Array[Float], b: Array[Float]) -> Float
+  requires len(a) == len(b)
+{
+  array::dot(a, b)
+}
+
+fn plain(xs: Array[Int], i: Int, b: Int) -> Int {
+  xs[i] % b
+}
+
+fn main() -> Unit ! Console {
+  let s = sorted_dict::from_array([(1, 10)])
+  println(show(get([1, 2, 3], 2) + lookup([\"a\": 1], \"a\") + sorted_lookup(s, 1) + qr(7, 2) + plain([4], 0, 3)))
+  println(show(dotp([1.0, 2.0], [3.0, 4.0])))
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+
+    // The prover's record: every proved site, by kind.
+    use ker::contracts::DomainKind;
+    let proved = c.obligations.proved_domain_checks();
+    let count = |k: DomainKind| proved.values().filter(|v| **v == k).count();
+    assert_eq!(count(DomainKind::ArrayIndex), 1, "{:?}", c.obligations);
+    assert_eq!(count(DomainKind::KeyIndex), 2, "{:?}", c.obligations);
+    assert_eq!(count(DomainKind::Divisor), 3, "{:?}", c.obligations);
+    assert_eq!(count(DomainKind::DotLength), 1, "{:?}", c.obligations);
+    let plain_def = c.resolved.defs.iter().find(|d| d.name == "plain").unwrap().id;
+    let plain_sites: Vec<_> = c.obligations.for_def(plain_def).collect();
+    assert_eq!(plain_sites.len(), 2, "{:?}", plain_sites);
+    assert!(plain_sites.iter().all(|s| !s.proved), "plain `fn` sites are never proved: {:?}", plain_sites);
+
+    // Default and release lowering add no duplicate checks.
+    let p_default = ker::lower::lower_program_with(&c, false, false).expect("lower default");
+    let p_release = ker::lower::lower_program_with(&c, true, false).expect("lower release");
+    assert_eq!(domain_checks(&p_default, None), 0);
+    assert_eq!(domain_checks(&p_release, None), 0);
+
+    // `verify-proved` guards each proved operation with a `proved` check.
+    let p = ker::lower::lower_program_with(&c, false, true).expect("lower verify-proved");
+    assert_eq!(domain_checks(&p, Some("get")), 2, "`0 <= i` and `i < len(xs)`");
+    assert_eq!(domain_checks(&p, Some("lookup")), 1, "`d.has(k)`");
+    assert_eq!(domain_checks(&p, Some("sorted_lookup")), 1, "`d.has(k)`");
+    assert_eq!(domain_checks(&p, Some("qr")), 3, "`b != 0` for quot, `%` and rem");
+    assert_eq!(domain_checks(&p, Some("dotp")), 1, "`len(a) == len(b)`");
+    assert_eq!(domain_checks(&p, Some("plain")), 0, "unproved sites keep only their ordinary run-time checks");
+    let ir = p.to_string();
+    assert!(ir.contains("check assert (proved)"), "{}", ir);
+    for what in ["0 <= i for `xs[i]`", "i < len(xs) for `xs[i]`", "d.has(k) for `d[k]`", "b != 0", "len(a) == len(b)"] {
+        assert!(ir.contains(&format!("{DOMAIN_MSG}: {what}")), "missing `{what}` in:\n{ir}");
+    }
+
+    // The guarded program still runs, with no soundness-bug firing.
+    let mut host = ker::eval::CaptureHost::default();
+    ker::eval::run_main_with(&p, &mut host).unwrap_or_else(|e| panic!("trap: {}", e));
+    assert_eq!(host.stdout, "20\n11.0\n");
+    let dir = TempDir::new("vp-domain");
+    dir.write("p.ker", src);
+    let o = ker_in(&dir.0, &["run", "--contracts=verify-proved", "p.ker"]);
+    assert_eq!(code(&o), 0, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+    assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "{}", stderr(&o));
+}
+
+#[test]
+fn verify_proved_domain_check_fires_as_prover_soundness_bug_when_the_proof_is_wrong() {
+    // Forge the prover's record (as a prover bug would): mark the plain
+    // `fn`'s unproved index and divisor as proved. The oracle must then
+    // blame the prover, before the operation's ordinary trap.
+    let src = "\
+fn at(xs: Array[Int], i: Int) -> Int {
+  xs[i]
+}
+
+fn div(a: Int, b: Int) -> Int {
+  int::quot(a, b)
+}
+
+fn main() -> Unit ! Console {
+  println(show(at([1], 5)))
+}
+";
+    let div_main = src.replace("show(at([1], 5))", "show(div(1, 0))");
+    // Lowering starts from `main`: only the called function is lowered.
+    for (src, ordinary, n_checks) in [(src.to_string(), "E_TRAP_BOUNDS", 2), (div_main, "E_TRAP_DIV_ZERO", 1)] {
+        let mut c = check(&src);
+        assert!(c.ok(), "{}", c.render());
+        let honest = ker::lower::lower_program_with(&c, false, true).expect("lower");
+        assert_eq!(domain_checks(&honest, None), 0, "nothing in a plain `fn` is proved");
+        let e = ker::eval::run_main_with(&honest, &mut ker::eval::CaptureHost::default()).expect_err("traps");
+        assert_eq!(e.code, ordinary, "{}", e);
+        for s in c.obligations.sites.iter_mut() {
+            s.proved = true;
+        }
+        let forged = ker::lower::lower_program_with(&c, false, true).expect("lower");
+        assert_eq!(domain_checks(&forged, None), n_checks, "two index checks, or one divisor check");
+        let e = ker::eval::run_main_with(&forged, &mut ker::eval::CaptureHost::default()).expect_err("traps");
+        assert_eq!(e.code, "E_PROVER_SOUNDNESS_BUG", "{}", e);
+        // Default lowering never emits them, even from a forged record.
+        let default = ker::lower::lower_program_with(&c, false, false).expect("lower");
+        assert_eq!(domain_checks(&default, None), 0);
+    }
+}
+
+/// ```ker fences of a Markdown file.
+fn ker_fences(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    for line in md.lines() {
+        match (&mut cur, line.trim()) {
+            (None, "```ker") => cur = Some(String::new()),
+            (Some(_), "```") => out.push(cur.take().unwrap()),
+            (Some(buf), _) => {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            (None, _) => {}
+        }
+    }
+    out
+}
+
+#[test]
+fn verify_proved_total_fn_corpus_fires_no_prover_soundness_bug() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut corpus: Vec<(String, String)> = vec![("inline corpus".to_string(), TOTAL_DOMAIN_CORPUS.to_string())];
+    for dir in ["examples", "tests/programs"] {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "ker")).collect();
+        files.sort();
+        for f in files {
+            if f.file_name().is_some_and(|n| n.to_string_lossy().contains("hole")) {
+                continue;
+            }
+            corpus.push((f.display().to_string(), std::fs::read_to_string(&f).unwrap()));
+        }
+    }
+    for md in ["TUTORIAL.md", "docs/reference/01-surface-and-effects.md"] {
+        for (i, block) in ker_fences(&std::fs::read_to_string(root.join(md)).unwrap()).into_iter().enumerate() {
+            corpus.push((format!("{md} block #{}", i + 1), block));
+        }
+    }
+    let corpus: Vec<_> = corpus.into_iter().filter(|(_, s)| s.contains("total fn")).collect();
+    assert!(corpus.len() >= 5, "expected a real `total fn` corpus, got {}", corpus.len());
+
+    let dir = TempDir::new("vp-corpus");
+    let mut proved_checks = 0;
+    for (i, (label, src)) in corpus.iter().enumerate() {
+        let c = check(src);
+        assert!(c.ok(), "{label}:\n{}", c.render());
+        let p = ker::lower::lower_program_with(&c, false, true).unwrap_or_else(|_| panic!("{label}: lower verify-proved"));
+        proved_checks += domain_checks(&p, None);
+        let file = format!("c{i}.ker");
+        dir.write(&file, src);
+        let mut cmds: Vec<&str> = Vec::new();
+        if src.contains("test \"") {
+            cmds.push("test");
+        }
+        if src.contains("fn main(") {
+            cmds.push("run");
+        }
+        for cmd in cmds {
+            let base = ker_in(&dir.0, &[cmd, &file]);
+            let o = ker_in(&dir.0, &[cmd, "--contracts=verify-proved", &file]);
+            let all = format!("{}{}", stdout(&o), stderr(&o));
+            assert!(!all.contains("E_PROVER_SOUNDNESS_BUG"), "{label} ({cmd}):\n{all}");
+            assert_eq!(code(&o), code(&base), "{label} ({cmd}): verify-proved changed the outcome:\n{all}");
+        }
+    }
+    // The oracle actually ran: the corpus's proved sites became checks.
+    assert!(proved_checks >= 20, "only {proved_checks} proved domain checks across the corpus");
+}
+
+#[test]
+fn audit_reports_prover_backed_obligation_and_ensures_counts() {
+    let src = "\
+total fn pick(xs: Array[Int], i: Int, d: Int) -> Int
+  requires 0 <= i and i < len(xs)
+  requires d != 0
+  ensures d != 0
+  ensures result >= 0
+{
+  int::quot(xs[i], d)
+}
+
+total fn use_pick(xs: Array[Int]) -> Int {
+  if len(xs) > 0 { pick(xs, 0, 2) } else { 0 }
+}
+
+fn raw(xs: Array[Int], i: Int) -> Int {
+  xs[i]
+}
+
+fn id(x: Int) -> Int {
+  x
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+
+    // JSON: exact counts per definition; the existing fields are unchanged.
+    let json = a.to_json();
+    let defs = json.get("definitions").and_then(|d| d.as_array()).unwrap();
+    let row = |name: &str| {
+        let d = defs.iter().find(|d| d.get("name").and_then(|n| n.as_str()) == Some(name)).unwrap_or_else(|| panic!("missing {name}"));
+        let n = |k: &str| d.get(k).and_then(|v| v.as_i64()).unwrap_or_else(|| panic!("{name}.{k}"));
+        (n("proved_obligations"), n("unproved_domain_obligations"), n("proved_ensures"), n("total_ensures"), d.get("may_trap").and_then(|v| v.as_bool()).unwrap(), d.get("termination").and_then(|v| v.as_str()).unwrap().to_string())
+    };
+    // `pick`: index + divisor proved; `ensures d != 0` proved, `ensures result >= 0` stays a run-time check.
+    assert_eq!(row("pick"), (2, 0, 1, 2, true, "proved".to_string()));
+    // `use_pick`: both callee `requires` proved at the call.
+    assert_eq!(row("use_pick"), (2, 0, 0, 0, true, "proved".to_string()));
+    // Plain `fn`: its index is not statically proved.
+    assert_eq!(row("raw"), (0, 1, 0, 0, true, "proved".to_string()));
+    assert_eq!(row("id"), (0, 0, 0, 0, false, "proved".to_string()));
+    let pick = a.entries.iter().find(|e| e.name == "pick").unwrap();
+    assert_eq!((pick.proved_obligations, pick.unproved_domain_obligations, pick.proved_ensures, pick.total_ensures), (2, 0, 1, 2));
+
+    // Text: one line per definition with something to report, none otherwise.
+    let text = a.render();
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("obligations:")).map(|l| l.trim()).collect();
+    assert_eq!(
+        lines,
+        vec![
+            "obligations: 2 proved, 0 unproved; ensures: 1/2 proved",
+            "obligations: 0 proved, 1 unproved; ensures: 0/0 proved",
+            "obligations: 2 proved, 0 unproved; ensures: 0/0 proved",
+        ],
+        "{text}"
+    );
+    let id_block: Vec<&str> = text.lines().skip_while(|l| !l.trim_start().starts_with("id ")).take(3).collect();
+    assert!(!id_block.iter().any(|l| l.contains("obligations:")), "{text}");
+}

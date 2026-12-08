@@ -404,6 +404,7 @@ impl<'r> Lowerer<'r> {
             s.fn_body(c, f, plocals, &ps, &ret, RecTarget::Local(f.id), None, &caps2)
         });
         debug_assert_eq!(fid, fid_slot);
+        self.prog.functions[fid.index()].fbip = fbip_of(&f.attrs);
         match outer {
             Some(b) => cx.env.insert(f.id, b),
             None => cx.env.remove(&f.id),
@@ -465,6 +466,9 @@ impl<'r> Lowerer<'r> {
                     atoms.push(self.atom(cx, a, b));
                     tys.push(self.ety(cx, a));
                 }
+                if pre_callee.is_none() {
+                    self.verify_proved_call(cx, e, &args, &atoms, &tys, b);
+                }
                 let ret = self.ety(cx, e);
                 let res = match pre_callee {
                     Some(c) => self.bind_rhs(cx, IrRhs::CallIndirect { callee: c, args: atoms }, ret, b),
@@ -477,6 +481,10 @@ impl<'r> Lowerer<'r> {
                 let x = self.atom(cx, l, b);
                 let y = self.atom(cx, rhs, b);
                 let lt = self.ety(cx, l);
+                if self.proved_domain(e.id) == Some(DomainKind::Divisor) && lt == IrType::Int {
+                    let ne = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ne), args: vec![y.clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
+                    self.proved_domain_check(cx, ne, format!("{} != 0", crate::fmt::expr_to_string(rhs)), e.span, b);
+                }
                 let ret = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::FloorMod, args: vec![x, y], arg_types: vec![lt.clone(), lt] }, ret, b)
             }
@@ -554,6 +562,9 @@ impl<'r> Lowerer<'r> {
                 let x = self.atom(cx, base, b);
                 let i = self.atom(cx, idx, b);
                 let at = self.ety(cx, base);
+                if self.proved_domain(e.id) == Some(DomainKind::ArrayIndex) && matches!(at, IrType::Array(_)) {
+                    self.verify_array_index(cx, &x, &i, at.clone(), base, idx, e.span, b);
+                }
                 let ty = self.ety(cx, e);
                 self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![x, i], arg_types: vec![at, IrType::Int] }, ty, b)
             }
@@ -1212,6 +1223,17 @@ impl<'r> Lowerer<'r> {
             Ty::Con(TyCon::Array, _) | Ty::Error => PlaceStep::ArrayIndex(i),
             t => {
                 let sorted = self.std_head(t) == Some("SortedDict");
+                if self.proved_domain(e.id) == Some(DomainKind::KeyIndex) && matches!(self.std_head(t), Some("Dict" | "SortedDict")) {
+                    // `verify-proved`: the prover discharged `c.has(k)`.
+                    let kt = match t {
+                        Ty::Con(_, a) => a.first().cloned().unwrap_or(Ty::Error),
+                        _ => Ty::Error,
+                    };
+                    let f = Ty::Fn(vec![t.clone(), kt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+                    let has = self.std_call(cx, if sorted { "sorted_dict__contains" } else { "dict__contains" }, f, vec![x.clone(), i.clone()], b);
+                    let (b_s, k_s) = (crate::fmt::expr_to_string(base), crate::fmt::expr_to_string(idx));
+                    self.proved_domain_check(cx, has, format!("{b_s}.has({k_s}) for `{b_s}[{k_s}]`"), e.span, b);
+                }
                 PlaceStep::DictIndex { key: i, get: if sorted { "sorted_dict__get" } else { "dict__get" }, insert: "" }
             }
         };

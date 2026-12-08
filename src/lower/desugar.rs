@@ -103,6 +103,58 @@ impl<'r> Lowerer<'r> {
         b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame, caller: None, spec, proved }));
     }
 
+    /// `--contracts=verify-proved`: the domain obligation the prover
+    /// discharged at `node` (an index read, `%`, `int::quot`/`int::rem`,
+    /// `array::dot`), if any.
+    pub(super) fn proved_domain(&self, node: NodeId) -> Option<DomainKind> {
+        if !self.verify_proved {
+            return None;
+        }
+        self.proved_domain.get(&node).copied()
+    }
+
+    /// A `proved` check of a statically discharged domain obligation:
+    /// firing it is a prover soundness bug, reported before the operation's
+    /// own run-time check (bounds, key, divisor, length) could trap.
+    pub(super) fn proved_domain_check(&mut self, cx: &mut FnCx, cond: Atom, what: String, blame: Span, b: &mut Binds) {
+        let msg = format!("statically proved domain obligation failed: {}", what);
+        self.check_with(cx, ContractKind::Assert, cond, msg, blame, false, true, b);
+    }
+
+    /// `verify-proved` guard for a proved `xs[i]` on an array.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_array_index(&mut self, cx: &mut FnCx, xs: &Atom, i: &Atom, arr_ty: IrType, base: &Expr, idx: &Expr, blame: Span, b: &mut Binds) {
+        let (b_s, i_s) = (crate::fmt::expr_to_string(base), crate::fmt::expr_to_string(idx));
+        let nonneg = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ge), args: vec![i.clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
+        self.proved_domain_check(cx, nonneg, format!("0 <= {i_s} for `{b_s}[{i_s}]`"), blame, b);
+        let len = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![xs.clone()], arg_types: vec![arr_ty] }, IrType::Int, b);
+        let below = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Lt), args: vec![i.clone(), len], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
+        self.proved_domain_check(cx, below, format!("{i_s} < len({b_s}) for `{b_s}[{i_s}]`"), blame, b);
+    }
+
+    /// `verify-proved` guards for a call whose divisor (`int::quot`,
+    /// `int::rem`) or `array::dot` lengths the prover discharged.
+    pub(super) fn verify_proved_call(&mut self, cx: &mut FnCx, e: &'r Expr, args: &[&'r Expr], atoms: &[Atom], tys: &[IrType], b: &mut Binds) {
+        if atoms.len() != 2 || args.len() != 2 {
+            return;
+        }
+        match self.proved_domain(e.id) {
+            Some(DomainKind::Divisor) if tys[1] == IrType::Int => {
+                let d_s = crate::fmt::expr_to_string(args[1]);
+                let ne = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ne), args: vec![atoms[1].clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
+                self.proved_domain_check(cx, ne, format!("{d_s} != 0"), e.span, b);
+            }
+            Some(DomainKind::DotLength) if matches!(tys[0], IrType::Array(_)) && matches!(tys[1], IrType::Array(_)) => {
+                let (a_s, b_s) = (crate::fmt::expr_to_string(args[0]), crate::fmt::expr_to_string(args[1]));
+                let la = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![atoms[0].clone()], arg_types: vec![tys[0].clone()] }, IrType::Int, b);
+                let lb = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![atoms[1].clone()], arg_types: vec![tys[1].clone()] }, IrType::Int, b);
+                let eq = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![la, lb], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
+                self.proved_domain_check(cx, eq, format!("len({a_s}) == len({b_s})"), e.span, b);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn decreases_check(&mut self, cx: &mut FnCx, target: RecTarget, args: &[Atom], b: &mut Binds) {
         let Some(m) = cx.measure.clone() else { return };
         if m.target != target {

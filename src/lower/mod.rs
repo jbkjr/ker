@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::{self, *};
-use crate::contracts::ContractStatus;
+use crate::contracts::{ContractStatus, DomainKind};
 use crate::core_ir::*;
 use crate::core_ir::{ContractKind, Handler as IrHandler, OpClause};
 use crate::ast::Handler;
@@ -47,6 +47,9 @@ pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Re
     let mut l = Lowerer::new(c);
     l.release = release;
     l.verify_proved = verify_proved;
+    if verify_proved {
+        l.proved_domain = c.obligations.proved_domain_checks();
+    }
     l.declare();
     l.roots();
     l.drain();
@@ -179,6 +182,10 @@ pub struct Lowerer<'r> {
     release: bool,
     /// Keep statically proved checks (marked `proved`).
     verify_proved: bool,
+    /// `verify_proved` only: domain obligations (index, key, divisor,
+    /// `array::dot` length) the prover discharged, by expression. Each gets
+    /// a `proved` check right before the operation.
+    proved_domain: HashMap<NodeId, DomainKind>,
     /// Next structured-loop id.
     next_loop: u32,
     /// Synthetic binder keys (counting down from `u32::MAX`).
@@ -222,6 +229,7 @@ impl<'r> Lowerer<'r> {
             resume_state: HashMap::new(),
             release: false,
             verify_proved: false,
+            proved_domain: HashMap::new(),
             next_loop: 0,
             next_synth: 0,
             defaults: HashMap::new(),

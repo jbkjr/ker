@@ -1,0 +1,1344 @@
+//! Obligations: O(1) and vacuity checks on contracts, `total fn` domain
+//! obligations (indices, keys, divisors, `array::dot` lengths, callee
+//! preconditions, `assert`s), call-site precondition checks and the
+//! per-site record `verify-proved` and `ker audit` read.
+
+use super::*;
+
+/// Builtins whose runtime cost is O(n) in a collection or string length.
+pub(super) fn is_on_builtin(name: &str, module: Option<&str>) -> bool {
+    match (module, name) {
+        (Some("array"), "sum" | "dot" | "scale" | "range" | "sort") => true,
+        (Some("dict" | "sorted_dict" | "set"), "from_array" | "keys" | "values" | "entries" | "range") => true,
+        (Some("str"), "slice" | "chars" | "char_len" | "split" | "join" | "trim" | "contains" | "starts_with" | "ends_with" | "parse_int" | "parse_float") => true,
+        (_, "map" | "filter" | "fold" | "reduce" | "sum" | "dot" | "scale" | "sort" | "reverse" | "to_array" | "to_list" | "concat" | "join" | "chars" | "char_len" | "char_count" | "slice") => true,
+        _ => false,
+    }
+}
+
+/// Standard-library definitions that traverse collections in O(n) time
+/// (defense-in-depth alongside transitive recursion / loop detection).
+pub(super) fn is_on_std_name(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "filter"
+            | "fold"
+            | "reduce"
+            | "sum"
+            | "dot"
+            | "scale"
+            | "sort"
+            | "reverse"
+            | "to_array"
+            | "to_list"
+            | "concat"
+            | "join"
+            | "chars"
+            | "char_len"
+            | "char_count"
+            | "str_slice"
+            | "str__slice"
+            | "slice"
+            | "all"
+            | "any"
+            | "zip_with"
+            | "tabulate"
+    )
+}
+
+/// Stdlib collection membership / domain predicates (`dict::contains`,
+/// `sorted_dict::contains`, `set::contains`, `array::has`, `dict::has`,
+/// `sorted_dict::has`) permitted in ordinary `requires`/`ensures` contracts.
+pub(super) fn is_std_domain_pred(r: &Resolved, d: DefId) -> bool {
+    let di = r.def(d);
+    di.is_std
+        && matches!(
+            di.name.as_str(),
+            "dict::contains"
+                | "sorted_dict::contains"
+                | "set::contains"
+                | "dict::has"
+                | "sorted_dict::has"
+                | "array::has"
+                | "dict__contains"
+                | "sorted_dict__contains"
+                | "set__contains"
+                | "dict__has"
+                | "sorted_dict__has"
+                | "array__has"
+        )
+}
+
+/// Is `x` a call to the `Index::has` trait method (permitted as an explicit
+/// domain predicate in ordinary contracts)?
+pub(super) fn is_index_has_expr(r: &Resolved, typed: &Typed, x: &Expr) -> bool {
+    let is_has_method = |tr: crate::resolve::TraitId, idx: u32| {
+        let ti = r.trait_(tr);
+        ti.name == "Index"
+            && r.modules[ti.module].is_std()
+            && ti.methods.get(idx as usize).is_some_and(|m| m.name == "has")
+    };
+    if let Some(crate::infer::DotCall::Method(tr, idx)) = typed.dot_calls.get(&x.id) {
+        if is_has_method(*tr, *idx) {
+            return true;
+        }
+    }
+    if let Some((callee, _)) = x.call_parts() {
+        if let Some(Res::Value(ValueRef::Method(tr, idx))) = r.res.get(&callee.id) {
+            if is_has_method(*tr, *idx) {
+                return true;
+            }
+        }
+    }
+    if let Some(Res::Value(ValueRef::Method(tr, idx))) = r.res.get(&x.id) {
+        if is_has_method(*tr, *idx) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stdlib polymorphic comparison helpers whose O(1) cost depends on the
+/// instantiated argument type at the call site.
+pub(super) fn is_std_compare_wrapper(r: &Resolved, d: DefId) -> bool {
+    let di = r.def(d);
+    di.is_std && matches!(di.name.as_str(), "eq" | "cmp" | "lt" | "le" | "gt" | "ge")
+}
+
+/// Is `ty` a fixed-size scalar or non-recursive flat value whose structural
+/// `==`/`!=`/`<`/`<=`/`>`/`>=` comparison is O(1)?
+pub(super) fn is_o1_comparable_ty(
+    r: &Resolved,
+    typed: &Typed,
+    ty: &crate::types::Ty,
+    non_o1: Option<&HashSet<DefId>>,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) -> bool {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(c, args) => match c {
+            TyCon::Int
+            | TyCon::Float
+            | TyCon::I8
+            | TyCon::I16
+            | TyCon::I32
+            | TyCon::F32
+            | TyCon::U8
+            | TyCon::U16
+            | TyCon::U32
+            | TyCon::U64
+            | TyCon::Char
+            | TyCon::Bool
+            | TyCon::Unit
+            | TyCon::Never => true,
+            TyCon::String | TyCon::Bytes | TyCon::Array | TyCon::Cont | TyCon::Cap(_) => false,
+            TyCon::Adt(tid) => {
+                if !visiting.insert(*tid) {
+                    return false;
+                }
+                let tinfo = r.ty(*tid);
+                if tinfo.module == r.std_module && tinfo.ctors.is_empty() && tinfo.name != "Range" {
+                    visiting.remove(tid);
+                    return false;
+                }
+                if let Some(non_o1_set) = non_o1 {
+                    for tr_name in ["Eq", "Ord"] {
+                        if let Some(tr) = r.trait_named(tr_name) {
+                            if let Some(crate::infer::Instance::Impl(imp, _)) = typed.instance_for(r, tr, &z) {
+                                if r.impls[imp.index()].methods.iter().any(|(_, md)| non_o1_set.contains(md)) {
+                                    visiting.remove(tid);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                let ok = r.ty(*tid).ctors.iter().all(|cid| {
+                    let Some(sc) = typed.ctor_schemes.get(cid.index()) else {
+                        return true;
+                    };
+                    match &sc.ty {
+                        Ty::Fn(fields, _, _) => fields.iter().all(|ft| {
+                            let inst = ft.instantiate(args);
+                            is_o1_comparable_ty(r, typed, &inst, non_o1, visiting)
+                        }),
+                        _ => true,
+                    }
+                });
+                visiting.remove(tid);
+                ok
+            }
+        },
+        Ty::Tuple(ts) => ts.iter().all(|t| is_o1_comparable_ty(r, typed, t, non_o1, visiting)),
+        Ty::Record(row) => {
+            let (fields, tail) = row.row_parts();
+            tail == Ty::RowEmpty && fields.iter().all(|(_, fts)| fts.iter().all(|t| is_o1_comparable_ty(r, typed, t, non_o1, visiting)))
+        }
+        Ty::Error => true,
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Fn(..) | Ty::RowEmpty | Ty::RowExt(..) => false,
+    }
+}
+
+/// Is `ty` statically guaranteed reflexive for `==` / `<=` / `>=`?
+/// `Float`/`F32` are (Law Zero: the total order makes `NaN == NaN`).
+/// Excludes type variables, containers/fields containing them, recursive
+/// ADTs, and any type with a hand-written `Eq`/`Ord` impl.
+pub(super) fn is_reflexive_ty(
+    r: &Resolved,
+    typed: &Typed,
+    tr_id: Option<crate::resolve::TraitId>,
+    ty: &crate::types::Ty,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) -> bool {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(c, args) => match c {
+            TyCon::Int
+            | TyCon::I8
+            | TyCon::I16
+            | TyCon::I32
+            | TyCon::U8
+            | TyCon::U16
+            | TyCon::U32
+            | TyCon::U64
+            | TyCon::Bool
+            | TyCon::String
+            | TyCon::Char
+            | TyCon::Unit
+            | TyCon::Bytes
+            | TyCon::Float
+            | TyCon::F32
+            | TyCon::Never => true,
+            TyCon::Cont | TyCon::Cap(_) => false,
+            TyCon::Array => args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting)),
+            TyCon::Adt(tid) => {
+                if let Some(tr) = tr_id {
+                    if matches!(typed.instance_for(r, tr, &z), Some(crate::infer::Instance::Impl(..))) {
+                        return false;
+                    }
+                }
+                let tinfo = r.ty(*tid);
+                if tinfo.module == r.std_module && tinfo.ctors.is_empty() {
+                    return match tinfo.name.as_str() {
+                        "Dict" | "SortedDict" | "Set" => {
+                            args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting))
+                        }
+                        "Error" | "IoError" | "Range" => true,
+                        _ => false,
+                    };
+                }
+                if !visiting.insert(*tid) {
+                    return false;
+                }
+                let ok = r.ty(*tid).ctors.iter().all(|cid| {
+                    let Some(sc) = typed.ctor_schemes.get(cid.index()) else {
+                        return true;
+                    };
+                    match &sc.ty {
+                        Ty::Fn(fields, _, _) => fields.iter().all(|ft| {
+                            let inst = ft.instantiate(args);
+                            is_reflexive_ty(r, typed, tr_id, &inst, visiting)
+                        }),
+                        _ => true,
+                    }
+                });
+                visiting.remove(tid);
+                ok
+            }
+        },
+        Ty::Tuple(ts) => ts.iter().all(|t| is_reflexive_ty(r, typed, tr_id, t, visiting)),
+        Ty::Record(row) => {
+            let (fields, tail) = row.row_parts();
+            tail == Ty::RowEmpty && fields.iter().all(|(_, fts)| fts.iter().all(|t| is_reflexive_ty(r, typed, tr_id, t, visiting)))
+        }
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Fn(..) | Ty::RowEmpty | Ty::RowExt(..) | Ty::Error => false,
+    }
+}
+
+/// Does a call expression invoke an unknown/first-class callee (function
+/// parameter, closure variable, or computed expression) rather than a static
+/// def, constructor, builtin, trait method, dot-call, or known local `fn`?
+pub(super) fn is_higher_order_call(r: &Resolved, typed: &Typed, local_fns: &HashMap<NodeId, (&FnDecl, SourceId)>, e: &Expr) -> bool {
+    if typed.dot_calls.contains_key(&e.id) {
+        return false;
+    }
+    let Some((callee, _)) = e.call_parts() else {
+        return false;
+    };
+    match r.res.get(&callee.id) {
+        Some(Res::Value(_)) => false,
+        Some(Res::Local(LocalId(b))) if local_fns.contains_key(b) => false,
+        _ => true,
+    }
+}
+
+/// Operand type of a comparison operator or a call to a std comparison helper,
+/// builtin `cmp`, or `Eq`/`Ord` trait method.
+/// `len(x)` through the `std` `Len` trait on a built-in collection (an
+/// `Array`, `String`, `Bytes` or a `std` collection type): a non-negative
+/// count that never traps. A user `Len` impl, or a receiver whose type is
+/// still a variable, is unknown code.
+pub(crate) fn is_builtin_len_call(r: &Resolved, typed: &Typed, tr: crate::resolve::TraitId, arg: Option<&Expr>) -> bool {
+    let t = r.trait_(tr);
+    if t.name != "Len" || !r.modules[t.module].is_std() {
+        return false;
+    }
+    let Some(ty) = arg.and_then(|a| typed.expr_types.get(&a.id)) else {
+        return false;
+    };
+    match typed.subst.zonk(ty) {
+        crate::types::Ty::Con(crate::types::TyCon::Array | crate::types::TyCon::String | crate::types::TyCon::Bytes, _) => true,
+        crate::types::Ty::Con(crate::types::TyCon::Adt(tid), _) => {
+            r.modules[r.ty(tid).module].is_std() && matches!(r.ty(tid).name.as_str(), "List" | "Dict" | "SortedDict" | "Set" | "Range")
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&'a crate::types::Ty> {
+    let is_cmp_builtin = |b: crate::resolve::BuiltinId| {
+        let bi = &r.builtins[b.index()];
+        bi.module.is_none() && bi.name == "cmp"
+    };
+    let is_cmp_trait = |tr: crate::resolve::TraitId| matches!(r.trait_(tr).name.as_str(), "Eq" | "Ord");
+    if let Some(dc) = typed.dot_calls.get(&e.id) {
+        let is_cmp = match dc {
+            crate::infer::DotCall::Fn(ValueRef::Def(cd)) => is_std_compare_wrapper(r, *cd),
+            crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => is_cmp_builtin(*b),
+            crate::infer::DotCall::Method(tr, _) => is_cmp_trait(*tr),
+            _ => false,
+        };
+        if is_cmp {
+            if let ExprKind::Call(callee, _) = &e.kind {
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    return typed.expr_types.get(&base.id);
+                }
+            }
+        }
+        return None;
+    }
+    let (callee, args) = e.call_parts()?;
+    let target_val = match r.res.get(&callee.id) {
+        Some(Res::Value(v)) => Some(*v),
+        _ => match typed.insts.get(&callee.id).map(|i| i.target) {
+            Some(crate::infer::Target::Value(v)) => Some(v),
+            _ => None,
+        },
+    };
+    let is_cmp = match target_val {
+        Some(ValueRef::Def(cd)) => is_std_compare_wrapper(r, cd),
+        Some(ValueRef::Builtin(b)) => is_cmp_builtin(b),
+        Some(ValueRef::Method(tr, _)) => is_cmp_trait(tr),
+        _ => false,
+    };
+    if is_cmp {
+        return args.first().and_then(|a| typed.expr_types.get(&a.id));
+    }
+    None
+}
+
+/// Collect custom `Eq`/`Ord` impl methods reachable through structural comparison on `ty`.
+pub(super) fn collect_compare_impl_defs(
+    r: &Resolved,
+    typed: &Typed,
+    ty: &crate::types::Ty,
+    out: &mut Vec<DefId>,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) {
+    use crate::types::{Ty, TyCon};
+    let z = typed.subst.zonk(ty);
+    match &z {
+        Ty::Con(TyCon::Adt(tid), args) => {
+            for tr_name in ["Eq", "Ord"] {
+                if let Some(tr) = r.trait_named(tr_name) {
+                    if let Some(crate::infer::Instance::Impl(imp, _)) = typed.instance_for(r, tr, &z) {
+                        out.extend(r.impls[imp.index()].methods.iter().map(|(_, md)| *md));
+                    }
+                }
+            }
+            for a in args {
+                collect_compare_impl_defs(r, typed, a, out, visiting);
+            }
+            if visiting.insert(*tid) {
+                for cid in &r.ty(*tid).ctors {
+                    if let Some(sc) = typed.ctor_schemes.get(cid.index()) {
+                        if let Ty::Fn(fields, _, _) = &sc.ty {
+                            for ft in fields {
+                                let inst = ft.instantiate(args);
+                                collect_compare_impl_defs(r, typed, &inst, out, visiting);
+                            }
+                        }
+                    }
+                }
+                visiting.remove(tid);
+            }
+        }
+        Ty::Con(_, args) | Ty::Tuple(args) => {
+            for a in args {
+                collect_compare_impl_defs(r, typed, a, out, visiting);
+            }
+        }
+        Ty::Record(row) => {
+            let (fields, _) = row.row_parts();
+            for (_, fts) in fields {
+                for ft in fts {
+                    collect_compare_impl_defs(r, typed, &ft, out, visiting);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Precompute every top-level definition and local `fn` that is recursive
+/// (directly or mutually), contains a loop, calls an O(n) builtin/std helper,
+/// performs a higher-order call or O(n) structural comparison, or transitively
+/// reaches one.
+pub(super) fn compute_non_o1(
+    r: &Resolved,
+    typed: &Typed,
+    local_fns: &HashMap<NodeId, (&FnDecl, SourceId)>,
+) -> (HashSet<DefId>, HashSet<NodeId>) {
+    let g = r.graph_with_dispatch();
+    let mut non_o1: HashSet<DefId> = HashSet::new();
+    let mut non_o1_locals: HashSet<NodeId> = HashSet::new();
+    let mut local_to_local: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut local_to_def: HashMap<NodeId, Vec<DefId>> = HashMap::new();
+    let mut def_to_local: HashMap<DefId, Vec<NodeId>> = HashMap::new();
+    let mut extra_def_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
+
+    let scan_body = |b: &Block,
+                     is_std: bool,
+                     direct_hit: &mut bool,
+                     loc_deps: &mut Vec<NodeId>,
+                     def_deps: &mut Vec<DefId>| {
+        crate::totality::visit_block(b, &mut |x| {
+            if let Some(u) = r.dispatch_uses.get(&x.id) {
+                def_deps.extend(u.all.iter().copied());
+            }
+            match &x.kind {
+                ExprKind::For { .. } | ExprKind::While { .. } | ExprKind::Binary(BinOp::Concat, ..) => {
+                    *direct_hit = true;
+                }
+                ExprKind::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, _) => {
+                    if let Some(ty) = typed.expr_types.get(&a.id) {
+                        if !is_std && !is_o1_comparable_ty(r, typed, ty, None, &mut HashSet::new()) {
+                            *direct_hit = true;
+                        }
+                        collect_compare_impl_defs(r, typed, ty, def_deps, &mut HashSet::new());
+                    }
+                }
+                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    if is_higher_order_call(r, typed, local_fns, x) {
+                        *direct_hit = true;
+                    }
+                    if let Some(crate::infer::DotCall::Fn(vref)) = typed.dot_calls.get(&x.id) {
+                        match vref {
+                            ValueRef::Builtin(bi_id) => {
+                                let bi = &r.builtins[bi_id.index()];
+                                if is_on_builtin(bi.name, bi.module) {
+                                    *direct_hit = true;
+                                }
+                            }
+                            ValueRef::Def(cd) => def_deps.push(*cd),
+                            _ => {}
+                        }
+                    }
+                    if let Some(arg_ty) = compare_call_arg_ty(r, typed, x) {
+                        if !is_std && !is_o1_comparable_ty(r, typed, arg_ty, None, &mut HashSet::new()) {
+                            *direct_hit = true;
+                        }
+                        collect_compare_impl_defs(r, typed, arg_ty, def_deps, &mut HashSet::new());
+                    }
+                    if let Some((callee, _)) = x.call_parts() {
+                        if let Some(inst) = typed.insts.get(&callee.id) {
+                            match inst.target {
+                                crate::infer::Target::Value(ValueRef::Builtin(bi_id)) => {
+                                    let bi = &r.builtins[bi_id.index()];
+                                    if is_on_builtin(bi.name, bi.module) {
+                                        *direct_hit = true;
+                                    }
+                                }
+                                crate::infer::Target::Value(ValueRef::Def(cd)) => def_deps.push(cd),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ExprKind::Block(inner) => {
+                    for s in &inner.stmts {
+                        if let Stmt::Fn(lf) = s {
+                            loc_deps.push(lf.id);
+                        }
+                    }
+                }
+                ExprKind::Var(_) => match r.res.get(&x.id) {
+                    Some(Res::Value(ValueRef::Builtin(bi_id))) => {
+                        let bi = &r.builtins[bi_id.index()];
+                        if is_on_builtin(bi.name, bi.module) {
+                            *direct_hit = true;
+                        }
+                    }
+                    Some(Res::Value(ValueRef::Def(cd))) => def_deps.push(*cd),
+                    Some(Res::Local(LocalId(lb))) if local_fns.contains_key(lb) => loc_deps.push(*lb),
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        for s in &b.stmts {
+            if let Stmt::Fn(lf) = s {
+                loc_deps.push(lf.id);
+            }
+        }
+    };
+
+    // 1. Local functions: direct triggers and call edges.
+    for (&lid, (lf, _)) in local_fns {
+        let mut hit = false;
+        let mut ldeps = Vec::new();
+        let mut ddeps = Vec::new();
+        scan_body(&lf.body, false, &mut hit, &mut ldeps, &mut ddeps);
+        if hit {
+            non_o1_locals.insert(lid);
+        }
+        local_to_local.insert(lid, ldeps);
+        local_to_def.insert(lid, ddeps);
+    }
+
+    // Detect direct and mutual recursion among local `fn`s.
+    for &start in local_fns.keys() {
+        if non_o1_locals.contains(&start) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut stack: Vec<NodeId> = local_to_local.get(&start).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                non_o1_locals.insert(start);
+                break;
+            }
+            if seen.insert(cur) {
+                if let Some(nexts) = local_to_local.get(&cur) {
+                    stack.extend(nexts.iter().copied());
+                }
+            }
+        }
+    }
+
+    // 2. Top-level definitions: direct triggers and call edges.
+    for d in &r.defs {
+        if g.is_recursive(d.id) {
+            non_o1.insert(d.id);
+            continue;
+        }
+        if d.is_std && is_on_std_name(&d.name) {
+            non_o1.insert(d.id);
+            continue;
+        }
+        if is_std_compare_wrapper(r, d.id) || is_std_domain_pred(r, d.id) {
+            continue;
+        }
+        if let Some(f) = r.fn_decl(d.id) {
+            let mut hit = false;
+            let mut ldeps = Vec::new();
+            let mut ddeps = Vec::new();
+            scan_body(&f.body, d.is_std, &mut hit, &mut ldeps, &mut ddeps);
+            if hit {
+                non_o1.insert(d.id);
+            }
+            if !ldeps.is_empty() {
+                def_to_local.insert(d.id, ldeps);
+            }
+            if !ddeps.is_empty() {
+                extra_def_deps.insert(d.id, ddeps);
+            }
+        }
+    }
+
+    // 3. Joint fixed-point propagation across top-level defs and local `fn`s.
+    loop {
+        let mut changed = false;
+        for (&lid, ldeps) in &local_to_local {
+            if non_o1_locals.contains(&lid) {
+                continue;
+            }
+            let reaches_loc = ldeps.iter().any(|x| non_o1_locals.contains(x));
+            let reaches_def = local_to_def.get(&lid).is_some_and(|ds| ds.iter().any(|d| non_o1.contains(d)));
+            if reaches_loc || reaches_def {
+                non_o1_locals.insert(lid);
+                changed = true;
+            }
+        }
+        for d in &r.defs {
+            if non_o1.contains(&d.id) || is_std_compare_wrapper(r, d.id) || is_std_domain_pred(r, d.id) {
+                continue;
+            }
+            let reaches_graph = g.deps(d.id).iter().any(|dep| non_o1.contains(dep));
+            let reaches_extra = extra_def_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| non_o1.contains(dep)));
+            let reaches_local = def_to_local.get(&d.id).is_some_and(|ls| ls.iter().any(|lid| non_o1_locals.contains(lid)));
+            if reaches_graph || reaches_extra || reaches_local {
+                non_o1.insert(d.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (non_o1, non_o1_locals)
+}
+
+impl<'r> Prover<'r> {
+    /// Reject non-O(1) constructs in ordinary (non-`spec`) `requires`/`ensures`:
+    /// loops, recursive functions (including transitive and local recursion),
+    /// higher-order calls, O(n) collection/string builtins, and structural
+    /// comparisons on non-scalar or recursive types.
+    pub(super) fn check_o1_contract(&mut self, fn_name: &str, enclosing_def: Option<DefId>, enclosing_local: Option<NodeId>, c: &Contract, source: SourceId) {
+        let r = self.r;
+        let g = r.graph_with_dispatch();
+        let mut violation: Option<(Span, String)> = None;
+        crate::totality::visit_expr(&c.expr, &mut |x| {
+            if violation.is_some() {
+                return;
+            }
+            if !is_index_has_expr(r, self.typed, x) {
+                if let Some(u) = r.dispatch_uses.get(&x.id) {
+                    if let Some(y) = u.all.iter().find(|y| self.non_o1.contains(y) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(y))) {
+                        violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*y).name)));
+                        return;
+                    }
+                }
+            }
+            match &x.kind {
+                ExprKind::For { .. } => {
+                    violation = Some((x.span, "contains a `for` loop".into()));
+                }
+                ExprKind::While { .. } => {
+                    violation = Some((x.span, "contains a `while` loop".into()));
+                }
+                ExprKind::Binary(BinOp::Concat, ..) => {
+                    violation = Some((x.span, "uses `++` (O(n) concatenation)".into()));
+                }
+                ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, _) => {
+                    if let Some(ty) = self.typed.expr_types.get(&a.id) {
+                        if !is_o1_comparable_ty(r, self.typed, ty, Some(&self.non_o1), &mut HashSet::new()) {
+                            violation = Some((x.span, format!("uses `{}` on a non-scalar or recursive type (O(n) structural comparison)", op.as_str())));
+                        }
+                    }
+                }
+                ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                    if is_higher_order_call(r, self.typed, &self.local_fns, x) {
+                        violation = Some((x.span, "calls a higher-order function parameter or closure (unbounded cost)".into()));
+                        return;
+                    }
+                    if let Some(arg_ty) = compare_call_arg_ty(r, self.typed, x) {
+                        if !is_o1_comparable_ty(r, self.typed, arg_ty, Some(&self.non_o1), &mut HashSet::new()) {
+                            violation = Some((x.span, "compares a non-scalar or recursive type (O(n) structural comparison)".into()));
+                            return;
+                        }
+                    }
+                    if let Some(crate::infer::DotCall::Fn(vref)) = self.typed.dot_calls.get(&x.id) {
+                        match vref {
+                            ValueRef::Builtin(b) => {
+                                let bi = &r.builtins[b.index()];
+                                if is_on_builtin(bi.name, bi.module) {
+                                    let full = match bi.module {
+                                        Some(m) => format!("{}::{}", m, bi.name),
+                                        None => bi.name.to_string(),
+                                    };
+                                    violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
+                                    return;
+                                }
+                            }
+                            ValueRef::Def(callee) => {
+                                if self.non_o1.contains(callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(callee)) {
+                                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*callee).name)));
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((callee, _)) = x.call_parts() {
+                        if let Some(inst) = self.typed.insts.get(&callee.id) {
+                            match inst.target {
+                                crate::infer::Target::Value(ValueRef::Builtin(b)) => {
+                                    let bi = &r.builtins[b.index()];
+                                    if is_on_builtin(bi.name, bi.module) {
+                                        let full = match bi.module {
+                                            Some(m) => format!("{}::{}", m, bi.name),
+                                            None => bi.name.to_string(),
+                                        };
+                                        violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
+                                    }
+                                }
+                                crate::infer::Target::Value(ValueRef::Def(cd)) => {
+                                    if self.non_o1.contains(&cd) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(&cd)) {
+                                        violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(cd).name)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ExprKind::Block(b) => {
+                    for s in &b.stmts {
+                        if let Stmt::Fn(lf) = s {
+                            if self.non_o1_locals.contains(&lf.id) {
+                                violation = Some((lf.span, format!("defines recursive or O(n) local function `{}`", lf.name)));
+                                return;
+                            }
+                        }
+                    }
+                }
+                ExprKind::Var(_) => match r.res.get(&x.id) {
+                    Some(Res::Value(ValueRef::Builtin(b))) => {
+                        let bi = &r.builtins[b.index()];
+                        if is_on_builtin(bi.name, bi.module) {
+                            let full = match bi.module {
+                                Some(m) => format!("{}::{}", m, bi.name),
+                                None => bi.name.to_string(),
+                            };
+                            violation = Some((x.span, format!("calls `{}` (an O(n) operation)", full)));
+                        }
+                    }
+                    Some(Res::Value(ValueRef::Def(callee))) => {
+                        if self.non_o1.contains(callee) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(callee)) {
+                            violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*callee).name)));
+                        }
+                    }
+                    Some(Res::Local(LocalId(b))) => {
+                        if Some(*b) != enclosing_local {
+                            if let Some((lf, _)) = self.local_fns.get(b) {
+                                if self.non_o1_locals.contains(b) {
+                                    violation = Some((x.span, format!("calls local function `{}` (recursive or O(n))", lf.name)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        if let Some((vspan, why)) = violation {
+            let spec_kw = match c.kind {
+                ContractKind::Requires => "spec requires",
+                ContractKind::Ensures => "spec ensures",
+                _ => "spec requires",
+            };
+            self.diags.push(
+                Diagnostic::error(
+                    "E_RECURSIVE_CONTRACT",
+                    source,
+                    vspan,
+                    format!(
+                        "This `{}` on `{}` {} — ordinary contracts must be non-recursive O(1) pure predicates.",
+                        c.kind.as_str(),
+                        fn_name,
+                        why
+                    ),
+                )
+                .with_hint(format!(
+                    "Use `{}` for recursive or O(n) specifications (checked in `ker test`, `ker prop`, and debug builds; erased in `--release` and never assumed by the prover).",
+                    spec_kw
+                )),
+            );
+        }
+    }
+
+    /// Warn (`W_VACUOUS_CONTRACT`) on trivially vacuous contracts such as
+    /// `requires true`, `ensures true`, `ensures result == result`, `invariant true`.
+    pub(super) fn check_vacuous(&mut self, kind_label: &str, owner: &str, expr: &Expr, span: Span, source: SourceId) {
+        let e = unwrap_trivial(expr);
+        let why = match &e.kind {
+            ExprKind::Bool(true) => Some("it is literally `true`"),
+            ExprKind::Unary(UnOp::Not, inner) if matches!(unwrap_trivial(inner).kind, ExprKind::Bool(false)) => Some("`not false` is always `true`"),
+            ExprKind::Binary(op @ (BinOp::Eq | BinOp::Le | BinOp::Ge), a, b) if same_pure_atom(self.r, a, b) => {
+                // Only warn when the operand's type is statically known reflexive
+                // (`Float`/`F32` included under Law Zero): excludes type
+                // variables and any type with a custom `Eq`/`Ord` impl.
+                let tr_id = self.r.trait_named(if *op == BinOp::Eq { "Eq" } else { "Ord" });
+                let reflexive = self.typed.expr_types.get(&a.id).is_some_and(|t| {
+                    is_reflexive_ty(self.r, self.typed, tr_id, t, &mut HashSet::new())
+                });
+                if reflexive { Some("comparing a pure value to itself is always `true`") } else { None }
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            self.diags.push(
+                Diagnostic::warning(
+                    "W_VACUOUS_CONTRACT",
+                    source,
+                    span,
+                    format!("This `{}` on `{}` is vacuous ({}).", kind_label, owner, why),
+                )
+                .with_hint("Write a meaningful property or remove this vacuous contract."),
+            );
+        }
+    }
+
+    /// Fable H2: whether running non-`total` `f` may trap on a *domain*
+    /// obligation it does not prove: an index or key, a divisor, a callee's
+    /// `requires`, an `assert`, or a call to another such function (Int
+    /// overflow is not a domain obligation). The body is walked exactly as
+    /// a `total fn` body would be, and any `E_TOTAL_OBLIGATION` it raises
+    /// is the answer; those diagnostics are then discarded.
+    pub(super) fn domain_traps(&mut self, f: &'r FnDecl, source: SourceId) -> bool {
+        if let Some(&b) = self.domain_cache.get(&f.id) {
+            return b;
+        }
+        if self.domain_probing.contains(&f.id) {
+            // Recursion adds no obligation site the probe in progress
+            // won't see; the answer is just not final yet.
+            self.domain_cycle = true;
+            return false;
+        }
+        if self.domain_probing.len() > 16 {
+            return true;
+        }
+        self.domain_probing.push(f.id);
+        let outer_cycle = std::mem::replace(&mut self.domain_cycle, false);
+        let n_diags = self.diags.len();
+        let outer_report = std::mem::replace(&mut self.report_calls, true);
+        let outer_total = std::mem::replace(&mut self.in_total, true);
+        let outer_name = std::mem::replace(&mut self.cur_fn_name, f.name.clone());
+        let outer_dec = self.cur_decreases.take();
+        let outer_dec_ok = std::mem::replace(&mut self.decreases_all_proved, true);
+        let outer_source = std::mem::replace(&mut self.source, source);
+        let outer_trap = std::mem::replace(&mut self.trap, false);
+        let outer_stale = std::mem::take(&mut self.stale);
+        let outer_checking = std::mem::take(&mut self.checking);
+        let mut env = Env::new();
+        for prm in &f.params {
+            env.insert(prm.id, AV::Top);
+        }
+        for c in &f.contracts {
+            if c.kind == ContractKind::Requires {
+                self.assume(&c.expr, true, &mut env);
+            }
+        }
+        self.eval_fn_body(&f.body, &mut env);
+        let traps = self.diags[n_diags..].iter().any(|d| d.code == "E_TOTAL_OBLIGATION");
+        self.diags.truncate(n_diags);
+        self.report_calls = outer_report;
+        self.in_total = outer_total;
+        self.cur_fn_name = outer_name;
+        self.cur_decreases = outer_dec;
+        self.decreases_all_proved = outer_dec_ok;
+        self.source = outer_source;
+        self.trap = outer_trap;
+        self.stale = outer_stale;
+        self.checking = outer_checking;
+        self.domain_probing.pop();
+        let cycle = std::mem::replace(&mut self.domain_cycle, outer_cycle);
+        if traps || !cycle || self.domain_probing.is_empty() {
+            self.domain_cache.insert(f.id, traps);
+        } else {
+            self.domain_cycle = true;
+        }
+        traps
+    }
+
+    /// Fable H2: inside a `total fn`, a call to non-`total` `f` whose body
+    /// may trap on an unproved domain obligation.
+    pub(super) fn check_total_callee(&mut self, span: Span, f: &'r FnDecl, source: SourceId) {
+        if !(self.report_calls && self.in_total) || f.is_total || !self.domain_traps(f, source) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!(
+                    "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is not `total` and has an unproved domain obligation (an index, key, divisor, precondition or `assert`).",
+                    f.name, self.cur_fn_name, f.name
+                ),
+            )
+            .with_hint(format!("Mark `{}` as `total fn` so its preconditions are checked statically, or guard the domain condition directly.", f.name)),
+        );
+    }
+
+    /// Fable M3: inside a `total fn`, a callable used as a first-class value
+    /// (passed to `map`, bound with `let`, put in an array, ...) whose domain
+    /// obligations cannot be discharged at indirect call sites:
+    /// - a function (even `total fn`) with a non-spec `requires` precondition,
+    /// - a non-`total` function whose body has an unproved domain obligation,
+    /// - a domain-trapping builtin (`int::quot`, `int::rem`, `array::dot`,
+    ///   `str::slice`, `str::split`, `set`) or `Index::index` / `IndexSet::set_at`.
+    /// Direct calls never evaluate their callee here; they are checked in `call`.
+    pub(super) fn check_total_fn_value(&mut self, e: &Expr) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        let (f, source, is_total_impl) = match self.r.res.get(&e.id) {
+            Some(Res::Value(ValueRef::Def(d))) if matches!(self.r.def(*d).kind, DefKind::Fn) => match self.r.fn_decl(*d) {
+                Some(f) => (f, self.r.def(*d).source, self.total_impl_methods.contains(d)),
+                None => return,
+            },
+            Some(Res::Local(LocalId(b))) => match self.local_fns.get(b) {
+                Some(&(f, source)) => (f, source, false),
+                None => return,
+            },
+            Some(Res::Value(ValueRef::Builtin(b))) => {
+                let bi = &self.r.builtins[b.index()];
+                let domain_builtin = matches!(
+                    (bi.module, bi.name),
+                    (Some("int"), "quot" | "rem")
+                        | (Some("array"), "dot")
+                        | (Some("str"), "slice" | "split")
+                        | (None, "set")
+                );
+                if domain_builtin {
+                    let full = match bi.module {
+                        Some(m) => format!("{m}::{}", bi.name),
+                        None => bi.name.to_string(),
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_TOTAL_OBLIGATION",
+                            self.source,
+                            e.span,
+                            format!(
+                                "Cannot prove that `{full}` does not trap inside `total fn {}`: `{full}` is used as a value and has a domain precondition that cannot be checked at indirect call sites.",
+                                self.cur_fn_name
+                            ),
+                        )
+                        .with_hint(format!("Wrap `{full}` in a lambda that checks its domain precondition before calling `{full}` directly.")),
+                    );
+                }
+                return;
+            }
+            Some(Res::Value(ValueRef::Method(tr, idx))) => {
+                let ti = self.r.trait_(*tr);
+                let is_domain_method = self.r.modules[ti.module].is_std()
+                    && ((ti.name == "Index" && ti.methods.get(*idx as usize).is_some_and(|m| m.name == "index"))
+                        || (ti.name == "IndexSet" && ti.methods.get(*idx as usize).is_some_and(|m| m.name == "set_at")));
+                if is_domain_method {
+                    let mname = &ti.methods[*idx as usize].name;
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_TOTAL_OBLIGATION",
+                            self.source,
+                            e.span,
+                            format!(
+                                "Cannot prove that `{mname}` does not trap inside `total fn {}`: `{mname}` is used as a value and has an indexing precondition that cannot be checked at indirect call sites.",
+                                self.cur_fn_name
+                            ),
+                        )
+                        .with_hint(format!("Wrap `{mname}` in a lambda that checks `.has(...)` before calling it directly.")),
+                    );
+                }
+                return;
+            }
+            _ => return,
+        };
+        if f.contracts.iter().any(|c| c.kind == ContractKind::Requires) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.source,
+                    e.span,
+                    format!(
+                        "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is used as a value and has a `requires` precondition that cannot be checked at indirect call sites.",
+                        f.name, self.cur_fn_name, f.name
+                    ),
+                )
+                .with_hint(format!("Wrap `{}` in a lambda that checks its `requires` condition before calling `{}` directly.", f.name, f.name)),
+            );
+            return;
+        }
+        if f.is_total || is_total_impl || !self.domain_traps(f, source) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                e.span,
+                format!(
+                    "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is used as a value, is not `total`, and has an unproved domain obligation (an index, key, divisor, precondition or `assert`).",
+                    f.name, self.cur_fn_name, f.name
+                ),
+            )
+            .with_hint(format!("Mark `{}` as `total fn` so its preconditions are checked statically, or guard the domain condition inside it.", f.name)),
+        );
+    }
+
+    /// Record a domain obligation site met during the main walk (not while
+    /// probing another function's body or evaluating a condition quietly).
+    /// `proved` must be false outside a `total` context.
+    pub(super) fn note_site(&mut self, node: NodeId, kind: DomainKind, sub: u32, proved: bool) {
+        if !self.report_calls || !self.domain_probing.is_empty() {
+            return;
+        }
+        let Some(def) = self.cur_def else { return };
+        let key = (node, kind, sub);
+        match self.sites.get_mut(&key) {
+            Some(entry) => entry.1 &= proved,
+            None => {
+                self.sites.insert(key, (def, proved));
+                self.site_order.push(key);
+            }
+        }
+    }
+
+    /// Fable M2: an `assert` inside a `total fn` must be proved statically.
+    /// The site is the `assert` expression.
+    pub(super) fn check_total_assert(&mut self, site: NodeId, span: Span, cond: &Expr, v: &AV) {
+        if !self.report_calls {
+            return;
+        }
+        let proved = self.in_total && *v == AV::Bool(Some(true));
+        self.note_site(site, DomainKind::Assert, 0, proved);
+        if proved || !self.in_total {
+            return;
+        }
+        let c_s = crate::fmt::expr_to_string(cond);
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!("Cannot prove `assert {c_s}` inside `total fn {}`: a `total fn` may not trap on unproved assertions.", self.cur_fn_name),
+            )
+            .with_hint("Lift the condition into `requires`, handle it with `if`, or remove `total`."),
+        );
+    }
+
+    /// Enforce indexing domain obligation inside a `total fn`, and record
+    /// the site (`site`, `sub`: see [`DomainSite`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_index_obligation(&mut self, site: NodeId, sub: u32, span: Span, base: &Expr, base_ty: Option<crate::types::Ty>, idx: &Expr, idx_av: &AV, env: &Env) {
+        if !self.report_calls {
+            return;
+        }
+        use crate::types::{Ty, TyCon};
+        let kind = if matches!(base_ty, Some(Ty::Con(TyCon::Array, _))) { DomainKind::ArrayIndex } else { DomainKind::KeyIndex };
+        if !self.in_total {
+            self.note_site(site, kind, sub, false);
+            return;
+        }
+        let b_s = crate::fmt::expr_to_string(base);
+        let i_s = crate::fmt::expr_to_string(idx);
+        match base_ty {
+            Some(Ty::Con(TyCon::Array, _)) => {
+                if self.prove_has_key(base, idx, env) {
+                    self.note_site(site, kind, sub, true);
+                    return;
+                }
+                let nonneg = self.prove_nonneg(idx, idx_av, env);
+                let upper = self.prove_lt_len(idx, idx_av, base, env);
+                if nonneg && upper {
+                    self.note_site(site, kind, sub, true);
+                    return;
+                }
+                let missing = match (nonneg, upper) {
+                    (false, false) => format!("0 <= {i_s} and {i_s} < len({b_s})"),
+                    (false, true) => format!("0 <= {i_s}"),
+                    (true, false) => format!("{i_s} < len({b_s})"),
+                    (true, true) => unreachable!(),
+                };
+                self.note_site(site, kind, sub, false);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove array index `{b_s}[{i_s}]` is in bounds inside `total fn {}` (missing `{missing}`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if 0 <= {i_s} and {i_s} < len({b_s}) {{ ... }}`), loop with `for i in {b_s}.indices()`, lift `requires 0 <= {i_s} and {i_s} < len({b_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+            Some(Ty::Con(TyCon::Adt(tid), _))
+                if self.r.modules[self.r.ty(tid).module].is_std()
+                    && matches!(self.r.ty(tid).name.as_str(), "Dict" | "SortedDict") =>
+            {
+                if self.prove_has_key(base, idx, env) {
+                    self.note_site(site, kind, sub, true);
+                    return;
+                }
+                self.note_site(site, kind, sub, false);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove key `{i_s}` is present in `{b_s}` for `{b_s}[{i_s}]` inside `total fn {}` (missing `{b_s}.contains({i_s})`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if {b_s}.contains({i_s}) {{ ... }}`), use `{b_s}.get({i_s})` or `{b_s}.get_or({i_s}, default)`, lift `requires {b_s}.contains({i_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+            _ => {
+                if self.prove_has_key(base, idx, env) {
+                    self.note_site(site, kind, sub, true);
+                    return;
+                }
+                self.note_site(site, kind, sub, false);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove key `{i_s}` is present in `{b_s}` for `{b_s}[{i_s}]` inside `total fn {}` (missing `{b_s}.has({i_s})`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if {b_s}.has({i_s}) {{ ... }}`), lift `requires {b_s}.has({i_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Enforce non-zero divisor obligation inside a `total fn`, and record
+    /// the site (the `%` or `int::quot`/`int::rem` call expression).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_nonzero_divisor(&mut self, site: NodeId, span: Span, op_label: &str, denom: &Expr, denom_av: &AV, env: &Env) {
+        if !self.report_calls {
+            return;
+        }
+        let proved = self.in_total && self.prove_neq_zero(denom, denom_av, env);
+        self.note_site(site, DomainKind::Divisor, 0, proved);
+        if proved || !self.in_total {
+            return;
+        }
+        let d_s = crate::fmt::expr_to_string(denom);
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!(
+                    "Cannot prove divisor `{d_s}` is non-zero in `{op_label}` inside `total fn {}` (missing `{d_s} != 0`).",
+                    self.cur_fn_name
+                ),
+            )
+            .with_hint(format!(
+                "Add a guard (`if {d_s} != 0 {{ ... }}`), lift `requires {d_s} != 0` into the signature, or drop `total`."
+            )),
+        );
+    }
+
+    /// Enforce static `decreases` proof on a recursive call inside a `total fn`.
+    pub(super) fn check_total_decreases_call(&mut self, span: Span, dec: &TotalDecreases<'r>, args: &[&Expr], env: &Env) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        if args.len() != dec.params.len() {
+            self.decreases_all_proved = false;
+            return;
+        }
+        let m_entry = self.eval_linear(dec.measure, env);
+        let m_call = self.eval_linear_subst(dec.measure, dec.params, args, env);
+        let ok = match (m_entry, m_call) {
+            (Some(me), Some(mc)) => self.prove_linear_nonneg(mc, env) && self.prove_linear_lt(mc, me, env),
+            _ => false,
+        };
+        if !ok {
+            self.decreases_all_proved = false;
+            let m_s = crate::fmt::expr_to_string(dec.measure);
+            self.diags.push(
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.source,
+                    span,
+                    format!(
+                        "Cannot statically prove termination measure `decreases {m_s}` stays non-negative and strictly decreases at this recursive call in `total fn {}`.",
+                        dec.fn_name
+                    ),
+                )
+                .with_hint("Guard the recursive call with a base check (e.g. `if n <= 0 { ... }`), strengthen `requires`, use structural recursion, or drop `total` if a runtime-guarded `decreases` check is intended."),
+            );
+        }
+    }
+
+    /// Check `f`'s preconditions at a call with argument values `vals`:
+    /// report a certain violation (during the main walk) and record that the
+    /// call may trap unless every precondition is known to hold. A callee
+    /// with postconditions may trap on them too.
+    pub(super) fn check_call_site(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
+        if self.checking.contains(&f.id) || self.checking.len() > 16 {
+            self.trap = true;
+            return;
+        }
+        self.checking.push(f.id);
+        self.check_call_site_inner(e, f, callee_source, args, vals, caller_env);
+        self.checking.pop();
+    }
+
+    pub(super) fn check_call_site_inner(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
+        let mut callee_env = Env::new();
+        for (p, v) in f.params.iter().zip(vals) {
+            callee_env.insert(p.id, v.clone());
+        }
+        // Transfer symbolic relational, length, non-zero, and membership facts
+        // from the caller's arguments to the callee's parameters.
+        let arg_lins: Vec<Option<(Atom, i128)>> = args
+            .iter()
+            .map(|a| self.eval_linear(a, caller_env).and_then(Linear::as_atom_offset))
+            .collect();
+        let arg_locals: Vec<Option<NodeId>> = args.iter().map(|a| self.local(a)).collect();
+        for (j, p) in f.params.iter().enumerate() {
+            let arg = unwrap_trivial(args[j]);
+            if self.prove_neq_zero(arg, &vals[j], caller_env) {
+                callee_env.add_neq_zero(Atom::Local(p.id));
+            }
+            if let Some((u, c)) = arg_lins[j] {
+                if let Some(w) = caller_env.diff_ub(Atom::Zero, u) {
+                    // `0 - u <= w` => `0 - (u + c) <= w - c`.
+                    callee_env.add_edge(Atom::Zero, Atom::Local(p.id), w.saturating_sub(c));
+                }
+                if let Some(w) = caller_env.diff_ub(u, Atom::Zero) {
+                    // `u - 0 <= w` => `(u + c) - 0 <= w + c`.
+                    callee_env.add_edge(Atom::Local(p.id), Atom::Zero, w.saturating_add(c));
+                }
+            }
+            if let Some(aid) = arg_locals[j] {
+                if let Some(w) = caller_env.diff_ub(Atom::Zero, Atom::Len(aid)) {
+                    callee_env.add_edge(Atom::Zero, Atom::Len(p.id), w);
+                }
+                if let Some(w) = caller_env.diff_ub(Atom::Len(aid), Atom::Zero) {
+                    callee_env.add_edge(Atom::Len(p.id), Atom::Zero, w);
+                }
+                if caller_env.is_neq_zero(Atom::Len(aid)) {
+                    callee_env.add_neq_zero(Atom::Len(p.id));
+                }
+                for (cid, ka) in &caller_env.has_key {
+                    if *cid == aid && !matches!(ka, KeyAtom::Local(_)) {
+                        callee_env.add_has_key(p.id, ka.clone());
+                    }
+                }
+            } else if let ExprKind::Array(elems) = &arg.kind {
+                callee_env.add_eq(Atom::Len(p.id), Atom::Zero, elems.len() as i128);
+            } else if let ExprKind::Dict(entries) = &arg.kind {
+                for (ek, _) in entries {
+                    if let Some(ka) = self.key_atom(ek) {
+                        if !matches!(ka, KeyAtom::Local(_)) {
+                            callee_env.add_has_key(p.id, ka);
+                        }
+                    }
+                }
+            }
+        }
+        // Pairwise relations between arguments `(j, k)`.
+        for j in 0..f.params.len() {
+            for k in 0..f.params.len() {
+                if j == k {
+                    continue;
+                }
+                let pj = f.params[j].id;
+                let pk = f.params[k].id;
+                if let (Some((uj, cj)), Some((uk, ck))) = (arg_lins[j], arg_lins[k]) {
+                    if let Some(w) = caller_env.diff_ub(uj, uk) {
+                        // `(uj + cj) - (uk + ck) <= w + cj - ck`.
+                        callee_env.add_edge(Atom::Local(pj), Atom::Local(pk), w.saturating_add(cj - ck));
+                    }
+                }
+                if let (Some((uj, cj)), Some(ak)) = (arg_lins[j], arg_locals[k]) {
+                    if let Some(w) = caller_env.diff_ub(uj, Atom::Len(ak)) {
+                        callee_env.add_edge(Atom::Local(pj), Atom::Len(pk), w.saturating_add(cj));
+                    }
+                    if let Some(w) = caller_env.diff_ub(Atom::Len(ak), uj) {
+                        callee_env.add_edge(Atom::Len(pk), Atom::Local(pj), w.saturating_sub(cj));
+                    }
+                }
+                if let (Some(aj), Some(ak)) = (arg_locals[j], arg_locals[k]) {
+                    if let Some(w) = caller_env.diff_ub(Atom::Len(aj), Atom::Len(ak)) {
+                        callee_env.add_edge(Atom::Len(pj), Atom::Len(pk), w);
+                    }
+                    if caller_env.has_membership(aj, &KeyAtom::Local(ak)) {
+                        callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                    }
+                }
+                if let (Some(aj), Some(ka)) = (arg_locals[j], self.key_atom(args[k])) {
+                    if caller_env.has_membership(aj, &ka) {
+                        callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                    }
+                }
+            }
+        }
+
+        for (i, c) in f.contracts.iter().enumerate() {
+            match c.kind {
+                ContractKind::Ensures => {
+                    self.trap = true;
+                    continue;
+                }
+                ContractKind::Decreases => continue,
+                // `spec` contracts are checked only in test/debug runs and
+                // are never assumed: treat them as possible traps.
+                ContractKind::SpecRequires | ContractKind::SpecEnsures => {
+                    self.trap = true;
+                    continue;
+                }
+                ContractKind::Requires => {}
+            }
+            let quiet = std::mem::replace(&mut self.report_calls, false);
+            let outer_total = std::mem::replace(&mut self.in_total, false);
+            let (v, may_trap) = self.eval_cond(&c.expr, &mut callee_env.clone());
+            self.in_total = outer_total;
+            self.report_calls = quiet;
+            if may_trap || v != AV::Bool(Some(true)) {
+                self.trap = true;
+            }
+            if self.report_calls {
+                self.note_site(e.id, DomainKind::CalleeRequires, i as u32, self.in_total && v == AV::Bool(Some(true)));
+                if v == AV::Bool(Some(false)) {
+                    let cond = crate::fmt::expr_to_string(&c.expr);
+                    let callee_loc = format_loc(self.sources, callee_source, c.span);
+                    let d = Diagnostic::error(
+                        "E_CONTRACT_VIOLATION",
+                        self.source,
+                        e.span,
+                        format!("This call to `{}` always breaks its precondition `requires {}`.", f.name, cond),
+                    )
+                    .with_hint(format!("Pass arguments that satisfy `{}`.", cond))
+                    .with_note(format!(
+                        "Precondition `requires {}` is declared on `{}` at {} (bytes {}..{}); the caller is to blame.",
+                        cond, f.name, callee_loc, c.span.start, c.span.end
+                    ));
+                    self.diags.push(d);
+                } else if self.in_total && v != AV::Bool(Some(true)) {
+                    let cond = crate::fmt::expr_to_string(&c.expr);
+                    let callee_loc = format_loc(self.sources, callee_source, c.span);
+                    let d = Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        e.span,
+                        format!(
+                            "Cannot prove precondition `requires {}` of `{}` inside `total fn {}`.",
+                            cond, f.name, self.cur_fn_name
+                        ),
+                    )
+                    .with_hint("Add a guard (`if ... { ... }`), lift the precondition into `requires`, or drop `total`.")
+                    .with_note(format!(
+                        "Precondition `requires {}` is declared on `{}` at {}.",
+                        cond, f.name, callee_loc
+                    ));
+                    self.diags.push(d);
+                }
+            }
+        }
+    }
+}

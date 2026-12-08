@@ -1287,3 +1287,72 @@ fn main() ! Console {
 "#;
     assert_eq!(out(src), "bail\nnote fin b\nnote fin a\nbail handler fin\nr = 5\n");
 }
+
+// ---------------------------------------------------------------------------
+// Reference §3.1: an abort performed inside `finally`
+
+#[test]
+fn abort_inside_finally_supersedes_the_abort_in_flight() {
+    // `fail()` aborts to the outer handler; while unwinding, the inner
+    // `finally` performs `bail()`, an abort to a handler inside the
+    // unwinding region. The new abort replaces the one in flight (as in
+    // Java and Python): `bail`'s handler yields 7 and the outer `fail`
+    // clause never runs.
+    let src = r#"effect Outer { fail() -> Never }
+effect Inner { bail() -> Never }
+
+fn main() -> Unit ! Console {
+  let r = handle {
+    let x = handle {
+      handle {
+        println("body")
+        fail()
+      } {
+        finally => {
+          println("finally")
+          bail()
+        }
+      }
+    } {
+      bail() => 7
+    }
+    println("after inner")
+    x + 100
+  } {
+    fail() => {
+      println("outer fail clause")
+      1
+    }
+  }
+  println(show(r))
+}
+"#;
+    assert_eq!(out(src), "body\nfinally\nafter inner\n107\n");
+
+    // A fatal trap cannot be cancelled that way: the `finally` runs, its
+    // abort is not taken, and the trap still ends the program.
+    let fatal = r#"effect Inner { bail() -> Never }
+
+fn boom(xs: Array[Int]) -> Int { xs[5] }
+
+fn main() -> Unit ! Console {
+  let x = handle {
+    handle {
+      boom([1])
+    } {
+      finally => {
+        println("finally")
+        bail()
+      }
+    }
+  } {
+    bail() => 7
+  }
+  println(show(x))
+}
+"#;
+    let (e, so) = trap(fatal);
+    assert_eq!(e.code, "E_TRAP_BOUNDS");
+    assert_eq!(e.exit_code(), 3);
+    assert_eq!(so, "finally\n");
+}

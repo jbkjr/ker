@@ -500,6 +500,42 @@ fn reserved_attributes_name_their_milestone() {
 }
 
 #[test]
+fn fbip_annotations_reach_core_ir_functions() {
+    // `@fbip` is still reserved at check time (its checker lands in Wave
+    // 2b-3); with that one diagnostic set aside, lowering carries the
+    // annotation onto `core_ir::Function` for MIR/LIR to enforce.
+    let src = "@fbip fn a(x: Int) -> Int { x }\n\
+@fbip(0) fn b(x: Int) -> Int { x }\n\
+@fbip(3) fn c(x: Int) -> Int {\n  @fbip(2) fn inner(y: Int) -> Int { y }\n  inner(x) + (fn(z) { z })(1)\n}\n\
+fn d(x: Int) -> Int { x }\n\
+fn main() -> Int { a(1) + b(2) + c(3) + d(4) }\n";
+    let mut c = check(src);
+    assert!(codes(&c).iter().all(|x| x == "E_RESERVED_ATTRIBUTE"), "{}", c.render());
+    c.diagnostics.retain(|d| d.code != "E_RESERVED_ATTRIBUTE");
+    let p = ker::lower::lower_program(&c).unwrap_or_else(|ds| panic!("{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>()));
+    ker::core_ir::verify(&p).expect("verifies");
+    let fbip = |name: &str| p.functions.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("missing {name}")).fbip;
+    assert_eq!(fbip("a"), Some(None), "`@fbip` is fully in place");
+    assert_eq!(fbip("b"), Some(None), "`@fbip(0)` is the same as `@fbip`");
+    assert_eq!(fbip("c"), Some(Some(3)));
+    assert_eq!(fbip("d"), None);
+    assert_eq!(fbip("main"), None);
+    let inner = p.functions.iter().find(|f| f.kind == ker::core_ir::FnKind::Local).expect("lifted local fn");
+    assert_eq!(inner.fbip, Some(Some(2)));
+    let lambda = p.functions.iter().find(|f| f.kind == ker::core_ir::FnKind::Lambda).expect("lifted lambda");
+    assert_eq!(lambda.fbip, None, "lambdas never carry `@fbip`");
+    let ir = p.to_string();
+    assert!(ir.contains(&format!("// Ker Core IR v{} ", ker::core_ir::IR_VERSION)), "{}", ir);
+    assert!(ir.contains("\n@fbip fn a ["), "{}", ir);
+    assert!(ir.contains("\n@fbip fn b ["), "{}", ir);
+    assert!(ir.contains("\n@fbip(3) fn c ["), "{}", ir);
+    assert!(ir.contains("\nfn d ["), "{}", ir);
+    // The program still runs.
+    let mut host = ker::eval::CaptureHost::default();
+    ker::eval::run_main_with(&p, &mut host).unwrap_or_else(|e| panic!("trap: {}", e));
+}
+
+#[test]
 fn logged_under_a_capture_handler_dups_console() {
     let src = "fn logged(body: () -> a ! e) -> a ! {Console | e} {\n  println(\"start\");\n  body()\n}\n\
 fn capture(body: () -> a ! {Console | e}) -> a ! e {\n  handle (handle (handle body() {\n    println(s) => resume(()),\n    print(s) => resume(()),\n  }) {\n    eprintln(s) => resume(()),\n    eprint(s) => resume(()),\n  }) {\n    read_line() => resume(\"\"),\n  }\n}\n\

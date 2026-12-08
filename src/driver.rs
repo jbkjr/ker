@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::ast::ItemKind;
-use crate::contracts::{self, ContractReport};
+use crate::contracts::{self, ContractReport, ObligationReport};
 use crate::diag::{self, Diagnostic, HoleGoal};
 use crate::infer::{self, Typed};
 use crate::json::Json;
@@ -119,6 +119,9 @@ pub struct Checked {
     pub div: HashMap<DivKey, DivReason>,
     pub typed: Typed,
     pub contracts: Vec<ContractReport>,
+    /// Domain obligation sites (indices, keys, divisors, ...) and whether
+    /// the prover discharged each one.
+    pub obligations: ObligationReport,
     /// Build/check options used for this check.
     pub opts: CheckOptions,
     /// All diagnostics, stamped with source digests and sorted.
@@ -194,7 +197,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     resolve::check_cyclic_constants(&resolved, &mut diags);
     diags.append(&mut typed.diagnostics);
-    let (contract_reports, mut cdiags) = contracts::analyze(&resolved, &typed, &sources);
+    let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
     if opts.strict && !typed.holes.is_empty() {
         for h in &typed.holes {
@@ -217,7 +220,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     diag::sort_diagnostics(&mut diags);
     diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
-    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, opts, diagnostics: diags }
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, obligations, opts, diagnostics: diags }
 }
 
 /// Convenience: check a single in-memory source with no extra modules.

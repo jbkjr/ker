@@ -101,6 +101,21 @@ pub struct AuditEntry {
     /// integer arithmetic that can overflow (`+`, `-`, `*`, unary `-`,
     /// signed `int::quot`/`floor_div`, `to_int`).
     pub may_overflow: bool,
+    /// Domain obligations in this definition's body (indices, keys,
+    /// divisors, `array::dot` lengths, callee `requires`, `assert`s) the
+    /// contract prover discharged statically. Only a `total` context (a
+    /// `total fn`, a `total` local `fn`, a lambda inside one) attempts them.
+    pub proved_obligations: usize,
+    /// Domain obligation sites in this definition's body that were not
+    /// statically proved: they stay run-time checks that may trap (every
+    /// site in a plain `fn` counts here).
+    pub unproved_domain_obligations: usize,
+    /// `ensures` postconditions (including `spec ensures`, which are never
+    /// proved) on this definition that the prover marked `Proved`.
+    pub proved_ensures: usize,
+    /// All `ensures` / `spec ensures` postconditions on this definition; the
+    /// unproved ones are checked at run time, even in a `total fn`.
+    pub total_ensures: usize,
     /// True if this definition or any transitive callee calls `debug_trace`.
     pub debug_trace: bool,
     /// All leaf operations reachable from this definition (both direct and via
@@ -992,6 +1007,10 @@ pub fn audit(c: &Checked) -> Audit {
         };
         let sinks = leaf_sinks(c, d, &effects, &latent, &used_params);
         let host_intercepts = intercepts_host(c, d);
+        let (proved_obligations, unproved_domain_obligations) =
+            c.obligations.for_def(d).fold((0, 0), |(p, u), s| if s.proved { (p + 1, u) } else { (p, u + 1) });
+        let ensures = c.contracts.iter().filter(|x| x.def == d && x.kind.is_ensures());
+        let (proved_ensures, total_ensures) = ensures.fold((0, 0), |(p, t), x| (p + usize::from(x.status == ContractStatus::Proved), t + 1));
         entries.push(AuditEntry {
             def: d,
             name: r.def(d).name.clone(),
@@ -1006,6 +1025,10 @@ pub fn audit(c: &Checked) -> Audit {
             termination,
             may_trap: may_trap_defs.contains(&d),
             may_overflow: may_overflow_defs.contains(&d),
+            proved_obligations,
+            unproved_domain_obligations,
+            proved_ensures,
+            total_ensures,
             debug_trace: debug_trace_defs.contains(&d),
             leaf_sinks: sinks,
             intercepts_host: host_intercepts,
@@ -1076,6 +1099,13 @@ impl Audit {
                 "", e.termination, e.may_trap, e.may_overflow, dt,
                 width = width
             ));
+            if e.proved_obligations + e.unproved_domain_obligations + e.total_ensures > 0 {
+                out.push_str(&format!(
+                    "  {:width$}    obligations: {} proved, {} unproved; ensures: {}/{} proved\n",
+                    "", e.proved_obligations, e.unproved_domain_obligations, e.proved_ensures, e.total_ensures,
+                    width = width
+                ));
+            }
             if !e.leaf_sinks.is_empty() {
                 out.push_str(&format!("  {:width$}    leaf sinks: {}\n", "", e.leaf_sinks.join(", "), width = width));
             }
@@ -1119,6 +1149,10 @@ impl Audit {
                                 .with("termination", e.termination.as_str())
                                 .with("may_trap", e.may_trap)
                                 .with("may_overflow", e.may_overflow)
+                                .with("proved_obligations", e.proved_obligations)
+                                .with("unproved_domain_obligations", e.unproved_domain_obligations)
+                                .with("proved_ensures", e.proved_ensures)
+                                .with("total_ensures", e.total_ensures)
                                 .with("debug_trace", e.debug_trace)
                                 .with("leaf_sinks", e.leaf_sinks.clone())
                                 .with("intercepts_host", e.intercepts_host.clone())
