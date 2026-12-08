@@ -1,0 +1,196 @@
+//! Ker v0.4 package manager: `ker.toml` manifests, `ker.lock` lockfiles,
+//! `ker.caps` capability grants, `trust.ker` audited foreign wrappers,
+//! `ker new` / `ker init` scaffolding, sound 3-tier hashing, the hermetic
+//! test cache and the `.kiface` typed interface format with its
+//! multi-package build coordinator.
+//!
+//! Everything here is declarative: no manifest field can run code at
+//! resolve, parse or build time, and nothing reaches the network. Digests
+//! are real SHA-256 ([`crate::sha256`]) written as `sha256:<64 hex>`.
+//!
+//! Modules:
+//! * [`manifest`]: the strict TOML subset parser, `ker.toml`, semver and
+//!   scaffolding.
+//! * [`lock`]: content-tree digests, `ker.lock` and the dependency graph
+//!   resolver (cycles, topological build order, JSON v2 graph).
+//! * [`caps`]: `ker.caps` grants pinned to dependency digests, attenuated
+//!   path and host scopes, and `trust.ker`.
+//! * [`hash`]: Tier 1 `ast_def_hash`, Tier 2 `abi_iface_hash` and Tier 3
+//!   `semantic_dep_hash` over the real checked program.
+//! * [`cache`]: the hermetic test cache key and its on-disk store.
+//! * [`kiface`]: the `.kiface` binary format, extraction from the real
+//!   frontend, and the build coordinator.
+
+pub mod cache;
+pub mod caps;
+pub mod hash;
+pub mod kiface;
+pub mod lock;
+pub mod manifest;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sha256::{sha256, to_hex};
+
+/// The only Ker edition this toolchain accepts.
+pub const EDITION: &str = "2026";
+
+/// Identifies this compiler build in cache keys and `.kiface` files. Any
+/// change to the compiler version changes every cache key derived from it.
+pub const COMPILER_BUILD_ID: &str = concat!("ker-", env!("CARGO_PKG_VERSION"), "+v04-pkg");
+
+/// A package-manager error with a stable code and, when it comes from a
+/// file, a 1-based line and column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkgError {
+    pub code: &'static str,
+    pub message: String,
+    pub file: Option<String>,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl PkgError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> PkgError {
+        PkgError { code, message: message.into(), file: None, line: 0, col: 0 }
+    }
+
+    pub fn at(code: &'static str, file: &str, line: usize, col: usize, message: impl Into<String>) -> PkgError {
+        PkgError { code, message: message.into(), file: Some(file.to_string()), line, col }
+    }
+
+    /// Attach a file name (keeps an existing one).
+    pub fn in_file(mut self, file: &str) -> PkgError {
+        if self.file.is_none() {
+            self.file = Some(file.to_string());
+        }
+        self
+    }
+
+    fn io(code: &'static str, path: &Path, e: std::io::Error) -> PkgError {
+        PkgError::new(code, format!("{}: {}", path.display(), e))
+    }
+}
+
+impl fmt::Display for PkgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.file {
+            Some(file) if self.line > 0 => write!(f, "{}:{}:{}: {}: {}", file, self.line, self.col, self.code, self.message),
+            Some(file) => write!(f, "{}: {}: {}", file, self.code, self.message),
+            None => write!(f, "{}: {}", self.code, self.message),
+        }
+    }
+}
+
+impl std::error::Error for PkgError {}
+
+pub type PkgResult<T> = Result<T, PkgError>;
+
+/// `sha256:<hex>` of some bytes.
+pub fn digest_of(bytes: &[u8]) -> String {
+    format!("sha256:{}", to_hex(&sha256(bytes)))
+}
+
+/// Is `s` a well-formed `sha256:<64 lowercase hex>` digest?
+pub fn is_sha256_digest(s: &str) -> bool {
+    match s.strip_prefix("sha256:") {
+        Some(hex) => hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        None => false,
+    }
+}
+
+/// Length-delimited, tagged hashing input (the same discipline as
+/// [`crate::hash`]): every field is prefixed by its length, so no two
+/// different field sequences encode to the same bytes.
+#[derive(Default)]
+pub(crate) struct HashBuf {
+    buf: Vec<u8>,
+}
+
+impl HashBuf {
+    pub(crate) fn new(tag: &str) -> HashBuf {
+        let mut h = HashBuf::default();
+        h.str(tag);
+        h
+    }
+
+    pub(crate) fn str(&mut self, s: &str) -> &mut HashBuf {
+        self.u64(s.len() as u64);
+        self.buf.extend_from_slice(s.as_bytes());
+        self
+    }
+
+    pub(crate) fn u64(&mut self, n: u64) -> &mut HashBuf {
+        self.buf.extend_from_slice(&n.to_be_bytes());
+        self
+    }
+
+    pub(crate) fn bool(&mut self, b: bool) -> &mut HashBuf {
+        self.buf.push(b as u8);
+        self
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        digest_of(&self.buf)
+    }
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `bytes` to `path` atomically: write a sibling temporary file,
+/// flush it, then rename it over `path`. Readers see either the old file or
+/// the complete new one, never a partial write.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> PkgResult<()> {
+    use std::io::Write;
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent).map_err(|e| PkgError::io("E_IO", &parent, e))?;
+    let file_name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), n));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PkgError::io("E_IO", path, e));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_text(path: &Path, code: &'static str) -> PkgResult<String> {
+    std::fs::read_to_string(path).map_err(|e| PkgError::io(code, path, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_are_real_sha256_and_validated() {
+        // FIPS 180-4 test vector for "abc".
+        assert_eq!(digest_of(b"abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(is_sha256_digest(&digest_of(b"x")));
+        assert!(!is_sha256_digest("sha256:abc"));
+        assert!(!is_sha256_digest("md5:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert!(!is_sha256_digest("sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"));
+    }
+
+    #[test]
+    fn hash_buf_is_length_delimited() {
+        let a = HashBuf::new("t").str("ab").str("c").digest();
+        let b = HashBuf::new("t").str("a").str("bc").digest();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn errors_render_with_location() {
+        let e = PkgError::at("E_X", "ker.toml", 3, 7, "bad");
+        assert_eq!(e.to_string(), "ker.toml:3:7: E_X: bad");
+        assert_eq!(PkgError::new("E_Y", "msg").to_string(), "E_Y: msg");
+    }
+}

@@ -34,6 +34,7 @@ pub mod native;
 pub mod native_rt;
 pub mod os_fs;
 pub mod parser;
+pub mod pkg;
 pub mod proptest;
 pub mod repl;
 pub mod resolve;

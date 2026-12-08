@@ -1,0 +1,674 @@
+//! Sound 3-tier hashing over the real checked program.
+//!
+//! * **Tier 1, `ast_def_hash`**: the normalized syntactic hash of one
+//!   definition, [`crate::hash::digest_program`]'s definition digest
+//!   (binders become indices, spans and comments are ignored, other
+//!   definitions are referenced by qualified name).
+//! * **Tier 2, `abi_iface_hash`**: what a separately compiled caller can
+//!   observe: the inferred type scheme with its effect row and bounds
+//!   (type variables renamed canonically), `total`, may-diverge,
+//!   `@fbip`/`@tco`/`@kernel`, contracts, and the `Owned | Borrowed`
+//!   summary of each parameter; for types the ADT layout (constructor
+//!   tags, field names and types); for effects and traits their headers.
+//! * **Tier 3, `semantic_dep_hash`**: what compiling a definition consumes.
+//!   It covers the definition's own Tier 1 hash, the Tier 2 hash of every
+//!   callee, and the Tier 1 hash of every *specialized generic body* it
+//!   consumes together with everything that body carries into the client:
+//!   generic callees and private helpers, transitively. A non-generic
+//!   callee's body is never part of a caller's Tier 3 hash, so editing a
+//!   private non-generic body leaves downstream callers warm, while editing
+//!   a private helper inside a specialized generic forces its specializing
+//!   clients to rebuild (warm == clean).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::HashBuf;
+use crate::ast::*;
+use crate::driver::Checked;
+use crate::json::Json;
+use crate::resolve::{DefId, DefInfo, DefKind, Res, Resolved, ValueRef};
+use crate::types::{Scheme, Ty, TyCon, TyPrinter};
+
+/// `Owned | Borrowed` summary of a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ParamMode {
+    /// The parameter may be retained: returned, stored, bound, captured or
+    /// passed on to another function (or is a scalar passed by value).
+    Owned,
+    /// The body only inspects it: calls it, reads, compares, projects or
+    /// destructures it, or passes it unchanged to a self-recursive call in
+    /// the same position.
+    Borrowed,
+}
+
+impl ParamMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParamMode::Owned => "Owned",
+            ParamMode::Borrowed => "Borrowed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreeTier {
+    pub ast_def_hash: String,
+    pub abi_iface_hash: String,
+    pub semantic_dep_hash: String,
+}
+
+/// Hashes of one definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefHashes {
+    /// `kind:qualified`, unique within a program.
+    pub key: String,
+    pub qualified: String,
+    pub kind: &'static str,
+    pub is_pub: bool,
+    pub is_generic: bool,
+    pub tiers: ThreeTier,
+}
+
+/// Which modules of a checked program make up one package.
+#[derive(Clone, Debug, Default)]
+pub struct PackageScope {
+    pub name: String,
+    /// Module indices (into `Resolved::modules`) owned by the package.
+    pub modules: BTreeSet<usize>,
+    /// The subset whose `pub` items are the package's exports (library
+    /// modules; a binary's entry module exports nothing).
+    pub export_modules: BTreeSet<usize>,
+}
+
+impl PackageScope {
+    /// Every non-std module whose path starts with `name`, plus the entry
+    /// module when `include_entry` (a binary's `main.ker`).
+    pub fn by_prefix(c: &Checked, name: &str, include_entry: bool) -> PackageScope {
+        let mut s = PackageScope { name: name.to_string(), ..Default::default() };
+        for (i, m) in c.resolved.modules.iter().enumerate() {
+            if m.is_std() {
+                continue;
+            }
+            if m.path.first().map(|p| p == name).unwrap_or(false) {
+                s.modules.insert(i);
+                s.export_modules.insert(i);
+            } else if include_entry && m.source == c.entry {
+                s.modules.insert(i);
+            }
+        }
+        s
+    }
+
+    pub fn owns(&self, d: &DefInfo) -> bool {
+        self.modules.contains(&d.module)
+    }
+
+    pub fn exports(&self, d: &DefInfo) -> bool {
+        self.export_modules.contains(&d.module) && d.is_pub && !matches!(d.kind, DefKind::Test | DefKind::Prop)
+    }
+}
+
+/// Computes and memoizes the three tiers over one checked program.
+pub struct HashEngine<'c> {
+    pub c: &'c Checked,
+    digests: crate::hash::Digests,
+    abi: HashMap<DefId, String>,
+    keys: HashMap<DefId, String>,
+}
+
+fn vis_tag(d: &DefInfo) -> &'static str {
+    if d.is_pub {
+        "pub"
+    } else {
+        "priv"
+    }
+}
+
+impl<'c> HashEngine<'c> {
+    pub fn new(c: &'c Checked) -> HashEngine<'c> {
+        let digests = crate::hash::digest_program(&c.resolved);
+        let mut keys = HashMap::new();
+        let mut used: HashMap<String, usize> = HashMap::new();
+        for d in &c.resolved.defs {
+            let base = format!("{}:{}", d.kind.as_str(), d.qualified);
+            let n = used.entry(base.clone()).or_insert(0);
+            let key = if *n == 0 { base.clone() } else { format!("{}#{}", base, n) };
+            *n += 1;
+            keys.insert(d.id, key);
+        }
+        HashEngine { c, digests, abi: HashMap::new(), keys }
+    }
+
+    fn r(&self) -> &'c Resolved {
+        &self.c.resolved
+    }
+
+    /// Stable `kind:qualified` key of a definition.
+    pub fn key(&self, d: DefId) -> &str {
+        &self.keys[&d]
+    }
+
+    pub fn def_by_key(&self, key: &str) -> Option<DefId> {
+        self.keys.iter().find(|(_, k)| k.as_str() == key).map(|(d, _)| *d)
+    }
+
+    /// Tier 1.
+    pub fn ast_def_hash(&self, d: DefId) -> String {
+        format!("sha256:{}", self.digests.def_digest(d))
+    }
+
+    /// Does the definition's body get specialized into its callers? True
+    /// for value definitions whose type scheme quantifies over type or
+    /// effect variables, and for methods of generic impls.
+    pub fn is_generic(&self, d: DefId) -> bool {
+        let r = self.r();
+        let di = r.def(d);
+        if !matches!(di.kind, DefKind::Fn | DefKind::ImplMethod) {
+            return false;
+        }
+        if self.c.typed.schemes.get(&d).map(|s| !s.kinds.is_empty()).unwrap_or(false) {
+            return true;
+        }
+        di.kind == DefKind::ImplMethod
+            && r.impls
+                .iter()
+                .find(|i| i.methods.iter().any(|(_, m)| *m == d))
+                .and_then(|i| self.c.typed.impl_heads.get(&i.id))
+                .map(|s| !s.kinds.is_empty())
+                .unwrap_or(false)
+    }
+
+    /// The inferred scheme with canonical type-variable names
+    /// (`t0`, `t1`, ...), its effect row and its bounds.
+    pub fn normalized_scheme(&self, d: DefId) -> String {
+        let r = self.r();
+        let typed = &self.c.typed;
+        match typed.schemes.get(&d) {
+            Some(sc) => scheme_text(r, &typed.subst, sc),
+            None => match typed.def_types.get(&d) {
+                Some(t) => TyPrinter::new(r, &typed.subst).ty(t),
+                None => String::new(),
+            },
+        }
+    }
+
+    /// `Owned | Borrowed` per parameter of a function definition.
+    pub fn param_modes(&self, d: DefId) -> Vec<ParamMode> {
+        let r = self.r();
+        let Some(f) = r.fn_decl(d) else { return Vec::new() };
+        let param_tys: Vec<Option<Ty>> = match self.c.typed.schemes.get(&d).map(|s| &s.ty) {
+            Some(Ty::Fn(ps, _, _)) => ps.iter().cloned().map(Some).collect(),
+            _ => vec![None; f.params.len()],
+        };
+        let mut w = ModeWalker { r, me: d, params: f.params.iter().map(|p| (p.pat.is_none()).then_some(p.id)).collect(), owned: vec![false; f.params.len()], in_lambda: 0 };
+        w.block(&f.body, Ctx::Consume);
+        f.params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let scalar = matches!(param_tys.get(i), Some(Some(Ty::Con(c, a))) if a.is_empty() && (c.is_numeric() || matches!(c, TyCon::Bool | TyCon::Unit)));
+                if scalar || p.pat.is_some() || w.owned[i] {
+                    ParamMode::Owned
+                } else {
+                    ParamMode::Borrowed
+                }
+            })
+            .collect()
+    }
+
+    /// Tier 2.
+    pub fn abi_iface_hash(&mut self, d: DefId) -> String {
+        if let Some(h) = self.abi.get(&d) {
+            return h.clone();
+        }
+        let h = self.compute_abi(d);
+        self.abi.insert(d, h.clone());
+        h
+    }
+
+    fn compute_abi(&self, d: DefId) -> String {
+        let r = self.r();
+        let di = r.def(d);
+        let mut h = HashBuf::new("ker.abi/v1");
+        h.str(di.kind.as_str()).str(&di.qualified).str(vis_tag(di));
+        let item = &r.modules[di.module].ast.items[di.item];
+        match di.kind {
+            DefKind::Fn | DefKind::ImplMethod | DefKind::Let => {
+                h.str(&self.normalized_scheme(d));
+                h.bool(self.is_generic(d));
+                h.bool(self.c.typed.div_reasons.contains_key(&d));
+                if let Some(f) = r.fn_decl(d) {
+                    h.bool(f.is_total);
+                    let mut attrs: Vec<String> = f.attrs.iter().map(|a| a.to_text()).collect();
+                    attrs.sort();
+                    h.u64(attrs.len() as u64);
+                    for a in &attrs {
+                        h.str(a);
+                    }
+                    h.u64(f.contracts.len() as u64);
+                    for k in &f.contracts {
+                        h.str(k.kind.as_str()).str(&crate::fmt::expr_to_string(&k.expr));
+                    }
+                    let modes = self.param_modes(d);
+                    h.u64(modes.len() as u64);
+                    for m in modes {
+                        h.str(m.as_str());
+                    }
+                }
+            }
+            DefKind::Type => {
+                if let Some(t) = di.type_id {
+                    let ti = &r.types[t.index()];
+                    h.u64(ti.params.len() as u64).bool(ti.opaque).bool(ti.is_struct);
+                    let mut derives = ti.derives.clone();
+                    derives.sort();
+                    for x in &derives {
+                        h.str(x);
+                    }
+                    h.u64(ti.ctors.len() as u64);
+                    for c in &ti.ctors {
+                        let ci = r.ctor(*c);
+                        h.u64(ci.tag as u64).str(&ci.name).u64(ci.fields.len() as u64);
+                        for (i, f) in ci.fields.iter().enumerate() {
+                            let fname = ci.field_names.as_ref().and_then(|n| n.get(i)).cloned().unwrap_or_default();
+                            h.str(&fname).str(&crate::fmt::type_to_string(f));
+                        }
+                    }
+                }
+            }
+            DefKind::Effect => {
+                if let Some(e) = di.effect_id {
+                    let ei = r.effect(e);
+                    h.str(&ei.label).u64(ei.params.len() as u64).bool(ei.is_cap);
+                    for o in &ei.ops {
+                        h.str(&op_sig_text(&r.op(*o).sig));
+                    }
+                }
+            }
+            DefKind::Trait => {
+                if let Some(t) = di.trait_id {
+                    let ti = r.trait_(t);
+                    h.str(&ti.param);
+                    for s in &ti.supertraits {
+                        h.str(&r.trait_(*s).name);
+                    }
+                    for a in &ti.assoc_types {
+                        h.str(a);
+                    }
+                    for m in &ti.methods {
+                        h.str(&op_sig_text(m)).bool(m.is_total).bool(m.default_body.is_some());
+                    }
+                }
+            }
+            DefKind::Alias => {
+                if let ItemKind::Alias(a) = &item.kind {
+                    h.str(&a.params.join(",")).str(&crate::fmt::type_to_string(&a.ty));
+                }
+            }
+            DefKind::Impl => {
+                if let ItemKind::Impl(i) = &item.kind {
+                    h.str(&i.trait_name.to_text()).str(&crate::fmt::type_to_string(&i.ty));
+                    for b in &i.bounds {
+                        h.str(&b.trait_name.to_text()).str(&crate::fmt::type_to_string(&b.ty));
+                    }
+                    for m in &i.methods {
+                        h.str(&m.name);
+                    }
+                }
+            }
+            DefKind::Test | DefKind::Prop => {}
+        }
+        h.digest()
+    }
+
+    /// Tier 3.
+    pub fn semantic_dep_hash(&mut self, d: DefId) -> String {
+        let r = self.r();
+        let graph = r.graph_with_dispatch();
+        let mut parts: BTreeMap<String, String> = BTreeMap::new();
+        parts.insert("self".into(), self.ast_def_hash(d));
+        // A generic definition's own identity, as consumed by specializing
+        // clients, includes everything its body carries along.
+        let start_in_template = self.is_generic(d);
+        let mut work: Vec<(DefId, bool)> = graph.deps(d).iter().map(|x| (*x, start_in_template)).collect();
+        let mut seen: HashSet<(DefId, bool)> = HashSet::new();
+        while let Some((x, in_template)) = work.pop() {
+            if x == d || !seen.insert((x, in_template)) {
+                continue;
+            }
+            let key = self.key(x).to_string();
+            let abi = self.abi_iface_hash(x);
+            parts.insert(format!("abi:{}", key), abi);
+            let xi = r.def(x);
+            let carries_body = self.is_generic(x) || (in_template && !xi.is_pub && xi.kind.is_value());
+            if carries_body {
+                parts.insert(format!("body:{}", key), self.ast_def_hash(x));
+                work.extend(graph.deps(x).iter().map(|y| (*y, true)));
+            }
+        }
+        let mut h = HashBuf::new("ker.semantic/v1");
+        h.u64(parts.len() as u64);
+        for (k, v) in &parts {
+            h.str(k).str(v);
+        }
+        h.digest()
+    }
+
+    pub fn tiers(&mut self, d: DefId) -> ThreeTier {
+        ThreeTier { ast_def_hash: self.ast_def_hash(d), abi_iface_hash: self.abi_iface_hash(d), semantic_dep_hash: self.semantic_dep_hash(d) }
+    }
+
+    pub fn def_hashes(&mut self, d: DefId) -> DefHashes {
+        let di = self.r().def(d);
+        DefHashes { key: self.key(d).to_string(), qualified: di.qualified.clone(), kind: di.kind.as_str(), is_pub: di.is_pub, is_generic: self.is_generic(d), tiers: self.tiers(d) }
+    }
+}
+
+fn scheme_text(r: &Resolved, subst: &crate::types::Subst, sc: &Scheme) -> String {
+    let names: Vec<String> = (0..sc.kinds.len()).map(|i| format!("t{}", i)).collect();
+    let mut pr = TyPrinter::new(r, subst).with_gen_names(names);
+    let mut s = match &sc.ty {
+        Ty::Fn(params, ret, row) => {
+            let ps: Vec<String> = params.iter().map(|t| pr.ty(t)).collect();
+            format!("({}) -> {} ! {}", ps.join(", "), pr.ty(ret), pr.row(row))
+        }
+        t => pr.ty(t),
+    };
+    let mut bounds: Vec<String> = sc.bounds.iter().map(|(t, b)| format!("{}[{}]", r.trait_(*t).name, pr.ty(b))).collect();
+    bounds.extend(sc.preds.iter().map(|p| format!("{}[{}]", p.name(), pr.ty(p.subject()))));
+    bounds.sort();
+    if !bounds.is_empty() {
+        s.push_str(" where ");
+        s.push_str(&bounds.join(", "));
+    }
+    s
+}
+
+/// `ctl name(T, U) -> R ! row` for an operation or trait method.
+pub fn op_sig_text(sig: &OpSig) -> String {
+    let ps: Vec<String> = sig.params.iter().map(|(_, t)| crate::fmt::type_to_string(t)).collect();
+    let mut s = format!("{} {}({}) -> {}", sig.op_mod().kind_name(), sig.name, ps.join(", "), crate::fmt::type_to_string(&sig.ret));
+    if let Some(row) = &sig.row {
+        let mut labels: Vec<String> = row.labels.iter().map(|l| l.name.to_text()).collect();
+        labels.sort();
+        s.push_str(&format!(" ! {{{}{}}}", labels.join(", "), row.rest.as_ref().map(|r| format!(" | {}", r)).unwrap_or_default()));
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Owned | Borrowed summary
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Borrow,
+    Consume,
+}
+
+struct ModeWalker<'r> {
+    r: &'r Resolved,
+    me: DefId,
+    params: Vec<Option<NodeId>>,
+    owned: Vec<bool>,
+    in_lambda: u32,
+}
+
+impl<'r> ModeWalker<'r> {
+    fn param_index(&self, e: &Expr) -> Option<usize> {
+        let ExprKind::Var(_) = &e.kind else { return None };
+        match self.r.res.get(&e.id) {
+            Some(Res::Local(l)) => self.params.iter().position(|p| *p == Some(l.0)),
+            _ => None,
+        }
+    }
+
+    fn is_self(&self, callee: &Expr) -> bool {
+        matches!(self.r.res.get(&callee.id), Some(Res::Value(ValueRef::Def(d))) if *d == self.me)
+    }
+
+    fn call(&mut self, callee: &Expr, args: &[&Expr]) {
+        let self_call = self.is_self(callee);
+        self.expr(callee, Ctx::Borrow);
+        for (i, a) in args.iter().enumerate() {
+            let pass_through = self_call && self.param_index(a) == Some(i);
+            self.expr(a, if pass_through { Ctx::Borrow } else { Ctx::Consume });
+        }
+    }
+
+    fn block(&mut self, b: &Block, ctx: Ctx) {
+        for s in &b.stmts {
+            self.stmt(s);
+        }
+        if let Some(t) = &b.tail {
+            self.expr(t, ctx);
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let { pat, value, .. } => {
+                let ctx = if matches!(pat.kind, PatKind::Var(_) | PatKind::As(..)) { Ctx::Consume } else { Ctx::Borrow };
+                self.expr(value, ctx);
+            }
+            Stmt::With { expr, .. } => self.expr(expr, Ctx::Consume),
+            Stmt::Fn(f) => {
+                self.in_lambda += 1;
+                self.block(&f.body, Ctx::Consume);
+                self.in_lambda -= 1;
+            }
+            Stmt::Expr(e) => self.expr(e, Ctx::Borrow),
+            Stmt::Var { value, .. } => self.expr(value, Ctx::Consume),
+            Stmt::Assign { target, value, .. } => {
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        self.expr(i, Ctx::Borrow);
+                    }
+                }
+                self.expr(value, Ctx::Consume);
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, ctx: Ctx) {
+        if let Some(i) = self.param_index(e) {
+            if ctx == Ctx::Consume || self.in_lambda > 0 {
+                self.owned[i] = true;
+            }
+            return;
+        }
+        match &e.kind {
+            ExprKind::Int(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::Ctor(_)
+            | ExprKind::Hole(_)
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Placeholder => {}
+            ExprKind::Call(f, args) => {
+                if matches!(f.kind, ExprKind::Ctor(_)) {
+                    for a in args {
+                        self.expr(a, Ctx::Consume);
+                    }
+                } else {
+                    let args: Vec<&Expr> = args.iter().collect();
+                    self.call(f, &args);
+                }
+            }
+            ExprKind::Binary(BinOp::Pipe, ..) => {
+                if let Some((f, args)) = e.call_parts() {
+                    self.call(f, &args);
+                }
+            }
+            ExprKind::Binary(_, l, r) => {
+                self.expr(l, Ctx::Borrow);
+                self.expr(r, Ctx::Borrow);
+            }
+            ExprKind::Unary(_, x) | ExprKind::Field(x, ..) | ExprKind::Assert(x) => self.expr(x, Ctx::Borrow),
+            ExprKind::Index(a, i) => {
+                self.expr(a, Ctx::Borrow);
+                self.expr(i, Ctx::Borrow);
+            }
+            ExprKind::Lambda(_, body) => {
+                self.in_lambda += 1;
+                self.block(body, Ctx::Consume);
+                self.in_lambda -= 1;
+            }
+            ExprKind::If(c, then, els) => {
+                self.expr(c, Ctx::Borrow);
+                self.block(then, ctx);
+                if let Some(x) = els {
+                    self.expr(x, ctx);
+                }
+            }
+            ExprKind::Match(scrut, arms) => {
+                self.expr(scrut, Ctx::Borrow);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.expr(g, Ctx::Borrow);
+                    }
+                    self.expr(&a.body, ctx);
+                }
+            }
+            ExprKind::Handle(body, h) => {
+                self.expr(body, ctx);
+                if let Some((_, _, init)) = &h.state {
+                    self.expr(init, Ctx::Consume);
+                }
+                if let Some((_, x)) = &h.ret {
+                    self.expr(x, Ctx::Consume);
+                }
+                for c in &h.clauses {
+                    self.expr(&c.body, Ctx::Consume);
+                }
+                if let Some(f) = &h.finally {
+                    self.expr(&f.body, Ctx::Consume);
+                }
+            }
+            ExprKind::Block(b) => self.block(b, ctx),
+            ExprKind::Record(fs) => {
+                for f in fs {
+                    self.expr(&f.value, Ctx::Consume);
+                }
+            }
+            ExprKind::RecordUpdate(base, fs) => {
+                self.expr(base, Ctx::Consume);
+                for f in fs {
+                    self.expr(&f.value, Ctx::Consume);
+                }
+            }
+            ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => {
+                for x in xs {
+                    self.expr(x, Ctx::Consume);
+                }
+            }
+            ExprKind::Ascribe(x, _) => self.expr(x, ctx),
+            ExprKind::Interp(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr { expr, .. } = p {
+                        self.expr(expr, Ctx::Borrow);
+                    }
+                }
+            }
+            ExprKind::For { iter, body, .. } => {
+                self.expr(iter, Ctx::Borrow);
+                self.block(body, Ctx::Borrow);
+            }
+            ExprKind::While { cond, body } => {
+                self.expr(cond, Ctx::Borrow);
+                self.block(body, Ctx::Borrow);
+            }
+            ExprKind::Return(x) => {
+                if let Some(x) = x {
+                    self.expr(x, Ctx::Consume);
+                }
+            }
+            ExprKind::Try(x) => self.expr(x, Ctx::Consume),
+            ExprKind::StructLit { base, fields, .. } => {
+                if let Some(b) = base {
+                    self.expr(b, Ctx::Consume);
+                }
+                for f in fields {
+                    self.expr(&f.value, Ctx::Consume);
+                }
+            }
+            ExprKind::Dict(kvs) => {
+                for (k, v) in kvs {
+                    self.expr(k, Ctx::Consume);
+                    self.expr(v, Ctx::Consume);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Package reports
+
+/// Hashes of every definition of a package plus the package-level hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashReport {
+    pub package: String,
+    /// Sorted by key.
+    pub defs: Vec<DefHashes>,
+    /// Over the Tier 2 hashes of the package's exports.
+    pub abi_iface_hash: String,
+    /// Over the Tier 3 hashes of all the package's definitions: the
+    /// package's staleness key.
+    pub semantic_dep_hash: String,
+}
+
+impl HashReport {
+    pub fn get(&self, qualified: &str) -> Option<&DefHashes> {
+        self.defs.iter().find(|d| d.qualified == qualified)
+    }
+
+    /// `ker hash --json` (schema version 2).
+    pub fn to_json(&self) -> Json {
+        let defs: Vec<Json> = self
+            .defs
+            .iter()
+            .map(|d| {
+                Json::obj()
+                    .with("def", d.qualified.as_str())
+                    .with("kind", d.kind)
+                    .with("pub", d.is_pub)
+                    .with("generic", d.is_generic)
+                    .with("ast_def_hash", d.tiers.ast_def_hash.as_str())
+                    .with("abi_iface_hash", d.tiers.abi_iface_hash.as_str())
+                    .with("semantic_dep_hash", d.tiers.semantic_dep_hash.as_str())
+            })
+            .collect();
+        Json::obj()
+            .with("schema_version", 2i64)
+            .with("tool", "ker hash")
+            .with("package", self.package.as_str())
+            .with("abi_iface_hash", self.abi_iface_hash.as_str())
+            .with("semantic_dep_hash", self.semantic_dep_hash.as_str())
+            .with("defs", Json::Array(defs))
+    }
+}
+
+/// Hash every definition the package owns.
+pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
+    let mut eng = HashEngine::new(c);
+    let owned: Vec<DefId> = c.resolved.defs.iter().filter(|d| scope.owns(d)).map(|d| d.id).collect();
+    let mut pairs: Vec<(DefId, DefHashes)> = owned.iter().map(|d| (*d, eng.def_hashes(*d))).collect();
+    pairs.sort_by(|a, b| a.1.key.cmp(&b.1.key));
+    let mut abi = HashBuf::new("ker.pkg.abi/v1");
+    abi.str(&scope.name);
+    let mut sem = HashBuf::new("ker.pkg.semantic/v1");
+    sem.str(&scope.name);
+    for (id, d) in &pairs {
+        if scope.exports(c.resolved.def(*id)) {
+            abi.str(&d.key).str(&d.tiers.abi_iface_hash);
+        }
+        sem.str(&d.key).str(&d.tiers.semantic_dep_hash);
+    }
+    let defs = pairs.into_iter().map(|(_, d)| d).collect();
+    HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest() }
+}

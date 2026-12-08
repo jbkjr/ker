@@ -1,0 +1,557 @@
+//! `ker.caps` capability grants and `trust.ker` audited foreign wrappers.
+//!
+//! **ker.caps.** A dependency gets no capability unless the root package
+//! grants it. Each grant pins the dependency's `ker.lock` digest
+//! (`E_CAPS_DIGEST_MISMATCH` when it differs, so an upgraded or tampered
+//! dependency never inherits an older grant), lists capabilities, and
+//! attenuates the scoped ones: file-system capabilities reach only the
+//! listed directories and `Net` only the listed hosts (deny by default).
+//!
+//! ```text
+//! [grant.http_client]
+//! digest = "sha256:..."
+//! caps = ["Net", "Clock"]
+//! net_hosts = ["api.example.com", "*.cdn.example.com"]
+//! read_dirs = ["data"]
+//! write_dirs = ["out/cache"]
+//! ```
+//!
+//! **trust.ker.** Each `trusted pure` foreign wrapper is pinned to the
+//! symbol it wraps, the digest of the foreign library, the digest of the
+//! wrapper's own source, a reviewer and a note. A wrapper whose library or
+//! source changed since review is rejected (`E_TRUST_DIGEST_MISMATCH`).
+//!
+//! ```text
+//! trusted pure fast_sqrt {
+//!   symbol = "sqrt"
+//!   foreign_lib_digest = "sha256:..."
+//!   source_digest = "sha256:..."
+//!   reviewer = "jack"
+//!   note = "libm sqrt: pure, total on all doubles"
+//! }
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Component, Path};
+
+use super::lock::Lockfile;
+use super::manifest::{parse_toml, toml_quote, toml_str_array, valid_package_name, want_str, want_str_array, TomlVal};
+use super::{is_sha256_digest, PkgError, PkgResult};
+
+pub const CAPS_FILE: &str = "ker.caps";
+pub const TRUST_FILE: &str = "trust.ker";
+
+// ===========================================================================
+// Capabilities
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capability {
+    ReadFS,
+    WriteFS,
+    ReadDir,
+    WriteDir,
+    Net,
+    Clock,
+    Rand,
+    Env,
+    Console,
+    Foreign,
+}
+
+impl Capability {
+    pub const ALL: [Capability; 10] = [
+        Capability::ReadFS,
+        Capability::WriteFS,
+        Capability::ReadDir,
+        Capability::WriteDir,
+        Capability::Net,
+        Capability::Clock,
+        Capability::Rand,
+        Capability::Env,
+        Capability::Console,
+        Capability::Foreign,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::ReadFS => "ReadFS",
+            Capability::WriteFS => "WriteFS",
+            Capability::ReadDir => "ReadDir",
+            Capability::WriteDir => "WriteDir",
+            Capability::Net => "Net",
+            Capability::Clock => "Clock",
+            Capability::Rand => "Rand",
+            Capability::Env => "Env",
+            Capability::Console => "Console",
+            Capability::Foreign => "Foreign",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Capability> {
+        Capability::ALL.iter().copied().find(|c| c.as_str() == s)
+    }
+
+    /// Capabilities scoped by directory lists.
+    pub fn is_path_scoped(self) -> bool {
+        matches!(self, Capability::ReadFS | Capability::WriteFS | Capability::ReadDir | Capability::WriteDir)
+    }
+
+    fn writes(self) -> bool {
+        matches!(self, Capability::WriteFS | Capability::WriteDir)
+    }
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The capability an effect label requires, if it is a host capability.
+/// `Stdout`, `Stderr` and `Stdin` (and their alias `Console`) map to
+/// `Console`; scoped instances (`ReadDir@s`) map to their base effect.
+pub fn capability_for_effect(label: &str) -> Option<Capability> {
+    let base = label.split('@').next().unwrap_or(label);
+    match base {
+        "Stdout" | "Stderr" | "Stdin" | "Console" => Some(Capability::Console),
+        other => Capability::parse(other),
+    }
+}
+
+/// One `[grant.<dep>]` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub dep: String,
+    pub dep_digest: String,
+    pub caps: BTreeSet<Capability>,
+    pub read_dirs: Vec<String>,
+    pub write_dirs: Vec<String>,
+    pub net_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapsFile {
+    pub grants: BTreeMap<String, Grant>,
+}
+
+/// A concrete use of a capability by a dependency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapRequest<'a> {
+    /// The effect itself (unscoped part of the check).
+    Effect(Capability),
+    /// A path for a path-scoped capability, relative to the application root.
+    Path(Capability, &'a str),
+    /// A network host (`host` or `host:port`).
+    NetHost(&'a str),
+}
+
+/// Lexically normalize a relative path. `None` if it is absolute or
+/// climbs above its root.
+pub fn normalize_rel_path(p: &str) -> Option<Vec<String>> {
+    let path = Path::new(p);
+    if path.is_absolute() || p.contains('\\') {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop()?;
+            }
+            Component::Normal(s) => out.push(s.to_string_lossy().to_string()),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn host_matches(pattern: &str, host: &str) -> bool {
+    let pattern = pattern.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{}", suffix)),
+        None => host == pattern,
+    }
+}
+
+fn valid_host_pattern(h: &str) -> bool {
+    let body = h.strip_prefix("*.").unwrap_or(h);
+    !body.is_empty() && body.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+impl Grant {
+    fn dirs_for(&self, cap: Capability) -> &[String] {
+        if cap.writes() {
+            &self.write_dirs
+        } else {
+            &self.read_dirs
+        }
+    }
+}
+
+/// Parse `ker.caps` text.
+pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
+    let doc = parse_toml(CAPS_FILE, text)?;
+    let mut grants = BTreeMap::new();
+    for (sec_name, sec) in &doc.sections {
+        if sec_name.is_empty() {
+            if let Some((k, e)) = sec.entries.iter().next() {
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, format!("`{}` must be inside a [grant.<dependency>] section", k)));
+            }
+            continue;
+        }
+        let Some(dep) = sec_name.strip_prefix("grant.") else {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("unknown section [{}] (expected [grant.<dependency>])", sec_name)));
+        };
+        if !valid_package_name(dep) {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("invalid dependency name `{}`", dep)));
+        }
+        for (k, e) in &sec.entries {
+            if !matches!(k.as_str(), "digest" | "caps" | "read_dirs" | "write_dirs" | "net_hosts") {
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, format!("unknown key `{}` in [{}]", k, sec_name)));
+            }
+        }
+        let de = sec
+            .entries
+            .get("digest")
+            .ok_or_else(|| PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("[{}] must pin the dependency's ker.lock `digest`", sec_name)))?;
+        let dep_digest = want_str(&doc, de, "digest")?.to_string();
+        if !is_sha256_digest(&dep_digest) {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, de.line, de.col, format!("`{}` is not a sha256: digest", dep_digest)));
+        }
+        let list = |k: &str| -> PkgResult<Vec<String>> { sec.entries.get(k).map(|e| want_str_array(&doc, e, k)).transpose().map(Option::unwrap_or_default) };
+        let mut caps = BTreeSet::new();
+        if let Some(e) = sec.entries.get("caps") {
+            for c in want_str_array(&doc, e, "caps")? {
+                let cap = Capability::parse(&c).ok_or_else(|| PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("unknown capability `{}`", c)))?;
+                caps.insert(cap);
+            }
+        }
+        let mut read_dirs = list("read_dirs")?;
+        let mut write_dirs = list("write_dirs")?;
+        let mut net_hosts = list("net_hosts")?;
+        for (key, dirs) in [("read_dirs", &read_dirs), ("write_dirs", &write_dirs)] {
+            for d in dirs {
+                if normalize_rel_path(d).is_none() {
+                    let e = &sec.entries[key];
+                    return Err(PkgError::at("E_CAPS_SCOPE_ESCAPE", CAPS_FILE, e.line, e.col, format!("`{}` must be a relative directory inside the application root", d)));
+                }
+            }
+        }
+        for h in &net_hosts {
+            if !valid_host_pattern(h) {
+                let e = &sec.entries["net_hosts"];
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` is not a host or `*.domain` pattern", h)));
+            }
+        }
+        if !net_hosts.is_empty() && !caps.contains(&Capability::Net) {
+            let e = &sec.entries["net_hosts"];
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, "`net_hosts` scopes `Net`, which this grant does not list"));
+        }
+        read_dirs.sort();
+        read_dirs.dedup();
+        write_dirs.sort();
+        write_dirs.dedup();
+        net_hosts.sort();
+        net_hosts.dedup();
+        grants.insert(dep.to_string(), Grant { dep: dep.to_string(), dep_digest, caps, read_dirs, write_dirs, net_hosts });
+    }
+    Ok(CapsFile { grants })
+}
+
+impl CapsFile {
+    pub fn load(dir: &Path) -> PkgResult<CapsFile> {
+        parse_caps(&super::read_text(&dir.join(CAPS_FILE), "E_CAPS_MISSING")?)
+    }
+
+    /// Canonical text (round-trips through [`parse_caps`]).
+    pub fn to_toml(&self) -> String {
+        let mut s = String::from("# ker.caps: capability grants (deny by default).\n");
+        for g in self.grants.values() {
+            s.push_str(&format!("\n[grant.{}]\n", g.dep));
+            s.push_str(&format!("digest = {}\n", toml_quote(&g.dep_digest)));
+            let caps: Vec<String> = g.caps.iter().map(|c| c.as_str().to_string()).collect();
+            s.push_str(&format!("caps = {}\n", toml_str_array(&caps)));
+            if !g.read_dirs.is_empty() {
+                s.push_str(&format!("read_dirs = {}\n", toml_str_array(&g.read_dirs)));
+            }
+            if !g.write_dirs.is_empty() {
+                s.push_str(&format!("write_dirs = {}\n", toml_str_array(&g.write_dirs)));
+            }
+            if !g.net_hosts.is_empty() {
+                s.push_str(&format!("net_hosts = {}\n", toml_str_array(&g.net_hosts)));
+            }
+        }
+        s
+    }
+
+    /// The grant for `dep`, after checking it pins `actual_digest`.
+    pub fn grant_for(&self, dep: &str, actual_digest: &str) -> PkgResult<&Grant> {
+        let g = self
+            .grants
+            .get(dep)
+            .ok_or_else(|| PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` has no grant in ker.caps; it may use no capabilities", dep)))?;
+        if g.dep_digest != actual_digest {
+            return Err(PkgError::new(
+                "E_CAPS_DIGEST_MISMATCH",
+                format!("the ker.caps grant for `{}` pins {} but the dependency is now {}; review the new version and re-grant", dep, g.dep_digest, actual_digest),
+            ));
+        }
+        Ok(g)
+    }
+
+    /// Check one capability use by `dep` (whose current digest is `actual_digest`).
+    pub fn check(&self, dep: &str, actual_digest: &str, req: CapRequest) -> PkgResult<()> {
+        let cap = match req {
+            CapRequest::Effect(c) | CapRequest::Path(c, _) => c,
+            CapRequest::NetHost(_) => Capability::Net,
+        };
+        let g = match self.grant_for(dep, actual_digest) {
+            Err(e) if e.code == "E_CAPS_UNGRANTED" => {
+                return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` uses `{}`, which ker.caps does not grant", dep, cap)));
+            }
+            other => other?,
+        };
+        if !g.caps.contains(&cap) {
+            return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` uses `{}`, which ker.caps does not grant", dep, cap)));
+        }
+        match req {
+            CapRequest::Effect(_) => Ok(()),
+            CapRequest::Path(c, p) => {
+                if !c.is_path_scoped() {
+                    return Err(PkgError::new("E_CAPS_SYNTAX", format!("`{}` is not a path-scoped capability", c)));
+                }
+                let want = normalize_rel_path(p).ok_or_else(|| PkgError::new("E_CAPS_SCOPE_ESCAPE", format!("`{}` (for `{}`) leaves the application root", p, dep)))?;
+                let allowed = g.dirs_for(c).iter().filter_map(|d| normalize_rel_path(d)).any(|d| want.len() >= d.len() && want[..d.len()] == d[..]);
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(PkgError::new(
+                        "E_CAPS_SCOPE_DENIED",
+                        format!("`{}` may use `{}` only under {:?}, not `{}`", dep, c, g.dirs_for(c), p),
+                    ))
+                }
+            }
+            CapRequest::NetHost(h) => {
+                let host = h.rsplit_once(':').map(|(a, port)| if port.chars().all(|c| c.is_ascii_digit()) { a } else { h }).unwrap_or(h);
+                if g.net_hosts.iter().any(|pat| host_matches(pat, host)) {
+                    Ok(())
+                } else {
+                    Err(PkgError::new("E_CAPS_SCOPE_DENIED", format!("`{}` may reach only {:?}, not `{}`", dep, g.net_hosts, h)))
+                }
+            }
+        }
+    }
+
+    /// Check that every capability in `required` is granted to `dep`.
+    pub fn check_required(&self, dep: &str, actual_digest: &str, required: &BTreeSet<Capability>) -> PkgResult<()> {
+        for cap in required {
+            self.check(dep, actual_digest, CapRequest::Effect(*cap))?;
+        }
+        Ok(())
+    }
+
+    /// Every grant must name a locked dependency and pin its locked digest.
+    pub fn verify_against_lock(&self, lock: &Lockfile) -> PkgResult<()> {
+        for g in self.grants.values() {
+            let l = lock.get(&g.dep).ok_or_else(|| PkgError::new("E_CAPS_UNKNOWN_DEP", format!("ker.caps grants `{}`, which is not a locked dependency", g.dep)))?;
+            if l.digest != g.dep_digest {
+                return Err(PkgError::new(
+                    "E_CAPS_DIGEST_MISMATCH",
+                    format!("the ker.caps grant for `{}` pins {} but ker.lock has {}", g.dep, g.dep_digest, l.digest),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ===========================================================================
+// trust.ker
+// ===========================================================================
+
+/// Equality ignores `line` (where the record was written).
+#[derive(Clone, Debug, Eq)]
+pub struct TrustRecord {
+    /// The Ker wrapper's name.
+    pub wrapper: String,
+    pub symbol: String,
+    pub foreign_lib_digest: String,
+    pub source_digest: String,
+    pub reviewer: String,
+    pub note: String,
+    pub line: usize,
+}
+
+impl PartialEq for TrustRecord {
+    fn eq(&self, o: &TrustRecord) -> bool {
+        (&self.wrapper, &self.symbol, &self.foreign_lib_digest, &self.source_digest, &self.reviewer, &self.note) == (&o.wrapper, &o.symbol, &o.foreign_lib_digest, &o.source_digest, &o.reviewer, &o.note)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustFile {
+    pub records: BTreeMap<String, TrustRecord>,
+}
+
+const TRUST_FIELDS: [&str; 5] = ["symbol", "foreign_lib_digest", "source_digest", "reviewer", "note"];
+
+fn is_ident(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parse `trust.ker`.
+pub fn parse_trust(text: &str) -> PkgResult<TrustFile> {
+    let err = |code: &'static str, line: usize, col: usize, msg: String| PkgError::at(code, TRUST_FILE, line, col, msg);
+    let mut records = BTreeMap::new();
+    let mut open: Option<(String, usize, BTreeMap<String, String>)> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let indent = raw.len() - raw.trim_start().len();
+        let line = raw.trim();
+        let col = indent + 1;
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        match &mut open {
+            None => {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    ["trusted", "pure", name, "{"] if is_ident(name) => {
+                        if records.contains_key(*name) {
+                            return Err(err("E_TRUST_DUPLICATE", line_no, col, format!("wrapper `{}` is audited twice", name)));
+                        }
+                        open = Some((name.to_string(), line_no, BTreeMap::new()));
+                    }
+                    ["trusted", other, ..] if *other != "pure" => {
+                        return Err(err("E_TRUST_SYNTAX", line_no, col, "only `trusted pure` wrappers can be audited in trust.ker".into()));
+                    }
+                    _ => return Err(err("E_TRUST_SYNTAX", line_no, col, "expected `trusted pure <wrapper> {`".into())),
+                }
+            }
+            Some((name, start, fields)) => {
+                if line == "}" {
+                    for f in TRUST_FIELDS {
+                        if !fields.contains_key(f) {
+                            return Err(err("E_TRUST_SYNTAX", *start, 1, format!("`{}` is missing `{}`", name, f)));
+                        }
+                    }
+                    for f in ["foreign_lib_digest", "source_digest"] {
+                        if !is_sha256_digest(&fields[f]) {
+                            return Err(err("E_TRUST_SYNTAX", *start, 1, format!("`{}.{}` is not a sha256: digest", name, f)));
+                        }
+                    }
+                    if fields["reviewer"].trim().is_empty() {
+                        return Err(err("E_TRUST_SYNTAX", *start, 1, format!("`{}` needs a reviewer", name)));
+                    }
+                    let rec = TrustRecord {
+                        wrapper: name.clone(),
+                        symbol: fields["symbol"].clone(),
+                        foreign_lib_digest: fields["foreign_lib_digest"].clone(),
+                        source_digest: fields["source_digest"].clone(),
+                        reviewer: fields["reviewer"].clone(),
+                        note: fields["note"].clone(),
+                        line: *start,
+                    };
+                    records.insert(name.clone(), rec);
+                    open = None;
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    return Err(err("E_TRUST_SYNTAX", line_no, col, "expected `field = \"value\"` or `}`".into()));
+                };
+                let k = k.trim();
+                if !TRUST_FIELDS.contains(&k) {
+                    return Err(err("E_TRUST_SYNTAX", line_no, col, format!("unknown field `{}`", k)));
+                }
+                // Reuse the TOML string grammar for the value.
+                let doc = parse_toml(TRUST_FILE, &format!("v = {}\n", v.trim())).map_err(|e| err("E_TRUST_SYNTAX", line_no, col, e.message))?;
+                let value = match &doc.sections[""].entries["v"].val {
+                    TomlVal::Str(s) => s.clone(),
+                    other => return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`{}` must be a string, found {}", k, other.type_name()))),
+                };
+                if fields.insert(k.to_string(), value).is_some() {
+                    return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`{}` given twice", k)));
+                }
+            }
+        }
+    }
+    if let Some((name, start, _)) = open {
+        return Err(err("E_TRUST_SYNTAX", start, 1, format!("`{}` is not closed with `}}`", name)));
+    }
+    Ok(TrustFile { records })
+}
+
+impl TrustFile {
+    pub fn load(dir: &Path) -> PkgResult<TrustFile> {
+        parse_trust(&super::read_text(&dir.join(TRUST_FILE), "E_TRUST_MISSING")?)
+    }
+
+    /// Canonical text (round-trips through [`parse_trust`]).
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("// trust.ker: audited `trusted pure` foreign wrappers.\n");
+        for r in self.records.values() {
+            s.push_str(&format!("\ntrusted pure {} {{\n", r.wrapper));
+            s.push_str(&format!("  symbol = {}\n", toml_quote(&r.symbol)));
+            s.push_str(&format!("  foreign_lib_digest = {}\n", toml_quote(&r.foreign_lib_digest)));
+            s.push_str(&format!("  source_digest = {}\n", toml_quote(&r.source_digest)));
+            s.push_str(&format!("  reviewer = {}\n", toml_quote(&r.reviewer)));
+            s.push_str(&format!("  note = {}\n", toml_quote(&r.note)));
+            s.push_str("}\n");
+        }
+        s
+    }
+
+    /// Accept a wrapper only if its symbol, library digest and source
+    /// digest all still match what was reviewed.
+    pub fn verify_wrapper(&self, wrapper: &str, symbol: &str, foreign_lib_digest: &str, source_digest: &str) -> PkgResult<&TrustRecord> {
+        let r = self
+            .records
+            .get(wrapper)
+            .ok_or_else(|| PkgError::new("E_TRUST_UNKNOWN", format!("`{}` is not an audited `trusted pure` wrapper in trust.ker", wrapper)))?;
+        if r.symbol != symbol {
+            return Err(PkgError::new("E_TRUST_SYMBOL_MISMATCH", format!("`{}` was reviewed wrapping `{}`, not `{}`", wrapper, r.symbol, symbol)));
+        }
+        if r.foreign_lib_digest != foreign_lib_digest {
+            return Err(PkgError::new(
+                "E_TRUST_DIGEST_MISMATCH",
+                format!("the foreign library behind `{}` changed since {} reviewed it ({} != {})", wrapper, r.reviewer, foreign_lib_digest, r.foreign_lib_digest),
+            ));
+        }
+        if r.source_digest != source_digest {
+            return Err(PkgError::new(
+                "E_TRUST_DIGEST_MISMATCH",
+                format!("the source of `{}` changed since {} reviewed it ({} != {})", wrapper, r.reviewer, source_digest, r.source_digest),
+            ));
+        }
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_normalization_and_hosts() {
+        assert_eq!(normalize_rel_path("a/./b/../c"), Some(vec!["a".to_string(), "c".to_string()]));
+        assert_eq!(normalize_rel_path("../x"), None);
+        assert_eq!(normalize_rel_path("/etc"), None);
+        assert!(host_matches("*.example.com", "a.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+        assert!(!host_matches("*.example.com", "evilexample.com"));
+        assert!(host_matches("API.example.com", "api.EXAMPLE.com"));
+    }
+
+    #[test]
+    fn effect_labels_map_to_capabilities() {
+        assert_eq!(capability_for_effect("Stdout"), Some(Capability::Console));
+        assert_eq!(capability_for_effect("ReadDir@s"), Some(Capability::ReadDir));
+        assert_eq!(capability_for_effect("Clock"), Some(Capability::Clock));
+        assert_eq!(capability_for_effect("Throw"), None);
+    }
+}
