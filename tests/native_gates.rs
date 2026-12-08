@@ -212,13 +212,10 @@ fn bank_and_examples() {
         }
         assert_eq!(stat(&r, "exit", "live_bytes"), 0);
     }
-    let err = native::compile_to_c(
-        &program("tests/programs/c_sprinkler.ker"),
-        &NativeOptions::default(),
-    )
-    .unwrap_err();
-    assert_eq!(err.code, "E_NATIVE_UNSUPPORTED");
-    assert!(err.source.is_some() && err.span.is_some());
+    // v0.3: the multi-shot sprinkler runs natively (exact enumeration).
+    let r = run(&program("tests/programs/c_sprinkler.ker"), true, true, true);
+    assert!(r.contains("exact:  0.35768767563227627"), "{r}");
+    assert_eq!(stat(&r, "exit", "live_bytes"), 0);
 }
 #[test]
 fn handler_nested_and_abort() {
@@ -580,8 +577,13 @@ fn rejected(p: &Program, what: &str) -> NativeError {
     e
 }
 #[test]
-fn escaping_continuations_rejected() {
-    for wrapper in ["twice", "log_wrapper"] {
+fn escaping_continuations_run_natively_and_mislabels_rejected() {
+    // v0.3: a `ctl` continuation passed to a wrapper compiles; calling it
+    // once runs, calling it twice traps KT_ERR_CONT_CONSUMED (exit 3), as the
+    // evaluator does. The back end re-derives each clause's shape from its
+    // body: a `Tail` hint changes nothing, and a clause that resumes although
+    // hinted `Never` is refused.
+    for (wrapper, want) in [("twice", None), ("log_wrapper", Some("30\n"))] {
         let src = format!(
             r#"
 effect Ask {{ ctl ask(x: Int) -> Int, }}
@@ -598,17 +600,26 @@ fn main() -> Unit ! {{Console}} {{
 "#
         );
         let mut p = source(&src);
-        rejected(&p, wrapper);
-        // The verdict must not depend on the front end's hint.
-        for kind in [ResumeKind::Tail, ResumeKind::Never] {
-            force_all(&mut p, kind);
-            let e = rejected(&p, &format!("{wrapper} forced {kind:?}"));
-            assert!(e.message.contains("native handler clause"), "{e:?}");
-        }
+        let check = |p: &Program, what: &str| match want {
+            Some(out) => assert_eq!(run(p, true, true, true).lines().filter(|l| !l.starts_with("STATS ")).map(|l| format!("{l}\n")).collect::<String>(), out, "{what}"),
+            None => {
+                let o = execute(p, true, true, false).unwrap();
+                assert_eq!(o.status.code(), Some(3), "{what}: {}", String::from_utf8_lossy(&o.stderr));
+                assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"), "{what}");
+            }
+        };
+        check(&p, wrapper);
+        // A `Tail` mislabel is ignored: the clause still runs as captured.
+        force_all(&mut p, ResumeKind::Tail);
+        check(&p, &format!("{wrapper} forced Tail"));
+        force_all(&mut p, ResumeKind::Never);
+        let e = rejected(&p, &format!("{wrapper} forced Never"));
+        assert!(e.message.contains("native handler clause"), "{e:?}");
     }
     // A genuinely tail-resumptive clause still compiles when hinted Tail, and
-    // is rejected when mislabelled Never; a multi-shot clause mislabelled Tail
-    // is rejected.
+    // is rejected when mislabelled Never; a twice-resuming `ctl` clause runs
+    // (and traps on its second resume, like the evaluator) whether or not it
+    // is mislabelled Tail.
     let mut ok = source(
         r#"
 effect Ask { ask(x: Int) -> Int, }
@@ -634,10 +645,17 @@ fn main() -> Unit ! {Console} {
 }
 "#,
     );
-    rejected(&many, "multi-shot clause");
-    force_all(&mut many, ResumeKind::Tail);
-    rejected(&many, "multi-shot clause hinted Tail");
-    // Multi-shot handlers outside the reachable program do not block a build.
+    for kind in [None, Some(ResumeKind::Tail)] {
+        if let Some(kind) = kind {
+            force_all(&mut many, kind);
+        }
+        let o = execute(&many, true, true, false).unwrap();
+        assert_eq!(o.status.code(), Some(3), "{kind:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("one-shot continuation resumed twice"));
+    }
+    force_all(&mut many, ResumeKind::Never);
+    rejected(&many, "twice-resuming clause hinted Never");
+    // Handlers outside the reachable program do not block a build.
     let p = source(
         r#"
 effect Choose { ctl choose() -> Bool, }

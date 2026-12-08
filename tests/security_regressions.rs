@@ -288,10 +288,10 @@ fn s6_multishot_resumes_are_classified_many() {
         assert!(stdout(&ir).contains("ask [many]"), "{}:\n{}", name, stdout(&ir));
         let o = ker_in(&dir.0, &["run", name]);
         assert_eq!((code(&o), stdout(&o)), (0, out.to_string()), "{}", stderr(&o));
-        // The native back end refuses instead of miscompiling a one-shot.
+        // v0.3: the native back end runs it as a multi-shot continuation,
+        // with the evaluator's answer (never as a miscompiled one-shot).
         let n = ker_in(&dir.0, &["run", "--native-only", name]);
-        assert_ne!(code(&n), 0);
-        assert!(stderr(&n).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&n));
+        assert_eq!((code(&n), stdout(&n)), (0, out.to_string()), "{}", stderr(&n));
     }
 }
 

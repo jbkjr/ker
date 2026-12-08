@@ -623,12 +623,30 @@ enum ClausePlan {
         postlude: E,
         cap_locals: Vec<Local>,
     },
+    /// v0.3 general continuation: the perform yields to the handler, which
+    /// claims the continuation (`ClaimYield`) and runs the clause at the
+    /// handler site with `k` as a first-class closure (`multi`: Many).
+    Yield { op_idx: u32, multi: bool },
+}
+
+impl ClausePlan {
+    fn op_idx(&self) -> u32 {
+        match self {
+            ClausePlan::Never { op_idx, .. }
+            | ClausePlan::Tail { op_idx, .. }
+            | ClausePlan::LocalOnceTape { op_idx, .. }
+            | ClausePlan::Yield { op_idx, .. } => *op_idx,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct HandlerPlan {
     has_tape_clauses: bool,
     clauses: Vec<ClausePlan>,
+    /// Some clause captures its continuation: the handler is outlined into
+    /// its own function and claims yields (v0.3).
+    yields: bool,
 }
 
 fn is_diverge_label(lbl: &Label) -> bool {
@@ -897,6 +915,50 @@ fn mentions_local(mir: &Mir, e: E, target: Local) -> bool {
     let mut free = BTreeSet::new();
     collect_free_locals(mir, e, &mut bound, &mut free);
     free.contains(&target)
+}
+
+/// v0.3: may evaluating `e` raise a yield (capture a continuation) that
+/// escapes `e`? A direct `perform` yields when its operation's clause is a
+/// captured-continuation clause somewhere (`yield_ops`, by effect and op); a
+/// call yields when its latent row is open or names an effect with such a
+/// clause (`yield_effects`). Conservative: nested handlers are not credited
+/// with claiming their own yields.
+fn may_yield(
+    mir: &Mir,
+    e: E,
+    yield_ops: &BTreeSet<(Sym, Sym)>,
+    yield_effects: &BTreeSet<Sym>,
+) -> bool {
+    let rec = |x: E| may_yield(mir, x, yield_ops, yield_effects);
+    let expr = &mir.exprs[e.index()];
+    let row_yields = |row: &Row| {
+        row.tail.is_some() || row.labels.iter().any(|l| yield_effects.contains(&l.effect))
+    };
+    match &expr.op {
+        M::Perform(l, op, args) => {
+            yield_ops.contains(&(l.effect.clone(), op.clone())) || args.iter().any(|&a| rec(a))
+        }
+        M::Call(f, args) => row_yields(&expr.row) || rec(*f) || args.iter().any(|&a| rec(a)),
+        M::CallExtern(_, args) => row_yields(&expr.row) || args.iter().any(|&a| rec(a)),
+        // A lambda's body runs where it is called (its row is the call's).
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) | M::Lambda(..) => false,
+        M::Let(_, a, b) => rec(*a) || rec(*b),
+        M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => rec(*b),
+        M::Prim(_, args) | M::Rt(_, args) | M::Construct(_, args) | M::Continue(_, args) => {
+            args.iter().any(|&a| rec(a))
+        }
+        M::Resume(_, v, st) => row_yields(&expr.row) || rec(*v) || st.is_some_and(|s| rec(s)),
+        M::Match(a, arms) => rec(*a) || arms.iter().any(|(_, b)| rec(*b)),
+        M::Loop(_, bs, b) => bs.iter().any(|(_, a)| rec(*a)) || rec(*b),
+        M::Handle(h) => {
+            h.state.is_some_and(|(_, i)| rec(i))
+                || rec(h.body)
+                || rec(h.ret.1)
+                || h.clauses.iter().any(|c| rec(c.body))
+                || h.finally.is_some_and(|f| rec(f))
+        }
+        M::Check(c) => rec(c.pred),
+    }
 }
 
 fn contains_any_resume(mir: &Mir, e: E) -> bool {
@@ -1419,6 +1481,15 @@ impl<'a> LowerCtx<'a> {
         id
     }
 
+    /// Owned closure value whose signature is `sig` (interned).
+    fn closure_val_for(&mut self, sig: Signature) -> Val {
+        let sid = match self.sigs.iter().position(|s| *s == sig) {
+            Some(i) => Sig(i as u32),
+            None => self.alloc_sig(sig),
+        };
+        self.ty_env.runtime_val(RtObj::Closure(sid))
+    }
+
     fn synth_sym(&mut self, prefix: &str) -> Sym {
         let id = self.next_synth_id;
         self.next_synth_id += 1;
@@ -1877,12 +1948,37 @@ impl<'a> LowerCtx<'a> {
                 // Also record any let-bound locals inside clause body for capture typing.
                 collect_let_types(self.mir, c.body, &mut local_tys);
 
-                match c.shape {
-                    ResumeKind::Many => {
-                        errors.push(format!(
-                            "E_NATIVE_UNSUPPORTED: multi-shot (Many) handler clause {:?}",
+                // A captured continuation carries its arguments, resume value
+                // and answer as `KtValue`s.
+                let op_res_val = eff_decl
+                    .and_then(|ed| ed.ops.get(op_idx as usize))
+                    .map(|od| self.val_of_ty(od.result));
+                let yield_ok = |what: &mut Vec<String>| {
+                    let mut ok = true;
+                    for v in arg_vals.iter().chain(op_res_val.iter()).chain(std::iter::once(&handler_res_val)) {
+                        if v.mode == Mode::Borrowed || !is_kt_value_marshalable(&self.ty_env.layouts, v.rep) {
+                            what.push(format!(
+                                "E_NATIVE_UNSUPPORTED: handler clause {:?} captures its continuation, but {v:?} is not KtValue-marshalable",
+                                c.op
+                            ));
+                            ok = false;
+                        }
+                    }
+                    if arg_vals.len() > 8 {
+                        what.push(format!(
+                            "E_NATIVE_UNSUPPORTED: handler clause {:?} captures its continuation with more than 8 operation arguments",
                             c.op
                         ));
+                        ok = false;
+                    }
+                    ok
+                };
+
+                match c.shape {
+                    ResumeKind::Many => {
+                        if yield_ok(&mut errors) {
+                            clause_plans.push(ClausePlan::Yield { op_idx, multi: true });
+                        }
                     }
                     ResumeKind::Never => {
                         if c.k.is_some() || contains_any_resume(self.mir, c.body) {
@@ -2012,86 +2108,50 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         };
-                        if h.finally.is_some() {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Once clause {:?} on handler with finally",
-                                c.op
-                            ));
-                            continue;
-                        }
-                        if body_crosses_fin {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Once clause {:?} crosses active inner finalizer",
-                                c.op
-                            ));
-                            continue;
-                        }
-                        if !is_kt_value_marshalable(&self.ty_env.layouts, handler_res_val.rep)
-                            || handler_res_val.mode == Mode::Borrowed
-                        {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Once handler result {:?} is not KtValue-marshalable",
-                                handler_res_val
-                            ));
-                            continue;
-                        }
-                        // Outer locals the clause reads travel on its prompt
-                        // (`StorePromptCaps` / `PromptCap`, see `lower_handle`).
-                        match match_safe_local_once_clause(
-                            self.mir,
-                            c.body,
-                            k,
-                            expect_state,
-                            &self.effectful_defs,
-                        ) {
-                            Err(why) => {
-                                errors.push(format!(
-                                    "E_NATIVE_UNSUPPORTED: general Once clause {:?} rejected ({why})",
-                                    c.op
-                                ));
+                        // The local tape fast path (v0.2b) when it applies;
+                        // otherwise the general captured continuation (v0.3).
+                        let tape = 'tape: {
+                            if h.finally.is_some()
+                                || body_crosses_fin
+                                || !is_kt_value_marshalable(&self.ty_env.layouts, handler_res_val.rep)
+                                || handler_res_val.mode == Mode::Borrowed
+                            {
+                                break 'tape None;
                             }
-                            Ok(None) => {
+                            // Outer locals the clause reads travel on its prompt
+                            // (`StorePromptCaps` / `PromptCap`, see `lower_handle`).
+                            match match_safe_local_once_clause(
+                                self.mir,
+                                c.body,
+                                k,
+                                expect_state,
+                                &self.effectful_defs,
+                            ) {
+                                Err(_) => None,
                                 // Pure tail resume without postlude.
-                                clause_plans.push(ClausePlan::Tail { op_idx, effectful: false });
-                            }
-                            Ok(Some((prelude, resume_val, resume_state, result_local, postlude))) => {
-                                // Wave 2D C1: postlude runs after resume and MUST NOT read/mutate handler state.
-                                if let Some((st_l, _)) = h.state {
-                                    if mentions_local(self.mir, postlude, st_l) {
-                                        errors.push(format!(
-                                            "E_NATIVE_UNSUPPORTED: Once clause {:?} postlude references handler state local {st_l:?}",
-                                            c.op
-                                        ));
-                                        continue;
+                                Ok(None) => Some(ClausePlan::Tail { op_idx, effectful: false }),
+                                Ok(Some((prelude, resume_val, resume_state, result_local, postlude))) => {
+                                    // Wave 2D C1: postlude runs after resume and MUST NOT read/mutate handler state.
+                                    if h.state.is_some_and(|(st_l, _)| mentions_local(self.mir, postlude, st_l)) {
+                                        break 'tape None;
                                     }
-                                }
-                                // Collect captures needed by postlude (free locals other than result_local).
-                                let mut bound = BTreeSet::from([result_local]);
-                                let mut caps_set = BTreeSet::new();
-                                collect_free_locals(self.mir, postlude, &mut bound, &mut caps_set);
-                                let cap_locals: Vec<Local> = caps_set.into_iter().collect();
-                                let mut cap_ok = true;
-                                for &cl in &cap_locals {
-                                    let Some(&ct) = local_tys.get(&cl).or_else(|| var_tys.get(&cl)) else {
-                                        errors.push(format!(
-                                            "E_NATIVE_UNSUPPORTED: Once postlude capture {cl:?} has unknown type"
-                                        ));
-                                        cap_ok = false;
-                                        continue;
-                                    };
-                                    let cv = self.val_of_ty(ct);
-                                    if cv.mode == Mode::Borrowed
-                                        || !is_kt_value_marshalable(&self.ty_env.layouts, cv.rep)
-                                    {
-                                        errors.push(format!(
-                                            "E_NATIVE_UNSUPPORTED: Once postlude capture {cl:?} ({cv:?}) is not KtValue-marshalable"
-                                        ));
-                                        cap_ok = false;
+                                    // Captures needed by postlude (free locals other than result_local).
+                                    let mut bound = BTreeSet::from([result_local]);
+                                    let mut caps_set = BTreeSet::new();
+                                    collect_free_locals(self.mir, postlude, &mut bound, &mut caps_set);
+                                    let cap_locals: Vec<Local> = caps_set.into_iter().collect();
+                                    for &cl in &cap_locals {
+                                        let Some(&ct) = local_tys.get(&cl).or_else(|| var_tys.get(&cl)) else {
+                                            break 'tape None;
+                                        };
+                                        let cv = self.val_of_ty(ct);
+                                        if cv.mode == Mode::Borrowed
+                                            || !is_kt_value_marshalable(&self.ty_env.layouts, cv.rep)
+                                        {
+                                            break 'tape None;
+                                        }
                                     }
-                                }
-                                if cap_ok {
-                                    has_tape_clauses = true;
-                                    clause_plans.push(ClausePlan::LocalOnceTape {
+                                    Some(ClausePlan::LocalOnceTape {
                                         op_idx,
                                         prelude,
                                         resume_val,
@@ -2099,7 +2159,18 @@ impl<'a> LowerCtx<'a> {
                                         result_local,
                                         postlude,
                                         cap_locals,
-                                    });
+                                    })
+                                }
+                            }
+                        };
+                        match tape {
+                            Some(p) => {
+                                has_tape_clauses |= matches!(p, ClausePlan::LocalOnceTape { .. });
+                                clause_plans.push(p);
+                            }
+                            None => {
+                                if yield_ok(&mut errors) {
+                                    clause_plans.push(ClausePlan::Yield { op_idx, multi: false });
                                 }
                             }
                         }
@@ -2107,13 +2178,100 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            let yields = clause_plans.iter().any(|p| matches!(p, ClausePlan::Yield { .. }));
             self.handler_plans.insert(
                 e,
                 HandlerPlan {
                     has_tape_clauses,
                     clauses: clause_plans,
+                    yields,
                 },
             );
+        }
+
+        // v0.3: once any continuation is captured, a yield may pass through
+        // effectful code. A clause that runs at the perform site cannot be
+        // suspended there, so an effectful one that may yield (by the
+        // operations it performs, see `may_yield`) captures its continuation
+        // too; and a handler that captures keeps no tape. Converting a clause
+        // makes its operation yield, so this runs to a fixpoint. A clause
+        // that performs only effects no captured-continuation clause handles
+        // (say `Console`) stays at the perform site.
+        if self.handler_plans.values().any(|p| p.yields) {
+            let keys: Vec<E> = self.handler_plans.keys().copied().collect();
+            let mut yield_ops: BTreeSet<(Sym, Sym)> = BTreeSet::new();
+            let mut yield_effects: BTreeSet<Sym> = BTreeSet::new();
+            let note = |h: &Handler, plan: &HandlerPlan, ops: &mut BTreeSet<(Sym, Sym)>, effs: &mut BTreeSet<Sym>| {
+                for (c, cp) in h.clauses.iter().zip(&plan.clauses) {
+                    if matches!(cp, ClausePlan::Yield { .. }) {
+                        ops.insert((h.label.effect.clone(), c.op.clone()));
+                        effs.insert(h.label.effect.clone());
+                    }
+                }
+            };
+            for e in &keys {
+                if let M::Handle(h) = &self.mir.exprs[e.index()].op {
+                    note(h, &self.handler_plans[e], &mut yield_ops, &mut yield_effects);
+                }
+            }
+            loop {
+                let mut changed = false;
+                for &e in &keys {
+                    let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
+                    let mut plan = self.handler_plans[&e].clone();
+                    let mut plan_changed = false;
+                    for (c, cp) in h.clauses.iter().zip(plan.clauses.iter_mut()) {
+                        let effectful = match cp {
+                            ClausePlan::Tail { effectful, .. } => *effectful,
+                            ClausePlan::Never { early, .. } => {
+                                *early && is_strictly_pure_expr(self.mir, c.body, &self.effectful_defs).is_err()
+                            }
+                            _ => false,
+                        };
+                        if effectful && may_yield(self.mir, c.body, &yield_ops, &yield_effects) {
+                            *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
+                            plan_changed = true;
+                        }
+                    }
+                    if plan.clauses.iter().any(|p| matches!(p, ClausePlan::Yield { .. })) {
+                        for cp in plan.clauses.iter_mut() {
+                            if matches!(cp, ClausePlan::LocalOnceTape { .. }) {
+                                *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
+                                plan_changed = true;
+                            }
+                        }
+                        if !plan.yields || plan.has_tape_clauses {
+                            plan_changed = true;
+                        }
+                        plan.has_tape_clauses = false;
+                        plan.yields = true;
+                    }
+                    if plan_changed {
+                        let (n_ops, n_effs) = (yield_ops.len(), yield_effects.len());
+                        note(h, &plan, &mut yield_ops, &mut yield_effects);
+                        changed |= yield_ops.len() != n_ops || yield_effects.len() != n_effs;
+                        self.handler_plans.insert(e, plan);
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            // A `finally` clause runs where its handler exits (normally, by
+            // an abort, or while a dropped continuation unwinds); it is not
+            // a suspension point, so it must not capture a continuation that
+            // escapes it.
+            for &e in &keys {
+                let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
+                if let Some(f) = h.finally {
+                    if may_yield(self.mir, f, &yield_ops, &yield_effects) {
+                        errors.push(format!(
+                            "E_NATIVE_UNSUPPORTED: a `finally` clause of the {:?} handler may capture a continuation (it performs an operation whose clause resumes later)",
+                            h.label.effect
+                        ));
+                    }
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -2244,7 +2402,7 @@ impl<'a> LowerCtx<'a> {
                 cur_ev: ev_v,
                 abort_stack: Vec::new(),
                 loop_stack: Vec::new(),
-                tail_clause: None,
+                tail_clause: None, outlined_handle: None,
                 errors: Vec::new(),
             };
 
@@ -2713,14 +2871,12 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                         }
                     }
                 }
-                Term::Invoke {
-                    callee, ok, abort, ..
-                } => {
-                    let ok_res_deep = matches!(callee, Target::Direct(s) if funcs.get(s).is_some_and(|f| sigs[f.sig.index()].unique_result));
+                Term::Invoke { ok, abort, .. } => {
+                    // `verify_lir` gives an Invoke's result no uniqueness
+                    // (only a `Call`'s), so neither may the inference: a
+                    // function returning it would fail verification.
                     let ok_params = &fun.blocks[ok.0.index()].params;
-                    if !ok_res_deep {
-                        is_deep[ok_params[0].index()] = false;
-                    }
+                    is_deep[ok_params[0].index()] = false;
                     for (&arg, &p) in ok.1.iter().zip(ok_params.iter().skip(1)) {
                         if !is_deep[arg.index()] {
                             is_deep[p.index()] = false;
@@ -2775,6 +2931,29 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                             if !is_deep[arg.index()] {
                                 is_deep[p.index()] = false;
                             }
+                        }
+                    }
+                }
+                // v0.3: an arm block receives implicitly the claimed
+                // operation's arguments, `k` and the handler state, none of
+                // them known unique; its explicit edge arguments follow.
+                Term::ClaimYield { arms, unmatched, .. } => {
+                    for (_, _, e) in arms {
+                        let dp = &fun.blocks[e.0.index()].params;
+                        let implicit = dp.len().saturating_sub(e.1.len());
+                        for &p in &dp[..implicit] {
+                            is_deep[p.index()] = false;
+                        }
+                        for (&arg, &p) in e.1.iter().zip(&dp[implicit..]) {
+                            if !is_deep[arg.index()] {
+                                is_deep[p.index()] = false;
+                            }
+                        }
+                    }
+                    let up = &fun.blocks[unmatched.0.index()].params;
+                    for (&arg, &p) in unmatched.1.iter().zip(up) {
+                        if !is_deep[arg.index()] {
+                            is_deep[p.index()] = false;
                         }
                     }
                 }
@@ -2860,6 +3039,8 @@ struct FnBuilder<'c, 'm, 'r> {
     loop_stack: Vec<(LoopId, LoopFrame)>,
     /// Present only while lowering a `Tail` handler clause body.
     tail_clause: Option<TailClauseCtx>,
+    /// The `M::Handle` this function was outlined for (v0.3 captured continuations).
+    outlined_handle: Option<E>,
     errors: Vec<String>,
 }
 
@@ -2887,6 +3068,70 @@ impl FnBuilder<'_, '_, '_> {
             let b = self.rf.new_block(vec![], false);
             self.rf.terminate(b, Term::Propagate, span);
             b
+        }
+    }
+
+    /// v0.3: `resume(k, v[, st])` of a captured continuation `k`, which is a
+    /// closure; a new handler state goes to the head frame it resumes. Kept
+    /// out of `lower_expr` so its locals do not enlarge every recursive frame.
+    #[inline(never)]
+    fn lower_cont_resume(
+        &mut self,
+        k_v: V,
+        val_e: E,
+        st_opt: Option<E>,
+        env: &BTreeMap<Local, V>,
+        span: SpanId,
+    ) -> Result<Option<V>, Vec<String>> {
+        let Some(vv) = self.lower_expr(val_e, env)? else {
+            return Ok(None);
+        };
+        if let Some(se) = st_opt {
+            let Some(sv) = self.lower_expr(se, env)? else {
+                return Ok(None);
+            };
+            self.rf
+                .emit(self.cur_b, vec![], RawOp::Lir(Op::ContResumeState(sv)), span);
+        }
+        let ksig = match self.rf.vals[k_v.index()].rep {
+            Rep::Ref(l) => match self.ctx.ty_env.layouts[l.index()].kind {
+                LayoutKind::Runtime(RtObj::Closure(s)) => s,
+                _ => return Err(vec!["resume of a non-closure continuation".into()]),
+            },
+            _ => return Err(vec!["resume of a non-closure continuation".into()]),
+        };
+        let csig = self.ctx.sigs[ksig.index()].clone();
+        let mut args = Vec::with_capacity(2);
+        if csig.params.first() == Some(&Val::copy(Rep::Evidence)) {
+            args.push(self.ensure_evidence(span));
+        }
+        args.push(vv);
+        if csig.status.abort {
+            let ok_v = self.rf.fresh_val(csig.result);
+            let ok_b = self.rf.new_block(vec![ok_v], false);
+            let ab_b = self.current_abort_block(span);
+            self.rf.terminate(
+                self.cur_b,
+                Term::Invoke {
+                    callee: Target::Closure(k_v, ksig),
+                    args,
+                    ok: (ok_b, vec![]),
+                    abort: (ab_b, vec![]),
+                    suspend: None,
+                },
+                span,
+            );
+            self.cur_b = ok_b;
+            Ok(Some(ok_v))
+        } else {
+            let dst = self.rf.fresh_val(csig.result);
+            self.rf.emit(
+                self.cur_b,
+                vec![dst],
+                RawOp::Lir(Op::Call(Target::Closure(k_v, ksig), args)),
+                span,
+            );
+            Ok(Some(dst))
         }
     }
 
@@ -3022,7 +3267,7 @@ impl FnBuilder<'_, '_, '_> {
                     cur_ev: ev_v,
                     abort_stack: Vec::new(),
                     loop_stack: Vec::new(),
-                    tail_clause: None,
+                    tail_clause: None, outlined_handle: None,
                     errors: Vec::new(),
                 };
                 if let Some(rv) = lb.lower_expr(*body, &lenv)? {
@@ -3587,6 +3832,13 @@ impl FnBuilder<'_, '_, '_> {
                 self.cur_b = ok_b;
                 Ok(Some(ok_v))
             }
+            M::Resume(k, val_e, st_opt)
+                if self.tail_clause.as_ref().is_none_or(|tc| tc.k_local != *k)
+                    && env.contains_key(k) =>
+            {
+                let (k_v, val_e, st_opt) = (env[k], *val_e, *st_opt);
+                self.lower_cont_resume(k_v, val_e, st_opt, env, span)
+            }
             M::Resume(k, val_e, st_opt) => {
                 let Some(tc) = self.tail_clause.as_ref() else {
                     return Err(vec![
@@ -3775,7 +4027,7 @@ impl FnBuilder<'_, '_, '_> {
             cur_ev: ev_v,
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
-            tail_clause: None,
+            tail_clause: None, outlined_handle: None,
             errors: Vec::new(),
         };
         if let Some(rv) = lb.lower_expr(body, &lenv)? {
@@ -4325,6 +4577,9 @@ impl FnBuilder<'_, '_, '_> {
             .get(&handle_e)
             .cloned()
             .ok_or_else(|| vec!["missing handler analysis plan".into()])?;
+        if plan.yields && self.outlined_handle != Some(handle_e) {
+            return self.outline_yield_handler(handle_e, res_val, span, env);
+        }
 
         let st_val_opt = h
             .state
@@ -4375,14 +4630,11 @@ impl FnBuilder<'_, '_, '_> {
         // Build clause functions indexed by canonical `op_idx`.
         let mut clause_syms_by_idx: Vec<Option<Sym>> = vec![None; n_ops];
         let mut never_clauses: Vec<(u32, &Clause, Option<Layout>, Vec<u32>, bool)> = Vec::new();
+        let mut yield_clauses: Vec<(u32, bool, &Clause, Vec<Val>, Val)> = Vec::new();
         let eff_decl = self.ctx.mir.effects.get(&h.label.effect);
 
         for (clause, cplan) in h.clauses.iter().zip(&plan.clauses) {
-            let op_idx = match cplan {
-                ClausePlan::Never { op_idx, .. }
-                | ClausePlan::Tail { op_idx, .. }
-                | ClausePlan::LocalOnceTape { op_idx, .. } => *op_idx,
-            };
+            let op_idx = cplan.op_idx();
             let (op_arg_vals, op_ret_val) = if let Some(ed) = eff_decl {
                 let od = ed.ops.get(op_idx as usize).ok_or_else(|| {
                     vec![format!(
@@ -4410,6 +4662,11 @@ impl FnBuilder<'_, '_, '_> {
             }
 
             match cplan {
+                ClausePlan::Yield { multi, .. } => {
+                    let csym = self.lower_yield_stub(op_idx, &op_arg_vals, op_ret_val, span)?;
+                    clause_syms_by_idx[op_idx as usize] = Some(csym);
+                    yield_clauses.push((op_idx, *multi, clause, op_arg_vals, op_ret_val));
+                }
                 ClausePlan::Tail { effectful, .. } => {
                     let csym = self.lower_tail_clause_fn(
                         hid,
@@ -4572,6 +4829,8 @@ impl FnBuilder<'_, '_, '_> {
         let merge_v = self.rf.fresh_val(res_val);
         let merge_b = self.rf.new_block(vec![merge_v], false);
         let mut merge_reached = false;
+        // Claimed-continuation clause arms: (block, clause, params, k, state).
+        let mut yield_arms: Vec<(B, &Clause, Vec<V>, V, Option<V>)> = Vec::new();
 
         self.abort_stack.push(abort_b);
         let body_res = self.lower_expr(h.body, env)?;
@@ -4663,8 +4922,54 @@ impl FnBuilder<'_, '_, '_> {
             let pkt_v = self.rf.fresh_val(Val::owned(Rep::Erased));
             let matched_b = self.rf.new_block(vec![op_v, pkt_v], false);
             let unmatched_b = self.rf.new_block(vec![], false);
+            // v0.3: a yield aimed at this handler reaches its abort block
+            // first (the emitter jumps there from the yield site once the
+            // handler is suspended into the continuation); only an abort
+            // goes on to `ClaimAbort`.
+            let claim_abort_b = if yield_clauses.is_empty() {
+                abort_b
+            } else {
+                let cab = self.rf.new_block(vec![], false);
+                let mut arms = Vec::with_capacity(yield_clauses.len());
+                for (op_idx, multi, clause, op_arg_vals, op_ret_val) in &yield_clauses {
+                    let mut ps: Vec<V> = op_arg_vals
+                        .iter()
+                        .map(|v| {
+                            let mode = if matches!(v.rep, Rep::Ref(_) | Rep::Erased) {
+                                Mode::Owned
+                            } else {
+                                Mode::Copy
+                            };
+                            self.rf.fresh_val(Val { mode, rep: v.rep })
+                        })
+                        .collect();
+                    let kval = self.ctx.closure_val_for(Signature {
+                        params: vec![Val::copy(Rep::Evidence), *op_ret_val],
+                        result: res_val,
+                        status: Status::ABORT,
+                        ..Signature::normal(vec![], res_val)
+                    });
+                    let k_v = self.rf.fresh_val(kval);
+                    ps.push(k_v);
+                    let st_p = st_val_opt.map(|sv| self.rf.fresh_val(sv));
+                    ps.extend(st_p);
+                    let arm_b = self.rf.new_block(ps.clone(), false);
+                    arms.push((*op_idx, *multi, (arm_b, vec![])));
+                    yield_arms.push((arm_b, *clause, ps, k_v, st_p));
+                }
+                self.rf.terminate(
+                    abort_b,
+                    Term::ClaimYield {
+                        prompt: prompt_v,
+                        arms,
+                        unmatched: (cab, vec![]),
+                    },
+                    span,
+                );
+                cab
+            };
             self.rf.terminate(
-                abort_b,
+                claim_abort_b,
                 Term::ClaimAbort {
                     prompt: prompt_v,
                     matched: (matched_b, vec![]),
@@ -4936,6 +5241,53 @@ impl FnBuilder<'_, '_, '_> {
             }
         }
 
+        // 3. Claimed continuations (v0.3): the clause runs here, outside the
+        // handler (now suspended in `k`'s head frame); when it ends, on any
+        // path but a trap, `k` is unwound unless it was resumed or may be
+        // resumed again (`kt_cont_clause_end`).
+        for (arm_b, clause, ps, k_v, st_p) in yield_arms {
+            self.cur_b = arm_b;
+            self.cur_ev = Some(outer_ev);
+            let mut cenv = env.clone();
+            for (a, v) in clause.args.iter().zip(&ps) {
+                cenv.insert(*a, *v);
+            }
+            if let Some(kl) = clause.k {
+                cenv.insert(kl, k_v);
+            }
+            if let (Some((st_l, _)), Some(sv)) = (h.state, st_p) {
+                cenv.insert(st_l, sv);
+            }
+            let cl_ab = self.rf.new_block(vec![], false);
+            self.abort_stack.push(cl_ab);
+            let av_opt = self.lower_expr(clause.body, &cenv)?;
+            self.abort_stack.pop();
+            if let Some(av) = av_opt {
+                self.rf.emit(
+                    self.cur_b,
+                    vec![],
+                    RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev)),
+                    span,
+                );
+                merge_reached = true;
+                self.rf
+                    .terminate(self.cur_b, Term::Jump((merge_b, vec![av])), span);
+            }
+            self.cur_b = cl_ab;
+            self.rf
+                .emit(cl_ab, vec![], RawOp::Lir(Op::ContClauseEnd(k_v, outer_ev)), span);
+            let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
+            if let Some(&outer_ab) = self.abort_stack.last() {
+                self.rf.terminate(cl_ab, Term::Jump((outer_ab, vec![])), span);
+            } else if fn_can_abort {
+                self.rf.terminate(cl_ab, Term::Propagate, span);
+            } else {
+                self.rf.blocks[cl_ab.index()].cold = true;
+                self.rf
+                    .terminate(cl_ab, Term::Trap(TrapCode::Explicit, span), span);
+            }
+        }
+
         self.cur_ev = prev_ev.or(Some(outer_ev));
         if merge_reached {
             self.cur_b = merge_b;
@@ -5069,7 +5421,9 @@ impl FnBuilder<'_, '_, '_> {
         let mir = self.ctx.mir;
         let mut free = BTreeSet::new();
         for (clause, cplan) in h.clauses.iter().zip(&plan.clauses) {
-            if matches!(cplan, ClausePlan::Never { early: false, .. }) {
+            // Late `Never` and captured-continuation clauses run inline at
+            // the handler site, where the locals are still in scope.
+            if matches!(cplan, ClausePlan::Never { early: false, .. } | ClausePlan::Yield { .. }) {
                 continue;
             }
             let mut bound: BTreeSet<Local> = clause.args.iter().copied().collect();
@@ -5229,6 +5583,7 @@ impl FnBuilder<'_, '_, '_> {
                 k_local: clause.k.unwrap(),
                 refill: effectful.then(|| st_val_opt.unwrap_or(Val::copy(Rep::Unit))),
             }),
+            outlined_handle: None,
             errors: Vec::new(),
         };
         if let Some(rv) = cb.lower_expr(clause.body, &cenv)? {
@@ -5306,7 +5661,7 @@ impl FnBuilder<'_, '_, '_> {
             cur_ev: Some(ev_v),
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
-            tail_clause: None,
+            tail_clause: None, outlined_handle: None,
             errors: Vec::new(),
         };
         for &(pl, pe) in prelude {
@@ -5412,7 +5767,7 @@ impl FnBuilder<'_, '_, '_> {
             cur_ev: None,
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
-            tail_clause: None,
+            tail_clause: None, outlined_handle: None,
             errors: Vec::new(),
         };
         let Some(rv) = pb.lower_expr(postlude_e, &penv)? else {
@@ -5493,7 +5848,7 @@ impl FnBuilder<'_, '_, '_> {
             cur_ev: Some(clause_ev),
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
-            tail_clause: None,
+            tail_clause: None, outlined_handle: None,
             errors: Vec::new(),
         };
         if let Some(rv) = cb.lower_expr(clause.body, &cenv)? {
@@ -5591,6 +5946,143 @@ impl FnBuilder<'_, '_, '_> {
         Ok(csym)
     }
 
+    /// v0.3: the `KtClause` of an operation whose clause captures its
+    /// continuation only starts a yield to its own prompt (`YieldStart`);
+    /// the handler claims it (`ClaimYield`) and runs the clause there.
+    fn lower_yield_stub(
+        &mut self,
+        op_idx: u32,
+        op_arg_vals: &[Val],
+        op_ret_val: Val,
+        span: SpanId,
+    ) -> Result<Sym, Vec<String>> {
+        let mut params = vec![Val::copy(Rep::Evidence), Val::copy(Rep::Prompt)];
+        params.extend_from_slice(op_arg_vals);
+        let mut sig = Signature::normal(params.clone(), op_ret_val);
+        sig.status = Status::ABORT;
+        let sig_id = self.ctx.alloc_sig(sig);
+        let csym = self.ctx.synth_sym("yield_clause");
+        let mut crf = RawFun::new(sig_id);
+        let e_ps: Vec<V> = params.iter().map(|&pv| crf.fresh_val(pv)).collect();
+        let eb = crf.new_block(e_ps.clone(), false);
+        crf.emit(
+            eb,
+            vec![],
+            RawOp::Lir(Op::YieldStart {
+                prompt: e_ps[1],
+                op_idx,
+                args: e_ps[2..].to_vec(),
+            }),
+            span,
+        );
+        crf.terminate(eb, Term::Propagate, span);
+        let fun = self.ctx.finalize_raw_fun(crf)?;
+        self.ctx.funcs.insert(csym.clone(), fun);
+        Ok(csym)
+    }
+
+    /// v0.3: a handler whose clauses capture their continuation runs as its
+    /// own function, so that its frame is exactly the handler: the
+    /// continuation's head frame suspends it, and resuming re-enters it
+    /// there and returns the handler's answer to whoever resumed.
+    fn outline_yield_handler(
+        &mut self,
+        handle_e: E,
+        res_val: Val,
+        span: SpanId,
+        env: &BTreeMap<Local, V>,
+    ) -> Result<Option<V>, Vec<String>> {
+        let mir = self.ctx.mir;
+        let mut bound = BTreeSet::new();
+        let mut free = BTreeSet::new();
+        collect_free_locals(mir, handle_e, &mut bound, &mut free);
+        let free: Vec<Local> = free.into_iter().collect();
+        let effectful = self.ctx.sigs[self.rf.sig.index()].status.abort;
+        let mut params = Vec::with_capacity(free.len() + 1);
+        let mut args = Vec::with_capacity(free.len() + 1);
+        if effectful {
+            params.push(Val::copy(Rep::Evidence));
+            args.push(self.ensure_evidence(span));
+        }
+        for l in &free {
+            let v = *env
+                .get(l)
+                .ok_or_else(|| vec![format!("unbound local {l:?} in an outlined handler")])?;
+            let w = self.rf.vals[v.index()];
+            if matches!(w.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_)) {
+                return Err(vec![format!(
+                    "E_NATIVE_UNSUPPORTED: a handler that captures its continuation reads a {:?} value",
+                    w.rep
+                )]);
+            }
+            params.push(w);
+            args.push(v);
+        }
+        let mut sig = Signature::normal(params.clone(), res_val);
+        if effectful {
+            sig.status = Status::ABORT;
+        }
+        let sig_id = self.ctx.alloc_sig(sig.clone());
+        let sym = self.ctx.synth_sym("handler");
+        let mut lrf = RawFun::new(sig_id);
+        let e_ps: Vec<V> = params.iter().map(|&p| lrf.fresh_val(p)).collect();
+        let eb = lrf.new_block(e_ps.clone(), false);
+        let mut lenv = BTreeMap::new();
+        for (i, l) in free.iter().enumerate() {
+            let pv = e_ps[i + usize::from(effectful)];
+            lenv.insert(*l, pv);
+        }
+        // Borrowed parameters keep their caller's owners (`borrow_owners`
+        // only tracks local projections).
+        let mut lb = FnBuilder {
+            ctx: self.ctx,
+            rf: &mut lrf,
+            cur_b: eb,
+            cur_ev: effectful.then(|| e_ps[0]),
+            abort_stack: Vec::new(),
+            loop_stack: Vec::new(),
+            tail_clause: None,
+            outlined_handle: Some(handle_e),
+            errors: Vec::new(),
+        };
+        if let Some(rv) = lb.lower_expr(handle_e, &lenv)? {
+            let end_b = lb.cur_b;
+            lb.rf.terminate(end_b, Term::Return(rv), span);
+        }
+        if !lb.errors.is_empty() {
+            return Err(lb.errors);
+        }
+        let fun = self.ctx.finalize_raw_fun(lrf)?;
+        self.ctx.funcs.insert(sym.clone(), fun);
+        if effectful {
+            let ok_v = self.rf.fresh_val(res_val);
+            let ok_b = self.rf.new_block(vec![ok_v], false);
+            let ab_b = self.current_abort_block(span);
+            self.rf.terminate(
+                self.cur_b,
+                Term::Invoke {
+                    callee: Target::Direct(sym),
+                    args,
+                    ok: (ok_b, vec![]),
+                    abort: (ab_b, vec![]),
+                    suspend: None,
+                },
+                span,
+            );
+            self.cur_b = ok_b;
+            Ok(Some(ok_v))
+        } else {
+            let dst = self.rf.fresh_val(res_val);
+            self.rf.emit(
+                self.cur_b,
+                vec![dst],
+                RawOp::Lir(Op::Call(Target::Direct(sym), args)),
+                span,
+            );
+            Ok(Some(dst))
+        }
+    }
+
     fn lower_finally_fn(
         &mut self,
         fin_e: E,
@@ -5664,7 +6156,7 @@ impl FnBuilder<'_, '_, '_> {
             cur_ev: fin_ev,
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
-            tail_clause: None,
+            tail_clause: None, outlined_handle: None,
             errors: Vec::new(),
         };
         let rv_opt = fb.lower_expr(fin_e, &fenv)?;
@@ -5726,6 +6218,13 @@ fn lir_term_edges(t: &Term) -> Vec<&Edge> {
             .chain(std::iter::once(abort))
             .chain(suspend.iter().map(|s| &s.edge))
             .collect(),
+        Term::ClaimYield {
+            arms, unmatched, ..
+        } => arms
+            .iter()
+            .map(|(_, _, e)| e)
+            .chain(std::iter::once(unmatched))
+            .collect(),
         Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
     }
 }
@@ -5757,6 +6256,13 @@ fn lir_term_edges_mut(t: &mut Term) -> Vec<&mut Edge> {
         } => std::iter::once(ok)
             .chain(std::iter::once(abort))
             .chain(suspend.iter_mut().map(|s| &mut s.edge))
+            .collect(),
+        Term::ClaimYield {
+            arms, unmatched, ..
+        } => arms
+            .iter_mut()
+            .map(|(_, _, e)| e)
+            .chain(std::iter::once(unmatched))
             .collect(),
         Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
     }
@@ -5859,7 +6365,17 @@ fn remap_target_uses(t: &mut Target, m: &BTreeMap<V, V>) {
 fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
-        Op::SetGlobal(_, v) => *v = m[v],
+        Op::SetGlobal(_, v) | Op::ContResumeState(v) => *v = m[v],
+        Op::ContClauseEnd(k, ev) => {
+            *k = m[k];
+            *ev = m[ev];
+        }
+        Op::YieldStart { prompt, args, .. } => {
+            *prompt = m[prompt];
+            for v in args {
+                *v = m[v];
+            }
+        }
         Op::PromptCap(_, v, _) => *v = m[v],
         Op::StorePromptCaps(_, prompt, caps) => {
             *prompt = m[prompt];
@@ -5969,7 +6485,7 @@ fn remap_raw_op_uses(op: &mut RawOp, m: &BTreeMap<V, V>) {
 fn remap_term_uses(t: &mut Term, m: &BTreeMap<V, V>) {
     match t {
         Term::Branch(v, ..) | Term::Switch(v, ..) | Term::Return(v) => *v = m[v],
-        Term::ClaimAbort { prompt, .. } => *prompt = m[prompt],
+        Term::ClaimAbort { prompt, .. } | Term::ClaimYield { prompt, .. } => *prompt = m[prompt],
         Term::GuardDescriptor { value, .. } => *value = m[value],
         Term::Invoke {
             callee,
@@ -6019,10 +6535,14 @@ fn raw_op_uses(op: &RawOp) -> Vec<V> {
     }
 }
 
-fn lir_op_uses(o: &Op) -> Vec<V> {
+pub(crate) fn lir_op_uses(o: &Op) -> Vec<V> {
     match o {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
-        Op::SetGlobal(_, v) => vec![*v],
+        Op::SetGlobal(_, v) | Op::ContResumeState(v) => vec![*v],
+        Op::ContClauseEnd(k, ev) => vec![*k, *ev],
+        Op::YieldStart { prompt, args, .. } => {
+            std::iter::once(*prompt).chain(args.iter().copied()).collect()
+        }
         Op::PromptCap(_, v, _) => vec![*v],
         Op::StorePromptCaps(_, prompt, caps) => {
             std::iter::once(*prompt).chain(caps.iter().copied()).collect()
@@ -6100,10 +6620,10 @@ fn lir_op_uses(o: &Op) -> Vec<V> {
     }
 }
 
-fn lir_term_uses(t: &Term) -> Vec<V> {
+pub(crate) fn lir_term_uses(t: &Term) -> Vec<V> {
     let mut u = match t {
         Term::Branch(v, ..) | Term::Switch(v, ..) | Term::Return(v) => vec![*v],
-        Term::ClaimAbort { prompt, .. } => vec![*prompt],
+        Term::ClaimAbort { prompt, .. } | Term::ClaimYield { prompt, .. } => vec![*prompt],
         Term::GuardDescriptor { value, .. } => vec![*value],
         Term::Invoke { callee, args, .. } | Term::TailCall(callee, args) => {
             let mut v = Vec::new();
@@ -6473,8 +6993,11 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
             | Op::Call(_, caps) => {
                 set.extend(caps.iter().copied());
             }
-            Op::TapeFold { value, .. } => {
+            Op::TapeFold { value, .. } | Op::ContResumeState(value) => {
                 set.insert(*value);
+            }
+            Op::YieldStart { args, .. } => {
+                set.extend(args.iter().copied());
             }
             Op::MakeClosure { env, caps, .. } => {
                 let d = &layouts[env.index()];
@@ -6705,6 +7228,60 @@ fn insert_perceus_rc(
         let mut term = blocks[bi].end.0.clone();
         match &mut term {
             Term::Trap(..) => {}
+            Term::ClaimYield {
+                arms, unmatched, ..
+            } => {
+                let edges: Vec<&Edge> = arms
+                    .iter()
+                    .map(|(_, _, e)| e)
+                    .chain(std::iter::once(&*unmatched))
+                    .collect();
+                drop_unused_before_branch(
+                    &owned,
+                    &edges,
+                    None,
+                    &blocks,
+                    &live_in,
+                    &vals,
+                    term_span,
+                    &mut new_insts,
+                    |rem| rem,
+                );
+                let mut cur_owned = owned;
+                prune_owned_for_edges(&mut cur_owned, &edges, None, &blocks, &live_in);
+                for (_, _, e) in arms.iter_mut() {
+                    // Every parameter of an arm block is delivered implicitly.
+                    let implicits: Vec<Val> = blocks[e.0.index()]
+                        .params
+                        .iter()
+                        .map(|p| vals[p.index()])
+                        .collect();
+                    reconcile_multi_edge(
+                        e,
+                        &implicits,
+                        &cur_owned,
+                        &blocks,
+                        &live_in,
+                        &mut vals,
+                        &borrow_owners,
+                        orig_n,
+                        &mut trampolines,
+                        term_span,
+                    );
+                }
+                reconcile_multi_edge(
+                    unmatched,
+                    &[],
+                    &cur_owned,
+                    &blocks,
+                    &live_in,
+                    &mut vals,
+                    &borrow_owners,
+                    orig_n,
+                    &mut trampolines,
+                    term_span,
+                );
+            }
             Term::Return(v) => {
                 if is_owned(&vals, *v) {
                     owned.remove(v);
@@ -7415,8 +7992,25 @@ fn rewrite_consuming_op_operands(
         }
         Op::AbortPrompt {
             packet: Some(pkt), ..
-        } => {
+        }
+        | Op::ContResumeState(pkt) => {
             consume_or_dup_single(pkt, &[], vals, owned, live_after, borrow_owners, span, out);
+        }
+        Op::YieldStart { args, .. } => {
+            let len = args.len();
+            for i in 0..len {
+                let rest: Vec<V> = args[i + 1..].to_vec();
+                consume_or_dup_single(
+                    &mut args[i],
+                    &rest,
+                    vals,
+                    owned,
+                    live_after,
+                    borrow_owners,
+                    span,
+                    out,
+                );
+            }
         }
         Op::ArmFinally(_, target, args) => {
             let callee_sig = target_sig_lookup(target, sigs, def_sigs, funcs, externs);
@@ -9067,15 +9661,28 @@ mod tests {
     }
 
     #[test]
-    fn e2e_5c_rejects_general_once_and_many_with_e_native_unsupported() {
-        let assert_unsupported = |name: &str, mir: &Mir| {
+    fn e2e_5c_general_once_and_many_lower_to_claim_yield_and_run() {
+        // v0.3 Wave 3-2A: general `Once` / `Many` clauses lower through
+        // `ClaimYield` (no E_NATIVE_UNSUPPORTED) and run with eval parity.
+        let assert_claim_yield = |name: &str, mir: &Mir| {
             verify_mir(mir).unwrap_or_else(|e| panic!("{name}: test Mir invalid: {e:?}"));
-            let errs = lower_mir_to_lir(mir)
-                .expect_err(&format!("{name}: must reject with E_NATIVE_UNSUPPORTED"));
+            let lir = lower_mir_to_lir(mir)
+                .unwrap_or_else(|e| panic!("{name}: must lower natively, got {e:?}"));
             assert!(
-                errs.iter().any(|e| e.contains("E_NATIVE_UNSUPPORTED")),
-                "{name}: expected E_NATIVE_UNSUPPORTED, got {errs:?}"
+                lir.funcs.values().any(|f| f
+                    .blocks
+                    .iter()
+                    .any(|blk| matches!(blk.end.0, Term::ClaimYield { .. }))),
+                "{name}: general clause must lower through ClaimYield"
             );
+        };
+        let run = |name: &str, mir: &Mir, want: &str| {
+            assert_claim_yield(name, mir);
+            let (_lir, _c, code, stdout, stderr) = compile_and_run_mir(name, mir, "main");
+            assert_eq!(code, 0, "{name}: stderr:\n{stderr}");
+            assert_eq!(stdout.trim(), want, "{name}");
+            let (_a, _r, _f, live) = parse_stats(&stderr);
+            assert_eq!(live, 0, "{name}: zero leaks");
         };
 
         // 1. Multi-shot `Many` clause rejected.
@@ -9115,7 +9722,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("many_clause", &b.finish());
+            run("many_clause", &b.finish(), "3");
         }
 
         // 2. `Once` clause with IMPURE postlude (`perform Log.log(r)`) rejected.
@@ -9164,7 +9771,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![ll]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("once_impure_postlude", &b.finish());
+            assert_claim_yield("once_impure_postlude", &b.finish());
         }
 
         // 3. `Once` clause crossing an active inner `finally` finalizer rejected.
@@ -9232,7 +9839,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![]);
             b.def_fn("main", tm, vec![], outer_h);
-            assert_unsupported("once_crosses_inner_finally", &b.finish());
+            run("once_crosses_inner_finally", &b.finish(), "11");
         }
 
         // 4. `Once` clause mislabelled as `Once` that invokes `resume` twice rejected!
@@ -9273,7 +9880,17 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("once_double_resume", &b.finish());
+            // A mislabelled `Once` k resumed twice: the second resume of the
+            // one-shot continuation traps KT_ERR_CONT_CONSUMED (exit 3).
+            let mir = b.finish();
+            assert_claim_yield("once_double_resume", &mir);
+            let (_lir, _c, code, _stdout, stderr) =
+                compile_and_run_mir("once_double_resume", &mir, "main");
+            assert_eq!(code, 3, "once_double_resume: stderr:\n{stderr}");
+            assert!(
+                stderr.contains("one-shot continuation resumed twice"),
+                "once_double_resume: stderr:\n{stderr}"
+            );
         }
 
         // 5. `Once` clause where `resume` is inside a non-restricted conditional branch rejected!
@@ -9319,7 +9936,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("once_conditional_non_restricted", &b.finish());
+            run("once_conditional_non_restricted", &b.finish(), "6");
         }
     }
 
@@ -9859,24 +10476,15 @@ mod tests {
     // prelude / Never / return / finally clauses!
     // -------------------------------------------------------------------------
     #[test]
-    fn fable_low1_effectful_clauses_lower_except_once_prelude() {
+    fn fable_low1_effectful_clauses_lower_including_once_prelude() {
         // Since v0.2b-3B effectful Tail, Never, return and finally clauses
-        // lower (and pass verify_lir); an effectful Once prelude is still
-        // E_NATIVE_UNSUPPORTED.
+        // lower (and pass verify_lir); since v0.3 Wave 3-2A an effectful
+        // Once prelude lowers too (through ClaimYield).
         let assert_supported = |name: &str, mir: &Mir| {
             verify_mir(mir).unwrap_or_else(|e| panic!("{name}: test Mir invalid: {e:?}"));
             if let Err(errs) = lower_mir_to_lir(mir) {
                 panic!("{name}: must lower, got {errs:?}");
             }
-        };
-        let assert_unsupported = |name: &str, mir: &Mir| {
-            verify_mir(mir).unwrap_or_else(|e| panic!("{name}: test Mir invalid: {e:?}"));
-            let errs = lower_mir_to_lir(mir)
-                .expect_err(&format!("{name}: must reject with E_NATIVE_UNSUPPORTED"));
-            assert!(
-                errs.iter().any(|e| e.contains("E_NATIVE_UNSUPPORTED")),
-                "{name}: expected E_NATIVE_UNSUPPORTED, got {errs:?}"
-            );
         };
 
         // 1. Effectful Tail clause
@@ -9957,7 +10565,9 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![bl]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("effectful_once_prelude", &b.finish());
+            // v0.3 Wave 3-2A: an effectful Once prelude now lowers through
+            // ClaimYield instead of being E_NATIVE_UNSUPPORTED.
+            assert_supported("effectful_once_prelude", &b.finish());
         }
 
         // 3. Effectful Never clause
@@ -10150,12 +10760,12 @@ mod tests {
             b.def_fn("main", tm, vec![], h);
             let mir = b.finish();
             verify_mir(&mir).expect("probe_i Mir valid");
-            let errs = lower_mir_to_lir(&mir)
-                .expect_err("probe_i postlude reading handler state MUST be rejected");
-            assert!(
-                errs.iter().any(|e| e.contains("E_NATIVE_UNSUPPORTED")),
-                "expected E_NATIVE_UNSUPPORTED for probe_i, got {errs:?}"
-            );
+            // v0.3 Wave 3-2A: lowers through ClaimYield; the postlude reads
+            // the clause-entry state (0), not the resumed state (1): 10 + 0.
+            let (_lir, _c, code, stdout, stderr) =
+                compile_and_run_mir("fable_low3_probe_i", &mir, "main");
+            assert_eq!(code, 0, "probe_i stderr:\n{stderr}");
+            assert_eq!(stdout.trim(), "10", "probe_i");
         }
     }
 

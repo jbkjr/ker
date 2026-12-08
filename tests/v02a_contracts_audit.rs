@@ -444,8 +444,17 @@ fn main() -> Unit ! {Stdout} {
 ",
     );
 
-    // `ker run --native` fails loudly (exit 1) and hints `--allow-eval-fallback` / `--eval`.
+    // A closure capturing a linear Dir: still natively unsupported (since
+    // v0.3 multi-shot handlers are not; `multi.ker` runs natively).
+    dir.write(
+        "dircap.ker",
+        "fn main() -> Unit ! {Console, FS} {\n  let r = attempt(fn() {\n    fs::open_read_dir(\".\", fn(d) {\n      let f = fn() { d.read_at(\"dircap.ker\") }\n      match f() { Ok(_) => 1, Err(_) => 2 }\n    })\n  })\n  println(show(r))\n}\n",
+    );
     let o = ker_in(&dir.0, &["run", "--native", "multi.ker"]);
+    assert_eq!((code(&o), stdout(&o).as_str()), (0, "[1, 2]\n"), "stderr:\n{}", stderr(&o));
+
+    // `ker run --native` fails loudly (exit 1) and hints `--allow-eval-fallback` / `--eval`.
+    let o = ker_in(&dir.0, &["run", "--native", "dircap.ker"]);
     assert_eq!(code(&o), 1, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).is_empty(), "{}", stdout(&o));
     assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
@@ -453,9 +462,9 @@ fn main() -> Unit ! {Stdout} {
     assert!(stderr(&o).contains("--eval"), "{}", stderr(&o));
 
     // `ker run --native --allow-eval-fallback` explicitly falls back and succeeds!
-    let o = ker_in(&dir.0, &["run", "--native", "--allow-eval-fallback", "multi.ker"]);
+    let o = ker_in(&dir.0, &["run", "--native", "--allow-eval-fallback", "dircap.ker"]);
     assert_eq!(code(&o), 0, "stderr:\n{}", stderr(&o));
-    assert_eq!(stdout(&o), "[1, 2]\n");
+    assert_eq!(stdout(&o), "Ok(1)\n");
     assert!(stderr(&o).contains("--allow-eval-fallback"), "{}", stderr(&o));
 
     // `--eval` + `--allow-eval-fallback` is rejected as usage error (exit 2).

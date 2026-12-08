@@ -480,6 +480,22 @@ pub enum Op {
     /// Allocate a runtime String (`Literal::String`) or Bytes (`Literal::Bytes`)
     /// object from a literal (owned, fresh, unique).
     AllocLit(Literal),
+    /// v0.3 (`ctl`/`multi` clause stub): start a yield of operation `op_idx`
+    /// to `prompt` (the clause's own prompt parameter), consuming `args`
+    /// (`kt_yield_start`). The stub then leaves through `Propagate`: to its
+    /// own frame a yield is an abnormal exit like an abort.
+    YieldStart {
+        prompt: V,
+        op_idx: u32,
+        args: Vec<V>,
+    },
+    /// v0.3: hand a handler state (consumed) to the head frame of the next
+    /// resumed continuation (`kt_cont_set_resume_state`, `resume(v, s)`).
+    ContResumeState(V),
+    /// v0.3: the clause that claimed detached continuation `k` (borrowed)
+    /// ends; unwinds it under evidence `ev` if it must not stay resumable
+    /// (`kt_cont_clause_end`).
+    ContClauseEnd(V, V),
 }
 pub type Edge = (B, Vec<V>);
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +594,19 @@ pub enum Term {
     Return(V),
     Propagate,
     Trap(TrapCode, SpanId),
+    /// v0.3 general continuations: the abort block of a handler whose
+    /// clauses capture their continuation. On a yield aimed at `prompt`
+    /// (which the emitter has already suspended into the continuation's head
+    /// frame, jumping here from the yield site), claims it as a detached
+    /// continuation and enters arm `(op_idx, multi, edge)`, whose block
+    /// receives implicitly `(op args..., k: Owned Ref(Closure)[, state])`;
+    /// `prompt` (and its finalizer) are no longer active there. Otherwise
+    /// (an abort) takes `unmatched` with `prompt` still active.
+    ClaimYield {
+        prompt: V,
+        arms: Vec<(u32, bool, Edge)>,
+        unmatched: Edge,
+    },
 }
 impl fmt::Display for Lir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -1028,6 +1028,17 @@ struct Emitter<'a> {
     /// Handlers whose resuming clauses read captured values: the
     /// representation of each slot of the `KtPromptCaps_<hid>` container.
     handler_caps: BTreeMap<HandlerId, Vec<Rep>>,
+    /// v0.3: some handler claims yields (`Term::ClaimYield`), so functions
+    /// that may see one pass save continuation frames.
+    yield_program: bool,
+    /// Closure signatures continuations are called through (`KT_D_CONT`).
+    cont_sigs: BTreeSet<Sig>,
+    /// The frame sites of the function being emitted, with its index.
+    frames: Option<(usize, FrameFn)>,
+    /// The block whose terminator is being emitted.
+    cur_block: usize,
+    /// The function being emitted saves continuation frames.
+    frame_active: bool,
 }
 
 /// The capture slots each handler's prompt container holds (from its
@@ -1142,6 +1153,34 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        // v0.3: a claimed continuation is called as a closure of its arm's
+        // `k` signature (the parameter after the operation's arguments).
+        let mut yield_program = false;
+        let mut cont_sigs = BTreeSet::new();
+        for fun in lir.funcs.values() {
+            for block in &fun.blocks {
+                if let Term::ClaimYield { arms, .. } = &block.end.0 {
+                    yield_program = true;
+                    for (_, _, (ab, _)) in arms {
+                        for p in &fun.blocks[ab.index()].params {
+                            if let Rep::Ref(l) = fun.vals[p.index()].rep {
+                                if let LayoutKind::Runtime(RtObj::Closure(cs)) = lir.layouts[l.index()].kind {
+                                    let s = &lir.sigs[cs.index()];
+                                    if s.status.abort
+                                        && s.params.len() == 2
+                                        && s.params[0].rep == Rep::Evidence
+                                    {
+                                        cont_sigs.insert(cs);
+                                        closure_envs.entry(cs).or_default();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let (sig_order, cyclic_sigs) = compute_sig_order(lir);
         let pod_order = compute_pod_order(lir);
 
@@ -1166,6 +1205,11 @@ impl<'a> Emitter<'a> {
             cut_serial: 0,
             run: 0,
             handler_caps: collect_handler_caps(lir),
+            yield_program,
+            cont_sigs,
+            frames: None,
+            cur_block: 0,
+            frame_active: false,
         }
     }
 
@@ -1302,6 +1346,16 @@ impl<'a> Emitter<'a> {
         self.emit_globals_init()?;
         self.emit_tape_post_trampolines()?;
         self.emit_handler_clauses()?;
+        if self.yield_program {
+            // A finalizer box (a `finally` captured into a continuation) is
+            // a rc-managed frame object that is never resumed.
+            self.out.push_str(
+                "KT_MAYBE_UNUSED static KtValue kt_finbox_noresume(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev, KtPrompt *kt_p, KtValue kt_v, int kt_m) {\n\
+                 \x20   (void)kt_f; (void)kt_ev; (void)kt_p; (void)kt_v; (void)kt_m;\n\
+                 \x20   kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"internal: finalizer box resumed\");\n\
+                 }\n\n",
+            );
+        }
         self.emit_all_functions()?;
         if self.config.is_some() {
             self.emit_stack_policy();
@@ -1649,6 +1703,34 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     "    case {}U: return {cname}({args});",
                     image_descriptor_id(*env).unwrap()
                 );
+            }
+            if self.cont_sigs.contains(&cs) {
+                // A continuation called as a closure: resume it with the
+                // packed argument under the caller's evidence.
+                let a = sig.params[1];
+                let packed = self
+                    .pack_kt_value_expr(a.rep, "kt_a1")
+                    .unwrap_or_else(|_| "kt_unit()".to_string());
+                let retain = if a.mode != Mode::Owned && matches!(a.rep, Rep::Ref(_) | Rep::Erased) {
+                    "        kt_value_retain(kt_ctx, kt_cin);\n"
+                } else {
+                    ""
+                };
+                let z = self.zero_expr(sig.result.rep);
+                let _ = writeln!(
+                    self.out,
+                    "    case KT_D_CONT: {{\n        KtValue kt_cin = {packed};\n{retain}        KtValue kt_cr = kt_cont_call(kt_ctx, kt_clo, kt_a0, kt_cin);\n        if (kt_ctx->status != K_OK) {{\n            return {z};\n        }}"
+                );
+                if self
+                    .emit_kt_value_guard(sig.result.rep, "kt_cr", "continuation result type/descriptor mismatch")
+                    .is_ok()
+                {
+                    let cty = self.c_type(sig.result.rep);
+                    let _ = self.emit_consuming_unpack(&cty, "kt_crv", sig.result.rep, "kt_cr", "        ");
+                    self.out.push_str("        return kt_crv;\n    }\n");
+                } else {
+                    let _ = writeln!(self.out, "        return {z};\n    }}");
+                }
             }
             let _ = writeln!(
                 self.out,
@@ -2586,6 +2668,32 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let _ = writeln!(self.out, "    (void)({call_expr});\n}}\n");
         }
 
+        // v0.3: a function a yield may pass through saves continuation
+        // frames; it is emitted as `<name>_impl`, re-entered at a saved
+        // call site by its resume function.
+        let own_prompts: BTreeSet<V> = fun
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|(outs, op, _)| match op {
+                Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => outs.first().copied(),
+                _ => None,
+            })
+            .collect();
+        let frames = if self.yield_program && needs_frames(self.lir, fun) {
+            Some(analyze_frames(self.lir, fun, &own_prompts)?)
+        } else {
+            None
+        };
+        let impl_name = if frames.is_some() {
+            format!("{cname}_impl")
+        } else {
+            cname.clone()
+        };
+        if let Some(ff) = &frames {
+            self.emit_frame_decls(fun, fn_idx, &impl_name, ff, &fin_sites)?;
+        }
+
         // Function signature.
         let ret = self.c_type(sig.result.rep);
         let entry_block = &fun.blocks[fun.entry.index()];
@@ -2596,7 +2704,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let cty = self.c_type(fun.vals[pv.index()].rep);
             let _ = write!(params, ", {cty} kt_v_{}", pv.0);
         }
-        let _ = write!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params}) {{");
+        let plain_params = params.clone();
+        if frames.is_some() {
+            params.push_str(", KtContFrame *kt_rf, KtEvidence kt_rev, KtValue kt_rv, int kt_rmulti");
+        }
+        let _ = write!(self.out, "KT_MAYBE_UNUSED static {ret} {impl_name}({params}) {{");
         // The frame bound comment and stack check go here once the body's
         // text (and so its bound) is known.
         let body_start = self.out.len();
@@ -2674,8 +2786,44 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 site.id
             );
         }
+        // v0.3: the claimed handler state handed to a claiming clause arm.
+        for block in &fun.blocks {
+            if let Term::ClaimYield { prompt, .. } = &block.end.0 {
+                let _ = writeln!(
+                    self.out,
+                    "    KtValue kt_ystate_{0} = kt_unit();\n    (void)kt_ystate_{0};",
+                    prompt.0
+                );
+            }
+        }
+        if let Some(ff) = &frames {
+            self.out.push_str("    (void)kt_rf; (void)kt_rev; (void)kt_rv; (void)kt_rmulti;\n");
+            for &fp in &fin_prompts {
+                let _ = writeln!(
+                    self.out,
+                    "    KtContFrame *kt_fin_box_{0} = NULL;\n    (void)kt_fin_box_{0};",
+                    fp.0
+                );
+            }
+            for (i, site) in ff.sites.iter().enumerate() {
+                match site.invoke_result {
+                    Some(rep) => {
+                        let cty = self.c_type(rep);
+                        let z = self.zero_expr(rep);
+                        let _ = writeln!(self.out, "    {cty} kt_sr_{i} = {z};\n    (void)kt_sr_{i};");
+                    }
+                    None => {
+                        let _ = writeln!(self.out, "    KtValue kt_pv_{i} = kt_unit();\n    (void)kt_pv_{i};");
+                    }
+                }
+            }
+            self.out
+                .push_str("    if (KT_UNLIKELY(kt_rf != NULL)) {\n        goto kt_resume_dispatch;\n    }\n");
+        }
 
         let block_prompts = compute_block_prompts(fun);
+        self.frame_active = frames.is_some();
+        self.frames = frames.map(|ff| (fn_idx, ff));
 
         // Emit entry block first (no label, since verify_lir guarantees 0 predecessors -> avoids -Wunused-label).
         self.emit_block(
@@ -2704,6 +2852,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             )?;
         }
 
+        let frames = self.frames.take().map(|(_, ff)| ff);
+        if let Some(ff) = &frames {
+            self.emit_frame_tail(fun, fn_idx, ff, &arm_site_map, &fin_prompts, &fin_sites, &own_prompts)?;
+        }
+        self.frame_active = false;
         self.out.push_str("}\n\n");
         // Prompts: a capture container is sized from its slots. By-value
         // Pod values (params, locals, temporaries) count twice: the variable
@@ -2740,6 +2893,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             body_start,
             &format!(" /* frame <= {frame} */\n    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx, {frame}U);"),
         );
+        if let Some(ff) = &frames {
+            self.emit_frame_fns(fun, fn_idx, &cname, &impl_name, &plain_params, ff)?;
+        }
         Ok(())
     }
 
@@ -2851,6 +3007,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             )?;
             self.statement_boundary();
         }
+        self.cur_block = bi;
         self.emit_term(fun, &block.end.0, block.end.1 .0, &active_prompts, fin_prompts)?;
         Ok(())
     }
@@ -2870,6 +3027,54 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         active_prompts: &mut Vec<(V, HandlerId)>,
     ) -> Result<(), Vec<String>> {
         match op {
+            Op::YieldStart {
+                prompt,
+                op_idx,
+                args,
+            } => {
+                // The clause stub of a capturing operation: hand the
+                // operation to its handler's prompt as a yield.
+                self.out.push_str("    {\n");
+                let arr = if args.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    let mut packed = Vec::with_capacity(args.len());
+                    for a in args {
+                        let w = fun.vals[a.index()];
+                        packed.push(self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", a.0))?);
+                    }
+                    let _ = writeln!(self.out, "        KtValue kt_ya[{}] = {{ {} }};", args.len(), packed.join(", "));
+                    for (ai, a) in args.iter().enumerate() {
+                        let w = fun.vals[a.index()];
+                        if w.mode != Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                            let _ = writeln!(self.out, "        kt_value_retain(kt_ctx, kt_ya[{ai}]);");
+                        }
+                    }
+                    "kt_ya".to_string()
+                };
+                let _ = writeln!(
+                    self.out,
+                    "        kt_yield_start(kt_ctx, kt_v_{}, {op_idx}U, {arr}, {}U);\n    }}",
+                    prompt.0,
+                    args.len()
+                );
+            }
+            Op::ContResumeState(st) => {
+                let w = fun.vals[st.index()];
+                let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", st.0))?;
+                let _ = writeln!(self.out, "    {{\n        KtValue kt_rst = {packed};");
+                if w.mode != Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                    self.out.push_str("        kt_value_retain(kt_ctx, kt_rst);\n");
+                }
+                self.out.push_str("        kt_cont_set_resume_state(kt_ctx, kt_rst);\n    }\n");
+            }
+            Op::ContClauseEnd(k, ev) => {
+                let _ = writeln!(
+                    self.out,
+                    "    kt_cont_clause_end(kt_ctx, (KtCont *)(void *)kt_v_{}, kt_v_{});",
+                    k.0, ev.0
+                );
+            }
             Op::Const(lit) => {
                 let dst = outs[0];
                 let expr = self.c_const_literal(lit)?;
@@ -3395,9 +3600,19 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      \x20               }}\n\
                      \x20           }}\n\
                      \x20       }}\n\
-                     \x20   }}\n\
-                     \x20   if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{",
+                     \x20   }}",
                     prompt.0
+                );
+                if self.frame_active {
+                    // v0.3: this function's reference to a boxed finalizer.
+                    let _ = writeln!(
+                        self.out,
+                        "    if (kt_fin_box_{0} != NULL) {{\n        kt_drop(kt_ctx, &kt_fin_box_{0}->hdr);\n        kt_fin_box_{0} = NULL;\n    }}",
+                        prompt.0
+                    );
+                }
+                self.out.push_str(
+                    "    if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
                 );
                 self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "        ");
                 self.out.push_str("    }\n");
@@ -3762,6 +3977,65 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         fin_prompts: &BTreeSet<V>,
     ) -> Result<(), Vec<String>> {
         match term {
+            Term::ClaimYield {
+                prompt,
+                arms,
+                unmatched,
+            } => {
+                // v0.3: the yield site already suspended this handler into
+                // the continuation's head frame and jumped here; take the
+                // yield (a detached continuation) into its clause's arm.
+                let stateful = fun.blocks.iter().flat_map(|b| b.insts.iter()).any(|(_, op, _)| {
+                    matches!(op, Op::PushPrompt { prompt: p, handler, .. }
+                        if p == prompt && self.lir.handlers[handler.index()].state.is_some())
+                });
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n        uint32_t kt_yop = 0U;\n        if (kt_yield_pending(kt_ctx, kt_v_{}, &kt_yop, NULL)) {{\n            switch (kt_yop) {{",
+                    prompt.0
+                );
+                for (op_idx, multi, edge) in arms {
+                    let params = fun.blocks[edge.0.index()].params.clone();
+                    let nargs = params.len() - 1 - usize::from(stateful);
+                    let mode = if *multi { "KT_CONT_MULTI" } else { "KT_CONT_ONESHOT" };
+                    let _ = writeln!(
+                        self.out,
+                        "            case {op_idx}U: {{\n\
+                         \x20               KtValue kt_ya[KT_YIELD_MAX_ARGS];\n\
+                         \x20               KtCont *kt_yk = kt_yield_claim_detached(kt_ctx, kt_v_{}, (uint8_t){mode}, NULL, kt_ya, KT_YIELD_MAX_ARGS);",
+                        prompt.0
+                    );
+                    let mut implicits: Vec<String> = Vec::with_capacity(params.len());
+                    for (j, p) in params[..nargs].iter().enumerate() {
+                        let rep = fun.vals[p.index()].rep;
+                        self.emit_kt_value_guard(rep, &format!("kt_ya[{j}]"), "yield argument type/descriptor mismatch")?;
+                        let cty = self.c_type(rep);
+                        self.emit_consuming_unpack(&cty, &format!("kt_yv_{j}"), rep, &format!("kt_ya[{j}]"), "                ")?;
+                        implicits.push(format!("kt_yv_{j}"));
+                    }
+                    implicits.push("(KtHeader *)(void *)kt_yk".to_string());
+                    if stateful {
+                        let rep = fun.vals[params[nargs + 1].index()].rep;
+                        let _ = writeln!(
+                            self.out,
+                            "                KtValue kt_yst = kt_ystate_{0};\n                kt_ystate_{0} = kt_unit();",
+                            prompt.0
+                        );
+                        self.emit_kt_value_guard(rep, "kt_yst", "claimed handler state type/descriptor mismatch")?;
+                        let cty = self.c_type(rep);
+                        self.emit_consuming_unpack(&cty, "kt_ysv", rep, "kt_yst", "                ")?;
+                        implicits.push("kt_ysv".to_string());
+                    }
+                    let imp: Vec<&str> = implicits.iter().map(String::as_str).collect();
+                    self.emit_edge(fun, edge, &imp, "                ");
+                    self.out.push_str("            }\n");
+                }
+                let _ = writeln!(
+                    self.out,
+                    "            default: break;\n            }}\n            kt_trap(kt_ctx, KT_ERR_INVALID, {span}U, \"internal: a yield claimed by a handler without its clause\");\n        }}\n    }}"
+                );
+                self.emit_edge(fun, unmatched, &[], "    ");
+            }
             Term::Jump(edge) => {
                 self.emit_edge(fun, edge, &[], "    ");
             }
@@ -3842,6 +4116,18 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let ret_ty = self.c_type(sig.result.rep);
                 let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
                 let call_expr = self.emit_call_expr_with_args(callee, &arg_exprs, None, span)?;
+                let call_expr = match self.frame_site() {
+                    // v0.3: a yield passing through saves this site's frame;
+                    // a resume re-enters at `kt_sp_<i>` with the result.
+                    Some(i) => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_sr_{i} = {call_expr};\nkt_sp_{i}: ;\n    if (KT_UNLIKELY(kt_ctx->status == K_YIELD)) {{\n        goto kt_ys_{i};\n    }}"
+                        );
+                        format!("kt_sr_{i}")
+                    }
+                    None => call_expr,
+                };
                 let _ = writeln!(
                     self.out,
                     "    {{\n\
@@ -3896,6 +4182,29 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     evidence.0
                 );
                 self.emit_host_fallback(fun, label, *op_idx, args, *result, ok)?;
+                // An uncaught `Throw.throw` ends the program like the
+                // evaluator's E_UNHANDLED_THROW (exit code 1).
+                if *op_idx == 0
+                    && args.len() == 1
+                    && label.effect.2.path.last().is_some_and(|n| {
+                        // MIR names an effect instance `<name>#<n>`.
+                        let name = n.rsplit_once('#').map_or(n.as_str(), |(b, _)| b);
+                        name.rsplit("::").next() == Some("Throw")
+                    })
+                {
+                    let r = fun.vals[args[0].index()].rep;
+                    let msg = if self.lir.rt_obj_of(r) == Some(RtObj::String) {
+                        format!("kt_v_{}", args[0].0)
+                    } else {
+                        "NULL".to_string()
+                    };
+                    let _ = writeln!(
+                        self.out,
+                        "        if (KT_UNLIKELY(kt_pp == NULL)) {{\n\
+                         \x20           kt_trap_uncaught_throw(kt_ctx, {span}U, {msg});\n\
+                         \x20       }}"
+                    );
+                }
                 let _ = writeln!(
                     self.out,
                     "        if (KT_UNLIKELY(kt_pp == NULL || kt_pp->clauses == NULL)) {{\n\
@@ -3945,6 +4254,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         );
                     }
                     self.out.push_str("        }\n");
+                }
+                if let Some(i) = self.frame_site() {
+                    // v0.3: a yield from the clause saves this site's frame;
+                    // a resume re-enters at `kt_sp_<i>` with the answer.
+                    let _ = writeln!(
+                        self.out,
+                        "        kt_pv_{i} = kt_pout;\n    }}\nkt_sp_{i}: ;\n    if (KT_UNLIKELY(kt_ctx->status == K_YIELD)) {{\n        goto kt_ys_{i};\n    }}\n    {{\n        KtValue kt_pout = kt_pv_{i};"
+                    );
                 }
                 let res_cty = self.c_type(result.rep);
                 self.out.push_str(
@@ -4627,7 +4944,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             ""
         };
         let stats_print = if stats {
-            "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=0\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes);\n        fflush(stdout);\n    }\n"
+            "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs);\n        fflush(stdout);\n    }\n"
         } else {
             ""
         };
@@ -4666,6 +4983,10 @@ static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
     case KT_ERR_KEY: kt_cat = "key"; break;
     case KT_ERR_IO: kt_cat = "io"; break;
     case KT_ERR_CONTRACT: kt_cat = "contract assert"; break;
+    case KT_ERR_CONT_CONSUMED: case KT_ERR_CONT_EXPIRED: kt_cat = "continuation"; break;
+    case KT_ERR_UNCAUGHT_THROW:
+        fprintf(stderr, "%s\n", kt_msg);
+        return;
     case KT_ERR_STACK:
         fprintf(stderr, "stack overflow: recursion too deep (native stack limit)\n");
         return;
@@ -4709,7 +5030,9 @@ static int kt_main_body(void) {{
         const char *kt_msg = NULL;
         (void)kt_ctx_error(kt_ctx, &kt_code, &kt_span, &kt_msg);
         kt_cli_report_trap(kt_code, kt_msg);
-        kt_rc = 3; /* a fatal trap: same exit code as the evaluator */
+        /* a fatal trap: same exit code as the evaluator (an uncaught
+         * `Throw` is 1 there too) */
+        kt_rc = kt_code == KT_ERR_UNCAUGHT_THROW ? 1 : 3;
     }} else if (kt_st == K_ABORT) {{
         kt_ctx_abort_discard(kt_ctx);
         fprintf(stderr, "internal: unhandled effect abort\n");
@@ -4999,6 +5322,1004 @@ int main(void) {{
     }
 }
 
+/// How a frame holds a saved value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedKind {
+    /// Copied bits (scalars, Pods, function pointers, borrowed pointers).
+    Plain,
+    /// An owned refcounted heap object.
+    OwnedRef,
+    /// An owned linear directory handle (resumable once).
+    OwnedDir,
+    /// An owned `KtValue`.
+    OwnedErased,
+}
+
+impl Emitter<'_> {
+    fn saved_kind(&self, fun: &Fun, v: V) -> SavedKind {
+        let val = fun.vals[v.index()];
+        if val.mode != Mode::Owned {
+            return SavedKind::Plain;
+        }
+        match val.rep {
+            r @ Rep::Ref(_) if self.lir.rt_obj_of(r) == Some(RtObj::Dir) => SavedKind::OwnedDir,
+            Rep::Ref(_) => SavedKind::OwnedRef,
+            Rep::Erased => SavedKind::OwnedErased,
+            _ => SavedKind::Plain,
+        }
+    }
+
+    /// The capture container slots of `prompt`'s handler, if it has one.
+    fn prompt_cap_reps(&self, fun: &Fun, prompt: V) -> Option<(HandlerId, Vec<Rep>)> {
+        let hid = self.prompt_caps_handler(fun, prompt)?;
+        Some((hid, self.handler_caps.get(&hid).cloned().unwrap_or_default()))
+    }
+
+    fn fin_sites_on(fun: &Fun, arm_site_map: &BTreeMap<(usize, usize), usize>, prompt: V) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (&(bi, ii), &sid) in arm_site_map {
+            if let Op::ArmFinally(p, _, _) = &fun.blocks[bi].insts[ii].1 {
+                if *p == prompt {
+                    out.push(sid);
+                }
+            }
+        }
+        out
+    }
+
+    /// File-scope declarations of a frame function: one payload struct per
+    /// site, the finalizer boxes and the prototypes of its frame functions.
+    fn emit_frame_decls(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        impl_name: &str,
+        ff: &FrameFn,
+        fin_sites: &[FinSite],
+    ) -> Result<(), Vec<String>> {
+        let sig = &self.lir.sigs[fun.sig.index()];
+        if matches!(sig.result.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_)) {
+            return Err(vec![format!(
+                "E_NATIVE_UNSUPPORTED: a function returning {:?} that a yield may pass through",
+                sig.result.rep
+            )]);
+        }
+        for (i, site) in ff.sites.iter().enumerate() {
+            let _ = writeln!(self.out, "typedef struct {{\n    uint64_t kt_pad;");
+            for &v in &site.saved {
+                let cty = self.c_type(fun.vals[v.index()].rep);
+                let _ = writeln!(self.out, "    {cty} v{};", v.0);
+            }
+            for &v in &site.foreign_prompts {
+                let _ = writeln!(self.out, "    uint64_t k{};", v.0);
+            }
+            for &(p, _) in &site.prompts {
+                let _ = writeln!(self.out, "    KtPromptSaved ps{};", p.0);
+                if let Some((_, reps)) = self.prompt_cap_reps(fun, p) {
+                    for (j, r) in reps.iter().enumerate() {
+                        let cty = self.c_type(*r);
+                        let _ = writeln!(self.out, "    {cty} c{}_{j};", p.0);
+                    }
+                }
+                let _ = writeln!(self.out, "    KtContFrame *b{};", p.0);
+            }
+            let _ = writeln!(self.out, "}} KtFr_{fn_idx}_{i};");
+        }
+        // Finalizer boxes: a `finally` env moved into a rc-managed object
+        // when its prompt is suspended, shared by every resumed copy so the
+        // clause runs once per dynamic entry.
+        for site in fin_sites {
+            let s = site.id;
+            let _ = writeln!(
+                self.out,
+                "typedef struct {{\n    uint32_t done;\n    KtFinEnv_{fn_idx}_{s} env;\n}} KtFinBox_{fn_idx}_{s};"
+            );
+            let arg_exprs: Vec<String> = (0..site.args.len()).map(|ai| format!("kt_env->a{ai}")).collect();
+            let call_expr =
+                self.emit_call_expr_with_args(&site.target, &arg_exprs, Some("kt_env->callee"), 0)?;
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static void kt_finbox_tramp_{fn_idx}_{s}(KtCtx *kt_ctx, void *kt_raw) {{\n\
+                 \x20   KtFinBox_{fn_idx}_{s} *kt_b = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload((KtContFrame *)kt_raw);\n\
+                 \x20   if (kt_b->done) {{\n        return;\n    }}\n\
+                 \x20   kt_b->done = 1U;\n\
+                 \x20   KtFinEnv_{fn_idx}_{s} *kt_env = &kt_b->env;\n\
+                 \x20   (void)kt_env;\n\
+                 \x20   (void)({call_expr});\n}}"
+            );
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static void kt_finbox_drop_{fn_idx}_{s}(KtCtx *kt_ctx, KtContFrame *kt_f) {{\n\
+                 \x20   KtFinBox_{fn_idx}_{s} *kt_b = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload(kt_f);\n\
+                 \x20   (void)kt_ctx;\n\
+                 \x20   if (kt_b->done) {{\n        return;\n    }}\n\
+                 \x20   kt_b->done = 1U;"
+            );
+            for (ai, a) in site.args.iter().enumerate() {
+                match self.saved_kind(fun, *a) {
+                    SavedKind::OwnedRef => {
+                        let _ = writeln!(self.out, "    kt_drop(kt_ctx, kt_b->env.a{ai});");
+                    }
+                    SavedKind::OwnedDir => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_dir_close(kt_ctx, (KtDir *)(void *)kt_b->env.a{ai});"
+                        );
+                    }
+                    SavedKind::OwnedErased => {
+                        let _ = writeln!(self.out, "    kt_value_drop(kt_ctx, kt_b->env.a{ai});");
+                    }
+                    SavedKind::Plain => {}
+                }
+            }
+            self.out.push_str("}\n");
+        }
+        let ret = self.c_type(sig.result.rep);
+        let mut params = String::from("KtCtx *kt_ctx");
+        for &pv in &fun.blocks[fun.entry.index()].params {
+            let cty = self.c_type(fun.vals[pv.index()].rep);
+            let _ = write!(params, ", {cty} kt_v_{}", pv.0);
+        }
+        let _ = writeln!(
+            self.out,
+            "KT_MAYBE_UNUSED static {ret} {impl_name}({params}, KtContFrame *kt_rf, KtEvidence kt_rev, KtValue kt_rv, int kt_rmulti);\n\
+             KT_MAYBE_UNUSED static KtValue kt_resume_{fn_idx}(KtCtx *, KtContFrame *, KtEvidence, KtPrompt *, KtValue, int);\n\
+             KT_MAYBE_UNUSED static void kt_dropfr_{fn_idx}(KtCtx *, KtContFrame *);\n\
+             KT_MAYBE_UNUSED static void kt_unwind_{fn_idx}(KtCtx *, KtContFrame *, KtEvidence);\n"
+        );
+        Ok(())
+    }
+
+    /// Moves prompt `q`'s finalizer, captures and state into the frame
+    /// payload `kt_pl` and takes it off the prompt stack.
+    fn emit_suspend_prompt(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        q: V,
+        target: bool,
+        fin_prompts: &BTreeSet<V>,
+        fin_sites_q: &[usize],
+    ) {
+        let n = q.0;
+        if fin_prompts.contains(&q) {
+            let _ = writeln!(
+                self.out,
+                "        if (kt_fin_fn_{n} != NULL && kt_fin_box_{n} == NULL) {{"
+            );
+            for &s in fin_sites_q {
+                let _ = writeln!(
+                    self.out,
+                    "            if (kt_fin_arg_{n} == (void *)&kt_fin_env_{s}) {{\n\
+                     \x20               kt_fin_box_{n} = kt_cont_frame_new(kt_ctx, kt_finbox_noresume, NULL, kt_finbox_drop_{fn_idx}_{s}, UINT32_C({s}), 0U, (uint32_t)sizeof(KtFinBox_{fn_idx}_{s}));\n\
+                     \x20               KtFinBox_{fn_idx}_{s} *kt_fbp = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload(kt_fin_box_{n});\n\
+                     \x20               kt_fbp->done = 0U;\n\
+                     \x20               kt_fbp->env = kt_fin_env_{s};\n\
+                     \x20           }}"
+                );
+            }
+            let _ = writeln!(
+                self.out,
+                "        }}\n\
+                 \x20       if (kt_fin_fn_{n} == NULL && kt_fin_box_{n} != NULL) {{\n\
+                 \x20           kt_drop(kt_ctx, &kt_fin_box_{n}->hdr);\n\
+                 \x20           kt_fin_box_{n} = NULL;\n\
+                 \x20       }}\n\
+                 \x20       kt_pl->b{n} = kt_fin_box_{n};\n\
+                 \x20       kt_fin_box_{n} = NULL;\n\
+                 \x20       kt_fin_fn_{n} = NULL;\n\
+                 \x20       kt_fin_arg_{n} = NULL;"
+            );
+        }
+        if let Some((hid, reps)) = self.prompt_cap_reps(fun, q) {
+            for (j, r) in reps.iter().enumerate() {
+                let slot = format!("((KtPromptCaps_{} *)(void *)kt_v_{n})->c{j}", hid.0);
+                let _ = writeln!(self.out, "        kt_pl->c{n}_{j} = {slot};");
+                match r {
+                    Rep::Ref(_) => {
+                        let _ = writeln!(self.out, "        {slot} = NULL;");
+                    }
+                    Rep::Erased => {
+                        let _ = writeln!(self.out, "        {slot} = kt_unit();");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let f = if target { "kt_prompt_suspend_target" } else { "kt_prompt_suspend" };
+        let _ = writeln!(self.out, "        {f}(kt_ctx, kt_v_{n}, &kt_pl->ps{n});");
+    }
+
+    /// Suspension and resume code of every site, and the resume dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_frame_tail(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        ff: &FrameFn,
+        arm_site_map: &BTreeMap<(usize, usize), usize>,
+        fin_prompts: &BTreeSet<V>,
+        fin_sites: &[FinSite],
+        own_prompts: &BTreeSet<V>,
+    ) -> Result<(), Vec<String>> {
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let zret = self.zero_expr(sig.result.rep);
+        self.out.push_str("kt_resume_dispatch: ;\n    switch (kt_rf->pc) {\n");
+        for (i, site) in ff.sites.iter().enumerate() {
+            let _ = writeln!(self.out, "    case {}U: goto kt_rs_{};", 2 * i, 2 * i);
+            if site.claim.is_some() {
+                let _ = writeln!(self.out, "    case {}U: goto kt_rs_{};", 2 * i + 1, 2 * i + 1);
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            "    default: break;\n    }}\n    kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"internal: continuation frame pc\");"
+        );
+        let block_prompts = compute_block_prompts(fun);
+        for (i, site) in ff.sites.iter().enumerate() {
+            let unw = if site.prompts.is_empty() {
+                "NULL".to_string()
+            } else {
+                format!("kt_unwind_{fn_idx}")
+            };
+            let flags = if site.prompts.is_empty() { "0U" } else { "(uint32_t)KT_FRAME_FLAG_PROMPT" };
+            let pl_ty = format!("KtFr_{fn_idx}_{i}");
+            // ---- suspension
+            let _ = writeln!(self.out, "kt_ys_{i}: ;");
+            for claim_path in [true, false] {
+                let claim = match (&site.claim, claim_path) {
+                    (Some(c), true) => Some(c),
+                    (_, true) => continue,
+                    _ => None,
+                };
+                let pc = 2 * i + usize::from(claim.is_some());
+                if let Some((p, _, _)) = claim {
+                    let _ = writeln!(
+                        self.out,
+                        "    if (kt_yield_pending(kt_ctx, kt_v_{}, NULL, NULL)) {{",
+                        p.0
+                    );
+                } else {
+                    self.out.push_str("    {\n");
+                }
+                let _ = writeln!(
+                    self.out,
+                    "        KtContFrame *kt_yf = kt_cont_frame_new(kt_ctx, kt_resume_{fn_idx}, {unw}, kt_dropfr_{fn_idx}, UINT32_C({pc}), {flags}, (uint32_t)sizeof({pl_ty}));\n\
+                     \x20       {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_yf);\n\
+                     \x20       (void)kt_pl;"
+                );
+                for &v in &site.saved {
+                    let _ = writeln!(self.out, "        kt_pl->v{0} = kt_v_{0};", v.0);
+                    let keep = claim.is_some_and(|(_, _, live)| live.contains(&v));
+                    if keep {
+                        match self.saved_kind(fun, v) {
+                            SavedKind::OwnedRef => {
+                                let _ = writeln!(self.out, "        kt_retain(kt_ctx, kt_v_{});", v.0);
+                            }
+                            SavedKind::OwnedErased => {
+                                let _ = writeln!(self.out, "        kt_value_retain(kt_ctx, kt_v_{});", v.0);
+                            }
+                            SavedKind::OwnedDir => {
+                                return Err(vec![
+                                    "E_NATIVE_UNSUPPORTED: a directory handle live in a handler clause across a captured continuation".into(),
+                                ]);
+                            }
+                            SavedKind::Plain => {}
+                        }
+                    }
+                }
+                for &t in &site.tokens {
+                    let keep = claim.is_some_and(|(_, _, live)| live.contains(&t));
+                    if !keep {
+                        let _ = writeln!(
+                            self.out,
+                            "        kt_free_token(kt_ctx, kt_v_{0});\n        kt_v_{0} = NULL;",
+                            t.0
+                        );
+                    }
+                }
+                for &v in &site.foreign_prompts {
+                    let _ = writeln!(self.out, "        kt_pl->k{0} = kt_v_{0}->label_key;", v.0);
+                }
+                for (q, _) in site.prompts.iter().rev() {
+                    let target = claim.is_some_and(|(p, _, _)| p == q);
+                    let fsq = Self::fin_sites_on(fun, arm_site_map, *q);
+                    self.emit_suspend_prompt(fun, fn_idx, *q, target, fin_prompts, &fsq);
+                }
+                self.out.push_str("        kt_yield_push_frame(kt_ctx, kt_yf);\n");
+                if let Some((p, ab, _)) = claim {
+                    let _ = writeln!(
+                        self.out,
+                        "        if (kt_pl->ps{0}.occupied) {{\n\
+                         \x20           kt_ystate_{0} = kt_pl->ps{0}.state_slot;\n\
+                         \x20           kt_value_retain(kt_ctx, kt_ystate_{0});\n\
+                         \x20       }}\n\
+                         \x20       goto kt_bb_{ab};\n    }}",
+                        p.0
+                    );
+                } else {
+                    let _ = writeln!(self.out, "        return {zret};\n    }}");
+                }
+            }
+            // ---- resume (and unwind)
+            for claim_path in [false, true] {
+                if claim_path && site.claim.is_none() {
+                    continue;
+                }
+                let pc = 2 * i + usize::from(claim_path);
+                let _ = writeln!(
+                    self.out,
+                    "kt_rs_{pc}: {{\n\
+                     \x20   {pl_ty} *kt_pl = ({pl_ty} *)kt_cont_frame_payload(kt_rf);\n\
+                     \x20   (void)kt_pl;"
+                );
+                for &p in own_prompts {
+                    if self.prompt_caps_handler(fun, p).is_some() {
+                        let _ = writeln!(self.out, "    kt_v_{0} = &kt_p_{0}.p;", p.0);
+                    } else {
+                        let _ = writeln!(self.out, "    kt_v_{0} = &kt_p_{0};", p.0);
+                    }
+                }
+                if let Some(e) = site.entry_ev {
+                    let _ = writeln!(self.out, "    kt_v_{} = kt_rev;", e.0);
+                }
+                for &(b, ii) in &site.replay {
+                    let (outs, op, span) = &fun.blocks[b].insts[ii];
+                    let mut active = block_prompts[b].clone();
+                    for (_, op2, _) in &fun.blocks[b].insts[..ii] {
+                        match op2 {
+                            Op::PushPrompt { prompt, handler, .. } => active.push((*prompt, *handler)),
+                            Op::PopPrompt(_) => {
+                                active.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                    match op {
+                        Op::PushPrompt {
+                            prompt,
+                            outer_evidence,
+                            ..
+                        } => {
+                            let n = prompt.0;
+                            let _ = writeln!(
+                                self.out,
+                                "    kt_prompt_restore(kt_ctx, kt_v_{n}, &kt_pl->ps{n}, kt_v_{}, kt_rmulti == 1);",
+                                outer_evidence.0
+                            );
+                            if let Some((hid, reps)) = self.prompt_cap_reps(fun, *prompt) {
+                                for (j, r) in reps.iter().enumerate() {
+                                    let slot = format!("((KtPromptCaps_{} *)(void *)kt_v_{n})->c{j}", hid.0);
+                                    let _ = writeln!(self.out, "    {slot} = kt_pl->c{n}_{j};");
+                                    match r {
+                                        Rep::Ref(_) => {
+                                            let _ = writeln!(
+                                                self.out,
+                                                "    if (kt_rmulti == 1) {{\n        if ({slot} != NULL) {{\n            kt_retain(kt_ctx, (KtHeader *)(void *){slot});\n        }}\n    }} else {{\n        kt_pl->c{n}_{j} = NULL;\n    }}"
+                                            );
+                                        }
+                                        Rep::Erased => {
+                                            let _ = writeln!(
+                                                self.out,
+                                                "    if (kt_rmulti == 1) {{\n        kt_value_retain(kt_ctx, {slot});\n    }} else {{\n        kt_pl->c{n}_{j} = kt_unit();\n    }}"
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if claim_path && site.claim.as_ref().is_some_and(|(p, _, _)| p == prompt) {
+                                let _ = writeln!(
+                                    self.out,
+                                    "    if (kt_rmulti != 2) {{\n\
+                                     \x20       KtValue kt_nst = kt_unit();\n\
+                                     \x20       if (kt_cont_take_resume_state(kt_ctx, &kt_nst)) {{\n\
+                                     \x20           if (kt_v_{n}->occupied) {{\n\
+                                     \x20               kt_value_drop(kt_ctx, kt_v_{n}->state_slot);\n\
+                                     \x20           }}\n\
+                                     \x20           kt_v_{n}->state_slot = kt_nst;\n\
+                                     \x20           kt_v_{n}->occupied = 1U;\n\
+                                     \x20       }}\n\
+                                     \x20   }}"
+                                );
+                            }
+                        }
+                        _ => {
+                            let mut act = active.clone();
+                            self.emit_op(
+                                fun,
+                                fn_idx,
+                                b,
+                                ii,
+                                outs,
+                                op,
+                                span.0,
+                                arm_site_map,
+                                fin_prompts,
+                                &mut act,
+                            )?;
+                        }
+                    }
+                }
+                // Finalizer boxes, re-pointed at this frame's evidence and prompt.
+                for (q, _) in &site.prompts {
+                    if !fin_prompts.contains(q) {
+                        continue;
+                    }
+                    let n = q.0;
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_fin_box_{n} = kt_pl->b{n};\n\
+                         \x20   if (kt_fin_box_{n} != NULL) {{\n\
+                         \x20       if (kt_rmulti == 1) {{\n\
+                         \x20           kt_retain(kt_ctx, &kt_fin_box_{n}->hdr);\n\
+                         \x20       }} else {{\n\
+                         \x20           kt_pl->b{n} = NULL;\n\
+                         \x20       }}\n\
+                         \x20       kt_fin_arg_{n} = kt_fin_box_{n};\n\
+                         \x20       switch (kt_fin_box_{n}->pc) {{"
+                    );
+                    for s in Self::fin_sites_on(fun, arm_site_map, *q) {
+                        let _ = writeln!(
+                            self.out,
+                            "        case {s}U: {{\n\
+                             \x20           KtFinBox_{fn_idx}_{s} *kt_fbp = (KtFinBox_{fn_idx}_{s} *)kt_cont_frame_payload(kt_fin_box_{n});\n\
+                             \x20           (void)kt_fbp;\n\
+                             \x20           kt_fin_fn_{n} = kt_finbox_tramp_{fn_idx}_{s};"
+                        );
+                        let fsite = fin_sites.iter().find(|f| f.id == s).unwrap();
+                        for (ai, a) in fsite.args.iter().enumerate() {
+                            if matches!(fun.vals[a.index()].rep, Rep::Evidence | Rep::Prompt) {
+                                let _ = writeln!(self.out, "            kt_fbp->env.a{ai} = kt_v_{};", a.0);
+                            }
+                        }
+                        self.out.push_str("            break;\n        }\n");
+                    }
+                    self.out.push_str("        default: break;\n        }\n    }\n");
+                }
+                let ev_arg = site
+                    .ev_arg
+                    .map(|e| format!("kt_v_{}", e.0))
+                    .unwrap_or_else(|| "(KtEvidence)NULL".to_string());
+                if !site.prompts.is_empty() {
+                    // Unwind: the inner chain first, then this frame's
+                    // finally clauses, innermost first, each prompt popped.
+                    let _ = writeln!(
+                        self.out,
+                        "    if (kt_rmulti == 2) {{\n        kt_cont_unwind_lifo(kt_ctx, kt_rf->next, {ev_arg});"
+                    );
+                    let span = fun.blocks[site.block].end.1 .0;
+                    for qi in (0..site.prompts.len()).rev() {
+                        let q = site.prompts[qi].0;
+                        if fin_prompts.contains(&q) {
+                            let mut act = site.prompts[..=qi].to_vec();
+                            self.emit_op(
+                                fun,
+                                fn_idx,
+                                site.block,
+                                0,
+                                &[],
+                                &Op::RunFinally(q),
+                                span,
+                                arm_site_map,
+                                fin_prompts,
+                                &mut act,
+                            )?;
+                        }
+                        let mut act = site.prompts[..=qi].to_vec();
+                        self.emit_op(
+                            fun,
+                            fn_idx,
+                            site.block,
+                            0,
+                            &[],
+                            &Op::PopPrompt(q),
+                            span,
+                            arm_site_map,
+                            fin_prompts,
+                            &mut act,
+                        )?;
+                    }
+                    let _ = writeln!(self.out, "        return {zret};\n    }}");
+                }
+                for &v in &site.saved {
+                    let n = v.0;
+                    match self.saved_kind(fun, v) {
+                        SavedKind::Plain => {
+                            let _ = writeln!(self.out, "    kt_v_{n} = kt_pl->v{n};");
+                        }
+                        SavedKind::OwnedRef => {
+                            let _ = writeln!(
+                                self.out,
+                                "    kt_v_{n} = kt_pl->v{n};\n    if (kt_rmulti == 1) {{\n        kt_retain(kt_ctx, kt_v_{n});\n    }} else {{\n        kt_pl->v{n} = NULL;\n    }}"
+                            );
+                        }
+                        SavedKind::OwnedErased => {
+                            let _ = writeln!(
+                                self.out,
+                                "    kt_v_{n} = kt_pl->v{n};\n    if (kt_rmulti == 1) {{\n        kt_value_retain(kt_ctx, kt_v_{n});\n    }} else {{\n        kt_pl->v{n} = kt_unit();\n    }}"
+                            );
+                        }
+                        SavedKind::OwnedDir => {
+                            let _ = writeln!(
+                                self.out,
+                                "    if (kt_rmulti == 1) {{\n        kt_trap(kt_ctx, KT_ERR_CONT_CONSUMED, 0U, \"a directory handle cannot be resumed twice\");\n    }}\n    kt_v_{n} = kt_pl->v{n};\n    kt_pl->v{n} = NULL;"
+                            );
+                        }
+                    }
+                }
+                for &t in &site.tokens {
+                    let _ = writeln!(self.out, "    kt_v_{} = NULL;", t.0);
+                }
+                for &v in &site.foreign_prompts {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{0} = kt_prompt_find(kt_ctx, kt_pl->k{0}, (size_t)0U);\n    if (KT_UNLIKELY(kt_v_{0} == NULL)) {{\n        kt_trap(kt_ctx, KT_ERR_CONT_EXPIRED, 0U, \"a resumed continuation lost a handler it names\");\n    }}",
+                        v.0
+                    );
+                }
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n        KtValue kt_r = kt_cont_frame_resume(kt_ctx, kt_rf->next, {ev_arg}, NULL, kt_rv, kt_rmulti);\n        if (KT_LIKELY(kt_ctx->status == K_OK)) {{"
+                );
+                match site.invoke_result {
+                    Some(rep) => {
+                        self.emit_kt_value_guard(rep, "kt_r", "resumed call result type/descriptor mismatch")?;
+                        let cty = self.c_type(rep);
+                        self.emit_consuming_unpack(&cty, "kt_ru", rep, "kt_r", "            ")?;
+                        let _ = writeln!(self.out, "            kt_sr_{i} = kt_ru;");
+                    }
+                    None => {
+                        let _ = writeln!(self.out, "            kt_pv_{i} = kt_r;");
+                    }
+                }
+                let _ = writeln!(self.out, "        }}\n        goto kt_sp_{i};\n    }}\n}}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The frame site index of the terminator being emitted, if any.
+    fn frame_site(&self) -> Option<usize> {
+        self.frames
+            .as_ref()
+            .and_then(|(_, ff)| ff.site_of_block.get(&self.cur_block).copied())
+    }
+
+    /// The wrapper with the plain ABI, the resume, unwind and drop functions
+    /// of a frame function.
+    fn emit_frame_fns(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        cname: &str,
+        impl_name: &str,
+        plain_params: &str,
+        ff: &FrameFn,
+    ) -> Result<(), Vec<String>> {
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let ret = self.c_type(sig.result.rep);
+        let entry = &fun.blocks[fun.entry.index()].params;
+        let pass: Vec<String> = entry.iter().map(|p| format!("kt_v_{}", p.0)).collect();
+        let zeros: Vec<String> = entry
+            .iter()
+            .map(|p| self.zero_expr(fun.vals[p.index()].rep))
+            .collect();
+        let pass_s: String = pass.iter().map(|s| format!(", {s}")).collect();
+        let zeros_s: String = zeros.iter().map(|s| format!(", {s}")).collect();
+        let _ = writeln!(
+            self.out,
+            "KT_MAYBE_UNUSED static {ret} {cname}({plain_params}) {{\n    return {impl_name}(kt_ctx{pass_s}, NULL, (KtEvidence)NULL, kt_unit(), 0);\n}}"
+        );
+        let packed = self.pack_kt_value_expr(sig.result.rep, "kt_res")?;
+        let _ = writeln!(
+            self.out,
+            "KT_MAYBE_UNUSED static KtValue kt_resume_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev, KtPrompt *kt_p, KtValue kt_v, int kt_multi) {{\n\
+             \x20   (void)kt_p;\n\
+             \x20   {ret} kt_res = {impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_v, kt_multi ? 1 : 0);\n\
+             \x20   if (kt_ctx->status != K_OK) {{\n        (void)kt_res;\n        return kt_unit();\n    }}\n\
+             \x20   return {packed};\n}}\n\
+             KT_MAYBE_UNUSED static void kt_unwind_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f, KtEvidence kt_ev) {{\n\
+             \x20   (void){impl_name}(kt_ctx{zeros_s}, kt_f, kt_ev, kt_unit(), 2);\n}}\n\
+             KT_MAYBE_UNUSED static void kt_dropfr_{fn_idx}(KtCtx *kt_ctx, KtContFrame *kt_f) {{\n\
+             \x20   (void)kt_ctx;\n\
+             \x20   switch (kt_f->pc >> 1) {{"
+        );
+        for (i, site) in ff.sites.iter().enumerate() {
+            let _ = writeln!(
+                self.out,
+                "    case {i}U: {{\n        KtFr_{fn_idx}_{i} *kt_pl = (KtFr_{fn_idx}_{i} *)kt_cont_frame_payload(kt_f);\n        (void)kt_pl;"
+            );
+            for &v in &site.saved {
+                let n = v.0;
+                match self.saved_kind(fun, v) {
+                    SavedKind::OwnedRef => {
+                        let _ = writeln!(
+                            self.out,
+                            "        if (kt_pl->v{n} != NULL) {{\n            kt_drop(kt_ctx, kt_pl->v{n});\n        }}"
+                        );
+                    }
+                    SavedKind::OwnedDir => {
+                        let _ = writeln!(
+                            self.out,
+                            "        if (kt_pl->v{n} != NULL) {{\n            kt_dir_close(kt_ctx, (KtDir *)(void *)kt_pl->v{n});\n        }}"
+                        );
+                    }
+                    SavedKind::OwnedErased => {
+                        let _ = writeln!(self.out, "        kt_value_drop(kt_ctx, kt_pl->v{n});");
+                    }
+                    SavedKind::Plain => {}
+                }
+            }
+            for &(p, _) in &site.prompts {
+                let n = p.0;
+                let _ = writeln!(self.out, "        kt_prompt_saved_drop(kt_ctx, &kt_pl->ps{n});");
+                if let Some((_, reps)) = self.prompt_cap_reps(fun, p) {
+                    for (j, r) in reps.iter().enumerate() {
+                        match r {
+                            Rep::Ref(_) => {
+                                let _ = writeln!(
+                                    self.out,
+                                    "        if (kt_pl->c{n}_{j} != NULL) {{\n            kt_drop(kt_ctx, (KtHeader *)(void *)kt_pl->c{n}_{j});\n        }}"
+                                );
+                            }
+                            Rep::Erased => {
+                                let _ = writeln!(self.out, "        kt_value_drop(kt_ctx, kt_pl->c{n}_{j});");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let _ = writeln!(
+                    self.out,
+                    "        if (kt_pl->b{n} != NULL) {{\n            kt_drop(kt_ctx, &kt_pl->b{n}->hdr);\n        }}"
+                );
+            }
+            self.out.push_str("        break;\n    }\n");
+        }
+        self.out.push_str("    default: break;\n    }\n}\n\n");
+        Ok(())
+    }
+}
+
+/// v0.3 continuations: one call site of a frame function where a yield can
+/// pass (an `Invoke` or a `Perform`). A yield there saves the site's frame:
+/// the values live across the call, the prompts pushed in this function, and
+/// how to rebuild the evidence the rest of the function runs under.
+struct FrameSite {
+    block: usize,
+    /// `Invoke` (the callee's result rep) or `Perform` (`None`).
+    invoke_result: Option<Rep>,
+    /// Values saved in the frame (live across the call; never evidence,
+    /// this function's own prompts or reuse tokens).
+    saved: Vec<V>,
+    /// Reuse tokens live across the call: freed at suspension.
+    tokens: Vec<V>,
+    /// Prompt values of callers live across the call: re-found by label key.
+    foreign_prompts: Vec<V>,
+    /// Prompts active at the call, outermost first.
+    prompts: Vec<(V, HandlerId)>,
+    /// The handler prompt (outermost here) whose yields this function claims,
+    /// the block that claims them, and the values live there.
+    claim: Option<(V, usize, BTreeSet<V>)>,
+    /// Evidence the call hands its callee.
+    ev_arg: Option<V>,
+    /// Evidence definitions and prompt pushes replayed on resume, in program order.
+    replay: Vec<(usize, usize)>,
+    /// The entry evidence parameter (rebound to the resume evidence).
+    entry_ev: Option<V>,
+}
+
+/// The yield sites of a frame function.
+struct FrameFn {
+    sites: Vec<FrameSite>,
+    site_of_block: BTreeMap<usize, usize>,
+}
+
+/// Is `fun` a frame function: in a program that claims yields, one that may
+/// see a yield pass through one of its calls?
+fn needs_frames(lir: &Lir, fun: &Fun) -> bool {
+    // A function suspends when a yield can pass through it: either it can
+    // abort (the yield escapes to a caller's handler) or it claims yields of
+    // its own prompt (a handler whose `abort` status is fully discharged
+    // still captures its own body's frame into the continuation).
+    (lir.sigs[fun.sig.index()].status.abort
+        || fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })))
+        && fun
+            .blocks
+            .iter()
+            .any(|b| matches!(b.end.0, Term::Invoke { .. } | Term::Perform { .. }))
+}
+
+fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<FrameFn, Vec<String>> {
+    use crate::lower_lir::{lir_op_uses, lir_term_uses};
+    let n = fun.blocks.len();
+    // Liveness at block entry.
+    let mut live_in: Vec<BTreeSet<V>> = vec![BTreeSet::new(); n];
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let blk = &fun.blocks[bi];
+            let mut live = BTreeSet::new();
+            for s in term_succs(&blk.end.0) {
+                let sb = &fun.blocks[s.index()];
+                live.extend(live_in[s.index()].iter().filter(|v| !sb.params.contains(v)));
+            }
+            live.extend(lir_term_uses(&blk.end.0));
+            for (outs, op, _) in blk.insts.iter().rev() {
+                for o in outs {
+                    live.remove(o);
+                }
+                live.extend(lir_op_uses(op));
+            }
+            for p in &blk.params {
+                live.remove(p);
+            }
+            if live != live_in[bi] {
+                live_in[bi] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Definitions: Err((block, param index)) or Ok((block, inst)).
+    let mut defs: BTreeMap<V, Result<(usize, usize), (usize, usize)>> = BTreeMap::new();
+    for (bi, blk) in fun.blocks.iter().enumerate() {
+        for (pi, p) in blk.params.iter().enumerate() {
+            defs.insert(*p, Err((bi, pi)));
+        }
+        for (ii, (outs, _, _)) in blk.insts.iter().enumerate() {
+            for o in outs {
+                defs.insert(*o, Ok((bi, ii)));
+            }
+        }
+    }
+    // Reverse postorder (a dominator precedes what it dominates).
+    let mut rpo_ix = vec![usize::MAX; n];
+    {
+        let mut post = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack = vec![(fun.entry.index(), 0usize)];
+        seen[fun.entry.index()] = true;
+        while let Some((b, i)) = stack.pop() {
+            let succs = term_succs(&fun.blocks[b].end.0);
+            if i < succs.len() {
+                stack.push((b, i + 1));
+                let s = succs[i].index();
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                post.push(b);
+            }
+        }
+        for (k, b) in post.iter().rev().enumerate() {
+            rpo_ix[*b] = k;
+        }
+    }
+    let block_prompts = compute_block_prompts(fun);
+    let mut push_site: BTreeMap<V, (usize, usize)> = BTreeMap::new();
+    let mut arm_ev: BTreeMap<V, Vec<V>> = BTreeMap::new();
+    for (bi, blk) in fun.blocks.iter().enumerate() {
+        for (ii, (_, op, _)) in blk.insts.iter().enumerate() {
+            match op {
+                Op::PushPrompt { prompt, .. } => {
+                    push_site.insert(*prompt, (bi, ii));
+                }
+                Op::ArmFinally(p, _, args) => {
+                    arm_ev.entry(*p).or_default().extend(
+                        args.iter().filter(|a| fun.vals[a.index()].rep == Rep::Evidence),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut claims: BTreeMap<V, usize> = BTreeMap::new();
+    for (bi, blk) in fun.blocks.iter().enumerate() {
+        if let Term::ClaimYield { prompt, .. } = &blk.end.0 {
+            claims.insert(*prompt, bi);
+        }
+    }
+    let mut out = FrameFn {
+        sites: Vec::new(),
+        site_of_block: BTreeMap::new(),
+    };
+    for (bi, blk) in fun.blocks.iter().enumerate() {
+        let (invoke_result, call_args): (Option<Rep>, &[V]) = match &blk.end.0 {
+            Term::Invoke { callee, args, .. } => {
+                let sig = match callee {
+                    Target::Direct(s) => lir.sigs[lir.funcs[s].sig.index()].clone(),
+                    Target::Extern(s) => lir.sigs[lir.externs[s].index()].clone(),
+                    Target::Indirect(_, s) | Target::Closure(_, s) => lir.sigs[s.index()].clone(),
+                    Target::Prim(p) => match primitive(*p) {
+                        Some(pr) => pr.sig,
+                        None => return Err(vec![format!("unknown primitive {p:?}")]),
+                    },
+                };
+                (Some(sig.result.rep), args.as_slice())
+            }
+            Term::Perform { .. } => (None, &[]),
+            _ => continue,
+        };
+        if rpo_ix[bi] == usize::MAX {
+            continue;
+        }
+        let mut prompts = block_prompts[bi].clone();
+        for (_, op, _) in &blk.insts {
+            match op {
+                Op::PushPrompt { prompt, handler, .. } => prompts.push((*prompt, *handler)),
+                Op::PopPrompt(_) => {
+                    prompts.pop();
+                }
+                _ => {}
+            }
+        }
+        let mut across = BTreeSet::new();
+        for e in term_edges(&blk.end.0) {
+            let sb = &fun.blocks[e.0.index()];
+            across.extend(live_in[e.0.index()].iter().filter(|v| !sb.params.contains(v)));
+            across.extend(e.1.iter().copied());
+        }
+        let mut site = FrameSite {
+            block: bi,
+            invoke_result,
+            saved: Vec::new(),
+            tokens: Vec::new(),
+            foreign_prompts: Vec::new(),
+            prompts: prompts.clone(),
+            claim: None,
+            ev_arg: call_args
+                .iter()
+                .copied()
+                .find(|a| fun.vals[a.index()].rep == Rep::Evidence),
+            replay: Vec::new(),
+            entry_ev: None,
+        };
+        let mut ev_needed: Vec<V> = Vec::new();
+        for &v in &across {
+            match fun.vals[v.index()].rep {
+                Rep::Evidence => ev_needed.push(v),
+                Rep::Prompt if own_prompts.contains(&v) => {}
+                Rep::Prompt => site.foreign_prompts.push(v),
+                Rep::Token(_) => site.tokens.push(v),
+                _ => site.saved.push(v),
+            }
+        }
+        ev_needed.extend(site.ev_arg);
+        let mut replay: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+        for &(p, _) in &prompts {
+            let Some(&(pb, pi)) = push_site.get(&p) else {
+                return Err(vec![format!(
+                    "E_NATIVE_UNSUPPORTED: prompt {p:?} live across a suspension has no push in its function"
+                )]);
+            };
+            replay.insert((rpo_ix[pb], pb, pi));
+            if let Op::PushPrompt { outer_evidence, .. } = &fun.blocks[pb].insts[pi].1 {
+                ev_needed.push(*outer_evidence);
+            }
+            ev_needed.extend(arm_ev.get(&p).into_iter().flatten().copied());
+        }
+        let mut seen_ev = BTreeSet::new();
+        while let Some(ev) = ev_needed.pop() {
+            if !seen_ev.insert(ev) {
+                continue;
+            }
+            match defs.get(&ev) {
+                Some(Err((pb, _))) if *pb == fun.entry.index() => {
+                    if site.entry_ev.is_some_and(|e| e != ev) {
+                        return Err(vec![
+                            "E_NATIVE_UNSUPPORTED: a function with two evidence parameters live across a suspension"
+                                .into(),
+                        ]);
+                    }
+                    site.entry_ev = Some(ev);
+                }
+                Some(Ok((db, di))) => {
+                    match &fun.blocks[*db].insts[*di].1 {
+                        Op::Mask(src, _) | Op::MaskBehind(src, _, _) | Op::DupEvidence(src, _) => {
+                            ev_needed.push(*src);
+                        }
+                        Op::Call(Target::Prim(p), _) if *p == ROOT_EVIDENCE => {}
+                        other => {
+                            return Err(vec![format!(
+                                "E_NATIVE_UNSUPPORTED: evidence defined by {other:?} live across a suspension"
+                            )]);
+                        }
+                    }
+                    replay.insert((rpo_ix[*db], *db, *di));
+                }
+                _ => {
+                    return Err(vec![
+                        "E_NATIVE_UNSUPPORTED: evidence joined at a block parameter live across a suspension"
+                            .into(),
+                    ]);
+                }
+            }
+        }
+        site.replay = replay.into_iter().map(|(_, b, i)| (b, i)).collect();
+        if let Some(&(p0, _)) = prompts.first() {
+            if let Some(&cb) = claims.get(&p0) {
+                site.claim = Some((p0, cb, live_in[cb].clone()));
+            }
+        }
+        for (depth, (p, _)) in prompts.iter().enumerate() {
+            if depth > 0 && claims.contains_key(p) {
+                return Err(vec![
+                    "E_NATIVE_UNSUPPORTED: a yield-claiming handler nested inside another prompt of its function"
+                        .into(),
+                ]);
+            }
+        }
+        out.site_of_block.insert(bi, out.sites.len());
+        out.sites.push(site);
+    }
+    Ok(out)
+}
+
+/// Every successor block of a terminator.
+fn term_succs(t: &Term) -> Vec<B> {
+    match t {
+        Term::Jump(e) => vec![e.0],
+        Term::Branch(_, a, b) => vec![a.0, b.0],
+        Term::ClaimAbort {
+            matched, unmatched, ..
+        }
+        | Term::GuardDescriptor {
+            matched, unmatched, ..
+        } => vec![matched.0, unmatched.0],
+        Term::Switch(_, arms, def) => arms
+            .iter()
+            .map(|(_, e)| e.0)
+            .chain(std::iter::once(def.0))
+            .collect(),
+        Term::Invoke {
+            ok, abort, suspend, ..
+        } => std::iter::once(ok.0)
+            .chain(std::iter::once(abort.0))
+            .chain(suspend.iter().map(|s| s.edge.0))
+            .collect(),
+        Term::Perform { ok, abort, .. } => vec![ok.0, abort.0],
+        Term::ClaimYield {
+            arms, unmatched, ..
+        } => arms
+            .iter()
+            .map(|(_, _, e)| e.0)
+            .chain(std::iter::once(unmatched.0))
+            .collect(),
+        Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
+    }
+}
+
+/// Every edge (with its arguments) of a terminator.
+fn term_edges(t: &Term) -> Vec<&Edge> {
+    match t {
+        Term::Jump(e) => vec![e],
+        Term::Branch(_, a, b) => vec![a, b],
+        Term::ClaimAbort {
+            matched, unmatched, ..
+        }
+        | Term::GuardDescriptor {
+            matched, unmatched, ..
+        } => vec![matched, unmatched],
+        Term::Switch(_, arms, def) => arms.iter().map(|(_, e)| e).chain(std::iter::once(def)).collect(),
+        Term::Invoke {
+            ok, abort, suspend, ..
+        } => std::iter::once(ok)
+            .chain(std::iter::once(abort))
+            .chain(suspend.iter().map(|s| &s.edge))
+            .collect(),
+        Term::Perform { ok, abort, .. } => vec![ok, abort],
+        Term::ClaimYield {
+            arms, unmatched, ..
+        } => arms.iter().map(|(_, _, e)| e).chain(std::iter::once(unmatched)).collect(),
+        Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
+    }
+}
+
 /// Compute the statically-known active `(prompt_var, HandlerId)` stack at the entry
 /// of each basic block (verified identical across CFG joins by `verify_lir`).
 fn compute_block_prompts(fun: &Fun) -> Vec<Vec<(V, HandlerId)>> {
@@ -5020,32 +6341,22 @@ fn compute_block_prompts(fun: &Fun) -> Vec<Vec<(V, HandlerId)>> {
                 _ => {}
             }
         }
-        let succs: Vec<B> = match &block.end.0 {
-            Term::Jump(e) => vec![e.0],
-            Term::Branch(_, a, b) => vec![a.0, b.0],
-            Term::ClaimAbort {
-                matched, unmatched, ..
-            }
-            | Term::GuardDescriptor {
-                matched, unmatched, ..
-            } => vec![matched.0, unmatched.0],
-            Term::Switch(_, arms, def) => arms
+        // A claimed yield leaves its prompt in the continuation.
+        let mut claimed = prompts.clone();
+        claimed.pop();
+        let succs: Vec<(B, &Vec<(V, HandlerId)>)> = match &block.end.0 {
+            Term::ClaimYield {
+                arms, unmatched, ..
+            } => arms
                 .iter()
-                .map(|(_, e)| e.0)
-                .chain(std::iter::once(def.0))
+                .map(|(_, _, e)| (e.0, &claimed))
+                .chain(std::iter::once((unmatched.0, &prompts)))
                 .collect(),
-            Term::Invoke {
-                ok, abort, suspend, ..
-            } => std::iter::once(ok.0)
-                .chain(std::iter::once(abort.0))
-                .chain(suspend.iter().map(|s| s.edge.0))
-                .collect(),
-            Term::Perform { ok, abort, .. } => vec![ok.0, abort.0],
-            Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
+            t => term_succs(t).into_iter().map(|b| (b, &prompts)).collect(),
         };
-        for dst in succs {
+        for (dst, ps) in succs {
             if entry_prompts[dst.index()].is_none() {
-                entry_prompts[dst.index()] = Some(prompts.clone());
+                entry_prompts[dst.index()] = Some(ps.clone());
                 q.push_back(dst);
             }
         }

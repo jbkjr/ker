@@ -1656,7 +1656,7 @@ static void trace_add(V3Trace *t,int x) { assert(t->n<32); t->v[t->n++]=x; }
 enum { V3_LBL_DIST=0x3100, V3_OP_FLIP=1, V3_OP_REJECT=2 };
 typedef struct { int64_t rain, sprinkler; } SprinklerLocals;
 static KtValue sprinkler_step(KtCtx *c,uint32_t pc,SprinklerLocals l,KtValue v);
-static KtValue sprinkler_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+static KtValue sprinkler_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
     (void)is_multi; /* scalar locals only: nothing to retain on replay */
     assert(!f->next);
     SprinklerLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
@@ -1695,8 +1695,8 @@ static V3Dist v3_enumerate(KtCtx *c,KtPrompt *p,KtValue out) {
     V3Dist r={0.0,0.0};
     if (op==V3_OP_FLIP) {
         double prob=arg[0].u.f;
-        V3Dist r1=v3_enumerate(c,p,kt_cont_resume(c,k,kt_int(1)));
-        V3Dist r0=v3_enumerate(c,p,kt_cont_resume(c,k,kt_int(0)));
+        V3Dist r1=v3_enumerate(c,p,kt_cont_resume(c,k,NULL,kt_int(1)));
+        V3Dist r0=v3_enumerate(c,p,kt_cont_resume(c,k,NULL,kt_int(0)));
         r=(V3Dist){prob*r1.hit+(1.0-prob)*r0.hit,prob*r1.mass+(1.0-prob)*r0.mass};
     } else assert(op==V3_OP_REJECT && !k->frames);
     kt_drop(c,&k->hdr);
@@ -1726,7 +1726,7 @@ static void var_frame_drop(KtCtx *c,KtContFrame *f) {
 /* After `choose()`: `x[0] += 1` on the captured local array x, then
  * `y[0] += 1` on the outer var y (the state of an enclosing var prompt, not
  * part of the continuation). Answers x[0]*10 + y[0]. */
-static KtValue var_many_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+static KtValue var_many_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
     (void)v; assert(!f->next);
     KtValue xv; memcpy(&xv,kt_cont_frame_payload(f),sizeof xv);
     KtStorage *x=(KtStorage *)xv.u.p;
@@ -1762,8 +1762,8 @@ static void v3_var_many_test(void) {
     KtCont *k=var_many_capture(c,&pm,KT_CONT_MULTI,&x);
     assert(k && k->mode==KT_CONT_MULTI && k->state==KT_CONT_ACTIVE && pm.active_conts==k);
     assert(kt_ctx_owns_header(c,&k->hdr) && kt_ctx_owns_header(c,&k->frames->hdr));
-    KtValue b1=kt_cont_resume(c,k,kt_unit());
-    KtValue b2=kt_cont_resume(c,k,kt_unit());
+    KtValue b1=kt_cont_resume(c,k,NULL,kt_unit());
+    KtValue b2=kt_cont_resume(c,k,NULL,kt_unit());
     /* local x: (1, 1), each branch on its own copy; outer y: (1, 2), shared */
     assert(b1.u.i==11 && b2.u.i==12);
     assert(kt_array_get_i64(c,x,0)==0 && kt_unique(&x->h) && kt_unique(&k->frames->hdr));
@@ -1777,7 +1777,7 @@ static void v3_var_many_test(void) {
     k=var_many_capture(c,&pm,KT_CONT_ONESHOT,&x);
     KtContFrame *fr=k->frames;
     KtStats before=kt_stats(c);
-    KtValue b3=kt_cont_resume(c,k,kt_unit());
+    KtValue b3=kt_cont_resume(c,k,NULL,kt_unit());
     KtStats after=kt_stats(c);
     assert(b3.u.i==13 && after.allocations==before.allocations); /* 0 copies */
     assert(k->state==KT_CONT_CONSUMED && !k->frames && !pm.active_conts);
@@ -1793,7 +1793,7 @@ static void v3_var_many_test(void) {
 }
 
 /* ---- 3. Aliased one-shot (rc == 2) still resumes at most once ---------- */
-static KtValue add10_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+static KtValue add10_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
     (void)c; (void)is_multi; assert(!f->next);
     return kt_int(v.u.i+10);
 }
@@ -1805,10 +1805,10 @@ static void oneshot_alias_entry(KtCtx *c,void *arg) {
     KtCont *k=kt_yield_claim(c,&p,KT_CONT_ONESHOT,NULL,NULL,0);
     kt_retain(c,&k->hdr);
     assert(rc_of(&k->hdr)==2);
-    assert(kt_cont_resume(c,k,kt_int(32)).u.i==42);
+    assert(kt_cont_resume(c,k,NULL,kt_int(32)).u.i==42);
     assert(k->state==KT_CONT_CONSUMED && !k->linked && !k->frames && rc_of(&k->hdr)==2);
     *stage=1;
-    (void)kt_cont_resume(c,k,kt_int(99)); /* traps KT_ERR_CONT_CONSUMED */
+    (void)kt_cont_resume(c,k,NULL,kt_int(99)); /* traps KT_ERR_CONT_CONSUMED */
     *stage=2;
 }
 static void v3_oneshot_alias_test(void) {
@@ -1820,13 +1820,13 @@ static void v3_oneshot_alias_test(void) {
 
 /* ---- 4. Eager LIFO finally on prompt exit, ABA guard, fatal-trap rule --- */
 typedef struct { V3Trace *trace; KtPrompt *top; int64_t tag; } FinLocals;
-static void fin_hook(KtCtx *c,KtContFrame *f) {
+static void fin_hook(KtCtx *c,KtContFrame *f,KtEvidence rev) { (void)rev;
     FinLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
     assert(c->status==K_OK && c->prompts==l.top); /* the exiting prompt is still live */
     trace_add(l.trace,(int)l.tag);
 }
-static KtValue fin_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
-    v=kt_cont_frame_resume(c,f->next,v,is_multi);
+static KtValue fin_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
+    v=kt_cont_frame_resume(c,f->next,rev,rp,v,is_multi);
     if (c->status!=K_OK) return v;
     FinLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
     return kt_int(v.u.i+l.tag);
@@ -1847,14 +1847,14 @@ static void aba_entry(KtCtx *c,void *arg) {
     KtPrompt p; kt_prompt_push(c,&p,0x3401,NULL,kt_unit(),NULL);
     int64_t tags[]={1};
     KtCont *k=fin_capture(c,&p,KT_CONT_ONESHOT,t,tags,1);
-    assert(kt_cont_resume(c,k,kt_int(5)).u.i==6 && t->n==0); /* resumed, not unwound */
+    assert(kt_cont_resume(c,k,NULL,kt_int(5)).u.i==6 && t->n==0); /* resumed, not unwound */
     uint64_t old_gen=p.generation;
     kt_prompt_pop(c,&p);
     kt_prompt_push(c,&p,0x3401,NULL,kt_unit(),NULL); /* same address, new generation */
     assert(k->prompt==&p && k->prompt_generation==old_gen && p.generation!=old_gen);
     assert(!kt_prompt_is_live(c,&p,old_gen) && kt_prompt_is_live(c,&p,p.generation));
     trace_add(t,100);
-    (void)kt_cont_resume(c,k,kt_int(1)); /* traps KT_ERR_CONT_EXPIRED */
+    (void)kt_cont_resume(c,k,NULL,kt_int(1)); /* traps KT_ERR_CONT_EXPIRED */
     trace_add(t,200);
 }
 static void unwound_entry(KtCtx *c,void *arg) {
@@ -1864,7 +1864,7 @@ static void unwound_entry(KtCtx *c,void *arg) {
     KtCont *k=fin_capture(c,&p,KT_CONT_MULTI,t,tags,1);
     kt_cont_unwind(c,k);
     assert(k->state==KT_CONT_UNWOUND && !k->prompt && !k->linked && t->n==1);
-    (void)kt_cont_resume(c,k,kt_int(0)); /* traps KT_ERR_CONT_EXPIRED */
+    (void)kt_cont_resume(c,k,NULL,kt_int(0)); /* traps KT_ERR_CONT_EXPIRED */
     trace_add(t,200);
 }
 static void fatal_trap_entry(KtCtx *c,void *arg) {
@@ -1928,21 +1928,21 @@ static void v3_perform_log(KtCtx *c,V3Trace *t) {
 }
 typedef struct { V3Trace *trace; } InnermostLocals;
 typedef struct { KtPromptSaved saved; V3Trace *trace; } InnerHandlerLocals;
-static void innermost_finally(KtCtx *c,KtContFrame *f) {
+static void innermost_finally(KtCtx *c,KtContFrame *f,KtEvidence rev) { (void)rev;
     InnermostLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
     v3_perform_log(c,l.trace); /* must reach InnerHandler, not the outer Log handler */
 }
-static KtValue innermost_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+static KtValue innermost_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
     (void)is_multi; assert(!f->next);
     InnermostLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
     v3_perform_log(c,l.trace);
     return kt_int(v.u.i+1);
 }
-static void inner_handler_unwind(KtCtx *c,KtContFrame *f) {
+static void inner_handler_unwind(KtCtx *c,KtContFrame *f,KtEvidence rev) { (void)rev;
     InnerHandlerLocals *l=kt_cont_frame_payload(f);
     KtPrompt inner;
     kt_prompt_restore(c,&inner,&l->saved,NULL,0); /* reinstall the suspended handler */
-    kt_cont_unwind_lifo(c,f->next);              /* its body's finally runs under it */
+    kt_cont_unwind_lifo(c,f->next,rev);              /* its body's finally runs under it */
     assert(c->status==K_OK && c->prompts==&inner);
     KtValue st=kt_prompt_take(c,&inner);
     trace_add(l->trace,(int)st.u.i);
@@ -1952,11 +1952,11 @@ static void inner_handler_unwind(KtCtx *c,KtContFrame *f) {
     trace_add(l->trace,-1); /* InnerHandler's own finally, under the outer stack */
     v3_perform_log(c,l->trace);
 }
-static KtValue inner_handler_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+static KtValue inner_handler_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) { (void)rev; (void)rp;
     InnerHandlerLocals *l=kt_cont_frame_payload(f);
     KtPrompt inner;
     kt_prompt_restore(c,&inner,&l->saved,NULL,is_multi);
-    KtValue r=kt_cont_frame_resume(c,f->next,v,is_multi);
+    KtValue r=kt_cont_frame_resume(c,f->next,rev,rp,v,is_multi);
     assert(c->status==K_OK && c->prompts==&inner);
     kt_prompt_pop(c,&inner);
     return r;
@@ -2012,7 +2012,7 @@ static void v3_fable_b1_test(void) {
     kt_prompt_push(c,&outer,V3_LBL_Y,NULL,kt_unit(),NULL);
     inner_handler_body(c,&t);
     k=kt_yield_claim(c,&outer,KT_CONT_ONESHOT,NULL,NULL,0);
-    assert(kt_cont_resume(c,k,kt_int(41)).u.i==42);
+    assert(kt_cont_resume(c,k,NULL,kt_int(41)).u.i==42);
     assert(c->prompts==&outer && t.n==1 && t.v[0]==2000);
     kt_drop(c,&k->hdr);
     kt_prompt_pop(c,&outer);
@@ -2024,7 +2024,7 @@ static void v3_fable_b1_test(void) {
 
 /* ---- 6. An abort raised in a suspended finally replaces the one in flight */
 typedef struct { V3Trace *trace; KtPrompt *abort_to; int64_t tag; } AbortFinLocals;
-static void abort_fin(KtCtx *c,KtContFrame *f) {
+static void abort_fin(KtCtx *c,KtContFrame *f,KtEvidence rev) { (void)rev;
     AbortFinLocals l; memcpy(&l,kt_cont_frame_payload(f),sizeof l);
     assert(c->status==K_OK); /* a finally starts with no abort in flight */
     trace_add(l.trace,(int)l.tag);
@@ -2153,6 +2153,120 @@ static void v3_tco_test(void) {
     puts("PASS v0.3 KtTailBounce: 2M-step mutual + 2M-step indirect closure tail calls in O(1) C stack (0 leaks)");
 }
 
+/* ---- Wave 3-2A: detached continuations, clause end, resume state -------- */
+static V3Trace w2_trace;
+static KtValue w2_add_resume(KtCtx *c,KtContFrame *f,KtEvidence rev,KtPrompt *rp,KtValue v,int is_multi) {
+    (void)rev; (void)rp; (void)is_multi; assert(!f->next);
+    KtValue st=kt_unit();
+    int64_t extra=kt_cont_take_resume_state(c,&st)?st.u.i:0;
+    return kt_int(v.u.i+10+extra);
+}
+static void w2_unwind(KtCtx *c,KtContFrame *f,KtEvidence ev) { (void)c; (void)ev; trace_add(&w2_trace,(int)f->pc); }
+/* A yield to p captured as a detached continuation of one frame. */
+static KtCont *w2_capture(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t pc,int hook) {
+    KtValue arg=kt_int(3);
+    kt_yield_start(c,p,7,&arg,1);
+    kt_yield_push_frame(c,kt_cont_frame_new(c,w2_add_resume,hook?w2_unwind:NULL,NULL,pc,0,0));
+    assert(kt_yield_pending(c,p,NULL,NULL));
+    uint32_t op=0; KtValue got[1]={kt_unit()};
+    KtCont *k=kt_yield_claim_detached(c,p,mode,&op,got,1);
+    assert(k && c->status==K_OK && op==7 && got[0].u.i==3);
+    assert((k->flags&KT_CONT_F_DETACHED) && !k->linked && !p->active_conts);
+    return k;
+}
+static void w2_oneshot_entry(KtCtx *c,void *arg) {
+    int *stage=arg;
+    KtPrompt p; kt_prompt_push(c,&p,0x3400,NULL,kt_unit(),NULL);
+    KtCont *k=w2_capture(c,&p,KT_CONT_ONESHOT,1,1);
+    /* A handler state travels to the resumed head frame, once. */
+    kt_cont_set_resume_state(c,kt_int(5));
+    assert(kt_cont_call(c,&k->hdr,NULL,kt_int(32)).u.i==47);
+    assert(k->state==KT_CONT_CONSUMED && (k->flags&KT_CONT_F_RESUMED));
+    /* Resumed: the clause's end runs no hook. */
+    kt_cont_clause_end(c,k,NULL);
+    assert(w2_trace.n==0);
+    kt_prompt_pop(c,&p);
+    *stage=1;
+    (void)kt_cont_resume(c,k,NULL,kt_int(1)); /* KT_ERR_CONT_CONSUMED */
+    *stage=2;
+}
+static void w2_expired_entry(KtCtx *c,void *arg) {
+    int *stage=arg;
+    KtPrompt p; kt_prompt_push(c,&p,0x3401,NULL,kt_unit(),NULL);
+    KtCont *k=w2_capture(c,&p,KT_CONT_ONESHOT,9,1);
+    /* Never resumed: the clause's end unwinds it (its finally runs once). */
+    kt_cont_clause_end(c,k,NULL);
+    kt_cont_clause_end(c,k,NULL);
+    assert(k->state==KT_CONT_UNWOUND && !k->frames);
+    assert(w2_trace.n==1 && w2_trace.v[0]==9);
+    kt_prompt_pop(c,&p);
+    *stage=1;
+    (void)kt_cont_resume(c,k,NULL,kt_int(1)); /* KT_ERR_CONT_EXPIRED */
+    *stage=2;
+}
+static void w2_uncaught_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    KtStorage *msg=kt_str_new(c,"too big: 5",10);
+    kt_trap_uncaught_throw(c,4,(KtHeader *)(void *)msg);
+}
+static void w2_fin_yield(KtCtx *c,void *arg) { kt_yield_start(c,(KtPrompt *)arg,1,NULL,0); }
+static void w2_fin_yield_entry(KtCtx *c,void *arg) {
+    int *stage=arg;
+    KtPrompt p; kt_prompt_push(c,&p,0x3402,NULL,kt_unit(),NULL);
+    *stage=1;
+    (void)kt_finalizer_run(c,w2_fin_yield,&p); /* a yield may not escape a finally */
+    *stage=2;
+}
+static void v3_wave2a_test(void) {
+    w2_trace.n=0;
+    int stage=0;
+    cont_expect_trap(w2_oneshot_entry,&stage,KT_ERR_CONT_CONSUMED);
+    assert(stage==1);
+    stage=0;
+    cont_expect_trap(w2_expired_entry,&stage,KT_ERR_CONT_EXPIRED);
+    assert(stage==1);
+
+    /* Multi-shot, no hooks: stays resumable after the clause ends; each
+     * resume replays the frame. With a hook and never resumed: unwound. */
+    KtCtx *c=kt_ctx_new(); assert(c);
+    KtPrompt p; kt_prompt_push(c,&p,0x3403,NULL,kt_unit(),NULL);
+    KtCont *k=w2_capture(c,&p,KT_CONT_MULTI,2,0);
+    kt_cont_clause_end(c,k,NULL);
+    assert(k->state==KT_CONT_ACTIVE && k->frames);
+    assert(kt_cont_resume(c,k,NULL,kt_int(1)).u.i==11);
+    assert(kt_cont_resume(c,k,NULL,kt_int(2)).u.i==12);
+    kt_drop(c,&k->hdr);
+    w2_trace.n=0;
+    k=w2_capture(c,&p,KT_CONT_MULTI,4,1);
+    kt_cont_clause_end(c,k,NULL);
+    assert(k->state==KT_CONT_UNWOUND && w2_trace.n==1 && w2_trace.v[0]==4);
+    kt_drop(c,&k->hdr);
+    /* A replaced or untaken resume state is dropped, not leaked. */
+    kt_cont_set_resume_state(c,kt_ref((KtHeader *)(void *)kt_str_new(c,"st",2)));
+    kt_cont_set_resume_state(c,kt_ref((KtHeader *)(void *)kt_str_new(c,"st2",3)));
+    KtValue st=kt_unit();
+    assert(kt_cont_take_resume_state(c,&st) && st.tag==KT_REF);
+    kt_value_drop(c,st);
+    assert(!kt_cont_take_resume_state(c,&st));
+    kt_prompt_pop(c,&p);
+    KtStats s=kt_stats(c);
+    assert(s.cont_allocs>=2); /* two continuations (plus their frames) */
+    cont_no_leaks(c); kt_ctx_free(c);
+
+    /* An uncaught `Throw` traps KT_ERR_UNCAUGHT_THROW with its message. */
+    c=kt_ctx_new(); assert(c);
+    assert(kt_ctx_run(c,w2_uncaught_entry,NULL)==K_TRAP);
+    uint32_t code=0,span=0; const char *msg=NULL;
+    assert(kt_ctx_error(c,&code,&span,&msg) && code==KT_ERR_UNCAUGHT_THROW && span==4);
+    assert(msg && strcmp(msg,"Uncaught error: too big: 5")==0);
+    cont_no_leaks(c); kt_ctx_free(c);
+
+    stage=0;
+    cont_expect_trap(w2_fin_yield_entry,&stage,KT_ERR_INVALID);
+    assert(stage==1);
+    puts("PASS v0.3 Wave 3-2A: detached one-shot CONSUMED/EXPIRED, clause end, multi replay, resume state, uncaught Throw, finalizer yield backstop (0 leaks)");
+}
+
 static void v03_wave1_tests(void) {
     v3_sprinkler_test();
     v3_var_many_test();
@@ -2161,6 +2275,7 @@ static void v03_wave1_tests(void) {
     v3_fable_b1_test();
     v3_abort_replace_test();
     v3_tco_test();
+    v3_wave2a_test();
 }
 
 int main(void) {

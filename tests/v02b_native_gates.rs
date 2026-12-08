@@ -785,7 +785,10 @@ fn gate_08_c_embedding_zero_copy_aligned_f64_arrays() {
 // ---------------------------------------------------------------------------
 // Gate 9: `--contracts=verify-proved` never fires a proved check.
 
-const SKIP_NATIVE: [&str; 2] = ["03_bayesian_inference.ker", "c_sprinkler.ker"];
+/// Since v0.3 every corpus program runs natively. `c_sprinkler.ker` samples
+/// with an unseeded generator, so its `approx:` line differs run to run on
+/// either back end; its `exact:` line must agree exactly.
+const UNSEEDED: [&str; 1] = ["c_sprinkler.ker"];
 const HOLE_DEMOS: [&str; 2] = ["06_typed_hole_demo.ker", "e_reverse_hole.ker"];
 
 fn corpus() -> Vec<PathBuf> {
@@ -829,6 +832,7 @@ fn main() ! Console {
 
 #[test]
 fn gate_09_verify_proved_contracts_never_fire() {
+    prewarm_libkerrt();
     let t = Temp::new("g9");
     let mut files = corpus();
     files.push(t.file("proved.ker", PROVED));
@@ -838,9 +842,8 @@ fn gate_09_verify_proved_contracts_never_fire() {
                 let (code, out, err) = native_asan(f, &["--contracts=verify-proved"]);
                 let all = format!("{out}{err}");
                 assert!(!all.contains("E_PROVER_SOUNDNESS_BUG"), "{}: {all}", f.display());
-                if SKIP_NATIVE.contains(&name(f)) {
-                    assert!(err.contains("E_NATIVE_UNSUPPORTED"), "{}: {all}", f.display());
-                } else if !HOLE_DEMOS.contains(&name(f)) {
+                assert!(!all.contains("E_NATIVE_UNSUPPORTED"), "{}: {all}", f.display());
+                if !HOLE_DEMOS.contains(&name(f)) {
                     assert_eq!(code, 0, "{}: {all}", f.display());
                     assert_eq!(stats(&out, "exit")["live_bytes"], 0, "{}", f.display());
                 }
@@ -951,14 +954,27 @@ fn gate_10_python_ctypes_two_contexts_trap_containment() {
 
 #[test]
 fn gate_11_corpus_eval_equals_native_asan() {
+    prewarm_libkerrt();
     std::thread::scope(|s| {
         for f in corpus() {
             s.spawn(move || {
                 let n = name(&f);
-                if SKIP_NATIVE.contains(&n) {
-                    let (code, out, err) = native_asan(&f, &[]);
-                    assert_ne!(code, 0);
-                    assert!(err.contains("E_NATIVE_UNSUPPORTED"), "{n}: {out}{err}");
+                if UNSEEDED.contains(&n) {
+                    let (ec, eo) = eval(&f);
+                    let (nc, no, ne) = native_asan(&f, &[]);
+                    assert_eq!((ec, nc), (0, 0), "{n}: {eo}\n{no}{ne}");
+                    assert_eq!(stats(&no, "exit")["live_bytes"], 0, "{n}");
+                    let no = program_output(&no);
+                    let line = |o: &str, k: &str| -> f64 {
+                        let l = o.lines().find(|l| l.starts_with(k)).unwrap_or_else(|| panic!("{n}: no `{k}` in {o}"));
+                        l[k.len()..].trim().parse().unwrap()
+                    };
+                    let want = 0.16038 / 0.44838;
+                    assert_eq!(line(&eo, "exact:"), line(&no, "exact:"), "{n}: exact disagrees");
+                    assert!((line(&no, "exact:") - want).abs() < 1e-12, "{n}: {no}");
+                    for o in [&eo, &no] {
+                        assert!((line(o, "approx:") - want).abs() < 0.05, "{n}: approx far off: {o}");
+                    }
                 } else if HOLE_DEMOS.contains(&n) {
                     let (ec, _) = eval(&f);
                     let (nc, _, _) = native_asan(&f, &[]);
@@ -1837,11 +1853,6 @@ struct MCase {
 }
 
 impl MCase {
-    /// Natively unsupported: a non-tail `resume` with a `finally` in play.
-    fn unsupported(&self) -> bool {
-        self.clause.contains("let r = resume") && (self.own || self.inner == "fin" || self.inner == "fin2")
-    }
-
     /// The program's declarations, every name suffixed with `s` so many
     /// cases share one file (`s = ""` gives the audit's standalone text).
     fn decls(&self, s: &str) -> String {
@@ -1922,25 +1933,64 @@ fn per_case(out: &str) -> BTreeMap<String, String> {
     m
 }
 
-/// All 416 programs: the 392 natively supported ones agree between the
-/// evaluator and native code (ASan/UBSan, heap empty at exit), grouped by
-/// (kind, state type, return clause, inner shape) into small files; the 24 with a non-tail `resume`
-/// and a `finally` are rejected natively with `E_NATIVE_UNSUPPORTED` (and
-/// run on the evaluator). Pins the rc4 fixes: a `-> Never` clause reads the
-/// state after the inner `finally`s (eval), and a non-resuming clause that
-/// reads the state leaves it in the handler for its own `finally` (native).
+/// Build the cached `libkerrt.a` (ASan flavour) once before a parallel
+/// section, so concurrent `ker run --native-only --asan` processes reuse it
+/// instead of racing to build it.
+fn prewarm_libkerrt() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let t = Temp::new("prewarm");
+        let f = t.file("hello.ker", "fn main() ! Console {\n  println(\"warm\")\n}\n");
+        let (code, out, err) = native_asan(&f, &[]);
+        assert_eq!(code, 0, "prewarm:\n{out}{err}");
+    });
+}
+
+/// Run `jobs` on at most `available_parallelism().min(8)` worker threads
+/// (an unbounded fan-out of ASan builds oversubscribes the machine).
+fn bounded_parallel<T: Sync, R: Send>(jobs: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+    let next = AtomicU64::new(0);
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..workers.min(jobs.len().max(1)))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if i >= jobs.len() {
+                            break mine;
+                        }
+                        mine.push((i, f(&jobs[i])));
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+/// All 416 programs agree between the evaluator and native code (ASan/UBSan,
+/// heap empty at exit, 0 `E_NATIVE_UNSUPPORTED`, 0 DIVERGE), grouped by
+/// (kind, state type, return clause, inner shape) into small files. Since
+/// v0.3 this includes the 24 with a non-tail `resume` and a `finally` in
+/// play (general `ctl` continuations). Pins the rc4 fixes: a `-> Never`
+/// clause reads the state after the inner `finally`s (eval), and a
+/// non-resuming clause that reads the state leaves it in the handler for its
+/// own `finally` (native).
 #[test]
 fn rc4_handler_state_unwinding_matrix_zero_divergences() {
     let cases = matrix_cases();
     assert_eq!(cases.len(), 416);
-    let (unsup, sup): (Vec<&MCase>, Vec<&MCase>) = cases.iter().partition(|c| c.unsupported());
-    assert_eq!((sup.len(), unsup.len()), (392, 24));
     let t = Temp::new("rc4m");
+    prewarm_libkerrt();
 
     // Small groups compile and run in parallel (one big file per kind is
     // several times slower end to end).
     let mut groups: BTreeMap<(&str, bool, &str, &str), Vec<&MCase>> = BTreeMap::new();
-    for c in &sup {
+    for c in &cases {
         groups.entry((c.kind, c.arr, c.ret, c.inner)).or_default().push(c);
     }
     let files: Vec<(PathBuf, Vec<&str>)> = groups
@@ -1959,32 +2009,36 @@ fn rc4_handler_state_unwinding_matrix_zero_divergences() {
             (f, cs.iter().map(|c| c.name.as_str()).collect())
         })
         .collect();
-    let outputs: Vec<BTreeMap<String, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = files
+    // Each group: Ok(per-case eval output) or Err(failure report), so every
+    // divergence across all groups is reported together.
+    let outputs: Vec<Result<BTreeMap<String, String>, String>> = bounded_parallel(&files, |(f, names)| {
+        let (ec, eo) = eval(f);
+        let (nc, no, ne) = native_asan(f, &[]);
+        let d = f.display();
+        if ne.contains("E_NATIVE_UNSUPPORTED") {
+            return Err(format!("{d}: native-unsupported:\n{ne}"));
+        }
+        if ec != 0 || nc != 0 {
+            return Err(format!("{d}: eval exit {ec}, native exit {nc}:\n{eo}\n{no}\n{ne}"));
+        }
+        if stats(&no, "exit")["live_bytes"] != 0 {
+            return Err(format!("{d}: native leaked:\n{no}"));
+        }
+        let (e, n) = (per_case(&eo), per_case(&program_output(&no)));
+        if e.len() != names.len() {
+            return Err(format!("{d}: eval ran {} of {} cases", e.len(), names.len()));
+        }
+        let diverge: Vec<String> = names
             .iter()
-            .map(|(f, names)| {
-                s.spawn(move || {
-                    let (ec, eo) = eval(f);
-                    let (nc, no, ne) = native_asan(f, &[]);
-                    assert_eq!(ec, 0, "{}: eval failed:\n{eo}", f.display());
-                    assert_eq!(nc, 0, "{}: native failed:\n{no}\n{ne}", f.display());
-                    assert_eq!(stats(&no, "exit")["live_bytes"], 0, "{}: native leaked", f.display());
-                    let (e, n) = (per_case(&eo), per_case(&program_output(&no)));
-                    assert_eq!(e.len(), names.len(), "{}: eval ran {} of {} cases", f.display(), e.len(), names.len());
-                    let diverge: Vec<String> = names
-                        .iter()
-                        .filter(|&&nm| e.get(nm) != n.get(nm))
-                        .map(|nm| format!("DIVERGE {nm}\n  eval:   {:?}\n  native: {:?}", e.get(*nm), n.get(*nm)))
-                        .collect();
-                    assert!(diverge.is_empty(), "{}:\n{}", f.display(), diverge.join("\n"));
-                    e
-                })
-            })
+            .filter(|&&nm| e.get(nm) != n.get(nm))
+            .map(|nm| format!("DIVERGE {nm}\n  eval:   {:?}\n  native: {:?}", e.get(*nm), n.get(*nm)))
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+        if diverge.is_empty() { Ok(e) } else { Err(format!("{d}:\n{}", diverge.join("\n"))) }
     });
-    let all: BTreeMap<String, String> = outputs.into_iter().flatten().collect();
-    assert_eq!(all.len(), 392);
+    let failures: Vec<&String> = outputs.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(failures.is_empty(), "{} failing group(s):\n{}", failures.len(), failures.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+    let all: BTreeMap<String, String> = outputs.into_iter().flat_map(|r| r.unwrap()).collect();
+    assert_eq!(all.len(), 416, "416/416 same");
 
     // The audit's reproducers, by expected value. Inner `finally`s bump
     // before a `-> Never` clause runs; a `ctl` clause answers with the
@@ -2004,22 +2058,4 @@ fn rc4_handler_state_unwinding_matrix_zero_divergences() {
         let got = all.iter().find(|(k, _)| k.split_once('_').is_some_and(|(_, rest)| rest == name)).map(|(_, v)| v.as_str());
         assert_eq!(got, Some(want), "{name}");
     }
-
-    std::thread::scope(|s| {
-        for c in &unsup {
-            let t = &t;
-            s.spawn(move || {
-                let f = t.file(&format!("{}.ker", c.name), &format!(
-                    "{}{}fn main() ! Console {{\n  println(\"result = {{run()}}\")\n}}\n",
-                    if c.arr { XS_LEN } else { "" },
-                    c.decls("")
-                ));
-                let (ec, eo) = eval(&f);
-                assert_eq!(ec, 0, "{}: eval failed:\n{eo}", c.name);
-                let o = Command::new(KER).args(["run", "--native-only"]).arg(&f).output().unwrap();
-                let all = text(&o.stdout) + &text(&o.stderr);
-                assert!(!o.status.success() && all.contains("E_NATIVE_UNSUPPORTED"), "{}: {all}", c.name);
-            });
-        }
-    });
 }

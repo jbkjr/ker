@@ -28,6 +28,13 @@ fn edges(t: &Term) -> Vec<&Edge> {
             .chain(suspend.iter().map(|s| &s.edge))
             .collect(),
         Term::Perform { ok, abort, .. } => vec![ok, abort],
+        Term::ClaimYield {
+            arms, unmatched, ..
+        } => arms
+            .iter()
+            .map(|(_, _, e)| e)
+            .chain(std::iter::once(unmatched))
+            .collect(),
         _ => vec![],
     }
 }
@@ -40,6 +47,11 @@ fn target_uses(t: &Target) -> Vec<V> {
 fn op_uses(o: &Op) -> Vec<V> {
     match o {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
+        Op::ContResumeState(v) => vec![*v],
+        Op::ContClauseEnd(k, ev) => vec![*k, *ev],
+        Op::YieldStart { prompt, args, .. } => {
+            std::iter::once(*prompt).chain(args.iter().copied()).collect()
+        }
         Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) => vs.clone(),
         Op::MakeClosure { caps, .. } => caps.clone(),
         Op::SetGlobal(_, v) => vec![*v],
@@ -108,7 +120,7 @@ fn op_uses(o: &Op) -> Vec<V> {
 fn term_uses(t: &Term) -> Vec<V> {
     let mut u = match t {
         Term::Branch(v, ..) | Term::Switch(v, ..) | Term::Return(v) => vec![*v],
-        Term::ClaimAbort { prompt, .. } => vec![*prompt],
+        Term::ClaimAbort { prompt, .. } | Term::ClaimYield { prompt, .. } => vec![*prompt],
         Term::GuardDescriptor { value, .. } => vec![*value],
         Term::Invoke { callee, args, .. } | Term::TailCall(callee, args) => target_uses(callee)
             .into_iter()
@@ -805,6 +817,52 @@ impl Flow<'_> {
     fn instruction(&mut self, s: &mut State, outs: &[V], op: &Op, live: &Set<V>) {
         s.after_run_finally = None;
         let result = match op {
+            Op::YieldStart { prompt, args, .. } => {
+                // A `ctl`/`multi` clause stub: its own prompt parameter is the
+                // target; the stub then leaves like an abort (`Propagate`).
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(s, *prompt);
+                if self.clause_prompt != Some(*prompt) || s.status != StatusPath::Ok {
+                    self.err("YieldStart requires the clause's own prompt and OK status");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) YieldStart allocates a continuation");
+                }
+                for a in args {
+                    let w = self.val(*a);
+                    if !kt_value_marshalable(self.lir, w.rep) || w.mode == Mode::Borrowed {
+                        self.err("YieldStart argument cannot be marshaled into KtValue");
+                    }
+                    if w.mode == Mode::Owned {
+                        self.consume(s, *a, live);
+                    } else {
+                        self.read(s, *a);
+                    }
+                }
+                s.status = StatusPath::Abort;
+                None
+            }
+            Op::ContResumeState(v) => {
+                let w = self.val(*v);
+                if !kt_value_marshalable(self.lir, w.rep) || w.mode == Mode::Borrowed {
+                    self.err("resume state cannot be marshaled into KtValue");
+                }
+                if w.mode == Mode::Owned {
+                    self.consume(s, *v, live);
+                } else {
+                    self.read(s, *v);
+                }
+                None
+            }
+            Op::ContClauseEnd(k, ev) => {
+                self.expect(*ev, Val::copy(Rep::Evidence));
+                self.read(s, *ev);
+                if !matches!(self.lir.rt_obj_of(self.val(*k).rep), Some(RtObj::Closure(_))) {
+                    self.err("ContClauseEnd requires a continuation closure");
+                }
+                self.read(s, *k);
+                None
+            }
             Op::FnRef(sym) => {
                 let Some(fun) = self.lir.funcs.get(sym) else {
                     self.err("FnRef requires internal function");
@@ -1918,6 +1976,70 @@ impl Flow<'_> {
         let after_run_finally = s.after_run_finally.take();
         match t {
             Term::Jump(e) => vec![(e.0, self.edge(s, e, &[]))],
+            Term::ClaimYield {
+                prompt,
+                arms,
+                unmatched,
+            } => {
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(&s, *prompt);
+                if s.status != StatusPath::Abort || s.prompts.last() != Some(prompt) {
+                    self.err("yield claim requires its handler's innermost prompt on the abort path");
+                }
+                let handler = s.prompt_handlers.get(prompt).copied();
+                let st_val = handler
+                    .and_then(|h| self.lir.handlers.get(h.index()))
+                    .and_then(|h| h.state);
+                // A claimed yield leaves the prompt (and its finalizer) in
+                // the continuation's head frame.
+                let mut m = s.clone();
+                m.status = StatusPath::Ok;
+                m.abort_nonmatch.clear();
+                m.prompts.pop();
+                if m.finalizers.last() == Some(prompt) {
+                    m.finalizers.pop();
+                }
+                m.prompt_handlers.remove(prompt);
+                m.prompt_occupied.remove(prompt);
+                m.prompt_ev_frames.remove(prompt);
+                m.finalizer_ev_frames.remove(prompt);
+                let mut out = Vec::with_capacity(arms.len() + 1);
+                let mut seen = Set::new();
+                for (op_idx, _, e) in arms {
+                    if !seen.insert(*op_idx) {
+                        self.err("duplicate yield claim arm");
+                    }
+                    if !e.1.is_empty() {
+                        self.err("yield claim arm takes only implicit parameters");
+                    }
+                    let params = self.fun.blocks[e.0.index()].params.clone();
+                    let implicits: Vec<Val> = params.iter().map(|p| self.val(*p)).collect();
+                    let n_state = usize::from(st_val.is_some());
+                    if implicits.len() < 1 + n_state {
+                        self.err("yield claim arm lacks its continuation parameter");
+                    } else {
+                        let k = implicits[implicits.len() - 1 - n_state];
+                        if k.mode != Mode::Owned
+                            || !matches!(self.lir.rt_obj_of(k.rep), Some(RtObj::Closure(_)))
+                        {
+                            self.err("yield claim continuation must be an owned closure");
+                        }
+                        if let Some(st) = st_val {
+                            if implicits[implicits.len() - 1] != st {
+                                self.err("yield claim state disagrees with handler descriptor");
+                            }
+                        }
+                    }
+                    for w in &implicits {
+                        if !kt_value_marshalable(self.lir, w.rep) || w.mode == Mode::Borrowed {
+                            self.err("yield claim argument cannot be unmarshaled from KtValue");
+                        }
+                    }
+                    out.push((e.0, self.edge(m.clone(), e, &implicits)));
+                }
+                out.push((unmatched.0, self.edge(s, unmatched, &[])));
+                out
+            }
             Term::ClaimAbort {
                 prompt,
                 matched,

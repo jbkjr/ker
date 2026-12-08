@@ -70,6 +70,9 @@ struct KtCtx {
     uint8_t stats_enabled, storage_reuse_off, stack_auto;
     KtValue *globals; size_t nglobals;
     KtYield yield; /* v0.3: appended so earlier field offsets are unchanged */
+    /* v0.3 (appended): a handler state handed to the head frame of the
+     * continuation being resumed (kt_cont_set_resume_state). */
+    KtValue resume_state; uint32_t has_resume_state;
 };
 typedef struct {
     _Alignas(64) KtHeader h; KtLease *lease; void *data;
@@ -108,7 +111,10 @@ enum {
     KT_ERR_IO, KT_ERR_EXPLICIT, KT_ERR_CONVERSION, KT_ERR_STACK,
     /* v0.3 (appended): a one-shot continuation resumed twice; a continuation
      * resumed after its prompt exited, was unwound or was reused (ABA). */
-    KT_ERR_CONT_CONSUMED, KT_ERR_CONT_EXPIRED
+    KT_ERR_CONT_CONSUMED, KT_ERR_CONT_EXPIRED,
+    /* v0.3 (appended): a `Throw.throw` no handler caught (exit code 1, like
+     * the evaluator's E_UNHANDLED_THROW). */
+    KT_ERR_UNCAUGHT_THROW
 };
 /* Non-trapping host/directory I/O status codes (0 = success). */
 enum {
@@ -147,6 +153,9 @@ void kt_ctx_abort_discard(KtCtx *);
 int32_t kt_finalizer_run(KtCtx *, KtEntry, void *);
 void kt_finalizer_finish(KtCtx *);
 _Noreturn void kt_trap(KtCtx *, uint32_t, uint32_t, const char *);
+/* Traps KT_ERR_UNCAUGHT_THROW with "Uncaught error: <msg>" (msg: a borrowed
+ * String storage, or NULL when the thrown value is not a string). */
+_Noreturn void kt_trap_uncaught_throw(KtCtx *, uint32_t span, const KtHeader *msg);
 KtResource *kt_resource_reserve(KtCtx *);
 void kt_resource_arm(KtCtx *, KtResource *, KtNativeRelease, void *);
 void kt_resource_arm_fd(KtCtx *, KtResource *, int);
@@ -324,12 +333,21 @@ KtValue kt_tape_fold(KtCtx *, KtPrompt *, KtValue);
 enum { KT_CONT_ONESHOT=0, KT_CONT_MULTI=1 };
 enum { KT_CONT_ACTIVE=0, KT_CONT_CLAIMED=1, KT_CONT_CONSUMED=2, KT_CONT_UNWOUND=3 };
 enum { KT_FRAME_FLAG_PROMPT=1 }; /* the frame suspends an inner handler's prompt */
+/* A detached continuation (kt_yield_claim_detached) carries its handler's
+ * frame at its head instead of staying linked to a live prompt; RESUMED
+ * records that it has been resumed at least once. */
+enum { KT_CONT_F_DETACHED=1u, KT_CONT_F_RESUMED=2u };
 /* Reserved descriptor ids (outside the image's id range). */
 #define KT_D_CONT UINT32_C(0xFFFFFF00)
 #define KT_D_CONT_FRAME UINT32_C(0xFFFFFF01)
-/* resume_fn borrows the frame; it consumes v and returns an owned value. */
-typedef KtValue (*KtResumeFn)(KtCtx *, KtContFrame *, KtValue, int);
-typedef void (*KtUnwindFn)(KtCtx *, KtContFrame *);
+/* resume_fn borrows the frame; it consumes v and returns an owned value. ev
+ * is the live evidence the frame's function was (re)entered with: a frame
+ * never keeps a pointer to a stack KtEvFrame, it rebuilds its own frames on
+ * top of ev. p is the prompt a clause frame was called for (a perform site
+ * passes the prompt it found again; NULL otherwise). */
+typedef KtValue (*KtResumeFn)(KtCtx *, KtContFrame *, KtEvidence, KtPrompt *, KtValue, int);
+/* An unwind hook runs with the live evidence of the frame around it. */
+typedef void (*KtUnwindFn)(KtCtx *, KtContFrame *, KtEvidence);
 typedef void (*KtDropFrameFn)(KtCtx *, KtContFrame *);
 struct KtContFrame {
     KtHeader hdr;              /* rc-managed; desc_id KT_D_CONT_FRAME */
@@ -344,7 +362,7 @@ struct KtCont {
     KtHeader hdr;              /* rc-managed; desc_id KT_D_CONT */
     KtPrompt *prompt;          /* never dereferenced unless live (pointer + generation) */
     uint64_t prompt_generation;
-    uint8_t mode, state, linked, parked; uint32_t reserved;
+    uint8_t mode, state, linked, parked; uint32_t flags; /* KT_CONT_F_* */
     KtCont *prev_active, *next_active; /* prompt->active_conts; holds no reference */
     KtContFrame *frames;       /* owned head of the suspended chain */
 };
@@ -354,10 +372,11 @@ static inline void *kt_cont_frame_payload(KtContFrame *f) { return (void *)f->pa
 /* A new frame (rc 1, next NULL) with payload_bytes zeroed payload bytes. */
 KtContFrame *kt_cont_frame_new(KtCtx *, KtResumeFn, KtUnwindFn, KtDropFrameFn,
                                uint32_t pc, uint32_t flags, uint32_t payload_bytes);
-/* Resumes chain f with v (consumed); NULL f returns v. */
-KtValue kt_cont_frame_resume(KtCtx *, KtContFrame *, KtValue, int is_multi);
-/* Runs the unwind hooks of a borrowed chain, innermost first (see above). */
-void kt_cont_unwind_lifo(KtCtx *, KtContFrame *);
+/* Resumes chain f with v (consumed) under evidence ev; NULL f returns v. */
+KtValue kt_cont_frame_resume(KtCtx *, KtContFrame *, KtEvidence, KtPrompt *, KtValue, int is_multi);
+/* Runs the unwind hooks of a borrowed chain, innermost first (see above),
+ * under evidence ev. */
+void kt_cont_unwind_lifo(KtCtx *, KtContFrame *, KtEvidence);
 /* Is p on this context's prompt stack with this generation? Never
  * dereferences p unless it is. */
 int kt_prompt_is_live(const KtCtx *, const KtPrompt *, uint64_t generation);
@@ -373,12 +392,29 @@ int kt_yield_pending(const KtCtx *, const KtPrompt *, uint32_t *op, uint32_t *na
  * continuation (rc 1, KT_CONT_ONESHOT or KT_CONT_MULTI). NULL, changing
  * nothing, when no yield to p is pending. */
 KtCont *kt_yield_claim(KtCtx *, KtPrompt *, uint8_t mode, uint32_t *op, KtValue *args, uint32_t max_args);
+/* Like kt_yield_claim, but the continuation is detached: its head frame
+ * holds the (already suspended) handler p itself, so resuming it reinstalls
+ * the handler and it never depends on p staying live. A one-shot detached
+ * continuation traps KT_ERR_CONT_CONSUMED on a second resume and
+ * KT_ERR_CONT_EXPIRED once kt_cont_clause_end unwound it. */
+KtCont *kt_yield_claim_detached(KtCtx *, KtPrompt *, uint8_t mode, uint32_t *op, KtValue *args, uint32_t max_args);
+/* The clause that received detached k returned (or aborted): a one-shot k
+ * it never resumed, or a multi-shot one with unwind hooks it never resumed,
+ * is unwound now under evidence ev (its finally blocks run), so a later
+ * resume traps KT_ERR_CONT_EXPIRED. Otherwise nothing. */
+void kt_cont_clause_end(KtCtx *, KtCont *, KtEvidence);
+/* Hand the next resumed head frame a handler state (consumed). */
+void kt_cont_set_resume_state(KtCtx *, KtValue);
+/* Take the pending resume state, if any (1 = *out now owns it). */
+int kt_cont_take_resume_state(KtCtx *, KtValue *out);
+/* A continuation called as a closure: clo must be a KtCont. */
+KtValue kt_cont_call(KtCtx *, KtHeader *clo, KtEvidence, KtValue);
 /* Resumes k (borrowed) with v (consumed) under status K_OK and returns the
  * owned answer, with status K_OK, K_ABORT or K_YIELD. Traps
  * KT_ERR_CONT_EXPIRED when k's prompt is gone (exited, unwound, or a new
  * prompt at the same address) and KT_ERR_CONT_CONSUMED when a one-shot k was
  * already resumed, however many references to it exist. */
-KtValue kt_cont_resume(KtCtx *, KtCont *, KtValue);
+KtValue kt_cont_resume(KtCtx *, KtCont *, KtEvidence, KtValue);
 /* Unwinds k now if it is still resumable (else nothing): k becomes
  * KT_CONT_UNWOUND and its frames' unwind hooks run. */
 void kt_cont_unwind(KtCtx *, KtCont *);
@@ -394,6 +430,9 @@ typedef struct {
 /* Moves the top prompt p (not the yield's target, with no resumable
  * continuations) into *out and off the stack, without finalizing it. */
 void kt_prompt_suspend(KtCtx *, KtPrompt *, KtPromptSaved *out);
+/* Like kt_prompt_suspend for the prompt the yield targets (its handler is
+ * about to claim it into a detached continuation). */
+void kt_prompt_suspend_target(KtCtx *, KtPrompt *, KtPromptSaved *out);
 /* Pushes p from *saved with a fresh generation and outer evidence ev. With
  * is_multi == 0 the state and tape move out of *saved; otherwise they are
  * copied, so *saved can be restored again. */

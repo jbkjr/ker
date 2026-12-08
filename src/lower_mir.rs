@@ -407,7 +407,16 @@ impl<'p> Lx<'p> {
                 let row = self.row(true);
                 self.intern(Ty::Fn(v, rt, row))
             }
-            IrType::Cont(..) => return Err("a first-class continuation value".into()),
+            // A first-class continuation is a closure over its resume value
+            // (v0.3): `k(v)` resumes it. A stateful handler's continuation
+            // also takes the new state, which only its own clause passes.
+            IrType::Cont(ps, r) => {
+                let Some(p0) = ps.first() else { return Err("a continuation without a resume value".into()) };
+                let v = vec![self.ty(p0)?];
+                let rt = self.ty(r)?;
+                let row = self.row(true);
+                self.intern(Ty::Fn(v, rt, row))
+            }
             IrType::Param(_) => return Err("an unsubstituted type parameter".into()),
         })
     }
@@ -2378,7 +2387,14 @@ impl<'p> Lx<'p> {
                     let mt = self.tyx(sc, &t)?;
                     (self.var(ml, mt, sp), t)
                 }
-                None if sc.conts.contains_key(l) => return Err(self.uns(sc, "native handler clause uses its continuation as a first-class value")),
+                None if sc.conts.contains_key(l) => {
+                    let ci = sc.conts[l].clone();
+                    let mut kps = vec![ci.val.clone()];
+                    kps.extend(ci.state.clone());
+                    let t = IrType::Cont(kps, Box::new(ci.result.clone()));
+                    let mt = self.tyx(sc, &t)?;
+                    (self.var(ci.k, mt, sp), t)
+                }
                 None if sc.opens.contains_key(l) => return Err(self.uns(sc, "native code needs a directory open result to be matched directly (a capability cannot be stored)")),
                 None => return Err(self.internal(sc.src, sc.span, format!("native lowering: unbound local %{}", l.0))),
             },
@@ -3198,7 +3214,20 @@ impl<'p> Lx<'p> {
             IrRhs::Handle(h) => self.handle(sc, h, vty),
             IrRhs::Resume { k, args } => match k {
                 Atom::Local(kl) if sc.conts.contains_key(kl) => self.resume(sc, *kl, args),
-                _ => Err(self.uns(sc, "native handler clause resumes a continuation it does not own")),
+                // A first-class continuation (an alias, a capture or a
+                // parameter) is called like a closure.
+                _ => {
+                    let (ke, kt) = self.atom(sc, k)?;
+                    let IrType::Cont(kps, r) = kt else {
+                        return Err(self.uns(sc, "native code resumes a value that is not a continuation"));
+                    };
+                    if args.len() != 1 || kps.len() != 1 {
+                        return Err(self.uns(sc, "native code resumes a first-class continuation of a stateful handler (only its own clause can pass the new state)"));
+                    }
+                    let v = self.atom_as(sc, &args[0], &kps[0])?;
+                    let rt = self.tyx(sc, &r)?;
+                    Ok((self.mk(rt, M::Call(ke, vec![v]), sp), *r))
+                }
             },
             IrRhs::ContractCheck { kind, cond, message, source, blame, caller, proved, .. } => {
                 let ce = self.atom_as(sc, cond, &IrType::Bool)?;
@@ -3618,16 +3647,15 @@ impl<'p> Lx<'p> {
         let err = |why: &str| self.unsupported(f.source, f.span, format!("native handler clause `{}` {}; run it with the evaluator (`ker run --eval`)", op.name, why));
         let Some((k, _)) = f.params.get(op.params.len()) else { return Ok(ResumeKind::Never) };
         let (max, escapes, tail) = k_usage(&f.body, *k);
-        if escapes {
-            return Err(err("lets its continuation escape (stored, passed or captured)"));
-        }
-        if max > 1 {
-            return Err(err("may resume more than once (multi-shot)"));
-        }
-        let shape = if max == 0 {
+        // v0.3: a continuation that escapes or may resume more than once is
+        // captured (`Many` for a `multi` operation; a one-shot one traps at
+        // run time on a second resume).
+        let shape = if max == 0 && !escapes {
             ResumeKind::Never
-        } else if tail {
+        } else if tail && !escapes && max == 1 {
             ResumeKind::Tail
+        } else if op.multi && (escapes || max > 1) {
+            ResumeKind::Many
         } else {
             ResumeKind::Once
         };

@@ -926,7 +926,7 @@ fn repl_binary_reads_piped_stdin() {
 // Review findings C1–C3 and C5–C10 (REVIEW_FINDINGS.md), plus the runtime
 // halves of A5 and A11.
 
-/// A multi-shot handler: the native back end rejects it (`E_NATIVE_UNSUPPORTED`).
+/// A multi-shot handler: since v0.3 the native back end runs it (eval parity).
 const MULTI_SHOT_SRC: &str = "effect Choose {\n  multi choose() -> Bool,\n}\n\nfn all(body: () -> Int ! {Choose}) -> Array[Int] {\n  handle body() {\n    return(x) => [x],\n    choose() => resume(true) ++ resume(false),\n  }\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(all(fn() { if choose() { 1 } else { 2 } })))\n}\n";
 
 #[test]
@@ -984,22 +984,33 @@ fn c3_native_options_imply_native_and_bad_arguments_are_usage_errors() {
     dir.write("multi.ker", MULTI_SHOT_SRC);
     dir.write("bad.ker", "fn main() -> Unit ! {Console} {\n  println(1 + \"a\")\n}\n");
 
-    // --native-only alone selects the native back end, which refuses
-    // multi-shot handlers instead of silently running the evaluator.
+    // A closure capturing a linear Dir: still refused natively.
+    dir.write(
+        "dircap.ker",
+        "fn main() -> Unit ! {Console, FS} {\n  let r = attempt(fn() {\n    fs::open_read_dir(\".\", fn(d) {\n      let f = fn() { d.read_at(\"dircap.ker\") }\n      match f() { Ok(_) => 1, Err(_) => 2 }\n    })\n  })\n  println(show(r))\n}\n",
+    );
+
+    // --native-only alone selects the native back end, which runs multi-shot
+    // handlers natively since v0.3 ...
     let o = ker_in(&dir.0, &["run", "--native-only", "multi.ker"]);
+    assert_eq!(code(&o), 0, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "[1, 2]\n");
+    assert!(!stderr(&o).contains("falling back"), "{}", stderr(&o));
+    // ... and refuses what it cannot compile instead of silently running the evaluator.
+    let o = ker_in(&dir.0, &["run", "--native-only", "dircap.ker"]);
     assert_eq!(code(&o), 1, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
     assert!(stdout(&o).is_empty(), "{}", stdout(&o));
     assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
     // --opt alone also selects native and fails loudly unless --allow-eval-fallback is passed.
-    let o = ker_in(&dir.0, &["run", "--opt", "1", "multi.ker"]);
+    let o = ker_in(&dir.0, &["run", "--opt", "1", "dircap.ker"]);
     assert_eq!(code(&o), 1, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
     assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
     assert!(stderr(&o).contains("--allow-eval-fallback"), "{}", stderr(&o));
     // With --allow-eval-fallback, native falls back to the reference evaluator with a note.
-    let o = ker_in(&dir.0, &["run", "--opt", "1", "--allow-eval-fallback", "multi.ker"]);
+    let o = ker_in(&dir.0, &["run", "--opt", "1", "--allow-eval-fallback", "dircap.ker"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert!(stderr(&o).contains("falling back to the reference evaluator"), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "[1, 2]\n");
+    assert_eq!(stdout(&o), "Ok(1)\n");
 
     for (args, why) in [
         (vec!["run", "--eval", "--native-only", "multi.ker"], "--eval with a native-only option"),

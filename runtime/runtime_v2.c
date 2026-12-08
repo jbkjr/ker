@@ -217,6 +217,10 @@ static int owner(const KtCtx *c) { return pthread_equal(c->slab->owner,pthread_s
 void kt_ctx_free(KtCtx *c) {
     if (!c) return;
     if (!owner(c) || c->active || c->draining) return;
+    if (c->has_resume_state) {
+        KtValue st=c->resume_state; c->resume_state=kt_unit(); c->has_resume_state=0;
+        kt_value_drop(c,st);
+    }
     if (c->globals) {
         for (size_t i=0;i<c->nglobals;i++) {
             if (c->globals[i].tag!=KT_GLOBAL_UNINIT) kt_value_drop(c,c->globals[i]);
@@ -329,6 +333,11 @@ int32_t kt_finalizer_run(KtCtx *c,KtEntry entry,void *arg) {
     if (setjmp(fb.jump)==0) entry(c,arg); else trapped=1;
     c->finalizer_boundary=fb.outer;
     if (trapped) c->prompts=fb.saved_prompts;
+    /* A finalizer is not a suspension point: a yield escaping it would be
+     * dropped with its captured frames. The compiler rejects such programs
+     * (E_NATIVE_UNSUPPORTED); this is the backstop. */
+    if (!trapped && c->status==K_YIELD)
+        kt_trap(c,KT_ERR_INVALID,0,"internal: a continuation captured inside a finally clause escaped it");
     return trapped?K_TRAP:(int32_t)c->status;
 }
 void kt_finalizer_finish(KtCtx *c) {
@@ -356,6 +365,19 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
     if (c->boundary) longjmp(c->boundary->jump,1);
     fprintf(stderr,"Ker trap %u at %u: %s\n",code,span,msg);
     exit(3);
+}
+_Noreturn void kt_trap_uncaught_throw(KtCtx *c,uint32_t span,const KtHeader *msg) {
+    /* The trap message must outlive the heap (a trap frees it). */
+    static _Thread_local char buf[1024];
+    static const char prefix[]="Uncaught error: ";
+    const KtStorage *s=(const KtStorage *)(const void *)msg;
+    size_t n=(s && s->data)?(size_t)s->bytes:0, room=sizeof buf-sizeof prefix;
+    if (n>room) n=room;
+    memcpy(buf,prefix,sizeof prefix-1);
+    if (n) memcpy(buf+sizeof prefix-1,s->data,n);
+    buf[sizeof prefix-1+n]='\0';
+    if (!s) memcpy(buf,"Uncaught error",sizeof "Uncaught error");
+    kt_trap(c,KT_ERR_UNCAUGHT_THROW,span,buf);
 }
 KtResource *kt_resource_reserve(KtCtx *c) {
     KtResource *r=mem_new(c,sizeof *r); *r=(KtResource){0}; return r;
@@ -1517,8 +1539,8 @@ KtContFrame *kt_cont_frame_new(KtCtx *c,KtResumeFn resume,KtUnwindFn unwind,KtDr
     ++c->slab->stats.cont_allocs;
     return f;
 }
-KtValue kt_cont_frame_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
-    return f?f->resume_fn(c,f,v,is_multi?1:0):v;
+KtValue kt_cont_frame_resume(KtCtx *c,KtContFrame *f,KtEvidence ev,KtPrompt *p,KtValue v,int is_multi) {
+    return f?f->resume_fn(c,f,ev,p,v,is_multi?1:0):v;
 }
 void kt_yield_start(KtCtx *c,KtPrompt *target,uint32_t op,const KtValue *args,uint32_t nargs) {
     if (c->status!=K_OK || !target) kt_trap(c,KT_ERR_INVALID,0,"pending status");
@@ -1563,7 +1585,7 @@ KtCont *kt_yield_claim(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *a
     if (c->yield.nargs>max_args || (c->yield.nargs && !args)) kt_trap(c,KT_ERR_INVALID,0,"yield arity");
     KtCont *k=(KtCont *)cell(c,sizeof(KtCont),KT_D_CONT,0);
     ++c->slab->stats.cont_allocs;
-    k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->reserved=0;
+    k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->flags=0;
     k->frames=c->yield.frames;
     cont_link(k,p);
     if (op) *op=c->yield.op;
@@ -1571,8 +1593,62 @@ KtCont *kt_yield_claim(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *a
     c->yield=(KtYield){0}; c->status=K_OK;
     return k;
 }
-KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtValue v) {
+KtCont *kt_yield_claim_detached(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *args,uint32_t max_args) {
+    if (!yield_targets(c,p)) return NULL;
+    if (mode!=KT_CONT_ONESHOT && mode!=KT_CONT_MULTI) kt_trap(c,KT_ERR_INVALID,0,"continuation mode");
+    if (c->yield.nargs>max_args || (c->yield.nargs && !args)) kt_trap(c,KT_ERR_INVALID,0,"yield arity");
+    KtCont *k=(KtCont *)cell(c,sizeof(KtCont),KT_D_CONT,0);
+    ++c->slab->stats.cont_allocs;
+    k->prompt=NULL; k->prompt_generation=0; k->prev_active=k->next_active=NULL;
+    k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->flags=KT_CONT_F_DETACHED;
+    k->frames=c->yield.frames;
+    if (op) *op=c->yield.op;
+    for (uint32_t i=0;i<c->yield.nargs;i++) args[i]=c->yield.args[i];
+    c->yield=(KtYield){0}; c->status=K_OK;
+    return k;
+}
+void kt_cont_set_resume_state(KtCtx *c,KtValue st) {
+    if (c->has_resume_state) kt_value_drop(c,c->resume_state);
+    c->resume_state=st; c->has_resume_state=1;
+}
+int kt_cont_take_resume_state(KtCtx *c,KtValue *out) {
+    if (!c->has_resume_state) return 0;
+    *out=c->resume_state; c->resume_state=kt_unit(); c->has_resume_state=0;
+    return 1;
+}
+static void drop_resume_state(KtCtx *c) {
+    KtValue st;
+    if (kt_cont_take_resume_state(c,&st)) kt_value_drop(c,st);
+}
+static KtValue cont_resume_detached(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) {
+    KtContFrame *chain;
+    if (k->state==KT_CONT_UNWOUND) {
+        drop_resume_state(c); kt_value_drop(c,v);
+        kt_trap(c,KT_ERR_CONT_EXPIRED,0,"continuation resumed after the handler clause that captured it returned");
+    }
+    if (k->mode==KT_CONT_ONESHOT) {
+        if (k->state!=KT_CONT_ACTIVE) {
+            drop_resume_state(c); kt_value_drop(c,v);
+            kt_trap(c,KT_ERR_CONT_CONSUMED,0,"one-shot continuation resumed twice");
+        }
+        k->state=KT_CONT_CONSUMED; k->flags|=KT_CONT_F_RESUMED;
+        chain=k->frames; k->frames=NULL;
+        KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,0);
+        drop_resume_state(c);
+        if (chain) kt_drop(c,&chain->hdr);
+        return r;
+    }
+    k->flags|=KT_CONT_F_RESUMED;
+    chain=k->frames;
+    if (chain) kt_retain(c,&chain->hdr);
+    KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,1);
+    drop_resume_state(c);
+    if (chain) kt_drop(c,&chain->hdr);
+    return r;
+}
+KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtEvidence ev,KtValue v) {
     if (c->status!=K_OK) kt_trap(c,KT_ERR_INVALID,0,"resume with pending status");
+    if (k && (k->flags&KT_CONT_F_DETACHED)) return cont_resume_detached(c,k,ev,v);
     if (!k || !k->prompt || !kt_prompt_is_live(c,k->prompt,k->prompt_generation))
         kt_trap(c,KT_ERR_CONT_EXPIRED,0,"continuation resumed after its handler exited");
     KtContFrame *chain;
@@ -1584,7 +1660,7 @@ KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtValue v) {
         cont_unlink(k);
         chain=k->frames; k->frames=NULL;
         k->state=KT_CONT_CONSUMED;
-        KtValue r=kt_cont_frame_resume(c,chain,v,0);
+        KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,0);
         if (chain) kt_drop(c,&chain->hdr);
         return r;
     }
@@ -1592,15 +1668,19 @@ KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtValue v) {
     chain=k->frames;
     /* Our own reference: the replay may drop k itself. */
     if (chain) kt_retain(c,&chain->hdr);
-    KtValue r=kt_cont_frame_resume(c,chain,v,1);
+    KtValue r=kt_cont_frame_resume(c,chain,ev,NULL,v,1);
     if (chain) kt_drop(c,&chain->hdr);
     return r;
+}
+KtValue kt_cont_call(KtCtx *c,KtHeader *clo,KtEvidence ev,KtValue v) {
+    if (!clo || clo->desc_id!=KT_D_CONT) kt_trap(c,KT_ERR_INVALID,0,"internal: continuation call on a non-continuation");
+    return kt_cont_resume(c,(KtCont *)clo,ev,v);
 }
 
 /* Runs one unwind hook with the abort-in-flight rule: the hook starts with
  * status K_OK; a new abort it raises replaces the saved one, otherwise the
  * saved one is restored. */
-static void run_unwind_hook(KtCtx *c,KtContFrame *f) {
+static void run_unwind_hook(KtCtx *c,KtContFrame *f,KtEvidence ev) {
     KtUnwindFn fn=f->unwind_fn;
     f->unwind_fn=NULL; /* at most once */
     if (!fn) return;
@@ -1608,7 +1688,7 @@ static void run_unwind_hook(KtCtx *c,KtContFrame *f) {
     int had=c->status==K_ABORT;
     KtAbort saved=c->abort;
     if (had) { c->abort=(KtAbort){0}; c->status=K_OK; }
-    fn(c,f);
+    fn(c,f,ev);
     if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"yield escaped a suspended finally");
     if (!had) return;
     if (c->status==K_ABORT) kt_drop(c,saved.packet);
@@ -1617,7 +1697,7 @@ static void run_unwind_hook(KtCtx *c,KtContFrame *f) {
 static int prompt_frame(const KtContFrame *f) {
     return (f->flags&KT_FRAME_FLAG_PROMPT) && f->unwind_fn;
 }
-void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain) {
+void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain,KtEvidence ev) {
     /* Frames down to the first suspended handler form one segment; the
      * handler's own hook unwinds everything inside it. Hooks run innermost
      * first, without recursion over the chain's length. */
@@ -1626,13 +1706,13 @@ void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain) {
         if (prompt_frame(f)) { stop=f; break; }
         if (f->unwind_fn) ++n;
     }
-    if (stop) run_unwind_hook(c,stop);
+    if (stop) run_unwind_hook(c,stop,ev);
     if (!n) return;
     KtContFrame *local[32], **seg=local;
     if (n>32) seg=mem_new(c,mul(c,n,sizeof *seg));
     size_t i=0;
     for (KtContFrame *f=chain;f!=stop;f=f->next) if (f->unwind_fn) seg[i++]=f;
-    while (i) run_unwind_hook(c,seg[--i]);
+    while (i) run_unwind_hook(c,seg[--i],ev);
     if (seg!=local) mem_free(c,seg);
 }
 static int chain_has_hooks(const KtContFrame *f) {
@@ -1648,11 +1728,21 @@ static void cont_unwind_now(KtCtx *c,KtCont *k) {
     k->prompt=NULL; k->state=KT_CONT_UNWOUND;
     KtContFrame *chain=k->frames; k->frames=NULL;
     if (parked) mem_free(c,k);
-    kt_cont_unwind_lifo(c,chain);
+    kt_cont_unwind_lifo(c,chain,NULL);
     if (chain) kt_drop(c,&chain->hdr);
 }
 void kt_cont_unwind(KtCtx *c,KtCont *k) {
     if (k && k->linked && k->state==KT_CONT_ACTIVE) cont_unwind_now(c,k);
+}
+void kt_cont_clause_end(KtCtx *c,KtCont *k,KtEvidence ev) {
+    if (!k || !(k->flags&KT_CONT_F_DETACHED) || k->state!=KT_CONT_ACTIVE || (k->flags&KT_CONT_F_RESUMED))
+        return;
+    /* A multi-shot continuation without finally blocks stays resumable. */
+    if (k->mode==KT_CONT_MULTI && !chain_has_hooks(k->frames)) return;
+    k->state=KT_CONT_UNWOUND;
+    KtContFrame *chain=k->frames; k->frames=NULL;
+    kt_cont_unwind_lifo(c,chain,ev);
+    if (chain) kt_drop(c,&chain->hdr);
 }
 void kt_prompt_unwind_conts(KtCtx *c,KtPrompt *p) {
     while (p->active_conts) cont_unwind_now(c,p->active_conts);
@@ -1673,6 +1763,15 @@ void kt_prompt_suspend(KtCtx *c,KtPrompt *p,KtPromptSaved *out) {
     if (c->prompts!=p || !out) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
     if (c->status!=K_YIELD || yield_targets(c,p))
         kt_trap(c,KT_ERR_INVALID,0,"prompt suspended without a yield passing through it");
+    if (p->active_conts)
+        kt_trap(c,KT_ERR_INVALID,0,"suspended handler owns resumable continuations");
+    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied};
+    p->tape=NULL; p->occupied=0; p->state_slot=kt_unit();
+    c->prompts=p->parent;
+}
+void kt_prompt_suspend_target(KtCtx *c,KtPrompt *p,KtPromptSaved *out) {
+    if (c->prompts!=p || !out) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
+    if (!yield_targets(c,p)) kt_trap(c,KT_ERR_INVALID,0,"claimed prompt is not the yield's target");
     if (p->active_conts)
         kt_trap(c,KT_ERR_INVALID,0,"suspended handler owns resumable continuations");
     *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied};
@@ -3816,8 +3915,9 @@ void kt_host_bench_report_stats(const KtCtx *c, const KtStorage *label) {
     KtStats st = kt_stats(c);
     printf(" allocs=%" PRIu64 " adt_allocs=%" PRIu64 " reuses=%" PRIu64
            " adt_reuses=%" PRIu64 " frees=%" PRIu64 " live_bytes=%" PRIu64
-           " continuation_allocs=0\n",
-           st.allocations, st.adt_allocs, st.reuses, st.adt_reuses, st.frees, st.live_bytes);
+           " continuation_allocs=%" PRIu64 "\n",
+           st.allocations, st.adt_allocs, st.reuses, st.adt_reuses, st.frees, st.live_bytes,
+           st.cont_allocs);
 }
 
 void kt_host_debug_trace(const KtStorage *label, const KtStorage *shown) {
