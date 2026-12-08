@@ -1,3 +1,12 @@
+#if defined(__APPLE__)
+# ifndef _DARWIN_C_SOURCE
+#  define _DARWIN_C_SOURCE 1
+# endif
+#else
+# ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+# endif
+#endif
 #include "runtime_v2.h"
 #include <assert.h>
 #include <stdio.h>
@@ -7,6 +16,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 static const KtOrd ints={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_INT},
                    floats={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_FLOAT},
@@ -685,6 +695,775 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
     }
     puts("PASS Astra+Sol review fixes & isolate memory cap");
 }
+
+/* ---- Wave 2b-2A Tests --------------------------------------------------- */
+
+static void assert_str_eq_c(const KtStorage *s, const char *expected) {
+    assert(s && s->dtype == KT_DTYPE_STRING);
+    size_t n = strlen(expected);
+    assert(s->bytes == n);
+    assert(((const char *)s->data)[n] == '\0');
+    assert(memcmp(s->data, expected, n) == 0);
+}
+
+typedef struct { uint32_t expected_code; void (*fn)(KtCtx *); } TrapCase;
+static void trap_case_entry(KtCtx *c, void *arg) {
+    TrapCase *tc = (TrapCase *)arg;
+    tc->fn(c);
+}
+static void expect_trap(void (*fn)(KtCtx *), uint32_t expected_code) {
+    KtCtx *c = kt_ctx_new(); assert(c);
+    TrapCase tc = { expected_code, fn };
+    assert(kt_ctx_run(c, trap_case_entry, &tc) == K_TRAP);
+    assert(kt_ctx_poisoned(c));
+    uint32_t code = 0;
+    assert(kt_ctx_error(c, &code, NULL, NULL) && code == expected_code);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    kt_ctx_free(c);
+}
+
+/* 1. Stats, error codes, and per-KtCtx globals isolation */
+static void trap_uninit_global(KtCtx *c) {
+    kt_ctx_init_globals(c, 3);
+    (void)kt_ctx_get_global(c, 1);
+}
+static void trap_oob_global(KtCtx *c) {
+    kt_ctx_init_globals(c, 2);
+    (void)kt_ctx_get_global(c, 2);
+}
+static void trap_after_globals(KtCtx *c) {
+    kt_ctx_init_globals(c, 2);
+    kt_ctx_set_global(c, 0, kt_ref(&kt_str_new(c, "secret", 6)->h));
+    kt_trap(c, KT_ERR_EXPLICIT, 5, "explicit");
+}
+static void stats_and_globals_test(void) {
+    /* Verify error code ABI stability and additions */
+    assert(KT_ERR_OOM == 1 && KT_ERR_OVERFLOW == 2 && KT_ERR_INVALID == 3 && KT_ERR_THREAD == 4);
+    assert(KT_ERR_BOUNDS > KT_ERR_THREAD && KT_ERR_CONTRACT != KT_ERR_BOUNDS &&
+           KT_ERR_DIVZERO != KT_ERR_CONTRACT && KT_ERR_KEY != KT_ERR_DIVZERO &&
+           KT_ERR_IO != KT_ERR_KEY && KT_ERR_EXPLICIT != KT_ERR_IO &&
+           KT_ERR_CONVERSION != KT_ERR_EXPLICIT && KT_ERR_STACK != KT_ERR_CONVERSION);
+
+    /* Custom ADT descriptor + Cons ADT alloc/reuse/live_bytes tracking */
+    KtCtx *c = kt_ctx_new(); assert(c);
+    KtTypeDesc descs[KT_D_BUILTIN_COUNT + 1];
+    memset(descs, 0, sizeof descs);
+    descs[KT_D_BUILTIN_COUNT] = (KtTypeDesc){ sizeof(KtCons), _Alignof(KtCons), 1, KT_SCAN_FIXED };
+    KtImage img = { descs, KT_D_BUILTIN_COUNT + 1 };
+    kt_ctx_set_image(c, &img);
+
+    KtCons *node = kt_cons(c, NULL, 7);
+    assert(kt_stats(c).adt_allocs == 1 && kt_stats(c).live_bytes > 0);
+    KtHeader *tok = kt_drop_reuse(c, &node->h);
+    assert(tok != NULL);
+    KtHeader *reused = kt_alloc_reuse(c, tok, KT_D_BUILTIN_COUNT, 1);
+    ((KtCons *)reused)->tail = NULL;
+    assert(kt_stats(c).adt_reuses == 1 && kt_stats(c).reuses == 1);
+    KtHeader *custom_adt = kt_alloc(c, KT_D_BUILTIN_COUNT, 2);
+    ((KtCons *)custom_adt)->tail = NULL;
+    assert(kt_stats(c).adt_allocs == 2);
+    KtStorage *st = kt_str_new(c, "not-adt", 7);
+    assert(kt_stats(c).adt_allocs == 2); /* storage is not an ADT */
+    kt_drop(c, &st->h);
+    kt_drop(c, reused);
+    kt_drop(c, custom_adt);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+
+    /* bench_reset_stats & bench_report_stats (capture stdout via temp file) */
+    kt_host_bench_reset_stats(c);
+    assert(kt_stats(c).allocations == 0 && kt_stats(c).adt_allocs == 0 &&
+           kt_stats(c).reuses == 0 && kt_stats(c).adt_reuses == 0 && kt_stats(c).frees == 0);
+    KtCons *n1 = kt_cons(c, NULL, 1);
+    KtStorage *lbl = kt_str_new(c, "my test/1", 9);
+    int saved_out = dup(STDOUT_FILENO); assert(saved_out >= 0);
+    char stats_path[128];
+    snprintf(stats_path, sizeof stats_path, "/tmp/ker_stats_test_%ld.txt", (long)getpid());
+    int cap_fd = open(stats_path, O_RDWR | O_CREAT | O_TRUNC, 0600); assert(cap_fd >= 0);
+    fflush(stdout);
+    assert(dup2(cap_fd, STDOUT_FILENO) >= 0);
+    /* Disabled by default -> no output */
+    kt_host_bench_report_stats(c, lbl);
+    fflush(stdout);
+    /* Enable -> exact STATS line */
+    kt_ctx_set_stats_enabled(c, 1);
+    kt_host_bench_report_stats(c, lbl);
+    fflush(stdout);
+    assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+    close(saved_out);
+    char sbuf[512];
+    assert(lseek(cap_fd, 0, SEEK_SET) == 0);
+    ssize_t sn = read(cap_fd, sbuf, sizeof sbuf - 1); assert(sn > 0);
+    sbuf[sn] = '\0';
+    close(cap_fd);
+    unlink(stats_path);
+    assert(strstr(sbuf, "STATS label=my%20test%2F1 allocs=") == sbuf);
+    assert(strstr(sbuf, " adt_allocs=1 ") != NULL);
+    assert(strstr(sbuf, " reuses=0 adt_reuses=0 frees=0 live_bytes=") != NULL);
+    assert(strstr(sbuf, " continuation_allocs=0\n") != NULL);
+    kt_drop(c, &lbl->h);
+    kt_drop(c, &n1->h);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    kt_ctx_free(c);
+
+    /* Two contexts with completely isolated globals */
+    KtCtx *a = kt_ctx_new(), *b = kt_ctx_new(); assert(a && b);
+    kt_ctx_init_globals(a, 3);
+    kt_ctx_init_globals(b, 3);
+    kt_ctx_set_global(a, 0, kt_ref(&kt_str_new(a, "ctx-A", 5)->h));
+    kt_ctx_set_global(b, 0, kt_ref(&kt_str_new(b, "ctx-B", 5)->h));
+    kt_ctx_set_global(a, 1, kt_unit());
+    kt_ctx_set_global(b, 1, kt_int(99));
+    KtValue ga0 = kt_ctx_get_global(a, 0), gb0 = kt_ctx_get_global(b, 0);
+    assert_str_eq_c((const KtStorage *)ga0.u.p, "ctx-A");
+    assert_str_eq_c((const KtStorage *)gb0.u.p, "ctx-B");
+    assert(kt_ctx_get_global(a, 1).tag == KT_UNIT);
+    assert(kt_ctx_get_global(b, 1).u.i == 99);
+    kt_value_drop(a, ga0); kt_value_drop(b, gb0);
+    /* Overwrite slot 0 drops old string cleanly */
+    kt_ctx_set_global(a, 0, kt_int(7));
+    assert(kt_ctx_get_global(a, 0).u.i == 7);
+    assert(kt_stats(a).live_blocks == 0 && kt_stats(a).live_bytes == 0);
+    kt_ctx_free(a);
+    /* b is still intact after a is freed */
+    gb0 = kt_ctx_get_global(b, 0);
+    assert_str_eq_c((const KtStorage *)gb0.u.p, "ctx-B");
+    kt_value_drop(b, gb0);
+    kt_ctx_free(b);
+
+    expect_trap(trap_uninit_global, KT_ERR_INVALID);
+    expect_trap(trap_oob_global, KT_ERR_INVALID);
+    expect_trap(trap_after_globals, KT_ERR_EXPLICIT);
+    puts("PASS Wave 2b-2A stats (adt_allocs/reuses/live_bytes), STATS format & per-KtCtx globals");
+}
+
+/* 2. 1,000,000-node KtCons strictly iterative drop (no stack overflow) */
+static void million_cons_drop_test(KtCtx *c) {
+    KtHeader *p = NULL;
+    for (int i = 0; i < 1000000; i++) p = &kt_cons(c, p, i)->h;
+    assert(kt_stats(c).live_blocks == 1000000 && kt_stats(c).live_bytes > 0);
+    kt_drop(c, p);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    puts("PASS 1,000,000-node KtCons iterative drop (0 stack overflow, 0 leaks)");
+}
+
+/* 3. Dynamic / COW / Unique-In-Place KtArray + nested grid[i][j] = v */
+static void trap_array_oob_get(KtCtx *c) {
+    double xs[] = {1.0, 2.0};
+    KtStorage *a = kt_array_new_f64(c, xs, 2);
+    (void)kt_array_get_f64(c, a, 2);
+}
+static void trap_array_oob_neg(KtCtx *c) {
+    int64_t xs[] = {1, 2};
+    KtStorage *a = kt_array_new_i64(c, xs, 2);
+    (void)kt_array_get_i64(c, a, -1);
+}
+static void trap_array_dot_mismatch(KtCtx *c) {
+    double x[] = {1.0, 2.0}, y[] = {3.0};
+    KtStorage *a = kt_array_new_f64(c, x, 2), *b = kt_array_new_f64(c, y, 1);
+    (void)kt_array_dot_f64(c, a, b);
+}
+static void trap_array_sum_i64_ovf(KtCtx *c) {
+    int64_t x[] = {INT64_MAX, 1};
+    KtStorage *a = kt_array_new_i64(c, x, 2);
+    (void)kt_array_sum_i64(c, a);
+}
+static void trap_nested_take_oob(KtCtx *c) {
+    double r0[] = {1.0, 2.0};
+    KtStorage *row = kt_array_new_f64(c, r0, 2);
+    KtValue v = kt_ref(&row->h);
+    KtStorage *grid = kt_array_new_val(c, &v, 1);
+    kt_drop(c, &row->h);
+    grid = kt_array_ensure_unique_val(c, grid);
+    KtValue taken = kt_array_take_slot_val(c, grid, 0);
+    /* Inner OOB trap while grid[0] is kt_unit() must clean up with 0 double-free */
+    (void)kt_array_set_f64(c, (KtStorage *)taken.u.p, 99, 5.0);
+}
+static void array_test(KtCtx *c) {
+    /* F64 stride-8 64B-aligned zero-copy + unique 0-alloc overwrite + COW */
+    double f_init[] = {1.0, 2.0, 3.0};
+    KtStorage *fa = kt_array_new_f64(c, f_init, 3);
+    size_t fn = 0;
+    const double *fp = kt_array_f64(fa, &fn);
+    assert(fn == 3 && ((uintptr_t)fp % 64) == 0 && (uintptr_t)(fp + 1) - (uintptr_t)fp == 8);
+    uint64_t before = allocations(c);
+    fa = kt_array_set_f64(c, fa, 1, 20.0);
+    assert(allocations(c) == before && kt_array_get_f64(c, fa, 1) == 20.0);
+    /* Borrowed prevents in-place mutation even when RC == 1 */
+    fa->borrows = 1;
+    KtStorage *fa_cow = kt_array_set_f64(c, fa, 1, 99.0);
+    assert(fa_cow != fa && kt_array_get_f64(c, fa_cow, 1) == 99.0);
+    kt_drop(c, &fa_cow->h);
+
+    /* Shared COW snapshot */
+    fa = kt_array_new_f64(c, f_init, 3);
+    KtStorage *fsnap = fa; kt_retain(c, &fsnap->h);
+    fa = kt_array_set_f64(c, fa, 0, 10.0);
+    assert(kt_array_get_f64(c, fsnap, 0) == 1.0 && kt_array_get_f64(c, fa, 0) == 10.0);
+    /* Now fa is unique -> scale in place with 0 allocations */
+    before = allocations(c);
+    fa = kt_array_scale_f64(c, fa, 2.0);
+    assert(allocations(c) == before && kt_array_get_f64(c, fa, 0) == 20.0 && kt_array_get_f64(c, fa, 2) == 6.0);
+    assert(kt_array_sum_f64(fa) == 30.0);
+    assert(kt_array_dot_f64(c, fa, fsnap) == 20.0 * 1.0 + 4.0 * 2.0 + 6.0 * 3.0);
+    kt_drop(c, &fsnap->h); kt_drop(c, &fa->h);
+
+    /* Push amortized 2x doubling & 0-alloc in-place pushes */
+    KtStorage *ia = kt_array_new_i64(c, NULL, 0);
+    ia = kt_array_push_i64(c, ia, 10); /* allocates cap=4 */
+    before = allocations(c);
+    ia = kt_array_push_i64(c, ia, 20);
+    ia = kt_array_push_i64(c, ia, 30);
+    ia = kt_array_push_i64(c, ia, 40);
+    assert(allocations(c) == before && kt_array_len(ia) == 4); /* 3 in-place 0-alloc pushes! */
+    ia = kt_array_push_i64(c, ia, 50); /* grows to cap=8 */
+    before = allocations(c);
+    ia = kt_array_push_i64(c, ia, 60);
+    ia = kt_array_push_i64(c, ia, 70);
+    ia = kt_array_push_i64(c, ia, 80);
+    assert(allocations(c) == before && kt_array_len(ia) == 8);
+    assert(kt_array_sum_i64(c, ia) == 360);
+    KtStorage *rng = kt_array_range(c, -2, 3);
+    assert(kt_array_len(rng) == 5 && kt_array_get_i64(c, rng, 0) == -2 && kt_array_get_i64(c, rng, 4) == 2);
+    ia = kt_array_concat_i64(c, ia, rng);
+    assert(kt_array_len(ia) == 13 && kt_array_get_i64(c, ia, 8) == -2 && kt_array_get_i64(c, ia, 12) == 2);
+    KtStorage *empty_rng = kt_array_range(c, 5, 5);
+    assert(kt_array_len(empty_rng) == 0);
+    kt_drop(c, &empty_rng->h); kt_drop(c, &rng->h); kt_drop(c, &ia->h);
+
+    /* KT_DTYPE_VAL ownership, set/push/concat, zero-leak drop, mark_shared */
+    KtStorage *s0 = kt_str_new(c, "alpha", 5);
+    KtStorage *s1 = kt_str_new(c, "beta", 4);
+    KtValue init_v[2] = { kt_ref(&s0->h), kt_ref(&s1->h) };
+    KtStorage *va = kt_array_new_val(c, init_v, 2); /* retains s0, s1 */
+    kt_drop(c, &s0->h); kt_drop(c, &s1->h);
+    assert(kt_unique(&s0->h)); /* only va owns s0 now */
+    before = allocations(c);
+    KtStorage *s2 = kt_str_new(c, "gamma", 5);
+    uint64_t after_s2 = allocations(c);
+    va = kt_array_set_val(c, va, 0, kt_ref(&s2->h)); /* 0 extra allocs, drops alpha */
+    assert(allocations(c) == after_s2);
+    KtValue got = kt_array_get_val(c, va, 0);
+    assert_str_eq_c((const KtStorage *)got.u.p, "gamma");
+    kt_value_drop(c, got);
+    va = kt_array_push_val(c, va, kt_ref(&kt_str_new(c, "delta", 5)->h));
+    assert(kt_array_len(va) == 3);
+    KtStorage *vb = kt_array_new_val(c, NULL, 0);
+    vb = kt_array_push_val(c, vb, kt_ref(&kt_str_new(c, "eps", 3)->h));
+    va = kt_array_concat_val(c, va, vb);
+    assert(kt_array_len(va) == 4);
+    kt_mark_shared(c, &va->h);
+    kt_drop(c, &vb->h);
+    kt_drop(c, &va->h);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+
+    /* Unique nested-array update (`grid[i][j] = v`) with 0 copies */
+    double r0_vals[] = {1.0, 2.0}, r1_vals[] = {3.0, 4.0};
+    KtStorage *row0 = kt_array_new_f64(c, r0_vals, 2);
+    KtStorage *row1 = kt_array_new_f64(c, r1_vals, 2);
+    KtValue rows[2] = { kt_ref(&row0->h), kt_ref(&row1->h) };
+    KtStorage *grid = kt_array_new_val(c, rows, 2);
+    kt_drop(c, &row0->h); kt_drop(c, &row1->h);
+    before = allocations(c);
+    grid = kt_array_ensure_unique_val(c, grid);
+    KtValue slot = kt_array_take_slot_val(c, grid, 1);
+    assert(kt_unique(slot.u.p));
+    KtStorage *mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 0, 33.0);
+    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    assert(allocations(c) == before); /* ZERO allocations for grid[1][0] = 33.0! */
+    /* Shared grid snapshot: COW clones outer + row 1 only, snapshot preserved */
+    KtStorage *gsnap = grid; kt_retain(c, &gsnap->h);
+    grid = kt_array_ensure_unique_val(c, grid);
+    slot = kt_array_take_slot_val(c, grid, 1);
+    mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 1, 44.0);
+    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    /* Next update to grid[1][0] is unique again -> 0 allocations! */
+    before = allocations(c);
+    grid = kt_array_ensure_unique_val(c, grid);
+    slot = kt_array_take_slot_val(c, grid, 1);
+    mod_row = kt_array_set_f64(c, (KtStorage *)slot.u.p, 0, 55.0);
+    kt_array_put_slot_val(c, grid, 1, kt_ref(&mod_row->h));
+    assert(allocations(c) == before);
+    /* Verify grid vs gsnap */
+    KtValue gv = kt_array_get_val(c, grid, 1), sv = kt_array_get_val(c, gsnap, 1);
+    assert(kt_array_get_f64(c, (const KtStorage *)gv.u.p, 0) == 55.0);
+    assert(kt_array_get_f64(c, (const KtStorage *)gv.u.p, 1) == 44.0);
+    assert(kt_array_get_f64(c, (const KtStorage *)sv.u.p, 0) == 33.0);
+    assert(kt_array_get_f64(c, (const KtStorage *)sv.u.p, 1) == 4.0);
+    kt_value_drop(c, gv); kt_value_drop(c, sv);
+    kt_drop(c, &grid->h); kt_drop(c, &gsnap->h);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+
+    expect_trap(trap_array_oob_get, KT_ERR_BOUNDS);
+    expect_trap(trap_array_oob_neg, KT_ERR_BOUNDS);
+    expect_trap(trap_array_dot_mismatch, KT_ERR_BOUNDS);
+    expect_trap(trap_array_sum_i64_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_nested_take_oob, KT_ERR_BOUNDS);
+    puts("PASS KtArray F64/I64/VAL: 0-alloc unique overwrite, 2x push, COW, nested grid[i][j]=v, 0 leaks");
+}
+
+/* 4. UTF-8 String/Bytes, show_float parity, format_spec parity */
+static void trap_invalid_utf8(KtCtx *c) { (void)kt_str_new(c, "\xff\xfe", 2); }
+static void trap_slice_oob(KtCtx *c) {
+    KtStorage *s = kt_str_new(c, "abc", 3);
+    (void)kt_str_slice(c, s, 0, 4);
+}
+static void trap_empty_split(KtCtx *c) {
+    KtStorage *s = kt_str_new(c, "abc", 3), *sep = kt_str_new(c, "", 0);
+    (void)kt_str_split(c, s, sep);
+}
+static void trap_bad_fmt_spec_empty(KtCtx *c) { (void)kt_format_spec_i64(c, 1, "", 0); }
+static void trap_bad_fmt_spec_str_float(KtCtx *c) {
+    KtStorage *s = kt_str_new(c, "hi", 2);
+    (void)kt_format_spec_str(c, s, ".4f", 3);
+}
+static void trap_bad_fmt_spec_int_prec(KtCtx *c) { (void)kt_format_spec_i64(c, 1, ".2d", 3); }
+static void trap_bad_fmt_spec_float_int(KtCtx *c) { (void)kt_format_spec_f64(c, 1.0, "d", 1); }
+
+static void check_show_float(KtCtx *c, double v, const char *expected) {
+    KtStorage *s = kt_show_float(c, v);
+    assert_str_eq_c(s, expected);
+    kt_drop(c, &s->h);
+}
+static void check_fmt_i64(KtCtx *c, int64_t v, const char *spec, const char *expected) {
+    KtStorage *s = kt_format_spec_i64(c, v, spec, strlen(spec));
+    assert_str_eq_c(s, expected);
+    kt_drop(c, &s->h);
+}
+static void check_fmt_u64(KtCtx *c, uint64_t v, const char *spec, const char *expected) {
+    KtStorage *s = kt_format_spec_u64(c, v, spec, strlen(spec));
+    assert_str_eq_c(s, expected);
+    kt_drop(c, &s->h);
+}
+static void check_fmt_f64(KtCtx *c, double v, const char *spec, const char *expected) {
+    KtStorage *s = kt_format_spec_f64(c, v, spec, strlen(spec));
+    assert_str_eq_c(s, expected);
+    kt_drop(c, &s->h);
+}
+static void check_fmt_str(KtCtx *c, const char *v, const char *spec, const char *expected) {
+    KtStorage *in = kt_str_new(c, v, strlen(v));
+    KtStorage *s = kt_format_spec_str(c, in, spec, strlen(spec));
+    assert_str_eq_c(s, expected);
+    kt_drop(c, &s->h); kt_drop(c, &in->h);
+}
+
+static void string_and_format_test(KtCtx *c) {
+    /* UTF-8 byte_len, char_len, slice, chars, concat */
+    const char *u = "h\xc3\xa9llo \xf0\x9f\x8c\x8d"; /* "héllo 🌍": 11 bytes, 7 chars */
+    KtStorage *s = kt_str_new(c, u, strlen(u));
+    assert(kt_str_byte_len(s) == 11 && kt_str_char_len(s) == 7);
+    assert(((const char *)s->data)[11] == '\0');
+    KtStorage *sl = kt_str_slice(c, s, 1, 7);
+    assert_str_eq_c(sl, "\xc3\xa9llo \xf0\x9f\x8c\x8d");
+    KtStorage *ch_arr = kt_str_chars(c, s);
+    assert(kt_array_len(ch_arr) == 7);
+    KtValue c1 = kt_array_get_val(c, ch_arr, 1), c6 = kt_array_get_val(c, ch_arr, 6);
+    assert_str_eq_c((const KtStorage *)c1.u.p, "\xc3\xa9");
+    assert_str_eq_c((const KtStorage *)c6.u.p, "\xf0\x9f\x8c\x8d");
+    kt_value_drop(c, c1); kt_value_drop(c, c6);
+    KtStorage *empty_sep = kt_str_new(c, "", 0);
+    KtStorage *rejoined = kt_str_join(c, ch_arr, empty_sep);
+    assert(kt_str_eq(s, rejoined));
+    kt_drop(c, &rejoined->h); kt_drop(c, &empty_sep->h);
+    kt_drop(c, &ch_arr->h); kt_drop(c, &sl->h); kt_drop(c, &s->h);
+
+    /* starts_with / ends_with / contains / concat / cmp */
+    KtStorage *a = kt_str_new(c, "hello", 5), *b = kt_str_new(c, " world", 6);
+    KtStorage *ab = kt_str_concat(c, a, b);
+    assert_str_eq_c(ab, "hello world");
+    assert(kt_str_starts_with(ab, a) && kt_str_ends_with(ab, b) && kt_str_contains(ab, b));
+    assert(!kt_str_starts_with(ab, b) && kt_str_cmp(a, ab) < 0 && kt_str_cmp(ab, a) > 0);
+    kt_drop(c, &a->h); kt_drop(c, &b->h); kt_drop(c, &ab->h);
+
+    /* trim (ASCII + Unicode whitespace: NBSP U+00A0, EM SPACE U+2003, IDEOGRAPHIC U+3000) */
+    const char *ws = " \t\n\xc2\xa0\xe2\x80\x83hello\xe3\x80\x80\r ";
+    KtStorage *w = kt_str_new(c, ws, strlen(ws));
+    KtStorage *tr = kt_str_trim(c, w);
+    assert_str_eq_c(tr, "hello");
+    kt_drop(c, &w->h); kt_drop(c, &tr->h);
+
+    /* split & join */
+    KtStorage *csv = kt_str_new(c, "a,b,,c", 6), *comma = kt_str_new(c, ",", 1);
+    KtStorage *parts = kt_str_split(c, csv, comma);
+    assert(kt_array_len(parts) == 4);
+    KtStorage *dash = kt_str_new(c, "-", 1);
+    KtStorage *joined = kt_str_join(c, parts, dash);
+    assert_str_eq_c(joined, "a-b--c");
+    kt_drop(c, &joined->h); kt_drop(c, &dash->h); kt_drop(c, &parts->h);
+    kt_drop(c, &csv->h); kt_drop(c, &comma->h);
+    KtStorage *aaa = kt_str_new(c, "aaa", 3), *aa = kt_str_new(c, "aa", 2);
+    parts = kt_str_split(c, aaa, aa);
+    assert(kt_array_len(parts) == 2);
+    KtValue p0 = kt_array_get_val(c, parts, 0), p1 = kt_array_get_val(c, parts, 1);
+    assert_str_eq_c((const KtStorage *)p0.u.p, "");
+    assert_str_eq_c((const KtStorage *)p1.u.p, "a");
+    kt_value_drop(c, p0); kt_value_drop(c, p1);
+    kt_drop(c, &parts->h); kt_drop(c, &aaa->h); kt_drop(c, &aa->h);
+
+    /* parse_int & parse_float */
+    int64_t pi = 0; double pf = 0.0;
+    KtStorage *t1 = kt_str_new(c, " -9223372036854775808 ", 22);
+    assert(kt_parse_int(t1, &pi) && pi == INT64_MIN); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "9223372036854775808", 19);
+    assert(!kt_parse_int(t1, &pi)); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "  +42\xc2\xa0", 7);
+    assert(kt_parse_int(t1, &pi) && pi == 42); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "  3.25e2 ", 9);
+    assert(kt_parse_float(t1, &pf) && pf == 325.0); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "-inf", 4);
+    assert(kt_parse_float(t1, &pf) && isinf(pf) && signbit(pf)); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "NaN", 3);
+    assert(kt_parse_float(t1, &pf) && isnan(pf)); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "0x1p0", 5);
+    assert(!kt_parse_float(t1, &pf)); kt_drop(c, &t1->h);
+    t1 = kt_str_new(c, "12abc", 5);
+    assert(!kt_parse_float(t1, &pf)); kt_drop(c, &t1->h);
+
+    /* show_int / show_u64 / show_str */
+    KtStorage *si = kt_show_int(c, INT64_MIN); assert_str_eq_c(si, "-9223372036854775808"); kt_drop(c, &si->h);
+    KtStorage *su = kt_show_u64(c, UINT64_MAX); assert_str_eq_c(su, "18446744073709551615"); kt_drop(c, &su->h);
+    KtStorage *raw = kt_str_new(c, "a\nb\tc\rd\"e\\f", 11);
+    KtStorage *sh = kt_show_str(c, raw);
+    assert_str_eq_c(sh, "\"a\\nb\\tc\\rd\\\"e\\\\f\"");
+    kt_drop(c, &sh->h); kt_drop(c, &raw->h);
+
+    /* show_float edge floats matching Rust `{:?}` bit-for-bit */
+    check_show_float(c, 0.0, "0.0");
+    check_show_float(c, -0.0, "-0.0");
+    check_show_float(c, (double)NAN, "NaN");
+    check_show_float(c, (double)INFINITY, "inf");
+    check_show_float(c, -(double)INFINITY, "-inf");
+    check_show_float(c, 0.1 + 0.2, "0.30000000000000004");
+    check_show_float(c, 1.0, "1.0");
+    check_show_float(c, 1e-4, "0.0001");
+    check_show_float(c, 1e-5, "1e-5");
+    check_show_float(c, 1e15, "1000000000000000.0");
+    check_show_float(c, 1e16, "1e16");
+    check_show_float(c, nextafter(1.0, 2.0), "1.0000000000000002");
+    check_show_float(c, 0x1p-10, "0.0009765625");
+
+    /* format_spec parity with src/fmt_spec.rs tests */
+    check_fmt_i64(c, 42, "04d", "0042");
+    check_fmt_i64(c, -5, "04d", "-005");
+    check_fmt_i64(c, INT64_MIN, "d", "-9223372036854775808");
+    check_fmt_i64(c, 1234567, ",", "1,234,567");
+    check_fmt_i64(c, 42, "#06x", "0x002a");
+    check_fmt_i64(c, 10, "b", "1010");
+    check_fmt_i64(c, 7, "+d", "+7");
+    check_fmt_i64(c, 7, ">5", "    7");
+    check_fmt_i64(c, 7, "*^5", "**7**");
+    check_fmt_f64(c, 0.123456, ".4f", "0.1235");
+    check_fmt_f64(c, -0.0, ".2f", "-0.00");
+    check_fmt_f64(c, 0.125, ".1%", "12.5%");
+    check_fmt_f64(c, 1234.5, ".2e", "1.23e+03");
+    check_fmt_f64(c, 0.00123, ".2E", "1.23E-03");
+    check_fmt_f64(c, 1234567.89, ",.2f", "1,234,567.89");
+    check_fmt_f64(c, (double)NAN, ".2f", "NaN");
+    check_fmt_f64(c, (double)INFINITY, "+.2f", "+inf");
+    check_fmt_f64(c, -(double)INFINITY, ".2f", "-inf");
+    check_fmt_f64(c, 123.456, ".4g", "123.5");
+    check_fmt_f64(c, 123456.0, ".3g", "1.23e+05");
+    /* Python edge cases from fmt_spec.rs */
+    check_fmt_i64(c, 1234, "010,d", "00,001,234");
+    check_fmt_i64(c, 1234, "09,d", "0,001,234");
+    check_fmt_i64(c, 1234, "08,d", "0,001,234");
+    check_fmt_i64(c, 1234, "07,d", "001,234");
+    check_fmt_i64(c, -1234, "010,d", "-0,001,234");
+    check_fmt_i64(c, 42, "#010_x", "0x000_002a");
+    check_fmt_i64(c, 42, "#07_x", "0x0_002a");
+    check_fmt_f64(c, 1234.5, "012,.2f", "0,001,234.50");
+    check_fmt_f64(c, 1234.5, "011,.2f", "0,001,234.50");
+    check_fmt_f64(c, 999.9, ".3g", "1e+03");
+    check_fmt_f64(c, 999.9, "#.3g", "1.00e+03");
+    check_fmt_f64(c, 999.99, ".4g", "1000");
+    check_fmt_f64(c, 999.99, "#.4g", "1000.");
+    check_fmt_f64(c, 0.00009999, ".3g", "0.0001");
+    check_fmt_f64(c, 0.00009999, "#.3g", "0.000100");
+    check_fmt_f64(c, 1.0, ",.0e", "1e+00");
+    check_fmt_f64(c, 1.0, ",.0E", "1E+00");
+    check_fmt_f64(c, 1.0, "010,.0e", "00,001e+00");
+    check_fmt_u64(c, UINT64_MAX, "030,d", "00,018,446,744,073,709,551,615");
+    check_fmt_i64(c, 1234, ">08d", "00001234");
+    check_fmt_i64(c, -5, ">08d", "000000-5");
+    check_fmt_i64(c, 1234, "<08d", "12340000");
+    check_fmt_i64(c, 1234, "^08d", "00123400");
+    check_fmt_i64(c, 1234, ">010,d", "000001,234");
+    check_fmt_f64(c, 12.5, ">08.1f", "000012.5");
+    check_fmt_str(c, "hi", "0>8s", "000000hi");
+    check_fmt_str(c, "hi", ">5", "   hi");
+    check_fmt_str(c, "hello", ".3", "hel");
+    check_fmt_str(c, "h\xc3\xa9llo", ".2", "h\xc3\xa9");
+    check_fmt_str(c, "x", "\xe2\x98\x85^3", "\xe2\x98\x85x\xe2\x98\x85");
+    KtStorage *bf = kt_format_spec_bool(c, 1, "^6", 2);
+    assert_str_eq_c(bf, " true "); kt_drop(c, &bf->h);
+
+    /* Bytes */
+    uint8_t raw_b[] = {0, 0xff, 0x80, 0x00};
+    KtStorage *bs = kt_bytes_new(c, raw_b, sizeof raw_b);
+    assert(bs->dtype == KT_DTYPE_BYTES && bs->bytes == 4 && memcmp(bs->data, raw_b, 4) == 0);
+    kt_drop(c, &bs->h);
+
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    expect_trap(trap_invalid_utf8, KT_ERR_INVALID);
+    expect_trap(trap_slice_oob, KT_ERR_BOUNDS);
+    expect_trap(trap_empty_split, KT_ERR_INVALID);
+    expect_trap(trap_bad_fmt_spec_empty, KT_ERR_CONVERSION);
+    expect_trap(trap_bad_fmt_spec_str_float, KT_ERR_CONVERSION);
+    expect_trap(trap_bad_fmt_spec_int_prec, KT_ERR_CONVERSION);
+    expect_trap(trap_bad_fmt_spec_float_int, KT_ERR_CONVERSION);
+    puts("PASS UTF-8 String/Bytes, trim/split/join/parse, show_float & fmt_spec parity");
+}
+
+/* 5. Checked & fixed-width numeric helpers */
+static void trap_i64_add_ovf(KtCtx *c) { (void)kt_i64_add(c, INT64_MAX, 1); }
+static void trap_i64_sub_ovf(KtCtx *c) { (void)kt_i64_sub(c, INT64_MIN, 1); }
+static void trap_i64_mul_ovf(KtCtx *c) { (void)kt_i64_mul(c, INT64_MIN, -1); }
+static void trap_i64_neg_ovf(KtCtx *c) { (void)kt_i64_neg(c, INT64_MIN); }
+static void trap_i64_quot_ovf(KtCtx *c) { (void)kt_i64_quot(c, INT64_MIN, -1); }
+static void trap_i64_quot_zero(KtCtx *c) { (void)kt_i64_quot(c, 1, 0); }
+static void trap_i64_rem_zero(KtCtx *c) { (void)kt_i64_rem(c, 1, 0); }
+static void trap_i64_shl_oob(KtCtx *c) { (void)kt_i64_shl(c, 1, 64); }
+static void trap_i64_shr_neg(KtCtx *c) { (void)kt_i64_shr(c, 1, -1); }
+static void trap_f64_to_i64_nan(KtCtx *c) { (void)kt_f64_to_i64(c, (double)NAN); }
+static void trap_f64_to_i64_hi(KtCtx *c) { (void)kt_f64_to_i64(c, 0x1p63); }
+static void trap_i8_ovf(KtCtx *c) { (void)kt_i8_add(c, 127, 1); }
+static void trap_u8_neg(KtCtx *c) { (void)kt_u8_neg(c, 1); }
+static void trap_u64_sub(KtCtx *c) { (void)kt_u64_sub(c, 0, 1); }
+
+static void numeric_test(KtCtx *c) {
+    assert(kt_i64_add(c, 10, -3) == 7);
+    assert(kt_i64_sub(c, 10, 25) == -15);
+    assert(kt_i64_mul(c, -6, 7) == -42);
+    assert(kt_i64_neg(c, -42) == 42);
+    assert(kt_i64_quot(c, -7, 3) == -2);
+    assert(kt_i64_rem(c, -7, 3) == -1);
+    assert(kt_i64_rem(c, INT64_MIN, -1) == 0);
+    assert(kt_i64_floor_mod(c, INT64_MIN, -1) == 0);
+    assert(kt_i64_floor_mod(c, -7, 3) == 2);
+    assert(kt_i64_floor_mod(c, 7, -3) == -2);
+    assert(kt_i64_floor_mod(c, -7, -3) == -1);
+    assert(kt_i64_floor_mod(c, 6, 3) == 0);
+    assert(kt_i64_shl(c, 1, 63) == INT64_MIN);
+    assert(kt_i64_shr(c, -1, 63) == 1);
+    assert(kt_i64_wrapping_add(INT64_MAX, 1) == INT64_MIN);
+    assert(kt_i64_saturating_add(INT64_MAX, 10) == INT64_MAX);
+    assert(kt_i64_saturating_mul(INT64_MAX, -2) == INT64_MIN);
+    int64_t chk = 0;
+    assert(!kt_i64_checked_add(INT64_MAX, 1, &chk));
+    assert(kt_i64_checked_mul(-1, INT64_MAX, &chk) && chk == -INT64_MAX);
+    assert(kt_f64_to_i64(c, -3.9) == -3);
+    assert(kt_f64_to_i64(c, -0x1p63) == INT64_MIN);
+    assert(kt_f64_approx(0.1 + 0.2, 0.3, 1e-12) == 1);
+    assert(kt_f64_approx(0.1, 0.2, 1e-12) == 0);
+    assert(kt_f64_approx((double)NAN, 0.0, 1.0) == 0);
+
+    /* Fixed-width I8/I16/I32/U8/U16/U32/U64 + F32 */
+    assert(kt_i8_wrapping_add(127, 1) == -128);
+    assert(kt_i8_saturating_add(100, 100) == 127);
+    assert(kt_i8_saturating_sub(-100, 100) == -128);
+    int8_t o8 = 0; assert(!kt_i8_checked_mul(16, 16, &o8));
+    assert(kt_i16_from_i64(c, -32768) == INT16_MIN);
+    assert(kt_i32_div(c, -10, 3) == -3);
+    assert(kt_u8_neg(c, 0) == 0);
+    assert(kt_u8_saturating_sub(3, 10) == 0);
+    assert(kt_u16_wrapping_mul(65535, 65535) == 1); /* zero UBSan promotion overflow */
+    assert(kt_u32_saturating_mul(100000U, 100000U) == UINT32_MAX);
+    assert(kt_u64_wrapping_add(UINT64_MAX, 1) == 0);
+    assert(kt_u64_saturating_add(UINT64_MAX, 5) == UINT64_MAX);
+    assert(kt_u64_from_i64(c, 42) == 42);
+    assert(kt_f32_add(1.5f, 2.25f) == 3.75f);
+    assert(kt_f32_sqrt(9.0f) == 3.0f);
+    assert(fabsf(kt_f32_log(kt_f32_exp(1.0f)) - 1.0f) < 1e-5f);
+
+    expect_trap(trap_i64_add_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_i64_sub_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_i64_mul_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_i64_neg_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_i64_quot_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_i64_quot_zero, KT_ERR_DIVZERO);
+    expect_trap(trap_i64_rem_zero, KT_ERR_DIVZERO);
+    expect_trap(trap_i64_shl_oob, KT_ERR_BOUNDS);
+    expect_trap(trap_i64_shr_neg, KT_ERR_BOUNDS);
+    expect_trap(trap_f64_to_i64_nan, KT_ERR_CONVERSION);
+    expect_trap(trap_f64_to_i64_hi, KT_ERR_CONVERSION);
+    expect_trap(trap_i8_ovf, KT_ERR_OVERFLOW);
+    expect_trap(trap_u8_neg, KT_ERR_OVERFLOW);
+    expect_trap(trap_u64_sub, KT_ERR_OVERFLOW);
+    puts("PASS checked i64, INT64_MIN/-1, floor_mod, shifts, f64_to_i64 & fixed-width numerics");
+}
+
+/* 6. Host effects & confined dirfd handles + trap cleanup */
+static void trap_rand_bad_range(KtCtx *c) { (void)kt_host_rand_int(c, 10, 5); }
+typedef struct { const char *dir_path; int recorded_fd; } DirTrapArg;
+static void dir_trap_entry(KtCtx *c, void *arg) {
+    DirTrapArg *a = (DirTrapArg *)arg;
+    KtStorage *p = kt_str_new(c, a->dir_path, strlen(a->dir_path));
+    KtDir *d = NULL;
+    assert(kt_dir_open(c, p, 0, &d, NULL) == KT_IO_OK && d != NULL);
+    a->recorded_fd = kt_dir_fd(d);
+    assert(fcntl(a->recorded_fd, F_GETFD) >= 0);
+    kt_trap(c, KT_ERR_EXPLICIT, 99, "dirfd trap cleanup test");
+}
+static void host_and_dir_test(KtCtx *c) {
+    assert(kt_host_now_ms() > 0);
+    kt_rng_seed(c, 12345);
+    double u = kt_host_rand_uniform(c);
+    assert(u >= 0.0 && u < 1.0);
+    for (int i = 0; i < 64; i++) {
+        int64_t r = kt_host_rand_int(c, -5, 5);
+        assert(r >= -5 && r <= 5);
+    }
+    assert(kt_host_rand_int(c, 7, 7) == 7);
+    expect_trap(trap_rand_bad_range, KT_ERR_BOUNDS);
+
+    /* Host read_line with CRLF + LF + EOF */
+    int pfd[2]; assert(pipe(pfd) == 0);
+    const char *in_data = "first\r\nsecond\nlast";
+    assert(write(pfd[1], in_data, strlen(in_data)) == (ssize_t)strlen(in_data));
+    close(pfd[1]);
+    int saved_in = dup(STDIN_FILENO); assert(saved_in >= 0);
+    assert(dup2(pfd[0], STDIN_FILENO) >= 0);
+    close(pfd[0]);
+    clearerr(stdin);
+    KtStorage *l1 = kt_host_read_line(c);
+    KtStorage *l2 = kt_host_read_line(c);
+    KtStorage *l3 = kt_host_read_line(c);
+    assert(dup2(saved_in, STDIN_FILENO) >= 0);
+    close(saved_in);
+    clearerr(stdin);
+    assert_str_eq_c(l1, "first");
+    assert_str_eq_c(l2, "second");
+    assert_str_eq_c(l3, "last");
+    kt_drop(c, &l1->h); kt_drop(c, &l2->h); kt_drop(c, &l3->h);
+
+    /* Temp directory fixture for host file I/O and confined KtDir */
+    char base[128], root[160], outside[160], sym_file[192], sym_dir[192];
+    snprintf(base, sizeof base, "/tmp/ker_dir_test_%ld", (long)getpid());
+    snprintf(root, sizeof root, "%s/root", base);
+    snprintf(outside, sizeof outside, "%s/outside.txt", base);
+    snprintf(sym_file, sizeof sym_file, "%s/escape_link", root);
+    snprintf(sym_dir, sizeof sym_dir, "%s/dir_link", root);
+    (void)mkdir(base, 0700);
+    (void)mkdir(root, 0700);
+
+    /* Host read_file / write_file (non-trapping on error!) */
+    KtStorage *p_out = kt_str_new(c, outside, strlen(outside));
+    KtStorage *p_content = kt_str_new(c, "outside-secret", 14);
+    KtStorage *err = NULL, *got = NULL;
+    assert(kt_host_write_file(c, p_out, p_content, &err) == KT_IO_OK && !err);
+    assert(kt_host_read_file(c, p_out, &got, &err) == KT_IO_OK && !err);
+    assert_str_eq_c(got, "outside-secret");
+    kt_drop(c, &got->h); kt_drop(c, &p_content->h); kt_drop(c, &p_out->h);
+    KtStorage *p_missing = kt_str_new(c, "/tmp/ker_definitely_missing_file_xyz", 36);
+    assert(kt_host_read_file(c, p_missing, &got, &err) == KT_IO_NOT_FOUND && !got && err);
+    kt_drop(c, &err->h); kt_drop(c, &p_missing->h);
+
+    /* Confined KtDir operations */
+    KtStorage *p_root = kt_str_new(c, root, strlen(root));
+    KtDir *wdir = NULL, *rdir = NULL;
+    assert(kt_dir_open(c, p_root, 1, &wdir, &err) == KT_IO_OK && wdir && !err);
+    assert(kt_dir_open(c, p_root, 0, &rdir, &err) == KT_IO_OK && rdir && !err);
+
+    KtStorage *sub = kt_str_new(c, "sub", 3);
+    KtStorage *f1 = kt_str_new(c, "sub/hello.txt", 13);
+    KtStorage *f2 = kt_str_new(c, "sub/moved.txt", 13);
+    KtStorage *body = kt_str_new(c, "hello confined!", 15);
+    assert(kt_dir_create_dir(c, wdir, sub, &err) == KT_IO_OK);
+    assert(kt_dir_write_text(c, wdir, f1, body, &err) == KT_IO_OK);
+    /* Read-only handle rejects writes */
+    assert(kt_dir_write_text(c, rdir, f1, body, &err) == KT_IO_PERMISSION_DENIED && err);
+    kt_drop(c, &err->h);
+    /* Read back through read-only handle */
+    int ex = 0;
+    assert(kt_dir_exists(c, rdir, f1, &ex, &err) == KT_IO_OK && ex == 1);
+    assert(kt_dir_read_text(c, rdir, f1, &got, &err) == KT_IO_OK);
+    assert_str_eq_c(got, "hello confined!");
+    kt_drop(c, &got->h);
+    /* Rename & list */
+    assert(kt_dir_rename(c, wdir, f1, f2, &err) == KT_IO_OK);
+    KtStorage *entries_arr = NULL;
+    assert(kt_dir_list(c, rdir, sub, &entries_arr, &err) == KT_IO_OK);
+    assert(kt_array_len(entries_arr) == 1);
+    KtValue e0 = kt_array_get_val(c, entries_arr, 0);
+    assert_str_eq_c((const KtStorage *)e0.u.p, "moved.txt");
+    kt_value_drop(c, e0); kt_drop(c, &entries_arr->h);
+
+    /* Escape rejections: absolute, .., NUL, symlink file, symlink dir */
+    assert(symlink(outside, sym_file) == 0);
+    assert(symlink(base, sym_dir) == 0);
+    KtStorage *esc_abs = kt_str_new(c, "/etc/passwd", 11);
+    KtStorage *esc_dotdot = kt_str_new(c, "../outside.txt", 14);
+    KtStorage *esc_mid = kt_str_new(c, "sub/../outside.txt", 18);
+    KtStorage *esc_nul = kt_str_new(c, "a\0b", 3);
+    KtStorage *esc_sym = kt_str_new(c, "escape_link", 11);
+    KtStorage *esc_sdir = kt_str_new(c, "dir_link/outside.txt", 20);
+    assert(kt_dir_read_text(c, rdir, esc_abs, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    assert(kt_dir_read_text(c, rdir, esc_dotdot, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    assert(kt_dir_read_text(c, rdir, esc_mid, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    assert(kt_dir_read_text(c, rdir, esc_nul, &got, &err) == KT_IO_INVALID_INPUT); kt_drop(c, &err->h);
+    assert(kt_dir_read_text(c, rdir, esc_sym, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    assert(kt_dir_read_text(c, rdir, esc_sdir, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    kt_drop(c, &esc_abs->h); kt_drop(c, &esc_dotdot->h); kt_drop(c, &esc_mid->h);
+    kt_drop(c, &esc_nul->h); kt_drop(c, &esc_sym->h); kt_drop(c, &esc_sdir->h);
+
+    /* Trap closes armed KtDir dirfd automatically */
+    {
+        KtCtx *tc = kt_ctx_new(); assert(tc);
+        DirTrapArg arg = { root, -1 };
+        assert(kt_ctx_run(tc, dir_trap_entry, &arg) == K_TRAP && kt_ctx_poisoned(tc));
+        assert(arg.recorded_fd >= 0);
+        assert(fcntl(arg.recorded_fd, F_GETFD) == -1 && errno == EBADF);
+        assert(kt_stats(tc).live_blocks == 0 && kt_stats(tc).live_bytes == 0);
+        kt_ctx_free(tc);
+    }
+
+    /* Clean up fixture via confined API + unlink/rmdir */
+    assert(kt_dir_remove_file(c, wdir, f2, &err) == KT_IO_OK);
+    assert(kt_dir_remove_dir(c, wdir, sub, &err) == KT_IO_OK);
+    kt_dir_close(c, rdir);
+    kt_dir_close(c, wdir);
+    kt_drop(c, &p_root->h); kt_drop(c, &sub->h); kt_drop(c, &f1->h);
+    kt_drop(c, &f2->h); kt_drop(c, &body->h);
+    (void)unlink(sym_file); (void)unlink(sym_dir); (void)unlink(outside);
+    (void)rmdir(root); (void)rmdir(base);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    puts("PASS host effects, non-trapping file I/O, confined KtDir symlink rejection & trap fd cleanup");
+}
+
+/* 7. Canonical Set wrappers over KtSortedDict */
+static void set_test(KtCtx *c) {
+    KtSet *s = kt_set_new(c, &ints);
+    int64_t vals[] = {30, 10, 20, 10, -5, 20};
+    for (size_t i = 0; i < 6; i++) s = kt_set_insert(c, s, kt_int(vals[i]));
+    assert(kt_set_size(s) == 4);
+    assert(kt_set_contains(s, kt_int(-5)) && kt_set_contains(s, kt_int(30)) && !kt_set_contains(s, kt_int(99)));
+    KtSet *snap = s; kt_retain(c, (KtHeader *)snap);
+    s = kt_set_remove(c, s, kt_int(10));
+    assert(kt_set_size(s) == 3 && !kt_set_contains(s, kt_int(10)));
+    assert(kt_set_size(snap) == 4 && kt_set_contains(snap, kt_int(10)));
+    /* Verify canonical sorted order: -5, 20, 30 */
+    KtSortedIter it; kt_sorted_iter(s, &it);
+    KtValue k, v;
+    int64_t expected[] = {-5, 20, 30};
+    for (size_t i = 0; i < 3; i++) {
+        assert(kt_sorted_next(&it, &k, &v) && k.u.i == expected[i] && v.tag == KT_UNIT);
+    }
+    assert(!kt_sorted_next(&it, &k, &v));
+    kt_drop(c, (KtHeader *)snap); kt_drop(c, (KtHeader *)s);
+
+    /* String Set canonical order & ref cleanup */
+    KtSet *ss = kt_set_new(c, &strings);
+    ss = kt_set_insert(c, ss, kt_ref(&kt_str_new(c, "pear", 4)->h));
+    ss = kt_set_insert(c, ss, kt_ref(&kt_str_new(c, "apple", 5)->h));
+    ss = kt_set_insert(c, ss, kt_ref(&kt_str_new(c, "pear", 4)->h));
+    assert(kt_set_size(ss) == 2);
+    kt_sorted_iter(ss, &it);
+    assert(kt_sorted_next(&it, &k, &v)); assert_str_eq_c((const KtStorage *)k.u.p, "apple");
+    assert(kt_sorted_next(&it, &k, &v)); assert_str_eq_c((const KtStorage *)k.u.p, "pear");
+    assert(!kt_sorted_next(&it, &k, &v));
+    kt_drop(c, (KtHeader *)ss);
+    assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
+    puts("PASS canonical Set over KtSortedDict (dedup, COW snapshot, sorted order, 0 leaks)");
+}
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
     uint64_t key[]={UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908)};
@@ -693,6 +1472,13 @@ int main(void) {
     edge_keys(c); sorted_float_test(c); sorted_strings(c,&strings,KT_DTYPE_STRING);
     sorted_strings(c,&bytes_ord,KT_DTYPE_BYTES); generic_test(c); deterministic_test(); reject_entry_test(c); tape_test(c);
     review_fixes_test(c);
+    stats_and_globals_test();
+    million_cons_drop_test(c);
+    array_test(c);
+    string_and_format_test(c);
+    numeric_test(c);
+    host_and_dir_test(c);
+    set_test(c);
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

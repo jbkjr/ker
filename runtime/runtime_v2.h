@@ -11,6 +11,8 @@ int32_t kt_ctx_poisoned(const KtCtx *);
 int32_t kt_ctx_error(const KtCtx *, uint32_t *, uint32_t *, const char **);
 /* Per-context isolate memory cap (SIZE_MAX = unlimited; enforced in slab_alloc). */
 void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
+/* Enable/disable RuntimeStats.bench_report_stats output (default 0 = disabled). */
+void kt_ctx_set_stats_enabled(KtCtx *, int enabled);
 /* Embedders may define KER_RT_EMBEDDER_ONLY before including this header.
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY
@@ -18,6 +20,7 @@ void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
 #include <setjmp.h>
 #include <limits.h>
 #include <float.h>
+#include <math.h>
 #include <pthread.h>
 typedef struct { _Atomic int64_t rc; uint32_t desc_id; uint16_t tag, flags; } KtHeader;
 typedef struct { uint32_t bytes, align, nstrong, scan_kind; } KtTypeDesc;
@@ -38,6 +41,8 @@ struct KtCtx {
     KtError error, deferred_trap;
     uint64_t sip_key[2], rng[4], next_generation; uintptr_t stack_low, stack_high;
     uint32_t status; uint8_t poisoned, active, embedded, draining, finalizer_trapped;
+    uint8_t stats_enabled;
+    KtValue *globals; size_t nglobals;
 };
 typedef struct {
     _Alignas(64) KtHeader h; KtLease *lease; void *data;
@@ -65,11 +70,21 @@ enum { KT_SCAN_FIXED, KT_SCAN_STORAGE, KT_SCAN_DICT, KT_SCAN_PAGE,
        KT_SCAN_SORTED, KT_SCAN_NODE, KT_SCAN_SHAPE, KT_SCAN_LEASE, KT_SCAN_TENSOR, KT_SCAN_ORD };
 enum { KT_D_CONS, KT_D_STORAGE, KT_D_DICT, KT_D_PAGE, KT_D_SORTED,
        KT_D_NODE, KT_D_SHAPE, KT_D_LEASE, KT_D_TENSOR, KT_D_ORD, KT_D_BUILTIN_COUNT };
-enum { KT_DTYPE_F64=1, KT_DTYPE_STRING, KT_DTYPE_BYTES };
+enum { KT_DTYPE_F64=1, KT_DTYPE_STRING, KT_DTYPE_BYTES, KT_DTYPE_I64=4, KT_DTYPE_VAL=5 };
 /* INLINE: payload immediately follows the header in the same allocation.
  * Otherwise data is externally owned (e.g. by the optional lease). */
 enum { KT_STORAGE_INLINE=1 };
-enum { KT_ERR_OOM=1, KT_ERR_OVERFLOW, KT_ERR_INVALID, KT_ERR_THREAD };
+enum {
+    KT_ERR_OOM=1, KT_ERR_OVERFLOW, KT_ERR_INVALID, KT_ERR_THREAD,
+    KT_ERR_BOUNDS, KT_ERR_CONTRACT, KT_ERR_DIVZERO, KT_ERR_KEY,
+    KT_ERR_IO, KT_ERR_EXPLICIT, KT_ERR_CONVERSION, KT_ERR_STACK
+};
+/* Non-trapping host/directory I/O status codes (0 = success). */
+enum {
+    KT_IO_OK=0, KT_IO_NOT_FOUND=1, KT_IO_PERMISSION_DENIED=2,
+    KT_IO_PATH_ESCAPE=3, KT_IO_ALREADY_EXISTS=4, KT_IO_INVALID_INPUT=5,
+    KT_IO_OTHER=6
+};
 enum { KT_LEASE_EXCLUSIVE=1, KT_LEASE_IMMUTABLE=2 };
 struct KtImage { const KtTypeDesc *descs; uint32_t ndescs; };
 struct KtLease { KtHeader h; KtHeader *producer; uint64_t device, fence, epoch;
@@ -78,7 +93,10 @@ struct KtShape { KtHeader h; uint32_t ndim, reserved; int64_t dims_strides[]; };
 struct KtBoundary { jmp_buf jump; KtBoundary *outer; KtPrompt *saved_prompts; };
 typedef void (*KtNativeRelease)(void *); /* trusted native, non-reentrant, noexcept */
 typedef void (*KtEntry)(KtCtx *, void *);
-typedef struct { uint64_t allocations, reuses, frees, node_copies, system_allocations, live_blocks; } KtStats;
+typedef struct {
+    uint64_t allocations, reuses, frees, node_copies, system_allocations, live_blocks;
+    uint64_t adt_allocs, adt_reuses, live_bytes;
+} KtStats;
 int32_t kt_ctx_run(KtCtx *, KtEntry, void *);
 void kt_ctx_abort_discard(KtCtx *);
 /* Guard a language finally block during finalizer drain: preserves the first
@@ -199,5 +217,183 @@ void kt_abort_set(KtCtx *, KtPrompt *, uint32_t, KtHeader *);
 KtHeader *kt_abort_claim(KtCtx *, KtPrompt *, uint32_t *);
 void kt_tape_push(KtCtx *, KtPrompt *, KtPost, KtValue *, size_t);
 KtValue kt_tape_fold(KtCtx *, KtPrompt *, KtValue);
+
+/* ---- Per-KtCtx globals (isolated across contexts for --shared) ---------- */
+void kt_ctx_init_globals(KtCtx *ctx, size_t n);
+/* Returns an owned retained copy; traps KT_ERR_INVALID if uninitialized/OOB. */
+KtValue kt_ctx_get_global(KtCtx *ctx, size_t idx);
+/* Consumes owned val and drops any prior initialized value in slot idx. */
+void kt_ctx_set_global(KtCtx *ctx, size_t idx, KtValue val);
+
+/* ---- Dynamic / COW / Unique-In-Place KtArray (64B-aligned inline) ------- */
+KtStorage *kt_array_new_f64(KtCtx *ctx, const double *elems, size_t len);
+KtStorage *kt_array_new_i64(KtCtx *ctx, const int64_t *elems, size_t len);
+/* Borrows elems[0..len]; retains each KT_REF element so the returned KtStorage
+ * owns one strong reference to every element. */
+KtStorage *kt_array_new_val(KtCtx *ctx, const KtValue *elems, size_t len);
+size_t kt_array_len(const KtStorage *arr);
+double kt_array_get_f64(KtCtx *ctx, const KtStorage *arr, int64_t idx);
+int64_t kt_array_get_i64(KtCtx *ctx, const KtStorage *arr, int64_t idx);
+/* Returns an owned retained KtValue. */
+KtValue kt_array_get_val(KtCtx *ctx, const KtStorage *arr, int64_t idx);
+/* Mutators consume arr (and owned v for _val); 0 allocations when unique and
+ * unborrowed, COW clone when shared. */
+KtStorage *kt_array_set_f64(KtCtx *ctx, KtStorage *arr, int64_t idx, double v);
+KtStorage *kt_array_set_i64(KtCtx *ctx, KtStorage *arr, int64_t idx, int64_t v);
+KtStorage *kt_array_set_val(KtCtx *ctx, KtStorage *arr, int64_t idx, KtValue v);
+KtStorage *kt_array_push_f64(KtCtx *ctx, KtStorage *arr, double v);
+KtStorage *kt_array_push_i64(KtCtx *ctx, KtStorage *arr, int64_t v);
+KtStorage *kt_array_push_val(KtCtx *ctx, KtStorage *arr, KtValue v);
+/* Consumes a, borrows b. */
+KtStorage *kt_array_concat_f64(KtCtx *ctx, KtStorage *a, const KtStorage *b);
+KtStorage *kt_array_concat_i64(KtCtx *ctx, KtStorage *a, const KtStorage *b);
+KtStorage *kt_array_concat_val(KtCtx *ctx, KtStorage *a, const KtStorage *b);
+KtStorage *kt_array_range(KtCtx *ctx, int64_t lo, int64_t hi);
+int64_t kt_array_sum_i64(KtCtx *ctx, const KtStorage *arr);
+double kt_array_sum_f64(const KtStorage *arr);
+double kt_array_dot_f64(KtCtx *ctx, const KtStorage *a, const KtStorage *b);
+/* Consumes arr; updates in-place with 0 allocations when unique and unborrowed. */
+KtStorage *kt_array_scale_f64(KtCtx *ctx, KtStorage *arr, double s);
+/* Unique nested-array update helpers (`grid[i][j] = v` with 0 copies). */
+KtStorage *kt_array_ensure_unique_val(KtCtx *ctx, KtStorage *arr);
+/* Requires unique_arr to be unique and unborrowed: moves out slot idx without
+ * bumping RC, writing kt_unit() into the slot so drops stay safe on traps. */
+KtValue kt_array_take_slot_val(KtCtx *ctx, KtStorage *unique_arr, int64_t idx);
+/* Consumes owned v, writes it into slot idx, and drops prior slot value. */
+void kt_array_put_slot_val(KtCtx *ctx, KtStorage *unique_arr, int64_t idx, KtValue v);
+
+/* ---- UTF-8 String & Bytes Runtime --------------------------------------- */
+/* Allocates inline KT_DTYPE_STRING with a NUL terminator byte after byte_len
+ * while keeping bytes == byte_len. Traps KT_ERR_INVALID on invalid UTF-8. */
+KtStorage *kt_str_new(KtCtx *ctx, const char *utf8, size_t byte_len);
+KtStorage *kt_bytes_new(KtCtx *ctx, const uint8_t *data, size_t len);
+KtStorage *kt_str_concat(KtCtx *ctx, const KtStorage *a, const KtStorage *b);
+size_t kt_str_byte_len(const KtStorage *s);
+size_t kt_str_char_len(const KtStorage *s);
+KtStorage *kt_str_slice(KtCtx *ctx, const KtStorage *s, int64_t start, int64_t end);
+KtStorage *kt_str_chars(KtCtx *ctx, const KtStorage *s);
+int kt_str_starts_with(const KtStorage *s, const KtStorage *sub);
+int kt_str_ends_with(const KtStorage *s, const KtStorage *sub);
+int kt_str_contains(const KtStorage *s, const KtStorage *sub);
+KtStorage *kt_str_trim(KtCtx *ctx, const KtStorage *s);
+KtStorage *kt_str_split(KtCtx *ctx, const KtStorage *s, const KtStorage *sep);
+KtStorage *kt_str_join(KtCtx *ctx, const KtStorage *arr_val, const KtStorage *sep);
+int kt_str_cmp(const KtStorage *a, const KtStorage *b);
+int kt_str_eq(const KtStorage *a, const KtStorage *b);
+int kt_parse_int(const KtStorage *s, int64_t *out);
+int kt_parse_float(const KtStorage *s, double *out);
+KtStorage *kt_show_int(KtCtx *ctx, int64_t v);
+KtStorage *kt_show_u64(KtCtx *ctx, uint64_t v);
+KtStorage *kt_show_float(KtCtx *ctx, double v);
+KtStorage *kt_show_str(KtCtx *ctx, const KtStorage *s);
+KtStorage *kt_format_spec_i64(KtCtx *ctx, int64_t v, const char *spec, size_t spec_len);
+KtStorage *kt_format_spec_u64(KtCtx *ctx, uint64_t v, const char *spec, size_t spec_len);
+KtStorage *kt_format_spec_f64(KtCtx *ctx, double v, const char *spec, size_t spec_len);
+KtStorage *kt_format_spec_str(KtCtx *ctx, const KtStorage *v, const char *spec, size_t spec_len);
+KtStorage *kt_format_spec_bool(KtCtx *ctx, int v, const char *spec, size_t spec_len);
+
+/* ---- Checked & Fixed-Width Numeric Helpers ------------------------------ */
+int64_t kt_i64_add(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_sub(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_mul(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_neg(KtCtx *ctx, int64_t a);
+int64_t kt_i64_quot(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_rem(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_floor_mod(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_shl(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_shr(KtCtx *ctx, int64_t a, int64_t b);
+int64_t kt_i64_wrapping_add(int64_t a, int64_t b);
+int64_t kt_i64_wrapping_sub(int64_t a, int64_t b);
+int64_t kt_i64_wrapping_mul(int64_t a, int64_t b);
+int kt_i64_checked_add(int64_t a, int64_t b, int64_t *out);
+int kt_i64_checked_sub(int64_t a, int64_t b, int64_t *out);
+int kt_i64_checked_mul(int64_t a, int64_t b, int64_t *out);
+int64_t kt_i64_saturating_add(int64_t a, int64_t b);
+int64_t kt_i64_saturating_sub(int64_t a, int64_t b);
+int64_t kt_i64_saturating_mul(int64_t a, int64_t b);
+int64_t kt_f64_to_i64(KtCtx *ctx, double x);
+int kt_f64_approx(double a, double b, double tol);
+
+#define KT_DECL_FIXED_INT(name, ctype) \
+    ctype kt_##name##_add(KtCtx *ctx, ctype a, ctype b); \
+    ctype kt_##name##_sub(KtCtx *ctx, ctype a, ctype b); \
+    ctype kt_##name##_mul(KtCtx *ctx, ctype a, ctype b); \
+    ctype kt_##name##_div(KtCtx *ctx, ctype a, ctype b); \
+    ctype kt_##name##_neg(KtCtx *ctx, ctype a); \
+    ctype kt_##name##_from_i64(KtCtx *ctx, int64_t x); \
+    ctype kt_##name##_from_f64(KtCtx *ctx, double x); \
+    ctype kt_##name##_wrapping_add(ctype a, ctype b); \
+    ctype kt_##name##_wrapping_sub(ctype a, ctype b); \
+    ctype kt_##name##_wrapping_mul(ctype a, ctype b); \
+    int kt_##name##_checked_add(ctype a, ctype b, ctype *out); \
+    int kt_##name##_checked_sub(ctype a, ctype b, ctype *out); \
+    int kt_##name##_checked_mul(ctype a, ctype b, ctype *out); \
+    ctype kt_##name##_saturating_add(ctype a, ctype b); \
+    ctype kt_##name##_saturating_sub(ctype a, ctype b); \
+    ctype kt_##name##_saturating_mul(ctype a, ctype b)
+
+KT_DECL_FIXED_INT(i8, int8_t);
+KT_DECL_FIXED_INT(i16, int16_t);
+KT_DECL_FIXED_INT(i32, int32_t);
+KT_DECL_FIXED_INT(u8, uint8_t);
+KT_DECL_FIXED_INT(u16, uint16_t);
+KT_DECL_FIXED_INT(u32, uint32_t);
+KT_DECL_FIXED_INT(u64, uint64_t);
+#undef KT_DECL_FIXED_INT
+
+static inline float kt_f32_from_i64(int64_t x) { return (float)(double)x; }
+static inline float kt_f32_from_f64(double x) { return (float)x; }
+static inline float kt_f32_neg(float a) { return -a; }
+static inline float kt_f32_add(float a, float b) { return (float)((double)a + (double)b); }
+static inline float kt_f32_sub(float a, float b) { return (float)((double)a - (double)b); }
+static inline float kt_f32_mul(float a, float b) { return (float)((double)a * (double)b); }
+static inline float kt_f32_div(float a, float b) { return (float)((double)a / (double)b); }
+static inline float kt_f32_sqrt(float a) { return (float)sqrt((double)a); }
+static inline float kt_f32_exp(float a) { return (float)exp((double)a); }
+static inline float kt_f32_log(float a) { return (float)log((double)a); }
+
+/* ---- Host Effects & Confined Dirfd Handles ------------------------------ */
+void kt_host_print(const KtStorage *s);
+void kt_host_println(const KtStorage *s);
+void kt_host_eprint(const KtStorage *s);
+void kt_host_eprintln(const KtStorage *s);
+KtStorage *kt_host_read_line(KtCtx *ctx);
+int64_t kt_host_now_ms(void);
+double kt_host_rand_uniform(KtCtx *ctx);
+int64_t kt_host_rand_int(KtCtx *ctx, int64_t lo, int64_t hi);
+void kt_host_bench_reset_stats(KtCtx *ctx);
+void kt_host_bench_report_stats(const KtCtx *ctx, const KtStorage *label);
+void kt_host_debug_trace(const KtStorage *label, const KtStorage *shown);
+/* Non-trapping file I/O: returns KT_IO_OK (0) on success, or KT_IO_* (!= 0)
+ * with an owned diagnostic string in *out_err (if non-NULL). */
+int kt_host_read_file(KtCtx *ctx, const KtStorage *path, KtStorage **out_content, KtStorage **out_err);
+int kt_host_write_file(KtCtx *ctx, const KtStorage *path, const KtStorage *content, KtStorage **out_err);
+
+typedef struct KtDir KtDir;
+/* Confined directory capability backed by an owned dirfd armed via
+ * kt_resource_arm_fd (so traps always close the descriptor). */
+int kt_dir_open(KtCtx *ctx, const KtStorage *path, int writable, KtDir **out_dir, KtStorage **out_err);
+void kt_dir_close(KtCtx *ctx, KtDir *dir);
+int kt_dir_fd(const KtDir *dir);
+int kt_dir_read_text(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_text, KtStorage **out_err);
+int kt_dir_read_bytes(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_bytes, KtStorage **out_err);
+int kt_dir_write_text(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, const KtStorage *text, KtStorage **out_err);
+int kt_dir_write_bytes(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, const KtStorage *bytes, KtStorage **out_err);
+int kt_dir_list(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_arr, KtStorage **out_err);
+int kt_dir_exists(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, int *out_exists, KtStorage **out_err);
+int kt_dir_create_dir(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_err);
+int kt_dir_remove_file(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_err);
+int kt_dir_remove_dir(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_err);
+int kt_dir_rename(KtCtx *ctx, const KtDir *dir, const KtStorage *from_rel, const KtStorage *to_rel, KtStorage **out_err);
+
+/* ---- Canonical Set Convenience Wrappers (over KtSortedDict) ------------- */
+typedef KtSortedDict KtSet;
+KtSet *kt_set_new(KtCtx *ctx, const KtOrd *ord);
+/* Consumes set and owned elem. */
+KtSet *kt_set_insert(KtCtx *ctx, KtSet *set, KtValue elem);
+/* Consumes set, borrows elem. */
+KtSet *kt_set_remove(KtCtx *ctx, KtSet *set, KtValue elem);
+int kt_set_contains(const KtSet *set, KtValue elem);
+size_t kt_set_size(const KtSet *set);
 #endif /* private ABI */
 #endif
