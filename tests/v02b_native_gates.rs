@@ -197,8 +197,10 @@ fn gate_01_million_op_reverse_ad_exact_leak_free_constant_stack() {
     assert_eq!(program_output(&stdout), "loss = 250001.0\ndx = 1.0\ndb = 500000.0\nnodes = 1000003\n");
     assert_eq!(stats(&stdout, "exit")["live_bytes"], 0);
 
-    // The limit really binds: a million-deep non-tail recursion overflows it.
-    let deep = "type L = Nil | Cons(Int, L)\n\nfn mk(n: Int) -> L {\n  if n == 0 { Nil } else { Cons(n, mk(n - 1)) }\n}\n\nfn size(l: L, acc: Int) -> Int {\n  match l {\n    Nil => acc,\n    Cons(_, t) => size(t, acc + 1),\n  }\n}\n\nfn main() ! Console {\n  println(\"{size(mk(1000000), 0)}\")\n}\n";
+    // The limit really binds: a million-deep non-tail recursion overflows it
+    // (`1 + depth(..)`: neither a tail call nor a constructor around one,
+    // which v0.3 compiles to loops).
+    let deep = "fn depth(n: Int) -> Int {\n  if n == 0 { 0 } else { 1 + depth(n - 1) }\n}\n\nfn main() ! Console {\n  println(\"{depth(1000000)}\")\n}\n";
     let o = run_small_stack(&t, "deep", deep, false);
     assert!(!o.status.success() && text(&o.stderr).contains("stack overflow"), "a 1M-deep recursion fit in 1 MiB, so the check proves nothing: {}", text(&o.stderr));
 }

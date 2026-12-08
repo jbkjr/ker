@@ -2233,6 +2233,14 @@ impl Flow<'_> {
                 if s.status != StatusPath::Ok {
                     self.err("TailCall requires OK status");
                 }
+                // v0.3: a tail call through an owned closure consumes it; the
+                // C emitter drops it once the callee has run (directly after
+                // the call, or in the tail-request driver loop).
+                if let Target::Closure(cv, _) = t {
+                    if self.val(*cv).mode == Mode::Owned && s.vals.contains_key(cv) {
+                        self.consume(&mut s, *cv, &Set::new());
+                    }
+                }
                 self.exit(&s);
                 vec![]
             }

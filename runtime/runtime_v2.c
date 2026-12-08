@@ -12,6 +12,7 @@
 #  define _POSIX_C_SOURCE 200809L
 # endif
 #endif
+#define KT_RUNTIME_IMPL 1
 #include "runtime_v2.h"
 #include <stdlib.h>
 #include <string.h>

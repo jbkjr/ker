@@ -439,9 +439,18 @@ pub struct Function {
     /// Always `None` for lambdas, handler pieces, join points, tests and
     /// props. Printed by `ker ir`; enforced in a later stage (MIR/LIR).
     pub fbip: Option<Option<u32>>,
+    /// The surface `@tco` annotation (v0.3): every recursive call of the
+    /// function must compile to a loop (self or mutual tail call, or tail
+    /// recursion modulo cons); checked by `crate::tco::check_program`.
+    pub tco: bool,
 }
 
 /// The [`Function::fbip`] value for a declaration's attributes.
+/// The [`Function::tco`] value for a declaration's attributes.
+pub fn tco_of(attrs: &[crate::ast::Attr]) -> bool {
+    attrs.iter().any(|a| matches!(a.kind, crate::ast::AttrKind::Tco))
+}
+
 pub fn fbip_of(attrs: &[crate::ast::Attr]) -> Option<Option<u32>> {
     attrs.iter().find_map(|a| match a.kind {
         crate::ast::AttrKind::Fbip(None) | crate::ast::AttrKind::Fbip(Some(0)) => Some(None),
@@ -1509,7 +1518,7 @@ impl fmt::Display for Program {
                 Some(None) => "@fbip ".to_string(),
                 Some(Some(n)) => format!("@fbip({}) ", n),
             };
-            writeln!(f, "\n{}fn {} [{}]({}) -> {}  // {:?}", fbip, func.name, caps, ps, func.ret, func.kind)?;
+            writeln!(f, "\n{}fn {} [{}]({}) -> {}  // {:?}", format!("{}{}", if func.tco { "@tco " } else { "" }, fbip), func.name, caps, ps, func.ret, func.kind)?;
             let mut s = String::new();
             self.expr_str(&func.body, 1, &mut s);
             write!(f, "{}", s)?;

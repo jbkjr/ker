@@ -199,6 +199,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
         typed = infer::infer_program(&resolved, &div);
     }
     resolve::check_cyclic_constants(&resolved, &mut diags);
+    diags.extend(crate::tco::check_program(&resolved));
     diags.append(&mut typed.diagnostics);
     let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);

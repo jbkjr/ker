@@ -1,6 +1,6 @@
-# Ker Reference — Chapter 2: Memory, In-Place Reuse, and Native Embedding (`v0.2b`)
+# Ker Reference — Chapter 2: Memory, In-Place Reuse, and Native Embedding (`v0.3`)
 
-Ker values are immutable, but their storage need not be. The native compiler can reuse storage that nobody else can observe. This chapter describes the native backend in `v0.2b`; the reference evaluator implements the same value semantics, not the same memory layout or cost model.
+Ker values are immutable, but their storage need not be. The native compiler can reuse storage that nobody else can observe. This chapter describes the native backend in `v0.3`; the reference evaluator implements the same value semantics, not the same memory layout or cost model.
 
 ---
 
@@ -77,7 +77,97 @@ fn main() ! Console {
 }
 ```
 
-`ker check` accepts the annotation, but the native build performs the allocation verification. Checked integer addition may still overflow; zero allocation does not imply trap-free execution. Positive budgets (`@fbip(n)` for `n > 0`), `@tco`, and `@kernel` remain reserved for later milestones.
+`ker check` accepts the annotation, but the native build performs the allocation verification. Checked integer addition may still overflow; zero allocation does not imply trap-free execution. Positive budgets (`@fbip(n)` for `n > 0`) and `@kernel` remain reserved for later milestones.
+
+### 1.3 Guaranteed tail calls and `@tco`
+
+A call in tail position (the last thing a function does before returning) never grows the native stack:
+
+| Tail call | Native implementation |
+|---|---|
+| A function calling itself | A loop inside the function, including when its arguments reuse the cells it just matched. |
+| A cycle of functions calling each other (mutual recursion) | Each member's body is a step of a shared loop, so the cycle runs in constant stack space. |
+| A call through a function value or closure | A trampoline: the caller returns a request naming the next function and its arguments, and the loop that drives the cycle makes the call. Closures created along the way are freed as the loop moves on. |
+
+So the three functions below run a million steps (or ten million) in constant stack space. Each step of the indirect `hop` and `bounce` cycle goes through a function value.
+
+```ker
+@tco
+fn count(n: Int, acc: Int) -> Int {
+  if n == 0 { acc } else { count(n - 1, acc + 1) }
+}
+
+@tco
+fn is_even(n: Int) -> Bool {
+  if n == 0 { true } else { is_odd(n - 1) }
+}
+
+fn is_odd(n: Int) -> Bool {
+  if n == 0 { false } else { is_even(n - 1) }
+}
+
+fn bounce(n: Int, k: (Int) -> Int) -> Int {
+  if n == 0 { 0 } else { k(n - 1) }
+}
+
+fn hop(n: Int) -> Int {
+  bounce(n, hop)
+}
+
+fn main() ! Console {
+  println(show(count(100000, 0)))
+  println(show(is_even(100000)))
+  println(show(hop(100000)))
+}
+```
+
+Tail calls are optimized whether or not a function is annotated. `@tco` turns the optimization into a checked promise: every call from an `@tco` function back into its own recursive cycle must be a tail call (or a constructor around one, see 1.4). Otherwise `ker check` and every native build reject the program with `E_TCO`, naming the function and the offending call:
+
+```text
+error[E_TCO]: `depth` is marked `@tco`, but this recursive call is not in tail position: it would use stack space for every step instead of running as a loop.
+  --> depth.ker:3:30
+```
+
+### 1.4 Constructor tail calls (TRMC) with in-place reuse
+
+A recursive call whose result goes straight into a constructor, as in `Cons(f(x), map(rest, f))`, is not a tail call in the usual sense: the constructor is built after the call returns. Native code compiles such calls in *destination-passing style*: it builds the constructor first with an empty hole where the recursive result belongs, then fills the hole on the next step of a loop. This is tail recursion modulo cons (TRMC). It applies to `list::map`, `list::filter`, `list::append` (the same as `++` on lists) and to your own functions over lists and user-defined (also generic) data types, so they run in constant stack space on inputs of any length.
+
+TRMC combines with FBIP reuse. When the input is uniquely owned, each matched cell becomes the new cell that is written into the hole, so a whole traversal allocates nothing. The `@fbip(0)` check accepts such a function, and its uniqueness requirement makes the loop allocation-free. When the input is shared, the loop allocates fresh cells and the original stays unchanged:
+
+```ker
+use std::list::{List, Cons, Nil}
+
+@fbip(0)
+fn inc_all(xs: List[Int]) -> List[Int] {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => Cons(x + 1, inc_all(rest)),
+  }
+}
+
+fn upto(n: Int, acc: List[Int]) -> List[Int] {
+  if n == 0 { acc } else { upto(n - 1, Cons(n, acc)) }
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs = upto(3, Nil)
+  let label = "inc_all"
+  bench_reset_stats()
+  let ys = inc_all(xs)
+  bench_report_stats(label)
+  println(show(ys))
+  let kept = upto(3, Nil)
+  let doubled = list::map(kept, fn(x: Int) { x * 2 })
+  println(show(kept))
+  println(show(doubled))
+}
+```
+
+Natively, the `inc_all` report shows `allocs=0 adt_reuses=3`; on a million-cell list it shows `adt_reuses=1000000` and still no allocations. `kept` prints unchanged after `list::map`. A partially built result is always well formed (its hole is empty), so if the traversal is interrupted, for example by an abortive effect in the mapped function or a trap, everything already built is freed.
+
+### 1.5 Borrowed parameters
+
+A function that only reads a heap parameter (matches it, reads its fields and passes them on to further reads) does not need to own it. The native compiler infers this across functions: such a parameter is *borrowed*, so the caller keeps its reference and neither side adjusts reference counts. Traversals such as summing a list, measuring its length or folding over a tree therefore run without a single retain or release on the structure they walk, and the caller can keep using the value afterwards. The inference is conservative. A parameter stays owned when the function stores it, returns it, passes it to a function that consumes it, or rebuilds the same type in its body (so the cell could be reused), and in `@fbip` functions and functions with contracts.
 
 ---
 
@@ -119,7 +209,7 @@ The two-field value carries a number and its derivative without allocating an ob
 
 ## 3. Which Effects Compile Natively?
 
-The evaluator supports the effect-handler semantics described in [Chapter 1](01-surface-and-effects.md). Native compilation in `v0.2b` distinguishes the following clause shapes, based on how a handler uses `resume` (the rest of the handled computation).
+The evaluator supports the effect-handler semantics described in [Chapter 1](01-surface-and-effects.md), and so does native compilation. Native code distinguishes the following clause shapes, based on how a handler uses `resume` (the rest of the handled computation), and picks the cheapest implementation each one allows.
 
 | Clause shape | Native implementation |
 |---|---|
@@ -127,7 +217,8 @@ The evaluator supports the effect-handler semantics described in [Chapter 1](01-
 | Abortive (`-> Never`) | The `KtCtx` status channel carries the abort and its target up through enclosing frames; inner `finally` clauses run last-in, first-out under their own enclosing handlers. The catching handler's own `finally` runs after its clause (an abort it does not catch runs it before propagating). |
 | Non-resuming `ctl` clause | The clause body runs at the perform site, before the inner `finally` clauses the abort then unwinds, as in the evaluator. A clause that only returns a literal or variable may run after them (the order is not observable). Such a clause on a handler whose result is generic or borrowed reports `E_NATIVE_UNSUPPORTED`. |
 | Restricted local one-shot (`Once`, from `ctl`) | Record a pure post-`resume` computation and its needed values on a tape, then apply those records in reverse order. Constant stack space for the chain of handled operations, but tape records consume heap memory (the native `continuation_allocs=0` counter does not count them). |
-| General suspending `Once` or multi-shot `Many` | Unsupported in the `v0.2b` native backend; full native support is planned for `v0.3`. |
+| General one-shot (`Once`, from `ctl`) | The perform captures the rest of the handled computation as a heap continuation (counted by `continuation_allocs`) up to the handler, which may resume it at most once, anywhere in its clause, including after reading or updating handler state. Resuming twice traps. |
+| Multi-shot (`Many`, from `multi`) | The same capture, but the continuation can be resumed any number of times, each time continuing from the captured point. |
 
 A simple call-like operation:
 
@@ -197,6 +288,37 @@ fn main() ! Console {
 
 This prints `inner cleanup`, `caught`, `handler cleanup`, then `-1`.
 
+A call-like clause is specialized at each perform site the compiler can resolve. When the handler in scope is the expected one, the perform calls the clause directly with its typed arguments, without searching the handler stack or boxing values; a stateful handler's state is read and written in place. A loop of a million `State`-style operations takes about a millisecond natively (`--opt 2`) and captures no continuations. Other handlers take the general path.
+
+General `Once` and `Many` clauses compile natively too. Here `ask` resumes once in a non-tail position, and `flip` resumes twice:
+
+```ker
+effect Ask { ctl ask() -> Int }
+
+effect Flip { multi flip() -> Bool }
+
+fn twice_asked() -> Int ! Ask {
+  ask() + ask()
+}
+
+fn both() -> Int ! Flip {
+  if flip() { 1 } else { 2 }
+}
+
+fn main() ! Console {
+  let once = handle twice_asked() {
+    ask() => resume(10) + 1,
+  }
+  let many = handle both() {
+    flip() => resume(true) * 10 + resume(false),
+  }
+  println(show(once))
+  println(show(many))
+}
+```
+
+This prints `22` and `12`.
+
 The restricted local one-shot transform requires a single local `resume` in an accepted clause shape, with a pure postlude (code after `resume`) and ordinary capturable values. It cannot let the continuation escape, read handler state after resuming, cross an active inner finalizer, or have a `finally` on that handler. See [examples/08_reverse_ad_ml.ker](../../examples/08_reverse_ad_ml.ker) for reverse-mode automatic differentiation using this transform.
 
 The `tick`/`stop` witness exercises a subtle boundary: the abort supplies 40 to the same handler, but the pending `tick` postlude must still add 1.
@@ -226,7 +348,7 @@ fn main() ! Console {
 | Command | Backend |
 |---|---|
 | `ker run FILE` or `ker run --eval FILE` | Reference evaluator (the default). |
-| `ker run --native FILE` or `ker run --native-only FILE` | Native compilation; unsupported clause shapes report `E_NATIVE_UNSUPPORTED`. |
+| `ker run --native FILE` or `ker run --native-only FILE` | Native compilation; the few remaining native limits (such as the non-resuming clause above) report `E_NATIVE_UNSUPPORTED`. |
 | `ker run --native --allow-eval-fallback FILE` | Explicitly permit evaluator fallback on unsupported native features. |
 | `ker run --native --native-only --asan FILE` | Native only, with address and undefined-behavior sanitizers enabled. |
 
@@ -264,14 +386,14 @@ ker build --shared -o libarithmetic --emit-header arithmetic.h --emit-python ari
 
 This produces `libarithmetic.dylib` on macOS or `libarithmetic.so` on Linux, plus a C header and Python `ctypes` module. The library exports the entry file's non-generic `pub` functions (excluding `main`); private helpers stay internal, and a library does not need a `main`. Two exports whose names map to the same C symbol are a compile error (`E_NATIVE_UNSUPPORTED`); rename one. The generated header specifies an ABI version and hash and keeps runtime object headers private.
 
-An exported function may perform only host effects (`Console`, `Clock`, `Rand`, `ReadFS`, `WriteFS`, `RuntimeStats`) besides diverging. A `pub fn` that performs a user effect (including `Throw`) is rejected with `E_NATIVE_UNSUPPORTED`, because nothing at the library boundary could handle it: handle the effect inside the library and export the handled function instead. `KT_STATUS_ABORT` is therefore not produced by v0.2b exports.
+An exported function may perform only host effects (`Console`, `Clock`, `Rand`, `ReadFS`, `WriteFS`, `RuntimeStats`) besides diverging. A `pub fn` that performs a user effect (including `Throw`) is rejected with `E_NATIVE_UNSUPPORTED`, because nothing at the library boundary could handle it: handle the effect inside the library and export the handled function instead. `KT_STATUS_ABORT` is therefore not produced by exports.
 
 The example's entry point is `int32_t kt_export_add_checked(KtCtx *ctx, int64_t p0, int64_t p1, int64_t *out)`. The return code is a status, not the Ker function's result; read the output parameter only on success. A `Unit` result needs no output parameter.
 
 | Runtime status (`runtime_v2.h`) | Generated header status | Meaning |
 |---|---|---|
 | `K_OK` = 0 | `KT_STATUS_OK` | Success. |
-| `K_ABORT` = 1 | `KT_STATUS_ABORT` | Unhandled abort; reserved (v0.2b exports cannot perform user effects). Discard it with `kt_ctx_abort_discard` before reusing the context. |
+| `K_ABORT` = 1 | `KT_STATUS_ABORT` | Unhandled abort; reserved (exports cannot perform user effects). Discard it with `kt_ctx_abort_discard` before reusing the context. |
 | `K_TRAP` = 3 | `KT_STATUS_TRAP` | Fatal trap or rejected entry; inspect the context for diagnostics. |
 
 Status 2 (`K_YIELD` / `KT_STATUS_YIELD`) is reserved by the runtime interface; general native suspension is not supported in this milestone.

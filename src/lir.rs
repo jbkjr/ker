@@ -318,6 +318,8 @@ pub struct Lir {
     pub host_effects: BTreeMap<Label, Vec<Option<RtOp>>>,
     /// Optional static diagnostic text appended to a trap's category prefix.
     pub trap_messages: BTreeMap<(TrapCode, SpanId), String>,
+    /// `@tco` functions (v0.3): every recursive call compiles to a loop.
+    pub tco: BTreeSet<Sym>,
 }
 impl Default for Lir {
     fn default() -> Self {
@@ -331,6 +333,7 @@ impl Default for Lir {
             globals: vec![],
             host_effects: BTreeMap::new(),
             trap_messages: BTreeMap::new(),
+            tco: BTreeSet::new(),
         }
     }
 }

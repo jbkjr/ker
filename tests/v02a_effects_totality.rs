@@ -518,15 +518,31 @@ fn unbound_type_variables_in_local_annotations() {
 
 #[test]
 fn reserved_attributes_name_their_milestone() {
-    for attr in ["@fbip(1)", "@tco", "@kernel"] {
+    for attr in ["@fbip(1)", "@kernel"] {
         let c = rejects(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr), "E_RESERVED_ATTRIBUTE");
         let d = c.errors().find(|d| d.code == "E_RESERVED_ATTRIBUTE").unwrap();
         assert!(d.message.contains("v0."), "{}", d.message);
     }
-    // Fully in-place `@fbip` (= `@fbip(0)`) is checked by the native back end.
-    for attr in ["@fbip", "@fbip(0)"] {
+    // Fully in-place `@fbip` (= `@fbip(0)`) is checked by the native back
+    // end; `@tco` (v0.3) by the checker.
+    for attr in ["@fbip", "@fbip(0)", "@tco"] {
         ok(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr));
     }
+}
+
+#[test]
+fn tco_accepts_tail_and_modulo_cons_recursion_and_rejects_the_rest() {
+    // Self, mutual and constructor-wrapped (TRMC) recursion are loops.
+    ok("@tco fn count(n: Int, acc: Int) -> Int {\n  if n == 0 { acc } else { count(n - 1, acc + 1) }\n}\n");
+    ok("@tco fn even(n: Int) -> Bool {\n  if n == 0 { true } else { odd(n - 1) }\n}\n\nfn odd(n: Int) -> Bool {\n  if n == 0 { false } else { even(n - 1) }\n}\n");
+    ok("type L = Nil | Cons(Int, L)\n\n@tco fn inc(xs: L) -> L {\n  match xs {\n    Nil => Nil,\n    Cons(x, r) => Cons(x + 1, inc(r)),\n  }\n}\n");
+    // A recursive call with work left after it is not.
+    let c = rejects("@tco fn bad(n: Int) -> Int {\n  if n == 0 { 0 } else { 1 + bad(n - 1) }\n}\n", "E_TCO");
+    let d = c.errors().find(|d| d.code == "E_TCO").unwrap();
+    assert!(d.message.contains("`bad`") && d.message.contains("tail position"), "{}", d.message);
+    // Neither is a mutual call in argument position, nor one under `ensures`.
+    rejects("@tco fn f(n: Int) -> Int {\n  if n == 0 { 0 } else { g(f(n - 1)) }\n}\n\nfn g(n: Int) -> Int {\n  if n < 0 { f(n) } else { n }\n}\n", "E_TCO");
+    rejects("@tco fn h(n: Int) -> Int\n  ensures result >= 0\n{\n  if n <= 0 { 0 } else { h(n - 1) }\n}\n", "E_TCO");
 }
 
 #[test]

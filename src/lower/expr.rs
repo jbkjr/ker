@@ -405,6 +405,7 @@ impl<'r> Lowerer<'r> {
         });
         debug_assert_eq!(fid, fid_slot);
         self.prog.functions[fid.index()].fbip = fbip_of(&f.attrs);
+        self.prog.functions[fid.index()].tco = crate::core_ir::tco_of(&f.attrs);
         match outer {
             Some(b) => cx.env.insert(f.id, b),
             None => cx.env.remove(&f.id),

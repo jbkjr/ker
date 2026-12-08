@@ -687,6 +687,14 @@ total fn list__filter(xs: List[a], keep: (a) -> Bool ! e) -> List[a] ! e {
   }
 }
 
+/// `xs` followed by `ys` (the same as `xs ++ ys`).
+total fn list__append(xs: List[a], ys: List[a]) -> List[a] {
+  match xs {
+    Nil => ys,
+    Cons(x, rest) => Cons(x, list__append(rest, ys)),
+  }
+}
+
 total fn list__fold(xs: List[a], init: b, f: (b, a) -> b ! e) -> b ! e {
   match xs {
     Nil => init,

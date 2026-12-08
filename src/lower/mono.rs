@@ -197,13 +197,14 @@ impl<'r> Lowerer<'r> {
             source: 0,
             span: Span::DUMMY,
             fbip: None,
+            tco: false,
         });
         id
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn set_fn(&mut self, fid: FnId, name: String, origin: Option<String>, kind: FnKind, captures: Vec<(LocalId, IrType)>, params: Vec<(LocalId, IrType)>, ret: IrType, body: IrExpr, cx: &FnCx, span: Span) {
-        self.prog.functions[fid.index()] = Function { id: fid, name, origin, kind, captures, params, ret, body, num_locals: cx.next, source: cx.source, span, fbip: None };
+        self.prog.functions[fid.index()] = Function { id: fid, name, origin, kind, captures, params, ret, body, num_locals: cx.next, source: cx.source, span, fbip: None, tco: false };
     }
 
     pub(super) fn unique(&mut self, base: &str) -> String {
@@ -476,6 +477,7 @@ impl<'r> Lowerer<'r> {
         let span = f.span;
         self.set_fn(p.fid, name, origin, kind, vec![], params, ret, body, &cx, span);
         self.prog.functions[p.fid.index()].fbip = fbip_of(&f.attrs);
+        self.prog.functions[p.fid.index()].tco = crate::core_ir::tco_of(&f.attrs);
     }
 
     pub(super) fn global(&mut self, d: DefId) -> GlobalId {

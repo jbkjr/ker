@@ -917,6 +917,131 @@ fn mentions_local(mir: &Mir, e: E, target: Local) -> bool {
     free.contains(&target)
 }
 
+/// Whether every local `pat` binds is in `within`.
+fn pattern_binds_within(pat: &Pattern, within: &BTreeSet<Local>) -> bool {
+    let mut binds = BTreeSet::new();
+    collect_pattern_binds(pat, &mut binds);
+    binds.is_subset(within)
+}
+
+/// The direct subexpressions of a MIR expression.
+fn mir_children(op: &M) -> Vec<E> {
+    match op {
+        M::Lit(_) | M::Var(_) | M::Ref(..) | M::GetGlobal(_) => vec![],
+        M::Let(_, a, b) => vec![*a, *b],
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => vec![*b],
+        M::Call(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
+        M::Prim(_, args)
+        | M::Rt(_, args)
+        | M::Construct(_, args)
+        | M::Perform(_, _, args)
+        | M::CallExtern(_, args)
+        | M::Continue(_, args) => args.clone(),
+        M::Match(a, arms) => std::iter::once(*a).chain(arms.iter().map(|(_, b)| *b)).collect(),
+        M::Loop(_, bs, b) => bs.iter().map(|(_, a)| *a).chain(std::iter::once(*b)).collect(),
+        M::Handle(h) => h
+            .state
+            .iter()
+            .map(|(_, i)| *i)
+            .chain([h.body, h.ret.1])
+            .chain(h.clauses.iter().map(|c| c.body))
+            .chain(h.finally)
+            .collect(),
+        M::Resume(_, a, b) => std::iter::once(*a).chain(*b).collect(),
+        M::Check(c) => vec![c.pred],
+    }
+}
+
+/// Every expression under `e` (including `e`), iteratively.
+fn mir_subexprs(mir: &Mir, e: E) -> Vec<E> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        out.push(x);
+        stack.extend(mir_children(&mir.exprs[x.index()].op));
+    }
+    out
+}
+
+/// v0.3 borrow inference: whether `def`'s parameter `param` (a heap value)
+/// is only inspected in `body`: every use of it, or of a value matched out
+/// of it, is a `match` scrutinee, a `let` alias, or an argument to a
+/// parameter assumed borrowed. Uses inside lambdas and handlers (which
+/// capture) and any use whose value flows on (returned, stored, passed to
+/// an owning parameter or a primitive) need ownership.
+fn param_only_inspected(
+    mir: &Mir,
+    body: E,
+    param: Local,
+    assumed: &BTreeSet<(Sym, usize)>,
+    managed: &dyn Fn(T) -> bool,
+) -> Option<BTreeSet<Local>> {
+    let var_of = |e: E| match &mir.exprs[e.index()].op {
+        M::Var(l) => Some(*l),
+        _ => None,
+    };
+    let mut aliases: BTreeSet<Local> = BTreeSet::from([param]);
+    // (expression, whether a direct alias use here only inspects it)
+    let mut stack: Vec<(E, bool)> = vec![(body, false)];
+    while let Some((e, inspect)) = stack.pop() {
+        let expr = &mir.exprs[e.index()];
+        match &expr.op {
+            M::Var(l) => {
+                if aliases.contains(l) && managed(expr.ty) && !inspect {
+                    return None;
+                }
+            }
+            M::Lambda(..) | M::Handle(_) => {
+                let mut bound = BTreeSet::new();
+                let mut free = BTreeSet::new();
+                collect_free_locals(mir, e, &mut bound, &mut free);
+                if free.iter().any(|l| aliases.contains(l)) {
+                    return None;
+                }
+            }
+            M::Match(s, arms) => {
+                let on_alias = var_of(*s).is_some_and(|l| aliases.contains(&l));
+                if on_alias {
+                    for (pat, _) in arms {
+                        let mut binds = BTreeSet::new();
+                        collect_pattern_binds(pat, &mut binds);
+                        aliases.extend(binds);
+                    }
+                }
+                stack.push((*s, on_alias));
+                for (_, b) in arms {
+                    stack.push((*b, false));
+                }
+            }
+            M::Let(x, a, b) => {
+                let on_alias = var_of(*a).is_some_and(|l| aliases.contains(&l));
+                if on_alias {
+                    aliases.insert(*x);
+                }
+                stack.push((*a, on_alias));
+                stack.push((*b, false));
+            }
+            M::Call(f, args) => {
+                let callee = match &mir.exprs[f.index()].op {
+                    M::Ref(g, _) => Some(g),
+                    _ => None,
+                };
+                stack.push((*f, false));
+                for (i, &a) in args.iter().enumerate() {
+                    let borrowed = callee.is_some_and(|g| assumed.contains(&(g.clone(), i)));
+                    stack.push((a, borrowed));
+                }
+            }
+            op => {
+                for c in mir_children(op) {
+                    stack.push((c, false));
+                }
+            }
+        }
+    }
+    Some(aliases)
+}
+
 /// v0.3: may evaluating `e` raise a yield (capture a continuation) that
 /// escapes `e`? A direct `perform` yields when its operation's clause is a
 /// captured-continuation clause somewhere (`yield_ops`, by effect and op); a
@@ -1426,6 +1551,15 @@ struct LoopFrame {
 struct LowerCtx<'a> {
     /// `(fn-pointer sig, closure layout) -> (env layout, thunk)` adapters.
     fn_wrappers: BTreeMap<(Sig, Layout), (Layout, Sym)>,
+    /// v0.3: immortal closures around known functions, by (function, closure layout).
+    static_closures: BTreeMap<(Sym, Layout), (Layout, Sym)>,
+    /// v0.3 borrow inference: per def, the locals matched out of (or
+    /// aliasing) a parameter inferred `Borrowed`; they bind borrowed fields.
+    inspect_by_def: BTreeMap<Sym, BTreeSet<Local>>,
+    /// `inspect_by_def` of the def being lowered.
+    inspect_locals: BTreeSet<Local>,
+    /// v0.3: the loops `crate::tco::form_tail_loops` made.
+    tail_loops: crate::tco::LoopReport,
     mir: &'a Mir,
     ty_env: TypeEnv,
     sigs: Vec<Signature>,
@@ -1460,6 +1594,10 @@ impl<'a> LowerCtx<'a> {
             mir,
             ty_env,
             fn_wrappers: BTreeMap::new(),
+            static_closures: BTreeMap::new(),
+            inspect_by_def: BTreeMap::new(),
+            inspect_locals: BTreeSet::new(),
+            tail_loops: crate::tco::LoopReport::default(),
             sigs,
             handlers: Vec::new(),
             externs: BTreeMap::new(),
@@ -2361,9 +2499,105 @@ impl<'a> LowerCtx<'a> {
         }
 
         if errors.is_empty() {
+            self.infer_borrowed_params();
             Ok(())
         } else {
             Err(errors)
+        }
+    }
+
+    /// v0.3 interprocedural borrow inference. A heap parameter the function
+    /// only inspects (matches on, or passes to parameters that are
+    /// themselves borrowed) is passed `Borrowed`: the caller keeps its
+    /// reference, so the callee neither drops it nor dups the children it
+    /// traverses. Optimistic greatest fixpoint: every candidate starts
+    /// borrowed and loses it when some use needs ownership.
+    ///
+    /// A parameter stays owned when the function builds a value of the same
+    /// layout (its cell may be reused in place, FBIP), when the function is
+    /// `@fbip`, has contracts, is used as a value (its signature is then a
+    /// closure ABI), or when the parameter is a runtime object.
+    fn infer_borrowed_params(&mut self) {
+        let mir = self.mir;
+        let mut callee_heads: BTreeSet<usize> = BTreeSet::new();
+        for e in &mir.exprs {
+            if let M::Call(f, _) = &e.op {
+                callee_heads.insert(f.index());
+            }
+        }
+        let mut as_value: BTreeSet<Sym> = BTreeSet::new();
+        for (i, e) in mir.exprs.iter().enumerate() {
+            if let M::Ref(s, _) = &e.op {
+                if !callee_heads.contains(&i) {
+                    as_value.insert(s.clone());
+                }
+            }
+        }
+        let heap_rep = |ctx: &Self, t: T| -> Option<Rep> {
+            let v = ctx.val_of_ty(t);
+            match v.rep {
+                Rep::Ref(l) if v.mode == Mode::Owned && ctx.ty_env.layouts[l.index()].kind == LayoutKind::Heap => Some(v.rep),
+                _ => None,
+            }
+        };
+        // Any reference-counted value: an alias use of one needs ownership.
+        let managed = |ctx: &Self, t: T| ctx.val_of_ty(t).mode != Mode::Copy;
+        let mut assumed: BTreeSet<(Sym, usize)> = BTreeSet::new();
+        for (sym, def) in &mir.defs {
+            if mir.fbip_defs.contains_key(sym)
+                || !def.contracts.is_empty()
+                || as_value.contains(sym)
+                || sym.2.path.last().is_some_and(|n| n.contains("#measure"))
+            {
+                continue;
+            }
+            let (sid, takes_ev) = self.def_sigs[sym];
+            let built: BTreeSet<Rep> = mir_subexprs(mir, def.body)
+                .into_iter()
+                .filter(|e| matches!(mir.exprs[e.index()].op, M::Construct(..)))
+                .filter_map(|e| heap_rep(self, mir.exprs[e.index()].ty))
+                .collect();
+            for i in 0..def.params.len() {
+                let p = self.sigs[sid.index()].params[i + usize::from(takes_ev)];
+                if p.mode == Mode::Owned
+                    && matches!(p.rep, Rep::Ref(l) if self.ty_env.layouts[l.index()].kind == LayoutKind::Heap)
+                    && !built.contains(&p.rep)
+                {
+                    assumed.insert((sym.clone(), i));
+                }
+            }
+        }
+        loop {
+            let drop: Vec<(Sym, usize)> = assumed
+                .iter()
+                .filter(|(sym, i)| {
+                    let def = &mir.defs[sym];
+                    // An owned heap argument beside a borrowed one of unknown
+                    // provenance is a possible alias the verifier rejects, so
+                    // a function borrows its heap parameters all or none.
+                    let (sid, takes_ev) = self.def_sigs[sym];
+                    let off = usize::from(takes_ev);
+                    let lone = self.sigs[sid.index()].params[off..].iter().enumerate().any(|(j, p)| {
+                        j != *i && p.mode == Mode::Owned && matches!(p.rep, Rep::Ref(_) | Rep::Erased) && !assumed.contains(&(sym.clone(), j))
+                    });
+                    lone || param_only_inspected(mir, def.body, def.params[*i], &assumed, &|t| managed(self, t)).is_none()
+                })
+                .cloned()
+                .collect();
+            if drop.is_empty() {
+                break;
+            }
+            for d in drop {
+                assumed.remove(&d);
+            }
+        }
+        for (sym, i) in &assumed {
+            let def = &mir.defs[sym];
+            if let Some(aliases) = param_only_inspected(mir, def.body, def.params[*i], &assumed, &|t| managed(self, t)) {
+                self.inspect_by_def.entry(sym.clone()).or_default().extend(aliases);
+            }
+            let (sid, takes_ev) = self.def_sigs[sym];
+            self.sigs[sid.index()].params[i + usize::from(takes_ev)].mode = Mode::Borrowed;
         }
     }
 
@@ -2376,6 +2610,7 @@ impl<'a> LowerCtx<'a> {
             let def = &self.mir.defs[&sym];
             let (sig_id, takes_ev) = self.def_sigs[&sym];
             let sig = self.sigs[sig_id.index()].clone();
+            self.inspect_locals = self.inspect_by_def.get(&sym).cloned().unwrap_or_default();
 
             let mut rf = RawFun::new(sig_id);
             let mut entry_params = Vec::with_capacity(sig.params.len());
@@ -2421,6 +2656,7 @@ impl<'a> LowerCtx<'a> {
                 && !sig.fbip;
             lowered_raw.push((sym, rf, can_be_unique_res));
         }
+        self.inspect_locals.clear();
 
         // Now run Pass 2 (FBIP Reuse) + Pass 3 (Perceus RC) on every lowered RawFun!
         let mut finalized: Vec<(Sym, Fun, bool)> = Vec::new();
@@ -2436,6 +2672,10 @@ impl<'a> LowerCtx<'a> {
             }
             self.funcs.insert(sym, fun);
         }
+        // v0.3: self and mutual tail calls become loops (verified below like
+        // any other LIR).
+        self.tail_loops = crate::tco::form_tail_loops(&mut self.funcs, &self.sigs);
+        crate::tco::form_indirect_tail_calls(&mut self.funcs, &self.sigs);
         // Fixpoint inference of `unique_result` for internal fresh-constructing functions
         // (e.g. `build_list`), verified independently afterwards by `verify_lir_for_emission`.
         loop {
@@ -2570,7 +2810,23 @@ impl<'a> LowerCtx<'a> {
         let LayoutKind::Runtime(RtObj::Closure(cs)) = self.ty_env.layouts[cl.index()].kind else {
             return Ok(());
         };
-        let (env, code) = self.fnptr_wrapper(fs, cl, cs, span)?;
+        // v0.3: a known function needs no pointer in its closure: an
+        // empty-environment thunk calling it directly is immortal, so
+        // passing `f` (or a capture-free lambda) allocates nothing.
+        let known = rf.blocks.iter().flat_map(|b| b.insts.iter()).chain(out.iter()).find_map(|(outs, op, _)| match op {
+            RawOp::Lir(Op::FnRef(sym)) if outs.as_slice() == [*v] => Some(sym.clone()),
+            _ => None,
+        });
+        let (env, code, caps) = match known {
+            Some(sym) => {
+                let (env, code) = self.static_fn_closure(sym, fs, cl, cs, span)?;
+                (env, code, vec![])
+            }
+            None => {
+                let (env, code) = self.fnptr_wrapper(fs, cl, cs, span)?;
+                (env, code, vec![*v])
+            }
+        };
         let w = rf.fresh_val(Val::owned(Rep::Ref(cl)));
         out.push((
             vec![w],
@@ -2578,12 +2834,45 @@ impl<'a> LowerCtx<'a> {
                 clo: cl,
                 env,
                 code,
-                caps: vec![*v],
+                caps,
             }),
             span,
         ));
         *v = w;
         Ok(())
+    }
+
+    /// The immortal closure (empty environment) of type `cl` for the known
+    /// function `target` of signature `fs`.
+    fn static_fn_closure(&mut self, target: Sym, fs: Sig, cl: Layout, cs: Sig, span: SpanId) -> Result<(Layout, Sym), Vec<String>> {
+        if let Some(r) = self.static_closures.get(&(target.clone(), cl)) {
+            return Ok(r.clone());
+        }
+        let csig = self.sigs[cs.index()].clone();
+        let fsig = self.sigs[fs.index()].clone();
+        if fsig.params != csig.params
+            || fsig.result != csig.result
+            || (fsig.status.abort && !csig.status.abort)
+            || fsig.status.suspend
+            || !fsig.unique_params.is_empty()
+        {
+            return Err(vec![format!("cannot use function of signature {fsig:?} as closure {csig:?}")]);
+        }
+        let (env, _) = self.ty_env.build_heap_layout_from_fields(&[], BTreeSet::from([0]));
+        let mut tparams = vec![Val::borrowed(Rep::Ref(env))];
+        tparams.extend(csig.params.iter().copied());
+        let mut tsig = Signature::normal(tparams.clone(), csig.result);
+        tsig.status = csig.status;
+        let tsid = self.alloc_sig(tsig);
+        let sym = self.synth_sym("static_closure");
+        let mut trf = RawFun::new(tsid);
+        let ps: Vec<V> = tparams.iter().map(|&p| trf.fresh_val(p)).collect();
+        let eb = trf.new_block(ps.clone(), false);
+        trf.terminate(eb, Term::TailCall(Target::Direct(target.clone()), ps[1..].to_vec()), span);
+        let fun = self.finalize_raw_fun(trf)?;
+        self.funcs.insert(sym.clone(), fun);
+        self.static_closures.insert((target, cl), (env, sym.clone()));
+        Ok((env, sym))
     }
 
     /// Wrap first-order function pointers that flow into closure-typed slots
@@ -2716,6 +3005,7 @@ impl<'a> LowerCtx<'a> {
             globals,
             host_effects,
             trap_messages: self.mir.traps.iter().map(|(sp, (code, msg))| ((*code, *sp), msg.clone())).collect(),
+            tco: self.mir.tco_defs.clone(),
         }
     }
 }
@@ -4501,10 +4791,16 @@ impl FnBuilder<'_, '_, '_> {
                             RawOp::Lir(Op::Field(val_v, lir_slot)),
                             span,
                         );
-                        let own_v = self.rf.fresh_val(fval);
-                        self.rf
-                            .emit(self.cur_b, vec![own_v], RawOp::Lir(Op::Dup(b_v)), span);
-                        own_v
+                        if self.rf.vals[val_v.index()].mode == Mode::Borrowed && pattern_binds_within(sp, &self.ctx.inspect_locals) {
+                            // v0.3 borrow inference: only inspected, so
+                            // the field stays borrowed from the scrutinee.
+                            b_v
+                        } else {
+                            let own_v = self.rf.fresh_val(fval);
+                            self.rf
+                                .emit(self.cur_b, vec![own_v], RawOp::Lir(Op::Dup(b_v)), span);
+                            own_v
+                        }
                     } else {
                         let dst = self.rf.fresh_val(fval);
                         self.rf.emit(
@@ -4542,10 +4838,16 @@ impl FnBuilder<'_, '_, '_> {
                             RawOp::Lir(Op::Field(val_v, lir_slot)),
                             span,
                         );
-                        let own_v = self.rf.fresh_val(fval);
-                        self.rf
-                            .emit(self.cur_b, vec![own_v], RawOp::Lir(Op::Dup(b_v)), span);
-                        own_v
+                        if self.rf.vals[val_v.index()].mode == Mode::Borrowed && pattern_binds_within(sp, &self.ctx.inspect_locals) {
+                            // v0.3 borrow inference: only inspected, so
+                            // the field stays borrowed from the scrutinee.
+                            b_v
+                        } else {
+                            let own_v = self.rf.fresh_val(fval);
+                            self.rf
+                                .emit(self.cur_b, vec![own_v], RawOp::Lir(Op::Dup(b_v)), span);
+                            own_v
+                        }
                     } else {
                         let dst = self.rf.fresh_val(fval);
                         self.rf.emit(
@@ -6190,7 +6492,7 @@ impl FnBuilder<'_, '_, '_> {
 // Reachability Pruning (Ensures 0 unreachable blocks & 0 undefined SSA values)
 // ============================================================================
 
-fn lir_term_edges(t: &Term) -> Vec<&Edge> {
+pub(crate) fn lir_term_edges(t: &Term) -> Vec<&Edge> {
     match t {
         Term::Jump(e) => vec![e],
         Term::Branch(_, a, b)
@@ -6229,7 +6531,7 @@ fn lir_term_edges(t: &Term) -> Vec<&Edge> {
     }
 }
 
-fn lir_term_edges_mut(t: &mut Term) -> Vec<&mut Edge> {
+pub(crate) fn lir_term_edges_mut(t: &mut Term) -> Vec<&mut Edge> {
     match t {
         Term::Jump(e) => vec![e],
         Term::Branch(_, a, b)
@@ -6356,13 +6658,13 @@ fn prune_unreachable(rf: &mut RawFun) {
     rf.immortal_vals = new_immortal;
 }
 
-fn remap_target_uses(t: &mut Target, m: &BTreeMap<V, V>) {
+pub(crate) fn remap_target_uses(t: &mut Target, m: &BTreeMap<V, V>) {
     if let Target::Indirect(v, _) | Target::Closure(v, _) = t {
         *v = m[v];
     }
 }
 
-fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
+pub(crate) fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
         Op::SetGlobal(_, v) | Op::ContResumeState(v) => *v = m[v],
@@ -6482,7 +6784,7 @@ fn remap_raw_op_uses(op: &mut RawOp, m: &BTreeMap<V, V>) {
     }
 }
 
-fn remap_term_uses(t: &mut Term, m: &BTreeMap<V, V>) {
+pub(crate) fn remap_term_uses(t: &mut Term, m: &BTreeMap<V, V>) {
     match t {
         Term::Branch(v, ..) | Term::Switch(v, ..) | Term::Return(v) => *v = m[v],
         Term::ClaimAbort { prompt, .. } | Term::ClaimYield { prompt, .. } => *prompt = m[prompt],
@@ -6818,13 +7120,33 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
     //    `Op::FreeToken(tok)` automatically on the `abort` path!).
     let (live_in2, live_after2) = compute_raw_liveness(rf);
     for bi in 0..n_blocks {
-        let ok_b = match &rf.blocks[bi].end {
-            Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => ok.0,
-            _ => continue,
-        };
-        if preds[ok_b.index()].len() != 1 || ok_b.index() == bi {
-            continue;
+        // The chain of `ok` successors, each entered only from the one
+        // before (v0.3: `Cons(f(x), map(rest, f))` reuses `xs` across both
+        // the callback and the recursive call).
+        // Breadth first through normal-flow successors each entered only
+        // from the one before (an `if keep(x)` in `filter` sits between the
+        // cell's death and the `Cons`); Pass 3 frees the token on every path
+        // that does not use it.
+        let mut chain: Vec<B> = Vec::new();
+        let mut frontier: VecDeque<usize> = VecDeque::from([bi]);
+        while let Some(cur) = frontier.pop_front() {
+            let nexts: Vec<B> = match &rf.blocks[cur].end {
+                Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => vec![ok.0],
+                Some((Term::Jump(e), _)) if cur != bi => vec![e.0],
+                Some((Term::Branch(_, a, b), _)) if cur != bi => vec![a.0, b.0],
+                _ => vec![],
+            };
+            for next in nexts {
+                if chain.len() >= 8 || preds[next.index()].len() != 1 || next.index() == bi || chain.contains(&next) {
+                    continue;
+                }
+                chain.push(next);
+                frontier.push_back(next.index());
+            }
         }
+        let Some(&ok_b) = chain.first() else {
+            continue;
+        };
         // Find cells that died inside `bi` (not live on ANY successor of `bi`!).
         let mut dead_in_bi: Vec<(usize, V, Layout, SpanId)> = Vec::new();
         for ji in 0..rf.blocks[bi].insts.len() {
@@ -6864,8 +7186,9 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
         }
         let mut insertions = Vec::new();
         let mut rewrites = BTreeMap::new();
-        for kj in 0..rf.blocks[ok_b.index()].insts.len() {
-            let op_ok = rf.blocks[ok_b.index()].insts[kj].1.clone();
+        let positions: Vec<(B, usize)> = chain.iter().flat_map(|&cb| (0..rf.blocks[cb.index()].insts.len()).map(move |kj| (cb, kj))).collect();
+        for (kb, kj) in positions {
+            let op_ok = rf.blocks[kb.index()].insts[kj].1.clone();
             if let RawOp::ConstructHeap {
                 layout: dst_layout,
                 tag,
@@ -6884,15 +7207,15 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
                         insertions.push((ready_idx, tok_v, dst_layout, dead_v, dspan));
                         let ordered_vs: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
                         rewrites.insert(
-                            kj,
+                            (kb, kj),
                             Op::AllocReuse(dst_layout, tok_v, tag, ordered_vs),
                         );
                     }
                 }
             }
         }
-        for (kj, new_op) in rewrites {
-            rf.blocks[ok_b.index()].insts[kj].1 = RawOp::Lir(new_op);
+        for ((kb, kj), new_op) in rewrites {
+            rf.blocks[kb.index()].insts[kj].1 = RawOp::Lir(new_op);
         }
         insertions.sort_by_key(|(idx, _, _, _, _)| *idx);
         for (after_idx, tok_v, dst_layout, dead_v, dspan) in insertions.into_iter().rev() {
@@ -9222,8 +9545,10 @@ mod tests {
             assert_eq!(frees, 0);
             assert_eq!(live, 0);
             assert!(c_code.contains("kt_prompt_find_ev"));
-            assert!(c_code.contains("kt_prompt_take"));
-            assert!(c_code.contains("kt_prompt_resume"));
+            // v0.3: the clause's state take/resume are inline accesses to the
+            // prompt's state cell (no `kt_prompt_take`/`kt_prompt_resume` call).
+            assert!(c_code.contains("->state_slot"));
+            assert!(c_code.contains("->occupied"));
         }
 
         // 4B: 10,000-step Move-Owned Heap `State[Cell]` proving `kt_prompt_take` preserves rc==1

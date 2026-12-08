@@ -39,6 +39,7 @@ pub mod repl;
 pub mod resolve;
 pub mod sha256;
 pub mod span;
+pub mod tco;
 pub mod tools;
 pub mod totality;
 pub mod types;

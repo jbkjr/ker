@@ -324,6 +324,8 @@ pub struct Mir {
     pub effects: BTreeMap<Sym, EffectDecl>,
     /// `@fbip(0)`-annotated definitions mapped to their uniquely-owned parameter indices.
     pub fbip_defs: BTreeMap<Sym, BTreeSet<usize>>,
+    /// `@tco`-annotated definitions (v0.3 guaranteed tail calls).
+    pub tco_defs: BTreeSet<Sym>,
     /// Per-`KtCtx` program globals (`M::GetGlobal(idx)` indexes this list).
     pub globals: Vec<GlobalDef>,
     /// Built-in host effects: effect symbol -> per-op (in `effects[sym].ops` order)
@@ -348,6 +350,7 @@ impl Default for Mir {
             adts: BTreeMap::new(),
             effects: BTreeMap::new(),
             fbip_defs: BTreeMap::new(),
+            tco_defs: BTreeSet::new(),
             globals: vec![],
             host_effects: BTreeMap::new(),
             traps: BTreeMap::new(),

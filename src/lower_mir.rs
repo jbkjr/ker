@@ -1533,6 +1533,11 @@ impl<'p> Lx<'p> {
                     self.mir.fbip_defs.insert(s.clone(), uniq);
                 }
             }
+            if f.tco {
+                if let Some(s) = &self.fsym[i] {
+                    self.mir.tco_defs.insert(s.clone());
+                }
+            }
         }
         Ok(())
     }

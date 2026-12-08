@@ -198,6 +198,19 @@ KtValue kt_ref(KtHeader *);
 KtValue kt_unit(void);
 void kt_value_retain(KtCtx *, KtValue);
 void kt_value_drop(KtCtx *, KtValue);
+/* Inline value constructors (v0.3): generated code boxes a value without a
+ * call into the runtime's translation unit. The runtime itself defines
+ * KT_RUNTIME_IMPL and keeps the extern functions above as its ABI. */
+static inline KtValue kt_int_inline(int64_t i) { KtValue v; v.tag = KT_INT; v.u.i = i; return v; }
+static inline KtValue kt_float_inline(double f) { KtValue v; v.tag = KT_FLOAT; v.u.f = f; return v; }
+static inline KtValue kt_ref_inline(KtHeader *p) { KtValue v; v.tag = KT_REF; v.u.p = p; return v; }
+static inline KtValue kt_unit_inline(void) { KtValue v; v.tag = KT_UNIT; v.u.i = 0; return v; }
+#ifndef KT_RUNTIME_IMPL
+#define kt_int(i) kt_int_inline(i)
+#define kt_float(f) kt_float_inline(f)
+#define kt_ref(p) kt_ref_inline(p)
+#define kt_unit() kt_unit_inline()
+#endif
 typedef enum { KT_KEY_INT, KT_KEY_FLOAT, KT_KEY_STRING, KT_KEY_BYTES, KT_KEY_GENERIC } KtKeyKind;
 typedef int (*KtCompare)(KtValue, KtValue, const void *);
 typedef uint64_t (*KtHash)(const uint64_t[2], KtValue, const void *);
