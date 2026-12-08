@@ -49,6 +49,11 @@ struct Block {
 };
 _Static_assert(sizeof(Block)<=64, "allocation prefix");
 #define NCLASS 10 /* 64..32768 */
+/* Freed continuation frames up to 1024-byte blocks are kept per size class
+ * (at most FRAME_CACHE_DEPTH each) for the next frame: a one-shot loop that
+ * yields again and again reuses two frames. Cached blocks count as freed. */
+#define FRAME_CACHE_CLASSES 5
+#define FRAME_CACHE_DEPTH 8
 typedef struct SlabPage SlabPage;
 struct SlabPage { SlabPage *next; size_t bytes; };
 struct KtSlab {
@@ -58,6 +63,8 @@ struct KtSlab {
     KtStats stats;
     uint64_t fail_after;
     size_t live_bytes, max_bytes;
+    Block *frame_cache[FRAME_CACHE_CLASSES];
+    unsigned frame_cached[FRAME_CACHE_CLASSES];
 };
 struct KtResource {
     KtResource *next;
@@ -100,12 +107,27 @@ static void refill(KtCtx *c,unsigned k,size_t cap) {
         ASAN_POISON_MEMORY_REGION((unsigned char *)b+64,cap);
     }
 }
-static void *mem_new(KtCtx *c,size_t n) {
+/* Fault injection and the context memory limit, before taking a block. */
+static void mem_admit(KtCtx *c,size_t cap) {
     KtSlab *s=c->slab;
     if (s->fail_after==0) kt_trap(c,KT_ERR_OOM,0,"allocation failure");
     if (s->fail_after!=UINT64_MAX) --s->fail_after;
-    size_t cap; unsigned k=size_class(n,&cap);
     if (s->live_bytes>=s->max_bytes || cap>s->max_bytes-s->live_bytes) kt_trap(c,KT_ERR_OOM,0,"context memory limit");
+}
+static void *mem_commit(KtCtx *c,Block *b,size_t n) {
+    KtSlab *s=c->slab;
+    b->link=NULL; b->live=1; b->token=0;
+    ++s->stats.allocations; ++s->stats.live_blocks;
+    s->live_bytes+=b->size; s->stats.live_bytes=(uint64_t)s->live_bytes;
+    void *p=(unsigned char *)b+64;
+    ASAN_UNPOISON_MEMORY_REGION(p,b->size);
+    if (n<b->size) ASAN_POISON_MEMORY_REGION((unsigned char *)p+n,b->size-n);
+    return p;
+}
+static void *mem_new(KtCtx *c,size_t n) {
+    KtSlab *s=c->slab;
+    size_t cap; unsigned k=size_class(n,&cap);
+    mem_admit(c,cap);
     Block *b;
     if (k<NCLASS) {
         if (!s->bins[k]) refill(c,k,cap);
@@ -118,19 +140,17 @@ static void *mem_new(KtCtx *c,size_t n) {
         if (s->all) s->all->prev=b;
         s->all=b; ++s->stats.system_allocations;
     }
-    b->link=NULL; b->live=1; b->token=0;
-    ++s->stats.allocations; ++s->stats.live_blocks;
-    s->live_bytes+=cap; s->stats.live_bytes=(uint64_t)s->live_bytes;
-    void *p=(unsigned char *)b+64;
-    ASAN_UNPOISON_MEMORY_REGION(p,b->size);
-    if (n<b->size) ASAN_POISON_MEMORY_REGION((unsigned char *)p+n,b->size-n);
-    return p;
+    return mem_commit(c,b,n);
+}
+static void mem_retire(KtCtx *c,Block *b) {
+    KtSlab *s=c->slab;
+    b->live=0; b->token=0; ++s->stats.frees; --s->stats.live_blocks;
+    s->live_bytes-=b->size; s->stats.live_bytes=(uint64_t)s->live_bytes;
 }
 static void mem_free(KtCtx *c,void *p) {
     if (!p) return;
     KtSlab *s=c->slab; Block *b=block(p);
-    b->live=0; b->token=0; ++s->stats.frees; --s->stats.live_blocks;
-    s->live_bytes-=b->size; s->stats.live_bytes=(uint64_t)s->live_bytes;
+    mem_retire(c,b);
     size_t cap; unsigned k=size_class(b->size,&cap);
     if (k<NCLASS) { ASAN_POISON_MEMORY_REGION(p,b->size); b->link=s->bins[k]; s->bins[k]=b; }
     else {
@@ -138,6 +158,23 @@ static void mem_free(KtCtx *c,void *p) {
         if (b->next) b->next->prev=b->prev;
         free(b);
     }
+}
+static void *frame_mem_new(KtCtx *c,size_t n) {
+    KtSlab *s=c->slab;
+    size_t cap; unsigned k=size_class(n,&cap);
+    if (k>=FRAME_CACHE_CLASSES || !s->frame_cache[k]) return mem_new(c,n);
+    mem_admit(c,cap);
+    Block *b=s->frame_cache[k]; s->frame_cache[k]=b->link; --s->frame_cached[k];
+    ++s->stats.cont_frame_reuses;
+    return mem_commit(c,b,n);
+}
+static void frame_mem_free(KtCtx *c,void *p) {
+    KtSlab *s=c->slab; Block *b=block(p);
+    size_t cap; unsigned k=size_class(b->size,&cap);
+    if (k>=FRAME_CACHE_CLASSES || s->frame_cached[k]>=FRAME_CACHE_DEPTH) { mem_free(c,p); return; }
+    mem_retire(c,b);
+    ASAN_POISON_MEMORY_REGION(p,b->size);
+    b->link=s->frame_cache[k]; s->frame_cache[k]=b; ++s->frame_cached[k];
 }
 static void bulk_free(KtCtx *c) {
     KtSlab *s=c->slab;
@@ -147,6 +184,7 @@ static void bulk_free(KtCtx *c) {
     SlabPage *page=s->pages;
     while (page) { SlabPage *next=page->next; ASAN_UNPOISON_MEMORY_REGION(page,page->bytes); free(page); page=next; }
     s->pages=NULL; memset(s->bins,0,sizeof s->bins);
+    memset(s->frame_cache,0,sizeof s->frame_cache); memset(s->frame_cached,0,sizeof s->frame_cached);
     s->stats.frees+=s->stats.live_blocks; s->stats.live_blocks=0;
     s->live_bytes=0; s->stats.live_bytes=0;
 }
@@ -266,6 +304,7 @@ int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,si
     if (setjmp(b.jump)==0) {
         entry(c,arg);
         if (c->finalizer_trapped && !c->finalizer_boundary) kt_finalizer_finish(c);
+        if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"unhandled yield reached the run boundary");
     } else {
         unpoison_abandoned_stack(KT_RT_FRAME());
     }
@@ -310,6 +349,9 @@ _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
         free(c->globals); c->globals=NULL; c->nglobals=0;
         kt_resource_drain(c); bulk_free(c);
         c->prompts=NULL; c->abort=(KtAbort){0};
+        /* Suspended frames and continuations went with the heap: none of
+         * their unwind hooks (user finally code) runs after a trap. */
+        c->yield=(KtYield){0};
     }
     if (c->boundary) longjmp(c->boundary->jump,1);
     fprintf(stderr,"Ker trap %u at %u: %s\n",code,span,msg);
@@ -401,8 +443,14 @@ static const KtTypeDesc builtin[]={
     {sizeof(KtTensor),_Alignof(KtTensor),0,KT_SCAN_TENSOR},
     {sizeof(KtOrd),_Alignof(KtOrd),0,KT_SCAN_ORD}
 };
+static const KtTypeDesc cont_descs[]={
+    {sizeof(KtCont),_Alignof(KtCont),0,KT_SCAN_CONT},
+    {sizeof(KtContFrame),_Alignof(KtContFrame),0,KT_SCAN_CONT_FRAME}
+};
 static const KtTypeDesc *desc(KtCtx *c,uint32_t id) {
     if (id<KT_D_BUILTIN_COUNT) return &builtin[id];
+    if (id==KT_D_CONT) return &cont_descs[0];
+    if (id==KT_D_CONT_FRAME) return &cont_descs[1];
     if (!c->image || id>=c->image->ndescs) kt_trap(c,KT_ERR_INVALID,0,"descriptor id");
     return &c->image->descs[id];
 }
@@ -579,6 +627,9 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
         KtTensor *t=(KtTensor *)h; f(c,(KtHeader *)t->storage,a); f(c,(KtHeader *)t->shape,a); break;
     }
     case KT_SCAN_SHAPE: break;
+    /* Payload values are opaque here: a frame's drop_fn releases them. */
+    case KT_SCAN_CONT: { KtContFrame *fr=((KtCont *)h)->frames; f(c,fr?&fr->hdr:NULL,a); break; }
+    case KT_SCAN_CONT_FRAME: { KtContFrame *fr=((KtContFrame *)h)->next; f(c,fr?&fr->hdr:NULL,a); break; }
     default: kt_trap(c,KT_ERR_INVALID,0,"scanner");
     }
 }
@@ -588,13 +639,20 @@ static void enqueue(Block **work,KtHeader *h) {
 static void drop_visit(KtCtx *c,KtHeader *h,void *a) {
     (void)c; if (release(h)) enqueue(a,h);
 }
+static int cont_park_or_unlink(KtCtx *,KtCont *);
 static void destroy(KtCtx *c,Block *work) {
     while (work) {
         Block *b=work; work=b->link;
         KtHeader *h=(KtHeader *)((unsigned char *)b+64);
+        if (h->desc_id==KT_D_CONT && cont_park_or_unlink(c,(KtCont *)h)) continue;
+        if (h->desc_id==KT_D_CONT_FRAME) {
+            KtContFrame *fr=(KtContFrame *)h; KtDropFrameFn drop_fn=fr->drop_fn;
+            fr->drop_fn=NULL;
+            if (drop_fn) drop_fn(c,fr); /* may drop further objects (own worklist) */
+        }
         scan(c,h,drop_visit,&work);
         /* Inline data is freed with its header; external data belongs to its owner. */
-        mem_free(c,h);
+        if (h->desc_id==KT_D_CONT_FRAME) frame_mem_free(c,h); else mem_free(c,h);
     }
 }
 void kt_drop_slow(KtCtx *c,KtHeader *h) { Block *w=NULL; enqueue(&w,h); destroy(c,w); }
@@ -1366,7 +1424,7 @@ KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
 }
 void kt_prompt_push(KtCtx *c,KtPrompt *p,uint64_t label,KtEvidence ev,KtValue state,const KtClause *clauses) {
     if (c->next_generation==UINT64_MAX) kt_trap(c,KT_ERR_OVERFLOW,0,"prompt generation");
-    *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL};
+    *p=(KtPrompt){c->prompts,ev,label,c->next_generation++,state,1,clauses,NULL,NULL};
     c->prompts=p;
 }
 KtPrompt *kt_prompt_find(const KtCtx *c,uint64_t label_key,size_t skip_depth) {
@@ -1410,17 +1468,262 @@ KtValue kt_tape_fold(KtCtx *c,KtPrompt *p,KtValue v) {
         mem_free(c,t);
     } return v;
 }
+static void tape_free(KtCtx *c,KtTape *t) {
+    while (t) {
+        KtTape *next=t->next;
+        for (size_t i=0;i<t->n;i++) kt_value_drop(c,t->caps[i]);
+        mem_free(c,t); t=next;
+    }
+}
 void kt_prompt_pop(KtCtx *c,KtPrompt *p) {
+    if (c->prompts!=p) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
+    if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"prompt popped with a pending yield");
+    if (c->status==K_ABORT && c->abort.target==p)
+        kt_trap(c,KT_ERR_INVALID,0,"popped pending abort target");
+    /* Fable B1: suspended finally blocks run while p and its outer prompts
+     * are still live. */
+    kt_prompt_unwind_conts(c,p);
     if (c->prompts!=p) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
     if (c->status==K_ABORT && c->abort.target==p)
         kt_trap(c,KT_ERR_INVALID,0,"popped pending abort target");
-    while (p->tape) {
-        KtTape *t=p->tape; p->tape=t->next;
-        for (size_t i=0;i<t->n;i++) kt_value_drop(c,t->caps[i]);
-        mem_free(c,t);
-    }
+    KtTape *t=p->tape; p->tape=NULL; tape_free(c,t);
     if (p->occupied) kt_value_drop(c,p->state_slot);
     c->prompts=p->parent;
+}
+
+/* =========================================================================
+ * v0.3 Wave 3-1: continuations (K_YIELD, KtContFrame, KtCont) and the
+ * tail-call trampoline. The protocol is described in runtime_v2.h.
+ * ========================================================================= */
+
+int kt_prompt_is_live(const KtCtx *c,const KtPrompt *p,uint64_t generation) {
+    if (!c || !p) return 0;
+    for (const KtPrompt *q=c->prompts;q;q=q->parent) if (q==p) return q->generation==generation;
+    return 0;
+}
+static int prompt_on_stack(const KtCtx *c,const KtPrompt *p) {
+    for (const KtPrompt *q=c->prompts;q;q=q->parent) if (q==p) return 1;
+    return 0;
+}
+KtContFrame *kt_cont_frame_new(KtCtx *c,KtResumeFn resume,KtUnwindFn unwind,KtDropFrameFn drop,
+                               uint32_t pc,uint32_t flags,uint32_t payload_bytes) {
+    if (!resume) kt_trap(c,KT_ERR_INVALID,0,"continuation frame without resume function");
+    size_t n=sum(c,sizeof(KtContFrame),payload_bytes);
+    KtContFrame *f=frame_mem_new(c,n);
+    memset(f,0,n);
+    hdr(&f->hdr,KT_D_CONT_FRAME,0);
+    f->resume_fn=resume; f->unwind_fn=unwind; f->drop_fn=drop;
+    f->pc=pc; f->flags=flags; f->payload_bytes=payload_bytes;
+    ++c->slab->stats.cont_allocs;
+    return f;
+}
+KtValue kt_cont_frame_resume(KtCtx *c,KtContFrame *f,KtValue v,int is_multi) {
+    return f?f->resume_fn(c,f,v,is_multi?1:0):v;
+}
+void kt_yield_start(KtCtx *c,KtPrompt *target,uint32_t op,const KtValue *args,uint32_t nargs) {
+    if (c->status!=K_OK || !target) kt_trap(c,KT_ERR_INVALID,0,"pending status");
+    if (nargs>KT_YIELD_MAX_ARGS || (nargs && !args)) kt_trap(c,KT_ERR_INVALID,0,"yield arity");
+    if (!prompt_on_stack(c,target)) kt_trap(c,KT_ERR_INVALID,0,"inactive yield target");
+    KtYield y={0};
+    y.target=target; y.generation=target->generation; y.op=op; y.nargs=nargs;
+    for (uint32_t i=0;i<nargs;i++) y.args[i]=args[i];
+    c->yield=y; c->status=K_YIELD;
+}
+void kt_yield_push_frame(KtCtx *c,KtContFrame *f) {
+    if (c->status!=K_YIELD || !f || f->next || !kt_unique(&f->hdr))
+        kt_trap(c,KT_ERR_INVALID,0,"yield frame");
+    f->next=c->yield.frames; c->yield.frames=f;
+}
+static int yield_targets(const KtCtx *c,const KtPrompt *p) {
+    return c->status==K_YIELD && p && c->yield.target==p && c->yield.generation==p->generation;
+}
+int kt_yield_pending(const KtCtx *c,const KtPrompt *p,uint32_t *op,uint32_t *nargs) {
+    if (!yield_targets(c,p)) return 0;
+    if (op) *op=c->yield.op;
+    if (nargs) *nargs=c->yield.nargs;
+    return 1;
+}
+static void cont_link(KtCont *k,KtPrompt *p) {
+    k->prompt=p; k->prompt_generation=p->generation;
+    k->prev_active=NULL; k->next_active=p->active_conts;
+    if (p->active_conts) p->active_conts->prev_active=k;
+    p->active_conts=k; k->linked=1;
+}
+/* Linked implies k->prompt is live, so it may be dereferenced. */
+static void cont_unlink(KtCont *k) {
+    if (!k->linked) return;
+    if (k->prev_active) k->prev_active->next_active=k->next_active;
+    else k->prompt->active_conts=k->next_active;
+    if (k->next_active) k->next_active->prev_active=k->prev_active;
+    k->prev_active=k->next_active=NULL; k->linked=0;
+}
+KtCont *kt_yield_claim(KtCtx *c,KtPrompt *p,uint8_t mode,uint32_t *op,KtValue *args,uint32_t max_args) {
+    if (!yield_targets(c,p)) return NULL;
+    if (mode!=KT_CONT_ONESHOT && mode!=KT_CONT_MULTI) kt_trap(c,KT_ERR_INVALID,0,"continuation mode");
+    if (c->yield.nargs>max_args || (c->yield.nargs && !args)) kt_trap(c,KT_ERR_INVALID,0,"yield arity");
+    KtCont *k=(KtCont *)cell(c,sizeof(KtCont),KT_D_CONT,0);
+    ++c->slab->stats.cont_allocs;
+    k->mode=mode; k->state=KT_CONT_ACTIVE; k->linked=0; k->parked=0; k->reserved=0;
+    k->frames=c->yield.frames;
+    cont_link(k,p);
+    if (op) *op=c->yield.op;
+    for (uint32_t i=0;i<c->yield.nargs;i++) args[i]=c->yield.args[i];
+    c->yield=(KtYield){0}; c->status=K_OK;
+    return k;
+}
+KtValue kt_cont_resume(KtCtx *c,KtCont *k,KtValue v) {
+    if (c->status!=K_OK) kt_trap(c,KT_ERR_INVALID,0,"resume with pending status");
+    if (!k || !k->prompt || !kt_prompt_is_live(c,k->prompt,k->prompt_generation))
+        kt_trap(c,KT_ERR_CONT_EXPIRED,0,"continuation resumed after its handler exited");
+    KtContFrame *chain;
+    if (k->mode==KT_CONT_ONESHOT) {
+        /* The state machine, not k->hdr.rc, decides: an aliased one-shot
+         * continuation is still resumed at most once. */
+        if (k->state!=KT_CONT_ACTIVE) kt_trap(c,KT_ERR_CONT_CONSUMED,0,"one-shot continuation resumed twice");
+        k->state=KT_CONT_CLAIMED;
+        cont_unlink(k);
+        chain=k->frames; k->frames=NULL;
+        k->state=KT_CONT_CONSUMED;
+        KtValue r=kt_cont_frame_resume(c,chain,v,0);
+        if (chain) kt_drop(c,&chain->hdr);
+        return r;
+    }
+    if (k->state!=KT_CONT_ACTIVE) kt_trap(c,KT_ERR_CONT_EXPIRED,0,"multi-shot continuation already unwound");
+    chain=k->frames;
+    /* Our own reference: the replay may drop k itself. */
+    if (chain) kt_retain(c,&chain->hdr);
+    KtValue r=kt_cont_frame_resume(c,chain,v,1);
+    if (chain) kt_drop(c,&chain->hdr);
+    return r;
+}
+
+/* Runs one unwind hook with the abort-in-flight rule: the hook starts with
+ * status K_OK; a new abort it raises replaces the saved one, otherwise the
+ * saved one is restored. */
+static void run_unwind_hook(KtCtx *c,KtContFrame *f) {
+    KtUnwindFn fn=f->unwind_fn;
+    f->unwind_fn=NULL; /* at most once */
+    if (!fn) return;
+    if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"unwinding with a pending yield");
+    int had=c->status==K_ABORT;
+    KtAbort saved=c->abort;
+    if (had) { c->abort=(KtAbort){0}; c->status=K_OK; }
+    fn(c,f);
+    if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"yield escaped a suspended finally");
+    if (!had) return;
+    if (c->status==K_ABORT) kt_drop(c,saved.packet);
+    else { c->abort=saved; c->status=K_ABORT; }
+}
+static int prompt_frame(const KtContFrame *f) {
+    return (f->flags&KT_FRAME_FLAG_PROMPT) && f->unwind_fn;
+}
+void kt_cont_unwind_lifo(KtCtx *c,KtContFrame *chain) {
+    /* Frames down to the first suspended handler form one segment; the
+     * handler's own hook unwinds everything inside it. Hooks run innermost
+     * first, without recursion over the chain's length. */
+    KtContFrame *stop=NULL; size_t n=0;
+    for (KtContFrame *f=chain;f;f=f->next) {
+        if (prompt_frame(f)) { stop=f; break; }
+        if (f->unwind_fn) ++n;
+    }
+    if (stop) run_unwind_hook(c,stop);
+    if (!n) return;
+    KtContFrame *local[32], **seg=local;
+    if (n>32) seg=mem_new(c,mul(c,n,sizeof *seg));
+    size_t i=0;
+    for (KtContFrame *f=chain;f!=stop;f=f->next) if (f->unwind_fn) seg[i++]=f;
+    while (i) run_unwind_hook(c,seg[--i]);
+    if (seg!=local) mem_free(c,seg);
+}
+static int chain_has_hooks(const KtContFrame *f) {
+    for (;f;f=f->next) if (f->unwind_fn) return 1;
+    return 0;
+}
+/* k is resumable and linked: detach it, unwind and drop its frames. A
+ * parked k (no references left) is freed as well. Nothing touches k after
+ * the hooks run, since a hook may drop the last reference to it. */
+static void cont_unwind_now(KtCtx *c,KtCont *k) {
+    int parked=k->parked;
+    cont_unlink(k);
+    k->prompt=NULL; k->state=KT_CONT_UNWOUND;
+    KtContFrame *chain=k->frames; k->frames=NULL;
+    if (parked) mem_free(c,k);
+    kt_cont_unwind_lifo(c,chain);
+    if (chain) kt_drop(c,&chain->hdr);
+}
+void kt_cont_unwind(KtCtx *c,KtCont *k) {
+    if (k && k->linked && k->state==KT_CONT_ACTIVE) cont_unwind_now(c,k);
+}
+void kt_prompt_unwind_conts(KtCtx *c,KtPrompt *p) {
+    while (p->active_conts) cont_unwind_now(c,p->active_conts);
+}
+/* Last reference to k dropped. Returns 1 when k is parked: it still owes
+ * unwind hooks, which run when its prompt pops (k is then freed there). */
+static int cont_park_or_unlink(KtCtx *c,KtCont *k) {
+    (void)c;
+    if (k->linked && k->state==KT_CONT_ACTIVE && chain_has_hooks(k->frames)) {
+        atomic_store_explicit(&k->hdr.rc,0,memory_order_relaxed);
+        k->parked=1; return 1;
+    }
+    cont_unlink(k);
+    return 0;
+}
+
+void kt_prompt_suspend(KtCtx *c,KtPrompt *p,KtPromptSaved *out) {
+    if (c->prompts!=p || !out) kt_trap(c,KT_ERR_INVALID,0,"prompt nesting");
+    if (c->status!=K_YIELD || yield_targets(c,p))
+        kt_trap(c,KT_ERR_INVALID,0,"prompt suspended without a yield passing through it");
+    if (p->active_conts)
+        kt_trap(c,KT_ERR_INVALID,0,"suspended handler owns resumable continuations");
+    *out=(KtPromptSaved){p->outer_evidence,p->label_key,p->state_slot,p->clauses,p->tape,p->occupied};
+    p->tape=NULL; p->occupied=0; p->state_slot=kt_unit();
+    c->prompts=p->parent;
+}
+static KtTape *tape_clone(KtCtx *c,const KtTape *t) {
+    KtTape *head=NULL,**tail=&head;
+    for (;t;t=t->next) {
+        KtTape *u=mem_new(c,sum(c,sizeof *u,mul(c,t->n,sizeof(KtValue))));
+        u->next=NULL; u->post=t->post; u->n=t->n;
+        for (size_t i=0;i<t->n;i++) { u->caps[i]=t->caps[i]; kt_value_retain(c,u->caps[i]); }
+        *tail=u; tail=&u->next;
+    }
+    return head;
+}
+void kt_prompt_restore(KtCtx *c,KtPrompt *p,KtPromptSaved *saved,KtEvidence ev,int is_multi) {
+    if (!saved) kt_trap(c,KT_ERR_INVALID,0,"prompt restore");
+    KtTape *t;
+    if (is_multi) {
+        t=tape_clone(c,saved->tape);
+        if (saved->occupied) kt_value_retain(c,saved->state_slot);
+    } else {
+        t=saved->tape; saved->tape=NULL;
+    }
+    kt_prompt_push(c,p,saved->label_key,ev,saved->occupied?saved->state_slot:kt_unit(),saved->clauses);
+    p->occupied=saved->occupied; p->tape=t;
+    if (!is_multi) { saved->occupied=0; saved->state_slot=kt_unit(); }
+}
+void kt_prompt_saved_drop(KtCtx *c,KtPromptSaved *saved) {
+    if (!saved) return;
+    KtTape *t=saved->tape; saved->tape=NULL; tape_free(c,t);
+    if (saved->occupied) { saved->occupied=0; kt_value_drop(c,saved->state_slot); }
+    saved->state_slot=kt_unit();
+}
+
+KtValue kt_run_tco(KtCtx *c,KtTailFn entry,void *env,const KtValue *args,uint32_t nargs) {
+    if (!entry || nargs>KT_TAIL_MAX_ARGS || (nargs && !args)) kt_trap(c,KT_ERR_INVALID,0,"tail call arity");
+    KtValue slots[KT_TAIL_MAX_ARGS];
+    for (uint32_t i=0;i<nargs;i++) slots[i]=args[i];
+    KtTailBounce b=kt_tail_call(entry,env,nargs);
+    while (b.next) {
+        b=b.next(c,slots,b.nargs,b.env);
+        if (b.nargs>KT_TAIL_MAX_ARGS) kt_trap(c,KT_ERR_INVALID,0,"tail call arity");
+        if (c->status!=K_OK) {
+            if (!b.next) break;
+            for (uint32_t i=0;i<b.nargs;i++) kt_value_drop(c,slots[i]);
+            return kt_unit();
+        }
+    }
+    return b.nargs?slots[0]:kt_unit();
 }
 
 /* =========================================================================
@@ -3492,6 +3795,8 @@ void kt_host_bench_reset_stats(KtCtx *c) {
     c->slab->stats.adt_reuses = 0;
     c->slab->stats.frees = 0;
     c->slab->stats.node_copies = 0;
+    c->slab->stats.cont_allocs = 0;
+    c->slab->stats.cont_frame_reuses = 0;
 }
 
 void kt_host_bench_report_stats(const KtCtx *c, const KtStorage *label) {

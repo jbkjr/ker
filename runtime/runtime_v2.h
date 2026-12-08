@@ -49,6 +49,18 @@ typedef struct KtImage KtImage;
 typedef struct KtLease KtLease;
 typedef struct KtShape KtShape;
 typedef struct { KtPrompt *target; uint64_t generation; uint32_t op; KtHeader *packet; } KtAbort;
+typedef struct KtCont KtCont;
+typedef struct KtContFrame KtContFrame;
+/* Most operation arguments a K_YIELD carries inline; an operation with more
+ * packs them into one heap value. */
+#define KT_YIELD_MAX_ARGS 8u
+/* The yield in flight while c->status == K_YIELD (see kt_yield_start). It
+ * owns args[0..nargs) and the frames captured so far: frames is the head of
+ * the chain, the outermost frame pushed so far. */
+typedef struct {
+    KtPrompt *target; uint64_t generation; KtContFrame *frames;
+    uint32_t op, nargs; KtValue args[KT_YIELD_MAX_ARGS];
+} KtYield;
 struct KtCtx {
     const KtImage *image; KtSlab *slab; KtPrompt *prompts; KtResource *resources;
     KtBoundary *boundary, *finalizer_boundary; KtTask *task; KtAbort abort;
@@ -57,6 +69,7 @@ struct KtCtx {
     uint32_t status; uint8_t poisoned, active, embedded, draining, finalizer_trapped;
     uint8_t stats_enabled, storage_reuse_off, stack_auto;
     KtValue *globals; size_t nglobals;
+    KtYield yield; /* v0.3: appended so earlier field offsets are unchanged */
 };
 typedef struct {
     _Alignas(64) KtHeader h; KtLease *lease; void *data;
@@ -81,7 +94,8 @@ _Static_assert(sizeof(KtCons)==32 && sizeof(KtValue)==16, "value ABI");
 
 enum { KT_UNIT, KT_INT, KT_FLOAT, KT_REF };
 enum { KT_SCAN_FIXED, KT_SCAN_STORAGE, KT_SCAN_DICT, KT_SCAN_PAGE,
-       KT_SCAN_SORTED, KT_SCAN_NODE, KT_SCAN_SHAPE, KT_SCAN_LEASE, KT_SCAN_TENSOR, KT_SCAN_ORD };
+       KT_SCAN_SORTED, KT_SCAN_NODE, KT_SCAN_SHAPE, KT_SCAN_LEASE, KT_SCAN_TENSOR, KT_SCAN_ORD,
+       KT_SCAN_CONT, KT_SCAN_CONT_FRAME };
 enum { KT_D_CONS, KT_D_STORAGE, KT_D_DICT, KT_D_PAGE, KT_D_SORTED,
        KT_D_NODE, KT_D_SHAPE, KT_D_LEASE, KT_D_TENSOR, KT_D_ORD, KT_D_BUILTIN_COUNT };
 enum { KT_DTYPE_F64=1, KT_DTYPE_STRING, KT_DTYPE_BYTES, KT_DTYPE_I64=4, KT_DTYPE_VAL=5 };
@@ -91,7 +105,10 @@ enum { KT_STORAGE_INLINE=1 };
 enum {
     KT_ERR_OOM=1, KT_ERR_OVERFLOW, KT_ERR_INVALID, KT_ERR_THREAD,
     KT_ERR_BOUNDS, KT_ERR_CONTRACT, KT_ERR_DIVZERO, KT_ERR_KEY,
-    KT_ERR_IO, KT_ERR_EXPLICIT, KT_ERR_CONVERSION, KT_ERR_STACK
+    KT_ERR_IO, KT_ERR_EXPLICIT, KT_ERR_CONVERSION, KT_ERR_STACK,
+    /* v0.3 (appended): a one-shot continuation resumed twice; a continuation
+     * resumed after its prompt exited, was unwound or was reused (ABA). */
+    KT_ERR_CONT_CONSUMED, KT_ERR_CONT_EXPIRED
 };
 /* Non-trapping host/directory I/O status codes (0 = success). */
 enum {
@@ -110,6 +127,10 @@ typedef void (*KtEntry)(KtCtx *, void *);
 typedef struct {
     uint64_t allocations, reuses, frees, node_copies, system_allocations, live_blocks;
     uint64_t adt_allocs, adt_reuses, live_bytes;
+    /* v0.3 (appended): KtCont and KtContFrame objects allocated, and the
+     * frames among them served from the context's frame cache. Both are also
+     * counted in allocations. */
+    uint64_t cont_allocs, cont_frame_reuses;
 } KtStats;
 /* Runs entry under a trap boundary. When stack_low is 0 (a shared-library
  * host thread) it is set for the run from the thread's own stack bounds,
@@ -224,8 +245,11 @@ typedef void (*KtClause)(KtCtx *, KtEvidence, KtPrompt *, const KtValue *, KtVal
 typedef KtValue (*KtPost)(KtCtx *, KtValue, KtValue *, size_t);
 /* label_key is an injective interned ID or pointer for (EffectId, TypeArgs).
  * NEVER hash that tuple: a collision would confuse distinct capabilities. */
+/* active_conts (v0.3, appended): this prompt's captured continuations that
+ * are still resumable, newest first. The list holds no reference. */
 struct KtPrompt { KtPrompt *parent; KtEvidence outer_evidence; uint64_t label_key, generation;
-                  KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape; };
+                  KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape;
+                  KtCont *active_conts; };
 /* behind (MaskBehind[L, k], k > 0): a positive delta applies only to a lookup
  * that already carries at least `behind` pending skips at this frame (an L
  * from the callee's tail, behind its own k occurrences). 0 = plain Mask/Dup. */
@@ -262,6 +286,141 @@ void kt_abort_set(KtCtx *, KtPrompt *, uint32_t, KtHeader *);
 KtHeader *kt_abort_claim(KtCtx *, KtPrompt *, uint32_t *);
 void kt_tape_push(KtCtx *, KtPrompt *, KtPost, KtValue *, size_t);
 KtValue kt_tape_fold(KtCtx *, KtPrompt *, KtValue);
+
+/* ---- v0.3 continuations: K_YIELD, KtContFrame, KtCont ------------------
+ *
+ * Yield protocol. An operation that captures its continuation calls
+ * kt_yield_start(c, target, op, args, n) and returns. Every function between
+ * the yield site and the target prompt sees c->status == K_YIELD after a call,
+ * saves its live locals in a new frame (kt_cont_frame_new), pushes it with
+ * kt_yield_push_frame and returns; the head of the chain is therefore the
+ * outermost frame. A handler whose own prompt passes the yield on (it is not
+ * the target) first moves its prompt into its frame with kt_prompt_suspend
+ * and marks the frame KT_FRAME_FLAG_PROMPT. The target's handler takes the
+ * yield with kt_yield_claim, which returns the continuation.
+ *
+ * Resuming. kt_cont_resume calls the head frame's resume_fn. A resume_fn
+ * first resumes the rest of its chain with kt_cont_frame_resume(c, f->next,
+ * v, is_multi), then continues its function at f->pc with the result. If that
+ * yields again, it captures a fresh frame; it never pushes f itself. With
+ * is_multi == 0 the frame is used once and resume_fn may move captured
+ * values out of the payload (leave KT_UNIT behind for drop_fn). With
+ * is_multi == 1 the frame is replayed later: resume_fn must retain every
+ * heap value it reads, so each branch owns, and copies on write, its own.
+ *
+ * Unwinding. A continuation that is never resumed is unwound when its prompt
+ * is popped (or by kt_cont_unwind): each frame's unwind_fn runs, innermost
+ * first, while the prompt and every prompt outside it are still live. A
+ * KT_FRAME_FLAG_PROMPT frame's unwind_fn instead restores its handler
+ * (kt_prompt_restore), unwinds f->next with kt_cont_unwind_lifo, pops the
+ * restored prompt (claiming any abort aimed at it) and then runs its own
+ * finally. Unwind hooks run with status K_OK; an abort in flight is saved
+ * around each hook and restored after it, unless the hook raises a new abort,
+ * which replaces it (the old packet is dropped). A hook must not yield.
+ * Dropping the last reference to a continuation that still has unwind hooks
+ * does not skip them: it stays parked on its prompt until the prompt pops.
+ * A trap runs no unwind hook at all (fatal-trap rule): it frees every frame
+ * and continuation with the rest of the heap. */
+enum { KT_CONT_ONESHOT=0, KT_CONT_MULTI=1 };
+enum { KT_CONT_ACTIVE=0, KT_CONT_CLAIMED=1, KT_CONT_CONSUMED=2, KT_CONT_UNWOUND=3 };
+enum { KT_FRAME_FLAG_PROMPT=1 }; /* the frame suspends an inner handler's prompt */
+/* Reserved descriptor ids (outside the image's id range). */
+#define KT_D_CONT UINT32_C(0xFFFFFF00)
+#define KT_D_CONT_FRAME UINT32_C(0xFFFFFF01)
+/* resume_fn borrows the frame; it consumes v and returns an owned value. */
+typedef KtValue (*KtResumeFn)(KtCtx *, KtContFrame *, KtValue, int);
+typedef void (*KtUnwindFn)(KtCtx *, KtContFrame *);
+typedef void (*KtDropFrameFn)(KtCtx *, KtContFrame *);
+struct KtContFrame {
+    KtHeader hdr;              /* rc-managed; desc_id KT_D_CONT_FRAME */
+    KtContFrame *next;         /* owned: the next frame toward the yield site */
+    KtResumeFn resume_fn;
+    KtUnwindFn unwind_fn;      /* optional: the frame's pending finally */
+    KtDropFrameFn drop_fn;     /* optional: drops the payload's owned values */
+    uint32_t pc, flags, payload_bytes, reserved;
+    unsigned char payload[];   /* 64-byte aligned, zeroed (KT_UNIT) at creation */
+};
+struct KtCont {
+    KtHeader hdr;              /* rc-managed; desc_id KT_D_CONT */
+    KtPrompt *prompt;          /* never dereferenced unless live (pointer + generation) */
+    uint64_t prompt_generation;
+    uint8_t mode, state, linked, parked; uint32_t reserved;
+    KtCont *prev_active, *next_active; /* prompt->active_conts; holds no reference */
+    KtContFrame *frames;       /* owned head of the suspended chain */
+};
+_Static_assert(offsetof(KtContFrame,hdr)==0 && offsetof(KtContFrame,payload)==64, "frame ABI");
+_Static_assert(offsetof(KtCont,hdr)==0 && sizeof(KtCont)==64, "continuation ABI");
+static inline void *kt_cont_frame_payload(KtContFrame *f) { return (void *)f->payload; }
+/* A new frame (rc 1, next NULL) with payload_bytes zeroed payload bytes. */
+KtContFrame *kt_cont_frame_new(KtCtx *, KtResumeFn, KtUnwindFn, KtDropFrameFn,
+                               uint32_t pc, uint32_t flags, uint32_t payload_bytes);
+/* Resumes chain f with v (consumed); NULL f returns v. */
+KtValue kt_cont_frame_resume(KtCtx *, KtContFrame *, KtValue, int is_multi);
+/* Runs the unwind hooks of a borrowed chain, innermost first (see above). */
+void kt_cont_unwind_lifo(KtCtx *, KtContFrame *);
+/* Is p on this context's prompt stack with this generation? Never
+ * dereferences p unless it is. */
+int kt_prompt_is_live(const KtCtx *, const KtPrompt *, uint64_t generation);
+/* Starts a yield to target (a live prompt) with status K_OK; consumes
+ * args[0..nargs), nargs <= KT_YIELD_MAX_ARGS. Sets status K_YIELD. */
+void kt_yield_start(KtCtx *, KtPrompt *target, uint32_t op, const KtValue *args, uint32_t nargs);
+/* Consumes f (rc 1, next NULL) as the new head of the yield's chain. */
+void kt_yield_push_frame(KtCtx *, KtContFrame *);
+/* Is a yield to p pending? Optionally reports its op and argument count. */
+int kt_yield_pending(const KtCtx *, const KtPrompt *, uint32_t *op, uint32_t *nargs);
+/* Takes a yield aimed at p: writes its op and its nargs owned arguments
+ * (nargs <= max_args, else a trap), sets status K_OK and returns the owned
+ * continuation (rc 1, KT_CONT_ONESHOT or KT_CONT_MULTI). NULL, changing
+ * nothing, when no yield to p is pending. */
+KtCont *kt_yield_claim(KtCtx *, KtPrompt *, uint8_t mode, uint32_t *op, KtValue *args, uint32_t max_args);
+/* Resumes k (borrowed) with v (consumed) under status K_OK and returns the
+ * owned answer, with status K_OK, K_ABORT or K_YIELD. Traps
+ * KT_ERR_CONT_EXPIRED when k's prompt is gone (exited, unwound, or a new
+ * prompt at the same address) and KT_ERR_CONT_CONSUMED when a one-shot k was
+ * already resumed, however many references to it exist. */
+KtValue kt_cont_resume(KtCtx *, KtCont *, KtValue);
+/* Unwinds k now if it is still resumable (else nothing): k becomes
+ * KT_CONT_UNWOUND and its frames' unwind hooks run. */
+void kt_cont_unwind(KtCtx *, KtCont *);
+/* Unwinds every continuation still resumable at p, newest first (also done
+ * by kt_prompt_pop). Call it before claiming aborts when a suspended finally
+ * may abort to p itself. */
+void kt_prompt_unwind_conts(KtCtx *, KtPrompt *);
+/* A handler prompt moved off the stack while a yield passes through it. */
+typedef struct {
+    KtEvidence outer_evidence; uint64_t label_key; KtValue state_slot;
+    const KtClause *clauses; KtTape *tape; uint8_t occupied;
+} KtPromptSaved;
+/* Moves the top prompt p (not the yield's target, with no resumable
+ * continuations) into *out and off the stack, without finalizing it. */
+void kt_prompt_suspend(KtCtx *, KtPrompt *, KtPromptSaved *out);
+/* Pushes p from *saved with a fresh generation and outer evidence ev. With
+ * is_multi == 0 the state and tape move out of *saved; otherwise they are
+ * copied, so *saved can be restored again. */
+void kt_prompt_restore(KtCtx *, KtPrompt *, KtPromptSaved *saved, KtEvidence ev, int is_multi);
+/* Drops what a saved prompt still owns (for a frame's drop_fn). */
+void kt_prompt_saved_drop(KtCtx *, KtPromptSaved *);
+
+/* ---- v0.3 tail calls: portable trampoline -------------------------------
+ * A function in a tail-call cycle (mutual or through closures) has type
+ * KtTailFn. It reads its nargs owned arguments from args[] (capacity
+ * KT_TAIL_MAX_ARGS), then either returns kt_tail_return(args, result) or
+ * writes the callee's arguments into args[] and returns
+ * kt_tail_call(callee, env, n). kt_run_tco loops in O(1) C stack. A
+ * function that leaves status != K_OK returns kt_tail_return with a
+ * placeholder; a pending call's arguments are then dropped. */
+#define KT_TAIL_MAX_ARGS 8u
+typedef struct KtTailBounce KtTailBounce;
+typedef KtTailBounce (*KtTailFn)(KtCtx *, KtValue *, uint32_t, void *);
+struct KtTailBounce { KtTailFn next; void *env; uint32_t nargs; };
+static inline KtTailBounce kt_tail_return(KtValue *slots, KtValue result) {
+    KtTailBounce b = { NULL, NULL, 1u }; slots[0] = result; return b;
+}
+static inline KtTailBounce kt_tail_call(KtTailFn fn, void *env, uint32_t nargs) {
+    KtTailBounce b = { fn, env, nargs }; return b;
+}
+/* Runs entry(args[0..nargs)) (consumed) to its final result (owned). */
+KtValue kt_run_tco(KtCtx *, KtTailFn entry, void *env, const KtValue *args, uint32_t nargs);
 
 /* ---- Per-KtCtx globals (isolated across contexts for --shared) ---------- */
 void kt_ctx_init_globals(KtCtx *ctx, size_t n);
