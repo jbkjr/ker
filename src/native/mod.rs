@@ -187,10 +187,18 @@ fn fbip_error(program: &Program, errs: &[String]) -> Option<NativeError> {
 fn tco_errors(program: &Program, lir: &crate::lir::Lir) -> Vec<NativeError> {
     crate::c_emit_v2::tco_violations(lir)
         .into_iter()
-        .map(|(sym, why)| {
-            let id = sym.2.path.last().and_then(|n| n.strip_prefix('f')).and_then(|r| r.split('_').next()?.parse::<usize>().ok());
-            let f = id.and_then(|i| program.functions.get(i));
-            let name = f.map(|f| f.origin.clone().unwrap_or_else(|| f.name.clone())).unwrap_or_else(|| format!("{sym:?}"));
+        .map(|(sym, member, why)| {
+            let function = |sym: &crate::mir::Sym| {
+                let id = sym.2.path.last().and_then(|n| n.strip_prefix('f')).and_then(|r| r.split('_').next()?.parse::<usize>().ok());
+                let f = id.and_then(|i| program.functions.get(i));
+                let name = f.map(|f| f.origin.clone().unwrap_or_else(|| f.name.clone())).unwrap_or_else(|| format!("{sym:?}"));
+                (f, name)
+            };
+            let (f, name) = function(&sym);
+            let why = match member {
+                Some(m) => format!("`{}`, a function of its recursive cycle, makes a call into the cycle that is not a loop ({why})", function(&m).1),
+                None => why,
+            };
             let mut err = NativeError::new(
                 "E_TCO",
                 format!("`{name}` is marked `@tco`, but {why}: it would use stack space for every step instead of running as a loop"),

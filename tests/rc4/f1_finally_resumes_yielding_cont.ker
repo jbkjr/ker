@@ -1,0 +1,17 @@
+effect T { ctl tick(x: Int) -> Int }
+effect Q { ctl q() -> Int }
+
+// A `finally` nested in the `q` clause resumes q's continuation, whose body
+// performs `tick` (a capturing ctl op handled further out), so the yield
+// crosses the finally. Evaluator: "fin z=4" then "r=0", exit 0. rc2 rejected this
+// (E_NATIVE_UNSUPPORTED); rc3 accepts it and traps at run time.
+fn main() -> Unit ! Console {
+  let r = handle {
+    handle { tick(q()) + 1 } {
+      q() => handle { 0 } { finally => { let z = resume(3); println("fin z={z}") } },
+    }
+  } {
+    tick(x) => { let r = resume(x); r + 0 },
+  }
+  println("r={r}")
+}

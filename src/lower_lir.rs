@@ -1084,12 +1084,18 @@ struct YieldInfo<'a> {
     /// one of these, whatever its row says (a `cleanup: (Int) -> Unit ! e`
     /// in a `finally` cannot run a yielding `() -> a` body).
     sources: &'a BTreeSet<T>,
+    /// rc4 (Fable H1): the continuation locals of captured-continuation
+    /// (`Yield`) clauses. Resuming one re-enters its handled body, which may
+    /// yield past the resume (into a `finally`, say). Continuations lower to
+    /// plain function types (`lower_mir`), so a read of one makes its type a
+    /// [`YieldInfo::sources`] entry, and a direct `resume` of one yields.
+    conts: &'a BTreeSet<Local>,
 }
 
 /// The definitions of `mir` whose body may yield and the types of the
 /// function values that may (see [`YieldInfo::sources`]): a fixpoint over
 /// the call graph and the function values of the program, both growing.
-fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>) -> (BTreeSet<Sym>, BTreeSet<T>) {
+fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>, conts: &BTreeSet<Local>) -> (BTreeSet<Sym>, BTreeSet<T>) {
     let mut defs = BTreeSet::new();
     let mut sources = BTreeSet::new();
     if effects.is_empty() {
@@ -1101,7 +1107,7 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>)
             if defs.contains(s) {
                 continue;
             }
-            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs, sources: &sources });
+            let y = may_yield(mir, d.body, &YieldInfo { ops, effects, defs: &defs, sources: &sources, conts });
             if y {
                 defs.insert(s.clone());
                 grew = true;
@@ -1113,12 +1119,13 @@ fn yielding_defs(mir: &Mir, ops: &BTreeSet<(Sym, Sym)>, effects: &BTreeSet<Sym>)
             }
             let src = match &x.op {
                 M::Lambda(_, body) => {
-                    may_yield(mir, *body, &YieldInfo { ops, effects, defs: &defs, sources: &sources })
+                    may_yield(mir, *body, &YieldInfo { ops, effects, defs: &defs, sources: &sources, conts })
                 }
                 M::Ref(s, _) if mir.externs.contains_key(s) => false,
                 M::Ref(s, _) if mir.defs.contains_key(s) => defs.contains(s),
                 M::Ref(..) => true,
-                _ => matches!(mir.types[x.ty.index()], Ty::Cont(..)),
+                M::Var(l) => conts.contains(l),
+                _ => false,
             };
             if src {
                 sources.insert(x.ty);
@@ -1209,7 +1216,7 @@ fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
         M::Prim(_, args) | M::Rt(_, args) | M::Construct(_, args) | M::Continue(_, args) => {
             args.iter().any(|&a| rec(a))
         }
-        M::Resume(_, v, st) => row_yields(&expr.row) || rec(*v) || st.is_some_and(|s| rec(s)),
+        M::Resume(k, v, st) => y.conts.contains(k) || row_yields(&expr.row) || rec(*v) || st.is_some_and(|s| rec(s)),
         M::Match(a, arms) => rec(*a) || arms.iter().any(|(_, b)| rec(*b)),
         M::Loop(_, bs, b) => bs.iter().any(|(_, a)| rec(*a)) || rec(*b),
         M::Handle(h) => {
@@ -1221,6 +1228,26 @@ fn may_yield(mir: &Mir, e: E, y: &YieldInfo) -> bool {
         }
         M::Check(c) => rec(c.pred),
     }
+}
+
+/// rc4 (Fable H1): may resuming a continuation captured by a clause of `h`
+/// yield past the resume? Resuming re-enters `h`'s body under `h`, so the
+/// body's own `h` operations are claimed there (unless it masks or
+/// duplicates a label); then `h`'s clauses, return clause and `finally` run
+/// as usual. Definitions and function values called in the body are judged
+/// as anywhere else (by `y.defs` and `y.sources`).
+fn resumed_may_yield(mir: &Mir, h: &Handler, y: &YieldInfo) -> bool {
+    let full = |x: E| may_yield(mir, x, y);
+    if h.clauses.iter().any(|c| full(c.body)) || full(h.ret.1) || h.finally.is_some_and(full) {
+        return true;
+    }
+    if mir_subexprs(mir, h.body).iter().any(|&x| matches!(mir.exprs[x.index()].op, M::Mask(..) | M::Dup(..))) {
+        return full(h.body);
+    }
+    let own = &h.label.effect;
+    let ops: BTreeSet<(Sym, Sym)> = y.ops.iter().filter(|(eff, _)| eff != own).cloned().collect();
+    let effects: BTreeSet<Sym> = y.effects.iter().filter(|eff| *eff != own).cloned().collect();
+    may_yield(mir, h.body, &YieldInfo { ops: &ops, effects: &effects, defs: y.defs, sources: y.sources, conts: y.conts })
 }
 
 fn contains_any_resume(mir: &Mir, e: E) -> bool {
@@ -2494,6 +2521,7 @@ impl<'a> LowerCtx<'a> {
             let keys: Vec<E> = self.handler_plans.keys().copied().collect();
             let mut yield_ops: BTreeSet<(Sym, Sym)> = BTreeSet::new();
             let mut yield_effects: BTreeSet<Sym> = BTreeSet::new();
+            let mut yield_conts: BTreeSet<Local> = BTreeSet::new();
             let note = |h: &Handler, plan: &HandlerPlan, ops: &mut BTreeSet<(Sym, Sym)>, effs: &mut BTreeSet<Sym>| {
                 for (c, cp) in h.clauses.iter().zip(&plan.clauses) {
                     if matches!(cp, ClausePlan::Yield { .. }) {
@@ -2509,7 +2537,26 @@ impl<'a> LowerCtx<'a> {
             }
             loop {
                 let mut changed = false;
-                let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects);
+                let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects, &yield_conts);
+                // rc4 (Fable H1): the continuation of a captured-continuation
+                // clause is a yield source when resuming it may yield (see
+                // `resumed_may_yield`).
+                let mut new_conts = Vec::new();
+                for &e in &keys {
+                    let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
+                    let ks: Vec<Local> = h
+                        .clauses
+                        .iter()
+                        .zip(&self.handler_plans[&e].clauses)
+                        .filter(|(c, cp)| matches!(cp, ClausePlan::Yield { .. }) && c.k.is_some_and(|k| !yield_conts.contains(&k)))
+                        .filter_map(|(c, _)| c.k)
+                        .collect();
+                    if !ks.is_empty() && resumed_may_yield(self.mir, h, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources, conts: &yield_conts }) {
+                        new_conts.extend(ks);
+                    }
+                }
+                changed |= !new_conts.is_empty();
+                yield_conts.extend(new_conts);
                 for &e in &keys {
                     let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                     let mut plan = self.handler_plans[&e].clone();
@@ -2522,7 +2569,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             _ => false,
                         };
-                        if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources }) {
+                        if effectful && may_yield(self.mir, c.body, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources, conts: &yield_conts }) {
                             *cp = ClausePlan::Yield { op_idx: cp.op_idx(), multi: false };
                             plan_changed = true;
                         }
@@ -2555,11 +2602,11 @@ impl<'a> LowerCtx<'a> {
             // an abort, or while a dropped continuation unwinds); it is not
             // a suspension point, so it must not capture a continuation that
             // escapes it.
-            let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects);
+            let (ydefs, ysources) = yielding_defs(self.mir, &yield_ops, &yield_effects, &yield_conts);
             for &e in &keys {
                 let M::Handle(h) = &self.mir.exprs[e.index()].op else { continue };
                 if let Some(f) = h.finally {
-                    if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources }) {
+                    if may_yield(self.mir, f, &YieldInfo { ops: &yield_ops, effects: &yield_effects, defs: &ydefs, sources: &ysources, conts: &yield_conts }) {
                         let name = h.label.effect.2.path.last().map(|p| p.split('#').next().unwrap_or(p).to_string()).unwrap_or_default();
                         // rc3 (Fable L2): a handler with only a `finally` clause has
                         // a synthetic label named after its enclosing function.
@@ -3230,6 +3277,7 @@ impl<'a> LowerCtx<'a> {
             host_effects,
             trap_messages: self.mir.traps.iter().map(|(sp, (code, msg))| ((*code, *sp), msg.clone())).collect(),
             tco: self.mir.tco_defs.clone(),
+            tail_cycles: self.tail_loops.looped,
         }
     }
 }

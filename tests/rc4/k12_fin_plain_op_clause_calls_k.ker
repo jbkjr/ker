@@ -1,0 +1,27 @@
+effect T { ctl tick(x: Int) -> Int }
+effect Q { ctl q() -> Int }
+effect P { p() -> Int }
+
+// The finally performs a plain op whose (tail) clause resumes a stored
+// continuation k; k's body performs the yielding `tick`.
+fn main() -> Unit ! Console {
+  let r = handle {
+    handle {
+      let v = q()
+      let w = tick(v)
+      w + 1
+    } {
+      return(v) => v,
+      q() => {
+        let k = resume
+        handle {
+          handle { 7 } { finally => { let z = p(); println("fin z={z}") } }
+        } { p() => resume(k(3)) }
+      },
+    }
+  } {
+    return(v) => v * 10,
+    tick(x) => { let r = resume(x * 2); r + x },
+  }
+  println("r={r}")
+}

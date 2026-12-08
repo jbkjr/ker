@@ -320,6 +320,11 @@ pub struct Lir {
     pub trap_messages: BTreeMap<(TrapCode, SpanId), String>,
     /// `@tco` functions (v0.3): every recursive call compiles to a loop.
     pub tco: BTreeSet<Sym>,
+    /// rc4 (Fable H2): each function in a direct tail cycle that
+    /// `crate::tco::form_tail_loops` merged or trampolined, with the members
+    /// of its cycle. A merged member keeps a copy of the others' bodies, so
+    /// their calls no longer show the cycle; `@tco` is checked against it.
+    pub tail_cycles: BTreeMap<Sym, BTreeSet<Sym>>,
 }
 impl Default for Lir {
     fn default() -> Self {
@@ -334,6 +339,7 @@ impl Default for Lir {
             host_effects: BTreeMap::new(),
             trap_messages: BTreeMap::new(),
             tco: BTreeSet::new(),
+            tail_cycles: BTreeMap::new(),
         }
     }
 }

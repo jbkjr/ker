@@ -1,0 +1,27 @@
+// @tco on f; g (in f's cycle) has a dense TRMC self call. g joins the
+// trampoline and gives up its TRMC loop: is Cons(n, g(..)) now a C call?
+use std::list::{List, Cons, Nil}
+
+
+fn llen(xs: List[Int], acc: Int) -> Int { match xs { Nil => acc, Cons(_, r) => llen(r, acc + 1) } }
+fn lsum(xs: List[Int], acc: Int) -> Int { match xs { Nil => acc, Cons(h, r) => lsum(r, (acc * 7 + h) % 1000003) } }
+
+@tco
+fn f(n: Int, a: Int) -> List[Int] {
+  if n <= 0 { Cons(a, Nil) } else { g(n - 1, a + 1) }
+}
+
+fn g(n: Int, a: Int) -> List[Int] {
+  if n % 3 != 0 { Cons(n, g(n - 1, a)) } else { f(n - 1, a) }
+}
+
+fn run(n: Int) -> Int {
+  let xs = f(n, 0)
+  llen(xs, 0) * 1000 + lsum(xs, 0)
+}
+
+fn main() ! Console {
+  println("small = {run(100)}")
+  println("mid = {run(100000)}")
+  println("big = {run(10000000)}")
+}

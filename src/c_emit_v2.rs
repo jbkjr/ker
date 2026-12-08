@@ -6706,8 +6706,11 @@ fn perform_ic(fun: &Fun, bi: usize, frames: bool) -> bool {
 /// recursive cycle must have become a loop: a jump (`form_tail_loops`), a
 /// tail-recursion-modulo-cons or unique-parameter self loop
 /// (`emitter_loop_sites`), or a tail request of the trampoline
-/// (`compute_tail_bounce`). Returns each violating function with a reason.
-pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
+/// (`compute_tail_bounce`). rc4 (Fable H2): so must every such call made by
+/// the other members of that cycle. Returns each violating `@tco` function,
+/// the cycle member whose call is not a loop (when it is not the function
+/// itself), and a reason.
+pub fn tco_violations(lir: &Lir) -> Vec<(Sym, Option<Sym>, String)> {
     if lir.tco.is_empty() {
         return Vec::new();
     }
@@ -6741,41 +6744,60 @@ pub fn tco_violations(lir: &Lir) -> Vec<(Sym, String)> {
         }
         seen
     };
-    let mut out = Vec::new();
-    for f in &lir.tco {
-        let Some(fun) = lir.funcs.get(f) else { continue };
-        let from_f = reach(f);
-        let cycle = |g: &Sym| from_f.contains(g) && reach(g).contains(f);
-        // A trampoline step keeps no loop sites (see `emit_function`).
-        let looped = if bounce.contains(f) {
+    // The loop sites `emit_function` keeps: none in a function that saves
+    // continuation frames or is a trampoline step.
+    let yield_program = lir.funcs.values().any(|fun| fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
+    // Why `m` (an `@tco` function or a member of its recursive cycle, as
+    // judged by `cycle`) makes a call into the cycle that is not a loop.
+    let violation = |m: &Sym, fun: &Fun, cycle: &dyn Fn(&Sym) -> bool| -> Option<&'static str> {
+        let looped = if bounce.contains(m) || (yield_program && needs_frames(lir, fun, &yielding, m)) {
             Vec::new()
         } else {
-            crate::tco::emitter_loop_sites(fun, f, &lir.sigs, &lir.layouts)
+            crate::tco::emitter_loop_sites(fun, m, &lir.sigs, &lir.layouts)
         };
         let covered = |b: usize, inst: Option<usize>| looped.iter().any(|s| s.block.index() == b && s.inst == inst);
-        let mut why: Option<String> = None;
         for (bi, b) in fun.blocks.iter().enumerate() {
             for (ii, (_, op, _)) in b.insts.iter().enumerate() {
                 if let Op::Call(Target::Direct(g), _) = op {
                     if cycle(g) && !covered(bi, Some(ii)) {
-                        why.get_or_insert_with(|| "a recursive call was not compiled as a loop".into());
+                        return Some("a recursive call was not compiled as a loop");
                     }
                 }
             }
             match &b.end.0 {
                 Term::Invoke { callee: Target::Direct(g), .. } if cycle(g) && !covered(bi, None) => {
-                    why.get_or_insert_with(|| "a recursive call was not compiled as a loop".into());
+                    return Some("a recursive call was not compiled as a loop");
                 }
                 // rc3 (Fable H1): a tail request needs both ends in the
                 // trampoline; a callee outside it is a plain C call.
-                Term::TailCall(Target::Direct(g), _) if cycle(g) && !(bounce.contains(f) && bounce.contains(g)) => {
-                    why.get_or_insert_with(|| "a recursive tail call could not be compiled as a loop or a trampoline step".into());
+                Term::TailCall(Target::Direct(g), _) if cycle(g) && !(bounce.contains(m) && bounce.contains(g)) => {
+                    return Some("a recursive tail call could not be compiled as a loop or a trampoline step");
                 }
                 _ => {}
             }
         }
-        if let Some(w) = why {
-            out.push((f.clone(), w));
+        None
+    };
+    let mut out = Vec::new();
+    for f in &lir.tco {
+        let Some(fun) = lir.funcs.get(f) else { continue };
+        // Its recursive cycle: in the call graph, or merged into it (rc4).
+        let merged = lir.tail_cycles.get(f).cloned().unwrap_or_default();
+        let from_f: BTreeSet<Sym> = reach(f).into_iter().chain(merged.iter().cloned()).collect();
+        let cycle = |g: &Sym| merged.contains(g) || (from_f.contains(g) && reach(g).contains(f));
+        if let Some(w) = violation(f, fun, &cycle) {
+            out.push((f.clone(), None, w.to_string()));
+            continue;
+        }
+        // rc4 (Fable H2): the guarantee covers the whole cycle. A member
+        // that joins the trampoline gives its own TRMC or self loop up
+        // (`compute_tail_bounce`), so that call would be plain C recursion.
+        for g in from_f.iter().filter(|g| *g != f && cycle(g)) {
+            let Some(gfun) = lir.funcs.get(g) else { continue };
+            if let Some(w) = violation(g, gfun, &cycle) {
+                out.push((f.clone(), Some(g.clone()), w.to_string()));
+                break;
+            }
         }
     }
     out

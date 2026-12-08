@@ -1,0 +1,24 @@
+effect T { ctl tick(x: Int) -> Int }
+effect Q { ctl q() -> Int }
+effect P { p() -> Int }
+effect Stop { stop(x: Int) -> Never }
+fn main() -> Unit ! Console {
+  let r = handle {
+    handle {
+      let v = q()
+      let w = tick(v)
+      w + 1
+    } {
+      return(v) => v,
+      q() => {
+        let k = resume
+        let f = fn(x: Int) { k(x) }
+        handle { 7 } { finally => { let z = f(3); println("fin z={z}") } }
+      },
+    }
+  } {
+    return(v) => v * 10,
+    tick(x) => { let r = resume(x * 2); r + x },
+  }
+  println("r={r}")
+}

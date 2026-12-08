@@ -1579,18 +1579,21 @@ fn deep_1mib_like_eval(file: &Path) {
     }
 }
 
-/// Fable rc2 H1: an `@tco` cycle whose member has a TRMC self call runs
-/// through the trampoline (the member gives its self loop up), ten million
-/// steps in 1 MiB. H2: an unrelated `multi` handler no longer turns frames
-/// on for an aborting indirect tail cycle that cannot yield. M2: an
-/// indirect tail cycle passes 64 user arguments.
+/// Fable rc2 H1: an `@tco` cycle whose member has a TRMC self call: the
+/// member joins the trampoline and gives its self loop up, so that call is
+/// plain C recursion (p01's is rare enough to fit 1 MiB, rc4's c01 is not).
+/// Since rc4 (Fable rc3 H2) both `ker check` and the build report `E_TCO`
+/// (see `rc4_tco_cycle_member_with_a_degraded_trmc_call`). H2: an unrelated
+/// `multi` handler no longer turns frames on for an aborting indirect tail
+/// cycle that cannot yield. M2: an indirect tail cycle passes 64 user
+/// arguments.
 #[test]
 fn rc3_tail_cycles_trmc_member_unrelated_multi_and_64_args() {
-    for name in ["p01_tramp_trmc_member", "q07_abort_cycle_with_unrelated_multi", "q04_64_user_args"] {
+    for name in ["q07_abort_cycle_with_unrelated_multi", "q04_64_user_args"] {
         let (code, codes) = check_codes(&rc3(name));
         assert_eq!((code, codes), (0, vec![]), "{name}");
     }
-    deep_1mib_like_eval(&rc3("p01_tramp_trmc_member"));
+    assert_tco_rejected(&rc3("p01_tramp_trmc_member"));
     deep_1mib_like_eval(&rc3("q07_abort_cycle_with_unrelated_multi"));
     // q04's 62-value interpolation has a frame bound (from its C text)
     // too large for the sanitizer margin in 1 MiB, as with h01 at d=300:
@@ -1605,8 +1608,6 @@ fn rc3_tail_cycles_trmc_member_unrelated_multi_and_64_args() {
         assert_eq!(stats(&out, "exit")["live_bytes"], 0, "q04 [{cc}]");
     }
     same(&q04, 0);
-    let (out, _, _) = same(&rc3("p01_tramp_trmc_member"), 0);
-    assert_eq!(out, "small = 2\nmid = 2\nbig = 101\n");
     let (out, _, _) = same(&rc3("q07_abort_cycle_with_unrelated_multi"), 0);
     assert_eq!(out, "u = 3\n0\n0\n0\n");
 }
@@ -1670,4 +1671,67 @@ fn rc3_finally_calling_a_non_yielding_closure() {
     assert!(!err.contains("the `main` handler"), "{err}");
     let o = ker(&["run", "--native-only"], &rc2("n_b1c"));
     assert!(text(&o.stderr).contains("a `finally` clause of the `Nop` handler"), "{}", text(&o.stderr));
+}
+
+// ---------------------------------------------------------------------------
+// v0.3-rc4: Fable's rc3 re-audit.
+
+fn rc4(name: &str) -> PathBuf {
+    root().join("tests/rc4").join(format!("{name}.ker"))
+}
+
+/// `ker check` and `ker build` both reject `file` with `E_TCO` (and only
+/// that).
+fn assert_tco_rejected(file: &Path) {
+    let d = file.display();
+    let (code, codes) = check_codes(file);
+    assert_eq!((code, codes), (1, vec!["E_TCO".to_string()]), "{d}: ker check");
+    let t = Temp::new("rc4-tco");
+    let o = Command::new(KER).args(["build", "-o"]).arg(t.0.join("out")).arg(file).output().unwrap();
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{d}: ker build\n{err}");
+    assert!(err.contains("E_TCO"), "{d}: ker build\n{err}");
+    assert!(!t.0.join("out").exists(), "{d}: ker build wrote an executable");
+}
+
+/// Fable rc3 H1: a `finally` that resumes a continuation whose body may
+/// yield past it (directly with `resume`, through `let k = resume`, a
+/// closure capturing `k`, or a plain operation whose clause calls `k`) is
+/// refused natively with `E_NATIVE_UNSUPPORTED` instead of trapping at run
+/// time; the evaluator runs it. One whose resumed body cannot yield (k10:
+/// its only other operation drops its continuation) still compiles, as do
+/// `finally` clauses calling closures that cannot yield (r41, r32).
+#[test]
+fn rc4_finally_resuming_a_yielding_continuation_is_refused() {
+    for name in ["f1_finally_resumes_yielding_cont", "k05_fin_closure", "k12_fin_plain_op_clause_calls_k"] {
+        let f = rc4(name);
+        let (ec, _, ee) = eval(&f);
+        assert_eq!(ec, 0, "{name}: eval\n{ee}");
+        let o = ker(&["run", "--native-only"], &f);
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{name}: {err}");
+        assert!(err.contains("E_NATIVE_UNSUPPORTED: a `finally` clause of a handler in `main` may capture a continuation"), "{name}: {err}");
+        assert!(!err.contains("internal:"), "{name}: {err}");
+    }
+    let (out, _, _) = same(&rc4("k10_fin_normal_tdrop"), 0);
+    assert_eq!(out, "r=-3\n");
+    let (out, _, _) = same(&rc3("r41_metered_cleanup_capturing"), 0);
+    assert_eq!(out, "asked\ncleanup 1\n-1\n");
+    let (out, _, _) = same(&rc3("r32_fin_closure_direct_drop"), 0);
+    assert_eq!(out, "fin\n2\n");
+}
+
+/// Fable rc3 H2: an `@tco` function whose cycle has a member with a TRMC
+/// self call. Trampolined (c01, effectful) the member gives its TRMC loop
+/// up; merged (c06, pure) the call lands in a copy of the member that is no
+/// loop either. Either way it would be C recursion per step, so `ker check`
+/// and `ker build` report `E_TCO`.
+#[test]
+fn rc4_tco_cycle_member_with_a_degraded_trmc_call() {
+    for name in ["c01_tco_on_f_trmc_g_dense", "c06_pure_tco_f_trmc_g"] {
+        assert_tco_rejected(&rc4(name));
+    }
+    let o = ker(&["check"], &rc4("c01_tco_on_f_trmc_g_dense"));
+    let out = text(&o.stdout) + &text(&o.stderr);
+    assert!(out.contains("`f` is marked `@tco`, but `g`, a function of its recursive cycle"), "{out}");
 }
