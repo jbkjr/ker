@@ -1018,6 +1018,9 @@ struct Emitter<'a> {
     /// Sum of every generated function's declared frame bound
     /// (`KT_STACK_EXTRA`): see [`frame_bytes`].
     stack_extra: u64,
+    /// The largest single generated frame bound (`KT_STACK_MAX_FRAME`): the
+    /// stack margin never shrinks below it plus the runtime pad.
+    max_frame: u64,
     /// Serial for the labels of forced basic-block boundaries.
     cut_serial: usize,
     /// Straight-line statements since the last basic-block boundary.
@@ -1159,10 +1162,42 @@ impl<'a> Emitter<'a> {
             config: None,
             closure_envs,
             stack_extra: 0,
+            max_frame: 0,
             cut_serial: 0,
             run: 0,
             handler_caps: collect_handler_caps(lir),
         }
+    }
+
+    /// Upper bound on the C size of a value of `rep` (a `KtPod_N` is sized
+    /// from its fields: 8 bytes per scalar or pointer, 16 per `KtValue`).
+    fn rep_bytes(&self, rep: Rep) -> u64 {
+        fn pod(lir: &Lir, k: usize, depth: u32) -> u64 {
+            let Some(d) = lir.layouts.get(k) else { return 16 };
+            if depth > 64 {
+                return u64::from(d.size).max(16);
+            }
+            let fields: u64 = d
+                .fields
+                .iter()
+                .map(|f| match f.rep {
+                    Rep::Pod(k2) => pod(lir, k2.index(), depth + 1),
+                    Rep::Erased => 16,
+                    _ => 8,
+                })
+                .fold(0u64, u64::saturating_add);
+            fields.max(u64::from(d.size)).saturating_add(7) & !7
+        }
+        match rep {
+            Rep::Pod(k) => pod(self.lir, k.index(), 0),
+            Rep::Erased => 16,
+            _ => 8,
+        }
+    }
+
+    /// `sizeof(KtPromptCaps_<hid>)` bound: the prompt plus each capture slot.
+    fn prompt_caps_bytes(&self, reps: &[Rep]) -> u64 {
+        reps.iter().map(|r| self.rep_bytes(*r)).fold(256u64, u64::saturating_add)
     }
 
     fn c_type(&self, rep: Rep) -> String {
@@ -1269,6 +1304,7 @@ impl<'a> Emitter<'a> {
         self.emit_handler_clauses()?;
         self.emit_all_functions()?;
         if self.config.is_some() {
+            self.emit_stack_policy();
             self.emit_exports_cli()?;
         } else {
             self.emit_exports();
@@ -2155,9 +2191,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let cty = self.c_type(*r);
                 let _ = writeln!(self.out, "    {cty} c{i};");
             }
+            let bound = self.prompt_caps_bytes(&reps);
             let _ = writeln!(
                 self.out,
-                "}} KtPromptCaps_{0};\n_Static_assert(sizeof(KtPromptCaps_{0}) <= 256, \"prompt capture container fits the per-prompt frame allowance\");\n",
+                "}} KtPromptCaps_{0};\n_Static_assert(sizeof(KtPromptCaps_{0}) <= {bound}, \"prompt capture container fits its frame allowance\");\n",
                 hid.0
             );
         }
@@ -2668,8 +2705,27 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         }
 
         self.out.push_str("}\n\n");
-        let structs = (prompt_storage_vars.len() as u64)
-            .saturating_mul(FRAME_BYTES_PER_PROMPT)
+        // Prompts: a capture container is sized from its slots. By-value
+        // Pod values (params, locals, temporaries) count twice: the variable
+        // and the copy a call or aggregate construction makes of it.
+        let prompt_bytes = prompt_storage_vars
+            .iter()
+            .map(|pv| match self.prompt_caps_handler(fun, *pv) {
+                Some(hid) => {
+                    let reps = self.handler_caps.get(&hid).cloned().unwrap_or_default();
+                    self.prompt_caps_bytes(&reps).max(FRAME_BYTES_PER_PROMPT)
+                }
+                None => FRAME_BYTES_PER_PROMPT,
+            })
+            .fold(0u64, u64::saturating_add);
+        let pod_bytes = fun
+            .vals
+            .iter()
+            .filter(|v| matches!(v.rep, Rep::Pod(_)))
+            .map(|v| self.rep_bytes(v.rep).saturating_mul(2))
+            .fold(0u64, u64::saturating_add);
+        let structs = prompt_bytes
+            .saturating_add(pod_bytes)
             .saturating_add((ev_frame_vars.len() as u64).saturating_mul(FRAME_BYTES_PER_EV_FRAME))
             .saturating_add(
                 fin_sites
@@ -2679,6 +2735,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             );
         let frame = frame_bytes(self.out.len() - body_start, structs);
         self.stack_extra = self.stack_extra.saturating_add(frame).min(MAX_STACK_EXTRA);
+        self.max_frame = self.max_frame.max(frame).min(MAX_STACK_EXTRA);
         self.out.insert_str(
             body_start,
             &format!(" /* frame <= {frame} */\n    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx, {frame}U);"),
@@ -3370,7 +3427,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         Some(pv) => format!("kt_v_{}->label_key", pv.0),
                         None => {
                             return Err(vec![format!(
-                                "scoped evidence op for {label:?} lacks active dynamic prompt key in scope"
+                                "E_NATIVE_UNSUPPORTED: scoped evidence op for {label:?} lacks an active dynamic prompt key in scope (the scoped handle escapes its handler statically)"
                             )]);
                         }
                     }
@@ -3815,7 +3872,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         Some(pv) => format!("kt_v_{}->label_key", pv.0),
                         None => {
                             return Err(vec![format!(
-                                "scoped Perform for {label:?} lacks active dynamic prompt key"
+                                "E_NATIVE_UNSUPPORTED: scoped Perform for {label:?} lacks an active dynamic prompt key (the scoped handle escapes its handler statically)"
                             )]);
                         }
                     }
@@ -4246,15 +4303,44 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         Ok(())
     }
 
-    /// C type of a value crossing the bindgen ABI.
+    /// C type of a value crossing the bindgen ABI: the same struct tags and
+    /// members as the generated header (`bindgen::emit_c_header`), so both
+    /// translation units declare compatible types (C11 6.2.7).
     fn abi_c_type(&self, ty: &crate::bindgen::AbiTy, rep: Rep) -> String {
         use crate::bindgen::AbiTy;
         match ty {
-            AbiTy::BytesView => "KtExportBytesView".into(),
-            AbiTy::F64Slice => "KtExportF64Slice".into(),
-            AbiTy::OpaqueHandle(_) => "KtHeader *".into(),
+            AbiTy::BytesView => "KtBytesView".into(),
+            AbiTy::F64Slice => "KtF64Slice".into(),
+            AbiTy::OpaqueHandle(_) => "KtOpaqueHandle *".into(),
+            AbiTy::Dual => "KtAbiDual".into(),
             _ => self.c_type(rep),
         }
+    }
+
+    /// The two member names of a two-`F64` Pod layout crossing as `KtAbiDual`.
+    fn dual_members(&self, rep: Rep) -> (&'static str, &'static str) {
+        match rep {
+            Rep::Pod(k) if self.lir.layouts.get(k.index()).is_some_and(|d| d.kind == LayoutKind::Dual) => ("primal", "tangent"),
+            _ => ("f0", "f1"),
+        }
+    }
+
+    /// C condition (true = valid) for a non-NULL opaque handle `p` of
+    /// layout `l`: one of the layout's immortal singletons, or a live heap
+    /// object of this context; then its descriptor must match.
+    fn handle_checks(&self, l: Layout, p: &str) -> Result<(String, String), Vec<String>> {
+        let immortals: Vec<String> = self
+            .immortal_singletons
+            .iter()
+            .filter(|(k, _)| *k == l)
+            .map(|(k, tag)| format!("{p} == &kt_immortal_{}_{tag}.h", k.0))
+            .collect();
+        let owned = if immortals.is_empty() {
+            format!("kt_ctx_owns_header(kt_ctx, {p})")
+        } else {
+            format!("({} || kt_ctx_owns_header(kt_ctx, {p}))", immortals.join(" || "))
+        };
+        Ok((owned, self.desc_mismatch(l, p)?))
     }
 
     /// Shared-library exports with the `bindgen` ABI:
@@ -4265,8 +4351,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             return Ok(());
         }
         self.out.push_str(
-            "typedef struct { const uint8_t *data; size_t len; } KtExportBytesView;\n\
-             typedef struct { const double *data; size_t len; } KtExportF64Slice;\n\n",
+            "/* Identical to the generated embedder header's ABI types. */\n\
+             #ifndef KER_EXPORT_ABI_TYPES\n\
+             #define KER_EXPORT_ABI_TYPES\n\
+             typedef struct KtAbiDual { double primal; double tangent; } KtAbiDual;\n\
+             typedef struct KtBytesView { const uint8_t *data; size_t len; } KtBytesView;\n\
+             typedef struct KtF64Slice { const double *data; size_t len; } KtF64Slice;\n\
+             #endif\n\n",
         );
         let res_slot = self.lir.globals.len();
         let n_slots = self.global_slots();
@@ -4305,13 +4396,44 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 call_args.push_str(", (KtEvidence)NULL");
             }
             let mut temps_to_drop = Vec::new();
+            // Validate every untrusted scalar and handle before anything is
+            // allocated or retained: a bad argument is a trap.
+            for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
+                match t {
+                    AbiTy::OpaqueHandle(_) => {
+                        let Rep::Ref(l) = p.rep else {
+                            return Err(vec![format!("E_NATIVE_UNSUPPORTED: export `{name}` handle parameter {i} is not a reference")]);
+                        };
+                        let h = format!("((KtHeader *)(void *)kt_f->p{i})");
+                        let (owned, mismatch) = self.handle_checks(l, h.as_str())?;
+                        let _ = writeln!(
+                            self.out,
+                            "    if (!kt_f->p{i}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: NULL\");\n    if (!{owned}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: not a live object of this context\");\n    if ({mismatch}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: wrong type\");"
+                        );
+                    }
+                    AbiTy::BytesView | AbiTy::F64Slice => {
+                        let _ = writeln!(
+                            self.out,
+                            "    if (!kt_f->p{i}.data && kt_f->p{i}.len) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid argument {i}: NULL data with nonzero length\");"
+                        );
+                    }
+                    _ if p.rep == Rep::Char => {
+                        let _ = writeln!(
+                            self.out,
+                            "    if (kt_f->p{i} > 0x10FFFFU || (kt_f->p{i} >= 0xD800U && kt_f->p{i} <= 0xDFFFU)) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid Char argument {i}: not a Unicode scalar value\");"
+                        );
+                    }
+                    _ => {}
+                }
+            }
             for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
                 match t {
                     AbiTy::BytesView => {
+                        let data = format!("(kt_f->p{i}.data ? kt_f->p{i}.data : (const uint8_t *)\"\")");
                         let ctor = if self.lir.rt_obj_of(p.rep) == Some(RtObj::Bytes) {
-                            format!("kt_bytes_new(kt_ctx, kt_f->p{i}.data, kt_f->p{i}.len)")
+                            format!("kt_bytes_new(kt_ctx, {data}, kt_f->p{i}.len)")
                         } else {
-                            format!("kt_str_new(kt_ctx, (const char *)kt_f->p{i}.data, kt_f->p{i}.len)")
+                            format!("kt_str_new(kt_ctx, (const char *){data}, kt_f->p{i}.len)")
                         };
                         let _ = writeln!(self.out, "    KtHeader *kt_a{i} = (KtHeader *)(void *){ctor};");
                         if p.mode != Mode::Owned {
@@ -4328,10 +4450,22 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         }
                     }
                     AbiTy::OpaqueHandle(_) => {
-                        let _ = writeln!(self.out, "    KtHeader *kt_a{i} = kt_f->p{i};");
+                        let _ = writeln!(self.out, "    KtHeader *kt_a{i} = (KtHeader *)(void *)kt_f->p{i};");
                         if p.mode == Mode::Owned {
                             let _ = writeln!(self.out, "    kt_retain(kt_ctx, kt_a{i});");
                         }
+                    }
+                    AbiTy::Dual => {
+                        let (a, b) = self.dual_members(p.rep);
+                        let _ = writeln!(
+                            self.out,
+                            "    {} kt_a{i};\n    kt_a{i}.{a} = kt_f->p{i}.primal;\n    kt_a{i}.{b} = kt_f->p{i}.tangent;",
+                            self.c_type(p.rep)
+                        );
+                    }
+                    AbiTy::Bool => {
+                        // C `_Bool` semantics: any nonzero byte is true.
+                        let _ = writeln!(self.out, "    uint8_t kt_a{i} = kt_f->p{i} ? 1U : 0U;");
                     }
                     _ => {
                         let _ = writeln!(self.out, "    {} kt_a{i} = kt_f->p{i};", self.c_type(p.rep));
@@ -4371,8 +4505,15 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         self.out.push_str(
                             "    if (!kt_f->has_out) { kt_drop(kt_ctx, kt_r); kt_r = NULL; }\n",
                         );
+                    } else {
+                        // The host owns every handle it receives (kt_handle_drop).
+                        self.out.push_str("    if (kt_f->has_out) kt_retain(kt_ctx, kt_r);\n");
                     }
-                    self.out.push_str("    kt_f->out = kt_r;\n");
+                    self.out.push_str("    kt_f->out = (KtOpaqueHandle *)(void *)kt_r;\n");
+                }
+                AbiTy::Dual => {
+                    let (a, b) = self.dual_members(sig.result.rep);
+                    let _ = writeln!(self.out, "    kt_f->out.primal = kt_r.{a};\n    kt_f->out.tangent = kt_r.{b};");
                 }
                 _ => self.out.push_str("    kt_f->out = kt_r;\n"),
             }
@@ -4394,7 +4535,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             if rty != AbiTy::Unit {
                 self.out.push_str("    kt_frame.has_out = (kt_out != NULL);\n");
             }
-            let _ = writeln!(self.out, "    int32_t kt_st = kt_ctx_run(kt_ctx, {thunk}, &kt_frame);");
+            let _ = writeln!(
+                self.out,
+                "    int32_t kt_st = kt_ctx_run_margin(kt_ctx, {thunk}, &kt_frame, KT_STACK_MARGIN, KT_STACK_MIN_MARGIN);"
+            );
             if rty != AbiTy::Unit {
                 self.out.push_str("    if (kt_st == K_OK && kt_out) {\n        *kt_out = kt_frame.out;\n    }\n");
             }
@@ -4403,7 +4547,46 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         Ok(())
     }
 
-    /// Native CLI `main`: 256 MiB stack thread + guard, category trap line, exit 1.
+    /// The stack-guard policy shared by executables and shared libraries:
+    /// how much stack is kept below the limit that every generated frame
+    /// checks on entry.
+    fn emit_stack_policy(&mut self) {
+        let extra = self.stack_extra;
+        let max_frame = self.max_frame;
+        let _ = write!(
+            self.out,
+            r#"/* The sum of every generated function's frame bound (a frame merged
+ * by inlining is at most the sum of the frames merged into it) and the
+ * largest single bound. A function checks its own frame against the
+ * limit on entry, so the margin below the limit holds the runtime's trap
+ * path below the deepest checked frame and that frame itself. The margin
+ * is never cut below KT_STACK_MIN_MARGIN: a thread stack too small for it
+ * traps on its first checked frame instead. */
+#define KT_STACK_EXTRA {extra}u
+#define KT_STACK_MAX_FRAME {max_frame}u
+#if defined(__SANITIZE_ADDRESS__)
+#define KT_STACK_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KT_STACK_ASAN 1
+#endif
+#endif
+#ifdef KT_STACK_ASAN
+/* AddressSanitizer's interceptors run on the trap path, and its redzones
+ * can double a frame beyond the bound computed here. */
+#define KT_STACK_PAD ((size_t)4 << 20)
+#define KT_STACK_MIN_MARGIN (2 * (size_t)KT_STACK_MAX_FRAME + ((size_t)192 << 10))
+#else
+#define KT_STACK_PAD ((size_t)256 << 10)
+#define KT_STACK_MIN_MARGIN ((size_t)KT_STACK_MAX_FRAME + ((size_t)128 << 10))
+#endif
+#define KT_STACK_MARGIN (((size_t)1 << 20) + KT_STACK_PAD + (size_t)KT_STACK_EXTRA)
+
+"#
+        );
+    }
+
+    /// Native CLI `main`: 256 MiB stack thread + guard, category trap line, exit 3.
     fn emit_cli_main(&mut self, entry: &Sym) -> Result<(), Vec<String>> {
         let fun = &self.lir.funcs[entry];
         let sig = self.lir.sigs[fun.sig.index()].clone();
@@ -4428,7 +4611,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         } else {
             ""
         };
-        let stack_extra = self.stack_extra;
         let stats_on = if stats { "    kt_ctx_set_stats_enabled(kt_ctx, 1);\n" } else { "" };
         let reuse_off = if self.config.as_ref().is_some_and(|c| !c.reuse) {
             "    kt_ctx_set_storage_reuse(kt_ctx, 0);\n"
@@ -4486,15 +4668,9 @@ static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
 #ifndef KT_STACK_THREAD
 #define KT_STACK_THREAD 1 /* 0 runs on the initial stack (guarded by its rlimit) */
 #endif
-/* The sum of every generated function's frame bound. A function checks
- * its own frame against the limit on entry, so the margin below the limit
- * must hold the runtime's frames below the deepest checked one and that
- * frame itself, however the C compiler merged frames when inlining. */
-#define KT_STACK_EXTRA {stack_extra}u
 #ifndef KT_STACK_BYTES
-#define KT_STACK_BYTES (((size_t)256 << 20) + (size_t)KT_STACK_EXTRA)
+#define KT_STACK_BYTES (((size_t)256 << 20) + KT_STACK_MARGIN)
 #endif
-#define KT_STACK_MARGIN (((size_t)1 << 20) + (size_t)KT_STACK_EXTRA)
 static uintptr_t kt_stack_limit_value;
 static int kt_exit_code;
 
@@ -4504,7 +4680,9 @@ __attribute__((noinline))
 static void kt_stack_init(size_t kt_size) {{
     uintptr_t kt_top = (uintptr_t)__builtin_frame_address(0);
     size_t kt_margin = kt_size > 2 * KT_STACK_MARGIN ? KT_STACK_MARGIN : kt_size / 4;
-    size_t kt_usable = kt_size - kt_margin;
+    if (kt_margin < KT_STACK_MIN_MARGIN) kt_margin = KT_STACK_MIN_MARGIN;
+    /* A stack too small for the margin traps on the first checked frame. */
+    size_t kt_usable = kt_margin < kt_size ? kt_size - kt_margin : 0;
     kt_stack_limit_value = kt_top > kt_usable ? kt_top - kt_usable : kt_top;
 }}
 
@@ -4522,7 +4700,7 @@ static int kt_main_body(void) {{
         const char *kt_msg = NULL;
         (void)kt_ctx_error(kt_ctx, &kt_code, &kt_span, &kt_msg);
         kt_cli_report_trap(kt_code, kt_msg);
-        kt_rc = 1;
+        kt_rc = 3; /* a fatal trap: same exit code as the evaluator */
     }} else if (kt_st == K_ABORT) {{
         kt_ctx_abort_discard(kt_ctx);
         fprintf(stderr, "internal: unhandled effect abort\n");
@@ -6048,8 +6226,8 @@ uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
         );
         assert_eq!(code_t, 3, "expected trap exit 3, stderr:\n{stderr_t}");
         assert_eq!(
-            stdout_t, "FIN:1\nFIN:2\nFIN:3\n",
-            "outer finalizer (FIN:3) MUST run even after inner finalizer (FIN:2) trapped!"
+            stdout_t, "FIN:1\nFIN:2\n",
+            "a trap is fatal: no user code (FIN:3, the outer finalizer) may run after FIN:2 trapped"
         );
         assert!(
             stderr_t.contains("inner finalizer trapped") && stderr_t.contains("222"),
@@ -7082,9 +7260,9 @@ print("PYTHON_CTYPES_ISOLATION_OK")
             instance: Instance::Ambient,
         };
 
-        // 9A: Nested normal return — inner finalizer traps (with an active inner stack KtPrompt!),
-        //     outer finalizer MUST STILL execute (and even if outer traps too, FIRST trap wins!),
-        //     and post-outer-prompt code MUST NOT execute!
+        // 9A: Nested normal return — inner finalizer traps (with an active inner stack KtPrompt!).
+        //     A trap is fatal: neither the outer finalizer nor post-outer-prompt code may run,
+        //     and the first trap's details are kept.
         let s_main = Signature::normal(vec![], I);
         let s_void = Signature::normal(vec![], U);
         let s_log = Signature::normal(vec![I], U);
@@ -7240,8 +7418,8 @@ uint8_t log_fin(KtCtx *ctx, int64_t tag) {
         );
         assert_eq!(cn, 3, "expected trap exit 3, stderr:\n{errn}");
         assert_eq!(
-            outn, "NORM_FIN:1\nNORM_FIN:2\n",
-            "outer finalizer MUST run after inner normal-return trap, and tag 99 MUST NOT run!"
+            outn, "NORM_FIN:1\n",
+            "a trap is fatal: neither the outer finalizer nor tag 99 may run after the inner trap"
         );
         assert!(
             errn.contains("inner normal finalizer trap") && errn.contains("at 201"),
@@ -7481,8 +7659,8 @@ uint8_t abort_to_parent(KtCtx *ctx) {
         );
         assert_eq!(cc, 3, "expected trap exit 3, stderr:\n{errc}");
         assert_eq!(
-            outc, "CLAIM_FIN:1\nCLAIM_FIN:2\nCLAIM_FIN:3\n",
-            "BOTH mid (2) and outer (3) finalizers MUST run after locally claimed abort, and 99 MUST NOT run!"
+            outc, "CLAIM_FIN:1\n",
+            "a trap is fatal: neither the mid (2) nor the outer (3) finalizer, nor 99, may run after it"
         );
         assert!(
             errc.contains("inner claimed-abort finalizer trap") && errc.contains("at 301"),
@@ -8728,8 +8906,8 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
         );
         assert_eq!(cc1, 3, "expected trap exit 3, stderr:\n{err1}");
         assert_eq!(
-            out1, "F2_CROSS:1\nF2_CROSS:2\n",
-            "intervening user code MUST NOT execute; outer finalizer MUST execute"
+            out1, "F2_CROSS:1\n",
+            "a trap is fatal: neither intervening user code nor the outer finalizer may execute"
         );
         assert!(
             err1.contains("first inner cross finalizer trap") && err1.contains("at 401"),
@@ -8820,8 +8998,8 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
         );
         assert_eq!(cc2, 3, "expected trap exit 3, stderr:\n{err2}");
         assert_eq!(
-            out2, "F2_INTRA:10\nF2_INTRA:20\n",
-            "intra-function intervening user code MUST NOT execute; outer finalizer MUST execute"
+            out2, "F2_INTRA:10\n",
+            "a trap is fatal: neither intervening user code nor the outer finalizer may execute"
         );
         assert!(
             err2.contains("first intra inner finalizer trap") && err2.contains("at 411"),
@@ -9036,8 +9214,8 @@ uint8_t abort_to_parent(KtCtx *ctx) {
         );
         assert_eq!(cc3, 3, "expected trap exit 3, stderr:\n{err3}");
         assert_eq!(
-            out3, "F2_ABORT:1\nF2_ABORT:2\nF2_ABORT:3\n",
-            "matched abort handler & caller user code MUST NOT execute; all 3 finalizers MUST execute"
+            out3, "F2_ABORT:1\n",
+            "a trap is fatal: neither the abort handler, caller code nor the remaining finalizers may run"
         );
         assert!(
             err3.contains("first abort finalizer trap") && err3.contains("at 421"),
@@ -9152,15 +9330,15 @@ uint8_t bad_user(KtCtx *ctx, int64_t tag) {
         let c_nestfin = emit_c11(&lir_nestfin, &[], EmitMode::Exe { entry: sym("main") })
             .expect("emit_c11 F2 nestfin");
         let (cc4, out4, err4) = compile_and_run_exe(
-            "test14d_f2_outer_finalizer_runs_completely",
+            "test14d_f2_trap_skips_outer_finalizer",
             &c_nestfin,
             &[("h.c", helpers_nestfin)],
             false,
         );
         assert_eq!(cc4, 3, "expected trap exit 3, stderr:\n{err4}");
         assert_eq!(
-            out4, "F2_NESTFIN:1\nF2_NESTFIN:21\nF2_NESTFIN:22\n",
-            "outer finalizer MUST execute all of its own sub-prompts and calls cleanly"
+            out4, "F2_NESTFIN:1\n",
+            "a trap is fatal: the outer finalizer (21, 22) must not run after the inner trap"
         );
         assert!(
             err4.contains("inner trap before complex outer finalizer") && err4.contains("at 431"),

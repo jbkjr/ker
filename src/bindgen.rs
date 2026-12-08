@@ -115,8 +115,24 @@ fn py_type_hint(ty: &AbiTy) -> &'static str {
         AbiTy::Dual => "Dual",
         AbiTy::BytesView => "bytes",
         AbiTy::F64Slice => "Sequence[float]",
-        AbiTy::OpaqueHandle(_) => "int",
+        AbiTy::OpaqueHandle(_) => "KerHandle",
     }
+}
+
+/// Inclusive range of a fixed-width integer ABI type (checked in Python
+/// before `ctypes`, which would silently truncate).
+fn int_range(ty: &AbiTy) -> Option<(i128, i128)> {
+    Some(match ty {
+        AbiTy::I64 => (i64::MIN as i128, i64::MAX as i128),
+        AbiTy::I32 => (i32::MIN as i128, i32::MAX as i128),
+        AbiTy::I16 => (i16::MIN as i128, i16::MAX as i128),
+        AbiTy::I8 => (i8::MIN as i128, i8::MAX as i128),
+        AbiTy::U64 => (0, u64::MAX as i128),
+        AbiTy::U32 => (0, u32::MAX as i128),
+        AbiTy::U16 => (0, u16::MAX as i128),
+        AbiTy::U8 => (0, u8::MAX as i128),
+        _ => return None,
+    })
 }
 
 fn py_ctype(ty: &AbiTy) -> &'static str {
@@ -266,26 +282,41 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
     let _ = writeln!(s);
     let _ = writeln!(s, "typedef struct KtCtx KtCtx;");
     let _ = writeln!(s, "typedef struct KtOpaqueHandle KtOpaqueHandle;");
+    let _ = writeln!(s, "/* The same tags and members as the library's own definitions (C11 6.2.7). */");
+    let _ = writeln!(s, "#ifndef KER_EXPORT_ABI_TYPES");
+    let _ = writeln!(s, "#define KER_EXPORT_ABI_TYPES");
     let _ = writeln!(s, "typedef struct KtAbiDual {{ double primal; double tangent; }} KtAbiDual;");
     let _ = writeln!(s, "typedef struct KtBytesView {{ const uint8_t *data; size_t len; }} KtBytesView;");
     let _ = writeln!(s, "typedef struct KtF64Slice {{ const double *data; size_t len; }} KtF64Slice;");
+    let _ = writeln!(s, "#endif");
     let _ = writeln!(s);
     let _ = writeln!(s, "KtCtx *kt_ctx_new(void);");
+    let _ = writeln!(s, "/* A context is single-threaded: call into it, and free it, from one thread");
+    let _ = writeln!(s, " * at a time, never while another thread is inside a call on it. */");
     let _ = writeln!(s, "void kt_ctx_free(KtCtx *ctx);");
     let _ = writeln!(s, "int32_t kt_ctx_poisoned(const KtCtx *ctx);");
     let _ = writeln!(s, "int32_t kt_ctx_error(const KtCtx *ctx, uint32_t *code, uint32_t *span, const char **message);");
     let _ = writeln!(s, "void kt_ctx_abort_discard(KtCtx *ctx);");
+    let _ = writeln!(s, "/* Every KtOpaqueHandle an export returns is owned by the caller: release it");
+    let _ = writeln!(s, " * once with kt_handle_drop on the same context (NULL is a no-op). Passing a");
+    let _ = writeln!(s, " * NULL, dropped, foreign-context or wrong-type handle to an export or to");
+    let _ = writeln!(s, " * kt_handle_drop traps (KT_STATUS_TRAP, KT_ERR_INVALID). */");
+    let _ = writeln!(s, "int32_t kt_handle_drop(KtCtx *ctx, KtOpaqueHandle *handle);");
     let _ = writeln!(s);
     for ex in exports {
         if let Some(doc) = &ex.doc {
             let _ = writeln!(s, "/* {} */", doc.replace("*/", "* /"));
         }
         let mut params = vec!["KtCtx *ctx".to_string()];
+        let decl = |ty: &AbiTy, name: &str| {
+            let t = c_type(ty);
+            if t.ends_with('*') { format!("{t}{name}") } else { format!("{t} {name}") }
+        };
         for p in &ex.params {
-            params.push(format!("{} {}", c_type(&p.ty), c_ident(&p.name)));
+            params.push(decl(&p.ty, &c_ident(&p.name)));
         }
         if ex.ret != AbiTy::Unit {
-            params.push(format!("{} *out", c_type(&ex.ret)));
+            params.push(decl(&ex.ret, "*out"));
         }
         let _ = writeln!(s, "int32_t {}({});", c_ident(&ex.c_symbol), params.join(", "));
     }
@@ -305,6 +336,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "from __future__ import annotations");
     let _ = writeln!(s);
     let _ = writeln!(s, "import ctypes");
+    let _ = writeln!(s, "import weakref");
     let _ = writeln!(s, "from array import array as _py_array");
     let _ = writeln!(s, "from dataclasses import dataclass");
     let _ = writeln!(s, "from pathlib import Path");
@@ -359,6 +391,15 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "    lib.kt_ctx_error.restype = ctypes.c_int32");
     let _ = writeln!(s, "    lib.kt_ctx_abort_discard.argtypes = [ctypes.c_void_p]");
     let _ = writeln!(s, "    lib.kt_ctx_abort_discard.restype = None");
+    // Bound only when some export passes handles: a library without any
+    // need not link the drop entry point.
+    let uses_handles = exports
+        .iter()
+        .any(|e| matches!(e.ret, AbiTy::OpaqueHandle(_)) || e.params.iter().any(|p| matches!(p.ty, AbiTy::OpaqueHandle(_))));
+    if uses_handles {
+        let _ = writeln!(s, "    lib.kt_handle_drop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
+        let _ = writeln!(s, "    lib.kt_handle_drop.restype = ctypes.c_int32");
+    }
     for ex in exports {
         let sym = c_ident(&ex.c_symbol);
         let mut args = vec!["ctypes.c_void_p".to_string()];
@@ -373,12 +414,70 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     }
     let _ = writeln!(s, "    return lib");
     let _ = writeln!(s);
+    let _ = writeln!(s, "def _check_int(name: str, value: object, lo: int, hi: int) -> int:");
+    let _ = writeln!(s, "    if isinstance(value, bool) or not isinstance(value, int):");
+    let _ = writeln!(s, "        raise TypeError(f\"{{name}} must be an int, not {{type(value).__name__}}\")");
+    let _ = writeln!(s, "    if value < lo or value > hi:");
+    let _ = writeln!(s, "        raise OverflowError(f\"{{name}} = {{value}} is outside [{{lo}}, {{hi}}]\")");
+    let _ = writeln!(s, "    return value");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "class KerHandle:");
+    let _ = writeln!(s, "    \"\"\"An opaque Ker value owned by one KerContext; released by close(), `with`, or garbage collection.\"\"\"");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    __slots__ = (\"_owner\", \"_ptr\", \"_kind\", \"__weakref__\")");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def __init__(self, owner: \"KerContext\", ptr: int, kind: str) -> None:");
+    let _ = writeln!(s, "        self._owner = owner");
+    let _ = writeln!(s, "        self._ptr = ptr");
+    let _ = writeln!(s, "        self._kind = kind");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    @property");
+    let _ = writeln!(s, "    def closed(self) -> bool:");
+    let _ = writeln!(s, "        return self._ptr is None");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    @property");
+    let _ = writeln!(s, "    def kind(self) -> str:");
+    let _ = writeln!(s, "        return self._kind");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def _raw_for(self, ctx: \"KerContext\", kind: str) -> int:");
+    let _ = writeln!(s, "        if self._ptr is None:");
+    let _ = writeln!(s, "            raise ValueError(\"KerHandle is closed\")");
+    let _ = writeln!(s, "        if self._owner is not ctx:");
+    let _ = writeln!(s, "            raise ValueError(\"KerHandle belongs to another KerContext\")");
+    let _ = writeln!(s, "        if self._kind != kind:");
+    let _ = writeln!(s, "            raise TypeError(f\"expected a {{kind}} handle, got {{self._kind}}\")");
+    let _ = writeln!(s, "        return self._ptr");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def close(self) -> None:");
+    let _ = writeln!(s, "        ptr, self._ptr = self._ptr, None");
+    let _ = writeln!(s, "        owner = self._owner");
+    let _ = writeln!(s, "        if ptr is None or owner is None:");
+    let _ = writeln!(s, "            return");
+    let _ = writeln!(s, "        owner._release(ptr)");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def __enter__(self) -> \"KerHandle\":");
+    let _ = writeln!(s, "        return self");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def __exit__(self, exc_type, exc, tb) -> None:");
+    let _ = writeln!(s, "        self.close()");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def __del__(self) -> None:");
+    let _ = writeln!(s, "        try:");
+    let _ = writeln!(s, "            self.close()");
+    let _ = writeln!(s, "        except Exception:");
+    let _ = writeln!(s, "            pass");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def __repr__(self) -> str:");
+    let _ = writeln!(s, "        state = \"closed\" if self._ptr is None else hex(self._ptr)");
+    let _ = writeln!(s, "        return f\"KerHandle({{self._kind}}, {{state}})\"");
+    let _ = writeln!(s);
     let _ = writeln!(s, "class KerContext:");
     let _ = writeln!(s, "    \"\"\"Isolated Ker execution context (each instance owns its own heap and error state).\"\"\"");
     let _ = writeln!(s);
     let _ = writeln!(s, "    def __init__(self, lib_path: Optional[Union[str, Path]] = None) -> None:");
     let _ = writeln!(s, "        self._lib = _load_library(lib_path)");
     let _ = writeln!(s, "        self._ctx = self._lib.kt_ctx_new()");
+    let _ = writeln!(s, "        self._handles = weakref.WeakSet()");
     let _ = writeln!(s, "        if not self._ctx:");
     let _ = writeln!(s, "            raise MemoryError(\"kt_ctx_new returned NULL\")");
     let _ = writeln!(s);
@@ -391,8 +490,23 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "    def close(self) -> None:");
     let _ = writeln!(s, "        ctx = getattr(self, \"_ctx\", None)");
     let _ = writeln!(s, "        if ctx:");
+    let _ = writeln!(s, "            # Handles die with their context: freeing it releases their memory.");
+    let _ = writeln!(s, "            for h in list(getattr(self, \"_handles\", ())):");
+    let _ = writeln!(s, "                h._ptr = None");
     let _ = writeln!(s, "            self._ctx = None");
     let _ = writeln!(s, "            self._lib.kt_ctx_free(ctx)");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def _release(self, ptr: int) -> None:");
+    let _ = writeln!(s, "        if not self._ctx or self._lib.kt_ctx_poisoned(self._ctx):");
+    let _ = writeln!(s, "            return  # a trapped or closed context already freed its heap");
+    let _ = writeln!(s, "        self._check_status(self._lib.kt_handle_drop(self._ctx, ptr))");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "    def _wrap(self, ptr: Optional[int], kind: str) -> KerHandle:");
+    let _ = writeln!(s, "        if not ptr:");
+    let _ = writeln!(s, "            raise RuntimeError(\"Ker export returned a NULL handle\")");
+    let _ = writeln!(s, "        h = KerHandle(self, ptr, kind)");
+    let _ = writeln!(s, "        self._handles.add(h)");
+    let _ = writeln!(s, "        return h");
     let _ = writeln!(s);
     let _ = writeln!(s, "    def __del__(self) -> None:");
     let _ = writeln!(s, "        self.close()");
@@ -432,7 +546,18 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let mut call_args = vec!["self._ctx".to_string()];
         for p in &ex.params {
             let pn = py_ident(&p.name);
+            if let Some((lo, hi)) = int_range(&p.ty) {
+                let _ = writeln!(s, "        _arg_{pn} = _check_int({pn:?}, {pn}, {lo}, {hi})");
+                call_args.push(format!("_arg_{pn}"));
+                continue;
+            }
             match &p.ty {
+                AbiTy::OpaqueHandle(kind) => {
+                    let _ = writeln!(s, "        if not isinstance({pn}, KerHandle):");
+                    let _ = writeln!(s, "            raise TypeError(\"{pn} must be a KerHandle, not \" + type({pn}).__name__)");
+                    let _ = writeln!(s, "        _arg_{pn} = ctypes.c_void_p({pn}._raw_for(self, {kind:?}))");
+                    call_args.push(format!("_arg_{pn}"));
+                }
                 AbiTy::Bool => {
                     let _ = writeln!(s, "        _arg_{pn} = ctypes.c_uint8(1 if {pn} else 0)");
                     call_args.push(format!("_arg_{pn}"));
@@ -487,8 +612,8 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
             AbiTy::Dual => {
                 let _ = writeln!(s, "        return Dual(float(_out.primal), float(_out.tangent))");
             }
-            AbiTy::OpaqueHandle(_) => {
-                let _ = writeln!(s, "        return int(_out.value or 0)");
+            AbiTy::OpaqueHandle(kind) => {
+                let _ = writeln!(s, "        return self._wrap(_out.value, {kind:?})");
             }
             AbiTy::BytesView => {
                 let _ = writeln!(s, "        return ctypes.string_at(_out.data, _out.len)");
@@ -622,14 +747,17 @@ int32_t kt_export_dot_f64(KtCtx *ctx, KtF64Slice xs, KtF64Slice ys, double *out)
 "#;
         std::fs::write(&c_path, c_impl).unwrap();
 
-        let cc = Command::new("clang")
+        let cc_env = std::env::var("CC").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cc".into());
+        let mut cc_argv = cc_env.split_ascii_whitespace();
+        let cc = Command::new(cc_argv.next().unwrap_or("cc"))
+            .args(cc_argv)
             .args(["-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic"])
             .arg("-I").arg(&dir)
             .arg(&c_path)
             .arg("-o").arg(&lib_path)
             .output()
-            .expect("clang");
-        assert!(cc.status.success(), "clang failed: {}", String::from_utf8_lossy(&cc.stderr));
+            .expect("cc");
+        assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
 
         let py_test = r#"
 import sys

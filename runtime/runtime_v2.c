@@ -2,6 +2,11 @@
 # ifndef _DARWIN_C_SOURCE
 #  define _DARWIN_C_SOURCE 1
 # endif
+#elif defined(__linux__)
+/* pthread_getattr_np (stack bounds) and newlocale/uselocale. */
+# ifndef _GNU_SOURCE
+#  define _GNU_SOURCE 1
+# endif
 #else
 # ifndef _POSIX_C_SOURCE
 #  define _POSIX_C_SOURCE 200809L
@@ -19,10 +24,17 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <dirent.h>
-#if defined(__has_feature)
+#include <locale.h>
+#include <stdarg.h>
+#if defined(__SANITIZE_ADDRESS__)
+# define KT_RT_ASAN 1
+#elif defined(__has_feature)
 # if __has_feature(address_sanitizer)
-#  include <sanitizer/asan_interface.h>
+#  define KT_RT_ASAN 1
 # endif
+#endif
+#ifdef KT_RT_ASAN
+# include <sanitizer/asan_interface.h>
 #endif
 #ifndef ASAN_POISON_MEMORY_REGION
 # define ASAN_POISON_MEMORY_REGION(p,n) ((void)(p),(void)(n))
@@ -93,7 +105,7 @@ static void *mem_new(KtCtx *c,size_t n) {
     if (s->fail_after==0) kt_trap(c,KT_ERR_OOM,0,"allocation failure");
     if (s->fail_after!=UINT64_MAX) --s->fail_after;
     size_t cap; unsigned k=size_class(n,&cap);
-    if (cap>s->max_bytes-s->live_bytes) kt_trap(c,KT_ERR_OOM,0,"context memory limit");
+    if (s->live_bytes>=s->max_bytes || cap>s->max_bytes-s->live_bytes) kt_trap(c,KT_ERR_OOM,0,"context memory limit");
     Block *b;
     if (k<NCLASS) {
         if (!s->bins[k]) refill(c,k,cap);
@@ -190,18 +202,79 @@ void kt_ctx_set_stats_enabled(KtCtx *c,int enabled) {
     if (!c || !owner(c) || c->poisoned) return;
     c->stats_enabled=enabled?1:0;
 }
-int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
+#if defined(__clang__) || defined(__GNUC__)
+# define KT_RT_FRAME() ((uintptr_t)__builtin_frame_address(0))
+#else
+# define KT_RT_FRAME() ((uintptr_t)&c)
+#endif
+int kt_thread_stack_bounds(uintptr_t *lo,uintptr_t *hi) {
+    uintptr_t l=0,h=0;
+#if defined(__APPLE__)
+    pthread_t t=pthread_self();
+    h=(uintptr_t)pthread_get_stackaddr_np(t);
+    size_t n=pthread_get_stacksize_np(t);
+    if (h && n && n<h) l=h-n;
+#elif defined(__linux__)
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(),&a)==0) {
+        void *addr=NULL; size_t n=0;
+        if (pthread_attr_getstack(&a,&addr,&n)==0 && addr && n) { l=(uintptr_t)addr; h=l+n; }
+        pthread_attr_destroy(&a);
+    }
+#endif
+    if (lo) *lo=l;
+    if (hi) *hi=h;
+    return l!=0 && h>l;
+}
+/* The stack limit for a run on this thread when the embedder did not set
+ * one: want bytes are kept below it (cut to at most half of what is
+ * left), never fewer than min_margin. A thread too small for that gets
+ * a limit at the current frame, so the first checked frame traps. */
+static uintptr_t auto_stack_low(uintptr_t fp,size_t want,size_t min_margin) {
+    uintptr_t lo=0,hi=0;
+    if (!kt_thread_stack_bounds(&lo,&hi) || fp<=lo || fp>hi)
+        lo=fp>((uintptr_t)512<<10)?fp-((uintptr_t)512<<10):0; /* unknown: assume 512 KiB */
+    uintptr_t avail=fp-lo;
+    size_t margin=want;
+    if (margin>avail/2) margin=(size_t)(avail/2);
+    if (margin<min_margin) margin=min_margin;
+    return margin>=avail?fp:lo+margin;
+}
+/* A trap longjmps over the frames below fp. ASan skips its own cleanup of
+ * their shadow (__asan_handle_no_return) on stacks over 64 MiB, so stale
+ * redzones would fire on the next stack use: clear the abandoned range. */
+static void unpoison_abandoned_stack(uintptr_t fp) {
+#ifdef KT_RT_ASAN
+    uintptr_t lo=0,hi=0;
+    if (kt_thread_stack_bounds(&lo,&hi) && fp>lo && fp<=hi)
+        ASAN_UNPOISON_MEMORY_REGION((void *)lo,(size_t)(fp-lo));
+#else
+    (void)fp;
+#endif
+}
+int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,size_t min_margin) {
     if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_OK)
         return K_TRAP;
     KtBoundary b; b.outer=c->boundary; b.saved_prompts=c->prompts;
+    if (c->stack_low==0) {
+        /* Shared-library entry: guard the host thread's own stack. */
+        c->stack_low=auto_stack_low(KT_RT_FRAME(),want_margin,min_margin);
+        c->stack_auto=1;
+    }
     c->boundary=&b; c->active=1; c->status=K_OK;
     /* Only context-owned mutable state is read after the jump. */
     if (setjmp(b.jump)==0) {
         entry(c,arg);
         if (c->finalizer_trapped && !c->finalizer_boundary) kt_finalizer_finish(c);
+    } else {
+        unpoison_abandoned_stack(KT_RT_FRAME());
     }
     c->boundary=b.outer; c->active=0;
+    if (c->stack_auto) { c->stack_low=0; c->stack_auto=0; }
     return (int32_t)c->status;
+}
+int32_t kt_ctx_run(KtCtx *c,KtEntry entry,void *arg) {
+    return kt_ctx_run_margin(c,entry,arg,(size_t)1<<20,(size_t)256<<10);
 }
 void kt_ctx_abort_discard(KtCtx *c) {
     if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_ABORT) return;
@@ -226,13 +299,11 @@ void kt_finalizer_finish(KtCtx *c) {
         kt_trap(c,err.code,err.span,err.static_message);
     }
 }
+/* A trap is fatal to its context: no further Ker code runs in it, not even
+ * the `finally` clauses of handlers it unwinds (also when it is raised
+ * inside one). Host resources armed on the context are released, the
+ * heap is freed and control returns to the kt_ctx_run boundary. */
 _Noreturn void kt_trap(KtCtx *c,uint32_t code,uint32_t span,const char *msg) {
-    if (!c->poisoned && !c->draining && c->finalizer_boundary) {
-        if (!c->finalizer_trapped) {
-            c->finalizer_trapped=1; c->deferred_trap=(KtError){code,span,msg};
-        }
-        longjmp(c->finalizer_boundary->jump,1);
-    }
     if (!c->poisoned) {
         c->poisoned=1; c->status=K_TRAP; c->error=(KtError){code,span,msg};
         c->finalizer_boundary=NULL; c->finalizer_trapped=0; c->deferred_trap=(KtError){0};
@@ -352,6 +423,34 @@ KtHeader *kt_alloc(KtCtx *c,uint32_t d,uint16_t tag) {
     return h;
 }
 int kt_unique(const KtHeader *h) { return h && atomic_load_explicit(&h->rc,memory_order_relaxed)==1; }
+int kt_ctx_owns_header(const KtCtx *c,const KtHeader *h) {
+    if (!c || !h || !c->slab) return 0;
+    uintptr_t a=(uintptr_t)h;
+    if (a%64) return 0; /* every heap object starts 64 bytes past a 64-aligned block */
+    const KtSlab *s=c->slab;
+    const Block *b=NULL;
+    for (const SlabPage *pg=s->pages;pg && !b;pg=pg->next) {
+        uintptr_t base=(uintptr_t)pg+64, end=(uintptr_t)pg+pg->bytes;
+        if (a<base+64 || a>=end) continue;
+        const Block *first=(const Block *)base;
+        size_t stride=64+first->size;
+        if ((a-64-base)%stride) return 0;
+        b=(const Block *)(a-64);
+    }
+    for (const Block *x=s->all;x && !b;x=x->next) if ((uintptr_t)x+64==a) b=x;
+    if (!b || !b->live || b->token) return 0;
+    return atomic_load_explicit(&h->rc,memory_order_relaxed)>0;
+}
+static void handle_drop_entry(KtCtx *c,void *arg) {
+    KtHeader *h=arg;
+    if (!kt_ctx_owns_header(c,h)) kt_trap(c,KT_ERR_INVALID,0,"invalid handle: not a live object of this context");
+    kt_drop(c,h);
+}
+int32_t kt_handle_drop(KtCtx *c,KtOpaqueHandle *h) {
+    if (!c) return K_TRAP;
+    if (!h) return (c->poisoned || c->status!=K_OK) ? K_TRAP : K_OK;
+    return kt_ctx_run(c,handle_drop_entry,(void *)h);
+}
 void kt_retain(KtCtx *c,KtHeader *h) {
     if (!h) return;
     int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
@@ -2057,6 +2156,69 @@ int kt_str_eq(const KtStorage *a, const KtStorage *b) {
     return a->bytes == b->bytes && (!a->bytes || memcmp(a->data, b->data, (size_t)a->bytes) == 0);
 }
 
+/* ---- Locale-independent float text ----------------------------------
+ * Ker floats always use '.', whatever locale the host program set with
+ * setlocale(). Formatting and parsing run under a per-thread "C" locale
+ * (uselocale changes only the calling thread); if it cannot be created
+ * the host's decimal point is translated instead. */
+static pthread_once_t c_locale_once = PTHREAD_ONCE_INIT;
+static locale_t c_locale_v = (locale_t)0;
+static void c_locale_init(void) { c_locale_v = newlocale(LC_ALL_MASK, "C", (locale_t)0); }
+static locale_t c_locale(void) {
+    (void)pthread_once(&c_locale_once, c_locale_init);
+    return c_locale_v;
+}
+/* Replace the locale decimal point (possibly multi-byte) by '.'. */
+static int dp_to_dot(char *buf, int n) {
+    const char *dp = localeconv()->decimal_point;
+    size_t dl = dp ? strlen(dp) : 0;
+    if (n <= 0 || dl == 0 || (dl == 1 && dp[0] == '.')) return n;
+    char *hit = strstr(buf, dp);
+    if (!hit) return n;
+    *hit = '.';
+    memmove(hit + 1, hit + dl, strlen(hit + dl) + 1);
+    return n - (int)(dl - 1);
+}
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static int snprintf_c(char *buf, size_t n, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    locale_t cl = c_locale();
+    locale_t old = cl ? uselocale(cl) : (locale_t)0;
+    int r = vsnprintf(buf, n, fmt, ap);
+    if (cl) (void)uselocale(old);
+    va_end(ap);
+    if (!cl && r >= 0 && (size_t)r < n) r = dp_to_dot(buf, r);
+    return r;
+}
+/* strtod/strtof of C-locale text (s uses '.'). */
+static double strtod_c(const char *s, char **end, int f32) {
+    locale_t cl = c_locale();
+    if (cl) {
+        locale_t old = uselocale(cl);
+        double v = f32 ? (double)strtof(s, end) : strtod(s, end);
+        (void)uselocale(old);
+        return v;
+    }
+    const char *dp = localeconv()->decimal_point;
+    size_t dl = dp ? strlen(dp) : 0, sl = strlen(s);
+    if (dl == 1 && dp[0] == '.') return f32 ? (double)strtof(s, end) : strtod(s, end);
+    char tmp[512];
+    const char *dot = strchr(s, '.');
+    if (!dot || dl == 0 || sl + dl >= sizeof tmp) return f32 ? (double)strtof(s, end) : strtod(s, end);
+    size_t pre = (size_t)(dot - s);
+    memcpy(tmp, s, pre); memcpy(tmp + pre, dp, dl); memcpy(tmp + pre + dl, dot + 1, sl - pre);
+    char *te = NULL;
+    double v = f32 ? (double)strtof(tmp, &te) : strtod(tmp, &te);
+    if (end) {
+        size_t used = (size_t)(te - tmp);
+        *end = (char *)s + (used > pre ? used - (dl - 1) : used);
+    }
+    return v;
+}
+
 int kt_parse_int(const KtStorage *s, int64_t *out) {
     if (!s || s->dtype != KT_DTYPE_STRING) return 0;
     const unsigned char *p = (const unsigned char *)s->data;
@@ -2148,7 +2310,7 @@ int kt_parse_float(const KtStorage *s, double *out) {
     memcpy(buf, p + lo, len);
     buf[len] = '\0';
     char *endp = NULL;
-    double val = strtod(buf, &endp);
+    double val = strtod_c(buf, &endp, 0);
     int ok = (endp == buf + len);
     if (buf != small) free(buf);
     if (!ok) return 0;
@@ -2185,7 +2347,7 @@ static size_t kt_sci_digits(const char *s, char *digits, int *exp) {
 /* Parse a decimal back at the precision being shown (F32 rounds once, to
  * float, never through double). */
 static double kt_sci_parse(const char *s, int f32) {
-    return f32 ? (double)strtof(s, NULL) : strtod(s, NULL);
+    return strtod_c(s, NULL, f32);
 }
 
 static double kt_sci_value(const char *digits, size_t n, int exp, int f32) {
@@ -2235,7 +2397,7 @@ static void kt_sci_step(char *digits, size_t n, int *exp, int up) {
 static int kt_sci_tie_down(double a, const char *digits, size_t n, int exp) {
     char big[840], bd[820];
     int bexp = 0;
-    snprintf(big, sizeof big, "%.*e", 780, a);
+    snprintf_c(big, sizeof big, "%.*e", 780, a);
     size_t bn = kt_sci_digits(big, bd, &bexp);
     if (bexp != exp || n + 1 >= bn || bd[n] != '5' || memcmp(bd, digits, n) != 0) return 0;
     for (size_t i = n + 1; i < bn; i++) {
@@ -2273,7 +2435,7 @@ static size_t float_show_buf_prec(char *out, size_t cap, double f, int f32) {
     int exp = 0;
     size_t n = 0;
     for (int p = 0; p <= 16; p++) {
-        snprintf(tmp, sizeof tmp, "%.*e", p, a);
+        snprintf_c(tmp, sizeof tmp, "%.*e", p, a);
         n = kt_sci_digits(tmp, digits, &exp);
         double back = kt_sci_parse(tmp, f32);
         char alt[32];
@@ -2281,7 +2443,7 @@ static size_t float_show_buf_prec(char *out, size_t cap, double f, int f32) {
         memcpy(alt, digits, n);
         if (back == a) {
             char next[64];
-            snprintf(next, sizeof next, "%.*e", p + 1, a);
+            snprintf_c(next, sizeof next, "%.*e", p + 1, a);
             if (strchr(next, 'e')[-1] == '5' && kt_sci_tie_down(a, digits, n, exp)) {
                 kt_sci_step(alt, n, &alt_exp, 1);
                 if (kt_sci_value(alt, n, alt_exp, f32) == a) {
@@ -2684,7 +2846,7 @@ static KtStorage *fmt_float_impl(KtCtx *c, double x, const FmtSpec *sp) {
 
     if (sp->ty == 0) {
         if (sp->has_precision) {
-            int n = snprintf(body, sizeof body, "%.*f", (int)prec, mag);
+            int n = snprintf_c(body, sizeof body, "%.*f", (int)prec, mag);
             if (n < 0 || (size_t)n >= sizeof body) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
             body_len = (size_t)n;
         } else {
@@ -2692,28 +2854,28 @@ static KtStorage *fmt_float_impl(KtCtx *c, double x, const FmtSpec *sp) {
             body[body_len] = '\0';
         }
     } else if (sp->ty == 'f') {
-        int n = snprintf(body, sizeof body, "%.*f", (int)prec, mag);
+        int n = snprintf_c(body, sizeof body, "%.*f", (int)prec, mag);
         if (n < 0 || (size_t)n >= sizeof body) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
         body_len = (size_t)n;
     } else if (sp->ty == '%') {
-        int n = snprintf(body, sizeof body, "%.*f%%", (int)prec, mag * 100.0);
+        int n = snprintf_c(body, sizeof body, "%.*f%%", (int)prec, mag * 100.0);
         if (n < 0 || (size_t)n >= sizeof body) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
         body_len = (size_t)n;
     } else if (sp->ty == 'e' || sp->ty == 'E') {
         int upper = (sp->ty == 'E');
-        int n = snprintf(body, sizeof body, upper ? "%.*E" : "%.*e", (int)prec, mag);
+        int n = snprintf_c(body, sizeof body, upper ? "%.*E" : "%.*e", (int)prec, mag);
         if (n < 0 || (size_t)n >= sizeof body - 4) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
         body_len = fmt_normalize_exp(body, (size_t)n, upper);
     } else if (sp->ty == 'g' || sp->ty == 'G') {
         int upper = (sp->ty == 'G');
         size_t sig = prec > 0 ? prec : 1;
         char sci[1200];
-        int sn = snprintf(sci, sizeof sci, "%.*e", (int)(sig - 1), mag);
+        int sn = snprintf_c(sci, sizeof sci, "%.*e", (int)(sig - 1), mag);
         if (sn < 0 || (size_t)sn >= sizeof sci - 4) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
         const char *ep = strchr(sci, 'e');
         int exp = ep ? atoi(ep + 1) : 0;
         if (exp < -4 || exp >= (int)sig) {
-            int n = snprintf(body, sizeof body, upper ? "%.*E" : "%.*e", (int)(sig - 1), mag);
+            int n = snprintf_c(body, sizeof body, upper ? "%.*E" : "%.*e", (int)(sig - 1), mag);
             if (n < 0 || (size_t)n >= sizeof body - 4) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
             body_len = fmt_normalize_exp(body, (size_t)n, upper);
             char m = upper ? 'E' : 'e';
@@ -2739,7 +2901,7 @@ static KtStorage *fmt_float_impl(KtCtx *c, double x, const FmtSpec *sp) {
         } else {
             int frac_i = (int)sig - 1 - exp;
             if (frac_i < 0) frac_i = 0;
-            int n = snprintf(body, sizeof body, "%.*f", frac_i, mag);
+            int n = snprintf_c(body, sizeof body, "%.*f", frac_i, mag);
             if (n < 0 || (size_t)n >= sizeof body - 2) kt_trap(c, KT_ERR_CONVERSION, 0, "float format overflow");
             body_len = (size_t)n;
             int has_dot = memchr(body, '.', body_len) != NULL;
@@ -3371,9 +3533,20 @@ static int errno_to_io_kind(int e) {
 /* An OS error's message as the reference evaluator renders it (Rust's
  * `io::Error` display): "<strerror text> (os error <errno>)". Valid until the
  * next call on this thread; callers copy it into a Ker string at once. */
+/* Thread-safe strerror: glibc with _GNU_SOURCE has the GNU variant
+ * (returns the message), everything else the XSI one (fills buf). */
+static const char *err_text(int e, char *buf, size_t n) {
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    return strerror_r(e, buf, n);
+#else
+    if (strerror_r(e, buf, n) != 0) snprintf(buf, n, "unknown error");
+    return buf;
+#endif
+}
 static const char *os_err_msg(int e) {
     static _Thread_local char buf[256];
-    snprintf(buf, sizeof buf, "%s (os error %d)", strerror(e), e);
+    char text[192];
+    snprintf(buf, sizeof buf, "%s (os error %d)", err_text(e, text, sizeof text), e);
     return buf;
 }
 
@@ -3382,6 +3555,14 @@ static void set_io_err(KtCtx *c, KtStorage **out_err, const char *msg) {
     size_t n = strlen(msg);
     if (utf8((const unsigned char *)msg, n)) *out_err = str_alloc_unchecked(c, msg, n);
     else *out_err = str_alloc_unchecked(c, "io error", 8);
+}
+
+/* An OS error of the ambient file operations, worded as the evaluator's
+ * host words it ("cannot read: No such file or directory (os error 2)"). */
+static void set_host_os_err(KtCtx *c, KtStorage **out_err, const char *what, int e) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "%s: %s", what, os_err_msg(e));
+    set_io_err(c, out_err, msg);
 }
 
 static int read_all_fd(int fd, unsigned char **out_buf, size_t *out_len) {
@@ -3456,7 +3637,7 @@ int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, 
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
-        set_io_err(c, out_err, os_err_msg(open_err));
+        set_host_os_err(c, out_err, "cannot read", open_err);
         return errno_to_io_kind(open_err);
     }
     unsigned char *buf = NULL;
@@ -3464,7 +3645,7 @@ int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, 
     int rerr = read_all_fd(fd, &buf, &len);
     (void)close(fd);
     if (rerr != 0) {
-        set_io_err(c, out_err, os_err_msg(rerr));
+        set_host_os_err(c, out_err, "cannot read", rerr);
         return errno_to_io_kind(rerr);
     }
     if (len && !utf8(buf, len)) {
@@ -3498,14 +3679,14 @@ int kt_host_write_file(KtCtx *c, const KtStorage *path, const KtStorage *content
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
-        set_io_err(c, out_err, os_err_msg(open_err));
+        set_host_os_err(c, out_err, "cannot write", open_err);
         return errno_to_io_kind(open_err);
     }
     int werr = write_all_fd(fd, (const unsigned char *)content->data, (size_t)content->bytes);
     int cerr = close(fd) < 0 ? errno : 0;
     int err = werr ? werr : cerr;
     if (err != 0) {
-        set_io_err(c, out_err, os_err_msg(err));
+        set_host_os_err(c, out_err, "cannot write", err);
         return errno_to_io_kind(err);
     }
     return KT_IO_OK;

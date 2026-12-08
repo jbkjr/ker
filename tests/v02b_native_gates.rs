@@ -762,7 +762,7 @@ fn gate_08_c_embedding_zero_copy_aligned_f64_arrays() {
     let check = t.file("rt_check.c", RT_STORAGE_CHECK);
     let rt = root().join("runtime");
     let bin = t.0.join("driver");
-    let o = Command::new("clang")
+    let o = cc_command()
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"])
         .arg("-I")
         .arg(&rt)
@@ -774,7 +774,7 @@ fn gate_08_c_embedding_zero_copy_aligned_f64_arrays() {
         .arg(&bin)
         .output()
         .unwrap();
-    assert!(o.status.success(), "clang: {}\n--- HEADER ---\n{}", text(&o.stderr), std::fs::read_to_string(&header).unwrap_or_default());
+    assert!(o.status.success(), "cc: {}\n--- HEADER ---\n{}", text(&o.stderr), std::fs::read_to_string(&header).unwrap_or_default());
     let run = sanitized(&mut Command::new(&bin)).output().unwrap();
     let (out, err) = (text(&run.stdout), text(&run.stderr));
     assert_clean("linalg driver", &err);
@@ -934,7 +934,7 @@ fn gate_10_python_ctypes_two_contexts_trap_containment() {
     assert!(py.contains("class KerContext") && py.contains("KerTrapError"));
     let helper_c = t.file("helper.c", PY_HELPER);
     let helper = t.0.join(format!("libhelper.{ext}"));
-    let mut cc = Command::new("clang");
+    let mut cc = cc_command();
     cc.args(["-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]).arg("-I").arg(root().join("runtime")).arg(&helper_c);
     if cfg!(target_os = "macos") {
         cc.args(["-undefined", "dynamic_lookup"]);
@@ -1263,4 +1263,505 @@ fn main() -> Unit ! {Console, FS} {
     let (out, _) = parity(&f);
     assert!(out.contains("Ok((Ok(\"hi\"), \"PathEscape\"))\nNotFound\n"), "{out}");
     assert!(!t.0.join("out.txt").exists(), "a WriteDir escaped its root");
+}
+
+/// The C compiler the tests use: `$CC` (which may carry arguments), else `cc`.
+fn cc_command() -> Command {
+    let cc = std::env::var("CC").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cc".into());
+    let mut argv = cc.split_ascii_whitespace();
+    let mut cmd = Command::new(argv.next().unwrap_or("cc"));
+    cmd.args(argv);
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// v0.2b-rc2 audit gates (native back end, ABI, runtime v2).
+
+/// `ker run --eval` and `ker run --native-only --asan` in `dir` (programs
+/// that touch files): exit codes and program outputs.
+fn both_in(dir: &Path, file: &Path) -> ((i32, String, String), (i32, String, String)) {
+    let run = |args: &[&str]| {
+        let o = sanitized(Command::new(KER).args(args).arg(file).current_dir(dir)).output().unwrap();
+        (o.status.code().unwrap_or(-1), program_output(&text(&o.stdout)), text(&o.stderr))
+    };
+    let e = run(&["run", "--eval"]);
+    let n = run(&["run", "--native-only", "--asan", "--stats"]);
+    assert_clean(&file.display().to_string(), &n.2);
+    (e, n)
+}
+
+/// Build `src` as a shared library with its header, Python module and kept
+/// C; returns (library path, header path, kept C path).
+fn shared_lib(t: &Temp, module: &str, src: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let file = t.file(&format!("{module}.ker"), src);
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib = t.0.join(format!("lib{module}.{ext}"));
+    let header = t.0.join(format!("{module}.h"));
+    let py = t.0.join(format!("{module}.py"));
+    build(&file, &lib, &["--shared", "--keep-c", "--emit-header", header.to_str().unwrap(), "--emit-python", py.to_str().unwrap()]);
+    let mut kept = lib.clone().into_os_string();
+    kept.push(".c");
+    (lib, header, PathBuf::from(kept))
+}
+
+/// Compile a C host (`driver` + extra units) against a kept shared-library
+/// translation unit and the runtime, under ASan/UBSan, and run it.
+fn run_c_host(t: &Temp, name: &str, gen: &Path, units: &[(&str, &str)]) -> (String, String) {
+    let rt = root().join("runtime");
+    let bin = t.0.join(name);
+    let mut cmd = cc_command();
+    cmd.args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"])
+        .arg("-I")
+        .arg(&rt)
+        .arg("-I")
+        .arg(&t.0);
+    for (file, src) in units {
+        cmd.arg(t.file(file, src));
+    }
+    let o = cmd.arg(gen).arg(rt.join("runtime_v2.c")).args(["-lm", "-lpthread", "-o"]).arg(&bin).output().unwrap();
+    assert!(o.status.success(), "{name}: cc failed:\n{}", text(&o.stderr));
+    let run = sanitized(&mut Command::new(&bin)).output().unwrap();
+    let (out, err) = (text(&run.stdout), text(&run.stderr));
+    assert_clean(name, &err);
+    assert!(run.status.success(), "{name} failed ({}):\n{out}\n{err}", run.status);
+    (out, err)
+}
+
+fn run_python(t: &Temp, what: &str, script: &str) -> String {
+    let run = Command::new("python3").args(["-c", script]).arg(&t.0).output().unwrap();
+    let (out, err) = (text(&run.stdout), text(&run.stderr));
+    assert!(run.status.success(), "{what}:\n{out}\n{err}");
+    out
+}
+
+const DEEP_LIB: &str = "pub fn deep(n: Int) -> Int {\n  if n == 0 { 0 } else { 1 + deep(n - 1) }\n}\n";
+
+const DEEP_DRIVER: &str = r#"#include "deep.h"
+#include <stdio.h>
+int main(void) {
+    KtCtx *a = kt_ctx_new(), *b = kt_ctx_new();
+    int64_t out = 0;
+    uint32_t code = 0;
+    if (!a || !b) return 2;
+    if (kt_export_deep(a, 1000, &out) != KT_STATUS_OK || out != 1000) return 3;
+    if (kt_export_deep(a, 10000000, &out) != KT_STATUS_TRAP || !kt_ctx_poisoned(a)) return 4;
+    kt_ctx_error(a, &code, NULL, NULL);
+    if (code != 12U) { printf("code %u\n", code); return 5; } /* KT_ERR_STACK */
+    if (kt_ctx_poisoned(b) || kt_export_deep(b, 5000, &out) != KT_STATUS_OK || out != 5000) return 6;
+    kt_ctx_free(a);
+    kt_ctx_free(b);
+    puts("C_DEEP_OK");
+    return 0;
+}
+"#;
+
+const DEEP_PY: &str = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import deep
+with deep.KerContext() as a, deep.KerContext() as b:
+    assert a.deep(1000) == 1000
+    try:
+        a.deep(10_000_000)
+        raise SystemExit("no trap")
+    except deep.KerTrapError as e:
+        assert e.code == 12, repr(e)
+    assert a.poisoned and not b.poisoned
+    assert b.deep(5000) == 5000
+print("PY_DEEP_OK")
+"#;
+
+/// A `--shared` library measures the host thread's stack: runaway recursion
+/// traps with the stack category in C and Python hosts, and a sibling
+/// context is untouched.
+#[test]
+fn rc2_shared_library_stack_guard_c_and_python() {
+    let t = Temp::new("rc2deep");
+    let (_, _, gen) = shared_lib(&t, "deep", DEEP_LIB);
+    let (out, _) = run_c_host(&t, "deep_driver", &gen, &[("deep_driver.c", DEEP_DRIVER)]);
+    assert!(out.contains("C_DEEP_OK"), "{out}");
+    assert!(run_python(&t, "python deep", DEEP_PY).contains("PY_DEEP_OK"));
+}
+
+const ABI_LIB: &str = r#"type Tree = Leaf | Node(Tree, Int, Tree)
+type Tag = Tag(String, Int)
+
+fn private_helper(t: Tree) -> Int {
+  match t {
+    Leaf => 0,
+    Node(l, v, r) => private_helper(l) + v + private_helper(r),
+  }
+}
+
+pub fn leaf(x: Int) -> Tree {
+  Node(Leaf, x, Leaf)
+}
+
+pub fn join(a: Tree, b: Tree) -> Tree {
+  Node(a, 0, b)
+}
+
+pub fn sum_tree(t: Tree) -> Int {
+  private_helper(t)
+}
+
+pub fn mk_tag(a: Int) -> Tag {
+  Tag("t", a)
+}
+
+pub fn char_text(c: Char) -> String {
+  "{c}"
+}
+
+pub fn bool_eq_true(b: Bool) -> Int {
+  if b == true { 1 } else { 0 }
+}
+
+pub fn small(x: I8) -> I8 {
+  x
+}
+
+pub fn big(x: U64) -> U64 {
+  x
+}
+"#;
+
+const ABI_LIVE: &str = r#"#include "runtime_v2.h"
+uint64_t rt_live_bytes(KtCtx *c) {
+    return kt_stats(c).live_bytes;
+}
+"#;
+
+const ABI_DRIVER: &str = r#"#include "abi.h"
+#include <stdio.h>
+#include <string.h>
+
+uint64_t rt_live_bytes(KtCtx *c);
+
+static int trapped(KtCtx *c, int32_t st, const char *want) {
+    uint32_t code = 0;
+    const char *msg = NULL;
+    if (st != KT_STATUS_TRAP || !kt_ctx_poisoned(c)) return 0;
+    kt_ctx_error(c, &code, NULL, &msg);
+    return code == 3U /* KT_ERR_INVALID */ && msg && strstr(msg, want) != NULL;
+}
+
+int main(void) {
+    KtCtx *a = kt_ctx_new(), *b = kt_ctx_new();
+    KtOpaqueHandle *t1 = NULL, *t2 = NULL, *j = NULL, *tag = NULL, *fb = NULL;
+    int64_t n = 0;
+    uint64_t live = 0;
+    if (!a || !b) return 2;
+    if (kt_export_leaf(a, 5, &t1) != KT_STATUS_OK || !t1) return 3;
+    if (kt_export_leaf(a, 7, &t2) != KT_STATUS_OK) return 4;
+    if (kt_export_join(a, t1, t2, &j) != KT_STATUS_OK) return 5;
+    if (kt_export_sum_tree(a, j, &n) != KT_STATUS_OK || n != 12) return 6;
+    /* The host owns t1, t2 and j separately. */
+    if (kt_handle_drop(a, j) != KT_STATUS_OK) return 7;
+    if (kt_export_sum_tree(a, t1, &n) != KT_STATUS_OK || n != 5) return 8;
+    if (kt_handle_drop(a, t1) != KT_STATUS_OK || kt_handle_drop(a, t2) != KT_STATUS_OK) return 9;
+    if (kt_handle_drop(a, NULL) != KT_STATUS_OK) return 10;
+    /* 100k create/drop cycles leave the heap where it was. */
+    live = rt_live_bytes(a);
+    for (int i = 0; i < 100000; i++) {
+        KtOpaqueHandle *h = NULL;
+        if (kt_export_leaf(a, i, &h) != KT_STATUS_OK || kt_handle_drop(a, h) != KT_STATUS_OK) return 11;
+    }
+    if (rt_live_bytes(a) != live) { printf("live %llu -> %llu\n", (unsigned long long)live, (unsigned long long)rt_live_bytes(a)); return 12; }
+    /* Bool: any nonzero byte is true. */
+    if (kt_export_bool_eq_true(a, 2, &n) != KT_STATUS_OK || n != 1) return 13;
+    {
+        KtBytesView v = { NULL, 0 };
+        if (kt_export_char_text(a, 0x1F600U, &v) != KT_STATUS_OK || v.len != 6) return 14;
+    }
+    {
+        KtCtx *c = kt_ctx_new();
+        if (!trapped(c, kt_export_sum_tree(c, NULL, &n), "NULL")) return 20;
+        kt_ctx_free(c);
+    }
+    {
+        KtCtx *c = kt_ctx_new();
+        if (kt_export_mk_tag(c, 1, &tag) != KT_STATUS_OK) return 21;
+        if (!trapped(c, kt_export_sum_tree(c, tag, &n), "wrong type")) return 22;
+        kt_ctx_free(c);
+    }
+    {
+        KtCtx *c = kt_ctx_new();
+        if (kt_export_leaf(b, 3, &fb) != KT_STATUS_OK) return 23;
+        if (!trapped(c, kt_export_sum_tree(c, fb, &n), "not a live object")) return 24;
+        if (kt_export_sum_tree(b, fb, &n) != KT_STATUS_OK || n != 3) return 25;
+        kt_ctx_free(c);
+    }
+    {
+        KtCtx *c = kt_ctx_new();
+        KtOpaqueHandle *h = NULL;
+        if (kt_export_leaf(c, 1, &h) != KT_STATUS_OK || kt_handle_drop(c, h) != KT_STATUS_OK) return 26;
+        if (!trapped(c, kt_export_sum_tree(c, h, &n), "not a live object")) return 27;
+        kt_ctx_free(c);
+        c = kt_ctx_new();
+        if (kt_export_leaf(c, 1, &h) != KT_STATUS_OK || kt_handle_drop(c, h) != KT_STATUS_OK) return 28;
+        if (!trapped(c, kt_handle_drop(c, h), "not a live object")) return 29;
+        kt_ctx_free(c);
+    }
+    {
+        KtCtx *c = kt_ctx_new();
+        KtBytesView v = { NULL, 0 };
+        if (!trapped(c, kt_export_char_text(c, 0xD800U, &v), "Char")) return 30;
+        kt_ctx_free(c);
+        c = kt_ctx_new();
+        if (!trapped(c, kt_export_char_text(c, 0x110000U, &v), "Char")) return 31;
+        kt_ctx_free(c);
+    }
+    if (kt_ctx_poisoned(a) || kt_ctx_poisoned(b)) return 40;
+    if (kt_handle_drop(b, fb) != KT_STATUS_OK) return 41;
+    kt_ctx_free(a);
+    kt_ctx_free(b);
+    puts("C_ABI_OK");
+    return 0;
+}
+"#;
+
+const ABI_PY: &str = r#"
+import gc, sys
+sys.path.insert(0, sys.argv[1])
+import abi
+
+a = abi.KerContext()
+b = abi.KerContext()
+t1 = a.leaf(5)
+assert isinstance(t1, abi.KerHandle) and not t1.closed
+with a.leaf(7) as t2:
+    j = a.join(t1, t2)
+    assert a.sum_tree(j) == 12
+assert t2.closed
+for call, exc in (
+    (lambda: a.sum_tree(t2), ValueError),          # closed
+    (lambda: b.sum_tree(t1), ValueError),          # another context
+    (lambda: a.sum_tree(12345), TypeError),        # raw int
+    (lambda: a.sum_tree(a.mk_tag(1)), TypeError),  # wrong kind
+    (lambda: a.big(2**64 + 5), OverflowError),
+    (lambda: a.big(-1), OverflowError),
+    (lambda: a.small(128), OverflowError),
+    (lambda: a.small(-129), OverflowError),
+    (lambda: a.small(True), TypeError),
+):
+    try:
+        call()
+        raise SystemExit(f"accepted, expected {exc.__name__}")
+    except exc:
+        pass
+assert a.big(2**64 - 1) == 2**64 - 1 and a.small(-128) == -128
+assert a.bool_eq_true(True) == 1 and a.bool_eq_true(False) == 0
+assert not hasattr(a, "private_helper")
+j.close(); t1.close(); t1.close()  # close is idempotent
+for i in range(20000):
+    h = a.leaf(i)
+    del h  # released on collection
+gc.collect()
+assert not a.poisoned and not b.poisoned
+keep = a.leaf(1)
+a.close()  # handles die with their context
+assert keep.closed
+b.close()
+print("PY_HANDLES_OK")
+"#;
+
+/// The hardened `--shared` ABI: handle validation (NULL, wrong type, other
+/// context, dropped), `Char` and `Bool` arguments, `kt_handle_drop` with a
+/// bounded heap, `pub`-only exports; the Python `KerHandle` lifecycle and
+/// integer range checks.
+#[test]
+fn rc2_shared_abi_validation_handles_and_python() {
+    let t = Temp::new("rc2abi");
+    let (_, header, gen) = shared_lib(&t, "abi", ABI_LIB);
+    let h = std::fs::read_to_string(&header).unwrap();
+    assert!(h.contains("kt_export_sum_tree") && h.contains("kt_handle_drop"), "{h}");
+    assert!(!h.contains("private_helper"), "a private helper is exported:\n{h}");
+    let (out, _) = run_c_host(&t, "abi_driver", &gen, &[("abi_driver.c", ABI_DRIVER), ("abi_live.c", ABI_LIVE)]);
+    assert!(out.contains("C_ABI_OK"), "{out}");
+    assert!(run_python(&t, "python handles", ABI_PY).contains("PY_HANDLES_OK"));
+}
+
+/// A `pub fn` performing a user effect, and two exports whose C symbols
+/// collide, are refused at build time.
+#[test]
+fn rc2_shared_rejects_effectful_and_colliding_exports() {
+    let t = Temp::new("rc2rej");
+    let lib = t.0.join("librej.so");
+    for (name, src, want) in [
+        ("eff.ker", "effect Ask {\n  ask() -> Int\n}\n\npub fn f() -> Int ! {Ask} {\n  ask()\n}\n", "performs"),
+        ("coll.ker", "pub fn add_one(x: Int) -> Int {\n  x + 1\n}\n\npub fn add__one(x: Int) -> Int {\n  x + 1\n}\n", "both map to the C symbol `kt_export_add_one`"),
+    ] {
+        let f = t.file(name, src);
+        let o = Command::new(KER).args(["build", "--shared", "-o"]).arg(&lib).arg(&f).output().unwrap();
+        let err = text(&o.stderr);
+        assert!(!o.status.success() && err.contains("E_NATIVE_UNSUPPORTED") && err.contains(want), "{name}:\n{err}");
+    }
+}
+
+/// Runaway recursion through `with` handlers under ASan traps cleanly
+/// (exit 3) instead of an ASan abort.
+#[test]
+fn rc2_asan_with_handler_recursion_traps() {
+    let t = Temp::new("rc2with");
+    let f = t.file(
+        "with.ker",
+        "effect Log {\n  ctl log(n: Int) -> Unit\n}\n\nfn logged(body: (Int) -> Int ! {Log | e}) -> Int ! e where OneShot[e] {\n  handle body(1) {\n    log(n) => resume(()),\n    finally => { let _ = 0 },\n  }\n}\n\nfn go(n: Int) -> Int ! {Log} {\n  if n == 0 { 0 } else {\n    log(n)\n    with x <- logged\n    x + go(n - 1)\n  }\n}\n\nfn main() ! Console {\n  println(\"r = {logged(fn(k) { go(100000000) })}\")\n}\n",
+    );
+    let (code, _, err) = native_asan(&f, &[]);
+    assert_eq!(code, 3, "{err}");
+    assert!(err.contains("stack overflow"), "{err}");
+}
+
+/// Large all-copy aggregates are boxed (no 256 KiB stack frames) and deep
+/// recursion carrying one still runs; small ones stay unboxed.
+#[test]
+fn rc2_b2_pod_stack() {
+    let t = Temp::new("rc2pod");
+    let f = t.file(
+        "pod.ker",
+        "type P1 = P1(Float, Float, Float, Float, Float, Float, Float, Float)\ntype P2 = P2(P1, P1, P1, P1, P1, P1, P1, P1)\ntype P3 = P3(P2, P2, P2, P2, P2, P2, P2, P2)\ntype P4 = P4(P3, P3, P3, P3, P3, P3, P3, P3)\ntype P5 = P5(P4, P4, P4, P4, P4, P4, P4, P4)\n\nfn mk1(x: Float) -> P1 { P1(x, x, x, x, x, x, x, x) }\nfn mk2(x: Float) -> P2 {\n  let a = mk1(x)\n  P2(a, a, a, a, a, a, a, a)\n}\nfn mk3(x: Float) -> P3 {\n  let a = mk2(x)\n  P3(a, a, a, a, a, a, a, a)\n}\nfn mk4(x: Float) -> P4 {\n  let a = mk3(x)\n  P4(a, a, a, a, a, a, a, a)\n}\nfn mk5(x: Float) -> P5 {\n  let a = mk4(x)\n  P5(a, a, a, a, a, a, a, a)\n}\n\nfn first(p: P5) -> Float {\n  match p { P5(a, _, _, _, _, _, _, _) => match a { P4(b, _, _, _, _, _, _, _) => match b { P3(c, _, _, _, _, _, _, _) => match c { P2(d, _, _, _, _, _, _, _) => match d { P1(x, _, _, _, _, _, _, _) => x } } } } }\n}\n\nfn rec(n: Int, p: P5) -> Float {\n  if n == 0 { first(p) } else { rec(n - 1, p) + 0.0 }\n}\n\nfn main() ! Console {\n  println(\"{rec(100000, mk5(1.5))}\")\n}\n",
+    );
+    assert_eq!(parity(&f).0, "1.5\n");
+    let c = native::compile_to_c(&checked(&std::fs::read_to_string(&f).unwrap()), &NativeOptions::default()).unwrap();
+    assert!(c.contains("typedef struct") && c.contains("KtPod_"), "P1 (64 B) should stay an unboxed Pod");
+    let max_frame: u64 = c
+        .lines()
+        .find_map(|l| l.strip_prefix("#define KT_STACK_MAX_FRAME "))
+        .and_then(|v| v.trim_end_matches('u').parse().ok())
+        .expect("KT_STACK_MAX_FRAME");
+    assert!(max_frame < 64 * 1024, "a frame bound of {max_frame} bytes: large Pods must be boxed");
+}
+
+/// Abort ordering: a catching handler's own `finally` runs after its
+/// clause; an uncaught abort runs it before propagating; a non-resuming
+/// `ctl` clause runs before inner `finally` clauses; a trap in a clause
+/// suppresses every pending `finally`.
+#[test]
+fn rc2_abort_and_clause_ordering_parity() {
+    let t = Temp::new("rc2abort");
+    let cases = [
+        (
+            "catch_then_finally.ker",
+            "type E = E1\n\nfn main() ! Console {\n  let r = handle {\n    throw(E1)\n    0\n  } {\n    throw(e) => {\n      println(\"catch\")\n      -1\n    }\n    finally => println(\"finally\"),\n  }\n  println(\"r = {r}\")\n}\n",
+            "catch\nfinally\nr = -1\n",
+        ),
+        (
+            "finally_rethrows.ker",
+            "type E = E1 | E2\n\nfn main() ! Console {\n  let r = handle {\n    handle {\n      throw(E1)\n      0\n    } {\n      throw(e) => {\n        println(\"catch_2\")\n        2\n      }\n      finally => {\n        println(\"own_fin_2\")\n        throw(E2)\n      }\n    }\n  } {\n    throw(e) => match e {\n      E1 => 10,\n      E2 => {\n        println(\"outer E2\")\n        20\n      }\n    },\n  }\n  println(\"r = {r}\")\n}\n",
+            "catch_2\nown_fin_2\nouter E2\nr = 20\n",
+        ),
+        (
+            "unmatched.ker",
+            "effect Stop { stop() -> Never }\n\nfn main() ! Console {\n  let q = handle {\n    handle {\n      stop()\n    } {\n      throw(e) => 1,\n      finally => println(\"fin around stop\"),\n    }\n  } {\n    stop() => {\n      println(\"stopped\")\n      5\n    }\n  }\n  println(\"q = {q}\")\n}\n",
+            "fin around stop\nstopped\nq = 5\n",
+        ),
+        (
+            "h1_ctl_finally_order.ker",
+            "effect Ask {\n  ctl ask() -> Int\n}\n\nfn main() ! Console {\n  let r = handle {\n    handle {\n      ask()\n    } {\n      finally => println(\"inner_fin\"),\n    }\n  } state s = 7 {\n    ask() => {\n      println(\"clause s={s}\")\n      s\n    }\n  }\n  println(\"r = {r}\")\n}\n",
+            "clause s=7\ninner_fin\nr = 7\n",
+        ),
+    ];
+    for (name, src, want) in cases {
+        let f = t.file(name, src);
+        assert_eq!(parity(&f).0, want, "{name}");
+    }
+
+    // h1b: the clause traps before the inner finalizer (which would throw)
+    // gets to run; both back ends stop with the trap.
+    let f = t.file(
+        "h1b_ctl_trap_suppressed.ker",
+        "type E = E1\n\neffect Ask {\n  ctl ask() -> Int\n}\n\nfn main() ! Console {\n  let r = handle {\n    handle {\n      handle {\n        ask()\n      } {\n        finally => throw(E1),\n      }\n    } {\n      ask() => int::quot(1, 0),\n    }\n  } {\n    throw(e) => 99,\n  }\n  println(\"r = {r}\")\n}\n",
+    );
+    let (ec, eo) = eval(&f);
+    let (nc, no, ne) = native_asan(&f, &[]);
+    assert_eq!((ec, nc), (3, 3), "eval:\n{eo}\nnative:\n{no}{ne}");
+    assert_eq!(eo, program_output(&no));
+    assert!(!eo.contains("r = ") && ne.contains("division by zero"), "{eo}{ne}");
+
+    // A trap inside a finalizer skips the enclosing one.
+    let f = t.file(
+        "trap_in_finally.ker",
+        "fn main() ! Console {\n  let r = handle {\n    handle {\n      1\n    } {\n      finally => {\n        println(\"inner\")\n        println(\"{int::quot(1, 0)}\")\n      }\n    }\n  } {\n    finally => println(\"outer must not run\"),\n  }\n  println(\"{r}\")\n}\n",
+    );
+    // (The evaluator gets the same rule in the rc2 evaluator track.)
+    let (nc, no, ne) = native_asan(&f, &[]);
+    assert_eq!(nc, 3, "{no}{ne}");
+    assert_eq!(program_output(&no), "inner\n");
+    assert!(ne.contains("division by zero"), "{ne}");
+}
+
+/// Array concatenation (Int, Float, Pod, generic, `xs ++ xs`), arrays of
+/// Pod structs with nested field updates, a literal outer index updated in
+/// place, and a uniqueness proof through a borrowing `len`.
+#[test]
+fn rc2_arrays_concat_pods_and_nested_updates() {
+    let t = Temp::new("rc2arr");
+    let f = t.file(
+        "arrays.ker",
+        "struct Vec2 { x: Float, y: Float }\nstruct Particle { pos: Vec2, mass: Float }\ntype V2 = V2(Float, Float)\n\nfn checked(xs: Array[Int]) -> Array[Int] {\n  assert len(xs) < 100\n  xs\n}\n\nfn cat(a: Array[t], b: Array[t]) -> Array[t] {\n  a ++ b\n}\n\nfn dbl(xs: Array[Int]) -> Array[Int] {\n  xs ++ xs\n}\n\nfn main() ! Console {\n  println(\"{checked([1, 2, 3])}\")\n  println(\"{[1, 2] ++ [3]}\")\n  println(\"{[1.5] ++ [2.5, 3.5]}\")\n  println(\"{[V2(1.0, 2.0)] ++ [V2(3.0, 4.0)]}\")\n  println(\"{cat([\"x\"], [\"y\", \"z\"])} {cat([1], [2])} {dbl([1, 2])}\")\n  var ps = [Particle { pos: Vec2 { x: 0.0, y: 0.0 }, mass: 1.0 }, Particle { pos: Vec2 { x: 1.0, y: 1.0 }, mass: 2.0 }]\n  var i = 0\n  while i < 2 {\n    ps[i].pos.x += 0.5\n    i += 1\n  }\n  println(\"{ps[0].pos.x} {ps[1].pos.x} {ps[1].mass}\")\n  var g = [[0, 0, 0], [0, 0, 0]]\n  var j = 0\n  while j < 3 {\n    g[0][j] = j + 1\n    j += 1\n  }\n  println(\"{g}\")\n}\n",
+    );
+    assert_eq!(
+        parity(&f).0,
+        "[1, 2, 3]\n[1, 2, 3]\n[1.5, 2.5, 3.5]\n[V2(1.0, 2.0), V2(3.0, 4.0)]\n[\"x\", \"y\", \"z\"] [1, 2] [1, 2, 1, 2]\n0.5 1.5 2.0\n[[1, 2, 3], [0, 0, 0]]\n"
+    );
+
+    // `g[0][j] = v` takes the row out of the unique outer array: the
+    // allocation count does not grow with the number of updates.
+    let allocs = |n: usize| {
+        let f = t.file(
+            &format!("row{n}.ker"),
+            &format!("fn main() ! {{Console, RuntimeStats}} {{\n  var g = [array::range(0, {n}), [0]]\n  bench_reset_stats()\n  var j = 0\n  while j < {n} {{\n    g[0][j] = j + 1\n    j += 1\n  }}\n  bench_report_stats(\"g\")\n  println(\"{{len(g[0])}}\")\n}}\n"),
+        );
+        let (_, no) = parity(&f);
+        stats(&no, "g")["allocs"]
+    };
+    assert_eq!(allocs(10), allocs(1000));
+}
+
+/// `@fbip` contracts broken through a function value or a handler clause
+/// are `E_FBIP` errors, and a sum type too large for 16-bit tags is
+/// `E_NATIVE_UNSUPPORTED` (never internal errors).
+#[test]
+fn rc2_fbip_indirect_and_oversized_sum_type_errors() {
+    let t = Temp::new("rc2fbip");
+    let rev = "use std::list::{List, Cons, Nil}\n\n@fbip(0)\nfn rev_acc(xs: List[Int], acc: List[Int]) -> List[Int] {\n  match xs {\n    Nil => acc,\n    Cons(h, t) => rev_acc(t, Cons(h, acc)),\n  }\n}\n\nfn len_of(xs: List[Int]) -> Int {\n  match xs {\n    Nil => 0,\n    Cons(_, t) => 1 + len_of(t),\n  }\n}\n\n";
+    let via_value = format!("{rev}fn apply(f: (List[Int], List[Int]) -> List[Int], xs: List[Int]) -> List[Int] {{\n  f(xs, Nil)\n}}\n\nfn main() ! Console {{\n  let ys = Cons(1, Cons(2, Nil))\n  let r = apply(rev_acc, ys)\n  println(\"{{len_of(r)}} {{len_of(ys)}}\")\n}}\n");
+    let via_clause = format!("{rev}effect Ask {{\n  ctl ask() -> Int\n}}\n\nfn main() ! Console {{\n  let ys = Cons(1, Cons(2, Nil))\n  let r = handle {{\n    ask()\n  }} {{\n    ask() => resume(len_of(rev_acc(ys, Nil)) + len_of(ys)),\n  }}\n  println(\"{{r}}\")\n}}\n");
+    for (name, src) in [("via_value.ker", via_value), ("via_clause.ker", via_clause)] {
+        let f = t.file(name, &src);
+        let (code, out, err) = native_asan(&f, &[]);
+        assert_ne!(code, 0, "{name}: {out}");
+        assert!(err.contains("error[E_FBIP]") && err.contains("`rev_acc`") && !err.contains("E_INTERNAL_IR"), "{name}: {err}");
+    }
+    let ctors: Vec<String> = (0..70000).map(|i| format!("C{i}")).collect();
+    let big = format!("type Big = {}\n\nfn main() ! Console {{\n  match C69999 {{\n    C0 => println(\"zero\"),\n    _ => println(\"other\"),\n  }}\n}}\n", ctors.join(" | "));
+    let api = native::compile_to_c(&checked(&big), &NativeOptions::default()).unwrap_err();
+    assert_eq!(api.code, "E_NATIVE_UNSUPPORTED", "{api}");
+}
+
+/// The host's `read_file` / `write_file` run natively with the evaluator's
+/// results, with and without a program handler for the effect.
+#[test]
+fn rc2_native_read_write_file_matches_eval() {
+    let t = Temp::new("rc2fs");
+    let rw = t.file(
+        "rw.ker",
+        "fn main() ! {Console, ReadFS, WriteFS} {\n  match write_file(\"out.txt\", \"hello\\nworld\") {\n    Ok(_) => println(\"wrote\"),\n    Err(e) => println(\"write failed: {e}\"),\n  }\n  match read_file(\"out.txt\") {\n    Ok(s) => println(\"read {len(s)}: {s}\"),\n    Err(e) => println(\"read failed: {e}\"),\n  }\n  match read_file(\"missing.txt\") {\n    Ok(_) => println(\"??\"),\n    Err(e) => println(\"missing: {e}\"),\n  }\n  match write_file(\"no_such_dir/x.txt\", \"x\") {\n    Ok(_) => println(\"??\"),\n    Err(e) => println(\"bad dir: {e}\"),\n  }\n}\n",
+    );
+    let mocked = t.file(
+        "mocked.ker",
+        "fn main() ! {Console, ReadFS} {\n  let r = handle {\n    match read_file(\"virtual.txt\") {\n      Ok(s) => s,\n      Err(_) => \"err\",\n    }\n  } {\n    read_file(p) => resume(Ok(\"mock of {p}\")),\n  }\n  println(r)\n  match read_file(\"nope.txt\") {\n    Ok(_) => println(\"??\"),\n    Err(e) => println(\"host: {e}\"),\n  }\n}\n",
+    );
+    for (dir, f, want) in [
+        ("a", &rw, "wrote\nread 11: hello\nworld\nmissing: IoError(NotFound, \"missing.txt\", \"cannot read: No such file or directory (os error 2)\")\nbad dir: IoError(NotFound, \"no_such_dir/x.txt\", \"cannot write: No such file or directory (os error 2)\")\n"),
+        ("b", &mocked, "mock of virtual.txt\nhost: IoError(NotFound, \"nope.txt\", \"cannot read: No such file or directory (os error 2)\")\n"),
+    ] {
+        let d = t.0.join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        let ((ec, eo, ee), (nc, no, ne)) = both_in(&d, f);
+        assert_eq!((ec, nc), (0, 0), "{}:\n{ee}\n{ne}", f.display());
+        assert_eq!(eo, want, "eval {}", f.display());
+        assert_eq!(no, want, "native {}", f.display());
+    }
 }

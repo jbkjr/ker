@@ -811,9 +811,76 @@ fn collect_holes(c: &Checked, p: &Program) -> Vec<(String, u32, Span)> {
     holes
 }
 
+/// The functions a `--shared` library exports: the entry module's `pub`
+/// non-generic functions (never private helpers or the prelude). An export
+/// runs without handlers around it, so one whose effect row is not empty is
+/// refused: `--shared` exports pure functions in v0.2b.
+fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
+    use crate::resolve::DefKind;
+    use crate::types::Ty;
+    let r = &c.resolved;
+    let entry = r.entry_module();
+    let mut public: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for d in &r.defs {
+        if d.is_std || d.kind != DefKind::Fn || d.module != entry || !d.is_pub || d.name == "main" {
+            continue;
+        }
+        public.insert(d.name.as_str());
+        if let Some(row) = c.typed.fn_rows.get(&d.id) {
+            let mut labels = Vec::new();
+            let mut t = c.typed.subst.zonk(row);
+            while let Ty::RowExt(l, _, rest) = t {
+                // Divergence and host effects (Console, FS, Clock, Rand, ...)
+                // run on the runtime's own handlers; any other effect would
+                // reach an export boundary with nothing to handle it.
+                let host = l == "Diverge" || p.effects.iter().any(|e| e.name == l && e.host);
+                if !host {
+                    labels.push(l);
+                }
+                t = *rest;
+            }
+            if !labels.is_empty() {
+                errors.push(format!(
+                    "`pub fn {}` performs {{{}}}, which nothing handles at a --shared export boundary: v0.2b exports may use only host effects (make it private, or handle these effects inside a `pub fn` wrapper)",
+                    d.name,
+                    labels.join(", ")
+                ));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut q = p.clone();
+    q.exports.retain(|f| {
+        let name = &p.functions[f.index()].name;
+        public.contains(name.split('<').next().unwrap_or(name))
+    });
+    Ok(q)
+}
+
 fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(path) = opts.file(0) else { return usage(err) };
     let shared = opts.has("--shared");
+    let filtered;
+    let p = if shared {
+        match shared_exports(c, p) {
+            Ok(q) => {
+                filtered = q;
+                &filtered
+            }
+            Err(es) => {
+                for e in es {
+                    let _ = writeln!(err, "error[E_NATIVE_UNSUPPORTED]: {e}");
+                }
+                let _ = writeln!(err, "hint: omit --shared (and --emit-header/--emit-python) to build an executable.");
+                return 1;
+            }
+        }
+    } else {
+        p
+    };
     // A shared library exports functions; only an executable needs `main`.
     if p.entry.is_none() && !shared {
         let _ = writeln!(err, "error: {} has no `main` function to build.\nhint: add `fn main() -> Unit ! {{Console}} {{ ... }}`, or use `ker test` to run its tests.", c.sources.get(c.entry).name);

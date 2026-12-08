@@ -637,7 +637,7 @@ impl Flow<'_> {
             _ => Set::new(),
         };
         let no_retain = self.unread_borrowed_params(t, &sig);
-        self.check_call_sig(s, &sig, args, live, &mutations, &no_retain);
+        self.check_call_sig(s, &sig, args, live, &mutations, &no_retain, false);
         Some(sig)
     }
     /// Borrowed parameters a direct callee never reads at all: it cannot
@@ -678,6 +678,7 @@ impl Flow<'_> {
         live: &Set<V>,
         mutations: &Set<usize>,
         no_retain: &Set<usize>,
+        alias_safe: bool,
     ) {
         if args.len() != sig.params.len() {
             self.err("call arity mismatch");
@@ -707,6 +708,7 @@ impl Flow<'_> {
                             || sig.unique_params.contains(&j)
                             || *v == args[j] && w.mode == Mode::Owned)
                         && (*v == args[j] || Self::overlaps(&infos[i], &infos[j]))
+                        && !alias_safe
                     {
                         self.err("conflicting simultaneous call aliases");
                     }
@@ -720,6 +722,7 @@ impl Flow<'_> {
                     if self.val(*b).mode == Mode::Borrowed
                         && (live.contains(b) || args.contains(b))
                         && Self::overlaps(&infos[i], bi)
+                        && !(alias_safe && args.contains(b) && !live.contains(b))
                     {
                         self.err("call consumes alias with live borrow");
                     }
@@ -1736,8 +1739,31 @@ impl Flow<'_> {
                 self.err(format!("runtime call {op:?} requires a unique owner for operand {i}"));
             }
         }
+        // A runtime operation that returns no reference and takes no owned
+        // operand (nothing to store a borrowed one into) cannot keep a
+        // borrowed operand alive: `len(xs)` leaves `xs` unique.
+        let no_retain: Set<usize> = if results.iter().all(|r| r.mode == Mode::Copy)
+            && params.iter().all(|p| p.mode != Mode::Owned)
+        {
+            (0..params.len()).collect()
+        } else {
+            Set::new()
+        };
+        // A runtime operation's owned result is a fresh object or one reached
+        // from its reference operands (never another local's object), so it
+        // can alias only what those operands alias.
+        let mut operand_roots: Set<Root> = Set::new();
+        for (a, p) in args.iter().zip(&params) {
+            if matches!(p.rep, Rep::Ref(_) | Rep::Erased) {
+                operand_roots.extend(self.read(s, *a).roots);
+            }
+        }
         let sig = Signature::normal(params, results.first().copied().unwrap_or(Val::copy(Rep::Unit)));
-        self.check_call_sig(s, &sig, args, live, &Set::new(), &Set::new());
+        // Array concatenation reads its borrowed operand completely before it
+        // releases or reuses the owned one (in place only when that one is
+        // uniquely held), so the two may be the same array: `xs ++ xs`.
+        let alias_safe = matches!(op, RtOp::ArrayConcatI64 | RtOp::ArrayConcatF64 | RtOp::ArrayConcatVal);
+        self.check_call_sig(s, &sig, args, live, &Set::new(), &no_retain, alias_safe);
         for (i, (o, w)) in outs.iter().zip(&results).enumerate() {
             self.expect(*o, *w);
             let info = if spec.unique_results.contains(&i) {
@@ -1746,6 +1772,14 @@ impl Flow<'_> {
                     unique: true,
                     ..Info::default()
                 }
+            } else if w.mode == Mode::Owned && matches!(w.rep, Rep::Ref(_)) && operand_roots.len() <= 16 {
+                // An object reached from the operands shares their roots (a
+                // later alias of it carries them too); only a result with no
+                // reference operands needs a root of its own. Long operand
+                // chains (a literal's thousands of pushes) keep one root set,
+                // and an unusually wide one is widened to unknown.
+                let roots = if operand_roots.is_empty() { Set::from([Root::Local(*o)]) } else { operand_roots.clone() };
+                Info { roots, ..Info::default() }
             } else {
                 Info::unknown()
             };

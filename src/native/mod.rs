@@ -149,12 +149,33 @@ fn fbip_error(program: &Program, errs: &[String]) -> Option<NativeError> {
         };
         Some((e, what))
     })?;
-    // Lowered definitions are named `f<function index>_<name>`.
-    let id: usize = e.split("path: [\"f").nth(1)?.split('_').next()?.parse().ok()?;
-    let f = program.functions.get(id)?;
-    let name = f.origin.clone().unwrap_or_else(|| f.name.clone());
     let detail = e.rsplit("): ").next().unwrap_or(e);
-    let mut err = NativeError::new("E_FBIP", format!("`{name}` {what} ({detail})"));
+    // Lowered definitions are named `f<function index>_<name>`; code the back
+    // end synthesizes (a function value's wrapper or lambda, a handler
+    // clause) has no such name, so the error points at the `@fbip` function
+    // whose contract it breaks instead.
+    let named = e
+        .split("path: [\"f")
+        .nth(1)
+        .and_then(|r| r.split('_').next()?.parse::<usize>().ok())
+        .and_then(|id| program.functions.get(id));
+    let (f, msg) = match named {
+        Some(f) => {
+            let name = f.origin.clone().unwrap_or_else(|| f.name.clone());
+            (f, format!("`{name}` {what} ({detail})"))
+        }
+        None => {
+            let f = program.functions.iter().find(|f| f.fbip.is_some())?;
+            let name = f.origin.clone().unwrap_or_else(|| f.name.clone());
+            (
+                f,
+                format!(
+                    "`{name}` is marked `@fbip`, and a function value or handler clause breaks its contract: it {what} ({detail})"
+                ),
+            )
+        }
+    };
+    let mut err = NativeError::new("E_FBIP", msg);
     err.source = Some(f.source);
     err.span = Some(f.span);
     Some(err)
@@ -402,13 +423,44 @@ pub fn build_binary(
         functions: lowered.functions,
         compiler: format!("{cc}: {version}"),
         compile_ms,
-        warnings: stderr.lines().map(str::to_owned).collect(),
+        warnings: compiler_warnings(&stderr),
     })
+}
+
+/// The compiler's diagnostics, without GCC's informational note that a large
+/// function's debug info is rebuilt without var-tracking assignments (with
+/// `-g`, as under `--sanitize`): it says nothing about the program, and a
+/// `In function` header left with no diagnostic under it goes too.
+fn compiler_warnings(stderr: &str) -> Vec<String> {
+    let benign = |l: &str| l.contains("note: variable tracking size limit exceeded");
+    let lines: Vec<&str> = stderr.lines().collect();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if benign(l) {
+            continue;
+        }
+        if l.contains(": In function") {
+            let next = lines[i + 1..].iter().find(|n| !benign(n));
+            if next.is_none_or(|n| n.contains(": In function")) {
+                continue;
+            }
+        }
+        out.push((*l).to_owned());
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gcc_var_tracking_note_is_not_a_warning() {
+        let gcc = "unit.c: In function 'kt_f12_main':\nunit.c:4005:13: note: variable tracking size limit exceeded with '-fvar-tracking-assignments', retrying without\n";
+        assert!(compiler_warnings(gcc).is_empty());
+        let real = "unit.c: In function 'f':\nunit.c:3:1: warning: unused variable 'x'\n";
+        assert_eq!(compiler_warnings(real).len(), 2);
+    }
     use crate::core_ir::{Atom, IrExpr, IrRhs, LocalId};
 
     /// Bindings without a shared library are refused loudly instead of

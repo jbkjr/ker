@@ -420,11 +420,12 @@ fn honest_benchmarks() {
     let c_state = t.0.join("c_state");
     for (name, out) in [("reverse", &c_rev), ("state", &c_state)] {
         command(
-            Command::new("clang")
+            cc_command()
                 .args([
                     "-std=c11",
                     "-O3",
                     &format!("benches/{name}_baseline.c"),
+                    "-lm",
                     "-o",
                 ])
                 .arg(out),
@@ -743,7 +744,7 @@ fn main() -> Unit ! {Console} { println(show(q(-9223372036854775807 - 1, -1))) }
     );
     let o = execute(&q, true, true, true).unwrap();
     let e = String::from_utf8_lossy(&o.stderr);
-    assert_eq!(o.status.code(), Some(1), "{e}");
+    assert_eq!(o.status.code(), Some(3), "{e}");
     assert!(e.contains("arithmetic") && !e.contains("Sanitizer") && !e.contains("runtime error:"), "{e}");
 }
 #[test]
@@ -810,7 +811,7 @@ fn main() -> Unit ! {Console} { println(show(hold(100000000))) }
         let out = String::from_utf8_lossy(&o.stdout);
         assert_eq!(
             o.status.code(),
-            Some(1),
+            Some(3),
             "sanitize={sanitize}: expected a trap exit, got {} stderr={e}",
             o.status
         );
@@ -868,14 +869,14 @@ fn sanitizers(c: &mut Command) -> &mut Command {
     )
     .env("UBSAN_OPTIONS", "halt_on_error=1")
 }
-/// The program trapped with `message`: exit status 1 (not a signal), no
+/// The program trapped with `message`: exit status 3 (not a signal), no
 /// sanitizer report, and every heap value released on the way out.
 fn trapped(o: &Output, message: &str, what: &str) {
     let e = String::from_utf8_lossy(&o.stderr);
     let out = String::from_utf8_lossy(&o.stdout);
     assert_eq!(
         o.status.code(),
-        Some(1),
+        Some(3),
         "{what}: expected a trap exit, got {} stderr={e}",
         o.status
     );
@@ -1355,4 +1356,13 @@ int main(void) {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let o = Command::new(&bin).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "failed digit-step case");
+}
+
+/// The C compiler the tests use: `$CC` (which may carry arguments), else `cc`.
+fn cc_command() -> Command {
+    let cc = std::env::var("CC").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cc".into());
+    let mut argv = cc.split_ascii_whitespace();
+    let mut cmd = Command::new(argv.next().unwrap_or("cc"));
+    cmd.args(argv);
+    cmd
 }

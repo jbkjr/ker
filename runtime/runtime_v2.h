@@ -5,6 +5,9 @@
 enum { K_OK=0, K_ABORT=1, K_YIELD=2, K_TRAP=3 };
 typedef struct KtCtx KtCtx;
 KtCtx *kt_ctx_new(void);
+/* A context is single-threaded: use it, and free it, on one thread at a
+ * time, never while a call into it is running on another thread (the
+ * runtime does not detect that; it is undefined behaviour). */
 void kt_ctx_free(KtCtx *);
 int32_t kt_ctx_poisoned(const KtCtx *);
 /* Diagnostic message is static storage; all out-parameters may be NULL. */
@@ -15,6 +18,15 @@ void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
 void kt_ctx_set_stats_enabled(KtCtx *, int enabled);
 /* Per context: 0 makes every storage update copy (`--no-reuse`; default 1). */
 void kt_ctx_set_storage_reuse(KtCtx *, int enabled);
+/* An object a `--shared` export returned (a Ker value other than a string,
+ * byte string or Float array). The handle stays valid until it is passed to
+ * kt_handle_drop, once, on the context that returned it. */
+typedef struct KtOpaqueHandle KtOpaqueHandle;
+/* Releases a handle: NULL is a no-op (KT_STATUS_OK). A handle that this
+ * context does not own (already dropped, from another context, or not a
+ * handle) is a trap: KT_STATUS_TRAP, the context is poisoned with
+ * KT_ERR_INVALID and the handle is left untouched. */
+int32_t kt_handle_drop(KtCtx *, KtOpaqueHandle *);
 /* Embedders may define KER_RT_EMBEDDER_ONLY before including this header.
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY
@@ -43,7 +55,7 @@ struct KtCtx {
     KtError error, deferred_trap;
     uint64_t sip_key[2], rng[4], next_generation; uintptr_t stack_low, stack_high;
     uint32_t status; uint8_t poisoned, active, embedded, draining, finalizer_trapped;
-    uint8_t stats_enabled, storage_reuse_off;
+    uint8_t stats_enabled, storage_reuse_off, stack_auto;
     KtValue *globals; size_t nglobals;
 };
 typedef struct {
@@ -99,10 +111,18 @@ typedef struct {
     uint64_t allocations, reuses, frees, node_copies, system_allocations, live_blocks;
     uint64_t adt_allocs, adt_reuses, live_bytes;
 } KtStats;
+/* Runs entry under a trap boundary. When stack_low is 0 (a shared-library
+ * host thread) it is set for the run from the thread's own stack bounds,
+ * keeping want_margin bytes (at least min_margin) below the limit for the
+ * deepest checked frame and the runtime's trap path, then reset to 0. */
 int32_t kt_ctx_run(KtCtx *, KtEntry, void *);
+int32_t kt_ctx_run_margin(KtCtx *, KtEntry, void *, size_t want_margin, size_t min_margin);
+/* Lowest and highest address of the calling thread's stack (1 if known). */
+int kt_thread_stack_bounds(uintptr_t *lo, uintptr_t *hi);
 void kt_ctx_abort_discard(KtCtx *);
-/* Guard a language finally block during finalizer drain: preserves the first
- * trap without bulk-freeing yet so outer language finalizers still run. */
+/* Run a language finally block during finalizer drain. A trap inside it is
+ * fatal like any other (kt_trap): the context is poisoned, nothing further
+ * runs in it, and control returns to the enclosing kt_ctx_run boundary. */
 int32_t kt_finalizer_run(KtCtx *, KtEntry, void *);
 void kt_finalizer_finish(KtCtx *);
 _Noreturn void kt_trap(KtCtx *, uint32_t, uint32_t, const char *);
@@ -119,6 +139,11 @@ void kt_fail_after(KtCtx *, uint64_t); /* deterministic allocation fault injecti
 void kt_ctx_set_image(KtCtx *, const KtImage *); /* before allocating; custom ids >= builtins */
 KtHeader *kt_alloc(KtCtx *, uint32_t, uint16_t);
 void kt_retain(KtCtx *, KtHeader *);
+/* Is h a live object allocated by this context's heap (not freed, not a
+ * reuse token, not another context's)? Never dereferences h before the
+ * address is found inside one of the context's own allocations. Immortal
+ * static objects are not heap objects: callers accept those separately. */
+int kt_ctx_owns_header(const KtCtx *, const KtHeader *);
 void kt_drop(KtCtx *, KtHeader *);
 void kt_drop_slow(KtCtx *, KtHeader *);
 void kt_mark_shared(KtCtx *, KtHeader *); /* exclusive graph access */

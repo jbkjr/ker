@@ -124,7 +124,8 @@ The evaluator supports the effect-handler semantics described in [Chapter 1](01-
 | Clause shape | Native implementation |
 |---|---|
 | Call-like (`Tail`): resumes once in tail position | Direct calls with evidence (information selecting the correct enclosing handler). Handler state moves into and back out of the clause; no continuation allocations. |
-| Abortive (`-> Never`) | The `KtCtx` status channel carries the abort and its target up through enclosing frames; inner `finally` clauses run last-in, first-out under their own enclosing handlers. |
+| Abortive (`-> Never`) | The `KtCtx` status channel carries the abort and its target up through enclosing frames; inner `finally` clauses run last-in, first-out under their own enclosing handlers. The catching handler's own `finally` runs after its clause (an abort it does not catch runs it before propagating). |
+| Non-resuming `ctl` clause | The clause body runs at the perform site, before the inner `finally` clauses the abort then unwinds, as in the evaluator. A clause that only returns a literal or variable may run after them (the order is not observable). Such a clause on a handler whose result is generic or borrowed reports `E_NATIVE_UNSUPPORTED`. |
 | Restricted local one-shot (`Once`, from `ctl`) | Record a pure post-`resume` computation and its needed values on a tape, then apply those records in reverse order. Constant stack space for the chain of handled operations, but tape records consume heap memory (the native `continuation_allocs=0` counter does not count them). |
 | General suspending `Once` or multi-shot `Many` | Unsupported in the `v0.2b` native backend; full native support is planned for `v0.3`. |
 
@@ -170,6 +171,32 @@ fn main() ! Console {
 }
 ```
 
+Order of cleanup when the catching handler has its own `finally`: the clause runs first, then that handler's `finally`:
+
+```ker
+type Err = Oops
+
+fn main() ! Console {
+  let r = handle {
+    handle {
+      throw(Oops)
+      0
+    } {
+      finally => println("inner cleanup"),
+    }
+  } {
+    throw(e) => {
+      println("caught")
+      -1
+    }
+    finally => println("handler cleanup"),
+  }
+  println(show(r))
+}
+```
+
+This prints `inner cleanup`, `caught`, `handler cleanup`, then `-1`.
+
 The restricted local one-shot transform requires a single local `resume` in an accepted clause shape, with a pure postlude (code after `resume`) and ordinary capturable values. It cannot let the continuation escape, read handler state after resuming, cross an active inner finalizer, or have a `finally` on that handler. See [examples/08_reverse_ad_ml.ker](../../examples/08_reverse_ad_ml.ker) for reverse-mode automatic differentiation using this transform.
 
 The `tick`/`stop` witness exercises a subtle boundary: the abort supplies 40 to the same handler, but the pending `tick` postlude must still add 1.
@@ -205,6 +232,16 @@ fn main() ! Console {
 
 There is no silent native-to-evaluator fallback. `--native-only` prevents fallback even if the fallback flag is also present.
 
+### 3.1 Traps are fatal
+
+A trap (integer overflow, a failed contract, an out-of-bounds index, stack exhaustion, running out of the context's memory, and so on) ends the computation: no further Ker code runs, including any `finally` clause that is still pending, in the evaluator and natively alike. The runtime still releases what it registered (open files, directory handles, locks) and frees the context's heap. A native executable prints the trap's category line on stderr and exits with status 3, the evaluator's exit status for a trap; a `--shared` library returns `KT_STATUS_TRAP` and poisons the context (section 4.1).
+
+Deep recursion traps cleanly instead of crashing: every generated function checks its frame against a stack limit on entry. Native executables run on a 256 MiB stack; a `--shared` entry point measures the calling thread's stack and keeps a reserve below the limit for the trap path, so a host thread with a small stack traps early rather than overflowing.
+
+### 3.2 Host effects
+
+`Console`, `Clock`, `Rand`, `RuntimeStats`, `ReadFS` (`read_file`) and `WriteFS` (`write_file`) run natively with the same results as the evaluator, including the `IoError` values of failed file operations. The ambient `read_file` and `write_file` resolve paths against the working directory, as the evaluator does; for confinement, open a directory capability (`fs::open_read_dir` / `fs::open_write_dir`), whose operations cannot leave its root. A program may also handle these effects itself (for instance to mock files); performs its handlers do not catch still reach the host.
+
 ---
 
 ## 4. Embedding Ker in C and Python
@@ -212,7 +249,7 @@ There is no silent native-to-evaluator fallback. `--native-only` prevents fallba
 The foreign function interface (FFI) is a generated C application binary interface (ABI): it specifies the symbols and machine-level types a host program can call. Save this example as `arithmetic.ker`:
 
 ```ker
-fn add_checked(a: Int, b: Int) -> Int {
+pub fn add_checked(a: Int, b: Int) -> Int {
   a + b
 }
 
@@ -225,21 +262,23 @@ fn main() ! Console {
 ker build --shared -o libarithmetic --emit-header arithmetic.h --emit-python arithmetic.py arithmetic.ker
 ```
 
-This produces `libarithmetic.dylib` on macOS or `libarithmetic.so` on Linux, plus a C header and Python `ctypes` module. The library exports the entry file's non-generic functions (excluding `main`); a library does not need a `main`. The generated header specifies an ABI version and hash and keeps runtime object headers private.
+This produces `libarithmetic.dylib` on macOS or `libarithmetic.so` on Linux, plus a C header and Python `ctypes` module. The library exports the entry file's non-generic `pub` functions (excluding `main`); private helpers stay internal, and a library does not need a `main`. Two exports whose names map to the same C symbol are a compile error (`E_NATIVE_UNSUPPORTED`); rename one. The generated header specifies an ABI version and hash and keeps runtime object headers private.
+
+An exported function may perform only host effects (`Console`, `Clock`, `Rand`, `ReadFS`, `WriteFS`, `RuntimeStats`) besides diverging. A `pub fn` that performs a user effect (including `Throw`) is rejected with `E_NATIVE_UNSUPPORTED`, because nothing at the library boundary could handle it: handle the effect inside the library and export the handled function instead. `KT_STATUS_ABORT` is therefore not produced by v0.2b exports.
 
 The example's entry point is `int32_t kt_export_add_checked(KtCtx *ctx, int64_t p0, int64_t p1, int64_t *out)`. The return code is a status, not the Ker function's result; read the output parameter only on success. A `Unit` result needs no output parameter.
 
 | Runtime status (`runtime_v2.h`) | Generated header status | Meaning |
 |---|---|---|
 | `K_OK` = 0 | `KT_STATUS_OK` | Success. |
-| `K_ABORT` = 1 | `KT_STATUS_ABORT` | Unhandled abort (e.g. `Throw`); discard it before reusing the context. |
+| `K_ABORT` = 1 | `KT_STATUS_ABORT` | Unhandled abort; reserved (v0.2b exports cannot perform user effects). Discard it with `kt_ctx_abort_discard` before reusing the context. |
 | `K_TRAP` = 3 | `KT_STATUS_TRAP` | Fatal trap or rejected entry; inspect the context for diagnostics. |
 
 Status 2 (`K_YIELD` / `KT_STATUS_YIELD`) is reserved by the runtime interface; general native suspension is not supported in this milestone.
 
 ### 4.1 Context lifecycle
 
-Each opaque `KtCtx` owns its own heap, globals, and error state. Only use a context on its creating thread, one call at a time. Do not share pointers or handles between contexts. If Ker actually traps (overflow, failed contract, out of memory, etc.), it poisons that context, drains registered resources (including file descriptors and locks), and frees its managed heap. Other contexts remain healthy. Free the poisoned context and create a new one; there is no reset to a usable state.
+Each opaque `KtCtx` owns its own heap, globals, and error state. Only use a context on its creating thread, one call at a time, and free it on that thread when no call is running (the runtime does not detect misuse). Do not share pointers or handles between contexts. If Ker actually traps (overflow, failed contract, out of memory, etc.), it poisons that context, drains registered resources (including file descriptors and locks), and frees its managed heap. Other contexts remain healthy. Free the poisoned context and create a new one; there is no reset to a usable state.
 
 | C function | Purpose |
 |---|---|
@@ -248,6 +287,7 @@ Each opaque `KtCtx` owns its own heap, globals, and error state. Only use a cont
 | `kt_ctx_poisoned(ctx)` | Check whether it has trapped. |
 | `kt_ctx_error(ctx, &code, &span, &message)` | Read the error code, source span ID and static diagnostic string; returns nonzero when an error is recorded. Any output pointer may be NULL. |
 | `kt_ctx_abort_discard(ctx)` | Drop the pending abort packet and restore the context to success status after an unhandled abort. |
+| `kt_handle_drop(ctx, handle)` | Release an opaque handle an export returned (NULL is a no-op). Each handle is dropped once, on the context that produced it. |
 | `kt_ctx_set_memory_limit(ctx, max_bytes)` | Set a per-context managed slab memory cap (`SIZE_MAX` = unlimited). Declared in `runtime_v2.h` (with `KER_RT_EMBEDDER_ONLY` defined by the embedder), not the generated header; it is not a cap on total host process memory. |
 
 For C:
@@ -278,13 +318,27 @@ with KerContext() as ctx:
 
 The Python wrapper releases the context when the `with` block ends. It translates an unhandled abort to `KerAbortError` (discarding the abort packet), and a trap to `KerTrapError` with its diagnostic fields.
 
-Typed scalar values cross directly. Two-float pairs use `KtAbiDual` (Python `Dual`); bytes and UTF-8 strings use `KtBytesView`, float arrays use `KtF64Slice` (pointer and element count). C input slices are copied into Ker storage; returned byte and float views borrow context-owned storage, valid until it is replaced by another returned view or invalidated by a trap or context destruction. Copy them if needed beyond that lifetime. Python marshals sequences into buffers and copies returned slices into Python objects; it does not promise end-to-end zero-copy. Other supported heap objects cross as opaque handles, not exposed mutable structs.
+The Python wrapper checks arguments before calling into the library: an `Int` (or sized integer) argument must be a Python `int` (not `bool`) within the parameter's range, or the call raises `TypeError` / `OverflowError` (for example `2**64 + 5` for an `Int`).
+
+Typed scalar values cross directly. Two-float pairs use `KtAbiDual` (Python `Dual`); bytes and UTF-8 strings use `KtBytesView`, float arrays use `KtF64Slice` (pointer and element count). C input slices are copied into Ker storage; returned byte and float views borrow context-owned storage, valid until it is replaced by another returned view or invalidated by a trap or context destruction. Copy them if needed beyond that lifetime. Python marshals sequences into buffers and copies returned slices into Python objects; it does not promise end-to-end zero-copy. Other supported heap objects cross as opaque handles (`KtOpaqueHandle *`), not exposed mutable structs.
+
+### 4.2 Validation at the boundary
+
+Every export validates its arguments before running Ker code, and a rejected argument is a trap (`KT_STATUS_TRAP`, error code `KT_ERR_INVALID`) that poisons only that context:
+
+- a handle must be a live object of the same context and of the parameter's type: NULL, a freed or already-dropped handle, one from another context, or one of another type is rejected;
+- a `Char` must be a Unicode scalar value (not a surrogate, at most `0x10FFFF`);
+- a `KtBytesView` or `KtF64Slice` with a NULL `data` pointer must have length 0.
+
+A `Bool` argument is normalised: any nonzero byte is `true`. A host owns each handle an export returns and must release it once with `kt_handle_drop`; the handle stays valid until then (or until the context traps or is freed). Dropping 100,000 handles in a loop leaves the context's `live_bytes` where it started.
+
+In Python, handles are `KerHandle` objects. A method taking a handle accepts only a `KerHandle` of the parameter's type (otherwise, including for a raw integer, it raises `TypeError`) that is still open and belongs to the same context (otherwise `ValueError`). `KerHandle.close()` releases it (idempotent; also on garbage collection and at the end of a `with` block), and closing a `KerContext` invalidates its handles.
 
 ---
 
 ## 5. Verification and the Prover Oracle
 
-The contract prover can discharge a check statically, meaning it establishes that the condition always holds in the checked domain. Normally the compiled program can omit proved checks. `--contracts=verify-proved` instead keeps proved `requires`/`ensures` and proved index, key, divisor and `array::dot` length checks live, so running a program can also test the prover's soundness (its ability to prove only true claims). If a statically proved check fails at runtime, the diagnostic is `E_PROVER_SOUNDNESS_BUG`, not an ordinary contract or bounds failure. This is a valuable regression check, not a proof that the compiler has no bugs.
+The contract prover can discharge a check statically, meaning it establishes that the condition always holds in the checked domain. Normally the compiled program can omit proved checks. `--contracts=verify-proved` instead checks at run time everything the prover discharged, marked as proved: a function's proved (non-`spec`) `requires` and `ensures`, proved `assert`s and `decreases` measures (which run in every mode; this mode only changes what their failure means), and the proved domain obligations of indexing (array indices, also in assignment targets, and `Dict` / `SortedDict` / `Index` key reads), divisors (`%`, `int::quot`, `int::rem`) and `array::dot` lengths, also when written as a pipe or a method call. A proved callee precondition is covered by the callee's own `requires` check. Domain obligations are proved only in `total` contexts (in a plain `fn` they keep their ordinary checks), and `spec` contracts are never treated as proved (`--release` erases them). Running a program this way tests the prover's soundness (its ability to prove only true claims). If a statically proved check fails at runtime, the diagnostic is `E_PROVER_SOUNDNESS_BUG`, not an ordinary contract or bounds failure. This is a valuable regression check, not a proof that the compiler has no bugs.
 
 ```ker
 total fn first(xs: Array[Int]) -> Int

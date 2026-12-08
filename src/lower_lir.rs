@@ -991,6 +991,20 @@ fn verify_tail_clause_shape(
 }
 
 /// Check strict purity of a handler clause / postlude / return / finalizer expression.
+/// A bare value (literal, variable, global, nested `let`s of such): it can
+/// neither trap, diverge nor perform, so when it runs is unobservable.
+fn is_trivial_value_expr(mir: &Mir, e: E) -> bool {
+    let expr = &mir.exprs[e.index()];
+    if row_has_non_diverge(&expr.row) {
+        return false;
+    }
+    match &expr.op {
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) => true,
+        M::Let(_, a, b) => is_trivial_value_expr(mir, *a) && is_trivial_value_expr(mir, *b),
+        _ => false,
+    }
+}
+
 fn is_strictly_pure_expr(
     mir: &Mir,
     e: E,
@@ -1138,7 +1152,11 @@ fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> b
             expr_crosses_finalizer(mir, *b, def_has_finally)
         }
         M::Call(f, args) => {
-            expr_crosses_finalizer(mir, *f, def_has_finally)
+            // An indirect call may reach any function value, so it may cross
+            // a finalizer whenever the program has one anywhere.
+            let indirect = !matches!(mir.exprs[f.index()].op, M::Ref(..));
+            (indirect && !def_has_finally.is_empty())
+                || expr_crosses_finalizer(mir, *f, def_has_finally)
                 || args
                     .iter()
                     .any(|&a| expr_crosses_finalizer(mir, a, def_has_finally))
@@ -1879,12 +1897,22 @@ impl<'a> LowerCtx<'a> {
                         let op_aborts = eff_decl
                             .and_then(|ed| ed.ops.get(op_idx as usize))
                             .is_none_or(|od| od.abort);
-                        let early = !op_aborts
-                            && is_strictly_pure_expr(self.mir, c.body, &self.effectful_defs)
-                                .is_err()
-                            && !h.state.is_some_and(|(sl, _)| mentions_local(self.mir, c.body, sl))
-                            && handler_res_val.rep != Rep::Erased
-                            && handler_res_val.mode != Mode::Borrowed;
+                        // Every such clause runs before the inner finalizers the
+                        // abort unwinds (also a pure one: it may trap, and an
+                        // aborting finalizer must not pre-empt that trap). Only
+                        // a body that is a bare value (literal, variable or
+                        // state read: it cannot trap or perform) may run late.
+                        let early = !op_aborts && !is_trivial_value_expr(self.mir, c.body);
+                        if early
+                            && (handler_res_val.rep == Rep::Erased
+                                || handler_res_val.mode == Mode::Borrowed)
+                        {
+                            errors.push(format!(
+                                "E_NATIVE_UNSUPPORTED: non-resuming clause {:?} of a handler whose result is generic or borrowed (it must run before inner `finally` clauses, and its answer cannot be carried past them natively)",
+                                c.op
+                            ));
+                            continue;
+                        }
                         if early {
                             let packet_layout = (handler_res_val.rep != Rep::Unit).then(|| {
                                 self.ty_env
@@ -3861,6 +3889,8 @@ impl FnBuilder<'_, '_, '_> {
                 };
                 Op::Box(k, owned)
             }
+            // A Pod (an unboxed struct) is copied into a heap box.
+            Rep::Pod(k) if self.ctx.ty_env.layouts[k.index()].align <= 64 => Op::Box(k, v),
             r => {
                 return Err(vec![format!(
                     "E_NATIVE_UNSUPPORTED: {r:?} cannot be passed as an erased runtime value"
@@ -3919,6 +3949,29 @@ impl FnBuilder<'_, '_, '_> {
                 );
                 self.cur_b = ok_g;
                 let out = self.rf.fresh_val(Val::owned(Rep::Ref(k)));
+                self.rf
+                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::Unbox(k, v)), span);
+                Ok(out)
+            }
+            // A boxed Pod: check the box's descriptor, copy the struct out and
+            // release the box.
+            Rep::Pod(k) if have.mode == Mode::Owned && self.ctx.ty_env.layouts[k.index()].align <= 64 => {
+                let ok_g = self.rf.new_block(vec![], false);
+                let bad_g = self.rf.new_block(vec![], true);
+                self.rf
+                    .terminate(bad_g, Term::Trap(TrapCode::Conversion, span), span);
+                self.rf.terminate(
+                    self.cur_b,
+                    Term::GuardDescriptor {
+                        value: v,
+                        layout: k,
+                        matched: (ok_g, vec![]),
+                        unmatched: (bad_g, vec![]),
+                    },
+                    span,
+                );
+                self.cur_b = ok_g;
+                let out = self.rf.fresh_val(Val::copy(Rep::Pod(k)));
                 self.rf
                     .emit(self.cur_b, vec![out], RawOp::Lir(Op::Unbox(k, v)), span);
                 Ok(out)
@@ -4400,6 +4453,7 @@ impl FnBuilder<'_, '_, '_> {
                             op_ret_val,
                             *packet_layout,
                             &clause_cap_vals,
+                            h.state.map(|(l, _)| l).zip(st_val_opt),
                             span,
                         )?
                     } else {
@@ -4584,11 +4638,12 @@ impl FnBuilder<'_, '_, '_> {
         // 2. Abort path (ClaimAbort -> matched Never clause + TapeFold, or unmatched -> PopPrompt).
         self.cur_ev = Some(outer_ev);
         if abort_used {
+            // The handler's own `finally` runs when the handler is left: on
+            // an abort it does not catch, before the abort continues
+            // outwards; on one it catches, after the catching clause (as in
+            // the evaluator: the clause's exit), never before it.
             self.cur_b = abort_b;
-            if h.finally.is_some() {
-                self.rf
-                    .emit(abort_b, vec![], RawOp::Lir(Op::RunFinally(prompt_v)), span);
-            }
+            let has_fin = h.finally.is_some();
             let op_v = self.rf.fresh_val(Val::copy(Rep::I32));
             let pkt_v = self.rf.fresh_val(Val::owned(Rep::Erased));
             let matched_b = self.rf.new_block(vec![op_v, pkt_v], false);
@@ -4603,8 +4658,12 @@ impl FnBuilder<'_, '_, '_> {
                 span,
             );
 
-            // Unmatched abort path: pop prompt (which auto-frees tape & state!) and propagate/trap.
+            // Unmatched abort path: own finally, pop prompt (which auto-frees tape & state!) and propagate/trap.
             self.cur_b = unmatched_b;
+            if has_fin {
+                self.rf
+                    .emit(unmatched_b, vec![], RawOp::Lir(Op::RunFinally(prompt_v)), span);
+            }
             let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
             if !self.abort_stack.is_empty() {
                 let outer_ab = *self.abort_stack.last().unwrap();
@@ -4745,6 +4804,8 @@ impl FnBuilder<'_, '_, '_> {
                     }
 
                     if let Some(av) = early_av {
+                        // The clause already ran at the perform site.
+                        self.run_own_finally_after_clause(has_fin, fin_can_abort, prompt_v, span);
                         let answer = if plan.has_tape_clauses {
                             let folded = self.rf.fresh_val(res_val);
                             self.rf.emit(
@@ -4765,7 +4826,7 @@ impl FnBuilder<'_, '_, '_> {
                         merge_reached = true;
                         self.rf
                             .terminate(self.cur_b, Term::Jump((merge_b, vec![answer])), span);
-                    } else if !plan.has_tape_clauses {
+                    } else if !plan.has_tape_clauses && !has_fin {
                         self.rf
                             .emit(self.cur_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
                         if let Some(av) = self.lower_expr(clause.body, &cenv)? {
@@ -4773,6 +4834,26 @@ impl FnBuilder<'_, '_, '_> {
                             self.rf
                                 .terminate(self.cur_b, Term::Jump((merge_b, vec![av])), span);
                         }
+                    } else if !plan.has_tape_clauses {
+                        // The clause runs with the prompt still pushed (its own
+                        // label masked) so the finally runs at its exit, also
+                        // when the clause itself aborts outwards.
+                        let cl_ab = self.rf.new_block(vec![], false);
+                        self.abort_stack.push(cl_ab);
+                        let saved_ev = self.cur_ev;
+                        self.mask_own_label_while_active(h, clause.body, outer_ev, span);
+                        let av_opt = self.lower_expr(clause.body, &cenv)?;
+                        self.cur_ev = saved_ev;
+                        self.abort_stack.pop();
+                        if let Some(av) = av_opt {
+                            self.run_own_finally_after_clause(true, fin_can_abort, prompt_v, span);
+                            self.rf
+                                .emit(self.cur_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
+                            merge_reached = true;
+                            self.rf
+                                .terminate(self.cur_b, Term::Jump((merge_b, vec![av])), span);
+                        }
+                        self.wire_active_prompt_abort_fin(cl_ab, prompt_v, true, span);
                     } else {
                         // ASTRA `41` WITNESS: fold accumulated prompt tape over same-prompt abort answer!
                         let cl_ab = self.rf.new_block(vec![], false);
@@ -4783,6 +4864,7 @@ impl FnBuilder<'_, '_, '_> {
                         self.cur_ev = saved_ev;
                         self.abort_stack.pop();
                         if let Some(av) = av_opt {
+                            self.run_own_finally_after_clause(has_fin, fin_can_abort, prompt_v, span);
                             let folded = self.rf.fresh_val(res_val);
                             self.rf.emit(
                                 self.cur_b,
@@ -4806,7 +4888,7 @@ impl FnBuilder<'_, '_, '_> {
                                 span,
                             );
                         }
-                        self.wire_active_prompt_abort(cl_ab, prompt_v, span);
+                        self.wire_active_prompt_abort_fin(cl_ab, prompt_v, has_fin, span);
                     }
                 }
             }
@@ -4873,11 +4955,30 @@ impl FnBuilder<'_, '_, '_> {
         self.rf.emit(ok_b, vec![], RawOp::Lir(Op::Drop(pkt_v)), span);
     }
 
+    /// The handler's own `finally` at the exit of the clause that caught an
+    /// abort (the prompt is still pushed). A finalizer that may abort sends
+    /// its abort outwards.
+    fn run_own_finally_after_clause(&mut self, has_fin: bool, fin_can_abort: bool, prompt_v: V, span: SpanId) {
+        if !has_fin {
+            return;
+        }
+        self.rf
+            .emit(self.cur_b, vec![], RawOp::Lir(Op::RunFinally(prompt_v)), span);
+        if fin_can_abort {
+            self.continue_after_finally_abort(prompt_v, span);
+        }
+    }
+
+    fn wire_active_prompt_abort(&mut self, ab: B, prompt_v: V, span: SpanId) {
+        self.wire_active_prompt_abort_fin(ab, prompt_v, false, span);
+    }
+
     /// Wire the abort exit `ab` of code running under the still-active
     /// `prompt`: the abort is claimed against the prompt (it cannot target
-    /// it, so a match is a cold trap); otherwise the prompt is popped and the
-    /// abort continues outwards.
-    fn wire_active_prompt_abort(&mut self, ab: B, prompt_v: V, span: SpanId) {
+    /// it, so a match is a cold trap); otherwise the prompt's own `finally`
+    /// runs (when `run_fin`: it is still armed), the prompt is popped and
+    /// the abort continues outwards.
+    fn wire_active_prompt_abort_fin(&mut self, ab: B, prompt_v: V, run_fin: bool, span: SpanId) {
         let used = self.rf.blocks.iter().any(|blk| {
             blk.end
                 .as_ref()
@@ -4902,6 +5003,10 @@ impl FnBuilder<'_, '_, '_> {
             span,
         );
         self.cur_b = unmatched_b;
+        if run_fin {
+            self.rf
+                .emit(unmatched_b, vec![], RawOp::Lir(Op::RunFinally(prompt_v)), span);
+        }
         self.rf
             .emit(unmatched_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
         let outer_ab = self.current_abort_block(span);
@@ -5296,6 +5401,7 @@ impl FnBuilder<'_, '_, '_> {
         op_ret_val: Val,
         packet_layout: Option<Layout>,
         caps: &[(Local, Val)],
+        state: Option<(Local, Val)>,
         span: SpanId,
     ) -> Result<Sym, Vec<String>> {
         let mut params = vec![Val::copy(Rep::Evidence), Val::copy(Rep::Prompt)];
@@ -5304,6 +5410,7 @@ impl FnBuilder<'_, '_, '_> {
         sig.status = Status::ABORT;
         let sig_id = self.ctx.alloc_sig(sig);
         let csym = self.ctx.synth_sym("early_clause");
+        let reads_state = state.filter(|(sl, _)| mentions_local(self.ctx.mir, clause.body, *sl));
 
         let mut crf = RawFun::new(sig_id);
         let mut e_ps = Vec::with_capacity(params.len());
@@ -5317,6 +5424,22 @@ impl FnBuilder<'_, '_, '_> {
             cenv.insert(al, e_ps[2 + i]);
         }
         load_clause_captures(self.ctx.mir, &mut crf, eb, hid, prompt_v, clause.body, caps, &mut cenv, span);
+        if let Some((sl, st_val)) = reads_state {
+            // Peek at the handler state the clause reads (as a finalizer
+            // does): take it and put it straight back, keeping a reference.
+            let taken = crf.fresh_val(st_val);
+            crf.emit(eb, vec![taken], RawOp::Lir(Op::PromptTake(hid, prompt_v)), span);
+            let unit_v = crf.fresh_val(Val::copy(Rep::Unit));
+            crf.emit(eb, vec![unit_v], RawOp::Lir(Op::Const(Literal::Unit)), span);
+            let echo = crf.fresh_val(Val::copy(Rep::Unit));
+            crf.emit(
+                eb,
+                vec![echo],
+                RawOp::Lir(Op::PromptResume { handler: hid, prompt: prompt_v, value: unit_v, state: Some(taken) }),
+                span,
+            );
+            cenv.insert(sl, taken);
+        }
         let label = self.ctx.handlers[hid.index()].label.clone();
         let clause_ev = crf.fresh_val(Val::copy(Rep::Evidence));
         crf.emit(eb, vec![clause_ev], RawOp::Lir(Op::Mask(ev_v, label)), span);
@@ -10798,7 +10921,7 @@ int main(void) {
         for (variant, flags) in [("gate6_pthread", &[][..]), ("gate6_main_thread", &["-DKT_STACK_THREAD=0"][..])] {
             let bin = gate_build(variant, &deep_c, &[], flags);
             let (code, out, err) = gate_run(&bin);
-            assert_eq!(code, 1, "{variant}: expected a trap exit\nstdout:\n{out}\nstderr:\n{err}");
+            assert_eq!(code, 3, "{variant}: expected a trap exit\nstdout:\n{out}\nstderr:\n{err}");
             assert!(
                 err.contains("stack overflow: recursion too deep"),
                 "{variant}: stderr:\n{err}"

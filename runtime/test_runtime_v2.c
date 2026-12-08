@@ -17,6 +17,8 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <locale.h>
+#include <pthread.h>
 
 static const KtOrd ints={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_INT},
                    floats={.h={.desc_id=KT_D_ORD},.kind=KT_KEY_FLOAT},
@@ -547,9 +549,8 @@ static void fin_outer(KtCtx *c,void *arg) {
 }
 static void fin_drain_entry(KtCtx *c,void *arg) {
     FinState *s=arg;
-    assert(kt_finalizer_run(c,fin_inner,s)==K_TRAP);
-    assert(kt_finalizer_run(c,fin_outer,s)==K_TRAP);
-    kt_finalizer_finish(c);
+    (void)kt_finalizer_run(c,fin_inner,s); /* a trap is fatal: never returns */
+    (void)kt_finalizer_run(c,fin_outer,s);
     abort(); /* unreachable */
 }
 static int cons_cmp(KtValue a,KtValue b,const void *data) {
@@ -581,13 +582,10 @@ static void fin_prompt_outer_entry(KtCtx *c,void *arg) {
     int *saw_outer=(int *)arg;
     KtPrompt outer;
     kt_prompt_push(c,&outer,0xBEEF,NULL,kt_unit(),NULL);
-    int32_t r=kt_finalizer_run(c,fin_prompt_inner,NULL);
-    assert(r==K_TRAP);
-    /* Sol F1: ctx->prompts must be restored to &outer (never dangling inner!). */
-    assert(kt_prompt_find(c,0xBEEF,0)==&outer);
     *saw_outer=1;
+    (void)kt_finalizer_run(c,fin_prompt_inner,NULL);
+    *saw_outer=2; /* unreachable: the trap returns to the kt_ctx_run boundary */
     kt_prompt_pop(c,&outer);
-    /* Return normally: kt_ctx_run flushes deferred trap cleanly! */
 }
 static void mem_limit_entry(KtCtx *c,void *arg) {
     (void)arg;
@@ -620,12 +618,12 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_ctx_run(c,healthy,NULL)==K_OK);
         no_leaks(c); kt_ctx_free(c);
     }
-    /* 4. Finalizer drain runs outer language finalizer after inner trap and keeps first error */
+    /* 4. A trap inside a finalizer is fatal: no outer finalizer runs, first error kept */
     {
         KtCtx *c=kt_ctx_new(); assert(c);
         FinState s={0};
         assert(kt_ctx_run(c,fin_drain_entry,&s)==K_TRAP && kt_ctx_poisoned(c));
-        assert(s.count==2 && s.log[0]==1 && s.log[1]==2);
+        assert(s.count==1 && s.log[0]==1);
         uint32_t code=0,span=0; const char *msg=NULL;
         assert(kt_ctx_error(c,&code,&span,&msg) && code==KT_ERR_INVALID && span==11 &&
                msg && !strcmp(msg,"first finalizer trap"));
@@ -648,12 +646,12 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_ctx_run(c2,incompat_ord_entry,NULL)==K_TRAP && kt_ctx_poisoned(c2));
         no_leaks(c2); kt_ctx_free(c2);
     }
-    /* 6. Sol F1: trapping inner finalizer restores ctx->prompts & flushes at kt_ctx_run exit */
+    /* 6. A trapping inner finalizer clears the prompt stack and returns to kt_ctx_run */
     {
         KtCtx *c=kt_ctx_new(); assert(c);
         int saw_outer=0;
         assert(kt_ctx_run(c,fin_prompt_outer_entry,&saw_outer)==K_TRAP && kt_ctx_poisoned(c));
-        assert(saw_outer==1);
+        assert(saw_outer==1 && c->prompts==NULL);
         uint32_t code=0,span=0; const char *msg=NULL;
         assert(kt_ctx_error(c,&code,&span,&msg) && code==KT_ERR_INVALID && span==77);
         no_leaks(c); kt_ctx_free(c);
@@ -1430,6 +1428,110 @@ static void host_and_dir_test(KtCtx *c) {
 }
 
 /* 7. Canonical Set wrappers over KtSortedDict */
+
+/* rc2 audit: memory limit lowered below live bytes, locale-independent
+ * floats, handle ownership checks and the shared-library stack bound. */
+static void rc2_entry_cons(KtCtx *c,void *arg) {
+    KtHeader **out=arg;
+    *out=&kt_cons(c,NULL,7)->h;
+}
+static void rc2_alloc_entry(KtCtx *c,void *arg) {
+    (void)arg;
+    kt_drop(c,&kt_cons(c,NULL,1)->h);
+}
+static void rc2_locale_entry(KtCtx *c,void *arg) {
+    int *ok=arg;
+    KtStorage *s=kt_show_float(c,3.14159);
+    *ok=kt_str_byte_len(s)==7 && !memcmp(s->data,"3.14159",7);
+    kt_drop(c,&s->h);
+    KtStorage *f=kt_format_spec_f64(c,2.5,".2",2);
+    *ok=*ok && kt_str_byte_len(f)==4 && !memcmp(f->data,"2.50",4);
+    kt_drop(c,&f->h);
+    KtStorage *e=kt_format_spec_f64(c,1234.5,"e",1);
+    *ok=*ok && memchr(e->data,',',kt_str_byte_len(e))==NULL;
+    kt_drop(c,&e->h);
+    KtStorage *in=kt_str_new(c,"2.5",3);
+    double d=0.0;
+    *ok=*ok && kt_parse_float(in,&d) && d==2.5;
+    kt_drop(c,&in->h);
+    KtStorage *bad=kt_str_new(c,"2,5",3);
+    *ok=*ok && !kt_parse_float(bad,&d);
+    kt_drop(c,&bad->h);
+}
+static void *rc2_locale_thread(void *arg) {
+    KtCtx *c=kt_ctx_new();
+    assert(c);
+    assert(kt_ctx_run(c,rc2_locale_entry,arg)==K_OK);
+    no_leaks(c); kt_ctx_free(c);
+    return NULL;
+}
+static void rc2_audit_test(void) {
+    /* mem_new: a limit lowered below live_bytes traps instead of wrapping */
+    {
+        KtCtx *c=kt_ctx_new(); assert(c);
+        KtHeader *h=NULL;
+        assert(kt_ctx_run(c,rc2_entry_cons,&h)==K_OK && h);
+        kt_ctx_set_memory_limit(c,1); /* below the 64 live bytes */
+        assert(kt_ctx_run(c,rc2_alloc_entry,NULL)==K_TRAP);
+        uint32_t code=0; const char *msg=NULL;
+        assert(kt_ctx_error(c,&code,NULL,&msg) && code==KT_ERR_OOM && !strcmp(msg,"context memory limit"));
+        kt_ctx_free(c);
+    }
+    /* floats ignore a comma-decimal host locale, on this thread and another */
+    {
+        const char *names[]={"de_DE.UTF-8","fr_FR.UTF-8","de_DE","fr_FR","de_DE.utf8","fr_FR.utf8"};
+        const char *set=NULL;
+        for (size_t i=0;i<sizeof names/sizeof names[0] && !set;i++) set=setlocale(LC_ALL,names[i]);
+        char setname[64]="unavailable";
+        if (set) { snprintf(setname,sizeof setname,"%s",set); assert(strcmp(localeconv()->decimal_point,".")!=0); }
+        int ok=0;
+        KtCtx *c=kt_ctx_new(); assert(c);
+        assert(kt_ctx_run(c,rc2_locale_entry,&ok)==K_OK && ok);
+        no_leaks(c); kt_ctx_free(c);
+        int ok2=0; pthread_t t;
+        assert(pthread_create(&t,NULL,rc2_locale_thread,&ok2)==0 && pthread_join(t,NULL)==0 && ok2);
+        setlocale(LC_ALL,"C");
+        printf("PASS locale-independent show/format/parse_float (host locale %s)\n",setname);
+    }
+    /* handle ownership: live object yes; freed, foreign, interior, NULL no */
+    {
+        KtCtx *a=kt_ctx_new(),*b=kt_ctx_new(); assert(a && b);
+        KtHeader *h=NULL,*g=NULL;
+        assert(kt_ctx_run(a,rc2_entry_cons,&h)==K_OK);
+        assert(kt_ctx_run(b,rc2_entry_cons,&g)==K_OK);
+        assert(kt_ctx_owns_header(a,h) && kt_ctx_owns_header(b,g));
+        assert(!kt_ctx_owns_header(a,g) && !kt_ctx_owns_header(b,h));
+        assert(!kt_ctx_owns_header(a,NULL) && !kt_ctx_owns_header(a,(const KtHeader *)(const void *)((const char *)h+64)));
+        static KtCons immortal={.h={.desc_id=KT_D_CONS}};
+        assert(!kt_ctx_owns_header(a,&immortal.h));
+        /* foreign handle: trap on a, b untouched */
+        assert(kt_handle_drop(a,NULL)==K_OK);
+        assert(kt_handle_drop(a,(KtOpaqueHandle *)(void *)g)==K_TRAP && kt_ctx_poisoned(a));
+        assert(kt_ctx_owns_header(b,g) && !kt_ctx_poisoned(b));
+        assert(kt_handle_drop(b,(KtOpaqueHandle *)(void *)g)==K_OK);
+        assert(!kt_ctx_owns_header(b,g)); /* freed */
+        assert(kt_handle_drop(b,(KtOpaqueHandle *)(void *)g)==K_TRAP && kt_ctx_poisoned(b)); /* double drop */
+        kt_ctx_free(a); kt_ctx_free(b);
+        /* 100k create/drop cycles keep the heap bounded */
+        KtCtx *c=kt_ctx_new(); assert(c);
+        for (int i=0;i<100000;i++) {
+            KtHeader *x=NULL;
+            assert(kt_ctx_run(c,rc2_entry_cons,&x)==K_OK);
+            assert(kt_handle_drop(c,(KtOpaqueHandle *)(void *)x)==K_OK);
+        }
+        assert(kt_stats(c).live_bytes==0);
+        kt_ctx_free(c);
+    }
+    /* stack bounds of this thread contain the current frame */
+    {
+        uintptr_t lo=0,hi=0;
+        uintptr_t here=(uintptr_t)__builtin_frame_address(0); /* not a local: ASan may move those */
+        assert(kt_thread_stack_bounds(&lo,&hi));
+        assert(lo<here && here<hi);
+    }
+    puts("PASS rc2: memory-limit underflow, locale-free floats, handle ownership/drop, stack bounds");
+}
+
 static void set_test(KtCtx *c) {
     KtSet *s = kt_set_new(c, &ints);
     int64_t vals[] = {30, 10, 20, 10, -5, 20};
@@ -1479,6 +1581,7 @@ int main(void) {
     numeric_test(c);
     host_and_dir_test(c);
     set_test(c);
+    rc2_audit_test();
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

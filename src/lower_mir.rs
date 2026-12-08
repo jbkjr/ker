@@ -192,6 +192,8 @@ struct Lx<'p> {
     sites: Vec<(ir::EffectIdx, Vec<IrType>)>,
     site_of: HashMap<(u32, usize), usize>,
     site_eff: HashMap<usize, (Sym, Vec<Sym>)>,
+    /// Effects some `handle` in the program handles (by effect index).
+    handled_effects: HashSet<u32>,
     /// MIR `Check` sites that trap with a specific code and message.
     traps: BTreeMap<SpanId, (TrapCode, String)>,
     /// Symbols of definitions that never perform effects.
@@ -249,6 +251,15 @@ impl<'p> Lx<'p> {
             sites: Vec::new(),
             site_of: HashMap::new(),
             site_eff: HashMap::new(),
+            handled_effects: {
+                let mut set = HashSet::new();
+                for f in &p.functions {
+                    each_handler(&f.body, &mut |h| {
+                        set.insert(h.effect.index() as u32);
+                    });
+                }
+                set
+            },
             traps: BTreeMap::new(),
             pure_syms: HashSet::new(),
             cap_site: HashMap::new(),
@@ -416,6 +427,10 @@ impl<'p> Lx<'p> {
             return Ok(s.clone());
         }
         let td = &self.p.types[idx.index()];
+        // Constructor tags are 16-bit in the native object header.
+        if td.ctors.len() > usize::from(u16::MAX) + 1 {
+            return Err(format!("the data type `{}` with {} constructors (at most 65536)", td.name, td.ctors.len()));
+        }
         let n = self.adts.len();
         let base = format!("{}#{}", td.name, n);
         let tsym = sym("type", vec![base.clone()]);
@@ -454,6 +469,7 @@ impl<'p> Lx<'p> {
         // fields are copy; zero-field types stay Heap (immortal singletons).
         let keys = self.adt_order.clone();
         let mut pod: HashSet<Sym> = HashSet::new();
+        let mut pod_bytes: HashMap<Sym, u64> = HashMap::new();
         loop {
             let mut changed = false;
             for k in &keys {
@@ -466,8 +482,18 @@ impl<'p> Lx<'p> {
                     continue;
                 }
                 if decl.variants[0].fields.iter().all(|&f| self.t_is_copy(f, &pod)) {
-                    pod.insert(s);
-                    changed = true;
+                    // Bounded Pod size: a Pod lives in C stack frames and is
+                    // copied by value, so a large all-copy struct (e.g. 2 MiB
+                    // of nested `Float`s) is boxed on the heap instead.
+                    let size = decl.variants[0].fields.iter().map(|&f| self.t_pod_bytes(f, &pod_bytes)).fold(Some(0u64), |a, b| Some(a?.checked_add(b?)?));
+                    match size {
+                        Some(n) if n <= MAX_POD_BYTES => {
+                            pod_bytes.insert(s.clone(), n);
+                            pod.insert(s);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
             if !changed {
@@ -485,6 +511,18 @@ impl<'p> Lx<'p> {
             decl.repr = if fs.len() == 2 && f64t.is_some() && fs.iter().all(|&f| Some(f) == f64t) { AdtRepr::Dual } else { AdtRepr::Pod };
         }
         self.class_cache.clear();
+    }
+
+    /// Byte size (8-byte slots, an upper bound on the C layout) of a copy
+    /// type whose Pod components are sized in `sizes`.
+    fn t_pod_bytes(&self, t: T, sizes: &HashMap<Sym, u64>) -> Option<u64> {
+        match &self.mir.types[t.index()] {
+            Ty::App(s, args) if args.is_empty() && s.0 == PKG && s.1.is_empty() && matches!(s.2.path[0].as_str(), "Int" | "Float" | "Bool" | "Unit" | "I8" | "I16" | "I32" | "U8" | "U16" | "U32" | "U64" | "F32" | "Char") => Some(8),
+            Ty::App(s, _) => sizes.get(s).copied(),
+            Ty::Tuple(ts) => ts.iter().map(|&x| self.t_pod_bytes(x, sizes)).fold(Some(0u64), |a, b| Some(a?.checked_add(b?)?)),
+            Ty::Record((fs, _)) => fs.iter().map(|(_, x)| self.t_pod_bytes(*x, sizes)).fold(Some(0u64), |a, b| Some(a?.checked_add(b?)?)),
+            _ => None,
+        }
     }
 
     fn t_is_copy(&self, t: T, pod: &HashSet<Sym>) -> bool {
@@ -1405,9 +1443,20 @@ impl<'p> Lx<'p> {
         let p = self.p;
         self.reachability();
         if self.shared {
+            let mut c_names: HashMap<String, String> = HashMap::new();
             for &f in &p.exports {
                 if self.reach[f.index()] {
                     let name = p.functions[f.index()].name.clone();
+                    let c_name = export_name(&name);
+                    if c_name.is_empty() {
+                        return Err(NativeError::new("E_NATIVE_UNSUPPORTED", format!("shared-library export `{name}` has no portable C name")));
+                    }
+                    if let Some(other) = c_names.insert(c_name.clone(), name.clone()) {
+                        return Err(NativeError::new(
+                            "E_NATIVE_UNSUPPORTED",
+                            format!("shared-library exports `{other}` and `{name}` both map to the C symbol `kt_export_{c_name}`; rename one of them"),
+                        ));
+                    }
                     self.exports.push(Sym(PKG.into(), vec!["prog".into()], DefPath { namespace: "value".into(), path: vec![export_name(&name)], disambiguator: 0 }));
                 }
             }
@@ -1705,6 +1754,10 @@ fn export_name(name: &str) -> String {
     s.trim_matches('_').to_string()
 }
 
+/// The largest single-constructor all-copy ADT kept unboxed (`AdtRepr::Pod`):
+/// `Dual`, `Vec2`..`Vec4`, `Mat2x2`, `Mat4x4` (128 B) stay by-value structs.
+const MAX_POD_BYTES: u64 = 128;
+
 /// Visit every function referenced by an expression (calls, closures,
 /// handler pieces).
 fn each_fn_ref(e: &IrExpr, f: &mut dyn FnMut(FnId)) {
@@ -1883,7 +1936,8 @@ type R<X> = Result<X, NativeError>;
 /// waiting for its write-back.
 struct SlotTake {
     arr: LocalId,
-    idx: LocalId,
+    /// The index: a local or an integer literal (`g[0][j] = v`).
+    idx: Atom,
     /// The array with the slot emptied.
     taken: Local,
     mt: T,
@@ -1895,13 +1949,13 @@ struct SlotTake {
 /// `a[i]` back with plain steps that leave `a` and `i` alone, and never
 /// mentions `a` afterwards: only then does taking the element out of `a`
 /// save a copy (a later read of `a` would make it shared anyway).
-fn slot_written_back(body: &IrExpr, a: LocalId, i: LocalId) -> bool {
+fn slot_written_back(body: &IrExpr, a: LocalId, i: &Atom) -> bool {
     let is_a = |x: &Atom| matches!(x, Atom::Local(l) if *l == a);
     let mut cur = body;
     while let IrExpr::Let { rhs, body, .. } = cur {
         match rhs {
             IrRhs::Builtin { op: ir::BuiltinOp::ArraySet, args, .. }
-                if args.first().is_some_and(is_a) && matches!(args.get(1), Some(Atom::Local(l)) if *l == i) =>
+                if args.first().is_some_and(is_a) && args.get(1) == Some(i) =>
             {
                 return !args.get(2).is_some_and(is_a) && !ir_mentions(body, a);
             }
@@ -2390,6 +2444,7 @@ impl<'p> Lx<'p> {
             Some(b) => b,
             None => self.seq(&mut sc, &func.body, &Exit::Value(sig.ret.clone()))?,
         };
+        let body = if p.entry == Some(f) { self.with_host_fs_handlers(&sc, body, &sig.ret)? } else { body };
         let fty = self.def_ty(&sc, f)?;
         let s = self.fsym[f.index()].clone().expect("lowered function has a symbol");
         self.mir.defs.insert(s, Def { sig: Scheme { binders: vec![], bounds: vec![], ty: fty }, params, body, contracts: vec![], content: [0; 32], foreign: BTreeSet::new() });
@@ -2499,7 +2554,7 @@ impl<'p> Lx<'p> {
         let IrRhs::Builtin { op: op @ (B::ArrayGet | B::ArraySet), args, arg_types } = rhs else {
             return Ok(false);
         };
-        let (Some(Atom::Local(a)), Some(Atom::Local(i))) = (args.first(), args.get(1)) else {
+        let (Some(Atom::Local(a)), Some(i @ (Atom::Local(_) | Atom::Int(_)))) = (args.first(), args.get(1)) else {
             return Ok(false);
         };
         if *op == B::ArraySet {
@@ -2531,7 +2586,7 @@ impl<'p> Lx<'p> {
         let IrType::Array(el) = &at else {
             return Ok(false);
         };
-        if self.arr_kind(el) != ArrKind::Val || !slot_written_back(body, *a, *i) {
+        if self.arr_kind(el) != ArrKind::Val || !slot_written_back(body, *a, i) {
             return Ok(false);
         }
         let el = (**el).clone();
@@ -2550,7 +2605,7 @@ impl<'p> Lx<'p> {
         let x = self.fresh_local();
         frames.push(Frame::Let(x, ce));
         sc.bind(var, x, vty.clone());
-        slots.push(SlotTake { arr: *a, idx: *i, taken, mt, at, el });
+        slots.push(SlotTake { arr: *a, idx: i.clone(), taken, mt, at, el });
         Ok(true)
     }
 
@@ -3251,7 +3306,19 @@ impl<'p> Lx<'p> {
                     _ => return Err(self.uns(sc, format!("native code cannot tell statically which handler a scoped `{}` operation reaches", self.p.effects[effect.index()].name))),
                 }
             }
-            None => self.effect(effect, effect_args).map_err(|m| self.uns(sc, m))?,
+            None => {
+                let ed = &self.p.effects[effect.index()];
+                let fs_op = ed.ops.get(op as usize).map(|o| o.name.as_str());
+                if ed.host
+                    && matches!((ed.name.as_str(), fs_op), ("ReadFS", Some("read_file")) | ("WriteFS", Some("write_file")))
+                    && !self.handled_effects.contains(&(effect.index() as u32))
+                {
+                    // Nothing in the program handles the effect, so every
+                    // perform reaches the host: call the runtime directly.
+                    return self.host_fs_perform(sc, effect, op, args);
+                }
+                self.effect(effect, effect_args).map_err(|m| self.uns(sc, m))?
+            }
         };
         let (pts, rt) = self.op_types(effect, effect_args, op);
         let mut es = Vec::new();
@@ -3309,6 +3376,99 @@ impl<'p> Lx<'p> {
         };
         let iet = self.tyx(sc, ioe_ty)?;
         Ok(self.mk(iet, M::Construct(ioec, vec![kind, pv, ev]), sp))
+    }
+
+    /// The host's `read_file` / `write_file` (paths relative to the working
+    /// directory, as for the evaluator's host), as a runtime call building
+    /// the `Result[_, IoError]`.
+    fn host_fs_perform(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, args: &[Atom]) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let writes = self.p.effects[eff.index()].ops[op as usize].name == "write_file";
+        let mut lets = Vec::new();
+        let pe = self.atom_as(sc, &args[0], &IrType::String)?;
+        let (path, _) = self.tmp(&mut lets, pe);
+        let content = if writes { Some(self.atom_as(sc, &args[1], &IrType::String)?) } else { None };
+        let (m, res_ty) = self.host_fs_call(sc, eff, op, path, content)?;
+        Ok((self.wrap_lets(lets, m, sp), res_ty))
+    }
+
+    /// The runtime call behind the host's `read_file` (`content` = `None`)
+    /// or `write_file` of the string in local `path`.
+    fn host_fs_call(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, path: Local, content: Option<E>) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let res_ty = self.p.effects[eff.index()].ops[op as usize].ret.clone();
+        let strt = self.t_prim("String");
+        let mut rargs = vec![self.var(path, strt, sp)];
+        let writes = content.is_some();
+        rargs.extend(content);
+        let st_t = self.t_prim("I32");
+        let st = self.fresh_local();
+        let err = self.fresh_local();
+        let (rop, mt, pats, ok) = if writes {
+            let tt = self.intern(Ty::Tuple(vec![st_t, strt]));
+            let u = self.lit(Literal::Unit, sp);
+            (RtOp::HostWriteFile, tt, vec![Pattern::Bind(st), Pattern::Bind(err)], u)
+        } else {
+            let v = self.fresh_local();
+            let tt = self.intern(Ty::Tuple(vec![st_t, strt, strt]));
+            let okv = self.var(v, strt, sp);
+            (RtOp::HostReadFile, tt, vec![Pattern::Bind(st), Pattern::Bind(v), Pattern::Bind(err)], okv)
+        };
+        let call = self.rt(rop, mt, rargs, sp);
+        let body = self.io_result(sc, &res_ty, st, ok, err, path, false)?;
+        let rt = self.ety(body);
+        Ok((self.mk(rt, M::Match(call, vec![(Pattern::Tuple(pats), body)]), sp), res_ty))
+    }
+
+    /// `main`'s body under the host's file effects. When the program handles
+    /// `ReadFS` / `WriteFS` itself somewhere, a perform may or may not reach
+    /// such a handler, so the host's implementation becomes an outermost
+    /// (tail-resuming) handler around `main` instead of a direct call.
+    fn with_host_fs_handlers(&mut self, sc: &Scope, mut body: E, ret: &IrType) -> R<E> {
+        let sp = sc.sp;
+        let p = self.p;
+        for (ei, ed) in p.effects.iter().enumerate() {
+            let fs_op = match ed.name.as_str() {
+                "ReadFS" => "read_file",
+                "WriteFS" => "write_file",
+                _ => continue,
+            };
+            if !ed.host || !self.handled_effects.contains(&(ei as u32)) {
+                continue;
+            }
+            let eff = ir::EffectIdx(ei as u32);
+            let (esym, ops) = self.effect(eff, &[]).map_err(|m| self.uns(sc, m))?;
+            let mut clauses = Vec::new();
+            for (oi, o) in ed.ops.iter().enumerate() {
+                if o.name != fs_op {
+                    continue;
+                }
+                let (pts, _) = self.op_types(eff, &[], oi as u32);
+                let args: Vec<Local> = pts.iter().map(|_| self.fresh_local()).collect();
+                let content = match (args.get(1), pts.get(1)) {
+                    (Some(c), Some(ct)) => {
+                        let mt = self.tyx(sc, ct)?;
+                        let ce = self.var(*c, mt, sp);
+                        Some(self.coerce(sc, ce, ct, &IrType::String)?)
+                    }
+                    _ => None,
+                };
+                let (call, _) = self.host_fs_call(sc, eff, oi as u32, args[0], content)?;
+                let k = self.fresh_local();
+                let rt = self.tyx(sc, ret)?;
+                let resume = self.mk(rt, M::Resume(k, call, None), sp);
+                clauses.push(Clause { op: ops[oi].clone(), args, k: Some(k), shape: ResumeKind::Tail, body: resume });
+            }
+            let rt = self.tyx(sc, ret)?;
+            let rl = self.fresh_local();
+            let rv = self.var(rl, rt, sp);
+            let prompt = PromptId(self.next_prompt);
+            self.next_prompt += 1;
+            let label = Label { effect: esym, args: vec![], instance: Instance::Ambient };
+            let h = Handler { prompt, fresh: None, label, state: None, body, ret: (rl, rv), clauses, finally: None };
+            body = self.mk(rt, M::Handle(h), sp);
+        }
+        Ok(body)
     }
 
     /// An operation on a confined directory capability.
