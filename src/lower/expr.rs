@@ -545,8 +545,24 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Tuple(xs), ty, b)
             }
             ExprKind::Assert(x) => {
-                let a = self.atom(cx, x, b);
                 let msg = format!("assertion failed: {}", crate::fmt::expr_to_string(x));
+                // Law Zero: `==` on `Dict` sees insertion order. When two
+                // Dicts differ only in that order, say so.
+                if let ExprKind::Binary(BinOp::Eq, l, rhs) = &x.kind {
+                    let lt = self.ety_surface(cx, l);
+                    if self.std_head(&lt) == Some("Dict") {
+                        let la = self.atom(cx, l, b);
+                        let ra = self.atom(cx, rhs, b);
+                        let fty = Ty::Fn(vec![lt.clone(), lt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+                        let order_ok = self.std_call(cx, "dict_assert_order_ok", fty.clone(), vec![la.clone(), ra.clone()], b);
+                        let note = format!("{}\nnote: both Dicts have the same entries in a different order; use `dict::same_bindings(a, b)` or `SortedDict`", msg);
+                        self.check(cx, ContractKind::Assert, order_ok, note, e.span, b);
+                        let eq = self.std_call(cx, "dict_assert_eq", fty, vec![la, ra], b);
+                        self.check(cx, ContractKind::Assert, eq, msg, e.span, b);
+                        return Atom::Unit;
+                    }
+                }
+                let a = self.atom(cx, x, b);
                 self.check(cx, ContractKind::Assert, a, msg, e.span, b);
                 Atom::Unit
             }

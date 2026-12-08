@@ -210,7 +210,7 @@ pub enum BuiltinPred {
     Data,
 }
 
-/// `row Console = {Stdout, Stderr, Stdin}`.
+/// `alias Console = {Stdout, Stderr, Stdin}`.
 #[derive(Clone, Debug)]
 pub struct RowAliasInfo {
     pub id: RowAliasId,

@@ -416,7 +416,6 @@ impl<'r> Lowerer<'r> {
             (_, Some("Dict")) => Some(to_array(self, cx, b, "dict__entries")),
             (_, Some("SortedDict")) => Some(to_array(self, cx, b, "sorted_dict__entries")),
             (_, Some("Set")) => Some(to_array(self, cx, b, "set__to_array")),
-            (_, Some("SortedSet")) => Some(to_array(self, cx, b, "sorted_set__to_array")),
             (_, Some("List")) => Some(to_array(self, cx, b, "list__to_array")),
             _ => None,
         };
@@ -633,6 +632,7 @@ fn builtin_method_op(trait_name: &str, method: &str, t: &Ty) -> BuiltinOp {
         ("Wrapping", "wrapping_sub") => WrappingSub,
         ("Wrapping", "wrapping_mul") => WrappingMul,
         ("Concat", _) => if matches!(t, Ty::Con(TyCon::Array, _)) { ArrayConcat } else { StrConcat },
+        ("Len", _) => if matches!(t, Ty::Con(TyCon::Array, _)) { ArrayLen } else { StrByteLen },
         _ => Show,
     }
 }

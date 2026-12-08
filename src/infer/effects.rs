@@ -490,7 +490,7 @@ impl<'r> Infer<'r> {
                 self.error("E_NONHERMETIC_TEST", span, msg).hint = Some(hint);
             }
             Some(EffCtx::Prop(n)) => {
-                let msg = format!("Properties must be hermetic, but prop \"{}\" calls `{}`, which needs {}.", n, what, list);
+                let msg = format!("Properties must be hermetic, but test \"{}\" calls `{}`, which needs {}.", n, what, list);
                 self.error("E_NONHERMETIC_TEST", span, msg).hint = Some("Handle the effect inside the property.".into());
             }
             Some(EffCtx::Let(n)) => {

@@ -328,9 +328,9 @@ impl<'r> Enc<'r> {
         self.n(ops.len() as u64);
         for o in ops {
             self.attrs(&o.attrs);
-            if let Some(m) = o.modifier {
-                self.tag(m.as_str());
-            }
+            // The operation kind (`plain` / `ctl` / `multi` / `never`)
+            // decides what its handler clauses may do.
+            self.tag(o.op_mod().kind_name());
             if let Some(b) = &o.default_body {
                 self.tag("default");
                 self.block(b);

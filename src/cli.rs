@@ -40,7 +40,7 @@ commands:\n\
                                --native-only, --no-reuse, --asan and --opt <0-3> imply --native;\n\
                                --stats works on both\n\
   test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE\n\
-                               run every `test` and `prop` (seeded, shrinking, replayable);\n\
+                               run every `test`, unit and property (seeded, shrinking, replayable);\n\
                                refuses programs with unfilled `?hole`s;\n\
                                --exact matches the whole name instead of a substring\n\
   build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE\n\

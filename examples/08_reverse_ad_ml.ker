@@ -4,11 +4,13 @@
 
 type Var = Var(Int, Float)
 
+// `ctl`: each clause runs the backward pass *after* `resume` returns, so
+// these are control operations, not call-like ones.
 effect RevAD {
-  vadd(a: Var, b: Var) -> Var
-  vsub(a: Var, b: Var) -> Var
-  vmul(a: Var, b: Var) -> Var
-  vrelu(a: Var) -> Var
+  ctl vadd(a: Var, b: Var) -> Var
+  ctl vsub(a: Var, b: Var) -> Var
+  ctl vmul(a: Var, b: Var) -> Var
+  ctl vrelu(a: Var) -> Var
 }
 
 fn add_grad(g: Dict[Int, Float], id: Int, delta: Float) -> Dict[Int, Float] {

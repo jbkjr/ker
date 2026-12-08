@@ -531,7 +531,7 @@ fn format_loc(sources: &SourceMap, source: SourceId, span: Span) -> String {
 fn is_on_builtin(name: &str, module: Option<&str>) -> bool {
     match (module, name) {
         (Some("array"), "sum" | "dot" | "scale" | "range" | "sort") => true,
-        (Some("dict" | "sorted_dict" | "set" | "sorted_set"), "from_array" | "keys" | "values" | "entries" | "range") => true,
+        (Some("dict" | "sorted_dict" | "set"), "from_array" | "keys" | "values" | "entries" | "range") => true,
         (Some("str"), "slice" | "chars" | "char_len" | "split" | "join" | "trim" | "contains" | "starts_with" | "ends_with" | "parse_int" | "parse_float") => true,
         (_, "map" | "filter" | "fold" | "reduce" | "sum" | "dot" | "scale" | "sort" | "reverse" | "to_array" | "to_list" | "concat" | "join" | "chars" | "char_len" | "char_count" | "slice") => true,
         _ => false,
@@ -652,8 +652,9 @@ fn is_o1_comparable_ty(
 }
 
 /// Is `ty` statically guaranteed reflexive for `==` / `<=` / `>=`?
-/// Excludes `Float`/`F32`, type variables, containers/fields containing them,
-/// recursive ADTs, and any type with a hand-written `Eq`/`Ord` impl.
+/// `Float`/`F32` are (Law Zero: the total order makes `NaN == NaN`).
+/// Excludes type variables, containers/fields containing them, recursive
+/// ADTs, and any type with a hand-written `Eq`/`Ord` impl.
 fn is_reflexive_ty(
     r: &Resolved,
     typed: &Typed,
@@ -678,8 +679,10 @@ fn is_reflexive_ty(
             | TyCon::Char
             | TyCon::Unit
             | TyCon::Bytes
+            | TyCon::Float
+            | TyCon::F32
             | TyCon::Never => true,
-            TyCon::Float | TyCon::F32 | TyCon::Cont | TyCon::Cap(_) => false,
+            TyCon::Cont | TyCon::Cap(_) => false,
             TyCon::Array => args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting)),
             TyCon::Adt(tid) => {
                 if let Some(tr) = tr_id {
@@ -690,7 +693,7 @@ fn is_reflexive_ty(
                 let tinfo = r.ty(*tid);
                 if tinfo.module == r.std_module && tinfo.ctors.is_empty() {
                     return match tinfo.name.as_str() {
-                        "Dict" | "SortedDict" | "Set" | "SortedSet" => {
+                        "Dict" | "SortedDict" | "Set" => {
                             args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting))
                         }
                         "Error" | "IoError" | "Range" => true,
@@ -744,6 +747,27 @@ fn is_higher_order_call(r: &Resolved, typed: &Typed, local_fns: &HashMap<NodeId,
 
 /// Operand type of a comparison operator or a call to a std comparison helper,
 /// builtin `cmp`, or `Eq`/`Ord` trait method.
+/// `len(x)` through the `std` `Len` trait on a built-in collection (an
+/// `Array`, `String`, `Bytes` or a `std` collection type): a non-negative
+/// count that never traps. A user `Len` impl, or a receiver whose type is
+/// still a variable, is unknown code.
+pub(crate) fn is_builtin_len_call(r: &Resolved, typed: &Typed, tr: crate::resolve::TraitId, arg: Option<&Expr>) -> bool {
+    let t = r.trait_(tr);
+    if t.name != "Len" || !r.modules[t.module].is_std() {
+        return false;
+    }
+    let Some(ty) = arg.and_then(|a| typed.expr_types.get(&a.id)) else {
+        return false;
+    };
+    match typed.subst.zonk(ty) {
+        crate::types::Ty::Con(crate::types::TyCon::Array | crate::types::TyCon::String | crate::types::TyCon::Bytes, _) => true,
+        crate::types::Ty::Con(crate::types::TyCon::Adt(tid), _) => {
+            r.modules[r.ty(tid).module].is_std() && matches!(r.ty(tid).name.as_str(), "List" | "Dict" | "SortedDict" | "Set" | "Range")
+        }
+        _ => false,
+    }
+}
+
 fn compare_call_arg_ty<'a>(r: &Resolved, typed: &'a Typed, e: &Expr) -> Option<&'a crate::types::Ty> {
     let is_cmp_builtin = |b: crate::resolve::BuiltinId| {
         let bi = &r.builtins[b.index()];
@@ -1343,9 +1367,9 @@ impl<'r> Prover<'r> {
             ExprKind::Bool(true) => Some("it is literally `true`"),
             ExprKind::Unary(UnOp::Not, inner) if matches!(unwrap_trivial(inner).kind, ExprKind::Bool(false)) => Some("`not false` is always `true`"),
             ExprKind::Binary(op @ (BinOp::Eq | BinOp::Le | BinOp::Ge), a, b) if same_pure_atom(self.r, a, b) => {
-                // Only warn when the operand's type is statically known reflexive:
-                // excludes `Float`/`F32`, containers of floats, type variables, and
-                // any type with a custom `Eq`/`Ord` impl.
+                // Only warn when the operand's type is statically known reflexive
+                // (`Float`/`F32` included under Law Zero): excludes type
+                // variables and any type with a custom `Eq`/`Ord` impl.
                 let tr_id = self.r.trait_named(if *op == BinOp::Eq { "Eq" } else { "Ord" });
                 let reflexive = self.typed.expr_types.get(&a.id).is_some_and(|t| {
                     is_reflexive_ty(self.r, self.typed, tr_id, t, &mut HashSet::new())
@@ -2096,6 +2120,9 @@ impl<'r> Prover<'r> {
                 builtin(name, module, &vals)
             }
             Some(ValueRef::Ctor(_)) => AV::Top,
+            Some(ValueRef::Method(tr, _)) if is_builtin_len_call(self.r, self.typed, tr, args.first().copied()) => {
+                AV::Int(Iv { lo: Some(0), hi: None })
+            }
             Some(ValueRef::Def(d)) if matches!(self.r.def(d).kind, DefKind::Fn) => {
                 let Some(f) = self.r.fn_decl(d) else {
                     self.trap = true;
@@ -2227,7 +2254,7 @@ fn builtin(name: &str, module: Option<&str>, vals: &[AV]) -> AV {
     let iv = |i: usize| vals.get(i).map(|v| v.iv()).unwrap_or(Iv::TOP);
     let nonneg = AV::Int(Iv { lo: Some(0), hi: None });
     match (module, name) {
-        (None, "len") | (None, "str_len") | (Some(_), "len") => nonneg,
+        (None, "str_len") | (Some(_), "len") => nonneg,
         (None, "abs_int") => {
             let a = iv(0);
             match a.lo {
@@ -2260,14 +2287,14 @@ fn builtin(name: &str, module: Option<&str>, vals: &[AV]) -> AV {
         }
         // Review S4: a constant division that traps (`/ 0`, `MIN / -1`) has
         // no value; never fold it to a number.
-        (None, "quot") => match (iv(0), iv(1)) {
+        (Some("int"), "quot") => match (iv(0), iv(1)) {
             (a, b) if a.lo.is_some() && a.lo == a.hi && b.lo.is_some() && b.lo == b.hi => match a.lo.unwrap().checked_div(b.lo.unwrap()) {
                 Some(q) => AV::Int(Iv::konst(q)),
                 None => AV::Top,
             },
             _ => AV::Top,
         },
-        (None, "rem") => match iv(1) {
+        (Some("int"), "rem") => match iv(1) {
             b if b.lo.is_some() && b.lo == b.hi && b.lo != Some(0) => {
                 // Review S2: |rem(a, b)| <= |b| - 1, computed without
                 // overflow (|i64::MIN| - 1 is i64::MAX).
@@ -2312,11 +2339,14 @@ fn builtin_may_trap(name: &str, module: Option<&str>, vals: &[AV]) -> bool {
         let (lo, hi) = bounds(i);
         lo <= x as i128 && x as i128 <= hi
     };
+    if module == Some("int") && matches!(name, "quot" | "rem") {
+        return may_be(iv(1), 0) || (may_be(iv(0), i64::MIN) && may_be(iv(1), -1));
+    }
     if let Some(m) = module {
         return !matches!(
             (m, name),
             (
-                "dict" | "sorted_dict" | "set" | "sorted_set",
+                "dict" | "sorted_dict" | "set",
                 "empty" | "len" | "get" | "get_or" | "insert" | "remove" | "contains" | "keys" | "values" | "entries" | "min_entry" | "max_entry" | "range"
             ) | (
                 "str",
@@ -2325,7 +2355,7 @@ fn builtin_may_trap(name: &str, module: Option<&str>, vals: &[AV]) -> bool {
         );
     }
     match name {
-        "quot" | "rem" | "floor_div" | "floor_mod" => may_be(iv(1), 0) || (may_be(iv(0), i64::MIN) && may_be(iv(1), -1)),
+        "floor_div" => may_be(iv(1), 0) || (may_be(iv(0), i64::MIN) && may_be(iv(1), -1)),
         "bit_shl" | "bit_shr" => {
             let (lo, hi) = bounds(iv(1));
             lo < 0 || hi > 63

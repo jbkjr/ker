@@ -23,6 +23,9 @@ fn renamed_name_hint(qual: &[&str], name: &str) -> Option<(String, Option<String
             None,
         ));
     }
+    if qual == ["sorted_set"] {
+        return to(&format!("set::{}", name), "`std::sorted_set` was merged into `std::set`: `Set` is now the one canonical sorted set.");
+    }
     if matches!(qual, ["dict"] | ["sorted_dict"]) && name == "find_or" {
         return to(&format!("{}::get_or", qual[0]), "`find_or` was renamed `get_or`.");
     }
@@ -51,6 +54,30 @@ fn renamed_name_hint(qual: &[&str], name: &str) -> Option<(String, Option<String
         "items" => to("dict::entries", "A dict's key/value pairs are `dict::entries(d)`."),
         "set" => Some(("`set(xs, i, v)` was removed: on a `var`, write `xs[i] = v`.".into(), None)),
         "dot" | "scale" => to(&format!("array::{}", name), &format!("`{}` moved to `array::{}` (it is no longer in the bare prelude).", name, name)),
+        "quot" | "rem" => to(
+            &format!("int::{}", name),
+            &format!("`{}` moved to `std::int` (it is no longer in the bare prelude; or `use std::int::{{{}}}`).", name, name),
+        ),
+        "floor_mod" => to("%", "`floor_mod` was removed: `%` is floored modulo (`a % b`, the sign of the divisor)."),
+        "Cons" | "Nil" => Some((LIST_HINT.into(), None)),
+        _ => None,
+    }
+}
+
+/// Where `List`, `Cons` and `Nil` went (Tool-of-Thought v0.2a).
+const LIST_HINT: &str = "`List`, `Cons` and `Nil` live in `std::list`: add `use std::list::{List, Cons, Nil}` (or use an `Array` for a Python-style list).";
+
+/// A hint for a type name that moved or was merged away.
+fn renamed_type_hint(path: &Path) -> Option<(String, Option<String>)> {
+    if !path.qual.is_empty() {
+        return None;
+    }
+    match path.name.as_str() {
+        "Map" => Some(("`Map` was removed: use `Dict[k, v]` (insertion-ordered) or `SortedDict[k, v]` (key-ordered).".into(), None)),
+        "dict" => Some(("Ker spells the type `Dict[k, v]`.".into(), None)),
+        "list" => Some(("Ker spells the types `Array[a]` (contiguous) and `List[a]` (linked, from `std::list`).".into(), None)),
+        "List" => Some((LIST_HINT.into(), None)),
+        "SortedSet" => Some(("`SortedSet` was merged into `Set`: `Set` is now the one canonical sorted set. Use `Set`.".into(), Some("Set".into()))),
         _ => None,
     }
 }
@@ -121,7 +148,7 @@ struct Walker<'a> {
     def: DefId,
     locals: Vec<(String, NodeId)>,
     resume: Vec<NodeId>,
-    /// Parallel to `resume`: whether the clause handles an `abort` operation.
+    /// Parallel to `resume`: whether the clause handles a `-> Never` operation.
     resume_abort: Vec<bool>,
     /// Binders of `result` in `ensures` clauses.
     result_ids: HashSet<NodeId>,
@@ -692,13 +719,18 @@ impl Walker<'_> {
                         let sugg = suggest(&path.name, names.iter());
                         let msg = format!("I can't find a type named `{}`.", path.to_text());
                         let d = self.err("E_UNKNOWN_TYPE", *span, msg);
-                        if path.qual.is_empty() && matches!(path.name.as_str(), "Map" | "dict" | "list") {
-                            d.hint = Some(match path.name.as_str() {
-                                "Map" => "`Map` was removed: use `Dict[k, v]` (insertion-ordered) or `SortedDict[k, v]` (key-ordered).",
-                                "dict" => "Ker spells the type `Dict[k, v]`.",
-                                _ => "Ker spells the types `Array[a]` (contiguous) and `List[a]` (linked).",
+                        if let Some((hint, replacement)) = renamed_type_hint(path) {
+                            d.hint = Some(hint);
+                            if let Some(r) = replacement {
+                                d.repairs.push(crate::diag::RepairEdit {
+                                    description: format!("use `{}`", r),
+                                    start: path.span.start,
+                                    end: path.span.end,
+                                    replacement: r,
+                                    required_digest: String::new(),
+                                    applicability: "maybe-incorrect".into(),
+                                });
                             }
-                            .into());
                         } else if let Some(s) = sugg {
                             d.hint = Some(format!("Did you mean `{}`?", s));
                             d.repairs.push(crate::diag::RepairEdit {
@@ -1223,8 +1255,8 @@ impl Walker<'_> {
             ExprKind::Resume(args) => {
                 match self.resume.last() {
                     Some(_) if self.resume_abort.last() == Some(&true) => {
-                        self.err("E_RESUME_IN_ABORT", e.span, "This clause handles an `abort` operation, which never resumes, so it can't call `resume`.".into())
-                            .hint = Some("Return the handler's result directly, or omit `abort` on the operation if it should resume.".into());
+                        self.err("E_RESUME_IN_ABORT", e.span, "This clause handles an operation returning `Never`, which never resumes, so it can't call `resume`.".into())
+                            .hint = Some("Return the handler's result directly, or give the operation a real result type (not `-> Never`) if it should resume.".into());
                     }
                     Some(b) => {
                         self.out.resume_of.insert(e.id, *b);
@@ -1325,7 +1357,7 @@ impl Walker<'_> {
             for p in &c.params {
                 self.pat(p);
             }
-            // An `abort` operation never resumes: its clause has no
+            // A `-> Never` operation never resumes: its clause has no
             // continuation to call.
             let abort = self.out.clause_op.get(&c.resume_id).is_some_and(|o| self.r.op(*o).sig.op_mod() == OpMod::Abort);
             if !abort {
@@ -1435,7 +1467,10 @@ impl Walker<'_> {
                         let sugg = suggest(&path.name, names.iter());
                         let msg = format!("I can't find a constructor named `{}`.", path.to_text());
                         let d = self.err("E_UNBOUND", path.span, msg);
-                        if let Some(s) = sugg {
+                        let quals: Vec<&str> = path.qual.iter().map(String::as_str).collect();
+                        if let Some((hint, _)) = renamed_name_hint(&quals, &path.name) {
+                            d.hint = Some(hint);
+                        } else if let Some(s) = sugg {
                             d.hint = Some(format!("Did you mean `{}`?", s));
                         }
                     }

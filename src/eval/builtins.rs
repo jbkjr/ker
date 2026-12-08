@@ -182,14 +182,14 @@ impl<'p, 'h> Machine<'p, 'h> {
             IntQuot => {
                 let (x, y) = (self.int(&a)?, self.int(&b)?);
                 if y == 0 {
-                    return Err(self.div_zero(format!("quot({}, 0)", x)));
+                    return Err(self.div_zero(format!("int::quot({}, 0)", x)));
                 }
-                self.checked(x.checked_div(y), || format!("quot({}, {})", x, y))?
+                self.checked(x.checked_div(y), || format!("int::quot({}, {})", x, y))?
             }
             IntRem => {
                 let (x, y) = (self.int(&a)?, self.int(&b)?);
                 if y == 0 {
-                    return Err(self.div_zero(format!("rem({}, 0)", x)));
+                    return Err(self.div_zero(format!("int::rem({}, 0)", x)));
                 }
                 Value::Int(x.wrapping_rem(y))
             }

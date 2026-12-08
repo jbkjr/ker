@@ -9,7 +9,7 @@
 //! also run under `--asan`.
 //!
 //! Sections: the flagship examples; hand-written edge cases (Float `Show`
-//! against Rust's `{:?}`, `rem(i64::MIN, -1)`, nested same-effect handlers,
+//! against Rust's `{:?}`, `int::rem(i64::MIN, -1)`, nested same-effect handlers,
 //! return clauses, aborts with live heap values, UTF-8 slicing, map/array
 //! comparison, traps); and a seeded generator of pure and stateful-effect
 //! programs.
@@ -199,7 +199,7 @@ fn float_show_matches_rust_debug_on_both_back_ends() {
 #[test]
 fn integer_edge_cases_agree() {
     let dir = TempDir::new("ints");
-    let src = "fn main() -> Unit ! {Console} {\n  let min = -9223372036854775807 - 1;\n  println(show(rem(min, -1)));\n  println(show(rem(min, -1) == 0));\n  println(show(quot(-7, 2)));\n  println(show(rem(-7, 2)));\n  println(show(rem(7, -2)));\n  println(show(min));\n  println(show(wrapping_add(9223372036854775807, 1)));\n  println(show(wrapping_mul(min, -1)));\n  println(show(bit_shr(-1, 60)))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  let min = -9223372036854775807 - 1;\n  println(show(int::rem(min, -1)));\n  println(show(int::rem(min, -1) == 0));\n  println(show(int::quot(-7, 2)));\n  println(show(int::rem(-7, 2)));\n  println(show(int::rem(7, -2)));\n  println(show(min));\n  println(show(wrapping_add(9223372036854775807, 1)));\n  println(show(wrapping_mul(min, -1)));\n  println(show(bit_shr(-1, 60)))\n}\n";
     let (out, ending) = parity_src(&dir, "ints", src, false);
     assert_eq!(ending, Ending::Exit0);
     assert_eq!(out, "0\ntrue\n-3\n-1\n1\n-9223372036854775808\n-9223372036854775808\n-9223372036854775808\n15\n");
@@ -239,9 +239,9 @@ fn main() -> Unit ! {Console} {\n  println(show(count(fn() { tick(); tick(); pri
 #[test]
 fn aborting_handlers_release_live_heap_values() {
     let dir = TempDir::new("abort");
-    let src = "effect Fail {\n  fail(msg: String) -> a,\n}\n\n\
+    let src = "effect Fail {\n  fail(msg: String) -> Never,\n}\n\n\
 fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {\n  handle body() {\n    return(x) => Ok(x),\n    fail(msg) => Err(msg),\n  }\n}\n\n\
-fn work(n: Int) -> Int ! {Fail} {\n  let xs = range(0, n);\n  let label = \"items:\" ++ show(len(xs));\n  let ys = map(xs, fn(x) { show(x) ++ label });\n  if n > 3 { fail(\"too many: \" ++ show(len(ys))) } else { len(ys) }\n}\n\n\
+fn work(n: Int) -> Int ! {Fail} {\n  let xs = range(0, n);\n  let label = \"items:\" ++ show(len(xs));\n  let ys = xs.map(fn(x) { show(x) ++ label });\n  if n > 3 { fail(\"too many: \" ++ show(len(ys))) } else { len(ys) }\n}\n\n\
 fn main() -> Unit ! {Console} {\n  println(show(attempt(fn() { work(2) })));\n  println(show(attempt(fn() { work(10) })));\n  println(show(attempt(fn() { let big = to_array(range(0, 100)); let s = show(big); if str::char_len(s) > 5 { fail(str::slice(s, 0, 5)) } else { 0 } })));\n  let kept = [\"a\", \"b\"];\n  println(show(attempt(fn() { let more = push(kept, \"c\"); fail(show(more)) })));\n  println(show(kept))\n}\n";
     let (out, ending) = parity_src(&dir, "abort", src, true);
     assert_eq!(ending, Ending::Exit0);
@@ -263,7 +263,7 @@ fn sorted_dict_and_array_equality_and_ordering_agree() {
     let src = "fn main() -> Unit ! {Console} {\n  let a = sorted_dict::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")]);\n  let b = sorted_dict::insert(sorted_dict::insert(sorted_dict::insert(sorted_dict::empty(), 1, \"a\"), 2, \"b\"), 3, \"c\");\n  println(show(sorted_dict::entries(a)));\n  println(show(a == b));\n  println(show(a < sorted_dict::insert(b, 4, \"d\")));\n  println(show(sorted_dict::insert(b, 0, \"z\") < a));\n  println(show(sorted_dict::insert(a, 2, \"q\") == b));\n  println(show([1, 2, 3] == [1, 2, 3]));\n  println(show([1, 2] < [1, 2, 0]));\n  println(show([2] > [1, 9, 9]));\n  println(show(\"abc\" < \"abd\"));\n  println(show(\"é\" > \"z\"));\n  println(show((\"x\", 1.5) < (\"x\", 2.0)));\n  println(show({x: 1, y: 2} == {y: 2, x: 1}));\n  println(show([0.0 / 0.0] == [0.0 / 0.0]));\n  println(show(sorted_dict::get(a, 2)));\n  println(show(sorted_dict::get(a, 9)))\n}\n";
     let (out, ending) = parity_src(&dir, "compare", src, true);
     assert_eq!(ending, Ending::Exit0);
-    assert_eq!(out, "[(1, \"a\"), (2, \"b\"), (3, \"c\")]\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nSome(\"b\")\nNone\n");
+    assert_eq!(out, "[(1, \"a\"), (2, \"b\"), (3, \"c\")]\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nSome(\"b\")\nNone\n");
 }
 
 #[test]
@@ -272,8 +272,8 @@ fn traps_agree_on_category_and_prior_output() {
     let cases = [
         ("overflow", "  println(show(9223372036854775807 + 1))", "arithmetic"),
         ("mul_overflow", "  let big = 3037000500;\n  println(show(big * big))", "arithmetic"),
-        ("div_zero", "  let z = 0;\n  println(show(quot(7, z)))", "arithmetic"),
-        ("rem_zero", "  let z = 0;\n  println(show(rem(7, z)))", "arithmetic"),
+        ("div_zero", "  let z = 0;\n  println(show(int::quot(7, z)))", "arithmetic"),
+        ("rem_zero", "  let z = 0;\n  println(show(int::rem(7, z)))", "arithmetic"),
         ("oob", "  let xs = [1, 2, 3];\n  println(show(xs[5]))", "bounds"),
         ("negative_index", "  let xs = [1, 2, 3];\n  println(show(xs[0 - 1]))", "bounds"),
         ("slice", "  println(str::slice(\"héllo\", 2, 9))", "bounds"),
@@ -290,7 +290,7 @@ fn traps_agree_on_category_and_prior_output() {
             });
         }
     });
-    let src = "fn need(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(need(2)));\n  let n = rem(str::char_len(\"abc\") * 7, 5) - 2;\n  println(show(need(n)))\n}\n";
+    let src = "fn need(x: Int) -> Int\n  requires x > 0\n{\n  x\n}\n\nfn main() -> Unit ! {Console} {\n  println(show(need(2)));\n  let n = int::rem(str::char_len(\"abc\") * 7, 5) - 2;\n  println(show(need(n)))\n}\n";
     let (out, ending) = parity_src(&dir, "contract", src, false);
     assert_eq!((out.as_str(), ending), ("2\n", Ending::Trap("contract:requires".into())));
 }
@@ -351,8 +351,8 @@ impl Rng {
             0 | 1 => format!("({} + {})", self.int(vars, d), self.int(vars, d)),
             2 => format!("({} - {})", self.int(vars, d), self.int(vars, d)),
             3 => format!("({} * {})", self.int(vars, d), self.lit(-9, 9)),
-            4 => format!("rem({}, {})", self.int(vars, d), self.nonzero(9)),
-            5 => format!("quot({}, {})", self.int(vars, d), self.nonzero(9)),
+            4 => format!("int::rem({}, {})", self.int(vars, d), self.nonzero(9)),
+            5 => format!("int::quot({}, {})", self.int(vars, d), self.nonzero(9)),
             6 => format!("(if {} {{ {} }} else {{ {} }})", self.boolean(vars, d), self.int(vars, d), self.int(vars, d)),
             7 => format!("max({}, {})", self.int(vars, d), self.int(vars, d)),
             8 => format!("min({}, {})", self.int(vars, d), self.int(vars, d)),
@@ -402,7 +402,7 @@ fn pure_program(rng: &mut Rng) -> String {
     s.push_str(&format!("fn h1(x: Int, y: Int) -> Int {{\n  {}\n}}\n\n", rng.int(&xy, 3)));
     s.push_str(&format!("fn h2(x: Int) -> Float {{\n  {}\n}}\n\n", rng.float(&vars(&["x"]), 3)));
     s.push_str(&format!(
-        "fn steps(i: Int, acc: Int) -> Int\n  decreases i\n{{\n  if i <= 0 {{ acc }} else {{ steps(i - 1, rem({}, 100003)) }}\n}}\n\n",
+        "fn steps(i: Int, acc: Int) -> Int\n  decreases i\n{{\n  if i <= 0 {{ acc }} else {{ steps(i - 1, int::rem({}, 100003)) }}\n}}\n\n",
         rng.int(&vars(&["i", "acc"]), 2)
     ));
     s.push_str("fn main() -> Unit ! {Console} {\n");
@@ -416,10 +416,10 @@ fn pure_program(rng: &mut Rng) -> String {
     s.push_str(&format!("  println(show(h2({})));\n", rng.int(&vars(&["a", "b"]), 2)));
     s.push_str("  println(show(ys));\n");
     s.push_str(&format!("  println(show(filter(ys, fn(v) {{ {} }})));\n", rng.boolean(&vars(&["v", "a"]), 2)));
-    s.push_str(&format!("  println(show(fold(ys, {}, fn(acc, v) {{ rem({}, 1000003) }})));\n", rng.lit(-5, 5), rng.int(&vars(&["acc", "v", "a"]), 2)));
+    s.push_str(&format!("  println(show(fold(ys, {}, fn(acc, v) {{ int::rem({}, 1000003) }})));\n", rng.lit(-5, 5), rng.int(&vars(&["acc", "v", "a"]), 2)));
     s.push_str(&format!("  println(show(steps({}, a)));\n", rng.range(0, 12)));
     s.push_str("  println(show((a, h2(a), \"s\" ++ show(b))));\n");
-    s.push_str(&format!("  let m = sorted_dict::from_array(map(xs, fn(v) {{ (rem({}, 5), show(v)) }}));\n", rng.int(&vars(&["v", "a"]), 2)));
+    s.push_str(&format!("  let m = sorted_dict::from_array(map(xs, fn(v) {{ (int::rem({}, 5), show(v)) }}));\n", rng.int(&vars(&["v", "a"]), 2)));
     s.push_str("  println(show(sorted_dict::entries(m)));\n");
     s.push_str(&format!("  println(show(sorted_dict::get(m, {})));\n", rng.range(-4, 4)));
     s.push_str(&format!("  println(show(ys == map(xs, fn(v) {{ {} }})));\n", rng.int(&vars(&["a", "v"]), 1)));
@@ -429,10 +429,10 @@ fn pure_program(rng: &mut Rng) -> String {
     s
 }
 
-const STATE_PRELUDE: &str = "effect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\neffect Fail {\n  fail(msg: String) -> a,\n}\n\n\
+const STATE_PRELUDE: &str = "effect State {\n  get() -> Int,\n  put(v: Int) -> Unit,\n}\n\neffect Fail {\n  fail(msg: String) -> Never,\n}\n\n\
 fn run_state(s0: Int, body: () -> a ! {State | e}) -> (a, Int) ! e {\n  handle body() state s = s0 {\n    return(x) => (x, s),\n    get() => resume(s),\n    put(v) => {\n      s = v\n      resume()\n    }\n  }\n}\n\n\
 fn attempt(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {\n  handle body() {\n    return(x) => Ok(x),\n    fail(msg) => Err(msg),\n  }\n}\n\n\
-fn bump(k: Int) -> Int ! {State} {\n  put(rem(get() + k, 1000003));\n  get()\n}\n\n";
+fn bump(k: Int) -> Int ! {State} {\n  put(int::rem(get() + k, 1000003));\n  get()\n}\n\n";
 
 /// Statements of a `run_state` body; `vars` grows with each `let`.
 fn state_stmts(rng: &mut Rng, vars: &mut Vec<String>, n: usize, out: &mut String, indent: &str) {
@@ -443,7 +443,7 @@ fn state_stmts(rng: &mut Rng, vars: &mut Vec<String>, n: usize, out: &mut String
                 out.push_str(&format!("{}let {} = get();\n", indent, v));
                 vars.push(v);
             }
-            1 | 2 => out.push_str(&format!("{}put(rem({}, 1000003));\n", indent, rng.int(vars, 2))),
+            1 | 2 => out.push_str(&format!("{}put(int::rem({}, 1000003));\n", indent, rng.int(vars, 2))),
             3 => out.push_str(&format!("{}println(\"s=\" ++ show(get()));\n", indent)),
             4 => out.push_str(&format!("{}if {} {{ put({}) }};\n", indent, rng.boolean(vars, 1), rng.int(vars, 2))),
             _ => out.push_str(&format!("{}println(show(bump({})));\n", indent, rng.int(vars, 1))),
@@ -473,12 +473,12 @@ fn stateful_program(rng: &mut Rng) -> String {
     s.push_str(&format!("      show({})\n    }})\n  }});\n  println(show(r2));\n", rng.int(&vs, 2)));
     // 3. An effectful lambda through fold and map.
     s.push_str(&format!(
-        "  let r3 = run_state({}, fn() {{ fold(range(0, {}), 0, fn(acc, v) {{ rem(acc + bump({}), 1000003) }}) }});\n  println(show(r3));\n",
+        "  let r3 = run_state({}, fn() {{ fold(range(0, {}), 0, fn(acc, v) {{ int::rem(acc + bump({}), 1000003) }}) }});\n  println(show(r3));\n",
         rng.lit(-10, 10),
         rng.range(0, 7),
         rng.int(&vars(&["v", "acc"]), 1)
     ));
-    s.push_str(&format!("  let r4 = run_state({}, fn() {{ map(range(0, {}), fn(v) {{ bump(v) * 2 }}) }});\n  println(show(r4))\n", rng.lit(0, 9), rng.range(0, 5)));
+    s.push_str(&format!("  let r4 = run_state({}, fn() {{ range(0, {}).map(fn(v) {{ bump(v) * 2 }}) }});\n  println(show(r4))\n", rng.lit(0, 9), rng.range(0, 5)));
     s.push_str("}\n");
     s
 }

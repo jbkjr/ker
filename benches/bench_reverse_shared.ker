@@ -1,6 +1,7 @@
 // Benchmark 2 (Gate 2a): Fully shared/aliased list reversal (N = 10,000).
 // Both `xs` and `rev` are read after reversal.
 // Target: ZERO reuses of input cells, N fresh cons allocations, both checksums verified.
+use std::list::{List, Cons, Nil}
 
 fn build_list(n: Int, acc: List[Int]) -> List[Int]
   decreases n

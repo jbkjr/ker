@@ -341,7 +341,7 @@ fn return_clause_transforms_the_result_with_handler_state() {
 
 #[test]
 fn abort_handler_discards_the_continuation() {
-    let src = "effect Abort {\n  abort(msg: String) -> a,\n}\n\n\
+    let src = "effect Abort {\n  abort(msg: String) -> Never,\n}\n\n\
                fn catch(body: () -> Int ! {Abort, Console}) -> Result[Int, String] ! {Console} {\n  handle body() {\n    return(x) => Ok(x),\n    abort(m) => Err(m),\n  }\n}\n\n\
                fn main() -> (Result[Int, String], Result[Int, String]) ! {Console} {\n  let failed = catch(fn() {\n    println(\"before\");\n    let x = 1 + abort(\"stop\");\n    println(\"after\");\n    x\n  });\n  let fine = catch(fn() { 41 + 1 });\n  (failed, fine)\n}\n";
     let ran = run(src).unwrap();
@@ -380,7 +380,8 @@ fn deep_recursion_and_long_tail_loops_do_not_overflow() {
 #[test]
 fn show_compare_and_dict_get_follow_the_design() {
     let src = "fn main() -> (String, Bool, Bool, Bool, Option[String], Option[String], String) {\n  let m = [1: \"a\", 2: \"b\"];\n  let nan = 0.0 / 0.0;\n  (\n    show(0.1 + 0.2),\n    nan == nan,\n    [1, 2] < [1, 3],\n    Some(3) == Some(3),\n    m.get(2),\n    dict::get(m, 9),\n    show([Some(1.0), None]),\n  )\n}\n";
-    assert_eq!(value(src), "(\"0.30000000000000004\", false, true, true, Some(\"b\"), None, \"[Some(1.0), None]\")");
+    // Law Zero: `==` on Float is the total order, so `nan == nan`.
+    assert_eq!(value(src), "(\"0.30000000000000004\", true, true, true, Some(\"b\"), None, \"[Some(1.0), None]\")");
 }
 
 #[test]
@@ -408,9 +409,9 @@ fn builtin_traps_have_the_shared_categories_and_codes() {
         ("ident(9223372036854775807) + 1", "arithmetic", "E_TRAP_OVERFLOW"),
         ("ident(0 - 9223372036854775807) - 2", "arithmetic", "E_TRAP_OVERFLOW"),
         ("ident(4611686018427387904) * 2", "arithmetic", "E_TRAP_OVERFLOW"),
-        ("quot(ident(0 - 9223372036854775807) - 1, ident(0 - 1))", "arithmetic", "E_TRAP_OVERFLOW"),
-        ("quot(1, ident(0))", "arithmetic", "E_TRAP_DIV_ZERO"),
-        ("rem(1, ident(0))", "arithmetic", "E_TRAP_DIV_ZERO"),
+        ("int::quot(ident(0 - 9223372036854775807) - 1, ident(0 - 1))", "arithmetic", "E_TRAP_OVERFLOW"),
+        ("int::quot(1, ident(0))", "arithmetic", "E_TRAP_DIV_ZERO"),
+        ("int::rem(1, ident(0))", "arithmetic", "E_TRAP_DIV_ZERO"),
         ("bit_shl(1, ident(64))", "bounds", "E_TRAP_SHIFT"),
         ("[1, 2, 3][ident(99)]", "bounds", "E_TRAP_BOUNDS"),
         ("to_int(fident(0.0) / fident(0.0))", "conversion", "E_TRAP_CONVERSION"),
@@ -422,7 +423,7 @@ fn builtin_traps_have_the_shared_categories_and_codes() {
         assert!(e.span.is_some(), "{}: trap has no source span", expr);
     }
     // In range, the same operations are fine.
-    let ok = format!("{}fn main() -> (Int, Int, Int, Int) {{\n  (ident(9223372036854775806) + 1, quot(7, ident(2)), rem(7, ident(2)), bit_shl(1, ident(63)))\n}}\n", IDENT);
+    let ok = format!("{}fn main() -> (Int, Int, Int, Int) {{\n  (ident(9223372036854775806) + 1, int::quot(7, ident(2)), int::rem(7, ident(2)), bit_shl(1, ident(63)))\n}}\n", IDENT);
     assert_eq!(value(&ok), "(9223372036854775807, 3, 1, -9223372036854775808)");
 }
 
@@ -472,12 +473,12 @@ fn runtime_trap_renders_plain_english_with_a_snippet_through_the_cli() {
 // ---------------------------------------------------------------------------
 // Property tests: generation, shrinking, replay
 
-const FALSE_PROPS: &str = "prop \"all small\" (n: Int) {\n  n < 10\n}\n\n\
-prop \"short arrays\" (xs: Array[Int]) {\n  len(xs) < 3\n}\n\n\
-prop \"no big pairs\" (a: Int, b: Int) {\n  a + b < 50\n}\n\n\
+const FALSE_PROPS: &str = "test \"all small\" (n: Int) {\n  n < 10\n}\n\n\
+test \"short arrays\" (xs: Array[Int]) {\n  len(xs) < 3\n}\n\n\
+test \"no big pairs\" (a: Int, b: Int) {\n  a + b < 50\n}\n\n\
 type Tree = Leaf | Node(Tree, Int, Tree)\n\n\
 fn size(t: Tree) -> Int {\n  match t {\n    Leaf => 0,\n    Node(l, _, r) => size(l) + 1 + size(r),\n  }\n}\n\n\
-prop \"trees are tiny\" (t: Tree) {\n  size(t) < 2\n}\n";
+test \"trees are tiny\" (t: Tree) {\n  size(t) < 2\n}\n";
 
 #[test]
 fn false_props_shrink_to_minimal_counterexamples() {
@@ -590,10 +591,10 @@ fn passing_tests_report_ok_json_and_human_text() {
     let j = json_of(&o);
     assert_eq!(jint(&j, "schema_version"), 1);
     assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(jint(&j, "passed"), 2);
+    assert_eq!(jint(&j, "passed"), 3);
     let tests = jarr(&j, "tests");
-    assert_eq!(jstr(&tests[1], "kind"), "prop");
-    assert_eq!(jint(&tests[1], "samples"), 100);
+    assert_eq!(jstr(&tests[2], "kind"), "prop");
+    assert_eq!(jint(&tests[2], "samples"), 100);
     let o = ker(&["test", "--seed", "9", "examples/05_reverse_fbip.ker"]);
     assert_eq!(code(&o), 0);
     assert!(stdout(&o).contains("(seed 9, 100 samples per prop)"), "{}", stdout(&o));
@@ -614,7 +615,7 @@ fn check_json_repair_applies_once_and_refuses_a_stale_digest() {
     assert_eq!(j.get("ok"), Some(&Json::Bool(false)));
     let d = &jarr(&j, "diagnostics")[0];
     assert_eq!(jstr(d, "code"), "E_INT_DIV");
-    let r = jarr(d, "repairs").iter().find(|r| jstr(r, "replacement").starts_with("quot(")).expect("a quot repair");
+    let r = jarr(d, "repairs").iter().find(|r| jstr(r, "replacement").starts_with("int::quot(")).expect("a quot repair");
     let edit = RepairEdit {
         description: jstr(r, "description"),
         start: jint(r, "start") as usize,
@@ -625,7 +626,7 @@ fn check_json_repair_applies_once_and_refuses_a_stale_digest() {
     };
     assert_eq!(edit.required_digest, jstr(&j, "source_digest"));
     let fixed = edit.apply(text).expect("the repair applies to the file it was computed for");
-    assert_eq!(fixed, "fn half(x: Int) -> Int {\n  quot(x, 2)\n}\n");
+    assert_eq!(fixed, "fn half(x: Int) -> Int {\n  int::quot(x, 2)\n}\n");
     std::fs::write(&path, &fixed).unwrap();
     let o = ker_in(&dir.0, &["check", "half.ker"]);
     assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
@@ -820,13 +821,13 @@ fn repl_type_command_shows_types_and_effects_without_running() {
 
 #[test]
 fn repl_errors_point_at_what_the_user_typed() {
-    let out = repl_session(&["1 + \"a\"", "nope", "quot(1, 0)", "fn main() { 1 }"]);
+    let out = repl_session(&["1 + \"a\"", "nope", "int::quot(1, 0)", "fn main() { 1 }"]);
     assert!(out.contains("-- TYPE MISMATCH"), "{}", out);
     assert!(out.contains("<input>:1:5"), "{}", out);
     assert!(out.contains("1 | 1 + \"a\""), "{}", out);
     assert!(out.contains("I can't find a variable or function named `nope`."), "{}", out);
     assert!(out.contains("(trap category: arithmetic, code: E_TRAP_DIV_ZERO)"), "{}", out);
-    assert!(out.contains("1 | quot(1, 0)"), "{}", out);
+    assert!(out.contains("1 | int::quot(1, 0)"), "{}", out);
     assert!(out.contains("no need for `fn main`"), "{}", out);
     assert!(!out.contains("<repl>"), "synthesized locations leaked:\n{}", out);
 }
@@ -904,7 +905,7 @@ fn repl_flow_and_multiline_detection() {
     assert!(!Repl::needs_more("fn f(x) { x }"));
     assert!(!Repl::needs_more("1 + )"), "a stray closer is an error to report, not a reason to wait");
     // A multi-line declaration whose first line is complete on its own.
-    let out = repl_session(&["fn safe_div(a: Int, b: Int) -> Int", "  requires b != 0", "{", "  quot(a, b)", "}", "safe_div(10, 2)"]);
+    let out = repl_session(&["fn safe_div(a: Int, b: Int) -> Int", "  requires b != 0", "{", "  int::quot(a, b)", "}", "safe_div(10, 2)"]);
     assert_eq!(out, "defined fn safe_div(a: Int, b: Int) -> Int\n5 : Int\n");
 }
 
@@ -952,13 +953,13 @@ fn c1_a_global_read_before_initialization_traps_instead_of_reading_unit() {
 #[test]
 fn c2_generators_use_least_fixed_point_inhabitability() {
     // A finite constructor beside one that can never finish.
-    let r = run_tests_src("type Loop = Next(Loop)\ntype Fine = Yes | Nope(Loop)\n\nprop \"always\" (x: Fine) {\n  x == Yes\n}\n", 42);
+    let r = run_tests_src("type Loop = Next(Loop)\ntype Fine = Yes | Nope(Loop)\n\ntest \"always\" (x: Fine) {\n  x == Yes\n}\n", 42);
     assert!(r.ok(), "{}", r.render(&[], None));
     assert_eq!(r.outcomes[0].samples_run, eval::DEFAULT_SAMPLES);
 
     // Mutual recursion with a base case two types away: generation
     // terminates, and shrinking never grows a value.
-    let src = "type A = Aa(B) | Az\ntype B = Bb(A)\n\nfn depth(a: A) -> Int {\n  match a {\n    Az => 0,\n    Aa(Bb(x)) => 1 + depth(x),\n  }\n}\n\nprop \"shallow\" (x: A) {\n  depth(x) < 3\n}\n\nprop \"finite\" (x: A) {\n  depth(x) >= 0\n}\n";
+    let src = "type A = Aa(B) | Az\ntype B = Bb(A)\n\nfn depth(a: A) -> Int {\n  match a {\n    Az => 0,\n    Aa(Bb(x)) => 1 + depth(x),\n  }\n}\n\ntest \"shallow\" (x: A) {\n  depth(x) < 3\n}\n\ntest \"finite\" (x: A) {\n  depth(x) >= 0\n}\n";
     let r = run_tests_src(src, 42);
     let shallow = r.outcomes.iter().find(|o| o.name == "shallow").unwrap();
     let cx = shallow.counterexample.as_ref().expect("depth 3 values exist");
@@ -966,14 +967,14 @@ fn c2_generators_use_least_fixed_point_inhabitability() {
     assert!(r.outcomes.iter().find(|o| o.name == "finite").unwrap().passed);
 
     // No finite value at all: a clean E_PROP_GEN, not a hang.
-    let r = run_tests_src("type A = Aa(B)\ntype B = Bb(A)\n\nprop \"never\" (x: A) {\n  true\n}\n", 42);
+    let r = run_tests_src("type A = Aa(B)\ntype B = Bb(A)\n\ntest \"never\" (x: A) {\n  true\n}\n", 42);
     let e = r.outcomes[0].error.as_ref().expect("generation must fail");
     assert_eq!(e.code, "E_PROP_GEN");
     assert!(e.message.contains("finite"), "{}", e.message);
     assert_eq!(r.outcomes[0].samples_run, 0);
 
     // Generic recursion stays generatable.
-    let r = run_tests_src("type Rose[a] = Rose(a, Array[Rose[a]])\n\nfn size(t: Rose[Int]) -> Int ! {Div} {\n  match t {\n    Rose(_, kids) => 1 + fold(kids, 0, fn(acc, k) { acc + size(k) }),\n  }\n}\n\nprop \"positive\" (t: Rose[Int]) {\n  size(t) >= 1\n}\n", 7);
+    let r = run_tests_src("type Rose[a] = Rose(a, Array[Rose[a]])\n\nfn size(t: Rose[Int]) -> Int ! {Div} {\n  match t {\n    Rose(_, kids) => 1 + fold(kids, 0, fn(acc, k) { acc + size(k) }),\n  }\n}\n\ntest \"positive\" (t: Rose[Int]) {\n  size(t) >= 1\n}\n", 7);
     assert!(r.ok(), "{}", r.render(&[], None));
 }
 
@@ -1046,7 +1047,7 @@ fn c5_query_and_test_json_report_compile_errors() {
 
 #[test]
 fn c6_repl_rolls_back_a_redefinition_that_breaks_a_constant() {
-    let out = repl_session(&["fn f(x: Int) -> Int { x + 1 }", "let k = f(1)", "fn f(x: Int) -> Int { quot(x, 0) }", "k", "f(5)"]);
+    let out = repl_session(&["fn f(x: Int) -> Int { x + 1 }", "let k = f(1)", "fn f(x: Int) -> Int { int::quot(x, 0) }", "k", "f(5)"]);
     assert!(out.contains("a top-level constant fails to initialize; nothing was defined."), "{}", out);
     assert!(out.contains("E_TRAP_DIV_ZERO"), "{}", out);
     assert!(out.ends_with("2 : Int\n6 : Int\n"), "the old `f` and `k` are intact:\n{}", out);
@@ -1068,7 +1069,7 @@ fn c7_build_rejects_holes_in_unreachable_functions() {
 #[test]
 fn c8_replay_selects_exactly_one_prop() {
     let dir = TempDir::new("c8");
-    dir.write("p.ker", "prop \"one\" (x: Int) {\n  x < 5\n}\n\nprop \"one more\" (x: Int) {\n  x > -5\n}\n");
+    dir.write("p.ker", "test \"one\" (x: Int) {\n  x < 5\n}\n\ntest \"one more\" (x: Int) {\n  x > -5\n}\n");
     let o = ker_in(&dir.0, &["test", "--json", "p.ker"]);
     let j = json_of(&o);
     let tests = jarr(&j, "tests");
@@ -1088,21 +1089,21 @@ fn c8_replay_selects_exactly_one_prop() {
     assert_eq!(jarr(&j, "tests").len(), 2);
 
     // The REPL prints a replay hint that works inside the session.
-    let out = repl_session(&["prop \"one\" (x: Int) { x < 5 }", "prop \"one more\" (x: Int) { x > -5 }", ":test"]);
+    let out = repl_session(&["test \"one\" (x: Int) { x < 5 }", "test \"one more\" (x: Int) { x > -5 }", ":test"]);
     let hint = out.lines().find(|l| l.contains("replay: :test")).unwrap_or_else(|| panic!("no REPL replay hint:\n{}", out)).trim().trim_start_matches("replay: ").to_string();
     assert!(hint.starts_with(":test --seed 42 --exact one"), "{}", hint);
     let first = out.lines().filter(|l| l.contains("shrunk")).map(str::to_string).collect::<Vec<_>>();
-    let again = repl_session(&["prop \"one\" (x: Int) { x < 5 }", "prop \"one more\" (x: Int) { x > -5 }", hint.as_str()]);
+    let again = repl_session(&["test \"one\" (x: Int) { x < 5 }", "test \"one more\" (x: Int) { x > -5 }", hint.as_str()]);
     assert!(again.contains("running 1 test(s)"), "{}", again);
     assert!(again.contains(&first[0]) || first.iter().any(|f| again.contains(f.as_str())), "replay reproduces the counterexample:\n{}\n---\n{}", out, again);
 }
 
 #[test]
 fn c9_dict_counterexamples_shrink_to_distinct_keys() {
-    let r = run_tests_src("prop \"empty\" (m: Dict[Int, Int]) {\n  dict::len(m) == 0\n}\n", 42);
+    let r = run_tests_src("test \"empty\" (m: Dict[Int, Int]) {\n  dict::len(m) == 0\n}\n", 42);
     let cx = r.outcomes[0].counterexample.as_ref().expect("non-empty dicts exist");
     assert_eq!(cx.shrunk_counterexample, vec!["[0: 0]".to_string()]);
-    let r = run_tests_src("prop \"no big keys\" (m: Dict[Int, Bool]) {\n  dict::len(m) < 2\n}\n", 42);
+    let r = run_tests_src("test \"no big keys\" (m: Dict[Int, Bool]) {\n  dict::len(m) < 2\n}\n", 42);
     let cx = r.outcomes[0].counterexample.as_ref().expect("two-entry dicts exist");
     assert_eq!(cx.shrunk_counterexample, vec!["[0: false, 1: false]".to_string()], "keys shrink as far as distinctness allows");
 }

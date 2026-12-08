@@ -88,11 +88,6 @@ fn is_unit_name(t: &TypeExpr) -> bool {
     matches!(t, TypeExpr::Named { path, args, .. } if path.qual.is_empty() && path.name == "Unit" && args.is_empty())
 }
 
-/// Is `t` the plain type `Never` (the implied result of an `abort` operation)?
-fn is_never_name(t: &TypeExpr) -> bool {
-    matches!(t, TypeExpr::Named { path, args, .. } if path.qual.is_empty() && path.name == "Never" && args.is_empty())
-}
-
 pub fn escape_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -410,7 +405,7 @@ impl<'a> Printer<'a> {
             }
             ItemKind::Row(r) => {
                 self.w(r.vis.prefix());
-                self.w("row ");
+                self.w("alias ");
                 self.w(&r.name);
                 self.type_params(&r.params);
                 self.w(" = ");
@@ -534,7 +529,7 @@ impl<'a> Printer<'a> {
                 self.block_multiline(&t.body);
             }
             ItemKind::Prop(pr) => {
-                self.w("prop ");
+                self.w("test ");
                 self.w(&escape_source_string(&pr.name));
                 self.w(" (");
                 self.params(&pr.params);
@@ -633,10 +628,8 @@ impl<'a> Printer<'a> {
             self.ty(t);
         }
         self.w(")");
-        if !(op.modifier == Some(OpMod::Abort) && is_never_name(&op.ret)) {
-            self.w(" -> ");
-            self.ty(&op.ret);
-        }
+        self.w(" -> ");
+        self.ty(&op.ret);
         if let Some(r) = &op.row {
             self.w(" ! ");
             self.row(r);

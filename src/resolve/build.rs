@@ -9,7 +9,7 @@ use crate::diag::Diagnostic;
 use crate::ids::*;
 use crate::span::{SourceId, Span};
 
-use super::builtins::{register_prelude, std_sub_index, STD_PRIVATE_SUB, STD_SUBS};
+use super::builtins::{register_prelude, std_sub_index, STD_PRIVATE_SUB, STD_SUBS, STD_SUB_TYPES};
 use super::checks::{check_alias_cycles, check_declared_type_vars, check_row_aliases, item_feature_gate, param_kinds_from, row_var_uses, type_var_uses};
 use super::model::*;
 use super::walk::walk_bodies;
@@ -215,6 +215,10 @@ fn collect_type(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item, 
         _ => unreachable!(),
     };
     let is_struct = matches!(item.kind, ItemKind::Struct(_));
+    // A prelude type that lives in a `std` sub-module (`List` in
+    // `std::list`): visible inside the prelude, exported only through its
+    // sub-module.
+    let sub_home = if cx.is_std { STD_SUB_TYPES.iter().find(|(t, _)| *t == name).map(|(_, sub)| std_sub_index(r, sub)) } else { None };
     let d = cx.add_def(r, DefKind::Type, name.clone(), vis.is_pub(), None, item.span);
     let tid = TypeId(r.types.len() as u32);
     r.defs[d.index()].type_id = Some(tid);
@@ -235,7 +239,9 @@ fn collect_type(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item, 
         ctors.push(cid);
         cx.dup(diags, own.values.contains_key(&vname), &vname, vspan);
         own.values.insert(vname.clone(), ValueRef::Ctor(cid));
-        if vis.is_pub() && !opaque {
+        if let Some(i) = sub_home {
+            r.std_subs[i].1.values.insert(vname.clone(), ValueRef::Ctor(cid));
+        } else if vis.is_pub() && !opaque {
             r.exports[m].values.insert(vname.clone(), ValueRef::Ctor(cid));
         }
     }
@@ -248,7 +254,9 @@ fn collect_type(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item, 
     r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None, derives });
     cx.dup(diags, own.types.contains_key(&name), &name, name_span);
     own.types.insert(name.clone(), TypeRef::Type(tid));
-    if vis.is_pub() {
+    if let Some(i) = sub_home {
+        r.std_subs[i].1.types.insert(name.clone(), TypeRef::Type(tid));
+    } else if vis.is_pub() {
         r.exports[m].types.insert(name.clone(), TypeRef::Type(tid));
     }
 }
@@ -496,6 +504,13 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
     };
     // std and its sub-modules.
     if path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
+        if path.get(1).map(|s| s.as_str()) == Some("sorted_set") {
+            diags.push(
+                Diagnostic::error("E_UNKNOWN_MODULE", source, u.span, "`std::sorted_set` was merged into `std::set`.".to_string())
+                    .with_hint("`Set` is now the one canonical sorted set: use `std::set` (`set::insert`, `set::range`, ...) and `Set[k]` instead of `SortedSet[k]`."),
+            );
+            return;
+        }
         let target: &ModScope = match path.get(1).map(|s| s.as_str()) {
             None => &r.exports[r.std_module],
             Some(sub) if path.len() == 2 && r.std_sub(sub).is_some() => {

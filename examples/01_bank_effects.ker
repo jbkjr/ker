@@ -7,9 +7,9 @@ effect Store {
   save(key: String, value: Int) -> Unit
 }
 
-/// A refused transfer: an `abort` operation never resumes, so performing it
-/// ends the handled computation.
-effect Fail { abort fail(msg: String) }
+/// A refused transfer: an operation returning `Never` never resumes, so
+/// performing it ends the handled computation.
+effect Fail { fail(msg: String) -> Never }
 
 // The effect row is the function's entire authority: Store and Fail, nothing else.
 pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}

@@ -52,7 +52,7 @@ pub enum TyCon {
     U64,
     Char,
     Bytes,
-    /// The empty type: the result of `abort` operations and `return`.
+    /// The empty type: the result of abortive (`-> Never`) operations and `return`.
     Never,
     Bool,
     String,

@@ -106,7 +106,7 @@ alias Point = {x: Float, y: Float} // records are structural
 alias Pair[a] = (a, a)
 
 effect Fail {
-  fail(msg: String) -> a // an operation may be polymorphic
+  fail(msg: String) -> Never // never returns: aborts to its handler
 }
 
 trait Area[t] {
@@ -139,7 +139,7 @@ test "dividing by zero fails" {
   assert attempt(fn() { safe_div(1.0, 0.0) }) == Err("division by zero")
 }
 
-prop "max is an upper bound" (a: Int, b: Int) {
+test "max is an upper bound" (a: Int, b: Int) {
   max(a, b) >= a and max(a, b) >= b
 }
 

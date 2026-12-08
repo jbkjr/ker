@@ -175,7 +175,10 @@ static void dict_test(KtCtx *c) {
     KtDict *snap=d; kt_retain(c,(KtHeader *)snap);
     d=kt_dict_remove(c,d,kt_float(-0.0));
     d=kt_dict_put(c,d,kt_float(-0.0),kt_int(10));
-    assert(kt_dict_eq(c,d,snap,NULL,NULL));
+    assert(!kt_dict_eq(c,d,snap,NULL,NULL));
+    assert(kt_dict_cmp(c,d,snap,NULL,NULL)!=0);
+    assert(kt_dict_same_bindings(c,d,snap,NULL,NULL));
+    assert(kt_dict_eq(c,snap,snap,NULL,NULL) && kt_dict_cmp(c,snap,snap,NULL,NULL)==0);
     i=0; unsigned count=0;
     while (kt_dict_next(d,&i,&k,&v)) ++count;
     assert(count==6 && bits(k.u.f)==(1ULL<<63));

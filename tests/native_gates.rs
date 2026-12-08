@@ -223,9 +223,9 @@ fn bank_and_examples() {
 #[test]
 fn handler_nested_and_abort() {
     let p = source(
-        r#"
+        r#"use std::list::{List, Cons, Nil}
 effect Ask { ask(x: Int) -> Int, }
-effect Fail { fail(msg: String) -> a, }
+effect Fail { fail(msg: String) -> Never, }
 fn inner() -> Int ! {Ask} {
   handle ask(2) {
     return(x) => x * 3,
@@ -260,9 +260,9 @@ fn main() -> Unit ! {Console} {
 fn arithmetic_and_bounds_traps() {
     for (expr, cat) in [
         ("9223372036854775807 + 1", "arithmetic"),
-        ("quot(-9223372036854775807 - 1, -1)", "arithmetic"),
-        ("quot(1, 0)", "arithmetic"),
-        ("rem(1, 0)", "arithmetic"),
+        ("int::quot(-9223372036854775807 - 1, -1)", "arithmetic"),
+        ("int::quot(1, 0)", "arithmetic"),
+        ("int::rem(1, 0)", "arithmetic"),
         ("bit_shl(1, 64)", "bounds"),
         ("[1,2][99]", "bounds"),
         ("to_int(1.0 / 0.0)", "conversion"),
@@ -313,7 +313,7 @@ fn main() -> Unit ! {Console} {
 #[test]
 fn deep_drop_and_token_abort() {
     let p = source(
-        r#"
+        r#"use std::list::{List, Cons, Nil}
 fn build(n: Int, xs: List[Int]) -> List[Int] decreases n {
     if n <= 0 { xs } else { build(n - 1, Cons(n, xs)) }
 }
@@ -328,8 +328,8 @@ fn main() -> Unit ! {Console} {
     assert_eq!(stat(&r, "exit", "adt_allocs"), 1000000);
     assert_eq!(stat(&r, "exit", "live_bytes"), 0);
     let p = source(
-        r#"
-effect Fail { fail(msg: String) -> a, }
+        r#"use std::list::{List, Cons, Nil}
+effect Fail { fail(msg: String) -> Never, }
 fn discard(xs: List[String]) -> List[String] ! {Fail} {
     match xs {
         Nil => Nil,
@@ -358,8 +358,12 @@ fn structural_builtins() {
         r#"
 fn main() -> Unit ! {Console} {
     let x = 0.0 / 0.0;
-    assert not ([x] == [x]);
-    assert not ([x] <= [x]);
+    // Law Zero: `==`/`<=` are the NumPy total order (`NaN == NaN`, last).
+    let y = 0.0 / 0.0;
+    assert [x] == [y];
+    assert [x] <= [y];
+    assert [1.0] < [x];
+    assert not float::ieee_eq(x, y);
     // Dict keys use the NumPy total order: -0.0 and 0.0 are one key, NaN is a key.
     let m = dict::from_array([(-0.0, 2), (0.0, 3), (x, 4)]);
     assert m.get_or(-0.0, 0) == 3;
@@ -579,7 +583,7 @@ fn escaping_continuations_rejected() {
     for wrapper in ["twice", "log_wrapper"] {
         let src = format!(
             r#"
-effect Ask {{ ask(x: Int) -> Int, }}
+effect Ask {{ ctl ask(x: Int) -> Int, }}
 fn twice(k: () -> Int ! e) -> Int ! e {{ k() + k() }}
 fn log_wrapper(f: () -> Int ! e) -> Int ! e {{ f() }}
 fn body() -> Int ! {{Ask}} {{ ask(1) + ask(2) }}
@@ -619,7 +623,7 @@ fn main() -> Unit ! {Console} {
     rejected(&ok, "tail clause hinted Never");
     let mut many = source(
         r#"
-effect Choose { choose() -> Bool, }
+effect Choose { ctl choose() -> Bool, }
 fn main() -> Unit ! {Console} {
   let v = handle (if choose() { 1 } else { 2 }) {
     return(x) => x,
@@ -635,7 +639,7 @@ fn main() -> Unit ! {Console} {
     // Multi-shot handlers outside the reachable program do not block a build.
     let p = source(
         r#"
-effect Choose { choose() -> Bool, }
+effect Choose { ctl choose() -> Bool, }
 fn unused() -> Int {
   handle (if choose() { 1 } else { 2 }) { return(x) => x, choose() => resume(true) + resume(false) }
 }
@@ -719,10 +723,10 @@ fn float_show_matches_rust() {
 fn int_min_remainder() {
     let p = source(
         r#"
-fn r(a: Int, b: Int) -> Int { rem(a, b) }
+fn r(a: Int, b: Int) -> Int { int::rem(a, b) }
 fn main() -> Unit ! {Console} {
   let m = -9223372036854775807 - 1;
-  assert rem(m, -1) == 0;
+  assert int::rem(m, -1) == 0;
   assert r(m, -1) == 0;
   assert r(m, 7) == -1;
   assert r(-7, 2) == -1;
@@ -733,7 +737,7 @@ fn main() -> Unit ! {Console} {
     assert!(run(&p, true, true, true).starts_with("0\n"));
     let q = source(
         r#"
-fn q(a: Int, b: Int) -> Int { quot(a, b) }
+fn q(a: Int, b: Int) -> Int { int::quot(a, b) }
 fn main() -> Unit ! {Console} { println(show(q(-9223372036854775807 - 1, -1))) }
 "#,
     );
@@ -787,7 +791,7 @@ fn main() -> Unit ! {Console} { println(show(sum_to(1000000))); println(show(sum
     );
     // Heap values live across every frame must be released while unwinding.
     let heap = source(
-        r#"
+        r#"use std::list::{Cons, Nil}
 fn hold(n: Int) -> Int decreases n {
   if n <= 0 { 0 } else {
     let xs = Cons(n, Nil);
@@ -886,7 +890,7 @@ fn trapped(o: &Output, message: &str, what: &str) {
 fn large_frame_source(calls: usize) -> String {
     let params: Vec<String> = (0..16).map(|i| format!("a{i}: Int")).collect();
     let mut s = format!(
-        "fn g({}) -> Int {{ wrapping_add(a0, a15) }}\n",
+        "use std::list::{{Cons, Nil}}\nfn g({}) -> Int {{ wrapping_add(a0, a15) }}\n",
         params.join(", ")
     );
     s += &format!(
@@ -1170,7 +1174,7 @@ fn large_literals_are_built_in_place() {
     let p = source(&format!(
         r#"
 fn sum(xs: Array[Int], i: Int, acc: Int) -> Int decreases len(xs) - i {{
-  if i >= len(xs) {{ acc }} else {{ sum(xs, i + 1, acc + xs[i] * (rem(i, 7) + 1)) }}
+  if i >= len(xs) {{ acc }} else {{ sum(xs, i + 1, acc + xs[i] * (int::rem(i, 7) + 1)) }}
 }}
 fn main() -> Unit ! {{Console}} {{
   let xs = [{}];

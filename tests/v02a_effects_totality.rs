@@ -100,11 +100,11 @@ fn strs(xs: &[&[&str]]) -> Vec<Vec<String>> {
     xs.iter().map(|v| v.iter().map(|s| s.to_string()).collect()).collect()
 }
 
-const AMB: &str = "effect Amb {\n  multi flip(p: Float) -> Bool,\n}\n\
+const AMB: &str = "use std::list::{List, Cons, Nil}\neffect Amb {\n  multi flip(p: Float) -> Bool,\n}\n\
 fn app(xs: List[a], ys: List[a]) -> List[a] {\n  match xs {\n    Nil => ys,\n    Cons(x, r) => Cons(x, app(r, ys)),\n  }\n}\n\
 fn enumerate(body: () -> a ! {Amb | e}) -> List[a] ! e {\n  handle body() {\n    return(x) => Cons(x, Nil),\n    flip(p) => app(resume(true), resume(false)),\n  }\n}\n";
 
-const THROW: &str = "effect Throw[x] {\n  abort throw(v: x) -> Never,\n}\n";
+const THROW: &str = "effect Throw[x] {\n  throw(v: x) -> Never,\n}\n";
 
 // ---------------------------------------------------------------------------
 // OneShot
@@ -195,7 +195,7 @@ fn evil_masks_fs() {
 
 #[test]
 fn sandboxed_fs_masks_sandbox_err() {
-    let src = "effect SandboxErr {\n  abort denied(p: String) -> Never,\n}\n\
+    let src = "effect SandboxErr {\n  denied(p: String) -> Never,\n}\n\
 fn sandboxed_fs(body: () -> a ! {FS | e}) -> a ! {SandboxErr | e} {\n  handle (handle body() {\n    read_file(p) => denied(p),\n  }) {\n    write_file(p, c) => denied(p),\n  }\n}\n";
     let c = ok(src);
     // `body()` performs `FS` (handled here) and the rigid `e`: it is lifted
@@ -256,8 +256,8 @@ fn g() -> Int {{\n  handle both(5, true) {{\n    throw(v) => v,\n  }}\n}}\n",
 // Op modifiers
 
 #[test]
-fn fun_clause_must_be_tail_resumptive() {
-    let base = "effect Get {\n  tail get() -> Int,\n}\nfn f(body: () -> Int ! {Get}) -> Int {\n  handle body() {\n    get() => CLAUSE,\n  }\n}\n";
+fn plain_clause_must_be_tail_resumptive() {
+    let base = "effect Get {\n  get() -> Int,\n}\nfn f(body: () -> Int ! {Get}) -> Int {\n  handle body() {\n    get() => CLAUSE,\n  }\n}\n";
     ok(&base.replace("CLAUSE", "resume(1)"));
     rejects(&base.replace("CLAUSE", "1 + resume(1)"), "E_NOT_TAIL_RESUMPTIVE");
 }
@@ -399,7 +399,7 @@ fn while_is_not_total() {
 // ---------------------------------------------------------------------------
 // Row aliases
 
-const FS_ROW: &str = "effect ReadFS {\n  rd(p: String) -> String,\n}\neffect WriteFS {\n  wr(p: String, c: String) -> Unit,\n}\nrow Files = {ReadFS, WriteFS}\n";
+const FS_ROW: &str = "effect ReadFS {\n  rd(p: String) -> String,\n}\neffect WriteFS {\n  wr(p: String, c: String) -> Unit,\n}\nalias Files = {ReadFS, WriteFS}\n";
 
 #[test]
 fn row_alias_expands() {
@@ -415,7 +415,7 @@ fn handling_a_row_alias_is_rejected() {
 
 #[test]
 fn cyclic_row_aliases_are_rejected() {
-    rejects("row A = {B}\nrow B = {A}\n", "E_CYCLIC_ALIAS");
+    rejects("alias A = {B}\nalias B = {A}\n", "E_CYCLIC_ALIAS");
 }
 
 // ---------------------------------------------------------------------------
@@ -534,7 +534,7 @@ fn named_handlers_finally_and_first_class_resume_run() {
     assert_eq!(run_main(&named), "1\n");
     let fin = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Unit ! {Console} {\n  let x = handle ask() {\n    ask() => resume(1),\n    finally => println(\"finally\"),\n  }\n  println(show(x))\n}\n";
     assert_eq!(run_main(fin), "finally\n1\n");
-    let first_class = "effect Ask {\n  ask() -> Int,\n}\nfn main() -> Unit ! {Console} {\n  println(show(handle ask() + 1 {\n    ask() => { let k = resume; k(1) },\n  }))\n}\n";
+    let first_class = "effect Ask {\n  ctl ask() -> Int,\n}\nfn main() -> Unit ! {Console} {\n  println(show(handle ask() + 1 {\n    ask() => { let k = resume; k(1) },\n  }))\n}\n";
     assert_eq!(run_main(first_class), "2\n");
     assert!(lowering_codes("effect Ask {\n  ask() -> Int,\n}\nfn main() -> Int {\n  handle ask() {\n    ask() => resume(1),\n  }\n}\n").is_empty());
 }
@@ -555,7 +555,7 @@ fn h(body: () -> Int ! {Ask, Throw[Int]}) -> Int ! {Throw[Int]} {\n  handle body
     rejects("effect Console {\n  ask() -> Int,\n}\nfn main() -> Int ! {Console} { ask() }\n", "E_UNHANDLED_EFFECT");
     // `?` throws std's `Throw`, which a user `Throw[String]` does not name.
     rejects(
-        "effect Throw[x] {\n  abort throw(v: x) -> Never,\n}\nfn f(r: Result[Int, String]) -> Int ! {Throw[String]} { r? }\n",
+        "effect Throw[x] {\n  throw(v: x) -> Never,\n}\nfn f(r: Result[Int, String]) -> Int ! {Throw[String]} { r? }\n",
         "E_UNHANDLED_EFFECT",
     );
 }
@@ -605,7 +605,7 @@ fn main() -> Unit ! {Console} {\n  with logged;\n  println(\"hi\")\n}\n";
 
 // --- High #2: OneShot obligations and delayed bodies ------------------------
 
-const ASK: &str = "effect Ask {\n  ask() -> Int,\n}\n";
+const ASK: &str = "effect Ask {\n  ctl ask() -> Int,\n}\n";
 
 fn ask_clause(clause: &str) -> String {
     format!(

@@ -147,6 +147,7 @@ total fn wrapper(n: Int) -> Bool {
 #[test]
 fn spec_contracts_allow_recursion_loops_and_traversals() {
     let src = "\
+use std::list::{List, Cons, Nil}
 total fn all_pos(xs: List[Int]) -> Bool {
   match xs {
     Nil => true,
@@ -252,10 +253,12 @@ fn c(x: Int) -> Int
     let vac_count = warning_codes(&res).iter().filter(|c| c.as_str() == "W_VACUOUS_CONTRACT").count();
     assert_eq!(vac_count, 7, "expected 7 W_VACUOUS_CONTRACT warnings, got {}:\n{}", vac_count, res.render());
 
-    // Float `x == x` checks `!is_nan(x)` and is NOT vacuous.
+    // Law Zero: Float `x == x` is always true (it is no NaN test), so it is
+    // vacuous and also gets the `W_FLOAT_SELF_CMP` lint.
     let flt = check("fn not_nan(x: Float) -> Float\n  requires x == x\n{\n  x\n}\n");
     assert!(flt.ok(), "{}", flt.render());
-    assert!(!warning_codes(&flt).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", flt.render());
+    assert!(warning_codes(&flt).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", flt.render());
+    assert!(warning_codes(&flt).contains(&"W_FLOAT_SELF_CMP".to_string()), "{}", flt.render());
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +608,7 @@ test \"len on string is utf8 bytes and char_len is scalars\" {
     assert_eq!(code(&o), 1, "unhandled Throw in main must exit 1; stderr:\n{}", stderr(&o));
     assert!(stderr(&o).contains("bad input"), "stderr:\n{}", stderr(&o));
 
-    dir.write("traps.ker", "fn main() {\n  let _ = quot(1, 0)\n}\n");
+    dir.write("traps.ker", "fn main() {\n  let _ = int::quot(1, 0)\n}\n");
     let o = ker_in(&dir.0, &["run", "traps.ker"]);
     assert_eq!(code(&o), 3, "fatal trap must exit 3; stderr:\n{}", stderr(&o));
 }
@@ -914,7 +917,7 @@ fn bad(s: String) -> String
         ("Array == ", "fn bad(xs: Array[Int], ys: Array[Int]) -> Int\n  requires xs == ys\n{\n  len(xs)\n}\n"),
         ("Array eq()", "fn bad(xs: Array[Int], ys: Array[Int]) -> Int\n  requires eq(xs, ys)\n{\n  len(xs)\n}\n"),
         ("String ==", "fn bad(a: String, b: String) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
-        ("List ==", "fn bad(xs: List[Int], ys: List[Int]) -> Int\n  requires xs == ys\n{\n  0\n}\n"),
+        ("List ==", "use std::list::{List}\nfn bad(xs: List[Int], ys: List[Int]) -> Int\n  requires xs == ys\n{\n  0\n}\n"),
         ("Dict ==", "fn bad(a: Dict[String, Int], b: Dict[String, Int]) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
         ("SortedDict ==", "fn bad(a: SortedDict[String, Int], b: SortedDict[String, Int]) -> Int\n  requires a == b\n{\n  len(a)\n}\n"),
         ("Polymorphic Eq[a]", "fn bad(x: a, y: a) -> Bool where Eq[a]\n  requires x == y\n{\n  true\n}\n"),
@@ -972,11 +975,13 @@ fn ok_spec(p: total (Int) -> Bool, xs: Array[Int], ys: Array[Int], s: String, n:
 
 #[test]
 fn sol_l1_vacuous_contract_reflexivity_precision() {
-    // Non-reflexive types MUST emit ZERO `W_VACUOUS_CONTRACT`:
-    // (a) Array[Float]
+    // Law Zero: `Float` (and so `Array[Float]`) IS reflexive, so
+    // `xs == xs` is vacuous there.
     let arr_flt = check("fn f(xs: Array[Float]) -> Array[Float]\n  spec requires xs == xs\n{\n  xs\n}\n");
     assert!(arr_flt.ok(), "{}", arr_flt.render());
-    assert!(!warning_codes(&arr_flt).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", arr_flt.render());
+    assert!(warning_codes(&arr_flt).contains(&"W_VACUOUS_CONTRACT".to_string()), "{}", arr_flt.render());
+    // Non-reflexive (or not provably reflexive) types MUST emit ZERO
+    // `W_VACUOUS_CONTRACT`:
 
     // (b) Generic `a where Eq[a]`
     let generic_eq = check("fn f(x: a) -> a where Eq[a]\n  spec requires x == x\n{\n  x\n}\n");
@@ -1014,7 +1019,7 @@ fn sol_m2_audit_may_trap_detects_format_spec_and_trapping_custom_impls() {
 struct BadEq { n: Int }
 impl Eq[BadEq] {
   fn eq(a: BadEq, b: BadEq) -> Bool {
-    quot(a.n, b.n) == 1
+    int::quot(a.n, b.n) == 1
   }
 }
 
@@ -1028,7 +1033,7 @@ impl Eq[GoodEq] {
 struct BadShow { n: Int }
 impl Show[BadShow] {
   fn show(x: BadShow) -> String {
-    show(quot(1, x.n))
+    show(int::quot(1, x.n))
   }
 }
 
@@ -1186,7 +1191,7 @@ impl Eq[Bad] {
 }
 impl Ord[Bad] {
   fn cmp(a: Bad, b: Bad) -> Ordering {
-    cmp(quot(a.n, b.n), 1)
+    cmp(int::quot(a.n, b.n), 1)
   }
 }
 struct Good { n: Int }

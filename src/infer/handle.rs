@@ -330,9 +330,13 @@ impl<'r> Infer<'r> {
                 let what = format!("The clause for `{}` (a `{}` operation)", r.op(*o).name, mlabel);
                 self.check_oneshot_region(region, &what);
             }
-            if modifier == OpMod::Tail && !tail_resumptive(r, &c.body) {
-                let msg = format!("`{}` is a `tail` operation, so its clause must be tail-resumptive: it must end by calling `resume(...)` exactly once, in tail position.", r.op(*o).name);
-                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint = Some("Omit `tail` on the operation if the clause needs to do more than resume.".into());
+            if modifier == OpMod::Plain && !self.tail_resumptive(&c.body, c.resume_id) {
+                let msg = format!(
+                    "`{}` is a call-like operation, so its clause must end every path in a tail `resume(...)` (or in an expression of type `Never`, such as `throw(...)`), and use `resume` nowhere else.",
+                    r.op(*o).name
+                );
+                self.error("E_NOT_TAIL_RESUMPTIVE", c.body.span, msg).hint =
+                    Some(format!("Declare the operation `ctl {}(...)` if the clause needs to skip `resume`, store it, or run code after it.", r.op(*o).name));
             }
             self.scope.truncate(mark);
         }
@@ -497,40 +501,80 @@ fn mentions_rigid(t: &Ty, v: u32) -> bool {
     found
 }
 
-/// Is a `fun` clause body tail-resumptive: it ends in `resume(...)` (in
-/// every branch) and calls `resume` nowhere else?
-fn tail_resumptive(r: &Resolved, e: &Expr) -> bool {
-    let no_resume = |x: &Expr| {
-        let mut found = false;
-        crate::totality::visit_expr(x, &mut |y| {
-            if r.resume_of.contains_key(&y.id) || matches!(r.res.get(&y.id), Some(Res::Local(LocalId(b))) if r.clause_op.contains_key(b)) {
-                found = true;
-            }
-        });
-        !found
-    };
-    match &e.kind {
-        ExprKind::Resume(args) => args.iter().all(|a| no_resume(a)),
-        ExprKind::Block(b) => {
-            let mut stmts_ok = true;
-            for st in &b.stmts {
-                match st {
-                    Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => stmts_ok &= no_resume(value),
-                    Stmt::Assign { target, value, .. } => {
-                        stmts_ok &= no_resume(value);
-                        for seg in &target.segs {
-                            if let PlaceSeg::Index(idx) = seg {
-                                stmts_ok &= no_resume(idx);
+impl Infer<'_> {
+    /// Fable Stage-2 rule for a call-like clause: every control-flow path
+    /// ends in a tail `resume(...)` or in an expression of type `Never`
+    /// (`throw(...)`, another `-> Never` operation), and `resume` is
+    /// referenced nowhere else.
+    /// `rid` is the clause's own continuation: `resume` of a handler nested
+    /// in the clause is that handler's business.
+    fn tail_resumptive(&mut self, e: &Expr, rid: NodeId) -> bool {
+        let r = self.r;
+        let mentions = move |y: &Expr| r.resume_of.get(&y.id) == Some(&rid) || matches!(r.res.get(&y.id), Some(Res::Local(LocalId(b))) if *b == rid);
+        let no_resume = |x: &Expr| {
+            let mut found = false;
+            crate::totality::visit_expr(x, &mut |y| found |= mentions(y));
+            !found
+        };
+        if self.diverges(e) {
+            return no_resume(e);
+        }
+        match &e.kind {
+            ExprKind::Resume(args) => mentions(e) && args.iter().all(|a| no_resume(a)),
+            ExprKind::Block(b) => self.block_tail_resumptive(b, rid, &no_resume),
+            ExprKind::If(c, t, Some(els)) => no_resume(c) && self.block_tail_resumptive(t, rid, &no_resume) && self.tail_resumptive(els, rid),
+            ExprKind::Match(sc, arms) => no_resume(sc) && arms.iter().all(|a| a.guard.as_ref().is_none_or(|g| no_resume(g)) && self.tail_resumptive(&a.body, rid)),
+            _ => false,
+        }
+    }
+
+    fn block_tail_resumptive(&mut self, b: &Block, rid: NodeId, no_resume: &dyn Fn(&Expr) -> bool) -> bool {
+        let n = b.stmts.len();
+        for (i, st) in b.stmts.iter().enumerate() {
+            match st {
+                // `{ ...; throw(e) }` without a tail: the last statement
+                // diverges.
+                Stmt::Expr(value) if i + 1 == n && b.tail.is_none() && self.diverges(value) => return no_resume(value),
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) => {
+                    if !no_resume(value) {
+                        return false;
+                    }
+                }
+                Stmt::Assign { target, value, .. } => {
+                    if !no_resume(value) {
+                        return false;
+                    }
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(idx) = seg {
+                            if !no_resume(idx) {
+                                return false;
                             }
                         }
                     }
-                    _ => stmts_ok = false,
                 }
+                // A local function may not capture the continuation.
+                Stmt::Fn(f) => {
+                    let mut ok = true;
+                    crate::totality::visit_block(&f.body, &mut |y| ok &= no_resume(y));
+                    if !ok {
+                        return false;
+                    }
+                }
+                Stmt::With { .. } => return false,
             }
-            stmts_ok && b.tail.as_ref().is_some_and(|t| tail_resumptive(r, t))
         }
-        ExprKind::If(c, t, Some(els)) => no_resume(c) && t.tail.as_ref().is_some_and(|x| tail_resumptive(r, x)) && t.stmts.is_empty() && tail_resumptive(r, els),
-        ExprKind::Match(sc, arms) => no_resume(sc) && arms.iter().all(|a| a.guard.as_ref().is_none_or(|g| no_resume(g)) && tail_resumptive(r, &a.body)),
-        _ => false,
+        b.tail.as_ref().is_some_and(|t| self.tail_resumptive(t, rid))
+    }
+
+    /// Does `e` have type `Never` (a call that never returns, or an
+    /// expression whose inferred type is `Never`)?
+    fn diverges(&mut self, e: &Expr) -> bool {
+        if self.diverging.contains(&e.id) {
+            return true;
+        }
+        match self.out.expr_types.get(&e.id).cloned() {
+            Some(t) => matches!(self.s.shallow(&t), Ty::Con(TyCon::Never, _)),
+            None => false,
+        }
     }
 }

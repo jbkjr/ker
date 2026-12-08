@@ -20,7 +20,7 @@ pub total fn save_report(path: String, score: Float) ! {WriteFS, Stdout} {
 // Built-in sandboxing via effect handlers: run FS-using code inside a virtual in-memory filesystem
 // that restricts paths to "/sandbox/" and never touches the real disk! The clauses raise
 // SandboxErr outside the handler, so the body's row names it too (DESIGN.md §4.2).
-effect SandboxErr { abort denied(msg: String) }
+effect SandboxErr { denied(msg: String) -> Never }
 
 // The virtual disk behind `sandboxed_fs`: `ReadFS` and `WriteFS` are
 // separate effects, so each gets its own handler, and both forward to this

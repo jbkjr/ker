@@ -803,10 +803,37 @@ static int default_value_cmp(KtCtx *c,KtValue a,KtValue b) {
     } kt_trap(c,KT_ERR_INVALID,0,"value tag");
 }
 static int default_value_eq_cmp(KtCtx *c,KtValue a,KtValue b) {
-    if (a.tag==KT_FLOAT && b.tag==KT_FLOAT) return a.u.f==b.u.f?0:1;
     return default_value_cmp(c,a,b);
 }
+int kt_dict_cmp(KtCtx *c,const KtDict *a,const KtDict *b,KtCompare vcmp,const void *data) {
+    if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible dict Ord");
+    if (a->key_kind!=b->key_kind || a->val_kind!=b->val_kind)
+        kt_trap(c,KT_ERR_INVALID,0,"incompatible dict kinds");
+    size_t pa=0,pb=0; KtValue ka,va,kb,vb;
+    for (;;) {
+        int ha=kt_dict_next(a,&pa,&ka,&va), hb=kt_dict_next(b,&pb,&kb,&vb);
+        if (!ha && !hb) return 0;
+        if (!ha) return -1;
+        if (!hb) return 1;
+        int kc=cmp(a->ord,ka,kb);
+        if (kc) return kc<0?-1:1;
+        int vc=vcmp?vcmp(va,vb,data):default_value_eq_cmp(c,va,vb);
+        if (vc) return vc<0?-1:1;
+    }
+}
 int kt_dict_eq(KtCtx *c,const KtDict *a,const KtDict *b,KtCompare eq,const void *data) {
+    if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible dict Ord");
+    if (a->key_kind!=b->key_kind || a->val_kind!=b->val_kind ||
+        a->page->live!=b->page->live) return 0;
+    size_t pa=0,pb=0; KtValue ka,va,kb,vb;
+    while (kt_dict_next(a,&pa,&ka,&va)) {
+        if (!kt_dict_next(b,&pb,&kb,&vb)) return 0;
+        if (cmp(a->ord,ka,kb)!=0) return 0;
+        if ((eq?eq(va,vb,data):default_value_eq_cmp(c,va,vb))!=0) return 0;
+    }
+    return 1;
+}
+int kt_dict_same_bindings(KtCtx *c,const KtDict *a,const KtDict *b,KtCompare eq,const void *data) {
     if (!ord_compatible(a->ord,b->ord)) kt_trap(c,KT_ERR_INVALID,0,"incompatible dict Ord");
     if (a->key_kind!=b->key_kind || a->val_kind!=b->val_kind ||
         a->page->live!=b->page->live) return 0;

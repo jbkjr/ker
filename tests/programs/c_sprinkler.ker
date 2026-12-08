@@ -2,10 +2,12 @@
 // One model, two interpretations: exact enumeration (multi-shot handler)
 // and Monte Carlo rejection sampling (uses `Rand`).
 
+use std::list::{List, Cons, Nil}
+
 /// Probabilistic choice and conditioning.
 effect Dist {
   multi flip(p: Float) -> Bool
-  reject() -> a
+  reject() -> Never
 }
 
 /// P(rain | grass is wet).

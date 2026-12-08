@@ -3,7 +3,7 @@
 
 effect Dist {
   multi flip(p: Float) -> Bool
-  reject() -> a
+  reject() -> Never
 }
 
 pub total fn model() -> Bool ! Dist {

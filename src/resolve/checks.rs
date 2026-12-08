@@ -206,6 +206,24 @@ pub(super) fn check_declared_type_vars(r: &Resolved, diags: &mut Vec<Diagnostic>
                             row_var_uses(rw, &mut uses);
                         }
                         kind_clashes(&uses, source, diags);
+                        // `fail(msg: String) -> a`: a result variable bound
+                        // by nothing is the pre-v0.2a spelling of an
+                        // operation that never returns.
+                        if let TypeExpr::Var(v, span) = &op.ret {
+                            let mut param_uses = Vec::new();
+                            op.params.iter().for_each(|(_, t)| type_var_uses(t, &mut param_uses));
+                            if !e.params.contains(v) && !param_uses.iter().any(|(n, _, _)| n == v) {
+                                diags.push(
+                                    Diagnostic::error(
+                                        "E_OP_RESULT_VAR",
+                                        source,
+                                        *span,
+                                        format!("The result type `{}` of `{}` is a type variable that nothing binds, so no handler could ever produce one.", v, op.name),
+                                    )
+                                    .with_hint(format!("An operation that never returns (it aborts to its handler) is written `-> Never`: `{}(...) -> Never`.", op.name)),
+                                );
+                            }
+                        }
                     }
                 }
                 ItemKind::Trait(t) => {

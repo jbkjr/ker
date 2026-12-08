@@ -455,10 +455,9 @@ fn is_trap_free_builtin(name: &str, module: Option<&str>) -> bool {
                 | "wrapping_mul"
                 | "bit_xor"
                 | "bit_and"
-                | "len"
                 | "show"
                 | "push"
-        ) | (Some("dict" | "sorted_dict" | "set" | "sorted_set"), "empty" | "len")
+        ) | (Some("dict" | "sorted_dict" | "set" | "array"), "empty" | "len")
           | (Some("str"), "len" | "char_len" | "parse_int" | "parse_float" | "starts_with" | "ends_with" | "trim" | "contains")
     )
 }
@@ -716,6 +715,7 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                                 traps = true;
                             }
                         }
+                        Some(Res::Value(ValueRef::Method(tr, _))) if crate::contracts::is_builtin_len_call(r, &c.typed, *tr, args.first().copied()) => {}
                         _ => {
                             if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
                                 traps = true;
@@ -1285,7 +1285,7 @@ pub fn iface(c: &Checked) -> String {
                     out.push_str(&format!("\nlet {}: {}\n", d.name, ty));
                 }
                 (ItemKind::Test(_), _) => out.push_str(&format!("\ntest {:?}\n", d.name)),
-                (ItemKind::Prop(_), _) => out.push_str(&format!("\nprop {:?}\n", d.name)),
+                (ItemKind::Prop(_), _) => out.push_str(&format!("\ntest {:?} (property)\n", d.name)),
                 _ => {}
             }
             last_item = d.item;

@@ -31,7 +31,6 @@ pub enum Kw {
     Ensures,
     Decreases,
     Test,
-    Prop,
     Assert,
     Use,
     Pub,
@@ -51,14 +50,15 @@ pub enum Kw {
 }
 
 /// Words the parser treats as keywords only in specific positions:
-/// `state` (handler head), `finally` (handler clause), `tail`/`abort`/`multi`
-/// (operation modifiers), `spec` (before `requires`/`ensures`/`invariant`),
-/// `invariant`/`derive` (after a `struct`/`type`), `total` (`total fn`,
-/// `total (a) -> b`), `cap` (`cap effect`), `row` (item start), `pkg`
-/// (`pub(pkg)`) and `result` (the return value inside `ensures`; an
-/// ordinary name everywhere else).
+/// `state` (handler head), `finally` (handler clause), `ctl`/`multi`
+/// (operation modifiers; `tail`/`abort` only for their migration errors),
+/// `spec` (before `requires`/`ensures`/`invariant`), `invariant`/`derive`
+/// (after a `struct`/`type`), `total` (`total fn`, `total (a) -> b`), `cap`
+/// (`cap effect`), `row`/`prop` (item start, migration errors only), `law`
+/// (reserved inside `trait`/`effect`), `pkg` (`pub(pkg)`) and `result` (the
+/// return value inside `ensures`; an ordinary name everywhere else).
 pub const CONTEXTUAL_KEYWORDS: &[&str] =
-    &["state", "finally", "tail", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "row", "pkg", "result"];
+    &["state", "finally", "ctl", "tail", "abort", "multi", "spec", "invariant", "derive", "total", "cap", "row", "prop", "law", "pkg", "result"];
 
 impl Kw {
     pub fn from_str(s: &str) -> Option<Kw> {
@@ -81,7 +81,6 @@ impl Kw {
             "ensures" => Kw::Ensures,
             "decreases" => Kw::Decreases,
             "test" => Kw::Test,
-            "prop" => Kw::Prop,
             "assert" => Kw::Assert,
             "use" => Kw::Use,
             "pub" => Kw::Pub,
@@ -122,7 +121,6 @@ impl Kw {
             Kw::Ensures => "ensures",
             Kw::Decreases => "decreases",
             Kw::Test => "test",
-            Kw::Prop => "prop",
             Kw::Assert => "assert",
             Kw::Use => "use",
             Kw::Pub => "pub",
@@ -382,7 +380,7 @@ pub fn lex_range(src: &str, lo: usize, hi: usize, source: SourceId) -> Lexed {
                                 Span::new(start, start + text.len()),
                                 format!("`// {}` after a value is a comment in Ker, not Python floor division.", operand),
                             )
-                            .with_hint("Use `floor_div(a, b)` for floor division (or `quot(a, b)` to truncate toward zero); if it really is a comment, reword it or move it to its own line."),
+                            .with_hint("Use `floor_div(a, b)` for floor division (or `int::quot(a, b)` to truncate toward zero); if it really is a comment, reword it or move it to its own line."),
                         );
                     }
                 }

@@ -454,6 +454,13 @@ pub struct Infer<'r> {
     pub(super) local_fn_bodies: HashMap<NodeId, &'r Block>,
     /// The `resume` binders of the clauses enclosing the current expression.
     pub(super) active_conts: Vec<NodeId>,
+    /// Calls whose result type is `Never` (they fit any type, so their
+    /// recorded type is not `Never`): a call-like clause may end in one.
+    pub(super) diverging: HashSet<NodeId>,
+    /// `x == x` / `x != x` on one pure expression (its type, the comparison's
+    /// span and source, whether it was `==`): a `Float` one is linted once
+    /// types are known (`W_FLOAT_SELF_CMP`).
+    pub(super) self_cmps: Vec<(Ty, Span, SourceId, bool)>,
     /// `ThreadSafe`/`OneShot` obligations on the definition's own flexible
     /// row: checked (and the row closed) when the definition is done.
     pub(super) deferred_rows: Vec<(Pred, Span, SourceId)>,
@@ -535,6 +542,8 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         let_values: HashMap::new(),
         local_fn_bodies: HashMap::new(),
         active_conts: Vec::new(),
+        diverging: HashSet::new(),
+        self_cmps: Vec::new(),
         deferred_rows: Vec::new(),
         pending_preds: Vec::new(),
         closing_rows: false,
@@ -1207,6 +1216,19 @@ impl<'r> Infer<'r> {
             self.source = source;
             let msg = format!("This statement produces a value of type `{}` that is never used.", self.show(&t));
             self.error("E_UNUSED_VALUE", span, msg).hint = Some("Use `let _ = ...` to explicitly discard this value, or assign it back (Ker values are immutable).".into());
+        }
+        // Law Zero: `==` is reflexive on `Float`, so `x != x` is no NaN test.
+        for (t, span, source, eq) in std::mem::take(&mut self.self_cmps) {
+            if !matches!(self.s.zonk(&t), Ty::Con(TyCon::Float | TyCon::F32, _)) {
+                continue;
+            }
+            let msg = format!(
+                "This compares a `Float` with itself, so it is always {}: in Ker, `==` is reflexive on `Float` (`NaN == NaN`).",
+                if eq { "`true`" } else { "`false`" }
+            );
+            let mut d = Diagnostic::warning("W_FLOAT_SELF_CMP", source, span, msg);
+            d.hint = Some("Use `float::is_nan(x)` to check for NaN (or `float::ieee_eq(x, x)` for IEEE-754 equality).".into());
+            self.diags.push(d);
         }
         let matches = std::mem::take(&mut self.matches);
         let irref = std::mem::take(&mut self.irrefutable);

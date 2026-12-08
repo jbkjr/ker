@@ -313,7 +313,7 @@ fn classify(text: &str) -> InputKind {
         // `fn(x) { ... }` is a lambda expression, `fn name(...)` a declaration.
         [Tok::Kw(Kw::Fn), Tok::LParen, ..] => InputKind::Expr,
         [Tok::Kw(Kw::Struct), ..] => InputKind::Decl,
-        [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Prop | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
+        [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
         [Tok::At, ..] => InputKind::Decl,
         [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
@@ -332,10 +332,10 @@ fn item_kind(k: &ItemKind) -> (&'static str, &'static str) {
         ItemKind::Trait(_) => ("trait", "trait"),
         ItemKind::Impl(_) => ("impl", "impl"),
         ItemKind::Test(_) => ("test", "test"),
-        ItemKind::Prop(_) => ("test", "prop"),
+        ItemKind::Prop(_) => ("test", "test"),
         ItemKind::Use(_) => ("use", "use"),
         ItemKind::Struct(_) => ("type", "struct"),
-        ItemKind::Row(_) => ("effect", "row"),
+        ItemKind::Row(_) => ("effect", "alias"),
     }
 }
 

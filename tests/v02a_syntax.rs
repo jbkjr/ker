@@ -499,30 +499,38 @@ fn visibility_and_pub_use() {
 
 #[test]
 fn row_aliases() {
-    let m = parse_ok("pub row Console = {Stdout, Stderr, Stdin}\nrow MyRow[e] = {ReadFS | e}\npub row FS = {ReadFS, WriteFS}\n");
+    let m = parse_ok("pub alias Console = {Stdout, Stderr, Stdin}\nalias MyRow[e] = {ReadFS | e}\npub alias FS = {ReadFS, WriteFS}\n");
     let ItemKind::Row(c) = &m.items[0].kind else { panic!() };
     assert_eq!((c.name.as_str(), c.vis, c.row.labels.len()), ("Console", Visibility::Pub, 3));
     let ItemKind::Row(r) = &m.items[1].kind else { panic!() };
     assert_eq!(r.params, vec!["e".to_string()]);
     assert_eq!(r.row.rest.as_deref(), Some("e"));
-    canonical("pub row Console = {Stdout, Stderr, Stdin}\n\nrow MyRow[e] = {ReadFS | e}\n");
+    canonical("pub alias Console = {Stdout, Stderr, Stdin}\n\nalias MyRow[e] = {ReadFS | e}\n");
 }
 
 #[test]
 fn effect_modifiers_and_capabilities() {
-    let src = "pub cap effect ReadDir {\n  tail list(path: String) -> Array[String]\n  abort fail(msg: String)\n  multi flip(p: Float) -> Bool\n  plain() -> Int\n  abort(msg: String) -> Int\n}\n";
+    let src = "pub cap effect ReadDir {\n  list(path: String) -> Array[String]\n  fail(msg: String) -> Never\n  multi flip(p: Float) -> Bool\n  ctl ask() -> Int\n  abort(msg: String) -> Int\n  tail() -> Int\n}\n";
     let m = parse_ok(src);
     let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
     assert!(e.is_cap && e.vis == Visibility::Pub);
     let mods: Vec<Option<OpMod>> = e.ops.iter().map(|o| o.modifier).collect();
-    assert_eq!(mods, vec![Some(OpMod::Tail), Some(OpMod::Abort), Some(OpMod::Multi), None, None]);
-    // A bare operation is at-most-once (`Once`); an operation may still be *named* `abort`.
-    assert_eq!(e.ops[3].op_mod(), OpMod::Once);
+    assert_eq!(mods, vec![None, None, Some(OpMod::Multi), Some(OpMod::Ctl), None, None]);
+    let kinds: Vec<OpMod> = e.ops.iter().map(|o| o.op_mod()).collect();
+    // A bare operation is call-like (`Plain`), `-> Never` is abortive; an
+    // operation may still be *named* `abort` or `tail`.
+    assert_eq!(kinds, vec![OpMod::Plain, OpMod::Abort, OpMod::Multi, OpMod::Ctl, OpMod::Plain, OpMod::Plain]);
     assert_eq!(e.ops[4].name, "abort");
+    assert_eq!(e.ops[5].name, "tail");
     canonical(src);
-    // `ctl` and `fun` are rejected with clear messages.
-    assert_error("effect E { ctl ask() -> Int }", "E_PARSE");
+    // The pre-Tool-of-Thought modifiers get migration errors.
+    let t = assert_error("effect E { tail get() -> Int }", "E_PARSE");
+    assert!(t.message.contains("tail-resumptive by default; omit `tail`"), "{}", t.message);
+    let a = assert_error("effect E { abort stop(msg: String) }", "E_PARSE");
+    assert!(a.message.contains("Use `-> Never` instead of `abort`"), "{}", a.message);
     assert_error("effect E { fun get() -> Int }", "E_PARSE");
+    // `-> Never` already aborts: `ctl`/`multi` on it is a mistake.
+    assert_error("effect E { ctl stop() -> Never }", "E_PARSE");
     // Capability instances in rows.
     let f = fn_named(&parse_ok("fn f() -> Int ! {ReadDir@s, Console, State[Int]@t | e} { 1 }"), "f").clone();
     let row = f.row.unwrap();
@@ -545,7 +553,7 @@ fn attributes() {
     assert!(matches!(&fn_named(&m, "e").body.stmts[0], Stmt::Fn(f) if f.is_total && f.attrs.is_empty()));
     canonical("total fn a() {\n  1\n}\n\n@fbip(0) @tco\npub fn c() {\n  1\n}\n");
     // Attributes on effect operations, trait methods and impl methods.
-    canonical("effect E { tail get() -> Int }\n\nimpl Show[T] {\n  total fn show(x) {\n    \"T\"\n  }\n}\n");
+    canonical("effect E { ctl get() -> Int }\n\nimpl Show[T] {\n  total fn show(x) {\n    \"T\"\n  }\n}\n");
     assert_error("@foo fn f() { 1 }", "E_PARSE");
     // `@total` is gone: totality is the `total fn` modifier.
     let e = assert_error("@total fn f() { 1 }", "E_PARSE");
@@ -788,14 +796,14 @@ const KITCHEN_SINK: &str = r#"// v0.2a surface tour
 use std::dict
 pub use geo::{Shape, area}
 
-pub row Console = {Stdout, Stderr, Stdin}
+pub alias Console = {Stdout, Stderr, Stdin}
 
 pub cap effect ReadDir {
-  tail list(path: String) -> Array[String]
-  abort fail(msg: String) // no resume
+  list(path: String) -> Array[String]
+  fail(msg: String) -> Never // no resume
 }
 
-effect Meter { tail tick() -> Unit }
+effect Meter { ctl tick() -> Unit }
 
 pub struct Config { host: String, port: Int }
   invariant port > 0
@@ -1094,13 +1102,13 @@ fn block_bodied_arms_and_clauses_take_no_comma() {
 }
 
 #[test]
-fn effect_ops_are_newline_separated_and_abort_implies_never() {
-    let m = parse_ok("effect E {\n  tail get() -> Int\n  abort stop(msg: String)\n}\n");
+fn effect_ops_are_newline_separated_and_never_is_abortive() {
+    let m = parse_ok("effect E {\n  get() -> Int\n  stop(msg: String) -> Never\n}\n");
     let ItemKind::Effect(e) = &m.items[0].kind else { panic!() };
     assert_eq!(e.ops.len(), 2);
-    assert!(matches!(&e.ops[1].ret, TypeExpr::Named { path, .. } if path.to_text() == "Never"));
-    canonical("effect E {\n  tail get() -> Int\n  abort stop(msg: String)\n}\n");
+    assert_eq!(e.ops[1].op_mod(), OpMod::Abort);
+    canonical("effect E {\n  get() -> Int\n  stop(msg: String) -> Never\n}\n");
     // Commas are still accepted, and dropped; a one-op effect fits on a line.
     assert_eq!(fmt("effect E { get() -> Int, }"), "effect E { get() -> Int }\n");
-    assert_eq!(fmt("effect E { abort stop(msg: String) -> Never }"), "effect E { abort stop(msg: String) }\n");
+    assert_eq!(fmt("effect E { stop(msg: String) -> Never }"), "effect E { stop(msg: String) -> Never }\n");
 }

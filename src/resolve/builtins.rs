@@ -16,13 +16,13 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("approx", None, "(Float, Float, Float) -> Bool", &[], "approx(a, b, tol): |a - b| <= tol."),
     ("to_float", None, "(Int) -> Float", &[], "Convert an Int to a Float."),
     ("to_int", None, "(Float) -> Int", &[], "Truncate toward zero; traps on NaN or overflow."),
-    ("quot", None, "(Int, Int) -> Int", &[], "Integer division truncating toward zero; traps on zero."),
-    ("rem", None, "(Int, Int) -> Int", &[], "Remainder (sign of the dividend); traps on zero."),
+    ("quot", Some("int"), "(Int, Int) -> Int", &[], "int::quot(a, b): integer division truncating toward zero; traps on zero."),
+    ("rem", Some("int"), "(Int, Int) -> Int", &[], "int::rem(a, b): remainder with the sign of the dividend; traps on zero."),
     ("bit_xor", None, "(Int, Int) -> Int", &[], "Bitwise exclusive or."),
     ("bit_and", None, "(Int, Int) -> Int", &[], "Bitwise and."),
     ("bit_shr", None, "(Int, Int) -> Int", &[], "Logical shift right; traps unless 0 <= n < 64."),
     ("bit_shl", None, "(Int, Int) -> Int", &[], "Shift left; traps unless 0 <= n < 64."),
-    ("len", None, "(Array[a]) -> Int", &[], "Number of elements (`len(s)` on a String is `str::len`, its UTF-8 byte length)."),
+    ("len", Some("array"), "(Array[a]) -> Int", &[], "Number of elements (bare `len(x)` is the `Len` trait method)."),
     ("range", Some("array"), "(Int, Int) -> Array[Int]", &[], "array::range(lo, hi) = [lo, lo + 1, ..., hi - 1] (the eager form of the lazy `range`)."),
     ("sum", Some("array"), "(Array[Float]) -> Float", &[], "Sum of a Float array."),
     ("dot", Some("array"), "(Array[Float], Array[Float]) -> Float", &[], "Dot product; traps on length mismatch."),
@@ -48,7 +48,11 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "sorted_set", "fs", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error"];
+
+/// Prelude types (with their constructors) that live in a `std` sub-module
+/// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.
+pub const STD_SUB_TYPES: &[(&str, &str)] = &[("List", "list")];
 
 /// A `std` sub-module only the prelude itself can name (compiler helpers
 /// behind public prelude functions, such as `prim::parse_int`).

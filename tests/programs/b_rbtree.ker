@@ -1,5 +1,7 @@
 // Program B: a red-black tree (Okasaki) with contracts and a property test.
 
+use std::list::{List, Cons, Nil}
+
 type Color = Red | Black
 
 type Tree[k] = Leaf | Node(Color, Tree[k], k, Tree[k])
@@ -92,7 +94,7 @@ test "inserting keeps keys sorted and balanced" {
   assert not member(t, 10)
 }
 
-prop "insert keeps keys sorted" (xs: Array[Int]) {
+test "insert keeps keys sorted" (xs: Array[Int]) {
   let t = from_array(xs)
   increasing(to_list(t)) and black_height(t) >= 0
 }

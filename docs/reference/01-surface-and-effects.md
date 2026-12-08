@@ -1,0 +1,125 @@
+# Ker Reference — Chapter 1: Surface, Values, Effects, and Contracts (`v0.2a`)
+
+Ker is built on one core thesis: **nothing ambient**. Everything a function can do, need, assume, and guarantee appears in its signature; everything else is a plain immutable value.
+
+Five primitives carry the entire language:
+1. **Values** — immutable data (`Int`, `Float`, `Bool`, `String`, `Bytes`, `Array`, `Dict`, `SortedDict`, `Set`, structs, sum types, tuples).
+2. **Functions** — pure computations by default, with optional `total` guarantees.
+3. **Questions (`effect`)** — typed operations a computation may ask its surrounding context.
+4. **Answers (`handle` / `with`)** — folds over the tree of questions asked by a computation.
+5. **Propositions (`requires` / `ensures` / `spec`)** — preconditions, postconditions, invariants, and tests.
+
+---
+
+## 1. Values, Numeric Rules, and Law Zero
+
+### 1.1 Law Zero (Substitutability of `==`)
+Every type implements one coherent equality and ordering model (`Ord : Eq`):
+- `a == b` if and only if `cmp(a, b) == Equal`
+- `a < b` if and only if `cmp(a, b) == Less`
+- Whenever `a == b`, pure total functions preserve equality (with the documented sign-of-zero caveat on IEEE-754 hardware below).
+
+### 1.2 Numbers
+- **`Int`** represents $\mathbb{Z}$ with a 64-bit signed machine limit (overflow traps with exit code `3` rather than silently wrapping). Fixed-width scalars `I8`, `I16`, `I32`, `U8`, `U16`, `U32`, `U64`, and `F32` are ordinary types; `Int == I64` and `Float == F64`.
+- **Division & modulo:**
+  - `/` is real (`Float`) division. `Int / Int` is a compile error.
+  - `floor_div(a, b)` is Python-style floored integer division; `%` is Python-style floored modulo (`-1 % 5 == 4`).
+  - Truncating-toward-zero division lives in `std::int` (`int::quot`, `int::rem`).
+- **`Float` & `F32`:**
+  - Arithmetic (`+`, `-`, `*`, `/`, `sqrt`, `exp`, `log`) follows standard IEEE-754 hardware semantics (matching CPU/SIMD/BLAS/StableHLO).
+  - **`==`, `!=`, `<`, `<=`, `>`, `>=`, and `Ord::cmp` use NumPy total order everywhere:** `-0.0 == 0.0`, `-inf < finite < +inf`, and all `NaN` values are equal to each other and sort strictly last. Comparing `NaN` never crashes and never corrupts trees or sorts.
+  - Explicit IEEE-754 comparisons (`NaN != NaN`) live in `std::float`: `float::ieee_eq`, `float::ieee_ne`, `float::ieee_lt`, `float::ieee_le`, `float::ieee_gt`, `float::ieee_ge`, alongside `float::is_nan` and `float::is_finite`.
+  - *Documented hardware caveat:* the 5 sign-of-zero observers (`1.0 / ±0.0`, `atan2`, `copysign`, `signbit`, `to_bits`) can distinguish `-0.0` from `0.0`.
+
+### 1.3 Strings and Collections
+| Collection | Literal / Constructor | Ordering & Equality | Key Operations |
+|---|---|---|---|
+| `String` | `"hi {x:.2f}"`, `r#"raw"#` | UTF-8; `len(s)` is $O(1)$ UTF-8 bytes | `str::char_len`, `str::chars`, `trim`, `split`, `join`, `starts_with`, `ends_with`, `contains`, `slice`, `parse_int`, `parse_float` |
+| `Array[a]` | `[1, 2, 3]` | Contiguous COW buffer | `xs[i]`, `xs[i] = v`, `push`, `len`, `sort`, `sum`, `array::unique`, `indices`, `enumerate` |
+| `Dict[k, v]` | `["a": 1]`, empty `[:]` | **Insertion-ordered**; `==` is **order-sensitive** (`d1 == d2 <=> d1.entries() == d2.entries()`); derives `Ord` | `d[k]`, `d.get(k)`, `d[k] = v`, `keys`, `values`, `entries`, `dict::same_bindings(a, b)` |
+| `SortedDict[k, v]` | `sorted_dict::empty()` | **Sorted key order**; canonical order-independent map (`d1 == d2 <=> d1.entries() == d2.entries()`); derives `Ord` | `range(lo, hi)` (half-open `[lo, hi)`), `min_entry`, `max_entry`, `keys`, `values`, `entries` |
+| `Set[k]` | `set::empty()` | **Canonical sorted set** (`{1, 2} == {2, 1}`, sorted iteration, derives `Ord`) | `insert`, `remove`, `contains`, `len` |
+| `std::list::List[a]` | `use std::list::{List, Cons, Nil}` | Algebraic singly-linked list (out of bare prelude) | `list::map`, `list::fold`, `list::reverse` |
+
+### 1.4 Structs, Sum Types, Tuples, and `opaque`
+- Structs and structural records use `:` everywhere: `struct Point { x: Float, y: Float }`, `Point { x: 1.0, y: 2.0 }`, shorthand `Point { x, y }`, immutable update `Point { ..p, x: 5.0 }`.
+- Sum types: `type Shape = Circle { r: Float } | Rect { w: Float, h: Float }`.
+- Tuples support destructuring (`let (a, b) = p`) and positional indexing (`p.0`, `p.1`). Patterns support `pat as name` bindings.
+- `pub opaque struct Secret { ... }` hides fields outside its module and auto-derives nothing externally unless the owning module opts in via `derive(...)` or an `impl`.
+- `pub alias Name = ...` defines either a **type alias** or a **row alias** (e.g. `pub alias Console = {Stdout, Stderr, Stdin}`, `pub alias FS = {ReadFS, WriteFS}`) depending on its right-hand side.
+
+---
+
+## 2. Local `var`, Loops, and `with`
+
+- `var x = init` declares a block-local mutable binding supporting `=`, `+=`, `-=`, `*=`, `/=` and nested place updates (`cfg.port = 8080`, `grid[i][j] = v`). Under Perceus FBIP, uniquely owned values update in place with zero copies while shared snapshots stay intact.
+- **`var` as a scoped `State@x` handler:**
+  - When no closure or `with` continuation captures a `var`, it compiles as a plain zero-cost local (keeping pure functions pure and `total fn` proofs direct).
+  - When a closure or `with` continuation captures a `var` mutably, it carries a fresh scoped `State@x` instance in its effect row and cannot escape the `var`'s lexical scope (enforced by the same skolem-escape and `!Send` check as scoped capabilities).
+- **`with` has strictly two literal callback expansions:**
+  - `with f(args)` followed by `rest` expands literally to `f(args, fn() { rest })`.
+  - `with x <- f(args)` followed by `rest` expands literally to `f(args, fn(x) { rest })`.
+- `for x in xs { ... }` iterates over the value snapshot of `xs` taken at loop entry. `range(lo, hi)` is lazy.
+
+---
+
+## 3. Algebraic Effects and Capabilities
+
+Side effects appear after `!` in signatures (`fn main() ! Console`, `fn f() -> Int ! {ReadFS, Throw[IoError]}`). Functions with no `!` clause are pure.
+
+### 3.1 Four Operation Kinds
+```ker
+effect Store {
+  load(key: String) -> Int              // plain: call-like (tail-resumptive by default)
+  save(key: String, value: Int) -> Unit // plain: call-like
+}
+
+effect Yield[a] {
+  ctl yield(value: a) -> Unit           // ctl: one-shot control (may skip, defer, or post-process)
+}
+
+effect Dist {
+  multi flip(p: Float) -> Bool          // multi: may resume more than once
+  reject() -> Never                     // -> Never: abortive (unwinds + runs finally before clause; no resume)
+}
+
+cap effect ReadDir {                    // cap: no anonymous perform; must hold explicit handle `dir: ReadDir@s`
+  read_at(path: String) -> Result[String, IoError]
+  list_at(path: String) -> Result[Array[String], IoError]
+}
+```
+
+- **Plain (call-like) default:** Every control-flow path in a handler clause for a plain op must end in **either a tail `resume(...)` or an expression of type `Never`** (such as `throw(...)`). Accidentally forgetting `resume()` is a compile error.
+- **`ctl`:** One-shot control. Handler may omit `resume`, store the one-shot continuation, or run code after `resume(v)`.
+- **`multi`:** May invoke `resume` zero, one, or many times.
+- **`-> Never`:** Unwinds the handled computation and executes inner `finally` clauses in LIFO order *before* running the clause; `resume` is not bound.
+- **`cap effect`:** Disallows bare/anonymous performs; handlers must be named (`handle ... as h`), minting a fresh non-escaping skolem instance `E@s`.
+
+### 3.2 Handlers, `state`, `finally`, `Mask`, and `OneShot`
+- **Single handler-state protocol:** `handle body() state n = 0 { return(x) => (x, n), ... }`. Inside clauses, `n` is a clause-scoped `var` and `resume(v)` (or `resume()` for `Unit`) passes only the operation's result. Handler state travels per-branch with continuations under `multi` effects.
+- **`finally => cleanup()`:** Runs deterministically once per acquisition (in LIFO order) on normal return, abort/`Throw`, or cancellation, with handler `state` in scope. Requires `OneShot` on body, `return`, and `finally` rows so `multi` effects cannot duplicate cleanup.
+- **Abstraction safety (`Mask` & `Dup`):** Weakening a computation over a rigid row variable `e` inserts `Mask[L]` (skip depth +1), so no handler can silently intercept effects hidden inside a caller's abstract row `e`.
+- **Errors (`Throw[e]`, `?`, `attempt`):** `?` turns `Result[a, e]` into `a ! Throw[e]`; `with attempt()` turns `Throw[e]` back into `Result[a, e]`. Unhandled `Throw` in `main` exits with code `1`; fatal traps exit with code `3`.
+
+---
+
+## 4. Contracts, Mathematical `total fn`, and Tests
+
+- **Ordinary contracts (`requires` / `ensures` / `invariant`):** Non-recursive $O(1)$ pure predicates checked statically where possible (`Proved`) and kept at runtime otherwise (`RuntimeCheck`). `result` is bound contextually inside `ensures`.
+- **Spec contracts (`spec requires` / `spec ensures` / `spec invariant`):** Arbitrary (including recursive) pure specifications checked in `ker test` and debug builds, erased in `--release`, and never assumed by the prover.
+- **Mathematical `total fn`:**
+  - Must prove termination statically (structural recursion or proved decreasing measure — no runtime `decreases` traps).
+  - Must statically discharge domain preconditions (`xs[i]`, `d[k]`, division/modulo by zero, empty `last`, callee `requires`) via `requires`, guards, `for i in range(0, len(xs))`, `indices()`, `enumerate()`, or `.get()` — otherwise emits `E_TOTAL_OBLIGATION`.
+  - Plain `fn` keeps runtime checks for zero Day-1 friction.
+  - Hardware representation limits (64-bit `Int` overflow, OOM, stack limit) sit outside `total fn` and are reported separately in `ker audit` (`may_overflow`).
+- **Unified `test` (unit & property tests):**
+  - Unit test: `test "addition" { assert 1 + 1 == 2 }`
+  - Property test: `test "floor_mod range" (a: Int, b: Int) { b <= 0 or (a % b >= 0 and a % b < b) }` (returns `Bool` so the shrinker can find minimal counterexamples).
+  - Tests are hermetic: direct host I/O effects are forbidden inside `test` blocks.
+
+---
+
+## 5. Core Traits & CLI Summary
+
+- **Core traits:** `Eq`, `Ord : Eq`, `Show`, `Display`, `Arbitrary`, `Len`, `Index` (with `has(self, k)`), `IndexSet`, `Iterator`, `Iterable`, `Send`, `Data`.
+- **CLI:** `ker check` (`--strict`, `--json`), `ker run` (`--contracts=verify-proved`), `ker test` (`--seed`, `--samples`), `ker fmt` (`--check`, `--write`), `ker audit` (`--json`), `ker iface`, `ker hash`, `ker graph`, `ker query`, `ker repl`.

@@ -269,3 +269,59 @@ All decisions below were debated by the full **5-Model Council** (Fable `xhigh`,
    - **Named/Default Args & Struct Field Defaults:** Land before `v0.8` `std::tensor` freezes APIs (zero dynamic `kwargs`, zero overloading).
    - **Numerical Computing (`v0.8`):** Do NOT restrict default tensor dtype around Apple Metal's lack of `F64`; expand StableHLO gate with `gather`, `concatenate`, `select`, `convolution` (MLP, CNN, Transformer + `grad`); convene a dedicated 5-model Numerical Computing Council right before `v0.8` while preserving DLPack/StableHLO/PyTorch/JAX interop.
 3. **Engineering Cadence:** Periodic codebase-hygiene & modularity reviews at major milestone freezes (`v0.2a`, `v0.2b`, `v0.4`, `v0.6`).
+
+---
+
+## 8. Tool-of-Thought Pillar, Anti-Centroid Council Rules & Split Documentation Cadence (5-Model Council + Fable Stage-2 Falsification + Jack, 2026-12-07)
+
+Right before freezing `v0.2a`, Jack elevated **Kenneth E. Iverson's *"Notation as a Tool of Thought"* (1979 Turing Award lecture)** into a first-class foundational pillar of Ker: learning Ker should genuinely upgrade how a mathematician or systems/ML engineer thinks — through a small set of clean, composable primitives whose algebraic laws can be trusted without fear.
+
+### 8.1 Core Thesis & Anti-Centroid Design Rules
+- **The Named Thesis ("Nothing ambient"):** Everything a function can do, need, assume, and guarantee is in its signature; everything else is a value. Five primitives: **values, functions, questions (effects), answers (handlers), and propositions (contracts).**
+- **Flipped Tie-Breaker Rule:**
+  - *Surface punctuation:* familiar wins ties (no gratuitous symbol soup).
+  - *Semantics & algebraic laws:* **clarifying beats familiar.** The burden of proof is on "what Python/Rust did" to show a real structural/hardware cost, never mere habit.
+- **Anti-Centroid Two-Stage Council Protocol (for language design; bug/soundness audits keep strict unanimity):**
+  1. Never use numeric scores or unanimity on design choices — a sharp split with concrete tradeoffs surfaces the real choice frontier for Jack.
+  2. Separate **Stage 1 (independent bold proposers + subtraction budget)** from **Stage 2 (adversarial falsifiers)** where *"Python/Rust doesn't do it that way"* is disallowed as a veto — only concrete 15-line Ker programs showing a broken law, soundness hole, or real ergonomic breakdown count.
+  3. Enforce artifact-first before/after code comparisons and a concept-count audit ("what gets deleted/unified?").
+
+### 8.2 Locked Tool-of-Thought Surface & Semantics Decisions (Superseding Prior §1/§5 Conflicts)
+1. **Law Zero — Coherent Equality (`Ord : Eq`):**
+   - **Float/F32:** Standard IEEE-754 hardware arithmetic (matching CPU/SIMD/BLAS/StableHLO), with **NumPy total order for `==`, `!=`, `<`, `<=`, `>`, `>=`, and `Ord::cmp` everywhere** (`-0.0 == 0.0`, `-inf < finite < +inf`, all `NaN`s equal and sorted strictly last). Restores `Ord : Eq` (`a == b <=> cmp(a, b) == Equal`, `a < b <=> cmp(a, b) == Less`), fixes `Tree[Float]` NaN bugs, adds explicit `float::ieee_eq`/`ieee_ne`/`ieee_lt`/`ieee_le`/`ieee_gt`/`ieee_ge`, and lints `x != x` on `Float` → `float::is_nan(x)`. Narrow documented sign-of-zero observer caveat (`1.0 / ±0.0`, `atan2`, `copysign`, `signbit`, `to_bits`).
+   - **Dict & SortedDict:** Insertion-ordered `Dict[k, v]` uses **order-sensitive `==`** (`d1 == d2 <=> d1.entries() == d2.entries()`) and derives `Ord[Dict]` cleanly, with **`dict::same_bindings(a, b)`** for order-independent checks (and a helpful `assert` diff message when entries match in different order). `SortedDict[k, v]` remains the canonical order-independent mathematical map.
+   - **One Canonical Sorted `Set[k]`:** Delete insertion-ordered `Set` (`SortedSet` becomes `Set`, order-independent `==`, canonical sorted iteration, `Ord[Set]`); add `array::unique(xs)` for order-preserving deduplication.
+2. **Mathematical `total fn` (L2):**
+   - `total fn` means **terminates AND discharges all domain preconditions statically** (`xs[i]`, `d[k]`, `floor_div`/`%`/`int::quot`/`int::rem` by zero, `last` on empty, callee `requires`) via `Index::has` + deterministic difference-logic/range facts (`range(lo, hi)`, `indices()`, `enumerate()`, `push`, `xs[i] = v`, `d[k] = v`, `a % b`, branch guards) or lifts them into `requires` (`E_TOTAL_OBLIGATION`).
+   - Plain `fn` stays Day-1 friction-free (unproved preconditions remain runtime checks).
+   - **Drop `guarded` runtime `decreases` from `total fn`:** a `total fn`'s termination must be proved, not runtime-trapped.
+   - **64-bit `Int` overflow sits outside `total fn` as a hardware representation limit** (alongside OOM and stack exhaustion; `Int` is specified as $\mathbb{Z}$ with a 64-bit machine limit, reported separately as `may_overflow` in `ker audit`).
+3. **Compressed Effect Vocabulary (L3 — Opus Flipped Default + Fable Stage-2 `ADOPT`):**
+   - **Drop `abort` keyword:** An op declared `-> Never` IS an abortive op (unwinds + runs inner `finally` before entering clause; omits `resume`; lints unbound op-level return var `-> a` → `-> Never`).
+   - **Flip default & drop `tail` keyword:** Plain `op(..) -> T` is **call-like (tail-resumptive)** by default! Every path in a plain clause must end in **either a tail `resume(...)` OR an expression of type `Never`** (e.g., `throw(Diverged)` so replay/circuit-breakers work visibly in the row!).
+   - **`ctl op(..) -> T`** opts into one-shot control (may skip, store continuation, or run code after `resume`, e.g., `Yield`, `Async`, `RevAD`).
+   - **`multi op(..) -> T`** opts into multi-shot control (e.g., `Dist::flip`).
+   - **Keep `cap` on `cap effect`** as one lightweight bit ("no anonymous perform; must hold explicit handle like `dir.read_at(p)`").
+4. **Koka-Style `var` = Scoped `State@x` Handler:**
+   - Uncaptured `var` compiles as a plain zero-cost local (pure functions & `total fn` prover unaffected).
+   - Closure- or `with`-captured `var` desugars to a scoped `State@x` handler at its declaration, tracked in the closure's row and guarded by the exact same skolem-escape & `!Send` check as `ReadDir@s`.
+   - `with f(a); rest ≡ f(a, fn() { rest })` becomes **100% literally true**!
+   - Keep `handle ... state n = 0` intact (handler `state` travels per-branch with continuations under `multi`, whereas an outer `var` is shared across branches — both tested!).
+5. **Surface Subtractions (Locked Before `v0.2a` Freeze):**
+   - Fold `prop` into `test "name" (params) { ... }` (a unit test is a 0-param property).
+   - Fold `row` into `alias` (`pub alias Console = {Stdout, Stderr, Stdin}`).
+   - Move `List`/`Cons`/`Nil` out of bare prelude into `std::list`.
+   - Move `quot`/`rem` into `std::int` (`int::quot`, `int::rem`) and drop redundant `floor_mod` (`%` IS floored mod).
+   - Replace ad-hoc head-type overloading for `len`/`map`/`filter` with normal `trait Len[c]` + uniform dot-call `x.map(f)` / `x.filter(p)`.
+6. **Additive Tool-of-Thought Pillars Across `v0.2b`–`v0.8`:**
+   - **L1 — Executable `law`s on `trait`s & `effect`s (`v0.4`, reserved in `v0.2a`):** Checked by `Arbitrary` + shrinking + derived `E::Call`/`E::Reply`/`E::replay` contextual equivalence harness (`(result, final_state, outer_trace)`), `@unlawful("reason")` audited; only `Proved` laws license compiler rewrites.
+   - **L4 — Non-Dependent Dex-Style Typed Index Sets (`v0.8`, syntax & ABI hooks reserved in `v0.2a`–`v0.2b`):** Finite index sets as ordinary `Kind::Type`s (`Fin[n]`, enums, products, runtime skolems via `with x <- xs.sized()`), nested flat rectangular tables unifying `Array[T] ≅ ∃n. Tensor[T, n]` in one `v0.2b` runtime ABI, mathematical comprehensions `[i, j => sum(l => a[i, l] * b[l, j])]` with 0 bounds obligations in `total fn`, retiring `Dim`/`Shape` arithmetic kinds, and separating strict fixed-order `sum` from explicit reassociating BLAS/StableHLO contractions (with comprehensions as executable `law` reference specs!).
+   - **L5 — Generic Effect Trace/Record/Replay (`v0.4`–`v0.6`):** Reuses L1's derived `E::Call`/`E::Reply`; never pierces `Mask` (whole-program `ker run --record`/`--replay` at host boundary; explicit per-effect / proxy wrapping in-language).
+
+### 8.3 Split Documentation Cadence & Explicit Doc/Doctest Exit Gates
+1. **Along the way (every milestone freeze `v0.2a`, `v0.2b`, `v0.4`, `v0.6`, `v0.8`):**
+   - **`TUTORIAL.md` + `examples/`** stay lean, thesis-driven ("one model, multiple answerers; handlers as folds; mutation without aliasing; algebraic laws"), and **100% CI doc-tested** (`ker check`/`test`/`run`/`fmt --check`). Treat `TUTORIAL.md` as a design mirror — caveat-heavy prose signals a design smell to fix, not document around.
+   - **Inline `///` doc comments** (purpose, edge cases, complexity contract, short runnable example) written alongside every prelude/stdlib item so `ker doc` in `v0.4` produces the API reference + runnable doctests with zero backfill.
+   - **Incremental user reference chapters (`docs/reference/`):** distilled as each subsystem locks (`01-surface-and-effects.md` at `v0.2a`, `02-memory-fbip-ffi.md` at `v0.2b`–`v0.3`, `03-packages-and-tools.md` at `v0.4`, `04-concurrency-and-stdlib.md` at `v0.6`, `05-tensors-and-ad.md` at `v0.8`), rather than letting `PLAN_V1.md` double as user docs.
+2. **Cohesive editorial pass (`v0.8` → `v1.0`):**
+   - Write the unified **"Ker Book"** (including *"How to Think in Ker"*, cookbook, and *"Coming from Python / Rust / Haskell"* guides), overhaul `README.md`, and verify the full `ker doc` site + every doctest as a hard `v1.0` exit gate.

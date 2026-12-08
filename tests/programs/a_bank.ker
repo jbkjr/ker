@@ -11,7 +11,7 @@ effect Store {
 }
 
 /// Abort the current transaction with a message.
-effect Fail { fail(msg: String) -> a }
+effect Fail { fail(msg: String) -> Never }
 
 fn deposit(acct: String, amount: Int) ! Store {
   set_balance(acct, get_balance(acct) + amount)

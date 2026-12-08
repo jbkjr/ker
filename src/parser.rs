@@ -109,12 +109,12 @@ fn is_item_start(t: &Tok, next: &Tok) -> bool {
                 | Kw::Impl
                 | Kw::Let
                 | Kw::Test
-                | Kw::Prop
                 | Kw::Use
                 | Kw::Pub
                 | Kw::Opaque
         ) | Tok::At
     ) || matches!((t, next), (Tok::Lower(w), Tok::Upper(_)) if w == "row")
+        || matches!((t, next), (Tok::Lower(w), Tok::Str(_)) if w == "prop")
         || matches!((t, next), (Tok::Lower(w), Tok::Kw(Kw::Effect)) if w == "cap")
         || matches!((t, next), (Tok::Lower(w), Tok::Kw(Kw::Fn)) if w == "total")
 }
@@ -214,6 +214,41 @@ impl<'a> Parser<'a> {
 
     fn error<T>(&mut self, span: Span, msg: impl Into<String>) -> PResult<T> {
         self.error_code("E_PARSE", span, msg)
+    }
+
+    /// Reserved (v0.8): `i =>` / `i, j =>` index binders right after `[` or
+    /// `for`. Returns the number of tokens up to and including the `=>`.
+    fn index_binders_ahead(&self) -> Option<usize> {
+        let mut n = 0;
+        loop {
+            if !matches!(self.peek_at(n), Tok::Lower(_)) {
+                return None;
+            }
+            match self.peek_at(n + 1) {
+                Tok::FatArrow => return Some(n + 2),
+                Tok::Comma => n += 2,
+                _ => return None,
+            }
+        }
+    }
+
+    fn index_comprehension_error<T>(&mut self, start: usize) -> PResult<T> {
+        let n = self.index_binders_ahead().unwrap_or(1);
+        let end = self.toks[(self.pos + n - 1).min(self.toks.len() - 1)].span.end;
+        self.error_code(
+            "E_UNSUPPORTED",
+            Span::new(start, end),
+            "Typed index comprehensions (`[i => expr]`, `[i, j => expr]`, `for i => expr`) land in v0.8. For now write `range(0, n).map(fn(i) { ... })` or a `for i in range(0, n) { ... }` loop.",
+        )
+    }
+
+    /// Reserved (v0.4): `law` declarations inside a `trait` or `effect`.
+    fn law_reserved(&mut self) -> PResult<()> {
+        if self.at_word("law") && matches!(self.peek_at(1), Tok::Lower(_) | Tok::Upper(_) | Tok::Str(_)) {
+            let span = self.span();
+            return self.error_code("E_UNSUPPORTED", span, "Executable laws land in v0.4; state the property as a `test \"name\" (x: T) { ... }` for now.");
+        }
+        Ok(())
     }
 
     fn error_code<T>(&mut self, code: &str, span: Span, msg: impl Into<String>) -> PResult<T> {
@@ -468,20 +503,28 @@ impl<'a> Parser<'a> {
                 ItemKind::Struct(self.struct_decl(vis, opaque)?)
             }
             Tok::Lower(w) if w == "row" && matches!(self.peek_at(1), Tok::Upper(_)) => {
-                self.bump();
-                let (name, name_span) = self.expect_upper("for the row alias name")?;
-                let params = self.type_params()?;
-                self.expect(&Tok::Eq, "after the row alias name")?;
-                let row = self.row()?;
-                ItemKind::Row(RowAliasDecl { vis, name, name_span, params, row })
+                let span = self.span();
+                return self.error(span, "Use `alias Name = { ... }` instead of `row`: an alias whose right-hand side is `{Effect, ...}` is a row alias (`pub alias Console = {Stdout, Stderr, Stdin}`).");
+            }
+            Tok::Lower(w) if w == "prop" && matches!(self.peek_at(1), Tok::Str(_)) => {
+                let span = self.span();
+                return self.error(span, "Use `test \"name\" (params) { ... }` instead of `prop`: a test with parameters is a property test (`test \"commutes\" (x: Int, y: Int) { x + y == y + x }`).");
             }
             Tok::Kw(Kw::Alias) => {
                 self.bump();
                 let (name, name_span) = self.expect_upper("for the alias name")?;
                 let params = self.type_params()?;
                 self.expect(&Tok::Eq, "after the alias name")?;
-                let ty = self.ty()?;
-                ItemKind::Alias(AliasDecl { vis, name, name_span, params, ty })
+                // `alias Console = {Stdout, Stderr}`: a `{` that does not open
+                // a record type (`{x: Int}`) makes a row alias.
+                let is_row = self.at(&Tok::LBrace) && !matches!((self.peek_at(1), self.peek_at(2)), (Tok::Lower(_), Tok::Colon));
+                if is_row {
+                    let row = self.row()?;
+                    ItemKind::Row(RowAliasDecl { vis, name, name_span, params, row })
+                } else {
+                    let ty = self.ty()?;
+                    ItemKind::Alias(AliasDecl { vis, name, name_span, params, ty })
+                }
             }
             Tok::Kw(Kw::Effect) => {
                 self.bump();
@@ -511,16 +554,16 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::Test) => {
                 self.bump();
                 let name = self.expect_str("for the test name")?;
-                let body = self.block()?;
-                ItemKind::Test(TestDecl { name, body })
-            }
-            Tok::Kw(Kw::Prop) => {
-                self.bump();
-                let name = self.expect_str("for the property name")?;
-                self.expect(&Tok::LParen, "before the property's parameters")?;
-                let params = self.params()?;
-                let body = self.block()?;
-                ItemKind::Prop(PropDecl { name, params, body })
+                // `test "name" (x: Int) { bool_expr }` is a property test;
+                // `test "name" { stmts }` a unit test.
+                if self.eat(&Tok::LParen) {
+                    let params = self.params()?;
+                    let body = self.block()?;
+                    ItemKind::Prop(PropDecl { name, params, body })
+                } else {
+                    let body = self.block()?;
+                    ItemKind::Test(TestDecl { name, body })
+                }
             }
             other => {
                 let span = self.span();
@@ -838,42 +881,42 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RParen, "to close the parameters")?;
-        // An `abort` operation never returns: `-> Never` may be omitted.
-        let ret = if modifier == Some(OpMod::Abort) && !self.at(&Tok::Arrow) {
-            let at = self.prev_end();
-            TypeExpr::Named { path: Path::simple("Never", Span::new(at, at)), args: Vec::new(), span: Span::new(at, at) }
-        } else {
-            self.expect(&Tok::Arrow, "before the result type")?;
-            self.ty()?
-        };
+        self.expect(&Tok::Arrow, "before the result type")?;
+        let ret = self.ty()?;
+        if let (Some(m), true) = (modifier, ret.is_never_name()) {
+            let span = ret.span();
+            return self.error(span, format!("An operation returning `Never` already aborts (it unwinds to its handler and never resumes); drop `{}`.", m.as_str()));
+        }
         let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
         Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None })
     }
 
-    /// `tail` / `abort` / `multi` before an operation name. Bare is at-most-once.
+    /// `ctl` / `multi` before an operation name. Bare is call-like
+    /// (tail-resumptive); `-> Never` is abortive. `tail` and `abort` are the
+    /// pre-Tool-of-Thought spellings and get a migration error.
     fn op_modifier(&mut self) -> PResult<Option<OpMod>> {
         if let Tok::Lower(w) = self.peek().clone() {
             if matches!(self.peek_at(1), Tok::Lower(_)) {
                 match w.as_str() {
-                    "tail" => {
+                    "ctl" => {
                         self.bump();
-                        return Ok(Some(OpMod::Tail));
-                    }
-                    "abort" => {
-                        self.bump();
-                        return Ok(Some(OpMod::Abort));
+                        return Ok(Some(OpMod::Ctl));
                     }
                     "multi" => {
                         self.bump();
                         return Ok(Some(OpMod::Multi));
                     }
-                    "ctl" => {
+                    "tail" => {
                         let span = self.span();
-                        return self.error(span, "Effect operations are at-most-once by default; omit `ctl` and write the operation name directly.");
+                        return self.error(span, "Operations are tail-resumptive by default; omit `tail` (or use `ctl` for control operations).");
+                    }
+                    "abort" => {
+                        let span = self.span();
+                        return self.error(span, "Use `-> Never` instead of `abort`: an operation returning `Never` unwinds to its handler (`fail(msg: String) -> Never`).");
                     }
                     "fun" => {
                         let span = self.span();
-                        return self.error(span, "Tail-resumptive effect operations use `tail`, not `fun`.");
+                        return self.error(span, "Operations are call-like (tail-resumptive) by default; omit `fun` (or use `ctl` for control operations).");
                     }
                     _ => {}
                 }
@@ -891,6 +934,7 @@ impl<'a> Parser<'a> {
         // between them is tolerated.
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
+            self.law_reserved()?;
             let attrs = self.attrs()?;
             let modifier = self.op_modifier()?;
             ops.push(self.op_sig(start, attrs, modifier, false)?);
@@ -922,6 +966,7 @@ impl<'a> Parser<'a> {
         let mut assoc_types = Vec::new();
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
+            self.law_reserved()?;
             if self.eat_kw(Kw::Type) {
                 let (n, _) = self.expect_upper("for the associated type's name")?;
                 assoc_types.push((n, Span::new(start, self.prev_end())));
@@ -1881,6 +1926,9 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return Ok(self.mk(ExprKind::Dict(Vec::new()), start));
                 }
+                if self.index_binders_ahead().is_some() {
+                    return self.index_comprehension_error(start);
+                }
                 self.struct_ok(|p| {
                     if p.eat(&Tok::RBracket) {
                         return Ok(p.mk(ExprKind::Array(Vec::new()), start));
@@ -1968,6 +2016,9 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::If) => self.if_expr(),
             Tok::Kw(Kw::For) => {
                 self.bump();
+                if self.index_binders_ahead().is_some() {
+                    return self.index_comprehension_error(start);
+                }
                 let pat = self.pat()?;
                 if !self.eat_kw(Kw::In) {
                     let found = self.peek().describe();
@@ -2464,7 +2515,7 @@ mod tests {
             r#"
 use std::dict::{insert, Dict}
 pub type Tree[k] = Leaf | Node(Tree[k], k, Tree[k])
-effect Fail { fail(msg: String) -> a }
+effect Fail { fail(msg: String) -> Never }
 fn f(x, y: Int) -> Int ! {Console | e} where Ord[a] requires x > 0 {
   let p = { a: 1, b: 2 };
   let q = { ..p, a: 3 };
@@ -2473,7 +2524,7 @@ fn f(x, y: Int) -> Int ! {Console | e} where Ord[a] requires x > 0 {
 }
 let k = 3
 test "t" { assert 1 + 2 * 3 == 7 }
-prop "p" (xs: Array[Int]) { len(xs) >= 0 }
+test "p" (xs: Array[Int]) { len(xs) >= 0 }
 "#,
         );
         assert_eq!(m.items.len(), 7);

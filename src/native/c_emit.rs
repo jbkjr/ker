@@ -965,11 +965,11 @@ impl Emit<'_> {
                     CmpOp::Gt => (4, ">"),
                     CmpOp::Ge => (5, ">="),
                 };
-                // Scalars compare directly (IEEE semantics for floats: NaN
-                // is unequal to everything and unordered).
+                // Scalars compare directly; floats by the NumPy total order
+                // (Law Zero: `-0.0 == 0.0`, `NaN == NaN`, `NaN` sorts last).
                 let call = match tys.first() {
                     Some(IrType::Int | IrType::Bool) => format!("kt_bool({} {o} {})", i(self, 0), i(self, 1)),
-                    Some(IrType::Float) => format!("kt_bool({} {o} {})", f(self, 0), f(self, 1)),
+                    Some(IrType::Float) => format!("kt_bool(kt_fcmp({}, {}) {o} 0)", f(self, 0), f(self, 1)),
                     Some(IrType::Unit) => {
                         format!("kt_bool({})", matches!(c, CmpOp::Eq | CmpOp::Le | CmpOp::Ge) as u8)
                     }

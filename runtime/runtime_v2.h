@@ -153,6 +153,8 @@ int kt_dict_get(const KtCtx *, const KtDict *, KtValue, KtValue *);
 size_t kt_dict_size(const KtDict *);
 int kt_dict_next(const KtDict *, size_t *, KtValue *, KtValue *);
 int kt_dict_eq(KtCtx *, const KtDict *, const KtDict *, KtCompare, const void *);
+int kt_dict_cmp(KtCtx *, const KtDict *, const KtDict *, KtCompare, const void *);
+int kt_dict_same_bindings(KtCtx *, const KtDict *, const KtDict *, KtCompare, const void *);
 KtSortedDict *kt_sorted_new(KtCtx *, const KtOrd *);
 KtSortedDict *kt_sorted_put(KtCtx *, KtSortedDict *, KtValue, KtValue);
 KtSortedDict *kt_sorted_remove(KtCtx *, KtSortedDict *, KtValue); /* key borrowed */

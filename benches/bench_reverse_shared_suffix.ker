@@ -1,5 +1,6 @@
 // Benchmark 3 (Gate 2b): Shared-suffix list reversal (unique prefix = 6,000, shared suffix = 4,000).
 // Target: Reuses EXACTLY the 6,000 unique prefix cells and allocates 4,000 fresh cells for the shared suffix.
+use std::list::{List, Cons, Nil}
 
 fn build_list(n: Int, acc: List[Int]) -> List[Int]
   decreases n

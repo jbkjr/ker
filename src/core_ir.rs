@@ -777,7 +777,7 @@ pub enum BuiltinOp {
     OpenReadDir,
     /// `fs::open_write_dir(path)`: a confined writable directory handle.
     OpenWriteDir,
-    /// `Int` floored modulo (`%`, `floor_mod`); traps on zero.
+    /// `Int` floored modulo (`%`); traps on zero.
     FloorMod,
     /// `str::starts_with(s, prefix)`.
     StrStartsWith,

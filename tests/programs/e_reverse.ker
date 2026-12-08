@@ -1,5 +1,7 @@
 // Program E: accumulator-style list reversal.
 
+use std::list::{List, Cons, Nil}
+
 fn reverse(xs: List[Int], acc: List[Int]) -> List[Int] {
   match xs {
     Nil => acc,

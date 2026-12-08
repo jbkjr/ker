@@ -65,7 +65,7 @@ fn main() -> Unit ! Console {
 #[test]
 fn evil_handlers_abort_or_trap_on_a_second_resume() {
     // Never resuming aborts the rest of the body.
-    let abort = r#"effect Ask { ask() -> Int }
+    let abort = r#"effect Ask { ctl ask() -> Int }
 fn main() -> Unit ! Console {
   let r = handle { println("before"); let x = ask(); println("after"); x } { ask() => 99 }
   println(show(r))
@@ -73,7 +73,7 @@ fn main() -> Unit ! Console {
 "#;
     assert_eq!(out(abort), "before\n99\n");
     // Resuming a one-shot continuation twice traps.
-    let twice = "effect Ask { ask() -> Int }\nfn main() -> Unit ! Console {\n  let r = handle ask() + 1 { ask() => resume(1) + resume(2) }\n  println(show(r))\n}\n";
+    let twice = "effect Ask { ctl ask() -> Int }\nfn main() -> Unit ! Console {\n  let r = handle ask() + 1 { ask() => resume(1) + resume(2) }\n  println(show(r))\n}\n";
     let (e, _) = trap(twice);
     assert_eq!(e.code, "E_ONESHOT_VIOLATED");
     assert_eq!(e.exit_code(), 3);
@@ -81,7 +81,7 @@ fn main() -> Unit ! Console {
 
 #[test]
 fn aliased_double_resume_traps() {
-    let src = "effect Ask { ask() -> Int }\nfn main() -> Unit ! Console {\n  let r = handle ask() + 1 { ask() => { let k = resume; let j = k; k(1) + j(2) } }\n  println(show(r))\n}\n";
+    let src = "effect Ask { ctl ask() -> Int }\nfn main() -> Unit ! Console {\n  let r = handle ask() + 1 { ask() => { let k = resume; let j = k; k(1) + j(2) } }\n  println(show(r))\n}\n";
     let (e, _) = trap(src);
     assert_eq!(e.code, "E_ONESHOT_VIOLATED");
     // A `multi` operation may.
@@ -359,7 +359,7 @@ fn unhandled_throw_exits_1_and_a_trap_exits_3() {
 // ---------------------------------------------------------------------------
 // `finally`
 
-const FINALLY: &str = r#"effect Ask { ask() -> Int }
+const FINALLY: &str = r#"effect Ask { ctl ask() -> Int }
 
 fn fin0() -> Int ! Console {
   handle 5 { ask() => resume(1), finally => println("fin0") }
@@ -392,7 +392,7 @@ fn finally_runs_before_the_return_clause_and_sees_the_state() {
 
 #[test]
 fn finally_runs_lifo_when_a_trap_unwinds_even_if_a_finally_traps() {
-    let src = r#"effect Ask { ask() -> Int }
+    let src = r#"effect Ask { ctl ask() -> Int }
 fn main() -> Unit ! Console {
   let _ = handle {
     handle ask() { ask() => resume(1), finally => { println("inner fin"); let xs = [1]; println(show(xs[3])) } }
@@ -441,7 +441,7 @@ fn directory_capabilities_are_confined() {
 // Collections, strings, scalars
 
 #[test]
-fn dict_float_keys_use_total_order_while_eq_is_ieee() {
+fn dict_float_keys_and_eq_share_the_total_order() {
     let src = r#"fn main() -> Unit ! Console {
   let nan = 0.0 / 0.0
   var d: Dict[Float, String] = [:]
@@ -451,18 +451,21 @@ fn dict_float_keys_use_total_order_while_eq_is_ieee() {
   d[-0.0] = "nz"
   d[1.5] = "x"
   println(show((d, len(dict::entries(d)))))
-  println(show((nan == nan, 0.0 == -0.0, nan < 1.0)))
+  let other = 0.0 / 0.0
+  println(show((nan == other, 0.0 == -0.0, nan < 1.0)))
   let s: SortedDict[Float, Int] = [2.0: 1, nan: 2, -1.0: 3]
   println(show(s))
 }
 "#;
-    assert_eq!(out(src), "([NaN: \"b\", 0.0: \"nz\", 1.5: \"x\"], 3)\n(false, true, false)\n[-1.0: 3, 2.0: 1, NaN: 2]\n");
+    assert_eq!(out(src), "([NaN: \"b\", 0.0: \"nz\", 1.5: \"x\"], 3)\n(true, true, false)\n[-1.0: 3, 2.0: 1, NaN: 2]\n");
 }
 
 #[test]
-fn dict_and_set_equality_ignore_insertion_order() {
-    let src = "fn main() -> Unit ! Console {\n  let a: Dict[String, Int] = [\"x\": 1, \"y\": 2]\n  let b: Dict[String, Int] = [\"y\": 2, \"x\": 1]\n  println(show((a == b, a[\"y\"])))\n}\n";
-    assert_eq!(out(src), "(true, 2)\n");
+fn dict_equality_sees_insertion_order_and_sets_are_canonical() {
+    // Law Zero: `Dict ==` compares the entries in order;
+    // `dict::same_bindings` ignores the order; `Set` is canonical (sorted).
+    let src = "fn main() -> Unit ! Console {\n  let a: Dict[String, Int] = [\"x\": 1, \"y\": 2]\n  let b: Dict[String, Int] = [\"y\": 2, \"x\": 1]\n  println(show((a == b, dict::same_bindings(a, b), a < b, a[\"y\"])))\n  println(show((set::from_array([3, 1, 2]) == set::from_array([2, 3, 1, 3]), set::to_array(set::from_array([3, 1, 2])))))\n}\n";
+    assert_eq!(out(src), "(false, true, true, 2)\n(true, [1, 2, 3])\n");
 }
 
 #[test]
@@ -745,7 +748,7 @@ fn tuple_projection_reads_fields_and_works_in_ensures() {
     let src = r#"fn split(x: Int) -> (Int, Int)
   ensures result.1 >= 0
 {
-  (quot(x, 3), rem(abs(x), 3))
+  (int::quot(x, 3), int::rem(abs(x), 3))
 }
 
 fn main() -> Unit ! Console {
@@ -762,7 +765,8 @@ fn main() -> Unit ! Console {
 
 #[test]
 fn as_patterns_name_the_whole_match_and_at_patterns_migrate() {
-    let src = r#"fn tail_of(xs: List[Int]) -> (Int, List[Int]) {
+    let src = r#"use std::list::{List, Cons, Nil}
+fn tail_of(xs: List[Int]) -> (Int, List[Int]) {
   match xs {
     Cons(x, Cons(_, _) as rest) => (x, rest),
     Cons(x, Nil) as all => (x, all),
@@ -787,7 +791,8 @@ fn main() -> Unit ! Console {
 
 #[test]
 fn generic_numeric_prelude_and_sort() {
-    let src = r#"fn main() -> Unit ! Console {
+    let src = r#"use std::list::{Cons, Nil}
+fn main() -> Unit ! Console {
   let nan = 0.0 / 0.0
   println(show(sort([3.2, 1.5, nan])))
   println(show((sort([3, 1, 2]), array::sort([2, 1]), list::sort(Cons(2, Cons(1, Nil))))))
@@ -866,7 +871,7 @@ fn h4_an_escaped_one_shot_continuation_traps_without_finally() {
     // The one-shot `grab` continuation escapes its handler (no `finally` is
     // involved); resuming it after the handler returned is E_PROMPT_EXITED,
     // not a silent re-entry.
-    let src = r#"effect Grab { grab() -> Int }
+    let src = r#"effect Grab { ctl grab() -> Int }
 
 effect Stash { stash(k: (Int) -> Unit ! {Console, Stash}) -> Unit }
 
@@ -938,7 +943,7 @@ fn prop_generated_dicts_respect_key_invariants() {
     // program could build.
     let c = driver::check_str(
         "oracle.ker",
-        "prop \"distinct\" (d: Dict[Int, Bool]) {\n  let ks = dict::keys(d)\n  len(sort(ks)) == dict::len(d) and all(ks, fn(k) { len(filter(ks, fn(j) { j == k })) == 1 })\n}\n\nprop \"sorted\" (s: SortedDict[Int, Int]) {\n  sorted_dict::keys(s) == sort(sorted_dict::keys(s))\n}\n\nprop \"small\" (d: Dict[Int, Bool]) {\n  dict::len(d) < 2\n}\n",
+        "test \"distinct\" (d: Dict[Int, Bool]) {\n  let ks = dict::keys(d)\n  len(sort(ks)) == dict::len(d) and all(ks, fn(k) { len(filter(ks, fn(j) { j == k })) == 1 })\n}\n\ntest \"sorted\" (s: SortedDict[Int, Int]) {\n  sorted_dict::keys(s) == sort(sorted_dict::keys(s))\n}\n\ntest \"small\" (d: Dict[Int, Bool]) {\n  dict::len(d) < 2\n}\n",
     );
     assert!(c.ok(), "{}", c.render());
     let p = lower::lower_program(&c).unwrap();

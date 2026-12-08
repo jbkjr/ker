@@ -12,7 +12,7 @@ use crate::host::{EvalStats, HostEnv};
 use crate::span::Span;
 
 use super::trap::{EvalError, TrapCategory, KEY_ERROR_PREFIX};
-use super::value::{compare, is_unordered, key_cmp, register_collections, show, type_name, ClosureValue, Value};
+use super::value::{compare, key_cmp, register_collections, show, type_name, ClosureValue, Value};
 
 /// The life cycle of a continuation, tracked explicitly (never inferred
 /// from `Rc` counts, so an aliased one-shot continuation can't be resumed
@@ -457,7 +457,6 @@ impl<'p, 'h> Machine<'p, 'h> {
                     None => Ok(compare(a, b, false)),
                 }
             }
-            (Value::Ctor(ty, _, _), Value::Ctor(..)) if is_unordered(*ty) => Ok(compare(a, b, false)),
             (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
                 if t1 != t2 {
                     return Ok(Some(t1.cmp(t2)));

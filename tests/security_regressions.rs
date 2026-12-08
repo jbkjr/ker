@@ -168,11 +168,11 @@ fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 
 #[test]
 fn s1_bare_generic_type_in_alias_or_field_is_e_type_arity() {
-    rejects("alias X = List\nfn get(x: X) -> Bool = x\nfn main() -> Unit ! Console = println(show(get(7)))\n", "E_TYPE_ARITY");
-    rejects("type T = K((List, Int))\nfn f(x: T) -> Bool { let K((y, _)) = x; y }\nfn main() -> Unit ! Console = println(show(f(K((1, 2)))))\n", "E_TYPE_ARITY");
+    rejects("use std::list::{List}\nalias X = List\nfn get(x: X) -> Bool = x\nfn main() -> Unit ! Console = println(show(get(7)))\n", "E_TYPE_ARITY");
+    rejects("use std::list::{List}\ntype T = K((List, Int))\nfn f(x: T) -> Bool { let K((y, _)) = x; y }\nfn main() -> Unit ! Console = println(show(f(K((1, 2)))))\n", "E_TYPE_ARITY");
     // Even an unused malformed alias is reported.
-    rejects("alias X = List\nfn main() -> Int = 1\n", "E_TYPE_ARITY");
-    accepts("alias X = List[Int]\nfn get(x: X) -> X = x\nfn main() -> Int = len_list(get(Cons(1, Nil)))\nfn len_list(xs: List[Int]) -> Int = match xs { Nil => 0, Cons(_, t) => 1 + len_list(t), }\n");
+    rejects("use std::list::{List}\nalias X = List\nfn main() -> Int = 1\n", "E_TYPE_ARITY");
+    accepts("use std::list::{List, Cons, Nil}\nalias X = List[Int]\nfn get(x: X) -> X = x\nfn main() -> Int = len_list(get(Cons(1, Nil)))\nfn len_list(xs: List[Int]) -> Int = match xs { Nil => 0, Cons(_, t) => 1 + len_list(t), }\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -180,12 +180,12 @@ fn s1_bare_generic_type_in_alias_or_field_is_e_type_arity() {
 
 #[test]
 fn s2_rem_bound_does_not_prove_a_false_postcondition() {
-    let src = "fn f() -> Int ensures result < 9223372036854775807 = rem(9223372036854775807, -9223372036854775807 - 1)\nfn main() -> Int = f()\n";
+    let src = "fn f() -> Int ensures result < 9223372036854775807 = int::rem(9223372036854775807, -9223372036854775807 - 1)\nfn main() -> Int = f()\n";
     let c = accepts(src);
     assert_eq!(contract_statuses(&c, "f"), vec![ContractStatus::RuntimeCheck]);
     assert_eq!(trap(src).category.as_str(), "contract:ensures");
-    // A true bound is still proved: |rem(a, b)| < |b|.
-    let ok = accepts("fn g(a: Int) -> Int ensures result < 10 and result > -10 = rem(a, 10)\nfn main() -> Int = g(25)\n");
+    // A true bound is still proved: |int::rem(a, b)| < |b|.
+    let ok = accepts("fn g(a: Int) -> Int ensures result < 10 and result > -10 = int::rem(a, 10)\nfn main() -> Int = g(25)\n");
     assert_eq!(contract_statuses(&ok, "g"), vec![ContractStatus::Proved]);
 }
 
@@ -238,7 +238,7 @@ fn s3_structural_dispatch_and_polymorphic_impls_stay_total() {
 
 #[test]
 fn s4_trapping_preconditions_stay_runtime_checks() {
-    let quot = "fn f() -> Int requires quot(-9223372036854775807 - 1, -1) == 0 { 7 }\nfn main() -> Int = f()\n";
+    let quot = "fn f() -> Int requires int::quot(-9223372036854775807 - 1, -1) == 0 { 7 }\nfn main() -> Int = f()\n";
     assert_eq!(contract_statuses(&accepts(quot), "f"), vec![ContractStatus::RuntimeCheck]);
     assert_eq!(trap(quot).category.as_str(), "arithmetic", "{}", trap(quot));
     let helper = "fn pre() -> Bool { assert false; true }\nfn f() -> Int requires pre() = 7\nfn main() -> Int = f()\n";
@@ -268,7 +268,7 @@ fn s5_negative_recursion_behind_long_chains_needs_div() {
     rejects(&long_chain("(T0) -> Int", "total fn f(x: T0) -> Int { let K0(k) = x; 1 }\n"), "E_NOT_TOTAL");
     rejects(&long_chain("() -> Int ! E", "effect E { op(x: T0) -> Int, }\ntotal fn f() -> Int { handle 1 { op(x) => 2, } }\n"), "E_NOT_TOTAL");
     // Non-regular but function-free types are fine.
-    accepts("type Nest[a] = Nil | Cons(a, Nest[List[a]])\nfn f(x: Nest[Int]) -> Int { match x { Nil => 0, Cons(_, _) => 1, } }\nfn g(x: Nest[Int]) -> Bool = x == x\n");
+    accepts("use std::list::{List}\ntype Nest[a] = Nil | Cons(a, Nest[List[a]])\nfn f(x: Nest[Int]) -> Int { match x { Nil => 0, Cons(_, _) => 1, } }\nfn g(x: Nest[Int]) -> Bool = x == x\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +310,7 @@ fn s7_effectful_assert_is_rejected() {
 #[test]
 fn s8_functions_behind_aliases_are_not_comparable() {
     rejects("alias F = () -> Int\ntype Box = K(F)\nfn f(x: Box) -> Bool = x == x\nfn main() -> Unit ! Console = println(show(f(K(fn() { 1 }))))\n", "E_NOT_COMPARABLE");
-    rejects("alias F = () -> Int\ntype In = I(F)\ntype Out = O(List[In])\nfn f(x: Out) -> Bool = x == x\n", "E_NOT_COMPARABLE");
+    rejects("use std::list::{List}\nalias F = () -> Int\ntype In = I(F)\ntype Out = O(List[In])\nfn f(x: Out) -> Bool = x == x\n", "E_NOT_COMPARABLE");
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +366,7 @@ fn s13_local_fn_is_polymorphic_on_the_evaluator() {
     let src = "fn main() -> (Int, Int, String) {\n  let k = 10;\n  fn pair(x) = (x, k);\n  fn twice(f, x) = f(f(x));\n  let (_, a) = pair(true);\n  let (_, b) = pair(\"s\");\n  let g = twice;\n  (a + b + g(fn(n) { n + 1 }, 5), 0, twice(fn(s) { s ++ \"!\" }, \"hi\"))\n}\n";
     assert_eq!(value(src), "(27, 0, \"hi!!\")");
     // Recursion inside the body stays monomorphic; uses outside generalize.
-    assert_eq!(value("fn main() -> Int {\n  fn count(xs) = match xs { Nil => 0, Cons(_, t) => 1 + count(t), }\n  count(Cons(1, Nil)) + count(Cons(true, Cons(false, Nil)))\n}\n"), "3");
+    assert_eq!(value("use std::list::{Cons, Nil}\nfn main() -> Int {\n  fn count(xs) = match xs { Nil => 0, Cons(_, t) => 1 + count(t), }\n  count(Cons(1, Nil)) + count(Cons(true, Cons(false, Nil)))\n}\n"), "3");
 }
 
 #[test]

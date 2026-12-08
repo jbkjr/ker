@@ -1,5 +1,7 @@
 // Flagship (b): ADTs, pure contracts, exhaustive pattern matching, Perceus FBIP rotations, and property testing.
 
+use std::list::{List, Cons, Nil}
+
 type Color = Red | Black
 
 type Tree[k] = Leaf | Node(Color, Tree[k], k, Tree[k])
@@ -93,7 +95,19 @@ test "red-black tree basic invariants" {
   assert not member(t, 42)
 }
 
-prop "insertion sorts and deduplicates" (xs: Array[Int]) {
+// Law Zero: `<`/`>` on Float are the same total order as `cmp`, so a NaN
+// key is found exactly when it was inserted (IEEE `<` would lose it).
+test "NaN keys behave in a Tree[Float]" {
+  let nan = 0.0 / 0.0
+  let t = fold([1.0, 2.0], Leaf, insert)
+  assert not member(t, nan)
+  let t2 = insert(t, nan)
+  assert member(t2, nan)
+  assert increasing(to_list(t2, Nil))
+  assert black_height(t2) >= 0
+}
+
+test "insertion sorts and deduplicates" (xs: Array[Int]) {
   let t = fold(xs, Leaf, insert)
   increasing(to_list(t, Nil)) and all(xs, fn(x) { member(t, x) })
 }

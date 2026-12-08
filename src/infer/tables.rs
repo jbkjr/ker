@@ -97,7 +97,7 @@ pub(super) fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec
     let std_adt = std_adt_name(r, ty);
     match (name, ty) {
         ("Iterable", Ty::Con(TyCon::Array, _)) => Some(vec![]),
-        ("Iterable", _) if matches!(std_adt, Some("List" | "Dict" | "Set" | "SortedDict" | "SortedSet")) => Some(vec![]),
+        ("Iterable", _) if matches!(std_adt, Some("List" | "Dict" | "Set" | "SortedDict")) => Some(vec![]),
         ("Iterator", Ty::Con(TyCon::Adt(_), _)) if std_adt == Some("Cursor") => Some(vec![]),
         ("Index" | "IndexSet", Ty::Con(TyCon::Array, _)) => Some(vec![]),
         ("Index" | "IndexSet", _) if matches!(std_adt, Some("Dict" | "SortedDict")) => Some(vec![]),
@@ -111,6 +111,7 @@ pub(super) fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec
         // `Checked`/`Saturating` are ordinary prelude impls).
         ("Wrapping", Ty::Con(c, _)) if c.is_integer() => Some(vec![]),
         ("Checked" | "Saturating", Ty::Con(c, _)) if c.is_integer() && *c != TyCon::Int => Some(vec![]),
+        ("Len", Ty::Con(TyCon::Array | TyCon::String | TyCon::Bytes, _)) => Some(vec![]),
         ("Concat", Ty::Con(TyCon::String, _)) => Some(vec![]),
         ("Concat", Ty::Con(TyCon::Array, _)) => Some(vec![]),
         _ => None,
@@ -142,7 +143,7 @@ pub(super) fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> O
     let pair = || Ty::Tuple(vec![args[0].clone(), args[1].clone()]);
     match (ti.name.as_str(), name) {
         ("Iterable", "Item") => match (ty, std_adt) {
-            (Ty::Con(TyCon::Array, _), _) | (_, Some("List" | "Set" | "SortedSet")) => Some(args[0].clone()),
+            (Ty::Con(TyCon::Array, _), _) | (_, Some("List" | "Set")) => Some(args[0].clone()),
             (_, Some("Dict" | "SortedDict")) => Some(pair()),
             _ => None,
         },

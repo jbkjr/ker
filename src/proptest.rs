@@ -569,7 +569,7 @@ fn normalize_collection(v: Value<'_>) -> Value<'_> {
             out.push(e.clone());
         }
     }
-    if matches!(kind, "SortedDict" | "SortedSet") {
+    if matches!(kind, "SortedDict" | "Set") {
         out.sort_by(|a, b| key_cmp(key(a), key(b)));
     }
     Value::Ctor(*idx, *tag, Rc::from(vec![Value::Array(Rc::new(out))]))
@@ -809,7 +809,7 @@ impl TestReport {
         for o in &self.outcomes {
             let label = match o.kind {
                 TestKind::Test => format!("test {:?}", o.name),
-                TestKind::Prop => format!("prop {:?} ({} samples)", o.name, o.samples_run),
+                TestKind::Prop => format!("test {:?} ({} samples)", o.name, o.samples_run),
             };
             if o.passed {
                 out.push_str(&format!("  ok    {}\n", label));

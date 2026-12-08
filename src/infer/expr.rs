@@ -23,8 +23,14 @@ fn is_num_literal(e: &Expr) -> bool {
 }
 
 /// `std` functions that dispatch on the head type of their first argument
-/// (`map(xs, f)` on a `List` is `list::map(xs, f)`).
-const HEAD_REDIRECTS: [&str; 9] = ["map", "filter", "fold", "any", "all", "len", "to_array", "to_list", "sort"];
+/// (`fold(xs, z, f)` on a `List` is `list::fold(xs, z, f)`).
+const HEAD_REDIRECTS: [&str; 6] = ["fold", "any", "all", "to_array", "to_list", "sort"];
+
+/// Bare names that no longer dispatch on their head type (v0.2a TT-1): bare
+/// `map`/`filter` are the `Array` functions; other collections use the
+/// dot-call `xs.map(f)` (or `list::map(xs, f)`). Kept here only to explain
+/// the mismatch.
+const RETIRED_REDIRECTS: [&str; 2] = ["map", "filter"];
 
 
 impl<'r> Infer<'r> {
@@ -680,6 +686,9 @@ impl<'r> Infer<'r> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let lt = self.expr(l, None);
                 self.expr(rhs, Some(&lt));
+                if matches!(op, BinOp::Eq | BinOp::Ne) && is_pure_path(l) && is_pure_path(rhs) && self.slice(l.span).trim() == self.slice(rhs.span).trim() {
+                    self.self_cmps.push((lt.clone(), e.span, self.source, op == BinOp::Eq));
+                }
                 let tr = if matches!(op, BinOp::Eq | BinOp::Ne) { "Eq" } else { "Ord" };
                 if let Some(t) = self.r.trait_named(tr) {
                     self.wanted.push(Wanted { tr: t, ty: lt.clone(), span: e.span, source: self.source, origin });
@@ -687,7 +696,7 @@ impl<'r> Infer<'r> {
                 self.out.insts.insert(e.id, Inst { target: Target::Compare(op), ty: Ty::Fn(vec![lt.clone(), lt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty)) });
                 Ty::bool()
             }
-            // `%`: floored modulo on Int (Python's `%`, `floor_mod`).
+            // `%`: floored modulo on Int (Python's `%`).
             BinOp::Mod => {
                 self.expr(l, Some(&Ty::int()));
                 self.expr(rhs, Some(&Ty::int()));
@@ -764,22 +773,29 @@ impl<'r> Infer<'r> {
                 ValueRef::Builtin(b) => r.builtins[b.index()].module.is_none(),
                 _ => false,
             };
-            if p.qual.is_empty() && is_std && HEAD_REDIRECTS.contains(&p.name.as_str()) {
+            let retired = RETIRED_REDIRECTS.contains(&p.name.as_str());
+            if p.qual.is_empty() && is_std && (retired || HEAD_REDIRECTS.contains(&p.name.as_str())) {
                 let t0 = self.expr(first, None);
                 let shallow0 = self.s.shallow(&t0);
                 let sub = match (&shallow0, std_adt_name(r, &shallow0)) {
-                    (Ty::Con(TyCon::String, _), _) if p.name == "len" => Some("str"),
-                    (_, Some("Dict")) if p.name == "len" => Some("dict"),
-                    (_, Some("SortedDict")) if p.name == "len" => Some("sorted_dict"),
-                    (_, Some("Set")) if p.name == "len" => Some("set"),
-                    (_, Some("SortedSet")) if p.name == "len" => Some("sorted_set"),
                     (_, Some("List")) => Some("list"),
                     (_, Some("Option")) => Some("option"),
                     (_, Some("Result")) => Some("result"),
                     (_, Some("Range")) => Some("range"),
                     _ => None,
                 };
-                let target = sub.and_then(|s| r.std_sub(s)?.values.get(&p.name).copied()).unwrap_or(v);
+                let redirect = sub.and_then(|s| Some((s, r.std_sub(s)?.values.get(&p.name).copied()?)));
+                if retired {
+                    if let Some((s, _)) = redirect {
+                        let ty = std_adt_name(r, &shallow0).unwrap_or(s).to_string();
+                        let msg = format!("Bare `{}` works on an `Array`, but this is a `{}`.", p.name, ty);
+                        self.error("E_TYPE_MISMATCH", first.span, msg).hint = Some(format!(
+                            "Write `xs.{n}(f)` (or `{s}::{n}(xs, f)`): only the dot-call picks the function from the receiver's type.",
+                            n = p.name
+                        ));
+                    }
+                }
+                let target = redirect.map(|(_, t)| t).unwrap_or(v);
                 let pmark = self.pending_preds.len();
                 let ft = self.value_ref_type(callee, target, &p.name);
                 self.out.expr_types.insert(callee.id, ft.clone());
@@ -847,7 +863,7 @@ impl<'r> Infer<'r> {
                         "Dict" => Some("dict"),
                         "Set" => Some("set"),
                         "SortedDict" => Some("sorted_dict"),
-                        "SortedSet" => Some("sorted_set"),
+                        "Range" => Some("range"),
                         "Error" => Some("error"),
                         "IoError" => Some("io_error"),
                         _ => None,
@@ -983,7 +999,8 @@ impl<'r> Infer<'r> {
         self.use_effects_at(&row, e.span, &name, Some(e.id), !is_cont);
         self.flex_local = false;
         if matches!(self.s.shallow(&ret), Ty::Con(TyCon::Never, _)) {
-            // A call that never returns (an `abort` operation) fits any type.
+            // A call that never returns (an operation `-> Never`) fits any type.
+            self.diverging.insert(e.id);
             return self.expected_or_fresh(expected);
         }
         ret
@@ -1370,4 +1387,19 @@ impl<'r> Infer<'r> {
         }
     }
 
+}
+
+
+/// A side-effect-free expression built from names, literals, field and
+/// index reads and arithmetic (`x`, `p.x`, `xs[i] * 2.0`): comparing two
+/// textually equal ones compares a value with itself.
+fn is_pure_path(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+        ExprKind::Field(b, _, _) => is_pure_path(b),
+        ExprKind::Index(b, i) => is_pure_path(b) && is_pure_path(i),
+        ExprKind::Unary(_, x) => is_pure_path(x),
+        ExprKind::Binary(op, a, b) => !matches!(op, BinOp::Pipe) && is_pure_path(a) && is_pure_path(b),
+        _ => false,
+    }
 }

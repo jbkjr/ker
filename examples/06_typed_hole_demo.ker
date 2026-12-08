@@ -3,6 +3,8 @@
 // The compiler reports the exact expected type (`List[Int]`), ambient row (`{}`),
 // and ranks `acc` #1 among in-scope candidates.
 
+use std::list::{List, Cons, Nil}
+
 pub fn reverse_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
   match xs {
     Nil => ?base_case,

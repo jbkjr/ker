@@ -1,6 +1,7 @@
 // Benchmark 5: Uninstrumented kernel timing for 50x unique list reversals (N = 100,000).
 // Measures pure kernel time using Clock::now_ms() (no process startup overhead)
 // and verifies the exact checksum matches the C11 and Python 3 baselines.
+use std::list::{List, Cons, Nil}
 
 fn build_list(n: Int, acc: List[Int]) -> List[Int]
   decreases n

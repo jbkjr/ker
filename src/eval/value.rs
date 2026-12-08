@@ -71,17 +71,18 @@ fn compare_seq(xs: &[Value], ys: &[Value], total: bool) -> Option<Ordering> {
 /// Structural comparison (DESIGN.md §6.3.2). Numbers numerically,
 /// `false < true`, strings bytewise (= by Unicode scalar values), sequences
 /// lexicographically, constructors by tag then fields, records by sorted
-/// labels, maps by their sorted entries. With `total`, Floats use IEEE
-/// totalOrder (map keys); otherwise an ordering decided by a pair involving
-/// NaN is unordered (`None`). Functions and continuations are unordered.
+/// labels. Law Zero (Tool-of-Thought v0.2a): Floats compare by the same
+/// NumPy total order as `cmp` (`-0.0 == 0.0`, every `NaN` equals every
+/// `NaN` and sorts last), so `==`/`<` agree with `Ord::cmp`. Functions and
+/// continuations are unordered (`None`).
 pub fn compare(a: &Value, b: &Value, total: bool) -> Option<Ordering> {
     let (mut a, mut b) = (a, b);
     loop {
         match (a, b) {
             (Value::Int(x), Value::Int(y)) => return Some(x.cmp(y)),
-            (Value::Float(x), Value::Float(y)) => return if total { Some(x.total_cmp(y)) } else { x.partial_cmp(y) },
+            (Value::Float(x), Value::Float(y)) => return Some(numpy_cmp(*x, *y)),
             (Value::U64(x), Value::U64(y)) => return Some(x.cmp(y)),
-            (Value::F32(x), Value::F32(y)) => return if total { Some(x.total_cmp(y)) } else { x.partial_cmp(y) },
+            (Value::F32(x), Value::F32(y)) => return Some(numpy_cmp(*x as f64, *y as f64)),
             (Value::Bool(x), Value::Bool(y)) => return Some(x.cmp(y)),
             (Value::Unit, Value::Unit) => return Some(Ordering::Equal),
             (Value::Str(x), Value::Str(y)) => return Some(x.as_bytes().cmp(y.as_bytes())),
@@ -95,7 +96,6 @@ pub fn compare(a: &Value, b: &Value, total: bool) -> Option<Ordering> {
                 }
                 return Some(xs.len().cmp(&ys.len()));
             }
-            (Value::Ctor(ty, _, f1), Value::Ctor(_, _, f2)) if !total && is_unordered(*ty) => return Some(unordered_eq(f1, f2)).filter(|eq| *eq).map(|_| Ordering::Equal),
             (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
                 if t1 != t2 {
                     return Some(t1.cmp(t2));
@@ -119,16 +119,9 @@ pub fn compare(a: &Value, b: &Value, total: bool) -> Option<Ordering> {
 }
 
 thread_local! {
-    /// Types whose `==` ignores entry order (`Dict`, `Set`): their single
-    /// constructor wraps an insertion-ordered array.
-    static UNORDERED: std::cell::RefCell<Vec<TypeIdx>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Program types that `Show` renders specially (`Dict`, `SortedDict`,
-    /// `Set`, `SortedSet`).
+    /// `Set`).
     static COLLECTIONS: std::cell::RefCell<Vec<(TypeIdx, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub(super) fn is_unordered(t: TypeIdx) -> bool {
-    UNORDERED.with(|u| u.borrow().contains(&t))
 }
 
 pub(crate) fn collection_kind(t: TypeIdx) -> Option<&'static str> {
@@ -137,7 +130,6 @@ pub(crate) fn collection_kind(t: TypeIdx) -> Option<&'static str> {
 
 /// Register the `std::dict` collection types of `prog` for this thread.
 pub(super) fn register_collections(prog: &Program) {
-    let mut unordered = Vec::new();
     let mut kinds = Vec::new();
     for t in &prog.types {
         let base = t.name.rsplit("::").next().unwrap_or(&t.name);
@@ -145,51 +137,33 @@ pub(super) fn register_collections(prog: &Program) {
             "Dict" => "Dict",
             "Set" => "Set",
             "SortedDict" => "SortedDict",
-            "SortedSet" => "SortedSet",
             _ => continue,
         };
         // Only the prelude's opaque representation (one ctor, one array).
         if t.ctors.len() != 1 || t.ctors[0].fields.len() != 1 || !t.ctors[0].name.ends_with("Repr") {
             continue;
         }
-        if matches!(kind, "Dict" | "Set") {
-            unordered.push(t.id);
-        }
         kinds.push((t.id, kind));
     }
-    UNORDERED.with(|u| *u.borrow_mut() = unordered);
     COLLECTIONS.with(|c| *c.borrow_mut() = kinds);
 }
 
-/// `Dict`/`Set` equality: the same entries in any order. Keys match by the
-/// NumPy total order (`-0.0` equals `0.0`, every `NaN` equals every `NaN`);
-/// values by IEEE `==` (so a `NaN` value is never equal).
-fn unordered_eq(f1: &[Value], f2: &[Value]) -> bool {
-    let (Some(Value::Array(a)), Some(Value::Array(b))) = (f1.first(), f2.first()) else { return false };
-    if a.len() != b.len() {
-        return false;
+/// The NumPy total order on floats: IEEE order except that `-0.0 == 0.0`
+/// and `NaN` (any payload) equals itself and sorts after everything.
+pub fn numpy_cmp(x: f64, y: f64) -> Ordering {
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
     }
-    a.iter().all(|x| match x {
-        Value::Tuple(kv) if kv.len() == 2 => b.iter().any(|y| match y {
-            Value::Tuple(kv2) if kv2.len() == 2 => key_cmp(&kv[0], &kv2[0]) == Ordering::Equal && compare(&kv[1], &kv2[1], false) == Some(Ordering::Equal),
-            _ => false,
-        }),
-        k => b.iter().any(|y| key_cmp(k, y) == Ordering::Equal),
-    })
 }
 
 /// The NumPy total order used for `Dict`/`SortedDict` keys: IEEE order on
 /// numbers except that `-0.0 == 0.0` and `NaN` (any payload) equals itself
 /// and sorts after everything; structural elsewhere.
 pub fn key_cmp(a: &Value, b: &Value) -> Ordering {
-    fn f(x: f64, y: f64) -> Ordering {
-        match (x.is_nan(), y.is_nan()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            _ => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-        }
-    }
+    let f = numpy_cmp;
     match (a, b) {
         (Value::Float(x), Value::Float(y)) => f(*x, *y),
         (Value::F32(x), Value::F32(y)) => f(*x as f64, *y as f64),
@@ -306,8 +280,8 @@ pub fn show(prog: &Program, v: &Value) -> String {
                                 }
                             }
                         }
-                        kind => {
-                            out.push_str(if kind == Some("Set") { "Set([" } else { "SortedSet([" });
+                        _ => {
+                            out.push_str("Set([");
                             work.push(W::S("])"));
                             items(&mut work, es);
                         }

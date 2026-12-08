@@ -593,12 +593,12 @@ impl<'r> Infer<'r> {
                 let rr = strip_parens(&self.slice(*rhs));
                 let msg = "`/` is real division, which isn't defined for Int (what should 7 / 2 be?).".to_string();
                 let d = self.error("E_INT_DIV", *expr, msg);
-                d.hint = Some("Use `floor_div(a, b)` for whole-number division (rounding down; `floor_mod(a, b)` or `a % b` for the remainder; `quot`/`rem` truncate toward zero), or `to_float(a) / to_float(b)` for a Float result.".into());
+                d.hint = Some("Use `floor_div(a, b)` for whole-number division (rounding down; `a % b` for the remainder; `int::quot`/`int::rem` truncate toward zero), or `to_float(a) / to_float(b)` for a Float result.".into());
                 d.expected = Some("Float (or another Real type)".into());
                 d.actual = Some("Int".into());
                 if !l.is_empty() && !rr.is_empty() {
                     d.repairs.push(RepairEdit { description: "whole-number division with floor_div".into(), start: expr.start, end: expr.end, replacement: format!("floor_div({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
-                    d.repairs.push(RepairEdit { description: "whole-number division with quot (truncating toward zero)".into(), start: expr.start, end: expr.end, replacement: format!("quot({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
+                    d.repairs.push(RepairEdit { description: "whole-number division with int::quot (truncating toward zero)".into(), start: expr.start, end: expr.end, replacement: format!("int::quot({}, {})", l, rr), required_digest: String::new(), applicability: "maybe-incorrect".into() });
                     d.repairs.push(RepairEdit { description: "Float division".into(), start: expr.start, end: expr.end, replacement: format!("{} / {}", float_of(&l), float_of(&rr)), required_digest: String::new(), applicability: "maybe-incorrect".into() });
                 }
                 return;

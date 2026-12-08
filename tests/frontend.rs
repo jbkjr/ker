@@ -427,7 +427,7 @@ fn int_division_suggests_floor_div() {
     let d = only_diag(&c, "E_INT_DIV");
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("floor_div") && h.contains("to_float")));
     assert_eq!(d.repairs[0].replacement, "floor_div(a + b, 2)");
-    assert_eq!(d.repairs[1].replacement, "quot(a + b, 2)");
+    assert_eq!(d.repairs[1].replacement, "int::quot(a + b, 2)");
     assert!(check(&d.repairs[0].apply(src).unwrap()).ok());
 }
 
@@ -711,7 +711,7 @@ fn a5_contracts_after_with_are_not_proved_from_the_block_tail() {
 
 #[test]
 fn a6_resume_inside_a_with_thunk_is_multi_shot() {
-    let c = accepts("effect Ask { ask() -> Int, }\nfn twice(k: () -> Int) -> Int { k() + k() }\nfn main() -> Int { handle ask() { ask() => { with twice; resume(1) }, } }\n");
+    let c = accepts("effect Ask { ctl ask() -> Int, }\nfn twice(k: () -> Int) -> Int { k() + k() }\nfn main() -> Int { handle ask() { ask() => { with twice; resume(1) }, } }\n");
     let p = lower_ok(&c);
     let main = &p.functions[p.entry.unwrap().index()];
     let all: Vec<&core_ir::IrExpr> = std::iter::once(&main.body).chain(p.functions.iter().map(|f| &f.body)).collect();

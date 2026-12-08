@@ -132,8 +132,12 @@ fn opaque_fields_are_private_and_derive_nothing_outside_their_module() {
 }
 
 #[test]
-fn std_dict_has_no_ord_but_sorted_dict_does() {
-    rejects("fn f(a: Dict[Int, Int], b: Dict[Int, Int]) -> Bool { a < b }\n", "E_NOT_COMPARABLE");
+fn dict_sorted_dict_and_set_all_have_ord() {
+    // Law Zero: `Ord[Dict]` is lexicographic on the entries, consistent
+    // with its order-sensitive `==`.
+    ok("fn f(a: Dict[Int, Int], b: Dict[Int, Int]) -> Bool { a < b }\n");
+    ok("fn f(a: Set[Int], b: Set[Int]) -> Bool { a < b }\n");
+    rejects("fn f(a: Dict[Int, Int -> Int], b: Dict[Int, Int -> Int]) -> Bool { a < b }\n", "E_NOT_COMPARABLE");
     ok("fn f(a: Dict[Int, Int], b: Dict[Int, Int]) -> Bool { a == b }\n");
     ok("fn f(a: SortedDict[Int, Int], b: SortedDict[Int, Int]) -> Bool { a < b }\n");
 }
@@ -158,7 +162,7 @@ const BAG: &str = "struct Bag { items: Array[Int], f: (Int) -> Int }\nfn size(b:
 
 #[test]
 fn dot_calls_resolve_field_then_defining_module_then_trait_method() {
-    let c = ok(&format!("{}fn a(b: Bag) -> Int {{ b.size() + b.add_to(2) }}\nfn c(xs: Array[Int]) -> Int {{ xs.len() }}\nfn d(l: List[Int]) -> Int {{ l.len() }}\n", BAG));
+    let c = ok(&format!("{}fn a(b: Bag) -> Int {{ b.size() + b.add_to(2) }}\nfn c(xs: Array[Int]) -> Int {{ xs.len() }}\nfn d(l: List[Int]) -> Int {{ l.len() }}\n", "use std::list::{List}\n".to_string() + BAG));
     assert_eq!(c.typed.dot_calls.len(), 4);
     // Trait method on the head type.
     ok("trait Named[a] { fn name(self: a) -> String }\nstruct P { x: Int }\nimpl Named[P] { fn name(p) { \"p\" } }\nfn f(p: P) -> String { p.name() }\n");
@@ -438,7 +442,7 @@ fn default_methods_associated_types_and_projections() {
 #[test]
 fn associated_type_equality_bounds() {
     let sum = "fn total(c: c) -> Int where Iterable[c, Item = Int] {\n  var t = 0;\n  for x in c { t += x; }\n  t\n}\n";
-    ok(&format!("{}fn a() -> Int {{ total([1, 2, 3]) }}\nfn b(l: List[Int]) -> Int {{ total(l) }}\n", sum));
+    ok(&format!("{}fn a() -> Int {{ total([1, 2, 3]) }}\nfn b(l: List[Int]) -> Int {{ total(l) }}\n", "use std::list::{List}\n".to_string() + sum));
     rejects(&format!("{}fn a() -> Int {{ total([\"x\"]) }}\n", sum), "E_TYPE_MISMATCH");
     rejects("fn f(c: c) -> Int where Iterable[c, Nope = Int] { 0 }\n", "E_UNKNOWN_ASSOC_TYPE");
 }
@@ -479,21 +483,21 @@ fn num_array_is_deleted_and_array_math_moved_to_array_module() {
 }
 
 #[test]
-fn int_division_floor_div_floor_mod_and_percent() {
+fn int_division_floor_div_int_quot_and_percent() {
     let c = rejects("fn f(a: Int, b: Int) -> Int { a / b }\n", "E_INT_DIV");
     let d = diag(&c, "E_INT_DIV");
     assert!(d.hint.as_deref().is_some_and(|h| h.contains("floor_div") && h.contains("to_float")));
     assert_eq!(d.repairs[0].replacement, "floor_div(a, b)");
     ok("fn f(a: Int, b: Int) -> Int { a % b }\n");
     rejects("fn f(a: Float, b: Float) -> Float { a % b }\n", "E_TYPE_MISMATCH");
-    let src = "fn main() -> Unit ! {Console} {\n  println(show((floor_div(-7, 2), floor_mod(-7, 2), quot(-7, 2), rem(-7, 2))))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  println(show((floor_div(-7, 2), -7 % 2, int::quot(-7, 2), int::rem(-7, 2))))\n}\n";
     assert_eq!(output(src), "(-4, 1, -3, -1)\n");
 }
 
 #[test]
-fn ieee_comparisons_and_numpy_cmp_on_float() {
-    let src = "fn main() -> Unit ! {Console} {\n  let nan = 0.0 / 0.0;\n  println(show((nan < 1.0, nan == nan, lt(1.0, 2.0))));\n  println(show((cmp(nan, 1.0), cmp(1.0, nan), cmp(nan, nan), cmp(1, 2))))\n}\n";
-    assert_eq!(output(src), "(false, false, true)\n(Greater, Less, Equal, Less)\n");
+fn law_zero_comparisons_agree_with_numpy_cmp_on_float() {
+    let src = "fn main() -> Unit ! {Console} {\n  let nan = 0.0 / 0.0;\n  let other = 0.0 / 0.0;\n  println(show((nan < 1.0, nan == other, lt(1.0, nan), -0.0 == 0.0)));\n  println(show((cmp(nan, 1.0), cmp(1.0, nan), cmp(nan, nan), cmp(1, 2))));\n  println(show((float::ieee_eq(nan, other), float::ieee_lt(1.0, nan), float::ieee_eq(-0.0, 0.0))))\n}\n";
+    assert_eq!(output(src), "(false, true, true, true)\n(Greater, Less, Equal, Less)\n(false, false, true)\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -502,9 +506,9 @@ fn ieee_comparisons_and_numpy_cmp_on_float() {
 #[test]
 fn for_loops_route_through_iterable() {
     ok("fn f(d: Dict[String, Int]) -> Int {\n  var t = 0;\n  for (k, v) in d { t += v; }\n  t\n}\n");
-    ok("fn f(s: SortedSet[Int], l: List[Int]) -> Int {\n  var t = 0;\n  for x in s { t += x; }\n  for y in l { t += y; }\n  t\n}\n");
+    ok("use std::list::{List}\nfn f(s: Set[Int], l: List[Int]) -> Int {\n  var t = 0;\n  for x in s { t += x; }\n  for y in l { t += y; }\n  t\n}\n");
     rejects("fn f(x: Int) -> Int { for y in x { y }; 0 }\n", "E_NO_IMPL");
-    rejects("fn f(l: List[String]) -> Int { var t = 0; for y in l { t += y; }; t }\n", "E_TYPE_MISMATCH");
+    rejects("use std::list::{List}\nfn f(l: List[String]) -> Int { var t = 0; for y in l { t += y; }; t }\n", "E_TYPE_MISMATCH");
     rejects("fn f(xs: Array[Option[Int]]) -> Int { for Some(y) in xs { y }; 0 }\n", "E_REFUTABLE_PATTERN");
 }
 
@@ -537,18 +541,18 @@ fn std_dict_runs() {
   let sd = sorted_dict::from_array([(3, "c"), (1, "a"), (2, "b")]);
   println(show(sorted_dict::entries(sd)));
   println(show((sorted_dict::min_entry(sd), sorted_dict::max_entry(sd), sorted_dict::range(sd, 2, 3))));
-  println(show((set::to_array(set::from_array([3, 1, 3, 2])), sorted_set::to_array(sorted_set::from_array([3, 1, 2])))))
+  println(show((set::to_array(set::from_array([3, 1, 3, 2])), array::unique([3, 1, 3, 2]))))
 }
 "#;
     assert_eq!(
         output(src),
-        "[(\"b\", 20), (\"a\", 1)]\n(Some(1), None, 1)\n[(1, \"a\"), (2, \"b\"), (3, \"c\")]\n(Some((1, \"a\")), Some((3, \"c\")), [(2, \"b\")])\n([3, 1, 2], [1, 2, 3])\n"
+        "[(\"b\", 20), (\"a\", 1)]\n(Some(1), None, 1)\n[(1, \"a\"), (2, \"b\"), (3, \"c\")]\n(Some((1, \"a\")), Some((3, \"c\")), [(2, \"b\")])\n([1, 2, 3], [3, 1, 2])\n"
     );
 }
 
 #[test]
 fn head_type_functions_dispatch_on_list_option_and_result() {
-    let src = "fn main() -> Unit ! {Console} {\n  let l = to_list([1, 2, 3]);\n  println(show(map(l, fn(x) { x * 10 })));\n  println(show((len(l), fold(l, 0, fn(a, x) { a + x }), any(l, fn(x) { x > 2 }), all(l, fn(x) { x > 2 }))));\n  println(show((map(Some(2), fn(x) { x + 1 }), filter(l, fn(x) { x != 2 }), to_array(l), last([4, 5]))))\n}\n";
+    let src = "fn main() -> Unit ! {Console} {\n  let l = to_list([1, 2, 3]);\n  println(show(l.map(fn(x) { x * 10 })));\n  println(show((len(l), fold(l, 0, fn(a, x) { a + x }), any(l, fn(x) { x > 2 }), all(l, fn(x) { x > 2 }))));\n  println(show((Some(2).map(fn(x) { x + 1 }), l.filter(fn(x) { x != 2 }), to_array(l), last([4, 5]))))\n}\n";
     assert_eq!(output(src), "Cons(10, Cons(20, Cons(30, Nil)))\n(3, 6, true, false)\n(Some(3), Cons(1, Cons(3, Nil)), [1, 2, 3], 5)\n");
 }
 
@@ -791,7 +795,7 @@ fn range_is_lazy_and_iterable() {
     // `for` walks it through `Iterable[Range]` (the loop itself runs in Wave 3).
     ok("fn f() -> Int {\n  var s = 0;\n  for i in range(0, 4) { s += i };\n  s\n}\n");
     let out = output(
-        "fn main() -> Unit ! {Stdout} {\n  let r = range(2, 6);\n  println(show(to_array(r)));\n  println(show(len(r)));\n  println(show(fold(r, 0, fn(a, x) { a + x })));\n  println(show(map(r, fn(x) { x * x })));\n  println(show(filter(r, fn(x) { rem(x, 2) == 0 })));\n  println(show(any(r, fn(x) { x == 5 })));\n  println(show(all(r, fn(x) { x > 2 })));\n  println(show(to_list(range(0, 3))));\n  println(show(to_array(range(5, 1))))\n}\n",
+        "fn main() -> Unit ! {Stdout} {\n  let r = range(2, 6);\n  println(show(to_array(r)));\n  println(show(len(r)));\n  println(show(fold(r, 0, fn(a, x) { a + x })));\n  println(show(r.map(fn(x) { x * x })));\n  println(show(r.filter(fn(x) { int::rem(x, 2) == 0 })));\n  println(show(any(r, fn(x) { x == 5 })));\n  println(show(all(r, fn(x) { x > 2 })));\n  println(show(to_list(range(0, 3))));\n  println(show(to_array(range(5, 1))))\n}\n",
     );
     assert_eq!(out, "[2, 3, 4, 5]\n4\n14\n[4, 9, 16, 25]\n[2, 4]\ntrue\nfalse\nCons(0, Cons(1, Cons(2, Nil)))\n[]\n");
 }
@@ -869,7 +873,7 @@ fn derived_operations_over_an_overridden_type_call_the_owner_impls() {
     // `cmp` is reversed: Money(1) > Money(2).
     assert_eq!(output(&src), "true\nSome(1 a)\nfalse\n[3 x]\n");
     // A hand-written `Arbitrary` still waits.
-    runtime_gated("type M = M(Int)\nimpl Arbitrary[M] { fn arbitrary(size) { M(size) } }\nprop \"p\"(m: M) { m == m }\n");
+    runtime_gated("type M = M(Int)\nimpl Arbitrary[M] { fn arbitrary(size) { M(size) } }\ntest \"p\"(m: M) { m == m }\n");
     // Derived uses of other types are unaffected.
     assert_eq!(output(&format!("{}fn main() -> Unit ! {{Stdout}} {{ println(show([1, 2] == [1, 2])) }}\n", MONEY)), "true\n");
 }
@@ -946,7 +950,7 @@ fn unused_values_are_errors() {
     ok("fn f(d: Dict[String, Int]) -> Dict[String, Int] {\n  let _ = dict::insert(d, \"a\", 1)\n  d\n}\n");
     // Unit and Never statements are fine.
     ok("fn f() -> Int ! {Console} {\n  println(\"x\")\n  1\n}\n");
-    ok("effect Bail { abort bail(msg: String) }\nfn f() -> Int ! Bail {\n  bail(\"no\")\n  1\n}\n");
+    ok("effect Bail { bail(msg: String) -> Never }\nfn f() -> Int ! Bail {\n  bail(\"no\")\n  1\n}\n");
 }
 
 #[test]
@@ -963,7 +967,7 @@ fn result_names_the_return_value_only_in_ensures() {
 
 #[test]
 fn abort_ops_default_to_never_and_total_fn_is_checked() {
-    ok("effect Bail { abort bail(msg: String) }\nfn f(x: Int) -> Int ! Bail {\n  if x < 0 { bail(\"negative\") } else { x }\n}\n");
+    ok("effect Bail { bail(msg: String) -> Never }\nfn f(x: Int) -> Int ! Bail {\n  if x < 0 { bail(\"negative\") } else { x }\n}\n");
     // `total fn` on trait and impl methods.
     ok("trait Size[a] { total fn size(x: a) -> Int }\nimpl Size[Int] { total fn size(x) { 1 } }\nfn g() -> Int { size(3) }\n");
     // A failed termination proof drops `total` as its repair.

@@ -33,7 +33,7 @@ pub enum ItemKind {
     Prop(PropDecl),
     /// `struct Config { host: String, port: Int }` (v0.2a).
     Struct(StructDecl),
-    /// `row Console = {Stdout, Stderr, Stdin}` (v0.2a).
+    /// `alias Console = {Stdout, Stderr, Stdin}` (v0.2a).
     Row(RowAliasDecl),
 }
 
@@ -266,7 +266,7 @@ pub struct StructDecl {
     pub invariants: Vec<Invariant>,
 }
 
-/// `pub row Console = {Stdout, Stderr, Stdin}`, `row MyRow[e] = {ReadFS | e}`.
+/// `pub alias Console = {Stdout, Stderr, Stdin}`, `alias MyRow[e] = {ReadFS | e}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowAliasDecl {
     pub vis: Visibility,
@@ -296,25 +296,40 @@ pub struct EffectDecl {
     pub ops: Vec<OpSig>,
 }
 
-/// Effect operation modifier. A bare `op(...)` is at-most-once (`Once`).
+/// Effect operation kind (Tool-of-Thought v0.2a). A bare `op(...) -> T` is
+/// call-like (`Plain`: tail-resumptive); an operation returning `Never` is
+/// abortive; `ctl` and `multi` opt into one-shot and multi-shot control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpMod {
-    /// At-most-once (one-shot) control operation (the default, written bare).
-    Once,
-    /// Tail-resumptive (`tail`).
-    Tail,
-    /// Unwinds to the handler; no `resume` (`abort`).
+    /// Call-like (the default, written bare): every clause ends in a tail
+    /// `resume(...)` or diverges.
+    Plain,
+    /// At-most-once control operation (`ctl`): the clause may skip
+    /// `resume`, store the continuation, or run code after it.
+    Ctl,
+    /// Unwinds to the handler; no `resume` (an operation `-> Never`).
     Abort,
     /// May resume more than once (`multi`).
     Multi,
 }
 
 impl OpMod {
+    /// The modifier keyword as written (empty for the bare and `-> Never`
+    /// kinds, which have none).
     pub fn as_str(self) -> &'static str {
         match self {
-            OpMod::Once => "",
-            OpMod::Tail => "tail",
-            OpMod::Abort => "abort",
+            OpMod::Plain | OpMod::Abort => "",
+            OpMod::Ctl => "ctl",
+            OpMod::Multi => "multi",
+        }
+    }
+
+    /// A stable name for the kind (diagnostics and semantic hashes).
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            OpMod::Plain => "plain",
+            OpMod::Ctl => "ctl",
+            OpMod::Abort => "never",
             OpMod::Multi => "multi",
         }
     }
@@ -328,7 +343,7 @@ pub struct OpSig {
     pub ret: TypeExpr,
     pub row: Option<RowExpr>,
     pub span: Span,
-    /// Explicit modifier as written (`None` = bare, which means `Once`).
+    /// Explicit modifier as written (`ctl` / `multi`; `None` = bare).
     pub modifier: Option<OpMod>,
     pub attrs: Vec<Attr>,
     /// `total fn` (trait methods only).
@@ -338,8 +353,21 @@ pub struct OpSig {
 }
 
 impl OpSig {
+    /// The operation's kind: the explicit `ctl`/`multi`, else abortive when
+    /// it returns `Never`, else call-like.
     pub fn op_mod(&self) -> OpMod {
-        self.modifier.unwrap_or(OpMod::Once)
+        match self.modifier {
+            Some(m) => m,
+            None if self.ret.is_never_name() => OpMod::Abort,
+            None => OpMod::Plain,
+        }
+    }
+}
+
+impl TypeExpr {
+    /// Is this the plain type name `Never`?
+    pub fn is_never_name(&self) -> bool {
+        matches!(self, TypeExpr::Named { path, args, .. } if args.is_empty() && path.qual.is_empty() && path.name == "Never")
     }
 }
 

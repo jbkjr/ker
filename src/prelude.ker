@@ -1,5 +1,5 @@
 // Ker standard prelude (module `std`), available in every file with no
-// imports. First-order primitives (`len`, `push`, `quot`, `show`, `cmp`,
+// imports. First-order primitives (`push`, `int::quot`, `show`, `cmp`,
 // `str::*`, ...) are compiler builtins; everything higher-order is ordinary Ker code
 // below, so effects and handlers never cross a native boundary.
 
@@ -7,6 +7,8 @@ pub type Option[a] = None | Some(a)
 
 pub type Result[a, e] = Ok(a) | Err(e)
 
+/// A singly linked list. It lives in `std::list` (not the bare prelude):
+/// `use std::list::{List, Cons, Nil}`.
 pub type List[a] = Nil | Cons(a, List[a])
 
 /// Standard output.
@@ -26,7 +28,7 @@ pub effect Stdin { read_line() -> String }
 
 /// Text input and output: a row alias (a set of effects), so `! {Console}`
 /// grants all three streams and a handler handles each one separately.
-pub row Console = {Stdout, Stderr, Stdin}
+pub alias Console = {Stdout, Stderr, Stdin}
 
 /// Reading files. A failure is a value (`Err(IoError)`), never a trap.
 pub effect ReadFS { read_file(path: String) -> Result[String, IoError] }
@@ -37,7 +39,7 @@ pub effect WriteFS {
 }
 
 /// File system access: a row alias, so reading never requires `WriteFS`.
-pub row FS = {ReadFS, WriteFS}
+pub alias FS = {ReadFS, WriteFS}
 
 /// Runtime allocation counters (`std::runtime_stats`), used by benchmarks.
 pub effect RuntimeStats {
@@ -151,7 +153,7 @@ impl Checked[Int] {
       None
     } else {
       let p = wrapping_mul(x, y)
-      if quot(p, y) == x { Some(p) } else { None }
+      if int::quot(p, y) == x { Some(p) } else { None }
     }
   }
 }
@@ -215,6 +217,43 @@ pub trait Index[c] {
 /// `c[k] = v`: a copy of `c` with the entry at `k` replaced.
 pub trait IndexSet[c] : Index[c] {
   total fn set_at(self: c, k: Key, v: Val) -> c
+}
+
+/// Collections with a size: `len(x)` (or `x.len()`). Arrays count
+/// elements, `String` and `Bytes` count bytes (`str::char_len` counts
+/// characters), maps and sets count entries.
+pub trait Len[c] {
+  total fn len(self: c) -> Int
+}
+
+impl Len[List[a]] {
+  fn len(self) {
+    list__len(self)
+  }
+}
+
+impl Len[Dict[k, v]] {
+  fn len(self) {
+    dict__len(self)
+  }
+}
+
+impl Len[SortedDict[k, v]] {
+  fn len(self) {
+    sorted_dict__len(self)
+  }
+}
+
+impl Len[Set[k]] {
+  fn len(self) {
+    set__len(self)
+  }
+}
+
+impl Len[Range] {
+  fn len(self) {
+    range__len(self)
+  }
 }
 
 impl Concat[List[a]] {
@@ -354,7 +393,7 @@ pub total fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
     }
     rand_int(lo, hi) => {
       s = wrapping_add(s, -7046029254386353131)
-      resume(lo + rem(bit_shr(splitmix_mix(s), 1), hi - lo + 1))
+      resume(lo + int::rem(bit_shr(splitmix_mix(s), 1), hi - lo + 1))
     }
   }
 }
@@ -365,11 +404,12 @@ pub total fn seeded(seed: Int, action: () -> a ! {Rand | e}) -> a ! e {
 // transparent type (an `opaque` type derives nothing outside its module
 // unless its owner writes `derive(...)`).
 //
-// One float contract: `==`, `!=`, `<`, `<=`, `>`, `>=` (and `eq`, `lt`, `le`,
-// `gt`, `ge`) are IEEE-754 on `Float`, so `nan == nan` and `lt(1.0, nan)` are
-// both false. `cmp` is the NumPy total order (`-0.0` equals `0.0`, `NaN`
-// equals `NaN` and sorts last), used for keys and sorting. `Ord` is
-// independent of `Eq`.
+// Law Zero: one order. `==`, `!=`, `<`, `<=`, `>`, `>=` (and `eq`, `lt`,
+// `le`, `gt`, `ge`) agree with `cmp`, the NumPy total order on `Float` and
+// `F32` (`-0.0 == 0.0`, every `NaN` equals every `NaN` and sorts after
+// `+inf`): `a == b` exactly when `cmp(a, b) == Equal`, `a < b` exactly when
+// `cmp(a, b) == Less`. IEEE-754 comparisons are explicit:
+// `float::ieee_eq`, `float::ieee_lt`, ... and `float::is_nan`.
 
 /// The result of `cmp`.
 pub type Ordering = Less | Equal | Greater
@@ -378,27 +418,27 @@ pub type Ordering = Less | Equal | Greater
 // NumPy order at every Float leaf (so `(nan, 1)` sorts before `(nan, 2)`),
 // calling hand-written `Ord` impls where a type has one.
 
-/// IEEE-754 `<` (false whenever either side is `NaN`).
+/// `x < y` by the total order (`lt(1.0, nan)` is true).
 pub total fn lt(x: a, y: a) -> Bool where Ord[a] {
   x < y
 }
 
-/// IEEE-754 `<=`.
+/// `x <= y` by the total order.
 pub total fn le(x: a, y: a) -> Bool where Ord[a] {
   x <= y
 }
 
-/// IEEE-754 `>`.
+/// `x > y` by the total order.
 pub total fn gt(x: a, y: a) -> Bool where Ord[a] {
   x > y
 }
 
-/// IEEE-754 `>=`.
+/// `x >= y` by the total order.
 pub total fn ge(x: a, y: a) -> Bool where Ord[a] {
   x >= y
 }
 
-/// IEEE-754 equality (`eq(nan, nan)` is false).
+/// `x == y` (reflexive: `eq(nan, nan)` is true; see `float::ieee_eq`).
 pub total fn eq(x: a, y: a) -> Bool where Eq[a] {
   x == y
 }
@@ -445,7 +485,7 @@ fn sort_range(xs: Array[a], lo: Int, hi: Int) -> Array[a] where Ord[a]
   if hi - lo <= 1 {
     if hi > lo { [xs[lo]] } else { [] }
   } else {
-    let mid = lo + quot(hi - lo, 2)
+    let mid = lo + int::quot(hi - lo, 2)
     merge_sorted(sort_range(xs, lo, mid), sort_range(xs, mid, hi), 0, 0, [])
   }
 }
@@ -476,28 +516,71 @@ fn merge_sorted(
 }
 
 // ---------------------------------------------------------------------------
-// Integer division (v0.2a). `/` is real division only; `quot`/`rem`
-// truncate toward zero; `floor_div`/`floor_mod` (and infix `%`) floor like
+// `std::float` (Law Zero). The operators are the total order; these are the
+// explicit IEEE-754 comparisons (`NaN` is unequal to everything and
+// unordered; `-0.0` equals `0.0`) and classifications.
+
+fn float_inf() -> Float {
+  1.0 / 0.0
+}
+
+/// Whether `x` is `NaN` (the only `Float` above `+inf` in the total order).
+total fn float__is_nan(x: Float) -> Bool {
+  x > float_inf()
+}
+
+/// Whether `x` is neither infinite nor `NaN`.
+total fn float__is_finite(x: Float) -> Bool {
+  x < float_inf() and x > 0.0 - float_inf()
+}
+
+/// IEEE-754 `==`: false whenever either side is `NaN`; `-0.0 == 0.0`.
+total fn float__ieee_eq(a: Float, b: Float) -> Bool {
+  not float__is_nan(a) and not float__is_nan(b) and a == b
+}
+
+/// IEEE-754 `!=`: true whenever either side is `NaN`.
+total fn float__ieee_ne(a: Float, b: Float) -> Bool {
+  not float__ieee_eq(a, b)
+}
+
+/// IEEE-754 `<`: false whenever either side is `NaN`.
+total fn float__ieee_lt(a: Float, b: Float) -> Bool {
+  not float__is_nan(a) and not float__is_nan(b) and a < b
+}
+
+/// IEEE-754 `<=`: false whenever either side is `NaN`.
+total fn float__ieee_le(a: Float, b: Float) -> Bool {
+  not float__is_nan(a) and not float__is_nan(b) and a <= b
+}
+
+/// IEEE-754 `>`: false whenever either side is `NaN`.
+total fn float__ieee_gt(a: Float, b: Float) -> Bool {
+  not float__is_nan(a) and not float__is_nan(b) and a > b
+}
+
+/// IEEE-754 `>=`: false whenever either side is `NaN`.
+total fn float__ieee_ge(a: Float, b: Float) -> Bool {
+  not float__is_nan(a) and not float__is_nan(b) and a >= b
+}
+
+// ---------------------------------------------------------------------------
+// Integer division (v0.2a). `/` is real division only; `int::quot` and
+// `int::rem` truncate toward zero; `floor_div` and infix `%` floor like
 // Python: `-1 % 5 == 4`, `1 % -5 == -4`, `floor_div(1, -5) == -1`.
 
 /// Division rounding toward negative infinity; traps on zero.
 pub total fn floor_div(a: Int, b: Int) -> Int {
-  let q = quot(a, b)
-  let r = rem(a, b)
+  let q = int::quot(a, b)
+  let r = int::rem(a, b)
   if r != 0 and (r < 0) != (b < 0) { q - 1 } else { q }
-}
-
-/// Floored modulo (the sign of the divisor), as `%`; traps on zero.
-pub total fn floor_mod(a: Int, b: Int) -> Int {
-  let r = rem(a, b)
-  if r != 0 and (r < 0) != (b < 0) { r + b } else { r }
 }
 
 // ---------------------------------------------------------------------------
 // Typed errors (v0.2a).
 
 /// Raise a typed error. `expr?` on a `Result[a, e]` performs `throw`.
-pub effect Throw[e] { abort throw(err: e) }
+pub effect Throw[e] { throw(err: e) -> Never }
 
 /// The standard error type: a message (`error::new("...")`,
 /// `e.message()`). Opaque, so it can grow fields without breaking callers.
@@ -698,22 +781,23 @@ pub total fn last(xs: Array[a]) -> a {
 }
 
 // ---------------------------------------------------------------------------
-// `std::dict` (v0.2a). Key identity is `cmp(a, b) == Equal` (never `==`),
-// so `NaN` keys and `-0.0`/`0.0` behave. `Dict`/`Set` keep insertion order
-// (Python rule: overwriting an equivalent key keeps its position and its
-// original key); `SortedDict`/`SortedSet` keep keys sorted by `cmp`. There
-// is no `Ord[Dict]`.
+// `std::dict` (v0.2a). Key identity is `cmp(a, b) == Equal` (the same as
+// `==` under Law Zero), so `NaN` keys and `-0.0`/`0.0` behave. `Dict` keeps
+// insertion order (Python rule: overwriting an equivalent key keeps its
+// position and its original key), and Law Zero makes its `==` see that
+// order: `d1 == d2` exactly when `d1.entries() == d2.entries()`, and
+// `Ord[Dict]` is lexicographic on the entries. `dict::same_bindings(a, b)`
+// ignores the order. `SortedDict` and `Set` keep keys sorted by `cmp`, so
+// equal contents are equal values.
 
-pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Show, Display)
+pub opaque type Dict[k, v] = DictRepr(Array[(k, v)]) derive(Eq, Ord, Show, Display)
 
-pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Show, Display)
+/// A set: one canonical sorted representation (`==` ignores how it was
+/// built; iteration and `to_array` are ascending).
+pub opaque type Set[k] = SetRepr(Array[k]) derive(Eq, Ord, Show, Display)
 
 pub opaque type SortedDict[k, v] =
   | SortedDictRepr(Array[(k, v)])
-  derive(Eq, Ord, Show, Display)
-
-pub opaque type SortedSet[k] =
-  | SortedSetRepr(Array[k])
   derive(Eq, Ord, Show, Display)
 
 fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
@@ -726,19 +810,6 @@ fn dict_index_from(es: Array[(k, v)], key: k, i: Int) -> Int where Ord[k]
     match cmp(k2, key) {
       Equal => i,
       _ => dict_index_from(es, key, i + 1),
-    }
-  }
-}
-
-fn set_index_from(xs: Array[k], key: k, i: Int) -> Int where Ord[k]
-  decreases len(xs) - i
-{
-  if i >= len(xs) {
-    -1
-  } else {
-    match cmp(xs[i], key) {
-      Equal => i,
-      _ => set_index_from(xs, key, i + 1),
     }
   }
 }
@@ -826,40 +897,35 @@ total fn dict__from_array(es: Array[(k, v)]) -> Dict[k, v] where Ord[k] {
   })
 }
 
+/// Whether `a` and `b` bind the same keys to equal values, in any order
+/// (`==` on `Dict` also compares the insertion order).
+total fn dict__same_bindings(a: Dict[k, v], b: Dict[k, v]) -> Bool where Ord[k], Eq[v] {
+  let DictRepr(xs) = a
+  dict__len(a) == dict__len(b) and all(xs, fn(e) {
+    let (key, val) = e
+    match dict__get(b, key) {
+      Some(w) => w == val,
+      None => false,
+    }
+  })
+}
+
+// `assert a == b` on two Dicts (lowered specially so a failure can say
+// when only the insertion order differs).
+total fn dict_assert_eq(a: Dict[k, v], b: Dict[k, v]) -> Bool where Eq[k], Eq[v] {
+  a == b
+}
+
+total fn dict_assert_order_ok(a: Dict[k, v], b: Dict[k, v]) -> Bool where Ord[k], Eq[k], Eq[v] {
+  a == b or not dict__same_bindings(a, b)
+}
+
 total fn dict__map_values(d: Dict[k, v], f: (v) -> w ! e) -> Dict[k, w] ! e {
   let DictRepr(es) = d
   DictRepr(map(es, fn(entry) {
     let (key, val) = entry
     (key, f(val))
   }))
-}
-
-total fn set__empty() -> Set[k] {
-  SetRepr([])
-}
-
-total fn set__insert(s: Set[k], x: k) -> Set[k] where Ord[k] {
-  let SetRepr(xs) = s
-  if set_index_from(xs, x, 0) < 0 { SetRepr(push(xs, x)) } else { s }
-}
-
-total fn set__contains(s: Set[k], x: k) -> Bool where Ord[k] {
-  let SetRepr(xs) = s
-  set_index_from(xs, x, 0) >= 0
-}
-
-total fn set__len(s: Set[k]) -> Int {
-  let SetRepr(xs) = s
-  len(xs)
-}
-
-total fn set__to_array(s: Set[k]) -> Array[k] {
-  let SetRepr(xs) = s
-  xs
-}
-
-total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
-  fold(xs, SetRepr([]), fn(s, x) { set__insert(s, x) })
 }
 
 /// Binary search: the index of `key` (`found`) or where it would go.
@@ -869,7 +935,7 @@ fn sorted_search(keys: Array[k], key: k, lo: Int, hi: Int) -> (Bool, Int) where 
   if lo >= hi {
     (false, lo)
   } else {
-    let mid = lo + quot(hi - lo, 2)
+    let mid = lo + int::quot(hi - lo, 2)
     match cmp(keys[mid], key) {
       Equal => (true, mid),
       Less => sorted_search(keys, key, mid + 1, hi),
@@ -992,34 +1058,80 @@ total fn sorted_dict__range(d: SortedDict[k, v], lo: k, hi: k) -> Array[(k, v)] 
   })
 }
 
-total fn sorted_set__empty() -> SortedSet[k] {
-  SortedSetRepr([])
+total fn set__empty() -> Set[k] {
+  SetRepr([])
 }
 
-total fn sorted_set__insert(s: SortedSet[k], x: k) -> SortedSet[k] where Ord[k] {
-  let SortedSetRepr(xs) = s
+total fn set__insert(s: Set[k], x: k) -> Set[k] where Ord[k] {
+  let SetRepr(xs) = s
   let (found, i) = sorted_search(xs, x, 0, len(xs))
-  if found { s } else { SortedSetRepr(insert_at(xs, i, x)) }
+  if found { s } else { SetRepr(insert_at(xs, i, x)) }
 }
 
-total fn sorted_set__contains(s: SortedSet[k], x: k) -> Bool where Ord[k] {
-  let SortedSetRepr(xs) = s
+total fn set__contains(s: Set[k], x: k) -> Bool where Ord[k] {
+  let SetRepr(xs) = s
   let (found, _) = sorted_search(xs, x, 0, len(xs))
   found
 }
 
-total fn sorted_set__to_array(s: SortedSet[k]) -> Array[k] {
-  let SortedSetRepr(xs) = s
+/// A copy without `x` (unchanged when `x` is absent).
+total fn set__remove(s: Set[k], x: k) -> Set[k] where Ord[k] {
+  let SetRepr(xs) = s
+  SetRepr(filter(xs, fn(y) {
+    match cmp(y, x) {
+      Equal => false,
+      _ => true,
+    }
+  }))
+}
+
+/// The elements, in ascending order.
+total fn set__to_array(s: Set[k]) -> Array[k] {
+  let SetRepr(xs) = s
   xs
 }
 
-total fn sorted_set__len(s: SortedSet[k]) -> Int {
-  let SortedSetRepr(xs) = s
+total fn set__len(s: Set[k]) -> Int {
+  let SetRepr(xs) = s
   len(xs)
 }
 
-total fn sorted_set__from_array(xs: Array[k]) -> SortedSet[k] where Ord[k] {
-  fold(xs, SortedSetRepr([]), fn(s, x) { sorted_set__insert(s, x) })
+total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
+  fold(xs, SetRepr([]), fn(s, x) { set__insert(s, x) })
+}
+
+/// The smallest element.
+total fn set__min(s: Set[k]) -> Option[k] {
+  let SetRepr(xs) = s
+  if len(xs) == 0 { None } else { Some(xs[0]) }
+}
+
+/// The largest element.
+total fn set__max(s: Set[k]) -> Option[k] {
+  let SetRepr(xs) = s
+  if len(xs) == 0 { None } else { Some(xs[len(xs) - 1]) }
+}
+
+/// The elements with `lo <= x < hi`, in ascending order.
+total fn set__range(s: Set[k], lo: k, hi: k) -> Array[k] where Ord[k] {
+  let SetRepr(xs) = s
+  filter(xs, fn(x) {
+    match (cmp(x, lo), cmp(x, hi)) {
+      (Less, _) => false,
+      (_, Less) => true,
+      _ => false,
+    }
+  })
+}
+
+/// The distinct elements in order of first occurrence (`[3, 1, 3, 2, 1]`
+/// gives `[3, 1, 2]`).
+total fn array__unique(xs: Array[a]) -> Array[a] where Ord[a] {
+  let (out, _) = fold(xs, ([], set__empty()), fn(acc, x) {
+    let (kept, seen) = acc
+    if set__contains(seen, x) { acc } else { (push(kept, x), set__insert(seen, x)) }
+  })
+  out
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,7 +1215,7 @@ pub total fn transactional(
 pub type Timeout = Timeout(Int)
 
 /// Cooperative cancellation points for `with_timeout`.
-pub effect Deadline { checkpoint() -> Unit }
+pub effect Deadline { ctl checkpoint() -> Unit }
 
 /// Run `body` with a deadline `limit_ms` milliseconds from now: each
 /// `checkpoint()` it performs past the deadline abandons the run with

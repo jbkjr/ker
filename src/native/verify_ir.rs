@@ -271,7 +271,7 @@ mod tests {
         assert!(checked.ok(), "{}", checked.render());
         crate::lower::lower_program(&checked).unwrap()
     }
-    const REVERSE: &str = r#"
+    const REVERSE: &str = r#"use std::list::{List, Cons, Nil}
 fn reverse(xs: List[Int], acc: List[Int]) -> List[Int] {
     match xs { Nil => acc, Cons(h,t) => reverse(t,Cons(h,acc)) }
 }

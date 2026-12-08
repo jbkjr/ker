@@ -185,6 +185,11 @@ static __attribute__((noinline)) V kt_indirect(Ev *ev, V callee, V *a, size_t n)
 static const char *kt_ctor_name(unsigned ty, unsigned tag);
 static int kt_order(size_t a, size_t b) { return (a > b) - (a < b); }
 static uint64_t kt_bits(double f) { uint64_t u; memcpy(&u, &f, sizeof u); return u; }
+/* NumPy total order on two floats: -0.0 == 0.0, NaN == NaN, NaN last. */
+static inline int kt_fcmp(double a, double b) {
+    int na = isnan(a), nb = isnan(b);
+    return na || nb ? na - nb : (a > b) - (a < b);
+}
 typedef struct { H *a, *b; size_t next; } CmpFrame;
 /* Non-recursive lexicographic traversal. Stack storage handles ordinary
  * small values; very deep trees use a checked, growable work list. */
@@ -260,8 +265,9 @@ static V kt_total_cmp(V a, V b, uint32_t ty) {
     int c = kt_cmp(a, b, 2);
     return kt_nullary(ty, (uint32_t)(c < 0 ? 0 : c == 0 ? 1 : 2));
 }
+/* Law Zero: `==`/`<`/... use the same NumPy total order as `cmp`. */
 static V kt_compare(V a, V b, int op) {
-    int c = kt_cmp(a, b, 0);
+    int c = kt_cmp(a, b, 2);
     return kt_bool(op == 0 ? c == 0 : op == 1 ? c != 0 : c == 2 ? 0 : op == 2 ? c < 0 : op == 3 ? c <= 0 : op == 4 ? c > 0 : c >= 0);
 }
 typedef struct { char *p; size_t n, cap; } Buf;
