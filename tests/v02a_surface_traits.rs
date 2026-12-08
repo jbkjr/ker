@@ -229,11 +229,24 @@ fn var_rules() {
     rejects("fn f() -> Int { let x = 1; x = 2; x }\n", "E_IMMUTABLE_ASSIGN");
     rejects("fn f() -> Int { var x = 1; x = \"s\"; x }\n", "E_TYPE_MISMATCH");
     rejects("struct P { x: Int }\nfn f(p: P) -> P { var q = p; q.y = 1; q }\n", "E_RECORD_FIELD");
-    // Lambdas, local functions and handlers see read-only snapshots.
-    rejects("fn f() -> Int { var t = 0; let g = fn(y: Int) { t = y; 1 }; g(1) + t }\n", "E_VAR_CAPTURE_MUT");
-    rejects("fn f() -> Int { var t = 0; fn g(y: Int) -> Int { t += y; 1 }; g(1) }\n", "E_VAR_CAPTURE_MUT");
-    rejects("effect E { op() -> Unit, }\nfn f(b: () -> Unit ! {E}) -> Int { var t = 0; handle b() { op() => { t = 1; resume(()) }, }; t }\n", "E_VAR_CAPTURE_MUT");
+    // TT-2B: lambdas, local functions and handlers share an outer `var`
+    // (a scoped `LocalState@t` handler installed at its declaration).
+    assert_eq!(output("fn main() -> Unit ! {Console} { var t = 0; let g = fn(y: Int) { t = y; 1 }; let s = g(5) + t; println(show(s)) }\n"), "6\n");
+    assert_eq!(output("fn main() -> Unit ! {Console} { var t = 1; fn g(y: Int) -> Int { t += y; t }; let a = g(2); let b = g(3); println(show((a, b, t))) }\n"), "(3, 6, 6)\n");
+    assert_eq!(
+        output("effect E { op() -> Unit, }\nfn main() -> Unit ! {Console} { var t = 0; handle { op(); op() } { op() => { t += 1; resume(()) }, }; println(show(t)) }\n"),
+        "2\n"
+    );
     ok("fn f() -> Int { var t = 0; let g = fn(y: Int) { t + y }; g(1) }\n");
+    // ... but a closure using one can't outlive the `var`'s block.
+    rejects("fn f() -> Int { var g = fn() { 0 }; { var n = 0; g = fn() { n += 1; n } }; g() }\n", "E_VAR_ESCAPE");
+    rejects("fn f() -> () -> Int { var n = 0; fn() { n += 1; n } }\n", "E_UNHANDLED_EFFECT");
+    // Handler state still travels with each continuation: a closure can't
+    // assign it.
+    rejects(
+        &format!("{}fn f(b: () -> Unit ! {{Tick}}) -> Unit {{\n  handle b() state n = 0 {{\n    tick() => {{ let g = fn() {{ n += 1 }}; g(); resume(()) }},\n    get() => resume(n),\n    return(x) => x,\n  }}\n}}\n", TICK),
+        "E_VAR_CAPTURE_MUT",
+    );
     rejects("fn f() -> Int { var x = 1; x /= 2; x }\n", "E_INT_DIV");
 }
 
@@ -260,7 +273,9 @@ fn loops_and_vars_run() {
 
 #[test]
 fn with_crossing_records_vars_and_control_transfers() {
-    let c = ok(r#"fn twice(k: () -> Int) -> Int { k() + k() }
+    // TT-2B: `total` crosses the continuation, so it is captured (a cell
+    // with `LocalState@total`), and `twice` must let that effect through.
+    let c = ok(r#"fn twice(k: () -> Int ! e) -> Int ! e { k() + k() }
 fn crossing(xs: Array[Int]) -> Int {
   var total = 0;
   for x in xs {
@@ -275,7 +290,11 @@ fn crossing(xs: Array[Int]) -> Int {
     assert_eq!(c.typed.with_crossings.len(), 1);
     let w = c.typed.with_crossings.values().next().unwrap();
     assert_eq!(w.vars.len(), 1);
+    assert!(c.resolved.captured_vars.contains(&w.vars[0]));
     assert!(w.breaks && !w.continues && !w.returns);
+    // A closed pure continuation can't mutate an outer `var`, exactly as
+    // `twice(fn() { total += x; x })` can't.
+    rejects("fn twice(k: () -> Int) -> Int { k() + k() }\nfn f() -> Int {\n  var total = 0;\n  with twice;\n  total += 1;\n  total\n}\n", "E_UNHANDLED_EFFECT");
     // Nothing crosses: the pure fast path (no entry).
     let c = ok("fn twice(k: () -> Int) -> Int { k() + k() }\nfn f() -> Int {\n  with twice;\n  1\n}\n");
     assert!(c.typed.with_crossings.is_empty());

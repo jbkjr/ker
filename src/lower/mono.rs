@@ -35,7 +35,10 @@ impl<'r> Lowerer<'r> {
             self.prog.types[id.index()].ctors = ctors;
         }
         for e in &r.effects {
-            if e.is_div {
+            // `Diverge` has no runtime presence; captured `var`s (TT-2B)
+            // get a synthetic scoped effect per declaration instead of
+            // `LocalState`.
+            if e.is_div || e.id == r.local_state_effect {
                 continue;
             }
             let id = EffectIdx(self.prog.effects.len() as u32);

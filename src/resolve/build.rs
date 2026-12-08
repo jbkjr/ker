@@ -9,7 +9,7 @@ use crate::diag::Diagnostic;
 use crate::ids::*;
 use crate::span::{SourceId, Span};
 
-use super::builtins::{register_prelude, std_sub_index, STD_PRIVATE_SUB, STD_SUBS, STD_SUB_TYPES};
+use super::builtins::{register_local_state, register_prelude, std_sub_index, STD_PRIVATE_SUB, STD_SUBS, STD_SUB_TYPES};
 use super::checks::{check_alias_cycles, check_declared_type_vars, check_row_aliases, item_feature_gate, param_kinds_from, row_var_uses, type_var_uses};
 use super::model::*;
 use super::walk::walk_bodies;
@@ -31,6 +31,7 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
 
     let prelude = register_prelude(&mut r);
     collect_items(&mut r, &mut own, &mut diags);
+    register_local_state(&mut r);
     build_scopes(&mut r, &prelude, &own, &mut diags);
     resolve_supertraits(&mut r, &mut diags);
     resolve_impl_traits(&mut r, &mut diags);

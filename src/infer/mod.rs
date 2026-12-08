@@ -359,6 +359,18 @@ pub(super) struct TailGoal {
     pub(super) source: SourceId,
 }
 
+/// TT-2B: an open scope of a captured `var` (the rest of its block), the
+/// scoped `LocalState@x` handler it stands for: the skolem `x`, the ambient
+/// row outside it, and the solver marks for the skolem escape check.
+pub(super) struct VarScope {
+    pub(super) name: String,
+    pub(super) span: Span,
+    pub(super) skolem: u32,
+    pub(super) outer: Ty,
+    pub(super) n0: u32,
+    pub(super) trail: (bool, usize),
+}
+
 /// An unannotated handler of a parametric effect whose type arguments are
 /// still open: the instances performed in its body (three-valued label
 /// matching resolves them at the end of the `handle`).
@@ -395,6 +407,46 @@ pub(super) enum Mode {
     Fixed,
 }
 
+
+/// Call `f` on every statement of `b` and of every block nested in it
+/// (closures, handler clauses and local `fn` bodies included).
+pub(crate) fn for_each_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+    for_each_stmt_from(b, 0, f)
+}
+
+/// [`for_each_stmt`] over statements `start..` of `b` and its tail.
+pub(crate) fn for_each_stmt_from<'a>(b: &'a Block, start: usize, f: &mut dyn FnMut(&'a Stmt)) {
+    fn expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+        crate::totality::for_each_child(e, &mut |c| match c {
+            crate::totality::Child::Expr(x) => expr(x, f),
+            crate::totality::Child::Block(b) => for_each_stmt(b, f),
+        });
+    }
+    for s in &b.stmts[start.min(b.stmts.len())..] {
+        f(s);
+        match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, f),
+            Stmt::Assign { target, value, .. } => {
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        expr(i, f);
+                    }
+                }
+                expr(value, f);
+            }
+            Stmt::With { expr: x, .. } | Stmt::Expr(x) => expr(x, f),
+            Stmt::Fn(fd) => {
+                for c in &fd.contracts {
+                    expr(&c.expr, f);
+                }
+                for_each_stmt(&fd.body, f);
+            }
+        }
+    }
+    if let Some(t) = &b.tail {
+        expr(t, f);
+    }
+}
 
 pub struct Infer<'r> {
     pub(super) r: &'r Resolved,
@@ -452,6 +504,11 @@ pub struct Infer<'r> {
     /// `fn`, for closure capture analysis (audit H3).
     pub(super) let_values: HashMap<NodeId, &'r Expr>,
     pub(super) local_fn_bodies: HashMap<NodeId, &'r Block>,
+    /// TT-2B: captured `var` binder → its row `{LocalState@[a, x]}`, which
+    /// every use of it adds to the enclosing function value's row.
+    pub(super) var_rows: HashMap<NodeId, Ty>,
+    /// The captured-`var` scopes open around the current expression.
+    pub(super) var_scopes: Vec<VarScope>,
     /// The `resume` binders of the clauses enclosing the current expression.
     pub(super) active_conts: Vec<NodeId>,
     /// Calls whose result type is `Never` (they fit any type, so their
@@ -541,6 +598,8 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         cont_pos: HashMap::new(),
         let_values: HashMap::new(),
         local_fn_bodies: HashMap::new(),
+        var_rows: HashMap::new(),
+        var_scopes: Vec::new(),
         active_conts: Vec::new(),
         diverging: HashSet::new(),
         self_cmps: Vec::new(),

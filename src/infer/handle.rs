@@ -5,11 +5,12 @@ use std::collections::HashSet;
 
 use crate::ast::*;
 use crate::diag::RepairEdit;
+use crate::span::Span;
 use crate::resolve::*;
 use crate::types::*;
 
 use super::tables::std_adt_name;
-use super::{Collector, EffCtx, HandlerInfo, Infer, OpenHandler, PendingIrrefutable};
+use super::{Collector, EffCtx, HandlerInfo, Infer, OpenHandler, PendingIrrefutable, VarScope};
 
 impl<'r> Infer<'r> {
     /// Postfix `e?`: unwrap a `Result[a, err]`, throwing `err` (`Throw[err]`)
@@ -158,6 +159,107 @@ impl<'r> Infer<'r> {
         ret
     }
 
+
+    // -----------------------------------------------------------------------
+    // TT-2B: a captured `var` is a scoped `LocalState@x` handler
+
+    /// `var name = v` (binder `id`, type `t`) whose binder is captured: the
+    /// rest of the block runs inside a scoped `LocalState@x` handler for a
+    /// fresh skolem `x` (as `handle ... as h` does), so every closure that
+    /// uses the `var` carries `LocalState@x` in its row and can't outlive
+    /// the block. The scope closes in [`Infer::close_var_scopes`].
+    pub(super) fn open_var_scope(&mut self, id: NodeId, name: &str, span: Span, t: &Ty) {
+        let r = self.r;
+        let n0 = self.s.var_count();
+        let trail = self.s.trail_start();
+        let sk = self.s.fresh_rigid(name, Kind::Type);
+        let Ty::Rigid(skolem) = sk else { return };
+        let label = instanced_label(&r.effect(r.local_state_effect).label);
+        let args = vec![t.clone(), sk];
+        let outer = self.ambient.clone();
+        self.ambient = Ty::RowExt(label.clone(), args.clone(), Box::new(outer.clone()));
+        self.var_rows.insert(id, Ty::RowExt(label, args, Box::new(Ty::RowEmpty)));
+        self.var_scopes.push(VarScope { name: name.to_string(), span, skolem, outer, n0, trail });
+    }
+
+    /// Close the captured-`var` scopes opened since `mark` (innermost
+    /// first) at the end of their block, whose value has type `result`:
+    /// `LocalState@x` is discharged there, and the skolem `x` may not
+    /// escape in the result, the outer row, older type variables or an
+    /// open handler's instances.
+    pub(super) fn close_var_scopes(&mut self, mark: usize, result: &Ty) {
+        while self.var_scopes.len() > mark {
+            let vs = self.var_scopes.pop().expect("var scope");
+            let v = vs.skolem;
+            let mut escaped = mentions_rigid(&self.s.zonk(result), v) || mentions_rigid(&self.s.zonk(&vs.outer), v);
+            if !escaped {
+                let older: Vec<u32> = self.s.trail_since(vs.trail.1).iter().copied().filter(|u| *u < vs.n0).collect();
+                escaped = older.iter().any(|u| mentions_rigid(&self.s.zonk(&Ty::Var(*u)), v));
+            }
+            if !escaped {
+                escaped = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| mentions_rigid(&self.s.zonk(a), v))));
+            }
+            if escaped {
+                let msg = format!(
+                    "A function value that uses the `var` `{}` outlives the block that declares it: a closure (or handler) capturing a `var` can't escape the block where the `var` was declared.",
+                    vs.name
+                );
+                self.error("E_VAR_ESCAPE", vs.span, msg).hint = Some(format!(
+                    "Use the closure only inside that block, and return plain data (such as the final value of `{}`) instead of the closure.",
+                    vs.name
+                ));
+            }
+            self.ambient = vs.outer;
+            self.s.trail_end(vs.trail.0);
+        }
+    }
+
+    /// A read or assignment of captured `var` `b` (named `name`): the
+    /// enclosing function value uses `LocalState@x`. Contracts and
+    /// assertions only read the state and stay pure.
+    pub(super) fn use_var_state(&mut self, b: NodeId, name: &str, span: Span) {
+        if matches!(self.ctx.last(), Some(EffCtx::Contract(_) | EffCtx::Assert)) {
+            return;
+        }
+        let Some(row) = self.var_rows.get(&b).cloned() else { return };
+        let amb = self.ambient.clone();
+        if self.weaken(&row, &amb, span, None).is_empty() {
+            return;
+        }
+        let msg = format!(
+            "This function value uses the `var` `{}` declared outside it, so it needs that `var`'s scoped state (`LocalState@{}`), but a function value here may only use {}.",
+            name,
+            name,
+            self.show_row(&amb)
+        );
+        self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some(format!(
+            "Pass the closure to a parameter that allows effects (`(...) -> b ! e`), or copy `{}` into a `let` before the closure and use that.",
+            name
+        ));
+    }
+
+    /// The captured-`var` rows of the outer `var`s that a local `fn` body
+    /// uses: a local `fn` with a declared signature gets them implicitly
+    /// (like `Diverge`), since `LocalState` can't be written.
+    pub(super) fn var_rows_used_in(&self, f: &'r FnDecl) -> Vec<Ty> {
+        let r = self.r;
+        let mut used: Vec<NodeId> = Vec::new();
+        let note = |id: NodeId, used: &mut Vec<NodeId>| {
+            if let Some(Res::Local(LocalId(b))) = r.res.get(&id) {
+                if self.var_rows.contains_key(b) && !used.contains(b) {
+                    used.push(*b);
+                }
+            }
+        };
+        let mut visit = |e: &Expr| note(e.id, &mut used);
+        crate::totality::visit_block(&f.body, &mut visit);
+        let mut places: Vec<NodeId> = Vec::new();
+        collect_place_ids(&f.body, &mut places);
+        for p in places {
+            note(p, &mut used);
+        }
+        used.iter().filter_map(|b| self.var_rows.get(b).cloned()).collect()
+    }
 
     pub(super) fn handle(&mut self, e: &'r Expr, body: &'r Expr, h: &'r Handler, expected: Option<&Ty>) -> Ty {
         let r = self.r;
@@ -577,4 +679,14 @@ impl Infer<'_> {
             None => false,
         }
     }
+}
+
+/// The ids of every assignment target (`x = v`, `xs[i] = v`) in `b`,
+/// nested blocks, closures and local `fn`s included.
+fn collect_place_ids(b: &Block, out: &mut Vec<NodeId>) {
+    super::for_each_stmt(b, &mut |s| {
+        if let Stmt::Assign { target, .. } = s {
+            out.push(target.id);
+        }
+    });
 }

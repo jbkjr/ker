@@ -93,6 +93,9 @@ struct WalkOut {
     binders: HashMap<NodeId, String>,
     local_fns: HashMap<NodeId, DefId>,
     var_binders: HashSet<NodeId>,
+    /// Binders declared by a `var` statement (not handler state).
+    stmt_vars: HashSet<NodeId>,
+    captured_vars: HashSet<NodeId>,
     readonly_state: HashSet<NodeId>,
     with_crossings: HashMap<NodeId, WithCrossing>,
     state_var_handlers: HashSet<NodeId>,
@@ -197,6 +200,7 @@ pub(super) fn walk_bodies(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     r.local_fns = out.local_fns;
     r.struct_ctor = out.struct_ctor;
     r.var_binders = out.var_binders;
+    r.captured_vars = out.captured_vars;
     r.readonly_state = out.readonly_state;
     r.with_crossings = out.with_crossings;
     r.state_var_handlers = out.state_var_handlers;
@@ -844,12 +848,17 @@ impl Walker<'_> {
         }
         let depth = self.var_depth.get(&b).copied().unwrap_or(0).min(self.frames.len());
         let mut crossed = Vec::new();
+        let stmt_var = self.out.stmt_vars.contains(&b);
         for f in self.frames[depth..].to_vec() {
             let what = match f {
                 Frame::With(id) => {
                     crossed.push(id);
                     continue;
                 }
+                // TT-2B: a `var` statement assigned across a closure or
+                // handler boundary is captured (a scoped `LocalState@x`
+                // handler), not an error.
+                _ if stmt_var => continue,
                 Frame::Lambda => "a lambda",
                 Frame::LocalFn => "a local `fn`",
                 Frame::HandleBody => "a `handle` body",
@@ -857,11 +866,14 @@ impl Walker<'_> {
                 Frame::HandleRet => "a handler's `return`/`finally` clause",
                 Frame::Fn | Frame::Loop => continue,
             };
-            let msg = format!("`{}` is a `var` declared outside {}, which sees only a read-only snapshot of it, so it can't be assigned here.", name, what);
+            // Handler state (`handle ... state s`) travels with each
+            // continuation, so it can't be shared with a closure.
+            let msg = format!("`{}` is handler state declared outside {}, which sees only a read-only snapshot of it, so it can't be assigned here.", name, what);
             self.err("E_VAR_CAPTURE_MUT", span, msg).hint =
-                Some(format!("Return the new value instead (`{} = f(...)` outside), or declare the `var` inside {}.", name, what));
+                Some(format!("Change `{}` in the operation clause itself, or keep the value in a `var` declared with `var`.", name));
             return;
         }
+        self.note_capture(b);
         for id in crossed {
             let c = self.out.with_crossings.entry(id).or_default();
             if !c.vars.contains(&b) {
@@ -873,6 +885,20 @@ impl Walker<'_> {
                 let msg = format!("The handler state `{}` is changed after `resume`: the continuation has already run with the old value, so this change could never be seen.", name);
                 self.err("E_STATE_AFTER_RESUME", span, msg).hint = Some(format!("Update `{}` before calling `resume(...)`.", name));
             }
+        }
+    }
+
+    /// TT-2B: a use (read or assignment) of local `b` here. A `var`
+    /// statement's binder used across a lambda, local `fn`, `with`
+    /// continuation or `handle` body/clause/`return`/`finally` boundary is
+    /// captured, so `with f(a); rest` is literally `f(a, fn() { rest })`.
+    fn note_capture(&mut self, b: NodeId) {
+        if !self.out.stmt_vars.contains(&b) || self.out.captured_vars.contains(&b) {
+            return;
+        }
+        let depth = self.var_depth.get(&b).copied().unwrap_or(0).min(self.frames.len());
+        if self.frames[depth..].iter().any(|f| !matches!(f, Frame::Fn | Frame::Loop)) {
+            self.out.captured_vars.insert(b);
         }
     }
 
@@ -949,6 +975,7 @@ impl Walker<'_> {
         if path.qual.is_empty() {
             if let Some(b) = self.lookup_local(&path.name) {
                 self.out.res.insert(e.id, Res::Local(LocalId(b)));
+                self.note_capture(b);
                 if self.result_ids.contains(&b) {
                     self.out.result_of.insert(e.id, b);
                 }
@@ -1404,6 +1431,7 @@ impl Walker<'_> {
                     self.expr(value);
                     self.bind(*id, name);
                     self.out.var_binders.insert(*id);
+                    self.out.stmt_vars.insert(*id);
                     self.var_depth.insert(*id, self.frames.len());
                 }
                 Stmt::Assign { target, value, .. } => {

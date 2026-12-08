@@ -277,9 +277,12 @@ fn main() -> Unit ! Console {
 
 #[test]
 fn twist_b_break_and_return_leave_a_with_continuation() {
+    // TT-2B: the continuation mutates the outer `count`, so it carries
+    // `LocalState@count`; the wrapper must pass extra effects through
+    // (`| e`), exactly as `logged(fn() { ... })` would need.
     let src = r#"effect Log { log(msg: String) -> Unit }
 
-fn logged(body: () -> a ! {Log, Console}) -> a ! Console {
+fn logged(body: () -> a ! {Log, Console | e}) -> a ! {Console | e} {
   handle body() {
     log(m) => {
       println("[log] {m}")

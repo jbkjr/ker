@@ -62,10 +62,43 @@ impl<'r> Lowerer<'r> {
 
     /// Surface binders bound outside a region and referenced inside it.
     pub(super) fn captures_of(&self, cx: &FnCx, visit: &dyn Fn(&mut dyn FnMut(&Expr))) -> Vec<NodeId> {
+        self.captures_of_stmts(cx, visit, &|_| {})
+    }
+
+    /// [`Lowerer::captures_of`], where the region also has the top-level
+    /// statements `stmts` visits (a body block or the rest of a block):
+    /// assignment targets count as references, since an assigned captured
+    /// `var` (TT-2B) is a cell reached through its handle.
+    pub(super) fn captures_of_stmts(&self, cx: &FnCx, visit: &dyn Fn(&mut dyn FnMut(&Expr)), stmts: &dyn Fn(&mut dyn FnMut(&Stmt))) -> Vec<NodeId> {
         let r = self.r;
         let mut refs: Vec<NodeId> = Vec::new();
         let measure_target = cx.measure.as_ref().map(|m| (m.target, m.key));
+        // Assignment targets of a statement (and everything in a local
+        // `fn` body, whose statements no expression contains).
+        let place = |s: &Stmt, refs: &mut Vec<NodeId>| match s {
+            Stmt::Assign { target, .. } => {
+                if let Some(Res::Local(RLocal(b))) = r.res.get(&target.id) {
+                    refs.push(*b);
+                }
+            }
+            Stmt::Fn(fd) => crate::infer::for_each_stmt(&fd.body, &mut |s2| {
+                if let Stmt::Assign { target, .. } = s2 {
+                    if let Some(Res::Local(RLocal(b))) = r.res.get(&target.id) {
+                        refs.push(*b);
+                    }
+                }
+            }),
+            _ => {}
+        };
+        stmts(&mut |s: &Stmt| place(s, &mut refs));
         visit(&mut |e: &Expr| {
+            crate::totality::for_each_child(e, &mut |c| {
+                if let crate::totality::Child::Block(blk) = c {
+                    for s in &blk.stmts {
+                        place(s, &mut refs);
+                    }
+                }
+            });
             let b = match &e.kind {
                 ExprKind::Var(_) => match r.res.get(&e.id) {
                     Some(Res::Local(RLocal(b))) => Some(*b),
@@ -246,11 +279,19 @@ impl<'r> Lowerer<'r> {
                         }
                     }
                 }
+                Stmt::Var { id, value, .. } if self.r.captured_vars.contains(id) => {
+                    let res = self.var_scope(cx, blk, i, *id, value, &mut b);
+                    return wrap(b, IrExpr::Atom(res));
+                }
                 Stmt::Var { id, value, .. } => self.var_stmt(cx, *id, value, &mut b),
                 Stmt::Assign { target, op, value, span } => self.assign_stmt(cx, target, *op, value, *span, &mut b),
                 Stmt::With { expr, pat, .. } => {
                     let r = self.r;
-                    let wc = self.t.with_crossings.get(&expr.id).or(r.with_crossings.get(&expr.id)).cloned().unwrap_or_default();
+                    let mut wc = self.t.with_crossings.get(&expr.id).or(r.with_crossings.get(&expr.id)).cloned().unwrap_or_default();
+                    // TT-2B: a `var` assigned in the continuation is
+                    // captured, a cell the continuation reaches through its
+                    // handle; only handler state is threaded through here.
+                    wc.vars.retain(|v| !matches!(cx.env.get(v), Some(Bind::Cell { .. })) && !r.captured_vars.contains(v));
                     if !wc.vars.is_empty() || wc.breaks || wc.continues || wc.returns {
                         let res = self.with_crossing(cx, blk, i, expr, pat.as_ref(), &wc, &mut b);
                         return wrap(b, IrExpr::Atom(res));
@@ -267,14 +308,18 @@ impl<'r> Lowerer<'r> {
                         IrType::Fn(_, rt) => (**rt).clone(),
                         _ => IrType::Erased,
                     };
-                    let caps = self.captures_of(cx, &|f| {
-                        for s in &blk.stmts[i + 1..] {
-                            visit_stmt(s, f);
-                        }
-                        if let Some(t) = &blk.tail {
-                            crate::totality::visit_expr(t, f);
-                        }
-                    });
+                    let caps = self.captures_of_stmts(
+                        cx,
+                        &|f| {
+                            for s in &blk.stmts[i + 1..] {
+                                visit_stmt(s, f);
+                            }
+                            if let Some(t) = &blk.tail {
+                                crate::totality::visit_expr(t, f);
+                            }
+                        },
+                        &|g| blk.stmts[i + 1..].iter().for_each(|s| g(s)),
+                    );
                     // Evaluate the explicit arguments before building the closure.
                     let mut arg_atoms = Vec::new();
                     let mut arg_tys = Vec::new();
@@ -316,12 +361,16 @@ impl<'r> Lowerer<'r> {
     }
 
     fn local_fn(&mut self, cx: &mut FnCx, f: &'r FnDecl) {
-        let caps = self.captures_of(cx, &|v| {
-            for c in &f.contracts {
-                crate::totality::visit_expr(&c.expr, v);
-            }
-            crate::totality::visit_block(&f.body, v);
-        });
+        let caps = self.captures_of_stmts(
+            cx,
+            &|v| {
+                for c in &f.contracts {
+                    crate::totality::visit_expr(&c.expr, v);
+                }
+                crate::totality::visit_block(&f.body, v);
+            },
+            &|g| f.body.stmts.iter().for_each(|s| g(s)),
+        );
         if self.t.local_schemes.contains_key(&f.id) {
             // Generalized: each use picks (and lifts) its own instance.
             self.poly_decls.insert(f.id, f);
@@ -509,7 +558,7 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![x, i], arg_types: vec![at, IrType::Int] }, ty, b)
             }
             ExprKind::Lambda(params, body) => {
-                let caps = self.captures_of(cx, &|v| crate::totality::visit_block(body, v));
+                let caps = self.captures_of_stmts(cx, &|v| crate::totality::visit_block(body, v), &|f| body.stmts.iter().for_each(|s| f(s)));
                 let fty = self.ety(cx, e);
                 let (ptys, ret) = match &fty {
                     IrType::Fn(ps, rt) => (ps.clone(), (**rt).clone()),
@@ -599,6 +648,13 @@ impl<'r> Lowerer<'r> {
                 if let Some(st) = r.resume_of.get(&e.id).and_then(|k| self.resume_state.get(k)) {
                     match cx.env.get(st) {
                         Some(Bind::Local(l, _)) => xs.push(Atom::Local(*l)),
+                        // Threaded through a scoped handler (a `with`
+                        // continuation or a captured `var`'s scope).
+                        Some(Bind::Cell { .. }) => {
+                            let st = *st;
+                            let v = self.read_binder(cx, st, b);
+                            xs.push(v);
+                        }
                         _ => xs.push(Atom::Unit),
                     }
                 }

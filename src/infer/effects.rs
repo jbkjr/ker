@@ -241,7 +241,7 @@ impl<'r> Infer<'r> {
     /// (`Dup[L]`); a rigid callee tail is lifted past the ambient labels in
     /// front of it (`Mask[L]`), and the obligation is queued while the
     /// ambient tail is still flexible. Returns the labels that don't fit.
-    fn weaken(&mut self, callee: &Ty, amb: &Ty, span: Span, call: Option<NodeId>) -> Vec<String> {
+    pub(super) fn weaken(&mut self, callee: &Ty, amb: &Ty, span: Span, call: Option<NodeId>) -> Vec<String> {
         let (cl, ct) = self.s.zonk(callee).row_parts();
         let (mut al, mut at) = self.s.zonk(amb).row_parts();
         let mut consumed = vec![false; al.len()];

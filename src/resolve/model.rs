@@ -498,7 +498,20 @@ pub struct Resolved {
     /// Handler state binders that are read-only (`return` and `finally`).
     pub readonly_state: HashSet<NodeId>,
     /// `with` statement (its call expression id) → what crosses it.
+    /// `vars` lists everything assigned across it (the contract checker
+    /// reads it); lowering threads only handler state through the `with`
+    /// site, since a `var` assigned there is captured (a cell).
     pub with_crossings: HashMap<NodeId, WithCrossing>,
+    /// TT-2B: `var` binders (declared by a `var` statement, not handler
+    /// state) read or assigned across a closure or handler boundary: a
+    /// lambda, a local `fn`, a `with` continuation, a `handle` body,
+    /// clause, `return` or `finally`. Such a `var` is a scoped
+    /// `LocalState@x` handler installed at its declaration; every other
+    /// `var` stays a plain mutable local.
+    pub captured_vars: HashSet<NodeId>,
+    /// The compiler-internal `cap effect LocalState[a]` of captured `var`s
+    /// (no operations, not nameable from source, not thread-safe).
+    pub local_state_effect: EffectId,
     /// `handle ... state s = init` written in var mode: `s` is a
     /// clause-scoped `var` and `resume` takes only the operation's result.
     pub state_var_handlers: HashSet<NodeId>,

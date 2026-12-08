@@ -202,6 +202,31 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
     prelude
 }
 
+/// TT-2B: register the compiler-internal `cap effect LocalState[a]` that a
+/// captured `var` is handled by (`LocalState@x` for the `var`'s own skolem
+/// `x`). It has no operations a program can name, its label cannot be
+/// written in source, and it is thread-affine, so a closure that captures
+/// a `var` is never `ThreadSafe`. Registered after every declared effect so
+/// existing effect ids are unchanged.
+pub(super) fn register_local_state(r: &mut Resolved) {
+    let id = EffectId(r.effects.len() as u32);
+    r.effects.push(EffectInfo {
+        id,
+        def: None,
+        name: "LocalState".into(),
+        label: "LocalState#var".into(),
+        params: vec!["a".into()],
+        param_kinds: vec![Kind::Type],
+        ops: vec![],
+        is_div: false,
+        host: false,
+        is_cap: true,
+        thread_safe: false,
+        module: r.std_module,
+    });
+    r.local_state_effect = id;
+}
+
 /// Index of the `std` sub-module `name` in [`Resolved::std_subs`] (created
 /// on first use).
 pub(super) fn std_sub_index(r: &mut Resolved, name: &str) -> usize {

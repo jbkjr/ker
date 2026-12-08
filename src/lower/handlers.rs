@@ -227,6 +227,209 @@ impl<'r> Lowerer<'r> {
         NodeId(u32::MAX - self.next_synth)
     }
 
+    /// TT-2B: `var x = v; rest` where `x` is captured (used by a closure,
+    /// local `fn`, `with` continuation or handler): the rest of the block
+    /// runs inside a scoped `LocalState@x` handler holding `x` as its state
+    /// (`get_0` / `set_0`), and every use of `x` there (in nested closures
+    /// too, through the captured handle) is a `Bind::Cell`. Installed here,
+    /// at the declaration, the state is shared by everything inside the
+    /// block, while a `multi` handler outside it copies it per branch only
+    /// if the block itself runs inside that handler's continuation.
+    ///
+    /// The rest of the block becomes the handler body (a lifted function),
+    /// so outer `var`s or handler state it assigns are threaded through the
+    /// same handler's state (`get_j` / `set_j`, written back afterwards),
+    /// and `break` / `continue` / `return` leaving it go through an abortive
+    /// `escape`, replayed after the handler (as for a `with` crossing).
+    pub(super) fn var_scope(&mut self, cx: &mut FnCx, blk: &'r Block, i: usize, id: NodeId, value: &'r Expr, b: &mut Binds) -> Atom {
+        let span = blk.stmts[i].span();
+        let init_v = self.atom(cx, value, b);
+        let vty = self.binder_ty(cx, id);
+        // Outer assignables the rest of the block writes (and doesn't
+        // declare): threaded through the state after `x`.
+        let mut declared: HashSet<NodeId> = HashSet::new();
+        let mut assigned: Vec<NodeId> = Vec::new();
+        crate::infer::for_each_stmt_from(blk, i + 1, &mut |s| match s {
+            Stmt::Var { id, .. } => {
+                declared.insert(*id);
+            }
+            Stmt::Assign { target, .. } => {
+                if let Some(Res::Local(RLocal(t))) = self.r.res.get(&target.id) {
+                    if !assigned.contains(t) {
+                        assigned.push(*t);
+                    }
+                }
+            }
+            _ => {}
+        });
+        let threaded: Vec<NodeId> = assigned.into_iter().filter(|v| *v != id && !declared.contains(v) && matches!(cx.env.get(v), Some(Bind::Local(..)))).collect();
+        let mut vars = vec![id];
+        vars.extend(threaded.iter().copied());
+        let mut var_tys = vec![vty];
+        for v in &threaded {
+            var_tys.push(match cx.env.get(v) {
+                Some(Bind::Local(_, t)) => t.clone(),
+                _ => self.binder_ty(cx, *v),
+            });
+        }
+        let (breaks, continues, returns) = rest_control(blk, i + 1);
+        let ret_ty = self.rest_ty(cx, blk, i + 1);
+        // The synthetic scoped effect.
+        let n = vars.len() as u32;
+        let effect = EffectIdx(self.prog.effects.len() as u32);
+        let mut ops = Vec::new();
+        for (j, t) in var_tys.iter().enumerate() {
+            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false });
+            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false });
+        }
+        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false });
+        let name = self.r.binders.get(&id).cloned().unwrap_or_default();
+        let ename = format!("{}#var.{}", cx.name, name);
+        self.prog.effects.push(EffectDef { id: effect, name: ename, params: vec![], ops, host: false, cap: true });
+        let st_ty = IrType::Tuple(var_tys.clone());
+        let res_ty = IrType::Tuple(vec![IrType::Int, IrType::Erased, st_ty.clone()]);
+        // Initial state: `x`'s initializer, then the threaded values.
+        let mut init = vec![init_v];
+        for v in &threaded {
+            init.push(self.read_binder(cx, *v, b));
+        }
+        let init = self.bind_rhs(cx, IrRhs::Tuple(init), st_ty.clone(), b);
+        let mut caps = self.captures_of_stmts(
+            cx,
+            &|f| {
+                for s in &blk.stmts[i + 1..] {
+                    visit_stmt(s, f);
+                }
+                if let Some(t) = &blk.tail {
+                    crate::totality::visit_expr(t, f);
+                }
+            },
+            &|g| blk.stmts[i + 1..].iter().for_each(|s| g(s)),
+        );
+        caps.retain(|c| !vars.contains(c));
+        let hkey = self.synth_key();
+        let cells = vars.clone();
+        let cell_tys = var_tys.clone();
+        let escapes = breaks || continues || returns;
+        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, "var", &caps, vec![(Some(hkey), IrType::Erased)], ret_ty.clone(), span, move |s, c, _, _| {
+            for (j, v) in cells.iter().enumerate() {
+                c.env.insert(*v, Bind::Cell { key: hkey, effect, get: 2 * j as u32, set: 2 * j as u32 + 1, ty: cell_tys[j].clone() });
+                c.cell_keys.push(*v);
+            }
+            if escapes {
+                c.escape = Some(Escape { key: hkey, effect, op: 2 * n });
+            }
+            s.block_tail(c, blk, i + 1)
+        });
+        let clauses = self.cell_clauses(cx, n, &st_ty, &res_ty, span, "var");
+        let rt = res_ty.clone();
+        let (rf, _) = self.lift(cx, FnKind::HandlerReturn, "var.return", &[], vec![(None, ret_ty.clone()), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
+            let mut bb = Vec::new();
+            let r2 = s.bind_rhs(c, IrRhs::Tuple(vec![Atom::Int(0), Atom::Local(ps[0]), Atom::Local(ps[1])]), rt, &mut bb);
+            wrap(bb, IrExpr::Atom(r2))
+        });
+        let h = IrHandler {
+            effect,
+            effect_args: vec![],
+            state: Some((st_ty.clone(), init)),
+            scoped: true,
+            body: Closure { func: bf, captures: bcaps },
+            body_ty: ret_ty.clone(),
+            ret: Some(Closure { func: rf, captures: vec![] }),
+            clauses,
+            finally: None,
+            result_ty: res_ty.clone(),
+        };
+        let out = self.bind_rhs(cx, IrRhs::Handle(Box::new(h)), res_ty, b);
+        // Write the threaded values back (`x` itself goes out of scope).
+        if !threaded.is_empty() {
+            let st = self.bind_rhs(cx, IrRhs::FieldGet { base: out.clone(), field: Field::Index(2) }, st_ty, b);
+            for (j, v) in threaded.iter().enumerate() {
+                let x = self.bind_rhs(cx, IrRhs::FieldGet { base: st.clone(), field: Field::Index(j as u32 + 1) }, var_tys[j + 1].clone(), b);
+                self.write_binder(cx, *v, x, b);
+            }
+        }
+        let val = self.bind_rhs(cx, IrRhs::FieldGet { base: out.clone(), field: Field::Index(1) }, ret_ty.clone(), b);
+        if !escapes {
+            return val;
+        }
+        let tag = self.bind_rhs(cx, IrRhs::FieldGet { base: out, field: Field::Index(0) }, IrType::Int, b);
+        let mut arms = Vec::new();
+        for (t, want) in [(1i64, returns), (2, breaks), (3, continues)] {
+            if !want {
+                continue;
+            }
+            let mut ab = Vec::new();
+            match t {
+                1 => self.emit_return(cx, val.clone(), &mut ab),
+                _ => self.emit_loop_exit(cx, t == 2, &mut ab),
+            }
+            arms.push(SwitchArm { pat: SwitchPat::Int(t), bindings: vec![], body: wrap(ab, IrExpr::Atom(val.clone())) });
+        }
+        let sw = IrExpr::Switch { scrut: tag, ty: IrType::Int, arms, default: Some(Box::new(IrExpr::Atom(val))) };
+        self.bind_expr(cx, sw, ret_ty, b)
+    }
+
+    /// The type of the value of statements `start..` of `blk` and its tail:
+    /// the first `with` there produces the rest's value, otherwise the
+    /// tail does (`()` without one).
+    fn rest_ty(&self, cx: &FnCx, blk: &'r Block, start: usize) -> IrType {
+        for s in &blk.stmts[start.min(blk.stmts.len())..] {
+            if let Stmt::With { expr, .. } = s {
+                return match self.t.with_info.get(&expr.id) {
+                    Some((_, rt)) => self.cty(cx, rt),
+                    None => IrType::Erased,
+                };
+            }
+        }
+        match &blk.tail {
+            Some(t) => self.ety(cx, t),
+            None => IrType::Unit,
+        }
+    }
+
+    /// The `get_j` / `set_j` clauses (tail-resumptive) and the abortive
+    /// `escape` clause of a scoped cell handler with `n` cells held in a
+    /// state tuple of type `st_ty`, producing `(tag, value, state)`.
+    fn cell_clauses(&mut self, cx: &FnCx, n: u32, st_ty: &IrType, res_ty: &IrType, span: Span, what: &str) -> Vec<OpClause> {
+        let kty = IrType::Cont(vec![IrType::Erased, st_ty.clone()], Box::new(res_ty.clone()));
+        let mut clauses = Vec::new();
+        for j in 0..n {
+            let (st, rt, kt) = (st_ty.clone(), res_ty.clone(), kty.clone());
+            let (gf, _) = self.lift(cx, FnKind::HandlerClause, &format!("{}.get_{}", what, j), &[], vec![(None, kt.clone()), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
+                let mut bb = Vec::new();
+                let x = s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[1]), field: Field::Index(j) }, IrType::Erased, &mut bb);
+                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[0]), args: vec![x, Atom::Local(ps[1])] }, rt, &mut bb);
+                wrap(bb, IrExpr::Atom(r2))
+            });
+            clauses.push(OpClause { op: 2 * j, handler: Closure { func: gf, captures: vec![] }, resume: ResumeKind::Tail });
+            let (st, rt, nv) = (st_ty.clone(), res_ty.clone(), n);
+            let (sf, _) = self.lift(cx, FnKind::HandlerClause, &format!("{}.set_{}", what, j), &[], vec![(None, IrType::Erased), (None, kt), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
+                let mut bb = Vec::new();
+                let mut items = Vec::new();
+                for q in 0..nv {
+                    if q == j {
+                        items.push(Atom::Local(ps[0]));
+                    } else {
+                        items.push(s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[2]), field: Field::Index(q) }, IrType::Erased, &mut bb));
+                    }
+                }
+                let ns = s.bind_rhs(c, IrRhs::Tuple(items), st, &mut bb);
+                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[1]), args: vec![Atom::Unit, ns] }, rt, &mut bb);
+                wrap(bb, IrExpr::Atom(r2))
+            });
+            clauses.push(OpClause { op: 2 * j + 1, handler: Closure { func: sf, captures: vec![] }, resume: ResumeKind::Tail });
+        }
+        let rt = res_ty.clone();
+        let (ef, _) = self.lift(cx, FnKind::HandlerClause, &format!("{}.escape", what), &[], vec![(None, IrType::Int), (None, IrType::Erased), (None, kty), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
+            let mut bb = Vec::new();
+            let r2 = s.bind_rhs(c, IrRhs::Tuple(vec![Atom::Local(ps[0]), Atom::Local(ps[1]), Atom::Local(ps[3])]), rt, &mut bb);
+            wrap(bb, IrExpr::Atom(r2))
+        });
+        clauses.push(OpClause { op: 2 * n, handler: Closure { func: ef, captures: vec![] }, resume: ResumeKind::Never });
+        clauses
+    }
+
     /// Fable Twist B: `with [pat <-] f(args); rest` where `var`s declared
     /// outside cross into `rest`, or `break` / `continue` / `return` leave
     /// it. A scoped handler of a synthetic effect (`get_i` / `set_i` per
@@ -279,15 +482,19 @@ impl<'r> Lowerer<'r> {
             arg_keys.push(k);
             arg_tys.push(ty);
         }
-        let mut caps = self.captures_of(cx, &|f| {
-            crate::totality::visit_expr(callee, f);
-            for s in &blk.stmts[i + 1..] {
-                visit_stmt(s, f);
-            }
-            if let Some(t) = &blk.tail {
-                crate::totality::visit_expr(t, f);
-            }
-        });
+        let mut caps = self.captures_of_stmts(
+            cx,
+            &|f| {
+                crate::totality::visit_expr(callee, f);
+                for s in &blk.stmts[i + 1..] {
+                    visit_stmt(s, f);
+                }
+                if let Some(t) = &blk.tail {
+                    crate::totality::visit_expr(t, f);
+                }
+            },
+            &|g| blk.stmts[i + 1..].iter().for_each(|s| g(s)),
+        );
         caps.retain(|c| !wc.vars.contains(c));
         let rest_caps = caps.clone();
         caps.extend(arg_keys.iter().copied());
@@ -330,41 +537,7 @@ impl<'r> Lowerer<'r> {
             wrap(bb, IrExpr::Atom(res))
         });
         // Clauses: fn(captures, op args..., k, state) -> result.
-        let kty = IrType::Cont(vec![IrType::Erased, st_ty.clone()], Box::new(res_ty.clone()));
-        let mut clauses = Vec::new();
-        for j in 0..n {
-            let (st, rt, kt) = (st_ty.clone(), res_ty.clone(), kty.clone());
-            let (gf, _) = self.lift(cx, FnKind::HandlerClause, &format!("with.get_{}", j), &[], vec![(None, kt.clone()), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
-                let mut bb = Vec::new();
-                let x = s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[1]), field: Field::Index(j) }, IrType::Erased, &mut bb);
-                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[0]), args: vec![x, Atom::Local(ps[1])] }, rt, &mut bb);
-                wrap(bb, IrExpr::Atom(r2))
-            });
-            clauses.push(OpClause { op: 2 * j, handler: Closure { func: gf, captures: vec![] }, resume: ResumeKind::Tail });
-            let (st, rt, nv) = (st_ty.clone(), res_ty.clone(), n);
-            let (sf, _) = self.lift(cx, FnKind::HandlerClause, &format!("with.set_{}", j), &[], vec![(None, IrType::Erased), (None, kt), (None, st.clone())], rt.clone(), span, move |s, c, ps, _| {
-                let mut bb = Vec::new();
-                let mut items = Vec::new();
-                for q in 0..nv {
-                    if q == j {
-                        items.push(Atom::Local(ps[0]));
-                    } else {
-                        items.push(s.bind_rhs(c, IrRhs::FieldGet { base: Atom::Local(ps[2]), field: Field::Index(q) }, IrType::Erased, &mut bb));
-                    }
-                }
-                let ns = s.bind_rhs(c, IrRhs::Tuple(items), st, &mut bb);
-                let r2 = s.bind_rhs(c, IrRhs::Resume { k: Atom::Local(ps[1]), args: vec![Atom::Unit, ns] }, rt, &mut bb);
-                wrap(bb, IrExpr::Atom(r2))
-            });
-            clauses.push(OpClause { op: 2 * j + 1, handler: Closure { func: sf, captures: vec![] }, resume: ResumeKind::Tail });
-        }
-        let rt = res_ty.clone();
-        let (ef, _) = self.lift(cx, FnKind::HandlerClause, "with.escape", &[], vec![(None, IrType::Int), (None, IrType::Erased), (None, kty), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
-            let mut bb = Vec::new();
-            let r2 = s.bind_rhs(c, IrRhs::Tuple(vec![Atom::Local(ps[0]), Atom::Local(ps[1]), Atom::Local(ps[3])]), rt, &mut bb);
-            wrap(bb, IrExpr::Atom(r2))
-        });
-        clauses.push(OpClause { op: 2 * n, handler: Closure { func: ef, captures: vec![] }, resume: ResumeKind::Never });
+        let clauses = self.cell_clauses(cx, n, &st_ty, &res_ty, span, "with");
         let rt = res_ty.clone();
         let (rf, _) = self.lift(cx, FnKind::HandlerReturn, "with.return", &[], vec![(None, ret_ty.clone()), (None, st_ty.clone())], res_ty.clone(), span, move |s, c, ps, _| {
             let mut bb = Vec::new();
@@ -600,4 +773,58 @@ fn state_assigned_nested(body: &Expr, st: NodeId, r: &Resolved) -> bool {
         }
     });
     found
+}
+
+/// Which of `break` / `continue` (of a loop enclosing the block) and
+/// `return` statements `start..` of `blk` and its tail contain, outside
+/// nested lambdas and local `fn`s (and, for `break` / `continue`, nested
+/// loops).
+fn rest_control(blk: &Block, start: usize) -> (bool, bool, bool) {
+    fn expr(e: &Expr, in_loop: bool, out: &mut (bool, bool, bool)) {
+        match &e.kind {
+            ExprKind::Lambda(..) => {}
+            ExprKind::Break if !in_loop => out.0 = true,
+            ExprKind::Continue if !in_loop => out.1 = true,
+            ExprKind::For { iter, body, .. } => {
+                expr(iter, in_loop, out);
+                block(body, 0, true, out);
+            }
+            ExprKind::While { cond, body } => {
+                expr(cond, in_loop, out);
+                block(body, 0, true, out);
+            }
+            _ => {
+                if let ExprKind::Return(_) = &e.kind {
+                    out.2 = true;
+                }
+                crate::totality::for_each_child(e, &mut |c| match c {
+                    crate::totality::Child::Expr(x) => expr(x, in_loop, out),
+                    crate::totality::Child::Block(b) => block(b, 0, in_loop, out),
+                });
+            }
+        }
+    }
+    fn block(b: &Block, start: usize, in_loop: bool, out: &mut (bool, bool, bool)) {
+        for s in &b.stmts[start.min(b.stmts.len())..] {
+            match s {
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, in_loop, out),
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            expr(i, in_loop, out);
+                        }
+                    }
+                    expr(value, in_loop, out);
+                }
+                Stmt::With { expr: x, .. } | Stmt::Expr(x) => expr(x, in_loop, out),
+                Stmt::Fn(_) => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            expr(t, in_loop, out);
+        }
+    }
+    let mut out = (false, false, false);
+    block(blk, start, false, &mut out);
+    out
 }

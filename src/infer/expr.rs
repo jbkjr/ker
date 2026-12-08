@@ -122,7 +122,16 @@ impl<'r> Infer<'r> {
                     let k = self.out.binder_types.get(&b).cloned().unwrap_or(Ty::Error);
                     Ty::Con(TyCon::Cont, vec![k])
                 }
-                Some(Res::Local(LocalId(b))) => self.local_use(e, b),
+                Some(Res::Local(LocalId(b))) => {
+                    if self.var_rows.contains_key(&b) {
+                        let name = match &e.kind {
+                            ExprKind::Var(p) => p.to_text(),
+                            _ => String::new(),
+                        };
+                        self.use_var_state(b, &name, e.span);
+                    }
+                    self.local_use(e, b)
+                }
                 Some(Res::Value(v)) => self.value_ref_type(e, v, &p.to_text()),
                 None => Ty::Error,
             },
@@ -1057,6 +1066,15 @@ impl<'r> Infer<'r> {
     }
 
     pub(super) fn block_from(&mut self, b: &'r Block, start: usize, expected: Option<&Ty>) -> Ty {
+        // TT-2B: the scopes of the captured `var`s this block declares end
+        // with it.
+        let vmark = self.var_scopes.len();
+        let t = self.block_stmts(b, start, expected);
+        self.close_var_scopes(vmark, &t);
+        t
+    }
+
+    fn block_stmts(&mut self, b: &'r Block, start: usize, expected: Option<&Ty>) -> Ty {
         let mark = self.scope.len();
         for i in start..b.stmts.len() {
             match &b.stmts[i] {
@@ -1089,7 +1107,7 @@ impl<'r> Infer<'r> {
                     self.scope.truncate(mark);
                     return t;
                 }
-                Stmt::Var { id, name, ty, value, .. } => {
+                Stmt::Var { id, name, ty, value, span, .. } => {
                     let t = match ty {
                         Some(te) => {
                             let ann = self.texpr_local(te);
@@ -1098,6 +1116,9 @@ impl<'r> Infer<'r> {
                         }
                         None => self.expr(value, None),
                     };
+                    if self.r.captured_vars.contains(id) {
+                        self.open_var_scope(*id, name, *span, &t);
+                    }
                     self.bind(*id, name, t);
                 }
                 Stmt::Assign { target, op, value, span } => self.assign(target, *op, value, *span),
@@ -1133,7 +1154,12 @@ impl<'r> Infer<'r> {
     fn assign(&mut self, target: &'r Place, op: Option<AssignOp>, value: &'r Expr, span: Span) {
         let r = self.r;
         let mut cur = match r.res.get(&target.id) {
-            Some(Res::Local(LocalId(b))) => self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error),
+            Some(Res::Local(LocalId(b))) => {
+                if self.var_rows.contains_key(b) {
+                    self.use_var_state(*b, &target.name, target.name_span);
+                }
+                self.out.binder_types.get(b).cloned().unwrap_or(Ty::Error)
+            }
             _ => Ty::Error,
         };
         let mut place_span = target.name_span;
@@ -1199,6 +1225,17 @@ impl<'r> Infer<'r> {
                 (ret, row)
             }
             None => (self.s.fresh_ty(), self.s.fresh_erow()),
+        };
+        // TT-2B: a local `fn` with a declared row uses the scoped state of
+        // the captured `var`s it touches implicitly (`LocalState` can't be
+        // written).
+        let row = if f.ret.is_some() {
+            self.var_rows_used_in(f).into_iter().fold(row, |acc, vr| match vr {
+                Ty::RowExt(l, a, _) => Ty::RowExt(l, a, Box::new(acc)),
+                _ => acc,
+            })
+        } else {
+            row
         };
         // Hidden `Diverge`: an unmarked local `fn` may diverge.
         let row = if f.is_total { row } else { Ty::RowExt(DIVERGE.into(), vec![], Box::new(row)) };
