@@ -21,9 +21,62 @@ pub enum EmitMode {
     Shared,
 }
 
+/// Native CLI emission configuration (`ker build` / `ker run` semantics).
+///
+/// Compared to the legacy [`emit_c11`] wrapper, an `EmitConfig` build:
+/// - `Exe`: runs `main` on a 256 MiB pthread stack (`-DKT_STACK_THREAD=0` uses the
+///   initial stack, guarded by its rlimit), prints traps as a single
+///   `<category>: <detail>` stderr line and exits 1, exits 0 without printing the
+///   entry result, and with `stats` prints `STATS label=exit ...` on stdout once the
+///   program's globals are released (so a leak-free run reports `live_bytes=0`);
+/// - `Shared`: emits exports with the `bindgen` ABI (`BytesView` / `F64Slice`
+///   adapters, no out-parameter for `Unit` results);
+/// - `reuse = false` lowers FBIP `DropReuse` to a plain drop (fresh allocation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmitConfig {
+    pub mode: EmitMode,
+    pub stats: bool,
+    pub reuse: bool,
+}
+
+impl EmitConfig {
+    pub fn new(mode: EmitMode) -> Self {
+        Self {
+            mode,
+            stats: false,
+            reuse: true,
+        }
+    }
+}
+
 /// Gate LIR through `verify_lir_for_emission` and emit a self-contained C11
-/// translation unit targeting `runtime_v2.h` / `runtime_v2.c`.
+/// translation unit targeting `runtime_v2.h` / `runtime_v2.c` (legacy test-harness
+/// semantics: `main` prints the entry result, traps exit 3).
 pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Vec<String>> {
+    emit_c11_impl(lir, exports, mode, None)
+}
+
+/// Emit with native CLI semantics (see [`EmitConfig`]).
+pub fn emit_c11_with_config(
+    lir: &Lir,
+    exports: &[Sym],
+    config: &EmitConfig,
+) -> Result<String, Vec<String>> {
+    emit_c11_impl(lir, exports, config.mode.clone(), Some(config.clone()))
+}
+
+/// True when `sig` is `(Evidence)` or `()`: an entry/export may take the root
+/// (empty) evidence, so unhandled host effects run natively.
+fn takes_root_evidence(sig: &Signature) -> bool {
+    sig.params.first() == Some(&Val::copy(Rep::Evidence))
+}
+
+fn emit_c11_impl(
+    lir: &Lir,
+    exports: &[Sym],
+    mode: EmitMode,
+    config: Option<EmitConfig>,
+) -> Result<String, Vec<String>> {
     // Mandatory verified-LIR gate (also rejects general suspension with E_NATIVE_UNSUPPORTED).
     verify_lir_for_emission(lir)?;
 
@@ -33,7 +86,8 @@ pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Ve
             None => errors.push(format!("unknown entry function {entry:?}")),
             Some(fun) => {
                 let sig = &lir.sigs[fun.sig.index()];
-                if !sig.params.is_empty() {
+                let n_user = sig.params.len() - usize::from(takes_root_evidence(sig));
+                if n_user != 0 {
                     errors.push(format!(
                         "Exe entry function {entry:?} must take 0 parameters, found {}",
                         sig.params.len()
@@ -63,6 +117,19 @@ pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Ve
             errors.push(format!(
                 "cannot export prompt-taking handler clause {sym:?} in C ABI export"
             ));
+        }
+        if sig.params.iter().skip(1).any(|v| v.rep == Rep::Evidence) {
+            errors.push(format!("cannot export evidence-taking function {sym:?} in C ABI export"));
+        }
+        if config.is_some() {
+            for p in sig.params.iter().skip(usize::from(takes_root_evidence(sig))).chain([&sig.result]) {
+                if let Err(e) = crate::bindgen::abi_ty_from_lir(lir, *p) {
+                    errors.push(format!("cannot export {sym:?}: {e}"));
+                }
+            }
+            if sig.params.iter().any(|p| p.rep == Rep::Unit) {
+                errors.push(format!("cannot export {sym:?}: Unit parameters have no C ABI"));
+            }
         }
         match validate_export_suffix(sym) {
             Ok(cname) => {
@@ -96,7 +163,7 @@ pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Ve
             for (_, op, _) in &block.insts {
                 if let Op::Box(k, _) | Op::Unbox(k, _) = op {
                     let d = &lir.layouts[k.index()];
-                    if d.kind != LayoutKind::Heap && d.align > 64 {
+                    if d.kind.is_pod() && d.align > 64 {
                         errors.push(format!(
                             "function #{i}: cannot box/unbox POD layout {} with align {} > 64",
                             k.0, d.align
@@ -112,6 +179,7 @@ pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Ve
     }
 
     let mut emitter = Emitter::new(lir, extern_cnames, export_names, mode);
+    emitter.config = config;
     emitter.emit_unit()?;
     Ok(emitter.out)
 }
@@ -844,9 +912,11 @@ fn sanitize_internal_suffix(raw: &str) -> String {
 fn size_align(lir: &Lir, r: Rep) -> (u32, u32) {
     match r {
         Rep::Unit => (0, 1),
-        Rep::Bool | Rep::U8 => (1, 1),
-        Rep::I32 | Rep::F32 => (4, 4),
-        Rep::I64
+        Rep::Bool | Rep::U8 | Rep::I8 => (1, 1),
+        Rep::I16 | Rep::U16 => (2, 2),
+        Rep::I32 | Rep::F32 | Rep::U32 | Rep::Char => (4, 4),
+        Rep::U64
+        | Rep::I64
         | Rep::F64
         | Rep::Ref(_)
         | Rep::Evidence
@@ -859,6 +929,26 @@ fn size_align(lir: &Lir, r: Rep) -> (u32, u32) {
             (d.size, d.align)
         }
     }
+}
+
+/// Strict-C11 string literal for arbitrary bytes (octal escapes never merge with
+/// following digits; `?` is escaped against trigraphs).
+fn c_string_literal(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() + 2);
+    s.push('"');
+    for &b in bytes {
+        match b {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'?' => s.push_str("\\?"),
+            0x20..=0x7e => s.push(b as char),
+            _ => {
+                let _ = write!(s, "\\{b:03o}");
+            }
+        }
+    }
+    s.push('"');
+    s
 }
 
 fn is_zst(lir: &Lir, r: Rep) -> bool {
@@ -885,6 +975,10 @@ struct Emitter<'a> {
     pod_order: Vec<Layout>,
     immortal_singletons: BTreeSet<(Layout, u16)>,
     tape_posts: BTreeSet<Sym>,
+    /// Native CLI configuration (`None` = legacy `emit_c11` semantics).
+    config: Option<EmitConfig>,
+    /// Uniform closure signature -> `(env layout, thunk)` bindings (dispatch table).
+    closure_envs: BTreeMap<Sig, BTreeMap<Layout, Sym>>,
 }
 
 impl<'a> Emitter<'a> {
@@ -924,6 +1018,7 @@ impl<'a> Emitter<'a> {
         }
         let mut immortal_singletons = BTreeSet::new();
         let mut tape_posts = BTreeSet::new();
+        let mut closure_envs: BTreeMap<Sig, BTreeMap<Layout, Sym>> = BTreeMap::new();
         for fun in lir.funcs.values() {
             for block in &fun.blocks {
                 for (_, op, _) in &block.insts {
@@ -944,8 +1039,32 @@ impl<'a> Emitter<'a> {
                         Op::TapePush { post, .. } => {
                             tape_posts.insert(post.clone());
                         }
+                        Op::MakeClosure {
+                            clo,
+                            env,
+                            code,
+                            caps,
+                        } => {
+                            if let LayoutKind::Runtime(RtObj::Closure(cs)) =
+                                lir.layouts[clo.index()].kind
+                            {
+                                closure_envs.entry(cs).or_default().insert(*env, code.clone());
+                            }
+                            if caps.is_empty() {
+                                let tag = lir.layouts[env.index()].tags.iter().next().copied();
+                                immortal_singletons.insert((*env, tag.unwrap_or(0)));
+                            }
+                        }
+                        Op::Call(Target::Closure(_, cs), _) => {
+                            closure_envs.entry(*cs).or_default();
+                        }
                         _ => {}
                     }
+                }
+                if let Term::Invoke { callee: Target::Closure(_, cs), .. }
+                | Term::TailCall(Target::Closure(_, cs), _) = &block.end.0
+                {
+                    closure_envs.entry(*cs).or_default();
                 }
                 if let Term::Perform { label, .. } = &block.end.0 {
                     if matches!(label.instance, Instance::Skolem(_)) {
@@ -975,12 +1094,19 @@ impl<'a> Emitter<'a> {
             pod_order,
             immortal_singletons,
             tape_posts,
+            config: None,
+            closure_envs,
         }
     }
 
     fn c_type(&self, rep: Rep) -> String {
         match rep {
             Rep::Unit | Rep::U8 | Rep::Bool => "uint8_t".to_string(),
+            Rep::I8 => "int8_t".to_string(),
+            Rep::I16 => "int16_t".to_string(),
+            Rep::U16 => "uint16_t".to_string(),
+            Rep::U32 | Rep::Char => "uint32_t".to_string(),
+            Rep::U64 => "uint64_t".to_string(),
             Rep::I64 => "int64_t".to_string(),
             Rep::F64 => "double".to_string(),
             Rep::I32 => "int32_t".to_string(),
@@ -997,6 +1123,11 @@ impl<'a> Emitter<'a> {
     fn zero_expr(&self, rep: Rep) -> String {
         match rep {
             Rep::Unit | Rep::U8 | Rep::Bool => "(uint8_t)0".to_string(),
+            Rep::I8 => "(int8_t)0".to_string(),
+            Rep::I16 => "(int16_t)0".to_string(),
+            Rep::U16 => "(uint16_t)0".to_string(),
+            Rep::U32 | Rep::Char => "UINT32_C(0)".to_string(),
+            Rep::U64 => "UINT64_C(0)".to_string(),
             Rep::I64 => "INT64_C(0)".to_string(),
             Rep::I32 => "INT32_C(0)".to_string(),
             Rep::F64 => "0.0".to_string(),
@@ -1036,6 +1167,12 @@ impl<'a> Emitter<'a> {
             Literal::F32(bits) => format!("kt_f32_from_bits(UINT32_C(0x{bits:08x}))"),
             Literal::U8(b) => format!("(uint8_t){b}U"),
             Literal::Bool(b) => format!("(uint8_t){}U", if *b { 1 } else { 0 }),
+            Literal::I8(v) => format!("(int8_t)({v})"),
+            Literal::I16(v) => format!("(int16_t)({v})"),
+            Literal::U16(v) => format!("(uint16_t){v}U"),
+            Literal::U32(v) => format!("UINT32_C({v})"),
+            Literal::U64(v) => format!("UINT64_C({v})"),
+            Literal::Char(v) => format!("UINT32_C({v})"),
             Literal::String(_) | Literal::Bytes(_) => {
                 return Err(vec![
                     "non-scalar literal requires explicit allocation".to_string()
@@ -1045,7 +1182,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_unit(&mut self) -> Result<(), Vec<String>> {
+        let cli_exe = self.config.is_some() && matches!(self.mode, EmitMode::Exe { .. });
+        if cli_exe {
+            self.out.push_str(
+                "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
+            );
+        }
         self.emit_preamble();
+        self.emit_runtime_helpers();
         self.emit_pod_forward_decls();
         self.emit_sig_typedefs();
         self.emit_layouts();
@@ -1053,12 +1197,22 @@ impl<'a> Emitter<'a> {
         self.emit_image_table();
         self.emit_extern_decls();
         self.emit_fn_forward_decls();
+        self.emit_closure_dispatchers();
+        self.emit_globals_init()?;
         self.emit_tape_post_trampolines()?;
         self.emit_handler_clauses()?;
         self.emit_all_functions()?;
-        self.emit_exports();
+        if self.config.is_some() {
+            self.emit_exports_cli()?;
+        } else {
+            self.emit_exports();
+        }
         if let EmitMode::Exe { entry } = self.mode.clone() {
-            self.emit_exe_main(&entry);
+            if self.config.is_some() {
+                self.emit_cli_main(&entry)?;
+            } else {
+                self.emit_exe_main(&entry);
+            }
         }
         Ok(())
     }
@@ -1190,10 +1344,245 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
         );
     }
 
+    fn emit_runtime_helpers(&mut self) {
+        self.out.push_str(
+r#"#define kt_sdata(x) ((const char *)((const KtStorage *)(const void *)(x))->data)
+#define kt_slen(x) ((size_t)((const KtStorage *)(const void *)(x))->bytes)
+
+#if defined(__clang__) || defined(__GNUC__)
+#define KT_STACK_CHECK(kt_c) do { if (KT_UNLIKELY((uintptr_t)__builtin_frame_address(0) < (kt_c)->stack_low)) kt_stack_overflow(kt_c); } while (0)
+#define KT_COLD __attribute__((cold, noinline))
+#else
+#define KT_STACK_CHECK(kt_c) ((void)(kt_c))
+#define KT_COLD
+#endif
+
+KT_MAYBE_UNUSED KT_COLD _Noreturn static void kt_stack_overflow(KtCtx *kt_ctx) {
+    kt_trap(kt_ctx, KT_ERR_STACK, 0U, "stack overflow: recursion too deep (native stack limit)");
+}
+
+KT_MAYBE_UNUSED static int64_t kt_val_as_i64(KtCtx *kt_ctx, KtValue kt_v) {
+    if (kt_v.tag != KT_INT) kt_trap(kt_ctx, KT_ERR_CONVERSION, 0U, "conversion: expected an Int value");
+    return kt_v.u.i;
+}
+
+KT_MAYBE_UNUSED static double kt_val_as_f64(KtCtx *kt_ctx, KtValue kt_v) {
+    if (kt_v.tag != KT_FLOAT) kt_trap(kt_ctx, KT_ERR_CONVERSION, 0U, "conversion: expected a Float value");
+    return kt_v.u.f;
+}
+
+/* Builtin total order over KtValues: tag, then i64 / Law Zero float order /
+ * string-or-bytes content (other references by address). */
+KT_MAYBE_UNUSED static int kt_cmp_value_builtin(KtValue kt_a, KtValue kt_b, const void *kt_env) {
+    (void)kt_env;
+    if (kt_a.tag != kt_b.tag) return kt_a.tag < kt_b.tag ? -1 : 1;
+    switch (kt_a.tag) {
+    case KT_INT:
+        return kt_a.u.i < kt_b.u.i ? -1 : (kt_a.u.i > kt_b.u.i ? 1 : 0);
+    case KT_FLOAT: {
+        uint64_t kt_x = kt_float_order(kt_a.u.f), kt_y = kt_float_order(kt_b.u.f);
+        return kt_x < kt_y ? -1 : (kt_x > kt_y ? 1 : 0);
+    }
+    case KT_REF: {
+        if (kt_a.u.p == kt_b.u.p) return 0;
+        if (kt_a.u.p && kt_b.u.p && kt_a.u.p->desc_id == KT_D_STORAGE && kt_b.u.p->desc_id == KT_D_STORAGE) {
+            int kt_c = kt_str_cmp((const KtStorage *)(const void *)kt_a.u.p, (const KtStorage *)(const void *)kt_b.u.p);
+            return kt_c < 0 ? -1 : (kt_c > 0 ? 1 : 0);
+        }
+        return (uintptr_t)kt_a.u.p < (uintptr_t)kt_b.u.p ? -1 : 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Owned array of the (retained) keys (which=0) or values (which=1) of a dict. */
+KT_MAYBE_UNUSED static KtStorage *kt_dict_to_array(KtCtx *kt_ctx, const KtDict *kt_d, int kt_which) {
+    KtStorage *kt_r = kt_array_new_val(kt_ctx, NULL, 0U);
+    size_t kt_pos = 0;
+    KtValue kt_k = kt_unit(), kt_v = kt_unit();
+    while (kt_dict_next(kt_d, &kt_pos, &kt_k, &kt_v)) {
+        KtValue kt_x = kt_which ? kt_v : kt_k;
+        kt_value_retain(kt_ctx, kt_x);
+        kt_r = kt_array_push_val(kt_ctx, kt_r, kt_x);
+    }
+    return kt_r;
+}
+
+/* Owned array of the (retained) keys/values of a sorted dict or set, in order. */
+KT_MAYBE_UNUSED static KtStorage *kt_sorted_to_array(KtCtx *kt_ctx, const KtSortedDict *kt_s, int kt_which) {
+    KtStorage *kt_r = kt_array_new_val(kt_ctx, NULL, 0U);
+    KtSortedIter kt_it;
+    kt_sorted_iter(kt_s, &kt_it);
+    KtValue kt_k = kt_unit(), kt_v = kt_unit();
+    while (kt_sorted_next(&kt_it, &kt_k, &kt_v)) {
+        KtValue kt_x = kt_which ? kt_v : kt_k;
+        kt_value_retain(kt_ctx, kt_x);
+        kt_r = kt_array_push_val(kt_ctx, kt_r, kt_x);
+    }
+    return kt_r;
+}
+
+/* Owned array of the (retained) keys in [lo, hi) of a sorted dict or set. */
+KT_MAYBE_UNUSED static KtStorage *kt_sorted_range_keys(KtCtx *kt_ctx, const KtSortedDict *kt_s, KtValue kt_lo, KtValue kt_hi) {
+    KtStorage *kt_r = kt_array_new_val(kt_ctx, NULL, 0U);
+    KtSortedIter kt_it;
+    kt_sorted_range(kt_s, kt_lo, kt_hi, &kt_it);
+    KtValue kt_k = kt_unit(), kt_v = kt_unit();
+    while (kt_sorted_next(&kt_it, &kt_k, &kt_v)) {
+        kt_value_retain(kt_ctx, kt_k);
+        kt_r = kt_array_push_val(kt_ctx, kt_r, kt_k);
+    }
+    return kt_r;
+}
+
+KT_MAYBE_UNUSED static int64_t kt_u64_to_i64_checked(KtCtx *kt_ctx, uint64_t kt_x) {
+    if (KT_UNLIKELY(kt_x > (uint64_t)INT64_MAX)) {
+        kt_trap(kt_ctx, KT_ERR_CONVERSION, 0U, "conversion: u64 value out of i64 range");
+    }
+    return (int64_t)kt_x;
+}
+
+KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
+    if (KT_UNLIKELY(kt_x < 0 || kt_x > INT64_C(0x10FFFF) || (kt_x >= INT64_C(0xD800) && kt_x <= INT64_C(0xDFFF)))) {
+        kt_trap(kt_ctx, KT_ERR_CONVERSION, 0U, "conversion: invalid Unicode scalar value");
+    }
+    return (uint32_t)kt_x;
+}
+
+"#,
+        );
+    }
+
+    /// C condition (true = mismatch) checking that non-NULL header `p` belongs to
+    /// layout `l` (user descriptor, builtin runtime object kind, or closure env set).
+    fn desc_mismatch(&self, l: Layout, p: &str) -> Result<String, Vec<String>> {
+        let d = &self.lir.layouts[l.index()];
+        Ok(match d.kind {
+            LayoutKind::Runtime(obj) => {
+                let storage = |dt: &str| {
+                    format!(
+                        "({p}->desc_id != KT_D_STORAGE || ((const KtStorage *)(const void *)({p}))->dtype != {dt})"
+                    )
+                };
+                match obj {
+                    RtObj::String => storage("KT_DTYPE_STRING"),
+                    RtObj::Bytes => storage("KT_DTYPE_BYTES"),
+                    RtObj::ArrayF64 => storage("KT_DTYPE_F64"),
+                    RtObj::ArrayI64 => storage("KT_DTYPE_I64"),
+                    RtObj::ArrayVal => storage("KT_DTYPE_VAL"),
+                    RtObj::Dict => format!("({p}->desc_id != KT_D_DICT)"),
+                    RtObj::SortedDict | RtObj::Set => format!("({p}->desc_id != KT_D_SORTED)"),
+                    RtObj::Ord => format!("({p}->desc_id != KT_D_ORD)"),
+                    RtObj::Closure(cs) => {
+                        let envs: Vec<String> = self
+                            .closure_envs
+                            .get(&cs)
+                            .map(|m| {
+                                m.keys()
+                                    .map(|e| {
+                                        format!(
+                                            "{p}->desc_id != {}U",
+                                            image_descriptor_id(*e).unwrap()
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if envs.is_empty() {
+                            "1".to_string()
+                        } else {
+                            format!("({})", envs.join(" && "))
+                        }
+                    }
+                    RtObj::Dir => {
+                        return Err(vec!["linear Dir capability cannot be type-tested".into()]);
+                    }
+                }
+            }
+            _ => format!("({p}->desc_id != {}U)", image_descriptor_id(l).unwrap()),
+        })
+    }
+
+    /// One dispatcher per uniform closure signature: switch on the env descriptor
+    /// to the unique thunk bound to it (verified one-to-one by `verify_lir`).
+    fn emit_closure_dispatchers(&mut self) {
+        let envs = self.closure_envs.clone();
+        for (cs, bindings) in envs {
+            let sig = self.lir.sigs[cs.index()].clone();
+            let ret = self.c_type(sig.result.rep);
+            let mut params = String::from("KtCtx *kt_ctx, KtHeader *kt_clo");
+            let mut args = String::from("kt_ctx, kt_clo");
+            for (i, p) in sig.params.iter().enumerate() {
+                let _ = write!(params, ", {} kt_a{i}", self.c_type(p.rep));
+                let _ = write!(args, ", kt_a{i}");
+            }
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static {ret} kt_clo_call_{}({params}) {{\n    switch (kt_clo->desc_id) {{",
+                cs.0
+            );
+            for (env, code) in &bindings {
+                let cname = &self.fn_names[code].1;
+                let _ = writeln!(
+                    self.out,
+                    "    case {}U: return {cname}({args});",
+                    image_descriptor_id(*env).unwrap()
+                );
+            }
+            let _ = writeln!(
+                self.out,
+                "    default: break;\n    }}\n    kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"internal: closure descriptor mismatch\");\n}}\n"
+            );
+        }
+    }
+
+    /// Number of per-`KtCtx` global slots: program globals plus one reserved slot
+    /// keeping the last shared-mode export result alive for `BytesView`/`F64Slice`.
+    fn global_slots(&self) -> usize {
+        let reserved = usize::from(
+            self.config.is_some() && matches!(self.mode, EmitMode::Shared) && !self.exports.is_empty(),
+        );
+        self.lir.globals.len() + reserved
+    }
+
+    fn emit_globals_init(&mut self) -> Result<(), Vec<String>> {
+        let n = self.global_slots();
+        let _ = writeln!(
+            self.out,
+            "KT_MAYBE_UNUSED static void kt_init_program_globals(KtCtx *kt_ctx) {{\n    (void)kt_ctx;"
+        );
+        if n > 0 {
+            let _ = writeln!(self.out, "    kt_ctx_init_globals(kt_ctx, (size_t){n}U);");
+        }
+        if n > self.lir.globals.len() {
+            let _ = writeln!(
+                self.out,
+                "    kt_ctx_set_global(kt_ctx, (size_t){}U, kt_unit());",
+                self.lir.globals.len()
+            );
+        }
+        for (gi, g) in self.lir.globals.iter().enumerate() {
+            let cname = self.fn_names[&g.init].1.clone();
+            let cty = self.c_type(g.val.rep);
+            let packed = self.pack_kt_value_expr(g.val.rep, "kt_g")?;
+            let _ = writeln!(
+                self.out,
+                "    {{\n        {cty} kt_g = {cname}(kt_ctx);\n        kt_ctx_set_global(kt_ctx, (size_t){gi}U, {packed});\n    }}"
+            );
+        }
+        self.out.push_str("}\n\n");
+        let _ = writeln!(
+            self.out,
+            "KT_MAYBE_UNUSED static void kt_release_program_globals(KtCtx *kt_ctx, void *kt_raw) {{\n    (void)kt_raw;\n    kt_ctx_init_globals(kt_ctx, 0U);\n}}\n"
+        );
+        Ok(())
+    }
+
     fn emit_pod_forward_decls(&mut self) {
         let mut any = false;
         for (i, d) in self.lir.layouts.iter().enumerate() {
-            if d.kind != LayoutKind::Heap {
+            if d.kind.is_pod() {
                 let _ = writeln!(self.out, "typedef struct KtPod_{i}_s KtPod_{i};");
                 any = true;
             }
@@ -1339,11 +1728,11 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                         self.out.push('\n');
                     }
                 }
-                LayoutKind::Heap => {}
+                LayoutKind::Heap | LayoutKind::Runtime(_) => {}
             }
 
             // Boxed carrier struct + ISO C11 helper for Pod/Dual so Op::Box/Op::Unbox/GuardDescriptor work seamlessly.
-            if d.kind != LayoutKind::Heap && d.align <= 64 {
+            if d.kind.is_pod() && d.align <= 64 {
                 let desc_id = image_descriptor_id(layout).unwrap();
                 let single_tag = *d.tags.iter().next().unwrap();
                 let _ = writeln!(
@@ -1431,6 +1820,12 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                         self.out,
                         "    {{ (uint32_t)sizeof(KtHeap_{i}), (uint32_t)_Alignof(KtHeap_{i}), {nstrong}U, KT_SCAN_FIXED }}, /* Layout({i}) desc_id={} */",
                         image_descriptor_id(Layout(i as u32)).unwrap()
+                    );
+                }
+                LayoutKind::Runtime(_) => {
+                    let _ = writeln!(
+                        self.out,
+                        "    {{ 0U, 0U, 0U, 0U }}, /* Runtime object Layout({i}) (builtin descriptor) */"
                     );
                 }
                 LayoutKind::Pod | LayoutKind::Dual => {
@@ -1611,11 +2006,25 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 "({val_expr}).tag != KT_INT || ({val_expr}).u.i < 0 || ({val_expr}).u.i > 255"
             ),
             Rep::F64 | Rep::F32 => format!("({val_expr}).tag != KT_FLOAT"),
+            Rep::I8 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < INT8_MIN || ({val_expr}).u.i > INT8_MAX"
+            ),
+            Rep::I16 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < INT16_MIN || ({val_expr}).u.i > INT16_MAX"
+            ),
+            Rep::U16 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < 0 || ({val_expr}).u.i > INT64_C(65535)"
+            ),
+            Rep::U32 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < 0 || ({val_expr}).u.i > INT64_C(4294967295)"
+            ),
+            Rep::U64 => format!("({val_expr}).tag != KT_INT"),
+            Rep::Char => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < 0 || ({val_expr}).u.i > INT64_C(1114111) || (({val_expr}).u.i >= INT64_C(55296) && ({val_expr}).u.i <= INT64_C(57343))"
+            ),
             Rep::Ref(l) | Rep::Pod(l) => {
-                let desc_id = image_descriptor_id(l).unwrap();
-                format!(
-                    "({val_expr}).tag != KT_REF || ({val_expr}).u.p == NULL || ({val_expr}).u.p->desc_id != {desc_id}U"
-                )
+                let m = self.desc_mismatch(l, &format!("({val_expr}).u.p"))?;
+                format!("({val_expr}).tag != KT_REF || ({val_expr}).u.p == NULL || {m}")
             }
             Rep::Erased => format!("({val_expr}).tag > KT_REF"),
             Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
@@ -1888,7 +2297,15 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
         Ok(match rep {
             Rep::Unit => format!("((void)({expr}), kt_unit())"),
             Rep::I64 => format!("kt_int({expr})"),
-            Rep::I32 | Rep::U8 | Rep::Bool => format!("kt_int((int64_t)({expr}))"),
+            Rep::I32
+            | Rep::U8
+            | Rep::Bool
+            | Rep::I8
+            | Rep::I16
+            | Rep::U16
+            | Rep::U32
+            | Rep::Char
+            | Rep::U64 => format!("kt_int((int64_t)({expr}))"),
             Rep::F64 => format!("kt_float({expr})"),
             Rep::F32 => format!("kt_float((double)({expr}))"),
             Rep::Ref(_) => format!("kt_ref({expr})"),
@@ -1923,6 +2340,11 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
             Rep::I32 => format!("(int32_t)({val_expr}).u.i"),
             Rep::U8 => format!("(uint8_t)({val_expr}).u.i"),
             Rep::Bool => format!("(uint8_t)(({val_expr}).u.i != 0)"),
+            Rep::I8 => format!("(int8_t)({val_expr}).u.i"),
+            Rep::I16 => format!("(int16_t)({val_expr}).u.i"),
+            Rep::U16 => format!("(uint16_t)({val_expr}).u.i"),
+            Rep::U32 | Rep::Char => format!("(uint32_t)({val_expr}).u.i"),
+            Rep::U64 => format!("(uint64_t)({val_expr}).u.i"),
             Rep::F64 => format!("({val_expr}).u.f"),
             Rep::F32 => format!("kt_f64_to_f32_checked(kt_ctx, ({val_expr}).u.f)"),
             Rep::Ref(_) => format!("({val_expr}).u.p"),
@@ -2021,7 +2443,7 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
             let _ = write!(params, ", {cty} kt_v_{}", pv.0);
         }
         let _ = writeln!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params}) {{");
-        self.out.push_str("    (void)kt_ctx;\n");
+        self.out.push_str("    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx);\n");
 
         // Silence unused parameter warnings for entry params.
         for &pv in &entry_block.params {
@@ -2277,6 +2699,9 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                             }
                         }
                     }
+                    LayoutKind::Runtime(_) => {
+                        return Err(vec!["Pack cannot construct a runtime object".into()]);
+                    }
                     LayoutKind::Heap => {
                         let desc_id = image_descriptor_id(*layout).unwrap();
                         let _ = writeln!(
@@ -2387,7 +2812,7 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
             Op::Box(layout, val) => {
                 let dst = outs[0];
                 let d = &self.lir.layouts[layout.index()];
-                if d.kind == LayoutKind::Heap {
+                if d.kind.is_ref() {
                     let _ = writeln!(self.out, "    kt_v_{} = kt_ref(kt_v_{});", dst.0, val.0);
                 } else {
                     let _ = writeln!(
@@ -2400,7 +2825,7 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
             Op::Unbox(layout, val) => {
                 let dst = outs[0];
                 let d = &self.lir.layouts[layout.index()];
-                if d.kind == LayoutKind::Heap {
+                if d.kind.is_ref() {
                     let _ = writeln!(self.out, "    kt_v_{} = kt_v_{}.u.p;", dst.0, val.0);
                 } else {
                     let _ = writeln!(
@@ -2439,6 +2864,13 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 }
             }
             Op::Drop(val) => match fun.vals[val.index()].rep {
+                r @ Rep::Ref(_) if self.lir.rt_obj_of(r) == Some(RtObj::Dir) => {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_dir_close(kt_ctx, (KtDir *)(void *)kt_v_{});",
+                        val.0
+                    );
+                }
                 Rep::Ref(_) => {
                     let _ = writeln!(self.out, "    kt_drop(kt_ctx, kt_v_{});", val.0);
                 }
@@ -2447,6 +2879,15 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 }
                 other => return Err(vec![format!("Drop on non-object rep {other:?}")]),
             },
+            Op::DropReuse(_layout, val) if self.config.as_ref().is_some_and(|c| !c.reuse) => {
+                // Reuse disabled: release now; the NULL token makes AllocReuse allocate
+                // fresh and FreeToken a no-op.
+                let _ = writeln!(
+                    self.out,
+                    "    kt_drop(kt_ctx, kt_v_{});\n    kt_v_{} = NULL;",
+                    val.0, outs[0].0
+                );
+            }
             Op::DropReuse(_layout, val) => {
                 let dst = outs[0];
                 let _ = writeln!(
@@ -2741,6 +3182,87 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                     dst.0, ev.0
                 );
             }
+            Op::MakeClosure { env, caps, .. } => {
+                let dst = outs[0];
+                let d = &self.lir.layouts[env.index()];
+                let tag = d.tags.iter().next().copied().unwrap_or(0);
+                if caps.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{} = &kt_immortal_{}_{tag}.h;",
+                        dst.0, env.0
+                    );
+                } else {
+                    let desc_id = image_descriptor_id(*env).unwrap();
+                    let _ = writeln!(
+                        self.out,
+                        "    {{\n        KtHeader *kt_raw = kt_alloc(kt_ctx, {desc_id}U, {tag}U);\n        KtHeap_{0} *kt_obj = (KtHeap_{0} *)kt_raw;",
+                        env.0
+                    );
+                    let mut wrote = false;
+                    for (fidx, (&cv, fval)) in caps.iter().zip(&d.fields).enumerate() {
+                        if !is_zst(self.lir, fval.rep) {
+                            let _ = writeln!(self.out, "        kt_obj->f{fidx} = kt_v_{};", cv.0);
+                            wrote = true;
+                        }
+                    }
+                    if !wrote {
+                        self.out.push_str("        (void)kt_obj;\n");
+                    }
+                    let _ = writeln!(self.out, "        kt_v_{} = kt_raw;\n    }}", dst.0);
+                }
+            }
+            Op::GetGlobal(idx) => {
+                let dst = outs[0];
+                let rep = fun.vals[dst.index()].rep;
+                let cty = self.c_type(rep);
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n        KtValue kt_g = kt_ctx_get_global(kt_ctx, (size_t){idx}U);\n        (void)kt_g;"
+                );
+                self.emit_consuming_unpack(&cty, "kt_gv", rep, "kt_g", "        ")?;
+                let _ = writeln!(self.out, "        kt_v_{} = kt_gv;\n    }}", dst.0);
+            }
+            Op::SetGlobal(idx, v) => {
+                let w = fun.vals[v.index()];
+                let packed = self.pack_kt_value_expr(w.rep, &format!("kt_v_{}", v.0))?;
+                if w.mode != Mode::Owned && matches!(w.rep, Rep::Ref(_) | Rep::Erased) {
+                    let _ = writeln!(self.out, "    kt_value_retain(kt_ctx, {packed});");
+                }
+                let _ = writeln!(
+                    self.out,
+                    "    kt_ctx_set_global(kt_ctx, (size_t){idx}U, {packed});"
+                );
+            }
+            Op::AllocLit(lit) => {
+                let dst = outs[0];
+                match lit {
+                    Literal::String(text) => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_v_{} = (KtHeader *)(void *)kt_str_new(kt_ctx, {}, (size_t){}U);",
+                            dst.0,
+                            c_string_literal(text.as_bytes()),
+                            text.len()
+                        );
+                    }
+                    Literal::Bytes(bytes) => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_v_{} = (KtHeader *)(void *)kt_bytes_new(kt_ctx, (const uint8_t *){}, (size_t){}U);",
+                            dst.0,
+                            c_string_literal(bytes),
+                            bytes.len()
+                        );
+                    }
+                    other => {
+                        return Err(vec![format!("AllocLit of non-object literal {other:?}")]);
+                    }
+                }
+            }
+            Op::RtCall(rop, args) => {
+                self.emit_rt_call(fun, *rop, args, outs)?;
+            }
             Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => {
                 let dst = outs[0];
                 let _ = writeln!(
@@ -2867,6 +3389,16 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 }
                 Ok(format!("{cname}({all})"))
             }
+            Target::Closure(v, sig_id) => {
+                if indirect_override.is_some() {
+                    return Err(vec!["E_NATIVE_UNSUPPORTED: closure finalizer target".into()]);
+                }
+                let mut all = format!("kt_ctx, kt_v_{}", v.0);
+                for a in arg_exprs {
+                    let _ = write!(all, ", {a}");
+                }
+                Ok(format!("kt_clo_call_{}({all})", sig_id.0))
+            }
             Target::Indirect(v, sig_id) => {
                 let callee = match indirect_override {
                     Some(expr) => expr.to_string(),
@@ -2893,7 +3425,9 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
             Target::Prim(p) => primitive(*p)
                 .map(|pr| pr.sig)
                 .ok_or_else(|| vec![format!("unknown primitive {p:?}")]),
-            Target::Indirect(_, sig_id) => Ok(self.lir.sigs[sig_id.index()].clone()),
+            Target::Indirect(_, sig_id) | Target::Closure(_, sig_id) => {
+                Ok(self.lir.sigs[sig_id.index()].clone())
+            }
         }
     }
 
@@ -3079,11 +3613,15 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 let _ = writeln!(
                     self.out,
                     "    {{\n\
-                     \x20       KtPrompt *kt_pp = kt_prompt_find_ev(kt_ctx, kt_v_{}, {lkey_expr});\n\
-                     \x20       if (KT_UNLIKELY(kt_pp == NULL || kt_pp->clauses == NULL)) {{\n\
-                     \x20           kt_trap(kt_ctx, KT_ERR_INVALID, {span}U, \"unhandled effect perform\");\n\
-                     \x20       }}",
+                     \x20       KtPrompt *kt_pp = kt_prompt_find_ev(kt_ctx, kt_v_{}, {lkey_expr});",
                     evidence.0
+                );
+                self.emit_host_fallback(fun, label, *op_idx, args, *result, ok)?;
+                let _ = writeln!(
+                    self.out,
+                    "        if (KT_UNLIKELY(kt_pp == NULL || kt_pp->clauses == NULL)) {{\n\
+                     \x20           kt_trap(kt_ctx, KT_ERR_INVALID, {span}U, \"unhandled effect perform\");\n\
+                     \x20       }}"
                 );
                 let pargs_ptr = if args.is_empty() {
                     "NULL"
@@ -3188,10 +3726,10 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 matched,
                 unmatched,
             } => {
-                let desc_id = image_descriptor_id(*layout).unwrap();
+                let m = self.desc_mismatch(*layout, &format!("kt_v_{}.u.p", value.0))?;
                 let _ = writeln!(
                     self.out,
-                    "    if (kt_v_{0}.tag == KT_REF && kt_v_{0}.u.p != NULL && kt_v_{0}.u.p->desc_id == {desc_id}U) {{",
+                    "    if (kt_v_{0}.tag == KT_REF && kt_v_{0}.u.p != NULL && !{m}) {{",
                     value.0
                 );
                 self.emit_edge(fun, matched, &[], "        ");
@@ -3213,20 +3751,603 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 let _ = writeln!(self.out, "    return {z};");
             }
             Term::Trap(code, trap_span) => {
-                let (c_code, msg) = match code {
-                    TrapCode::Allocation => ("KT_ERR_OOM", "allocation trap"),
-                    TrapCode::Arithmetic => ("KT_ERR_OVERFLOW", "arithmetic trap"),
-                    TrapCode::Bounds => ("KT_ERR_INVALID", "bounds trap"),
-                    TrapCode::Contract => ("KT_ERR_INVALID", "contract trap"),
-                    TrapCode::Explicit => ("KT_ERR_INVALID", "explicit trap"),
+                let legacy = match code {
+                    TrapCode::Allocation => Some(("KT_ERR_OOM", "allocation trap")),
+                    TrapCode::Arithmetic => Some(("KT_ERR_OVERFLOW", "arithmetic trap")),
+                    TrapCode::Bounds => Some(("KT_ERR_INVALID", "bounds trap")),
+                    TrapCode::Contract => Some(("KT_ERR_INVALID", "contract trap")),
+                    TrapCode::Explicit => Some(("KT_ERR_INVALID", "explicit trap")),
+                    _ => None,
+                };
+                let custom = self.lir.trap_messages.get(&(*code, *trap_span));
+                let (c_code, msg) = match (legacy, custom) {
+                    (Some((c, m)), None) => (c, m.to_string()),
+                    _ => {
+                        let (c, prefix, detail) = code.c_info();
+                        let detail = custom.map(String::as_str).unwrap_or(detail);
+                        (c, format!("{prefix}: {detail}"))
+                    }
                 };
                 let _ = writeln!(
                     self.out,
-                    "    kt_trap(kt_ctx, {c_code}, {}U, \"{msg}\");",
-                    trap_span.0
+                    "    kt_trap(kt_ctx, {c_code}, {}U, {});",
+                    trap_span.0,
+                    c_string_literal(msg.as_bytes())
                 );
             }
         }
+        Ok(())
+    }
+
+    fn rt_arg_expr(&self, ty: RtTy, v: V) -> String {
+        let raw = format!("kt_v_{}", v.0);
+        let cast = |t: &str| format!("(({t} *)(void *){raw})");
+        match ty {
+            RtTy::Obj(o) => match o {
+                RtObj::String | RtObj::Bytes | RtObj::ArrayF64 | RtObj::ArrayI64 | RtObj::ArrayVal => {
+                    cast("KtStorage")
+                }
+                RtObj::Dict => cast("KtDict"),
+                RtObj::SortedDict | RtObj::Set => cast("KtSortedDict"),
+                RtObj::Ord => cast("KtOrd"),
+                RtObj::Dir => cast("KtDir"),
+                RtObj::Closure(_) => raw,
+            },
+            _ => raw,
+        }
+    }
+
+    /// Instantiate a single-result `RtSpec::c` template (`$c`, `$N`, `$rN`).
+    fn rt_template_expr(&self, spec: &RtSpec, args: &[V]) -> String {
+        let t: Vec<char> = spec.c.chars().collect();
+        let mut out = String::with_capacity(t.len() + 16);
+        let mut i = 0;
+        while i < t.len() {
+            if t[i] == '$' && i + 1 < t.len() {
+                if t[i + 1] == 'c' {
+                    out.push_str("kt_ctx");
+                    i += 2;
+                    continue;
+                }
+                let raw = t[i + 1] == 'r';
+                let start = if raw { i + 2 } else { i + 1 };
+                let mut j = start;
+                while j < t.len() && t[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    let n: usize = t[start..j].iter().collect::<String>().parse().unwrap_or(0);
+                    if raw {
+                        let _ = write!(out, "kt_v_{}", args[n].0);
+                    } else {
+                        out.push_str(&self.rt_arg_expr(spec.params[n].0, args[n]));
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(t[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn rt_result_expr(ty: RtTy, e: String) -> String {
+        match ty {
+            RtTy::Bool => format!("(uint8_t)(({e}) != 0)"),
+            RtTy::Obj(_) => format!("(KtHeader *)(void *)({e})"),
+            _ => e,
+        }
+    }
+
+    fn emit_rt_call(&mut self, fun: &Fun, op: RtOp, args: &[V], outs: &[V]) -> Result<(), Vec<String>> {
+        let _ = fun;
+        let spec = rt_op_spec(op).ok_or_else(|| vec![format!("ill-formed runtime op {op:?}")])?;
+        if !spec.c.is_empty() {
+            let e = Self::rt_result_expr(spec.results[0].0, self.rt_template_expr(&spec, args));
+            let _ = writeln!(self.out, "    kt_v_{} = {e};", outs[0].0);
+            return Ok(());
+        }
+        let a: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, v)| self.rt_arg_expr(spec.params[i].0, *v))
+            .collect();
+        let o: Vec<u32> = outs.iter().map(|v| v.0).collect();
+        enum Payload<'p> {
+            None,
+            Obj(&'p str, &'p str),
+            Dir,
+            Exists,
+        }
+        let io = |call: String, payload: Payload| -> String {
+            let mut b = String::from("    {\n        KtStorage *kt_e = NULL;\n");
+            let mut tail = String::new();
+            let mut extra = String::new();
+            match payload {
+                Payload::None => {}
+                Payload::Obj(cty, dflt) => {
+                    let _ = writeln!(b, "        {cty} *kt_p = NULL;");
+                    extra.push_str(", &kt_p");
+                    let _ = writeln!(tail, "        if (kt_p == NULL) kt_p = {dflt};");
+                    let _ = writeln!(tail, "        kt_v_{} = (KtHeader *)(void *)kt_p;", o[1]);
+                }
+                Payload::Dir => {
+                    b.push_str("        KtDir *kt_p = NULL;\n");
+                    extra.push_str(", &kt_p");
+                    let _ = writeln!(tail, "        kt_v_{} = (KtHeader *)(void *)kt_p;", o[1]);
+                }
+                Payload::Exists => {
+                    b.push_str("        int kt_x = 0;\n");
+                    extra.push_str(", &kt_x");
+                    let _ = writeln!(tail, "        kt_v_{} = (uint8_t)(kt_x != 0);", o[1]);
+                }
+            }
+            let _ = writeln!(b, "        int kt_st = {call}{extra}, &kt_e);");
+            b.push_str(&tail);
+            b.push_str("        if (kt_e == NULL) kt_e = kt_str_new(kt_ctx, \"\", 0U);\n");
+            let _ = writeln!(b, "        kt_v_{} = (int32_t)kt_st;", o[0]);
+            let _ = writeln!(b, "        kt_v_{} = (KtHeader *)(void *)kt_e;\n    }}", o[o.len() - 1]);
+            b
+        };
+        let empty_str = "kt_str_new(kt_ctx, \"\", 0U)";
+        let code = match op {
+            RtOp::I64CheckedAdd | RtOp::I64CheckedSub | RtOp::I64CheckedMul => {
+                let f = match op {
+                    RtOp::I64CheckedAdd => "add",
+                    RtOp::I64CheckedSub => "sub",
+                    _ => "mul",
+                };
+                format!(
+                    "    {{\n        int64_t kt_r = 0;\n        int kt_ok = kt_i64_checked_{f}({}, {}, &kt_r);\n        kt_v_{} = (uint8_t)(kt_ok != 0);\n        kt_v_{} = kt_ok ? kt_r : INT64_C(0);\n    }}\n",
+                    a[0], a[1], o[0], o[1]
+                )
+            }
+            RtOp::Num(nop @ (NumOp::CheckedAdd | NumOp::CheckedSub | NumOp::CheckedMul), k) => {
+                let f = match nop {
+                    NumOp::CheckedAdd => "add",
+                    NumOp::CheckedSub => "sub",
+                    _ => "mul",
+                };
+                let cty = self.c_type(k.rep());
+                format!(
+                    "    {{\n        {cty} kt_r = 0;\n        int kt_ok = kt_{}_checked_{f}({}, {}, &kt_r);\n        kt_v_{} = (uint8_t)(kt_ok != 0);\n        kt_v_{} = kt_ok ? kt_r : ({cty})0;\n    }}\n",
+                    k.rt_name(), a[0], a[1], o[0], o[1]
+                )
+            }
+            RtOp::ParseInt | RtOp::ParseFloat => {
+                let (cty, f) = if op == RtOp::ParseInt {
+                    ("int64_t", "kt_parse_int")
+                } else {
+                    ("double", "kt_parse_float")
+                };
+                format!(
+                    "    {{\n        {cty} kt_r = 0;\n        int kt_ok = {f}({}, &kt_r);\n        kt_v_{} = (uint8_t)(kt_ok != 0);\n        kt_v_{} = kt_ok ? kt_r : ({cty})0;\n    }}\n",
+                    a[0], o[0], o[1]
+                )
+            }
+            RtOp::DictGet | RtOp::SortedGet => {
+                let call = if op == RtOp::DictGet {
+                    format!("kt_dict_get(kt_ctx, {}, {}, &kt_r)", a[0], a[1])
+                } else {
+                    format!("kt_sorted_get({}, {}, &kt_r)", a[0], a[1])
+                };
+                format!(
+                    "    {{\n        KtValue kt_r = kt_unit();\n        int kt_f = {call};\n        if (kt_f) kt_value_retain(kt_ctx, kt_r); else kt_r = kt_unit();\n        kt_v_{} = (uint8_t)(kt_f != 0);\n        kt_v_{} = kt_r;\n    }}\n",
+                    o[0], o[1]
+                )
+            }
+            RtOp::SortedMin | RtOp::SortedMax => {
+                let f = if op == RtOp::SortedMin { "kt_sorted_min" } else { "kt_sorted_max" };
+                format!(
+                    "    {{\n        KtValue kt_k = kt_unit(), kt_x = kt_unit();\n        int kt_f = {f}({}, &kt_k, &kt_x);\n        if (kt_f) {{ kt_value_retain(kt_ctx, kt_k); kt_value_retain(kt_ctx, kt_x); }} else {{ kt_k = kt_unit(); kt_x = kt_unit(); }}\n        kt_v_{} = (uint8_t)(kt_f != 0);\n        kt_v_{} = kt_k;\n        kt_v_{} = kt_x;\n    }}\n",
+                    a[0], o[0], o[1], o[2]
+                )
+            }
+            RtOp::ArrayTakeSlotVal => format!(
+                "    {{\n        KtValue kt_r = kt_array_take_slot_val(kt_ctx, {}, {});\n        kt_v_{} = kt_v_{};\n        kt_v_{} = kt_r;\n    }}\n",
+                a[0], a[1], o[0], args[0].0, o[1]
+            ),
+            RtOp::ArrayPutSlotVal => format!(
+                "    kt_array_put_slot_val(kt_ctx, {}, {}, {});\n    kt_v_{} = kt_v_{};\n",
+                a[0], a[1], a[2], o[0], args[0].0
+            ),
+            RtOp::HostReadFile => io(format!("kt_host_read_file(kt_ctx, {}", a[0]), Payload::Obj("KtStorage", empty_str)),
+            RtOp::HostWriteFile => io(format!("kt_host_write_file(kt_ctx, {}, {}", a[0], a[1]), Payload::None),
+            RtOp::DirOpen { writable } => io(
+                format!("kt_dir_open(kt_ctx, {}, {}", a[0], i32::from(writable)),
+                Payload::Dir,
+            ),
+            RtOp::DirReadText => io(format!("kt_dir_read_text(kt_ctx, {}, {}", a[0], a[1]), Payload::Obj("KtStorage", empty_str)),
+            RtOp::DirReadBytes => io(
+                format!("kt_dir_read_bytes(kt_ctx, {}, {}", a[0], a[1]),
+                Payload::Obj("KtStorage", "kt_bytes_new(kt_ctx, NULL, 0U)"),
+            ),
+            RtOp::DirList => io(
+                format!("kt_dir_list(kt_ctx, {}, {}", a[0], a[1]),
+                Payload::Obj("KtStorage", "kt_array_new_val(kt_ctx, NULL, 0U)"),
+            ),
+            RtOp::DirExists => io(format!("kt_dir_exists(kt_ctx, {}, {}", a[0], a[1]), Payload::Exists),
+            RtOp::DirWriteText => io(format!("kt_dir_write_text(kt_ctx, {}, {}, {}", a[0], a[1], a[2]), Payload::None),
+            RtOp::DirWriteBytes => io(format!("kt_dir_write_bytes(kt_ctx, {}, {}, {}", a[0], a[1], a[2]), Payload::None),
+            RtOp::DirCreateDir => io(format!("kt_dir_create_dir(kt_ctx, {}, {}", a[0], a[1]), Payload::None),
+            RtOp::DirRemoveFile => io(format!("kt_dir_remove_file(kt_ctx, {}, {}", a[0], a[1]), Payload::None),
+            RtOp::DirRemoveDir => io(format!("kt_dir_remove_dir(kt_ctx, {}, {}", a[0], a[1]), Payload::None),
+            RtOp::DirRename => io(format!("kt_dir_rename(kt_ctx, {}, {}, {}", a[0], a[1], a[2]), Payload::None),
+            other => return Err(vec![format!("runtime op {other:?} has no C emission")]),
+        };
+        self.out.push_str(&code);
+        Ok(())
+    }
+
+    /// Built-in host effect: when no Ker handler is installed for `label`, run the
+    /// runtime implementation natively (the Perform's owned arguments are consumed).
+    fn emit_host_fallback(
+        &mut self,
+        fun: &Fun,
+        label: &Label,
+        op_idx: u32,
+        args: &[V],
+        result: Val,
+        ok: &Edge,
+    ) -> Result<(), Vec<String>> {
+        let Some(hop) = self
+            .lir
+            .host_effects
+            .get(label)
+            .and_then(|ops| ops.get(op_idx as usize))
+            .copied()
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let spec = rt_op_spec(hop).ok_or_else(|| vec![format!("ill-formed host op {hop:?}")])?;
+        if spec.c.is_empty() || spec.results.len() != 1 {
+            return Err(vec![format!("host op {hop:?} cannot back a Perform")]);
+        }
+        let expr = Self::rt_result_expr(spec.results[0].0, self.rt_template_expr(&spec, args));
+        let res_cty = self.c_type(result.rep);
+        let _ = writeln!(
+            self.out,
+            "        if (kt_pp == NULL) {{\n            {res_cty} kt_hres = {expr};"
+        );
+        for (a, &(_, m)) in args.iter().zip(&spec.params) {
+            let w = fun.vals[a.index()];
+            if w.mode == Mode::Owned && m != Mode::Owned {
+                match w.rep {
+                    r @ Rep::Ref(_) if self.lir.rt_obj_of(r) == Some(RtObj::Dir) => {
+                        let _ = writeln!(self.out, "            kt_dir_close(kt_ctx, (KtDir *)(void *)kt_v_{});", a.0);
+                    }
+                    Rep::Ref(_) => {
+                        let _ = writeln!(self.out, "            kt_drop(kt_ctx, kt_v_{});", a.0);
+                    }
+                    Rep::Erased => {
+                        let _ = writeln!(self.out, "            kt_value_drop(kt_ctx, kt_v_{});", a.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.emit_edge(fun, ok, &["kt_hres"], "            ");
+        self.out.push_str("        }\n");
+        Ok(())
+    }
+
+    /// C type of a value crossing the bindgen ABI.
+    fn abi_c_type(&self, ty: &crate::bindgen::AbiTy, rep: Rep) -> String {
+        use crate::bindgen::AbiTy;
+        match ty {
+            AbiTy::BytesView => "KtExportBytesView".into(),
+            AbiTy::F64Slice => "KtExportF64Slice".into(),
+            AbiTy::OpaqueHandle(_) => "KtHeader *".into(),
+            _ => self.c_type(rep),
+        }
+    }
+
+    /// Shared-library exports with the `bindgen` ABI:
+    /// `int32_t kt_export_<name>(KtCtx *, params..., [ret *out])`.
+    fn emit_exports_cli(&mut self) -> Result<(), Vec<String>> {
+        use crate::bindgen::{abi_ty_from_lir, AbiTy};
+        if self.exports.is_empty() {
+            return Ok(());
+        }
+        self.out.push_str(
+            "typedef struct { const uint8_t *data; size_t len; } KtExportBytesView;\n\
+             typedef struct { const double *data; size_t len; } KtExportF64Slice;\n\n",
+        );
+        let res_slot = self.lir.globals.len();
+        let n_slots = self.global_slots();
+        let exports = self.exports.clone();
+        for (sym, name) in exports {
+            let fun = &self.lir.funcs[&sym];
+            let sig = self.lir.sigs[fun.sig.index()].clone();
+            let internal = self.fn_names[&sym].1.clone();
+            let ev = takes_root_evidence(&sig);
+            let user: Vec<Val> = sig.params[usize::from(ev)..].to_vec();
+            let mut ptys = Vec::new();
+            for p in &user {
+                ptys.push(abi_ty_from_lir(self.lir, *p).map_err(|e| vec![e])?);
+            }
+            let rty = abi_ty_from_lir(self.lir, sig.result).map_err(|e| vec![e])?;
+            let frame = format!("KtExportFrame_{name}");
+            let thunk = format!("kt_thunk_{name}");
+            let _ = writeln!(self.out, "typedef struct {{");
+            for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
+                let _ = writeln!(self.out, "    {} p{i};", self.abi_c_type(t, p.rep));
+            }
+            let ret_abi = self.abi_c_type(&rty, sig.result.rep);
+            let _ = writeln!(self.out, "    int has_out;\n    {ret_abi} out;\n}} {frame};\n");
+            let _ = writeln!(
+                self.out,
+                "static void {thunk}(KtCtx *kt_ctx, void *kt_raw_arg) {{\n    {frame} *kt_f = ({frame} *)kt_raw_arg;\n    kt_ensure_image(kt_ctx);"
+            );
+            if n_slots > 0 {
+                let _ = writeln!(
+                    self.out,
+                    "    if (kt_ctx->nglobals == 0) {{\n        kt_init_program_globals(kt_ctx);\n    }}"
+                );
+            }
+            let mut call_args = String::from("kt_ctx");
+            if ev {
+                call_args.push_str(", (KtEvidence)NULL");
+            }
+            let mut temps_to_drop = Vec::new();
+            for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
+                match t {
+                    AbiTy::BytesView => {
+                        let ctor = if self.lir.rt_obj_of(p.rep) == Some(RtObj::Bytes) {
+                            format!("kt_bytes_new(kt_ctx, kt_f->p{i}.data, kt_f->p{i}.len)")
+                        } else {
+                            format!("kt_str_new(kt_ctx, (const char *)kt_f->p{i}.data, kt_f->p{i}.len)")
+                        };
+                        let _ = writeln!(self.out, "    KtHeader *kt_a{i} = (KtHeader *)(void *){ctor};");
+                        if p.mode != Mode::Owned {
+                            temps_to_drop.push(i);
+                        }
+                    }
+                    AbiTy::F64Slice => {
+                        let _ = writeln!(
+                            self.out,
+                            "    KtHeader *kt_a{i} = (KtHeader *)(void *)kt_array_new_f64(kt_ctx, kt_f->p{i}.data, kt_f->p{i}.len);"
+                        );
+                        if p.mode != Mode::Owned {
+                            temps_to_drop.push(i);
+                        }
+                    }
+                    AbiTy::OpaqueHandle(_) => {
+                        let _ = writeln!(self.out, "    KtHeader *kt_a{i} = kt_f->p{i};");
+                        if p.mode == Mode::Owned {
+                            let _ = writeln!(self.out, "    kt_retain(kt_ctx, kt_a{i});");
+                        }
+                    }
+                    _ => {
+                        let _ = writeln!(self.out, "    {} kt_a{i} = kt_f->p{i};", self.c_type(p.rep));
+                    }
+                }
+                let _ = write!(call_args, ", kt_a{i}");
+            }
+            let ret_c = self.c_type(sig.result.rep);
+            let _ = writeln!(self.out, "    {ret_c} kt_r = {internal}({call_args});");
+            for i in temps_to_drop {
+                let _ = writeln!(self.out, "    if (!kt_ctx->poisoned) kt_drop(kt_ctx, kt_a{i});");
+            }
+            self.out.push_str("    kt_finalizer_finish(kt_ctx);\n    if (kt_ctx->status != K_OK) return;\n");
+            let owned_ref = sig.result.mode == Mode::Owned && matches!(sig.result.rep, Rep::Ref(_));
+            match &rty {
+                AbiTy::Unit => self.out.push_str("    (void)kt_r;\n    (void)kt_f;\n"),
+                AbiTy::BytesView | AbiTy::F64Slice => {
+                    if !owned_ref {
+                        self.out.push_str("    kt_retain(kt_ctx, kt_r);\n");
+                    }
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_ctx_set_global(kt_ctx, (size_t){res_slot}U, kt_ref(kt_r));"
+                    );
+                    if matches!(rty, AbiTy::BytesView) {
+                        self.out.push_str(
+                            "    kt_f->out.data = (const uint8_t *)((const KtStorage *)(const void *)kt_r)->data;\n    kt_f->out.len = (size_t)((const KtStorage *)(const void *)kt_r)->bytes;\n",
+                        );
+                    } else {
+                        self.out.push_str(
+                            "    kt_f->out.data = kt_array_f64((const KtStorage *)(const void *)kt_r, &kt_f->out.len);\n",
+                        );
+                    }
+                }
+                AbiTy::OpaqueHandle(_) => {
+                    if owned_ref {
+                        self.out.push_str(
+                            "    if (!kt_f->has_out) { kt_drop(kt_ctx, kt_r); kt_r = NULL; }\n",
+                        );
+                    }
+                    self.out.push_str("    kt_f->out = kt_r;\n");
+                }
+                _ => self.out.push_str("    kt_f->out = kt_r;\n"),
+            }
+            self.out.push_str("}\n\n");
+            let mut c_params = String::from("KtCtx *kt_ctx");
+            for (i, (p, t)) in user.iter().zip(&ptys).enumerate() {
+                let _ = write!(c_params, ", {} kt_p{i}", self.abi_c_type(t, p.rep));
+            }
+            if rty != AbiTy::Unit {
+                let _ = write!(c_params, ", {ret_abi} *kt_out");
+            }
+            let _ = writeln!(
+                self.out,
+                "int32_t kt_export_{name}({c_params});\nint32_t kt_export_{name}({c_params}) {{\n    if (!kt_ctx) return K_TRAP;\n    {frame} kt_frame;\n    memset(&kt_frame, 0, sizeof(kt_frame));"
+            );
+            for i in 0..user.len() {
+                let _ = writeln!(self.out, "    kt_frame.p{i} = kt_p{i};");
+            }
+            if rty != AbiTy::Unit {
+                self.out.push_str("    kt_frame.has_out = (kt_out != NULL);\n");
+            }
+            let _ = writeln!(self.out, "    int32_t kt_st = kt_ctx_run(kt_ctx, {thunk}, &kt_frame);");
+            if rty != AbiTy::Unit {
+                self.out.push_str("    if (kt_st == K_OK && kt_out) {\n        *kt_out = kt_frame.out;\n    }\n");
+            }
+            self.out.push_str("    return kt_st;\n}\n\n");
+        }
+        Ok(())
+    }
+
+    /// Native CLI `main`: 256 MiB stack thread + guard, category trap line, exit 1.
+    fn emit_cli_main(&mut self, entry: &Sym) -> Result<(), Vec<String>> {
+        let fun = &self.lir.funcs[entry];
+        let sig = self.lir.sigs[fun.sig.index()].clone();
+        let internal = self.fn_names[entry].1.clone();
+        let ret_c = self.c_type(sig.result.rep);
+        let ev_arg = if takes_root_evidence(&sig) { ", (KtEvidence)NULL" } else { "" };
+        let stats = self.config.as_ref().is_some_and(|c| c.stats);
+        let drop_res = if sig.result.mode == Mode::Owned {
+            match sig.result.rep {
+                r @ Rep::Ref(_) if self.lir.rt_obj_of(r) == Some(RtObj::Dir) => {
+                    "        kt_dir_close(kt_ctx, (KtDir *)(void *)kt_r);\n"
+                }
+                Rep::Ref(_) => "        kt_drop(kt_ctx, kt_r);\n",
+                Rep::Erased => "        kt_value_drop(kt_ctx, kt_r);\n",
+                _ => "        (void)kt_r;\n",
+            }
+        } else {
+            "        (void)kt_r;\n"
+        };
+        let release_globals = if self.global_slots() > 0 {
+            "    if (kt_st == K_OK) {\n        kt_st = kt_ctx_run(kt_ctx, kt_release_program_globals, NULL);\n    }\n"
+        } else {
+            ""
+        };
+        let stats_on = if stats { "    kt_ctx_set_stats_enabled(kt_ctx, 1);\n" } else { "" };
+        let stats_print = if stats {
+            "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=0\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes);\n        fflush(stdout);\n    }\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            self.out,
+            r#"#include <pthread.h>
+#include <sys/resource.h>
+
+static void kt_main_thunk(KtCtx *kt_ctx, void *kt_raw_arg) {{
+    (void)kt_raw_arg;
+    kt_ensure_image(kt_ctx);
+    kt_init_program_globals(kt_ctx);
+    {ret_c} kt_r = {internal}(kt_ctx{ev_arg});
+    kt_finalizer_finish(kt_ctx);
+    if (kt_ctx->status == K_OK) {{
+{drop_res}    }}
+}}
+
+static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
+    static const char *const kt_known[] = {{
+        "arithmetic:", "bounds:", "conversion:", "key:", "hole:", "io:", "internal:",
+        "contract ", "E_PROVER_SOUNDNESS_BUG", "stack overflow"
+    }};
+    if (kt_msg == NULL) kt_msg = "trap";
+    for (size_t kt_i = 0; kt_i < sizeof(kt_known) / sizeof(kt_known[0]); kt_i++) {{
+        if (strncmp(kt_msg, kt_known[kt_i], strlen(kt_known[kt_i])) == 0) {{
+            fprintf(stderr, "%s\n", kt_msg);
+            return;
+        }}
+    }}
+    const char *kt_cat = "internal";
+    switch (kt_code) {{
+    case KT_ERR_OVERFLOW: case KT_ERR_DIVZERO: kt_cat = "arithmetic"; break;
+    case KT_ERR_BOUNDS: kt_cat = "bounds"; break;
+    case KT_ERR_CONVERSION: kt_cat = "conversion"; break;
+    case KT_ERR_KEY: kt_cat = "key"; break;
+    case KT_ERR_IO: kt_cat = "io"; break;
+    case KT_ERR_CONTRACT: kt_cat = "contract assert"; break;
+    case KT_ERR_STACK:
+        fprintf(stderr, "stack overflow: recursion too deep (native stack limit)\n");
+        return;
+    default: break;
+    }}
+    fprintf(stderr, "%s: %s\n", kt_cat, kt_msg);
+}}
+
+#ifndef KT_STACK_THREAD
+#define KT_STACK_THREAD 1 /* 0 runs on the initial stack (guarded by its rlimit) */
+#endif
+#ifndef KT_STACK_BYTES
+#define KT_STACK_BYTES ((size_t)256 << 20)
+#endif
+#define KT_STACK_MARGIN ((size_t)1 << 20)
+static uintptr_t kt_stack_limit_value;
+static int kt_exit_code;
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void kt_stack_init(size_t kt_size) {{
+    uintptr_t kt_top = (uintptr_t)__builtin_frame_address(0);
+    size_t kt_margin = kt_size > 2 * KT_STACK_MARGIN ? KT_STACK_MARGIN : kt_size / 4;
+    size_t kt_usable = kt_size - kt_margin;
+    kt_stack_limit_value = kt_top > kt_usable ? kt_top - kt_usable : kt_top;
+}}
+
+static int kt_main_body(void) {{
+    KtCtx *kt_ctx = kt_ctx_new();
+    if (!kt_ctx) {{
+        fprintf(stderr, "internal: failed to allocate context\n");
+        return 1;
+    }}
+{stats_on}    kt_ctx->stack_low = kt_stack_limit_value;
+    int32_t kt_st = kt_ctx_run(kt_ctx, kt_main_thunk, NULL);
+{release_globals}{stats_print}    int kt_rc = 0;
+    if (kt_st == K_TRAP) {{
+        uint32_t kt_code = 0U, kt_span = 0U;
+        const char *kt_msg = NULL;
+        (void)kt_ctx_error(kt_ctx, &kt_code, &kt_span, &kt_msg);
+        kt_cli_report_trap(kt_code, kt_msg);
+        kt_rc = 1;
+    }} else if (kt_st == K_ABORT) {{
+        kt_ctx_abort_discard(kt_ctx);
+        fprintf(stderr, "internal: unhandled effect abort\n");
+        kt_rc = 1;
+    }} else if (kt_st != K_OK) {{
+        fprintf(stderr, "internal: unexpected program status\n");
+        kt_rc = 1;
+    }}
+    kt_ctx_free(kt_ctx);
+    return kt_rc;
+}}
+
+#if KT_STACK_THREAD
+static void *kt_main_thread(void *kt_arg) {{
+    (void)kt_arg;
+    kt_stack_init(KT_STACK_BYTES);
+    kt_exit_code = kt_main_body();
+    return NULL;
+}}
+#endif
+
+int main(void) {{
+#if KT_STACK_THREAD
+    pthread_attr_t kt_attr;
+    if (pthread_attr_init(&kt_attr) == 0) {{
+        pthread_t kt_thread;
+        int kt_threaded = pthread_attr_setstacksize(&kt_attr, KT_STACK_BYTES) == 0 &&
+                          pthread_create(&kt_thread, &kt_attr, kt_main_thread, NULL) == 0;
+        pthread_attr_destroy(&kt_attr);
+        if (kt_threaded) {{
+            if (pthread_join(kt_thread, NULL) != 0) {{
+                fputs("internal: cannot join the program thread\n", stderr);
+                return 1;
+            }}
+            return kt_exit_code;
+        }}
+    }}
+#endif
+    struct rlimit kt_rl;
+    size_t kt_size = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &kt_rl) == 0 && kt_rl.rlim_cur != RLIM_INFINITY && kt_rl.rlim_cur < kt_size) {{
+        kt_size = (size_t)kt_rl.rlim_cur;
+    }}
+    kt_stack_init(kt_size);
+    (void)kt_exit_code;
+    return kt_main_body();
+}}
+"#
+        );
         Ok(())
     }
 
@@ -3259,6 +4380,13 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                  \x20   kt_ensure_image(kt_ctx);"
             );
             debug_assert!(sig.unique_params.is_empty());
+            let n_slots = self.global_slots();
+            if n_slots > 0 {
+                let _ = writeln!(
+                    self.out,
+                    "    if (kt_ctx->nglobals == 0) {{\n        kt_init_program_globals(kt_ctx);\n    }}"
+                );
+            }
             let mut call_args = String::from("kt_ctx");
             for i in 0..sig.params.len() {
                 let _ = write!(call_args, ", kt_f->p{i}");
@@ -3316,6 +4444,7 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
     fn emit_exe_main(&mut self, entry: &Sym) {
         let fun = &self.lir.funcs[entry];
         let sig = &self.lir.sigs[fun.sig.index()];
+        let ev_arg = if takes_root_evidence(sig) { ", (KtEvidence)NULL" } else { "" };
         let (_, internal_name) = &self.fn_names[entry];
         let ret_rep = sig.result.rep;
         let ret_ty = self.c_type(ret_rep);
@@ -3329,7 +4458,8 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
              static void kt_main_thunk(KtCtx *kt_ctx, void *kt_raw_arg) {{\n\
              \x20   KtMainFrame *kt_f = (KtMainFrame *)kt_raw_arg;\n\
              \x20   kt_ensure_image(kt_ctx);\n\
-             \x20   kt_f->result = {internal_name}(kt_ctx);\n\
+             \x20   kt_init_program_globals(kt_ctx);\n\
+             \x20   kt_f->result = {internal_name}(kt_ctx{ev_arg});\n\
              \x20   kt_finalizer_finish(kt_ctx);\n\
              }}\n\
              \n\
@@ -3357,9 +4487,21 @@ KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t
                 self.out
                     .push_str("        printf(\"%\" PRId32 \"\\n\", kt_frame.result);\n");
             }
-            Rep::U8 => {
+            Rep::U8 | Rep::U16 => {
                 self.out
                     .push_str("        printf(\"%u\\n\", (unsigned)kt_frame.result);\n");
+            }
+            Rep::I8 | Rep::I16 => {
+                self.out
+                    .push_str("        printf(\"%d\\n\", (int)kt_frame.result);\n");
+            }
+            Rep::U32 | Rep::Char => {
+                self.out
+                    .push_str("        printf(\"%\" PRIu32 \"\\n\", kt_frame.result);\n");
+            }
+            Rep::U64 => {
+                self.out
+                    .push_str("        printf(\"%\" PRIu64 \"\\n\", kt_frame.result);\n");
             }
             Rep::Bool => {
                 self.out.push_str(
@@ -3525,7 +4667,7 @@ fn compute_pod_order(lir: &Lir) -> Vec<Layout> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (i, d) in lir.layouts.iter().enumerate() {
-        if d.kind != LayoutKind::Heap {
+        if d.kind.is_pod() {
             visit(lir, Layout(i as u32), &mut seen, &mut out);
         }
     }

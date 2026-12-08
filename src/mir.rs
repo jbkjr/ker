@@ -143,6 +143,13 @@ pub enum Literal {
     Bool(bool),
     String(String),
     Bytes(Vec<u8>),
+    I8(i8),
+    I16(i16),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    /// Unicode scalar value (validated by `verify_mir`: not a surrogate, <= 0x10FFFF).
+    Char(u32),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltinOp(pub String);
@@ -176,6 +183,11 @@ pub enum M {
     Resume(Local, E, Option<E>),
     Check(Contract),
     CallExtern(Sym, Vec<E>),
+    /// Read per-`KtCtx` program global `idx` (see `Mir::globals`).
+    GetGlobal(u32),
+    /// Typed runtime primitive (`runtime_v2.h`). Zero results lower to `Unit`, one
+    /// result to that value, several results to a tuple of the expression's type.
+    Rt(crate::lir::RtOp, Vec<E>),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handler {
@@ -283,6 +295,13 @@ pub struct EffectOpDecl {
 pub struct EffectDecl {
     pub ops: Vec<EffectOpDecl>,
 }
+/// Per-`KtCtx` program global, initialized once per context by calling the
+/// zero-parameter definition `init` (in declaration order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalDef {
+    pub init: Sym,
+    pub ty: T,
+}
 #[derive(Debug, Clone)]
 pub struct Mir {
     pub version: u32,
@@ -299,6 +318,11 @@ pub struct Mir {
     pub effects: BTreeMap<Sym, EffectDecl>,
     /// `@fbip(0)`-annotated definitions mapped to their uniquely-owned parameter indices.
     pub fbip_defs: BTreeMap<Sym, BTreeSet<usize>>,
+    /// Per-`KtCtx` program globals (`M::GetGlobal(idx)` indexes this list).
+    pub globals: Vec<GlobalDef>,
+    /// Built-in host effects: effect symbol -> per-op (in `effects[sym].ops` order)
+    /// runtime fallback used natively when no Ker handler is installed.
+    pub host_effects: BTreeMap<Sym, Vec<Option<crate::lir::RtOp>>>,
 }
 impl Default for Mir {
     fn default() -> Self {
@@ -314,6 +338,8 @@ impl Default for Mir {
             adts: BTreeMap::new(),
             effects: BTreeMap::new(),
             fbip_defs: BTreeMap::new(),
+            globals: vec![],
+            host_effects: BTreeMap::new(),
         }
     }
 }
@@ -491,7 +517,17 @@ impl Check<'_> {
         self.row(&x.row, s);
         self.span(x.span);
         match &x.op {
+            M::Lit(Literal::Char(c)) => {
+                if char::from_u32(*c).is_none() {
+                    self.err(format!("invalid Unicode scalar literal {c:#x}"));
+                }
+            }
             M::Lit(_) => {}
+            M::GetGlobal(idx) => {
+                if *idx as usize >= self.mir.globals.len() {
+                    self.err(format!("unknown global {idx}"));
+                }
+            }
             M::Var(l) => {
                 if !s.locals.contains(l) {
                     self.err(format!("unbound local {l:?}"));
@@ -693,6 +729,14 @@ impl Check<'_> {
                     self.err(format!("unknown extern {sym:?}"));
                 }
                 d.foreign.insert(sym.clone());
+                self.exprs(args, s, d);
+            }
+            M::Rt(op, args) => {
+                match crate::lir::rt_op_spec(*op) {
+                    Some(spec) if spec.params.len() == args.len() => {}
+                    Some(_) => self.err(format!("runtime op {op:?} arity mismatch")),
+                    None => self.err(format!("ill-formed runtime op {op:?}")),
+                }
                 self.exprs(args, s, d);
             }
         }
@@ -994,6 +1038,30 @@ pub fn verify_mir(mir: &Mir) -> Result<(), Vec<String>> {
                 }
             }
         }
+    }
+    for (eff_sym, ops) in &mir.host_effects {
+        match mir.effects.get(eff_sym) {
+            None => c.err(format!("host effect table for unknown effect {eff_sym:?}")),
+            Some(eff) if eff.ops.len() != ops.len() => {
+                c.err(format!("host effect table for {eff_sym:?} must cover every op"))
+            }
+            Some(_) => {}
+        }
+        for op in ops.iter().flatten() {
+            if crate::lir::rt_op_spec(*op).is_none() {
+                c.err(format!("ill-formed host effect op {op:?}"));
+            }
+        }
+    }
+    for (gi, g) in mir.globals.iter().enumerate() {
+        match mir.defs.get(&g.init) {
+            None => c.err(format!("global {gi} init {:?} is not a definition", g.init)),
+            Some(def) if !def.params.is_empty() => {
+                c.err(format!("global {gi} init {:?} must take no parameters", g.init))
+            }
+            Some(_) => {}
+        }
+        c.ty(g.ty, &empty_scope);
     }
     let mut deps = BTreeMap::new();
     for (sym, def) in &mir.defs {

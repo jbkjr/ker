@@ -19,6 +19,11 @@ pub enum AbiTy {
     I64,
     I32,
     U8,
+    I8,
+    I16,
+    U16,
+    U32,
+    U64,
     F64,
     F32,
     Dual,
@@ -80,6 +85,11 @@ fn c_type(ty: &AbiTy) -> String {
         AbiTy::I64 => "int64_t".into(),
         AbiTy::I32 => "int32_t".into(),
         AbiTy::U8 => "uint8_t".into(),
+        AbiTy::I8 => "int8_t".into(),
+        AbiTy::I16 => "int16_t".into(),
+        AbiTy::U16 => "uint16_t".into(),
+        AbiTy::U32 => "uint32_t".into(),
+        AbiTy::U64 => "uint64_t".into(),
         AbiTy::F64 => "double".into(),
         AbiTy::F32 => "float".into(),
         AbiTy::Dual => "KtAbiDual".into(),
@@ -93,7 +103,14 @@ fn py_type_hint(ty: &AbiTy) -> &'static str {
     match ty {
         AbiTy::Unit => "None",
         AbiTy::Bool => "bool",
-        AbiTy::I64 | AbiTy::I32 | AbiTy::U8 => "int",
+        AbiTy::I64
+        | AbiTy::I32
+        | AbiTy::U8
+        | AbiTy::I8
+        | AbiTy::I16
+        | AbiTy::U16
+        | AbiTy::U32
+        | AbiTy::U64 => "int",
         AbiTy::F64 | AbiTy::F32 => "float",
         AbiTy::Dual => "Dual",
         AbiTy::BytesView => "bytes",
@@ -108,6 +125,11 @@ fn py_ctype(ty: &AbiTy) -> &'static str {
         AbiTy::Bool | AbiTy::U8 => "ctypes.c_uint8",
         AbiTy::I64 => "ctypes.c_int64",
         AbiTy::I32 => "ctypes.c_int32",
+        AbiTy::I8 => "ctypes.c_int8",
+        AbiTy::I16 => "ctypes.c_int16",
+        AbiTy::U16 => "ctypes.c_uint16",
+        AbiTy::U32 => "ctypes.c_uint32",
+        AbiTy::U64 => "ctypes.c_uint64",
         AbiTy::F64 => "ctypes.c_double",
         AbiTy::F32 => "ctypes.c_float",
         AbiTy::Dual => "_KtAbiDual",
@@ -115,6 +137,108 @@ fn py_ctype(ty: &AbiTy) -> &'static str {
         AbiTy::F64Slice => "_KtF64Slice",
         AbiTy::OpaqueHandle(_) => "ctypes.c_void_p",
     }
+}
+
+/// Map one verified-LIR value to its export ABI type.
+///
+/// Scalars map one-to-one (`Char` crosses as `uint32_t`). `String`/`Bytes`
+/// cross as `KtBytesView`, `ArrayF64` as `KtF64Slice`, a two-`F64` Pod as
+/// `KtAbiDual`, and every other refcounted object as an opaque handle. Linear
+/// capabilities (`Dir`), evidence, prompts, tokens, function pointers and
+/// erased values cannot cross the boundary.
+pub fn abi_ty_from_lir(lir: &crate::lir::Lir, val: crate::lir::Val) -> Result<AbiTy, String> {
+    use crate::lir::{LayoutKind, Mode, Rep, RtObj};
+    Ok(match val.rep {
+        Rep::Unit => AbiTy::Unit,
+        Rep::Bool => AbiTy::Bool,
+        Rep::I64 => AbiTy::I64,
+        Rep::I32 => AbiTy::I32,
+        Rep::U8 => AbiTy::U8,
+        Rep::I8 => AbiTy::I8,
+        Rep::I16 => AbiTy::I16,
+        Rep::U16 => AbiTy::U16,
+        Rep::U32 | Rep::Char => AbiTy::U32,
+        Rep::U64 => AbiTy::U64,
+        Rep::F64 => AbiTy::F64,
+        Rep::F32 => AbiTy::F32,
+        Rep::Pod(k) => {
+            let d = lir
+                .layouts
+                .get(k.index())
+                .ok_or_else(|| format!("export ABI: unknown pod layout {}", k.index()))?;
+            let dual = d.fields.len() == 2
+                && d.fields.iter().all(|f| f.rep == Rep::F64 && f.mode == Mode::Copy);
+            if !dual {
+                return Err(format!(
+                    "export ABI: pod layout {} has no stable C ABI (only Dual = {{f64, f64}} crosses)",
+                    k.index()
+                ));
+            }
+            AbiTy::Dual
+        }
+        Rep::Ref(k) => {
+            let d = lir
+                .layouts
+                .get(k.index())
+                .ok_or_else(|| format!("export ABI: unknown ref layout {}", k.index()))?;
+            match d.kind {
+                LayoutKind::Runtime(RtObj::String) | LayoutKind::Runtime(RtObj::Bytes) => AbiTy::BytesView,
+                LayoutKind::Runtime(RtObj::ArrayF64) => AbiTy::F64Slice,
+                LayoutKind::Runtime(RtObj::Dir) => {
+                    return Err("export ABI: linear Dir capability cannot cross the C ABI".into())
+                }
+                LayoutKind::Runtime(o) => AbiTy::OpaqueHandle(format!("{o:?}")),
+                _ => AbiTy::OpaqueHandle(format!("Layout{}", k.index())),
+            }
+        }
+        Rep::Erased | Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+            return Err(format!("export ABI: {:?} cannot cross the C ABI", val.rep))
+        }
+    })
+}
+
+/// Export signatures for `exports` exactly as `c_emit_v2::emit_c11_with_config`
+/// emits them in shared mode: `int32_t kt_export_<name>(KtCtx *, params..., [ret *out])`.
+/// A leading root-evidence parameter is internal (the export passes NULL so host
+/// effects fall back to the runtime) and is skipped.
+pub fn export_sigs_from_lir(lir: &crate::lir::Lir, exports: &[crate::mir::Sym]) -> Result<Vec<ExportSig>, String> {
+    use crate::lir::{Rep, Val};
+    let mut out = Vec::with_capacity(exports.len());
+    for sym in exports {
+        let fun = lir
+            .funcs
+            .get(sym)
+            .ok_or_else(|| format!("export ABI: unknown export {:?}", sym.2.path))?;
+        let sig = lir
+            .sigs
+            .get(fun.sig.index())
+            .ok_or_else(|| format!("export ABI: export {:?} has an unknown signature", sym.2.path))?;
+        let mut name = sym.2.path.join("_");
+        if sym.2.disambiguator != 0 {
+            let _ = write!(name, "_{}", sym.2.disambiguator);
+        }
+        if name.is_empty() || c_ident(&name) != name || name.contains("__") || name.starts_with('_') {
+            return Err(format!("export ABI: export name `{name}` is not a portable C11 identifier"));
+        }
+        let skip = usize::from(sig.params.first() == Some(&Val::copy(Rep::Evidence)));
+        let mut params = Vec::new();
+        for (i, p) in sig.params[skip..].iter().enumerate() {
+            let ty = abi_ty_from_lir(lir, *p)?;
+            if ty == AbiTy::Unit {
+                return Err(format!("export ABI: export `{name}` has a Unit parameter (C has no void parameters)"));
+            }
+            params.push(ExportParam { name: format!("p{i}"), ty });
+        }
+        let ret = abi_ty_from_lir(lir, sig.result)?;
+        out.push(ExportSig {
+            c_symbol: format!("kt_export_{name}"),
+            name,
+            params,
+            ret,
+            doc: None,
+        });
+    }
+    Ok(out)
 }
 
 /// Emit a self-contained, strict-C11 embedder header (`KtHeader` remains opaque).
@@ -347,7 +471,14 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
             AbiTy::Bool => {
                 let _ = writeln!(s, "        return bool(_out.value)");
             }
-            AbiTy::I64 | AbiTy::I32 | AbiTy::U8 => {
+            AbiTy::I64
+            | AbiTy::I32
+            | AbiTy::U8
+            | AbiTy::I8
+            | AbiTy::I16
+            | AbiTy::U16
+            | AbiTy::U32
+            | AbiTy::U64 => {
                 let _ = writeln!(s, "        return int(_out.value)");
             }
             AbiTy::F64 | AbiTy::F32 => {
@@ -539,4 +670,34 @@ print("PYTHON_BINDGEN_OK")
         );
     }
 
+    #[test]
+    fn abi_ty_from_lir_maps_scalars_runtime_objects_and_rejects_linear_or_internal_reps() {
+        use crate::lir::{Layout, LayoutDef, Lir, Rep, RtObj, Val};
+        let mut lir = Lir::default();
+        for o in [RtObj::String, RtObj::ArrayF64, RtObj::Dict, RtObj::Dir] {
+            lir.layouts.push(LayoutDef::runtime(o));
+        }
+        let r = |i: u32| Val::owned(Rep::Ref(Layout(i)));
+        assert_eq!(abi_ty_from_lir(&lir, Val::copy(Rep::Char)), Ok(AbiTy::U32));
+        assert_eq!(abi_ty_from_lir(&lir, Val::copy(Rep::I8)), Ok(AbiTy::I8));
+        assert_eq!(abi_ty_from_lir(&lir, Val::copy(Rep::U64)), Ok(AbiTy::U64));
+        assert_eq!(abi_ty_from_lir(&lir, r(0)), Ok(AbiTy::BytesView));
+        assert_eq!(abi_ty_from_lir(&lir, r(1)), Ok(AbiTy::F64Slice));
+        assert_eq!(abi_ty_from_lir(&lir, r(2)), Ok(AbiTy::OpaqueHandle("Dict".into())));
+        assert!(abi_ty_from_lir(&lir, r(3)).unwrap_err().contains("Dir"));
+        assert!(abi_ty_from_lir(&lir, Val::copy(Rep::Evidence)).is_err());
+        assert!(abi_ty_from_lir(&lir, Val::owned(Rep::Erased)).is_err());
+        let hdr = emit_c_header(
+            "scalars",
+            "sha256:s",
+            &[ExportSig {
+                name: "f".into(),
+                c_symbol: "kt_export_f".into(),
+                params: vec![ExportParam { name: "c".into(), ty: AbiTy::U32 }],
+                ret: AbiTy::I16,
+                doc: None,
+            }],
+        );
+        assert!(hdr.contains("int32_t kt_export_f(KtCtx *ctx, uint32_t c, int16_t *out);"), "{hdr}");
+    }
 }

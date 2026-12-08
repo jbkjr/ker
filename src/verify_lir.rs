@@ -33,14 +33,16 @@ fn edges(t: &Term) -> Vec<&Edge> {
 }
 fn target_uses(t: &Target) -> Vec<V> {
     match t {
-        Target::Indirect(v, _) => vec![*v],
+        Target::Indirect(v, _) | Target::Closure(v, _) => vec![*v],
         _ => vec![],
     }
 }
 fn op_uses(o: &Op) -> Vec<V> {
     match o {
-        Op::Const(_) | Op::FnRef(_) => vec![],
-        Op::Pure(_, vs) | Op::Pack(_, vs) => vs.clone(),
+        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
+        Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) => vs.clone(),
+        Op::MakeClosure { caps, .. } => caps.clone(),
+        Op::SetGlobal(_, v) => vec![*v],
         Op::AllocTag(_, _, kvs) => kvs.iter().map(|(_, v)| *v).collect(),
         Op::Field(v, _)
         | Op::Box(_, v)
@@ -123,9 +125,11 @@ fn term_uses(t: &Term) -> Vec<V> {
 fn size_align(l: &Lir, r: Rep) -> Option<(u32, u32)> {
     Some(match r {
         Rep::Unit => (0, 1),
-        Rep::Bool | Rep::U8 => (1, 1),
-        Rep::I32 | Rep::F32 => (4, 4),
+        Rep::Bool | Rep::U8 | Rep::I8 => (1, 1),
+        Rep::I16 | Rep::U16 => (2, 2),
+        Rep::I32 | Rep::F32 | Rep::U32 | Rep::Char => (4, 4),
         Rep::I64
+        | Rep::U64
         | Rep::F64
         | Rep::Ref(_)
         | Rep::Evidence
@@ -145,12 +149,16 @@ fn valid_val(l: &Lir, v: Val) -> bool {
             v.mode == Mode::Copy
                 && l.layouts
                     .get(k.index())
-                    .is_some_and(|d| d.kind != LayoutKind::Heap)
+                    .is_some_and(|d| d.kind.is_pod())
         }
         Rep::Ref(k) | Rep::Token(k) => {
-            l.layouts
-                .get(k.index())
-                .is_some_and(|d| d.kind == LayoutKind::Heap)
+            l.layouts.get(k.index()).is_some_and(|d| {
+                if matches!(v.rep, Rep::Token(_)) {
+                    d.kind == LayoutKind::Heap
+                } else {
+                    d.kind.is_ref()
+                }
+            })
                 && if matches!(v.rep, Rep::Token(_)) {
                     v.mode == Mode::Owned
                 } else {
@@ -166,6 +174,11 @@ fn storage_val(l: &Lir, v: Val) -> bool {
     valid_val(l, v)
         && v.mode != Mode::Borrowed
         && !matches!(v.rep, Rep::Token(_) | Rep::Prompt | Rep::Evidence)
+        && l.rt_obj_of(v.rep) != Some(RtObj::Dir)
+}
+/// Runtime objects that can be retained/dropped through their `KtHeader`.
+fn rt_refcounted(l: &Lir, rep: Rep) -> bool {
+    l.rt_obj_of(rep).is_none_or(RtObj::is_refcounted)
 }
 fn abi_val(l: &Lir, v: Val) -> bool {
     valid_val(l, v) && !matches!(v.rep, Rep::Token(_) | Rep::Prompt)
@@ -215,7 +228,24 @@ fn boxed_pod_size(d: &LayoutDef) -> Option<u32> {
 }
 fn validate_layouts(l: &Lir) -> Vec<String> {
     let mut err = vec![];
+    let mut seen_rt = Set::new();
     for (i, d) in l.layouts.iter().enumerate() {
+        if let LayoutKind::Runtime(obj) = d.kind {
+            let mut ok = *d == LayoutDef::runtime(obj)
+                && seen_rt.insert(obj)
+                && image_descriptor_id(Layout(i as u32)).is_some();
+            if let RtObj::Closure(sig) = obj {
+                ok &= l.sigs.get(sig.index()).is_some_and(|s| {
+                    s.unique_params.is_empty()
+                        && !s.unique_result
+                        && s.params.iter().all(|p| p.rep != Rep::Prompt)
+                });
+            }
+            if !ok {
+                err.push(format!("invalid runtime layout {i}"));
+            }
+            continue;
+        }
         let mut ok = d.align.is_power_of_two()
             && d.size.checked_rem(d.align) == Some(0)
             && d.fields.len() == d.offsets.len()
@@ -413,6 +443,16 @@ impl Flow<'_> {
                     None
                 }
             }
+            Target::Closure(v, sig) => {
+                let w = self.val(*v);
+                if w.mode != Mode::Copy
+                    && self.lir.rt_obj_of(w.rep) == Some(RtObj::Closure(*sig))
+                {
+                    self.lir.sigs.get(sig.index()).cloned()
+                } else {
+                    None
+                }
+            }
         }
     }
     fn tracked(&self, v: V) -> bool {
@@ -541,6 +581,25 @@ impl Flow<'_> {
             self.err(format!("unknown/unverified target {t:?}"));
             return None;
         };
+        // The closure cell is borrowed by the callee thunk for the call's duration:
+        // it must be live, must not be consumed by the same call, and the thunk may
+        // retain captured children (so uniqueness of any alias is lost).
+        if let Target::Closure(cv, _) = t {
+            let ci = self.read(s, *cv);
+            for (a, w) in args.iter().zip(&sig.params) {
+                if w.mode == Mode::Owned && (*a == *cv || Self::overlaps(&self.read(s, *a), &ci)) {
+                    self.err("closure call consumes an alias of its own closure");
+                }
+            }
+            for j in s.vals.values_mut() {
+                if Self::overlaps(j, &ci) {
+                    j.unique = false;
+                    j.deep_unique = false;
+                    j.tree_destructible = false;
+                    j.pending_tree_child = None;
+                }
+            }
+        }
         if sig.params.iter().any(|v| v.rep == Rep::Prompt) {
             self.err("cannot directly call prompt-taking handler clause");
         }
@@ -551,15 +610,26 @@ impl Flow<'_> {
         {
             self.err("@fbip(0) call lacks verified zero-allocation summary");
         }
-        if args.len() != sig.params.len() {
-            self.err("call arity mismatch");
-            return Some(sig);
-        }
-        let infos: Vec<_> = args.iter().map(|v| self.read(s, *v)).collect();
         let mutations = match t {
             Target::Prim(p) => primitive(*p).map(|p| p.mutates).unwrap_or_default(),
             _ => Set::new(),
         };
+        self.check_call_sig(s, &sig, args, live, &mutations);
+        Some(sig)
+    }
+    fn check_call_sig(
+        &mut self,
+        s: &mut State,
+        sig: &Signature,
+        args: &[V],
+        live: &Set<V>,
+        mutations: &Set<usize>,
+    ) {
+        if args.len() != sig.params.len() {
+            self.err("call arity mismatch");
+            return;
+        }
+        let infos: Vec<_> = args.iter().map(|v| self.read(s, *v)).collect();
         for (i, (v, w)) in args.iter().zip(&sig.params).enumerate() {
             self.expect(*v, *w);
             if sig.unique_params.contains(&i) {
@@ -621,7 +691,6 @@ impl Flow<'_> {
                 self.consume(s, *v, live);
             }
         }
-        Some(sig)
     }
     fn layout(&mut self, k: Layout) -> Option<LayoutDef> {
         match self.lir.layouts.get(k.index()) {
@@ -633,7 +702,7 @@ impl Flow<'_> {
         }
     }
     fn layout_val(k: Layout, d: &LayoutDef) -> Val {
-        if d.kind == LayoutKind::Heap {
+        if d.kind.is_ref() {
             Val::owned(Rep::Ref(k))
         } else {
             Val::copy(Rep::Pod(k))
@@ -719,6 +788,10 @@ impl Flow<'_> {
                 };
                 if d.tags.len() != 1 {
                     self.err("Pack requires an unambiguous tag");
+                }
+                if matches!(d.kind, LayoutKind::Runtime(_)) {
+                    self.err("Pack cannot construct a runtime object");
+                    return;
                 }
                 let all_deep = vs.iter().zip(&d.fields).all(|(v, w)| {
                     w.mode != Mode::Owned || s.vals.get(v).is_some_and(|i| i.deep_unique)
@@ -827,6 +900,9 @@ impl Flow<'_> {
                     return;
                 };
                 let w = Self::layout_val(*k, &d);
+                if d.kind == LayoutKind::Runtime(RtObj::Dir) {
+                    self.err("linear Dir capability cannot be boxed");
+                }
                 self.expect(*v, w);
                 if w.mode == Mode::Owned {
                     self.consume(s, *v, live);
@@ -875,6 +951,9 @@ impl Flow<'_> {
                     || self.val(*v).mode == Mode::Copy
                 {
                     self.err("Dup requires reference");
+                }
+                if !rt_refcounted(self.lir, self.val(*v).rep) {
+                    self.err("Dup of linear Dir capability");
                 }
                 // Tree-child extraction: duping a borrowed direct field of a unique+tree_destructible
                 // owned cell increments only the child's refcount, never the parent cell's.
@@ -1351,6 +1430,108 @@ impl Flow<'_> {
                 i.masks.retain(|_, n| *n != 0);
                 Some((Val::copy(Rep::Evidence), i))
             }
+            Op::MakeClosure {
+                clo,
+                env,
+                code,
+                caps,
+            } => {
+                let (Some(cd), Some(ed)) = (self.layout(*clo), self.layout(*env)) else {
+                    return;
+                };
+                let LayoutKind::Runtime(RtObj::Closure(csig)) = cd.kind else {
+                    self.err("MakeClosure requires a runtime closure layout");
+                    return;
+                };
+                if ed.kind != LayoutKind::Heap || ed.tags.len() != 1 {
+                    self.err("MakeClosure env must be a single-tag heap layout");
+                    return;
+                }
+                match closure_code_ok(self.lir, csig, *env, code) {
+                    Ok(()) => {}
+                    Err(e) => self.err(e),
+                }
+                if caps.len() != ed.fields.len() {
+                    self.err("MakeClosure capture arity mismatch");
+                    return;
+                }
+                if !caps.is_empty() && self.sig.fbip {
+                    self.err("@fbip(0) fresh closure allocation");
+                }
+                self.fields(s, caps, &ed, live);
+                Some((
+                    Val::owned(Rep::Ref(*clo)),
+                    outs.first().map_or(Info::unknown(), |v| {
+                        if caps.is_empty() {
+                            Info::deep_unique_only(*v)
+                        } else {
+                            Info {
+                                roots: Set::from([Root::Local(*v)]),
+                                unique: true,
+                                ..Info::default()
+                            }
+                        }
+                    }),
+                ))
+            }
+            Op::GetGlobal(idx) => {
+                let Some(g) = self.lir.globals.get(*idx as usize) else {
+                    self.err(format!("unknown global {idx}"));
+                    return;
+                };
+                if self.sig.fbip {
+                    self.err("@fbip(0) global read lacks zero-allocation proof");
+                }
+                Some((g.val, Info::unknown()))
+            }
+            Op::SetGlobal(idx, v) => {
+                let Some(g) = self.lir.globals.get(*idx as usize).cloned() else {
+                    self.err(format!("unknown global {idx}"));
+                    return;
+                };
+                self.expect(*v, g.val);
+                if s.status != StatusPath::Ok {
+                    self.err("SetGlobal on non-OK status path");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) global write lacks zero-allocation proof");
+                }
+                if g.val.mode == Mode::Owned {
+                    self.consume(s, *v, live);
+                } else {
+                    self.read(s, *v);
+                }
+                None
+            }
+            Op::AllocLit(lit) => {
+                let obj = match lit {
+                    Literal::String(_) => RtObj::String,
+                    Literal::Bytes(_) => RtObj::Bytes,
+                    _ => {
+                        self.err("AllocLit requires a String or Bytes literal");
+                        return;
+                    }
+                };
+                let Some(k) = self.lir.runtime_layout(obj) else {
+                    self.err(format!("AllocLit lacks runtime layout {obj:?}"));
+                    return;
+                };
+                if self.sig.fbip {
+                    self.err("@fbip(0) literal allocation");
+                }
+                Some((
+                    Val::owned(Rep::Ref(k)),
+                    outs.first().map_or(Info::unknown(), |v| Info {
+                        roots: Set::from([Root::Local(*v)]),
+                        unique: true,
+                        ..Info::default()
+                    }),
+                ))
+            }
+            Op::RtCall(op, args) => {
+                self.rt_call(s, outs, *op, args, live);
+                return;
+            }
             Op::Call(t, args) => {
                 if s.status != StatusPath::Ok && !matches!(t, Target::Prim(_)) {
                     self.err("Call on non-OK status path");
@@ -1376,6 +1557,44 @@ impl Flow<'_> {
             }
         };
         self.output(s, outs, result);
+    }
+    /// Verify a typed runtime call against its `rt_op_spec` ownership summary.
+    fn rt_call(&mut self, s: &mut State, outs: &[V], op: RtOp, args: &[V], live: &Set<V>) {
+        let Some((spec, params, results)) = rt_op_sig(self.lir, op) else {
+            self.err(format!("ill-formed runtime call {op:?} (missing runtime layout?)"));
+            return;
+        };
+        if s.status != StatusPath::Ok {
+            self.err("runtime call on non-OK status path");
+        }
+        if self.sig.fbip && spec.may_allocate {
+            self.err("@fbip(0) runtime call may allocate");
+        }
+        if args.len() != params.len() || outs.len() != results.len() {
+            self.err(format!("runtime call {op:?} arity mismatch"));
+            return;
+        }
+        for &i in &spec.unique_params {
+            let info = self.read(s, args[i]);
+            if !info.unique {
+                self.err(format!("runtime call {op:?} requires a unique owner for operand {i}"));
+            }
+        }
+        let sig = Signature::normal(params, results.first().copied().unwrap_or(Val::copy(Rep::Unit)));
+        self.check_call_sig(s, &sig, args, live, &Set::new());
+        for (i, (o, w)) in outs.iter().zip(&results).enumerate() {
+            self.expect(*o, *w);
+            let info = if spec.unique_results.contains(&i) {
+                Info {
+                    roots: Set::from([Root::Local(*o)]),
+                    unique: true,
+                    ..Info::default()
+                }
+            } else {
+                Info::unknown()
+            };
+            self.insert(s, *o, info);
+        }
     }
     fn edge(&mut self, mut s: State, e: &Edge, implicits: &[Val]) -> State {
         let block = &self.fun.blocks[e.0.index()];
@@ -1531,7 +1750,12 @@ impl Flow<'_> {
             } => {
                 self.expect(*value, Val::owned(Rep::Erased));
                 self.read(&s, *value);
-                self.layout(*layout);
+                if self
+                    .layout(*layout)
+                    .is_some_and(|d| d.kind == LayoutKind::Runtime(RtObj::Dir))
+                {
+                    self.err("GuardDescriptor on linear Dir capability");
+                }
                 let mut m = s.clone();
                 if let Some(i) = m.vals.get_mut(value) {
                     i.descriptor = Some(*layout);
@@ -1557,9 +1781,12 @@ impl Flow<'_> {
                         Rep::I32 => *tag <= u32::MAX as u64,
                         Rep::U8 => *tag <= 255,
                         Rep::Bool => *tag <= 1,
-                        Rep::Ref(k) | Rep::Pod(k) => u16::try_from(*tag)
-                            .ok()
-                            .is_some_and(|t| self.lir.layouts[k.index()].tags.contains(&t)),
+                        Rep::Ref(k) | Rep::Pod(k) => {
+                            !matches!(self.lir.layouts[k.index()].kind, LayoutKind::Runtime(_))
+                                && u16::try_from(*tag)
+                                    .ok()
+                                    .is_some_and(|t| self.lir.layouts[k.index()].tags.contains(&t))
+                        }
                         _ => false,
                     };
                     if !ok || !seen.insert(*tag) {
@@ -1569,7 +1796,8 @@ impl Flow<'_> {
                 if !matches!(
                     r,
                     Rep::I64 | Rep::I32 | Rep::U8 | Rep::Bool | Rep::Ref(_) | Rep::Pod(_)
-                ) {
+                ) || self.lir.rt_obj_of(r).is_some()
+                {
                     self.err("invalid switch representation");
                 }
                 self.read(&s, *v);
@@ -1765,6 +1993,34 @@ impl Flow<'_> {
                     || !kt_value_marshalable(self.lir, result.rep)
                 {
                     self.err("Perform result is not KtValue-marshalable");
+                }
+                if let Some(Some(hop)) = self
+                    .lir
+                    .host_effects
+                    .get(label)
+                    .and_then(|ops| ops.get(*op_idx as usize))
+                {
+                    match rt_op_sig(self.lir, *hop) {
+                        Some((spec, ps, rs)) => {
+                            let args_ok = ps.len() == args.len()
+                                && ps.iter().zip(args).all(|(p, a)| {
+                                    let w = self.val(*a);
+                                    p.rep == w.rep
+                                        && (p.mode == Mode::Copy) == (w.mode == Mode::Copy)
+                                });
+                            if !args_ok
+                                || rs.len() != 1
+                                || rs[0].rep != result.rep
+                                || rs[0].mode != result.mode
+                                || !spec.unique_params.is_empty()
+                            {
+                                self.err(format!(
+                                    "host effect fallback {hop:?} disagrees with Perform op {op_idx} typing"
+                                ));
+                            }
+                        }
+                        None => self.err(format!("ill-formed host effect fallback {hop:?}")),
+                    }
                 }
                 if self.sig.fbip {
                     self.err("@fbip(0) Perform lacks verified zero-allocation summary");
@@ -2358,6 +2614,47 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
             errors.push("invalid extern signature/identity".into());
         }
     }
+    for (gi, g) in l.globals.iter().enumerate() {
+        let init_ok = l.funcs.get(&g.init).and_then(|f| l.sigs.get(f.sig.index())).is_some_and(|sig| {
+            sig.params.is_empty() && sig.status == Status::NORMAL && sig.result == g.val
+        });
+        if !init_ok
+            || !storage_val(l, g.val)
+            || !kt_value_marshalable(l, g.val.rep)
+            || matches!(g.val.rep, Rep::FnPtr(_) | Rep::Pod(_))
+        {
+            errors.push(format!("invalid global {gi}"));
+        }
+    }
+    for (label, ops) in &l.host_effects {
+        if ops.len() > i32::MAX as usize {
+            errors.push(format!("host effect table for {label:?} too large"));
+        }
+        for op in ops.iter().flatten() {
+            if rt_op_sig(l, *op).is_none() {
+                errors.push(format!("ill-formed host effect op {op:?}"));
+            }
+        }
+    }
+    // Every closure thunk is bound to exactly one env layout, and every env layout
+    // to exactly one thunk, so descriptor dispatch is unambiguous.
+    let mut thunk_env: BTreeMap<&Sym, Layout> = BTreeMap::new();
+    let mut env_thunk: BTreeMap<Layout, &Sym> = BTreeMap::new();
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::MakeClosure { env, code, .. } = op {
+                    if thunk_env.insert(code, *env).is_some_and(|e| e != *env)
+                        || env_thunk.insert(*env, code).is_some_and(|c| c != code)
+                    {
+                        errors.push(format!(
+                            "closure thunk {code:?} / env layout {env:?} binding is not one-to-one"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let mut immortal_tags: BTreeMap<Layout, Set<u16>> = BTreeMap::new();
     for f in l.funcs.values() {
         for b in &f.blocks {
@@ -2381,6 +2678,30 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         Err(errors)
     }
 }
+/// A closure thunk `code` for uniform closure signature `csig` and env layout
+/// `env` must have signature `(Borrowed Ref(env), csig.params...) -> csig.result`
+/// with a status no larger than `csig`'s.
+fn closure_code_ok(l: &Lir, csig: Sig, env: Layout, code: &Sym) -> Result<(), String> {
+    let (Some(cs), Some(f)) = (l.sigs.get(csig.index()), l.funcs.get(code)) else {
+        return Err(format!("MakeClosure unknown thunk {code:?} or signature {csig:?}"));
+    };
+    let Some(ts) = l.sigs.get(f.sig.index()) else {
+        return Err("MakeClosure thunk has invalid signature".into());
+    };
+    let ok = ts.params.len() == cs.params.len() + 1
+        && ts.params[0] == Val::borrowed(Rep::Ref(env))
+        && ts.params[1..] == cs.params[..]
+        && ts.result == cs.result
+        && (!ts.status.abort || cs.status.abort)
+        && (!ts.status.suspend || cs.status.suspend)
+        && (!cs.fbip || ts.fbip)
+        && ts.unique_params.is_empty();
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("MakeClosure thunk {code:?} signature disagrees with closure signature {csig:?}"))
+    }
+}
 fn target_suspends(l: &Lir, t: &Target) -> bool {
     match t {
         Target::Direct(s) => l
@@ -2394,7 +2715,7 @@ fn target_suspends(l: &Lir, t: &Target) -> bool {
             .and_then(|sig_id| l.sigs.get(sig_id.index()))
             .is_some_and(|sig| sig.status.suspend),
         Target::Prim(p) => primitive(*p).is_some_and(|p| p.sig.status.suspend),
-        Target::Indirect(_, sig_id) => l
+        Target::Indirect(_, sig_id) | Target::Closure(_, sig_id) => l
             .sigs
             .get(sig_id.index())
             .is_some_and(|sig| sig.status.suspend),
@@ -2445,8 +2766,14 @@ fn kt_value_marshalable(l: &Lir, rep: Rep) -> bool {
         | Rep::F32
         | Rep::U8
         | Rep::Bool
-        | Rep::Ref(_)
+        | Rep::I8
+        | Rep::I16
+        | Rep::U16
+        | Rep::U32
+        | Rep::U64
+        | Rep::Char
         | Rep::Erased => true,
+        Rep::Ref(_) => rt_refcounted(l, rep),
         Rep::Pod(k) => l.layouts.get(k.index()).is_some_and(|d| d.align <= 64),
         Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => false,
     }

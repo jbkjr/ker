@@ -50,6 +50,8 @@ struct TypeEnv {
     /// Allocation class assignment by `(size, align)` so compatible heap cells share a class.
     alloc_classes: BTreeMap<(u32, u32), u32>,
     next_alloc_class: u32,
+    /// Closure signatures interned while resolving `Ty::Fn` (become `Lir::sigs` prefix).
+    sigs: Vec<Signature>,
 }
 
 impl TypeEnv {
@@ -62,7 +64,32 @@ impl TypeEnv {
             layout_field_maps: BTreeMap::new(),
             alloc_classes: BTreeMap::new(),
             next_alloc_class: 1,
+            sigs: Vec::new(),
         }
+    }
+
+    fn intern_sig(&mut self, sig: Signature) -> Sig {
+        if let Some(i) = self.sigs.iter().position(|s| *s == sig) {
+            return Sig(i as u32);
+        }
+        self.sigs.push(sig);
+        Sig((self.sigs.len() - 1) as u32)
+    }
+
+    /// Canonical owned value of a runtime heap object kind (layout appended on demand).
+    fn runtime_val(&mut self, obj: RtObj) -> Val {
+        let l = match self
+            .layouts
+            .iter()
+            .position(|d| d.kind == LayoutKind::Runtime(obj))
+        {
+            Some(i) => Layout(i as u32),
+            None => {
+                self.layouts.push(LayoutDef::runtime(obj));
+                Layout((self.layouts.len() - 1) as u32)
+            }
+        };
+        Val::owned(Rep::Ref(l))
     }
 
     fn alloc_class_for(&mut self, size: u32, align: u32) -> u32 {
@@ -78,9 +105,11 @@ impl TypeEnv {
     fn size_align(&self, rep: Rep) -> (u32, u32) {
         match rep {
             Rep::Unit => (0, 1),
-            Rep::Bool | Rep::U8 => (1, 1),
-            Rep::I32 | Rep::F32 => (4, 4),
+            Rep::Bool | Rep::U8 | Rep::I8 => (1, 1),
+            Rep::I16 | Rep::U16 => (2, 2),
+            Rep::I32 | Rep::F32 | Rep::U32 | Rep::Char => (4, 4),
             Rep::I64
+            | Rep::U64
             | Rep::F64
             | Rep::Ref(_)
             | Rep::Evidence
@@ -222,7 +251,12 @@ impl TypeEnv {
                         .iter()
                         .map(|&ft| resolve_ty(mir, ft, env, resolved, errors))
                         .collect();
-                    if fvals.iter().all(|v| v.mode == Mode::Copy) {
+                    if fvals.iter().any(|v| v.rep == Rep::Erased) {
+                        // Heap cells have no erased-value scanner: a tuple holding a
+                        // `Value` is never materialized; it can only be destructured
+                        // directly from a multi-result runtime op (`match rt(..) { (..) => }`).
+                        Val::owned(Rep::Erased)
+                    } else if fvals.iter().all(|v| v.mode == Mode::Copy) {
                         let l = env.build_pod_layout(fvals, 0);
                         Val::copy(Rep::Pod(l))
                     } else {
@@ -255,6 +289,20 @@ impl TypeEnv {
                         }
                     }
                 }
+                Ty::App(sym, args)
+                    if !env.adt_layouts.contains_key(sym) && runtime_nominal(sym, args).is_some() =>
+                {
+                    let obj = match runtime_nominal(sym, args) {
+                        Some(Ok(o)) => o,
+                        Some(Err(elem)) => match resolve_ty(mir, elem, env, resolved, errors).rep {
+                            Rep::F64 => RtObj::ArrayF64,
+                            Rep::I64 => RtObj::ArrayI64,
+                            _ => RtObj::ArrayVal,
+                        },
+                        None => RtObj::ArrayVal,
+                    };
+                    env.runtime_val(obj)
+                }
                 Ty::App(sym, args) => {
                     if let Some(&layout_id) = env.adt_layouts.get(sym) {
                         let repr = mir.adts[sym].repr;
@@ -271,6 +319,13 @@ impl TypeEnv {
                             Some("F32") => Val::copy(Rep::F32),
                             Some("U8") => Val::copy(Rep::U8),
                             Some("Bool") => Val::copy(Rep::Bool),
+                            Some("I8") => Val::copy(Rep::I8),
+                            Some("I16") => Val::copy(Rep::I16),
+                            Some("U16") => Val::copy(Rep::U16),
+                            Some("U32") => Val::copy(Rep::U32),
+                            Some("U64") => Val::copy(Rep::U64),
+                            Some("Char") => Val::copy(Rep::Char),
+                            Some("Value") => Val::owned(Rep::Erased),
                             _ => {
                                 errors.push(format!("unknown nominal type {sym:?}"));
                                 Val::copy(Rep::Unit)
@@ -283,9 +338,24 @@ impl TypeEnv {
                         Val::copy(Rep::Unit)
                     }
                 }
-                Ty::Fn(..) => {
-                    // Function signatures are resolved in LowerCtx once effect rows are known.
-                    Val::copy(Rep::Unit)
+                Ty::Fn(ps, r, row) => {
+                    // First-class function values use the uniform closure representation
+                    // `Owned Ref(Runtime(Closure(sig)))`; effectful rows take evidence first.
+                    let eff = row_has_non_diverge(row);
+                    let mut params = Vec::with_capacity(ps.len() + usize::from(eff));
+                    if eff {
+                        params.push(Val::copy(Rep::Evidence));
+                    }
+                    for &p in ps {
+                        params.push(resolve_ty(mir, p, env, resolved, errors));
+                    }
+                    let ret = resolve_ty(mir, *r, env, resolved, errors);
+                    let mut sig = Signature::normal(params, ret);
+                    if eff {
+                        sig.status = Status::ABORT;
+                    }
+                    let sid = env.intern_sig(sig);
+                    env.runtime_val(RtObj::Closure(sid))
                 }
                 Ty::Var(b) => {
                     errors.push(format!("unmonomorphized type variable {b:?}"));
@@ -310,6 +380,18 @@ impl TypeEnv {
         for i in 0..mir.types.len() {
             if !matches!(mir.types[i], Ty::Fn(..)) {
                 resolve_ty(mir, T(i as u32), &mut env, &mut resolved, &mut errors);
+            }
+        }
+        // Top-level function types (def signatures, lambdas, function-typed values):
+        // a signature that cannot be lowered only matters if it is used as a value,
+        // which then fails at the use site.
+        for i in 0..mir.types.len() {
+            if matches!(mir.types[i], Ty::Fn(..)) {
+                let mut scratch = Vec::new();
+                resolve_ty(mir, T(i as u32), &mut env, &mut resolved, &mut scratch);
+                if !scratch.is_empty() {
+                    env.type_vals[i] = Val::copy(Rep::Unit);
+                }
             }
         }
 
@@ -554,6 +636,31 @@ fn is_diverge_label(lbl: &Label) -> bool {
     builtin_pkg && builtin_mod
 }
 
+/// Runtime-object nominal types: `String`, `Bytes`, `Array[T]` (by element:
+/// `F64` -> ArrayF64, `I64` -> ArrayI64, otherwise ArrayVal), `ArrayF64`, `ArrayI64`,
+/// `ArrayVal`, `Dict[..]`, `SortedDict[..]`, `Set[..]`, `Ord` and `Dir`.
+/// (`Value` is the erased `KtValue` type; see `resolve_ty`.)
+fn runtime_nominal(sym: &Sym, args: &[Arg]) -> Option<Result<RtObj, T>> {
+    let name = sym.2.path.last().map(String::as_str)?;
+    Some(Ok(match name {
+        "String" | "Str" if args.is_empty() => RtObj::String,
+        "Bytes" if args.is_empty() => RtObj::Bytes,
+        "ArrayF64" | "FloatArray" if args.is_empty() => RtObj::ArrayF64,
+        "ArrayI64" | "IntArray" if args.is_empty() => RtObj::ArrayI64,
+        "ArrayVal" => RtObj::ArrayVal,
+        "Array" => match args {
+            [Arg::Type(t)] => return Some(Err(*t)),
+            _ => RtObj::ArrayVal,
+        },
+        "Dict" => RtObj::Dict,
+        "SortedDict" => RtObj::SortedDict,
+        "Set" => RtObj::Set,
+        "Ord" if args.is_empty() => RtObj::Ord,
+        "Dir" if args.is_empty() => RtObj::Dir,
+        _ => return None,
+    }))
+}
+
 fn row_has_non_diverge(row: &Row) -> bool {
     row.tail.is_some() || row.labels.iter().any(|l| !is_diverge_label(l))
 }
@@ -567,8 +674,16 @@ fn is_kt_value_marshalable(layouts: &[LayoutDef], rep: Rep) -> bool {
         | Rep::F32
         | Rep::U8
         | Rep::Bool
-        | Rep::Ref(_)
+        | Rep::I8
+        | Rep::I16
+        | Rep::U16
+        | Rep::U32
+        | Rep::U64
+        | Rep::Char
         | Rep::Erased => true,
+        Rep::Ref(k) => layouts
+            .get(k.index())
+            .is_none_or(|d| d.kind != LayoutKind::Runtime(RtObj::Dir)),
         Rep::Pod(k) => layouts.get(k.index()).is_some_and(|d| d.align <= 64),
         Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => false,
     }
@@ -591,7 +706,7 @@ fn collect_pattern_binds(p: &Pattern, out: &mut BTreeSet<Local>) {
 /// Collect all free local variables referenced in `e` that are not bound inside `e`.
 fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut BTreeSet<Local>) {
     match &mir.exprs[e.index()].op {
-        M::Lit(_) | M::Ref(..) => {}
+        M::Lit(_) | M::GetGlobal(_) | M::Ref(..) => {}
         M::Var(l) => {
             if !bound.contains(l) {
                 out.insert(*l);
@@ -624,6 +739,7 @@ fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut B
             }
         }
         M::Prim(_, args)
+        | M::Rt(_, args)
         | M::Construct(_, args)
         | M::Perform(_, _, args)
         | M::CallExtern(_, args)
@@ -726,7 +842,7 @@ fn mentions_local(mir: &Mir, e: E, target: Local) -> bool {
 fn contains_any_resume(mir: &Mir, e: E) -> bool {
     match &mir.exprs[e.index()].op {
         M::Resume(..) => true,
-        M::Lit(_) | M::Var(_) | M::Ref(..) => false,
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) => false,
         M::Let(_, a, b) => contains_any_resume(mir, *a) || contains_any_resume(mir, *b),
         M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => {
             contains_any_resume(mir, *b)
@@ -735,6 +851,7 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
             contains_any_resume(mir, *f) || args.iter().any(|&a| contains_any_resume(mir, a))
         }
         M::Prim(_, args)
+        | M::Rt(_, args)
         | M::Construct(_, args)
         | M::Perform(_, _, args)
         | M::CallExtern(_, args)
@@ -817,7 +934,7 @@ fn is_strictly_pure_expr(
         return Err("expression has non-empty effect row".into());
     }
     match &expr.op {
-        M::Lit(_) | M::Var(_) => Ok(()),
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) => Ok(()),
         M::Ref(sym, _) => {
             if effectful_defs.contains(sym) {
                 Err(format!("expression references effectful def {sym:?}"))
@@ -840,6 +957,15 @@ fn is_strictly_pure_expr(
             Ok(())
         }
         M::Prim(_, args) | M::Construct(_, args) | M::Continue(_, args) => {
+            for &a in args {
+                is_strictly_pure_expr(mir, a, effectful_defs)?;
+            }
+            Ok(())
+        }
+        M::Rt(op, args) => {
+            if op.is_effectful() {
+                return Err(format!("expression performs host runtime operation {op:?}"));
+            }
             for &a in args {
                 is_strictly_pure_expr(mir, a, effectful_defs)?;
             }
@@ -912,7 +1038,7 @@ fn verify_tail_clause_purity(
 /// Check if an expression (or any reachable def it calls) crosses an inner `Handle` with `finally`.
 fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> bool {
     match &mir.exprs[e.index()].op {
-        M::Lit(_) | M::Var(_) => false,
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) => false,
         M::Ref(sym, _) => def_has_finally.contains(sym),
         M::Let(_, a, b) => {
             expr_crosses_finalizer(mir, *a, def_has_finally)
@@ -928,6 +1054,7 @@ fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> b
                     .any(|&a| expr_crosses_finalizer(mir, a, def_has_finally))
         }
         M::Prim(_, args)
+        | M::Rt(_, args)
         | M::Construct(_, args)
         | M::Perform(_, _, args)
         | M::CallExtern(_, args)
@@ -1127,6 +1254,8 @@ struct LoopFrame {
 }
 
 struct LowerCtx<'a> {
+    /// `(fn-pointer sig, closure layout) -> (env layout, thunk)` adapters.
+    fn_wrappers: BTreeMap<(Sig, Layout), (Layout, Sym)>,
     mir: &'a Mir,
     ty_env: TypeEnv,
     sigs: Vec<Signature>,
@@ -1155,11 +1284,13 @@ struct LowerCtx<'a> {
 
 impl<'a> LowerCtx<'a> {
     fn new(mir: &'a Mir) -> Result<Self, Vec<String>> {
-        let ty_env = TypeEnv::build(mir)?;
+        let mut ty_env = TypeEnv::build(mir)?;
+        let sigs = std::mem::take(&mut ty_env.sigs);
         Ok(Self {
             mir,
             ty_env,
-            sigs: Vec::new(),
+            fn_wrappers: BTreeMap::new(),
+            sigs,
             handlers: Vec::new(),
             externs: BTreeMap::new(),
             funcs: BTreeMap::new(),
@@ -1245,7 +1376,7 @@ impl<'a> LowerCtx<'a> {
         ) {
             let expr = &mir.exprs[e.index()];
             match &expr.op {
-                M::Lit(_) | M::Var(_) => {}
+                M::Lit(_) | M::GetGlobal(_) | M::Var(_) => {}
                 M::Ref(sym, _) => {
                     direct_refs.insert(sym.clone());
                 }
@@ -1315,6 +1446,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 M::Prim(_, args)
+                | M::Rt(_, args)
                 | M::Construct(_, args)
                 | M::CallExtern(_, args)
                 | M::Continue(_, args) => {
@@ -2000,7 +2132,184 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    fn finalize_raw_fun(&self, mut rf: RawFun) -> Result<Fun, Vec<String>> {
+    /// Value type of a runtime-call operand (`RtTy` resolved against this program).
+    fn rt_val(&mut self, ty: RtTy, mode: Mode) -> Result<Val, Vec<String>> {
+        let rep = match ty {
+            RtTy::Unit => Rep::Unit,
+            RtTy::Bool => Rep::Bool,
+            RtTy::I64 => Rep::I64,
+            RtTy::I32 => Rep::I32,
+            RtTy::F64 => Rep::F64,
+            RtTy::Scalar(k) => k.rep(),
+            RtTy::Obj(RtObj::Closure(_)) => {
+                return Err(vec!["runtime op cannot take a closure operand".into()]);
+            }
+            RtTy::Obj(o) => self.ty_env.runtime_val(o).rep,
+            RtTy::Val => Rep::Erased,
+        };
+        Ok(Val { rep, mode })
+    }
+
+    /// Closure adapter around a first-order function pointer of signature `fs`,
+    /// for the uniform closure layout `cl` (signature `cs`).
+    fn fnptr_wrapper(
+        &mut self,
+        fs: Sig,
+        cl: Layout,
+        cs: Sig,
+        span: SpanId,
+    ) -> Result<(Layout, Sym), Vec<String>> {
+        if let Some(r) = self.fn_wrappers.get(&(fs, cl)) {
+            return Ok(r.clone());
+        }
+        let csig = self.sigs[cs.index()].clone();
+        let fsig = self.sigs[fs.index()].clone();
+        if fsig.params != csig.params
+            || fsig.result != csig.result
+            || (fsig.status.abort && !csig.status.abort)
+            || fsig.status.suspend
+            || !fsig.unique_params.is_empty()
+        {
+            return Err(vec![format!(
+                "cannot use function pointer of signature {fsig:?} as closure {csig:?}"
+            )]);
+        }
+        let (env, _) = self
+            .ty_env
+            .build_heap_layout_from_fields(&[Val::copy(Rep::FnPtr(fs))], BTreeSet::from([0]));
+        let mut tparams = vec![Val::borrowed(Rep::Ref(env))];
+        tparams.extend(csig.params.iter().copied());
+        let mut tsig = Signature::normal(tparams.clone(), csig.result);
+        tsig.status = csig.status;
+        let tsid = self.alloc_sig(tsig);
+        let sym = self.synth_sym("fnptr_closure");
+        let mut trf = RawFun::new(tsid);
+        let ps: Vec<V> = tparams.iter().map(|&p| trf.fresh_val(p)).collect();
+        let eb = trf.new_block(ps.clone(), false);
+        let fp = trf.fresh_val(Val::copy(Rep::FnPtr(fs)));
+        trf.emit(eb, vec![fp], RawOp::Lir(Op::Field(ps[0], 0)), span);
+        trf.terminate(eb, Term::TailCall(Target::Indirect(fp, fs), ps[1..].to_vec()), span);
+        let fun = self.finalize_raw_fun(trf)?;
+        self.funcs.insert(sym.clone(), fun);
+        self.fn_wrappers.insert((fs, cl), (env, sym.clone()));
+        Ok((env, sym))
+    }
+
+    fn coerce_one(
+        &mut self,
+        rf: &mut RawFun,
+        v: &mut V,
+        want: Val,
+        span: SpanId,
+        out: &mut Vec<(Vec<V>, RawOp, SpanId)>,
+    ) -> Result<(), Vec<String>> {
+        let (Rep::FnPtr(fs), Rep::Ref(cl)) = (rf.vals[v.index()].rep, want.rep) else {
+            return Ok(());
+        };
+        let LayoutKind::Runtime(RtObj::Closure(cs)) = self.ty_env.layouts[cl.index()].kind else {
+            return Ok(());
+        };
+        let (env, code) = self.fnptr_wrapper(fs, cl, cs, span)?;
+        let w = rf.fresh_val(Val::owned(Rep::Ref(cl)));
+        out.push((
+            vec![w],
+            RawOp::Lir(Op::MakeClosure {
+                clo: cl,
+                env,
+                code,
+                caps: vec![*v],
+            }),
+            span,
+        ));
+        *v = w;
+        Ok(())
+    }
+
+    /// Wrap first-order function pointers that flow into closure-typed slots
+    /// (call arguments, constructor fields, join parameters and returns).
+    fn coerce_fn_values(&mut self, rf: &mut RawFun) -> Result<(), Vec<String>> {
+        let has_fnptr = rf.vals.iter().any(|v| matches!(v.rep, Rep::FnPtr(_)));
+        if !has_fnptr {
+            return Ok(());
+        }
+        let ret = self.sigs[rf.sig.index()].result;
+        for bi in 0..rf.blocks.len() {
+            let insts = std::mem::take(&mut rf.blocks[bi].insts);
+            let mut out = Vec::with_capacity(insts.len());
+            for (outs, mut op, span) in insts {
+                match &mut op {
+                    RawOp::ConstructHeap { layout, fields, .. } => {
+                        let fv = self.ty_env.layouts[layout.index()].fields.clone();
+                        for (idx, v) in fields.iter_mut() {
+                            self.coerce_one(rf, v, fv[*idx as usize], span, &mut out)?;
+                        }
+                    }
+                    RawOp::Lir(Op::Pack(k, vs)) => {
+                        let fv = self.ty_env.layouts[k.index()].fields.clone();
+                        for (v, w) in vs.iter_mut().zip(fv) {
+                            self.coerce_one(rf, v, w, span, &mut out)?;
+                        }
+                    }
+                    RawOp::Lir(Op::AllocTag(k, _, kvs)) => {
+                        let fv = self.ty_env.layouts[k.index()].fields.clone();
+                        for (idx, v) in kvs.iter_mut() {
+                            self.coerce_one(rf, v, fv[*idx as usize], span, &mut out)?;
+                        }
+                    }
+                    RawOp::Lir(Op::Call(t, args)) if !matches!(t, Target::Prim(_)) => {
+                        if let Some(sig) = target_sig_lookup(
+                            t,
+                            &self.sigs,
+                            &self.def_sigs,
+                            &self.funcs,
+                            &self.externs,
+                        ) {
+                            for (v, w) in args.iter_mut().zip(sig.params) {
+                                self.coerce_one(rf, v, w, span, &mut out)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                out.push((outs, op, span));
+            }
+            let mut end = rf.blocks[bi].end.take();
+            if let Some((term, span)) = &mut end {
+                let span = *span;
+                match term {
+                    Term::Return(v) => self.coerce_one(rf, v, ret, span, &mut out)?,
+                    Term::TailCall(t, args) | Term::Invoke { callee: t, args, .. } => {
+                        if let Some(sig) = target_sig_lookup(
+                            t,
+                            &self.sigs,
+                            &self.def_sigs,
+                            &self.funcs,
+                            &self.externs,
+                        ) {
+                            for (v, w) in args.iter_mut().zip(sig.params) {
+                                self.coerce_one(rf, v, w, span, &mut out)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for e in lir_term_edges_mut(term) {
+                    let params = rf.blocks[e.0.index()].params.clone();
+                    let off = params.len().saturating_sub(e.1.len());
+                    for (i, v) in e.1.iter_mut().enumerate() {
+                        let want = rf.vals[params[off + i].index()];
+                        self.coerce_one(rf, v, want, span, &mut out)?;
+                    }
+                }
+            }
+            rf.blocks[bi].insts = out;
+            rf.blocks[bi].end = end;
+        }
+        Ok(())
+    }
+
+    fn finalize_raw_fun(&mut self, mut rf: RawFun) -> Result<Fun, Vec<String>> {
+        self.coerce_fn_values(&mut rf)?;
         prune_unreachable(&mut rf);
         insert_fbip_reuse(&mut rf, &self.ty_env.layouts);
         let fun = insert_perceus_rc(
@@ -2015,6 +2324,27 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn finish(self) -> Lir {
+        let globals = self
+            .mir
+            .globals
+            .iter()
+            .map(|g| crate::lir::GlobalDef {
+                init: g.init.clone(),
+                val: self.val_of_ty(g.ty),
+            })
+            .collect();
+        let mut host_effects = BTreeMap::new();
+        if !self.mir.host_effects.is_empty() {
+            for f in self.funcs.values() {
+                for b in &f.blocks {
+                    if let Term::Perform { label, .. } = &b.end.0 {
+                        if let Some(ops) = self.mir.host_effects.get(&label.effect) {
+                            host_effects.insert(label.clone(), ops.clone());
+                        }
+                    }
+                }
+            }
+        }
         Lir {
             version: 1,
             funcs: self.funcs,
@@ -2022,6 +2352,9 @@ impl<'a> LowerCtx<'a> {
             sigs: self.sigs,
             handlers: self.handlers,
             externs: self.externs,
+            globals,
+            host_effects,
+            trap_messages: BTreeMap::new(),
         }
     }
 }
@@ -2056,6 +2389,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
             }
         }
         M::Prim(_, args)
+        | M::Rt(_, args)
         | M::Construct(_, args)
         | M::Perform(_, _, args)
         | M::CallExtern(_, args)
@@ -2086,7 +2420,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
             }
         }
         M::Check(c) => collect_let_types(mir, c.pred, out),
-        M::Lit(_) | M::Var(_) | M::Ref(..) => {}
+        M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) => {}
     }
 }
 
@@ -2328,11 +2662,55 @@ impl FnBuilder<'_, '_, '_> {
         let res_val = self.ctx.val_of_ty(ty);
 
         match &expr.op {
+            M::Lit(lit @ (Literal::String(_) | Literal::Bytes(_))) => {
+                let obj = if matches!(lit, Literal::String(_)) {
+                    RtObj::String
+                } else {
+                    RtObj::Bytes
+                };
+                let val = self.ctx.ty_env.runtime_val(obj);
+                let dst = self.rf.fresh_val(val);
+                self.rf
+                    .emit(self.cur_b, vec![dst], RawOp::Lir(Op::AllocLit(lit.clone())), span);
+                Ok(Some(dst))
+            }
             M::Lit(lit) => {
                 let dst = self.rf.fresh_val(res_val);
                 self.rf
                     .emit(self.cur_b, vec![dst], RawOp::Lir(Op::Const(lit.clone())), span);
                 Ok(Some(dst))
+            }
+            M::GetGlobal(idx) => {
+                let g = self
+                    .ctx
+                    .mir
+                    .globals
+                    .get(*idx as usize)
+                    .ok_or_else(|| vec![format!("unknown global {idx}")])?;
+                let val = self.ctx.val_of_ty(g.ty);
+                let dst = self.rf.fresh_val(val);
+                self.rf
+                    .emit(self.cur_b, vec![dst], RawOp::Lir(Op::GetGlobal(*idx)), span);
+                Ok(Some(dst))
+            }
+            M::Rt(op, arg_es) => {
+                let Some(outs) = self.lower_rt_outs(*op, arg_es, ty, span, env)? else {
+                    return Ok(None);
+                };
+                match outs.len() {
+                    0 => {
+                        let dst = self.rf.fresh_val(Val::copy(Rep::Unit));
+                        self.rf.emit(
+                            self.cur_b,
+                            vec![dst],
+                            RawOp::Lir(Op::Const(Literal::Unit)),
+                            span,
+                        );
+                        Ok(Some(dst))
+                    }
+                    1 => Ok(Some(outs[0])),
+                    _ => self.lower_tuple_construct(res_val, outs, span),
+                }
             }
             M::Var(l) => match env.get(l) {
                 Some(&v) => Ok(Some(v)),
@@ -2363,9 +2741,7 @@ impl FnBuilder<'_, '_, '_> {
                 let mut free = BTreeSet::new();
                 collect_free_locals(self.ctx.mir, *body, &mut bound, &mut free);
                 if !free.is_empty() {
-                    return Err(vec![format!(
-                        "E_NATIVE_UNSUPPORTED: capturing closure over {free:?}"
-                    )]);
+                    return self.lower_capturing_lambda(params, *body, ty, &free, env, span);
                 }
                 let Ty::Fn(param_ts, ret_t, row) = &self.ctx.mir.types[ty.index()] else {
                     return Err(vec!["lambda must have Ty::Fn".into()]);
@@ -2474,8 +2850,19 @@ impl FnBuilder<'_, '_, '_> {
                     let Some(fn_v) = self.lower_expr(*callee_e, env)? else {
                         return Ok(None);
                     };
-                    let Rep::FnPtr(sig_id) = self.rf.vals[fn_v.index()].rep else {
-                        return Err(vec!["indirect call requires FnPtr".into()]);
+                    let callee_t = match self.rf.vals[fn_v.index()].rep {
+                        Rep::FnPtr(sig_id) => Target::Indirect(fn_v, sig_id),
+                        Rep::Ref(l) => match self.ctx.ty_env.layouts[l.index()].kind {
+                            LayoutKind::Runtime(RtObj::Closure(sig_id)) => {
+                                Target::Closure(fn_v, sig_id)
+                            }
+                            _ => return Err(vec!["indirect call requires a function value".into()]),
+                        },
+                        _ => return Err(vec!["indirect call requires a function value".into()]),
+                    };
+                    let (Target::Indirect(_, sig_id) | Target::Closure(_, sig_id)) = callee_t
+                    else {
+                        unreachable!()
                     };
                     let callee_sig = self.ctx.sigs[sig_id.index()].clone();
                     let takes_ev = callee_sig.params.first() == Some(&Val::copy(Rep::Evidence))
@@ -2498,7 +2885,7 @@ impl FnBuilder<'_, '_, '_> {
                         self.rf.terminate(
                             self.cur_b,
                             Term::Invoke {
-                                callee: Target::Indirect(fn_v, sig_id),
+                                callee: callee_t,
                                 args: arg_vs,
                                 ok: (ok_b, vec![]),
                                 abort: (ab_b, vec![]),
@@ -2513,7 +2900,7 @@ impl FnBuilder<'_, '_, '_> {
                         self.rf.emit(
                             self.cur_b,
                             vec![dst],
-                            RawOp::Lir(Op::Call(Target::Indirect(fn_v, sig_id), arg_vs)),
+                            RawOp::Lir(Op::Call(callee_t, arg_vs)),
                             span,
                         );
                         Ok(Some(dst))
@@ -2643,6 +3030,11 @@ impl FnBuilder<'_, '_, '_> {
                 }
                 let dst = self.rf.fresh_val(res_val);
                 match info.kind {
+                    LayoutKind::Runtime(_) => {
+                        return Err(vec![format!(
+                            "constructor {ctor_sym:?} cannot build a runtime object"
+                        )]);
+                    }
                     LayoutKind::Dual | LayoutKind::Pod => {
                         self.rf.emit(
                             self.cur_b,
@@ -2725,7 +3117,33 @@ impl FnBuilder<'_, '_, '_> {
                     Ok(Some(dst))
                 }
             }
-            M::Match(scrut_e, arms) => self.lower_match(*scrut_e, arms, res_val, span, env),
+            M::Match(scrut_e, arms) => {
+                // `match rt_op(..) { (a, b, ..) => body }` binds the runtime results
+                // directly (no tuple allocation, uniqueness evidence preserved).
+                if let [(Pattern::Tuple(pats), body)] = arms.as_slice() {
+                    let scrut = &self.ctx.mir.exprs[scrut_e.index()];
+                    if let M::Rt(op, rt_args) = &scrut.op {
+                        let n = rt_op_spec(*op).map_or(0, |sp| sp.results.len());
+                        if n >= 2
+                            && n == pats.len()
+                            && pats.iter().all(|p| matches!(p, Pattern::Bind(_) | Pattern::Wild))
+                        {
+                            let (op, rt_args, sty, sspan) = (*op, rt_args.clone(), scrut.ty, scrut.span);
+                            let Some(outs) = self.lower_rt_outs(op, &rt_args, sty, sspan, env)? else {
+                                return Ok(None);
+                            };
+                            let mut nenv = env.clone();
+                            for (p, v) in pats.iter().zip(outs) {
+                                if let Pattern::Bind(l) = p {
+                                    nenv.insert(*l, v);
+                                }
+                            }
+                            return self.lower_expr(*body, &nenv);
+                        }
+                    }
+                }
+                self.lower_match(*scrut_e, arms, res_val, span, env)
+            }
             M::Loop(loop_id, bindings, body) => {
                 let mut init_vs = Vec::with_capacity(bindings.len());
                 let mut param_vs = Vec::with_capacity(bindings.len());
@@ -2983,6 +3401,297 @@ impl FnBuilder<'_, '_, '_> {
                 Ok(Some(dst))
             }
             M::Handle(h) => self.lower_handle(e, h, res_val, span, env),
+        }
+    }
+
+    /// Capturing lambda: a fresh single-tag env layout (pointers first) bound
+    /// one-to-one to a synthesized thunk `(Borrowed Ref(env), params...) -> ret`,
+    /// packaged as the uniform closure value via `Op::MakeClosure`.
+    fn lower_capturing_lambda(
+        &mut self,
+        params: &[Local],
+        body: E,
+        ty: T,
+        free: &BTreeSet<Local>,
+        env: &BTreeMap<Local, V>,
+        span: SpanId,
+    ) -> Result<Option<V>, Vec<String>> {
+        let clo_val = self.ctx.val_of_ty(ty);
+        let clo = match clo_val.rep {
+            Rep::Ref(l) => l,
+            _ => return Err(vec![format!("lambda type {ty:?} has no closure representation")]),
+        };
+        let LayoutKind::Runtime(RtObj::Closure(csig_id)) = self.ctx.ty_env.layouts[clo.index()].kind
+        else {
+            return Err(vec![format!("lambda type {ty:?} has no closure representation")]);
+        };
+        let csig = self.ctx.sigs[csig_id.index()].clone();
+        let takes_ev = csig.params.len() == params.len() + 1;
+        let free: Vec<Local> = free.iter().copied().collect();
+        let mut cap_vs = Vec::with_capacity(free.len());
+        for l in &free {
+            let v = *env
+                .get(l)
+                .ok_or_else(|| vec![format!("unbound captured local {l:?}")])?;
+            let w = self.rf.vals[v.index()];
+            match w.rep {
+                Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
+                    return Err(vec![format!(
+                        "E_NATIVE_UNSUPPORTED: closure capture of {:?} value",
+                        w.rep
+                    )]);
+                }
+                Rep::Ref(k)
+                    if self.ctx.ty_env.layouts[k.index()].kind
+                        == LayoutKind::Runtime(RtObj::Dir) =>
+                {
+                    return Err(vec![
+                        "E_NATIVE_UNSUPPORTED: closure capture of a linear Dir capability".into(),
+                    ]);
+                }
+                _ => {}
+            }
+            let v = if w.mode == Mode::Borrowed {
+                let o = self.rf.fresh_val(Val::owned(w.rep));
+                self.rf.emit(self.cur_b, vec![o], RawOp::Lir(Op::Dup(v)), span);
+                o
+            } else {
+                v
+            };
+            cap_vs.push(v);
+        }
+        let fvals: Vec<Val> = cap_vs.iter().map(|v| self.rf.vals[v.index()]).collect();
+        let (env_l, m2l) = self
+            .ctx
+            .ty_env
+            .build_heap_layout_from_fields(&fvals, BTreeSet::from([0]));
+        let mut caps = cap_vs.clone();
+        for (mi, &li) in m2l.iter().enumerate() {
+            caps[li as usize] = cap_vs[mi];
+        }
+        let mut tparams = vec![Val::borrowed(Rep::Ref(env_l))];
+        tparams.extend(csig.params.iter().copied());
+        let mut tsig = Signature::normal(tparams.clone(), csig.result);
+        tsig.status = csig.status;
+        let tsid = self.ctx.alloc_sig(tsig);
+        let sym = self.ctx.synth_sym("closure");
+
+        let mut lrf = RawFun::new(tsid);
+        let e_ps: Vec<V> = tparams.iter().map(|&p| lrf.fresh_val(p)).collect();
+        let eb = lrf.new_block(e_ps.clone(), false);
+        let env_v = e_ps[0];
+        let ev_v = if takes_ev { Some(e_ps[1]) } else { None };
+        let mut lenv = BTreeMap::new();
+        for (i, &pl) in params.iter().enumerate() {
+            lenv.insert(pl, e_ps[1 + usize::from(takes_ev) + i]);
+        }
+        for (mi, l) in free.iter().enumerate() {
+            let li = m2l[mi];
+            let fv = self.ctx.ty_env.layouts[env_l.index()].fields[li as usize];
+            if fv.mode == Mode::Owned {
+                let b = lrf.fresh_val(Val::borrowed(fv.rep));
+                lrf.borrow_owners.insert(b, env_v);
+                lrf.emit(eb, vec![b], RawOp::Lir(Op::Field(env_v, li)), span);
+                let o = lrf.fresh_val(fv);
+                lrf.emit(eb, vec![o], RawOp::Lir(Op::Dup(b)), span);
+                lenv.insert(*l, o);
+            } else {
+                let c = lrf.fresh_val(fv);
+                lrf.emit(eb, vec![c], RawOp::Lir(Op::Field(env_v, li)), span);
+                lenv.insert(*l, c);
+            }
+        }
+        let mut lb = FnBuilder {
+            ctx: self.ctx,
+            rf: &mut lrf,
+            cur_b: eb,
+            cur_ev: ev_v,
+            abort_stack: Vec::new(),
+            loop_stack: Vec::new(),
+            tail_clause: None,
+            errors: Vec::new(),
+        };
+        if let Some(rv) = lb.lower_expr(body, &lenv)? {
+            let end_b = lb.cur_b;
+            let bspan = lb.ctx.mir.exprs[body.index()].span;
+            lb.rf.terminate(end_b, Term::Return(rv), bspan);
+        }
+        if !lb.errors.is_empty() {
+            return Err(lb.errors);
+        }
+        let fun = self.ctx.finalize_raw_fun(lrf)?;
+        self.ctx.funcs.insert(sym.clone(), fun);
+
+        let dst = self.rf.fresh_val(Val::owned(Rep::Ref(clo)));
+        self.rf.emit(
+            self.cur_b,
+            vec![dst],
+            RawOp::Lir(Op::MakeClosure {
+                clo,
+                env: env_l,
+                code: sym,
+                caps,
+            }),
+            span,
+        );
+        Ok(Some(dst))
+    }
+
+    /// Lower `M::Rt(op, args)` (expression type `ty`) to its runtime results,
+    /// adapting operands and results between Mir representations and the
+    /// runtime spec: `Val` slots box scalars / references and unbox into the
+    /// Mir type (scalars via `ValTo*`, references via a checked descriptor).
+    fn lower_rt_outs(
+        &mut self,
+        op: RtOp,
+        arg_es: &[E],
+        ty: T,
+        span: SpanId,
+        env: &BTreeMap<Local, V>,
+    ) -> Result<Option<Vec<V>>, Vec<String>> {
+        let spec = rt_op_spec(op).ok_or_else(|| vec![format!("ill-formed runtime op {op:?}")])?;
+        let mut lowered = Vec::with_capacity(arg_es.len());
+        for &ae in arg_es {
+            let Some(av) = self.lower_expr(ae, env)? else {
+                return Ok(None);
+            };
+            lowered.push(av);
+        }
+        // Adapt after all operands are evaluated so a borrow never spans
+        // the evaluation of a later operand.
+        let mut arg_vs = Vec::with_capacity(lowered.len());
+        for (i, av) in lowered.into_iter().enumerate() {
+            let (t, m) = spec.params[i];
+            let want = self.ctx.rt_val(t, m)?;
+            arg_vs.push(self.rt_coerce_arg(av, want, span)?);
+        }
+        let mut outs = Vec::with_capacity(spec.results.len());
+        for &(t, m) in &spec.results {
+            let w = self.ctx.rt_val(t, m)?;
+            outs.push(self.rf.fresh_val(w));
+        }
+        self.rf
+            .emit(self.cur_b, outs.clone(), RawOp::Lir(Op::RtCall(op, arg_vs)), span);
+        let wants: Vec<Val> = match outs.len() {
+            0 => vec![],
+            1 => vec![self.ctx.val_of_ty(ty)],
+            n => match &self.ctx.mir.types[ty.index()] {
+                Ty::Tuple(ts) if ts.len() == n => ts.iter().map(|t| self.ctx.val_of_ty(*t)).collect(),
+                _ => {
+                    return Err(vec![format!(
+                        "runtime op {op:?} has {n} results but its expression type is not a {n}-tuple"
+                    )])
+                }
+            },
+        };
+        let mut res = Vec::with_capacity(outs.len());
+        for (v, want) in outs.into_iter().zip(wants) {
+            res.push(self.rt_coerce_result(v, want, span)?);
+        }
+        Ok(Some(res))
+    }
+
+    /// Adapt an operand to a runtime-op parameter: box into an erased `KtValue`
+    /// for `Val` slots, then match the slot's mode (`Borrow` an owned value for
+    /// a borrowed slot, `Dup` a borrowed value for an owned one).
+    fn rt_coerce_arg(&mut self, v: V, want: Val, span: SpanId) -> Result<V, Vec<String>> {
+        let boxed = self.rt_box_arg(v, want, span)?;
+        let have = self.rf.vals[boxed.index()];
+        if have.rep != want.rep || have.mode == want.mode || want.mode == Mode::Copy {
+            return Ok(boxed);
+        }
+        match (have.mode, want.mode) {
+            (Mode::Owned, Mode::Borrowed) => {
+                let bv = self.rf.fresh_val(Val::borrowed(have.rep));
+                self.rf.borrow_owners.insert(bv, boxed);
+                self.rf.emit(self.cur_b, vec![bv], RawOp::Lir(Op::Borrow(boxed)), span);
+                Ok(bv)
+            }
+            (Mode::Borrowed, Mode::Owned) => {
+                let ov = self.rf.fresh_val(Val::owned(have.rep));
+                self.rf.emit(self.cur_b, vec![ov], RawOp::Lir(Op::Dup(boxed)), span);
+                Ok(ov)
+            }
+            _ => Ok(boxed),
+        }
+    }
+
+    /// Box an operand into an erased `KtValue` when the runtime slot is `Val`.
+    fn rt_box_arg(&mut self, v: V, want: Val, span: SpanId) -> Result<V, Vec<String>> {
+        let have = self.rf.vals[v.index()];
+        if want.rep != Rep::Erased || have.rep == Rep::Erased {
+            return Ok(v);
+        }
+        let out = self.rf.fresh_val(Val::owned(Rep::Erased));
+        let op = match have.rep {
+            Rep::I64 => Op::RtCall(RtOp::ValOfI64, vec![v]),
+            Rep::F64 => Op::RtCall(RtOp::ValOfF64, vec![v]),
+            Rep::Unit => Op::RtCall(RtOp::ValOfUnit, vec![]),
+            Rep::Ref(k) if self.ctx.ty_env.layouts[k.index()].kind != LayoutKind::Runtime(RtObj::Dir) => {
+                let owned = if have.mode == Mode::Owned {
+                    v
+                } else {
+                    let ov = self.rf.fresh_val(Val::owned(have.rep));
+                    self.rf.emit(self.cur_b, vec![ov], RawOp::Lir(Op::Dup(v)), span);
+                    ov
+                };
+                Op::Box(k, owned)
+            }
+            r => {
+                return Err(vec![format!(
+                    "E_NATIVE_UNSUPPORTED: {r:?} cannot be passed as an erased runtime value"
+                )])
+            }
+        };
+        self.rf.emit(self.cur_b, vec![out], RawOp::Lir(op), span);
+        Ok(out)
+    }
+
+    /// Unbox an erased runtime result into the Mir representation `want`
+    /// (traps with `TrapCode::Conversion` on a tag or descriptor mismatch).
+    fn rt_coerce_result(&mut self, v: V, want: Val, span: SpanId) -> Result<V, Vec<String>> {
+        let have = self.rf.vals[v.index()];
+        if have.rep != Rep::Erased || want.rep == Rep::Erased {
+            return Ok(v);
+        }
+        match want.rep {
+            Rep::I64 | Rep::F64 => {
+                let op = if want.rep == Rep::I64 { RtOp::ValToI64 } else { RtOp::ValToF64 };
+                let out = self.rf.fresh_val(Val::copy(want.rep));
+                self.rf
+                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::RtCall(op, vec![v])), span);
+                Ok(out)
+            }
+            Rep::Unit => {
+                let out = self.rf.fresh_val(Val::copy(Rep::Unit));
+                self.rf
+                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::Const(Literal::Unit)), span);
+                Ok(out)
+            }
+            Rep::Ref(k) if self.ctx.ty_env.layouts[k.index()].kind != LayoutKind::Runtime(RtObj::Dir) => {
+                let ok_g = self.rf.new_block(vec![], false);
+                let bad_g = self.rf.new_block(vec![], true);
+                self.rf
+                    .terminate(bad_g, Term::Trap(TrapCode::Conversion, span), span);
+                self.rf.terminate(
+                    self.cur_b,
+                    Term::GuardDescriptor {
+                        value: v,
+                        layout: k,
+                        matched: (ok_g, vec![]),
+                        unmatched: (bad_g, vec![]),
+                    },
+                    span,
+                );
+                self.cur_b = ok_g;
+                let out = self.rf.fresh_val(Val::owned(Rep::Ref(k)));
+                self.rf
+                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::Unbox(k, v)), span);
+                Ok(out)
+            }
+            r => Err(vec![format!(
+                "E_NATIVE_UNSUPPORTED: an erased runtime value cannot be unboxed to {r:?}"
+            )]),
         }
     }
 
@@ -4315,15 +5024,16 @@ fn prune_unreachable(rf: &mut RawFun) {
 }
 
 fn remap_target_uses(t: &mut Target, m: &BTreeMap<V, V>) {
-    if let Target::Indirect(v, _) = t {
+    if let Target::Indirect(v, _) | Target::Closure(v, _) = t {
         *v = m[v];
     }
 }
 
 fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
-        Op::Const(_) | Op::FnRef(_) => {}
-        Op::Pure(_, vs) | Op::Pack(_, vs) => {
+        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
+        Op::SetGlobal(_, v) => *v = m[v],
+        Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) | Op::MakeClosure { caps: vs, .. } => {
             for v in vs {
                 *v = m[v];
             }
@@ -4476,8 +5186,11 @@ fn raw_op_uses(op: &RawOp) -> Vec<V> {
 
 fn lir_op_uses(o: &Op) -> Vec<V> {
     match o {
-        Op::Const(_) | Op::FnRef(_) => vec![],
-        Op::Pure(_, vs) | Op::Pack(_, vs) => vs.clone(),
+        Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
+        Op::SetGlobal(_, v) => vec![*v],
+        Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) | Op::MakeClosure { caps: vs, .. } => {
+            vs.clone()
+        }
         Op::AllocTag(_, _, kvs) => kvs.iter().map(|(_, v)| *v).collect(),
         Op::Field(v, _)
         | Op::Box(_, v)
@@ -4538,7 +5251,7 @@ fn lir_op_uses(o: &Op) -> Vec<V> {
         }
         Op::Call(t, vs) => {
             let mut u = Vec::new();
-            if let Target::Indirect(v, _) = t {
+            if let Target::Indirect(v, _) | Target::Closure(v, _) = t {
                 u.push(*v);
             }
             u.extend(vs.iter().copied());
@@ -4554,7 +5267,7 @@ fn lir_term_uses(t: &Term) -> Vec<V> {
         Term::GuardDescriptor { value, .. } => vec![*value],
         Term::Invoke { callee, args, .. } | Term::TailCall(callee, args) => {
             let mut v = Vec::new();
-            if let Target::Indirect(fv, _) = callee {
+            if let Target::Indirect(fv, _) | Target::Closure(fv, _) = callee {
                 v.push(*fv);
             }
             v.extend(args.iter().copied());
@@ -4916,6 +5629,23 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
             Op::TapeFold { value, .. } => {
                 set.insert(*value);
             }
+            Op::MakeClosure { env, caps, .. } => {
+                let d = &layouts[env.index()];
+                for (&v, w) in caps.iter().zip(&d.fields) {
+                    if w.mode == Mode::Owned {
+                        set.insert(v);
+                    }
+                }
+            }
+            Op::RtCall(rop, vs) => {
+                if let Some(spec) = rt_op_spec(*rop) {
+                    for (&v, &(_, m)) in vs.iter().zip(&spec.params) {
+                        if m == Mode::Owned {
+                            set.insert(v);
+                        }
+                    }
+                }
+            }
             _ => {}
         },
     }
@@ -4940,7 +5670,7 @@ fn target_sig_lookup(
             .or_else(|| funcs.get(sym).map(|f| sigs[f.sig.index()].clone())),
         Target::Extern(sym) => externs.get(sym).map(|s| sigs[s.index()].clone()),
         Target::Prim(p) => primitive(*p).map(|pr| pr.sig),
-        Target::Indirect(_, sid) => sigs.get(sid.index()).cloned(),
+        Target::Indirect(_, sid) | Target::Closure(_, sid) => sigs.get(sid.index()).cloned(),
     }
 }
 
@@ -5203,6 +5933,10 @@ fn insert_perceus_rc(
                 if !is_cold_trap_block(&blocks, abort.0) {
                     live_after_call.extend(&live_in[abort.0.index()]);
                     live_after_call.extend(&abort.1);
+                }
+                // The closure cell stays alive across the call; successors drop it.
+                if let Target::Closure(c, _) = callee {
+                    live_after_call.insert(*c);
                 }
                 rewrite_call_args_owned(
                     args,
@@ -5848,16 +6582,65 @@ fn rewrite_consuming_op_operands(
         }
         Op::Call(target, args) => {
             let callee_sig = target_sig_lookup(target, sigs, def_sigs, funcs, externs);
+            // A closure callee is borrowed for the call: arguments may not consume it.
+            let mut live_ext;
+            let live = if let Target::Closure(c, _) = target {
+                live_ext = live_after.clone();
+                live_ext.insert(*c);
+                &live_ext
+            } else {
+                live_after
+            };
             rewrite_call_args_owned(
                 args,
                 callee_sig.as_ref(),
                 vals,
                 owned,
-                live_after,
+                live,
                 borrow_owners,
                 span,
                 out,
             );
+        }
+        Op::MakeClosure { caps, .. } => {
+            let len = caps.len();
+            for i in 0..len {
+                let rest: Vec<V> = caps[i + 1..].to_vec();
+                consume_or_dup_single(
+                    &mut caps[i],
+                    &rest,
+                    vals,
+                    owned,
+                    live_after,
+                    borrow_owners,
+                    span,
+                    out,
+                );
+            }
+        }
+        Op::RtCall(rop, args) => {
+            if let Some(spec) = rt_op_spec(*rop) {
+                let pseudo = Signature::normal(
+                    spec.params
+                        .iter()
+                        .map(|&(_, m)| Val { rep: Rep::Unit, mode: m })
+                        .collect(),
+                    Val::copy(Rep::Unit),
+                );
+                rewrite_call_args_owned(
+                    args,
+                    Some(&pseudo),
+                    vals,
+                    owned,
+                    live_after,
+                    borrow_owners,
+                    span,
+                    out,
+                );
+            }
+        }
+        Op::SetGlobal(..) => {
+            // Never produced by MIR lowering (globals are initialized by their init defs).
         }
         _ => {}
     }
@@ -6195,6 +6978,9 @@ mod tests {
             for x in mir.externs.values() {
                 mark_ty(&mir, x.sig.ty, &mut used);
             }
+            for g in &mir.globals {
+                mark_ty(&mir, g.ty, &mut used);
+            }
             for a in mir.adts.values() {
                 for v in &a.variants {
                     for &ft in &v.fields {
@@ -6229,6 +7015,13 @@ mod tests {
             for ty in &mut new_types {
                 match ty {
                     Ty::Tuple(ts) => ts.iter_mut().for_each(|t| remap_t(t, &remap)),
+                    Ty::App(_, args) => {
+                        for a in args {
+                            if let Arg::Type(t) = a {
+                                remap_t(t, &remap);
+                            }
+                        }
+                    }
                     Ty::Fn(ps, r, _) => {
                         ps.iter_mut().for_each(|t| remap_t(t, &remap));
                         remap_t(r, &remap);
@@ -6250,6 +7043,9 @@ mod tests {
             }
             for x in mir.externs.values_mut() {
                 remap_t(&mut x.sig.ty, &remap);
+            }
+            for g in &mut mir.globals {
+                remap_t(&mut g.ty, &remap);
             }
             for a in mir.adts.values_mut() {
                 for v in &mut a.variants {
@@ -8648,5 +9444,803 @@ mod tests {
         let (allocs, _reuses, _frees, live) = parse_stats(&stderr);
         assert_eq!(allocs, 0, "Dup/Mask/Tail handle must perform 0 heap allocations");
         assert_eq!(live, 0);
+    }
+
+    // =========================================================================
+    // Wave 2b-3A gates: closures, per-KtCtx globals, runtime objects, host
+    // effects, the stack guard, `--stats` and bindgen, all through
+    // `emit_c11_with_config` and clang ASan/UBSan (UB is fatal).
+    // =========================================================================
+    use crate::c_emit_v2::{emit_c11_with_config, EmitConfig};
+    use crate::lir::{KeyKind, RtOp, ValTag};
+    use std::path::Path;
+
+    const GATE_CFLAGS: &[&str] = &[
+        "-std=c11",
+        "-O2",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+
+    fn gate_lir(name: &str, mir: &Mir) -> Lir {
+        verify_mir(mir).unwrap_or_else(|e| panic!("{name}: verify_mir failed: {e:?}"));
+        let lir = lower_mir_to_lir(mir).unwrap_or_else(|e| panic!("{name}: lower_mir_to_lir failed: {e:?}"));
+        verify_lir_for_emission(&lir).unwrap_or_else(|e| panic!("{name}: verify_lir_for_emission failed: {e:?}"));
+        lir
+    }
+
+    fn gate_cfg(mode: EmitMode, stats: bool) -> EmitConfig {
+        let mut cfg = EmitConfig::new(mode);
+        cfg.stats = stats;
+        cfg
+    }
+
+    /// Build generated C (strict warnings, ASan + UBSan) plus the runtime and
+    /// `extra` files (`.c` files are compiled; others, e.g. headers, are only written).
+    fn gate_build(name: &str, c_code: &str, extra: &[(&str, &str)], cflags: &[&str]) -> PathBuf {
+        let dir = test_tmp_dir(name);
+        let rt = runtime_dir();
+        let gen_c = dir.join("gen.c");
+        std::fs::write(&gen_c, c_code).expect("write gen.c");
+        let gen_o = dir.join("gen.o");
+        let out = Command::new("clang")
+            .arg("-c")
+            .args(GATE_CFLAGS)
+            .args(["-Wpedantic", "-Wshadow", "-Wmisleading-indentation"])
+            .args(cflags)
+            .arg("-I")
+            .arg(&rt)
+            .arg(&gen_c)
+            .arg("-o")
+            .arg(&gen_o)
+            .output()
+            .expect("run clang -c");
+        assert!(
+            out.status.success(),
+            "{name}: clang failed on generated C:\n{}\n--- C CODE ---\n{c_code}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bin = dir.join("prog");
+        let mut cmd = Command::new("clang");
+        cmd.args(GATE_CFLAGS)
+            .args(cflags)
+            .arg("-I")
+            .arg(&rt)
+            .arg("-I")
+            .arg(&dir)
+            .arg(&gen_o)
+            .arg(rt.join("runtime_v2.c"));
+        for (fname, src) in extra {
+            let p = dir.join(fname);
+            std::fs::write(&p, src).expect("write extra file");
+            if fname.ends_with(".c") {
+                cmd.arg(p);
+            }
+        }
+        let out = cmd.arg("-o").arg(&bin).output().expect("run clang link");
+        assert!(out.status.success(), "{name}: link failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        bin
+    }
+
+    fn gate_run(bin: &Path) -> (i32, String, String) {
+        let out = Command::new(bin).output().expect("run binary");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn assert_no_sanitizer_reports(name: &str, stderr: &str) {
+        assert!(
+            !stderr.contains("runtime error") && !stderr.contains("AddressSanitizer"),
+            "{name}: sanitizer report:\n{stderr}"
+        );
+    }
+
+    /// Parse a `STATS label=<label> k=v ...` line from stdout.
+    fn stats_of(stdout: &str, label: &str) -> BTreeMap<String, u64> {
+        let pre = format!("STATS label={label} ");
+        let line = stdout
+            .lines()
+            .find(|l| l.starts_with(&pre))
+            .unwrap_or_else(|| panic!("missing `{pre}` line in stdout:\n{stdout}"));
+        line[pre.len()..]
+            .split_whitespace()
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').expect("k=v");
+                (k.to_string(), v.parse().expect("u64 stat"))
+            })
+            .collect()
+    }
+
+    fn rt(b: &MirBuilder, ty: T, op: RtOp, args: Vec<E>) -> E {
+        b.expr(ty, M::Rt(op, args))
+    }
+
+    fn str_lit(b: &MirBuilder, t_str: T, s: &str) -> E {
+        b.expr(t_str, M::Lit(Literal::String(s.into())))
+    }
+
+    fn println_int(b: &MirBuilder, t_str: T, e: E) -> E {
+        let shown = rt(b, t_str, RtOp::ShowInt, vec![e]);
+        rt(b, b.t_unit, RtOp::HostPrintln, vec![shown])
+    }
+
+    /// `first; then` (as `let _ = first in then`).
+    fn seq(b: &MirBuilder, ty: T, first: E, then: E) -> E {
+        let l = b.fresh_local();
+        b.let_(ty, l, first, then)
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 1: a closure with an owned heap capture is called indirectly (through
+    // a higher-order function and directly) and dropped with 0 leaks.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_1_closure_owned_heap_capture_indirect_call_and_drop() {
+        let b = MirBuilder::new();
+        let t_str = b.adt_ty("String");
+        let t_clo = b.fn_ty(vec![b.t_i64], b.t_i64, vec![]);
+
+        // apply(f, x) = f(x)
+        let (f_l, x_l) = (b.fresh_local(), b.fresh_local());
+        let call_f = b.expr(b.t_i64, M::Call(b.var(t_clo, f_l), vec![b.var(b.t_i64, x_l)]));
+        let t_apply = b.fn_ty(vec![t_clo, b.t_i64], b.t_i64, vec![]);
+        b.def_fn("apply", t_apply, vec![f_l, x_l], call_f);
+
+        // main() = let s = "hello"; let f = \y -> y + byte_len(s); println(apply(f, 1) + f(10))
+        let (s_l, g_l, y_l, a_l) = (b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let len_s = rt(&b, b.t_i64, RtOp::StrByteLen, vec![b.var(t_str, s_l)]);
+        let lam_body = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, y_l), len_s]);
+        let lam = b.expr(t_clo, M::Lambda(vec![y_l], lam_body));
+        let via_apply =
+            b.call_direct("apply", t_apply, b.t_i64, vec![], vec![b.var(t_clo, g_l), b.lit_i64(1)]);
+        let direct = b.expr(b.t_i64, M::Call(b.var(t_clo, g_l), vec![b.lit_i64(10)]));
+        let sum = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, a_l), direct]);
+        let body = println_int(&b, t_str, sum);
+        let body = b.let_(b.t_unit, a_l, via_apply, body);
+        let body = b.let_(b.t_unit, g_l, lam, body);
+        let body = b.let_(b.t_unit, s_l, str_lit(&b, t_str, "hello"), body);
+        let t_main = b.fn_ty(vec![], b.t_unit, vec![]);
+        b.def_fn("main", t_main, vec![], body);
+
+        let lir = gate_lir("gate1", &b.finish());
+        let owned_caps = lir.funcs.values().any(|f| {
+            f.blocks.iter().any(|bl| {
+                bl.insts.iter().any(|(_, op, _)| {
+                    matches!(op, Op::MakeClosure { caps, .. }
+                        if caps.iter().any(|c| matches!(f.vals[c.index()].rep, Rep::Ref(_))))
+                })
+            })
+        });
+        assert!(owned_caps, "closure must capture the String by owned reference");
+        let c_code =
+            emit_c11_with_config(&lir, &[], &gate_cfg(EmitMode::Exe { entry: sym("main") }, true)).unwrap();
+        assert!(c_code.contains("kt_clo_call_"), "indirect closure dispatch expected");
+        let bin = gate_build("gate1_closure", &c_code, &[], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        assert_no_sanitizer_reports("gate1", &err);
+        assert_eq!(out.lines().next(), Some("21"), "stdout:\n{out}");
+        let st = stats_of(&out, "exit");
+        assert!(st["allocs"] >= 2, "string + closure env must be heap objects: {st:?}");
+        assert_eq!(st["live_bytes"], 0, "closure and its capture must be freed: {st:?}");
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 2: per-KtCtx globals are lazily initialised and isolated across two
+    // contexts in `--shared` mode (free / trap one, the other is untouched).
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_2_shared_globals_isolated_across_contexts() {
+        let b = MirBuilder::new();
+        let t_dict = b.adt_ty("Dict");
+        let t_ord = b.adt_ty("Ord");
+        let t_val = b.adt_ty("Value");
+        let t_pair = b.ty(Ty::Tuple(vec![b.t_bool, t_val]));
+
+        // init_table() = DictPut(DictPut(DictNew(OrdNew(Int)), 1, 100), 2, 200)
+        let o_l = b.fresh_local();
+        let d0 = rt(&b, t_dict, RtOp::DictNew(ValTag::Int, ValTag::Int), vec![b.var(t_ord, o_l)]);
+        let d1 = rt(&b, t_dict, RtOp::DictPut, vec![d0, b.lit_i64(1), b.lit_i64(100)]);
+        let d2 = rt(&b, t_dict, RtOp::DictPut, vec![d1, b.lit_i64(2), b.lit_i64(200)]);
+        let init_body = b.let_(t_dict, o_l, rt(&b, t_ord, RtOp::OrdNew(KeyKind::Int), vec![]), d2);
+        let t_init = b.fn_ty(vec![], t_dict, vec![]);
+        b.def_fn("init_table", t_init, vec![], init_body);
+        b.inner.borrow_mut().mir.globals.push(crate::mir::GlobalDef { init: sym("init_table"), ty: t_dict });
+
+        // lookup(k) = match DictGet(TABLE, k) { (found, v) => if found { ValToI64(v) } else { -1 } }
+        let (k_l, f_l, v_l) = (b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let get = rt(&b, t_pair, RtOp::DictGet, vec![b.expr(t_dict, M::GetGlobal(0)), b.var(b.t_i64, k_l)]);
+        let unboxed = rt(&b, b.t_i64, RtOp::ValToI64, vec![b.var(t_val, v_l)]);
+        let pick = b.if_(b.t_i64, b.var(b.t_bool, f_l), unboxed, b.lit_i64(-1));
+        let body = b.expr(
+            b.t_i64,
+            M::Match(get, vec![(Pattern::Tuple(vec![Pattern::Bind(f_l), Pattern::Bind(v_l)]), pick)]),
+        );
+        let t_lookup = b.fn_ty(vec![b.t_i64], b.t_i64, vec![]);
+        b.def_fn("lookup", t_lookup, vec![k_l], body);
+
+        // must_lookup(k) = match DictGet(TABLE, k) { (_, v) => ValToI64(v) }  (traps on a miss)
+        let (k2_l, v2_l) = (b.fresh_local(), b.fresh_local());
+        let get2 = rt(&b, t_pair, RtOp::DictGet, vec![b.expr(t_dict, M::GetGlobal(0)), b.var(b.t_i64, k2_l)]);
+        let unboxed2 = rt(&b, b.t_i64, RtOp::ValToI64, vec![b.var(t_val, v2_l)]);
+        let body2 = b.expr(
+            b.t_i64,
+            M::Match(get2, vec![(Pattern::Tuple(vec![Pattern::Wild, Pattern::Bind(v2_l)]), unboxed2)]),
+        );
+        b.def_fn("must_lookup", t_lookup, vec![k2_l], body2);
+
+        let lir = gate_lir("gate2", &b.finish());
+        assert_eq!(lir.globals.len(), 1);
+        let exports = [sym("lookup"), sym("must_lookup")];
+        let c_code = emit_c11_with_config(&lir, &exports, &gate_cfg(EmitMode::Shared, false)).unwrap();
+        assert!(c_code.contains("kt_init_program_globals"));
+        let driver = r#"
+#include <stdio.h>
+#include <string.h>
+#include "runtime_v2.h"
+extern int32_t kt_export_lookup(KtCtx *, int64_t, int64_t *);
+extern int32_t kt_export_must_lookup(KtCtx *, int64_t, int64_t *);
+int main(void) {
+    KtCtx *a = kt_ctx_new(), *b = kt_ctx_new();
+    int64_t r = 0;
+    if (!a || !b) return 2;
+    kt_ctx_set_stats_enabled(a, 1);
+    kt_ctx_set_stats_enabled(b, 1);
+    if (kt_export_lookup(a, 1, &r) != K_OK || r != 100) return 10;
+    if (kt_stats(b).allocations != 0) return 11; /* b not initialised by a's call */
+    if (kt_export_lookup(b, 2, &r) != K_OK || r != 200) return 12;
+    if (kt_stats(b).allocations == 0) return 13; /* b built its own table */
+    if (kt_export_lookup(a, 3, &r) != K_OK || r != -1) return 14;
+    /* Trap in a: a is poisoned, b is untouched. */
+    if (kt_export_must_lookup(a, 9, &r) != K_TRAP) return 15;
+    {
+        uint32_t code = 0, span = 0; const char *msg = NULL;
+        kt_ctx_error(a, &code, &span, &msg);
+        if (!msg || strstr(msg, "conversion") == NULL) return 16;
+    }
+    if (kt_export_must_lookup(b, 1, &r) != K_OK || r != 100) return 17;
+    kt_ctx_free(a); /* frees a's globals; b's table must survive (ASan checks) */
+    if (kt_export_lookup(b, 1, &r) != K_OK || r != 100) return 18;
+    if (kt_export_lookup(b, 2, &r) != K_OK || r != 200) return 19;
+    kt_ctx_free(b);
+    puts("GLOBALS_ISOLATED");
+    return 0;
+}
+"#;
+        let bin = gate_build("gate2_globals", &c_code, &[("driver.c", driver)], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_no_sanitizer_reports("gate2", &err);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("GLOBALS_ISOLATED"));
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 3: nested `grid[i][j] = v` on `Array[Array[F64]]`: 0 fresh
+    // allocations while the grid is unique; copy-on-write when it is aliased.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_3_unique_nested_grid_update_zero_alloc_and_cow_when_aliased() {
+        let b = MirBuilder::new();
+        let t_str = b.adt_ty("String");
+        let t_row = b.adt_ty("ArrayF64");
+        let t_grid = b.adt_ty("ArrayVal");
+        let t_take = b.ty(Ty::Tuple(vec![t_grid, t_row]));
+
+        // make_row() = [0.0, 0.0, 0.0]
+        let mut row = rt(&b, t_row, RtOp::ArrayNewF64, vec![]);
+        for _ in 0..3 {
+            row = rt(&b, t_row, RtOp::ArrayPushF64, vec![row, b.lit_f64(0.0)]);
+        }
+        let t_mk_row = b.fn_ty(vec![], t_row, vec![]);
+        b.def_fn("make_row", t_mk_row, vec![], row);
+
+        // make_grid() = [make_row(), make_row(), make_row()]  (rows box into KtValues)
+        let mut grid = rt(&b, t_grid, RtOp::ArrayNewVal, vec![]);
+        for _ in 0..3 {
+            let r = b.call_direct("make_row", t_mk_row, t_row, vec![], vec![]);
+            grid = rt(&b, t_grid, RtOp::ArrayPushVal, vec![grid, r]);
+        }
+        let t_mk_grid = b.fn_ty(vec![], t_grid, vec![]);
+        b.def_fn("make_grid", t_mk_grid, vec![], grid);
+
+        // set2(g, i, j, v) = match take_slot(ensure_unique(g), i) { (g1, row) => put_slot(g1, i, row.set(j, v)) }
+        let (g_l, i_l, j_l, v_l, g1_l, row_l) = (
+            b.fresh_local(),
+            b.fresh_local(),
+            b.fresh_local(),
+            b.fresh_local(),
+            b.fresh_local(),
+            b.fresh_local(),
+        );
+        let uniq = rt(&b, t_grid, RtOp::ArrayEnsureUniqueVal, vec![b.var(t_grid, g_l)]);
+        let take = rt(&b, t_take, RtOp::ArrayTakeSlotVal, vec![uniq, b.var(b.t_i64, i_l)]);
+        let set_row = rt(
+            &b,
+            t_row,
+            RtOp::ArraySetF64,
+            vec![b.var(t_row, row_l), b.var(b.t_i64, j_l), b.var(b.t_f64, v_l)],
+        );
+        let put = rt(&b, t_grid, RtOp::ArrayPutSlotVal, vec![b.var(t_grid, g1_l), b.var(b.t_i64, i_l), set_row]);
+        let set2_body = b.expr(
+            t_grid,
+            M::Match(take, vec![(Pattern::Tuple(vec![Pattern::Bind(g1_l), Pattern::Bind(row_l)]), put)]),
+        );
+        let t_set2 = b.fn_ty(vec![t_grid, b.t_i64, b.t_i64, b.t_f64], t_grid, vec![]);
+        b.def_fn("set2", t_set2, vec![g_l, i_l, j_l, v_l], set2_body);
+
+        // get2(g, i, j) = (g[i] : ArrayF64)[j] as Int
+        let (gg_l, gi_l, gj_l) = (b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let row_v = rt(&b, t_row, RtOp::ArrayGetVal, vec![b.var(t_grid, gg_l), b.var(b.t_i64, gi_l)]);
+        let x = rt(&b, b.t_f64, RtOp::ArrayGetF64, vec![row_v, b.var(b.t_i64, gj_l)]);
+        let xi = rt(&b, b.t_i64, RtOp::F64ToI64, vec![x]);
+        let t_get2 = b.fn_ty(vec![t_grid, b.t_i64, b.t_i64], b.t_i64, vec![]);
+        b.def_fn("get2", t_get2, vec![gg_l, gi_l, gj_l], xi);
+
+        // main
+        let (lu_l, la_l, g0_l, gu_l, ga_l) =
+            (b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let set2 = |g: E, i: i64, j: i64, v: f64| {
+            b.call_direct("set2", t_set2, t_grid, vec![], vec![g, b.lit_i64(i), b.lit_i64(j), b.lit_f64(v)])
+        };
+        let get2 = |g: Local, i: i64, j: i64| {
+            b.call_direct("get2", t_get2, b.t_i64, vec![], vec![b.var(t_grid, g), b.lit_i64(i), b.lit_i64(j)])
+        };
+        let s1 = set2(b.var(t_grid, g0_l), 0, 0, 1.0);
+        let s2 = set2(s1, 1, 2, 2.0);
+        let unique_chain = set2(s2, 2, 1, 3.0);
+        let aliased = set2(b.var(t_grid, gu_l), 0, 0, 9.0);
+        let tail = println_int(&b, t_str, get2(gu_l, 0, 0));
+        let tail = seq(&b, b.t_unit, println_int(&b, t_str, get2(ga_l, 0, 0)), tail);
+        let tail = seq(&b, b.t_unit, println_int(&b, t_str, get2(ga_l, 1, 2)), tail);
+        let tail = seq(&b, b.t_unit, println_int(&b, t_str, get2(gu_l, 2, 1)), tail);
+        let report_a = rt(&b, b.t_unit, RtOp::HostBenchReportStats, vec![b.var(t_str, la_l)]);
+        let tail = seq(&b, b.t_unit, report_a, tail);
+        let tail = b.let_(b.t_unit, ga_l, aliased, tail);
+        let tail = seq(&b, b.t_unit, rt(&b, b.t_unit, RtOp::HostBenchResetStats, vec![]), tail);
+        let report_u = rt(&b, b.t_unit, RtOp::HostBenchReportStats, vec![b.var(t_str, lu_l)]);
+        let tail = seq(&b, b.t_unit, report_u, tail);
+        let tail = b.let_(b.t_unit, gu_l, unique_chain, tail);
+        let tail = seq(&b, b.t_unit, rt(&b, b.t_unit, RtOp::HostBenchResetStats, vec![]), tail);
+        let mk = b.call_direct("make_grid", t_mk_grid, t_grid, vec![], vec![]);
+        let tail = b.let_(b.t_unit, g0_l, mk, tail);
+        let tail = b.let_(b.t_unit, la_l, str_lit(&b, t_str, "aliased"), tail);
+        let tail = b.let_(b.t_unit, lu_l, str_lit(&b, t_str, "unique"), tail);
+        let t_main = b.fn_ty(vec![], b.t_unit, vec![]);
+        b.def_fn("main", t_main, vec![], tail);
+
+        let lir = gate_lir("gate3", &b.finish());
+        let c_code =
+            emit_c11_with_config(&lir, &[], &gate_cfg(EmitMode::Exe { entry: sym("main") }, true)).unwrap();
+        let bin = gate_build("gate3_grid", &c_code, &[], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        assert_no_sanitizer_reports("gate3", &err);
+        let st_u = stats_of(&out, "unique");
+        assert_eq!(st_u["allocs"], 0, "unique nested update must not allocate: {st_u:?}\n{out}");
+        let st_a = stats_of(&out, "aliased");
+        assert!(st_a["allocs"] >= 2, "aliased update must copy the grid and the row: {st_a:?}\n{out}");
+        let vals: Vec<&str> = out.lines().filter(|l| !l.starts_with("STATS")).collect();
+        // get2(gu,2,1)=3, get2(ga,1,2)=2, get2(ga,0,0)=9, get2(gu,0,0)=1 (unchanged by the aliased write)
+        assert_eq!(vals, ["3", "2", "9", "1"], "stdout:\n{out}");
+        assert_eq!(stats_of(&out, "exit")["live_bytes"], 0, "{out}");
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 4: `Stdout.println` runs natively when unhandled (host fallback) and
+    // is intercepted by a Ker handler when one is installed (the stateful Tail
+    // handler swallows the lines and counts their bytes).
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_4_stdout_println_host_fallback_and_ker_handler_intercepts() {
+        let b = MirBuilder::new();
+        let t_str = b.adt_ty("String");
+        b.decl_effect("Stdout", vec![("println", vec![t_str], b.t_unit)]);
+        b.inner.borrow_mut().mir.host_effects.insert(sym("Stdout"), vec![Some(RtOp::HostPrintln)]);
+        let lbl = label("Stdout");
+
+        // say(s) = Stdout.println(s)
+        let s_l = b.fresh_local();
+        let perform = b.expr_row(
+            b.t_unit,
+            vec![lbl.clone()],
+            M::Perform(lbl.clone(), sym("println"), vec![b.var(t_str, s_l)]),
+        );
+        let t_say = b.fn_ty(vec![t_str], b.t_unit, vec![lbl.clone()]);
+        b.def_fn("say", t_say, vec![s_l], perform);
+
+        // main() = say("native hello");
+        //          let n = handle { say("captured"); say("twice") } state st = 0 with
+        //                  { return(_) => st, println(m) k => resume(k, (), st + byte_len(m)) };
+        //          host_println(show(n)); host_println("done")
+        let say = |s: &str| b.call_direct("say", t_say, b.t_unit, vec![lbl.clone()], vec![str_lit(&b, t_str, s)]);
+        let (m_l, k_l, r_l, st_l, n_l) =
+            (b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let grown = b.prim(
+            b.t_i64,
+            "add_i64",
+            vec![b.var(b.t_i64, st_l), rt(&b, b.t_i64, RtOp::StrByteLen, vec![b.var(t_str, m_l)])],
+        );
+        let clause_body = b.expr(b.t_unit, M::Resume(k_l, b.lit_unit(), Some(grown)));
+        let h_body = seq(&b, b.t_unit, say("captured"), say("twice"));
+        let handled = b.expr(
+            b.t_i64,
+            M::Handle(Handler {
+                prompt: b.fresh_prompt(),
+                fresh: None,
+                label: lbl.clone(),
+                state: Some((st_l, b.lit_i64(0))),
+                body: h_body,
+                ret: (r_l, b.var(b.t_i64, st_l)),
+                clauses: vec![Clause {
+                    op: sym("println"),
+                    args: vec![m_l],
+                    k: Some(k_l),
+                    shape: ResumeKind::Tail,
+                    body: clause_body,
+                }],
+                finally: None,
+            }),
+        );
+        let done = rt(&b, b.t_unit, RtOp::HostPrintln, vec![str_lit(&b, t_str, "done")]);
+        let body = seq(&b, b.t_unit, println_int(&b, t_str, b.var(b.t_i64, n_l)), done);
+        let body = b.let_(b.t_unit, n_l, handled, body);
+        let body = seq(&b, b.t_unit, say("native hello"), body);
+        let t_main = b.fn_ty(vec![], b.t_unit, vec![lbl.clone()]);
+        b.def_fn("main", t_main, vec![], body);
+
+        let lir = gate_lir("gate4", &b.finish());
+        assert_eq!(lir.host_effects.len(), 1, "Stdout must be a host effect");
+        let c_code =
+            emit_c11_with_config(&lir, &[], &gate_cfg(EmitMode::Exe { entry: sym("main") }, true)).unwrap();
+        assert!(c_code.contains("kt_host_println"));
+        let bin = gate_build("gate4_stdout", &c_code, &[], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        assert_no_sanitizer_reports("gate4", &err);
+        let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("STATS")).collect();
+        // "captured" + "twice" never reach stdout: the handler counted 8 + 5 bytes.
+        assert_eq!(lines, ["native hello", "13", "done"], "stdout:\n{out}");
+        assert_eq!(stats_of(&out, "exit")["live_bytes"], 0, "{out}");
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 5: Dict / SortedDict / Set under Law Zero (`kt_float_canonical`: every
+    // NaN is one key and -0.0 == 0.0), plus `kt_array_f64` stride-8 slices.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_5_dict_sorted_set_law_zero_and_f64_slice_stride() {
+        let b = MirBuilder::new();
+        let t_dict = b.adt_ty("Dict");
+        let t_sorted = b.adt_ty("SortedDict");
+        let t_set = b.adt_ty("Set");
+        let t_ord = b.adt_ty("Ord");
+        let t_val = b.adt_ty("Value");
+        let t_row = b.adt_ty("ArrayF64");
+        let t_get = b.ty(Ty::Tuple(vec![b.t_bool, t_val]));
+        let t_min = b.ty(Ty::Tuple(vec![b.t_bool, t_val, t_val]));
+        let nan = || b.expr(b.t_f64, M::Lit(Literal::F64(f64::NAN.to_bits())));
+        let neg0 = || b.expr(b.t_f64, M::Lit(Literal::F64((-0.0f64).to_bits())));
+
+        let (of_l, oi_l, d_l, s_l, sd_l) =
+            (b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let mut d = rt(&b, t_dict, RtOp::DictNew(ValTag::Float, ValTag::Int), vec![b.var(t_ord, of_l)]);
+        for (k, v) in [(nan(), 1), (nan(), 2), (neg0(), 3), (b.lit_f64(0.0), 4)] {
+            d = rt(&b, t_dict, RtOp::DictPut, vec![d, k, b.lit_i64(v)]);
+        }
+        let mut s = rt(&b, t_set, RtOp::SetNew, vec![b.var(t_ord, of_l)]);
+        for k in [nan(), nan(), neg0(), b.lit_f64(0.0)] {
+            s = rt(&b, t_set, RtOp::SetInsert, vec![s, k]);
+        }
+        let mut sd = rt(&b, t_sorted, RtOp::SortedNew, vec![b.var(t_ord, oi_l)]);
+        for (k, v) in [(3, 30), (1, 10), (2, 20)] {
+            sd = rt(&b, t_sorted, RtOp::SortedPut, vec![sd, b.lit_i64(k), b.lit_i64(v)]);
+        }
+        // code = dict[-0.0]*100000 + dict_size*10000 + dict[NaN]*1000 + set_size*100
+        //        + set_has(NaN)*10 + sorted_min_key
+        let (f_l, v_l, mf_l, mk_l, mv_l) =
+            (b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let (zf_l, zv_l) = (b.fresh_local(), b.fresh_local());
+        let mul = |e: E, n: i64| b.prim(b.t_i64, "mul_i64", vec![e, b.lit_i64(n)]);
+        let add = |x: E, y: E| b.prim(b.t_i64, "add_i64", vec![x, y]);
+        let dsize = rt(&b, b.t_i64, RtOp::DictSize, vec![b.var(t_dict, d_l)]);
+        let nan_v = b.if_(
+            b.t_i64,
+            b.var(b.t_bool, f_l),
+            rt(&b, b.t_i64, RtOp::ValToI64, vec![b.var(t_val, v_l)]),
+            b.lit_i64(-100),
+        );
+        let ssize = rt(&b, b.t_i64, RtOp::SetSize, vec![b.var(t_set, s_l)]);
+        let has = b.if_(
+            b.t_i64,
+            rt(&b, b.t_bool, RtOp::SetContains, vec![b.var(t_set, s_l), nan()]),
+            b.lit_i64(1),
+            b.lit_i64(0),
+        );
+        let min_k = rt(&b, b.t_i64, RtOp::ValToI64, vec![b.var(t_val, mk_l)]);
+        let zero_v = b.if_(
+            b.t_i64,
+            b.var(b.t_bool, zf_l),
+            rt(&b, b.t_i64, RtOp::ValToI64, vec![b.var(t_val, zv_l)]),
+            b.lit_i64(-100),
+        );
+        let code = add(
+            add(add(add(add(mul(dsize, 10000), mul(nan_v, 1000)), mul(ssize, 100)), mul(has, 10)), min_k),
+            mul(zero_v, 100000),
+        );
+        let code = b.expr(
+            b.t_i64,
+            M::Match(
+                rt(&b, t_min, RtOp::SortedMin, vec![b.var(t_sorted, sd_l)]),
+                vec![(Pattern::Tuple(vec![Pattern::Bind(mf_l), Pattern::Bind(mk_l), Pattern::Bind(mv_l)]), code)],
+            ),
+        );
+        let code = b.expr(
+            b.t_i64,
+            M::Match(
+                rt(&b, t_get, RtOp::DictGet, vec![b.var(t_dict, d_l), nan()]),
+                vec![(Pattern::Tuple(vec![Pattern::Bind(f_l), Pattern::Bind(v_l)]), code)],
+            ),
+        );
+        let code = b.expr(
+            b.t_i64,
+            M::Match(
+                rt(&b, t_get, RtOp::DictGet, vec![b.var(t_dict, d_l), neg0()]),
+                vec![(Pattern::Tuple(vec![Pattern::Bind(zf_l), Pattern::Bind(zv_l)]), code)],
+            ),
+        );
+        let body = b.let_(b.t_i64, sd_l, sd, code);
+        let body = b.let_(b.t_i64, s_l, s, body);
+        let body = b.let_(b.t_i64, d_l, d, body);
+        let body = b.let_(b.t_i64, oi_l, rt(&b, t_ord, RtOp::OrdNew(KeyKind::Int), vec![]), body);
+        let body = b.let_(b.t_i64, of_l, rt(&b, t_ord, RtOp::OrdNew(KeyKind::Float), vec![]), body);
+        let t_law = b.fn_ty(vec![], b.t_i64, vec![]);
+        b.def_fn("law_zero", t_law, vec![], body);
+
+        // floats() = [1.5, 2.5, 3.5];  sum_slice(xs) = sum(xs)
+        let mut fl = rt(&b, t_row, RtOp::ArrayNewF64, vec![]);
+        for x in [1.5, 2.5, 3.5] {
+            fl = rt(&b, t_row, RtOp::ArrayPushF64, vec![fl, b.lit_f64(x)]);
+        }
+        let t_floats = b.fn_ty(vec![], t_row, vec![]);
+        b.def_fn("floats", t_floats, vec![], fl);
+        let xs_l = b.fresh_local();
+        let sum = rt(&b, b.t_f64, RtOp::ArraySumF64, vec![b.var(t_row, xs_l)]);
+        let t_sum = b.fn_ty(vec![t_row], b.t_f64, vec![]);
+        b.def_fn("sum_slice", t_sum, vec![xs_l], sum);
+
+        let lir = gate_lir("gate5", &b.finish());
+        let exports = [sym("law_zero"), sym("floats"), sym("sum_slice")];
+        let c_code = emit_c11_with_config(&lir, &exports, &gate_cfg(EmitMode::Shared, false)).unwrap();
+        assert!(c_code.contains("kt_array_f64"));
+        let driver = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include "runtime_v2.h"
+typedef struct { const double *data; size_t len; } F64S;
+extern int32_t kt_export_law_zero(KtCtx *, int64_t *);
+extern int32_t kt_export_floats(KtCtx *, F64S *);
+extern int32_t kt_export_sum_slice(KtCtx *, F64S, double *);
+int main(void) {
+    KtCtx *c = kt_ctx_new();
+    int64_t code = 0;
+    F64S s = { NULL, 0 };
+    double xs[3] = { 1.0, 2.0, 3.5 }, sum = 0.0;
+    if (!c) return 2;
+    if (kt_export_law_zero(c, &code) != K_OK) return 10;
+    printf("law_zero=%lld\n", (long long)code);
+    if (kt_export_floats(c, &s) != K_OK || s.len != 3U) return 11;
+    if ((uintptr_t)s.data % 8U != 0U) return 12;
+    if ((size_t)((const char *)&s.data[1] - (const char *)&s.data[0]) != 8U) return 13;
+    if (s.data[0] != 1.5 || s.data[1] != 2.5 || s.data[2] != 3.5) return 14;
+    {
+        F64S in = { xs, 3U };
+        if (kt_export_sum_slice(c, in, &sum) != K_OK || sum != 6.5) return 15;
+    }
+    kt_ctx_free(c);
+    puts("LAW_ZERO_OK");
+    return 0;
+}
+"#;
+        let bin = gate_build("gate5_law_zero", &c_code, &[("driver.c", driver)], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_no_sanitizer_reports("gate5", &err);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        // dict: {NaN -> 2, ±0.0 -> 4} (size 2; the 0.0 put overwrote -0.0's 3);
+        // set: {NaN, ±0.0} (size 2, has NaN); sorted min key 1.
+        assert!(out.contains("law_zero=422211"), "stdout:\n{out}");
+        assert!(out.contains("LAW_ZERO_OK"));
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 6: the per-function stack guard traps cleanly (256 MiB pthread stack
+    // and `-DKT_STACK_THREAD=0`), and `--stats` prints `STATS label=exit`.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_6_stack_guard_traps_and_stats_exit_line() {
+        let build = |depth: i64| -> String {
+            let b = MirBuilder::new();
+            let t_str = b.adt_ty("String");
+            // alt(n) = if n == 0 { 0 } else { n - alt(n - 1) }  (not accumulator-TRE-able)
+            let n_l = b.fresh_local();
+            let t_alt = b.fn_ty(vec![b.t_i64], b.t_i64, vec![]);
+            let is0 = b.prim(b.t_bool, "eq_i64", vec![b.var(b.t_i64, n_l), b.lit_i64(0)]);
+            let nm1 = b.prim(b.t_i64, "sub_i64", vec![b.var(b.t_i64, n_l), b.lit_i64(1)]);
+            let rec = b.call_direct("alt", t_alt, b.t_i64, vec![], vec![nm1]);
+            let diff = b.prim(b.t_i64, "sub_i64", vec![b.var(b.t_i64, n_l), rec]);
+            let body = b.if_(b.t_i64, is0, b.lit_i64(0), diff);
+            b.def_fn("alt", t_alt, vec![n_l], body);
+            let call = b.call_direct("alt", t_alt, b.t_i64, vec![], vec![b.lit_i64(depth)]);
+            let main_body = println_int(&b, t_str, call);
+            let t_main = b.fn_ty(vec![], b.t_unit, vec![]);
+            b.def_fn("main", t_main, vec![], main_body);
+            let lir = gate_lir("gate6", &b.finish());
+            emit_c11_with_config(&lir, &[], &gate_cfg(EmitMode::Exe { entry: sym("main") }, true)).unwrap()
+        };
+
+        // Normal run: result + STATS exit line with nothing live.
+        let ok_c = build(1000);
+        let bin = gate_build("gate6_ok", &ok_c, &[], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+        assert_no_sanitizer_reports("gate6_ok", &err);
+        assert_eq!(out.lines().next(), Some("500"), "stdout:\n{out}");
+        let st = stats_of(&out, "exit");
+        for k in ["allocs", "adt_allocs", "reuses", "adt_reuses", "frees", "live_bytes", "continuation_allocs"] {
+            assert!(st.contains_key(k), "STATS exit line lacks {k}: {out}");
+        }
+        assert_eq!(st["live_bytes"], 0);
+
+        // Runaway recursion traps with the stack category, never a segfault.
+        let deep_c = build(1_000_000_000);
+        assert!(deep_c.contains("KT_STACK_CHECK(kt_ctx);"));
+        for (variant, flags) in [("gate6_pthread", &[][..]), ("gate6_main_thread", &["-DKT_STACK_THREAD=0"][..])] {
+            let bin = gate_build(variant, &deep_c, &[], flags);
+            let (code, out, err) = gate_run(&bin);
+            assert_eq!(code, 1, "{variant}: expected a trap exit\nstdout:\n{out}\nstderr:\n{err}");
+            assert!(
+                err.contains("stack overflow: recursion too deep"),
+                "{variant}: stderr:\n{err}"
+            );
+            assert_no_sanitizer_reports(variant, &err);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // GATE 7: `export_sigs_from_lir` drives a C header and a Python wrapper that
+    // compile and run against the shared library emitted from the same LIR.
+    // -------------------------------------------------------------------------
+    #[test]
+    fn gate_7_bindgen_from_lir_header_and_python_wrapper() {
+        use crate::bindgen::{emit_c_header, emit_python_wrapper, export_sigs_from_lir, AbiTy};
+        let b = MirBuilder::new();
+        let t_str = b.adt_ty("String");
+        let t_row = b.adt_ty("ArrayF64");
+        // greet(name) = "hello, " ++ name
+        let n_l = b.fresh_local();
+        let greet = rt(&b, t_str, RtOp::StrConcat, vec![str_lit(&b, t_str, "hello, "), b.var(t_str, n_l)]);
+        let t_greet = b.fn_ty(vec![t_str], t_str, vec![]);
+        b.def_fn("greet", t_greet, vec![n_l], greet);
+        // scale(xs, k) = xs * k
+        let (xs_l, k_l) = (b.fresh_local(), b.fresh_local());
+        let scale = rt(&b, t_row, RtOp::ArrayScaleF64, vec![b.var(t_row, xs_l), b.var(b.t_f64, k_l)]);
+        let t_scale = b.fn_ty(vec![t_row, b.t_f64], t_row, vec![]);
+        b.def_fn("scale", t_scale, vec![xs_l, k_l], scale);
+        // add3(a, b) = a + b
+        let (a_l, c_l) = (b.fresh_local(), b.fresh_local());
+        let add = b.prim(b.t_i64, "add_i64", vec![b.var(b.t_i64, a_l), b.var(b.t_i64, c_l)]);
+        let t_add = b.fn_ty(vec![b.t_i64, b.t_i64], b.t_i64, vec![]);
+        b.def_fn("add3", t_add, vec![a_l, c_l], add);
+
+        let lir = gate_lir("gate7", &b.finish());
+        let exports = [sym("greet"), sym("scale"), sym("add3")];
+        let sigs = export_sigs_from_lir(&lir, &exports).expect("export sigs");
+        assert_eq!(sigs[0].c_symbol, "kt_export_greet");
+        assert_eq!(sigs[0].params[0].ty, AbiTy::BytesView);
+        assert_eq!(sigs[0].ret, AbiTy::BytesView);
+        assert_eq!(sigs[1].params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>(), [AbiTy::F64Slice, AbiTy::F64]);
+        assert_eq!(sigs[1].ret, AbiTy::F64Slice);
+        assert_eq!(sigs[2].ret, AbiTy::I64);
+        let header = emit_c_header("gate7", "sha256:gate7", &sigs);
+        let lib_name = if cfg!(target_os = "macos") { "libgate7.dylib" } else { "libgate7.so" };
+        let py = emit_python_wrapper("gate7", lib_name, "sha256:gate7", &sigs);
+        let c_code = emit_c11_with_config(&lir, &exports, &gate_cfg(EmitMode::Shared, false)).unwrap();
+
+        // (a) C embedder that sees only the generated header (ASan/UBSan).
+        let driver = r#"
+#include "gate7.h"
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    KtCtx *c = kt_ctx_new();
+    KtBytesView in = { (const uint8_t *)"ker", 3U }, out = { NULL, 0U };
+    double xs[3] = { 1.0, 2.0, 3.5 };
+    KtF64Slice sl = { xs, 3U }, so = { NULL, 0U };
+    int64_t r = 0;
+    if (!c) return 2;
+    if (kt_export_greet(c, in, &out) != KT_STATUS_OK) return 10;
+    if (out.len != 10U || memcmp(out.data, "hello, ker", 10U) != 0) return 11;
+    if (kt_export_scale(c, sl, 2.0, &so) != KT_STATUS_OK || so.len != 3U || so.data[2] != 7.0) return 12;
+    if (kt_export_add3(c, 40, 2, &r) != KT_STATUS_OK || r != 42) return 13;
+    if (kt_ctx_poisoned(c)) return 14;
+    kt_ctx_free(c);
+    puts("C_BINDGEN_OK");
+    return 0;
+}
+"#;
+        let bin = gate_build("gate7_bindgen", &c_code, &[("gate7.h", &header), ("driver.c", driver)], &[]);
+        let (code, out, err) = gate_run(&bin);
+        assert_no_sanitizer_reports("gate7", &err);
+        assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}\n--- HEADER ---\n{header}");
+        assert!(out.contains("C_BINDGEN_OK"));
+
+        // (b) Python ctypes wrapper over an uninstrumented shared library.
+        let dir = test_tmp_dir("gate7_python");
+        let rt_dir = runtime_dir();
+        let gen_c = dir.join("gen.c");
+        std::fs::write(&gen_c, &c_code).unwrap();
+        std::fs::write(dir.join("gate7.py"), &py).unwrap();
+        let lib = dir.join(lib_name);
+        let cc = Command::new("clang")
+            .args(["-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
+            .arg("-I")
+            .arg(&rt_dir)
+            .arg(&gen_c)
+            .arg(rt_dir.join("runtime_v2.c"))
+            .arg("-o")
+            .arg(&lib)
+            .output()
+            .expect("clang -shared");
+        assert!(cc.status.success(), "clang -shared failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+        let py_test = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import gate7
+with gate7.KerContext() as a, gate7.KerContext() as b:
+    assert a.greet(b"py") == b"hello, py"
+    assert a.scale([1.0, 2.5], 2.0) == [2.0, 5.0]
+    assert b.add3(1, 2) == 3
+    assert not a.poisoned and not b.poisoned
+print("PY_BINDGEN_OK")
+"#;
+        let run = Command::new("python3").args(["-c", py_test]).arg(&dir).output().expect("python3");
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("PY_BINDGEN_OK"),
+            "python failed:\nstdout={}\nstderr={}\n--- WRAPPER ---\n{py}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    /// Without `ArrayEnsureUniqueVal`, the slot take has no uniqueness evidence
+    /// and the verified backend refuses it (instead of silently copying).
+    #[test]
+    fn gate_3b_take_slot_without_uniqueness_evidence_rejected() {
+        let b = MirBuilder::new();
+        let t_row = b.adt_ty("ArrayF64");
+        let t_grid = b.adt_ty("ArrayVal");
+        let t_take = b.ty(Ty::Tuple(vec![t_grid, t_row]));
+        let (g_l, g1_l, row_l) = (b.fresh_local(), b.fresh_local(), b.fresh_local());
+        let take = rt(&b, t_take, RtOp::ArrayTakeSlotVal, vec![b.var(t_grid, g_l), b.lit_i64(0)]);
+        let put = rt(&b, t_grid, RtOp::ArrayPutSlotVal, vec![b.var(t_grid, g1_l), b.lit_i64(0), b.var(t_row, row_l)]);
+        let body = b.expr(
+            t_grid,
+            M::Match(take, vec![(Pattern::Tuple(vec![Pattern::Bind(g1_l), Pattern::Bind(row_l)]), put)]),
+        );
+        let t_f = b.fn_ty(vec![t_grid], t_grid, vec![]);
+        b.def_fn("touch", t_f, vec![g_l], body);
+        let mir = b.finish();
+        verify_mir(&mir).expect("verify_mir");
+        let errs = lower_mir_to_lir(&mir).expect_err("non-unique slot take must be rejected");
+        assert!(
+            errs.iter().any(|e| e.contains("requires a unique owner")),
+            "unexpected errors: {errs:?}"
+        );
     }
 }

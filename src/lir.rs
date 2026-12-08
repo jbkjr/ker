@@ -30,6 +30,22 @@ pub enum Rep {
     Token(Layout),
     /// Typed internal function address; never an unchecked cast from Erased.
     FnPtr(Sig),
+    I8,
+    I16,
+    U16,
+    U32,
+    U64,
+    /// Unicode scalar value (`uint32_t`, never a surrogate or > 0x10FFFF).
+    Char,
+}
+impl Rep {
+    /// Scalar (non-reference, non-layout) representations carried in `KtValue.u.i`.
+    pub const fn is_int_scalar(self) -> bool {
+        matches!(
+            self,
+            Rep::I64 | Rep::I32 | Rep::U8 | Rep::Bool | Rep::I8 | Rep::I16 | Rep::U16 | Rep::U32 | Rep::U64 | Rep::Char
+        )
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
@@ -62,11 +78,56 @@ impl Val {
         }
     }
 }
+/// Runtime-managed `KtHeader*` objects (from `runtime_v2.h`) that participate in
+/// Perceus ownership exactly like user heap ADTs, but whose cells are allocated
+/// and scanned by the runtime (`KT_D_STORAGE` / `KT_D_DICT` / `KT_D_SORTED` /
+/// `KT_D_ORD`). `Closure(sig)` is the uniform first-class closure type for the
+/// call signature `sig`: every concrete closure is a user `Heap` env layout
+/// (captured `Ref`s pointers-first) whose descriptor drops its captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RtObj {
+    String,
+    Bytes,
+    ArrayF64,
+    ArrayI64,
+    ArrayVal,
+    Dict,
+    SortedDict,
+    Set,
+    Ord,
+    /// Linear confined directory capability (`KtDir*`, not refcounted: no Dup/Box).
+    Dir,
+    Closure(Sig),
+}
+impl RtObj {
+    /// Objects backed by a `KtStorage` cell (inline 64B-aligned storage).
+    pub const fn is_storage(self) -> bool {
+        matches!(
+            self,
+            RtObj::String | RtObj::Bytes | RtObj::ArrayF64 | RtObj::ArrayI64 | RtObj::ArrayVal
+        )
+    }
+    /// Refcounted `KtHeader` objects (everything except the linear `Dir`).
+    pub const fn is_refcounted(self) -> bool {
+        !matches!(self, RtObj::Dir)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutKind {
     Pod,
     Dual,
     Heap,
+    Runtime(RtObj),
+}
+impl LayoutKind {
+    /// Layouts whose values are `Rep::Ref` pointers (user heap cells or runtime objects).
+    pub const fn is_ref(self) -> bool {
+        matches!(self, LayoutKind::Heap | LayoutKind::Runtime(_))
+    }
+    /// Untagged by-value layouts (`Rep::Pod`).
+    pub const fn is_pod(self) -> bool {
+        matches!(self, LayoutKind::Pod | LayoutKind::Dual)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutDef {
@@ -77,6 +138,20 @@ pub struct LayoutDef {
     pub offsets: Vec<u32>,
     pub tags: BTreeSet<u16>,
     pub allocation_class: u32,
+}
+impl LayoutDef {
+    /// Canonical opaque layout for a runtime object (no LIR-visible fields).
+    pub fn runtime(obj: RtObj) -> Self {
+        Self {
+            kind: LayoutKind::Runtime(obj),
+            size: 16,
+            align: 8,
+            fields: vec![],
+            offsets: vec![],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Allocation {
@@ -214,6 +289,13 @@ pub struct HandlerDesc {
     pub clauses: Vec<Sym>,
     pub state: Option<Val>,
 }
+/// Per-`KtCtx` program global: initialized once per context by calling the
+/// zero-parameter, normal-status `init` function (in declaration order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalDef {
+    pub init: Sym,
+    pub val: Val,
+}
 #[derive(Debug, Clone)]
 pub struct Lir {
     pub version: u32,
@@ -222,6 +304,14 @@ pub struct Lir {
     pub sigs: Vec<Signature>,
     pub handlers: Vec<HandlerDesc>,
     pub externs: BTreeMap<Sym, Sig>,
+    /// Per-`KtCtx` globals backed by `kt_ctx_{init,get,set}_global` (never process globals).
+    pub globals: Vec<GlobalDef>,
+    /// Built-in host effects: when `Term::Perform` on `label` finds no handler
+    /// prompt (`kt_prompt_find_ev` returns NULL), operation `op_idx` falls back to
+    /// the runtime host call `host_effects[label][op_idx]` (if `Some`).
+    pub host_effects: BTreeMap<Label, Vec<Option<RtOp>>>,
+    /// Optional static diagnostic text appended to a trap's category prefix.
+    pub trap_messages: BTreeMap<(TrapCode, SpanId), String>,
 }
 impl Default for Lir {
     fn default() -> Self {
@@ -232,6 +322,36 @@ impl Default for Lir {
             sigs: vec![],
             handlers: vec![],
             externs: BTreeMap::new(),
+            globals: vec![],
+            host_effects: BTreeMap::new(),
+            trap_messages: BTreeMap::new(),
+        }
+    }
+}
+impl Lir {
+    /// The (unique) layout registered for a runtime object kind.
+    pub fn runtime_layout(&self, obj: RtObj) -> Option<Layout> {
+        self.layouts
+            .iter()
+            .position(|d| d.kind == LayoutKind::Runtime(obj))
+            .map(|i| Layout(i as u32))
+    }
+    /// Find or append the canonical layout for a runtime object kind.
+    pub fn ensure_runtime_layout(&mut self, obj: RtObj) -> Layout {
+        if let Some(l) = self.runtime_layout(obj) {
+            return l;
+        }
+        self.layouts.push(LayoutDef::runtime(obj));
+        Layout((self.layouts.len() - 1) as u32)
+    }
+    /// The runtime object kind of a `Rep::Ref` value, if it is a runtime object.
+    pub fn rt_obj_of(&self, rep: Rep) -> Option<RtObj> {
+        match rep {
+            Rep::Ref(k) => match self.layouts.get(k.index())?.kind {
+                LayoutKind::Runtime(o) => Some(o),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -255,6 +375,11 @@ pub enum Target {
     Indirect(V, Sig),
     Extern(Sym),
     Prim(PrimId),
+    /// Uniform indirect closure call: `V` is an (Owned or Borrowed, never consumed)
+    /// `Rep::Ref(Runtime(Closure(sig)))`. The callee thunk bound by `MakeClosure`
+    /// has signature `(Borrowed Ref(env), sig.params...) -> sig.result`; dispatch
+    /// is by the env cell's descriptor id (unknown descriptors trap).
+    Closure(V, Sig),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -317,6 +442,27 @@ pub enum Op {
     Mask(V, Label),
     DupEvidence(V, Label),
     Call(Target, Vec<V>),
+    /// Allocate a first-class closure of uniform type `clo` (a `Runtime(Closure(sig))`
+    /// layout) whose cell is the user `Heap` layout `env`, initialized field-by-field
+    /// from `caps` (like `Pack`). `code` must have signature
+    /// `(Borrowed Ref(env), sig.params...) -> sig.result`. An empty `env` yields a
+    /// zero-allocation immortal closure.
+    MakeClosure {
+        clo: Layout,
+        env: Layout,
+        code: Sym,
+        caps: Vec<V>,
+    },
+    /// Owned (retained) or Copy read of per-`KtCtx` global `idx`.
+    GetGlobal(u32),
+    /// Replace per-`KtCtx` global `idx`, consuming an owned value.
+    SetGlobal(u32, V),
+    /// Typed runtime call with verifier-owned ownership spec (`rt_op_spec`).
+    /// Produces exactly `spec.results.len()` outputs.
+    RtCall(RtOp, Vec<V>),
+    /// Allocate a runtime String (`Literal::String`) or Bytes (`Literal::Bytes`)
+    /// object from a literal (owned, fresh, unique).
+    AllocLit(Literal),
 }
 pub type Edge = (B, Vec<V>);
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,13 +471,55 @@ pub struct Suspend {
     pub resume_at: B,
     pub live_across: Vec<V>,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrapCode {
     Bounds,
     Contract,
     Arithmetic,
     Allocation,
     Explicit,
+    Conversion,
+    Key,
+    Hole,
+    Io,
+    Internal,
+    ContractRequires,
+    ContractEnsures,
+    ContractAssert,
+    ContractDecreases,
+    ContractInvariant,
+    /// A contract check that the prover marked proved fired at runtime
+    /// (`--contracts=verify-proved`).
+    ProverSoundness,
+    Stack,
+}
+impl TrapCode {
+    /// `(KT_ERR_* constant, stderr category prefix, default detail)`.
+    pub const fn c_info(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            TrapCode::Bounds => ("KT_ERR_BOUNDS", "bounds", "index out of range"),
+            TrapCode::Contract => ("KT_ERR_CONTRACT", "contract assert", "contract violated"),
+            TrapCode::Arithmetic => ("KT_ERR_OVERFLOW", "arithmetic", "overflow"),
+            TrapCode::Allocation => ("KT_ERR_OOM", "internal", "allocation failed"),
+            TrapCode::Explicit => ("KT_ERR_EXPLICIT", "internal", "explicit trap"),
+            TrapCode::Conversion => ("KT_ERR_CONVERSION", "conversion", "invalid conversion"),
+            TrapCode::Key => ("KT_ERR_KEY", "key", "missing key"),
+            TrapCode::Hole => ("KT_ERR_EXPLICIT", "hole", "reached a typed hole"),
+            TrapCode::Io => ("KT_ERR_IO", "io", "I/O failure"),
+            TrapCode::Internal => ("KT_ERR_INVALID", "internal", "unreachable"),
+            TrapCode::ContractRequires => ("KT_ERR_CONTRACT", "contract requires", "precondition failed"),
+            TrapCode::ContractEnsures => ("KT_ERR_CONTRACT", "contract ensures", "postcondition failed"),
+            TrapCode::ContractAssert => ("KT_ERR_CONTRACT", "contract assert", "assertion failed"),
+            TrapCode::ContractDecreases => ("KT_ERR_CONTRACT", "contract decreases", "measure did not decrease"),
+            TrapCode::ContractInvariant => ("KT_ERR_CONTRACT", "contract invariant", "invariant failed"),
+            TrapCode::ProverSoundness => (
+                "KT_ERR_CONTRACT",
+                "E_PROVER_SOUNDNESS_BUG",
+                "a contract proved by the prover failed at runtime",
+            ),
+            TrapCode::Stack => ("KT_ERR_STACK", "stack overflow", "recursion too deep (native stack limit)"),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Term {
@@ -406,4 +594,661 @@ impl fmt::Display for Lir {
         }
         Ok(())
     }
+}
+
+// ============================================================================
+// Typed runtime calls (`Op::RtCall`): one verifier-owned spec table covering the
+// `runtime_v2.h` API surface. Every entry fixes parameter ownership (Copy /
+// Owned = consumed / Borrowed), result ownership, whether the call may allocate
+// (rejected under `@fbip(0)`), whether it may trap, which operands must be
+// provably unique, and the C11 call template used by `c_emit_v2`.
+// ============================================================================
+
+/// Fixed-width scalar kinds for `RtOp::Num` / `RtOp::Cmp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScalarKind {
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    Char,
+}
+impl ScalarKind {
+    pub const fn rep(self) -> Rep {
+        match self {
+            ScalarKind::I8 => Rep::I8,
+            ScalarKind::I16 => Rep::I16,
+            ScalarKind::I32 => Rep::I32,
+            ScalarKind::U8 => Rep::U8,
+            ScalarKind::U16 => Rep::U16,
+            ScalarKind::U32 => Rep::U32,
+            ScalarKind::U64 => Rep::U64,
+            ScalarKind::F32 => Rep::F32,
+            ScalarKind::Char => Rep::Char,
+        }
+    }
+    /// Runtime helper family name (`kt_<name>_add`, ...).
+    pub const fn rt_name(self) -> &'static str {
+        match self {
+            ScalarKind::I8 => "i8",
+            ScalarKind::I16 => "i16",
+            ScalarKind::I32 => "i32",
+            ScalarKind::U8 => "u8",
+            ScalarKind::U16 => "u16",
+            ScalarKind::U32 => "u32",
+            ScalarKind::U64 => "u64",
+            ScalarKind::F32 => "f32",
+            ScalarKind::Char => "char",
+        }
+    }
+    pub const fn is_fixed_int(self) -> bool {
+        !matches!(self, ScalarKind::F32 | ScalarKind::Char)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NumOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
+    /// Results `(ok: Bool, value)`; value is 0 when `ok` is false.
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    FromI64,
+    FromF64,
+    ToI64,
+    ToF64,
+    Sqrt,
+    Exp,
+    Log,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+impl CmpOp {
+    pub const fn c_op(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "==",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        }
+    }
+}
+/// Built-in `KtOrd` evidence kinds (runtime-native compare + SipHash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyKind {
+    Int,
+    Float,
+    String,
+    Bytes,
+}
+/// `KtValue` tag of dict keys/values (`KT_UNIT` / `KT_INT` / `KT_FLOAT` / `KT_REF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ValTag {
+    Unit,
+    Int,
+    Float,
+    Ref,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RtOp {
+    // ---- i64 / f64 numerics -------------------------------------------------
+    I64Add,
+    I64Sub,
+    I64Mul,
+    I64Neg,
+    I64Quot,
+    I64Rem,
+    I64FloorMod,
+    I64Shl,
+    I64Shr,
+    I64WrappingAdd,
+    I64WrappingSub,
+    I64WrappingMul,
+    I64Xor,
+    I64And,
+    I64Or,
+    I64Not,
+    I64CheckedAdd,
+    I64CheckedSub,
+    I64CheckedMul,
+    I64SaturatingAdd,
+    I64SaturatingSub,
+    I64SaturatingMul,
+    I64ToF64,
+    F64ToI64,
+    F64Sqrt,
+    F64Exp,
+    F64Log,
+    F64Pow,
+    F64Floor,
+    F64Ceil,
+    F64Abs,
+    F64Approx,
+    /// Erased-value (`KtValue`) conversions: scalars box without allocating;
+    /// `ValTo*` borrow the value and trap (`conversion`) on a tag mismatch.
+    /// References box/unbox with `Op::Box` / `GuardDescriptor` + `Op::Unbox`.
+    ValOfI64,
+    ValOfF64,
+    ValOfUnit,
+    ValToI64,
+    ValToF64,
+    /// Identity on an owned erased value. Mir uses it to unbox: lowering
+    /// adapts the result to the expression's type (descriptor-checked).
+    ValCast,
+    /// Fixed-width scalar arithmetic / conversion.
+    Num(NumOp, ScalarKind),
+    /// Fixed-width comparison (F32 uses the Law Zero total order).
+    Cmp(CmpOp, ScalarKind),
+    // ---- Arrays (KtStorage) -------------------------------------------------
+    ArrayNewF64,
+    ArrayNewI64,
+    ArrayNewVal,
+    ArrayLenF64,
+    ArrayLenI64,
+    ArrayLenVal,
+    ArrayGetF64,
+    ArrayGetI64,
+    ArrayGetVal,
+    ArraySetF64,
+    ArraySetI64,
+    ArraySetVal,
+    ArrayPushF64,
+    ArrayPushI64,
+    ArrayPushVal,
+    ArrayConcatF64,
+    ArrayConcatI64,
+    ArrayConcatVal,
+    ArrayRange,
+    ArraySumI64,
+    ArraySumF64,
+    ArrayDotF64,
+    ArrayScaleF64,
+    /// Consumes an array of values; result is provably (shallowly) unique.
+    ArrayEnsureUniqueVal,
+    /// `(unique arr, idx) -> (unique arr, owned elem)`: moves slot out, leaves unit.
+    ArrayTakeSlotVal,
+    /// `(unique arr, idx, owned elem) -> unique arr`: writes slot, drops prior value.
+    ArrayPutSlotVal,
+    // ---- Strings & Bytes ----------------------------------------------------
+    StrConcat,
+    StrByteLen,
+    StrCharLen,
+    StrSlice,
+    StrChars,
+    StrStartsWith,
+    StrEndsWith,
+    StrContains,
+    StrTrim,
+    StrSplit,
+    StrJoin,
+    StrCmp,
+    StrEq,
+    BytesLen,
+    /// Results `(ok: Bool, value: I64)`.
+    ParseInt,
+    /// Results `(ok: Bool, value: F64)`.
+    ParseFloat,
+    ShowInt,
+    ShowU64,
+    ShowFloat,
+    ShowStr,
+    FormatSpecI64,
+    FormatSpecU64,
+    FormatSpecF64,
+    FormatSpecStr,
+    FormatSpecBool,
+    // ---- Dict / SortedDict / Set --------------------------------------------
+    OrdNew(KeyKind),
+    DictNew(ValTag, ValTag),
+    DictPut,
+    DictRemove,
+    /// Results `(found: Bool, owned value)`; value is unit when not found.
+    DictGet,
+    DictSize,
+    DictEq,
+    DictCmp,
+    DictSameBindings,
+    DictKeys,
+    DictValues,
+    SortedNew,
+    SortedPut,
+    SortedRemove,
+    /// Results `(found: Bool, owned value)`.
+    SortedGet,
+    SortedSize,
+    /// Results `(found: Bool, owned key, owned value)`.
+    SortedMin,
+    SortedMax,
+    SortedEq,
+    SortedCmp,
+    SortedKeys,
+    SortedValues,
+    /// Keys in `[lo, hi)` as an array of values.
+    SortedRangeKeys,
+    SetNew,
+    SetInsert,
+    SetRemove,
+    SetContains,
+    SetSize,
+    SetToArray,
+    // ---- Host effects & confined directories --------------------------------
+    HostPrint,
+    HostPrintln,
+    HostEprint,
+    HostEprintln,
+    HostReadLine,
+    HostNowMs,
+    HostRandUniform,
+    HostRandInt,
+    HostBenchResetStats,
+    HostBenchReportStats,
+    HostDebugTrace,
+    /// Results `(status: I32, owned content, owned err)` (unused side is empty).
+    HostReadFile,
+    /// Results `(status: I32, owned err)`.
+    HostWriteFile,
+    /// Results `(status: I32, owned dir (NULL handle on failure), owned err)`.
+    DirOpen {
+        writable: bool,
+    },
+    DirClose,
+    DirReadText,
+    DirReadBytes,
+    DirWriteText,
+    DirWriteBytes,
+    DirList,
+    /// Results `(status: I32, exists: Bool, owned err)`.
+    DirExists,
+    DirCreateDir,
+    DirRemoveFile,
+    DirRemoveDir,
+    DirRename,
+}
+impl RtOp {
+    /// Observable host / filesystem interaction (never pure, never reordered).
+    pub fn is_effectful(self) -> bool {
+        use RtOp::*;
+        matches!(
+            self,
+            HostPrint
+                | HostPrintln
+                | HostEprint
+                | HostEprintln
+                | HostReadLine
+                | HostNowMs
+                | HostRandUniform
+                | HostRandInt
+                | HostBenchResetStats
+                | HostBenchReportStats
+                | HostDebugTrace
+                | HostReadFile
+                | HostWriteFile
+                | DirOpen { .. }
+                | DirClose
+                | DirReadText
+                | DirReadBytes
+                | DirWriteText
+                | DirWriteBytes
+                | DirList
+                | DirExists
+                | DirCreateDir
+                | DirRemoveFile
+                | DirRemoveDir
+                | DirRename
+        )
+    }
+}
+/// Abstract runtime-call operand type, resolved against a `Lir` by `rt_op_sig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtTy {
+    Unit,
+    Bool,
+    I64,
+    I32,
+    F64,
+    Scalar(ScalarKind),
+    /// Runtime object reference (never `RtObj::Closure`).
+    Obj(RtObj),
+    /// Erased `KtValue`.
+    Val,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtSpec {
+    pub params: Vec<(RtTy, Mode)>,
+    pub results: Vec<(RtTy, Mode)>,
+    pub may_allocate: bool,
+    pub may_trap: bool,
+    /// Operands that must be provably (shallowly) unique owners.
+    pub unique_params: Vec<usize>,
+    /// Results that are provably (shallowly) unique owners.
+    pub unique_results: Vec<usize>,
+    /// C11 expression template for single-result calls (`$c` = context, `$N` =
+    /// typed operand, `$rN` = raw `KtHeader*` operand). Empty for multi-result
+    /// calls, which `c_emit_v2` emits as dedicated statement blocks.
+    pub c: String,
+}
+fn rt_spec(
+    params: Vec<(RtTy, Mode)>,
+    results: Vec<(RtTy, Mode)>,
+    may_allocate: bool,
+    may_trap: bool,
+    c: &str,
+) -> RtSpec {
+    RtSpec {
+        params,
+        results,
+        may_allocate,
+        may_trap,
+        unique_params: vec![],
+        unique_results: vec![],
+        c: c.to_string(),
+    }
+}
+/// Verifier-owned ownership/effect table for every `RtOp` (None = ill-formed op).
+pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
+    use Mode::{Borrowed as Bw, Copy as Cp, Owned as Ow};
+    use RtObj as O;
+    use RtTy as T;
+    let c = |t: RtTy| (t, Cp);
+    let o = |t: RtTy| (t, Ow);
+    let b = |t: RtTy| (t, Bw);
+    let (i, f, bl, u, i32t) = (c(T::I64), c(T::F64), c(T::Bool), c(T::Unit), c(T::I32));
+    let s_b = b(T::Obj(O::String));
+    let s_o = o(T::Obj(O::String));
+    let arr = |k: RtObj, m: Mode| (T::Obj(k), m);
+    let val_o = o(T::Val);
+    let val_b = b(T::Val);
+    let dir_b = b(T::Obj(O::Dir));
+    let io_err = s_o;
+    Some(match op {
+        RtOp::I64Add => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_add($c, $0, $1)"),
+        RtOp::I64Sub => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_sub($c, $0, $1)"),
+        RtOp::I64Mul => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_mul($c, $0, $1)"),
+        RtOp::I64Neg => rt_spec(vec![i], vec![i], false, true, "kt_i64_neg($c, $0)"),
+        RtOp::I64Quot => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_quot($c, $0, $1)"),
+        RtOp::I64Rem => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_rem($c, $0, $1)"),
+        RtOp::I64FloorMod => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_floor_mod($c, $0, $1)"),
+        RtOp::I64Shl => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_shl($c, $0, $1)"),
+        RtOp::I64Shr => rt_spec(vec![i, i], vec![i], false, true, "kt_i64_shr($c, $0, $1)"),
+        RtOp::I64WrappingAdd => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_wrapping_add($0, $1)"),
+        RtOp::I64WrappingSub => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_wrapping_sub($0, $1)"),
+        RtOp::I64WrappingMul => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_wrapping_mul($0, $1)"),
+        RtOp::I64Xor => rt_spec(vec![i, i], vec![i], false, false, "(($0) ^ ($1))"),
+        RtOp::I64And => rt_spec(vec![i, i], vec![i], false, false, "(($0) & ($1))"),
+        RtOp::I64Or => rt_spec(vec![i, i], vec![i], false, false, "(($0) | ($1))"),
+        RtOp::I64Not => rt_spec(vec![i], vec![i], false, false, "(~($0))"),
+        RtOp::I64CheckedAdd | RtOp::I64CheckedSub | RtOp::I64CheckedMul => {
+            rt_spec(vec![i, i], vec![bl, i], false, false, "")
+        }
+        RtOp::I64SaturatingAdd => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_saturating_add($0, $1)"),
+        RtOp::I64SaturatingSub => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_saturating_sub($0, $1)"),
+        RtOp::I64SaturatingMul => rt_spec(vec![i, i], vec![i], false, false, "kt_i64_saturating_mul($0, $1)"),
+        RtOp::I64ToF64 => rt_spec(vec![i], vec![f], false, false, "((double)($0))"),
+        RtOp::F64ToI64 => rt_spec(vec![f], vec![i], false, true, "kt_f64_to_i64($c, $0)"),
+        RtOp::F64Sqrt => rt_spec(vec![f], vec![f], false, false, "sqrt($0)"),
+        RtOp::F64Exp => rt_spec(vec![f], vec![f], false, false, "exp($0)"),
+        RtOp::F64Log => rt_spec(vec![f], vec![f], false, false, "log($0)"),
+        RtOp::F64Pow => rt_spec(vec![f, f], vec![f], false, false, "pow($0, $1)"),
+        RtOp::F64Floor => rt_spec(vec![f], vec![f], false, false, "floor($0)"),
+        RtOp::F64Ceil => rt_spec(vec![f], vec![f], false, false, "ceil($0)"),
+        RtOp::F64Abs => rt_spec(vec![f], vec![f], false, false, "fabs($0)"),
+        RtOp::F64Approx => rt_spec(vec![f, f, f], vec![bl], false, false, "kt_f64_approx($0, $1, $2)"),
+        RtOp::ValOfI64 => rt_spec(vec![i], vec![val_o], false, false, "kt_int($0)"),
+        RtOp::ValOfF64 => rt_spec(vec![f], vec![val_o], false, false, "kt_float($0)"),
+        RtOp::ValOfUnit => rt_spec(vec![], vec![val_o], false, false, "kt_unit()"),
+        RtOp::ValToI64 => rt_spec(vec![val_b], vec![i], false, true, "kt_val_as_i64($c, $0)"),
+        RtOp::ValToF64 => rt_spec(vec![val_b], vec![f], false, true, "kt_val_as_f64($c, $0)"),
+        RtOp::ValCast => rt_spec(vec![val_o], vec![val_o], false, false, "$0"),
+        RtOp::Num(nop, k) => return num_spec(nop, k),
+        RtOp::Cmp(cop, k) => {
+            let s = c(T::Scalar(k));
+            let tmpl = if k == ScalarKind::F32 {
+                format!(
+                    "(kt_float_order((double)($0)) {} kt_float_order((double)($1)))",
+                    cop.c_op()
+                )
+            } else {
+                format!("(($0) {} ($1))", cop.c_op())
+            };
+            rt_spec(vec![s, s], vec![bl], false, false, &tmpl)
+        }
+        RtOp::ArrayNewF64 => rt_spec(vec![], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_new_f64($c, NULL, 0U)"),
+        RtOp::ArrayNewI64 => rt_spec(vec![], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_new_i64($c, NULL, 0U)"),
+        RtOp::ArrayNewVal => rt_spec(vec![], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_new_val($c, NULL, 0U)"),
+        RtOp::ArrayLenF64 => rt_spec(vec![arr(O::ArrayF64, Bw)], vec![i], false, false, "(int64_t)kt_array_len($0)"),
+        RtOp::ArrayLenI64 => rt_spec(vec![arr(O::ArrayI64, Bw)], vec![i], false, false, "(int64_t)kt_array_len($0)"),
+        RtOp::ArrayLenVal => rt_spec(vec![arr(O::ArrayVal, Bw)], vec![i], false, false, "(int64_t)kt_array_len($0)"),
+        RtOp::ArrayGetF64 => rt_spec(vec![arr(O::ArrayF64, Bw), i], vec![f], false, true, "kt_array_get_f64($c, $0, $1)"),
+        RtOp::ArrayGetI64 => rt_spec(vec![arr(O::ArrayI64, Bw), i], vec![i], false, true, "kt_array_get_i64($c, $0, $1)"),
+        RtOp::ArrayGetVal => rt_spec(vec![arr(O::ArrayVal, Bw), i], vec![val_o], false, true, "kt_array_get_val($c, $0, $1)"),
+        RtOp::ArraySetF64 => rt_spec(vec![arr(O::ArrayF64, Ow), i, f], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_set_f64($c, $0, $1, $2)"),
+        RtOp::ArraySetI64 => rt_spec(vec![arr(O::ArrayI64, Ow), i, i], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_set_i64($c, $0, $1, $2)"),
+        RtOp::ArraySetVal => rt_spec(vec![arr(O::ArrayVal, Ow), i, val_o], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_set_val($c, $0, $1, $2)"),
+        RtOp::ArrayPushF64 => rt_spec(vec![arr(O::ArrayF64, Ow), f], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_push_f64($c, $0, $1)"),
+        RtOp::ArrayPushI64 => rt_spec(vec![arr(O::ArrayI64, Ow), i], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_push_i64($c, $0, $1)"),
+        RtOp::ArrayPushVal => rt_spec(vec![arr(O::ArrayVal, Ow), val_o], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_push_val($c, $0, $1)"),
+        RtOp::ArrayConcatF64 => rt_spec(vec![arr(O::ArrayF64, Ow), arr(O::ArrayF64, Bw)], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_concat_f64($c, $0, $1)"),
+        RtOp::ArrayConcatI64 => rt_spec(vec![arr(O::ArrayI64, Ow), arr(O::ArrayI64, Bw)], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_concat_i64($c, $0, $1)"),
+        RtOp::ArrayConcatVal => rt_spec(vec![arr(O::ArrayVal, Ow), arr(O::ArrayVal, Bw)], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_concat_val($c, $0, $1)"),
+        RtOp::ArrayRange => rt_spec(vec![i, i], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_range($c, $0, $1)"),
+        RtOp::ArraySumI64 => rt_spec(vec![arr(O::ArrayI64, Bw)], vec![i], false, true, "kt_array_sum_i64($c, $0)"),
+        RtOp::ArraySumF64 => rt_spec(vec![arr(O::ArrayF64, Bw)], vec![f], false, false, "kt_array_sum_f64($0)"),
+        RtOp::ArrayDotF64 => rt_spec(vec![arr(O::ArrayF64, Bw), arr(O::ArrayF64, Bw)], vec![f], false, true, "kt_array_dot_f64($c, $0, $1)"),
+        RtOp::ArrayScaleF64 => rt_spec(vec![arr(O::ArrayF64, Ow), f], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_scale_f64($c, $0, $1)"),
+        RtOp::ArrayEnsureUniqueVal => RtSpec {
+            unique_results: vec![0],
+            ..rt_spec(vec![arr(O::ArrayVal, Ow)], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_ensure_unique_val($c, $0)")
+        },
+        RtOp::ArrayTakeSlotVal => RtSpec {
+            unique_params: vec![0],
+            unique_results: vec![0],
+            ..rt_spec(vec![arr(O::ArrayVal, Ow), i], vec![arr(O::ArrayVal, Ow), val_o], false, true, "")
+        },
+        RtOp::ArrayPutSlotVal => RtSpec {
+            unique_params: vec![0],
+            unique_results: vec![0],
+            ..rt_spec(vec![arr(O::ArrayVal, Ow), i, val_o], vec![arr(O::ArrayVal, Ow)], false, true, "")
+        },
+        RtOp::StrConcat => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_str_concat($c, $0, $1)"),
+        RtOp::StrByteLen => rt_spec(vec![s_b], vec![i], false, false, "(int64_t)kt_str_byte_len($0)"),
+        RtOp::StrCharLen => rt_spec(vec![s_b], vec![i], false, false, "(int64_t)kt_str_char_len($0)"),
+        RtOp::StrSlice => rt_spec(vec![s_b, i, i], vec![s_o], true, true, "kt_str_slice($c, $0, $1, $2)"),
+        RtOp::StrChars => rt_spec(vec![s_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_str_chars($c, $0)"),
+        RtOp::StrStartsWith => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_starts_with($0, $1)"),
+        RtOp::StrEndsWith => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_ends_with($0, $1)"),
+        RtOp::StrContains => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_contains($0, $1)"),
+        RtOp::StrTrim => rt_spec(vec![s_b], vec![s_o], true, true, "kt_str_trim($c, $0)"),
+        RtOp::StrSplit => rt_spec(vec![s_b, s_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_str_split($c, $0, $1)"),
+        RtOp::StrJoin => rt_spec(vec![arr(O::ArrayVal, Bw), s_b], vec![s_o], true, true, "kt_str_join($c, $0, $1)"),
+        RtOp::StrCmp => rt_spec(vec![s_b, s_b], vec![i], false, false, "(int64_t)kt_str_cmp($0, $1)"),
+        RtOp::StrEq => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_eq($0, $1)"),
+        RtOp::BytesLen => rt_spec(vec![b(T::Obj(O::Bytes))], vec![i], false, false, "(int64_t)kt_str_byte_len($0)"),
+        RtOp::ParseInt => rt_spec(vec![s_b], vec![bl, i], false, false, ""),
+        RtOp::ParseFloat => rt_spec(vec![s_b], vec![bl, f], false, false, ""),
+        RtOp::ShowInt => rt_spec(vec![i], vec![s_o], true, true, "kt_show_int($c, $0)"),
+        RtOp::ShowU64 => rt_spec(vec![c(T::Scalar(ScalarKind::U64))], vec![s_o], true, true, "kt_show_u64($c, $0)"),
+        RtOp::ShowFloat => rt_spec(vec![f], vec![s_o], true, true, "kt_show_float($c, $0)"),
+        RtOp::ShowStr => rt_spec(vec![s_b], vec![s_o], true, true, "kt_show_str($c, $0)"),
+        RtOp::FormatSpecI64 => rt_spec(vec![i, s_b], vec![s_o], true, true, "kt_format_spec_i64($c, $0, kt_sdata($r1), kt_slen($r1))"),
+        RtOp::FormatSpecU64 => rt_spec(vec![c(T::Scalar(ScalarKind::U64)), s_b], vec![s_o], true, true, "kt_format_spec_u64($c, $0, kt_sdata($r1), kt_slen($r1))"),
+        RtOp::FormatSpecF64 => rt_spec(vec![f, s_b], vec![s_o], true, true, "kt_format_spec_f64($c, $0, kt_sdata($r1), kt_slen($r1))"),
+        RtOp::FormatSpecStr => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_format_spec_str($c, $0, kt_sdata($r1), kt_slen($r1))"),
+        RtOp::FormatSpecBool => rt_spec(vec![bl, s_b], vec![s_o], true, true, "kt_format_spec_bool($c, (int)($0), kt_sdata($r1), kt_slen($r1))"),
+        RtOp::OrdNew(k) => {
+            let kind = match k {
+                KeyKind::Int => "KT_KEY_INT",
+                KeyKind::Float => "KT_KEY_FLOAT",
+                KeyKind::String => "KT_KEY_STRING",
+                KeyKind::Bytes => "KT_KEY_BYTES",
+            };
+            rt_spec(vec![], vec![o(T::Obj(O::Ord))], true, true, &format!("kt_ord_new($c, {kind}, NULL, NULL, NULL, NULL)"))
+        }
+        RtOp::DictNew(k, v) => {
+            let tag = |t: ValTag| match t {
+                ValTag::Unit => "KT_UNIT",
+                ValTag::Int => "KT_INT",
+                ValTag::Float => "KT_FLOAT",
+                ValTag::Ref => "KT_REF",
+            };
+            rt_spec(
+                vec![b(T::Obj(O::Ord))],
+                vec![o(T::Obj(O::Dict))],
+                true,
+                true,
+                &format!("kt_dict_new($c, $0, (uint32_t){}, (uint32_t){})", tag(k), tag(v)),
+            )
+        }
+        RtOp::DictPut => rt_spec(vec![o(T::Obj(O::Dict)), val_o, val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_put($c, $0, $1, $2)"),
+        RtOp::DictRemove => rt_spec(vec![o(T::Obj(O::Dict)), val_b], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_remove($c, $0, $1)"),
+        RtOp::DictGet => rt_spec(vec![b(T::Obj(O::Dict)), val_b], vec![bl, val_o], false, false, ""),
+        RtOp::DictSize => rt_spec(vec![b(T::Obj(O::Dict))], vec![i], false, false, "(int64_t)kt_dict_size($0)"),
+        RtOp::DictEq => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_dict_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictCmp => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![i], true, true, "(int64_t)kt_dict_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictSameBindings => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_dict_same_bindings($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictKeys => rt_spec(vec![b(T::Obj(O::Dict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_dict_to_array($c, $0, 0)"),
+        RtOp::DictValues => rt_spec(vec![b(T::Obj(O::Dict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_dict_to_array($c, $0, 1)"),
+        RtOp::SortedNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_new($c, $0)"),
+        RtOp::SortedPut => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o, val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_put($c, $0, $1, $2)"),
+        RtOp::SortedRemove => rt_spec(vec![o(T::Obj(O::SortedDict)), val_b], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_remove($c, $0, $1)"),
+        RtOp::SortedGet => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b], vec![bl, val_o], false, false, ""),
+        RtOp::SortedSize => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![i], false, false, "(int64_t)kt_sorted_size($0)"),
+        RtOp::SortedMin | RtOp::SortedMax => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![bl, val_o, val_o], false, false, ""),
+        RtOp::SortedEq => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![bl], true, true, "kt_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SortedCmp => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![i], true, true, "(int64_t)kt_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SortedKeys => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 0)"),
+        RtOp::SortedValues => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 1)"),
+        RtOp::SortedRangeKeys => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b, val_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_range_keys($c, $0, $1, $2)"),
+        RtOp::SetNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::Set))], true, true, "kt_set_new($c, $0)"),
+        RtOp::SetInsert => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_set_insert($c, $0, $1)"),
+        RtOp::SetRemove => rt_spec(vec![o(T::Obj(O::Set)), val_b], vec![o(T::Obj(O::Set))], true, true, "kt_set_remove($c, $0, $1)"),
+        RtOp::SetContains => rt_spec(vec![b(T::Obj(O::Set)), val_b], vec![bl], false, false, "kt_set_contains($0, $1)"),
+        RtOp::SetSize => rt_spec(vec![b(T::Obj(O::Set))], vec![i], false, false, "(int64_t)kt_set_size($0)"),
+        RtOp::SetToArray => rt_spec(vec![b(T::Obj(O::Set))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 0)"),
+        RtOp::HostPrint => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_print($0), (uint8_t)0)"),
+        RtOp::HostPrintln => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_println($0), (uint8_t)0)"),
+        RtOp::HostEprint => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_eprint($0), (uint8_t)0)"),
+        RtOp::HostEprintln => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_eprintln($0), (uint8_t)0)"),
+        RtOp::HostReadLine => rt_spec(vec![], vec![s_o], true, true, "kt_host_read_line($c)"),
+        RtOp::HostNowMs => rt_spec(vec![], vec![i], false, false, "kt_host_now_ms()"),
+        RtOp::HostRandUniform => rt_spec(vec![], vec![f], false, false, "kt_host_rand_uniform($c)"),
+        RtOp::HostRandInt => rt_spec(vec![i, i], vec![i], false, true, "kt_host_rand_int($c, $0, $1)"),
+        RtOp::HostBenchResetStats => rt_spec(vec![], vec![u], false, false, "(kt_host_bench_reset_stats($c), (uint8_t)0)"),
+        RtOp::HostBenchReportStats => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_bench_report_stats($c, $0), (uint8_t)0)"),
+        RtOp::HostDebugTrace => rt_spec(vec![s_b, s_b], vec![u], false, false, "(kt_host_debug_trace($0, $1), (uint8_t)0)"),
+        RtOp::HostReadFile => rt_spec(vec![s_b], vec![i32t, s_o, io_err], true, false, ""),
+        RtOp::HostWriteFile => rt_spec(vec![s_b, s_b], vec![i32t, io_err], true, false, ""),
+        RtOp::DirOpen { .. } => rt_spec(vec![s_b], vec![i32t, o(T::Obj(O::Dir)), io_err], true, false, ""),
+        RtOp::DirClose => rt_spec(vec![o(T::Obj(O::Dir))], vec![u], false, false, "(kt_dir_close($c, $0), (uint8_t)0)"),
+        RtOp::DirReadText => rt_spec(vec![dir_b, s_b], vec![i32t, s_o, io_err], true, false, ""),
+        RtOp::DirReadBytes => rt_spec(vec![dir_b, s_b], vec![i32t, o(T::Obj(O::Bytes)), io_err], true, false, ""),
+        RtOp::DirWriteText => rt_spec(vec![dir_b, s_b, s_b], vec![i32t, io_err], true, false, ""),
+        RtOp::DirWriteBytes => rt_spec(vec![dir_b, s_b, b(T::Obj(O::Bytes))], vec![i32t, io_err], true, false, ""),
+        RtOp::DirList => rt_spec(vec![dir_b, s_b], vec![i32t, arr(O::ArrayVal, Ow), io_err], true, false, ""),
+        RtOp::DirExists => rt_spec(vec![dir_b, s_b], vec![i32t, bl, io_err], true, false, ""),
+        RtOp::DirCreateDir | RtOp::DirRemoveFile | RtOp::DirRemoveDir => {
+            rt_spec(vec![dir_b, s_b], vec![i32t, io_err], true, false, "")
+        }
+        RtOp::DirRename => rt_spec(vec![dir_b, s_b, s_b], vec![i32t, io_err], true, false, ""),
+    })
+}
+fn num_spec(op: NumOp, k: ScalarKind) -> Option<RtSpec> {
+    use Mode::Copy as Cp;
+    let s = (RtTy::Scalar(k), Cp);
+    let i = (RtTy::I64, Cp);
+    let f = (RtTy::F64, Cp);
+    let bl = (RtTy::Bool, Cp);
+    let n = k.rt_name();
+    Some(match (k, op) {
+        (ScalarKind::Char, NumOp::FromI64) => rt_spec(vec![i], vec![s], false, true, "kt_char_from_i64($c, $0)"),
+        (ScalarKind::Char, NumOp::ToI64) => rt_spec(vec![s], vec![i], false, false, "((int64_t)($0))"),
+        (ScalarKind::Char, _) => return None,
+        (ScalarKind::F32, NumOp::Add | NumOp::Sub | NumOp::Mul | NumOp::Div) => {
+            let name = format!("{op:?}").to_ascii_lowercase();
+            rt_spec(vec![s, s], vec![s], false, false, &format!("kt_f32_{name}($0, $1)"))
+        }
+        (ScalarKind::F32, NumOp::Neg | NumOp::Sqrt | NumOp::Exp | NumOp::Log) => {
+            let name = format!("{op:?}").to_ascii_lowercase();
+            rt_spec(vec![s], vec![s], false, false, &format!("kt_f32_{name}($0)"))
+        }
+        (ScalarKind::F32, NumOp::FromI64) => rt_spec(vec![i], vec![s], false, false, "kt_f32_from_i64($0)"),
+        (ScalarKind::F32, NumOp::FromF64) => rt_spec(vec![f], vec![s], false, false, "kt_f32_from_f64($0)"),
+        (ScalarKind::F32, NumOp::ToF64) => rt_spec(vec![s], vec![f], false, false, "((double)($0))"),
+        (ScalarKind::F32, NumOp::ToI64) => rt_spec(vec![s], vec![i], false, true, "kt_f64_to_i64($c, (double)($0))"),
+        (ScalarKind::F32, _) => return None,
+        (_, NumOp::Add | NumOp::Sub | NumOp::Mul | NumOp::Div) => {
+            let name = format!("{op:?}").to_ascii_lowercase();
+            rt_spec(vec![s, s], vec![s], false, true, &format!("kt_{n}_{name}($c, $0, $1)"))
+        }
+        (_, NumOp::Neg) => rt_spec(vec![s], vec![s], false, true, &format!("kt_{n}_neg($c, $0)")),
+        (_, NumOp::WrappingAdd | NumOp::WrappingSub | NumOp::WrappingMul) => {
+            let name = &format!("{op:?}")[8..].to_ascii_lowercase();
+            rt_spec(vec![s, s], vec![s], false, false, &format!("kt_{n}_wrapping_{name}($0, $1)"))
+        }
+        (_, NumOp::SaturatingAdd | NumOp::SaturatingSub | NumOp::SaturatingMul) => {
+            let name = &format!("{op:?}")[10..].to_ascii_lowercase();
+            rt_spec(vec![s, s], vec![s], false, false, &format!("kt_{n}_saturating_{name}($0, $1)"))
+        }
+        (_, NumOp::CheckedAdd | NumOp::CheckedSub | NumOp::CheckedMul) => {
+            rt_spec(vec![s, s], vec![bl, s], false, false, "")
+        }
+        (_, NumOp::FromI64) => rt_spec(vec![i], vec![s], false, true, &format!("kt_{n}_from_i64($c, $0)")),
+        (_, NumOp::FromF64) => rt_spec(vec![f], vec![s], false, true, &format!("kt_{n}_from_f64($c, $0)")),
+        (ScalarKind::U64, NumOp::ToI64) => rt_spec(vec![s], vec![i], false, true, "kt_u64_to_i64_checked($c, $0)"),
+        (_, NumOp::ToI64) => rt_spec(vec![s], vec![i], false, false, "((int64_t)($0))"),
+        (_, NumOp::ToF64) => rt_spec(vec![s], vec![f], false, false, "((double)($0))"),
+        (_, NumOp::Sqrt | NumOp::Exp | NumOp::Log) => return None,
+    })
+}
+/// Resolve an abstract runtime operand type to a concrete LIR value type.
+pub fn rt_ty_val(lir: &Lir, ty: RtTy, mode: Mode) -> Option<Val> {
+    let rep = match ty {
+        RtTy::Unit => Rep::Unit,
+        RtTy::Bool => Rep::Bool,
+        RtTy::I64 => Rep::I64,
+        RtTy::I32 => Rep::I32,
+        RtTy::F64 => Rep::F64,
+        RtTy::Scalar(k) => k.rep(),
+        RtTy::Obj(RtObj::Closure(_)) => return None,
+        RtTy::Obj(o) => Rep::Ref(lir.runtime_layout(o)?),
+        RtTy::Val => Rep::Erased,
+    };
+    Some(Val { rep, mode })
+}
+/// Concrete `(params, results)` of a runtime call in `lir` (None if a required
+/// runtime layout is missing or the op is ill-formed).
+pub fn rt_op_sig(lir: &Lir, op: RtOp) -> Option<(RtSpec, Vec<Val>, Vec<Val>)> {
+    let spec = rt_op_spec(op)?;
+    let params = spec
+        .params
+        .iter()
+        .map(|&(t, m)| rt_ty_val(lir, t, m))
+        .collect::<Option<Vec<_>>>()?;
+    let results = spec
+        .results
+        .iter()
+        .map(|&(t, m)| rt_ty_val(lir, t, m))
+        .collect::<Option<Vec<_>>>()?;
+    Some((spec, params, results))
 }
