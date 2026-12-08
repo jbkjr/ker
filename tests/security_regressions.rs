@@ -938,17 +938,16 @@ fn rc2_h2_a_trap_skips_finally_and_exits_3() {
     assert_eq!((code(&e), stdout(&e).as_str()), (3, expected), "{}", stderr(&e));
     assert!(stderr(&e).contains("E_TRAP_BOUNDS"), "{}", stderr(&e));
     let n = ker_in(&dir.0, &["run", "--native-only", "body.ker"]);
-    assert_eq!(stdout(&n), expected, "{}", stderr(&n));
-    // Native trap exits are 1 until the v0.2b-rc2 runtime change lands
-    // (then 3); either way the program must not report success.
-    assert!([1, 3].contains(&code(&n)), "{}", stderr(&n));
-    // A trap inside a `finally` stops at once: the outer `finally` is skipped.
+    assert_eq!((code(&n), stdout(&n).as_str()), (3, expected), "{}", stderr(&n));
+    // A trap inside a `finally` stops at once: the outer `finally` is skipped on both backends.
     dir.write(
         "fin.ker",
         "fn main() -> Unit ! Console {\n  let _ = handle {\n    handle { 1 } { finally => { println(\"inner fin\"); let xs = [1]; println(\"{xs[3]}\") } }\n  } { finally => println(\"outer fin\") }\n  println(\"unreachable\")\n}\n",
     );
     let e = ker_in(&dir.0, &["run", "--eval", "fin.ker"]);
     assert_eq!((code(&e), stdout(&e).as_str()), (3, "inner fin\n"), "{}", stderr(&e));
+    let n = ker_in(&dir.0, &["run", "--native-only", "fin.ker"]);
+    assert_eq!((code(&n), stdout(&n).as_str()), (3, "inner fin\n"), "{}", stderr(&n));
 }
 
 #[test]

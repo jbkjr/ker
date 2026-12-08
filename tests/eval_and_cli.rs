@@ -1147,10 +1147,10 @@ fn a5_a11_runtime_contract_check_and_record_dispatch() {
 fn build_shared_writes_library_header_and_python() {
     let dir = TempDir::new("shared");
     dir.write("prog.ker", "fn main() -> Unit ! {Console} {\n  println(\"hi\")\n}\n");
-    dir.write("lib.ker", "fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n\nfn scale(x: Float, k: Float) -> Float {\n  x * k\n}\n");
+    dir.write("lib.ker", "pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n\npub fn scale(x: Float, k: Float) -> Float {\n  x * k\n}\n");
     let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
 
-    // A library without `main`: every non-generic top-level function is
+    // A library without `main`: every non-generic `pub` top-level function is
     // exported, with a C header and a Python `ctypes` wrapper.
     let args = ["build", "--shared", "--emit-header", "lib.h", "--emit-python", "lib.py", "-o", "liblib", "lib.ker"];
     let o = ker_in(&dir.0, &args);

@@ -4,9 +4,8 @@
 //! `ker run --eval` (the reference evaluator) and once with
 //! `ker run --native --native-only` (compiled C, no fallback), and must
 //! print exactly the same stdout and end the same way: a clean exit, or a
-//! runtime trap of the same category (§6.4; the evaluator exits 3 and the
-//! native binary 1, so the category is compared, not the code). Key programs
-//! also run under `--asan`.
+//! runtime trap of the same category (both back ends exit 3 on a trap). Key
+//! programs also run under `--asan`.
 //!
 //! Sections: the flagship examples; hand-written edge cases (Float `Show`
 //! against Rust's `{:?}`, `int::rem(i64::MIN, -1)`, nested same-effect handlers,
@@ -80,7 +79,7 @@ fn ker_run(file: &Path, flags: &[&str]) -> Run {
             Some(cat) => Ending::Trap(cat.to_string()),
             None => Ending::Failed(code),
         }
-    } else if native {
+    } else if native && code == 3 {
         // The native runtime prints one line: `bounds: array index`, or
         // `contract ensures: ...` for contracts.
         let line = stderr.lines().find(|l| !l.starts_with("warning:")).unwrap_or("");

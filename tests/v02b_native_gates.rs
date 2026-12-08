@@ -1684,10 +1684,10 @@ fn rc2_abort_and_clause_ordering_parity() {
         "trap_in_finally.ker",
         "fn main() ! Console {\n  let r = handle {\n    handle {\n      1\n    } {\n      finally => {\n        println(\"inner\")\n        println(\"{int::quot(1, 0)}\")\n      }\n    }\n  } {\n    finally => println(\"outer must not run\"),\n  }\n  println(\"{r}\")\n}\n",
     );
-    // (The evaluator gets the same rule in the rc2 evaluator track.)
+    let (ec, eo) = eval(&f);
     let (nc, no, ne) = native_asan(&f, &[]);
-    assert_eq!(nc, 3, "{no}{ne}");
-    assert_eq!(program_output(&no), "inner\n");
+    assert_eq!((ec, nc), (3, 3), "eval:\n{eo}\nnative:\n{no}{ne}");
+    assert_eq!((eo.as_str(), program_output(&no).as_str()), ("inner\n", "inner\n"));
     assert!(ne.contains("division by zero"), "{ne}");
 }
 
