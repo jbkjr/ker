@@ -13,6 +13,8 @@ int32_t kt_ctx_error(const KtCtx *, uint32_t *, uint32_t *, const char **);
 void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
 /* Enable/disable RuntimeStats.bench_report_stats output (default 0 = disabled). */
 void kt_ctx_set_stats_enabled(KtCtx *, int enabled);
+/* Process-wide: 0 makes every storage update copy (`--no-reuse`). */
+void kt_set_storage_reuse(int enabled);
 /* Embedders may define KER_RT_EMBEDDER_ONLY before including this header.
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY

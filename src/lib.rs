@@ -28,6 +28,7 @@ pub mod lir;
 mod lir_tests;
 pub mod lower;
 pub mod lower_lir;
+pub mod lower_mir;
 pub mod mir;
 pub mod native;
 pub mod native_rt;

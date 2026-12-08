@@ -98,6 +98,19 @@ impl<'r> Lowerer<'r> {
                 self.prog.entry = Some(fid);
             }
         }
+        if self.shared_exports {
+            for d in &r.defs {
+                if d.is_std || d.kind != DefKind::Fn || d.module != entry || r.scopes[entry].values.get("main").copied() == Some(ValueRef::Def(d.id)) {
+                    continue;
+                }
+                let generic = self.t.schemes.get(&d.id).is_some_and(|sc| sc.kinds.iter().any(|k| !k.is_row()));
+                if !generic {
+                    let args = self.default_args(d.id);
+                    let fid = self.instance(d.id, args);
+                    self.prog.exports.push(fid);
+                }
+            }
+        }
         for d in &r.defs {
             if d.is_std {
                 continue;

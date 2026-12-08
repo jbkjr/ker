@@ -312,6 +312,9 @@ pub struct Program {
     /// container: the evaluator calls them there instead of the derived
     /// behavior.
     pub core_impls: Vec<CoreImpl>,
+    /// Functions a shared library exports (`ker build --shared`): the
+    /// entry module's non-generic functions. Empty otherwise.
+    pub exports: Vec<FnId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

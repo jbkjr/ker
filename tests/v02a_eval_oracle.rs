@@ -624,11 +624,17 @@ fn main() -> Unit ! Console {
   println(show(([Money(1, "a")] < [Money(2, "a")], (Money(3, "a"), 0) > (Money(3, "b"), 1))))
 }
 "#;
-    assert_eq!(out(src), "Wallet { owner: \"ada\", cash: [5 USD, 2 EUR] }\n(1 x, [2 y])\n(true, true)\n(false, false)\n");
-    // The native back end leaves these to the evaluator.
-    let p = program(src);
-    let e = ker::native::compile_to_c(&p, &Default::default()).expect_err("evaluator only");
-    assert_eq!(e.code, "E_NATIVE_UNSUPPORTED");
+    let expected = "Wallet { owner: \"ada\", cash: [5 USD, 2 EUR] }\n(1 x, [2 y])\n(true, true)\n(false, false)\n";
+    assert_eq!(out(src), expected);
+    // The native back end calls the same user impls inside containers.
+    let dir = std::env::temp_dir().join(format!("ker-oracle-impls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = ker::native::NativeOptions { output: dir.join("impls"), ..Default::default() };
+    let r = ker::native::build_binary(&program(src), &opts).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let o = std::process::Command::new(&r.binary_path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), expected);
 }
 
 #[test]

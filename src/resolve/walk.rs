@@ -1458,6 +1458,12 @@ impl Walker<'_> {
                     }
                 }
                 Stmt::Fn(f) => {
+                    // A local function's attributes are gated like a top-level one's.
+                    for a in &f.attrs {
+                        if let Some(d) = super::checks::reserved_attr(self.source, a) {
+                            self.out.diags.push(d);
+                        }
+                    }
                     self.bind(f.id, &f.name);
                     self.out.local_fns.insert(f.id, self.def);
                     self.walk_fn(f, true);

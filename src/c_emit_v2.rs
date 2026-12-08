@@ -961,6 +961,42 @@ struct FinSite {
     args: Vec<V>,
 }
 
+/// Straight-line statements emitted before a basic-block boundary is
+/// forced. Unoptimized compilation is quadratic in the length of a basic
+/// block (clang's GlobalISel localizer and post-legalizer lowering scan the
+/// block for every constant and stack address), so 12,000 `let`s in one
+/// block took six seconds to compile at `-O0`.
+const BLOCK_STATEMENTS: usize = 32;
+/// Stack bytes allowed for each byte of C emitted into a function body.
+/// Everything that takes stack space there is written out: a variable, a
+/// temporary for a call, a value the unoptimized register allocator spills
+/// around a sanitizer check. `declared_frame_bounds_hold` holds the bound
+/// against the frames clang reports, unoptimized and optimized, with and
+/// without the sanitizers.
+const FRAME_BYTES_PER_TEXT_BYTE: u64 = 4;
+/// Extra bytes for stack structures whose declarations are short text:
+/// a prompt (`KtPrompt`, statically asserted to fit), an evidence frame
+/// and a finalizer environment (per field).
+const FRAME_BYTES_PER_PROMPT: u64 = 512;
+const FRAME_BYTES_PER_EV_FRAME: u64 = 128;
+const FRAME_BYTES_PER_FIN_FIELD: u64 = 64;
+/// The most stack kept in reserve for frames (beyond this, a function too
+/// large to fit simply fails its own stack check).
+const MAX_STACK_EXTRA: u64 = 1 << 30;
+
+/// A conservative bound on a function's C stack frame at any optimization
+/// level and under the sanitizers: from the text of its body and its stack
+/// structures, plus a page for saved registers, alignment and inlined
+/// runtime helpers, rounded up to a page.
+fn frame_bytes(text: usize, structs: u64) -> u64 {
+    (text as u64)
+        .saturating_mul(FRAME_BYTES_PER_TEXT_BYTE)
+        .saturating_add(structs)
+        .saturating_add(4096)
+        .saturating_add(4095)
+        & !4095
+}
+
 struct Emitter<'a> {
     lir: &'a Lir,
     mode: EmitMode,
@@ -979,6 +1015,13 @@ struct Emitter<'a> {
     config: Option<EmitConfig>,
     /// Uniform closure signature -> `(env layout, thunk)` bindings (dispatch table).
     closure_envs: BTreeMap<Sig, BTreeMap<Layout, Sym>>,
+    /// Sum of every generated function's declared frame bound
+    /// (`KT_STACK_EXTRA`): see [`frame_bytes`].
+    stack_extra: u64,
+    /// Serial for the labels of forced basic-block boundaries.
+    cut_serial: usize,
+    /// Straight-line statements since the last basic-block boundary.
+    run: usize,
 }
 
 impl<'a> Emitter<'a> {
@@ -1096,6 +1139,9 @@ impl<'a> Emitter<'a> {
             tape_posts,
             config: None,
             closure_envs,
+            stack_extra: 0,
+            cut_serial: 0,
+            run: 0,
         }
     }
 
@@ -1350,12 +1396,17 @@ r#"#define kt_sdata(x) ((const char *)((const KtStorage *)(const void *)(x))->da
 #define kt_slen(x) ((size_t)((const KtStorage *)(const void *)(x))->bytes)
 
 #if defined(__clang__) || defined(__GNUC__)
-#define KT_STACK_CHECK(kt_c) do { if (KT_UNLIKELY((uintptr_t)__builtin_frame_address(0) < (kt_c)->stack_low)) kt_stack_overflow(kt_c); } while (0)
+/* Does a frame of `n` bytes below this function's frame address fit above
+ * the stack limit? Every generated function checks its declared bound
+ * (the `frame <= n` comment) on entry, so no frame steps over the margin. */
+#define KT_STACK_CHECK(kt_c, n) do { uintptr_t kt_top_ = (uintptr_t)__builtin_frame_address(0); if (KT_UNLIKELY(kt_top_ <= (kt_c)->stack_low || kt_top_ - (kt_c)->stack_low < (uintptr_t)(n))) kt_stack_overflow(kt_c); } while (0)
 #define KT_COLD __attribute__((cold, noinline))
 #else
-#define KT_STACK_CHECK(kt_c) ((void)(kt_c))
+#define KT_STACK_CHECK(kt_c, n) ((void)(kt_c))
 #define KT_COLD
 #endif
+
+_Static_assert(sizeof(KtPrompt) <= 256 && sizeof(KtEvFrame) <= 64, "frame allowances (FRAME_BYTES_PER_PROMPT, FRAME_BYTES_PER_EV_FRAME) cover the stack structures");
 
 KT_MAYBE_UNUSED KT_COLD _Noreturn static void kt_stack_overflow(KtCtx *kt_ctx) {
     kt_trap(kt_ctx, KT_ERR_STACK, 0U, "stack overflow: recursion too deep (native stack limit)");
@@ -2442,8 +2493,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let cty = self.c_type(fun.vals[pv.index()].rep);
             let _ = write!(params, ", {cty} kt_v_{}", pv.0);
         }
-        let _ = writeln!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params}) {{");
-        self.out.push_str("    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx);\n");
+        let _ = write!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params}) {{");
+        // The frame bound comment and stack check go here once the body's
+        // text (and so its bound) is known.
+        let body_start = self.out.len();
+        self.out.push('\n');
+        self.run = 0;
 
         // Silence unused parameter warnings for entry params.
         for &pv in &entry_block.params {
@@ -2481,6 +2536,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             let zero = self.zero_expr(val.rep);
             let _ = writeln!(self.out, "    {cty} kt_v_{vi} = {zero};");
             let _ = writeln!(self.out, "    (void)kt_v_{vi};");
+            self.statement_boundary();
         }
 
         // Declare stack KtPrompt and KtEvFrame storage slots at function scope.
@@ -2538,7 +2594,35 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         }
 
         self.out.push_str("}\n\n");
+        let structs = (prompt_storage_vars.len() as u64)
+            .saturating_mul(FRAME_BYTES_PER_PROMPT)
+            .saturating_add((ev_frame_vars.len() as u64).saturating_mul(FRAME_BYTES_PER_EV_FRAME))
+            .saturating_add(
+                fin_sites
+                    .iter()
+                    .map(|s| (s.args.len() as u64 + 1).saturating_mul(FRAME_BYTES_PER_FIN_FIELD))
+                    .sum::<u64>(),
+            );
+        let frame = frame_bytes(self.out.len() - body_start, structs);
+        self.stack_extra = self.stack_extra.saturating_add(frame).min(MAX_STACK_EXTRA);
+        self.out.insert_str(
+            body_start,
+            &format!(" /* frame <= {frame} */\n    (void)kt_ctx;\n    KT_STACK_CHECK(kt_ctx, {frame}U);"),
+        );
         Ok(())
+    }
+
+    /// Counts a straight-line statement and forces a basic-block boundary
+    /// once the run reaches [`BLOCK_STATEMENTS`], so that unoptimized C
+    /// compiles in linear time.
+    fn statement_boundary(&mut self) {
+        self.run += 1;
+        if self.run >= BLOCK_STATEMENTS {
+            self.run = 0;
+            self.cut_serial += 1;
+            let n = self.cut_serial;
+            let _ = writeln!(self.out, "    goto kt_cut_{n}; kt_cut_{n}: ;");
+        }
     }
 
     /// F2: Immediately unwind all remaining active prompts in this function in LIFO order
@@ -2619,6 +2703,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         if emit_label {
             let _ = writeln!(self.out, "kt_bb_{bi}: ;");
         }
+        self.run = 0;
         let mut active_prompts = entry_prompts.to_vec();
         for (ii, (outs, op, span)) in block.insts.iter().enumerate() {
             self.emit_op(
@@ -2633,6 +2718,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 fin_prompts,
                 &mut active_prompts,
             )?;
+            self.statement_boundary();
         }
         self.emit_term(fun, &block.end.0, block.end.1 .0, &active_prompts, fin_prompts)?;
         Ok(())
@@ -4215,7 +4301,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         } else {
             ""
         };
+        let stack_extra = self.stack_extra;
         let stats_on = if stats { "    kt_ctx_set_stats_enabled(kt_ctx, 1);\n" } else { "" };
+        let reuse_off = if self.config.as_ref().is_some_and(|c| !c.reuse) {
+            "    kt_set_storage_reuse(0);\n"
+        } else {
+            ""
+        };
         let stats_print = if stats {
             "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=0\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes);\n        fflush(stdout);\n    }\n"
         } else {
@@ -4267,10 +4359,15 @@ static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{
 #ifndef KT_STACK_THREAD
 #define KT_STACK_THREAD 1 /* 0 runs on the initial stack (guarded by its rlimit) */
 #endif
+/* The sum of every generated function's frame bound. A function checks
+ * its own frame against the limit on entry, so the margin below the limit
+ * must hold the runtime's frames below the deepest checked one and that
+ * frame itself, however the C compiler merged frames when inlining. */
+#define KT_STACK_EXTRA {stack_extra}u
 #ifndef KT_STACK_BYTES
-#define KT_STACK_BYTES ((size_t)256 << 20)
+#define KT_STACK_BYTES (((size_t)256 << 20) + (size_t)KT_STACK_EXTRA)
 #endif
-#define KT_STACK_MARGIN ((size_t)1 << 20)
+#define KT_STACK_MARGIN (((size_t)1 << 20) + (size_t)KT_STACK_EXTRA)
 static uintptr_t kt_stack_limit_value;
 static int kt_exit_code;
 
@@ -4290,7 +4387,7 @@ static int kt_main_body(void) {{
         fprintf(stderr, "internal: failed to allocate context\n");
         return 1;
     }}
-{stats_on}    kt_ctx->stack_low = kt_stack_limit_value;
+{stats_on}{reuse_off}    kt_ctx->stack_low = kt_stack_limit_value;
     int32_t kt_st = kt_ctx_run(kt_ctx, kt_main_thunk, NULL);
 {release_globals}{stats_print}    int kt_rc = 0;
     if (kt_st == K_TRAP) {{

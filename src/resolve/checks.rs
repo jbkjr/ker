@@ -19,9 +19,12 @@ pub fn unsupported_feature(source: SourceId, span: Span, what: &str) -> Diagnost
 }
 
 /// The diagnostic for an attribute reserved for a later milestone.
-fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
+/// `@fbip` / `@fbip(0)` (fully in place) are checked by the native back end
+/// (v0.2b); a nonzero allocation budget is still reserved.
+pub(super) fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
     let milestone = match a.kind {
-        AttrKind::Fbip(_) => "v0.2b",
+        AttrKind::Fbip(None | Some(0)) => return None,
+        AttrKind::Fbip(Some(_)) => "v0.2b",
         AttrKind::Tco => "v0.3",
         AttrKind::Kernel => "v0.8",
     };

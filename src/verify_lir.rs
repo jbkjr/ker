@@ -410,6 +410,8 @@ struct Flow<'a> {
     clause_prompt: Option<V>,
     clause_labels: Set<Label>,
     clause_has_prompt_take: bool,
+    /// `ArmFinally` is checking its target (which may take its own prompt).
+    arming_finalizer: bool,
 }
 impl Flow<'_> {
     fn val(&self, v: V) -> Val {
@@ -586,8 +588,17 @@ impl Flow<'_> {
         // retain captured children (so uniqueness of any alias is lost).
         if let Target::Closure(cv, _) = t {
             let ci = self.read(s, *cv);
+            // An owned closure value, or one the caller lent us for our whole
+            // body (an entry parameter), holds its own reference for the
+            // call: consuming another argument cannot free the cell. Only a
+            // borrowed view (whose owner might be consumed here) needs the
+            // overlap check.
+            let stable = self.val(*cv).mode == Mode::Owned
+                || self.fun.blocks[self.fun.entry.index()].params.contains(cv);
             for (a, w) in args.iter().zip(&sig.params) {
-                if w.mode == Mode::Owned && (*a == *cv || Self::overlaps(&self.read(s, *a), &ci)) {
+                if w.mode == Mode::Owned
+                    && (*a == *cv || (!stable && Self::overlaps(&self.read(s, *a), &ci)))
+                {
                     self.err("closure call consumes an alias of its own closure");
                 }
             }
@@ -600,7 +611,7 @@ impl Flow<'_> {
                 }
             }
         }
-        if sig.params.iter().any(|v| v.rep == Rep::Prompt) {
+        if sig.params.iter().any(|v| v.rep == Rep::Prompt) && !self.arming_finalizer {
             self.err("cannot directly call prompt-taking handler clause");
         }
         if self.sig.fbip
@@ -1153,12 +1164,23 @@ impl Flow<'_> {
                         }
                     }
                 }
-                if let Some(sig) = self.check_call(s, target, args, live) {
-                    if sig.status != Status::NORMAL
+                if let Some(sig) = self.target(target) {
+                    if sig.params.get(1) == Some(&Val::copy(Rep::Prompt)) && args.get(1) != Some(v) {
+                        self.err("finalizer must take the prompt it is armed on");
+                    }
+                }
+                self.arming_finalizer = true;
+                let checked = self.check_call(s, target, args, live);
+                self.arming_finalizer = false;
+                if let Some(sig) = checked {
+                    // A finalizer may end in an abort (`RunFinally` and the
+                    // trap drain absorb it and restore the pending status),
+                    // but never suspend.
+                    if sig.status.suspend
                         || sig.result != Val::copy(Rep::Unit)
                         || sig.params.iter().any(|v| v.mode == Mode::Borrowed)
                     {
-                        self.err("finalizer must be normal-return unit with no borrowed captures");
+                        self.err("finalizer must be non-suspending unit with no borrowed captures");
                     }
                 }
                 if let Some(i) = s.vals.get_mut(v) {
@@ -2399,44 +2421,101 @@ fn verify_fun(
     if reachable.len() != n {
         return vec!["unreachable block".into()];
     }
-    // Exact dominator sets via intersection of predecessor sets, then exact immediate dominators.
-    let mut dom = vec![reachable.clone(); n];
-    dom[f.entry.index()] = Set::from([f.entry]);
-    loop {
-        let old = dom.clone();
-        for i in 0..n {
-            if id(i) == f.entry {
-                continue;
+    // Exact immediate dominators (Cooper, Harvey & Kennedy's iterative
+    // algorithm over reverse postorder): near-linear, where intersecting
+    // dominator sets was cubic on functions with thousands of blocks.
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    {
+        let mut visited = vec![false; n];
+        let mut stack: Vec<(usize, usize)> = vec![(f.entry.index(), 0)];
+        visited[f.entry.index()] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            if let Some(s) = successors[b].get(k) {
+                top.1 += 1;
+                let s = s.index();
+                if !visited[s] {
+                    visited[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(b);
+                stack.pop();
             }
-            let mut d = reachable.clone();
-            for p in &preds[i] {
-                d = d.intersection(&old[p.index()]).copied().collect();
-            }
-            d.insert(id(i));
-            dom[i] = d;
         }
-        if old == dom {
-            break;
+        order.reverse();
+    }
+    let mut rpo_num = vec![usize::MAX; n];
+    for (k, b) in order.iter().enumerate() {
+        rpo_num[*b] = k;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    idom[f.entry.index()] = Some(f.entry.index());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().skip(1) {
+            let mut new: Option<usize> = None;
+            for p in &preds[b] {
+                let p = p.index();
+                if idom[p].is_none() {
+                    continue;
+                }
+                new = Some(match new {
+                    None => p,
+                    Some(mut x) => {
+                        let mut y = p;
+                        while x != y {
+                            while rpo_num[x] > rpo_num[y] {
+                                x = idom[x].expect("processed block has an idom");
+                            }
+                            while rpo_num[y] > rpo_num[x] {
+                                y = idom[y].expect("processed block has an idom");
+                            }
+                        }
+                        x
+                    }
+                });
+            }
+            if new.is_some() && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
         }
     }
-    let mut parent = vec![None; n];
+    // Pre/post numbering of the dominator tree: `a` dominates `b` exactly
+    // when `b`'s interval nests in `a`'s (constant time per query, where
+    // walking up a long chain of immediate dominators was quadratic).
+    let mut children: Vec<Vec<usize>> = vec![vec![]; n];
     for i in 0..n {
         if id(i) != f.entry {
-            parent[i] = dom[i]
-                .iter()
-                .filter(|p| **p != id(i))
-                .max_by_key(|p| dom[p.index()].len())
-                .copied();
+            if let Some(p) = idom[i] {
+                children[p].push(i);
+            }
         }
     }
-    let dominates = |a: B, mut b: B| loop {
-        if a == b {
-            return true;
+    let (mut pre, mut post) = (vec![usize::MAX; n], vec![0usize; n]);
+    {
+        let mut clock = 0usize;
+        let mut stack: Vec<(usize, usize)> = vec![(f.entry.index(), 0)];
+        pre[f.entry.index()] = clock;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            if let Some(&c) = children[b].get(k) {
+                top.1 += 1;
+                clock += 1;
+                pre[c] = clock;
+                stack.push((c, 0));
+            } else {
+                clock += 1;
+                post[b] = clock;
+                stack.pop();
+            }
         }
-        match parent[b.index()] {
-            Some(p) => b = p,
-            None => return false,
-        }
+    }
+    let dominates = |a: B, b: B| {
+        let (a, b) = (a.index(), b.index());
+        pre[a] != usize::MAX && pre[b] != usize::MAX && pre[a] <= pre[b] && post[b] <= post[a]
     };
     for (i, b) in f.blocks.iter().enumerate() {
         for (v, pos) in b
@@ -2478,11 +2557,12 @@ fn verify_fun(
     let mut live_in = vec![Set::new(); n];
     let mut live_after = vec![vec![]; n];
     loop {
-        let old = live_in.clone();
+        // In-place (Gauss-Seidel) updates: a few passes, not one per block of a chain.
+        let mut changed = false;
         for (i, b) in f.blocks.iter().enumerate().rev() {
             let mut live = Set::new();
             for dst in &successors[i] {
-                live.extend(&old[dst.index()]);
+                live.extend(&live_in[dst.index()]);
             }
             live.extend(term_uses(&b.end.0));
             let mut after = vec![Set::new(); b.insts.len()];
@@ -2496,10 +2576,13 @@ fn verify_fun(
             for p in &b.params {
                 live.remove(p);
             }
-            live_in[i] = live;
+            if live_in[i] != live {
+                live_in[i] = live;
+                changed = true;
+            }
             live_after[i] = after;
         }
-        if old == live_in {
+        if !changed {
             break;
         }
     }
@@ -2530,6 +2613,7 @@ fn verify_fun(
         clause_prompt,
         clause_labels,
         clause_has_prompt_take,
+        arming_finalizer: false,
     };
     flow.run();
     flow.errors
@@ -2546,6 +2630,17 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     for h in &l.handlers {
         for c in &h.clauses {
             clause_syms.insert(c);
+        }
+    }
+    // A finalizer armed with its handler's evidence and prompt takes them
+    // like a clause does (`ArmFinally` checks the prompt is its own).
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::ArmFinally(_, Target::Direct(s), _) = op {
+                    clause_syms.insert(s);
+                }
+            }
         }
     }
     let mut clause_sigs: Set<Sig> = Set::new();

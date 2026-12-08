@@ -45,9 +45,9 @@ commands:\n\
                                --exact matches the whole name instead of a substring\n\
   build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE\n\
                                compile to a native executable (refuses programs with holes);\n\
-                               --shared [--emit-header PATH] [--emit-python PATH] (shared library\n\
-                               + C/Python bindings) is reserved for v0.2b and reports\n\
-                               E_NATIVE_UNSUPPORTED for now\n\
+                               --shared builds a shared library of the file's non-generic functions;\n\
+                               with it, --emit-header PATH writes a C header and\n\
+                               --emit-python PATH a ctypes wrapper\n\
   repl                         interactive session: expressions, `let`, declarations, :help\n\
   check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE\n\
                                type- and effect-check (--strict rejects `?hole`s;\n\
@@ -269,7 +269,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match cmd.as_str() {
         "check" => with_checked_opts(
             opts.file(0),
-            CheckOptions { release: opts.has("--release"), strict: opts.has("--strict"), contracts_verify_proved: verify_proved },
+            CheckOptions { release: opts.has("--release"), strict: opts.has("--strict"), contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, _err| {
                 if json {
@@ -359,19 +359,19 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }),
         "run" => with_lowered_opts(
             opts.file(0),
-            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, p, err| cmd_run(c, p, &opts, err),
         ),
         "build" => with_lowered_opts(
             opts.file(0),
-            CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved },
+            CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved, shared_exports: opts.has("--shared") },
             err,
             |c, p, err| cmd_build(c, p, &opts, out, err),
         ),
         "test" if json => with_checked_opts(
             opts.file(0),
-            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, err| {
                 // Review C5: `--json` callers always get a versioned document on stdout.
@@ -390,7 +390,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ),
         "test" => with_lowered_opts(
             opts.file(0),
-            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved },
+            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, p, err| cmd_test(c, p, &opts, out, err),
         ),

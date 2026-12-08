@@ -323,6 +323,10 @@ pub struct Mir {
     /// Built-in host effects: effect symbol -> per-op (in `effects[sym].ops` order)
     /// runtime fallback used natively when no Ker handler is installed.
     pub host_effects: BTreeMap<Sym, Vec<Option<crate::lir::RtOp>>>,
+    /// `Check` sites (by `caller` span) that report a specific trap code and
+    /// message instead of the generic contract failure (typed traps,
+    /// holes, contract kinds).
+    pub traps: BTreeMap<SpanId, (crate::lir::TrapCode, String)>,
 }
 impl Default for Mir {
     fn default() -> Self {
@@ -340,6 +344,7 @@ impl Default for Mir {
             fbip_defs: BTreeMap::new(),
             globals: vec![],
             host_effects: BTreeMap::new(),
+            traps: BTreeMap::new(),
         }
     }
 }
@@ -540,11 +545,36 @@ impl Check<'_> {
                 }
                 d.refs.insert(sym.clone());
             }
-            M::Let(l, a, b) => {
-                self.expr(*a, s, d);
+            M::Let(..) => {
+                // A let spine is walked iteratively with one growing scope:
+                // straight-line code of any length checks in bounded stack
+                // and linear time.
+                let mir = self.mir;
                 let mut ns = s.clone();
-                self.local(*l, &mut ns);
-                self.expr(*b, &ns, d);
+                let mut chain = Vec::new();
+                let mut cur = e;
+                while let M::Let(l, a, b) = &mir.exprs[cur.index()].op {
+                    self.expr(*a, &ns, d);
+                    self.local(*l, &mut ns);
+                    match mir.exprs.get(b.index()) {
+                        Some(bx) if matches!(bx.op, M::Let(..)) && !self.active_e.contains(b) => {
+                            self.active_e.insert(*b);
+                            self.seen_e.insert(*b);
+                            self.ty(bx.ty, &ns);
+                            self.row(&bx.row, &ns);
+                            self.span(bx.span);
+                            chain.push(*b);
+                            cur = *b;
+                        }
+                        _ => {
+                            self.expr(*b, &ns, d);
+                            break;
+                        }
+                    }
+                }
+                for c in chain {
+                    self.active_e.remove(&c);
+                }
             }
             M::Lambda(ls, b) => {
                 let mut ns = s.clone();

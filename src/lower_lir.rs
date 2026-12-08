@@ -251,7 +251,12 @@ impl TypeEnv {
                         .iter()
                         .map(|&ft| resolve_ty(mir, ft, env, resolved, errors))
                         .collect();
-                    if fvals.iter().any(|v| v.rep == Rep::Erased) {
+                    let unstorable = |v: &Val| {
+                        v.rep == Rep::Erased
+                            || matches!(v.rep, Rep::Ref(k) if env.layouts.get(k.index()).is_some_and(|d| d.kind == LayoutKind::Runtime(RtObj::Dir)))
+                    };
+                    if fvals.iter().any(unstorable) {
+                        // (Likewise a directory capability, which is never stored.)
                         // Heap cells have no erased-value scanner: a tuple holding a
                         // `Value` is never materialized; it can only be destructured
                         // directly from a multi-result runtime op (`match rt(..) { (..) => }`).
@@ -594,6 +599,10 @@ enum ClausePlan {
     },
     Tail {
         op_idx: u32,
+        /// The clause performs effects (with the handler's outer evidence)
+        /// before resuming; the prompt's state slot stays occupied while it
+        /// does, so an abort out of the clause unwinds a well-formed prompt.
+        effectful: bool,
     },
     LocalOnceTape {
         op_idx: u32,
@@ -705,6 +714,23 @@ fn collect_pattern_binds(p: &Pattern, out: &mut BTreeSet<Local>) {
 
 /// Collect all free local variables referenced in `e` that are not bound inside `e`.
 fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut BTreeSet<Local>) {
+    // Let spines are walked iteratively (bounded stack for long straight-line code).
+    if matches!(mir.exprs[e.index()].op, M::Let(..)) {
+        let mut added = Vec::new();
+        let mut cur = e;
+        while let M::Let(l, a, b) = &mir.exprs[cur.index()].op {
+            collect_free_locals(mir, *a, bound, out);
+            if bound.insert(*l) {
+                added.push(*l);
+            }
+            cur = *b;
+        }
+        collect_free_locals(mir, cur, bound, out);
+        for l in added {
+            bound.remove(&l);
+        }
+        return;
+    }
     match &mir.exprs[e.index()].op {
         M::Lit(_) | M::GetGlobal(_) | M::Ref(..) => {}
         M::Var(l) => {
@@ -840,6 +866,13 @@ fn mentions_local(mir: &Mir, e: E, target: Local) -> bool {
 }
 
 fn contains_any_resume(mir: &Mir, e: E) -> bool {
+    let mut e = e;
+    while let M::Let(_, a, b) = &mir.exprs[e.index()].op {
+        if contains_any_resume(mir, *a) {
+            return true;
+        }
+        e = *b;
+    }
     match &mir.exprs[e.index()].op {
         M::Resume(..) => true,
         M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) => false,
@@ -929,6 +962,14 @@ fn is_strictly_pure_expr(
     e: E,
     effectful_defs: &BTreeSet<Sym>,
 ) -> Result<(), String> {
+    let mut e = e;
+    while let M::Let(_, a, b) = &mir.exprs[e.index()].op {
+        if row_has_non_diverge(&mir.exprs[e.index()].row) {
+            return Err("expression has non-empty effect row".into());
+        }
+        is_strictly_pure_expr(mir, *a, effectful_defs)?;
+        e = *b;
+    }
     let expr = &mir.exprs[e.index()];
     if row_has_non_diverge(&expr.row) {
         return Err("expression has non-empty effect row".into());
@@ -1008,6 +1049,14 @@ fn verify_tail_clause_purity(
     e: E,
     effectful_defs: &BTreeSet<Sym>,
 ) -> Result<(), String> {
+    let mut e = e;
+    while let M::Let(_, a, b) = &mir.exprs[e.index()].op {
+        if row_has_non_diverge(&mir.exprs[e.index()].row) {
+            return Err("tail clause has non-empty effect row".into());
+        }
+        is_strictly_pure_expr(mir, *a, effectful_defs)?;
+        e = *b;
+    }
     let expr = &mir.exprs[e.index()];
     if row_has_non_diverge(&expr.row) {
         return Err("tail clause has non-empty effect row".into());
@@ -1037,6 +1086,13 @@ fn verify_tail_clause_purity(
 
 /// Check if an expression (or any reachable def it calls) crosses an inner `Handle` with `finally`.
 fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> bool {
+    let mut e = e;
+    while let M::Let(_, a, b) = &mir.exprs[e.index()].op {
+        if expr_crosses_finalizer(mir, *a, def_has_finally) {
+            return true;
+        }
+        e = *b;
+    }
     match &mir.exprs[e.index()].op {
         M::Lit(_) | M::GetGlobal(_) | M::Var(_) => false,
         M::Ref(sym, _) => def_has_finally.contains(sym),
@@ -1374,6 +1430,19 @@ impl<'a> LowerCtx<'a> {
             any_effect_op: &mut bool,
             has_finally: &mut bool,
         ) {
+            let mut e = e;
+            while let M::Let(_, a, b) = &mir.exprs[e.index()].op {
+                scan_expr_effects(
+                    mir,
+                    *a,
+                    handled,
+                    direct_refs,
+                    unhandled_perform,
+                    any_effect_op,
+                    has_finally,
+                );
+                e = *b;
+            }
             let expr = &mir.exprs[e.index()];
             match &expr.op {
                 M::Lit(_) | M::GetGlobal(_) | M::Var(_) => {}
@@ -1697,18 +1766,13 @@ impl<'a> LowerCtx<'a> {
             // Collect effect op param types if declared.
             let eff_decl = self.mir.effects.get(&h.label.effect);
 
-            if let Err(why) = is_strictly_pure_expr(self.mir, h.ret.1, &self.effectful_defs) {
-                errors.push(format!(
-                    "E_NATIVE_UNSUPPORTED: effectful handler return clause ({why})"
-                ));
-            }
-            if let Some(fin_e) = h.finally {
-                if let Err(why) = is_strictly_pure_expr(self.mir, fin_e, &self.effectful_defs) {
-                    errors.push(format!(
-                        "E_NATIVE_UNSUPPORTED: effectful handler finalizer ({why})"
-                    ));
-                }
-            }
+            // The return clause and `Never` clauses run inline at the handler
+            // site under the saved outer evidence once the prompt is popped,
+            // so they may perform effects like any other code there. (With
+            // tape clauses the return clause runs before `PopPrompt`; it is
+            // then lowered under evidence that masks this handler's label.)
+            // An effectful (or state-reading) finalizer is armed with the
+            // handler's outer evidence and prompt (`lower_finally_fn`).
 
             let mut clause_plans = Vec::with_capacity(h.clauses.len());
             let mut has_tape_clauses = false;
@@ -1768,11 +1832,9 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         }
-                        if let Err(why) =
-                            is_strictly_pure_expr(self.mir, c.body, &self.effectful_defs)
-                        {
+                        if arg_vals.iter().any(|v| v.rep == Rep::Erased) {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: effectful Never clause {:?} ({why})",
+                                "E_NATIVE_UNSUPPORTED: Never clause {:?} receives a dynamically typed argument",
                                 c.op
                             ));
                             continue;
@@ -1807,15 +1869,9 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         }
-                        if let Err(why) =
+                        let effectful =
                             verify_tail_clause_purity(self.mir, c.body, &self.effectful_defs)
-                        {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: effectful Tail clause {:?} ({why})",
-                                c.op
-                            ));
-                            continue;
-                        }
+                                .is_err();
                         // Check no free captures outside (args, k, state).
                         let mut allowed = BTreeSet::new();
                         for &a in &c.args {
@@ -1834,7 +1890,7 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         }
-                        clause_plans.push(ClausePlan::Tail { op_idx });
+                        clause_plans.push(ClausePlan::Tail { op_idx, effectful });
                     }
                     ResumeKind::Once => {
                         let Some(k) = c.k else {
@@ -1901,7 +1957,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             Ok(None) => {
                                 // Pure tail resume without postlude.
-                                clause_plans.push(ClausePlan::Tail { op_idx });
+                                clause_plans.push(ClausePlan::Tail { op_idx, effectful: false });
                             }
                             Ok(Some((prelude, resume_val, resume_state, result_local, postlude))) => {
                                 // Wave 2D C1: postlude runs after resume and MUST NOT read/mutate handler state.
@@ -2354,12 +2410,18 @@ impl<'a> LowerCtx<'a> {
             externs: self.externs,
             globals,
             host_effects,
-            trap_messages: BTreeMap::new(),
+            trap_messages: self.mir.traps.iter().map(|(sp, (code, msg))| ((*code, *sp), msg.clone())).collect(),
         }
     }
 }
 
 fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
+    let mut e = e;
+    while let M::Let(l, a, b) = &mir.exprs[e.index()].op {
+        out.insert(*l, mir.exprs[a.index()].ty);
+        collect_let_types(mir, *a, out);
+        e = *b;
+    }
     match &mir.exprs[e.index()].op {
         M::Let(l, a, b) => {
             out.insert(*l, mir.exprs[a.index()].ty);
@@ -2608,10 +2670,22 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
 // Pass 1: Mir -> RawFun SSA CFG Builder
 // ============================================================================
 
+/// How a finalizer reaches its handler: armed with the handler's outer
+/// evidence and prompt so it can perform effects and read the state.
+struct FinallyVia {
+    handler: HandlerId,
+    label: Label,
+    state: Option<(Local, Val)>,
+    effectful: bool,
+}
+
 struct TailClauseCtx {
     handler_id: HandlerId,
     prompt_v: V,
     k_local: Local,
+    /// Effectful clause: the state slot is refilled at entry, so the final
+    /// resume must take (and drop) the slot's state before resuming.
+    refill: Option<Val>,
 }
 
 struct FnBuilder<'c, 'm, 'r> {
@@ -2727,13 +2801,20 @@ impl FnBuilder<'_, '_, '_> {
                     .emit(self.cur_b, vec![dst], RawOp::Lir(Op::FnRef(sym.clone())), span);
                 Ok(Some(dst))
             }
-            M::Let(l, a, b) => {
-                let Some(av) = self.lower_expr(*a, env)? else {
-                    return Ok(None);
-                };
+            M::Let(..) => {
+                // The let spine is lowered iteratively into one environment:
+                // bounded stack and linear time for straight-line code.
+                let mir = self.ctx.mir;
                 let mut nenv = env.clone();
-                nenv.insert(*l, av);
-                self.lower_expr(*b, &nenv)
+                let mut cur = e;
+                while let M::Let(l, a, b) = &mir.exprs[cur.index()].op {
+                    let Some(av) = self.lower_expr(*a, &nenv)? else {
+                        return Ok(None);
+                    };
+                    nenv.insert(*l, av);
+                    cur = *b;
+                }
+                self.lower_expr(cur, &nenv)
             }
             M::Lambda(params, body) => {
                 // Lift non-capturing lambda to top-level function.
@@ -3351,6 +3432,15 @@ impl FnBuilder<'_, '_, '_> {
                     },
                     None => None,
                 };
+                if let Some(st_ty) = self.tail_clause.as_ref().and_then(|tc| tc.refill) {
+                    let stale = self.rf.fresh_val(st_ty);
+                    self.rf.emit(
+                        self.cur_b,
+                        vec![stale],
+                        RawOp::Lir(Op::PromptTake(hid, prompt_v)),
+                        span,
+                    );
+                }
                 let rty = self.rf.vals[vv.index()];
                 let res_v = self.rf.fresh_val(rty);
                 self.rf.emit(
@@ -3383,8 +3473,9 @@ impl FnBuilder<'_, '_, '_> {
                 };
                 let ok_b = self.rf.new_block(vec![], false);
                 let trap_b = self.rf.new_block(vec![], true);
+                let code = self.ctx.mir.traps.get(&c.caller).map_or(TrapCode::Contract, |t| t.0);
                 self.rf
-                    .terminate(trap_b, Term::Trap(TrapCode::Contract, c.caller), c.caller);
+                    .terminate(trap_b, Term::Trap(code, c.caller), c.caller);
                 self.rf.terminate(
                     self.cur_b,
                     Term::Branch(cond_v, (ok_b, vec![]), (trap_b, vec![])),
@@ -3657,9 +3748,19 @@ impl FnBuilder<'_, '_, '_> {
         match want.rep {
             Rep::I64 | Rep::F64 => {
                 let op = if want.rep == Rep::I64 { RtOp::ValToI64 } else { RtOp::ValToF64 };
+                // `ValTo*` reads a borrowed value; an owned one is lent for
+                // the read and dropped afterwards.
+                let arg = if have.mode == Mode::Owned {
+                    let bv = self.rf.fresh_val(Val::borrowed(Rep::Erased));
+                    self.rf.borrow_owners.insert(bv, v);
+                    self.rf.emit(self.cur_b, vec![bv], RawOp::Lir(Op::Borrow(v)), span);
+                    bv
+                } else {
+                    v
+                };
                 let out = self.rf.fresh_val(Val::copy(want.rep));
                 self.rf
-                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::RtCall(op, vec![v])), span);
+                    .emit(self.cur_b, vec![out], RawOp::Lir(Op::RtCall(op, vec![arg])), span);
                 Ok(out)
             }
             Rep::Unit => {
@@ -4061,7 +4162,7 @@ impl FnBuilder<'_, '_, '_> {
         for (clause, cplan) in h.clauses.iter().zip(&plan.clauses) {
             let op_idx = match cplan {
                 ClausePlan::Never { op_idx, .. }
-                | ClausePlan::Tail { op_idx }
+                | ClausePlan::Tail { op_idx, .. }
                 | ClausePlan::LocalOnceTape { op_idx, .. } => *op_idx,
             };
             let (op_arg_vals, op_ret_val) = if let Some(ed) = eff_decl {
@@ -4091,9 +4192,11 @@ impl FnBuilder<'_, '_, '_> {
             }
 
             match cplan {
-                ClausePlan::Tail { .. } => {
+                ClausePlan::Tail { effectful, .. } => {
                     let csym = self.lower_tail_clause_fn(
                         hid,
+                        &h.label,
+                        *effectful,
                         h.state.map(|(l, _)| l),
                         st_val_opt,
                         clause,
@@ -4182,18 +4285,36 @@ impl FnBuilder<'_, '_, '_> {
 
         // Optional finally arming.
         if let Some(fin_e) = h.finally {
-            let mut bound = BTreeSet::new();
+            let mir = self.ctx.mir;
+            // The handler state is read from the prompt when the finalizer
+            // runs (it sees the state as it is then), never captured here.
+            let mut bound: BTreeSet<Local> = h.state.map(|(l, _)| l).into_iter().collect();
             let mut free = BTreeSet::new();
-            collect_free_locals(self.ctx.mir, fin_e, &mut bound, &mut free);
+            collect_free_locals(mir, fin_e, &mut bound, &mut free);
             let cap_locals: Vec<Local> = free.into_iter().collect();
-            let mut cap_vs = Vec::with_capacity(cap_locals.len());
+            let reads_state = h.state.is_some_and(|(l, _)| mentions_local(mir, fin_e, l));
+            let effectful = is_strictly_pure_expr(mir, fin_e, &self.ctx.effectful_defs).is_err();
+            let via_prompt = reads_state || effectful;
+            let mut cap_vs = Vec::with_capacity(cap_locals.len() + 2);
+            if via_prompt {
+                cap_vs.push(outer_ev);
+                cap_vs.push(prompt_v);
+            }
             let mut cap_vals = Vec::with_capacity(cap_locals.len());
             for &cl in &cap_locals {
-                let cv = env[&cl];
+                let cv = *env.get(&cl).ok_or_else(|| {
+                    vec![format!("finalizer capture {cl:?} is not in scope")]
+                })?;
                 cap_vs.push(cv);
                 cap_vals.push(self.rf.vals[cv.index()]);
             }
-            let fin_sym = self.lower_finally_fn(fin_e, &cap_locals, &cap_vals, span)?;
+            let via = via_prompt.then(|| FinallyVia {
+                handler: hid,
+                label: h.label.clone(),
+                state: h.state.map(|(l, _)| l).zip(st_val_opt),
+                effectful,
+            });
+            let fin_sym = self.lower_finally_fn(fin_e, &cap_locals, &cap_vals, via, span)?;
             self.rf.emit(
                 self.cur_b,
                 vec![],
@@ -4252,7 +4373,10 @@ impl FnBuilder<'_, '_, '_> {
                 // Keep prompt active through return expr so we can run TapeFold before PopPrompt.
                 let ret_ab = self.rf.new_block(vec![], false);
                 self.abort_stack.push(ret_ab);
+                let saved_ev = self.cur_ev;
+                self.mask_own_label_while_active(h, h.ret.1, outer_ev, span);
                 let rv_opt = self.lower_expr(h.ret.1, &renv)?;
+                self.cur_ev = saved_ev;
                 self.abort_stack.pop();
                 if let Some(rv) = rv_opt {
                     let folded = self.rf.fresh_val(res_val);
@@ -4272,19 +4396,7 @@ impl FnBuilder<'_, '_, '_> {
                         .terminate(self.cur_b, Term::Jump((merge_b, vec![folded])), span);
                 }
                 // Wire `ret_ab` if reached (pop prompt & propagate outer abort).
-                let ret_ab_used = self.rf.blocks.iter().any(|blk| {
-                    blk.end
-                        .as_ref()
-                        .is_some_and(|(t, _)| lir_term_edges(t).iter().any(|e| e.0 == ret_ab))
-                });
-                if ret_ab_used {
-                    self.cur_b = ret_ab;
-                    self.rf
-                        .emit(ret_ab, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
-                    let outer_ab = self.current_abort_block(span);
-                    self.rf
-                        .terminate(ret_ab, Term::Jump((outer_ab, vec![])), span);
-                }
+                self.wire_active_prompt_abort(ret_ab, prompt_v, span);
             }
         }
 
@@ -4443,7 +4555,10 @@ impl FnBuilder<'_, '_, '_> {
                         // ASTRA `41` WITNESS: fold accumulated prompt tape over same-prompt abort answer!
                         let cl_ab = self.rf.new_block(vec![], false);
                         self.abort_stack.push(cl_ab);
+                        let saved_ev = self.cur_ev;
+                        self.mask_own_label_while_active(h, clause.body, outer_ev, span);
                         let av_opt = self.lower_expr(clause.body, &cenv)?;
+                        self.cur_ev = saved_ev;
                         self.abort_stack.pop();
                         if let Some(av) = av_opt {
                             let folded = self.rf.fresh_val(res_val);
@@ -4469,19 +4584,7 @@ impl FnBuilder<'_, '_, '_> {
                                 span,
                             );
                         }
-                        let cl_ab_used = self.rf.blocks.iter().any(|blk| {
-                            blk.end
-                                .as_ref()
-                                .is_some_and(|(t, _)| lir_term_edges(t).iter().any(|e| e.0 == cl_ab))
-                        });
-                        if cl_ab_used {
-                            self.cur_b = cl_ab;
-                            self.rf
-                                .emit(cl_ab, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
-                            let outer_ab = self.current_abort_block(span);
-                            self.rf
-                                .terminate(cl_ab, Term::Jump((outer_ab, vec![])), span);
-                        }
+                        self.wire_active_prompt_abort(cl_ab, prompt_v, span);
                     }
                 }
             }
@@ -4497,9 +4600,65 @@ impl FnBuilder<'_, '_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Code that runs while this handler's prompt is still on the stack but
+    /// semantically outside the handler (a return or abort clause before the
+    /// tape fold) performs under evidence that skips the handler itself.
+    fn mask_own_label_while_active(&mut self, h: &Handler, e: E, outer_ev: V, span: SpanId) {
+        if is_strictly_pure_expr(self.ctx.mir, e, &self.ctx.effectful_defs).is_ok() {
+            return;
+        }
+        let masked = self.rf.fresh_val(Val::copy(Rep::Evidence));
+        self.rf.emit(
+            self.cur_b,
+            vec![masked],
+            RawOp::Lir(Op::Mask(outer_ev, h.label.clone())),
+            span,
+        );
+        self.cur_ev = Some(masked);
+    }
+
+    /// Wire the abort exit `ab` of code running under the still-active
+    /// `prompt`: the abort is claimed against the prompt (it cannot target
+    /// it, so a match is a cold trap); otherwise the prompt is popped and the
+    /// abort continues outwards.
+    fn wire_active_prompt_abort(&mut self, ab: B, prompt_v: V, span: SpanId) {
+        let used = self.rf.blocks.iter().any(|blk| {
+            blk.end
+                .as_ref()
+                .is_some_and(|(t, _)| lir_term_edges(t).iter().any(|e| e.0 == ab))
+        });
+        if !used {
+            return;
+        }
+        let op_v = self.rf.fresh_val(Val::copy(Rep::I32));
+        let pkt_v = self.rf.fresh_val(Val::owned(Rep::Erased));
+        let matched_b = self.rf.new_block(vec![op_v, pkt_v], true);
+        self.rf
+            .terminate(matched_b, Term::Trap(TrapCode::Explicit, span), span);
+        let unmatched_b = self.rf.new_block(vec![], false);
+        self.rf.terminate(
+            ab,
+            Term::ClaimAbort {
+                prompt: prompt_v,
+                matched: (matched_b, vec![]),
+                unmatched: (unmatched_b, vec![]),
+            },
+            span,
+        );
+        self.cur_b = unmatched_b;
+        self.rf
+            .emit(unmatched_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
+        let outer_ab = self.current_abort_block(span);
+        self.rf
+            .terminate(unmatched_b, Term::Jump((outer_ab, vec![])), span);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_tail_clause_fn(
         &mut self,
         hid: HandlerId,
+        label: &Label,
+        effectful: bool,
         st_local: Option<Local>,
         st_val_opt: Option<Val>,
         clause: &Clause,
@@ -4509,7 +4668,10 @@ impl FnBuilder<'_, '_, '_> {
     ) -> Result<Sym, Vec<String>> {
         let mut params = vec![Val::copy(Rep::Evidence), Val::copy(Rep::Prompt)];
         params.extend_from_slice(op_arg_vals);
-        let sig = Signature::normal(params.clone(), op_ret_val);
+        let mut sig = Signature::normal(params.clone(), op_ret_val);
+        if effectful {
+            sig.status = Status::ABORT;
+        }
         let sig_id = self.ctx.alloc_sig(sig);
         let csym = self.ctx.synth_sym("tail_clause");
 
@@ -4539,18 +4701,42 @@ impl FnBuilder<'_, '_, '_> {
         if let Some(sl) = st_local {
             cenv.insert(sl, taken_v);
         }
+        // An effectful clause refills the slot at once (keeping a reference
+        // to the state for its own reads) and runs under evidence that skips
+        // its own prompt: the clause is outside its handler, so its
+        // operations go to the next handler out.
+        let mut clause_ev = ev_v;
+        if effectful {
+            let unit_v = crf.fresh_val(Val::copy(Rep::Unit));
+            crf.emit(eb, vec![unit_v], RawOp::Lir(Op::Const(Literal::Unit)), span);
+            let echo = crf.fresh_val(Val::copy(Rep::Unit));
+            crf.emit(
+                eb,
+                vec![echo],
+                RawOp::Lir(Op::PromptResume {
+                    handler: hid,
+                    prompt: prompt_v,
+                    value: unit_v,
+                    state: st_val_opt.map(|_| taken_v),
+                }),
+                span,
+            );
+            clause_ev = crf.fresh_val(Val::copy(Rep::Evidence));
+            crf.emit(eb, vec![clause_ev], RawOp::Lir(Op::Mask(ev_v, label.clone())), span);
+        }
 
         let mut cb = FnBuilder {
             ctx: self.ctx,
             rf: &mut crf,
             cur_b: eb,
-            cur_ev: Some(ev_v),
+            cur_ev: Some(clause_ev),
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
             tail_clause: Some(TailClauseCtx {
                 handler_id: hid,
                 prompt_v,
                 k_local: clause.k.unwrap(),
+                refill: effectful.then(|| st_val_opt.unwrap_or(Val::copy(Rep::Unit))),
             }),
             errors: Vec::new(),
         };
@@ -4813,28 +4999,72 @@ impl FnBuilder<'_, '_, '_> {
         fin_e: E,
         cap_locals: &[Local],
         cap_vals: &[Val],
+        via: Option<FinallyVia>,
         span: SpanId,
     ) -> Result<Sym, Vec<String>> {
-        let sig = Signature::normal(cap_vals.to_vec(), Val::copy(Rep::Unit));
+        let mut params = Vec::with_capacity(cap_vals.len() + 2);
+        if via.is_some() {
+            params.push(Val::copy(Rep::Evidence));
+            params.push(Val::copy(Rep::Prompt));
+        }
+        params.extend_from_slice(cap_vals);
+        let mut sig = Signature::normal(params.clone(), Val::copy(Rep::Unit));
+        if via.as_ref().is_some_and(|v| v.effectful) {
+            // An abort out of a finalizer is absorbed by `RunFinally`.
+            sig.status = Status::ABORT;
+        }
         let sig_id = self.ctx.alloc_sig(sig);
         let fsym = self.ctx.synth_sym("finally");
 
         let mut frf = RawFun::new(sig_id);
-        let mut e_ps = Vec::with_capacity(cap_vals.len());
-        for &pv in cap_vals {
+        let mut e_ps = Vec::with_capacity(params.len());
+        for &pv in &params {
             e_ps.push(frf.fresh_val(pv));
         }
         let eb = frf.new_block(e_ps.clone(), false);
+        let skip = if via.is_some() { 2 } else { 0 };
         let mut fenv = BTreeMap::new();
         for (i, &cl) in cap_locals.iter().enumerate() {
-            fenv.insert(cl, e_ps[i]);
+            fenv.insert(cl, e_ps[skip + i]);
+        }
+        let mut fin_ev = None;
+        if let Some(v) = &via {
+            let (ev_v, prompt_v) = (e_ps[0], e_ps[1]);
+            if let Some((sl, st_val)) = v.state {
+                if mentions_local(self.ctx.mir, fin_e, sl) {
+                    // Peek: take the state and put it straight back, keeping
+                    // a reference for the finalizer's reads.
+                    let taken = frf.fresh_val(st_val);
+                    frf.emit(eb, vec![taken], RawOp::Lir(Op::PromptTake(v.handler, prompt_v)), span);
+                    let unit_v = frf.fresh_val(Val::copy(Rep::Unit));
+                    frf.emit(eb, vec![unit_v], RawOp::Lir(Op::Const(Literal::Unit)), span);
+                    let echo = frf.fresh_val(Val::copy(Rep::Unit));
+                    frf.emit(
+                        eb,
+                        vec![echo],
+                        RawOp::Lir(Op::PromptResume {
+                            handler: v.handler,
+                            prompt: prompt_v,
+                            value: unit_v,
+                            state: Some(taken),
+                        }),
+                        span,
+                    );
+                    fenv.insert(sl, taken);
+                }
+            }
+            // The finalizer runs while the prompt is still installed, but
+            // outside the handler: its operations skip the handler itself.
+            let masked = frf.fresh_val(Val::copy(Rep::Evidence));
+            frf.emit(eb, vec![masked], RawOp::Lir(Op::Mask(ev_v, v.label.clone())), span);
+            fin_ev = Some(masked);
         }
 
         let mut fb = FnBuilder {
             ctx: self.ctx,
             rf: &mut frf,
             cur_b: eb,
-            cur_ev: None,
+            cur_ev: fin_ev,
             abort_stack: Vec::new(),
             loop_stack: Vec::new(),
             tail_clause: None,
@@ -5289,13 +5519,14 @@ fn compute_raw_liveness(rf: &RawFun) -> (Vec<BTreeSet<V>>, Vec<Vec<BTreeSet<V>>>
     let mut live_in = vec![BTreeSet::new(); n];
     let mut live_after = vec![vec![]; n];
     loop {
-        let old = live_in.clone();
+        // In-place (Gauss-Seidel) updates: a few passes, not one per block of a chain.
+        let mut changed = false;
         for bi in (0..n).rev() {
             let blk = &rf.blocks[bi];
             let mut live = BTreeSet::new();
             if let Some((term, _)) = &blk.end {
                 for e in lir_term_edges(term) {
-                    live.extend(&old[e.0.index()]);
+                    live.extend(&live_in[e.0.index()]);
                 }
                 live.extend(lir_term_uses(term));
             }
@@ -5310,10 +5541,13 @@ fn compute_raw_liveness(rf: &RawFun) -> (Vec<BTreeSet<V>>, Vec<Vec<BTreeSet<V>>>
             for p in &blk.params {
                 live.remove(p);
             }
-            live_in[bi] = live;
+            if live_in[bi] != live {
+                live_in[bi] = live;
+                changed = true;
+            }
             live_after[bi] = after;
         }
-        if old == live_in {
+        if !changed {
             break;
         }
     }
@@ -5720,12 +5954,13 @@ fn insert_perceus_rc(
     let mut live_in = vec![BTreeSet::new(); n];
     let mut live_after = vec![vec![]; n];
     loop {
-        let old = live_in.clone();
+        // In-place (Gauss-Seidel) updates: a few passes, not one per block of a chain.
+        let mut changed = false;
         for bi in (0..n).rev() {
             let blk = &blocks[bi];
             let mut live = BTreeSet::new();
             for e in lir_term_edges(&blk.end.0) {
-                live.extend(&old[e.0.index()]);
+                live.extend(&live_in[e.0.index()]);
             }
             live.extend(lir_term_uses(&blk.end.0));
             let mut after = vec![BTreeSet::new(); blk.insts.len()];
@@ -5739,10 +5974,13 @@ fn insert_perceus_rc(
             for p in &blk.params {
                 live.remove(p);
             }
-            live_in[bi] = live;
+            if live_in[bi] != live {
+                live_in[bi] = live;
+                changed = true;
+            }
             live_after[bi] = after;
         }
-        if old == live_in {
+        if !changed {
             break;
         }
     }
@@ -9007,7 +9245,16 @@ mod tests {
     // prelude / Never / return / finally clauses!
     // -------------------------------------------------------------------------
     #[test]
-    fn fable_low1_effectful_clauses_rejected_with_e_native_unsupported() {
+    fn fable_low1_effectful_clauses_lower_except_once_prelude() {
+        // Since v0.2b-3B effectful Tail, Never, return and finally clauses
+        // lower (and pass verify_lir); an effectful Once prelude is still
+        // E_NATIVE_UNSUPPORTED.
+        let assert_supported = |name: &str, mir: &Mir| {
+            verify_mir(mir).unwrap_or_else(|e| panic!("{name}: test Mir invalid: {e:?}"));
+            if let Err(errs) = lower_mir_to_lir(mir) {
+                panic!("{name}: must lower, got {errs:?}");
+            }
+        };
         let assert_unsupported = |name: &str, mir: &Mir| {
             verify_mir(mir).unwrap_or_else(|e| panic!("{name}: test Mir invalid: {e:?}"));
             let errs = lower_mir_to_lir(mir)
@@ -9053,7 +9300,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![bl]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("effectful_tail_clause", &b.finish());
+            assert_supported("effectful_tail_clause", &b.finish());
         }
 
         // 2. Effectful Once prelude
@@ -9132,7 +9379,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![bl]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("effectful_never_clause", &b.finish());
+            assert_supported("effectful_never_clause", &b.finish());
         }
 
         // 4. Effectful return clause
@@ -9168,7 +9415,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![bl]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("effectful_return_clause", &b.finish());
+            assert_supported("effectful_return_clause", &b.finish());
         }
 
         // 5. Effectful finally clause
@@ -9204,7 +9451,7 @@ mod tests {
             );
             let tm = b.fn_ty(vec![], b.t_i64, vec![bl]);
             b.def_fn("main", tm, vec![], h);
-            assert_unsupported("effectful_finally_clause", &b.finish());
+            assert_supported("effectful_finally_clause", &b.finish());
         }
     }
 
@@ -10099,7 +10346,8 @@ int main(void) {
 
         // Runaway recursion traps with the stack category, never a segfault.
         let deep_c = build(1_000_000_000);
-        assert!(deep_c.contains("KT_STACK_CHECK(kt_ctx);"));
+        // Every function checks its declared frame bound on entry.
+        assert!(deep_c.contains("KT_STACK_CHECK(kt_ctx, ") && deep_c.contains("/* frame <= "));
         for (variant, flags) in [("gate6_pthread", &[][..]), ("gate6_main_thread", &["-DKT_STACK_THREAD=0"][..])] {
             let bin = gate_build(variant, &deep_c, &[], flags);
             let (code, out, err) = gate_run(&bin);

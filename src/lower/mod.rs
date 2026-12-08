@@ -51,6 +51,7 @@ pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Re
         l.proved_domain = c.obligations.proved_domain_checks();
     }
     l.declare();
+    l.shared_exports = c.opts.shared_exports;
     l.roots();
     l.drain();
     if !l.diags.is_empty() {
@@ -180,6 +181,8 @@ pub struct Lowerer<'r> {
     resume_state: HashMap<NodeId, NodeId>,
     /// Release build: `spec` contracts are erased.
     release: bool,
+    /// Root the entry module's non-generic functions as exports.
+    shared_exports: bool,
     /// Keep statically proved checks (marked `proved`).
     verify_proved: bool,
     /// `verify_proved` only: domain obligations (index, key, divisor,
@@ -211,6 +214,7 @@ impl<'r> Lowerer<'r> {
                 source_digest: c.sources.get(c.entry).sha256_digest().to_string(),
                 sources: c.sources.files().iter().map(|f| f.name.clone()).collect(),
                 core_impls: vec![],
+                exports: vec![],
             },
             type_map: HashMap::new(),
             effect_map: HashMap::new(),
@@ -223,6 +227,7 @@ impl<'r> Lowerer<'r> {
             diags: Vec::new(),
             instance_counts: HashMap::new(),
             mono_failed: None,
+            shared_exports: false,
             poly_decls: HashMap::new(),
             poly_insts: HashMap::new(),
             poly_tokens: 0,

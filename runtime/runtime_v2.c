@@ -578,8 +578,10 @@ const double *kt_array_f64(const KtStorage *s,size_t *n) {
     if (n) *n=s->bytes/8;
     return s->data;
 }
+static int kt_storage_reuse = 1;
+void kt_set_storage_reuse(int enabled) { kt_storage_reuse = enabled != 0; }
 int kt_storage_donatable(const KtStorage *s) {
-    if (!s || !kt_unique(&s->h) || s->borrows) return 0;
+    if (!kt_storage_reuse || !s || !kt_unique(&s->h) || s->borrows) return 0;
     if (s->flags&KT_STORAGE_INLINE) return 1;
     return s->lease && kt_unique(&s->lease->h) && !s->lease->released &&
            !s->lease->fence && s->lease->epoch==s->epoch &&
@@ -3296,6 +3298,15 @@ static int errno_to_io_kind(int e) {
     }
 }
 
+/* An OS error's message as the reference evaluator renders it (Rust's
+ * `io::Error` display): "<strerror text> (os error <errno>)". Valid until the
+ * next call on this thread; callers copy it into a Ker string at once. */
+static const char *os_err_msg(int e) {
+    static _Thread_local char buf[256];
+    snprintf(buf, sizeof buf, "%s (os error %d)", strerror(e), e);
+    return buf;
+}
+
 static void set_io_err(KtCtx *c, KtStorage **out_err, const char *msg) {
     if (!out_err) return;
     size_t n = strlen(msg);
@@ -3375,7 +3386,7 @@ int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, 
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
-        set_io_err(c, out_err, strerror(open_err));
+        set_io_err(c, out_err, os_err_msg(open_err));
         return errno_to_io_kind(open_err);
     }
     unsigned char *buf = NULL;
@@ -3383,7 +3394,7 @@ int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, 
     int rerr = read_all_fd(fd, &buf, &len);
     (void)close(fd);
     if (rerr != 0) {
-        set_io_err(c, out_err, strerror(rerr));
+        set_io_err(c, out_err, os_err_msg(rerr));
         return errno_to_io_kind(rerr);
     }
     if (len && !utf8(buf, len)) {
@@ -3417,14 +3428,14 @@ int kt_host_write_file(KtCtx *c, const KtStorage *path, const KtStorage *content
     int open_err = fd < 0 ? errno : 0;
     if (cpath != small) free(cpath);
     if (fd < 0) {
-        set_io_err(c, out_err, strerror(open_err));
+        set_io_err(c, out_err, os_err_msg(open_err));
         return errno_to_io_kind(open_err);
     }
     int werr = write_all_fd(fd, (const unsigned char *)content->data, (size_t)content->bytes);
     int cerr = close(fd) < 0 ? errno : 0;
     int err = werr ? werr : cerr;
     if (err != 0) {
-        set_io_err(c, out_err, strerror(err));
+        set_io_err(c, out_err, os_err_msg(err));
         return errno_to_io_kind(err);
     }
     return KT_IO_OK;
@@ -3456,7 +3467,7 @@ int kt_dir_open(KtCtx *c, const KtStorage *path, int writable, KtDir **out_dir, 
     if (fd < 0) {
         kt_resource_disarm(c, res);
         mem_free(c, d);
-        set_io_err(c, out_err, strerror(err));
+        set_io_err(c, out_err, os_err_msg(err));
         int kind = errno_to_io_kind(err);
         return kind == KT_IO_PATH_ESCAPE ? KT_IO_INVALID_INPUT : kind;
     }
@@ -3466,7 +3477,7 @@ int kt_dir_open(KtCtx *c, const KtStorage *path, int writable, KtDir **out_dir, 
         (void)close(fd);
         kt_resource_disarm(c, res);
         mem_free(c, d);
-        set_io_err(c, out_err, strerror(err));
+        set_io_err(c, out_err, os_err_msg(err));
         return errno_to_io_kind(err);
     }
     kt_resource_arm_fd(c, res, fd);
@@ -3545,7 +3556,7 @@ static int dir_check_leaf(int parent_fd, const char *leaf, uint64_t root_dev,
     struct stat st;
     if (fstatat(parent_fd, leaf, &st, AT_SYMLINK_NOFOLLOW) < 0) {
         int e = errno;
-        *err_msg = strerror(e);
+        *err_msg = os_err_msg(e);
         return errno_to_io_kind(e);
     }
     if (S_ISLNK(st.st_mode)) {
@@ -3592,7 +3603,7 @@ static int dir_walk(const KtDir *dir, const KtStorage *rel, int walk_all,
     int cur = openat(dir->fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cur < 0) {
         int e = errno;
-        *err_msg = strerror(e);
+        *err_msg = os_err_msg(e);
         return errno_to_io_kind(e);
     }
     const char *p = (const char *)rel->data;
@@ -3644,13 +3655,13 @@ static int dir_walk(const KtDir *dir, const KtStorage *rel, int walk_all,
         if (seg != seg_small) free(seg);
         (void)close(cur);
         if (next < 0) {
-            *err_msg = strerror(oerr);
+            *err_msg = os_err_msg(oerr);
             return errno_to_io_kind(oerr);
         }
         if (fstat(next, &st) < 0) {
             int e = errno;
             (void)close(next);
-            *err_msg = strerror(e);
+            *err_msg = os_err_msg(e);
             return errno_to_io_kind(e);
         }
         if ((uint64_t)st.st_dev != dir->dev) {
@@ -3689,13 +3700,13 @@ static int dir_read_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path
     int oerr = ffd < 0 ? errno : 0;
     (void)close(parent_fd);
     if (ffd < 0) {
-        set_io_err(c, out_err, strerror(oerr));
+        set_io_err(c, out_err, os_err_msg(oerr));
         return errno_to_io_kind(oerr);
     }
     if (fstat(ffd, &st) < 0) {
         int e = errno;
         (void)close(ffd);
-        set_io_err(c, out_err, strerror(e));
+        set_io_err(c, out_err, os_err_msg(e));
         return errno_to_io_kind(e);
     }
     if ((uint64_t)st.st_dev != dir->dev) {
@@ -3714,7 +3725,7 @@ static int dir_read_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path
     int rerr = read_all_fd(ffd, &buf, &len);
     (void)close(ffd);
     if (rerr != 0) {
-        set_io_err(c, out_err, strerror(rerr));
+        set_io_err(c, out_err, os_err_msg(rerr));
         return errno_to_io_kind(rerr);
     }
     if (as_text && len && !utf8(buf, len)) {
@@ -3780,13 +3791,13 @@ static int dir_write_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_pat
     int oerr = ffd < 0 ? errno : 0;
     (void)close(parent_fd);
     if (ffd < 0) {
-        set_io_err(c, out_err, strerror(oerr));
+        set_io_err(c, out_err, os_err_msg(oerr));
         return errno_to_io_kind(oerr);
     }
     if (fstat(ffd, &st) < 0) {
         int e = errno;
         (void)close(ffd);
-        set_io_err(c, out_err, strerror(e));
+        set_io_err(c, out_err, os_err_msg(e));
         return errno_to_io_kind(e);
     }
     if ((uint64_t)st.st_dev != dir->dev) {
@@ -3803,14 +3814,14 @@ static int dir_write_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_pat
     if (ftruncate(ffd, 0) < 0) {
         int e = errno;
         (void)close(ffd);
-        set_io_err(c, out_err, strerror(e));
+        set_io_err(c, out_err, os_err_msg(e));
         return errno_to_io_kind(e);
     }
     int werr = write_all_fd(ffd, (const unsigned char *)data->data, (size_t)data->bytes);
     int cerr = close(ffd) < 0 ? errno : 0;
     int err = werr ? werr : cerr;
     if (err != 0) {
-        set_io_err(c, out_err, strerror(err));
+        set_io_err(c, out_err, os_err_msg(err));
         return errno_to_io_kind(err);
     }
     return KT_IO_OK;
@@ -3851,7 +3862,7 @@ int kt_dir_list(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
     if (!dp) {
         int e = errno;
         (void)close(dfd);
-        set_io_err(c, out_err, strerror(e));
+        set_io_err(c, out_err, os_err_msg(e));
         return errno_to_io_kind(e);
     }
     /* Collect NUL-separated names into a flat heap buffer, then close dp before
@@ -3901,7 +3912,7 @@ int kt_dir_list(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
     }
     if (rerr) {
         free(flat);
-        set_io_err(c, out_err, strerror(rerr));
+        set_io_err(c, out_err, os_err_msg(rerr));
         return errno_to_io_kind(rerr);
     }
     KtResource *res = kt_resource_reserve(c);
@@ -3978,7 +3989,7 @@ int kt_dir_create_dir(KtCtx *c, const KtDir *dir, const KtStorage *rel_path, KtS
     int merr = mrc < 0 ? errno : 0;
     (void)close(parent_fd);
     if (mrc < 0) {
-        set_io_err(c, out_err, strerror(merr));
+        set_io_err(c, out_err, os_err_msg(merr));
         return errno_to_io_kind(merr);
     }
     return KT_IO_OK;
@@ -4009,7 +4020,7 @@ static int dir_remove_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_pa
     int uerr = urc < 0 ? errno : 0;
     (void)close(parent_fd);
     if (urc < 0) {
-        set_io_err(c, out_err, strerror(uerr));
+        set_io_err(c, out_err, os_err_msg(uerr));
         return errno_to_io_kind(uerr);
     }
     return KT_IO_OK;
@@ -4062,7 +4073,7 @@ int kt_dir_rename(KtCtx *c, const KtDir *dir, const KtStorage *from_rel,
     (void)close(src_fd);
     (void)close(dst_fd);
     if (rrc < 0) {
-        set_io_err(c, out_err, strerror(rerr));
+        set_io_err(c, out_err, os_err_msg(rerr));
         return errno_to_io_kind(rerr);
     }
     return KT_IO_OK;

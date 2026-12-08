@@ -1140,36 +1140,43 @@ fn a5_a11_runtime_contract_check_and_record_dispatch() {
     assert_eq!(value(src), "(2, 1, 37)");
 }
 
-/// v0.2b Wave 2b-1: `ker build --shared` / `--emit-header` / `--emit-python`
-/// parse, but report `E_NATIVE_UNSUPPORTED` until Wave 2b-3 connects the
-/// shared-library pipeline, and never leave an executable behind.
+/// v0.2b Wave 2b-3: `ker build --shared` builds a shared library (PIC,
+/// linked against libkerrt) and `--emit-header` / `--emit-python` write its
+/// C header and Python `ctypes` wrapper.
 #[test]
-fn build_shared_flags_are_reserved_and_fail_loudly() {
+fn build_shared_writes_library_header_and_python() {
     let dir = TempDir::new("shared");
     dir.write("prog.ker", "fn main() -> Unit ! {Console} {\n  println(\"hi\")\n}\n");
-    dir.write("lib.ker", "fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n");
+    dir.write("lib.ker", "fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n\nfn scale(x: Float, k: Float) -> Float {\n  x * k\n}\n");
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
 
-    for args in [
-        vec!["build", "--shared", "-o", "libprog", "prog.ker"],
-        vec!["build", "--shared", "--emit-header", "prog.h", "--emit-python", "prog.py", "-o", "libprog", "prog.ker"],
-        // A library without `main` gets the same answer, not "no `main` function".
-        vec!["build", "--shared", "-o", "libprog", "lib.ker"],
-    ] {
-        let o = ker_in(&dir.0, &args);
-        assert_eq!(code(&o), 1, "{args:?}\nstdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
-        assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
-        assert!(stderr(&o).contains("Wave 2b-3"), "{}", stderr(&o));
-        assert!(!stderr(&o).contains("--allow-eval-fallback"), "{}", stderr(&o));
-        assert!(stdout(&o).is_empty(), "{}", stdout(&o));
-        for f in ["libprog", "prog.h", "prog.py"] {
-            assert!(!dir.0.join(f).exists(), "{f} must not be written");
-        }
-    }
+    // A library without `main`: every non-generic top-level function is
+    // exported, with a C header and a Python `ctypes` wrapper.
+    let args = ["build", "--shared", "--emit-header", "lib.h", "--emit-python", "lib.py", "-o", "liblib", "lib.ker"];
+    let o = ker_in(&dir.0, &args);
+    assert_eq!(code(&o), 0, "{args:?}\nstdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+    let lib = dir.0.join(format!("liblib.{ext}"));
+    assert!(lib.exists(), "{} must be written", lib.display());
+    let h = std::fs::read_to_string(dir.0.join("lib.h")).unwrap();
+    assert!(h.contains("int32_t kt_export_add(KtCtx *ctx, int64_t p0, int64_t p1, int64_t *out);"), "{h}");
+    assert!(h.contains("int32_t kt_export_scale(KtCtx *ctx, double p0, double p1, double *out);"), "{h}");
+    assert!(h.contains("KER_EXPORT_ABI_HASH"), "{h}");
+    let py = std::fs::read_to_string(dir.0.join("lib.py")).unwrap();
+    assert!(py.contains("Ker module `lib`"), "{py}");
+    assert!(py.contains(&format!("liblib.{ext}")), "{py}");
+    assert!(py.contains("def add(self, p0: int, p1: int) -> int:"), "{py}");
+    assert!(py.contains("def scale(self, p0: float, p1: float) -> float:"), "{py}");
+
+    // A program with `main` also builds as a library (`main` is not exported).
+    let o = ker_in(&dir.0, &["build", "--shared", "-o", "libprog", "prog.ker"]);
+    assert_eq!(code(&o), 0, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+    assert!(dir.0.join(format!("libprog.{ext}")).exists());
 
     // Binding outputs without --shared are a usage error.
     let o = ker_in(&dir.0, &["build", "--emit-header", "prog.h", "prog.ker"]);
     assert_eq!(code(&o), 2, "{}", stderr(&o));
     assert!(stderr(&o).contains("needs --shared"), "{}", stderr(&o));
+    assert!(!dir.0.join("prog.h").exists());
     let o = ker_in(&dir.0, &["build", "--emit-header"]);
     assert_eq!(code(&o), 2, "{}", stderr(&o));
 }

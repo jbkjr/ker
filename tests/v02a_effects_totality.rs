@@ -492,17 +492,21 @@ fn unbound_type_variables_in_local_annotations() {
 
 #[test]
 fn reserved_attributes_name_their_milestone() {
-    for attr in ["@fbip", "@tco", "@kernel"] {
+    for attr in ["@fbip(1)", "@tco", "@kernel"] {
         let c = rejects(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr), "E_RESERVED_ATTRIBUTE");
         let d = c.errors().find(|d| d.code == "E_RESERVED_ATTRIBUTE").unwrap();
         assert!(d.message.contains("v0."), "{}", d.message);
+    }
+    // Fully in-place `@fbip` (= `@fbip(0)`) is checked by the native back end.
+    for attr in ["@fbip", "@fbip(0)"] {
+        ok(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr));
     }
 }
 
 #[test]
 fn fbip_annotations_reach_core_ir_functions() {
-    // `@fbip` is still reserved at check time (its checker lands in Wave
-    // 2b-3); with that one diagnostic set aside, lowering carries the
+    // `@fbip` / `@fbip(0)` check; a nonzero budget (`@fbip(n)`) is still
+    // reserved. With that diagnostic set aside, lowering carries every
     // annotation onto `core_ir::Function` for MIR/LIR to enforce.
     let src = "@fbip fn a(x: Int) -> Int { x }\n\
 @fbip(0) fn b(x: Int) -> Int { x }\n\
@@ -511,6 +515,7 @@ fn d(x: Int) -> Int { x }\n\
 fn main() -> Int { a(1) + b(2) + c(3) + d(4) }\n";
     let mut c = check(src);
     assert!(codes(&c).iter().all(|x| x == "E_RESERVED_ATTRIBUTE"), "{}", c.render());
+    assert_eq!(codes(&c).len(), 2, "only `@fbip(3)` and `@fbip(2)` are reserved: {}", c.render());
     c.diagnostics.retain(|d| d.code != "E_RESERVED_ATTRIBUTE");
     let p = ker::lower::lower_program(&c).unwrap_or_else(|ds| panic!("{:?}", ds.iter().map(|d| &d.message).collect::<Vec<_>>()));
     ker::core_ir::verify(&p).expect("verifies");

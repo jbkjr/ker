@@ -773,8 +773,10 @@ fn main() -> Unit ! {Console, RuntimeStats} {
     );
     let s = run(&p, true, true, true);
     assert!(s.contains("\n2000\n") || s.starts_with("2000\n"), "{s}");
-    assert!(stat(&s, "push", "reuses") >= 2000, "{s}");
-    assert!(stat(&s, "push", "allocs") <= 2, "{s}");
+    // A unique buffer appends in place; it is copied only when its
+    // capacity doubles (4, 8, …, 2048: about log2(2000) growths).
+    assert!(stat(&s, "push", "reuses") >= 2000 - 16, "{s}");
+    assert!(stat(&s, "push", "allocs") <= 16, "{s}");
     assert_eq!(stat(&s, "exit", "live_bytes"), 0, "{s}");
     // Without reuse every push copies: the counters must tell the difference.
     let s = run(&p, false, false, true);
@@ -921,11 +923,11 @@ fn large_frames_trap_cleanly() {
             &format!("opt={opt} sanitize={sanitize}"),
         );
     }
-    // A frame larger than any fixed margin: 4,000 call sites make an
+    // A frame larger than any fixed margin: 14,000 call sites make an
     // unoptimized frame of more than 1 MiB (the C compiler confirms it),
     // which a check of the frame pointer alone would step right over.
     let o = roomy(|| {
-        let p = source(&large_frame_source(4000));
+        let p = source(&large_frame_source(14000));
         let t = Temp::new();
         let mut options = opts(t.0.join("program"), true, false, true);
         options.opt_level = 0;
@@ -982,8 +984,9 @@ fn main() -> Unit ! {Console} { println(show(sum_to(500))); println(show(sum_to(
 fn declared_frames(c: &str) -> (std::collections::HashMap<String, u64>, u64) {
     let mut bounds = std::collections::HashMap::new();
     for l in c.lines() {
-        if let (Some(rest), Some(i)) = (l.strip_prefix("static V k"), l.find("/* frame <= ")) {
-            let name = format!("k{}", rest.split('(').next().unwrap());
+        if let (true, Some(i)) = (l.starts_with("KT_MAYBE_UNUSED static "), l.find("/* frame <= ")) {
+            let head = l.split('(').next().unwrap();
+            let name = head.rsplit(' ').next().unwrap().to_string();
             let bound = l[i + 12..].split(' ').next().unwrap().parse().unwrap();
             bounds.insert(name, bound);
         }
@@ -1077,6 +1080,11 @@ fn ticks(n: Int) -> Int ! {Tick} {
     s += "  str::char_len(s12) + len(xs12) + dict::len(m12) + str::char_len(q12)\n}\n";
     s += "fn main() -> Unit ! {Console} {\n  println(show(performs()) ++ \" \" ++ show(cells()) ++ \" \" ++ show(constructs()) ++ \" \" ++ show(indirect()) ++ \" \" ++ show(builtins()))\n}\n";
     s
+}
+#[test]
+fn frame_stress_runs_natively() {
+    // The reference evaluator prints the same line; under the sanitizers.
+    assert_eq!(run(&source(&frame_stress_source()), true, true, false), "954 264 40 512 266\n");
 }
 #[test]
 fn declared_frame_bounds_hold() {
@@ -1277,7 +1285,8 @@ fn main() -> Unit ! {Console} { echo(6) }
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "{out}");
         let o = with_input(&bin, b"ok\r\nab\xff\r\nnever read\n");
         assert!(o.stdout.starts_with(b"2:ok\n"), "sanitize={sanitize}");
-        trapped(&o, "internal: invalid UTF-8", &format!("sanitize={sanitize}"));
+        // An I/O trap, as in the evaluator (`TrapCategory::Io`).
+        trapped(&o, "io: invalid UTF-8", &format!("sanitize={sanitize}"));
     }
 }
 #[test]
@@ -1303,14 +1312,14 @@ fn float_digit_stepping() {
     // The shortest-round-trip float printer steps a digit string by one
     // unit in its last place. Drive the runtime's own function: a single
     // digit borrows from the exponent (1e0 steps down to 9e-1).
+    // The function is internal to libkerrt, so the harness includes the
+    // runtime's source.
     let t = Temp::new();
-    let c = native::compile_to_c(
-        &source("fn main() -> Unit ! {Console} { println(show(1.0)) }"),
-        &NativeOptions::default(),
-    )
-    .unwrap();
+    std::fs::write(t.0.join("runtime_v2.h"), ker::native_rt::RUNTIME_V2_H).unwrap();
+    std::fs::write(t.0.join("runtime_v2.c"), ker::native_rt::RUNTIME_V2_C).unwrap();
     let harness = r#"
-#undef main
+#include "runtime_v2.c"
+#include <string.h>
 static int step(const char *from, int exp, int up, const char *to, int to_exp) {
     char digits[8];
     size_t n = strlen(from);
@@ -1330,7 +1339,7 @@ int main(void) {
 }
 "#;
     let unit = t.0.join("step.c");
-    std::fs::write(&unit, format!("#define main kt_program_main\n{c}{harness}")).unwrap();
+    std::fs::write(&unit, harness).unwrap();
     let bin = t.0.join("step");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let mut argv = cc.split_ascii_whitespace();

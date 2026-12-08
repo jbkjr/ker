@@ -170,6 +170,9 @@ pub struct CheckOptions {
     pub strict: bool,
     /// `--contracts=verify-proved`: retain statically proved checks at runtime.
     pub contracts_verify_proved: bool,
+    /// `ker build --shared`: lowering also roots every non-generic
+    /// function of the entry module (`Program::exports`).
+    pub shared_exports: bool,
 }
 
 /// Run every analysis.
