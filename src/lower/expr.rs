@@ -655,6 +655,7 @@ impl<'r> Lowerer<'r> {
                 Atom::Unit
             }
             ExprKind::Try(x) => self.try_expr(cx, e, x, b),
+            ExprKind::NamedArg { value, .. } => self.atom(cx, value, b),
             ExprKind::Placeholder => Atom::Unit,
             ExprKind::StructLit { base, fields, .. } => self.struct_lit(cx, e, base.as_deref(), fields, b),
             ExprKind::Dict(entries) => self.dict_lit(cx, e, entries, b),

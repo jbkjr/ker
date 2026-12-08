@@ -480,11 +480,14 @@ pub struct TestDef {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PropDef {
     pub name: String,
-    /// Function from the generated inputs to `Bool`.
+    /// Function from the generated inputs to `Bool` (an effect law returns
+    /// its observations `(lhs, rhs, lhs_trace, rhs_trace)` instead).
     pub func: FnId,
     pub params: Vec<IrType>,
     pub source: u32,
     pub span: Span,
+    /// Set when the property checks a trait or effect `law` (v0.4 L1).
+    pub law: Option<crate::ast::LawMeta>,
 }
 
 // ---------------------------------------------------------------------------

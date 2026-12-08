@@ -358,6 +358,7 @@ impl<'r> Infer<'r> {
                 self.expected_or_fresh(expected)
             }
             ExprKind::Try(x) => self.try_expr(e, x),
+            ExprKind::NamedArg { value, .. } => self.expr(value, expected),
             ExprKind::StructLit { base, fields, .. } => {
                 let Some(c) = r.struct_ctor.get(&e.id).copied() else {
                     if let Some(b) = base {

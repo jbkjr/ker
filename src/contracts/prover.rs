@@ -1787,6 +1787,7 @@ impl<'r> Prover<'r> {
                 self.trap = true;
                 AV::Top
             }
+            ExprKind::NamedArg { value, .. } => self.eval(value, env),
             ExprKind::StructLit { base, fields, .. } => {
                 if let Some(b) = base {
                     self.eval(b, env);

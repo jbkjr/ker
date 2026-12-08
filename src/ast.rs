@@ -180,6 +180,9 @@ pub struct FieldDef {
     pub name: String,
     pub name_span: Span,
     pub ty: TypeExpr,
+    /// `port: Int = 8080`: the value a struct literal that omits the field
+    /// gets (v0.4; struct fields only). Evaluated fresh at each literal.
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -294,6 +297,86 @@ pub struct EffectDecl {
     pub name_span: Span,
     pub params: Vec<String>,
     pub ops: Vec<OpSig>,
+    /// `law name(params) { ... }` items (v0.4 L1).
+    pub laws: Vec<LawDecl>,
+}
+
+/// An executable algebraic law inside a `trait` or `effect` (v0.4 L1):
+/// `law assoc(x: a, y: a, z: a) { combine(combine(x, y), z) == combine(x, combine(y, z)) }`,
+/// optionally guarded (`requires (x != zero())`) or written as an
+/// equivalence of two computations (`law put_put(a: s, b: s) { put(a); put(b) } == { put(b) }`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LawDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    /// `requires (guard)`: inputs failing the guard are vacuously lawful.
+    pub requires: Option<Expr>,
+    /// A `Bool` law body, or the left-hand computation of an equivalence.
+    pub body: Block,
+    /// `== { rhs }`: the law states `body` and `rhs` are observably equal.
+    pub rhs: Option<Block>,
+    pub span: Span,
+}
+
+/// `@unlawful("reason")` / `@unlawful(law, "reason")` on an `impl`: the
+/// impl knowingly breaks the trait's laws (all, or the named one). The
+/// reason is mandatory and is reported by `ker audit`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unlawful {
+    pub law: Option<(String, Span)>,
+    pub reason: String,
+    pub span: Span,
+}
+
+/// `test laws State[Int] for run_state`: check an effect's laws against a
+/// handler function whose last parameter is the handled computation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LawBinding {
+    pub effect: Path,
+    pub args: Vec<TypeExpr>,
+    pub handler: Path,
+    pub span: Span,
+}
+
+/// Verification status of one law for one instance (v0.4 L1). Only
+/// `Proved` may ever license a compiler rewrite; sampling gives `Tested`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LawStatus {
+    Unchecked,
+    Tested,
+    Proved,
+    Unlawful(String),
+}
+
+impl LawStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LawStatus::Unchecked => "unchecked",
+            LawStatus::Tested => "tested",
+            LawStatus::Proved => "proved",
+            LawStatus::Unlawful(_) => "unlawful",
+        }
+    }
+
+    /// Only proofs license rewrites.
+    pub fn licenses_rewrites(&self) -> bool {
+        matches!(self, LawStatus::Proved)
+    }
+}
+
+/// What a generated law property checks (carried to `ker test`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LawMeta {
+    /// Trait or effect name.
+    pub owner: String,
+    /// `Int` for `impl Monoid[Int]`; `State[Int] for run_state` for a handler.
+    pub instance: String,
+    pub law: String,
+    /// An effect law: the property returns `(lhs, rhs, lhs_trace, rhs_trace)`.
+    pub is_effect: bool,
+    /// Written `{ lhs } == { rhs }` (else a `Bool` law).
+    pub equivalence: bool,
 }
 
 /// Effect operation kind (Tool-of-Thought v0.2a). A bare `op(...) -> T` is
@@ -350,6 +433,9 @@ pub struct OpSig {
     pub is_total: bool,
     /// Default method body (traits only).
     pub default_body: Option<Block>,
+    /// Default argument per parameter (`level: Int = 0`), parallel to
+    /// `params` (empty when none has one).
+    pub defaults: Vec<Option<Expr>>,
 }
 
 impl OpSig {
@@ -382,6 +468,8 @@ pub struct TraitDecl {
     /// `type Item;`
     pub assoc_types: Vec<(String, Span)>,
     pub methods: Vec<OpSig>,
+    /// `law name(params) { ... }` items (v0.4 L1).
+    pub laws: Vec<LawDecl>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -401,6 +489,8 @@ pub struct ImplDecl {
     /// `type Item = a;`
     pub assoc_types: Vec<(String, TypeExpr, Span)>,
     pub methods: Vec<FnDecl>,
+    /// `@unlawful(...)` attributes written above the impl.
+    pub unlawful: Vec<Unlawful>,
 }
 
 /// A function or lambda parameter. A simple `x` / `x: T` parameter has
@@ -415,6 +505,9 @@ pub struct Param {
     pub ty: Option<TypeExpr>,
     pub span: Span,
     pub pat: Option<Pat>,
+    /// `delta: Int = 1`: the argument a call that omits it gets (v0.4;
+    /// `fn` declarations only). Evaluated fresh at each call site.
+    pub default: Option<Expr>,
 }
 
 impl Param {
@@ -524,6 +617,9 @@ pub struct LetDecl {
 pub struct TestDecl {
     pub name: String,
     pub body: Block,
+    /// `test laws E[T] for handler` (expanded into one property per law
+    /// before name resolution).
+    pub laws: Option<LawBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -531,6 +627,8 @@ pub struct PropDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub body: Block,
+    /// Set on the properties generated from `law`s.
+    pub law: Option<LawMeta>,
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +804,10 @@ pub enum ExprKind {
     StructLit { path: Path, base: Option<Box<Expr>>, fields: Vec<FieldInit> },
     /// `["a": 1, "b": 2]` or `[:]` (empty dict literal).
     Dict(Vec<(Expr, Expr)>),
+    /// `scale: 5` as a call argument (v0.4). Only the parser produces it,
+    /// and name resolution rewrites every call into positional form, so
+    /// later passes never see one.
+    NamedArg { name: String, name_span: Span, value: Box<Expr> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -942,5 +1044,248 @@ impl Expr {
             },
             _ => None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mutable traversal (v0.4 desugaring: named/default arguments, law expansion)
+
+/// A mutable visitor over every expression, pattern and node id of a
+/// tree. `visit_expr` / `visit_pat` default to walking the children;
+/// `visit_id` sees every [`NodeId`] (expression, pattern, binder, clause
+/// and contract ids) exactly once.
+pub trait VisitMut {
+    fn visit_id(&mut self, _id: &mut NodeId) {}
+    fn visit_expr(&mut self, e: &mut Expr) {
+        walk_expr_mut(self, e)
+    }
+    fn visit_pat(&mut self, p: &mut Pat) {
+        walk_pat_mut(self, p)
+    }
+    /// A local `fn` statement.
+    fn visit_fn(&mut self, f: &mut FnDecl) {
+        walk_fn_mut(self, f)
+    }
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        walk_stmt_mut(self, s)
+    }
+}
+
+pub fn walk_pat_mut<V: VisitMut + ?Sized>(v: &mut V, p: &mut Pat) {
+    v.visit_id(&mut p.id);
+    match &mut p.kind {
+        PatKind::As(_, q) => v.visit_pat(q),
+        PatKind::Ctor(_, ps) | PatKind::Tuple(ps) => ps.iter_mut().for_each(|q| v.visit_pat(q)),
+        PatKind::Record(fs, _) | PatKind::Struct(_, fs, _) => {
+            for (_, q, id) in fs {
+                if let Some(q) = q {
+                    v.visit_pat(q);
+                }
+                v.visit_id(id);
+            }
+        }
+        PatKind::Wild | PatKind::Var(_) | PatKind::Int(_) | PatKind::Float(_) | PatKind::Str(_) | PatKind::Bool(_) | PatKind::Unit => {}
+    }
+}
+
+/// A parameter (its default value is not part of the tree: name resolution
+/// turns it into a hidden function of its own).
+pub fn walk_param_mut<V: VisitMut + ?Sized>(v: &mut V, p: &mut Param) {
+    v.visit_id(&mut p.id);
+    if let Some(q) = &mut p.pat {
+        v.visit_pat(q);
+    }
+}
+
+pub fn walk_block_mut<V: VisitMut + ?Sized>(v: &mut V, b: &mut Block) {
+    for s in &mut b.stmts {
+        v.visit_stmt(s);
+    }
+    if let Some(t) = &mut b.tail {
+        v.visit_expr(t);
+    }
+}
+
+pub fn walk_fn_mut<V: VisitMut + ?Sized>(v: &mut V, f: &mut FnDecl) {
+    v.visit_id(&mut f.id);
+    for p in &mut f.params {
+        walk_param_mut(v, p);
+    }
+    for c in &mut f.contracts {
+        v.visit_expr(&mut c.expr);
+        v.visit_id(&mut c.result_id);
+    }
+    walk_block_mut(v, &mut f.body);
+}
+
+pub fn walk_stmt_mut<V: VisitMut + ?Sized>(v: &mut V, s: &mut Stmt) {
+    match s {
+        Stmt::Let { pat, value, .. } => {
+            v.visit_expr(value);
+            v.visit_pat(pat);
+        }
+        Stmt::With { pat, expr, .. } => {
+            v.visit_expr(expr);
+            if let Some(p) = pat {
+                v.visit_pat(p);
+            }
+        }
+        Stmt::Fn(f) => v.visit_fn(f),
+        Stmt::Expr(e) => v.visit_expr(e),
+        Stmt::Var { id, value, .. } => {
+            v.visit_expr(value);
+            v.visit_id(id);
+        }
+        Stmt::Assign { target, value, .. } => {
+            v.visit_id(&mut target.id);
+            for seg in &mut target.segs {
+                if let PlaceSeg::Index(e) = seg {
+                    v.visit_expr(e);
+                }
+            }
+            v.visit_expr(value);
+        }
+    }
+}
+
+pub fn walk_handler_mut<V: VisitMut + ?Sized>(v: &mut V, h: &mut Handler) {
+    if let Some((id, _, init)) = &mut h.state {
+        v.visit_expr(init);
+        v.visit_id(id);
+    }
+    if let Some((id, _, _)) = &mut h.as_name {
+        v.visit_id(id);
+    }
+    if let Some((p, e)) = &mut h.ret {
+        v.visit_pat(p);
+        v.visit_expr(e);
+    }
+    for c in &mut h.clauses {
+        for p in &mut c.params {
+            v.visit_pat(p);
+        }
+        v.visit_expr(&mut c.body);
+        v.visit_id(&mut c.resume_id);
+        v.visit_id(&mut c.state_id);
+    }
+    if let Some(f) = &mut h.finally {
+        v.visit_expr(&mut f.body);
+    }
+}
+
+pub fn walk_expr_mut<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
+    v.visit_id(&mut e.id);
+    match &mut e.kind {
+        ExprKind::Int(_)
+        | ExprKind::BigInt(_)
+        | ExprKind::Float(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::Ctor(_)
+        | ExprKind::Hole(_)
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Placeholder => {}
+        ExprKind::Call(f, args) => {
+            v.visit_expr(f);
+            args.iter_mut().for_each(|a| v.visit_expr(a));
+        }
+        ExprKind::Field(x, ..) | ExprKind::Unary(_, x) | ExprKind::Ascribe(x, _) | ExprKind::Assert(x) | ExprKind::Try(x) => v.visit_expr(x),
+        ExprKind::NamedArg { value, .. } => v.visit_expr(value),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            v.visit_expr(a);
+            v.visit_expr(b);
+        }
+        ExprKind::Lambda(ps, b) => {
+            for p in ps {
+                walk_param_mut(v, p);
+            }
+            walk_block_mut(v, b);
+        }
+        ExprKind::If(c, t, els) => {
+            v.visit_expr(c);
+            walk_block_mut(v, t);
+            if let Some(x) = els {
+                v.visit_expr(x);
+            }
+        }
+        ExprKind::Match(s, arms) => {
+            v.visit_expr(s);
+            for a in arms {
+                v.visit_pat(&mut a.pat);
+                if let Some(g) = &mut a.guard {
+                    v.visit_expr(g);
+                }
+                v.visit_expr(&mut a.body);
+            }
+        }
+        ExprKind::Handle(b, h) => {
+            v.visit_expr(b);
+            walk_handler_mut(v, h);
+        }
+        ExprKind::Block(b) => walk_block_mut(v, b),
+        ExprKind::Record(fs) => fs.iter_mut().for_each(|f| v.visit_expr(&mut f.value)),
+        ExprKind::RecordUpdate(b, fs) => {
+            v.visit_expr(b);
+            fs.iter_mut().for_each(|f| v.visit_expr(&mut f.value));
+        }
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter_mut().for_each(|x| v.visit_expr(x)),
+        ExprKind::Interp(parts) => {
+            for p in parts {
+                if let InterpPart::Expr { expr, .. } = p {
+                    v.visit_expr(expr);
+                }
+            }
+        }
+        ExprKind::For { pat, iter, body } => {
+            v.visit_expr(iter);
+            v.visit_pat(pat);
+            walk_block_mut(v, body);
+        }
+        ExprKind::While { cond, body } => {
+            v.visit_expr(cond);
+            walk_block_mut(v, body);
+        }
+        ExprKind::Return(x) => {
+            if let Some(x) = x {
+                v.visit_expr(x);
+            }
+        }
+        ExprKind::StructLit { base, fields, .. } => {
+            if let Some(b) = base {
+                v.visit_expr(b);
+            }
+            fields.iter_mut().for_each(|f| v.visit_expr(&mut f.value));
+        }
+        ExprKind::Dict(pairs) => {
+            for (k, x) in pairs {
+                v.visit_expr(k);
+                v.visit_expr(x);
+            }
+        }
+    }
+}
+
+/// Gives every node id in a tree a fresh id from `next` (used when a
+/// tree is cloned into a second place, such as a law body per impl).
+pub struct FreshIds<'a> {
+    pub next: &'a mut u32,
+}
+
+impl VisitMut for FreshIds<'_> {
+    fn visit_id(&mut self, id: &mut NodeId) {
+        *id = NodeId(*self.next);
+        *self.next += 1;
+    }
+}
+
+/// `[Int, String]` (or `""` with no arguments), as written in source.
+pub fn type_args_text(args: &[TypeExpr]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", args.iter().map(crate::fmt::type_to_string).collect::<Vec<_>>().join(", "))
     }
 }

@@ -344,9 +344,10 @@ fn bare_map_and_filter_are_array_functions_and_dot_calls_dispatch() {
 // 5. Reservations
 
 #[test]
-fn laws_are_reserved_for_v0_4() {
-    rejects("trait Mon[a] {\n  fn op(x: a, y: a) -> a\n  law assoc(x: a, y: a, z: a) { op(op(x, y), z) == op(x, op(y, z)) }\n}\n", "E_UNSUPPORTED", "v0.4");
-    rejects("effect E {\n  law \"get is stable\" { true }\n  get() -> Int\n}\n", "E_UNSUPPORTED", "v0.4");
+fn laws_are_executable_since_v0_4() {
+    // v0.4 Track 4-1A made `law` items executable (tests/v04_laws_and_args.rs).
+    ok("trait Mon[a] {\n  fn op(x: a, y: a) -> a\n  law assoc(x: a, y: a, z: a) { op(op(x, y), z) == op(x, op(y, z)) }\n}\n");
+    rejects("effect E {\n  law \"get is stable\" { true }\n  get() -> Int\n}\n", "E_PARSE", "lowercase name");
     // An operation or method that is merely named `law` is fine.
     ok("effect E {\n  law(x: Int) -> Int\n}\n");
     ok("trait T[a] {\n  fn law(self: a) -> Int\n}\n");

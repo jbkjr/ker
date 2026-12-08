@@ -29,11 +29,19 @@ pub fn signature(c: &Checked, d: DefId) -> String {
     let Ty::Fn(params, ret, row) = &sc.ty else {
         return format!("{} {}: {}", di.kind.as_str(), di.name, pr.ty(&sc.ty));
     };
-    let names: Vec<String> = match r.fn_decl(d) {
-        Some(f) => f.params.iter().map(|p| p.name.clone()).collect(),
-        None => (0..params.len()).map(|i| format!("x{}", i + 1)).collect(),
+    let (names, defaults): (Vec<String>, Vec<Option<String>>) = match r.fn_decl(d) {
+        Some(f) => f.params.iter().map(|p| (p.name.clone(), p.default.as_ref().map(crate::fmt::expr_to_string))).unzip(),
+        None => (0..params.len()).map(|i| (format!("x{}", i + 1), None)).unzip(),
     };
-    let ps: Vec<String> = names.iter().zip(params).map(|(n, t)| format!("{}: {}", n, pr.ty(t))).collect();
+    let ps: Vec<String> = names
+        .iter()
+        .zip(params)
+        .zip(&defaults)
+        .map(|((n, t), dv)| match dv {
+            Some(v) => format!("{}: {} = {}", n, pr.ty(t), v),
+            None => format!("{}: {}", n, pr.ty(t)),
+        })
+        .collect();
     let row_s = pr.row(row);
     let mut s = format!("fn {}({}) -> {}", di.name, ps.join(", "), pr.ty(ret));
     if row_s != "{}" {
@@ -55,8 +63,14 @@ fn location(c: &Checked, d: DefId) -> (String, usize, usize) {
     (f.name.clone(), lc.line, lc.col)
 }
 
+/// Definitions the user wrote: not the prelude, and not the functions the
+/// resolver derives from v0.4 sugar (`$default:f.x`, `State::record`).
 fn user_defs(c: &Checked) -> Vec<DefId> {
-    c.resolved.defs.iter().filter(|d| !d.is_std).map(|d| d.id).collect()
+    c.resolved.defs.iter().filter(|d| !d.is_std && !is_derived(d)).map(|d| d.id).collect()
+}
+
+fn is_derived(d: &crate::resolve::DefInfo) -> bool {
+    matches!(d.kind, DefKind::Fn | DefKind::Type) && crate::resolve::is_synthetic_name(&d.name)
 }
 
 fn is_fn(r: &Resolved, d: DefId) -> bool {
@@ -136,6 +150,74 @@ pub struct Audit {
     pub entries: Vec<AuditEntry>,
     /// Effects reachable from `main` (the program's capability set).
     pub program: Vec<String>,
+    /// Every trait law per `impl` and every effect law per `test laws`
+    /// binding, with how it is verified (v0.4 L1).
+    pub laws: Vec<LawEntry>,
+}
+
+/// One law instance in `ker audit`.
+#[derive(Clone, Debug)]
+pub struct LawEntry {
+    /// `"trait"` or `"effect"`.
+    pub kind: String,
+    pub owner: String,
+    /// `Int` (for `impl Monoid[Int]`), `State[Int] for run_state`, or empty
+    /// for an effect law no `test laws` binding checks.
+    pub instance: String,
+    pub law: String,
+    /// `unchecked`, `tested`, `proved` or `unlawful`.
+    pub status: String,
+    /// The `@unlawful` reason.
+    pub reason: Option<String>,
+    /// Only `proved` licenses optimizer rewrites.
+    pub licenses_rewrites: bool,
+    /// The generated `ker test` property, when one runs.
+    pub test: Option<String>,
+    pub file: String,
+    pub line: usize,
+}
+
+fn law_entries(c: &Checked) -> Vec<LawEntry> {
+    let mut out: Vec<LawEntry> = c
+        .resolved
+        .laws
+        .iter()
+        .filter(|l| !c.resolved.modules[l.module].is_std())
+        .map(|l| {
+            let f = c.sources.get(l.source);
+            LawEntry {
+                kind: l.kind.to_string(),
+                owner: l.owner.clone(),
+                instance: l.instance.clone(),
+                law: l.law.clone(),
+                status: l.status.as_str().to_string(),
+                reason: match &l.status {
+                    LawStatus::Unlawful(r) => Some(r.clone()),
+                    _ => None,
+                },
+                licenses_rewrites: l.status.licenses_rewrites(),
+                test: l.test_name.clone(),
+                file: f.name.clone(),
+                line: f.line_col(l.span.start).line,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.kind, &a.owner, &a.instance, &a.law).cmp(&(&b.kind, &b.owner, &b.instance, &b.law)));
+    out
+}
+
+impl LawEntry {
+    /// `Monoid[Int]::assoc` or `State::get_put for run_state`.
+    fn label(&self) -> String {
+        match (self.kind.as_str(), self.instance.is_empty()) {
+            ("trait", _) => format!("{}[{}]::{}", self.owner, self.instance, self.law),
+            (_, true) => format!("{}::{}", self.owner, self.law),
+            _ => match self.instance.split_once(" for ") {
+                Some((ty, h)) => format!("{}::{} for {}", ty, self.law, h),
+                None => format!("{}::{}", self.instance, self.law),
+            },
+        }
+    }
 }
 
 fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
@@ -1049,6 +1131,7 @@ pub fn audit(c: &Checked) -> Audit {
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         entries,
         program,
+        laws: law_entries(c),
     }
 }
 
@@ -1119,6 +1202,22 @@ impl Audit {
                 out.push_str(&format!("  {:width$}    {} (returned closure): {}\n", "", l, chain.join(" -> "), width = width));
             }
         }
+        if !self.laws.is_empty() {
+            let unlawful = self.laws.iter().filter(|l| l.status == "unlawful").count();
+            out.push_str(&format!("\nlaws ({} total, {} @unlawful; only proved laws license rewrites):\n", self.laws.len(), unlawful));
+            let labels: Vec<String> = self.laws.iter().map(LawEntry::label).collect();
+            let width = labels.iter().map(|l| l.len()).max().unwrap_or(0);
+            for (l, label) in self.laws.iter().zip(&labels) {
+                let detail = match (&l.reason, &l.test) {
+                    (Some(r), _) => format!("UNLAWFUL: {:?}", r),
+                    (None, Some(_)) => "tested by `ker test` (sampled, not proved)".to_string(),
+                    (None, None) if l.kind == "effect" && l.instance.is_empty() => "unchecked (no `test laws` binding)".to_string(),
+                    (None, None) if l.status == "unchecked" => "unchecked (generic impl: no generated inputs)".to_string(),
+                    (None, None) => l.status.to_uppercase(),
+                };
+                out.push_str(&format!("  {:width$}  {}  ({}:{})\n", label, detail, l.file, l.line, width = width));
+            }
+        }
         out
     }
 
@@ -1158,6 +1257,29 @@ impl Audit {
                                 .with("intercepts_host", e.intercepts_host.clone())
                                 .with("digest", e.digest.as_str())
                                 .with("dep_digest", e.dep_digest.as_str())
+                        })
+                        .collect(),
+                ),
+            )
+            .with(
+                "laws",
+                Json::Array(
+                    self.laws
+                        .iter()
+                        .map(|l| {
+                            let opt = |v: &Option<String>| v.as_ref().map(|s| Json::from(s.as_str())).unwrap_or(Json::Null);
+                            Json::obj()
+                                .with("kind", l.kind.as_str())
+                                .with("owner", l.owner.as_str())
+                                .with("instance", l.instance.as_str())
+                                .with("law", l.law.as_str())
+                                .with("status", l.status.as_str())
+                                .with("unlawful", l.status == "unlawful")
+                                .with("reason", opt(&l.reason))
+                                .with("licenses_rewrites", l.licenses_rewrites)
+                                .with("test", opt(&l.test))
+                                .with("file", l.file.as_str())
+                                .with("line", l.line)
                         })
                         .collect(),
                 ),
@@ -1432,6 +1554,9 @@ pub fn iface(c: &Checked) -> String {
         defs.sort_by_key(|d| (d.item, d.method));
         let mut last_item = usize::MAX;
         for d in defs {
+            if is_derived(d) {
+                continue;
+            }
             let item = &m.ast.items[d.item];
             match (&item.kind, d.kind) {
                 (ItemKind::Type(_) | ItemKind::Alias(_) | ItemKind::Effect(_) | ItemKind::Trait(_), _) => {

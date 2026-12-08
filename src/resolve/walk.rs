@@ -1095,7 +1095,13 @@ impl Walker<'_> {
                 self.err("E_STRUCT_UPDATE", e.span, msg).hint = Some("Match on the base and rebuild the variant.".into());
             }
         } else {
-            let missing: Vec<&String> = names.iter().filter(|n| !fields.iter().any(|f| f.name == **n)).collect();
+            // A field with a default (v0.4) may be omitted: name resolution
+            // fills it in afterwards.
+            let defaulted: Vec<String> = match self.r.ty(ci.type_id).def.map(|d| &self.r.item(d).kind) {
+                Some(ItemKind::Struct(st)) => st.fields.iter().filter(|f| f.default.is_some()).map(|f| f.name.clone()).collect(),
+                _ => Vec::new(),
+            };
+            let missing: Vec<&String> = names.iter().filter(|n| !fields.iter().any(|f| f.name == **n) && !defaulted.contains(n)).collect();
             if !missing.is_empty() {
                 let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", ");
                 let msg = format!("This `{}` literal doesn't set {}.", ci.name, list);
@@ -1269,6 +1275,7 @@ impl Walker<'_> {
                 self.control(Control::Return, e.span);
             }
             ExprKind::Try(x) => self.expr(x),
+            ExprKind::NamedArg { value, .. } => self.expr(value),
             ExprKind::Placeholder => {
                 self.err("E_PLACEHOLDER", e.span, "`_` as a value is only allowed as an argument of the call on the right of `|>` (`x |> sub(10, _)`).".into());
             }

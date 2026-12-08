@@ -1285,7 +1285,9 @@ impl<'r> Prover<'r> {
     /// call may trap unless every precondition is known to hold. A callee
     /// with postconditions may trap on them too.
     pub(super) fn check_call_site(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
-        if self.checking.contains(&f.id) || self.checking.len() > 16 {
+        // An arity mismatch (already a type error) proves nothing; it used
+        // to index past the argument list.
+        if self.checking.contains(&f.id) || self.checking.len() > 16 || args.len() < f.params.len() || vals.len() < f.params.len() {
             self.trap = true;
             return;
         }

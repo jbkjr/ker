@@ -23,11 +23,13 @@ pub fn resolve(modules: Vec<LoadedModule>) -> Resolved {
 pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
     let mut r = Resolved { modules, release, ..Default::default() };
     r.std_module = r.modules.iter().position(|m| m.is_std()).expect("prelude module must be loaded");
+    let mut diags = Vec::new();
+    // v0.4: hidden default functions, law properties, effect transcripts.
+    let mut sugar = super::sugar::expand(&mut r.modules, &mut diags);
     let n_mod = r.modules.len();
     r.scopes = vec![ModScope::default(); n_mod];
     r.exports = vec![ModScope::default(); n_mod];
     let mut own = vec![ModScope::default(); n_mod];
-    let mut diags = Vec::new();
 
     let prelude = register_prelude(&mut r);
     collect_items(&mut r, &mut own, &mut diags);
@@ -36,6 +38,7 @@ pub fn resolve_with(modules: Vec<LoadedModule>, release: bool) -> Resolved {
     resolve_supertraits(&mut r, &mut diags);
     resolve_impl_traits(&mut r, &mut diags);
     walk_bodies(&mut r, &mut diags);
+    super::sugar::rewrite_calls(&mut r, &mut sugar, &mut diags);
     check_declared_type_vars(&r, &mut diags);
     r.cyclic_aliases = check_alias_cycles(&r, &mut diags);
     r.cyclic_row_aliases = check_row_aliases(&r, &mut diags);

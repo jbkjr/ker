@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::core_ir::{FnId, IrType, Program, PropDef, TypeIdx};
 use crate::eval::machine::{Machine, Moves};
-use crate::eval::value::collection_kind;
+use crate::eval::value::{collection_kind, key_cmp_checked};
 use crate::eval::{key_cmp, on_big_stack, show, type_name, EvalError, TrapCategory, Value, DEFAULT_SAMPLES, DEFAULT_SEED};
 use crate::host::{CaptureHost, SplitMix64};
 use crate::json::Json;
@@ -44,6 +44,8 @@ impl Default for TestOptions {
 pub enum TestKind {
     Test,
     Prop,
+    /// A property generated from a trait or effect `law` (v0.4 L1).
+    Law,
 }
 
 impl TestKind {
@@ -51,6 +53,7 @@ impl TestKind {
         match self {
             TestKind::Test => "test",
             TestKind::Prop => "prop",
+            TestKind::Law => "law",
         }
     }
 }
@@ -84,6 +87,10 @@ pub struct TestOutcome {
     /// The trap that failed a test (or the shrunk property input).
     pub error: Option<EvalError>,
     pub counterexample: Option<Counterexample>,
+    /// The law a `Law` outcome checks.
+    pub law: Option<crate::ast::LawMeta>,
+    /// How the law was verified: sampling gives `Tested`, never `Proved`.
+    pub law_status: Option<crate::ast::LawStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,7 +148,7 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
                 continue;
             }
             let r = m.call(t.func, Vec::new());
-            report.outcomes.push(TestOutcome { kind: TestKind::Test, name: t.name.clone(), passed: r.is_ok(), source: t.source, span: t.span, samples_run: 0, error: r.err(), counterexample: None });
+            report.outcomes.push(TestOutcome { kind: TestKind::Test, name: t.name.clone(), passed: r.is_ok(), source: t.source, span: t.span, samples_run: 0, error: r.err(), counterexample: None, law: None, law_status: None });
         }
         for (pi, p) in program.props.iter().enumerate() {
             if !wanted(&p.name) {
@@ -154,18 +161,25 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
     })
 }
 
-enum PropRun {
+enum PropRun<'p> {
     Pass,
     False,
     Trap(EvalError),
+    /// An effect law whose two sides were observably different:
+    /// `(lhs, rhs, lhs_trace, rhs_trace)`.
+    Unequal(Vec<Value<'p>>),
 }
 
-fn check_once<'p>(m: &mut Machine<'p, '_>, func: FnId, args: Vec<Value<'p>>) -> PropRun {
-    match m.call(func, args) {
-        Ok(Value::Bool(true)) => PropRun::Pass,
-        Ok(Value::Bool(false)) => PropRun::False,
+fn check_once<'p>(m: &mut Machine<'p, '_>, func: FnId, args: Vec<Value<'p>>, effect_law: bool) -> PropRun<'p> {
+    match &m.call(func, args) {
+        Ok(Value::Bool(true)) if !effect_law => PropRun::Pass,
+        Ok(Value::Bool(false)) if !effect_law => PropRun::False,
+        Ok(Value::Tuple(parts)) if effect_law && parts.len() == 4 => match key_cmp_checked(&parts[0], &parts[1]) {
+            Ok(Ordering::Equal) => PropRun::Pass,
+            _ => PropRun::Unequal(parts.to_vec()),
+        },
         Ok(_) => PropRun::Trap(EvalError::new(TrapCategory::Internal, "E_TRAP_INTERNAL", "property did not return a Bool")),
-        Err(e) => PropRun::Trap(e),
+        Err(e) => PropRun::Trap(e.clone()),
     }
 }
 
@@ -173,7 +187,10 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
     let prog = m.prog;
     let samples = opts.samples.max(1);
     let mut rng = SplitMix64(opts.seed ^ fnv1a(&p.name));
-    let mut outcome = TestOutcome { kind: TestKind::Prop, name: p.name.clone(), passed: true, source: p.source, span: p.span, samples_run: 0, error: None, counterexample: None };
+    let kind = if p.law.is_some() { TestKind::Law } else { TestKind::Prop };
+    let law_status = p.law.as_ref().map(|_| crate::ast::LawStatus::Tested);
+    let effect_law = p.law.as_ref().is_some_and(|l| l.is_effect);
+    let mut outcome = TestOutcome { kind, name: p.name.clone(), passed: true, source: p.source, span: p.span, samples_run: 0, error: None, counterexample: None, law: p.law.clone(), law_status };
     let names: Vec<String> = if names.len() == p.params.len() { names } else { (1..=p.params.len()).map(|i| format!("arg{}", i)).collect() };
     let inhabit = Inhabit::new(prog);
     for i in 0..samples {
@@ -189,7 +206,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
             }
         };
         outcome.samples_run = i + 1;
-        let first = check_once(m, p.func, args.clone());
+        let first = check_once(m, p.func, args.clone(), effect_law);
         if matches!(first, PropRun::Pass) {
             continue;
         }
@@ -208,7 +225,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
                     attempts += 1;
                     let mut trial = cur.clone();
                     trial[j] = cand;
-                    let r = check_once(m, p.func, trial.clone());
+                    let r = check_once(m, p.func, trial.clone(), effect_law);
                     if !matches!(r, PropRun::Pass) {
                         cur = trial;
                         failure = r;
@@ -220,7 +237,9 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
             break;
         }
         let failure_text = match &failure {
+            PropRun::False if p.law.is_some() => "the law returned false".to_string(),
             PropRun::False => "returned false".to_string(),
+            PropRun::Unequal(parts) => effect_law_failure(prog, p.law.as_ref(), parts),
             PropRun::Trap(e) => format!("trapped: {} [{}]", e.message, e.category),
             PropRun::Pass => String::new(),
         };
@@ -243,6 +262,27 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
         return outcome;
     }
     outcome
+}
+
+/// Why an effect law failed: the two observations, then each side's
+/// `(Call, Reply)` transcript (a `Bool` law has one side).
+fn effect_law_failure<'p>(prog: &'p Program, law: Option<&crate::ast::LawMeta>, parts: &[Value<'p>]) -> String {
+    let s = |i: usize| parts.get(i).map(|v| show(prog, v)).unwrap_or_default();
+    if law.is_some_and(|l| l.equivalence) {
+        format!(
+            "the two sides are observably different: left (handler result, stdout, stderr) = {}, right = {}; left transcript (Call, Reply) = {}, right transcript = {}",
+            s(0),
+            s(1),
+            s(2),
+            s(3)
+        )
+    } else {
+        let obs = match parts.first() {
+            Some(Value::Tuple(t)) if t.len() == 2 => show(prog, &t[1]),
+            _ => s(0),
+        };
+        format!("the law returned false under the handler: (handler result, stdout, stderr) = {}; transcript (Call, Reply) = {}", obs, s(2))
+    }
 }
 
 // ---- generation -----------------------------------------------------------
@@ -810,6 +850,7 @@ impl TestReport {
             let label = match o.kind {
                 TestKind::Test => format!("test {:?}", o.name),
                 TestKind::Prop => format!("test {:?} ({} samples)", o.name, o.samples_run),
+                TestKind::Law => format!("{} ({} samples, {})", o.name, o.samples_run, o.law_status.as_ref().map(|s| s.as_str()).unwrap_or("tested")),
             };
             if o.passed {
                 out.push_str(&format!("  ok    {}\n", label));
@@ -861,6 +902,14 @@ impl TestReport {
                     .with("samples", o.samples_run)
                     .with("error", o.error.as_ref().map(|e| e.to_json(prog_sources, sources)).unwrap_or(Json::Null))
                     .with("counterexample", cx.unwrap_or(Json::Null))
+                    .with(
+                        "law",
+                        o.law
+                            .as_ref()
+                            .map(|l| Json::obj().with("owner", l.owner.as_str()).with("instance", l.instance.as_str()).with("law", l.law.as_str()).with("effect", l.is_effect))
+                            .unwrap_or(Json::Null),
+                    )
+                    .with("law_status", o.law_status.as_ref().map(|s| Json::from(s.as_str())).unwrap_or(Json::Null))
             })
             .collect();
         Json::obj()

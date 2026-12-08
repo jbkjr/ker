@@ -151,7 +151,8 @@ pub fn float_literal(f: f64) -> String {
 }
 
 fn field_def_to_string(f: &FieldDef) -> String {
-    format!("{}{}: {}", meta_attrs_text(&f.attrs), f.name, type_to_string(&f.ty))
+    let default = f.default.as_ref().map(|d| format!(" = {}", expr_to_string(d))).unwrap_or_default();
+    format!("{}{}: {}{}", meta_attrs_text(&f.attrs), f.name, type_to_string(&f.ty), default)
 }
 
 /// `@a(...) @b ` (with a trailing space) or `""`.
@@ -427,7 +428,7 @@ impl<'a> Printer<'a> {
                 self.w("effect ");
                 self.w(&e.name);
                 self.type_params(&e.params);
-                self.op_list(&e.ops, item.span.end);
+                self.op_list(&e.ops, &e.laws, item.span.end);
             }
             ItemKind::Trait(t) => {
                 self.w(t.vis.prefix());
@@ -445,7 +446,7 @@ impl<'a> Printer<'a> {
                         self.bound(b);
                     }
                 }
-                if t.assoc_types.is_empty() && t.methods.is_empty() && !self.has_comment_in(self.last_end, item.span.end) {
+                if t.assoc_types.is_empty() && t.methods.is_empty() && t.laws.is_empty() && !self.has_comment_in(self.last_end, item.span.end) {
                     self.w(" {}");
                 } else {
                     self.w(" {");
@@ -472,6 +473,7 @@ impl<'a> Printer<'a> {
                         }
                         self.trailing_comment(m.span.end);
                     }
+                    self.laws(&t.laws, !t.methods.is_empty() || !t.assoc_types.is_empty());
                     self.comments_before(item.span.end);
                     self.indent -= 2;
                     self.newline();
@@ -479,6 +481,16 @@ impl<'a> Printer<'a> {
                 }
             }
             ItemKind::Impl(i) => {
+                for u in &i.unlawful {
+                    self.w("@unlawful(");
+                    if let Some((l, _)) = &u.law {
+                        self.w(l);
+                        self.w(", ");
+                    }
+                    self.w(&escape_source_string(&u.reason));
+                    self.w(")");
+                    self.newline();
+                }
                 self.w("impl ");
                 self.w(&i.trait_name.to_text());
                 self.w("[");
@@ -522,12 +534,30 @@ impl<'a> Printer<'a> {
                 self.w(" = ");
                 self.expr(&l.value, 0);
             }
-            ItemKind::Test(t) => {
-                self.w("test ");
-                self.w(&escape_source_string(&t.name));
-                self.w(" ");
-                self.block_multiline(&t.body);
-            }
+            ItemKind::Test(t) => match &t.laws {
+                Some(b) => {
+                    self.w("test laws ");
+                    self.w(&b.effect.to_text());
+                    if !b.args.is_empty() {
+                        self.w("[");
+                        for (k, a) in b.args.iter().enumerate() {
+                            if k > 0 {
+                                self.w(", ");
+                            }
+                            self.ty(a);
+                        }
+                        self.w("]");
+                    }
+                    self.w(" for ");
+                    self.w(&b.handler.to_text());
+                }
+                None => {
+                    self.w("test ");
+                    self.w(&escape_source_string(&t.name));
+                    self.w(" ");
+                    self.block_multiline(&t.body);
+                }
+            },
             ItemKind::Prop(pr) => {
                 self.w("test ");
                 self.w(&escape_source_string(&pr.name));
@@ -573,14 +603,42 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn op_list(&mut self, ops: &[OpSig], end: usize) {
+    /// `law` items at the end of a trait or effect body (a blank line
+    /// separates them from the methods or operations).
+    fn laws(&mut self, laws: &[LawDecl], after_members: bool) {
+        for (k, l) in laws.iter().enumerate() {
+            if k == 0 && after_members {
+                self.pending_blank = true;
+            }
+            self.comments_before(l.span.start);
+            self.newline();
+            self.w("law ");
+            self.w(&l.name);
+            self.w("(");
+            self.params(&l.params);
+            self.w(")");
+            if let Some(r) = &l.requires {
+                self.w(" requires ");
+                self.expr(r, 0);
+            }
+            self.w(" ");
+            self.block_auto(&l.body);
+            if let Some(rhs) = &l.rhs {
+                self.w(" == ");
+                self.block_auto(rhs);
+            }
+            self.trailing_comment(self.past_sep(l.span.end));
+        }
+    }
+
+    fn op_list(&mut self, ops: &[OpSig], laws: &[LawDecl], end: usize) {
         let comment_free = !self.has_comment_in(self.last_end, end);
-        if ops.is_empty() && comment_free {
+        if ops.is_empty() && laws.is_empty() && comment_free {
             self.w(" {}");
             return;
         }
         // A one-operation effect fits on one line: `effect Meter { tail tick() -> Unit }`.
-        if ops.len() == 1 && comment_free {
+        if ops.len() == 1 && laws.is_empty() && comment_free {
             let mut p = self.sub();
             p.op_sig(&ops[0]);
             let line = format!(" {{ {} }}", p.out);
@@ -598,6 +656,7 @@ impl<'a> Printer<'a> {
             self.op_sig(op);
             self.trailing_comment(self.past_sep(op.span.end));
         }
+        self.laws(laws, !ops.is_empty());
         self.comments_before(end);
         self.indent -= 2;
         self.newline();
@@ -626,6 +685,10 @@ impl<'a> Printer<'a> {
             self.w(n);
             self.w(": ");
             self.ty(t);
+            if let Some(Some(d)) = op.defaults.get(i) {
+                self.w(" = ");
+                self.expr(d, 0);
+            }
         }
         self.w(")");
         self.w(" -> ");
@@ -674,6 +737,10 @@ impl<'a> Printer<'a> {
             if let Some(t) = &p.ty {
                 self.w(": ");
                 self.ty(t);
+            }
+            if let Some(d) = &p.default {
+                self.w(" = ");
+                self.expr(d, 0);
             }
         }
     }
@@ -1149,6 +1216,11 @@ impl<'a> Printer<'a> {
             ExprKind::Try(x) => {
                 self.expr(x, 9);
                 self.w("?");
+            }
+            ExprKind::NamedArg { name, value, .. } => {
+                self.w(name);
+                self.w(": ");
+                self.expr(value, 0);
             }
             ExprKind::Placeholder => self.w("_"),
             ExprKind::StructLit { path, base, fields } => {

@@ -444,6 +444,25 @@ impl DepGraph {
     }
 }
 
+/// One law of a trait (per `impl`) or of an effect (per `test laws` binding)
+/// and how it is verified (v0.4 L1). `ker audit` reports these.
+#[derive(Clone, Debug)]
+pub struct LawRecord {
+    /// `"trait"` or `"effect"`.
+    pub kind: &'static str,
+    pub owner: String,
+    /// The impl type (`Int`) or `State[Int] for run_state`.
+    pub instance: String,
+    pub law: String,
+    pub status: LawStatus,
+    pub module: usize,
+    pub source: SourceId,
+    /// The `impl` or `test laws` declaration.
+    pub span: Span,
+    /// The generated property (`ker test` name) when the status is `Tested`.
+    pub test_name: Option<String>,
+}
+
 /// Output of name resolution.
 #[derive(Debug, Default)]
 pub struct Resolved {
@@ -522,6 +541,8 @@ pub struct Resolved {
     pub field_binders: HashMap<(CtorId, usize), NodeId>,
     /// Trait default method → binders of its parameters.
     pub default_params: HashMap<(TraitId, u32), Vec<NodeId>>,
+    /// Every law per instance and its verification status (v0.4 L1).
+    pub laws: Vec<LawRecord>,
     /// Release build (`--release`): `debug_trace` is a compile error.
     pub release: bool,
     pub diagnostics: Vec<Diagnostic>,
@@ -624,6 +645,13 @@ impl Resolved {
 
     /// Look up a (possibly qualified) type name from module `m`.
     pub fn lookup_type(&self, m: usize, path: &Path) -> Option<TypeRef> {
+        // Compiler-derived effect transcript types (`State::Call`) are
+        // registered under their joined name (v0.4 L1).
+        if !path.qual.is_empty() {
+            if let Some(t) = self.scopes[m].types.get(&path.to_text()) {
+                return Some(*t);
+            }
+        }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.types.get(&path.name).copied(),
             Qual::Effect(_) => None,
@@ -666,6 +694,13 @@ impl Resolved {
     }
 
     pub fn lookup_value(&self, m: usize, path: &Path) -> Option<ValueRef> {
+        // Derived effect helpers (`State::record`, `State::Call::Put`) live
+        // under their joined name (v0.4 L1).
+        if !path.qual.is_empty() {
+            if let Some(v) = self.scopes[m].values.get(&path.to_text()) {
+                return Some(*v);
+            }
+        }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.values.get(&path.name).copied(),
             Qual::Effect(e) => self.effect(e).ops.iter().find(|o| self.op(**o).name == path.name).map(|o| ValueRef::Op(*o)),

@@ -1097,11 +1097,18 @@ impl<'r> Infer<'r> {
                     }
                     params.push(t);
                 }
-                self.block(&p.body, Some(&Ty::bool()));
+                // An effect law (v0.4 L1) returns its observations
+                // `(lhs, rhs, lhs_trace, rhs_trace)`; `ker test` compares them.
+                let ret = if p.law.as_ref().is_some_and(|l| l.is_effect) {
+                    self.block(&p.body, None)
+                } else {
+                    self.block(&p.body, Some(&Ty::bool()));
+                    Ty::bool()
+                };
                 self.resolve_tail_goals();
                 self.check_pending_preds();
                 self.finish_literals();
-                self.out.def_types.insert(d, Ty::Fn(params, Box::new(Ty::bool()), Box::new(Ty::RowEmpty)));
+                self.out.def_types.insert(d, Ty::Fn(params, Box::new(ret), Box::new(Ty::RowEmpty)));
             }
             _ => {}
         }

@@ -83,6 +83,7 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
         attrs: vec![],
         is_total: true,
         default_body: None,
+        defaults: Vec::new(),
     }]
 }
 

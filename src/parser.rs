@@ -242,13 +242,41 @@ impl<'a> Parser<'a> {
         )
     }
 
-    /// Reserved (v0.4): `law` declarations inside a `trait` or `effect`.
-    fn law_reserved(&mut self) -> PResult<()> {
-        if self.at_word("law") && matches!(self.peek_at(1), Tok::Lower(_) | Tok::Upper(_) | Tok::Str(_)) {
-            let span = self.span();
-            return self.error_code("E_UNSUPPORTED", span, "Executable laws land in v0.4; state the property as a `test \"name\" (x: T) { ... }` for now.");
+    /// A `law` item inside a `trait` or `effect` (v0.4 L1), when the
+    /// contextual keyword `law` starts one: `law name(params) [requires
+    /// guard] { body } [== { rhs }]`. `law` stays an ordinary name elsewhere.
+    fn law_item(&mut self) -> PResult<Option<LawDecl>> {
+        if !self.at_word("law") || !matches!(self.peek_at(1), Tok::Lower(_) | Tok::Upper(_) | Tok::Str(_)) {
+            return Ok(None);
         }
-        Ok(())
+        let start = self.bump().span.start;
+        let (name, name_span) = self.expect_lower("for the law's name (as in `law assoc(x: a, y: a, z: a) { ... }`)")?;
+        self.expect(&Tok::LParen, "after the law's name")?;
+        let saved_nl = std::mem::replace(&mut self.nl, false);
+        let params = self.params();
+        let requires = match params {
+            Ok(_) if self.eat_kw(Kw::Requires) => self.head_expr().map(Some),
+            Ok(_) => Ok(None),
+            Err(()) => Err(()),
+        };
+        self.nl = saved_nl;
+        let (params, requires) = (params?, requires?);
+        for p in &params {
+            if p.ty.is_none() {
+                let span = p.span;
+                return self.error_code("E_LAW_PARAM_TYPE", span, format!("The law parameter `{}` needs a type (laws are checked on generated inputs, as in `x: a`).", p.name));
+            }
+        }
+        let body = self.block()?;
+        let rhs = if self.at(&Tok::EqEq) && self.peek_at(1) == &Tok::LBrace {
+            self.bump();
+            Some(self.block()?)
+        } else {
+            None
+        };
+        self.eat(&Tok::Comma);
+        self.eat(&Tok::Semi);
+        Ok(Some(LawDecl { name, name_span, params, requires, body, rhs, span: Span::new(start, self.prev_end()) }))
     }
 
     fn error_code<T>(&mut self, code: &str, span: Span, msg: impl Into<String>) -> PResult<T> {
@@ -466,8 +494,53 @@ impl<'a> Parser<'a> {
         Module { items, span: Span::new(0, self.src.len()) }
     }
 
+    /// `@unlawful("reason")` / `@unlawful(law, "reason")` lines above an
+    /// `impl` (v0.4 L1). The reason is mandatory and non-empty.
+    fn unlawful_attrs(&mut self) -> PResult<Vec<Unlawful>> {
+        let mut out = Vec::new();
+        while self.at(&Tok::At) && self.peek_word_at(1, "unlawful") {
+            let start = self.bump().span.start;
+            let kw = self.bump().span;
+            let need = "`@unlawful` needs a non-empty reason, as in `@unlawful(\"float addition is not associative\")` or `@unlawful(assoc, \"...\")`.";
+            if !self.eat(&Tok::LParen) {
+                return self.error_code("E_UNLAWFUL_REASON", Span::new(start, kw.end), need);
+            }
+            let law = match (self.peek().clone(), self.peek_at(1)) {
+                (Tok::Lower(n), Tok::Comma) => {
+                    let sp = self.bump().span;
+                    self.bump();
+                    Some((n, sp))
+                }
+                _ => None,
+            };
+            let reason = match self.peek().clone() {
+                Tok::Str(s) => {
+                    self.bump();
+                    s
+                }
+                _ => {
+                    let span = Span::new(start, self.span().end);
+                    return self.error_code("E_UNLAWFUL_REASON", span, need);
+                }
+            };
+            self.expect(&Tok::RParen, "to close `@unlawful(...)`")?;
+            let span = Span::new(start, self.prev_end());
+            if reason.trim().is_empty() {
+                return self.error_code("E_UNLAWFUL_REASON", span, need);
+            }
+            out.push(Unlawful { law, reason, span });
+        }
+        Ok(out)
+    }
+
     fn item(&mut self) -> PResult<Item> {
         let start = self.span().start;
+        let unlawful = self.unlawful_attrs()?;
+        if let Some(u) = unlawful.first() {
+            if !self.at_kw(Kw::Impl) {
+                return self.error_code("E_UNLAWFUL_REASON", u.span, "`@unlawful(...)` goes on an `impl` (it records that the impl knowingly breaks its trait's laws).");
+            }
+        }
         let attrs = self.attrs()?;
         let vis = self.visibility()?;
         let is_total = self.eat_total_fn();
@@ -536,7 +609,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Impl) => {
                 self.bump();
-                ItemKind::Impl(self.impl_decl()?)
+                ItemKind::Impl(self.impl_decl(unlawful)?)
             }
             Tok::Kw(Kw::Fn) => {
                 self.bump();
@@ -553,16 +626,38 @@ impl<'a> Parser<'a> {
             }
             Tok::Kw(Kw::Test) => {
                 self.bump();
-                let name = self.expect_str("for the test name")?;
-                // `test "name" (x: Int) { bool_expr }` is a property test;
-                // `test "name" { stmts }` a unit test.
-                if self.eat(&Tok::LParen) {
-                    let params = self.params()?;
-                    let body = self.block()?;
-                    ItemKind::Prop(PropDecl { name, params, body })
+                // `test laws State[Int] for run_state`: check an effect's
+                // laws against a handler function (v0.4 L1).
+                if self.at_word("laws") && matches!(self.peek_at(1), Tok::Upper(_)) {
+                    let bstart = self.bump().span.start;
+                    let effect = self.upper_path("for the effect whose laws to check")?;
+                    let args = if self.eat(&Tok::LBracket) { self.type_args("to close the effect's type arguments")? } else { Vec::new() };
+                    self.expect(&Tok::Kw(Kw::For), "before the handler function (as in `test laws State[Int] for run_state`)")?;
+                    let hstart = self.span().start;
+                    let mut qual = Vec::new();
+                    let (mut hname, _) = self.expect_lower("for the handler function")?;
+                    while self.eat(&Tok::ColonColon) {
+                        qual.push(hname);
+                        hname = self.expect_lower("for the handler function")?.0;
+                    }
+                    let handler = Path { qual, name: hname, span: Span::new(hstart, self.prev_end()) };
+                    let span = Span::new(bstart, self.prev_end());
+                    let name = format!("laws {}{} for {}", effect.to_text(), type_args_text(&args), handler.to_text());
+                    self.eat(&Tok::Semi);
+                    let body = Block { stmts: Vec::new(), tail: None, span };
+                    ItemKind::Test(TestDecl { name, body, laws: Some(LawBinding { effect, args, handler, span }) })
                 } else {
-                    let body = self.block()?;
-                    ItemKind::Test(TestDecl { name, body })
+                    let name = self.expect_str("for the test name")?;
+                    // `test "name" (x: Int) { bool_expr }` is a property test;
+                    // `test "name" { stmts }` a unit test.
+                    if self.eat(&Tok::LParen) {
+                        let params = self.params()?;
+                        let body = self.block()?;
+                        ItemKind::Prop(PropDecl { name, params, body, law: None })
+                    } else {
+                        let body = self.block()?;
+                        ItemKind::Test(TestDecl { name, body, laws: None })
+                    }
                 }
             }
             other => {
@@ -773,7 +868,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `{ name: Type, ... }` field definitions (`{` not yet consumed).
-    fn field_defs(&mut self, context: &str) -> PResult<Vec<FieldDef>> {
+    fn field_defs(&mut self, context: &str, defaults: bool) -> PResult<Vec<FieldDef>> {
         self.expect(&Tok::LBrace, context)?;
         let mut fields = Vec::new();
         while !self.at(&Tok::RBrace) {
@@ -782,7 +877,8 @@ impl<'a> Parser<'a> {
             let (name, name_span) = self.expect_lower("for a field name")?;
             self.expect(&Tok::Colon, "after the field name (fields need a type, like `port: Int`)")?;
             let ty = self.ty()?;
-            fields.push(FieldDef { attrs, name, name_span, ty, span: Span::new(fstart, self.prev_end()) });
+            let default = self.default_value(defaults, "`struct` fields (not the named fields of a `type` variant)")?;
+            fields.push(FieldDef { attrs, name, name_span, ty, default, span: Span::new(fstart, self.prev_end()) });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -844,7 +940,7 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::RParen, "to close the constructor fields")?;
                 VariantFields::Tuple(fields)
             } else if self.at(&Tok::LBrace) {
-                VariantFields::Named(self.field_defs("to start the constructor's fields")?)
+                VariantFields::Named(self.field_defs("to start the constructor's fields", false)?)
             } else {
                 VariantFields::Tuple(Vec::new())
             };
@@ -860,7 +956,7 @@ impl<'a> Parser<'a> {
     fn struct_decl(&mut self, vis: Visibility, opaque: bool) -> PResult<StructDecl> {
         let (name, name_span) = self.expect_upper("for the struct name")?;
         let params = self.type_params()?;
-        let fields = self.field_defs("to start the struct's fields")?;
+        let fields = self.field_defs("to start the struct's fields", true)?;
         let (derives, invariants) = self.derives_and_invariants()?;
         Ok(StructDecl { vis, opaque, name, name_span, params, fields, derives, invariants })
     }
@@ -871,16 +967,25 @@ impl<'a> Parser<'a> {
         let (name, _) = self.expect_lower("for an operation name")?;
         self.expect(&Tok::LParen, "after the operation name")?;
         let mut params = Vec::new();
+        let mut defaults = Vec::new();
+        let mut flags = Vec::new();
         while !self.at(&Tok::RParen) {
-            let (p, _) = self.expect_lower("for a parameter name")?;
+            let (p, pspan) = self.expect_lower("for a parameter name")?;
             self.expect(&Tok::Colon, "after the parameter name (operations need parameter types)")?;
             let t = self.ty()?;
+            let d = self.default_value(true, "")?;
+            flags.push((d.is_some(), Span::new(pspan.start, self.prev_end()), p.clone()));
+            defaults.push(d);
             params.push((p, t));
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::RParen, "to close the parameters")?;
+        self.check_default_order(&flags);
+        if defaults.iter().all(|d| d.is_none()) {
+            defaults.clear();
+        }
         self.expect(&Tok::Arrow, "before the result type")?;
         let ret = self.ty()?;
         if let (Some(m), true) = (modifier, ret.is_never_name()) {
@@ -888,7 +993,7 @@ impl<'a> Parser<'a> {
             return self.error(span, format!("An operation returning `Never` already aborts (it unwinds to its handler and never resumes); drop `{}`.", m.as_str()));
         }
         let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
-        Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None })
+        Ok(OpSig { name, params, ret, row, span: Span::new(start, self.prev_end()), modifier, attrs, is_total, default_body: None, defaults })
     }
 
     /// `ctl` / `multi` before an operation name. Bare is call-like
@@ -930,11 +1035,15 @@ impl<'a> Parser<'a> {
         let params = self.type_params()?;
         self.expect(&Tok::LBrace, "to start the effect's operations")?;
         let mut ops = Vec::new();
+        let mut laws = Vec::new();
         // Operations are newline-separated like trait methods; a `,` or `;`
         // between them is tolerated.
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
-            self.law_reserved()?;
+            if let Some(l) = self.law_item()? {
+                laws.push(l);
+                continue;
+            }
             let attrs = self.attrs()?;
             let modifier = self.op_modifier()?;
             ops.push(self.op_sig(start, attrs, modifier, false)?);
@@ -943,7 +1052,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RBrace, "to close the effect")?;
-        Ok(EffectDecl { vis, is_cap, name, name_span, params, ops })
+        Ok(EffectDecl { vis, is_cap, name, name_span, params, ops, laws })
     }
 
     fn trait_decl(&mut self, vis: Visibility) -> PResult<TraitDecl> {
@@ -964,9 +1073,13 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace, "to start the trait's methods")?;
         let mut methods = Vec::new();
         let mut assoc_types = Vec::new();
+        let mut laws = Vec::new();
         while !self.at(&Tok::RBrace) {
             let start = self.span().start;
-            self.law_reserved()?;
+            if let Some(l) = self.law_item()? {
+                laws.push(l);
+                continue;
+            }
             if self.eat_kw(Kw::Type) {
                 let (n, _) = self.expect_upper("for the associated type's name")?;
                 assoc_types.push((n, Span::new(start, self.prev_end())));
@@ -991,7 +1104,7 @@ impl<'a> Parser<'a> {
             self.eat(&Tok::Semi);
         }
         self.expect(&Tok::RBrace, "to close the trait")?;
-        Ok(TraitDecl { vis, name, name_span, param: params.into_iter().next().unwrap(), supertraits, assoc_types, methods })
+        Ok(TraitDecl { vis, name, name_span, param: params.into_iter().next().unwrap(), supertraits, assoc_types, methods, laws })
     }
 
     /// Inside type arguments, `+ - *` are reserved for tensor shapes.
@@ -1072,7 +1185,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn impl_decl(&mut self) -> PResult<ImplDecl> {
+    fn impl_decl(&mut self, unlawful: Vec<Unlawful>) -> PResult<ImplDecl> {
         let trait_name = self.upper_path("for the trait being implemented")?;
         self.expect(&Tok::LBracket, "after the trait name")?;
         let ty = self.ty()?;
@@ -1100,19 +1213,55 @@ impl<'a> Parser<'a> {
             methods.push(self.fn_decl(Visibility::Private, attrs, is_total, start)?);
         }
         self.expect(&Tok::RBrace, "to close the impl")?;
-        Ok(ImplDecl { trait_name, ty, bounds, assoc_types, methods })
+        Ok(ImplDecl { trait_name, ty, bounds, assoc_types, methods, unlawful })
+    }
+
+    /// `= expr` after a parameter or field: its default value (v0.4).
+    /// `what` names the declarations that allow one (for the error).
+    fn default_value(&mut self, allowed: bool, what: &str) -> PResult<Option<Expr>> {
+        if !self.at(&Tok::Eq) {
+            return Ok(None);
+        }
+        if !allowed {
+            let span = self.span();
+            return self.error_code("E_DEFAULT_PARAM_UNSUPPORTED", span, format!("Default values are allowed only on {}.", what));
+        }
+        self.bump();
+        Ok(Some(self.struct_ok(|p| p.expr())?))
     }
 
     fn params(&mut self) -> PResult<Vec<Param>> {
+        self.params_with(false)
+    }
+
+    /// Required parameters come before defaulted ones (`E_DEFAULT_PARAM_ORDER`),
+    /// so positional arguments always fill the required ones first.
+    /// `flags` is `(has_default, span, name)` per parameter.
+    fn check_default_order(&mut self, flags: &[(bool, Span, String)]) {
+        if let Some(first) = flags.iter().position(|f| f.0) {
+            if let Some((_, span, name)) = flags[first..].iter().find(|f| !f.0) {
+                let msg = format!(
+                    "The required parameter `{}` comes after `{}`, which has a default. Put parameters without defaults first, so positional arguments always fill them.",
+                    name, flags[first].2
+                );
+                self.diags.push(Diagnostic::error("E_DEFAULT_PARAM_ORDER", self.source, *span, msg));
+            }
+        }
+    }
+
+    /// Parameters after `(`; with `defaults`, a simple parameter may carry
+    /// `= expr` (`fn` declarations).
+    fn params_with(&mut self, defaults: bool) -> PResult<Vec<Param>> {
         // `(` already consumed.
         let mut params = Vec::new();
         while !self.at(&Tok::RParen) {
-            let simple = matches!(self.peek(), Tok::Lower(_)) && matches!(self.peek_at(1), Tok::Colon | Tok::Comma | Tok::RParen);
+            let simple = matches!(self.peek(), Tok::Lower(_)) && matches!(self.peek_at(1), Tok::Colon | Tok::Comma | Tok::RParen | Tok::Eq);
             if simple {
                 let (name, sp) = self.expect_lower("for a parameter name")?;
                 let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                let default = self.default_value(defaults, "parameters of `fn` declarations and trait or effect operations (not anonymous functions, laws or tests)")?;
                 let id = self.id();
-                params.push(Param { id, name, ty, span: Span::new(sp.start, self.prev_end()), pat: None });
+                params.push(Param { id, name, ty, span: Span::new(sp.start, self.prev_end()), pat: None, default });
             } else {
                 // An irrefutable destructuring parameter: `Dual(a, da): Dual`.
                 let start = self.span().start;
@@ -1126,9 +1275,13 @@ impl<'a> Parser<'a> {
                     }
                 };
                 let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+                if self.at(&Tok::Eq) {
+                    let span = self.span();
+                    return self.error_code("E_DEFAULT_PARAM_UNSUPPORTED", span, "A destructuring parameter cannot have a default value; give it a name (`p: Pair = Pair(0, 0)`).");
+                }
                 let id = self.id();
                 let name = format!("${}", params.len());
-                params.push(Param { id, name, ty, span: Span::new(start, self.prev_end()), pat: Some(pat) });
+                params.push(Param { id, name, ty, span: Span::new(start, self.prev_end()), pat: Some(pat), default: None });
             }
             if !self.eat(&Tok::Comma) {
                 break;
@@ -1145,7 +1298,7 @@ impl<'a> Parser<'a> {
         // The signature is one logical line: newlines inside it never end a
         // statement (a local `fn` sits in a newline-sensitive block).
         let saved_nl = std::mem::replace(&mut self.nl, false);
-        let params = self.params();
+        let params = self.params_with(true);
         let params = match params {
             Ok(p) => p,
             Err(()) => {
@@ -1153,6 +1306,8 @@ impl<'a> Parser<'a> {
                 return Err(());
             }
         };
+        let flags: Vec<(bool, Span, String)> = params.iter().map(|p| (p.default.is_some(), p.span, p.name.clone())).collect();
+        self.check_default_order(&flags);
         let mut ret = None;
         let mut row = None;
         let sig: PResult<()> = (|| {
@@ -1679,7 +1834,7 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Tok::LParen => {
                     self.bump();
-                    let args = self.expr_list(&Tok::RParen, "to close the arguments")?;
+                    let args = self.call_args()?;
                     let span = Span::new(e.span.start, self.prev_end());
                     let id = self.id();
                     e = Expr { id, kind: ExprKind::Call(Box::new(e), args), span };
@@ -1766,6 +1921,31 @@ impl<'a> Parser<'a> {
                 }
             }
             p.expect(close, context)?;
+            Ok(items)
+        })
+    }
+
+    /// Call arguments after `(`: positional expressions, then `name: expr`
+    /// named arguments (v0.4; the order rules are checked once the callee
+    /// is resolved).
+    fn call_args(&mut self) -> PResult<Vec<Expr>> {
+        self.struct_ok(|p| {
+            let mut items = Vec::new();
+            while !p.at(&Tok::RParen) {
+                if let (Tok::Lower(name), Tok::Colon) = (p.peek().clone(), p.peek_at(1)) {
+                    let start = p.span().start;
+                    let name_span = p.bump().span;
+                    p.bump();
+                    let value = p.expr()?;
+                    items.push(p.mk(ExprKind::NamedArg { name, name_span, value: Box::new(value) }, start));
+                } else {
+                    items.push(p.expr()?);
+                }
+                if !p.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            p.expect(&Tok::RParen, "to close the arguments")?;
             Ok(items)
         })
     }

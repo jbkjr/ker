@@ -867,6 +867,11 @@ impl<'r> Enc<'r> {
                 self.tag("try");
                 self.expr(x);
             }
+            ExprKind::NamedArg { name, value, .. } => {
+                self.tag("named");
+                self.s(name);
+                self.expr(value);
+            }
             ExprKind::Placeholder => self.tag("placeholder"),
             ExprKind::StructLit { path, base, fields } => {
                 self.tag("struct");

@@ -144,8 +144,12 @@ impl<'r> Lowerer<'r> {
                     }
                     let body = self.with_param_pats(&mut cx, &p.params, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.block_tail(c, &p.body, 0)));
                     let ptys = params.iter().map(|(_, t)| t.clone()).collect();
-                    self.set_fn(fid, name, Some(format!("prop {:?}", p.name)), FnKind::Prop, vec![], params, IrType::Bool, body, &cx, d.span);
-                    self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, source: d.source.0, span: d.span });
+                    let ret = match (&p.law, &p.body.tail) {
+                        (Some(l), Some(t)) if l.is_effect => self.ety(&cx, t),
+                        _ => IrType::Bool,
+                    };
+                    self.set_fn(fid, name, Some(format!("prop {:?}", p.name)), FnKind::Prop, vec![], params, ret, body, &cx, d.span);
+                    self.prog.props.push(PropDef { name: p.name.clone(), func: fid, params: ptys, source: d.source.0, span: d.span, law: p.law.clone() });
                 }
                 _ => {}
             }
