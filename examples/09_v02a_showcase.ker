@@ -17,7 +17,7 @@ struct Robot { name: String, pos: Pos, fuel: Int }
 effect Log { log(msg: String) -> Unit }
 
 /// Number each log line, and report how many there were when done.
-fn numbered(body: () -> a ! {Log, Console}) -> a ! Console {
+fn numbered(body: () -> a ! {Log, Console | e}) -> a ! {Console | e} where OneShot[e] {
   handle body() state n = 0 {
     log(m) => {
       n += 1

@@ -215,3 +215,45 @@ fn a_closure_using_a_var_is_not_thread_safe() {
     ok(&format!("{}fn good() -> Int {{ var n = 0; let m = n; par(fn() {{ m + 1 }}) }}\n", par));
     rejects("fn send_it(x: a) -> a where Send[a] { x }\nfn bad() -> Int { var n = 0; let f = send_it(fn() { n += 1; n }); f() }\n", "E_NOT_SEND");
 }
+
+#[test]
+fn prover_invalidates_captured_vars_across_calls_and_inside_closures() {
+    // A closure that wipes an outer `var` array MUST invalidate `len(arr) > 0`
+    // after calling it so `total fn` never erases an unsafe index check!
+    rejects(
+        "total fn sneaky_clear(xs: Array[Int]) -> Int\n  requires len(xs) > 0\n{\n  var arr = xs\n  let wipe = fn() { arr = [] }\n  wipe()\n  arr[0]\n}\n",
+        "E_TOTAL_OBLIGATION",
+    );
+    // Inside a closure body, an outer captured `var` may have changed before
+    // the closure is called (`arr = []` before `read0()`), so `arr[0]` must NOT
+    // assume `len(arr) > 0` from creation time!
+    rejects(
+        "total fn sneaky_capture(xs: Array[Int]) -> Int\n  requires len(xs) > 0\n{\n  var arr = xs\n  let read0 = fn() { arr[0] }\n  arr = []\n  read0()\n}\n",
+        "E_TOTAL_OBLIGATION",
+    );
+    // Meanwhile, an uncaptured parameter `xs` keeps its `len(xs) > 0` fact
+    // even when another local `var count` IS captured by a closure!
+    ok(
+        "total fn safe_uncaptured(xs: Array[Int]) -> Int\n  requires len(xs) > 0\n{\n  var count = 0\n  let _ = xs.map(fn(x) { count += 1; x + count })\n  xs[0]\n}\n",
+    );
+}
+
+#[test]
+fn assert_on_captured_var_inside_closure_still_prevents_escape() {
+    // A closure whose only use of an outer `var` is inside `assert` still
+    // needs `LocalState@x` and cannot escape `x`'s declaring block!
+    rejects(
+        "fn leak() -> () -> Unit {\n  var x = 0\n  let f = fn() { assert x == 0 }\n  f\n}\n",
+        "E_VAR_ESCAPE",
+    );
+    rejects(
+        "fn leak_block() -> Int {\n  let gs = { var x = 0; [fn() { assert x == 0 }] }\n  len(gs)\n}\n",
+        "E_VAR_ESCAPE",
+    );
+    // In-scope `assert` reading a captured `var` (both outside and inside a
+    // non-escaping closure) remains valid and pure!
+    assert_eq!(
+        out("fn ok_assert() -> Int {\n  var x = 0\n  let bump = fn() { x += 1 }\n  let check = fn() { assert x == 1 }\n  bump()\n  check()\n  assert x == 1\n  x\n}\nfn main() ! Console { println(show(ok_assert())) }\n"),
+        "1\n"
+    );
+}

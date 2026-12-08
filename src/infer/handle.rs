@@ -215,14 +215,23 @@ impl<'r> Infer<'r> {
     }
 
     /// A read or assignment of captured `var` `b` (named `name`): the
-    /// enclosing function value uses `LocalState@x`. Contracts and
-    /// assertions only read the state and stay pure.
+    /// enclosing function value uses `LocalState@x`. Inside `assert`, check
+    /// against the enclosing ambient row (so assertions stay pure for user
+    /// effects while a closure asserting on a captured `var` still carries
+    /// `LocalState@x` and cannot escape its `var`'s scope!).
     pub(super) fn use_var_state(&mut self, b: NodeId, name: &str, span: Span) {
-        if matches!(self.ctx.last(), Some(EffCtx::Contract(_) | EffCtx::Assert)) {
+        if matches!(self.ctx.last(), Some(EffCtx::Contract(_))) {
             return;
         }
         let Some(row) = self.var_rows.get(&b).cloned() else { return };
-        let amb = self.ambient.clone();
+        let amb = if matches!(self.ctx.last(), Some(EffCtx::Assert)) {
+            match self.assert_outer_ambient.last() {
+                Some(outer) => outer.clone(),
+                None => return,
+            }
+        } else {
+            self.ambient.clone()
+        };
         if self.weaken(&row, &amb, span, None).is_empty() {
             return;
         }

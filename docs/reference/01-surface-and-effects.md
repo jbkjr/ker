@@ -83,9 +83,8 @@ effect Dist {
   reject() -> Never                     // -> Never: abortive (unwinds + runs finally before clause; no resume)
 }
 
-cap effect ReadDir {                    // cap: no anonymous perform; must hold explicit handle `dir: ReadDir@s`
-  read_at(path: String) -> Result[String, IoError]
-  list_at(path: String) -> Result[Array[String], IoError]
+cap effect Vault {                      // cap: no anonymous perform; must hold explicit handle `v: Vault@s`
+  read_secret(name: String) -> Result[String, String]
 }
 ```
 

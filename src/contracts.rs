@@ -1631,8 +1631,9 @@ fn collect_local_fns<'a>(item: &'a Item, out: &mut HashMap<NodeId, &'a FnDecl>) 
     }
 }
 
-/// Collect every local `var` binder mutated anywhere inside `b` (excluding
-/// nested `fn` and lambda bodies, which cannot mutate outer `var`s).
+/// Collect every local `var` binder mutated anywhere inside `b`, including
+/// any in-scope captured `var` that a call, handler, or `with` block could
+/// mutate indirectly (TT-2B soundness).
 fn collect_assigned_vars_block(r: &Resolved, b: &Block, out: &mut HashSet<NodeId>) {
     for s in &b.stmts {
         match s {
@@ -1652,6 +1653,7 @@ fn collect_assigned_vars_block(r: &Resolved, b: &Block, out: &mut HashSet<NodeId
                 if let Some(wc) = r.with_crossings.get(&expr.id) {
                     out.extend(wc.vars.iter().copied());
                 }
+                out.extend(r.captured_vars.iter().copied());
                 collect_assigned_vars_expr(r, expr, out);
             }
             Stmt::Fn(_) => {}
@@ -1666,6 +1668,9 @@ fn collect_assigned_vars_block(r: &Resolved, b: &Block, out: &mut HashSet<NodeId
 fn collect_assigned_vars_expr(r: &Resolved, e: &Expr, out: &mut HashSet<NodeId>) {
     if matches!(e.kind, ExprKind::Lambda(..)) {
         return;
+    }
+    if matches!(e.kind, ExprKind::Call(..) | ExprKind::Handle(..)) {
+        out.extend(r.captured_vars.iter().copied());
     }
     crate::totality::for_each_child(e, &mut |c| match c {
         Child::Expr(x) => collect_assigned_vars_expr(r, x, out),
@@ -1726,6 +1731,11 @@ fn collect_mutated_kinds_block(r: &Resolved, typed: &Typed, b: &Block) -> (HashS
                             mk.insert(v);
                         }
                     }
+                    for &v in &r.captured_vars {
+                        mv.insert(v);
+                        ml.insert(v);
+                        mk.insert(v);
+                    }
                     visit_e(r, typed, expr, mv, ml, mk);
                 }
                 Stmt::Fn(_) => {}
@@ -1739,6 +1749,13 @@ fn collect_mutated_kinds_block(r: &Resolved, typed: &Typed, b: &Block) -> (HashS
     fn visit_e(r: &Resolved, typed: &Typed, e: &Expr, mv: &mut HashSet<NodeId>, ml: &mut HashSet<NodeId>, mk: &mut HashSet<NodeId>) {
         if matches!(e.kind, ExprKind::Lambda(..)) {
             return;
+        }
+        if matches!(e.kind, ExprKind::Call(..) | ExprKind::Handle(..)) {
+            for &v in &r.captured_vars {
+                mv.insert(v);
+                ml.insert(v);
+                mk.insert(v);
+            }
         }
         crate::totality::for_each_child(e, &mut |c| match c {
             Child::Expr(x) => visit_e(r, typed, x, mv, ml, mk),
@@ -1758,6 +1775,24 @@ fn describe(s: ContractStatus, what: &str) -> String {
 }
 
 impl<'r> Prover<'r> {
+    /// TT-2B soundness: any call, closure, local `fn`, handler, or `with`
+    /// continuation can mutate any in-scope captured `var` (`LocalState@sk`),
+    /// so its abstract value, length, and key facts must be invalidated.
+    fn invalidate_captured_vars(&self, env: &mut Env) {
+        if self.r.captured_vars.is_empty() {
+            return;
+        }
+        let live: Vec<NodeId> = self
+            .r
+            .captured_vars
+            .iter()
+            .copied()
+            .filter(|id| env.get(id).is_some())
+            .collect();
+        for id in live {
+            env.invalidate_var_full(id);
+        }
+    }
     /// Reject non-O(1) constructs in ordinary (non-`spec`) `requires`/`ensures`:
     /// loops, recursive functions (including transitive and local recursion),
     /// higher-order calls, O(n) collection/string builtins, and structural
@@ -3100,6 +3135,7 @@ impl<'r> Prover<'r> {
                             }
                         }
                     }
+                    self.invalidate_captured_vars(env2);
                     after_with = true;
                 }
                 Stmt::Var { id, value, .. } => {
@@ -3214,6 +3250,7 @@ impl<'r> Prover<'r> {
                 }
                 Stmt::Fn(f) => {
                     let m = env2.mark();
+                    self.invalidate_captured_vars(env2);
                     for p in &f.params {
                         env2.insert(p.id, AV::Top);
                     }
@@ -3620,6 +3657,7 @@ impl<'r> Prover<'r> {
             ExprKind::Block(b) => self.eval_block(b, env),
             ExprKind::Lambda(params, body) => {
                 let m = env.mark();
+                self.invalidate_captured_vars(env);
                 for p in params {
                     env.insert(p.id, AV::Top);
                 }
@@ -3631,6 +3669,7 @@ impl<'r> Prover<'r> {
                 // Handlers run arbitrary clauses; assume the worst and
                 // invalidate any outer `var` mutated inside the handler.
                 self.trap = true;
+                self.invalidate_captured_vars(env);
                 let mut mutated = HashSet::new();
                 collect_assigned_vars_expr(self.r, body, &mut mutated);
                 if let Some((_, rb)) = &h.ret {
@@ -3857,6 +3896,7 @@ impl<'r> Prover<'r> {
                     // Review S14: call-site checks for local functions too.
                     let (f, f_src) = self.local_fns[b];
                     self.check_call_site(e, f, f_src, &all_args, &vals, env);
+                    self.invalidate_captured_vars(env);
                     // Its body is not summarized (it may capture); assume a trap.
                     self.trap = true;
                     return AV::Top;
@@ -3874,7 +3914,8 @@ impl<'r> Prover<'r> {
         if let Some((coll, key, is_array_has)) = self.membership_call(e) {
             let is_std_pred = matches!(target, Some(ValueRef::Def(d)) if is_std_domain_pred(self.r, d));
             if !is_std_pred {
-                // Custom `Index::has` impl may trap; keep `trap = true` for contract erasure.
+                // Custom `Index::has` impl may trap or mutate captured vars.
+                self.invalidate_captured_vars(env);
                 self.trap = true;
             }
             if is_array_has {
@@ -3963,6 +4004,7 @@ impl<'r> Prover<'r> {
                     let base_ty = self.typed.expr_types.get(&all_args[0].id).map(|t| self.typed.subst.zonk(t));
                     self.check_index_obligation(e.span, all_args[0], base_ty, all_args[1], &vals[1], env);
                 }
+                self.invalidate_captured_vars(env);
                 self.trap = true;
                 AV::Top
             }
@@ -3973,10 +4015,12 @@ impl<'r> Prover<'r> {
                     }
                 }
                 let Some(f) = self.r.fn_decl(d) else {
+                    self.invalidate_captured_vars(env);
                     self.trap = true;
                     return AV::Top;
                 };
                 if f.params.len() != vals.len() {
+                    self.invalidate_captured_vars(env);
                     self.trap = true;
                     return AV::Top;
                 }
@@ -4001,6 +4045,11 @@ impl<'r> Prover<'r> {
                 {
                     return AV::Int(Iv { lo: Some(0), hi: None });
                 }
+                let is_pure_first_order_std = self.r.def(d).is_std
+                    && (self.r.def(d).name == "floor_div" || is_std_domain_pred(self.r, d));
+                if !is_pure_first_order_std {
+                    self.invalidate_captured_vars(env);
+                }
                 let (v, body_traps) = self.summary(d);
                 if body_traps {
                     self.trap = true;
@@ -4010,6 +4059,7 @@ impl<'r> Prover<'r> {
             _ => {
                 // Trait methods, operations, impl methods and constants used
                 // as functions: unknown code.
+                self.invalidate_captured_vars(env);
                 self.trap = true;
                 AV::Top
             }

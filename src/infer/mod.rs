@@ -509,6 +509,10 @@ pub struct Infer<'r> {
     pub(super) var_rows: HashMap<NodeId, Ty>,
     /// The captured-`var` scopes open around the current expression.
     pub(super) var_scopes: Vec<VarScope>,
+    /// Outer ambient row saved when entering `assert`, so reading a captured
+    /// `var` inside `assert` still records `LocalState@x` on an enclosing closure
+    /// (preventing escape!) while keeping assertions pure for all other effects.
+    pub(super) assert_outer_ambient: Vec<Ty>,
     /// The `resume` binders of the clauses enclosing the current expression.
     pub(super) active_conts: Vec<NodeId>,
     /// Calls whose result type is `Never` (they fit any type, so their
@@ -600,6 +604,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         local_fn_bodies: HashMap::new(),
         var_rows: HashMap::new(),
         var_scopes: Vec::new(),
+        assert_outer_ambient: Vec::new(),
         active_conts: Vec::new(),
         diverging: HashSet::new(),
         self_cmps: Vec::new(),

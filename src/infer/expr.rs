@@ -270,11 +270,15 @@ impl<'r> Infer<'r> {
             ExprKind::Assert(x) => {
                 // Review S7: like `requires`/`ensures` (DESIGN.md §4.7), an
                 // assertion is checked in the empty effect row, so it can
-                // neither perform effects nor diverge.
+                // neither perform effects nor diverge. Save the outer ambient
+                // row so reading a captured `var` inside `assert` still records
+                // `LocalState@x` on an enclosing closure (preventing escape).
                 let saved = std::mem::replace(&mut self.ambient, Ty::RowEmpty);
+                self.assert_outer_ambient.push(saved.clone());
                 self.ctx.push(EffCtx::Assert);
                 self.expr(x, Some(&Ty::bool()));
                 self.ctx.pop();
+                self.assert_outer_ambient.pop();
                 self.ambient = saved;
                 Ty::unit()
             }
