@@ -75,8 +75,10 @@ pub use value::*;
 use crate::core_ir::{FnId, Program};
 use machine::{Machine, Moves};
 
-/// Stack size of the evaluation thread. The machine itself is iterative, but
-/// dropping, comparing and rendering deeply nested values recurses.
+/// Stack size of the evaluation thread. The machine itself is iterative and
+/// so is dropping values (any depth) and walking the last-field spine of
+/// constructors when comparing, keying and rendering (long lists); other
+/// nesting recurses, bounded by [`MAX_VALUE_DEPTH`].
 const EVAL_STACK_BYTES: usize = 512 << 20;
 
 /// Default number of samples per `prop`.
@@ -84,8 +86,8 @@ pub const DEFAULT_SAMPLES: u32 = 100;
 /// Default property-testing seed.
 pub const DEFAULT_SEED: u64 = 42;
 
-/// Run `f` on a thread with a large stack (deep values drop, compare and
-/// render recursively).
+/// Run `f` on a thread with a large stack (values nested off their spine
+/// compare and render recursively, up to [`MAX_VALUE_DEPTH`]).
 pub(crate) fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| match std::thread::Builder::new().name("ker-eval".into()).stack_size(EVAL_STACK_BYTES).spawn_scoped(s, f) {
         Ok(h) => h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),

@@ -425,10 +425,11 @@ impl<'p, 'h> Machine<'p, 'h> {
         Ok(match v {
             Value::Ctor(ty, _, fs) => {
                 if let Some(f) = self.core.get(&(*ty, CoreTrait::Show)).copied() {
-                    match self.call_nested(f, vec![v.clone()])? {
-                        Value::Str(s) => return Ok(Value::Shown(s)),
-                        other => return Ok(other),
-                    }
+                    let r = self.call_nested(f, vec![v.clone()])?;
+                    return Ok(match &r {
+                        Value::Str(s) => Value::Shown(s.clone()),
+                        _ => r,
+                    });
                 }
                 if fs.is_empty() {
                     return Ok(v.clone());
@@ -1012,8 +1013,10 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             IrRhs::RecordUpdate { base, fields } => {
                 self.stats.allocs += 1;
-                let Value::Record(old) = self.arg(base, mv) else { return Err(self.internal("record update on a non-record")) };
-                let mut new: Vec<(&'p str, Value<'p>)> = old.to_vec();
+                let old = self.arg(base, mv);
+                let Value::Record(fs) = &old else { return Err(self.internal("record update on a non-record")) };
+                let mut new: Vec<(&'p str, Value<'p>)> = fs.to_vec();
+                drop(old);
                 for (label, a) in fields {
                     let v = self.arg(a, mv);
                     match new.iter_mut().find(|(n, _)| *n == label.as_str()) {
@@ -1066,7 +1069,10 @@ impl<'p, 'h> Machine<'p, 'h> {
                 return self.enter(*func, argv);
             }
             IrRhs::CallIndirect { callee, args } => {
-                let Value::Closure(c) = self.arg(callee, mv) else { return Err(self.internal("call of a non-function")) };
+                let callee_v = self.arg(callee, mv);
+                let Value::Closure(c) = &callee_v else { return Err(self.internal("call of a non-function")) };
+                let c = c.clone();
+                drop(callee_v);
                 let mut argv = c.captures.clone();
                 argv.extend(self.args(args, mv));
                 if !tail_ret {
@@ -1270,7 +1276,9 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     fn resume(&mut self, var: LocalId, body: &'p IrExpr, k: Value<'p>, mut args: Vec<Value<'p>>, tail_ret: bool) -> R<Step<'p>> {
-        let Value::Cont(c) = k else { return Err(self.internal("resume of a non-continuation")) };
+        let Value::Cont(c) = &k else { return Err(self.internal("resume of a non-continuation")) };
+        let c = c.clone();
+        drop(k);
         if args.is_empty() || args.len() > 2 {
             return Err(self.internal("resume takes a value and an optional state"));
         }

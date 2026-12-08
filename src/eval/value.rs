@@ -45,6 +45,69 @@ pub enum Value<'p> {
     Shown(Rc<str>),
 }
 
+/// Whether dropping `v` would recurse into a nested value only it owns.
+fn owns_nested(v: &Value) -> bool {
+    match v {
+        Value::Tuple(xs) | Value::Ctor(_, _, xs) => Rc::strong_count(xs) == 1 && xs.iter().any(is_nesting),
+        Value::Record(fs) => Rc::strong_count(fs) == 1 && fs.iter().any(|(_, x)| is_nesting(x)),
+        Value::Array(xs) => Rc::strong_count(xs) == 1 && xs.iter().any(is_nesting),
+        Value::Closure(c) => Rc::strong_count(c) == 1 && c.captures.iter().any(is_nesting),
+        _ => false,
+    }
+}
+
+/// A value whose drop may recurse into further values.
+fn is_nesting(x: &Value) -> bool {
+    matches!(x, Value::Tuple(_) | Value::Record(_) | Value::Ctor(_, _, _) | Value::Array(_) | Value::Closure(_))
+}
+
+/// v0.3: dropping a value is iterative (an explicit stack), so a uniquely
+/// owned chain of any depth (a 10-million-node list, `N([N([...])])`,
+/// nested tuples or closures capturing closures) is freed without
+/// recursing on the evaluator's host stack (Fable v0.2b audit: `exit 134`).
+/// Each popped value moves its uniquely owned nested children onto the
+/// stack (leaving `Poison`), so the fields it then drops itself are
+/// shallow; shared children only lose a reference.
+impl<'p> Drop for Value<'p> {
+    fn drop(&mut self) {
+        if !owns_nested(self) {
+            return;
+        }
+        let mut stack: Vec<Value<'p>> = vec![std::mem::take(self)];
+        while let Some(mut v) = stack.pop() {
+            let mut keep = |x: &mut Value<'p>| {
+                if is_nesting(x) {
+                    stack.push(std::mem::take(x));
+                }
+            };
+            match &mut v {
+                Value::Tuple(xs) | Value::Ctor(_, _, xs) => {
+                    if let Some(m) = Rc::get_mut(xs) {
+                        m.iter_mut().for_each(&mut keep);
+                    }
+                }
+                Value::Record(fs) => {
+                    if let Some(m) = Rc::get_mut(fs) {
+                        m.iter_mut().for_each(|(_, x)| keep(x));
+                    }
+                }
+                Value::Array(xs) => {
+                    if let Some(m) = Rc::get_mut(xs) {
+                        m.iter_mut().for_each(&mut keep);
+                    }
+                }
+                Value::Closure(c) => {
+                    if let Some(m) = Rc::get_mut(c) {
+                        m.captures.iter_mut().for_each(&mut keep);
+                    }
+                }
+                _ => {}
+            }
+            // `v` drops here, shallowly: its owned children are on the stack.
+        }
+    }
+}
+
 /// A closure: an IR function plus the values of its captures.
 #[derive(Clone, Debug)]
 pub struct ClosureValue<'p> {

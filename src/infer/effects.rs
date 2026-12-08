@@ -748,15 +748,56 @@ impl<'r> Infer<'r> {
     /// definition's own row (the ambient tail) may still grow, so it is
     /// checked again when the definition is done; any other flexible tail
     /// is closed now, so it can never absorb a `multi` or thread-affine
-    /// effect later.
+    /// effect later — unless a queued tail goal already fixes it to a rigid
+    /// row, which is then checked instead.
     fn flexible_row_obligation(&mut self, p: &Pred, tail: &Ty, span: Span, source: SourceId) {
         let Ty::Var(v) = tail else { return };
         let (_, amb_tail) = self.s.zonk(&self.ambient).row_parts();
         if amb_tail == *tail && !self.closing_rows {
             self.deferred_rows.push((p.clone(), span, source));
-        } else {
-            self.s.bind_var(*v, Ty::RowEmpty);
+            return;
         }
+        // v0.3 (Fable rc3 S3): a queued tail goal already says what this
+        // tail is: an argument closure called a function with a rigid tail
+        // (`fwd_state(fn() { hide_w(f) })` with `fwd_state ... where
+        // OneShot[e]`), so the goal binds the tail to that rigid row.
+        // Closing it to `{}` first made the goal fail for sure. Discharge
+        // the goal now and check the obligation on the rigid row it binds
+        // (which then needs its own `OneShot`/`ThreadSafe` given). Only
+        // programs rejected before are affected.
+        if self.discharge_tail_goals_on(*v) {
+            let rest = self.s.zonk(tail);
+            if !matches!(rest.row_parts().1, Ty::Var(_)) {
+                let q = match p {
+                    Pred::OneShot(_) => Pred::OneShot(rest),
+                    Pred::ThreadSafe(_) => Pred::ThreadSafe(rest),
+                    _ => return,
+                };
+                self.check_pred(&q, span, source);
+                return;
+            }
+        }
+        if let (_, Ty::Var(v)) = self.s.zonk(tail).row_parts() {
+            self.s.bind_var(v, Ty::RowEmpty);
+        }
+    }
+
+    /// Resolve now the queued tail goals whose ambient row ends in the
+    /// flexible tail `v` (see `flexible_row_obligation`). Returns whether
+    /// there were any.
+    fn discharge_tail_goals_on(&mut self, v: u32) -> bool {
+        let goals = std::mem::take(&mut self.tail_goals);
+        let (now, later): (Vec<TailGoal>, Vec<TailGoal>) = goals.into_iter().partition(|g| self.s.zonk(&Ty::Var(g.amb_var)).row_parts().1 == Ty::Var(v));
+        if now.is_empty() {
+            self.tail_goals = later;
+            return false;
+        }
+        let saved = self.source;
+        self.tail_goals = now;
+        self.resolve_tail_goals();
+        self.source = saved;
+        self.tail_goals = later;
+        true
     }
 
     /// Check the deferred row obligations, closing what is still flexible.

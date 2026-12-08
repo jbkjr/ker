@@ -114,10 +114,14 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     fn array(&self, v: Value<'p>) -> R<Rc<Vec<Value<'p>>>> {
-        match v {
-            Value::Array(a) => Ok(a),
-            _ => Err(self.internal("expected an Array")),
-        }
+        // `Value` has a `Drop` impl: take the `Rc` by cloning it and
+        // dropping `v` at once (the count, and so in-place updates, stay).
+        let a = match &v {
+            Value::Array(a) => a.clone(),
+            _ => return Err(self.internal("expected an Array")),
+        };
+        drop(v);
+        Ok(a)
     }
 
     fn checked(&self, r: Option<i64>, what: impl FnOnce() -> String) -> R<Value<'p>> {
