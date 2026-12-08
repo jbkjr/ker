@@ -1,0 +1,3226 @@
+//! Independent checker: no dependence on lowering's inferred use counts.
+use crate::lir::*;
+use crate::mir::{Instance, Label, Literal, Sym};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+type Set<T> = BTreeSet<T>;
+fn id(i: usize) -> B {
+    B(i as u32)
+}
+fn edges(t: &Term) -> Vec<&Edge> {
+    match t {
+        Term::Jump(e) => vec![e],
+        Term::Branch(_, a, b) => vec![a, b],
+        Term::ClaimAbort {
+            matched, unmatched, ..
+        }
+        | Term::GuardDescriptor {
+            matched, unmatched, ..
+        } => vec![matched, unmatched],
+        Term::Switch(_, arms, b) => arms
+            .iter()
+            .map(|(_, e)| e)
+            .chain(std::iter::once(b))
+            .collect(),
+        Term::Invoke {
+            ok, abort, suspend, ..
+        } => std::iter::once(ok)
+            .chain(std::iter::once(abort))
+            .chain(suspend.iter().map(|s| &s.edge))
+            .collect(),
+        Term::Perform { ok, abort, .. } => vec![ok, abort],
+        _ => vec![],
+    }
+}
+fn target_uses(t: &Target) -> Vec<V> {
+    match t {
+        Target::Indirect(v, _) => vec![*v],
+        _ => vec![],
+    }
+}
+fn op_uses(o: &Op) -> Vec<V> {
+    match o {
+        Op::Const(_) | Op::FnRef(_) => vec![],
+        Op::Pure(_, vs) | Op::Pack(_, vs) => vs.clone(),
+        Op::AllocTag(_, _, kvs) => kvs.iter().map(|(_, v)| *v).collect(),
+        Op::Field(v, _)
+        | Op::Box(_, v)
+        | Op::Unbox(_, v)
+        | Op::Borrow(v)
+        | Op::Dup(v)
+        | Op::Drop(v)
+        | Op::DropReuse(_, v)
+        | Op::FreeToken(v)
+        | Op::PopPrompt(v)
+        | Op::PromptTake(_, v)
+        | Op::RunFinally(v)
+        | Op::Mask(v, _)
+        | Op::DupEvidence(v, _) => vec![*v],
+        Op::PromptResume {
+            prompt,
+            value,
+            state,
+            ..
+        } => {
+            let mut u = vec![*prompt, *value];
+            if let Some(st) = state {
+                u.push(*st);
+            }
+            u
+        }
+        Op::TapePush { prompt, caps, .. } => std::iter::once(*prompt)
+            .chain(caps.iter().copied())
+            .collect(),
+        Op::TapeFold { prompt, value } => vec![*prompt, *value],
+        Op::AbortPrompt { prompt, packet, .. } => {
+            let mut u = vec![*prompt];
+            if let Some(pkt) = packet {
+                u.push(*pkt);
+            }
+            u
+        }
+        Op::PushPrompt {
+            prompt,
+            outer_evidence,
+            state,
+            ..
+        } => {
+            let mut u = vec![*prompt, *outer_evidence];
+            if let Some(st) = state {
+                u.push(*st);
+            }
+            u
+        }
+        Op::AllocReuse(_, v, _, vs) => std::iter::once(*v).chain(vs.iter().copied()).collect(),
+        Op::ArmFinally(p, t, vs) => std::iter::once(*p)
+            .chain(target_uses(t))
+            .chain(vs.iter().copied())
+            .collect(),
+        Op::Call(t, vs) => target_uses(t)
+            .into_iter()
+            .chain(vs.iter().copied())
+            .collect(),
+    }
+}
+fn term_uses(t: &Term) -> Vec<V> {
+    let mut u = match t {
+        Term::Branch(v, ..) | Term::Switch(v, ..) | Term::Return(v) => vec![*v],
+        Term::ClaimAbort { prompt, .. } => vec![*prompt],
+        Term::GuardDescriptor { value, .. } => vec![*value],
+        Term::Invoke { callee, args, .. } | Term::TailCall(callee, args) => target_uses(callee)
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect(),
+        Term::Perform { evidence, args, .. } => std::iter::once(*evidence)
+            .chain(args.iter().copied())
+            .collect(),
+        _ => vec![],
+    };
+    for (_, vs) in edges(t) {
+        u.extend(vs);
+    }
+    u
+}
+fn size_align(l: &Lir, r: Rep) -> Option<(u32, u32)> {
+    Some(match r {
+        Rep::Unit => (0, 1),
+        Rep::Bool | Rep::U8 => (1, 1),
+        Rep::I32 | Rep::F32 => (4, 4),
+        Rep::I64
+        | Rep::F64
+        | Rep::Ref(_)
+        | Rep::Evidence
+        | Rep::Prompt
+        | Rep::Token(_)
+        | Rep::FnPtr(_) => (8, 8),
+        Rep::Erased => (16, 8),
+        Rep::Pod(k) => {
+            let d = l.layouts.get(k.index())?;
+            (d.size, d.align)
+        }
+    })
+}
+fn valid_val(l: &Lir, v: Val) -> bool {
+    match v.rep {
+        Rep::Pod(k) => {
+            v.mode == Mode::Copy
+                && l.layouts
+                    .get(k.index())
+                    .is_some_and(|d| d.kind != LayoutKind::Heap)
+        }
+        Rep::Ref(k) | Rep::Token(k) => {
+            l.layouts
+                .get(k.index())
+                .is_some_and(|d| d.kind == LayoutKind::Heap)
+                && if matches!(v.rep, Rep::Token(_)) {
+                    v.mode == Mode::Owned
+                } else {
+                    v.mode != Mode::Copy
+                }
+        }
+        Rep::Erased => v.mode != Mode::Copy,
+        Rep::FnPtr(sig) => v.mode == Mode::Copy && sig.index() < l.sigs.len(),
+        _ => v.mode == Mode::Copy,
+    }
+}
+fn storage_val(l: &Lir, v: Val) -> bool {
+    valid_val(l, v)
+        && v.mode != Mode::Borrowed
+        && !matches!(v.rep, Rep::Token(_) | Rep::Prompt | Rep::Evidence)
+}
+fn abi_val(l: &Lir, v: Val) -> bool {
+    valid_val(l, v) && !matches!(v.rep, Rep::Token(_) | Rep::Prompt)
+}
+fn sig_valid(l: &Lir, s: &Signature, allow_clause_prompt: bool) -> bool {
+    let params_ok = if allow_clause_prompt
+        && s.params.len() >= 2
+        && s.params[0] == Val::copy(Rep::Evidence)
+        && s.params[1] == Val::copy(Rep::Prompt)
+    {
+        s.params[2..].iter().all(|v| abi_val(l, *v))
+    } else {
+        s.params.iter().all(|v| abi_val(l, *v))
+    };
+    params_ok
+        && abi_val(l, s.result)
+        && s.result.mode != Mode::Borrowed
+        && s.result.rep != Rep::Evidence
+        && (!s.unique_result
+            || (s.result.mode == Mode::Owned && matches!(s.result.rep, Rep::Ref(_))))
+        && s.unique_params.iter().all(|i| {
+            s.params
+                .get(*i)
+                .is_some_and(|v| v.mode == Mode::Owned && matches!(v.rep, Rep::Ref(_)))
+        })
+}
+fn boxed_pod_size(d: &LayoutDef) -> Option<u32> {
+    if !d.align.is_power_of_two() {
+        return None;
+    }
+    let header_size = 16u64;
+    let header_align = 8u64;
+    let (payload_size, payload_align) = if d.size == 0 {
+        (1u64, 1u64) // ZST Pod emits `uint8_t _zst;`
+    } else {
+        (u64::from(d.size), u64::from(d.align))
+    };
+    let align_up = |val: u64, align: u64| -> Option<u64> {
+        let mask = align.checked_sub(1)?;
+        val.checked_add(mask).map(|v| v & !mask)
+    };
+    let payload_off = align_up(header_size, payload_align)?;
+    let end = payload_off.checked_add(payload_size)?;
+    let box_align = header_align.max(payload_align);
+    let total = align_up(end, box_align)?;
+    u32::try_from(total).ok()
+}
+fn validate_layouts(l: &Lir) -> Vec<String> {
+    let mut err = vec![];
+    for (i, d) in l.layouts.iter().enumerate() {
+        let mut ok = d.align.is_power_of_two()
+            && d.size.checked_rem(d.align) == Some(0)
+            && d.fields.len() == d.offsets.len()
+            && !d.tags.is_empty()
+            && image_descriptor_id(Layout(i as u32)).is_some();
+        let mut end = if d.kind == LayoutKind::Heap { 16 } else { 0 };
+        let mut pointers = true;
+        for (v, off) in d.fields.iter().zip(&d.offsets) {
+            let ptr = matches!(v.rep, Rep::Ref(_));
+            if ptr {
+                ok &= pointers && *off == end;
+            } else {
+                pointers = false;
+            }
+            ok &= storage_val(l, *v) && (d.kind == LayoutKind::Heap || v.mode == Mode::Copy);
+            if let Some((sz, al)) = size_align(l, v.rep) {
+                ok &= al != 0 && d.align >= al && *off >= end && off.checked_rem(al) == Some(0);
+                if let Some(e) = off.checked_add(sz) {
+                    end = e;
+                    ok &= e <= d.size;
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+            if matches!(v.rep, Rep::Erased) {
+                ok = false;
+            } // fixed-cell descriptor has no erased scanner in this IR
+        }
+        if d.kind == LayoutKind::Heap {
+            ok &= d.size >= 16 && d.align >= 8 && d.align <= 64;
+        } else {
+            // Untagged Pod/Dual layouts have no stored discriminant: enforce singleton tag
+            // and verify that complete boxed KtBox_N size (header + alignment padding + payload) fits in u32.
+            ok &= d.tags.len() == 1 && boxed_pod_size(d).is_some();
+        }
+        if d.kind == LayoutKind::Dual {
+            ok &= d.size == 16
+                && d.align == 8
+                && d.fields == vec![Val::copy(Rep::F64); 2]
+                && d.offsets == [0, 8];
+        }
+        if !ok {
+            err.push(format!("invalid layout {i}"));
+        }
+    }
+    // Pod containment must be acyclic (recursive heap references are legal).
+    fn walk(l: &Lir, k: Layout, active: &mut Set<Layout>, done: &mut Set<Layout>) -> bool {
+        if done.contains(&k) {
+            return true;
+        }
+        if !active.insert(k) {
+            return false;
+        }
+        let ok = l.layouts.get(k.index()).is_some_and(|d| {
+            d.fields.iter().all(|v| match v.rep {
+                Rep::Pod(k) => walk(l, k, active, done),
+                _ => true,
+            })
+        });
+        active.remove(&k);
+        done.insert(k);
+        ok
+    }
+    let mut done = Set::new();
+    for i in 0..l.layouts.len() {
+        if !walk(l, Layout(i as u32), &mut Set::new(), &mut done) {
+            err.push(format!("cyclic/invalid POD containment {i}"));
+        }
+    }
+    err
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StatusPath {
+    Ok,
+    Abort,
+    Yield,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Root {
+    Unknown,
+    Local(V),
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MaskKey {
+    Ambient(Label),
+    Scoped(Label, V),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Info {
+    roots: Set<Root>,
+    unique: bool,
+    deep_unique: bool,
+    /// True when the cell started deeply unique and has not been aliased/leaked, so
+    /// destroying it (`Drop`/`DropReuse`) safely promotes singly-extracted direct children.
+    /// Extracting a field clears `deep_unique` immediately while preserving `tree_destructible`
+    /// so the parent can still be destroyed (promoting its children) but CANNOT be passed
+    /// as a `unique_params` argument or packed into a `deep_unique` structure.
+    tree_destructible: bool,
+    owner: Option<V>,
+    field_idx: Option<u32>,
+    pending_tree_child: Option<(V, u32)>,
+    extracted_fields: BTreeMap<u32, Option<V>>,
+    descriptor: Option<Layout>,
+    nonnull: bool,
+    prompt_used: bool,
+    finalizer_armed: bool,
+    masks: BTreeMap<MaskKey, i64>,
+    /// Local stack KtEvFrame slots reachable through this Evidence value's parent chain.
+    ev_frames: Set<V>,
+    /// True if this Evidence value originates from a HandlerDesc clause's entry evidence param.
+    from_clause_ev: bool,
+}
+impl Info {
+    fn unknown() -> Self {
+        Self {
+            roots: Set::from([Root::Unknown]),
+            ..Self::default()
+        }
+    }
+    fn unique(v: V) -> Self {
+        Self {
+            roots: Set::from([Root::Local(v)]),
+            unique: true,
+            deep_unique: true,
+            tree_destructible: true,
+            ..Self::default()
+        }
+    }
+    fn deep_unique_only(v: V) -> Self {
+        Self {
+            roots: Set::from([Root::Local(v)]),
+            unique: false,
+            deep_unique: true,
+            tree_destructible: true,
+            ..Self::default()
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct State {
+    vals: BTreeMap<V, Info>,
+    prompts: Vec<V>,
+    prompt_handlers: BTreeMap<V, HandlerId>,
+    prompt_occupied: BTreeMap<V, bool>,
+    prompt_ev_frames: BTreeMap<V, Set<V>>,
+    finalizers: Vec<V>,
+    finalizer_ev_frames: BTreeMap<V, Set<V>>,
+    abort_nonmatch: Set<V>,
+    status: StatusPath,
+    clause_prompt_taken: bool,
+}
+struct Flow<'a> {
+    lir: &'a Lir,
+    fun: &'a Fun,
+    sig: &'a Signature,
+    errors: Vec<String>,
+    live_in: Vec<Set<V>>,
+    live_after: Vec<Vec<Set<V>>>,
+    immortal_tags: BTreeMap<Layout, Set<u16>>,
+    clause_prompt: Option<V>,
+    clause_labels: Set<Label>,
+    clause_has_prompt_take: bool,
+}
+impl Flow<'_> {
+    fn val(&self, v: V) -> Val {
+        self.fun.vals[v.index()]
+    }
+    fn err(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if !self.errors.contains(&s) {
+            self.errors.push(s);
+        }
+    }
+    fn target(&self, t: &Target) -> Option<Signature> {
+        match t {
+            Target::Direct(s) => self
+                .lir
+                .funcs
+                .get(s)
+                .and_then(|f| self.lir.sigs.get(f.sig.index()))
+                .cloned(),
+            Target::Extern(s) => self
+                .lir
+                .externs
+                .get(s)
+                .and_then(|s| self.lir.sigs.get(s.index()))
+                .cloned(),
+            Target::Prim(p) => primitive(*p).map(|p| p.sig),
+            Target::Indirect(v, sig) => {
+                if self.val(*v) == Val::copy(Rep::FnPtr(*sig)) {
+                    self.lir.sigs.get(sig.index()).cloned()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    fn tracked(&self, v: V) -> bool {
+        let v = self.val(v);
+        v.mode != Mode::Copy || matches!(v.rep, Rep::Evidence | Rep::Prompt)
+    }
+    fn read(&mut self, s: &State, v: V) -> Info {
+        if !self.tracked(v) {
+            return Info::default();
+        }
+        let Some(i) = s.vals.get(&v).cloned() else {
+            self.err(format!("use after move / unavailable value {v:?}"));
+            return Info::unknown();
+        };
+        if let Some(o) = i.owner {
+            if !s.vals.contains_key(&o) {
+                self.err(format!("dangling loan {v:?} of {o:?}"));
+            }
+        }
+        i
+    }
+    fn overlaps(a: &Info, b: &Info) -> bool {
+        !a.roots.is_disjoint(&b.roots)
+            || (!a.roots.is_empty()
+                && !b.roots.is_empty()
+                && (a.roots.contains(&Root::Unknown) || b.roots.contains(&Root::Unknown)))
+    }
+    fn has_immortal_tags(&self, rep: Rep) -> bool {
+        match rep {
+            Rep::Ref(k) => self
+                .immortal_tags
+                .get(&k)
+                .is_some_and(|ts| !ts.is_empty()),
+            _ => false,
+        }
+    }
+    fn invalidate_children_of(&self, s: &mut State, owner: V) {
+        for i in s.vals.values_mut() {
+            if i.pending_tree_child.is_some_and(|(o, _)| o == owner) {
+                i.pending_tree_child = None;
+            }
+        }
+    }
+    fn promote_children_of(&self, s: &mut State, owner: V) {
+        let promoted: Vec<V> = s
+            .vals
+            .iter()
+            .filter_map(|(&v, i)| {
+                if i.pending_tree_child.is_some_and(|(o, _)| o == owner) {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for c in promoted {
+            let has_imm = self.has_immortal_tags(self.val(c).rep);
+            if let Some(ci) = s.vals.get_mut(&c) {
+                ci.pending_tree_child = None;
+                ci.deep_unique = true;
+                ci.tree_destructible = true;
+                ci.unique = !has_imm;
+                ci.roots = Set::from([Root::Local(c)]);
+            }
+        }
+    }
+    fn consume_raw(&mut self, s: &mut State, v: V, live: &Set<V>) -> Info {
+        let info = self.read(s, v);
+        if self.val(v).mode != Mode::Owned {
+            self.err(format!("expected owner {v:?}"));
+            return info;
+        }
+        for (b, i) in &s.vals {
+            if self.val(*b).mode == Mode::Borrowed && live.contains(b) && i.owner == Some(v) {
+                self.err(format!("move of {v:?} with live borrow {b:?}"));
+            }
+        }
+        s.vals.remove(&v);
+        info
+    }
+    fn consume(&mut self, s: &mut State, v: V, live: &Set<V>) -> Info {
+        let info = self.consume_raw(s, v, live);
+        self.invalidate_children_of(s, v);
+        info
+    }
+    fn consume_destroy(&mut self, s: &mut State, v: V, live: &Set<V>) -> Info {
+        let info = self.consume_raw(s, v, live);
+        if info.unique && info.tree_destructible {
+            self.promote_children_of(s, v);
+        } else {
+            self.invalidate_children_of(s, v);
+        }
+        info
+    }
+    fn insert(&mut self, s: &mut State, v: V, i: Info) {
+        if self.tracked(v) && s.vals.insert(v, i).is_some() {
+            self.err(format!("live dynamic SSA definition overwritten {v:?}"));
+        }
+    }
+    fn expect(&mut self, v: V, w: Val) {
+        if self.val(v) != w {
+            self.err(format!(
+                "type/mode mismatch {v:?}: {:?}, expected {w:?}",
+                self.val(v)
+            ));
+        }
+    }
+    fn output(&mut self, s: &mut State, out: &[V], w: Option<(Val, Info)>) {
+        match (out, w) {
+            ([], None) => {}
+            ([v], Some((ty, i))) => {
+                self.expect(*v, ty);
+                self.insert(s, *v, i);
+            }
+            _ => self.err("instruction result arity mismatch"),
+        }
+    }
+    fn check_call(
+        &mut self,
+        s: &mut State,
+        t: &Target,
+        args: &[V],
+        live: &Set<V>,
+    ) -> Option<Signature> {
+        let Some(sig) = self.target(t) else {
+            self.err(format!("unknown/unverified target {t:?}"));
+            return None;
+        };
+        if sig.params.iter().any(|v| v.rep == Rep::Prompt) {
+            self.err("cannot directly call prompt-taking handler clause");
+        }
+        if self.sig.fbip
+            && (!sig.fbip
+                || matches!(t, Target::Extern(_))
+                || matches!(t, Target::Prim(p) if primitive(*p).is_some_and(|p|p.allocation != Allocation::None)))
+        {
+            self.err("@fbip(0) call lacks verified zero-allocation summary");
+        }
+        if args.len() != sig.params.len() {
+            self.err("call arity mismatch");
+            return Some(sig);
+        }
+        let infos: Vec<_> = args.iter().map(|v| self.read(s, *v)).collect();
+        let mutations = match t {
+            Target::Prim(p) => primitive(*p).map(|p| p.mutates).unwrap_or_default(),
+            _ => Set::new(),
+        };
+        for (i, (v, w)) in args.iter().zip(&sig.params).enumerate() {
+            self.expect(*v, *w);
+            if sig.unique_params.contains(&i) {
+                let ok = if self.has_immortal_tags(w.rep) {
+                    infos[i].deep_unique
+                } else {
+                    infos[i].unique && infos[i].deep_unique
+                };
+                if !ok {
+                    self.err("call requires unique owner");
+                }
+            }
+            if w.mode != Mode::Copy {
+                for j in 0..i {
+                    if sig.params[j].mode != Mode::Copy
+                        && ((w.mode == Mode::Owned && sig.params[j].mode == Mode::Borrowed)
+                            || (w.mode == Mode::Borrowed && sig.params[j].mode == Mode::Owned)
+                            || mutations.contains(&i)
+                            || mutations.contains(&j)
+                            || sig.unique_params.contains(&i)
+                            || sig.unique_params.contains(&j)
+                            || *v == args[j] && w.mode == Mode::Owned)
+                        && (*v == args[j] || Self::overlaps(&infos[i], &infos[j]))
+                    {
+                        self.err("conflicting simultaneous call aliases");
+                    }
+                }
+            }
+            if mutations.contains(&i) && w.mode != Mode::Owned {
+                self.err("mutating primitive requires owned operand");
+            }
+            if w.mode == Mode::Owned || mutations.contains(&i) {
+                for (b, bi) in &s.vals {
+                    if self.val(*b).mode == Mode::Borrowed
+                        && (live.contains(b) || args.contains(b))
+                        && Self::overlaps(&infos[i], bi)
+                    {
+                        self.err("call consumes alias with live borrow");
+                    }
+                }
+            }
+        }
+        // Borrowed callees may retain a duplicate; without a no-retain contract,
+        // uniqueness of any potentially aliased owner is lost.
+        for (i, w) in sig.params.iter().enumerate() {
+            if w.mode == Mode::Borrowed {
+                for j in s.vals.values_mut() {
+                    if Self::overlaps(j, &infos[i]) {
+                        j.unique = false;
+                        j.deep_unique = false;
+                        j.tree_destructible = false;
+                        j.pending_tree_child = None;
+                    }
+                }
+            }
+        }
+        for (v, w) in args.iter().zip(&sig.params) {
+            if w.mode == Mode::Owned {
+                self.consume(s, *v, live);
+            }
+        }
+        Some(sig)
+    }
+    fn layout(&mut self, k: Layout) -> Option<LayoutDef> {
+        match self.lir.layouts.get(k.index()) {
+            Some(d) => Some(d.clone()),
+            None => {
+                self.err(format!("unknown layout {k:?}"));
+                None
+            }
+        }
+    }
+    fn layout_val(k: Layout, d: &LayoutDef) -> Val {
+        if d.kind == LayoutKind::Heap {
+            Val::owned(Rep::Ref(k))
+        } else {
+            Val::copy(Rep::Pod(k))
+        }
+    }
+    fn fields(&mut self, s: &mut State, vs: &[V], d: &LayoutDef, live: &Set<V>) {
+        if vs.len() != d.fields.len() {
+            self.err("layout field arity mismatch");
+            return;
+        }
+        for (v, w) in vs.iter().zip(&d.fields) {
+            self.expect(*v, *w);
+            if w.mode == Mode::Owned {
+                self.consume(s, *v, live);
+            } else {
+                self.read(s, *v);
+            }
+        }
+    }
+    fn reuse_compatible(&mut self, a: Layout, b: Layout) -> bool {
+        let (Some(a), Some(b)) = (self.layout(a), self.layout(b)) else {
+            return false;
+        };
+        a.kind == LayoutKind::Heap
+            && b.kind == LayoutKind::Heap
+            && a.allocation_class == b.allocation_class
+            && a.size == b.size
+            && a.align == b.align
+    }
+    fn instruction(&mut self, s: &mut State, outs: &[V], op: &Op, live: &Set<V>) {
+        let result = match op {
+            Op::FnRef(sym) => {
+                let Some(fun) = self.lir.funcs.get(sym) else {
+                    self.err("FnRef requires internal function");
+                    return;
+                };
+                Some((Val::copy(Rep::FnPtr(fun.sig)), Info::default()))
+            }
+            Op::Const(l) => {
+                let r = match l {
+                    Literal::Unit => Rep::Unit,
+                    Literal::I64(_) => Rep::I64,
+                    Literal::F64(_) => Rep::F64,
+                    Literal::I32(_) => Rep::I32,
+                    Literal::F32(_) => Rep::F32,
+                    Literal::U8(_) => Rep::U8,
+                    Literal::Bool(_) => Rep::Bool,
+                    _ => {
+                        self.err("non-scalar literal requires explicit allocation");
+                        return;
+                    }
+                };
+                Some((Val::copy(r), Info::default()))
+            }
+            Op::Pure(p, args) => {
+                if matches!(*p, NEW_PROMPT | ROOT_EVIDENCE) {
+                    self.err("context primitive is not Pure");
+                }
+                let Some(p) = primitive(*p) else {
+                    self.err("unknown primitive");
+                    return;
+                };
+                if p.sig.status != Status::NORMAL
+                    || p.allocation != Allocation::None
+                    || p.sig.params.iter().any(|v| v.mode != Mode::Copy)
+                {
+                    self.err("non-pure primitive in Pure");
+                }
+                self.check_call(
+                    s,
+                    &Target::Prim(match op {
+                        Op::Pure(p, _) => *p,
+                        _ => unreachable!(),
+                    }),
+                    args,
+                    live,
+                );
+                Some((p.sig.result, Info::default()))
+            }
+            Op::Pack(k, vs) => {
+                let Some(d) = self.layout(*k) else {
+                    return;
+                };
+                if d.tags.len() != 1 {
+                    self.err("Pack requires an unambiguous tag");
+                }
+                let all_deep = vs.iter().zip(&d.fields).all(|(v, w)| {
+                    w.mode != Mode::Owned || s.vals.get(v).is_some_and(|i| i.deep_unique)
+                });
+                self.fields(s, vs, &d, live);
+                if d.kind == LayoutKind::Heap && self.sig.fbip {
+                    self.err("@fbip(0) fresh allocation");
+                }
+                Some((
+                    Self::layout_val(*k, &d),
+                    outs.first().map_or(Info::default(), |v| {
+                        let mut info = Info::unique(*v);
+                        info.deep_unique = all_deep;
+                        info.tree_destructible = all_deep;
+                        info
+                    }),
+                ))
+            }
+            Op::AllocTag(k, tag, kvs) => {
+                let Some(d) = self.layout(*k) else {
+                    return;
+                };
+                if d.kind != LayoutKind::Heap || !d.tags.contains(tag) {
+                    self.err("AllocTag requires heap layout and valid tag");
+                    return;
+                }
+                let mut seen_idx = Set::new();
+                let mut all_deep = true;
+                for (fidx, fv) in kvs {
+                    if !seen_idx.insert(*fidx) {
+                        self.err("duplicate field index in AllocTag");
+                        continue;
+                    }
+                    let Some(&w) = d.fields.get(*fidx as usize) else {
+                        self.err("invalid field index in AllocTag");
+                        continue;
+                    };
+                    self.expect(*fv, w);
+                    if w.mode == Mode::Owned {
+                        all_deep &= s.vals.get(fv).is_some_and(|i| i.deep_unique);
+                        self.consume(s, *fv, live);
+                    } else {
+                        self.read(s, *fv);
+                    }
+                }
+                if kvs.is_empty() {
+                    // Nullary immortal singleton (rc = 0, zero heap allocations).
+                    Some((
+                        Val::owned(Rep::Ref(*k)),
+                        outs.first()
+                            .map_or(Info::unknown(), |v| Info::deep_unique_only(*v)),
+                    ))
+                } else {
+                    if self.sig.fbip {
+                        self.err("@fbip(0) fresh allocation");
+                    }
+                    Some((
+                        Val::owned(Rep::Ref(*k)),
+                        outs.first().map_or(Info::unknown(), |v| {
+                            let mut info = Info::unique(*v);
+                            info.deep_unique = all_deep;
+                            info.tree_destructible = all_deep;
+                            info
+                        }),
+                    ))
+                }
+            }
+            Op::Field(v, i) => {
+                let base = self.read(s, *v);
+                let k = match self.val(*v).rep {
+                    Rep::Ref(k) | Rep::Pod(k) => k,
+                    _ => {
+                        self.err("projection from non-layout value");
+                        return;
+                    }
+                };
+                let Some(d) = self.layout(k) else {
+                    return;
+                };
+                let Some(w) = d.fields.get(*i as usize) else {
+                    self.err("invalid projection index");
+                    return;
+                };
+                if w.mode == Mode::Owned {
+                    let is_owned_base = self.val(*v).mode == Mode::Owned;
+                    let (field_idx, roots) = if is_owned_base && base.tree_destructible {
+                        (Some(*i), base.roots.clone())
+                    } else {
+                        (None, Set::from([Root::Unknown]))
+                    };
+                    Some((
+                        Val::borrowed(w.rep),
+                        Info {
+                            owner: if is_owned_base { Some(*v) } else { base.owner },
+                            field_idx,
+                            roots,
+                            ..Info::default()
+                        },
+                    ))
+                } else {
+                    Some((*w, Info::default()))
+                }
+            }
+            Op::Box(k, v) => {
+                let Some(d) = self.layout(*k) else {
+                    return;
+                };
+                let w = Self::layout_val(*k, &d);
+                self.expect(*v, w);
+                if w.mode == Mode::Owned {
+                    self.consume(s, *v, live);
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) Box");
+                }
+                Some((
+                    Val::owned(Rep::Erased),
+                    Info {
+                        descriptor: Some(*k),
+                        ..Info::unknown()
+                    },
+                ))
+            }
+            Op::Unbox(k, v) => {
+                let Some(d) = self.layout(*k) else {
+                    return;
+                };
+                self.expect(*v, Val::owned(Rep::Erased));
+                let i = self.consume(s, *v, live);
+                if i.descriptor != Some(*k) {
+                    self.err("Unbox lacks checked descriptor evidence");
+                }
+                Some((Self::layout_val(*k, &d), Info::unknown()))
+            }
+            Op::Borrow(v) => {
+                let i = self.read(s, *v);
+                if !matches!(self.val(*v).rep, Rep::Ref(_) | Rep::Erased)
+                    || self.val(*v).mode != Mode::Owned
+                {
+                    self.err("Borrow requires live reference owner");
+                }
+                Some((
+                    Val::borrowed(self.val(*v).rep),
+                    Info {
+                        owner: Some(*v),
+                        roots: i.roots,
+                        ..Info::default()
+                    },
+                ))
+            }
+            Op::Dup(v) => {
+                let mut i = self.read(s, *v);
+                if !matches!(self.val(*v).rep, Rep::Ref(_) | Rep::Erased)
+                    || self.val(*v).mode == Mode::Copy
+                {
+                    self.err("Dup requires reference");
+                }
+                // Tree-child extraction: duping a borrowed direct field of a unique+tree_destructible
+                // owned cell increments only the child's refcount, never the parent cell's.
+                // However, the child now has rc >= 2 while the parent is still alive, so the parent
+                // IMMEDIATELY loses `deep_unique` (preventing it from being passed to `unique_params`
+                // or packed into a `deep_unique` outer cell while the extracted child is live).
+                let tree_extract = if self.val(*v).mode == Mode::Borrowed {
+                    match (i.owner, i.field_idx) {
+                        (Some(ov), Some(fidx))
+                            if s.vals
+                                .get(&ov)
+                                .is_some_and(|oi| oi.unique && oi.tree_destructible) =>
+                        {
+                            Some((ov, fidx))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some((ov, fidx)) = tree_extract {
+                    let prev = s
+                        .vals
+                        .get(&ov)
+                        .and_then(|oi| oi.extracted_fields.get(&fidx).copied());
+                    match prev {
+                        None => {
+                            let parent_roots = s.vals[&ov].roots.clone();
+                            if let Some(oi) = s.vals.get_mut(&ov) {
+                                oi.deep_unique = false;
+                                oi.extracted_fields.insert(fidx, outs.first().copied());
+                            }
+                            Some((
+                                Val::owned(self.val(*v).rep),
+                                Info {
+                                    roots: parent_roots,
+                                    pending_tree_child: Some((ov, fidx)),
+                                    ..Info::default()
+                                },
+                            ))
+                        }
+                        Some(prev_v) => {
+                            if let Some(pv) = prev_v {
+                                if let Some(pi) = s.vals.get_mut(&pv) {
+                                    pi.pending_tree_child = None;
+                                    pi.unique = false;
+                                    pi.deep_unique = false;
+                                    pi.tree_destructible = false;
+                                    pi.roots.insert(Root::Unknown);
+                                }
+                            }
+                            if let Some(oi) = s.vals.get_mut(&ov) {
+                                oi.deep_unique = false;
+                                oi.extracted_fields.insert(fidx, None);
+                            }
+                            Some((Val::owned(self.val(*v).rep), Info::unknown()))
+                        }
+                    }
+                } else {
+                    for j in s.vals.values_mut() {
+                        if Self::overlaps(j, &i) {
+                            j.unique = false;
+                            j.deep_unique = false;
+                            j.tree_destructible = false;
+                            j.pending_tree_child = None;
+                        }
+                    }
+                    i.unique = false;
+                    i.deep_unique = false;
+                    i.tree_destructible = false;
+                    i.owner = None;
+                    i.field_idx = None;
+                    i.pending_tree_child = None;
+                    i.extracted_fields.clear();
+                    Some((Val::owned(self.val(*v).rep), i))
+                }
+            }
+            Op::Drop(v) => {
+                if !matches!(self.val(*v).rep, Rep::Ref(_) | Rep::Erased) {
+                    self.err("Drop requires object owner (not token)");
+                }
+                self.consume_destroy(s, *v, live);
+                None
+            }
+            Op::DropReuse(k, v) => {
+                let Rep::Ref(from) = self.val(*v).rep else {
+                    self.err("DropReuse requires heap owner");
+                    return;
+                };
+                if !self.reuse_compatible(from, *k) {
+                    self.err("DropReuse allocation class/size/align mismatch");
+                }
+                let i = self.consume_destroy(s, *v, live);
+                Some((
+                    Val::owned(Rep::Token(*k)),
+                    Info {
+                        nonnull: i.unique,
+                        ..Info::default()
+                    },
+                ))
+            }
+            Op::AllocReuse(k, v, tag, vs) => {
+                let Some(d) = self.layout(*k) else {
+                    return;
+                };
+                let Rep::Token(from) = self.val(*v).rep else {
+                    self.err("AllocReuse requires token");
+                    return;
+                };
+                if !self.reuse_compatible(from, *k) || !d.tags.contains(tag) {
+                    self.err("AllocReuse layout/tag mismatch");
+                }
+                let i = self.consume(s, *v, live);
+                if self.sig.fbip && !i.nonnull {
+                    self.err("@fbip(0) nullable reuse token fallback");
+                }
+                let all_deep = vs.iter().zip(&d.fields).all(|(fv, w)| {
+                    w.mode != Mode::Owned || s.vals.get(fv).is_some_and(|fi| fi.deep_unique)
+                });
+                self.fields(s, vs, &d, live);
+                Some((
+                    Val::owned(Rep::Ref(*k)),
+                    outs.first().map_or(Info::unknown(), |v| {
+                        let mut info = Info::unique(*v);
+                        info.deep_unique = all_deep;
+                        info.tree_destructible = all_deep;
+                        info
+                    }),
+                ))
+            }
+            Op::FreeToken(v) => {
+                if !matches!(self.val(*v).rep, Rep::Token(_)) {
+                    self.err("FreeToken requires reuse token");
+                }
+                self.consume(s, *v, live);
+                None
+            }
+            Op::PushPrompt {
+                prompt: v,
+                handler,
+                outer_evidence,
+                state: init_state,
+            } => {
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                self.expect(*outer_evidence, Val::copy(Rep::Evidence));
+                let outer_ev_info = self.read(s, *outer_evidence);
+                if let Some(h) = self.lir.handlers.get(handler.index()).cloned() {
+                    match (init_state, h.state) {
+                        (Some(sv), Some(expected)) => {
+                            self.expect(*sv, expected);
+                            if self.sig.fbip && matches!(expected.rep, Rep::Pod(_)) {
+                                self.err("@fbip(0) PushPrompt boxes POD/Dual state");
+                            }
+                            if expected.mode == Mode::Owned {
+                                self.consume(s, *sv, live);
+                            } else {
+                                self.read(s, *sv);
+                            }
+                        }
+                        (None, None) => {}
+                        _ => self.err("PushPrompt state disagrees with handler descriptor"),
+                    }
+                } else {
+                    self.err(format!("unknown handler descriptor {handler:?}"));
+                }
+                if s.prompts.contains(v) || s.vals.get(v).is_some_and(|i| i.prompt_used) {
+                    self.err("prompt generation already used");
+                }
+                if let Some(i) = s.vals.get_mut(v) {
+                    i.prompt_used = true;
+                }
+                s.prompts.push(*v);
+                s.prompt_handlers.insert(*v, *handler);
+                s.prompt_occupied.insert(*v, true);
+                s.prompt_ev_frames.insert(*v, outer_ev_info.ev_frames);
+                None
+            }
+            Op::ArmFinally(v, target, args) => {
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                if s.status != StatusPath::Ok
+                    || s.prompts.last() != Some(v)
+                    || s.finalizers.contains(v)
+                    || s.vals.get(v).is_some_and(|i| i.finalizer_armed)
+                {
+                    self.err("invalid finalizer arm");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) finalizer capture storage lacks allocation proof");
+                }
+                let mut fin_ev = Set::new();
+                for arg in args {
+                    if self.val(*arg).rep == Rep::Evidence {
+                        if let Some(info) = s.vals.get(arg) {
+                            fin_ev.extend(&info.ev_frames);
+                        }
+                    }
+                }
+                if let Some(sig) = self.check_call(s, target, args, live) {
+                    if sig.status != Status::NORMAL
+                        || sig.result != Val::copy(Rep::Unit)
+                        || sig.params.iter().any(|v| v.mode == Mode::Borrowed)
+                    {
+                        self.err("finalizer must be normal-return unit with no borrowed captures");
+                    }
+                }
+                if let Some(i) = s.vals.get_mut(v) {
+                    i.finalizer_armed = true;
+                }
+                s.finalizers.push(*v);
+                s.finalizer_ev_frames.insert(*v, fin_ev);
+                None
+            }
+            Op::RunFinally(v) => {
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                if s.prompts.last() != Some(v) || s.finalizers.pop() != Some(*v) {
+                    self.err("unbalanced finalizer drain");
+                }
+                s.finalizer_ev_frames.remove(v);
+                None
+            }
+            Op::PopPrompt(v) => {
+                if s.finalizers.contains(v) {
+                    self.err("PopPrompt skips pending finalizer");
+                }
+                if s.status == StatusPath::Abort && !s.abort_nonmatch.contains(v) {
+                    self.err("PopPrompt on abort path without proven target mismatch");
+                }
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                if s.prompts.pop() != Some(*v) {
+                    self.err("unbalanced prompt pop");
+                }
+                s.prompt_handlers.remove(v);
+                s.prompt_occupied.remove(v);
+                s.prompt_ev_frames.remove(v);
+                s.abort_nonmatch.remove(v);
+                None
+            }
+            Op::PromptTake(handler, v) => {
+                if s.status != StatusPath::Ok {
+                    self.err("PromptTake requires OK status");
+                }
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                let valid_prompt = s.prompts.contains(v)
+                    && s.prompt_handlers.get(v) == Some(handler)
+                    || self.clause_prompt == Some(*v);
+                if !valid_prompt {
+                    self.err("PromptTake requires active matching prompt");
+                }
+                if s.prompt_occupied.get(v) != Some(&true) {
+                    self.err("PromptTake on empty prompt state slot");
+                }
+                s.prompt_occupied.insert(*v, false);
+                if self.clause_prompt == Some(*v) {
+                    s.clause_prompt_taken = true;
+                }
+                let Some(h) = self.lir.handlers.get(handler.index()).cloned() else {
+                    self.err(format!("unknown handler descriptor {handler:?}"));
+                    return;
+                };
+                let st_ty = h.state.unwrap_or(Val::copy(Rep::Unit));
+                Some((st_ty, Info::unknown()))
+            }
+            Op::PromptResume {
+                handler,
+                prompt,
+                value,
+                state: new_state,
+            } => {
+                if s.status != StatusPath::Ok {
+                    self.err("PromptResume requires OK status");
+                }
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(s, *prompt);
+                let valid_prompt = s.prompts.contains(prompt)
+                    && s.prompt_handlers.get(prompt) == Some(handler)
+                    || self.clause_prompt == Some(*prompt);
+                if !valid_prompt {
+                    self.err("PromptResume requires active matching prompt");
+                }
+                if s.prompt_occupied.get(prompt) != Some(&false) {
+                    self.err("PromptResume requires empty prompt state slot");
+                }
+                let val_ty = self.val(*value);
+                if val_ty.mode == Mode::Borrowed || !kt_value_marshalable(self.lir, val_ty.rep) {
+                    self.err("PromptResume value is not KtValue-marshalable");
+                }
+                if self.sig.fbip && matches!(val_ty.rep, Rep::Pod(_)) {
+                    self.err("@fbip(0) PromptResume boxes POD/Dual value");
+                }
+                if let Some(h) = self.lir.handlers.get(handler.index()).cloned() {
+                    match (new_state, h.state) {
+                        (Some(sv), Some(expected)) => {
+                            self.expect(*sv, expected);
+                            if self.sig.fbip && matches!(expected.rep, Rep::Pod(_)) {
+                                self.err("@fbip(0) PromptResume boxes POD/Dual state");
+                            }
+                            if expected.mode == Mode::Owned {
+                                if *sv == *value && val_ty.mode == Mode::Owned {
+                                    self.err("PromptResume consumes same owner as value and state");
+                                } else {
+                                    self.consume(s, *sv, live);
+                                }
+                            } else {
+                                self.read(s, *sv);
+                            }
+                        }
+                        (None, None) => {}
+                        _ => self.err("PromptResume state disagrees with handler descriptor"),
+                    }
+                } else {
+                    self.err(format!("unknown handler descriptor {handler:?}"));
+                }
+                if val_ty.mode == Mode::Owned {
+                    self.consume(s, *value, live);
+                } else {
+                    self.read(s, *value);
+                }
+                s.prompt_occupied.insert(*prompt, true);
+                Some((val_ty, Info::unknown()))
+            }
+            Op::TapePush { prompt, post, caps } => {
+                if s.status != StatusPath::Ok {
+                    self.err("TapePush requires OK status");
+                }
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(s, *prompt);
+                if !s.prompts.contains(prompt) && self.clause_prompt != Some(*prompt) {
+                    self.err("TapePush requires active prompt");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) TapePush allocates tape record");
+                }
+                let Some(post_fun) = self.lir.funcs.get(post) else {
+                    self.err(format!("TapePush unknown postlude function {post:?}"));
+                    return;
+                };
+                let Some(post_sig) = self.lir.sigs.get(post_fun.sig.index()).cloned() else {
+                    self.err("TapePush postlude has invalid signature");
+                    return;
+                };
+                if post_sig.status != Status::NORMAL
+                    || !post_sig.unique_params.is_empty()
+                    || post_sig.params.len() != caps.len() + 1
+                    || post_sig.params[0] != post_sig.result
+                    || post_sig.result.mode == Mode::Borrowed
+                    || !kt_value_marshalable(self.lir, post_sig.result.rep)
+                {
+                    self.err("TapePush postlude signature must be normal pure fn(Ans, Caps...) -> Ans");
+                } else {
+                    for (ci, (cap, pty)) in caps.iter().zip(&post_sig.params[1..]).enumerate() {
+                        if pty.mode == Mode::Borrowed || !kt_value_marshalable(self.lir, pty.rep) {
+                            self.err("TapePush capture must be KtValue-marshalable and non-borrowed");
+                        }
+                        self.expect(*cap, *pty);
+                        if pty.mode == Mode::Owned {
+                            if caps[..ci].contains(cap) {
+                                self.err("TapePush consumes same owner capture twice");
+                            }
+                            self.consume(s, *cap, live);
+                        } else {
+                            self.read(s, *cap);
+                        }
+                    }
+                }
+                None
+            }
+            Op::TapeFold { prompt, value } => {
+                if s.status != StatusPath::Ok {
+                    self.err("TapeFold requires OK status");
+                }
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(s, *prompt);
+                if !s.prompts.contains(prompt) {
+                    self.err("TapeFold requires active local prompt");
+                }
+                let val_ty = self.val(*value);
+                if val_ty.mode == Mode::Borrowed || !kt_value_marshalable(self.lir, val_ty.rep) {
+                    self.err("TapeFold value is not KtValue-marshalable");
+                }
+                if self.sig.fbip && matches!(val_ty.rep, Rep::Pod(_)) {
+                    self.err("@fbip(0) TapeFold boxes POD/Dual value");
+                }
+                if val_ty.mode == Mode::Owned {
+                    self.consume(s, *value, live);
+                } else {
+                    self.read(s, *value);
+                }
+                Some((val_ty, Info::unknown()))
+            }
+            Op::AbortPrompt {
+                prompt,
+                op_id,
+                packet,
+            } => {
+                if s.status != StatusPath::Ok {
+                    self.err("AbortPrompt requires OK status");
+                }
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(s, *prompt);
+                if !s.prompts.contains(prompt) && self.clause_prompt != Some(*prompt) {
+                    self.err("AbortPrompt requires active prompt");
+                }
+                if *op_id > i32::MAX as u32 {
+                    self.err("AbortPrompt op_id exceeds INT32_MAX");
+                }
+                if let Some(pkt) = packet {
+                    let pkt_ty = self.val(*pkt);
+                    if pkt_ty.mode != Mode::Owned || !matches!(pkt_ty.rep, Rep::Ref(_)) {
+                        self.err("AbortPrompt packet must be Owned Ref");
+                    } else {
+                        self.consume(s, *pkt, live);
+                    }
+                }
+                s.status = StatusPath::Abort;
+                s.abort_nonmatch.clear();
+                None
+            }
+            Op::Mask(v, l) | Op::DupEvidence(v, l) => {
+                self.expect(*v, Val::copy(Rep::Evidence));
+                let mut i = self.read(s, *v);
+                let is_scoped = matches!(l.instance, Instance::Skolem(_))
+                    || self
+                        .lir
+                        .handlers
+                        .iter()
+                        .any(|h| h.scoped_instance && h.label == *l);
+                let mask_key = if is_scoped {
+                    let active_scoped = s.prompts.iter().rev().find(|pv| {
+                        s.prompt_handlers
+                            .get(*pv)
+                            .and_then(|hid| self.lir.handlers.get(hid.index()))
+                            .is_some_and(|h| h.scoped_instance && h.label == *l)
+                    });
+                    if let Some(&pv) = active_scoped {
+                        MaskKey::Scoped(l.clone(), pv)
+                    } else {
+                        self.err(
+                            "scoped evidence operation lacks active scoped prompt for dynamic label key",
+                        );
+                        MaskKey::Ambient(l.clone())
+                    }
+                } else {
+                    MaskKey::Ambient(l.clone())
+                };
+                if let Some(&dst) = outs.first() {
+                    let reused_live_frame = i.ev_frames.contains(&dst)
+                        || s.vals.iter().any(|(lv, li)| {
+                            live.contains(lv) && li.ev_frames.contains(&dst)
+                        })
+                        || s.prompt_ev_frames.values().any(|fs| fs.contains(&dst))
+                        || s.finalizer_ev_frames.values().any(|fs| fs.contains(&dst));
+                    if reused_live_frame {
+                        self.err("cyclic or overwritten live local evidence frame");
+                    }
+                    i.ev_frames.insert(dst);
+                }
+                let n = i.masks.entry(mask_key).or_default();
+                if matches!(op, Op::Mask(..)) {
+                    if let Some(m) = n.checked_add(1) {
+                        *n = m;
+                    } else {
+                        self.err("mask depth overflow");
+                    }
+                } else if let Some(m) = n.checked_sub(1) {
+                    *n = m;
+                } else {
+                    self.err("dup depth underflow");
+                }
+                i.masks.retain(|_, n| *n != 0);
+                Some((Val::copy(Rep::Evidence), i))
+            }
+            Op::Call(t, args) => {
+                if s.status != StatusPath::Ok && !matches!(t, Target::Prim(_)) {
+                    self.err("Call on non-OK status path");
+                }
+                let Some(sig) = self.check_call(s, t, args, live) else {
+                    return;
+                };
+                if sig.status != Status::NORMAL {
+                    self.err("Call requires normal-return status summary");
+                }
+                let ret_info = if sig.unique_result && !matches!(t, Target::Extern(_)) {
+                    outs.first().map_or(Info::unknown(), |v| {
+                        if self.has_immortal_tags(sig.result.rep) {
+                            Info::deep_unique_only(*v)
+                        } else {
+                            Info::unique(*v)
+                        }
+                    })
+                } else {
+                    Info::unknown()
+                };
+                Some((sig.result, ret_info))
+            }
+        };
+        self.output(s, outs, result);
+    }
+    fn edge(&mut self, mut s: State, e: &Edge, implicits: &[Val]) -> State {
+        let block = &self.fun.blocks[e.0.index()];
+        let skip = implicits.len();
+        if block.params.len() != e.1.len() + skip {
+            self.err("edge arity mismatch");
+            return s;
+        }
+        let params = block.params.clone();
+        let infos: Vec<_> = e.1.iter().map(|v| self.read(&s, *v)).collect();
+        let mut mapped = BTreeMap::new();
+        for (idx, w) in implicits.iter().enumerate() {
+            self.expect(params[idx], *w);
+        }
+        for (v, p) in e.1.iter().zip(params.iter().skip(skip)) {
+            self.expect(*v, self.val(*p));
+            if self.val(*v).rep == Rep::Prompt {
+                self.err("prompt identity cannot be renamed by edge");
+            }
+            if self.val(*v).mode == Mode::Owned {
+                if mapped.insert(*v, *p).is_some() {
+                    self.err("same owner transferred twice on edge");
+                }
+                if !s.vals.remove(v).is_some() {
+                    self.err("edge transfers unavailable owner");
+                }
+            }
+        }
+        // All moves are parallel. Rebase loans if owner and loan survive together.
+        let alive_keys: Set<V> = s.vals.keys().copied().collect();
+        for i in s.vals.values_mut() {
+            if let Some(o) = i.owner {
+                if let Some(p) = mapped.get(&o) {
+                    i.owner = Some(*p);
+                }
+            }
+            if let Some((o, fidx)) = i.pending_tree_child {
+                if let Some(p) = mapped.get(&o) {
+                    i.pending_tree_child = Some((*p, fidx));
+                } else if !alive_keys.contains(&o) {
+                    i.pending_tree_child = None;
+                }
+            }
+            for ev in i.extracted_fields.values_mut() {
+                if let Some(old_c) = *ev {
+                    if let Some(&new_c) = mapped.get(&old_c) {
+                        *ev = Some(new_c);
+                    }
+                }
+            }
+        }
+        for (idx, w) in implicits.iter().enumerate() {
+            if w.mode != Mode::Copy || w.rep == Rep::Evidence {
+                self.insert(&mut s, params[idx], Info::unknown());
+            }
+        }
+        for ((v, p), mut i) in e.1.iter().zip(params.iter().skip(skip)).zip(infos) {
+            if let Some(o) = i.owner {
+                if let Some(p) = mapped.get(&o) {
+                    i.owner = Some(*p);
+                }
+            }
+            if let Some((o, fidx)) = i.pending_tree_child {
+                if let Some(p) = mapped.get(&o) {
+                    i.pending_tree_child = Some((*p, fidx));
+                } else if !s.vals.contains_key(&o) {
+                    i.pending_tree_child = None;
+                }
+            }
+            for ev in i.extracted_fields.values_mut() {
+                if let Some(old_c) = *ev {
+                    if let Some(&new_c) = mapped.get(&old_c) {
+                        *ev = Some(new_c);
+                    }
+                }
+            }
+            if self.val(*v).mode == Mode::Copy && self.tracked(*v) {
+                s.vals.remove(p);
+            }
+            if self.val(*v).mode == Mode::Borrowed {
+                s.vals.remove(p);
+            }
+            self.insert(&mut s, *p, i);
+        }
+        // Explicitly transferred borrowed parameters and dominated loans both need live owners.
+        let keep = self.live_in[e.0.index()].clone();
+        s.vals.retain(|v, _| {
+            self.val(*v).mode == Mode::Owned
+                || keep.contains(v)
+                || params.contains(v)
+                || s.prompts.contains(v)
+                || self.clause_prompt == Some(*v)
+        });
+        for (v, i) in &s.vals {
+            if self.val(*v).mode == Mode::Borrowed
+                && (keep.contains(v) || params.contains(v))
+                && i.owner.is_some_and(|o| !s.vals.contains_key(&o))
+            {
+                self.err("loan escapes owner across edge");
+            }
+        }
+        s
+    }
+    fn exit(&mut self, s: &State) {
+        if s.vals.keys().any(|v| self.val(*v).mode == Mode::Owned) {
+            self.err("leaked owner or reuse token at exit");
+        }
+        if !s.prompts.is_empty() || !s.finalizers.is_empty() {
+            self.err("unbalanced prompt/finalizer scope at exit");
+        }
+        if let Some(cp) = self.clause_prompt {
+            if s.prompt_occupied.get(&cp) != Some(&true) {
+                self.err("clause exited with empty prompt state slot");
+            }
+        }
+    }
+    fn term(&mut self, mut s: State, t: &Term, cold: bool) -> Vec<(B, State)> {
+        match t {
+            Term::Jump(e) => vec![(e.0, self.edge(s, e, &[]))],
+            Term::ClaimAbort {
+                prompt,
+                matched,
+                unmatched,
+            } => {
+                self.expect(*prompt, Val::copy(Rep::Prompt));
+                self.read(&s, *prompt);
+                if s.status != StatusPath::Abort || s.prompts.last() != Some(prompt) {
+                    self.err(
+                        "abort claim requires matching active innermost prompt and abort status",
+                    );
+                }
+                let mut m = s.clone();
+                m.status = StatusPath::Ok;
+                m.abort_nonmatch.clear();
+                s.abort_nonmatch.insert(*prompt);
+                vec![
+                    (
+                        matched.0,
+                        self.edge(
+                            m,
+                            matched,
+                            &[Val::copy(Rep::I32), Val::owned(Rep::Erased)],
+                        ),
+                    ),
+                    (unmatched.0, self.edge(s, unmatched, &[])),
+                ]
+            }
+            Term::GuardDescriptor {
+                value,
+                layout,
+                matched,
+                unmatched,
+            } => {
+                self.expect(*value, Val::owned(Rep::Erased));
+                self.read(&s, *value);
+                self.layout(*layout);
+                let mut m = s.clone();
+                if let Some(i) = m.vals.get_mut(value) {
+                    i.descriptor = Some(*layout);
+                }
+                vec![
+                    (matched.0, self.edge(m, matched, &[])),
+                    (unmatched.0, self.edge(s, unmatched, &[])),
+                ]
+            }
+            Term::Branch(v, a, b) => {
+                self.expect(*v, Val::copy(Rep::Bool));
+                vec![
+                    (a.0, self.edge(s.clone(), a, &[])),
+                    (b.0, self.edge(s, b, &[])),
+                ]
+            }
+            Term::Switch(v, arms, default) => {
+                let r = self.val(*v).rep;
+                let mut seen = Set::new();
+                for (tag, _) in arms {
+                    let ok = match r {
+                        Rep::I64 => true,
+                        Rep::I32 => *tag <= u32::MAX as u64,
+                        Rep::U8 => *tag <= 255,
+                        Rep::Bool => *tag <= 1,
+                        Rep::Ref(k) | Rep::Pod(k) => u16::try_from(*tag)
+                            .ok()
+                            .is_some_and(|t| self.lir.layouts[k.index()].tags.contains(&t)),
+                        _ => false,
+                    };
+                    if !ok || !seen.insert(*tag) {
+                        self.err("invalid/duplicate switch tag");
+                    }
+                }
+                if !matches!(
+                    r,
+                    Rep::I64 | Rep::I32 | Rep::U8 | Rep::Bool | Rep::Ref(_) | Rep::Pod(_)
+                ) {
+                    self.err("invalid switch representation");
+                }
+                self.read(&s, *v);
+                {
+                    let mut next = vec![];
+                    for (tag, e) in arms {
+                        let mut arm_s = s.clone();
+                        if let Rep::Ref(k) = r {
+                            if self.val(*v).mode == Mode::Owned
+                                && !self
+                                    .immortal_tags
+                                    .get(&k)
+                                    .is_some_and(|ts| ts.contains(&(*tag as u16)))
+                            {
+                                if let Some(info) = arm_s.vals.get_mut(v) {
+                                    if info.deep_unique {
+                                        info.unique = true;
+                                    }
+                                }
+                            }
+                        }
+                        next.push((e.0, self.edge(arm_s, e, &[])));
+                    }
+                    next.push((default.0, self.edge(s, default, &[])));
+                    next
+                }
+            }
+            Term::Return(v) => {
+                self.expect(*v, self.sig.result);
+                if s.status != StatusPath::Ok {
+                    self.err("Return requires OK status");
+                }
+                let ret_info = if self.val(*v).mode == Mode::Owned {
+                    self.consume(&mut s, *v, &Set::new())
+                } else {
+                    self.read(&s, *v)
+                };
+                if self.sig.unique_result {
+                    let ok = if self.has_immortal_tags(self.sig.result.rep) {
+                        ret_info.deep_unique
+                    } else {
+                        ret_info.unique && ret_info.deep_unique
+                    };
+                    if !ok {
+                        self.err("unique_result function returned non-unique value");
+                    }
+                }
+                if matches!(self.val(*v).rep, Rep::Evidence | Rep::Prompt) {
+                    self.err("local evidence/prompt cannot escape in result");
+                }
+                self.exit(&s);
+                vec![]
+            }
+            Term::Propagate => {
+                if s.status == StatusPath::Ok {
+                    self.err("Propagate requires non-OK status");
+                }
+                if s.status == StatusPath::Abort && !self.sig.status.abort
+                    || s.status == StatusPath::Yield && !self.sig.status.suspend
+                {
+                    self.err("Propagate exceeds function status summary");
+                }
+                self.exit(&s);
+                vec![]
+            }
+            Term::Trap(_, _) => {
+                if !cold {
+                    self.err("Trap must terminate cold block");
+                }
+                vec![]
+            }
+            Term::TailCall(t, args) => {
+                for arg in args {
+                    if self.val(*arg).rep == Rep::Evidence
+                        && s.vals
+                            .get(arg)
+                            .is_some_and(|info| !info.ev_frames.is_empty())
+                    {
+                        self.err("tail call cannot pass local stack evidence frame");
+                    }
+                }
+                let sig = self.check_call(&mut s, t, args, &Set::new());
+                if let Some(sig) = sig {
+                    if sig.result != self.sig.result {
+                        self.err("tail result ABI mismatch");
+                    }
+                    if sig.status.abort && !self.sig.status.abort
+                        || sig.status.suspend && !self.sig.status.suspend
+                    {
+                        self.err("TailCall exceeds status summary");
+                    }
+                    if sig.params.iter().any(|v| v.mode == Mode::Borrowed) {
+                        self.err("tail borrowed arguments lack proven surviving caller lifetime");
+                    }
+                    if self.sig.unique_result && (!sig.unique_result || matches!(t, Target::Extern(_))) {
+                        self.err("TailCall does not preserve unique_result postcondition");
+                    }
+                }
+                if s.status != StatusPath::Ok {
+                    self.err("TailCall requires OK status");
+                }
+                self.exit(&s);
+                vec![]
+            }
+            Term::Perform {
+                evidence,
+                label,
+                op_idx,
+                args,
+                result,
+                ok,
+                abort,
+            } => {
+                if s.status != StatusPath::Ok {
+                    self.err("Perform requires OK status");
+                }
+                self.expect(*evidence, Val::copy(Rep::Evidence));
+                let ev_info = self.read(&s, *evidence);
+                if !self.clause_labels.is_empty() {
+                    if let Some(cp) = self.clause_prompt {
+                        if s.prompt_occupied.get(&cp) == Some(&false) {
+                            self.err("clause Perform while prompt state slot is empty");
+                        }
+                    }
+                    let has_local_prompt = s.prompts.iter().any(|pv| {
+                        s.prompt_handlers
+                            .get(pv)
+                            .and_then(|hid| self.lir.handlers.get(hid.index()))
+                            .is_some_and(|h| h.label == *label)
+                    });
+                    if !has_local_prompt {
+                        if self.clause_has_prompt_take
+                            && !s.clause_prompt_taken
+                            && (self.clause_labels.contains(label) || ev_info.from_clause_ev)
+                        {
+                            self.err(
+                                "clause Perform on prompt's own label/evidence before PromptTake",
+                            );
+                        } else if self.clause_labels.contains(label)
+                            && ev_info
+                                .masks
+                                .get(&MaskKey::Ambient(label.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                                <= 0
+                        {
+                            self.err(
+                                "clause Perform on own handler label without masking re-enters active prompt",
+                            );
+                        }
+                    }
+                }
+                if *op_idx > i32::MAX as u32 {
+                    self.err("Perform op_idx exceeds INT32_MAX");
+                }
+                for (hid, h) in self.lir.handlers.iter().enumerate() {
+                    if h.label != *label {
+                        continue;
+                    }
+                    match clause_op_signature(self.lir, h, *op_idx) {
+                        Err(msg) => self.err(format!("handler {hid}: {msg}")),
+                        Ok((expected_params, expected_res)) => {
+                            if args.len() != expected_params.len() {
+                                self.err(format!(
+                                    "Perform argument arity mismatch for handler {hid} op {op_idx}: got {}, expected {}",
+                                    args.len(),
+                                    expected_params.len()
+                                ));
+                            } else {
+                                for (ai, (&arg_v, &exp)) in
+                                    args.iter().zip(&expected_params).enumerate()
+                                {
+                                    let got = self.val(arg_v);
+                                    if got.rep != exp.rep
+                                        || (got.mode == Mode::Copy) != (exp.mode == Mode::Copy)
+                                    {
+                                        self.err(format!(
+                                            "Perform argument {ai} type mismatch for handler {hid} op {op_idx}: got {got:?}, expected {exp:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                            if result.rep != expected_res.rep || result.mode != expected_res.mode {
+                                self.err(format!(
+                                    "Perform result type mismatch for handler {hid} op {op_idx}: got {result:?}, expected {expected_res:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !abi_val(self.lir, *result)
+                    || result.mode == Mode::Borrowed
+                    || !kt_value_marshalable(self.lir, result.rep)
+                {
+                    self.err("Perform result is not KtValue-marshalable");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) Perform lacks verified zero-allocation summary");
+                }
+                let is_scoped = matches!(label.instance, Instance::Skolem(_))
+                    || self
+                        .lir
+                        .handlers
+                        .iter()
+                        .any(|h| h.scoped_instance && h.label == *label);
+                if is_scoped {
+                    let active_scoped = s.prompts.iter().rev().any(|pv| {
+                        s.prompt_handlers
+                            .get(pv)
+                            .and_then(|hid| self.lir.handlers.get(hid.index()))
+                            .is_some_and(|h| h.scoped_instance && h.label == *label)
+                    });
+                    if !active_scoped {
+                        self.err("scoped Perform lacks active scoped prompt");
+                    }
+                }
+                let mut live = Set::new();
+                for e in [ok, abort] {
+                    live.extend(&e.1);
+                    live.extend(&self.live_in[e.0.index()]);
+                }
+                let infos: Vec<_> = args.iter().map(|v| self.read(&s, *v)).collect();
+                for (i, v) in args.iter().enumerate() {
+                    let w = self.val(*v);
+                    if !kt_value_marshalable(self.lir, w.rep) {
+                        self.err("Perform argument is not KtValue-marshalable");
+                    }
+                    if w.mode != Mode::Copy {
+                        for j in 0..i {
+                            let wj = self.val(args[j]);
+                            if wj.mode != Mode::Copy
+                                && ((w.mode == Mode::Owned && wj.mode == Mode::Borrowed)
+                                    || (w.mode == Mode::Borrowed && wj.mode == Mode::Owned)
+                                    || (*v == args[j] && w.mode == Mode::Owned))
+                                && (*v == args[j] || Self::overlaps(&infos[i], &infos[j]))
+                            {
+                                self.err("conflicting simultaneous Perform aliases");
+                            }
+                        }
+                    }
+                    if w.mode == Mode::Owned {
+                        for (b, bi) in &s.vals {
+                            if self.val(*b).mode == Mode::Borrowed
+                                && (live.contains(b) || args.contains(b))
+                                && Self::overlaps(&infos[i], bi)
+                            {
+                                self.err("Perform consumes alias with live borrow");
+                            }
+                        }
+                    }
+                }
+                for (i, v) in args.iter().enumerate() {
+                    if self.val(*v).mode == Mode::Borrowed {
+                        for j in s.vals.values_mut() {
+                            if Self::overlaps(j, &infos[i]) {
+                                j.unique = false;
+                                j.deep_unique = false;
+                                j.tree_destructible = false;
+                                j.pending_tree_child = None;
+                            }
+                        }
+                    }
+                }
+                for v in args {
+                    if self.val(*v).mode == Mode::Owned {
+                        self.consume(&mut s, *v, &live);
+                    }
+                }
+                let mut a = s.clone();
+                a.status = StatusPath::Abort;
+                a.abort_nonmatch.clear();
+                vec![
+                    (ok.0, self.edge(s, ok, &[*result])),
+                    (abort.0, self.edge(a, abort, &[])),
+                ]
+            }
+            Term::Invoke {
+                callee,
+                args,
+                ok,
+                abort,
+                suspend,
+            } => {
+                if s.status != StatusPath::Ok {
+                    self.err("Invoke requires OK status");
+                }
+                let mut live = Set::new();
+                for e in [ok, abort]
+                    .into_iter()
+                    .chain(suspend.iter().map(|s| &s.edge))
+                {
+                    live.extend(&e.1);
+                    live.extend(&self.live_in[e.0.index()]);
+                }
+                let Some(sig) = self.check_call(&mut s, callee, args, &live) else {
+                    return vec![];
+                };
+                if !sig.status.abort && !sig.status.suspend {
+                    self.err("Invoke requires effectful signature");
+                }
+                if !sig.status.abort {
+                    self.err("Invoke requires abort-capable signature");
+                }
+                if sig.status.suspend != suspend.is_some() {
+                    self.err("Invoke suspend edge disagrees with signature");
+                }
+                let mut result = vec![(ok.0, self.edge(s.clone(), ok, &[sig.result]))];
+                let mut a = s.clone();
+                a.status = StatusPath::Abort;
+                a.abort_nonmatch.clear();
+                result.push((abort.0, self.edge(a, abort, &[])));
+                if let Some(sp) = suspend {
+                    if !s.prompts.is_empty() {
+                        self.err("suspension with active prompt lacks frame-generation metadata");
+                    }
+                    if sp.resume_at != ok.0 {
+                        self.err("resume_at must identify Invoke OK continuation");
+                    }
+                    let mut needed = self.live_in[ok.0.index()].clone();
+                    needed.extend(&ok.1);
+                    let mut actual = Set::new();
+                    for v in needed {
+                        let w = self.val(v);
+                        if w.mode == Mode::Borrowed {
+                            self.err("borrow live across suspension");
+                        }
+                        if matches!(w.rep, Rep::Token(_)) {
+                            self.err("reuse token cannot be published in suspension frame");
+                        }
+                        if w.rep == Rep::Prompt {
+                            self.err("stack-bound prompt cannot survive across suspension");
+                        }
+                        if w.rep != Rep::Unit {
+                            let info = self.read(&s, v);
+                            if w.rep == Rep::Evidence && !info.ev_frames.is_empty() {
+                                self.err(
+                                    "stack-bound evidence frame cannot survive across suspension",
+                                );
+                            }
+                            actual.insert(v);
+                        }
+                    }
+                    let declared: Set<_> = sp.live_across.iter().copied().collect();
+                    if actual != declared || declared.len() != sp.live_across.len() {
+                        self.err("incorrect suspend live_across");
+                    }
+                    let mut y = s;
+                    y.status = StatusPath::Yield;
+                    for v in actual {
+                        if self.val(v).mode == Mode::Owned {
+                            y.vals.remove(&v);
+                        }
+                    } // frame takes listed owners; suspend edge handles all remaining cleanup
+                    result.push((sp.edge.0, self.edge(y, &sp.edge, &[])));
+                }
+                result
+            }
+        }
+    }
+    fn merge(&mut self, old: &mut State, new: State) -> bool {
+        if old.status != new.status
+            || old.prompts != new.prompts
+            || old.prompt_handlers != new.prompt_handlers
+            || old.prompt_occupied != new.prompt_occupied
+            || old.finalizers != new.finalizers
+        {
+            self.err("incompatible status/prompt scope at CFG join");
+            return false;
+        }
+        let a: Set<_> = old
+            .vals
+            .keys()
+            .filter(|v| self.val(**v).mode == Mode::Owned)
+            .copied()
+            .collect();
+        let b: Set<_> = new
+            .vals
+            .keys()
+            .filter(|v| self.val(**v).mode == Mode::Owned)
+            .copied()
+            .collect();
+        if a != b {
+            self.err("ownership disagreement at CFG join/backedge");
+            return false;
+        }
+        let before = old.clone();
+        old.abort_nonmatch.retain(|v| new.abort_nonmatch.contains(v));
+        old.clause_prompt_taken &= new.clause_prompt_taken;
+        for (p, frames) in &new.prompt_ev_frames {
+            old.prompt_ev_frames
+                .entry(*p)
+                .or_default()
+                .extend(frames.iter().copied());
+        }
+        for (p, frames) in &new.finalizer_ev_frames {
+            old.finalizer_ev_frames
+                .entry(*p)
+                .or_default()
+                .extend(frames.iter().copied());
+        }
+        old.vals.retain(|v, _| new.vals.contains_key(v));
+        for (v, i) in &mut old.vals {
+            let j = &new.vals[v];
+            i.roots.extend(&j.roots);
+            i.unique &= j.unique;
+            i.deep_unique &= j.deep_unique;
+            i.tree_destructible &= j.tree_destructible;
+            i.nonnull &= j.nonnull;
+            i.prompt_used |= j.prompt_used;
+            i.finalizer_armed |= j.finalizer_armed;
+            i.ev_frames.extend(&j.ev_frames);
+            i.from_clause_ev |= j.from_clause_ev;
+            if i.field_idx != j.field_idx {
+                i.field_idx = None;
+            }
+            if i.pending_tree_child != j.pending_tree_child {
+                i.pending_tree_child = None;
+            }
+            for (&fidx, &jval) in &j.extracted_fields {
+                match i.extracted_fields.get(&fidx) {
+                    None => {
+                        i.extracted_fields.insert(fidx, jval);
+                    }
+                    Some(&ival) if ival != jval => {
+                        i.extracted_fields.insert(fidx, None);
+                    }
+                    _ => {}
+                }
+            }
+            if i.descriptor != j.descriptor {
+                i.descriptor = None;
+            }
+            if i.owner != j.owner {
+                self.err("incompatible borrow owners at join");
+            }
+            if i.masks != j.masks {
+                self.err("incompatible mask evidence at join");
+            }
+        }
+        *old != before
+    }
+    fn run(&mut self) {
+        let mut entry = State {
+            vals: BTreeMap::new(),
+            prompts: vec![],
+            prompt_handlers: BTreeMap::new(),
+            prompt_occupied: BTreeMap::new(),
+            prompt_ev_frames: BTreeMap::new(),
+            finalizers: vec![],
+            finalizer_ev_frames: BTreeMap::new(),
+            abort_nonmatch: Set::new(),
+            status: StatusPath::Ok,
+            clause_prompt_taken: false,
+        };
+        if let Some(cp) = self.clause_prompt {
+            entry.prompt_occupied.insert(cp, true);
+        }
+        for (i, v) in self.fun.blocks[self.fun.entry.index()]
+            .params
+            .iter()
+            .enumerate()
+        {
+            let mut info = if self.sig.unique_params.contains(&i) {
+                if self.has_immortal_tags(self.val(*v).rep) {
+                    Info::deep_unique_only(*v)
+                } else {
+                    Info::unique(*v)
+                }
+            } else {
+                Info::unknown()
+            };
+            if i == 0 && !self.clause_labels.is_empty() && self.val(*v).rep == Rep::Evidence {
+                info.from_clause_ev = true;
+            }
+            self.insert(&mut entry, *v, info);
+        }
+        let mut states = vec![None; self.fun.blocks.len()];
+        states[self.fun.entry.index()] = Some(entry);
+        let mut q = VecDeque::from([self.fun.entry]);
+        while let Some(b) = q.pop_front() {
+            let mut state = states[b.index()].as_ref().unwrap().clone();
+            let block = &self.fun.blocks[b.index()];
+            for (i, (out, op, _)) in block.insts.iter().enumerate() {
+                let live = self.live_after[b.index()][i].clone();
+                self.instruction(&mut state, out, op, &live);
+                state.vals.retain(|v, _| {
+                    self.val(*v).mode == Mode::Owned
+                        || live.contains(v)
+                        || state.prompts.contains(v)
+                        || self.clause_prompt == Some(*v)
+                });
+            }
+            for (dst, next) in self.term(state, &block.end.0, block.cold) {
+                if let Some(old) = &mut states[dst.index()] {
+                    if self.merge(old, next) {
+                        q.push_back(dst);
+                    }
+                } else {
+                    states[dst.index()] = Some(next);
+                    q.push_back(dst);
+                }
+            }
+        }
+    }
+}
+fn verify_fun(
+    l: &Lir,
+    sym: &Sym,
+    f: &Fun,
+    immortal_tags: &BTreeMap<Layout, Set<u16>>,
+) -> Vec<String> {
+    let mut errors = vec![];
+    let Some(sig) = l.sigs.get(f.sig.index()) else {
+        return vec![format!("{sym:?}: invalid signature")];
+    };
+    let n = f.blocks.len();
+    if f.entry.index() >= n {
+        return vec!["invalid entry block".into()];
+    }
+    if f.vals.iter().any(|v| !valid_val(l, *v)) {
+        errors.push("invalid SSA Val representation/mode".into());
+    }
+    let mut defs = vec![None; f.vals.len()];
+    let mut preds = vec![Set::new(); n];
+    let mut successors = vec![vec![]; n];
+    for (i, b) in f.blocks.iter().enumerate() {
+        for (v, pos) in b.params.iter().map(|v| (v, 0)).chain(
+            b.insts
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (vs, _, _))| vs.iter().map(move |v| (v, i + 1))),
+        ) {
+            match defs.get_mut(v.index()) {
+                Some(d) if d.is_none() => *d = Some((id(i), pos)),
+                _ => errors.push(format!("invalid/duplicate SSA definition {v:?}")),
+            }
+        }
+        for e in edges(&b.end.0) {
+            if e.0.index() >= n {
+                errors.push("invalid edge destination".into());
+            } else {
+                preds[e.0.index()].insert(id(i));
+                successors[i].push(e.0);
+            }
+        }
+        if let Term::Invoke {
+            suspend: Some(s), ..
+        } = &b.end.0
+        {
+            if s.resume_at.index() >= n || s.live_across.iter().any(|v| v.index() >= f.vals.len()) {
+                errors.push("invalid suspend metadata index".into());
+            }
+        }
+    }
+    if defs.iter().any(Option::is_none) {
+        errors.push("undefined SSA arena value".into());
+    }
+    if !preds[f.entry.index()].is_empty() {
+        errors.push("entry must have no predecessors".into());
+    }
+    if !errors.is_empty() {
+        return errors;
+    }
+    let mut reachable = Set::new();
+    let mut queue = vec![f.entry];
+    while let Some(b) = queue.pop() {
+        if reachable.insert(b) {
+            queue.extend(&successors[b.index()]);
+        }
+    }
+    if reachable.len() != n {
+        return vec!["unreachable block".into()];
+    }
+    // Exact dominator sets via intersection of predecessor sets, then exact immediate dominators.
+    let mut dom = vec![reachable.clone(); n];
+    dom[f.entry.index()] = Set::from([f.entry]);
+    loop {
+        let old = dom.clone();
+        for i in 0..n {
+            if id(i) == f.entry {
+                continue;
+            }
+            let mut d = reachable.clone();
+            for p in &preds[i] {
+                d = d.intersection(&old[p.index()]).copied().collect();
+            }
+            d.insert(id(i));
+            dom[i] = d;
+        }
+        if old == dom {
+            break;
+        }
+    }
+    let mut parent = vec![None; n];
+    for i in 0..n {
+        if id(i) != f.entry {
+            parent[i] = dom[i]
+                .iter()
+                .filter(|p| **p != id(i))
+                .max_by_key(|p| dom[p.index()].len())
+                .copied();
+        }
+    }
+    let dominates = |a: B, mut b: B| loop {
+        if a == b {
+            return true;
+        }
+        match parent[b.index()] {
+            Some(p) => b = p,
+            None => return false,
+        }
+    };
+    for (i, b) in f.blocks.iter().enumerate() {
+        for (v, pos) in b
+            .insts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, o, _))| op_uses(o).into_iter().map(move |v| (v, i + 1)))
+            .chain(
+                term_uses(&b.end.0)
+                    .into_iter()
+                    .map(|v| (v, b.insts.len() + 1)),
+            )
+        {
+            match defs.get(v.index()).and_then(|d| *d) {
+                Some((db, dp))
+                    if if db == id(i) {
+                        dp < pos
+                    } else {
+                        dominates(db, id(i))
+                    } => {}
+                _ => errors.push(format!("non-dominated/undefined use {v:?} in block {i}")),
+            }
+        }
+    }
+    let entry = &f.blocks[f.entry.index()];
+    if entry.params.len() != sig.params.len()
+        || entry
+            .params
+            .iter()
+            .zip(&sig.params)
+            .any(|(v, w)| f.vals[v.index()] != *w)
+    {
+        errors.push("entry signature mismatch".into());
+    }
+    if !errors.is_empty() {
+        return errors;
+    }
+    // Backwards liveness (all edge operands are simultaneous uses, block parameters definitions).
+    let mut live_in = vec![Set::new(); n];
+    let mut live_after = vec![vec![]; n];
+    loop {
+        let old = live_in.clone();
+        for (i, b) in f.blocks.iter().enumerate().rev() {
+            let mut live = Set::new();
+            for dst in &successors[i] {
+                live.extend(&old[dst.index()]);
+            }
+            live.extend(term_uses(&b.end.0));
+            let mut after = vec![Set::new(); b.insts.len()];
+            for (j, (out, op, _)) in b.insts.iter().enumerate().rev() {
+                after[j] = live.clone();
+                for v in out {
+                    live.remove(v);
+                }
+                live.extend(op_uses(op));
+            }
+            for p in &b.params {
+                live.remove(p);
+            }
+            live_in[i] = live;
+            live_after[i] = after;
+        }
+        if old == live_in {
+            break;
+        }
+    }
+    let clause_prompt = if sig.params.get(1) == Some(&Val::copy(Rep::Prompt)) {
+        f.blocks[f.entry.index()].params.get(1).copied()
+    } else {
+        None
+    };
+    let clause_labels: Set<Label> = l
+        .handlers
+        .iter()
+        .filter(|h| h.clauses.contains(sym))
+        .map(|h| h.label.clone())
+        .collect();
+    let clause_has_prompt_take = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|(_, op, _)| matches!(op, Op::PromptTake(_, _)))
+    });
+    let mut flow = Flow {
+        lir: l,
+        fun: f,
+        sig,
+        errors,
+        live_in,
+        live_after,
+        immortal_tags: immortal_tags.clone(),
+        clause_prompt,
+        clause_labels,
+        clause_has_prompt_take,
+    };
+    flow.run();
+    flow.errors
+        .into_iter()
+        .map(|e| format!("{sym:?}: {e}"))
+        .collect()
+}
+pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
+    let mut errors = validate_layouts(l);
+    if l.version != 1 {
+        errors.push("unsupported LIR version".into());
+    }
+    let mut clause_syms: Set<&Sym> = Set::new();
+    for h in &l.handlers {
+        for c in &h.clauses {
+            clause_syms.insert(c);
+        }
+    }
+    let mut clause_sigs: Set<Sig> = Set::new();
+    let mut non_clause_sigs: Set<Sig> = Set::new();
+    for (s, f) in &l.funcs {
+        if clause_syms.contains(s) {
+            clause_sigs.insert(f.sig);
+        } else {
+            non_clause_sigs.insert(f.sig);
+        }
+        for v in &f.vals {
+            if let Rep::FnPtr(fsig) = v.rep {
+                non_clause_sigs.insert(fsig);
+            }
+        }
+    }
+    for &esig in l.externs.values() {
+        non_clause_sigs.insert(esig);
+    }
+    for sig in &l.sigs {
+        for v in sig.params.iter().chain(std::iter::once(&sig.result)) {
+            if let Rep::FnPtr(fsig) = v.rep {
+                non_clause_sigs.insert(fsig);
+            }
+        }
+    }
+    for (i, s) in l.sigs.iter().enumerate() {
+        let sid = Sig(i as u32);
+        let allow_clause_prompt = clause_sigs.contains(&sid) && !non_clause_sigs.contains(&sid);
+        if !sig_valid(l, s, allow_clause_prompt) {
+            errors.push(format!("invalid signature {i}"));
+        }
+    }
+    let mut label_scoping: BTreeMap<&Label, bool> = BTreeMap::new();
+    for (i, h) in l.handlers.iter().enumerate() {
+        if matches!(h.label.instance, Instance::Skolem(_)) && !h.scoped_instance {
+            errors.push(format!("skolem handler {i} must set scoped_instance = true"));
+        }
+        if let Some(&prev) = label_scoping.get(&h.label) {
+            if prev != h.scoped_instance {
+                errors.push(format!("conflicting scoped_instance for handler {i} label"));
+            }
+        } else {
+            label_scoping.insert(&h.label, h.scoped_instance);
+        }
+        if let Some(st) = h.state {
+            if !abi_val(l, st)
+                || st.mode == Mode::Borrowed
+                || matches!(st.rep, Rep::Evidence | Rep::FnPtr(_))
+            {
+                errors.push(format!("invalid handler state {i}"));
+            }
+        }
+        if h.clauses.len() > i32::MAX as usize {
+            errors.push(format!("handler {i} clause count exceeds INT32_MAX"));
+        }
+        if h.clauses.iter().any(|c| !l.funcs.contains_key(c)) {
+            errors.push(format!("unknown handler clause in handler {i}"));
+        }
+    }
+    for (s, i) in &l.externs {
+        if i.index() >= l.sigs.len()
+            || l.funcs.contains_key(s)
+            || l.sigs.get(i.index()).is_some_and(|sig| sig.unique_result)
+        {
+            errors.push("invalid extern signature/identity".into());
+        }
+    }
+    let mut immortal_tags: BTreeMap<Layout, Set<u16>> = BTreeMap::new();
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::AllocTag(k, tag, fields) = op {
+                    if fields.is_empty() {
+                        immortal_tags.entry(*k).or_default().insert(*tag);
+                    }
+                }
+            }
+        }
+    }
+    if errors.is_empty() {
+        for (s, f) in &l.funcs {
+            errors.extend(verify_fun(l, s, f, &immortal_tags));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+fn target_suspends(l: &Lir, t: &Target) -> bool {
+    match t {
+        Target::Direct(s) => l
+            .funcs
+            .get(s)
+            .and_then(|f| l.sigs.get(f.sig.index()))
+            .is_some_and(|sig| sig.status.suspend),
+        Target::Extern(s) => l
+            .externs
+            .get(s)
+            .and_then(|sig_id| l.sigs.get(sig_id.index()))
+            .is_some_and(|sig| sig.status.suspend),
+        Target::Prim(p) => primitive(*p).is_some_and(|p| p.sig.status.suspend),
+        Target::Indirect(_, sig_id) => l
+            .sigs
+            .get(sig_id.index())
+            .is_some_and(|sig| sig.status.suspend),
+    }
+}
+fn clause_op_signature(
+    l: &Lir,
+    h: &HandlerDesc,
+    op_idx: u32,
+) -> Result<(Vec<Val>, Val), String> {
+    let Some(sym) = h.clauses.get(op_idx as usize) else {
+        return Err(format!(
+            "Perform op_idx {op_idx} out of range (handler has {} clauses)",
+            h.clauses.len()
+        ));
+    };
+    let Some(fun) = l.funcs.get(sym) else {
+        return Err(format!("unknown handler clause {sym:?}"));
+    };
+    let Some(sig) = l.sigs.get(fun.sig.index()) else {
+        return Err(format!("invalid signature for handler clause {sym:?}"));
+    };
+    if sig.params.first() != Some(&Val::copy(Rep::Evidence)) {
+        return Err(format!(
+            "handler clause {sym:?} must take Evidence as param 0"
+        ));
+    }
+    let arg_start = if sig.params.get(1) == Some(&Val::copy(Rep::Prompt)) {
+        2
+    } else if h.state.is_some() {
+        if sig.params.len() < 2 {
+            return Err(format!(
+                "stateful handler clause {sym:?} missing state param 1"
+            ));
+        }
+        2
+    } else {
+        1
+    };
+    Ok((sig.params[arg_start..].to_vec(), sig.result))
+}
+fn kt_value_marshalable(l: &Lir, rep: Rep) -> bool {
+    match rep {
+        Rep::Unit
+        | Rep::I64
+        | Rep::F64
+        | Rep::I32
+        | Rep::F32
+        | Rep::U8
+        | Rep::Bool
+        | Rep::Ref(_)
+        | Rep::Erased => true,
+        Rep::Pod(k) => l.layouts.get(k.index()).is_some_and(|d| d.align <= 64),
+        Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => false,
+    }
+}
+/// v0.2b's emission gate differs from structural verification of reserved frame metadata.
+/// Also verifies the exact native `KtClause` marshaling/ownership ABI for every `HandlerDesc`.
+pub fn verify_lir_for_emission(l: &Lir) -> Result<(), Vec<String>> {
+    verify_lir(l)?;
+    let has_suspend = l.funcs.values().any(|f| {
+        f.blocks.iter().any(|b| match &b.end.0 {
+            Term::Invoke {
+                suspend: Some(_), ..
+            } => true,
+            Term::TailCall(t, _) => target_suspends(l, t),
+            _ => false,
+        })
+    });
+    if has_suspend {
+        return Err(vec!["E_NATIVE_UNSUPPORTED: general suspension".into()]);
+    }
+    let mut errors = Vec::new();
+    for (hid, h) in l.handlers.iter().enumerate() {
+        if let Some(st) = h.state {
+            if !kt_value_marshalable(l, st.rep) {
+                errors.push(format!(
+                    "handler {hid} state {st:?} cannot be marshaled into KtValue"
+                ));
+            }
+        }
+        for (ci, sym) in h.clauses.iter().enumerate() {
+            let fun = &l.funcs[sym];
+            let sig = &l.sigs[fun.sig.index()];
+            if !sig.unique_params.is_empty() {
+                errors.push(format!(
+                    "handler {hid} clause {ci} ({sym:?}) cannot require unique_params"
+                ));
+            }
+            if sig.status.suspend {
+                errors.push(format!(
+                    "E_NATIVE_UNSUPPORTED: handler {hid} clause {ci} ({sym:?}) suspends"
+                ));
+            }
+            if sig.params.first() != Some(&Val::copy(Rep::Evidence)) {
+                errors.push(format!(
+                    "handler {hid} clause {ci} ({sym:?}) must take Evidence as param 0"
+                ));
+                continue;
+            }
+            let arg_start = if sig.params.get(1) == Some(&Val::copy(Rep::Prompt)) {
+                2
+            } else if let Some(st) = h.state {
+                match sig.params.get(1).copied() {
+                    Some(p1)
+                        if p1 == st
+                            || (st.mode == Mode::Owned && p1 == Val::borrowed(st.rep)) =>
+                    {
+                        2
+                    }
+                    other => {
+                        errors.push(format!(
+                            "handler {hid} clause {ci} ({sym:?}) param 1 {other:?} does not match handler state {st:?}"
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                1
+            };
+            for (pi, p) in sig.params.iter().enumerate().skip(arg_start) {
+                if !kt_value_marshalable(l, p.rep) {
+                    errors.push(format!(
+                        "handler {hid} clause {ci} ({sym:?}) param {pi} ({p:?}) is not KtValue-marshalable"
+                    ));
+                }
+            }
+            if !kt_value_marshalable(l, sig.result.rep) {
+                errors.push(format!(
+                    "handler {hid} clause {ci} ({sym:?}) result ({:?}) is not KtValue-marshalable",
+                    sig.result
+                ));
+            }
+        }
+    }
+    // Verify cross-handler op signature consistency for every EffectLabel with clauses.
+    let mut label_op_sigs: BTreeMap<&Label, Vec<(Vec<Rep>, Val)>> = BTreeMap::new();
+    for (hid, h) in l.handlers.iter().enumerate() {
+        if h.clauses.is_empty() {
+            continue;
+        }
+        let mut ops = Vec::with_capacity(h.clauses.len());
+        let mut ok = true;
+        for ci in 0..h.clauses.len() {
+            match clause_op_signature(l, h, ci as u32) {
+                Ok((ps, res)) => ops.push((ps.into_iter().map(|v| v.rep).collect(), res)),
+                Err(msg) => {
+                    errors.push(format!("handler {hid}: {msg}"));
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            if let Some(prev) = label_op_sigs.get(&h.label) {
+                if prev != &ops {
+                    errors.push(format!(
+                        "handler {hid} clause signatures disagree with another handler for the same label"
+                    ));
+                }
+            } else {
+                label_op_sigs.insert(&h.label, ops);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{Binder, DefPath, SpanId};
+
+    fn sym(name: &str) -> Sym {
+        Sym(
+            "test@1".into(),
+            vec!["Core".into()],
+            DefPath {
+                namespace: "value".into(),
+                path: vec![name.into()],
+                disambiguator: 0,
+            },
+        )
+    }
+
+    fn inst(out: &[u32], op: Op) -> (Vec<V>, Op, SpanId) {
+        (out.iter().copied().map(V).collect(), op, SpanId(0))
+    }
+
+    fn block(params: &[u32], insts: Vec<(Vec<V>, Op, SpanId)>, term: Term) -> Block {
+        Block {
+            params: params.iter().copied().map(V).collect(),
+            insts,
+            end: (term, SpanId(0)),
+            cold: false,
+        }
+    }
+
+    #[test]
+    fn f5_scoped_mask_rejects_cross_instance_dup_evidence() {
+        let p = Val::copy(Rep::Prompt);
+        let ev = Val::copy(Rep::Evidence);
+        let u = Val::copy(Rep::Unit);
+        let skolem_lbl = Label {
+            effect: sym("ScopedE"),
+            args: vec![],
+            instance: Instance::Skolem(Binder(0)),
+        };
+        let mk_lir = |insts: Vec<(Vec<V>, Op, SpanId)>, vals: Vec<Val>, ret_v: u32| -> Lir {
+            let mut l = Lir {
+                sigs: vec![Signature::normal(vec![], u)],
+                handlers: vec![HandlerDesc {
+                    label: skolem_lbl.clone(),
+                    scoped_instance: true,
+                    clauses: vec![],
+                    state: None,
+                }],
+                ..Lir::default()
+            };
+            l.funcs.insert(
+                sym("main"),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals,
+                    blocks: vec![block(&[], insts, Term::Return(V(ret_v)))],
+                },
+            );
+            l
+        };
+
+        // 1. DupEvidence on a scoped label WITHOUT an active scoped prompt MUST still fail!
+        let l_no_prompt = mk_lir(
+            vec![
+                inst(&[0], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                inst(&[1], Op::DupEvidence(V(0), skolem_lbl.clone())),
+                inst(&[2], Op::Const(Literal::Unit)),
+            ],
+            vec![ev, ev, u],
+            2,
+        );
+        let err = verify_lir(&l_no_prompt)
+            .expect_err("scoped DupEvidence without active scoped prompt MUST fail");
+        assert!(
+            err.iter()
+                .any(|e| e.contains("lacks active scoped prompt")),
+            "expected scoped prompt error, got: {err:?}"
+        );
+
+        // 2. Normative Dup-outside-Mask (`dup { mask }`) on nested scoped prompts SUCCEEDS!
+        //    Push P0, Dup(P0), Mask(P0), Push P1, Dup(P1), Mask(P1), Pop P1, Pop P0.
+        let l_dup_outside_mask = mk_lir(
+            vec![
+                inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                inst(
+                    &[],
+                    Op::PushPrompt {
+                        prompt: V(0),
+                        handler: HandlerId(0),
+                        outer_evidence: V(2),
+                        state: None,
+                    },
+                ),
+                inst(&[3], Op::DupEvidence(V(2), skolem_lbl.clone())),
+                inst(&[4], Op::Mask(V(3), skolem_lbl.clone())),
+                inst(
+                    &[],
+                    Op::PushPrompt {
+                        prompt: V(1),
+                        handler: HandlerId(0),
+                        outer_evidence: V(4),
+                        state: None,
+                    },
+                ),
+                inst(&[5], Op::DupEvidence(V(4), skolem_lbl.clone())),
+                inst(&[6], Op::Mask(V(5), skolem_lbl.clone())),
+                inst(&[], Op::PopPrompt(V(1))),
+                inst(&[], Op::PopPrompt(V(0))),
+                inst(&[7], Op::Const(Literal::Unit)),
+            ],
+            vec![p, p, ev, ev, ev, ev, ev, u],
+            7,
+        );
+        assert_eq!(verify_lir(&l_dup_outside_mask), Ok(()));
+
+        // 3. Cross-instance DupEvidence on inner P1 does NOT cancel P0's scoped mask entry:
+        //    joining `ev_p0_only` (masks={P0:+1}) with `ev_p1_dup` (masks={P0:+1, P1:-1})
+        //    MUST be rejected as incompatible mask evidence at CFG join!
+        let mut l_cross_join = Lir {
+            sigs: vec![Signature::normal(vec![Val::copy(Rep::Bool)], u)],
+            handlers: vec![HandlerDesc {
+                label: skolem_lbl.clone(),
+                scoped_instance: true,
+                clauses: vec![],
+                state: None,
+            }],
+            ..Lir::default()
+        };
+        l_cross_join.funcs.insert(
+            sym("main"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![Val::copy(Rep::Bool), p, p, ev, ev, ev, ev, u],
+                blocks: vec![
+                    block(
+                        &[0],
+                        vec![
+                            inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                            inst(&[2], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                            inst(&[3], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                            inst(
+                                &[],
+                                Op::PushPrompt {
+                                    prompt: V(1),
+                                    handler: HandlerId(0),
+                                    outer_evidence: V(3),
+                                    state: None,
+                                },
+                            ),
+                            inst(&[4], Op::Mask(V(3), skolem_lbl.clone())),
+                            inst(
+                                &[],
+                                Op::PushPrompt {
+                                    prompt: V(2),
+                                    handler: HandlerId(0),
+                                    outer_evidence: V(4),
+                                    state: None,
+                                },
+                            ),
+                        ],
+                        Term::Branch(V(0), (B(1), vec![]), (B(2), vec![])),
+                    ),
+                    block(
+                        &[],
+                        vec![inst(&[5], Op::DupEvidence(V(4), skolem_lbl.clone()))],
+                        Term::Jump((B(3), vec![V(5)])),
+                    ),
+                    block(&[], vec![], Term::Jump((B(3), vec![V(4)]))),
+                    block(
+                        &[6],
+                        vec![
+                            inst(&[], Op::PopPrompt(V(2))),
+                            inst(&[], Op::PopPrompt(V(1))),
+                            inst(&[7], Op::Const(Literal::Unit)),
+                        ],
+                        Term::Return(V(7)),
+                    ),
+                ],
+            },
+        );
+        let err_join = verify_lir(&l_cross_join)
+            .expect_err("incompatible scoped DupEvidence at CFG join MUST fail");
+        assert!(
+            err_join
+                .iter()
+                .any(|e| e.contains("incompatible mask evidence at join")),
+            "expected join mismatch error, got: {err_join:?}"
+        );
+    }
+
+    #[test]
+    fn fable_high2_verify_lir_perform_op_idx_arity_and_types() {
+        let lbl = Label {
+            effect: sym("Eff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let ev = Val::copy(Rep::Evidence);
+        let p = Val::copy(Rep::Prompt);
+        let i64v = Val::copy(Rep::I64);
+        let f64v = Val::copy(Rep::F64);
+
+        let mut s_main_ab = Signature::normal(vec![ev], i64v);
+        s_main_ab.status = Status::ABORT;
+        let s_clause = Signature::normal(vec![ev, p, i64v], i64v);
+
+        let clause_fun = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![ev, p, i64v],
+            blocks: vec![block(&[0, 1, 2], vec![], Term::Return(V(2)))],
+        };
+
+        let make_perform_lir = |op_idx: u32, args: Vec<V>, extra_vals: Vec<Val>, res: Val| {
+            let mut vals = vec![ev, res];
+            vals.extend(extra_vals);
+            let mut insts = vec![];
+            for vi in 2..vals.len() {
+                let lit = match vals[vi].rep {
+                    Rep::I64 => Literal::I64(7),
+                    Rep::F64 => Literal::F64(1.5f64.to_bits()),
+                    _ => Literal::Unit,
+                };
+                insts.push(inst(&[vi as u32], Op::Const(lit)));
+            }
+            let main_fun = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals,
+                blocks: vec![
+                    block(
+                        &[0],
+                        insts,
+                        Term::Perform {
+                            evidence: V(0),
+                            label: lbl.clone(),
+                            op_idx,
+                            args,
+                            result: res,
+                            ok: (B(1), vec![]),
+                            abort: (B(2), vec![]),
+                        },
+                    ),
+                    block(&[1], vec![], Term::Return(V(1))),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            };
+            let mut l = Lir {
+                sigs: vec![s_main_ab.clone(), s_clause.clone()],
+                handlers: vec![HandlerDesc {
+                    label: lbl.clone(),
+                    scoped_instance: false,
+                    clauses: vec![sym("clause0")],
+                    state: None,
+                }],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("main"), main_fun);
+            l.funcs.insert(sym("clause0"), clause_fun.clone());
+            l
+        };
+
+        // Control: valid op_idx=0, 1 I64 arg, I64 result -> passes verify_lir & verify_lir_for_emission!
+        let l_ok = make_perform_lir(0, vec![V(2)], vec![i64v], i64v);
+        assert_eq!(verify_lir(&l_ok), Ok(()));
+        assert_eq!(verify_lir_for_emission(&l_ok), Ok(()));
+
+        // probe_m1: op_idx out of range (1 >= 1 clause) -> rejected!
+        let l_m1 = make_perform_lir(1, vec![V(2)], vec![i64v], i64v);
+        let e_m1 = verify_lir(&l_m1).expect_err("probe_m1 must be rejected");
+        assert!(e_m1.iter().any(|e| e.contains("out of range")), "{e_m1:?}");
+        assert!(verify_lir_for_emission(&l_m1).is_err());
+
+        // probe_m2 / probe_k2: fewer args (0 vs 1) -> rejected!
+        let l_m2 = make_perform_lir(0, vec![], vec![], i64v);
+        let e_m2 = verify_lir(&l_m2).expect_err("probe_m2 must be rejected");
+        assert!(e_m2.iter().any(|e| e.contains("arity mismatch")), "{e_m2:?}");
+        assert!(verify_lir_for_emission(&l_m2).is_err());
+
+        // probe_k_more_args: more args (2 vs 1) -> rejected!
+        let l_more = make_perform_lir(0, vec![V(2), V(3)], vec![i64v, i64v], i64v);
+        let e_more = verify_lir(&l_more).expect_err("probe_k_more_args must be rejected");
+        assert!(e_more.iter().any(|e| e.contains("arity mismatch")), "{e_more:?}");
+        assert!(verify_lir_for_emission(&l_more).is_err());
+
+        // Mismatched argument Rep (F64 vs I64) -> rejected!
+        let l_bad_ty = make_perform_lir(0, vec![V(2)], vec![f64v], i64v);
+        let e_ty = verify_lir(&l_bad_ty).expect_err("bad arg rep must be rejected");
+        assert!(e_ty.iter().any(|e| e.contains("type mismatch")), "{e_ty:?}");
+        assert!(verify_lir_for_emission(&l_bad_ty).is_err());
+
+        // Mismatched result Rep (F64 vs I64) -> rejected!
+        let mut s_main_f64 = Signature::normal(vec![ev], f64v);
+        s_main_f64.status = Status::ABORT;
+        let mut l_bad_res = make_perform_lir(0, vec![V(2)], vec![i64v], f64v);
+        l_bad_res.sigs[0] = s_main_f64;
+        let e_res = verify_lir(&l_bad_res).expect_err("bad res rep must be rejected");
+        assert!(e_res.iter().any(|e| e.contains("result type mismatch")), "{e_res:?}");
+        assert!(verify_lir_for_emission(&l_bad_res).is_err());
+    }
+
+    #[test]
+    fn fable_medium_verify_lir_nested_unique_and_extracted_child_soundness() {
+        let i64v = Val::copy(Rep::I64);
+        let r_cell = Val::owned(Rep::Ref(Layout(0)));
+        let b_cell = Val::borrowed(Rep::Ref(Layout(0)));
+        let k_cell = Val::owned(Rep::Token(Layout(0)));
+        let r_pair = Val::owned(Rep::Ref(Layout(1)));
+
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![i64v, i64v],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let pair_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![r_cell, i64v],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+
+        let mut s_uniq_pair = Signature::normal(vec![r_pair], Val::copy(Rep::Unit));
+        s_uniq_pair.unique_params.insert(0);
+        let s_nonuniq_pair = Signature::normal(vec![r_pair], Val::copy(Rep::Unit));
+        let mut s_fbip_cell = Signature::normal(vec![r_pair], r_cell);
+        s_fbip_cell.fbip = true;
+        s_fbip_cell.unique_params.insert(0);
+
+        let drop_pair_fun = |sig: Sig| Fun {
+            sig,
+            entry: B(0),
+            vals: vec![r_pair, Val::copy(Rep::Unit)],
+            blocks: vec![block(
+                &[0],
+                vec![
+                    inst(&[], Op::Drop(V(0))),
+                    inst(&[1], Op::Const(Literal::Unit)),
+                ],
+                Term::Return(V(1)),
+            )],
+        };
+
+        // probe_r1: Pack(Pair, [shared_cell, 5]) passed to unique_params: {0} MUST be rejected!
+        {
+            let mut l = Lir {
+                layouts: vec![cell_layout.clone(), pair_layout.clone()],
+                sigs: vec![
+                    Signature::normal(vec![], Val::copy(Rep::Unit)),
+                    s_uniq_pair.clone(),
+                ],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("take_uniq"), drop_pair_fun(Sig(1)));
+            l.funcs.insert(
+                sym("main"),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![i64v, i64v, r_cell, r_cell, r_pair, Val::copy(Rep::Unit)],
+                    blocks: vec![block(
+                        &[],
+                        vec![
+                            inst(&[0], Op::Const(Literal::I64(10))),
+                            inst(&[1], Op::Const(Literal::I64(20))),
+                            inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                            inst(&[3], Op::Dup(V(2))),
+                            inst(&[4], Op::Pack(Layout(1), vec![V(3), V(0)])),
+                            inst(&[5], Op::Call(Target::Direct(sym("take_uniq")), vec![V(4)])),
+                            inst(&[], Op::Drop(V(2))),
+                        ],
+                        Term::Return(V(5)),
+                    )],
+                },
+            );
+            let e = verify_lir(&l).expect_err("probe_r1 shared child must be rejected");
+            assert!(e.iter().any(|m| m.contains("call requires unique owner")), "{e:?}");
+        }
+
+        // probe_r2: Extract c = Dup(Field(p, 0)) then pass p to unique_params: {0} MUST be rejected!
+        {
+            let mut l = Lir {
+                layouts: vec![cell_layout.clone(), pair_layout.clone()],
+                sigs: vec![
+                    Signature::normal(vec![], Val::copy(Rep::Unit)),
+                    s_uniq_pair.clone(),
+                ],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("take_uniq"), drop_pair_fun(Sig(1)));
+            l.funcs.insert(
+                sym("main"),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![
+                        i64v,
+                        i64v,
+                        r_cell,
+                        r_pair,
+                        b_cell,
+                        r_cell,
+                        Val::copy(Rep::Unit),
+                    ],
+                    blocks: vec![block(
+                        &[],
+                        vec![
+                            inst(&[0], Op::Const(Literal::I64(10))),
+                            inst(&[1], Op::Const(Literal::I64(20))),
+                            inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                            inst(&[3], Op::Pack(Layout(1), vec![V(2), V(0)])),
+                            inst(&[4], Op::Field(V(3), 0)),
+                            inst(&[5], Op::Dup(V(4))),
+                            inst(&[6], Op::Call(Target::Direct(sym("take_uniq")), vec![V(3)])),
+                            inst(&[], Op::Drop(V(5))),
+                        ],
+                        Term::Return(V(6)),
+                    )],
+                },
+            );
+            let e = verify_lir(&l).expect_err("probe_r2 extracted child must be rejected");
+            assert!(e.iter().any(|m| m.contains("call requires unique owner")), "{e:?}");
+        }
+
+        // Passing parent to non-unique consume(p) MUST NOT promote extracted child c for @fbip(0) DropReuse!
+        {
+            let mut s_nonuniq_fbip = s_nonuniq_pair.clone();
+            s_nonuniq_fbip.fbip = true;
+            let mut l = Lir {
+                layouts: vec![cell_layout, pair_layout],
+                sigs: vec![s_fbip_cell, s_nonuniq_fbip],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("consume_pair"), drop_pair_fun(Sig(1)));
+            l.funcs.insert(
+                sym("bad_promote"),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![
+                        r_pair,
+                        b_cell,
+                        r_cell,
+                        Val::copy(Rep::Unit),
+                        i64v,
+                        i64v,
+                        k_cell,
+                        r_cell,
+                    ],
+                    blocks: vec![block(
+                        &[0],
+                        vec![
+                            inst(&[1], Op::Field(V(0), 0)),
+                            inst(&[2], Op::Dup(V(1))),
+                            inst(
+                                &[3],
+                                Op::Call(Target::Direct(sym("consume_pair")), vec![V(0)]),
+                            ),
+                            inst(&[4], Op::Field(V(2), 0)),
+                            inst(&[5], Op::Field(V(2), 1)),
+                            inst(&[6], Op::DropReuse(Layout(0), V(2))),
+                            inst(
+                                &[7],
+                                Op::AllocReuse(Layout(0), V(6), 0, vec![V(5), V(4)]),
+                            ),
+                        ],
+                        Term::Return(V(7)),
+                    )],
+                },
+            );
+            let e = verify_lir(&l)
+                .expect_err("extracted child must not be promoted when parent is passed to call");
+            assert!(
+                e.iter().any(|m| m.contains("nullable reuse token")),
+                "{e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fable_probe_m3b_clause_perform_before_prompt_take_and_unmasked_self_perform() {
+        let lbl = Label {
+            effect: sym("StateE"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let ev = Val::copy(Rep::Evidence);
+        let p = Val::copy(Rep::Prompt);
+        let i64v = Val::copy(Rep::I64);
+
+        let mut s_cl_ab = Signature::normal(vec![ev, p], i64v);
+        s_cl_ab.status = Status::ABORT;
+
+        // 1. probe_m3b: HandlerDesc clause with PromptTake performs on own label/evidence BEFORE PromptTake!
+        {
+            let cl_fun = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![ev, p, i64v, i64v, i64v],
+                blocks: vec![
+                    block(
+                        &[0, 1],
+                        vec![],
+                        Term::Perform {
+                            evidence: V(0),
+                            label: lbl.clone(),
+                            op_idx: 0,
+                            args: vec![],
+                            result: i64v,
+                            ok: (B(1), vec![]),
+                            abort: (B(2), vec![]),
+                        },
+                    ),
+                    block(
+                        &[2],
+                        vec![
+                            inst(&[3], Op::PromptTake(HandlerId(0), V(1))),
+                            inst(
+                                &[4],
+                                Op::PromptResume {
+                                    handler: HandlerId(0),
+                                    prompt: V(1),
+                                    value: V(2),
+                                    state: Some(V(3)),
+                                },
+                            ),
+                        ],
+                        Term::Return(V(4)),
+                    ),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            };
+            let mut l = Lir {
+                sigs: vec![s_cl_ab.clone()],
+                handlers: vec![HandlerDesc {
+                    label: lbl.clone(),
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_m3b")],
+                    state: Some(i64v),
+                }],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("clause_m3b"), cl_fun);
+            let e = verify_lir(&l).expect_err("probe_m3b perform before PromptTake MUST fail");
+            assert!(
+                e.iter().any(|m| m.contains("before PromptTake")),
+                "expected before-PromptTake error, got: {e:?}"
+            );
+        }
+
+        // 2. Stateless HandlerDesc clause performing on its OWN handler label without Mask -> REJECTED!
+        {
+            let cl_self = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![ev, p, i64v],
+                blocks: vec![
+                    block(
+                        &[0, 1],
+                        vec![],
+                        Term::Perform {
+                            evidence: V(0),
+                            label: lbl.clone(),
+                            op_idx: 0,
+                            args: vec![],
+                            result: i64v,
+                            ok: (B(1), vec![]),
+                            abort: (B(2), vec![]),
+                        },
+                    ),
+                    block(&[2], vec![], Term::Return(V(2))),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            };
+            let mut l = Lir {
+                sigs: vec![s_cl_ab.clone()],
+                handlers: vec![HandlerDesc {
+                    label: lbl.clone(),
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_self")],
+                    state: None,
+                }],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("clause_self"), cl_self);
+            let e = verify_lir(&l).expect_err("unmasked self-perform in clause MUST fail");
+            assert!(
+                e.iter().any(|m| m.contains("re-enters active prompt")),
+                "expected re-entrant clause error, got: {e:?}"
+            );
+        }
+
+        // 3. Clause performing AFTER PromptTake while prompt state slot is empty -> REJECTED!
+        {
+            let cl_empty = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![ev, p, i64v, i64v, i64v],
+                blocks: vec![
+                    block(
+                        &[0, 1],
+                        vec![inst(&[2], Op::PromptTake(HandlerId(0), V(1)))],
+                        Term::Perform {
+                            evidence: V(0),
+                            label: lbl.clone(),
+                            op_idx: 0,
+                            args: vec![],
+                            result: i64v,
+                            ok: (B(1), vec![]),
+                            abort: (B(2), vec![]),
+                        },
+                    ),
+                    block(
+                        &[3],
+                        vec![inst(
+                            &[4],
+                            Op::PromptResume {
+                                handler: HandlerId(0),
+                                prompt: V(1),
+                                value: V(3),
+                                state: Some(V(2)),
+                            },
+                        )],
+                        Term::Return(V(4)),
+                    ),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            };
+            let mut l = Lir {
+                sigs: vec![s_cl_ab],
+                handlers: vec![HandlerDesc {
+                    label: lbl,
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_empty")],
+                    state: Some(i64v),
+                }],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("clause_empty"), cl_empty);
+            let e = verify_lir(&l).expect_err("perform while prompt state slot empty MUST fail");
+            assert!(
+                e.iter()
+                    .any(|m| m.contains("while prompt state slot is empty")),
+                "expected empty-slot perform error, got: {e:?}"
+            );
+        }
+    }
+}

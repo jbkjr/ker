@@ -38,6 +38,14 @@ pub struct NativeOptions {
     pub stats: bool,
     /// Extra flags passed to the C compiler.
     pub extra_cflags: Vec<String>,
+    /// Build a shared library exporting `kt_export_<name>` entry points
+    /// (`ker build --shared`) instead of an executable. Wired in v0.2b
+    /// Wave 2b-3; until then [`compile_to_c`] rejects it.
+    pub shared: bool,
+    /// Also write a C header for the shared library's exports (`--emit-header`).
+    pub emit_header: Option<PathBuf>,
+    /// Also write a Python `ctypes` wrapper module (`--emit-python`).
+    pub emit_python: Option<PathBuf>,
 }
 
 impl Default for NativeOptions {
@@ -51,6 +59,9 @@ impl Default for NativeOptions {
             keep_c: false,
             stats: false,
             extra_cflags: Vec::new(),
+            shared: false,
+            emit_header: None,
+            emit_python: None,
         }
     }
 }
@@ -111,6 +122,9 @@ mod verify_ir;
 
 /// Translate a program to a single self-contained C11 translation unit.
 pub fn compile_to_c(program: &Program, opts: &NativeOptions) -> Result<String, NativeError> {
+    if opts.shared || opts.emit_header.is_some() || opts.emit_python.is_some() {
+        return Err(shared_export_unsupported());
+    }
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     if !program.core_impls.is_empty() {
         return Err(NativeError::new("E_NATIVE_UNSUPPORTED", "hand-written Eq/Ord/Show impls reached inside a container run on the reference evaluator only (`ker run FILE`)"));
@@ -118,6 +132,19 @@ pub fn compile_to_c(program: &Program, opts: &NativeOptions) -> Result<String, N
     let mut program = program.clone();
     strip_evidence(&mut program);
     translate(&program, opts)
+}
+
+/// The error for `--shared` / `--emit-header` / `--emit-python` until the
+/// v0.2b pipeline (core IR → MIR → LIR → C11 + `libkerrt.a`) is connected.
+/// The v0.1 back end only produces executables, and must never hand one back
+/// when a shared library was asked for.
+pub fn shared_export_unsupported() -> NativeError {
+    NativeError::new(
+        "E_NATIVE_UNSUPPORTED",
+        "shared-library export (`--shared`, `--emit-header`, `--emit-python`) is not available yet: \
+         v0.2b Wave 2b-3 wires it through core IR → MIR → LIR → C11 linked against libkerrt.a; \
+         nothing was written",
+    )
 }
 
 /// IR v2 `Mask`/`Dup` evidence wrappers are transparent to the v0.1 native
@@ -413,6 +440,28 @@ pub fn build_binary(
 mod tests {
     use super::*;
     use crate::core_ir::{Atom, IrExpr, IrRhs, LocalId};
+
+    /// Until Wave 2b-3, asking for a shared library (or its bindings) fails
+    /// loudly instead of silently producing an executable.
+    #[test]
+    fn shared_export_is_rejected_until_wave_2b3() {
+        let checked = crate::driver::check_str("lib.ker", "fn main() -> Unit ! {Console} {\n  println(\"hi\")\n}\n");
+        assert!(checked.ok(), "{}", checked.render());
+        let program = crate::lower::lower_program(&checked).unwrap();
+        let out = std::env::temp_dir().join(format!("ker-shared-guard-{}", std::process::id()));
+        for opts in [
+            NativeOptions { output: out.clone(), shared: true, ..NativeOptions::default() },
+            NativeOptions { output: out.clone(), emit_header: Some(out.with_extension("h")), ..NativeOptions::default() },
+            NativeOptions { output: out.clone(), emit_python: Some(out.with_extension("py")), ..NativeOptions::default() },
+        ] {
+            let e = compile_to_c(&program, &opts).unwrap_err();
+            assert_eq!(e.code, "E_NATIVE_UNSUPPORTED");
+            assert!(e.message.contains("Wave 2b-3"), "{}", e.message);
+            let e = build_binary(&program, &opts).unwrap_err();
+            assert_eq!(e.code, "E_NATIVE_UNSUPPORTED");
+            assert!(!out.exists(), "no binary may be produced");
+        }
+    }
 
     /// A straight-line function of any length compiles in bounded stack:
     /// the effect analysis, ownership lowering, ownership verification and

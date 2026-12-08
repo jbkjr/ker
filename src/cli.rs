@@ -44,7 +44,10 @@ commands:\n\
                                refuses programs with unfilled `?hole`s;\n\
                                --exact matches the whole name instead of a substring\n\
   build [-o PATH] [--opt <0-3>] [--no-reuse] [--asan] [--keep-c] [--stats] [--release] [--contracts=default|verify-proved] FILE\n\
-                               compile to a native executable (refuses programs with holes)\n\
+                               compile to a native executable (refuses programs with holes);\n\
+                               --shared [--emit-header PATH] [--emit-python PATH] (shared library\n\
+                               + C/Python bindings) is reserved for v0.2b and reports\n\
+                               E_NATIVE_UNSUPPORTED for now\n\
   repl                         interactive session: expressions, `let`, declarations, :help\n\
   check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE\n\
                                type- and effect-check (--strict rejects `?hole`s;\n\
@@ -156,7 +159,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "fmt" => (&["--check", "--write"], &[]),
         "iface" | "ir" | "repl" => (&[], &[]),
         "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release"], &["--out", "--opt", "--contracts"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python"]),
         "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter", "--contracts"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
@@ -221,6 +224,13 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let native_only: Vec<&str> = ["--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--asan", "--opt"].into_iter().filter(|f| opts.has(f) || opts.value(f).is_some()).collect();
         if !native_only.is_empty() {
             let _ = writeln!(err, "error: --eval runs the reference evaluator, so it cannot be combined with {}", native_only.join(", "));
+            return 2;
+        }
+    }
+    if cmd == "build" && !opts.has("--shared") {
+        let bindings: Vec<&str> = ["--emit-header", "--emit-python"].into_iter().filter(|f| opts.value(f).is_some()).collect();
+        if !bindings.is_empty() {
+            let _ = writeln!(err, "error: {} describes a shared library's exports, so it needs --shared", bindings.join(" and "));
             return 2;
         }
     }
@@ -803,7 +813,9 @@ fn collect_holes(c: &Checked, p: &Program) -> Vec<(String, u32, Span)> {
 
 fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(path) = opts.file(0) else { return usage(err) };
-    if p.entry.is_none() {
+    let shared = opts.has("--shared");
+    // A shared library exports functions; only an executable needs `main`.
+    if p.entry.is_none() && !shared {
         let _ = writeln!(err, "error: {} has no `main` function to build.\nhint: add `fn main() -> Unit ! {{Console}} {{ ... }}`, or use `ker test` to run its tests.", c.sources.get(c.entry).name);
         return 1;
     }
@@ -849,7 +861,18 @@ fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &m
             return 2;
         }
     }
-    let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), keep_c: opts.has("--keep-c"), stats: opts.has("--stats"), ..NativeOptions::default() };
+    let nopts = NativeOptions {
+        output,
+        opt_level: opt,
+        reuse: !opts.has("--no-reuse"),
+        sanitize: opts.has("--asan"),
+        keep_c: opts.has("--keep-c"),
+        stats: opts.has("--stats"),
+        shared,
+        emit_header: opts.value("--emit-header").map(PathBuf::from),
+        emit_python: opts.value("--emit-python").map(PathBuf::from),
+        ..NativeOptions::default()
+    };
     match native::build_binary(p, &nopts) {
         Ok(r) => {
             for w in &r.warnings {
@@ -860,6 +883,12 @@ fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &m
                 let _ = writeln!(out, "kept C source: {}", cpath.display());
             }
             0
+        }
+        Err(e) if shared => {
+            // Not `render_native_error`: its evaluator-fallback hint does not apply here.
+            let _ = writeln!(err, "error[{}]: {}", e.code, e.message);
+            let _ = writeln!(err, "hint: omit --shared (and --emit-header/--emit-python) to build an executable.");
+            native_exit(&e)
         }
         Err(e) => {
             let _ = write!(err, "{}", render_native_error(&e, c));

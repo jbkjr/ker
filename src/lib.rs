@@ -6,6 +6,8 @@
 //! ([`native`]). [`driver`] ties the stages together for tools.
 
 pub mod ast;
+pub mod bindgen;
+pub mod c_emit_v2;
 pub mod cli;
 pub mod contracts;
 pub mod core_ir;
@@ -21,8 +23,14 @@ pub mod ids;
 pub mod infer;
 pub mod json;
 pub mod lexer;
+pub mod lir;
+#[cfg(test)]
+mod lir_tests;
 pub mod lower;
+pub mod lower_lir;
+pub mod mir;
 pub mod native;
+pub mod native_rt;
 pub mod os_fs;
 pub mod parser;
 pub mod proptest;
@@ -33,3 +41,4 @@ pub mod span;
 pub mod tools;
 pub mod totality;
 pub mod types;
+pub mod verify_lir;

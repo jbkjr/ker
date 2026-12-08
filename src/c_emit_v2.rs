@@ -1,0 +1,8440 @@
+//! Ker v0.2b Verified LIR -> Strict C11 Emitter.
+//!
+//! Consumes ONLY verified, non-suspending LIR (enforced by calling
+//! `verify_lir_for_emission(lir)?` before any emission). Emits strict ISO C11
+//! compiling warning-free under:
+//!   `clang -std=c11 -O2 -Wall -Wextra -Werror -fstrict-aliasing -fsanitize=address,undefined`
+//!   `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wmisleading-indentation -fstrict-aliasing`
+
+use crate::lir::*;
+use crate::mir::{Instance, Label, Literal, Sym};
+use crate::verify_lir::verify_lir_for_emission;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+
+/// Emission target mode for generated C11.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EmitMode {
+    /// Standalone executable with a C `main()` invoking `entry`.
+    Exe { entry: Sym },
+    /// Shared library exporting C-ABI `kt_export_<name>` entry points via `kt_ctx_run`.
+    Shared,
+}
+
+/// Gate LIR through `verify_lir_for_emission` and emit a self-contained C11
+/// translation unit targeting `runtime_v2.h` / `runtime_v2.c`.
+pub fn emit_c11(lir: &Lir, exports: &[Sym], mode: EmitMode) -> Result<String, Vec<String>> {
+    // Mandatory verified-LIR gate (also rejects general suspension with E_NATIVE_UNSUPPORTED).
+    verify_lir_for_emission(lir)?;
+
+    let mut errors = Vec::new();
+    if let EmitMode::Exe { ref entry } = mode {
+        match lir.funcs.get(entry) {
+            None => errors.push(format!("unknown entry function {entry:?}")),
+            Some(fun) => {
+                let sig = &lir.sigs[fun.sig.index()];
+                if !sig.params.is_empty() {
+                    errors.push(format!(
+                        "Exe entry function {entry:?} must take 0 parameters, found {}",
+                        sig.params.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut export_names = Vec::with_capacity(exports.len());
+    let mut seen_export_names = BTreeSet::new();
+    for sym in exports {
+        let Some(fun) = lir.funcs.get(sym) else {
+            errors.push(format!("unknown exported function {sym:?}"));
+            continue;
+        };
+        let sig = &lir.sigs[fun.sig.index()];
+        // F4: Public C ABI adapters cannot verify context-local / non-foreign ownership
+        // preconditions with kt_unique() alone; reject unique_params exports explicitly.
+        if !sig.unique_params.is_empty() {
+            errors.push(format!(
+                "cannot export function {sym:?} with unique_params {:?} in C ABI export (kt_unique does not prove context-local ownership)",
+                sig.unique_params
+            ));
+        }
+        if sig.params.iter().any(|v| v.rep == Rep::Prompt) {
+            errors.push(format!(
+                "cannot export prompt-taking handler clause {sym:?} in C ABI export"
+            ));
+        }
+        match validate_export_suffix(sym) {
+            Ok(cname) => {
+                if !seen_export_names.insert(cname.clone()) {
+                    errors.push(format!("duplicate export symbol name `{cname}`"));
+                }
+                export_names.push((sym.clone(), cname));
+            }
+            Err(msg) => errors.push(msg),
+        }
+    }
+
+    // F8: Validate complete C11 identifier namespace for all external symbols.
+    let mut extern_cnames = BTreeMap::new();
+    let mut seen_extern_names = BTreeSet::new();
+    for sym in lir.externs.keys() {
+        match validate_extern_c_name(sym) {
+            Ok(cname) => {
+                if !seen_extern_names.insert(cname.clone()) {
+                    errors.push(format!("duplicate extern symbol name `{cname}`"));
+                }
+                extern_cnames.insert(sym.clone(), cname);
+            }
+            Err(msg) => errors.push(msg),
+        }
+    }
+
+    // Validate layout boxing compatibility (Pod/Dual boxed cells must satisfy align <= 64).
+    for (i, fun) in lir.funcs.values().enumerate() {
+        for block in &fun.blocks {
+            for (_, op, _) in &block.insts {
+                if let Op::Box(k, _) | Op::Unbox(k, _) = op {
+                    let d = &lir.layouts[k.index()];
+                    if d.kind != LayoutKind::Heap && d.align > 64 {
+                        errors.push(format!(
+                            "function #{i}: cannot box/unbox POD layout {} with align {} > 64",
+                            k.0, d.align
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let mut emitter = Emitter::new(lir, extern_cnames, export_names, mode);
+    emitter.emit_unit()?;
+    Ok(emitter.out)
+}
+
+/// Complete list of all 44 ISO/IEC 9899:2011 (C11) keywords (§6.4.1).
+const C11_KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Bool",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
+];
+
+/// Standard C11 / POSIX identifiers, macros, and library symbols reserved in the C namespace.
+const C_STDLIB_AND_MACRO_SYMBOLS: &[&str] = &[
+    // C11 standard macros, types, and convenience keywords
+    "BUFSIZ",
+    "EOF",
+    "FILENAME_MAX",
+    "FOPEN_MAX",
+    "L_tmpnam",
+    "TMP_MAX",
+    "NULL",
+    "RAND_MAX",
+    "CLOCKS_PER_SEC",
+    "TIME_UTC",
+    "NAN",
+    "INFINITY",
+    "DECIMAL_DIG",
+    "HUGE",
+    "HUGE_VAL",
+    "HUGE_VALF",
+    "HUGE_VALL",
+    "MAXFLOAT",
+    "true",
+    "false",
+    "bool",
+    "alignas",
+    "alignof",
+    "offsetof",
+    "noreturn",
+    "thread_local",
+    "static_assert",
+    "complex",
+    "imaginary",
+    "I",
+    "setjmp",
+    "longjmp",
+    "sigsetjmp",
+    "siglongjmp",
+    "jmp_buf",
+    "sigjmp_buf",
+    "alloca",
+    "stdin",
+    "stdout",
+    "stderr",
+    "errno",
+    "FILE",
+    "DIR",
+    "memory_order",
+    "atomic_flag",
+    "kill_dependency",
+    "math_errhandling",
+    "fpclassify",
+    "isfinite",
+    "isinf",
+    "isnan",
+    "isnormal",
+    "signbit",
+    "isgreater",
+    "isgreaterequal",
+    "isless",
+    "islessequal",
+    "islessgreater",
+    "isunordered",
+    // <stdio.h>
+    "remove",
+    "rename",
+    "tmpfile",
+    "tmpnam",
+    "fclose",
+    "fflush",
+    "fopen",
+    "freopen",
+    "setbuf",
+    "setvbuf",
+    "fprintf",
+    "fscanf",
+    "printf",
+    "scanf",
+    "snprintf",
+    "sprintf",
+    "sscanf",
+    "vfprintf",
+    "vfscanf",
+    "vprintf",
+    "vscanf",
+    "vsnprintf",
+    "vsprintf",
+    "vsscanf",
+    "fgetc",
+    "fgets",
+    "fputc",
+    "fputs",
+    "getc",
+    "getchar",
+    "putc",
+    "putchar",
+    "puts",
+    "ungetc",
+    "fread",
+    "fwrite",
+    "fgetpos",
+    "fseek",
+    "fsetpos",
+    "ftell",
+    "rewind",
+    "clearerr",
+    "feof",
+    "ferror",
+    "perror",
+    "fileno",
+    "fdopen",
+    "popen",
+    "pclose",
+    "dprintf",
+    "vdprintf",
+    "getline",
+    "getdelim",
+    "asprintf",
+    "vasprintf",
+    // <stdlib.h>
+    "atof",
+    "atoi",
+    "atol",
+    "atoll",
+    "strtod",
+    "strtof",
+    "strtold",
+    "strtol",
+    "strtoll",
+    "strtoul",
+    "strtoull",
+    "rand",
+    "srand",
+    "aligned_alloc",
+    "calloc",
+    "free",
+    "malloc",
+    "realloc",
+    "abort",
+    "atexit",
+    "at_quick_exit",
+    "exit",
+    "getenv",
+    "quick_exit",
+    "system",
+    "bsearch",
+    "qsort",
+    "abs",
+    "labs",
+    "llabs",
+    "div",
+    "ldiv",
+    "lldiv",
+    "mblen",
+    "mbtowc",
+    "wctomb",
+    "mbstowcs",
+    "wcstombs",
+    "posix_memalign",
+    "setenv",
+    "unsetenv",
+    "mkstemp",
+    "realpath",
+    // <string.h>
+    "memcpy",
+    "memmove",
+    "strcpy",
+    "strncpy",
+    "strcat",
+    "strncat",
+    "memcmp",
+    "strcmp",
+    "strcoll",
+    "strncmp",
+    "strxfrm",
+    "memchr",
+    "strchr",
+    "strcspn",
+    "strpbrk",
+    "strrchr",
+    "strspn",
+    "strstr",
+    "strtok",
+    "memset",
+    "strerror",
+    "strlen",
+    "strnlen",
+    "strdup",
+    "strndup",
+    "strtok_r",
+    "strerror_r",
+    "stpcpy",
+    "stpncpy",
+    "memccpy",
+    "bzero",
+    "bcopy",
+    "bcmp",
+    "index",
+    "rindex",
+    "ffs",
+    // <inttypes.h>
+    "imaxabs",
+    "imaxdiv",
+    "strtoimax",
+    "strtoumax",
+    "wcstoimax",
+    "wcstoumax",
+    // <math.h>
+    "acos",
+    "acosf",
+    "acosl",
+    "asin",
+    "asinf",
+    "asinl",
+    "atan",
+    "atanf",
+    "atanl",
+    "atan2",
+    "atan2f",
+    "atan2l",
+    "cos",
+    "cosf",
+    "cosl",
+    "sin",
+    "sinf",
+    "sinl",
+    "tan",
+    "tanf",
+    "tanl",
+    "acosh",
+    "acoshf",
+    "acoshl",
+    "asinh",
+    "asinhf",
+    "asinhl",
+    "atanh",
+    "atanhf",
+    "atanhl",
+    "cosh",
+    "coshf",
+    "coshl",
+    "sinh",
+    "sinhf",
+    "sinhl",
+    "tanh",
+    "tanhf",
+    "tanhl",
+    "exp",
+    "expf",
+    "expl",
+    "exp2",
+    "exp2f",
+    "exp2l",
+    "expm1",
+    "expm1f",
+    "expm1l",
+    "frexp",
+    "frexpf",
+    "frexpl",
+    "ilogb",
+    "ilogbf",
+    "ilogbl",
+    "ldexp",
+    "ldexpf",
+    "ldexpl",
+    "log",
+    "logf",
+    "logl",
+    "log10",
+    "log10f",
+    "log10l",
+    "log1p",
+    "log1pf",
+    "log1pl",
+    "log2",
+    "log2f",
+    "log2l",
+    "logb",
+    "logbf",
+    "logbl",
+    "modf",
+    "modff",
+    "modfl",
+    "scalbn",
+    "scalbnf",
+    "scalbnl",
+    "scalbln",
+    "scalblnf",
+    "scalblnl",
+    "cbrt",
+    "cbrtf",
+    "cbrtl",
+    "fabs",
+    "fabsf",
+    "fabsl",
+    "hypot",
+    "hypotf",
+    "hypotl",
+    "pow",
+    "powf",
+    "powl",
+    "sqrt",
+    "sqrtf",
+    "sqrtl",
+    "erf",
+    "erff",
+    "erfl",
+    "erfc",
+    "erfcf",
+    "erfcl",
+    "lgamma",
+    "lgammaf",
+    "lgammal",
+    "tgamma",
+    "tgammaf",
+    "tgammal",
+    "ceil",
+    "ceilf",
+    "ceill",
+    "floor",
+    "floorf",
+    "floorl",
+    "nearbyint",
+    "nearbyintf",
+    "nearbyintl",
+    "rint",
+    "rintf",
+    "rintl",
+    "lrint",
+    "lrintf",
+    "lrintl",
+    "llrint",
+    "llrintf",
+    "llrintl",
+    "round",
+    "roundf",
+    "roundl",
+    "lround",
+    "lroundf",
+    "lroundl",
+    "llround",
+    "llroundf",
+    "llroundl",
+    "trunc",
+    "truncf",
+    "truncl",
+    "fmod",
+    "fmodf",
+    "fmodl",
+    "remainder",
+    "remainderf",
+    "remainderl",
+    "remquo",
+    "remquof",
+    "remquol",
+    "copysign",
+    "copysignf",
+    "copysignl",
+    "nan",
+    "nanf",
+    "nanl",
+    "nextafter",
+    "nextafterf",
+    "nextafterl",
+    "nexttoward",
+    "nexttowardf",
+    "nexttowardl",
+    "fdim",
+    "fdimf",
+    "fdiml",
+    "fmax",
+    "fmaxf",
+    "fmaxl",
+    "fmin",
+    "fminf",
+    "fminl",
+    "fma",
+    "fmaf",
+    "fmal",
+    "j0",
+    "j1",
+    "jn",
+    "y0",
+    "y1",
+    "yn",
+    "gamma",
+    "signgam",
+    // <signal.h>, <time.h>, <unistd.h>, <fcntl.h>
+    "signal",
+    "raise",
+    "kill",
+    "time",
+    "clock",
+    "difftime",
+    "mktime",
+    "asctime",
+    "ctime",
+    "gmtime",
+    "localtime",
+    "strftime",
+    "timespec_get",
+    "nanosleep",
+    "sleep",
+    "usleep",
+    "read",
+    "write",
+    "open",
+    "close",
+    "lseek",
+    "pipe",
+    "dup",
+    "dup2",
+    "fork",
+    "execve",
+    "wait",
+    "waitpid",
+    "getpid",
+    "getppid",
+];
+
+const RESERVED_PREFIXES: &[&str] = &["kt_", "KT_", "K_", "Kt", "ker_", "Ker_", "KER_"];
+
+fn is_reserved_prefix(name: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn is_all_upper_or_digit_or_underscore(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Comprehensive C11 (§7.1.3 / §7.31) + POSIX reserved-namespace guard.
+fn is_reserved_c11_posix_name(name: &str) -> bool {
+    if C_STDLIB_AND_MACRO_SYMBOLS.contains(&name) {
+        return true;
+    }
+    // POSIX reserves all `*_t` typedef names (int*_t, uint*_t, size_t, ssize_t, ptrdiff_t, etc.).
+    if name.ends_with("_t") {
+        return true;
+    }
+    // Reject all-UPPERCASE identifiers containing `_` (C11/POSIX header macro namespace).
+    if name.contains('_')
+        && name.bytes().any(|b| b.is_ascii_uppercase())
+        && is_all_upper_or_digit_or_underscore(name)
+    {
+        return true;
+    }
+    const RESERVED_STD_PREFIXES: &[&str] = &[
+        "INT",
+        "UINT",
+        "PTRDIFF_",
+        "SIZE_",
+        "RSIZE_",
+        "SIG_",
+        "WCHAR_",
+        "WINT_",
+        "FLT_",
+        "DBL_",
+        "LDBL_",
+        "FP_",
+        "MATH_",
+        "HUGE_",
+        "CHAR_",
+        "SCHAR_",
+        "UCHAR_",
+        "SHRT_",
+        "USHRT_",
+        "LONG_",
+        "ULONG_",
+        "LLONG_",
+        "ULLONG_",
+        "MB_",
+        "LC_",
+        "FE_",
+        "ATOMIC_",
+        "MEMORY_ORDER_",
+        "PTHREAD_",
+        "O_",
+        "F_",
+        "S_",
+        "SEEK_",
+        "EXIT_",
+        "TIME_",
+        "L_",
+        "POSIX_",
+        "STDC_",
+        "va_",
+        "atomic_",
+        "memory_order",
+        "pthread_",
+        "cnd_",
+        "mtx_",
+        "thrd_",
+        "tss_",
+        "sched_",
+        "struct_",
+    ];
+    if RESERVED_STD_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return true;
+    }
+    // C11 §7.31.4 <inttypes.h>: PRI* and SCN* format-specifier macro families.
+    if let Some(rest) = name
+        .strip_prefix("PRI")
+        .or_else(|| name.strip_prefix("SCN"))
+    {
+        if rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        {
+            return true;
+        }
+    }
+    // C11 §7.31.7 <signal.h>: SIG[A-Z0-9_]* (SIGINT, SIGSEGV, SIGABRT, ...).
+    if let Some(rest) = name.strip_prefix("SIG") {
+        if is_all_upper_or_digit_or_underscore(rest) {
+            return true;
+        }
+    }
+    // C11 §7.31.3 <errno.h>: E[A-Z0-9]+ (EINVAL, ENOMEM, E2BIG, ...).
+    if let Some(rest) = name.strip_prefix('E') {
+        if !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // C11 §7.31.2 <ctype.h> & §7.31.14 <wctype.h>: `is` / `to` followed by lowercase letter.
+    // C11 §7.31.11 <stdlib.h> & §7.31.12 <string.h> & §7.31.13 <wchar.h>: `str`, `mem`, `wcs` + lowercase.
+    // C11 §7.31.8 <stdatomic.h>: `memory_` + lowercase.
+    const C11_LOWER_FAMILIES: &[&str] = &["is", "to", "str", "mem", "wcs", "memory_"];
+    for fam in C11_LOWER_FAMILIES {
+        if let Some(rest) = name.strip_prefix(fam) {
+            if rest.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    // C11 §7.31.1 <complex.h>: reserved complex math functions (`cerf`, `cerfc`, `cexp2`,
+    // `cexpm1`, `clog10`, `clog1p`, `clog2`, `clgamma`, `ctgamma`, plus `f`/`l` variants)
+    // and standard <complex.h> / <wchar.h> / <fenv.h> / <locale.h> / <signal.h> / <time.h> / <uchar.h> names.
+    const C11_COMPLEX_PREFIXES: &[&str] = &[
+        "cerf", "cexp", "clog", "clgamma", "ctgamma", "cabs", "cacos", "casin", "catan",
+        "ccos", "csin", "ctan", "cpow", "csqrt", "carg", "cimag", "conj", "cproj", "creal",
+    ];
+    for cp in C11_COMPLEX_PREFIXES {
+        if name == *cp
+            || name.strip_prefix(cp).is_some_and(|r| matches!(r, "f" | "l" | "c" | "cf" | "cl" | "h" | "hf" | "hl" | "2" | "2f" | "2l" | "m1" | "m1f" | "m1l" | "10" | "10f" | "10l" | "1p" | "1pf" | "1pl"))
+        {
+            return true;
+        }
+    }
+    const C11_EXTRA_STDLIB_SYMBOLS: &[&str] = &[
+        // <wchar.h> / <wctype.h>
+        "fwide", "fwprintf", "fwscanf", "swprintf", "swscanf", "vfwprintf", "vfwscanf",
+        "vswprintf", "vswscanf", "vwprintf", "vwscanf", "wprintf", "wscanf",
+        "fgetwc", "fgetws", "fputwc", "fputws", "getwc", "getwchar", "putwc", "putwchar",
+        "ungetwc", "btowc", "wctob", "mbsinit", "mbrlen", "mbrtowc", "wcrtomb",
+        "mbsrtowcs", "wcsrtombs", "wmemchr", "wmemcmp", "wmemcpy", "wmemmove", "wmemset",
+        "wctrans", "wctype",
+        // <fenv.h>
+        "feclearexcept", "fegetexceptflag", "feraiseexcept", "fesetexceptflag",
+        "fetestexcept", "fegetround", "fesetround", "fegetenv", "feholdexcept",
+        "fesetenv", "feupdateenv",
+        // <locale.h> / <signal.h> / <time.h> / <uchar.h> / <stdlib.h> / <threads.h>
+        "setlocale", "localeconv", "signal", "raise", "clock", "difftime", "mktime", "time",
+        "asctime", "ctime", "gmtime", "localtime", "strftime", "timespec_get",
+        "mbrtoc16", "c16rtomb", "mbrtoc32", "c32rtomb", "quick_exit", "at_quick_exit",
+        "aligned_alloc", "call_once", "mblen", "mbtowc", "wctomb", "mbstowcs", "wcstombs",
+        "bsearch", "qsort", "div", "ldiv", "lldiv", "abs", "labs", "llabs", "rand", "srand",
+        "getenv", "system", "atexit", "atof", "atoi", "atol", "atoll",
+        // <stdio.h> additions
+        "remove", "rename", "tmpfile", "tmpnam", "fclose", "fflush", "fopen", "freopen",
+        "setbuf", "setvbuf", "fprintf", "fscanf", "printf", "scanf", "snprintf", "sprintf",
+        "sscanf", "vfprintf", "vfscanf", "vprintf", "vscanf", "vsnprintf", "vsprintf",
+        "vsscanf", "fgetc", "fgets", "fputc", "fputs", "getc", "getchar", "putc", "putchar",
+        "puts", "ungetc", "fread", "fwrite", "fgetpos", "fseek", "fsetpos", "ftell",
+        "rewind", "clearerr", "feof", "ferror", "perror",
+    ];
+    if C11_EXTRA_STDLIB_SYMBOLS.contains(&name) {
+        return true;
+    }
+    false
+}
+
+fn raw_symbol_name(sym: &Sym) -> String {
+    let mut s = sym.2.path.join("_");
+    if sym.2.disambiguator != 0 {
+        let _ = write!(s, "_{}", sym.2.disambiguator);
+    }
+    s
+}
+
+fn validate_c11_ident_base(kind: &str, sym: &Sym, name: &str) -> Result<(), String> {
+    if sym.2.path.is_empty() || sym.2.path.iter().any(|s| s.is_empty()) || name.is_empty() {
+        return Err(format!("{kind} symbol {sym:?} produces empty C identifier"));
+    }
+    if name.starts_with('_') {
+        return Err(format!(
+            "{kind} symbol `{name}` uses reserved leading `_` C11 identifier"
+        ));
+    }
+    if name.contains("__") {
+        return Err(format!(
+            "{kind} symbol `{name}` contains reserved `__` sequence"
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(format!(
+            "{kind} symbol `{name}` is not a valid ASCII C11 identifier"
+        ));
+    }
+    if C11_KEYWORDS.contains(&name) {
+        return Err(format!(
+            "{kind} symbol `{name}` conflicts with C11 keyword"
+        ));
+    }
+    if name == "main" {
+        return Err(format!(
+            "{kind} symbol `main` conflicts with C entry point"
+        ));
+    }
+    if is_reserved_prefix(name) {
+        return Err(format!(
+            "{kind} symbol `{name}` uses reserved runtime/emitter prefix"
+        ));
+    }
+    if is_reserved_c11_posix_name(name) {
+        return Err(format!(
+            "{kind} symbol `{name}` conflicts with C11/POSIX reserved header namespace"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_extern_c_name(sym: &Sym) -> Result<String, String> {
+    let name = raw_symbol_name(sym);
+    validate_c11_ident_base("extern", sym, &name)?;
+    Ok(name)
+}
+
+fn validate_export_suffix(sym: &Sym) -> Result<String, String> {
+    let name = raw_symbol_name(sym);
+    validate_c11_ident_base("export", sym, &name)?;
+    Ok(name)
+}
+
+/// Sanitize an internal function suffix for `kt_fn_{idx}_{short}` so it NEVER
+/// produces `__`, leading `_`, or non-ASCII characters.
+fn sanitize_internal_suffix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = true; // also strips leading '_'
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push_str("fn");
+    }
+    out
+}
+
+fn size_align(lir: &Lir, r: Rep) -> (u32, u32) {
+    match r {
+        Rep::Unit => (0, 1),
+        Rep::Bool | Rep::U8 => (1, 1),
+        Rep::I32 | Rep::F32 => (4, 4),
+        Rep::I64
+        | Rep::F64
+        | Rep::Ref(_)
+        | Rep::Evidence
+        | Rep::Prompt
+        | Rep::Token(_)
+        | Rep::FnPtr(_) => (8, 8),
+        Rep::Erased => (16, 8),
+        Rep::Pod(k) => {
+            let d = &lir.layouts[k.index()];
+            (d.size, d.align)
+        }
+    }
+}
+
+fn is_zst(lir: &Lir, r: Rep) -> bool {
+    size_align(lir, r).0 == 0
+}
+
+struct FinSite {
+    id: usize,
+    target: Target,
+    args: Vec<V>,
+}
+
+struct Emitter<'a> {
+    lir: &'a Lir,
+    mode: EmitMode,
+    out: String,
+    fn_names: BTreeMap<Sym, (usize, String)>,
+    extern_names: BTreeMap<Sym, String>,
+    exports: Vec<(Sym, String)>,
+    label_keys: BTreeMap<Label, u64>,
+    scoped_labels: BTreeSet<Label>,
+    cyclic_sigs: BTreeSet<Sig>,
+    sig_order: Vec<Sig>,
+    pod_order: Vec<Layout>,
+    immortal_singletons: BTreeSet<(Layout, u16)>,
+    tape_posts: BTreeSet<Sym>,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(
+        lir: &'a Lir,
+        extern_names: BTreeMap<Sym, String>,
+        exports: Vec<(Sym, String)>,
+        mode: EmitMode,
+    ) -> Self {
+        let mut fn_names = BTreeMap::new();
+        for (idx, sym) in lir.funcs.keys().enumerate() {
+            let short = sym
+                .2
+                .path
+                .last()
+                .map(|s| sanitize_internal_suffix(s))
+                .unwrap_or_else(|| "fn".to_string());
+            let cname = format!("kt_fn_{idx}_{short}");
+            fn_names.insert(sym.clone(), (idx, cname));
+        }
+
+        // Track scoped labels (dynamic runtime label keys with bit 63 set) separately from
+        // ambient labels (static injective interned keys starting at 1, bit 63 always 0).
+        let mut scoped_labels = BTreeSet::new();
+        for h in &lir.handlers {
+            if h.scoped_instance || matches!(h.label.instance, Instance::Skolem(_)) {
+                scoped_labels.insert(h.label.clone());
+            }
+        }
+        let mut label_keys = BTreeMap::new();
+        let mut next_label_key = 1u64;
+        for h in &lir.handlers {
+            if !scoped_labels.contains(&h.label) && !label_keys.contains_key(&h.label) {
+                label_keys.insert(h.label.clone(), next_label_key);
+                next_label_key += 1;
+            }
+        }
+        let mut immortal_singletons = BTreeSet::new();
+        let mut tape_posts = BTreeSet::new();
+        for fun in lir.funcs.values() {
+            for block in &fun.blocks {
+                for (_, op, _) in &block.insts {
+                    match op {
+                        Op::Mask(_, lbl) | Op::DupEvidence(_, lbl) => {
+                            if matches!(lbl.instance, Instance::Skolem(_)) {
+                                scoped_labels.insert(lbl.clone());
+                            } else if !scoped_labels.contains(lbl)
+                                && !label_keys.contains_key(lbl)
+                            {
+                                label_keys.insert(lbl.clone(), next_label_key);
+                                next_label_key += 1;
+                            }
+                        }
+                        Op::AllocTag(k, tag, fields) if fields.is_empty() => {
+                            immortal_singletons.insert((*k, *tag));
+                        }
+                        Op::TapePush { post, .. } => {
+                            tape_posts.insert(post.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Term::Perform { label, .. } = &block.end.0 {
+                    if matches!(label.instance, Instance::Skolem(_)) {
+                        scoped_labels.insert(label.clone());
+                    } else if !scoped_labels.contains(label) && !label_keys.contains_key(label) {
+                        label_keys.insert(label.clone(), next_label_key);
+                        next_label_key += 1;
+                    }
+                }
+            }
+        }
+
+        let (sig_order, cyclic_sigs) = compute_sig_order(lir);
+        let pod_order = compute_pod_order(lir);
+
+        Self {
+            lir,
+            mode,
+            out: String::with_capacity(8192),
+            fn_names,
+            extern_names,
+            exports,
+            label_keys,
+            scoped_labels,
+            cyclic_sigs,
+            sig_order,
+            pod_order,
+            immortal_singletons,
+            tape_posts,
+        }
+    }
+
+    fn c_type(&self, rep: Rep) -> String {
+        match rep {
+            Rep::Unit | Rep::U8 | Rep::Bool => "uint8_t".to_string(),
+            Rep::I64 => "int64_t".to_string(),
+            Rep::F64 => "double".to_string(),
+            Rep::I32 => "int32_t".to_string(),
+            Rep::F32 => "float".to_string(),
+            Rep::Pod(l) => format!("KtPod_{}", l.0),
+            Rep::Ref(_) | Rep::Token(_) => "KtHeader *".to_string(),
+            Rep::Erased => "KtValue".to_string(),
+            Rep::Evidence => "KtEvidence".to_string(),
+            Rep::Prompt => "KtPrompt *".to_string(),
+            Rep::FnPtr(s) => format!("KtFn_{}", s.0),
+        }
+    }
+
+    fn zero_expr(&self, rep: Rep) -> String {
+        match rep {
+            Rep::Unit | Rep::U8 | Rep::Bool => "(uint8_t)0".to_string(),
+            Rep::I64 => "INT64_C(0)".to_string(),
+            Rep::I32 => "INT32_C(0)".to_string(),
+            Rep::F64 => "0.0".to_string(),
+            Rep::F32 => "0.0f".to_string(),
+            Rep::Pod(l) => format!("(KtPod_{}){{0}}", l.0),
+            Rep::Ref(_) | Rep::Token(_) | Rep::Prompt => "NULL".to_string(),
+            Rep::Evidence => "(KtEvidence)NULL".to_string(),
+            Rep::Erased => "kt_unit()".to_string(),
+            Rep::FnPtr(s) => {
+                if self.cyclic_sigs.contains(&s) {
+                    format!("(KtFn_{}){{NULL}}", s.0)
+                } else {
+                    "NULL".to_string()
+                }
+            }
+        }
+    }
+
+    fn c_const_literal(&self, lit: &Literal) -> Result<String, Vec<String>> {
+        Ok(match lit {
+            Literal::Unit => "(uint8_t)0".to_string(),
+            Literal::I64(v) => {
+                if *v == i64::MIN {
+                    "INT64_MIN".to_string()
+                } else {
+                    format!("INT64_C({v})")
+                }
+            }
+            Literal::I32(v) => {
+                if *v == i32::MIN {
+                    "INT32_MIN".to_string()
+                } else {
+                    format!("INT32_C({v})")
+                }
+            }
+            Literal::F64(bits) => format!("kt_f64_from_bits(UINT64_C(0x{bits:016x}))"),
+            Literal::F32(bits) => format!("kt_f32_from_bits(UINT32_C(0x{bits:08x}))"),
+            Literal::U8(b) => format!("(uint8_t){b}U"),
+            Literal::Bool(b) => format!("(uint8_t){}U", if *b { 1 } else { 0 }),
+            Literal::String(_) | Literal::Bytes(_) => {
+                return Err(vec![
+                    "non-scalar literal requires explicit allocation".to_string()
+                ]);
+            }
+        })
+    }
+
+    fn emit_unit(&mut self) -> Result<(), Vec<String>> {
+        self.emit_preamble();
+        self.emit_pod_forward_decls();
+        self.emit_sig_typedefs();
+        self.emit_layouts();
+        self.emit_immortal_singletons();
+        self.emit_image_table();
+        self.emit_extern_decls();
+        self.emit_fn_forward_decls();
+        self.emit_tape_post_trampolines()?;
+        self.emit_handler_clauses()?;
+        self.emit_all_functions()?;
+        self.emit_exports();
+        if let EmitMode::Exe { entry } = self.mode.clone() {
+            self.emit_exe_main(&entry);
+        }
+        Ok(())
+    }
+
+    fn emit_preamble(&mut self) {
+        self.out.push_str(
+r#"/* Generated by Ker v0.2b LIR -> C11 emitter (c_emit_v2.rs). */
+#include "runtime_v2.h"
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__clang__) || defined(__GNUC__)
+#define KT_MAYBE_UNUSED __attribute__((unused))
+#define KT_LIKELY(x) __builtin_expect(!!(x), 1)
+#define KT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KT_MAYBE_UNUSED
+#define KT_LIKELY(x) (x)
+#define KT_UNLIKELY(x) (x)
+#endif
+
+_Static_assert(KT_D_BUILTIN_COUNT == 10, "builtin descriptor count mismatch");
+_Static_assert(sizeof(void (*)(void)) <= sizeof(uint64_t), "fnptr ABI");
+
+KT_MAYBE_UNUSED static inline double kt_f64_from_bits(uint64_t kt_bits) {
+    double kt_d;
+    memcpy(&kt_d, &kt_bits, sizeof(kt_d));
+    return kt_d;
+}
+
+KT_MAYBE_UNUSED static inline float kt_f32_from_bits(uint32_t kt_bits) {
+    float kt_f;
+    memcpy(&kt_f, &kt_bits, sizeof(kt_f));
+    return kt_f;
+}
+
+KT_MAYBE_UNUSED static inline float kt_f64_to_f32_checked(KtCtx *kt_ctx, double kt_d) {
+    if (isnan(kt_d) || isinf(kt_d)) {
+        return (float)kt_d;
+    }
+    if (KT_UNLIKELY(kt_d > (double)FLT_MAX || kt_d < -(double)FLT_MAX)) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, 0U, "f32 clause argument out of range");
+    }
+    return (float)kt_d;
+}
+
+KT_MAYBE_UNUSED static inline int64_t kt_checked_add_i64(KtCtx *kt_ctx, int64_t kt_a, int64_t kt_b, uint32_t kt_span) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(KER_FORCE_PORTABLE_OVERFLOW)
+    int64_t kt_r = 0;
+    if (KT_UNLIKELY(__builtin_add_overflow(kt_a, kt_b, &kt_r))) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 add overflow");
+    }
+    return kt_r;
+#else
+    if ((kt_b > 0 && kt_a > INT64_MAX - kt_b) || (kt_b < 0 && kt_a < INT64_MIN - kt_b)) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 add overflow");
+    }
+    return kt_a + kt_b;
+#endif
+}
+
+KT_MAYBE_UNUSED static inline int64_t kt_checked_sub_i64(KtCtx *kt_ctx, int64_t kt_a, int64_t kt_b, uint32_t kt_span) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(KER_FORCE_PORTABLE_OVERFLOW)
+    int64_t kt_r = 0;
+    if (KT_UNLIKELY(__builtin_sub_overflow(kt_a, kt_b, &kt_r))) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 sub overflow");
+    }
+    return kt_r;
+#else
+    if ((kt_b < 0 && kt_a > INT64_MAX + kt_b) || (kt_b > 0 && kt_a < INT64_MIN + kt_b)) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 sub overflow");
+    }
+    return kt_a - kt_b;
+#endif
+}
+
+KT_MAYBE_UNUSED static inline int64_t kt_checked_mul_i64(KtCtx *kt_ctx, int64_t kt_a, int64_t kt_b, uint32_t kt_span) {
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(KER_FORCE_PORTABLE_OVERFLOW)
+    int64_t kt_r = 0;
+    if (KT_UNLIKELY(__builtin_mul_overflow(kt_a, kt_b, &kt_r))) {
+        kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 mul overflow");
+    }
+    return kt_r;
+#else
+    if (kt_a > 0) {
+        if (kt_b > 0) {
+            if (kt_a > INT64_MAX / kt_b) {
+                kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 mul overflow");
+            }
+        } else if (kt_b < 0) {
+            if (kt_b < INT64_MIN / kt_a) {
+                kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 mul overflow");
+            }
+        }
+    } else if (kt_a < 0) {
+        if (kt_b > 0) {
+            if (kt_a < INT64_MIN / kt_b) {
+                kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 mul overflow");
+            }
+        } else if (kt_b < 0) {
+            if (kt_b < INT64_MAX / kt_a) {
+                kt_trap(kt_ctx, KT_ERR_OVERFLOW, kt_span, "i64 mul overflow");
+            }
+        }
+    }
+    return kt_a * kt_b;
+#endif
+}
+
+/* Immortal (rc=0) unit abort packet for zero-allocation ABORT_UNIT primitive. */
+KT_MAYBE_UNUSED static KtCons kt_unit_abort_packet = {
+    .h = { .desc_id = KT_D_CONS, .tag = 0, .flags = 0 },
+    .tail = NULL,
+    .head = 0
+};
+
+KT_MAYBE_UNUSED static inline uint8_t kt_prim_abort_unit(KtCtx *kt_ctx, uint32_t kt_span) {
+    if (!kt_ctx->prompts) {
+        kt_trap(kt_ctx, KT_ERR_INVALID, kt_span, "abort without active prompt");
+    }
+    kt_abort_set(kt_ctx, kt_ctx->prompts, 0U, &kt_unit_abort_packet.h);
+    return (uint8_t)0;
+}
+
+"#,
+        );
+    }
+
+    fn emit_pod_forward_decls(&mut self) {
+        let mut any = false;
+        for (i, d) in self.lir.layouts.iter().enumerate() {
+            if d.kind != LayoutKind::Heap {
+                let _ = writeln!(self.out, "typedef struct KtPod_{i}_s KtPod_{i};");
+                any = true;
+            }
+        }
+        if any {
+            self.out.push('\n');
+        }
+    }
+
+    fn emit_sig_typedefs(&mut self) {
+        if self.lir.sigs.is_empty() {
+            return;
+        }
+        // Forward-declare struct wrappers for any cyclic function pointer signatures.
+        for &sig_id in &self.cyclic_sigs {
+            let _ = writeln!(
+                self.out,
+                "typedef struct KtFn_{0}_s KtFn_{0};",
+                sig_id.0
+            );
+        }
+        // Emit acyclic typedefs in topological order.
+        for &sig_id in &self.sig_order {
+            if self.cyclic_sigs.contains(&sig_id) {
+                continue;
+            }
+            let sig = &self.lir.sigs[sig_id.index()];
+            let ret = self.c_type(sig.result.rep);
+            let mut params = String::from("KtCtx *");
+            for p in &sig.params {
+                let _ = write!(params, ", {}", self.c_type(p.rep));
+            }
+            let _ = writeln!(
+                self.out,
+                "typedef {ret} (*KtFn_{0})({params});",
+                sig_id.0
+            );
+        }
+        // Emit cyclic struct definitions now that all forward names exist.
+        for &sig_id in &self.cyclic_sigs {
+            let sig = &self.lir.sigs[sig_id.index()];
+            let ret = self.c_type(sig.result.rep);
+            let mut params = String::from("KtCtx *");
+            for p in &sig.params {
+                let _ = write!(params, ", {}", self.c_type(p.rep));
+            }
+            let _ = writeln!(
+                self.out,
+                "struct KtFn_{0}_s {{ {ret} (*fn)({params}); }};",
+                sig_id.0
+            );
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_layouts(&mut self) {
+        // 1. Emit Pod & Dual structs in topological dependency order.
+        let pod_order = self.pod_order.clone();
+        for layout in pod_order {
+            let i = layout.0;
+            let d = &self.lir.layouts[layout.index()];
+            match d.kind {
+                LayoutKind::Dual => {
+                    let _ = writeln!(
+                        self.out,
+                        "struct KtPod_{i}_s {{\n\
+                         \x20   double primal;\n\
+                         \x20   double tangent;\n\
+                         }};\n\
+                         _Static_assert(sizeof(KtPod_{i}) == 16 && _Alignof(KtPod_{i}) == 8, \"Dual layout {i} ABI\");\n\
+                         _Static_assert(offsetof(KtPod_{i}, primal) == 0 && offsetof(KtPod_{i}, tangent) == 8, \"Dual layout {i} offsets\");\n"
+                    );
+                }
+                LayoutKind::Pod => {
+                    if d.size == 0 {
+                        let _ = writeln!(
+                            self.out,
+                            "struct KtPod_{i}_s {{\n\
+                             \x20   uint8_t _zst;\n\
+                             }};\n"
+                        );
+                    } else {
+                        let _ = writeln!(self.out, "struct KtPod_{i}_s {{");
+                        let mut cursor = 0u32;
+                        let mut first = true;
+                        let mut field_asserts = Vec::new();
+                        for (fidx, (val, &off)) in d.fields.iter().zip(&d.offsets).enumerate() {
+                            let (fsz, _) = size_align(self.lir, val.rep);
+                            if fsz == 0 {
+                                continue;
+                            }
+                            if off > cursor {
+                                let pad = off - cursor;
+                                if first {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "    _Alignas({}) uint8_t _pad_{fidx}[{pad}];",
+                                        d.align
+                                    );
+                                    first = false;
+                                } else {
+                                    let _ = writeln!(self.out, "    uint8_t _pad_{fidx}[{pad}];");
+                                }
+                            }
+                            let cty = self.c_type(val.rep);
+                            if first {
+                                let _ = writeln!(
+                                    self.out,
+                                    "    _Alignas({}) {cty} f{fidx};",
+                                    d.align
+                                );
+                                first = false;
+                            } else {
+                                let _ = writeln!(self.out, "    {cty} f{fidx};");
+                            }
+                            field_asserts.push((fidx, off));
+                            cursor = off + fsz;
+                        }
+                        if cursor < d.size {
+                            let pad = d.size - cursor;
+                            if first {
+                                let _ = writeln!(
+                                    self.out,
+                                    "    _Alignas({}) uint8_t _pad_tail[{pad}];",
+                                    d.align
+                                );
+                            } else {
+                                let _ = writeln!(self.out, "    uint8_t _pad_tail[{pad}];");
+                            }
+                        }
+                        let _ = writeln!(self.out, "}};");
+                        let _ = writeln!(
+                            self.out,
+                            "_Static_assert(sizeof(KtPod_{i}) == {} && _Alignof(KtPod_{i}) == {}, \"Pod layout {i} ABI\");",
+                            d.size, d.align
+                        );
+                        for (fidx, off) in field_asserts {
+                            let _ = writeln!(
+                                self.out,
+                                "_Static_assert(offsetof(KtPod_{i}, f{fidx}) == {off}, \"Pod layout {i} f{fidx}\");"
+                            );
+                        }
+                        self.out.push('\n');
+                    }
+                }
+                LayoutKind::Heap => {}
+            }
+
+            // Boxed carrier struct + ISO C11 helper for Pod/Dual so Op::Box/Op::Unbox/GuardDescriptor work seamlessly.
+            if d.kind != LayoutKind::Heap && d.align <= 64 {
+                let desc_id = image_descriptor_id(layout).unwrap();
+                let single_tag = *d.tags.iter().next().unwrap();
+                let _ = writeln!(
+                    self.out,
+                    "typedef struct {{\n\
+                     \x20   KtHeader h;\n\
+                     \x20   KtPod_{i} payload;\n\
+                     }} KtBox_{i};\n\
+                     _Static_assert(offsetof(KtBox_{i}, h) == 0 && _Alignof(KtBox_{i}) <= 64, \"Box layout {i} ABI\");\n\
+                     _Static_assert(sizeof(KtBox_{i}) <= UINT32_MAX, \"Box layout {i} size fits u32\");\n\
+                     KT_MAYBE_UNUSED static inline KtValue kt_box_pod_{i}(KtCtx *kt_ctx, KtPod_{i} kt_val) {{\n\
+                     \x20   KtHeader *kt_b = kt_alloc(kt_ctx, {desc_id}U, {single_tag}U);\n\
+                     \x20   ((KtBox_{i} *)kt_b)->payload = kt_val;\n\
+                     \x20   return kt_ref(kt_b);\n\
+                     }}\n"
+                );
+            }
+        }
+
+        // 2. Emit Heap structs (`KtHeader h;` + contiguous strong `KtHeader *` fields + payload).
+        for (idx, d) in self.lir.layouts.iter().enumerate() {
+            if d.kind != LayoutKind::Heap {
+                continue;
+            }
+            let _ = writeln!(self.out, "typedef struct {{");
+            let _ = writeln!(self.out, "    _Alignas({}) KtHeader h;", d.align);
+            let mut cursor = 16u32;
+            let mut field_asserts = Vec::new();
+            for (fidx, (val, &off)) in d.fields.iter().zip(&d.offsets).enumerate() {
+                let (fsz, _) = size_align(self.lir, val.rep);
+                if fsz == 0 {
+                    continue;
+                }
+                if off > cursor {
+                    let pad = off - cursor;
+                    let _ = writeln!(self.out, "    uint8_t _pad_{fidx}[{pad}];");
+                }
+                let cty = self.c_type(val.rep);
+                let _ = writeln!(self.out, "    {cty} f{fidx};");
+                field_asserts.push((fidx, off));
+                cursor = off + fsz;
+            }
+            if cursor < d.size {
+                let pad = d.size - cursor;
+                let _ = writeln!(self.out, "    uint8_t _pad_tail[{pad}];");
+            }
+            let _ = writeln!(self.out, "}} KtHeap_{idx};");
+            let _ = writeln!(
+                self.out,
+                "_Static_assert(sizeof(KtHeap_{idx}) == {} && _Alignof(KtHeap_{idx}) == {}, \"Heap layout {idx} ABI\");",
+                d.size, d.align
+            );
+            let _ = writeln!(
+                self.out,
+                "_Static_assert(offsetof(KtHeap_{idx}, h) == 0, \"Heap layout {idx} header\");"
+            );
+            for (fidx, off) in field_asserts {
+                let _ = writeln!(
+                    self.out,
+                    "_Static_assert(offsetof(KtHeap_{idx}, f{fidx}) == {off}, \"Heap layout {idx} f{fidx}\");"
+                );
+            }
+            self.out.push('\n');
+        }
+    }
+
+    fn emit_image_table(&mut self) {
+        let n = self.lir.layouts.len();
+        let _ = writeln!(
+            self.out,
+            "static const KtTypeDesc kt_user_descs[KT_D_BUILTIN_COUNT + {n}] = {{"
+        );
+        for _ in 0..BUILTIN_DESCRIPTOR_COUNT {
+            self.out.push_str("    { 0U, 0U, 0U, 0U },\n");
+        }
+        for (i, d) in self.lir.layouts.iter().enumerate() {
+            match d.kind {
+                LayoutKind::Heap => {
+                    let nstrong = d
+                        .fields
+                        .iter()
+                        .filter(|v| matches!(v.rep, Rep::Ref(_)))
+                        .count();
+                    let _ = writeln!(
+                        self.out,
+                        "    {{ (uint32_t)sizeof(KtHeap_{i}), (uint32_t)_Alignof(KtHeap_{i}), {nstrong}U, KT_SCAN_FIXED }}, /* Layout({i}) desc_id={} */",
+                        image_descriptor_id(Layout(i as u32)).unwrap()
+                    );
+                }
+                LayoutKind::Pod | LayoutKind::Dual => {
+                    if d.align <= 64 {
+                        let _ = writeln!(
+                            self.out,
+                            "    {{ (uint32_t)sizeof(KtBox_{i}), (uint32_t)_Alignof(KtBox_{i}), 0U, KT_SCAN_FIXED }}, /* Boxed Layout({i}) desc_id={} */",
+                            image_descriptor_id(Layout(i as u32)).unwrap()
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "    {{ 0U, 0U, 0U, 0U }}, /* Unboxable Pod Layout({i}) */"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            "}};\n\
+             static const KtImage kt_image = {{\n\
+             \x20   kt_user_descs,\n\
+             \x20   (uint32_t)(KT_D_BUILTIN_COUNT + {n})\n\
+             }};\n\
+             \n\
+             KT_MAYBE_UNUSED static void kt_ensure_image(KtCtx *kt_ctx) {{\n\
+             \x20   if (kt_ctx->image == NULL) {{\n\
+             \x20       kt_ctx_set_image(kt_ctx, &kt_image);\n\
+             \x20   }} else if (kt_ctx->image != &kt_image) {{\n\
+             \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"context bound to different image\");\n\
+             \x20   }}\n\
+             }}\n"
+        );
+    }
+
+    fn emit_extern_decls(&mut self) {
+        if self.lir.externs.is_empty() {
+            return;
+        }
+        for (sym, sig_id) in &self.lir.externs {
+            let cname = &self.extern_names[sym];
+            let sig = &self.lir.sigs[sig_id.index()];
+            let ret = self.c_type(sig.result.rep);
+            let mut params = String::from("KtCtx *");
+            for p in &sig.params {
+                let _ = write!(params, ", {}", self.c_type(p.rep));
+            }
+            let _ = writeln!(self.out, "extern {ret} {cname}({params});");
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_fn_forward_decls(&mut self) {
+        for (sym, fun) in &self.lir.funcs {
+            let (_, cname) = &self.fn_names[sym];
+            let sig = &self.lir.sigs[fun.sig.index()];
+            let ret = self.c_type(sig.result.rep);
+            let mut params = String::from("KtCtx *kt_ctx");
+            for (i, p) in sig.params.iter().enumerate() {
+                let _ = write!(params, ", {} kt_p_{i}", self.c_type(p.rep));
+            }
+            let _ = writeln!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params});");
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_immortal_singletons(&mut self) {
+        if self.immortal_singletons.is_empty() {
+            return;
+        }
+        let singletons: Vec<(Layout, u16)> = self.immortal_singletons.iter().copied().collect();
+        for (layout, tag) in singletons {
+            let desc_id = image_descriptor_id(layout).unwrap();
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static KtHeap_{0} kt_immortal_{0}_{tag} = {{\n\
+                 \x20   .h = {{ .desc_id = {desc_id}U, .tag = {tag}U, .flags = 0 }}\n\
+                 }};",
+                layout.0
+            );
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_tape_post_trampolines(&mut self) -> Result<(), Vec<String>> {
+        if self.tape_posts.is_empty() {
+            return Ok(());
+        }
+        let posts: Vec<Sym> = self.tape_posts.iter().cloned().collect();
+        for sym in posts {
+            let (fn_idx, callee_name) = self.fn_names[&sym].clone();
+            let fun = &self.lir.funcs[&sym];
+            let sig = &self.lir.sigs[fun.sig.index()];
+            let n_caps = sig.params.len() - 1;
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static KtValue kt_post_tramp_{fn_idx}(KtCtx *kt_ctx, KtValue kt_ans, KtValue *kt_caps, size_t kt_n) {{\n\
+                 \x20   (void)kt_ctx; (void)kt_caps; (void)kt_n;\n\
+                 \x20   if (KT_UNLIKELY(kt_n != (size_t){n_caps}U)) {{\n\
+                 \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"tape capture arity mismatch\");\n\
+                 \x20   }}"
+            );
+            let ans_rep = sig.params[0].rep;
+            self.emit_kt_value_guard(ans_rep, "kt_ans", "tape answer type/descriptor mismatch")?;
+            if n_caps > 0 {
+                self.out.push_str(
+                    "    if (KT_UNLIKELY(kt_caps == NULL)) {\n\
+                     \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"tape missing captures\");\n\
+                     \x20   }\n",
+                );
+                for (ci, pval) in sig.params[1..].iter().enumerate() {
+                    self.emit_kt_value_guard(
+                        pval.rep,
+                        &format!("kt_caps[{ci}]"),
+                        "tape capture type/descriptor mismatch",
+                    )?;
+                }
+            }
+            let mut call_args = vec!["kt_ctx".to_string()];
+            let ans_cty = self.c_type(ans_rep);
+            self.emit_consuming_unpack(&ans_cty, "kt_pa_0", ans_rep, "kt_ans", "    ")?;
+            call_args.push("kt_pa_0".to_string());
+            for (ci, pval) in sig.params[1..].iter().enumerate() {
+                let cty = self.c_type(pval.rep);
+                let var = format!("kt_pa_{}", ci + 1);
+                let src = format!("kt_caps[{ci}]");
+                self.emit_consuming_unpack(&cty, &var, pval.rep, &src, "    ")?;
+                call_args.push(var);
+            }
+            let ret_cty = self.c_type(sig.result.rep);
+            let _ = writeln!(
+                self.out,
+                "    {ret_cty} kt_pres = {callee_name}({});",
+                call_args.join(", ")
+            );
+            let packed = self.pack_kt_value_expr(sig.result.rep, "kt_pres")?;
+            let _ = writeln!(self.out, "    return {packed};\n}}\n");
+        }
+        Ok(())
+    }
+
+    fn emit_consuming_unpack(
+        &mut self,
+        cty: &str,
+        dst_var: &str,
+        rep: Rep,
+        val_expr: &str,
+        indent: &str,
+    ) -> Result<(), Vec<String>> {
+        if let Rep::Pod(l) = rep {
+            let _ = writeln!(
+                self.out,
+                "{indent}{cty} {dst_var} = ((const KtBox_{0} *)(({val_expr}).u.p))->payload;\n\
+                 {indent}kt_drop(kt_ctx, ({val_expr}).u.p);",
+                l.0
+            );
+        } else {
+            let expr = self.unpack_kt_value_expr(rep, val_expr, true)?;
+            let _ = writeln!(self.out, "{indent}{cty} {dst_var} = {expr};");
+        }
+        Ok(())
+    }
+
+    fn emit_kt_value_guard(
+        &mut self,
+        rep: Rep,
+        val_expr: &str,
+        err_msg: &str,
+    ) -> Result<(), Vec<String>> {
+        let cond = match rep {
+            Rep::Unit => format!("({val_expr}).tag != KT_UNIT"),
+            Rep::I64 | Rep::Bool => format!("({val_expr}).tag != KT_INT"),
+            Rep::I32 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < INT32_MIN || ({val_expr}).u.i > INT32_MAX"
+            ),
+            Rep::U8 => format!(
+                "({val_expr}).tag != KT_INT || ({val_expr}).u.i < 0 || ({val_expr}).u.i > 255"
+            ),
+            Rep::F64 | Rep::F32 => format!("({val_expr}).tag != KT_FLOAT"),
+            Rep::Ref(l) | Rep::Pod(l) => {
+                let desc_id = image_descriptor_id(l).unwrap();
+                format!(
+                    "({val_expr}).tag != KT_REF || ({val_expr}).u.p == NULL || ({val_expr}).u.p->desc_id != {desc_id}U"
+                )
+            }
+            Rep::Erased => format!("({val_expr}).tag > KT_REF"),
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+                return Err(vec![format!(
+                    "representation {rep:?} cannot be unpacked from KtValue"
+                )]);
+            }
+        };
+        let _ = writeln!(
+            self.out,
+            "    if (KT_UNLIKELY({cond})) {{\n\
+             \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"{err_msg}\");\n\
+             \x20   }}"
+        );
+        if rep == Rep::F32 {
+            let _ = writeln!(
+                self.out,
+                "    (void)kt_f64_to_f32_checked(kt_ctx, ({val_expr}).u.f);"
+            );
+        }
+        Ok(())
+    }
+
+    fn emit_handler_clauses(&mut self) -> Result<(), Vec<String>> {
+        for (hid, h) in self.lir.handlers.iter().enumerate() {
+            if h.clauses.is_empty() {
+                continue;
+            }
+            let has_state = h.state.is_some();
+            let mut clause_fns = Vec::with_capacity(h.clauses.len());
+            for (ci, sym) in h.clauses.iter().enumerate() {
+                let fun = &self.lir.funcs[sym];
+                let sig = &self.lir.sigs[fun.sig.index()];
+                let callee_name = self.fn_names[sym].1.clone();
+                let wrap_name = format!("kt_clause_{hid}_{ci}");
+                let _ = writeln!(
+                    self.out,
+                    "KT_MAYBE_UNUSED static void {wrap_name}(KtCtx *kt_ctx, KtEvidence kt_ev, KtPrompt *kt_prompt, const KtValue *kt_args, KtValue *kt_state, KtValue *kt_out) {{"
+                );
+                self.out.push_str(
+                    "    (void)kt_ctx; (void)kt_ev; (void)kt_prompt; (void)kt_args; (void)kt_state; (void)kt_out;\n",
+                );
+
+                // Direct-prompt v0.2b clause ABI: fn(Evidence, Prompt, args...) -> Res
+                // Clause itself manages kt_prompt_take / kt_prompt_resume / kt_tape_push / kt_abort_set.
+                if sig.params.get(1) == Some(&Val::copy(Rep::Prompt)) {
+                    self.out.push_str(
+                        "    if (KT_UNLIKELY(kt_prompt == NULL)) {\n\
+                         \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"prompt clause missing prompt\");\n\
+                         \x20   }\n",
+                    );
+                    let arg_count = sig.params.len() - 2;
+                    if arg_count > 0 {
+                        self.out.push_str(
+                            "    if (KT_UNLIKELY(kt_args == NULL)) {\n\
+                             \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"clause missing args\");\n\
+                             \x20   }\n",
+                        );
+                        for (arg_idx, pval) in sig.params[2..].iter().enumerate() {
+                            self.emit_kt_value_guard(
+                                pval.rep,
+                                &format!("kt_args[{arg_idx}]"),
+                                "clause argument type/descriptor mismatch",
+                            )?;
+                        }
+                    }
+                    self.out.push_str("    KtEvidence kt_clause_ev = kt_prompt->outer_evidence;
+");
+                    let mut call_args = vec!["kt_ctx".to_string(), "kt_clause_ev".to_string(), "kt_prompt".to_string()];
+                    for (arg_idx, pval) in sig.params[2..].iter().enumerate() {
+                        let pi = 2 + arg_idx;
+                        let arg_expr = format!("kt_args[{arg_idx}]");
+                        if pval.mode == Mode::Owned {
+                            let _ = writeln!(self.out, "    kt_value_retain(kt_ctx, {arg_expr});");
+                        }
+                        let cty = self.c_type(pval.rep);
+                        let unpack = self.unpack_kt_value_expr(
+                            pval.rep,
+                            &arg_expr,
+                            pval.mode == Mode::Owned,
+                        )?;
+                        let _ = writeln!(self.out, "    {cty} kt_a_{pi} = {unpack};");
+                        call_args.push(format!("kt_a_{pi}"));
+                    }
+                    let ret_ty = self.c_type(sig.result.rep);
+                    let _ = writeln!(
+                        self.out,
+                        "    {ret_ty} kt_res = {callee_name}({});",
+                        call_args.join(", ")
+                    );
+                    let packed = self.pack_kt_value_expr(sig.result.rep, "kt_res")?;
+                    self.out.push_str(
+                        "    if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n\
+                         \x20       if (kt_out != NULL) {\n",
+                    );
+                    let _ = writeln!(self.out, "            *kt_out = {packed};");
+                    self.out.push_str("        } else {\n");
+                    if sig.result.mode == Mode::Owned {
+                        match sig.result.rep {
+                            Rep::Ref(_) => {
+                                self.out.push_str("            kt_drop(kt_ctx, kt_res);\n");
+                            }
+                            Rep::Erased => {
+                                self.out.push_str("            kt_value_drop(kt_ctx, kt_res);\n");
+                            }
+                            _ => {
+                                self.out.push_str("            (void)kt_res;\n");
+                            }
+                        }
+                    } else {
+                        self.out.push_str("            (void)kt_res;\n");
+                    }
+                    self.out.push_str("        }\n    }\n}\n");
+                    clause_fns.push(wrap_name);
+                    continue;
+                }
+
+                // F6: Read handler state WITHOUT clearing `kt_prompt->occupied` prior to
+                // invoking the clause, so any trap/longjmp inside a finalizer boundary leaves
+                // any surviving outer prompt completely intact (`occupied == 1`, valid state_slot).
+                let arg_start = if has_state {
+                    self.out.push_str(
+                        "    KtValue kt_st_val = kt_unit();\n\
+                         \x20   int kt_from_prompt = 0;\n\
+                         \x20   if (kt_state != NULL) {\n\
+                         \x20       kt_st_val = *kt_state;\n\
+                         \x20   } else if (kt_prompt != NULL) {\n\
+                         \x20       if (KT_UNLIKELY(!kt_prompt->occupied)) {\n\
+                         \x20           kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"empty state\");\n\
+                         \x20       }\n\
+                         \x20       kt_st_val = kt_prompt->state_slot;\n\
+                         \x20       kt_from_prompt = 1;\n\
+                         \x20   } else {\n\
+                         \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"stateful clause requires state or prompt\");\n\
+                         \x20   }\n",
+                    );
+                    let st_param = sig.params[1];
+                    self.emit_kt_value_guard(
+                        st_param.rep,
+                        "kt_st_val",
+                        "clause state type/descriptor mismatch",
+                    )?;
+                    2usize
+                } else {
+                    1usize
+                };
+
+                // Validate operation args (including F32 finite range) before retaining any owned parameters.
+                let arg_count = sig.params.len() - arg_start;
+                if arg_count > 0 {
+                    self.out.push_str(
+                        "    if (KT_UNLIKELY(kt_args == NULL)) {\n\
+                         \x20       kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"clause missing args\");\n\
+                         \x20   }\n",
+                    );
+                    for (arg_idx, pval) in sig.params[arg_start..].iter().enumerate() {
+                        self.emit_kt_value_guard(
+                            pval.rep,
+                            &format!("kt_args[{arg_idx}]"),
+                            "clause argument type/descriptor mismatch",
+                        )?;
+                    }
+                }
+
+                // Unpack verified parameters with ownership-preserving retains for Owned params.
+                let mut call_args = vec!["kt_ctx".to_string()];
+                // Param 0: Evidence (always use prompt's saved outer_evidence when prompt is active)
+                let ev_ty = self.c_type(sig.params[0].rep);
+                let _ = writeln!(
+                    self.out,
+                    "    {ev_ty} kt_a_0 = (kt_prompt != NULL) ? kt_prompt->outer_evidence : kt_ev;"
+                );
+                call_args.push("kt_a_0".to_string());
+
+                // Param 1 (when stateful): state
+                if has_state {
+                    let st_param = sig.params[1];
+                    if st_param.mode == Mode::Owned {
+                        self.out.push_str("    kt_value_retain(kt_ctx, kt_st_val);\n");
+                    }
+                    let cty = self.c_type(st_param.rep);
+                    let unpack = self.unpack_kt_value_expr(
+                        st_param.rep,
+                        "kt_st_val",
+                        st_param.mode == Mode::Owned,
+                    )?;
+                    let _ = writeln!(self.out, "    {cty} kt_a_1 = {unpack};");
+                    call_args.push("kt_a_1".to_string());
+                }
+
+                // Remaining params: operation arguments from `kt_args[0..]`
+                for (arg_idx, pval) in sig.params[arg_start..].iter().enumerate() {
+                    let pi = arg_start + arg_idx;
+                    let arg_expr = format!("kt_args[{arg_idx}]");
+                    if pval.mode == Mode::Owned {
+                        let _ = writeln!(self.out, "    kt_value_retain(kt_ctx, {arg_expr});");
+                    }
+                    let cty = self.c_type(pval.rep);
+                    let unpack =
+                        self.unpack_kt_value_expr(pval.rep, &arg_expr, pval.mode == Mode::Owned)?;
+                    let _ = writeln!(self.out, "    {cty} kt_a_{pi} = {unpack};");
+                    call_args.push(format!("kt_a_{pi}"));
+                }
+
+                let ret_ty = self.c_type(sig.result.rep);
+                let _ = writeln!(
+                    self.out,
+                    "    {ret_ty} kt_res = {callee_name}({});",
+                    call_args.join(", ")
+                );
+                let packed = self.pack_kt_value_expr(sig.result.rep, "kt_res")?;
+                self.out.push_str(
+                    "    if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.out.push_str("        if (kt_out != NULL) {\n");
+                let _ = writeln!(self.out, "            KtValue kt_out_val = {packed};");
+                if has_state {
+                    self.out.push_str(
+                        "            if (kt_from_prompt) {\n\
+                         \x20               KtValue kt_cur_st = kt_prompt_take(kt_ctx, kt_prompt);\n\
+                         \x20               kt_prompt_resume(kt_ctx, kt_prompt, kt_out_val, kt_cur_st, kt_out);\n\
+                         \x20           } else {\n\
+                         \x20               *kt_out = kt_out_val;\n\
+                         \x20           }\n",
+                    );
+                } else {
+                    self.out.push_str("            *kt_out = kt_out_val;\n");
+                }
+                self.out.push_str("        } else {\n");
+                if sig.result.mode == Mode::Owned {
+                    match sig.result.rep {
+                        Rep::Ref(_) => {
+                            self.out.push_str("            kt_drop(kt_ctx, kt_res);\n");
+                        }
+                        Rep::Erased => {
+                            self.out.push_str("            kt_value_drop(kt_ctx, kt_res);\n");
+                        }
+                        _ => {
+                            self.out.push_str("            (void)kt_res;\n");
+                        }
+                    }
+                } else {
+                    self.out.push_str("            (void)kt_res;\n");
+                }
+                if has_state {
+                    self.out.push_str(
+                        "            if (kt_from_prompt) {\n\
+                         \x20               KtValue kt_cur_st = kt_prompt_take(kt_ctx, kt_prompt);\n\
+                         \x20               KtValue kt_discard = kt_unit();\n\
+                         \x20               kt_prompt_resume(kt_ctx, kt_prompt, kt_unit(), kt_cur_st, &kt_discard);\n\
+                         \x20           }\n",
+                    );
+                }
+                self.out.push_str("        }\n");
+                self.out.push_str("    }\n");
+                self.out.push_str("}\n");
+                clause_fns.push(wrap_name);
+            }
+            let _ = writeln!(
+                self.out,
+                "KT_MAYBE_UNUSED static const KtClause kt_clauses_{hid}[{}] = {{ {} }};\n",
+                clause_fns.len(),
+                clause_fns.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    fn pack_kt_value_expr(&self, rep: Rep, expr: &str) -> Result<String, Vec<String>> {
+        Ok(match rep {
+            Rep::Unit => format!("((void)({expr}), kt_unit())"),
+            Rep::I64 => format!("kt_int({expr})"),
+            Rep::I32 | Rep::U8 | Rep::Bool => format!("kt_int((int64_t)({expr}))"),
+            Rep::F64 => format!("kt_float({expr})"),
+            Rep::F32 => format!("kt_float((double)({expr}))"),
+            Rep::Ref(_) => format!("kt_ref({expr})"),
+            Rep::Erased => expr.to_string(),
+            Rep::Pod(l) => {
+                let d = &self.lir.layouts[l.index()];
+                if d.align > 64 {
+                    return Err(vec![format!(
+                        "cannot pack Pod layout {} with align {} > 64 into KtValue",
+                        l.0, d.align
+                    )]);
+                }
+                format!("kt_box_pod_{}(kt_ctx, {expr})", l.0)
+            }
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+                return Err(vec![format!(
+                    "representation {rep:?} cannot be packed into KtValue"
+                )]);
+            }
+        })
+    }
+
+    fn unpack_kt_value_expr(
+        &self,
+        rep: Rep,
+        val_expr: &str,
+        owned: bool,
+    ) -> Result<String, Vec<String>> {
+        Ok(match rep {
+            Rep::Unit => "(uint8_t)0".to_string(),
+            Rep::I64 => format!("({val_expr}).u.i"),
+            Rep::I32 => format!("(int32_t)({val_expr}).u.i"),
+            Rep::U8 => format!("(uint8_t)({val_expr}).u.i"),
+            Rep::Bool => format!("(uint8_t)(({val_expr}).u.i != 0)"),
+            Rep::F64 => format!("({val_expr}).u.f"),
+            Rep::F32 => format!("kt_f64_to_f32_checked(kt_ctx, ({val_expr}).u.f)"),
+            Rep::Ref(_) => format!("({val_expr}).u.p"),
+            Rep::Erased => val_expr.to_string(),
+            Rep::Pod(l) => {
+                let _ = owned;
+                format!("((const KtBox_{} *)(({val_expr}).u.p))->payload", l.0)
+            }
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) | Rep::FnPtr(_) => {
+                return Err(vec![format!(
+                    "representation {rep:?} cannot be unpacked from KtValue"
+                )]);
+            }
+        })
+    }
+
+    fn emit_all_functions(&mut self) -> Result<(), Vec<String>> {
+        let syms: Vec<Sym> = self.lir.funcs.keys().cloned().collect();
+        for sym in syms {
+            self.emit_function(&sym)?;
+        }
+        Ok(())
+    }
+
+    fn emit_function(&mut self, sym: &Sym) -> Result<(), Vec<String>> {
+        let fun = &self.lir.funcs[sym];
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let (fn_idx, cname) = self.fn_names[sym].clone();
+
+        // Collect all ArmFinally sites in this function so we can emit capture structs & trampolines first.
+        let mut fin_sites = Vec::new();
+        let mut fin_prompts = BTreeSet::new();
+        let mut arm_site_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        for (bi, block) in fun.blocks.iter().enumerate() {
+            for (ii, (_, op, _)) in block.insts.iter().enumerate() {
+                if let Op::ArmFinally(prompt, target, args) = op {
+                    let id = fin_sites.len();
+                    fin_prompts.insert(*prompt);
+                    arm_site_map.insert((bi, ii), id);
+                    fin_sites.push(FinSite {
+                        id,
+                        target: target.clone(),
+                        args: args.clone(),
+                    });
+                }
+            }
+        }
+
+        // Emit finalizer capture structs & trampoline functions at file scope.
+        for site in &fin_sites {
+            let env_ty = format!("KtFinEnv_{fn_idx}_{}", site.id);
+            let tramp_fn = format!("kt_fin_tramp_{fn_idx}_{}", site.id);
+            let _ = writeln!(self.out, "typedef struct {{");
+            let mut has_fields = false;
+            if let Target::Indirect(_, callee_sig) = site.target {
+                let _ = writeln!(self.out, "    KtFn_{} callee;", callee_sig.0);
+                has_fields = true;
+            }
+            for (ai, arg) in site.args.iter().enumerate() {
+                let cty = self.c_type(fun.vals[arg.index()].rep);
+                let _ = writeln!(self.out, "    {cty} a{ai};");
+                has_fields = true;
+            }
+            if !has_fields {
+                self.out.push_str("    uint8_t _dummy;\n");
+            }
+            let _ = writeln!(self.out, "}} {env_ty};");
+
+            let _ = writeln!(
+                self.out,
+                "static void {tramp_fn}(KtCtx *kt_ctx, void *kt_raw_env) {{\n\
+                 \x20   {env_ty} *kt_env = ({env_ty} *)kt_raw_env;\n\
+                 \x20   (void)kt_ctx;\n\
+                 \x20   (void)kt_env;"
+            );
+            let arg_exprs: Vec<String> = (0..site.args.len())
+                .map(|ai| format!("kt_env->a{ai}"))
+                .collect();
+            let call_expr = self.emit_call_expr_with_args(
+                &site.target,
+                &arg_exprs,
+                Some("kt_env->callee"),
+                0,
+            )?;
+            let _ = writeln!(self.out, "    (void)({call_expr});\n}}\n");
+        }
+
+        // Function signature.
+        let ret = self.c_type(sig.result.rep);
+        let entry_block = &fun.blocks[fun.entry.index()];
+        let mut params = String::from("KtCtx *kt_ctx");
+        let mut entry_param_set = BTreeSet::new();
+        for &pv in &entry_block.params {
+            entry_param_set.insert(pv);
+            let cty = self.c_type(fun.vals[pv.index()].rep);
+            let _ = write!(params, ", {cty} kt_v_{}", pv.0);
+        }
+        let _ = writeln!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params}) {{");
+        self.out.push_str("    (void)kt_ctx;\n");
+
+        // Silence unused parameter warnings for entry params.
+        for &pv in &entry_block.params {
+            let _ = writeln!(self.out, "    (void)kt_v_{};", pv.0);
+        }
+
+        // Collect all NEW_PROMPT defs and Mask/DupEvidence defs for stack storage.
+        let mut prompt_storage_vars = BTreeSet::new();
+        let mut ev_frame_vars = BTreeSet::new();
+        for block in &fun.blocks {
+            for (outs, op, _) in &block.insts {
+                match op {
+                    Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => {
+                        if let Some(&v) = outs.first() {
+                            prompt_storage_vars.insert(v);
+                        }
+                    }
+                    Op::Mask(..) | Op::DupEvidence(..) => {
+                        if let Some(&v) = outs.first() {
+                            ev_frame_vars.insert(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Declare all non-entry SSA locals with zero initialization (prevents -Wmaybe-uninitialized).
+        for (vi, val) in fun.vals.iter().enumerate() {
+            let v = V(vi as u32);
+            if entry_param_set.contains(&v) {
+                continue;
+            }
+            let cty = self.c_type(val.rep);
+            let zero = self.zero_expr(val.rep);
+            let _ = writeln!(self.out, "    {cty} kt_v_{vi} = {zero};");
+            let _ = writeln!(self.out, "    (void)kt_v_{vi};");
+        }
+
+        // Declare stack KtPrompt and KtEvFrame storage slots at function scope.
+        for pv in &prompt_storage_vars {
+            let _ = writeln!(self.out, "    KtPrompt kt_p_{};", pv.0);
+        }
+        for ev in &ev_frame_vars {
+            let _ = writeln!(
+                self.out,
+                "    KtEvFrame kt_ev_{0} = {{ NULL, UINT64_C(0), INT64_C(0), UINT64_C(0) }};\n    (void)kt_ev_{0};",
+                ev.0
+            );
+        }
+
+        // Declare finalizer dispatch slots and stack environments.
+        for &fp in &fin_prompts {
+            let _ = writeln!(self.out, "    KtEntry kt_fin_fn_{} = NULL;", fp.0);
+            let _ = writeln!(self.out, "    void *kt_fin_arg_{} = NULL;", fp.0);
+        }
+        for site in &fin_sites {
+            let _ = writeln!(
+                self.out,
+                "    KtFinEnv_{fn_idx}_{0} kt_fin_env_{0};",
+                site.id
+            );
+        }
+
+        let block_prompts = compute_block_prompts(fun);
+
+        // Emit entry block first (no label, since verify_lir guarantees 0 predecessors -> avoids -Wunused-label).
+        self.emit_block(
+            fun,
+            fn_idx,
+            fun.entry.index(),
+            &arm_site_map,
+            &fin_prompts,
+            &block_prompts[fun.entry.index()],
+            false,
+        )?;
+
+        // Emit all remaining blocks with labels.
+        for bi in 0..fun.blocks.len() {
+            if bi == fun.entry.index() {
+                continue;
+            }
+            self.emit_block(
+                fun,
+                fn_idx,
+                bi,
+                &arm_site_map,
+                &fin_prompts,
+                &block_prompts[bi],
+                true,
+            )?;
+        }
+
+        self.out.push_str("}\n\n");
+        Ok(())
+    }
+
+    /// F2: Immediately unwind all remaining active prompts in this function in LIFO order
+    /// (running each armed outer language finalizer under `kt_finalizer_run` and popping its
+    /// prompt) without executing ANY intervening user code, delivering the first deferred trap
+    /// via `kt_finalizer_finish` as soon as the prompt stack empties outside any finalizer boundary.
+    fn emit_deferred_trap_unwind(
+        &mut self,
+        fun: &Fun,
+        active_prompts: &[(V, HandlerId)],
+        fin_prompts: &BTreeSet<V>,
+        indent: &str,
+    ) {
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let z = self.zero_expr(sig.result.rep);
+        let _ = writeln!(
+            self.out,
+            "{indent}if (kt_ctx->status == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
+             {indent}    kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
+             {indent}}}\n\
+             {indent}kt_ctx->abort = (KtAbort){{0}};\n\
+             {indent}kt_ctx->status = K_TRAP;"
+        );
+        for &(pv, _) in active_prompts.iter().rev() {
+            if fin_prompts.contains(&pv) {
+                let _ = writeln!(
+                    self.out,
+                    "{indent}{{\n\
+                     {indent}    KtEntry kt_uf = kt_fin_fn_{0};\n\
+                     {indent}    void *kt_ua = kt_fin_arg_{0};\n\
+                     {indent}    kt_fin_fn_{0} = NULL;\n\
+                     {indent}    kt_fin_arg_{0} = NULL;\n\
+                     {indent}    if (kt_uf) {{\n\
+                     {indent}        kt_ctx->status = K_OK;\n\
+                     {indent}        kt_ctx->abort = (KtAbort){{0}};\n\
+                     {indent}        (void)kt_finalizer_run(kt_ctx, kt_uf, kt_ua);\n\
+                     {indent}        if (!kt_ctx->poisoned) {{\n\
+                     {indent}            if (kt_ctx->status == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
+                     {indent}                kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
+                     {indent}            }}\n\
+                     {indent}            kt_ctx->abort = (KtAbort){{0}};\n\
+                     {indent}            kt_ctx->status = K_TRAP;\n\
+                     {indent}        }}\n\
+                     {indent}    }}\n\
+                     {indent}}}",
+                    pv.0
+                );
+            }
+            let _ = writeln!(
+                self.out,
+                "{indent}if (!kt_ctx->poisoned) {{\n\
+                 {indent}    kt_prompt_pop(kt_ctx, kt_v_{0});\n\
+                 {indent}}}",
+                pv.0
+            );
+        }
+        let _ = writeln!(
+            self.out,
+            "{indent}if (!kt_ctx->poisoned && kt_ctx->prompts == NULL && kt_ctx->finalizer_boundary == NULL && kt_ctx->finalizer_trapped) {{\n\
+             {indent}    kt_finalizer_finish(kt_ctx);\n\
+             {indent}}}\n\
+             {indent}return {z};"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_block(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        bi: usize,
+        arm_site_map: &BTreeMap<(usize, usize), usize>,
+        fin_prompts: &BTreeSet<V>,
+        entry_prompts: &[(V, HandlerId)],
+        emit_label: bool,
+    ) -> Result<(), Vec<String>> {
+        let block = &fun.blocks[bi];
+        if emit_label {
+            let _ = writeln!(self.out, "kt_bb_{bi}: ;");
+        }
+        let mut active_prompts = entry_prompts.to_vec();
+        for (ii, (outs, op, span)) in block.insts.iter().enumerate() {
+            self.emit_op(
+                fun,
+                fn_idx,
+                bi,
+                ii,
+                outs,
+                op,
+                span.0,
+                arm_site_map,
+                fin_prompts,
+                &mut active_prompts,
+            )?;
+        }
+        self.emit_term(fun, &block.end.0, block.end.1 .0, &active_prompts, fin_prompts)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_op(
+        &mut self,
+        fun: &Fun,
+        fn_idx: usize,
+        bi: usize,
+        ii: usize,
+        outs: &[V],
+        op: &Op,
+        span: u32,
+        arm_site_map: &BTreeMap<(usize, usize), usize>,
+        fin_prompts: &BTreeSet<V>,
+        active_prompts: &mut Vec<(V, HandlerId)>,
+    ) -> Result<(), Vec<String>> {
+        match op {
+            Op::Const(lit) => {
+                let dst = outs[0];
+                let expr = self.c_const_literal(lit)?;
+                let _ = writeln!(self.out, "    kt_v_{} = {expr};", dst.0);
+            }
+            Op::FnRef(sym) => {
+                let dst = outs[0];
+                let (_, cname) = &self.fn_names[sym];
+                let target_sig = self.lir.funcs[sym].sig;
+                if self.cyclic_sigs.contains(&target_sig) {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{} = (KtFn_{}){{ &{cname} }};",
+                        dst.0, target_sig.0
+                    );
+                } else {
+                    let _ = writeln!(self.out, "    kt_v_{} = &{cname};", dst.0);
+                }
+            }
+            Op::Pure(prim, args) => {
+                let dst = outs[0];
+                let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
+                let expr = self.emit_prim_expr(*prim, &arg_exprs, span)?;
+                let _ = writeln!(self.out, "    kt_v_{} = {expr};", dst.0);
+            }
+            Op::Pack(layout, fields) => {
+                let dst = outs[0];
+                let d = &self.lir.layouts[layout.index()];
+                let tag = *d.tags.iter().next().unwrap();
+                match d.kind {
+                    LayoutKind::Dual => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_v_{} = (KtPod_{}){{ .primal = kt_v_{}, .tangent = kt_v_{} }};",
+                            dst.0, layout.0, fields[0].0, fields[1].0
+                        );
+                    }
+                    LayoutKind::Pod => {
+                        let _ = writeln!(self.out, "    kt_v_{} = (KtPod_{}){{0}};", dst.0, layout.0);
+                        for (fidx, (&fv, fval)) in fields.iter().zip(&d.fields).enumerate() {
+                            if !is_zst(self.lir, fval.rep) {
+                                let _ =
+                                    writeln!(self.out, "    kt_v_{}.f{fidx} = kt_v_{};", dst.0, fv.0);
+                            }
+                        }
+                    }
+                    LayoutKind::Heap => {
+                        let desc_id = image_descriptor_id(*layout).unwrap();
+                        let _ = writeln!(
+                            self.out,
+                            "    {{\n\
+                             \x20       KtHeader *kt_raw = kt_alloc(kt_ctx, {desc_id}U, {tag}U);\n\
+                             \x20       KtHeap_{0} *kt_obj = (KtHeap_{0} *)kt_raw;",
+                            layout.0
+                        );
+                        if d.fields.iter().all(|f| is_zst(self.lir, f.rep)) {
+                            self.out.push_str("        (void)kt_obj;\n");
+                        } else {
+                            for (fidx, (&fv, fval)) in fields.iter().zip(&d.fields).enumerate() {
+                                if !is_zst(self.lir, fval.rep) {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "        kt_obj->f{fidx} = kt_v_{};",
+                                        fv.0
+                                    );
+                                }
+                            }
+                        }
+                        let _ = writeln!(self.out, "        kt_v_{} = kt_raw;\n    }}", dst.0);
+                    }
+                }
+            }
+            Op::AllocTag(layout, tag, kvs) => {
+                let dst = outs[0];
+                if kvs.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{} = &kt_immortal_{}_{tag}.h;",
+                        dst.0, layout.0
+                    );
+                } else {
+                    let d = &self.lir.layouts[layout.index()];
+                    let desc_id = image_descriptor_id(*layout).unwrap();
+                    let _ = writeln!(
+                        self.out,
+                        "    {{\n\
+                         \x20       KtHeader *kt_raw = kt_alloc(kt_ctx, {desc_id}U, {tag}U);\n\
+                         \x20       KtHeap_{0} *kt_obj = (KtHeap_{0} *)kt_raw;",
+                        layout.0
+                    );
+                    if d.size > 16 {
+                        let _ = writeln!(
+                            self.out,
+                            "        memset((unsigned char *)kt_raw + sizeof(KtHeader), 0, sizeof(KtHeap_{0}) - sizeof(KtHeader));",
+                            layout.0
+                        );
+                    }
+                    let mut wrote_any = false;
+                    for &(fidx, fv) in kvs {
+                        let fval = d.fields[fidx as usize];
+                        if !is_zst(self.lir, fval.rep) {
+                            let _ = writeln!(
+                                self.out,
+                                "        kt_obj->f{fidx} = kt_v_{};",
+                                fv.0
+                            );
+                            wrote_any = true;
+                        }
+                    }
+                    if !wrote_any {
+                        self.out.push_str("        (void)kt_obj;\n");
+                    }
+                    let _ = writeln!(self.out, "        kt_v_{} = kt_raw;\n    }}", dst.0);
+                }
+            }
+            Op::Field(base, idx) => {
+                let dst = outs[0];
+                let fidx = *idx as usize;
+                match fun.vals[base.index()].rep {
+                    Rep::Pod(layout) => {
+                        let d = &self.lir.layouts[layout.index()];
+                        let fval = d.fields[fidx];
+                        if is_zst(self.lir, fval.rep) {
+                            let z = self.zero_expr(fval.rep);
+                            let _ = writeln!(self.out, "    kt_v_{} = {z};", dst.0);
+                        } else if d.kind == LayoutKind::Dual {
+                            let member = if fidx == 0 { "primal" } else { "tangent" };
+                            let _ =
+                                writeln!(self.out, "    kt_v_{} = kt_v_{}.{member};", dst.0, base.0);
+                        } else {
+                            let _ =
+                                writeln!(self.out, "    kt_v_{} = kt_v_{}.f{fidx};", dst.0, base.0);
+                        }
+                    }
+                    Rep::Ref(layout) => {
+                        let d = &self.lir.layouts[layout.index()];
+                        let fval = d.fields[fidx];
+                        if is_zst(self.lir, fval.rep) {
+                            let z = self.zero_expr(fval.rep);
+                            let _ = writeln!(self.out, "    kt_v_{} = {z};", dst.0);
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "    kt_v_{} = ((const KtHeap_{} *)kt_v_{})->f{fidx};",
+                                dst.0, layout.0, base.0
+                            );
+                        }
+                    }
+                    other => {
+                        return Err(vec![format!("Field on non-layout rep {other:?}")]);
+                    }
+                }
+            }
+            Op::Box(layout, val) => {
+                let dst = outs[0];
+                let d = &self.lir.layouts[layout.index()];
+                if d.kind == LayoutKind::Heap {
+                    let _ = writeln!(self.out, "    kt_v_{} = kt_ref(kt_v_{});", dst.0, val.0);
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{} = kt_box_pod_{}(kt_ctx, kt_v_{});",
+                        dst.0, layout.0, val.0
+                    );
+                }
+            }
+            Op::Unbox(layout, val) => {
+                let dst = outs[0];
+                let d = &self.lir.layouts[layout.index()];
+                if d.kind == LayoutKind::Heap {
+                    let _ = writeln!(self.out, "    kt_v_{} = kt_v_{}.u.p;", dst.0, val.0);
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "    {{\n\
+                         \x20       KtPod_{0} kt_unboxed = ((const KtBox_{0} *)kt_v_{1}.u.p)->payload;\n\
+                         \x20       kt_drop(kt_ctx, kt_v_{1}.u.p);\n\
+                         \x20       kt_v_{2} = kt_unboxed;\n\
+                         \x20   }}",
+                        layout.0, val.0, dst.0
+                    );
+                }
+            }
+            Op::Borrow(val) => {
+                let dst = outs[0];
+                let _ = writeln!(self.out, "    kt_v_{} = kt_v_{};", dst.0, val.0);
+            }
+            Op::Dup(val) => {
+                let dst = outs[0];
+                match fun.vals[val.index()].rep {
+                    Rep::Ref(_) => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_retain(kt_ctx, kt_v_{0});\n    kt_v_{1} = kt_v_{0};",
+                            val.0, dst.0
+                        );
+                    }
+                    Rep::Erased => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_value_retain(kt_ctx, kt_v_{0});\n    kt_v_{1} = kt_v_{0};",
+                            val.0, dst.0
+                        );
+                    }
+                    other => return Err(vec![format!("Dup on non-reference rep {other:?}")]),
+                }
+            }
+            Op::Drop(val) => match fun.vals[val.index()].rep {
+                Rep::Ref(_) => {
+                    let _ = writeln!(self.out, "    kt_drop(kt_ctx, kt_v_{});", val.0);
+                }
+                Rep::Erased => {
+                    let _ = writeln!(self.out, "    kt_value_drop(kt_ctx, kt_v_{});", val.0);
+                }
+                other => return Err(vec![format!("Drop on non-object rep {other:?}")]),
+            },
+            Op::DropReuse(_layout, val) => {
+                let dst = outs[0];
+                let _ = writeln!(
+                    self.out,
+                    "    kt_v_{} = kt_drop_reuse(kt_ctx, kt_v_{});",
+                    dst.0, val.0
+                );
+            }
+            Op::AllocReuse(layout, tok, tag, fields) => {
+                let dst = outs[0];
+                let d = &self.lir.layouts[layout.index()];
+                let desc_id = image_descriptor_id(*layout).unwrap();
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtHeader *kt_raw = kt_alloc_reuse(kt_ctx, kt_v_{0}, {desc_id}U, {tag}U);\n\
+                     \x20       KtHeap_{1} *kt_obj = (KtHeap_{1} *)kt_raw;",
+                    tok.0, layout.0
+                );
+                if d.fields.iter().all(|f| is_zst(self.lir, f.rep)) {
+                    self.out.push_str("        (void)kt_obj;\n");
+                } else {
+                    for (fidx, (&fv, fval)) in fields.iter().zip(&d.fields).enumerate() {
+                        if !is_zst(self.lir, fval.rep) {
+                            let _ =
+                                writeln!(self.out, "        kt_obj->f{fidx} = kt_v_{};", fv.0);
+                        }
+                    }
+                }
+                let _ = writeln!(self.out, "        kt_v_{} = kt_raw;\n    }}", dst.0);
+            }
+            Op::FreeToken(tok) => {
+                let _ = writeln!(self.out, "    kt_free_token(kt_ctx, kt_v_{});", tok.0);
+            }
+            Op::PushPrompt {
+                prompt,
+                handler,
+                outer_evidence,
+                state,
+            } => {
+                let h = &self.lir.handlers[handler.index()];
+                let clauses_expr = if h.clauses.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    format!("kt_clauses_{}", handler.0)
+                };
+                self.out.push_str("    {\n");
+                if h.scoped_instance {
+                    let _ = writeln!(
+                        self.out,
+                        "        if (kt_ctx->next_generation >= UINT64_C(0x7fffffffffffffff)) {{\n\
+                         \x20           kt_trap(kt_ctx, KT_ERR_OVERFLOW, {span}U, \"scoped prompt label overflow\");\n\
+                         \x20       }}\n\
+                         \x20       uint64_t kt_lkey = UINT64_C(0x8000000000000000) | (kt_ctx->next_generation++);"
+                    );
+                } else {
+                    let key = self.label_keys[&h.label];
+                    let _ = writeln!(self.out, "        uint64_t kt_lkey = UINT64_C({key});");
+                }
+                let state_expr = match state {
+                    None => "kt_unit()".to_string(),
+                    Some(sv) => {
+                        let srep = fun.vals[sv.index()].rep;
+                        self.pack_kt_value_expr(srep, &format!("kt_v_{}", sv.0))?
+                    }
+                };
+                let _ = writeln!(
+                    self.out,
+                    "        kt_prompt_push(kt_ctx, kt_v_{}, kt_lkey, kt_v_{}, {state_expr}, {clauses_expr});\n    }}",
+                    prompt.0, outer_evidence.0
+                );
+                active_prompts.push((*prompt, *handler));
+            }
+            Op::PopPrompt(prompt) => {
+                active_prompts.pop();
+                // F2: Only flush deferred finalizer traps once the outermost prompt has popped
+                // outside any finalizer boundary on a K_OK path (normal deferred-trap unwind
+                // handles active traps directly without running intervening user code).
+                let _ = writeln!(
+                    self.out,
+                    "    kt_prompt_pop(kt_ctx, kt_v_{});\n\
+                     \x20   if (KT_UNLIKELY(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL && kt_ctx->prompts == NULL && kt_ctx->status == K_OK)) {{\n\
+                     \x20       kt_finalizer_finish(kt_ctx);\n\
+                     \x20   }}",
+                    prompt.0
+                );
+            }
+            Op::PromptTake(_hid, prompt) => {
+                let dst = outs[0];
+                let dst_rep = fun.vals[dst.index()].rep;
+                let dst_cty = self.c_type(dst_rep);
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtValue kt_tk = kt_prompt_take(kt_ctx, kt_v_{});",
+                    prompt.0
+                );
+                self.emit_kt_value_guard(dst_rep, "kt_tk", "prompt state type/descriptor mismatch")?;
+                self.emit_consuming_unpack(&dst_cty, "kt_tk_val", dst_rep, "kt_tk", "        ")?;
+                let _ = writeln!(self.out, "        kt_v_{} = kt_tk_val;\n    }}", dst.0);
+            }
+            Op::PromptResume {
+                handler: _,
+                prompt,
+                value,
+                state,
+            } => {
+                let dst = outs[0];
+                let val_rep = fun.vals[value.index()].rep;
+                let val_cty = self.c_type(val_rep);
+                let packed_val = self.pack_kt_value_expr(val_rep, &format!("kt_v_{}", value.0))?;
+                let packed_st = match state {
+                    None => "kt_unit()".to_string(),
+                    Some(sv) => {
+                        let srep = fun.vals[sv.index()].rep;
+                        self.pack_kt_value_expr(srep, &format!("kt_v_{}", sv.0))?
+                    }
+                };
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtValue kt_rv = {packed_val};\n\
+                     \x20       KtValue kt_sv = {packed_st};\n\
+                     \x20       KtValue kt_ro = kt_unit();\n\
+                     \x20       kt_prompt_resume(kt_ctx, kt_v_{}, kt_rv, kt_sv, &kt_ro);",
+                    prompt.0
+                );
+                self.emit_consuming_unpack(&val_cty, "kt_ro_val", val_rep, "kt_ro", "        ")?;
+                let _ = writeln!(self.out, "        kt_v_{} = kt_ro_val;\n    }}", dst.0);
+            }
+            Op::TapePush { prompt, post, caps } => {
+                let (post_idx, _) = self.fn_names[post];
+                if caps.is_empty() {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_tape_push(kt_ctx, kt_v_{}, kt_post_tramp_{post_idx}, NULL, (size_t)0U);",
+                        prompt.0
+                    );
+                } else {
+                    self.out.push_str("    {\n        KtValue kt_tcaps[");
+                    let _ = write!(self.out, "{}", caps.len());
+                    self.out.push_str("] = { ");
+                    for (ci, cap) in caps.iter().enumerate() {
+                        if ci > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let crep = fun.vals[cap.index()].rep;
+                        let packed = self.pack_kt_value_expr(crep, &format!("kt_v_{}", cap.0))?;
+                        self.out.push_str(&packed);
+                    }
+                    let _ = writeln!(
+                        self.out,
+                        " }};\n        kt_tape_push(kt_ctx, kt_v_{}, kt_post_tramp_{post_idx}, kt_tcaps, (size_t){}U);\n    }}",
+                        prompt.0,
+                        caps.len()
+                    );
+                }
+            }
+            Op::TapeFold { prompt, value } => {
+                let dst = outs[0];
+                let val_rep = fun.vals[value.index()].rep;
+                let val_cty = self.c_type(val_rep);
+                let packed_in = self.pack_kt_value_expr(val_rep, &format!("kt_v_{}", value.0))?;
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtValue kt_tfi = {packed_in};\n\
+                     \x20       KtValue kt_tfo = kt_tape_fold(kt_ctx, kt_v_{}, kt_tfi);",
+                    prompt.0
+                );
+                self.emit_kt_value_guard(val_rep, "kt_tfo", "tape fold result type/descriptor mismatch")?;
+                self.emit_consuming_unpack(&val_cty, "kt_tf_val", val_rep, "kt_tfo", "        ")?;
+                let _ = writeln!(self.out, "        kt_v_{} = kt_tf_val;\n    }}", dst.0);
+            }
+            Op::AbortPrompt {
+                prompt,
+                op_id,
+                packet,
+            } => {
+                let pkt_expr = match packet {
+                    Some(pv) => format!("kt_v_{}", pv.0),
+                    None => "&kt_unit_abort_packet.h".to_string(),
+                };
+                let _ = writeln!(
+                    self.out,
+                    "    kt_abort_set(kt_ctx, kt_v_{}, {op_id}U, {pkt_expr});",
+                    prompt.0
+                );
+            }
+            Op::ArmFinally(prompt, target, args) => {
+                let site_id = arm_site_map[&(bi, ii)];
+                let _ = writeln!(
+                    self.out,
+                    "    kt_fin_env_{site_id} = (KtFinEnv_{fn_idx}_{site_id}){{0}};"
+                );
+                if let Target::Indirect(fn_v, _) = target {
+                    let _ =
+                        writeln!(self.out, "    kt_fin_env_{site_id}.callee = kt_v_{};", fn_v.0);
+                }
+                for (ai, arg) in args.iter().enumerate() {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_fin_env_{site_id}.a{ai} = kt_v_{};",
+                        arg.0
+                    );
+                }
+                let _ = writeln!(
+                    self.out,
+                    "    kt_fin_fn_{0} = kt_fin_tramp_{fn_idx}_{site_id};\n\
+                     \x20   kt_fin_arg_{0} = &kt_fin_env_{site_id};",
+                    prompt.0
+                );
+            }
+            Op::RunFinally(prompt) => {
+                // F2: Save/restore pending status & abort across the normal-return language
+                // finalizer and run it under kt_finalizer_run so inner traps are deferred while
+                // remaining outer finalizers run. If this finalizer trapped (or we are already
+                // unwinding a deferred trap), enter direct K_TRAP unwind IMMEDIATELY so NO
+                // intervening user code can execute before outer finalizers drain.
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtEntry kt_f = kt_fin_fn_{0};\n\
+                     \x20       void *kt_a = kt_fin_arg_{0};\n\
+                     \x20       kt_fin_fn_{0} = NULL;\n\
+                     \x20       kt_fin_arg_{0} = NULL;\n\
+                     \x20       if (kt_f) {{\n\
+                     \x20           uint32_t kt_saved_status = kt_ctx->status;\n\
+                     \x20           KtAbort kt_saved_abort = kt_ctx->abort;\n\
+                     \x20           kt_ctx->status = K_OK;\n\
+                     \x20           kt_ctx->abort = (KtAbort){{0}};\n\
+                     \x20           int32_t kt_fin_st = kt_finalizer_run(kt_ctx, kt_f, kt_a);\n\
+                     \x20           if (!kt_ctx->poisoned) {{\n\
+                     \x20               if (kt_fin_st == K_TRAP || kt_saved_status == K_TRAP) {{\n\
+                     \x20                   if (kt_saved_status == K_ABORT && kt_saved_abort.packet != NULL) {{\n\
+                     \x20                       kt_drop(kt_ctx, kt_saved_abort.packet);\n\
+                     \x20                   }}\n\
+                     \x20                   kt_ctx->abort = (KtAbort){{0}};\n\
+                     \x20                   kt_ctx->status = K_TRAP;\n\
+                     \x20               }} else {{\n\
+                     \x20                   if (kt_fin_st == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
+                     \x20                       kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
+                     \x20                   }}\n\
+                     \x20                   kt_ctx->status = kt_saved_status;\n\
+                     \x20                   kt_ctx->abort = kt_saved_abort;\n\
+                     \x20               }}\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \x20   }}\n\
+                     \x20   if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{",
+                    prompt.0
+                );
+                self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "        ");
+                self.out.push_str("    }\n");
+            }
+            Op::Mask(ev, label) | Op::DupEvidence(ev, label) => {
+                // F3 & F5: Stack-allocate a real KtEvFrame ({ parent, label_key, delta }) with
+                // delta = +1 for Mask and delta = -1 for DupEvidence, supporting both static
+                // ambient label keys and dynamic scoped-prompt label keys.
+                let dst = outs[0];
+                let delta = if matches!(op, Op::Mask(..)) {
+                    "INT64_C(1)"
+                } else {
+                    "INT64_C(-1)"
+                };
+                let lkey_expr = if self.scoped_labels.contains(label)
+                    || matches!(label.instance, Instance::Skolem(_))
+                {
+                    let scoped_prompt = active_prompts.iter().rev().find_map(|&(pv, hid)| {
+                        let h = &self.lir.handlers[hid.index()];
+                        if h.scoped_instance && h.label == *label {
+                            Some(pv)
+                        } else {
+                            None
+                        }
+                    });
+                    match scoped_prompt {
+                        Some(pv) => format!("kt_v_{}->label_key", pv.0),
+                        None => {
+                            return Err(vec![format!(
+                                "scoped evidence op for {label:?} lacks active dynamic prompt key in scope"
+                            )]);
+                        }
+                    }
+                } else {
+                    let key = self.label_keys[label];
+                    format!("UINT64_C({key})")
+                };
+                let _ = writeln!(
+                    self.out,
+                    "    kt_v_{0} = kt_ev_push_mask(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta});",
+                    dst.0, ev.0
+                );
+            }
+            Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => {
+                let dst = outs[0];
+                let _ = writeln!(
+                    self.out,
+                    "    kt_p_{0} = (KtPrompt){{0}};\n    kt_v_{0} = &kt_p_{0};",
+                    dst.0
+                );
+            }
+            Op::Call(target, args) => {
+                let dst = outs[0];
+                let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
+                let expr = self.emit_call_expr_with_args(target, &arg_exprs, None, span)?;
+                let _ = writeln!(self.out, "    kt_v_{} = {expr};", dst.0);
+                if !matches!(target, Target::Prim(_)) {
+                    self.out.push_str(
+                        "    if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                    );
+                    self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "        ");
+                    self.out.push_str("    }\n");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_prim_expr(
+        &self,
+        prim: PrimId,
+        args: &[String],
+        span: u32,
+    ) -> Result<String, Vec<String>> {
+        match prim {
+            ADD_I64 => Ok(format!(
+                "kt_checked_add_i64(kt_ctx, {}, {}, {span}U)",
+                args[0], args[1]
+            )),
+            SUB_I64 => Ok(format!(
+                "kt_checked_sub_i64(kt_ctx, {}, {}, {span}U)",
+                args[0], args[1]
+            )),
+            MUL_I64 => Ok(format!(
+                "kt_checked_mul_i64(kt_ctx, {}, {}, {span}U)",
+                args[0], args[1]
+            )),
+            NEG_I64 => Ok(format!(
+                "kt_checked_sub_i64(kt_ctx, INT64_C(0), {}, {span}U)",
+                args[0]
+            )),
+            EQ_I64 => Ok(format!("(uint8_t)(({}) == ({}))", args[0], args[1])),
+            NE_I64 => Ok(format!("(uint8_t)(({}) != ({}))", args[0], args[1])),
+            LT_I64 => Ok(format!("(uint8_t)(({}) < ({}))", args[0], args[1])),
+            LE_I64 => Ok(format!("(uint8_t)(({}) <= ({}))", args[0], args[1])),
+            GT_I64 => Ok(format!("(uint8_t)(({}) > ({}))", args[0], args[1])),
+            GE_I64 => Ok(format!("(uint8_t)(({}) >= ({}))", args[0], args[1])),
+            EQ_I32 => Ok(format!("(uint8_t)(({}) == ({}))", args[0], args[1])),
+            ADD_F64 => Ok(format!("(({}) + ({}))", args[0], args[1])),
+            SUB_F64 => Ok(format!("(({}) - ({}))", args[0], args[1])),
+            MUL_F64 => Ok(format!("(({}) * ({}))", args[0], args[1])),
+            DIV_F64 => Ok(format!("(({}) / ({}))", args[0], args[1])),
+            NEG_F64 => Ok(format!("(-({}))", args[0])),
+            EQ_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) == kt_float_order({}))",
+                args[0], args[1]
+            )),
+            NE_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) != kt_float_order({}))",
+                args[0], args[1]
+            )),
+            LT_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) < kt_float_order({}))",
+                args[0], args[1]
+            )),
+            LE_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) <= kt_float_order({}))",
+                args[0], args[1]
+            )),
+            GT_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) > kt_float_order({}))",
+                args[0], args[1]
+            )),
+            GE_F64 => Ok(format!(
+                "(uint8_t)(kt_float_order({}) >= kt_float_order({}))",
+                args[0], args[1]
+            )),
+            IEEE_EQ_F64 => Ok(format!("(uint8_t)(({}) == ({}))", args[0], args[1])),
+            IEEE_NE_F64 => Ok(format!("(uint8_t)(({}) != ({}))", args[0], args[1])),
+            IEEE_LT_F64 => Ok(format!("(uint8_t)(({}) < ({}))", args[0], args[1])),
+            IEEE_LE_F64 => Ok(format!("(uint8_t)(({}) <= ({}))", args[0], args[1])),
+            IEEE_GT_F64 => Ok(format!("(uint8_t)(({}) > ({}))", args[0], args[1])),
+            IEEE_GE_F64 => Ok(format!("(uint8_t)(({}) >= ({}))", args[0], args[1])),
+            NOT_BOOL => Ok(format!("(uint8_t)(({}) == 0)", args[0])),
+            ABORT_UNIT => Ok(format!("kt_prim_abort_unit(kt_ctx, {span}U)")),
+            ROOT_EVIDENCE => Ok("(KtEvidence)NULL".to_string()),
+            YIELD_UNIT => Err(vec!["E_NATIVE_UNSUPPORTED: general suspension".to_string()]),
+            NEW_PROMPT => Err(vec![
+                "NEW_PROMPT must be lowered via Op::Call stack prompt allocation".to_string(),
+            ]),
+            _ => Err(vec![format!("unknown primitive {prim:?}")]),
+        }
+    }
+
+    fn emit_call_expr_with_args(
+        &self,
+        target: &Target,
+        arg_exprs: &[String],
+        indirect_override: Option<&str>,
+        span: u32,
+    ) -> Result<String, Vec<String>> {
+        match target {
+            Target::Prim(p) => self.emit_prim_expr(*p, arg_exprs, span),
+            Target::Direct(sym) => {
+                let (_, cname) = &self.fn_names[sym];
+                let mut all = String::from("kt_ctx");
+                for a in arg_exprs {
+                    let _ = write!(all, ", {a}");
+                }
+                Ok(format!("{cname}({all})"))
+            }
+            Target::Extern(sym) => {
+                let cname = &self.extern_names[sym];
+                let mut all = String::from("kt_ctx");
+                for a in arg_exprs {
+                    let _ = write!(all, ", {a}");
+                }
+                Ok(format!("{cname}({all})"))
+            }
+            Target::Indirect(v, sig_id) => {
+                let callee = match indirect_override {
+                    Some(expr) => expr.to_string(),
+                    None => format!("kt_v_{}", v.0),
+                };
+                let fn_expr = if self.cyclic_sigs.contains(sig_id) {
+                    format!("({callee}).fn")
+                } else {
+                    callee
+                };
+                let mut all = String::from("kt_ctx");
+                for a in arg_exprs {
+                    let _ = write!(all, ", {a}");
+                }
+                Ok(format!("{fn_expr}({all})"))
+            }
+        }
+    }
+
+    fn target_sig(&self, target: &Target) -> Result<Signature, Vec<String>> {
+        match target {
+            Target::Direct(s) => Ok(self.lir.sigs[self.lir.funcs[s].sig.index()].clone()),
+            Target::Extern(s) => Ok(self.lir.sigs[self.lir.externs[s].index()].clone()),
+            Target::Prim(p) => primitive(*p)
+                .map(|pr| pr.sig)
+                .ok_or_else(|| vec![format!("unknown primitive {p:?}")]),
+            Target::Indirect(_, sig_id) => Ok(self.lir.sigs[sig_id.index()].clone()),
+        }
+    }
+
+    /// Emit parallel-copy block parameter assignments followed by `goto kt_bb_<dst>;`.
+    /// Uses temporaries whenever >= 2 params are assigned so swap/loop backedges
+    /// can NEVER clobber live source values.
+    fn emit_edge(&mut self, fun: &Fun, edge: &Edge, implicits: &[&str], indent: &str) {
+        let dst = edge.0;
+        let dst_params = &fun.blocks[dst.index()].params;
+        let mut pairs: Vec<(V, String)> = Vec::with_capacity(dst_params.len());
+        for (i, &expr) in implicits.iter().enumerate() {
+            pairs.push((dst_params[i], expr.to_string()));
+        }
+        for (i, &src_v) in edge.1.iter().enumerate() {
+            pairs.push((
+                dst_params[implicits.len() + i],
+                format!("kt_v_{}", src_v.0),
+            ));
+        }
+
+        match pairs.len() {
+            0 => {
+                let _ = writeln!(self.out, "{indent}goto kt_bb_{};", dst.0);
+            }
+            1 => {
+                let (pv, ref rhs) = pairs[0];
+                if rhs != &format!("kt_v_{}", pv.0) {
+                    let _ = writeln!(self.out, "{indent}kt_v_{} = {rhs};", pv.0);
+                }
+                let _ = writeln!(self.out, "{indent}goto kt_bb_{};", dst.0);
+            }
+            _ => {
+                let _ = writeln!(self.out, "{indent}{{");
+                for (i, (pv, rhs)) in pairs.iter().enumerate() {
+                    let cty = self.c_type(fun.vals[pv.index()].rep);
+                    let _ = writeln!(self.out, "{indent}    {cty} kt_e{i} = {rhs};");
+                }
+                for (i, (pv, _)) in pairs.iter().enumerate() {
+                    let _ = writeln!(self.out, "{indent}    kt_v_{} = kt_e{i};", pv.0);
+                }
+                let _ = writeln!(self.out, "{indent}    goto kt_bb_{};", dst.0);
+                let _ = writeln!(self.out, "{indent}}}");
+            }
+        }
+    }
+
+    fn emit_term(
+        &mut self,
+        fun: &Fun,
+        term: &Term,
+        span: u32,
+        active_prompts: &[(V, HandlerId)],
+        fin_prompts: &BTreeSet<V>,
+    ) -> Result<(), Vec<String>> {
+        match term {
+            Term::Jump(edge) => {
+                self.emit_edge(fun, edge, &[], "    ");
+            }
+            Term::Branch(cond, then_edge, else_edge) => {
+                let then_cold = fun.blocks[then_edge.0.index()].cold;
+                let else_cold = fun.blocks[else_edge.0.index()].cold;
+                let cond_expr = if then_cold && !else_cold {
+                    format!("KT_UNLIKELY(kt_v_{} != 0)", cond.0)
+                } else if else_cold && !then_cold {
+                    format!("KT_LIKELY(kt_v_{} != 0)", cond.0)
+                } else {
+                    format!("kt_v_{}", cond.0)
+                };
+                let _ = writeln!(self.out, "    if ({cond_expr}) {{");
+                self.emit_edge(fun, then_edge, &[], "        ");
+                self.out.push_str("    } else {\n");
+                self.emit_edge(fun, else_edge, &[], "        ");
+                self.out.push_str("    }\n");
+            }
+            Term::Switch(scrut, arms, default) => {
+                if arms.is_empty() {
+                    let _ = writeln!(self.out, "    (void)kt_v_{};", scrut.0);
+                    self.emit_edge(fun, default, &[], "    ");
+                    return Ok(());
+                }
+                let srep = fun.vals[scrut.index()].rep;
+                match srep {
+                    Rep::I64 => {
+                        let _ = writeln!(self.out, "    switch ((uint64_t)kt_v_{}) {{", scrut.0);
+                    }
+                    Rep::I32 => {
+                        let _ = writeln!(self.out, "    switch ((uint32_t)kt_v_{}) {{", scrut.0);
+                    }
+                    Rep::U8 | Rep::Bool => {
+                        let _ = writeln!(self.out, "    switch ((uint32_t)kt_v_{}) {{", scrut.0);
+                    }
+                    Rep::Ref(_) => {
+                        let _ =
+                            writeln!(self.out, "    switch ((uint32_t)kt_v_{}->tag) {{", scrut.0);
+                    }
+                    Rep::Pod(k) => {
+                        let single_tag = *self.lir.layouts[k.index()].tags.iter().next().unwrap();
+                        let _ = writeln!(
+                            self.out,
+                            "    (void)kt_v_{};\n    switch ((uint32_t){single_tag}U) {{",
+                            scrut.0
+                        );
+                    }
+                    other => {
+                        return Err(vec![format!("invalid switch representation {other:?}")]);
+                    }
+                }
+                for (tag, edge) in arms {
+                    let case_lit = match srep {
+                        Rep::I64 => format!("UINT64_C({tag})"),
+                        Rep::I32 => format!("UINT32_C({tag})"),
+                        _ => format!("{tag}U"),
+                    };
+                    let _ = writeln!(self.out, "    case {case_lit}: {{");
+                    self.emit_edge(fun, edge, &[], "        ");
+                    self.out.push_str("    }\n");
+                }
+                self.out.push_str("    default: {\n");
+                self.emit_edge(fun, default, &[], "        ");
+                self.out.push_str("    }\n    }\n");
+            }
+            Term::Invoke {
+                callee,
+                args,
+                ok,
+                abort,
+                suspend,
+            } => {
+                if suspend.is_some() {
+                    return Err(vec!["E_NATIVE_UNSUPPORTED: general suspension".to_string()]);
+                }
+                let sig = self.target_sig(callee)?;
+                let ret_ty = self.c_type(sig.result.rep);
+                let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
+                let call_expr = self.emit_call_expr_with_args(callee, &arg_exprs, None, span)?;
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       {ret_ty} kt_res = {call_expr};\n\
+                     \x20       if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {{"
+                );
+                self.emit_edge(fun, ok, &["kt_res"], "            ");
+                self.out.push_str(
+                    "        } else if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "            ");
+                self.out.push_str("        } else {\n");
+                self.emit_edge(fun, abort, &[], "            ");
+                self.out.push_str("        }\n    }\n");
+            }
+            Term::Perform {
+                evidence,
+                label,
+                op_idx,
+                args,
+                result,
+                ok,
+                abort,
+            } => {
+                let lkey_expr = if self.scoped_labels.contains(label)
+                    || matches!(label.instance, Instance::Skolem(_))
+                {
+                    let scoped_prompt = active_prompts.iter().rev().find_map(|&(pv, hid)| {
+                        let h = &self.lir.handlers[hid.index()];
+                        if h.scoped_instance && h.label == *label {
+                            Some(pv)
+                        } else {
+                            None
+                        }
+                    });
+                    match scoped_prompt {
+                        Some(pv) => format!("kt_v_{}->label_key", pv.0),
+                        None => {
+                            return Err(vec![format!(
+                                "scoped Perform for {label:?} lacks active dynamic prompt key"
+                            )]);
+                        }
+                    }
+                } else {
+                    let key = self.label_keys[label];
+                    format!("UINT64_C({key})")
+                };
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       KtPrompt *kt_pp = kt_prompt_find_ev(kt_ctx, kt_v_{}, {lkey_expr});\n\
+                     \x20       if (KT_UNLIKELY(kt_pp == NULL || kt_pp->clauses == NULL)) {{\n\
+                     \x20           kt_trap(kt_ctx, KT_ERR_INVALID, {span}U, \"unhandled effect perform\");\n\
+                     \x20       }}",
+                    evidence.0
+                );
+                let pargs_ptr = if args.is_empty() {
+                    "NULL"
+                } else {
+                    self.out.push_str("        KtValue kt_pargs[");
+                    let _ = write!(self.out, "{}", args.len());
+                    self.out.push_str("] = { ");
+                    for (ai, av) in args.iter().enumerate() {
+                        if ai > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let arep = fun.vals[av.index()].rep;
+                        let packed = self.pack_kt_value_expr(arep, &format!("kt_v_{}", av.0))?;
+                        self.out.push_str(&packed);
+                    }
+                    self.out.push_str(" };\n");
+                    "kt_pargs"
+                };
+                let _ = writeln!(
+                    self.out,
+                    "        KtValue kt_pout = kt_unit();\n\
+                     \x20       kt_pp->clauses[{op_idx}U](kt_ctx, kt_pp->outer_evidence, kt_pp, {pargs_ptr}, NULL, &kt_pout);"
+                );
+                let needs_arg_drop: Vec<usize> = args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ai, av)| {
+                        let v = fun.vals[av.index()];
+                        if v.mode == Mode::Owned || matches!(v.rep, Rep::Pod(_)) {
+                            Some(ai)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !needs_arg_drop.is_empty() {
+                    self.out.push_str("        if (!kt_ctx->poisoned) {\n");
+                    for ai in needs_arg_drop {
+                        let _ = writeln!(
+                            self.out,
+                            "            kt_value_drop(kt_ctx, kt_pargs[{ai}]);"
+                        );
+                    }
+                    self.out.push_str("        }\n");
+                }
+                let res_cty = self.c_type(result.rep);
+                self.out.push_str(
+                    "        if (KT_LIKELY(kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.emit_kt_value_guard(
+                    result.rep,
+                    "kt_pout",
+                    "perform result type/descriptor mismatch",
+                )?;
+                self.emit_consuming_unpack(&res_cty, "kt_res", result.rep, "kt_pout", "            ")?;
+                self.emit_edge(fun, ok, &["kt_res"], "            ");
+                self.out.push_str(
+                    "        } else if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n",
+                );
+                self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "            ");
+                self.out.push_str("        } else {\n");
+                self.emit_edge(fun, abort, &[], "            ");
+                self.out.push_str("        }\n    }\n");
+            }
+            Term::ClaimAbort {
+                prompt,
+                matched,
+                unmatched,
+            } => {
+                // F2: Never enter matched handler body or unmatched trap when a deferred finalizer
+                // trap is unwinding; unwind active outer prompts directly instead.
+                // F11: Validate kt_claimed_op <= INT32_MAX so uint32_t -> int32_t is 100% defined.
+                let _ = writeln!(
+                    self.out,
+                    "    {{\n\
+                     \x20       uint32_t kt_claimed_op = 0U;\n\
+                     \x20       KtHeader *kt_claimed_pkt = kt_abort_claim(kt_ctx, kt_v_{0}, &kt_claimed_op);\n\
+                     \x20       if (kt_ctx->status == K_OK && !(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL)) {{\n\
+                     \x20           if (KT_UNLIKELY(kt_claimed_op > (uint32_t)INT32_MAX)) {{\n\
+                     \x20               kt_drop(kt_ctx, kt_claimed_pkt);\n\
+                     \x20               kt_trap(kt_ctx, KT_ERR_OVERFLOW, {span}U, \"abort op_id exceeds INT32_MAX\");\n\
+                     \x20           }}\n\
+                     \x20           int32_t kt_op_i32 = (int32_t)kt_claimed_op;\n\
+                     \x20           KtValue kt_pkt_val = kt_claimed_pkt ? kt_ref(kt_claimed_pkt) : kt_unit();",
+                    prompt.0
+                );
+                self.emit_edge(fun, matched, &["kt_op_i32", "kt_pkt_val"], "            ");
+                self.out.push_str(
+                    "        } else if (KT_UNLIKELY(kt_ctx->status == K_TRAP || (kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL))) {\n\
+                     \x20           if (kt_claimed_pkt != NULL) {\n\
+                     \x20               kt_drop(kt_ctx, kt_claimed_pkt);\n\
+                     \x20           }\n",
+                );
+                self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "            ");
+                self.out.push_str("        } else {\n");
+                self.emit_edge(fun, unmatched, &[], "            ");
+                self.out.push_str("        }\n    }\n");
+            }
+            Term::GuardDescriptor {
+                value,
+                layout,
+                matched,
+                unmatched,
+            } => {
+                let desc_id = image_descriptor_id(*layout).unwrap();
+                let _ = writeln!(
+                    self.out,
+                    "    if (kt_v_{0}.tag == KT_REF && kt_v_{0}.u.p != NULL && kt_v_{0}.u.p->desc_id == {desc_id}U) {{",
+                    value.0
+                );
+                self.emit_edge(fun, matched, &[], "        ");
+                self.out.push_str("    } else {\n");
+                self.emit_edge(fun, unmatched, &[], "        ");
+                self.out.push_str("    }\n");
+            }
+            Term::TailCall(target, args) => {
+                let arg_exprs: Vec<String> = args.iter().map(|v| format!("kt_v_{}", v.0)).collect();
+                let call_expr = self.emit_call_expr_with_args(target, &arg_exprs, None, span)?;
+                let _ = writeln!(self.out, "    return {call_expr};");
+            }
+            Term::Return(val) => {
+                let _ = writeln!(self.out, "    return kt_v_{};", val.0);
+            }
+            Term::Propagate => {
+                let sig = &self.lir.sigs[fun.sig.index()];
+                let z = self.zero_expr(sig.result.rep);
+                let _ = writeln!(self.out, "    return {z};");
+            }
+            Term::Trap(code, trap_span) => {
+                let (c_code, msg) = match code {
+                    TrapCode::Allocation => ("KT_ERR_OOM", "allocation trap"),
+                    TrapCode::Arithmetic => ("KT_ERR_OVERFLOW", "arithmetic trap"),
+                    TrapCode::Bounds => ("KT_ERR_INVALID", "bounds trap"),
+                    TrapCode::Contract => ("KT_ERR_INVALID", "contract trap"),
+                    TrapCode::Explicit => ("KT_ERR_INVALID", "explicit trap"),
+                };
+                let _ = writeln!(
+                    self.out,
+                    "    kt_trap(kt_ctx, {c_code}, {}U, \"{msg}\");",
+                    trap_span.0
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_exports(&mut self) {
+        if self.exports.is_empty() {
+            return;
+        }
+        let exports = self.exports.clone();
+        for (sym, export_name) in exports {
+            let fun = &self.lir.funcs[&sym];
+            let sig = &self.lir.sigs[fun.sig.index()];
+            let (_, internal_name) = &self.fn_names[&sym];
+            let ret_ty = self.c_type(sig.result.rep);
+
+            let frame_ty = format!("KtExportFrame_{export_name}");
+            let thunk_fn = format!("kt_thunk_{export_name}");
+
+            let _ = writeln!(self.out, "typedef struct {{");
+            for (i, p) in sig.params.iter().enumerate() {
+                let _ = writeln!(self.out, "    {} p{i};", self.c_type(p.rep));
+            }
+            let _ = writeln!(self.out, "    int has_out;");
+            let _ = writeln!(self.out, "    {ret_ty} result;");
+            let _ = writeln!(self.out, "}} {frame_ty};\n");
+
+            let _ = writeln!(
+                self.out,
+                "static void {thunk_fn}(KtCtx *kt_ctx, void *kt_raw_arg) {{\n\
+                 \x20   {frame_ty} *kt_f = ({frame_ty} *)kt_raw_arg;\n\
+                 \x20   kt_ensure_image(kt_ctx);"
+            );
+            debug_assert!(sig.unique_params.is_empty());
+            let mut call_args = String::from("kt_ctx");
+            for i in 0..sig.params.len() {
+                let _ = write!(call_args, ", kt_f->p{i}");
+            }
+            let _ = writeln!(self.out, "    kt_f->result = {internal_name}({call_args});");
+            self.out.push_str("    kt_finalizer_finish(kt_ctx);\n");
+            // If caller passed out == NULL and return value is owned heap/erased, drop it inside the thunk.
+            if sig.result.mode == Mode::Owned {
+                match sig.result.rep {
+                    Rep::Ref(_) => {
+                        self.out.push_str(
+                            "    if (kt_ctx->status == K_OK && !kt_f->has_out) { kt_drop(kt_ctx, kt_f->result); kt_f->result = NULL; }\n",
+                        );
+                    }
+                    Rep::Erased => {
+                        self.out.push_str(
+                            "    if (kt_ctx->status == K_OK && !kt_f->has_out) { kt_value_drop(kt_ctx, kt_f->result); kt_f->result = kt_unit(); }\n",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            self.out.push_str("}\n\n");
+
+            let mut c_params = String::from("KtCtx *kt_ctx");
+            for (i, p) in sig.params.iter().enumerate() {
+                let _ = write!(c_params, ", {} kt_p{i}", self.c_type(p.rep));
+            }
+            let _ = write!(c_params, ", {ret_ty} *kt_out");
+
+            let _ = writeln!(
+                self.out,
+                "int32_t kt_export_{export_name}({c_params});\n\
+                 int32_t kt_export_{export_name}({c_params}) {{\n\
+                 \x20   if (!kt_ctx) return K_TRAP;\n\
+                 \x20   {frame_ty} kt_frame;\n\
+                 \x20   memset(&kt_frame, 0, sizeof(kt_frame));"
+            );
+            for i in 0..sig.params.len() {
+                let _ = writeln!(self.out, "    kt_frame.p{i} = kt_p{i};");
+            }
+            let _ = writeln!(
+                self.out,
+                "    kt_frame.has_out = (kt_out != NULL);\n\
+                 \x20   int32_t kt_st = kt_ctx_run(kt_ctx, {thunk_fn}, &kt_frame);\n\
+                 \x20   if (kt_st == K_OK && kt_out) {{\n\
+                 \x20       *kt_out = kt_frame.result;\n\
+                 \x20   }}\n\
+                 \x20   return kt_st;\n\
+                 }}\n"
+            );
+        }
+    }
+
+    fn emit_exe_main(&mut self, entry: &Sym) {
+        let fun = &self.lir.funcs[entry];
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let (_, internal_name) = &self.fn_names[entry];
+        let ret_rep = sig.result.rep;
+        let ret_ty = self.c_type(ret_rep);
+
+        let _ = writeln!(
+            self.out,
+            "typedef struct {{\n\
+             \x20   {ret_ty} result;\n\
+             }} KtMainFrame;\n\
+             \n\
+             static void kt_main_thunk(KtCtx *kt_ctx, void *kt_raw_arg) {{\n\
+             \x20   KtMainFrame *kt_f = (KtMainFrame *)kt_raw_arg;\n\
+             \x20   kt_ensure_image(kt_ctx);\n\
+             \x20   kt_f->result = {internal_name}(kt_ctx);\n\
+             \x20   kt_finalizer_finish(kt_ctx);\n\
+             }}\n\
+             \n\
+             int main(void) {{\n\
+             \x20   KtCtx *kt_ctx = kt_ctx_new();\n\
+             \x20   if (!kt_ctx) {{\n\
+             \x20       fprintf(stderr, \"Ker: failed to allocate context\\n\");\n\
+             \x20       return 3;\n\
+             \x20   }}\n\
+             \x20   KtMainFrame kt_frame;\n\
+             \x20   memset(&kt_frame, 0, sizeof(kt_frame));\n\
+             \x20   int32_t kt_st = kt_ctx_run(kt_ctx, kt_main_thunk, &kt_frame);\n\
+             \x20   if (kt_st == K_OK) {{"
+        );
+
+        match ret_rep {
+            Rep::Unit => {
+                self.out.push_str("        printf(\"()\\n\");\n");
+            }
+            Rep::I64 => {
+                self.out
+                    .push_str("        printf(\"%\" PRId64 \"\\n\", kt_frame.result);\n");
+            }
+            Rep::I32 => {
+                self.out
+                    .push_str("        printf(\"%\" PRId32 \"\\n\", kt_frame.result);\n");
+            }
+            Rep::U8 => {
+                self.out
+                    .push_str("        printf(\"%u\\n\", (unsigned)kt_frame.result);\n");
+            }
+            Rep::Bool => {
+                self.out.push_str(
+                    "        printf(\"%s\\n\", kt_frame.result ? \"true\" : \"false\");\n",
+                );
+            }
+            Rep::F64 => {
+                self.out
+                    .push_str("        printf(\"%.17g\\n\", kt_frame.result);\n");
+            }
+            Rep::F32 => {
+                self.out
+                    .push_str("        printf(\"%.9g\\n\", (double)kt_frame.result);\n");
+            }
+            Rep::Pod(l) => {
+                if self.lir.layouts[l.index()].kind == LayoutKind::Dual {
+                    self.out.push_str(
+                        "        printf(\"Dual(%.17g, %.17g)\\n\", kt_frame.result.primal, kt_frame.result.tangent);\n",
+                    );
+                } else {
+                    let _ = writeln!(self.out, "        printf(\"Pod<{}>\\n\");", l.0);
+                }
+            }
+            Rep::Ref(l) => {
+                let _ = writeln!(
+                    self.out,
+                    "        printf(\"Ref<{}>(tag=%u)\\n\", kt_frame.result ? (unsigned)kt_frame.result->tag : 0U);",
+                    l.0
+                );
+                if sig.result.mode == Mode::Owned {
+                    self.out.push_str("        kt_drop(kt_ctx, kt_frame.result);\n");
+                }
+            }
+            Rep::Erased => {
+                self.out.push_str(
+                    "        switch (kt_frame.result.tag) {\n\
+                     \x20       case KT_UNIT: printf(\"()\\n\"); break;\n\
+                     \x20       case KT_INT: printf(\"%\" PRId64 \"\\n\", kt_frame.result.u.i); break;\n\
+                     \x20       case KT_FLOAT: printf(\"%.17g\\n\", kt_frame.result.u.f); break;\n\
+                     \x20       case KT_REF: printf(\"ErasedRef(desc=%u)\\n\", kt_frame.result.u.p ? kt_frame.result.u.p->desc_id : 0U); break;\n\
+                     \x20       default: printf(\"Erased(tag=%\" PRIu64 \")\\n\", kt_frame.result.tag); break;\n\
+                     \x20       }\n",
+                );
+                if sig.result.mode == Mode::Owned {
+                    self.out
+                        .push_str("        kt_value_drop(kt_ctx, kt_frame.result);\n");
+                }
+            }
+            Rep::FnPtr(s) => {
+                let _ = writeln!(self.out, "        printf(\"FnPtr<{}>\\n\");", s.0);
+            }
+            Rep::Evidence | Rep::Prompt | Rep::Token(_) => {
+                self.out.push_str("        printf(\"ok\\n\");\n");
+            }
+        }
+
+        self.out.push_str(
+            "        if (getenv(\"KER_PRINT_STATS\")) {\n\
+             \x20           KtStats kt_s = kt_stats(kt_ctx);\n\
+             \x20           fprintf(stderr, \"KER_STATS allocations=%\" PRIu64 \" reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_blocks=%\" PRIu64 \"\\n\",\n\
+             \x20                   kt_s.allocations, kt_s.reuses, kt_s.frees, kt_s.live_blocks);\n\
+             \x20       }\n\
+             \x20       kt_ctx_free(kt_ctx);\n\
+             \x20       return 0;\n\
+             \x20   }\n\
+             \x20   if (kt_st == K_TRAP) {\n\
+             \x20       uint32_t kt_code = 0U, kt_span = 0U;\n\
+             \x20       const char *kt_msg = NULL;\n\
+             \x20       (void)kt_ctx_error(kt_ctx, &kt_code, &kt_span, &kt_msg);\n\
+             \x20       fprintf(stderr, \"Ker trap %u at %u: %s\\n\", kt_code, kt_span, kt_msg ? kt_msg : \"unknown\");\n\
+             \x20       kt_ctx_free(kt_ctx);\n\
+             \x20       return 3;\n\
+             \x20   }\n\
+             \x20   if (kt_st == K_ABORT) {\n\
+             \x20       kt_ctx_abort_discard(kt_ctx);\n\
+             \x20       fprintf(stderr, \"Ker unhandled abort\\n\");\n\
+             \x20       kt_ctx_free(kt_ctx);\n\
+             \x20       return 1;\n\
+             \x20   }\n\
+             \x20   kt_ctx_free(kt_ctx);\n\
+             \x20   return 2;\n\
+             }\n",
+        );
+    }
+}
+
+/// Compute the statically-known active `(prompt_var, HandlerId)` stack at the entry
+/// of each basic block (verified identical across CFG joins by `verify_lir`).
+fn compute_block_prompts(fun: &Fun) -> Vec<Vec<(V, HandlerId)>> {
+    let n = fun.blocks.len();
+    let mut entry_prompts: Vec<Option<Vec<(V, HandlerId)>>> = vec![None; n];
+    entry_prompts[fun.entry.index()] = Some(Vec::new());
+    let mut q = VecDeque::from([fun.entry]);
+    while let Some(b) = q.pop_front() {
+        let mut prompts = entry_prompts[b.index()].as_ref().unwrap().clone();
+        let block = &fun.blocks[b.index()];
+        for (_, op, _) in &block.insts {
+            match op {
+                Op::PushPrompt {
+                    prompt, handler, ..
+                } => prompts.push((*prompt, *handler)),
+                Op::PopPrompt(_) => {
+                    prompts.pop();
+                }
+                _ => {}
+            }
+        }
+        let succs: Vec<B> = match &block.end.0 {
+            Term::Jump(e) => vec![e.0],
+            Term::Branch(_, a, b) => vec![a.0, b.0],
+            Term::ClaimAbort {
+                matched, unmatched, ..
+            }
+            | Term::GuardDescriptor {
+                matched, unmatched, ..
+            } => vec![matched.0, unmatched.0],
+            Term::Switch(_, arms, def) => arms
+                .iter()
+                .map(|(_, e)| e.0)
+                .chain(std::iter::once(def.0))
+                .collect(),
+            Term::Invoke {
+                ok, abort, suspend, ..
+            } => std::iter::once(ok.0)
+                .chain(std::iter::once(abort.0))
+                .chain(suspend.iter().map(|s| s.edge.0))
+                .collect(),
+            Term::Perform { ok, abort, .. } => vec![ok.0, abort.0],
+            Term::TailCall(..) | Term::Return(_) | Term::Propagate | Term::Trap(..) => vec![],
+        };
+        for dst in succs {
+            if entry_prompts[dst.index()].is_none() {
+                entry_prompts[dst.index()] = Some(prompts.clone());
+                q.push_back(dst);
+            }
+        }
+    }
+    entry_prompts
+        .into_iter()
+        .map(|o| o.unwrap_or_default())
+        .collect()
+}
+
+/// Topologically sort Pod/Dual layouts (verified acyclic by `verify_lir`).
+fn compute_pod_order(lir: &Lir) -> Vec<Layout> {
+    fn visit(
+        lir: &Lir,
+        k: Layout,
+        seen: &mut BTreeSet<Layout>,
+        out: &mut Vec<Layout>,
+    ) {
+        if !seen.insert(k) {
+            return;
+        }
+        let d = &lir.layouts[k.index()];
+        for f in &d.fields {
+            if let Rep::Pod(child) = f.rep {
+                visit(lir, child, seen, out);
+            }
+        }
+        out.push(k);
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (i, d) in lir.layouts.iter().enumerate() {
+        if d.kind != LayoutKind::Heap {
+            visit(lir, Layout(i as u32), &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+/// Topologically sort signatures by `Rep::FnPtr(Sig)` references, identifying any
+/// cyclic signatures that need a C struct wrapper.
+fn compute_sig_order(lir: &Lir) -> (Vec<Sig>, BTreeSet<Sig>) {
+    let n = lir.sigs.len();
+    let mut deps: Vec<BTreeSet<Sig>> = vec![BTreeSet::new(); n];
+    for (i, sig) in lir.sigs.iter().enumerate() {
+        for v in sig.params.iter().chain(std::iter::once(&sig.result)) {
+            if let Rep::FnPtr(target) = v.rep {
+                deps[i].insert(target);
+            }
+        }
+    }
+    // Kahn's algorithm for deterministic topological order; remaining nodes form cycles.
+    let mut indeg = vec![0usize; n];
+    let mut rev: Vec<Vec<usize>> = vec![vec![]; n];
+    for (u, ds) in deps.iter().enumerate() {
+        indeg[u] = ds.len();
+        for d in ds {
+            rev[d.index()].push(u);
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(Sig(u as u32));
+        for &v in &rev[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+    let ordered_set: BTreeSet<Sig> = order.iter().copied().collect();
+    let mut cyclic = BTreeSet::new();
+    for i in 0..n {
+        let s = Sig(i as u32);
+        if !ordered_set.contains(&s) {
+            cyclic.insert(s);
+        }
+    }
+    (order, cyclic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::{DefPath, Instance, SpanId};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const S: SpanId = SpanId(0);
+    const U: Val = Val::copy(Rep::Unit);
+    const I: Val = Val::copy(Rep::I64);
+    const I32V: Val = Val::copy(Rep::I32);
+    const F: Val = Val::copy(Rep::F64);
+    const C: Val = Val::copy(Rep::Bool);
+    const EV: Val = Val::copy(Rep::Evidence);
+    const P: Val = Val::copy(Rep::Prompt);
+    const ER: Val = Val::owned(Rep::Erased);
+
+    fn sym(name: &str) -> Sym {
+        Sym(
+            "test@1".into(),
+            vec!["Core".into()],
+            DefPath {
+                namespace: "value".into(),
+                path: vec![name.into()],
+                disambiguator: 0,
+            },
+        )
+    }
+
+    fn inst(out: &[u32], op: Op) -> (Vec<V>, Op, SpanId) {
+        (out.iter().copied().map(V).collect(), op, S)
+    }
+
+    fn inst_span(out: &[u32], op: Op, span: u32) -> (Vec<V>, Op, SpanId) {
+        (out.iter().copied().map(V).collect(), op, SpanId(span))
+    }
+
+    fn block(params: &[u32], insts: Vec<(Vec<V>, Op, SpanId)>, term: Term) -> Block {
+        Block {
+            params: params.iter().copied().map(V).collect(),
+            insts,
+            end: (term, S),
+            cold: false,
+        }
+    }
+
+    fn cold_block(params: &[u32], insts: Vec<(Vec<V>, Op, SpanId)>, term: Term, span: u32) -> Block {
+        Block {
+            params: params.iter().copied().map(V).collect(),
+            insts,
+            end: (term, SpanId(span)),
+            cold: true,
+        }
+    }
+
+    fn edge(b: u32, vs: &[u32]) -> Edge {
+        (B(b), vs.iter().copied().map(V).collect())
+    }
+
+    fn runtime_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime")
+    }
+
+    fn test_tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join("ker_c_emit_v2_tests")
+            .join(format!("{}_{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    fn parse_stats(stderr: &str) -> (u64, u64, u64, u64) {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with("KER_STATS "))
+            .unwrap_or_else(|| panic!("missing KER_STATS in stderr:\n{stderr}"));
+        let mut allocs = 0;
+        let mut reuses = 0;
+        let mut frees = 0;
+        let mut live = 0;
+        for part in line.split_whitespace().skip(1) {
+            let (k, v) = part.split_once('=').expect("k=v");
+            let n: u64 = v.parse().expect("u64 stat");
+            match k {
+                "allocations" => allocs = n,
+                "reuses" => reuses = n,
+                "frees" => frees = n,
+                "live_blocks" => live = n,
+                _ => {}
+            }
+        }
+        (allocs, reuses, frees, live)
+    }
+
+    /// Compile emitted C11 + runtime_v2.c (and any extra C files) into an executable
+    /// with strict warnings + ASan + UBSan, then execute it and return (exit_code, stdout, stderr).
+    fn compile_and_run_exe(
+        name: &str,
+        c_code: &str,
+        extra_c_files: &[(&str, &str)],
+        print_stats: bool,
+    ) -> (i32, String, String) {
+        compile_and_run_exe_with_flags(name, c_code, extra_c_files, &[], print_stats)
+    }
+
+    fn compile_and_run_exe_with_flags(
+        name: &str,
+        c_code: &str,
+        extra_c_files: &[(&str, &str)],
+        extra_cflags: &[&str],
+        print_stats: bool,
+    ) -> (i32, String, String) {
+        let dir = test_tmp_dir(name);
+        let rt_dir = runtime_dir();
+        let gen_c = dir.join("gen.c");
+        std::fs::write(&gen_c, c_code).expect("write gen.c");
+
+        let mut extra_paths = Vec::new();
+        for (fname, content) in extra_c_files {
+            let p = dir.join(fname);
+            std::fs::write(&p, content).expect("write extra c");
+            extra_paths.push(p);
+        }
+
+        let gen_obj = dir.join("gen.o");
+        let mut compile_gen_cmd = Command::new("clang");
+        compile_gen_cmd
+            .args([
+                "-c",
+                "-std=c11",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wpedantic",
+                "-Wshadow",
+                "-Wmisleading-indentation",
+                "-fstrict-aliasing",
+                "-fsanitize=address,undefined",
+            ])
+            .args(extra_cflags)
+            .arg("-I")
+            .arg(&rt_dir)
+            .arg(&gen_c)
+            .arg("-o")
+            .arg(&gen_obj);
+        let compile_gen = compile_gen_cmd.output().expect("run clang -c on gen.c");
+        assert!(
+            compile_gen.status.success(),
+            "clang -Wpedantic -Wshadow failed on generated C for {name}:\nstdout:\n{}\nstderr:\n{}\n--- C CODE ---\n{c_code}",
+            String::from_utf8_lossy(&compile_gen.stdout),
+            String::from_utf8_lossy(&compile_gen.stderr),
+        );
+
+        let bin = dir.join("prog");
+        let mut cmd = Command::new("clang");
+        cmd.args([
+            "-std=c11",
+            "-O2",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wmisleading-indentation",
+            "-fstrict-aliasing",
+            "-fsanitize=address,undefined",
+        ])
+        .args(extra_cflags)
+        .arg("-I")
+        .arg(&rt_dir)
+        .arg(&gen_obj)
+        .arg(rt_dir.join("runtime_v2.c"));
+        for p in &extra_paths {
+            cmd.arg(p);
+        }
+        cmd.arg("-o").arg(&bin);
+
+        let compile = cmd.output().expect("run clang");
+        assert!(
+            compile.status.success(),
+            "clang failed for {name}:\nstdout:\n{}\nstderr:\n{}\n--- C CODE ---\n{c_code}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+
+        let mut run = Command::new(&bin);
+        if print_stats {
+            run.env("KER_PRINT_STATS", "1");
+        }
+        let out = run.output().expect("run compiled binary");
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (code, stdout, stderr)
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 1: @fbip(0) unique cell reuse loop + linked-list node reuse
+    //         (0 allocations during loop, reuses > 0, live_blocks == 0, 0 ASan/UBSan)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_fbip_unique_reuse_loop_and_list() {
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let k0 = Val::owned(Rep::Token(Layout(0)));
+
+        // Layout 0: Heap cell { a: I64, b: I64 } (32B, align 8, class 1)
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+
+        // Sig 0: @fbip(0) fn fbip_loop(unique cell: Ref(0), n: I64) -> Ref(0)
+        // Loops n times: extracts (a, b), DropReuse(cell), AllocReuse(tok, 0, [b, a + 1]), decrements counter!
+        // Note: counter increments from 0 to n (since lir only has ADD_I64 and EQ_I64).
+        let mut s_fbip = Signature::normal(vec![r0, I], r0);
+        s_fbip.fbip = true;
+        s_fbip.unique_params.insert(0);
+
+        // Sig 1: main() -> I64
+        let s_main = Signature::normal(vec![], I);
+
+        // fbip_loop vals:
+        // 0: cell_in (r0), 1: limit (I), 2: zero (I), 3: one (I),
+        // 4: cur_cell (r0), 5: i (I), 6: done (C),
+        // 7: a (I), 8: b (I), 9: a_plus_1 (I), 10: tok (k0), 11: next_cell (r0), 12: next_i (I),
+        // 13: final_cell (r0)
+        let fbip_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![r0, I, I, I, r0, I, C, I, I, I, k0, r0, I, r0],
+            blocks: vec![
+                block(
+                    &[0, 1],
+                    vec![
+                        inst(&[2], Op::Const(Literal::I64(0))),
+                        inst(&[3], Op::Const(Literal::I64(1))),
+                    ],
+                    Term::Jump(edge(1, &[0, 2])),
+                ),
+                block(
+                    &[4, 5],
+                    vec![inst(&[6], Op::Pure(EQ_I64, vec![V(5), V(1)]))],
+                    Term::Branch(V(6), edge(3, &[4]), edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![
+                        inst(&[7], Op::Field(V(4), 0)),
+                        inst(&[8], Op::Field(V(4), 1)),
+                        inst(&[9], Op::Pure(ADD_I64, vec![V(7), V(3)])),
+                        inst(&[10], Op::DropReuse(Layout(0), V(4))),
+                        inst(&[11], Op::AllocReuse(Layout(0), V(10), 0, vec![V(8), V(9)])),
+                        inst(&[12], Op::Pure(ADD_I64, vec![V(5), V(3)])),
+                    ],
+                    Term::Jump(edge(1, &[11, 12])),
+                ),
+                block(&[13], vec![], Term::Return(V(13))),
+            ],
+        };
+
+        // main() allocates 1 initial cell (10, 20), runs fbip_loop(cell, 1000),
+        // reads out a + b (after 1000 swaps+increments: 10+500=510, 20+500=520 => sum 1030),
+        // drops the cell, returns 1030.
+        // vals: 0:10(I), 1:20(I), 2:1000(I), 3:cell(r0), 4:out_cell(r0), 5:a(I), 6:b(I), 7:sum(I)
+        let main_fun = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![I, I, I, r0, r0, I, I, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Const(Literal::I64(10))),
+                    inst(&[1], Op::Const(Literal::I64(20))),
+                    inst(&[2], Op::Const(Literal::I64(1000))),
+                    inst(&[3], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                    inst(
+                        &[4],
+                        Op::Call(Target::Direct(sym("fbip_loop")), vec![V(3), V(2)]),
+                    ),
+                    inst(&[5], Op::Field(V(4), 0)),
+                    inst(&[6], Op::Field(V(4), 1)),
+                    inst(&[7], Op::Pure(ADD_I64, vec![V(5), V(6)])),
+                    inst(&[], Op::Drop(V(4))),
+                ],
+                Term::Return(V(7)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout],
+            sigs: vec![s_fbip, s_main],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("fbip_loop"), fbip_fun);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        // 1A: Exe mode test checking exact output, stats (1 alloc total = 0 inside loop, 1000 reuses, 0 live).
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 fbip exe");
+        let (code, stdout, stderr) = compile_and_run_exe("test1_fbip_exe", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "1030");
+        let (allocs, reuses, frees, live) = parse_stats(&stderr);
+        assert_eq!(allocs, 1, "expected 1 initial alloc and 0 during loop");
+        assert_eq!(reuses, 1000, "expected 1000 in-place reuses");
+        assert_eq!(frees, 1, "expected 1 free on drop");
+        assert_eq!(live, 0, "expected 0 live blocks");
+
+        // 1B: Direct harness verifying allocations == 0 strictly across the @fbip(0) call itself!
+        // F4 forbids exporting `fbip_loop` directly because it has `unique_params`; verify that
+        // rejection first, then drive `fbip_loop` through a non-unique exported wrapper that
+        // snapshots KtStats immediately before & after calling `fbip_loop`!
+        let mut lir2 = lir.clone();
+        let err_unique_export =
+            emit_c11(&lir2, &[sym("fbip_loop")], EmitMode::Shared).expect_err("F4 must reject unique_params export");
+        assert!(
+            err_unique_export.iter().any(|e| e.contains("unique_params")),
+            "expected unique_params export error, got: {err_unique_export:?}"
+        );
+
+        let s_bench = Signature::normal(vec![I, I, I], r0);
+        let s_snap = Signature::normal(vec![], U);
+        lir2.sigs.push(s_bench); // Sig(2)
+        lir2.sigs.push(s_snap); // Sig(3)
+        lir2.externs.insert(sym("snap_before"), Sig(3));
+        lir2.externs.insert(sym("snap_after"), Sig(3));
+        lir2.funcs.insert(
+            sym("run_fbip_bench"),
+            Fun {
+                sig: Sig(2),
+                entry: B(0),
+                vals: vec![I, I, I, r0, U, r0, U],
+                blocks: vec![block(
+                    &[0, 1, 2],
+                    vec![
+                        inst(&[3], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                        inst(&[4], Op::Call(Target::Extern(sym("snap_before")), vec![])),
+                        inst(
+                            &[5],
+                            Op::Call(Target::Direct(sym("fbip_loop")), vec![V(3), V(2)]),
+                        ),
+                        inst(&[6], Op::Call(Target::Extern(sym("snap_after")), vec![])),
+                    ],
+                    Term::Return(V(5)),
+                )],
+            },
+        );
+        let shared_c2 = emit_c11(&lir2, &[sym("run_fbip_bench")], EmitMode::Shared)
+            .expect("emit_c11 fbip shared wrapper");
+        let harness = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+#include <stdio.h>
+
+typedef struct { KtHeader h; int64_t a; int64_t b; } TestCell;
+static KtStats g_before, g_after;
+uint8_t snap_before(KtCtx *ctx) { g_before = kt_stats(ctx); return 0; }
+uint8_t snap_after(KtCtx *ctx) { g_after = kt_stats(ctx); return 0; }
+extern int32_t kt_export_run_fbip_bench(KtCtx *ctx, int64_t a, int64_t b, int64_t n, KtHeader **out);
+
+int main(void) {
+    KtCtx *ctx = kt_ctx_new();
+    assert(ctx != NULL);
+    KtHeader *out = NULL;
+    assert(kt_export_run_fbip_bench(ctx, 10, 20, 5000, &out) == K_OK);
+    assert(out != NULL);
+
+    /* STRICT @fbip(0) check: ZERO allocations during the 5000-iter loop! */
+    assert(g_after.allocations - g_before.allocations == 0);
+    assert(g_after.reuses - g_before.reuses == 5000);
+    TestCell *tc = (TestCell *)out;
+    assert(tc->a == 2510 && tc->b == 2520);
+
+    kt_drop(ctx, out);
+    KtStats end = kt_stats(ctx);
+    assert(end.live_blocks == 0);
+    kt_ctx_free(ctx);
+    printf("FBIP_STRICT_OK\n");
+    return 0;
+}
+"#;
+        let (code2, stdout2, stderr2) = compile_and_run_exe(
+            "test1_fbip_strict",
+            &shared_c2,
+            &[("harness.c", harness)],
+            false,
+        );
+        assert_eq!(code2, 0, "stderr:\n{stderr2}");
+        assert_eq!(stdout2.trim(), "FBIP_STRICT_OK");
+
+        // 1C: Strong-pointer linked-list traversal & in-place map/reuse (Layout with nstrong = 1, Switch on tag).
+        let rn = Val::owned(Rep::Ref(Layout(0)));
+        let brn = Val::borrowed(Rep::Ref(Layout(0)));
+        let kn = Val::owned(Rep::Token(Layout(0)));
+        // Node layout: strong next pointer at 16, i64 val at 24; tags {0 = Nil, 1 = Cons}
+        let node_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![rn, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0, 1]),
+            allocation_class: 1,
+        };
+        // Extern mk_nil() -> Ref(0) (creates tag=0 node with next=NULL, val=0)
+        // Function inc_list(node: Ref(0)) -> Ref(0) recursively maps val -> val + 10 using DropReuse + AllocReuse!
+        let s_nil = Signature::normal(vec![], rn);
+        let s_map = Signature::normal(vec![rn], rn);
+        let s_sum = Signature::normal(vec![rn], I);
+        let s_entry = Signature::normal(vec![], I);
+
+        // inc_list(n: Ref(0)) -> Ref(0):
+        // b0(0:rn): Switch(0, [(0, b1), (1, b2)], default b1)
+        // b1(): Return(0)  (Nil unchanged)
+        // b2(): 1:brn=Field(0,0); 2:I=Field(0,1); 3:rn=Dup(1); 4:kn=DropReuse(0,0);
+        //       5:rn=Call(inc_list, [3]); 6:I=Const(10); 7:I=ADD_I64(2,6);
+        //       8:rn=AllocReuse(0, 4, 1, [5, 7]); Return(8)
+        let inc_list = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![rn, brn, I, rn, kn, rn, I, I, rn],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![],
+                    Term::Switch(V(0), vec![(0, edge(1, &[])), (1, edge(2, &[]))], edge(1, &[])),
+                ),
+                block(&[], vec![], Term::Return(V(0))),
+                block(
+                    &[],
+                    vec![
+                        inst(&[1], Op::Field(V(0), 0)),
+                        inst(&[2], Op::Field(V(0), 1)),
+                        inst(&[3], Op::Dup(V(1))),
+                        inst(&[4], Op::DropReuse(Layout(0), V(0))),
+                        inst(&[5], Op::Call(Target::Direct(sym("inc_list")), vec![V(3)])),
+                        inst(&[6], Op::Const(Literal::I64(10))),
+                        inst(&[7], Op::Pure(ADD_I64, vec![V(2), V(6)])),
+                        inst(&[8], Op::AllocReuse(Layout(0), V(4), 1, vec![V(5), V(7)])),
+                    ],
+                    Term::Return(V(8)),
+                ),
+            ],
+        };
+
+        // sum_drop(n: Ref(0)) -> I64: sums list values while consuming/dropping every node!
+        // b0(0:rn): 1:I=Const(0); Jump(b1, [0, 1])
+        // b1(2:rn, 3:I): Switch(2, [(0, b2), (1, b3)], default b2)
+        // b2(): Drop(2); Return(3)
+        // b3(): 4:brn=Field(2,0); 5:I=Field(2,1); 6:rn=Dup(4); Drop(2); 7:I=ADD_I64(3,5); Jump(b1, [6, 7])
+        let sum_drop = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![rn, I, rn, I, brn, I, rn, I],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![inst(&[1], Op::Const(Literal::I64(0)))],
+                    Term::Jump(edge(1, &[0, 1])),
+                ),
+                block(
+                    &[2, 3],
+                    vec![],
+                    Term::Switch(V(2), vec![(0, edge(2, &[])), (1, edge(3, &[]))], edge(2, &[])),
+                ),
+                block(&[], vec![inst(&[], Op::Drop(V(2)))], Term::Return(V(3))),
+                block(
+                    &[],
+                    vec![
+                        inst(&[4], Op::Field(V(2), 0)),
+                        inst(&[5], Op::Field(V(2), 1)),
+                        inst(&[6], Op::Dup(V(4))),
+                        inst(&[], Op::Drop(V(2))),
+                        inst(&[7], Op::Pure(ADD_I64, vec![V(3), V(5)])),
+                    ],
+                    Term::Jump(edge(1, &[6, 7])),
+                ),
+            ],
+        };
+
+        // main(): builds [1, 2, 3], calls inc_list -> [11, 12, 13], sums -> 36!
+        let list_main = Fun {
+            sig: Sig(3),
+            entry: B(0),
+            vals: vec![rn, I, I, I, rn, rn, rn, rn, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Extern(sym("mk_nil")), vec![])),
+                    inst(&[1], Op::Const(Literal::I64(1))),
+                    inst(&[2], Op::Const(Literal::I64(2))),
+                    inst(&[3], Op::Const(Literal::I64(3))),
+                    // Use DropReuse/AllocReuse? Or extern mk_cons for building since Pack requires 1 tag.
+                    inst(&[4], Op::Call(Target::Extern(sym("mk_cons")), vec![V(0), V(3)])),
+                    inst(&[5], Op::Call(Target::Extern(sym("mk_cons")), vec![V(4), V(2)])),
+                    inst(&[6], Op::Call(Target::Extern(sym("mk_cons")), vec![V(5), V(1)])),
+                    inst(&[7], Op::Call(Target::Direct(sym("inc_list")), vec![V(6)])),
+                    inst(&[8], Op::Call(Target::Direct(sym("sum_drop")), vec![V(7)])),
+                ],
+                Term::Return(V(8)),
+            )],
+        };
+
+        let s_cons = Signature::normal(vec![rn, I], rn);
+        let mut lir_list = Lir {
+            layouts: vec![node_layout],
+            sigs: vec![s_nil, s_map, s_sum, s_entry, s_cons],
+            ..Lir::default()
+        };
+        lir_list.externs.insert(sym("mk_nil"), Sig(0));
+        lir_list.externs.insert(sym("mk_cons"), Sig(4));
+        lir_list.funcs.insert(sym("inc_list"), inc_list);
+        lir_list.funcs.insert(sym("sum_drop"), sum_drop);
+        lir_list.funcs.insert(sym("main"), list_main);
+
+        let list_c = emit_c11(&lir_list, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 list");
+        let list_helpers = r#"
+#include "runtime_v2.h"
+typedef struct { KtHeader h; KtHeader *next; int64_t val; } ListNode;
+KtHeader *mk_nil(KtCtx *ctx) {
+    ListNode *n = (ListNode *)kt_alloc(ctx, KT_D_BUILTIN_COUNT + 0U, 0U);
+    n->next = NULL;
+    n->val = 0;
+    return &n->h;
+}
+KtHeader *mk_cons(KtCtx *ctx, KtHeader *tail, int64_t head) {
+    ListNode *n = (ListNode *)kt_alloc(ctx, KT_D_BUILTIN_COUNT + 0U, 1U);
+    n->next = tail;
+    n->val = head;
+    return &n->h;
+}
+"#;
+        let (code3, stdout3, stderr3) = compile_and_run_exe(
+            "test1_linked_list",
+            &list_c,
+            &[("helpers.c", list_helpers)],
+            true,
+        );
+        assert_eq!(code3, 0, "stderr:\n{stderr3}");
+        assert_eq!(stdout3.trim(), "36");
+        let (a3, r3, f3, l3) = parse_stats(&stderr3);
+        assert_eq!(a3, 4, "1 nil + 3 cons");
+        assert_eq!(r3, 3, "all 3 cons cells reused in-place by inc_list");
+        assert_eq!(f3, 4, "all 4 nodes freed");
+        assert_eq!(l3, 0, "zero leaks");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 2: Unboxed Dual arithmetic function (0 heap allocs, exact primal & tangent)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_unboxed_dual_arithmetic() {
+        let dual_layout = LayoutDef {
+            kind: LayoutKind::Dual,
+            size: 16,
+            align: 8,
+            fields: vec![F, F],
+            offsets: vec![0, 8],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        };
+        let dval = Val::copy(Rep::Pod(Layout(0)));
+
+        // @fbip(0) fn dual_add(x: Dual, y: Dual) -> Dual
+        let mut s_add = Signature::normal(vec![dval, dval], dval);
+        s_add.fbip = true;
+        // @fbip(0) fn main() -> Dual
+        let mut s_main = Signature::normal(vec![], dval);
+        s_main.fbip = true;
+
+        // dual_add(x, y):
+        // 0:x, 1:y, 2:xp, 3:xt, 4:yp, 5:yt, 6:rp, 7:rt, 8:res
+        let dual_add = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![dval, dval, F, F, F, F, F, F, dval],
+            blocks: vec![block(
+                &[0, 1],
+                vec![
+                    inst(&[2], Op::Field(V(0), 0)),
+                    inst(&[3], Op::Field(V(0), 1)),
+                    inst(&[4], Op::Field(V(1), 0)),
+                    inst(&[5], Op::Field(V(1), 1)),
+                    inst(&[6], Op::Pure(ADD_F64, vec![V(2), V(4)])),
+                    inst(&[7], Op::Pure(ADD_F64, vec![V(3), V(5)])),
+                    inst(&[8], Op::Pack(Layout(0), vec![V(6), V(7)])),
+                ],
+                Term::Return(V(8)),
+            )],
+        };
+
+        // main(): dual_add(Dual(1.5, 0.25), dual_add(Dual(2.25, 0.75), Dual(-0.5, 3.0)))
+        // = Dual(3.25, 4.0)
+        let main_fun = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![F, F, F, F, F, F, dval, dval, dval, dval, dval],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Const(Literal::F64(1.5f64.to_bits()))),
+                    inst(&[1], Op::Const(Literal::F64(0.25f64.to_bits()))),
+                    inst(&[2], Op::Const(Literal::F64(2.25f64.to_bits()))),
+                    inst(&[3], Op::Const(Literal::F64(0.75f64.to_bits()))),
+                    inst(&[4], Op::Const(Literal::F64((-0.5f64).to_bits()))),
+                    inst(&[5], Op::Const(Literal::F64(3.0f64.to_bits()))),
+                    inst(&[6], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                    inst(&[7], Op::Pack(Layout(0), vec![V(2), V(3)])),
+                    inst(&[8], Op::Pack(Layout(0), vec![V(4), V(5)])),
+                    inst(
+                        &[9],
+                        Op::Call(Target::Direct(sym("dual_add")), vec![V(7), V(8)]),
+                    ),
+                    inst(
+                        &[10],
+                        Op::Call(Target::Direct(sym("dual_add")), vec![V(6), V(9)]),
+                    ),
+                ],
+                Term::Return(V(10)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![dual_layout],
+            sigs: vec![s_add, s_main],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("dual_add"), dual_add);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 dual");
+        assert!(
+            c_code.contains("double primal;") && c_code.contains("double tangent;"),
+            "Dual struct must emit inline primal/tangent fields"
+        );
+        let (code, stdout, stderr) = compile_and_run_exe("test2_dual", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "Dual(3.25, 4)");
+        let (allocs, reuses, frees, live) = parse_stats(&stderr);
+        assert_eq!(allocs, 0, "unboxed Dual must perform 0 heap allocations");
+        assert_eq!(reuses, 0);
+        assert_eq!(frees, 0);
+        assert_eq!(live, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 3: Effect abort + ArmFinally/RunFinally + ClaimAbort
+    //         (matched, unmatched propagation across nested prompts, finalizer runs once, 0 leaks,
+    //          plus trapping inner finalizer letting outer finalizer run first!)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_effect_abort_finally_and_claim() {
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let label_outer = Label {
+            effect: sym("OuterEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let label_inner = Label {
+            effect: sym("InnerEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // Sigs:
+        // 0: main() -> I64
+        // 1: inner_abort_self(cell: r0) -> I64  (Status::ABORT)
+        // 2: inner_abort_outer(cell: r0) -> I64 (Status::ABORT)
+        // 3: cleanup_drop(cell: r0, tag: I) -> U (Status::NORMAL)
+        // 4: extern log_fin(tag: I) -> U (Status::NORMAL)
+        // 5: extern abort_parent_prompt(op: I32, payload: r0) -> U (Status::ABORT)
+        // 6: extern get_fin_log() -> I64 (Status::NORMAL)
+        let s_main = Signature::normal(vec![], I);
+        let mut s_inner = Signature::normal(vec![r0], I);
+        s_inner.status = Status::ABORT;
+        let s_cleanup = Signature::normal(vec![r0, I], U);
+        let s_log = Signature::normal(vec![I], U);
+        let mut s_abort_parent = Signature::normal(vec![I32V, r0], U);
+        s_abort_parent.status = Status::ABORT;
+        let s_get_log = Signature::normal(vec![], I);
+
+        // cleanup_drop(cell, tag): calls log_fin(tag), drops cell, returns ()
+        let cleanup_fun = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![r0, I, U],
+            blocks: vec![block(
+                &[0, 1],
+                vec![
+                    inst(&[2], Op::Call(Target::Extern(sym("log_fin")), vec![V(1)])),
+                    inst(&[], Op::Drop(V(0))),
+                ],
+                Term::Return(V(2)),
+            )],
+        };
+
+        // inner_abort_self(cell): pushes prompt(InnerEff), arms cleanup_drop(cell, 1),
+        // invokes ABORT_UNIT -> abort path runs RunFinally, ClaimAbort matches -> drops pkt, pops prompt, returns 100!
+        // vals: 0:cell(r0), 1:p(P), 2:ev(EV), 3:tag1(I), 4:ok_u(U), 5:ret_ok(I),
+        //       6:op(I32), 7:pkt(ER), 8:ret_matched(I)
+        let inner_self = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![r0, P, EV, I, U, I, I32V, ER, I],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![
+                        inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[3], Op::Const(Literal::I64(1))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(1),
+                                handler: HandlerId(1),
+                                outer_evidence: V(2),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(1), Target::Direct(sym("cleanup_drop")), vec![V(0), V(3)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Prim(ABORT_UNIT),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                // ok (not taken dynamically)
+                block(
+                    &[4],
+                    vec![
+                        inst(&[], Op::RunFinally(V(1))),
+                        inst(&[], Op::PopPrompt(V(1))),
+                        inst(&[5], Op::Const(Literal::I64(999))),
+                    ],
+                    Term::Return(V(5)),
+                ),
+                // abort
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(1)))],
+                    Term::ClaimAbort {
+                        prompt: V(1),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                // matched
+                block(
+                    &[6, 7],
+                    vec![
+                        inst(&[], Op::Drop(V(7))),
+                        inst(&[], Op::PopPrompt(V(1))),
+                        inst(&[8], Op::Const(Literal::I64(100))),
+                    ],
+                    Term::Return(V(8)),
+                ),
+                // unmatched
+                block(&[], vec![inst(&[], Op::PopPrompt(V(1)))], Term::Propagate),
+            ],
+        };
+
+        // inner_abort_outer(cell): pushes prompt(InnerEff), arms cleanup_drop(cell, 2),
+        // packs payload cell (77, 88), invokes extern abort_parent_prompt(7, payload).
+        // Abort targets OUTER prompt! So inner's RunFinally(P_inner) runs cleanup_drop(2),
+        // ClaimAbort(P_inner) is UNMATCHED -> PopPrompt(P_inner) -> Propagate!
+        // vals: 0:cell(r0), 1:p(P), 2:ev(EV), 3:tag2(I), 4:op7(I32), 5:77(I), 6:88(I), 7:pkt_cell(r0),
+        //       8:ok_u(U), 9:ret_ok(I), 10:op(I32), 11:pkt(ER), 12:ret_m(I)
+        let inner_outer = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![r0, P, EV, I, I32V, I, I, r0, U, I, I32V, ER, I],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![
+                        inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[3], Op::Const(Literal::I64(2))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(1),
+                                handler: HandlerId(1),
+                                outer_evidence: V(2),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(1), Target::Direct(sym("cleanup_drop")), vec![V(0), V(3)]),
+                        ),
+                        inst(&[4], Op::Const(Literal::I32(7))),
+                        inst(&[5], Op::Const(Literal::I64(77))),
+                        inst(&[6], Op::Const(Literal::I64(88))),
+                        inst(&[7], Op::Pack(Layout(0), vec![V(5), V(6)])),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Extern(sym("abort_parent_prompt")),
+                        args: vec![V(4), V(7)],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[8],
+                    vec![
+                        inst(&[], Op::RunFinally(V(1))),
+                        inst(&[], Op::PopPrompt(V(1))),
+                        inst(&[9], Op::Const(Literal::I64(998))),
+                    ],
+                    Term::Return(V(9)),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(1)))],
+                    Term::ClaimAbort {
+                        prompt: V(1),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[10, 11],
+                    vec![
+                        inst(&[], Op::Drop(V(11))),
+                        inst(&[], Op::PopPrompt(V(1))),
+                        inst(&[12], Op::Const(Literal::I64(997))),
+                    ],
+                    Term::Return(V(12)),
+                ),
+                block(&[], vec![inst(&[], Op::PopPrompt(V(1)))], Term::Propagate),
+            ],
+        };
+
+        // main():
+        // 1) Push outer prompt P_outer, arm cleanup_drop(c_outer, 3).
+        // 2) Call inner_abort_self(c1) -> matches inside inner, returns 100, log has [1].
+        // 3) Invoke inner_abort_outer(c2) -> aborts to P_outer!
+        //    inner runs cleanup_drop(2) and propagates;
+        //    main's abort path runs cleanup_drop(3), then ClaimAbort(P_outer) MATCHES!
+        //    Unboxes packet (via GuardDescriptor Layout(0)) -> extracts 77 + 88 = 165, drops packet!
+        //    Calls get_fin_log() -> base-10 encoded sequence 123!
+        //    Returns 100 + 165 + 123000 = 123265 (encoding all three checks uniquely!).
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![
+                P, EV, I, I, r0, r0, r0, // 0..6
+                I, // 7: r1 (from inner_self)
+                I, // 8: ok_r2 (unused path)
+                I32V, ER, // 9: op_id, 10: pkt
+                r0, I, I, I, // 11: unboxed pkt, 12: f0, 13: f1, 14: sum_pkt
+                I, I, // 15: fin_log (encoded 123000), 16: total
+                I, I, // 17: s1, 18: ret_bad
+                I, // 19: ok_ret
+            ],
+            blocks: vec![
+                // b0: push outer prompt, arm outer finalizer, invoke inner_self
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[2], Op::Const(Literal::I64(3))),
+                        inst(&[3], Op::Const(Literal::I64(0))),
+                        inst(&[4], Op::Pack(Layout(0), vec![V(2), V(3)])),
+                        inst(&[5], Op::Pack(Layout(0), vec![V(2), V(3)])),
+                        inst(&[6], Op::Pack(Layout(0), vec![V(2), V(3)])),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(0),
+                                handler: HandlerId(0),
+                                outer_evidence: V(1),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(0), Target::Direct(sym("cleanup_drop")), vec![V(4), V(2)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Direct(sym("inner_abort_self")),
+                        args: vec![V(5)],
+                        ok: edge(1, &[]),
+                        abort: edge(3, &[]),
+                        suspend: None,
+                    },
+                ),
+                // b1(7: r1): now invoke inner_abort_outer(V(6))
+                block(
+                    &[7],
+                    vec![],
+                    Term::Invoke {
+                        callee: Target::Direct(sym("inner_abort_outer")),
+                        args: vec![V(6)],
+                        ok: edge(2, &[]),
+                        abort: edge(4, &[]),
+                        suspend: None,
+                    },
+                ),
+                // b2(8: ok_r2): unreachable dynamically
+                block(
+                    &[8],
+                    vec![
+                        inst(&[], Op::RunFinally(V(0))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[19], Op::Const(Literal::I64(-1))),
+                    ],
+                    Term::Return(V(19)),
+                ),
+                // b3: abort from inner_self (must drop V(6) before trapping/cleaning)
+                cold_block(
+                    &[],
+                    vec![
+                        inst(&[], Op::Drop(V(6))),
+                        inst(&[], Op::RunFinally(V(0))),
+                    ],
+                    Term::Trap(TrapCode::Explicit, SpanId(30)),
+                    30,
+                ),
+                // b4: abort from inner_outer (expected!)
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(0)))],
+                    Term::ClaimAbort {
+                        prompt: V(0),
+                        matched: edge(5, &[]),
+                        unmatched: edge(8, &[]),
+                    },
+                ),
+                // b5(9: op_id, 10: pkt): check descriptor Layout(0)
+                block(
+                    &[9, 10],
+                    vec![],
+                    Term::GuardDescriptor {
+                        value: V(10),
+                        layout: Layout(0),
+                        matched: edge(6, &[]),
+                        unmatched: edge(7, &[]),
+                    },
+                ),
+                // b6: descriptor matched -> unbox, read fields, drop, pop prompt, compute answer
+                block(
+                    &[],
+                    vec![
+                        inst(&[11], Op::Unbox(Layout(0), V(10))),
+                        inst(&[12], Op::Field(V(11), 0)),
+                        inst(&[13], Op::Field(V(11), 1)),
+                        inst(&[], Op::Drop(V(11))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[14], Op::Pure(ADD_I64, vec![V(12), V(13)])),
+                        inst(&[15], Op::Call(Target::Extern(sym("get_fin_log")), vec![])),
+                        inst(&[17], Op::Pure(ADD_I64, vec![V(7), V(14)])),
+                        inst(&[16], Op::Pure(ADD_I64, vec![V(17), V(15)])),
+                    ],
+                    Term::Return(V(16)),
+                ),
+                // b7: descriptor mismatch
+                block(
+                    &[],
+                    vec![
+                        inst(&[], Op::Drop(V(10))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[18], Op::Const(Literal::I64(-2))),
+                    ],
+                    Term::Return(V(18)),
+                ),
+                // b8: unmatched outer prompt (should never happen)
+                cold_block(
+                    &[],
+                    vec![],
+                    Term::Trap(TrapCode::Explicit, SpanId(31)),
+                    31,
+                ),
+            ],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout],
+            sigs: vec![
+                s_main,
+                s_inner,
+                s_cleanup,
+                s_log,
+                s_abort_parent,
+                s_get_log,
+            ],
+            handlers: vec![
+                HandlerDesc {
+                    label: label_outer,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: label_inner,
+                    scoped_instance: true, // also exercises scoped_instance runtime label key!
+                    clauses: vec![],
+                    state: None,
+                },
+            ],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("log_fin"), Sig(3));
+        lir.externs.insert(sym("abort_parent_prompt"), Sig(4));
+        lir.externs.insert(sym("get_fin_log"), Sig(5));
+        lir.funcs.insert(sym("cleanup_drop"), cleanup_fun);
+        lir.funcs.insert(sym("inner_abort_self"), inner_self);
+        lir.funcs.insert(sym("inner_abort_outer"), inner_outer);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 effects");
+        let helpers = r#"
+#include "runtime_v2.h"
+static int64_t g_fin_log = 0;
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    (void)ctx;
+    g_fin_log = g_fin_log * 10 + tag;
+    return 0;
+}
+int64_t get_fin_log(KtCtx *ctx) {
+    (void)ctx;
+    return g_fin_log * 1000;
+}
+uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
+    if (!ctx->prompts || !ctx->prompts->parent) {
+        kt_trap(ctx, KT_ERR_INVALID, 0U, "no parent prompt");
+    }
+    kt_abort_set(ctx, ctx->prompts->parent, (uint32_t)op, payload);
+    return 0;
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test3_effects_finally",
+            &c_code,
+            &[("eff_helpers.c", helpers)],
+            true,
+        );
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        // 100 (inner_self) + (77+88=165) (claimed packet) + 123000 (finalizer order 1 -> 2 -> 3!)
+        assert_eq!(stdout.trim(), "123265");
+        let (_allocs, _reuses, _frees, live) = parse_stats(&stderr);
+        assert_eq!(live, 0, "zero leaks after matched & unmatched abort + finalizers");
+
+        // 3B: Trapping inner finalizer MUST still allow outer language finalizer to run,
+        // and then raise the FIRST trap (exit 3) at ClaimAbort!
+        let mut lir_trap = lir.clone();
+        // Replace cleanup_drop with one that logs tag and traps if tag == 2 (inner_abort_outer's finalizer)!
+        // Use extern log_fin_or_trap(tag: I) -> U.
+        lir_trap.funcs.get_mut(&sym("cleanup_drop")).unwrap().blocks[0].insts[0].1 =
+            Op::Call(Target::Extern(sym("log_fin")), vec![V(1)]);
+        let trap_helpers = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("FIN:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 2) {
+        kt_trap(ctx, KT_ERR_INVALID, 222U, "inner finalizer trapped");
+    }
+    return 0;
+}
+int64_t get_fin_log(KtCtx *ctx) { (void)ctx; return 0; }
+uint8_t abort_parent_prompt(KtCtx *ctx, int32_t op, KtHeader *payload) {
+    kt_abort_set(ctx, ctx->prompts->parent, (uint32_t)op, payload);
+    return 0;
+}
+"#;
+        let c_code_trap = emit_c11(&lir_trap, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 trapping finally");
+        let (code_t, stdout_t, stderr_t) = compile_and_run_exe(
+            "test3b_trapping_finally",
+            &c_code_trap,
+            &[("trap_helpers.c", trap_helpers)],
+            false,
+        );
+        assert_eq!(code_t, 3, "expected trap exit 3, stderr:\n{stderr_t}");
+        assert_eq!(
+            stdout_t, "FIN:1\nFIN:2\nFIN:3\n",
+            "outer finalizer (FIN:3) MUST run even after inner finalizer (FIN:2) trapped!"
+        );
+        assert!(
+            stderr_t.contains("inner finalizer trapped") && stderr_t.contains("222"),
+            "deferred first finalizer error must be reported, got:\n{stderr_t}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 4: GuardDescriptor + Box/Unbox + typed indirect FnRef calls +
+    //         checked I64 overflow trap (exit 3)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_guard_descriptor_box_unbox_indirect_and_overflow_trap() {
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let d_val = Val::copy(Rep::Pod(Layout(1)));
+
+        let l0 = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let l1 = LayoutDef {
+            kind: LayoutKind::Dual,
+            size: 16,
+            align: 8,
+            fields: vec![F, F],
+            offsets: vec![0, 8],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        };
+        let l2 = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 24,
+            align: 8,
+            fields: vec![I],
+            offsets: vec![16],
+            tags: BTreeSet::from([0]),
+            allocation_class: 2,
+        };
+
+        // Sig 0: fn(I64) -> I64  (for indirect FnRef)
+        // Sig 1: fn(Erased) -> I64 (guards Layout(0), else guards Layout(1), else returns -1)
+        // Sig 2: fn() -> I64 (main)
+        let s_unary = Signature::normal(vec![I], I);
+        let s_inspect = Signature::normal(vec![ER], I);
+        let s_main = Signature::normal(vec![], I);
+
+        // add_seven(x) -> x + 7
+        let add_seven = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![I, I, I],
+            blocks: vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Const(Literal::I64(7))),
+                    inst(&[2], Op::Pure(ADD_I64, vec![V(0), V(1)])),
+                ],
+                Term::Return(V(2)),
+            )],
+        };
+
+        // inspect_erased(v: Erased) -> I64:
+        // If Layout(0): unbox heap cell, return f0 + f1, drop cell.
+        // Else if Layout(1): unbox boxed Dual, return 1000.
+        // Else: drop v, return 5.
+        let inspect = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![ER, r0, I, I, I, d_val, I, I],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![],
+                    Term::GuardDescriptor {
+                        value: V(0),
+                        layout: Layout(0),
+                        matched: edge(1, &[]),
+                        unmatched: edge(2, &[]),
+                    },
+                ),
+                block(
+                    &[],
+                    vec![
+                        inst(&[1], Op::Unbox(Layout(0), V(0))),
+                        inst(&[2], Op::Field(V(1), 0)),
+                        inst(&[3], Op::Field(V(1), 1)),
+                        inst(&[], Op::Drop(V(1))),
+                        inst(&[4], Op::Pure(ADD_I64, vec![V(2), V(3)])),
+                    ],
+                    Term::Return(V(4)),
+                ),
+                block(
+                    &[],
+                    vec![],
+                    Term::GuardDescriptor {
+                        value: V(0),
+                        layout: Layout(1),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[],
+                    vec![
+                        inst(&[5], Op::Unbox(Layout(1), V(0))),
+                        inst(&[6], Op::Const(Literal::I64(1000))),
+                    ],
+                    Term::Return(V(6)),
+                ),
+                block(
+                    &[],
+                    vec![
+                        inst(&[], Op::Drop(V(0))),
+                        inst(&[7], Op::Const(Literal::I64(5))),
+                    ],
+                    Term::Return(V(7)),
+                ),
+            ],
+        };
+
+        // main():
+        // 1) Box Layout(0){10, 20} -> inspect_erased -> 30
+        // 2) Box Layout(1)(Dual(1.0, 2.0)) -> inspect_erased -> 1000
+        // 3) Box Layout(2){99} -> inspect_erased -> 5 (unmatched branch!)
+        // 4) Indirect FnRef(add_seven)(30 + 1000 + 5) -> 1042!
+        let r2 = Val::owned(Rep::Ref(Layout(2)));
+        let fn0 = Val::copy(Rep::FnPtr(Sig(0)));
+        let main_ok = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![
+                I, I, r0, ER, I, // 0..4: heap0
+                F, F, d_val, ER, I, // 5..9: dual1
+                I, r2, ER, I, // 10..13: heap2 (unmatched)
+                I, I, fn0, I, // 14..17: sum + indirect call
+            ],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Const(Literal::I64(10))),
+                    inst(&[1], Op::Const(Literal::I64(20))),
+                    inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                    inst(&[3], Op::Box(Layout(0), V(2))),
+                    inst(
+                        &[4],
+                        Op::Call(Target::Direct(sym("inspect_erased")), vec![V(3)]),
+                    ),
+                    inst(&[5], Op::Const(Literal::F64(1.0f64.to_bits()))),
+                    inst(&[6], Op::Const(Literal::F64(2.0f64.to_bits()))),
+                    inst(&[7], Op::Pack(Layout(1), vec![V(5), V(6)])),
+                    inst(&[8], Op::Box(Layout(1), V(7))),
+                    inst(
+                        &[9],
+                        Op::Call(Target::Direct(sym("inspect_erased")), vec![V(8)]),
+                    ),
+                    inst(&[10], Op::Const(Literal::I64(99))),
+                    inst(&[11], Op::Pack(Layout(2), vec![V(10)])),
+                    inst(&[12], Op::Box(Layout(2), V(11))),
+                    inst(
+                        &[13],
+                        Op::Call(Target::Direct(sym("inspect_erased")), vec![V(12)]),
+                    ),
+                    inst(&[14], Op::Pure(ADD_I64, vec![V(4), V(9)])),
+                    inst(&[15], Op::Pure(ADD_I64, vec![V(14), V(13)])),
+                    inst(&[16], Op::FnRef(sym("add_seven"))),
+                    inst(
+                        &[17],
+                        Op::Call(Target::Indirect(V(16), Sig(0)), vec![V(15)]),
+                    ),
+                ],
+                Term::Return(V(17)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![l0, l1, l2],
+            sigs: vec![s_unary, s_inspect, s_main],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("add_seven"), add_seven);
+        lir.funcs.insert(sym("inspect_erased"), inspect);
+        lir.funcs.insert(sym("main"), main_ok);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 test4 ok");
+        let (code, stdout, stderr) = compile_and_run_exe("test4_guard_indirect", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "1042");
+        let (_a, _r, _f, live) = parse_stats(&stderr);
+        assert_eq!(live, 0, "zero leaks in box/unbox/guard");
+
+        // 4B: Checked I64 overflow trap -> exit 3!
+        let ovf_main = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![I, I, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Const(Literal::I64(i64::MAX))),
+                    inst(&[1], Op::Const(Literal::I64(1))),
+                    inst_span(&[2], Op::Pure(ADD_I64, vec![V(0), V(1)]), 77),
+                ],
+                Term::Return(V(2)),
+            )],
+        };
+        let mut lir_ovf = Lir {
+            sigs: vec![Signature::normal(vec![], I)],
+            ..Lir::default()
+        };
+        lir_ovf.funcs.insert(sym("main"), ovf_main);
+        let c_ovf = emit_c11(&lir_ovf, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 overflow");
+        let (code_ovf, _stdout_ovf, stderr_ovf) =
+            compile_and_run_exe("test4_overflow_trap", &c_ovf, &[], false);
+        assert_eq!(code_ovf, 3, "checked I64 overflow must exit 3, stderr:\n{stderr_ovf}");
+        assert!(
+            stderr_ovf.contains("i64 add overflow") && stderr_ovf.contains("at 77"),
+            "expected overflow diagnostic with span 77, got:\n{stderr_ovf}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 5: EmitMode::Shared compiled to a real .dylib + loaded via python3 ctypes
+    //         with 2 isolated KtCtx* instances (trap poisons A, B stays healthy!)
+    //         + C embedder-only header boundary test under ASan/UBSan!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_shared_dylib_python_ctypes_two_contexts() {
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let s_add = Signature::normal(vec![I, I], I);
+        let s_pack_sum = Signature::normal(vec![I, I], I);
+
+        // checked_add(a, b) -> a + b (traps on INT64_MAX + 1!)
+        let checked_add = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![I, I, I],
+            blocks: vec![block(
+                &[0, 1],
+                vec![inst_span(&[2], Op::Pure(ADD_I64, vec![V(0), V(1)]), 42)],
+                Term::Return(V(2)),
+            )],
+        };
+
+        // alloc_and_sum(a, b) -> packs Heap Layout(0){a, b}, reads fields, drops, returns a + b
+        // (verifies automatic kt_ctx_set_image works transparently across isolated KtCtxs!)
+        let alloc_and_sum = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![I, I, r0, I, I, I],
+            blocks: vec![block(
+                &[0, 1],
+                vec![
+                    inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                    inst(&[3], Op::Field(V(2), 0)),
+                    inst(&[4], Op::Field(V(2), 1)),
+                    inst(&[], Op::Drop(V(2))),
+                    inst(&[5], Op::Pure(ADD_I64, vec![V(3), V(4)])),
+                ],
+                Term::Return(V(5)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout],
+            sigs: vec![s_add, s_pack_sum],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("checked_add"), checked_add);
+        lir.funcs.insert(sym("alloc_and_sum"), alloc_and_sum);
+
+        let exports = vec![sym("checked_add"), sym("alloc_and_sum")];
+        let shared_c = emit_c11(&lir, &exports, EmitMode::Shared).expect("emit_c11 shared");
+
+        // 5A: Verify C embedder compiling with #define KER_RT_EMBEDDER_ONLY under ASan + UBSan!
+        let embedder_c = r#"
+#define KER_RT_EMBEDDER_ONLY
+#include "runtime_v2.h"
+#include <assert.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int32_t kt_export_checked_add(KtCtx *ctx, int64_t a, int64_t b, int64_t *out);
+extern int32_t kt_export_alloc_and_sum(KtCtx *ctx, int64_t a, int64_t b, int64_t *out);
+
+int main(void) {
+    KtCtx *ctx_a = kt_ctx_new();
+    KtCtx *ctx_b = kt_ctx_new();
+    assert(ctx_a && ctx_b);
+
+    int64_t out = 0;
+    assert(kt_export_alloc_and_sum(ctx_a, 10, 32, &out) == K_OK && out == 42);
+    assert(kt_export_alloc_and_sum(ctx_b, 100, 23, &out) == K_OK && out == 123);
+
+    /* Trigger checked overflow trap in Context A */
+    assert(kt_export_checked_add(ctx_a, INT64_MAX, 1, &out) == K_TRAP);
+    assert(kt_ctx_poisoned(ctx_a) == 1);
+    uint32_t code = 0, span = 0;
+    const char *msg = NULL;
+    assert(kt_ctx_error(ctx_a, &code, &span, &msg) == 1);
+    assert(code == 2 && span == 42 && msg != NULL && strstr(msg, "overflow") != NULL);
+
+    /* Poisoned Context A rejects subsequent calls */
+    assert(kt_export_checked_add(ctx_a, 1, 2, &out) == K_TRAP);
+
+    /* Context B remains completely healthy */
+    assert(kt_ctx_poisoned(ctx_b) == 0);
+    assert(kt_export_alloc_and_sum(ctx_b, 200, 345, &out) == K_OK && out == 545);
+    assert(kt_export_checked_add(ctx_b, 7, 8, &out) == K_OK && out == 15);
+
+    kt_ctx_free(ctx_a);
+    kt_ctx_free(ctx_b);
+    printf("EMBEDDER_ASAN_OK\n");
+    return 0;
+}
+"#;
+        let (ec, eout, eerr) = compile_and_run_exe(
+            "test5_embedder_asan",
+            &shared_c,
+            &[("embedder.c", embedder_c)],
+            false,
+        );
+        assert_eq!(ec, 0, "embedder ASan test failed:\n{eerr}");
+        assert_eq!(eout.trim(), "EMBEDDER_ASAN_OK");
+
+        // 5B: Build a real .dylib (`clang -shared -fPIC`) and drive it from `python3` `ctypes`!
+        let dir = test_tmp_dir("test5_dylib_python");
+        let rt_dir = runtime_dir();
+        let gen_c = dir.join("shared.c");
+        std::fs::write(&gen_c, &shared_c).expect("write shared.c");
+        let dylib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let dylib_path = dir.join(format!("libker_test.{dylib_ext}"));
+
+        let build = Command::new("clang")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-std=c11",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wmisleading-indentation",
+                "-fstrict-aliasing",
+            ])
+            .arg("-I")
+            .arg(&rt_dir)
+            .arg(&gen_c)
+            .arg(rt_dir.join("runtime_v2.c"))
+            .arg("-o")
+            .arg(&dylib_path)
+            .output()
+            .expect("build shared dylib");
+        assert!(
+            build.status.success(),
+            "clang -shared failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let py_script = r#"
+import ctypes, sys
+
+lib = ctypes.CDLL(sys.argv[1])
+
+lib.kt_ctx_new.restype = ctypes.c_void_p
+lib.kt_ctx_new.argtypes = []
+lib.kt_ctx_free.restype = None
+lib.kt_ctx_free.argtypes = [ctypes.c_void_p]
+lib.kt_ctx_poisoned.restype = ctypes.c_int32
+lib.kt_ctx_poisoned.argtypes = [ctypes.c_void_p]
+lib.kt_ctx_error.restype = ctypes.c_int32
+lib.kt_ctx_error.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_uint32),
+    ctypes.POINTER(ctypes.c_char_p),
+]
+
+lib.kt_export_checked_add.restype = ctypes.c_int32
+lib.kt_export_checked_add.argtypes = [
+    ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)
+]
+lib.kt_export_alloc_and_sum.restype = ctypes.c_int32
+lib.kt_export_alloc_and_sum.argtypes = [
+    ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64)
+]
+
+K_OK = 0
+K_TRAP = 3
+KT_ERR_OVERFLOW = 2
+INT64_MAX = (1 << 63) - 1
+
+ctx_a = lib.kt_ctx_new()
+ctx_b = lib.kt_ctx_new()
+assert ctx_a and ctx_b and ctx_a != ctx_b
+
+out = ctypes.c_int64(0)
+
+# Both contexts healthy initially and auto-bind KtImage
+assert lib.kt_export_alloc_and_sum(ctx_a, 11, 22, ctypes.byref(out)) == K_OK
+assert out.value == 33
+assert lib.kt_export_alloc_and_sum(ctx_b, 40, 2, ctypes.byref(out)) == K_OK
+assert out.value == 42
+
+# Trigger trap in Context A
+st = lib.kt_export_checked_add(ctx_a, INT64_MAX, 1, ctypes.byref(out))
+assert st == K_TRAP, f"expected K_TRAP, got {st}"
+assert lib.kt_ctx_poisoned(ctx_a) == 1
+
+code = ctypes.c_uint32(0)
+span = ctypes.c_uint32(0)
+msg = ctypes.c_char_p(None)
+has_err = lib.kt_ctx_error(ctx_a, ctypes.byref(code), ctypes.byref(span), ctypes.byref(msg))
+assert has_err == 1
+assert code.value == KT_ERR_OVERFLOW, f"unexpected error code {code.value}"
+assert span.value == 42, f"unexpected span {span.value}"
+assert msg.value is not None and b"overflow" in msg.value, f"unexpected msg {msg.value}"
+
+# Context A remains poisoned on further calls
+assert lib.kt_export_checked_add(ctx_a, 1, 1, ctypes.byref(out)) == K_TRAP
+
+# Context B is completely unaffected & computes exact results!
+assert lib.kt_ctx_poisoned(ctx_b) == 0
+assert lib.kt_export_alloc_and_sum(ctx_b, 1000, 234, ctypes.byref(out)) == K_OK
+assert out.value == 1234
+assert lib.kt_export_checked_add(ctx_b, -50, 125, ctypes.byref(out)) == K_OK
+assert out.value == 75
+
+lib.kt_ctx_free(ctx_a)
+lib.kt_ctx_free(ctx_b)
+print("PYTHON_CTYPES_ISOLATION_OK")
+"#;
+        let py = Command::new("python3")
+            .arg("-c")
+            .arg(py_script)
+            .arg(&dylib_path)
+            .output()
+            .expect("run python3 ctypes test");
+        assert!(
+            py.status.success(),
+            "python3 ctypes failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&py.stdout),
+            String::from_utf8_lossy(&py.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&py.stdout).trim(),
+            "PYTHON_CTYPES_ISOLATION_OK"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 6: Rejects suspend-containing LIR with E_NATIVE_UNSUPPORTED & rejects
+    //         unverified/malformed LIR at the gate!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn rejects_suspend_and_unverified_lir() {
+        // 6A: Invoke with suspend: Some(...)
+        let mut s_sus = Signature::normal(vec![I], I);
+        s_sus.status = Status::SUSPEND;
+        let mut lir_sus = Lir {
+            sigs: vec![s_sus],
+            ..Lir::default()
+        };
+        lir_sus.funcs.insert(
+            sym("main"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![I, U],
+                blocks: vec![
+                    block(
+                        &[0],
+                        vec![],
+                        Term::Invoke {
+                            callee: Target::Prim(YIELD_UNIT),
+                            args: vec![],
+                            ok: edge(1, &[]),
+                            abort: edge(2, &[]),
+                            suspend: Some(Suspend {
+                                edge: edge(3, &[]),
+                                resume_at: B(1),
+                                live_across: vec![V(0)],
+                            }),
+                        },
+                    ),
+                    block(&[1], vec![], Term::Return(V(0))),
+                    block(&[], vec![], Term::Propagate),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            },
+        );
+        let err = emit_c11(&lir_sus, &[sym("main")], EmitMode::Shared)
+            .expect_err("must reject suspend LIR");
+        assert!(
+            err.iter().any(|e| e.contains("E_NATIVE_UNSUPPORTED")),
+            "expected E_NATIVE_UNSUPPORTED, got: {err:?}"
+        );
+
+        // 6B: TailCall to suspending target
+        let mut s_tc = Signature::normal(vec![], U);
+        s_tc.status = Status::SUSPEND;
+        let mut lir_tc = Lir {
+            sigs: vec![s_tc],
+            ..Lir::default()
+        };
+        lir_tc.funcs.insert(
+            sym("main"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![],
+                blocks: vec![block(
+                    &[],
+                    vec![],
+                    Term::TailCall(Target::Prim(YIELD_UNIT), vec![]),
+                )],
+            },
+        );
+        let err_tc = emit_c11(&lir_tc, &[], EmitMode::Exe { entry: sym("main") })
+            .expect_err("must reject suspending tailcall");
+        assert!(
+            err_tc.iter().any(|e| e.contains("E_NATIVE_UNSUPPORTED")),
+            "expected E_NATIVE_UNSUPPORTED, got: {err_tc:?}"
+        );
+
+        // 6C: Unverified/malformed LIR (leaked owner) must be refused!
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let mut lir_bad = Lir {
+            layouts: vec![LayoutDef {
+                kind: LayoutKind::Heap,
+                size: 32,
+                align: 8,
+                fields: vec![I, I],
+                offsets: vec![16, 24],
+                tags: BTreeSet::from([0]),
+                allocation_class: 1,
+            }],
+            sigs: vec![Signature::normal(vec![r0], U)],
+            ..Lir::default()
+        };
+        lir_bad.funcs.insert(
+            sym("main"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![r0, U],
+                blocks: vec![block(
+                    &[0],
+                    vec![inst(&[1], Op::Const(Literal::Unit))],
+                    Term::Return(V(1)),
+                )],
+            },
+        );
+        let err_bad = emit_c11(&lir_bad, &[sym("main")], EmitMode::Shared)
+            .expect_err("must reject unverified LIR");
+        assert!(
+            err_bad.iter().any(|e| e.contains("leaked owner")),
+            "expected verifier error, got: {err_bad:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 7: Edge cases — parallel-copy swap backedge, TailCall, FreeToken on
+    //         abort, Mask/DupEvidence, i64::MIN / -0.0 consts, Pod with padding!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_parallel_copy_swap_tailcall_freetoken_and_padded_pod() {
+        let label_e = Label {
+            effect: sym("E"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        // Padded Pod: U8 at 0, I32 at 4, I64 at 8, align 16, size 32!
+        let padded_pod = LayoutDef {
+            kind: LayoutKind::Pod,
+            size: 32,
+            align: 16,
+            fields: vec![Val::copy(Rep::U8), I32V, I],
+            offsets: vec![0, 4, 8],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        };
+        let pod_v = Val::copy(Rep::Pod(Layout(1)));
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let k0 = Val::owned(Rep::Token(Layout(0)));
+
+        // Sig 0: swap_loop(a: I, b: I, steps: I) -> I  (parallel-copy swaps (a, b) -> (b, a) every step!)
+        // After 5 swaps of (100, 7), a == 7, b == 100 -> returns a (7)!
+        let s_swap = Signature::normal(vec![I, I, I], I);
+        let swap_loop = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![I, I, I, I, I, I, I, I, C, I],
+            blocks: vec![
+                block(
+                    &[0, 1, 2],
+                    vec![
+                        inst(&[3], Op::Const(Literal::I64(0))),
+                        inst(&[4], Op::Const(Literal::I64(1))),
+                    ],
+                    Term::Jump(edge(1, &[0, 1, 3])),
+                ),
+                block(
+                    &[5, 6, 7],
+                    vec![inst(&[8], Op::Pure(EQ_I64, vec![V(7), V(2)]))],
+                    Term::Branch(V(8), edge(3, &[]), edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[9], Op::Pure(ADD_I64, vec![V(7), V(4)]))],
+                    // Swap V(5) and V(6) in parallel on backedge!
+                    Term::Jump(edge(1, &[6, 5, 9])),
+                ),
+                block(&[], vec![], Term::Return(V(5))),
+            ],
+        };
+
+        // Sig 1: tail_entry(a: I, b: I, n: I) -> I  (TailCall -> swap_loop)
+        let tail_entry = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![I, I, I],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![],
+                Term::TailCall(Target::Direct(sym("swap_loop")), vec![V(0), V(1), V(2)]),
+            )],
+        };
+
+        // Sig 2: token_abort_cleanup(cell: r0) -> I (Status::ABORT)
+        // DropReuse(cell) -> tok, Invoke ABORT_UNIT -> abort path frees token via FreeToken!
+        let mut s_tok = Signature::normal(vec![r0], I);
+        s_tok.status = Status::ABORT;
+        let tok_fun = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![r0, k0, U, I],
+            blocks: vec![
+                block(
+                    &[0],
+                    vec![inst(&[1], Op::DropReuse(Layout(0), V(0)))],
+                    Term::Invoke {
+                        callee: Target::Prim(ABORT_UNIT),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[2],
+                    vec![
+                        inst(&[], Op::FreeToken(V(1))),
+                        inst(&[3], Op::Const(Literal::I64(0))),
+                    ],
+                    Term::Return(V(3)),
+                ),
+                block(&[], vec![inst(&[], Op::FreeToken(V(1)))], Term::Propagate),
+            ],
+        };
+
+        // main(): tests padded_pod Pack/Field, i64::MIN const, Mask/DupEvidence, TailCall swap_loop,
+        // and caught abort with FreeToken cleanup!
+        let s_main = Signature::normal(vec![], I);
+        let main_fun = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![
+                Val::copy(Rep::U8), I32V, I, pod_v, I, // 0..4: padded pod (val=35)
+                I, I, I, I, // 5..8: swap_loop(100, 7, 5) -> 7
+                P, EV, EV, EV, // 9..12: prompt + mask + dup_evidence
+                r0, I, I32V, ER, I, // 13..17: cell, ok_res, op, pkt, sum
+                I, // 18: i64::MIN test
+            ],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Const(Literal::U8(9))),
+                        inst(&[1], Op::Const(Literal::I32(-12))),
+                        inst(&[2], Op::Const(Literal::I64(35))),
+                        inst(&[3], Op::Pack(Layout(1), vec![V(0), V(1), V(2)])),
+                        inst(&[4], Op::Field(V(3), 2)),
+                        inst(&[5], Op::Const(Literal::I64(100))),
+                        inst(&[6], Op::Const(Literal::I64(7))),
+                        inst(&[7], Op::Const(Literal::I64(5))),
+                        inst(
+                            &[8],
+                            Op::Call(Target::Direct(sym("tail_entry")), vec![V(5), V(6), V(7)]),
+                        ),
+                        inst(&[18], Op::Const(Literal::I64(i64::MIN))),
+                        inst(&[9], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[10], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[11], Op::Mask(V(10), label_e.clone())),
+                        inst(&[12], Op::DupEvidence(V(11), label_e.clone())),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(9),
+                                handler: HandlerId(0),
+                                outer_evidence: V(12),
+                                state: None,
+                            },
+                        ),
+                        inst(&[13], Op::Pack(Layout(0), vec![V(4), V(18)])),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Direct(sym("token_abort_cleanup")),
+                        args: vec![V(13)],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[14],
+                    vec![inst(&[], Op::PopPrompt(V(9)))],
+                    Term::Return(V(14)),
+                ),
+                block(
+                    &[],
+                    vec![],
+                    Term::ClaimAbort {
+                        prompt: V(9),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[15, 16],
+                    vec![
+                        inst(&[], Op::Drop(V(16))),
+                        inst(&[], Op::PopPrompt(V(9))),
+                        inst(&[17], Op::Pure(ADD_I64, vec![V(4), V(8)])),
+                    ],
+                    Term::Return(V(17)),
+                ),
+                cold_block(&[], vec![], Term::Trap(TrapCode::Explicit, SpanId(99)), 99),
+            ],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout, padded_pod],
+            sigs: vec![s_swap, s_tok, s_main],
+            handlers: vec![HandlerDesc {
+                label: label_e,
+                scoped_instance: false,
+                clauses: vec![],
+                state: None,
+            }],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("swap_loop"), swap_loop);
+        lir.funcs.insert(sym("tail_entry"), tail_entry);
+        lir.funcs.insert(sym("token_abort_cleanup"), tok_fun);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 edge cases");
+        let (code, stdout, stderr) = compile_and_run_exe("test7_edge_cases", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "42"); // 35 (padded pod) + 7 (parallel-copy swap after 5 swaps)
+        let (allocs, _reuses, frees, live) = parse_stats(&stderr);
+        assert_eq!(allocs, 1);
+        assert_eq!(frees, 1, "FreeToken on abort path must free the token");
+        assert_eq!(live, 0, "zero leaks");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 8: Remaining op/term coverage — Borrow, PushPrompt with owned state &
+    //         handler clauses, indirect ArmFinally, cyclic FnPtr sig, Switch on
+    //         scalars/Pod, and bit-exact F32 / -0.0 F64 constants!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_borrow_stateful_prompt_indirect_finally_cyclic_fnptr_and_switch() {
+        let label_s = Label {
+            effect: sym("StatefulEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let zst_pod = LayoutDef {
+            kind: LayoutKind::Pod,
+            size: 0,
+            align: 1,
+            fields: vec![U],
+            offsets: vec![0],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        };
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let br0 = Val::borrowed(Rep::Ref(Layout(0)));
+        let zst_v = Val::copy(Rep::Pod(Layout(1)));
+
+        // Sig 0: cyclic FnPtr signature! fn(FnPtr(Sig(0)), I64) -> I64
+        let fn_cyc = Val::copy(Rep::FnPtr(Sig(0)));
+        let s_cyc = Signature::normal(vec![fn_cyc, I], I);
+        // Sig 1: indirect finalizer fn(Ref(0)) -> Unit
+        let s_fin = Signature::normal(vec![r0], U);
+        let fn_fin = Val::copy(Rep::FnPtr(Sig(1)));
+        // Sig 2: stateful clause fn(Evidence, Borrowed Ref(0), I64) -> I64 (conforms to F6 clause ABI)
+        let s_clause = Signature::normal(vec![EV, br0, I], I);
+        // Sig 3: main() -> I64
+        let s_main = Signature::normal(vec![], I);
+
+        // cyc_apply(f: FnPtr(0), x: I64) -> if x == 0 { return 10 } else { return x + 1 }
+        // (and called via FnRef(cyc_apply) passing itself as arg0 to test cyclic struct-wrapped FnPtr!)
+        let cyc_step = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![fn_cyc, I, I, C, I, I, I],
+            blocks: vec![
+                block(
+                    &[0, 1],
+                    vec![
+                        inst(&[2], Op::Const(Literal::I64(0))),
+                        inst(&[3], Op::Pure(EQ_I64, vec![V(1), V(2)])),
+                    ],
+                    Term::Branch(V(3), edge(1, &[]), edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[4], Op::Const(Literal::I64(10)))],
+                    Term::Return(V(4)),
+                ),
+                block(
+                    &[],
+                    vec![
+                        inst(&[5], Op::Const(Literal::I64(0))),
+                        inst(
+                            &[6],
+                            Op::Call(Target::Indirect(V(0), Sig(0)), vec![V(0), V(5)]),
+                        ),
+                    ],
+                    Term::Return(V(6)),
+                ),
+            ],
+        };
+
+        // drop_fin(c: Ref(0)) -> Unit
+        let drop_fin = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![r0, U],
+            blocks: vec![block(
+                &[0],
+                vec![
+                    inst(&[], Op::Drop(V(0))),
+                    inst(&[1], Op::Const(Literal::Unit)),
+                ],
+                Term::Return(V(1)),
+            )],
+        };
+
+        // clause_fn(ev: EV, st: Borrowed Ref(0), x: I64) -> st.f0 + x
+        let clause_fn = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![EV, br0, I, I, I],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![
+                    inst(&[3], Op::Field(V(1), 0)),
+                    inst(&[4], Op::Pure(ADD_I64, vec![V(3), V(2)])),
+                ],
+                Term::Return(V(4)),
+            )],
+        };
+
+        // main():
+        // 1) Create cell {25, 7}, Borrow(cell), read fields via borrow -> 32.
+        // 2) PushPrompt with state: Some(state_cell) (owned Ref, auto-dropped by kt_prompt_pop!),
+        //    and ArmFinally using Target::Indirect(FnRef(drop_fin), [cell]).
+        // 3) RunFinally + PopPrompt.
+        // 4) Call cyclic FnPtr: cyc_step(cyc_step, 1) -> 10.
+        // 5) Pack ZST pod, Switch on Pod, Switch on I64 -> return 32 + 10 = 42!
+        let main_fun = Fun {
+            sig: Sig(3),
+            entry: B(0),
+            vals: vec![
+                I, I, r0, br0, I, I, I, // 0..6: cell, borrow, fields, sum=32
+                r0, P, EV, fn_fin, // 7..10: state_cell, prompt, ev, fin_fnref
+                fn_cyc, I, I, // 11..13: cyc_fnref, 1, cyc_res=10
+                U, zst_v, // 14..15: unit, zst_pod
+                F, Val::copy(Rep::F32), // 16..17: -0.0 f64, 1.25 f32
+                I, I, // 18: total=42, 19: bad=-1
+            ],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Const(Literal::I64(25))),
+                        inst(&[1], Op::Const(Literal::I64(7))),
+                        inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                        inst(&[3], Op::Borrow(V(2))),
+                        inst(&[4], Op::Field(V(3), 0)),
+                        inst(&[5], Op::Field(V(3), 1)),
+                        inst(&[6], Op::Pure(ADD_I64, vec![V(4), V(5)])),
+                        inst(&[7], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                        inst(&[8], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[9], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(8),
+                                handler: HandlerId(0),
+                                outer_evidence: V(9),
+                                state: Some(V(7)),
+                            },
+                        ),
+                        inst(&[10], Op::FnRef(sym("drop_fin"))),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(8), Target::Indirect(V(10), Sig(1)), vec![V(2)]),
+                        ),
+                        inst(&[], Op::RunFinally(V(8))),
+                        inst(&[], Op::PopPrompt(V(8))),
+                        inst(&[11], Op::FnRef(sym("cyc_step"))),
+                        inst(&[12], Op::Const(Literal::I64(1))),
+                        inst(
+                            &[13],
+                            Op::Call(Target::Indirect(V(11), Sig(0)), vec![V(11), V(12)]),
+                        ),
+                        inst(&[14], Op::Const(Literal::Unit)),
+                        inst(&[15], Op::Pack(Layout(1), vec![V(14)])),
+                        inst(&[16], Op::Const(Literal::F64((-0.0f64).to_bits()))),
+                        inst(&[17], Op::Const(Literal::F32(1.25f32.to_bits()))),
+                    ],
+                    Term::Switch(V(15), vec![(0, edge(1, &[]))], edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[18], Op::Pure(ADD_I64, vec![V(6), V(13)]))],
+                    Term::Switch(V(18), vec![(42, edge(3, &[]))], edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[19], Op::Const(Literal::I64(-1)))],
+                    Term::Return(V(19)),
+                ),
+                block(&[], vec![], Term::Return(V(18))),
+            ],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout, zst_pod],
+            sigs: vec![s_cyc, s_fin, s_clause, s_main],
+            handlers: vec![HandlerDesc {
+                label: label_s,
+                scoped_instance: false,
+                clauses: vec![sym("clause_fn")],
+                state: Some(r0),
+            }],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("cyc_step"), cyc_step);
+        lir.funcs.insert(sym("drop_fin"), drop_fin);
+        lir.funcs.insert(sym("clause_fn"), clause_fn);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 test8");
+        let (code, stdout, stderr) = compile_and_run_exe("test8_full_ops", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "42");
+        let (allocs, _reuses, frees, live) = parse_stats(&stderr);
+        assert_eq!(allocs, 2, "cell + stateful prompt state_cell");
+        assert_eq!(frees, 2, "indirect ArmFinally + kt_prompt_pop both freed cleanly");
+        assert_eq!(live, 0, "zero leaks");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 9 (F1 + F2): Nested normal-return & nested locally-claimed-abort
+    //         where an inner finalizer traps BEFORE outer finalizers run
+    //         (including trapping finalizer holding an active stack KtPrompt!)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f1_f2_nested_finalizer_traps_normal_and_locally_claimed_abort() {
+        let lbl_outer = Label {
+            effect: sym("OuterF2"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_mid = Label {
+            effect: sym("MidF2"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_inner = Label {
+            effect: sym("InnerF2"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // 9A: Nested normal return — inner finalizer traps (with an active inner stack KtPrompt!),
+        //     outer finalizer MUST STILL execute (and even if outer traps too, FIRST trap wins!),
+        //     and post-outer-prompt code MUST NOT execute!
+        let s_main = Signature::normal(vec![], I);
+        let s_void = Signature::normal(vec![], U);
+        let s_log = Signature::normal(vec![I], U);
+
+        // fin_with_prompt(tag: I) -> U: pushes a local stack KtPrompt, calls extern log_fin(tag)
+        // (which traps for tag == 1 BEFORE PopPrompt runs, exercising F1 saved_prompts restore!),
+        // then pops prompt normally if it didn't trap.
+        let fin_with_prompt = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![I, P, EV, U],
+            blocks: vec![block(
+                &[0],
+                vec![
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(2),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(&[3], Op::Call(Target::Extern(sym("log_fin")), vec![V(0)])),
+                    inst(&[], Op::PopPrompt(V(1))),
+                ],
+                Term::Return(V(3)),
+            )],
+        };
+
+        // inner_normal(): pushes P_inner, arms fin_with_prompt(1), runs RunFinally + PopPrompt, returns ()
+        let inner_normal = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![P, EV, I, U],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(1))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(2),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Direct(sym("fin_with_prompt")), vec![V(2)]),
+                    ),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[3], Op::Const(Literal::Unit)),
+                ],
+                Term::Return(V(3)),
+            )],
+        };
+
+        // main_normal(): pushes P_outer, arms log_fin(2), calls inner_normal(),
+        // runs RunFinally(P_outer), PopPrompt(P_outer), then calls log_fin(99) (MUST NOT RUN!).
+        let main_normal = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(2))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[3], Op::Call(Target::Direct(sym("inner_normal")), vec![])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[4], Op::Const(Literal::I64(99))),
+                    inst(&[5], Op::Call(Target::Extern(sym("log_fin")), vec![V(4)])),
+                    inst(&[6], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(6)),
+            )],
+        };
+
+        let mut lir_norm = Lir {
+            sigs: vec![s_main.clone(), s_void, s_log.clone()],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_outer.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_mid.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_inner.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+            ],
+            ..Lir::default()
+        };
+        lir_norm.externs.insert(sym("log_fin"), Sig(2));
+        lir_norm.funcs.insert(sym("fin_with_prompt"), fin_with_prompt.clone());
+        lir_norm.funcs.insert(sym("inner_normal"), inner_normal);
+        lir_norm.funcs.insert(sym("main"), main_normal);
+
+        let c_norm = emit_c11(&lir_norm, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 normal");
+        let helpers_norm = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("NORM_FIN:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 1) {
+        kt_trap(ctx, KT_ERR_INVALID, 201U, "inner normal finalizer trap");
+    }
+    if (tag == 2) {
+        /* Second trap in outer finalizer must NOT overwrite first trap (201)! */
+        kt_trap(ctx, KT_ERR_OVERFLOW, 202U, "outer second trap");
+    }
+    return 0;
+}
+"#;
+        let (cn, outn, errn) = compile_and_run_exe(
+            "test9a_f1_f2_normal_return",
+            &c_norm,
+            &[("h.c", helpers_norm)],
+            false,
+        );
+        assert_eq!(cn, 3, "expected trap exit 3, stderr:\n{errn}");
+        assert_eq!(
+            outn, "NORM_FIN:1\nNORM_FIN:2\n",
+            "outer finalizer MUST run after inner normal-return trap, and tag 99 MUST NOT run!"
+        );
+        assert!(
+            errn.contains("inner normal finalizer trap") && errn.contains("at 201"),
+            "first deferred trap (201) must be raised, got:\n{errn}"
+        );
+
+        // 9B: Nested locally-claimed abort — main (P_outer, F_outer) -> middle (P_mid, F_mid) ->
+        //     inner (P_inner, F_inner traps + F1 active prompt) aborts targeting P_mid!
+        //     middle claims abort locally (MUST NOT flush early!), pops P_mid, returns to main;
+        //     main runs F_outer, pops P_outer -> first deferred trap (301) fires before tag 99!
+        let mut s_abort = Signature::normal(vec![], U);
+        s_abort.status = Status::ABORT;
+
+        // inner_abort(): pushes P_inner, arms fin_with_prompt(1), invokes extern abort_to_parent()
+        let inner_abort = Fun {
+            sig: Sig(3),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I32V, ER, U],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[2], Op::Const(Literal::I64(1))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(0),
+                                handler: HandlerId(2),
+                                outer_evidence: V(1),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(0), Target::Direct(sym("fin_with_prompt")), vec![V(2)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Extern(sym("abort_to_parent")),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[3],
+                    vec![
+                        inst(&[], Op::RunFinally(V(0))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                    ],
+                    Term::Return(V(3)),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(0)))],
+                    Term::ClaimAbort {
+                        prompt: V(0),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[4, 5],
+                    vec![
+                        inst(&[], Op::Drop(V(5))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[6], Op::Const(Literal::Unit)),
+                    ],
+                    Term::Return(V(6)),
+                ),
+                block(&[], vec![inst(&[], Op::PopPrompt(V(0)))], Term::Propagate),
+            ],
+        };
+
+        // middle_claim(): pushes P_mid, arms log_fin(2), invokes inner_abort();
+        // on abort: RunFinally(P_mid), ClaimAbort(P_mid) MATCHES locally, drops pkt, pops P_mid, returns ()!
+        let middle_claim = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I32V, ER, U],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[2], Op::Const(Literal::I64(2))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(0),
+                                handler: HandlerId(1),
+                                outer_evidence: V(1),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Direct(sym("inner_abort")),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[3],
+                    vec![
+                        inst(&[], Op::RunFinally(V(0))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                    ],
+                    Term::Return(V(3)),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(0)))],
+                    Term::ClaimAbort {
+                        prompt: V(0),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[4, 5],
+                    vec![
+                        inst(&[], Op::Drop(V(5))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[6], Op::Const(Literal::Unit)),
+                    ],
+                    Term::Return(V(6)),
+                ),
+                cold_block(&[], vec![], Term::Trap(TrapCode::Explicit, SpanId(88)), 88),
+            ],
+        };
+
+        // main_claim(): pushes P_outer, arms log_fin(3), calls middle_claim(),
+        // runs RunFinally(P_outer), PopPrompt(P_outer), then calls log_fin(99) (MUST NOT RUN!).
+        let main_claim = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(3))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[3], Op::Call(Target::Direct(sym("middle_claim")), vec![])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[4], Op::Const(Literal::I64(99))),
+                    inst(&[5], Op::Call(Target::Extern(sym("log_fin")), vec![V(4)])),
+                    inst(&[6], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(6)),
+            )],
+        };
+
+        let mut lir_claim = Lir {
+            sigs: vec![s_main, Signature::normal(vec![], U), s_log, s_abort],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_outer,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_mid,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_inner,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+            ],
+            ..Lir::default()
+        };
+        lir_claim.externs.insert(sym("log_fin"), Sig(2));
+        lir_claim.externs.insert(sym("abort_to_parent"), Sig(3));
+        lir_claim.funcs.insert(sym("fin_with_prompt"), fin_with_prompt);
+        lir_claim.funcs.insert(sym("inner_abort"), inner_abort);
+        lir_claim.funcs.insert(sym("middle_claim"), middle_claim);
+        lir_claim.funcs.insert(sym("main"), main_claim);
+
+        let c_claim = emit_c11(&lir_claim, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 claimed abort");
+        let helpers_claim = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+static KtCons g_pkt = { .h = { .desc_id = KT_D_CONS, .tag = 0, .flags = 0 }, .tail = NULL, .head = 0 };
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("CLAIM_FIN:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 1) {
+        kt_trap(ctx, KT_ERR_INVALID, 301U, "inner claimed-abort finalizer trap");
+    }
+    return 0;
+}
+uint8_t abort_to_parent(KtCtx *ctx) {
+    if (!ctx->prompts || !ctx->prompts->parent) {
+        kt_trap(ctx, KT_ERR_INVALID, 0U, "missing parent prompt");
+    }
+    kt_abort_set(ctx, ctx->prompts->parent, 0U, &g_pkt.h);
+    return 0;
+}
+"#;
+        let (cc, outc, errc) = compile_and_run_exe(
+            "test9b_f1_f2_claimed_abort",
+            &c_claim,
+            &[("h.c", helpers_claim)],
+            false,
+        );
+        assert_eq!(cc, 3, "expected trap exit 3, stderr:\n{errc}");
+        assert_eq!(
+            outc, "CLAIM_FIN:1\nCLAIM_FIN:2\nCLAIM_FIN:3\n",
+            "BOTH mid (2) and outer (3) finalizers MUST run after locally claimed abort, and 99 MUST NOT run!"
+        );
+        assert!(
+            errc.contains("inner claimed-abort finalizer trap") && errc.contains("at 301"),
+            "first deferred trap (301) must be raised, got:\n{errc}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 10 (F3 + F5): Real runtime skip-depth KtEvFrame for Mask & DupEvidence
+    //         on BOTH nested same-label ambient prompts AND dynamic scoped prompts
+    //         (verified 0-alloc / @fbip(0) clean under ASan/UBSan!)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f3_f5_runtime_mask_dup_evidence_and_scoped_prompts() {
+        let lbl_eff = Label {
+            effect: sym("Eff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_other = Label {
+            effect: sym("Other"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_scoped = Label {
+            effect: sym("ScopedEff"),
+            args: vec![],
+            instance: Instance::Skolem(crate::mir::Binder(0)),
+        };
+
+        // Extern: find_top_state(ev: EV) -> I64
+        // Finds matching prompt using kt_prompt_find_ev(ctx, ev, ctx->prompts->label_key)
+        // and returns its state_slot.u.i (or -1 if NULL)!
+        let s_find = Signature::normal(vec![EV], I);
+        let s_main = Signature::normal(vec![], I);
+
+        // main() (Normative eval.rs innermost-out Dup/Mask semantics):
+        // Part A (Ambient nested same-label prompts + unrelated intervening prompt):
+        //   P0: Eff(state=100) -> P1: Other(state=999) -> P2: Eff(state=200)
+        //   r0  = find_top_state(ev0)             => 200 (hits inner Eff)
+        //   ev_mo  = Mask(ev0, Other)
+        //   r1  = find_top_state(ev_mo)           => 200 (Mask(Other) does NOT skip Eff!)
+        //   ev_me  = Mask(ev_mo, Eff)
+        //   r2  = find_top_state(ev_me)           => 100 (Mask(Eff) hits outer Eff!)
+        //   ev_de  = DupEvidence(ev_mo, Eff)      // outer Dup
+        //   ev_dme = Mask(ev_de, Eff)             // dup<Eff>{ mask<Eff>{ ... } }
+        //   r3  = find_top_state(ev_dme)          => 200 (outer Dup cancels inner Mask -> inner Eff!)
+        //   ev_mde = DupEvidence(ev_me, Eff)      // mask<Eff>{ dup<Eff>{ ... } }
+        //   r3b = find_top_state(ev_mde)          => 100 (inner Dup saturates at 0 -> outer Mask still skips!)
+        //   ev_m2  = Mask(ev_me, Eff)
+        //   r4  = find_top_state(ev_m2)           => -1  (skip=2 exceeds 2 nested prompts -> NULL!)
+        // Part B (Dynamic scoped prompt label key propagation):
+        //   P3: ScopedEff(state=777)
+        //   r5  = find_top_state(ev0)             => 777 (finds scoped prompt via dynamic label_key)
+        //   ev_ms  = Mask(ev0, ScopedEff)
+        //   r6  = find_top_state(ev_ms)           => -1  (dynamic label_key skipped!)
+        //   ev_ds  = DupEvidence(ev0, ScopedEff)  // outer Dup on scoped label
+        //   ev_dms = Mask(ev_ds, ScopedEff)       // dup<Scoped>{ mask<Scoped>{ ... } }
+        //   r7  = find_top_state(ev_dms)          => 777 (outer Dup cancels inner Mask on dynamic key!)
+        //   ev_mds = DupEvidence(ev_ms, ScopedEff)// mask<Scoped>{ dup<Scoped>{ ... } }
+        //   r7b = find_top_state(ev_mds)          => -1  (inner Dup does NOT cancel outer Mask!)
+        // Sum = 200+200+100+200+100+(-1)+777+(-1)+777+(-1) = 2351!
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![
+                P, P, P, P, // 0..3: P0, P1, P2, P3
+                EV, EV, EV, EV, EV, EV, EV, // 4..10: ev0, ev_mo, ev_me, ev_de, ev_dme, ev_mde, ev_m2
+                EV, EV, EV, EV, // 11..14: ev_ms, ev_ds, ev_dms, ev_mds
+                I, I, I, I, // 15..18: 100, 999, 200, 777
+                I, I, I, I, I, I, // 19..24: r0, r1, r2, r3, r3b, r4
+                I, I, I, I, // 25..28: r5, r6, r7, r7b
+                I, I, I, I, I, I, I, I, I, // 29..37: partial sums
+            ],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[3], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[4], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[15], Op::Const(Literal::I64(100))),
+                    inst(&[16], Op::Const(Literal::I64(999))),
+                    inst(&[17], Op::Const(Literal::I64(200))),
+                    inst(&[18], Op::Const(Literal::I64(777))),
+                    // Push P0 (Eff, 100), P1 (Other, 999), P2 (Eff, 200)
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(4),
+                            state: Some(V(15)),
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(1),
+                            outer_evidence: V(4),
+                            state: Some(V(16)),
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(2),
+                            handler: HandlerId(0),
+                            outer_evidence: V(4),
+                            state: Some(V(17)),
+                        },
+                    ),
+                    inst(&[19], Op::Call(Target::Extern(sym("find_top_state")), vec![V(4)])),
+                    inst(&[5], Op::Mask(V(4), lbl_other.clone())),
+                    inst(&[20], Op::Call(Target::Extern(sym("find_top_state")), vec![V(5)])),
+                    inst(&[6], Op::Mask(V(5), lbl_eff.clone())),
+                    inst(&[21], Op::Call(Target::Extern(sym("find_top_state")), vec![V(6)])),
+                    inst(&[7], Op::DupEvidence(V(5), lbl_eff.clone())),
+                    inst(&[8], Op::Mask(V(7), lbl_eff.clone())),
+                    inst(&[22], Op::Call(Target::Extern(sym("find_top_state")), vec![V(8)])),
+                    inst(&[9], Op::DupEvidence(V(6), lbl_eff.clone())),
+                    inst(&[23], Op::Call(Target::Extern(sym("find_top_state")), vec![V(9)])),
+                    inst(&[10], Op::Mask(V(6), lbl_eff.clone())),
+                    inst(&[24], Op::Call(Target::Extern(sym("find_top_state")), vec![V(10)])),
+                    // Push P3 (ScopedEff, 777) on top
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(3),
+                            handler: HandlerId(2),
+                            outer_evidence: V(4),
+                            state: Some(V(18)),
+                        },
+                    ),
+                    inst(&[25], Op::Call(Target::Extern(sym("find_top_state")), vec![V(4)])),
+                    inst(&[11], Op::Mask(V(4), lbl_scoped.clone())),
+                    inst(&[26], Op::Call(Target::Extern(sym("find_top_state")), vec![V(11)])),
+                    inst(&[12], Op::DupEvidence(V(4), lbl_scoped.clone())),
+                    inst(&[13], Op::Mask(V(12), lbl_scoped.clone())),
+                    inst(&[27], Op::Call(Target::Extern(sym("find_top_state")), vec![V(13)])),
+                    inst(&[14], Op::DupEvidence(V(11), lbl_scoped.clone())),
+                    inst(&[28], Op::Call(Target::Extern(sym("find_top_state")), vec![V(14)])),
+                    // Pop all 4 prompts in LIFO order
+                    inst(&[], Op::PopPrompt(V(3))),
+                    inst(&[], Op::PopPrompt(V(2))),
+                    inst(&[], Op::PopPrompt(V(1))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    // Sum r0..r7b
+                    inst(&[29], Op::Pure(ADD_I64, vec![V(19), V(20)])),
+                    inst(&[30], Op::Pure(ADD_I64, vec![V(29), V(21)])),
+                    inst(&[31], Op::Pure(ADD_I64, vec![V(30), V(22)])),
+                    inst(&[32], Op::Pure(ADD_I64, vec![V(31), V(23)])),
+                    inst(&[33], Op::Pure(ADD_I64, vec![V(32), V(24)])),
+                    inst(&[34], Op::Pure(ADD_I64, vec![V(33), V(25)])),
+                    inst(&[35], Op::Pure(ADD_I64, vec![V(34), V(26)])),
+                    inst(&[36], Op::Pure(ADD_I64, vec![V(35), V(27)])),
+                    inst(&[37], Op::Pure(ADD_I64, vec![V(36), V(28)])),
+                ],
+                Term::Return(V(37)),
+            )],
+        };
+
+        let mut lir = Lir {
+            sigs: vec![s_main, s_find],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_eff,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: Some(I),
+                },
+                HandlerDesc {
+                    label: lbl_other,
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: Some(I),
+                },
+                HandlerDesc {
+                    label: lbl_scoped.clone(),
+                    scoped_instance: true,
+                    clauses: vec![],
+                    state: Some(I),
+                },
+            ],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("find_top_state"), Sig(1));
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F3/F5");
+        let helpers = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+static size_t g_step = 0;
+static const int64_t g_expected[10] = { 200, 200, 100, 200, 100, -1, 777, -1, 777, -1 };
+int64_t find_top_state(KtCtx *ctx, KtEvidence ev) {
+    assert(ctx->prompts != NULL);
+    uint64_t key = ctx->prompts->label_key;
+    KtPrompt *p = kt_prompt_find_ev(ctx, ev, key);
+    int64_t got = p ? p->state_slot.u.i : -1;
+    assert(g_step < 10 && got == g_expected[g_step]);
+    ++g_step;
+    return got;
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test10_f3_f5_evidence",
+            &c_code,
+            &[("ev_helpers.c", helpers)],
+            true,
+        );
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "2351");
+        let (allocs, _reuses, _frees, live) = parse_stats(&stderr);
+        assert_eq!(allocs, 0, "stack KtEvFrame Mask/Dup must perform 0 heap allocations!");
+        assert_eq!(live, 0);
+
+        // Verify emit_c11 rejects Mask on a scoped label when no active scoped prompt exists.
+        let mut lir_bad_scoped = Lir {
+            sigs: vec![Signature::normal(vec![EV], U)],
+            handlers: vec![HandlerDesc {
+                label: lbl_scoped.clone(),
+                scoped_instance: true,
+                clauses: vec![],
+                state: None,
+            }],
+            ..Lir::default()
+        };
+        lir_bad_scoped.funcs.insert(
+            sym("bad_scoped"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![EV, EV, U],
+                blocks: vec![block(
+                    &[0],
+                    vec![
+                        inst(&[1], Op::Mask(V(0), lbl_scoped)),
+                        inst(&[2], Op::Const(Literal::Unit)),
+                    ],
+                    Term::Return(V(2)),
+                )],
+            },
+        );
+        let err = emit_c11(&lir_bad_scoped, &[sym("bad_scoped")], EmitMode::Shared)
+            .expect_err("must reject scoped Mask without active scoped prompt");
+        assert!(
+            err.iter().any(|e| e.contains("scoped prompt")),
+            "expected scoped prompt error, got: {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 11 (F6): Stateful handler clause wrappers (prompt take/resume,
+    //         explicit state pointer, owned vs borrowed state/args, POD state,
+    //         out == NULL cleanup) AND invalid clause signature rejection!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f6_stateful_handler_clauses_and_rejection() {
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let dual_layout = LayoutDef {
+            kind: LayoutKind::Dual,
+            size: 16,
+            align: 8,
+            fields: vec![F, F],
+            offsets: vec![0, 8],
+            tags: BTreeSet::from([0]),
+            allocation_class: 0,
+        };
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let br0 = Val::borrowed(Rep::Ref(Layout(0)));
+        let d1 = Val::copy(Rep::Pod(Layout(1)));
+
+        let lbl_ref = Label {
+            effect: sym("RefStateEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_pod = Label {
+            effect: sym("PodStateEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // Sigs:
+        // 0: main() -> I64
+        // 1: clause_borrowed(ev: EV, st: BR, x: I64) -> I64  (returns st.f0 + st.f1 + x)
+        // 2: clause_owned(ev: EV, st: R, arg: R) -> R        (drops st, drops arg, packs new cell {st.f0 + arg.f0, st.f1 + arg.f1})
+        // 3: clause_pod(ev: EV, st: Dual, add: I64) -> I64   (returns add + 1000)
+        // 4: extern invoke_clauses() -> I64
+        let s_main = Signature::normal(vec![], I);
+        let s_cl_br = Signature::normal(vec![EV, br0, I], I);
+        let s_cl_own = Signature::normal(vec![EV, r0, r0], r0);
+        let s_cl_pod = Signature::normal(vec![EV, d1, I], I);
+        let s_invoke = Signature::normal(vec![], I);
+
+        let cl_br = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![EV, br0, I, I, I, I, I],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![
+                    inst(&[3], Op::Field(V(1), 0)),
+                    inst(&[4], Op::Field(V(1), 1)),
+                    inst(&[5], Op::Pure(ADD_I64, vec![V(3), V(4)])),
+                    inst(&[6], Op::Pure(ADD_I64, vec![V(5), V(2)])),
+                ],
+                Term::Return(V(6)),
+            )],
+        };
+
+        let cl_own = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![EV, r0, r0, I, I, I, I, I, I, r0],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![
+                    inst(&[3], Op::Field(V(1), 0)),
+                    inst(&[4], Op::Field(V(1), 1)),
+                    inst(&[5], Op::Field(V(2), 0)),
+                    inst(&[6], Op::Field(V(2), 1)),
+                    inst(&[], Op::Drop(V(1))),
+                    inst(&[], Op::Drop(V(2))),
+                    inst(&[7], Op::Pure(ADD_I64, vec![V(3), V(5)])),
+                    inst(&[8], Op::Pure(ADD_I64, vec![V(4), V(6)])),
+                    inst(&[9], Op::Pack(Layout(0), vec![V(7), V(8)])),
+                ],
+                Term::Return(V(9)),
+            )],
+        };
+
+        let cl_pod = Fun {
+            sig: Sig(3),
+            entry: B(0),
+            vals: vec![EV, d1, I, I, I],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![
+                    inst(&[3], Op::Const(Literal::I64(1000))),
+                    inst(&[4], Op::Pure(ADD_I64, vec![V(2), V(3)])),
+                ],
+                Term::Return(V(4)),
+            )],
+        };
+
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![
+                P, P, EV, // 0..2
+                I, I, r0, // 3..5: state cell {10, 20}
+                F, F, d1, // 6..8: state dual (1.5, 2.5)
+                I, // 9: result
+            ],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[3], Op::Const(Literal::I64(10))),
+                    inst(&[4], Op::Const(Literal::I64(20))),
+                    inst(&[5], Op::Pack(Layout(0), vec![V(3), V(4)])),
+                    inst(&[6], Op::Const(Literal::F64(1.5f64.to_bits()))),
+                    inst(&[7], Op::Const(Literal::F64(2.5f64.to_bits()))),
+                    inst(&[8], Op::Pack(Layout(1), vec![V(6), V(7)])),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(2),
+                            state: Some(V(5)),
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(1),
+                            outer_evidence: V(2),
+                            state: Some(V(8)),
+                        },
+                    ),
+                    inst(&[9], Op::Call(Target::Extern(sym("invoke_clauses")), vec![])),
+                    inst(&[], Op::PopPrompt(V(1))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                ],
+                Term::Return(V(9)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout, dual_layout],
+            sigs: vec![s_main, s_cl_br, s_cl_own, s_cl_pod, s_invoke],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_ref.clone(),
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_borrowed"), sym("clause_owned")],
+                    state: Some(r0),
+                },
+                HandlerDesc {
+                    label: lbl_pod,
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_pod")],
+                    state: Some(d1),
+                },
+            ],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("invoke_clauses"), Sig(4));
+        lir.funcs.insert(sym("clause_borrowed"), cl_br);
+        lir.funcs.insert(sym("clause_owned"), cl_own);
+        lir.funcs.insert(sym("clause_pod"), cl_pod);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F6 stateful clauses");
+        let helpers = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+typedef struct { KtHeader h; int64_t a; int64_t b; } TestCell;
+int64_t invoke_clauses(KtCtx *ctx) {
+    KtPrompt *p_pod = ctx->prompts;
+    KtPrompt *p_ref = p_pod->parent;
+    assert(p_pod && p_ref && p_pod->clauses && p_ref->clauses);
+
+    /* 1. Direct prompt take/resume via state == NULL for borrowed-state clause */
+    KtValue arg1[1] = { kt_int(5) };
+    KtValue out1 = kt_unit();
+    p_ref->clauses[0](ctx, NULL, p_ref, arg1, NULL, &out1);
+    assert(p_ref->occupied == 1);
+    assert(out1.tag == KT_INT && out1.u.i == 35); /* 10 + 20 + 5 */
+
+    /* 2. Explicit state pointer for owned-state + owned-arg clause (allocates {13, 24}) */
+    TestCell *arg_cell = (TestCell *)kt_alloc(ctx, KT_D_BUILTIN_COUNT + 0U, 0U);
+    arg_cell->a = 3; arg_cell->b = 4;
+    KtValue arg2[1] = { kt_ref(&arg_cell->h) };
+    KtValue taken = kt_prompt_take(ctx, p_ref);
+    KtValue out2 = kt_unit();
+    p_ref->clauses[1](ctx, NULL, p_ref, arg2, &taken, &out2);
+    assert(out2.tag == KT_REF && out2.u.p != NULL);
+    TestCell *res_cell = (TestCell *)out2.u.p;
+    int64_t sum2 = res_cell->a + res_cell->b; /* 13 + 24 = 37 */
+    kt_value_drop(ctx, out2);
+    /* Also call with out == NULL to verify owned return value is dropped cleanly */
+    p_ref->clauses[1](ctx, NULL, p_ref, arg2, &taken, NULL);
+    kt_value_drop(ctx, arg2[0]);
+    KtValue dummy_out = kt_unit();
+    kt_prompt_resume(ctx, p_ref, kt_unit(), taken, &dummy_out);
+    assert(p_ref->occupied == 1);
+
+    /* 3. POD-state handler clause via prompt take/resume */
+    KtValue arg3[1] = { kt_int(7) };
+    KtValue out3 = kt_unit();
+    p_pod->clauses[0](ctx, NULL, p_pod, arg3, NULL, &out3);
+    assert(p_pod->occupied == 1);
+    assert(out3.tag == KT_INT && out3.u.i == 1007);
+
+    return out1.u.i + sum2 + out3.u.i; /* 35 + 37 + 1007 = 1079 */
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test11_f6_stateful_clauses",
+            &c_code,
+            &[("clause_helpers.c", helpers)],
+            true,
+        );
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "1079");
+        let (_allocs, _reuses, _frees, live) = parse_stats(&stderr);
+        assert_eq!(live, 0, "zero leaks across borrowed/owned/POD clause invocations");
+
+        // Verify emit_c11 rejects an invalid stateful clause signature (wrong state param type).
+        let mut lir_bad = lir.clone();
+        lir_bad.sigs.push(Signature::normal(vec![EV, I], I));
+        let bad_sig_id = Sig((lir_bad.sigs.len() - 1) as u32);
+        lir_bad.funcs.insert(
+            sym("bad_clause"),
+            Fun {
+                sig: bad_sig_id,
+                entry: B(0),
+                vals: vec![EV, I],
+                blocks: vec![block(&[0, 1], vec![], Term::Return(V(1)))],
+            },
+        );
+        lir_bad.handlers[0].clauses = vec![sym("bad_clause")];
+        let err = emit_c11(&lir_bad, &[], EmitMode::Exe { entry: sym("main") })
+            .expect_err("must reject invalid stateful clause signature");
+        assert!(
+            err.iter().any(|e| e.contains("does not match handler state")),
+            "expected clause ABI error, got: {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 12 (F8): Complete C11 identifier namespace validation + -Wshadow hygiene
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f8_c11_namespace_validation_and_shadow_hygiene() {
+        let base_lir = || -> Lir {
+            let mut l = Lir {
+                sigs: vec![Signature::normal(vec![], I)],
+                ..Lir::default()
+            };
+            l.funcs.insert(
+                sym("ok_fn"),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![I],
+                    blocks: vec![block(
+                        &[],
+                        vec![inst(&[0], Op::Const(Literal::I64(1)))],
+                        Term::Return(V(0)),
+                    )],
+                },
+            );
+            l
+        };
+
+        // All reserved/conflicting extern names must be rejected by emit_c11!
+        let bad_externs = [
+            "int",
+            "return",
+            "restrict",
+            "_Alignas",
+            "_Atomic",
+            "_Generic",
+            "_Noreturn",
+            "_Static_assert",
+            "_Thread_local",
+            "_hidden",
+            "foo__bar",
+            "123bad",
+            "foo-bar",
+            "main",
+            "kt_alloc",
+            "KT_ERR_OOM",
+            "K_OK",
+            "KtHeader",
+            "ker_init",
+            "Ker_rt",
+            "KER_X",
+            "printf",
+            "malloc",
+            "memcpy",
+            "abort",
+            "pthread_create",
+            "atomic_init",
+            // Comprehensive C11 §7.31 + POSIX reserved macros / typedefs / stdlib names
+            "INT16_MAX",
+            "isalpha",
+            "strwidget",
+            "memwidget",
+            "wcswidget",
+            "cerf",
+            "strsignal",
+            "fwide",
+            "memory_widget",
+            "INT8_MIN",
+            "UINT64_MAX",
+            "INT64_C",
+            "PTRDIFF_MAX",
+            "SIZE_MAX",
+            "RSIZE_MAX",
+            "SIG_DFL",
+            "SIGINT",
+            "SIGSEGV",
+            "WCHAR_MAX",
+            "WINT_MAX",
+            "PRId64",
+            "PRIxPTR",
+            "SCNu32",
+            "FLT_MAX",
+            "DBL_EPSILON",
+            "LDBL_MAX",
+            "FP_NAN",
+            "MATH_ERRNO",
+            "HUGE_VAL",
+            "CHAR_BIT",
+            "SCHAR_MAX",
+            "UCHAR_MAX",
+            "SHRT_MAX",
+            "USHRT_MAX",
+            "LONG_MAX",
+            "ULONG_MAX",
+            "LLONG_MAX",
+            "ULLONG_MAX",
+            "MB_LEN_MAX",
+            "LC_ALL",
+            "FE_TONEAREST",
+            "ATOMIC_INT_LOCK_FREE",
+            "MEMORY_ORDER_RELAXED",
+            "PTHREAD_MUTEX_INITIALIZER",
+            "EINVAL",
+            "ENOMEM",
+            "E2BIG",
+            "O_RDONLY",
+            "F_GETFL",
+            "S_IRUSR",
+            "SEEK_SET",
+            "BUFSIZ",
+            "EOF",
+            "FILENAME_MAX",
+            "FOPEN_MAX",
+            "L_tmpnam",
+            "TMP_MAX",
+            "NULL",
+            "EXIT_FAILURE",
+            "RAND_MAX",
+            "CLOCKS_PER_SEC",
+            "TIME_UTC",
+            "NAN",
+            "INFINITY",
+            "DECIMAL_DIG",
+            "true",
+            "false",
+            "bool",
+            "alignas",
+            "alignof",
+            "offsetof",
+            "va_list",
+            "setjmp",
+            "longjmp",
+            "stdin",
+            "stdout",
+            "stderr",
+            "errno",
+            "int32_t",
+            "uint64_t",
+            "size_t",
+            "ssize_t",
+            "ptrdiff_t",
+            "intptr_t",
+            "uintptr_t",
+            "intmax_t",
+            "uintmax_t",
+            "max_align_t",
+            "wchar_t",
+            "wint_t",
+            "FILE",
+            "fpos_t",
+            "div_t",
+            "ldiv_t",
+            "lldiv_t",
+            "jmp_buf",
+            "sig_atomic_t",
+            "atomic_int",
+            "memory_order",
+            "pthread_mutex_t",
+            "time_t",
+            "clock_t",
+            "struct_foo",
+            "CUSTOM_MACRO",
+            "isnan",
+            "isinf",
+            "sin",
+            "sqrt",
+        ];
+        for bad_name in bad_externs {
+            let mut l = base_lir();
+            l.externs.insert(sym(bad_name), Sig(0));
+            let res = emit_c11(&l, &[sym("ok_fn")], EmitMode::Shared);
+            assert!(
+                res.is_err(),
+                "extern name `{bad_name}` MUST be rejected by F8 namespace validation"
+            );
+        }
+
+        // Empty path extern must also be rejected
+        {
+            let mut l = base_lir();
+            let empty_sym = Sym(
+                "test@1".into(),
+                vec!["Core".into()],
+                DefPath {
+                    namespace: "value".into(),
+                    path: vec![],
+                    disambiguator: 0,
+                },
+            );
+            l.externs.insert(empty_sym, Sig(0));
+            assert!(emit_c11(&l, &[sym("ok_fn")], EmitMode::Shared).is_err());
+        }
+
+        // Reserved export suffixes must also be rejected
+        for bad_exp in [
+            "int",
+            "_priv",
+            "a__b",
+            "main",
+            "kt_foo",
+            "KT_X",
+            "K_Y",
+            "KtZ",
+            "ker_a",
+            "Ker_b",
+            "INT16_MAX",
+            "UINT64_MAX",
+            "PRId64",
+            "FLT_MAX",
+            "EINVAL",
+            "ATOMIC_INT_LOCK_FREE",
+            "size_t",
+            "FILE",
+        ] {
+            let mut l = Lir {
+                sigs: vec![Signature::normal(vec![], I)],
+                ..Lir::default()
+            };
+            l.funcs.insert(
+                sym(bad_exp),
+                Fun {
+                    sig: Sig(0),
+                    entry: B(0),
+                    vals: vec![I],
+                    blocks: vec![block(
+                        &[],
+                        vec![inst(&[0], Op::Const(Literal::I64(1)))],
+                        Term::Return(V(0)),
+                    )],
+                },
+            );
+            let res = emit_c11(&l, &[sym(bad_exp)], EmitMode::Shared);
+            assert!(
+                res.is_err(),
+                "export suffix `{bad_exp}` MUST be rejected by F8 namespace validation"
+            );
+        }
+
+        // E2E -Wshadow hygiene test: externs named `ctx`, `res`, `out`, `state`, `v_0` AND
+        // internal functions named `_weird`, `foo__bar`, `int` compile cleanly under
+        // `-Wall -Wextra -Werror -Wpedantic -Wshadow` and execute with exact result!
+        let mut l_hygiene = Lir {
+            sigs: vec![Signature::normal(vec![], I), Signature::normal(vec![I], I)],
+            ..Lir::default()
+        };
+        for ext_name in ["ctx", "res", "out", "state", "v_0"] {
+            l_hygiene.externs.insert(sym(ext_name), Sig(0));
+        }
+        l_hygiene.funcs.insert(
+            sym("_weird"),
+            Fun {
+                sig: Sig(1),
+                entry: B(0),
+                vals: vec![I, I, I],
+                blocks: vec![block(
+                    &[0],
+                    vec![
+                        inst(&[1], Op::Call(Target::Extern(sym("ctx")), vec![])),
+                        inst(&[2], Op::Pure(ADD_I64, vec![V(0), V(1)])),
+                    ],
+                    Term::Return(V(2)),
+                )],
+            },
+        );
+        l_hygiene.funcs.insert(
+            sym("foo__bar"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![I, I, I, I, I, I, I, I],
+                blocks: vec![block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Extern(sym("res")), vec![])),
+                        inst(&[1], Op::Call(Target::Extern(sym("out")), vec![])),
+                        inst(&[2], Op::Call(Target::Extern(sym("state")), vec![])),
+                        inst(&[3], Op::Call(Target::Extern(sym("v_0")), vec![])),
+                        inst(&[4], Op::Pure(ADD_I64, vec![V(0), V(1)])),
+                        inst(&[5], Op::Pure(ADD_I64, vec![V(4), V(2)])),
+                        inst(&[6], Op::Pure(ADD_I64, vec![V(5), V(3)])),
+                        inst(&[7], Op::Call(Target::Direct(sym("_weird")), vec![V(6)])),
+                    ],
+                    Term::Return(V(7)),
+                )],
+            },
+        );
+        let c_hygiene = emit_c11(
+            &l_hygiene,
+            &[],
+            EmitMode::Exe {
+                entry: sym("foo__bar"),
+            },
+        )
+        .expect("emit_c11 shadow hygiene");
+        let ext_defs = r#"
+#include "runtime_v2.h"
+int64_t ctx(KtCtx *c) { (void)c; return 10; }
+int64_t res(KtCtx *c) { (void)c; return 1; }
+int64_t out(KtCtx *c) { (void)c; return 2; }
+int64_t state(KtCtx *c) { (void)c; return 3; }
+int64_t v_0(KtCtx *c) { (void)c; return 4; }
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test12_f8_shadow_hygiene",
+            &c_hygiene,
+            &[("exts.c", ext_defs)],
+            false,
+        );
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "20");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 13 (F9 + F10 + F11 + F12): Boxed Pod singleton tag initialization,
+    //         KtBox u32 _Static_assert, defined ClaimAbort op_id conversion,
+    //         fnptr ABI _Static_assert, and pure ISO C11 overflow fallback!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f9_f10_f11_f12_pod_tag_box_assert_opid_and_portable_overflow() {
+        // F9 + F10: Pod layout with singleton non-zero tag {7}
+        let pod_tag7 = LayoutDef {
+            kind: LayoutKind::Pod,
+            size: 16,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![0, 8],
+            tags: BTreeSet::from([7]),
+            allocation_class: 0,
+        };
+        let pod_v = Val::copy(Rep::Pod(Layout(0)));
+        let lbl = Label {
+            effect: sym("OpIdEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // Sigs:
+        // 0: main() -> I64
+        // 1: extern check_box_tag(v: Erased) -> I64  (consumes v, asserts tag == 7, drops v, returns tag)
+        // 2: extern abort_with_op(op_flag: I64) -> U (Status::ABORT)
+        let s_main = Signature::normal(vec![], I);
+        let s_check_tag = Signature::normal(vec![ER], I);
+        let mut s_abort_op = Signature::normal(vec![I], U);
+        s_abort_op.status = Status::ABORT;
+
+        // main(flag_const):
+        // 1. Pack Pod(0){11, 22}, Box(0), call check_box_tag -> returns 7 (F9 verified!)
+        // 2. PushPrompt, Invoke abort_with_op(flag), ClaimAbort -> returns tag + (op_id == INT32_MAX ? 100 : 0)
+        let make_lir = |op_flag: i64| -> Lir {
+            let main_fun = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![
+                    I, I, pod_v, ER, I, // 0..4: pod + box + tag_res
+                    P, EV, I, // 5..7: prompt, ev, op_flag
+                    U, I, // 8..9: ok unused
+                    I32V, ER, I, I, // 10..13: claimed op, pkt, 100, total
+                ],
+                blocks: vec![
+                    block(
+                        &[],
+                        vec![
+                            inst(&[0], Op::Const(Literal::I64(11))),
+                            inst(&[1], Op::Const(Literal::I64(22))),
+                            inst(&[2], Op::Pack(Layout(0), vec![V(0), V(1)])),
+                            inst(&[3], Op::Box(Layout(0), V(2))),
+                            inst(
+                                &[4],
+                                Op::Call(Target::Extern(sym("check_box_tag")), vec![V(3)]),
+                            ),
+                            inst(&[5], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                            inst(&[6], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                            inst(&[7], Op::Const(Literal::I64(op_flag))),
+                            inst(
+                                &[],
+                                Op::PushPrompt {
+                                    prompt: V(5),
+                                    handler: HandlerId(0),
+                                    outer_evidence: V(6),
+                                    state: None,
+                                },
+                            ),
+                        ],
+                        Term::Invoke {
+                            callee: Target::Extern(sym("abort_with_op")),
+                            args: vec![V(7)],
+                            ok: edge(1, &[]),
+                            abort: edge(2, &[]),
+                            suspend: None,
+                        },
+                    ),
+                    block(
+                        &[8],
+                        vec![
+                            inst(&[], Op::PopPrompt(V(5))),
+                            inst(&[9], Op::Const(Literal::I64(-1))),
+                        ],
+                        Term::Return(V(9)),
+                    ),
+                    block(
+                        &[],
+                        vec![],
+                        Term::ClaimAbort {
+                            prompt: V(5),
+                            matched: edge(3, &[]),
+                            unmatched: edge(4, &[]),
+                        },
+                    ),
+                    block(
+                        &[10, 11],
+                        vec![
+                            inst(&[], Op::Drop(V(11))),
+                            inst(&[], Op::PopPrompt(V(5))),
+                            inst(&[12], Op::Const(Literal::I64(100))),
+                            inst(&[13], Op::Pure(ADD_I64, vec![V(4), V(12)])),
+                        ],
+                        Term::Return(V(13)),
+                    ),
+                    cold_block(&[], vec![], Term::Trap(TrapCode::Explicit, SpanId(70)), 70),
+                ],
+            };
+            let mut l = Lir {
+                layouts: vec![pod_tag7.clone()],
+                sigs: vec![s_main.clone(), s_check_tag.clone(), s_abort_op.clone()],
+                handlers: vec![HandlerDesc {
+                    label: lbl.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                }],
+                ..Lir::default()
+            };
+            l.externs.insert(sym("check_box_tag"), Sig(1));
+            l.externs.insert(sym("abort_with_op"), Sig(2));
+            l.funcs.insert(sym("main"), main_fun);
+            l
+        };
+
+        let c_ok = emit_c11(&make_lir(0), &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F9-F12");
+        // Verify F10 & F12 static assertions and portable fallback guard are emitted!
+        assert!(
+            c_ok.contains("_Static_assert(sizeof(KtBox_0) <= UINT32_MAX"),
+            "missing F10 KtBox u32 _Static_assert"
+        );
+        assert!(
+            c_ok.contains("_Static_assert(sizeof(void (*)(void)) <= sizeof(uint64_t), \"fnptr ABI\");"),
+            "missing F12 fnptr ABI _Static_assert"
+        );
+        assert!(
+            c_ok.contains("defined(__clang__) || defined(__GNUC__)") && c_ok.contains("#else"),
+            "missing F12 portable ISO C11 overflow fallback"
+        );
+
+        let helpers = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+static KtCons g_pkt = { .h = { .desc_id = KT_D_CONS, .tag = 0, .flags = 0 }, .tail = NULL, .head = 0 };
+int64_t check_box_tag(KtCtx *ctx, KtValue v) {
+    assert(v.tag == KT_REF && v.u.p != NULL);
+    int64_t tag = (int64_t)v.u.p->tag;
+    kt_value_drop(ctx, v);
+    return tag;
+}
+uint8_t abort_with_op(KtCtx *ctx, int64_t flag) {
+    uint32_t op = flag == 0 ? (uint32_t)INT32_MAX : ((uint32_t)INT32_MAX + 1U);
+    kt_abort_set(ctx, ctx->prompts, op, &g_pkt.h);
+    return 0;
+}
+"#;
+        // 13A: Valid op_id == INT32_MAX + boxed Pod tag == 7 -> 107, 0 leaks!
+        let (c1, out1, err1) = compile_and_run_exe(
+            "test13a_f9_f10_f11_ok",
+            &c_ok,
+            &[("h.c", helpers)],
+            true,
+        );
+        assert_eq!(c1, 0, "stderr:\n{err1}");
+        assert_eq!(out1.trim(), "107");
+        let (_a, _r, _f, live) = parse_stats(&err1);
+        assert_eq!(live, 0);
+
+        // 13B (F11): op_id == (uint32_t)INT32_MAX + 1U MUST trap cleanly instead of impl-defined cast!
+        let c_bad_op = emit_c11(&make_lir(1), &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F11 overflow op");
+        let (c2, _out2, err2) = compile_and_run_exe(
+            "test13b_f11_opid_overflow",
+            &c_bad_op,
+            &[("h.c", helpers)],
+            false,
+        );
+        assert_eq!(c2, 3, "expected trap exit 3 for op_id > INT32_MAX, stderr:\n{err2}");
+        assert!(
+            err2.contains("abort op_id exceeds INT32_MAX"),
+            "expected op_id overflow message, got:\n{err2}"
+        );
+
+        // 13C (F12): Force pure ISO C11 `#else` overflow fallback with `-DKER_FORCE_PORTABLE_OVERFLOW`
+        // under Clang UBSan and exercise boundary valid & trapping add/sub/mul cases!
+        let mut l_ovf = Lir {
+            sigs: vec![Signature::normal(vec![I, I], I)],
+            ..Lir::default()
+        };
+        l_ovf.funcs.insert(
+            sym("add_checked"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![I, I, I],
+                blocks: vec![block(
+                    &[0, 1],
+                    vec![inst_span(&[2], Op::Pure(ADD_I64, vec![V(0), V(1)]), 55)],
+                    Term::Return(V(2)),
+                )],
+            },
+        );
+        let shared_ovf = emit_c11(&l_ovf, &[sym("add_checked")], EmitMode::Shared)
+            .expect("emit_c11 portable overflow");
+        // Append a tiny static test harness directly into the TU (compiled with -DKER_FORCE_PORTABLE_OVERFLOW)
+        // so we directly invoke kt_checked_{add,sub,mul}_i64's pure ISO C11 `#else` branches!
+        let mut combined_c = shared_ovf;
+        combined_c.push_str(
+            r#"
+#include <assert.h>
+typedef struct { int kind; int64_t a, b, out; } OvfReq;
+static void run_ovf_req(KtCtx *kt_ctx, void *raw) {
+    OvfReq *req = (OvfReq *)raw;
+    if (req->kind == 0) req->out = kt_checked_add_i64(kt_ctx, req->a, req->b, 11U);
+    else if (req->kind == 1) req->out = kt_checked_sub_i64(kt_ctx, req->a, req->b, 12U);
+    else req->out = kt_checked_mul_i64(kt_ctx, req->a, req->b, 13U);
+}
+static int32_t try_op(int kind, int64_t a, int64_t b, int64_t *out) {
+    KtCtx *c = kt_ctx_new();
+    OvfReq req = { kind, a, b, 0 };
+    int32_t st = kt_ctx_run(c, run_ovf_req, &req);
+    if (st == K_OK && out) *out = req.out;
+    kt_ctx_free(c);
+    return st;
+}
+int main(void) {
+    int64_t r = 0;
+    /* Valid boundary cases */
+    assert(try_op(0, INT64_MAX, 0, &r) == K_OK && r == INT64_MAX);
+    assert(try_op(0, INT64_MIN, INT64_MAX, &r) == K_OK && r == -1);
+    assert(try_op(0, 0, INT64_MIN, &r) == K_OK && r == INT64_MIN);
+    assert(try_op(1, -1, INT64_MIN, &r) == K_OK && r == INT64_MAX);
+    assert(try_op(1, -1, INT64_MAX, &r) == K_OK && r == INT64_MIN);
+    assert(try_op(1, INT64_MIN, INT64_MIN, &r) == K_OK && r == 0);
+    assert(try_op(2, INT64_MIN, 1, &r) == K_OK && r == INT64_MIN);
+    assert(try_op(2, 1, INT64_MIN, &r) == K_OK && r == INT64_MIN);
+    assert(try_op(2, -1, -INT64_MAX, &r) == K_OK && r == INT64_MAX);
+    assert(try_op(2, 0, INT64_MIN, &r) == K_OK && r == 0);
+    /* Trapping overflow cases (0 UBSan errors!) */
+    assert(try_op(0, INT64_MAX, 1, NULL) == K_TRAP);
+    assert(try_op(0, INT64_MIN, -1, NULL) == K_TRAP);
+    assert(try_op(0, INT64_MIN, INT64_MIN, NULL) == K_TRAP);
+    assert(try_op(1, 0, INT64_MIN, NULL) == K_TRAP);
+    assert(try_op(1, INT64_MIN, 1, NULL) == K_TRAP);
+    assert(try_op(1, -2, INT64_MAX, NULL) == K_TRAP);
+    assert(try_op(2, INT64_MIN, -1, NULL) == K_TRAP);
+    assert(try_op(2, -1, INT64_MIN, NULL) == K_TRAP);
+    assert(try_op(2, INT64_MAX, 2, NULL) == K_TRAP);
+    assert(try_op(2, INT64_MIN, 2, NULL) == K_TRAP);
+    assert(try_op(2, 2, INT64_MIN / 2 - 1, NULL) == K_TRAP);
+    printf("PORTABLE_OVERFLOW_OK\n");
+    return 0;
+}
+"#,
+        );
+        let (c3, out3, err3) = compile_and_run_exe_with_flags(
+            "test13c_f12_portable_overflow",
+            &combined_c,
+            &[],
+            &["-DKER_FORCE_PORTABLE_OVERFLOW"],
+            false,
+        );
+        assert_eq!(c3, 0, "portable overflow fallback failed:\n{err3}");
+        assert_eq!(out3.trim(), "PORTABLE_OVERFLOW_OK");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 14 (F2 Residual): Deferred finalizer trap MUST unwind directly through
+    //         outer prompts WITHOUT EVER running intervening user code (both
+    //         cross-function, intra-function, locally-claimed abort, and nested
+    //         outer finalizer sub-calls!).
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f2_deferred_trap_never_runs_intervening_user_code() {
+        let lbl_outer = Label {
+            effect: sym("F2Outer"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_mid = Label {
+            effect: sym("F2Mid"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_inner = Label {
+            effect: sym("F2Inner"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        let s_main = Signature::normal(vec![], I);
+        let s_void = Signature::normal(vec![], U);
+        let s_log = Signature::normal(vec![I], U);
+        let mut s_abort = Signature::normal(vec![], U);
+        s_abort.status = Status::ABORT;
+
+        // 14A: Cross-function normal return with trapping intervening user code BOTH
+        //      inside inner (after PopPrompt(P_inner)) AND inside main (between inner()
+        //      and RunFinally(P_outer)), PLUS after PopPrompt(P_outer)!
+        let inner_cross = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![P, EV, I, I, U],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(1))),
+                    inst(&[3], Op::Const(Literal::I64(77))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(2),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    // Intervening trapping user code after inner prompt pop — MUST NOT RUN!
+                    inst(&[4], Op::Call(Target::Extern(sym("bad_user")), vec![V(3)])),
+                ],
+                Term::Return(V(4)),
+            )],
+        };
+        let main_cross = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I, U, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(2))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[3], Op::Call(Target::Direct(sym("inner_cross")), vec![])),
+                    // Intervening trapping user code between inner_cross() and RunFinally(P_outer) — MUST NOT RUN!
+                    inst(&[4], Op::Const(Literal::I64(88))),
+                    inst(&[5], Op::Call(Target::Extern(sym("bad_user")), vec![V(4)])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[6], Op::Const(Literal::I64(99))),
+                    inst(&[7], Op::Call(Target::Extern(sym("bad_user")), vec![V(6)])),
+                    inst(&[8], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(8)),
+            )],
+        };
+
+        let mut lir_cross = Lir {
+            sigs: vec![s_main.clone(), s_void.clone(), s_log.clone()],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_outer.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_mid.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_inner.clone(),
+                    scoped_instance: false,
+                    clauses: vec![],
+                    state: None,
+                },
+            ],
+            ..Lir::default()
+        };
+        lir_cross.externs.insert(sym("log_fin"), Sig(2));
+        lir_cross.externs.insert(sym("bad_user"), Sig(2));
+        lir_cross.funcs.insert(sym("inner_cross"), inner_cross);
+        lir_cross.funcs.insert(sym("main"), main_cross);
+
+        let helpers_cross = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("F2_CROSS:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 1) {
+        kt_trap(ctx, KT_ERR_INVALID, 401U, "first inner cross finalizer trap");
+    }
+    return 0;
+}
+uint8_t bad_user(KtCtx *ctx, int64_t tag) {
+    printf("BAD_USER:%lld\n", (long long)tag);
+    fflush(stdout);
+    kt_trap(ctx, KT_ERR_OVERFLOW, 777U, "intervening user code erroneously ran");
+}
+"#;
+        let c_cross = emit_c11(&lir_cross, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 cross");
+        let (cc1, out1, err1) = compile_and_run_exe(
+            "test14a_f2_cross_intervening",
+            &c_cross,
+            &[("h.c", helpers_cross)],
+            false,
+        );
+        assert_eq!(cc1, 3, "expected trap exit 3, stderr:\n{err1}");
+        assert_eq!(
+            out1, "F2_CROSS:1\nF2_CROSS:2\n",
+            "intervening user code MUST NOT execute; outer finalizer MUST execute"
+        );
+        assert!(
+            err1.contains("first inner cross finalizer trap") && err1.contains("at 401"),
+            "first trap (401) must be preserved, got:\n{err1}"
+        );
+
+        // 14B: Intra-function nested prompts with trapping user code sitting directly between
+        //      inner PopPrompt and outer RunFinally in the SAME basic block!
+        let main_intra = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, P, EV, I, I, I, U, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[3], Op::Const(Literal::I64(20))),
+                    inst(&[4], Op::Const(Literal::I64(10))),
+                    inst(&[5], Op::Const(Literal::I64(55))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(3)]),
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(2),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(1), Target::Extern(sym("log_fin")), vec![V(4)]),
+                    ),
+                    inst(&[], Op::RunFinally(V(1))),
+                    inst(&[], Op::PopPrompt(V(1))),
+                    // Intervening trapping user code between inner pop and outer finally — MUST NOT RUN!
+                    inst(&[6], Op::Call(Target::Extern(sym("bad_user")), vec![V(5)])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[7], Op::Const(Literal::I64(99))),
+                    inst(&[8], Op::Call(Target::Extern(sym("bad_user")), vec![V(7)])),
+                    inst(&[9], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(9)),
+            )],
+        };
+        let mut lir_intra = lir_cross.clone();
+        lir_intra.funcs.clear();
+        lir_intra.funcs.insert(sym("main"), main_intra);
+        let helpers_intra = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("F2_INTRA:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 10) {
+        kt_trap(ctx, KT_ERR_INVALID, 411U, "first intra inner finalizer trap");
+    }
+    return 0;
+}
+uint8_t bad_user(KtCtx *ctx, int64_t tag) {
+    printf("BAD_INTRA:%lld\n", (long long)tag);
+    fflush(stdout);
+    kt_trap(ctx, KT_ERR_OVERFLOW, 555U, "intra intervening user code ran");
+}
+"#;
+        let c_intra = emit_c11(&lir_intra, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 intra");
+        let (cc2, out2, err2) = compile_and_run_exe(
+            "test14b_f2_intra_intervening",
+            &c_intra,
+            &[("h.c", helpers_intra)],
+            false,
+        );
+        assert_eq!(cc2, 3, "expected trap exit 3, stderr:\n{err2}");
+        assert_eq!(
+            out2, "F2_INTRA:10\nF2_INTRA:20\n",
+            "intra-function intervening user code MUST NOT execute; outer finalizer MUST execute"
+        );
+        assert!(
+            err2.contains("first intra inner finalizer trap") && err2.contains("at 411"),
+            "first trap (411) must be preserved, got:\n{err2}"
+        );
+
+        // 14C: Locally-claimed abort where matched handler body AND caller between middle & outer
+        //      BOTH contain trapping user code — NEITHER may run, ALL 3 finalizers must run,
+        //      and first trap (421) must be preserved!
+        let inner_ab = Fun {
+            sig: Sig(3),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I32V, ER, U],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[2], Op::Const(Literal::I64(1))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(0),
+                                handler: HandlerId(2),
+                                outer_evidence: V(1),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Extern(sym("abort_to_parent")),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[3],
+                    vec![
+                        inst(&[], Op::RunFinally(V(0))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                    ],
+                    Term::Return(V(3)),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(0)))],
+                    Term::ClaimAbort {
+                        prompt: V(0),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[4, 5],
+                    vec![
+                        inst(&[], Op::Drop(V(5))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        inst(&[6], Op::Const(Literal::Unit)),
+                    ],
+                    Term::Return(V(6)),
+                ),
+                block(&[], vec![inst(&[], Op::PopPrompt(V(0)))], Term::Propagate),
+            ],
+        };
+        let middle_ab = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I32V, ER, I, U],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                        inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[2], Op::Const(Literal::I64(2))),
+                        inst(
+                            &[],
+                            Op::PushPrompt {
+                                prompt: V(0),
+                                handler: HandlerId(1),
+                                outer_evidence: V(1),
+                                state: None,
+                            },
+                        ),
+                        inst(
+                            &[],
+                            Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                        ),
+                    ],
+                    Term::Invoke {
+                        callee: Target::Direct(sym("inner_ab")),
+                        args: vec![],
+                        ok: edge(1, &[]),
+                        abort: edge(2, &[]),
+                        suspend: None,
+                    },
+                ),
+                block(
+                    &[3],
+                    vec![
+                        inst(&[], Op::RunFinally(V(0))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                    ],
+                    Term::Return(V(3)),
+                ),
+                block(
+                    &[],
+                    vec![inst(&[], Op::RunFinally(V(0)))],
+                    Term::ClaimAbort {
+                        prompt: V(0),
+                        matched: edge(3, &[]),
+                        unmatched: edge(4, &[]),
+                    },
+                ),
+                block(
+                    &[4, 5],
+                    vec![
+                        inst(&[], Op::Drop(V(5))),
+                        inst(&[], Op::PopPrompt(V(0))),
+                        // Intervening user code in locally claimed abort handler — MUST NOT RUN!
+                        inst(&[6], Op::Const(Literal::I64(66))),
+                        inst(&[7], Op::Call(Target::Extern(sym("bad_user")), vec![V(6)])),
+                    ],
+                    Term::Return(V(7)),
+                ),
+                cold_block(&[], vec![], Term::Trap(TrapCode::Explicit, SpanId(88)), 88),
+            ],
+        };
+        let main_ab = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I, U, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(3))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[3], Op::Call(Target::Direct(sym("middle_ab")), vec![])),
+                    // Intervening user code between middle_ab() and outer finalizer — MUST NOT RUN!
+                    inst(&[4], Op::Const(Literal::I64(77))),
+                    inst(&[5], Op::Call(Target::Extern(sym("bad_user")), vec![V(4)])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[6], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(6)),
+            )],
+        };
+        let mut lir_ab = Lir {
+            sigs: vec![s_main.clone(), s_void.clone(), s_log.clone(), s_abort],
+            handlers: lir_cross.handlers.clone(),
+            ..Lir::default()
+        };
+        lir_ab.externs.insert(sym("log_fin"), Sig(2));
+        lir_ab.externs.insert(sym("bad_user"), Sig(2));
+        lir_ab.externs.insert(sym("abort_to_parent"), Sig(3));
+        lir_ab.funcs.insert(sym("inner_ab"), inner_ab);
+        lir_ab.funcs.insert(sym("middle_ab"), middle_ab);
+        lir_ab.funcs.insert(sym("main"), main_ab);
+
+        let helpers_ab = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("F2_ABORT:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 1) {
+        kt_trap(ctx, KT_ERR_INVALID, 421U, "first abort finalizer trap");
+    }
+    return 0;
+}
+uint8_t bad_user(KtCtx *ctx, int64_t tag) {
+    printf("BAD_ABORT_USER:%lld\n", (long long)tag);
+    fflush(stdout);
+    kt_trap(ctx, KT_ERR_OVERFLOW, 666U, "intervening abort handler code ran");
+}
+uint8_t abort_to_parent(KtCtx *ctx) {
+    /* Allocate a real managed heap packet so discarding it during trap unwind is also ASan-checked! */
+    KtCons *pkt = kt_cons(ctx, NULL, 99);
+    kt_abort_set(ctx, ctx->prompts->parent, 0U, &pkt->h);
+    return 0;
+}
+"#;
+        let c_ab = emit_c11(&lir_ab, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 abort intervening");
+        let (cc3, out3, err3) = compile_and_run_exe(
+            "test14c_f2_abort_intervening",
+            &c_ab,
+            &[("h.c", helpers_ab)],
+            false,
+        );
+        assert_eq!(cc3, 3, "expected trap exit 3, stderr:\n{err3}");
+        assert_eq!(
+            out3, "F2_ABORT:1\nF2_ABORT:2\nF2_ABORT:3\n",
+            "matched abort handler & caller user code MUST NOT execute; all 3 finalizers MUST execute"
+        );
+        assert!(
+            err3.contains("first abort finalizer trap") && err3.contains("at 421"),
+            "first trap (421) must be preserved, got:\n{err3}"
+        );
+
+        // 14D: Outer finalizer MUST still execute its own internal calls & sub-prompts normally
+        //      even though kt_ctx->finalizer_trapped == 1 from an inner finalizer!
+        let outer_fin_helper = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![P, EV, I, I, U],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(21))),
+                    inst(&[3], Op::Const(Literal::I64(22))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(1),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Extern(sym("log_fin")), vec![V(2)]),
+                    ),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    // Must execute after non-trapping sub-finalizer even while outer finalizer_trapped == 1!
+                    inst(&[4], Op::Call(Target::Extern(sym("log_fin")), vec![V(3)])),
+                ],
+                Term::Return(V(4)),
+            )],
+        };
+        let main_nestfin = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, P, EV, I, I, U, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[3], Op::Const(Literal::I64(1))),
+                    inst(&[4], Op::Const(Literal::I64(99))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(0), Target::Direct(sym("outer_fin_helper")), vec![]),
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(2),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::ArmFinally(V(1), Target::Extern(sym("log_fin")), vec![V(3)]),
+                    ),
+                    inst(&[], Op::RunFinally(V(1))),
+                    inst(&[], Op::PopPrompt(V(1))),
+                    inst(&[5], Op::Call(Target::Extern(sym("bad_user")), vec![V(4)])),
+                    inst(&[], Op::RunFinally(V(0))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                    inst(&[6], Op::Const(Literal::I64(0))),
+                ],
+                Term::Return(V(6)),
+            )],
+        };
+        let mut lir_nestfin = lir_cross;
+        lir_nestfin.funcs.clear();
+        lir_nestfin
+            .funcs
+            .insert(sym("outer_fin_helper"), outer_fin_helper);
+        lir_nestfin.funcs.insert(sym("main"), main_nestfin);
+        let helpers_nestfin = r#"
+#include "runtime_v2.h"
+#include <stdio.h>
+uint8_t log_fin(KtCtx *ctx, int64_t tag) {
+    printf("F2_NESTFIN:%lld\n", (long long)tag);
+    fflush(stdout);
+    if (tag == 1) {
+        kt_trap(ctx, KT_ERR_INVALID, 431U, "inner trap before complex outer finalizer");
+    }
+    return 0;
+}
+uint8_t bad_user(KtCtx *ctx, int64_t tag) {
+    printf("BAD_NESTFIN:%lld\n", (long long)tag);
+    fflush(stdout);
+    kt_trap(ctx, KT_ERR_OVERFLOW, 999U, "bad user ran");
+}
+"#;
+        let c_nestfin = emit_c11(&lir_nestfin, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 F2 nestfin");
+        let (cc4, out4, err4) = compile_and_run_exe(
+            "test14d_f2_outer_finalizer_runs_completely",
+            &c_nestfin,
+            &[("h.c", helpers_nestfin)],
+            false,
+        );
+        assert_eq!(cc4, 3, "expected trap exit 3, stderr:\n{err4}");
+        assert_eq!(
+            out4, "F2_NESTFIN:1\nF2_NESTFIN:21\nF2_NESTFIN:22\n",
+            "outer finalizer MUST execute all of its own sub-prompts and calls cleanly"
+        );
+        assert!(
+            err4.contains("inner trap before complex outer finalizer") && err4.contains("at 431"),
+            "first trap (431) must be preserved, got:\n{err4}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 15 (F6 Residual): Trapping stateful handler clause inside
+    //         `kt_finalizer_run` MUST leave surviving outer prompt with
+    //         `occupied == 1`, original `state_slot` intact, and 0 leaks!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f6_clause_trap_inside_finalizer_preserves_outer_prompt_state() {
+        let cell_layout = LayoutDef {
+            kind: LayoutKind::Heap,
+            size: 32,
+            align: 8,
+            fields: vec![I, I],
+            offsets: vec![16, 24],
+            tags: BTreeSet::from([0]),
+            allocation_class: 1,
+        };
+        let r0 = Val::owned(Rep::Ref(Layout(0)));
+        let br0 = Val::borrowed(Rep::Ref(Layout(0)));
+        let lbl = Label {
+            effect: sym("TrapClauseEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // Sigs:
+        // 0: main() -> I64
+        // 1: clause_borrow_trap(ev: EV, st: BR, x: I) -> I  (reads st.f0 + x, traps if x == 0!)
+        // 2: clause_owned_trap(ev: EV, st: R, x: I) -> I    (drops st, then traps via trigger_trap!)
+        // 3: extern trigger_trap(x: I) -> I
+        // 4: extern run_clause_trap_test() -> I
+        let s_main = Signature::normal(vec![], I);
+        let s_cl_br = Signature::normal(vec![EV, br0, I], I);
+        let s_cl_own = Signature::normal(vec![EV, r0, I], I);
+        let s_trap = Signature::normal(vec![I], I);
+        let s_run = Signature::normal(vec![], I);
+
+        let cl_br_trap = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![EV, br0, I, I, I, I, C, I],
+            blocks: vec![
+                block(
+                    &[0, 1, 2],
+                    vec![
+                        inst(&[3], Op::Field(V(1), 0)),
+                        inst(&[4], Op::Pure(ADD_I64, vec![V(3), V(2)])),
+                        inst(&[5], Op::Const(Literal::I64(0))),
+                        inst(&[6], Op::Pure(EQ_I64, vec![V(2), V(5)])),
+                    ],
+                    Term::Branch(V(6), edge(1, &[]), edge(2, &[])),
+                ),
+                block(
+                    &[],
+                    vec![inst(
+                        &[7],
+                        Op::Call(Target::Extern(sym("trigger_trap")), vec![V(4)]),
+                    )],
+                    Term::Return(V(7)),
+                ),
+                block(&[], vec![], Term::Return(V(4))),
+            ],
+        };
+
+        let cl_own_trap = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![EV, r0, I, I],
+            blocks: vec![block(
+                &[0, 1, 2],
+                vec![
+                    inst(&[], Op::Drop(V(1))),
+                    inst(
+                        &[3],
+                        Op::Call(Target::Extern(sym("trigger_trap")), vec![V(2)]),
+                    ),
+                ],
+                Term::Return(V(3)),
+            )],
+        };
+
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I, I, r0, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[2], Op::Const(Literal::I64(10))),
+                    inst(&[3], Op::Const(Literal::I64(20))),
+                    inst(&[4], Op::Pack(Layout(0), vec![V(2), V(3)])),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: Some(V(4)),
+                        },
+                    ),
+                    inst(
+                        &[5],
+                        Op::Call(Target::Extern(sym("run_clause_trap_test")), vec![]),
+                    ),
+                    inst(&[], Op::PopPrompt(V(0))),
+                ],
+                Term::Return(V(5)),
+            )],
+        };
+
+        let mut lir = Lir {
+            layouts: vec![cell_layout],
+            sigs: vec![s_main, s_cl_br, s_cl_own, s_trap, s_run],
+            handlers: vec![HandlerDesc {
+                label: lbl,
+                scoped_instance: false,
+                clauses: vec![sym("clause_borrow_trap"), sym("clause_owned_trap")],
+                state: Some(r0),
+            }],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("trigger_trap"), Sig(3));
+        lir.externs.insert(sym("run_clause_trap_test"), Sig(4));
+        lir.funcs.insert(sym("clause_borrow_trap"), cl_br_trap);
+        lir.funcs.insert(sym("clause_owned_trap"), cl_own_trap);
+        lir.funcs.insert(sym("run_f6_entry"), main_fun);
+
+        let shared_c = emit_c11(&lir, &[sym("run_f6_entry")], EmitMode::Shared)
+            .expect("emit_c11 F6 trap-safe clause");
+        let harness = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { KtHeader h; int64_t a; int64_t b; } TestCell;
+
+extern int32_t kt_export_run_f6_entry(KtCtx *ctx, int64_t *out);
+
+int64_t trigger_trap(KtCtx *ctx, int64_t x) {
+    (void)x;
+    kt_trap(ctx, KT_ERR_INVALID, 601U, "clause trapped inside finalizer");
+}
+
+typedef struct { KtPrompt *p; int clause_idx; } FinCall;
+
+static void call_trapping_clause(KtCtx *ctx, void *raw) {
+    FinCall *fc = (FinCall *)raw;
+    KtValue arg[1] = { kt_int(0) };
+    KtValue out = kt_unit();
+    fc->p->clauses[fc->clause_idx](ctx, NULL, fc->p, arg, NULL, &out);
+}
+
+static KtPrompt *g_outer_prompt = NULL;
+
+int64_t run_clause_trap_test(KtCtx *ctx) {
+    KtPrompt *p = ctx->prompts;
+    assert(p != NULL && p->occupied == 1 && p->clauses != NULL);
+    g_outer_prompt = p;
+
+    /* 1. Borrowed-state clause traps inside kt_finalizer_run! */
+    FinCall fc0 = { p, 0 };
+    assert(kt_finalizer_run(ctx, call_trapping_clause, &fc0) == K_TRAP);
+    assert(ctx->poisoned == 0 && ctx->finalizer_trapped == 1);
+    /* Outer prompt MUST still be occupied with original intact state {10, 20}! */
+    assert(p->occupied == 1);
+    assert(p->state_slot.tag == KT_REF && p->state_slot.u.p != NULL);
+    TestCell *c = (TestCell *)p->state_slot.u.p;
+    assert(c->a == 10 && c->b == 20);
+    assert(kt_unique(&c->h) == 1);
+
+    /* 2. Owned-state clause drops its retained copy then traps inside kt_finalizer_run! */
+    FinCall fc1 = { p, 1 };
+    assert(kt_finalizer_run(ctx, call_trapping_clause, &fc1) == K_TRAP);
+    assert(ctx->poisoned == 0 && ctx->finalizer_trapped == 1);
+    assert(p->occupied == 1);
+    assert(p->state_slot.tag == KT_REF && p->state_slot.u.p == &c->h);
+    assert(c->a == 10 && c->b == 20);
+    assert(kt_unique(&c->h) == 1);
+
+    /* 3. Verify outer prompt is STILL healthy enough to pop with 0 leaked blocks BEFORE poison! */
+    KtPrompt sub_p = {0};
+    TestCell *sub_cell = (TestCell *)kt_alloc(ctx, KT_D_BUILTIN_COUNT + 0U, 0U);
+    sub_cell->a = 100; sub_cell->b = 200;
+    kt_prompt_push(ctx, &sub_p, UINT64_C(999), NULL, kt_ref(&sub_cell->h), p->clauses);
+    FinCall fc_sub = { &sub_p, 0 };
+    assert(kt_finalizer_run(ctx, call_trapping_clause, &fc_sub) == K_TRAP);
+    assert(sub_p.occupied == 1 && sub_p.state_slot.u.p == &sub_cell->h);
+    assert(kt_stats(ctx).live_blocks == 2); /* outer cell + sub_cell */
+    kt_prompt_pop(ctx, &sub_p);
+    assert(kt_stats(ctx).live_blocks == 1); /* sub_cell freed cleanly, ZERO leaks! */
+
+    /* Leave finalizer_trapped = 1 so unwind pops outer p (freeing outer cell) and delivers trap 601! */
+    return 0;
+}
+
+int main(void) {
+    KtCtx *ctx = kt_ctx_new();
+    assert(ctx != NULL);
+    int64_t out = -1;
+    assert(kt_export_run_f6_entry(ctx, &out) == K_TRAP);
+    assert(kt_ctx_poisoned(ctx) == 1);
+    uint32_t code = 0, span = 0;
+    const char *msg = NULL;
+    assert(kt_ctx_error(ctx, &code, &span, &msg) == 1);
+    assert(code == KT_ERR_INVALID && span == 601U);
+    assert(msg != NULL && strstr(msg, "clause trapped inside finalizer") != NULL);
+    assert(kt_stats(ctx).live_blocks == 0);
+    kt_ctx_free(ctx);
+    printf("F6_TRAP_SAFE_CLAUSE_OK\n");
+    return 0;
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test15_f6_clause_trap_safe",
+            &shared_c,
+            &[("harness.c", harness)],
+            false,
+        );
+        assert_eq!(code, 0, "F6 trap-safe clause test failed:\n{stderr}");
+        assert_eq!(stdout.trim(), "F6_TRAP_SAFE_CLAUSE_OK");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 16 (New Medium): F32 clause marshaling finite range check!
+    //         Valid f32 (1.5, ±FLT_MAX, 1e-300, NAN, ±INFINITY) pass cleanly;
+    //         out-of-range finite doubles (1e300, -1e300, nextafter(FLT_MAX, +inf))
+    //         trap with KT_ERR_OVERFLOW and ZERO UBSan float-cast-overflow errors!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn e2e_f32_clause_marshaling_finite_range_check() {
+        let f32v = Val::copy(Rep::F32);
+        let lbl_stateless = Label {
+            effect: sym("F32Eff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        let lbl_stateful = Label {
+            effect: sym("F32StateEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+
+        // Sigs:
+        // 0: main() -> I64
+        // 1: clause_f32(ev: EV, x: F32) -> F32
+        // 2: clause_f32_state(ev: EV, st: F32, x: F32) -> F32
+        // 3: extern run_f32_clause_checks() -> I64
+        let s_main = Signature::normal(vec![], I);
+        let s_cl = Signature::normal(vec![EV, f32v], f32v);
+        let s_cl_st = Signature::normal(vec![EV, f32v, f32v], f32v);
+        let s_run = Signature::normal(vec![], I);
+
+        let cl_f32 = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![EV, f32v],
+            blocks: vec![block(&[0, 1], vec![], Term::Return(V(1)))],
+        };
+        let cl_f32_st = Fun {
+            sig: Sig(2),
+            entry: B(0),
+            vals: vec![EV, f32v, f32v],
+            blocks: vec![block(&[0, 1, 2], vec![], Term::Return(V(1)))],
+        };
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, P, EV, f32v, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[2], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(&[3], Op::Const(Literal::F32(2.5f32.to_bits()))),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(2),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(1),
+                            handler: HandlerId(1),
+                            outer_evidence: V(2),
+                            state: Some(V(3)),
+                        },
+                    ),
+                    inst(
+                        &[4],
+                        Op::Call(Target::Extern(sym("run_f32_clause_checks")), vec![]),
+                    ),
+                    inst(&[], Op::PopPrompt(V(1))),
+                    inst(&[], Op::PopPrompt(V(0))),
+                ],
+                Term::Return(V(4)),
+            )],
+        };
+
+        let mut lir = Lir {
+            sigs: vec![s_main, s_cl, s_cl_st, s_run],
+            handlers: vec![
+                HandlerDesc {
+                    label: lbl_stateless,
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_f32")],
+                    state: None,
+                },
+                HandlerDesc {
+                    label: lbl_stateful,
+                    scoped_instance: false,
+                    clauses: vec![sym("clause_f32_state")],
+                    state: Some(f32v),
+                },
+            ],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("run_f32_clause_checks"), Sig(3));
+        lir.funcs.insert(sym("clause_f32"), cl_f32);
+        lir.funcs.insert(sym("clause_f32_state"), cl_f32_st);
+        lir.funcs.insert(sym("run_f32_entry"), main_fun);
+
+        let shared_c = emit_c11(&lir, &[sym("run_f32_entry")], EmitMode::Shared)
+            .expect("emit_c11 F32 clause checks");
+        assert!(
+            shared_c.contains("kt_f64_to_f32_checked"),
+            "emitter must emit kt_f64_to_f32_checked helper"
+        );
+
+        let harness = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int32_t kt_export_run_f32_entry(KtCtx *ctx, int64_t *out);
+
+static int g_mode = 0;
+static double g_test_val = 0.0;
+
+int64_t run_f32_clause_checks(KtCtx *ctx) {
+    KtPrompt *p_st = ctx->prompts;
+    KtPrompt *p_sl = p_st->parent;
+    assert(p_st && p_sl && p_st->clauses && p_sl->clauses);
+
+    if (g_mode == 0) {
+        /* Valid values: 1.5, ±FLT_MAX, -0.0, 1e-300 (underflow ok), NAN, +INF, -INF */
+        KtValue out = kt_unit();
+        KtValue a1[1] = { kt_float(1.5) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a1, NULL, &out);
+        assert(out.tag == KT_FLOAT && out.u.f == 1.5);
+
+        KtValue a_max[1] = { kt_float((double)FLT_MAX) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_max, NULL, &out);
+        assert(out.tag == KT_FLOAT && out.u.f == (double)FLT_MAX);
+
+        KtValue a_nmax[1] = { kt_float(-(double)FLT_MAX) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_nmax, NULL, &out);
+        assert(out.tag == KT_FLOAT && out.u.f == -(double)FLT_MAX);
+
+        KtValue a_tiny[1] = { kt_float(1e-300) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_tiny, NULL, &out);
+        assert(out.tag == KT_FLOAT && out.u.f == 0.0);
+
+        KtValue a_nan[1] = { kt_float((double)NAN) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_nan, NULL, &out);
+        assert(out.tag == KT_FLOAT && isnan(out.u.f));
+
+        KtValue a_pinf[1] = { kt_float((double)INFINITY) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_pinf, NULL, &out);
+        assert(out.tag == KT_FLOAT && isinf(out.u.f) && out.u.f > 0.0);
+
+        KtValue a_ninf[1] = { kt_float(-(double)INFINITY) };
+        p_sl->clauses[0](ctx, NULL, p_sl, a_ninf, NULL, &out);
+        assert(out.tag == KT_FLOAT && isinf(out.u.f) && out.u.f < 0.0);
+
+        /* Stateful f32 clause with valid state and valid arg */
+        p_st->clauses[0](ctx, NULL, p_st, a1, NULL, &out);
+        assert(out.tag == KT_FLOAT && out.u.f == 2.5);
+        return 123;
+    } else if (g_mode == 1) {
+        /* Out-of-range finite f32 arg must trap cleanly with KT_ERR_OVERFLOW! */
+        KtValue arg[1] = { kt_float(g_test_val) };
+        KtValue out = kt_unit();
+        p_sl->clauses[0](ctx, NULL, p_sl, arg, NULL, &out);
+        return -1;
+    } else {
+        /* Out-of-range finite f32 explicit state must also trap cleanly with KT_ERR_OVERFLOW! */
+        KtValue bad_st = kt_float(g_test_val);
+        KtValue arg[1] = { kt_float(1.5) };
+        KtValue out = kt_unit();
+        p_st->clauses[0](ctx, NULL, p_st, arg, &bad_st, &out);
+        return -1;
+    }
+}
+
+static void assert_traps_overflow(int mode, double val) {
+    KtCtx *ctx = kt_ctx_new();
+    assert(ctx != NULL);
+    g_mode = mode;
+    g_test_val = val;
+    int64_t out = 0;
+    assert(kt_export_run_f32_entry(ctx, &out) == K_TRAP);
+    assert(kt_ctx_poisoned(ctx) == 1);
+    uint32_t code = 0, span = 0;
+    const char *msg = NULL;
+    assert(kt_ctx_error(ctx, &code, &span, &msg) == 1);
+    assert(code == KT_ERR_OVERFLOW);
+    assert(msg != NULL && strstr(msg, "f32 clause argument out of range") != NULL);
+    kt_ctx_free(ctx);
+}
+
+int main(void) {
+    /* Valid f32 marshaling cases */
+    {
+        KtCtx *ctx = kt_ctx_new();
+        assert(ctx != NULL);
+        g_mode = 0;
+        int64_t out = 0;
+        assert(kt_export_run_f32_entry(ctx, &out) == K_OK && out == 123);
+        assert(kt_stats(ctx).live_blocks == 0);
+        kt_ctx_free(ctx);
+    }
+    /* Trapping finite out-of-range cases (0 UBSan float-cast-overflow errors!) */
+    assert_traps_overflow(1, 1e300);
+    assert_traps_overflow(1, -1e300);
+    assert_traps_overflow(1, nextafter((double)FLT_MAX, (double)INFINITY));
+    assert_traps_overflow(1, nextafter(-(double)FLT_MAX, -(double)INFINITY));
+    assert_traps_overflow(2, 1e300);
+    printf("F32_RANGE_CHECK_OK\n");
+    return 0;
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test16_f32_clause_range",
+            &shared_c,
+            &[("harness.c", harness)],
+            false,
+        );
+        assert_eq!(code, 0, "F32 clause range check failed:\n{stderr}");
+        assert_eq!(stdout.trim(), "F32_RANGE_CHECK_OK");
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 17 (Fable LOW 1): Clause wrapper ALWAYS forwards `kt_prompt->outer_evidence`
+    //         instead of the caller's inner masked evidence!
+    // -------------------------------------------------------------------------
+    #[test]
+    fn fable_low1_clause_wrapper_enforces_prompt_outer_evidence() {
+        let lbl = Label {
+            effect: sym("OuterScopeEff"),
+            args: vec![],
+            instance: Instance::Ambient,
+        };
+        // Sigs:
+        // 0: main() -> I64
+        // 1: clause_fn(ev: EV, p: P) -> I64  (checks skip depth of `ev` via extern)
+        // 2: extern check_ev_skip(ev: EV) -> I64
+        // 3: extern drive_clause_outer_ev() -> I64
+        let s_main = Signature::normal(vec![], I);
+        let s_cl = Signature::normal(vec![EV, P], I);
+        let s_chk = Signature::normal(vec![EV], I);
+        let s_drv = Signature::normal(vec![], I);
+
+        let cl_fun = Fun {
+            sig: Sig(1),
+            entry: B(0),
+            vals: vec![EV, P, I],
+            blocks: vec![block(
+                &[0, 1],
+                vec![inst(
+                    &[2],
+                    Op::Call(Target::Extern(sym("check_ev_skip")), vec![V(0)]),
+                )],
+                Term::Return(V(2)),
+            )],
+        };
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![P, EV, I],
+            blocks: vec![block(
+                &[],
+                vec![
+                    inst(&[0], Op::Call(Target::Prim(NEW_PROMPT), vec![])),
+                    inst(&[1], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                    inst(
+                        &[],
+                        Op::PushPrompt {
+                            prompt: V(0),
+                            handler: HandlerId(0),
+                            outer_evidence: V(1),
+                            state: None,
+                        },
+                    ),
+                    inst(
+                        &[2],
+                        Op::Call(Target::Extern(sym("drive_clause_outer_ev")), vec![]),
+                    ),
+                    inst(&[], Op::PopPrompt(V(0))),
+                ],
+                Term::Return(V(2)),
+            )],
+        };
+
+        let mut lir = Lir {
+            sigs: vec![s_main, s_cl, s_chk, s_drv],
+            handlers: vec![HandlerDesc {
+                label: lbl,
+                scoped_instance: false,
+                clauses: vec![sym("clause_fn")],
+                state: None,
+            }],
+            ..Lir::default()
+        };
+        lir.externs.insert(sym("check_ev_skip"), Sig(2));
+        lir.externs.insert(sym("drive_clause_outer_ev"), Sig(3));
+        lir.funcs.insert(sym("clause_fn"), cl_fun);
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 outer_ev test");
+        let helpers = r#"
+#include "runtime_v2.h"
+#include <assert.h>
+
+int64_t check_ev_skip(KtCtx *ctx, KtEvidence ev) {
+    assert(ctx->prompts != NULL);
+    /* Must receive prompt's saved outer_evidence (NULL, skip == 0), NOT inner masked frame! */
+    return (int64_t)kt_evidence_skip(ev, ctx->prompts->label_key);
+}
+
+int64_t drive_clause_outer_ev(KtCtx *ctx) {
+    KtPrompt *p = ctx->prompts;
+    assert(p != NULL && p->clauses != NULL);
+    KtEvFrame inner_mask;
+    KtEvidence masked = kt_ev_push_mask(ctx, &inner_mask, NULL, p->label_key, 1);
+    assert(kt_evidence_skip(masked, p->label_key) == 1);
+    KtValue out = kt_unit();
+    /* Pass inner masked evidence as arg; wrapper MUST substitute p->outer_evidence! */
+    p->clauses[0](ctx, masked, p, NULL, NULL, &out);
+    assert(out.tag == KT_INT);
+    return out.u.i;
+}
+"#;
+        let (code, stdout, stderr) = compile_and_run_exe(
+            "test17_fable_low1_outer_ev",
+            &c_code,
+            &[("helpers.c", helpers)],
+            true,
+        );
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "0", "clause must receive prompt->outer_evidence (skip 0), not inner masked evidence (skip 1)");
+        let (_a, _r, _f, live) = parse_stats(&stderr);
+        assert_eq!(live, 0);
+    }
+
+    #[test]
+    fn e2e_law_zero_float_total_order_and_ieee() {
+        let s_main = Signature::normal(vec![], Val::copy(Rep::I64));
+        let f = Val::copy(Rep::F64);
+        let b = Val::copy(Rep::Bool);
+        let i = Val::copy(Rep::I64);
+        let qnan1 = Literal::F64(0x7ff8_0000_0000_0001u64);
+        let qnan2 = Literal::F64(0xfff8_0000_0000_0002u64);
+        let neg_zero = Literal::F64(0x8000_0000_0000_0000u64);
+        let pos_zero = Literal::F64(0x0000_0000_0000_0000u64);
+        let pos_inf = Literal::F64(0x7ff0_0000_0000_0000u64);
+
+        // Check 5 Law Zero + IEEE truths packed into a 5-bit mask:
+        // bit 0: EQ_F64(qnan1, qnan2) == true
+        // bit 1: EQ_F64(-0.0, +0.0) == true
+        // bit 2: LT_F64(+inf, qnan1) == true
+        // bit 3: IEEE_EQ_F64(qnan1, qnan1) == false
+        // bit 4: NE_F64(qnan1, qnan2) == false
+        let main_fun = Fun {
+            sig: Sig(0),
+            entry: B(0),
+            vals: vec![
+                f, f, f, f, f, // V(0..5): qnan1, qnan2, -0.0, +0.0, +inf
+                b, b, b, b, b, // V(5..10): c0, c1, c2, c3, c4
+                i, i, // V(10)=0, V(11)=1
+            ],
+            blocks: vec![
+                block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Const(qnan1)),
+                        inst(&[1], Op::Const(qnan2)),
+                        inst(&[2], Op::Const(neg_zero)),
+                        inst(&[3], Op::Const(pos_zero)),
+                        inst(&[4], Op::Const(pos_inf)),
+                        inst(&[5], Op::Pure(EQ_F64, vec![V(0), V(1)])),
+                        inst(&[6], Op::Pure(EQ_F64, vec![V(2), V(3)])),
+                        inst(&[7], Op::Pure(LT_F64, vec![V(4), V(0)])),
+                        inst(&[8], Op::Pure(IEEE_EQ_F64, vec![V(0), V(0)])),
+                        inst(&[9], Op::Pure(NE_F64, vec![V(0), V(1)])),
+                        inst(&[10], Op::Const(Literal::I64(0))),
+                        inst(&[11], Op::Const(Literal::I64(1))),
+                    ],
+                    Term::Branch(V(5), (B(1), vec![]), (B(6), vec![])),
+                ),
+                block(&[], vec![], Term::Branch(V(6), (B(2), vec![]), (B(6), vec![]))),
+                block(&[], vec![], Term::Branch(V(7), (B(3), vec![]), (B(6), vec![]))),
+                block(&[], vec![], Term::Branch(V(8), (B(6), vec![]), (B(4), vec![]))),
+                block(&[], vec![], Term::Branch(V(9), (B(6), vec![]), (B(5), vec![]))),
+                block(&[], vec![], Term::Return(V(11))),
+                block(&[], vec![], Term::Return(V(10))),
+            ],
+        };
+
+        let mut lir = Lir {
+            sigs: vec![s_main],
+            ..Lir::default()
+        };
+        lir.funcs.insert(sym("main"), main_fun);
+
+        let c_code = emit_c11(&lir, &[], EmitMode::Exe { entry: sym("main") })
+            .expect("emit_c11 law zero float test");
+        let (code, stdout, stderr) =
+            compile_and_run_exe("test18_law_zero_float", &c_code, &[], true);
+        assert_eq!(code, 0, "stderr:\n{stderr}");
+        assert_eq!(stdout.trim(), "1", "Law Zero + IEEE float checks failed");
+        let (_a, _r, _f, live) = parse_stats(&stderr);
+        assert_eq!(live, 0);
+    }
+}

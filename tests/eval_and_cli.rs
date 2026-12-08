@@ -1139,3 +1139,37 @@ fn a5_a11_runtime_contract_check_and_record_dispatch() {
     let src = "trait Pick[a] { fn pick(x: a) -> Int }\ntype X = X(Int)\ntype Y = Y(Int)\ntype XY = XY(Int, Int)\nimpl Pick[X] { fn pick(r) { 1 } }\nimpl Pick[Y] { fn pick(r) { 2 } }\nimpl Pick[XY] { fn pick(r) { match r { XY(x, y) => x + y } } }\nfn main() -> (Int, Int, Int) { (pick(Y(7)), pick(X(7)), pick(XY(30, 7))) }\n";
     assert_eq!(value(src), "(2, 1, 37)");
 }
+
+/// v0.2b Wave 2b-1: `ker build --shared` / `--emit-header` / `--emit-python`
+/// parse, but report `E_NATIVE_UNSUPPORTED` until Wave 2b-3 connects the
+/// shared-library pipeline, and never leave an executable behind.
+#[test]
+fn build_shared_flags_are_reserved_and_fail_loudly() {
+    let dir = TempDir::new("shared");
+    dir.write("prog.ker", "fn main() -> Unit ! {Console} {\n  println(\"hi\")\n}\n");
+    dir.write("lib.ker", "fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n");
+
+    for args in [
+        vec!["build", "--shared", "-o", "libprog", "prog.ker"],
+        vec!["build", "--shared", "--emit-header", "prog.h", "--emit-python", "prog.py", "-o", "libprog", "prog.ker"],
+        // A library without `main` gets the same answer, not "no `main` function".
+        vec!["build", "--shared", "-o", "libprog", "lib.ker"],
+    ] {
+        let o = ker_in(&dir.0, &args);
+        assert_eq!(code(&o), 1, "{args:?}\nstdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+        assert!(stderr(&o).contains("E_NATIVE_UNSUPPORTED"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("Wave 2b-3"), "{}", stderr(&o));
+        assert!(!stderr(&o).contains("--allow-eval-fallback"), "{}", stderr(&o));
+        assert!(stdout(&o).is_empty(), "{}", stdout(&o));
+        for f in ["libprog", "prog.h", "prog.py"] {
+            assert!(!dir.0.join(f).exists(), "{f} must not be written");
+        }
+    }
+
+    // Binding outputs without --shared are a usage error.
+    let o = ker_in(&dir.0, &["build", "--emit-header", "prog.h", "prog.ker"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("needs --shared"), "{}", stderr(&o));
+    let o = ker_in(&dir.0, &["build", "--emit-header"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
