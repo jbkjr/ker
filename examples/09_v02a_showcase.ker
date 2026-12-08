@@ -1,6 +1,6 @@
-// Ker v0.2a showcase: the surface that runs on the reference evaluator
-// (`ker run`). Native code generation for these forms comes later, so this
-// example is evaluator-only.
+// Ker v0.2a surface showcase: runs on both the reference evaluator
+// (`ker run --eval`) and the native backend
+// (`ker run --native --native-only --asan`) in v0.2b.
 //
 // - nominal structs, field places and value semantics
 // - `var`, `for`/`while`, `break`/`continue`/`return`

@@ -1,7 +1,8 @@
 //! CI doc-test gate (PLAN_V1.md §8.3):
-//! - Every fenced ```ker block in TUTORIAL.md and docs/reference/01-surface-and-effects.md
+//! - Every fenced ```ker block in TUTORIAL.md and docs/reference/*.md
 //!   must typecheck with zero errors, run its `test` blocks cleanly (if any), and execute
-//!   `main` cleanly (if present).
+//!   `main` cleanly (if present). Chapter 2 additionally requires canonical formatting
+//!   and native execution with exact evaluator/native stdout parity.
 //! - Every `examples/*.ker` file must pass `ker fmt --check` and `ker check`; examples
 //!   with `test` blocks must pass `ker test`; runnable examples (all except the intentional
 //!   typed-hole demo `06_typed_hole_demo.ker`) must pass `ker run`.
@@ -12,6 +13,7 @@ use std::process::Command;
 use ker::driver;
 use ker::eval::{self, CaptureHost};
 use ker::lower;
+use ker::native::{self, NativeOptions};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -46,7 +48,7 @@ fn extract_ker_fences(markdown: &str) -> Vec<(usize, String)> {
     blocks
 }
 
-fn check_doc_snippets(rel_path: &str, min_blocks: usize) {
+fn check_doc_snippets(rel_path: &str, min_blocks: usize, native_parity: bool) {
     let path = repo_root().join(rel_path);
     let md = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
@@ -77,6 +79,19 @@ fn check_doc_snippets(rel_path: &str, min_blocks: usize) {
         let file_path = tmp_dir.join(format!("doc_{}_{}.ker", rel_path.replace(['/', '.'], "_"), i));
         std::fs::write(&file_path, src).unwrap();
 
+        if native_parity {
+            let out = Command::new(ker_bin())
+                .args(["fmt", "--check", file_path.to_str().unwrap()])
+                .output()
+                .expect("spawn ker fmt --check");
+            assert!(
+                out.status.success(),
+                "doc snippet {} failed `ker fmt --check`:\n{}",
+                label,
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+
         if src.contains("fn main(") {
             let prog = lower::lower_program(&checked).unwrap_or_else(|ds| {
                 panic!(
@@ -88,6 +103,34 @@ fn check_doc_snippets(rel_path: &str, min_blocks: usize) {
             let mut host = CaptureHost::default();
             eval::run_main_with(&prog, &mut host)
                 .unwrap_or_else(|e| panic!("doc snippet {} trapped in main: {}", label, e));
+
+            if native_parity {
+                let report = native::build_binary(
+                    &prog,
+                    &NativeOptions {
+                        output: tmp_dir.join(format!("doc_native_{}", i)),
+                        ..NativeOptions::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("doc snippet {} failed native build: {}", label, e));
+                let out = Command::new(&report.binary_path)
+                    .output()
+                    .expect("run native doc snippet");
+                assert!(
+                    out.status.success(),
+                    "doc snippet {} failed native run:\nstdout:\n{}\nstderr:\n{}",
+                    label,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+                assert_eq!(
+                    host.stdout.as_bytes(),
+                    out.stdout.as_slice(),
+                    "doc snippet {} evaluator/native stdout mismatch",
+                    label,
+                );
+                let _ = std::fs::remove_file(&report.binary_path);
+            }
         }
 
         if src.contains("\ntest \"") || src.starts_with("test \"") {
@@ -111,12 +154,17 @@ fn check_doc_snippets(rel_path: &str, min_blocks: usize) {
 
 #[test]
 fn tutorial_ker_snippets_all_check_test_and_run() {
-    check_doc_snippets("TUTORIAL.md", 8);
+    check_doc_snippets("TUTORIAL.md", 8, false);
 }
 
 #[test]
 fn reference_ch1_ker_snippets_check() {
-    check_doc_snippets("docs/reference/01-surface-and-effects.md", 1);
+    check_doc_snippets("docs/reference/01-surface-and-effects.md", 1, false);
+}
+
+#[test]
+fn reference_ch2_ker_snippets_check_and_run_natively() {
+    check_doc_snippets("docs/reference/02-memory-fbip-ffi.md", 6, true);
 }
 
 #[test]
