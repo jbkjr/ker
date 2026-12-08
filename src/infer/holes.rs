@@ -134,6 +134,9 @@ impl<'r> Infer<'r> {
             // As a value.
             let saved = self.s.clone();
             let saved_wanted = self.wanted.len();
+            // Instantiation adds predicates containing fresh substitution IDs.
+            // Roll those back along with the substitution and trait goals.
+            let saved_preds = self.pending_preds.len();
             let ty = self.instantiate(&sc, h.span, name, true);
             let ok_value = !matches!(ty, Ty::Fn(..)) || matches!(self.s.shallow(&h.ty), Ty::Fn(..));
             if ok_value && self.s.unify(&h.ty, &ty).is_ok() && self.bounds_ok(saved_wanted) {
@@ -141,6 +144,7 @@ impl<'r> Infer<'r> {
                 cands.push((tier_value, 1, 0, name.clone(), shown, vec![], vec![]));
             }
             self.wanted.truncate(saved_wanted);
+            self.pending_preds.truncate(saved_preds);
             self.s = saved;
             // As a one-step application with argument holes.
             let saved = self.s.clone();
@@ -164,6 +168,7 @@ impl<'r> Infer<'r> {
                 }
             }
             self.wanted.truncate(saved_wanted);
+            self.pending_preds.truncate(saved_preds);
             self.s = saved;
         }
         cands.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));

@@ -1,0 +1,993 @@
+//! Revisioned cache of real compiler checks, keyed by open document URI.
+//!
+//! The existing frontend checks an entry and its transitive imports together.
+//! We cache those entry queries and cut off reverse dependency invalidation
+//! when the edited module's inferred public interface is unchanged.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use super::docgen;
+use super::holes::{self, HoleCandidates};
+use crate::ast::*;
+use crate::diag::Diagnostic;
+use crate::driver::{self, Checked};
+use crate::resolve::{ModRef, Res, ValueRef};
+use crate::span::Span;
+use crate::types::{Scheme, TyPrinter};
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub revision: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub last_query_duration: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: String,
+    pub signature: String,
+    pub span: Span,
+    pub selection_span: Span,
+    pub doc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub uri: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hover {
+    pub span: Span,
+    pub signature: String,
+    pub doc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprints {
+    pub syntax: String,
+    pub interface: String,
+}
+
+struct Entry {
+    checked: Checked,
+    checked_revision: u64,
+    nodes: Nodes,
+    symbols: Vec<Symbol>,
+    fingerprints: Fingerprints,
+    /// Includes missing module paths, so newly opened modules can invalidate
+    /// a formerly unresolved import.
+    imports: BTreeMap<Vec<String>, Option<String>>,
+    dependencies: BTreeSet<String>,
+    // Ker's contract prover inspects callees' bodies, not just signatures.
+    body_sensitive: bool,
+}
+
+#[derive(Default)]
+pub struct KerdDb {
+    files: BTreeMap<String, String>,
+    entries: BTreeMap<String, Entry>,
+    dirty: BTreeSet<String>,
+    stats: Stats,
+}
+
+fn resolve_uri(files: &BTreeMap<String, String>, root: &str, path: &[String]) -> Option<String> {
+    let want = format!("{}.ker", path.join("/"));
+    let relative = root
+        .rsplit_once('/')
+        .map(|(dir, _)| format!("{dir}/{want}"))
+        .unwrap_or_else(|| want.clone());
+    if files.contains_key(&relative) {
+        return Some(relative);
+    }
+    if files.contains_key(&want) {
+        return Some(want);
+    }
+    let suffix = format!("/{want}");
+    let mut matches = files.keys().filter(|n| n.ends_with(&suffix));
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+impl KerdDb {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_file(&mut self, uri: impl Into<String>, text: impl Into<String>) {
+        let uri = uri.into();
+        let text = text.into();
+        if self.files.get(&uri) == Some(&text) {
+            return;
+        }
+        self.files.insert(uri.clone(), text);
+        self.dirty.insert(uri);
+        self.stats.revision += 1;
+    }
+
+    pub fn close_file(&mut self, uri: &str) {
+        if self.files.remove(uri).is_some() {
+            self.dirty.insert(uri.into());
+            self.stats.revision += 1;
+        }
+    }
+
+    pub fn text(&self, uri: &str) -> Option<&str> {
+        self.files.get(uri).map(String::as_str)
+    }
+    pub fn uris(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats.clone()
+    }
+
+    fn recheck(&mut self, uri: &str) -> bool {
+        let Some(text) = self.files.get(uri) else {
+            return self.entries.remove(uri).is_some();
+        };
+        let mut imports = BTreeMap::new();
+        // The driver owns all AST node IDs for this compilation.
+        let front = {
+            let imports = std::cell::RefCell::new(&mut imports);
+            driver::load(uri, text, &|path| {
+                let target = resolve_uri(&self.files, uri, path);
+                imports.borrow_mut().insert(path.to_vec(), target.clone());
+                target.map(|n| (n.clone(), self.files[&n].clone()))
+            })
+        };
+        let checked = driver::check(front);
+        let module = checked.resolved.entry_module();
+        let m = &checked.resolved.modules[module];
+        let source = checked.sources.get(checked.entry);
+        let mut nodes = Nodes::default();
+        nodes.source = source.text.clone();
+        for item in &m.ast.items {
+            nodes.item(item);
+        }
+        let mut symbols = Vec::new();
+        let mut interface = Vec::new();
+        for item in &m.ast.items {
+            if let Some((kind, vis, selection_span)) = docgen::item_info(item) {
+                let signature = docgen::item_signature(&checked, item, source, module);
+                let doc = docgen::doc_text(&docgen::attached(source, &m.comments, item.span.start));
+                if vis.is_pub() {
+                    interface.push(signature.clone());
+                    if let ItemKind::Fn(f) = &item.kind {
+                        interface.push(crate::fmt::fn_signature(f));
+                    }
+                    // Public constants can be used in compile-time contracts.
+                    if matches!(item.kind, ItemKind::Let(_)) {
+                        interface.push(source.slice(item.span).into());
+                    }
+                }
+                symbols.push(Symbol {
+                    name: item.kind.name(),
+                    kind: kind.into(),
+                    signature,
+                    span: item.span,
+                    selection_span,
+                    doc,
+                });
+            } else if matches!(
+                &item.kind,
+                ItemKind::Impl(_)
+                    | ItemKind::Use(UseDecl {
+                        vis: Visibility::Pub | Visibility::PubPkg,
+                        ..
+                    })
+            ) {
+                // Impl selection and reexports are part of the interface.
+                interface.push(source.slice(item.span).into());
+            }
+        }
+        // Do not reuse downstream diagnostics when a dependency becomes invalid.
+        for d in checked.diagnostics.iter().filter(|d| d.is_error()) {
+            interface.push(format!("error:{}:{}", d.code, d.message));
+        }
+        interface.sort();
+        let mut encoded = Vec::new();
+        for part in interface {
+            encoded.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(part.as_bytes());
+        }
+        let fingerprints = Fingerprints {
+            syntax: source.sha256_digest().into(),
+            interface: crate::sha256::sha256_hex(&encoded),
+        };
+        let changed = self
+            .entries
+            .get(uri)
+            .is_none_or(|old| old.fingerprints.interface != fingerprints.interface);
+        let dependencies = checked
+            .sources
+            .files()
+            .iter()
+            .filter(|s| s.id != checked.entry && s.name != driver::PRELUDE_NAME)
+            .map(|s| s.name.clone())
+            .collect();
+        // A signature-only cutoff is sound for type/effect queries but not
+        // for root diagnostics whose contract prover consumes imported
+        // result intervals, O(1) checks, or termination facts. Conservatively
+        // revisit those roots on dependency body edits too.
+        let body_sensitive = checked
+            .contracts
+            .iter()
+            .any(|report| report.source == checked.entry)
+            || checked
+                .obligations
+                .sites
+                .iter()
+                .any(|site| checked.resolved.def(site.def).source == checked.entry)
+            || m.ast.items.iter().any(|item| match &item.kind {
+                ItemKind::Fn(f) => f.is_total,
+                ItemKind::Impl(i) => i
+                    .methods
+                    .iter()
+                    .any(|f| f.is_total || !f.contracts.is_empty()),
+                ItemKind::Struct(s) => !s.invariants.is_empty(),
+                ItemKind::Type(t) => !t.invariants.is_empty(),
+                _ => false,
+            });
+        self.stats.cache_misses += 1;
+        self.entries.insert(
+            uri.into(),
+            Entry {
+                checked,
+                checked_revision: self.stats.revision,
+                nodes,
+                symbols,
+                fingerprints,
+                imports,
+                dependencies,
+                body_sensitive,
+            },
+        );
+        changed
+    }
+
+    fn refresh(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty);
+        if dirty.is_empty() {
+            return;
+        }
+        let mut changed = BTreeSet::new();
+        for uri in &dirty {
+            if self.recheck(uri) {
+                changed.insert(uri.clone());
+            }
+        }
+        // All cached roots that consumed a changed interface use the current
+        // sources on recheck; transitive imports are recorded by the driver.
+        let downstream: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(uri, entry)| {
+                !dirty.contains(*uri)
+                    && (entry.dependencies.iter().any(|dep| {
+                        changed.contains(dep) || (entry.body_sensitive && dirty.contains(dep))
+                    }) || entry
+                        .imports
+                        .iter()
+                        .any(|(path, old)| resolve_uri(&self.files, uri, path) != *old))
+            })
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in downstream {
+            self.recheck(&uri);
+        }
+    }
+
+    fn query(&mut self, uri: &str) -> Option<&Entry> {
+        let start = Instant::now();
+        let previous = self.entries.get(uri).map(|e| e.checked_revision);
+        self.refresh();
+        if previous.is_some() && previous == self.entries.get(uri).map(|e| e.checked_revision) {
+            self.stats.cache_hits += 1;
+        }
+        self.stats.last_query_duration = start.elapsed();
+        self.entries.get(uri)
+    }
+
+    pub fn diagnostics(&mut self, uri: &str) -> Vec<Diagnostic> {
+        let Some(e) = self.query(uri) else {
+            return vec![];
+        };
+        // The older frontend's hole hint may incorrectly suggest a single
+        // edit before backtracking finds ambiguity. The IDE never publishes it.
+        e.checked
+            .diagnostics
+            .iter()
+            .filter(|d| d.source == e.checked.entry)
+            .cloned()
+            .map(|mut d| {
+                if d.code == "H_HOLE" {
+                    d.repairs.clear();
+                    d.hint = None;
+                }
+                d
+            })
+            .collect()
+    }
+
+    pub fn fingerprints(&mut self, uri: &str) -> Option<Fingerprints> {
+        Some(self.query(uri)?.fingerprints.clone())
+    }
+    pub fn checked(&mut self, uri: &str) -> Option<&Checked> {
+        Some(&self.query(uri)?.checked)
+    }
+    pub fn symbols(&mut self, uri: &str) -> Vec<Symbol> {
+        self.query(uri)
+            .map(|e| e.symbols.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn format(&mut self, uri: &str) -> Result<String, Vec<Diagnostic>> {
+        let Some(e) = self.query(uri) else {
+            return Ok(String::new());
+        };
+        let m = &e.checked.resolved.modules[e.checked.resolved.entry_module()];
+        // Formatter only permits a syntactically valid AST, not necessarily typed.
+        crate::fmt::format_source(&e.checked.sources.get(m.source).text)
+    }
+
+    pub fn holes(&mut self, uri: &str) -> Vec<HoleCandidates> {
+        let Some(e) = self.query(uri) else {
+            return vec![];
+        };
+        holes::synthesize_all(&e.checked, &e.nodes)
+    }
+
+    pub fn hover(&mut self, uri: &str, line: usize, col: usize) -> Option<Hover> {
+        let e = self.query(uri)?;
+        let file = e.checked.sources.get(e.checked.entry);
+        let offset = byte_offset(&file.text, line, col)?;
+        if let Some(s) = e
+            .symbols
+            .iter()
+            .find(|s| contains(s.selection_span, offset))
+        {
+            return Some(Hover {
+                span: s.selection_span,
+                signature: s.signature.clone(),
+                doc: s.doc.clone(),
+            });
+        }
+        let n = e.nodes.at(offset)?;
+        let c = &e.checked;
+        let signature = c
+            .typed
+            .expr_types
+            .get(&n.id)
+            .or_else(|| c.typed.binder_types.get(&n.id))
+            .or_else(|| c.typed.pat_types.get(&n.id))
+            .map(|ty| TyPrinter::new(&c.resolved, &c.typed.subst).ty(ty))?;
+        let target = target_for(e, n.id);
+        let span = n.span;
+        let mut doc = String::new();
+        let mut signature = signature;
+        if let Some(Target::Named {
+            uri,
+            name,
+            fallback,
+            ..
+        }) = target
+        {
+            if let Some(s) = self
+                .entries
+                .get(&uri)
+                .and_then(|e| e.symbols.iter().find(|s| s.name == name))
+            {
+                doc = s.doc.clone();
+                if s.kind == "fn" {
+                    signature = format!("{}\n// inferred here: {}", s.signature, signature);
+                }
+            } else if let Some(dep) = self.entries.get(&uri) {
+                let source = dep.checked.sources.get(dep.checked.entry);
+                let m = &dep.checked.resolved.modules[dep.checked.resolved.entry_module()];
+                doc = docgen::doc_text(&docgen::attached(source, &m.comments, fallback.start));
+            }
+        }
+        Some(Hover {
+            span,
+            signature,
+            doc,
+        })
+    }
+
+    pub fn goto_definition(&mut self, uri: &str, line: usize, col: usize) -> Option<Location> {
+        let e = self.query(uri)?;
+        let file = e.checked.sources.get(e.checked.entry);
+        let offset = byte_offset(&file.text, line, col)?;
+        if let Some(s) = e
+            .symbols
+            .iter()
+            .find(|s| contains(s.selection_span, offset))
+        {
+            return Some(Location {
+                uri: uri.into(),
+                span: s.selection_span,
+            });
+        }
+        let target = target_for(e, e.nodes.at(offset)?.id)?;
+        match target {
+            Target::Local(span) => Some(Location {
+                uri: uri.into(),
+                span,
+            }),
+            Target::Named {
+                uri,
+                name,
+                member,
+                fallback,
+            } => {
+                // A dependency body edit can move declarations without
+                // invalidating its callers. Resolve the location against the
+                // dependency's current AST, not the cached old source.
+                let span = self
+                    .entries
+                    .get(&uri)
+                    .and_then(|e| {
+                        if let Some(member) = &member {
+                            member_span(&e.checked, &name, member)
+                        } else {
+                            e.symbols
+                                .iter()
+                                .find(|s| s.name == name)
+                                .map(|s| s.selection_span)
+                        }
+                    })
+                    .unwrap_or(fallback);
+                Some(Location { uri, span })
+            }
+        }
+    }
+
+    pub fn completions(
+        &mut self,
+        uri: &str,
+        line: usize,
+        col: usize,
+        prefix: &str,
+    ) -> Vec<Completion> {
+        let Some(e) = self.query(uri) else {
+            return vec![];
+        };
+        let c = &e.checked;
+        let file = c.sources.get(c.entry);
+        let Some(offset) = byte_offset(&file.text, line, col) else {
+            return vec![];
+        };
+        if let Some(hole) = c
+            .holes()
+            .iter()
+            .find(|h| h.source == c.entry && h.span.start <= offset && offset <= h.span.end)
+        {
+            return holes::synthesize(c, &e.nodes, hole)
+                .candidates
+                .into_iter()
+                .map(|h| Completion {
+                    label: h.expr,
+                    detail: h.ty,
+                })
+                .collect();
+        }
+        let mut values = BTreeMap::new();
+        for (label, v) in visible_values(c) {
+            if let Some(scheme) = c.typed.scheme_of(v) {
+                values.insert(
+                    label,
+                    TyPrinter::new(&c.resolved, &c.typed.subst)
+                        .with_gen_names(scheme.names.clone())
+                        .ty(&scheme.ty),
+                );
+            }
+        }
+        let scope = &c.resolved.scopes[c.resolved.entry_module()];
+        for label in scope
+            .types
+            .keys()
+            .chain(scope.effects.keys())
+            .chain(scope.traits.keys())
+            .chain(scope.modules.keys())
+        {
+            values
+                .entry(label.clone())
+                .or_insert_with(|| "type or module".into());
+        }
+        for b in e.nodes.locals(offset) {
+            if let Some(ty) = c.typed.binder_types.get(&b.id) {
+                values.insert(
+                    b.name.clone(),
+                    TyPrinter::new(&c.resolved, &c.typed.subst).ty(ty),
+                );
+            }
+        }
+        values
+            .into_iter()
+            .filter(|(label, _)| label.starts_with(prefix))
+            .map(|(label, detail)| Completion { label, detail })
+            .collect()
+    }
+}
+
+/// LSP positions count UTF-16 code units, not UTF-8 bytes or Unicode scalars.
+/// Reject positions in the middle of a surrogate pair.
+pub fn byte_offset(text: &str, line: usize, col: usize) -> Option<usize> {
+    let mut start = 0;
+    for _ in 0..line {
+        start += text.get(start..)?.find('\n')? + 1;
+    }
+    let rest = &text[start..];
+    let row = rest
+        .split('\n')
+        .next()?
+        .strip_suffix('\r')
+        .unwrap_or_else(|| rest.split('\n').next().unwrap());
+    let mut units = 0;
+    for (i, ch) in row.char_indices() {
+        if units == col {
+            return Some(start + i);
+        }
+        units += ch.len_utf16();
+        if units > col {
+            return None;
+        }
+    }
+    (units == col).then_some(start + row.len())
+}
+
+pub fn position(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.bytes().filter(|b| *b == b'\n').count();
+    let col = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .encode_utf16()
+        .count();
+    (line, col)
+}
+
+fn contains(span: Span, offset: usize) -> bool {
+    span.start <= offset && offset < span.end
+}
+
+pub(crate) fn visible_values(c: &Checked) -> BTreeMap<String, ValueRef> {
+    let r = &c.resolved;
+    let scope = &r.scopes[r.entry_module()];
+    let mut values: BTreeMap<_, _> = scope.values.iter().map(|(n, v)| (n.clone(), *v)).collect();
+    for (qual, modu) in &scope.modules {
+        let s = match modu {
+            ModRef::Module(i) => &r.exports[*i],
+            ModRef::StdSub(i) => &r.std_subs[*i as usize].1,
+        };
+        for (name, v) in &s.values {
+            values.insert(format!("{qual}::{name}"), *v);
+        }
+        for (effect, e) in &s.effects {
+            for o in &r.effect(*e).ops {
+                values.insert(
+                    format!("{qual}::{effect}::{}", r.op(*o).name),
+                    ValueRef::Op(*o),
+                );
+            }
+        }
+    }
+    for (name, e) in &scope.effects {
+        for o in &r.effect(*e).ops {
+            values.insert(format!("{name}::{}", r.op(*o).name), ValueRef::Op(*o));
+        }
+    }
+    values
+}
+
+pub(crate) fn scheme(c: &Checked, v: ValueRef) -> Option<Scheme> {
+    c.typed.scheme_of(v).cloned().or_else(|| match v {
+        ValueRef::Def(d) => c.typed.def_types.get(&d).cloned().map(Scheme::mono),
+        _ => None,
+    })
+}
+
+enum Target {
+    Local(Span),
+    Named {
+        uri: String,
+        name: String,
+        member: Option<String>,
+        fallback: Span,
+    },
+}
+
+fn target_for(e: &Entry, id: NodeId) -> Option<Target> {
+    let c = &e.checked;
+    let r = &c.resolved;
+    let def = |d: crate::resolve::DefId, member: Option<String>, fallback: Option<Span>| {
+        let d = r.def(d);
+        let f = c.sources.get(d.source);
+        let item = r.item(d.id);
+        Some(Target::Named {
+            uri: f.name.clone(),
+            name: item.kind.name(),
+            member,
+            fallback: fallback
+                .or_else(|| docgen::item_info(item).map(|(_, _, s)| s))
+                .unwrap_or(d.span),
+        })
+    };
+    if let Some(binder) = e.nodes.binders.get(&id) {
+        return Some(Target::Local(binder.span));
+    }
+    match r.res.get(&id)? {
+        Res::Local(id) => e.nodes.binders.get(&id.0).map(|b| Target::Local(b.span)),
+        Res::Value(ValueRef::Def(d)) => def(*d, None, None),
+        Res::Value(ValueRef::Ctor(c)) => {
+            let ct = r.ctor(*c);
+            def(r.ty(ct.type_id).def?, Some(ct.name.clone()), Some(ct.span))
+        }
+        Res::Value(ValueRef::Op(o)) => {
+            let op = r.op(*o);
+            def(
+                r.effect(op.effect).def?,
+                Some(op.name.clone()),
+                Some(op.sig.span),
+            )
+        }
+        Res::Value(ValueRef::Method(t, i)) => {
+            let tr = r.trait_(*t);
+            let sig = &tr.methods[*i as usize];
+            def(tr.def?, Some(sig.name.clone()), Some(sig.span))
+        }
+        Res::Value(ValueRef::Builtin(_)) => None,
+    }
+}
+
+fn member_span(c: &Checked, name: &str, member: &str) -> Option<Span> {
+    let m = c.resolved.entry_module();
+    for it in &c.resolved.modules[m].ast.items {
+        if it.kind.name() != name {
+            continue;
+        }
+        return match &it.kind {
+            ItemKind::Type(t) => t.variants.iter().find(|v| v.name == member).map(|v| v.span),
+            ItemKind::Struct(s) => Some(s.name_span),
+            ItemKind::Effect(e) => e.ops.iter().find(|o| o.name == member).map(|o| o.span),
+            ItemKind::Trait(t) => t.methods.iter().find(|o| o.name == member).map(|o| o.span),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Node {
+    pub id: NodeId,
+    pub span: Span,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct Binder {
+    pub id: NodeId,
+    pub name: String,
+    pub span: Span,
+    scope: Span,
+}
+#[derive(Default)]
+pub(crate) struct Nodes {
+    pub nodes: Vec<Node>,
+    pub binders: HashMap<NodeId, Binder>,
+    source: String,
+}
+
+impl Nodes {
+    fn at(&self, offset: usize) -> Option<&Node> {
+        self.nodes
+            .iter()
+            .filter(|n| contains(n.span, offset))
+            .min_by_key(|n| n.span.len())
+    }
+    pub(crate) fn locals(&self, offset: usize) -> Vec<&Binder> {
+        let mut out: Vec<_> = self
+            .binders
+            .values()
+            .filter(|b| contains(b.scope, offset))
+            .collect();
+        // Outer scopes first; later bindings shadow earlier ones.
+        out.sort_by_key(|b| (std::cmp::Reverse(b.scope.len()), b.span.start, b.id));
+        out
+    }
+    fn node(&mut self, id: NodeId, span: Span) {
+        self.nodes.push(Node { id, span });
+    }
+    fn binder(&mut self, id: NodeId, name: &str, span: Span, scope: Span) {
+        self.node(id, span);
+        self.binders.insert(
+            id,
+            Binder {
+                id,
+                name: name.into(),
+                span,
+                scope,
+            },
+        );
+    }
+    fn name_span(&self, span: Span, name: &str) -> Span {
+        let Some(src) = self.source.get(span.start..span.end) else {
+            return span;
+        };
+        crate::lexer::lex(src, crate::span::SourceId(0))
+            .tokens
+            .into_iter()
+            .find_map(|t| {
+                if matches!(t.tok, crate::lexer::Tok::Lower(ref n) if n == name) {
+                    Some(Span::new(
+                        span.start + t.span.start,
+                        span.start + t.span.end,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(span)
+    }
+    fn pat(&mut self, p: &Pat, scope: Span) {
+        match &p.kind {
+            PatKind::Var(n) => self.binder(p.id, n, p.span, scope),
+            PatKind::As(n, sub) => {
+                self.binder(p.id, n, self.name_span(p.span, n), scope);
+                self.pat(sub, scope);
+            }
+            PatKind::Ctor(_, ps) | PatKind::Tuple(ps) => {
+                self.node(p.id, p.span);
+                for p in ps {
+                    self.pat(p, scope);
+                }
+            }
+            PatKind::Record(fs, _) | PatKind::Struct(_, fs, _) => {
+                self.node(p.id, p.span);
+                for (n, sub, id) in fs {
+                    if let Some(sub) = sub {
+                        self.pat(sub, scope);
+                    } else {
+                        self.binder(*id, n, self.name_span(p.span, n), scope);
+                    }
+                }
+            }
+            _ => self.node(p.id, p.span),
+        }
+    }
+    fn params(&mut self, params: &[Param], scope: Span) {
+        for p in params {
+            if let Some(pat) = &p.pat {
+                self.pat(pat, scope);
+            } else {
+                self.binder(
+                    p.id,
+                    &p.name,
+                    Span::new(p.span.start, p.span.start + p.name.len()),
+                    scope,
+                );
+            }
+        }
+    }
+    fn function(&mut self, f: &FnDecl) {
+        self.params(&f.params, f.span);
+        for k in &f.contracts {
+            self.expr(&k.expr);
+        }
+        self.block(&f.body);
+    }
+    fn item(&mut self, item: &Item) {
+        match &item.kind {
+            ItemKind::Fn(f) => self.function(f),
+            ItemKind::Let(l) => self.expr(&l.value),
+            ItemKind::Test(t) => self.block(&t.body),
+            ItemKind::Prop(p) => {
+                self.params(&p.params, p.body.span);
+                self.block(&p.body);
+            }
+            ItemKind::Impl(i) => {
+                for f in &i.methods {
+                    self.function(f);
+                }
+            }
+            ItemKind::Type(t) => {
+                for i in &t.invariants {
+                    self.expr(&i.expr);
+                }
+            }
+            ItemKind::Struct(s) => {
+                for i in &s.invariants {
+                    self.expr(&i.expr);
+                }
+            }
+            ItemKind::Trait(t) => {
+                for m in &t.methods {
+                    if let Some(b) = &m.default_body {
+                        self.block(b);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn block(&mut self, b: &Block) {
+        for stmt in &b.stmts {
+            let scope = Span::new(stmt.span().end, b.span.end);
+            match stmt {
+                Stmt::Let { pat, value, .. } => {
+                    self.expr(value);
+                    self.pat(pat, scope);
+                }
+                Stmt::Var {
+                    id,
+                    name,
+                    name_span,
+                    value,
+                    ..
+                } => {
+                    self.expr(value);
+                    self.binder(*id, name, *name_span, scope);
+                }
+                Stmt::With { pat, expr, .. } => {
+                    self.expr(expr);
+                    if let Some(p) = pat {
+                        self.pat(p, scope);
+                    }
+                }
+                Stmt::Fn(f) => {
+                    self.binder(
+                        f.id,
+                        &f.name,
+                        f.name_span,
+                        Span::new(f.span.start, b.span.end),
+                    );
+                    self.function(f);
+                }
+                Stmt::Expr(e) => self.expr(e),
+                Stmt::Assign { target, value, .. } => {
+                    self.node(target.id, target.name_span);
+                    for s in &target.segs {
+                        if let PlaceSeg::Index(e) = s {
+                            self.expr(e);
+                        }
+                    }
+                    self.expr(value);
+                }
+            }
+        }
+        if let Some(e) = &b.tail {
+            self.expr(e);
+        }
+    }
+    fn expr(&mut self, e: &Expr) {
+        self.node(e.id, e.span);
+        use ExprKind::*;
+        match &e.kind {
+            Call(f, args) => {
+                self.expr(f);
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Field(a, ..) | Unary(_, a) | Ascribe(a, _) | Assert(a) | Try(a) => self.expr(a),
+            Index(a, b) | Binary(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Lambda(ps, b) => {
+                self.params(ps, b.span);
+                self.block(b);
+            }
+            If(a, b, c) => {
+                self.expr(a);
+                self.block(b);
+                if let Some(c) = c {
+                    self.expr(c);
+                }
+            }
+            Match(a, arms) => {
+                self.expr(a);
+                for arm in arms {
+                    self.pat(&arm.pat, arm.span);
+                    if let Some(g) = &arm.guard {
+                        self.expr(g);
+                    }
+                    self.expr(&arm.body);
+                }
+            }
+            Handle(a, h) => {
+                self.expr(a);
+                if let Some((id, name, span)) = &h.as_name {
+                    self.binder(*id, name, *span, a.span);
+                }
+                if let Some((_, _, init)) = &h.state {
+                    self.expr(init);
+                }
+                if let Some((p, b)) = &h.ret {
+                    self.pat(p, b.span);
+                    self.expr(b);
+                }
+                for clause in &h.clauses {
+                    for p in &clause.params {
+                        self.pat(p, clause.span);
+                    }
+                    if let Some((_, name, init)) = &h.state {
+                        let state_span =
+                            self.name_span(Span::new(a.span.end, init.span.start), name);
+                        self.binder(clause.state_id, name, state_span, clause.body.span);
+                    }
+                    self.expr(&clause.body);
+                }
+                if let Some(f) = &h.finally {
+                    self.expr(&f.body);
+                }
+            }
+            Block(b) => self.block(b),
+            Record(fs) => {
+                for f in fs {
+                    self.expr(&f.value);
+                }
+            }
+            RecordUpdate(base, fs) => {
+                self.expr(base);
+                for f in fs {
+                    self.expr(&f.value);
+                }
+            }
+            StructLit { base, fields, .. } => {
+                if let Some(b) = base {
+                    self.expr(b);
+                }
+                for f in fields {
+                    self.expr(&f.value);
+                }
+            }
+            Array(es) | Tuple(es) | Resume(es) => {
+                for e in es {
+                    self.expr(e);
+                }
+            }
+            Interp(ps) => {
+                for p in ps {
+                    if let InterpPart::Expr { expr, .. } = p {
+                        self.expr(expr);
+                    }
+                }
+            }
+            For { pat, iter, body } => {
+                self.expr(iter);
+                self.pat(pat, body.span);
+                self.block(body);
+            }
+            While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            Return(Some(a)) => self.expr(a),
+            Dict(es) => {
+                for (a, b) in es {
+                    self.expr(a);
+                    self.expr(b);
+                }
+            }
+            _ => {}
+        }
+    }
+}

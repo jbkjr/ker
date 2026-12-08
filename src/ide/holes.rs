@@ -1,0 +1,707 @@
+//! Bounded type-directed, backtracking synthesis over the actual inferred types.
+//! Every completed expression is rechecked by the frontend before publication.
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::kerd::{self, Nodes};
+use crate::diag::{HoleCandidate, HoleGoal, RepairEdit};
+use crate::driver::{self, Checked};
+use crate::resolve::ValueRef;
+use crate::span::Span;
+use crate::types::{Pred, Scheme, Subst, Ty, TyCon, TyPrinter};
+
+const MAX_STEPS: usize = 12_000;
+const MAX_RESULTS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoleCandidates {
+    pub name: String,
+    pub span: Span,
+    pub expected_type: String,
+    pub candidates: Vec<HoleCandidate>,
+    pub single_repair_edit: Option<RepairEdit>,
+    /// A bounded search is not a proof of uniqueness when it ran out of budget.
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding {
+    pub name: String,
+    pub scheme: Scheme,
+    pub is_local: bool,
+    /// Named-field constructors require a different syntax than ordinary calls.
+    pub fields: Option<Vec<String>>,
+    // Implicit standard helpers may use existing scoped values but are not
+    // used to invent intermediate expressions for their own arguments.
+    implicit_helper: bool,
+}
+
+#[derive(Clone)]
+struct Expr {
+    text: String,
+    cost: usize,
+    local_cost: usize,
+    effects: Vec<Ty>,
+    subst: Subst,
+}
+
+// TyCon is not Ord; use its debug spelling for stable type indexing.
+fn head(ty: &Ty) -> String {
+    match ty {
+        Ty::Con(c, _) => format!("C:{c:?}"),
+        Ty::Fn(..) => "fn".into(),
+        Ty::Tuple(..) => "tuple".into(),
+        Ty::Record(..) => "record".into(),
+        Ty::Var(_) | Ty::Gen(_) => "*".into(),
+        _ => format!("{ty:?}"),
+    }
+}
+
+struct Search<'a> {
+    bindings: &'a [Binding],
+    checked: &'a Checked,
+    allowed: BTreeSet<(String, String)>,
+    values: BTreeMap<String, Vec<usize>>,
+    calls: BTreeMap<String, Vec<usize>>,
+    steps: usize,
+    truncated: bool,
+}
+impl<'a> Search<'a> {
+    fn new(
+        bindings: &'a [Binding],
+        checked: &'a Checked,
+        allowed: BTreeSet<(String, String)>,
+    ) -> Self {
+        let mut s = Self {
+            bindings,
+            checked,
+            allowed,
+            values: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            steps: 0,
+            truncated: false,
+        };
+        for (i, b) in bindings.iter().enumerate() {
+            s.values.entry(head(&b.scheme.ty)).or_default().push(i);
+            if let Ty::Fn(_, ret, _) = &b.scheme.ty {
+                s.calls.entry(head(ret)).or_default().push(i);
+            }
+        }
+        s
+    }
+    fn indices(index: &BTreeMap<String, Vec<usize>>, goal: &Ty) -> Vec<usize> {
+        let key = head(goal);
+        if key == "*" {
+            return index.values().flatten().copied().collect();
+        }
+        index
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .chain(index.get("*").into_iter().flatten())
+            .copied()
+            .collect()
+    }
+    fn budget(&mut self) -> bool {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            self.truncated = true;
+            false
+        } else {
+            true
+        }
+    }
+    fn add(&mut self, out: &mut Vec<Expr>, expr: Expr) {
+        if out.len() < MAX_RESULTS {
+            out.push(expr);
+        } else {
+            self.truncated = true;
+        }
+    }
+    fn solve(
+        &mut self,
+        goal: &Ty,
+        subst: &Subst,
+        depth: usize,
+        constraints: &Constraints,
+    ) -> Vec<Expr> {
+        if !self.budget() {
+            return vec![];
+        }
+        let goal = subst.zonk(goal);
+        if matches!(goal, Ty::Error) {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        for (text, ty) in [
+            ("()", Ty::unit()),
+            ("0", Ty::int()),
+            ("0.0", Ty::float()),
+            ("false", Ty::bool()),
+            ("\"\"", Ty::string()),
+        ] {
+            let mut s = subst.clone();
+            if s.unify(&goal, &ty).is_ok()
+                && constraints_possible(self.checked, &mut s, constraints)
+            {
+                self.add(
+                    &mut out,
+                    Expr {
+                        text: text.into(),
+                        cost: 1,
+                        local_cost: 1,
+                        effects: vec![],
+                        subst: s,
+                    },
+                );
+            }
+        }
+        for i in Self::indices(&self.values, &goal) {
+            if !self.budget() {
+                break;
+            }
+            let b = &self.bindings[i];
+            let mut s = subst.clone();
+            let (ty, bounds) = instantiate(&b.scheme, &mut s);
+            if s.unify(&goal, &ty).is_ok()
+                && constraints_possible(self.checked, &mut s, &bounds)
+                && constraints_possible(self.checked, &mut s, constraints)
+            {
+                self.add(
+                    &mut out,
+                    Expr {
+                        text: b.name.clone(),
+                        cost: 1,
+                        local_cost: usize::from(!b.is_local),
+                        effects: vec![],
+                        subst: s,
+                    },
+                );
+            }
+        }
+        // A type-indexed search composes expressions only for a known type
+        // head. For an unconstrained generic argument, select a value that
+        // already exists in scope rather than inventing arbitrarily typed
+        // intermediate containers or functions.
+        if depth == 0 || matches!(goal, Ty::Var(_) | Ty::Gen(_)) {
+            return out;
+        }
+        for i in Self::indices(&self.calls, &goal) {
+            if !self.budget() {
+                break;
+            }
+            let b = &self.bindings[i];
+            let mut s = subst.clone();
+            let (ty, bounds) = instantiate(&b.scheme, &mut s);
+            let Ty::Fn(params, ret, row) = ty else {
+                continue;
+            };
+            if params.len() > 2
+                || s.unify(&goal, &ret).is_err()
+                || !constraints_possible(self.checked, &mut s, &bounds)
+                || !constraints_possible(self.checked, &mut s, constraints)
+            {
+                continue;
+            }
+            // Prune calls with a known unauthorized effect before exploring arguments.
+            if s.zonk(&row)
+                .row_parts()
+                .0
+                .iter()
+                .any(|(label, _)| !self.allowed.iter().any(|(a, _)| a == label))
+            {
+                continue;
+            }
+            // Solve the most constrained argument first. This is important for
+            // polymorphic functions such as (String, (Unit)->a)->a: don't
+            // enumerate every String when no callback can produce the goal.
+            let mut order: Vec<_> = (0..params.len()).collect();
+            order.sort_by_key(|i| {
+                let ty = s.zonk(&params[*i]);
+                match ty {
+                    Ty::Fn(ref ps, ref ret, _) => {
+                        let mut vars = 0;
+                        for p in ps.iter().chain(std::iter::once(ret.as_ref())) {
+                            p.walk(&mut |t| {
+                                vars += usize::from(matches!(t, Ty::Var(_) | Ty::Gen(_)))
+                            });
+                        }
+                        (if vars == 0 { 0 } else { 2 }, vars)
+                    }
+                    Ty::Con(_, ref args) if !args.is_empty() => (1, 0),
+                    Ty::Var(_) | Ty::Gen(_) => (3, usize::MAX),
+                    _ => (
+                        2,
+                        Self::indices(&self.values, &ty).len()
+                            + Self::indices(&self.calls, &ty).len(),
+                    ),
+                }
+            });
+            let mut partial = vec![(
+                vec![String::new(); params.len()],
+                Expr {
+                    text: String::new(),
+                    cost: 1,
+                    local_cost: usize::from(!b.is_local),
+                    effects: vec![*row],
+                    subst: s,
+                },
+            )];
+            let all_bounds = constraints.join(&bounds);
+            for i in order {
+                let p = &params[i];
+                let mut next = Vec::new();
+                for (args, base) in partial {
+                    for arg in self.solve(
+                        p,
+                        &base.subst,
+                        if b.implicit_helper { 0 } else { depth - 1 },
+                        &all_bounds,
+                    ) {
+                        if !self.budget() {
+                            break;
+                        }
+
+                        let mut args = args.clone();
+                        args[i] = arg.text;
+                        let mut effects = base.effects.clone();
+                        effects.extend(arg.effects);
+                        if next.len() == MAX_RESULTS {
+                            self.truncated = true;
+                            break;
+                        }
+                        next.push((
+                            args,
+                            Expr {
+                                text: String::new(),
+                                cost: base.cost + arg.cost,
+                                local_cost: base.local_cost + arg.local_cost,
+                                effects,
+                                subst: arg.subst,
+                            },
+                        ));
+                    }
+                }
+                partial = next;
+                if partial.is_empty() {
+                    break;
+                }
+            }
+            for (args, mut expr) in partial {
+                expr.text = if let Some(fields) = &b.fields {
+                    if fields.len() != args.len() {
+                        continue;
+                    }
+                    format!(
+                        "{} {{ {} }}",
+                        b.name,
+                        fields
+                            .iter()
+                            .zip(args)
+                            .map(|(n, a)| format!("{n}: {a}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    format!("{}({})", b.name, args.join(", "))
+                };
+                self.add(&mut out, expr);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Default, Clone)]
+struct Constraints {
+    bounds: Vec<(crate::resolve::TraitId, Ty)>,
+    preds: Vec<Pred>,
+}
+impl Constraints {
+    fn join(&self, other: &Self) -> Self {
+        Self {
+            bounds: self.bounds.iter().chain(&other.bounds).cloned().collect(),
+            preds: self.preds.iter().chain(&other.preds).cloned().collect(),
+        }
+    }
+}
+fn instantiate(scheme: &Scheme, subst: &mut Subst) -> (Ty, Constraints) {
+    let vars: Vec<_> = scheme.kinds.iter().map(|k| subst.fresh(*k)).collect();
+    (
+        scheme.ty.instantiate(&vars),
+        Constraints {
+            bounds: scheme
+                .bounds
+                .iter()
+                .map(|(tr, t)| (*tr, t.instantiate(&vars)))
+                .collect(),
+            preds: scheme
+                .preds
+                .iter()
+                .map(|p| p.map(&mut |t| t.instantiate(&vars)))
+                .collect(),
+        },
+    )
+}
+
+// Propagate builtin associated types during argument search; user-defined
+// equations and all remaining predicates are checked by the real frontend
+// when validating each complete candidate.
+fn constraints_possible(c: &Checked, subst: &mut Subst, constraints: &Constraints) -> bool {
+    if !bounds_possible(c, subst, &constraints.bounds) {
+        return false;
+    }
+    for pred in &constraints.preds {
+        if let Pred::AssocEq(tr, subject, name, target) = pred {
+            let ty = subst.zonk(subject);
+            if let Some(assoc) = builtin_assoc(c, *tr, name, &ty) {
+                if subst.unify(&assoc, target).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+fn builtin_assoc(c: &Checked, tr: crate::resolve::TraitId, name: &str, ty: &Ty) -> Option<Ty> {
+    let r = &c.resolved;
+    let trait_info = r.trait_(tr);
+    if !r.modules[trait_info.module].is_std() {
+        return None;
+    }
+    let Ty::Con(con, args) = ty else {
+        return None;
+    };
+    let std_name = match con {
+        TyCon::Adt(id) if r.modules[r.ty(*id).module].is_std() => r.ty(*id).name.as_str(),
+        _ => "",
+    };
+    match (trait_info.name.as_str(), name, con, std_name) {
+        ("Index" | "IndexSet", "Key", TyCon::Array, _) => Some(Ty::int()),
+        ("Index" | "IndexSet", "Val", TyCon::Array, _) => args.first().cloned(),
+        ("Index" | "IndexSet", "Key", _, "Dict" | "SortedDict") => args.first().cloned(),
+        ("Index" | "IndexSet", "Val", _, "Dict" | "SortedDict") => args.get(1).cloned(),
+        ("Iterable", "Item", TyCon::Array, _) | ("Iterable", "Item", _, "List" | "Set") => {
+            args.first().cloned()
+        }
+        ("Iterable", "Item", _, "Dict" | "SortedDict") if args.len() == 2 => {
+            Some(Ty::Tuple(args.clone()))
+        }
+        _ => None,
+    }
+}
+fn bounds_possible(c: &Checked, subst: &Subst, bounds: &[(crate::resolve::TraitId, Ty)]) -> bool {
+    for (tr, ty) in bounds {
+        let ty = subst.zonk(ty);
+        let mut unknown = false;
+        ty.walk(&mut |t| {
+            unknown |= matches!(t, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error)
+        });
+        if matches!(ty, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_)) {
+            continue;
+        }
+        if let Ty::Con(crate::types::TyCon::Adt(id), _) = &ty {
+            let info = c.resolved.ty(*id);
+            let trait_info = c.resolved.trait_(*tr);
+            if trait_info.structural
+                && info.opaque
+                && info.module != c.resolved.entry_module()
+                && !info.derives.contains(&trait_info.name)
+            {
+                return false;
+            }
+        }
+        if c.typed.instance_for(&c.resolved, *tr, &ty).is_none() {
+            // A partially known type may still match a concrete impl head;
+            // try unification before rejecting it. Merely containing a type
+            // variable is not a reason to accept an incompatible head.
+            if !unknown
+                || !c
+                    .resolved
+                    .impls
+                    .iter()
+                    .filter(|imp| imp.trait_id == Some(*tr))
+                    .any(|imp| {
+                        let Some(head) = c.typed.impl_heads.get(&imp.id) else {
+                            return false;
+                        };
+                        let mut s = subst.clone();
+                        let (instance, _) = instantiate(head, &mut s);
+                        s.unify(&ty, &instance).is_ok()
+                    })
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The current HoleGoal exposes the ambient row's display rather than its
+// internal identity. Only permit explicit concrete labels, and refuse an
+// ambiguous spelling (e.g. a shadowed effect with an identical display).
+fn allowed_rows(c: &Checked, h: &HoleGoal) -> BTreeSet<(String, String)> {
+    let mut allowed = BTreeSet::new();
+    let mut next = 0;
+    if let Ok(row) = crate::parser::parse_row_str(&h.allowed_row, &mut next) {
+        for l in row.labels {
+            let r = &c.resolved;
+            let module = r.entry_module();
+            if let Some(e) = r.lookup_effect(module, &l.name) {
+                let info = r.effect(e);
+                if r.effects
+                    .iter()
+                    .filter(|other| {
+                        crate::types::label_name(&other.label)
+                            == crate::types::label_name(&info.label)
+                    })
+                    .count()
+                    == 1
+                {
+                    let mut text = crate::fmt::row_to_string(&crate::ast::RowExpr {
+                        labels: vec![l],
+                        rest: None,
+                        span: Span::DUMMY,
+                    });
+                    text = text.trim_matches(|ch| ch == '{' || ch == '}').to_string();
+                    allowed.insert((info.label.clone(), text));
+                }
+            } else if let Some(a) = r.lookup_row_alias(module, &l.name) {
+                let alias = r.row_alias(a);
+                if alias.params.is_empty() && l.args.is_empty() && alias.row.rest.is_none() {
+                    for m in &alias.row.labels {
+                        if let Some(e) = r.lookup_effect(alias.module, &m.name) {
+                            let info = r.effect(e);
+                            if m.args.is_empty() && m.instance.is_none() {
+                                allowed.insert((info.label.clone(), info.name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    allowed
+}
+
+fn allowed_effects(
+    c: &Checked,
+    allowed: &BTreeSet<(String, String)>,
+    expr: &Expr,
+) -> Option<Vec<String>> {
+    let mut used = BTreeSet::new();
+    // Fresh row variables from polymorphic calls can be instantiated at the
+    // empty row. Do not constrain pre-existing ambient or local row variables.
+    let mut subst = expr.subst.clone();
+    for row in &expr.effects {
+        let (_, tail) = subst.zonk(row).row_parts();
+        if let Ty::Var(id) = tail {
+            if id >= c.typed.subst.var_count() && subst.unify(&Ty::Var(id), &Ty::RowEmpty).is_err()
+            {
+                return None;
+            }
+        }
+    }
+    for row in &expr.effects {
+        let (labels, tail) = subst.zonk(row).row_parts();
+        if tail != Ty::RowEmpty {
+            return None;
+        }
+        for (label, args) in labels {
+            let single = Ty::row(vec![(label.clone(), args)], Ty::RowEmpty);
+            let name = TyPrinter::new(&c.resolved, &subst)
+                .row(&single)
+                .trim_matches(|ch| ch == '{' || ch == '}')
+                .to_string();
+            if !allowed.contains(&(label, name.clone())) {
+                return None;
+            }
+            used.insert(name);
+        }
+    }
+    Some(used.into_iter().collect())
+}
+
+fn scope(c: &Checked, nodes: &Nodes, hole: &HoleGoal) -> Vec<Binding> {
+    let mut values = BTreeMap::new();
+    let r = &c.resolved;
+    let imports: BTreeSet<_> = r.modules[r.entry_module()]
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            crate::ast::ItemKind::Use(u) => Some(u),
+            _ => None,
+        })
+        .flat_map(|u| u.path.iter().chain(u.items.iter().map(|(n, _)| n)))
+        .map(String::as_str)
+        .collect();
+    for (name, v) in kerd::visible_values(c) {
+        let implicit_helper = match v {
+            ValueRef::Def(d) => r.def(d).is_std,
+            ValueRef::Builtin(_) => true,
+            _ => false,
+        } && !name.split("::").any(|segment| imports.contains(segment));
+        // The current function is not a productive candidate for its own
+        // hole. Recursive repairs need a distinct recursion proof.
+        if let ValueRef::Def(d) = v {
+            let def = c.resolved.def(d);
+            if def.source == hole.source
+                && c.resolved.item(d).span.start <= hole.span.start
+                && hole.span.end <= c.resolved.item(d).span.end
+            {
+                continue;
+            }
+        }
+        let Some(scheme) = kerd::scheme(c, v) else {
+            continue;
+        };
+        let fields = match v {
+            ValueRef::Ctor(id) => c.resolved.ctor(id).field_names.clone(),
+            _ => None,
+        };
+        values.insert(
+            name.clone(),
+            Binding {
+                name,
+                scheme,
+                is_local: false,
+                fields,
+                implicit_helper,
+            },
+        );
+    }
+    let visible: BTreeSet<_> = hole.scope.iter().map(|(n, _)| n.as_str()).collect();
+    for b in nodes.locals(hole.span.start) {
+        if !visible.contains(b.name.as_str()) || b.name == "_" || b.name == "resume" {
+            continue;
+        }
+        if let Some(ty) = c.typed.binder_types.get(&b.id) {
+            values.insert(
+                b.name.clone(),
+                Binding {
+                    name: b.name.clone(),
+                    scheme: Scheme::mono(c.typed.subst.zonk(ty)),
+                    is_local: true,
+                    fields: None,
+                    implicit_helper: false,
+                },
+            );
+        }
+    }
+    values.into_values().collect()
+}
+
+fn validate(c: &Checked, h: &HoleGoal, expr: &str) -> bool {
+    let file = c.sources.get(h.source);
+    let Some(before) = file.text.get(..h.span.start) else {
+        return false;
+    };
+    let Some(after) = file.text.get(h.span.end..) else {
+        return false;
+    };
+    let text = format!("{before}{expr}{after}");
+    let loader = driver::memory_loader(
+        c.sources
+            .files()
+            .iter()
+            .filter(|f| f.id != h.source && f.name != driver::PRELUDE_NAME)
+            .map(|f| (f.name.clone(), f.text.clone()))
+            .collect(),
+    );
+    let new = driver::check(driver::load(&file.name, &text, &loader));
+    if !new.ok() {
+        return false;
+    }
+    // A repair may not widen any existing function's inferred effect row.
+    // The explicit row gate above also constrains holes under handlers.
+    let old = &c.resolved;
+    let nr = &new.resolved;
+    for d in old.defs.iter().filter(|d| !d.is_std) {
+        let Some(row) = c.typed.fn_rows.get(&d.id) else {
+            continue;
+        };
+        let Some(other) = nr
+            .defs
+            .iter()
+            .find(|n| n.qualified == d.qualified && n.kind == d.kind)
+        else {
+            return false;
+        };
+        let Some(next) = new.typed.fn_rows.get(&other.id) else {
+            return false;
+        };
+        let old = TyPrinter::new(&c.resolved, &c.typed.subst).row(row);
+        let next = TyPrinter::new(nr, &new.typed.subst).row(next);
+        if old != next {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandidates {
+    let mut report = HoleCandidates {
+        name: h.name.clone(),
+        span: h.span,
+        expected_type: h.expected_type.clone(),
+        candidates: vec![],
+        single_repair_edit: None,
+        truncated: false,
+    };
+    let Some(ty) = nodes
+        .nodes
+        .iter()
+        .filter(|n| n.span == h.span)
+        .find_map(|n| c.typed.expr_types.get(&n.id))
+    else {
+        return report;
+    };
+    let bindings = scope(c, nodes, h);
+    let allowed = allowed_rows(c, h);
+    let mut search = Search::new(&bindings, c, allowed.clone());
+    let mut candidates = search.solve(ty, &c.typed.subst, 2, &Constraints::default());
+    report.truncated = search.truncated;
+    let mut ranked: Vec<_> = candidates
+        .drain(..)
+        .filter_map(|e| allowed_effects(c, &allowed, &e).map(|effects| (e, effects)))
+        .collect();
+    ranked.sort_by(|(a, ae), (b, be)| {
+        (a.cost, a.local_cost, ae.len(), &a.text).cmp(&(b.cost, b.local_cost, be.len(), &b.text))
+    });
+    let mut seen = BTreeSet::new();
+    for (e, effects) in ranked {
+        if !seen.insert(e.text.clone()) {
+            continue;
+        }
+        if !validate(c, h, &e.text) {
+            continue;
+        }
+        report.candidates.push(HoleCandidate {
+            expr: e.text,
+            ty: h.expected_type.clone(),
+            required_effects: effects,
+            remaining_holes: vec![],
+            rank: (report.candidates.len() + 1) as u32,
+        });
+    }
+    if report.candidates.len() == 1 && !report.truncated {
+        let candidate = &report.candidates[0];
+        report.single_repair_edit = Some(RepairEdit {
+            description: format!("fill with `{}`", candidate.expr),
+            start: h.span.start,
+            end: h.span.end,
+            replacement: candidate.expr.clone(),
+            required_digest: c.sources.get(h.source).sha256_digest().into(),
+            applicability: "maybe-incorrect".into(),
+        });
+    }
+    report
+}
+
+pub(crate) fn synthesize_all(c: &Checked, nodes: &Nodes) -> Vec<HoleCandidates> {
+    c.holes()
+        .iter()
+        .filter(|h| h.source == c.entry)
+        .map(|h| synthesize(c, nodes, h))
+        .collect()
+}
