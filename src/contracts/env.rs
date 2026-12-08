@@ -113,6 +113,9 @@ pub(super) enum Atom {
     Zero,
     Local(NodeId),
     Len(NodeId),
+    /// `str::char_len(x)` of a `String` local (Unicode scalar values; the
+    /// bound `str::slice` needs, never the byte length `Len`).
+    CharLen(NodeId),
     Expr(NodeId),
 }
 
@@ -342,11 +345,13 @@ impl Env {
 
     pub(super) fn invalidate_local(&mut self, id: NodeId) {
         let target = Atom::Local(id);
+        // A reassigned `String` local has a new `char_len` too.
+        let chars = Atom::CharLen(id);
         let drop_edges: Vec<(Atom, Atom)> = self
             .edges
             .keys()
             .copied()
-            .filter(|(u, v)| *u == target || *v == target || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
+            .filter(|(u, v)| *u == target || *v == target || *u == chars || *v == chars || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
             .collect();
         for k in drop_edges {
             if let Some(prev) = self.edges.remove(&k) {
@@ -372,11 +377,12 @@ impl Env {
 
     pub(super) fn invalidate_len(&mut self, id: NodeId) {
         let target = Atom::Len(id);
+        let chars = Atom::CharLen(id);
         let drop_edges: Vec<(Atom, Atom)> = self
             .edges
             .keys()
             .copied()
-            .filter(|(u, v)| *u == target || *v == target || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
+            .filter(|(u, v)| *u == target || *v == target || *u == chars || *v == chars || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
             .collect();
         for k in drop_edges {
             if let Some(prev) = self.edges.remove(&k) {
@@ -428,7 +434,7 @@ impl Env {
         let mut extra_atoms: Vec<Atom> = nodes.iter().copied().collect();
         for a in extra_atoms.drain(..) {
             match a {
-                Atom::Len(_) => {
+                Atom::Len(_) | Atom::CharLen(_) => {
                     let w = if self.neq_zero.contains(&a) { -1 } else { 0 };
                     edge_list.push((Atom::Zero, a, w));
                 }

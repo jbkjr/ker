@@ -338,6 +338,15 @@ impl<'r> Infer<'r> {
             missing.push(label_name(l).to_string());
         }
         let front: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE).map(|(x, _)| x.clone()).collect();
+        // Fable B1: an unconsumed ambient label the callee also carries sits
+        // *behind* the callee's own occurrence (`{L | e}` weakened into
+        // `{L, L | e}`, e.g. a forwarding `handle body() { op() => op() }`
+        // over a `body: () -> a ! {L | e}`). `Mask[L]` lifts past the
+        // *nearest* `L` handler, so masking it would also lift the callee's
+        // own `L` past that handler and silently skip it. Only the callee's
+        // tail is lifted there, so no mask is inserted for such a label.
+        let own: Vec<(String, Vec<Ty>)> = cl.iter().map(|(l, a)| (l.clone(), a.iter().map(|t| self.s.zonk(t)).collect())).collect();
+        let front = self.not_behind(front, &own);
         let mut masks = Vec::new();
         match &ct {
             Ty::RowEmpty | Ty::Error => {}
@@ -360,7 +369,7 @@ impl<'r> Infer<'r> {
                 if at == ct {
                     masks = front;
                 } else if let Ty::Var(av) = at {
-                    self.tail_goals.push(TailGoal { amb_var: av, tail: ct.clone(), front, call, span, source: self.source });
+                    self.tail_goals.push(TailGoal { amb_var: av, tail: ct.clone(), front, own, call, span, source: self.source });
                 } else {
                     missing.push(self.show_row(&ct));
                 }
@@ -390,6 +399,22 @@ impl<'r> Infer<'r> {
         Some(EffectLabel { effect, args, instance })
     }
 
+    /// `front` without the labels identical to one of the callee's own
+    /// labels `own` (see `weaken`, Fable B1): those sit behind the callee's
+    /// occurrence, and a `Mask` would skip the handler meant for it.
+    fn not_behind(&self, front: Vec<(String, Vec<Ty>)>, own: &[(String, Vec<Ty>)]) -> Vec<(String, Vec<Ty>)> {
+        front
+            .into_iter()
+            .filter(|(l, a)| {
+                let a: Vec<Ty> = a.iter().map(|t| self.s.zonk(t)).collect();
+                !own.iter().any(|(ol, oa)| {
+                    let oa: Vec<Ty> = oa.iter().map(|t| self.s.zonk(t)).collect();
+                    ol == l && self.s.identical(&a, &oa)
+                })
+            })
+            .collect()
+    }
+
     /// Discharge queued tail obligations: the ambient tail becomes the
     /// callee's rigid tail and every label in front of it is masked.
     pub(super) fn resolve_tail_goals(&mut self) {
@@ -411,6 +436,7 @@ impl<'r> Infer<'r> {
             }
             let mut masks = g.front;
             masks.extend(labels.into_iter().filter(|(l, _)| l != DIVERGE));
+            let masks = self.not_behind(masks, &g.own);
             let masks: Vec<EffectLabel> = masks.iter().filter_map(|(l, a)| self.evidence(l, a)).collect();
             if let (Some(id), false) = (g.call, masks.is_empty()) {
                 self.out.masks.entry(id).or_default().extend(masks);

@@ -230,6 +230,7 @@ test "handler state counts ticks" {
 
 - Handler `state` travels **per branch** if a `multi` effect forks a continuation, whereas an outer `var` is shared across branches.
 - Add `finally => cleanup()` to run deterministic cleanup on normal return, abort/`Throw`, or cancellation (with handler `state` in scope). For row-polymorphic handlers with `finally`, add `where OneShot[e]` so outer `multi` effects cannot duplicate cleanup.
+- **Fatal traps skip `finally`.** A trap (integer overflow, an out-of-bounds index, division by zero, a failed contract check) ends the program immediately with exit code `3`, in the interpreter and in native executables alike, and no `finally` clause runs, not even an outer one when the trap happens inside a `finally`. An unhandled `Throw` also ends the program without running `finally`. `finally` is for cleanup on the paths the program itself controls: normal return, a handled `Throw` or `-> Never` abort, and a `ctl` clause that drops its continuation.
 
 The cleanup callback below runs in the caller's row `e`, and an outer `-> Never` operation unwinds it *before* its own clause runs (`state` may carry a type: `state n: Int = 0`):
 

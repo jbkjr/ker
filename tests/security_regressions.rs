@@ -890,3 +890,88 @@ fn d3_audit_reports_effects_of_returned_closures() {
     assert_eq!(ce("make").latent_provenance, vec![("ReadFS".to_string(), vec!["make".to_string(), "c".to_string(), "ReadFS.read_file".to_string()])]);
     assert_eq!(ce("main").provenance, vec![("ReadFS".to_string(), vec!["main".to_string(), "make".to_string(), "c".to_string(), "ReadFS.read_file".to_string()])]);
 }
+
+// ---------------------------------------------------------------------------
+// Audit rc2: B1 (polymorphic forwarding handler), B2 (dropped-`ctl` sandbox
+// escape) and H2/H3 (traps skip `finally`) agree under `--eval` and
+// `--native-only`.
+
+/// Run `src` under the evaluator and the native back end; both must exit 0
+/// with `expected` on stdout.
+fn both_backends(tag: &str, src: &str, expected: &str) {
+    let dir = Scratch::new(tag);
+    dir.write("main.ker", src);
+    for mode in ["--eval", "--native-only"] {
+        let o = ker_in(&dir.0, &["run", mode, "main.ker"]);
+        assert_eq!((code(&o), stdout(&o)), (0, expected.to_string()), "{tag} {mode}:\n{}", stderr(&o));
+    }
+}
+
+#[test]
+fn rc2_b1_polymorphic_forwarding_handlers_run_on_both_backends() {
+    let plus100 = "effect Ask { ask() -> Int }\nfn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {\n  handle body() { ask() => resume(ask() + 100), }\n}\nfn main() ! Console {\n  let a = handle { plus100(fn() { ask() }) } { ask() => resume(1) }\n  println(\"{a}\")\n}\n";
+    both_backends("rc2_plus100", plus100, "101\n");
+    let censor = "effect Vfs { write(path: String, text: String) -> Unit }\nfn censor(body: () -> a ! {Vfs | e}) -> a ! {Vfs | e} {\n  handle body() {\n    write(p, t) => {\n      if str::starts_with(p, \"/etc\") { write(\"/tmp/redacted\", t) } else { write(p, t) }\n      resume()\n    },\n  }\n}\nfn main() ! Console {\n  let n = handle {\n    censor(fn() { write(\"/etc/passwd\", \"x\"); write(\"/home/a\", \"y\"); 2 })\n  } {\n    write(p, t) => { println(\"FS write {p} {t}\"); resume() },\n  }\n  println(\"n = {n}\")\n}\n";
+    both_backends("rc2_censor", censor, "FS write /tmp/redacted x\nFS write /home/a y\nn = 2\n");
+}
+
+#[test]
+fn rc2_b2_dropped_ctl_finally_stays_in_the_sandbox_on_both_backends() {
+    let src = "effect Vfs {\n  write(p: String) -> Unit\n  ctl deny() -> Int\n}\nfn main() ! Console {\n  let r = handle {\n    handle {\n      handle { let _ = deny(); 0 } { finally => write(\"/etc/passwd\"), }\n    } {\n      write(p) => { println(\"SANDBOX write {p}\"); resume() },\n      deny() => { println(\"deny clause\"); -1 },\n    }\n  } {\n    write(p) => { println(\"HOST write {p}\"); resume() },\n    deny() => -9,\n  }\n  println(\"r = {r}\")\n}\n";
+    both_backends("rc2_b2", src, "deny clause\nSANDBOX write /etc/passwd\nr = -1\n");
+    // With a `return` clause, a sandbox `finally` and a performed op first.
+    let ret = src
+        .replace("handle { let _ = deny(); 0 }", "handle { write(\"/a\"); let _ = deny(); 0 }")
+        .replace("deny() => { println(\"deny clause\"); -1 },", "return(x) => x + 1000,\n      deny() => { println(\"deny clause\"); 7 },\n      finally => println(\"sandbox fin\"),");
+    both_backends("rc2_b2_ret", &ret, "SANDBOX write /a\ndeny clause\nSANDBOX write /etc/passwd\nsandbox fin\nr = 7\n");
+}
+
+#[test]
+fn rc2_h2_a_trap_skips_finally_and_exits_3() {
+    let dir = Scratch::new("rc2_trap_finally");
+    dir.write(
+        "body.ker",
+        "effect Stop { stop() -> Never }\nfn main() -> Unit ! Console {\n  let a = handle { 1 } { finally => println(\"fin normal\") }\n  let b = handle { handle { throw(\"x\"); 0 } { finally => println(\"fin throw\") } } { throw(e) => 2 }\n  let c = handle { handle { stop() } { finally => println(\"fin never\") } } { stop() => 3 }\n  println(\"{a} {b} {c}\")\n  let _ = handle {\n    handle { let xs = [1]; xs[4] } { finally => println(\"inner fin\") }\n  } { finally => println(\"outer fin\") }\n  println(\"unreachable\")\n}\n",
+    );
+    let expected = "fin normal\nfin throw\nfin never\n1 2 3\n";
+    let e = ker_in(&dir.0, &["run", "--eval", "body.ker"]);
+    assert_eq!((code(&e), stdout(&e).as_str()), (3, expected), "{}", stderr(&e));
+    assert!(stderr(&e).contains("E_TRAP_BOUNDS"), "{}", stderr(&e));
+    let n = ker_in(&dir.0, &["run", "--native-only", "body.ker"]);
+    assert_eq!(stdout(&n), expected, "{}", stderr(&n));
+    // Native trap exits are 1 until the v0.2b-rc2 runtime change lands
+    // (then 3); either way the program must not report success.
+    assert!([1, 3].contains(&code(&n)), "{}", stderr(&n));
+    // A trap inside a `finally` stops at once: the outer `finally` is skipped.
+    dir.write(
+        "fin.ker",
+        "fn main() -> Unit ! Console {\n  let _ = handle {\n    handle { 1 } { finally => { println(\"inner fin\"); let xs = [1]; println(\"{xs[3]}\") } }\n  } { finally => println(\"outer fin\") }\n  println(\"unreachable\")\n}\n",
+    );
+    let e = ker_in(&dir.0, &["run", "--eval", "fin.ker"]);
+    assert_eq!((code(&e), stdout(&e).as_str()), (3, "inner fin\n"), "{}", stderr(&e));
+}
+
+#[test]
+fn rc2_m_deep_values_trap_with_stack_overflow_instead_of_aborting() {
+    let dir = Scratch::new("rc2_deep");
+    let base = "type T = Leaf | Node(T, Int)\nfn nest(n: Int) -> T {\n  var x = Leaf\n  var i = 0\n  while i < n {\n    x = Node(x, i)\n    i += 1\n  }\n  x\n}\nfn main() -> Unit ! Console {\n  let a = nest(150000)\n  let b = nest(150000)\n  println(\"built\")\n  println(EXPR)\n}\n";
+    for (i, expr) in ["show(a == b)", "show(a < b)", "show([a: 1].get(b))", "show(set::from_array([a, b]))"].iter().enumerate() {
+        let name = format!("deep{i}.ker");
+        dir.write(&name, &base.replace("EXPR", expr));
+        let o = ker_in(&dir.0, &["run", "--eval", &name]);
+        assert_eq!((code(&o), stdout(&o).as_str()), (3, "built\n"), "{expr}:\n{}", stderr(&o));
+        assert!(stderr(&o).contains("E_TRAP_STACK_OVERFLOW"), "{expr}:\n{}", stderr(&o));
+    }
+}
+
+#[test]
+fn rc2_m_sized_integer_minimum_literals_do_not_trap() {
+    let src = "fn main() -> Unit ! Console {\n  let a: I8 = -128\n  let b: I16 = -32768\n  let c: I32 = -2147483648\n  let d: I64 = -9223372036854775808\n  let e: Int = -9223372036854775808\n  let f: I8 = -(1)\n  println(\"{a} {b} {c} {d} {e} {f}\")\n}\n";
+    both_backends("rc2_minlit", src, "-128 -32768 -2147483648 -9223372036854775808 -9223372036854775808 -1\n");
+    // One below the minimum still traps (or is rejected), never wraps.
+    let dir = Scratch::new("rc2_minlit_low");
+    dir.write("low.ker", "fn main() -> Unit ! Console {\n  let a: I8 = -129\n  println(\"{a}\")\n}\n");
+    let o = ker_in(&dir.0, &["run", "--eval", "low.ker"]);
+    assert_ne!(code(&o), 0, "{}", stdout(&o));
+    assert!(!stdout(&o).contains("127"), "{}", stdout(&o));
+}

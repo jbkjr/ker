@@ -527,6 +527,15 @@ impl<'r> Lowerer<'r> {
                         _ => {}
                     }
                 }
+                // Fable Low: `-128` at a built-in sized integer is the
+                // literal `from_int(-128)`, not `neg(from_int(128))` (whose
+                // `128` overflows `I8`). User types keep their `Neg` impl.
+                if let (ExprKind::Int(n), Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), ty: lty })) = (&x.kind, self.t.insts.get(&x.id).cloned()) {
+                    let st = self.method_self_ty(cx, tr, i, &lty);
+                    if matches!(self.t.instance_for(self.r, tr, &st), Some(Instance::Builtin)) {
+                        return self.literal(cx, x, Atom::Int(n.wrapping_neg()), b);
+                    }
+                }
                 let a = self.atom(cx, x, b);
                 let ty = self.ety(cx, x);
                 match self.t.insts.get(&e.id).cloned() {
@@ -606,6 +615,9 @@ impl<'r> Lowerer<'r> {
             }
             ExprKind::Assert(x) => {
                 let msg = format!("assertion failed: {}", crate::fmt::expr_to_string(x));
+                // Neon H4: under `verify-proved`, an `assert` the prover
+                // discharged is a `proved` check.
+                let proved = self.proved_domain(e.id) == Some(DomainKind::Assert);
                 // Law Zero: `==` on `Dict` sees insertion order. When two
                 // Dicts differ only in that order, say so.
                 if let ExprKind::Binary(BinOp::Eq, l, rhs) = &x.kind {
@@ -616,14 +628,14 @@ impl<'r> Lowerer<'r> {
                         let fty = Ty::Fn(vec![lt.clone(), lt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
                         let order_ok = self.std_call(cx, "dict_assert_order_ok", fty.clone(), vec![la.clone(), ra.clone()], b);
                         let note = format!("{}\nnote: both Dicts have the same entries in a different order; use `dict::same_bindings(a, b)` or `SortedDict`", msg);
-                        self.check(cx, ContractKind::Assert, order_ok, note, e.span, b);
+                        self.check_with(cx, ContractKind::Assert, order_ok, note, e.span, false, proved, b);
                         let eq = self.std_call(cx, "dict_assert_eq", fty, vec![la, ra], b);
-                        self.check(cx, ContractKind::Assert, eq, msg, e.span, b);
+                        self.check_with(cx, ContractKind::Assert, eq, msg, e.span, false, proved, b);
                         return Atom::Unit;
                     }
                 }
                 let a = self.atom(cx, x, b);
-                self.check(cx, ContractKind::Assert, a, msg, e.span, b);
+                self.check_with(cx, ContractKind::Assert, a, msg, e.span, false, proved, b);
                 Atom::Unit
             }
             ExprKind::Interp(parts) => self.interp(cx, parts, b),
@@ -838,6 +850,9 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Builtin { op, args, arg_types: arg_tys }, ret, b)
             }
             ValueRef::Method(tr, i) => {
+                if let Some(a) = self.builtin_index_method(cx, tr, i, &inst, &args, &arg_tys, &ret, span, b) {
+                    return a;
+                }
                 let rhs = self.method_call(cx, tr, i, &inst, args, arg_tys);
                 self.bind_rhs(cx, rhs, ret, b)
             }
@@ -866,7 +881,7 @@ impl<'r> Lowerer<'r> {
     }
 
     /// `opt` (an `Option[v]`) unwrapped, trapping with `message` on `None`.
-    fn unwrap_or_trap(&mut self, cx: &mut FnCx, opt: Atom, vty: IrType, message: String, span: Span, b: &mut Binds) -> Atom {
+    pub(super) fn unwrap_or_trap(&mut self, cx: &mut FnCx, opt: Atom, vty: IrType, message: String, span: Span, b: &mut Binds) -> Atom {
         let Some(otid) = self.std_tid("Option") else { return opt };
         let oidx = self.type_map[&otid];
         let l = self.as_local(cx, opt, IrType::Adt(oidx, vec![vty.clone()]), b);
@@ -967,6 +982,9 @@ impl<'r> Lowerer<'r> {
         // Read down the path.
         let mut levels: Vec<Atom> = vec![self.read_binder(cx, root, b)];
         for (i, (step, from, to)) in steps.iter().enumerate() {
+            // Neon H4: a proved index / key of segment `i` is re-checked
+            // under `verify-proved` before the slot is read or written.
+            self.verify_assign_index(cx, target, i, step, &levels[i], from, span, b);
             // The leaf is read only for a compound assignment.
             if i + 1 == steps.len() && op.is_none() {
                 break;
@@ -989,6 +1007,32 @@ impl<'r> Lowerer<'r> {
             new = self.place_set(cx, step, base, new, from, to, b);
         }
         self.write_binder(cx, root, new, b);
+    }
+
+    /// `verify-proved` guard for the index of segment `i` of an assignment
+    /// target (`xs[i] = v`, `xs[i] += v`, `d[k] += v`, `a[i].x = v`), when
+    /// the prover discharged it (`DomainSite::sub == 1 + i`). `base` is the
+    /// value being indexed, of type `from`.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_assign_index(&mut self, cx: &mut FnCx, target: &'r Place, i: usize, step: &PlaceStep, base: &Atom, from: &Ty, span: Span, b: &mut Binds) {
+        let Some(PlaceSeg::Index(ix)) = target.segs.get(i) else { return };
+        let Some(kind) = self.proved_domain_at(target.id, 1 + i as u32) else { return };
+        let mut b_s = target.name.clone();
+        for seg in &target.segs[..i] {
+            match seg {
+                PlaceSeg::Index(x) => b_s.push_str(&format!("[{}]", crate::fmt::expr_to_string(x))),
+                PlaceSeg::Field(n, _) => b_s.push_str(&format!(".{n}")),
+            }
+        }
+        let i_s = crate::fmt::expr_to_string(ix);
+        match (kind, step) {
+            (DomainKind::ArrayIndex, PlaceStep::ArrayIndex(k)) => {
+                let at = self.ir(from);
+                self.verify_array_index_s(cx, base, k, at, &b_s, &i_s, span, b);
+            }
+            (DomainKind::KeyIndex, PlaceStep::DictIndex { key, .. }) => self.verify_dict_key_s(cx, from, base, key, &b_s, &i_s, span, b),
+            _ => {}
+        }
     }
 
     fn field_step(&self, t: &Ty, name: &str) -> (PlaceStep, Ty) {
@@ -1079,7 +1123,7 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    fn option_ty(&self, t: Ty) -> Ty {
+    pub(super) fn option_ty(&self, t: Ty) -> Ty {
         match self.std_tid("Option") {
             Some(o) => Ty::Con(TyCon::Adt(o), vec![t]),
             None => Ty::Error,
@@ -1223,16 +1267,9 @@ impl<'r> Lowerer<'r> {
             Ty::Con(TyCon::Array, _) | Ty::Error => PlaceStep::ArrayIndex(i),
             t => {
                 let sorted = self.std_head(t) == Some("SortedDict");
-                if self.proved_domain(e.id) == Some(DomainKind::KeyIndex) && matches!(self.std_head(t), Some("Dict" | "SortedDict")) {
+                if self.proved_domain(e.id) == Some(DomainKind::KeyIndex) {
                     // `verify-proved`: the prover discharged `c.has(k)`.
-                    let kt = match t {
-                        Ty::Con(_, a) => a.first().cloned().unwrap_or(Ty::Error),
-                        _ => Ty::Error,
-                    };
-                    let f = Ty::Fn(vec![t.clone(), kt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
-                    let has = self.std_call(cx, if sorted { "sorted_dict__contains" } else { "dict__contains" }, f, vec![x.clone(), i.clone()], b);
-                    let (b_s, k_s) = (crate::fmt::expr_to_string(base), crate::fmt::expr_to_string(idx));
-                    self.proved_domain_check(cx, has, format!("{b_s}.has({k_s}) for `{b_s}[{k_s}]`"), e.span, b);
+                    self.verify_dict_key(cx, t, &x, &i, base, idx, e.span, b);
                 }
                 PlaceStep::DictIndex { key: i, get: if sorted { "sorted_dict__get" } else { "dict__get" }, insert: "" }
             }

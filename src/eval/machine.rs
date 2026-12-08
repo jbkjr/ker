@@ -12,7 +12,7 @@ use crate::host::{EvalStats, HostEnv};
 use crate::span::Span;
 
 use super::trap::{EvalError, TrapCategory, KEY_ERROR_PREFIX};
-use super::value::{compare, key_cmp, register_collections, show, type_name, ClosureValue, Value};
+use super::value::{compare_checked, key_cmp_checked, register_collections, show, type_name, ClosureValue, Value, MAX_VALUE_DEPTH};
 
 /// The life cycle of a continuation, tracked explicitly (never inferred
 /// from `Rc` counts, so an aliased one-shot continuation can't be resumed
@@ -250,8 +250,9 @@ enum Frame<'p> {
     /// A `finally` clause is running on top of this frame in the middle of
     /// an unwind: when it returns (its value is discarded), the unwind goes
     /// on. Every frame below is still installed, so the clause runs under
-    /// its own enclosing handlers. A later unwind passing it supersedes it,
-    /// except a trap's, which can't be cancelled (the first error wins).
+    /// its own enclosing handlers. A later unwind passing it supersedes it.
+    /// (A trap never unwinds: it ends the program without running user
+    /// `finally` clauses.)
     UnwindTo(Box<Unwind<'p>>),
     /// The bottom of the unwind of a dropped continuation (`Unwind::Mark`).
     Mark(u64),
@@ -273,8 +274,6 @@ enum Unwind<'p> {
     Prompt(u64, Then<'p>),
     /// A dropped continuation: unwind to `Frame::Mark(id)`, then `then`.
     Mark(u64, Then<'p>),
-    /// A trap: unwind everything; the error leaves the machine.
-    Trap(EvalError),
 }
 
 /// What to do after a drain of `finally` clauses.
@@ -308,14 +307,12 @@ struct HandlerFrame<'p> {
 }
 
 /// Whether dropping a continuation made of `frames` has work to do: a
-/// `finally` still to run, a live continuation of its own, or a trap's
-/// unwind it must rejoin.
+/// `finally` still to run or a live continuation of its own.
 fn has_fins(frames: &[Frame]) -> bool {
     frames.iter().any(|f| match f {
         Frame::Handler(h) => h.fin.as_ref().is_some_and(|f| !f.done.get()),
         Frame::Fin(fin, _) => !fin.done.get(),
         Frame::ClauseEnd(k) => k.state.get() == ContState::Live,
-        Frame::UnwindTo(u) => matches!(**u, Unwind::Trap(_)),
         _ => false,
     })
 }
@@ -405,20 +402,54 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// `v` with every nested value whose type has a hand-written `Show`
     /// replaced by that impl's text.
     pub(super) fn shown(&mut self, v: &Value<'p>) -> R<Value<'p>> {
+        self.shown_at(v, 0)
+    }
+
+    /// The trap for a value nested past [`MAX_VALUE_DEPTH`] (Fable Medium:
+    /// it used to overflow the host stack and abort the process).
+    pub(super) fn too_deep(&self) -> EvalError {
+        self.trap(TrapCategory::StackOverflow, "E_TRAP_STACK_OVERFLOW", format!("stack overflow: a value is nested more than {} levels deep to compare, show or use as a key.", MAX_VALUE_DEPTH))
+    }
+
+    fn shown_at(&mut self, v: &Value<'p>, depth: usize) -> R<Value<'p>> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.too_deep());
+        }
+        let d = depth + 1;
         Ok(match v {
-            Value::Ctor(ty, tag, fs) => {
+            Value::Ctor(ty, _, fs) => {
                 if let Some(f) = self.core.get(&(*ty, CoreTrait::Show)).copied() {
                     match self.call_nested(f, vec![v.clone()])? {
                         Value::Str(s) => return Ok(Value::Shown(s)),
                         other => return Ok(other),
                     }
                 }
-                let fs: Vec<Value<'p>> = fs.iter().map(|x| self.shown(x)).collect::<R<_>>()?;
-                Value::Ctor(*ty, *tag, Rc::from(fs))
+                if fs.is_empty() {
+                    return Ok(v.clone());
+                }
+                // Walk the spine of last fields iteratively (long lists),
+                // recursing only into the other fields; rebuild bottom-up.
+                let mut spine: Vec<(TypeIdx, u32, Vec<Value<'p>>)> = Vec::new();
+                let mut cur = v;
+                while let Value::Ctor(ty, tag, fs) = cur {
+                    if fs.is_empty() || self.core.contains_key(&(*ty, CoreTrait::Show)) {
+                        break;
+                    }
+                    let n = fs.len();
+                    let prefix: Vec<Value<'p>> = fs[..n - 1].iter().map(|x| self.shown_at(x, d)).collect::<R<_>>()?;
+                    spine.push((*ty, *tag, prefix));
+                    cur = &fs[n - 1];
+                }
+                let mut acc = self.shown_at(cur, d)?;
+                while let Some((ty, tag, mut fields)) = spine.pop() {
+                    fields.push(acc);
+                    acc = Value::Ctor(ty, tag, Rc::from(fields));
+                }
+                acc
             }
-            Value::Tuple(xs) => Value::Tuple(Rc::from(xs.iter().map(|x| self.shown(x)).collect::<R<Vec<_>>>()?)),
-            Value::Array(xs) => Value::Array(Rc::new(xs.iter().map(|x| self.shown(x)).collect::<R<Vec<_>>>()?)),
-            Value::Record(fs) => Value::Record(Rc::from(fs.iter().map(|(l, x)| Ok((*l, self.shown(x)?))).collect::<R<Vec<_>>>()?)),
+            Value::Tuple(xs) => Value::Tuple(Rc::from(xs.iter().map(|x| self.shown_at(x, d)).collect::<R<Vec<_>>>()?)),
+            Value::Array(xs) => Value::Array(Rc::new(xs.iter().map(|x| self.shown_at(x, d)).collect::<R<Vec<_>>>()?)),
+            Value::Record(fs) => Value::Record(Rc::from(fs.iter().map(|(l, x)| Ok((*l, self.shown_at(x, d)?))).collect::<R<Vec<_>>>()?)),
             other => other.clone(),
         })
     }
@@ -426,88 +457,127 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// Structural comparison that calls hand-written `Eq` (when `eq_only`)
     /// or `Ord` impls on the values nested inside.
     pub(super) fn compare_hooked(&mut self, a: &Value<'p>, b: &Value<'p>, eq_only: bool) -> R<Option<Ordering>> {
+        self.compare_hooked_at(a, b, eq_only, 0)
+    }
+
+    /// `compare` at the leaves, trapping on values nested too deeply.
+    fn compare_leaf(&self, a: &Value<'p>, b: &Value<'p>) -> R<Option<Ordering>> {
+        compare_checked(a, b, false).map_err(|_| self.too_deep())
+    }
+
+    fn compare_hooked_at(&mut self, a: &Value<'p>, b: &Value<'p>, eq_only: bool, depth: usize) -> R<Option<Ordering>> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.too_deep());
+        }
         let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Option<Ordering>> {
             for (x, y) in xs.iter().zip(ys) {
-                match m.compare_hooked(x, y, eq_only)? {
+                match m.compare_hooked_at(x, y, eq_only, depth + 1)? {
                     Some(Ordering::Equal) => {}
                     other => return Ok(other),
                 }
             }
             Ok(Some(xs.len().cmp(&ys.len())))
         };
-        match (a, b) {
-            (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && (self.core.contains_key(&(*t1, CoreTrait::Eq)) || self.core.contains_key(&(*t1, CoreTrait::Ord))) => {
-                let prog = self.prog;
-                if eq_only {
-                    if let Some(f) = self.core.get(&(*t1, CoreTrait::Eq)).copied() {
-                        let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
-                        // Unequal values have no order here: only `==`/`!=` ask.
-                        return Ok(Some(if matches!(r, Value::Bool(true)) { Ordering::Equal } else { Ordering::Less }));
+        let (mut a, mut b) = (a, b);
+        loop {
+            return match (a, b) {
+                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && (self.core.contains_key(&(*t1, CoreTrait::Eq)) || self.core.contains_key(&(*t1, CoreTrait::Ord))) => {
+                    let prog = self.prog;
+                    if eq_only {
+                        if let Some(f) = self.core.get(&(*t1, CoreTrait::Eq)).copied() {
+                            let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
+                            // Unequal values have no order here: only `==`/`!=` ask.
+                            return Ok(Some(if matches!(r, Value::Bool(true)) { Ordering::Equal } else { Ordering::Less }));
+                        }
+                    }
+                    match self.core.get(&(*t1, CoreTrait::Ord)).copied() {
+                        Some(f) => match self.call_nested(f, vec![a.clone(), b.clone()])? {
+                            Value::Ctor(ot, tag, _) => {
+                                let name = prog.types.get(ot.index()).and_then(|t| t.ctors.get(tag as usize)).map(|c| c.name.as_str()).unwrap_or("");
+                                Ok(Some(match name {
+                                    "Less" => Ordering::Less,
+                                    "Greater" => Ordering::Greater,
+                                    _ => Ordering::Equal,
+                                }))
+                            }
+                            _ => self.compare_leaf(a, b),
+                        },
+                        None => self.compare_leaf(a, b),
                     }
                 }
-                match self.core.get(&(*t1, CoreTrait::Ord)).copied() {
-                    Some(f) => match self.call_nested(f, vec![a.clone(), b.clone()])? {
-                        Value::Ctor(ot, tag, _) => {
-                            let name = prog.types.get(ot.index()).and_then(|t| t.ctors.get(tag as usize)).map(|c| c.name.as_str()).unwrap_or("");
-                            Ok(Some(match name {
-                                "Less" => Ordering::Less,
-                                "Greater" => Ordering::Greater,
-                                _ => Ordering::Equal,
-                            }))
-                        }
-                        _ => Ok(compare(a, b, false)),
-                    },
-                    None => Ok(compare(a, b, false)),
+                (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) if t1 != t2 => Ok(Some(t1.cmp(t2))),
+                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) if !f1.is_empty() && f1.len() == f2.len() => {
+                    let n = f1.len();
+                    match seq(self, &f1[..n - 1], &f2[..n - 1])? {
+                        Some(Ordering::Equal) => {}
+                        other => return Ok(other),
+                    }
+                    // Loop on the last field instead of recursing (long lists).
+                    a = &f1[n - 1];
+                    b = &f2[n - 1];
+                    continue;
                 }
-            }
-            (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
-                if t1 != t2 {
-                    return Ok(Some(t1.cmp(t2)));
+                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) => seq(self, f1, f2),
+                (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
+                (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
+                (Value::Record(xs), Value::Record(ys)) => {
+                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                    seq(self, &xv, &yv)
                 }
-                seq(self, f1, f2)
-            }
-            (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
-            (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
-            (Value::Record(xs), Value::Record(ys)) => {
-                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
-                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
-                seq(self, &xv, &yv)
-            }
-            _ => Ok(compare(a, b, false)),
+                _ => self.compare_leaf(a, b),
+            };
         }
     }
 
     /// `cmp` with hand-written `Ord` impls nested inside the values: the
     /// NumPy total order at the leaves, the impls where a type has one.
     pub(super) fn total_cmp_hooked(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<Ordering> {
+        self.total_cmp_hooked_at(a, b, 0)
+    }
+
+    fn total_cmp_hooked_at(&mut self, a: &Value<'p>, b: &Value<'p>, depth: usize) -> R<Ordering> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.too_deep());
+        }
         let seq = |m: &mut Self, xs: &[Value<'p>], ys: &[Value<'p>]| -> R<Ordering> {
             for (x, y) in xs.iter().zip(ys) {
-                match m.total_cmp_hooked(x, y)? {
+                match m.total_cmp_hooked_at(x, y, depth + 1)? {
                     Ordering::Equal => {}
                     other => return Ok(other),
                 }
             }
             Ok(xs.len().cmp(&ys.len()))
         };
-        match (a, b) {
-            (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Ord)) => {
-                let o = self.compare_hooked(a, b, false)?;
-                Ok(o.unwrap_or(Ordering::Equal))
-            }
-            (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
-                if t1 != t2 {
-                    return Ok(t1.cmp(t2));
+        let (mut a, mut b) = (a, b);
+        loop {
+            return match (a, b) {
+                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Ord)) => {
+                    let o = self.compare_hooked_at(a, b, false, depth + 1)?;
+                    Ok(o.unwrap_or(Ordering::Equal))
                 }
-                seq(self, f1, f2)
-            }
-            (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
-            (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
-            (Value::Record(xs), Value::Record(ys)) => {
-                let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
-                let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
-                seq(self, &xv, &yv)
-            }
-            _ => Ok(key_cmp(a, b)),
+                (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) if t1 != t2 => Ok(t1.cmp(t2)),
+                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) if !f1.is_empty() && f1.len() == f2.len() => {
+                    let n = f1.len();
+                    match seq(self, &f1[..n - 1], &f2[..n - 1])? {
+                        Ordering::Equal => {}
+                        other => return Ok(other),
+                    }
+                    // Loop on the last field instead of recursing (long lists).
+                    a = &f1[n - 1];
+                    b = &f2[n - 1];
+                    continue;
+                }
+                (Value::Ctor(_, _, f1), Value::Ctor(_, _, f2)) => seq(self, f1, f2),
+                (Value::Tuple(xs), Value::Tuple(ys)) => seq(self, xs, ys),
+                (Value::Array(xs), Value::Array(ys)) => seq(self, xs, ys),
+                (Value::Record(xs), Value::Record(ys)) => {
+                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                    seq(self, &xv, &yv)
+                }
+                _ => key_cmp_checked(a, b).map_err(|_| self.too_deep()),
+            };
         }
     }
 
@@ -551,16 +621,15 @@ impl<'p, 'h> Machine<'p, 'h> {
             };
             step = match r {
                 Ok(s) => s,
-                // A trap unwinds the whole stack frame by frame; the error
-                // comes back out once the stack is empty.
-                Err(e) if self.stack.is_empty() => return Err(e),
-                Err(e) => match self.unwind_to(Unwind::Trap(e)) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.stack.clear();
-                        return Err(e);
-                    }
-                },
+                // A fatal trap ends the program (exit code 3, as native's
+                // poisoned `KtCtx`): no further Ker code runs, so no user
+                // `finally` either. The stack is dropped whole; host
+                // resources are released by their Rust owners.
+                Err(e) => {
+                    self.stack.clear();
+                    self.pending_ev.clear();
+                    return Err(e);
+                }
             };
         }
     }
@@ -648,18 +717,13 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 
     /// Put the frames of a dropped continuation back on the stack to be
-    /// unwound. Its head handler already ran the clause that dropped it, so
-    /// it is no longer installed: only its `finally` is kept, to run after
-    /// the frames above it.
-    fn push_dropped(&mut self, mut frames: Vec<Frame<'p>>) {
-        if let Some(Frame::Handler(_)) = frames.first() {
-            let Frame::Handler(h) = frames.remove(0) else { unreachable!() };
-            if let Some(fin) = h.fin {
-                if !fin.done.get() {
-                    self.stack.push(Frame::Fin(fin, h.state));
-                }
-            }
-        }
+    /// unwound, head handler included (Fable B2): every `finally` inside
+    /// the continuation runs under the handlers that enclosed it when it
+    /// was captured, so an operation it performs reaches the handler that
+    /// dropped the continuation (a sandbox), never an outer one (the host).
+    /// The head handler's own `finally` runs when the unwind passes it,
+    /// after the frames above it.
+    fn push_dropped(&mut self, frames: Vec<Frame<'p>>) {
         self.stack.extend(frames);
     }
 
@@ -668,14 +732,11 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// frame below it still installed (so an operation it performs reaches
     /// the handlers that enclose it, never an outer one), under a
     /// `Frame::UnwindTo` that resumes this unwind when it returns.
-    fn unwind_to(&mut self, mut u: Unwind<'p>) -> R<Step<'p>> {
+    fn unwind_to(&mut self, u: Unwind<'p>) -> R<Step<'p>> {
         self.pending_ev.clear();
         loop {
             let Some(f) = self.stack.pop() else {
-                return Err(match u {
-                    Unwind::Trap(e) => e,
-                    _ => self.internal("the target of an unwind is not on the stack"),
-                });
+                return Err(self.internal("the target of an unwind is not on the stack"));
             };
             match f {
                 Frame::Handler(h) => {
@@ -711,13 +772,9 @@ impl<'p, 'h> Machine<'p, 'h> {
                         return self.then(then);
                     }
                 }
-                Frame::UnwindTo(old) => {
-                    // A trap's unwind can't be cancelled by an abort out of
-                    // one of its `finally` clauses, and the first error wins.
-                    if let Unwind::Trap(e) = *old {
-                        u = Unwind::Trap(e);
-                    }
-                }
+                // An abort out of a `finally` supersedes the unwind it
+                // interrupted.
+                Frame::UnwindTo(_) => {}
                 Frame::ClauseEnd(k) => {
                     if k.state.get() == ContState::Live {
                         k.state.set(ContState::Unwound);

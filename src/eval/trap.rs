@@ -32,6 +32,9 @@ pub enum TrapCategory {
     /// A continuation misuse: a one-shot continuation resumed twice, or a
     /// continuation resumed after its handler was left.
     Continuation,
+    /// A value nested too deeply to compare, show or use as a key (as the
+    /// native `stack overflow` trap), instead of overflowing the host stack.
+    StackOverflow,
     /// An IR `Trap` (unreachable code) or an evaluator invariant violation.
     Internal,
 }
@@ -52,6 +55,7 @@ impl TrapCategory {
             TrapCategory::UnhandledEffect => "unhandled-effect",
             TrapCategory::Io => "io",
             TrapCategory::Key => "key",
+            TrapCategory::StackOverflow => "stack-overflow",
             TrapCategory::Internal => "internal",
         }
     }
@@ -67,6 +71,7 @@ impl TrapCategory {
             TrapCategory::Io => "RUNTIME ERROR: I/O".into(),
             TrapCategory::Key => "RUNTIME ERROR: KEY NOT FOUND".into(),
             TrapCategory::Continuation => "RUNTIME ERROR: CONTINUATION".into(),
+            TrapCategory::StackOverflow => "RUNTIME ERROR: STACK OVERFLOW".into(),
             TrapCategory::Internal => "RUNTIME ERROR".into(),
         }
     }

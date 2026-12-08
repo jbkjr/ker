@@ -54,6 +54,9 @@ impl<'r> Lowerer<'r> {
                         captures: own_captures.to_vec(),
                         message: format!("termination measure of `{}` did not decrease: decreases {}", f.name, crate::fmt::expr_to_string(&c.expr)),
                         blame: c.span,
+                        // Neon H4: a proved measure keeps its run-time
+                        // checks; under `verify-proved` they are `proved`.
+                        proved: self.verify_proved && status(self, i) == ContractStatus::Proved,
                     });
                 }
                 _ => {}
@@ -94,11 +97,8 @@ impl<'r> Lowerer<'r> {
         wrap(b, IrExpr::Atom(res))
     }
 
-    pub(super) fn check(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, b: &mut Binds) {
-        self.check_with(cx, kind, cond, message, blame, false, false, b);
-    }
-
-    fn check_with(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, spec: bool, proved: bool, b: &mut Binds) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_with(&mut self, cx: &mut FnCx, kind: ContractKind, cond: Atom, message: String, blame: Span, spec: bool, proved: bool, b: &mut Binds) {
         let l = cx.fresh();
         b.push((l, IrType::Unit, IrRhs::ContractCheck { kind, cond, message, source: cx.source, blame, caller: None, spec, proved }));
     }
@@ -107,10 +107,41 @@ impl<'r> Lowerer<'r> {
     /// discharged at `node` (an index read, `%`, `int::quot`/`int::rem`,
     /// `array::dot`), if any.
     pub(super) fn proved_domain(&self, node: NodeId) -> Option<DomainKind> {
+        self.proved_domain_at(node, 0)
+    }
+
+    /// `proved_domain` for obligation `sub` of `node` (`1 + segment` for an
+    /// index in an assignment target, see `DomainSite::sub`).
+    pub(super) fn proved_domain_at(&self, node: NodeId, sub: u32) -> Option<DomainKind> {
         if !self.verify_proved {
             return None;
         }
-        self.proved_domain.get(&node).copied()
+        self.proved_domain.get(&(node, sub)).copied()
+    }
+
+    /// `verify-proved` guard for a proved key read `base[idx]` on a std
+    /// `Dict` / `SortedDict` (`t`, its surface type): `base.has(idx)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_dict_key(&mut self, cx: &mut FnCx, t: &Ty, x: &Atom, k: &Atom, base: &Expr, idx: &Expr, blame: Span, b: &mut Binds) {
+        let (b_s, k_s) = (crate::fmt::expr_to_string(base), crate::fmt::expr_to_string(idx));
+        self.verify_dict_key_s(cx, t, x, k, &b_s, &k_s, blame, b);
+    }
+
+    /// `verify_dict_key` with the base and key already shown.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_dict_key_s(&mut self, cx: &mut FnCx, t: &Ty, x: &Atom, k: &Atom, b_s: &str, k_s: &str, blame: Span, b: &mut Binds) {
+        let sorted = match self.std_head(t) {
+            Some("Dict") => false,
+            Some("SortedDict") => true,
+            _ => return,
+        };
+        let kt = match t {
+            Ty::Con(_, a) => a.first().cloned().unwrap_or(Ty::Error),
+            _ => Ty::Error,
+        };
+        let f = Ty::Fn(vec![t.clone(), kt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+        let has = self.std_call(cx, if sorted { "sorted_dict__contains" } else { "dict__contains" }, f, vec![x.clone(), k.clone()], b);
+        self.proved_domain_check(cx, has, format!("{b_s}.has({k_s}) for `{b_s}[{k_s}]`"), blame, b);
     }
 
     /// A `proved` check of a statically discharged domain obligation:
@@ -125,6 +156,12 @@ impl<'r> Lowerer<'r> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn verify_array_index(&mut self, cx: &mut FnCx, xs: &Atom, i: &Atom, arr_ty: IrType, base: &Expr, idx: &Expr, blame: Span, b: &mut Binds) {
         let (b_s, i_s) = (crate::fmt::expr_to_string(base), crate::fmt::expr_to_string(idx));
+        self.verify_array_index_s(cx, xs, i, arr_ty, &b_s, &i_s, blame, b);
+    }
+
+    /// `verify_array_index` with the base and index already shown.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_array_index_s(&mut self, cx: &mut FnCx, xs: &Atom, i: &Atom, arr_ty: IrType, b_s: &str, i_s: &str, blame: Span, b: &mut Binds) {
         let nonneg = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ge), args: vec![i.clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
         self.proved_domain_check(cx, nonneg, format!("0 <= {i_s} for `{b_s}[{i_s}]`"), blame, b);
         let len = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayLen, args: vec![xs.clone()], arg_types: vec![arr_ty] }, IrType::Int, b);
@@ -133,12 +170,22 @@ impl<'r> Lowerer<'r> {
     }
 
     /// `verify-proved` guards for a call whose divisor (`int::quot`,
-    /// `int::rem`) or `array::dot` lengths the prover discharged.
+    /// `int::rem`), `array::dot` lengths or `Index::index` index / key the
+    /// prover discharged. `args` are the call's arguments as the prover
+    /// sees them (a dot-call's receiver first, a pipe's left side in its
+    /// placeholder's position).
     pub(super) fn verify_proved_call(&mut self, cx: &mut FnCx, e: &'r Expr, args: &[&'r Expr], atoms: &[Atom], tys: &[IrType], b: &mut Binds) {
         if atoms.len() != 2 || args.len() != 2 {
             return;
         }
         match self.proved_domain(e.id) {
+            Some(DomainKind::ArrayIndex) if matches!(tys[0], IrType::Array(_)) && tys[1] == IrType::Int => {
+                self.verify_array_index(cx, &atoms[0], &atoms[1], tys[0].clone(), args[0], args[1], e.span, b);
+            }
+            Some(DomainKind::KeyIndex) => {
+                let t = self.ety_surface(cx, args[0]);
+                self.verify_dict_key(cx, &t, &atoms[0], &atoms[1], args[0], args[1], e.span, b);
+            }
             Some(DomainKind::Divisor) if tys[1] == IrType::Int => {
                 let d_s = crate::fmt::expr_to_string(args[1]);
                 let ne = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ne), args: vec![atoms[1].clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
@@ -165,9 +212,9 @@ impl<'r> Lowerer<'r> {
         margs.extend(args.iter().cloned());
         let m2 = self.bind_rhs(cx, IrRhs::CallDirect { func: m.func, args: margs }, IrType::Int, b);
         let nonneg = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Ge), args: vec![m2.clone(), Atom::Int(0)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
-        self.check(cx, ContractKind::Decreases, nonneg, format!("{} (measure became negative)", m.message), m.blame, b);
+        self.check_with(cx, ContractKind::Decreases, nonneg, format!("{} (measure became negative)", m.message), m.blame, false, m.proved, b);
         let smaller = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Lt), args: vec![m2, Atom::Local(cur)], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Bool, b);
-        self.check(cx, ContractKind::Decreases, smaller, m.message.clone(), m.blame, b);
+        self.check_with(cx, ContractKind::Decreases, smaller, m.message.clone(), m.blame, false, m.proved, b);
     }
 
     /// Instantiation of a trait method's own type variables at a use (they
@@ -373,7 +420,14 @@ impl<'r> Lowerer<'r> {
                 IrRhs::Perform { effect: self.effect_map[&op.effect], op: op.index as u32, args, effect_args, target: None }
             }
             ValueRef::Builtin(bi) => IrRhs::Builtin { op: builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module), args, arg_types: ptys.clone() },
-            ValueRef::Method(tr, i) => self.method_call(cx, tr, i, inst, args, ptys.clone()),
+            ValueRef::Method(tr, i) => {
+                let mut wb: Binds = Vec::new();
+                if let Some(a) = self.builtin_index_method(&mut wcx, tr, i, inst, &args, &ptys, &ret, Span::DUMMY, &mut wb) {
+                    IrRhs::Expr(Box::new(wrap(wb, IrExpr::Atom(a))))
+                } else {
+                    self.method_call(cx, tr, i, inst, args, ptys.clone())
+                }
+            }
             ValueRef::Def(_) => IrRhs::Atom(Atom::Unit),
         };
         let res = wcx.fresh();
@@ -382,6 +436,68 @@ impl<'r> Lowerer<'r> {
         let span = r.def(cx.def).span;
         self.set_fn(fid, name, origin, FnKind::Lambda, vec![], params, ret, body, &wcx, span);
         fid
+    }
+
+    /// `index` / `has` / `set_at` of the built-in `Index` / `IndexSet`
+    /// instances (`Array`, `Dict`, `SortedDict`) called by name
+    /// (`index(xs, i)`, `xs.has(i)`, a method value), with the semantics of
+    /// `xs[i]` / `xs[i] = v`. `None` for every other method. (Before, these
+    /// fell through `builtin_method_op` to `Show` and failed IR validation.)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn builtin_index_method(&mut self, cx: &mut FnCx, tr: TraitId, i: u32, inst: &Ty, args: &[Atom], arg_tys: &[IrType], ret: &IrType, span: Span, b: &mut Binds) -> Option<Atom> {
+        let r = self.r;
+        let t = r.trait_(tr);
+        if !matches!(t.name.as_str(), "Index" | "IndexSet") || !r.modules[t.module].is_std() {
+            return None;
+        }
+        let mname = t.methods.get(i as usize)?.name.clone();
+        let self_ty = self.method_self_ty(cx, tr, i, inst);
+        if !matches!(self.t.instance_for(r, tr, &self_ty), Some(Instance::Builtin)) {
+            return None;
+        }
+        let targs = match &self_ty {
+            Ty::Con(_, a) => a.clone(),
+            _ => return None,
+        };
+        if matches!(self_ty, Ty::Con(TyCon::Array, _)) {
+            let elem = targs.first().cloned().unwrap_or(Ty::Error);
+            return Some(match (mname.as_str(), args) {
+                ("index", [xs, k]) => self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![xs.clone(), k.clone()], arg_types: vec![arg_tys[0].clone(), IrType::Int] }, ret.clone(), b),
+                ("has", [xs, k]) => {
+                    let f = Ty::Fn(vec![self_ty.clone(), Ty::int()], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+                    self.std_call(cx, "array__has", f, vec![xs.clone(), k.clone()], b)
+                }
+                ("set_at", [xs, k, v]) => {
+                    let et = self.ir(&elem);
+                    self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArraySet, args: vec![xs.clone(), k.clone(), v.clone()], arg_types: vec![arg_tys[0].clone(), IrType::Int, et] }, ret.clone(), b)
+                }
+                _ => return None,
+            });
+        }
+        let sorted = match self.std_head(&self_ty) {
+            Some("Dict") => false,
+            Some("SortedDict") => true,
+            _ => return None,
+        };
+        let (kt, vt) = (targs.first().cloned().unwrap_or(Ty::Error), targs.get(1).cloned().unwrap_or(Ty::Error));
+        let p = if sorted { "sorted_dict__" } else { "dict__" };
+        Some(match (mname.as_str(), args) {
+            ("index", [d, k]) => {
+                let opt = self.option_ty(vt);
+                let f = Ty::Fn(vec![self_ty.clone(), kt], Box::new(opt), Box::new(Ty::RowEmpty));
+                let o = self.std_call(cx, &format!("{p}get"), f, vec![d.clone(), k.clone()], b);
+                self.unwrap_or_trap(cx, o, ret.clone(), "KeyError: the key is not in the dict".into(), span, b)
+            }
+            ("has", [d, k]) => {
+                let f = Ty::Fn(vec![self_ty.clone(), kt], Box::new(Ty::bool()), Box::new(Ty::RowEmpty));
+                self.std_call(cx, &format!("{p}contains"), f, vec![d.clone(), k.clone()], b)
+            }
+            ("set_at", [d, k, v]) => {
+                let f = Ty::Fn(vec![self_ty.clone(), kt, vt], Box::new(self_ty.clone()), Box::new(Ty::RowEmpty));
+                self.std_call(cx, &format!("{p}insert"), f, vec![d.clone(), k.clone(), v.clone()], b)
+            }
+            _ => return None,
+        })
     }
 
     /// A std definition by its prelude name (`dict__get`).
@@ -538,15 +654,22 @@ impl<'r> Lowerer<'r> {
             let lt = self.ety(cx, lhs);
             let is_name = matches!(f.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
             let pre = if is_name { None } else { Some(self.atom(cx, f, b)) };
-            let (mut atoms, mut tys) = (Vec::new(), Vec::new());
+            let (mut atoms, mut tys, mut srcs) = (Vec::new(), Vec::new(), Vec::new());
             for a in args {
                 if matches!(a.kind, ExprKind::Placeholder) {
                     atoms.push(la.clone());
                     tys.push(lt.clone());
+                    srcs.push(&**lhs);
                 } else {
                     atoms.push(self.atom(cx, a, b));
                     tys.push(self.ety(cx, a));
+                    srcs.push(a);
                 }
+            }
+            if pre.is_none() {
+                // Neon H4: a placeholder pipe's proved divisor / `dot`
+                // length / index gets its `verify-proved` guard too.
+                self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
             }
             let ret = self.ety(cx, e);
             return Some(match pre {
@@ -568,10 +691,15 @@ impl<'r> Lowerer<'r> {
         let dc = self.t.dot_calls.get(&e.id).copied()?;
         let mut atoms = vec![self.atom(cx, base, b)];
         let mut tys = vec![self.ety(cx, base)];
+        let mut srcs: Vec<&'r Expr> = vec![&**base];
         for a in args {
             atoms.push(self.atom(cx, a, b));
             tys.push(self.ety(cx, a));
+            srcs.push(a);
         }
+        // Neon H4: a dot-call's proved obligation (`a.dot(b)`,
+        // `xs.index(i)`) gets its `verify-proved` guard too.
+        self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
         let ret = self.ety(cx, e);
         let v = match dc {
             crate::infer::DotCall::Fn(v) => v,

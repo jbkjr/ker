@@ -10,7 +10,7 @@ use crate::host::{DirValue, HostIoError, IoKind};
 
 use super::machine::{Machine, R};
 use super::trap::{EvalError, TrapCategory};
-use super::value::{compare, key_cmp, show, show_float, Value};
+use super::value::{compare_checked, key_cmp_checked, show, show_float, Value};
 
 impl<'p, 'h> Machine<'p, 'h> {
     // ---- host effects ---------------------------------------------------
@@ -230,7 +230,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Bool((x - y).abs() <= tol)
             }
             Compare(cmp) => {
-                let o = if self.core.is_empty() { compare(&a, &b, false) } else { self.compare_hooked(&a, &b, matches!(cmp, CmpOp::Eq | CmpOp::Ne))? };
+                let o = if self.core.is_empty() { compare_checked(&a, &b, false).map_err(|_| self.too_deep())? } else { self.compare_hooked(&a, &b, matches!(cmp, CmpOp::Eq | CmpOp::Ne))? };
                 Value::Bool(match cmp {
                     CmpOp::Eq => o == Some(Ordering::Equal),
                     CmpOp::Ne => o != Some(Ordering::Equal),
@@ -241,7 +241,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 })
             }
             TotalCmp => {
-                let o = if self.core.is_empty() { key_cmp(&a, &b) } else { self.total_cmp_hooked(&a, &b)? };
+                let o = if self.core.is_empty() { key_cmp_checked(&a, &b).map_err(|_| self.too_deep())? } else { self.total_cmp_hooked(&a, &b)? };
                 let Some(ty) = self.ordering_ty else { return Err(self.internal("std Ordering is missing")) };
                 let tag = match o {
                     Ordering::Less => 0,
@@ -492,7 +492,25 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
         };
         match op {
-            NumOp::FromInt | NumOp::FromFloat => {
+            NumOp::FromFloat => {
+                // Neon M6: as native `kt_<T>_from_f64`, a non-finite or
+                // non-integral `Float` is a conversion trap, then the range.
+                let x = match &a {
+                    Value::Float(x) => *x,
+                    Value::F32(x) => *x as f64,
+                    _ => {
+                        let n = i(&a)?;
+                        return exact(Some(n), &n.to_string());
+                    }
+                };
+                if !x.is_finite() || x.trunc() != x {
+                    return Err(self.trap(TrapCategory::Conversion, "E_TRAP_CONVERSION", format!("{}: the value {} is not an integer.", kind.name(), show_float(x))));
+                }
+                // Exact in i128 for every finite integral f64 in range.
+                let n = if x.abs() < 1e38 { Some(x as i128) } else { None };
+                exact(n, &show_float(x))
+            }
+            NumOp::FromInt => {
                 let x = i(&a)?;
                 exact(Some(x), &x.to_string())
             }

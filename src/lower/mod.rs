@@ -110,6 +110,9 @@ struct Measure {
     captures: Vec<NodeId>,
     message: String,
     blame: Span,
+    /// `verify_proved` and the prover proved the measure decreases at
+    /// every recursive call: its checks are `proved` checks.
+    proved: bool,
 }
 
 struct FnCx {
@@ -186,9 +189,10 @@ pub struct Lowerer<'r> {
     /// Keep statically proved checks (marked `proved`).
     verify_proved: bool,
     /// `verify_proved` only: domain obligations (index, key, divisor,
-    /// `array::dot` length) the prover discharged, by expression. Each gets
-    /// a `proved` check right before the operation.
-    proved_domain: HashMap<NodeId, DomainKind>,
+    /// `array::dot` length, `assert`) the prover discharged, by expression
+    /// and `DomainSite::sub`. Each gets a `proved` check right before the
+    /// operation.
+    proved_domain: HashMap<(NodeId, u32), DomainKind>,
     /// Next structured-loop id.
     next_loop: u32,
     /// Synthetic binder keys (counting down from `u32::MAX`).

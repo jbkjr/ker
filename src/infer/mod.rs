@@ -354,6 +354,9 @@ pub(super) struct TailGoal {
     /// Unconsumed ambient labels (with their arguments) in front of
     /// `amb_var` at the call.
     pub(super) front: Vec<(String, Vec<Ty>)>,
+    /// The callee's own labels: an ambient label identical to one of them
+    /// is behind it and never masked (Fable B1).
+    pub(super) own: Vec<(String, Vec<Ty>)>,
     pub(super) call: Option<NodeId>,
     pub(super) span: Span,
     pub(super) source: SourceId,

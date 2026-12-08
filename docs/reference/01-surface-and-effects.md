@@ -39,7 +39,7 @@ Every type implements one coherent equality and ordering model (`Ord : Eq`):
 | `Dict[k, v]` | `["a": 1]`, empty `[:]` | **Insertion-ordered**; `==` is **order-sensitive** (`d1 == d2 <=> d1.entries() == d2.entries()`); derives `Ord` | `d[k]`, `d.get(k)`, `d[k] = v`, `keys`, `values`, `entries`, `dict::same_bindings(a, b)` |
 | `SortedDict[k, v]` | `sorted_dict::empty()` | **Sorted key order**; canonical order-independent map (`d1 == d2 <=> d1.entries() == d2.entries()`); derives `Ord` | `range(lo, hi)` (half-open `[lo, hi)`), `min_entry`, `max_entry`, `keys`, `values`, `entries` |
 | `Set[k]` | `set::empty()` | **Canonical sorted set** (`{1, 2} == {2, 1}`, sorted iteration, derives `Ord`) | `insert`, `remove`, `contains`, `len` |
-| `std::list::List[a]` | `use std::list::{List, Cons, Nil}` | Algebraic singly-linked list (out of bare prelude) | `list::map`, `list::fold`, `list::reverse` |
+| `std::list::List[a]` | `use std::list::{List, Cons, Nil}` | Algebraic singly-linked list (out of bare prelude) | `list::map`, `list::filter`, `list::fold`, `list::to_array` |
 
 ### 1.4 Structs, Sum Types, Tuples, and `opaque`
 - Structs and structural records use `:` everywhere: `struct Point { x: Float, y: Float }`, `Point { x: 1.0, y: 2.0 }`, shorthand `Point { x, y }`, immutable update `Point { ..p, x: 5.0 }`.
@@ -92,13 +92,14 @@ cap effect Vault {                      // cap: no anonymous perform; must hold 
 - **`ctl`:** One-shot control. Handler may omit `resume`, store the one-shot continuation, or run code after `resume(v)`.
 - **`multi`:** May invoke `resume` zero, one, or many times.
 - **`-> Never`:** Unwinds the handled computation and executes inner `finally` clauses in LIFO order *before* running the clause; `resume` is not bound.
-- **Unwind order:** A `-> Never` op runs the inner `finally` clauses *before* its clause, while a `ctl` clause that never calls `resume` runs them *after* its body returns (a fatal trap runs them as it unwinds); in every case each inner `finally` executes under its own enclosing handlers, so an operation it performs reaches the handler that was around it (a sandbox, say), never an outer one.
-- **Abort inside `finally`:** If a `finally` clause performs an abort (`-> Never`) to a handler inside the unwinding region, that new abort replaces the abort in flight (as in Java and Python); fatal traps still cannot be cancelled.
+- **Unwind order:** A `-> Never` op runs the inner `finally` clauses *before* its clause, while a `ctl` clause that never calls `resume` runs them *after* its body returns; in every case each inner `finally` executes under its own enclosing handlers, so an operation it performs reaches the handler that was around it (a sandbox, say), never an outer one.
+- **Abort inside `finally`:** If a `finally` clause performs an abort (`-> Never`) to a handler inside the unwinding region, that new abort replaces the abort in flight (as in Java and Python).
+- **Fatal traps skip `finally`:** A fatal trap (integer overflow, an out-of-bounds index, division by zero, a failed contract check) stops the program at once with exit code `3` under both the evaluator and native executables. It does not unwind, so no user `finally` runs, and a trap inside a `finally` stops the program the same way without running the outer ones. An unhandled `Throw` or other unhandled effect also stops the program where it was performed, without running `finally`. Put cleanup that must survive a crash outside the process.
 - **`cap effect`:** Disallows bare/anonymous performs; handlers must be named (`handle ... as h`), minting a fresh non-escaping skolem instance `E@s`.
 
 ### 3.2 Handlers, `state`, `finally`, `Mask`, and `OneShot`
 - **Single handler-state protocol:** `handle body() state n = 0 { return(x) => (x, n), ... }`. Inside clauses, `n` is a clause-scoped `var` and `resume(v)` (or `resume()` for `Unit`) passes only the operation's result. Handler state travels per-branch with continuations under `multi` effects.
-- **`finally => cleanup()`:** Runs deterministically once per acquisition (in LIFO order) on normal return, abort/`Throw`, or cancellation, with handler `state` in scope. Requires `OneShot` on body, `return`, and `finally` rows so `multi` effects cannot duplicate cleanup.
+- **`finally => cleanup()`:** Runs deterministically once per acquisition (in LIFO order) on normal return, abort/`Throw` (handled by an enclosing handler), or cancellation (a `ctl` clause that drops its continuation), with handler `state` in scope. Fatal traps do not run it (§3.1). Requires `OneShot` on body, `return`, and `finally` rows so `multi` effects cannot duplicate cleanup.
 - **Abstraction safety (`Mask` & `Dup`):** Weakening a computation over a rigid row variable `e` inserts `Mask[L]` (skip depth +1), so no handler can silently intercept effects hidden inside a caller's abstract row `e`.
 - **Errors (`Throw[e]`, `?`, `attempt`):** `?` turns `Result[a, e]` into `a ! Throw[e]`; `with attempt()` turns `Throw[e]` back into `Result[a, e]`. Unhandled `Throw` in `main` exits with code `1`; fatal traps exit with code `3`.
 

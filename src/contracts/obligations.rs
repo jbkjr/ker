@@ -895,7 +895,7 @@ impl<'r> Prover<'r> {
                     (Some("int"), "quot" | "rem")
                         | (Some("array"), "dot")
                         | (Some("str"), "slice" | "split")
-                        | (None, "set")
+                        | (None, "set" | "bit_shl" | "bit_shr")
                 );
                 if domain_builtin {
                     let full = match bi.module {
@@ -1137,6 +1137,113 @@ impl<'r> Prover<'r> {
             .with_hint(format!(
                 "Add a guard (`if {d_s} != 0 {{ ... }}`), lift `requires {d_s} != 0` into the signature, or drop `total`."
             )),
+        );
+    }
+
+    /// `a <= b` from intervals or difference constraints.
+    fn prove_le(&self, a: &Expr, a_av: &AV, b: &Expr, b_av: &AV, env: &Env) -> bool {
+        if let (Some(ah), Some(bl)) = (a_av.iv().hi, b_av.iv().lo) {
+            if ah <= bl {
+                return true;
+            }
+        }
+        match (self.eval_linear(a, env), self.eval_linear(b, env).and_then(|l| l.add(Linear::Const(1)))) {
+            (Some(la), Some(lb)) => self.prove_linear_lt(la, lb, env),
+            _ => false,
+        }
+    }
+
+    /// Fable Medium: enforce the domain of a trapping string / bit builtin
+    /// inside a `total fn`, and record the site (the call expression):
+    /// `str::slice(s, a, b)` needs `0 <= a <= b <= str::char_len(s)`,
+    /// `str::split(s, sep)` a non-empty `sep`, `bit_shl` / `bit_shr` a shift
+    /// amount in `0..64`.
+    pub(super) fn check_builtin_domain(&mut self, site: NodeId, span: Span, module: Option<&str>, name: &str, args: &[&Expr], vals: &[AV], env: &Env) {
+        if !self.report_calls {
+            return;
+        }
+        let kind = match (module, name, args.len()) {
+            (Some("str"), "slice", 3) => DomainKind::StrSlice,
+            (Some("str"), "split", 2) => DomainKind::Separator,
+            (None, "bit_shl" | "bit_shr", 2) => DomainKind::ShiftAmount,
+            _ => return,
+        };
+        if !self.in_total {
+            self.note_site(site, kind, 0, false);
+            return;
+        }
+        let av = |i: usize| vals.get(i).cloned().unwrap_or(AV::Top);
+        let s_of = |e: &Expr| crate::fmt::expr_to_string(e);
+        let missing: Vec<String> = match kind {
+            DomainKind::StrSlice => {
+                let (s, a, b) = (unwrap_trivial(args[0]), args[1], args[2]);
+                let mut miss = Vec::new();
+                if !self.prove_nonneg(a, &av(1), env) {
+                    miss.push(format!("0 <= {}", s_of(a)));
+                }
+                if !self.prove_le(a, &av(1), b, &av(2), env) {
+                    miss.push(format!("{} <= {}", s_of(a), s_of(b)));
+                }
+                let chars = match (&s.kind, self.local(s)) {
+                    (ExprKind::Str(lit), _) => Some(Linear::Const(lit.chars().count() as i128)),
+                    (_, Some(id)) => Some(Linear::Single(Atom::CharLen(id), 0)),
+                    _ => None,
+                };
+                let upper = match (&s.kind, av(2).iv().hi) {
+                    (ExprKind::Str(lit), Some(h)) if (h as i128) <= lit.chars().count() as i128 => true,
+                    _ => match (self.eval_linear(b, env), chars.and_then(|c| c.add(Linear::Const(1)))) {
+                        (Some(lb), Some(lc)) => self.prove_linear_lt(lb, lc, env),
+                        _ => false,
+                    },
+                };
+                if !upper {
+                    miss.push(format!("{} <= str::char_len({})", s_of(b), s_of(s)));
+                }
+                miss
+            }
+            DomainKind::Separator => {
+                let sep = unwrap_trivial(args[1]);
+                let ok = match (&sep.kind, self.local(sep)) {
+                    (ExprKind::Str(lit), _) => !lit.is_empty(),
+                    (_, Some(id)) => env.is_neq_zero(Atom::Len(id)) || self.prove_linear_pos(Linear::Single(Atom::Len(id), 0), env),
+                    _ => false,
+                };
+                if ok {
+                    vec![]
+                } else {
+                    vec![format!("len({}) > 0", s_of(sep))]
+                }
+            }
+            _ => {
+                let n = args[1];
+                let mut miss = Vec::new();
+                if !self.prove_nonneg(n, &av(1), env) {
+                    miss.push(format!("0 <= {}", s_of(n)));
+                }
+                let below = av(1).iv().hi.is_some_and(|h| h <= 63) || self.eval_linear(n, env).is_some_and(|l| self.prove_linear_lt(l, Linear::Const(64), env));
+                if !below {
+                    miss.push(format!("{} < 64", s_of(n)));
+                }
+                miss
+            }
+        };
+        self.note_site(site, kind, 0, missing.is_empty());
+        if missing.is_empty() {
+            return;
+        }
+        let call = match module {
+            Some(m) => format!("{m}::{name}"),
+            None => name.to_string(),
+        };
+        let miss = missing.join(" and ");
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!("Cannot prove that `{call}` does not trap inside `total fn {}` (missing `{miss}`).", self.cur_fn_name),
+            )
+            .with_hint(format!("Add a guard (`if {miss} {{ ... }}`), lift `requires {miss}` into the signature, or drop `total`.")),
         );
     }
 

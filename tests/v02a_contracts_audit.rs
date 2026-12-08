@@ -1495,6 +1495,240 @@ fn main() -> Unit ! Console {
     assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "{}", stderr(&o));
 }
 
+const RC2_VERIFY_PROVED: &str = "\
+total fn set_arr(xs0: Array[Int], i: Int) -> Array[Int]
+  requires 0 <= i and i < len(xs0)
+{
+  var xs = xs0
+  xs[i] = 5
+  xs
+}
+
+total fn add_arr(xs0: Array[Int], i: Int) -> Array[Int]
+  requires 0 <= i and i < len(xs0)
+{
+  var xs = xs0
+  xs[i] += 1
+  xs
+}
+
+total fn add_dict(m0: Dict[String, Int], k: String) -> Dict[String, Int]
+  requires m0.contains(k)
+{
+  var m = m0
+  m[k] += 1
+  m
+}
+
+total fn dot_method(a: Array[Float], b: Array[Float]) -> Float
+  requires len(a) == len(b)
+{
+  a.dot(b)
+}
+
+total fn dot_pipe(a: Array[Float], b: Array[Float]) -> Float
+  requires len(a) == len(b)
+{
+  a |> array::dot(_, b)
+}
+
+total fn pipe_quot(x: Int, y: Int) -> Int
+  requires y != 0
+{
+  x |> int::quot(_, y)
+}
+
+total fn idx_method(xs: Array[Int], i: Int) -> Int
+  requires 0 <= i and i < len(xs)
+{
+  index(xs, i)
+}
+
+total fn proved_assert(x: Int) -> Int
+  requires x > 0
+{
+  assert x > 0
+  x
+}
+
+total fn countdown(n: Int) -> Int
+  requires n >= 0
+  decreases n
+{
+  if n == 0 { 0 } else { countdown(n - 1) }
+}
+
+fn main() -> Unit ! Console {
+  println(show(set_arr([1, 2], 1)))
+  println(show(add_arr([1, 2], 0)))
+  println(show(add_dict([\"a\": 1], \"a\")))
+  println(show(dot_method([1.0, 2.0], [3.0, 4.0])))
+  println(show(dot_pipe([1.0, 2.0], [3.0, 4.0])))
+  println(show(pipe_quot(7, 2)))
+  println(show(idx_method([4, 5], 1)))
+  println(show(proved_assert(3)))
+  println(show(countdown(3)))
+}
+";
+
+const RC2_VERIFY_PROVED_OUT: &str = "[1, 5]\n[2, 2]\n[\"a\": 2]\n11.0\n11.0\n3\n5\n3\n0\n";
+
+/// `(proved)` contract checks (of any kind) in functions lowered from `origin`.
+fn proved_checks(p: &ker::core_ir::Program, origin: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in p.functions.iter().filter(|f| f.origin.as_deref() == Some(origin)) {
+        let mut stack = vec![&f.body];
+        while let Some(e) = stack.pop() {
+            match e {
+                ker::core_ir::IrExpr::Let { rhs, body, .. } => {
+                    if let ker::core_ir::IrRhs::ContractCheck { proved: true, message, .. } = rhs {
+                        out.push(message.clone());
+                    }
+                    if let ker::core_ir::IrRhs::Expr(inner) | ker::core_ir::IrRhs::Loop { body: inner, .. } = rhs {
+                        stack.push(inner);
+                    }
+                    stack.push(body);
+                }
+                ker::core_ir::IrExpr::Switch { arms, default, .. } => {
+                    stack.extend(arms.iter().map(|a| &a.body));
+                    if let Some(d) = default {
+                        stack.push(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn rc2_h4_verify_proved_guards_assignments_methods_pipes_index_assert_and_decreases() {
+    let c = check(RC2_VERIFY_PROVED);
+    assert!(c.ok(), "{}", c.render());
+    let p = ker::lower::lower_program_with(&c, false, true).expect("lower verify-proved");
+    // Domain obligations: the assignment targets (`xs[i] = v`, `xs[i] += 1`,
+    // `m[k] += 1`), dot/pipe calls that used to return before the check,
+    // and a direct `index(xs, i)` call.
+    for (f, n) in [("set_arr", 2), ("add_arr", 2), ("add_dict", 1), ("dot_method", 1), ("dot_pipe", 1), ("pipe_quot", 1), ("idx_method", 2)] {
+        assert_eq!(domain_checks(&p, Some(f)), n, "{f}:\n{p}");
+    }
+    // A proved `assert` and a proved `decreases` measure are `(proved)`
+    // checks too, so a wrong proof is blamed on the prover.
+    assert!(!proved_checks(&p, "proved_assert").is_empty(), "{p}");
+    assert!(proved_checks(&p, "countdown").iter().any(|m| m.contains("decreases") || m.contains("measure")), "{:?}\n{p}", proved_checks(&p, "countdown"));
+    // Default lowering still adds none of them.
+    let d = ker::lower::lower_program_with(&c, false, false).expect("lower default");
+    assert_eq!(domain_checks(&d, None), 0);
+    for f in ["proved_assert", "countdown"] {
+        assert!(proved_checks(&d, f).is_empty(), "{f}");
+    }
+    // The guarded program runs on the evaluator...
+    let mut host = ker::eval::CaptureHost::default();
+    ker::eval::run_main_with(&p, &mut host).unwrap_or_else(|e| panic!("trap: {}", e));
+    assert_eq!(host.stdout, RC2_VERIFY_PROVED_OUT);
+    let dir = TempDir::new("rc2-vp");
+    dir.write("p.ker", RC2_VERIFY_PROVED);
+    let o = ker_in(&dir.0, &["run", "--eval", "--contracts=verify-proved", "p.ker"]);
+    assert_eq!((code(&o), stdout(&o)), (0, RC2_VERIFY_PROVED_OUT.to_string()), "{}", stderr(&o));
+    // ...and natively, with every check present in the generated C.
+    let o = ker_in(&dir.0, &["build", "--keep-c", "--contracts=verify-proved", "-o", "vp", "p.ker"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let csrc = std::fs::read_to_string(dir.0.join("vp.c")).expect("kept C");
+    let in_c = csrc.matches("statically proved, so the prover is unsound").count();
+    assert!(in_c >= 11, "expected the 10 domain checks and the assert in the C, found {in_c}");
+    let run = Command::new(dir.0.join("vp")).output().expect("run native");
+    assert_eq!((code(&run), stdout(&run)), (0, RC2_VERIFY_PROVED_OUT.to_string()), "{}", stderr(&run));
+}
+
+#[test]
+fn rc2_m_total_fn_proves_slice_split_and_shift_domains() {
+    let rejected = [
+        ("sl", "total fn sl(s: String, a: Int, b: Int) -> String {\n  str::slice(s, a, b)\n}\n"),
+        ("sp", "total fn sp(s: String, sep: String) -> Array[String] {\n  str::split(s, sep)\n}\n"),
+        ("shl", "total fn shl(x: Int, n: Int) -> Int {\n  bit_shl(x, n)\n}\n"),
+        ("shr", "total fn shr(x: Int, n: Int) -> Int {\n  bit_shr(x, n)\n}\n"),
+        ("shl_pipe", "total fn shl_pipe(x: Int, n: Int) -> Int {\n  x |> bit_shl(_, n)\n}\n"),
+        // `len` counts UTF-8 bytes, `slice` takes char indices.
+        ("bytes", "total fn bytes(s: String, b: Int) -> String\n  requires 0 <= b and b <= len(s)\n{\n  str::slice(s, 0, b)\n}\n"),
+        ("neg_shift", "total fn neg_shift(x: Int) -> Int {\n  bit_shl(x, 64)\n}\n"),
+        ("empty_sep", "total fn empty_sep(s: String) -> Array[String] {\n  str::split(s, \"\")\n}\n"),
+    ];
+    for (name, src) in rejected {
+        let c = check(src);
+        assert!(error_codes(&c).contains(&"E_TOTAL_OBLIGATION".to_string()), "{name} must be rejected:\n{}", c.render());
+    }
+    let accepted = "\
+total fn ok_sp(s: String) -> Array[String] {
+  str::split(s, \",\")
+}
+
+total fn ok_sp2(s: String, sep: String) -> Array[String]
+  requires len(sep) > 0
+{
+  str::split(s, sep)
+}
+
+total fn ok_shl(x: Int) -> Int {
+  bit_shl(x, 3) + bit_shr(x, 63)
+}
+
+total fn ok_shl2(x: Int, n: Int) -> Int {
+  if 0 <= n and n < 64 { bit_shl(x, n) } else { 0 }
+}
+
+total fn ok_sl(s: String, a: Int, b: Int) -> String {
+  let n = str::char_len(s)
+  if 0 <= a and a <= b and b <= n { str::slice(s, a, b) } else { \"\" }
+}
+
+total fn ok_sl2(s: String, a: Int, b: Int) -> String {
+  if 0 <= a and a <= b and b <= s.char_len() { str::slice(s, a, b) } else { \"\" }
+}
+
+total fn ok_sl3() -> String {
+  str::slice(\"h\u{e9}llo\", 1, 5)
+}
+
+total fn ok_sl4(s: String) -> String {
+  str::slice(s, 0, str::char_len(s))
+}
+
+fn main() -> Unit ! Console {
+  println(\"{ok_sp(\"a,b\")} {ok_sp2(\"a-b\", \"-\")} {ok_shl(8)} {ok_shl2(1, 4)} {ok_sl(\"abc\", 1, 3)} {ok_sl2(\"abc\", 0, 9)} {ok_sl3()} {ok_sl4(\"xy\")}\")
+}
+";
+    let c = check(accepted);
+    assert!(c.ok(), "{}", c.render());
+    let dir = TempDir::new("rc2-total-domain");
+    dir.write("p.ker", accepted);
+    let o = ker_in(&dir.0, &["run", "--contracts=verify-proved", "p.ker"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "[\"a\", \"b\"] [\"a\", \"b\"] 64 16 bc  \u{e9}llo xy\n");
+    // A plain `fn` keeps the run-time trap and is not rejected.
+    let plain = check("fn sl(s: String, a: Int, b: Int) -> String {\n  str::slice(s, a, b)\n}\n");
+    assert!(plain.ok(), "{}", plain.render());
+}
+
+/// Forge every recorded proof: each new guard then fires as a prover bug.
+#[test]
+fn rc2_h4_forged_proofs_on_new_guards_blame_the_prover() {
+    for (call, f) in [("set_arr([1], 3)", "set_arr"), ("add_dict([\"a\": 1], \"b\")", "add_dict"), ("idx_method([1], 4)", "idx_method"), ("pipe_quot(1, 0)", "pipe_quot")] {
+        let src = RC2_VERIFY_PROVED.replace("total fn", "fn").replace("  requires 0 <= i and i < len(xs0)\n", "").replace("  requires 0 <= i and i < len(xs)\n", "").replace("  requires m0.contains(k)\n", "").replace("  requires y != 0\n", "");
+        let main_at = src.find("fn main()").unwrap();
+        let src = format!("{}fn main() -> Unit ! Console {{\n  println(show({call}))\n}}\n", &src[..main_at]);
+        let mut c = check(&src);
+        assert!(c.ok(), "{}", c.render());
+        for s in c.obligations.sites.iter_mut() {
+            s.proved = true;
+        }
+        let forged = ker::lower::lower_program_with(&c, false, true).expect("lower");
+        assert!(domain_checks(&forged, Some(f)) >= 1, "{f}");
+        let e = ker::eval::run_main_with(&forged, &mut ker::eval::CaptureHost::default()).expect_err("traps");
+        assert_eq!(e.code, "E_PROVER_SOUNDNESS_BUG", "{f}: {}", e);
+    }
+}
+
 #[test]
 fn verify_proved_domain_check_fires_as_prover_soundness_bug_when_the_proof_is_wrong() {
     // Forge the prover's record (as a prover bug would): mark the plain

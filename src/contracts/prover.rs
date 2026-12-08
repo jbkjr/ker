@@ -668,11 +668,40 @@ impl<'r> Prover<'r> {
         }
     }
 
+    /// `str::char_len(x)` / `x.char_len()`: `x`.
+    fn char_len_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
+        let (callee, args) = e.call_parts()?;
+        let is_char_len = |b: &crate::resolve::BuiltinId| {
+            let bi = &self.r.builtins[b.index()];
+            bi.module == Some("str") && bi.name == "char_len"
+        };
+        if let Some(crate::infer::DotCall::Fn(ValueRef::Builtin(b))) = self.typed.dot_calls.get(&e.id) {
+            if let (true, ExprKind::Field(base, _, _), true) = (is_char_len(b), &callee.kind, args.is_empty()) {
+                return Some(base);
+            }
+            return None;
+        }
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Builtin(b))) if is_char_len(b) && args.len() == 1 => Some(args[0]),
+            _ => None,
+        }
+    }
+
     /// Extract a linear integer expression over [`Atom`]s, if representable.
     pub(super) fn eval_linear(&self, e: &Expr, env: &Env) -> Option<Linear> {
         let e = unwrap_trivial(e);
         if env.edges.keys().any(|(u, v)| *u == Atom::Expr(e.id) || *v == Atom::Expr(e.id)) {
             return Some(Linear::Single(Atom::Expr(e.id), 0));
+        }
+        if let Some(target) = self.char_len_target(e) {
+            let target = unwrap_trivial(target);
+            if let Some(id) = self.local(target) {
+                return Some(Linear::Single(Atom::CharLen(id), 0));
+            }
+            if let ExprKind::Str(s) = &target.kind {
+                return Some(Linear::Const(s.chars().count() as i128));
+            }
+            return None;
         }
         if let Some(target) = self.len_target(e) {
             let target = unwrap_trivial(target);
@@ -1093,6 +1122,8 @@ impl<'r> Prover<'r> {
             Atom::Zero => true,
             Atom::Local(id) => !mut_val.contains(&id),
             Atom::Len(id) => !mut_len.contains(&id),
+            // Any assignment to a `String` local changes its `char_len`.
+            Atom::CharLen(id) => !mut_val.contains(&id) && !mut_len.contains(&id),
             Atom::Expr(_) => false,
         };
         let first_var_in_pat = |p: &Pat| -> Option<NodeId> {
@@ -1222,11 +1253,11 @@ impl<'r> Prover<'r> {
             let mut_set: HashSet<NodeId> = outer_mut.iter().copied().collect();
             let is_outer_atom = |a: Atom| match a {
                 Atom::Zero => true,
-                Atom::Local(id) | Atom::Len(id) => outer_set.contains(&id),
+                Atom::Local(id) | Atom::Len(id) | Atom::CharLen(id) => outer_set.contains(&id),
                 Atom::Expr(_) => false,
             };
             let touches_mut = |a: Atom| match a {
-                Atom::Local(id) | Atom::Len(id) => mut_set.contains(&id),
+                Atom::Local(id) | Atom::Len(id) | Atom::CharLen(id) => mut_set.contains(&id),
                 _ => false,
             };
             for (&(u, w), &wt) in &env.edges {
@@ -1529,7 +1560,7 @@ impl<'r> Prover<'r> {
                 _ => AV::Top,
             },
             ExprKind::Binary(BinOp::Pipe, ..) | ExprKind::Call(..) => {
-                let (callee, args) = e.call_parts().unwrap();
+                let (callee, args) = self.call_args(e);
                 self.call(e, callee, &args, env)
             }
             ExprKind::Binary(op, a, b) => {
@@ -2053,6 +2084,20 @@ impl<'r> Prover<'r> {
         AV::Top
     }
 
+    /// The callee and arguments of a call or pipe. A placeholder pipe
+    /// (`x |> f(_, y)`) passes `x` in the placeholder's position (Neon H4:
+    /// `call_parts` would prepend it, so `int::quot`/`array::dot` behind a
+    /// placeholder pipe recorded no obligation at all).
+    fn call_args(&self, e: &'r Expr) -> (&'r Expr, Vec<&'r Expr>) {
+        if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
+            if let (true, ExprKind::Call(f, args)) = (self.r.pipe_placeholders.contains(&e.id), &rhs.kind) {
+                let all = args.iter().map(|a| if matches!(a.kind, ExprKind::Placeholder) { &**lhs } else { a }).collect();
+                return (f, all);
+            }
+        }
+        e.call_parts().unwrap()
+    }
+
     pub(super) fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], env: &mut Env) -> AV {
         // Resolve receiver dot-calls (`x.foo(a, b)`) into `(target, all_args)` first.
         let mut all_args: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
@@ -2125,6 +2170,7 @@ impl<'r> Prover<'r> {
         match target {
             Some(ValueRef::Builtin(b)) => {
                 let (name, module) = (self.r.builtins[b.index()].name, self.r.builtins[b.index()].module);
+                self.check_builtin_domain(e.id, e.span, module, name, &all_args, &vals, env);
                 if module == Some("int") && matches!(name, "quot" | "rem") && all_args.len() == 2 {
                     let op_lbl = if name == "quot" { "int::quot" } else { "int::rem" };
                     self.check_nonzero_divisor(e.id, e.span, op_lbl, all_args[1], &vals[1], env);

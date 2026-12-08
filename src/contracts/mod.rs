@@ -73,6 +73,12 @@ pub enum DomainKind {
     CalleeRequires,
     /// An `assert`.
     Assert,
+    /// `str::slice(s, a, b)` (`0 <= a <= b <= str::char_len(s)`).
+    StrSlice,
+    /// `str::split(s, sep)` (`sep` non-empty).
+    Separator,
+    /// `bit_shl(x, n)` / `bit_shr(x, n)` (`0 <= n < 64`).
+    ShiftAmount,
 }
 
 impl DomainKind {
@@ -84,6 +90,9 @@ impl DomainKind {
             DomainKind::DotLength => "dot-length",
             DomainKind::CalleeRequires => "callee-requires",
             DomainKind::Assert => "assert",
+            DomainKind::StrSlice => "str-slice",
+            DomainKind::Separator => "separator",
+            DomainKind::ShiftAmount => "shift-amount",
         }
     }
 }
@@ -116,14 +125,18 @@ pub struct ObligationReport {
 }
 
 impl ObligationReport {
-    /// Statically proved reads and operations that `--contracts=verify-proved`
-    /// re-checks at run time: index and key reads (`sub == 0`), divisors and
-    /// `array::dot` lengths, by expression.
-    pub fn proved_domain_checks(&self) -> HashMap<NodeId, DomainKind> {
+    /// Statically proved obligations that `--contracts=verify-proved`
+    /// re-checks at run time, by `(expression, sub)`: index and key reads
+    /// (`sub == 0`) and assignment-target indices (`sub == 1 + segment`,
+    /// `xs[i] = v`, `d[k] += v`, ...), divisors, `array::dot` lengths and
+    /// `assert`s. (A proved callee `requires` is re-checked in the callee,
+    /// whose contract is then `Proved`; a proved `decreases` measure is
+    /// marked from its contract report.)
+    pub fn proved_domain_checks(&self) -> HashMap<(NodeId, u32), DomainKind> {
         self.sites
             .iter()
-            .filter(|s| s.proved && s.sub == 0 && matches!(s.kind, DomainKind::ArrayIndex | DomainKind::KeyIndex | DomainKind::Divisor | DomainKind::DotLength))
-            .map(|s| (s.node, s.kind))
+            .filter(|s| s.proved && matches!(s.kind, DomainKind::ArrayIndex | DomainKind::KeyIndex | DomainKind::Divisor | DomainKind::DotLength | DomainKind::Assert))
+            .map(|s| ((s.node, s.sub), s.kind))
             .collect()
     }
 

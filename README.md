@@ -39,7 +39,7 @@ Other commands:
 | `ker fmt [--check\|--write] FILE` | Canonical formatting. |
 | `ker graph FILE`, `ker ir FILE` | Dependency graph; the intermediate representation. |
 
-Exit codes: 0 success, 1 errors or failed tests, 2 usage or I/O error, 3 runtime trap in the interpreter (native executables exit 1 on a trap).
+Exit codes: 0 success, 1 errors or failed tests, 2 usage or I/O error, 3 runtime trap (interpreter and native executables alike).
 
 Start with [TUTORIAL.md](TUTORIAL.md) for the language itself.
 
@@ -57,9 +57,9 @@ All nine pass `ker check`, `ker fmt --check` and `ker test`.
 | `05_reverse_fbip.ker` | List reversal that reuses every cell in place | 2 | exit 0 | same output |
 | `06_typed_hole_demo.ker` | A typed hole; run `ker check --json` on it | 0 | exit 1 (no `main`, by design) | — |
 | `07_security_audit.ker` | Capabilities, a sandboxed file-system handler, `ker audit` | 1 | exit 0 | same output |
-| `08_reverse_ad_ml.ker` | Reverse-mode differentiation (backpropagation) as an effect handler; fits a line | 2 | exit 0 | not supported (see below) |
+| `08_reverse_ad_ml.ker` | Reverse-mode differentiation (backpropagation) as an effect handler; fits a line | 2 | exit 0 | same output |
 
-"Same output" means `ker run --native-only` printed byte-for-byte the same stdout as the interpreter. The native backend supports handlers whose continuation is resumed at most once in tail position or never. Examples 03 and 08 resume a continuation more than once or in non-tail position, so `--native-only` stops with `E_NATIVE_UNSUPPORTED`; plain `--native` falls back to the interpreter.
+"Same output" means `ker run --native-only` printed byte-for-byte the same stdout as the interpreter. The native backend does not support multi-shot handlers (a continuation resumed more than once). Example 03's `flip` clause is one, so `--native` and `--native-only` stop with `E_NATIVE_UNSUPPORTED`; run it with the interpreter (the default), or pass `--native --allow-eval-fallback` to fall back to the interpreter explicitly.
 
 ## Benchmarks
 
@@ -114,7 +114,7 @@ The first line is taken while the reversed list is still in use (640,000 bytes l
 ## Security and testing
 
 - **Effects are checked.** Functions are pure unless their signature lists effects. Tests must be hermetic: a `test` that uses `Rand`, `Clock` or `FS` without a handler is rejected at compile time. Contracts (`requires`, `ensures`, `assert`) must be pure.
-- **Arithmetic is checked.** Integer overflow and division by zero stop the program with an error instead of wrapping, and array access is bounds-checked. Under the interpreter this is exit code 3; native executables currently exit with 1. `/` is not defined on `Int`; use `quot` and `rem`.
+- **Arithmetic is checked.** Integer overflow and division by zero stop the program with an error instead of wrapping, and array access is bounds-checked. This is exit code 3 under the interpreter and in native executables, and no `finally` clause runs. `/` is not defined on `Int`; use `quot` and `rem`.
 - **The generated C is checked with sanitizers.** `--asan` builds with `-fsanitize=address,undefined`; the test suite runs examples 01, 02, 05 and 07 that way and requires identical output.
 - **No external crates.** `Cargo.toml` has no dependencies.
 - **Tests.** `cargo test` runs 196 tests, all passing, with zero compiler warnings:

@@ -52,20 +52,30 @@ pub struct ClosureValue<'p> {
     pub captures: Vec<Value<'p>>,
 }
 
-fn first_unequal(a: &Value, b: &Value, total: bool) -> Option<Option<Ordering>> {
-    match compare(a, b, total) {
+/// How deeply values may nest (counting only the levels that compare,
+/// `Show` and key ordering recurse into; the last constructor field is a
+/// loop) before those operations trap `stack overflow` instead of
+/// overflowing the evaluator's host stack (Fable Medium).
+pub const MAX_VALUE_DEPTH: usize = 100_000;
+
+/// A value nested deeper than [`MAX_VALUE_DEPTH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooDeep;
+
+fn first_unequal(a: &Value, b: &Value, total: bool, depth: usize) -> Result<Option<Option<Ordering>>, TooDeep> {
+    Ok(match compare_at(a, b, total, depth + 1)? {
         Some(Ordering::Equal) => None,
         other => Some(other),
-    }
+    })
 }
 
-fn compare_seq(xs: &[Value], ys: &[Value], total: bool) -> Option<Ordering> {
+fn compare_seq(xs: &[Value], ys: &[Value], total: bool, depth: usize) -> Result<Option<Ordering>, TooDeep> {
     for (x, y) in xs.iter().zip(ys) {
-        if let Some(o) = first_unequal(x, y, total) {
-            return o;
+        if let Some(o) = first_unequal(x, y, total, depth)? {
+            return Ok(o);
         }
     }
-    Some(xs.len().cmp(&ys.len()))
+    Ok(Some(xs.len().cmp(&ys.len())))
 }
 
 /// Structural comparison (DESIGN.md §6.3.2). Numbers numerically,
@@ -74,46 +84,59 @@ fn compare_seq(xs: &[Value], ys: &[Value], total: bool) -> Option<Ordering> {
 /// labels. Law Zero (Tool-of-Thought v0.2a): Floats compare by the same
 /// NumPy total order as `cmp` (`-0.0 == 0.0`, every `NaN` equals every
 /// `NaN` and sorts last), so `==`/`<` agree with `Ord::cmp`. Functions and
-/// continuations are unordered (`None`).
+/// continuations are unordered (`None`). Values nested past
+/// [`MAX_VALUE_DEPTH`] compare as unordered; [`compare_checked`] reports them.
 pub fn compare(a: &Value, b: &Value, total: bool) -> Option<Ordering> {
+    compare_checked(a, b, total).unwrap_or(None)
+}
+
+/// [`compare`], failing on values nested past [`MAX_VALUE_DEPTH`].
+pub fn compare_checked(a: &Value, b: &Value, total: bool) -> Result<Option<Ordering>, TooDeep> {
+    compare_at(a, b, total, 0)
+}
+
+fn compare_at(a: &Value, b: &Value, total: bool, depth: usize) -> Result<Option<Ordering>, TooDeep> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
+    }
     let (mut a, mut b) = (a, b);
     loop {
         match (a, b) {
-            (Value::Int(x), Value::Int(y)) => return Some(x.cmp(y)),
-            (Value::Float(x), Value::Float(y)) => return Some(numpy_cmp(*x, *y)),
-            (Value::U64(x), Value::U64(y)) => return Some(x.cmp(y)),
-            (Value::F32(x), Value::F32(y)) => return Some(numpy_cmp(*x as f64, *y as f64)),
-            (Value::Bool(x), Value::Bool(y)) => return Some(x.cmp(y)),
-            (Value::Unit, Value::Unit) => return Some(Ordering::Equal),
-            (Value::Str(x), Value::Str(y)) => return Some(x.as_bytes().cmp(y.as_bytes())),
-            (Value::Tuple(xs), Value::Tuple(ys)) => return compare_seq(xs, ys, total),
-            (Value::Array(xs), Value::Array(ys)) => return compare_seq(xs, ys, total),
+            (Value::Int(x), Value::Int(y)) => return Ok(Some(x.cmp(y))),
+            (Value::Float(x), Value::Float(y)) => return Ok(Some(numpy_cmp(*x, *y))),
+            (Value::U64(x), Value::U64(y)) => return Ok(Some(x.cmp(y))),
+            (Value::F32(x), Value::F32(y)) => return Ok(Some(numpy_cmp(*x as f64, *y as f64))),
+            (Value::Bool(x), Value::Bool(y)) => return Ok(Some(x.cmp(y))),
+            (Value::Unit, Value::Unit) => return Ok(Some(Ordering::Equal)),
+            (Value::Str(x), Value::Str(y)) => return Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
+            (Value::Tuple(xs), Value::Tuple(ys)) => return compare_seq(xs, ys, total, depth),
+            (Value::Array(xs), Value::Array(ys)) => return compare_seq(xs, ys, total, depth),
             (Value::Record(xs), Value::Record(ys)) => {
                 for ((_, x), (_, y)) in xs.iter().zip(ys.iter()) {
-                    if let Some(o) = first_unequal(x, y, total) {
-                        return o;
+                    if let Some(o) = first_unequal(x, y, total, depth)? {
+                        return Ok(o);
                     }
                 }
-                return Some(xs.len().cmp(&ys.len()));
+                return Ok(Some(xs.len().cmp(&ys.len())));
             }
             (Value::Ctor(_, t1, f1), Value::Ctor(_, t2, f2)) => {
                 if t1 != t2 {
-                    return Some(t1.cmp(t2));
+                    return Ok(Some(t1.cmp(t2)));
                 }
                 let n = f1.len();
                 if n == 0 || f2.len() != n {
-                    return compare_seq(f1, f2, total);
+                    return compare_seq(f1, f2, total, depth);
                 }
                 for i in 0..n - 1 {
-                    if let Some(o) = first_unequal(&f1[i], &f2[i], total) {
-                        return o;
+                    if let Some(o) = first_unequal(&f1[i], &f2[i], total, depth)? {
+                        return Ok(o);
                     }
                 }
                 // Loop on the last field instead of recursing (long lists).
                 a = &f1[n - 1];
                 b = &f2[n - 1];
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     }
 }
@@ -163,43 +186,58 @@ pub fn numpy_cmp(x: f64, y: f64) -> Ordering {
 /// numbers except that `-0.0 == 0.0` and `NaN` (any payload) equals itself
 /// and sorts after everything; structural elsewhere.
 pub fn key_cmp(a: &Value, b: &Value) -> Ordering {
+    key_cmp_checked(a, b).unwrap_or(Ordering::Equal)
+}
+
+/// [`key_cmp`], failing on values nested past [`MAX_VALUE_DEPTH`].
+pub fn key_cmp_checked(a: &Value, b: &Value) -> Result<Ordering, TooDeep> {
+    key_cmp_at(a, b, 0)
+}
+
+fn key_cmp_at(a: &Value, b: &Value, depth: usize) -> Result<Ordering, TooDeep> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
+    }
     let f = numpy_cmp;
-    match (a, b) {
-        (Value::Float(x), Value::Float(y)) => f(*x, *y),
-        (Value::F32(x), Value::F32(y)) => f(*x as f64, *y as f64),
-        (Value::Tuple(xs), Value::Tuple(ys)) | (Value::Ctor(_, _, xs), Value::Ctor(_, _, ys)) => {
-            if let (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) = (a, b) {
-                if t1 != t2 {
-                    return t1.cmp(t2);
-                }
+    let seq = |xs: &[Value], ys: &[Value]| -> Result<Ordering, TooDeep> {
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            let o = key_cmp_at(x, y, depth + 1)?;
+            if o != Ordering::Equal {
+                return Ok(o);
             }
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let o = key_cmp(x, y);
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            xs.len().cmp(&ys.len())
         }
-        (Value::Array(xs), Value::Array(ys)) => {
-            for (x, y) in xs.iter().zip(ys.iter()) {
-                let o = key_cmp(x, y);
+        Ok(xs.len().cmp(&ys.len()))
+    };
+    let (mut a, mut b) = (a, b);
+    loop {
+        return match (a, b) {
+            (Value::Float(x), Value::Float(y)) => Ok(f(*x, *y)),
+            (Value::F32(x), Value::F32(y)) => Ok(f(*x as f64, *y as f64)),
+            (Value::Ctor(_, t1, _), Value::Ctor(_, t2, _)) if t1 != t2 => Ok(t1.cmp(t2)),
+            (Value::Ctor(_, _, xs), Value::Ctor(_, _, ys)) if !xs.is_empty() && xs.len() == ys.len() => {
+                let n = xs.len();
+                let o = seq(&xs[..n - 1], &ys[..n - 1])?;
                 if o != Ordering::Equal {
-                    return o;
+                    return Ok(o);
                 }
+                // Loop on the last field instead of recursing (long lists).
+                a = &xs[n - 1];
+                b = &ys[n - 1];
+                continue;
             }
-            xs.len().cmp(&ys.len())
-        }
-        (Value::Record(xs), Value::Record(ys)) => {
-            for ((_, x), (_, y)) in xs.iter().zip(ys.iter()) {
-                let o = key_cmp(x, y);
-                if o != Ordering::Equal {
-                    return o;
+            (Value::Tuple(xs), Value::Tuple(ys)) | (Value::Ctor(_, _, xs), Value::Ctor(_, _, ys)) => seq(xs, ys),
+            (Value::Array(xs), Value::Array(ys)) => seq(xs, ys),
+            (Value::Record(xs), Value::Record(ys)) => {
+                for ((_, x), (_, y)) in xs.iter().zip(ys.iter()) {
+                    let o = key_cmp_at(x, y, depth + 1)?;
+                    if o != Ordering::Equal {
+                        return Ok(o);
+                    }
                 }
+                Ok(xs.len().cmp(&ys.len()))
             }
-            xs.len().cmp(&ys.len())
-        }
-        _ => compare(a, b, true).unwrap_or(Ordering::Equal),
+            _ => Ok(compare_at(a, b, true, depth)?.unwrap_or(Ordering::Equal)),
+        };
     }
 }
 

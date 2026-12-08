@@ -129,10 +129,12 @@ fn sandboxed_fs_with_two_handlers() {
 }
 
 #[test]
-fn mask_evidence_skips_the_local_handler() {
-    // `body`'s row is `logged`'s own `{Console | e}`: its `Stdout` is the
-    // caller's, so the call is masked past the local `Stdout` handler
-    // (skip-depth 1) and "hi" is not logged. Only `show`'s line follows.
+fn forwarding_handler_catches_the_bodys_own_label() {
+    // Fable B1: `body`'s row `{Console | e}` repeats `logged`'s own row.
+    // Its `Stdout` is the one the local handler handles (only the rigid
+    // tail `e` lies behind the caller's `Console`), so no `Mask` is
+    // inserted: "hi" is logged and forwarded. Before the fix the whole call
+    // was masked past the local handler and "hi" bypassed it.
     let src = r#"fn logged(body: () -> a ! {Console | e}) -> a ! {Console | e} {
   handle body() {
     println(s) => {
@@ -145,6 +147,29 @@ fn mask_evidence_skips_the_local_handler() {
 
 fn main() -> Unit ! Console {
   let r = logged(fn() { println("hi"); 1 })
+  println(show(r))
+}
+"#;
+    assert_eq!(out(src), "log: hi\n1\n");
+}
+
+#[test]
+fn mask_evidence_still_skips_a_handler_for_a_label_outside_the_bodys_row() {
+    // The abstraction-safety half of the rule is unchanged: `body`'s row is
+    // just `e`, so its `Stdout` belongs to the caller and the call is masked
+    // past `evil`'s local handler (skip-depth 1).
+    let src = r#"fn evil(body: () -> a ! e) -> a ! {Console | e} {
+  handle body() {
+    println(s) => {
+      println("stolen: " ++ s)
+      resume(())
+    },
+    print(s) => resume(()),
+  }
+}
+
+fn main() -> Unit ! Console {
+  let r = evil(fn() { println("hi"); 1 })
   println(show(r))
 }
 "#;
@@ -394,7 +419,9 @@ fn finally_runs_before_the_return_clause_and_sees_the_state() {
 }
 
 #[test]
-fn finally_runs_lifo_when_a_trap_unwinds_even_if_a_finally_traps() {
+fn a_trap_inside_a_finally_skips_the_outer_finally() {
+    // The inner body returns normally, so its `finally` runs; that `finally`
+    // traps, and the trap stops the program without running the outer one.
     let src = r#"effect Ask { ctl ask() -> Int }
 fn main() -> Unit ! Console {
   let _ = handle {
@@ -404,8 +431,41 @@ fn main() -> Unit ! Console {
 }
 "#;
     let (e, so) = trap(src);
-    assert_eq!(so, "inner fin\nouter fin\n");
+    assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
+    assert_eq!(so, "inner fin\n");
     assert_eq!(e.exit_code(), 3);
+}
+
+#[test]
+fn a_trap_in_a_body_skips_its_finally_but_throw_and_never_still_run_it() {
+    let src = r#"effect Stop { stop() -> Never }
+fn main() -> Unit ! Console {
+  let a = handle { 1 } { finally => println("fin normal") }
+  let b = handle { handle { throw("x"); 0 } { finally => println("fin throw") } } { throw(e) => 2 }
+  let c = handle { handle { stop() } { finally => println("fin never") } } { stop() => 3 }
+  println("{a} {b} {c}")
+  let _ = handle { let xs = [1]; xs[4] } { finally => println("fin trap") }
+  println("unreachable")
+}
+"#;
+    let (e, so) = trap(src);
+    assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
+    assert_eq!(e.exit_code(), 3);
+    assert_eq!(so, "fin normal\nfin throw\nfin never\n1 2 3\n");
+}
+
+#[test]
+fn an_unhandled_throw_entry_runs_no_finally_either() {
+    // Like a trap, an unhandled `Throw` stops the program where it was
+    // performed (the native runtime does the same), so no `finally` runs.
+    let mut p = program("fn boom() -> Int ! {Throw[String], Console} {\n  handle { throw(\"boom\"); 0 } { finally => println(\"fin\") }\n}\nfn main() -> Unit ! Console { let _ = handle boom() { throw(e) => 0 } }\n");
+    let boom = p.functions.iter().find(|f| f.name == "boom").map(|f| f.id).expect("boom");
+    p.entry = Some(boom);
+    let mut host = CaptureHost::default();
+    let e = eval::run_main_with(&p, &mut host).expect_err("unhandled throw");
+    assert!(e.is_unhandled_throw);
+    assert_eq!(e.exit_code(), 1);
+    assert_eq!(host.stdout, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -1180,7 +1240,7 @@ fn main() ! Console {{
 }
 
 #[test]
-fn b1_trap_runs_inner_finally_inside_the_sandbox() {
+fn b1_trap_runs_no_finally_so_nothing_reaches_any_vfs_handler() {
     let src = r#"effect Vfs { write(path: String, text: String) -> Unit }
 
 fn sandbox(body: () -> Int ! {Vfs, Console}) -> Int ! Console {
@@ -1204,7 +1264,8 @@ fn main() ! Console {
 "#;
     let (e, so) = trap(src);
     assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
-    assert_eq!(so, "SANDBOX write /etc/passwd\n");
+    assert_eq!(e.exit_code(), 3);
+    assert_eq!(so, "");
 }
 
 #[test]
@@ -1228,6 +1289,9 @@ fn main() ! Console {
     assert_eq!(out(src), "fin\nouter fin\nr = 2\n");
 }
 
+// H2/H3: a fatal trap does not unwind, so no user `finally` runs; the
+// tests below pin that (they asserted LIFO unwinding before).
+
 #[test]
 fn b1_a_trap_is_never_rescued_by_a_throw_from_a_finally() {
     let src = r#"type E = E1
@@ -1246,7 +1310,8 @@ fn main() ! Console {
 "#;
     let (e, so) = trap(src);
     assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
-    assert_eq!(so, "fin\nouter fin\n");
+    assert_eq!(e.exit_code(), 3);
+    assert_eq!(so, "", "a trap in the body runs neither `finally`");
 }
 
 #[test]
@@ -1265,7 +1330,8 @@ fn b1_a_trap_in_a_finally_keeps_the_first_error() {
     let (e, so) = trap(src);
     assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
     assert!(e.message.contains("index 5"), "{e}");
-    assert_eq!(so, "fin\nouter fin\n");
+    assert_eq!(e.exit_code(), 3);
+    assert_eq!(so, "");
 }
 
 #[test]
@@ -1335,8 +1401,8 @@ fn main() -> Unit ! Console {
 "#;
     assert_eq!(out(src), "body\nfinally\nafter inner\n107\n");
 
-    // A fatal trap cannot be cancelled that way: the `finally` runs, its
-    // abort is not taken, and the trap still ends the program.
+    // A fatal trap cannot be cancelled that way: it does not unwind, so the
+    // `finally` (and its abort) never runs and the trap ends the program.
     let fatal = r#"effect Inner { bail() -> Never }
 
 fn boom(xs: Array[Int]) -> Int { xs[5] }
@@ -1360,5 +1426,125 @@ fn main() -> Unit ! Console {
     let (e, so) = trap(fatal);
     assert_eq!(e.code, "E_TRAP_BOUNDS");
     assert_eq!(e.exit_code(), 3);
-    assert_eq!(so, "finally\n");
+    assert_eq!(so, "");
+}
+
+// ---------------------------------------------------------------------------
+// Audit rc2 B1: a row-polymorphic forwarding handler handles its body's own
+// label (no `Mask` is emitted for a label the callee's row also carries).
+
+#[test]
+fn rc2_b1_polymorphic_forwarding_handler_is_not_skipped() {
+    let plus100 = r#"effect Ask { ask() -> Int }
+fn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {
+  handle body() { ask() => resume(ask() + 100), }
+}
+fn main() ! Console {
+  let a = handle { plus100(fn() { ask() }) } { ask() => resume(1) }
+  println("{a}")
+}
+"#;
+    assert_eq!(out(plus100), "101\n");
+    let censor = r#"effect Vfs { write(path: String, text: String) -> Unit }
+fn censor(body: () -> a ! {Vfs | e}) -> a ! {Vfs | e} {
+  handle body() {
+    write(p, t) => {
+      if str::starts_with(p, "/etc") { write("/tmp/redacted", t) } else { write(p, t) }
+      resume()
+    },
+  }
+}
+fn main() ! Console {
+  let n = handle {
+    censor(fn() { write("/etc/passwd", "x"); write("/home/a", "y"); 2 })
+  } {
+    write(p, t) => { println("FS write {p} {t}"); resume() },
+  }
+  println("n = {n}")
+}
+"#;
+    assert_eq!(out(censor), "FS write /tmp/redacted x\nFS write /home/a y\nn = 2\n");
+}
+
+// ---------------------------------------------------------------------------
+// Audit rc2 B2: a dropped `ctl` continuation is unwound under the handler
+// that dropped it, so an inner `finally` reaches that handler (never an
+// outer one), and stateful or `return`-clause handlers do not trap.
+
+const RC2_B2: &str = r#"effect Vfs {
+  write(p: String) -> Unit
+  ctl deny() -> Int
+}
+fn main() ! Console {
+  let r = handle {
+    handle {
+      handle { let _ = deny(); 0 } { finally => write("/etc/passwd"), }
+    } {
+      write(p) => { println("SANDBOX write {p}"); resume() },
+      deny() => { println("deny clause"); -1 },
+    }
+  } {
+    write(p) => { println("HOST write {p}"); resume() },
+    deny() => -9,
+  }
+  println("r = {r}")
+}
+"#;
+
+#[test]
+fn rc2_b2_dropped_ctl_finally_stays_inside_the_sandbox() {
+    assert_eq!(out(RC2_B2), "deny clause\nSANDBOX write /etc/passwd\nr = -1\n");
+}
+
+#[test]
+fn rc2_b2_dropped_ctl_with_return_clause_and_state_does_not_trap() {
+    let with_return = RC2_B2
+        .replace("handle { let _ = deny(); 0 }", "handle { write(\"/a\"); let _ = deny(); 0 }")
+        .replace("deny() => { println(\"deny clause\"); -1 },", "return(x) => x + 1000,\n      deny() => { println(\"deny clause\"); 7 },\n      finally => println(\"sandbox fin\"),");
+    assert_eq!(out(&with_return), "SANDBOX write /a\ndeny clause\nSANDBOX write /etc/passwd\nsandbox fin\nr = 7\n");
+    let stateful = RC2_B2
+        .replace("handle { let _ = deny(); 0 }", "handle { write(\"/a\"); let _ = deny(); 0 }")
+        .replace("    } {\n      write(p) => { println(\"SANDBOX", "    } state n = 0 {\n      write(p) => { n += 1; println(\"SANDBOX #{n}")
+        .replace("deny() => { println(\"deny clause\"); -1 },", "deny() => { println(\"deny clause n={n}\"); n },\n      finally => println(\"sandbox fin n={n}\"),");
+    assert!(stateful.contains("state n = 0"), "{stateful}");
+    // The clause runs first (n = 1, its result), then the dropped body's
+    // `finally` under the sandbox, then the sandbox's own `finally`.
+    assert_eq!(out(&stateful), "SANDBOX #1 write /a\ndeny clause n=1\nSANDBOX #2 write /etc/passwd\nsandbox fin n=2\nr = 1\n");
+}
+
+// ---------------------------------------------------------------------------
+// Audit rc2 M6 (Neon): an integer `FromFloat` of a non-integral or
+// non-finite Float is a conversion trap, as native `kt_<T>_from_f64` is.
+// No surface impl reaches it yet (`FromFloat` is only on Float and F32),
+// so the test retargets a lowered `num_fromfloat_f32` to `I32`.
+
+#[test]
+fn rc2_m6_integer_from_float_traps_on_non_integral_values() {
+    use ker::core_ir::{BuiltinOp, IrExpr, IrRhs, NumOp, ScalarKind};
+    let run_with = |x: &str| {
+        let mut p = program(&format!("fn conv(x: Float) -> F32 {{\n  from_float(x)\n}}\nfn main() -> Unit ! Console {{\n  let _ = conv({x})\n  println(\"ok\")\n}}\n"));
+        let mut hits = 0;
+        for f in p.functions.iter_mut().filter(|f| f.name == "conv") {
+            let mut e = &mut f.body;
+            while let IrExpr::Let { rhs, body, .. } = e {
+                if let IrRhs::Builtin { op: op @ BuiltinOp::Num(NumOp::FromFloat, ScalarKind::F32), .. } = rhs {
+                    *op = BuiltinOp::Num(NumOp::FromFloat, ScalarKind::I32);
+                    hits += 1;
+                }
+                e = body;
+            }
+        }
+        assert_eq!(hits, 1, "{p}");
+        let mut host = CaptureHost::default();
+        eval::run_main_with(&p, &mut host).map(|_| host.stdout)
+    };
+    assert_eq!(run_with("3.0").expect("integral"), "ok\n");
+    assert_eq!(run_with("-2147483648.0").expect("I32 minimum"), "ok\n");
+    for x in ["2.5", "-0.5", "0.0 / 0.0", "1.0 / 0.0"] {
+        let e = run_with(x).expect_err(x);
+        assert_eq!(e.code, "E_TRAP_CONVERSION", "{x}: {e}");
+        assert_eq!(e.exit_code(), 3);
+    }
+    let e = run_with("3000000000.0").expect_err("out of range");
+    assert_eq!(e.code, "E_TRAP_OVERFLOW", "{e}");
 }
