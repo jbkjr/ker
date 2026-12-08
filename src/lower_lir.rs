@@ -808,7 +808,7 @@ fn collect_free_locals(mir: &Mir, e: E, bound: &mut BTreeSet<Local>, out: &mut B
                 collect_free_locals(mir, a, bound, out);
             }
         }
-        M::Field(a, _) | M::Break(_, a) | M::Mask(_, a) | M::Dup(_, a) => {
+        M::Field(a, _) | M::Break(_, a) | M::Mask(_, _, a) | M::Dup(_, a) => {
             collect_free_locals(mir, *a, bound, out);
         }
         M::Match(a, arms) => {
@@ -911,7 +911,7 @@ fn contains_any_resume(mir: &Mir, e: E) -> bool {
         M::Resume(..) => true,
         M::Lit(_) | M::GetGlobal(_) | M::Var(_) | M::Ref(..) => false,
         M::Let(_, a, b) => contains_any_resume(mir, *a) || contains_any_resume(mir, *b),
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
             contains_any_resume(mir, *b)
         }
         M::Call(f, args) => {
@@ -1148,7 +1148,7 @@ fn expr_crosses_finalizer(mir: &Mir, e: E, def_has_finally: &BTreeSet<Sym>) -> b
             expr_crosses_finalizer(mir, *a, def_has_finally)
                 || expr_crosses_finalizer(mir, *b, def_has_finally)
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
             expr_crosses_finalizer(mir, *b, def_has_finally)
         }
         M::Call(f, args) => {
@@ -1532,7 +1532,7 @@ impl<'a> LowerCtx<'a> {
                         has_finally,
                     );
                 }
-                M::Mask(_, b) | M::Dup(_, b) => {
+                M::Mask(_, _, b) | M::Dup(_, b) => {
                     *any_effect_op = true;
                     scan_expr_effects(
                         mir,
@@ -1901,8 +1901,18 @@ impl<'a> LowerCtx<'a> {
                         // abort unwinds (also a pure one: it may trap, and an
                         // aborting finalizer must not pre-empt that trap). Only
                         // a body that is a bare value (literal, variable or
-                        // state read: it cannot trap or perform) may run late.
-                        let early = !op_aborts && !is_trivial_value_expr(self.mir, c.body);
+                        // global: it cannot trap or perform) may run late, and
+                        // only if it doesn't read the handler `state`: the
+                        // inner finalizers may update the state (`finally =>
+                        // inc()`), and the clause's answer is the state at
+                        // clause time (Fable rc3 B2). Globals are immutable
+                        // after initialization (MIR never emits `SetGlobal`),
+                        // and a captured `var` is read by a perform, which is
+                        // never trivial.
+                        let reads_state =
+                            h.state.is_some_and(|(sl, _)| mentions_local(self.mir, c.body, sl));
+                        let early = !op_aborts
+                            && (reads_state || !is_trivial_value_expr(self.mir, c.body));
                         if early
                             && (handler_res_val.rep == Rep::Erased
                                 || handler_res_val.mode == Mode::Borrowed)
@@ -2578,7 +2588,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
             }
             collect_let_types(mir, *b, out);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => {
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => {
             collect_let_types(mir, *b, out);
         }
         M::Call(f, args) => {
@@ -3469,13 +3479,18 @@ impl FnBuilder<'_, '_, '_> {
                     .terminate(self.cur_b, Term::Jump((exit, vec![vv])), span);
                 Ok(None)
             }
-            M::Mask(label, body) => {
+            M::Mask(label, behind, body) => {
                 let old_ev = self.ensure_evidence(span);
                 let new_ev = self.rf.fresh_val(Val::copy(Rep::Evidence));
+                let op = if *behind == 0 {
+                    Op::Mask(old_ev, label.clone())
+                } else {
+                    Op::MaskBehind(old_ev, label.clone(), *behind)
+                };
                 self.rf.emit(
                     self.cur_b,
                     vec![new_ev],
-                    RawOp::Lir(Op::Mask(old_ev, label.clone())),
+                    RawOp::Lir(op),
                     span,
                 );
                 let prev = self.cur_ev.replace(new_ev);
@@ -5847,6 +5862,7 @@ fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
         | Op::PromptTake(_, v)
         | Op::RunFinally(v)
         | Op::Mask(v, _)
+        | Op::MaskBehind(v, _, _)
         | Op::DupEvidence(v, _) => {
             *v = m[v];
         }
@@ -6000,6 +6016,7 @@ fn lir_op_uses(o: &Op) -> Vec<V> {
         | Op::PromptTake(_, v)
         | Op::RunFinally(v)
         | Op::Mask(v, _)
+        | Op::MaskBehind(v, _, _)
         | Op::DupEvidence(v, _) => vec![*v],
         Op::AllocReuse(_, tok, _, vs) => std::iter::once(*tok).chain(vs.iter().copied()).collect(),
         Op::PushPrompt {
@@ -9347,7 +9364,7 @@ mod tests {
         {
             let p = mk_perform(vec![l_lbl.clone()]);
             let h1 = mk_handle_const(1, p, vec![]);
-            let m = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), h1));
+            let m = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), 0, h1));
             let h100 = mk_handle_const(100, m, vec![]);
             b.def_fn("probe_q1", t_i64_fn, vec![], h100);
         }
@@ -9356,7 +9373,7 @@ mod tests {
         {
             let p = mk_perform(vec![l_lbl.clone()]);
             let h1 = mk_handle_const(1, p, vec![]);
-            let m = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), h1));
+            let m = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), 0, h1));
             let h50 = mk_handle_const(50, m, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
             b.def_fn("probe_q3", t_i64_fn, vec![], h100);
@@ -9381,7 +9398,7 @@ mod tests {
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), sum),
+                M::Mask(l_lbl.clone(), 0, sum),
             );
             let h50 = mk_handle_const(50, m, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
@@ -9394,7 +9411,7 @@ mod tests {
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m));
             let h50 = mk_handle_const(50, d, vec![l_lbl.clone()]);
@@ -9408,12 +9425,12 @@ mod tests {
             let m2 = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             let m1 = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), m2),
+                M::Mask(l_lbl.clone(), 0, m2),
             );
             let h50 = mk_handle_const(50, m1, vec![l_lbl.clone(), l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![l_lbl.clone()]);
@@ -9427,13 +9444,13 @@ mod tests {
             let m_in = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             let h10 = mk_handle_const(10, m_in, vec![l_lbl.clone()]);
             let m_out = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), h10),
+                M::Mask(l_lbl.clone(), 0, h10),
             );
             let h50 = mk_handle_const(50, m_out, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
@@ -10170,7 +10187,7 @@ mod tests {
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             b.def_fn("lifted_masked", t_eff_fn, vec![], m);
         }
@@ -10181,7 +10198,7 @@ mod tests {
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             let d = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m));
             let h50 = mk_handle_const(50, d, vec![l_lbl.clone()]);
@@ -10211,7 +10228,7 @@ mod tests {
             let m = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), d),
+                M::Mask(l_lbl.clone(), 0, d),
             );
             let h50 = mk_handle_const(50, m, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
@@ -10224,11 +10241,11 @@ mod tests {
             let m_in = b.expr_row(
                 b.t_i64,
                 vec![l_lbl.clone(), l_lbl.clone()],
-                M::Mask(l_lbl.clone(), p),
+                M::Mask(l_lbl.clone(), 0, p),
             );
             let d_in = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Dup(l_lbl.clone(), m_in));
             let h1 = mk_handle_const(1, d_in, vec![]);
-            let m_out = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), h1));
+            let m_out = b.expr_row(b.t_i64, vec![l_lbl.clone()], M::Mask(l_lbl.clone(), 0, h1));
             let h50 = mk_handle_const(50, m_out, vec![l_lbl.clone()]);
             let h100 = mk_handle_const(100, h50, vec![]);
             b.def_fn("probe_dm6", t_i64_fn, vec![], h100);

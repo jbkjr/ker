@@ -453,6 +453,10 @@ pub enum Op {
     /// its prompt (an owned retained reference, or a copy).
     PromptCap(HandlerId, V, u32),
     Mask(V, Label),
+    /// `MaskBehind[L, k]` (`k > 0`, Fable rc3 B1): like `Mask`, but the
+    /// extra skip applies only to a perform already at least `k` skips deep
+    /// at this frame (an `L` from the callee's tail, behind its own `k`).
+    MaskBehind(V, Label, u32),
     DupEvidence(V, Label),
     Call(Target, Vec<V>),
     /// Allocate a first-class closure of uniform type `clo` (a `Runtime(Closure(sig))`

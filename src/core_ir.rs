@@ -588,8 +588,11 @@ pub enum IrRhs {
     Continue { id: u32 },
     /// Run `body` (a call) with one more pending skip for `label`: its
     /// performs of `label` pass over the innermost enclosing handler of
-    /// `label` outside this point (evidence lifting, `Mask[L]`).
-    Mask { label: EffectKey, body: Box<IrRhs> },
+    /// `label` outside this point (evidence lifting, `Mask[L]`). With
+    /// `behind = k > 0` (`MaskBehind[L, k]`, Fable rc3 B1) only performs
+    /// that already carry at least `k` pending skips here (an `L` from the
+    /// callee's tail, behind its own `k` occurrences) get the extra skip.
+    Mask { label: EffectKey, behind: u32, body: Box<IrRhs> },
     /// Run `body` (a call) cancelling one pending `Mask` skip of `label`
     /// (row contraction at the call site, `Dup[L]`).
     Dup { label: EffectKey, body: Box<IrRhs> },
@@ -1421,8 +1424,12 @@ impl Program {
             IrRhs::Assign { var, value } => write!(out, "assign %{} := {}", var.0, value).unwrap(),
             IrRhs::Break { id, value } => write!(out, "break#{} {}", id, value).unwrap(),
             IrRhs::Continue { id } => write!(out, "continue#{}", id).unwrap(),
-            IrRhs::Mask { label, body } | IrRhs::Dup { label, body } => {
-                let kw = if matches!(r, IrRhs::Mask { .. }) { "mask" } else { "dup" };
+            IrRhs::Mask { label, body, .. } | IrRhs::Dup { label, body } => {
+                let kw = match r {
+                    IrRhs::Mask { behind: 0, .. } => "mask".to_string(),
+                    IrRhs::Mask { behind, .. } => format!("mask_behind{}", behind),
+                    _ => "dup".to_string(),
+                };
                 let ename = self.effects.get(label.effect.index()).map(|e| e.name.clone()).unwrap_or_default();
                 write!(out, "{} {}[{}] ", kw, ename, label.args.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")).unwrap();
                 self.rhs_str(body, ind, out);

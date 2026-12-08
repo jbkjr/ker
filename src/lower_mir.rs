@@ -712,7 +712,7 @@ fn compact(mir: &mut Mir) {
         if let M::Handle(h) = &ex.op {
             label_types(&h.label, &mut tstack);
         }
-        if let M::Perform(l, _, _) | M::Mask(l, _) | M::Dup(l, _) = &ex.op {
+        if let M::Perform(l, _, _) | M::Mask(l, _, _) | M::Dup(l, _) = &ex.op {
             label_types(l, &mut tstack);
         }
         if let M::Ref(_, args) = &ex.op {
@@ -777,7 +777,7 @@ fn compact(mir: &mut Mir) {
         ex.ty = m(ex.ty);
         match &mut ex.op {
             M::Handle(h) => remap_label(&mut h.label, &m),
-            M::Perform(l, _, _) | M::Mask(l, _) | M::Dup(l, _) => remap_label(l, &m),
+            M::Perform(l, _, _) | M::Mask(l, _, _) | M::Dup(l, _) => remap_label(l, &m),
             M::Ref(_, args) => remap_args(args, &m),
             _ => {}
         }
@@ -884,7 +884,7 @@ fn each_child(op: &M, f: &mut dyn FnMut(E)) {
             f(*a);
             f(*b);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => f(*b),
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => f(*b),
         M::Call(g, args) => {
             f(*g);
             args.iter().for_each(|a| f(*a));
@@ -926,7 +926,7 @@ fn remap_children(op: &mut M, m: &dyn Fn(E) -> E) {
             *a = m(*a);
             *b = m(*b);
         }
-        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, b) | M::Dup(_, b) => *b = m(*b),
+        M::Lambda(_, b) | M::Field(b, _) | M::Break(_, b) | M::Mask(_, _, b) | M::Dup(_, b) => *b = m(*b),
         M::Call(g, args) => {
             *g = m(*g);
             args.iter_mut().for_each(|a| *a = m(*a));
@@ -3232,12 +3232,15 @@ impl<'p> Lx<'p> {
                 let ut = self.t_unit();
                 Ok((self.mk(ut, M::Check(Contract { kind: ck, pred: ce, proved: false, caller: caller_sp, callee: callee_sp }), sp), IrType::Unit))
             }
-            IrRhs::Mask { label, body } | IrRhs::Dup { label, body } => {
+            IrRhs::Mask { label, body, .. } | IrRhs::Dup { label, body } => {
                 let (esym, _) = self.effect(label.effect, &label.args).map_err(|m| self.uns(sc, m))?;
                 let l = Label { effect: esym, args: vec![], instance: Instance::Ambient };
                 let (be, bt) = self.rhs(sc, body, vty)?;
                 let t = self.ety(be);
-                let op = if matches!(rhs, IrRhs::Mask { .. }) { M::Mask(l, be) } else { M::Dup(l, be) };
+                let op = match rhs {
+                    IrRhs::Mask { behind, .. } => M::Mask(l, *behind, be),
+                    _ => M::Dup(l, be),
+                };
                 Ok((self.mk(t, op, sp), bt))
             }
             IrRhs::Expr(_) | IrRhs::Loop { .. } | IrRhs::Assign { .. } | IrRhs::Break { .. } | IrRhs::Continue { .. } => {

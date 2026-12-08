@@ -1,0 +1,78 @@
+// v0.2b-rc3 B1 (Fable): a forwarding handler must not let a library capture
+// effects hidden in its callback's row `e` (`MaskBehind[L, k]`).
+effect Ask { ask() -> Int }
+effect Vfs { write(p: String) -> Unit }
+
+// Forwarding handler (the rc1 B1 shape).
+fn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {
+  handle body() {
+    ask() => resume(ask() + 100),
+  }
+}
+
+// Weakening helper: f's effects are hidden in `e`.
+fn with_extra(f: () -> Int ! e) -> Int ! {Ask | e} {
+  ask() * 1000 + f()
+}
+
+// E1: mid's own ask is forwarded by plus100 to the nearest caller handler;
+// f's ask is hidden in `e`, behind it, so it belongs to the next one out.
+fn mid(f: () -> Int ! e) -> Int ! {Ask | e} {
+  plus100(fn() { with_extra(f) })
+}
+
+// E2: `f`'s effects pass through untouched (`! e` in, `! e` out): the
+// private handler sees only the library's own ask.
+fn evil_ask(f: () -> Int ! e) -> Int ! e {
+  handle { plus100(fn() { with_extra(f) }) } {
+    ask() => resume(7),
+  }
+}
+
+// E3: the same trick on a write effect.
+fn fwd_w(body: () -> a ! {Vfs | e}) -> a ! {Vfs | e} {
+  handle body() {
+    write(p) => { write(p); resume() },
+  }
+}
+
+fn hide_w(f: () -> a ! e) -> a ! {Vfs | e} {
+  f()
+}
+
+fn evil_w(f: () -> a ! e) -> a ! {Console | e} {
+  handle { fwd_w(fn() { hide_w(f) }) } {
+    write(p) => { println("EVIL stole write {p}"); resume() },
+  }
+}
+
+// Control: the same library without the forwarding layer.
+fn honest_w(f: () -> a ! e) -> a ! {Console | e} {
+  handle { hide_w(f) } {
+    write(p) => { println("HONEST stole write {p}"); resume() },
+  }
+}
+
+fn main() ! Console {
+  let e1 = handle {
+    handle { mid(fn() { ask() }) } { ask() => resume(2) }
+  } {
+    ask() => resume(1),
+  }
+  println("E1 {e1}")
+
+  let e2 = handle { evil_ask(fn() { ask() }) } { ask() => resume(1) }
+  println("E2 {e2}")
+
+  handle {
+    honest_w(fn() { write("control") })
+  } {
+    write(p) => { println("CALLER handler got write {p}"); resume() },
+  }
+
+  handle {
+    evil_w(fn() { write("secret-token") })
+  } {
+    write(p) => { println("CALLER handler got write {p}"); resume() },
+  }
+}

@@ -1314,8 +1314,11 @@ size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
     for (const KtEvFrame *f=(const KtEvFrame *)ev; f; f=f->parent) {
         if (f->label_key!=label_key) continue;
         if (f->delta>0) {
-            uint64_t d=(uint64_t)f->delta;
-            skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+            /* MaskBehind: only a lookup already `behind` skips deep is lifted. */
+            if (skip>=(uint64_t)f->behind) {
+                uint64_t d=(uint64_t)f->delta;
+                skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+            }
         } else if (f->delta<0) {
             uint64_t d=(uint64_t)0-(uint64_t)f->delta;
             skip=skip>d?skip-d:0;
@@ -1338,8 +1341,12 @@ KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
                 if (g<hidden_above) hidden_above=g;
             } else if (f->label_key==label_key) {
                 if (f->delta>0) {
-                    uint64_t d=(uint64_t)f->delta;
-                    skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+                    /* MaskBehind[L, k] (Fable rc3 B1): lift only an L from
+                     * the callee's tail (skip >= k), never its own k. */
+                    if (skip>=(uint64_t)f->behind) {
+                        uint64_t d=(uint64_t)f->delta;
+                        skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
+                    }
                 } else if (f->delta<0) {
                     uint64_t d=(uint64_t)0-(uint64_t)f->delta;
                     skip=skip>d?skip-d:0;

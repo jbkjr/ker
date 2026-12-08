@@ -1088,7 +1088,7 @@ impl<'a> Emitter<'a> {
             for block in &fun.blocks {
                 for (_, op, _) in &block.insts {
                     match op {
-                        Op::Mask(_, lbl) | Op::DupEvidence(_, lbl) => {
+                        Op::Mask(_, lbl) | Op::MaskBehind(_, lbl, _) | Op::DupEvidence(_, lbl) => {
                             if matches!(lbl.instance, Instance::Skolem(_)) {
                                 scoped_labels.insert(lbl.clone());
                             } else if !scoped_labels.contains(lbl)
@@ -2619,7 +2619,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             prompt_storage_vars.insert(v);
                         }
                     }
-                    Op::Mask(..) | Op::DupEvidence(..) => {
+                    Op::Mask(..) | Op::MaskBehind(..) | Op::DupEvidence(..) => {
                         if let Some(&v) = outs.first() {
                             ev_frame_vars.insert(v);
                         }
@@ -2657,7 +2657,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         for ev in &ev_frame_vars {
             let _ = writeln!(
                 self.out,
-                "    KtEvFrame kt_ev_{0} = {{ NULL, UINT64_C(0), INT64_C(0), UINT64_C(0) }};\n    (void)kt_ev_{0};",
+                "    KtEvFrame kt_ev_{0} = {{ NULL, UINT64_C(0), INT64_C(0), UINT64_C(0), UINT32_C(0) }};\n    (void)kt_ev_{0};",
                 ev.0
             );
         }
@@ -3402,12 +3402,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 self.emit_deferred_trap_unwind(fun, active_prompts, fin_prompts, "        ");
                 self.out.push_str("    }\n");
             }
-            Op::Mask(ev, label) | Op::DupEvidence(ev, label) => {
+            Op::Mask(ev, label) | Op::MaskBehind(ev, label, _) | Op::DupEvidence(ev, label) => {
                 // F3 & F5: Stack-allocate a real KtEvFrame ({ parent, label_key, delta }) with
                 // delta = +1 for Mask and delta = -1 for DupEvidence, supporting both static
-                // ambient label keys and dynamic scoped-prompt label keys.
+                // ambient label keys and dynamic scoped-prompt label keys. MaskBehind
+                // (Fable rc3 B1) is a +1 frame with a nonzero `behind`.
                 let dst = outs[0];
-                let delta = if matches!(op, Op::Mask(..)) {
+                let delta = if matches!(op, Op::Mask(..) | Op::MaskBehind(..)) {
                     "INT64_C(1)"
                 } else {
                     "INT64_C(-1)"
@@ -3435,11 +3436,19 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     let key = self.label_keys[label];
                     format!("UINT64_C({key})")
                 };
-                let _ = writeln!(
-                    self.out,
-                    "    kt_v_{0} = kt_ev_push_mask(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta});",
-                    dst.0, ev.0
-                );
+                if let Op::MaskBehind(_, _, behind) = op {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{0} = kt_ev_push_mask_behind(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta}, UINT32_C({behind}));",
+                        dst.0, ev.0
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "    kt_v_{0} = kt_ev_push_mask(kt_ctx, &kt_ev_{0}, kt_v_{1}, {lkey_expr}, {delta});",
+                        dst.0, ev.0
+                    );
+                }
             }
             Op::MakeClosure { env, caps, .. } => {
                 let dst = outs[0];

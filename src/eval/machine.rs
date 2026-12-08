@@ -234,8 +234,10 @@ enum Frame<'p> {
     /// `let var = loop id { body } in after`, in the current activation:
     /// a value returned here finishes one iteration (start the next).
     Loop { id: u32, var: LocalId, body: &'p IrExpr, after: &'p IrExpr, tail: bool },
-    /// Evidence: performs of this label from above skip one more handler.
-    Mask(&'p EffectKey),
+    /// Evidence: performs of this label from above skip one more handler;
+    /// with `behind = k > 0` (`MaskBehind`), only those that already carry
+    /// at least `k` pending skips here.
+    Mask(&'p EffectKey, u32),
     /// Evidence: cancels one pending `Mask` skip of this label.
     Dup(&'p EffectKey),
     /// A `finally` that no longer belongs to an installed handler: the
@@ -675,7 +677,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.tail = false;
                 Ok(Step::Eval(body))
             }
-            Frame::Mask(_) | Frame::Dup(_) | Frame::Mark(_) => Ok(Step::Return(v)),
+            Frame::Mask(..) | Frame::Dup(_) | Frame::Mark(_) => Ok(Step::Return(v)),
             Frame::Fin(fin, state) => {
                 if fin.done.get() {
                     return Ok(Step::Return(v));
@@ -782,7 +784,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                         self.push_dropped(frames);
                     }
                 }
-                Frame::AfterFin(_) | Frame::Let { .. } | Frame::Loop { .. } | Frame::Mask(_) | Frame::Dup(_) => {}
+                Frame::AfterFin(_) | Frame::Let { .. } | Frame::Loop { .. } | Frame::Mask(..) | Frame::Dup(_) => {}
             }
         }
     }
@@ -1093,9 +1095,12 @@ impl<'p, 'h> Machine<'p, 'h> {
                 return self.break_to(*id, Some(v));
             }
             IrRhs::Continue { id } => return self.break_to(*id, None),
-            IrRhs::Mask { label, body: inner } | IrRhs::Dup { label, body: inner } => {
+            IrRhs::Mask { label, body: inner, .. } | IrRhs::Dup { label, body: inner } => {
                 if matches!(**inner, IrRhs::CallDirect { .. } | IrRhs::CallIndirect { .. } | IrRhs::Perform { .. } | IrRhs::Handle(_) | IrRhs::Resume { .. } | IrRhs::Mask { .. } | IrRhs::Dup { .. }) {
-                    self.pending_ev.push(if matches!(rhs, IrRhs::Mask { .. }) { Frame::Mask(label) } else { Frame::Dup(label) });
+                    self.pending_ev.push(match rhs {
+                        IrRhs::Mask { behind, .. } => Frame::Mask(label, *behind),
+                        _ => Frame::Dup(label),
+                    });
                     return self.eval_rhs(var, inner, body, false);
                 }
                 return self.eval_rhs(var, inner, body, tail_ret);
@@ -1132,12 +1137,19 @@ impl<'p, 'h> Machine<'p, 'h> {
 
     /// The handler a perform of `(effect, args)` reaches: the innermost
     /// matching ambient handler, after the pending `Mask` skips (each
-    /// cancelled by a `Dup` above it) pass over handlers.
+    /// cancelled by a `Dup` above it) pass over handlers. A `MaskBehind`
+    /// (`behind = k`) adds its skip only to a perform already `k` or more
+    /// skips deep there: one from the callee's tail, behind its own `k`
+    /// occurrences of the label (Fable rc3 B1).
     fn find_handler(&self, effect: EffectIdx, args: &[IrType]) -> Option<usize> {
         let mut skip = 0u32;
         let mut look = |f: &Frame<'p>| -> bool {
             match f {
-                Frame::Mask(k) if k.matches(effect, args) => skip += 1,
+                Frame::Mask(k, behind) if k.matches(effect, args) => {
+                    if skip >= *behind {
+                        skip = skip.saturating_add(1);
+                    }
+                }
                 Frame::Dup(k) if k.matches(effect, args) => skip = skip.saturating_sub(1),
                 Frame::Handler(h) if !h.scoped && h.effect == effect && type_args_match(h.args, args) => {
                     if skip == 0 {

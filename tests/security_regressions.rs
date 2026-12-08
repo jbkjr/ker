@@ -974,3 +974,19 @@ fn rc2_m_sized_integer_minimum_literals_do_not_trap() {
     assert_ne!(code(&o), 0, "{}", stdout(&o));
     assert!(!stdout(&o).contains("127"), "{}", stdout(&o));
 }
+
+/// v0.2b-rc3 B1 (Fable `mask_evil`): an untrusted library that wraps a
+/// forwarding handler around a weakening helper must not steal the caller's
+/// callback effects (`MaskBehind[L, k]`), on either back end; the rc2
+/// `censor` forwarder still rewrites its own body's writes.
+#[test]
+fn rc3_b1_forwarding_library_cannot_steal_callback_effects() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs/rc3_mask_evil.ker")).unwrap();
+    let want = "E1 102001\nE2 107001\nCALLER handler got write control\nCALLER handler got write secret-token\n";
+    both_backends("rc3_mask_evil", &src, want);
+    assert!(!want.contains("EVIL stole"));
+    let censor = "effect Vfs { write(path: String, text: String) -> Unit }\nfn censor(body: () -> a ! {Vfs | e}) -> a ! {Vfs | e} {\n  handle body() {\n    write(p, t) => {\n      if str::starts_with(p, \"/etc\") { write(\"/tmp/redacted\", t) } else { write(p, t) }\n      resume()\n    },\n  }\n}\nfn hide(f: () -> a ! e) -> a ! {Vfs | e} { f() }\nfn main() ! Console {\n  let n = handle {\n    censor(fn() { write(\"/etc/passwd\", \"x\"); hide(fn() { write(\"/etc/shadow\", \"z\") }); write(\"/home/a\", \"y\"); 2 })\n  } {\n    write(p, t) => { println(\"FS write {p} {t}\"); resume() },\n  }\n  println(\"n = {n}\")\n}\n";
+    // `hide`'s inner write is the lambda's own (its row is `{Vfs | e}`), so
+    // `censor` handles it too: the mask lifts only what hides in `e`.
+    both_backends("rc3_censor", censor, "FS write /tmp/redacted x\nFS write /tmp/redacted z\nFS write /home/a y\nn = 2\n");
+}

@@ -157,9 +157,9 @@ impl<'r> Lowerer<'r> {
         };
         let mut out = rhs;
         if let Some(ms) = self.t.masks.get(&id) {
-            for l in ms {
+            for (l, behind) in ms {
                 if let Some(k) = key(self, l) {
-                    out = IrRhs::Mask { label: k, body: Box::new(out) };
+                    out = IrRhs::Mask { label: k, behind: *behind, body: Box::new(out) };
                 }
             }
         }

@@ -226,10 +226,16 @@ typedef KtValue (*KtPost)(KtCtx *, KtValue, KtValue *, size_t);
  * NEVER hash that tuple: a collision would confuse distinct capabilities. */
 struct KtPrompt { KtPrompt *parent; KtEvidence outer_evidence; uint64_t label_key, generation;
                   KtValue state_slot; uint8_t occupied; const KtClause *clauses; KtTape *tape; };
-typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; uint64_t below_gen; } KtEvFrame;
-static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta) {
-    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0) };
+/* behind (MaskBehind[L, k], k > 0): a positive delta applies only to a lookup
+ * that already carries at least `behind` pending skips at this frame (an L
+ * from the callee's tail, behind its own k occurrences). 0 = plain Mask/Dup. */
+typedef struct KtEvFrame { const struct KtEvFrame *parent; uint64_t label_key; int64_t delta; uint64_t below_gen; uint32_t behind; } KtEvFrame;
+static inline KtEvidence kt_ev_push_mask_behind(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta, uint32_t behind) {
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0), behind };
     return (KtEvidence)f;
+}
+static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidence prev, uint64_t label_key, int64_t delta) {
+    return kt_ev_push_mask_behind(c, f, prev, label_key, delta, 0u);
 }
 /* A clause runs at its perform site while the prompts pushed inside its
  * handler's body are still on the stack. It must see only the handlers that
@@ -240,7 +246,7 @@ static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidenc
  * prompt's generation. */
 #define KT_EV_BARRIER UINT64_MAX
 static inline KtEvidence kt_ev_push_barrier(const KtCtx *c, KtEvFrame *f, KtEvidence prev, const KtPrompt *handler) {
-    *f = (KtEvFrame){ (const KtEvFrame *)prev, KT_EV_BARRIER, (int64_t)handler->generation, c->next_generation };
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, KT_EV_BARRIER, (int64_t)handler->generation, c->next_generation, 0u };
     return (KtEvidence)f;
 }
 size_t kt_evidence_skip(KtEvidence, uint64_t label_key);

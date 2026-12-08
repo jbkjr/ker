@@ -1,0 +1,66 @@
+// v0.2b-rc3: mask placement around private and forwarding handlers.
+effect Ask { ask() -> Int }
+
+// C1: a private handler inside a library function. The callback's effects
+// are hidden in `e`, so its `ask` skips the private handler.
+fn lib(f: () -> Int ! e) -> Int ! e {
+  handle { ask() * 1000 + f() } {
+    ask() => resume(7),
+  }
+}
+
+// C2: no handler, just weakening past the function's own Ask.
+fn with_extra(f: () -> Int ! e) -> Int ! {Ask | e} {
+  ask() * 1000 + f()
+}
+
+// C3: a handler that hides Ask and takes the callback as a second parameter.
+fn private2(body: () -> Int ! {Ask | e}, f: () -> Int ! e) -> Int ! e {
+  handle { body() * 1000 + f() } {
+    ask() => resume(7),
+  }
+}
+
+// C4: forwarding handler, callback passed separately (hidden in e).
+fn fwd2(body: () -> Int ! {Ask | e}, f: () -> Int ! e) -> Int ! {Ask | e} {
+  handle { body() * 1000 + f() } {
+    ask() => resume(ask() + 100),
+  }
+}
+
+// C5/C6: the body lambda calls `with_extra`, whose two `Ask`s (its own and
+// the inner lambda's) meet the lambda's flexible row `{Ask | e}`. Ker
+// contracts the duplicate onto the one `Ask` there (`Dup[Ask]`) rather than
+// extending the tail with a second copy (reference §3.2), so both reach the
+// handler of `plus100` / `const7`.
+fn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {
+  handle body() {
+    ask() => resume(ask() + 100),
+  }
+}
+
+fn const7(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() {
+    ask() => resume(7),
+  }
+}
+
+fn main() ! Console {
+  let c1 = handle { lib(fn() { ask() }) } { ask() => resume(1) }
+  println("C1 {c1}")
+
+  let c2 = handle { handle { with_extra(fn() { ask() }) } { ask() => resume(2) } } { ask() => resume(1) }
+  println("C2 {c2}")
+
+  let c3 = handle { private2(fn() { ask() }, fn() { ask() }) } { ask() => resume(1) }
+  println("C3 {c3}")
+
+  let c4 = handle { handle { fwd2(fn() { ask() }, fn() { ask() }) } { ask() => resume(2) } } { ask() => resume(1) }
+  println("C4 {c4}")
+
+  let c5 = handle { handle { plus100(fn() { with_extra(fn() { ask() }) }) } { ask() => resume(2) } } { ask() => resume(1) }
+  println("C5 {c5}")
+
+  let c6 = handle { handle { const7(fn() { with_extra(fn() { ask() }) }) } { ask() => resume(2) } } { ask() => resume(1) }
+  println("C6 {c6}")
+}

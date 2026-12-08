@@ -132,9 +132,10 @@ fn sandboxed_fs_with_two_handlers() {
 fn forwarding_handler_catches_the_bodys_own_label() {
     // Fable B1: `body`'s row `{Console | e}` repeats `logged`'s own row.
     // Its `Stdout` is the one the local handler handles (only the rigid
-    // tail `e` lies behind the caller's `Console`), so no `Mask` is
-    // inserted: "hi" is logged and forwarded. Before the fix the whole call
-    // was masked past the local handler and "hi" bypassed it.
+    // tail `e` lies behind the caller's `Console`), so only the tail is
+    // lifted (`MaskBehind[Stdout, 1]`, rc3): "hi" is logged and forwarded.
+    // Before the fix the whole call was masked past the local handler and
+    // "hi" bypassed it.
     let src = r#"fn logged(body: () -> a ! {Console | e}) -> a ! {Console | e} {
   handle body() {
     println(s) => {

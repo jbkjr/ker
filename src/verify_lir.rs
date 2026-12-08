@@ -56,6 +56,7 @@ fn op_uses(o: &Op) -> Vec<V> {
         | Op::PromptTake(_, v)
         | Op::RunFinally(v)
         | Op::Mask(v, _)
+        | Op::MaskBehind(v, _, _)
         | Op::DupEvidence(v, _) => vec![*v],
         Op::PromptResume {
             prompt,
@@ -341,6 +342,11 @@ enum Root {
 enum MaskKey {
     Ambient(Label),
     Scoped(Label, V),
+    /// `MaskBehind[L, k]` frames (Fable rc3 B1), counted apart from plain
+    /// masks: they never lift a perform's own (skip 0) occurrence, so they
+    /// never count as masking a clause's own label, and a `DupEvidence`
+    /// never cancels them in this abstraction.
+    Behind(Box<MaskKey>, u32),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Info {
@@ -1514,8 +1520,11 @@ impl Flow<'_> {
                 s.abort_nonmatch.clear();
                 None
             }
-            Op::Mask(v, l) | Op::DupEvidence(v, l) => {
+            Op::Mask(v, l) | Op::MaskBehind(v, l, _) | Op::DupEvidence(v, l) => {
                 self.expect(*v, Val::copy(Rep::Evidence));
+                if let Op::MaskBehind(_, _, 0) = op {
+                    self.err("MaskBehind with behind 0 must be a plain Mask");
+                }
                 let mut i = self.read(s, *v);
                 let is_scoped = matches!(l.instance, Instance::Skolem(_))
                     || self
@@ -1553,8 +1562,12 @@ impl Flow<'_> {
                     }
                     i.ev_frames.insert(dst);
                 }
+                let mask_key = match op {
+                    Op::MaskBehind(_, _, k) => MaskKey::Behind(Box::new(mask_key), *k),
+                    _ => mask_key,
+                };
                 let n = i.masks.entry(mask_key).or_default();
-                if matches!(op, Op::Mask(..)) {
+                if matches!(op, Op::Mask(..) | Op::MaskBehind(..)) {
                     if let Some(m) = n.checked_add(1) {
                         *n = m;
                     } else {
@@ -3415,6 +3428,83 @@ mod tests {
                 .any(|e| e.contains("incompatible mask evidence at join")),
             "expected join mismatch error, got: {err_join:?}"
         );
+    }
+
+    /// Fable rc3 B1: `MaskBehind[L, k]` never lifts a perform's own (skip 0)
+    /// occurrence, so it does not count as masking a clause's own label;
+    /// `k = 0` must be spelled `Mask`; scoped labels still need their prompt.
+    #[test]
+    fn rc3_mask_behind_is_not_an_own_label_mask() {
+        let lbl = Label { effect: sym("StateE"), args: vec![], instance: Instance::Ambient };
+        let ev = Val::copy(Rep::Evidence);
+        let p = Val::copy(Rep::Prompt);
+        let i64v = Val::copy(Rep::I64);
+        let mut s_cl_ab = Signature::normal(vec![ev, p], i64v);
+        s_cl_ab.status = Status::ABORT;
+        let clause_lir = |mask: Op| -> Lir {
+            let cl = Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![ev, p, i64v, ev],
+                blocks: vec![
+                    block(
+                        &[0, 1],
+                        vec![inst(&[3], mask)],
+                        Term::Perform {
+                            evidence: V(3),
+                            label: lbl.clone(),
+                            op_idx: 0,
+                            args: vec![],
+                            result: i64v,
+                            ok: (B(1), vec![]),
+                            abort: (B(2), vec![]),
+                        },
+                    ),
+                    block(&[2], vec![], Term::Return(V(2))),
+                    block(&[], vec![], Term::Propagate),
+                ],
+            };
+            let mut l = Lir {
+                sigs: vec![s_cl_ab.clone()],
+                handlers: vec![HandlerDesc { label: lbl.clone(), scoped_instance: false, clauses: vec![sym("clause")], state: None }],
+                ..Lir::default()
+            };
+            l.funcs.insert(sym("clause"), cl);
+            l
+        };
+        let reenters = |r: Result<(), Vec<String>>| r.err().is_some_and(|e| e.iter().any(|m| m.contains("re-enters active prompt")));
+        assert!(!reenters(verify_lir(&clause_lir(Op::Mask(V(0), lbl.clone())))), "a plain Mask lifts the clause's own perform");
+        assert!(reenters(verify_lir(&clause_lir(Op::MaskBehind(V(0), lbl.clone(), 1)))), "MaskBehind[L, 1] must not count as masking the own label");
+        let e = verify_lir(&clause_lir(Op::MaskBehind(V(0), lbl.clone(), 0))).expect_err("MaskBehind with behind 0 MUST fail");
+        assert!(e.iter().any(|m| m.contains("behind 0")), "{e:?}");
+
+        // A scoped MaskBehind without an active scoped prompt is rejected like a scoped Mask.
+        let skolem_lbl = Label { effect: sym("ScopedE"), args: vec![], instance: Instance::Skolem(Binder(0)) };
+        let u = Val::copy(Rep::Unit);
+        let mut l = Lir {
+            sigs: vec![Signature::normal(vec![], u)],
+            handlers: vec![HandlerDesc { label: skolem_lbl.clone(), scoped_instance: true, clauses: vec![], state: None }],
+            ..Lir::default()
+        };
+        l.funcs.insert(
+            sym("main"),
+            Fun {
+                sig: Sig(0),
+                entry: B(0),
+                vals: vec![ev, ev, u],
+                blocks: vec![block(
+                    &[],
+                    vec![
+                        inst(&[0], Op::Call(Target::Prim(ROOT_EVIDENCE), vec![])),
+                        inst(&[1], Op::MaskBehind(V(0), skolem_lbl.clone(), 1)),
+                        inst(&[2], Op::Const(Literal::Unit)),
+                    ],
+                    Term::Return(V(2)),
+                )],
+            },
+        );
+        let e = verify_lir(&l).expect_err("scoped MaskBehind without active scoped prompt MUST fail");
+        assert!(e.iter().any(|m| m.contains("lacks active scoped prompt")), "{e:?}");
     }
 
     #[test]

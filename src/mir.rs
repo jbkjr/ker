@@ -176,7 +176,9 @@ pub enum M {
     Loop(LoopId, Vec<(Local, E)>, E),
     Continue(LoopId, Vec<E>),
     Break(LoopId, E),
-    Mask(Label, E),
+    /// `Mask[L]`; with a nonzero count, `MaskBehind[L, k]` (only performs
+    /// already `k` or more skips deep get the extra skip, Fable rc3 B1).
+    Mask(Label, u32, E),
     Dup(Label, E),
     Handle(Handler),
     Perform(Label, Sym, Vec<E>),
@@ -626,7 +628,7 @@ impl Check<'_> {
                 }
                 self.expr(*a, s, d);
             }
-            M::Mask(l, b) | M::Dup(l, b) => {
+            M::Mask(l, _, b) | M::Dup(l, b) => {
                 self.label(l, s);
                 self.expr(*b, s, d);
             }

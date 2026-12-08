@@ -59,9 +59,22 @@ fn shown(c: &Checked, ls: Option<&Vec<ker::types::EffectLabel>>) -> Vec<String> 
     ls.map(|ls| ls.iter().map(|l| c.typed.show_label(&c.resolved, l)).collect()).unwrap_or_default()
 }
 
-/// The `Mask` labels recorded at each site whose source text is `text`.
+/// The `Mask` labels recorded at each site whose source text is `text`; a
+/// `MaskBehind[L, k]` shows as `L behind k`.
 fn masks_at(c: &Checked, src: &str, text: &str) -> Vec<Vec<String>> {
-    sites(c, src, text).iter().map(|id| shown(c, c.typed.masks.get(id))).collect()
+    sites(c, src, text)
+        .iter()
+        .map(|id| {
+            c.typed.masks.get(id).map_or_else(Vec::new, |ls| {
+                ls.iter()
+                    .map(|(l, k)| {
+                        let s = c.typed.show_label(&c.resolved, l);
+                        if *k == 0 { s } else { format!("{s} behind {k}") }
+                    })
+                    .collect()
+            })
+        })
+        .collect()
 }
 
 /// The `Dup` labels recorded at each site whose source text is `text`.
@@ -191,6 +204,19 @@ fn evil_masks_fs() {
         c.typed.masks
     );
     assert_eq!(mask_count(&c), 5, "masks: {:?}", c.typed.masks);
+}
+
+#[test]
+fn rc3_forwarding_handler_masks_only_its_bodys_tail() {
+    // Fable rc3 B1: `body()`'s own `Vfs` reaches the forwarding handler,
+    // but the ambient `Vfs` behind it (the caller's) must still be masked
+    // for a `Vfs` hidden in `e`: `MaskBehind[Vfs, 1]`, never no mask.
+    let src = "effect Vfs { write(p: String) -> Unit }\nfn fwd_w(body: () -> a ! {Vfs | e}) -> a ! {Vfs | e} {\n  handle body() {\n    write(p) => { write(p); resume() },\n  }\n}\nfn hide_w(f: () -> a ! e) -> a ! {Vfs | e} {\n  f()\n}\n";
+    let c = ok(src);
+    assert_eq!(masks_at(&c, src, "body()"), strs(&[&["Vfs behind 1"]]), "masks: {:?}", c.typed.masks);
+    // A callee with no `Vfs` of its own is masked plainly.
+    assert_eq!(masks_at(&c, src, "f()"), strs(&[&["Vfs"]]), "masks: {:?}", c.typed.masks);
+    assert_eq!(mask_count(&c), 2, "masks: {:?}", c.typed.masks);
 }
 
 #[test]
@@ -611,7 +637,7 @@ fn h1_masks_carry_effect_ids_type_args_and_exact_counts() {
     let entry = c.resolved.entry_module();
     let ids = entry_ids(&c);
     for ls in c.typed.masks.iter().filter(|(id, _)| ids.contains(id)).map(|(_, v)| v) {
-        for l in ls {
+        for (l, _) in ls {
             assert_eq!(c.resolved.effect(l.effect).module, entry, "{:?}", l);
             assert_eq!(l.instance, None);
         }
@@ -627,7 +653,7 @@ fn h1_named_handler_masks_carry_the_instance() {
     assert_eq!(ms[0].len(), 1, "masks: {:?}", ms);
     assert!(ms[0][0].starts_with("Cap@"), "masks: {:?}", ms);
     let ids = entry_ids(&c);
-    let l = &c.typed.masks.iter().find(|(id, _)| ids.contains(id)).unwrap().1[0];
+    let l = &c.typed.masks.iter().find(|(id, _)| ids.contains(id)).unwrap().1[0].0;
     assert!(l.instance.is_some(), "{:?}", l);
 }
 

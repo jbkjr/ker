@@ -367,8 +367,22 @@ pub fn build_binary(
     flags.push(output.clone().into());
     flags.extend(crate::native_rt::link_args(&rt_opts).into_iter().map(Into::into));
     flags.push("-lm".into());
-    let start = Instant::now();
     let argv = rt_opts.cc.clone();
+    let version_text = Command::new(&argv[0])
+        .args(&argv[1..])
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|v| String::from_utf8(v.stdout).ok())
+        .unwrap_or_default();
+    // GCC (not Clang) gives up var-tracking assignments for the large
+    // functions the back end emits when debug info is on (`-g`, as under
+    // `--sanitize`) and says so in a note with source context. Turning it
+    // off up front keeps the build quiet; the debug info is the same.
+    if is_gcc(&version_text) {
+        flags.push("-fno-var-tracking-assignments".into());
+    }
+    let start = Instant::now();
     let result = Command::new(&argv[0]).args(&argv[1..]).args(&flags).output();
     let cc = argv.join(" ");
     let result = result.map_err(|e| {
@@ -408,14 +422,7 @@ pub fn build_binary(
             fs::write(py, crate::bindgen::emit_python_wrapper(&module, &lib_file, abi_hash, &lowered.exports)).map_err(io)?;
         }
     }
-    let version = Command::new(&argv[0])
-        .args(&argv[1..])
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|v| String::from_utf8(v.stdout).ok())
-        .and_then(|v| v.lines().next().map(str::to_owned))
-        .unwrap_or_default();
+    let version = version_text.lines().next().unwrap_or_default();
     Ok(NativeCompileReport {
         binary_path: out_path,
         c_path: opts.keep_c.then_some(c_path),
@@ -430,17 +437,39 @@ pub fn build_binary(
 /// The compiler's diagnostics, without GCC's informational note that a large
 /// function's debug info is rebuilt without var-tracking assignments (with
 /// `-g`, as under `--sanitize`): it says nothing about the program, and a
-/// `In function` header left with no diagnostic under it goes too.
+/// `In function` header left with no diagnostic under it goes too, and so
+/// do the source-context lines GCC prints under the note (` 4005 | ...`,
+/// `      |   ^~~`). Builds pass `-fno-var-tracking-assignments` to GCC
+/// (see [`is_gcc`]), so the note only reaches this filter from a compiler
+/// that hides its identity.
 fn compiler_warnings(stderr: &str) -> Vec<String> {
-    let benign = |l: &str| l.contains("note: variable tracking size limit exceeded");
     let lines: Vec<&str> = stderr.lines().collect();
+    // Source context: `<spaces><line number> | text` or `<spaces>| carets`.
+    let context = |l: &str| {
+        let t = l.trim_start();
+        t.starts_with('|') || t.split_once('|').is_some_and(|(n, _)| !n.trim().is_empty() && n.trim().bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut dropped = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].contains("note: variable tracking size limit exceeded") {
+            dropped[i] = true;
+            i += 1;
+            while i < lines.len() && context(lines[i]) {
+                dropped[i] = true;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        if benign(l) {
+        if dropped[i] {
             continue;
         }
         if l.contains(": In function") {
-            let next = lines[i + 1..].iter().find(|n| !benign(n));
+            let next = (i + 1..lines.len()).find(|&j| !dropped[j]).map(|j| lines[j]);
             if next.is_none_or(|n| n.contains(": In function")) {
                 continue;
             }
@@ -448,6 +477,14 @@ fn compiler_warnings(stderr: &str) -> Vec<String> {
         out.push((*l).to_owned());
     }
     out
+}
+
+/// Whether `cc --version` output names GCC (whatever the driver is called:
+/// `cc`, `gcc`, `x86_64-linux-gnu-gcc-12`), not Clang, which also claims
+/// GNU compatibility but never prints the FSF copyright line.
+fn is_gcc(version_text: &str) -> bool {
+    let v = version_text.to_ascii_lowercase();
+    !v.contains("clang") && (v.contains("free software foundation") || v.starts_with("gcc") || v.contains("(gcc)"))
 }
 
 #[cfg(test)]
@@ -460,6 +497,21 @@ mod tests {
         assert!(compiler_warnings(gcc).is_empty());
         let real = "unit.c: In function 'f':\nunit.c:3:1: warning: unused variable 'x'\n";
         assert_eq!(compiler_warnings(real).len(), 2);
+        // GCC 12+ prints source context under the note: it goes with it.
+        let ctx = "unit.c: In function 'kt_f12_main':\nunit.c:4005:13: note: variable tracking size limit exceeded with '-fvar-tracking-assignments', retrying without\n 4005 | KtValue kt_f12_main(KtCtx *kt_ctx) {\n      |         ^~~~~~~~~~~\n";
+        assert!(compiler_warnings(ctx).is_empty(), "{:?}", compiler_warnings(ctx));
+        // A real warning's context in the same function is kept.
+        let mixed = format!("{ctx}unit.c:9:5: warning: unused variable 'y'\n    9 |     int y;\n      |         ^\n");
+        assert_eq!(compiler_warnings(&mixed).len(), 4, "{:?}", compiler_warnings(&mixed));
+    }
+
+    #[test]
+    fn gcc_is_detected_from_its_version_banner() {
+        assert!(is_gcc("gcc (Debian 12.2.0-14) 12.2.0\nCopyright (C) 2022 Free Software Foundation, Inc.\n"));
+        assert!(is_gcc("cc (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0\nCopyright (C) 2021 Free Software Foundation, Inc.\n"));
+        assert!(!is_gcc("Apple clang version 17.0.0 (clang-1700.0.13.3)\nTarget: arm64-apple-darwin24.0.0\n"));
+        assert!(!is_gcc("Debian clang version 14.0.6\nTarget: x86_64-pc-linux-gnu\n"));
+        assert!(!is_gcc(""));
     }
     use crate::core_ir::{Atom, IrExpr, IrRhs, LocalId};
 

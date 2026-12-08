@@ -111,8 +111,12 @@ pub struct Typed {
     /// (for `with f(args); rest`, the `with` call expression) → the labels
     /// its callee's row is lifted past over a rigid tail (`Mask[L]`), each
     /// with its full identity `(EffectId, type args, instance)`, in ambient
-    /// row order (one entry per label occurrence).
-    pub masks: HashMap<NodeId, Vec<EffectLabel>>,
+    /// row order (one entry per label occurrence). The `u32` is the mask's
+    /// `behind` count (`MaskBehind[L, k]`, Fable rc3 B1): the callee's own
+    /// row has `k` occurrences of `L` in front of its tail, and only the
+    /// occurrences from the tail (dynamic skip `>= k`) are lifted; `0` is a
+    /// plain `Mask[L]`.
+    pub masks: HashMap<NodeId, Vec<(EffectLabel, u32)>>,
     /// Call (or `with`) expression → labels contracted at the call site
     /// (`Dup[L]`: the instantiated row repeats a label the ambient row has
     /// once), one entry per contracted occurrence.
@@ -354,8 +358,9 @@ pub(super) struct TailGoal {
     /// Unconsumed ambient labels (with their arguments) in front of
     /// `amb_var` at the call.
     pub(super) front: Vec<(String, Vec<Ty>)>,
-    /// The callee's own labels: an ambient label identical to one of them
-    /// is behind it and never masked (Fable B1).
+    /// The callee's own labels: an ambient label identical to `k` of them
+    /// sits behind those occurrences and is masked only for the callee's
+    /// tail (`MaskBehind[L, k]`, Fable rc3 B1).
     pub(super) own: Vec<(String, Vec<Ty>)>,
     pub(super) call: Option<NodeId>,
     pub(super) span: Span,
@@ -1397,11 +1402,10 @@ impl<'r> Infer<'r> {
             *a = z(a);
             *b = z(b);
         }
-        for ls in self.out.masks.values_mut().chain(self.out.dups.values_mut()) {
-            for l in ls.iter_mut() {
-                l.args = l.args.iter().map(&mut z).collect();
-                l.instance = l.instance.as_ref().map(&mut z);
-            }
+        let masked = self.out.masks.values_mut().flat_map(|ls| ls.iter_mut().map(|(l, _)| l));
+        for l in masked.chain(self.out.dups.values_mut().flat_map(|ls| ls.iter_mut())) {
+            l.args = l.args.iter().map(&mut z).collect();
+            l.instance = l.instance.as_ref().map(&mut z);
         }
         for h in self.out.handlers.values_mut() {
             h.effect_args = h.effect_args.iter().map(&mut z).collect();

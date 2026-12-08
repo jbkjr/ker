@@ -1,0 +1,38 @@
+// v0.2b-rc3: forwarding handlers still handle their body's own label.
+effect Ask { ask() -> Int }
+
+// Forwarding handler: adds 100 to whatever the outer handler answers.
+fn plus100(body: () -> a ! {Ask | e}) -> a ! {Ask | e} {
+  handle body() {
+    ask() => resume(ask() + 100),
+  }
+}
+
+// Same handler, monomorphic in the row.
+fn plus100_mono(body: () -> Int ! {Ask}) -> Int ! {Ask} {
+  handle body() {
+    ask() => resume(ask() + 100),
+  }
+}
+
+// Same handler, but it does not forward (result row has no Ask).
+fn const42(body: () -> a ! {Ask | e}) -> a ! e {
+  handle body() {
+    ask() => resume(42),
+  }
+}
+
+fn client() -> Int ! Ask {
+  ask()
+}
+
+fn main() ! Console {
+  let a = handle { plus100(fn() { ask() }) } { ask() => resume(1) }
+  println("lambda {a}")
+  let b = handle { plus100(client) } { ask() => resume(1) }
+  println("named {b}")
+  let c = handle { plus100_mono(fn() { ask() }) } { ask() => resume(1) }
+  println("mono {c}")
+  let d = handle { const42(fn() { ask() }) } { ask() => resume(1) }
+  println("const {d}")
+}

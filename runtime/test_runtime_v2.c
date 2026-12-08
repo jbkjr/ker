@@ -671,10 +671,10 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         kt_prompt_push(healthy_ctx,&p1,0xAA,NULL,kt_unit(),NULL);
         kt_prompt_push(healthy_ctx,&p2,0xAA,NULL,kt_unit(),NULL);
         /* Normative innermost-out merge-walk: dup sits OUTSIDE mask (`dup { mask { perform } }`). */
-        KtEvFrame mask1={NULL,0xAA,+1,0};
-        KtEvFrame dup_outer={NULL,0xAA,-1,0};
-        KtEvFrame mask_inner={&dup_outer,0xAA,+1,0};
-        KtEvFrame other={&mask1,0xBB,+1,0};
+        KtEvFrame mask1={NULL,0xAA,+1,0,0};
+        KtEvFrame dup_outer={NULL,0xAA,-1,0,0};
+        KtEvFrame mask_inner={&dup_outer,0xAA,+1,0,0};
+        KtEvFrame other={&mask1,0xBB,+1,0,0};
         assert(kt_prompt_find_ev(healthy_ctx,NULL,0xAA)==&p2);
         assert(kt_prompt_find_ev(healthy_ctx,&mask1,0xAA)==&p1);
         assert(kt_prompt_find_ev(healthy_ctx,&other,0xAA)==&p1);
@@ -687,6 +687,71 @@ static void review_fixes_test(KtCtx *healthy_ctx) {
         assert(kt_prompt_find_ev(healthy_ctx,ev_m,0xAA)==&p3);
         kt_prompt_pop(healthy_ctx,&p3);
         assert(kt_prompt_find_ev(healthy_ctx,ev_m,0xAA)==&p1);
+        kt_prompt_pop(healthy_ctx,&p2);
+        kt_prompt_pop(healthy_ctx,&p1);
+        no_leaks(healthy_ctx);
+    }
+    /* 9. Fable rc3 B1: MaskBehind[L, k] lifts only a lookup already >= k
+     * skips deep (an L from the callee's tail), composes with Dup and
+     * Barrier frames, and behind = 0 is a plain Mask. */
+    {
+        KtPrompt p1,p2,p3,p4; /* p4 innermost */
+        kt_prompt_push(healthy_ctx,&p1,0xAA,NULL,kt_unit(),NULL);
+        kt_prompt_push(healthy_ctx,&p2,0xAA,NULL,kt_unit(),NULL);
+        kt_prompt_push(healthy_ctx,&p3,0xAA,NULL,kt_unit(),NULL);
+        kt_prompt_push(healthy_ctx,&p4,0xAA,NULL,kt_unit(),NULL);
+        /* behind = 0 via the helper: identical to kt_ev_push_mask. */
+        KtEvFrame b0, m0;
+        KtEvidence ev_b0=kt_ev_push_mask_behind(healthy_ctx,&b0,NULL,0xAA,+1,0u);
+        KtEvidence ev_m0=kt_ev_push_mask(healthy_ctx,&m0,NULL,0xAA,+1);
+        assert(b0.behind==0 && m0.behind==0);
+        assert(kt_prompt_find_ev(healthy_ctx,ev_b0,0xAA)==&p3);
+        assert(kt_prompt_find_ev(healthy_ctx,ev_m0,0xAA)==&p3);
+        /* behind = 1: the callee's own L (skip 0) is not lifted... */
+        KtEvFrame mb1;
+        KtEvidence ev_mb1=kt_ev_push_mask_behind(healthy_ctx,&mb1,NULL,0xAA,+1,1u);
+        assert(mb1.behind==1);
+        assert(kt_prompt_find_ev(healthy_ctx,ev_mb1,0xAA)==&p4);
+        assert(kt_evidence_skip(ev_mb1,0xAA)==0);
+        /* ...a tail L (one inner mask: skip 1) is: 1 -> 2. */
+        KtEvFrame t_mb1={NULL,0xAA,+1,0,1};
+        KtEvFrame t_m0={&t_mb1,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&t_m0,0xAA)==&p2);
+        assert(kt_evidence_skip(&t_m0,0xAA)==2);
+        /* behind = 2: skip 0 and 1 pass unchanged, skip 2 -> 3. */
+        KtEvFrame t_mb2={NULL,0xAA,+1,0,2};
+        KtEvFrame t2_m0a={&t_mb2,0xAA,+1,0,0};
+        KtEvFrame t2_m0b={&t2_m0a,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&t_mb2,0xAA)==&p4);
+        assert(kt_prompt_find_ev(healthy_ctx,&t2_m0a,0xAA)==&p3);
+        assert(kt_prompt_find_ev(healthy_ctx,&t2_m0b,0xAA)==&p1);
+        /* Two nested MaskBehind[L, 1]: skip 0 -> 0 -> 0, skip 1 -> 2 -> 3. */
+        KtEvFrame n_outer={NULL,0xAA,+1,0,1};
+        KtEvFrame n_inner={&n_outer,0xAA,+1,0,1};
+        KtEvFrame n_m0={&n_inner,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&n_inner,0xAA)==&p4);
+        assert(kt_prompt_find_ev(healthy_ctx,&n_m0,0xAA)==&p1);
+        /* Dup composes unchanged: 1 -dup-> 0 -mb1-> 0; 2 -dup-> 1 -mb1-> 2. */
+        KtEvFrame d_mb1={NULL,0xAA,+1,0,1};
+        KtEvFrame d_dup={&d_mb1,0xAA,-1,0,0};
+        KtEvFrame d_m0a={&d_dup,0xAA,+1,0,0};
+        KtEvFrame d_m0b={&d_m0a,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&d_m0a,0xAA)==&p4);
+        assert(kt_prompt_find_ev(healthy_ctx,&d_m0b,0xAA)==&p2);
+        /* Another label's frames are ignored. */
+        KtEvFrame o_mb0={NULL,0xBB,+1,0,0};
+        KtEvFrame o_m0={&o_mb0,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&o_m0,0xAA)==&p3);
+        /* Barrier (a clause of p3's handler: hides p4) under MaskBehind[L, 1]. */
+        KtEvFrame bar;
+        KtEvidence ev_bar=kt_ev_push_barrier(healthy_ctx,&bar,NULL,&p3);
+        assert(bar.behind==0);
+        KtEvFrame bb_mb1={(const KtEvFrame *)ev_bar,0xAA,+1,0,1};
+        KtEvFrame bb_m0={&bb_mb1,0xAA,+1,0,0};
+        assert(kt_prompt_find_ev(healthy_ctx,&bb_mb1,0xAA)==&p3); /* own L: nearest visible */
+        assert(kt_prompt_find_ev(healthy_ctx,&bb_m0,0xAA)==&p1);  /* tail L: 1 -> 2, p4 hidden */
+        kt_prompt_pop(healthy_ctx,&p4);
+        kt_prompt_pop(healthy_ctx,&p3);
         kt_prompt_pop(healthy_ctx,&p2);
         kt_prompt_pop(healthy_ctx,&p1);
         no_leaks(healthy_ctx);

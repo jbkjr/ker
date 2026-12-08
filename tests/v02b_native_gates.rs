@@ -1765,3 +1765,42 @@ fn rc2_native_read_write_file_matches_eval() {
         assert_eq!(no, want, "native {}", f.display());
     }
 }
+
+/// v0.2b-rc3 B1 (Fable): `MaskBehind[L, k]`. A forwarding handler handles
+/// its body's own `L` but never captures an `L` hidden in the body's tail
+/// `e`; contraction over extension (§3.2) and the rc2 forwarding shapes stay
+/// as they were. Eval and native (ASan/UBSan, at `--opt 0` and `--opt 2`).
+#[test]
+fn rc3_mask_behind_parity() {
+    let cases = [
+        (
+            "tests/programs/rc3_mask_evil.ker",
+            "E1 102001\nE2 107001\nCALLER handler got write control\nCALLER handler got write secret-token\n",
+        ),
+        ("tests/programs/rc3_mask_capture.ker", "C1 7001\nC2 2001\nC3 7001\nC4 102001\nC5 102102\nC6 7007\n"),
+        ("tests/programs/rc3_forward_min.ker", "lambda 101\nnamed 101\nmono 101\nconst 42\n"),
+    ];
+    for (path, want) in cases {
+        let f = root().join(path);
+        assert_eq!(parity(&f).0, want, "{path}");
+        assert!(!want.contains("EVIL") && !want.contains("HONEST"));
+        for opt in ["0", "2"] {
+            let (nc, no, ne) = native_asan(&f, &["--opt", opt]);
+            assert_eq!((nc, program_output(&no).as_str()), (0, want), "{path} --opt {opt}:\n{ne}");
+        }
+    }
+}
+
+/// v0.2b-rc3 B2 (Fable): a non-resuming `ctl` clause that returns (or reads)
+/// the handler `state` answers with the state at clause time, before the
+/// inner `finally` updates it: natively too, at every optimization level.
+#[test]
+fn rc3_ctl_clause_reads_state_at_clause_time() {
+    let f = root().join("tests/programs/rc3_ctl_state_variants.ker");
+    let want = "v1 = 5\nv2 = 5\nv3 = 50\nv4 = [5]\nclause sees n=5\ninc -> n=6\nv5 = 5\n";
+    assert_eq!(parity(&f).0, want);
+    for opt in ["0", "2"] {
+        let (nc, no, ne) = native_asan(&f, &["--opt", opt]);
+        assert_eq!((nc, program_output(&no).as_str()), (0, want), "--opt {opt}:\n{ne}");
+    }
+}

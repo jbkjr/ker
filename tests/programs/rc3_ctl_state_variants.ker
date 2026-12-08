@@ -1,0 +1,66 @@
+// v0.2b-rc3 B2 (Fable): a non-resuming `ctl` clause's answer is the handler
+// state at clause time, before the inner `finally` (which updates it) runs.
+effect Bail {
+  ctl bail() -> Int
+  inc() -> Unit
+}
+
+fn body() -> Int ! Bail {
+  handle {
+    let _ = bail()
+    0
+  } {
+    finally => inc(),
+  }
+}
+
+fn v1() -> Int {
+  handle body() state n = 5 {
+    return(x) => x,
+    bail() => n,
+    inc() => { n += 1; resume() },
+  }
+}
+
+fn v2() -> Int {
+  handle body() state n = 5 {
+    return(x) => x,
+    bail() => n + 0,
+    inc() => { n += 1; resume() },
+  }
+}
+
+fn v3() -> Int {
+  handle body() state n = 5 {
+    return(x) => x,
+    bail() => {
+      let v = n
+      v * 10
+    },
+    inc() => { n += 1; resume() },
+  }
+}
+
+fn v4() -> Array[Int] {
+  handle { let _ = body(); [0] } state xs = [5] {
+    return(x) => x,
+    bail() => xs,
+    inc() => { xs = xs.push(6); resume() },
+  }
+}
+
+fn v5() -> Int ! Console {
+  handle body() state n = 5 {
+    return(x) => x,
+    bail() => { println("clause sees n={n}"); n },
+    inc() => { n += 1; println("inc -> n={n}"); resume() },
+  }
+}
+
+fn main() ! Console {
+  println("v1 = {v1()}")
+  println("v2 = {v2()}")
+  println("v3 = {v3()}")
+  println("v4 = {v4()}")
+  println("v5 = {v5()}")
+}
