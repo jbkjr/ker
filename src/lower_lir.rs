@@ -590,12 +590,22 @@ impl TypeEnv {
 // Effect & Safe Restricted Local-Once Tape Analysis
 // ============================================================================
 
+/// `ClausePlan::Never::packet_field_map` entry for an erased argument that is
+/// not stored in the abort packet.
+const NEVER_ARG_ERASED: u32 = u32::MAX;
+
 #[derive(Debug, Clone)]
 enum ClausePlan {
     Never {
         op_idx: u32,
         packet_layout: Option<Layout>,
         packet_field_map: Vec<u32>,
+        /// The clause body runs at the perform site (as its own function,
+        /// under the handler's outer evidence) before the continuation is
+        /// unwound, so its effects precede inner finalizers as in the
+        /// reference semantics; the packet then carries its result (one
+        /// field, or none for `Unit`) instead of the operation's arguments.
+        early: bool,
     },
     Tail {
         op_idx: u32,
@@ -709,6 +719,30 @@ fn collect_pattern_binds(p: &Pattern, out: &mut BTreeSet<Local>) {
             }
         }
         Pattern::Wild | Pattern::Lit(_) => {}
+    }
+}
+
+/// At a resuming clause's entry, load (and retain) each handler capture the
+/// clause body mentions from its prompt into `cenv`.
+#[allow(clippy::too_many_arguments)]
+fn load_clause_captures(
+    mir: &Mir,
+    crf: &mut RawFun,
+    b: B,
+    hid: HandlerId,
+    prompt_v: V,
+    body: E,
+    caps: &[(Local, Val)],
+    cenv: &mut BTreeMap<Local, V>,
+    span: SpanId,
+) {
+    for (idx, &(l, val)) in caps.iter().enumerate() {
+        if !mentions_local(mir, body, l) {
+            continue;
+        }
+        let v = crf.fresh_val(val);
+        crf.emit(b, vec![v], RawOp::Lir(Op::PromptCap(hid, prompt_v, idx as u32)), span);
+        cenv.insert(l, v);
     }
 }
 
@@ -1744,6 +1778,14 @@ impl<'a> LowerCtx<'a> {
 
         // 3. Validate every M::Handle in the module and build HandlerPlans.
         let n_exprs = self.mir.exprs.len();
+        // Types of every local by its uses (locals are unique program-wide),
+        // for outer locals a clause captures.
+        let mut var_tys: BTreeMap<Local, T> = BTreeMap::new();
+        for x in &self.mir.exprs {
+            if let M::Var(l) = &x.op {
+                var_tys.entry(*l).or_insert(x.ty);
+            }
+        }
         for ei in 0..n_exprs {
             let e = E(ei as u32);
             let M::Handle(h) = &self.mir.exprs[ei].op else {
@@ -1832,25 +1874,73 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         }
-                        if arg_vals.iter().any(|v| v.rep == Rep::Erased) {
+                        // A `-> Never` operation unwinds first (abort semantics);
+                        // any other non-resuming clause runs at the perform site.
+                        let op_aborts = eff_decl
+                            .and_then(|ed| ed.ops.get(op_idx as usize))
+                            .is_none_or(|od| od.abort);
+                        let early = !op_aborts
+                            && is_strictly_pure_expr(self.mir, c.body, &self.effectful_defs)
+                                .is_err()
+                            && !h.state.is_some_and(|(sl, _)| mentions_local(self.mir, c.body, sl))
+                            && handler_res_val.rep != Rep::Erased
+                            && handler_res_val.mode != Mode::Borrowed;
+                        if early {
+                            let packet_layout = (handler_res_val.rep != Rep::Unit).then(|| {
+                                self.ty_env
+                                    .build_heap_layout_from_fields(
+                                        &[handler_res_val],
+                                        BTreeSet::from([0]),
+                                    )
+                                    .0
+                            });
+                            clause_plans.push(ClausePlan::Never {
+                                op_idx,
+                                packet_layout,
+                                packet_field_map: Vec::new(),
+                                early: true,
+                            });
+                            continue;
+                        }
+                        // An erased argument (an operand of type `Never`,
+                        // `Bytes` or a handle) has no fixed-cell slot: it is
+                        // dropped at the perform site and left out of the
+                        // packet, which is sound while the clause ignores it.
+                        if c.args.iter().zip(&arg_vals).any(|(&a, v)| {
+                            v.rep == Rep::Erased && mentions_local(self.mir, c.body, a)
+                        }) {
                             errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Never clause {:?} receives a dynamically typed argument",
+                                "E_NATIVE_UNSUPPORTED: Never clause {:?} uses a dynamically typed argument",
                                 c.op
                             ));
                             continue;
                         }
-                        let (packet_layout, packet_field_map) = if arg_vals.is_empty() {
-                            (None, vec![])
+                        let kept: Vec<Val> =
+                            arg_vals.iter().copied().filter(|v| v.rep != Rep::Erased).collect();
+                        let (packet_layout, packet_field_map) = if kept.is_empty() {
+                            (None, vec![NEVER_ARG_ERASED; arg_vals.len()])
                         } else {
                             let (l, fm) = self
                                 .ty_env
-                                .build_heap_layout_from_fields(&arg_vals, BTreeSet::from([0]));
-                            (Some(l), fm)
+                                .build_heap_layout_from_fields(&kept, BTreeSet::from([0]));
+                            let mut it = fm.into_iter();
+                            let full = arg_vals
+                                .iter()
+                                .map(|v| {
+                                    if v.rep == Rep::Erased {
+                                        NEVER_ARG_ERASED
+                                    } else {
+                                        it.next().unwrap_or(NEVER_ARG_ERASED)
+                                    }
+                                })
+                                .collect();
+                            (Some(l), full)
                         };
                         clause_plans.push(ClausePlan::Never {
                             op_idx,
                             packet_layout,
                             packet_field_map,
+                            early: false,
                         });
                     }
                     ResumeKind::Tail => {
@@ -1872,24 +1962,8 @@ impl<'a> LowerCtx<'a> {
                         let effectful =
                             verify_tail_clause_purity(self.mir, c.body, &self.effectful_defs)
                                 .is_err();
-                        // Check no free captures outside (args, k, state).
-                        let mut allowed = BTreeSet::new();
-                        for &a in &c.args {
-                            allowed.insert(a);
-                        }
-                        allowed.insert(k);
-                        if let Some((st_l, _)) = h.state {
-                            allowed.insert(st_l);
-                        }
-                        let mut free = BTreeSet::new();
-                        collect_free_locals(self.mir, c.body, &mut allowed, &mut free);
-                        if !free.is_empty() {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Tail clause {:?} captures outer locals {free:?}",
-                                c.op
-                            ));
-                            continue;
-                        }
+                        // Outer locals the clause reads travel on its prompt
+                        // (`StorePromptCaps` / `PromptCap`, see `lower_handle`).
                         clause_plans.push(ClausePlan::Tail { op_idx, effectful });
                     }
                     ResumeKind::Once => {
@@ -1923,25 +1997,8 @@ impl<'a> LowerCtx<'a> {
                             ));
                             continue;
                         }
-                        // Ensure clause itself does not capture outer non-state locals.
-                        let mut allowed = BTreeSet::new();
-                        for &a in &c.args {
-                            allowed.insert(a);
-                        }
-                        allowed.insert(k);
-                        if let Some((st_l, _)) = h.state {
-                            allowed.insert(st_l);
-                        }
-                        let mut clause_free = BTreeSet::new();
-                        collect_free_locals(self.mir, c.body, &mut allowed, &mut clause_free);
-                        if !clause_free.is_empty() {
-                            errors.push(format!(
-                                "E_NATIVE_UNSUPPORTED: Once clause {:?} captures outer locals {clause_free:?}",
-                                c.op
-                            ));
-                            continue;
-                        }
-
+                        // Outer locals the clause reads travel on its prompt
+                        // (`StorePromptCaps` / `PromptCap`, see `lower_handle`).
                         match match_safe_local_once_clause(
                             self.mir,
                             c.body,
@@ -1977,7 +2034,7 @@ impl<'a> LowerCtx<'a> {
                                 let cap_locals: Vec<Local> = caps_set.into_iter().collect();
                                 let mut cap_ok = true;
                                 for &cl in &cap_locals {
-                                    let Some(&ct) = local_tys.get(&cl) else {
+                                    let Some(&ct) = local_tys.get(&cl).or_else(|| var_tys.get(&cl)) else {
                                         errors.push(format!(
                                             "E_NATIVE_UNSUPPORTED: Once postlude capture {cl:?} has unknown type"
                                         ));
@@ -2070,6 +2127,21 @@ impl<'a> LowerCtx<'a> {
                     param_vals.len()
                 ));
                 continue;
+            }
+            // A termination measure is called with every parameter of its
+            // function. When it reads none of the heap ones it borrows them,
+            // so the call neither duplicates nor un-uniques them (an
+            // accumulator stays a unique owner across `decreases n`); an
+            // owned argument beside borrowed ones of unknown provenance would
+            // be a conflicting alias, so a measure reading any keeps them all.
+            let mut param_vals = param_vals;
+            let heap = |v: &Val| matches!(v.rep, Rep::Ref(_)) && v.mode == Mode::Owned;
+            if sym.2.path.last().is_some_and(|n| n.contains("#measure"))
+                && param_vals.iter().zip(&def.params).all(|(v, &l)| !heap(v) || !mentions_local(self.mir, def.body, l))
+            {
+                for v in param_vals.iter_mut().filter(|v| heap(v)) {
+                    v.mode = Mode::Borrowed;
+                }
             }
             let takes_ev = self.effectful_defs.contains(sym);
             let mut full_params = Vec::with_capacity(param_vals.len() + usize::from(takes_ev));
@@ -2175,9 +2247,46 @@ impl<'a> LowerCtx<'a> {
             for sym in &unique_candidates {
                 let sig_id = self.funcs[sym].sig;
                 if !self.sigs[sig_id.index()].unique_result
-                    && fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs)
+                    && fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs, &BTreeSet::new())
                 {
                     self.sigs[sig_id.index()].unique_result = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Then the conditional form: a function whose result is deeply unique
+        // whenever its owned `Ref` arguments are (an accumulator threaded into
+        // the result). Greatest fixpoint: assume it of every candidate, then
+        // drop the ones that fail until stable, so self-recursion through an
+        // accumulator (`build_list(n - 1, Cons(n, acc))`) proves itself.
+        let mut cond: Vec<Sym> = Vec::new();
+        for sym in &unique_candidates {
+            let sig = &mut self.sigs[self.funcs[sym].sig.index()];
+            if sig.unique_result {
+                continue;
+            }
+            let from: BTreeSet<usize> = sig
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(i, v)| v.mode == Mode::Owned && matches!(v.rep, Rep::Ref(_)) && !sig.unique_params.contains(i))
+                .map(|(i, _)| i)
+                .collect();
+            if !from.is_empty() {
+                sig.unique_result_from = from;
+                cond.push(sym.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for sym in &cond {
+                let sig_id = self.funcs[sym].sig;
+                let from = self.sigs[sig_id.index()].unique_result_from.clone();
+                if !from.is_empty() && !fun_returns_deep_unique(&self.funcs[sym], &self.sigs, &self.funcs, &from) {
+                    self.sigs[sig_id.index()].unique_result_from.clear();
                     changed = true;
                 }
             }
@@ -2488,7 +2597,7 @@ fn collect_let_types(mir: &Mir, e: E, out: &mut BTreeMap<Local, T>) {
 
 /// Conservative check for whether a finalized `Fun` returns a provably deep-unique `Ref`
 /// (never calling `Op::Dup` on any returned root, never returning non-unique params/calls).
-fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, Fun>) -> bool {
+fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, Fun>, assume: &BTreeSet<usize>) -> bool {
     let mut is_deep = vec![false; fun.vals.len()];
     // Fixpoint over SSA defs & block params.
     let mut preds: Vec<Vec<(B, usize)>> = vec![vec![]; fun.blocks.len()];
@@ -2499,7 +2608,7 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
     }
     let sig = &sigs[fun.sig.index()];
     for (pi, &pv) in fun.blocks[fun.entry.index()].params.iter().enumerate() {
-        if sig.unique_params.contains(&pi) {
+        if sig.unique_params.contains(&pi) || assume.contains(&pi) {
             is_deep[pv.index()] = true;
         }
     }
@@ -2531,9 +2640,7 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                     Op::AllocReuse(_, _, _, vs) => vs.iter().all(|&v| {
                         fun.vals[v.index()].mode != Mode::Owned || is_deep[v.index()]
                     }),
-                    Op::Call(Target::Direct(sym), _) => funcs
-                        .get(sym)
-                        .is_some_and(|f| sigs[f.sig.index()].unique_result),
+                    Op::Call(Target::Direct(sym), args) => call_returns_deep_unique(sym, args, &is_deep, sigs, funcs),
                     _ => false,
                 };
                 is_deep[dst.index()] = d;
@@ -2659,11 +2766,27 @@ fn fun_returns_deep_unique(fun: &Fun, sigs: &[Signature], funcs: &BTreeMap<Sym, 
                     return false;
                 }
             }
+            Term::TailCall(Target::Direct(sym), args) => {
+                if !call_returns_deep_unique(sym, args, &is_deep, sigs, funcs) {
+                    return false;
+                }
+            }
             Term::TailCall(..) => return false,
             _ => {}
         }
     }
     any_ret
+}
+
+/// Whether a direct call's result is deeply unique: the callee promises it
+/// outright, or conditionally on arguments that are deeply unique here.
+fn call_returns_deep_unique(sym: &Sym, args: &[V], is_deep: &[bool], sigs: &[Signature], funcs: &BTreeMap<Sym, Fun>) -> bool {
+    funcs.get(sym).is_some_and(|f| {
+        let s = &sigs[f.sig.index()];
+        s.unique_result
+            || (!s.unique_result_from.is_empty()
+                && s.unique_result_from.iter().all(|&i| args.get(i).is_some_and(|a| is_deep[a.index()])))
+    })
 }
 
 // ============================================================================
@@ -2900,6 +3023,16 @@ impl FnBuilder<'_, '_, '_> {
                         arg_vs.push(av);
                     }
                     let callee_sig = self.ctx.sigs[sig_id.index()].clone();
+                    // Borrowed parameters (a measure's unread heap params).
+                    for (av, want) in arg_vs.iter_mut().zip(&callee_sig.params) {
+                        let have = self.rf.vals[av.index()];
+                        if want.mode == Mode::Borrowed && have.mode == Mode::Owned && have.rep == want.rep {
+                            let bv = self.rf.fresh_val(Val::borrowed(have.rep));
+                            self.rf.borrow_owners.insert(bv, *av);
+                            self.rf.emit(self.cur_b, vec![bv], RawOp::Lir(Op::Borrow(*av)), span);
+                            *av = bv;
+                        }
+                    }
                     if callee_sig.status.abort {
                         let ok_v = self.rf.fresh_val(callee_sig.result);
                         let ok_b = self.rf.new_block(vec![ok_v], false);
@@ -4154,9 +4287,26 @@ impl FnBuilder<'_, '_, '_> {
             state: st_val_opt,
         });
 
+        // Outer locals read by resuming clauses, which run as their own
+        // functions: they ride on the prompt (`StorePromptCaps` after the
+        // push, `PromptCap` in the clause, released by `PopPrompt`).
+        let clause_caps = self.handler_clause_captures(h, &plan, env)?;
+        let clause_cap_vals: Vec<(Local, Val)> = clause_caps
+            .iter()
+            .map(|&(l, v)| {
+                let val = self.rf.vals[v.index()];
+                let mode = if matches!(val.rep, Rep::Ref(_) | Rep::Erased) {
+                    Mode::Owned
+                } else {
+                    Mode::Copy
+                };
+                (l, Val { mode, ..val })
+            })
+            .collect();
+
         // Build clause functions indexed by canonical `op_idx`.
         let mut clause_syms_by_idx: Vec<Option<Sym>> = vec![None; n_ops];
-        let mut never_clauses: Vec<(u32, &Clause, Option<Layout>, Vec<u32>)> = Vec::new();
+        let mut never_clauses: Vec<(u32, &Clause, Option<Layout>, Vec<u32>, bool)> = Vec::new();
         let eff_decl = self.ctx.mir.effects.get(&h.label.effect);
 
         for (clause, cplan) in h.clauses.iter().zip(&plan.clauses) {
@@ -4202,6 +4352,7 @@ impl FnBuilder<'_, '_, '_> {
                         clause,
                         &op_arg_vals,
                         op_ret_val,
+                        &clause_cap_vals,
                         span,
                     )?;
                     clause_syms_by_idx[op_idx as usize] = Some(csym);
@@ -4229,6 +4380,7 @@ impl FnBuilder<'_, '_, '_> {
                         *result_local,
                         *postlude,
                         cap_locals,
+                        &clause_cap_vals,
                         span,
                     )?;
                     clause_syms_by_idx[op_idx as usize] = Some(csym);
@@ -4236,18 +4388,38 @@ impl FnBuilder<'_, '_, '_> {
                 ClausePlan::Never {
                     packet_layout,
                     packet_field_map,
+                    early,
                     ..
                 } => {
-                    let csym = self.lower_never_clause_stub(
-                        op_idx,
-                        &op_arg_vals,
-                        op_ret_val,
-                        *packet_layout,
-                        packet_field_map,
-                        span,
-                    )?;
+                    let csym = if *early {
+                        self.lower_early_never_clause_fn(
+                            hid,
+                            op_idx,
+                            clause,
+                            &op_arg_vals,
+                            op_ret_val,
+                            *packet_layout,
+                            &clause_cap_vals,
+                            span,
+                        )?
+                    } else {
+                        self.lower_never_clause_stub(
+                            op_idx,
+                            &op_arg_vals,
+                            op_ret_val,
+                            *packet_layout,
+                            packet_field_map,
+                            span,
+                        )?
+                    };
                     clause_syms_by_idx[op_idx as usize] = Some(csym);
-                    never_clauses.push((op_idx, clause, *packet_layout, packet_field_map.clone()));
+                    never_clauses.push((
+                        op_idx,
+                        clause,
+                        *packet_layout,
+                        packet_field_map.clone(),
+                        *early,
+                    ));
                 }
             }
         }
@@ -4282,8 +4454,10 @@ impl FnBuilder<'_, '_, '_> {
             }),
             span,
         );
+        self.store_clause_captures(hid, prompt_v, &clause_caps, span);
 
         // Optional finally arming.
+        let mut fin_can_abort = false;
         if let Some(fin_e) = h.finally {
             let mir = self.ctx.mir;
             // The handler state is read from the prompt when the finalizer
@@ -4295,6 +4469,7 @@ impl FnBuilder<'_, '_, '_> {
             let reads_state = h.state.is_some_and(|(l, _)| mentions_local(mir, fin_e, l));
             let effectful = is_strictly_pure_expr(mir, fin_e, &self.ctx.effectful_defs).is_err();
             let via_prompt = reads_state || effectful;
+            fin_can_abort = effectful;
             let mut cap_vs = Vec::with_capacity(cap_locals.len() + 2);
             if via_prompt {
                 cap_vs.push(outer_ev);
@@ -4346,6 +4521,12 @@ impl FnBuilder<'_, '_, '_> {
             if h.finally.is_some() {
                 self.rf
                     .emit(self.cur_b, vec![], RawOp::Lir(Op::RunFinally(prompt_v)), span);
+                if fin_can_abort {
+                    // An abort performed by the finalizer (reference §3.1)
+                    // leaves the handler: claim nothing (the finalizer runs
+                    // outside its own handler), pop, and send it outwards.
+                    self.continue_after_finally_abort(prompt_v, span);
+                }
             }
             let mut renv = env.clone();
             renv.insert(h.ret.0, body_v);
@@ -4455,7 +4636,7 @@ impl FnBuilder<'_, '_, '_> {
                     .terminate(trap_b, Term::Trap(TrapCode::Explicit, span), span);
                 let mut sw_arms = Vec::with_capacity(never_clauses.len());
                 let mut arm_bs = Vec::with_capacity(never_clauses.len());
-                for &(op_idx, _, _, _) in &never_clauses {
+                for &(op_idx, _, _, _, _) in &never_clauses {
                     let ab = self.rf.new_block(vec![], false);
                     sw_arms.push((u64::from(op_idx), (ab, vec![])));
                     arm_bs.push(ab);
@@ -4466,11 +4647,13 @@ impl FnBuilder<'_, '_, '_> {
                     span,
                 );
 
-                for ((_, clause, pkt_layout, pkt_fmap), arm_b) in
+                for ((_, clause, pkt_layout, pkt_fmap, early), arm_b) in
                     never_clauses.into_iter().zip(arm_bs)
                 {
                     self.cur_b = arm_b;
                     let mut cenv = env.clone();
+                    // An early clause already ran: its packet holds the answer.
+                    let mut early_av: Option<V> = None;
                     // Unbox abort arguments if present (using verified GuardDescriptor + Unbox).
                     if let Some(playout) = pkt_layout {
                         let ok_g = self.rf.new_block(vec![], false);
@@ -4495,8 +4678,15 @@ impl FnBuilder<'_, '_, '_> {
                             RawOp::Lir(Op::Unbox(playout, pkt_v)),
                             span,
                         );
-                        for (i, &arg_l) in clause.args.iter().enumerate() {
-                            let lir_slot = pkt_fmap[i];
+                        let slots: Vec<(Option<Local>, u32)> = if early {
+                            vec![(None, 0)]
+                        } else {
+                            clause.args.iter().map(|&a| Some(a)).zip(pkt_fmap.iter().copied()).collect()
+                        };
+                        for (arg_l, lir_slot) in slots {
+                            if lir_slot == NEVER_ARG_ERASED {
+                                continue;
+                            }
                             let fval =
                                 self.ctx.ty_env.layouts[playout.index()].fields[lir_slot as usize];
                             let av = if fval.mode == Mode::Owned {
@@ -4526,8 +4716,19 @@ impl FnBuilder<'_, '_, '_> {
                                 );
                                 dv
                             };
-                            cenv.insert(arg_l, av);
+                            match arg_l {
+                                Some(l) => {
+                                    cenv.insert(l, av);
+                                }
+                                None => early_av = Some(av),
+                            }
                         }
+                    }
+                    if early && early_av.is_none() {
+                        let uv = self.rf.fresh_val(Val::copy(Rep::Unit));
+                        self.rf
+                            .emit(self.cur_b, vec![uv], RawOp::Lir(Op::Const(Literal::Unit)), span);
+                        early_av = Some(uv);
                     }
 
                     if let Some((st_l, _)) = h.state {
@@ -4543,7 +4744,28 @@ impl FnBuilder<'_, '_, '_> {
                         }
                     }
 
-                    if !plan.has_tape_clauses {
+                    if let Some(av) = early_av {
+                        let answer = if plan.has_tape_clauses {
+                            let folded = self.rf.fresh_val(res_val);
+                            self.rf.emit(
+                                self.cur_b,
+                                vec![folded],
+                                RawOp::Lir(Op::TapeFold {
+                                    prompt: prompt_v,
+                                    value: av,
+                                }),
+                                span,
+                            );
+                            folded
+                        } else {
+                            av
+                        };
+                        self.rf
+                            .emit(self.cur_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
+                        merge_reached = true;
+                        self.rf
+                            .terminate(self.cur_b, Term::Jump((merge_b, vec![answer])), span);
+                    } else if !plan.has_tape_clauses {
                         self.rf
                             .emit(self.cur_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
                         if let Some(av) = self.lower_expr(clause.body, &cenv)? {
@@ -4617,6 +4839,40 @@ impl FnBuilder<'_, '_, '_> {
         self.cur_ev = Some(masked);
     }
 
+    /// After a normal-path `RunFinally` whose finalizer may abort: continue
+    /// in a fresh block when no abort is pending; otherwise pop the prompt
+    /// and propagate the finalizer's abort to the enclosing abort target.
+    fn continue_after_finally_abort(&mut self, prompt_v: V, span: SpanId) {
+        let op_v = self.rf.fresh_val(Val::copy(Rep::I32));
+        let pkt_v = self.rf.fresh_val(Val::owned(Rep::Erased));
+        let ok_b = self.rf.new_block(vec![op_v, pkt_v], false);
+        let unmatched_b = self.rf.new_block(vec![], true);
+        self.rf.terminate(
+            self.cur_b,
+            Term::ClaimAbort {
+                prompt: prompt_v,
+                matched: (ok_b, vec![]),
+                unmatched: (unmatched_b, vec![]),
+            },
+            span,
+        );
+        self.cur_b = unmatched_b;
+        self.rf
+            .emit(unmatched_b, vec![], RawOp::Lir(Op::PopPrompt(prompt_v)), span);
+        let fn_can_abort = self.ctx.sigs[self.rf.sig.index()].status.abort;
+        if let Some(&outer_ab) = self.abort_stack.last() {
+            self.rf
+                .terminate(unmatched_b, Term::Jump((outer_ab, vec![])), span);
+        } else if fn_can_abort {
+            self.rf.terminate(unmatched_b, Term::Propagate, span);
+        } else {
+            self.rf
+                .terminate(unmatched_b, Term::Trap(TrapCode::Explicit, span), span);
+        }
+        self.cur_b = ok_b;
+        self.rf.emit(ok_b, vec![], RawOp::Lir(Op::Drop(pkt_v)), span);
+    }
+
     /// Wire the abort exit `ab` of code running under the still-active
     /// `prompt`: the abort is claimed against the prompt (it cannot target
     /// it, so a match is a cold trap); otherwise the prompt is popped and the
@@ -4654,6 +4910,92 @@ impl FnBuilder<'_, '_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Outer locals that the handler's resuming (`Tail` / `LocalOnceTape`)
+    /// clauses read, in a fixed order, with their values in `env`. Never
+    /// clauses run in the handler's own function and read `env` directly.
+    fn handler_clause_captures(
+        &mut self,
+        h: &Handler,
+        plan: &HandlerPlan,
+        env: &BTreeMap<Local, V>,
+    ) -> Result<Vec<(Local, V)>, Vec<String>> {
+        let mir = self.ctx.mir;
+        let mut free = BTreeSet::new();
+        for (clause, cplan) in h.clauses.iter().zip(&plan.clauses) {
+            if matches!(cplan, ClausePlan::Never { early: false, .. }) {
+                continue;
+            }
+            let mut bound: BTreeSet<Local> = clause.args.iter().copied().collect();
+            bound.extend(clause.k);
+            bound.extend(h.state.map(|(l, _)| l));
+            collect_free_locals(mir, clause.body, &mut bound, &mut free);
+        }
+        const MAX_CLAUSE_CAPS: usize = 8;
+        if free.len() > MAX_CLAUSE_CAPS {
+            return Err(vec![format!(
+                "E_NATIVE_UNSUPPORTED: native handler clauses capture {} outer locals (at most {MAX_CLAUSE_CAPS})",
+                free.len()
+            )]);
+        }
+        let mut caps = Vec::with_capacity(free.len());
+        for l in free {
+            let v = *env
+                .get(&l)
+                .ok_or_else(|| vec![format!("handler clause capture {l:?} is not in scope")])?;
+            let val = self.rf.vals[v.index()];
+            let storable = match val.rep {
+                Rep::Ref(k) => self
+                    .ctx
+                    .ty_env
+                    .layouts
+                    .get(k.index())
+                    .is_none_or(|d| d.kind != LayoutKind::Runtime(RtObj::Dir)),
+                Rep::Evidence | Rep::Prompt | Rep::Token(_) => false,
+                _ => true,
+            };
+            if !storable || (val.mode == Mode::Borrowed && !matches!(val.rep, Rep::Ref(_) | Rep::Erased)) {
+                return Err(vec![
+                    "E_NATIVE_UNSUPPORTED: native handler clause captures a value that cannot be stored on its prompt"
+                        .into(),
+                ]);
+            }
+            caps.push((l, v));
+        }
+        Ok(caps)
+    }
+
+    /// Store a handler's clause captures on its freshly pushed prompt.
+    fn store_clause_captures(
+        &mut self,
+        hid: HandlerId,
+        prompt_v: V,
+        caps: &[(Local, V)],
+        span: SpanId,
+    ) {
+        if caps.is_empty() {
+            return;
+        }
+        let mut cap_vs = Vec::with_capacity(caps.len());
+        for &(_, v) in caps {
+            let val = self.rf.vals[v.index()];
+            if val.mode == Mode::Borrowed {
+                let owned = self.rf.fresh_val(Val::owned(val.rep));
+                self.rf
+                    .emit(self.cur_b, vec![owned], RawOp::Lir(Op::Dup(v)), span);
+                cap_vs.push(owned);
+            } else {
+                cap_vs.push(v);
+            }
+        }
+        self.rf.emit(
+            self.cur_b,
+            vec![],
+            RawOp::Lir(Op::StorePromptCaps(hid, prompt_v, cap_vs)),
+            span,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lower_tail_clause_fn(
         &mut self,
         hid: HandlerId,
@@ -4664,6 +5006,7 @@ impl FnBuilder<'_, '_, '_> {
         clause: &Clause,
         op_arg_vals: &[Val],
         op_ret_val: Val,
+        caps: &[(Local, Val)],
         span: SpanId,
     ) -> Result<Sym, Vec<String>> {
         let mut params = vec![Val::copy(Rep::Evidence), Val::copy(Rep::Prompt)];
@@ -4688,6 +5031,7 @@ impl FnBuilder<'_, '_, '_> {
         for (i, &al) in clause.args.iter().enumerate() {
             cenv.insert(al, e_ps[2 + i]);
         }
+        load_clause_captures(self.ctx.mir, &mut crf, eb, hid, prompt_v, clause.body, caps, &mut cenv, span);
 
         // Move state out of prompt via PromptTake (occupied 1 -> 0).
         let taken_ty = st_val_opt.unwrap_or(Val::copy(Rep::Unit));
@@ -4769,6 +5113,7 @@ impl FnBuilder<'_, '_, '_> {
         result_local: Local,
         postlude_e: E,
         cap_locals: &[Local],
+        caps: &[(Local, Val)],
         span: SpanId,
     ) -> Result<Sym, Vec<String>> {
         // 1. Build direct-prompt clause function:
@@ -4792,6 +5137,7 @@ impl FnBuilder<'_, '_, '_> {
         for (i, &al) in clause.args.iter().enumerate() {
             cenv.insert(al, e_ps[2 + i]);
         }
+        load_clause_captures(self.ctx.mir, &mut crf, eb, hid, prompt_v, clause.body, caps, &mut cenv, span);
 
         let taken_ty = st_val_opt.unwrap_or(Val::copy(Rep::Unit));
         let taken_v = crf.fresh_val(taken_ty);
@@ -4935,6 +5281,91 @@ impl FnBuilder<'_, '_, '_> {
         Ok(psym)
     }
 
+    /// An effectful non-resuming clause, run at the perform site: the body
+    /// executes under evidence that skips its own handler, then aborts to the
+    /// handler with the answer as the packet (the matched arm folds the tape
+    /// and returns it). Its effects thus precede the finalizers the abort
+    /// unwinds, as in the reference semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_early_never_clause_fn(
+        &mut self,
+        hid: HandlerId,
+        op_idx: u32,
+        clause: &Clause,
+        op_arg_vals: &[Val],
+        op_ret_val: Val,
+        packet_layout: Option<Layout>,
+        caps: &[(Local, Val)],
+        span: SpanId,
+    ) -> Result<Sym, Vec<String>> {
+        let mut params = vec![Val::copy(Rep::Evidence), Val::copy(Rep::Prompt)];
+        params.extend_from_slice(op_arg_vals);
+        let mut sig = Signature::normal(params.clone(), op_ret_val);
+        sig.status = Status::ABORT;
+        let sig_id = self.ctx.alloc_sig(sig);
+        let csym = self.ctx.synth_sym("early_clause");
+
+        let mut crf = RawFun::new(sig_id);
+        let mut e_ps = Vec::with_capacity(params.len());
+        for &pv in &params {
+            e_ps.push(crf.fresh_val(pv));
+        }
+        let eb = crf.new_block(e_ps.clone(), false);
+        let (ev_v, prompt_v) = (e_ps[0], e_ps[1]);
+        let mut cenv = BTreeMap::new();
+        for (i, &al) in clause.args.iter().enumerate() {
+            cenv.insert(al, e_ps[2 + i]);
+        }
+        load_clause_captures(self.ctx.mir, &mut crf, eb, hid, prompt_v, clause.body, caps, &mut cenv, span);
+        let label = self.ctx.handlers[hid.index()].label.clone();
+        let clause_ev = crf.fresh_val(Val::copy(Rep::Evidence));
+        crf.emit(eb, vec![clause_ev], RawOp::Lir(Op::Mask(ev_v, label)), span);
+
+        let mut cb = FnBuilder {
+            ctx: self.ctx,
+            rf: &mut crf,
+            cur_b: eb,
+            cur_ev: Some(clause_ev),
+            abort_stack: Vec::new(),
+            loop_stack: Vec::new(),
+            tail_clause: None,
+            errors: Vec::new(),
+        };
+        if let Some(rv) = cb.lower_expr(clause.body, &cenv)? {
+            let end_b = cb.cur_b;
+            let pkt_v = match packet_layout {
+                Some(playout) => {
+                    let pv = cb.rf.fresh_val(Val::owned(Rep::Ref(playout)));
+                    cb.rf.emit(
+                        end_b,
+                        vec![pv],
+                        RawOp::Lir(Op::AllocTag(playout, 0, vec![(0, rv)])),
+                        span,
+                    );
+                    Some(pv)
+                }
+                None => None,
+            };
+            cb.rf.emit(
+                end_b,
+                vec![],
+                RawOp::Lir(Op::AbortPrompt {
+                    prompt: prompt_v,
+                    op_id: op_idx,
+                    packet: pkt_v,
+                }),
+                span,
+            );
+            cb.rf.terminate(end_b, Term::Propagate, span);
+        }
+        if !cb.errors.is_empty() {
+            return Err(cb.errors);
+        }
+        let fun = self.ctx.finalize_raw_fun(crf)?;
+        self.ctx.funcs.insert(csym.clone(), fun);
+        Ok(csym)
+    }
+
     fn lower_never_clause_stub(
         &mut self,
         op_idx: u32,
@@ -4964,6 +5395,7 @@ impl FnBuilder<'_, '_, '_> {
                 .iter()
                 .copied()
                 .zip(e_ps[2..].iter().copied())
+                .filter(|(slot, _)| *slot != NEVER_ARG_ERASED)
                 .collect();
             kvs.sort_by_key(|(idx, _)| *idx);
             let pv = crf.fresh_val(Val::owned(Rep::Ref(playout)));
@@ -5263,6 +5695,13 @@ fn remap_op_uses(op: &mut Op, m: &BTreeMap<V, V>) {
     match op {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => {}
         Op::SetGlobal(_, v) => *v = m[v],
+        Op::PromptCap(_, v, _) => *v = m[v],
+        Op::StorePromptCaps(_, prompt, caps) => {
+            *prompt = m[prompt];
+            for c in caps {
+                *c = m[c];
+            }
+        }
         Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) | Op::MakeClosure { caps: vs, .. } => {
             for v in vs {
                 *v = m[v];
@@ -5418,6 +5857,10 @@ fn lir_op_uses(o: &Op) -> Vec<V> {
     match o {
         Op::Const(_) | Op::FnRef(_) | Op::GetGlobal(_) | Op::AllocLit(_) => vec![],
         Op::SetGlobal(_, v) => vec![*v],
+        Op::PromptCap(_, v, _) => vec![*v],
+        Op::StorePromptCaps(_, prompt, caps) => {
+            std::iter::once(*prompt).chain(caps.iter().copied()).collect()
+        }
         Op::Pure(_, vs) | Op::Pack(_, vs) | Op::RtCall(_, vs) | Op::MakeClosure { caps: vs, .. } => {
             vs.clone()
         }
@@ -5857,7 +6300,10 @@ fn raw_op_consumed_set(op: &RawOp, layouts: &[LayoutDef]) -> BTreeSet<V> {
                     set.insert(*sv);
                 }
             }
-            Op::TapePush { caps, .. } | Op::ArmFinally(_, _, caps) | Op::Call(_, caps) => {
+            Op::TapePush { caps, .. }
+            | Op::StorePromptCaps(_, _, caps)
+            | Op::ArmFinally(_, _, caps)
+            | Op::Call(_, caps) => {
                 set.extend(caps.iter().copied());
             }
             Op::TapeFold { value, .. } => {
@@ -6784,7 +7230,7 @@ fn rewrite_consuming_op_operands(
                 out,
             );
         }
-        Op::TapePush { caps, .. } => {
+        Op::TapePush { caps, .. } | Op::StorePromptCaps(_, _, caps) => {
             let len = caps.len();
             for i in 0..len {
                 let rest: Vec<V> = caps[i + 1..].to_vec();
@@ -7034,6 +7480,7 @@ mod tests {
                             name: sym(n),
                             params,
                             result,
+                            abort: false,
                         })
                         .collect(),
                 },

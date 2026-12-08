@@ -290,6 +290,10 @@ pub struct EffectOpDecl {
     pub name: Sym,
     pub params: Vec<T>,
     pub result: T,
+    /// Declared `-> Never`: the handled computation unwinds before the
+    /// clause runs. Any other operation's clause runs at the perform site,
+    /// even when it does not resume.
+    pub abort: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectDecl {

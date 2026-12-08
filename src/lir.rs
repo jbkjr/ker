@@ -188,6 +188,11 @@ pub struct Signature {
     pub unique_params: BTreeSet<usize>,
     /// Postcondition (verified for internal functions only): returned Ref is deeply unique.
     pub unique_result: bool,
+    /// Conditional postcondition (verified for internal functions only): when
+    /// every argument at these owned `Ref` positions is deeply unique at the
+    /// call, the returned `Ref` is deeply unique (an accumulator such as
+    /// `build_list(n, Nil)` threads its argument into the result).
+    pub unique_result_from: BTreeSet<usize>,
 }
 impl Signature {
     pub fn normal(params: Vec<Val>, result: Val) -> Self {
@@ -198,6 +203,7 @@ impl Signature {
             fbip: false,
             unique_params: BTreeSet::new(),
             unique_result: false,
+            unique_result_from: BTreeSet::new(),
         }
     }
 }
@@ -439,6 +445,13 @@ pub enum Op {
     /// Run and disarm the top pending finalizer via kt_finalizer_run (containing
     /// inner finalizer traps until outer language finalizers complete).
     RunFinally(V),
+    /// Move owned (or copy) values captured by handler `HandlerId`'s resuming
+    /// clauses into its freshly pushed prompt; `PopPrompt` releases them. At
+    /// most once per prompt, right after its `PushPrompt`.
+    StorePromptCaps(HandlerId, V, Vec<V>),
+    /// Inside a clause of handler `HandlerId`: read capture `idx` stored on
+    /// its prompt (an owned retained reference, or a copy).
+    PromptCap(HandlerId, V, u32),
     Mask(V, Label),
     DupEvidence(V, Label),
     Call(Target, Vec<V>),
@@ -670,6 +683,11 @@ pub enum NumOp {
     FromF64,
     ToI64,
     ToF64,
+    /// `U64` only: reinterpret the 64 bits as `I64` (boxing into a `KtValue`
+    /// keeps values `>= 2^63` intact; typed code reads them back unsigned).
+    BitsToI64,
+    /// `U64` only: the inverse of `BitsToI64`.
+    BitsFromI64,
     Sqrt,
     Exp,
     Log,
@@ -813,6 +831,8 @@ pub enum RtOp {
     ShowInt,
     ShowU64,
     ShowFloat,
+    ShowF32,
+    ShowChar,
     ShowStr,
     FormatSpecI64,
     FormatSpecU64,
@@ -853,6 +873,13 @@ pub enum RtOp {
     SetContains,
     SetSize,
     SetToArray,
+    SetEq,
+    SetCmp,
+    /// Results `(found: Bool, owned element, unit)`.
+    SetMin,
+    SetMax,
+    /// Elements in `[lo, hi)` as an array of values.
+    SetRangeKeys,
     // ---- Host effects & confined directories --------------------------------
     HostPrint,
     HostPrintln,
@@ -1089,6 +1116,8 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::ParseFloat => rt_spec(vec![s_b], vec![bl, f], false, false, ""),
         RtOp::ShowInt => rt_spec(vec![i], vec![s_o], true, true, "kt_show_int($c, $0)"),
         RtOp::ShowU64 => rt_spec(vec![c(T::Scalar(ScalarKind::U64))], vec![s_o], true, true, "kt_show_u64($c, $0)"),
+        RtOp::ShowF32 => rt_spec(vec![c(T::Scalar(ScalarKind::F32))], vec![s_o], true, true, "kt_show_f32($c, $0)"),
+        RtOp::ShowChar => rt_spec(vec![c(T::Scalar(ScalarKind::Char))], vec![s_o], true, true, "kt_show_char($c, $0)"),
         RtOp::ShowFloat => rt_spec(vec![f], vec![s_o], true, true, "kt_show_float($c, $0)"),
         RtOp::ShowStr => rt_spec(vec![s_b], vec![s_o], true, true, "kt_show_str($c, $0)"),
         RtOp::FormatSpecI64 => rt_spec(vec![i, s_b], vec![s_o], true, true, "kt_format_spec_i64($c, $0, kt_sdata($r1), kt_slen($r1))"),
@@ -1121,7 +1150,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
             )
         }
         RtOp::DictPut => rt_spec(vec![o(T::Obj(O::Dict)), val_o, val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_put($c, $0, $1, $2)"),
-        RtOp::DictRemove => rt_spec(vec![o(T::Obj(O::Dict)), val_b], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_remove($c, $0, $1)"),
+        RtOp::DictRemove => rt_spec(vec![o(T::Obj(O::Dict)), val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_remove_owned($c, $0, $1)"),
         RtOp::DictGet => rt_spec(vec![b(T::Obj(O::Dict)), val_b], vec![bl, val_o], false, false, ""),
         RtOp::DictSize => rt_spec(vec![b(T::Obj(O::Dict))], vec![i], false, false, "(int64_t)kt_dict_size($0)"),
         RtOp::DictEq => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_dict_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
@@ -1131,7 +1160,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::DictValues => rt_spec(vec![b(T::Obj(O::Dict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_dict_to_array($c, $0, 1)"),
         RtOp::SortedNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_new($c, $0)"),
         RtOp::SortedPut => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o, val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_put($c, $0, $1, $2)"),
-        RtOp::SortedRemove => rt_spec(vec![o(T::Obj(O::SortedDict)), val_b], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_remove($c, $0, $1)"),
+        RtOp::SortedRemove => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_remove_owned($c, $0, $1)"),
         RtOp::SortedGet => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b], vec![bl, val_o], false, false, ""),
         RtOp::SortedSize => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![i], false, false, "(int64_t)kt_sorted_size($0)"),
         RtOp::SortedMin | RtOp::SortedMax => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![bl, val_o, val_o], false, false, ""),
@@ -1142,10 +1171,14 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::SortedRangeKeys => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b, val_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_range_keys($c, $0, $1, $2)"),
         RtOp::SetNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::Set))], true, true, "kt_set_new($c, $0)"),
         RtOp::SetInsert => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_set_insert($c, $0, $1)"),
-        RtOp::SetRemove => rt_spec(vec![o(T::Obj(O::Set)), val_b], vec![o(T::Obj(O::Set))], true, true, "kt_set_remove($c, $0, $1)"),
+        RtOp::SetRemove => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_sorted_remove_owned($c, $0, $1)"),
         RtOp::SetContains => rt_spec(vec![b(T::Obj(O::Set)), val_b], vec![bl], false, false, "kt_set_contains($0, $1)"),
         RtOp::SetSize => rt_spec(vec![b(T::Obj(O::Set))], vec![i], false, false, "(int64_t)kt_set_size($0)"),
         RtOp::SetToArray => rt_spec(vec![b(T::Obj(O::Set))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 0)"),
+        RtOp::SetEq => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![bl], true, true, "kt_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SetCmp => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![i], true, true, "(int64_t)kt_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SetMin | RtOp::SetMax => rt_spec(vec![b(T::Obj(O::Set))], vec![bl, val_o, val_o], false, false, ""),
+        RtOp::SetRangeKeys => rt_spec(vec![b(T::Obj(O::Set)), val_b, val_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_range_keys($c, $0, $1, $2)"),
         RtOp::HostPrint => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_print($0), (uint8_t)0)"),
         RtOp::HostPrintln => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_println($0), (uint8_t)0)"),
         RtOp::HostEprint => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_eprint($0), (uint8_t)0)"),
@@ -1181,6 +1214,9 @@ fn num_spec(op: NumOp, k: ScalarKind) -> Option<RtSpec> {
     let bl = (RtTy::Bool, Cp);
     let n = k.rt_name();
     Some(match (k, op) {
+        (ScalarKind::U64, NumOp::BitsToI64) => rt_spec(vec![s], vec![i], false, false, "((int64_t)($0))"),
+        (ScalarKind::U64, NumOp::BitsFromI64) => rt_spec(vec![i], vec![s], false, false, "((uint64_t)($0))"),
+        (_, NumOp::BitsToI64 | NumOp::BitsFromI64) => return None,
         (ScalarKind::Char, NumOp::FromI64) => rt_spec(vec![i], vec![s], false, true, "kt_char_from_i64($c, $0)"),
         (ScalarKind::Char, NumOp::ToI64) => rt_spec(vec![s], vec![i], false, false, "((int64_t)($0))"),
         (ScalarKind::Char, _) => return None,

@@ -13,8 +13,8 @@ int32_t kt_ctx_error(const KtCtx *, uint32_t *, uint32_t *, const char **);
 void kt_ctx_set_memory_limit(KtCtx *, size_t max_bytes);
 /* Enable/disable RuntimeStats.bench_report_stats output (default 0 = disabled). */
 void kt_ctx_set_stats_enabled(KtCtx *, int enabled);
-/* Process-wide: 0 makes every storage update copy (`--no-reuse`). */
-void kt_set_storage_reuse(int enabled);
+/* Per context: 0 makes every storage update copy (`--no-reuse`; default 1). */
+void kt_ctx_set_storage_reuse(KtCtx *, int enabled);
 /* Embedders may define KER_RT_EMBEDDER_ONLY before including this header.
  * Generated C uses the default private ABI exposed below. */
 #ifndef KER_RT_EMBEDDER_ONLY
@@ -43,7 +43,7 @@ struct KtCtx {
     KtError error, deferred_trap;
     uint64_t sip_key[2], rng[4], next_generation; uintptr_t stack_low, stack_high;
     uint32_t status; uint8_t poisoned, active, embedded, draining, finalizer_trapped;
-    uint8_t stats_enabled;
+    uint8_t stats_enabled, storage_reuse_off;
     KtValue *globals; size_t nglobals;
 };
 typedef struct {
@@ -206,6 +206,18 @@ static inline KtEvidence kt_ev_push_mask(const KtCtx *c, KtEvFrame *f, KtEvidenc
     *f = (KtEvFrame){ (const KtEvFrame *)prev, label_key, delta, c ? c->next_generation : UINT64_C(0) };
     return (KtEvidence)f;
 }
+/* A clause runs at its perform site while the prompts pushed inside its
+ * handler's body are still on the stack. It must see only the handlers that
+ * were around its own handler: a barrier frame hides every prompt whose
+ * generation lies strictly between the handler's prompt and the clause entry
+ * (the handler itself stays visible, so the clause's own-label Mask skips
+ * exactly it). label_key KT_EV_BARRIER is reserved; delta holds the handler
+ * prompt's generation. */
+#define KT_EV_BARRIER UINT64_MAX
+static inline KtEvidence kt_ev_push_barrier(const KtCtx *c, KtEvFrame *f, KtEvidence prev, const KtPrompt *handler) {
+    *f = (KtEvFrame){ (const KtEvFrame *)prev, KT_EV_BARRIER, (int64_t)handler->generation, c->next_generation };
+    return (KtEvidence)f;
+}
 size_t kt_evidence_skip(KtEvidence, uint64_t label_key);
 KtPrompt *kt_prompt_find_ev(const KtCtx *, KtEvidence, uint64_t label_key);
 void kt_prompt_push(KtCtx *, KtPrompt *, uint64_t, KtEvidence, KtValue, const KtClause *);
@@ -287,6 +299,8 @@ int kt_parse_float(const KtStorage *s, double *out);
 KtStorage *kt_show_int(KtCtx *ctx, int64_t v);
 KtStorage *kt_show_u64(KtCtx *ctx, uint64_t v);
 KtStorage *kt_show_float(KtCtx *ctx, double v);
+KtStorage *kt_show_f32(KtCtx *ctx, float v);
+KtStorage *kt_show_char(KtCtx *ctx, uint32_t ch);
 KtStorage *kt_show_str(KtCtx *ctx, const KtStorage *s);
 KtStorage *kt_format_spec_i64(KtCtx *ctx, int64_t v, const char *spec, size_t spec_len);
 KtStorage *kt_format_spec_u64(KtCtx *ctx, uint64_t v, const char *spec, size_t spec_len);

@@ -1155,11 +1155,13 @@ mod tests {
                         name: put_sym.clone(),
                         params: vec![t_var],
                         result: T(0),
+                        abort: false,
                     },
                     EffectOpDecl {
                         name: get_sym.clone(),
                         params: vec![],
                         result: t_var,
+                        abort: false,
                     },
                 ],
             },

@@ -275,9 +275,10 @@ impl<'r> Lowerer<'r> {
                     TyCon::U32 => IrType::U32,
                     TyCon::U64 => IrType::U64,
                     TyCon::F32 => IrType::F32,
+                    TyCon::Char => IrType::Char,
                     // `Never`, continuations and capability handles are
                     // statically known only (handles are opaque at run time).
-                    TyCon::Char | TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
+                    TyCon::Bytes | TyCon::Never | TyCon::Cont | TyCon::Cap(_) => IrType::Erased,
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,

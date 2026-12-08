@@ -900,7 +900,7 @@ total fn dict__values(d: Dict[k, v]) -> Array[v] {
 }
 
 total fn dict__from_array(es: Array[(k, v)]) -> Dict[k, v] where Ord[k] {
-  fold(es, DictRepr([]), fn(d, e) {
+  fold(es, dict__empty(), fn(d, e) {
     let (key, val) = e
     dict__insert(d, key, val)
   })
@@ -930,11 +930,17 @@ total fn dict_assert_order_ok(a: Dict[k, v], b: Dict[k, v]) -> Bool where Ord[k]
 }
 
 total fn dict__map_values(d: Dict[k, v], f: (v) -> w ! e) -> Dict[k, w] ! e {
-  let DictRepr(es) = d
-  DictRepr(map(es, fn(entry) {
+  // Keys are distinct, so rebuilding keeps every key and its position.
+  fold(dict__entries(d), dict__empty(), fn(acc, entry) {
     let (key, val) = entry
-    (key, f(val))
-  }))
+    dict__insert_new(acc, key, f(val))
+  })
+}
+
+// Append an entry whose key is known to be absent (`map_values`).
+total fn dict__insert_new(d: Dict[k, v], key: k, val: v) -> Dict[k, v] {
+  let DictRepr(es) = d
+  DictRepr(push(es, (key, val)))
 }
 
 /// Binary search: the index of `key` (`found`) or where it would go.
@@ -1040,7 +1046,7 @@ total fn sorted_dict__has(d: SortedDict[k, v], key: k) -> Bool where Ord[k] {
 }
 
 total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
-  fold(es, SortedDictRepr([]), fn(d, e) {
+  fold(es, sorted_dict__empty(), fn(d, e) {
     let (key, val) = e
     sorted_dict__insert(d, key, val)
   })
@@ -1110,7 +1116,7 @@ total fn set__len(s: Set[k]) -> Int {
 }
 
 total fn set__from_array(xs: Array[k]) -> Set[k] where Ord[k] {
-  fold(xs, SetRepr([]), fn(s, x) { set__insert(s, x) })
+  fold(xs, set__empty(), fn(s, x) { set__insert(s, x) })
 }
 
 /// The smallest element.

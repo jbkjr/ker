@@ -1022,6 +1022,25 @@ struct Emitter<'a> {
     cut_serial: usize,
     /// Straight-line statements since the last basic-block boundary.
     run: usize,
+    /// Handlers whose resuming clauses read captured values: the
+    /// representation of each slot of the `KtPromptCaps_<hid>` container.
+    handler_caps: BTreeMap<HandlerId, Vec<Rep>>,
+}
+
+/// The capture slots each handler's prompt container holds (from its
+/// `StorePromptCaps`).
+fn collect_handler_caps(lir: &Lir) -> BTreeMap<HandlerId, Vec<Rep>> {
+    let mut caps = BTreeMap::new();
+    for f in lir.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::StorePromptCaps(h, _, vs) = op {
+                    caps.insert(*h, vs.iter().map(|v| f.vals[v.index()].rep).collect());
+                }
+            }
+        }
+    }
+    caps
 }
 
 impl<'a> Emitter<'a> {
@@ -1142,6 +1161,7 @@ impl<'a> Emitter<'a> {
             stack_extra: 0,
             cut_serial: 0,
             run: 0,
+            handler_caps: collect_handler_caps(lir),
         }
     }
 
@@ -1445,6 +1465,19 @@ KT_MAYBE_UNUSED static int kt_cmp_value_builtin(KtValue kt_a, KtValue kt_b, cons
     default:
         return 0;
     }
+}
+
+/* Removal taking an owned key (released after the lookup). */
+KT_MAYBE_UNUSED static KtDict *kt_dict_remove_owned(KtCtx *kt_ctx, KtDict *kt_d, KtValue kt_k) {
+    kt_d = kt_dict_remove(kt_ctx, kt_d, kt_k);
+    kt_value_drop(kt_ctx, kt_k);
+    return kt_d;
+}
+
+KT_MAYBE_UNUSED static KtSortedDict *kt_sorted_remove_owned(KtCtx *kt_ctx, KtSortedDict *kt_d, KtValue kt_k) {
+    kt_d = kt_sorted_remove(kt_ctx, kt_d, kt_k);
+    kt_value_drop(kt_ctx, kt_k);
+    return kt_d;
 }
 
 /* Owned array of the (retained) keys (which=0) or values (which=1) of a dict. */
@@ -2099,7 +2132,35 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         Ok(())
     }
 
+    /// The handler pushed on `prompt` in `fun`, when its clauses read captures.
+    fn prompt_caps_handler(&self, fun: &Fun, prompt: V) -> Option<HandlerId> {
+        fun.blocks.iter().flat_map(|b| &b.insts).find_map(|(_, op, _)| match op {
+            Op::PushPrompt { prompt: p, handler, .. }
+                if *p == prompt && self.handler_caps.contains_key(handler) =>
+            {
+                Some(*handler)
+            }
+            _ => None,
+        })
+    }
+
     fn emit_handler_clauses(&mut self) -> Result<(), Vec<String>> {
+        // A handler whose resuming clauses capture locals keeps them next to
+        // its stack prompt; the clause reaches them through `kt_prompt`.
+        let containers: Vec<(HandlerId, Vec<Rep>)> =
+            self.handler_caps.iter().map(|(h, r)| (*h, r.clone())).collect();
+        for (hid, reps) in containers {
+            let _ = writeln!(self.out, "typedef struct {{\n    KtPrompt p;");
+            for (i, r) in reps.iter().enumerate() {
+                let cty = self.c_type(*r);
+                let _ = writeln!(self.out, "    {cty} c{i};");
+            }
+            let _ = writeln!(
+                self.out,
+                "}} KtPromptCaps_{0};\n_Static_assert(sizeof(KtPromptCaps_{0}) <= 256, \"prompt capture container fits the per-prompt frame allowance\");\n",
+                hid.0
+            );
+        }
         for (hid, h) in self.lir.handlers.iter().enumerate() {
             if h.clauses.is_empty() {
                 continue;
@@ -2142,8 +2203,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             )?;
                         }
                     }
-                    self.out.push_str("    KtEvidence kt_clause_ev = kt_prompt->outer_evidence;
-");
+                    // The clause sees only the handlers around its own
+                    // handler (its installation-time evidence), never the
+                    // prompts pushed inside the handled body.
+                    self.out.push_str(
+                        "    KtEvFrame kt_clause_barrier;\n\
+                         \x20   KtEvidence kt_clause_ev = kt_ev_push_barrier(kt_ctx, &kt_clause_barrier, kt_prompt->outer_evidence, kt_prompt);\n",
+                    );
                     let mut call_args = vec!["kt_ctx".to_string(), "kt_clause_ev".to_string(), "kt_prompt".to_string()];
                     for (arg_idx, pval) in sig.params[2..].iter().enumerate() {
                         let pi = 2 + arg_idx;
@@ -2539,9 +2605,17 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             self.statement_boundary();
         }
 
-        // Declare stack KtPrompt and KtEvFrame storage slots at function scope.
+        // Declare stack KtPrompt and KtEvFrame storage slots at function scope
+        // (a capture container for a handler whose clauses read captures).
         for pv in &prompt_storage_vars {
-            let _ = writeln!(self.out, "    KtPrompt kt_p_{};", pv.0);
+            match self.prompt_caps_handler(fun, *pv) {
+                Some(hid) => {
+                    let _ = writeln!(self.out, "    KtPromptCaps_{} kt_p_{};", hid.0, pv.0);
+                }
+                None => {
+                    let _ = writeln!(self.out, "    KtPrompt kt_p_{};", pv.0);
+                }
+            }
         }
         for ev in &ev_frame_vars {
             let _ = writeln!(
@@ -3048,18 +3122,58 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 active_prompts.push((*prompt, *handler));
             }
             Op::PopPrompt(prompt) => {
-                active_prompts.pop();
+                let popped = active_prompts.pop();
+                let _ = writeln!(self.out, "    kt_prompt_pop(kt_ctx, kt_v_{});", prompt.0);
+                // Release the captures the handler's clauses read.
+                let caps = popped
+                    .filter(|(pv, _)| pv == prompt)
+                    .and_then(|(_, h)| self.handler_caps.get(&h).map(|r| (h, r.clone())));
+                if let Some((hid, reps)) = caps {
+                    for (i, r) in reps.iter().enumerate() {
+                        let slot = format!("((KtPromptCaps_{} *)(void *)kt_v_{})->c{i}", hid.0, prompt.0);
+                        match r {
+                            Rep::Ref(_) => {
+                                let _ = writeln!(self.out, "    if ({slot} != NULL) {{\n        kt_drop(kt_ctx, (KtHeader *)(void *){slot});\n        {slot} = NULL;\n    }}");
+                            }
+                            Rep::Erased => {
+                                let _ = writeln!(self.out, "    kt_value_drop(kt_ctx, {slot});\n    {slot} = kt_unit();");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // F2: Only flush deferred finalizer traps once the outermost prompt has popped
                 // outside any finalizer boundary on a K_OK path (normal deferred-trap unwind
                 // handles active traps directly without running intervening user code).
-                let _ = writeln!(
-                    self.out,
-                    "    kt_prompt_pop(kt_ctx, kt_v_{});\n\
-                     \x20   if (KT_UNLIKELY(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL && kt_ctx->prompts == NULL && kt_ctx->status == K_OK)) {{\n\
+                self.out.push_str(
+                    "    if (KT_UNLIKELY(kt_ctx->finalizer_trapped && kt_ctx->finalizer_boundary == NULL && kt_ctx->prompts == NULL && kt_ctx->status == K_OK)) {\n\
                      \x20       kt_finalizer_finish(kt_ctx);\n\
-                     \x20   }}",
-                    prompt.0
+                     \x20   }\n",
                 );
+            }
+            Op::StorePromptCaps(hid, prompt, caps) => {
+                for (i, c) in caps.iter().enumerate() {
+                    let _ = writeln!(
+                        self.out,
+                        "    ((KtPromptCaps_{} *)(void *)kt_v_{})->c{i} = kt_v_{};",
+                        hid.0, prompt.0, c.0
+                    );
+                }
+            }
+            Op::PromptCap(hid, prompt, idx) => {
+                let dst = outs[0];
+                let rep = fun.vals[dst.index()].rep;
+                let slot = format!("((KtPromptCaps_{} *)(void *)kt_v_{})->c{idx}", hid.0, prompt.0);
+                let _ = writeln!(self.out, "    kt_v_{} = {slot};", dst.0);
+                match rep {
+                    Rep::Ref(_) => {
+                        let _ = writeln!(self.out, "    kt_retain(kt_ctx, (KtHeader *)(void *)kt_v_{});", dst.0);
+                    }
+                    Rep::Erased => {
+                        let _ = writeln!(self.out, "    kt_value_retain(kt_ctx, kt_v_{});", dst.0);
+                    }
+                    _ => {}
+                }
             }
             Op::PromptTake(_hid, prompt) => {
                 let dst = outs[0];
@@ -3213,10 +3327,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      \x20                   }}\n\
                      \x20                   kt_ctx->abort = (KtAbort){{0}};\n\
                      \x20                   kt_ctx->status = K_TRAP;\n\
-                     \x20               }} else {{\n\
-                     \x20                   if (kt_fin_st == K_ABORT && kt_ctx->abort.packet != NULL) {{\n\
-                     \x20                       kt_drop(kt_ctx, kt_ctx->abort.packet);\n\
+                     \x20               }} else if (kt_fin_st == K_ABORT) {{\n\
+                     \x20                   /* Reference 3.1: an abort out of the finalizer replaces the abort in flight. */\n\
+                     \x20                   if (kt_saved_status == K_ABORT && kt_saved_abort.packet != NULL) {{\n\
+                     \x20                       kt_drop(kt_ctx, kt_saved_abort.packet);\n\
                      \x20                   }}\n\
+                     \x20               }} else {{\n\
                      \x20                   kt_ctx->status = kt_saved_status;\n\
                      \x20                   kt_ctx->abort = kt_saved_abort;\n\
                      \x20               }}\n\
@@ -3351,11 +3467,22 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             }
             Op::Call(Target::Prim(p), _) if *p == NEW_PROMPT => {
                 let dst = outs[0];
-                let _ = writeln!(
-                    self.out,
-                    "    kt_p_{0} = (KtPrompt){{0}};\n    kt_v_{0} = &kt_p_{0};",
-                    dst.0
-                );
+                match self.prompt_caps_handler(fun, dst) {
+                    Some(hid) => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_p_{0} = (KtPromptCaps_{1}){{0}};\n    kt_v_{0} = &kt_p_{0}.p;",
+                            dst.0, hid.0
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            self.out,
+                            "    kt_p_{0} = (KtPrompt){{0}};\n    kt_v_{0} = &kt_p_{0};",
+                            dst.0
+                        );
+                    }
+                }
             }
             Op::Call(target, args) => {
                 let dst = outs[0];
@@ -4023,8 +4150,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     o[0], o[1]
                 )
             }
-            RtOp::SortedMin | RtOp::SortedMax => {
-                let f = if op == RtOp::SortedMin { "kt_sorted_min" } else { "kt_sorted_max" };
+            RtOp::SortedMin | RtOp::SortedMax | RtOp::SetMin | RtOp::SetMax => {
+                let f = if matches!(op, RtOp::SortedMin | RtOp::SetMin) { "kt_sorted_min" } else { "kt_sorted_max" };
                 format!(
                     "    {{\n        KtValue kt_k = kt_unit(), kt_x = kt_unit();\n        int kt_f = {f}({}, &kt_k, &kt_x);\n        if (kt_f) {{ kt_value_retain(kt_ctx, kt_k); kt_value_retain(kt_ctx, kt_x); }} else {{ kt_k = kt_unit(); kt_x = kt_unit(); }}\n        kt_v_{} = (uint8_t)(kt_f != 0);\n        kt_v_{} = kt_k;\n        kt_v_{} = kt_x;\n    }}\n",
                     a[0], o[0], o[1], o[2]
@@ -4304,7 +4431,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let stack_extra = self.stack_extra;
         let stats_on = if stats { "    kt_ctx_set_stats_enabled(kt_ctx, 1);\n" } else { "" };
         let reuse_off = if self.config.as_ref().is_some_and(|c| !c.reuse) {
-            "    kt_set_storage_reuse(0);\n"
+            "    kt_ctx_set_storage_reuse(kt_ctx, 0);\n"
         } else {
             ""
         };

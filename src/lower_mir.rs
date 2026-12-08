@@ -379,6 +379,10 @@ impl<'p> Lx<'p> {
                 }
                 self.intern(Ty::Record((v, None)))
             }
+            IrType::Adt(..) if self.rt_coll(t).is_some() => {
+                let c = self.rt_coll(t).expect("checked");
+                self.coll_ty(&c)?
+            }
             IrType::Adt(..) => {
                 let s = self.adt(t)?;
                 self.intern(Ty::App(s, vec![]))
@@ -404,6 +408,9 @@ impl<'p> Lx<'p> {
     /// The MIR symbol of an ADT instance, declaring it on first use.
     fn adt(&mut self, t: &IrType) -> Result<Sym, String> {
         let IrType::Adt(idx, args) = t else { return Err("not a data type".into()) };
+        if self.rt_coll(t).is_some() {
+            return Err(format!("the representation of the runtime collection `{}`", self.type_name(t)));
+        }
         let key = format!("{t:?}");
         if let Some((s, _)) = self.adts.get(&key) {
             return Ok(s.clone());
@@ -562,7 +569,7 @@ impl<'p> Lx<'p> {
                 params.push(self.ty(pt)?);
             }
             let result = self.ty(&rt)?;
-            decls.push(EffectOpDecl { name: os.clone(), params, result });
+            decls.push(EffectOpDecl { name: os.clone(), params, result, abort: o.abort });
         }
         self.mir.effects.insert(esym.clone(), EffectDecl { ops: decls });
         if ed.host {
@@ -1503,6 +1510,11 @@ impl<'p> Lx<'p> {
                 continue;
             }
             self.reach[f.index()] = true;
+            // A runtime-collection primitive gets a runtime body: what its
+            // prelude body calls is not needed.
+            if self.coll_prim(f).is_some() {
+                continue;
+            }
             each_fn_ref(&p.functions[f.index()].body, &mut |g| work.push(g));
         }
     }
@@ -1867,6 +1879,81 @@ fn k_usage(e: &IrExpr, k: LocalId) -> (u32, bool, bool) {
 
 type R<X> = Result<X, NativeError>;
 
+/// An element taken out of a uniquely owned array by [`Lower::slot_update`],
+/// waiting for its write-back.
+struct SlotTake {
+    arr: LocalId,
+    idx: LocalId,
+    /// The array with the slot emptied.
+    taken: Local,
+    mt: T,
+    at: IrType,
+    el: IrType,
+}
+
+/// Whether `body` (the rest of the let spine after `let r = a[i]`) writes
+/// `a[i]` back with plain steps that leave `a` and `i` alone, and never
+/// mentions `a` afterwards: only then does taking the element out of `a`
+/// save a copy (a later read of `a` would make it shared anyway).
+fn slot_written_back(body: &IrExpr, a: LocalId, i: LocalId) -> bool {
+    let is_a = |x: &Atom| matches!(x, Atom::Local(l) if *l == a);
+    let mut cur = body;
+    while let IrExpr::Let { rhs, body, .. } = cur {
+        match rhs {
+            IrRhs::Builtin { op: ir::BuiltinOp::ArraySet, args, .. }
+                if args.first().is_some_and(is_a) && matches!(args.get(1), Some(Atom::Local(l)) if *l == i) =>
+            {
+                return !args.get(2).is_some_and(is_a) && !ir_mentions(body, a);
+            }
+            IrRhs::Atom(_)
+            | IrRhs::Construct { .. }
+            | IrRhs::Tuple(_)
+            | IrRhs::Record(_)
+            | IrRhs::RecordUpdate { .. }
+            | IrRhs::ArrayLit(_)
+            | IrRhs::FieldGet { .. }
+            | IrRhs::Builtin { .. }
+            | IrRhs::CallDirect { .. }
+            | IrRhs::ContractCheck { .. } => {
+                let mut hit = false;
+                rhs_atoms(rhs, &mut |x| hit |= is_a(x));
+                if hit {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        cur = body;
+    }
+    false
+}
+
+/// Whether local `l` occurs anywhere in `e`.
+fn ir_mentions(e: &IrExpr, l: LocalId) -> bool {
+    let is = |x: &Atom| matches!(x, Atom::Local(y) if *y == l);
+    let mut hit = false;
+    each_rhs(e, &mut |r| rhs_atoms(r, &mut |x| hit |= is(x)));
+    let mut work = vec![e];
+    while let Some(cur) = work.pop() {
+        match cur {
+            IrExpr::Let { rhs, body, .. } => {
+                if let IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } = rhs {
+                    work.push(inner);
+                }
+                work.push(body);
+            }
+            IrExpr::Switch { scrut, arms, default, .. } => {
+                hit |= is(scrut);
+                work.extend(arms.iter().map(|a| &a.body));
+                work.extend(default.as_deref());
+            }
+            IrExpr::Atom(x) => hit |= is(x),
+            IrExpr::Trap { .. } | IrExpr::Hole { .. } => {}
+        }
+    }
+    hit
+}
+
 #[derive(Clone)]
 struct LoopFrame {
     ir: u32,
@@ -2174,7 +2261,9 @@ impl<'p> Lx<'p> {
             }
             Class::Sized(k) => {
                 let it = self.t_prim("Int");
-                let i = self.rt(RtOp::Num(lir::NumOp::ToI64, k), it, vec![e], sp);
+                // A boxed `U64` keeps its bits (values >= 2^63 included).
+                let conv = if k == lir::ScalarKind::U64 { lir::NumOp::BitsToI64 } else { lir::NumOp::ToI64 };
+                let i = self.rt(RtOp::Num(conv, k), it, vec![e], sp);
                 self.rt(RtOp::ValCast, vt, vec![i], sp)
             }
             Class::F32 => {
@@ -2207,7 +2296,8 @@ impl<'p> Lx<'p> {
             Class::Sized(k) => {
                 let it = self.t_prim("Int");
                 let i = self.rt(RtOp::ValCast, it, vec![e], sp);
-                self.rt(RtOp::Num(lir::NumOp::FromI64, k), tt, vec![i], sp)
+                let conv = if k == lir::ScalarKind::U64 { lir::NumOp::BitsFromI64 } else { lir::NumOp::FromI64 };
+                self.rt(RtOp::Num(conv, k), tt, vec![i], sp)
             }
             Class::F32 => {
                 let ft = self.t_prim("Float");
@@ -2292,7 +2382,14 @@ impl<'p> Lx<'p> {
             params.push(ml);
             sc.bind(*l, ml, t.clone());
         }
-        let body = self.seq(&mut sc, &func.body, &Exit::Value(sig.ret.clone()))?;
+        let prim_body = match self.coll_prim(f) {
+            Some((op, c)) => self.coll_body(&sc, f, &op, &c, &params)?,
+            None => None,
+        };
+        let body = match prim_body {
+            Some(b) => b,
+            None => self.seq(&mut sc, &func.body, &Exit::Value(sig.ret.clone()))?,
+        };
         let fty = self.def_ty(&sc, f)?;
         let s = self.fsym[f.index()].clone().expect("lowered function has a symbol");
         self.mir.defs.insert(s, Def { sig: Scheme { binders: vec![], bounds: vec![], ty: fty }, params, body, contracts: vec![], content: [0; 32], foreign: BTreeSet::new() });
@@ -2388,6 +2485,75 @@ impl<'p> Lx<'p> {
         }
     }
 
+    /// A place update `a[i] = f(a[i])` (from `grid[i][j] = v`,
+    /// `q[i].pos.x += 1`, ...) on an array of boxed elements: rather than
+    /// borrow the element (leaving it shared, so its own update copies),
+    /// take it out of the uniquely owned array (`ArrayEnsureUniqueVal` copies
+    /// only when the array really is shared) and put the new element back.
+    /// Handles the read when its matching write follows on the same let
+    /// spine, and then that write. Returns whether it lowered `rhs`.
+    #[allow(clippy::too_many_arguments)]
+    fn slot_update(&mut self, sc: &mut Scope, frames: &mut Vec<Frame>, slots: &mut Vec<SlotTake>, var: LocalId, rhs: &IrRhs, body: &IrExpr, vty: &IrType) -> R<bool> {
+        use ir::BuiltinOp as B;
+        let sp = sc.sp;
+        let IrRhs::Builtin { op: op @ (B::ArrayGet | B::ArraySet), args, arg_types } = rhs else {
+            return Ok(false);
+        };
+        let (Some(Atom::Local(a)), Some(Atom::Local(i))) = (args.first(), args.get(1)) else {
+            return Ok(false);
+        };
+        if *op == B::ArraySet {
+            let Some(k) = slots.iter().position(|t| t.arr == *a && t.idx == *i) else {
+                return Ok(false);
+            };
+            let t = slots.remove(k);
+            let ie = self.atom_as(sc, &args[1], &IrType::Int)?;
+            let (ve, vt) = self.atom(sc, &args[2])?;
+            let vt = match arg_types.get(2) {
+                Some(d) => merge(&vt, d),
+                None => vt,
+            };
+            let v = self.coerce(sc, ve, &vt, &t.el)?;
+            let v = self.coerce(sc, v, &t.el, &IrType::Erased)?;
+            let base = self.var(t.taken, t.mt, sp);
+            let put = self.rt(RtOp::ArrayPutSlotVal, t.mt, vec![base, ie, v], sp);
+            let ce = self.coerce(sc, put, &t.at, vty)?;
+            let x = self.fresh_local();
+            frames.push(Frame::Let(x, ce));
+            sc.bind(var, x, vty.clone());
+            return Ok(true);
+        }
+        let (ae, at0) = self.atom(sc, &args[0])?;
+        let at = match arg_types.first() {
+            Some(d) => merge(&at0, d),
+            None => at0.clone(),
+        };
+        let IrType::Array(el) = &at else {
+            return Ok(false);
+        };
+        if self.arr_kind(el) != ArrKind::Val || !slot_written_back(body, *a, *i) {
+            return Ok(false);
+        }
+        let el = (**el).clone();
+        let mt = self.tyx(sc, &at)?;
+        let x = self.coerce(sc, ae, &at0, &at)?;
+        let ie = self.atom_as(sc, &args[1], &IrType::Int)?;
+        let u = self.rt(RtOp::ArrayEnsureUniqueVal, mt, vec![x], sp);
+        let vt = self.t_value();
+        let tt = self.intern(Ty::Tuple(vec![mt, vt]));
+        let take = self.rt(RtOp::ArrayTakeSlotVal, tt, vec![u, ie], sp);
+        let (taken, elem) = (self.fresh_local(), self.fresh_local());
+        frames.push(Frame::Match(take, Pattern::Tuple(vec![Pattern::Bind(taken), Pattern::Bind(elem)])));
+        let ev = self.var(elem, vt, sp);
+        let ce = self.coerce(sc, ev, &IrType::Erased, &el)?;
+        let ce = self.coerce(sc, ce, &el, vty)?;
+        let x = self.fresh_local();
+        frames.push(Frame::Let(x, ce));
+        sc.bind(var, x, vty.clone());
+        slots.push(SlotTake { arr: *a, idx: *i, taken, mt, at, el });
+        Ok(true)
+    }
+
     /// Mutable locals assigned inside `e` that are live (bound) here.
     fn join_vars(&self, sc: &Scope, e: &IrExpr) -> Vec<LocalId> {
         let mut set = BTreeSet::new();
@@ -2405,12 +2571,17 @@ impl<'p> Lx<'p> {
     /// let spine).
     fn seq(&mut self, sc: &mut Scope, e: &IrExpr, exit: &Exit) -> R<E> {
         let mut frames: Vec<Frame> = Vec::new();
+        let mut slots: Vec<SlotTake> = Vec::new();
         let mut cur = e;
         let sp = sc.sp;
         let tail = loop {
             match cur {
                 IrExpr::Let { var, rhs, body, .. } => {
                     let vty = self.lty(sc, *var);
+                    if self.slot_update(sc, &mut frames, &mut slots, *var, rhs, body, &vty)? {
+                        cur = body;
+                        continue;
+                    }
                     match rhs {
                         IrRhs::Break { .. } | IrRhs::Continue { .. } => break self.jump(sc, rhs, exit)?,
                         IrRhs::Resume { k: Atom::Local(kl), args } if matches!(&**body, IrExpr::Atom(Atom::Local(l)) if l == var) && sc.conts.contains_key(kl) => {
@@ -3054,7 +3225,7 @@ impl<'p> Lx<'p> {
                 params.push(self.tyx(sc, pt)?);
             }
             let result = self.tyx(sc, &rt)?;
-            decls.push(EffectOpDecl { name: os.clone(), params, result });
+            decls.push(EffectOpDecl { name: os.clone(), params, result, abort: ed.ops[oi].abort });
         }
         self.mir.effects.insert(esym.clone(), EffectDecl { ops: decls });
         self.site_eff.insert(s, (esym.clone(), ops.clone()));
@@ -3258,10 +3429,6 @@ impl<'p> Lx<'p> {
             match (&state, &st_ty) {
                 (Some((l, _)), Some(t)) if shape == ResumeKind::Once => ps.push(PBind::Copy(*l, t.clone())),
                 _ => ps.extend(st_alias(&state, &st_ty)),
-            }
-            if shape != ResumeKind::Never && c.handler.captures.iter().any(|a| matches!(a, Atom::Local(_))) {
-                let f = &p.functions[c.handler.func.index()];
-                return Err(self.unsupported(f.source, f.span, format!("native handler clause `{}` captures local values (a resuming clause runs as its own function)", p.effects[h.effect.index()].ops[c.op as usize].name)));
             }
             let body = self.inline(sc, &c.handler, ps, Exit::Value(vty.clone()))?;
             clauses.push(Clause { op: ops[c.op as usize].clone(), args, k, shape, body });
@@ -4115,6 +4282,8 @@ impl<'p> Lx<'p> {
             IrType::Float => self.rt(RtOp::ShowFloat, st, vec![x], sp),
             IrType::String => self.rt(RtOp::ShowStr, st, vec![x], sp),
             IrType::U64 => self.rt(RtOp::ShowU64, st, vec![x], sp),
+            IrType::F32 => self.rt(RtOp::ShowF32, st, vec![x], sp),
+            IrType::Char => self.rt(RtOp::ShowChar, st, vec![x], sp),
             IrType::Bool => {
                 let (a, b) = (self.str_lit("true", sp), self.str_lit("false", sp));
                 self.if_(x, a, b, sp)
@@ -4277,7 +4446,10 @@ impl<'p> Lx<'p> {
                             let amt = self.tyx(&sc, &at)?;
                             let arr = self.fresh_local();
                             let av = self.var(a, mt, sp);
-                            let fe = self.mk(amt, M::Field(av, 0), sp);
+                            let fe = match self.rt_coll(t) {
+                                Some(c) => self.coll_show_array(&sc, &c, av)?,
+                                None => self.mk(amt, M::Field(av, 0), sp),
+                            };
                             let inner = if base == "Set" {
                                 self.show_array(&sc, arr, &at, "Set([", "])", None, &mut |s: &mut Self, x, el| {
                                     let et = s.tyx(&sc, el)?;
@@ -4349,6 +4521,11 @@ impl<'p> Lx<'p> {
                 let eq_only = kind == Helper::Eq;
                 let b = self.fresh_local();
                 let body = match t {
+                    IrType::Adt(..) if self.rt_coll(t).is_some() => {
+                        let c = self.rt_coll(t).expect("checked");
+                        let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
+                        self.coll_compare(&sc, &c, x, y, eq_only)?
+                    }
                     IrType::Adt(..) if (eq_only && self.core_impl(t, ir::CoreTrait::Eq).is_some()) || self.core_impl(t, ir::CoreTrait::Ord).is_some() => {
                         let use_eq = eq_only && self.core_impl(t, ir::CoreTrait::Eq).is_some();
                         let f = self.core_impl(t, if use_eq { ir::CoreTrait::Eq } else { ir::CoreTrait::Ord }).unwrap();
@@ -4558,5 +4735,444 @@ impl<'p> Lx<'p> {
         let zero = self.int(0, sp);
         let lp = self.mk(it, M::Loop(lid, vec![(i, zero)], body), sp);
         Ok(self.wrap_lets(lets, lp, sp))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime collections. A `Dict`, `SortedDict` or `Set` instance whose keys
+// have a built-in runtime order (integers, `Bool`, `Char`, floats, `String`,
+// `Bytes`) and whose values compare with the built-in value order (the same
+// scalars, or `Unit`) is the runtime's `KtDict` (insertion-ordered SipHash
+// table, copy-on-write, in-place unique updates) / `KtSortedDict` (B+ tree) /
+// `KtSet`, not the prelude's array representation: each prelude primitive
+// over the representation (`dict__insert`, `sorted_dict__range`, ...) gets a
+// runtime-op body, and `==` / `cmp` / `show` use the runtime. Every other
+// instance keeps the prelude definition.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CollKind {
+    Dict,
+    Sorted,
+    Set,
+}
+
+#[derive(Clone, Debug)]
+struct RtColl {
+    kind: CollKind,
+    key: IrType,
+    /// `Unit` for a set.
+    val: IrType,
+    kk: lir::KeyKind,
+    ktag: lir::ValTag,
+    vtag: lir::ValTag,
+}
+
+/// The runtime value tag of a collection key or value type, and its key
+/// order when it can be a key. (`U64` is left out: it boxes as a signed
+/// `Int`, which would misorder values at or above `2^63`.)
+fn coll_scalar(t: &IrType) -> Option<(lir::ValTag, Option<lir::KeyKind>)> {
+    use lir::{KeyKind as K, ValTag as V};
+    Some(match t {
+        IrType::Int | IrType::Bool | IrType::Char | IrType::I8 | IrType::I16 | IrType::I32 | IrType::U8 | IrType::U16 | IrType::U32 => (V::Int, Some(K::Int)),
+        IrType::Float | IrType::F32 => (V::Float, Some(K::Float)),
+        IrType::String => (V::Ref, Some(K::String)),
+        IrType::Bytes => (V::Ref, Some(K::Bytes)),
+        IrType::Unit => (V::Unit, None),
+        _ => return None,
+    })
+}
+
+impl<'p> Lx<'p> {
+    /// The runtime collection behind `t`, if `t` is one.
+    fn rt_coll(&self, t: &IrType) -> Option<RtColl> {
+        let IrType::Adt(idx, args) = t else { return None };
+        let kind = [("Dict", CollKind::Dict), ("SortedDict", CollKind::Sorted), ("Set", CollKind::Set)]
+            .into_iter()
+            .find(|(n, _)| self.p.std_type(n) == Some(*idx))?
+            .1;
+        let key = args.first()?.clone();
+        let val = if kind == CollKind::Set { IrType::Unit } else { args.get(1)?.clone() };
+        let (ktag, kk) = coll_scalar(&key)?;
+        let (vtag, _) = coll_scalar(&val)?;
+        Some(RtColl { kind, key, val, kk: kk?, ktag, vtag })
+    }
+
+    /// The MIR type of a runtime collection (resolved by name in `lower_lir`).
+    fn coll_ty(&mut self, c: &RtColl) -> Result<T, String> {
+        let name = match c.kind {
+            CollKind::Dict => "Dict",
+            CollKind::Sorted => "SortedDict",
+            CollKind::Set => "Set",
+        };
+        let mut args = vec![Arg::Type(self.ty(&c.key)?)];
+        if c.kind != CollKind::Set {
+            args.push(Arg::Type(self.ty(&c.val)?));
+        }
+        Ok(self.intern(Ty::App(prim_sym(name), args)))
+    }
+
+    /// The prelude primitive `f` implements over a runtime collection: the
+    /// operation name and the collection.
+    fn coll_prim(&self, f: FnId) -> Option<(String, RtColl)> {
+        let func = &self.p.functions[f.index()];
+        if !func.captures.is_empty() {
+            return None;
+        }
+        let base = func.name.split('<').next()?;
+        let (module, op) = base.split_once("::")?;
+        // Exactly the prelude functions over the representation.
+        let kind = match (module, op) {
+            ("dict", "empty" | "insert" | "insert_new" | "get" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "same_bindings") => CollKind::Dict,
+            ("sorted_dict", "empty" | "insert" | "get" | "contains" | "len" | "entries" | "keys" | "values" | "min_entry" | "max_entry" | "range") => CollKind::Sorted,
+            ("set", "empty" | "insert" | "contains" | "remove" | "to_array" | "len" | "min" | "max" | "range") => CollKind::Set,
+            _ => return None,
+        };
+        let s = &self.sigs[f.index()];
+        let ct = if op == "empty" { &s.ret } else { s.params.first()? };
+        let c = self.rt_coll(ct)?;
+        (c.kind == kind).then(|| (op.to_string(), c))
+    }
+
+    /// `kt_*_new` with a fresh order for the key kind.
+    fn coll_new(&mut self, sc: &Scope, c: &RtColl) -> R<E> {
+        let sp = sc.sp;
+        let ot = self.intern(Ty::App(prim_sym("Ord"), vec![]));
+        let ct = self.coll_ty(c).map_err(|m| self.uns(sc, m))?;
+        let o = self.fresh_local();
+        let oe = self.rt(RtOp::OrdNew(c.kk), ot, vec![], sp);
+        let ov = self.var(o, ot, sp);
+        let op = match c.kind {
+            CollKind::Dict => RtOp::DictNew(c.ktag, c.vtag),
+            CollKind::Sorted => RtOp::SortedNew,
+            CollKind::Set => RtOp::SetNew,
+        };
+        let n = self.rt(op, ct, vec![ov], sp);
+        Ok(self.let_(o, oe, n, sp))
+    }
+
+    /// An array of runtime values (`Array[Value]`, from the runtime) as an
+    /// `Array[el]`: the same representation unless `el` is unboxed.
+    fn coll_array(&mut self, sc: &Scope, src: E, el: &IrType) -> R<E> {
+        let sp = sc.sp;
+        let at = IrType::Array(Box::new(el.clone()));
+        let amt = self.tyx(sc, &at)?;
+        let (len_op, new_op, push_op) = match self.arr_kind(el) {
+            ArrKind::Val => {
+                // Same `ArrayVal` cells; only the static element type differs.
+                let src_t = self.ety(src);
+                let vt = self.t_value();
+                let s = self.fresh_local();
+                let sv = self.var(s, src_t, sp);
+                let cast = self.rt(RtOp::ValCast, vt, vec![sv], sp);
+                let back = self.rt(RtOp::ValCast, amt, vec![cast], sp);
+                return Ok(self.let_(s, src, back, sp));
+            }
+            ArrKind::I64 => (RtOp::ArrayLenVal, RtOp::ArrayNewI64, RtOp::ArrayPushI64),
+            ArrKind::F64 => (RtOp::ArrayLenVal, RtOp::ArrayNewF64, RtOp::ArrayPushF64),
+        };
+        let src_t = self.ety(src);
+        let s = self.fresh_local();
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        let vt = self.t_value();
+        let sv = self.var(s, src_t, sp);
+        let ne = self.rt(len_op, it, vec![sv], sp);
+        let n = self.fresh_local();
+        let lid = self.fresh_loop();
+        let (i, acc) = (self.fresh_local(), self.fresh_local());
+        let sv = self.var(s, src_t, sp);
+        let iv = self.var(i, it, sp);
+        let g = self.rt(RtOp::ArrayGetVal, vt, vec![sv, iv], sp);
+        let x = self.unbox(sc, g, el)?;
+        let accv = self.var(acc, amt, sp);
+        let pushed = self.rt(push_op, amt, vec![accv, x], sp);
+        let iv = self.var(i, it, sp);
+        let one = self.int(1, sp);
+        let i2 = self.prim("add_i64", it, vec![iv, one], sp);
+        let cont = self.mk(amt, M::Continue(lid, vec![i2, pushed]), sp);
+        let accv = self.var(acc, amt, sp);
+        let brk = self.mk(amt, M::Break(lid, accv), sp);
+        let iv = self.var(i, it, sp);
+        let nv = self.var(n, it, sp);
+        let more = self.prim("lt_i64", bt, vec![iv, nv], sp);
+        let body = self.if_(more, cont, brk, sp);
+        let zero = self.int(0, sp);
+        let init = self.rt(new_op, amt, vec![], sp);
+        let lp = self.mk(amt, M::Loop(lid, vec![(i, zero), (acc, init)], body), sp);
+        Ok(self.wrap_lets(vec![(s, src), (n, ne)], lp, sp))
+    }
+
+    /// `Array[(k, v)]` from parallel arrays of runtime keys and values (or,
+    /// with `vals == None`, by looking each key up in the sorted dict `d`).
+    fn coll_entries(&mut self, sc: &Scope, c: &RtColl, keys: E, vals: Option<E>, d: Option<E>) -> R<E> {
+        let sp = sc.sp;
+        let et = IrType::Tuple(vec![c.key.clone(), c.val.clone()]);
+        let at = IrType::Array(Box::new(et.clone()));
+        let amt = self.tyx(sc, &at)?;
+        let emt = self.tyx(sc, &et)?;
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        let vt = self.t_value();
+        let mut lets = Vec::new();
+        let (ks, kst) = self.tmp(&mut lets, keys);
+        let vals_l = match vals {
+            Some(v) => Some(self.tmp(&mut lets, v)),
+            None => None,
+        };
+        let d_l = match d {
+            Some(v) => Some(self.tmp(&mut lets, v)),
+            None => None,
+        };
+        let kv = self.var(ks, kst, sp);
+        let ne = self.rt(RtOp::ArrayLenVal, it, vec![kv], sp);
+        let (n, _) = self.tmp(&mut lets, ne);
+        let lid = self.fresh_loop();
+        let (i, acc) = (self.fresh_local(), self.fresh_local());
+        let mut body_lets = Vec::new();
+        let kv = self.var(ks, kst, sp);
+        let iv = self.var(i, it, sp);
+        let kg = self.rt(RtOp::ArrayGetVal, vt, vec![kv, iv], sp);
+        let (kl, _) = self.tmp(&mut body_lets, kg);
+        let vg = match (vals_l, d_l) {
+            (Some((vs, vst)), _) => {
+                let vv = self.var(vs, vst, sp);
+                let iv = self.var(i, it, sp);
+                self.rt(RtOp::ArrayGetVal, vt, vec![vv, iv], sp)
+            }
+            (None, Some((dl, dt))) => {
+                let dv = self.var(dl, dt, sp);
+                let kv = self.var(kl, vt, sp);
+                let pt = self.intern(Ty::Tuple(vec![bt, vt]));
+                let g = self.rt(RtOp::SortedGet, pt, vec![dv, kv], sp);
+                let (b, x) = (self.fresh_local(), self.fresh_local());
+                let xv = self.var(x, vt, sp);
+                self.mk(vt, M::Match(g, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), xv)]), sp)
+            }
+            _ => return Err(self.internal(sc.src, sc.span, "collection entries without values")),
+        };
+        let kv = self.var(kl, vt, sp);
+        let k = self.unbox(sc, kv, &c.key)?;
+        let v = self.unbox(sc, vg, &c.val)?;
+        let pair = self.prim("tuple", emt, vec![k, v], sp);
+        let boxed = self.boxv(sc, pair, &et)?;
+        let accv = self.var(acc, amt, sp);
+        let pushed = self.rt(RtOp::ArrayPushVal, amt, vec![accv, boxed], sp);
+        let iv = self.var(i, it, sp);
+        let one = self.int(1, sp);
+        let i2 = self.prim("add_i64", it, vec![iv, one], sp);
+        let cont = self.mk(amt, M::Continue(lid, vec![i2, pushed]), sp);
+        let step = self.wrap_lets(body_lets, cont, sp);
+        let accv = self.var(acc, amt, sp);
+        let brk = self.mk(amt, M::Break(lid, accv), sp);
+        let iv = self.var(i, it, sp);
+        let nv = self.var(n, it, sp);
+        let more = self.prim("lt_i64", bt, vec![iv, nv], sp);
+        let body = self.if_(more, step, brk, sp);
+        let zero = self.int(0, sp);
+        let init = self.rt(RtOp::ArrayNewVal, amt, vec![], sp);
+        let lp = self.mk(amt, M::Loop(lid, vec![(i, zero), (acc, init)], body), sp);
+        Ok(self.wrap_lets(lets, lp, sp))
+    }
+
+    /// `Option[t]` from a runtime `(found, value)` result (`unit` when absent).
+    fn coll_option(&mut self, sc: &Scope, call: E, t: &IrType) -> R<E> {
+        let sp = sc.sp;
+        let ot = self.std_ty(sc, "Option", vec![t.clone()])?;
+        let omt = self.tyx(sc, &ot)?;
+        let bt = self.t_prim("Bool");
+        let vt = self.t_value();
+        let (b, x) = (self.fresh_local(), self.fresh_local());
+        let none = self.ctor_sym(&ot, 0).map_err(|m| self.uns(sc, m))?;
+        let some = self.ctor_sym(&ot, 1).map_err(|m| self.uns(sc, m))?;
+        let xv = self.var(x, vt, sp);
+        let v = self.unbox(sc, xv, t)?;
+        let s = self.mk(omt, M::Construct(some, vec![v]), sp);
+        let n = self.mk(omt, M::Construct(none, vec![]), sp);
+        let bv = self.var(b, bt, sp);
+        let body = self.if_(bv, s, n, sp);
+        Ok(self.mk(omt, M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), body)]), sp))
+    }
+
+    /// `Option[t]` from a runtime `(found, key, value)` min/max result.
+    fn coll_extreme(&mut self, sc: &Scope, call: E, c: &RtColl, entry: bool) -> R<E> {
+        let sp = sc.sp;
+        let t = if entry { IrType::Tuple(vec![c.key.clone(), c.val.clone()]) } else { c.key.clone() };
+        let ot = self.std_ty(sc, "Option", vec![t.clone()])?;
+        let omt = self.tyx(sc, &ot)?;
+        let bt = self.t_prim("Bool");
+        let vt = self.t_value();
+        let (b, k, x) = (self.fresh_local(), self.fresh_local(), self.fresh_local());
+        let none = self.ctor_sym(&ot, 0).map_err(|m| self.uns(sc, m))?;
+        let some = self.ctor_sym(&ot, 1).map_err(|m| self.uns(sc, m))?;
+        let kv = self.var(k, vt, sp);
+        let ke = self.unbox(sc, kv, &c.key)?;
+        let payload = if entry {
+            let xv = self.var(x, vt, sp);
+            let ve = self.unbox(sc, xv, &c.val)?;
+            let tt = self.tyx(sc, &t)?;
+            self.prim("tuple", tt, vec![ke, ve], sp)
+        } else {
+            ke
+        };
+        let s = self.mk(omt, M::Construct(some, vec![payload]), sp);
+        let n = self.mk(omt, M::Construct(none, vec![]), sp);
+        let bv = self.var(b, bt, sp);
+        let body = self.if_(bv, s, n, sp);
+        Ok(self.mk(omt, M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(k), Pattern::Bind(x)]), body)]), sp))
+    }
+
+    /// The runtime body of a prelude collection primitive (see `coll_prim`).
+    fn coll_body(&mut self, sc: &Scope, f: FnId, op: &str, c: &RtColl, params: &[Local]) -> R<Option<E>> {
+        use CollKind as K;
+        let sp = sc.sp;
+        let sig = self.sigs[f.index()].clone();
+        let mut ps = Vec::with_capacity(params.len());
+        for (l, t) in params.iter().zip(&sig.params) {
+            let mt = self.tyx(sc, t)?;
+            ps.push(self.var(*l, mt, sp));
+        }
+        let arg = |i: usize| -> R<E> { ps.get(i).copied().ok_or_else(|| NativeError::new("E_INTERNAL_IR", format!("collection primitive `{op}` arity"))) };
+        let ct = self.coll_ty(c).map_err(|m| self.uns(sc, m))?;
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        let vt = self.t_value();
+        let at_v = self.tyx(sc, &IrType::Array(Box::new(IrType::Erased)))?;
+        let pt = self.intern(Ty::Tuple(vec![bt, vt]));
+        let pt3 = self.intern(Ty::Tuple(vec![bt, vt, vt]));
+        let key = c.key.clone();
+        let val = c.val.clone();
+        let e = match (c.kind, op) {
+            (_, "empty") => self.coll_new(sc, c)?,
+            (K::Dict, "insert" | "insert_new") | (K::Sorted, "insert") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                let v = self.boxv(sc, arg(2)?, &val)?;
+                let o = if c.kind == K::Dict { RtOp::DictPut } else { RtOp::SortedPut };
+                self.rt(o, ct, vec![arg(0)?, k, v], sp)
+            }
+            (K::Set, "insert") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                self.rt(RtOp::SetInsert, ct, vec![arg(0)?, k], sp)
+            }
+            (K::Dict | K::Set, "remove") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                let o = if c.kind == K::Dict { RtOp::DictRemove } else { RtOp::SetRemove };
+                self.rt(o, ct, vec![arg(0)?, k], sp)
+            }
+            (K::Dict | K::Sorted, "get") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                let o = if c.kind == K::Dict { RtOp::DictGet } else { RtOp::SortedGet };
+                let call = self.rt(o, pt, vec![arg(0)?, k], sp);
+                self.coll_option(sc, call, &val)?
+            }
+            (K::Dict | K::Sorted, "contains") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                let o = if c.kind == K::Dict { RtOp::DictGet } else { RtOp::SortedGet };
+                let call = self.rt(o, pt, vec![arg(0)?, k], sp);
+                let (b, x) = (self.fresh_local(), self.fresh_local());
+                let bv = self.var(b, bt, sp);
+                self.mk(bt, M::Match(call, vec![(Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(x)]), bv)]), sp)
+            }
+            (K::Set, "contains") => {
+                let k = self.boxv(sc, arg(1)?, &key)?;
+                self.rt(RtOp::SetContains, bt, vec![arg(0)?, k], sp)
+            }
+            (_, "len") => {
+                let o = match c.kind {
+                    K::Dict => RtOp::DictSize,
+                    K::Sorted => RtOp::SortedSize,
+                    K::Set => RtOp::SetSize,
+                };
+                self.rt(o, it, vec![arg(0)?], sp)
+            }
+            (K::Dict | K::Sorted, "keys") | (K::Set, "to_array") => {
+                let o = match c.kind {
+                    K::Dict => RtOp::DictKeys,
+                    K::Sorted => RtOp::SortedKeys,
+                    K::Set => RtOp::SetToArray,
+                };
+                let a = self.rt(o, at_v, vec![arg(0)?], sp);
+                self.coll_array(sc, a, &key)?
+            }
+            (K::Dict | K::Sorted, "values") => {
+                let o = if c.kind == K::Dict { RtOp::DictValues } else { RtOp::SortedValues };
+                let a = self.rt(o, at_v, vec![arg(0)?], sp);
+                self.coll_array(sc, a, &val)?
+            }
+            (K::Dict | K::Sorted, "entries") => {
+                let (ko, vo) = if c.kind == K::Dict { (RtOp::DictKeys, RtOp::DictValues) } else { (RtOp::SortedKeys, RtOp::SortedValues) };
+                let ks = self.rt(ko, at_v, vec![arg(0)?], sp);
+                let vs = self.rt(vo, at_v, vec![arg(0)?], sp);
+                self.coll_entries(sc, c, ks, Some(vs), None)?
+            }
+            (K::Dict, "same_bindings") => self.rt(RtOp::DictSameBindings, bt, vec![arg(0)?, arg(1)?], sp),
+            (K::Sorted, "min_entry" | "max_entry") | (K::Set, "min" | "max") => {
+                let o = match (c.kind, op) {
+                    (K::Sorted, "min_entry") => RtOp::SortedMin,
+                    (K::Sorted, _) => RtOp::SortedMax,
+                    (_, "min") => RtOp::SetMin,
+                    _ => RtOp::SetMax,
+                };
+                let call = self.rt(o, pt3, vec![arg(0)?], sp);
+                self.coll_extreme(sc, call, c, c.kind == K::Sorted)?
+            }
+            (K::Sorted, "range") => {
+                let lo = self.boxv(sc, arg(1)?, &key)?;
+                let hi = self.boxv(sc, arg(2)?, &key)?;
+                let ks = self.rt(RtOp::SortedRangeKeys, at_v, vec![arg(0)?, lo, hi], sp);
+                self.coll_entries(sc, c, ks, None, Some(arg(0)?))?
+            }
+            (K::Set, "range") => {
+                let lo = self.boxv(sc, arg(1)?, &key)?;
+                let hi = self.boxv(sc, arg(2)?, &key)?;
+                let a = self.rt(RtOp::SetRangeKeys, at_v, vec![arg(0)?, lo, hi], sp);
+                self.coll_array(sc, a, &key)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(e))
+    }
+
+    /// `==` / `cmp` of two runtime collections (`0` when equal).
+    fn coll_compare(&mut self, sc: &Scope, c: &RtColl, a: E, b: E, eq_only: bool) -> R<E> {
+        let sp = sc.sp;
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        Ok(if eq_only {
+            let o = match c.kind {
+                CollKind::Dict => RtOp::DictEq,
+                CollKind::Sorted => RtOp::SortedEq,
+                CollKind::Set => RtOp::SetEq,
+            };
+            let e = self.rt(o, bt, vec![a, b], sp);
+            let (z, m1) = (self.int(0, sp), self.int(-1, sp));
+            self.if_(e, z, m1, sp)
+        } else {
+            let o = match c.kind {
+                CollKind::Dict => RtOp::DictCmp,
+                CollKind::Sorted => RtOp::SortedCmp,
+                CollKind::Set => RtOp::SetCmp,
+            };
+            self.rt(o, it, vec![a, b], sp)
+        })
+    }
+
+    /// The array `show` walks for a runtime collection: its entries (or, for
+    /// a set, its elements).
+    fn coll_show_array(&mut self, sc: &Scope, c: &RtColl, d: E) -> R<E> {
+        let sp = sc.sp;
+        let at_v = self.tyx(sc, &IrType::Array(Box::new(IrType::Erased)))?;
+        if c.kind == CollKind::Set {
+            let a = self.rt(RtOp::SetToArray, at_v, vec![d], sp);
+            return self.coll_array(sc, a, &c.key);
+        }
+        let ct = self.ety(d);
+        let l = self.fresh_local();
+        let (ko, vo) = if c.kind == CollKind::Dict { (RtOp::DictKeys, RtOp::DictValues) } else { (RtOp::SortedKeys, RtOp::SortedValues) };
+        let dv = self.var(l, ct, sp);
+        let ks = self.rt(ko, at_v, vec![dv], sp);
+        let dv = self.var(l, ct, sp);
+        let vs = self.rt(vo, at_v, vec![dv], sp);
+        let es = self.coll_entries(sc, c, ks, Some(vs), None)?;
+        Ok(self.let_(l, d, es, sp))
     }
 }

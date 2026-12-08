@@ -578,15 +578,22 @@ const double *kt_array_f64(const KtStorage *s,size_t *n) {
     if (n) *n=s->bytes/8;
     return s->data;
 }
-static int kt_storage_reuse = 1;
-void kt_set_storage_reuse(int enabled) { kt_storage_reuse = enabled != 0; }
+void kt_ctx_set_storage_reuse(KtCtx *c,int enabled) {
+    if (!c || !owner(c) || c->poisoned) return;
+    c->storage_reuse_off=enabled?0:1;
+}
+/* Structural check only: may this storage be updated in place? */
 int kt_storage_donatable(const KtStorage *s) {
-    if (!kt_storage_reuse || !s || !kt_unique(&s->h) || s->borrows) return 0;
+    if (!s || !kt_unique(&s->h) || s->borrows) return 0;
     if (s->flags&KT_STORAGE_INLINE) return 1;
     return s->lease && kt_unique(&s->lease->h) && !s->lease->released &&
            !s->lease->fence && s->lease->epoch==s->epoch &&
            (s->lease->flags&KT_LEASE_EXCLUSIVE) &&
            !(s->lease->flags&KT_LEASE_IMMUTABLE);
+}
+/* Update policy: donate in place unless this context runs `--no-reuse`. */
+static int donate(const KtCtx *c,const KtStorage *s) {
+    return !c->storage_reuse_off && kt_storage_donatable(s);
 }
 KtShape *kt_shape_new(KtCtx *c,uint32_t n,const int64_t *dims,const int64_t *strides) {
     KtShape *s=(KtShape *)cell(c,sum(c,sizeof *s,mul(c,n,16)),KT_D_SHAPE,0);
@@ -1219,13 +1226,18 @@ size_t kt_evidence_skip(KtEvidence ev,uint64_t label_key) {
 }
 KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
     const KtEvFrame *f=(const KtEvFrame *)ev;
-    uint64_t skip=0;
+    uint64_t skip=0, hidden_above=UINT64_MAX;
     for (KtPrompt *p=c->prompts; p; p=p->parent) {
         while (f) {
             /* below_gen==0 is a legacy sentinel for 3-field C initializers (before all prompts). */
             uint64_t eff_below=f->below_gen?f->below_gen:UINT64_MAX;
             if (eff_below<=p->generation) break;
-            if (f->label_key==label_key) {
+            if (f->label_key==KT_EV_BARRIER) {
+                /* Prompts are walked newest first, so every barrier applied
+                 * so far still covers this prompt from above. */
+                uint64_t g=(uint64_t)f->delta;
+                if (g<hidden_above) hidden_above=g;
+            } else if (f->label_key==label_key) {
                 if (f->delta>0) {
                     uint64_t d=(uint64_t)f->delta;
                     skip=skip>UINT64_MAX-d?UINT64_MAX:skip+d;
@@ -1236,6 +1248,7 @@ KtPrompt *kt_prompt_find_ev(const KtCtx *c,KtEvidence ev,uint64_t label_key) {
             }
             f=f->parent;
         }
+        if (hidden_above!=UINT64_MAX && p->generation>hidden_above) continue;
         if (p->label_key!=label_key) continue;
         if (skip>0) {
             --skip;
@@ -1461,7 +1474,7 @@ KtValue kt_array_get_val(KtCtx *c, const KtStorage *arr, int64_t idx) {
 
 KtStorage *kt_array_set_f64(KtCtx *c, KtStorage *arr, int64_t idx, double v) {
     size_t i = array_check_idx(c, arr, KT_DTYPE_F64, sizeof(double), idx);
-    if (kt_storage_donatable(arr)) {
+    if (donate(c, arr)) {
         ((double *)arr->data)[i] = v;
         ++c->slab->stats.reuses;
         return arr;
@@ -1476,7 +1489,7 @@ KtStorage *kt_array_set_f64(KtCtx *c, KtStorage *arr, int64_t idx, double v) {
 
 KtStorage *kt_array_set_i64(KtCtx *c, KtStorage *arr, int64_t idx, int64_t v) {
     size_t i = array_check_idx(c, arr, KT_DTYPE_I64, sizeof(int64_t), idx);
-    if (kt_storage_donatable(arr)) {
+    if (donate(c, arr)) {
         ((int64_t *)arr->data)[i] = v;
         ++c->slab->stats.reuses;
         return arr;
@@ -1502,7 +1515,7 @@ KtStorage *kt_array_set_val(KtCtx *c, KtStorage *arr, int64_t idx, KtValue v) {
         kt_trap(c, KT_ERR_BOUNDS, 0, "bounds: array index");
     }
     size_t pos = (size_t)idx;
-    if (kt_storage_donatable(arr)) {
+    if (donate(c, arr)) {
         KtValue *elems = (KtValue *)arr->data;
         KtValue old = elems[pos];
         elems[pos] = v;
@@ -1532,7 +1545,7 @@ KtStorage *kt_array_push_f64(KtCtx *c, KtStorage *arr, double v) {
         kt_trap(c, KT_ERR_INVALID, 0, "array dtype");
     size_t len = (size_t)(arr->bytes / sizeof(double));
     size_t new_bytes = sum(c, (size_t)arr->bytes, sizeof(double));
-    if (kt_storage_donatable(arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
+    if (donate(c, arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
         ((double *)arr->data)[len] = v;
         arr->bytes = new_bytes;
         ++c->slab->stats.reuses;
@@ -1552,7 +1565,7 @@ KtStorage *kt_array_push_i64(KtCtx *c, KtStorage *arr, int64_t v) {
         kt_trap(c, KT_ERR_INVALID, 0, "array dtype");
     size_t len = (size_t)(arr->bytes / sizeof(int64_t));
     size_t new_bytes = sum(c, (size_t)arr->bytes, sizeof(int64_t));
-    if (kt_storage_donatable(arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
+    if (donate(c, arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
         ((int64_t *)arr->data)[len] = v;
         arr->bytes = new_bytes;
         ++c->slab->stats.reuses;
@@ -1575,7 +1588,7 @@ KtStorage *kt_array_push_val(KtCtx *c, KtStorage *arr, KtValue v) {
     }
     size_t len = (size_t)(arr->bytes / sizeof(KtValue));
     size_t new_bytes = sum(c, (size_t)arr->bytes, sizeof(KtValue));
-    if (kt_storage_donatable(arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
+    if (donate(c, arr) && (arr->flags & KT_STORAGE_INLINE) && new_bytes <= arr->capacity) {
         ((KtValue *)arr->data)[len] = v;
         arr->bytes = new_bytes;
         ++c->slab->stats.reuses;
@@ -1603,7 +1616,7 @@ KtStorage *kt_array_concat_f64(KtCtx *c, KtStorage *a, const KtStorage *b) {
         kt_trap(c, KT_ERR_INVALID, 0, "array concat dtype");
     if (b->bytes == 0) return a;
     size_t new_bytes = sum(c, (size_t)a->bytes, (size_t)b->bytes);
-    if (kt_storage_donatable(a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
+    if (donate(c, a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
         memmove((unsigned char *)a->data + a->bytes, b->data, (size_t)b->bytes);
         a->bytes = new_bytes;
         ++c->slab->stats.reuses;
@@ -1622,7 +1635,7 @@ KtStorage *kt_array_concat_i64(KtCtx *c, KtStorage *a, const KtStorage *b) {
         kt_trap(c, KT_ERR_INVALID, 0, "array concat dtype");
     if (b->bytes == 0) return a;
     size_t new_bytes = sum(c, (size_t)a->bytes, (size_t)b->bytes);
-    if (kt_storage_donatable(a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
+    if (donate(c, a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
         memmove((unsigned char *)a->data + a->bytes, b->data, (size_t)b->bytes);
         a->bytes = new_bytes;
         ++c->slab->stats.reuses;
@@ -1643,7 +1656,7 @@ KtStorage *kt_array_concat_val(KtCtx *c, KtStorage *a, const KtStorage *b) {
     size_t la = (size_t)(a->bytes / sizeof(KtValue));
     size_t lb = (size_t)(b->bytes / sizeof(KtValue));
     size_t new_bytes = sum(c, (size_t)a->bytes, (size_t)b->bytes);
-    if (kt_storage_donatable(a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
+    if (donate(c, a) && (a->flags & KT_STORAGE_INLINE) && new_bytes <= a->capacity) {
         KtValue *dst = (KtValue *)a->data;
         const KtValue *sb = (const KtValue *)b->data;
         for (size_t i = 0; i < lb; i++) {
@@ -1724,7 +1737,7 @@ KtStorage *kt_array_scale_f64(KtCtx *c, KtStorage *arr, double s) {
     if (!arr || arr->dtype != KT_DTYPE_F64 || (arr->bytes % sizeof(double)) != 0)
         kt_trap(c, KT_ERR_INVALID, 0, "array scale dtype");
     size_t n = (size_t)(arr->bytes / sizeof(double));
-    if (kt_storage_donatable(arr)) {
+    if (donate(c, arr)) {
         double *p = (double *)arr->data;
         for (size_t i = 0; i < n; i++) p[i] = s * p[i];
         ++c->slab->stats.reuses;
@@ -1742,7 +1755,7 @@ KtStorage *kt_array_scale_f64(KtCtx *c, KtStorage *arr, double s) {
 KtStorage *kt_array_ensure_unique_val(KtCtx *c, KtStorage *arr) {
     if (!arr || arr->dtype != KT_DTYPE_VAL || (arr->bytes % sizeof(KtValue)) != 0)
         kt_trap(c, KT_ERR_INVALID, 0, "array ensure_unique dtype");
-    if (kt_storage_donatable(arr)) return arr;
+    if (donate(c, arr)) return arr;
     size_t len = (size_t)(arr->bytes / sizeof(KtValue));
     size_t bytes = (size_t)arr->bytes;
     KtStorage *q = storage_alloc(c, KT_DTYPE_VAL, 0, bytes, 0);
@@ -2169,7 +2182,13 @@ static size_t kt_sci_digits(const char *s, char *digits, int *exp) {
     return n;
 }
 
-static double kt_sci_value(const char *digits, size_t n, int exp) {
+/* Parse a decimal back at the precision being shown (F32 rounds once, to
+ * float, never through double). */
+static double kt_sci_parse(const char *s, int f32) {
+    return f32 ? (double)strtof(s, NULL) : strtod(s, NULL);
+}
+
+static double kt_sci_value(const char *digits, size_t n, int exp, int f32) {
     char tmp[64];
     size_t k = 0;
     tmp[k++] = digits[0];
@@ -2179,7 +2198,7 @@ static double kt_sci_value(const char *digits, size_t n, int exp) {
         k += n - 1;
     }
     snprintf(tmp + k, sizeof tmp - k, "e%d", exp);
-    return strtod(tmp, NULL);
+    return kt_sci_parse(tmp, f32);
 }
 
 static void kt_sci_step(char *digits, size_t n, int *exp, int up) {
@@ -2225,7 +2244,9 @@ static int kt_sci_tie_down(double a, const char *digits, size_t n, int exp) {
     return 1;
 }
 
-static size_t float_show_buf(char *out, size_t cap, double f) {
+/* Rust `{:?}`: the shortest decimal that parses back to the same value at
+ * the shown precision (f32 when `f32` is set; `f` is then an exact f32). */
+static size_t float_show_buf_prec(char *out, size_t cap, double f, int f32) {
     size_t pos = 0;
     if (isnan(f)) {
         memcpy(out, "NaN", 3);
@@ -2254,7 +2275,7 @@ static size_t float_show_buf(char *out, size_t cap, double f) {
     for (int p = 0; p <= 16; p++) {
         snprintf(tmp, sizeof tmp, "%.*e", p, a);
         n = kt_sci_digits(tmp, digits, &exp);
-        double back = strtod(tmp, NULL);
+        double back = kt_sci_parse(tmp, f32);
         char alt[32];
         int alt_exp = exp;
         memcpy(alt, digits, n);
@@ -2263,7 +2284,7 @@ static size_t float_show_buf(char *out, size_t cap, double f) {
             snprintf(next, sizeof next, "%.*e", p + 1, a);
             if (strchr(next, 'e')[-1] == '5' && kt_sci_tie_down(a, digits, n, exp)) {
                 kt_sci_step(alt, n, &alt_exp, 1);
-                if (kt_sci_value(alt, n, alt_exp) == a) {
+                if (kt_sci_value(alt, n, alt_exp, f32) == a) {
                     memcpy(digits, alt, n);
                     exp = alt_exp;
                 }
@@ -2271,7 +2292,7 @@ static size_t float_show_buf(char *out, size_t cap, double f) {
             break;
         }
         kt_sci_step(alt, n, &alt_exp, back < a);
-        if (kt_sci_value(alt, n, alt_exp) == a) {
+        if (kt_sci_value(alt, n, alt_exp, f32) == a) {
             memcpy(digits, alt, n);
             exp = alt_exp;
             break;
@@ -2313,9 +2334,58 @@ static size_t float_show_buf(char *out, size_t cap, double f) {
     return pos;
 }
 
+static size_t float_show_buf(char *out, size_t cap, double f) {
+    return float_show_buf_prec(out, cap, f, 0);
+}
+
 KtStorage *kt_show_float(KtCtx *c, double v) {
     char buf[128];
     size_t n = float_show_buf(buf, sizeof buf, v);
+    return str_alloc_unchecked(c, buf, n);
+}
+
+KtStorage *kt_show_f32(KtCtx *c, float v) {
+    char buf[128];
+    size_t n = float_show_buf_prec(buf, sizeof buf, (double)v, 1);
+    return str_alloc_unchecked(c, buf, n);
+}
+
+/* Rust `{:?}` of a char: quoted, with \0 \t \r \n \' \\ escapes and other
+ * control characters as \u{..}. */
+KtStorage *kt_show_char(KtCtx *c, uint32_t ch) {
+    if (ch > 0x10FFFFu || (ch >= 0xD800u && ch <= 0xDFFFu))
+        kt_trap(c, KT_ERR_INVALID, 0, "show_char: invalid Unicode scalar value");
+    char buf[16];
+    size_t n = 0;
+    buf[n++] = '\'';
+    switch (ch) {
+    case 0: buf[n++] = '\\'; buf[n++] = '0'; break;
+    case '\t': buf[n++] = '\\'; buf[n++] = 't'; break;
+    case '\r': buf[n++] = '\\'; buf[n++] = 'r'; break;
+    case '\n': buf[n++] = '\\'; buf[n++] = 'n'; break;
+    case '\'': buf[n++] = '\\'; buf[n++] = '\''; break;
+    case '\\': buf[n++] = '\\'; buf[n++] = '\\'; break;
+    default:
+        if (ch < 0x20u || (ch >= 0x7Fu && ch < 0xA0u)) {
+            int k = snprintf(buf + n, sizeof buf - n, "\\u{%x}", (unsigned)ch);
+            if (k > 0) n += (size_t)k;
+        } else if (ch < 0x80u) {
+            buf[n++] = (char)ch;
+        } else if (ch < 0x800u) {
+            buf[n++] = (char)(0xC0u | (ch >> 6));
+            buf[n++] = (char)(0x80u | (ch & 0x3Fu));
+        } else if (ch < 0x10000u) {
+            buf[n++] = (char)(0xE0u | (ch >> 12));
+            buf[n++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+            buf[n++] = (char)(0x80u | (ch & 0x3Fu));
+        } else {
+            buf[n++] = (char)(0xF0u | (ch >> 18));
+            buf[n++] = (char)(0x80u | ((ch >> 12) & 0x3Fu));
+            buf[n++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+            buf[n++] = (char)(0x80u | (ch & 0x3Fu));
+        }
+    }
+    buf[n++] = '\'';
     return str_alloc_unchecked(c, buf, n);
 }
 
@@ -3515,40 +3585,33 @@ static int dir_validate_rel(const KtStorage *rel, int allow_dot, const char **er
     }
     const char *p = (const char *)rel->data;
     size_t n = (size_t)rel->bytes;
-    if (memchr(p, '\0', n)) {
-        *err_msg = "NUL in path";
-        return KT_IO_INVALID_INPUT;
-    }
     if (allow_dot && n == 1 && p[0] == '.') return KT_IO_OK;
-    if (n == 0) {
-        *err_msg = "empty relative path";
-        return KT_IO_INVALID_INPUT;
-    }
-    if (p[0] == '/') {
-        *err_msg = "absolute path rejected by directory capability";
-        return KT_IO_PATH_ESCAPE;
-    }
+    /* The evaluator's classification (os_fs::components, HostIoError::from_os_fs):
+     * a NUL or an empty, `.` or `..` component (a trailing slash leaves an empty
+     * last one) makes the path invalid, and an escape when it is absolute or
+     * has a `..` component. */
+    int invalid = n == 0 || memchr(p, '\0', n) != NULL;
+    int escape = n > 0 && p[0] == '/';
     size_t i = 0;
-    while (i <= n) {
+    while (n > 0) {
         size_t start = i;
         while (i < n && p[i] != '/') ++i;
         size_t seg_len = i - start;
+        if (seg_len == 0 || (seg_len == 1 && p[start] == '.')) invalid = 1;
         if (seg_len == 2 && p[start] == '.' && p[start + 1] == '.') {
-            *err_msg = "parent traversal (..) rejected by directory capability";
-            return KT_IO_PATH_ESCAPE;
-        }
-        if (seg_len == 0 || (seg_len == 1 && p[start] == '.')) {
-            *err_msg = "expected nonempty relative path without dot or empty components";
-            return KT_IO_INVALID_INPUT;
+            invalid = 1;
+            escape = 1;
         }
         if (i == n) break;
         ++i;
         if (i == n) {
-            *err_msg = "trailing slash rejected by directory capability";
-            return KT_IO_INVALID_INPUT;
+            invalid = 1;
+            break;
         }
     }
-    return KT_IO_OK;
+    if (!invalid) return KT_IO_OK;
+    *err_msg = "expected a nonempty relative path without dot or empty components";
+    return escape ? KT_IO_PATH_ESCAPE : KT_IO_INVALID_INPUT;
 }
 
 static int dir_check_leaf(int parent_fd, const char *leaf, uint64_t root_dev,

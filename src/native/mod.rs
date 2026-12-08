@@ -136,12 +136,36 @@ fn lir_errors(stage: &str, errs: Vec<String>) -> NativeError {
     NativeError::new(if unsupported { "E_NATIVE_UNSUPPORTED" } else { "E_INTERNAL_IR" }, format!("native {stage}: {msg}"))
 }
 
+/// A violated `@fbip` contract, found by the LIR verifier, as the
+/// user-facing compile error `E_FBIP` located at the offending function.
+fn fbip_error(program: &Program, errs: &[String]) -> Option<NativeError> {
+    let (e, what) = errs.iter().find_map(|e| {
+        let what = if e.contains("@fbip") {
+            "is marked `@fbip` but allocates, or loses memory it should reuse in place"
+        } else if e.contains("call requires unique owner") {
+            "passes a value that may be shared to an `@fbip` function, which needs a uniquely owned argument"
+        } else {
+            return None;
+        };
+        Some((e, what))
+    })?;
+    // Lowered definitions are named `f<function index>_<name>`.
+    let id: usize = e.split("path: [\"f").nth(1)?.split('_').next()?.parse().ok()?;
+    let f = program.functions.get(id)?;
+    let name = f.origin.clone().unwrap_or_else(|| f.name.clone());
+    let detail = e.rsplit("): ").next().unwrap_or(e);
+    let mut err = NativeError::new("E_FBIP", format!("`{name}` {what} ({detail})"));
+    err.source = Some(f.source);
+    err.span = Some(f.span);
+    Some(err)
+}
+
 /// Core IR → MIR → LIR → C11 (`runtime_v2.h`).
 fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let functions = lowered.mir.defs.len();
-    let lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| lir_errors("lowering", e))?;
+    let lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
     let mode = if opts.shared {
         crate::c_emit_v2::EmitMode::Shared
     } else {

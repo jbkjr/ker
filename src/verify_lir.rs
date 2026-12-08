@@ -69,9 +69,10 @@ fn op_uses(o: &Op) -> Vec<V> {
             }
             u
         }
-        Op::TapePush { prompt, caps, .. } => std::iter::once(*prompt)
-            .chain(caps.iter().copied())
-            .collect(),
+        Op::TapePush { prompt, caps, .. } | Op::StorePromptCaps(_, prompt, caps) => {
+            std::iter::once(*prompt).chain(caps.iter().copied()).collect()
+        }
+        Op::PromptCap(_, prompt, _) => vec![*prompt],
         Op::TapeFold { prompt, value } => vec![*prompt, *value],
         Op::AbortPrompt { prompt, packet, .. } => {
             let mut u = vec![*prompt];
@@ -197,8 +198,13 @@ fn sig_valid(l: &Lir, s: &Signature, allow_clause_prompt: bool) -> bool {
         && abi_val(l, s.result)
         && s.result.mode != Mode::Borrowed
         && s.result.rep != Rep::Evidence
-        && (!s.unique_result
+        && (!s.unique_result && s.unique_result_from.is_empty()
             || (s.result.mode == Mode::Owned && matches!(s.result.rep, Rep::Ref(_))))
+        && s.unique_result_from.iter().all(|i| {
+            s.params
+                .get(*i)
+                .is_some_and(|v| v.mode == Mode::Owned && matches!(v.rep, Rep::Ref(_)))
+        })
         && s.unique_params.iter().all(|i| {
             s.params
                 .get(*i)
@@ -238,6 +244,7 @@ fn validate_layouts(l: &Lir) -> Vec<String> {
                 ok &= l.sigs.get(sig.index()).is_some_and(|s| {
                     s.unique_params.is_empty()
                         && !s.unique_result
+                        && s.unique_result_from.is_empty()
                         && s.params.iter().all(|p| p.rep != Rep::Prompt)
                 });
             }
@@ -398,6 +405,10 @@ struct State {
     abort_nonmatch: Set<V>,
     status: StatusPath,
     clause_prompt_taken: bool,
+    /// The prompt whose finalizer the previous instruction ran on a normal
+    /// path: an abort out of that finalizer may now be pending, so the block
+    /// may end in a `ClaimAbort` on it (matched = no abort is pending).
+    after_run_finally: Option<V>,
 }
 struct Flow<'a> {
     lir: &'a Lir,
@@ -625,9 +636,40 @@ impl Flow<'_> {
             Target::Prim(p) => primitive(*p).map(|p| p.mutates).unwrap_or_default(),
             _ => Set::new(),
         };
-        self.check_call_sig(s, &sig, args, live, &mutations);
+        let no_retain = self.unread_borrowed_params(t, &sig);
+        self.check_call_sig(s, &sig, args, live, &mutations, &no_retain);
         Some(sig)
     }
+    /// Borrowed parameters a direct callee never reads at all: it cannot
+    /// retain them, so lending one keeps the owner unique.
+    fn unread_borrowed_params(&self, t: &Target, sig: &Signature) -> Set<usize> {
+        let Target::Direct(sym) = t else {
+            return Set::new();
+        };
+        let Some(f) = self.lir.funcs.get(sym) else {
+            return Set::new();
+        };
+        let entry = &f.blocks[f.entry.index()].params;
+        let borrowed: Set<usize> = sig
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, w)| w.mode == Mode::Borrowed && entry.get(*i).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        if borrowed.is_empty() {
+            return borrowed;
+        }
+        let mut used = Set::new();
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                used.extend(op_uses(op));
+            }
+            used.extend(term_uses(&b.end.0));
+        }
+        borrowed.into_iter().filter(|i| !used.contains(&entry[*i])).collect()
+    }
+    #[allow(clippy::too_many_arguments)]
     fn check_call_sig(
         &mut self,
         s: &mut State,
@@ -635,6 +677,7 @@ impl Flow<'_> {
         args: &[V],
         live: &Set<V>,
         mutations: &Set<usize>,
+        no_retain: &Set<usize>,
     ) {
         if args.len() != sig.params.len() {
             self.err("call arity mismatch");
@@ -686,10 +729,17 @@ impl Flow<'_> {
         // Borrowed callees may retain a duplicate; without a no-retain contract,
         // uniqueness of any potentially aliased owner is lost.
         for (i, w) in sig.params.iter().enumerate() {
-            if w.mode == Mode::Borrowed {
+            if w.mode == Mode::Borrowed && !no_retain.contains(&i) {
+                // A value of unknown provenance never aliases an owner still
+                // known unique: every alias of that owner carries its root,
+                // and lending such an alias has already cleared it. So the
+                // callee can share only that owner's children.
+                let opaque = infos[i].roots.iter().all(|r| *r == Root::Unknown);
                 for j in s.vals.values_mut() {
                     if Self::overlaps(j, &infos[i]) {
-                        j.unique = false;
+                        if !(opaque && j.unique && !j.roots.contains(&Root::Unknown)) {
+                            j.unique = false;
+                        }
                         j.deep_unique = false;
                         j.tree_destructible = false;
                         j.pending_tree_child = None;
@@ -744,6 +794,7 @@ impl Flow<'_> {
             && a.align == b.align
     }
     fn instruction(&mut self, s: &mut State, outs: &[V], op: &Op, live: &Set<V>) {
+        s.after_run_finally = None;
         let result = match op {
             Op::FnRef(sym) => {
                 let Some(fun) = self.lir.funcs.get(sym) else {
@@ -1024,9 +1075,15 @@ impl Flow<'_> {
                         }
                     }
                 } else {
+                    // As for borrowed calls: a duplicate of a value of unknown
+                    // provenance is never an alias of an owner still known
+                    // unique, only possibly of one of its children.
+                    let opaque = i.roots.iter().all(|r| *r == Root::Unknown);
                     for j in s.vals.values_mut() {
                         if Self::overlaps(j, &i) {
-                            j.unique = false;
+                            if !(opaque && j.unique && !j.roots.contains(&Root::Unknown)) {
+                                j.unique = false;
+                            }
                             j.deep_unique = false;
                             j.tree_destructible = false;
                             j.pending_tree_child = None;
@@ -1197,6 +1254,9 @@ impl Flow<'_> {
                     self.err("unbalanced finalizer drain");
                 }
                 s.finalizer_ev_frames.remove(v);
+                if s.status == StatusPath::Ok {
+                    s.after_run_finally = Some(*v);
+                }
                 None
             }
             Op::PopPrompt(v) => {
@@ -1216,6 +1276,59 @@ impl Flow<'_> {
                 s.prompt_ev_frames.remove(v);
                 s.abort_nonmatch.remove(v);
                 None
+            }
+            Op::StorePromptCaps(handler, v, caps) => {
+                if s.status != StatusPath::Ok {
+                    self.err("StorePromptCaps requires OK status");
+                }
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                if s.prompts.last() != Some(v) || s.prompt_handlers.get(v) != Some(handler) {
+                    self.err("StorePromptCaps requires its handler's innermost prompt");
+                }
+                if self.sig.fbip {
+                    self.err("@fbip(0) StorePromptCaps retains captures");
+                }
+                for (ci, cap) in caps.iter().enumerate() {
+                    let cv = self.val(*cap);
+                    if !storage_val(self.lir, cv) || matches!(cv.rep, Rep::Prompt | Rep::Evidence) {
+                        self.err("StorePromptCaps capture has no stack storage representation");
+                    }
+                    match cv.mode {
+                        Mode::Owned => {
+                            if caps[..ci].contains(cap) {
+                                self.err("StorePromptCaps consumes the same owner twice");
+                            }
+                            self.consume(s, *cap, live);
+                        }
+                        Mode::Copy => {
+                            self.read(s, *cap);
+                        }
+                        Mode::Borrowed => self.err("StorePromptCaps capture must be owned or copy"),
+                    }
+                }
+                None
+            }
+            Op::PromptCap(handler, v, _) => {
+                if s.status != StatusPath::Ok {
+                    self.err("PromptCap requires OK status");
+                }
+                self.expect(*v, Val::copy(Rep::Prompt));
+                self.read(s, *v);
+                let valid_prompt = s.prompts.contains(v) && s.prompt_handlers.get(v) == Some(handler)
+                    || self.clause_prompt == Some(*v);
+                if !valid_prompt {
+                    self.err("PromptCap requires active matching prompt");
+                }
+                let Some(&out) = outs.first() else {
+                    self.err("PromptCap must define one value");
+                    return;
+                };
+                let ov = self.val(out);
+                if ov.mode == Mode::Borrowed {
+                    self.err("PromptCap result must be owned or copy");
+                }
+                Some((ov, Info::unknown()))
             }
             Op::PromptTake(handler, v) => {
                 if s.status != StatusPath::Ok {
@@ -1558,13 +1671,15 @@ impl Flow<'_> {
                 if s.status != StatusPath::Ok && !matches!(t, Target::Prim(_)) {
                     self.err("Call on non-OK status path");
                 }
+                let pre = self.arg_infos(s, args);
                 let Some(sig) = self.check_call(s, t, args, live) else {
                     return;
                 };
+                let unique_from = self.unique_result_from_holds(&sig, t, args, &pre);
                 if sig.status != Status::NORMAL {
                     self.err("Call requires normal-return status summary");
                 }
-                let ret_info = if sig.unique_result && !matches!(t, Target::Extern(_)) {
+                let ret_info = if (sig.unique_result || unique_from) && !matches!(t, Target::Extern(_)) {
                     outs.first().map_or(Info::unknown(), |v| {
                         if self.has_immortal_tags(sig.result.rep) {
                             Info::deep_unique_only(*v)
@@ -1579,6 +1694,25 @@ impl Flow<'_> {
             }
         };
         self.output(s, outs, result);
+    }
+    fn arg_infos(&mut self, s: &State, args: &[V]) -> Vec<Info> {
+        args.iter().map(|a| self.read(s, *a)).collect()
+    }
+    /// Whether a direct call meets its callee's conditional postcondition:
+    /// each `unique_result_from` argument was a deeply unique owner before the
+    /// call, passed exactly once.
+    fn unique_result_from_holds(&self, sig: &Signature, t: &Target, args: &[V], pre: &[Info]) -> bool {
+        matches!(t, Target::Direct(_))
+            && !sig.unique_result_from.is_empty()
+            && sig.unique_result_from.iter().all(|&i| {
+                let (Some(a), Some(info), Some(w)) = (args.get(i), pre.get(i), sig.params.get(i)) else {
+                    return false;
+                };
+                w.mode == Mode::Owned
+                    && args.iter().filter(|b| *b == a).count() == 1
+                    && info.deep_unique
+                    && (info.unique || self.has_immortal_tags(w.rep))
+            })
     }
     /// Verify a typed runtime call against its `rt_op_spec` ownership summary.
     fn rt_call(&mut self, s: &mut State, outs: &[V], op: RtOp, args: &[V], live: &Set<V>) {
@@ -1603,7 +1737,7 @@ impl Flow<'_> {
             }
         }
         let sig = Signature::normal(params, results.first().copied().unwrap_or(Val::copy(Rep::Unit)));
-        self.check_call_sig(s, &sig, args, live, &Set::new());
+        self.check_call_sig(s, &sig, args, live, &Set::new(), &Set::new());
         for (i, (o, w)) in outs.iter().zip(&results).enumerate() {
             self.expect(*o, *w);
             let info = if spec.unique_results.contains(&i) {
@@ -1734,6 +1868,7 @@ impl Flow<'_> {
         }
     }
     fn term(&mut self, mut s: State, t: &Term, cold: bool) -> Vec<(B, State)> {
+        let after_run_finally = s.after_run_finally.take();
         match t {
             Term::Jump(e) => vec![(e.0, self.edge(s, e, &[]))],
             Term::ClaimAbort {
@@ -1743,6 +1878,12 @@ impl Flow<'_> {
             } => {
                 self.expect(*prompt, Val::copy(Rep::Prompt));
                 self.read(&s, *prompt);
+                // Right after a normal-path `RunFinally` on this prompt, the
+                // finalizer may have left an abort pending: claim it here.
+                let maybe_abort = s.status == StatusPath::Ok && after_run_finally == Some(*prompt);
+                if maybe_abort {
+                    s.status = StatusPath::Abort;
+                }
                 if s.status != StatusPath::Abort || s.prompts.last() != Some(prompt) {
                     self.err(
                         "abort claim requires matching active innermost prompt and abort status",
@@ -1901,8 +2042,10 @@ impl Flow<'_> {
                         self.err("tail call cannot pass local stack evidence frame");
                     }
                 }
+                let pre = self.arg_infos(&s, args);
                 let sig = self.check_call(&mut s, t, args, &Set::new());
                 if let Some(sig) = sig {
+                    let unique_from = self.unique_result_from_holds(&sig, t, args, &pre);
                     if sig.result != self.sig.result {
                         self.err("tail result ABI mismatch");
                     }
@@ -1914,7 +2057,7 @@ impl Flow<'_> {
                     if sig.params.iter().any(|v| v.mode == Mode::Borrowed) {
                         self.err("tail borrowed arguments lack proven surviving caller lifetime");
                     }
-                    if self.sig.unique_result && (!sig.unique_result || matches!(t, Target::Extern(_))) {
+                    if self.sig.unique_result && (!(sig.unique_result || unique_from) || matches!(t, Target::Extern(_))) {
                         self.err("TailCall does not preserve unique_result postcondition");
                     }
                 }
@@ -2301,6 +2444,7 @@ impl Flow<'_> {
             abort_nonmatch: Set::new(),
             status: StatusPath::Ok,
             clause_prompt_taken: false,
+            after_run_finally: None,
         };
         if let Some(cp) = self.clause_prompt {
             entry.prompt_occupied.insert(cp, true);
@@ -2602,6 +2746,18 @@ fn verify_fun(
             .iter()
             .any(|(_, op, _)| matches!(op, Op::PromptTake(_, _)))
     });
+    // A conditional postcondition is proved by a second pass that assumes
+    // its arguments are deeply unique owners (exactly what a caller meeting
+    // it provides) and demands a deeply unique result. Extra uniqueness only
+    // makes the other checks easier, so this pass can only add the
+    // postcondition's own failures; the first pass covers every input.
+    let conditional = (!sig.unique_result_from.is_empty()).then(|| Signature {
+        unique_params: sig.unique_params.union(&sig.unique_result_from).copied().collect(),
+        unique_result: true,
+        unique_result_from: Set::new(),
+        ..sig.clone()
+    });
+    let second = conditional.as_ref().map(|c| (c, live_in.clone(), live_after.clone(), clause_labels.clone()));
     let mut flow = Flow {
         lir: l,
         fun: f,
@@ -2616,6 +2772,23 @@ fn verify_fun(
         arming_finalizer: false,
     };
     flow.run();
+    if let (true, Some((c, live_in, live_after, clause_labels))) = (flow.errors.is_empty(), second) {
+        let mut cond = Flow {
+            lir: l,
+            fun: f,
+            sig: c,
+            errors: vec![],
+            live_in,
+            live_after,
+            immortal_tags: immortal_tags.clone(),
+            clause_prompt,
+            clause_labels,
+            clause_has_prompt_take,
+            arming_finalizer: false,
+        };
+        cond.run();
+        flow.errors.extend(cond.errors.into_iter().map(|e| format!("conditional unique_result: {e}")));
+    }
     flow.errors
         .into_iter()
         .map(|e| format!("{sym:?}: {e}"))
@@ -2704,7 +2877,7 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     for (s, i) in &l.externs {
         if i.index() >= l.sigs.len()
             || l.funcs.contains_key(s)
-            || l.sigs.get(i.index()).is_some_and(|sig| sig.unique_result)
+            || l.sigs.get(i.index()).is_some_and(|sig| sig.unique_result || !sig.unique_result_from.is_empty())
         {
             errors.push("invalid extern signature/identity".into());
         }
@@ -2728,6 +2901,34 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         for op in ops.iter().flatten() {
             if rt_op_sig(l, *op).is_none() {
                 errors.push(format!("ill-formed host effect op {op:?}"));
+            }
+        }
+    }
+    // Handler captures: one representation list per handler, and every read
+    // names a stored slot of the same representation.
+    let mut cap_reps: BTreeMap<HandlerId, Vec<Rep>> = BTreeMap::new();
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::StorePromptCaps(h, _, caps) = op {
+                    let reps: Vec<Rep> = caps.iter().map(|c| f.vals.get(c.index()).map_or(Rep::Unit, |v| v.rep)).collect();
+                    if h.index() >= l.handlers.len() || cap_reps.insert(*h, reps.clone()).is_some_and(|p| p != reps) {
+                        errors.push(format!("inconsistent captures for handler {h:?}"));
+                    }
+                }
+            }
+        }
+    }
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (outs, op, _) in &b.insts {
+                if let Op::PromptCap(h, _, idx) = op {
+                    let rep = outs.first().and_then(|o| f.vals.get(o.index())).map(|v| v.rep);
+                    let stored = cap_reps.get(h).and_then(|rs| rs.get(*idx as usize)).copied();
+                    if rep.is_none() || rep != stored {
+                        errors.push(format!("PromptCap {idx} of handler {h:?} does not match its stored capture"));
+                    }
+                }
             }
         }
     }
