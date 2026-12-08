@@ -602,6 +602,7 @@ impl<'r> ModeWalker<'r> {
                     self.expr(v, Ctx::Consume);
                 }
             }
+            ExprKind::NamedArg { value, .. } => self.expr(value, ctx),
         }
     }
 }
