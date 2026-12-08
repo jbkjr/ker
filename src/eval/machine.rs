@@ -271,9 +271,13 @@ enum Frame<'p> {
 #[derive(Clone)]
 enum Unwind<'p> {
     /// A `-> Never` operation: unwind to the handler `prompt`, pop it, and
-    /// run its clause (`then`); the handler's own `finally` runs when the
-    /// clause exits.
-    Prompt(u64, Then<'p>),
+    /// run its clause (`func` applied to `args`); the handler's own
+    /// `finally` runs when the clause exits. A stateful handler's state is
+    /// appended to `args` only when the unwind reaches the handler, so the
+    /// clause sees every update the inner `finally` clauses committed on
+    /// the way (each `resume`s its own operation), not the state at the
+    /// perform.
+    Prompt(u64, FnId, Vec<Value<'p>>),
     /// A dropped continuation: unwind to `Frame::Mark(id)`, then `then`.
     Mark(u64, Then<'p>),
 }
@@ -742,8 +746,15 @@ impl<'p, 'h> Machine<'p, 'h> {
             };
             match f {
                 Frame::Handler(h) => {
-                    if matches!(&u, Unwind::Prompt(p, _) if *p == h.prompt) {
-                        let Unwind::Prompt(_, then) = u else { unreachable!() };
+                    if matches!(&u, Unwind::Prompt(p, ..) if *p == h.prompt) {
+                        let Unwind::Prompt(_, func, mut args) = u else { unreachable!() };
+                        // The clause gets the state the handler holds now.
+                        // Its own writes to it are local: with no `resume`,
+                        // nothing commits them back, so the handler's own
+                        // `finally` sees `h.state` as it stands here.
+                        if let Some(s) = &h.state {
+                            args.push(s.clone());
+                        }
                         // The handler's own `finally` belongs to the
                         // clause's exit.
                         if let Some(fin) = h.fin {
@@ -751,7 +762,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                                 self.stack.push(Frame::Fin(fin, h.state));
                             }
                         }
-                        return self.then(then);
+                        return self.enter(func, args);
                     }
                     if let Some(fin) = h.fin {
                         if !fin.done.get() {
@@ -1231,10 +1242,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             let k = Rc::new(ContValue { frames: std::cell::RefCell::new(Vec::new()), multi: false, state: std::cell::Cell::new(ContState::Unwound) });
             argv.extend(args);
             argv.push(Value::Cont(k));
-            if let Some(s) = state {
-                argv.push(s);
-            }
-            return self.unwind_to(Unwind::Prompt(prompt, Then::Call(func, argv)));
+            // The handler state is appended when the unwind reaches the
+            // handler (see `Unwind::Prompt`), after the inner `finally`s.
+            return self.unwind_to(Unwind::Prompt(prompt, func, argv));
         }
         if !tail_ret {
             self.push_ret(var, body);

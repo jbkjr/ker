@@ -1804,3 +1804,222 @@ fn rc3_ctl_clause_reads_state_at_clause_time() {
         assert_eq!((nc, program_output(&no).as_str()), (0, want), "--opt {opt}:\n{ne}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// v0.2b-rc4: the handler-state × unwinding matrix (Fable rc3 audit). Each of
+// the 416 programs is one handler with a state (`n = 5`, or an
+// `Array[Int]` of length 5), an operation `op` of one kind, a `bump` that
+// updates the state and resumes, an optional inner `finally` that bumps (one
+// or two of them, or a bump before the perform), and an optional own
+// `finally` that reads the state. Rule (§3.2): only `resume` commits the
+// state, so a non-resuming clause's writes stay local and the own `finally`
+// sees the last committed state; a `-> Never` clause sees the inner
+// `finally`s' updates.
+
+const M_KINDS: [(&str, &str, &[&str]); 4] = [
+    ("plain", "op() -> Int", &["resume(n)", "{ n += 10; resume(n) }"]),
+    ("ctlres", "ctl op() -> Int", &["resume(n)", "{ n += 10; resume(n) }", "{ let r = resume(n); r + n }"]),
+    ("ctldrop", "ctl op() -> Int", &["n", "n + 0", "{ n += 10; n }", "{ println(\"  clause n={n}\"); n }"]),
+    ("abort", "op() -> Never", &["n", "n + 0", "{ n += 10; n }", "{ println(\"  clause n={n}\"); n }"]),
+];
+const M_RETS: [&str; 2] = ["x", "x + n * 1000"];
+const M_INNER: [&str; 4] = ["none", "fin", "fin2", "pre"];
+
+struct MCase {
+    name: String,
+    kind: &'static str,
+    decl: &'static str,
+    clause: &'static str,
+    ret: &'static str,
+    inner: &'static str,
+    own: bool,
+    arr: bool,
+}
+
+impl MCase {
+    /// Natively unsupported: a non-tail `resume` with a `finally` in play.
+    fn unsupported(&self) -> bool {
+        self.clause.contains("let r = resume") && (self.own || self.inner == "fin" || self.inner == "fin2")
+    }
+
+    /// The program's declarations, every name suffixed with `s` so many
+    /// cases share one file (`s = ""` gives the audit's standalone text).
+    fn decls(&self, s: &str) -> String {
+        let (op, bump) = (format!("op{s}()"), format!("bump{s}()"));
+        let core = if self.kind == "abort" { op.clone() } else { format!("let r = {op}\n    r + 1") };
+        let body = match self.inner {
+            "none" => format!("fn inner{s}() -> Int ! E{s} {{\n    {core}\n}}"),
+            "pre" => format!("fn inner{s}() -> Int ! E{s} {{\n    {bump}\n    {core}\n}}"),
+            "fin" => format!("fn inner{s}() -> Int ! E{s} {{\n  handle {{\n    {core}\n  }} {{\n    finally => {bump},\n  }}\n}}"),
+            _ => format!(
+                "fn inner{s}() -> Int ! E{s} {{\n  handle {{\n    handle {{\n    {core}\n    }} {{\n      finally => {bump},\n    }}\n  }} {{\n    finally => {bump},\n  }}\n}}"
+            ),
+        };
+        let (mut clause, mut ret) = (self.clause.to_string(), self.ret.to_string());
+        let (st, bump_clause, fin) = if self.arr {
+            clause = clause
+                .replace("n += 10", "xs = xs.push(10)")
+                .replace("resume(n)", "resume(len(xs))")
+                .replace("r + n", "r + len(xs)")
+                .replace("n={n}", "n={len(xs)}");
+            if clause == "n" {
+                clause = "xs_len(xs)".into();
+            }
+            clause = clause.replace("n + 0", "len(xs) + 0").replace("; n }", "; len(xs) }");
+            ret = ret.replace("n * 1000", "len(xs) * 1000");
+            ("state xs = [1, 2, 3, 4, 5]", format!("{bump} => {{ xs = xs.push(0); resume() }},"), "    finally => println(\"  own finally n={len(xs)}\"),\n")
+        } else {
+            ("state n = 5", format!("{bump} => {{ n += 1; resume() }},"), "    finally => println(\"  own finally n={n}\"),\n")
+        };
+        let fin = if self.own { fin } else { "" };
+        let decl = self.decl.replace("op()", &op);
+        format!(
+            "effect E{s} {{\n  {decl}\n  {bump} -> Unit\n}}\n\n{body}\n\nfn run{s}() -> Int ! Console {{\n  handle inner{s}() {st} {{\n    return(x) => {ret},\n    {op} => {clause},\n    {bump_clause}\n{fin}  }}\n}}\n\n"
+        )
+    }
+}
+
+fn matrix_cases() -> Vec<MCase> {
+    let mut v = Vec::new();
+    for (kind, decl, clauses) in M_KINDS {
+        for (ci, &clause) in clauses.iter().enumerate() {
+            for (ri, ret) in M_RETS.into_iter().enumerate() {
+                for inner in M_INNER {
+                    for own in [false, true] {
+                        for arr in [false, true] {
+                            let name = format!(
+                                "m{:03}_{kind}_c{ci}_r{ri}_{inner}_{}_{}",
+                                v.len() + 1,
+                                if own { "own" } else { "noown" },
+                                if arr { "arr" } else { "int" }
+                            );
+                            v.push(MCase { name, kind, decl, clause, ret, inner, own, arr });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+const XS_LEN: &str = "fn xs_len(xs: Array[Int]) -> Int { len(xs) }\n\n";
+
+/// Split a group's output into each case's lines, keyed by case name.
+fn per_case(out: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for l in out.lines() {
+        if let Some(n) = l.strip_prefix("== ") {
+            cur = Some(n.to_string());
+            m.insert(n.to_string(), String::new());
+        } else if let Some(c) = &cur {
+            let e = m.get_mut(c).unwrap();
+            e.push_str(l);
+            e.push('\n');
+        }
+    }
+    m
+}
+
+/// All 416 programs: the 392 natively supported ones agree between the
+/// evaluator and native code (ASan/UBSan, heap empty at exit), grouped by
+/// (kind, state type, return clause, inner shape) into small files; the 24 with a non-tail `resume`
+/// and a `finally` are rejected natively with `E_NATIVE_UNSUPPORTED` (and
+/// run on the evaluator). Pins the rc4 fixes: a `-> Never` clause reads the
+/// state after the inner `finally`s (eval), and a non-resuming clause that
+/// reads the state leaves it in the handler for its own `finally` (native).
+#[test]
+fn rc4_handler_state_unwinding_matrix_zero_divergences() {
+    let cases = matrix_cases();
+    assert_eq!(cases.len(), 416);
+    let (unsup, sup): (Vec<&MCase>, Vec<&MCase>) = cases.iter().partition(|c| c.unsupported());
+    assert_eq!((sup.len(), unsup.len()), (392, 24));
+    let t = Temp::new("rc4m");
+
+    // Small groups compile and run in parallel (one big file per kind is
+    // several times slower end to end).
+    let mut groups: BTreeMap<(&str, bool, &str, &str), Vec<&MCase>> = BTreeMap::new();
+    for c in &sup {
+        groups.entry((c.kind, c.arr, c.ret, c.inner)).or_default().push(c);
+    }
+    let files: Vec<(PathBuf, Vec<&str>)> = groups
+        .iter()
+        .enumerate()
+        .map(|(gi, ((kind, arr, ..), cs))| {
+            let mut src = String::from(if *arr { XS_LEN } else { "" });
+            let mut main = String::from("fn main() ! Console {\n");
+            for (i, c) in cs.iter().enumerate() {
+                src.push_str(&c.decls(&i.to_string()));
+                main.push_str(&format!("  println(\"== {}\")\n  println(\"result = {{run{i}()}}\")\n", c.name));
+            }
+            src.push_str(&main);
+            src.push_str("}\n");
+            let f = t.file(&format!("g{gi:02}_{kind}_{}.ker", if *arr { "arr" } else { "int" }), &src);
+            (f, cs.iter().map(|c| c.name.as_str()).collect())
+        })
+        .collect();
+    let outputs: Vec<BTreeMap<String, String>> = std::thread::scope(|s| {
+        let hs: Vec<_> = files
+            .iter()
+            .map(|(f, names)| {
+                s.spawn(move || {
+                    let (ec, eo) = eval(f);
+                    let (nc, no, ne) = native_asan(f, &[]);
+                    assert_eq!(ec, 0, "{}: eval failed:\n{eo}", f.display());
+                    assert_eq!(nc, 0, "{}: native failed:\n{no}\n{ne}", f.display());
+                    assert_eq!(stats(&no, "exit")["live_bytes"], 0, "{}: native leaked", f.display());
+                    let (e, n) = (per_case(&eo), per_case(&program_output(&no)));
+                    assert_eq!(e.len(), names.len(), "{}: eval ran {} of {} cases", f.display(), e.len(), names.len());
+                    let diverge: Vec<String> = names
+                        .iter()
+                        .filter(|&&nm| e.get(nm) != n.get(nm))
+                        .map(|nm| format!("DIVERGE {nm}\n  eval:   {:?}\n  native: {:?}", e.get(*nm), n.get(*nm)))
+                        .collect();
+                    assert!(diverge.is_empty(), "{}:\n{}", f.display(), diverge.join("\n"));
+                    e
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let all: BTreeMap<String, String> = outputs.into_iter().flatten().collect();
+    assert_eq!(all.len(), 392);
+
+    // The audit's reproducers, by expected value. Inner `finally`s bump
+    // before a `-> Never` clause runs; a `ctl` clause answers with the
+    // state at clause time; a non-resuming clause's own writes stay local.
+    for (name, want) in [
+        ("abort_c0_r0_fin_noown_int", "result = 6\n"),
+        ("abort_c0_r0_fin2_noown_int", "result = 7\n"),
+        ("abort_c0_r0_fin_own_int", "  own finally n=6\nresult = 6\n"),
+        ("abort_c0_r0_fin_own_arr", "  own finally n=6\nresult = 6\n"),
+        ("abort_c2_r0_fin_own_int", "  own finally n=6\nresult = 16\n"),
+        ("abort_c2_r0_fin_own_arr", "  own finally n=6\nresult = 7\n"),
+        ("ctldrop_c0_r0_fin_own_int", "  own finally n=6\nresult = 5\n"),
+        ("ctldrop_c0_r0_fin_own_arr", "  own finally n=6\nresult = 5\n"),
+        ("ctldrop_c2_r0_fin_own_int", "  own finally n=6\nresult = 15\n"),
+        ("ctldrop_c2_r0_fin_own_arr", "  own finally n=6\nresult = 6\n"),
+    ] {
+        let got = all.iter().find(|(k, _)| k.split_once('_').is_some_and(|(_, rest)| rest == name)).map(|(_, v)| v.as_str());
+        assert_eq!(got, Some(want), "{name}");
+    }
+
+    std::thread::scope(|s| {
+        for c in &unsup {
+            let t = &t;
+            s.spawn(move || {
+                let f = t.file(&format!("{}.ker", c.name), &format!(
+                    "{}{}fn main() ! Console {{\n  println(\"result = {{run()}}\")\n}}\n",
+                    if c.arr { XS_LEN } else { "" },
+                    c.decls("")
+                ));
+                let (ec, eo) = eval(&f);
+                assert_eq!(ec, 0, "{}: eval failed:\n{eo}", c.name);
+                let o = Command::new(KER).args(["run", "--native-only"]).arg(&f).output().unwrap();
+                let all = text(&o.stdout) + &text(&o.stderr);
+                assert!(!o.status.success() && all.contains("E_NATIVE_UNSUPPORTED"), "{}: {all}", c.name);
+            });
+        }
+    });
+}

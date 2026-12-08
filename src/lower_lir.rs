@@ -4805,13 +4805,40 @@ impl FnBuilder<'_, '_, '_> {
                         early_av = Some(uv);
                     }
 
-                    if let Some((st_l, _)) = h.state {
+                    // A late clause reads the handler state as it stands
+                    // after the inner finalizers. It peeks (take and put
+                    // straight back, keeping a reference): with no `resume`
+                    // its own writes are local to the clause, and the slot
+                    // keeps the committed state for the handler's own
+                    // `finally` (`PopPrompt` releases it). An early clause
+                    // already peeked at the perform site and is not
+                    // re-run here, so it takes nothing.
+                    if let Some((st_l, _)) = h.state.filter(|_| !early) {
                         if mentions_local(self.ctx.mir, clause.body, st_l) {
                             let st_v = self.rf.fresh_val(st_val_opt.unwrap());
                             self.rf.emit(
                                 self.cur_b,
                                 vec![st_v],
                                 RawOp::Lir(Op::PromptTake(hid, prompt_v)),
+                                span,
+                            );
+                            let unit_v = self.rf.fresh_val(Val::copy(Rep::Unit));
+                            self.rf.emit(
+                                self.cur_b,
+                                vec![unit_v],
+                                RawOp::Lir(Op::Const(Literal::Unit)),
+                                span,
+                            );
+                            let echo = self.rf.fresh_val(Val::copy(Rep::Unit));
+                            self.rf.emit(
+                                self.cur_b,
+                                vec![echo],
+                                RawOp::Lir(Op::PromptResume {
+                                    handler: hid,
+                                    prompt: prompt_v,
+                                    value: unit_v,
+                                    state: Some(st_v),
+                                }),
                                 span,
                             );
                             cenv.insert(st_l, st_v);
