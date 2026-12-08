@@ -540,19 +540,21 @@ fn main() -> Unit ! {Stdout} {
     let defs = jarr(&j, "definitions");
     let def = |name: &str| defs.iter().find(|d| jstr(d, "name") == name).unwrap_or_else(|| panic!("missing {}", name));
 
-    // pure_id: proved, trap-free, no debug_trace, no leaf_sinks, has dep_digest.
+    // pure_id: proved, trap-free, overflow-free, no debug_trace, no leaf_sinks, has dep_digest.
     let pid = def("pure_id");
     assert_eq!(jstr(pid, "termination"), "proved");
     assert!(!jbool(pid, "may_trap"));
+    assert!(!jbool(pid, "may_overflow"));
     assert!(!jbool(pid, "debug_trace"));
     assert!(jarr(pid, "leaf_sinks").is_empty());
     assert!(jarr(pid, "intercepts_host").is_empty());
     assert_eq!(jstr(pid, "dep_digest").len(), 64);
 
-    // may_overflow: proved termination, may_trap = true (checked Int `+`).
+    // may_overflow: proved termination, may_trap = true, may_overflow = true (checked Int `+`).
     let mo = def("may_overflow");
     assert_eq!(jstr(mo, "termination"), "proved");
     assert!(jbool(mo, "may_trap"));
+    assert!(jbool(mo, "may_overflow"));
 
     // guarded_down & calls_guarded: guarded termination, may_trap = true.
     assert_eq!(jstr(def("guarded_down"), "termination"), "guarded");

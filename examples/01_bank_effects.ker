@@ -42,14 +42,18 @@ pub total fn refusable(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
 }
 
 // Fail handled inside Store: a failed transfer keeps its partial writes.
-pub total fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank) {
+pub total fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank)
+  requires amount > 0
+{
   with in_memory(bank)
   with refusable()
   transfer("alice", "bob", amount)
 }
 
 // Fail handled outside Store: the store state dies with the failed run.
-pub total fn atomic(bank: Bank, amount: Int) -> Result[Bank, String] {
+pub total fn atomic(bank: Bank, amount: Int) -> Result[Bank, String]
+  requires amount > 0
+{
   with refusable()
   let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) })
   after

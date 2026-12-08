@@ -150,14 +150,149 @@ impl AV {
     }
 }
 
-/// Abstract values of locals, with an undo journal: a nested block, a
-/// branch or a lambda body marks the journal and undoes its bindings and
-/// refinements afterwards, instead of working on a clone of the whole map
-/// (which made long functions quadratic to analyse).
+/// Symbolic integer quantity for lightweight difference-logic constraints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Atom {
+    Zero,
+    Local(NodeId),
+    Len(NodeId),
+    Expr(NodeId),
+}
+
+/// Pure key atom for collection membership (`d.contains(k)` / `c.has(k)`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum KeyAtom {
+    Local(NodeId),
+    Int(i64),
+    Str(String),
+    Bool(bool),
+}
+
+/// Linear integer expression over [`Atom`]s: `c`, `a + c`, or `a - b + c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Linear {
+    Const(i128),
+    Single(Atom, i128),
+    Diff(Atom, Atom, i128),
+}
+
+impl Linear {
+    fn as_atom_offset(self) -> Option<(Atom, i128)> {
+        match self {
+            Linear::Const(c) => Some((Atom::Zero, c)),
+            Linear::Single(a, c) => Some((a, c)),
+            Linear::Diff(..) => None,
+        }
+    }
+
+    fn neg(self) -> Linear {
+        match self {
+            Linear::Const(c) => Linear::Const(-c),
+            Linear::Single(a, c) => Linear::Diff(Atom::Zero, a, -c),
+            Linear::Diff(a, b, c) => Linear::Diff(b, a, -c),
+        }
+    }
+
+    fn add_const(self, k: i128) -> Linear {
+        match self {
+            Linear::Const(c) => Linear::Const(c.saturating_add(k)),
+            Linear::Single(a, c) => Linear::Single(a, c.saturating_add(k)),
+            Linear::Diff(a, b, c) => Linear::Diff(a, b, c.saturating_add(k)),
+        }
+    }
+
+    fn add(self, o: Linear) -> Option<Linear> {
+        match (self, o) {
+            (x, Linear::Const(k)) | (Linear::Const(k), x) => Some(x.add_const(k)),
+            (Linear::Single(a, c1), Linear::Diff(x, b, c2)) if a == b => {
+                Some(Linear::Single(x, c1.saturating_add(c2)))
+            }
+            (Linear::Diff(x, b, c2), Linear::Single(a, c1)) if a == b => {
+                Some(Linear::Single(x, c1.saturating_add(c2)))
+            }
+            (Linear::Single(a, c1), Linear::Diff(Atom::Zero, b, c2)) => {
+                if a == b {
+                    Some(Linear::Const(c1.saturating_add(c2)))
+                } else {
+                    Some(Linear::Diff(a, b, c1.saturating_add(c2)))
+                }
+            }
+            (Linear::Diff(Atom::Zero, b, c2), Linear::Single(a, c1)) => {
+                if a == b {
+                    Some(Linear::Const(c1.saturating_add(c2)))
+                } else {
+                    Some(Linear::Diff(a, b, c1.saturating_add(c2)))
+                }
+            }
+            (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) => {
+                if a1 == b2 && a2 == b1 {
+                    Some(Linear::Const(c1.saturating_add(c2)))
+                } else if a1 == b2 {
+                    Some(Linear::Diff(a2, b1, c1.saturating_add(c2)))
+                } else if a2 == b1 {
+                    Some(Linear::Diff(a1, b2, c1.saturating_add(c2)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn sub(self, o: Linear) -> Option<Linear> {
+        match (self, o) {
+            (x, Linear::Const(k)) => Some(x.add_const(-k)),
+            (Linear::Const(k), x) => Some(x.neg().add_const(k)),
+            (Linear::Single(a, c1), Linear::Single(b, c2)) => {
+                if a == b {
+                    Some(Linear::Const(c1.saturating_sub(c2)))
+                } else {
+                    Some(Linear::Diff(a, b, c1.saturating_sub(c2)))
+                }
+            }
+            (Linear::Diff(a, b, c1), Linear::Single(x, c2)) if a == x => {
+                Some(Linear::Diff(Atom::Zero, b, c1.saturating_sub(c2)))
+            }
+            (Linear::Single(x, c1), Linear::Diff(a, b, c2)) if x == a => {
+                Some(Linear::Single(b, c1.saturating_sub(c2)))
+            }
+            (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) => {
+                if a1 == a2 && b1 == b2 {
+                    Some(Linear::Const(c1.saturating_sub(c2)))
+                } else if a1 == a2 {
+                    Some(Linear::Diff(b2, b1, c1.saturating_sub(c2)))
+                } else if b1 == b2 {
+                    Some(Linear::Diff(a1, a2, c1.saturating_sub(c2)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EnvUndo {
+    Val(NodeId, Option<AV>),
+    Edge((Atom, Atom), Option<i128>),
+    NeqZero(Atom, bool),
+    HasKey((NodeId, KeyAtom), bool),
+}
+
+/// Abstract values and symbolic relational facts of locals, with an undo
+/// journal: a nested block, a branch or a lambda body marks the journal and
+/// undoes its bindings and refinements afterwards.
 #[derive(Clone, Debug, Default)]
 struct Env {
     map: HashMap<NodeId, AV>,
-    journal: Vec<(NodeId, Option<AV>)>,
+    /// Difference constraints `(u, v) -> w` meaning `u - v <= w`.
+    edges: HashMap<(Atom, Atom), i128>,
+    /// Atoms known to be non-zero (`a != 0`).
+    neq_zero: HashSet<Atom>,
+    /// Collection membership `(coll_local, key)` known to hold.
+    has_key: HashSet<(NodeId, KeyAtom)>,
+    journal: Vec<EnvUndo>,
 }
 
 impl Env {
@@ -171,23 +306,275 @@ impl Env {
 
     fn insert(&mut self, k: NodeId, v: AV) {
         let old = self.map.insert(k, v);
-        self.journal.push((k, old));
+        self.journal.push(EnvUndo::Val(k, old));
+    }
+
+    fn add_edge(&mut self, u: Atom, v: Atom, mut w: i128) {
+        if u == v {
+            return;
+        }
+        if u == Atom::Zero && w == 0 && self.neq_zero.contains(&v) {
+            w = -1;
+        } else if v == Atom::Zero && w == 0 && self.neq_zero.contains(&u) {
+            w = -1;
+        }
+        if let Some(&old) = self.edges.get(&(u, v)) {
+            if old <= w {
+                return;
+            }
+        }
+        let prev = self.edges.insert((u, v), w);
+        self.journal.push(EnvUndo::Edge((u, v), prev));
+    }
+
+    fn add_eq(&mut self, u: Atom, v: Atom, offset: i128) {
+        self.add_edge(u, v, offset);
+        self.add_edge(v, u, -offset);
+    }
+
+    fn add_neq_zero(&mut self, a: Atom) {
+        if a == Atom::Zero {
+            return;
+        }
+        if self.neq_zero.insert(a) {
+            self.journal.push(EnvUndo::NeqZero(a, false));
+        }
+        if self.diff_ub(Atom::Zero, a).is_some_and(|w| w <= 0) {
+            self.add_edge(Atom::Zero, a, -1);
+        }
+        if self.diff_ub(a, Atom::Zero).is_some_and(|w| w <= 0) {
+            self.add_edge(a, Atom::Zero, -1);
+        }
+    }
+
+    fn add_has_key(&mut self, coll: NodeId, key: KeyAtom) {
+        if self.has_key.insert((coll, key.clone())) {
+            self.journal.push(EnvUndo::HasKey((coll, key), false));
+        }
+    }
+
+    fn has_membership(&self, coll: NodeId, key: &KeyAtom) -> bool {
+        self.has_key.contains(&(coll, key.clone()))
+    }
+
+    fn invalidate_expr_atoms(&mut self) {
+        let drop_edges: Vec<(Atom, Atom)> = self
+            .edges
+            .keys()
+            .copied()
+            .filter(|(u, v)| matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
+            .collect();
+        for k in drop_edges {
+            if let Some(prev) = self.edges.remove(&k) {
+                self.journal.push(EnvUndo::Edge(k, Some(prev)));
+            }
+        }
+        let drop_nz: Vec<Atom> = self.neq_zero.iter().copied().filter(|a| matches!(a, Atom::Expr(_))).collect();
+        for a in drop_nz {
+            if self.neq_zero.remove(&a) {
+                self.journal.push(EnvUndo::NeqZero(a, true));
+            }
+        }
+    }
+
+    fn invalidate_local(&mut self, id: NodeId) {
+        let target = Atom::Local(id);
+        let drop_edges: Vec<(Atom, Atom)> = self
+            .edges
+            .keys()
+            .copied()
+            .filter(|(u, v)| *u == target || *v == target || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
+            .collect();
+        for k in drop_edges {
+            if let Some(prev) = self.edges.remove(&k) {
+                self.journal.push(EnvUndo::Edge(k, Some(prev)));
+            }
+        }
+        if self.neq_zero.remove(&target) {
+            self.journal.push(EnvUndo::NeqZero(target, true));
+        }
+        let drop_keys: Vec<(NodeId, KeyAtom)> = self
+            .has_key
+            .iter()
+            .filter(|(_, ka)| *ka == KeyAtom::Local(id))
+            .cloned()
+            .collect();
+        for k in drop_keys {
+            if self.has_key.remove(&k) {
+                self.journal.push(EnvUndo::HasKey(k, true));
+            }
+        }
+        self.invalidate_expr_atoms();
+    }
+
+    fn invalidate_len(&mut self, id: NodeId) {
+        let target = Atom::Len(id);
+        let drop_edges: Vec<(Atom, Atom)> = self
+            .edges
+            .keys()
+            .copied()
+            .filter(|(u, v)| *u == target || *v == target || matches!(u, Atom::Expr(_)) || matches!(v, Atom::Expr(_)))
+            .collect();
+        for k in drop_edges {
+            if let Some(prev) = self.edges.remove(&k) {
+                self.journal.push(EnvUndo::Edge(k, Some(prev)));
+            }
+        }
+        if self.neq_zero.remove(&target) {
+            self.journal.push(EnvUndo::NeqZero(target, true));
+        }
+        self.invalidate_expr_atoms();
+    }
+
+    fn invalidate_keys(&mut self, id: NodeId) {
+        let drop_keys: Vec<(NodeId, KeyAtom)> = self
+            .has_key
+            .iter()
+            .filter(|(c, _)| *c == id)
+            .cloned()
+            .collect();
+        for k in drop_keys {
+            if self.has_key.remove(&k) {
+                self.journal.push(EnvUndo::HasKey(k, true));
+            }
+        }
+    }
+
+    fn invalidate_var_full(&mut self, id: NodeId) {
+        self.insert(id, AV::Top);
+        self.invalidate_local(id);
+        self.invalidate_len(id);
+        self.invalidate_keys(id);
+    }
+
+    /// Shortest-path upper bound `w` such that `src - dst <= w` (i.e. `src <= dst + w`).
+    fn diff_ub(&self, src: Atom, dst: Atom) -> Option<i128> {
+        if src == dst {
+            return Some(0);
+        }
+        let mut nodes: HashSet<Atom> = HashSet::new();
+        nodes.insert(Atom::Zero);
+        nodes.insert(src);
+        nodes.insert(dst);
+        let mut edge_list: Vec<(Atom, Atom, i128)> = Vec::with_capacity(self.edges.len() + 8);
+        for (&(u, v), &w) in &self.edges {
+            nodes.insert(u);
+            nodes.insert(v);
+            edge_list.push((u, v, w));
+        }
+        let mut extra_atoms: Vec<Atom> = nodes.iter().copied().collect();
+        for a in extra_atoms.drain(..) {
+            match a {
+                Atom::Len(_) => {
+                    let w = if self.neq_zero.contains(&a) { -1 } else { 0 };
+                    edge_list.push((Atom::Zero, a, w));
+                }
+                Atom::Local(id) => {
+                    if let Some(AV::Int(iv)) = self.map.get(&id) {
+                        if let Some(lo) = iv.lo {
+                            let mut w = -(lo as i128);
+                            if w == 0 && self.neq_zero.contains(&a) {
+                                w = -1;
+                            }
+                            edge_list.push((Atom::Zero, a, w));
+                        }
+                        if let Some(hi) = iv.hi {
+                            let mut w = hi as i128;
+                            if w == 0 && self.neq_zero.contains(&a) {
+                                w = -1;
+                            }
+                            edge_list.push((a, Atom::Zero, w));
+                        }
+                    }
+                }
+                Atom::Zero | Atom::Expr(_) => {}
+            }
+        }
+        let mut dist: HashMap<Atom, i128> = HashMap::new();
+        dist.insert(src, 0);
+        let max_passes = nodes.len().min(32);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for &(u, v, w) in &edge_list {
+                if let Some(&du) = dist.get(&u) {
+                    let cand = du.saturating_add(w);
+                    if dist.get(&v).is_none_or(|&dv| cand < dv) {
+                        dist.insert(v, cand);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut ans = dist.get(&dst).copied();
+        if ans == Some(0) {
+            if (src == Atom::Zero && self.neq_zero.contains(&dst))
+                || (dst == Atom::Zero && self.neq_zero.contains(&src))
+            {
+                ans = Some(-1);
+            }
+        }
+        ans
+    }
+
+    fn is_neq_zero(&self, a: Atom) -> bool {
+        if a == Atom::Zero {
+            return false;
+        }
+        self.neq_zero.contains(&a)
+            || self.diff_ub(Atom::Zero, a).is_some_and(|w| w <= -1)
+            || self.diff_ub(a, Atom::Zero).is_some_and(|w| w <= -1)
     }
 
     fn mark(&self) -> usize {
         self.journal.len()
     }
 
-    /// Drop every binding made since `mark`.
+    /// Drop every binding and fact added since `mark`.
     fn undo(&mut self, mark: usize) {
         while self.journal.len() > mark {
-            let Some((k, old)) = self.journal.pop() else { break };
-            match old {
-                Some(v) => self.map.insert(k, v),
-                None => self.map.remove(&k),
-            };
+            let Some(entry) = self.journal.pop() else { break };
+            match entry {
+                EnvUndo::Val(k, old) => {
+                    match old {
+                        Some(v) => self.map.insert(k, v),
+                        None => self.map.remove(&k),
+                    };
+                }
+                EnvUndo::Edge(k, old) => {
+                    match old {
+                        Some(w) => self.edges.insert(k, w),
+                        None => self.edges.remove(&k),
+                    };
+                }
+                EnvUndo::NeqZero(a, was_present) => {
+                    if was_present {
+                        self.neq_zero.insert(a);
+                    } else {
+                        self.neq_zero.remove(&a);
+                    }
+                }
+                EnvUndo::HasKey(k, was_present) => {
+                    if was_present {
+                        self.has_key.insert(k);
+                    } else {
+                        self.has_key.remove(&k);
+                    }
+                }
+            }
         }
     }
+}
+
+#[derive(Clone)]
+struct TotalDecreases<'r> {
+    def: Option<DefId>,
+    local_id: Option<NodeId>,
+    fn_name: String,
+    params: &'r [Param],
+    measure: &'r Expr,
 }
 
 struct Prover<'r> {
@@ -206,8 +593,16 @@ struct Prover<'r> {
     in_progress: Vec<DefId>,
     diags: Vec<Diagnostic>,
     source: SourceId,
-    /// Collect call-site violations only during the main walk.
+    /// Collect call-site violations and `total fn` obligations only during the main walk.
     report_calls: bool,
+    /// Currently checking the body of a `total fn` (enforces `E_TOTAL_OBLIGATION`).
+    in_total: bool,
+    /// Enclosing function name (used in `E_TOTAL_OBLIGATION` diagnostics).
+    cur_fn_name: String,
+    /// Active `total fn` termination measure being statically proved.
+    cur_decreases: Option<TotalDecreases<'r>>,
+    /// Whether every recursive call of the active `total fn` statically proved `decreases`.
+    decreases_all_proved: bool,
     /// Review S4: set when the expression being evaluated may trap
     /// (overflow, division by zero, a failing `assert` or callee contract,
     /// an unknown callee, ...). A condition that may trap is never `Proved`:
@@ -247,6 +642,10 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         diags: Vec::new(),
         source: SourceId(0),
         report_calls: false,
+        in_total: false,
+        cur_fn_name: String::new(),
+        cur_decreases: None,
+        decreases_all_proved: true,
         trap: false,
         returned: None,
         diverged: false,
@@ -422,7 +821,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         p.source = source;
         static_contracts(&mut p, f, source);
     }
-    // Call-site checks over every body.
+    // Call-site checks and `total fn` obligations over every body.
     p.report_calls = true;
     for d in &r.defs {
         if d.is_std {
@@ -433,13 +832,42 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         match (&d.kind, &r.item(d.id).kind) {
             (DefKind::Fn | DefKind::ImplMethod, _) => {
                 if let Some(f) = r.fn_decl(d.id) {
+                    for prm in &f.params {
+                        env.insert(prm.id, AV::Top);
+                    }
                     for c in &f.contracts {
                         // NEVER assume `SpecRequires`!
                         if c.kind == ContractKind::Requires {
                             p.assume(&c.expr, true, &mut env);
                         }
                     }
+                    p.in_total = f.is_total;
+                    p.cur_fn_name = f.name.clone();
+                    let dec_entry = if f.is_total {
+                        f.contracts.iter().enumerate().find(|(_, c)| c.kind == ContractKind::Decreases)
+                    } else {
+                        None
+                    };
+                    p.decreases_all_proved = true;
+                    p.cur_decreases = dec_entry.map(|(_, dc)| TotalDecreases {
+                        def: Some(d.id),
+                        local_id: None,
+                        fn_name: f.name.clone(),
+                        params: &f.params,
+                        measure: &dc.expr,
+                    });
                     p.eval_fn_body(&f.body, &mut env);
+                    if let Some((dc_idx, _)) = dec_entry {
+                        if p.decreases_all_proved {
+                            if let Some(rep) = reports.iter_mut().find(|rep| rep.def == d.id && rep.index == dc_idx) {
+                                rep.status = ContractStatus::Proved;
+                                rep.detail = "termination measure proved statically".to_string();
+                            }
+                        }
+                    }
+                    p.in_total = false;
+                    p.cur_fn_name.clear();
+                    p.cur_decreases = None;
                 }
             }
             (DefKind::Let, ItemKind::Let(l)) => {
@@ -468,7 +896,7 @@ fn status_of(v: &AV, may_trap: bool) -> ContractStatus {
 }
 
 /// `E_CONTRACT_FAILS`, `E_RECURSIVE_CONTRACT`, and `W_VACUOUS_CONTRACT` for a local function.
-fn static_contracts(p: &mut Prover, f: &FnDecl, source: SourceId) {
+fn static_contracts<'r>(p: &mut Prover<'r>, f: &'r FnDecl, source: SourceId) {
     let mut env = Env::new();
     for prm in &f.params {
         env.insert(prm.id, AV::Top);
@@ -567,6 +995,58 @@ fn is_on_std_name(name: &str) -> bool {
             | "zip_with"
             | "tabulate"
     )
+}
+
+/// Stdlib collection membership / domain predicates (`dict::contains`,
+/// `sorted_dict::contains`, `set::contains`, `array::has`, `dict::has`,
+/// `sorted_dict::has`) permitted in ordinary `requires`/`ensures` contracts.
+fn is_std_domain_pred(r: &Resolved, d: DefId) -> bool {
+    let di = r.def(d);
+    di.is_std
+        && matches!(
+            di.name.as_str(),
+            "dict::contains"
+                | "sorted_dict::contains"
+                | "set::contains"
+                | "dict::has"
+                | "sorted_dict::has"
+                | "array::has"
+                | "dict__contains"
+                | "sorted_dict__contains"
+                | "set__contains"
+                | "dict__has"
+                | "sorted_dict__has"
+                | "array__has"
+        )
+}
+
+/// Is `x` a call to the `Index::has` trait method (permitted as an explicit
+/// domain predicate in ordinary contracts)?
+fn is_index_has_expr(r: &Resolved, typed: &Typed, x: &Expr) -> bool {
+    let is_has_method = |tr: crate::resolve::TraitId, idx: u32| {
+        let ti = r.trait_(tr);
+        ti.name == "Index"
+            && r.modules[ti.module].is_std()
+            && ti.methods.get(idx as usize).is_some_and(|m| m.name == "has")
+    };
+    if let Some(crate::infer::DotCall::Method(tr, idx)) = typed.dot_calls.get(&x.id) {
+        if is_has_method(*tr, *idx) {
+            return true;
+        }
+    }
+    if let Some((callee, _)) = x.call_parts() {
+        if let Some(Res::Value(ValueRef::Method(tr, idx))) = r.res.get(&callee.id) {
+            if is_has_method(*tr, *idx) {
+                return true;
+            }
+        }
+    }
+    if let Some(Res::Value(ValueRef::Method(tr, idx))) = r.res.get(&x.id) {
+        if is_has_method(*tr, *idx) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Stdlib polymorphic comparison helpers whose O(1) cost depends on the
@@ -1009,7 +1489,7 @@ fn compute_non_o1(
             non_o1.insert(d.id);
             continue;
         }
-        if is_std_compare_wrapper(r, d.id) {
+        if is_std_compare_wrapper(r, d.id) || is_std_domain_pred(r, d.id) {
             continue;
         }
         if let Some(f) = r.fn_decl(d.id) {
@@ -1044,7 +1524,7 @@ fn compute_non_o1(
             }
         }
         for d in &r.defs {
-            if non_o1.contains(&d.id) || is_std_compare_wrapper(r, d.id) {
+            if non_o1.contains(&d.id) || is_std_compare_wrapper(r, d.id) || is_std_domain_pred(r, d.id) {
                 continue;
             }
             let reaches_graph = g.deps(d.id).iter().any(|dep| non_o1.contains(dep));
@@ -1193,6 +1673,82 @@ fn collect_assigned_vars_expr(r: &Resolved, e: &Expr, out: &mut HashSet<NodeId>)
     });
 }
 
+/// Classify mutated outer `var`s inside `b` into `(mut_val, mut_len, mut_keys)`
+/// so loop analysis preserves `len(xs)` for element-only array updates `xs[i] = v`
+/// while soundly invalidating lengths/keys on whole reassignments.
+fn collect_mutated_kinds_block(r: &Resolved, typed: &Typed, b: &Block) -> (HashSet<NodeId>, HashSet<NodeId>, HashSet<NodeId>) {
+    let mut mut_val = HashSet::new();
+    let mut mut_len = HashSet::new();
+    let mut mut_keys = HashSet::new();
+    fn visit_b(r: &Resolved, typed: &Typed, b: &Block, mv: &mut HashSet<NodeId>, ml: &mut HashSet<NodeId>, mk: &mut HashSet<NodeId>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } => visit_e(r, typed, value, mv, ml, mk),
+                Stmt::Assign { target, op, value, .. } => {
+                    if let Some(Res::Local(LocalId(id))) = r.res.get(&target.id) {
+                        let root_ty = typed.binder_types.get(id).map(|t| typed.subst.zonk(t));
+                        let is_arr = matches!(root_ty, Some(crate::types::Ty::Con(crate::types::TyCon::Array, _)));
+                        let is_dict = matches!(
+                            root_ty,
+                            Some(crate::types::Ty::Con(crate::types::TyCon::Adt(tid), _))
+                                if r.modules[r.ty(tid).module].is_std()
+                                    && matches!(r.ty(tid).name.as_str(), "Dict" | "SortedDict")
+                        );
+                        if op.is_none() && target.segs.len() == 1 && matches!(target.segs[0], PlaceSeg::Index(_)) {
+                            if is_arr {
+                                mv.insert(*id);
+                            } else if is_dict {
+                                mv.insert(*id);
+                                ml.insert(*id);
+                            } else {
+                                mv.insert(*id);
+                                ml.insert(*id);
+                                mk.insert(*id);
+                            }
+                        } else {
+                            mv.insert(*id);
+                            ml.insert(*id);
+                            mk.insert(*id);
+                        }
+                    }
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            visit_e(r, typed, i, mv, ml, mk);
+                        }
+                    }
+                    visit_e(r, typed, value, mv, ml, mk);
+                }
+                Stmt::With { expr, .. } => {
+                    if let Some(wc) = r.with_crossings.get(&expr.id) {
+                        for &v in &wc.vars {
+                            mv.insert(v);
+                            ml.insert(v);
+                            mk.insert(v);
+                        }
+                    }
+                    visit_e(r, typed, expr, mv, ml, mk);
+                }
+                Stmt::Fn(_) => {}
+                Stmt::Expr(e) => visit_e(r, typed, e, mv, ml, mk),
+            }
+        }
+        if let Some(t) = &b.tail {
+            visit_e(r, typed, t, mv, ml, mk);
+        }
+    }
+    fn visit_e(r: &Resolved, typed: &Typed, e: &Expr, mv: &mut HashSet<NodeId>, ml: &mut HashSet<NodeId>, mk: &mut HashSet<NodeId>) {
+        if matches!(e.kind, ExprKind::Lambda(..)) {
+            return;
+        }
+        crate::totality::for_each_child(e, &mut |c| match c {
+            Child::Expr(x) => visit_e(r, typed, x, mv, ml, mk),
+            Child::Block(b) => visit_b(r, typed, b, mv, ml, mk),
+        });
+    }
+    visit_b(r, typed, b, &mut mut_val, &mut mut_len, &mut mut_keys);
+    (mut_val, mut_len, mut_keys)
+}
+
 fn describe(s: ContractStatus, what: &str) -> String {
     match s {
         ContractStatus::Proved => format!("{} proved statically; check erased", what),
@@ -1214,10 +1770,12 @@ impl<'r> Prover<'r> {
             if violation.is_some() {
                 return;
             }
-            if let Some(u) = r.dispatch_uses.get(&x.id) {
-                if let Some(y) = u.all.iter().find(|y| self.non_o1.contains(y) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(y))) {
-                    violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*y).name)));
-                    return;
+            if !is_index_has_expr(r, self.typed, x) {
+                if let Some(u) = r.dispatch_uses.get(&x.id) {
+                    if let Some(y) = u.all.iter().find(|y| self.non_o1.contains(y) && !enclosing_def.is_some_and(|ed| g.scc(ed).contains(y))) {
+                        violation = Some((x.span, format!("calls `{}` (recursive or O(n))", r.def(*y).name)));
+                        return;
+                    }
                 }
             }
             match &x.kind {
@@ -1400,7 +1958,7 @@ impl<'r> Prover<'r> {
 
     /// Evaluate a contract condition: its abstract value and whether
     /// evaluating it may trap.
-    fn eval_cond(&mut self, e: &Expr, env: &mut Env) -> (AV, bool) {
+    fn eval_cond(&mut self, e: &'r Expr, env: &mut Env) -> (AV, bool) {
         let outer_trap = std::mem::replace(&mut self.trap, false);
         let outer_ret = self.returned.take();
         let outer_div = std::mem::replace(&mut self.diverged, false);
@@ -1427,7 +1985,7 @@ impl<'r> Prover<'r> {
     /// Evaluate a function body, joining any early `return` values with the
     /// fallthrough result (or returning the joined `return` values alone when
     /// the body cannot fall through).
-    fn eval_fn_body(&mut self, b: &Block, env: &mut Env) -> AV {
+    fn eval_fn_body(&mut self, b: &'r Block, env: &mut Env) -> AV {
         let outer_ret = self.returned.take();
         let outer_div = std::mem::replace(&mut self.diverged, false);
         let fallthrough = self.eval_block(b, env);
@@ -1453,7 +2011,8 @@ impl<'r> Prover<'r> {
     }
 
     /// Refine `env` assuming `cond` evaluates to `truth`.
-    fn assume(&mut self, cond: &Expr, truth: bool, env: &mut Env) {
+    fn assume(&mut self, cond: &'r Expr, truth: bool, env: &mut Env) {
+        let cond = unwrap_trivial(cond);
         match &cond.kind {
             ExprKind::Unary(UnOp::Not, x) => self.assume(x, !truth, env),
             ExprKind::Binary(BinOp::And, a, b) if truth => {
@@ -1466,6 +2025,19 @@ impl<'r> Prover<'r> {
             }
             ExprKind::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne), a, b) => {
                 let op = if truth { *op } else { negate(*op) };
+                // Handle `cond == true` / `cond == false` / `cond != true` / `cond != false`.
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let ExprKind::Bool(bv) = unwrap_trivial(b).kind {
+                        let want = if op == BinOp::Eq { bv } else { !bv };
+                        self.assume(a, want, env);
+                        return;
+                    }
+                    if let ExprKind::Bool(av) = unwrap_trivial(a).kind {
+                        let want = if op == BinOp::Eq { av } else { !av };
+                        self.assume(b, want, env);
+                        return;
+                    }
+                }
                 let quiet = self.report_calls;
                 self.report_calls = false;
                 let m = env.mark();
@@ -1476,14 +2048,70 @@ impl<'r> Prover<'r> {
                 self.report_calls = quiet;
                 if let Some(x) = self.local(a) {
                     let cur = env.get(&x).cloned().unwrap_or(AV::Top);
-                    if let Some(r) = refine(op, bv) {
+                    if let Some(r) = refine_with_cur(op, cur.iv(), bv) {
                         env.insert(x, AV::Int(cur.iv().meet(r)));
                     }
                 }
                 if let Some(y) = self.local(b) {
                     let cur = env.get(&y).cloned().unwrap_or(AV::Top);
-                    if let Some(r) = refine(flip(op), av) {
+                    if let Some(r) = refine_with_cur(flip(op), cur.iv(), av) {
                         env.insert(y, AV::Int(cur.iv().meet(r)));
+                    }
+                }
+                // Symbolic difference-logic refinement.
+                self.assume_relational(op, a, b, env);
+            }
+            _ => {
+                if truth {
+                    if let Some((coll, key, is_array_has)) = self.membership_call(cond) {
+                        if let Some(cid) = self.local(coll) {
+                            if let Some(ka) = self.key_atom(key) {
+                                env.add_has_key(cid, ka);
+                            }
+                            env.add_edge(Atom::Zero, Atom::Len(cid), -1);
+                            if is_array_has {
+                                if let Some((u, c)) = self.eval_linear(key, env).and_then(Linear::as_atom_offset) {
+                                    env.add_edge(Atom::Zero, u, c);
+                                    env.add_edge(u, Atom::Len(cid), -1 - c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn assume_relational(&self, op: BinOp, a: &Expr, b: &Expr, env: &mut Env) {
+        let (Some(la), Some(lb)) = (self.eval_linear(a, env), self.eval_linear(b, env)) else {
+            return;
+        };
+        let Some(diff) = la.sub(lb) else { return };
+        // `a op b`  <==>  `diff op 0`.
+        let (u, v, c) = match diff {
+            Linear::Const(_) => return,
+            Linear::Single(u, c) => (u, Atom::Zero, c),
+            Linear::Diff(u, v, c) => (u, v, c),
+        };
+        // `(u - v) + c op 0`  <==>  `u - v op -c`.
+        let rhs = -c;
+        match op {
+            BinOp::Lt => env.add_edge(u, v, rhs.saturating_sub(1)),
+            BinOp::Le => env.add_edge(u, v, rhs),
+            BinOp::Gt => env.add_edge(v, u, (-rhs).saturating_sub(1)),
+            BinOp::Ge => env.add_edge(v, u, -rhs),
+            BinOp::Eq => env.add_eq(u, v, rhs),
+            BinOp::Ne => {
+                if v == Atom::Zero && rhs == 0 {
+                    env.add_neq_zero(u);
+                } else if u == Atom::Zero && rhs == 0 {
+                    env.add_neq_zero(v);
+                } else {
+                    if env.diff_ub(u, v).is_some_and(|w| w == rhs) {
+                        env.add_edge(u, v, rhs.saturating_sub(1));
+                    }
+                    if env.diff_ub(v, u).is_some_and(|w| w == -rhs) {
+                        env.add_edge(v, u, (-rhs).saturating_sub(1));
                     }
                 }
             }
@@ -1491,22 +2119,954 @@ impl<'r> Prover<'r> {
         }
     }
 
-    fn eval_block(&mut self, b: &Block, env: &mut Env) -> AV {
+    fn key_atom(&self, e: &Expr) -> Option<KeyAtom> {
+        let e = unwrap_trivial(e);
+        match &e.kind {
+            ExprKind::Var(_) => self.local(e).map(KeyAtom::Local),
+            ExprKind::Int(n) => Some(KeyAtom::Int(*n)),
+            ExprKind::Str(s) => Some(KeyAtom::Str(s.clone())),
+            ExprKind::Bool(b) => Some(KeyAtom::Bool(*b)),
+            _ => None,
+        }
+    }
+
+    /// Extract the receiver collection of a built-in `len(x)` / `x.len()` /
+    /// `array::len(x)` / `dict::len(x)` / ... call.
+    fn len_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
+        let e = unwrap_trivial(e);
+        let (callee, args) = e.call_parts()?;
+        if let Some(dc) = self.typed.dot_calls.get(&e.id) {
+            let base = match &callee.kind {
+                ExprKind::Field(base, _, _) => base.as_ref(),
+                _ => return None,
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            return match dc {
+                crate::infer::DotCall::Method(tr, _) if is_builtin_len_call(self.r, self.typed, *tr, Some(base)) => Some(base),
+                crate::infer::DotCall::Fn(ValueRef::Builtin(b)) if self.r.builtins[b.index()].name == "len" => Some(base),
+                crate::infer::DotCall::Fn(ValueRef::Def(d))
+                    if self.r.def(*d).is_std
+                        && matches!(
+                            self.r.def(*d).name.as_str(),
+                            "dict::len"
+                                | "sorted_dict::len"
+                                | "set::len"
+                                | "list::len"
+                                | "range::len"
+                                | "dict__len"
+                                | "sorted_dict__len"
+                                | "set__len"
+                                | "list__len"
+                                | "range__len"
+                        ) =>
+                {
+                    Some(base)
+                }
+                _ => None,
+            };
+        }
+        if args.len() != 1 {
+            return None;
+        }
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Method(tr, _))) if is_builtin_len_call(self.r, self.typed, *tr, Some(args[0])) => Some(args[0]),
+            Some(Res::Value(ValueRef::Builtin(b))) => {
+                let bi = &self.r.builtins[b.index()];
+                if bi.name == "str_len" || (bi.module.is_some() && bi.name == "len") {
+                    Some(args[0])
+                } else {
+                    None
+                }
+            }
+            Some(Res::Value(ValueRef::Def(d)))
+                if self.r.def(*d).is_std
+                    && matches!(
+                        self.r.def(*d).name.as_str(),
+                        "dict::len"
+                            | "sorted_dict::len"
+                            | "set::len"
+                            | "list::len"
+                            | "range::len"
+                            | "dict__len"
+                            | "sorted_dict__len"
+                            | "set__len"
+                            | "list__len"
+                            | "range__len"
+                    ) =>
+            {
+                Some(args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Recognize collection membership predicates: `d.contains(k)`,
+    /// `dict::contains(d, k)`, `sorted_dict::contains(d, k)`, `set::contains(s, k)`,
+    /// `c.has(k)`, `array::has(xs, i)`, `dict::has(d, k)`, `sorted_dict::has(d, k)`,
+    /// `Index::has(c, k)`. Returns `(coll_expr, key_expr, is_array_has)`.
+    fn membership_call<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr, bool)> {
+        let e = unwrap_trivial(e);
+        let (callee, args) = e.call_parts()?;
+        let is_array = |expr: &Expr| {
+            self.typed
+                .expr_types
+                .get(&expr.id)
+                .is_some_and(|t| matches!(self.typed.subst.zonk(t), crate::types::Ty::Con(crate::types::TyCon::Array, _)))
+        };
+        let is_index_has = |tr: crate::resolve::TraitId, idx: u32| {
+            let ti = self.r.trait_(tr);
+            ti.name == "Index"
+                && self.r.modules[ti.module].is_std()
+                && ti.methods.get(idx as usize).is_some_and(|m| m.name == "has")
+        };
+        if let Some(dc) = self.typed.dot_calls.get(&e.id) {
+            let base = match &callee.kind {
+                ExprKind::Field(base, _, _) => base.as_ref(),
+                _ => return None,
+            };
+            if args.len() != 1 {
+                return None;
+            }
+            return match dc {
+                crate::infer::DotCall::Fn(ValueRef::Def(d)) if is_std_domain_pred(self.r, *d) => {
+                    let arr = matches!(self.r.def(*d).name.as_str(), "array::has" | "array__has") || is_array(base);
+                    Some((base, args[0], arr))
+                }
+                crate::infer::DotCall::Method(tr, idx) if is_index_has(*tr, *idx) => {
+                    Some((base, args[0], is_array(base)))
+                }
+                _ => None,
+            };
+        }
+        if args.len() != 2 {
+            return None;
+        }
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Def(d))) if is_std_domain_pred(self.r, *d) => {
+                let arr = matches!(self.r.def(*d).name.as_str(), "array::has" | "array__has") || is_array(args[0]);
+                Some((args[0], args[1], arr))
+            }
+            Some(Res::Value(ValueRef::Method(tr, idx))) if is_index_has(*tr, *idx) => {
+                Some((args[0], args[1], is_array(args[0])))
+            }
+            _ => None,
+        }
+    }
+
+    /// Recognize `push(arr, v)` / `arr.push(v)`. Returns `arr`.
+    fn array_push_target<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
+        let e = unwrap_trivial(e);
+        let (callee, args) = e.call_parts()?;
+        if let Some(crate::infer::DotCall::Fn(ValueRef::Builtin(b))) = self.typed.dot_calls.get(&e.id) {
+            let bi = &self.r.builtins[b.index()];
+            if bi.name == "push" && args.len() == 1 {
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    return Some(base);
+                }
+            }
+        }
+        if let Some(Res::Value(ValueRef::Builtin(b))) = self.r.res.get(&callee.id) {
+            let bi = &self.r.builtins[b.index()];
+            if bi.name == "push" && args.len() == 2 {
+                return Some(args[0]);
+            }
+        }
+        None
+    }
+
+    /// Recognize `dict::insert(d, k, v)` / `d.insert(k, v)` / `sorted_dict::insert(d, k, v)`.
+    /// Returns `(d_expr, k_expr)`.
+    fn dict_insert_target<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
+        let e = unwrap_trivial(e);
+        let (callee, args) = e.call_parts()?;
+        let is_ins = |d: DefId| {
+            self.r.def(d).is_std
+                && matches!(
+                    self.r.def(d).name.as_str(),
+                    "dict::insert" | "sorted_dict::insert" | "dict__insert" | "sorted_dict__insert"
+                )
+        };
+        if let Some(crate::infer::DotCall::Fn(ValueRef::Def(d))) = self.typed.dot_calls.get(&e.id) {
+            if is_ins(*d) && args.len() == 2 {
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    return Some((base, args[0]));
+                }
+            }
+        }
+        if let Some(Res::Value(ValueRef::Def(d))) = self.r.res.get(&callee.id) {
+            if is_ins(*d) && args.len() == 3 {
+                return Some((args[0], args[1]));
+            }
+        }
+        None
+    }
+
+    /// Recognize integer division `floor_div(a, b)` or `int::quot(a, b)` -> `(a, b)`.
+    fn int_div_args<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
+        let e = unwrap_trivial(e);
+        let (callee, args) = e.call_parts()?;
+        if args.len() != 2 {
+            return None;
+        }
+        match self.r.res.get(&callee.id) {
+            Some(Res::Value(ValueRef::Def(d))) if self.r.def(*d).is_std && self.r.def(*d).name == "floor_div" => {
+                Some((args[0], args[1]))
+            }
+            Some(Res::Value(ValueRef::Builtin(b))) => {
+                let bi = &self.r.builtins[b.index()];
+                if (bi.module == Some("int") && bi.name == "quot") || (bi.module.is_none() && bi.name == "floor_div") {
+                    Some((args[0], args[1]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract a linear integer expression over [`Atom`]s, if representable.
+    fn eval_linear(&self, e: &Expr, env: &Env) -> Option<Linear> {
+        let e = unwrap_trivial(e);
+        if env.edges.keys().any(|(u, v)| *u == Atom::Expr(e.id) || *v == Atom::Expr(e.id)) {
+            return Some(Linear::Single(Atom::Expr(e.id), 0));
+        }
+        if let Some(target) = self.len_target(e) {
+            let target = unwrap_trivial(target);
+            if let Some(id) = self.local(target) {
+                return Some(Linear::Single(Atom::Len(id), 0));
+            }
+            if let ExprKind::Array(xs) = &target.kind {
+                return Some(Linear::Const(xs.len() as i128));
+            }
+            if let ExprKind::Str(s) = &target.kind {
+                return Some(Linear::Const(s.len() as i128));
+            }
+            return None;
+        }
+        match &e.kind {
+            ExprKind::Int(n) => Some(Linear::Const(*n as i128)),
+            ExprKind::Var(_) => self.local(e).map(|id| Linear::Single(Atom::Local(id), 0)),
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear(x, env).map(Linear::neg),
+            ExprKind::Binary(BinOp::Add, a, b) => {
+                let la = self.eval_linear(a, env)?;
+                let lb = self.eval_linear(b, env)?;
+                la.add(lb)
+            }
+            ExprKind::Binary(BinOp::Sub, a, b) => {
+                let la = self.eval_linear(a, env)?;
+                let lb = self.eval_linear(b, env)?;
+                la.sub(lb)
+            }
+            _ => None,
+        }
+    }
+
+    /// Extract `m` as a [`Linear`] expression after substituting formal `params`
+    /// with actual call `args`.
+    fn eval_linear_subst(&self, e: &Expr, params: &[Param], args: &[&Expr], env: &Env) -> Option<Linear> {
+        let e = unwrap_trivial(e);
+        if let Some(target) = self.len_target(e) {
+            let target = unwrap_trivial(target);
+            if let Some(pid) = self.local(target) {
+                if let Some(idx) = params.iter().position(|p| p.id == pid) {
+                    let arg = unwrap_trivial(args[idx]);
+                    if let Some(aid) = self.local(arg) {
+                        return Some(Linear::Single(Atom::Len(aid), 0));
+                    }
+                    if let ExprKind::Array(xs) = &arg.kind {
+                        return Some(Linear::Const(xs.len() as i128));
+                    }
+                    return None;
+                }
+            }
+            return self.eval_linear(e, env);
+        }
+        match &e.kind {
+            ExprKind::Int(n) => Some(Linear::Const(*n as i128)),
+            ExprKind::Var(_) => {
+                if let Some(pid) = self.local(e) {
+                    if let Some(idx) = params.iter().position(|p| p.id == pid) {
+                        return self.eval_linear(args[idx], env);
+                    }
+                }
+                self.eval_linear(e, env)
+            }
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear_subst(x, params, args, env).map(Linear::neg),
+            ExprKind::Binary(BinOp::Add, a, b) => {
+                let la = self.eval_linear_subst(a, params, args, env)?;
+                let lb = self.eval_linear_subst(b, params, args, env)?;
+                la.add(lb)
+            }
+            ExprKind::Binary(BinOp::Sub, a, b) => {
+                let la = self.eval_linear_subst(a, params, args, env)?;
+                let lb = self.eval_linear_subst(b, params, args, env)?;
+                la.sub(lb)
+            }
+            _ => self.eval_linear(e, env),
+        }
+    }
+
+    /// Record relational facts for `id = rhs` (from `let`, `var`, or whole `=`).
+    fn bind_expr_facts(&self, id: NodeId, rhs: &Expr, env: &mut Env) {
+        let rhs = unwrap_trivial(rhs);
+        // Transfer any synthetic Expr-atom bounds computed during evaluation of `rhs`.
+        let expr_atom = Atom::Expr(rhs.id);
+        let to_copy: Vec<(Atom, Atom, i128)> = env
+            .edges
+            .iter()
+            .filter_map(|(&(u, v), &w)| {
+                if u == expr_atom {
+                    Some((Atom::Local(id), v, w))
+                } else if v == expr_atom {
+                    Some((u, Atom::Local(id), w))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let copied_expr_bounds = !to_copy.is_empty();
+        for (u, v, w) in to_copy {
+            env.add_edge(u, v, w);
+        }
+        if !copied_expr_bounds {
+            if let Some(Linear::Single(a, c)) = self.eval_linear(rhs, env) {
+                if a != Atom::Local(id) {
+                    env.add_eq(Atom::Local(id), a, c);
+                    if c == 0 {
+                        if env.is_neq_zero(a) {
+                            env.add_neq_zero(Atom::Local(id));
+                        }
+                        if let Atom::Local(src_id) = a {
+                            env.add_eq(Atom::Len(id), Atom::Len(src_id), 0);
+                            let keys: Vec<KeyAtom> = env
+                                .has_key
+                                .iter()
+                                .filter_map(|(c_id, ka)| if *c_id == src_id { Some(ka.clone()) } else { None })
+                                .collect();
+                            for ka in keys {
+                                env.add_has_key(id, ka);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let ExprKind::Array(elems) = &rhs.kind {
+            env.add_eq(Atom::Len(id), Atom::Zero, elems.len() as i128);
+        } else if let ExprKind::Dict(entries) = &rhs.kind {
+            for (k, _) in entries {
+                if let Some(ka) = self.key_atom(k) {
+                    env.add_has_key(id, ka);
+                }
+            }
+        } else if let Some(arr) = self.array_push_target(rhs) {
+            env.add_edge(Atom::Zero, Atom::Len(id), -1);
+            if let Some(arr_id) = self.local(arr) {
+                if arr_id != id {
+                    env.add_eq(Atom::Len(id), Atom::Len(arr_id), 1);
+                }
+            }
+        } else if let Some((d_expr, k_expr)) = self.dict_insert_target(rhs) {
+            env.add_edge(Atom::Zero, Atom::Len(id), -1);
+            if let Some(d_id) = self.local(d_expr) {
+                if d_id != id {
+                    let keys: Vec<KeyAtom> = env
+                        .has_key
+                        .iter()
+                        .filter_map(|(c_id, ka)| if *c_id == d_id { Some(ka.clone()) } else { None })
+                        .collect();
+                    for ka in keys {
+                        env.add_has_key(id, ka);
+                    }
+                }
+            }
+            if let Some(ka) = self.key_atom(k_expr) {
+                env.add_has_key(id, ka);
+            }
+        }
+    }
+
+    /// Record relational bounds on `Atom::Expr(e.id)` when `e` is a halving expression:
+    /// - `floor_div(lo + hi, 2)` or `int::quot(lo + hi, 2)` (with `lo < hi`, and `0 <= lo` for `quot`)
+    /// - `floor_div(n, k)` / `int::quot(n, k)` with constant `k >= 2` and `n > 0`
+    fn record_div_expr_bounds(&self, e: &Expr, num: &Expr, den: &Expr, is_floor: bool, env: &mut Env) {
+        let den_c = match unwrap_trivial(den).kind {
+            ExprKind::Int(k) => Some(k),
+            _ => None,
+        };
+        let Some(k) = den_c else { return };
+        if k < 2 {
+            return;
+        }
+        let num_u = unwrap_trivial(num);
+        if k == 2 {
+            if let ExprKind::Binary(BinOp::Add, lo_e, hi_e) = &num_u.kind {
+                if let (Some((u, cu)), Some((v, cv))) = (
+                    self.eval_linear(lo_e, env).and_then(Linear::as_atom_offset),
+                    self.eval_linear(hi_e, env).and_then(Linear::as_atom_offset),
+                ) {
+                    // Check `lo < hi` (i.e. `u - v <= cv - cu - 1`).
+                    let lo_lt_hi = env.diff_ub(u, v).is_some_and(|w| w <= cv - cu - 1);
+                    let lo_nonneg = is_floor || env.diff_ub(Atom::Zero, u).is_some_and(|w| w <= cu);
+                    if lo_lt_hi && lo_nonneg {
+                        // `lo <= mid` and `mid < hi`.
+                        env.add_edge(u, Atom::Expr(e.id), -cu);
+                        env.add_edge(Atom::Expr(e.id), v, cv - 1);
+                        return;
+                    }
+                }
+            }
+        }
+        // General `floor_div(n, k)` / `int::quot(n, k)` with `k >= 2` and `n > 0` -> `0 <= q < n`.
+        if let Some((u, cu)) = self.eval_linear(num_u, env).and_then(Linear::as_atom_offset) {
+            if env.diff_ub(Atom::Zero, u).is_some_and(|w| w <= cu - 1) {
+                env.add_edge(Atom::Zero, Atom::Expr(e.id), 0);
+                env.add_edge(Atom::Expr(e.id), u, cu - 1);
+            }
+        }
+    }
+
+    /// Record bounds for `lo + int::quot(hi - lo, 2)` / `lo + floor_div(hi - lo, 2)` when `lo < hi`.
+    fn record_midpoint_add_bounds(&self, e: &Expr, a: &Expr, b: &Expr, env: &mut Env) {
+        let Some((num, den)) = self.int_div_args(b) else { return };
+        if !matches!(unwrap_trivial(den).kind, ExprKind::Int(2)) {
+            return;
+        }
+        let ExprKind::Binary(BinOp::Sub, hi_e, lo2_e) = &unwrap_trivial(num).kind else {
+            return;
+        };
+        let (Some((u1, cu1)), Some((u2, cu2)), Some((v, cv))) = (
+            self.eval_linear(a, env).and_then(Linear::as_atom_offset),
+            self.eval_linear(lo2_e, env).and_then(Linear::as_atom_offset),
+            self.eval_linear(hi_e, env).and_then(Linear::as_atom_offset),
+        ) else {
+            return;
+        };
+        if u1 == u2 && cu1 == cu2 && env.diff_ub(u1, v).is_some_and(|w| w <= cv - cu1 - 1) {
+            // `lo <= mid < hi`!
+            env.add_edge(u1, Atom::Expr(e.id), -cu1);
+            env.add_edge(Atom::Expr(e.id), v, cv - 1);
+        }
+    }
+
+    fn prove_linear_nonneg(&self, lin: Linear, env: &Env) -> bool {
+        match lin {
+            Linear::Const(c) => c >= 0,
+            Linear::Single(a, c) => env.diff_ub(Atom::Zero, a).is_some_and(|w| w <= c),
+            Linear::Diff(a, b, c) => env.diff_ub(b, a).is_some_and(|w| w <= c),
+        }
+    }
+
+    fn prove_linear_pos(&self, lin: Linear, env: &Env) -> bool {
+        match lin {
+            Linear::Const(c) => c > 0,
+            Linear::Single(a, c) => env.diff_ub(Atom::Zero, a).is_some_and(|w| w <= c - 1),
+            Linear::Diff(a, b, c) => env.diff_ub(b, a).is_some_and(|w| w <= c - 1),
+        }
+    }
+
+    fn prove_linear_lt(&self, lhs: Linear, rhs: Linear, env: &Env) -> bool {
+        if let Some(diff) = lhs.sub(rhs) {
+            return match diff {
+                Linear::Const(c) => c <= -1,
+                Linear::Single(a, c) => env.diff_ub(a, Atom::Zero).is_some_and(|w| w <= -1 - c),
+                Linear::Diff(a, b, c) => env.diff_ub(a, b).is_some_and(|w| w <= -1 - c),
+            };
+        }
+        // Two 4-atom diffs: `(a1 - b1 + c1) < (a2 - b2 + c2)`  <==>  `(a1 - a2) + (b2 - b1) + (c1 - c2) <= -1`.
+        if let (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) = (lhs, rhs) {
+            if let (Some(d1), Some(d2)) = (env.diff_ub(a1, a2), env.diff_ub(b2, b1)) {
+                return d1.saturating_add(d2).saturating_add(c1 - c2) <= -1;
+            }
+        }
+        false
+    }
+
+    fn prove_nonneg(&self, e: &Expr, av: &AV, env: &Env) -> bool {
+        if av.iv().lo.is_some_and(|l| l >= 0) {
+            return true;
+        }
+        self.eval_linear(e, env).is_some_and(|lin| self.prove_linear_nonneg(lin, env))
+    }
+
+    fn prove_pos(&self, e: &Expr, av: &AV, env: &Env) -> bool {
+        if av.iv().lo.is_some_and(|l| l > 0) {
+            return true;
+        }
+        self.eval_linear(e, env).is_some_and(|lin| self.prove_linear_pos(lin, env))
+    }
+
+    fn prove_neq_zero(&self, e: &Expr, av: &AV, env: &Env) -> bool {
+        let iv = av.iv();
+        if iv.lo.is_some_and(|l| l > 0) || iv.hi.is_some_and(|h| h < 0) {
+            return true;
+        }
+        let Some(lin) = self.eval_linear(e, env) else { return false };
+        match lin {
+            Linear::Const(c) => c != 0,
+            Linear::Single(a, 0) => env.is_neq_zero(a),
+            Linear::Single(a, c) => {
+                env.diff_ub(Atom::Zero, a).is_some_and(|w| w <= c - 1)
+                    || env.diff_ub(a, Atom::Zero).is_some_and(|w| w <= -c - 1)
+            }
+            Linear::Diff(a, b, c) => {
+                env.diff_ub(b, a).is_some_and(|w| w <= c - 1)
+                    || env.diff_ub(a, b).is_some_and(|w| w <= -c - 1)
+            }
+        }
+    }
+
+    fn prove_lt_len(&self, idx: &Expr, idx_av: &AV, base: &Expr, env: &Env) -> bool {
+        let base = unwrap_trivial(base);
+        if let ExprKind::Array(elems) = &base.kind {
+            let n = elems.len() as i128;
+            if idx_av.iv().hi.is_some_and(|h| (h as i128) < n) {
+                return true;
+            }
+            return self
+                .eval_linear(idx, env)
+                .is_some_and(|lin| self.prove_linear_lt(lin, Linear::Const(n), env));
+        }
+        let Some(bid) = self.local(base) else { return false };
+        let len_lin = Linear::Single(Atom::Len(bid), 0);
+        if let Some(idx_lin) = self.eval_linear(idx, env) {
+            if self.prove_linear_lt(idx_lin, len_lin, env) {
+                return true;
+            }
+        }
+        if let Some(hi) = idx_av.iv().hi {
+            if env.diff_ub(Atom::Zero, Atom::Len(bid)).is_some_and(|w| w <= -(hi as i128) - 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn prove_has_key(&self, base: &Expr, key: &Expr, env: &Env) -> bool {
+        let base = unwrap_trivial(base);
+        if let ExprKind::Dict(entries) = &base.kind {
+            if let Some(ka) = self.key_atom(key) {
+                return entries.iter().any(|(ek, _)| self.key_atom(ek).as_ref() == Some(&ka));
+            }
+        }
+        let Some(bid) = self.local(base) else { return false };
+        let Some(ka) = self.key_atom(key) else { return false };
+        env.has_membership(bid, &ka)
+    }
+
+    fn compare_symbolic(&self, op: BinOp, a: &Expr, b: &Expr, env: &Env) -> Option<bool> {
+        let (Some(la), Some(lb)) = (self.eval_linear(a, env), self.eval_linear(b, env)) else {
+            return None;
+        };
+        let diff = la.sub(lb)?;
+        let (u, v, c) = match diff {
+            Linear::Const(k) => {
+                return Some(match op {
+                    BinOp::Lt => k < 0,
+                    BinOp::Le => k <= 0,
+                    BinOp::Gt => k > 0,
+                    BinOp::Ge => k >= 0,
+                    BinOp::Eq => k == 0,
+                    BinOp::Ne => k != 0,
+                    _ => return None,
+                });
+            }
+            Linear::Single(u, c) => (u, Atom::Zero, c),
+            Linear::Diff(u, v, c) => (u, v, c),
+        };
+        let rhs = -c;
+        let ub_uv = env.diff_ub(u, v); // u - v <= ub_uv
+        let ub_vu = env.diff_ub(v, u); // v - u <= ub_vu  <==>  u - v >= -ub_vu
+        let lb_uv = ub_vu.map(|w| -w);
+        match op {
+            BinOp::Lt => {
+                if ub_uv.is_some_and(|w| w <= rhs - 1) {
+                    Some(true)
+                } else if lb_uv.is_some_and(|l| l >= rhs) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Le => {
+                if ub_uv.is_some_and(|w| w <= rhs) {
+                    Some(true)
+                } else if lb_uv.is_some_and(|l| l >= rhs + 1) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Gt => {
+                if lb_uv.is_some_and(|l| l >= rhs + 1) {
+                    Some(true)
+                } else if ub_uv.is_some_and(|w| w <= rhs) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Ge => {
+                if lb_uv.is_some_and(|l| l >= rhs) {
+                    Some(true)
+                } else if ub_uv.is_some_and(|w| w <= rhs - 1) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Eq => {
+                if ub_uv.is_some_and(|w| w <= rhs) && lb_uv.is_some_and(|l| l >= rhs) {
+                    Some(true)
+                } else if ub_uv.is_some_and(|w| w <= rhs - 1)
+                    || lb_uv.is_some_and(|l| l >= rhs + 1)
+                    || (v == Atom::Zero && rhs == 0 && env.is_neq_zero(u))
+                    || (u == Atom::Zero && rhs == 0 && env.is_neq_zero(v))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            BinOp::Ne => self.compare_symbolic(BinOp::Eq, a, b, env).map(|b| !b),
+            _ => None,
+        }
+    }
+
+    /// Enforce indexing domain obligation inside a `total fn`.
+    fn check_index_obligation(&mut self, span: Span, base: &Expr, base_ty: Option<crate::types::Ty>, idx: &Expr, idx_av: &AV, env: &Env) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        use crate::types::{Ty, TyCon};
+        let b_s = crate::fmt::expr_to_string(base);
+        let i_s = crate::fmt::expr_to_string(idx);
+        match base_ty {
+            Some(Ty::Con(TyCon::Array, _)) => {
+                if self.prove_has_key(base, idx, env) {
+                    return;
+                }
+                let nonneg = self.prove_nonneg(idx, idx_av, env);
+                let upper = self.prove_lt_len(idx, idx_av, base, env);
+                if nonneg && upper {
+                    return;
+                }
+                let missing = match (nonneg, upper) {
+                    (false, false) => format!("0 <= {i_s} and {i_s} < len({b_s})"),
+                    (false, true) => format!("0 <= {i_s}"),
+                    (true, false) => format!("{i_s} < len({b_s})"),
+                    (true, true) => unreachable!(),
+                };
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove array index `{b_s}[{i_s}]` is in bounds inside `total fn {}` (missing `{missing}`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if 0 <= {i_s} and {i_s} < len({b_s}) {{ ... }}`), loop with `for i in {b_s}.indices()`, lift `requires 0 <= {i_s} and {i_s} < len({b_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+            Some(Ty::Con(TyCon::Adt(tid), _))
+                if self.r.modules[self.r.ty(tid).module].is_std()
+                    && matches!(self.r.ty(tid).name.as_str(), "Dict" | "SortedDict") =>
+            {
+                if self.prove_has_key(base, idx, env) {
+                    return;
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove key `{i_s}` is present in `{b_s}` for `{b_s}[{i_s}]` inside `total fn {}` (missing `{b_s}.contains({i_s})`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if {b_s}.contains({i_s}) {{ ... }}`), use `{b_s}.get({i_s})` or `{b_s}.get_or({i_s}, default)`, lift `requires {b_s}.contains({i_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+            _ => {
+                if self.prove_has_key(base, idx, env) {
+                    return;
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        span,
+                        format!(
+                            "Cannot prove key `{i_s}` is present in `{b_s}` for `{b_s}[{i_s}]` inside `total fn {}` (missing `{b_s}.has({i_s})`).",
+                            self.cur_fn_name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Add a guard (`if {b_s}.has({i_s}) {{ ... }}`), lift `requires {b_s}.has({i_s})` into the signature, or drop `total`."
+                    )),
+                );
+            }
+        }
+    }
+
+    /// Enforce non-zero divisor obligation inside a `total fn`.
+    fn check_nonzero_divisor(&mut self, span: Span, op_label: &str, denom: &Expr, denom_av: &AV, env: &Env) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        if self.prove_neq_zero(denom, denom_av, env) {
+            return;
+        }
+        let d_s = crate::fmt::expr_to_string(denom);
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!(
+                    "Cannot prove divisor `{d_s}` is non-zero in `{op_label}` inside `total fn {}` (missing `{d_s} != 0`).",
+                    self.cur_fn_name
+                ),
+            )
+            .with_hint(format!(
+                "Add a guard (`if {d_s} != 0 {{ ... }}`), lift `requires {d_s} != 0` into the signature, or drop `total`."
+            )),
+        );
+    }
+
+    /// Enforce static `decreases` proof on a recursive call inside a `total fn`.
+    fn check_total_decreases_call(&mut self, span: Span, dec: &TotalDecreases<'r>, args: &[&Expr], env: &Env) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        if args.len() != dec.params.len() {
+            self.decreases_all_proved = false;
+            return;
+        }
+        let m_entry = self.eval_linear(dec.measure, env);
+        let m_call = self.eval_linear_subst(dec.measure, dec.params, args, env);
+        let ok = match (m_entry, m_call) {
+            (Some(me), Some(mc)) => self.prove_linear_nonneg(mc, env) && self.prove_linear_lt(mc, me, env),
+            _ => false,
+        };
+        if !ok {
+            self.decreases_all_proved = false;
+            let m_s = crate::fmt::expr_to_string(dec.measure);
+            self.diags.push(
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.source,
+                    span,
+                    format!(
+                        "Cannot statically prove termination measure `decreases {m_s}` stays non-negative and strictly decreases at this recursive call in `total fn {}`.",
+                        dec.fn_name
+                    ),
+                )
+                .with_hint("Guard the recursive call with a base check (e.g. `if n <= 0 { ... }`), strengthen `requires`, use structural recursion, or drop `total` if a runtime-guarded `decreases` check is intended."),
+            );
+        }
+    }
+
+    /// Check `for` loop iterator pattern (`range(lo, hi)`, `xs.indices()`, `xs.enumerate()`)
+    /// and inject sound loop-variable bounds into `env`.
+    fn inject_for_bounds(
+        &self,
+        pat: &Pat,
+        iter: &Expr,
+        mut_val: &HashSet<NodeId>,
+        mut_len: &HashSet<NodeId>,
+        env: &mut Env,
+    ) {
+        let iter = unwrap_trivial(iter);
+        let Some((callee, args)) = iter.call_parts() else { return };
+        let atom_invariant = |a: Atom| match a {
+            Atom::Zero => true,
+            Atom::Local(id) => !mut_val.contains(&id),
+            Atom::Len(id) => !mut_len.contains(&id),
+            Atom::Expr(_) => false,
+        };
+        let first_var_in_pat = |p: &Pat| -> Option<NodeId> {
+            match &p.kind {
+                PatKind::Var(_) => Some(p.id),
+                PatKind::As(_, _) => Some(p.id),
+                _ => None,
+            }
+        };
+        let tuple_first_var = |p: &Pat| -> Option<NodeId> {
+            match &p.kind {
+                PatKind::Tuple(ps) => ps.first().and_then(first_var_in_pat),
+                PatKind::As(_, inner) => match &inner.kind {
+                    PatKind::Tuple(ps) => ps.first().and_then(first_var_in_pat),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        // 1. `xs.indices()` / `array::indices(xs)` -> `0 <= i < len(xs)`
+        // 2. `xs.enumerate()` / `array::enumerate(xs)` -> `0 <= i < len(xs)` for `(i, _)`
+        let mut indices_arr: Option<&Expr> = None;
+        let mut enum_arr: Option<&Expr> = None;
+        if let Some(crate::infer::DotCall::Fn(ValueRef::Def(d))) = self.typed.dot_calls.get(&iter.id) {
+            if self.r.def(*d).is_std && args.is_empty() {
+                if let ExprKind::Field(base, _, _) = &callee.kind {
+                    match self.r.def(*d).name.as_str() {
+                        "array::indices" | "array__indices" => indices_arr = Some(base),
+                        "array::enumerate" | "array__enumerate" => enum_arr = Some(base),
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(Res::Value(ValueRef::Def(d))) = self.r.res.get(&callee.id) {
+            if self.r.def(*d).is_std && args.len() == 1 {
+                match self.r.def(*d).name.as_str() {
+                    "array::indices" | "array__indices" => indices_arr = Some(args[0]),
+                    "array::enumerate" | "array__enumerate" => enum_arr = Some(args[0]),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(arr) = indices_arr {
+            if let Some(idx_id) = first_var_in_pat(pat) {
+                env.insert(idx_id, AV::Int(Iv { lo: Some(0), hi: None }));
+                env.add_edge(Atom::Zero, Atom::Local(idx_id), 0);
+                if let Some(aid) = self.local(arr) {
+                    if !mut_len.contains(&aid) {
+                        env.add_edge(Atom::Local(idx_id), Atom::Len(aid), -1);
+                    }
+                } else if let ExprKind::Array(xs) = &unwrap_trivial(arr).kind {
+                    env.add_edge(Atom::Local(idx_id), Atom::Zero, (xs.len() as i128) - 1);
+                }
+            }
+            return;
+        }
+        if let Some(arr) = enum_arr {
+            if let Some(idx_id) = tuple_first_var(pat) {
+                env.insert(idx_id, AV::Int(Iv { lo: Some(0), hi: None }));
+                env.add_edge(Atom::Zero, Atom::Local(idx_id), 0);
+                if let Some(aid) = self.local(arr) {
+                    if !mut_len.contains(&aid) {
+                        env.add_edge(Atom::Local(idx_id), Atom::Len(aid), -1);
+                    }
+                } else if let ExprKind::Array(xs) = &unwrap_trivial(arr).kind {
+                    env.add_edge(Atom::Local(idx_id), Atom::Zero, (xs.len() as i128) - 1);
+                }
+            }
+            return;
+        }
+        // 3. `range(lo, hi)` / `array::range(lo, hi)` -> `lo <= i` and `i < hi`
+        let is_range = args.len() == 2
+            && match self.r.res.get(&callee.id) {
+                Some(Res::Value(ValueRef::Def(d))) => self.r.def(*d).is_std && self.r.def(*d).name == "range",
+                Some(Res::Value(ValueRef::Builtin(b))) => {
+                    let bi = &self.r.builtins[b.index()];
+                    bi.module == Some("array") && bi.name == "range"
+                }
+                _ => false,
+            };
+        if is_range {
+            if let Some(idx_id) = first_var_in_pat(pat) {
+                let mut iv_lo: Option<i64> = None;
+                let mut iv_hi: Option<i64> = None;
+                if let Some((u, cu)) = self.eval_linear(args[0], env).and_then(Linear::as_atom_offset) {
+                    if atom_invariant(u) {
+                        // `u + cu <= i`  <==>  `u - i <= -cu`.
+                        env.add_edge(u, Atom::Local(idx_id), -cu);
+                        if u == Atom::Zero {
+                            iv_lo = i64::try_from(cu).ok();
+                        } else if let Some(w) = env.diff_ub(Atom::Zero, u) {
+                            // `0 - u <= w` => `u >= -w` => `u + cu >= cu - w`.
+                            iv_lo = i64::try_from(cu.saturating_sub(w)).ok();
+                        }
+                    }
+                }
+                if let Some((v, cv)) = self.eval_linear(args[1], env).and_then(Linear::as_atom_offset) {
+                    if atom_invariant(v) {
+                        // `i < v + cv`  <==>  `i - v <= cv - 1`.
+                        env.add_edge(Atom::Local(idx_id), v, cv - 1);
+                        if v == Atom::Zero {
+                            iv_hi = i64::try_from(cv - 1).ok();
+                        } else if let Some(w) = env.diff_ub(v, Atom::Zero) {
+                            iv_hi = i64::try_from(w.saturating_add(cv).saturating_sub(1)).ok();
+                        }
+                    }
+                }
+                if iv_lo.is_some() || iv_hi.is_some() {
+                    env.insert(idx_id, AV::Int(Iv { lo: iv_lo, hi: iv_hi }));
+                }
+            }
+        }
+    }
+
+    fn eval_block(&mut self, b: &'r Block, env: &mut Env) -> AV {
         let mut assigned = HashSet::new();
         collect_assigned_vars_block(self.r, b, &mut assigned);
         let outer_mut: Vec<NodeId> = assigned.into_iter().filter(|id| env.get(id).is_some()).collect();
+        let outer_set: HashSet<NodeId> = env.map.keys().copied().collect();
         let mark = env.mark();
         let v = self.eval_block_in(b, env);
         let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+        let mut saved_edges: Vec<(Atom, Atom, i128)> = Vec::new();
+        let mut saved_nz: Vec<Atom> = Vec::new();
+        let mut saved_keys: Vec<(NodeId, KeyAtom)> = Vec::new();
+        if !outer_mut.is_empty() {
+            let mut_set: HashSet<NodeId> = outer_mut.iter().copied().collect();
+            let is_outer_atom = |a: Atom| match a {
+                Atom::Zero => true,
+                Atom::Local(id) | Atom::Len(id) => outer_set.contains(&id),
+                Atom::Expr(_) => false,
+            };
+            let touches_mut = |a: Atom| match a {
+                Atom::Local(id) | Atom::Len(id) => mut_set.contains(&id),
+                _ => false,
+            };
+            for (&(u, w), &wt) in &env.edges {
+                if is_outer_atom(u) && is_outer_atom(w) && (touches_mut(u) || touches_mut(w)) {
+                    saved_edges.push((u, w, wt));
+                }
+            }
+            for &a in &env.neq_zero {
+                if touches_mut(a) {
+                    saved_nz.push(a);
+                }
+            }
+            for (c_id, ka) in &env.has_key {
+                let key_outer = match ka {
+                    KeyAtom::Local(kid) => outer_set.contains(kid),
+                    _ => true,
+                };
+                if key_outer && (mut_set.contains(c_id) || matches!(ka, KeyAtom::Local(kid) if mut_set.contains(kid))) {
+                    saved_keys.push((*c_id, ka.clone()));
+                }
+            }
+        }
         env.undo(mark);
         for (id, val) in after {
+            env.invalidate_var_full(id);
             env.insert(id, val);
+        }
+        for (u, w, wt) in saved_edges {
+            env.add_edge(u, w, wt);
+        }
+        for a in saved_nz {
+            env.add_neq_zero(a);
+        }
+        for (c_id, ka) in saved_keys {
+            env.add_has_key(c_id, ka);
         }
         v
     }
 
     /// [`Prover::eval_block`] leaving the block's bindings in `env`.
-    fn eval_block_in(&mut self, b: &Block, env2: &mut Env) -> AV {
+    fn eval_block_in(&mut self, b: &'r Block, env2: &mut Env) -> AV {
         // After `with f(args);` the rest of the block is a lambda passed to
         // `f`: its tail is not the block's value (`f` decides what to
         // return), so the block's value is unknown.
@@ -1522,6 +3082,7 @@ impl<'r> Prover<'r> {
                     match &pat.kind {
                         PatKind::Var(_) => {
                             env2.insert(pat.id, v);
+                            self.bind_expr_facts(pat.id, value, env2);
                         }
                         _ => bind_top(pat, env2),
                     }
@@ -1534,7 +3095,7 @@ impl<'r> Prover<'r> {
                     if let Some(wc) = self.r.with_crossings.get(&expr.id) {
                         for &v in &wc.vars {
                             if env2.get(&v).is_some() {
-                                env2.insert(v, AV::Top);
+                                env2.invalidate_var_full(v);
                                 with_vars.push(v);
                             }
                         }
@@ -1544,19 +3105,109 @@ impl<'r> Prover<'r> {
                 Stmt::Var { id, value, .. } => {
                     let v = self.eval(value, env2);
                     env2.insert(*id, v);
+                    self.bind_expr_facts(*id, value, env2);
                 }
-                Stmt::Assign { target, op, value, .. } => {
-                    for seg in &target.segs {
+                Stmt::Assign { target, op, value, span } => {
+                    let mut seg_idx_vals: Vec<(usize, &Expr, AV)> = Vec::new();
+                    for (si, seg) in target.segs.iter().enumerate() {
                         if let PlaceSeg::Index(i) = seg {
-                            self.eval(i, env2);
+                            let iv = self.eval(i, env2);
+                            seg_idx_vals.push((si, i, iv));
                         }
                     }
                     let v = self.eval(value, env2);
-                    if let Some(Res::Local(LocalId(base))) = self.r.res.get(&target.id) {
+                    let root_base = match self.r.res.get(&target.id) {
+                        Some(Res::Local(LocalId(base))) => Some(*base),
+                        _ => None,
+                    };
+                    let root_ty = root_base
+                        .and_then(|base| self.typed.binder_types.get(&base))
+                        .map(|t| self.typed.subst.zonk(t));
+                    let is_root_array = matches!(&root_ty, Some(crate::types::Ty::Con(crate::types::TyCon::Array, _)));
+                    let is_root_dict = matches!(&root_ty, Some(crate::types::Ty::Con(crate::types::TyCon::Adt(tid), _)) if self.r.modules[self.r.ty(*tid).module].is_std() && matches!(self.r.ty(*tid).name.as_str(), "Dict" | "SortedDict"));
+                    // Check indexing obligations for place assignments inside `total fn`.
+                    if self.report_calls && self.in_total && !seg_idx_vals.is_empty() {
+                        for (si, ix, iv) in &seg_idx_vals {
+                            if *si == 0 {
+                                if root_base.is_some() {
+                                    // `d[k] = v` on Dict/SortedDict is a total upsert!
+                                    let dict_upsert = is_root_dict && op.is_none() && target.segs.len() == 1;
+                                    if !dict_upsert {
+                                        let synthetic_base = Expr {
+                                            id: target.id,
+                                            kind: ExprKind::Var(Path::simple(target.name.clone(), target.name_span)),
+                                            span: target.name_span,
+                                        };
+                                        self.check_index_obligation(*span, &synthetic_base, root_ty.clone(), ix, iv, env2);
+                                    }
+                                }
+                            } else {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E_TOTAL_OBLIGATION",
+                                        self.source,
+                                        *span,
+                                        format!("Cannot prove nested index assignment is in bounds inside `total fn {}`.", self.cur_fn_name),
+                                    )
+                                    .with_hint("Guard the index check first, bind the inner collection separately, or drop `total`."),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(base) = root_base {
                         if op.is_none() && target.segs.is_empty() {
-                            env2.insert(*base, v);
+                            // Whole reassignment: handle `xs = xs.push(v)` / `d = d.insert(k, v)` cleanly.
+                            let push_self = self.array_push_target(value).and_then(|a| self.local(a)) == Some(base);
+                            let ins_self = self.dict_insert_target(value).and_then(|(d, k)| {
+                                if self.local(d) == Some(base) {
+                                    Some(k)
+                                } else {
+                                    None
+                                }
+                            });
+                            if push_self {
+                                env2.insert(base, AV::Top);
+                                env2.invalidate_local(base);
+                                env2.invalidate_len(base);
+                                env2.invalidate_keys(base);
+                                env2.add_edge(Atom::Zero, Atom::Len(base), -1);
+                            } else if let Some(k_expr) = ins_self {
+                                let ka = self.key_atom(k_expr);
+                                env2.insert(base, AV::Top);
+                                env2.invalidate_local(base);
+                                env2.invalidate_len(base);
+                                env2.add_edge(Atom::Zero, Atom::Len(base), -1);
+                                if let Some(ka) = ka {
+                                    env2.add_has_key(base, ka);
+                                }
+                            } else {
+                                env2.invalidate_var_full(base);
+                                env2.insert(base, v);
+                                self.bind_expr_facts(base, value, env2);
+                            }
+                        } else if op.is_none() && target.segs.len() == 1 && matches!(target.segs[0], PlaceSeg::Index(_)) {
+                            if is_root_array {
+                                // `xs[i] = v` preserves `len(xs)`!
+                                env2.insert(base, AV::Top);
+                                env2.invalidate_local(base);
+                            } else if is_root_dict {
+                                // `d[k] = v` preserves existing keys and establishes `d.contains(k)` & `len(d) >= 1`!
+                                let ka = match &target.segs[0] {
+                                    PlaceSeg::Index(k_expr) => self.key_atom(k_expr),
+                                    _ => None,
+                                };
+                                env2.insert(base, AV::Top);
+                                env2.invalidate_local(base);
+                                env2.invalidate_len(base);
+                                env2.add_edge(Atom::Zero, Atom::Len(base), -1);
+                                if let Some(ka) = ka {
+                                    env2.add_has_key(base, ka);
+                                }
+                            } else {
+                                env2.invalidate_var_full(base);
+                            }
                         } else {
-                            env2.insert(*base, AV::Top);
+                            env2.invalidate_var_full(base);
                         }
                     }
                     self.trap = true;
@@ -1566,7 +3217,31 @@ impl<'r> Prover<'r> {
                     for p in &f.params {
                         env2.insert(p.id, AV::Top);
                     }
+                    for c in &f.contracts {
+                        if c.kind == ContractKind::Requires {
+                            self.assume(&c.expr, true, env2);
+                        }
+                    }
+                    let outer_total = std::mem::replace(&mut self.in_total, f.is_total);
+                    let outer_fn = std::mem::replace(&mut self.cur_fn_name, f.name.clone());
+                    let outer_dec = self.cur_decreases.take();
+                    let outer_dec_ok = std::mem::replace(&mut self.decreases_all_proved, true);
+                    if f.is_total {
+                        if let Some(dc) = f.contracts.iter().find(|c| c.kind == ContractKind::Decreases) {
+                            self.cur_decreases = Some(TotalDecreases {
+                                def: None,
+                                local_id: Some(f.id),
+                                fn_name: f.name.clone(),
+                                params: &f.params,
+                                measure: &dc.expr,
+                            });
+                        }
+                    }
                     self.not_run(|p| p.eval_block(&f.body, env2));
+                    self.in_total = outer_total;
+                    self.cur_fn_name = outer_fn;
+                    self.cur_decreases = outer_dec;
+                    self.decreases_all_proved = outer_dec_ok;
                     env2.undo(m);
                 }
                 Stmt::Expr(x) => {
@@ -1593,7 +3268,7 @@ impl<'r> Prover<'r> {
         };
         if after_with {
             for v in with_vars {
-                env2.insert(v, AV::Top);
+                env2.invalidate_var_full(v);
             }
             self.diverged = false;
             AV::Top
@@ -1602,7 +3277,7 @@ impl<'r> Prover<'r> {
         }
     }
 
-    fn eval(&mut self, e: &Expr, env: &mut Env) -> AV {
+    fn eval(&mut self, e: &'r Expr, env: &mut Env) -> AV {
         match &e.kind {
             ExprKind::Int(n) => AV::Int(Iv::konst(*n)),
             ExprKind::Bool(b) => AV::Bool(Some(*b)),
@@ -1674,12 +3349,14 @@ impl<'r> Prover<'r> {
                             self.diverged = b_div;
                             if !b_div {
                                 for (id, v) in post_mut {
+                                    env.invalidate_var_full(id);
                                     env.insert(id, v);
                                 }
                             }
                         } else {
                             self.diverged = false;
                             for ((id, pre), (_, post)) in pre_mut.into_iter().zip(post_mut) {
+                                env.invalidate_var_full(id);
                                 env.insert(id, pre.join(post));
                             }
                         }
@@ -1696,8 +3373,20 @@ impl<'r> Prover<'r> {
                 let x = self.eval(a, env);
                 let y = self.eval(b, env);
                 if *op == BinOp::Mod {
+                    self.check_nonzero_divisor(e.span, "%", b, &y, env);
+                    if self.prove_pos(b, &y, env) {
+                        env.add_edge(Atom::Zero, Atom::Expr(e.id), 0);
+                        if let Some((ba, bc)) = self.eval_linear(b, env).and_then(Linear::as_atom_offset) {
+                            env.add_edge(Atom::Expr(e.id), ba, bc.saturating_sub(1));
+                        }
+                        return AV::Int(Iv { lo: Some(0), hi: y.iv().hi.and_then(|h| h.checked_sub(1)) });
+                    }
                     // Modulo by zero traps.
                     self.trap = true;
+                    return AV::Top;
+                }
+                if *op == BinOp::Add {
+                    self.record_midpoint_add_bounds(e, a, b, env);
                 }
                 if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat) {
                     use crate::types::{Ty, TyCon};
@@ -1718,10 +3407,14 @@ impl<'r> Prover<'r> {
                     (BinOp::Add, AV::Int(p), AV::Int(q)) => AV::Int(p.add(q)),
                     (BinOp::Sub, AV::Int(p), AV::Int(q)) => AV::Int(p.sub(q)),
                     (BinOp::Mul, AV::Int(p), AV::Int(q)) => AV::Int(p.mul(q)),
-                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, AV::Int(p), AV::Int(q)) => AV::Bool(compare(*op, p, q)),
+                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, AV::Int(p), AV::Int(q)) => {
+                        AV::Bool(compare(*op, p, q).or_else(|| self.compare_symbolic(*op, a, b, env)))
+                    }
                     (BinOp::Eq, AV::Bool(Some(p)), AV::Bool(Some(q))) => AV::Bool(Some(p == q)),
                     (BinOp::Ne, AV::Bool(Some(p)), AV::Bool(Some(q))) => AV::Bool(Some(p != q)),
-                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, _, _) => AV::Bool(None),
+                    (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, _, _) => {
+                        AV::Bool(self.compare_symbolic(*op, a, b, env))
+                    }
                     _ => AV::Top,
                 }
             }
@@ -1747,7 +3440,7 @@ impl<'r> Prover<'r> {
                     env.undo(m);
                     (v, div, after)
                 };
-                let run_else = |p: &mut Self, env: &mut Env, x: &Expr| -> (AV, bool, Vec<(NodeId, AV)>) {
+                let run_else = |p: &mut Self, env: &mut Env, x: &'r Expr| -> (AV, bool, Vec<(NodeId, AV)>) {
                     let m = env.mark();
                     p.diverged = false;
                     p.assume(c, false, env);
@@ -1763,6 +3456,7 @@ impl<'r> Prover<'r> {
                         self.diverged = div;
                         if !div {
                             for (id, val) in after {
+                                env.invalidate_var_full(id);
                                 env.insert(id, val);
                             }
                         }
@@ -1774,6 +3468,7 @@ impl<'r> Prover<'r> {
                             self.diverged = div;
                             if !div {
                                 for (id, val) in after {
+                                    env.invalidate_var_full(id);
                                     env.insert(id, val);
                                 }
                             }
@@ -1797,14 +3492,23 @@ impl<'r> Prover<'r> {
                             }
                             (true, false) => {
                                 self.diverged = false;
-                                for (id, val) in else_after {
-                                    env.insert(id, val);
+                                if els.is_none() {
+                                    // `if cond { return ... }` fell through: `cond` is false!
+                                    self.assume(c, false, env);
+                                } else {
+                                    self.assume(c, false, env);
+                                    for (id, val) in else_after {
+                                        env.invalidate_var_full(id);
+                                        env.insert(id, val);
+                                    }
                                 }
                                 b
                             }
                             (false, true) => {
                                 self.diverged = false;
+                                self.assume(c, true, env);
                                 for (id, val) in then_after {
+                                    env.invalidate_var_full(id);
                                     env.insert(id, val);
                                 }
                                 a
@@ -1812,6 +3516,7 @@ impl<'r> Prover<'r> {
                             (false, false) => {
                                 self.diverged = false;
                                 for ((id, tv), (_, ev)) in then_after.into_iter().zip(else_after) {
+                                    env.invalidate_var_full(id);
                                     env.insert(id, tv.join(ev));
                                 }
                                 if els.is_some() { a.join(b) } else { AV::Top }
@@ -1825,6 +3530,7 @@ impl<'r> Prover<'r> {
                 if self.diverged {
                     return AV::Top;
                 }
+                let scrut_local = self.local(s);
                 let mut mutated = HashSet::new();
                 for a in arms {
                     if let Some(g) = &a.guard {
@@ -1841,6 +3547,10 @@ impl<'r> Prover<'r> {
                     let m = env.mark();
                     self.diverged = false;
                     bind_top(&a.pat, env);
+                    if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
+                        env.insert(sid, AV::Int(Iv::konst(*k)));
+                        env.add_eq(Atom::Local(sid), Atom::Zero, *k as i128);
+                    }
                     let mut guard_after: Option<Vec<(NodeId, AV)>> = None;
                     let mut guard_div = false;
                     if let Some(g) = &a.guard {
@@ -1866,7 +3576,17 @@ impl<'r> Prover<'r> {
                         if let Some(g_vals) = guard_after {
                             for (id, gv) in g_vals {
                                 let prev = env.get(&id).cloned().unwrap_or(AV::Top);
+                                env.invalidate_var_full(id);
                                 env.insert(id, prev.join(gv));
+                            }
+                        } else if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
+                            // Unconditional integer literal arm didn't match: refine `sid != k` for later arms.
+                            if *k == 0 {
+                                env.add_neq_zero(Atom::Local(sid));
+                            }
+                            let cur = env.get(&sid).cloned().unwrap_or(AV::Top).iv();
+                            if let Some(r) = refine_with_cur(BinOp::Ne, cur, Iv::konst(*k)) {
+                                env.insert(sid, AV::Int(cur.meet(r)));
                             }
                         }
                     }
@@ -1890,6 +3610,7 @@ impl<'r> Prover<'r> {
                     self.diverged = false;
                     if let Some(joined) = mut_acc {
                         for (id, val) in joined {
+                            env.invalidate_var_full(id);
                             env.insert(id, val);
                         }
                     }
@@ -1923,7 +3644,7 @@ impl<'r> Prover<'r> {
                 }
                 let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
                 for &id in &outer_mut {
-                    env.insert(id, AV::Top);
+                    env.invalidate_var_full(id);
                 }
                 if let Some((id, _, init)) = &h.state {
                     self.eval(init, env);
@@ -1954,7 +3675,7 @@ impl<'r> Prover<'r> {
                     env.undo(m);
                 }
                 for &id in &outer_mut {
-                    env.insert(id, AV::Top);
+                    env.invalidate_var_full(id);
                 }
                 self.diverged = false;
                 AV::Top
@@ -1965,7 +3686,9 @@ impl<'r> Prover<'r> {
             }
             ExprKind::Index(a, i) => {
                 self.eval(a, env);
-                self.eval(i, env);
+                let iv = self.eval(i, env);
+                let base_ty = self.typed.expr_types.get(&a.id).map(|t| self.typed.subst.zonk(t));
+                self.check_index_obligation(e.span, a, base_ty, i, &iv, env);
                 // Out-of-bounds indexing traps.
                 self.trap = true;
                 AV::Top
@@ -2017,7 +3740,7 @@ impl<'r> Prover<'r> {
                 collect_assigned_vars_block(self.r, body, &mut mutated);
                 let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
                 for &id in &outer_mut {
-                    env.insert(id, AV::Top);
+                    env.invalidate_var_full(id);
                 }
                 self.eval(cond, env);
                 if !self.diverged {
@@ -2026,7 +3749,7 @@ impl<'r> Prover<'r> {
                     self.eval_block(body, env);
                     env.undo(m);
                     for &id in &outer_mut {
-                        env.insert(id, AV::Top);
+                        env.invalidate_var_full(id);
                     }
                     self.diverged = false;
                 }
@@ -2038,20 +3761,29 @@ impl<'r> Prover<'r> {
                 if self.diverged {
                     return AV::Top;
                 }
-                let mut mutated = HashSet::new();
-                collect_assigned_vars_block(self.r, body, &mut mutated);
-                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
-                for &id in &outer_mut {
-                    env.insert(id, AV::Top);
-                }
+                let (mut_val, mut_len, mut_keys) = collect_mutated_kinds_block(self.r, self.typed, body);
+                let invalidate_loop_vars = |env: &mut Env| {
+                    for &id in &mut_val {
+                        if env.get(&id).is_some() {
+                            env.insert(id, AV::Top);
+                            env.invalidate_local(id);
+                        }
+                    }
+                    for &id in &mut_len {
+                        env.invalidate_len(id);
+                    }
+                    for &id in &mut_keys {
+                        env.invalidate_keys(id);
+                    }
+                };
+                invalidate_loop_vars(env);
                 let m = env.mark();
                 bind_top(pat, env);
+                self.inject_for_bounds(pat, iter, &mut_val, &mut_len, env);
                 self.diverged = false;
                 self.eval_block(body, env);
                 env.undo(m);
-                for &id in &outer_mut {
-                    env.insert(id, AV::Top);
-                }
+                invalidate_loop_vars(env);
                 self.diverged = false;
                 self.trap = true;
                 AV::Top
@@ -2092,38 +3824,154 @@ impl<'r> Prover<'r> {
         }
     }
 
-    fn call(&mut self, e: &Expr, callee: &Expr, args: &[&Expr], env: &mut Env) -> AV {
-        let vals: Vec<AV> = args.iter().map(|a| self.eval(a, env)).collect();
-        let target = match (&callee.kind, self.r.res.get(&callee.id)) {
-            (ExprKind::Var(_) | ExprKind::Ctor(_), Some(Res::Value(v))) => Some(*v),
-            (ExprKind::Var(_), Some(Res::Local(LocalId(b)))) if self.local_fns.contains_key(b) => {
-                // Review S14: call-site checks for local functions too.
-                let (f, f_src) = self.local_fns[b];
-                self.check_call_site(e, f, f_src, &vals);
-                // Its body is not summarized (it may capture); assume a trap.
-                self.trap = true;
-                return AV::Top;
+    fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], env: &mut Env) -> AV {
+        // Resolve receiver dot-calls (`x.foo(a, b)`) into `(target, all_args)` first.
+        let mut all_args: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+        let mut vals: Vec<AV> = Vec::with_capacity(args.len() + 1);
+        let target: Option<ValueRef> = if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
+            if let ExprKind::Field(base, _, _) = &callee.kind {
+                all_args.push(base);
+                vals.push(self.eval(base, env));
             }
-            _ => {
-                self.eval(callee, env);
-                // An unknown (first-class) callee may do anything.
-                self.trap = true;
-                None
+            for &a in args {
+                all_args.push(a);
+                vals.push(self.eval(a, env));
+            }
+            match dc {
+                crate::infer::DotCall::Fn(v) => Some(v),
+                crate::infer::DotCall::Method(tr, idx) => Some(ValueRef::Method(tr, idx)),
+            }
+        } else {
+            for &a in args {
+                all_args.push(a);
+                vals.push(self.eval(a, env));
+            }
+            match (&callee.kind, self.r.res.get(&callee.id)) {
+                (ExprKind::Var(_) | ExprKind::Ctor(_), Some(Res::Value(v))) => Some(*v),
+                (ExprKind::Var(_), Some(Res::Local(LocalId(b)))) if self.local_fns.contains_key(b) => {
+                    if let Some(dec) = self.cur_decreases.clone() {
+                        if dec.local_id == Some(*b) {
+                            self.check_total_decreases_call(e.span, &dec, &all_args, env);
+                        }
+                    }
+                    // Review S14: call-site checks for local functions too.
+                    let (f, f_src) = self.local_fns[b];
+                    self.check_call_site(e, f, f_src, &all_args, &vals, env);
+                    // Its body is not summarized (it may capture); assume a trap.
+                    self.trap = true;
+                    return AV::Top;
+                }
+                _ => {
+                    self.eval(callee, env);
+                    // An unknown (first-class) callee may do anything.
+                    self.trap = true;
+                    None
+                }
             }
         };
+
+        // Check collection membership predicates (`d.contains(k)`, `c.has(k)`, `xs.has(i)`).
+        if let Some((coll, key, is_array_has)) = self.membership_call(e) {
+            let is_std_pred = matches!(target, Some(ValueRef::Def(d)) if is_std_domain_pred(self.r, d));
+            if !is_std_pred {
+                // Custom `Index::has` impl may trap; keep `trap = true` for contract erasure.
+                self.trap = true;
+            }
+            if is_array_has {
+                let key_av = vals.get(1).cloned().unwrap_or(AV::Top);
+                if self.prove_has_key(coll, key, env)
+                    || (self.prove_nonneg(key, &key_av, env) && self.prove_lt_len(key, &key_av, coll, env))
+                {
+                    return AV::Bool(Some(true));
+                }
+            } else if self.prove_has_key(coll, key, env) {
+                return AV::Bool(Some(true));
+            }
+            return AV::Bool(None);
+        }
+
         match target {
             Some(ValueRef::Builtin(b)) => {
                 let (name, module) = (self.r.builtins[b.index()].name, self.r.builtins[b.index()].module);
+                if module == Some("int") && matches!(name, "quot" | "rem") && all_args.len() == 2 {
+                    let op_lbl = if name == "quot" { "int::quot" } else { "int::rem" };
+                    self.check_nonzero_divisor(e.span, op_lbl, all_args[1], &vals[1], env);
+                    if name == "quot" {
+                        self.record_div_expr_bounds(e, all_args[0], all_args[1], false, env);
+                    }
+                }
+                if module == Some("array") && name == "dot" && all_args.len() == 2 && self.report_calls && self.in_total {
+                    let proved = match (self.local(all_args[0]), self.local(all_args[1])) {
+                        (Some(a), Some(b)) => {
+                            env.diff_ub(Atom::Len(a), Atom::Len(b)).is_some_and(|w| w <= 0)
+                                && env.diff_ub(Atom::Len(b), Atom::Len(a)).is_some_and(|w| w <= 0)
+                        }
+                        _ => match (&unwrap_trivial(all_args[0]).kind, &unwrap_trivial(all_args[1]).kind) {
+                            (ExprKind::Array(xs), ExprKind::Array(ys)) => xs.len() == ys.len(),
+                            _ => false,
+                        },
+                    };
+                    if !proved {
+                        let a_s = crate::fmt::expr_to_string(all_args[0]);
+                        let b_s = crate::fmt::expr_to_string(all_args[1]);
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E_TOTAL_OBLIGATION",
+                                self.source,
+                                e.span,
+                                format!(
+                                    "Cannot prove `len({a_s}) == len({b_s})` for `array::dot({a_s}, {b_s})` inside `total fn {}`.",
+                                    self.cur_fn_name
+                                ),
+                            )
+                            .with_hint(format!(
+                                "Add a guard (`if len({a_s}) == len({b_s}) {{ ... }}`), lift `requires len({a_s}) == len({b_s})` into the signature, or drop `total`."
+                            )),
+                        );
+                    }
+                }
                 if builtin_may_trap(name, module, &vals) {
                     self.trap = true;
+                }
+                if (name == "str_len" || (module.is_some() && name == "len")) && all_args.len() == 1 {
+                    match &unwrap_trivial(all_args[0]).kind {
+                        ExprKind::Array(xs) => return AV::Int(Iv::konst(xs.len() as i64)),
+                        ExprKind::Str(s) => return AV::Int(Iv::konst(s.len() as i64)),
+                        _ => {}
+                    }
                 }
                 builtin(name, module, &vals)
             }
             Some(ValueRef::Ctor(_)) => AV::Top,
-            Some(ValueRef::Method(tr, _)) if is_builtin_len_call(self.r, self.typed, tr, args.first().copied()) => {
-                AV::Int(Iv { lo: Some(0), hi: None })
+            Some(ValueRef::Method(tr, idx)) => {
+                if is_builtin_len_call(self.r, self.typed, tr, all_args.first().copied()) {
+                    if let Some(arg0) = all_args.first() {
+                        match &unwrap_trivial(arg0).kind {
+                            ExprKind::Array(xs) => return AV::Int(Iv::konst(xs.len() as i64)),
+                            ExprKind::Str(s) => return AV::Int(Iv::konst(s.len() as i64)),
+                            _ => {}
+                        }
+                    }
+                    return AV::Int(Iv { lo: Some(0), hi: None });
+                }
+                let ti = self.r.trait_(tr);
+                if ti.name == "Index"
+                    && self.r.modules[ti.module].is_std()
+                    && ti.methods.get(idx as usize).is_some_and(|m| m.name == "index")
+                    && all_args.len() == 2
+                {
+                    let base_ty = self.typed.expr_types.get(&all_args[0].id).map(|t| self.typed.subst.zonk(t));
+                    self.check_index_obligation(e.span, all_args[0], base_ty, all_args[1], &vals[1], env);
+                }
+                self.trap = true;
+                AV::Top
             }
             Some(ValueRef::Def(d)) if matches!(self.r.def(d).kind, DefKind::Fn) => {
+                if let Some(dec) = self.cur_decreases.clone() {
+                    if dec.def == Some(d) {
+                        self.check_total_decreases_call(e.span, &dec, &all_args, env);
+                    }
+                }
                 let Some(f) = self.r.fn_decl(d) else {
                     self.trap = true;
                     return AV::Top;
@@ -2132,7 +3980,27 @@ impl<'r> Prover<'r> {
                     self.trap = true;
                     return AV::Top;
                 }
-                self.check_call_site(e, f, self.r.def(d).source, &vals);
+                self.check_call_site(e, f, self.r.def(d).source, &all_args, &vals, env);
+                if self.r.def(d).is_std && self.r.def(d).name == "floor_div" && all_args.len() == 2 {
+                    self.record_div_expr_bounds(e, all_args[0], all_args[1], true, env);
+                }
+                if self.r.def(d).is_std
+                    && matches!(
+                        self.r.def(d).name.as_str(),
+                        "dict::len"
+                            | "sorted_dict::len"
+                            | "set::len"
+                            | "list::len"
+                            | "range::len"
+                            | "dict__len"
+                            | "sorted_dict__len"
+                            | "set__len"
+                            | "list__len"
+                            | "range__len"
+                    )
+                {
+                    return AV::Int(Iv { lo: Some(0), hi: None });
+                }
                 let (v, body_traps) = self.summary(d);
                 if body_traps {
                     self.trap = true;
@@ -2152,21 +4020,108 @@ impl<'r> Prover<'r> {
     /// report a certain violation (during the main walk) and record that the
     /// call may trap unless every precondition is known to hold. A callee
     /// with postconditions may trap on them too.
-    fn check_call_site(&mut self, e: &Expr, f: &FnDecl, callee_source: SourceId, vals: &[AV]) {
+    fn check_call_site(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
         if self.checking.contains(&f.id) || self.checking.len() > 16 {
             self.trap = true;
             return;
         }
         self.checking.push(f.id);
-        self.check_call_site_inner(e, f, callee_source, vals);
+        self.check_call_site_inner(e, f, callee_source, args, vals, caller_env);
         self.checking.pop();
     }
 
-    fn check_call_site_inner(&mut self, e: &Expr, f: &FnDecl, callee_source: SourceId, vals: &[AV]) {
+    fn check_call_site_inner(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
         let mut callee_env = Env::new();
         for (p, v) in f.params.iter().zip(vals) {
             callee_env.insert(p.id, v.clone());
         }
+        // Transfer symbolic relational, length, non-zero, and membership facts
+        // from the caller's arguments to the callee's parameters.
+        let arg_lins: Vec<Option<(Atom, i128)>> = args
+            .iter()
+            .map(|a| self.eval_linear(a, caller_env).and_then(Linear::as_atom_offset))
+            .collect();
+        let arg_locals: Vec<Option<NodeId>> = args.iter().map(|a| self.local(a)).collect();
+        for (j, p) in f.params.iter().enumerate() {
+            let arg = unwrap_trivial(args[j]);
+            if self.prove_neq_zero(arg, &vals[j], caller_env) {
+                callee_env.add_neq_zero(Atom::Local(p.id));
+            }
+            if let Some((u, c)) = arg_lins[j] {
+                if let Some(w) = caller_env.diff_ub(Atom::Zero, u) {
+                    // `0 - u <= w` => `0 - (u + c) <= w - c`.
+                    callee_env.add_edge(Atom::Zero, Atom::Local(p.id), w.saturating_sub(c));
+                }
+                if let Some(w) = caller_env.diff_ub(u, Atom::Zero) {
+                    // `u - 0 <= w` => `(u + c) - 0 <= w + c`.
+                    callee_env.add_edge(Atom::Local(p.id), Atom::Zero, w.saturating_add(c));
+                }
+            }
+            if let Some(aid) = arg_locals[j] {
+                if let Some(w) = caller_env.diff_ub(Atom::Zero, Atom::Len(aid)) {
+                    callee_env.add_edge(Atom::Zero, Atom::Len(p.id), w);
+                }
+                if let Some(w) = caller_env.diff_ub(Atom::Len(aid), Atom::Zero) {
+                    callee_env.add_edge(Atom::Len(p.id), Atom::Zero, w);
+                }
+                if caller_env.is_neq_zero(Atom::Len(aid)) {
+                    callee_env.add_neq_zero(Atom::Len(p.id));
+                }
+                for (cid, ka) in &caller_env.has_key {
+                    if *cid == aid && !matches!(ka, KeyAtom::Local(_)) {
+                        callee_env.add_has_key(p.id, ka.clone());
+                    }
+                }
+            } else if let ExprKind::Array(elems) = &arg.kind {
+                callee_env.add_eq(Atom::Len(p.id), Atom::Zero, elems.len() as i128);
+            } else if let ExprKind::Dict(entries) = &arg.kind {
+                for (ek, _) in entries {
+                    if let Some(ka) = self.key_atom(ek) {
+                        if !matches!(ka, KeyAtom::Local(_)) {
+                            callee_env.add_has_key(p.id, ka);
+                        }
+                    }
+                }
+            }
+        }
+        // Pairwise relations between arguments `(j, k)`.
+        for j in 0..f.params.len() {
+            for k in 0..f.params.len() {
+                if j == k {
+                    continue;
+                }
+                let pj = f.params[j].id;
+                let pk = f.params[k].id;
+                if let (Some((uj, cj)), Some((uk, ck))) = (arg_lins[j], arg_lins[k]) {
+                    if let Some(w) = caller_env.diff_ub(uj, uk) {
+                        // `(uj + cj) - (uk + ck) <= w + cj - ck`.
+                        callee_env.add_edge(Atom::Local(pj), Atom::Local(pk), w.saturating_add(cj - ck));
+                    }
+                }
+                if let (Some((uj, cj)), Some(ak)) = (arg_lins[j], arg_locals[k]) {
+                    if let Some(w) = caller_env.diff_ub(uj, Atom::Len(ak)) {
+                        callee_env.add_edge(Atom::Local(pj), Atom::Len(pk), w.saturating_add(cj));
+                    }
+                    if let Some(w) = caller_env.diff_ub(Atom::Len(ak), uj) {
+                        callee_env.add_edge(Atom::Len(pk), Atom::Local(pj), w.saturating_sub(cj));
+                    }
+                }
+                if let (Some(aj), Some(ak)) = (arg_locals[j], arg_locals[k]) {
+                    if let Some(w) = caller_env.diff_ub(Atom::Len(aj), Atom::Len(ak)) {
+                        callee_env.add_edge(Atom::Len(pj), Atom::Len(pk), w);
+                    }
+                    if caller_env.has_membership(aj, &KeyAtom::Local(ak)) {
+                        callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                    }
+                }
+                if let (Some(aj), Some(ka)) = (arg_locals[j], self.key_atom(args[k])) {
+                    if caller_env.has_membership(aj, &ka) {
+                        callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                    }
+                }
+            }
+        }
+
         for c in &f.contracts {
             match c.kind {
                 ContractKind::Ensures => {
@@ -2183,7 +4138,9 @@ impl<'r> Prover<'r> {
                 ContractKind::Requires => {}
             }
             let quiet = std::mem::replace(&mut self.report_calls, false);
+            let outer_total = std::mem::replace(&mut self.in_total, false);
             let (v, may_trap) = self.eval_cond(&c.expr, &mut callee_env.clone());
+            self.in_total = outer_total;
             self.report_calls = quiet;
             if may_trap || v != AV::Bool(Some(true)) {
                 self.trap = true;
@@ -2202,6 +4159,24 @@ impl<'r> Prover<'r> {
                     .with_note(format!(
                         "Precondition `requires {}` is declared on `{}` at {} (bytes {}..{}); the caller is to blame.",
                         cond, f.name, callee_loc, c.span.start, c.span.end
+                    ));
+                    self.diags.push(d);
+                } else if self.in_total && v != AV::Bool(Some(true)) {
+                    let cond = crate::fmt::expr_to_string(&c.expr);
+                    let callee_loc = format_loc(self.sources, callee_source, c.span);
+                    let d = Diagnostic::error(
+                        "E_TOTAL_OBLIGATION",
+                        self.source,
+                        e.span,
+                        format!(
+                            "Cannot prove precondition `requires {}` of `{}` inside `total fn {}`.",
+                            cond, f.name, self.cur_fn_name
+                        ),
+                    )
+                    .with_hint("Add a guard (`if ... { ... }`), lift the precondition into `requires`, or drop `total`.")
+                    .with_note(format!(
+                        "Precondition `requires {}` is declared on `{}` at {}.",
+                        cond, f.name, callee_loc
                     ));
                     self.diags.push(d);
                 }
@@ -2389,8 +4364,9 @@ fn flip(op: BinOp) -> BinOp {
     }
 }
 
-/// Interval of `x` such that `x op b` for some value of `b`.
-fn refine(op: BinOp, b: Iv) -> Option<Iv> {
+/// Interval of `x` such that `x op b` for some value of `b`, also tightening
+/// endpoints for `x != k` when `cur` touches `k`.
+fn refine_with_cur(op: BinOp, cur: Iv, b: Iv) -> Option<Iv> {
     let dec = |v: Option<i64>| v.and_then(|x| x.checked_sub(1));
     let inc = |v: Option<i64>| v.and_then(|x| x.checked_add(1));
     match op {
@@ -2399,6 +4375,18 @@ fn refine(op: BinOp, b: Iv) -> Option<Iv> {
         BinOp::Gt => Some(Iv { lo: inc(b.lo), hi: None }),
         BinOp::Ge => Some(Iv { lo: b.lo, hi: None }),
         BinOp::Eq => Some(b),
+        BinOp::Ne => {
+            if b.lo.is_some() && b.lo == b.hi {
+                let k = b.lo.unwrap();
+                if cur.lo == Some(k) {
+                    return Some(Iv { lo: k.checked_add(1), hi: None });
+                }
+                if cur.hi == Some(k) {
+                    return Some(Iv { lo: None, hi: k.checked_sub(1) });
+                }
+            }
+            None
+        }
         _ => None,
     }
 }

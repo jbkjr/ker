@@ -212,6 +212,7 @@ pub trait Index[c] {
   type Key
   type Val
   total fn index(self: c, k: Key) -> Val
+  total fn has(self: c, k: Key) -> Bool
 }
 
 /// `c[k] = v`: a copy of `c` with the entry at `k` replaced.
@@ -570,7 +571,9 @@ total fn float__ieee_ge(a: Float, b: Float) -> Bool {
 // Python: `-1 % 5 == 4`, `1 % -5 == -4`, `floor_div(1, -5) == -1`.
 
 /// Division rounding toward negative infinity; traps on zero.
-pub total fn floor_div(a: Int, b: Int) -> Int {
+pub total fn floor_div(a: Int, b: Int) -> Int
+  requires b != 0
+{
   let q = int::quot(a, b)
   let r = int::rem(a, b)
   if r != 0 and (r < 0) != (b < 0) { q - 1 } else { q }
@@ -776,7 +779,9 @@ pub total fn to_array(xs: Array[a]) -> Array[a] {
 }
 
 /// The last element; traps on an empty array (`xs[-1]` in Python).
-pub total fn last(xs: Array[a]) -> a {
+pub total fn last(xs: Array[a]) -> a
+  requires len(xs) > 0
+{
   xs[len(xs) - 1]
 }
 
@@ -851,6 +856,10 @@ total fn dict__get_or(d: Dict[k, v], key: k, default: v) -> v where Ord[k] {
 total fn dict__contains(d: Dict[k, v], key: k) -> Bool where Ord[k] {
   let DictRepr(es) = d
   dict_index_from(es, key, 0) >= 0
+}
+
+total fn dict__has(d: Dict[k, v], key: k) -> Bool where Ord[k] {
+  dict__contains(d, key)
 }
 
 total fn dict__remove(d: Dict[k, v], key: k) -> Dict[k, v] where Ord[k] {
@@ -1026,6 +1035,10 @@ total fn sorted_dict__contains(d: SortedDict[k, v], key: k) -> Bool where Ord[k]
   found
 }
 
+total fn sorted_dict__has(d: SortedDict[k, v], key: k) -> Bool where Ord[k] {
+  sorted_dict__contains(d, key)
+}
+
 total fn sorted_dict__from_array(es: Array[(k, v)]) -> SortedDict[k, v] where Ord[k] {
   fold(es, SortedDictRepr([]), fn(d, e) {
     let (key, val) = e
@@ -1130,6 +1143,25 @@ total fn array__unique(xs: Array[a]) -> Array[a] where Ord[a] {
   let (out, _) = fold(xs, ([], set__empty()), fn(acc, x) {
     let (kept, seen) = acc
     if set__contains(seen, x) { acc } else { (push(kept, x), set__insert(seen, x)) }
+  })
+  out
+}
+
+/// Whether `k` is a valid index of `xs` (`0 <= k and k < len(xs)`).
+total fn array__has(xs: Array[a], k: Int) -> Bool {
+  0 <= k and k < len(xs)
+}
+
+/// The valid indices of `xs` as a lazy range `0 .. len(xs)`.
+total fn array__indices(xs: Array[a]) -> Range {
+  range(0, len(xs))
+}
+
+/// Pairs `(i, xs[i])` for every element of `xs`.
+total fn array__enumerate(xs: Array[a]) -> Array[(Int, a)] {
+  let (out, _) = fold(xs, ([], 0), fn(acc, x) {
+    let (pairs, i) = acc
+    (push(pairs, (i, x)), i + 1)
   })
   out
 }

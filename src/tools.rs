@@ -97,6 +97,10 @@ pub struct AuditEntry {
     /// True if the definition may trap (overflow, indexing, contracts, `assert`,
     /// unknown callees, etc.); false only for trivially trap-free pure code.
     pub may_trap: bool,
+    /// True if the definition (or any transitive callee) performs checked
+    /// integer arithmetic that can overflow (`+`, `-`, `*`, unary `-`,
+    /// signed `int::quot`/`floor_div`, `to_int`).
+    pub may_overflow: bool,
     /// True if this definition or any transitive callee calls `debug_trace`.
     pub debug_trace: bool,
     /// All leaf operations reachable from this definition (both direct and via
@@ -375,12 +379,16 @@ fn propagate_reverse(r: &Resolved, set: &mut HashSet<DefId>) {
 }
 
 /// Definitions that rely (directly or transitively) on a runtime-checked
-/// `decreases` measure for termination.
+/// `decreases` measure for termination. `total fn` proves `decreases`
+/// statically and is never reported as `guarded`.
 fn compute_guarded_defs(r: &Resolved) -> HashSet<DefId> {
     let mut set = HashSet::new();
     for d in &r.defs {
+        if d.is_std {
+            continue;
+        }
         if let Some(f) = r.fn_decl(d.id) {
-            if f.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+            if !f.is_total && f.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
                 set.insert(d.id);
                 continue;
             }
@@ -389,7 +397,7 @@ fn compute_guarded_defs(r: &Resolved) -> HashSet<DefId> {
                 if let ExprKind::Block(b) = &e.kind {
                     for s in &b.stmts {
                         if let Stmt::Fn(lf) = s {
-                            if lf.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
+                            if !lf.is_total && lf.contracts.iter().any(|c| c.kind == ContractKind::Decreases) {
                                 local_dec = true;
                             }
                         }
@@ -402,6 +410,7 @@ fn compute_guarded_defs(r: &Resolved) -> HashSet<DefId> {
         }
     }
     propagate_reverse(r, &mut set);
+    set.retain(|d| !r.fn_decl(*d).is_some_and(|f| f.is_total));
     set
 }
 
@@ -715,7 +724,13 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
                                 traps = true;
                             }
                         }
-                        Some(Res::Value(ValueRef::Method(tr, _))) if crate::contracts::is_builtin_len_call(r, &c.typed, *tr, args.first().copied()) => {}
+                        Some(Res::Value(ValueRef::Method(tr, _)))
+                            if crate::contracts::is_builtin_len_call(r, &c.typed, *tr, args.first().copied())
+                                || (r.trait_(*tr).name == "Wrapping"
+                                    && r.modules[r.trait_(*tr).module].is_std()
+                                    && args.first().and_then(|a| c.typed.expr_types.get(&a.id)).is_some_and(|t| {
+                                        matches!(c.typed.subst.zonk(t), Ty::Con(con, _) if con.is_integer())
+                                    })) => {}
                         _ => {
                             if r.dispatch_uses.get(&callee.id).is_none_or(|u| u.direct.is_none()) {
                                 traps = true;
@@ -746,6 +761,138 @@ fn compute_may_trap_defs(c: &Checked) -> HashSet<DefId> {
         let mut changed = false;
         for d in &r.defs {
             if set.contains(&d.id) || is_std_compare_wrapper(d.id) {
+                continue;
+            }
+            let via_graph = g.deps(d.id).iter().any(|dep| set.contains(dep));
+            let via_extra = extra_deps.get(&d.id).is_some_and(|ds| ds.iter().any(|dep| set.contains(dep)));
+            if via_graph || via_extra {
+                set.insert(d.id);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    set
+}
+
+/// Definitions that directly or transitively perform checked integer arithmetic
+/// that can overflow (`+`, `-`, `*`, unary `-`, signed `int::quot`/`floor_div`,
+/// `to_int`).
+fn compute_may_overflow_defs(c: &Checked) -> HashSet<DefId> {
+    let r = &c.resolved;
+    let mut set = HashSet::new();
+    let mut extra_deps: HashMap<DefId, Vec<DefId>> = HashMap::new();
+    let is_int_or_poly = |ty: &Ty| match c.typed.subst.zonk(ty) {
+        Ty::Con(con, _) => con.is_integer(),
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
+        _ => false,
+    };
+    let is_signed_int_or_poly = |ty: &Ty| match c.typed.subst.zonk(ty) {
+        Ty::Con(con, _) => con.is_integer() && !con.is_unsigned(),
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
+        _ => false,
+    };
+    let check_block = |b: &Block, deps: &mut Vec<DefId>| -> bool {
+        let mut ov = false;
+        let scan_stmts = |blk: &Block, ov: &mut bool| {
+            for s in &blk.stmts {
+                if let Stmt::Assign { op: Some(aop), value, .. } = s {
+                    if matches!(aop, AssignOp::Add | AssignOp::Sub | AssignOp::Mul) {
+                        if c.typed.expr_types.get(&value.id).is_some_and(&is_int_or_poly) {
+                            *ov = true;
+                        }
+                    }
+                }
+            }
+        };
+        scan_stmts(b, &mut ov);
+        crate::totality::visit_block(b, &mut |e| match &e.kind {
+            ExprKind::Block(inner) => scan_stmts(inner, &mut ov),
+            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) => {
+                if c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
+                    ov = true;
+                }
+            }
+            ExprKind::Unary(UnOp::Neg, _) => {
+                if c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
+                    ov = true;
+                }
+            }
+            ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) => {
+                let Some((callee, _)) = e.call_parts() else { return };
+                if let Some(dc) = c.typed.dot_calls.get(&e.id) {
+                    match dc {
+                        crate::infer::DotCall::Fn(ValueRef::Builtin(b)) => {
+                            let bi = &r.builtins[b.index()];
+                            if (bi.module == Some("int") && bi.name == "quot")
+                                || (bi.module.is_none() && matches!(bi.name, "to_int" | "floor_div"))
+                            {
+                                ov = true;
+                            }
+                        }
+                        crate::infer::DotCall::Fn(ValueRef::Def(cd)) => {
+                            deps.push(*cd);
+                        }
+                        crate::infer::DotCall::Method(tr, _) => {
+                            let tn = r.trait_(*tr).name.as_str();
+                            if matches!(tn, "Add" | "Sub" | "Mul") && c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
+                                ov = true;
+                            } else if tn == "Neg" && c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
+                                ov = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match r.res.get(&callee.id) {
+                    Some(Res::Value(ValueRef::Builtin(b))) => {
+                        let bi = &r.builtins[b.index()];
+                        if (bi.module == Some("int") && bi.name == "quot")
+                            || (bi.module.is_none() && matches!(bi.name, "to_int" | "floor_div"))
+                        {
+                            ov = true;
+                        }
+                    }
+                    Some(Res::Value(ValueRef::Method(tr, _))) => {
+                        let tn = r.trait_(*tr).name.as_str();
+                        if matches!(tn, "Add" | "Sub" | "Mul") && c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
+                            ov = true;
+                        } else if tn == "Neg" && c.typed.expr_types.get(&e.id).is_some_and(&is_signed_int_or_poly) {
+                            ov = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        });
+        ov
+    };
+    for d in &r.defs {
+        if d.is_std {
+            if matches!(d.name.as_str(), "floor_div" | "abs" | "sum" | "range::len" | "range__len") {
+                set.insert(d.id);
+            }
+            continue;
+        }
+        if let Some(f) = r.fn_decl(d.id) {
+            let mut deps = Vec::new();
+            if check_block(&f.body, &mut deps) {
+                set.insert(d.id);
+            }
+            if !deps.is_empty() {
+                extra_deps.insert(d.id, deps);
+            }
+        }
+    }
+    let g = r.graph_with_dispatch();
+    loop {
+        let mut changed = false;
+        for d in &r.defs {
+            if d.is_std || set.contains(&d.id) {
                 continue;
             }
             let via_graph = g.deps(d.id).iter().any(|dep| set.contains(dep));
@@ -823,6 +970,7 @@ pub fn audit(c: &Checked) -> Audit {
     let guarded_defs = compute_guarded_defs(r);
     let debug_trace_defs = compute_debug_trace_defs(r);
     let may_trap_defs = compute_may_trap_defs(c);
+    let may_overflow_defs = compute_may_overflow_defs(c);
     let mut entries = Vec::new();
     for d in user_defs(c) {
         if !is_fn(r, d) {
@@ -857,6 +1005,7 @@ pub fn audit(c: &Checked) -> Audit {
             latent_provenance,
             termination,
             may_trap: may_trap_defs.contains(&d),
+            may_overflow: may_overflow_defs.contains(&d),
             debug_trace: debug_trace_defs.contains(&d),
             leaf_sinks: sinks,
             intercepts_host: host_intercepts,
@@ -922,7 +1071,11 @@ impl Audit {
             };
             out.push_str(&format!("  {:width$}  {}\n", e.name, caps, width = width));
             let dt = if e.debug_trace { ", debug_trace: true" } else { "" };
-            out.push_str(&format!("  {:width$}    termination: {}, may_trap: {}{}\n", "", e.termination, e.may_trap, dt, width = width));
+            out.push_str(&format!(
+                "  {:width$}    termination: {}, may_trap: {}, may_overflow: {}{}\n",
+                "", e.termination, e.may_trap, e.may_overflow, dt,
+                width = width
+            ));
             if !e.leaf_sinks.is_empty() {
                 out.push_str(&format!("  {:width$}    leaf sinks: {}\n", "", e.leaf_sinks.join(", "), width = width));
             }
@@ -965,6 +1118,7 @@ impl Audit {
                                 .with("latent_provenance", provenance_json(&e.latent_provenance))
                                 .with("termination", e.termination.as_str())
                                 .with("may_trap", e.may_trap)
+                                .with("may_overflow", e.may_overflow)
                                 .with("debug_trace", e.debug_trace)
                                 .with("leaf_sinks", e.leaf_sinks.clone())
                                 .with("intercepts_host", e.intercepts_host.clone())
