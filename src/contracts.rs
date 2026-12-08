@@ -293,6 +293,12 @@ struct Env {
     /// Collection membership `(coll_local, key)` known to hold.
     has_key: HashSet<(NodeId, KeyAtom)>,
     journal: Vec<EnvUndo>,
+    /// Every outer local the walk has seen written (an assignment, a call
+    /// that may write a captured `var`, a `with` or handler crossing), in
+    /// order. Never undone: [`Prover::eval_tracked`] slices it to learn
+    /// which locals evaluating a condition may have changed. Merge points
+    /// that merely re-invalidate (joins after branches) do not log.
+    mutations: Vec<NodeId>,
 }
 
 impl Env {
@@ -619,6 +625,21 @@ struct Prover<'r> {
     /// Functions whose preconditions are being evaluated (a contract that
     /// reaches its own function is rejected elsewhere; here it is unknown).
     checking: Vec<NodeId>,
+    /// Locals a condition being assumed may have changed while it was
+    /// evaluated (Fable H1): `assume` derives no fact from a comparison or
+    /// membership test that mentions one, since re-reading it in the
+    /// post-condition environment would describe the new value, not the
+    /// one the test saw.
+    stale: HashSet<NodeId>,
+    /// Fable H2: whether a non-`total` function's body may trap on an
+    /// unproved domain obligation (see [`Prover::domain_traps`]), by its
+    /// declaration.
+    domain_cache: HashMap<NodeId, bool>,
+    /// Functions whose bodies are being probed for domain traps.
+    domain_probing: Vec<NodeId>,
+    /// A probe reached a function already being probed: its result is
+    /// provisional and is not cached.
+    domain_cycle: bool,
 }
 
 pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<ContractReport>, Vec<Diagnostic>) {
@@ -651,6 +672,10 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         diverged: false,
         local_fns,
         checking: Vec::new(),
+        stale: HashSet::new(),
+        domain_cache: HashMap::new(),
+        domain_probing: Vec::new(),
+        domain_cycle: false,
     };
     let mut reports = Vec::new();
     for d in &r.defs {
@@ -1790,6 +1815,7 @@ impl<'r> Prover<'r> {
             .filter(|id| env.get(id).is_some())
             .collect();
         for id in live {
+            env.mutations.push(id);
             env.invalidate_var_full(id);
         }
     }
@@ -1991,6 +2017,146 @@ impl<'r> Prover<'r> {
         }
     }
 
+    /// Fable H2: whether running non-`total` `f` may trap on a *domain*
+    /// obligation it does not prove: an index or key, a divisor, a callee's
+    /// `requires`, an `assert`, or a call to another such function (Int
+    /// overflow is not a domain obligation). The body is walked exactly as
+    /// a `total fn` body would be, and any `E_TOTAL_OBLIGATION` it raises
+    /// is the answer; those diagnostics are then discarded.
+    fn domain_traps(&mut self, f: &'r FnDecl, source: SourceId) -> bool {
+        if let Some(&b) = self.domain_cache.get(&f.id) {
+            return b;
+        }
+        if self.domain_probing.contains(&f.id) {
+            // Recursion adds no obligation site the probe in progress
+            // won't see; the answer is just not final yet.
+            self.domain_cycle = true;
+            return false;
+        }
+        if self.domain_probing.len() > 16 {
+            return true;
+        }
+        self.domain_probing.push(f.id);
+        let outer_cycle = std::mem::replace(&mut self.domain_cycle, false);
+        let n_diags = self.diags.len();
+        let outer_report = std::mem::replace(&mut self.report_calls, true);
+        let outer_total = std::mem::replace(&mut self.in_total, true);
+        let outer_name = std::mem::replace(&mut self.cur_fn_name, f.name.clone());
+        let outer_dec = self.cur_decreases.take();
+        let outer_dec_ok = std::mem::replace(&mut self.decreases_all_proved, true);
+        let outer_source = std::mem::replace(&mut self.source, source);
+        let outer_trap = std::mem::replace(&mut self.trap, false);
+        let outer_stale = std::mem::take(&mut self.stale);
+        let outer_checking = std::mem::take(&mut self.checking);
+        let mut env = Env::new();
+        for prm in &f.params {
+            env.insert(prm.id, AV::Top);
+        }
+        for c in &f.contracts {
+            if c.kind == ContractKind::Requires {
+                self.assume(&c.expr, true, &mut env);
+            }
+        }
+        self.eval_fn_body(&f.body, &mut env);
+        let traps = self.diags[n_diags..].iter().any(|d| d.code == "E_TOTAL_OBLIGATION");
+        self.diags.truncate(n_diags);
+        self.report_calls = outer_report;
+        self.in_total = outer_total;
+        self.cur_fn_name = outer_name;
+        self.cur_decreases = outer_dec;
+        self.decreases_all_proved = outer_dec_ok;
+        self.source = outer_source;
+        self.trap = outer_trap;
+        self.stale = outer_stale;
+        self.checking = outer_checking;
+        self.domain_probing.pop();
+        let cycle = std::mem::replace(&mut self.domain_cycle, outer_cycle);
+        if traps || !cycle || self.domain_probing.is_empty() {
+            self.domain_cache.insert(f.id, traps);
+        } else {
+            self.domain_cycle = true;
+        }
+        traps
+    }
+
+    /// Fable H2: inside a `total fn`, a call to non-`total` `f` whose body
+    /// may trap on an unproved domain obligation.
+    fn check_total_callee(&mut self, span: Span, f: &'r FnDecl, source: SourceId) {
+        if !(self.report_calls && self.in_total) || f.is_total || !self.domain_traps(f, source) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!(
+                    "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is not `total` and has an unproved domain obligation (an index, key, divisor, precondition or `assert`).",
+                    f.name, self.cur_fn_name, f.name
+                ),
+            )
+            .with_hint(format!("Mark `{}` as `total fn` so its preconditions are checked statically, or guard the domain condition directly.", f.name)),
+        );
+    }
+
+    /// Fable M2: an `assert` inside a `total fn` must be proved statically.
+    fn check_total_assert(&mut self, span: Span, cond: &Expr, v: &AV) {
+        if !(self.report_calls && self.in_total) || *v == AV::Bool(Some(true)) {
+            return;
+        }
+        let c_s = crate::fmt::expr_to_string(cond);
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!("Cannot prove `assert {c_s}` inside `total fn {}`: a `total fn` may not trap on unproved assertions.", self.cur_fn_name),
+            )
+            .with_hint("Lift the condition into `requires`, handle it with `if`, or remove `total`."),
+        );
+    }
+
+    /// Evaluate `e`, also returning every outer local the evaluation may
+    /// have mutated (assignments in a block, calls that may write a
+    /// captured `var`, ...).
+    fn eval_tracked(&mut self, e: &'r Expr, env: &mut Env) -> (AV, HashSet<NodeId>) {
+        let start = env.mutations.len();
+        let v = self.eval(e, env);
+        let mutated = env.mutations[start..].iter().copied().collect();
+        (v, mutated)
+    }
+
+    /// [`Prover::assume`] for a condition whose evaluation mutated
+    /// `mutated` (from [`Prover::eval_tracked`]): facts that mention a
+    /// mutated local are not derived, since they would be stale.
+    fn assume_guarded(&mut self, cond: &'r Expr, truth: bool, env: &mut Env, mutated: &HashSet<NodeId>) {
+        if mutated.is_empty() {
+            return self.assume(cond, truth, env);
+        }
+        let mut stale = self.stale.clone();
+        stale.extend(mutated.iter().copied());
+        let outer = std::mem::replace(&mut self.stale, stale);
+        self.assume(cond, truth, env);
+        self.stale = outer;
+    }
+
+    /// Whether `e` reads a local in `self.stale` (conservatively true for
+    /// anything containing a block or lambda body).
+    fn mentions_stale(&self, e: &Expr) -> bool {
+        if self.stale.is_empty() {
+            return false;
+        }
+        if self.local(e).is_some_and(|id| self.stale.contains(&id)) {
+            return true;
+        }
+        let mut hit = false;
+        crate::totality::for_each_child(e, &mut |c| match c {
+            Child::Expr(x) => hit = hit || self.mentions_stale(x),
+            Child::Block(_) => hit = true,
+        });
+        hit
+    }
+
     /// Evaluate a contract condition: its abstract value and whether
     /// evaluating it may trap.
     fn eval_cond(&mut self, e: &'r Expr, env: &mut Env) -> (AV, bool) {
@@ -2073,6 +2239,9 @@ impl<'r> Prover<'r> {
                         return;
                     }
                 }
+                if self.mentions_stale(a) || self.mentions_stale(b) {
+                    return;
+                }
                 let quiet = self.report_calls;
                 self.report_calls = false;
                 let m = env.mark();
@@ -2097,7 +2266,7 @@ impl<'r> Prover<'r> {
                 self.assume_relational(op, a, b, env);
             }
             _ => {
-                if truth {
+                if truth && !self.mentions_stale(cond) {
                     if let Some((coll, key, is_array_has)) = self.membership_call(cond) {
                         if let Some(cid) = self.local(coll) {
                             if let Some(ka) = self.key_atom(key) {
@@ -3130,6 +3299,7 @@ impl<'r> Prover<'r> {
                     if let Some(wc) = self.r.with_crossings.get(&expr.id) {
                         for &v in &wc.vars {
                             if env2.get(&v).is_some() {
+                                env2.mutations.push(v);
                                 env2.invalidate_var_full(v);
                                 with_vars.push(v);
                             }
@@ -3191,6 +3361,7 @@ impl<'r> Prover<'r> {
                         }
                     }
                     if let Some(base) = root_base {
+                        env2.mutations.push(base);
                         if op.is_none() && target.segs.is_empty() {
                             // Whole reassignment: handle `xs = xs.push(v)` / `d = d.insert(k, v)` cleanly.
                             let push_self = self.array_push_target(value).and_then(|a| self.local(a)) == Some(base);
@@ -3283,11 +3454,13 @@ impl<'r> Prover<'r> {
                 }
                 Stmt::Expr(x) => {
                     if let ExprKind::Assert(c) = &x.kind {
-                        if self.eval(c, env2) != AV::Bool(Some(true)) {
+                        let (cv, c_mut) = self.eval_tracked(c, env2);
+                        self.check_total_assert(x.span, c, &cv);
+                        if cv != AV::Bool(Some(true)) {
                             self.trap = true;
                         }
                         if !self.diverged {
-                            self.assume(c, true, env2);
+                            self.assume_guarded(c, true, env2, &c_mut);
                         }
                     } else {
                         self.eval(x, env2);
@@ -3356,55 +3529,7 @@ impl<'r> Prover<'r> {
             }
             ExprKind::Binary(op, a, b) => {
                 match op {
-                    BinOp::And | BinOp::Or => {
-                        let x = self.eval(a, env);
-                        if self.diverged {
-                            return AV::Top;
-                        }
-                        let mut b_mut = HashSet::new();
-                        collect_assigned_vars_expr(self.r, b, &mut b_mut);
-                        let outer_mut: Vec<NodeId> = b_mut.into_iter().filter(|id| env.get(id).is_some()).collect();
-                        let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                        let m = env.mark();
-                        self.assume(a, *op == BinOp::And, env);
-                        // `b` runs only when `a` does not decide the result.
-                        let skipped = x == AV::Bool(Some(*op == BinOp::Or));
-                        let guaranteed = x == AV::Bool(Some(*op == BinOp::And));
-                        let before_trap = self.trap;
-                        let before_ret = if skipped { Some(self.returned.clone()) } else { None };
-                        let y = self.eval(b, env);
-                        let b_div = self.diverged;
-                        let post_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                        env.undo(m);
-                        if skipped {
-                            self.trap = before_trap;
-                            self.diverged = false;
-                            if let Some(r) = before_ret {
-                                self.returned = r;
-                            }
-                        } else if guaranteed {
-                            self.diverged = b_div;
-                            if !b_div {
-                                for (id, v) in post_mut {
-                                    env.invalidate_var_full(id);
-                                    env.insert(id, v);
-                                }
-                            }
-                        } else {
-                            self.diverged = false;
-                            for ((id, pre), (_, post)) in pre_mut.into_iter().zip(post_mut) {
-                                env.invalidate_var_full(id);
-                                env.insert(id, pre.join(post));
-                            }
-                        }
-                        return match (op, x, y) {
-                            (BinOp::And, AV::Bool(Some(false)), _) | (BinOp::And, _, AV::Bool(Some(false))) => AV::Bool(Some(false)),
-                            (BinOp::And, AV::Bool(Some(true)), AV::Bool(Some(true))) => AV::Bool(Some(true)),
-                            (BinOp::Or, AV::Bool(Some(true)), _) | (BinOp::Or, _, AV::Bool(Some(true))) => AV::Bool(Some(true)),
-                            (BinOp::Or, AV::Bool(Some(false)), AV::Bool(Some(false))) => AV::Bool(Some(false)),
-                            _ => AV::Bool(None),
-                        };
-                    }
+                    BinOp::And | BinOp::Or => return self.eval_short_circuit(op, a, b, env),
                     _ => {}
                 }
                 let x = self.eval(a, env);
@@ -3455,205 +3580,8 @@ impl<'r> Prover<'r> {
                     _ => AV::Top,
                 }
             }
-            ExprKind::If(c, then, els) => {
-                let cv = self.eval(c, env);
-                if self.diverged {
-                    return AV::Top;
-                }
-                let mut mutated = HashSet::new();
-                collect_assigned_vars_block(self.r, then, &mut mutated);
-                if let Some(x) = els {
-                    collect_assigned_vars_expr(self.r, x, &mut mutated);
-                }
-                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
-                let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                let run_then = |p: &mut Self, env: &mut Env| -> (AV, bool, Vec<(NodeId, AV)>) {
-                    let m = env.mark();
-                    p.diverged = false;
-                    p.assume(c, true, env);
-                    let v = p.eval_block(then, env);
-                    let div = p.diverged;
-                    let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                    env.undo(m);
-                    (v, div, after)
-                };
-                let run_else = |p: &mut Self, env: &mut Env, x: &'r Expr| -> (AV, bool, Vec<(NodeId, AV)>) {
-                    let m = env.mark();
-                    p.diverged = false;
-                    p.assume(c, false, env);
-                    let v = p.eval(x, env);
-                    let div = p.diverged;
-                    let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                    env.undo(m);
-                    (v, div, after)
-                };
-                match cv {
-                    AV::Bool(Some(true)) => {
-                        let (v, div, after) = run_then(self, env);
-                        self.diverged = div;
-                        if !div {
-                            for (id, val) in after {
-                                env.invalidate_var_full(id);
-                                env.insert(id, val);
-                            }
-                        }
-                        v
-                    }
-                    AV::Bool(Some(false)) => match els {
-                        Some(x) => {
-                            let (v, div, after) = run_else(self, env, x);
-                            self.diverged = div;
-                            if !div {
-                                for (id, val) in after {
-                                    env.invalidate_var_full(id);
-                                    env.insert(id, val);
-                                }
-                            }
-                            v
-                        }
-                        None => {
-                            self.diverged = false;
-                            AV::Top
-                        }
-                    },
-                    _ => {
-                        let (a, then_div, then_after) = run_then(self, env);
-                        let (b, else_div, else_after) = match els {
-                            Some(x) => run_else(self, env, x),
-                            None => (AV::Top, false, pre_mut),
-                        };
-                        match (then_div, else_div) {
-                            (true, true) => {
-                                self.diverged = true;
-                                AV::Top
-                            }
-                            (true, false) => {
-                                self.diverged = false;
-                                if els.is_none() {
-                                    // `if cond { return ... }` fell through: `cond` is false!
-                                    self.assume(c, false, env);
-                                } else {
-                                    self.assume(c, false, env);
-                                    for (id, val) in else_after {
-                                        env.invalidate_var_full(id);
-                                        env.insert(id, val);
-                                    }
-                                }
-                                b
-                            }
-                            (false, true) => {
-                                self.diverged = false;
-                                self.assume(c, true, env);
-                                for (id, val) in then_after {
-                                    env.invalidate_var_full(id);
-                                    env.insert(id, val);
-                                }
-                                a
-                            }
-                            (false, false) => {
-                                self.diverged = false;
-                                for ((id, tv), (_, ev)) in then_after.into_iter().zip(else_after) {
-                                    env.invalidate_var_full(id);
-                                    env.insert(id, tv.join(ev));
-                                }
-                                if els.is_some() { a.join(b) } else { AV::Top }
-                            }
-                        }
-                    }
-                }
-            }
-            ExprKind::Match(s, arms) => {
-                self.eval(s, env);
-                if self.diverged {
-                    return AV::Top;
-                }
-                let scrut_local = self.local(s);
-                let mut mutated = HashSet::new();
-                for a in arms {
-                    if let Some(g) = &a.guard {
-                        collect_assigned_vars_expr(self.r, g, &mut mutated);
-                    }
-                    collect_assigned_vars_expr(self.r, &a.body, &mut mutated);
-                }
-                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
-                let match_mark = env.mark();
-                let mut acc: Option<AV> = None;
-                let mut mut_acc: Option<Vec<(NodeId, AV)>> = None;
-                let mut all_div = !arms.is_empty();
-                for a in arms {
-                    let m = env.mark();
-                    self.diverged = false;
-                    bind_top(&a.pat, env);
-                    if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
-                        env.insert(sid, AV::Int(Iv::konst(*k)));
-                        env.add_eq(Atom::Local(sid), Atom::Zero, *k as i128);
-                    }
-                    let mut guard_after: Option<Vec<(NodeId, AV)>> = None;
-                    let mut guard_div = false;
-                    if let Some(g) = &a.guard {
-                        self.eval(g, env);
-                        guard_div = self.diverged;
-                        if !guard_div {
-                            guard_after = Some(
-                                outer_mut
-                                    .iter()
-                                    .map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top)))
-                                    .collect(),
-                            );
-                            self.assume(g, true, env);
-                        }
-                    }
-                    let v = if self.diverged { AV::Top } else { self.eval(&a.body, env) };
-                    let arm_div = self.diverged;
-                    let arm_after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
-                    env.undo(m);
-                    // A failed guard still runs before subsequent arms are tried:
-                    // join its mutations into the fallthrough environment for later arms.
-                    if !guard_div {
-                        if let Some(g_vals) = guard_after {
-                            for (id, gv) in g_vals {
-                                let prev = env.get(&id).cloned().unwrap_or(AV::Top);
-                                env.invalidate_var_full(id);
-                                env.insert(id, prev.join(gv));
-                            }
-                        } else if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
-                            // Unconditional integer literal arm didn't match: refine `sid != k` for later arms.
-                            if *k == 0 {
-                                env.add_neq_zero(Atom::Local(sid));
-                            }
-                            let cur = env.get(&sid).cloned().unwrap_or(AV::Top).iv();
-                            if let Some(r) = refine_with_cur(BinOp::Ne, cur, Iv::konst(*k)) {
-                                env.insert(sid, AV::Int(cur.meet(r)));
-                            }
-                        }
-                    }
-                    if !arm_div {
-                        all_div = false;
-                        acc = Some(match acc {
-                            None => v,
-                            Some(p) => p.join(v),
-                        });
-                        mut_acc = Some(match mut_acc {
-                            None => arm_after,
-                            Some(prev) => prev.into_iter().zip(arm_after).map(|((id, p), (_, q))| (id, p.join(q))).collect(),
-                        });
-                    }
-                }
-                env.undo(match_mark);
-                if all_div {
-                    self.diverged = true;
-                    AV::Top
-                } else {
-                    self.diverged = false;
-                    if let Some(joined) = mut_acc {
-                        for (id, val) in joined {
-                            env.invalidate_var_full(id);
-                            env.insert(id, val);
-                        }
-                    }
-                    acc.unwrap_or(AV::Top)
-                }
-            }
+            ExprKind::If(c, then, els) => self.eval_if(c, then, els.as_deref(), env),
+            ExprKind::Match(s, arms) => self.eval_match(s, arms, env),
             ExprKind::Block(b) => self.eval_block(b, env),
             ExprKind::Lambda(params, body) => {
                 let m = env.mark();
@@ -3683,6 +3611,7 @@ impl<'r> Prover<'r> {
                 }
                 let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
                 for &id in &outer_mut {
+                    env.mutations.push(id);
                     env.invalidate_var_full(id);
                 }
                 if let Some((id, _, init)) = &h.state {
@@ -3756,7 +3685,9 @@ impl<'r> Prover<'r> {
             }
             ExprKind::Ascribe(x, _) => self.eval(x, env),
             ExprKind::Assert(c) => {
-                if self.eval(c, env) != AV::Bool(Some(true)) {
+                let cv = self.eval(c, env);
+                self.check_total_assert(e.span, c, &cv);
+                if cv != AV::Bool(Some(true)) {
                     self.trap = true;
                 }
                 AV::Top
@@ -3773,28 +3704,7 @@ impl<'r> Prover<'r> {
                 self.diverged = true;
                 AV::Top
             }
-            ExprKind::While { cond, body } => {
-                let mut mutated = HashSet::new();
-                collect_assigned_vars_expr(self.r, cond, &mut mutated);
-                collect_assigned_vars_block(self.r, body, &mut mutated);
-                let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
-                for &id in &outer_mut {
-                    env.invalidate_var_full(id);
-                }
-                self.eval(cond, env);
-                if !self.diverged {
-                    let m = env.mark();
-                    self.assume(cond, true, env);
-                    self.eval_block(body, env);
-                    env.undo(m);
-                    for &id in &outer_mut {
-                        env.invalidate_var_full(id);
-                    }
-                    self.diverged = false;
-                }
-                self.trap = true;
-                AV::Top
-            }
+            ExprKind::While { cond, body } => self.eval_while(cond, body, env),
             ExprKind::For { pat, iter, body } => {
                 self.eval(iter, env);
                 if self.diverged {
@@ -3863,6 +3773,281 @@ impl<'r> Prover<'r> {
         }
     }
 
+    /// `a and b` / `a or b`: `b` runs only when `a` does not decide the result.
+    fn eval_short_circuit(&mut self, op: &BinOp, a: &'r Expr, b: &'r Expr, env: &mut Env) -> AV {
+        let (x, a_mut) = self.eval_tracked(a, env);
+        if self.diverged {
+            return AV::Top;
+        }
+        let mut b_mut = HashSet::new();
+        collect_assigned_vars_expr(self.r, b, &mut b_mut);
+        let outer_mut: Vec<NodeId> = b_mut.into_iter().filter(|id| env.get(id).is_some()).collect();
+        let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+        let m = env.mark();
+        self.assume_guarded(a, *op == BinOp::And, env, &a_mut);
+        // `b` runs only when `a` does not decide the result.
+        let skipped = x == AV::Bool(Some(*op == BinOp::Or));
+        let guaranteed = x == AV::Bool(Some(*op == BinOp::And));
+        let before_trap = self.trap;
+        let before_ret = if skipped { Some(self.returned.clone()) } else { None };
+        let y = self.eval(b, env);
+        let b_div = self.diverged;
+        let post_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+        env.undo(m);
+        if skipped {
+            self.trap = before_trap;
+            self.diverged = false;
+            if let Some(r) = before_ret {
+                self.returned = r;
+            }
+        } else if guaranteed {
+            self.diverged = b_div;
+            if !b_div {
+                for (id, v) in post_mut {
+                    env.invalidate_var_full(id);
+                    env.insert(id, v);
+                }
+            }
+        } else {
+            self.diverged = false;
+            for ((id, pre), (_, post)) in pre_mut.into_iter().zip(post_mut) {
+                env.invalidate_var_full(id);
+                env.insert(id, pre.join(post));
+            }
+        }
+        return match (op, x, y) {
+            (BinOp::And, AV::Bool(Some(false)), _) | (BinOp::And, _, AV::Bool(Some(false))) => AV::Bool(Some(false)),
+            (BinOp::And, AV::Bool(Some(true)), AV::Bool(Some(true))) => AV::Bool(Some(true)),
+            (BinOp::Or, AV::Bool(Some(true)), _) | (BinOp::Or, _, AV::Bool(Some(true))) => AV::Bool(Some(true)),
+            (BinOp::Or, AV::Bool(Some(false)), AV::Bool(Some(false))) => AV::Bool(Some(false)),
+            _ => AV::Bool(None),
+        };
+    }
+
+    fn eval_if(&mut self, c: &'r Expr, then: &'r Block, els: Option<&'r Expr>, env: &mut Env) -> AV {
+        let (cv, c_mut) = self.eval_tracked(c, env);
+        if self.diverged {
+            return AV::Top;
+        }
+        let mut mutated = HashSet::new();
+        collect_assigned_vars_block(self.r, then, &mut mutated);
+        if let Some(x) = els {
+            collect_assigned_vars_expr(self.r, x, &mut mutated);
+        }
+        let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+        let pre_mut: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+        let run_then = |p: &mut Self, env: &mut Env| -> (AV, bool, Vec<(NodeId, AV)>) {
+            let m = env.mark();
+            p.diverged = false;
+            p.assume_guarded(c, true, env, &c_mut);
+            let v = p.eval_block(then, env);
+            let div = p.diverged;
+            let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+            env.undo(m);
+            (v, div, after)
+        };
+        let run_else = |p: &mut Self, env: &mut Env, x: &'r Expr| -> (AV, bool, Vec<(NodeId, AV)>) {
+            let m = env.mark();
+            p.diverged = false;
+            p.assume_guarded(c, false, env, &c_mut);
+            let v = p.eval(x, env);
+            let div = p.diverged;
+            let after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+            env.undo(m);
+            (v, div, after)
+        };
+        match cv {
+            AV::Bool(Some(true)) => {
+                let (v, div, after) = run_then(self, env);
+                self.diverged = div;
+                if !div {
+                    for (id, val) in after {
+                        env.invalidate_var_full(id);
+                        env.insert(id, val);
+                    }
+                }
+                v
+            }
+            AV::Bool(Some(false)) => match els {
+                Some(x) => {
+                    let (v, div, after) = run_else(self, env, x);
+                    self.diverged = div;
+                    if !div {
+                        for (id, val) in after {
+                            env.invalidate_var_full(id);
+                            env.insert(id, val);
+                        }
+                    }
+                    v
+                }
+                None => {
+                    self.diverged = false;
+                    AV::Top
+                }
+            },
+            _ => {
+                let (a, then_div, then_after) = run_then(self, env);
+                let (b, else_div, else_after) = match els {
+                    Some(x) => run_else(self, env, x),
+                    None => (AV::Top, false, pre_mut),
+                };
+                match (then_div, else_div) {
+                    (true, true) => {
+                        self.diverged = true;
+                        AV::Top
+                    }
+                    (true, false) => {
+                        self.diverged = false;
+                        if els.is_none() {
+                            // `if cond { return ... }` fell through: `cond` is false!
+                            self.assume_guarded(c, false, env, &c_mut);
+                        } else {
+                            self.assume_guarded(c, false, env, &c_mut);
+                            for (id, val) in else_after {
+                                env.invalidate_var_full(id);
+                                env.insert(id, val);
+                            }
+                        }
+                        b
+                    }
+                    (false, true) => {
+                        self.diverged = false;
+                        self.assume_guarded(c, true, env, &c_mut);
+                        for (id, val) in then_after {
+                            env.invalidate_var_full(id);
+                            env.insert(id, val);
+                        }
+                        a
+                    }
+                    (false, false) => {
+                        self.diverged = false;
+                        for ((id, tv), (_, ev)) in then_after.into_iter().zip(else_after) {
+                            env.invalidate_var_full(id);
+                            env.insert(id, tv.join(ev));
+                        }
+                        if els.is_some() { a.join(b) } else { AV::Top }
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_match(&mut self, s: &'r Expr, arms: &'r [Arm], env: &mut Env) -> AV {
+        self.eval(s, env);
+        if self.diverged {
+            return AV::Top;
+        }
+        let scrut_local = self.local(s);
+        let mut mutated = HashSet::new();
+        for a in arms {
+            if let Some(g) = &a.guard {
+                collect_assigned_vars_expr(self.r, g, &mut mutated);
+            }
+            collect_assigned_vars_expr(self.r, &a.body, &mut mutated);
+        }
+        let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+        let match_mark = env.mark();
+        let mut acc: Option<AV> = None;
+        let mut mut_acc: Option<Vec<(NodeId, AV)>> = None;
+        let mut all_div = !arms.is_empty();
+        for a in arms {
+            let m = env.mark();
+            self.diverged = false;
+            bind_top(&a.pat, env);
+            if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
+                env.insert(sid, AV::Int(Iv::konst(*k)));
+                env.add_eq(Atom::Local(sid), Atom::Zero, *k as i128);
+            }
+            let mut guard_after: Option<Vec<(NodeId, AV)>> = None;
+            let mut guard_div = false;
+            if let Some(g) = &a.guard {
+                let (_, g_mut) = self.eval_tracked(g, env);
+                guard_div = self.diverged;
+                if !guard_div {
+                    guard_after = Some(
+                        outer_mut
+                            .iter()
+                            .map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top)))
+                            .collect(),
+                    );
+                    self.assume_guarded(g, true, env, &g_mut);
+                }
+            }
+            let v = if self.diverged { AV::Top } else { self.eval(&a.body, env) };
+            let arm_div = self.diverged;
+            let arm_after: Vec<(NodeId, AV)> = outer_mut.iter().map(|id| (*id, env.get(id).cloned().unwrap_or(AV::Top))).collect();
+            env.undo(m);
+            // A failed guard still runs before subsequent arms are tried:
+            // join its mutations into the fallthrough environment for later arms.
+            if !guard_div {
+                if let Some(g_vals) = guard_after {
+                    for (id, gv) in g_vals {
+                        let prev = env.get(&id).cloned().unwrap_or(AV::Top);
+                        env.invalidate_var_full(id);
+                        env.insert(id, prev.join(gv));
+                    }
+                } else if let (Some(sid), PatKind::Int(k)) = (scrut_local, &a.pat.kind) {
+                    // Unconditional integer literal arm didn't match: refine `sid != k` for later arms.
+                    if *k == 0 {
+                        env.add_neq_zero(Atom::Local(sid));
+                    }
+                    let cur = env.get(&sid).cloned().unwrap_or(AV::Top).iv();
+                    if let Some(r) = refine_with_cur(BinOp::Ne, cur, Iv::konst(*k)) {
+                        env.insert(sid, AV::Int(cur.meet(r)));
+                    }
+                }
+            }
+            if !arm_div {
+                all_div = false;
+                acc = Some(match acc {
+                    None => v,
+                    Some(p) => p.join(v),
+                });
+                mut_acc = Some(match mut_acc {
+                    None => arm_after,
+                    Some(prev) => prev.into_iter().zip(arm_after).map(|((id, p), (_, q))| (id, p.join(q))).collect(),
+                });
+            }
+        }
+        env.undo(match_mark);
+        if all_div {
+            self.diverged = true;
+            AV::Top
+        } else {
+            self.diverged = false;
+            if let Some(joined) = mut_acc {
+                for (id, val) in joined {
+                    env.invalidate_var_full(id);
+                    env.insert(id, val);
+                }
+            }
+            acc.unwrap_or(AV::Top)
+        }
+    }
+
+    fn eval_while(&mut self, cond: &'r Expr, body: &'r Block, env: &mut Env) -> AV {
+        let mut mutated = HashSet::new();
+        collect_assigned_vars_expr(self.r, cond, &mut mutated);
+        collect_assigned_vars_block(self.r, body, &mut mutated);
+        let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
+        for &id in &outer_mut {
+            env.invalidate_var_full(id);
+        }
+        let (_, cond_mut) = self.eval_tracked(cond, env);
+        if !self.diverged {
+            let m = env.mark();
+            self.assume_guarded(cond, true, env, &cond_mut);
+            self.eval_block(body, env);
+            env.undo(m);
+            for &id in &outer_mut {
+                env.invalidate_var_full(id);
+            }
+            self.diverged = false;
+        }
+        self.trap = true;
+        AV::Top
+    }
+
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], env: &mut Env) -> AV {
         // Resolve receiver dot-calls (`x.foo(a, b)`) into `(target, all_args)` first.
         let mut all_args: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
@@ -3896,6 +4081,7 @@ impl<'r> Prover<'r> {
                     // Review S14: call-site checks for local functions too.
                     let (f, f_src) = self.local_fns[b];
                     self.check_call_site(e, f, f_src, &all_args, &vals, env);
+                    self.check_total_callee(e.span, f, f_src);
                     self.invalidate_captured_vars(env);
                     // Its body is not summarized (it may capture); assume a trap.
                     self.trap = true;
@@ -4025,6 +4211,7 @@ impl<'r> Prover<'r> {
                     return AV::Top;
                 }
                 self.check_call_site(e, f, self.r.def(d).source, &all_args, &vals, env);
+                self.check_total_callee(e.span, f, self.r.def(d).source);
                 if self.r.def(d).is_std && self.r.def(d).name == "floor_div" && all_args.len() == 2 {
                     self.record_div_expr_bounds(e, all_args[0], all_args[1], true, env);
                 }

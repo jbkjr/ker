@@ -1104,7 +1104,12 @@ impl<'r> Infer<'r> {
         }
         if let Some(reason) = self.div.get(&key) {
             let reason = reason.clone();
-            self.require_div(&reason.message, reason.span, "add a `decreases` clause with a measure that shrinks on every call, or drop `total` from `total fn`");
+            let fix = if reason.while_loop {
+                "replace the `while` loop with a `for` over a finite collection or `range(...)`, or with a recursive `total fn` that has a `decreases` measure (or drop `total` from `total fn`)"
+            } else {
+                "add a `decreases` clause with a measure that shrinks on every call, or drop `total` from `total fn`"
+            };
+            self.require_div(&reason.message, reason.span, fix);
         }
         for c in &f.contracts {
             self.contract_recursion(f, c, key);

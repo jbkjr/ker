@@ -378,6 +378,10 @@ pub struct OpDef {
     /// Any other operation's continuation is one-shot at run time
     /// (`E_ONESHOT_VIOLATED`).
     pub multi: bool,
+    /// Declared `-> Never` (abortive): the handled computation is unwound,
+    /// running its inner `finally` clauses innermost first, *before* the
+    /// clause runs; the clause never resumes.
+    pub abort: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

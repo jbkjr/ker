@@ -52,7 +52,8 @@ impl<'r> Lowerer<'r> {
                         Ty::Fn(ps, ret, _) => (ps.iter().map(|p| self.decl_ty(p, np)).collect(), self.decl_ty(ret, np)),
                         _ => (vec![], IrType::Erased),
                     };
-                    OpDef { name: r.op(*o).name.clone(), params, ret, multi: r.op(*o).sig.op_mod() == crate::ast::OpMod::Multi }
+                    let m = r.op(*o).sig.op_mod();
+                    OpDef { name: r.op(*o).name.clone(), params, ret, multi: m == crate::ast::OpMod::Multi, abort: m == crate::ast::OpMod::Abort }
                 })
                 .collect();
             self.prog.effects.push(EffectDef { id, name: e.name.clone(), params: e.params.clone(), ops, host: e.host, cap: e.is_cap });

@@ -2173,7 +2173,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `handle <body> [as h] [state s = init] { clauses }` after the body.
+    /// `handle <body> [as h] [state s[: T] = init] { clauses }` after the body.
     fn handler(&mut self, body: Expr, start: usize) -> PResult<Expr> {
         let mut as_name = None;
         let mut state = None;
@@ -2186,11 +2186,17 @@ impl<'a> Parser<'a> {
                 }
                 let id = self.id();
                 as_name = Some((id, n, sp));
-            } else if self.at_word("state") && matches!(self.peek_at(1), Tok::Lower(_)) && self.peek_at(2) == &Tok::Eq {
+            } else if self.at_word("state") && matches!(self.peek_at(1), Tok::Lower(_)) && matches!(self.peek_at(2), Tok::Eq | Tok::Colon) {
                 let kw = self.bump().span;
                 let (n, _) = self.expect_lower("for the handler state name")?;
+                // `state n: T = init` is `state n = (init: T)`.
+                let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
                 self.expect(&Tok::Eq, "after the state name")?;
-                let init = self.head_expr()?;
+                let init_start = self.span().start;
+                let mut init = self.head_expr()?;
+                if let Some(ty) = ty {
+                    init = self.mk(ExprKind::Ascribe(Box::new(init), ty), init_start);
+                }
                 if state.is_some() {
                     return self.error(Span::new(kw.start, self.prev_end()), "A handler has at most one `state`.");
                 }

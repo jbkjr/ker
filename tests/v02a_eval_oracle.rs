@@ -956,3 +956,158 @@ fn prop_generated_dicts_respect_key_invariants() {
     let cx = outcome("small").counterexample.as_ref().expect("two-entry dicts exist");
     assert_eq!(cx.shrunk_counterexample, vec!["[0: false, 1: false]".to_string()]);
 }
+
+// ---------------------------------------------------------------------------
+// v0.2a freeze hardening (Astra pilot): a `-> Never` operation unwinds the
+// handled computation *before* its clause runs; the handling handler's own
+// `finally` still runs after the clause.
+
+#[test]
+fn never_op_runs_inner_finally_before_its_clause() {
+    let src = r#"effect Tick { tick() -> Unit }
+effect Stop { stop() -> Never }
+
+fn metered(body: () -> a ! {Tick, Stop, Console}) -> a ! {Stop, Console} {
+  handle body() state n = 0 {
+    return(x) => x,
+    tick() => {
+      n += 1
+      resume()
+    }
+    finally => println("inner cleanup {n}"),
+  }
+}
+
+fn main() ! Console {
+  let code = handle {
+    let _ = metered(fn() { tick(); stop() })
+    0
+  } {
+    return(x) => x,
+    stop() => {
+      println("stop clause")
+      1
+    }
+    finally => println("outer cleanup"),
+  }
+  println("done {code}")
+}
+"#;
+    assert_eq!(out(src), "inner cleanup 1\nstop clause\nouter cleanup\ndone 1\n");
+}
+
+#[test]
+fn never_op_unwinds_nested_finally_innermost_first() {
+    let src = r#"effect Stop { stop() -> Never }
+effect Note { note() -> Unit }
+
+fn guard(name: String, body: () -> a ! {Note, Stop, Console}) -> a ! {Stop, Console} {
+  handle body() {
+    return(x) => x,
+    note() => resume(),
+    finally => println("cleanup {name}"),
+  }
+}
+
+fn main() ! Console {
+  let code = handle {
+    guard("outer", fn() { guard("inner", fn() { stop() }) })
+  } {
+    return(_) => 0,
+    stop() => {
+      println("stop clause")
+      7
+    }
+  }
+  println("done {code}")
+}
+"#;
+    assert_eq!(out(src), "cleanup inner\ncleanup outer\nstop clause\ndone 7\n");
+}
+
+#[test]
+fn never_op_effectful_cleanup_callback_is_visible_to_the_clause() {
+    // Astra pilot p2: a row-polymorphic `finally` callback writes a captured
+    // `var` that the outer `-> Never` clause then reads.
+    let src = r#"effect Metrics { observed() -> Unit }
+effect Stop { stop() -> Never }
+
+fn counted(body: () -> a ! {Metrics | e}, cleanup: (Int) -> Unit ! e) -> (a, Int) ! e where OneShot[e] {
+  handle body() state n = 0 {
+    return(x) => (x, n),
+    observed() => {
+      n += 1
+      resume()
+    }
+    finally => cleanup(n),
+  }
+}
+
+fn main() ! Console {
+  var finished = 3
+  let salvaged = handle {
+    let _ = counted(fn() { observed(); stop() }, fn(n) { finished += n })
+    0
+  } {
+    return(x) => x,
+    stop() => finished,
+  }
+  println("{salvaged} {finished}")
+}
+"#;
+    assert_eq!(out(src), "4 4\n");
+}
+
+#[test]
+fn handler_state_accepts_an_optional_type() {
+    let src = r#"effect Tick { tick() -> Unit }
+
+fn count(body: () -> Unit ! {Tick | e}) -> Int ! e {
+  handle body() state n: Int = 0 {
+    return(_) => n,
+    tick() => {
+      n += 1
+      resume()
+    }
+  }
+}
+
+fn main() ! Console {
+  let c = count(fn() { tick(); tick(); tick() })
+  println("{c}")
+}
+"#;
+    assert_eq!(out(src), "3\n");
+    let bad = src.replace("state n: Int = 0", "state n: String = 0");
+    let c = driver::check_str("oracle.ker", &bad);
+    assert!(c.user_diagnostics().any(|d| d.code == "E_TYPE_MISMATCH"), "{}", c.render());
+}
+
+#[test]
+fn finally_only_handler_runs_on_normal_return_and_abort() {
+    let src = r#"effect Stop { stop() -> Never }
+
+fn main() ! Console {
+  let a = handle 5 {
+    return(x) => { println("ret"); x + 1 },
+    finally => println("fin-normal"),
+  }
+  println("{a}")
+  let b = handle {
+    handle {
+      stop()
+      0
+    } {
+      finally => println("fin-abort"),
+    }
+  } {
+    stop() => {
+      println("stop-clause")
+      9
+    }
+  }
+  println("{b}")
+}
+"#;
+    assert_eq!(out(src), "fin-normal\nret\n6\nfin-abort\nstop-clause\n9\n");
+}

@@ -723,3 +723,130 @@ fn outer(xs: Array[Int], i: Int) -> Int {
 ";
     assert!(error_codes(&check(local_bad)).contains(&"E_TOTAL_OBLIGATION".to_string()));
 }
+
+// ---------------------------------------------------------------------------
+// v0.2a freeze hardening (Fable audit H1/H2/M2, Low #1).
+
+fn assert_total_obligation(src: &str) -> Checked {
+    let c = check(src);
+    assert!(error_codes(&c).iter().any(|x| x == "E_TOTAL_OBLIGATION"), "expected E_TOTAL_OBLIGATION, got {:?}\n{}\n--- source ---\n{}", error_codes(&c), c.render(), src);
+    c
+}
+
+fn assert_checks(src: &str) {
+    let c = check(src);
+    assert!(c.ok(), "expected the program to check:\n{}\n--- source ---\n{}", c.render(), src);
+}
+
+#[test]
+fn h1_condition_side_effects_do_not_leave_stale_facts() {
+    // A condition that mutates `xs` after testing it must not let the
+    // branch rely on the test.
+    for src in [
+        // `if` then-branch
+        "total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; if 0 <= i and i < len(xs) and { xs = []; true } { xs[i] } else { 0 } }",
+        // mutation through a captured-`var` closure call
+        "total fn f(xs0: Array[Int]) -> Int { var xs = xs0; let shrink = fn() { xs = []; true }; if len(xs) > 0 and shrink() { xs[0] } else { 0 } }",
+        // match guard
+        "total fn f(xs0: Array[Int], k: Int) -> Int {\n  var xs = xs0\n  match k {\n    n if 0 <= n and n < len(xs) and { xs = []; true } => xs[n],\n    _ => 0,\n  }\n}",
+        // else branch of an `or`
+        "total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; if i < 0 or i >= len(xs) or { xs = []; false } { 0 } else { xs[i] } }",
+        // later operand of a short-circuit `and`
+        "total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; if 0 <= i and i < len(xs) and { xs = []; true } and xs[i] > 0 { 1 } else { 0 } }",
+        // side effect in the index operand
+        "total fn f(xs0: Array[Int]) -> Int { var xs = xs0; if len(xs) > 0 { xs[{ xs = []; 0 }] } else { 0 } }",
+        // `while` condition
+        "total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; for _ in range(0, 1) { if 0 <= i and i < len(xs) and { xs = []; true } { return xs[i] } }; 0 }",
+    ] {
+        assert_total_obligation(src);
+    }
+    // The same guards without the mutation still prove the access, also for
+    // a captured `var` tested through `len(...)`.
+    assert_checks("total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; if 0 <= i and i < len(xs) { xs[i] } else { 0 } }");
+    assert_checks("total fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; let peek = fn() { len(xs) }; if 0 <= i and i < len(xs) { xs[i] + peek() } else { 0 } }");
+    // A fact established *after* the mutation is fine.
+    assert_checks("total fn f(xs0: Array[Int]) -> Int { var xs = xs0; if { xs = [1, 2]; true } and len(xs) > 1 { xs[1] } else { 0 } }");
+}
+
+#[test]
+fn h1_assert_with_side_effect_does_not_prove_later_index() {
+    // In a plain `fn` the assert stays a runtime check; the index after it
+    // must not be marked as proved (it would be erased).
+    let src = "fn f(xs0: Array[Int], i: Int) -> Int { var xs = xs0; assert 0 <= i and i < len(xs) and { xs = []; true }; xs[i] }\nfn main() -> Int = f([1], 0)\n";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    // The index is still checked at run time (with or without
+    // `--contracts=verify-proved`): it traps instead of reading garbage.
+    let dir = TempDir::new("h1-assert");
+    dir.write("main.ker", src);
+    for args in [&["run", "main.ker"][..], &["run", "--contracts=verify-proved", "main.ker"][..]] {
+        let o = ker_in(&dir.0, args);
+        assert_eq!(code(&o), 3, "stdout:\n{}\nstderr:\n{}", stdout(&o), stderr(&o));
+        assert!(!stderr(&o).contains("E_PROVER_SOUNDNESS_BUG"), "{}", stderr(&o));
+    }
+}
+
+#[test]
+fn h2_total_fn_may_not_call_a_trapping_plain_fn() {
+    let defs = "fn g(xs: Array[Int], i: Int) -> Int { xs[i] }\n\
+                fn h(xs: Array[Int], i: Int) -> Int { g(xs, i) }\n\
+                fn d(a: Int, b: Int) -> Int { a % b }\n\
+                fn asserting(i: Int) -> Int { assert i > 0; i }\n\
+                fn needs(xs: Array[Int], i: Int) -> Int requires 0 <= i and i < len(xs) { xs[i] }\n\
+                fn calls_needs(xs: Array[Int]) -> Int { needs(xs, 0) }\n\
+                fn rec_bad(xs: Array[Int], n: Int) -> Int { if n <= 0 { xs[0] } else { rec_bad(xs, n - 1) } }\n\
+                fn add1(x: Int) -> Int { x + 1 }\n\
+                fn safe(xs: Array[Int], i: Int) -> Int { if 0 <= i and i < len(xs) { xs[i] } else { 0 } }\n\
+                ";
+    for body in [
+        "total fn f(xs: Array[Int], i: Int) -> Int { g(xs, i) }",
+        "total fn f(xs: Array[Int], i: Int) -> Int { h(xs, i) }",
+        "total fn f(a: Int, b: Int) -> Int { d(a, b) }",
+        "total fn f(i: Int) -> Int { asserting(i) }",
+        "total fn f(xs: Array[Int]) -> Int { calls_needs(xs) }",
+        "total fn f(xs: Array[Int]) -> Int { rec_bad(xs, 3) }",
+        // a local non-`total` `fn`
+        "total fn f(xs: Array[Int], i: Int) -> Int {\n  fn get(j: Int) -> Int { xs[j] }\n  get(i)\n}",
+    ] {
+        let c = assert_total_obligation(&format!("{defs}{body}"));
+        let d = c.user_diagnostics().find(|d| d.code == "E_TOTAL_OBLIGATION").unwrap();
+        assert!(d.hint.as_deref().is_some_and(|h| h.contains("as `total fn`")), "{:?}", d.hint);
+    }
+    // Harmless or self-guarded helpers stay callable; a helper's `requires`
+    // is still checked at the call site as before.
+    for body in [
+        "total fn f(x: Int) -> Int { add1(x) }",
+        "total fn f(xs: Array[Int], i: Int) -> Int { safe(xs, i) }",
+        "total fn f(xs: Array[Int]) -> Int { if len(xs) > 0 { needs(xs, 0) } else { 0 } }",
+    ] {
+        assert_checks(&format!("{defs}{body}"));
+    }
+    // Plain functions calling trapping helpers are unchanged.
+    assert_checks(&format!("{defs}fn f(xs: Array[Int], i: Int) -> Int {{ g(xs, i) }}"));
+}
+
+#[test]
+fn h2_prelude_total_fns_stay_callable_from_total_fn() {
+    assert_checks(
+        "total fn f(xs: Array[Int]) -> Int {\n  let ys = xs.map(fn(x) { x + 1 }).filter(fn(x) { x > 0 })\n  let s = ys.fold(0, fn(a, x) { a + x })\n  if ys.all(fn(x) { x > 0 }) and ys.any(fn(x) { x > 1 }) { s } else { len(sort(ys)) }\n}",
+    );
+}
+
+#[test]
+fn m2_unproved_assert_in_total_fn_is_an_obligation() {
+    let c = assert_total_obligation("total fn f(xs: Array[Int], i: Int) -> Int { assert 0 <= i and i < len(xs); xs[i] }");
+    let d = c.user_diagnostics().find(|d| d.code == "E_TOTAL_OBLIGATION").unwrap();
+    assert!(d.message.contains("assert"), "{}", d.message);
+    // A statically proved `assert` is fine.
+    assert_checks("total fn f(xs: Array[Int], i: Int) -> Int requires 0 <= i and i < len(xs) { assert i < len(xs); xs[i] }");
+    // Plain `fn` and `test` keep runtime assertions.
+    assert_checks("fn f(xs: Array[Int], i: Int) -> Int { assert 0 <= i and i < len(xs); xs[i] }\ntest \"t\" { assert f([1, 2], 1) == 2 }");
+}
+
+#[test]
+fn low1_while_in_total_fn_suggests_for_or_recursion() {
+    let c = check("total fn f(n: Int) -> Int {\n  var i = 0\n  while i < n {\n    i += 1\n  }\n  i\n}");
+    let d = c.user_diagnostics().find(|d| d.code == "E_NOT_TOTAL").unwrap_or_else(|| panic!("{}", c.render()));
+    let hint = d.hint.clone().unwrap_or_default();
+    assert!(hint.contains("`for`") && hint.contains("`decreases`") && hint.contains("recursive `total fn`"), "{hint}");
+}

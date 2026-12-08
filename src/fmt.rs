@@ -1272,8 +1272,16 @@ impl<'a> Printer<'a> {
                 if let Some((_, name, init)) = &h.state {
                     self.w(" state ");
                     self.w(name);
-                    self.w(" = ");
-                    self.head(init);
+                    // `state n = (init : T)` reads as `state n: T = init`.
+                    if let ExprKind::Ascribe(x, t) = &init.kind {
+                        self.w(": ");
+                        self.ty(t);
+                        self.w(" = ");
+                        self.head(x);
+                    } else {
+                        self.w(" = ");
+                        self.head(init);
+                    }
                 }
                 self.w(" {");
                 self.indent += 2;

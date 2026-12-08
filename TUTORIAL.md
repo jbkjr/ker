@@ -231,6 +231,39 @@ test "handler state counts ticks" {
 - Handler `state` travels **per branch** if a `multi` effect forks a continuation, whereas an outer `var` is shared across branches.
 - Add `finally => cleanup()` to run deterministic cleanup on normal return, abort/`Throw`, or cancellation (with handler `state` in scope). For row-polymorphic handlers with `finally`, add `where OneShot[e]` so outer `multi` effects cannot duplicate cleanup.
 
+The cleanup callback below runs in the caller's row `e`, and an outer `-> Never` operation unwinds it *before* its own clause runs (`state` may carry a type: `state n: Int = 0`):
+
+```ker
+effect Tick { tick() -> Unit }
+effect Stop { stop() -> Never }
+
+fn metered(body: () -> a ! {Tick | e}, cleanup: (Int) -> Unit ! e) -> a ! e where OneShot[e] {
+  handle body() state n: Int = 0 {
+    return(x) => x,
+    tick() => {
+      n += 1
+      resume()
+    }
+    finally => cleanup(n),
+  }
+}
+
+test "inner `finally` runs before the outer `-> Never` clause" {
+  var log = []
+  let code = handle {
+    let _ = metered(fn() { tick(); stop() }, fn(n) { log = log.push("cleanup {n}") })
+    0
+  } {
+    return(x) => x,
+    stop() => {
+      log = log.push("stop")
+      1
+    }
+  }
+  assert code == 1 and log == ["cleanup 1", "stop"]
+}
+```
+
 ### Typed errors: `Throw`, `?`, and `attempt`
 - `?` turns `Result[a, e]` into `a ! Throw[e]`.
 - Inside a function declaring `Throw[Error]`, any `Throw[t]` with a `ToError[t]` impl converts automatically at the function boundary.

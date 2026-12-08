@@ -103,6 +103,19 @@ impl<'r> Infer<'r> {
         ty
     }
 
+    /// Fable M1: `E_IMPURE_CONTRACT` for a contract reading `var` `p`. Kept
+    /// out of line so `expr_inner`'s (deeply recursive) frame stays small.
+    #[inline(never)]
+    fn var_in_contract(&mut self, p: &Path, span: Span) {
+        let name = p.to_text();
+        let d = self.error(
+            "E_IMPURE_CONTRACT",
+            span,
+            format!("Contracts (`requires`/`ensures`) cannot read a mutable `var` (`{}`); snapshot it with `let` or pass it as a parameter.", name),
+        );
+        d.hint = Some(format!("Bind `let {0}0 = {0}` before the function and use `{0}0` in the contract, or add `{0}` as a parameter.", name));
+    }
+
     fn expr_inner(&mut self, e: &'r Expr, expected: Option<&Ty>) -> Ty {
         let r = self.r;
         match &e.kind {
@@ -123,6 +136,12 @@ impl<'r> Infer<'r> {
                     Ty::Con(TyCon::Cont, vec![k])
                 }
                 Some(Res::Local(LocalId(b))) => {
+                    // Fable M1: a contract is checked when its function is
+                    // called, so a `var` it reads may have changed since (or,
+                    // for a local `fn` that escapes, belong to a finished block).
+                    if r.var_binders.contains(&b) && matches!(self.ctx.last(), Some(EffCtx::Contract(_))) {
+                        self.var_in_contract(p, e.span);
+                    }
                     if self.var_rows.contains_key(&b) {
                         let name = match &e.kind {
                             ExprKind::Var(p) => p.to_text(),

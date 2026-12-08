@@ -1070,6 +1070,28 @@ impl<'p, 'h> Machine<'p, 'h> {
             _ => return Err(self.internal("continuation does not start at a handler")),
         };
         let multi = e.ops.get(op as usize).is_some_and(|o| o.multi);
+        if e.ops.get(op as usize).is_some_and(|o| o.abort) {
+            // A `-> Never` operation unwinds the handled computation first:
+            // the `finally` clauses strictly inside the handler run,
+            // innermost first, *before* the clause. The handler's own
+            // `finally` still belongs to the clause's exit, so its frame is
+            // kept in a continuation the clause's `ClauseEnd` unwinds.
+            let mut frames = frames;
+            let inner = frames.split_off(1);
+            let mut fins = Vec::new();
+            collect_fins(&inner, &mut fins);
+            drop(inner);
+            let own = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi: false, state: std::cell::Cell::new(ContState::Live) });
+            self.stack.push(Frame::ClauseEnd(own));
+            // The clause has no `resume`; what it receives is already unwound.
+            let k = Rc::new(ContValue { frames: std::cell::RefCell::new(Vec::new()), multi: false, state: std::cell::Cell::new(ContState::Unwound) });
+            argv.extend(args);
+            argv.push(Value::Cont(k));
+            if let Some(s) = state {
+                argv.push(s);
+            }
+            return self.drain(fins, Then::Call(func, argv));
+        }
         // A one-shot continuation always gets a `ClauseEnd`: when the clause
         // returns without resuming it, it is unwound (running any `finally`
         // clauses it holds), so resuming it later — after it escaped the

@@ -257,3 +257,25 @@ fn assert_on_captured_var_inside_closure_still_prevents_escape() {
         "1\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// v0.2a freeze hardening (Fable M1): a contract may not read a `var`.
+
+#[test]
+fn m1_contract_reading_a_var_is_impure() {
+    // The escaping local `fn` from the audit.
+    let c = rejects(
+        "fn mk() -> (Int) -> Int {\n  var n = 10\n  fn g(x: Int) -> Int\n    requires x > n\n  { x }\n  g\n}",
+        "E_IMPURE_CONTRACT",
+    );
+    let d = c.errors().find(|d| d.code == "E_IMPURE_CONTRACT").unwrap();
+    assert!(d.message.contains("`n`") && d.message.contains("snapshot it with `let`"), "{}", d.message);
+    // Non-escaping, and `ensures`, too.
+    rejects("fn f() -> Int {\n  var n = 10\n  fn g(x: Int) -> Int\n    requires x > n\n  { x }\n  n += 1\n  g(20)\n}", "E_IMPURE_CONTRACT");
+    rejects("fn f() -> Int {\n  var n = 10\n  fn g(x: Int) -> Int\n    ensures result >= n\n  { x }\n  g(20)\n}", "E_IMPURE_CONTRACT");
+    // A `let` snapshot or a parameter is fine.
+    ok("fn mk() -> (Int) -> Int {\n  var n = 10\n  n += 1\n  let n0 = n\n  fn g(x: Int) -> Int\n    requires x > n0\n  { x }\n  g\n}");
+    ok("fn g(x: Int, n: Int) -> Int\n  requires x > n\n{ x }\nfn f() -> Int {\n  var n = 10\n  g(20, n)\n}");
+    // An in-scope `assert` on a `var` is unchanged.
+    assert_eq!(out("fn main() ! Console {\n  var x = 1\n  assert x == 1\n  x += 1\n  assert x == 2\n  println(\"{x}\")\n}"), "2\n");
+}

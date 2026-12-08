@@ -29,8 +29,8 @@ impl<'r> Lowerer<'r> {
                 self.resume_state.insert(c.resume_id, c.state_id);
             }
         }
-        let Some(eff) = info.effect else {
-            // No operation clauses: run the body, then the return clause.
+        if info.effect.is_none() && h.finally.is_none() {
+            // No operation clauses and no `finally`: run the body, then the return clause.
             let v = self.atom(cx, body, b);
             return match &h.ret {
                 Some((p, rb)) => {
@@ -44,13 +44,13 @@ impl<'r> Lowerer<'r> {
                 }
                 None => v,
             };
-        };
+        }
         let n = self.child_name(&cx.name, "handle");
         let suffix = n.rsplit('#').next().unwrap_or("handle").to_string();
         // Body thunk.
         let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(body, v));
         // A named handler's body takes its handle.
-        let scoped = h.as_name.is_some() || r.effect(eff).is_cap;
+        let scoped = h.as_name.is_some() || info.effect.is_some_and(|eff| r.effect(eff).is_cap);
         let bparams: Vec<(Option<NodeId>, IrType)> = if scoped { vec![(h.as_name.as_ref().map(|(id, _, _)| *id), IrType::Erased)] } else { vec![] };
         let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, &format!("{}.body", suffix), &caps, bparams, body_ty.clone(), body.span, |s, c, _, _| s.tail(c, body));
         // `finally`: `fn(captures [, state]) -> Unit`.
@@ -83,45 +83,57 @@ impl<'r> Lowerer<'r> {
         });
         // Operation clauses, in operation order.
         let mut clauses = Vec::new();
-        for (oi, o) in r.effect(eff).ops.iter().enumerate() {
-            let Some(c) = h.clauses.iter().find(|c| r.clause_op.get(&c.resume_id) == Some(o)) else { continue };
-            let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(&c.body, v));
-            let mut params: Vec<(Option<NodeId>, IrType)> = Vec::new();
-            let mut psty: Vec<Ty> = Vec::new();
-            for p in &c.params {
-                let st = self.t.pat_types.get(&p.id).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
-                params.push((None, self.ir(&st)));
-                psty.push(st);
-            }
-            let mut kty = match self.t.binder_types.get(&c.resume_id).map(|t| self.cty(cx, t)) {
-                Some(IrType::Fn(ps, rt)) => IrType::Cont(ps, rt),
-                _ => IrType::Cont(vec![IrType::Erased], Box::new(result_ty.clone())),
-            };
-            // The surface `resume(v)` takes only the result; in Core IR the
-            // continuation also takes the clause's final state.
-            if let (IrType::Cont(ps, _), Some(st)) = (&mut kty, &state_ty) {
-                ps.push(st.clone());
-            }
-            params.push((Some(c.resume_id), kty));
-            if let Some(st) = &state_ty {
-                params.push((Some(c.state_id), st.clone()));
-            }
-            let resume = resume_kind(&c.body);
-            let opname = r.op(*o).name.clone();
-            let has_state = state_ty.is_some();
-            let (f, fc) = self.lift(cx, FnKind::HandlerClause, &format!("{}.{}", suffix, opname), &caps, params, result_ty.clone(), c.span, move |s, lc, ps, _| {
-                // State assigned only by the clause's own top-level
-                // statements stays SSA (rebound); assigned anywhere deeper
-                // (a branch, a loop) it is a mutable slot.
-                if has_state && state_assigned_nested(&c.body, c.state_id, s.r) {
-                    lc.vars.insert(c.state_id);
+        let (ir_effect, effect_args) = match info.effect {
+            Some(eff) => {
+                for (oi, o) in r.effect(eff).ops.iter().enumerate() {
+                    let Some(c) = h.clauses.iter().find(|c| r.clause_op.get(&c.resume_id) == Some(o)) else { continue };
+                    let caps = self.captures_of(cx, &|v| crate::totality::visit_expr(&c.body, v));
+                    let mut params: Vec<(Option<NodeId>, IrType)> = Vec::new();
+                    let mut psty: Vec<Ty> = Vec::new();
+                    for p in &c.params {
+                        let st = self.t.pat_types.get(&p.id).map(|t| self.conc(cx, t)).unwrap_or(Ty::Error);
+                        params.push((None, self.ir(&st)));
+                        psty.push(st);
+                    }
+                    let mut kty = match self.t.binder_types.get(&c.resume_id).map(|t| self.cty(cx, t)) {
+                        Some(IrType::Fn(ps, rt)) => IrType::Cont(ps, rt),
+                        _ => IrType::Cont(vec![IrType::Erased], Box::new(result_ty.clone())),
+                    };
+                    // The surface `resume(v)` takes only the result; in Core IR the
+                    // continuation also takes the clause's final state.
+                    if let (IrType::Cont(ps, _), Some(st)) = (&mut kty, &state_ty) {
+                        ps.push(st.clone());
+                    }
+                    params.push((Some(c.resume_id), kty));
+                    if let Some(st) = &state_ty {
+                        params.push((Some(c.state_id), st.clone()));
+                    }
+                    let resume = resume_kind(&c.body);
+                    let opname = r.op(*o).name.clone();
+                    let has_state = state_ty.is_some();
+                    let (f, fc) = self.lift(cx, FnKind::HandlerClause, &format!("{}.{}", suffix, opname), &caps, params, result_ty.clone(), c.span, move |s, lc, ps, _| {
+                        // State assigned only by the clause's own top-level
+                        // statements stays SSA (rebound); assigned anywhere deeper
+                        // (a branch, a loop) it is a mutable slot.
+                        if has_state && state_assigned_nested(&c.body, c.state_id, s.r) {
+                            lc.vars.insert(c.state_id);
+                        }
+                        s.bind_params_then(lc, &c.params, ps, psty, ArmBody::Expr(&c.body))
+                    });
+                    clauses.push(OpClause { op: oi as u32, handler: Closure { func: f, captures: fc }, resume });
                 }
-                s.bind_params_then(lc, &c.params, ps, psty, ArmBody::Expr(&c.body))
-            });
-            clauses.push(OpClause { op: oi as u32, handler: Closure { func: f, captures: fc }, resume });
-        }
-        let effect_args: Vec<IrType> = info.effect_args.iter().map(|t| self.cty(cx, t)).collect();
-        let handler = IrHandler { effect: self.effect_map[&eff], effect_args, scoped, finally, state, body: Closure { func: bf, captures: bcaps }, body_ty, ret, clauses, result_ty: result_ty.clone() };
+                let effect_args: Vec<IrType> = info.effect_args.iter().map(|t| self.cty(cx, t)).collect();
+                (self.effect_map[&eff], effect_args)
+            }
+            None => {
+                // `finally`-only handler (no operation clauses): install a synthetic 0-op
+                // effect prompt so normal return, abortive unwinds, and traps all run `finally`.
+                let id = EffectIdx(self.prog.effects.len() as u32);
+                self.prog.effects.push(EffectDef { id, name: format!("{}#finally", n), params: vec![], ops: vec![], host: false, cap: false });
+                (id, vec![])
+            }
+        };
+        let handler = IrHandler { effect: ir_effect, effect_args, scoped, finally, state, body: Closure { func: bf, captures: bcaps }, body_ty, ret, clauses, result_ty: result_ty.clone() };
         self.bind_rhs(cx, IrRhs::Handle(Box::new(handler)), result_ty, b)
     }
 
@@ -279,10 +291,10 @@ impl<'r> Lowerer<'r> {
         let effect = EffectIdx(self.prog.effects.len() as u32);
         let mut ops = Vec::new();
         for (j, t) in var_tys.iter().enumerate() {
-            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false });
-            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false });
+            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false, abort: false });
+            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false, abort: false });
         }
-        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false });
+        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false, abort: false });
         let name = self.r.binders.get(&id).cloned().unwrap_or_default();
         let ename = format!("{}#var.{}", cx.name, name);
         self.prog.effects.push(EffectDef { id: effect, name: ename, params: vec![], ops, host: false, cap: true });
@@ -460,10 +472,10 @@ impl<'r> Lowerer<'r> {
         let effect = EffectIdx(self.prog.effects.len() as u32);
         let mut ops = Vec::new();
         for (j, t) in var_tys.iter().enumerate() {
-            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false });
-            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false });
+            ops.push(OpDef { name: format!("get_{}", j), params: vec![], ret: t.clone(), multi: false, abort: false });
+            ops.push(OpDef { name: format!("set_{}", j), params: vec![t.clone()], ret: IrType::Unit, multi: false, abort: false });
         }
-        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false });
+        ops.push(OpDef { name: "escape".into(), params: vec![IrType::Int, IrType::Erased], ret: IrType::Erased, multi: false, abort: false });
         let ename = format!("{}#with", cx.name);
         self.prog.effects.push(EffectDef { id: effect, name: ename, params: vec![], ops, host: false, cap: true });
         let st_ty = IrType::Tuple(var_tys.clone());

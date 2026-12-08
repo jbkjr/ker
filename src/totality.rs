@@ -30,6 +30,8 @@ pub struct DivReason {
     pub source: SourceId,
     pub span: Span,
     pub message: String,
+    /// The reason is a `while` loop (no measure can be attached to it).
+    pub while_loop: bool,
 }
 
 pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
@@ -51,12 +53,12 @@ pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
                     NonTotal::NotStructural => format!("`{}` is mutually recursive with {}, and I can't find an argument that gets structurally smaller on every call around the cycle, so it might run forever.", f.name, others.join(", ")),
                     other => non_total_message(&f.name, other),
                 };
-                out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message });
+                out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message, while_loop: false });
             }
         } else if g.deps(d.id).contains(&d.id) {
             let target = Target::Def(d.id);
             if let Some((span, why)) = non_structural(r, f, target) {
-                out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message: non_total_message(&f.name, why) });
+                out.insert(DivKey::Def(d.id), DivReason { source: d.source, span, message: non_total_message(&f.name, why), while_loop: false });
             }
         }
         // A `while` loop has no structural bound (a finite `for` over a
@@ -69,7 +71,7 @@ pub fn analyze(r: &Resolved) -> HashMap<DivKey, DivReason> {
                 }
             });
             if let Some(span) = w {
-                slot.insert(DivReason { source: d.source, span, message: format!("`{}` contains a `while` loop, which might run forever.", f.name) });
+                slot.insert(DivReason { source: d.source, span, message: format!("`{}` contains a `while` loop, which might run forever.", f.name), while_loop: true });
             }
         }
         // Local functions inside this definition.
@@ -121,7 +123,7 @@ fn collect_local(r: &Resolved, source: SourceId, b: &Block, out: &mut HashMap<Di
             Stmt::Fn(f) => {
                 if refers_to(r, &f.body, Target::Local(f.id)) {
                     if let Some((span, why)) = non_structural(r, f, Target::Local(f.id)) {
-                        out.insert(DivKey::Local(f.id), DivReason { source, span, message: non_total_message(&f.name, why) });
+                        out.insert(DivKey::Local(f.id), DivReason { source, span, message: non_total_message(&f.name, why), while_loop: false });
                     }
                 }
                 for c in &f.contracts {
