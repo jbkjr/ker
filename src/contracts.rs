@@ -640,6 +640,10 @@ struct Prover<'r> {
     /// A probe reached a function already being probed: its result is
     /// provisional and is not cached.
     domain_cycle: bool,
+    /// Fable B2: impl methods of a trait method declared `total fn`. Their
+    /// bodies carry the `total fn` obligations whether or not the impl
+    /// repeats `total` (callers rely on the trait's promise).
+    total_impl_methods: HashSet<DefId>,
 }
 
 pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<ContractReport>, Vec<Diagnostic>) {
@@ -652,6 +656,16 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         }
     }
     let (non_o1, non_o1_locals) = compute_non_o1(r, typed, &local_fns);
+    let mut total_impl_methods = HashSet::new();
+    for imp in &r.impls {
+        let Some(tr) = imp.trait_id else { continue };
+        let methods = &r.trait_(tr).methods;
+        for (name, md) in &imp.methods {
+            if methods.iter().any(|m| m.name == *name && m.is_total) {
+                total_impl_methods.insert(*md);
+            }
+        }
+    }
     let mut p = Prover {
         r,
         typed,
@@ -676,6 +690,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
         domain_cache: HashMap::new(),
         domain_probing: Vec::new(),
         domain_cycle: false,
+        total_impl_methods,
     };
     let mut reports = Vec::new();
     for d in &r.defs {
@@ -866,9 +881,10 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> (Vec<Contrac
                             p.assume(&c.expr, true, &mut env);
                         }
                     }
-                    p.in_total = f.is_total;
+                    let is_total = f.is_total || p.total_impl_methods.contains(&d.id);
+                    p.in_total = is_total;
                     p.cur_fn_name = f.name.clone();
-                    let dec_entry = if f.is_total {
+                    let dec_entry = if is_total {
                         f.contracts.iter().enumerate().find(|(_, c)| c.kind == ContractKind::Decreases)
                     } else {
                         None
@@ -2096,6 +2112,112 @@ impl<'r> Prover<'r> {
                 ),
             )
             .with_hint(format!("Mark `{}` as `total fn` so its preconditions are checked statically, or guard the domain condition directly.", f.name)),
+        );
+    }
+
+    /// Fable M3: inside a `total fn`, a callable used as a first-class value
+    /// (passed to `map`, bound with `let`, put in an array, ...) whose domain
+    /// obligations cannot be discharged at indirect call sites:
+    /// - a function (even `total fn`) with a non-spec `requires` precondition,
+    /// - a non-`total` function whose body has an unproved domain obligation,
+    /// - a domain-trapping builtin (`int::quot`, `int::rem`, `array::dot`,
+    ///   `str::slice`, `str::split`, `set`) or `Index::index` / `IndexSet::set_at`.
+    /// Direct calls never evaluate their callee here; they are checked in `call`.
+    fn check_total_fn_value(&mut self, e: &Expr) {
+        if !(self.report_calls && self.in_total) {
+            return;
+        }
+        let (f, source, is_total_impl) = match self.r.res.get(&e.id) {
+            Some(Res::Value(ValueRef::Def(d))) if matches!(self.r.def(*d).kind, DefKind::Fn) => match self.r.fn_decl(*d) {
+                Some(f) => (f, self.r.def(*d).source, self.total_impl_methods.contains(d)),
+                None => return,
+            },
+            Some(Res::Local(LocalId(b))) => match self.local_fns.get(b) {
+                Some(&(f, source)) => (f, source, false),
+                None => return,
+            },
+            Some(Res::Value(ValueRef::Builtin(b))) => {
+                let bi = &self.r.builtins[b.index()];
+                let domain_builtin = matches!(
+                    (bi.module, bi.name),
+                    (Some("int"), "quot" | "rem")
+                        | (Some("array"), "dot")
+                        | (Some("str"), "slice" | "split")
+                        | (None, "set")
+                );
+                if domain_builtin {
+                    let full = match bi.module {
+                        Some(m) => format!("{m}::{}", bi.name),
+                        None => bi.name.to_string(),
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_TOTAL_OBLIGATION",
+                            self.source,
+                            e.span,
+                            format!(
+                                "Cannot prove that `{full}` does not trap inside `total fn {}`: `{full}` is used as a value and has a domain precondition that cannot be checked at indirect call sites.",
+                                self.cur_fn_name
+                            ),
+                        )
+                        .with_hint(format!("Wrap `{full}` in a lambda that checks its domain precondition before calling `{full}` directly.")),
+                    );
+                }
+                return;
+            }
+            Some(Res::Value(ValueRef::Method(tr, idx))) => {
+                let ti = self.r.trait_(*tr);
+                let is_domain_method = self.r.modules[ti.module].is_std()
+                    && ((ti.name == "Index" && ti.methods.get(*idx as usize).is_some_and(|m| m.name == "index"))
+                        || (ti.name == "IndexSet" && ti.methods.get(*idx as usize).is_some_and(|m| m.name == "set_at")));
+                if is_domain_method {
+                    let mname = &ti.methods[*idx as usize].name;
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E_TOTAL_OBLIGATION",
+                            self.source,
+                            e.span,
+                            format!(
+                                "Cannot prove that `{mname}` does not trap inside `total fn {}`: `{mname}` is used as a value and has an indexing precondition that cannot be checked at indirect call sites.",
+                                self.cur_fn_name
+                            ),
+                        )
+                        .with_hint(format!("Wrap `{mname}` in a lambda that checks `.has(...)` before calling it directly.")),
+                    );
+                }
+                return;
+            }
+            _ => return,
+        };
+        if f.contracts.iter().any(|c| c.kind == ContractKind::Requires) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E_TOTAL_OBLIGATION",
+                    self.source,
+                    e.span,
+                    format!(
+                        "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is used as a value and has a `requires` precondition that cannot be checked at indirect call sites.",
+                        f.name, self.cur_fn_name, f.name
+                    ),
+                )
+                .with_hint(format!("Wrap `{}` in a lambda that checks its `requires` condition before calling `{}` directly.", f.name, f.name)),
+            );
+            return;
+        }
+        if f.is_total || is_total_impl || !self.domain_traps(f, source) {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                e.span,
+                format!(
+                    "Cannot prove that `{}` does not trap inside `total fn {}`: `{}` is used as a value, is not `total`, and has an unproved domain obligation (an index, key, divisor, precondition or `assert`).",
+                    f.name, self.cur_fn_name, f.name
+                ),
+            )
+            .with_hint(format!("Mark `{}` as `total fn` so its preconditions are checked statically, or guard the domain condition inside it.", f.name)),
         );
     }
 
@@ -3497,10 +3619,13 @@ impl<'r> Prover<'r> {
                 self.trap = true;
                 AV::Top
             }
-            ExprKind::Var(_) => match self.local(e) {
-                Some(b) => env.get(&b).cloned().unwrap_or(AV::Top),
-                None => AV::Top,
-            },
+            ExprKind::Var(_) => {
+                self.check_total_fn_value(e);
+                match self.local(e) {
+                    Some(b) => env.get(&b).cloned().unwrap_or(AV::Top),
+                    None => AV::Top,
+                }
+            }
             ExprKind::Ctor(_) => AV::Top,
             ExprKind::Unary(UnOp::Neg, x) => {
                 let v = self.eval(x, env);

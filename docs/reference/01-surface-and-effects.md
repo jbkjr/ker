@@ -92,6 +92,7 @@ cap effect Vault {                      // cap: no anonymous perform; must hold 
 - **`ctl`:** One-shot control. Handler may omit `resume`, store the one-shot continuation, or run code after `resume(v)`.
 - **`multi`:** May invoke `resume` zero, one, or many times.
 - **`-> Never`:** Unwinds the handled computation and executes inner `finally` clauses in LIFO order *before* running the clause; `resume` is not bound.
+- **Unwind order:** A `-> Never` op runs the inner `finally` clauses *before* its clause, while a `ctl` clause that never calls `resume` runs them *after* its body returns (a fatal trap runs them as it unwinds); in every case each inner `finally` executes under its own enclosing handlers, so an operation it performs reaches the handler that was around it (a sandbox, say), never an outer one.
 - **`cap effect`:** Disallows bare/anonymous performs; handlers must be named (`handle ... as h`), minting a fresh non-escaping skolem instance `E@s`.
 
 ### 3.2 Handlers, `state`, `finally`, `Mask`, and `OneShot`
@@ -109,6 +110,7 @@ cap effect Vault {                      // cap: no anonymous perform; must hold 
 - **Mathematical `total fn`:**
   - Must prove termination statically (structural recursion or proved decreasing measure — no runtime `decreases` traps).
   - Must statically discharge domain preconditions (`xs[i]`, `d[k]`, division/modulo by zero, empty `last`, callee `requires`) via `requires`, guards, `for i in range(0, len(xs))`, `indices()`, `enumerate()`, or `.get()` — otherwise emits `E_TOTAL_OBLIGATION`.
+  - In short, `total fn` statically discharges termination and the domain obligations (`xs[i]`, `d[k]`, div/mod, `assert`, callee `requires`, impls of `total` trait methods such as `Eq::eq` or `Add::add` even when the impl omits `total`, and non-`total` helpers whether called or passed as values); unproved `ensures` postconditions and `invariant` checks remain runtime checks unless statically `Proved`.
   - Plain `fn` keeps runtime checks for zero Day-1 friction.
   - Hardware representation limits (64-bit `Int` overflow, OOM, stack limit) sit outside `total fn` and are reported separately in `ker audit` (`may_overflow`).
 - **Unified `test` (unit & property tests):**

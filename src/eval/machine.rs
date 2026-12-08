@@ -238,13 +238,43 @@ enum Frame<'p> {
     Mask(&'p EffectKey),
     /// Evidence: cancels one pending `Mask` skip of this label.
     Dup(&'p EffectKey),
-    /// Running `finally` clauses: when the current one returns, run the
-    /// next of `pending` (the last entry first), then `then`.
-    Drain { pending: Vec<Fin<'p>>, then: Then<'p> },
+    /// A `finally` that no longer belongs to an installed handler: the
+    /// own `finally` of a handler whose clause is running (or of the head
+    /// handler of a dropped continuation). A value returning through it, or
+    /// an unwind passing it, runs the clause first (once).
+    Fin(Rc<FinState<'p>>, Option<Value<'p>>),
+    /// A `finally` clause is running on top of this frame on a normal exit:
+    /// when it returns (its value is discarded), do `then`. An unwind
+    /// passing it abandons `then`.
+    AfterFin(Then<'p>),
+    /// A `finally` clause is running on top of this frame in the middle of
+    /// an unwind: when it returns (its value is discarded), the unwind goes
+    /// on. Every frame below is still installed, so the clause runs under
+    /// its own enclosing handlers. A later unwind passing it supersedes it,
+    /// except a trap's, which can't be cancelled (the first error wins).
+    UnwindTo(Box<Unwind<'p>>),
+    /// The bottom of the unwind of a dropped continuation (`Unwind::Mark`).
+    Mark(u64),
     /// A clause that may abort a continuation holding `finally` clauses:
     /// when the clause returns and the continuation was never resumed, it
-    /// is unwound (its `finally` clauses run, innermost first).
+    /// is unwound (its `finally` clauses run, innermost first, each under
+    /// its own enclosing handlers).
     ClauseEnd(Rc<ContValue<'p>>),
+}
+
+/// An unwind in progress: frames are popped one at a time from the top,
+/// and every not-yet-run `finally` met on the way runs with the frames
+/// below it still installed.
+#[derive(Clone)]
+enum Unwind<'p> {
+    /// A `-> Never` operation: unwind to the handler `prompt`, pop it, and
+    /// run its clause (`then`); the handler's own `finally` runs when the
+    /// clause exits.
+    Prompt(u64, Then<'p>),
+    /// A dropped continuation: unwind to `Frame::Mark(id)`, then `then`.
+    Mark(u64, Then<'p>),
+    /// A trap: unwind everything; the error leaves the machine.
+    Trap(EvalError),
 }
 
 /// What to do after a drain of `finally` clauses.
@@ -253,10 +283,6 @@ enum Then<'p> {
     Return(Value<'p>),
     Call(FnId, Vec<Value<'p>>),
 }
-
-/// A pending `finally`: the shared once-only clause and the handler state
-/// it sees.
-type Fin<'p> = (Rc<FinState<'p>>, Option<Value<'p>>);
 
 /// A handler installation's `finally` clause. Shared by every copy of the
 /// installation (multi-shot resumes), so it runs once per dynamic entry.
@@ -281,38 +307,15 @@ struct HandlerFrame<'p> {
     fin: Option<Rc<FinState<'p>>>,
 }
 
-/// Collect the not-yet-run `finally` clauses of `frames` (bottom to top),
-/// marking them done, into `out` (whose last entry runs first). Live
-/// continuations held by `ClauseEnd` frames are unwound with them.
-fn collect_fins<'p>(frames: &[Frame<'p>], out: &mut Vec<Fin<'p>>) {
-    for f in frames {
-        match f {
-            Frame::Handler(h) => {
-                if let Some(fin) = &h.fin {
-                    if !fin.done.get() {
-                        fin.done.set(true);
-                        out.push((fin.clone(), h.state.clone()));
-                    }
-                }
-            }
-            Frame::Drain { pending, .. } => out.extend(pending.iter().cloned()),
-            Frame::ClauseEnd(k) => {
-                if k.state.get() == ContState::Live {
-                    k.state.set(ContState::Unwound);
-                    let inner = std::mem::take(&mut *k.frames.borrow_mut());
-                    collect_fins(&inner, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
+/// Whether dropping a continuation made of `frames` has work to do: a
+/// `finally` still to run, a live continuation of its own, or a trap's
+/// unwind it must rejoin.
 fn has_fins(frames: &[Frame]) -> bool {
     frames.iter().any(|f| match f {
         Frame::Handler(h) => h.fin.as_ref().is_some_and(|f| !f.done.get()),
-        Frame::Drain { pending, .. } => !pending.is_empty(),
+        Frame::Fin(fin, _) => !fin.done.get(),
         Frame::ClauseEnd(k) => k.state.get() == ContState::Live,
+        Frame::UnwindTo(u) => matches!(**u, Unwind::Trap(_)),
         _ => false,
     })
 }
@@ -548,7 +551,16 @@ impl<'p, 'h> Machine<'p, 'h> {
             };
             step = match r {
                 Ok(s) => s,
-                Err(e) => return Err(self.unwind(e)),
+                // A trap unwinds the whole stack frame by frame; the error
+                // comes back out once the stack is empty.
+                Err(e) if self.stack.is_empty() => return Err(e),
+                Err(e) => match self.unwind_to(Unwind::Trap(e)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.stack.clear();
+                        return Err(e);
+                    }
+                },
             };
         }
     }
@@ -582,7 +594,8 @@ impl<'p, 'h> Machine<'p, 'h> {
                 match h.fin {
                     Some(fin) if !fin.done.get() => {
                         fin.done.set(true);
-                        self.drain(vec![(fin, h.state)], then)
+                        self.stack.push(Frame::AfterFin(then));
+                        self.enter_fin(&fin, h.state)
                     }
                     _ => self.then(then),
                 }
@@ -593,35 +606,126 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.tail = false;
                 Ok(Step::Eval(body))
             }
-            Frame::Mask(_) | Frame::Dup(_) => Ok(Step::Return(v)),
-            Frame::Drain { pending, then } => self.drain(pending, then),
-            Frame::ClauseEnd(k) => {
-                if k.state.get() == ContState::Live {
-                    k.state.set(ContState::Unwound);
-                    let frames = std::mem::take(&mut *k.frames.borrow_mut());
-                    let mut fins = Vec::new();
-                    collect_fins(&frames, &mut fins);
-                    drop(frames);
-                    // `collect_fins` lists bottom to top; the innermost runs first.
-                    self.drain(fins, Then::Return(v))
-                } else {
-                    Ok(Step::Return(v))
+            Frame::Mask(_) | Frame::Dup(_) | Frame::Mark(_) => Ok(Step::Return(v)),
+            Frame::Fin(fin, state) => {
+                if fin.done.get() {
+                    return Ok(Step::Return(v));
                 }
+                fin.done.set(true);
+                self.stack.push(Frame::AfterFin(Then::Return(v)));
+                self.enter_fin(&fin, state)
+            }
+            Frame::AfterFin(then) => self.then(then),
+            Frame::UnwindTo(u) => self.unwind_to(*u),
+            Frame::ClauseEnd(k) => {
+                if k.state.get() != ContState::Live {
+                    return Ok(Step::Return(v));
+                }
+                k.state.set(ContState::Unwound);
+                let frames = std::mem::take(&mut *k.frames.borrow_mut());
+                if !has_fins(&frames) {
+                    return Ok(Step::Return(v));
+                }
+                // The dropped continuation goes back on the stack above a
+                // mark and is unwound frame by frame: each of its `finally`
+                // clauses runs under its own enclosing handlers.
+                self.next_prompt += 1;
+                let id = self.next_prompt;
+                self.stack.push(Frame::Mark(id));
+                self.push_dropped(frames);
+                self.unwind_to(Unwind::Mark(id, Then::Return(v)))
             }
         }
     }
 
-    /// Run the pending `finally` clauses (last entry first), then `then`.
-    fn drain(&mut self, mut pending: Vec<Fin<'p>>, then: Then<'p>) -> R<Step<'p>> {
-        match pending.pop() {
-            None => self.then(then),
-            Some((fin, state)) => {
-                self.stack.push(Frame::Drain { pending, then });
-                let mut args = fin.caps.clone();
-                if let Some(s) = state {
-                    args.push(s);
+    /// Enter a `finally` clause with the handler state it sees.
+    fn enter_fin(&mut self, fin: &FinState<'p>, state: Option<Value<'p>>) -> R<Step<'p>> {
+        let mut args = fin.caps.clone();
+        if let Some(s) = state {
+            args.push(s);
+        }
+        self.enter(fin.func, args)
+    }
+
+    /// Put the frames of a dropped continuation back on the stack to be
+    /// unwound. Its head handler already ran the clause that dropped it, so
+    /// it is no longer installed: only its `finally` is kept, to run after
+    /// the frames above it.
+    fn push_dropped(&mut self, mut frames: Vec<Frame<'p>>) {
+        if let Some(Frame::Handler(_)) = frames.first() {
+            let Frame::Handler(h) = frames.remove(0) else { unreachable!() };
+            if let Some(fin) = h.fin {
+                if !fin.done.get() {
+                    self.stack.push(Frame::Fin(fin, h.state));
                 }
-                self.enter(fin.func, args)
+            }
+        }
+        self.stack.extend(frames);
+    }
+
+    /// Unwind the stack one frame at a time toward `u`'s target. A
+    /// not-yet-run `finally` met on the way runs right there, with every
+    /// frame below it still installed (so an operation it performs reaches
+    /// the handlers that enclose it, never an outer one), under a
+    /// `Frame::UnwindTo` that resumes this unwind when it returns.
+    fn unwind_to(&mut self, mut u: Unwind<'p>) -> R<Step<'p>> {
+        self.pending_ev.clear();
+        loop {
+            let Some(f) = self.stack.pop() else {
+                return Err(match u {
+                    Unwind::Trap(e) => e,
+                    _ => self.internal("the target of an unwind is not on the stack"),
+                });
+            };
+            match f {
+                Frame::Handler(h) => {
+                    if matches!(&u, Unwind::Prompt(p, _) if *p == h.prompt) {
+                        let Unwind::Prompt(_, then) = u else { unreachable!() };
+                        // The handler's own `finally` belongs to the
+                        // clause's exit.
+                        if let Some(fin) = h.fin {
+                            if !fin.done.get() {
+                                self.stack.push(Frame::Fin(fin, h.state));
+                            }
+                        }
+                        return self.then(then);
+                    }
+                    if let Some(fin) = h.fin {
+                        if !fin.done.get() {
+                            fin.done.set(true);
+                            self.stack.push(Frame::UnwindTo(Box::new(u)));
+                            return self.enter_fin(&fin, h.state);
+                        }
+                    }
+                }
+                Frame::Fin(fin, state) => {
+                    if !fin.done.get() {
+                        fin.done.set(true);
+                        self.stack.push(Frame::UnwindTo(Box::new(u)));
+                        return self.enter_fin(&fin, state);
+                    }
+                }
+                Frame::Mark(id) => {
+                    if matches!(&u, Unwind::Mark(m, _) if *m == id) {
+                        let Unwind::Mark(_, then) = u else { unreachable!() };
+                        return self.then(then);
+                    }
+                }
+                Frame::UnwindTo(old) => {
+                    // A trap's unwind can't be cancelled by an abort out of
+                    // one of its `finally` clauses, and the first error wins.
+                    if let Unwind::Trap(e) = *old {
+                        u = Unwind::Trap(e);
+                    }
+                }
+                Frame::ClauseEnd(k) => {
+                    if k.state.get() == ContState::Live {
+                        k.state.set(ContState::Unwound);
+                        let frames = std::mem::take(&mut *k.frames.borrow_mut());
+                        self.push_dropped(frames);
+                    }
+                }
+                Frame::AfterFin(_) | Frame::Let { .. } | Frame::Loop { .. } | Frame::Mask(_) | Frame::Dup(_) => {}
             }
         }
     }
@@ -631,26 +735,6 @@ impl<'p, 'h> Machine<'p, 'h> {
             Then::Return(v) => Ok(Step::Return(v)),
             Then::Call(f, args) => self.enter(f, args),
         }
-    }
-
-    /// A trap unwinds the whole stack: every pending `finally` still runs
-    /// (innermost first, each on its own stack); the first error wins.
-    fn unwind(&mut self, err: EvalError) -> EvalError {
-        let frames = std::mem::take(&mut self.stack);
-        self.pending_ev.clear();
-        let mut fins = Vec::new();
-        collect_fins(&frames, &mut fins);
-        drop(frames);
-        while let Some((fin, state)) = fins.pop() {
-            let mut args = fin.caps.clone();
-            if let Some(s) = state {
-                args.push(s);
-            }
-            // A trap in a `finally` is dropped: the first error wins.
-            let _ = self.enter(fin.func, args).and_then(|s| self.run(s));
-            self.stack.clear();
-        }
-        err
     }
 
     // ---- errors ---------------------------------------------------------
@@ -1058,31 +1142,22 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             return Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("`{}.{}` was performed, but no handler for `{}` is installed.", e.name, opname, e.name)));
         };
-        if !tail_ret {
-            self.push_ret(var, body);
-        }
-        let frames = self.stack.split_off(i);
-        let (func, mut argv, state) = match &frames[0] {
+        let (func, mut argv, state, prompt) = match &self.stack[i] {
             Frame::Handler(h) => match h.caps.clauses.get(op as usize) {
-                Some((f, caps)) => (*f, caps.clone(), h.state.clone()),
+                Some((f, caps)) => (*f, caps.clone(), h.state.clone(), h.prompt),
                 None => return Err(self.internal("handler has no clause for this operation")),
             },
             _ => return Err(self.internal("continuation does not start at a handler")),
         };
         let multi = e.ops.get(op as usize).is_some_and(|o| o.multi);
         if e.ops.get(op as usize).is_some_and(|o| o.abort) {
-            // A `-> Never` operation unwinds the handled computation first:
-            // the `finally` clauses strictly inside the handler run,
-            // innermost first, *before* the clause. The handler's own
-            // `finally` still belongs to the clause's exit, so its frame is
-            // kept in a continuation the clause's `ClauseEnd` unwinds.
-            let mut frames = frames;
-            let inner = frames.split_off(1);
-            let mut fins = Vec::new();
-            collect_fins(&inner, &mut fins);
-            drop(inner);
-            let own = Rc::new(ContValue { frames: std::cell::RefCell::new(frames), multi: false, state: std::cell::Cell::new(ContState::Live) });
-            self.stack.push(Frame::ClauseEnd(own));
+            // A `-> Never` operation unwinds the handled computation first,
+            // one frame at a time: the `finally` clauses strictly inside the
+            // handler run, innermost first, *before* the clause, each with
+            // the frames below it (the catching handler included) still
+            // installed. The handler's own `finally` belongs to the
+            // clause's exit.
+            self.pending_ev.clear();
             // The clause has no `resume`; what it receives is already unwound.
             let k = Rc::new(ContValue { frames: std::cell::RefCell::new(Vec::new()), multi: false, state: std::cell::Cell::new(ContState::Unwound) });
             argv.extend(args);
@@ -1090,8 +1165,12 @@ impl<'p, 'h> Machine<'p, 'h> {
             if let Some(s) = state {
                 argv.push(s);
             }
-            return self.drain(fins, Then::Call(func, argv));
+            return self.unwind_to(Unwind::Prompt(prompt, Then::Call(func, argv)));
         }
+        if !tail_ret {
+            self.push_ret(var, body);
+        }
+        let frames = self.stack.split_off(i);
         // A one-shot continuation always gets a `ClauseEnd`: when the clause
         // returns without resuming it, it is unwound (running any `finally`
         // clauses it holds), so resuming it later — after it escaped the

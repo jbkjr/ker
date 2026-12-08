@@ -850,3 +850,63 @@ fn low1_while_in_total_fn_suggests_for_or_recursion() {
     let hint = d.hint.clone().unwrap_or_default();
     assert!(hint.contains("`for`") && hint.contains("`decreases`") && hint.contains("recursive `total fn`"), "{hint}");
 }
+
+#[test]
+fn b2_impls_of_total_trait_methods_carry_domain_obligations_without_total() {
+    let st = "struct V { xs: Array[Int] }\n";
+    for imp in [
+        "impl Eq[V] { fn eq(a, b) { a.xs[0] == b.xs[0] } }",
+        "impl Ord[V] { fn cmp(a, b) { cmp(a.xs[0], b.xs[0]) } }",
+        "impl Add[V] { fn add(a, b) { V { xs: [a.xs[0] + b.xs[0]] } } }",
+        "impl Show[V] { fn show(a) { \"V{a.xs[0]}\" } }",
+        "impl Eq[V] { fn eq(a, b) { int::quot(len(a.xs), len(b.xs)) == 1 } }",
+    ] {
+        let c = assert_total_obligation(&format!("{st}{imp}\ntotal fn f(a: V, b: V) -> Bool {{ a == b }}\n"));
+        let d = c.user_diagnostics().find(|d| d.code == "E_TOTAL_OBLIGATION").unwrap();
+        let line = c.sources.get(d.source).line_col(d.span.start).line;
+        assert_eq!(line, 2, "the obligation is reported in the impl body: {}", c.render());
+    }
+    // Trap-free impls without `total` check; so does a guarded index.
+    assert_checks(&format!("{st}impl Eq[V] {{ fn eq(a, b) {{ a.xs == b.xs }} }}\ntotal fn f(a: V, b: V) -> Bool {{ a == b }}\n"));
+    assert_checks(&format!(
+        "{st}impl Show[V] {{ fn show(a) {{ let xs = a.xs; if len(xs) > 0 {{ \"V{{xs[0]}}\" }} else {{ \"V\" }} }} }}\n"
+    ));
+    // A non-`total` trait method keeps runtime checks in its impls.
+    assert_checks("trait Pick[c] {\n  fn pick(self: c) -> Int\n}\nstruct W { xs: Array[Int] }\nimpl Pick[W] { fn pick(self) { self.xs[0] } }\n");
+    // `Index::index` impls are checked as `total` too (callers prove `has`).
+    assert_total_obligation(
+        "struct B { xs: Array[Int] }\nimpl Index[B] {\n  type Key = Int\n  type Val = Int\n  fn index(self, k) { self.xs[k] }\n  fn has(self, k) { 0 <= k and k < len(self.xs) }\n}\n",
+    );
+}
+
+#[test]
+fn m3_trapping_plain_fn_used_as_a_value_in_total_fn_is_an_obligation() {
+    let defs = "fn g(i: Int) -> Int { [1, 2][i] }\ntotal fn apply(f: total (Int) -> Int, i: Int) -> Int { f(i) }\n";
+    for body in [
+        "total fn t(xs: Array[Int], i: Int) -> Array[Int] { xs.map(g) }",
+        "total fn t(xs: Array[Int], i: Int) -> Int { let h = g; h(i) }",
+        "total fn t(xs: Array[Int], i: Int) -> Int { [g][0](i) }",
+        "total fn t(xs: Array[Int], i: Int) -> Int { apply(g, i) }",
+    ] {
+        let c = assert_total_obligation(&format!("{defs}{body}\n"));
+        let n = c.user_diagnostics().filter(|d| d.code == "E_TOTAL_OBLIGATION").count();
+        assert_eq!(n, 1, "exactly one obligation for `{body}`:\n{}", c.render());
+        let d = c.user_diagnostics().find(|d| d.code == "E_TOTAL_OBLIGATION").unwrap();
+        assert!(d.message.contains("`g`") && d.message.contains("value"), "{}", d.message);
+    }
+    // A direct call reports once, with the callee message.
+    let c = assert_total_obligation(&format!("{defs}total fn t(i: Int) -> Int {{ g(i) }}\n"));
+    assert_eq!(c.user_diagnostics().filter(|d| d.code == "E_TOTAL_OBLIGATION").count(), 1, "{}", c.render());
+    // Trap-free plain helpers and `total` helpers are fine as values.
+    assert_checks("fn s(i: Int) -> Int { i * 2 }\ntotal fn tg(i: Int) -> Int requires 0 <= i and i < 2 { [1, 2][i] }\ntotal fn t(xs: Array[Int]) -> Array[Int] { xs.map(s) }\ntotal fn u(i: Int) -> Int { let h = s; h(i) }\n");
+    // A plain `fn` may pass trapping helpers around.
+    assert_checks(&format!("{defs}fn t(xs: Array[Int]) -> Array[Int] {{ xs.map(g) }}\n"));
+    // Even a `total fn` with a `requires` precondition (or `last`, `int::quot`, `index`)
+    // cannot be passed as an indirect value inside a `total fn`.
+    assert_total_obligation(
+        "total fn div1(x: Int) -> Int requires x != 0 { int::quot(10, x) }\ntotal fn bad(xs: Array[Int]) -> Array[Int] { xs.map(div1) }\n",
+    );
+    assert_total_obligation("total fn bad(xs: Array[Array[Int]]) -> Array[Int] { xs.map(last) }\n");
+    assert_total_obligation("total fn bad() -> Int { let f = int::quot; f(10, 0) }\n");
+    assert_total_obligation("total fn bad(xs: Array[Int]) -> Int { let f = index; f(xs, 99) }\n");
+}

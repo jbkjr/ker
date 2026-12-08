@@ -1017,11 +1017,14 @@ fn f(w: Weird) -> Weird
 
 #[test]
 fn sol_m2_audit_may_trap_detects_format_spec_and_trapping_custom_impls() {
+    // Fable B2: an impl of a `total fn` trait method carries the domain
+    // obligations, so these custom impls trap on Int overflow (a trap, but
+    // not a domain obligation) rather than on a divisor.
     let src = "\
 struct BadEq { n: Int }
 impl Eq[BadEq] {
   fn eq(a: BadEq, b: BadEq) -> Bool {
-    int::quot(a.n, b.n) == 1
+    a.n * b.n == 1
   }
 }
 
@@ -1035,7 +1038,7 @@ impl Eq[GoodEq] {
 struct BadShow { n: Int }
 impl Show[BadShow] {
   fn show(x: BadShow) -> String {
-    show(int::quot(1, x.n))
+    show(x.n * x.n)
   }
 }
 
@@ -1193,7 +1196,7 @@ impl Eq[Bad] {
 }
 impl Ord[Bad] {
   fn cmp(a: Bad, b: Bad) -> Ordering {
-    cmp(int::quot(a.n, b.n), 1)
+    cmp(a.n * b.n, 1)
   }
 }
 struct Good { n: Int }

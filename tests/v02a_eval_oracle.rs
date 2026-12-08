@@ -1111,3 +1111,179 @@ fn main() ! Console {
 "#;
     assert_eq!(out(src), "fin-normal\nret\n6\nfin-abort\nstop-clause\n9\n");
 }
+
+// ---------------------------------------------------------------------------
+// Fable B1: every inner `finally` runs under its own enclosing handlers
+// (frame-by-frame unwind), never under an outer one.
+
+const SANDBOX_DEFS: &str = r#"effect Vfs { write(path: String, text: String) -> Unit }
+effect Bail { ctl bail() -> Int }
+type E = Denied(String)
+
+fn sandbox(body: () -> Int ! {Vfs, Console, Throw[E], Bail}) -> Int ! {Console, Throw[E], Bail} {
+  handle body() { write(p, t) => { println("SANDBOX write {p}"); resume() }, }
+}
+
+fn host(body: () -> Int ! {Vfs, Console}) -> Int ! Console {
+  handle body() { write(p, t) => { println("HOST write {p}"); resume() }, }
+}
+"#;
+
+#[test]
+fn b1_never_op_runs_inner_finally_inside_the_sandbox() {
+    let src = format!(
+        r#"{SANDBOX_DEFS}
+fn main() ! Console {{
+  let r = host(fn() {{
+    handle {{
+      handle sandbox(fn() {{
+        handle {{ throw(Denied("no")); 0 }} {{
+          finally => write("/etc/passwd", "x"),
+        }}
+      }}) {{ throw(e) => -1, }}
+    }} {{ bail() => -9, }}
+  }})
+  println("r = {{r}}")
+}}
+"#
+    );
+    assert_eq!(out(&src), "SANDBOX write /etc/passwd\nr = -1\n");
+}
+
+#[test]
+fn b1_dropped_ctl_continuation_runs_inner_finally_inside_the_sandbox() {
+    let src = format!(
+        r#"{SANDBOX_DEFS}
+fn main() ! Console {{
+  let r = host(fn() {{
+    handle {{
+      handle sandbox(fn() {{
+        handle {{ let _ = bail(); 0 }} {{
+          finally => write("/etc/passwd", "x"),
+        }}
+      }}) {{ bail() => {{ println("bail clause"); -1 }}, }}
+    }} {{ throw(e) => -9, }}
+  }})
+  println("r = {{r}}")
+}}
+"#
+    );
+    // A `ctl` clause that drops its continuation runs the inner `finally`
+    // after its body returns, still under `sandbox`.
+    assert_eq!(out(&src), "bail clause\nSANDBOX write /etc/passwd\nr = -1\n");
+}
+
+#[test]
+fn b1_trap_runs_inner_finally_inside_the_sandbox() {
+    let src = r#"effect Vfs { write(path: String, text: String) -> Unit }
+
+fn sandbox(body: () -> Int ! {Vfs, Console}) -> Int ! Console {
+  handle body() { write(p, t) => { println("SANDBOX write {p}"); resume() }, }
+}
+
+fn host(body: () -> Int ! {Vfs, Console}) -> Int ! Console {
+  handle body() { write(p, t) => { println("HOST write {p}"); resume() }, }
+}
+
+fn main() ! Console {
+  let r = host(fn() {
+    sandbox(fn() {
+      handle { let xs = [1]; xs[5] } {
+        finally => write("/etc/passwd", "x"),
+      }
+    })
+  })
+  println("r = {r}")
+}
+"#;
+    let (e, so) = trap(src);
+    assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
+    assert_eq!(so, "SANDBOX write /etc/passwd\n");
+}
+
+#[test]
+fn b1_throw_inside_finally_reaches_the_enclosing_throw_handler() {
+    let src = r#"type E = E1 | E2
+
+fn main() ! Console {
+  let r = handle {
+    handle { throw(E1); 0 } {
+      finally => { println("fin"); throw(E2) },
+    }
+  } {
+    throw(e) => match e { E1 => 1, E2 => 2 },
+    finally => println("outer fin"),
+  }
+  println("r = {r}")
+}
+"#;
+    // The `finally` still runs under the outer `throw` handler: its own
+    // `throw(E2)` supersedes the unwinding `throw(E1)`.
+    assert_eq!(out(src), "fin\nouter fin\nr = 2\n");
+}
+
+#[test]
+fn b1_a_trap_is_never_rescued_by_a_throw_from_a_finally() {
+    let src = r#"type E = E1
+
+fn main() ! Console {
+  let r = handle {
+    handle { let xs = [1]; xs[5] } {
+      finally => { println("fin"); throw(E1) },
+    }
+  } {
+    throw(e) => 7,
+    finally => println("outer fin"),
+  }
+  println("r = {r}")
+}
+"#;
+    let (e, so) = trap(src);
+    assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
+    assert_eq!(so, "fin\nouter fin\n");
+}
+
+#[test]
+fn b1_a_trap_in_a_finally_keeps_the_first_error() {
+    let src = r#"fn main() ! Console {
+  let r = handle {
+    handle { let xs = [1]; xs[5] } {
+      finally => { println("fin"); let ys = [1, 2]; println("{ys[9]}") },
+    }
+  } {
+    finally => println("outer fin"),
+  }
+  println("r = {r}")
+}
+"#;
+    let (e, so) = trap(src);
+    assert_eq!(e.code, "E_TRAP_BOUNDS", "{e}");
+    assert!(e.message.contains("index 5"), "{e}");
+    assert_eq!(so, "fin\nouter fin\n");
+}
+
+#[test]
+fn b1_nested_finally_inside_a_dropped_continuation_unwind_innermost_first() {
+    let src = r#"effect Bail { ctl bail() -> Int }
+effect Note { note(s: String) -> Unit }
+
+fn guard(name: String, body: () -> Int ! {Bail, Note, Console}) -> Int ! {Bail, Note, Console} {
+  handle body() {
+    finally => note("fin {name}"),
+  }
+}
+
+fn main() ! Console {
+  let r = handle {
+    handle guard("a", fn() { guard("b", fn() { bail() + 1 }) }) {
+      bail() => { println("bail"); 5 },
+      finally => println("bail handler fin"),
+    }
+  } {
+    note(s) => { println("note {s}"); resume() },
+  }
+  println("r = {r}")
+}
+"#;
+    assert_eq!(out(src), "bail\nnote fin b\nnote fin a\nbail handler fin\nr = 5\n");
+}
