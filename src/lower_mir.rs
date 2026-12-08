@@ -46,6 +46,9 @@ pub struct LoweredProgram {
     pub mir: Mir,
     pub entry: Option<Sym>,
     pub exports: Vec<Sym>,
+    /// v0.4: the MIR symbol of each core IR function (by `FnId` index),
+    /// `None` for functions the lowering dropped.
+    pub fn_syms: Vec<Option<Sym>>,
 }
 
 /// Lower a verified core IR program to MIR.
@@ -59,8 +62,9 @@ pub fn lower_core_to_mir_full(program: &ir::Program, opts: &NativeOptions) -> Re
     lx.run()?;
     let entry = program.entry.and_then(|f| lx.fsym[f.index()].clone());
     let exports = lx.exports.clone();
+    let fn_syms = lx.fsym.clone();
     let mir = lx.finish();
-    Ok(LoweredProgram { mir, entry, exports })
+    Ok(LoweredProgram { mir, entry, exports, fn_syms })
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,7 +1566,8 @@ impl<'p> Lx<'p> {
         for g in &p.globals {
             work.push(g.init);
         }
-        if self.shared {
+        // v0.4: a package object (no `main`) roots its exported functions.
+        if self.shared || p.entry.is_none() {
             work.extend(p.exports.iter().copied());
         }
         for ci in &p.core_impls {

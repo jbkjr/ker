@@ -1223,7 +1223,7 @@ impl Audit {
 
     pub fn to_json(&self) -> Json {
         Json::obj()
-            .with("schema_version", crate::diag::SCHEMA_VERSION)
+            .with("schema_version", crate::diag::SCHEMA_VERSION).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker audit")
             .with("tool_version", self.tool_version.as_str())
             .with("file", self.file.as_str())
@@ -1513,7 +1513,7 @@ impl QueryResult {
     }
 
     pub fn to_json(&self) -> Json {
-        Json::obj().with("schema_version", crate::diag::SCHEMA_VERSION).with("tool", "ker query").with("query", self.query.as_str()).with(
+        Json::obj().with("schema_version", crate::diag::SCHEMA_VERSION).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", "ker query").with("query", self.query.as_str()).with(
             "results",
             Json::Array(
                 self.hits

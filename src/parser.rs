@@ -575,6 +575,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ItemKind::Struct(self.struct_decl(vis, opaque)?)
             }
+            Tok::Lower(w) if w == "enum" && matches!(self.peek_at(1), Tok::Upper(_)) => {
+                self.bump();
+                ItemKind::Type(self.enum_decl(vis, opaque)?)
+            }
             Tok::Lower(w) if w == "row" && matches!(self.peek_at(1), Tok::Upper(_)) => {
                 let span = self.span();
                 return self.error(span, "Use `alias Name = { ... }` instead of `row`: an alias whose right-hand side is `{Effect, ...}` is a row alias (`pub alias Console = {Stdout, Stderr, Stdin}`).");
@@ -645,7 +649,7 @@ impl<'a> Parser<'a> {
                     let name = format!("laws {}{} for {}", effect.to_text(), type_args_text(&args), handler.to_text());
                     self.eat(&Tok::Semi);
                     let body = Block { stmts: Vec::new(), tail: None, span };
-                    ItemKind::Test(TestDecl { name, body, laws: Some(LawBinding { effect, args, handler, span }) })
+                    ItemKind::Test(TestDecl { name, body, laws: Some(LawBinding { effect, args, handler, span }), itest: false })
                 } else {
                     let name = self.expect_str("for the test name")?;
                     // `test "name" (x: Int) { bool_expr }` is a property test;
@@ -656,9 +660,16 @@ impl<'a> Parser<'a> {
                         ItemKind::Prop(PropDecl { name, params, body, law: None })
                     } else {
                         let body = self.block()?;
-                        ItemKind::Test(TestDecl { name, body, laws: None })
+                        ItemKind::Test(TestDecl { name, body, laws: None, itest: false })
                     }
                 }
+            }
+            Tok::Lower(w) if w == "itest" && matches!(self.peek_at(1), Tok::Str(_)) => {
+                // `itest "name" { stmts }`: a live host integration test (never cached).
+                self.bump();
+                let name = self.expect_str("for the integration test name")?;
+                let body = self.block()?;
+                ItemKind::Test(TestDecl { name, body, laws: None, itest: true })
             }
             other => {
                 let span = self.span();
@@ -926,31 +937,58 @@ impl<'a> Parser<'a> {
         self.eat(&Tok::Bar);
         let mut variants = Vec::new();
         loop {
-            let vstart = self.span().start;
-            let attrs = self.meta_attrs()?;
-            let (vname, _) = self.expect_upper("for a constructor name")?;
-            let fields = if self.eat(&Tok::LParen) {
-                let mut fields = Vec::new();
-                while !self.at(&Tok::RParen) {
-                    fields.push(self.ty()?);
-                    if !self.eat(&Tok::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&Tok::RParen, "to close the constructor fields")?;
-                VariantFields::Tuple(fields)
-            } else if self.at(&Tok::LBrace) {
-                VariantFields::Named(self.field_defs("to start the constructor's fields", false)?)
-            } else {
-                VariantFields::Tuple(Vec::new())
-            };
-            variants.push(Variant { attrs, name: vname, fields, span: Span::new(vstart, self.prev_end()) });
+            variants.push(self.variant()?);
             if !self.eat(&Tok::Bar) {
                 break;
             }
         }
         let (derives, invariants) = self.derives_and_invariants()?;
         Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants })
+    }
+
+    /// `enum Name[a] { A(Int), B { x: Int }, C }`: the same declaration as
+    /// `type Name[a] = A(Int) | B { x: Int } | C`, comma-separated in braces.
+    fn enum_decl(&mut self, vis: Visibility, opaque: bool) -> PResult<TypeDecl> {
+        let (name, name_span) = self.expect_upper("for the enum name")?;
+        let params = self.type_params()?;
+        self.expect(&Tok::LBrace, "to start the enum's constructors")?;
+        let mut variants = Vec::new();
+        while !self.at(&Tok::RBrace) {
+            variants.push(self.variant()?);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        let close = self.span();
+        self.expect(&Tok::RBrace, "to close the enum's constructors")?;
+        if variants.is_empty() {
+            return self.error(close, "An enum needs at least one constructor, like `enum Color { Red, Green }`.");
+        }
+        let (derives, invariants) = self.derives_and_invariants()?;
+        Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants })
+    }
+
+    /// One constructor of a `type` or `enum` declaration.
+    fn variant(&mut self) -> PResult<Variant> {
+        let vstart = self.span().start;
+        let attrs = self.meta_attrs()?;
+        let (vname, _) = self.expect_upper("for a constructor name")?;
+        let fields = if self.eat(&Tok::LParen) {
+            let mut fields = Vec::new();
+            while !self.at(&Tok::RParen) {
+                fields.push(self.ty()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen, "to close the constructor fields")?;
+            VariantFields::Tuple(fields)
+        } else if self.at(&Tok::LBrace) {
+            VariantFields::Named(self.field_defs("to start the constructor's fields", false)?)
+        } else {
+            VariantFields::Tuple(Vec::new())
+        };
+        Ok(Variant { attrs, name: vname, fields, span: Span::new(vstart, self.prev_end()) })
     }
 
     fn struct_decl(&mut self, vis: Visibility, opaque: bool) -> PResult<StructDecl> {

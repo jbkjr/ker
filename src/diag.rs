@@ -430,7 +430,7 @@ pub fn report_json(sources: &SourceMap, entry: SourceId, diags: &[Diagnostic], h
     let file = sources.get(entry);
     let ok = !diags.iter().any(|d| d.is_error());
     Json::obj()
-        .with("schema_version", SCHEMA_VERSION)
+        .with("schema_version", SCHEMA_VERSION).with("protocol", crate::json::PROTOCOL_VERSION)
         .with("tool", "ker")
         .with("tool_version", env!("CARGO_PKG_VERSION"))
         .with("file", file.name.as_str())

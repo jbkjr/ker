@@ -41,6 +41,13 @@ pub fn lower_program(c: &Checked) -> Result<Program, Vec<Diagnostic>> {
 /// contracts; `verify_proved` keeps the checks the prover discharged (as
 /// `proved` checks, whose failure is a prover soundness bug).
 pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Result<Program, Vec<Diagnostic>> {
+    lower_program_rooted(c, release, verify_proved, &[])
+}
+
+/// v0.4 separate compilation: lower with `roots` (non-generic functions)
+/// rooted as exports, so a package object compiles every function it owns
+/// whether or not its own tests or `main` reach it.
+pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roots: &[DefId]) -> Result<Program, Vec<Diagnostic>> {
     if !c.ok() {
         return Err(c.errors().cloned().collect());
     }
@@ -52,6 +59,7 @@ pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Re
     }
     l.declare();
     l.shared_exports = c.opts.shared_exports;
+    l.extra_roots = roots.to_vec();
     l.roots();
     l.drain();
     if !l.diags.is_empty() {
@@ -186,6 +194,9 @@ pub struct Lowerer<'r> {
     release: bool,
     /// Root the entry module's non-generic functions as exports.
     shared_exports: bool,
+    /// v0.4: further definitions rooted as exports (a package object's
+    /// non-generic functions).
+    extra_roots: Vec<DefId>,
     /// Keep statically proved checks (marked `proved`).
     verify_proved: bool,
     /// `verify_proved` only: domain obligations (index, key, divisor,
@@ -232,6 +243,7 @@ impl<'r> Lowerer<'r> {
             instance_counts: HashMap::new(),
             mono_failed: None,
             shared_exports: false,
+            extra_roots: Vec::new(),
             poly_decls: HashMap::new(),
             poly_insts: HashMap::new(),
             poly_tokens: 0,

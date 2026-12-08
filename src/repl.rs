@@ -53,6 +53,7 @@ Commands:
                             run this session's tests and props (failures print a replay)
   :audit                    capability audit of this session's definitions
   :iface                    signature-only interface of this session's definitions
+  :doc <name>     (:d)      a definition's signature and `///` documentation
   :reset                    forget every definition
   :help           (:h, :?)  show this help
   :quit           (:q)      leave the REPL (Ctrl-D works too)
@@ -315,8 +316,9 @@ fn classify(text: &str) -> InputKind {
         [Tok::Kw(Kw::Struct), ..] => InputKind::Decl,
         [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
         [Tok::At, ..] => InputKind::Decl,
-        [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" => InputKind::Decl,
+        [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" || w == "enum" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
+        [Tok::Lower(w), Tok::Str(_), ..] if w == "itest" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Fn), Tok::Lower(_), ..] if w == "total" => InputKind::Decl,
         _ => InputKind::Expr,
     }
@@ -519,6 +521,7 @@ impl Repl {
                     let _ = write!(out, "{}", tools::iface(&c));
                 }
             }
+            "d" | "doc" => self.doc(arg, out),
             "reset" => {
                 let n = self.decls.len();
                 self.decls.clear();
@@ -740,6 +743,46 @@ impl Repl {
         }
     }
 
+    /// `:doc name`: the signature and `///` documentation of a session
+    /// definition (or the signature of a standard-library function).
+    fn doc(&self, name: &str, out: &mut dyn Write) {
+        use crate::resolve::DefKind;
+        if name.is_empty() {
+            let _ = writeln!(out, "usage: :doc <name>   (for example  :doc map)");
+            return;
+        }
+        let c = Synth::build(&self.decls, &[], INPUT_NAME, None).check();
+        let def = |user: bool| c.resolved.defs.iter().rev().find(|d| d.is_std != user && d.name == name && matches!(d.kind, DefKind::Fn | DefKind::Let));
+        if let Some(d) = self.decls.iter().rev().find(|d| d.name == name) {
+            let docs: Vec<&str> = d.text.lines().map(str::trim).take_while(|l| l.starts_with("///")).map(|l| l.trim_start_matches("///").trim()).collect();
+            let sig = match def(true) {
+                Some(x) if c.ok() && x.kind == DefKind::Fn => tools::signature(&c, x.id),
+                _ => {
+                    let decl = d.text.lines().map(str::trim).find(|l| !l.starts_with("///")).unwrap_or("");
+                    decl.split_once('{').map(|(h, _)| h.trim_end()).unwrap_or(decl).to_string()
+                }
+            };
+            let _ = writeln!(out, "{}", sig);
+            if docs.is_empty() {
+                let _ = writeln!(out, "  (no documentation: add `///` lines before the declaration)");
+            } else {
+                for l in docs {
+                    let _ = writeln!(out, "  {}", l);
+                }
+            }
+            return;
+        }
+        match def(false) {
+            Some(x) if x.kind == DefKind::Fn => {
+                let module = x.qualified.rsplit_once("::").map(|(m, _)| m).unwrap_or("std");
+                let _ = writeln!(out, "fn {}  (from {})", tools::signature(&c, x.id).trim_start_matches("fn "), module);
+            }
+            _ => {
+                let _ = writeln!(out, "nothing named `{}` is defined in this session or the standard library.", name);
+            }
+        }
+    }
+
     /// `:type`: an expression's type and effect row, without running it.
     fn type_of(&self, expr: &str, out: &mut dyn Write) {
         self.type_or_effects(expr, false, out)
@@ -930,7 +973,8 @@ pub fn run_session(input: &mut dyn LineSource, out: &mut dyn Write, opts: Sessio
             continue;
         }
         buf.push_str(&line);
-        if !blank && Repl::needs_more(&buf) {
+        // Leading `///` doc comments wait for the declaration they document.
+        if !blank && (Repl::needs_more(&buf) || only_doc_comments(&buf)) {
             continue;
         }
         let flow = repl.submit(&buf, out);
@@ -943,6 +987,13 @@ pub fn run_session(input: &mut dyn LineSource, out: &mut dyn Write, opts: Sessio
             return 0;
         }
     }
+}
+
+/// True when every non-blank line of `buf` is a `///` doc comment: the
+/// declaration it documents is still to come.
+fn only_doc_comments(buf: &str) -> bool {
+    let mut lines = buf.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    lines.peek().is_some() && lines.all(|l| l.starts_with("///"))
 }
 
 /// Start the interactive REPL on the real terminal; returns the exit code.

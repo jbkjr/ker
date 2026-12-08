@@ -19,6 +19,12 @@ pub enum EmitMode {
     Exe { entry: Sym },
     /// Shared library exporting C-ABI `kt_export_<name>` entry points via `kt_ctx_run`.
     Shared,
+    /// v0.4 separate compilation: a package object (`pkg_a.o`) with no
+    /// `main` and no C-ABI exports. Everything is `static` except the
+    /// functions in [`EmitConfig::link_export`], which keep their
+    /// package-prefixed external names so that a client translation unit
+    /// links against them ([`EmitConfig::link_import`]).
+    Library,
 }
 
 /// Native CLI emission configuration (`ker build` / `ker run` semantics).
@@ -37,6 +43,19 @@ pub struct EmitConfig {
     pub mode: EmitMode,
     pub stats: bool,
     pub reuse: bool,
+    /// v0.4: functions this unit defines with external linkage under the
+    /// given package-prefixed C name (the functions of a package object).
+    /// A function that is not [`linkable_syms`]-eligible, or that this
+    /// unit has to emit in another shape (continuation frames, tail
+    /// requests, TRMC), stays `static`; [`LinkReport::provided`] lists
+    /// what was actually exported.
+    pub link_export: BTreeMap<Sym, String>,
+    /// v0.4: functions whose bodies come from another object, as
+    /// `(external C name, expected C prototype)`. The unit declares them
+    /// `extern` and emits no body, but only when the prototype it computes
+    /// itself is the same and the function is eligible here too; otherwise
+    /// it compiles its own `static` copy (never a mismatched call).
+    pub link_import: BTreeMap<Sym, (String, String)>,
 }
 
 impl EmitConfig {
@@ -45,8 +64,97 @@ impl EmitConfig {
             mode,
             stats: false,
             reuse: true,
+            link_export: BTreeMap::new(),
+            link_import: BTreeMap::new(),
         }
     }
+}
+
+/// What [`emit_c11_linked`] did with the cross-object functions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkReport {
+    /// `(function, external C name, C prototype)` defined with external linkage.
+    pub provided: Vec<(Sym, String, String)>,
+    /// `(function, external C name)` declared `extern` (no body emitted).
+    pub imported: Vec<(Sym, String)>,
+}
+
+/// Is `rep` a plain scalar carried by value in the same C type in every
+/// translation unit (no layout, descriptor or image dependence)?
+fn link_scalar(rep: Rep) -> bool {
+    matches!(
+        rep,
+        Rep::Unit | Rep::I64 | Rep::F64 | Rep::I32 | Rep::F32 | Rep::U8 | Rep::Bool | Rep::I8 | Rep::I16 | Rep::U16 | Rep::U32 | Rep::U64 | Rep::Char
+    )
+}
+
+/// v0.4 separate compilation: the functions of `lir` whose compiled code is
+/// independent of the translation unit's image, so one object file can
+/// define them for another unit's callers. Such a function takes and
+/// returns only scalars (plus the leading evidence word), holds only scalar
+/// or evidence values, performs no effect, allocates nothing, installs no
+/// handler, reads no global, takes no part in a merged tail cycle or
+/// `@tco` loop, tail-calls only itself, and calls only primitives and other
+/// such functions. Descriptor ids, handler ids, global slots and closure
+/// layouts are per-unit numbering, so anything that touches them stays in
+/// the unit that numbered them.
+pub fn linkable_syms(lir: &Lir) -> BTreeSet<Sym> {
+    let mut cand: BTreeSet<Sym> = BTreeSet::new();
+    for (sym, fun) in &lir.funcs {
+        let sig = &lir.sigs[fun.sig.index()];
+        if lir.tco.contains(sym) || lir.tail_cycles.contains_key(sym) || !sig.unique_params.is_empty() {
+            continue;
+        }
+        let params_ok = sig.params.iter().enumerate().all(|(i, p)| link_scalar(p.rep) || (i == 0 && p.rep == Rep::Evidence));
+        if !params_ok || !link_scalar(sig.result.rep) {
+            continue;
+        }
+        if fun.vals.iter().any(|v| !link_scalar(v.rep) && v.rep != Rep::Evidence) {
+            continue;
+        }
+        let ops_ok = fun.blocks.iter().all(|b| {
+            b.insts.iter().all(|(_, op, _)| {
+                matches!(op, Op::Const(_) | Op::Pure(..) | Op::Borrow(_) | Op::Dup(_) | Op::Drop(_) | Op::Call(Target::Direct(_) | Target::Prim(_), _))
+            }) && match &b.end.0 {
+                Term::Jump(_) | Term::Branch(..) | Term::Switch(..) | Term::Return(_) | Term::Trap(..) => true,
+                Term::Invoke { callee: Target::Direct(_) | Target::Prim(_), suspend: None, .. } => true,
+                Term::TailCall(Target::Direct(t), _) => t == sym,
+                _ => false,
+            }
+        });
+        if ops_ok {
+            cand.insert(sym.clone());
+        }
+    }
+    // Callees must be eligible too (greatest fixpoint).
+    loop {
+        let drop: Vec<Sym> = cand
+            .iter()
+            .filter(|s| {
+                lir.funcs[*s].blocks.iter().any(|b| {
+                    let call_bad = b.insts.iter().any(|(_, op, _)| matches!(op, Op::Call(Target::Direct(t), _) if !cand.contains(t)));
+                    let term_bad = matches!(&b.end.0, Term::Invoke { callee: Target::Direct(t), .. } if !cand.contains(t));
+                    call_bad || term_bad
+                })
+            })
+            .cloned()
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for s in drop {
+            cand.remove(&s);
+        }
+    }
+    cand
+}
+
+/// Emit with native CLI semantics plus v0.4 cross-object linkage
+/// ([`EmitConfig::link_export`] / [`EmitConfig::link_import`]).
+pub fn emit_c11_linked(lir: &Lir, exports: &[Sym], config: &EmitConfig) -> Result<(String, LinkReport), Vec<String>> {
+    let mut report = LinkReport::default();
+    let c = emit_c11_core(lir, exports, config.mode.clone(), Some(config.clone()), Some(&mut report))?;
+    Ok((c, report))
 }
 
 /// Gate LIR through `verify_lir_for_emission` and emit a self-contained C11
@@ -76,6 +184,16 @@ fn emit_c11_impl(
     exports: &[Sym],
     mode: EmitMode,
     config: Option<EmitConfig>,
+) -> Result<String, Vec<String>> {
+    emit_c11_core(lir, exports, mode, config, None)
+}
+
+fn emit_c11_core(
+    lir: &Lir,
+    exports: &[Sym],
+    mode: EmitMode,
+    config: Option<EmitConfig>,
+    link_report: Option<&mut LinkReport>,
 ) -> Result<String, Vec<String>> {
     // Mandatory verified-LIR gate (also rejects general suspension with E_NATIVE_UNSUPPORTED).
     verify_lir_for_emission(lir)?;
@@ -180,7 +298,12 @@ fn emit_c11_impl(
 
     let mut emitter = Emitter::new(lir, extern_cnames, export_names, mode);
     emitter.config = config;
+    emitter.resolve_linkage();
     emitter.emit_unit()?;
+    if let Some(r) = link_report {
+        r.provided = emitter.link_provided.iter().map(|(s, (n, p))| (s.clone(), n.clone(), p.clone())).collect();
+        r.imported = emitter.link_imported.iter().map(|(s, n)| (s.clone(), n.clone())).collect();
+    }
     Ok(emitter.out)
 }
 
@@ -1056,6 +1179,10 @@ struct Emitter<'a> {
     tail_clo_sigs: BTreeSet<Sig>,
     /// Whether the function being emitted is in `tail_bounce`.
     tb_cur: bool,
+    /// v0.4: functions defined here with external linkage: `(C name, prototype)`.
+    link_provided: BTreeMap<Sym, (String, String)>,
+    /// v0.4: functions declared `extern` here (bodies in another object).
+    link_imported: BTreeMap<Sym, String>,
 }
 
 /// The capture slots each handler's prompt container holds (from its
@@ -1235,6 +1362,62 @@ impl<'a> Emitter<'a> {
             tail_bounce,
             tail_clo_sigs,
             tb_cur: false,
+            link_provided: BTreeMap::new(),
+            link_imported: BTreeMap::new(),
+        }
+    }
+
+    /// The C prototype of `sym` as this unit declares it (`ret(params)`).
+    fn link_proto(&self, sym: &Sym) -> String {
+        let sig = &self.lir.sigs[self.lir.funcs[sym].sig.index()];
+        let mut params = String::from("KtCtx *");
+        for p in &sig.params {
+            let _ = write!(params, ", {}", self.c_type(p.rep));
+        }
+        format!("{}({})", self.c_type(sig.result.rep), params)
+    }
+
+    /// Whether this unit would emit `sym` as one plain C function under its
+    /// own name (no frames, tail-request or TRMC variant, not inlined).
+    fn plain_shape(&self, sym: &Sym) -> bool {
+        let fun = &self.lir.funcs[sym];
+        !self.tail_bounce.contains(sym)
+            && !(self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym))
+            && crate::tco::emitter_loop_sites(fun, sym, &self.lir.sigs, &self.lir.layouts).iter().all(|s| s.cons.is_none())
+            && !inline_clause(self.lir, sym)
+    }
+
+    /// v0.4: decide which functions get external linkage or come from
+    /// another object, and rename them.
+    fn resolve_linkage(&mut self) {
+        let Some(cfg) = self.config.clone() else { return };
+        if cfg.link_export.is_empty() && cfg.link_import.is_empty() {
+            return;
+        }
+        let eligible = linkable_syms(self.lir);
+        for (sym, cname) in &cfg.link_export {
+            if eligible.contains(sym) && self.plain_shape(sym) {
+                let proto = self.link_proto(sym);
+                self.link_provided.insert(sym.clone(), (cname.clone(), proto));
+            }
+        }
+        for (sym, (cname, proto)) in &cfg.link_import {
+            if self.link_provided.contains_key(sym) || !eligible.contains(sym) || !self.plain_shape(sym) {
+                continue;
+            }
+            if &self.link_proto(sym) == proto {
+                self.link_imported.insert(sym.clone(), cname.clone());
+            }
+        }
+        for (sym, (cname, _)) in &self.link_provided {
+            if let Some(e) = self.fn_names.get_mut(sym) {
+                e.1 = cname.clone();
+            }
+        }
+        for (sym, cname) in &self.link_imported {
+            if let Some(e) = self.fn_names.get_mut(sym) {
+                e.1 = cname.clone();
+            }
         }
     }
 
@@ -2123,7 +2306,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             for (i, p) in sig.params.iter().enumerate() {
                 let _ = write!(params, ", {} kt_p_{i}", self.c_type(p.rep));
             }
-            let _ = writeln!(self.out, "KT_MAYBE_UNUSED static {ret} {cname}({params});");
+            let linkage = if self.link_imported.contains_key(sym) {
+                "extern "
+            } else if self.link_provided.contains_key(sym) {
+                ""
+            } else {
+                "KT_MAYBE_UNUSED static "
+            };
+            let _ = writeln!(self.out, "{linkage}{ret} {cname}({params});");
         }
         if !self.tail_bounce.is_empty() {
             // v0.3 tail requests: a `_tb` body returns a tail call as a
@@ -2785,6 +2975,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     }
 
     fn emit_function(&mut self, sym: &Sym) -> Result<(), Vec<String>> {
+        if self.link_imported.contains_key(sym) {
+            // v0.4: the body lives in the providing package's object.
+            return Ok(());
+        }
         let fun = &self.lir.funcs[sym];
         let sig = &self.lir.sigs[fun.sig.index()];
         let (fn_idx, cname) = self.fn_names[sym].clone();
@@ -2920,7 +3114,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         // below the deepest check, so it skips its own check (rc2: the
         // check reloads the limit on every step of a Tail loop).
         let check_stack = inl.is_empty();
-        let _ = write!(self.out, "KT_MAYBE_UNUSED static {inl}{ret} {impl_name}({params}) {{");
+        let storage = if self.link_provided.contains_key(sym) { "" } else { "KT_MAYBE_UNUSED static " };
+        let _ = write!(self.out, "{storage}{inl}{ret} {impl_name}({params}) {{");
         // The frame bound comment and stack check go here once the body's
         // text (and so its bound) is known.
         let body_start = self.out.len();

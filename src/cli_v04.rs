@@ -1,0 +1,708 @@
+//! v0.4 package and tooling commands of the `ker` binary: `new`, `init`,
+//! `doc`, `lsp` / `kerd`, and package-directory forms of `check`, `build`,
+//! `run`, `test`, `hash`, `graph`, `iface`, `query` and `audit`.
+//!
+//! A command works on a package when its path argument is a directory with
+//! a `ker.toml`, or when it has no path argument and the current directory
+//! has one. Single-file behaviour is unchanged.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use super::{exit_ok, header, Opts, RunDir, VERSION};
+use crate::driver::Checked;
+use crate::ide::docgen::{self, DocModule, DocTest, DocTestMode, DocTestStatus};
+use crate::json::Json;
+use crate::native::NativeOptions;
+use crate::pkg::cache::{HermeticTestKey, TestCache};
+use crate::pkg::hash::{hash_package, HashEngine, PackageScope};
+use crate::pkg::kiface::{extract_kiface, BuildCoordinator, WorkspaceBuild};
+use crate::pkg::manifest::{ker_init, ker_new, ScaffoldKind, MANIFEST_FILE};
+use crate::pkg::PkgError;
+use crate::resolve::DefKind;
+
+/// The package root a command addresses, if any: `path` when it is a
+/// directory with a `ker.toml`; with no path, the current directory when it
+/// has one.
+pub(super) fn package_root(path: Option<&str>) -> Option<PathBuf> {
+    match path {
+        Some(p) => {
+            let dir = Path::new(p);
+            (dir.is_dir() && dir.join(MANIFEST_FILE).is_file()).then(|| dir.to_path_buf())
+        }
+        None => Path::new(MANIFEST_FILE).is_file().then(|| PathBuf::from(".")),
+    }
+}
+
+/// A directory argument without a `ker.toml`: a clear error instead of an
+/// I/O error from reading a directory as a file.
+pub(super) fn not_a_package(path: Option<&str>, err: &mut dyn Write) -> Option<i32> {
+    let p = path?;
+    if Path::new(p).is_dir() {
+        let _ = writeln!(err, "error: `{}` is a directory without a {} (not a Ker package)\nhint: run `ker init` there to make it one, or pass a .ker file.", p, MANIFEST_FILE);
+        return Some(2);
+    }
+    None
+}
+
+fn target_dir(opts: &Opts, root: &Path) -> PathBuf {
+    if let Some(t) = opts.value("--target-dir") {
+        return PathBuf::from(t);
+    }
+    if let Ok(t) = std::env::var("KER_TARGET_DIR") {
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    root.join("target")
+}
+
+fn pkg_err(err: &mut dyn Write, e: &PkgError) -> i32 {
+    let msg: Vec<String> = e.message.lines().map(|l| crate::diag::escape_controls(l).to_string()).collect();
+    let _ = writeln!(err, "error[{}]: {}", e.code, msg.join("\n"));
+    if let Some(file) = &e.file {
+        let at = if e.line > 0 { format!("{}:{}:{}", file, e.line, e.col) } else { file.clone() };
+        let _ = writeln!(err, "  --> {}", crate::diag::escape_controls(&at));
+    }
+    match e.code {
+        "E_IO" => 2,
+        _ => 1,
+    }
+}
+
+fn pkg_header(tool: &str, c: &Checked, scope: &PackageScope) -> Json {
+    header(tool, c).with("package", scope.name.as_str())
+}
+
+/// Commands that take a package directory.
+pub(super) const PACKAGE_COMMANDS: &[&str] = &["check", "build", "run", "test", "hash", "graph", "iface", "query", "audit"];
+
+/// Run `cmd` on the package at `root`.
+pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    if cmd == "build" || (cmd == "run" && super::wants_native(opts)) {
+        return native_package(cmd, opts, root, &mut coord, out, err);
+    }
+    let (wb, mut c, scope) = match coord.check_root(root) {
+        Ok(x) => x,
+        Err(e) => return pkg_err(err, &e),
+    };
+    let json = opts.has("--json");
+    match cmd {
+        "check" => super::report_check(&mut c, opts, out),
+        "hash" => {
+            if !c.ok() {
+                let _ = write!(err, "{}", c.render());
+                return 1;
+            }
+            let rep = hash_package(&c, &scope);
+            if json {
+                let doc = pkg_header("ker hash", &c, &scope).with("hashes", rep.to_json());
+                let _ = writeln!(out, "{}", doc.to_pretty());
+            } else {
+                let _ = writeln!(out, "package {}  abi {}  semantic {}", rep.package, &rep.abi_iface_hash, &rep.semantic_dep_hash);
+                for d in &rep.defs {
+                    let _ = writeln!(out, "{:<10} {:<32} ast {}  abi {}  sem {}", d.kind, d.qualified, short(&d.tiers.ast_def_hash), short(&d.tiers.abi_iface_hash), short(&d.tiers.semantic_dep_hash));
+                }
+            }
+            0
+        }
+        "graph" => {
+            let _ = write!(out, "{}", package_graph(&wb, &c, &scope, json));
+            exit_ok(&c)
+        }
+        "iface" => {
+            if !c.ok() {
+                let _ = write!(err, "{}", c.render());
+                return 1;
+            }
+            let edition = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.edition.clone()).unwrap_or_else(|| crate::pkg::EDITION.to_string());
+            let k = extract_kiface(&c, &scope, &edition);
+            if json {
+                let doc = pkg_header("ker iface", &c, &scope).with("kiface", k.to_json());
+                let _ = writeln!(out, "{}", doc.to_pretty());
+            } else {
+                let _ = writeln!(out, "// package {} (edition {}), abi {}", scope.name, edition, k.abi_iface_hash);
+                let _ = write!(out, "{}", crate::tools::iface(&c));
+            }
+            0
+        }
+        "audit" => {
+            let a = crate::tools::audit(&c);
+            if json {
+                let _ = writeln!(out, "{}", a.to_json().with("package", scope.name.as_str()).to_pretty());
+            } else {
+                let _ = write!(out, "{}", a.render());
+            }
+            exit_ok(&c)
+        }
+        "query" => {
+            let Some(q) = opts.file(0) else { return super::usage(err) };
+            super::run_query(&c, q, json, out, err)
+        }
+        "run" => {
+            if !c.ok() {
+                let _ = write!(err, "{}", c.render());
+                let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());
+                return 1;
+            }
+            match crate::lower::lower_program_with(&c, false, false) {
+                Ok(p) => super::cmd_run(&c, &p, opts, err),
+                Err(diags) => {
+                    for d in diags {
+                        let _ = writeln!(err, "{}", d.render(&c.sources));
+                    }
+                    1
+                }
+            }
+        }
+        "test" => package_test(opts, root, &c, &scope, out, err),
+        _ => super::usage(err),
+    }
+}
+
+fn short(h: &str) -> &str {
+    let h = h.strip_prefix("sha256:").unwrap_or(h);
+    &h[..h.len().min(16)]
+}
+
+fn package_graph(wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, json: bool) -> String {
+    let g = &wb.graph;
+    if json {
+        let pkgs: Vec<Json> = g
+            .order
+            .iter()
+            .filter_map(|n| g.packages.get(n))
+            .map(|p| Json::obj().with("name", p.name.as_str()).with("version", p.version.to_string()).with("deps", p.deps.clone()).with("root", p.name == g.root))
+            .collect();
+        let defs = super::graph_json(c);
+        format!("{}\n", pkg_header("ker graph", c, scope).with("build_order", g.order.clone()).with("packages", Json::Array(pkgs)).with("definitions", defs).to_pretty())
+    } else {
+        let mut s = format!("workspace {} (build order: {})\n", g.root, g.order.join(" -> "));
+        for n in &g.order {
+            if let Some(p) = g.packages.get(n) {
+                s.push_str(&format!("package {} {}{}\n", p.name, p.version, if p.deps.is_empty() { String::new() } else { format!("  -> {}", p.deps.join(", ")) }));
+            }
+        }
+        s.push_str(&super::graph(c, false));
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// native package build / run
+
+fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordinator, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let opt = match super::opt_level(opts, err) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let run_dir = if cmd == "run" {
+        match RunDir::create("run") {
+            Ok(d) => Some(d),
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot create a temporary directory: {}", e);
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    let name = crate::pkg::manifest::load_manifest(root).map(|m| m.name).unwrap_or_else(|_| "main".to_string());
+    let output = match (&run_dir, opts.value("--out")) {
+        (Some(d), _) => d.path.join(&name),
+        (None, Some(o)) => PathBuf::from(o),
+        // `target/<pkg>/` holds the package's build state, so binaries go
+        // to `target/bin/`.
+        (None, None) => target_dir(opts, root).join("bin").join(&name),
+    };
+    if let Some(parent) = output.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats: opts.has("--stats"), keep_c: opts.has("--keep-c"), ..NativeOptions::default() };
+    let nb = match coord.build_native(root, &nopts) {
+        Ok(nb) => nb,
+        Err(e) => {
+            if opts.has("--json") {
+                let doc = Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", "ker build").with("tool_version", VERSION).with("ok", false).with("code", e.code).with("error", e.message.as_str());
+                let _ = writeln!(out, "{}", doc.to_pretty());
+            }
+            return pkg_err(err, &e);
+        }
+    };
+    if cmd == "run" {
+        let Some(bin) = &nb.binary else {
+            let _ = writeln!(err, "error: package `{}` is a library (no src/main.ker), so there is nothing to run", nb.workspace.graph.root);
+            return 1;
+        };
+        for w in &bin.warnings {
+            let _ = writeln!(err, "warning: {}", w);
+        }
+        let status = std::process::Command::new(&bin.binary_path).status();
+        drop(run_dir);
+        return match status {
+            Ok(s) => super::exit_code(s),
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot run the native binary: {}", e);
+                2
+            }
+        };
+    }
+    let rebuilt = nb.objects.iter().filter(|o| o.compiled).count();
+    if opts.has("--json") {
+        let objects: Vec<Json> = nb.objects.iter().map(|o| Json::obj().with("package", o.name.as_str()).with("object", o.object_path.display().to_string()).with("compiled", o.compiled).with("symbols", o.manifest.symbols.len())).collect();
+        let doc = Json::obj()
+            .with("schema_version", 1i64)
+            .with("protocol", crate::json::PROTOCOL_VERSION)
+            .with("tool", "ker build")
+            .with("tool_version", VERSION)
+            .with("package", nb.workspace.graph.root.as_str())
+            .with("ok", true)
+            .with("profile", nb.profile.as_str())
+            .with("build_order", nb.workspace.graph.order.clone())
+            .with("objects", Json::Array(objects))
+            .with("objects_compiled", rebuilt)
+            .with("binary", nb.binary.as_ref().map(|b| Json::from(b.binary_path.display().to_string())).unwrap_or(Json::Null))
+            .with("linked_symbols", nb.binary.as_ref().map(|b| Json::from(b.imported.clone())).unwrap_or(Json::Null))
+            .with("client_object_reused", nb.binary.as_ref().map(|b| Json::from(b.client_object_reused)).unwrap_or(Json::Null));
+        let _ = writeln!(out, "{}", doc.to_pretty());
+        return 0;
+    }
+    match &nb.binary {
+        Some(b) => {
+            for w in &b.warnings {
+                let _ = writeln!(err, "warning: {}", w);
+            }
+            let _ = writeln!(out, "built {} (package {}: {} object(s), {} compiled, {} symbol(s) linked, {} ms)", b.binary_path.display(), nb.workspace.graph.root, nb.objects.len(), rebuilt, b.imported.len(), b.compile_ms);
+        }
+        None => {
+            let obj = nb.objects.last().map(|o| o.object_path.display().to_string()).unwrap_or_default();
+            let _ = writeln!(out, "built library {} (package {}: {} object(s), {} compiled)", obj, nb.workspace.graph.root, nb.objects.len(), rebuilt);
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// ker test with the hermetic cache
+
+/// The `semantic_dep_hash` key field of one test: its Tier 3 hash plus the
+/// Tier 1 (`ast_def_hash`) of every user definition it reaches. Tier 3
+/// alone tracks what *compiling* a definition consumes, so a callee's body
+/// edit that keeps its ABI would leave it unchanged; a test's result depends
+/// on that body, so every reachable body is part of the key. Standard
+/// library definitions are covered by `compiler_build_id`.
+fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolve::DefId) -> String {
+    let r = &c.resolved;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = vec![test];
+    while let Some(d) = work.pop() {
+        for &dep in r.graph.deps(d) {
+            if !r.def(dep).is_std && seen.insert(dep) {
+                work.push(dep);
+            }
+        }
+    }
+    let mut parts: Vec<(String, String)> = seen.iter().map(|d| (format!("{}:{}", r.def(*d).kind.as_str(), r.def(*d).qualified), engine.ast_def_hash(*d))).collect();
+    parts.sort();
+    let mut text = format!("ker-test-behaviour v1\n{}\n", engine.semantic_dep_hash(test));
+    for (k, h) in parts {
+        text.push_str(&format!("{}={}\n", k, h));
+    }
+    format!("sha256:{}", crate::sha256::sha256_hex(text.as_bytes()))
+}
+
+fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let json = opts.has("--json");
+    if !c.ok() {
+        if json {
+            let _ = writeln!(out, "{}", super::test_compile_failure_json(c, "check", &c.diagnostics).to_pretty());
+        } else {
+            let _ = write!(err, "{}", c.render());
+        }
+        return 1;
+    }
+    let p = match crate::lower::lower_program_with(c, false, false) {
+        Ok(p) => p,
+        Err(diags) => {
+            if json {
+                let _ = writeln!(out, "{}", super::test_compile_failure_json(c, "lower", &diags).to_pretty());
+            } else {
+                for d in diags {
+                    let _ = writeln!(err, "{}", d.render(&c.sources));
+                }
+            }
+            return 1;
+        }
+    };
+    let (seed, samples) = match super::test_numbers(opts, err) {
+        Ok(n) => n,
+        Err(code) => return code,
+    };
+    // Unique test and property names of the package with their Tier 3 hash,
+    // and which tests are live host integration tests (`itest`).
+    let mut engine = HashEngine::new(c);
+    let mut keys: BTreeMap<String, (HermeticTestKey, bool)> = BTreeMap::new();
+    let mut dup: Vec<String> = Vec::new();
+    let itests: Vec<String> = scope
+        .modules
+        .iter()
+        .flat_map(|m| c.resolved.modules[*m].ast.items.iter())
+        .filter_map(|i| match &i.kind {
+            crate::ast::ItemKind::Test(t) if t.itest => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let defs: Vec<_> = c.resolved.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Test | DefKind::Prop) && scope.modules.contains(&d.module)).map(|d| (d.id, d.name.clone(), d.kind)).collect();
+    for (id, name, kind) in defs {
+        let is_itest = kind == DefKind::Test && itests.contains(&name);
+        let key = HermeticTestKey {
+            semantic_dep_hash: test_behaviour_hash(&mut engine, c, id),
+            compiler_build_id: crate::pkg::COMPILER_BUILD_ID.to_string(),
+            runtime_abi_hash: format!("eval:{}", VERSION),
+            target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            backend: "eval".to_string(),
+            profile_opt_level: "debug".to_string(),
+            cc_id_and_flags_incl_sanitizers: "none".to_string(),
+            contract_mode: "default".to_string(),
+            foreign_lib_digests: Vec::new(),
+            fixture_digests: Vec::new(),
+            seed,
+            samples,
+            is_itest,
+        };
+        if keys.insert(name.clone(), (key, is_itest)).is_some() {
+            dup.push(name);
+        }
+    }
+    for d in dup {
+        keys.remove(&d);
+    }
+    let use_cache = !opts.has("--no-cache");
+    let mut cache = if use_cache {
+        match TestCache::open(&target_dir(opts, root).join("test-cache")) {
+            Ok(tc) => Some(tc),
+            Err(e) => {
+                let _ = writeln!(err, "warning: test cache unavailable ({}); running every test", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let filter = opts.value("--filter");
+    let exact = opts.has("--exact");
+    let selected = |n: &str| match filter {
+        None => true,
+        Some(f) if exact => n == f,
+        Some(f) => n.contains(f),
+    };
+    let mut hits: Vec<(String, String)> = Vec::new();
+    if let Some(tc) = cache.as_mut() {
+        for (name, (key, itest)) in &keys {
+            if *itest || !selected(name) {
+                continue;
+            }
+            if let Ok(Some(r)) = tc.lookup(key) {
+                if r.passed {
+                    hits.push((name.clone(), r.summary));
+                }
+            }
+        }
+    }
+    let topts = crate::eval::TestOptions {
+        seed,
+        samples,
+        filter: filter.map(str::to_string),
+        exact,
+        file: Some(root.display().to_string()),
+        prop_param_names: crate::eval::prop_param_names(c),
+        skip: hits.iter().map(|(n, _)| n.clone()).collect(),
+        ..crate::eval::TestOptions::default()
+    };
+    let report = crate::eval::run_tests(&p, &topts);
+    let mut stored = 0usize;
+    let mut itest_ran = 0usize;
+    for o in &report.outcomes {
+        match keys.get(&o.name) {
+            Some((_, true)) => itest_ran += 1,
+            Some((key, false)) if o.passed => {
+                if let Some(tc) = cache.as_mut() {
+                    let summary = if o.samples_run > 0 { format!("ok: {} samples", o.samples_run) } else { "ok".to_string() };
+                    if tc.store(key, &crate::pkg::cache::CachedTestResult { passed: true, summary }).unwrap_or(false) {
+                        stored += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let ran = report.outcomes.len();
+    let failed = report.failed();
+    if json {
+        let cached: Vec<Json> = hits.iter().map(|(n, s)| Json::obj().with("name", n.as_str()).with("status", "cached").with("summary", s.as_str())).collect();
+        let doc = report
+            .to_json(&p.sources, Some(&c.sources))
+            .with("package", scope.name.as_str())
+            .with("passed", report.passed() + hits.len())
+            .with("cached_tests", Json::Array(cached))
+            .with("cache", Json::obj().with("enabled", cache.is_some()).with("hits", hits.len()).with("ran", ran).with("stored", stored).with("itest_never_cached", itest_ran).with("key_fields", crate::pkg::cache::KEY_FIELDS.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        let _ = writeln!(out, "{}", doc.to_pretty());
+    } else {
+        // The evaluator's report, minus its header and result lines, with the
+        // cache hits merged in.
+        let rendered = report.render(&p.sources, Some(&c.sources));
+        let body = rendered.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+        let body = body.rfind("\nresult: ").map(|i| &body[..i]).unwrap_or(body);
+        let _ = writeln!(out, "running {} test(s) from package {} (seed {}, {} samples per prop; {} cached)", ran + hits.len(), scope.name, seed, samples, hits.len());
+        for (n, s) in &hits {
+            let _ = writeln!(out, "  ok    test {:?} (cached: {})", n, s);
+        }
+        let _ = writeln!(out, "{}", body.trim_end_matches('\n'));
+        if cache.is_some() {
+            let _ = writeln!(out, "cache: {} hit(s), {} ran, {} itest (never cached)", hits.len(), ran, itest_ran);
+        } else {
+            let _ = writeln!(out, "cache: disabled (--no-cache), {} ran", ran);
+        }
+        let _ = writeln!(out, "result: {} passed ({} cached), {} failed", report.passed() + hits.len(), hits.len(), failed);
+    }
+    if failed == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// new / init
+
+pub(super) fn cmd_new_init(cmd: &str, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let kind = if opts.has("--lib") { ScaffoldKind::Lib } else { ScaffoldKind::Bin };
+    let res = if cmd == "new" {
+        let Some(name) = opts.file(0) else {
+            let _ = writeln!(err, "error: `ker new` needs a package name (`ker new <name> [--lib]`)");
+            return 2;
+        };
+        let path = Path::new(name);
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Some(base) = path.file_name().and_then(|s| s.to_str()) else {
+            let _ = writeln!(err, "error: invalid package name `{}`", name);
+            return 2;
+        };
+        ker_new(parent, base, kind)
+    } else {
+        // Canonicalized so `.` names the directory (the package name
+        // defaults to its last component).
+        let dir = Path::new(opts.file(0).unwrap_or("."));
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        ker_init(&dir, opts.value("--name"), kind)
+    };
+    match res {
+        Ok(r) => {
+            let what = if matches!(r.kind, ScaffoldKind::Lib) { "library" } else { "binary" };
+            let _ = writeln!(out, "created {} package `{}` at {}", what, r.name, r.root.display());
+            for f in &r.files {
+                let _ = writeln!(out, "  {}", f);
+            }
+            0
+        }
+        Err(e) => pkg_err(err, &e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// doc
+
+/// The fenced Ker examples of a Markdown file as doctests.
+pub fn markdown_doctests(file: &str, text: &str) -> Vec<DocTest> {
+    let mut out = Vec::new();
+    let mut fence: Option<(Option<DocTestMode>, usize, String)> = None;
+    for (i, line) in text.lines().enumerate() {
+        let t = line.trim();
+        match &mut fence {
+            Some((mode, start, src)) => {
+                if t == "```" {
+                    if let Some(m) = *mode {
+                        out.push(DocTest { file: file.to_string(), item: String::new(), block_index: out.len(), line: *start, source: std::mem::take(src), mode: m });
+                    }
+                    fence = None;
+                } else {
+                    src.push_str(line);
+                    src.push('\n');
+                }
+            }
+            None => {
+                if let Some(tag) = t.strip_prefix("```") {
+                    let mode = match tag.trim() {
+                        "ker" => Some(DocTestMode::Run),
+                        "ker,ignore" => Some(DocTestMode::Ignore),
+                        "ker,compile_fail" => Some(DocTestMode::CompileFail),
+                        _ => None,
+                    };
+                    fence = Some((mode, i + 1, String::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn doc_modules(path: &str, err: &mut dyn Write) -> Result<Vec<DocModule>, i32> {
+    let p = Path::new(path);
+    if p.extension().and_then(|e| e.to_str()) == Some("md") {
+        let text = std::fs::read_to_string(p).map_err(|e| {
+            let _ = writeln!(err, "error: cannot read {}: {}", path, e);
+            2
+        })?;
+        let summary = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().to_string();
+        return Ok(vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }]);
+    }
+    let (c, modules): (Checked, Option<std::collections::BTreeSet<usize>>) = match package_root(Some(path)) {
+        Some(root) => {
+            let mut coord = BuildCoordinator::new(&root.join("target"));
+            match coord.check_root(&root) {
+                Ok((_, c, scope)) => (c, Some(scope.modules)),
+                Err(e) => return Err(pkg_err(err, &e)),
+            }
+        }
+        None => {
+            if let Some(code) = not_a_package(Some(path), err) {
+                return Err(code);
+            }
+            match crate::driver::load_path(p).map(crate::driver::check) {
+                Ok(c) => (c, None),
+                Err(e) => {
+                    let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
+                    return Err(2);
+                }
+            }
+        }
+    };
+    if !c.ok() {
+        let _ = write!(err, "{}", c.render());
+        return Err(1);
+    }
+    Ok(match modules {
+        Some(ms) => ms.iter().map(|m| docgen::extract_module(&c, *m)).collect(),
+        None => docgen::extract_docs(&c),
+    })
+}
+
+pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let path = opts.file(0).unwrap_or(".");
+    let mods = match doc_modules(path, err) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    if opts.has("--test") {
+        return doc_test(&mods, opts.has("--json"), out);
+    }
+    let format = opts.value("--format").unwrap_or("md");
+    if format != "md" && format != "html" {
+        let _ = writeln!(err, "error: --format takes `html` or `md` (got `{}`)", format);
+        return 2;
+    }
+    let render = |m: &DocModule| if format == "html" { docgen::render_module_html(m) } else { docgen::render_module_markdown(m) };
+    match opts.value("--out") {
+        Some(dir) => {
+            let dir = Path::new(dir);
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                let _ = writeln!(err, "error: cannot create {}: {}", dir.display(), e);
+                return 2;
+            }
+            let mut index = String::new();
+            for m in &mods {
+                let base: String = m.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' }).collect();
+                let file = dir.join(format!("{}.{}", base.trim_matches('_'), format));
+                if let Err(e) = std::fs::write(&file, render(m)) {
+                    let _ = writeln!(err, "error: cannot write {}: {}", file.display(), e);
+                    return 2;
+                }
+                index.push_str(&format!("wrote {}\n", file.display()));
+            }
+            let _ = write!(out, "{}", index);
+        }
+        None => {
+            for m in &mods {
+                let _ = write!(out, "{}", render(m));
+            }
+        }
+    }
+    0
+}
+
+fn doc_test(mods: &[DocModule], json: bool, out: &mut dyn Write) -> i32 {
+    let mut results = Vec::new();
+    for m in mods {
+        results.extend(docgen::run_doctests(m));
+    }
+    let count = |s: DocTestStatus| results.iter().filter(|r| r.status == s).count();
+    let (pass, fail, skip) = (count(DocTestStatus::Pass), count(DocTestStatus::Fail), count(DocTestStatus::Skipped));
+    if json {
+        let items: Vec<Json> = results
+            .iter()
+            .map(|r| {
+                let status = match r.status {
+                    DocTestStatus::Pass => "passed",
+                    DocTestStatus::Fail => "failed",
+                    DocTestStatus::Skipped => "skipped",
+                };
+                Json::obj().with("file", r.test.file.as_str()).with("item", r.test.item.as_str()).with("line", r.test.line).with("block", r.test.block_index).with("status", status).with("message", r.message.as_str())
+            })
+            .collect();
+        let doc = Json::obj()
+            .with("schema_version", 1i64)
+            .with("protocol", crate::json::PROTOCOL_VERSION)
+            .with("tool", "ker doc --test")
+            .with("tool_version", VERSION)
+            .with("ok", fail == 0)
+            .with("passed", pass)
+            .with("failed", fail)
+            .with("skipped", skip)
+            .with("doctests", Json::Array(items));
+        let _ = writeln!(out, "{}", doc.to_pretty());
+    } else {
+        let _ = writeln!(out, "running {} doctest(s)", results.len());
+        for r in &results {
+            let label = format!("{}:{} (block {})", r.test.file, r.test.line, r.test.block_index + 1);
+            match r.status {
+                DocTestStatus::Pass => {
+                    let _ = writeln!(out, "  ok    {}", label);
+                }
+                DocTestStatus::Skipped => {
+                    let _ = writeln!(out, "  skip  {}", label);
+                }
+                DocTestStatus::Fail => {
+                    let _ = writeln!(out, "  FAIL  {}", label);
+                    for line in r.message.lines() {
+                        let _ = writeln!(out, "        {}", line);
+                    }
+                }
+            }
+        }
+        let _ = writeln!(out, "\ndoctests: {} passed, {} failed, {} skipped", pass, fail, skip);
+    }
+    if fail == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// lsp / kerd
+
+pub(super) fn cmd_lsp(err: &mut dyn Write) -> i32 {
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let mut writer = std::io::stdout().lock();
+    match crate::ide::lsp::LspServer::new().run(&mut reader, &mut writer) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            let _ = writeln!(err, "error: lsp transport: {}", e);
+            1
+        }
+    }
+}

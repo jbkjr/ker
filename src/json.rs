@@ -4,6 +4,12 @@
 
 use std::fmt::Write as _;
 
+/// The machine-readable CLI protocol version (PLAN_V1.md §5: frozen at
+/// v1.0). Every `--json` document of `check`, `test`, `audit`, `iface`,
+/// `query`, `hash`, `graph`, `build` and `doc` carries it as `"protocol"`
+/// next to its own `schema_version`.
+pub const PROTOCOL_VERSION: i64 = 2;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
@@ -23,7 +29,11 @@ impl Json {
     /// Builder: append a field to an object (no-op on non-objects).
     pub fn with(mut self, key: &str, value: impl Into<Json>) -> Json {
         if let Json::Object(fields) = &mut self {
-            fields.push((key.to_string(), value.into()));
+            // A repeated key replaces the earlier value in place (no duplicate keys).
+            match fields.iter_mut().find(|(k, _)| k == key) {
+                Some(slot) => slot.1 = value.into(),
+                None => fields.push((key.to_string(), value.into())),
+            }
         }
         self
     }

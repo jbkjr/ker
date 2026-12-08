@@ -1182,6 +1182,32 @@ pub fn check_program(r: &Resolved) -> Vec<Diagnostic> {
     out
 }
 
+/// v0.4 `ker check --perf` (`tco_broken`): every recursive call of a user
+/// function that is neither a self or mutual tail call nor the last
+/// argument of a constructor in tail position (tail recursion modulo cons),
+/// whether or not the function is marked `@tco`. Each entry is
+/// `(function, its source, the call's span, why it is not a loop)`.
+pub fn non_tail_recursive_calls(r: &Resolved) -> Vec<(DefId, crate::span::SourceId, Span, String)> {
+    let mut out = Vec::new();
+    let g = r.graph_with_dispatch();
+    for d in &r.defs {
+        if d.is_std || !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) || !g.is_recursive(d.id) {
+            continue;
+        }
+        let Some(f) = r.fn_decl(d.id) else { continue };
+        let members: Vec<DefId> = g.scc(d.id).iter().copied().filter(|x| matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod)).collect();
+        let checked_after = f.contracts.iter().any(|c| c.kind == ContractKind::Ensures);
+        let top = if checked_after { Pos::Other } else { Pos::Tail };
+        let locals = cycle_local_fns(r, &f.body, &members);
+        let mut w = TcoWalk { r, me: d.id, members: &members, locals, ret_pos: top, bad: Vec::new() };
+        w.block(&f.body, top);
+        for (span, why) in w.bad {
+            out.push((d.id, d.source, span, why.to_string()));
+        }
+    }
+    out
+}
+
 /// Whether a value of this representation travels in a tail request word
 /// (`KtTailWord`: an integer, a double, a pointer, a boxed value, or a
 /// plain struct or tuple by value; rc2 Fable H5).

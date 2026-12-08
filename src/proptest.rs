@@ -32,11 +32,13 @@ pub struct TestOptions {
     pub prop_param_names: Vec<Vec<String>>,
     /// Upper bound on shrinking attempts per failing property.
     pub max_shrinks: u32,
+    /// v0.4: names of tests and properties not to run (hermetic cache hits).
+    pub skip: Vec<String>,
 }
 
 impl Default for TestOptions {
     fn default() -> Self {
-        TestOptions { seed: DEFAULT_SEED, samples: DEFAULT_SAMPLES, filter: None, exact: false, repl_replay: false, file: None, prop_param_names: Vec::new(), max_shrinks: 2000 }
+        TestOptions { seed: DEFAULT_SEED, samples: DEFAULT_SAMPLES, filter: None, exact: false, repl_replay: false, file: None, prop_param_names: Vec::new(), max_shrinks: 2000, skip: Vec::new() }
     }
 }
 
@@ -142,7 +144,7 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
             report.setup_error = Some(e);
             return report;
         }
-        let wanted = |name: &str| opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true);
+        let wanted = |name: &str| !opts.skip.iter().any(|s| s == name) && opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true);
         for t in &program.tests {
             if !wanted(&t.name) {
                 continue;
@@ -913,7 +915,7 @@ impl TestReport {
             })
             .collect();
         Json::obj()
-            .with("schema_version", 1i64)
+            .with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker test")
             .with("tool_version", env!("CARGO_PKG_VERSION"))
             .with("file", self.file.clone())

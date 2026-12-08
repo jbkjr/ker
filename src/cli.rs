@@ -3,6 +3,8 @@
 //! Front-end commands (`check`, `fmt`, `hash`, `audit`, `query`, `iface`,
 //! `ir`, `graph`), execution (`run` on the reference evaluator or the native
 //! back end, `build`), `test` (tests and shrinking properties) and `repl`.
+//! v0.4 package and tooling commands (`new`, `init`, `doc`, `lsp`/`kerd`,
+//! and package-directory forms) live in `cli_v04.rs`.
 //!
 //! Exit codes: `0` success; `1` compile errors, failed tests or a failed
 //! build; `2` usage or I/O errors; `3` a runtime trap under the evaluator.
@@ -23,6 +25,9 @@ use crate::native::{self, NativeError, NativeOptions};
 use crate::span::{SourceId, Span};
 use crate::tools;
 
+#[path = "cli_v04.rs"]
+mod v04;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = concat!(
@@ -31,6 +36,23 @@ const USAGE: &str = concat!(
     " — a capability-secure, effect-typed functional language\n\
 \n\
 usage: ker <command> [options] <file.ker>\n\
+       ker <command> [options] [PACKAGE_DIR]   a directory with ker.toml (default: `.` when it has one)\n\
+\n\
+packages:\n\
+  new NAME [--lib]             create a binary (or library) package in ./NAME\n\
+  init [DIR] [--lib] [--name N] make DIR (default `.`) a package\n\
+  build/run/check/test/hash/graph/iface/query/audit accept a package directory;\n\
+                               dependencies compile once to .kiface + native objects under\n\
+                               target/ (--target-dir DIR or KER_TARGET_DIR to move it);\n\
+                               `ker build --json` reports the build; `ker test` caches passing\n\
+                               tests by a 12-field hermetic key (--no-cache to rerun; `itest`s\n\
+                               always run)\n\
+\n\
+tools:\n\
+  doc [--format md|html] [--out DIR] PATH\n\
+                               render `///` documentation of a file or package\n\
+  doc --test [--json] PATH     run fenced ```ker examples (in doc comments or a .md file)\n\
+  lsp (alias: kerd)            the language server on stdin/stdout (LSP, JSON-RPC)\n\
 \n\
 commands:\n\
   run [--eval|--native] [--allow-eval-fallback] [--contracts=default|verify-proved] FILE\n\
@@ -49,16 +71,17 @@ commands:\n\
                                with it, --emit-header PATH writes a C header and\n\
                                --emit-python PATH a ctypes wrapper\n\
   repl                         interactive session: expressions, `let`, declarations, :help\n\
-  check [--json] [--release] [--strict] [--contracts=default|verify-proved] FILE\n\
+  check [--json] [--release] [--strict] [--perf] [--contracts=default|verify-proved] FILE\n\
                                type- and effect-check (--strict rejects `?hole`s;\n\
-                               JSON: versioned diagnostics + holes)\n\
+                               JSON: versioned diagnostics + holes; --perf adds non-fatal\n\
+                               reuse_lost / copy_in_loop / tco_broken / non_tail_handler advisories)\n\
   fmt [--check|--write] FILE   format canonically (prints to stdout by default)\n\
   hash [--json] FILE           content digests of every definition\n\
   graph [--json] FILE          dependency graph with definition and dependency digests\n\
   audit [--json] FILE          capability manifest with call-chain provenance\n\
   query [--json] Q FILE        search by type (`(Int) -> Int`) or effects (`! {Console}`,\n\
                                `exact ! {}`, `subset ! {Console, Rand}`)\n\
-  iface FILE                   signatures only (inferred types, effects, contracts)\n\
+  iface [--json] FILE          signatures only (inferred types, effects, contracts)\n\
   ir FILE                      print the Core IR\n\
 \n\
 exit codes: 0 ok, 1 errors / failed tests, 2 usage or I/O, 3 runtime trap\n"
@@ -154,13 +177,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let rest = &args[1..];
     let spec: (&[&str], &[&str]) = match cmd.as_str() {
-        "check" => (&["--json", "--release", "--strict"], &["--contracts"]),
-        "hash" | "audit" | "query" | "graph" => (&["--json"], &[]),
+        "check" => (&["--json", "--release", "--strict", "--perf"], &["--contracts", "--target-dir"]),
+        "hash" | "audit" | "query" | "graph" | "iface" => (&["--json"], &["--target-dir"]),
         "fmt" => (&["--check", "--write"], &[]),
-        "iface" | "ir" | "repl" => (&[], &[]),
-        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python"]),
-        "test" => (&["--json", "--exact"], &["--seed", "--samples", "--filter", "--contracts"]),
+        "ir" | "repl" | "lsp" | "kerd" => (&[], &[]),
+        "new" => (&["--lib"], &[]),
+        "init" => (&["--lib"], &["--name"]),
+        "doc" => (&["--test", "--json"], &["--out", "--format"]),
+        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
+        "test" => (&["--json", "--exact", "--no-cache"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
             return 0;
@@ -194,7 +220,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // Review C3: every command takes a fixed number of positional arguments,
     // and option values are validated before any file is read.
     let arity = match cmd.as_str() {
-        "repl" => 0,
+        "repl" | "lsp" | "kerd" => 0,
         "query" => 2,
         _ => 1,
     };
@@ -234,6 +260,36 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 2;
         }
     }
+    match cmd.as_str() {
+        "new" | "init" => return v04::cmd_new_init(cmd, &opts, out, err),
+        "doc" => return v04::cmd_doc(&opts, out, err),
+        "lsp" | "kerd" => return v04::cmd_lsp(err),
+        _ => {}
+    }
+    if cmd == "build" && opts.has("--json") && opts.has("--shared") {
+        let _ = writeln!(err, "error: --json reports package builds; it cannot be combined with --shared");
+        return 2;
+    }
+    // v0.4: a package directory (or no path inside a package) selects the
+    // package form of the command.
+    if v04::PACKAGE_COMMANDS.contains(&cmd.as_str()) {
+        let path_index = if cmd == "query" { 1 } else { 0 };
+        let path = opts.file(path_index);
+        if let Some(root) = v04::package_root(path) {
+            if opts.has("--shared") {
+                let _ = writeln!(err, "error: --shared builds a library from one file; package builds produce objects under target/");
+                return 2;
+            }
+            return v04::package_command(cmd, &opts, &root, out, err);
+        }
+        if let Some(code) = v04::not_a_package(path, err) {
+            return code;
+        }
+        if cmd == "build" && opts.has("--json") {
+            let _ = writeln!(err, "error: `ker build --json` reports package builds; pass a package directory");
+            return 2;
+        }
+    }
     let json = opts.has("--json");
     // Review F12: with `--json`, a file that cannot be read still produces a
     // versioned JSON document on stdout (exit 2).
@@ -244,6 +300,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             "audit" => "ker audit",
             "query" => "ker query",
             "test" => "ker test",
+            "iface" => "ker iface",
             _ => "ker graph",
         };
         let path = if cmd == "query" { opts.file(1) } else { opts.file(0) };
@@ -251,7 +308,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             if let Err(e) = std::fs::read_to_string(path) {
                 let msg = format!("cannot read {}: {}", path, e);
                 let doc = Json::obj()
-                    .with("schema_version", 1i64)
+                    .with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION)
                     .with("tool", tool)
                     .with("tool_version", VERSION)
                     .with("file", path)
@@ -277,21 +334,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     return 2;
                 }
             };
-            // The back end's `@tco` check too (rc2), so `ker check` reports
-            // what `ker build` would.
-            driver::check_tco_backend(&mut c);
-            if json {
-                let _ = writeln!(out, "{}", c.report_json().to_pretty());
-            } else {
-                let _ = write!(out, "{}", c.render());
-                for h in c.holes() {
-                    let _ = writeln!(out, "{}", h.render(&c.sources));
-                }
-                if c.ok() {
-                    let _ = writeln!(out, "ok: no errors");
-                }
-            }
-            exit_ok(&c)
+            report_check(&mut c, &opts, out)
         }
         "fmt" => cmd_fmt(&opts, out, err),
         "hash" => with_checked(opts.file(0), err, |c, _err| {
@@ -329,35 +372,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }),
         "query" => {
             let (Some(q), path) = (opts.file(0), opts.file(1)) else { return usage(err) };
-            with_checked(path, err, |c, err| {
-                // Review C5: an ill-typed file has no trustworthy types to search.
-                if !c.ok() {
-                    if json {
-                        let _ = writeln!(out, "{}", c.report_json().to_pretty());
-                    } else {
-                        let _ = write!(err, "{}", c.render());
-                        let _ = writeln!(err, "{} error(s); nothing was searched.", c.errors().count());
-                    }
-                    return 1;
-                }
-                match tools::query(c, q) {
-                Ok(res) => {
-                    if json {
-                        let _ = writeln!(out, "{}", res.to_json().to_pretty());
-                    } else {
-                        let _ = write!(out, "{}", res.render());
-                    }
-                    0
-                }
-                Err(e) => {
-                    let _ = writeln!(err, "error: {}", e);
-                    2
-                }
-                }
-            })
+            with_checked(path, err, |c, err| run_query(c, q, json, out, err))
         }
         "iface" => with_checked(opts.file(0), err, |c, _err| {
-            let _ = write!(out, "{}", tools::iface(c));
+            if json {
+                let _ = writeln!(out, "{}", iface_json(c).to_pretty());
+            } else {
+                let _ = write!(out, "{}", tools::iface(c));
+            }
             exit_ok(c)
         }),
         "ir" => with_lowered(opts.file(0), err, |_c, p, _err| {
@@ -404,6 +426,84 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "repl" => crate::repl::run_repl(),
         _ => usage(err),
     }
+}
+
+/// `ker check` output for a checked program (file or package), plus the
+/// `--perf` advisories. Exit 0 unless the program has errors: advisories
+/// never fail a check.
+fn report_check(c: &mut Checked, opts: &Opts, out: &mut dyn Write) -> i32 {
+    // The back end's `@tco` check too (rc2), so `ker check` reports
+    // what `ker build` would.
+    driver::check_tco_backend(c);
+    let perf = if opts.has("--perf") && c.ok() { Some(crate::perf::perf_diagnostics(c)) } else { None };
+    if opts.has("--json") {
+        let mut doc = c.report_json();
+        if let Some(p) = &perf {
+            doc = doc.with("perf", crate::perf::perf_json(c, p));
+        }
+        let _ = writeln!(out, "{}", doc.to_pretty());
+    } else {
+        let _ = write!(out, "{}", c.render());
+        for h in c.holes() {
+            let _ = writeln!(out, "{}", h.render(&c.sources));
+        }
+        if let Some(p) = &perf {
+            for d in p {
+                let _ = writeln!(out, "{}", d.diagnostic.render(&c.sources));
+            }
+            let _ = writeln!(out, "perf: {} advisor{}", p.len(), if p.len() == 1 { "y" } else { "ies" });
+        }
+        if c.ok() {
+            let _ = writeln!(out, "ok: no errors");
+        }
+    }
+    exit_ok(c)
+}
+
+/// Whether `ker run` options select the native back end.
+fn wants_native(opts: &Opts) -> bool {
+    ["--native", "--native-only", "--no-reuse", "--asan"].iter().any(|f| opts.has(f)) || opts.value("--opt").is_some()
+}
+
+fn run_query(c: &Checked, q: &str, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // Review C5: an ill-typed file has no trustworthy types to search.
+    if !c.ok() {
+        if json {
+            let _ = writeln!(out, "{}", c.report_json().to_pretty());
+        } else {
+            let _ = write!(err, "{}", c.render());
+            let _ = writeln!(err, "{} error(s); nothing was searched.", c.errors().count());
+        }
+        return 1;
+    }
+    match tools::query(c, q) {
+        Ok(res) => {
+            if json {
+                let _ = writeln!(out, "{}", res.to_json().to_pretty());
+            } else {
+                let _ = write!(out, "{}", res.render());
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {}", e);
+            2
+        }
+    }
+}
+
+/// `ker iface --json FILE`: the signature of every user definition.
+fn iface_json(c: &Checked) -> Json {
+    use crate::resolve::DefKind;
+    let items: Vec<Json> = sorted_user_defs(c)
+        .into_iter()
+        .filter(|d| matches!(d.kind, DefKind::Fn | DefKind::Let | DefKind::Type | DefKind::Alias | DefKind::Effect | DefKind::Trait))
+        .map(|d| {
+            let sig = if matches!(d.kind, DefKind::Fn) { tools::signature(c, d.id) } else { d.name.clone() };
+            Json::obj().with("name", d.name.as_str()).with("kind", d.kind.as_str()).with("pub", d.is_pub).with("signature", sig)
+        })
+        .collect();
+    header("ker iface", c).with("ok", c.ok()).with("items", Json::Array(items)).with("text", tools::iface(c))
 }
 
 fn exit_ok(c: &Checked) -> i32 {
@@ -457,7 +557,7 @@ fn test_numbers(opts: &Opts, err: &mut dyn Write) -> Result<(u64, u32), i32> {
 
 fn header(tool: &str, c: &Checked) -> Json {
     let f = c.sources.get(c.entry);
-    Json::obj().with("schema_version", 1i64).with("tool", tool).with("tool_version", VERSION).with("file", f.name.as_str()).with("source_digest", f.sha256_digest())
+    Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", tool).with("tool_version", VERSION).with("file", f.name.as_str()).with("source_digest", f.sha256_digest())
 }
 
 fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
@@ -579,6 +679,22 @@ fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 // ---------------------------------------------------------------------------
 // graph
+
+/// The definition nodes of `ker graph --json`.
+fn graph_json(c: &Checked) -> Json {
+    let r = &c.resolved;
+    let d = hash::digest_program(r);
+    let nodes: Vec<Json> = sorted_user_defs(c)
+        .iter()
+        .map(|x| {
+            let mut deps: Vec<String> = r.graph.deps(x.id).iter().map(|&dep| if r.def(dep).is_std { r.def(dep).qualified.clone() } else { r.def(dep).name.clone() }).collect();
+            deps.sort();
+            deps.dedup();
+            Json::obj().with("name", x.name.as_str()).with("kind", x.kind.as_str()).with("def_digest", d.def_digest(x.id)).with("dep_digest", d.dep_digest(x.id)).with("recursive", r.graph.is_recursive(x.id)).with("deps", deps)
+        })
+        .collect();
+    Json::Array(nodes)
+}
 
 fn graph(c: &Checked, json: bool) -> String {
     let r = &c.resolved;
@@ -732,8 +848,7 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
     let stats = opts.has("--stats");
     // Review C3: native-only options select the native back end on their own
     // (`--eval` with any of them is rejected up front in `run`).
-    let native = ["--native", "--native-only", "--no-reuse", "--asan"].iter().any(|f| opts.has(f)) || opts.value("--opt").is_some();
-    if !native {
+    if !wants_native(opts) {
         return run_on_evaluator(c, p, stats, err);
     }
     let opt = match opt_level(opts, err) {

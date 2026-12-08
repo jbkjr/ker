@@ -149,7 +149,8 @@ fn capabilities() -> Json {
                     ),
                 )
                 .with("documentFormattingProvider", true)
-                .with("documentSymbolProvider", true),
+                .with("documentSymbolProvider", true)
+                .with("codeActionProvider", Json::obj().with("codeActionKinds", Json::Array(vec!["quickfix".into()]))),
         )
         .with(
             "serverInfo",
@@ -440,6 +441,38 @@ impl LspServer {
                     }
                 };
                 reply(value)
+            }
+            // `?hole` synthesis: each ranked candidate for a hole inside the
+            // requested range is a quick fix that replaces the hole.
+            "textDocument/codeAction" if id.is_some() => {
+                let Some(uri) = doc_uri(params).map(str::to_owned) else {
+                    return fail(-32602, "Missing document URI");
+                };
+                let Some(text) = self.db.text(&uri).map(str::to_owned) else {
+                    return fail(-32602, "Document not open");
+                };
+                let at = |key: &str| params.get("range").and_then(|r| r.get(key)).and_then(read_pos).and_then(|(l, c)| byte_offset(&text, l, c));
+                let (Some(lo), Some(hi)) = (at("start"), at("end")) else {
+                    return fail(-32602, "Invalid range");
+                };
+                let mut actions = Vec::new();
+                for h in self.db.holes(&uri) {
+                    if h.span.end < lo || h.span.start > hi {
+                        continue;
+                    }
+                    for cand in &h.candidates {
+                        let edit = Json::obj().with("range", range(&text, h.span)).with("newText", cand.expr.as_str());
+                        let changes = Json::Object(vec![(uri.clone(), Json::Array(vec![edit]))]);
+                        actions.push(
+                            Json::obj()
+                                .with("title", format!("Fill ?{} with `{}` : {}", h.name, cand.expr, cand.ty))
+                                .with("kind", "quickfix")
+                                .with("isPreferred", cand.rank == 1)
+                                .with("edit", Json::obj().with("changes", changes)),
+                        );
+                    }
+                }
+                reply(Json::Array(actions))
             }
             _ => fail(-32601, "Method not found"),
         }

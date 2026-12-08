@@ -114,6 +114,9 @@ pub struct HashEngine<'c> {
     digests: crate::hash::Digests,
     abi: HashMap<DefId, String>,
     keys: HashMap<DefId, String>,
+    /// v0.4: `Owned | Borrowed` summaries from the real LIR borrow
+    /// inference, overriding the AST walk where the LIR is available.
+    lir_modes: HashMap<DefId, Vec<ParamMode>>,
 }
 
 fn vis_tag(d: &DefInfo) -> &'static str {
@@ -136,7 +139,14 @@ impl<'c> HashEngine<'c> {
             *n += 1;
             keys.insert(d.id, key);
         }
-        HashEngine { c, digests, abi: HashMap::new(), keys }
+        HashEngine { c, digests, abi: HashMap::new(), keys, lir_modes: HashMap::new() }
+    }
+
+    /// Use these LIR borrow summaries for [`Self::param_modes`].
+    pub fn with_lir_modes(mut self, modes: &[(DefId, Vec<ParamMode>)]) -> HashEngine<'c> {
+        self.lir_modes = modes.iter().cloned().collect();
+        self.abi.clear();
+        self
     }
 
     fn r(&self) -> &'c Resolved {
@@ -194,6 +204,9 @@ impl<'c> HashEngine<'c> {
 
     /// `Owned | Borrowed` per parameter of a function definition.
     pub fn param_modes(&self, d: DefId) -> Vec<ParamMode> {
+        if let Some(m) = self.lir_modes.get(&d) {
+            return m.clone();
+        }
         let r = self.r();
         let Some(f) = r.fn_decl(d) else { return Vec::new() };
         let param_tys: Vec<Option<Ty>> = match self.c.typed.schemes.get(&d).map(|s| &s.ty) {
@@ -621,6 +634,8 @@ pub struct HashReport {
     /// Over the Tier 3 hashes of all the package's definitions: the
     /// package's staleness key.
     pub semantic_dep_hash: String,
+    /// The LIR borrow summaries the hashes were computed with.
+    pub lir_modes: Vec<(DefId, Vec<ParamMode>)>,
 }
 
 impl HashReport {
@@ -645,7 +660,7 @@ impl HashReport {
             })
             .collect();
         Json::obj()
-            .with("schema_version", 2i64)
+            .with("schema_version", 2i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker hash")
             .with("package", self.package.as_str())
             .with("abi_iface_hash", self.abi_iface_hash.as_str())
@@ -656,7 +671,8 @@ impl HashReport {
 
 /// Hash every definition the package owns.
 pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
-    let mut eng = HashEngine::new(c);
+    let lir_modes = super::kiface::lir_param_modes(c, scope);
+    let mut eng = HashEngine::new(c).with_lir_modes(&lir_modes);
     let owned: Vec<DefId> = c.resolved.defs.iter().filter(|d| scope.owns(d)).map(|d| d.id).collect();
     let mut pairs: Vec<(DefId, DefHashes)> = owned.iter().map(|d| (*d, eng.def_hashes(*d))).collect();
     pairs.sort_by(|a, b| a.1.key.cmp(&b.1.key));
@@ -671,5 +687,5 @@ pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
         sem.str(&d.key).str(&d.tiers.semantic_dep_hash);
     }
     let defs = pairs.into_iter().map(|(_, d)| d).collect();
-    HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest() }
+    HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest(), lir_modes }
 }

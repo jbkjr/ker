@@ -34,6 +34,8 @@ use super::hash::{hash_package, HashEngine, HashReport, PackageScope, ParamMode}
 use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
 use super::{digest_of, write_atomic, HashBuf, PkgError, PkgResult, COMPILER_BUILD_ID, EDITION};
 use crate::ast::ItemKind;
+use crate::native::link::{build_linked_binary, compile_package_object, object_profile, LinkedReport, ObjectManifest};
+use crate::native::NativeOptions;
 use crate::driver::{self, Checked};
 use crate::json::Json;
 use crate::resolve::{DefId, DefKind, STD_MODULE};
@@ -538,7 +540,7 @@ impl Kiface {
             .collect();
         let templates: Vec<Json> = self.templates.iter().map(|t| Json::obj().with("module", t.module.as_str()).with("digest", t.digest.as_str()).with("bytes", t.source.len())).collect();
         Json::obj()
-            .with("schema_version", 2i64)
+            .with("schema_version", 2i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker iface")
             .with("format", "KERI")
             .with("format_version", KIFACE_FORMAT_VERSION)
@@ -574,7 +576,7 @@ pub fn extract_kiface(c: &Checked, scope: &PackageScope, edition: &str) -> Kifac
 
 fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report: &HashReport) -> Kiface {
     let r = &c.resolved;
-    let mut eng = HashEngine::new(c);
+    let mut eng = HashEngine::new(c).with_lir_modes(&report.lir_modes);
     let mut exports = Vec::new();
     let mut adts = Vec::new();
     let mut effects = Vec::new();
@@ -692,6 +694,51 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
     k
 }
 
+/// The definitions a package object compiles: every non-generic `fn` the
+/// package owns (generic and effect-polymorphic ones are specialized in
+/// clients from the `.kiface` templates), except a binary's `main`.
+pub fn object_roots(c: &Checked, scope: &PackageScope) -> Vec<DefId> {
+    let eng = HashEngine::new(c);
+    let entry = c.resolved.entry_module();
+    c.resolved
+        .defs
+        .iter()
+        .filter(|d| scope.owns(d) && !d.is_std && d.kind == DefKind::Fn && !(d.name == "main" && d.module == entry) && !eng.is_generic(d.id))
+        .map(|d| d.id)
+        .collect()
+}
+
+/// `Owned | Borrowed` parameter summaries of the package's non-generic
+/// functions from the real v0.3 LIR interprocedural borrow inference
+/// (`crate::lower_lir`): a parameter is `Borrowed` exactly when the
+/// compiled signature passes it borrowed. Generic functions have no LIR
+/// of their own (clients specialize them) and keep the source-level
+/// summary; so does everything when the program does not lower natively.
+pub fn lir_param_modes(c: &Checked, scope: &PackageScope) -> Vec<(DefId, Vec<ParamMode>)> {
+    let roots = object_roots(c, scope);
+    if roots.is_empty() || !c.ok() {
+        return Vec::new();
+    }
+    let Ok(program) = crate::lower::lower_program_rooted(c, false, false, &roots) else { return Vec::new() };
+    let Ok(lowered) = crate::lower_mir::lower_core_to_mir_full(&program, &crate::native::NativeOptions::default()) else { return Vec::new() };
+    let Ok(lir) = crate::lower_lir::lower_mir_to_lir(&lowered.mir) else { return Vec::new() };
+    let origins = crate::native::link::origin_syms(&program, &lowered.fn_syms);
+    let mut out = Vec::new();
+    for d in roots {
+        let di = c.resolved.def(d);
+        let Some(f) = c.resolved.fn_decl(d) else { continue };
+        let Some(fun) = origins.get(&di.qualified).and_then(|s| lir.funcs.get(s)) else { continue };
+        let params = &lir.sigs[fun.sig.index()].params;
+        let Some(skip) = params.len().checked_sub(f.params.len()) else { continue };
+        if skip > 1 || (skip == 1 && params[0].rep != crate::lir::Rep::Evidence) {
+            continue;
+        }
+        let modes = params[skip..].iter().map(|v| if v.mode == crate::lir::Mode::Borrowed { ParamMode::Borrowed } else { ParamMode::Owned }).collect();
+        out.push((d, modes));
+    }
+    out
+}
+
 fn check_failed(c: &Checked, what: &str) -> PkgError {
     let errors: Vec<String> = c.errors().map(|d| d.render(&c.sources)).collect();
     PkgError::new("E_BUILD_CHECK_FAILED", format!("{} does not typecheck:\n{}", what, errors.join("\n")))
@@ -736,6 +783,8 @@ pub struct BuildStats {
     pub warm: u32,
     pub fresh: u32,
     pub frontend_runs: u32,
+    /// Native package objects (`<pkg>.o`) compiled by this coordinator.
+    pub object_builds: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +880,13 @@ fn package_modules(pkg: &ResolvedPackage) -> PkgResult<Vec<(Vec<String>, String)
 /// directory; every dependency module comes from that dependency's
 /// `.kiface` templates.
 pub fn check_package(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> PkgResult<(Checked, PackageScope)> {
+    check_package_with(pkg, deps, true)
+}
+
+/// [`check_package`]; with `strict = false` a package that does not
+/// typecheck is returned with its diagnostics instead of an error (what
+/// `ker check` reports).
+pub fn check_package_with(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>, strict: bool) -> PkgResult<(Checked, PackageScope)> {
     let modules = package_modules(pkg)?;
     if modules.is_empty() {
         return Err(PkgError::new("E_BUILD_NO_SOURCES", format!("package `{}` has no .ker files under src/", pkg.name)));
@@ -862,6 +918,10 @@ pub fn check_package(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> 
     };
     let c = driver::check(driver::load(&entry_name, &entry_text, &loader));
     if !c.ok() {
+        if !strict {
+            let scope = PackageScope::by_prefix(&c, &pkg.name, is_bin);
+            return Ok((c, scope));
+        }
         return Err(check_failed(&c, &format!("package `{}`", pkg.name)));
     }
     // Only declared dependencies may be imported.
@@ -1052,6 +1112,12 @@ impl BuildCoordinator {
     /// Resolve the workspace rooted at `root_dir` and build every package in
     /// dependency order. A `ker.lock` next to the root is verified first.
     pub fn build_workspace(&mut self, root_dir: &Path) -> PkgResult<WorkspaceBuild> {
+        self.build_workspace_with(root_dir, true)
+    }
+
+    /// [`Self::build_workspace`]; without `include_root` only the root's
+    /// dependencies are built (the root is checked separately).
+    fn build_workspace_with(&mut self, root_dir: &Path, include_root: bool) -> PkgResult<WorkspaceBuild> {
         let graph = resolve_workspace(root_dir, &self.resolve)?;
         let root = &graph.packages[&graph.root];
         if root.dir.join(LOCK_FILE).is_file() {
@@ -1062,6 +1128,9 @@ impl BuildCoordinator {
         for name in &graph.order {
             if *name == graph.root {
                 Self::check_caps(&graph, &built)?;
+                if !include_root {
+                    continue;
+                }
             }
             let deps = Self::deps_ifaces(&graph, name, &built);
             let b = self.compile_package_if_stale(&graph, name, &deps)?;
@@ -1086,5 +1155,135 @@ impl BuildCoordinator {
         let mut host = crate::eval::CaptureHost::new();
         let out = crate::eval::run_main_with(&program, &mut host).map_err(|e| PkgError::new("E_RUN_TRAP", e.to_string()))?;
         Ok(RunOutput { value: out.value, stdout: host.stdout })
+    }
+
+    /// Build the workspace and check the root package against its
+    /// dependencies' `.kiface` files: what `ker check`, `ker test` and the
+    /// evaluator run on.
+    /// Only the dependencies are compiled; the root's own diagnostics are
+    /// returned in the `Checked` rather than as an error.
+    pub fn check_root(&mut self, root_dir: &Path) -> PkgResult<(WorkspaceBuild, Checked, PackageScope)> {
+        let wb = self.build_workspace_with(root_dir, false)?;
+        let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+        let deps = Self::deps_ifaces(&wb.graph, &wb.graph.root, &built);
+        let (c, scope) = check_package_with(&wb.graph.packages[&wb.graph.root], &deps, false)?;
+        Ok((wb, c, scope))
+    }
+}
+
+// ===========================================================================
+// Native separate compilation
+// ===========================================================================
+
+/// One package's native object for one build profile.
+#[derive(Clone, Debug)]
+pub struct ObjectBuild {
+    pub name: String,
+    pub object_path: PathBuf,
+    pub manifest: ObjectManifest,
+    /// Compiled by this call (`false`: the object was current).
+    pub compiled: bool,
+}
+
+/// [`BuildCoordinator::build_native`]'s result.
+#[derive(Clone, Debug)]
+pub struct NativeWorkspaceBuild {
+    pub workspace: WorkspaceBuild,
+    /// Build profile key (compiler, flags, sanitizers, runtime).
+    pub profile: String,
+    /// Package objects in build order (dependencies; a library root last).
+    pub objects: Vec<ObjectBuild>,
+    /// The root executable (a binary package).
+    pub binary: Option<LinkedReport>,
+}
+
+fn native_error(e: crate::native::NativeError) -> PkgError {
+    PkgError::new("E_NATIVE_BUILD", format!("error[{}]: {}", e.code, e.message))
+}
+
+const OBJECT_STAMP_HEADER: &str = "ker-object-stamp v1";
+
+impl BuildCoordinator {
+    /// `<target>/<pkg>/native/<profile>/`.
+    pub fn native_dir(&self, name: &str, profile: &str) -> PathBuf {
+        self.pkg_dir(name).join("native").join(profile)
+    }
+
+    /// `<target>/<pkg>/native/<profile>/<pkg>.o`.
+    pub fn object_path(&self, name: &str, profile: &str) -> PathBuf {
+        self.native_dir(name, profile).join(format!("{}.o", name))
+    }
+
+    /// Native objects of `name` compiled by this coordinator.
+    pub fn object_build_count(&self, name: &str) -> u32 {
+        self.stats(name).object_builds
+    }
+
+    /// Compile `name`'s object for `profile` unless the current one was
+    /// built from the same inputs (its stamp holds the package's input
+    /// fingerprint).
+    fn ensure_object(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>, opts: &NativeOptions, profile: &str) -> PkgResult<ObjectBuild> {
+        let dir = self.native_dir(name, profile);
+        let obj = self.object_path(name, profile);
+        let man_path = dir.join(format!("{}.osyms", name));
+        let stamp_path = dir.join(format!("{}.ostamp", name));
+        let fp = self.read_state(name).map(|s| s.input_fingerprint).ok_or_else(|| PkgError::new("E_BUILD_STATE", format!("package `{}` has no build state", name)))?;
+        let stamp = format!("{}\n{}\n", OBJECT_STAMP_HEADER, fp);
+        if obj.is_file() && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
+            if let Some(manifest) = std::fs::read_to_string(&man_path).ok().and_then(|t| ObjectManifest::parse(&t)) {
+                return Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest, compiled: false });
+            }
+        }
+        let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
+        let (c, scope) = check_package(pkg, deps)?;
+        let roots = object_roots(&c, &scope);
+        let program = crate::lower::lower_program_rooted(&c, false, false, &roots).map_err(|diags| {
+            let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
+            PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", name, msgs.join("\n")))
+        })?;
+        let provide: BTreeSet<String> = roots.iter().map(|d| c.resolved.def(*d).qualified.clone()).collect();
+        let report = compile_package_object(&program, name, &provide, opts, &obj).map_err(native_error)?;
+        write_atomic(&man_path, report.manifest.to_text().as_bytes())?;
+        write_atomic(&stamp_path, stamp.as_bytes())?;
+        self.stats.entry(name.to_string()).or_default().object_builds += 1;
+        Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest: report.manifest, compiled: true })
+    }
+
+    /// Build the workspace natively: every dependency compiles once into a
+    /// C object (`<pkg>.o`, reused while its inputs are unchanged), and a
+    /// binary root links its own translation unit against those objects
+    /// and the cached `libkerrt.a` at `opts.output`. Dependencies are never
+    /// recompiled for a client: generic code is specialized in the client
+    /// from the `.kiface` templates, everything else is linked.
+    pub fn build_native(&mut self, root_dir: &Path, opts: &NativeOptions) -> PkgResult<NativeWorkspaceBuild> {
+        let wb = self.build_workspace(root_dir)?;
+        let profile = object_profile(opts).map_err(native_error)?;
+        let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+        let mut objects = Vec::new();
+        for name in wb.graph.order.clone() {
+            if name == wb.graph.root {
+                continue;
+            }
+            let deps = Self::deps_ifaces(&wb.graph, &name, &built);
+            objects.push(self.ensure_object(&wb.graph, &name, &deps, opts, &profile)?);
+        }
+        let root_name = wb.graph.root.clone();
+        let root = &wb.graph.packages[&root_name];
+        let deps = Self::deps_ifaces(&wb.graph, &root_name, &built);
+        let binary = if root.dir.join("src/main.ker").is_file() {
+            let (c, _) = check_package(root, &deps)?;
+            let program = crate::lower::lower_program(&c).map_err(|diags| {
+                let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
+                PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", root_name, msgs.join("\n")))
+            })?;
+            let dep_objs: Vec<(ObjectManifest, PathBuf)> = objects.iter().map(|o| (o.manifest.clone(), o.object_path.clone())).collect();
+            let cache = self.native_dir(&root_name, &profile);
+            Some(build_linked_binary(&program, opts, &dep_objs, &cache).map_err(native_error)?)
+        } else {
+            let o = self.ensure_object(&wb.graph, &root_name, &deps, opts, &profile)?;
+            objects.push(o);
+            None
+        };
+        Ok(NativeWorkspaceBuild { workspace: wb, profile, objects, binary })
     }
 }

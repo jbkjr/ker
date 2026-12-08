@@ -111,6 +111,13 @@ impl<'r> Lowerer<'r> {
                 }
             }
         }
+        for d in self.extra_roots.clone() {
+            let args = self.default_args(d);
+            let fid = self.instance(d, args);
+            if !self.prog.exports.contains(&fid) {
+                self.prog.exports.push(fid);
+            }
+        }
         for d in &r.defs {
             if d.is_std {
                 continue;

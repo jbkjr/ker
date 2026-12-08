@@ -490,7 +490,7 @@ impl DepGraph {
             .flat_map(|n| self.packages[n].deps.iter().map(move |d| Json::obj().with("from", n.as_str()).with("to", d.as_str())))
             .collect();
         Json::obj()
-            .with("schema_version", 2i64)
+            .with("schema_version", 2i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker deps")
             .with("root", self.root.as_str())
             .with("build_order", Json::Array(self.order.iter().map(|n| Json::from(n.as_str())).collect()))

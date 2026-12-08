@@ -168,6 +168,24 @@ fn reference_ch2_ker_snippets_check_and_run_natively() {
 }
 
 #[test]
+fn reference_ch3_ker_snippets_check_test_and_run() {
+    check_doc_snippets("docs/reference/03-packages-and-tools.md", 6, false);
+}
+
+/// `ker doc --test` runs the same chapter as doctests (v0.4).
+#[test]
+fn reference_ch3_passes_ker_doc_test() {
+    let out = Command::new(ker_bin())
+        .args(["doc", "--test", "docs/reference/03-packages-and-tools.md"])
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn ker doc --test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("0 failed"), "{}", stdout);
+}
+
+#[test]
 fn all_examples_pass_fmt_check_test_and_run() {
     let examples_dir = repo_root().join("examples");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&examples_dir)

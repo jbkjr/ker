@@ -552,7 +552,7 @@ impl<'a> Printer<'a> {
                     self.w(&b.handler.to_text());
                 }
                 None => {
-                    self.w("test ");
+                    self.w(if t.itest { "itest " } else { "test " });
                     self.w(&escape_source_string(&t.name));
                     self.w(" ");
                     self.block_multiline(&t.body);

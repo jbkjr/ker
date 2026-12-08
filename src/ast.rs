@@ -620,6 +620,9 @@ pub struct TestDecl {
     /// `test laws E[T] for handler` (expanded into one property per law
     /// before name resolution).
     pub laws: Option<LawBinding>,
+    /// `itest "name" { ... }`: a live host integration test. It runs like
+    /// a unit test but is never cached (PLAN_V1.md §2.4, §4.4).
+    pub itest: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

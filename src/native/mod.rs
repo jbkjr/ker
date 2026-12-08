@@ -12,6 +12,8 @@
 //! end that cannot run a clause shape returns [`NativeError`] with code
 //! `E_NATIVE_UNSUPPORTED` and the clause's `source`/`span`.
 
+pub mod link;
+
 use std::fmt;
 use std::path::PathBuf;
 
