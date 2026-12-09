@@ -283,15 +283,186 @@ fn cobject_key(profile: &str, input: &NativeCompileInput, src: &CSourceInput) ->
     crate::sha256::sha256_hex(text.as_bytes())
 }
 
+/// Infer the canonical package root from a resolved `[native]` C source
+/// (`src.path` ends with `src.rel`).
+fn infer_pkg_root(src: &CSourceInput) -> Option<PathBuf> {
+    let depth = src.rel.split('/').filter(|s| !s.is_empty()).count();
+    let mut cur = src.path.as_path();
+    for _ in 0..depth {
+        cur = cur.parent()?;
+    }
+    let root = if cur.as_os_str().is_empty() { Path::new(".") } else { cur };
+    root.canonicalize().ok()
+}
+
+/// Whether `canon` lies inside a standard system / compiler-builtin include
+/// tree (never a user or workspace directory).
+fn is_system_include(canon: &Path) -> bool {
+    const PREFIXES: &[&str] = &[
+        "/usr/include",
+        "/usr/local/include",
+        "/usr/lib",
+        "/lib",
+        "/Library/Developer",
+        "/System/Library",
+        "/opt/homebrew",
+    ];
+    if PREFIXES.iter().any(|p| canon.starts_with(p)) {
+        return true;
+    }
+    let s = canon.to_string_lossy();
+    s.starts_with("/Applications/Xcode") && s.contains(".app/")
+}
+
+/// Whether a compiler-discovered `#include` path `canon` is allowed: inside
+/// `pkg_root`, inside an explicit `pkg-config` `-I` dir, or a standard
+/// system header.
+fn is_allowed_dep_path(canon: &Path, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> bool {
+    if pkg_root.is_some_and(|r| canon.starts_with(r)) {
+        return true;
+    }
+    if allowed_pc_inc.iter().any(|d| canon.starts_with(d)) {
+        return true;
+    }
+    is_system_include(canon)
+}
+
+/// Parse a Makefile `.d` dependency file produced by `-MMD -MF`.
+fn parse_depfile(text: &str) -> Vec<PathBuf> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut found_colon = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+            i += 1;
+            found_colon = true;
+            break;
+        }
+        i += 1;
+    }
+    if !found_colon {
+        return Vec::new();
+    }
+    let mut deps = Vec::new();
+    let mut cur = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                let next = bytes[i + 1];
+                if next == b'\n' {
+                    i += 2;
+                    if !cur.is_empty() {
+                        deps.push(PathBuf::from(std::mem::take(&mut cur)));
+                    }
+                } else if next == b'\r' && i + 2 < bytes.len() && bytes[i + 2] == b'\n' {
+                    i += 3;
+                    if !cur.is_empty() {
+                        deps.push(PathBuf::from(std::mem::take(&mut cur)));
+                    }
+                } else {
+                    cur.push(next as char);
+                    i += 2;
+                }
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'$' => {
+                cur.push('$');
+                i += 2;
+            }
+            b if b.is_ascii_whitespace() => {
+                if !cur.is_empty() {
+                    deps.push(PathBuf::from(std::mem::take(&mut cur)));
+                }
+                i += 1;
+            }
+            b => {
+                let rest = &text[i..];
+                if let Some(ch) = rest.chars().next() {
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    cur.push(b as char);
+                    i += 1;
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        deps.push(PathBuf::from(cur));
+    }
+    deps
+}
+
+/// Validate compiler-discovered dependencies against `pkg_root` and hash
+/// every discovered file for warm cache verification.
+fn validate_and_hash_deps(src: &Path, deps: &[PathBuf], pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, NativeError> {
+    let mut out: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for dep in deps {
+        let canon = dep.canonicalize().map_err(|e| {
+            NativeError::new("E_NATIVE_PATH_ESCAPE", format!("`{}` depends on unreadable include `{}`: {e}", src.display(), dep.display()))
+        })?;
+        if !is_allowed_dep_path(&canon, pkg_root, allowed_pc_inc) {
+            return Err(NativeError::new(
+                "E_NATIVE_PATH_ESCAPE",
+                format!("`{}` includes `{}` which resolves outside the package root", src.display(), canon.display()),
+            ));
+        }
+        if !out.contains_key(&canon) {
+            let bytes = std::fs::read(&canon).map_err(io)?;
+            out.insert(canon, crate::sha256::sha256_hex(&bytes));
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Check whether every dependency recorded in `<obj>.deps` still matches its
+/// on-disk digest and remains inside the allowed include boundary.
+fn cached_deps_valid(deps_sidecar: &Path, pkg_root: Option<&Path>, allowed_pc_inc: &[PathBuf]) -> bool {
+    let Ok(text) = std::fs::read_to_string(deps_sidecar) else { return false };
+    let mut count = 0usize;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((want_sha, path_str)) = line.split_once('\t') else { return false };
+        let Ok(canon) = Path::new(path_str).canonicalize() else { return false };
+        if !is_allowed_dep_path(&canon, pkg_root, allowed_pc_inc) {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&canon) else { return false };
+        if crate::sha256::sha256_hex(&bytes) != want_sha {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 /// Compile one C file to `obj` through a private temporary name and an
-/// atomic rename.
-fn compile_c_file(tc: &Toolchain, opts: &NativeOptions, src: &Path, include_dirs: &[PathBuf], defines: &[String], obj: &Path) -> Result<u128, NativeError> {
+/// atomic rename, passing `-MMD -MF` to inspect compiler-discovered headers
+/// and refusing any non-system include that resolves outside `pkg_root`.
+#[allow(clippy::too_many_arguments)]
+fn compile_c_file(
+    tc: &Toolchain,
+    opts: &NativeOptions,
+    src: &Path,
+    include_dirs: &[PathBuf],
+    defines: &[String],
+    pkg_root: Option<&Path>,
+    allowed_pc_inc: &[PathBuf],
+    obj: &Path,
+) -> Result<(u128, Vec<(PathBuf, String)>), NativeError> {
     let dir = obj.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(io)?;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nonce = format!("{}-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos);
     let stem = obj.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "c".into());
-    let tmp_obj = dir.join(format!(".{}-{}-{}-{}.o", stem, std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos));
+    let tmp_obj = dir.join(format!(".{}-{}.o", stem, nonce));
+    let tmp_dep = dir.join(format!(".{}-{}.d", stem, nonce));
     let mut flags: Vec<OsString> = ["-std=c11", "-x", "c"].iter().map(Into::into).collect();
     flags.push(format!("-O{}", opts.opt_level).into());
     if opts.sanitize {
@@ -305,6 +476,9 @@ fn compile_c_file(tc: &Toolchain, opts: &NativeOptions, src: &Path, include_dirs
     for d in defines {
         flags.push(format!("-D{d}").into());
     }
+    flags.push("-MMD".into());
+    flags.push("-MF".into());
+    flags.push(tmp_dep.clone().into());
     flags.push("-c".into());
     flags.push(src.into());
     flags.push("-o".into());
@@ -312,26 +486,43 @@ fn compile_c_file(tc: &Toolchain, opts: &NativeOptions, src: &Path, include_dirs
     let start = std::time::Instant::now();
     let cc = tc.argv.join(" ");
     let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_obj);
+        let _ = std::fs::remove_file(&tmp_dep);
         NativeError::new(if e.kind() == std::io::ErrorKind::NotFound { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("{cc}: {e}"))
     })?;
     if !result.status.success() {
         let _ = std::fs::remove_file(&tmp_obj);
+        let _ = std::fs::remove_file(&tmp_dep);
         return Err(NativeError::new("E_NATIVE_C_COMPILE", format!("{cc} {}: {}\n{}", src.display(), result.status, String::from_utf8_lossy(&result.stderr))));
     }
+    let dep_text = std::fs::read_to_string(&tmp_dep).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_obj);
+        let _ = std::fs::remove_file(&tmp_dep);
+        io(e)
+    })?;
+    let _ = std::fs::remove_file(&tmp_dep);
+    let discovered = parse_depfile(&dep_text);
+    let dep_hashes = match validate_and_hash_deps(src, &discovered, pkg_root, allowed_pc_inc) {
+        Ok(ds) => ds,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_obj);
+            return Err(e);
+        }
+    };
     if let Err(e) = std::fs::rename(&tmp_obj, obj) {
         let _ = std::fs::remove_file(&tmp_obj);
         return Err(io(e));
     }
-    Ok(start.elapsed().as_millis())
+    Ok((start.elapsed().as_millis(), dep_hashes))
 }
 
 /// Compile a package's `[native]` C sources into content-addressed objects
 /// in `out_dir`: each object is named by the digest of its source, every
 /// header and include file the package declares, the include directories,
-/// the pkg-config flags and the compiler profile, and is reused while its
-/// bytes still match the SHA-256 recorded beside it (a corrupted or
-/// replaced object is recompiled, never linked). Editing a C source or a
-/// header changes its key and recompiles exactly the affected objects.
+/// the pkg-config flags and the compiler profile, and is reused only while
+/// both its bytes match the `.sha256` sidecar and every compiler-discovered
+/// `#include` dependency in its `.deps` sidecar is unchanged and stays inside
+/// the package boundary.
 pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, out_dir: &Path) -> Result<Vec<CObject>, NativeError> {
     if input.sources.is_empty() {
         return Ok(Vec::new());
@@ -340,19 +531,30 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
     let profile = profile_key(opts, &tc);
     let mut include_dirs = input.include_dirs.clone();
     include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
+    let allowed_pc_inc: Vec<PathBuf> = input.pkg_config.include_dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
     let mut out = Vec::new();
     for src in &input.sources {
+        let pkg_root = infer_pkg_root(src);
         let key = cobject_key(&profile, input, src);
         let stem: String = src.rel.trim_end_matches(".c").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
         let obj = out_dir.join(format!("{}-{}.o", stem, &key[..16]));
         let sidecar = out_dir.join(format!("{}-{}.o.sha256", stem, &key[..16]));
+        let deps_sidecar = out_dir.join(format!("{}-{}.o.deps", stem, &key[..16]));
         let have = std::fs::read(&obj).ok().map(|b| crate::sha256::sha256_hex(&b));
         let want = std::fs::read_to_string(&sidecar).ok();
-        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim());
+        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim()) && cached_deps_valid(&deps_sidecar, pkg_root.as_deref(), &allowed_pc_inc);
         if !reused {
-            compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, &obj)?;
+            let (_, dep_hashes) = compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, pkg_root.as_deref(), &allowed_pc_inc, &obj)?;
             let digest = std::fs::read(&obj).map(|b| crate::sha256::sha256_hex(&b)).map_err(io)?;
             crate::pkg::write_atomic(&sidecar, format!("{digest}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+            let mut deps_text = String::new();
+            for (p, sha) in &dep_hashes {
+                deps_text.push_str(sha);
+                deps_text.push('\t');
+                deps_text.push_str(&p.display().to_string());
+                deps_text.push('\n');
+            }
+            crate::pkg::write_atomic(&deps_sidecar, deps_text.as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
         }
         out.push(CObject { source: src.rel.clone(), object_path: obj, key: format!("sha256:{key}"), compiled: !reused });
     }

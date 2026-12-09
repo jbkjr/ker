@@ -47,9 +47,23 @@ pub fn shells() -> Array[String] {
   ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh", "env"]
 }
 
+fn ascii_lower(s: String) -> String {
+  let upper = str::chars("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+  let lower = str::chars("abcdefghijklmnopqrstuvwxyz")
+  var parts = []
+  for c in str::chars(s) {
+    var l = c
+    for i in upper.indices() {
+      if upper[i] == c { l = lower[i] }
+    }
+    parts = push(parts, l)
+  }
+  str::join(parts, "")
+}
+
 fn base_name(p: String) -> String {
   let parts = str::split(p, "/")
-  parts[len(parts) - 1]
+  ascii_lower(parts[len(parts) - 1])
 }
 
 fn contains_str(xs: Array[String], x: String) -> Bool {
@@ -109,8 +123,12 @@ test "process specs are argv only" {
 
 test "process refuses shells and bad specs" {
   let ok = code_of(echo_host(fn() { run(args(command("/bin/sh"), ["-c", "id"]), 1000) })) == "E_PROCESS_SHELL"
+    and code_of(echo_host(fn() { run(args(command("/bin/SH"), ["-c", "id"]), 1000) })) == "E_PROCESS_SHELL"
+    and code_of(echo_host(fn() { run(command("/usr/bin/Bash"), 1000) })) == "E_PROCESS_SHELL"
   assert ok
-  let ok2 = code_of(echo_host(fn() { run(command(""), 1000) })) == "E_PROCESS_SPEC" and code_of(echo_host(fn() { run(env(command("ls"), "A=B", "c"), 1000) })) == "E_PROCESS_SPEC"
+  let ok2 = code_of(echo_host(fn() { run(command(""), 1000) })) == "E_PROCESS_SPEC"
+    and code_of(echo_host(fn() { run(env(command("ls"), "A=B", "c"), 1000) })) == "E_PROCESS_SPEC"
+    and code_of(echo_host(fn() { run(env(command("ls"), "", "c"), 1000) })) == "E_PROCESS_SPEC"
   assert ok2
   let ok3 = code_of(echo_host(fn() { run(clear_env(in_dir(with_stdin(command("cat"), "x"), "/tmp")), 1000) })) == "ok"
   assert ok3

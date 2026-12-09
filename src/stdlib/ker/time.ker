@@ -70,6 +70,10 @@ fn pad(n: Int, width: Int) -> String {
   s
 }
 
+fn pad_year(y: Int) -> String {
+  if y < 0 { "-{pad(0 - y, 4)}" } else { pad(y, 4) }
+}
+
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 pub fn format_iso8601(t: Instant) -> String {
   let day = floor_div(t.unix_ms, 86400000)
@@ -79,7 +83,7 @@ pub fn format_iso8601(t: Instant) -> String {
   let mi = floor_div(rem, 60000) % 60
   let s = floor_div(rem, 1000) % 60
   let ms = rem % 1000
-  "{pad(y, 4)}-{pad(mo, 2)}-{pad(d, 2)}T{pad(h, 2)}:{pad(mi, 2)}:{pad(s, 2)}.{pad(ms, 3)}Z"
+  "{pad_year(y)}-{pad(mo, 2)}-{pad(d, 2)}T{pad(h, 2)}:{pad(mi, 2)}:{pad(s, 2)}.{pad(ms, 3)}Z"
 }
 
 fn digits_at(cs: Array[String], at: Int, n: Int) -> Option[Int] {
@@ -200,20 +204,21 @@ fn zone_offset(cs: Array[String], i: Int) -> Option[Int] {
 
 /// `1h2m3.004s` style; `0s` for zero, `-` prefix when negative.
 pub fn format_duration(d: Duration) -> String {
-  if d.ms < 0 {
-    let pos = format_duration(millis(0 - d.ms))
-    "-{pos}"
-  } else if d.ms == 0 {
+  if d.ms == 0 {
     "0s"
   } else {
-    var ms = d.ms
-    let h = floor_div(ms, 3600000)
-    ms = ms % 3600000
+    let neg = d.ms < 0
+    // Divide before taking the magnitude so INT64_MIN never overflows.
+    let qh = int::quot(d.ms, 3600000)
+    let rm = int::rem(d.ms, 3600000)
+    let h = if neg { -qh } else { qh }
+    var ms = if neg { -rm } else { rm }
     let m = floor_div(ms, 60000)
     ms = ms % 60000
     let s = floor_div(ms, 1000)
     let frac = ms % 1000
     var parts = []
+    if neg { parts = push(parts, "-") }
     if h > 0 { parts = push(parts, "{h}h") }
     if m > 0 { parts = push(parts, "{m}m") }
     if frac > 0 {
@@ -234,6 +239,10 @@ test "time iso8601 formatting" {
   assert ok
   let ok2 = iso(253402300799999) == "9999-12-31T23:59:59.999Z" and iso(-62135596800000) == "0001-01-01T00:00:00.000Z"
   assert ok2
+  let ok3 = iso(days_from_civil(0, 1, 1) * 86400000) == "0000-01-01T00:00:00.000Z"
+    and iso(days_from_civil(-1, 1, 1) * 86400000) == "-0001-01-01T00:00:00.000Z"
+    and iso(days_from_civil(-42, 6, 15) * 86400000) == "-0042-06-15T00:00:00.000Z"
+  assert ok3
 }
 
 test "time iso8601 parsing" {
@@ -279,7 +288,14 @@ test "time iso8601 clock and zone forms" {
 }
 
 test "time duration components" {
-  let ok = format_duration(hours(1)) == "1h" and format_duration(seconds(1)) == "1s" and format_duration(millis(1001)) == "1.001s" and format_duration(seconds(-5)) == "-5s"
+  let int_min = -9223372036854775807 - 1
+  let ok = format_duration(hours(1)) == "1h"
+    and format_duration(hours(-2)) == "-2h"
+    and format_duration(seconds(1)) == "1s"
+    and format_duration(millis(1001)) == "1.001s"
+    and format_duration(millis(-1)) == "-0.001s"
+    and format_duration(seconds(-5)) == "-5s"
+    and format_duration(millis(int_min)) == "-2562047788015h12m55.808s"
   assert ok
 }
 

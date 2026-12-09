@@ -4,14 +4,17 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use crate::eval::DEFAULT_SEED;
 
-/// A directory capability: read-only or writable, confined beneath its root
-/// by [`crate::os_fs`] (no `..`, no symlinks, no mount crossings).
+/// A handle to a confined directory capability (`ReadDir` or `WriteDir`),
+/// backed by the active [`HostEnv`] (on [`StdHost`], [`crate::os_fs`] enforces
+/// no `..`, no symlinks, and no mount crossings).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DirValue {
-    Read(crate::os_fs::ReadDir),
-    Write(crate::os_fs::WriteDir),
+    Read(u64),
+    Write(u64),
 }
 
 impl fmt::Debug for DirValue {
@@ -126,6 +129,82 @@ impl HostIoError {
             K::IsDirectory | K::NotDirectory | K::Unsupported | K::Other(_) => IoKind::Other,
         };
         HostIoError { kind, message: e.message.clone() }
+    }
+}
+
+/// Open OS-confined directory capability handles (`os_fs::ReadDir` /
+/// `os_fs::WriteDir`) keyed by host handle ID.
+pub struct DirTable {
+    next: u64,
+    reads: BTreeMap<u64, crate::os_fs::ReadDir>,
+    writes: BTreeMap<u64, crate::os_fs::WriteDir>,
+}
+
+impl Default for DirTable {
+    fn default() -> Self {
+        DirTable { next: 1, reads: BTreeMap::new(), writes: BTreeMap::new() }
+    }
+}
+
+impl fmt::Debug for DirTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirTable").field("reads", &self.reads.len()).field("writes", &self.writes.len()).finish()
+    }
+}
+
+impl DirTable {
+    fn open_err(e: &crate::os_fs::OsFsError, path: &str) -> HostIoError {
+        let mut he = HostIoError::from_os_fs(e, path);
+        if he.kind == IoKind::PathEscape {
+            // The root itself may be any path.
+            he.kind = IoKind::InvalidInput;
+        }
+        he.message = format!("cannot open directory: {}", he.message);
+        he
+    }
+
+    pub fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if let Some(mut denied) = caps_denied(path) {
+            denied.message = format!("cannot open directory: {}", denied.message);
+            return Err(denied);
+        }
+        let d = crate::os_fs::ReadDir::open(std::path::Path::new(path)).map_err(|e| Self::open_err(&e, path))?;
+        let id = self.next;
+        self.next += 1;
+        self.reads.insert(id, d);
+        Ok(id)
+    }
+
+    pub fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if let Some(mut denied) = caps_denied(path) {
+            denied.message = format!("cannot open directory: {}", denied.message);
+            return Err(denied);
+        }
+        let d = crate::os_fs::WriteDir::open(std::path::Path::new(path)).map_err(|e| Self::open_err(&e, path))?;
+        let id = self.next;
+        self.next += 1;
+        self.writes.insert(id, d);
+        Ok(id)
+    }
+
+    pub fn dir_read_text(&mut self, handle: u64, rel: &str) -> Result<String, HostIoError> {
+        let d = self.reads.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() })?;
+        d.read_text(rel).map_err(|e| HostIoError::from_os_fs(&e, rel))
+    }
+
+    pub fn dir_list_dir(&mut self, handle: u64, rel: &str) -> Result<Vec<String>, HostIoError> {
+        let d = self.reads.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() })?;
+        d.list_dir(rel).map_err(|e| HostIoError::from_os_fs(&e, rel))
+    }
+
+    pub fn dir_write_text(&mut self, handle: u64, rel: &str, content: &str) -> Result<(), HostIoError> {
+        let d = self.writes.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed write directory handle".into() })?;
+        d.write_text(rel, content).map_err(|e| HostIoError::from_os_fs(&e, rel))
+    }
+
+    pub fn dir_close(&mut self, handle: u64) {
+        self.reads.remove(&handle);
+        self.writes.remove(&handle);
     }
 }
 
@@ -286,7 +365,10 @@ pub trait HostEnv: Send {
     /// newline). Defaults to the process's standard error.
     fn eprint(&mut self, s: &str) {
         use std::io::Write;
-        let _ = write!(std::io::stderr().lock(), "{}", s);
+        let err = std::io::stderr();
+        let mut l = err.lock();
+        let _ = write!(l, "{}", s);
+        let _ = l.flush();
     }
     /// One line of input without its terminator (`\n`, and one `\r` before
     /// it or before end of input), or an error for unreadable or non-UTF-8
@@ -298,6 +380,35 @@ pub trait HostEnv: Send {
     /// A failure becomes the program's `Err(IoError)` (never a trap).
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError>;
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError>;
+    /// Open a confined read-only directory capability (`fs::open_read_dir`).
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        let _ = path;
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Open a confined writable directory capability (`fs::open_write_dir`).
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        let _ = path;
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Read a UTF-8 file relative to an open `ReadDir` capability handle.
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
+        let _ = (handle, path);
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// List entries of a subdirectory relative to an open `ReadDir` handle.
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
+        let _ = (handle, path);
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Write a UTF-8 file relative to an open `WriteDir` capability handle.
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), HostIoError> {
+        let _ = (handle, path, content);
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Release an open directory capability handle.
+    fn dir_close(&mut self, handle: u64) {
+        let _ = handle;
+    }
     fn now_ms(&mut self) -> i64;
     /// Uniform in `[0, 1)`.
     fn uniform(&mut self) -> f64;
@@ -321,31 +432,40 @@ pub trait HostEnv: Send {
         let _ = req;
         Err(HostIoError { kind: IoKind::PermissionDenied, message: "E_PROCESS_UNAVAILABLE: this host cannot start programs".into() })
     }
+    /// Non-recoverable host failure (e.g. strict L5 replay divergence) that
+    /// must abort evaluation immediately rather than letting the program keep
+    /// running on placeholder values.
+    fn fatal_error(&self) -> Option<(&'static str, String)> {
+        None
+    }
 }
 
 /// The real network behind `StdHost` (v0.6 `Net`): blocking TCP sockets
-/// by handle. Hosts are IP literals or `localhost` (no name resolution,
-/// like the native reactor); a `ker.caps` denial marker
+/// by unguessable 63-bit random handle. Hosts are IP literals or `localhost`
+/// (no name resolution, like the native reactor); a `ker.caps` denial marker
 /// ([`CAPS_DENIED_PREFIX`]) is refused before any socket is made.
 #[derive(Default)]
 pub struct NetTable {
-    next: i64,
     listeners: BTreeMap<i64, std::net::TcpListener>,
     conns: BTreeMap<i64, std::net::TcpStream>,
 }
 
 /// The socket address of `host:port`: `E_NET_DENIED` for a host a
 /// `ker.caps` scope probe refused, `E_NET_INVALID` for one that is not an
-/// IP literal or `localhost` or a port out of range.
+/// IP literal (including bracketed IPv6 like `[::1]`) or `localhost` or a
+/// port out of range.
 pub fn net_addr(host: &str, port: i64) -> Result<std::net::SocketAddr, HostIoError> {
     if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
         return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
     }
     let port = u16::try_from(port).map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: port {} is out of range", port) })?;
+    let invalid = || HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or `localhost`", host) };
     let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        std::net::IpAddr::V6(inner.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?)
     } else {
-        host.parse().map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or `localhost`", host) })?
+        host.parse().map_err(|_| invalid())?
     };
     Ok(std::net::SocketAddr::new(ip, port))
 }
@@ -355,9 +475,38 @@ impl NetTable {
         HostIoError { kind: IoKind::Other, message: format!("E_NET_IO: {}", e) }
     }
 
+    /// Allocate a cryptographically random positive 63-bit socket handle.
     fn handle(&mut self) -> i64 {
-        self.next += 1;
-        self.next
+        use std::io::Read;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK_NONCE: AtomicU64 = AtomicU64::new(0);
+        let mut urandom = std::fs::File::open("/dev/urandom").ok();
+        let mut fallback: Option<SplitMix64> = None;
+        loop {
+            let raw = match urandom.as_mut() {
+                Some(f) => {
+                    let mut bytes = [0u8; 8];
+                    if f.read_exact(&mut bytes).is_ok() {
+                        u64::from_ne_bytes(bytes)
+                    } else {
+                        urandom = None;
+                        continue;
+                    }
+                }
+                None => {
+                    let rng = fallback.get_or_insert_with(|| {
+                        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+                        let n = FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed);
+                        SplitMix64(nanos ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    });
+                    rng.next_u64()
+                }
+            };
+            let h = (raw & 0x7fff_ffff_ffff_ffff) as i64;
+            if h > 0 && !self.listeners.contains_key(&h) && !self.conns.contains_key(&h) {
+                return h;
+            }
+        }
     }
 
     /// Perform one `Net` operation (see [`HostEnv::net`]).
@@ -410,12 +559,57 @@ impl NetTable {
     }
 }
 
+/// Programs refused by `std::process` (and enforced at the host boundary as
+/// well so raw `Process.spawn` cannot bypass `std::process::validate`).
+const PROCESS_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh", "env"];
+
+/// Whether `program`'s basename (case-insensitive) names a shell.
+pub fn is_forbidden_shell(program: &str) -> bool {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+    PROCESS_SHELLS.contains(&base.as_str())
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: POSIX `kill(-pgid, SIGKILL)` terminates the child's
+            // entire process group (direct child and any grandchildren).
+            unsafe {
+                let _ = kill(-pgid, 9);
+                let _ = kill(pgid, 9);
+            }
+        }
+    }
+}
+
 /// Run a `std::process` spec on the real host (argv only: no shell).
 pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
     use crate::json::Json;
     use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     let fail = |code: &str, m: String| HostIoError { kind: IoKind::Other, message: format!("{}: {}", code, m) };
     let program = req.get("program").and_then(Json::as_str).unwrap_or("");
+    if program.is_empty() {
+        return Err(fail("E_PROCESS_SPEC", "empty program".into()));
+    }
+    if is_forbidden_shell(program) {
+        return Err(fail("E_PROCESS_SHELL", format!("`{}` interprets its arguments as code; run the program directly with an argv", program)));
+    }
+    for kv in req.get("env").and_then(Json::as_array).unwrap_or(&[]) {
+        if let Some([k, _]) = kv.as_array() {
+            let ks = k.as_str().unwrap_or("");
+            if ks.is_empty() || ks.contains('=') {
+                return Err(fail("E_PROCESS_SPEC", "an environment variable name is empty or contains `=`".into()));
+            }
+        }
+    }
+
     let mut cmd = std::process::Command::new(program);
     for a in req.get("args").and_then(Json::as_array).unwrap_or(&[]) {
         cmd.arg(a.as_str().unwrap_or(""));
@@ -432,48 +626,130 @@ pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoE
         cmd.current_dir(d);
     }
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        // SAFETY: `setpgid` is async-signal-safe (POSIX.1-2008). Putting the
+        // child in its own process group guarantees that a timeout kills
+        // grandchildren holding stdout/stderr open too.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     let mut child = cmd.spawn().map_err(|e| fail("E_PROCESS_SPAWN", format!("cannot start `{}`: {}", program, e)))?;
-    // Feed stdin and drain stdout/stderr while the child runs, so a child
-    // that writes more than a pipe buffer (or reads its input late) neither
-    // blocks nor hits the timeout spuriously.
+    let pid = child.id();
+
+    enum IoDone {
+        Stdin,
+        Out(Vec<u8>),
+        Err(Vec<u8>),
+    }
+    let (tx, rx) = mpsc::channel::<IoDone>();
+
+    // Feed stdin and drain stdout/stderr concurrently while enforcing the
+    // deadline over both child exit and pipe EOF (so a grandchild that keeps
+    // stdout/stderr open after the direct child exits still hits timeout).
     let input = req.get("stdin").and_then(Json::as_str).unwrap_or("").as_bytes().to_vec();
     let stdin = child.stdin.take();
-    let writer = std::thread::spawn(move || {
-        if let Some(mut si) = stdin {
-            let _ = si.write_all(&input);
-        }
-    });
-    fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    let mut stdin_done = if input.is_empty() {
+        drop(stdin);
+        true
+    } else {
+        let tx_in = tx.clone();
+        std::thread::spawn(move || {
+            if let Some(mut si) = stdin {
+                let _ = si.write_all(&input);
+            }
+            let _ = tx_in.send(IoDone::Stdin);
+        });
+        false
+    };
+
+    fn drain<R: std::io::Read + Send + 'static>(r: Option<R>, is_out: bool, tx: mpsc::Sender<IoDone>) {
         std::thread::spawn(move || {
             let mut b = Vec::new();
             if let Some(mut r) = r {
                 let _ = r.read_to_end(&mut b);
             }
-            b
-        })
+            let _ = tx.send(if is_out { IoDone::Out(b) } else { IoDone::Err(b) });
+        });
     }
-    let (out_t, err_t) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    drain(child.stdout.take(), true, tx.clone());
+    drain(child.stderr.take(), false, tx);
+
+    let mut stdout: Option<Vec<u8>> = None;
+    let mut stderr: Option<Vec<u8>> = None;
+    fn absorb(msg: IoDone, stdin_done: &mut bool, stdout: &mut Option<Vec<u8>>, stderr: &mut Option<Vec<u8>>) {
+        match msg {
+            IoDone::Stdin => *stdin_done = true,
+            IoDone::Out(b) => *stdout = Some(b),
+            IoDone::Err(b) => *stderr = Some(b),
+        }
+    }
+
     let timeout = req.get("timeout_ms").and_then(Json::as_i64).unwrap_or(0);
     let status = if timeout > 0 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
+        let deadline = Instant::now() + Duration::from_millis(timeout as u64);
+        let mut status: Option<std::process::ExitStatus> = None;
         loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(fail("E_PROCESS_TIMEOUT", format!("`{}` ran longer than {} ms", program, timeout)));
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => status = Some(st),
+                    Ok(None) => {}
+                    Err(e) => return Err(fail("E_PROCESS_SPAWN", e.to_string())),
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
-                Err(e) => return Err(fail("E_PROCESS_SPAWN", e.to_string())),
+            }
+            while let Ok(msg) = rx.try_recv() {
+                absorb(msg, &mut stdin_done, &mut stdout, &mut stderr);
+            }
+            if let Some(st) = status {
+                if stdout.is_some() && stderr.is_some() && stdin_done {
+                    break st;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                #[cfg(unix)]
+                kill_process_group(pid);
+                #[cfg(not(unix))]
+                {
+                    let _ = pid;
+                    let _ = child.kill();
+                }
+                if status.is_none() {
+                    let _ = child.wait();
+                }
+                return Err(fail("E_PROCESS_TIMEOUT", format!("`{}` ran longer than {} ms", program, timeout)));
+            }
+            let step = if status.is_some() { Duration::from_millis(10) } else { Duration::from_millis(2) };
+            let wait = deadline.saturating_duration_since(now).min(step);
+            if let Ok(msg) = rx.recv_timeout(wait) {
+                absorb(msg, &mut stdin_done, &mut stdout, &mut stderr);
             }
         }
     } else {
-        child.wait().map_err(|e| fail("E_PROCESS_SPAWN", e.to_string()))?
+        let st = child.wait().map_err(|e| fail("E_PROCESS_SPAWN", e.to_string()))?;
+        while stdout.is_none() || stderr.is_none() || !stdin_done {
+            match rx.recv() {
+                Ok(msg) => absorb(msg, &mut stdin_done, &mut stdout, &mut stderr),
+                Err(_) => break,
+            }
+        }
+        st
     };
-    let _ = writer.join();
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
+
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
     Ok(Json::obj()
         .with("status", Json::Int(status.code().map(i64::from).unwrap_or(-1)))
         .with("stdout", Json::Str(String::from_utf8_lossy(&stdout).into_owned()))
@@ -526,12 +802,13 @@ pub struct StdHost {
     rng: SplitMix64,
     stdout_to_stderr: bool,
     net: NetTable,
+    dirs: DirTable,
 }
 
 impl StdHost {
     pub fn new() -> StdHost {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false, net: NetTable::default() }
+        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false, net: NetTable::default(), dirs: DirTable::default() }
     }
 
     /// The real host with the program's stdout sent to stderr: `itest`s run
@@ -552,18 +829,25 @@ impl HostEnv for StdHost {
     fn println(&mut self, s: &str) {
         use std::io::Write;
         if self.stdout_to_stderr {
-            let _ = writeln!(std::io::stderr().lock(), "{}", s);
+            let err = std::io::stderr();
+            let mut l = err.lock();
+            let _ = writeln!(l, "{}", s);
+            let _ = l.flush();
             return;
         }
         let out = std::io::stdout();
         let mut l = out.lock();
         let _ = writeln!(l, "{}", s);
+        let _ = l.flush();
     }
 
     fn print(&mut self, s: &str) {
         use std::io::Write;
         if self.stdout_to_stderr {
-            let _ = write!(std::io::stderr().lock(), "{}", s);
+            let err = std::io::stderr();
+            let mut l = err.lock();
+            let _ = write!(l, "{}", s);
+            let _ = l.flush();
             return;
         }
         let out = std::io::stdout();
@@ -601,6 +885,30 @@ impl HostEnv for StdHost {
             return Err(e);
         }
         std::fs::write(path, content).map_err(|e| HostIoError::from_io(&e, format!("cannot write: {}", e)))
+    }
+
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        self.dirs.open_read_dir(path)
+    }
+
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        self.dirs.open_write_dir(path)
+    }
+
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
+        self.dirs.dir_read_text(handle, path)
+    }
+
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
+        self.dirs.dir_list_dir(handle, path)
+    }
+
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), HostIoError> {
+        self.dirs.dir_write_text(handle, path, content)
+    }
+
+    fn dir_close(&mut self, handle: u64) {
+        self.dirs.dir_close(handle);
     }
 
     fn now_ms(&mut self) -> i64 {
@@ -651,11 +959,21 @@ pub struct CaptureHost {
     pub files: BTreeMap<String, String>,
     pub clock_ms: i64,
     pub rng: SplitMix64,
+    dirs: Arc<Mutex<DirTable>>,
 }
 
 impl CaptureHost {
     pub fn new() -> CaptureHost {
-        CaptureHost { stdout: String::new(), stderr: String::new(), stats_log: Vec::new(), stdin: VecDeque::new(), files: BTreeMap::new(), clock_ms: 0, rng: SplitMix64(DEFAULT_SEED) }
+        CaptureHost {
+            stdout: String::new(),
+            stderr: String::new(),
+            stats_log: Vec::new(),
+            stdin: VecDeque::new(),
+            files: BTreeMap::new(),
+            clock_ms: 0,
+            rng: SplitMix64(DEFAULT_SEED),
+            dirs: Arc::new(Mutex::new(DirTable::default())),
+        }
     }
 
     pub fn with_stdin(lines: &[&str]) -> CaptureHost {
@@ -705,6 +1023,30 @@ impl HostEnv for CaptureHost {
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
         self.files.insert(path.to_string(), content.to_string());
         Ok(())
+    }
+
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        self.dirs.lock().unwrap().open_read_dir(path)
+    }
+
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        self.dirs.lock().unwrap().open_write_dir(path)
+    }
+
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
+        self.dirs.lock().unwrap().dir_read_text(handle, path)
+    }
+
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
+        self.dirs.lock().unwrap().dir_list_dir(handle, path)
+    }
+
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), HostIoError> {
+        self.dirs.lock().unwrap().dir_write_text(handle, path, content)
+    }
+
+    fn dir_close(&mut self, handle: u64) {
+        self.dirs.lock().unwrap().dir_close(handle);
     }
 
     fn now_ms(&mut self) -> i64 {

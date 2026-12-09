@@ -121,9 +121,22 @@ fn parse_class(st0: PState) -> (PState, Node) {
       }
       if single and ok(st) {
         if peek(st) == "-" and st.pos + 1 < len(st.cs) and st.cs[st.pos + 1] != "]" {
-          let hi = st.cs[st.pos + 1]
-          st = PState { ..st, pos: st.pos + 2 }
-          if hi < lo { st = fail(st, "character range out of order") } else { items = push(items, CRange(lo, hi)) }
+          st = PState { ..st, pos: st.pos + 1 }
+          let rc = peek(st)
+          st = PState { ..st, pos: st.pos + 1 }
+          var hi = rc
+          if rc == "\\" {
+            let (s2, it) = escape_item(st)
+            st = s2
+            match it {
+              Some(CRange(b, _)) => { hi = b },
+              Some(_) => { st = fail(st, "character class shorthand cannot end a range") },
+              None => {},
+            }
+          }
+          if ok(st) {
+            if hi < lo { st = fail(st, "character range out of order") } else { items = push(items, CRange(lo, hi)) }
+          }
         } else {
           items = push(items, CRange(lo, lo))
         }
@@ -194,10 +207,10 @@ fn read_number(st0: PState) -> (PState, Int) {
   var v = 0
   var digits = 0
   var going = true
-  while going and v < 100000 {
+  while going {
     match str::parse_int(peek(st)) {
       Ok(d) => {
-        v = v * 10 + d
+        if v <= 100 { v = v * 10 + d }
         digits += 1
         st = PState { ..st, pos: st.pos + 1 }
       }
@@ -365,20 +378,64 @@ fn emit(prog0: Array[Inst], n: Node) -> Array[Inst] {
   prog
 }
 
-/// Compile `pattern`.
-pub fn compile(pattern: String) -> Result[Regex, RegexError] {
+fn clamp_size(n: Int, limit: Int) -> Int {
+  if n > limit { limit + 1 } else { n }
+}
+
+/// Upper-bounded count of instructions `emit` will produce for `n`,
+/// saturating at `limit + 1` in O(|AST|) time so nested repeats fail fast.
+fn inst_count(n: Node, limit: Int) -> Int {
+  match n {
+    NEmpty => 0,
+    NPred(_) => 1,
+    NStart => 1,
+    NEnd => 1,
+    NCat(xs) => {
+      var total = 0
+      for x in xs {
+        total = clamp_size(total + inst_count(x, limit), limit)
+      }
+      total
+    },
+    NAlt(bs) => {
+      var total = 2 * (len(bs) - 1)
+      for b in bs {
+        total = clamp_size(total + inst_count(b, limit), limit)
+      }
+      total
+    },
+    NGroup(_, inner) => clamp_size(2 + inst_count(inner, limit), limit),
+    NRep(body, lo, hi, _) => {
+      let b = inst_count(body, limit)
+      if hi < 0 {
+        clamp_size((lo + 1) * b + 2, limit)
+      } else {
+        clamp_size(hi * b + (hi - lo), limit)
+      }
+    },
+  }
+}
+
+fn compile_with_limit(pattern: String, limit: Int) -> Result[Regex, RegexError] {
   let (st, ast) = parse_alt(PState { cs: str::chars(pattern), pos: 0, groups: 0, err: None })
   match st.err {
     Some(e) => Err(e),
     None => {
       if st.pos < len(st.cs) {
         Err(RegexError { pos: st.pos, message: "unexpected `{st.cs[st.pos]}`" })
+      } else if 3 + inst_count(ast, limit) > limit {
+        Err(RegexError { pos: 0, message: "compiled regex exceeds maximum size of {limit} instructions" })
       } else {
         let body = emit([ISave(0)], ast)
         Ok(Regex { pattern, prog: push(push(body, ISave(1)), IMatch), groups: st.groups })
       }
     }
   }
+}
+
+/// Compile `pattern`.
+pub fn compile(pattern: String) -> Result[Regex, RegexError] {
+  compile_with_limit(pattern, 65536)
 }
 
 struct Threads { pcs: Array[Int], caps: Array[Array[Int]], seen: Array[Bool] }
@@ -658,7 +715,7 @@ test "regex replace_all" {
 
 test "regex errors" {
   var ok = true
-  for p in ["(", ")", "[a", "a**", "*a", "+a", "?a", "a{{3,1}}", "a{{2,0}}", "a{{101}}", "a{{101,}}", "a{{1,101}}", "\\q", "(?=a)", "(?", "^*", "$*", "(?:)*", "(?:^)*", "[a-"] {
+  for p in ["(", ")", "[a", "a**", "*a", "+a", "?a", "a{{3,1}}", "a{{2,0}}", "a{{101}}", "a{{101,}}", "a{{1,101}}", "a{{1000}}", "a{{1000000}}", "a{{99999999999999999999}}", "a{{1,1000000}}", "a{{1000000,}}", "\\q", "(?=a)", "(?", "^*", "$*", "(?:)*", "(?:^)*", "[a-", "[a-\\]]", "[a-\\d]", "[a-\\q]", "[a-\\"] {
     if compiles(p) { ok = false }
   }
   assert ok
@@ -677,6 +734,38 @@ test "regex escapes and classes" {
   assert ok3
   let ok4 = is_match(re("[a]b"), "ab") and not is_match(re("[a]b"), "bb") and is_match(re("[a-]"), "-") and not is_match(re("[a-]"), "b") and is_match(re("[a-a]"), "a")
   assert ok4
+  let ok5 = is_match(re("[\\t-\\r]"), "\t") and is_match(re("[\\t-\\r]"), "\n") and is_match(re("[\\t-\\r]"), "\r") and not is_match(re("[\\t-\\r]"), "A") and not is_match(re("[\\t-\\r]"), " ")
+  assert ok5
+  let ok6 = is_match(re("[\\t-\\n]"), "\n") and not is_match(re("[\\t-\\n]"), "\r") and not is_match(re("[\\t-\\n]"), "A") and is_match(re("[Z-\\]]"), "]") and is_match(re("[Z-\\]]"), "[") and not is_match(re("[Z-\\]]"), "a")
+  assert ok6
+}
+
+fn compiles_within(p: String, limit: Int) -> Bool {
+  match compile_with_limit(p, limit) {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+}
+
+test "regex compiled size cap" {
+  let ok1 = not compiles("(?:(?:a{{100}}){{100}}){{100}}")
+  assert ok1
+  let ok2 = compiles_within("a{{17}}", 20) and not compiles_within("a{{18}}", 20)
+  assert ok2
+  let ok3 = compiles_within("(a){{5}}", 20) and not compiles_within("(a){{6}}", 20)
+  assert ok3
+  let ok4 = compiles_within("(?:a|b){{4}}", 20) and not compiles_within("(?:a|b){{5}}", 20)
+  assert ok4
+  let ok5 = compiles_within("a{{0,8}}", 20) and not compiles_within("a{{0,9}}", 20)
+  assert ok5
+  let ok6 = compiles_within("(?:a{{15}})*", 20) and not compiles_within("(?:a{{16}})*", 20)
+  assert ok6
+  let ok7 = compiles_within("^a{{15}}$", 20) and not compiles_within("^a{{16}}$", 20)
+  assert ok7
+  let ok8 = compiles_within("(?:a{{7}})+", 20) and not compiles_within("(?:a{{8}})+", 20)
+  assert ok8
+  let ok9 = compiles_within("a{{2,9}}", 20) and not compiles_within("a{{2,10}}", 20)
+  assert ok9
 }
 
 test "regex groups and counted repetition" {

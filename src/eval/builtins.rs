@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::core_ir::{Atom, BuiltinOp, CmpOp, EffectDef, IrType, NumOp, ScalarKind};
-use crate::host::{DirValue, HostIoError, IoKind};
+use crate::host::{DirValue, HostIoError};
 
 use super::machine::{Machine, R};
 use super::trap::{EvalError, TrapCategory};
@@ -14,6 +14,13 @@ use super::value::{compare_checked, key_cmp_checked, show, show_float, Value};
 
 impl<'p, 'h> Machine<'p, 'h> {
     // ---- host effects ---------------------------------------------------
+
+    pub(super) fn check_host_fatal(&self) -> R<()> {
+        if let Some((code, msg)) = self.host.fatal_error() {
+            return Err(self.trap(TrapCategory::Io, code, msg));
+        }
+        Ok(())
+    }
 
     pub(super) fn host_op(&mut self, e: &'p EffectDef, op: u32, args: Vec<Value<'p>>) -> R<Value<'p>> {
         let ename = e.name.rsplit("::").next().unwrap_or(&e.name);
@@ -31,7 +38,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
         };
         let bad = |m: &Self| m.internal(format!("`{}.{}` received arguments of the wrong type", ename, oname));
-        match (ename, oname) {
+        let res = match (ename, oname) {
             ("Stdout", "println") => {
                 let s = str_arg(0).ok_or_else(|| bad(self))?;
                 self.host.println(&s);
@@ -110,7 +117,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             ("Process", "spawn") => self.process_spawn(e, op, &args),
             _ => Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("the runtime does not provide `{}.{}`", e.name, oname))),
-        }
+        };
+        self.check_host_fatal()?;
+        res
     }
 
     /// `std::process` `Process.spawn(spec, timeout_ms)` on the host: the
@@ -523,22 +532,18 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let label = self.string(&a)?;
                 let line = format!("[debug_trace] {}: {}\n", label, show(self.prog, &b));
                 self.host.eprint(&line);
+                self.check_host_fatal()?;
                 b
             }
             OpenReadDir | OpenWriteDir => {
                 let path = self.string(&a)?;
-                let p = std::path::Path::new(&*path);
-                let d = if op == OpenReadDir { crate::os_fs::ReadDir::open(p).map(DirValue::Read) } else { crate::os_fs::WriteDir::open(p).map(DirValue::Write) };
+                let r = if op == OpenReadDir {
+                    self.host.open_read_dir(&path).map(|h| Value::Dir(DirValue::Read(h)))
+                } else {
+                    self.host.open_write_dir(&path).map(|h| Value::Dir(DirValue::Write(h)))
+                };
+                self.check_host_fatal()?;
                 // `Err(IoError)` on failure: the lowering throws it.
-                let r = d.map(|d| Value::Dir(Rc::new(d))).map_err(|e| {
-                    let mut he = HostIoError::from_os_fs(&e, &path);
-                    if he.kind == IoKind::PathEscape {
-                        // The root itself may be any path.
-                        he.kind = IoKind::InvalidInput;
-                    }
-                    he.message = format!("cannot open directory: {}", he.message);
-                    he
-                });
                 self.io_result(r, &path)?
             }
             FloorMod => {
@@ -684,8 +689,8 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
     }
 
-    /// A scoped directory-capability operation, confined by `os_fs`.
-    pub(super) fn dir_op(&mut self, d: &DirValue, op: &str, args: Vec<Value<'p>>) -> R<Value<'p>> {
+    /// A scoped directory-capability operation, routed through [`HostEnv`].
+    pub(super) fn dir_op(&mut self, d: DirValue, op: &str, args: Vec<Value<'p>>) -> R<Value<'p>> {
         let s = |i: usize| -> R<Rc<str>> {
             match args.get(i) {
                 Some(Value::Str(s)) => Ok(s.clone()),
@@ -693,16 +698,16 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
         };
         let p = s(0)?;
-        let io = |e: crate::os_fs::OsFsError| HostIoError::from_os_fs(&e, &p);
         let r = match (d, op) {
-            (DirValue::Read(r), "read_at") => r.read_text(&p).map(|t| Value::Str(Rc::from(t))).map_err(io),
-            (DirValue::Read(r), "list_at") => r.list_dir(&p).map(|xs| Value::Array(Rc::new(xs.into_iter().map(|x| Value::Str(Rc::from(x))).collect()))).map_err(io),
-            (DirValue::Write(w), "write_at") => {
+            (DirValue::Read(h), "read_at") => self.host.dir_read_text(h, &p).map(|t| Value::Str(Rc::from(t))),
+            (DirValue::Read(h), "list_at") => self.host.dir_list_dir(h, &p).map(|xs| Value::Array(Rc::new(xs.into_iter().map(|x| Value::Str(Rc::from(x))).collect()))),
+            (DirValue::Write(h), "write_at") => {
                 let c = s(1)?;
-                w.write_text(&p, &c).map(|_| Value::Unit).map_err(io)
+                self.host.dir_write_text(h, &p, &c).map(|()| Value::Unit)
             }
             _ => return Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("this directory handle does not provide `{}`", op))),
         };
+        self.check_host_fatal()?;
         self.io_result(r, &p)
     }
 

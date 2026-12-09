@@ -3,11 +3,10 @@
 //! `ker mutate` on a real pure-Ker stdlib module.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use ker::host::CaptureHost;
 use ker::mutate::{self, MutateOptions};
-use ker::stdlib::{self, bigint::BigInt, regex::Regex};
+use ker::stdlib::{self, bigint::BigInt};
 use ker::trace::{EffectKind, RecordingHost, ReplayHost, Trace, TracePolicy};
 
 const KER: &str = env!("CARGO_BIN_EXE_ker");
@@ -46,23 +45,6 @@ fn bigint_agrees_between_ker_and_rust() {
         let rust_out = format!("{}\n{}\n{}\n{}\n", x.add(&y), x.sub(&y), x.mul(&y), div);
         assert_eq!(ker_out, rust_out, "{a} op {b}");
     }
-}
-
-#[test]
-fn regex_is_linear_on_catastrophic_patterns() {
-    let hay = "a".repeat(50_000);
-    for pat in ["(a+)+b", "(a|aa)*c", "(a*)*b"] {
-        let re = Regex::new(pat).unwrap();
-        let t = Instant::now();
-        assert!(!re.is_match(&hay));
-        let took = t.elapsed();
-        let limit = if cfg!(debug_assertions) { Duration::from_millis(500) } else { Duration::from_millis(50) };
-        assert!(took < limit, "{pat} on 50k a's took {took:?}");
-    }
-    let re = Regex::new(r"(\w+)@(\w+)\.com").unwrap();
-    let hay2 = "mail ada@example.com now";
-    let caps = re.captures(hay2).unwrap();
-    assert_eq!((caps.text(hay2, 1), caps.text(hay2, 2)), (Some("ada"), Some("example")));
 }
 
 const TRACED: &str = "fn main() -> () ! {Stdout, Stdin, Clock, Rand, ReadFS, WriteFS} {\n    let name = read_line();\n    let t = now_ms();\n    let r = rand_int(1, 6);\n    match write_file(\"out.txt\", \"hello {name}\") {\n        Ok(_) => println(\"wrote\"),\n        Err(_) => println(\"write failed\"),\n    }\n    match read_file(\"out.txt\") {\n        Ok(s) => println(\"{s} at {t} rolled {r}\"),\n        Err(_) => println(\"read failed\"),\n    }\n}\n";

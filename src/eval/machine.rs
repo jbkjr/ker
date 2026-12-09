@@ -506,7 +506,7 @@ impl<'p, 'h> Machine<'p, 'h> {
         let (func, caps) = (c.func, c.captures.clone());
         match self.call_nested(func, caps) {
             Ok(v) => Ok(Ok(v)),
-            Err(e) if e.is_unhandled_throw => Err(e),
+            Err(e) if e.is_unhandled_throw || self.host.fatal_error().is_some() => Err(e),
             Err(e) => Ok(Err((crate::eval::trap::trap_info_category(e.category).to_string(), e.message))),
         }
     }
@@ -1499,8 +1499,8 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Some(Value::Dir(d)) => {
                 self.pending_ev.clear();
-                let d = d.clone();
-                let v = self.dir_op(&d, opname, args)?;
+                let d = *d;
+                let v = self.dir_op(d, opname, args)?;
                 self.bind(var, v);
                 return Ok(Step::Eval(body));
             }

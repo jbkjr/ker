@@ -11,30 +11,35 @@
 //! reproduces bit for bit.
 //!
 //! The replayer is strict: every call must match the next recorded call
-//! exactly, or replay stops with `E_REPLAY_MISMATCH` (naming the sequence
-//! number, what was recorded and what the run asked); a run that stops
-//! early leaves `E_REPLAY_UNCONSUMED`. A trace is canonical text (NDJSON,
-//! one event per line, or one JSON document) whose last line carries the
-//! SHA-256 of everything before it; a trace that does not match its digest
-//! is refused (`E_TRACE_DIGEST`). Floats are stored as their IEEE-754 bits,
-//! so values survive exactly.
+//! exactly, or replay stops immediately with `E_REPLAY_MISMATCH` (naming the
+//! sequence number, what was recorded and what the run asked); a run that
+//! stops early leaves `E_REPLAY_UNCONSUMED`. A trace is canonical text
+//! (NDJSON, one event per line, or one JSON document) whose last line
+//! carries the SHA-256 of everything before it; a trace that does not match
+//! its digest is refused (`E_TRACE_DIGEST`). Floats are stored as their
+//! IEEE-754 bits, so values survive exactly.
 //!
 //! **Masked effects** ([`TracePolicy::masked`]) are outside the trace
 //! boundary: recording passes them to the live host without logging them,
-//! replay serves them from the live host, and a trace that contains an
-//! event for a masked effect is refused (`E_REPLAY_MASKED`) rather than
-//! allowed to answer it. A trace can therefore never observe, nor inject an
-//! answer for, an effect the policy masks: the same rule as an effect row's
-//! `Mask[L]` / `MaskBehind[L, k]`, which no handler may intercept.
+//! replay serves them from the live host only when the replay policy names
+//! the exact same masked set (`E_REPLAY_MASK_MISMATCH` otherwise), and a
+//! trace that contains an event for a masked effect is refused
+//! (`E_REPLAY_MASKED`) rather than allowed to answer it. `ker.caps` scope
+//! probes are never recorded or replayed; they always run live against the
+//! policy host.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::host::{EvalStats, HostEnv, HostIoError, IoKind};
+use crate::host::{EvalStats, HostEnv, HostIoError, IoKind, CAPS_PROBE_MAGIC};
 use crate::json::Json;
 use crate::stdlib::json_codec;
 
 pub const TRACE_FORMAT: &str = "ker-trace/v1";
+
+/// Tag bit distinguishing live (masked) directory handles from virtual
+/// trace-recorded directory handles so `dir_close` never confuses them.
+const MASKED_DIR_BIT: u64 = 1u64 << 62;
 
 /// The host effects a trace covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,7 +94,9 @@ pub enum Event {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceError {
-    /// `E_TRACE_SYNTAX`, `E_TRACE_DIGEST`, `E_TRACE_FORMAT`, `E_REPLAY_MISMATCH`, `E_REPLAY_UNCONSUMED`, `E_REPLAY_MASKED`.
+    /// `E_TRACE_SYNTAX`, `E_TRACE_DIGEST`, `E_TRACE_FORMAT`, `E_REPLAY_MISMATCH`,
+    /// `E_REPLAY_UNCONSUMED`, `E_REPLAY_MASKED`, `E_REPLAY_MASK_MISMATCH`,
+    /// `E_REPLAY_PROGRAM_MISMATCH`.
     pub code: &'static str,
     /// The call sequence number involved, when there is one.
     pub seq: Option<u64>,
@@ -136,8 +143,10 @@ impl TracePolicy {
 /// A recorded run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
-    /// Identifies the program the trace belongs to (e.g. its source digest).
+    /// Identifies the program the trace belongs to (e.g. its entry path).
     pub program: String,
+    /// SHA-256 digest of the source/package input (`sha256:...`), when known.
+    pub program_hash: Option<String>,
     pub masked: BTreeSet<EffectKind>,
     pub events: Vec<Event>,
 }
@@ -171,13 +180,67 @@ fn syntax(line: usize, why: impl Into<String>) -> TraceError {
     TraceError::new("E_TRACE_SYNTAX", None, format!("line {line}: {}", why.into()))
 }
 
+fn format_mask_set(s: &BTreeSet<EffectKind>) -> String {
+    if s.is_empty() {
+        "none".to_string()
+    } else {
+        s.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",")
+    }
+}
+
 impl Trace {
     pub fn new(program: &str, policy: &TracePolicy) -> Trace {
-        Trace { program: program.to_string(), masked: policy.masked.clone(), events: Vec::new() }
+        Trace { program: program.to_string(), program_hash: None, masked: policy.masked.clone(), events: Vec::new() }
+    }
+
+    pub fn new_with_hash(program: &str, program_hash: impl Into<String>, policy: &TracePolicy) -> Trace {
+        Trace { program: program.to_string(), program_hash: Some(program_hash.into()), masked: policy.masked.clone(), events: Vec::new() }
+    }
+
+    /// Verify that the replay CLI's `--trace-mask` policy matches the trace
+    /// header's `"masked"` set before running any live effects.
+    pub fn check_policy(&self, policy: &TracePolicy) -> Result<(), TraceError> {
+        if self.masked != policy.masked {
+            return Err(TraceError::new(
+                "E_REPLAY_MASK_MISMATCH",
+                None,
+                format!(
+                    "trace masks [{}], but replay was configured with --trace-mask [{}]; pass matching --trace-mask flags explicitly before running live effects",
+                    format_mask_set(&self.masked),
+                    format_mask_set(&policy.masked)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify that the trace's `program_hash` matches the current program.
+    pub fn check_program_hash(&self, actual: &str) -> Result<(), TraceError> {
+        match self.program_hash.as_deref() {
+            Some(want) if want == actual => Ok(()),
+            Some(want) => Err(TraceError::new(
+                "E_REPLAY_PROGRAM_MISMATCH",
+                None,
+                format!("trace was recorded for program_hash `{want}`, but the current program hashes to `{actual}`"),
+            )),
+            None => Err(TraceError::new(
+                "E_REPLAY_PROGRAM_MISMATCH",
+                None,
+                format!("trace header has no `program_hash` (current program hashes to `{actual}`)"),
+            )),
+        }
     }
 
     fn header(&self) -> Json {
-        Json::obj().with("kind", "header").with("format", TRACE_FORMAT).with("program", self.program.as_str()).with("masked", Json::Array(self.masked.iter().map(|k| Json::Str(k.as_str().into())).collect()))
+        let mut h = Json::obj()
+            .with("kind", "header")
+            .with("format", TRACE_FORMAT)
+            .with("program", self.program.as_str())
+            .with("masked", Json::Array(self.masked.iter().map(|k| Json::Str(k.as_str().into())).collect()));
+        if let Some(ph) = &self.program_hash {
+            h = h.with("program_hash", ph.as_str());
+        }
+        h
     }
 
     /// The canonical lines before the trailer.
@@ -220,11 +283,16 @@ impl Trace {
             return Err(TraceError::new("E_TRACE_FORMAT", None, format!("not a {TRACE_FORMAT} trace")));
         }
         let program = header.get("program").and_then(Json::as_str).ok_or_else(|| syntax(1, "header has no program"))?.to_string();
+        let program_hash = match header.get("program_hash") {
+            None | Some(Json::Null) => None,
+            Some(Json::Str(s)) => Some(s.clone()),
+            Some(_) => return Err(syntax(1, "header program_hash must be a string")),
+        };
         let mut masked = BTreeSet::new();
         for m in header.get("masked").and_then(Json::as_array).ok_or_else(|| syntax(1, "header has no masked list"))? {
             masked.insert(m.as_str().and_then(EffectKind::parse).ok_or_else(|| syntax(1, "unknown masked effect"))?);
         }
-        let mut out = Trace { program, masked, events: Vec::new() };
+        let mut out = Trace { program, program_hash, masked, events: Vec::new() };
         for (i, e) in events.iter().enumerate() {
             let line = line_of(i);
             let seq = e.get("seq").and_then(Json::as_i64).filter(|s| *s >= 0).ok_or_else(|| syntax(line, "event without a sequence number"))? as u64;
@@ -246,16 +314,23 @@ impl Trace {
         Ok(out)
     }
 
-    /// Calls and replies alternate with consecutive sequence numbers, and
-    /// no event belongs to a masked effect.
+    /// Calls and replies alternate with consecutive sequence numbers, no
+    /// event belongs to a masked effect, and no event carries a `ker.caps`
+    /// scope probe.
     fn check_shape(&self) -> Result<(), TraceError> {
         let mut want = 0u64;
         let mut open: Option<u64> = None;
         for e in &self.events {
             match e {
-                Event::Call { seq, effect, .. } => {
+                Event::Call { seq, effect, op, args } => {
                     if self.masked.contains(effect) {
                         return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), format!("the trace holds a `{effect}` event, but `{effect}` is masked: a trace may not answer a masked effect")));
+                    }
+                    if *effect == EffectKind::ReadFS
+                        && op == "read_file"
+                        && args.first().and_then(Json::as_str).is_some_and(|s| s.starts_with(CAPS_PROBE_MAGIC))
+                    {
+                        return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), "the trace holds a `ker.caps` scope probe, which is never recorded or replayed"));
                     }
                     if open.is_some() || *seq != want {
                         return Err(TraceError::new("E_TRACE_SYNTAX", Some(*seq), format!("expected call #{want}")));
@@ -359,6 +434,14 @@ impl Recorder {
         Recorder { trace: Trace::new(program, policy), next: 0 }
     }
 
+    pub fn new_with_hash(program: &str, program_hash: impl Into<String>, policy: &TracePolicy) -> Recorder {
+        Recorder { trace: Trace::new_with_hash(program, program_hash, policy), next: 0 }
+    }
+
+    pub fn is_masked(&self, effect: EffectKind) -> bool {
+        self.trace.masked.contains(&effect)
+    }
+
     /// Run `live` for `effect.op(args)` and log the pair. A masked effect
     /// runs live and is not logged.
     pub fn call(&mut self, effect: EffectKind, op: &str, args: Vec<Json>, live: impl FnOnce() -> Json) -> Json {
@@ -394,6 +477,10 @@ impl Replayer {
 
     pub fn is_masked(&self, effect: EffectKind) -> bool {
         self.trace.masked.contains(&effect)
+    }
+
+    pub fn failure(&self) -> Option<&TraceError> {
+        self.failure.as_ref()
     }
 
     /// The recorded reply to `effect.op(args)`, which must be the next
@@ -448,11 +535,17 @@ impl Replayer {
 pub struct RecordingHost<H: HostEnv> {
     pub inner: H,
     pub recorder: Recorder,
+    next_dir_id: u64,
+    dir_to_inner: BTreeMap<u64, u64>,
 }
 
 impl<H: HostEnv> RecordingHost<H> {
     pub fn new(inner: H, program: &str, policy: &TracePolicy) -> RecordingHost<H> {
-        RecordingHost { inner, recorder: Recorder::new(program, policy) }
+        RecordingHost { inner, recorder: Recorder::new(program, policy), next_dir_id: 1, dir_to_inner: BTreeMap::new() }
+    }
+
+    pub fn new_with_hash(inner: H, program: &str, program_hash: impl Into<String>, policy: &TracePolicy) -> RecordingHost<H> {
+        RecordingHost { inner, recorder: Recorder::new_with_hash(program, program_hash, policy), next_dir_id: 1, dir_to_inner: BTreeMap::new() }
     }
 
     pub fn finish(self) -> (H, Trace) {
@@ -507,6 +600,10 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        // FB5 / Neon H4: never record `ker.caps` scope probes; always run live.
+        if path.starts_with(CAPS_PROBE_MAGIC) {
+            return self.inner.read_file(path);
+        }
         let inner = &mut self.inner;
         let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
         self.recorder.call(EffectKind::ReadFS, "read_file", vec![Json::Str(path.into())], || {
@@ -524,6 +621,105 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
             io_result(&out, |_| Json::Null)
         });
         out
+    }
+
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if self.recorder.is_masked(EffectKind::ReadFS) {
+            return self.inner.open_read_dir(path).map(|h| h | MASKED_DIR_BIT);
+        }
+        let inner = &mut self.inner;
+        let next_dir_id = &mut self.next_dir_id;
+        let dir_to_inner = &mut self.dir_to_inner;
+        let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
+        self.recorder.call(EffectKind::ReadFS, "DirOpenRead", vec![Json::Str(path.into())], || {
+            out = inner.open_read_dir(path).map(|inner_h| {
+                let vh = *next_dir_id;
+                *next_dir_id += 1;
+                dir_to_inner.insert(vh, inner_h);
+                vh
+            });
+            io_result(&out, |h| Json::Int(*h as i64))
+        });
+        out
+    }
+
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if self.recorder.is_masked(EffectKind::WriteFS) {
+            return self.inner.open_write_dir(path).map(|h| h | MASKED_DIR_BIT);
+        }
+        let inner = &mut self.inner;
+        let next_dir_id = &mut self.next_dir_id;
+        let dir_to_inner = &mut self.dir_to_inner;
+        let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
+        self.recorder.call(EffectKind::WriteFS, "DirOpenWrite", vec![Json::Str(path.into())], || {
+            out = inner.open_write_dir(path).map(|inner_h| {
+                let vh = *next_dir_id;
+                *next_dir_id += 1;
+                dir_to_inner.insert(vh, inner_h);
+                vh
+            });
+            io_result(&out, |h| Json::Int(*h as i64))
+        });
+        out
+    }
+
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
+        if self.recorder.is_masked(EffectKind::ReadFS) {
+            return self.inner.dir_read_text(handle & !MASKED_DIR_BIT, path);
+        }
+        let inner_h = self.dir_to_inner.get(&handle).copied();
+        let inner = &mut self.inner;
+        let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
+        self.recorder.call(EffectKind::ReadFS, "DirReadAt", vec![Json::Int(handle as i64), Json::Str(path.into())], || {
+            out = match inner_h {
+                Some(h) => inner.dir_read_text(h, path),
+                None => Err(HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() }),
+            };
+            io_result(&out, |s| Json::Str(s.clone()))
+        });
+        out
+    }
+
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
+        if self.recorder.is_masked(EffectKind::ReadFS) {
+            return self.inner.dir_list_dir(handle & !MASKED_DIR_BIT, path);
+        }
+        let inner_h = self.dir_to_inner.get(&handle).copied();
+        let inner = &mut self.inner;
+        let mut out = Err(HostIoError { kind: IoKind::Other, message: String::new() });
+        self.recorder.call(EffectKind::ReadFS, "DirListAt", vec![Json::Int(handle as i64), Json::Str(path.into())], || {
+            out = match inner_h {
+                Some(h) => inner.dir_list_dir(h, path),
+                None => Err(HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() }),
+            };
+            io_result(&out, |xs| Json::Array(xs.iter().map(|s| Json::Str(s.clone())).collect()))
+        });
+        out
+    }
+
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), HostIoError> {
+        if self.recorder.is_masked(EffectKind::WriteFS) {
+            return self.inner.dir_write_text(handle & !MASKED_DIR_BIT, path, content);
+        }
+        let inner_h = self.dir_to_inner.get(&handle).copied();
+        let inner = &mut self.inner;
+        let mut out = Ok(());
+        self.recorder.call(EffectKind::WriteFS, "DirWriteAt", vec![Json::Int(handle as i64), Json::Str(path.into()), Json::Str(content.into())], || {
+            out = match inner_h {
+                Some(h) => inner.dir_write_text(h, path, content),
+                None => Err(HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed write directory handle".into() }),
+            };
+            io_result(&out, |_| Json::Null)
+        });
+        out
+    }
+
+    fn dir_close(&mut self, handle: u64) {
+        if handle & MASKED_DIR_BIT != 0 {
+            self.inner.dir_close(handle & !MASKED_DIR_BIT);
+        } else if let Some(inner_h) = self.dir_to_inner.remove(&handle) {
+            self.inner.dir_close(inner_h);
+        }
     }
 
     fn now_ms(&mut self) -> i64 {
@@ -578,20 +774,30 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
 }
 
 /// A host that answers every recorded effect from a trace. Masked effects
-/// (and runtime statistics, which are not host I/O) go to `live`. After a
-/// mismatch, output is dropped and reads fail; [`ReplayHost::finish`]
-/// reports the first failure.
+/// (and runtime statistics, and live `ker.caps` scope probes) go to `live`.
+/// On the first mismatch [`HostEnv::fatal_error`] reports the divergence so
+/// evaluation aborts immediately instead of running on placeholder values.
 pub struct ReplayHost<H: HostEnv> {
     pub live: H,
     pub replayer: Replayer,
     /// What the replayed run printed (its stdout, from the trace's replies).
     pub stdout: String,
     pub stderr: String,
+    /// When `true`, verified `Stdout` and `Stderr` events are emitted directly
+    /// to `live` as they happen so stdout and stderr interleave in exact
+    /// recorded order.
+    pub stream_output: bool,
 }
 
 impl<H: HostEnv> ReplayHost<H> {
     pub fn new(trace: Trace, live: H) -> Result<ReplayHost<H>, TraceError> {
-        Ok(ReplayHost { live, replayer: Replayer::new(trace)?, stdout: String::new(), stderr: String::new() })
+        Ok(ReplayHost { live, replayer: Replayer::new(trace)?, stdout: String::new(), stderr: String::new(), stream_output: false })
+    }
+
+    /// Construct a replay host only if `policy.masked` matches `trace.masked`.
+    pub fn with_policy(trace: Trace, policy: &TracePolicy, live: H) -> Result<ReplayHost<H>, TraceError> {
+        trace.check_policy(policy)?;
+        ReplayHost::new(trace, live)
     }
 
     pub fn finish(&self) -> Result<(), TraceError> {
@@ -611,6 +817,9 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         if self.answer(EffectKind::Stdout, "println", vec![Json::Str(s.into())]).is_some() {
             self.stdout.push_str(s);
             self.stdout.push('\n');
+            if self.stream_output {
+                self.live.println(s);
+            }
         }
     }
 
@@ -620,6 +829,9 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         }
         if self.answer(EffectKind::Stdout, "print", vec![Json::Str(s.into())]).is_some() {
             self.stdout.push_str(s);
+            if self.stream_output {
+                self.live.print(s);
+            }
         }
     }
 
@@ -629,6 +841,9 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         }
         if self.answer(EffectKind::Stderr, "eprint", vec![Json::Str(s.into())]).is_some() {
             self.stderr.push_str(s);
+            if self.stream_output {
+                self.live.eprint(s);
+            }
         }
     }
 
@@ -655,6 +870,11 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        // FB5 / Neon H4: never replay `ker.caps` scope probes from the trace;
+        // always evaluate them live against the policy host.
+        if path.starts_with(CAPS_PROBE_MAGIC) {
+            return self.live.read_file(path);
+        }
         if self.replayer.is_masked(EffectKind::ReadFS) {
             return self.live.read_file(path);
         }
@@ -674,6 +894,78 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
             Some(Ok(_)) => Ok(()),
             Some(Err(e)) => Err(e),
             None => Err(HostIoError { kind: IoKind::Other, message: "replay mismatch".into() }),
+        }
+    }
+
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if self.replayer.is_masked(EffectKind::ReadFS) {
+            return self.live.open_read_dir(path).map(|h| h | MASKED_DIR_BIT);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::ReadFS, "DirOpenRead", vec![Json::Str(path.into())]).as_ref().and_then(result_from) {
+            Some(Ok(v)) => v.as_i64().and_then(|n| u64::try_from(n).ok()).ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, HostIoError> {
+        if self.replayer.is_masked(EffectKind::WriteFS) {
+            return self.live.open_write_dir(path).map(|h| h | MASKED_DIR_BIT);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::WriteFS, "DirOpenWrite", vec![Json::Str(path.into())]).as_ref().and_then(result_from) {
+            Some(Ok(v)) => v.as_i64().and_then(|n| u64::try_from(n).ok()).ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
+        if self.replayer.is_masked(EffectKind::ReadFS) {
+            return self.live.dir_read_text(handle & !MASKED_DIR_BIT, path);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::ReadFS, "DirReadAt", vec![Json::Int(handle as i64), Json::Str(path.into())]).as_ref().and_then(result_from) {
+            Some(Ok(v)) => v.as_str().map(str::to_string).ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
+        if self.replayer.is_masked(EffectKind::ReadFS) {
+            return self.live.dir_list_dir(handle & !MASKED_DIR_BIT, path);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::ReadFS, "DirListAt", vec![Json::Int(handle as i64), Json::Str(path.into())]).as_ref().and_then(result_from) {
+            Some(Ok(v)) => v
+                .as_array()
+                .and_then(|xs| xs.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+                .ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), HostIoError> {
+        if self.replayer.is_masked(EffectKind::WriteFS) {
+            return self.live.dir_write_text(handle & !MASKED_DIR_BIT, path, content);
+        }
+        match self
+            .answer(EffectKind::WriteFS, "DirWriteAt", vec![Json::Int(handle as i64), Json::Str(path.into()), Json::Str(content.into())])
+            .as_ref()
+            .and_then(result_from)
+        {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(e),
+            None => Err(HostIoError { kind: IoKind::Other, message: "replay mismatch".into() }),
+        }
+    }
+
+    fn dir_close(&mut self, handle: u64) {
+        if handle & MASKED_DIR_BIT != 0 {
+            self.live.dir_close(handle & !MASKED_DIR_BIT);
         }
     }
 
@@ -712,6 +1004,10 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         }
         let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
         self.answer(EffectKind::Process, "spawn", vec![req.clone()]).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
+    }
+
+    fn fatal_error(&self) -> Option<(&'static str, String)> {
+        self.replayer.failure().map(|e| (e.code, e.to_string()))
     }
 }
 
@@ -789,6 +1085,16 @@ mod tests {
         let mut t = sample();
         t.events.push(Event::Call { seq: 4, effect: EffectKind::Rand, op: "uniform".into(), args: vec![] });
         t.events.push(Event::Reply { seq: 4, value: f64_value(0.0) });
+        let text = t.to_ndjson();
+        assert_eq!(Trace::from_ndjson(&text).unwrap_err().code, "E_REPLAY_MASKED");
+        assert_eq!(Replayer::new(t).unwrap_err().code, "E_REPLAY_MASKED");
+    }
+
+    #[test]
+    fn forged_caps_probe_in_trace_is_refused() {
+        let mut r = Recorder::new("p", &TracePolicy::record_all());
+        r.call(EffectKind::ReadFS, "read_file", vec![Json::Str(format!("{}dep\u{1}read\u{1}/tmp\u{1}/etc/passwd", CAPS_PROBE_MAGIC))], || Json::obj().with("ok", "/etc/passwd"));
+        let t = r.finish();
         let text = t.to_ndjson();
         assert_eq!(Trace::from_ndjson(&text).unwrap_err().code, "E_REPLAY_MASKED");
         assert_eq!(Replayer::new(t).unwrap_err().code, "E_REPLAY_MASKED");

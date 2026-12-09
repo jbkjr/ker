@@ -29,8 +29,8 @@ pub enum Value<'p> {
     /// performs targeting it reach exactly that installation.
     Prompt(u64),
     /// A confined directory capability (`fs::open_read_dir` /
-    /// `fs::open_write_dir`), backed by an OS directory descriptor.
-    Dir(Rc<DirValue>),
+    /// `fs::open_write_dir`), routed through [`crate::host::HostEnv`].
+    Dir(DirValue),
     Str(Rc<str>),
     Tuple(Rc<[Value<'p>]>),
     /// Fields sorted by label.

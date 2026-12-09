@@ -798,12 +798,15 @@ fn collect_native_dir(pkg_dir: &std::path::Path, dir: &std::path::Path, recursiv
     let rd = std::fs::read_dir(dir).map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
     for entry in rd {
         let entry = entry.map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if dir == pkg_dir && (name.starts_with('.') || super::lock::is_skipped_root_dir(&name) || name == super::lock::LOCK_FILE) {
+            continue;
+        }
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|e| PkgError::new("E_IO", format!("{}: {}", path.display(), e)))?;
         if meta.file_type().is_symlink() {
             return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; [native] include directories must hold only regular files", path.display())));
         }
-        let name = entry.file_name().to_string_lossy().to_string();
         if meta.is_dir() {
             if recursive && !name.starts_with('.') {
                 collect_native_dir(pkg_dir, &path, recursive, only_headers, out)?;
@@ -818,28 +821,39 @@ fn collect_native_dir(pkg_dir: &std::path::Path, dir: &std::path::Path, recursiv
 
 /// Hash a package's `[native]` inputs: each C source and declared header
 /// (resolved with [`resolve_native_path`]), every file an `#include` can
-/// reach inside the package (the include directories, recursively, and the
-/// headers beside each C source), and the library and pkg-config names.
-/// Editing any of them changes the digest, which keys the C objects, the
-/// `ker.lock` pin and the `.kiface`.
+/// reach inside the package (the include directories and the parent
+/// directories of every C source and declared header, recursively, covering
+/// subdirectory headers and `.inc`/`.def` includes), and the library and
+/// pkg-config names. Editing any of them changes the digest, which keys the
+/// C objects, the `ker.lock` pin and the `.kiface`.
 pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::PkgResult<NativeDigest> {
     let mut c_sources = Vec::new();
     let mut reachable: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut scanned_dirs: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
     for rel in &spec.c_sources {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::CSource)?;
         c_sources.push(native_file_digest(&path, rel)?);
         if let Some(parent) = path.parent() {
-            collect_native_dir(pkg_dir, parent, false, true, &mut reachable)?;
+            if scanned_dirs.insert(parent.to_path_buf()) {
+                collect_native_dir(pkg_dir, parent, true, false, &mut reachable)?;
+            }
         }
     }
     let mut headers = Vec::new();
     for rel in &spec.headers {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::Header)?;
         headers.push(native_file_digest(&path, rel)?);
+        if let Some(parent) = path.parent() {
+            if scanned_dirs.insert(parent.to_path_buf()) {
+                collect_native_dir(pkg_dir, parent, true, false, &mut reachable)?;
+            }
+        }
     }
     for rel in &spec.include_dirs {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::IncludeDir)?;
-        collect_native_dir(pkg_dir, &path, true, false, &mut reachable)?;
+        if scanned_dirs.insert(path.clone()) {
+            collect_native_dir(pkg_dir, &path, true, false, &mut reachable)?;
+        }
     }
     let mut include_files = Vec::new();
     for (rel, path) in &reachable {
