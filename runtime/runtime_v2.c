@@ -57,10 +57,19 @@ _Static_assert(sizeof(Block)<=64, "allocation prefix");
 #define FRAME_CACHE_DEPTH 8
 typedef struct SlabPage SlabPage;
 struct SlabPage { SlabPage *next; size_t bytes; };
+typedef struct KtOutlineBuf KtOutlineBuf;
+struct KtOutlineBuf {
+    KtOutlineBuf *prev, *next;
+    size_t alloc_bytes;
+    _Atomic uint32_t rc;
+    uint32_t attached;
+};
+_Static_assert(sizeof(KtOutlineBuf)<=64, "outline buffer prefix");
 struct KtSlab {
     pthread_t owner;
     Block *all, *bins[NCLASS];
     SlabPage *pages;
+    KtOutlineBuf *outlines;
     KtStats stats;
     uint64_t fail_after;
     size_t live_bytes, max_bytes;
@@ -177,8 +186,38 @@ static void frame_mem_free(KtCtx *c,void *p) {
     ASAN_POISON_MEMORY_REGION(p,b->size);
     b->link=s->frame_cache[k]; s->frame_cache[k]=b; ++s->frame_cached[k];
 }
+static KtOutlineBuf *outline_from_data(const void *data) {
+    return (KtOutlineBuf *)((unsigned char *)(uintptr_t)data - 64);
+}
+static void outline_detach_release(KtCtx *c, KtStorage *st) {
+    if (!(st->flags & KT_STORAGE_OUTLINE) || !st->data) return;
+    KtOutlineBuf *ob = outline_from_data(st->data);
+    st->data = NULL;
+    st->flags &= (uint16_t)~KT_STORAGE_OUTLINE;
+    if (ob->attached) {
+        KtSlab *sl = c->slab;
+        if (ob->prev) ob->prev->next = ob->next; else sl->outlines = ob->next;
+        if (ob->next) ob->next->prev = ob->prev;
+        ob->prev = ob->next = NULL;
+        ob->attached = 0u;
+        sl->live_bytes -= ob->alloc_bytes;
+        sl->stats.live_bytes = (uint64_t)sl->live_bytes;
+    }
+    if (atomic_fetch_sub_explicit(&ob->rc, 1u, memory_order_acq_rel) == 1u) {
+        free(ob);
+    }
+}
 static void bulk_free(KtCtx *c) {
     KtSlab *s=c->slab;
+    KtOutlineBuf *ob=s->outlines;
+    while (ob) {
+        KtOutlineBuf *next=ob->next;
+        ob->prev=ob->next=NULL;
+        ob->attached=0u;
+        if (atomic_fetch_sub_explicit(&ob->rc, 1u, memory_order_acq_rel) == 1u) free(ob);
+        ob=next;
+    }
+    s->outlines=NULL;
     Block *b=s->all;
     while (b) { Block *next=b->next; ASAN_UNPOISON_MEMORY_REGION((unsigned char *)b+64,b->size); free(b); b=next; }
     s->all=NULL;
@@ -733,7 +772,9 @@ static void destroy(KtCtx *c,Block *work) {
             if (drop_fn) drop_fn(c,fr); /* may drop further objects (own worklist) */
         }
         scan(c,h,drop_visit,&work);
-        /* Inline data is freed with its header; external data belongs to its owner. */
+        /* Inline data is freed with its header; outline data detaches & drops its atomic ref;
+         * other external data belongs to its owner. */
+        if (h->desc_id==KT_D_STORAGE) outline_detach_release(c,(KtStorage *)h);
         if (h->desc_id==KT_D_CONT_FRAME) frame_mem_free(c,h); else mem_free(c,h);
     }
 }
@@ -800,32 +841,106 @@ static int utf8(const unsigned char *p,size_t n) {
         ++i; while (--m) { if ((p[i++]&0xc0)!=0x80) return 0; }
     } return 1;
 }
+size_t kt_dtype_size(uint16_t dtype) {
+    switch (dtype) {
+    case KT_DTYPE_F64: return sizeof(double);
+    case KT_DTYPE_STRING: return 1u;
+    case KT_DTYPE_BYTES: return 1u;
+    case KT_DTYPE_I64: return sizeof(int64_t);
+    case KT_DTYPE_VAL: return sizeof(KtValue);
+    case KT_DTYPE_F32: return sizeof(float);
+    case KT_DTYPE_BF16: return sizeof(uint16_t);
+    case KT_DTYPE_F16: return sizeof(uint16_t);
+    case KT_DTYPE_I32: return sizeof(int32_t);
+    case KT_DTYPE_BOOL: return sizeof(uint8_t);
+    default: return 0u;
+    }
+}
+static void storage_copy_payload(uint16_t dtype, void *dst, const void *src, size_t bytes) {
+    if (!bytes) return;
+    if (!src) { memset(dst, 0, bytes); return; }
+    if (dtype == KT_DTYPE_BOOL) {
+        unsigned char *p = dst; const unsigned char *q = src;
+        for (size_t i = 0; i < bytes; i++) p[i] = q[i] ? 1u : 0u;
+    } else {
+        memcpy(dst, src, bytes);
+    }
+}
 KtStorage *kt_storage_new(KtCtx *c,uint16_t dtype,const void *src,size_t bytes) {
-    if ((bytes && !src) ||
-        ((dtype==KT_DTYPE_F64 || dtype==KT_DTYPE_I64) && bytes%8) ||
-        (dtype==KT_DTYPE_STRING && !utf8(src,bytes)) ||
-        (dtype!=KT_DTYPE_F64 && dtype!=KT_DTYPE_I64 && dtype!=KT_DTYPE_STRING && dtype!=KT_DTYPE_BYTES))
+    size_t elem = kt_dtype_size(dtype);
+    if (!elem || dtype==KT_DTYPE_VAL || (bytes && !src) || (bytes%elem)!=0 ||
+        (dtype==KT_DTYPE_STRING && !utf8(src,bytes)))
         kt_trap(c,KT_ERR_INVALID,0,"storage");
     size_t extra=dtype==KT_DTYPE_STRING?1:0;
     KtStorage *s=(KtStorage *)cell(c,sum(c,sizeof *s,sum(c,bytes,extra)),KT_D_STORAGE,0);
     s->lease=NULL; s->bytes=s->capacity=bytes; s->epoch=0;
     atomic_store_explicit(&s->borrows,0,memory_order_relaxed);
     s->dtype=dtype; s->flags=KT_STORAGE_INLINE; s->data=(unsigned char *)s+sizeof *s;
-    if (dtype==KT_DTYPE_F64) {
-        double *p=s->data; const unsigned char *q=src;
-        for (size_t i=0;i<bytes/8;i++) {
-            double v; memcpy(&v,q+i*sizeof v,sizeof v); p[i]=v;
-        }
-    } else if (dtype==KT_DTYPE_I64) {
-        int64_t *p=s->data; const unsigned char *q=src;
-        for (size_t i=0;i<bytes/8;i++) {
-            int64_t v; memcpy(&v,q+i*sizeof v,sizeof v); p[i]=v;
-        }
-    } else {
-        if (bytes) memcpy(s->data,src,bytes);
-        if (dtype==KT_DTYPE_STRING) ((char *)s->data)[bytes]='\0';
-    }
+    storage_copy_payload(dtype,s->data,src,bytes);
+    if (dtype==KT_DTYPE_STRING) ((char *)s->data)[bytes]='\0';
     return s;
+}
+KtStorage *kt_storage_new_outline(KtCtx *c,uint16_t dtype,const void *src,size_t bytes) {
+    size_t elem = kt_dtype_size(dtype);
+    if (!elem || dtype==KT_DTYPE_VAL || dtype==KT_DTYPE_STRING || (bytes%elem)!=0)
+        kt_trap(c,KT_ERR_INVALID,0,"outline storage");
+    if (bytes > SIZE_MAX - 128u) kt_trap(c,KT_ERR_OVERFLOW,0,"size overflow");
+    size_t padded = (bytes == 0u) ? 64u : ((bytes + 63u) & ~(size_t)63u);
+    size_t total = 64u + padded;
+    KtStorage *s=(KtStorage *)cell(c,sizeof *s,KT_D_STORAGE,0);
+    s->lease=NULL; s->data=NULL; s->bytes=0; s->capacity=0; s->epoch=0;
+    atomic_store_explicit(&s->borrows,0,memory_order_relaxed);
+    s->dtype=dtype; s->flags=0;
+    mem_admit(c,padded);
+    KtOutlineBuf *ob=aligned_alloc(64,total);
+    if (!ob) kt_trap(c,KT_ERR_OOM,0,"outline allocation failure");
+    ob->prev=NULL; ob->next=c->slab->outlines;
+    if (c->slab->outlines) c->slab->outlines->prev=ob;
+    c->slab->outlines=ob;
+    ob->alloc_bytes=padded;
+    atomic_init(&ob->rc,1u);
+    ob->attached=1u;
+    c->slab->live_bytes+=padded;
+    c->slab->stats.live_bytes=(uint64_t)c->slab->live_bytes;
+    ++c->slab->stats.system_allocations;
+    void *payload=(unsigned char *)ob+64;
+    s->data=payload; s->bytes=bytes; s->capacity=bytes; s->flags=KT_STORAGE_OUTLINE;
+    storage_copy_payload(dtype,payload,src,bytes);
+    return s;
+}
+#define KT_STORAGE_INLINE_THRESHOLD 4096u
+KtStorage *kt_storage_new_tensor(KtCtx *c,uint16_t dtype,const void *src,size_t bytes) {
+    size_t elem = kt_dtype_size(dtype);
+    if (!elem || dtype==KT_DTYPE_VAL || dtype==KT_DTYPE_STRING || (bytes%elem)!=0)
+        kt_trap(c,KT_ERR_INVALID,0,"tensor storage");
+    if (bytes > KT_STORAGE_INLINE_THRESHOLD)
+        return kt_storage_new_outline(c,dtype,src,bytes);
+    KtStorage *s=(KtStorage *)cell(c,sum(c,sizeof *s,bytes),KT_D_STORAGE,0);
+    s->lease=NULL; s->bytes=s->capacity=bytes; s->epoch=0;
+    atomic_store_explicit(&s->borrows,0,memory_order_relaxed);
+    s->dtype=dtype; s->flags=KT_STORAGE_INLINE; s->data=(unsigned char *)s+sizeof *s;
+    storage_copy_payload(dtype,s->data,src,bytes);
+    return s;
+}
+void *kt_storage_outline_retain(const KtStorage *s) {
+    if (!s || !(s->flags & KT_STORAGE_OUTLINE) || !s->data) return NULL;
+    KtOutlineBuf *ob = outline_from_data(s->data);
+    uint32_t r = atomic_load_explicit(&ob->rc, memory_order_relaxed);
+    do {
+        if (r == 0u || r == UINT32_MAX) return NULL;
+    } while (!atomic_compare_exchange_weak_explicit(&ob->rc, &r, r + 1u,
+                memory_order_acq_rel, memory_order_relaxed));
+    return ob;
+}
+void kt_storage_outline_release(void *handle) {
+    if (!handle) return;
+    KtOutlineBuf *ob = (KtOutlineBuf *)handle;
+    if (atomic_fetch_sub_explicit(&ob->rc, 1u, memory_order_acq_rel) == 1u) {
+        free(ob);
+    }
+}
+void kt_stats_record_reuse(KtCtx *c) {
+    if (c && c->slab) ++c->slab->stats.reuses;
 }
 const double *kt_array_f64(const KtStorage *s,size_t *n) {
     if (s->dtype!=KT_DTYPE_F64 || s->bytes%8) return NULL;
@@ -837,11 +952,18 @@ void kt_ctx_set_storage_reuse(KtCtx *c,int enabled) {
     c->storage_reuse_off=enabled?0:1;
 }
 /* Structural check only: may this storage be updated in place? Never while
- * it is shared (rc < 0, so not unique) or borrowed. */
+ * it is shared (rc < 0, so not unique), borrowed, or externally shared via
+ * an outline export handle or non-exclusive/released lease. */
 int kt_storage_donatable(const KtStorage *s) {
     if (!s || !kt_unique(&s->h) || atomic_load_explicit(&s->borrows,memory_order_acquire)) return 0;
     if (s->flags&KT_STORAGE_INLINE) return 1;
-    return s->lease && kt_unique(&s->lease->h) && !s->lease->released &&
+    if (s->flags&KT_STORAGE_OUTLINE) {
+        if (!s->data) return 0;
+        const KtOutlineBuf *ob = outline_from_data(s->data);
+        return atomic_load_explicit(&ob->rc, memory_order_acquire) == 1u;
+    }
+    return s->lease && kt_unique(&s->lease->h) &&
+           !atomic_load_explicit(&s->lease->released,memory_order_acquire) &&
            !s->lease->fence && s->lease->epoch==s->epoch &&
            (s->lease->flags&KT_LEASE_EXCLUSIVE) &&
            !(s->lease->flags&KT_LEASE_IMMUTABLE);
@@ -871,21 +993,107 @@ KtShape *kt_shape_new(KtCtx *c,uint32_t n,const int64_t *dims,const int64_t *str
         s->dims_strides[i]=dims[i]; s->dims_strides[(size_t)n+(size_t)i]=strides[i];
     } return s;
 }
+typedef struct { uint64_t abs_stride, dim; } KtStrideDim;
+static int tensor_layout_injective(uint32_t ndim, const int64_t *dims, const int64_t *strides, int empty) {
+    if (empty) return 1;
+    KtStrideDim stack_buf[64];
+    KtStrideDim *items = stack_buf;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < ndim; i++) {
+        if (dims[i] > 1) {
+            if (strides[i] == 0) return 0;
+            ++count;
+        }
+    }
+    if (count == 0) return 1;
+    if (count > 64u) {
+        items = malloc((size_t)count * sizeof *items);
+        if (!items) return 0; /* conservative if OOM */
+    }
+    uint32_t idx = 0;
+    for (uint32_t i = 0; i < ndim; i++) {
+        if (dims[i] > 1) {
+            int64_t st = strides[i];
+            uint64_t mag = st < 0 ? (uint64_t)0 - (uint64_t)st : (uint64_t)st;
+            items[idx].abs_stride = mag;
+            items[idx].dim = (uint64_t)dims[i];
+            ++idx;
+        }
+    }
+    /* Insertion sort ascending by abs_stride */
+    for (uint32_t i = 1; i < count; i++) {
+        KtStrideDim key = items[i];
+        uint32_t j = i;
+        while (j > 0 && items[j - 1].abs_stride > key.abs_stride) {
+            items[j] = items[j - 1];
+            --j;
+        }
+        items[j] = key;
+    }
+    int ok = 1;
+    uint64_t max_span = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        /* Exact non-overlap: abs(stride_k) >= 1 + sum_{j<k} (dim_j - 1) * abs(stride_j) */
+        if (items[k].abs_stride <= max_span) { ok = 0; break; }
+        uint64_t dm1 = items[k].dim - 1u;
+        if (dm1 && items[k].abs_stride > UINT64_MAX / dm1) { ok = 0; break; }
+        uint64_t term = dm1 * items[k].abs_stride;
+        if (max_span > UINT64_MAX - term) { ok = 0; break; }
+        max_span += term;
+    }
+    if (items != stack_buf) free(items);
+    return ok;
+}
+static int tensor_layout_canonical(uint32_t ndim, const int64_t *dims, const int64_t *strides,
+                                   uint64_t offset, uint64_t elem, uint64_t storage_bytes) {
+    if (offset != 0u) return 0;
+    uint64_t expected_stride = 1u;
+    uint64_t numel = 1u;
+    for (uint32_t k = ndim; k > 0; k--) {
+        uint32_t i = k - 1u;
+        int64_t di = dims[i];
+        int64_t si = strides[i];
+        if (si < 0 || (uint64_t)si != expected_stride) return 0;
+        if (di == 0) {
+            numel = 0u;
+            expected_stride = 0u;
+        } else {
+            uint64_t ud = (uint64_t)di;
+            if (numel > UINT64_MAX / ud || expected_stride > UINT64_MAX / ud) return 0;
+            numel *= ud;
+            expected_stride *= ud;
+        }
+    }
+    if (numel > UINT64_MAX / elem) return 0;
+    return numel * elem == storage_bytes;
+}
 KtTensor *kt_tensor_new(KtCtx *c,KtStorage *s,KtShape *shape,uint64_t offset) {
-    uint64_t elem=(s->dtype==KT_DTYPE_F64 || s->dtype==KT_DTYPE_I64)?8:(s->dtype==KT_DTYPE_VAL?sizeof(KtValue):1), lo=0,hi=0;
+    if (!s || !shape) kt_trap(c,KT_ERR_INVALID,0,"tensor null");
+    size_t elem_sz = kt_dtype_size(s->dtype);
+    if (!elem_sz) kt_trap(c,KT_ERR_INVALID,0,"tensor dtype");
+    uint64_t elem = (uint64_t)elem_sz, lo=0, hi=0;
+    uint32_t ndim = shape->ndim;
+    const int64_t *dims = shape->dims_strides;
+    const int64_t *strides = shape->dims_strides + (size_t)ndim;
     int empty=0;
-    for (uint32_t i=0;i<shape->ndim;i++) if (!shape->dims_strides[i]) empty=1;
-    for (uint32_t i=0;i<shape->ndim && !empty;i++) {
-        int64_t stride=shape->dims_strides[(size_t)shape->ndim+(size_t)i];
+    for (uint32_t i=0;i<ndim;i++) {
+        if (dims[i]<0) kt_trap(c,KT_ERR_INVALID,0,"negative dimension");
+        if (!dims[i]) empty=1;
+    }
+    for (uint32_t i=0;i<ndim && !empty;i++) {
+        int64_t stride=strides[i];
         uint64_t mag=stride<0?0-(uint64_t)stride:(uint64_t)stride;
-        uint64_t d=(uint64_t)shape->dims_strides[i]-1;
+        uint64_t d=(uint64_t)dims[i]-1;
         uint64_t extent=mul(c,mul(c,mag,d),elem);
         if (stride<0) lo=sum(c,lo,extent); else hi=sum(c,hi,extent);
     }
-    if (offset%elem || offset>s->bytes || (!empty && (lo>offset || hi>s->bytes-offset ||
+    if (offset%elem || offset>s->bytes || (!empty && (!s->data || lo>offset || hi>s->bytes-offset ||
         elem>s->bytes-offset-hi))) kt_trap(c,KT_ERR_INVALID,0,"tensor extent");
+    uint32_t flags = 0;
+    if (tensor_layout_injective(ndim, dims, strides, empty)) flags |= KT_TENSOR_INJECTIVE;
+    if (tensor_layout_canonical(ndim, dims, strides, offset, elem, s->bytes)) flags |= KT_TENSOR_CANONICAL;
     KtTensor *t=(KtTensor *)cell(c,sizeof *t,KT_D_TENSOR,0);
-    t->storage=s; t->shape=shape; t->byte_offset=offset; t->ndim=shape->ndim; t->flags=0; return t;
+    t->storage=s; t->shape=shape; t->byte_offset=offset; t->ndim=ndim; t->flags=flags; return t;
 }
 
 void kt_rng_seed(KtCtx *c,uint64_t seed) {
@@ -2093,14 +2301,8 @@ KtStorage *kt_array_new_val(KtCtx *c, const KtValue *elems, size_t len) {
 
 size_t kt_array_len(const KtStorage *arr) {
     if (!arr) return 0;
-    switch (arr->dtype) {
-    case KT_DTYPE_F64: return (size_t)(arr->bytes / sizeof(double));
-    case KT_DTYPE_I64: return (size_t)(arr->bytes / sizeof(int64_t));
-    case KT_DTYPE_VAL: return (size_t)(arr->bytes / sizeof(KtValue));
-    case KT_DTYPE_STRING:
-    case KT_DTYPE_BYTES: return (size_t)arr->bytes;
-    default: return 0;
-    }
+    size_t elem = kt_dtype_size(arr->dtype);
+    return elem ? (size_t)(arr->bytes / elem) : 0u;
 }
 
 double kt_array_get_f64(KtCtx *c, const KtStorage *arr, int64_t idx) {

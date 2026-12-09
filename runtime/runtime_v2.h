@@ -109,10 +109,20 @@ enum { KT_SCAN_FIXED, KT_SCAN_STORAGE, KT_SCAN_DICT, KT_SCAN_PAGE,
        KT_SCAN_CONT, KT_SCAN_CONT_FRAME };
 enum { KT_D_CONS, KT_D_STORAGE, KT_D_DICT, KT_D_PAGE, KT_D_SORTED,
        KT_D_NODE, KT_D_SHAPE, KT_D_LEASE, KT_D_TENSOR, KT_D_ORD, KT_D_BUILTIN_COUNT };
-enum { KT_DTYPE_F64=1, KT_DTYPE_STRING, KT_DTYPE_BYTES, KT_DTYPE_I64=4, KT_DTYPE_VAL=5 };
+enum {
+    KT_DTYPE_F64=1, KT_DTYPE_STRING=2, KT_DTYPE_BYTES=3, KT_DTYPE_I64=4, KT_DTYPE_VAL=5,
+    KT_DTYPE_F32=6, KT_DTYPE_BF16=7, KT_DTYPE_F16=8, KT_DTYPE_I32=9, KT_DTYPE_BOOL=10
+};
 /* INLINE: payload immediately follows the header in the same allocation.
+ * OUTLINE: payload is an independent 64B-aligned atomic-refcounted heap buffer
+ * freed when the storage (and any cross-thread export) drops.
  * Otherwise data is externally owned (e.g. by the optional lease). */
-enum { KT_STORAGE_INLINE=1 };
+enum { KT_STORAGE_INLINE=1, KT_STORAGE_OUTLINE=2 };
+/* Tensor layout flags computed by kt_tensor_new:
+ * INJECTIVE: no two distinct in-bounds coordinates map to the same byte offset.
+ * CANONICAL: byte_offset == 0, C-contiguous positive strides matching dims,
+ *            and numel * elem_sz == storage->bytes. */
+enum { KT_TENSOR_INJECTIVE=1u, KT_TENSOR_CANONICAL=2u };
 enum {
     KT_ERR_OOM=1, KT_ERR_OVERFLOW, KT_ERR_INVALID, KT_ERR_THREAD,
     KT_ERR_BOUNDS, KT_ERR_CONTRACT, KT_ERR_DIVZERO, KT_ERR_KEY,
@@ -133,7 +143,8 @@ enum {
 enum { KT_LEASE_EXCLUSIVE=1, KT_LEASE_IMMUTABLE=2 };
 struct KtImage { const KtTypeDesc *descs; uint32_t ndescs; };
 struct KtLease { KtHeader h; KtHeader *producer; uint64_t device, fence, epoch;
-                 uint32_t released, flags; };
+                 _Atomic uint32_t released; uint32_t flags; };
+_Static_assert(sizeof(_Atomic uint32_t)==4 && _Alignof(_Atomic uint32_t)==4, "lease atomic ABI");
 struct KtShape { KtHeader h; uint32_t ndim, reserved; int64_t dims_strides[]; };
 struct KtBoundary { jmp_buf jump; KtBoundary *outer; KtPrompt *saved_prompts; };
 typedef void (*KtNativeRelease)(void *); /* trusted native, non-reentrant, noexcept */
@@ -197,7 +208,13 @@ KtHeader *kt_drop_reuse(KtCtx *, KtHeader *);
 KtHeader *kt_alloc_reuse(KtCtx *, KtHeader *, uint32_t, uint16_t);
 void kt_free_token(KtCtx *, KtHeader *);
 KtCons *kt_cons(KtCtx *, KtHeader *, int64_t);
+size_t kt_dtype_size(uint16_t dtype);
 KtStorage *kt_storage_new(KtCtx *, uint16_t, const void *, size_t);
+KtStorage *kt_storage_new_outline(KtCtx *, uint16_t, const void *, size_t);
+KtStorage *kt_storage_new_tensor(KtCtx *, uint16_t, const void *, size_t);
+void *kt_storage_outline_retain(const KtStorage *);
+void kt_storage_outline_release(void *);
+void kt_stats_record_reuse(KtCtx *);
 int kt_storage_donatable(const KtStorage *);
 const double *kt_array_f64(const KtStorage *, size_t *);
 KtShape *kt_shape_new(KtCtx *, uint32_t, const int64_t *, const int64_t *);
