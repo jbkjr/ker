@@ -45,6 +45,7 @@ pub mod sha256;
 pub mod span;
 pub mod stdlib;
 pub mod tco;
+pub mod tensor;
 pub mod tools;
 pub mod totality;
 pub mod trace;
