@@ -120,7 +120,9 @@ pub(super) const PACKAGE_COMMANDS: &[&str] = &["check", "build", "run", "test", 
 fn package_mode(cmd: &str, opts: &Opts, err: &mut dyn Write) -> Result<CheckMode, i32> {
     let verify_proved = super::contracts_verify_proved(opts, err)?;
     let copts = CheckOptions {
-        release: matches!(cmd, "check" | "build") && opts.has("--release"),
+        // `ker test --release` runs the tests under the release profile
+        // (and keys their cached passes by it; Astra rc2 L13).
+        release: matches!(cmd, "check" | "build" | "test") && opts.has("--release"),
         strict: cmd == "check" && opts.has("--strict"),
         contracts_verify_proved: verify_proved,
         shared_exports: false,
@@ -288,6 +290,14 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
         // to `target/bin/`.
         (None, None) => target_dir(opts, root).join("bin").join(&name),
     };
+    // Fable rc2 High: never create `target/bin` (or anything else) through
+    // a symlinked `target` or `target/bin`.
+    let target = target_dir(opts, root);
+    for p in [Some(target.as_path()), output.parent()].into_iter().flatten() {
+        if let Err(e) = crate::pkg::guard_no_symlinks(&target, p) {
+            return pkg_fail(opts, &format!("ker {}", cmd), root, &e, out, err);
+        }
+    }
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -462,8 +472,14 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
         keys.remove(&d);
     }
     let use_cache = !opts.has("--no-cache");
+    let cache_dir = target_dir(opts, root).join("test-cache");
+    if use_cache {
+        if let Err(e) = crate::pkg::guard_no_symlinks(&target_dir(opts, root), &cache_dir) {
+            return pkg_fail(opts, "ker test", root, &e, out, err);
+        }
+    }
     let mut cache = if use_cache {
-        match TestCache::open(&target_dir(opts, root).join("test-cache")) {
+        match TestCache::open(&cache_dir) {
             Ok(tc) => Some(tc),
             Err(e) => {
                 let _ = writeln!(err, "warning: test cache unavailable ({}); running every test", e);
@@ -503,6 +519,11 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
         skip_ids: hits.iter().map(|(n, _)| n.clone()).collect(),
         live_ids: live.clone(),
         guarded_laws: crate::eval::guarded_laws(c),
+        // Fable rc2 High: only the root package's own tests, properties
+        // and `itest`s (`src/**`, `tests/**`) run. A dependency's tests run
+        // under `ker test` of that dependency, never here, so its `itest`
+        // cannot perform `Console` or `Clock` unchecked in a client.
+        source_prefixes: vec![format!("pkg:{}/", scope.name)],
         ..crate::eval::TestOptions::default()
     };
     let report = crate::eval::run_tests(&p, &topts);
@@ -608,51 +629,132 @@ pub fn markdown_doctests(file: &str, text: &str) -> Vec<DocTest> {
     docgen::markdown_doctests(file, text)
 }
 
+/// Why `ker doc` could not collect the documented modules: the exit code,
+/// the human report (stderr) and, for `--json`, the protocol-2 envelope.
+struct DocFail {
+    code: i32,
+    human: String,
+    json: Json,
+}
+
+impl DocFail {
+    /// A failure before any source was checked (unreadable file, malformed
+    /// manifest, package error).
+    fn setup(path: &str, code: i32, err_code: &str, message: String, human: String) -> DocFail {
+        let diag = Json::obj().with("code", err_code).with("severity", "error").with("message", message.as_str()).with("file", path);
+        let json = doc_envelope(false)
+            .with("phase", "setup")
+            .with("code", err_code)
+            .with("error", message.as_str())
+            .with("error_count", 1i64)
+            .with("diagnostics", Json::Array(vec![diag]));
+        DocFail { code, human, json }
+    }
+
+    fn pkg(path: &str, e: &PkgError) -> DocFail {
+        let mut human = Vec::new();
+        let code = pkg_err(&mut human, e);
+        let mut f = DocFail::setup(path, code, e.code, e.message.clone(), String::from_utf8_lossy(&human).to_string());
+        f.json = f.json.with("phase", "package");
+        f
+    }
+
+    /// The documented sources do not type-check.
+    fn check(c: &Checked) -> DocFail {
+        let report = c.report_json();
+        let diags = report.get("diagnostics").cloned().unwrap_or(Json::Array(Vec::new()));
+        let n = c.errors().count();
+        let json = doc_envelope(false)
+            .with("phase", "check")
+            .with("code", "E_DOC_CHECK_FAILED")
+            .with("error", format!("the documented sources have {} error(s)", n))
+            .with("error_count", n)
+            .with("diagnostics", diags);
+        DocFail { code: 1, human: c.render(), json }
+    }
+}
+
+/// The common fields of every `ker doc --test --json` document.
+fn doc_envelope(ok: bool) -> Json {
+    Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", "ker doc --test").with("tool_version", crate::pkg::TOOL_VERSION).with("ok", ok)
+}
+
+/// The package a file belongs to: the nearest directory, from the file's
+/// own upward, with a `ker.toml`.
+fn enclosing_package(file: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(file).ok()?;
+    let mut dir = abs.parent()?.to_path_buf();
+    loop {
+        if dir.join(MANIFEST_FILE).is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Check the package at `root` and return the checked root, its modules and
+/// the loader its doctests compile against (its own modules and its
+/// dependencies' `.kiface` templates).
+fn package_doc_context(root: &Path) -> Result<(Checked, std::collections::BTreeSet<usize>, Box<crate::driver::ModuleLoader<'static>>), PkgError> {
+    let mut coord = BuildCoordinator::new(&root.join("target"));
+    coord.check_root(root).and_then(|(wb, c, scope)| {
+        let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+        let deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
+        let loader = crate::pkg::kiface::package_loader(&wb.graph.packages[&wb.graph.root], &deps)?;
+        Ok((c, scope.modules, loader))
+    })
+}
+
 /// The documented modules at `path` and the module loader their doctests
 /// compile against (A18): the package's own modules and its dependencies'
-/// `.kiface` templates, or the file's directory.
-fn doc_modules(path: &str, err: &mut dyn Write) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleLoader<'static>>), i32> {
+/// `.kiface` templates, or the file's directory. A Markdown file inside a
+/// package (a `ker.toml` in its directory or above) compiles against that
+/// package (Astra rc2 M10).
+fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleLoader<'static>>), DocFail> {
     let p = Path::new(path);
     if p.extension().and_then(|e| e.to_str()) == Some("md") {
         let text = std::fs::read_to_string(p).map_err(|e| {
-            let _ = writeln!(err, "error: cannot read {}: {}", path, e);
-            2
+            let msg = format!("cannot read {}: {}", path, e);
+            DocFail::setup(path, 2, "E_IO", msg.clone(), format!("error: {}\n", msg))
         })?;
         let summary = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().to_string();
-        let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
-        return Ok((vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }], Box::new(crate::driver::dir_loader(base))));
+        let loader: Box<crate::driver::ModuleLoader<'static>> = match enclosing_package(p) {
+            Some(root) => {
+                let (c, _, loader) = package_doc_context(&root).map_err(|e| DocFail::pkg(path, &e))?;
+                if !c.ok() {
+                    return Err(DocFail::check(&c));
+                }
+                loader
+            }
+            None => Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())),
+        };
+        return Ok((vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }], loader));
     }
     type Loader = Box<crate::driver::ModuleLoader<'static>>;
     let (c, modules, loader): (Checked, Option<std::collections::BTreeSet<usize>>, Loader) = match package_root(Some(path)) {
         Some(root) => {
-            let mut coord = BuildCoordinator::new(&root.join("target"));
-            let checked = coord.check_root(&root).and_then(|(wb, c, scope)| {
-                let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
-                let deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
-                let loader = crate::pkg::kiface::package_loader(&wb.graph.packages[&wb.graph.root], &deps)?;
-                Ok((c, Some(scope.modules), loader))
-            });
-            match checked {
-                Ok(x) => x,
-                Err(e) => return Err(pkg_err(err, &e)),
-            }
+            let (c, ms, loader) = package_doc_context(&root).map_err(|e| DocFail::pkg(path, &e))?;
+            (c, Some(ms), loader)
         }
         None => {
-            if let Some(code) = not_a_package(Some(path), err) {
-                return Err(code);
+            let mut human = Vec::new();
+            if let Some(code) = not_a_package(Some(path), &mut human) {
+                let h = String::from_utf8_lossy(&human).to_string();
+                return Err(DocFail::setup(path, code, "E_NOT_A_PACKAGE", h.lines().next().unwrap_or("").trim_start_matches("error: ").to_string(), h));
             }
             match crate::driver::load_path(p).map(crate::driver::check) {
                 Ok(c) => (c, None, Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())) as Loader),
                 Err(e) => {
-                    let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
-                    return Err(2);
+                    let msg = crate::diag::escape_controls(&e).to_string();
+                    return Err(DocFail::setup(path, 2, "E_IO", msg.clone(), format!("error: {}\n", msg)));
                 }
             }
         }
     };
     if !c.ok() {
-        let _ = write!(err, "{}", c.render());
-        return Err(1);
+        return Err(DocFail::check(&c));
     }
     let mods = match modules {
         Some(ms) => ms.iter().map(|m| docgen::extract_module(&c, *m)).collect(),
@@ -663,9 +765,17 @@ fn doc_modules(path: &str, err: &mut dyn Write) -> Result<(Vec<DocModule>, Box<c
 
 pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let path = opts.file(0).unwrap_or(".");
-    let (mods, loader) = match doc_modules(path, err) {
+    let (mods, loader) = match doc_modules(path) {
         Ok(m) => m,
-        Err(code) => return code,
+        Err(f) => {
+            // Astra rc2 L13 / Fable rc2: `--json` always gets a document on
+            // stdout, never empty output or human text.
+            if opts.has("--json") {
+                let _ = writeln!(out, "{}", f.json.to_pretty());
+            }
+            let _ = write!(err, "{}", f.human);
+            return f.code;
+        }
     };
     if opts.has("--test") {
         return doc_test(&mods, &*loader, opts.has("--json"), out);

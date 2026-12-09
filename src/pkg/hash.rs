@@ -686,6 +686,22 @@ pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
         }
         sem.str(&d.key).str(&d.tiers.semantic_dep_hash);
     }
+    // Astra rc2 B1: `pub use` re-exports are part of what clients compile
+    // against (`dep::answer` may exist only through one), but no definition
+    // carries them. Each module's re-exports, in source order.
+    let mut modules: Vec<usize> = scope.modules.iter().copied().collect();
+    modules.sort_by_key(|m| c.resolved.modules[*m].path.join("::"));
+    for mi in modules {
+        let m = &c.resolved.modules[mi];
+        for item in &m.ast.items {
+            if let crate::ast::ItemKind::Use(u) = &item.kind {
+                if u.vis != crate::ast::Visibility::Private {
+                    let items: Vec<&str> = u.items.iter().map(|(n, _)| n.as_str()).collect();
+                    sem.str("reexport").str(&m.path.join("::")).str(&format!("{:?}", u.vis)).str(&u.path.join("::")).str(&items.join(","));
+                }
+            }
+        }
+    }
     let defs = pairs.into_iter().map(|(_, d)| d).collect();
     HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest(), lir_modes }
 }

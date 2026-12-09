@@ -274,6 +274,11 @@ impl<'r> Enc<'r> {
                 self.laws(&t.laws);
             }
             (ItemKind::Test(t), _) => {
+                // `itest` runs live and is never cached: switching between
+                // `test` and `itest` is a change (Astra rc2 B1).
+                if t.itest {
+                    self.tag("itest");
+                }
                 self.s(&t.name);
                 self.block(&t.body);
             }
@@ -350,6 +355,26 @@ impl<'r> Enc<'r> {
             }
             self.ty(&o.ret);
             self.opt_row(o.row.as_ref());
+            // Callers address trait methods and operations by parameter
+            // name (`step(value: 1)`) and omit defaulted arguments, so both
+            // are part of the declaration (Astra rc2 B1).
+            self.tag("opnames");
+            for (n, _) in &o.params {
+                self.s(n);
+            }
+            if o.defaults.iter().any(Option::is_some) {
+                self.tag("opdefaults");
+                self.n(o.defaults.len() as u64);
+                for d in &o.defaults {
+                    match d {
+                        Some(e) => {
+                            self.tag("d");
+                            self.expr(e);
+                        }
+                        None => self.tag("-"),
+                    }
+                }
+            }
         }
     }
 

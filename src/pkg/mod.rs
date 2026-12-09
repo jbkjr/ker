@@ -222,6 +222,42 @@ pub(crate) fn read_text(path: &Path, code: &'static str) -> PkgResult<String> {
     std::fs::read_to_string(path).map_err(|e| PkgError::io(code, path, e))
 }
 
+/// Refuse (`E_TREE_SYMLINK`) when `base` (a build target directory) or any
+/// existing directory between it and `path` is a symlink. Missing
+/// components are fine: they are created later as real directories. A
+/// `path` outside `base` is checked at `base` only. Call this before
+/// creating or writing anything under `path`, so a package that ships a
+/// `target` (or `target/<pkg>`) symlink cannot redirect build outputs
+/// (Fable rc2 High).
+pub fn guard_no_symlinks(base: &Path, path: &Path) -> PkgResult<()> {
+    let check = |p: &Path| -> PkgResult<bool> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; build outputs are never written through a symlink in the target directory", p.display())))
+            }
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(PkgError::io("E_IO", p, e)),
+        }
+    };
+    let mut cur = base.to_path_buf();
+    if !check(&cur)? {
+        return Ok(());
+    }
+    let Ok(rest) = path.strip_prefix(base) else { return Ok(()) };
+    for comp in rest.components() {
+        match comp {
+            std::path::Component::Normal(s) => cur.push(s),
+            std::path::Component::CurDir => continue,
+            _ => return Err(PkgError::new("E_TREE_SYMLINK", format!("{} leaves the target directory {}", path.display(), base.display()))),
+        }
+        if !check(&cur)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

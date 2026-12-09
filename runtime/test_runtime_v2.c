@@ -3,8 +3,13 @@
 #  define _DARWIN_C_SOURCE 1
 # endif
 #else
+/* Linux glibc under -std=c11 hides POSIX/XSI declarations (realpath,
+ * lstat, readlink, symlink) unless a feature-test macro asks for them. */
 # ifndef _POSIX_C_SOURCE
 #  define _POSIX_C_SOURCE 200809L
+# endif
+# ifndef _XOPEN_SOURCE
+#  define _XOPEN_SOURCE 700
 # endif
 #endif
 #include "runtime_v2.h"
@@ -2357,18 +2362,54 @@ static void caps_probe_test(KtCtx *c) {
     f = fopen(secret, "w"); assert(f); fputs("TOP\n", f); fclose(f);
     char *real = realpath(data, NULL); assert(real);
     snprintf(dirs, sizeof dirs, "/nonexistent-dir\002%s", real);
-    free(real);
+    /* An allowed probe answers with the fully resolved path (/tmp may
+     * itself be a symlink, e.g. to /private/tmp on macOS). */
+    char real_ok[256], real_fresh[256], real_inner[256];
+    snprintf(real_ok, sizeof real_ok, "%s/ok.txt", real);
+    snprintf(real_fresh, sizeof real_fresh, "%s/new.txt", real);
+    snprintf(real_inner, sizeof real_inner, "%s/inner-target.txt", real);
 
     KtStorage *a = caps_probe_of(c, dirs, ok);
-    assert_str_eq_c(a, ok);
+    assert_str_eq_c(a, real_ok);
     KtStorage *content = NULL, *err = NULL;
     assert(kt_host_read_file(c, a, &content, &err) == KT_IO_OK);
     assert_str_eq_c(content, "fine\n");
     kt_drop(c, &content->h); kt_drop(c, &a->h);
 
     KtStorage *b = caps_probe_of(c, dirs, fresh); /* not created yet */
-    assert_str_eq_c(b, fresh);
+    assert_str_eq_c(b, real_fresh);
     kt_drop(c, &b->h);
+
+    /* v0.4-rc3 N2: dangling symlinks are followed to their target. One
+     * inside the granted directory resolves there; one leaving it (to a
+     * file that does not exist yet) and a symlink loop are denied, and
+     * nothing is created outside. */
+    char dang_out[224], dang_in[224], loop[224], escaped[224];
+    snprintf(dang_out, sizeof dang_out, "%s/dang", data);
+    snprintf(dang_in, sizeof dang_in, "%s/inner", data);
+    snprintf(loop, sizeof loop, "%s/loop", data);
+    snprintf(escaped, sizeof escaped, "%s/escaped.txt", base);
+    assert(symlink("../escaped.txt", dang_out) == 0);
+    assert(symlink("inner-target.txt", dang_in) == 0);
+    assert(symlink("loop", loop) == 0);
+    KtStorage *in = caps_probe_of(c, dirs, dang_in);
+    assert_str_eq_c(in, real_inner);
+    kt_drop(c, &in->h);
+    const char *dangling[2] = { dang_out, loop };
+    for (int i = 0; i < 2; i++) {
+        KtStorage *d = caps_probe_of(c, dirs, dangling[i]);
+        assert(d->bytes > 11 && memcmp(d->data, "\000ker.caps: ", 11) == 0);
+        KtStorage *body = kt_str_new(c, "x", 1);
+        err = NULL;
+        assert(kt_host_write_file(c, d, body, &err) == KT_IO_PERMISSION_DENIED);
+        kt_drop(c, &err->h); kt_drop(c, &body->h); kt_drop(c, &d->h);
+    }
+    struct stat est;
+    assert(lstat(escaped, &est) != 0 && errno == ENOENT);
+    assert(unlink(dang_out) == 0);
+    assert(unlink(dang_in) == 0);
+    assert(unlink(loop) == 0);
+    free(real);
 
     const char *denied_paths[3] = { secret, escape, "" };
     for (int i = 0; i < 3; i++) {

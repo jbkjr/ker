@@ -75,8 +75,18 @@ impl ScopePolicy {
             let grant = caps.grants.get(name).filter(|g| g.dep_digest == p.digest);
             let mut scopes = BTreeMap::new();
             for cap in PATH_CAPS {
+                // `fs::open_read_dir` / `open_write_dir` are typed `ReadFS` /
+                // `WriteFS` (the handle they mint is a scoped `ReadDir@s` /
+                // `WriteDir@s`), so a `ReadFS` grant also opens directory
+                // handles, scoped by the same `read_dirs` (section 1.3;
+                // Fable rc2 High).
+                let file_cap = match cap {
+                    Capability::ReadDir => Capability::ReadFS,
+                    Capability::WriteDir => Capability::WriteFS,
+                    c => c,
+                };
                 let s = match grant {
-                    Some(g) if g.caps.contains(&cap) => {
+                    Some(g) if g.caps.contains(&cap) || g.caps.contains(&file_cap) => {
                         let dirs = if cap.writes() { &g.write_dirs } else { &g.read_dirs };
                         if dirs.is_empty() {
                             None

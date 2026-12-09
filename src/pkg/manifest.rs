@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::{read_text, PkgError, PkgResult, EDITION};
+use super::{PkgError, PkgResult, EDITION};
 
 // ===========================================================================
 // TOML subset
@@ -1028,11 +1028,27 @@ pub fn parse_manifest_named(file: &str, text: &str) -> PkgResult<Manifest> {
     Ok(Manifest { name, version, edition, description, license, authors, dependencies, dev_dependencies, native })
 }
 
-/// Load `<dir>/ker.toml`.
+/// Load `<dir>/ker.toml`. Only a manifest that does not exist is
+/// `E_MANIFEST_MISSING`; one that is not UTF-8 is a parse error
+/// (`E_MANIFEST_UTF8`, with the line and column of the first bad byte), and
+/// any other read failure is `E_IO`.
 pub fn load_manifest(dir: &Path) -> PkgResult<Manifest> {
     let path = dir.join(MANIFEST_FILE);
-    let text = read_text(&path, "E_MANIFEST_MISSING")?;
-    parse_manifest_named(&path.display().to_string(), &text)
+    let file = path.display().to_string();
+    let bytes = std::fs::read(&path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound { "E_MANIFEST_MISSING" } else { "E_IO" };
+        PkgError::new(code, format!("{}: {}", file, e))
+    })?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            let good = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+            let line = good.iter().filter(|b| **b == b'\n').count() + 1;
+            let col = good.iter().rev().take_while(|b| **b != b'\n').count() + 1;
+            return Err(PkgError::at("E_MANIFEST_UTF8", &file, line, col, "ker.toml is not valid UTF-8 (a manifest must be UTF-8 text)"));
+        }
+    };
+    parse_manifest_named(&file, &text)
 }
 
 fn dep_to_toml(d: &Dependency) -> String {

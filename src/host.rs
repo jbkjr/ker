@@ -111,6 +111,11 @@ impl HostIoError {
     /// `PathEscape`.
     pub fn from_os_fs(e: &crate::os_fs::OsFsError, path: &str) -> HostIoError {
         use crate::os_fs::OsFsErrorKind as K;
+        // A directory a `ker.caps` scope denied (`fs::open_read_dir` on the
+        // denial marker): `PermissionDenied`, as in the native runtime.
+        if let Some(denied) = caps_denied(path) {
+            return denied;
+        }
         let kind = match e.kind {
             K::InvalidPath if path.starts_with('/') || path.split('/').any(|c| c == "..") => IoKind::PathEscape,
             K::SymlinkEscape | K::MountCrossing => IoKind::PathEscape,
@@ -143,14 +148,20 @@ pub const CAPS_PROBE_MAGIC: &str = "\u{1}kercaps\u{1}";
 pub const CAPS_DENIED_PREFIX: &str = "\u{0}ker.caps: ";
 
 /// Answer a scope probe: `Some(path to use)` when `arg` is one, `None` for
-/// an ordinary path. A denial is also reported on standard error.
+/// an ordinary path. An allowed path is answered with its fully resolved
+/// form (every symlink followed, [`caps_resolve`]), so the operation that
+/// follows opens exactly the file the check approved, never a dangling
+/// symlink's target outside the scope (audit N2). A denial is also reported
+/// on standard error.
 pub fn caps_probe(arg: &str) -> Option<String> {
     let rest = arg.strip_prefix(CAPS_PROBE_MAGIC)?;
     let mut parts = rest.splitn(4, '\u{1}');
     let (pkg, mode, dirs, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let dirs: Vec<&str> = dirs.split('\u{2}').filter(|d| !d.is_empty()).collect();
-    if caps_path_allowed(&dirs, path) {
-        return Some(path.to_string());
+    if let Some(resolved) = caps_allowed_target(&dirs, path) {
+        if let Some(s) = resolved.to_str() {
+            return Some(s.to_string());
+        }
     }
     let shown = if dirs.is_empty() { "no directory".to_string() } else { format!("only under {}", dirs.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
     let msg = format!("dependency `{}` may {} {} (not `{}`)", pkg, mode, shown, path.replace('\0', "\\0"));
@@ -164,34 +175,79 @@ pub fn caps_denied(path: &str) -> Option<HostIoError> {
 }
 
 /// Whether `path` (relative to the working directory) resolves to one of
-/// the absolute, canonical `dirs` or beneath one. A path whose file does not
-/// exist yet is resolved through its parent directory; anything that cannot
-/// be resolved is denied.
+/// the absolute, canonical `dirs` or beneath one (see [`caps_resolve`]).
 pub fn caps_path_allowed(dirs: &[&str], path: &str) -> bool {
-    use std::path::{Component, Path, PathBuf};
+    caps_allowed_target(dirs, path).is_some()
+}
+
+/// The fully resolved target of `path` when it lies under one of `dirs`.
+fn caps_allowed_target(dirs: &[&str], path: &str) -> Option<std::path::PathBuf> {
     if dirs.is_empty() || path.is_empty() || path.contains('\0') {
-        return false;
+        return None;
     }
+    let resolved = caps_resolve(path)?;
+    dirs.iter().any(|d| resolved.starts_with(std::path::Path::new(d))).then_some(resolved)
+}
+
+/// Most symlinks [`caps_resolve`] follows (as the kernel's `MAXSYMLINKS`).
+const CAPS_MAX_SYMLINKS: usize = 40;
+
+/// Resolve `path` (relative to the working directory) the way the kernel
+/// would open it, without requiring it to exist: walk it component by
+/// component from the root, `lstat` every component including the last,
+/// and follow every symlink found, even a dangling one (its target is
+/// resolved relative to the link's directory, at most
+/// [`CAPS_MAX_SYMLINKS`] links). Components that do not exist yet are kept
+/// as written. `None`
+/// when the path cannot be resolved (a symlink loop, an unreadable
+/// directory). Audit N2: `.shared/dang -> ../secret/x` resolves to
+/// `secret/x`, not to `.shared/dang`.
+pub fn caps_resolve(path: &str) -> Option<std::path::PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
     let p = Path::new(path);
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(d) => d.join(p),
-            Err(_) => return false,
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) };
+    let mut todo: VecDeque<OsString> = VecDeque::new();
+    let push_front = |todo: &mut VecDeque<OsString>, p: &Path| {
+        let parts: Vec<OsString> = p.components().filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        }).collect();
+        for s in parts.into_iter().rev() {
+            todo.push_front(s);
         }
     };
-    let canon: PathBuf = match std::fs::canonicalize(&abs) {
-        Ok(c) => c,
-        Err(_) => {
-            let (Some(parent), Some(Component::Normal(base))) = (abs.parent(), abs.components().next_back()) else { return false };
-            match std::fs::canonicalize(parent) {
-                Ok(pc) => pc.join(base),
-                Err(_) => return false,
+    push_front(&mut todo, &abs);
+    let mut out = PathBuf::from("/");
+    let mut links = 0usize;
+    while let Some(comp) = todo.pop_front() {
+        if comp == ".." {
+            out.pop();
+            continue;
+        }
+        // Every component is `lstat`ed, also after a missing one: `..` can
+        // climb back to directories that exist.
+        let candidate = out.join(&comp);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > CAPS_MAX_SYMLINKS {
+                    return None;
+                }
+                let target = std::fs::read_link(&candidate).ok()?;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                push_front(&mut todo, &target);
             }
+            Ok(_) => out = candidate,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => out = candidate,
+            Err(_) => return None,
         }
-    };
-    dirs.iter().any(|d| canon.starts_with(Path::new(d)))
+    }
+    Some(out)
 }
 
 /// The world outside the program: what unhandled host operations do.

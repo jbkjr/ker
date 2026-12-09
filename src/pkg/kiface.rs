@@ -33,8 +33,8 @@ use super::caps::{capabilities_for_label, Capability, CapsFile, TrustFile, CAPS_
 use super::hash::{hash_package, HashEngine, HashReport, PackageScope, ParamMode};
 use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
 use super::scope::ScopePolicy;
-use super::{digest_of, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
-use crate::ast::ItemKind;
+use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
+use crate::ast::{Block, Expr, ExprKind, FnDecl, InterpPart, ItemKind, Param, PlaceSeg, Stmt};
 use crate::native::link::{build_linked_binary, compile_package_object, object_profile, LinkedReport, ObjectManifest};
 use crate::native::NativeOptions;
 use crate::driver::{self, CheckOptions, Checked};
@@ -637,13 +637,195 @@ fn symbol_id(c: &Checked, pkg: &str, d: DefId) -> SymbolId {
     SymbolId { pkg: pkg.to_string(), module, def_path }
 }
 
+/// Every expression of one item, pre-order, with nothing skipped: function
+/// bodies, contracts and parameter defaults, `let` initializers, impl
+/// methods, trait default methods and their parameter defaults, type
+/// invariants, nested local functions, closures, handler clauses, named
+/// arguments and interpolations. `ExprKind` and `Stmt` are matched
+/// exhaustively, so a new expression form cannot be silently skipped by the
+/// capability collector (audit N1).
+pub(crate) fn visit_item_exprs(kind: &ItemKind, f: &mut dyn FnMut(&Expr)) {
+    fn params(ps: &[Param], f: &mut dyn FnMut(&Expr)) {
+        for p in ps {
+            if let Some(d) = &p.default {
+                expr(d, f);
+            }
+        }
+    }
+    fn fn_decl(d: &FnDecl, f: &mut dyn FnMut(&Expr)) {
+        params(&d.params, f);
+        for c in &d.contracts {
+            expr(&c.expr, f);
+        }
+        block(&d.body, f);
+    }
+    fn block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } => expr(value, f),
+                Stmt::With { expr: e, .. } | Stmt::Expr(e) => expr(e, f),
+                Stmt::Fn(d) => fn_decl(d, f),
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            expr(i, f);
+                        }
+                    }
+                    expr(value, f);
+                }
+            }
+        }
+        if let Some(t) = &b.tail {
+            expr(t, f);
+        }
+    }
+    fn fields(fs: &[crate::ast::FieldInit], f: &mut dyn FnMut(&Expr)) {
+        for x in fs {
+            expr(&x.value, f);
+        }
+    }
+    fn expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+        f(e);
+        match &e.kind {
+            ExprKind::Int(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::Float(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::Ctor(_)
+            | ExprKind::Hole(_)
+            | ExprKind::Break
+            | ExprKind::Continue
+            | ExprKind::Placeholder
+            | ExprKind::Return(None) => {}
+            ExprKind::Call(callee, args) => {
+                expr(callee, f);
+                args.iter().for_each(|a| expr(a, f));
+            }
+            ExprKind::Field(b, _, _) | ExprKind::Unary(_, b) | ExprKind::Assert(b) | ExprKind::Ascribe(b, _) | ExprKind::Try(b) | ExprKind::Return(Some(b)) => expr(b, f),
+            ExprKind::NamedArg { value, .. } => expr(value, f),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                expr(a, f);
+                expr(b, f);
+            }
+            ExprKind::Lambda(ps, b) => {
+                params(ps, f);
+                block(b, f);
+            }
+            ExprKind::Block(b) => block(b, f),
+            ExprKind::If(c, t, e2) => {
+                expr(c, f);
+                block(t, f);
+                if let Some(e2) = e2 {
+                    expr(e2, f);
+                }
+            }
+            ExprKind::Match(s, arms) => {
+                expr(s, f);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        expr(g, f);
+                    }
+                    expr(&a.body, f);
+                }
+            }
+            ExprKind::Handle(b, h) => {
+                expr(b, f);
+                if let Some((_, _, i)) = &h.state {
+                    expr(i, f);
+                }
+                if let Some((_, rb)) = &h.ret {
+                    expr(rb, f);
+                }
+                for cl in &h.clauses {
+                    expr(&cl.body, f);
+                }
+                if let Some(fin) = &h.finally {
+                    expr(&fin.body, f);
+                }
+            }
+            ExprKind::Record(fs) => fields(fs, f),
+            ExprKind::RecordUpdate(b, fs) => {
+                expr(b, f);
+                fields(fs, f);
+            }
+            ExprKind::StructLit { base, fields: fs, .. } => {
+                if let Some(b) = base {
+                    expr(b, f);
+                }
+                fields(fs, f);
+            }
+            ExprKind::Array(xs) | ExprKind::Tuple(xs) | ExprKind::Resume(xs) => xs.iter().for_each(|x| expr(x, f)),
+            ExprKind::Interp(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr { expr: x, .. } = p {
+                        expr(x, f);
+                    }
+                }
+            }
+            ExprKind::For { iter, body, .. } => {
+                expr(iter, f);
+                block(body, f);
+            }
+            ExprKind::While { cond, body } => {
+                expr(cond, f);
+                block(body, f);
+            }
+            ExprKind::Dict(entries) => {
+                for (k, v) in entries {
+                    expr(k, f);
+                    expr(v, f);
+                }
+            }
+        }
+    }
+    fn invariants(invs: &[crate::ast::Invariant], f: &mut dyn FnMut(&Expr)) {
+        for i in invs {
+            expr(&i.expr, f);
+        }
+    }
+    match kind {
+        ItemKind::Fn(d) => fn_decl(d, f),
+        ItemKind::Let(l) => expr(&l.value, f),
+        ItemKind::Impl(i) => i.methods.iter().for_each(|m| fn_decl(m, f)),
+        ItemKind::Trait(t) => {
+            for m in &t.methods {
+                for d in m.defaults.iter().flatten() {
+                    expr(d, f);
+                }
+                if let Some(b) = &m.default_body {
+                    block(b, f);
+                }
+            }
+        }
+        ItemKind::Effect(e) => {
+            for o in &e.ops {
+                for d in o.defaults.iter().flatten() {
+                    expr(d, f);
+                }
+            }
+        }
+        ItemKind::Type(t) => invariants(&t.invariants, f),
+        ItemKind::Struct(s) => invariants(&s.invariants, f),
+        // Tests and properties run only under `ker test` of their own
+        // package (and laws only as tests): never in a client.
+        ItemKind::Test(_) | ItemKind::Prop(_) | ItemKind::Use(_) | ItemKind::Alias(_) | ItemKind::Row(_) => {}
+    }
+}
+
 /// Every host capability `scope`'s checked code can exercise (audit
-/// F-B2/F-L2): the effect labels anywhere in the types of all its
-/// definitions (private helpers, impl methods, default arguments, global
-/// constants, returned or stored closures, callback parameters), in the
-/// effect rows their bodies perform, and in its constructors' field types.
-/// Tests and properties are excluded: they run only under `ker test` of
-/// their own package.
+/// F-B2/F-L2/N1). The mechanism is the whole package, not its exported
+/// signatures: every expression of every item of every library module
+/// (public and private functions, impl methods, trait default methods,
+/// `let` initializers, closures, contracts, parameter defaults) contributes
+/// the effect labels anywhere in its inferred type, so a call to `println`
+/// anywhere in the package needs `Console`. The declared types of all its
+/// definitions, the rows their bodies perform and its constructors' field
+/// types count too. Tests and properties are excluded (they run only under
+/// `ker test` of their own package), and so is a binary entry
+/// (`src/main.ker`): a client can never reach it.
 pub fn package_capabilities(c: &Checked, scope: &PackageScope) -> BTreeSet<Capability> {
     fn walk(t: &Ty, out: &mut BTreeSet<Capability>) {
         match t {
@@ -684,7 +866,20 @@ pub fn package_capabilities(c: &Checked, scope: &PackageScope) -> BTreeSet<Capab
     let r = &c.resolved;
     let z = |t: &Ty| c.typed.subst.zonk(t);
     let mut out = BTreeSet::new();
-    for di in r.defs.iter().filter(|d| !d.is_std && scope.owns(d) && !matches!(d.kind, DefKind::Test | DefKind::Prop)) {
+    let library = |m: usize| scope.export_modules.contains(&m) && !r.modules[m].is_std();
+    for (mi, m) in r.modules.iter().enumerate() {
+        if !library(mi) {
+            continue;
+        }
+        for item in &m.ast.items {
+            visit_item_exprs(&item.kind, &mut |e: &Expr| {
+                if let Some(t) = c.typed.expr_types.get(&e.id) {
+                    walk(&z(t), &mut out);
+                }
+            });
+        }
+    }
+    for di in r.defs.iter().filter(|d| !d.is_std && library(d.module) && !matches!(d.kind, DefKind::Test | DefKind::Prop)) {
         let d = di.id;
         if let Some(sc) = c.typed.schemes.get(&d) {
             walk(&z(&sc.ty), &mut out);
@@ -935,6 +1130,10 @@ pub struct PackageBuild {
     pub artifact_path: PathBuf,
     /// Present when the frontend ran.
     pub hashes: Option<HashReport>,
+    /// The input fingerprint this build was made from. Native objects are
+    /// stamped with it from memory, never by re-reading `build.state`,
+    /// which a concurrent build sharing the target directory may rewrite.
+    pub input_fingerprint: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1308,28 +1507,35 @@ impl BuildCoordinator {
         let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
         let dir = pkg.dir.display().to_string();
         let fp = Self::input_fingerprint(pkg, deps);
+        // Fable rc2 High: nothing is read from or written to a build
+        // directory reached through a symlink.
+        self.guard_pkg_dir(name)?;
         let prev = self.read_state(name).filter(|s| s.dir == dir);
         let intact = prev.as_ref().and_then(|s| self.outputs_intact(name, s));
         let (kiface_path, artifact_path) = (self.kiface_path(name), self.artifact_path(name));
         if let (Some(st), Some(k)) = (&prev, &intact) {
-            if st.input_fingerprint == fp {
+            if st.input_fingerprint == fp && k.compiler_build_id == super::compiler_build_id() {
                 self.stats.entry(name.to_string()).or_default().fresh += 1;
-                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Fresh, kiface: k.clone(), kiface_path, artifact_path, hashes: None });
+                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Fresh, kiface: k.clone(), kiface_path, artifact_path, hashes: None, input_fingerprint: fp });
             }
         }
         self.stats.entry(name.to_string()).or_default().frontend_runs += 1;
         let (c, scope) = check_package(pkg, deps)?;
         let report = hash_package(&c, &scope);
         if let (Some(st), Some(k)) = (&prev, &intact) {
-            // A1: the semantic hash covers every exported shape (parameter
-            // names, defaults, laws); the capability set is checked too,
-            // since `ker.caps` enforcement reads it from the `.kiface`.
+            // A1 / Astra rc2 B1: the semantic hash covers every exported
+            // shape (parameter names, defaults, laws, trait-method and
+            // operation parameter names and defaults, `pub use`
+            // re-exports, the `test`/`itest` bit); the capability set is
+            // checked too, since `ker.caps` enforcement reads it from the
+            // `.kiface`. A `.kiface` another compiler build wrote is never
+            // reused (Astra rc2 M9): its build id would outlive the switch.
             let caps_now: Vec<String> = package_capabilities(&c, &scope).iter().map(|c| c.as_str().to_string()).collect();
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now {
-                let new_state = BuildState { input_fingerprint: fp, ..st.clone() };
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.compiler_build_id == super::compiler_build_id() {
+                let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
                 write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
                 self.stats.entry(name.to_string()).or_default().warm += 1;
-                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Warm, kiface: k.clone(), kiface_path, artifact_path, hashes: Some(report) });
+                return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Warm, kiface: k.clone(), kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp });
             }
         }
         let artifact = artifact_text(&c, &scope, &report)?;
@@ -1339,7 +1545,7 @@ impl BuildCoordinator {
         write_atomic(&kiface_path, &kbytes)?;
         let state = BuildState {
             dir,
-            input_fingerprint: fp,
+            input_fingerprint: fp.clone(),
             semantic_dep_hash: report.semantic_dep_hash.clone(),
             kiface_digest: digest_of(&kbytes),
             artifact_digest: digest_of(artifact.as_bytes()),
@@ -1347,7 +1553,19 @@ impl BuildCoordinator {
         };
         write_atomic(&self.state_path(name), state.to_text().as_bytes())?;
         self.stats.entry(name.to_string()).or_default().rebuilds += 1;
-        Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Rebuilt, kiface, kiface_path, artifact_path, hashes: Some(report) })
+        Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Rebuilt, kiface, kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp })
+    }
+
+    /// Refuse (`E_TREE_SYMLINK`) when the target directory or any directory
+    /// between it and `path` is a symlink, before anything is created
+    /// there: a package must not be able to redirect build outputs outside
+    /// the target directory by shipping a `target` or `target/<pkg>` link.
+    pub fn guard_target_path(&self, path: &Path) -> PkgResult<()> {
+        guard_no_symlinks(&self.target_dir, path)
+    }
+
+    fn guard_pkg_dir(&self, name: &str) -> PkgResult<()> {
+        self.guard_target_path(&self.pkg_dir(name))
     }
 
     pub fn deps_ifaces(graph: &DepGraph, name: &str, built: &BTreeMap<String, Kiface>) -> BTreeMap<String, Kiface> {
@@ -1510,7 +1728,37 @@ fn native_error(e: crate::native::NativeError) -> PkgError {
     PkgError::new("E_NATIVE_BUILD", format!("error[{}]: {}", e.code, e.message))
 }
 
-const OBJECT_STAMP_HEADER: &str = "ker-object-stamp v1";
+const OBJECT_STAMP_HEADER: &str = "ker-object-stamp v2";
+
+/// The lowering profile a package object is compiled under: the root's
+/// `--release` and `--contracts` (Astra rc2 B2). Dependency objects are
+/// lowered with it and kept apart per profile, exactly like the root's own
+/// code, so a release binary never runs a dependency's debug-only `spec`
+/// contracts and `--contracts=verify-proved` never reuses a debug object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoweringProfile {
+    pub release: bool,
+    pub contracts_verify_proved: bool,
+}
+
+impl LoweringProfile {
+    pub fn of(opts: &CheckOptions) -> LoweringProfile {
+        LoweringProfile { release: opts.release, contracts_verify_proved: opts.contracts_verify_proved }
+    }
+
+    /// `debug` / `release`, plus `-verify-proved`.
+    pub fn tag(&self) -> String {
+        format!("{}{}", if self.release { "release" } else { "debug" }, if self.contracts_verify_proved { "-verify-proved" } else { "" })
+    }
+}
+
+/// `<pkg>-<first 16 hex digits of digest>.<ext>`: a content-addressed name.
+fn content_name(pkg: &str, digest: &str, ext: &str) -> String {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    format!("{}-{}.{}", pkg, &hex[..hex.len().min(16)], ext)
+}
+
+static OBJECT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl BuildCoordinator {
     /// `<target>/<pkg>/native/<profile>/`.
@@ -1518,9 +1766,25 @@ impl BuildCoordinator {
         self.pkg_dir(name).join("native").join(profile)
     }
 
-    /// `<target>/<pkg>/native/<profile>/<pkg>.o`.
+    /// `<target>/<pkg>/native/<profile>/<pkg>.ostamp`: which object is
+    /// current for which inputs.
+    fn stamp_path(&self, name: &str, profile: &str) -> PathBuf {
+        self.native_dir(name, profile).join(format!("{}.ostamp", name))
+    }
+
+    /// The current object of `name` for `profile`:
+    /// `<target>/<pkg>/native/<profile>/<pkg>-<sha256 prefix>.o`, named by
+    /// its own content (Astra rc2 B3). An object file is never rewritten
+    /// with different bytes, so the path handed to the linker cannot change
+    /// under it when another build shares the target directory. Without a
+    /// stamp, the legacy `<pkg>.o` path.
     pub fn object_path(&self, name: &str, profile: &str) -> PathBuf {
-        self.native_dir(name, profile).join(format!("{}.o", name))
+        let dir = self.native_dir(name, profile);
+        let digest = std::fs::read_to_string(self.stamp_path(name, profile)).ok().and_then(|s| s.lines().nth(3).map(str::to_string));
+        match digest {
+            Some(d) if super::is_sha256_digest(&d) => dir.join(content_name(name, &d, "o")),
+            _ => dir.join(format!("{}.o", name)),
+        }
     }
 
     /// Native objects of `name` compiled by this coordinator.
@@ -1530,27 +1794,32 @@ impl BuildCoordinator {
 
     /// Compile `name`'s object for `profile` unless the current one was
     /// built from the same inputs (its stamp holds the package's input
-    /// fingerprint).
-    fn ensure_object(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>, opts: &NativeOptions, profile: &str, policy: &ScopePolicy) -> PkgResult<ObjectBuild> {
+    /// fingerprint `fp`, from this build's memory).
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_object(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>, fp: &str, opts: &NativeOptions, profile: &str, lowering: LoweringProfile, policy: &ScopePolicy) -> PkgResult<ObjectBuild> {
         let dir = self.native_dir(name, profile);
-        let obj = self.object_path(name, profile);
-        let man_path = dir.join(format!("{}.osyms", name));
-        let stamp_path = dir.join(format!("{}.ostamp", name));
-        let fp = self.read_state(name).map(|s| s.input_fingerprint).ok_or_else(|| PkgError::new("E_BUILD_STATE", format!("package `{}` has no build state", name)))?;
+        self.guard_target_path(&dir)?;
+        let stamp_path = self.stamp_path(name, profile);
         // The stamp pins the inputs (the package's input fingerprint and the
         // root's `ker.caps` scope policy, which the object's probes carry)
-        // and the SHA-256 of the published `.o` and `.osyms` (A12/F-M1): a
-        // corrupted or replaced output is rebuilt, never linked.
+        // and the SHA-256 of the `.o` and `.osyms` (A12/F-M1): a corrupted
+        // or replaced output is rebuilt, never linked. Both files are named
+        // by the object's digest, and the manifest is parsed from the bytes
+        // that were verified.
         let inputs = format!("{}\n{}\n{}\n", OBJECT_STAMP_HEADER, fp, policy.digest());
         if let Ok(stamp) = std::fs::read_to_string(&stamp_path) {
             if let Some(rest) = stamp.strip_prefix(inputs.as_str()) {
                 let mut lines = rest.lines();
                 let (want_obj, want_man) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
-                let obj_ok = std::fs::read(&obj).map(|b| digest_of(&b) == want_obj).unwrap_or(false);
-                let man = std::fs::read(&man_path).ok().filter(|b| digest_of(b) == want_man);
-                if obj_ok {
-                    if let Some(manifest) = man.and_then(|b| String::from_utf8(b).ok()).and_then(|t| ObjectManifest::parse(&t)) {
-                        return Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest, compiled: false });
+                if super::is_sha256_digest(want_obj) {
+                    let obj = dir.join(content_name(name, want_obj, "o"));
+                    let man_path = dir.join(content_name(name, want_obj, "osyms"));
+                    let obj_ok = std::fs::read(&obj).map(|b| digest_of(&b) == want_obj).unwrap_or(false);
+                    let man = std::fs::read(&man_path).ok().filter(|b| digest_of(b) == want_man);
+                    if obj_ok {
+                        if let Some(manifest) = man.and_then(|b| String::from_utf8(b).ok()).and_then(|t| ObjectManifest::parse(&t)) {
+                            return Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest, compiled: false });
+                        }
                     }
                 }
             }
@@ -1558,16 +1827,28 @@ impl BuildCoordinator {
         let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
         let (c, scope) = check_package(pkg, deps)?;
         let roots = object_roots(&c, &scope);
-        let mut program = crate::lower::lower_program_rooted(&c, false, false, &roots).map_err(|diags| {
+        let mut program = crate::lower::lower_program_rooted(&c, lowering.release, lowering.contracts_verify_proved, &roots).map_err(|diags| {
             let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
             PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", name, msgs.join("\n")))
         })?;
         super::scope::instrument(&mut program, policy);
         let provide: BTreeSet<String> = roots.iter().map(|d| c.resolved.def(*d).qualified.clone()).collect();
-        let report = compile_package_object(&program, name, &provide, opts, &obj).map_err(native_error)?;
+        // Compile to a private temporary name, then publish under the
+        // object's own digest (an atomic rename; an existing file of that
+        // name already has these exact bytes).
+        let n = OBJECT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = dir.join(format!(".{}-{}-{}-{}.o", name, std::process::id(), n, nanos));
+        let report = compile_package_object(&program, name, &provide, opts, &tmp).map_err(native_error)?;
+        let bytes = std::fs::read(&tmp).map_err(|e| PkgError::new("E_IO", format!("{}: {}", tmp.display(), e)))?;
+        let obj_digest = digest_of(&bytes);
+        let obj = dir.join(content_name(name, &obj_digest, "o"));
+        if let Err(e) = std::fs::rename(&tmp, &obj) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PkgError::new("E_IO", format!("{}: {}", obj.display(), e)));
+        }
         let man_text = report.manifest.to_text();
-        write_atomic(&man_path, man_text.as_bytes())?;
-        let obj_digest = digest_of(&std::fs::read(&obj).map_err(|e| PkgError::new("E_IO", format!("{}: {}", obj.display(), e)))?);
+        write_atomic(&dir.join(content_name(name, &obj_digest, "osyms")), man_text.as_bytes())?;
         let stamp = format!("{}{}\n{}\n", inputs, obj_digest, digest_of(man_text.as_bytes()));
         write_atomic(&stamp_path, stamp.as_bytes())?;
         self.stats.entry(name.to_string()).or_default().object_builds += 1;
@@ -1585,16 +1866,21 @@ impl BuildCoordinator {
     /// operations are confined to its `ker.caps` directories.
     pub fn build_native(&mut self, root_dir: &Path, opts: &NativeOptions) -> PkgResult<NativeWorkspaceBuild> {
         let wb = self.build_workspace(root_dir)?;
-        let profile = object_profile(opts).map_err(native_error)?;
+        // The object profile: compiler, flags, sanitizers, runtime, and the
+        // root's `--release` / `--contracts` lowering (Astra rc2 B2).
+        let lowering = LoweringProfile::of(&self.root_mode.opts);
+        let profile = format!("{}-{}", object_profile(opts).map_err(native_error)?, lowering.tag());
         let policy = ScopePolicy::for_graph(&wb.graph)?;
         let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+        let fps: BTreeMap<String, String> = wb.builds.iter().map(|b| (b.name.clone(), b.input_fingerprint.clone())).collect();
+        let fp_of = |name: &str| fps.get(name).cloned().ok_or_else(|| PkgError::new("E_BUILD_STATE", format!("package `{}` has no build state", name)));
         let mut objects = Vec::new();
         for name in wb.graph.order.clone() {
             if name == wb.graph.root {
                 continue;
             }
             let deps = Self::deps_ifaces(&wb.graph, &name, &built);
-            objects.push(self.ensure_object(&wb.graph, &name, &deps, opts, &profile, &policy)?);
+            objects.push(self.ensure_object(&wb.graph, &name, &deps, &fp_of(&name)?, opts, &profile, lowering, &policy)?);
         }
         let root_name = wb.graph.root.clone();
         let root = &wb.graph.packages[&root_name];
@@ -1620,9 +1906,10 @@ impl BuildCoordinator {
             super::scope::instrument(&mut program, &policy);
             let dep_objs: Vec<(ObjectManifest, PathBuf)> = objects.iter().map(|o| (o.manifest.clone(), o.object_path.clone())).collect();
             let cache = self.native_dir(&root_name, &profile);
+            self.guard_target_path(&cache)?;
             Some(build_linked_binary(&program, opts, &dep_objs, &cache).map_err(native_error)?)
         } else {
-            let o = self.ensure_object(&wb.graph, &root_name, &deps, opts, &profile, &policy)?;
+            let o = self.ensure_object(&wb.graph, &root_name, &deps, &fp_of(&root_name)?, opts, &profile, lowering, &policy)?;
             objects.push(o);
             None
         };

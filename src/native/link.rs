@@ -156,7 +156,10 @@ fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
     Ok(Toolchain { gcc: is_gcc(&version), argv, rt_opts, rt })
 }
 
-/// A digest of everything besides the C text that shapes an object.
+/// A digest of everything besides the C text that shapes an object. The
+/// lowering profile (`--release`, `--contracts`) shapes the C text itself;
+/// the package build keeps objects of each lowering profile in their own
+/// directory as well (`crate::pkg::kiface::LoweringProfile`).
 fn profile_key(opts: &NativeOptions, tc: &Toolchain) -> String {
     let text = format!("{:?}|{}|{}|{}|{:?}|{}|{}", tc.argv, opts.opt_level, opts.sanitize, opts.reuse, opts.extra_cflags, tc.rt.key, crate::pkg::compiler_build_id());
     crate::sha256::sha256_hex(text.as_bytes())[..16].to_string()
@@ -170,7 +173,11 @@ fn io(e: std::io::Error) -> NativeError {
 fn compile_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> Result<(u128, Vec<String>), NativeError> {
     let dir = obj.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(io)?;
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    // Unique per process and call: concurrent builds (and threads) sharing
+    // a target directory never write the same temporary file.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nonce = format!("{}-{}", COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos);
     let stem = obj.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "unit".into());
     let c_path = dir.join(format!(".{}-{}-{}.c", stem, std::process::id(), nonce));
     let tmp_obj = dir.join(format!(".{}-{}-{}.o", stem, std::process::id(), nonce));

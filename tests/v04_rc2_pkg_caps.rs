@@ -425,7 +425,8 @@ fn corrupted_native_objects_are_rebuilt_not_linked() {
     assert_eq!(jstr(&j, "tool_version"), "0.4.0");
     let objects = j.get("objects").and_then(|v| v.as_array()).unwrap().to_vec();
     let obj = app.join(jstr(&objects[0], "object"));
-    let stamp = std::fs::read_to_string(obj.with_extension("ostamp")).unwrap();
+    // rc3: objects are content-addressed; the stamp is `<pkg>.ostamp` beside them.
+    let stamp = std::fs::read_to_string(obj.parent().unwrap().join("lib.ostamp")).unwrap();
     assert_eq!(stamp.lines().count(), 5, "header, inputs, scope policy, .o and .osyms digests:\n{}", stamp);
     // Reused while intact.
     let o = ker(&app, &["build", "--json"]);
@@ -575,9 +576,11 @@ fn a_cached_root_test_never_masks_a_same_named_dependency_itest() {
     t.write("app/ker.toml", &manifest("app", &[("dep", "../dep")]));
     t.write("app/src/main.ker", "use dep\n\nfn main() ! Console { println(show(dep::one())) }\n\ntest \"same\" { assert(dep::one() == 1) }\n");
     let app = t.join("app");
+    // rc3: the root `ker test` runs only the root package's tests, so the
+    // dependency's failing itest never runs, cached or not.
     let runs: Vec<i32> = (0..3).map(|_| code(&ker(&app, &["test"]))).collect();
-    assert_eq!(runs, vec![1, 1, 1], "a cache hit changed the result");
-    assert_eq!(code(&ker(&app, &["test", "--no-cache"])), 1);
+    assert_eq!(runs, vec![0, 0, 0], "a cache hit changed the result");
+    assert_eq!(code(&ker(&app, &["test", "--no-cache"])), 0);
 }
 
 #[test]

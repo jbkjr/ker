@@ -4157,8 +4157,130 @@ static char *caps_dup(const char *p, size_t n) {
     return s;
 }
 
-/* The canonical absolute form of `path`; a missing last component is
- * resolved through its parent. NULL when it cannot be resolved. */
+/* A growable string for caps_resolve. */
+typedef struct { char *s; size_t n, cap; } CapsBuf;
+
+static int caps_buf_reserve(CapsBuf *b, size_t extra) {
+    if (b->n + extra + 1 <= b->cap) return 1;
+    size_t cap = b->cap ? b->cap : 64;
+    while (cap < b->n + extra + 1) {
+        if (cap > ((size_t)1 << 30)) return 0;
+        cap *= 2;
+    }
+    char *s = realloc(b->s, cap);
+    if (!s) return 0;
+    b->s = s;
+    b->cap = cap;
+    return 1;
+}
+
+#define KT_CAPS_MAX_SYMLINKS 40
+
+/* Resolve absolute `abs` as the kernel would open it, without requiring it
+ * to exist (matching `caps_resolve` in src/host.rs): walk it component by
+ * component from the root, lstat every component including the last, and
+ * follow every symlink found, even a dangling one (its target relative to
+ * the link's directory, at most KT_CAPS_MAX_SYMLINKS links). Components that
+ * do not exist are kept as written. NULL when it cannot be resolved (audit
+ * N2: `.shared/dang -> ../secret/x` resolves to `secret/x`). */
+static char *caps_resolve(const char *abs) {
+    CapsBuf out = { NULL, 0, 0 };
+    char *rest = caps_dup(abs, strlen(abs));
+    if (!rest || !caps_buf_reserve(&out, 1)) {
+        free(rest);
+        free(out.s);
+        return NULL;
+    }
+    out.s[0] = '\0';
+    int links = 0;
+    size_t i = 0;
+    for (;;) {
+        while (rest[i] == '/') i++;
+        if (!rest[i]) break;
+        size_t j = i;
+        while (rest[j] && rest[j] != '/') j++;
+        size_t cn = j - i;
+        const char *comp = rest + i;
+        if (cn == 1 && comp[0] == '.') {
+            i = j;
+            continue;
+        }
+        if (cn == 2 && comp[0] == '.' && comp[1] == '.') {
+            while (out.n > 0 && out.s[out.n - 1] != '/') out.n--;
+            if (out.n > 0) out.n--;
+            out.s[out.n] = '\0';
+            i = j;
+            continue;
+        }
+        size_t prev = out.n;
+        if (!caps_buf_reserve(&out, cn + 1)) goto fail;
+        out.s[out.n++] = '/';
+        memcpy(out.s + out.n, comp, cn);
+        out.n += cn;
+        out.s[out.n] = '\0';
+        struct stat st;
+        if (lstat(out.s, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                if (++links > KT_CAPS_MAX_SYMLINKS) goto fail;
+                size_t tcap = st.st_size > 0 ? (size_t)st.st_size + 1 : 256;
+                char *target = NULL;
+                ssize_t tn;
+                for (;;) {
+                    char *t = realloc(target, tcap);
+                    if (!t) {
+                        free(target);
+                        goto fail;
+                    }
+                    target = t;
+                    tn = readlink(out.s, target, tcap);
+                    if (tn < 0) {
+                        free(target);
+                        goto fail;
+                    }
+                    if ((size_t)tn < tcap) break;
+                    if (tcap > 65536) {
+                        free(target);
+                        goto fail;
+                    }
+                    tcap *= 2;
+                }
+                /* Continue from the link's directory (or the root) with the
+                 * link's target followed by the unprocessed remainder. */
+                size_t rn = strlen(rest + j);
+                char *next = malloc((size_t)tn + rn + 1);
+                if (!next) {
+                    free(target);
+                    goto fail;
+                }
+                memcpy(next, target, (size_t)tn);
+                memcpy(next + tn, rest + j, rn + 1);
+                free(target);
+                free(rest);
+                rest = next;
+                out.n = rest[0] == '/' ? 0 : prev;
+                out.s[out.n] = '\0';
+                i = 0;
+                continue;
+            }
+        } else if (errno != ENOENT && errno != ENOTDIR) {
+            goto fail;
+        }
+        i = j;
+    }
+    free(rest);
+    if (out.n == 0) {
+        out.s[0] = '/';
+        out.s[1] = '\0';
+    }
+    return out.s;
+fail:
+    free(rest);
+    free(out.s);
+    return NULL;
+}
+
+/* The fully resolved absolute form of `path` (caps_resolve), relative to
+ * the working directory. NULL when it cannot be resolved. */
 static char *caps_canonical(const char *path) {
     size_t pn = strlen(path);
     char *abs;
@@ -4185,40 +4307,9 @@ static char *caps_canonical(const char *path) {
         free(cwd);
     }
     if (!abs) return NULL;
-    char *r = realpath(abs, NULL);
-    if (r) {
-        free(abs);
-        return r;
-    }
-    size_t an = strlen(abs);
-    while (an > 1 && abs[an - 1] == '/') abs[--an] = '\0';
-    char *slash = strrchr(abs, '/');
-    if (!slash) {
-        free(abs);
-        return NULL;
-    }
-    char *base = slash + 1;
-    if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
-        free(abs);
-        return NULL;
-    }
-    *slash = '\0';
-    char *pr = realpath(slash == abs ? "/" : abs, NULL);
-    if (!pr) {
-        free(abs);
-        return NULL;
-    }
-    size_t prn = strlen(pr), bn = strlen(base);
-    char *out = malloc(prn + 1 + bn + 1);
-    if (out) {
-        size_t o = prn;
-        memcpy(out, pr, prn);
-        if (o == 0 || pr[o - 1] != '/') out[o++] = '/';
-        memcpy(out + o, base, bn + 1);
-    }
-    free(pr);
+    char *r = caps_resolve(abs);
     free(abs);
-    return out;
+    return r;
 }
 
 /* Whether canonical `p` is directory `d` (length `dn`) or lies beneath it. */
@@ -4251,9 +4342,13 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
     const char *rel = f[3];
     size_t rl = fl[3];
     int allowed = 0;
+    /* An allowed path is answered with its fully resolved form, so the
+     * operation that follows opens exactly the file the check approved,
+     * never a dangling symlink's target outside the scope (audit N2). */
+    char *canon = NULL;
     if (k == 4 && rl > 0 && !memchr(rel, '\0', rl)) {
         char *rp = caps_dup(rel, rl);
-        char *canon = rp ? caps_canonical(rp) : NULL;
+        canon = rp ? caps_canonical(rp) : NULL;
         if (canon) {
             const char *d = f[2], *end = f[2] + fl[2];
             while (d < end && !allowed) {
@@ -4262,14 +4357,15 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
                 if (e > d && caps_under(canon, d, (size_t)(e - d))) allowed = 1;
                 d = e + 1;
             }
-            free(canon);
         }
         free(rp);
     }
     KtStorage *out;
     if (allowed) {
-        out = str_alloc_unchecked(c, rel, rl);
+        out = str_alloc_unchecked(c, canon, strlen(canon));
+        free(canon);
     } else {
+        free(canon);
         /* "dependency `P` may M only under `D1`, `D2` (not `REL`)" */
         size_t cap = KT_CAPS_DENIED_LEN + 96 + fl[0] + fl[1] + 4 * fl[2] + 2 * rl;
         char *m = malloc(cap);

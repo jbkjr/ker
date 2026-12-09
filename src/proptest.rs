@@ -45,6 +45,11 @@ pub struct TestOptions {
     /// sample the guard rejects does not count, and a law whose guard
     /// accepts none of the samples fails (it was never exercised).
     pub guarded_laws: Vec<(String, String)>,
+    /// v0.4-rc3: when non-empty, only tests and properties lowered from a
+    /// source whose name starts with one of these prefixes run (`ker test`
+    /// on a package passes `pkg:<root>/`: a dependency's tests and `itest`s
+    /// run only under `ker test` of that dependency).
+    pub source_prefixes: Vec<String>,
 }
 
 impl Default for TestOptions {
@@ -62,7 +67,16 @@ impl Default for TestOptions {
             skip_ids: Vec::new(),
             live_ids: Vec::new(),
             guarded_laws: Vec::new(),
+            source_prefixes: Vec::new(),
         }
+    }
+}
+
+impl TestOptions {
+    /// Whether a test or property lowered from `source` belongs to the
+    /// tests this run covers ([`TestOptions::source_prefixes`]).
+    pub fn covers_source(&self, program: &Program, source: u32) -> bool {
+        self.source_prefixes.is_empty() || program.sources.get(source as usize).is_some_and(|s| self.source_prefixes.iter().any(|p| s.starts_with(p.as_str())))
     }
 }
 
@@ -73,8 +87,10 @@ pub fn test_identity(program: &Program, source: u32, name: &str) -> (String, Str
 }
 
 /// The trap message a rejected `requires` guard raises in a law property
-/// marked by [`mark_requires_guards`].
-const REQUIRES_REJECTED: &str = "ker:requires-rejected";
+/// marked by [`mark_requires_guards`]. Public so a law expansion can raise
+/// it explicitly (any guard shape): the runner counts every trap with this
+/// exact message as a rejected sample, never as a pass or a failure.
+pub const REQUIRES_REJECTED: &str = "ker:requires-rejected";
 
 /// A copy of `program` in which the `requires` guard of every law listed in
 /// `guarded` traps with [`REQUIRES_REJECTED`] instead of passing vacuously.
@@ -305,6 +321,9 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
         }
         let live = |source: u32, name: &str| opts.live_ids.contains(&test_identity(program, source, name));
         let wanted = |source: u32, name: &str| {
+            if !opts.covers_source(program, source) {
+                return false;
+            }
             let skipped = !live(source, name) && (opts.skip.iter().any(|s| s == name) || opts.skip_ids.contains(&test_identity(program, source, name)));
             !skipped && opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true)
         };
@@ -451,9 +470,24 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
     }
     if guarded && accepted == 0 {
         outcome.passed = false;
-        outcome.error = Some(EvalError { category: TrapCategory::Internal, code: "E_PROP_VACUOUS".into(), message: format!("the `requires` guard rejected all {} samples, so the law was never exercised (vacuous)", samples), source: Some(p.source), span: Some(p.span), is_unhandled_throw: false });
+        outcome.error = Some(EvalError { category: TrapCategory::Internal, code: VACUOUS.into(), message: format!("the `requires` guard rejected all {} samples, so the law was never exercised (vacuous)", samples), source: Some(p.source), span: Some(p.span), is_unhandled_throw: false });
     }
     outcome
+}
+
+/// The code of a guarded law whose `requires` accepted no sample.
+const VACUOUS: &str = "E_PROP_VACUOUS";
+
+/// An outcome's error as JSON. A vacuous law is a failed property, not an
+/// evaluator fault: its category is `property` (Astra rc2 L13), not the
+/// `internal` the evaluator's trap categories would give it.
+fn outcome_error_json(e: &EvalError, prog_sources: &[String], sources: Option<&SourceMap>) -> Json {
+    let j = e.to_json(prog_sources, sources);
+    if e.code == VACUOUS {
+        j.with("category", "property")
+    } else {
+        j
+    }
 }
 
 /// Why an effect law failed: the two observations, then each side's
@@ -1056,7 +1090,9 @@ impl TestReport {
                 out.push_str(&format!("        shrunk ({} step(s)): {}\n", cx.shrink_steps, fmt_args(&cx.shrunk_counterexample)));
                 out.push_str(&format!("        replay: {}\n", cx.replay_cmd));
             }
-            if let Some(e) = &o.error {
+            if let Some(e) = o.error.as_ref().filter(|e| e.code == VACUOUS) {
+                out.push_str(&format!("        PROPERTY NEVER EXERCISED [{}]: {}\n", e.code, e.message));
+            } else if let Some(e) = &o.error {
                 for line in e.render(prog_sources, sources).lines() {
                     out.push_str("        ");
                     out.push_str(line);
@@ -1092,7 +1128,7 @@ impl TestReport {
                     .with("file", prog_sources.get(o.source as usize).cloned())
                     .with("span", span_json(sources, o.source, o.span))
                     .with("samples", o.samples_run)
-                    .with("error", o.error.as_ref().map(|e| e.to_json(prog_sources, sources)).unwrap_or(Json::Null))
+                    .with("error", o.error.as_ref().map(|e| outcome_error_json(e, prog_sources, sources)).unwrap_or(Json::Null))
                     .with("counterexample", cx.unwrap_or(Json::Null))
                     .with(
                         "law",

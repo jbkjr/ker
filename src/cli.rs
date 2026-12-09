@@ -28,11 +28,20 @@ use crate::tools;
 #[path = "cli_v04.rs"]
 mod v04;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The toolchain version `ker --version` reports (the v0.4 language and
+/// tools; the crate version in `Cargo.toml` is unchanged). It equals
+/// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
+macro_rules! ker_version {
+    () => {
+        "0.4.0"
+    };
+}
+
+const VERSION: &str = ker_version!();
 
 const USAGE: &str = concat!(
     "ker ",
-    env!("CARGO_PKG_VERSION"),
+    ker_version!(),
     " — a capability-secure, effect-typed functional language\n\
 \n\
 usage: ker <command> [options] <file.ker>\n\
@@ -186,7 +195,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "doc" => (&["--test", "--json"], &["--out", "--format"]),
         "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir"]),
         "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
-        "test" => (&["--json", "--exact", "--no-cache"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
+        "test" => (&["--json", "--exact", "--no-cache", "--release"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
             return 0;
@@ -419,7 +428,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         ),
         "test" => with_lowered_opts(
             opts.file(0),
-            CheckOptions { release: false, strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
+            CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved, shared_exports: false },
             err,
             |c, p, err| cmd_test(c, p, &opts, out, err),
         ),
