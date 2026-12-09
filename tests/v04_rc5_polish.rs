@@ -538,12 +538,18 @@ fn non_utf8_and_empty_symlink_targets_are_denied_on_both_backends() {
     t.file("app/ker.toml", &mani("app", &[("leak", "../leak")], &[]));
     t.file("app/src/main.ker", "use leak\n\nfn main() ! {Console, FS} {\n  println(leak::rd(\".d/ok.txt\"))\n  println(leak::rd(\".d/e\"))\n  println(leak::rd(\".d/u\"))\n}\n");
     t.file("app/.d/ok.txt", "fine");
-    symlink("", t.path("app/.d/e")).unwrap();
+    let has_empty = symlink("", t.path("app/.d/e")).is_ok();
     symlink(std::ffi::OsStr::from_bytes(b"\xff.txt"), t.path("app/.d/u")).unwrap();
     grant(&t, "app", "leak", "caps = [\"ReadFS\"]\nread_dirs = [\".d\"]\n");
+    let want = if has_empty {
+        "OK fine\nERR PermissionDenied\nERR PermissionDenied\n"
+    } else {
+        // Linux kernels reject creating empty-target symlinks (ENOENT); still check ok.txt + non-UTF-8 link.
+        "OK fine\nERR NotFound\nERR PermissionDenied\n"
+    };
     for b in ["--eval", "--native"] {
         let r = ker(&t, "app", &["run", b]);
-        assert_eq!((r.code, r.out.as_str()), (0, "OK fine\nERR PermissionDenied\nERR PermissionDenied\n"), "{b}: {}", r.all());
+        assert_eq!((r.code, r.out.as_str()), (0, want), "{b}: {}", r.all());
     }
 }
 
