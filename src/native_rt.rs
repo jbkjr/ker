@@ -36,6 +36,7 @@ pub const RUNTIME_V6_UNITS: &[(&str, &str, &str, &str)] = &[
     ("rt_net.h", include_str!("../runtime/rt_net.h"), "rt_net.c", include_str!("../runtime/rt_net.c")),
     ("rt_async.h", include_str!("../runtime/rt_async.h"), "rt_async.c", include_str!("../runtime/rt_async.c")),
     ("rt_rcu.h", include_str!("../runtime/rt_rcu.h"), "rt_rcu.c", include_str!("../runtime/rt_rcu.c")),
+    ("rt_tensor.h", include_str!("../runtime/rt_tensor.h"), "rt_tensor.c", include_str!("../runtime/rt_tensor.c")),
 ];
 
 /// Bumped whenever the cache layout or the build recipe below changes.
