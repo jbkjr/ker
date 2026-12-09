@@ -201,6 +201,15 @@ static int entropy(void *p,size_t n) {
     }
     close(fd); return 1;
 }
+static size_t env_memory_limit_bytes(void) {
+    const char *s=getenv("KER_MEM_LIMIT_MB");
+    if (!s || !*s) return SIZE_MAX;
+    char *end=NULL;
+    unsigned long long mb=strtoull(s,&end,10);
+    if (end==s || *end!='\0' || mb==0) return SIZE_MAX;
+    if (mb>(unsigned long long)(SIZE_MAX/(1024ULL*1024ULL))) return SIZE_MAX;
+    return (size_t)mb*(size_t)(1024ULL*1024ULL);
+}
 static KtCtx *ctx_alloc(int seed) {
     KtCtx *c=calloc(1,sizeof *c);
     if (!c) return NULL;
@@ -208,7 +217,7 @@ static KtCtx *ctx_alloc(int seed) {
     if (!c->slab || (seed && !entropy(c->sip_key,sizeof c->sip_key))) {
         free(c->slab); free(c); return NULL;
     }
-    c->slab->owner=pthread_self(); c->slab->fail_after=UINT64_MAX; c->slab->max_bytes=SIZE_MAX;
+    c->slab->owner=pthread_self(); c->slab->fail_after=UINT64_MAX; c->slab->max_bytes=env_memory_limit_bytes();
     c->rng[0]=UINT64_C(0x9e3779b97f4a7c15);
     c->next_generation=1; c->embedded=1;
     return c;
