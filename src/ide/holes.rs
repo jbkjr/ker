@@ -607,15 +607,8 @@ fn validate(c: &Checked, h: &HoleGoal, expr: &str) -> bool {
         return false;
     };
     let text = format!("{before}{expr}{after}");
-    let loader = driver::memory_loader(
-        c.sources
-            .files()
-            .iter()
-            .filter(|f| f.id != h.source && f.name != driver::PRELUDE_NAME)
-            .map(|f| (f.name.clone(), f.text.clone()))
-            .collect(),
-    );
-    let new = driver::check(driver::load(&file.name, &text, &loader));
+    let loader = kerd::sources_loader(c);
+    let new = quietly(|| driver::check(driver::load(&file.name, &text, &loader)));
     if !new.ok() {
         return false;
     }
@@ -734,13 +727,13 @@ fn finish(c: &Checked, h: &HoleGoal, p: Pending, valid: &[bool]) -> HoleCandidat
     report
 }
 
-/// The top-level, non-`total` function whose source holds `h`, when its
-/// copies can stand in for the filled function: (function, item span).
+/// The top-level function whose source holds `h`, when its copies can stand
+/// in for the filled function: (function, item span).
 fn enclosing_fn<'c>(c: &'c Checked, h: &HoleGoal) -> Option<(&'c crate::ast::FnDecl, Span)> {
     let m = c.resolved.modules.iter().find(|m| m.source == h.source)?;
     m.ast.items.iter().find_map(|item| match &item.kind {
         crate::ast::ItemKind::Fn(f)
-            if !f.is_total && item.span.start <= f.name_span.start && f.name_span.end <= h.span.start && h.span.end <= item.span.end =>
+            if item.span.start <= f.name_span.start && f.name_span.end <= h.span.start && h.span.end <= item.span.end =>
         {
             Some((f, item.span))
         }
@@ -748,13 +741,121 @@ fn enclosing_fn<'c>(c: &'c Checked, h: &HoleGoal) -> Option<(&'c crate::ast::FnD
     })
 }
 
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the frontend should skip its own per-hole candidate search: the
+/// IDE never shows those candidates, and for validation re-checks with
+/// many hole copies in a large file they dominated the cost (Astra M11,
+/// Fable `one:6`).
+pub(crate) fn quiet_holes() -> bool {
+    QUIET.with(|q| q.get())
+}
+
+/// Run `f` with the frontend's hole candidate search off (see [`quiet_holes`]).
+pub(crate) fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    let before = QUIET.with(|q| q.replace(true));
+    let out = f();
+    QUIET.with(|q| q.set(before));
+    out
+}
+
+/// Whether filling a hole of `f` can change another function's check: some
+/// function that (transitively) calls `f` has contracts, obligations, a
+/// `total` or `@tco` marker, or `f` is mutually recursive. Copies of `f`
+/// cannot show that; the fill must then be checked in place (Fable rc2
+/// "Hole fills break callers").
+fn callers_sensitive(c: &Checked, f: &crate::ast::FnDecl) -> bool {
+    use crate::resolve::{Res, ValueRef};
+    let r = &c.resolved;
+    let m = r.entry_module();
+    let items = &r.modules[m].ast.items;
+    let defs: Vec<_> = r.defs.iter().filter(|d| d.source == c.entry).collect();
+    // The item index holding each entry definition.
+    let item_of = |span: Span| items.iter().position(|it| it.span.start <= span.start && span.end <= it.span.end);
+    let target = defs.iter().find(|d| d.kind == crate::resolve::DefKind::Fn && d.name == f.name).map(|d| d.id);
+    let Some(target) = target else { return true };
+    let Some(target_item) = item_of(r.def(target).span) else { return true };
+    // Which items each item references, from resolved names in its span.
+    let mut nodes = super::kerd::Nodes::default();
+    for it in items {
+        nodes.item(it);
+    }
+    let mut calls: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); items.len()];
+    for n in &nodes.nodes {
+        let Some(Res::Value(ValueRef::Def(d))) = r.res.get(&n.id) else { continue };
+        let d = r.def(*d);
+        if d.source != c.entry {
+            continue;
+        }
+        if let (Some(from), Some(to)) = (item_of(n.span), item_of(d.span)) {
+            if from != to {
+                calls[from].insert(to);
+            }
+        }
+    }
+    // Items that reach `f`'s item through calls.
+    let mut reach = BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, cs) in calls.iter().enumerate() {
+            if !reach.contains(&i) && cs.iter().any(|t| *t == target_item || reach.contains(t)) {
+                reach.insert(i);
+                changed = true;
+            }
+        }
+    }
+    if reach.is_empty() {
+        return false;
+    }
+    let sensitive_item = |i: usize| match &items[i].kind {
+        crate::ast::ItemKind::Fn(g) => g.is_total || !g.contracts.is_empty() || !g.attrs.is_empty(),
+        crate::ast::ItemKind::Impl(_) | crate::ast::ItemKind::Let(_) | crate::ast::ItemKind::Struct(_) | crate::ast::ItemKind::Type(_) => true,
+        _ => false,
+    };
+    reach.contains(&target_item)
+        || reach.iter().any(|i| sensitive_item(*i))
+        || c.obligations.sites.iter().any(|s| r.def(s.def).source == c.entry && item_of(r.def(s.def).span).is_some_and(|i| reach.contains(&i)))
+        || c.contracts.iter().any(|k| k.source == c.entry && item_of(k.span).is_some_and(|i| reach.contains(&i)))
+}
+
+/// `item` (the source of function `name`) with every reference to `name`
+/// renamed to `copy`, so a copy's self-recursion stays self-recursion for
+/// the termination and `@tco` checks. Field names (`x.name`) are kept.
+fn rename_self(item: &str, name: &str, copy: &str) -> String {
+    let toks = crate::lexer::lex(item, crate::span::SourceId(0)).tokens;
+    let mut out = String::with_capacity(item.len() + 16);
+    let mut at = 0;
+    let mut prev_dot = false;
+    for t in toks {
+        let is_name = matches!(t.tok, crate::lexer::Tok::Lower(ref n) if n == name);
+        if is_name && !prev_dot && t.span.end <= item.len() {
+            out.push_str(&item[at..t.span.start]);
+            out.push_str(copy);
+            at = t.span.end;
+        }
+        prev_dot = matches!(t.tok, crate::lexer::Tok::Dot);
+    }
+    out.push_str(&item[at..]);
+    out
+}
+
 /// Which candidates type-check when filled in (Fable F-H8). Candidates of
-/// holes inside plain top-level functions are all checked by ONE frontend
-/// run: each becomes a renamed copy of its function, with the hole filled,
+/// holes inside top-level functions are all checked by ONE frontend run:
+/// each becomes a renamed copy of its function, with the hole filled,
 /// appended to the file, and a copy is valid when no error falls inside it
-/// and its effect row equals the original function's. Other holes fall back
-/// to one full check per candidate for the best few.
+/// and its effect row equals the original function's. When a caller's
+/// check could depend on the filled body, the copy survivors are then
+/// re-checked in place, best first. Other holes fall back to one full
+/// check per candidate for the best few. The frontend's own hole candidate
+/// search is off throughout.
 fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>> {
+    quietly(|| validate_jobs(c, jobs))
+}
+
+fn validate_jobs(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>> {
     let mut out: Vec<Vec<bool>> = jobs.iter().map(|(_, cs)| vec![false; cs.len()]).collect();
     let mut batched: Vec<(usize, &HoleGoal, &crate::ast::FnDecl, Span)> = Vec::new();
     for (k, (h, cands)) in jobs.iter().enumerate() {
@@ -772,21 +873,20 @@ fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>
     }
     let file = c.sources.get(c.entry);
     let mut text = file.text.clone();
+    // A copy name no existing identifier of the file uses.
+    let mut stem = "kerd_fill".to_string();
+    while file.text.contains(&stem) {
+        stem.push('_');
+    }
     // (job, candidate, copy start, copy end, copy name, original name)
     let mut copies: Vec<(usize, usize, usize, usize, String, String)> = Vec::new();
     for &(k, h, f, span) in &batched {
         let item = &file.text[span.start..span.end];
         let rel = |o: usize| o - span.start;
         for (i, cand) in jobs[k].1.iter().enumerate() {
-            let name = format!("kerd_fill_{}_{}", k, i);
-            let copy = format!(
-                "{}{}{}{}{}",
-                &item[..rel(f.name_span.start)],
-                name,
-                &item[rel(f.name_span.end)..rel(h.span.start)],
-                cand,
-                &item[rel(h.span.end)..]
-            );
+            let name = format!("{stem}_{k}_{i}");
+            let filled = format!("{}{}{}", &item[..rel(h.span.start)], cand, &item[rel(h.span.end)..]);
+            let copy = rename_self(&filled, &f.name, &name);
             text.push_str("\n\n");
             let start = text.len();
             text.push_str(&copy);
@@ -794,14 +894,7 @@ fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>
         }
     }
     text.push('\n');
-    let loader = driver::memory_loader(
-        c.sources
-            .files()
-            .iter()
-            .filter(|f| f.id != c.entry && f.name != driver::PRELUDE_NAME)
-            .map(|f| (f.name.clone(), f.text.clone()))
-            .collect(),
-    );
+    let loader = kerd::sources_loader(c);
     let new = driver::check(driver::load(&file.name, &text, &loader));
     let mut bad = vec![false; copies.len()];
     for d in new.diagnostics.iter().filter(|d| d.is_error()) {
@@ -829,23 +922,39 @@ fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>
         };
         out[*k][*i] = same;
     }
+    // Callers whose checks read the filled body: confirm in place.
+    for &(k, h, f, _) in &batched {
+        if !callers_sensitive(c, f) {
+            continue;
+        }
+        let mut tried = 0;
+        for (i, text) in jobs[k].1.iter().enumerate() {
+            if !out[k][i] {
+                continue;
+            }
+            out[k][i] = tried < MAX_SINGLY_VALIDATED && validate(c, h, text);
+            tried += 1;
+        }
+    }
     out
 }
 
-pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandidates {
-    let p = search(c, nodes, h, SEARCH_BUDGET);
-    let texts: Vec<String> = p.ranked.iter().map(|(t, _)| t.clone()).collect();
-    let valid = validate_all(c, &[(h, texts)]).pop().unwrap_or_default();
-    finish(c, h, p, &valid)
-}
-
-pub(crate) fn synthesize_all(c: &Checked, nodes: &Nodes) -> Vec<HoleCandidates> {
-    let holes: Vec<&HoleGoal> = c.holes().iter().filter(|h| h.source == c.entry).collect();
+/// Synthesize and validate the candidates of `holes` together.
+pub(crate) fn synthesize_these(c: &Checked, nodes: &Nodes, holes: &[&HoleGoal]) -> Vec<HoleCandidates> {
     // One request shares the search budget between its holes.
     let each = (SEARCH_BUDGET / holes.len().max(1) as u32).max(MIN_HOLE_BUDGET);
     let pending: Vec<Pending> = holes.iter().map(|h| search(c, nodes, h, each)).collect();
     let jobs: Vec<(&HoleGoal, Vec<String>)> =
         holes.iter().zip(&pending).map(|(h, p)| (*h, p.ranked.iter().map(|(t, _)| t.clone()).collect())).collect();
     let valid = validate_all(c, &jobs);
-    holes.into_iter().zip(pending).zip(valid).map(|((h, p), v)| finish(c, h, p, &v)).collect()
+    holes.iter().zip(pending).zip(valid).map(|((h, p), v)| finish(c, h, p, &v)).collect()
+}
+
+pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandidates {
+    synthesize_these(c, nodes, &[h]).pop().expect("one hole")
+}
+
+pub(crate) fn synthesize_all(c: &Checked, nodes: &Nodes) -> Vec<HoleCandidates> {
+    let holes: Vec<&HoleGoal> = c.holes().iter().filter(|h| h.source == c.entry).collect();
+    synthesize_these(c, nodes, &holes)
 }

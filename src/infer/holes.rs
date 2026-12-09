@@ -93,7 +93,10 @@ impl<'r> Infer<'r> {
         // Candidates: (tier, name-bonus, holes, expr, type, effects, remaining)
         let mut cands: Vec<(u32, u32, usize, String, String, Vec<String>, Vec<String>)> = Vec::new();
         let hole_lc = h.name.to_lowercase();
-        for (n, _, t) in &scope_desc {
+        // The IDE re-checks hole fills with its own search and validation;
+        // there, the goal is recorded without this candidate search.
+        let quiet = crate::ide::holes::quiet_holes();
+        for (n, _, t) in scope_desc.iter().filter(|_| !quiet) {
             if n == "_" || n == "resume" {
                 continue;
             }
@@ -108,7 +111,7 @@ impl<'r> Infer<'r> {
         }
         // Constructors and functions in scope.
         let scope = &r.scopes[h.module];
-        let mut names: Vec<(&String, &ValueRef)> = scope.values.iter().collect();
+        let mut names: Vec<(&String, &ValueRef)> = if quiet { Vec::new() } else { scope.values.iter().collect() };
         names.sort_by(|a, b| a.0.cmp(b.0));
         for (name, v) in names {
             match v {

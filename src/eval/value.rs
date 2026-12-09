@@ -122,6 +122,12 @@ impl<'p> Drop for Value<'p> {
 pub struct ClosureValue<'p> {
     pub func: FnId,
     pub captures: Vec<Value<'p>>,
+    /// v0.4-rc3 (Astra M8): the code's equivalence class. Lambdas whose
+    /// lowered bodies are alpha-equivalent (two lambda sites written the
+    /// same way) share a class, so closures over equal captures compare
+    /// equal even though their `FnId`s differ; named functions are their
+    /// own class.
+    pub class: u32,
 }
 
 /// How deeply values may nest (counting only the levels that compare,
@@ -312,12 +318,14 @@ fn key_cmp_at(a: &Value, b: &Value, depth: usize) -> Result<Ordering, TooDeep> {
             // They are the same value only when they run the same code over
             // equal captures (extensionally equal); otherwise they order by
             // code, then captures, so an executable law whose sides return
-            // different functions is observed as different.
+            // different functions is observed as different. v0.4-rc3 (Astra
+            // M8): "the same code" is the code's class (alpha-equivalent
+            // lambda bodies), not the lambda site.
             (Value::Closure(x), Value::Closure(y)) => {
                 if std::ptr::eq(Rc::as_ptr(x) as *const u8, Rc::as_ptr(y) as *const u8) {
                     return Ok(Ordering::Equal);
                 }
-                match x.func.index().cmp(&y.func.index()) {
+                match x.class.cmp(&y.class) {
                     Ordering::Equal => {
                         for (cx, cy) in x.captures.iter().zip(y.captures.iter()) {
                             let o = key_cmp_at(cx, cy, depth + 1)?;

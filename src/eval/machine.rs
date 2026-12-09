@@ -339,6 +339,28 @@ struct HandlerFrame<'p> {
     fin: Option<Rc<FinState<'p>>>,
 }
 
+/// A frame that only wraps constructors around the value it receives and
+/// returns the result (`let r = call g(..); let c = Cons(n, r); ret c`):
+/// the evaluator's form of tail recursion modulo cons, which native code
+/// runs as a loop, so it does not count toward [`MAX_EVAL_FRAMES`].
+fn is_trmc_frame(f: &Frame) -> bool {
+    let Frame::Let { var, body, .. } = f else { return false };
+    let mut uses = false;
+    let mut cur: &IrExpr = body;
+    let mut last = *var;
+    loop {
+        match cur {
+            IrExpr::Let { var: v, rhs: IrRhs::Construct { args, .. } | IrRhs::Tuple(args), body, .. } => {
+                uses |= args.iter().any(|a| matches!(a, Atom::Local(l) if *l == last || *l == *var));
+                last = *v;
+                cur = body;
+            }
+            IrExpr::Atom(Atom::Local(l)) => return uses && *l == last,
+            _ => return false,
+        }
+    }
+}
+
 /// Whether dropping a continuation made of `frames` has work to do: a
 /// `finally` still to run or a live continuation of its own.
 fn has_fins(frames: &[Frame]) -> bool {
@@ -386,7 +408,42 @@ pub(crate) struct Machine<'p, 'h> {
     pub(super) ordering_ty: Option<TypeIdx>,
     /// Hand-written core-trait impls by type (`Program::core_impls`).
     pub(super) core: HashMap<(TypeIdx, CoreTrait), FnId>,
+    /// v0.4-rc3: the law harness's evaluator intrinsics (functions the
+    /// resolver generates as `$law::begin` / `$law::snapshot` /
+    /// `$law::admit`), by function.
+    law_fns: Vec<(FnId, LawIntrinsic)>,
+    /// The stack depth `$law::begin` recorded: `$law::snapshot` reads the
+    /// state of every handler installed above it.
+    law_base: usize,
+    /// The stack length at which the depth limit is checked next (see
+    /// `run`): [`MAX_EVAL_FRAMES`] until constructor-continuation frames
+    /// push the stack past it.
+    depth_limit: usize,
+    /// Each function's code class (see `ClosureValue::class`), computed on
+    /// first use; `u32::MAX` until then.
+    fn_class: Vec<u32>,
+    class_ids: HashMap<String, u32>,
 }
+
+/// The evaluator intrinsics of the effect-law harness (v0.4-rc3, Fable
+/// N3/N4): a law side is observed by the final state of the handlers it
+/// ran under, read straight from their frames, never by performing
+/// operations of the effect after the side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LawIntrinsic {
+    /// Mark the stack depth below which handlers are the harness's own.
+    Begin,
+    /// The state of every stateful handler frame (handler `state` and
+    /// captured `var` cells) installed above the mark, outermost first.
+    Snapshot,
+    /// `admit(rejected)`: a `requires` guard that rejected the sample
+    /// discards it (the trap the property runner counts as a rejection).
+    Admit,
+}
+
+/// The trap message of a sample a law's `requires` guard rejected (the
+/// one `proptest` counts as a rejection, not a failure).
+const REQUIRES_REJECTED: &str = "ker:requires-rejected";
 
 pub(super) type R<T> = Result<T, EvalError>;
 
@@ -413,6 +470,130 @@ impl<'p, 'h> Machine<'p, 'h> {
             option_ty,
             ordering_ty,
             core: prog.core_impls.iter().map(|c| ((c.ty, c.trait_), c.func)).collect(),
+            law_fns: prog
+                .functions
+                .iter()
+                .filter_map(|f| {
+                    let k = if f.name.contains("$law::begin") {
+                        LawIntrinsic::Begin
+                    } else if f.name.contains("$law::snapshot") {
+                        LawIntrinsic::Snapshot
+                    } else if f.name.contains("$law::admit") {
+                        LawIntrinsic::Admit
+                    } else {
+                        return None;
+                    };
+                    Some((f.id, k))
+                })
+                .collect(),
+            law_base: 0,
+            depth_limit: MAX_EVAL_FRAMES,
+            fn_class: vec![u32::MAX; prog.functions.len()],
+            class_ids: HashMap::new(),
+        }
+    }
+
+    /// The code class of `func` (see [`ClosureValue::class`]): named
+    /// functions (definitions, methods, tests, properties) are their own
+    /// class; a lifted lambda, local `fn` or handler piece is classed by its
+    /// lowered code with spans dropped and the functions it names replaced
+    /// by their classes, so two lambda sites written the same way agree.
+    fn class_of(&mut self, func: FnId) -> u32 {
+        let mut visiting = Vec::new();
+        self.class_rec(func, &mut visiting)
+    }
+
+    fn class_rec(&mut self, func: FnId, visiting: &mut Vec<FnId>) -> u32 {
+        let i = func.index();
+        if let Some(&c) = self.fn_class.get(i) {
+            if c != u32::MAX {
+                return c;
+            }
+        }
+        let prog = self.prog;
+        let Some(f) = prog.functions.get(i) else { return u32::MAX - 1 };
+        let structural = matches!(f.kind, FnKind::Lambda | FnKind::Local | FnKind::HandlerBody | FnKind::HandlerReturn | FnKind::HandlerClause | FnKind::Join | FnKind::HandlerFinally);
+        let key = if !structural {
+            format!("#fn{}", i)
+        } else if let Some(pos) = visiting.iter().position(|g| *g == func) {
+            // A cycle back to a function being classed: name it by its
+            // distance on the path, which is the same in equivalent copies.
+            return u32::MAX - 2 - (visiting.len() - pos) as u32;
+        } else {
+            visiting.push(func);
+            let raw = format!("{:?}|{:?}|{:?}|{:?}|{:?}", f.kind, f.captures, f.params, f.ret, f.body);
+            let key = self.canonical_code(&raw, visiting);
+            visiting.pop();
+            key
+        };
+        let next = self.class_ids.len() as u32;
+        let c = *self.class_ids.entry(key).or_insert(next);
+        // A class found while a cycle was open depends on the path; only
+        // cache classes computed from the top.
+        if visiting.is_empty() || !structural {
+            if let Some(slot) = self.fn_class.get_mut(i) {
+                *slot = c;
+            }
+        }
+        c
+    }
+
+    /// `raw` (a function's `Debug` text) without spans or source indices,
+    /// with every `FnId(n)` replaced by `n`'s class.
+    fn canonical_code(&mut self, raw: &str, visiting: &mut Vec<FnId>) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        loop {
+            let next = [rest.find("FnId("), rest.find("Span {"), rest.find("source: ")].into_iter().flatten().min();
+            let Some(at) = next else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            if let Some(t) = tail.strip_prefix("FnId(") {
+                let end = t.find(')').unwrap_or(t.len());
+                let n: u32 = t[..end].parse().unwrap_or(u32::MAX);
+                let c = self.class_rec(FnId(n), visiting);
+                out.push_str(&format!("C({})", c));
+                rest = t.get(end + 1..).unwrap_or("");
+            } else if tail.starts_with("Span {") {
+                let end = tail.find('}').map(|e| e + 1).unwrap_or(tail.len());
+                out.push('S');
+                rest = &tail[end..];
+            } else {
+                let t = &tail["source: ".len()..];
+                let end = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+                out.push_str("source");
+                rest = &t[end..];
+            }
+        }
+        out
+    }
+
+    /// Run a law-harness intrinsic in place of entering its function.
+    fn law_intrinsic(&mut self, k: LawIntrinsic, args: Vec<Value<'p>>) -> R<Step<'p>> {
+        match k {
+            LawIntrinsic::Begin => {
+                // The call's own return frame (if any) is popped on return.
+                self.law_base = self.stack.len().saturating_sub(usize::from(matches!(self.stack.last(), Some(Frame::Let { .. }))));
+                Ok(Step::Return(Value::Unit))
+            }
+            LawIntrinsic::Snapshot => {
+                let base = self.law_base.min(self.stack.len());
+                let states: Vec<Value<'p>> = self.stack[base..]
+                    .iter()
+                    .filter_map(|f| match f {
+                        Frame::Handler(h) => h.state.clone(),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Step::Return(Value::Array(Rc::new(states))))
+            }
+            LawIntrinsic::Admit => match args.first() {
+                Some(Value::Bool(true)) => Err(self.trap(TrapCategory::Internal, "E_TRAP", REQUIRES_REJECTED)),
+                _ => Ok(Step::Return(Value::Unit)),
+            },
         }
     }
 
@@ -639,6 +820,8 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// Run `func(args)` to completion on a fresh stack.
     pub(crate) fn call(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
         self.stack.clear();
+        self.law_base = 0;
+        self.depth_limit = MAX_EVAL_FRAMES;
         let r = self.enter(func, args).and_then(|s| self.run(s));
         self.stack.clear();
         self.env.clear();
@@ -650,8 +833,19 @@ impl<'p, 'h> Machine<'p, 'h> {
             let r = match step {
                 Step::Eval(e) => {
                     self.stats.steps += 1;
-                    if self.stack.len() > MAX_EVAL_FRAMES {
-                        return Err(self.call_too_deep());
+                    let len = self.stack.len();
+                    if len > self.depth_limit {
+                        // v0.4-rc3 (Fable High): only real nesting counts. A
+                        // frame waiting to wrap a constructor around a
+                        // recursive call's result (`Cons(n, g(n - 1))`, tail
+                        // recursion modulo cons, a loop on native) does not.
+                        let deep = self.stack.iter().filter(|f| !is_trmc_frame(f)).count();
+                        if deep > MAX_EVAL_FRAMES {
+                            return Err(self.call_too_deep());
+                        }
+                        self.depth_limit = len + (MAX_EVAL_FRAMES - deep).max(len / 4);
+                    } else if self.depth_limit > MAX_EVAL_FRAMES && len < MAX_EVAL_FRAMES / 2 {
+                        self.depth_limit = MAX_EVAL_FRAMES;
                     }
                     let r = self.eval(e);
                     if let Some(g) = self.uninit_read.take() {
@@ -915,6 +1109,12 @@ impl<'p, 'h> Machine<'p, 'h> {
         if f.captures.len() + f.params.len() != args.len() {
             return Err(self.internal(format!("`{}` expects {} arguments, got {}", f.name, f.captures.len() + f.params.len(), args.len())));
         }
+        if !self.law_fns.is_empty() {
+            if let Some(&(_, k)) = self.law_fns.iter().find(|(g, _)| *g == func) {
+                self.stats.calls += 1;
+                return self.law_intrinsic(k, args);
+            }
+        }
         let mut env = vec![Value::Poison; f.num_locals as usize];
         for ((l, _), v) in f.captures.iter().chain(&f.params).zip(args) {
             if let Some(slot) = env.get_mut(l.index()) {
@@ -1081,7 +1281,8 @@ impl<'p, 'h> Machine<'p, 'h> {
             IrRhs::MakeClosure { func, captures } => {
                 self.stats.allocs += 1;
                 let captures = self.args(captures, mv);
-                Value::Closure(Rc::new(ClosureValue { func: *func, captures }))
+                let class = self.class_of(*func);
+                Value::Closure(Rc::new(ClosureValue { func: *func, captures, class }))
             }
             IrRhs::Builtin { op, args, .. } => self.builtin(*op, args, mv)?,
             IrRhs::ContractCheck { kind, cond, message, source, blame, proved, .. } => match self.atom(cond) {

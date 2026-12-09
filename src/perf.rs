@@ -191,15 +191,22 @@ fn each_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
 }
 
 /// Does evaluating `value` keep a second handle on the collection `x`:
-/// `x` itself, a tuple, array or constructor holding it, or a closure that
-/// captures it?
+/// `x` itself, a tuple, array, record, struct or constructor holding it, a
+/// closure that captures it, or an `if`/`match`/block whose result can be
+/// one of those (Fable rc2: struct fields and `if`/`match` bindings were
+/// missed).
 fn holds(value: &Expr, x: &str) -> bool {
-    let direct = |e: &Expr| var_name(e) == Some(x);
+    let tail = |b: &Block| b.tail.as_ref().is_some_and(|t| holds(t, x));
     match &value.kind {
-        _ if direct(value) => true,
-        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().any(direct),
-        ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Ctor(_)) => args.iter().any(direct),
+        _ if var_name(value) == Some(x) => true,
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().any(|e| holds(e, x)),
+        ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Ctor(_)) => args.iter().any(|e| holds(e, x)),
+        ExprKind::Record(fs) => fs.iter().any(|f| holds(&f.value, x)),
+        ExprKind::StructLit { base, fields, .. } => base.as_ref().is_some_and(|b| holds(b, x)) || fields.iter().any(|f| holds(&f.value, x)),
         ExprKind::Lambda(..) => first_use(value, x).is_some(),
+        ExprKind::If(_, then, els) => tail(then) || els.as_ref().is_some_and(|e| holds(e, x)),
+        ExprKind::Match(_, arms) => arms.iter().any(|a| holds(&a.body, x)),
+        ExprKind::Block(b) => tail(b),
         _ => false,
     }
 }
@@ -229,21 +236,49 @@ fn stored_elsewhere(value: &Expr, x: &str) -> Option<Span> {
 /// stored in another collection) anywhere in the loop. An alias that is
 /// dead before the update, or created after it, costs nothing.
 fn copy_forcing_alias(stmts: &[&Stmt], uses: &[(String, usize)], x: &str, update: Span) -> Option<Span> {
-    let used_after = |names: &[String]| uses.iter().any(|(n, at)| *at >= update.end && names.contains(n));
+    // A later `let`/`var` of the same name shadows the alias from there on.
+    let rebound = |name: &str, after: usize| {
+        stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Let { pat, span, .. } if span.start > after && pat_binds(pat, name) => Some(span.end),
+                Stmt::Var { name: n, span, .. } if span.start > after && n == name => Some(span.end),
+                _ => None,
+            })
+            .min()
+            .unwrap_or(usize::MAX)
+    };
+    let used_after_from = |names: &[String], from: usize| {
+        uses.iter().any(|(n, at)| *at >= update.end && names.contains(n) && *at < rebound(n, from))
+    };
+    // Variables declared inside the iteration die with it, so assigning
+    // one an alias only matters while it is still read after the update
+    // (Astra rc2 #12: `scratch = xs` after `xs[0] = i`).
+    let locals: BTreeSet<&str> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Var { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     for s in stmts {
         match s {
             Stmt::Let { pat, value, span, .. } if span.start < update.start && holds(value, x) => {
                 let names: Vec<String> = pat.binders().into_iter().map(|(_, n)| n).collect();
-                if used_after(&names) {
+                if used_after_from(&names, span.start) {
                     return Some(value.span);
                 }
             }
             Stmt::Var { name, value, span, .. } if span.start < update.start && holds(value, x) => {
-                if used_after(std::slice::from_ref(name)) {
+                if used_after_from(std::slice::from_ref(name), span.start) {
                     return Some(value.span);
                 }
             }
-            Stmt::Assign { target, value, .. } if target.name != x && holds(value, x) => return Some(value.span),
+            Stmt::Assign { target, value, span, .. } if target.name != x && holds(value, x) => {
+                if !locals.contains(target.name.as_str()) || (span.start < update.start && used_after_from(std::slice::from_ref(&target.name), span.start)) {
+                    return Some(value.span);
+                }
+            }
             _ => {}
         }
         let value = match s {

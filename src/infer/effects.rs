@@ -465,6 +465,15 @@ impl<'r> Infer<'r> {
         if collect {
             self.collect(row, span);
         }
+        // Hidden default-value functions are named for the user, never as
+        // `$default:owner.param` (Fable rc2 low).
+        let callee = match what.strip_prefix(crate::resolve::DEFAULT_PREFIX) {
+            Some(owner) => match owner.rsplit_once('.') {
+                Some((f, p)) => format!("the default value of `{p}` in `{f}`"),
+                None => format!("the default value of `{owner}`"),
+            },
+            None => format!("`{what}`"),
+        };
         let amb = self.ambient.clone();
         let mut missing = self.weaken(row, &amb, span, call);
         if missing.is_empty() {
@@ -500,8 +509,12 @@ impl<'r> Infer<'r> {
                 Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
                 _ => "this code must terminate".to_string(),
             };
-            let msg = format!("{}, but it calls `{}`, which might not terminate.", who, what);
-            self.error("E_DIVERGENCE", span, msg).hint = Some(format!("Declare `{}` as `total fn` (D1 must then prove it terminates), or let the caller diverge.", what));
+            let msg = format!("{}, but it calls {}, which might not terminate.", who, callee);
+            self.error("E_DIVERGENCE", span, msg).hint = Some(match what.strip_prefix(crate::resolve::DEFAULT_PREFIX) {
+                // A hidden default-value function has no declaration to mark.
+                Some(_) => "Make that default value terminate (call only `total fn`s from it), or let the caller diverge.".to_string(),
+                None => format!("Declare `{}` as `total fn` (D1 must then prove it terminates), or let the caller diverge.", what),
+            });
             return;
         }
         match ctx {
@@ -510,12 +523,12 @@ impl<'r> Infer<'r> {
             // no signature in the source).
             Some(EffCtx::Fn { name, .. }) if name.starts_with(crate::resolve::DEFAULT_PREFIX) => {
                 let owner = &name[crate::resolve::DEFAULT_PREFIX.len()..];
-                let msg = format!("A default value must be pure, but the default of `{}` calls `{}`, which needs {} (it {}).", owner, what, list, why);
+                let msg = format!("A default value must be pure, but the default of `{}` calls {}, which needs {} (it {}).", owner, callee, list, why);
                 self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Compute the value in the function body instead, or have callers pass it explicitly.".into());
             }
             Some(EffCtx::Fn { name, ret_end, row: declared, local }) => {
                 let kind = if declared.is_some() { "only allows the effects it declares" } else { "is declared pure (`-> T` with no `!` means no effects)" };
-                let msg = format!("`{}` {}, but it calls `{}`, which needs {} (it {}).", name, kind, what, list, why);
+                let msg = format!("`{}` {}, but it calls {}, which needs {} (it {}).", name, kind, callee, list, why);
                 let repair = if local { None } else { self.row_repair(ret_end, declared.as_ref(), &missing) };
                 let hint = format!("Handle {} inside `{}`, or add {} to its signature (`! {{{}}}`).", list, name, list, missing.join(", "));
                 let d = self.error("E_UNHANDLED_EFFECT", span, msg);
@@ -525,15 +538,15 @@ impl<'r> Infer<'r> {
                 }
             }
             Some(EffCtx::Contract(k)) => {
-                let msg = format!("Contracts must be pure, but this `{}` calls `{}`, which needs {} (it {}).", k.as_str(), what, list, why);
+                let msg = format!("Contracts must be pure, but this `{}` calls {}, which needs {} (it {}).", k.as_str(), callee, list, why);
                 self.error("E_IMPURE_CONTRACT", span, msg).hint = Some("Contracts are checked (or erased) without running effects. Compute the value with a pure function instead.".into());
             }
             Some(EffCtx::Assert) => {
-                let msg = format!("Assertions must be pure, but this `assert` calls `{}`, which needs {} (it {}).", what, list, why);
+                let msg = format!("Assertions must be pure, but this `assert` calls {}, which needs {} (it {}).", callee, list, why);
                 self.error("E_IMPURE_CONTRACT", span, msg).hint = Some("Compute the value first (`let ok = ...;`) and then `assert ok`.".into());
             }
             Some(EffCtx::Test(n)) => {
-                let msg = format!("Tests must be hermetic, but test \"{}\" calls `{}`, which needs {} (it {}).", n, what, list, why);
+                let msg = format!("Tests must be hermetic, but test \"{}\" calls {}, which needs {} (it {}).", n, callee, list, why);
                 let hint = if missing.iter().any(|m| m == "Rand") {
                     "Wrap the random part in `seeded(42, fn() { ... })` (or `with seeded(42);`) to make it deterministic.".to_string()
                 } else {
@@ -542,15 +555,15 @@ impl<'r> Infer<'r> {
                 self.error("E_NONHERMETIC_TEST", span, msg).hint = Some(hint);
             }
             Some(EffCtx::Prop(n)) => {
-                let msg = format!("Properties must be hermetic, but test \"{}\" calls `{}`, which needs {}.", n, what, list);
+                let msg = format!("Properties must be hermetic, but test \"{}\" calls {}, which needs {}.", n, callee, list);
                 self.error("E_NONHERMETIC_TEST", span, msg).hint = Some("Handle the effect inside the property.".into());
             }
             Some(EffCtx::Let(n)) => {
-                let msg = format!("Top-level constants must be pure, but `{}` calls `{}`, which needs {}.", n, what, list);
+                let msg = format!("Top-level constants must be pure, but `{}` calls {}, which needs {}.", n, callee, list);
                 self.error("E_IMPURE_CONSTANT", span, msg).hint = Some("Make it a function instead: `fn name() { ... }`.".into());
             }
             Some(EffCtx::Lambda) | None => {
-                let msg = format!("This code calls `{}`, which needs {}, but the surrounding function value may only use {}.", what, list, self.show_row(&amb));
+                let msg = format!("This code calls {}, which needs {}, but the surrounding function value may only use {}.", callee, list, self.show_row(&amb));
                 self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Pass this function somewhere that allows the effect, or handle it inside.".into());
             }
         }

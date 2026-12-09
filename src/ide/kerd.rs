@@ -71,7 +71,159 @@ struct Entry {
     // Ker's contract prover inspects callees' bodies, not just signatures.
     body_sensitive: bool,
     /// Hole synthesis for this revision, computed on first request.
-    holes: std::cell::OnceCell<Vec<HoleCandidates>>,
+    /// Validated synthesis per hole span, computed on first request.
+    holes: std::cell::RefCell<BTreeMap<(usize, usize), HoleCandidates>>,
+    /// Disk inputs this check read, with the stamp each had: an unopened
+    /// module file (`f:<path>`) or a dependency package tree (`t:<dir>`).
+    /// A changed stamp invalidates the entry (Fable N6).
+    disk: BTreeMap<String, String>,
+    /// The package (`ker.toml`) the document belongs to, if any.
+    package: Option<PkgRoot>,
+}
+
+/// The package root of a document under its `src/` or `tests/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PkgRoot {
+    dir: std::path::PathBuf,
+    /// The document URI's prefix naming `dir`, so module URIs keep the
+    /// client's spelling of the directory.
+    uri_prefix: String,
+    name: String,
+}
+
+impl PkgRoot {
+    /// The URI of the package's own module `path` (`use name::a::b`).
+    fn module_uri(&self, path: &[String]) -> Option<String> {
+        if path.first()? != &self.name {
+            return None;
+        }
+        let rel = if path.len() == 1 { "src/lib.ker".to_string() } else { format!("src/{}.ker", path[1..].join("/")) };
+        Some(format!("{}/{}", self.uri_prefix, rel))
+    }
+}
+
+/// The content stamp of a disk input key (see [`Entry::disk`]).
+fn disk_stamp(key: &str) -> String {
+    if let Some(p) = key.strip_prefix("f:") {
+        return std::fs::read(p).map(|b| crate::sha256::sha256_hex(&b)).unwrap_or_else(|_| "-".into());
+    }
+    if let Some(d) = key.strip_prefix("t:") {
+        return crate::pkg::lock::compute_tree_digest(std::path::Path::new(d)).unwrap_or_else(|_| "-".into());
+    }
+    String::new()
+}
+
+/// The package a `file:` document belongs to: the nearest enclosing
+/// directory with a `ker.toml`, when the document lies under its `src/`
+/// or `tests/`.
+fn package_root(uri: &str) -> Option<PkgRoot> {
+    let local = file_path(uri)?;
+    let path = std::path::Path::new(&local);
+    let mut depth = 1;
+    let mut top = std::ffi::OsString::new();
+    let mut dir = path.parent()?;
+    while !dir.join(crate::pkg::manifest::MANIFEST_FILE).is_file() {
+        top = dir.file_name()?.to_os_string();
+        depth += 1;
+        dir = dir.parent()?;
+    }
+    if depth < 2 || !(top == "src" || top == "tests") {
+        return None;
+    }
+    let mut prefix = uri;
+    for _ in 0..depth {
+        prefix = prefix.rsplit_once('/')?.0;
+    }
+    let text = std::fs::read_to_string(dir.join(crate::pkg::manifest::MANIFEST_FILE)).ok()?;
+    let name = crate::pkg::manifest::parse_manifest(&text).ok()?.name;
+    Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix.to_string(), name })
+}
+
+/// Dependencies of a package-mode document: each dependency compiled to
+/// its `.kiface` as `ker check` does, the root's `ker.caps` enforced, and
+/// failures kept as diagnostics rather than aborting the check.
+struct PkgSetup {
+    deps: BTreeMap<String, crate::pkg::kiface::Kiface>,
+    errors: Vec<crate::pkg::PkgError>,
+    inputs: Vec<String>,
+}
+
+fn package_setup(root: &PkgRoot) -> PkgSetup {
+    use crate::pkg::kiface::BuildCoordinator;
+    use crate::pkg::{caps, lock};
+    let mut out = PkgSetup { deps: BTreeMap::new(), errors: vec![], inputs: vec![] };
+    for f in [crate::pkg::manifest::MANIFEST_FILE, caps::CAPS_FILE, lock::LOCK_FILE] {
+        out.inputs.push(format!("f:{}", root.dir.join(f).display()));
+    }
+    let graph = match lock::resolve_workspace(&root.dir, &lock::ResolveOptions::default()) {
+        Ok(g) => g,
+        Err(e) => {
+            out.errors.push(e);
+            return out;
+        }
+    };
+    let rootp = &graph.packages[&graph.root];
+    if rootp.dir.join(lock::LOCK_FILE).is_file() {
+        if let Err(e) = lock::Lockfile::load(&rootp.dir).and_then(|l| graph.verify_against_lock(&l)) {
+            out.errors.push(e);
+        }
+    }
+    let target = std::env::var("KER_TARGET_DIR")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.dir.join("target"));
+    let mut coord = BuildCoordinator::new(&target);
+    let mut built = BTreeMap::new();
+    for name in graph.order.iter().filter(|n| **n != graph.root) {
+        out.inputs.push(format!("t:{}", graph.packages[name].dir.display()));
+        let deps = BuildCoordinator::deps_ifaces(&graph, name, &built);
+        match coord.compile_package_if_stale(&graph, name, &deps) {
+            Ok(b) => {
+                built.insert(name.clone(), b.kiface);
+            }
+            Err(e) => out.errors.push(e),
+        }
+    }
+    let grants = if rootp.dir.join(caps::CAPS_FILE).is_file() { caps::CapsFile::load(&rootp.dir) } else { Ok(caps::CapsFile::default()) };
+    match grants {
+        Ok(grants) => {
+            for name in graph.transitive_deps(&graph.root) {
+                let (Some(k), Some(p)) = (built.get(&name), graph.packages.get(&name)) else { continue };
+                let required = k.required_capabilities();
+                if !required.is_empty() {
+                    if let Err(e) = grants.check_required(&name, &p.digest, &required) {
+                        out.errors.push(e);
+                    }
+                }
+            }
+        }
+        Err(e) => out.errors.push(e),
+    }
+    out.deps = BuildCoordinator::deps_ifaces(&graph, &graph.root, &built);
+    out
+}
+
+/// The module an import names, as [`KerdDb::recheck`] resolves it.
+fn resolve_import(files: &BTreeMap<String, String>, root: &str, pkg: Option<&PkgRoot>, path: &[String]) -> Option<String> {
+    let Some(pkg) = pkg else {
+        return resolve_uri(files, root, path);
+    };
+    let uri = pkg.module_uri(path)?;
+    (files.contains_key(&uri) || file_path(&uri).is_some_and(|p| std::path::Path::new(&p).is_file())).then_some(uri)
+}
+
+/// A loader over a check's own sources by module path, for rechecking an
+/// edited entry against exactly the modules it loaded.
+pub(crate) fn sources_loader(c: &Checked) -> impl Fn(&[String]) -> Option<(String, String)> {
+    let files: Vec<(Vec<String>, String, String)> = c
+        .sources
+        .files()
+        .iter()
+        .filter(|f| f.id != c.entry && f.name != driver::PRELUDE_NAME)
+        .map(|f| (f.module.clone(), f.name.clone(), f.text.clone()))
+        .collect();
+    move |path: &[String]| files.iter().find(|(m, _, _)| m == path).map(|(_, n, t)| (n.clone(), t.clone()))
 }
 
 #[derive(Default)]
@@ -149,6 +301,10 @@ impl KerdDb {
     pub fn text(&self, uri: &str) -> Option<&str> {
         self.files.get(uri).map(String::as_str)
     }
+    /// The on-disk text of an unopened `file:` module, as a check reads it.
+    pub fn disk_text(&self, uri: &str) -> Option<String> {
+        std::fs::read_to_string(file_path(uri)?).ok()
+    }
     pub fn uris(&self) -> impl Iterator<Item = &str> {
         self.files.keys().map(String::as_str)
     }
@@ -161,25 +317,68 @@ impl KerdDb {
             return self.entries.remove(uri).is_some();
         };
         let mut imports = BTreeMap::new();
+        let mut disk = BTreeMap::new();
+        let package = package_root(uri);
+        let setup = package.as_ref().map(package_setup);
         // The driver owns all AST node IDs for this compilation.
         let front = {
             let imports = std::cell::RefCell::new(&mut imports);
-            driver::load(uri, text, &|path| {
-                let target = resolve_uri(&self.files, uri, path);
-                imports.borrow_mut().insert(path.to_vec(), target.clone());
-                target.and_then(|n| {
-                    let text = match self.files.get(&n) {
-                        Some(t) => t.clone(),
-                        None => std::fs::read_to_string(file_path(&n)?).ok()?,
-                    };
-                    Some((n, text))
-                })
-            })
+            let disk = std::cell::RefCell::new(&mut disk);
+            let files = &self.files;
+            // An open buffer, else the file on disk, whose stamp is kept.
+            let read = |n: String| -> Option<(String, String)> {
+                let text = match files.get(&n) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let p = file_path(&n)?;
+                        let t = std::fs::read_to_string(&p).ok()?;
+                        disk.borrow_mut().insert(format!("f:{p}"), crate::sha256::sha256_hex(t.as_bytes()));
+                        t
+                    }
+                };
+                Some((n, text))
+            };
+            match (&package, &setup) {
+                // Package mode (Fable rc2 "LSP in package mode"): the
+                // package's own modules by URI, dependencies from their
+                // compiled `.kiface` templates, as `ker check` loads them.
+                (Some(pkg), Some(setup)) => driver::load(uri, text, &|path| {
+                    if path.first() == Some(&pkg.name) {
+                        let target = resolve_import(files, uri, Some(pkg), path);
+                        imports.borrow_mut().insert(path.to_vec(), target.clone());
+                        return target.and_then(&read);
+                    }
+                    let k = setup.deps.get(path.first()?)?;
+                    let module = path.join("::");
+                    let t = k.template(&module)?;
+                    Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
+                }),
+                _ => driver::load(uri, text, &|path| {
+                    let target = resolve_uri(files, uri, path);
+                    imports.borrow_mut().insert(path.to_vec(), target.clone());
+                    target.and_then(&read)
+                }),
+            }
         };
-        let mut checked = driver::check(front);
+        // The IDE never shows the frontend's own hole candidates (it runs
+        // its own validated search), so skip computing them.
+        let mut checked = holes::quietly(|| driver::check(front));
         // The batch `check` also reports `@tco` calls the backend cannot
         // turn into jumps (Fable F-H2).
         driver::check_tco_backend(&mut checked);
+        if let Some(setup) = setup {
+            for e in &setup.errors {
+                let mut message = e.message.clone();
+                if let Some(file) = &e.file {
+                    message = format!("{message} ({file})");
+                }
+                checked.diagnostics.push(Diagnostic::error(e.code, checked.entry, Span::new(0, 0), message));
+            }
+            for key in setup.inputs {
+                let stamp = disk_stamp(&key);
+                disk.insert(key, stamp);
+            }
+        }
         let module = checked.resolved.entry_module();
         let m = &checked.resolved.modules[module];
         let source = checked.sources.get(checked.entry);
@@ -288,13 +487,31 @@ impl KerdDb {
                 imports,
                 dependencies,
                 body_sensitive,
-                holes: std::cell::OnceCell::new(),
+                holes: Default::default(),
+                disk,
+                package,
             },
         );
         changed
     }
 
+    /// Mark entries whose disk inputs changed since their check.
+    fn rescan_disk(&mut self) {
+        let mut stamps: HashMap<&str, String> = HashMap::new();
+        let mut stale = Vec::new();
+        for (uri, e) in &self.entries {
+            if e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| disk_stamp(k)) != old) {
+                stale.push(uri.clone());
+            }
+        }
+        if !stale.is_empty() {
+            self.stats.revision += 1;
+            self.dirty.extend(stale);
+        }
+    }
+
     fn refresh(&mut self) {
+        self.rescan_disk();
         let dirty = std::mem::take(&mut self.dirty);
         if dirty.is_empty() {
             return;
@@ -322,7 +539,7 @@ impl KerdDb {
                         }) || entry
                             .imports
                             .iter()
-                            .any(|(path, old)| resolve_uri(&self.files, uri, path) != *old))
+                            .any(|(path, old)| resolve_import(&self.files, uri, entry.package.as_ref(), path) != *old))
                 })
                 .map(|(uri, _)| uri.clone())
                 .collect();
@@ -400,7 +617,44 @@ impl KerdDb {
         let Some(e) = self.query(uri) else {
             return vec![];
         };
-        e.holes.get_or_init(|| holes::synthesize_all(&e.checked, &e.nodes)).clone()
+        let c = &e.checked;
+        let spans: Vec<Span> = c.holes().iter().filter(|h| h.source == c.entry).map(|h| h.span).collect();
+        if spans.iter().any(|s| !e.holes.borrow().contains_key(&(s.start, s.end))) {
+            let mut cache = e.holes.borrow_mut();
+            for h in holes::synthesize_all(c, &e.nodes) {
+                cache.insert((h.span.start, h.span.end), h);
+            }
+        }
+        let cache = e.holes.borrow();
+        spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect()
+    }
+
+    /// The holes intersecting the byte range `lo..=hi`, synthesizing and
+    /// validating only those not yet cached (Astra M11).
+    pub fn holes_in(&mut self, uri: &str, lo: usize, hi: usize) -> Vec<HoleCandidates> {
+        let Some(e) = self.query(uri) else {
+            return vec![];
+        };
+        let c = &e.checked;
+        let spans: Vec<Span> = c
+            .holes()
+            .iter()
+            .filter(|h| h.source == c.entry && h.span.end >= lo && h.span.start <= hi)
+            .map(|h| h.span)
+            .collect();
+        let missing: Vec<&crate::diag::HoleGoal> = c
+            .holes()
+            .iter()
+            .filter(|h| spans.contains(&h.span) && !e.holes.borrow().contains_key(&(h.span.start, h.span.end)))
+            .collect();
+        if !missing.is_empty() {
+            let mut cache = e.holes.borrow_mut();
+            for h in holes::synthesize_these(c, &e.nodes, &missing) {
+                cache.insert((h.span.start, h.span.end), h);
+            }
+        }
+        let cache = e.holes.borrow();
+        spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect()
     }
 
     pub fn hover(&mut self, uri: &str, line: usize, col: usize) -> Option<Hover> {
@@ -845,7 +1099,7 @@ impl Nodes {
         }
         self.block(&f.body);
     }
-    fn item(&mut self, item: &Item) {
+    pub(crate) fn item(&mut self, item: &Item) {
         match &item.kind {
             ItemKind::Fn(f) => self.function(f),
             ItemKind::Let(l) => self.expr(&l.value),

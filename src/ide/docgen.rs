@@ -183,12 +183,26 @@ fn fence_of(line: &str) -> Option<(char, usize, &str)> {
 /// instead of silently testing nothing (Fable F-H1).
 pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = (usize, &'a str)>) -> Vec<DocTest> {
     let mut out = Vec::new();
-    // (fence char, run length, mode, opening line, source)
-    let mut open: Option<(char, usize, Option<DocTestMode>, usize, String)> = None;
+    // (fence char, run length, mode, opening line, source, quote depth)
+    let mut open: Option<(char, usize, Option<DocTestMode>, usize, String, usize)> = None;
     let mut index = 0;
-    for (line_no, text) in lines {
+    for (line_no, raw) in lines {
+        // A fence inside a blockquote (a `> ` line opening a `ker` fence) is a code block too
+        // (Fable rc2: it was neither run nor counted).
+        let (depth, text) = unquote(raw);
+        if let Some((_, _, mode, start, src, d)) = &mut open {
+            // Leaving the blockquote that holds a fence ends it (CommonMark).
+            if depth < *d {
+                if let Some(mode) = *mode {
+                    out.push(DocTest { file: file.into(), item: item.into(), block_index: index, line: *start, source: std::mem::take(src), mode });
+                    index += 1;
+                }
+                open = None;
+            }
+        }
         match &mut open {
-            Some((ch, n, mode, start, src)) => {
+            Some((ch, n, mode, start, src, d)) => {
+                let text = if depth > *d { requote(raw, *d) } else { text };
                 let closes = fence_of(text).is_some_and(|(c, m, info)| c == *ch && m >= *n && info.trim().is_empty());
                 if closes {
                     if let Some(mode) = *mode {
@@ -203,12 +217,12 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
             }
             None => {
                 if let Some((ch, n, info)) = fence_of(text) {
-                    open = Some((ch, n, fence_mode(info), line_no, String::new()));
+                    open = Some((ch, n, fence_mode(info), line_no, String::new(), depth));
                 }
             }
         }
     }
-    if let Some((ch, n, _, start, _)) = open {
+    if let Some((ch, n, _, start, _, _)) = open {
         let fence: String = std::iter::repeat_n(ch, n).collect();
         out.push(DocTest {
             file: file.into(),
@@ -220,6 +234,33 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
         });
     }
     out
+}
+
+/// A line's blockquote depth and its text inside the quotes: each marker is
+/// up to three spaces, `>`, and one optional space (CommonMark).
+fn unquote(line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    let mut rest = line;
+    loop {
+        let indent = rest.len() - rest.trim_start_matches(' ').len();
+        if indent > 3 || !rest[indent..].starts_with('>') {
+            return (depth, rest);
+        }
+        rest = &rest[indent + 1..];
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+        depth += 1;
+    }
+}
+
+/// `line` with only its first `depth` blockquote markers removed.
+fn requote(line: &str, depth: usize) -> &str {
+    let mut rest = line;
+    for _ in 0..depth {
+        let indent = rest.len() - rest.trim_start_matches(' ').len();
+        rest = &rest[indent + 1..];
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    rest
 }
 
 /// The fenced Ker examples of a Markdown file as doctests (see
@@ -279,6 +320,24 @@ pub(crate) fn item_signature(
     }
 }
 
+/// Where each declaration and member starts, with its qualified name.
+fn member_starts(items: &[Item]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for item in items {
+        let owner = item.kind.name();
+        out.push((item.span.start, owner.clone()));
+        match &item.kind {
+            ItemKind::Trait(t) => out.extend(t.methods.iter().map(|o| (o.span.start, format!("{owner}::{}", o.name)))),
+            ItemKind::Effect(e) => out.extend(e.ops.iter().map(|o| (o.span.start, format!("{owner}::{}", o.name)))),
+            ItemKind::Type(t) => out.extend(t.variants.iter().map(|v| (v.span.start, format!("{owner}::{}", v.name)))),
+            ItemKind::Struct(s) => out.extend(s.fields.iter().map(|f| (f.name_span.start, format!("{owner}::{}", f.name)))),
+            ItemKind::Impl(i) => out.extend(i.methods.iter().map(|f| (f.span.start, format!("{owner}::{}", f.name)))),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn extract_module(c: &Checked, module: usize) -> DocModule {
     let m = &c.resolved.modules[module];
     let file = c.sources.get(m.source);
@@ -297,8 +356,10 @@ pub fn extract_module(c: &Checked, module: usize) -> DocModule {
     let mut doctests = Vec::new();
     scan_tests(file, "<module>", &module_comments, &mut doctests);
     let mut items = Vec::new();
+    let mut scanned = std::collections::HashSet::new();
     for item in &m.ast.items {
         let comments = attached(file, &m.comments, item.span.start);
+        scanned.extend(comments.iter().map(|c| c.span.start));
         let name = item.kind.name();
         scan_tests(file, &name, &comments, &mut doctests);
         if let Some((kind, vis, span)) = item_info(item) {
@@ -314,6 +375,30 @@ pub fn extract_module(c: &Checked, module: usize) -> DocModule {
             }
         }
     }
+    // Doc comments on members (trait methods, struct fields, constructors,
+    // effect ops, impl methods) hold examples too (Fable rc2: they were
+    // neither run nor counted). Each contiguous run of `///` lines not
+    // attached to an item is named after the declaration that follows it.
+    let members = member_starts(&m.ast.items);
+    let mut run: Vec<&Comment> = Vec::new();
+    let flush = |run: &mut Vec<&Comment>, doctests: &mut Vec<DocTest>| {
+        if let Some(last) = run.last() {
+            let end = last.span.end;
+            let name = members.iter().filter(|(s, _)| *s >= end).min_by_key(|(s, _)| *s).map(|(_, n)| n.as_str()).unwrap_or("<module>");
+            scan_tests(file, name, run, doctests);
+        }
+        run.clear();
+    };
+    for c in m.comments.iter().filter(|c| c.doc && c.text.starts_with("///") && !scanned.contains(&c.span.start)) {
+        if let Some(last) = run.last() {
+            let gap = file.slice(Span::new(last.span.end, c.span.start));
+            if !gap.chars().all(char::is_whitespace) || gap.bytes().filter(|b| *b == b'\n').count() != 1 {
+                flush(&mut run, &mut doctests);
+            }
+        }
+        run.push(c);
+    }
+    flush(&mut run, &mut doctests);
     items.sort_by(|a, b| (&a.name, &a.kind, a.span).cmp(&(&b.name, &b.kind, b.span)));
     doctests.sort_by_key(|d| d.line);
     DocModule {
@@ -480,13 +565,17 @@ pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTes
             } else {
                 test.source.clone()
             };
-            let checked = driver::check_with(
+            let mut checked = driver::check_with(
                 driver::load(&name, &text, loader),
                 driver::CheckOptions {
                     strict: true,
                     ..Default::default()
                 },
             );
+            // `ker check` also reports `@tco` calls the backend cannot turn
+            // into jumps, so a `compile_fail` example relying on that fails
+            // to compile here too (Astra rc2 #10).
+            driver::check_tco_backend(&mut checked);
             if test.mode == DocTestMode::CompileFail {
                 return if checked.ok() {
                     result(DocTestStatus::Fail, "expected compilation failure".into())

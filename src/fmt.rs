@@ -1281,7 +1281,17 @@ impl<'a> Printer<'a> {
                 self.w(h);
             }
             ExprKind::Call(f, args) => {
-                self.expr(f, 9);
+                // `(c.f)(x)` calls the function stored in field `f`, while
+                // `c.f(x)` is a method call; the parenthesized field's span
+                // covers its parentheses (Fable rc2 polish).
+                match &f.kind {
+                    ExprKind::Field(_, _, name) if f.span.end > name.end => {
+                        self.w("(");
+                        self.expr(f, 0);
+                        self.w(")");
+                    }
+                    _ => self.expr(f, 9),
+                }
                 self.w("(");
                 self.expr_list(args);
                 self.w(")");

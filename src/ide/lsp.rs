@@ -27,6 +27,16 @@ pub fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<String>, Str
 /// line, and a body that cannot be used (too large, not UTF-8) is consumed,
 /// so the stream stays in sync after a recoverable error (Fable F-L6).
 pub fn read_lsp_frame(reader: &mut impl BufRead) -> Result<Option<String>, TransportError> {
+    read_lsp_frame_noting(reader, &mut Vec::new())
+}
+
+/// [`read_lsp_frame`], resynchronising on stray bytes: a header line with
+/// junk before `Content-Length:` (such as the unterminated body of a
+/// message that had no `Content-Length`) and lines that are not headers are
+/// skipped and described in `skipped`, and the frame after them is still
+/// read (Fable rc2: one header block without `Content-Length` used to
+/// desynchronise the stream for good).
+pub fn read_lsp_frame_noting(reader: &mut impl BufRead, skipped: &mut Vec<String>) -> Result<Option<String>, TransportError> {
     let fatal = |message: String| TransportError { message, fatal: true };
     let mut length: Option<usize> = None;
     let mut problem: Option<String> = None;
@@ -48,22 +58,35 @@ pub fn read_lsp_frame(reader: &mut impl BufRead) -> Result<Option<String>, Trans
             // An over-long line: keep consuming it.
             continue;
         }
-        let Ok(line) = std::str::from_utf8(&line) else {
-            problem.get_or_insert_with(|| "LSP header is not UTF-8".into());
-            continue;
-        };
-        let Some(line) = line.strip_suffix("\r\n") else {
-            problem.get_or_insert_with(|| "invalid LSP header line ending".into());
-            if line.trim().is_empty() {
-                break;
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let line = match line.strip_suffix("\r\n") {
+            Some(l) => l,
+            None => {
+                let l = line.strip_suffix('\n').unwrap_or(&line);
+                if l.trim().is_empty() {
+                    if length.is_none() {
+                        problem.get_or_insert_with(|| "invalid LSP header line ending".into());
+                    }
+                    break;
+                }
+                skipped.push("invalid LSP header line ending".into());
+                l
             }
-            continue;
         };
         if line.is_empty() {
             break;
         }
+        // Resynchronise on a `Content-Length` header after stray bytes.
+        let at = line.to_ascii_lowercase().rfind("content-length:");
+        let line = match at {
+            Some(i) if i > 0 => {
+                skipped.push(format!("skipped {} stray bytes before an LSP header", i));
+                &line[i..]
+            }
+            _ => line,
+        };
         let Some((key, value)) = line.split_once(':') else {
-            problem.get_or_insert_with(|| "malformed LSP header".into());
+            skipped.push("malformed LSP header".into());
             continue;
         };
         if key.eq_ignore_ascii_case("Content-Length") {
@@ -77,6 +100,8 @@ pub fn read_lsp_frame(reader: &mut impl BufRead) -> Result<Option<String>, Trans
                     problem.get_or_insert_with(|| "invalid Content-Length".into());
                 }
             }
+        } else if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            skipped.push("malformed LSP header".into());
         }
     }
     let recoverable = |message: String| TransportError { message, fatal: false };
@@ -175,7 +200,10 @@ fn capabilities() -> Json {
                 .with("positionEncoding", "utf-16")
                 .with(
                     "textDocumentSync",
-                    Json::obj().with("openClose", true).with("change", 2_i64),
+                    Json::obj()
+                        .with("openClose", true)
+                        .with("change", 2_i64)
+                        .with("save", Json::obj().with("includeText", false)),
                 )
                 .with("hoverProvider", true)
                 .with("definitionProvider", true)
@@ -215,7 +243,15 @@ impl LspServer {
         writer: &mut impl Write,
     ) -> Result<bool, String> {
         while !self.exited() {
-            let replies = match read_lsp_frame(reader) {
+            let mut skipped = Vec::new();
+            let read = read_lsp_frame_noting(reader, &mut skipped);
+            // Stray bytes the reader skipped to resynchronise are reported
+            // once per frame, before the frame itself is handled.
+            if let Some(first) = skipped.first() {
+                let msg = error(Json::Null, -32700, &format!("Parse error: {first}"));
+                write_lsp_message(writer, &msg.to_compact())?;
+            }
+            let replies = match read {
                 Ok(Some(body)) => self.handle_message(&body),
                 Ok(None) => break,
                 // The stream ended mid-message: stop as at end of input.
@@ -285,6 +321,10 @@ impl LspServer {
         }
         match method {
             "initialized" | "$/cancelRequest" => vec![],
+            // Unopened modules and package trees are read from disk; every
+            // refresh re-stamps them, so a save or a watched-file event only
+            // needs to republish whatever changed (Fable N6).
+            "workspace/didChangeWatchedFiles" | "textDocument/didSave" if id.is_none() => self.publish(None),
             "textDocument/didOpen" if id.is_none() => {
                 let Some(doc) = params.get("textDocument") else {
                     return vec![];
@@ -427,11 +467,16 @@ impl LspServer {
                                 .db
                                 .goto_definition(uri, line, col)
                                 .and_then(|loc| {
-                                    let target = self.db.text(&loc.uri)?;
+                                    // An unopened dependency is read from
+                                    // disk, as the check itself read it.
+                                    let target = match self.db.text(&loc.uri) {
+                                        Some(t) => t.to_owned(),
+                                        None => self.db.disk_text(&loc.uri)?,
+                                    };
                                     Some(
                                         Json::obj()
                                             .with("uri", loc.uri.clone())
-                                            .with("range", range(target, loc.span)),
+                                            .with("range", range(&target, loc.span)),
                                     )
                                 })
                                 .unwrap_or(Json::Null),
@@ -500,10 +545,7 @@ impl LspServer {
                     return fail(-32602, "Invalid range");
                 };
                 let mut actions = Vec::new();
-                for h in self.db.holes(&uri) {
-                    if h.span.end < lo || h.span.start > hi {
-                        continue;
-                    }
+                for h in self.db.holes_in(&uri, lo, hi) {
                     for cand in &h.candidates {
                         let edit = Json::obj().with("range", range(&text, h.span)).with("newText", cand.expr.as_str());
                         let changes = Json::Object(vec![(uri.clone(), Json::Array(vec![edit]))]);

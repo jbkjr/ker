@@ -54,6 +54,8 @@ pub(super) struct Sugar {
     /// (module, name) whose laws were expanded for it, checked against
     /// name resolution afterwards so no impl silently loses its laws.
     impl_traits: HashMap<(usize, Span), Option<(usize, String)>>,
+    /// Modules that already received the law harness intrinsics.
+    law_intrinsics: HashSet<usize>,
 }
 
 /// Is `name` a compiler-synthesized definition (hidden default or derived
@@ -389,83 +391,232 @@ impl ModuleMap {
     }
 }
 
-/// Every name a law binds locally: parameters, pattern, `let` and `var`
-/// binders, local `fn`s, handler state.
-#[derive(Default)]
-struct Binders(HashSet<String>);
+/// What a [`Lexical`] walk does at each free name of a law body.
+enum LexMode<'a> {
+    /// Qualify every free unqualified value, constructor and struct name
+    /// with the given [`HOME_QUAL`] path, so a law body expanded into another
+    /// module still means what it meant where the law was declared.
+    Qualify(&'a [String]),
+    /// Wrap each call of a return-polymorphic trait method (`empty()`, whose
+    /// parameters do not mention the trait's type) in an ascription to the
+    /// impl's instance type, so a law whose parameters do not fix the type
+    /// still checks at exactly that instance (Fable F-H5).
+    Ascribe { rets: &'a HashMap<String, TypeExpr>, next: &'a mut u32 },
+}
 
-impl VisitMut for Binders {
-    fn visit_pat(&mut self, p: &mut Pat) {
-        match &p.kind {
-            PatKind::Var(n) | PatKind::As(n, _) => {
-                self.0.insert(n.clone());
+/// v0.4-rc3 (Fable N5 / Astra H4): a walk over a law's body that tracks
+/// lexical scope, so a name is "bound" only where its binder is in scope
+/// (`fn(verdict: Bool) { verdict }` binds `verdict` inside that lambda
+/// only). Every other unqualified name is free and keeps the meaning it has
+/// in the law's declaring module.
+struct Lexical<'a> {
+    scope: Vec<String>,
+    mode: LexMode<'a>,
+}
+
+fn pat_names(p: &Pat) -> Vec<String> {
+    p.binders().into_iter().map(|(_, n)| n).collect()
+}
+
+fn param_names(p: &Param) -> Vec<String> {
+    let mut v = vec![p.name.clone()];
+    if let Some(q) = &p.pat {
+        v.extend(pat_names(q));
+    }
+    v
+}
+
+impl<'a> Lexical<'a> {
+    fn new(bound: impl IntoIterator<Item = String>, mode: LexMode<'a>) -> Self {
+        Lexical { scope: bound.into_iter().collect(), mode }
+    }
+
+    fn bound(&self, name: &str) -> bool {
+        self.scope.iter().any(|n| n == name)
+    }
+
+    fn path(&self, p: &mut Path) {
+        if let LexMode::Qualify(q) = &self.mode {
+            if p.qual.is_empty() && !self.bound(&p.name) {
+                p.qual = q.to_vec();
             }
-            PatKind::Record(fs, _) | PatKind::Struct(_, fs, _) => {
-                for (n, q, _) in fs {
-                    if q.is_none() {
-                        self.0.insert(n.clone());
+        }
+    }
+
+    fn block(&mut self, b: &mut Block) {
+        let mark = self.scope.len();
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Let { pat, value, .. } => {
+                    self.visit_expr(value);
+                    self.visit_pat(pat);
+                    self.scope.extend(pat_names(pat));
+                }
+                Stmt::With { pat, expr, .. } => {
+                    self.visit_expr(expr);
+                    if let Some(p) = pat {
+                        self.visit_pat(p);
+                        self.scope.extend(pat_names(p));
                     }
                 }
-            }
-            _ => {}
-        }
-        walk_pat_mut(self, p)
-    }
-
-    fn visit_fn(&mut self, f: &mut FnDecl) {
-        self.0.insert(f.name.clone());
-        self.0.extend(f.params.iter().map(|p| p.name.clone()));
-        walk_fn_mut(self, f)
-    }
-
-    fn visit_stmt(&mut self, s: &mut Stmt) {
-        if let Stmt::Var { name, .. } = s {
-            self.0.insert(name.clone());
-        }
-        walk_stmt_mut(self, s)
-    }
-
-    fn visit_expr(&mut self, e: &mut Expr) {
-        match &e.kind {
-            ExprKind::Lambda(ps, _) => self.0.extend(ps.iter().map(|p| p.name.clone())),
-            ExprKind::Handle(_, h) => {
-                if let Some((_, n, _)) = &h.state {
-                    self.0.insert(n.clone());
+                Stmt::Fn(f) => {
+                    // The name is in scope in its own body and the rest of
+                    // the block.
+                    self.scope.push(f.name.clone());
+                    let inner = self.scope.len();
+                    for p in &mut f.params {
+                        if let Some(q) = &mut p.pat {
+                            self.visit_pat(q);
+                        }
+                        self.scope.extend(param_names(p));
+                    }
+                    self.scope.push("result".to_string());
+                    for c in &mut f.contracts {
+                        self.visit_expr(&mut c.expr);
+                    }
+                    self.scope.pop();
+                    self.block(&mut f.body);
+                    self.scope.truncate(inner);
                 }
-                if let Some((_, n, _)) = &h.as_name {
-                    self.0.insert(n.clone());
+                Stmt::Expr(e) => self.visit_expr(e),
+                Stmt::Var { name, value, .. } => {
+                    self.visit_expr(value);
+                    self.scope.push(name.clone());
+                }
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &mut target.segs {
+                        if let PlaceSeg::Index(e) = seg {
+                            self.visit_expr(e);
+                        }
+                    }
+                    self.visit_expr(value);
                 }
             }
-            _ => {}
         }
-        walk_expr_mut(self, e)
+        if let Some(t) = &mut b.tail {
+            self.visit_expr(t);
+        }
+        self.scope.truncate(mark);
+    }
+
+    fn handler(&mut self, h: &mut Handler) {
+        let mark = self.scope.len();
+        if let Some((_, _, init)) = &mut h.state {
+            self.visit_expr(init);
+        }
+        if let Some((_, n, _)) = &h.state {
+            self.scope.push(n.clone());
+        }
+        if let Some((p, e)) = &mut h.ret {
+            let m = self.scope.len();
+            self.visit_pat(p);
+            self.scope.extend(pat_names(p));
+            self.visit_expr(e);
+            self.scope.truncate(m);
+        }
+        for c in &mut h.clauses {
+            let m = self.scope.len();
+            for p in &mut c.params {
+                self.visit_pat(p);
+                self.scope.extend(pat_names(p));
+            }
+            self.visit_expr(&mut c.body);
+            self.scope.truncate(m);
+        }
+        if let Some(f) = &mut h.finally {
+            self.visit_expr(&mut f.body);
+        }
+        self.scope.truncate(mark);
+    }
+
+    /// Ascribe mode: wrap `e` (already walked) if it calls a
+    /// return-polymorphic trait method by its free name.
+    fn ascribe(&mut self, e: &mut Expr) {
+        let LexMode::Ascribe { rets, next } = &mut self.mode else { return };
+        let ty = match &e.kind {
+            ExprKind::Call(f, _) => match &f.kind {
+                ExprKind::Var(p) if p.qual.is_empty() && !self.scope.iter().any(|n| *n == p.name) => rets.get(&p.name).cloned(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(t) = ty {
+            let span = e.span;
+            let inner = std::mem::replace(e, Expr { id: NodeId(0), kind: ExprKind::Unit, span });
+            let id = NodeId(**next);
+            **next += 1;
+            *e = Expr { id, kind: ExprKind::Ascribe(Box::new(inner), t), span };
+        }
     }
 }
 
-/// Qualify every free unqualified value, constructor and struct name with
-/// `qual` (a [`HOME_QUAL`] path), so a law body expanded into another
-/// module still means what it meant where the law was declared.
-struct Qualify<'a> {
-    qual: &'a [String],
-    bound: &'a HashSet<String>,
-}
-
-impl Qualify<'_> {
-    fn path(&self, p: &mut Path) {
-        if p.qual.is_empty() && !self.bound.contains(&p.name) {
-            p.qual = self.qual.to_vec();
-        }
-    }
-}
-
-impl VisitMut for Qualify<'_> {
+impl VisitMut for Lexical<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
         match &mut e.kind {
             ExprKind::Var(p) | ExprKind::Ctor(p) => self.path(p),
-            ExprKind::StructLit { path, .. } => self.path(path),
-            _ => {}
+            ExprKind::StructLit { path, base, fields } => {
+                self.path(path);
+                if let Some(b) = base {
+                    self.visit_expr(b);
+                }
+                fields.iter_mut().for_each(|f| self.visit_expr(&mut f.value));
+            }
+            ExprKind::Lambda(ps, body) => {
+                let mark = self.scope.len();
+                for p in ps.iter_mut() {
+                    if let Some(q) = &mut p.pat {
+                        self.visit_pat(q);
+                    }
+                    self.scope.extend(param_names(p));
+                }
+                self.block(body);
+                self.scope.truncate(mark);
+            }
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::If(c, t, els) => {
+                self.visit_expr(c);
+                self.block(t);
+                if let Some(x) = els {
+                    self.visit_expr(x);
+                }
+            }
+            ExprKind::While { cond, body } => {
+                self.visit_expr(cond);
+                self.block(body);
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.visit_expr(iter);
+                let mark = self.scope.len();
+                self.visit_pat(pat);
+                self.scope.extend(pat_names(pat));
+                self.block(body);
+                self.scope.truncate(mark);
+            }
+            ExprKind::Match(s, arms) => {
+                self.visit_expr(s);
+                for a in arms.iter_mut() {
+                    let mark = self.scope.len();
+                    self.visit_pat(&mut a.pat);
+                    self.scope.extend(pat_names(&a.pat));
+                    if let Some(g) = &mut a.guard {
+                        self.visit_expr(g);
+                    }
+                    self.visit_expr(&mut a.body);
+                    self.scope.truncate(mark);
+                }
+            }
+            ExprKind::Handle(body, h) => {
+                let mark = self.scope.len();
+                if let Some((_, n, _)) = &h.as_name {
+                    self.scope.push(n.clone());
+                }
+                self.visit_expr(body);
+                self.handler(h);
+                self.scope.truncate(mark);
+            }
+            _ => walk_expr_mut(self, e),
         }
-        walk_expr_mut(self, e)
+        self.ascribe(e);
     }
 
     fn visit_pat(&mut self, p: &mut Pat) {
@@ -474,6 +625,27 @@ impl VisitMut for Qualify<'_> {
             _ => {}
         }
         walk_pat_mut(self, p)
+    }
+
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        // Statements are only reached through `block`, which scopes them;
+        // a lone statement scopes nothing after it.
+        let mut b = Block { stmts: vec![std::mem::replace(s, Stmt::Expr(Expr { id: NodeId(0), kind: ExprKind::Unit, span: Span::default() }))], tail: None, span: Span::default() };
+        self.block(&mut b);
+        if let Some(x) = b.stmts.pop() {
+            *s = x;
+        }
+    }
+}
+
+/// Run a [`Lexical`] walk over a law's parts (`law params` bound).
+fn lexical_walk(bound: &[String], mode: LexMode<'_>, blocks: &mut [&mut Block], exprs: &mut [&mut Expr]) {
+    let mut lx = Lexical::new(bound.iter().cloned(), mode);
+    for b in blocks.iter_mut() {
+        lx.block(b);
+    }
+    for e in exprs.iter_mut() {
+        lx.visit_expr(e);
     }
 }
 
@@ -500,121 +672,118 @@ fn qualify_type(t: &TypeExpr, qual: &[String]) -> TypeExpr {
     }
 }
 
-/// Wrap each call of a return-polymorphic trait method (`empty()`, whose
-/// parameters do not mention the trait's type) in an ascription to the
-/// impl's instance type, so a law whose parameters do not fix the type
-/// still checks at exactly that instance (Fable F-H5).
-struct AscribeCalls<'a> {
-    rets: &'a HashMap<String, TypeExpr>,
-    bound: &'a HashSet<String>,
-    next: &'a mut u32,
-}
-
-impl VisitMut for AscribeCalls<'_> {
-    fn visit_expr(&mut self, e: &mut Expr) {
-        walk_expr_mut(self, e);
-        let ty = match &e.kind {
-            ExprKind::Call(f, _) => match &f.kind {
-                ExprKind::Var(p) if p.qual.is_empty() && !self.bound.contains(&p.name) => self.rets.get(&p.name).cloned(),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(t) = ty {
-            let span = e.span;
-            let inner = std::mem::replace(e, Expr { id: NodeId(0), kind: ExprKind::Unit, span });
-            let id = NodeId(*self.next);
-            *self.next += 1;
-            *e = Expr { id, kind: ExprKind::Ascribe(Box::new(inner), t), span };
-        }
-    }
-}
-
 fn mentions_var(t: &TypeExpr, v: &str) -> bool {
     let mut vs = Vec::new();
     type_vars(t, &mut vs);
     vs.iter().any(|x| x == v)
 }
 
-/// Type names whose values `==` cannot compare (they hold a function,
-/// or are opaque without `derive(Eq)`), for deciding which recorded
-/// operation arguments `E::replay` checks.
-struct Incomparable {
+/// Types whose values `==` cannot compare (they hold a function, or are
+/// opaque without `derive(Eq)`), for deciding which recorded operation
+/// arguments `E::replay` checks. v0.4-rc3 (Astra H6): types are identified
+/// by their declaring module and name, resolved the way the module that
+/// writes them sees them, so an unrelated module's same-named type never
+/// changes the answer.
+struct Incomparable<'m> {
+    mods: &'m ModuleMap,
+    /// Every declared type (struct, enum, alias), by module and name.
+    decls: HashSet<(usize, String)>,
     /// Types holding a function anywhere.
-    with_fn: HashSet<String>,
-    /// Opaque types without `derive(Eq)`, with their module.
-    opaque: Vec<(String, usize)>,
+    with_fn: HashSet<(usize, String)>,
+    /// Opaque types without `derive(Eq)`.
+    opaque: HashSet<(usize, String)>,
 }
 
-impl Incomparable {
-    fn new(modules: &[LoadedModule]) -> Incomparable {
-        let mut fields: Vec<(String, Vec<TypeExpr>)> = Vec::new();
-        let mut opaque = Vec::new();
+impl<'m> Incomparable<'m> {
+    fn new(modules: &[LoadedModule], mods: &'m ModuleMap) -> Incomparable<'m> {
+        let mut fields: Vec<((usize, String), Vec<TypeExpr>)> = Vec::new();
+        let mut opaque = HashSet::new();
         let derives_eq = |ds: &[Path]| ds.iter().any(|d| d.name == "Eq");
         for (m, lm) in modules.iter().enumerate() {
             for it in &lm.ast.items {
                 match &it.kind {
                     ItemKind::Type(t) => {
-                        fields.push((t.name.clone(), t.variants.iter().flat_map(|v| v.fields.types().into_iter().cloned()).collect()));
+                        fields.push(((m, t.name.clone()), t.variants.iter().flat_map(|v| v.fields.types().into_iter().cloned()).collect()));
                         if t.opaque && !derives_eq(&t.derives) {
-                            opaque.push((t.name.clone(), m));
+                            opaque.insert((m, t.name.clone()));
                         }
                     }
-                    ItemKind::Struct(s) => {
-                        fields.push((s.name.clone(), s.fields.iter().map(|f| f.ty.clone()).collect()));
-                        if s.opaque && !derives_eq(&s.derives) {
-                            opaque.push((s.name.clone(), m));
+                    ItemKind::Struct(st) => {
+                        fields.push(((m, st.name.clone()), st.fields.iter().map(|f| f.ty.clone()).collect()));
+                        if st.opaque && !derives_eq(&st.derives) {
+                            opaque.insert((m, st.name.clone()));
                         }
                     }
-                    ItemKind::Alias(a) => fields.push((a.name.clone(), vec![a.ty.clone()])),
+                    ItemKind::Alias(a) => fields.push(((m, a.name.clone()), vec![a.ty.clone()])),
                     _ => {}
                 }
             }
         }
-        let mut with_fn = HashSet::new();
+        let decls: HashSet<(usize, String)> = fields.iter().map(|(k, _)| k.clone()).collect();
+        let mut me = Incomparable { mods, decls, with_fn: HashSet::new(), opaque };
         loop {
-            let before = with_fn.len();
-            for (n, ts) in &fields {
-                if !with_fn.contains(n) && ts.iter().any(|t| Self::holds_fn(t, &with_fn)) {
-                    with_fn.insert(n.clone());
+            let mut grew = false;
+            for (k, ts) in &fields {
+                if !me.with_fn.contains(k) && ts.iter().any(|t| me.holds_fn(t, k.0)) {
+                    me.with_fn.insert(k.clone());
+                    grew = true;
                 }
             }
-            if with_fn.len() == before {
+            if !grew {
                 break;
             }
         }
-        Incomparable { with_fn, opaque }
+        me
     }
 
-    fn holds_fn(t: &TypeExpr, with_fn: &HashSet<String>) -> bool {
+    /// The declaration `path` names as module `m` sees it.
+    fn resolve(&self, m: usize, path: &Path) -> Option<(usize, String)> {
+        let declares = |mi: usize| self.decls.contains(&(mi, path.name.clone()));
+        let qual: Vec<String> = if is_home_qual(&path.qual) { Vec::new() } else { path.qual.clone() };
+        let from = if is_home_qual(&path.qual) { self.mods.find(&path.qual[1..]).unwrap_or(m) } else { m };
+        match self.mods.locate(from, &qual, &path.name, &declares, 0) {
+            Some(mi) => Some((mi, path.name.clone())),
+            None if qual.is_empty() => {
+                let mut it = self.decls.iter().filter(|(_, n)| *n == path.name);
+                match (it.next(), it.next()) {
+                    (Some(k), None) => Some(k.clone()),
+                    _ => None,
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Does a value of `t` (written in module `m`) hold a function?
+    fn holds_fn(&self, t: &TypeExpr, m: usize) -> bool {
         match t {
             TypeExpr::Fn { .. } | TypeExpr::Infer(_) => true,
             TypeExpr::Var(..) => false,
-            TypeExpr::Named { path, args, .. } => with_fn.contains(&path.name) || args.iter().any(|a| Self::holds_fn(a, with_fn)),
-            TypeExpr::Tuple(ts, _) => ts.iter().any(|a| Self::holds_fn(a, with_fn)),
-            TypeExpr::Record { fields, rest, .. } => rest.is_some() || fields.iter().any(|(_, a)| Self::holds_fn(a, with_fn)),
+            TypeExpr::Named { path, args, .. } => self.resolve(m, path).is_some_and(|k| self.with_fn.contains(&k)) || args.iter().any(|a| self.holds_fn(a, m)),
+            TypeExpr::Tuple(ts, _) => ts.iter().any(|a| self.holds_fn(a, m)),
+            TypeExpr::Record { fields, rest, .. } => rest.is_some() || fields.iter().any(|(_, a)| self.holds_fn(a, m)),
         }
     }
 
     /// Can `==` compare values of `t` (written in module `m`)?
     fn comparable(&self, t: &TypeExpr, m: usize) -> bool {
-        if Self::holds_fn(t, &self.with_fn) {
+        if self.holds_fn(t, m) {
             return false;
         }
-        fn names(t: &TypeExpr, out: &mut Vec<String>) {
+        fn paths<'t>(t: &'t TypeExpr, out: &mut Vec<&'t Path>) {
             match t {
                 TypeExpr::Named { path, args, .. } => {
-                    out.push(path.name.clone());
-                    args.iter().for_each(|a| names(a, out));
+                    out.push(path);
+                    args.iter().for_each(|a| paths(a, out));
                 }
-                TypeExpr::Tuple(ts, _) => ts.iter().for_each(|a| names(a, out)),
-                TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, a)| names(a, out)),
+                TypeExpr::Tuple(ts, _) => ts.iter().for_each(|a| paths(a, out)),
+                TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, a)| paths(a, out)),
                 _ => {}
             }
         }
-        let mut ns = Vec::new();
-        names(t, &mut ns);
-        !ns.iter().any(|n| self.opaque.iter().any(|(o, om)| o == n && *om != m))
+        let mut ps = Vec::new();
+        paths(t, &mut ps);
+        !ps.iter().any(|p| self.resolve(m, p).is_some_and(|k| k.0 != m && self.opaque.contains(&k)))
     }
 }
 
@@ -656,9 +825,9 @@ fn transcript_refs(modules: &[LoadedModule]) -> HashSet<String> {
 }
 
 pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) -> Sugar {
-    let mut s = Sugar { next: SUGAR_BASE, laws: Vec::new(), impl_traits: HashMap::new() };
+    let mut s = Sugar { next: SUGAR_BASE, laws: Vec::new(), impl_traits: HashMap::new(), law_intrinsics: HashSet::new() };
     let mods = ModuleMap::new(modules);
-    let incomparable = Incomparable::new(modules);
+    let incomparable = Incomparable::new(modules, &mods);
     let recorded = transcript_refs(modules);
     let mut traits = Vec::new();
     let mut effects = Vec::new();
@@ -911,16 +1080,9 @@ fn expand_trait_laws(s: &mut Sugar, traits: &[Decl<TraitDecl>], mods: &ModuleMap
         let mut lhs = b.fresh_block(law.body.clone());
         let mut rhs = law.rhs.as_ref().map(|r| b.fresh_block(r.clone()));
         let mut requires = law.requires.as_ref().map(|r| b.fresh_expr(r.clone()));
-        // Names the law binds itself stay local.
-        let mut binders = Binders::default();
-        binders.0.extend(params.iter().map(|p| p.name.clone()));
-        walk_block_mut(&mut binders, &mut lhs);
-        if let Some(r) = &mut rhs {
-            walk_block_mut(&mut binders, r);
-        }
-        if let Some(r) = &mut requires {
-            binders.visit_expr(r);
-        }
+        // Only the law's parameters are bound throughout; every other binder
+        // scopes lexically (v0.4-rc3, Fable N5 / Astra H4).
+        let bound: Vec<String> = params.iter().flat_map(param_names).collect();
         // Calls of methods whose result alone carries the trait's type get
         // the instance type (Fable F-H5: `law id() { empty() == empty() }`).
         let param = tr.decl.param.as_str();
@@ -932,25 +1094,22 @@ fn expand_trait_laws(s: &mut Sugar, traits: &[Decl<TraitDecl>], mods: &ModuleMap
             .map(|op| (op.name.clone(), subst(&in_home(&op.ret), &map)))
             .filter(|(_, t)| !has_type_vars(t))
             .collect();
-        {
-            let mut asc = AscribeCalls { rets: &rets, bound: &binders.0, next: &mut *b.next };
-            walk_block_mut(&mut asc, &mut lhs);
+        let modes: Vec<Option<&[String]>> = vec![None, home.as_deref()];
+        for (k, q) in modes.into_iter().enumerate() {
+            let mode = match (k, q) {
+                (0, _) => LexMode::Ascribe { rets: &rets, next: &mut *b.next },
+                (_, Some(q)) => LexMode::Qualify(q),
+                _ => continue,
+            };
+            let mut blocks: Vec<&mut Block> = vec![&mut lhs];
             if let Some(r) = &mut rhs {
-                walk_block_mut(&mut asc, r);
+                blocks.push(r);
             }
+            let mut exprs: Vec<&mut Expr> = Vec::new();
             if let Some(r) = &mut requires {
-                asc.visit_expr(r);
+                exprs.push(r);
             }
-        }
-        if let Some(q) = &home {
-            let mut qv = Qualify { qual: q, bound: &binders.0 };
-            walk_block_mut(&mut qv, &mut lhs);
-            if let Some(r) = &mut rhs {
-                walk_block_mut(&mut qv, r);
-            }
-            if let Some(r) = &mut requires {
-                qv.visit_expr(r);
-            }
+            lexical_walk(&bound, mode, &mut blocks, &mut exprs);
         }
         let core = match rhs {
             Some(rhs) => {
@@ -990,14 +1149,6 @@ fn transcript_types_ok(e: &EffectDecl) -> bool {
         }
     }
     e.ops.iter().all(|o| o.row.is_none() && o.params.iter().all(|(_, t)| closed(t, &e.params)) && closed(&o.ret, &e.params))
-}
-
-fn is_unit_type(t: &TypeExpr) -> bool {
-    match t {
-        TypeExpr::Tuple(ts, _) => ts.is_empty(),
-        TypeExpr::Named { path, args, .. } => path.qual.is_empty() && args.is_empty() && path.name == "Unit",
-        _ => false,
-    }
 }
 
 fn effect_label(b: &B, e: &EffectDecl, rest: Option<&str>) -> RowExpr {
@@ -1208,8 +1359,17 @@ fn transcript_items(b: &mut B, e: &EffectDecl, incomparable: &Incomparable, modu
 /// `Bool` law, the law's verdict into `ok_var`). `done_var` becomes `true`
 /// only once the side has run to completion, so a handler that drops the
 /// continuation is observed as never having finished the side.
+///
+/// v0.4-rc3 (Fable N3/N4, high stack law): with `snap_var`, the side's final
+/// handler state is read straight from the evaluator, never by performing
+/// operations after it. `$law::begin()` marks the stack before the handler
+/// is installed; right after the side completes (still inside the handler,
+/// outside its transcript), `$law::snapshot()` stores the state of every
+/// stateful handler installed since (handler `state` and captured `var`
+/// cells) into `snap_var`. A side that never completes keeps the initial
+/// (empty) snapshot.
 #[allow(clippy::too_many_arguments)]
-fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Block, trace_var: &str, ok_var: Option<&str>, done_var: &str, probes: &[Path]) -> Expr {
+fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Block, trace_var: &str, ok_var: Option<&str>, done_var: &str, snap_var: Option<&str>) -> Expr {
     let inner = b.thunk(side);
     let rec_f = b.e(ExprKind::Var(record.clone()));
     let rec = b.call(rec_f, vec![inner]);
@@ -1217,34 +1377,55 @@ fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Bloc
     let tp = b.pvar("$t");
     let pat = b.ptuple(vec![rp, tp]);
     let s1 = b.let_(pat, rec);
+    let mut stmts = vec![s1];
+    if let Some(sv) = snap_var {
+        let snap = b.callv(LAW_SNAPSHOT, Vec::new());
+        stmts.push(b.assign(sv, None, snap));
+    }
     let tv = b.var("$t");
-    let s2 = b.assign(trace_var, None, tv);
+    stmts.push(b.assign(trace_var, None, tv));
     let t = b.e(ExprKind::Bool(true));
-    let s3 = b.assign(done_var, None, t);
-    let mut stmts = vec![s1, s2, s3];
+    stmts.push(b.assign(done_var, None, t));
     if let Some(ok) = ok_var {
         let rv = b.var("$r");
         stmts.push(b.assign(ok, None, rv));
     }
-    // After the side (outside its transcript), ask each observer operation
-    // for the handler's state: `($r, get(), ...)`.
     let rv = b.var("$r");
-    let result = if probes.is_empty() {
-        rv
-    } else {
-        let mut parts = vec![rv];
-        for p in probes {
-            let f = b.e(ExprKind::Var(p.clone()));
-            parts.push(b.call(f, Vec::new()));
-        }
-        b.tuple(parts)
-    };
-    let blk = b.block(stmts, result);
+    let blk = b.block(stmts, rv);
     let thunk = b.thunk(blk);
     let mut args: Vec<Expr> = hargs.iter().map(|h| b.var(h)).collect();
     args.push(thunk);
     let run = b.callv(handler, args);
-    capture_output(b, run)
+    let observed = capture_output(b, run);
+    if snap_var.is_none() {
+        return observed;
+    }
+    let begin = b.callv(LAW_BEGIN, Vec::new());
+    let blk = b.block(vec![Stmt::Expr(begin)], observed);
+    b.bexpr(blk)
+}
+
+/// The law harness's evaluator intrinsics (see `eval::machine`), generated
+/// once into each module that binds effect laws.
+const LAW_BEGIN: &str = "$law::begin";
+const LAW_SNAPSHOT: &str = "$law::snapshot";
+const LAW_ADMIT: &str = "$law::admit";
+
+/// `fn $law::begin() -> Unit`, `fn $law::snapshot() -> Array[Int]` and
+/// `fn $law::admit(rejected: Bool) -> Unit`. Their bodies are placeholders:
+/// the evaluator runs each as an intrinsic (`snapshot`'s array holds the
+/// handler states, of whatever types).
+fn law_intrinsics(b: &mut B) -> Vec<Item> {
+    let sp = b.sp;
+    let unit = b.e(ExprKind::Unit);
+    let begin = b.fn_item(Visibility::Private, LAW_BEGIN, Vec::new(), Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(unit)), span: sp }, sp);
+    let arr = b.e(ExprKind::Array(Vec::new()));
+    let snap_ty = b.ty("Array", vec![b.ty("Int", Vec::new())]);
+    let snapshot = b.fn_item(Visibility::Private, LAW_SNAPSHOT, Vec::new(), Some(snap_ty), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(arr)), span: sp }, sp);
+    let unit = b.e(ExprKind::Unit);
+    let p = b.param("rejected", b.ty("Bool", Vec::new()));
+    let admit = b.fn_item(Visibility::Private, LAW_ADMIT, vec![p], Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(unit)), span: sp }, sp);
+    vec![begin, snapshot, admit]
 }
 
 /// The side's outer trace (what it wrote to `Stdout` and `Stderr`) becomes
@@ -1352,10 +1533,12 @@ fn expand_effect_binding(
         None => t.clone(),
     };
     let record = Path { qual: home.clone().unwrap_or_default(), name: format!("{}::record", e.name), span: bd.span };
-    // Observers: zero-argument operations with a result (`get()`), probed
-    // after each side of an equivalence so the handler's final state is
-    // compared even when it returns only the body's value (Fable B9).
-    let probes: Vec<&OpSig> = e.ops.iter().filter(|o| o.params.is_empty() && !is_unit_type(&o.ret) && !has_type_vars(&subst(&o.ret, &map))).collect();
+    // v0.4-rc3: equivalence laws observe the handler's final state through
+    // evaluator intrinsics (see `observe`), declared once per module.
+    if e.laws.iter().any(|l| l.rhs.is_some()) && s.law_intrinsics.insert(m) {
+        let mut b = B { next: &mut s.next, sp: bd.span };
+        extra.extend(law_intrinsics(&mut b));
+    }
     for law in &e.laws {
         let name = format!("law {}{}::{} for {}", e.name, type_args_text(&bd.args), law.name, hf.name);
         let mut b = B { next: &mut s.next, sp: law.span };
@@ -1364,76 +1547,82 @@ fn expand_effect_binding(
         // already uses the name.
         let hnames: Vec<String> = lead.iter().map(|p| if law.params.iter().any(|q| q.name == p.name) { format!("handler_{}", p.name) } else { p.name.clone() }).collect();
         let mut params: Vec<Param> = lead.iter().zip(&hnames).map(|(p, n)| b.param(n, p.ty.clone().unwrap())).collect();
-        let mut binders = Binders::default();
+        let mut bound: Vec<String> = Vec::new();
         for p in &law.params {
             let mut p = b.fresh_param(p.clone());
             p.ty = p.ty.map(|t| subst(&in_home(&t), &map));
-            binders.0.insert(p.name.clone());
+            bound.extend(param_names(&p));
             params.push(p);
         }
-        // Fresh copies of the law's parts, resolved where the law lives.
+        // Fresh copies of the law's parts, resolved where the law lives
+        // (lexically scoped: v0.4-rc3, Fable N5 / Astra H4).
         let fresh_block = |b: &mut B, blk: &Block| {
             let mut x = b.fresh_block(blk.clone());
-            let mut bs = Binders::default();
-            walk_block_mut(&mut bs, &mut x);
             if let Some(q) = &home {
-                bs.0.extend(binders.0.iter().cloned());
-                walk_block_mut(&mut Qualify { qual: q, bound: &bs.0 }, &mut x);
+                lexical_walk(&bound, LexMode::Qualify(q), &mut [&mut x], &mut []);
             }
             x
         };
         let fresh_guard = |b: &mut B, g: &Expr| {
             let mut x = b.fresh_expr(g.clone());
             if let Some(q) = &home {
-                let mut bs = Binders::default();
-                bs.visit_expr(&mut x);
-                bs.0.extend(binders.0.iter().cloned());
-                Qualify { qual: q, bound: &bs.0 }.visit_expr(&mut x);
+                lexical_walk(&bound, LexMode::Qualify(q), &mut [], &mut [&mut x]);
             }
             x
         };
+        let mut stmts = Vec::new();
+        if let (Some(_), Some(r)) = (&law.rhs, &law.requires) {
+            // v0.4-rc3 (Astra H5 / Fable M): the guard is decided before
+            // either side runs, outside every handler. A rejected sample is
+            // discarded (`if !(guard) { true } else { false }` is the shape
+            // the property runner marks; `$law::admit` discards it either
+            // way), so neither side ever runs for it.
+            let g = fresh_guard(&mut b, r);
+            let not = b.e(ExprKind::Unary(UnOp::Not, Box::new(g)));
+            let t = b.e(ExprKind::Bool(true));
+            let then = b.block(Vec::new(), t);
+            let f = b.e(ExprKind::Bool(false));
+            let els = b.bexpr(Block { stmts: Vec::new(), tail: Some(Box::new(f)), span: b.sp });
+            let rejected = b.e(ExprKind::If(Box::new(not), then, Some(Box::new(els))));
+            let rp = b.pvar("$rejected");
+            stmts.push(b.let_(rp, rejected));
+            let rv = b.var("$rejected");
+            let admit = b.callv(LAW_ADMIT, vec![rv]);
+            stmts.push(Stmt::Expr(admit));
+        }
         let empty = b.e(ExprKind::Array(Vec::new()));
-        let mut stmts = vec![b.var_stmt("$tl", empty)];
+        stmts.push(b.var_stmt("$tl", empty));
         let f = b.e(ExprKind::Bool(false));
         stmts.push(b.var_stmt("$dl", f));
         let tail = match &law.rhs {
             Some(rhs) => {
-                // { if $g { lhs } else { rhs } } vs { rhs }: a failed guard runs
-                // the right side twice, which is trivially equivalent.
                 let lhs = fresh_block(&mut b, &law.body);
-                let rhs1 = fresh_block(&mut b, rhs);
-                let rhs2 = fresh_block(&mut b, rhs);
-                let left = match &law.requires {
-                    Some(r) => {
-                        let g = fresh_guard(&mut b, r);
-                        let else_ = b.bexpr(rhs1);
-                        let ife = b.e(ExprKind::If(Box::new(g), lhs, Some(Box::new(else_))));
-                        b.block(Vec::new(), ife)
-                    }
-                    None => lhs,
-                };
-                let probe_paths: Vec<Path> = probes
-                    .iter()
-                    .map(|o| match &home {
-                        Some(q) => Path { qual: q.clone(), name: o.name.clone(), span: b.sp },
-                        None => op_path(&b, e, o),
-                    })
-                    .collect();
-                let ol = observe(&mut b, &record, &hf.name, &hnames, left, "$tl", None, "$dl", &probe_paths);
+                let rhs = fresh_block(&mut b, rhs);
+                let empty = b.e(ExprKind::Array(Vec::new()));
+                stmts.push(b.var_stmt("$sl", empty));
+                let ol = observe(&mut b, &record, &hf.name, &hnames, lhs, "$tl", None, "$dl", Some("$sl"));
                 let olp = b.pvar("$ol");
                 stmts.push(b.let_(olp, ol));
                 let empty = b.e(ExprKind::Array(Vec::new()));
                 stmts.push(b.var_stmt("$tr", empty));
                 let f = b.e(ExprKind::Bool(false));
                 stmts.push(b.var_stmt("$dr", f));
-                let or = observe(&mut b, &record, &hf.name, &hnames, rhs2, "$tr", None, "$dr", &probe_paths);
+                let empty = b.e(ExprKind::Array(Vec::new()));
+                stmts.push(b.var_stmt("$sr", empty));
+                let or = observe(&mut b, &record, &hf.name, &hnames, rhs, "$tr", None, "$dr", Some("$sr"));
                 let orp = b.pvar("$or");
                 stmts.push(b.let_(orp, or));
-                // Each side's observation: the handler's result (the side's
-                // value with the probed state, or whatever an aborting handler
-                // returned instead; a handler generic in the body's result
-                // cannot forge a completed side's value) and the outer trace.
-                let parts = vec![b.var("$ol"), b.var("$or"), b.var("$tl"), b.var("$tr")];
+                // Each side's observation: the handler's result with the
+                // outer trace (or whatever an aborting handler returned
+                // instead; a handler generic in the body's result cannot
+                // forge a completed side's value), whether the side ran to
+                // completion, and the final state of the handlers it ran
+                // under. Then each side's transcript.
+                let l = vec![b.var("$ol"), b.var("$dl"), b.var("$sl")];
+                let l = b.tuple(l);
+                let r = vec![b.var("$or"), b.var("$dr"), b.var("$sr")];
+                let r = b.tuple(r);
+                let parts = vec![l, r, b.var("$tl"), b.var("$tr")];
                 b.tuple(parts)
             }
             None => {
@@ -1447,7 +1636,7 @@ fn expand_effect_binding(
                 let guard = law.requires.as_ref().map(|g| fresh_guard(&mut b, g));
                 let checked = guarded(&mut b, guard, body);
                 let side = b.block(Vec::new(), checked);
-                let ol = observe(&mut b, &record, &hf.name, &hnames, side, "$tl", Some("$ok"), "$dl", &[]);
+                let ol = observe(&mut b, &record, &hf.name, &hnames, side, "$tl", Some("$ok"), "$dl", None);
                 let olp = b.pvar("$ol");
                 stmts.push(b.let_(olp, ol));
                 let ok = b.var("$ok");
@@ -1495,6 +1684,41 @@ struct Tables {
     hidden_names: HashMap<DefId, String>,
     /// Every value a method-style call `x.f(...)` could name, by `f`.
     dot: HashMap<String, Vec<ValueRef>>,
+    /// Each built-in function's arity.
+    builtin_arity: HashMap<BuiltinId, usize>,
+}
+
+/// The number of parameters of a built-in signature `(A, (B) -> C) -> D`.
+fn sig_arity(sig: &str) -> usize {
+    let mut depth = 0i32;
+    let mut commas = 0;
+    let mut any = false;
+    for c in sig.chars() {
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                if depth == 1 && c == '(' {
+                    continue;
+                }
+            }
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            ',' if depth == 1 => commas += 1,
+            _ => {}
+        }
+        if depth >= 1 && !c.is_whitespace() {
+            any = true;
+        }
+    }
+    if any {
+        commas + 1
+    } else {
+        0
+    }
 }
 
 fn build_tables(r: &Resolved) -> Tables {
@@ -1505,7 +1729,7 @@ fn build_tables(r: &Resolved) -> Tables {
         }
     }
     let lookup = |m: usize, owner: &str| hidden.get(&(m, format!("{}{}", DEFAULT_PREFIX, owner))).copied();
-    let mut t = Tables { fns: HashMap::new(), methods: HashMap::new(), ops: HashMap::new(), structs: HashMap::new(), names: HashMap::new(), hidden_names: hidden.iter().map(|((_, n), d)| (*d, n.clone())).collect(), dot: HashMap::new() };
+    let mut t = Tables { fns: HashMap::new(), methods: HashMap::new(), ops: HashMap::new(), structs: HashMap::new(), names: HashMap::new(), hidden_names: hidden.iter().map(|((_, n), d)| (*d, n.clone())).collect(), dot: HashMap::new(), builtin_arity: r.builtins.iter().map(|b| (b.id, sig_arity(b.sig))).collect() };
     for sc in r.scopes.iter().chain(r.std_subs.iter().map(|(_, sc)| sc)) {
         for (n, v) in &sc.values {
             let e = t.dot.entry(n.clone()).or_default();
@@ -1574,6 +1798,10 @@ struct Rewriter<'a> {
     /// Call expressions that are the target of a `with` statement (their
     /// continuation becomes the last argument).
     with_calls: HashSet<NodeId>,
+    /// v0.4-rc3 (Astra H7): the `let`s that keep a `with` call's reordered
+    /// arguments in source order, by call; hoisted in front of the `with`
+    /// statement afterwards (the call itself keeps its call form).
+    with_lets: HashMap<NodeId, Vec<Stmt>>,
 }
 
 fn is_simple(e: &Expr) -> bool {
@@ -1603,7 +1831,7 @@ impl Rewriter<'_> {
         self.diags.push(Diagnostic::error(code, self.source, span, msg));
     }
 
-    fn classify(&self, f: &Expr) -> Callee {
+    fn classify(&self, f: &Expr, args: &[Expr], lead: usize) -> Callee {
         match &f.kind {
             ExprKind::Var(_) | ExprKind::Ctor(_) => match self.res.get(&f.id) {
                 Some(Res::Value(ValueRef::Def(d))) => match self.t.fns.get(d) {
@@ -1635,10 +1863,52 @@ impl Rewriter<'_> {
                     Some(sig) if !sig.is_empty() => Callee::Sig(sig.clone(), name.clone()),
                     _ => Callee::Indirect("a method-style call `x.f(...)`"),
                 },
-                _ => Callee::Indirect("a method-style call `x.f(...)` (whose target depends on the receiver's type)"),
+                // v0.4-rc3 (Fable High): several values share the name (a
+                // trait method `scale` and `array::scale`), but only one can
+                // take this call's arguments: that one is the target.
+                Some(cands) => match self.only_fitting(cands, args, lead) {
+                    Some((sig, _)) => Callee::Sig(sig, name.clone()),
+                    None => Callee::Indirect("a method-style call `x.f(...)` (whose target depends on the receiver's type)"),
+                },
+                None => Callee::Indirect("a method-style call `x.f(...)`"),
             },
             _ => Callee::Indirect("a computed function value"),
         }
+    }
+
+    /// The only candidate of a dot-call that can accept `lead` leading
+    /// values plus `args` (named ones by name), when it has a signature.
+    fn only_fitting(&self, cands: &[ValueRef], args: &[Expr], lead: usize) -> Option<(Sig, ValueRef)> {
+        let given = lead + args.len();
+        let named: Vec<&str> = args
+            .iter()
+            .filter_map(|a| match &a.kind {
+                ExprKind::NamedArg { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let sig_of = |v: &ValueRef| match v {
+            ValueRef::Def(d) => self.t.fns.get(d).cloned(),
+            ValueRef::Method(t, i) => self.t.methods.get(&(*t, *i)).cloned(),
+            _ => None,
+        };
+        let fits = |v: &ValueRef| match v {
+            ValueRef::Builtin(b) => named.is_empty() && self.t.builtin_arity.get(b).is_none_or(|n| *n == given),
+            ValueRef::Def(_) | ValueRef::Method(..) => match sig_of(v) {
+                Some(sig) => {
+                    let pos = given - named.len();
+                    given <= sig.len() && named.iter().all(|n| sig.iter().any(|p| p.0 == *n)) && sig.iter().enumerate().all(|(k, p)| k < pos || named.contains(&p.0.as_str()) || p.1.is_some())
+                }
+                None => true,
+            },
+            _ => true,
+        };
+        let mut fit = cands.iter().filter(|v| fits(v));
+        let one = fit.next()?;
+        if fit.next().is_some() {
+            return None;
+        }
+        sig_of(one).filter(|s| !s.is_empty()).map(|s| (s, *one))
     }
 
     /// A call of the hidden function computing a default value.
@@ -1656,7 +1926,7 @@ impl Rewriter<'_> {
     /// list's source evaluation order, when needed.
     fn rewrite_call(&mut self, f: &Expr, args: &mut Vec<Expr>, lead: usize, call_id: NodeId, span: Span) -> Vec<Stmt> {
         let has_named = args.iter().any(|a| matches!(a.kind, ExprKind::NamedArg { .. }));
-        let (sig, fname) = match self.classify(f) {
+        let (sig, fname) = match self.classify(f, args, lead) {
             Callee::Sig(s, n) => (s, n),
             Callee::Unknown => {
                 strip_labels(args);
@@ -1748,10 +2018,12 @@ impl Rewriter<'_> {
         // each explicit argument to a fresh local first (unless all are
         // trivially pure). The caller binds the value filling the `lead`
         // slots (piped value, dot-call receiver) before these (Astra A9).
-        // A `with` call keeps its call form, so its arguments stay in place.
+        // A `with` call keeps its call form: its `let`s go in front of the
+        // `with` statement (`with_lets`).
+        let _ = call_id;
         let sorted = order.windows(2).all(|w| w[0] < w[1]);
         let mut lets = Vec::new();
-        if !sorted && !self.with_calls.contains(&call_id) && order.iter().any(|k| !slots[*k].as_ref().is_some_and(is_simple)) {
+        if !sorted && order.iter().any(|k| !slots[*k].as_ref().is_some_and(is_simple)) {
             for (j, k) in order.iter().enumerate() {
                 if slots[*k].as_ref().is_some_and(|v| matches!(v.kind, ExprKind::Placeholder)) {
                     continue;
@@ -1778,10 +2050,12 @@ impl Rewriter<'_> {
         (stmt, Expr { id: vid, kind: ExprKind::Var(Path::simple(name.to_string(), vspan)), span: vspan })
     }
 
-    /// Bind `slot` (the piped value or the receiver) first unless it is
-    /// trivially pure, so it still evaluates before the arguments.
+    /// Bind `slot` (the piped value or the receiver) first unless it is a
+    /// constant, so it still evaluates (and, for a `var`, is read) before
+    /// the arguments: an argument that assigns the `var` must not change
+    /// it (Astra H7).
     fn bind_lead(&mut self, slot: &mut Expr, name: &str, lets: &mut Vec<Stmt>) {
-        if is_simple(slot) {
+        if is_simple(slot) && !matches!(slot.kind, ExprKind::Var(_)) {
             return;
         }
         let span = slot.span;
@@ -1821,6 +2095,66 @@ impl Rewriter<'_> {
     }
 }
 
+/// Puts the `let`s of each `with` call's reordered arguments in front of
+/// its `with` statement (see `Rewriter::with_lets`).
+struct HoistWith<'a> {
+    lets: &'a mut HashMap<NodeId, Vec<Stmt>>,
+}
+
+impl HoistWith<'_> {
+    fn block(&mut self, b: &mut Block) {
+        let mut out = Vec::with_capacity(b.stmts.len());
+        for mut st in std::mem::take(&mut b.stmts) {
+            self.visit_stmt(&mut st);
+            if let Stmt::With { expr, .. } = &st {
+                let key = match &expr.kind {
+                    ExprKind::Binary(BinOp::Pipe, _, rhs) => rhs.id,
+                    _ => expr.id,
+                };
+                if let Some(ls) = self.lets.remove(&key) {
+                    out.extend(ls);
+                }
+            }
+            out.push(st);
+        }
+        b.stmts = out;
+        if let Some(t) = &mut b.tail {
+            self.visit_expr(t);
+        }
+    }
+}
+
+impl VisitMut for HoistWith<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Lambda(_, b) | ExprKind::Block(b) => self.block(b),
+            ExprKind::If(c, t, els) => {
+                self.visit_expr(c);
+                self.block(t);
+                if let Some(x) = els {
+                    self.visit_expr(x);
+                }
+            }
+            ExprKind::For { iter, body, .. } => {
+                self.visit_expr(iter);
+                self.block(body);
+            }
+            ExprKind::While { cond, body } => {
+                self.visit_expr(cond);
+                self.block(body);
+            }
+            _ => walk_expr_mut(self, e),
+        }
+    }
+
+    fn visit_fn(&mut self, f: &mut FnDecl) {
+        for c in &mut f.contracts {
+            self.visit_expr(&mut c.expr);
+        }
+        self.block(&mut f.body);
+    }
+}
+
 fn path_text(f: &Expr) -> String {
     match &f.kind {
         ExprKind::Var(p) | ExprKind::Ctor(p) => p.to_text(),
@@ -1853,6 +2187,10 @@ impl VisitMut for Rewriter<'_> {
                     // The piped value first, then the explicit arguments in
                     // source order, around the whole pipe.
                     self.bind_lead(lhs, "$pipe", &mut lets);
+                    if self.with_calls.contains(&cid) {
+                        self.with_lets.insert(cid, lets);
+                        return;
+                    }
                     let inner = std::mem::replace(e, Expr { id: NodeId(0), kind: ExprKind::Unit, span });
                     let id = self.id();
                     *e = Expr { id, kind: ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(inner)), span }), span };
@@ -1872,7 +2210,9 @@ impl VisitMut for Rewriter<'_> {
                         self.bind_lead(recv, "$recv", &mut lets);
                     }
                 }
-                if !lets.is_empty() {
+                if !lets.is_empty() && self.with_calls.contains(&cid) {
+                    self.with_lets.insert(cid, lets);
+                } else if !lets.is_empty() {
                     let inner = std::mem::replace(e, Expr { id: NodeId(0), kind: ExprKind::Unit, span });
                     let id = self.id();
                     *e = Expr { id, kind: ExprKind::Block(Block { stmts: lets, tail: Some(Box::new(inner)), span }), span };
@@ -1926,7 +2266,7 @@ pub(super) fn rewrite_calls(r: &mut Resolved, s: &mut Sugar, diags: &mut Vec<Dia
         let source = r.modules[m].source;
         let mut edges = BTreeSet::new();
         let Resolved { modules, res, binders, struct_ctor, .. } = &mut *r;
-        let mut rw = Rewriter { t: &tables, res, binders, struct_ctor, next: &mut s.next, edges: &mut edges, diags, source, with_calls: HashSet::new() };
+        let mut rw = Rewriter { t: &tables, res, binders, struct_ctor, next: &mut s.next, edges: &mut edges, diags, source, with_calls: HashSet::new(), with_lets: HashMap::new() };
         let item = &mut modules[m].ast.items[idx];
         match (&mut item.kind, kind) {
             (ItemKind::Fn(f), DefKind::Fn) => walk_fn_mut(&mut rw, f),
@@ -1942,6 +2282,23 @@ pub(super) fn rewrite_calls(r: &mut Resolved, s: &mut Sugar, diags: &mut Vec<Dia
             (ItemKind::Struct(st), _) => st.invariants.iter_mut().for_each(|i| rw.visit_expr(&mut i.expr)),
             (ItemKind::Trait(t), _) => t.methods.iter_mut().filter_map(|m| m.default_body.as_mut()).for_each(|b| walk_block_mut(&mut rw, b)),
             _ => {}
+        }
+        if !rw.with_lets.is_empty() {
+            let mut lets = std::mem::take(&mut rw.with_lets);
+            let mut h = HoistWith { lets: &mut lets };
+            match (&mut item.kind, kind) {
+                (ItemKind::Fn(f), DefKind::Fn) => h.visit_fn(f),
+                (ItemKind::Impl(i), DefKind::ImplMethod) => {
+                    if let Some(f) = method.and_then(|k| i.methods.get_mut(k)) {
+                        h.visit_fn(f);
+                    }
+                }
+                (ItemKind::Let(l), _) => h.visit_expr(&mut l.value),
+                (ItemKind::Test(t), _) => h.block(&mut t.body),
+                (ItemKind::Prop(p), _) => h.block(&mut p.body),
+                (ItemKind::Trait(t), _) => t.methods.iter_mut().filter_map(|m| m.default_body.as_mut()).for_each(|b| h.block(b)),
+                _ => {}
+            }
         }
         if !edges.is_empty() {
             new_edges.push((d, edges));
