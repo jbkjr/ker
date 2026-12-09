@@ -660,7 +660,8 @@ fn buggy_handler_fails_with_transcript_diff() {
     assert_eq!(strings(cx, "shrunk_counterexample"), vec!["0", "1", "0"]);
     let failure = str_at(cx, &["failure"]);
     assert!(failure.contains("the two sides are observably different"), "{failure}");
-    assert!(failure.contains("left (handler result, stdout, stderr) = (((), 1), [], []), right = (((), 0), [], [])"), "{failure}");
+    // rc2 (Fable B9): the observation includes the probed final state (`get()` after each side).
+    assert!(failure.contains("left (handler result, stdout, stderr) = ((((), 1), 1), [], []), right = ((((), 0), 0), [], [])"), "{failure}");
     assert!(failure.contains("left transcript (Call, Reply) = [(State::Call::Put(1), State::Reply::Put(())), (State::Call::Put(0), State::Reply::Put(()))]"), "{failure}");
     assert!(failure.contains("right transcript = [(State::Call::Put(0), State::Reply::Put(()))]"), "{failure}");
 
@@ -686,7 +687,7 @@ fn outer_trace_is_compared() {
     assert_eq!(status(pp), "failed");
     let failure = str_at(pp, &["counterexample", "failure"]);
     assert!(failure.contains(r#"[("println", "put"), ("println", "put")]"#), "{failure}");
-    assert!(failure.contains(r#"right = (((), 0), [("println", "put")], [])"#), "{failure}");
+    assert!(failure.contains(r#"right = ((((), 0), 0), [("println", "put")], [])"#), "{failure}");
 }
 
 /// The derived transcript helpers are ordinary functions: `E::record` returns

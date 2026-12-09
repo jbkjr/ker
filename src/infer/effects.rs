@@ -492,6 +492,9 @@ impl<'r> Infer<'r> {
         if missing.len() == 1 && missing[0] == "Diverge" && !matches!(ctx, Some(EffCtx::Contract(_) | EffCtx::Assert)) {
             // Hidden `Diverge`: the caller must terminate.
             let who = match &ctx {
+                Some(EffCtx::Fn { name, .. }) if name.starts_with(crate::resolve::DEFAULT_PREFIX) => {
+                    format!("the default of `{}` must terminate", &name[crate::resolve::DEFAULT_PREFIX.len()..])
+                }
                 Some(EffCtx::Fn { name, .. }) if self.total => format!("`{}` is declared `total fn`", name),
                 Some(EffCtx::Fn { name, .. }) => format!("`{}` must terminate", name),
                 Some(EffCtx::Let(n)) => format!("the constant `{}` must be total", n),
@@ -502,6 +505,14 @@ impl<'r> Infer<'r> {
             return;
         }
         match ctx {
+            // A hidden default-value function (Fable F-L3): name the
+            // default, not `$default:…`, and offer no signature edit (it has
+            // no signature in the source).
+            Some(EffCtx::Fn { name, .. }) if name.starts_with(crate::resolve::DEFAULT_PREFIX) => {
+                let owner = &name[crate::resolve::DEFAULT_PREFIX.len()..];
+                let msg = format!("A default value must be pure, but the default of `{}` calls `{}`, which needs {} (it {}).", owner, what, list, why);
+                self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Compute the value in the function body instead, or have callers pass it explicitly.".into());
+            }
             Some(EffCtx::Fn { name, ret_end, row: declared, local }) => {
                 let kind = if declared.is_some() { "only allows the effects it declares" } else { "is declared pure (`-> T` with no `!` means no effects)" };
                 let msg = format!("`{}` {}, but it calls `{}`, which needs {} (it {}).", name, kind, what, list, why);

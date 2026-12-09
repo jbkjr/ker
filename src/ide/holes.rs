@@ -1,6 +1,7 @@
 //! Bounded type-directed, backtracking synthesis over the actual inferred types.
 //! Every completed expression is rechecked by the frontend before publication.
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use super::kerd::{self, Nodes};
 use crate::diag::{HoleCandidate, HoleGoal, RepairEdit};
@@ -64,12 +65,16 @@ struct Search<'a> {
     calls: BTreeMap<String, Vec<usize>>,
     steps: usize,
     truncated: bool,
+    /// Wall-clock budget: synthesis runs inside an editor request, and
+    /// each step clones the program's substitution (Fable F-H8).
+    deadline: Instant,
 }
 impl<'a> Search<'a> {
     fn new(
         bindings: &'a [Binding],
         checked: &'a Checked,
         allowed: BTreeSet<(String, String)>,
+        deadline: Instant,
     ) -> Self {
         let mut s = Self {
             bindings,
@@ -79,6 +84,7 @@ impl<'a> Search<'a> {
             calls: BTreeMap::new(),
             steps: 0,
             truncated: false,
+            deadline,
         };
         for (i, b) in bindings.iter().enumerate() {
             s.values.entry(head(&b.scheme.ty)).or_default().push(i);
@@ -103,7 +109,8 @@ impl<'a> Search<'a> {
     }
     fn budget(&mut self) -> bool {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        if self.steps > MAX_STEPS || (self.steps % 16 == 0 && Instant::now() > self.deadline) {
+            self.steps = MAX_STEPS + 1;
             self.truncated = true;
             false
         } else {
@@ -639,7 +646,24 @@ fn validate(c: &Checked, h: &HoleGoal, expr: &str) -> bool {
     true
 }
 
-pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandidates {
+/// Wall-clock search budget of one synthesis request, shared by its holes,
+/// each getting at least [`MIN_HOLE_BUDGET`].
+const SEARCH_BUDGET: Duration = Duration::from_millis(800);
+const MIN_HOLE_BUDGET: Duration = Duration::from_millis(40);
+/// At most this many ranked candidates per hole are validated and offered.
+const MAX_VALIDATED: usize = 24;
+/// Holes outside a plain top-level function are validated one full check
+/// per candidate, so only the best few are tried.
+const MAX_SINGLY_VALIDATED: usize = 4;
+
+/// A hole's ranked, not yet validated candidates: (text, effects).
+struct Pending {
+    report: HoleCandidates,
+    ranked: Vec<(String, Vec<String>)>,
+}
+
+fn search(c: &Checked, nodes: &Nodes, h: &HoleGoal, budget: Duration) -> Pending {
+    let deadline = Instant::now() + budget;
     let mut report = HoleCandidates {
         name: h.name.clone(),
         span: h.span,
@@ -654,11 +678,11 @@ pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandid
         .filter(|n| n.span == h.span)
         .find_map(|n| c.typed.expr_types.get(&n.id))
     else {
-        return report;
+        return Pending { report, ranked: vec![] };
     };
     let bindings = scope(c, nodes, h);
     let allowed = allowed_rows(c, h);
-    let mut search = Search::new(&bindings, c, allowed.clone());
+    let mut search = Search::new(&bindings, c, allowed.clone(), deadline);
     let mut candidates = search.solve(ty, &c.typed.subst, 2, &Constraints::default());
     report.truncated = search.truncated;
     let mut ranked: Vec<_> = candidates
@@ -669,15 +693,27 @@ pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandid
         (a.cost, a.local_cost, ae.len(), &a.text).cmp(&(b.cost, b.local_cost, be.len(), &b.text))
     });
     let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
     for (e, effects) in ranked {
-        if !seen.insert(e.text.clone()) {
-            continue;
+        if seen.insert(e.text.clone()) {
+            out.push((e.text, effects));
         }
-        if !validate(c, h, &e.text) {
+    }
+    if out.len() > MAX_VALIDATED {
+        out.truncate(MAX_VALIDATED);
+        report.truncated = true;
+    }
+    Pending { report, ranked: out }
+}
+
+fn finish(c: &Checked, h: &HoleGoal, p: Pending, valid: &[bool]) -> HoleCandidates {
+    let mut report = p.report;
+    for ((text, effects), ok) in p.ranked.into_iter().zip(valid) {
+        if !ok {
             continue;
         }
         report.candidates.push(HoleCandidate {
-            expr: e.text,
+            expr: text,
             ty: h.expected_type.clone(),
             required_effects: effects,
             remaining_holes: vec![],
@@ -698,10 +734,118 @@ pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandid
     report
 }
 
+/// The top-level, non-`total` function whose source holds `h`, when its
+/// copies can stand in for the filled function: (function, item span).
+fn enclosing_fn<'c>(c: &'c Checked, h: &HoleGoal) -> Option<(&'c crate::ast::FnDecl, Span)> {
+    let m = c.resolved.modules.iter().find(|m| m.source == h.source)?;
+    m.ast.items.iter().find_map(|item| match &item.kind {
+        crate::ast::ItemKind::Fn(f)
+            if !f.is_total && item.span.start <= f.name_span.start && f.name_span.end <= h.span.start && h.span.end <= item.span.end =>
+        {
+            Some((f, item.span))
+        }
+        _ => None,
+    })
+}
+
+/// Which candidates type-check when filled in (Fable F-H8). Candidates of
+/// holes inside plain top-level functions are all checked by ONE frontend
+/// run: each becomes a renamed copy of its function, with the hole filled,
+/// appended to the file, and a copy is valid when no error falls inside it
+/// and its effect row equals the original function's. Other holes fall back
+/// to one full check per candidate for the best few.
+fn validate_all(c: &Checked, jobs: &[(&HoleGoal, Vec<String>)]) -> Vec<Vec<bool>> {
+    let mut out: Vec<Vec<bool>> = jobs.iter().map(|(_, cs)| vec![false; cs.len()]).collect();
+    let mut batched: Vec<(usize, &HoleGoal, &crate::ast::FnDecl, Span)> = Vec::new();
+    for (k, (h, cands)) in jobs.iter().enumerate() {
+        match enclosing_fn(c, h) {
+            Some((f, span)) if h.source == c.entry => batched.push((k, h, f, span)),
+            _ => {
+                for (i, text) in cands.iter().enumerate().take(MAX_SINGLY_VALIDATED) {
+                    out[k][i] = validate(c, h, text);
+                }
+            }
+        }
+    }
+    if batched.is_empty() {
+        return out;
+    }
+    let file = c.sources.get(c.entry);
+    let mut text = file.text.clone();
+    // (job, candidate, copy start, copy end, copy name, original name)
+    let mut copies: Vec<(usize, usize, usize, usize, String, String)> = Vec::new();
+    for &(k, h, f, span) in &batched {
+        let item = &file.text[span.start..span.end];
+        let rel = |o: usize| o - span.start;
+        for (i, cand) in jobs[k].1.iter().enumerate() {
+            let name = format!("kerd_fill_{}_{}", k, i);
+            let copy = format!(
+                "{}{}{}{}{}",
+                &item[..rel(f.name_span.start)],
+                name,
+                &item[rel(f.name_span.end)..rel(h.span.start)],
+                cand,
+                &item[rel(h.span.end)..]
+            );
+            text.push_str("\n\n");
+            let start = text.len();
+            text.push_str(&copy);
+            copies.push((k, i, start, text.len(), name, f.name.clone()));
+        }
+    }
+    text.push('\n');
+    let loader = driver::memory_loader(
+        c.sources
+            .files()
+            .iter()
+            .filter(|f| f.id != c.entry && f.name != driver::PRELUDE_NAME)
+            .map(|f| (f.name.clone(), f.text.clone()))
+            .collect(),
+    );
+    let new = driver::check(driver::load(&file.name, &text, &loader));
+    let mut bad = vec![false; copies.len()];
+    for d in new.diagnostics.iter().filter(|d| d.is_error()) {
+        let at = copies.iter().position(|cp| d.source == new.entry && cp.2 <= d.span.start && d.span.start < cp.3);
+        match at {
+            Some(j) => bad[j] = true,
+            // An error outside every copy: nothing can be trusted.
+            None => return out,
+        }
+    }
+    let def_of = |r: &crate::resolve::Resolved, src, name: &str| {
+        r.defs.iter().find(|d| d.source == src && d.name == name && d.kind == crate::resolve::DefKind::Fn).map(|d| d.id)
+    };
+    for (j, (k, i, _, _, name, original)) in copies.iter().enumerate() {
+        if bad[j] {
+            continue;
+        }
+        // A fill may not widen its function's inferred effect row.
+        let old = def_of(&c.resolved, c.entry, original).and_then(|d| c.typed.fn_rows.get(&d));
+        let next = def_of(&new.resolved, new.entry, name).and_then(|d| new.typed.fn_rows.get(&d));
+        let same = match (old, next) {
+            (Some(o), Some(n)) => TyPrinter::new(&c.resolved, &c.typed.subst).row(o) == TyPrinter::new(&new.resolved, &new.typed.subst).row(n),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        out[*k][*i] = same;
+    }
+    out
+}
+
+pub(crate) fn synthesize(c: &Checked, nodes: &Nodes, h: &HoleGoal) -> HoleCandidates {
+    let p = search(c, nodes, h, SEARCH_BUDGET);
+    let texts: Vec<String> = p.ranked.iter().map(|(t, _)| t.clone()).collect();
+    let valid = validate_all(c, &[(h, texts)]).pop().unwrap_or_default();
+    finish(c, h, p, &valid)
+}
+
 pub(crate) fn synthesize_all(c: &Checked, nodes: &Nodes) -> Vec<HoleCandidates> {
-    c.holes()
-        .iter()
-        .filter(|h| h.source == c.entry)
-        .map(|h| synthesize(c, nodes, h))
-        .collect()
+    let holes: Vec<&HoleGoal> = c.holes().iter().filter(|h| h.source == c.entry).collect();
+    // One request shares the search budget between its holes.
+    let each = (SEARCH_BUDGET / holes.len().max(1) as u32).max(MIN_HOLE_BUDGET);
+    let pending: Vec<Pending> = holes.iter().map(|h| search(c, nodes, h, each)).collect();
+    let jobs: Vec<(&HoleGoal, Vec<String>)> =
+        holes.iter().zip(&pending).map(|(h, p)| (*h, p.ranked.iter().map(|(t, _)| t.clone()).collect())).collect();
+    let valid = validate_all(c, &jobs);
+    holes.into_iter().zip(pending).zip(valid).map(|((h, p), v)| finish(c, h, p, &v)).collect()
 }

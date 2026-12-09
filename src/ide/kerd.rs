@@ -70,6 +70,8 @@ struct Entry {
     dependencies: BTreeSet<String>,
     // Ker's contract prover inspects callees' bodies, not just signatures.
     body_sensitive: bool,
+    /// Hole synthesis for this revision, computed on first request.
+    holes: std::cell::OnceCell<Vec<HoleCandidates>>,
 }
 
 #[derive(Default)]
@@ -80,26 +82,45 @@ pub struct KerdDb {
     stats: Stats,
 }
 
+/// The module file `use a::b` names from the document `root`, resolved as
+/// the batch driver does (Fable F-M8): `a/b.ker` next to the importing
+/// file, from an open buffer or else from disk for a `file:` document. An
+/// opaque document URI with no directory (`untitled:`) resolves no imports.
 fn resolve_uri(files: &BTreeMap<String, String>, root: &str, path: &[String]) -> Option<String> {
     let want = format!("{}.ker", path.join("/"));
-    let relative = root
-        .rsplit_once('/')
-        .map(|(dir, _)| format!("{dir}/{want}"))
-        .unwrap_or_else(|| want.clone());
+    let relative = match root.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{want}"),
+        // A bare relative name (`main.ker`) sits in the current directory;
+        // an opaque URI (`untitled:Untitled-1`) has no directory.
+        None if !root.contains(':') => want,
+        None => return None,
+    };
     if files.contains_key(&relative) {
         return Some(relative);
     }
-    if files.contains_key(&want) {
-        return Some(want);
+    file_path(&relative).filter(|p| std::path::Path::new(p).is_file()).map(|_| relative)
+}
+
+/// The local path of a `file://` URI (percent-decoded).
+fn file_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    let suffix = format!("/{want}");
-    let mut matches = files.keys().filter(|n| n.ends_with(&suffix));
-    let first = matches.next()?;
-    if matches.next().is_none() {
-        Some(first.clone())
-    } else {
-        None
-    }
+    String::from_utf8(out).ok()
 }
 
 impl KerdDb {
@@ -146,10 +167,19 @@ impl KerdDb {
             driver::load(uri, text, &|path| {
                 let target = resolve_uri(&self.files, uri, path);
                 imports.borrow_mut().insert(path.to_vec(), target.clone());
-                target.map(|n| (n.clone(), self.files[&n].clone()))
+                target.and_then(|n| {
+                    let text = match self.files.get(&n) {
+                        Some(t) => t.clone(),
+                        None => std::fs::read_to_string(file_path(&n)?).ok()?,
+                    };
+                    Some((n, text))
+                })
             })
         };
-        let checked = driver::check(front);
+        let mut checked = driver::check(front);
+        // The batch `check` also reports `@tco` calls the backend cannot
+        // turn into jumps (Fable F-H2).
+        driver::check_tco_backend(&mut checked);
         let module = checked.resolved.entry_module();
         let m = &checked.resolved.modules[module];
         let source = checked.sources.get(checked.entry);
@@ -182,16 +212,19 @@ impl KerdDb {
                     selection_span,
                     doc,
                 });
-            } else if matches!(
-                &item.kind,
-                ItemKind::Impl(_)
-                    | ItemKind::Use(UseDecl {
-                        vis: Visibility::Pub | Visibility::PubPkg,
-                        ..
-                    })
-            ) {
-                // Impl selection and reexports are part of the interface.
+            } else if matches!(&item.kind, ItemKind::Impl(_) | ItemKind::Use(_)) {
+                // Impl selection, reexports and imports are part of the
+                // interface: a private `use x::{T}` decides which `T` a pub
+                // signature means, though both print as `T` (Fable F-B5).
                 interface.push(source.slice(item.span).into());
+            }
+            // Type definitions of any visibility: a pub function can return
+            // a private struct, and downstream code then uses its fields.
+            if matches!(
+                &item.kind,
+                ItemKind::Type(_) | ItemKind::Struct(_) | ItemKind::Alias(_) | ItemKind::Effect(_) | ItemKind::Trait(_) | ItemKind::Row(_)
+            ) {
+                interface.push(format!("type:{}", source.slice(item.span)));
             }
         }
         // Do not reuse downstream diagnostics when a dependency becomes invalid.
@@ -208,17 +241,18 @@ impl KerdDb {
             syntax: source.sha256_digest().into(),
             interface: crate::sha256::sha256_hex(&encoded),
         };
-        let changed = self
-            .entries
-            .get(uri)
-            .is_none_or(|old| old.fingerprints.interface != fingerprints.interface);
-        let dependencies = checked
+        let dependencies: BTreeSet<String> = checked
             .sources
             .files()
             .iter()
             .filter(|s| s.id != checked.entry && s.name != driver::PRELUDE_NAME)
             .map(|s| s.name.clone())
             .collect();
+        // A module whose imports changed changes its dependents' dependency
+        // sets too, so they must be rechecked to learn them (Astra A10).
+        let changed = self.entries.get(uri).is_none_or(|old| {
+            old.fingerprints.interface != fingerprints.interface || old.dependencies != dependencies
+        });
         // A signature-only cutoff is sound for type/effect queries but not
         // for root diagnostics whose contract prover consumes imported
         // result intervals, O(1) checks, or termination facts. Conservatively
@@ -254,6 +288,7 @@ impl KerdDb {
                 imports,
                 dependencies,
                 body_sensitive,
+                holes: std::cell::OnceCell::new(),
             },
         );
         changed
@@ -272,22 +307,34 @@ impl KerdDb {
         }
         // All cached roots that consumed a changed interface use the current
         // sources on recheck; transitive imports are recorded by the driver.
-        let downstream: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(uri, entry)| {
-                !dirty.contains(*uri)
-                    && (entry.dependencies.iter().any(|dep| {
-                        changed.contains(dep) || (entry.body_sensitive && dirty.contains(dep))
-                    }) || entry
-                        .imports
-                        .iter()
-                        .any(|(path, old)| resolve_uri(&self.files, uri, path) != *old))
-            })
-            .map(|(uri, _)| uri.clone())
-            .collect();
-        for uri in downstream {
-            self.recheck(&uri);
+        // Propagate to a fixpoint: a recheck that changes a root's interface
+        // or dependency set can invalidate the roots that import it (Astra
+        // A10). Each root is rechecked at most once per refresh.
+        let mut done = dirty.clone();
+        loop {
+            let downstream: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(uri, entry)| {
+                    !done.contains(*uri)
+                        && (entry.dependencies.iter().any(|dep| {
+                            changed.contains(dep) || (entry.body_sensitive && dirty.contains(dep))
+                        }) || entry
+                            .imports
+                            .iter()
+                            .any(|(path, old)| resolve_uri(&self.files, uri, path) != *old))
+                })
+                .map(|(uri, _)| uri.clone())
+                .collect();
+            if downstream.is_empty() {
+                break;
+            }
+            for uri in downstream {
+                done.insert(uri.clone());
+                if self.recheck(&uri) {
+                    changed.insert(uri);
+                }
+            }
         }
     }
 
@@ -308,10 +355,15 @@ impl KerdDb {
         };
         // The older frontend's hole hint may incorrectly suggest a single
         // edit before backtracking finds ambiguity. The IDE never publishes it.
+        // A module that an import cycle loads a second time under its own
+        // name reports there (`E_MODULE_CYCLE`, Fable F-H6): match by name.
+        let entry_name = &e.checked.sources.get(e.checked.entry).name;
+        let mut seen = std::collections::HashSet::new();
         e.checked
             .diagnostics
             .iter()
-            .filter(|d| d.source == e.checked.entry)
+            .filter(|d| d.source == e.checked.entry || e.checked.sources.get(d.source).name == *entry_name)
+            .filter(|d| seen.insert((d.code.clone(), d.span, d.message.clone())))
             .cloned()
             .map(|mut d| {
                 if d.code == "H_HOLE" {
@@ -348,7 +400,7 @@ impl KerdDb {
         let Some(e) = self.query(uri) else {
             return vec![];
         };
-        holes::synthesize_all(&e.checked, &e.nodes)
+        e.holes.get_or_init(|| holes::synthesize_all(&e.checked, &e.nodes)).clone()
     }
 
     pub fn hover(&mut self, uri: &str, line: usize, col: usize) -> Option<Hover> {

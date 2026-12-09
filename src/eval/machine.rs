@@ -12,6 +12,11 @@ use crate::host::{EvalStats, HostEnv};
 use crate::span::Span;
 
 use super::trap::{EvalError, TrapCategory, KEY_ERROR_PREFIX};
+/// The deepest the evaluator's continuation stack may grow before it traps
+/// with `E_TRAP_STACK_OVERFLOW`; a few frames per pending call, so roughly a
+/// million nested calls.
+pub(crate) const MAX_EVAL_FRAMES: usize = 2_000_000;
+
 use super::value::{compare_checked, key_cmp_checked, register_collections, show, type_name, ClosureValue, Value, MAX_VALUE_DEPTH};
 
 /// The life cycle of a continuation, tracked explicitly (never inferred
@@ -433,6 +438,15 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.shown_at(v, 0)
     }
 
+    /// The trap for a continuation stack past [`MAX_EVAL_FRAMES`] (Fable
+    /// F-H11: unbounded recursion used to grow the heap until the OS killed
+    /// the process); exit code 3 like every runtime trap.
+    fn call_too_deep(&mut self) -> EvalError {
+        self.stack.clear();
+        self.pending_ev.clear();
+        self.trap(TrapCategory::StackOverflow, "E_TRAP_STACK_OVERFLOW", format!("stack overflow: the evaluation is nested more than {} frames deep (unbounded recursion?).", MAX_EVAL_FRAMES))
+    }
+
     /// The trap for a value nested past [`MAX_VALUE_DEPTH`] (Fable Medium:
     /// it used to overflow the host stack and abort the process).
     pub(super) fn too_deep(&self) -> EvalError {
@@ -636,6 +650,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             let r = match step {
                 Step::Eval(e) => {
                     self.stats.steps += 1;
+                    if self.stack.len() > MAX_EVAL_FRAMES {
+                        return Err(self.call_too_deep());
+                    }
                     let r = self.eval(e);
                     if let Some(g) = self.uninit_read.take() {
                         Err(self.uninit_global(g))

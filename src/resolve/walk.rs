@@ -996,7 +996,7 @@ impl Walker<'_> {
                         self.err("E_NOT_A_VALUE", path.span, msg);
                         return;
                     }
-                    if self.r.def(d).is_std && path.qual.is_empty() {
+                    if self.r.def(d).is_std && (path.qual.is_empty() || super::sugar::is_home_qual(&path.qual)) {
                         self.edge_head_variants(&path.name);
                     }
                 }

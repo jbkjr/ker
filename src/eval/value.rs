@@ -308,6 +308,30 @@ fn key_cmp_at(a: &Value, b: &Value, depth: usize) -> Result<Ordering, TooDeep> {
                 }
                 Ok(xs.len().cmp(&ys.len()))
             }
+            // v0.4-rc2 (Fable B9): two closures are never silently equal.
+            // They are the same value only when they run the same code over
+            // equal captures (extensionally equal); otherwise they order by
+            // code, then captures, so an executable law whose sides return
+            // different functions is observed as different.
+            (Value::Closure(x), Value::Closure(y)) => {
+                if std::ptr::eq(Rc::as_ptr(x) as *const u8, Rc::as_ptr(y) as *const u8) {
+                    return Ok(Ordering::Equal);
+                }
+                match x.func.index().cmp(&y.func.index()) {
+                    Ordering::Equal => {
+                        for (cx, cy) in x.captures.iter().zip(y.captures.iter()) {
+                            let o = key_cmp_at(cx, cy, depth + 1)?;
+                            if o != Ordering::Equal {
+                                return Ok(o);
+                            }
+                        }
+                        Ok(x.captures.len().cmp(&y.captures.len()))
+                    }
+                    o => Ok(o),
+                }
+            }
+            // A continuation is equal only to itself.
+            (Value::Cont(x), Value::Cont(y)) => Ok((Rc::as_ptr(x) as *const u8 as usize).cmp(&(Rc::as_ptr(y) as *const u8 as usize))),
             _ => Ok(compare_at(a, b, true, depth)?.unwrap_or(Ordering::Equal)),
         };
     }

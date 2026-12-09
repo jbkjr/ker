@@ -10,51 +10,89 @@ use crate::span::Span;
 pub const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 
+/// Why a message could not be read: `fatal` when the stream itself is
+/// gone (end of input inside a header block, or an I/O error); otherwise the
+/// malformed message was consumed and the next one can be read.
+#[derive(Debug)]
+pub struct TransportError {
+    pub message: String,
+    pub fatal: bool,
+}
+
 pub fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<String>, String> {
-    let mut length = None;
+    read_lsp_frame(reader).map_err(|e| e.message)
+}
+
+/// Read one framed message. A malformed header block is skipped to its blank
+/// line, and a body that cannot be used (too large, not UTF-8) is consumed,
+/// so the stream stays in sync after a recoverable error (Fable F-L6).
+pub fn read_lsp_frame(reader: &mut impl BufRead) -> Result<Option<String>, TransportError> {
+    let fatal = |message: String| TransportError { message, fatal: true };
+    let mut length: Option<usize> = None;
+    let mut problem: Option<String> = None;
     let mut total = 0;
     loop {
         let mut line = Vec::new();
         // Bound header allocation as well as the body allocation.
-        let read = std::io::Read::take(&mut *reader, (MAX_HEADER_BYTES - total + 1) as u64)
+        let read = std::io::Read::take(&mut *reader, (MAX_HEADER_BYTES + 1) as u64)
             .read_until(b'\n', &mut line)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| fatal(e.to_string()))?;
         if read == 0 {
-            return if total == 0 {
-                Ok(None)
-            } else {
-                Err("EOF in LSP headers".into())
-            };
+            return if total == 0 { Ok(None) } else { Err(fatal("EOF in LSP headers".into())) };
         }
         total += read;
         if total > MAX_HEADER_BYTES {
-            return Err("LSP headers too large".into());
+            problem.get_or_insert_with(|| "LSP headers too large".into());
         }
-        let line = std::str::from_utf8(&line).map_err(|e| e.to_string())?;
-        let line = line
-            .strip_suffix("\r\n")
-            .ok_or("invalid LSP header line ending")?;
+        if !line.ends_with(b"\n") {
+            // An over-long line: keep consuming it.
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            problem.get_or_insert_with(|| "LSP header is not UTF-8".into());
+            continue;
+        };
+        let Some(line) = line.strip_suffix("\r\n") else {
+            problem.get_or_insert_with(|| "invalid LSP header line ending".into());
+            if line.trim().is_empty() {
+                break;
+            }
+            continue;
+        };
         if line.is_empty() {
             break;
         }
-        let (key, value) = line.split_once(':').ok_or("malformed LSP header")?;
+        let Some((key, value)) = line.split_once(':') else {
+            problem.get_or_insert_with(|| "malformed LSP header".into());
+            continue;
+        };
         if key.eq_ignore_ascii_case("Content-Length") {
             if length.is_some() {
-                return Err("duplicate Content-Length".into());
+                problem.get_or_insert_with(|| "duplicate Content-Length".into());
+                continue;
             }
-            let len = value
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| "invalid Content-Length")?;
-            if len > MAX_LSP_MESSAGE_BYTES {
-                return Err("LSP body too large".into());
+            match value.trim().parse::<usize>() {
+                Ok(len) => length = Some(len),
+                Err(_) => {
+                    problem.get_or_insert_with(|| "invalid Content-Length".into());
+                }
             }
-            length = Some(len);
         }
     }
-    let mut body = vec![0; length.ok_or("missing Content-Length")?];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    String::from_utf8(body).map(Some).map_err(|e| e.to_string())
+    let recoverable = |message: String| TransportError { message, fatal: false };
+    let Some(len) = length else {
+        return Err(recoverable(problem.unwrap_or_else(|| "missing Content-Length".into())));
+    };
+    if len > MAX_LSP_MESSAGE_BYTES {
+        std::io::copy(&mut std::io::Read::take(&mut *reader, len as u64), &mut std::io::sink()).map_err(|e| fatal(e.to_string()))?;
+        return Err(recoverable("LSP body too large".into()));
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).map_err(|e| fatal(e.to_string()))?;
+    if let Some(p) = problem {
+        return Err(recoverable(p));
+    }
+    String::from_utf8(body).map(Some).map_err(|e| recoverable(e.to_string()))
 }
 
 pub fn write_lsp_message(writer: &mut impl Write, body: &str) -> Result<(), String> {
@@ -177,10 +215,16 @@ impl LspServer {
         writer: &mut impl Write,
     ) -> Result<bool, String> {
         while !self.exited() {
-            let Some(body) = read_lsp_message(reader)? else {
-                break;
+            let replies = match read_lsp_frame(reader) {
+                Ok(Some(body)) => self.handle_message(&body),
+                Ok(None) => break,
+                // The stream ended mid-message: stop as at end of input.
+                Err(e) if e.fatal && e.message.starts_with("EOF") => break,
+                Err(e) if e.fatal => return Err(e.message),
+                // A malformed message gets a JSON-RPC error; keep serving.
+                Err(e) => vec![error(Json::Null, -32700, &format!("Parse error: {}", e.message))],
             };
-            for msg in self.handle_message(&body) {
+            for msg in replies {
                 write_lsp_message(writer, &msg.to_compact())?;
             }
         }
@@ -524,15 +568,13 @@ fn apply_changes(old: &str, changes: &[Json]) -> Option<String> {
         if let Some(r) = change.get("range") {
             let (sl, sc) = read_pos(r.get("start")?)?;
             let (el, ec) = read_pos(r.get("end")?)?;
-            let start = byte_offset(&text, sl, sc)?;
-            let end = byte_offset(&text, el, ec)?;
+            // LSP: a character past the end of its line means the end of
+            // the line, and a line past the end means the end of the text;
+            // `rangeLength` is deprecated and ignored (Fable F-H7).
+            let start = clamped_offset(&text, sl, sc);
+            let end = clamped_offset(&text, el, ec);
             if start > end {
                 return None;
-            }
-            if let Some(len) = change.get("rangeLength") {
-                if usize::try_from(len.as_i64()?).ok()? != text[start..end].encode_utf16().count() {
-                    return None;
-                }
             }
             text.replace_range(start..end, replacement);
         } else {
@@ -540,4 +582,28 @@ fn apply_changes(old: &str, changes: &[Json]) -> Option<String> {
         }
     }
     Some(text)
+}
+
+/// The byte offset of an LSP position, clamped as the protocol requires: a
+/// column past the end of the line is the end of the line (before any
+/// `\r\n`), a line past the last is the end of the text, and a column
+/// inside a UTF-16 surrogate pair moves to the start of its character.
+fn clamped_offset(text: &str, line: usize, col: usize) -> usize {
+    let mut start = 0;
+    for _ in 0..line {
+        match text[start..].find('\n') {
+            Some(i) => start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let row = text[start..].split('\n').next().unwrap_or("");
+    let row = row.strip_suffix('\r').unwrap_or(row);
+    let mut units = 0;
+    for (i, ch) in row.char_indices() {
+        if units + ch.len_utf16() > col {
+            return start + i;
+        }
+        units += ch.len_utf16();
+    }
+    start + row.len()
 }

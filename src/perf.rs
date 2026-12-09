@@ -72,6 +72,7 @@ pub fn perf_diagnostics(c: &Checked) -> Vec<PerfDiag> {
             "Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`).",
         ));
     }
+    backend_tco(c, &mut out);
     non_tail_handlers(c, &mut out);
     out.sort_by_key(|p| (p.diagnostic.source.0, p.diagnostic.span.start, p.kind));
     out.dedup_by(|a, b| a.kind == b.kind && a.diagnostic.source == b.diagnostic.source && a.diagnostic.span == b.diagnostic.span);
@@ -160,36 +161,100 @@ fn in_place_update(s: &Stmt) -> Option<(&str, Span)> {
     (receiver == Some(target.name.as_str())).then_some((target.name.as_str(), *span))
 }
 
-/// References to `name` in `b` that keep a second handle on it for the
-/// rest of the iteration: `let a = name`, `var a = name`, or `name` stored
-/// into another collection or data structure.
-fn aliases_in(b: &Block, name: &str) -> Vec<Span> {
-    let mut out = Vec::new();
+/// Every statement of `b`, in source order, including those of nested
+/// blocks (`if`, `match` arms, lambdas, local functions).
+fn each_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+    fn in_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+        crate::totality::for_each_child(e, &mut |c| match c {
+            crate::totality::Child::Expr(x) => in_expr(x, f),
+            crate::totality::Child::Block(x) => each_stmt(x, f),
+        });
+    }
     for s in &b.stmts {
+        f(s);
         match s {
-            Stmt::Let { value, .. } | Stmt::Var { value, .. } if var_name(value) == Some(name) => out.push(value.span),
-            _ => {}
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => in_expr(value, f),
+            Stmt::Assign { target, value, .. } => {
+                for seg in &target.segs {
+                    if let PlaceSeg::Index(i) = seg {
+                        in_expr(i, f);
+                    }
+                }
+                in_expr(value, f);
+            }
+            Stmt::Fn(d) => each_stmt(&d.body, f),
         }
     }
-    let mut stored = |e: &Expr| {
-        let elems: Vec<&Expr> = match &e.kind {
-            ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().collect(),
-            ExprKind::Call(callee, args) => match &callee.kind {
-                ExprKind::Var(p) if matches!(p.name.as_str(), "push" | "insert" | "set" | "append") => args.iter().skip(1).collect(),
-                ExprKind::Field(_, m, _) if matches!(m.as_str(), "push" | "insert" | "set" | "append") => args.iter().collect(),
-                ExprKind::Ctor(_) => args.iter().collect(),
-                _ => Vec::new(),
-            },
+    if let Some(t) = &b.tail {
+        in_expr(t, f);
+    }
+}
+
+/// Does evaluating `value` keep a second handle on the collection `x`:
+/// `x` itself, a tuple, array or constructor holding it, or a closure that
+/// captures it?
+fn holds(value: &Expr, x: &str) -> bool {
+    let direct = |e: &Expr| var_name(e) == Some(x);
+    match &value.kind {
+        _ if direct(value) => true,
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().any(direct),
+        ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Ctor(_)) => args.iter().any(direct),
+        ExprKind::Lambda(..) => first_use(value, x).is_some(),
+        _ => false,
+    }
+}
+
+/// `x` stored into another collection (`push(ys, x)`, `ys.push(x)`), which
+/// outlives the iteration.
+fn stored_elsewhere(value: &Expr, x: &str) -> Option<Span> {
+    let mut hit = None;
+    visit_expr(value, &mut |e| {
+        let ExprKind::Call(callee, args) = &e.kind else { return };
+        let stored: Vec<&Expr> = match &callee.kind {
+            ExprKind::Var(p) if matches!(p.name.as_str(), "push" | "insert" | "set" | "append") => args.iter().skip(1).collect(),
+            ExprKind::Field(recv, m, _) if matches!(m.as_str(), "push" | "insert" | "set" | "append") && var_name(recv) != Some(x) => args.iter().collect(),
             _ => Vec::new(),
         };
-        for x in elems {
-            if var_name(x) == Some(name) {
-                out.push(x.span);
-            }
+        if let Some(a) = stored.into_iter().find(|a| var_name(a) == Some(x)) {
+            hit.get_or_insert(a.span);
         }
-    };
-    visit_block(b, &mut stored);
-    out
+    });
+    hit
+}
+
+/// The reference that forces the in-place update of `x` at `update` to
+/// copy (Astra A20 / Fable F-H10), in statement order: an alias bound
+/// before the update and still used after it in the same iteration, or a
+/// handle that outlives the iteration (assigned to another variable or
+/// stored in another collection) anywhere in the loop. An alias that is
+/// dead before the update, or created after it, costs nothing.
+fn copy_forcing_alias(stmts: &[&Stmt], uses: &[(String, usize)], x: &str, update: Span) -> Option<Span> {
+    let used_after = |names: &[String]| uses.iter().any(|(n, at)| *at >= update.end && names.contains(n));
+    for s in stmts {
+        match s {
+            Stmt::Let { pat, value, span, .. } if span.start < update.start && holds(value, x) => {
+                let names: Vec<String> = pat.binders().into_iter().map(|(_, n)| n).collect();
+                if used_after(&names) {
+                    return Some(value.span);
+                }
+            }
+            Stmt::Var { name, value, span, .. } if span.start < update.start && holds(value, x) => {
+                if used_after(std::slice::from_ref(name)) {
+                    return Some(value.span);
+                }
+            }
+            Stmt::Assign { target, value, .. } if target.name != x && holds(value, x) => return Some(value.span),
+            _ => {}
+        }
+        let value = match s {
+            Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => value,
+            Stmt::Fn(_) => continue,
+        };
+        if let Some(at) = stored_elsewhere(value, x) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 fn copy_in_loop(source: SourceId, file: &crate::span::SourceFile, body: &Block, out: &mut Vec<PerfDiag>) {
@@ -222,28 +287,75 @@ fn copy_in_loop(source: SourceId, file: &crate::span::SourceFile, body: &Block, 
         walk_block(b, &mut push);
     }
     collect(body, &mut loops);
+    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
     for lb in loops {
-        let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
-        for s in &lb.stmts {
+        let mut stmts: Vec<&Stmt> = Vec::new();
+        each_stmt(lb, &mut |s| stmts.push(s));
+        // Every read of a name in the iteration, by position.
+        let mut uses: Vec<(String, usize)> = Vec::new();
+        visit_block(lb, &mut |e| {
+            if let Some(n) = var_name(e) {
+                uses.push((n.to_string(), e.span.start));
+            }
+        });
+        for s in &stmts {
+            if let Stmt::Assign { target, .. } = s {
+                uses.push((target.name.clone(), target.name_span.start));
+            }
+        }
+        for s in &stmts {
             let Some((name, span)) = in_place_update(s) else { continue };
-            let aliases = aliases_in(lb, name);
-            let Some(alias) = aliases.first() else { continue };
-            let at = file.line_col(alias.start);
+            let Some(alias) = copy_forcing_alias(&stmts, &uses, name, span) else { continue };
             if !seen.insert((name.to_string(), span.start)) {
                 continue;
             }
+            let at = file.line_col(alias.start);
             out.push(PerfDiag::new(
                 "copy_in_loop",
                 "W_PERF_COPY_IN_LOOP",
                 source,
                 span,
                 format!(
-                    "`{name}` is updated in place inside a loop while another reference to it (`{}` at line {}, column {}) is still alive in the same iteration, so every iteration copies the whole collection (copy-on-write).",
-                    file.slice(*alias), at.line, at.col
+                    "`{name}` is updated in place inside a loop while another reference to it (`{}` at line {}, column {}) is still alive, so every iteration copies the whole collection (copy-on-write).",
+                    file.slice(alias), at.line, at.col
                 ),
-                "Read what you need from the collection before the loop (or copy only the element you need), so the loop updates a unique collection in place.",
+                "Read what you need from the collection before the update (or copy only the element you need), so the loop updates a unique collection in place.",
             ));
         }
+    }
+}
+
+/// Recursive user functions the native back end cannot compile as loops
+/// although the syntactic walk found nothing (Fable F-H10: mutual recursion
+/// between `@fbip` functions with unique parameters, and the like): the
+/// back end's own `@tco` check, run as if every user function asked for it.
+fn backend_tco(c: &Checked, out: &mut Vec<PerfDiag>) {
+    if !c.ok() {
+        return;
+    }
+    let Ok(mut program) = crate::lower::lower_program(c) else { return };
+    let user = |src: u32| c.sources.files().iter().any(|f| f.id.0 == src && f.name != crate::driver::PRELUDE_NAME);
+    for f in &mut program.functions {
+        if user(f.source) {
+            f.tco = true;
+        }
+    }
+    let known: Vec<(SourceId, Span)> = out.iter().filter(|p| p.kind == "tco_broken").map(|p| (p.diagnostic.source, p.diagnostic.span)).collect();
+    for e in crate::native::tco_check(&program) {
+        let (Some(src), Some(span)) = (e.source, e.span) else { continue };
+        let source = SourceId(src);
+        if known.iter().any(|(s, k)| *s == source && span.start <= k.start && k.end <= span.end) {
+            continue;
+        }
+        let message = e.message.replacen("is marked `@tco`, but", "is recursive, but the native back end finds that", 1);
+        out.push(PerfDiag::new(
+            "tco_broken",
+            "W_PERF_TCO_BROKEN",
+            source,
+            span,
+            message,
+            "Make each recursive call the last thing the function does, and avoid unique (`@fbip`) parameters across a mutually recursive cycle, so the cycle compiles to a loop.",
+        ));
     }
 }
 

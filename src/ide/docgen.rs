@@ -29,6 +29,10 @@ pub enum DocTestMode {
     Run,
     Ignore,
     CompileFail,
+    /// `ker,no_run`: the example must compile but is not run.
+    NoRun,
+    /// A fence that is never closed; `source` holds the error message.
+    Malformed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,39 +123,109 @@ pub(crate) fn doc_text(comments: &[&Comment]) -> String {
 }
 
 fn scan_tests(file: &SourceFile, item: &str, comments: &[&Comment], out: &mut Vec<DocTest>) {
-    let mut fence: Option<(Option<DocTestMode>, usize, String)> = None;
-    let mut index = 0;
-    for c in comments {
-        let text = comment_line(c);
-        let trimmed = text.trim();
-        if let Some((mode, line, src)) = &mut fence {
-            if trimmed == "```" {
-                if let Some(mode) = *mode {
-                    out.push(DocTest {
-                        file: file.name.clone(),
-                        item: item.into(),
-                        block_index: index,
-                        line: *line,
-                        source: std::mem::take(src),
-                        mode,
-                    });
-                    index += 1;
-                }
-                fence = None;
-            } else {
-                src.push_str(text);
-                src.push('\n');
-            }
-        } else if let Some(tag) = trimmed.strip_prefix("```") {
-            let mode = match tag.trim() {
-                "ker" => Some(DocTestMode::Run),
-                "ker,ignore" => Some(DocTestMode::Ignore),
-                "ker,compile_fail" => Some(DocTestMode::CompileFail),
-                _ => None,
-            };
-            fence = Some((mode, file.line_col(c.span.start).line, String::new()));
+    let lines = comments.iter().map(|c| (file.line_col(c.span.start).line, comment_line(c)));
+    out.extend(parse_fences(&file.name, item, lines));
+}
+
+/// The doctest mode a fence's info string selects (`None`: not a Ker
+/// example). The language is the first word, case-insensitive; attributes
+/// follow after commas or spaces (`ker,no_run`, `Ker title="x"`,
+/// `ker, compile_fail`); unknown attributes are ignored.
+pub fn fence_mode(info: &str) -> Option<DocTestMode> {
+    let info = info.trim();
+    let mut words = info.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty());
+    let lang = words.next()?;
+    let lang = lang.strip_prefix('{').unwrap_or(lang).trim_start_matches('.');
+    let lang = lang.trim_end_matches('}');
+    if !lang.eq_ignore_ascii_case("ker") {
+        return None;
+    }
+    let mut mode = DocTestMode::Run;
+    for w in words {
+        let w = w.trim_start_matches('.').trim_end_matches('}').to_ascii_lowercase();
+        match w.as_str() {
+            "ignore" => mode = DocTestMode::Ignore,
+            "compile_fail" => mode = DocTestMode::CompileFail,
+            "no_run" if mode == DocTestMode::Run => mode = DocTestMode::NoRun,
+            _ => {}
         }
     }
+    Some(mode)
+}
+
+/// An opening or closing code fence: (fence character, run length, info
+/// string) when `line` starts (after up to three spaces) with three or more
+/// backticks or tildes (CommonMark).
+fn fence_of(line: &str) -> Option<(char, usize, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let ch = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = rest.chars().take_while(|c| *c == ch).count();
+    if n < 3 {
+        return None;
+    }
+    let info = &rest[n..];
+    // A backtick fence's info string cannot contain a backtick.
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((ch, n, info))
+}
+
+/// The fenced Ker examples among `lines` (one-based line number, text).
+/// Fences follow CommonMark: three or more backticks or tildes, closed by a
+/// run of the same character at least as long with nothing after it, so a
+/// four-backtick fence can wrap a three-backtick one. A fence left open at
+/// the end becomes a doctest that fails with `E_DOCTEST_UNTERMINATED`
+/// instead of silently testing nothing (Fable F-H1).
+pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = (usize, &'a str)>) -> Vec<DocTest> {
+    let mut out = Vec::new();
+    // (fence char, run length, mode, opening line, source)
+    let mut open: Option<(char, usize, Option<DocTestMode>, usize, String)> = None;
+    let mut index = 0;
+    for (line_no, text) in lines {
+        match &mut open {
+            Some((ch, n, mode, start, src)) => {
+                let closes = fence_of(text).is_some_and(|(c, m, info)| c == *ch && m >= *n && info.trim().is_empty());
+                if closes {
+                    if let Some(mode) = *mode {
+                        out.push(DocTest { file: file.into(), item: item.into(), block_index: index, line: *start, source: std::mem::take(src), mode });
+                        index += 1;
+                    }
+                    open = None;
+                } else {
+                    src.push_str(text);
+                    src.push('\n');
+                }
+            }
+            None => {
+                if let Some((ch, n, info)) = fence_of(text) {
+                    open = Some((ch, n, fence_mode(info), line_no, String::new()));
+                }
+            }
+        }
+    }
+    if let Some((ch, n, _, start, _)) = open {
+        let fence: String = std::iter::repeat_n(ch, n).collect();
+        out.push(DocTest {
+            file: file.into(),
+            item: item.into(),
+            block_index: index,
+            line: start,
+            source: format!("E_DOCTEST_UNTERMINATED: the {} code fence opened on line {} is never closed; close it with a line of at least {} {} characters, or nothing after it is tested.", fence, start, n, if ch == '`' { "backtick" } else { "tilde" }),
+            mode: DocTestMode::Malformed,
+        });
+    }
+    out
+}
+
+/// The fenced Ker examples of a Markdown file as doctests (see
+/// [`parse_fences`]).
+pub fn markdown_doctests(file: &str, text: &str) -> Vec<DocTest> {
+    parse_fences(file, "", text.lines().enumerate().map(|(i, l)| (i + 1, l)))
 }
 
 pub(crate) fn item_signature(
@@ -326,8 +400,46 @@ pub fn run_doctests(m: &DocModule) -> Vec<DocTestResult> {
     run_doctests_with(m, &driver::no_loader)
 }
 
+/// The per-example time limit: `KER_DOCTEST_TIMEOUT_SECS`, default 10 s.
+fn doctest_timeout() -> std::time::Duration {
+    let secs = std::env::var("KER_DOCTEST_TIMEOUT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(10);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Run one compiled example's tests, `main` or top-level constants.
+fn run_snippet(program: &crate::core_ir::Program, sources: &crate::span::SourceMap) -> Result<(), String> {
+    if !program.tests.is_empty() || !program.props.is_empty() {
+        let report = crate::eval::run_tests(program, &Default::default());
+        if !report.ok() {
+            return Err(report.render(&program.sources, Some(sources)));
+        }
+    }
+    if program.entry.is_some() {
+        crate::eval::run_main_with(program, &mut crate::host::CaptureHost::new()).map_err(|e| e.to_string())?;
+    } else if program.tests.is_empty() && program.props.is_empty() {
+        // A declaration-only example still evaluates its top-level constants.
+        crate::eval::init_globals_only(program).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// [`run_doctests_with`] under the name the CLI calls; the loader resolves
+/// the examples' `use` of sibling modules and packages.
+pub fn run_doctests_with_loader(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTestResult> {
+    run_doctests_with(m, loader)
+}
+
 pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTestResult> {
-    m.doctests
+    // A Markdown page's examples are re-read with this module's fence
+    // parser, so `.md` files get the same fence rules (`~~~`, longer
+    // fences, attributes, unterminated fences) whoever built the module.
+    let reparsed = (m.items.is_empty() && m.name.to_ascii_lowercase().ends_with(".md"))
+        .then(|| std::fs::read_to_string(&m.name).ok())
+        .flatten()
+        .map(|text| markdown_doctests(&m.name, &text));
+    reparsed
+        .as_ref()
+        .unwrap_or(&m.doctests)
         .iter()
         .map(|test| {
             let result = |status, message: String| DocTestResult {
@@ -337,6 +449,9 @@ pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTes
             };
             if test.mode == DocTestMode::Ignore {
                 return result(DocTestStatus::Skipped, "ignored".into());
+            }
+            if test.mode == DocTestMode::Malformed {
+                return result(DocTestStatus::Fail, test.source.clone());
             }
             let name = format!("{}:{}:{}", test.file, test.line, test.block_index);
             let mut next = 0;
@@ -382,6 +497,12 @@ pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTes
             if !checked.ok() {
                 return result(DocTestStatus::Fail, checked.render());
             }
+            if test.mode == DocTestMode::NoRun {
+                return match crate::lower::lower_program(&checked) {
+                    Ok(_) => result(DocTestStatus::Pass, "compiled (no_run)".into()),
+                    Err(ds) => result(DocTestStatus::Fail, ds.iter().map(|d| d.render(&checked.sources)).collect::<Vec<_>>().join("\n")),
+                };
+            }
             let program = match crate::lower::lower_program(&checked) {
                 Ok(p) => p,
                 Err(ds) => {
@@ -394,28 +515,29 @@ pub fn run_doctests_with(m: &DocModule, loader: &ModuleLoader<'_>) -> Vec<DocTes
                     )
                 }
             };
-            if !program.tests.is_empty() || !program.props.is_empty() {
-                let report = crate::eval::run_tests(&program, &Default::default());
-                if !report.ok() {
-                    return result(
-                        DocTestStatus::Fail,
-                        report.render(&program.sources, Some(&checked.sources)),
-                    );
+            // Run on a detached worker so a snippet that never finishes
+            // fails this one doctest after the timeout instead of hanging
+            // the whole `ker doc --test` run (Fable F-H1).
+            let sources = checked.sources.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new().name("ker-doctest".into()).spawn(move || {
+                let _ = tx.send(run_snippet(&program, &sources));
+            });
+            if let Err(e) = worker {
+                return result(DocTestStatus::Fail, format!("cannot start the doctest worker: {}", e));
+            }
+            let limit = doctest_timeout();
+            match rx.recv_timeout(limit) {
+                Ok(Ok(())) => result(DocTestStatus::Pass, String::new()),
+                Ok(Err(message)) => result(DocTestStatus::Fail, message),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => result(
+                    DocTestStatus::Fail,
+                    format!("E_DOCTEST_TIMEOUT: the example did not finish within {} s.", limit.as_secs()),
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    result(DocTestStatus::Fail, "the example's evaluator stopped without a result (internal panic).".into())
                 }
             }
-            if program.entry.is_some() {
-                if let Err(e) =
-                    crate::eval::run_main_with(&program, &mut crate::host::CaptureHost::new())
-                {
-                    return result(DocTestStatus::Fail, e.to_string());
-                }
-            } else if program.tests.is_empty() && program.props.is_empty() {
-                // A declaration-only example still evaluates its top-level constants.
-                if let Err(e) = crate::eval::init_globals_only(&program) {
-                    return result(DocTestStatus::Fail, e.to_string());
-                }
-            }
-            result(DocTestStatus::Pass, String::new())
         })
         .collect()
 }

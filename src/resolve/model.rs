@@ -711,6 +711,14 @@ impl Resolved {
         if qual.is_empty() {
             return Some(Qual::Scope(&self.scopes[m]));
         }
+        // v0.4-rc2: `$mod::<module path>::name` (compiler-generated only, the
+        // lexer never produces `$`) resolves `name` exactly as the named
+        // module itself sees it. A trait or effect law expanded into an
+        // importing module keeps the meaning of its declaring module.
+        if qual[0] == super::sugar::HOME_QUAL {
+            let i = self.modules.iter().position(|lm| lm.path[..] == qual[1..])?;
+            return Some(Qual::Scope(&self.scopes[i]));
+        }
         if qual.len() == 1 {
             if let Some(e) = self.scopes[m].effects.get(&qual[0]) {
                 return Some(Qual::Effect(*e));

@@ -382,17 +382,22 @@ impl<'a> Printer<'a> {
                 let fields: Vec<String> = st.fields.iter().map(field_def_to_string).collect();
                 let one_line = if fields.is_empty() { " {}".to_string() } else { format!(" {{ {} }}", fields.join(", ")) };
                 let body_end = st.fields.last().map(|f| f.span.end).unwrap_or(st.name_span.end);
+                // A field whose default spans lines (a block) always puts the
+                // struct one field per line, printed by the printer itself so
+                // the block is indented and keeps its comments in place
+                // (Fable F-M7: `fmt` must be idempotent).
+                let multiline_field = fields.iter().any(|t| t.contains('\n'));
                 if fields.is_empty()
-                    || (self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && !self.has_comment_in(item.span.start, body_end + 1))
+                    || (!multiline_field && self.out.lines().last().map(|l| l.len()).unwrap_or(0) + one_line.len() <= INLINE_LINE_MAX && !self.has_comment_in(item.span.start, body_end + 1))
                 {
                     self.w(&one_line);
                 } else {
                     self.w(" {");
                     self.indent += 2;
-                    for (f, text) in st.fields.iter().zip(&fields) {
+                    for f in &st.fields {
                         self.comments_before(f.span.start);
                         self.newline();
-                        self.w(text);
+                        self.field_def(f);
                         self.w(",");
                         self.trailing_comment(self.past_sep(f.span.end));
                     }
@@ -673,6 +678,18 @@ impl<'a> Printer<'a> {
             }
         }
         self.op_sig_body(op);
+    }
+
+    /// `[@attrs] name: T [= default]`, the default printed in place.
+    fn field_def(&mut self, f: &FieldDef) {
+        self.w(&meta_attrs_text(&f.attrs));
+        self.w(&f.name);
+        self.w(": ");
+        self.ty(&f.ty);
+        if let Some(d) = &f.default {
+            self.w(" = ");
+            self.expr(d, 0);
+        }
     }
 
     fn op_sig_body(&mut self, op: &OpSig) {

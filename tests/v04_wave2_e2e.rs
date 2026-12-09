@@ -582,10 +582,15 @@ fn sum(xs: List[Int]) -> Int {
 
 fn fill(n: Int) -> Array[Int] {
   var xs = [0, 0, 0]
+  var seen = 0
   for i in range(0, n) {
     let snapshot = xs
     xs[0] = i
+    // rc2 (Fable F-H10): `snapshot` must still be alive after the update
+    // for it to copy; a dead alias is not reported.
+    seen += snapshot[1]
   }
+  xs[1] = seen
   xs
 }
 

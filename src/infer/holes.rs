@@ -113,10 +113,19 @@ impl<'r> Infer<'r> {
         for (name, v) in names {
             match v {
                 ValueRef::Def(d) if r.def(*d).is_std && !r.def(*d).is_pub => continue,
-                ValueRef::Def(d) if Some(*d) == h.def && false => continue,
                 ValueRef::Op(_) => continue,
                 _ => {}
             }
+            // Fable F-H9 / F-L3: never offer a hidden definition
+            // (`$default:f.x`, derived effect helpers) or a global that a
+            // local of the same name shadows at the hole.
+            if crate::resolve::is_synthetic_name(name) || scope_desc.iter().any(|(n, _, _)| n == name) {
+                continue;
+            }
+            // The definition the hole sits in: as a value it is a cyclic
+            // constant or the function itself, and a call with no arguments
+            // recurses forever (`fn f() -> Never { f() }`).
+            let is_self = matches!(v, ValueRef::Def(d) if Some(*d) == h.def);
             let sc = match v {
                 ValueRef::Def(d) => match self.out.schemes.get(d) {
                     Some(s) => s.clone(),
@@ -139,7 +148,7 @@ impl<'r> Infer<'r> {
             let saved_preds = self.pending_preds.len();
             let ty = self.instantiate(&sc, h.span, name, true);
             let ok_value = !matches!(ty, Ty::Fn(..)) || matches!(self.s.shallow(&h.ty), Ty::Fn(..));
-            if ok_value && self.s.unify(&h.ty, &ty).is_ok() && self.bounds_ok(saved_wanted) {
+            if !is_self && ok_value && self.s.unify(&h.ty, &ty).is_ok() && self.bounds_ok(saved_wanted) {
                 let shown = self.show(&h.ty);
                 cands.push((tier_value, 1, 0, name.clone(), shown, vec![], vec![]));
             }
@@ -150,7 +159,7 @@ impl<'r> Infer<'r> {
             let saved = self.s.clone();
             let ty = self.instantiate(&sc, h.span, name, true);
             if let Ty::Fn(params, ret, row) = self.s.shallow(&ty) {
-                if self.s.unify(&h.ty, &ret).is_ok() && self.s.unify(&row, &h.ambient).is_ok() && self.bounds_ok(saved_wanted) {
+                if !(is_self && params.is_empty()) && self.s.unify(&h.ty, &ret).is_ok() && self.s.unify(&row, &h.ambient).is_ok() && self.bounds_ok(saved_wanted) {
                     let mut pr = TyPrinter::new(r, &self.s);
                     let arg_names: Vec<String> = params.iter().enumerate().map(|(i, _)| format!("?{}", arg_hole_name(r, *v, i))).collect();
                     let remaining: Vec<String> = arg_names.iter().zip(&params).map(|(n, t)| format!("{} : {}", n, pr.ty(t))).collect();
