@@ -79,9 +79,12 @@ struct KtCtx {
      * A heap handle needs no entry: its live slab block is its record. */
     struct KtImmHandle *imm_handles; size_t imm_handles_len, imm_handles_cap;
 };
+/* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
+ * e.g. a parallel map's workers. A borrowed storage is never updated in
+ * place (kt_storage_donatable). */
 typedef struct {
     _Alignas(64) KtHeader h; KtLease *lease; void *data;
-    uint64_t bytes, capacity, epoch; uint32_t borrows; uint16_t dtype, flags;
+    uint64_t bytes, capacity, epoch; _Atomic uint32_t borrows; uint16_t dtype, flags;
 } KtStorage;
 typedef struct { KtHeader h; KtStorage *storage; KtShape *shape;
                  uint64_t byte_offset; uint32_t ndim, flags; } KtTensor;
@@ -690,5 +693,47 @@ KtSet *kt_set_insert(KtCtx *ctx, KtSet *set, KtValue elem);
 KtSet *kt_set_remove(KtCtx *ctx, KtSet *set, KtValue elem);
 int kt_set_contains(const KtSet *set, KtValue elem);
 size_t kt_set_size(const KtSet *set);
+
+/* ---- v0.6 thread-safety foundation (appended) ----------------------------
+ * The sign of a header's rc is its sharing mode. There is no separate
+ * KT_FLAG_SHARED bit, so the mode can never disagree with the count:
+ *   rc > 0   single-thread: only the owning context's thread touches it;
+ *   rc < 0   shared: -rc references, updated with C11 atomics (relaxed
+ *            increments, acq_rel decrements), so any thread may retain and
+ *            release it. A shared object is never unique (kt_unique), so it
+ *            is never reused or updated in place (FBIP);
+ *   rc == 0  immortal (static): retain and release do nothing.
+ * Marking is one-way: a shared object never reverts to single-thread. A
+ * marked graph must reach another thread through a release/acquire edge (a
+ * mutex, a thread join, a seq_cst publication), never a plain store.
+ * Shared objects still belong to the context that allocated them: their last
+ * reference must be released on that context's thread (cross-thread results
+ * are copied with kt_xfer_*, see rt_async.h). */
+static inline int kt_header_is_shared(const KtHeader *h) {
+    return h && atomic_load_explicit(&h->rc, memory_order_relaxed) < 0;
+}
+/* Marks the graph reachable from h shared, in place, before it is published
+ * to another thread (exclusive graph access required). The walk stops at
+ * nodes already shared or immortal, so re-marking costs O(1) and only the new
+ * part of a partly shared graph is walked; a flat F64/I64/String/Bytes
+ * storage costs O(1) (no per-element walk). Returns 1 when the graph may
+ * cross threads, 0 when it holds a continuation or continuation frame (bound
+ * to its context's prompt stack, with opaque payloads): such a graph must
+ * stay on its thread (it is still marked as far as the walk reached).
+ * kt_mark_shared is the original void form of the same walk. */
+int kt_header_mark_shared(KtCtx *, KtHeader *);
+int kt_value_mark_shared(KtCtx *, KtValue);
+/* Atomic storage borrows. A storage with borrows > 0 is not donatable. */
+void kt_storage_borrow(KtStorage *);
+void kt_storage_unborrow(KtStorage *); /* no-op at 0 */
+uint32_t kt_storage_borrow_count(const KtStorage *);
+/* A fresh context for another thread or an isolate: parent's image, SipHash
+ * key (same hashing and dict order), memory limit and storage policy, and no
+ * other state; no entropy read. Owned by the calling thread; NULL on OOM. */
+KtCtx *kt_ctx_new_child(const KtCtx *parent);
+/* Hands c to the calling thread (it then owns c for kt_ctx_run and
+ * kt_ctx_free). The caller guarantees no other thread uses c any more (it
+ * was joined or handed over through a lock) and that no run is active. */
+void kt_ctx_adopt(KtCtx *);
 #endif /* private ABI */
 #endif
