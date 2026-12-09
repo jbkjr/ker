@@ -201,17 +201,32 @@ static int entropy(void *p,size_t n) {
     }
     close(fd); return 1;
 }
-KtCtx *kt_ctx_new(void) {
+static KtCtx *ctx_alloc(int seed) {
     KtCtx *c=calloc(1,sizeof *c);
     if (!c) return NULL;
     c->slab=calloc(1,sizeof *c->slab);
-    if (!c->slab || !entropy(c->sip_key,sizeof c->sip_key)) {
+    if (!c->slab || (seed && !entropy(c->sip_key,sizeof c->sip_key))) {
         free(c->slab); free(c); return NULL;
     }
     c->slab->owner=pthread_self(); c->slab->fail_after=UINT64_MAX; c->slab->max_bytes=SIZE_MAX;
     c->rng[0]=UINT64_C(0x9e3779b97f4a7c15);
     c->next_generation=1; c->embedded=1;
     return c;
+}
+KtCtx *kt_ctx_new(void) { return ctx_alloc(1); }
+KtCtx *kt_ctx_new_child(const KtCtx *parent) {
+    if (!parent) return NULL;
+    KtCtx *c=ctx_alloc(0);
+    if (!c) return NULL;
+    c->image=parent->image;
+    c->sip_key[0]=parent->sip_key[0]; c->sip_key[1]=parent->sip_key[1];
+    memcpy(c->rng,parent->rng,sizeof c->rng);
+    c->slab->max_bytes=parent->slab->max_bytes;
+    c->storage_reuse_off=parent->storage_reuse_off;
+    return c;
+}
+void kt_ctx_adopt(KtCtx *c) {
+    if (c && !c->active) c->slab->owner=pthread_self();
 }
 static int owner(const KtCtx *c) { return pthread_equal(c->slab->owner,pthread_self()); }
 #define KT_GLOBAL_UNINIT UINT64_MAX
@@ -715,16 +730,30 @@ static void destroy(KtCtx *c,Block *work) {
 }
 void kt_drop_slow(KtCtx *c,KtHeader *h) { Block *w=NULL; enqueue(&w,h); destroy(c,w); }
 void kt_drop(KtCtx *c,KtHeader *h) { if (release(h)) kt_drop_slow(c,h); }
+/* Marking flips rc > 0 to -rc and queues the node; a node already shared
+ * (rc < 0) or immortal (rc == 0) is neither flipped nor walked again. The
+ * worklist threads through the nodes' own block links (no allocation). */
 static void shared_visit(KtCtx *c,KtHeader *h,void *a) {
     (void)c; if (!h) return;
     int64_t r=atomic_load_explicit(&h->rc,memory_order_relaxed);
     if (r>0) { atomic_store_explicit(&h->rc,-r,memory_order_relaxed); enqueue(a,h); }
 }
-void kt_mark_shared(KtCtx *c,KtHeader *h) {
-    Block *w=NULL; shared_visit(c,h,&w);
+int kt_header_mark_shared(KtCtx *c,KtHeader *h) {
+    Block *w=NULL; int ok=1; shared_visit(c,h,&w);
     while (w) {
-        Block *b=w; w=b->link; scan(c,(KtHeader *)((unsigned char *)b+64),shared_visit,&w);
+        Block *b=w; w=b->link;
+        KtHeader *x=(KtHeader *)((unsigned char *)b+64);
+        if (x->desc_id==KT_D_CONT || x->desc_id==KT_D_CONT_FRAME) ok=0;
+        scan(c,x,shared_visit,&w);
     }
+    /* Publication itself must be a release; this orders the rc flips before
+     * it even for a publisher that forgets (no cost on the common path). */
+    atomic_thread_fence(memory_order_release);
+    return ok;
+}
+void kt_mark_shared(KtCtx *c,KtHeader *h) { (void)kt_header_mark_shared(c,h); }
+int kt_value_mark_shared(KtCtx *c,KtValue v) {
+    return v.tag==KT_REF ? kt_header_mark_shared(c,v.u.p) : 1;
 }
 KtHeader *kt_drop_reuse(KtCtx *c,KtHeader *h) {
     if (!kt_unique(h) || desc(c,h->desc_id)->scan_kind!=KT_SCAN_FIXED) {
@@ -770,7 +799,8 @@ KtStorage *kt_storage_new(KtCtx *c,uint16_t dtype,const void *src,size_t bytes) 
         kt_trap(c,KT_ERR_INVALID,0,"storage");
     size_t extra=dtype==KT_DTYPE_STRING?1:0;
     KtStorage *s=(KtStorage *)cell(c,sum(c,sizeof *s,sum(c,bytes,extra)),KT_D_STORAGE,0);
-    s->lease=NULL; s->bytes=s->capacity=bytes; s->epoch=0; s->borrows=0;
+    s->lease=NULL; s->bytes=s->capacity=bytes; s->epoch=0;
+    atomic_store_explicit(&s->borrows,0,memory_order_relaxed);
     s->dtype=dtype; s->flags=KT_STORAGE_INLINE; s->data=(unsigned char *)s+sizeof *s;
     if (dtype==KT_DTYPE_F64) {
         double *p=s->data; const unsigned char *q=src;
@@ -797,14 +827,28 @@ void kt_ctx_set_storage_reuse(KtCtx *c,int enabled) {
     if (!c || !owner(c) || c->poisoned) return;
     c->storage_reuse_off=enabled?0:1;
 }
-/* Structural check only: may this storage be updated in place? */
+/* Structural check only: may this storage be updated in place? Never while
+ * it is shared (rc < 0, so not unique) or borrowed. */
 int kt_storage_donatable(const KtStorage *s) {
-    if (!s || !kt_unique(&s->h) || s->borrows) return 0;
+    if (!s || !kt_unique(&s->h) || atomic_load_explicit(&s->borrows,memory_order_acquire)) return 0;
     if (s->flags&KT_STORAGE_INLINE) return 1;
     return s->lease && kt_unique(&s->lease->h) && !s->lease->released &&
            !s->lease->fence && s->lease->epoch==s->epoch &&
            (s->lease->flags&KT_LEASE_EXCLUSIVE) &&
            !(s->lease->flags&KT_LEASE_IMMUTABLE);
+}
+void kt_storage_borrow(KtStorage *s) {
+    if (s) atomic_fetch_add_explicit(&s->borrows,1u,memory_order_acq_rel);
+}
+void kt_storage_unborrow(KtStorage *s) {
+    if (!s) return;
+    uint32_t b=atomic_load_explicit(&s->borrows,memory_order_relaxed);
+    do { if (!b) return; }
+    while (!atomic_compare_exchange_weak_explicit(&s->borrows,&b,b-1u,
+                memory_order_acq_rel,memory_order_relaxed));
+}
+uint32_t kt_storage_borrow_count(const KtStorage *s) {
+    return s ? atomic_load_explicit(&s->borrows,memory_order_acquire) : 0u;
 }
 /* Update policy: donate in place unless this context runs `--no-reuse`. */
 static int donate(const KtCtx *c,const KtStorage *s) {
@@ -1978,7 +2022,7 @@ static KtStorage *storage_alloc(KtCtx *c, uint16_t dtype, size_t bytes, size_t c
     s->bytes = bytes;
     s->capacity = cap_bytes;
     s->epoch = 0;
-    s->borrows = 0;
+    atomic_store_explicit(&s->borrows, 0u, memory_order_relaxed);
     s->dtype = dtype;
     s->flags = KT_STORAGE_INLINE;
     s->data = (unsigned char *)s + sizeof *s;
