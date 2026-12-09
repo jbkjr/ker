@@ -14,7 +14,7 @@ use super::{exit_ok, header, Opts, RunDir};
 use crate::driver::CheckOptions;
 use crate::pkg::kiface::CheckMode;
 use crate::driver::Checked;
-use crate::ide::docgen::{self, DocModule, DocTest, DocTestMode, DocTestStatus};
+use crate::ide::docgen::{self, DocModule, DocTest, DocTestStatus};
 use crate::json::Json;
 use crate::native::NativeOptions;
 use crate::pkg::cache::{HermeticTestKey, TestCache};
@@ -601,38 +601,11 @@ pub(super) fn cmd_new_init(cmd: &str, opts: &Opts, out: &mut dyn Write, err: &mu
 // ---------------------------------------------------------------------------
 // doc
 
-/// The fenced Ker examples of a Markdown file as doctests.
+/// The fenced Ker examples of a Markdown file as doctests, with the
+/// docgen fence parser (`~~~`, longer fences, attributes, unterminated
+/// fences reported as failures).
 pub fn markdown_doctests(file: &str, text: &str) -> Vec<DocTest> {
-    let mut out = Vec::new();
-    let mut fence: Option<(Option<DocTestMode>, usize, String)> = None;
-    for (i, line) in text.lines().enumerate() {
-        let t = line.trim();
-        match &mut fence {
-            Some((mode, start, src)) => {
-                if t == "```" {
-                    if let Some(m) = *mode {
-                        out.push(DocTest { file: file.to_string(), item: String::new(), block_index: out.len(), line: *start, source: std::mem::take(src), mode: m });
-                    }
-                    fence = None;
-                } else {
-                    src.push_str(line);
-                    src.push('\n');
-                }
-            }
-            None => {
-                if let Some(tag) = t.strip_prefix("```") {
-                    let mode = match tag.trim() {
-                        "ker" => Some(DocTestMode::Run),
-                        "ker,ignore" => Some(DocTestMode::Ignore),
-                        "ker,compile_fail" => Some(DocTestMode::CompileFail),
-                        _ => None,
-                    };
-                    fence = Some((mode, i + 1, String::new()));
-                }
-            }
-        }
-    }
-    out
+    docgen::markdown_doctests(file, text)
 }
 
 /// The documented modules at `path` and the module loader their doctests
@@ -734,7 +707,7 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
 fn doc_test(mods: &[DocModule], loader: &crate::driver::ModuleLoader<'_>, json: bool, out: &mut dyn Write) -> i32 {
     let mut results = Vec::new();
     for m in mods {
-        results.extend(docgen::run_doctests_with(m, loader));
+        results.extend(docgen::run_doctests_with_loader(m, loader));
     }
     let count = |s: DocTestStatus| results.iter().filter(|r| r.status == s).count();
     let (pass, fail, skip) = (count(DocTestStatus::Pass), count(DocTestStatus::Fail), count(DocTestStatus::Skipped));

@@ -645,3 +645,44 @@ fn doc_test_compiles_examples_against_the_package() {
     let j = json_of(&o);
     assert_eq!(j.get("passed").and_then(|v| v.as_i64()), Some(2), "{}", j.to_pretty());
 }
+
+// ---------------------------------------------------------------------------
+// Integration (Astra #18 + Stream B docgen): `ker doc --test` uses the
+// package loader and the docgen fence parser
+
+#[test]
+fn doc_test_resolves_package_modules_and_compile_fail_needs_a_real_error() {
+    let t = TempDir::new("doctest-loader");
+    t.write("demo/ker.toml", &manifest("demo", &[]));
+    t.write("demo/src/shapes.ker", "pub total fn square(n: Int) -> Int = n * n\n");
+    // The second block compiles once `use demo::shapes` resolves, so a
+    // `compile_fail` there must fail; it passed when the CLI lost its loader.
+    t.write(
+        "demo/src/lib.ker",
+        "use demo::shapes\n\n/// Squares and doubles.\n///\n/// ```ker\n/// use demo::shapes\n/// test \"module\" { assert(shapes::square(3) == 9) }\n/// ```\n///\n/// ```ker,compile_fail\n/// use demo::shapes\n/// test \"compiles\" { assert(shapes::square(2) == 4) }\n/// ```\npub total fn quad(n: Int) -> Int = shapes::square(n) * 2\n",
+    );
+    let demo = t.join("demo");
+    let o = ker(&demo, &["doc", "--test", "--json", "."]);
+    assert_eq!(code(&o), 1, "a compile_fail example that compiles must fail:\n{}{}", stdout(&o), stderr(&o));
+    let j = json_of(&o);
+    assert_eq!(j.get("passed").and_then(|v| v.as_i64()), Some(1), "{}", j.to_pretty());
+    assert_eq!(j.get("failed").and_then(|v| v.as_i64()), Some(1), "{}", j.to_pretty());
+    // With a genuine error the compile_fail example passes.
+    let lib = std::fs::read_to_string(demo.join("src/lib.ker")).unwrap().replace("shapes::square(2) == 4", "shapes::square(\"x\") == 4");
+    std::fs::write(demo.join("src/lib.ker"), lib).unwrap();
+    let o = ker(&demo, &["doc", "--test", "--json", "."]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(json_of(&o).get("passed").and_then(|v| v.as_i64()), Some(2));
+
+    // A Markdown page next to the package: `~~~` and longer fences are
+    // examples, an unterminated fence fails, and `use` resolves siblings.
+    t.write("docs/helper.ker", "pub total fn seven() -> Int = 7\n");
+    t.write("docs/guide.md", "# Guide\n\n~~~ker\nuse helper\ntest \"tilde\" { assert(helper::seven() == 7) }\n~~~\n\n````ker\ntest \"four\" { assert(1 + 1 == 2) }\n````\n");
+    let o = ker(&t.0, &["doc", "--test", "--json", "docs/guide.md"]);
+    assert_eq!(code(&o), 0, "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(json_of(&o).get("passed").and_then(|v| v.as_i64()), Some(2), "{}", stdout(&o));
+    t.write("docs/broken.md", "# Broken\n\n```ker\ntest \"never closed\" { assert(false) }\n");
+    let o = ker(&t.0, &["doc", "--test", "--json", "docs/broken.md"]);
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(stdout(&o).contains("E_DOCTEST_UNTERMINATED"), "{}", stdout(&o));
+}
