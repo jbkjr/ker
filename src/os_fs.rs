@@ -26,6 +26,7 @@ pub enum OsFsErrorKind {
     IsDirectory,
     NotDirectory,
     Unsupported,
+    InvalidUtf8,
     Other(i32),
 }
 
@@ -458,7 +459,7 @@ impl Root {
     }
 
     fn read_text(&self, rel: &str) -> Result<String> {
-        String::from_utf8(self.read_bytes(rel)?).map_err(|e| error(Other(0), e.to_string()))
+        String::from_utf8(self.read_bytes(rel)?).map_err(|e| error(InvalidUtf8, e.to_string()))
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<String>> {

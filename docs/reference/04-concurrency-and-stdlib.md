@@ -190,7 +190,7 @@ test "ask writes the message and returns the reply" {
 }
 ```
 
-**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched case-insensitively. IP literals compare as addresses, so the patterns `::1` and `[::1]` both allow `[::1]` and `0:0:0:0:0:0:0:1`, and a `*.suffix` pattern never matches an IP literal. Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
+**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched textually and case-insensitively (so an IPv6 host in a call must use the same spelling as its grant, e.g. `::1` or `[::1]`). Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
 
 ```toml
 [grant.netlib]
@@ -281,7 +281,7 @@ On the native backend, `process::run` mirrors the evaluator in each of these:
 | `Clock`, `Rand` | time and randomness |
 | `Net`, `Process` | the network and other processes |
 
-`ker run --replay trace.ndjson FILE` runs the program again with no host access. Every effect is answered from the trace, so a failure reproduces bit for bit, including a trap. Both flags work on a single file and on a package (`ker run --record t.ndjson app/`).
+`ker run --replay trace.ndjson FILE` runs the program again with no host access for recorded effects (live `ker.caps` scope checks and any effects explicitly passed to `--trace-mask` still run against the host). Every recorded effect is answered from the trace, so a failure reproduces bit for bit, including a trap. Both flags work on a single file and on a package (`ker run --record t.ndjson app/`).
 
 ```text
 $ ker run --record t.ndjson roll.ker

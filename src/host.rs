@@ -122,7 +122,7 @@ impl HostIoError {
         let kind = match e.kind {
             K::InvalidPath if path.starts_with('/') || path.split('/').any(|c| c == "..") => IoKind::PathEscape,
             K::SymlinkEscape | K::MountCrossing => IoKind::PathEscape,
-            K::InvalidPath => IoKind::InvalidInput,
+            K::InvalidPath | K::InvalidUtf8 => IoKind::InvalidInput,
             K::NotFound => IoKind::NotFound,
             K::PermissionDenied => IoKind::PermissionDenied,
             K::AlreadyExists => IoKind::AlreadyExists,

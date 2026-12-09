@@ -2233,17 +2233,29 @@ static int32_t kt_c6_net_addr(KtCtx *kt_ctx, const KtStorage *kt_host, int64_t k
             kt_ok = 1;
         } else if (kt_hl >= 2 && kt_buf[0] == '[' && kt_buf[kt_hl - 1] == ']') {
             kt_buf[kt_hl - 1] = '\0';
-            if (inet_pton(AF_INET6, kt_buf + 1, &kt_v6->sin6_addr) == 1) {
+            const char *kt_v6s = kt_buf + 1;
+            const char *kt_dot = strchr(kt_v6s, '.');
+            const char *kt_col = kt_dot ? strrchr(kt_v6s, ':') : NULL;
+            struct in_addr kt_tail_v4;
+            if (!strchr(kt_v6s, '%')
+                && (!kt_dot || (kt_col && kt_c6_ipv4(kt_col + 1, &kt_tail_v4)))
+                && inet_pton(AF_INET6, kt_v6s, &kt_v6->sin6_addr) == 1) {
                 kt_v6->sin6_family = AF_INET6;
                 kt_v6->sin6_port = htons((uint16_t)kt_port);
                 *kt_len = (socklen_t)sizeof *kt_v6;
                 kt_ok = 1;
             }
-        } else if (strchr(kt_buf, ':') && inet_pton(AF_INET6, kt_buf, &kt_v6->sin6_addr) == 1) {
-            kt_v6->sin6_family = AF_INET6;
-            kt_v6->sin6_port = htons((uint16_t)kt_port);
-            *kt_len = (socklen_t)sizeof *kt_v6;
-            kt_ok = 1;
+        } else if (strchr(kt_buf, ':') && !strchr(kt_buf, '%')) {
+            const char *kt_dot = strchr(kt_buf, '.');
+            const char *kt_col = kt_dot ? strrchr(kt_buf, ':') : NULL;
+            struct in_addr kt_tail_v4;
+            if ((!kt_dot || (kt_col && kt_c6_ipv4(kt_col + 1, &kt_tail_v4)))
+                && inet_pton(AF_INET6, kt_buf, &kt_v6->sin6_addr) == 1) {
+                kt_v6->sin6_family = AF_INET6;
+                kt_v6->sin6_port = htons((uint16_t)kt_port);
+                *kt_len = (socklen_t)sizeof *kt_v6;
+                kt_ok = 1;
+            }
         }
     }
     if (kt_ok) return KT_IO_OK;

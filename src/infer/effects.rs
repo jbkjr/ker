@@ -550,6 +550,8 @@ impl<'r> Infer<'r> {
                 let msg = format!("Tests must be hermetic, but test \"{}\" calls {}, which needs {} (it {}).", n, callee, list, why);
                 let hint = if missing.iter().any(|m| m == "Rand") {
                     "Wrap the random part in `seeded(42, fn() { ... })` (or `with seeded(42);`) to make it deterministic.".to_string()
+                } else if missing.iter().any(|m| m == "Sync") {
+                    "Use `itest` for tests that use runtime-provided `Sync` cells (which cannot be handled locally).".to_string()
                 } else {
                     format!("Handle {} inside the test with a `handle` block that fakes it.", list)
                 };
