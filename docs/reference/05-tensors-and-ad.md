@@ -1,0 +1,342 @@
+# Ker Reference, Chapter 5: Tensors and Automatic Differentiation (v0.8)
+
+This chapter covers what v0.8 adds: typed index sets, `Tensor` as a pure value, comprehensions and reductions, matrix multiplication, compile-time automatic differentiation, `@exact` and `@kernel` functions, StableHLO export with `ker build --emit-stablehlo`, and the `[numerical]` backend of a package.
+
+Every fenced `ker` block in this chapter is a complete program. CI checks each one, requires canonical formatting, and runs its `main` on the reference evaluator and as a native binary, requiring the same output from both. `ker doc --test docs/reference/05-tensors-and-ad.md` runs the same blocks as doctests.
+
+---
+
+## 1. Index sets
+
+A tensor's shape is a type. Each axis is an *index set*: a type whose values are the positions along that axis. The trait `Ix` marks index sets, and it is sealed. The compiler provides every instance, and writing `impl Ix[...]` by hand is `E_SEALED_TRAIT`. There are four kinds of index set:
+
+* `Fin[n]` for a literal `n`: the positions `0` to `n - 1`. `Fin[0]` is empty. An integer appears in a type only as the size of a `Fin` (`E_INDEX_SET_LITERAL` elsewhere), and sizes are never computed: there is no type-level arithmetic.
+* A fieldless enum that writes `derive(Ix)`. Its constructors are its positions, in declaration order.
+* A flat tuple of index sets, `(Fin[2], Fin[3])`, ordered row-major (the last axis varies fastest). A tuple shape is a matrix; a three-element tuple is a rank-3 tensor.
+* A runtime index set, opened by `with x <- tensor::sized(xs)` (section 2.4). Its size is known only when the program runs.
+
+`ix::ordinal(i)` is the position of index `i` as an `Int`. `ix::from_int(n)` goes the other way and returns `None` when `n` is out of range.
+
+```ker
+type Channel = Red | Green | Blue derive(Ix)
+
+fn main() ! Console {
+  println(show(ix::ordinal(Blue)))
+  let k: Option[Channel] = ix::from_int(1)
+  println(show(k))
+  let none: Option[Fin[3]] = ix::from_int(7)
+  println(show(none))
+}
+```
+
+## 2. Tensors
+
+`Tensor[T, S]` is an immutable value: a dense array of elements of type `T` over the shape `S`. The element type is one of seven dtypes:
+
+| Element type | dtype | Notes |
+| --- | --- | --- |
+| `Float` | f64 | |
+| `F32` | f32 | |
+| `BF16` | bf16 | stored as bf16, computed in f64 and rounded to nearest even |
+| `F16` | f16 | as `BF16` |
+| `Int` | i64 | |
+| `I32` | i32 | |
+| `Bool` | bool | |
+
+Tensors follow Law Zero like every other value. `==` and `<` compare them structurally (the shape, then the elements in row-major order), `show` prints them, and they are `Send` and `Data`, so they cross isolates and threads, and live in `Dict`s and sets. Changing a tensor makes a new one. The native backend reuses the old storage in place when nothing else refers to it.
+
+### 2.1 Building and reading
+
+`tensor::zeros()`, `tensor::ones()` and `tensor::full(x)` take their dtype and shape from the expected type. `tensor::from_array(xs)` takes the elements in row-major order and traps unless there are exactly as many as the shape holds. `tensor::to_array(t)` and `tensor::shape(t)` read a tensor back.
+
+`t[i]` reads one element. The index is a value of the axis's index set, so the read cannot go out of range: it is total, and needs no proof obligation even inside a `total fn`. A matrix takes one index per axis, `m[i, j]`. A literal position must fit the axis when the program is checked.
+
+```ker
+total fn trace(m: Tensor[Float, (Fin[3], Fin[3])]) -> Float {
+  m[0, 0] + m[1, 1] + m[2, 2]
+}
+
+fn main() ! Console {
+  let m: Tensor[Float, (Fin[3], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+  println(show(m))
+  println(show(trace(m)))
+  println(show(tensor::shape(m)))
+  let ones: Tensor[Int, (Fin[2], Fin[2])] = tensor::ones()
+  println(show(tensor::to_array(ones)))
+  let half: Tensor[Float, Fin[2]] = tensor::full(0.5)
+  println(show(half))
+  println(show(m == m))
+}
+```
+
+### 2.2 Shapes are checked
+
+Operations whose shapes must agree say so in their types. Adding a `Tensor[Float, Fin[3]]` to a `Tensor[Float, Fin[4]]` is `E_TYPE_MISMATCH` when the program is checked, not a trap when it runs:
+
+```text
+let a: Tensor[Float, Fin[3]] = tensor::zeros()
+let b: Tensor[Float, Fin[4]] = tensor::zeros()
+a + b    // E_TYPE_MISMATCH: `Fin[3]` is not `Fin[4]`
+```
+
+`tensor::reshape` (same number of elements), `tensor::broadcast` (NumPy's right-aligned rule) and `tensor::transpose` change a shape. `tensor::concatenate` joins two tensors along the first axis.
+
+### 2.3 Operations
+
+The arithmetic operators work elementwise on tensors of the same shape and dtype, as do `tensor::neg`, `abs`, `exp`, `log`, `sqrt`, `tanh` and `relu`. `tensor::scale(k, t)` multiplies every element by a scalar. `tensor::lt` and `tensor::gt` compare elementwise into a `Bool` tensor, and `tensor::select(c, a, b)` takes `a` where `c` holds and `b` elsewhere. The side not selected never reaches the result, so `select` keeps a `NaN` or infinity out of the other branch. `tensor::softmax` and `tensor::layernorm(x, gamma, beta, eps)` work over the last axis. `tensor::gather(table, ids)` picks rows by index (an embedding lookup) and traps on an out-of-range id; `tensor::scatter_add` adds rows back.
+
+```ker
+fn main() ! Console {
+  let x: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, -2.0, 3.0, -4.0, 5.0, -6.0])
+  let bias: Tensor[Float, Fin[3]] = tensor::from_array([0.5, 0.5, 0.5])
+  let b: Tensor[Float, (Fin[2], Fin[3])] = tensor::broadcast(bias)
+  println(show(tensor::relu(x + b)))
+  let zero: Tensor[Float, (Fin[2], Fin[3])] = tensor::zeros()
+  println(show(tensor::select(tensor::gt(x, zero), x, zero)))
+  println(show(tensor::softmax(tensor::scale(0.1, x))))
+  let table: Tensor[Float, (Fin[4], Fin[2])] = tensor::from_array([0.0, 0.1, 1.0, 1.1, 2.0, 2.1, 3.0, 3.1])
+  let ids: Tensor[Int, Fin[3]] = tensor::from_array([3, 0, 3])
+  println(show(tensor::gather(table, ids)))
+  let t: Tensor[Float, (Fin[3], Fin[2])] = tensor::transpose(x)
+  println(show(t))
+}
+```
+
+### 2.4 Sizes known at run time
+
+When a size comes from data, `with x <- tensor::sized(xs)` turns an array into a rank-1 tensor over a fresh index set, valid for the rest of the block. `tensor::refine_shape(xs, (r, c))` makes a matrix (and traps unless `r * c` is the array's length), and `tensor::window(t, start, len)` views part of a rank-1 tensor (trapping when it does not fit). Each fresh index set is a distinct type, and it cannot escape its block: a function that tried to return `x` would expose a type with no name outside it. Two tensors opened separately never share an index set, so their elements cannot be mixed up by index.
+
+```ker
+fn main() ! Console {
+  let readings = [2.0, 4.0, 6.0, 8.0]
+  with x <- tensor::sized(readings)
+  let doubled = [i => x[i] * 2.0]
+  println(show(tensor::to_array(doubled)))
+  println(show(sum(for i => x[i])))
+  with m <- tensor::refine_shape([1, 2, 3, 4, 5, 6], (2, 3))
+  println(show(m))
+  with w <- tensor::window(x, 1, 2)
+  println(show(w))
+}
+```
+
+## 3. Comprehensions and reductions
+
+`[i => e]` builds a tensor by evaluating `e` once for each index `i` of the result's index set. `[i, j => e]` and `[i, j, k => e]` build rank-2 and rank-3 tensors, visiting indices in row-major order. The index set comes from the expected type, or from the tensors `e` reads with `i`.
+
+`sum(for i => e)` adds `e` over every index, strictly from left to right in row-major order, starting from `-0.0` when non-empty (and `+0.0` when empty). The result is bit-reproducible on every backend and does not depend on the size of the machine. Starting a non-empty sum from `-0.0` preserves `-0.0` when every element is `-0.0`, while adding it changes nothing else (`-0.0 + x` is `x` for every `x`, including `0.0`). No intermediate tensor is built.
+
+`reduce_sum(for i => e)` and `tensor::reduce_sum(t)` are the fast sums. They may reassociate the additions (pairwise on the CPU, a tree on an accelerator), so their low bits can differ from the strict sum. `tensor::sum_strict(t)` is the strict sum of a whole tensor.
+
+`a @ b` is `tensor::matmul(a, b)`. It binds like `*`. Matrix multiplication, `tensor::bmm`, `tensor::dot` and `tensor::conv2d` are fast contractions: they also may reassociate.
+
+```ker
+total fn dot(a: Tensor[Float, Fin[3]], b: Tensor[Float, Fin[3]]) -> Float {
+  sum(for l => a[l] * b[l])
+}
+
+fn main() ! Console {
+  let a: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let twice: Tensor[Float, (Fin[2], Fin[3])] = [i, j => a[i, j] * 2.0]
+  println(show(twice))
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 0.0, -1.0])
+  println(show(dot(v, v)))
+  println(show(a @ tensor::transpose(a)))
+  println(show(reduce_sum(for i, j => a[i, j])))
+  let negz: Tensor[Float, Fin[2]] = tensor::from_array([-0.0, -0.0])
+  println(show(float::same_bits(sum(for i => negz[i]), -0.0)))
+  let none: Tensor[Float, Fin[0]] = tensor::zeros()
+  println(show(float::same_bits(tensor::sum_strict(none), 0.0)))
+}
+```
+
+`float::same_bits(a, b)` compares the bits of two floats. It tells `-0.0` from `0.0`, which `==` treats as equal.
+
+### 3.1 `@exact`
+
+A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead.
+
+```ker
+@exact
+total fn matvec(
+  m: Tensor[Float, (Fin[2], Fin[2])],
+  v: Tensor[Float, Fin[2]],
+) -> Tensor[Float, Fin[2]] {
+  [i => sum(for k => m[i, k] * v[k])]
+}
+
+fn main() ! Console {
+  let m: Tensor[Float, (Fin[2], Fin[2])] = tensor::from_array([1.0, 2.0, 3.0, 4.0])
+  let v: Tensor[Float, Fin[2]] = tensor::from_array([0.5, -1.0])
+  println(show(matvec(m, v)))
+}
+```
+
+## 4. Automatic differentiation
+
+`std::ad` differentiates ordinary Ker functions of tensors and floats. The derivative is computed when the program is compiled: the compiler traces the function into a graph, differentiates the graph, and emits the result as a new function, so a derivative costs what hand-written code would.
+
+* `ad::grad(f)` is the gradient of a function `f` from a parameter to a `Float`. The parameter may be a tensor, a `Float`, or a tuple of them, and the gradient has the same shape.
+* `ad::value_and_grad(f)` returns `f`'s value along with the gradient.
+* `ad::jvp(f, x, v)` is forward mode: `f(x)` and its derivative along `v`.
+* `ad::vjp(f, x, ct)` is reverse mode: `f(x)` and the cotangent `ct` pulled back to `x`.
+* `ad::stop_gradient(x)` is `x`, with no gradient flowing through it.
+
+Broadcasts sum their gradient back over the axes they expanded, so a bias added to every row gets the sum of the rows' gradients. `ad::grad(ad::grad(f))` is the second derivative.
+
+```ker
+total fn loss(p: (Tensor[Float, (Fin[3], Fin[2])], Tensor[Float, Fin[2]])) -> Float {
+  let (w, b) = p
+  let x: Tensor[Float, (Fin[4], Fin[3])] = tensor::from_array([0.5, -1.0, 2.0, 1.5, 0.0, -0.5, -2.0, 1.0, 0.25, 0.75, 0.5, -1.25])
+  let bias: Tensor[Float, (Fin[4], Fin[2])] = tensor::broadcast(b)
+  let h = tensor::relu(x @ w + bias)
+  tensor::sum_strict(h * h)
+}
+
+total fn cube(x: Float) -> Float {
+  x * x * x
+}
+
+fn main() ! Console {
+  let w: Tensor[Float, (Fin[3], Fin[2])] = tensor::from_array([0.1, -0.2, 0.3, 0.4, -0.5, 0.6])
+  let b: Tensor[Float, Fin[2]] = tensor::from_array([0.01, -0.02])
+  let (value, (gw, gb)) = ad::value_and_grad(loss)((w, b))
+  println(show(value))
+  println(show(gw))
+  println(show(gb))
+  println(show(ad::grad(ad::grad(cube))(2.0)))
+  println(show(ad::jvp(cube, 3.0, 1.0)))
+  println(show(ad::vjp(cube, 2.0, 1.0)))
+}
+```
+
+### 4.1 Masks, convolutions and attention
+
+`tensor::select` differentiates into each branch only where that branch was selected. Guarding a `log` with a second `select`, so that the unselected input is a safe value, keeps a `NaN` out of the gradient as well as the value. The same works for `tensor::conv2d`, `gather`, `softmax` and `layernorm`, the pieces of a convolutional network or a transformer block.
+
+```ker
+total fn safe_log_sum(x: Tensor[Float, Fin[3]]) -> Float {
+  let zero: Tensor[Float, Fin[3]] = tensor::zeros()
+  let one: Tensor[Float, Fin[3]] = tensor::ones()
+  let ok = tensor::gt(x, zero)
+  let safe = tensor::select(ok, x, one)
+  tensor::sum_strict(tensor::select(ok, tensor::log(safe), zero))
+}
+
+total fn conv_loss(k: Tensor[Float, (Fin[2], Fin[1], Fin[2], Fin[2])]) -> Float {
+  let img: Tensor[Float, (Fin[1], Fin[1], Fin[3], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+  let y: Tensor[Float, (Fin[1], Fin[2], Fin[2], Fin[2])] = tensor::conv2d(img, k)
+  tensor::sum_strict(tensor::tanh(y))
+}
+
+total fn attention_loss(emb: Tensor[Float, (Fin[4], Fin[2])]) -> Float {
+  let ids: Tensor[Int, Fin[3]] = tensor::from_array([3, 0, 2])
+  let x = tensor::gather(emb, ids)
+  let scores = tensor::softmax(x @ tensor::transpose(x))
+  let gamma: Tensor[Float, Fin[2]] = tensor::ones()
+  let beta: Tensor[Float, Fin[2]] = tensor::zeros()
+  let y = tensor::layernorm(scores @ x, gamma, beta, 1e-5)
+  tensor::sum_strict(y * y)
+}
+
+fn main() ! Console {
+  let xs: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 0.0, -1.0])
+  println(show(ad::grad(safe_log_sum)(xs)))
+  let k: Tensor[Float, (Fin[2], Fin[1], Fin[2], Fin[2])] = tensor::from_array([0.1, 0.2, -0.3, 0.4, 0.05, -0.05, 0.1, 0.0])
+  println(show(ad::grad(conv_loss)(k)))
+  let emb: Tensor[Float, (Fin[4], Fin[2])] = tensor::from_array([0.1, 0.2, 0.3, 0.4, -0.1, 0.5, 0.2, 0.0])
+  println(show(ad::grad(attention_loss)(emb)))
+}
+```
+
+### 4.2 Effects inside a differentiated function
+
+The function being differentiated must not perform effects that escape it: a derivative is a pure computation. Differentiating a function whose own row has an effect is `E_AD_OUTER_EFFECT`. An effect handled inside the function is fine, and a handler that resumes a finite `multi` operation once per choice differentiates as the weighted sum of the branches. That is how an expectation over a discrete choice is written. A `multi` operation whose result type is not finite (an `Int`, say) could resume without bound, and is `E_AD_UNBOUNDED_MULTI`. Both are reported at the `ad::` call when the program is checked.
+
+```ker
+effect Choose { multi pick() -> Fin[3] }
+
+total fn expected_square(w: Tensor[Float, Fin[3]]) -> Float {
+  let probs: Tensor[Float, Fin[3]] = tensor::from_array([0.2, 0.5, 0.3])
+  handle {
+    let k = pick()
+    w[k] * w[k]
+  } {
+    return(v) => v,
+    pick() => sum(for i => probs[i] * resume(i)),
+  }
+}
+
+fn main() ! Console {
+  let w: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 2.0, 3.0])
+  println(show(expected_square(w)))
+  println(show(ad::grad(expected_square)(w)))
+}
+```
+
+## 5. Kernels and StableHLO
+
+A `@kernel` function is a pure `total fn` over tensors that `ker build --emit-stablehlo` exports as a StableHLO MLIR module, for accelerator compilers such as XLA and IREE. A kernel that is not a `total fn`, or that performs effects, is `E_KERNEL_NOT_PURE`. StableHLO has no reduction with a fixed order, so a strict sum inside a kernel or anything it calls (`sum(for ...)`, `tensor::sum_strict`) is `E_KERNEL_STRICT_SUM`. Use `reduce_sum` there. A kernel may take its gradient with `ad::grad`; the exported module computes the gradient. Each kernel's tensors need static shapes.
+
+```ker
+@kernel
+total fn layer(
+  w: Tensor[F32, (Fin[3], Fin[2])],
+  x: Tensor[F32, (Fin[4], Fin[3])],
+) -> Tensor[F32, (Fin[4], Fin[2])] {
+  tensor::relu(x @ w)
+}
+
+total fn loss(w: Tensor[Float, (Fin[3], Fin[2])]) -> Float {
+  let x: Tensor[Float, (Fin[4], Fin[3])] = tensor::from_array([0.5, -1.0, 2.0, 1.5, 0.0, -0.5, -2.0, 1.0, 0.25, 0.75, 0.5, -1.25])
+  let h = tensor::relu(x @ w)
+  tensor::reduce_sum(h * h)
+}
+
+@kernel
+total fn loss_grad(w: Tensor[Float, (Fin[3], Fin[2])]) -> Tensor[Float, (Fin[3], Fin[2])] {
+  ad::grad(loss)(w)
+}
+
+@kernel
+total fn embed(
+  table: Tensor[Float, (Fin[5], Fin[4])],
+  ids: Tensor[Int, Fin[3]],
+) -> Tensor[Float, (Fin[3], Fin[4])] {
+  tensor::gather(table, ids)
+}
+
+fn main() ! Console {
+  let w: Tensor[Float, (Fin[3], Fin[2])] = tensor::from_array([0.1, -0.2, 0.3, 0.4, -0.5, 0.6])
+  println(show(loss_grad(w)))
+}
+```
+
+```sh
+ker build --emit-stablehlo model.ker -o model.mlir
+ker build --emit-stablehlo --json model.ker      # protocol 2: kernels, types, op counts
+ker build --emit-stablehlo my_package/           # every kernel of a package
+```
+
+Each kernel becomes one module named after it, with a function `@main`. Several kernels are separated by `// -----` lines, the convention of `mlir-opt --split-input-file`. Every module is validated before it is written: types, operand counts, regions and the result signature. A `gather` or `scatter` cannot trap on an accelerator the way it does on the CPU, so a module that contains one returns an extra `tensor<i1>` result: true exactly when every index was in range. The `embed` kernel above returns `(tensor<3x4xf64>, tensor<i1>)`. Check the flag before trusting the other results.
+
+## 6. Numerical backends
+
+The fast contractions of a native build run on the package's numerical backend, chosen in `ker.toml`:
+
+```toml
+[numerical]
+backend = "accelerate"    # "reference" (default), "accelerate" or "openblas"
+```
+
+* `reference` is a portable loop. It gives the evaluator's results bit for bit.
+* `accelerate` calls Apple's Accelerate framework on macOS (the build adds `-DKT_USE_ACCELERATE` and links `-framework Accelerate`). Elsewhere it falls back to `reference`.
+* `openblas` calls OpenBLAS (`-DKT_USE_OPENBLAS`, `-lopenblas`), which must be installed.
+
+A BLAS library sums in its own order, so `@` may differ from the reference result in the last bits. Strict sums, comprehensions and `@exact` functions never use the backend, so they agree everywhere. The backend is pinned in the package's build fingerprint and its `.kiface` (format 4): changing it rebuilds the package. `ker audit` reports the backend, every fast contraction in the package with its line, and the `@exact` and `@kernel` functions.
+
+## 7. Backend notes
+
+Tensors behave the same on the evaluator and the native backend: the same values, the same traps and the same printed output, which CI checks for every program in this chapter. On the native backend, an elementwise operation on a tensor nothing else refers to writes into its storage in place (Perceus reuse), and `ker run --native --stats` reports those reuses. Every tensor is freed when its last reference goes, so `--stats` ends with `live_bytes=0`.
+
+BF16 and F16 elements are stored in their own format and computed in f64. Each result is rounded once to nearest even. Integer tensors trap on overflow, like `Int`. Casting a float tensor to `Int` with `tensor::cast_i64` truncates toward zero and traps on `NaN` or a value out of range.

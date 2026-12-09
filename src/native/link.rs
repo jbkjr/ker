@@ -608,7 +608,7 @@ fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
         return Err(NativeError::new("E_CC_FAILED", "optimization level must be 0–3"));
     }
     let candidates = compiler_candidates(opts);
-    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: false };
+    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: false, numerical: opts.numerical };
     let mut rt = crate::native_rt::ensure_libkerrt(&rt_opts);
     for cand in candidates.iter().skip(1) {
         if rt.is_ok() {

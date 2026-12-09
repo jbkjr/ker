@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::caps::{capabilities_for_label, Capability, CapsFile, TrustFile, CAPS_FILE, TRUST_FILE};
-use super::hash::{hash_package, native_digest, HashEngine, HashReport, NativeDigest, PackageScope, ParamMode};
+use super::hash::{hash_package, hash_package_with_numerical, native_digest, HashEngine, HashReport, NativeDigest, PackageScope, ParamMode};
 use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
 use super::scope::ScopePolicy;
 use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
@@ -49,7 +49,7 @@ use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
 /// Format 3 (v0.6) adds the package's `[native]` metadata.
-pub const KIFACE_FORMAT_VERSION: u32 = 3;
+pub const KIFACE_FORMAT_VERSION: u32 = 4;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -167,6 +167,9 @@ pub struct Kiface {
     /// and links, with the digest of every input, so `ker audit` and
     /// `ker iface` show every C-wrapped dependency.
     pub native: Option<NativeIface>,
+    /// The package's `[numerical] backend` (format v4): `reference`,
+    /// `accelerate` or `openblas`.
+    pub numerical: String,
 }
 
 /// A package's `[native]` metadata as clients and audits see it.
@@ -463,6 +466,7 @@ impl Kiface {
             w.strs(&n.pkg_config);
             w.str(&n.digest);
         }
+        w.str(&self.numerical);
         if w.overflow {
             return Err(PkgError::new("E_KIFACE_TOO_LARGE", format!("the .kiface of `{}` has a field longer than 4 GiB", self.pkg_id)));
         }
@@ -601,10 +605,14 @@ impl Kiface {
         } else {
             None
         };
+        let numerical = r.str()?;
+        if super::manifest::NumericalBackend::parse(&numerical).is_none() {
+            return Err(corrupt(format!("unknown [numerical] backend `{}`", numerical)));
+        }
         if r.i != body.len() {
             return Err(corrupt("trailing bytes in .kiface"));
         }
-        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native };
+        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native, numerical };
         if k.compute_abi_hash() != k.abi_iface_hash {
             return Err(corrupt("abi_iface_hash does not match the exported symbols"));
         }
@@ -715,7 +723,8 @@ impl Kiface {
             .with("effects", Json::Array(effects))
             .with("traits", Json::Array(traits))
             .with("templates", Json::Array(templates))
-            .with("capabilities", strs(&self.capabilities));
+            .with("capabilities", strs(&self.capabilities))
+            .with("numerical", self.numerical.as_str());
         match &self.native {
             Some(n) => j.with("native", n.to_json()),
             None => j,
@@ -828,6 +837,7 @@ pub(crate) fn visit_item_exprs(kind: &ItemKind, f: &mut dyn FnMut(&Expr)) {
             }
             ExprKind::Field(b, _, _) | ExprKind::Unary(_, b) | ExprKind::Assert(b) | ExprKind::Ascribe(b, _) | ExprKind::Try(b) | ExprKind::Return(Some(b)) => expr(b, f),
             ExprKind::NamedArg { value, .. } => expr(value, f),
+            ExprKind::Comprehension { body, .. } => expr(body, f),
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
                 expr(a, f);
                 expr(b, f);
@@ -1145,6 +1155,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         templates,
         capabilities: package_capabilities(c, scope).into_iter().map(|c| c.as_str().to_string()).collect(),
         native: None,
+        numerical: super::manifest::NumericalBackend::Reference.as_str().to_string(),
     };
     k.abi_iface_hash = k.compute_abi_hash();
     debug_assert_eq!(k.abi_iface_hash, report.abi_iface_hash);
@@ -1636,6 +1647,7 @@ impl BuildCoordinator {
         if let Some(native) = &pkg.native_digest {
             h.str("native").str(native);
         }
+        h.str("numerical").str(&super::hash::numerical_pin(pkg.manifest.numerical));
         h.digest()
     }
 
@@ -1668,7 +1680,7 @@ impl BuildCoordinator {
             super::record_read(&p, stamp);
         }
         let (c, scope) = checked?;
-        let report = hash_package(&c, &scope);
+        let report = hash_package_with_numerical(&c, &scope, pkg.manifest.numerical);
         let cacheable = super::lock::tree_digest(&tree) == pkg.digest && super::lock::compute_tree_digest(&pkg.dir).is_ok_and(|d| d == pkg.digest);
         // The package's C inputs (v0.6 `[native]`), hashed from disk: a C
         // edit leaves the Ker semantic hash alone but must reach the
@@ -1682,7 +1694,7 @@ impl BuildCoordinator {
             // checked too, since `ker.caps` enforcement reads it from the
             // `.kiface`. A `.kiface` another compiler build wrote is never
             // reused (Astra rc2 M9): its build id would outlive the switch.
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.native == native_now && k.compiler_build_id == super::compiler_build_id() {
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() {
                 if cacheable {
                     let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
                     write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
@@ -1695,6 +1707,7 @@ impl BuildCoordinator {
         let mut kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
         kiface.native = native_now;
         kiface.capabilities = caps_now;
+        kiface.numerical = pkg.manifest.numerical.as_str().to_string();
         let kbytes = kiface.encode();
         if cacheable {
             write_atomic(&artifact_path, artifact.as_bytes())?;

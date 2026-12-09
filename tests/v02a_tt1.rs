@@ -354,15 +354,16 @@ fn laws_are_executable_since_v0_4() {
 }
 
 #[test]
-fn typed_index_comprehensions_are_reserved_for_v0_8() {
-    for src in [
-        "fn f() -> Array[Int] { [i => i * 2] }\n",
-        "fn f() -> Array[Int] { [i, j => i + j] }\n",
-        "fn f() -> Unit { for i => i }\n",
-        "fn f() -> Unit { for i, j => i }\n",
-    ] {
-        rejects(src, "E_UNSUPPORTED", "v0.8");
-    }
+fn typed_index_comprehensions_build_tensors_in_v0_8() {
+    // v0.8: `[i => e]` builds a `Tensor` over the index set `i` ranges
+    // over (an `Array` result is a type error), and a generator `for i => e`
+    // is only the argument of `sum` / `reduce_sum`.
+    rejects("fn f() -> Array[Int] { [i => i * 2] }\n", "E_TYPE_MISMATCH", "Tensor");
+    rejects("fn f() -> Unit { for i => i }\n", "E_UNSUPPORTED", "sum");
+    assert_eq!(
+        output("fn main() -> Unit ! {Console} {\n  let t: Tensor[Int, (Fin[2], Fin[3])] = [i, j => ix::ordinal(i) * 3 + ix::ordinal(j)]\n  println(show(t))\n  println(show(sum(for i, j => t[i, j])))\n}\n"),
+        "tensor([[0, 1, 2], [3, 4, 5]])\n15\n"
+    );
     // Ordinary arrays, dict literals and `for ... in` loops are undisturbed.
     assert_eq!(
         output("fn main() -> Unit ! {Console} {\n  let i = 2\n  let j = 3\n  let xs = [i, j]\n  let d = [i: j]\n  var t = 0\n  for x in xs { t += x }\n  for (k, v) in d { t += k * v }\n  println(show((xs, t, [:] == d)))\n}\n"),

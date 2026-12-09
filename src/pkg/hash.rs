@@ -617,6 +617,7 @@ impl<'r> ModeWalker<'r> {
                 }
             }
             ExprKind::NamedArg { value, .. } => self.expr(value, ctx),
+            ExprKind::Comprehension { body, .. } => self.expr(body, ctx),
         }
     }
 }
@@ -670,8 +671,15 @@ impl HashReport {
     }
 }
 
-/// Hash every definition the package owns.
+/// Hash every definition the package owns (with the default `reference`
+/// numerical backend).
 pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
+    hash_package_with_numerical(c, scope, super::manifest::NumericalBackend::Reference)
+}
+
+/// Hash every definition the package owns, pinning the package-level
+/// `semantic_dep_hash` to the `[numerical] backend` in `ker.toml`.
+pub fn hash_package_with_numerical(c: &Checked, scope: &PackageScope, numerical: super::manifest::NumericalBackend) -> HashReport {
     let lir_modes = super::kiface::lir_param_modes(c, scope);
     let mut eng = HashEngine::new(c).with_lir_modes(&lir_modes);
     let owned: Vec<DefId> = c.resolved.defs.iter().filter(|d| scope.owns(d)).map(|d| d.id).collect();
@@ -711,8 +719,19 @@ pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
             }
         }
     }
+    sem.str("numerical").str(&numerical_pin(numerical));
     let defs = pairs.into_iter().map(|(_, d)| d).collect();
     HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest(), lir_modes }
+}
+
+/// v0.8: the digest that pins a package build to its `[numerical] backend`
+/// (part of the build fingerprint and recorded in the `.kiface`): a
+/// different backend runs fast contractions in a different order, so it
+/// never reuses another backend's artifacts.
+pub fn numerical_pin(b: super::manifest::NumericalBackend) -> String {
+    let mut h = HashBuf::new("ker.numerical/v1");
+    h.str(b.as_str());
+    h.digest()
 }
 
 // ---------------------------------------------------------------------------

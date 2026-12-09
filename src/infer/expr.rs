@@ -359,6 +359,8 @@ impl<'r> Infer<'r> {
             }
             ExprKind::Try(x) => self.try_expr(e, x),
             ExprKind::NamedArg { value, .. } => self.expr(value, expected),
+            // Name resolution rewrites comprehensions into calls.
+            ExprKind::Comprehension { .. } => Ty::Error,
             ExprKind::StructLit { base, fields, .. } => {
                 let Some(c) = r.struct_ctor.get(&e.id).copied() else {
                     if let Some(b) = base {
@@ -595,6 +597,11 @@ impl<'r> Infer<'r> {
             Ty::Con(TyCon::Int, _) if !float => base,
             Ty::Con(TyCon::Float, _) if float => base,
             Ty::Error => base,
+            // v0.8: an index literal at `Fin[n]` (range-checked at the end).
+            t @ Ty::Con(TyCon::Fin(_), _) if !float => {
+                self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
+                t
+            }
             // Another numeric scalar: a builtin conversion (`1` at `Float`).
             t @ Ty::Con(c, _) if c.is_numeric() && (!float || c.is_float()) => {
                 self.lit_goals.push(LitGoal { id: e.id, ty: t.clone(), float, span: e.span, source: self.source });
@@ -669,6 +676,19 @@ impl<'r> Infer<'r> {
                 continue;
             }
             self.source = g.source;
+            // v0.8: an integer literal at `Fin[n]` is an index, checked
+            // against the size statically (a runtime set has no literals).
+            if let (Ty::Con(TyCon::Fin(n), _), false) = (&t, g.float) {
+                let text: String = self.slice(g.span).chars().filter(|c| *c != '_').collect();
+                match text.trim().parse::<u64>() {
+                    Ok(k) if k < *n => {}
+                    _ => {
+                        let msg = format!("The index `{}` is out of range for `Fin[{}]` (valid indices are 0 to {}).", text.trim(), n, n.saturating_sub(1));
+                        self.error("E_INDEX_OUT_OF_RANGE", g.span, msg);
+                    }
+                }
+                continue;
+            }
             let numeric_ok = match &t {
                 Ty::Con(c, _) if c.is_numeric() => !g.float || c.is_float(),
                 Ty::Con(TyCon::Adt(_), _) => true,
@@ -710,7 +730,12 @@ impl<'r> Infer<'r> {
     fn binary(&mut self, e: &'r Expr, op: BinOp, l: &'r Expr, rhs: &'r Expr, expected: Option<&Ty>) -> Ty {
         let origin = Origin::BinOp { op, expr: e.span, lhs: l.span, rhs: rhs.span };
         match op {
-            BinOp::Pipe => unreachable!(),
+            // Name resolution rewrites `a @ b` into `tensor::matmul(a, b)`.
+            BinOp::Pipe | BinOp::MatMul => {
+                self.expr(l, None);
+                self.expr(rhs, None);
+                Ty::Error
+            }
             BinOp::And | BinOp::Or => {
                 self.expr(l, Some(&Ty::bool()));
                 self.expr(rhs, Some(&Ty::bool()));
@@ -791,6 +816,19 @@ impl<'r> Infer<'r> {
             let bn = r.builtins[b.index()].name;
             if bn == "open_read_dir" || bn == "open_write_dir" {
                 return self.open_dir(e, callee, b, args, expected);
+            }
+        }
+        // `tensor::sized(xs, cb)` / `refine_shape(xs, rc, cb)` / `window(t, s, l, cb)`.
+        if let Some(ValueRef::Builtin(b)) = callee_v {
+            let bf = &r.builtins[b.index()];
+            let arity = match (bf.module, bf.name) {
+                (Some("tensor"), "sized") => Some(2),
+                (Some("tensor"), "refine_shape") => Some(3),
+                (Some("tensor"), "window") => Some(4),
+                _ => None,
+            };
+            if arity == Some(args.len()) {
+                return self.call_tensor_set(e, callee, b, args, expected);
             }
         }
         // Receiver dot-call `x.f(args)` (not `(x.f)(args)`).

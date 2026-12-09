@@ -380,6 +380,8 @@ impl Walker<'_> {
                         self.walk_type(f);
                     }
                 }
+                let fieldless = !t.variants.is_empty() && t.variants.iter().all(|v| v.fields.types().is_empty());
+                self.check_derives_ix(&t.derives, fieldless, &t.name);
                 self.check_derives(&t.derives, t.opaque, &t.name);
                 if !t.invariants.is_empty() {
                     let tid = di.type_id.unwrap();
@@ -392,6 +394,7 @@ impl Walker<'_> {
                 for f in &st.fields {
                     self.walk_type(&f.ty);
                 }
+                self.check_derives_ix(&st.derives, false, &st.name);
                 self.check_derives(&st.derives, st.opaque, &st.name);
                 if !st.invariants.is_empty() {
                     let tid = di.type_id.unwrap();
@@ -480,15 +483,36 @@ impl Walker<'_> {
                 }
             }
             TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, f)| self.walk_type_in_trait(f, assoc)),
-            TypeExpr::Var(..) | TypeExpr::Infer(_) => {}
+            TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
         }
     }
 
     /// `derive(...)`: only the structural core traits are derivable. On a
     /// transparent type they are derived anyway (`W_REDUNDANT_DERIVE`); on
     /// an `opaque` type `derive` is how the owner opts in.
+    /// v0.8 `derive(Ix)`: only a fieldless enum is an index set
+    /// (declaration order is the ordinal).
+    fn check_derives_ix(&mut self, derives: &[Path], fieldless: bool, name: &str) {
+        for p in derives {
+            if self.is_ix_trait(p) && !fieldless {
+                let msg = format!("`{}` can't derive `Ix`: only an enum whose constructors have no fields is an index set.", name);
+                self.err("E_NOT_DERIVABLE", p.span, msg);
+            }
+        }
+    }
+
+    fn is_ix_trait(&self, p: &Path) -> bool {
+        match self.r.lookup_trait(self.module, p) {
+            Some(t) => self.r.trait_(t).name == "Ix" && self.r.modules[self.r.trait_(t).module].is_std(),
+            None => false,
+        }
+    }
+
     fn check_derives(&mut self, derives: &[Path], opaque: bool, name: &str) {
         for p in derives {
+            if self.is_ix_trait(p) {
+                continue;
+            }
             match self.r.lookup_trait(self.module, p) {
                 None => {
                     let msg = format!("I can't find a trait named `{}` to derive.", p.to_text());
@@ -753,7 +777,7 @@ impl Walker<'_> {
                 }
             }
             TypeExpr::Var(..) => {}
-            TypeExpr::Infer(_) => {}
+            TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
             TypeExpr::Tuple(items, _) => items.iter().for_each(|i| self.walk_type(i)),
             TypeExpr::Fn { params, ret, row, .. } => {
                 params.iter().for_each(|p| self.walk_type(p));
@@ -1276,6 +1300,7 @@ impl Walker<'_> {
             }
             ExprKind::Try(x) => self.expr(x),
             ExprKind::NamedArg { value, .. } => self.expr(value),
+            ExprKind::Comprehension { body, .. } => self.expr(body),
             ExprKind::Placeholder => {
                 self.err("E_PLACEHOLDER", e.span, "`_` as a value is only allowed as an argument of the call on the right of `|>` (`x |> sub(10, _)`).".into());
             }

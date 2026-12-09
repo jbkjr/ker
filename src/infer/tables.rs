@@ -113,6 +113,23 @@ pub(super) fn builtin_instance(r: &Resolved, tr: TraitId, ty: &Ty) -> Option<Vec
         ("Iterable", _) if matches!(std_adt, Some("List" | "Dict" | "Set" | "SortedDict")) => Some(vec![]),
         ("Iterator", Ty::Con(TyCon::Adt(_), _)) if std_adt == Some("Cursor") => Some(vec![]),
         ("Index" | "IndexSet", Ty::Con(TyCon::Array, _)) => Some(vec![]),
+        // v0.8: a tensor is indexed by its shape (`a[i, j]`); arithmetic is
+        // elementwise at one shape (`BF16`/`F16` storage included).
+        ("Index", Ty::Con(TyCon::Tensor, _)) => Some(vec![]),
+        ("Add" | "Sub" | "Mul" | "Neg", Ty::Con(TyCon::Tensor, a)) => match a.first() {
+            Some(Ty::Con(TyCon::BF16 | TyCon::F16, _)) => Some(vec![]),
+            Some(Ty::Con(TyCon::Bool, _)) => None,
+            Some(e) => Some(vec![e.clone()]),
+            None => None,
+        },
+        ("Div", Ty::Con(TyCon::Tensor, a)) => match a.first() {
+            Some(Ty::Con(TyCon::BF16 | TyCon::F16, _)) => Some(vec![]),
+            Some(e) => Some(vec![e.clone()]),
+            None => None,
+        },
+        // v0.8 sealed index sets: `Fin[n]`, runtime sets, `derive(Ix)` enums
+        // and flat products of them.
+        ("Ix", t) if crate::tensor::lang::is_index_set(r, t) => Some(vec![]),
         ("Index" | "IndexSet", _) if matches!(std_adt, Some("Dict" | "SortedDict")) => Some(vec![]),
         // Arithmetic (v0.2a): `+ - *` on every numeric scalar, unary `-` on
         // the signed ones, `/` and `Real` only on floats (never `Div[Int]`:
@@ -170,11 +187,13 @@ pub(super) fn builtin_assoc(r: &Resolved, tr: TraitId, name: &str, ty: &Ty) -> O
             builtin_assoc(r, it, "Item", &args[0])
         }
         ("Index" | "IndexSet", "Key") => match (ty, std_adt) {
+            (Ty::Con(TyCon::Tensor, _), _) => Some(args[1].clone()),
             (Ty::Con(TyCon::Array, _), _) => Some(Ty::int()),
             (_, Some("Dict" | "SortedDict")) => Some(args[0].clone()),
             _ => None,
         },
         ("Index" | "IndexSet", "Val") => match (ty, std_adt) {
+            (Ty::Con(TyCon::Tensor, _), _) => Some(args[0].clone()),
             (Ty::Con(TyCon::Array, _), _) => Some(args[0].clone()),
             (_, Some("Dict" | "SortedDict")) => Some(args[1].clone()),
             _ => None,

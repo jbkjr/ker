@@ -37,6 +37,7 @@ pub const RUNTIME_V6_UNITS: &[(&str, &str, &str, &str)] = &[
     ("rt_async.h", include_str!("../runtime/rt_async.h"), "rt_async.c", include_str!("../runtime/rt_async.c")),
     ("rt_rcu.h", include_str!("../runtime/rt_rcu.h"), "rt_rcu.c", include_str!("../runtime/rt_rcu.c")),
     ("rt_tensor.h", include_str!("../runtime/rt_tensor.h"), "rt_tensor.c", include_str!("../runtime/rt_tensor.c")),
+    ("rt_tensor_glue.h", include_str!("../runtime/rt_tensor_glue.h"), "rt_tensor_glue.c", include_str!("../runtime/rt_tensor_glue.c")),
 ];
 
 /// Bumped whenever the cache layout or the build recipe below changes.
@@ -54,6 +55,9 @@ pub struct RtBuildOpts {
     pub sanitize: bool,
     /// Build position-independent code (required for `--shared`).
     pub pic: bool,
+    /// v0.8 `[numerical] backend`: compiles the runtime's CBLAS dispatch in
+    /// (`-DKT_USE_ACCELERATE` / `-DKT_USE_OPENBLAS`) and links its library.
+    pub numerical: crate::pkg::manifest::NumericalBackend,
 }
 
 impl Default for RtBuildOpts {
@@ -69,6 +73,7 @@ impl Default for RtBuildOpts {
             opt_level: 2,
             sanitize: false,
             pic: false,
+            numerical: crate::pkg::manifest::NumericalBackend::Reference,
         }
     }
 }
@@ -103,6 +108,7 @@ pub fn compile_flags(opts: &RtBuildOpts) -> Vec<String> {
     if opts.sanitize {
         flags.extend(sanitize_flags());
     }
+    flags.extend(opts.numerical.cflags());
     flags
 }
 
@@ -119,6 +125,7 @@ pub fn link_args(opts: &RtBuildOpts) -> Vec<String> {
     if !cfg!(target_os = "macos") {
         args.push("-lm".into());
     }
+    args.extend(opts.numerical.link_args());
     args
 }
 
@@ -262,7 +269,7 @@ fn cache_key(opts: &RtBuildOpts, cc_version: &str) -> String {
     }
     part(opts.cc.join("\0").as_bytes());
     part(cc_version.as_bytes());
-    part(&[opts.opt_level, opts.sanitize as u8, opts.pic as u8]);
+    part(&[opts.opt_level, opts.sanitize as u8, opts.pic as u8, opts.numerical as u8]);
     to_hex(&h.finalize())
 }
 
@@ -397,6 +404,7 @@ mod tests {
             opt_level,
             sanitize,
             pic,
+            numerical: crate::pkg::manifest::NumericalBackend::Reference,
         }
     }
 

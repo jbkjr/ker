@@ -49,7 +49,7 @@ impl<'r> Infer<'r> {
                         out.push((v.clone(), Kind::RecordRow));
                     }
                 }
-                TypeExpr::Infer(_) => {}
+                TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
             }
         }
         let mut uses = Vec::new();
@@ -185,6 +185,22 @@ impl<'r> Infer<'r> {
                 };
                 let labels: Vec<(String, Vec<Ty>)> = fields.iter().map(|(n, t)| (field_label(n), vec![self.texpr_depth(t, m, scope, mode, depth + 1)])).collect();
                 Ty::Record(Box::new(Ty::row(labels, tail)))
+            }
+            // v0.8: an integer is only a type as the size of `Fin[n]`.
+            TypeExpr::Nat(n, span) => {
+                let msg = format!("An integer in a type is only allowed as the size of an index set: write `Fin[{}]`.", n);
+                self.error_in(m, "E_INDEX_SET_LITERAL", *span, msg).hint = Some(format!("`Fin[{}]` is the index set {{0, ..., {}}}; a tensor shape is an index set or a tuple of them, such as `(Fin[2], Fin[3])`.", n, n.saturating_sub(1)));
+                Ty::Error
+            }
+            TypeExpr::Named { path, args: arg_exprs, span } if matches!(self.r.lookup_type(m, path), Some(TypeRef::Type(t)) if self.r.ty(t).builtin == Some(crate::resolve::BuiltinType::Fin)) => {
+                match arg_exprs.as_slice() {
+                    [TypeExpr::Nat(n, _)] => Ty::Con(TyCon::Fin(*n), vec![]),
+                    _ => {
+                        let msg = "`Fin` takes one literal size, as in `Fin[4]` (sizes are not computed: there is no type-level arithmetic).".to_string();
+                        self.error_in(m, "E_INDEX_SET_LITERAL", *span, msg).hint = Some("For a size known only at run time, open the tensor with `with x <- tensor::sized(xs)`.".into());
+                        Ty::Error
+                    }
+                }
             }
             TypeExpr::Named { path, args: arg_exprs, span } => {
                 // Review S11 / audit H5: a parameter declared (or inferred) as

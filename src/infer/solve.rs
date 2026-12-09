@@ -405,6 +405,9 @@ impl<'r> Infer<'r> {
                         Ok(args.iter().map(|a| (tr, a.clone())).collect())
                     }
                 }
+                // v0.8: a tensor's shape is a phantom index-set type (runtime
+                // sets included); Law Zero `==`/`<`/`show` need the element only.
+                Ty::Con(TyCon::Tensor, args) => Ok(args.first().map(|a| vec![(tr, a.clone())]).unwrap_or_default()),
                 Ty::Con(_, args) | Ty::Tuple(args) => Ok(args.iter().map(|a| (tr, a.clone())).collect()),
                 Ty::Record(row) => Ok(self.s.zonk(row).row_parts().0.into_iter().flat_map(|(_, a)| a).map(|a| (tr, a)).collect()),
                 Ty::Fn(..) => Err(()),

@@ -89,7 +89,12 @@ pub enum AttrKind {
     /// `@fbip` (`None`) or `@fbip(n)`: at most `n` fresh allocations.
     Fbip(Option<u32>),
     Tco,
+    /// `@kernel` (v0.8): a pure `total fn` over tensors that exports to
+    /// StableHLO; strict `sum` is rejected inside (`E_KERNEL_STRICT_SUM`).
     Kernel,
+    /// `@exact` (v0.8): no fast reassociating contraction (`@`,
+    /// `reduce_sum`, ...) may run inside (`E_EXACT_FAST_OP`).
+    Exact,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +110,7 @@ impl Attr {
             AttrKind::Fbip(Some(n)) => format!("@fbip({})", n),
             AttrKind::Tco => "@tco".into(),
             AttrKind::Kernel => "@kernel".into(),
+            AttrKind::Exact => "@exact".into(),
         }
     }
 }
@@ -680,6 +686,9 @@ pub enum TypeExpr {
     Record { fields: Vec<(String, TypeExpr)>, rest: Option<String>, span: Span },
     /// `_`: a type left for inference.
     Infer(Span),
+    /// A non-negative integer literal in a type argument (v0.8 index sets:
+    /// the `4` in `Fin[4]`).
+    Nat(u64, Span),
 }
 
 impl TypeExpr {
@@ -690,7 +699,8 @@ impl TypeExpr {
             | TypeExpr::Tuple(_, span)
             | TypeExpr::Fn { span, .. }
             | TypeExpr::Record { span, .. }
-            | TypeExpr::Infer(span) => *span,
+            | TypeExpr::Infer(span)
+            | TypeExpr::Nat(_, span) => *span,
         }
     }
 }
@@ -740,6 +750,8 @@ pub enum BinOp {
     Div,
     /// `%`: Python floored modulo.
     Mod,
+    /// `@`: matrix multiplication of tensors (v0.8, `tensor::matmul`).
+    MatMul,
 }
 
 impl BinOp {
@@ -760,6 +772,7 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::MatMul => "@",
         }
     }
 
@@ -772,7 +785,7 @@ impl BinOp {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
             BinOp::Concat => 5,
             BinOp::Add | BinOp::Sub => 6,
-            BinOp::Mul | BinOp::Div | BinOp::Mod => 7,
+            BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::MatMul => 7,
         }
     }
 }
@@ -841,6 +854,12 @@ pub enum ExprKind {
     /// and name resolution rewrites every call into positional form, so
     /// later passes never see one.
     NamedArg { name: String, name_span: Span, value: Box<Expr> },
+    /// v0.8 typed index comprehension `[i, j => body]` (`generator: false`,
+    /// a `Tensor`) or reduction generator `for l => body` (`generator:
+    /// true`, only as the argument of `sum` / `reduce_sum`). Each binder is
+    /// a variable pattern. Name resolution rewrites both into calls, so later
+    /// passes never see one.
+    Comprehension { binders: Vec<Pat>, body: Box<Expr>, generator: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1280,6 +1299,12 @@ pub fn walk_expr_mut<V: VisitMut + ?Sized>(v: &mut V, e: &mut Expr) {
         ExprKind::While { cond, body } => {
             v.visit_expr(cond);
             walk_block_mut(v, body);
+        }
+        ExprKind::Comprehension { binders, body, .. } => {
+            for p in binders {
+                v.visit_pat(p);
+            }
+            v.visit_expr(body);
         }
         ExprKind::Return(x) => {
             if let Some(x) = x {

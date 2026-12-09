@@ -132,8 +132,12 @@ pub(super) fn is_o1_comparable_ty(
             | TyCon::Char
             | TyCon::Bool
             | TyCon::Unit
-            | TyCon::Never => true,
-            TyCon::String | TyCon::Bytes | TyCon::Array | TyCon::Cont | TyCon::Cap(_) => false,
+            | TyCon::Never
+            | TyCon::Fin(_)
+            | TyCon::DynFin
+            | TyCon::BF16
+            | TyCon::F16 => true,
+            TyCon::String | TyCon::Bytes | TyCon::Array | TyCon::Cont | TyCon::Cap(_) | TyCon::Tensor => false,
             TyCon::Adt(tid) => {
                 if !visiting.insert(*tid) {
                     return false;
@@ -211,7 +215,12 @@ pub(super) fn is_reflexive_ty(
             | TyCon::Bytes
             | TyCon::Float
             | TyCon::F32
-            | TyCon::Never => true,
+            | TyCon::Never
+            | TyCon::Fin(_)
+            | TyCon::DynFin
+            | TyCon::BF16
+            | TyCon::F16
+            | TyCon::Tensor => true,
             TyCon::Cont | TyCon::Cap(_) => false,
             TyCon::Array => args.iter().all(|a| is_reflexive_ty(r, typed, tr_id, a, visiting)),
             TyCon::Adt(tid) => {
@@ -1030,6 +1039,11 @@ impl<'r> Prover<'r> {
         let b_s = crate::fmt::expr_to_string(base);
         let i_s = crate::fmt::expr_to_string(idx);
         match base_ty {
+            // v0.8: a tensor index is in range by its type (`Fin[n]`, a
+            // `derive(Ix)` enum, or the runtime set the tensor is over).
+            Some(Ty::Con(TyCon::Tensor, _)) => {
+                self.note_site(site, kind, sub, true);
+            }
             Some(Ty::Con(TyCon::Array, _)) => {
                 if self.prove_has_key(base, idx, env) {
                     self.note_site(site, kind, sub, true);

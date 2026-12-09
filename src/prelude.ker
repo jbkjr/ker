@@ -215,6 +215,46 @@ pub trait Index[c] {
   total fn has(self: c, k: Key) -> Bool
 }
 
+/// v0.8 index sets: `Fin[n]`, the runtime sets a `with x <- tensor::sized(xs)`
+/// opens, fieldless enums that `derive(Ix)` (declaration order is the
+/// ordinal) and flat products of them. Sealed: the compiler provides every
+/// instance (`impl Ix[...]` is `E_SEALED_TRAIT`).
+pub trait Ix[i] {
+}
+
+/// v0.8 (internal): the elements of `[i => f(i)]` in row-major order over
+/// the index values `xs` (and `ys`, `zs`).
+total fn tensor_build1(xs: Array[i], f: (i) -> t ! e) -> Array[t] ! e {
+  map(xs, f)
+}
+
+total fn tensor_build2(xs: Array[i], ys: Array[j], f: (i, j) -> t ! e) -> Array[t] ! e {
+  fold(xs, [], fn(acc, x) { fold(ys, acc, fn(a2, y) { push(a2, f(x, y)) }) })
+}
+
+total fn tensor_build3(xs: Array[i], ys: Array[j], zs: Array[k], f: (i, j, k) -> t ! e) -> Array[t] ! e {
+  fold(xs, [], fn(acc, x) { fold(ys, acc, fn(a2, y) { fold(zs, a2, fn(a3, z) { push(a3, f(x, y, z)) }) }) })
+}
+
+/// v0.8 (internal): `sum(for i => f(i))`, strictly left to right from
+/// `z` (`-0.0`), with no intermediate tensor; `e0` when empty.
+total fn tensor_sum_for1(z: t, e0: t, xs: Array[i], f: (i) -> t ! e) -> t ! e where Add[t] {
+  if len(xs) == 0 { e0 } else { fold(xs, z, fn(acc, x) { acc + f(x) }) }
+}
+
+total fn tensor_sum_for2(z: t, e0: t, xs: Array[i], ys: Array[j], f: (i, j) -> t ! e) -> t ! e where Add[t] {
+  if len(xs) == 0 or len(ys) == 0 { e0 } else { fold(xs, z, fn(acc, x) { fold(ys, acc, fn(a2, y) { a2 + f(x, y) }) }) }
+}
+
+total fn tensor_sum_for3(z: t, e0: t, xs: Array[i], ys: Array[j], zs: Array[k], f: (i, j, k) -> t ! e) -> t ! e where Add[t] {
+  if len(xs) == 0 or len(ys) == 0 or len(zs) == 0 { e0 } else { fold(xs, z, fn(acc, x) { fold(ys, acc, fn(a2, y) { fold(zs, a2, fn(a3, w) { a3 + f(x, y, w) }) }) }) }
+}
+
+/// v0.8 (internal): `ix::from_int(n)` over the index values `xs`.
+total fn ix_from_int_in(n: Int, xs: Array[i]) -> Option[i] {
+  if n >= 0 and n < len(xs) { Some(xs[n]) } else { None }
+}
+
 /// `c[k] = v`: a copy of `c` with the entry at `k` replaced.
 pub trait IndexSet[c] : Index[c] {
   total fn set_at(self: c, k: Key, v: Val) -> c

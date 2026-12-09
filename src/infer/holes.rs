@@ -117,6 +117,9 @@ impl<'r> Infer<'r> {
             match v {
                 ValueRef::Def(d) if r.def(*d).is_std && !r.def(*d).is_pub => continue,
                 ValueRef::Op(_) => continue,
+                // v0.8 `ad::*` are program transformations (and
+                // `stop_gradient` an identity at every type): never a fill.
+                ValueRef::Builtin(b) if r.builtins[b.index()].module == Some("ad") => continue,
                 _ => {}
             }
             // Fable F-H9 / F-L3: never offer a hidden definition

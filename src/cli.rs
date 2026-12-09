@@ -88,6 +88,9 @@ commands:\n\
                                --shared builds a shared library of the file's non-generic functions;\n\
                                with it, --emit-header PATH writes a C header and\n\
                                --emit-python PATH a ctypes wrapper\n\
+  build --emit-stablehlo [-o OUT.mlir] [--json] FILE|PACKAGE_DIR\n\
+                               export every `@kernel total fn` as a validated StableHLO MLIR\n\
+                               module (several are separated by `// -----`); stdout without -o\n\
   repl                         interactive session: expressions, `let`, declarations, :help\n\
   check [--json] [--release] [--strict] [--perf] [--contracts=default|verify-proved] FILE\n\
                                type- and effect-check (--strict rejects `?hole`s;\n\
@@ -217,7 +220,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "init" => (&["--lib"], &["--name"]),
         "doc" => (&["--test", "--json"], &["--out", "--format"]),
         "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir", "--record", "--replay", "--trace-mask"]),
-        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
+        "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json", "--emit-stablehlo"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
         "test" => (&["--json", "--exact", "--no-cache", "--release"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
         "help" | "--help" | "-h" => {
             let _ = write!(out, "{}", USAGE);
@@ -302,6 +305,32 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "doc" => return v04::cmd_doc(&opts, out, err),
         "lsp" | "kerd" => return v04::cmd_lsp(err),
         _ => {}
+    }
+    if cmd == "build" && opts.has("--emit-stablehlo") {
+        let native: Vec<&str> = ["--shared", "--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--opt", "--emit-header", "--emit-python"]
+            .into_iter()
+            .filter(|f| opts.has(f) || opts.value(f).is_some())
+            .collect();
+        if !native.is_empty() {
+            let _ = writeln!(err, "error: --emit-stablehlo exports `@kernel` functions as MLIR, so it cannot be combined with {}", native.join(", "));
+            return 2;
+        }
+        if let Some(root) = v04::package_root(opts.file(0)) {
+            return v04::package_stablehlo(&opts, &root, out, err);
+        }
+        if let Some(code) = v04::not_a_package(opts.file(0), err) {
+            return code;
+        }
+        let Some(path) = opts.file(0) else { return usage(err) };
+        let copts = CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved, shared_exports: false };
+        let mut c = match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, copts)) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
+                return 2;
+            }
+        };
+        return cmd_emit_stablehlo(&mut c, &opts, None, out, err);
     }
     if cmd == "build" && opts.has("--json") && opts.has("--shared") {
         let _ = writeln!(err, "error: --json reports package builds; it cannot be combined with --shared");
@@ -478,6 +507,7 @@ fn report_check(c: &mut Checked, opts: &Opts, out: &mut dyn Write) -> i32 {
     // The back end's `@tco` check too (rc2), so `ker check` reports
     // what `ker build` would.
     driver::check_tco_backend(c);
+    driver::check_ad_backend(c);
     let perf = if opts.has("--perf") && c.ok() { Some(crate::perf::perf_diagnostics(c)) } else { None };
     if opts.has("--json") {
         let mut doc = c.report_json().with("tool_version", crate::pkg::TOOL_VERSION);
@@ -1237,6 +1267,94 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
         public.contains(name.split('<').next().unwrap_or(name))
     });
     Ok(q)
+}
+
+/// v0.8 `ker build --emit-stablehlo`: every `@kernel` of a checked file or
+/// package as validated StableHLO MLIR (modules separated by `// -----`,
+/// the `mlir-opt --split-input-file` convention), to `--out` or stdout.
+/// `--json` reports the kernels (protocol 2) instead of printing the MLIR.
+fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let json = opts.has("--json");
+    let tool = "ker build";
+    let fail = |c: &Checked, out: &mut dyn Write, err: &mut dyn Write| {
+        if json {
+            let mut doc = c.report_json().with("tool", tool).with("tool_version", crate::pkg::TOOL_VERSION).with("emit", "stablehlo");
+            if let Some(p) = package {
+                doc = doc.with("package", p);
+            }
+            let _ = writeln!(out, "{}", doc.to_pretty());
+        }
+        let _ = write!(err, "{}", c.render());
+        1
+    };
+    if !c.ok() {
+        return fail(c, out, err);
+    }
+    let kernels = match lower::emit_kernels(c) {
+        Ok(k) => k,
+        Err(diags) => {
+            for mut d in diags {
+                d.stamp(&c.sources);
+                c.diagnostics.push(d);
+            }
+            crate::diag::sort_diagnostics(&mut c.diagnostics);
+            return fail(c, out, err);
+        }
+    };
+    if kernels.is_empty() {
+        let d = Diagnostic::error("E_NO_KERNELS", c.entry, crate::span::Span::DUMMY, "there is no `@kernel total fn` to export to StableHLO").with_hint("Mark a pure tensor function `@kernel total fn` (its tensors need static shapes).");
+        c.diagnostics.push(d);
+        return fail(c, out, err);
+    }
+    let text: String = kernels.iter().map(|k| k.mlir.as_str()).collect::<Vec<_>>().join("// -----\n");
+    let target = opts.value("--out").map(PathBuf::from);
+    if let Some(t) = &target {
+        if c.sources.files().iter().any(|f| same_file(Path::new(&f.name), t)) {
+            let _ = writeln!(err, "error: the MLIR output `{}` would overwrite a source file.\nhint: choose another output with `-o OUT.mlir`.", t.display());
+            return 1;
+        }
+        if let Err(e) = std::fs::write(t, &text) {
+            let _ = writeln!(err, "error: cannot write {}: {}", t.display(), e);
+            return 2;
+        }
+    }
+    if json {
+        let rows: Vec<Json> = kernels
+            .iter()
+            .map(|k| {
+                let lc = c.sources.files().get(k.source.0 as usize).map(|f| f.line_col(k.span.start));
+                let ops: Vec<(String, Json)> = k.module.op_counts.iter().map(|(n, v)| (n.clone(), Json::from(*v))).collect();
+                let mut row = Json::obj()
+                    .with("name", k.name.as_str())
+                    .with("module", k.module.module_name.as_str())
+                    .with("func", k.module.func_name.as_str())
+                    .with("line", lc.as_ref().map(|l| l.line).unwrap_or(0))
+                    .with("arg_types", Json::Array(k.module.arg_types.iter().map(|s| Json::from(s.as_str())).collect()))
+                    .with("result_types", Json::Array(k.module.result_types.iter().map(|s| Json::from(s.as_str())).collect()))
+                    .with("op_counts", Json::Object(ops))
+                    .with("gathers", k.module.gathers)
+                    .with("guarded_gathers", k.module.guarded_gathers)
+                    .with("scatters", k.module.scatters)
+                    .with("guarded_scatters", k.module.guarded_scatters)
+                    .with("validated", true);
+                if target.is_none() {
+                    row = row.with("mlir", k.mlir.as_str());
+                }
+                row
+            })
+            .collect();
+        let mut doc = header(tool, c).with("ok", true).with("emit", "stablehlo").with("kernel_count", kernels.len()).with("kernels", Json::Array(rows));
+        doc = doc.with("output", target.as_ref().map(|t| Json::from(t.display().to_string())).unwrap_or(Json::Null));
+        if let Some(p) = package {
+            doc = doc.with("package", p);
+        }
+        let _ = writeln!(out, "{}", doc.to_pretty());
+    } else if let Some(t) = &target {
+        let _ = writeln!(out, "wrote {} validated StableHLO kernel{} to {}", kernels.len(), if kernels.len() == 1 { "" } else { "s" }, t.display());
+    } else {
+        let _ = write!(out, "{}", text);
+    }
+    0
 }
 
 fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {

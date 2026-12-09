@@ -518,16 +518,18 @@ fn unbound_type_variables_in_local_annotations() {
 
 #[test]
 fn reserved_attributes_name_their_milestone() {
-    for attr in ["@fbip(1)", "@kernel"] {
-        let c = rejects(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr), "E_RESERVED_ATTRIBUTE");
-        let d = c.errors().find(|d| d.code == "E_RESERVED_ATTRIBUTE").unwrap();
-        assert!(d.message.contains("v0."), "{}", d.message);
-    }
+    let c = rejects("@fbip(1) fn f(x: Int) -> Int { x }\n", "E_RESERVED_ATTRIBUTE");
+    let d = c.errors().find(|d| d.code == "E_RESERVED_ATTRIBUTE").unwrap();
+    assert!(d.message.contains("v0."), "{}", d.message);
     // Fully in-place `@fbip` (= `@fbip(0)`) is checked by the native back
-    // end; `@tco` (v0.3) by the checker.
-    for attr in ["@fbip", "@fbip(0)", "@tco"] {
+    // end; `@tco` (v0.3) by the checker; `@exact` and `@kernel` (v0.8)
+    // by `ker::tensor_attrs`.
+    for attr in ["@fbip", "@fbip(0)", "@tco", "@exact"] {
         ok(&format!("{} fn f(x: Int) -> Int {{ x }}\n", attr));
     }
+    ok("@kernel total fn f(x: Int) -> Int { x }\n");
+    // A kernel is a pure `total fn`.
+    rejects("@kernel fn f(x: Int) -> Int { x }\n", "E_KERNEL_NOT_PURE");
 }
 
 #[test]

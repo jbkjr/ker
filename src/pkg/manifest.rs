@@ -776,6 +776,71 @@ impl NativeSpec {
     }
 }
 
+/// v0.8 `[numerical] backend`: the CPU library the package's fast tensor
+/// contractions (`@`, `bmm`, `dot`, ...) run on. `reference` (the default)
+/// is the portable loop the evaluator also runs (bit-identical results);
+/// `accelerate` (Apple Accelerate, macOS) and `openblas` call CBLAS, whose
+/// summation order may differ. Strict sums and `@exact` code never use it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NumericalBackend {
+    #[default]
+    Reference,
+    Accelerate,
+    OpenBlas,
+}
+
+impl NumericalBackend {
+    pub const ALL: [NumericalBackend; 3] = [NumericalBackend::Reference, NumericalBackend::Accelerate, NumericalBackend::OpenBlas];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NumericalBackend::Reference => "reference",
+            NumericalBackend::Accelerate => "accelerate",
+            NumericalBackend::OpenBlas => "openblas",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<NumericalBackend> {
+        NumericalBackend::ALL.into_iter().find(|b| b.as_str() == s)
+    }
+
+    /// The C compiler flags the runtime and generated code need (the
+    /// runtime's CBLAS dispatch is compiled in only with them).
+    pub fn cflags(self) -> Vec<String> {
+        match self {
+            NumericalBackend::Reference => vec![],
+            NumericalBackend::Accelerate if cfg!(target_os = "macos") => vec!["-DKT_USE_ACCELERATE".into()],
+            NumericalBackend::Accelerate => vec![],
+            NumericalBackend::OpenBlas => vec!["-DKT_USE_OPENBLAS".into()],
+        }
+    }
+
+    /// The linker arguments the backend's library needs.
+    pub fn link_args(self) -> Vec<String> {
+        match self {
+            NumericalBackend::Reference => vec![],
+            NumericalBackend::Accelerate if cfg!(target_os = "macos") => vec!["-framework".into(), "Accelerate".into()],
+            NumericalBackend::Accelerate => vec![],
+            NumericalBackend::OpenBlas => vec!["-lopenblas".into()],
+        }
+    }
+}
+
+fn parse_numerical(doc: &TomlDoc) -> PkgResult<NumericalBackend> {
+    let Some(sec) = doc.section("numerical") else { return Ok(NumericalBackend::Reference) };
+    let mut backend = NumericalBackend::Reference;
+    for (key, e) in &sec.entries {
+        if key != "backend" {
+            return Err(unknown_key(doc, e, "numerical", key));
+        }
+        let v = want_str(doc, e, key)?;
+        backend = NumericalBackend::parse(v).ok_or_else(|| {
+            PkgError::at("E_MANIFEST_NUMERICAL", &doc.file, e.line, e.col, format!("[numerical].backend `{}` is not one of \"reference\", \"accelerate\", \"openblas\"", v))
+        })?;
+    }
+    Ok(backend)
+}
+
 /// What a `[native]` path names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativePathKind {
@@ -856,6 +921,8 @@ pub struct Manifest {
     pub dependencies: BTreeMap<String, Dependency>,
     pub dev_dependencies: BTreeMap<String, Dependency>,
     pub native: Option<NativeSpec>,
+    /// v0.8 `[numerical] backend` (default `reference`).
+    pub numerical: NumericalBackend,
 }
 
 pub const MANIFEST_FILE: &str = "ker.toml";
@@ -1131,7 +1198,7 @@ pub fn parse_manifest_named(file: &str, text: &str) -> PkgResult<Manifest> {
                     return Err(PkgError::at("E_MANIFEST_UNKNOWN_KEY", &doc.file, e.key_line, e.key_col, format!("`{}` must be inside a section such as [package]", k)));
                 }
             }
-            "package" | "dependencies" | "dev-dependencies" | "native" => {}
+            "package" | "dependencies" | "dev-dependencies" | "native" | "numerical" => {}
             _ => return Err(PkgError::at("E_MANIFEST_UNKNOWN_SECTION", &doc.file, sec.line, sec.col, format!("unknown section [{}]", name))),
         }
     }
@@ -1200,7 +1267,8 @@ pub fn parse_manifest_named(file: &str, text: &str) -> PkgResult<Manifest> {
         }
     }
     let native = parse_native(&doc)?;
-    Ok(Manifest { name, version, edition, description, license, authors, dependencies, dev_dependencies, native })
+    let numerical = parse_numerical(&doc)?;
+    Ok(Manifest { name, version, edition, description, license, authors, dependencies, dev_dependencies, native, numerical })
 }
 
 /// Load `<dir>/ker.toml`. Only a manifest that does not exist is
@@ -1270,6 +1338,9 @@ impl Manifest {
                     s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
                 }
             }
+        }
+        if self.numerical != NumericalBackend::Reference {
+            s.push_str(&format!("\n[numerical]\nbackend = {}\n", toml_quote(self.numerical.as_str())));
         }
         s
     }

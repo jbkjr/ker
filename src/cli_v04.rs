@@ -18,7 +18,7 @@ use crate::ide::docgen::{self, DocModule, DocTest, DocTestStatus};
 use crate::json::Json;
 use crate::native::NativeOptions;
 use crate::pkg::cache::{HermeticTestKey, TestCache};
-use crate::pkg::hash::{hash_package, HashEngine, PackageScope};
+use crate::pkg::hash::{hash_package_with_numerical, HashEngine, PackageScope};
 use crate::pkg::kiface::{extract_kiface, BuildCoordinator, WorkspaceBuild};
 use crate::pkg::manifest::{ker_init, ker_new, ScaffoldKind, MANIFEST_FILE};
 use crate::pkg::PkgError;
@@ -130,6 +130,22 @@ fn package_mode(cmd: &str, opts: &Opts, err: &mut dyn Write) -> Result<CheckMode
     Ok(CheckMode { include_tests: cmd == "test", opts: copts })
 }
 
+/// v0.8 `ker build --emit-stablehlo PACKAGE_DIR`: the root package's
+/// `@kernel` functions as StableHLO MLIR.
+pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let tool = "ker build";
+    let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    coord.root_mode = match package_mode("build", opts, err) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let (_wb, mut c, scope) = match coord.check_root(root) {
+        Ok(x) => x,
+        Err(e) => return pkg_fail(opts, tool, root, &e, out, err),
+    };
+    super::cmd_emit_stablehlo(&mut c, opts, Some(scope.name.as_str()), out, err)
+}
+
 /// Run `cmd` on the package at `root`.
 pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let tool = format!("ker {}", cmd);
@@ -165,7 +181,8 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
             if !c.ok() {
                 return not_ok(&c, out, err);
             }
-            let rep = hash_package(&c, &scope);
+            let numerical = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.numerical).unwrap_or_default();
+            let rep = hash_package_with_numerical(&c, &scope, numerical);
             if json {
                 let doc = pkg_header("ker hash", &c, &scope).with("hashes", rep.to_json());
                 let _ = writeln!(out, "{}", doc.to_pretty());
@@ -186,7 +203,9 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 return not_ok(&c, out, err);
             }
             let edition = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.edition.clone()).unwrap_or_else(|| crate::pkg::EDITION.to_string());
-            let k = extract_kiface(&c, &scope, &edition);
+            let numerical = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.numerical).unwrap_or_default();
+            let mut k = extract_kiface(&c, &scope, &edition);
+            k.numerical = numerical.as_str().to_string();
             if json {
                 let doc = pkg_header("ker iface", &c, &scope).with("kiface", k.to_json());
                 let _ = writeln!(out, "{}", doc.to_pretty());
@@ -198,6 +217,9 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
         }
         "audit" => {
             let mut a = crate::tools::audit(&c);
+            if let Some(p) = wb.graph.packages.get(&wb.graph.root) {
+                a.numerical.backend = p.manifest.numerical.as_str().to_string();
+            }
             // Fable rc3 Medium: the header names this toolchain's version,
             // and each dependency's required and granted capabilities are
             // listed.
@@ -483,7 +505,8 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats: opts.has("--stats"), keep_c: opts.has("--keep-c"), ..NativeOptions::default() };
+    let numerical = crate::pkg::manifest::load_manifest(root).map(|m| m.numerical).unwrap_or_default();
+    let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats: opts.has("--stats"), keep_c: opts.has("--keep-c"), numerical, ..NativeOptions::default() };
     let nb = match coord.build_native(root, &nopts) {
         Ok(nb) => nb,
         Err(e) => return pkg_fail(opts, &format!("ker {}", cmd), root, &e, out, err),

@@ -247,7 +247,7 @@ impl<'p, 'h> Machine<'p, 'h> {
         }
     }
 
-    fn option(&self, v: Option<Value<'p>>) -> R<Value<'p>> {
+    pub(super) fn option(&self, v: Option<Value<'p>>) -> R<Value<'p>> {
         let Some(ty) = self.option_ty else { return Err(self.internal("std Option is missing")) };
         Ok(match v {
             Some(v) => Value::Ctor(ty, 1, Rc::from(vec![v])),
@@ -262,7 +262,17 @@ impl<'p, 'h> Machine<'p, 'h> {
             operands[i] = self.arg(x, mv);
         }
         let [a, b, c] = operands;
+        if self.tracer.is_some() && (matches!(a, Value::Traced(_)) || matches!(b, Value::Traced(_))) {
+            return self.trace_scalar_op(op, a, b);
+        }
         Ok(match op {
+            Tensor(t) => {
+                let _ = c;
+                return self.tensor_builtin(t, args, mv);
+            }
+            FloatSameBits => Value::Bool(self.float(&a)?.to_bits() == self.float(&b)?.to_bits()),
+            AdStopGradient => a,
+            AdGrad | AdValueAndGrad | AdJvp | AdVjp => return Err(self.internal("an `ad::` transform reached the evaluator untransformed")),
             IntAdd => {
                 let (x, y) = (self.int(&a)?, self.int(&b)?);
                 self.checked(x.checked_add(y), || format!("{} + {}", x, y))?

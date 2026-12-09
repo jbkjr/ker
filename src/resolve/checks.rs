@@ -26,8 +26,7 @@ pub(super) fn reserved_attr(source: SourceId, a: &Attr) -> Option<Diagnostic> {
     let milestone = match a.kind {
         AttrKind::Fbip(None | Some(0)) => return None,
         AttrKind::Fbip(Some(_)) => "v0.2b",
-        AttrKind::Tco => return None,
-        AttrKind::Kernel => "v0.8",
+        AttrKind::Tco | AttrKind::Kernel | AttrKind::Exact => return None,
     };
     Some(Diagnostic::error(
         "E_RESERVED_ATTRIBUTE",
@@ -103,7 +102,7 @@ pub fn type_var_uses(t: &TypeExpr, out: &mut Vec<(String, Kind, Span)>) {
                 out.push((v.clone(), Kind::RecordRow, *span));
             }
         }
-        TypeExpr::Infer(_) => {}
+        TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
     }
 }
 
@@ -266,7 +265,7 @@ pub(super) fn check_alias_cycles(r: &Resolved, diags: &mut Vec<Diagnostic>) -> H
                 }
             }
             TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, a)| named(a, out)),
-            TypeExpr::Var(..) | TypeExpr::Infer(_) => {}
+            TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
         }
     }
     let edges: Vec<Vec<AliasId>> = r

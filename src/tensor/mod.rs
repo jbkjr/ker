@@ -12,6 +12,7 @@
 
 pub mod ad;
 pub mod engine;
+pub mod lang;
 pub mod laws;
 pub mod stablehlo;
 

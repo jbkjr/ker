@@ -1506,7 +1506,7 @@ pub fn type_vars_of(t: &TypeExpr) -> Vec<String> {
             }
             TypeExpr::Named { args, .. } => args.iter().for_each(|a| go(a, out)),
             TypeExpr::Tuple(items, _) => items.iter().for_each(|a| go(a, out)),
-            TypeExpr::Infer(_) => {}
+            TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
             TypeExpr::Fn { params, ret, row, .. } => {
                 params.iter().for_each(|a| go(a, out));
                 go(ret, out);

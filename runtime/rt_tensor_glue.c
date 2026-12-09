@@ -1,0 +1,1190 @@
+/* Ker v0.8 native tensor glue (see rt_tensor_glue.h). Elementwise ops go
+ * through the FBIP in-place-or-copy paths of rt_tensor.c; everything that
+ * accumulates (sums, contractions, convolutions, softmax, layernorm,
+ * scatter) runs on a dense row-major f64/i64 copy with the reference
+ * oracle's order and per-step rounding. */
+#include "rt_tensor_glue.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TG_MAX KT_TENSOR_MAX_NDIM
+
+typedef struct {
+    uint16_t dt;
+    uint32_t nd;
+    int64_t d[TG_MAX];
+    size_t n;
+    int isint;
+    double *f;
+    int64_t *i;
+} D;
+
+static int is_intlike(uint16_t dt) { return dt == KT_DTYPE_I64 || dt == KT_DTYPE_I32 || dt == KT_DTYPE_BOOL; }
+
+static void *tg_alloc(KtCtx *c, size_t n, size_t sz) {
+    void *p = calloc(n ? n : 1, sz);
+    if (!p) kt_trap(c, KT_ERR_OOM, 0, "out of memory");
+    return p;
+}
+
+static float tg_round_odd(double x) {
+    if (!isfinite(x)) return (float)x;
+    float t = (float)x;
+    if ((double)t == x) return t;
+    uint32_t bits;
+    memcpy(&bits, &t, 4);
+    if (fabs((double)t) > fabs(x)) bits -= 1;
+    bits |= 1u;
+    memcpy(&t, &bits, 4);
+    return t;
+}
+
+static double dt_round(uint16_t dt, double x) {
+    switch (dt) {
+    case KT_DTYPE_F32: return (double)(float)x;
+    case KT_DTYPE_BF16: return (double)kt_bf16_to_f32(kt_f32_to_bf16(tg_round_odd(x)));
+    case KT_DTYPE_F16: return (double)kt_f16_to_f32(kt_f32_to_f16(tg_round_odd(x)));
+    default: return x;
+    }
+}
+
+static size_t numel_of(uint32_t nd, const int64_t *d) {
+    size_t n = 1;
+    for (uint32_t k = 0; k < nd; k++) n *= (size_t)d[k];
+    return n;
+}
+
+static void bump(uint32_t nd, const int64_t *dims, int64_t *idx) {
+    for (uint32_t k = nd; k-- > 0;) {
+        if (++idx[k] < dims[k]) return;
+        idx[k] = 0;
+    }
+}
+
+static void d_init(KtCtx *c, D *x, uint16_t dt, uint32_t nd, const int64_t *dims) {
+    memset(x, 0, sizeof *x);
+    if (nd > TG_MAX) kt_trap(c, KT_ERR_INVALID, 0, "tensor rank too large");
+    x->dt = dt;
+    x->nd = nd;
+    for (uint32_t k = 0; k < nd; k++) {
+        if (dims[k] < 0) kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_SHAPE: negative dimension");
+        x->d[k] = dims[k];
+    }
+    x->n = numel_of(nd, x->d);
+    x->isint = is_intlike(dt);
+    if (x->isint) x->i = (int64_t *)tg_alloc(c, x->n, sizeof(int64_t));
+    else x->f = (double *)tg_alloc(c, x->n, sizeof(double));
+}
+
+static void d_free(D *x) {
+    free(x->f);
+    free(x->i);
+    x->f = NULL;
+    x->i = NULL;
+}
+
+static void d_load(KtCtx *c, const KtTensor *t, D *x) {
+    uint32_t nd = kt_tensor_ndim(t);
+    d_init(c, x, kt_tensor_dtype(t), nd, kt_tensor_dims(t));
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < x->n; k++) {
+        if (x->isint) x->i[k] = kt_tensor_get_i64(c, t, idx);
+        else x->f[k] = kt_tensor_get_f64(c, t, idx);
+        bump(nd, x->d, idx);
+    }
+}
+
+/* Builds a tensor from x (rounding floats to the dtype); frees x. */
+static KtTensor *d_store(KtCtx *c, D *x) {
+    size_t es = kt_dtype_size(x->dt);
+    unsigned char *buf = (unsigned char *)tg_alloc(c, x->n, es);
+    for (size_t k = 0; k < x->n; k++) {
+        unsigned char *p = buf + k * es;
+        switch (x->dt) {
+        case KT_DTYPE_F64: { double v = x->f[k]; memcpy(p, &v, 8); break; }
+        case KT_DTYPE_F32: { float v = (float)x->f[k]; memcpy(p, &v, 4); break; }
+        case KT_DTYPE_BF16: { uint16_t v = kt_f32_to_bf16(tg_round_odd(x->f[k])); memcpy(p, &v, 2); break; }
+        case KT_DTYPE_F16: { uint16_t v = kt_f32_to_f16(tg_round_odd(x->f[k])); memcpy(p, &v, 2); break; }
+        case KT_DTYPE_I64: { int64_t v = x->i[k]; memcpy(p, &v, 8); break; }
+        case KT_DTYPE_I32: {
+            if (x->i[k] < INT32_MIN || x->i[k] > INT32_MAX) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: value does not fit I32");
+            int32_t v = (int32_t)x->i[k];
+            memcpy(p, &v, 4);
+            break;
+        }
+        case KT_DTYPE_BOOL: p[0] = x->i[k] ? 1 : 0; break;
+        default: break;
+        }
+    }
+    KtTensor *t = kt_tensor_from_data(c, x->dt, x->nd, x->d, buf, x->n * es);
+    free(buf);
+    d_free(x);
+    return t;
+}
+
+static size_t arr_len(const KtStorage *s) { return s ? (size_t)(s->bytes / 8) : 0; }
+static const int64_t *arr_i64(const KtStorage *s) { return (const int64_t *)s->data; }
+
+static uint32_t dims_of(KtCtx *c, const KtStorage *dims, int64_t *out) {
+    size_t n = arr_len(dims);
+    if (n > TG_MAX) kt_trap(c, KT_ERR_INVALID, 0, "tensor rank too large");
+    for (size_t k = 0; k < n; k++) {
+        out[k] = arr_i64(dims)[k];
+        if (out[k] < 0) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: negative dimension");
+    }
+    return (uint32_t)n;
+}
+
+static int numpy_cmp(double a, double b) {
+    int na = isnan(a), nb = isnan(b);
+    if (na || nb) return na && nb ? 0 : (na ? 1 : -1);
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+/* ---- construction and inspection ------------------------------------- */
+
+KtTensor *kt_tg_from_array(KtCtx *c, KtStorage *xs, uint16_t dtype, KtStorage *dims) {
+    int64_t d[TG_MAX] = {0};
+    uint32_t nd = dims_of(c, dims, d);
+    D x;
+    d_init(c, &x, dtype, nd, d);
+    int boxed = xs->dtype == KT_DTYPE_VAL;
+    size_t n = boxed ? (size_t)(xs->bytes / sizeof(KtValue)) : arr_len(xs);
+    if (n != x.n) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: the array length is not the shape's size");
+    }
+    for (size_t k = 0; k < n; k++) {
+        if (boxed) {
+            KtValue v = ((const KtValue *)xs->data)[k];
+            if (x.isint) x.i[k] = v.tag == KT_FLOAT ? (int64_t)v.u.f : v.u.i;
+            else x.f[k] = v.tag == KT_FLOAT ? v.u.f : (double)v.u.i;
+        } else if (xs->dtype == KT_DTYPE_F64) {
+            double v = ((const double *)xs->data)[k];
+            if (x.isint) x.i[k] = (int64_t)v; else x.f[k] = v;
+        } else {
+            int64_t v = ((const int64_t *)xs->data)[k];
+            if (x.isint) x.i[k] = v; else x.f[k] = (double)v;
+        }
+    }
+    return d_store(c, &x);
+}
+
+KtStorage *kt_tg_to_array_f64(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    if (x.isint) {
+        x.f = (double *)tg_alloc(c, x.n, sizeof(double));
+        for (size_t k = 0; k < x.n; k++) x.f[k] = (double)x.i[k];
+    }
+    KtStorage *s = kt_storage_new(c, KT_DTYPE_F64, x.f, x.n * 8);
+    d_free(&x);
+    return s;
+}
+
+KtStorage *kt_tg_to_array_i64(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    KtStorage *s = kt_storage_new(c, KT_DTYPE_I64, x.i, x.n * 8);
+    d_free(&x);
+    return s;
+}
+
+KtStorage *kt_tg_to_array_val(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    KtValue *vs = (KtValue *)tg_alloc(c, x.n, sizeof(KtValue));
+    for (size_t k = 0; k < x.n; k++) {
+        if (x.isint) {
+            vs[k].tag = KT_INT;
+            vs[k].u.i = x.i[k];
+        } else {
+            vs[k].tag = KT_FLOAT;
+            vs[k].u.f = x.f[k];
+        }
+    }
+    KtStorage *s = kt_array_new_val(c, vs, x.n);
+    free(vs);
+    d_free(&x);
+    return s;
+}
+
+KtTensor *kt_tg_full_f(KtCtx *c, uint16_t dtype, double v, KtStorage *dims) {
+    int64_t d[TG_MAX] = {0};
+    uint32_t nd = dims_of(c, dims, d);
+    D x;
+    d_init(c, &x, dtype, nd, d);
+    for (size_t k = 0; k < x.n; k++) x.f[k] = v;
+    return d_store(c, &x);
+}
+
+KtTensor *kt_tg_full_i(KtCtx *c, uint16_t dtype, int64_t v, KtStorage *dims) {
+    int64_t d[TG_MAX] = {0};
+    uint32_t nd = dims_of(c, dims, d);
+    D x;
+    d_init(c, &x, dtype, nd, d);
+    for (size_t k = 0; k < x.n; k++) x.i[k] = v;
+    return d_store(c, &x);
+}
+
+KtTensor *kt_tg_full_b(KtCtx *c, int v, KtStorage *dims) {
+    return kt_tg_full_i(c, KT_DTYPE_BOOL, v ? 1 : 0, dims);
+}
+
+KtStorage *kt_tg_shape(KtCtx *c, KtTensor *t) {
+    return kt_storage_new(c, KT_DTYPE_I64, kt_tensor_dims(t), (size_t)kt_tensor_ndim(t) * 8);
+}
+
+int64_t kt_tg_dim(KtCtx *c, KtTensor *t, int64_t axis) {
+    if (axis < 0 || (uint64_t)axis >= kt_tensor_ndim(t)) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_INVALID: axis out of range");
+    return kt_tensor_dims(t)[axis];
+}
+
+int64_t kt_tg_numel(KtTensor *t) { return (int64_t)kt_tensor_numel(t); }
+
+static void coords4(KtCtx *c, KtTensor *t, int r, const int64_t *ix, int64_t *out) {
+    if ((uint32_t)r != kt_tensor_ndim(t)) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: index has the wrong rank");
+    const int64_t *d = kt_tensor_dims(t);
+    for (int k = 0; k < r; k++) {
+        if (ix[k] < 0 || ix[k] >= d[k]) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_BOUNDS: index out of bounds");
+        out[k] = ix[k];
+    }
+}
+
+double kt_tg_get_f(KtCtx *c, KtTensor *t, int r, int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
+    int64_t ix[4] = {i0, i1, i2, i3}, co[4] = {0, 0, 0, 0};
+    coords4(c, t, r, ix, co);
+    return kt_tensor_get_f64(c, t, co);
+}
+
+int64_t kt_tg_get_i(KtCtx *c, KtTensor *t, int r, int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
+    int64_t ix[4] = {i0, i1, i2, i3}, co[4] = {0, 0, 0, 0};
+    coords4(c, t, r, ix, co);
+    return kt_tensor_get_i64(c, t, co);
+}
+
+int kt_tg_get_b(KtCtx *c, KtTensor *t, int r, int64_t i0, int64_t i1, int64_t i2, int64_t i3) {
+    int64_t ix[4] = {i0, i1, i2, i3}, co[4] = {0, 0, 0, 0};
+    coords4(c, t, r, ix, co);
+    return kt_tensor_get_bool(c, t, co);
+}
+
+static void one_elem(KtCtx *c, KtTensor *t, int64_t *co) {
+    if (kt_tensor_numel(t) != 1) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: expected exactly one element");
+    for (uint32_t k = 0; k < kt_tensor_ndim(t); k++) co[k] = 0;
+}
+
+double kt_tg_item_f(KtCtx *c, KtTensor *t) {
+    int64_t co[TG_MAX] = {0};
+    one_elem(c, t, co);
+    return kt_tensor_get_f64(c, t, co);
+}
+
+int64_t kt_tg_item_i(KtCtx *c, KtTensor *t) {
+    int64_t co[TG_MAX] = {0};
+    one_elem(c, t, co);
+    return kt_tensor_get_i64(c, t, co);
+}
+
+int kt_tg_item_b(KtCtx *c, KtTensor *t) {
+    int64_t co[TG_MAX] = {0};
+    one_elem(c, t, co);
+    return kt_tensor_get_bool(c, t, co);
+}
+
+/* ---- layout ----------------------------------------------------------- */
+
+KtTensor *kt_tg_cast(KtCtx *c, KtTensor *t, uint16_t dtype) {
+    D x, y;
+    d_load(c, t, &x);
+    d_init(c, &y, dtype, x.nd, x.d);
+    for (size_t k = 0; k < x.n; k++) {
+        double v = x.isint ? (double)x.i[k] : x.f[k];
+        if (y.isint) {
+            if (dtype == KT_DTYPE_BOOL) y.i[k] = v != 0.0;
+            else if (x.isint) y.i[k] = x.i[k];
+            else {
+                if (!isfinite(v) || v < -9.223372036854776e18 || v >= 9.223372036854776e18) {
+                    d_free(&x);
+                    d_free(&y);
+                    kt_trap(c, KT_ERR_CONVERSION, 0, "E_TENSOR_OVERFLOW: cast of a non-finite or out-of-range value");
+                }
+                y.i[k] = (int64_t)v;
+            }
+        } else {
+            y.f[k] = v;
+        }
+    }
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+static KtTensor *reshape_dense(KtCtx *c, KtTensor *t, uint32_t nd, const int64_t *d) {
+    D x, y;
+    d_load(c, t, &x);
+    if (numel_of(nd, d) != x.n) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: reshape changes the number of elements");
+    }
+    d_init(c, &y, x.dt, nd, d);
+    if (x.isint) memcpy(y.i, x.i, x.n * 8);
+    else memcpy(y.f, x.f, x.n * 8);
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+KtTensor *kt_tg_reshape(KtCtx *c, KtTensor *t, KtStorage *dims) {
+    int64_t d[TG_MAX] = {0};
+    uint32_t nd = dims_of(c, dims, d);
+    return reshape_dense(c, t, nd, d);
+}
+
+KtTensor *kt_tg_permute(KtCtx *c, KtTensor *t, KtStorage *perm) {
+    D x, y;
+    d_load(c, t, &x);
+    size_t r = arr_len(perm);
+    if (r != x.nd) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: permutation has the wrong rank");
+    }
+    int64_t od[TG_MAX] = {0}, st[TG_MAX] = {0};
+    const int64_t *p = arr_i64(perm);
+    for (size_t k = 0; k < r; k++) od[k] = x.d[p[k]];
+    int64_t s = 1;
+    for (size_t k = r; k-- > 0;) {
+        st[k] = s;
+        s *= x.d[k];
+    }
+    d_init(c, &y, x.dt, (uint32_t)r, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < y.n; k++) {
+        int64_t f = 0;
+        for (size_t a = 0; a < r; a++) f += idx[a] * st[p[a]];
+        if (y.isint) y.i[k] = x.i[f]; else y.f[k] = x.f[f];
+        bump((uint32_t)r, od, idx);
+    }
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+/* flat source index of out position `idx` under NumPy right-aligned broadcast */
+static int64_t bsrc(uint32_t ind, const int64_t *id, uint32_t ond, const int64_t *idx) {
+    int64_t f = 0, s = 1;
+    uint32_t off = ond - ind;
+    for (uint32_t a = ind; a-- > 0;) {
+        if (id[a] != 1) f += idx[a + off] * s;
+        s *= id[a];
+    }
+    return f;
+}
+
+static int broadcasts(uint32_t ind, const int64_t *id, uint32_t ond, const int64_t *od) {
+    if (ind > ond) return 0;
+    for (uint32_t a = 0; a < ind; a++) {
+        int64_t x = id[a], y = od[a + ond - ind];
+        if (x != y && x != 1) return 0;
+    }
+    return 1;
+}
+
+KtTensor *kt_tg_broadcast(KtCtx *c, KtTensor *t, KtStorage *dims) {
+    int64_t od[TG_MAX] = {0};
+    uint32_t ond = dims_of(c, dims, od);
+    if (!broadcasts(kt_tensor_ndim(t), kt_tensor_dims(t), ond, od))
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: cannot broadcast");
+    return kt_tensor_view_broadcast(c, t, ond, od);
+}
+
+static double sum_seq(const double *v, size_t n, uint16_t dt, int strict) {
+    if (strict) {
+        double acc = n ? -0.0 : 0.0;
+        for (size_t k = 0; k < n; k++) acc = dt_round(dt, acc + v[k]);
+        return acc;
+    }
+    if (n == 0) return 0.0;
+    if (n <= 4) {
+        double acc = v[0];
+        for (size_t k = 1; k < n; k++) acc = dt_round(dt, acc + v[k]);
+        return acc;
+    }
+    return dt_round(dt, sum_seq(v, n / 2, dt, 0) + sum_seq(v + n / 2, n - n / 2, dt, 0));
+}
+
+/* sum over the axes flagged in red[] (engine sum_axes) */
+static void sum_axes_dense(KtCtx *c, D *x, const int *red, int strict, D *y) {
+    int64_t od[TG_MAX] = {0}, rd[TG_MAX] = {0}, st[TG_MAX] = {0};
+    uint32_t ko = 0, kr = 0;
+    uint32_t keep[TG_MAX] = {0}, rax[TG_MAX] = {0};
+    int64_t s = 1;
+    for (uint32_t a = x->nd; a-- > 0;) {
+        st[a] = s;
+        s *= x->d[a];
+    }
+    for (uint32_t a = 0; a < x->nd; a++) {
+        if (red[a]) { rax[kr] = a; rd[kr++] = x->d[a]; }
+        else { keep[ko] = a; od[ko++] = x->d[a]; }
+    }
+    d_init(c, y, x->dt, ko, od);
+    size_t rn = numel_of(kr, rd);
+    double *g = (double *)tg_alloc(c, rn, sizeof(double));
+    int64_t oidx[TG_MAX] = {0};
+    for (size_t o = 0; o < y->n; o++) {
+        int64_t base = 0;
+        for (uint32_t k = 0; k < ko; k++) base += oidx[k] * st[keep[k]];
+        int64_t ridx[TG_MAX] = {0};
+        if (x->isint) {
+            int64_t acc = 0;
+            for (size_t r = 0; r < rn; r++) {
+                int64_t f = base;
+                for (uint32_t k = 0; k < kr; k++) f += ridx[k] * st[rax[k]];
+                if (__builtin_add_overflow(acc, x->i[f], &acc)) {
+                    free(g);
+                    kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: sum overflows");
+                }
+                bump(kr, rd, ridx);
+            }
+            y->i[o] = acc;
+        } else {
+            for (size_t r = 0; r < rn; r++) {
+                int64_t f = base;
+                for (uint32_t k = 0; k < kr; k++) f += ridx[k] * st[rax[k]];
+                g[r] = x->f[f];
+                bump(kr, rd, ridx);
+            }
+            y->f[o] = sum_seq(g, rn, x->dt, strict);
+        }
+        bump(ko, od, oidx);
+    }
+    free(g);
+}
+
+KtTensor *kt_tg_unbroadcast(KtCtx *c, KtTensor *t, KtStorage *dims) {
+    int64_t td[TG_MAX] = {0};
+    uint32_t tnd = dims_of(c, dims, td);
+    D x, y;
+    d_load(c, t, &x);
+    if (!broadcasts(tnd, td, x.nd, x.d)) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: cannot unbroadcast");
+    }
+    int red[TG_MAX] = {0};
+    uint32_t off = x.nd - tnd;
+    for (uint32_t a = 0; a < x.nd; a++) red[a] = a < off || (td[a - off] == 1 && x.d[a] != 1);
+    sum_axes_dense(c, &x, red, 1, &y);
+    d_free(&x);
+    D z;
+    d_init(c, &z, y.dt, tnd, td);
+    if (z.isint) memcpy(z.i, y.i, z.n * 8); else memcpy(z.f, y.f, z.n * 8);
+    d_free(&y);
+    return d_store(c, &z);
+}
+
+KtTensor *kt_tg_concat(KtCtx *c, KtTensor *a, KtTensor *b, int64_t axis) {
+    D x, y, z;
+    d_load(c, a, &x);
+    d_load(c, b, &y);
+    int ok = x.nd == y.nd && x.dt == y.dt && axis >= 0 && (uint64_t)axis < x.nd;
+    for (uint32_t k = 0; ok && k < x.nd; k++) if ((int64_t)k != axis && x.d[k] != y.d[k]) ok = 0;
+    if (!ok) {
+        d_free(&x);
+        d_free(&y);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: concatenate of mismatched shapes");
+    }
+    int64_t od[TG_MAX] = {0};
+    memcpy(od, x.d, sizeof od);
+    od[axis] = x.d[axis] + y.d[axis];
+    d_init(c, &z, x.dt, x.nd, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < z.n; k++) {
+        D *src = idx[axis] < x.d[axis] ? &x : &y;
+        int64_t f = 0, s = 1;
+        for (uint32_t q = z.nd; q-- > 0;) {
+            int64_t v = (int64_t)q == axis && src == &y ? idx[q] - x.d[axis] : idx[q];
+            f += v * s;
+            s *= src->d[q];
+        }
+        if (z.isint) z.i[k] = src->i[f]; else z.f[k] = src->f[f];
+        bump(z.nd, od, idx);
+    }
+    d_free(&x);
+    d_free(&y);
+    return d_store(c, &z);
+}
+
+KtTensor *kt_tg_slice(KtCtx *c, KtTensor *t, KtStorage *starts, KtStorage *lens) {
+    D x, y;
+    d_load(c, t, &x);
+    if (arr_len(starts) != x.nd || arr_len(lens) != x.nd) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: window has the wrong rank");
+    }
+    int64_t od[TG_MAX] = {0};
+    const int64_t *s0 = arr_i64(starts), *ln = arr_i64(lens);
+    for (uint32_t k = 0; k < x.nd; k++) {
+        if (s0[k] < 0 || ln[k] < 0 || s0[k] + ln[k] > x.d[k]) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_BOUNDS: window out of range");
+        }
+        od[k] = ln[k];
+    }
+    d_init(c, &y, x.dt, x.nd, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < y.n; k++) {
+        int64_t f = 0, s = 1;
+        for (uint32_t q = x.nd; q-- > 0;) {
+            f += (idx[q] + s0[q]) * s;
+            s *= x.d[q];
+        }
+        if (y.isint) y.i[k] = x.i[f]; else y.f[k] = x.f[f];
+        bump(y.nd, od, idx);
+    }
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+KtTensor *kt_tg_pad(KtCtx *c, KtTensor *t, KtStorage *lo, KtStorage *hi) {
+    D x, y;
+    d_load(c, t, &x);
+    if (arr_len(lo) != x.nd || arr_len(hi) != x.nd) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: pad has the wrong rank");
+    }
+    const int64_t *l = arr_i64(lo), *h = arr_i64(hi);
+    int64_t od[TG_MAX] = {0};
+    for (uint32_t k = 0; k < x.nd; k++) od[k] = x.d[k] + l[k] + h[k];
+    d_init(c, &y, x.dt, x.nd, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < x.n; k++) {
+        int64_t f = 0, s = 1;
+        for (uint32_t q = x.nd; q-- > 0;) {
+            f += (idx[q] + l[q]) * s;
+            s *= od[q];
+        }
+        if (y.isint) y.i[f] = x.i[k]; else y.f[f] = x.f[k];
+        bump(x.nd, x.d, idx);
+    }
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+KtTensor *kt_tg_gather(KtCtx *c, KtTensor *src, KtTensor *idx, int64_t axis) {
+    return kt_tensor_gather(c, src, (uint32_t)axis, idx);
+}
+
+KtTensor *kt_tg_scatter_into(KtCtx *c, KtTensor *base, KtTensor *idx, KtTensor *upd, int64_t axis) {
+    D b, ix, u;
+    d_load(c, base, &b);
+    d_load(c, idx, &ix);
+    d_load(c, upd, &u);
+    /* updates: base[..axis] ++ idx.shape ++ base[axis+1..] (engine scatter_add) */
+    uint32_t ax = (uint32_t)axis;
+    int ok = ax < b.nd && u.nd == b.nd - 1 + ix.nd;
+    for (uint32_t k = 0; ok && k < ax; k++) ok = u.d[k] == b.d[k];
+    for (uint32_t k = 0; ok && k < ix.nd; k++) ok = u.d[ax + k] == ix.d[k];
+    for (uint32_t k = ax + 1; ok && k < b.nd; k++) ok = u.d[k - 1 + ix.nd] == b.d[k];
+    if (!ok) {
+        d_free(&b); d_free(&ix); d_free(&u);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: scatter_add shapes do not match");
+    }
+    int64_t bst[TG_MAX] = {0}, s = 1;
+    for (uint32_t a = b.nd; a-- > 0;) { bst[a] = s; s *= b.d[a]; }
+    int64_t uidx[TG_MAX] = {0};
+    for (size_t k = 0; k < u.n; k++) {
+        int64_t ii = 0, is = 1;
+        for (uint32_t q = ix.nd; q-- > 0;) { ii += uidx[ax + q] * is; is *= ix.d[q]; }
+        int64_t j = ix.i[ii];
+        if (j < 0 || j >= b.d[ax]) {
+            d_free(&b); d_free(&ix); d_free(&u);
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_BOUNDS: scatter index out of range");
+        }
+        int64_t f = 0;
+        for (uint32_t a = 0; a < ax; a++) f += uidx[a] * bst[a];
+        f += j * bst[ax];
+        for (uint32_t a = ax + 1; a < b.nd; a++) f += uidx[a - 1 + ix.nd] * bst[a];
+        if (b.isint) b.i[f] += u.i[k];
+        else b.f[f] = dt_round(b.dt, b.f[f] + u.f[k]);
+        bump(u.nd, u.d, uidx);
+    }
+    d_free(&ix);
+    d_free(&u);
+    return d_store(c, &b);
+}
+
+KtTensor *kt_tg_scatter_new(KtCtx *c, KtTensor *idx, KtTensor *upd, int64_t axis, KtStorage *dims) {
+    KtTensor *z = kt_tg_full_f(c, kt_tensor_dtype(upd), 0.0, dims);
+    if (is_intlike(kt_tensor_dtype(upd))) {
+        kt_drop(c, &z->h);
+        z = kt_tg_full_i(c, kt_tensor_dtype(upd), 0, dims);
+    }
+    KtTensor *r = kt_tg_scatter_into(c, z, idx, upd, axis);
+    kt_drop(c, &z->h);
+    return r;
+}
+
+/* ---- elementwise ------------------------------------------------------ */
+
+KtTensor *kt_tg_select(KtCtx *c, KtTensor *cond, KtTensor *a, KtTensor *b) {
+    return kt_tensor_select(c, cond, a, b);
+}
+
+static int out_shape2(const D *x, const D *y, uint32_t *nd, int64_t *od) {
+    uint32_t n = x->nd > y->nd ? x->nd : y->nd;
+    for (uint32_t k = 0; k < n; k++) {
+        int64_t a = k + x->nd >= n ? x->d[k + x->nd - n] : 1;
+        int64_t b = k + y->nd >= n ? y->d[k + y->nd - n] : 1;
+        if (a != b && a != 1 && b != 1) return 0;
+        od[k] = a == 1 ? b : a;
+    }
+    *nd = n;
+    return 1;
+}
+
+/* F64 and integer elementwise ops go through the FBIP paths (same libm
+ * calls as the oracle). Narrow floats compute in f64 and round once to the
+ * dtype, as the oracle does, so they take the dense path. */
+static double uop_f(int op, double x) {
+    switch (op) {
+    case KT_UOP_NEG: return -x;
+    case KT_UOP_ABS: return fabs(x);
+    case KT_UOP_EXP: return exp(x);
+    case KT_UOP_LOG: return log(x);
+    case KT_UOP_SQRT: return sqrt(x);
+    case KT_UOP_TANH: return tanh(x);
+    case KT_UOP_SIN: return sin(x);
+    case KT_UOP_COS: return cos(x);
+    default: return x > 0.0 || isnan(x) ? x : 0.0;
+    }
+}
+
+KtTensor *kt_tg_unary(KtCtx *c, KtTensor *t, int op) {
+    uint16_t dt = kt_tensor_dtype(t);
+    if (dt == KT_DTYPE_F64 || is_intlike(dt)) return kt_tensor_ewise_unary_inplace_or_copy(c, t, (KtTensorUnaryOp)op);
+    D x;
+    d_load(c, t, &x);
+    kt_drop(c, &t->h);
+    for (size_t k = 0; k < x.n; k++) x.f[k] = uop_f(op, x.f[k]);
+    return d_store(c, &x);
+}
+
+KtTensor *kt_tg_binary(KtCtx *c, KtTensor *a, KtTensor *b, int op) {
+    uint16_t dt = kt_tensor_dtype(a);
+    if (dt != KT_DTYPE_BF16 && dt != KT_DTYPE_F16) return kt_tensor_ewise_binary_inplace_or_copy(c, a, b, (KtTensorBinaryOp)op);
+    D x, y, z;
+    d_load(c, a, &x);
+    d_load(c, b, &y);
+    kt_drop(c, &a->h);
+    kt_drop(c, &b->h);
+    uint32_t nd;
+    int64_t od[TG_MAX] = {0};
+    if (y.dt != x.dt || !out_shape2(&x, &y, &nd, od)) {
+        d_free(&x);
+        d_free(&y);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: incompatible broadcast shapes");
+    }
+    d_init(c, &z, x.dt, nd, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < z.n; k++) {
+        double p = x.f[bsrc(x.nd, x.d, nd, idx)], q = y.f[bsrc(y.nd, y.d, nd, idx)];
+        switch (op) {
+        case KT_BOP_ADD: z.f[k] = p + q; break;
+        case KT_BOP_SUB: z.f[k] = p - q; break;
+        case KT_BOP_MUL: z.f[k] = p * q; break;
+        case KT_BOP_DIV: z.f[k] = p / q; break;
+        default: z.f[k] = pow(p, q); break;
+        }
+        bump(nd, od, idx);
+    }
+    d_free(&x);
+    d_free(&y);
+    return d_store(c, &z);
+}
+
+KtTensor *kt_tg_compare(KtCtx *c, KtTensor *a, KtTensor *b, int dir) {
+    D x, y, z;
+    d_load(c, a, &x);
+    d_load(c, b, &y);
+    uint32_t nd;
+    int64_t od[TG_MAX] = {0};
+    if (!out_shape2(&x, &y, &nd, od)) {
+        d_free(&x);
+        d_free(&y);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: incompatible broadcast shapes");
+    }
+    d_init(c, &z, KT_DTYPE_BOOL, nd, od);
+    int64_t idx[TG_MAX] = {0};
+    for (size_t k = 0; k < z.n; k++) {
+        int64_t i = bsrc(x.nd, x.d, nd, idx), j = bsrc(y.nd, y.d, nd, idx);
+        int o = x.isint ? (x.i[i] < y.i[j] ? -1 : x.i[i] > y.i[j]) : numpy_cmp(x.f[i], y.f[j]);
+        int r;
+        switch (dir) {
+        case 0: r = o < 0; break;
+        case 1: r = o <= 0; break;
+        case 2: r = o == 0; break;
+        case 3: r = o != 0; break;
+        case 4: r = o > 0; break;
+        default: r = o >= 0; break;
+        }
+        z.i[k] = r;
+        bump(nd, od, idx);
+    }
+    d_free(&x);
+    d_free(&y);
+    return d_store(c, &z);
+}
+
+/* ---- softmax, layernorm ---------------------------------------------- */
+
+KtTensor *kt_tg_softmax(KtCtx *c, KtTensor *t, int64_t axis) {
+    D x;
+    d_load(c, t, &x);
+    if (x.isint || axis < 0 || (uint64_t)axis >= x.nd) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: softmax needs a float tensor");
+    }
+    int64_t d = x.d[axis];
+    if (d == 0) return d_store(c, &x);
+    int64_t inner = 1;
+    for (uint32_t k = (uint32_t)axis + 1; k < x.nd; k++) inner *= x.d[k];
+    size_t outer = x.n / (size_t)(d * inner);
+    double *e = (double *)tg_alloc(c, (size_t)d, sizeof(double));
+    for (size_t o = 0; o < outer; o++) {
+        for (int64_t in = 0; in < inner; in++) {
+            size_t base = o * (size_t)(d * inner) + (size_t)in;
+            size_t best = base;
+            for (int64_t k = 1; k < d; k++) {
+                size_t p = base + (size_t)(k * inner);
+                if (numpy_cmp(x.f[p], x.f[best]) > 0) best = p;
+            }
+            double m = x.f[best];
+            for (int64_t k = 0; k < d; k++) {
+                size_t p = base + (size_t)(k * inner);
+                e[k] = dt_round(x.dt, exp(dt_round(x.dt, x.f[p] - m)));
+            }
+            double s = sum_seq(e, (size_t)d, x.dt, 1);
+            for (int64_t k = 0; k < d; k++) x.f[base + (size_t)(k * inner)] = dt_round(x.dt, e[k] / s);
+        }
+    }
+    free(e);
+    return d_store(c, &x);
+}
+
+KtTensor *kt_tg_layernorm(KtCtx *c, KtTensor *t, KtTensor *gt, KtTensor *bt, double eps) {
+    D x, g, b;
+    d_load(c, t, &x);
+    d_load(c, gt, &g);
+    d_load(c, bt, &b);
+    if (x.isint || x.nd == 0 || g.nd != 1 || b.nd != 1 || g.d[0] != x.d[x.nd - 1] || b.d[0] != x.d[x.nd - 1]) {
+        d_free(&x); d_free(&g); d_free(&b);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: layernorm shapes do not match");
+    }
+    size_t d = (size_t)x.d[x.nd - 1];
+    size_t rows = d ? x.n / d : 0;
+    double dn = dt_round(x.dt, (double)d), ep = dt_round(x.dt, eps);
+    double *xc = (double *)tg_alloc(c, d, sizeof(double));
+    double *sq = (double *)tg_alloc(c, d, sizeof(double));
+    for (size_t r = 0; r < rows; r++) {
+        double *row = x.f + r * d;
+        double mu = dt_round(x.dt, sum_seq(row, d, x.dt, 1) / dn);
+        for (size_t k = 0; k < d; k++) {
+            xc[k] = dt_round(x.dt, row[k] - mu);
+            sq[k] = dt_round(x.dt, xc[k] * xc[k]);
+        }
+        double var = dt_round(x.dt, sum_seq(sq, d, x.dt, 1) / dn);
+        double den = dt_round(x.dt, sqrt(dt_round(x.dt, var + ep)));
+        for (size_t k = 0; k < d; k++) {
+            double y = dt_round(x.dt, xc[k] / den);
+            y = dt_round(x.dt, y * g.f[k]);
+            row[k] = dt_round(x.dt, y + b.f[k]);
+        }
+    }
+    free(xc);
+    free(sq);
+    d_free(&g);
+    d_free(&b);
+    return d_store(c, &x);
+}
+
+/* ---- contractions ----------------------------------------------------- */
+
+static void dot_general_dense(KtCtx *c, const D *a, const D *b, uint32_t nb, const int64_t *lb, const int64_t *rb,
+                              uint32_t ncn, const int64_t *lc, const int64_t *rc, D *out) {
+    int64_t sa[TG_MAX] = {0}, sb[TG_MAX] = {0}, s = 1;
+    for (uint32_t k = a->nd; k-- > 0;) { sa[k] = s; s *= a->d[k]; }
+    s = 1;
+    for (uint32_t k = b->nd; k-- > 0;) { sb[k] = s; s *= b->d[k]; }
+    int64_t lf[TG_MAX] = {0}, rf[TG_MAX] = {0};
+    uint32_t nlf = 0, nrf = 0;
+    for (uint32_t k = 0; k < a->nd; k++) {
+        int used = 0;
+        for (uint32_t q = 0; q < nb; q++) used |= lb[q] == (int64_t)k;
+        for (uint32_t q = 0; q < ncn; q++) used |= lc[q] == (int64_t)k;
+        if (!used) lf[nlf++] = k;
+    }
+    for (uint32_t k = 0; k < b->nd; k++) {
+        int used = 0;
+        for (uint32_t q = 0; q < nb; q++) used |= rb[q] == (int64_t)k;
+        for (uint32_t q = 0; q < ncn; q++) used |= rc[q] == (int64_t)k;
+        if (!used) rf[nrf++] = k;
+    }
+    int64_t od[TG_MAX] = {0}, cd[TG_MAX] = {0};
+    uint32_t ond = 0;
+    for (uint32_t q = 0; q < nb; q++) od[ond++] = a->d[lb[q]];
+    for (uint32_t q = 0; q < nlf; q++) od[ond++] = a->d[lf[q]];
+    for (uint32_t q = 0; q < nrf; q++) od[ond++] = b->d[rf[q]];
+    for (uint32_t q = 0; q < ncn; q++) {
+        cd[q] = a->d[lc[q]];
+        if (cd[q] != b->d[rc[q]]) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: contracting dims differ");
+    }
+    for (uint32_t q = 0; q < nb; q++)
+        if (a->d[lb[q]] != b->d[rb[q]]) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: batch dims differ");
+    d_init(c, out, a->dt, ond, od);
+    size_t cn = numel_of(ncn, cd);
+    int64_t oidx[TG_MAX] = {0};
+    for (size_t o = 0; o < out->n; o++) {
+        int64_t ab = 0, bb = 0;
+        for (uint32_t q = 0; q < nb; q++) { ab += oidx[q] * sa[lb[q]]; bb += oidx[q] * sb[rb[q]]; }
+        for (uint32_t q = 0; q < nlf; q++) ab += oidx[nb + q] * sa[lf[q]];
+        for (uint32_t q = 0; q < nrf; q++) bb += oidx[nb + nlf + q] * sb[rf[q]];
+        int64_t cidx[TG_MAX] = {0};
+        if (a->isint) {
+            int64_t acc = 0;
+            for (size_t k = 0; k < cn; k++) {
+                int64_t ai = ab, bi = bb, p;
+                for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
+                if (__builtin_mul_overflow(a->i[ai], b->i[bi], &p) || __builtin_add_overflow(acc, p, &acc))
+                    kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: dot_general");
+                bump(ncn, cd, cidx);
+            }
+            out->i[o] = acc;
+        } else {
+            double acc = cn ? -0.0 : 0.0;
+            for (size_t k = 0; k < cn; k++) {
+                int64_t ai = ab, bi = bb;
+                for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
+                acc = dt_round(a->dt, acc + dt_round(a->dt, a->f[ai] * b->f[bi]));
+                bump(ncn, cd, cidx);
+            }
+            out->f[o] = acc;
+        }
+        bump(ond, od, oidx);
+    }
+}
+
+static KtTensor *dg(KtCtx *c, KtTensor *at, KtTensor *bt, uint32_t nb, const int64_t *lb, const int64_t *rb,
+                    uint32_t ncn, const int64_t *lc, const int64_t *rc) {
+    D a, b, o;
+    d_load(c, at, &a);
+    d_load(c, bt, &b);
+    if (a.dt != b.dt) {
+        d_free(&a);
+        d_free(&b);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: contraction of mixed dtypes");
+    }
+    dot_general_dense(c, &a, &b, nb, lb, rb, ncn, lc, rc, &o);
+    d_free(&a);
+    d_free(&b);
+    return d_store(c, &o);
+}
+
+KtTensor *kt_tg_matmul(KtCtx *c, KtTensor *a, KtTensor *b) {
+    if (kt_tensor_ndim(a) != 2 || kt_tensor_ndim(b) != 2) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: matmul expects matrices");
+#if (defined(__APPLE__) && defined(KT_USE_ACCELERATE)) || defined(KT_USE_OPENBLAS)
+    /* `[numerical] backend = "accelerate" | "openblas"`: the fast contraction
+     * runs on CBLAS (its summation order is the library's). */
+    if (kt_tensor_get_backend() != KT_BACKEND_REFERENCE && kt_tensor_dtype(a) == kt_tensor_dtype(b) &&
+        (kt_tensor_dtype(a) == KT_DTYPE_F64 || kt_tensor_dtype(a) == KT_DTYPE_F32))
+        return kt_tensor_matmul(c, a, b);
+#endif
+    int64_t lc[1] = {1}, rc[1] = {0};
+    return dg(c, a, b, 0, NULL, NULL, 1, lc, rc);
+}
+
+KtTensor *kt_tg_bmm(KtCtx *c, KtTensor *a, KtTensor *b) {
+    if (kt_tensor_ndim(a) != 3 || kt_tensor_ndim(b) != 3) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: bmm expects rank-3 operands");
+    int64_t lb[1] = {0}, rb[1] = {0}, lc[1] = {2}, rc[1] = {1};
+    return dg(c, a, b, 1, lb, rb, 1, lc, rc);
+}
+
+double kt_tg_dot_f(KtCtx *c, KtTensor *a, KtTensor *b) {
+    int64_t lc[1] = {0}, rc[1] = {0};
+    KtTensor *r = dg(c, a, b, 0, NULL, NULL, 1, lc, rc);
+    double v = kt_tg_item_f(c, r);
+    kt_drop(c, &r->h);
+    return v;
+}
+
+int64_t kt_tg_dot_i(KtCtx *c, KtTensor *a, KtTensor *b) {
+    int64_t lc[1] = {0}, rc[1] = {0};
+    KtTensor *r = dg(c, a, b, 0, NULL, NULL, 1, lc, rc);
+    int64_t v = kt_tg_item_i(c, r);
+    kt_drop(c, &r->h);
+    return v;
+}
+
+KtTensor *kt_tg_dot_general(KtCtx *c, KtTensor *a, KtTensor *b, KtStorage *lc, KtStorage *rc, KtStorage *lb, KtStorage *rb) {
+    if (arr_len(lc) != arr_len(rc) || arr_len(lb) != arr_len(rb)) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: dot_general dims");
+    return dg(c, a, b, (uint32_t)arr_len(lb), arr_i64(lb), arr_i64(rb), (uint32_t)arr_len(lc), arr_i64(lc), arr_i64(rc));
+}
+
+static int conv_src(int64_t o, int64_t k, int64_t stride, int64_t pad, int64_t size, int64_t *pos) {
+    *pos = o * stride + k - pad;
+    return *pos >= 0 && *pos < size;
+}
+
+typedef struct { int64_t sh, sw, ph, pw; } Cfg;
+
+static Cfg cfg_of(KtCtx *c, KtStorage *cfg) {
+    if (arr_len(cfg) != 6) kt_trap(c, KT_ERR_INVALID, 0, "conv2d config");
+    const int64_t *v = arr_i64(cfg);
+    Cfg r = {v[0], v[1], v[2], v[4]};
+    return r;
+}
+
+static double mulr(uint16_t dt, double a, double b) { return dt_round(dt, a * b); }
+static double addr(uint16_t dt, double a, double b) { return dt_round(dt, a + b); }
+
+KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
+    Cfg cf = cfg_of(c, cfgs);
+    const int64_t *cv = arr_i64(cfgs);
+    D x, w, y;
+    d_load(c, xt, &x);
+    d_load(c, wt, &w);
+    if (x.nd != 4 || w.nd != 4 || x.d[1] != w.d[1] || x.isint) {
+        d_free(&x);
+        d_free(&w);
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: conv2d shapes");
+    }
+    int64_t n = x.d[0], ci = x.d[1], h = x.d[2], wd = x.d[3], co = w.d[0], kh = w.d[2], kw = w.d[3];
+    int64_t ho = (h + cv[2] + cv[3] - kh) / cf.sh + 1, wo = (wd + cv[4] + cv[5] - kw) / cf.sw + 1;
+    int64_t od[4] = {n, co, ho, wo};
+    d_init(c, &y, x.dt, 4, od);
+    size_t k = 0;
+    for (int64_t b = 0; b < n; b++)
+        for (int64_t o = 0; o < co; o++)
+            for (int64_t i = 0; i < ho; i++)
+                for (int64_t j = 0; j < wo; j++) {
+                    double acc = ci * kh * kw > 0 ? -0.0 : 0.0;
+                    for (int64_t cc = 0; cc < ci; cc++)
+                        for (int64_t p = 0; p < kh; p++)
+                            for (int64_t q = 0; q < kw; q++) {
+                                int64_t hh, ww;
+                                double xv = 0.0;
+                                if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww))
+                                    xv = x.f[((b * ci + cc) * h + hh) * wd + ww];
+                                acc = addr(x.dt, acc, mulr(x.dt, xv, w.f[((o * ci + cc) * kh + p) * kw + q]));
+                            }
+                    y.f[k++] = acc;
+                }
+    d_free(&x);
+    d_free(&w);
+    return d_store(c, &y);
+}
+
+KtTensor *kt_tg_conv2d_bi(KtCtx *c, KtTensor *gt, KtTensor *wt, KtStorage *cfgs, KtStorage *hw) {
+    Cfg cf = cfg_of(c, cfgs);
+    D g, w, x;
+    d_load(c, gt, &g);
+    d_load(c, wt, &w);
+    int64_t n = g.d[0], co = w.d[0], ci = w.d[1], kh = w.d[2], kw = w.d[3], ho = g.d[2], wo = g.d[3];
+    int64_t h = arr_i64(hw)[0], wd = arr_i64(hw)[1];
+    int64_t xd[4] = {n, ci, h, wd};
+    d_init(c, &x, g.dt, 4, xd);
+    for (int64_t b = 0; b < n; b++)
+        for (int64_t o = 0; o < co; o++)
+            for (int64_t i = 0; i < ho; i++)
+                for (int64_t j = 0; j < wo; j++) {
+                    double gv = g.f[((b * co + o) * ho + i) * wo + j];
+                    for (int64_t cc = 0; cc < ci; cc++)
+                        for (int64_t p = 0; p < kh; p++)
+                            for (int64_t q = 0; q < kw; q++) {
+                                int64_t hh, ww;
+                                if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww)) {
+                                    int64_t k = ((b * ci + cc) * h + hh) * wd + ww;
+                                    x.f[k] = addr(g.dt, x.f[k], mulr(g.dt, gv, w.f[((o * ci + cc) * kh + p) * kw + q]));
+                                }
+                            }
+                }
+    d_free(&g);
+    d_free(&w);
+    return d_store(c, &x);
+}
+
+KtTensor *kt_tg_conv2d_bw(KtCtx *c, KtTensor *xt, KtTensor *gt, KtStorage *cfgs, KtStorage *hw) {
+    Cfg cf = cfg_of(c, cfgs);
+    D x, g, w;
+    d_load(c, xt, &x);
+    d_load(c, gt, &g);
+    int64_t n = x.d[0], ci = x.d[1], h = x.d[2], wd = x.d[3], co = g.d[1], ho = g.d[2], wo = g.d[3];
+    int64_t kh = arr_i64(hw)[0], kw = arr_i64(hw)[1];
+    int64_t wdims[4] = {co, ci, kh, kw};
+    d_init(c, &w, x.dt, 4, wdims);
+    size_t k = 0;
+    for (int64_t o = 0; o < co; o++)
+        for (int64_t cc = 0; cc < ci; cc++)
+            for (int64_t p = 0; p < kh; p++)
+                for (int64_t q = 0; q < kw; q++) {
+                    double acc = n * ho * wo > 0 ? -0.0 : 0.0;
+                    for (int64_t b = 0; b < n; b++)
+                        for (int64_t i = 0; i < ho; i++)
+                            for (int64_t j = 0; j < wo; j++) {
+                                int64_t hh, ww;
+                                double xv = 0.0;
+                                if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww))
+                                    xv = x.f[((b * ci + cc) * h + hh) * wd + ww];
+                                acc = addr(x.dt, acc, mulr(x.dt, g.f[((b * co + o) * ho + i) * wo + j], xv));
+                            }
+                    w.f[k++] = acc;
+                }
+    d_free(&x);
+    d_free(&g);
+    return d_store(c, &w);
+}
+
+/* ---- reductions ------------------------------------------------------- */
+
+double kt_tg_sum_f(KtCtx *c, KtTensor *t, int strict) {
+    D x;
+    d_load(c, t, &x);
+    double r = sum_seq(x.f, x.n, x.dt, strict);
+    d_free(&x);
+    return r;
+}
+
+int64_t kt_tg_sum_i(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    int64_t acc = 0;
+    for (size_t k = 0; k < x.n; k++) {
+        if (__builtin_add_overflow(acc, x.i[k], &acc)) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: sum overflows");
+        }
+    }
+    d_free(&x);
+    return acc;
+}
+
+KtTensor *kt_tg_sum_axes(KtCtx *c, KtTensor *t, KtStorage *axes, int strict) {
+    D x, y;
+    d_load(c, t, &x);
+    int red[TG_MAX] = {0};
+    for (size_t k = 0; k < arr_len(axes); k++) {
+        int64_t a = arr_i64(axes)[k];
+        if (a < 0 || (uint64_t)a >= x.nd || red[a]) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: invalid or repeated axis");
+        }
+        red[a] = 1;
+    }
+    sum_axes_dense(c, &x, red, strict, &y);
+    d_free(&x);
+    return d_store(c, &y);
+}
+
+static size_t argmax_dense(const D *x) {
+    size_t best = 0;
+    for (size_t k = 1; k < x->n; k++) {
+        int o = x->isint ? (x->i[k] > x->i[best]) - (x->i[k] < x->i[best]) : numpy_cmp(x->f[k], x->f[best]);
+        if (o > 0) best = k;
+    }
+    return best;
+}
+
+double kt_tg_max_f(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    double v = x.n ? x.f[argmax_dense(&x)] : 0.0;
+    d_free(&x);
+    return v;
+}
+
+int64_t kt_tg_max_i(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    int64_t v = x.n ? x.i[argmax_dense(&x)] : 0;
+    d_free(&x);
+    return v;
+}
+
+int64_t kt_tg_argmax(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    int64_t v = x.n ? (int64_t)argmax_dense(&x) : 0;
+    d_free(&x);
+    return v;
+}
+
+double kt_tg_mean_f(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    double s = sum_seq(x.f, x.n, x.dt, 1);
+    double r = dt_round(x.dt, s / dt_round(x.dt, (double)x.n));
+    d_free(&x);
+    return r;
+}
+
+/* ---- Show, Law Zero order --------------------------------------------- */
+
+typedef struct { char *p; size_t n, cap; } Buf;
+
+static void put(KtCtx *c, Buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t cap = (b->cap ? b->cap * 2 : 64) + n;
+        char *q = (char *)realloc(b->p, cap);
+        if (!q) kt_trap(c, KT_ERR_OOM, 0, "out of memory");
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+}
+
+static void put_str(KtCtx *c, Buf *b, KtStorage *s) {
+    put(c, b, (const char *)s->data, (size_t)s->bytes);
+    kt_drop(c, &s->h);
+}
+
+static void show_elem(KtCtx *c, Buf *b, const D *x, size_t k) {
+    switch (x->dt) {
+    case KT_DTYPE_F64: put_str(c, b, kt_show_float(c, x->f[k])); break;
+    case KT_DTYPE_F32: case KT_DTYPE_BF16: case KT_DTYPE_F16: put_str(c, b, kt_show_f32(c, (float)x->f[k])); break;
+    case KT_DTYPE_BOOL: put(c, b, x->i[k] ? "true" : "false", x->i[k] ? 4 : 5); break;
+    default: put_str(c, b, kt_show_int(c, x->i[k])); break;
+    }
+}
+
+static void show_rec(KtCtx *c, Buf *b, const D *x, uint32_t ax, size_t base, size_t stride) {
+    put(c, b, "[", 1);
+    size_t inner = stride / (size_t)(x->d[ax] ? x->d[ax] : 1);
+    for (int64_t i = 0; i < x->d[ax]; i++) {
+        if (i) put(c, b, ", ", 2);
+        if (ax + 1 == x->nd) show_elem(c, b, x, base + (size_t)i);
+        else show_rec(c, b, x, ax + 1, base + (size_t)i * inner, inner);
+    }
+    put(c, b, "]", 1);
+}
+
+KtStorage *kt_tg_show(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    Buf b = {NULL, 0, 0};
+    put(c, &b, "tensor(", 7);
+    if (x.nd == 0) show_elem(c, &b, &x, 0);
+    else show_rec(c, &b, &x, 0, 0, numel_of(x.nd, x.d));
+    put(c, &b, ")", 1);
+    KtStorage *s = kt_str_new(c, b.p, b.n);
+    free(b.p);
+    d_free(&x);
+    return s;
+}
+
+int kt_tg_eq(KtTensor *a, KtTensor *b) { return kt_tensor_cmp(a, b) == 0; }
+
+int64_t kt_tg_cmp(KtTensor *a, KtTensor *b) {
+    int r = kt_tensor_cmp(a, b);
+    return r < 0 ? -1 : (r > 0 ? 1 : 0);
+}
+
+int kt_tg_same_bits(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; }

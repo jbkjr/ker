@@ -66,6 +66,20 @@ pub enum TyCon {
     /// arguments are the effect's type arguments followed by the skolem
     /// instance `s`. Shown as `E@s`.
     Cap(EffectId),
+    /// v0.8 `Tensor[t, s]`: a pure value tensor with element type `t` (one
+    /// of the seven dtypes) and index-set shape `s` (an index set, a flat
+    /// tuple of index sets, or `()` for a scalar tensor).
+    Tensor,
+    /// v0.8 `Fin[n]`: the static index set `{0, ..., n - 1}` (an `Int` at
+    /// run time).
+    Fin(u64),
+    /// v0.8: a runtime index set opened by `with x <- tensor::sized(...)`
+    /// (argument: its skolem). An `Int` at run time; it cannot escape the
+    /// `with` block.
+    DynFin,
+    /// v0.8 storage dtypes (scalars are carried at `F32` precision).
+    BF16,
+    F16,
 }
 
 impl TyCon {
@@ -85,6 +99,11 @@ impl TyCon {
 
     pub fn is_float(&self) -> bool {
         matches!(self, TyCon::Float | TyCon::F32)
+    }
+
+    /// v0.8 index sets with a static size (`Fin[n]`) or a runtime one.
+    pub fn is_index_set(&self) -> bool {
+        matches!(self, TyCon::Fin(_) | TyCon::DynFin)
     }
 
     /// Fixed-width scalars other than `Int` and `Float` (they type-check in
@@ -116,6 +135,10 @@ impl crate::resolve::BuiltinType {
             B::Char => TyCon::Char,
             B::Bytes => TyCon::Bytes,
             B::Never => TyCon::Never,
+            B::Tensor => TyCon::Tensor,
+            B::Fin => TyCon::Fin(0),
+            B::BF16 => TyCon::BF16,
+            B::F16 => TyCon::F16,
         }
     }
 }
@@ -1170,6 +1193,11 @@ impl<'a> TyPrinter<'a> {
                     TyCon::Array => "Array".to_string(),
                     TyCon::Adt(id) => self.r.ty(*id).name.clone(),
                     TyCon::Cont => "Cont".to_string(),
+                    TyCon::Tensor => "Tensor".to_string(),
+                    TyCon::Fin(n) => return format!("Fin[{}]", n),
+                    TyCon::DynFin => return args.first().map(|x| self.ty_z(x)).unwrap_or_else(|| "Fin[?]".into()),
+                    TyCon::BF16 => "BF16".to_string(),
+                    TyCon::F16 => "F16".to_string(),
                     TyCon::Cap(e) => {
                         let name = self.r.effect(*e).name.clone();
                         let n = args.len();
