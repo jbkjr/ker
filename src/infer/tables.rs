@@ -59,14 +59,14 @@ impl Typed {
     /// Whether a value of type `ty` can contain (at its head too unless
     /// `below_head`) a type whose owner replaced the derived core trait `tr`
     /// (`Eq`, `Ord`, `Show`, ...) with a hand-written impl, looking through
-    /// the fields of data types. The derived structural runtime operations
-    /// call such an impl only once `register_core_impls` records it. An
-    /// incomplete search (non-regular nesting) counts as a yes whenever any
-    /// impl of `tr` exists.
+    /// the fields of data types (see [`Typed::reach_core`]). The derived
+    /// structural runtime operations call such an impl only once
+    /// `register_core_impls` records it. An incomplete search (non-regular
+    /// nesting) counts as a yes whenever any impl of `tr` exists.
     pub fn mentions_core_override(&self, r: &Resolved, tr: TraitId, ty: &Ty, below_head: bool) -> bool {
         let mut found = false;
         let mut first = true;
-        let complete = self.reach_types(r, ty, &mut |t| {
+        let complete = self.reach_core(r, tr, ty, below_head, &mut |t| {
             let head = std::mem::replace(&mut first, false);
             if !found && !(head && below_head) && matches!(t, Ty::Con(TyCon::Adt(_), _)) {
                 found = matches!(self.explicit_instance(r, tr, t), Some(Instance::Impl(..)));
@@ -75,10 +75,17 @@ impl Typed {
         found || (!complete && r.impls.iter().any(|i| i.trait_id == Some(tr)))
     }
 
-    /// Visit `t` and every type its values can contain (see [`reach`]);
-    /// false when the search stopped early.
-    pub fn reach_types(&self, r: &Resolved, t: &Ty, visit: &mut dyn FnMut(&Ty)) -> bool {
-        reach(r, &self.ctor_schemes, t, visit)
+    /// Visit `t` and every type the derived structural `tr` operation (`==`,
+    /// `cmp`, `show`) can reach in its values (see [`reach`]), but not the
+    /// inside of a data type with its own hand-written impl of `tr`: the
+    /// runtime calls that impl there and never looks at the fields (v0.4-rc6
+    /// Fable hold: `W`'s `impl Eq[W]` keeps `[W] == [W]` away from a generic
+    /// `impl Eq[Box[t]]` on a field of `W`). With `below_head`, `t` itself is
+    /// compared structurally, so its inside is reached. False when the
+    /// search stopped early.
+    pub fn reach_core(&self, r: &Resolved, tr: TraitId, t: &Ty, below_head: bool, visit: &mut dyn FnMut(&Ty)) -> bool {
+        let opaque = |x: &Ty| !(below_head && x == t) && self.explicit_instance(r, tr, x).is_some();
+        reach_until(r, &self.ctor_schemes, t, &opaque, visit)
     }
 
     /// Scheme of a value reference (for instance matching during lowering).
@@ -472,12 +479,19 @@ const MAX_REACH_INSTANCES: usize = 4096;
 /// type's arguments grew without bound; callers must then assume the worst
 /// (review S5: never a silent "no").
 fn reach(r: &Resolved, cs: &[Scheme], t: &Ty, visit: &mut dyn FnMut(&Ty)) -> bool {
+    reach_until(r, cs, t, &|_| false, visit)
+}
+
+/// [`reach`] that visits, but does not look inside (type arguments or
+/// fields), each data type for which `opaque` holds.
+fn reach_until(r: &Resolved, cs: &[Scheme], t: &Ty, opaque: &dyn Fn(&Ty) -> bool, visit: &mut dyn FnMut(&Ty)) -> bool {
     let mut seen: HashSet<String> = HashSet::new();
     let mut work: Vec<Ty> = vec![t.clone()];
     let mut complete = true;
     while let Some(t) = work.pop() {
         visit(&t);
         match &t {
+            Ty::Con(TyCon::Adt(_), _) if opaque(&t) => {}
             Ty::Con(TyCon::Adt(tid), args) => {
                 work.extend(args.iter().cloned());
                 let size: usize = args.iter().map(ty_nodes).sum();

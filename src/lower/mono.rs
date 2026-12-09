@@ -584,16 +584,17 @@ impl<'r> Lowerer<'r> {
     }
 
     /// Record the hand-written impls of core trait `tr` on the data types a
-    /// value of type `t` can contain, through the fields of data types (for
-    /// the structural comparison / `show`). False when one is generic (its
-    /// instance depends on type arguments the runtime doesn't carry) or the
-    /// search was incomplete. An impl for one instantiation of a generic
-    /// type (`impl Eq[Box[Int]]`) is checked once lowering is done
-    /// (`check_core_insts`); `site` is the function that asked.
+    /// value of type `t` can contain, through the fields of data types
+    /// without one (for the structural comparison / `show`; see
+    /// `Typed::reach_core`). False when one is generic (its instance depends
+    /// on type arguments the runtime doesn't carry) or the search was
+    /// incomplete. An impl for one instantiation of a generic type (`impl
+    /// Eq[Box[Int]]`) is checked once lowering is done (`check_core_insts`);
+    /// `site` is the function that asked.
     pub(super) fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty, site: DefId) -> bool {
         let r = self.r;
         let mut found: Vec<Ty> = Vec::new();
-        let complete = self.t.reach_types(r, t, &mut |x| {
+        let complete = self.t.reach_core(r, tr, t, false, &mut |x| {
             if let Ty::Con(TyCon::Adt(_), _) = x {
                 if !found.contains(x) {
                     found.push(x.clone());
@@ -630,11 +631,12 @@ impl<'r> Lowerer<'r> {
     }
 
     /// `Typed::mentions_core_override` at a structural compare/show site,
-    /// recording each data-type instantiation the site's values can contain
-    /// (what the runtime may hand a registered core impl there).
+    /// recording each data-type instantiation the site's structural `tr`
+    /// operation can reach (what the runtime may hand a registered core impl
+    /// there; nothing inside a type whose own `tr` impl handles it).
     pub(super) fn core_override(&mut self, tr: TraitId, t: &Ty, below_head: bool) -> bool {
         let mut reached = Vec::new();
-        self.t.reach_types(self.r, t, &mut |x| {
+        self.t.reach_core(self.r, tr, t, below_head, &mut |x| {
             if matches!(x, Ty::Con(TyCon::Adt(_), a) if !a.is_empty()) {
                 reached.push(x.clone());
             }

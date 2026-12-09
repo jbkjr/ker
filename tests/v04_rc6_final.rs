@@ -3,7 +3,8 @@
 //! 1. Core-trait overrides on a field type dispatch inside structural
 //!    `==` / `<` / `show` of the types that contain it.
 //! 2. A concrete override beside a merely constructed instantiation, or
-//!    reached through a generic wrapper, runs on both backends.
+//!    reached through a generic wrapper, runs on both backends. A type's
+//!    own override hides its fields from that trait's search (Fable hold).
 //! 3. The build cache records only the tree it fingerprinted.
 //! 4. kerd: overlay reads are stamped (manifest buffers, saves), and
 //!    unsaved modules in directories not yet on disk are checked.
@@ -181,6 +182,64 @@ fn concrete_overrides_run_beside_other_instantiations() {
         "use bb\nfn main() {\n  println(bb::Box { x: \"s\" }.x)\n  println(\"d {bb::Box { x: 1 } == bb::Box { x: 11 }}\")\n  println(\"a {[bb::Box { x: 1 }] == [bb::Box { x: 11 }]}\")\n  println(\"t {(bb::Box { x: 1 }, 0) != (bb::Box { x: 11 }, 0)}\")\n}\n",
     );
     runs_both(&t, "main.ker", "s\nd true\na true\nt false\n");
+}
+
+/// `Box[t]` with a generic `Eq` impl, and `W`, which holds a `Box[Int]` but
+/// compares with its own `impl Eq[W]`.
+const BOX_W: &str = "struct Box[t] { x: t }\nimpl Eq[Box[t]] where Eq[t] {\n  fn eq(a: Box[t], b: Box[t]) -> Bool = a.x == b.x\n}\nstruct W { b: Box[Int], tag: Int }\nimpl Eq[W] {\n  fn eq(a: W, b: W) -> Bool = a.tag == b.tag\n}\n";
+
+/// v0.4-rc6 Fable hold: a type's own override is what the runtime calls on
+/// it, so its fields are not searched for that trait's overrides (or
+/// instantiations); another trait's search still looks inside.
+#[test]
+fn own_override_hides_its_fields_from_that_traits_search() {
+    let t = Temp::new("opaque");
+    let w = |b: i32| format!("W {{ b: Box {{ x: {b} }}, tag: 0 }}");
+    let (w1, w2) = (w(1), w(2));
+    t.file("h11.ker", &format!("{BOX_W}fn main() {{\n  println(\"arr {{[{w1}] == [{w2}]}}\")\n}}\n"));
+    runs_both(&t, "h11.ker", "arr true\n");
+    t.file(
+        "h12.ker",
+        &format!("{BOX_W}struct Outer {{ w: W, n: Int }}\nfn main() {{\n  println(\"opt {{Some({w1}) == Some({w2})}}\")\n  println(\"tuple {{({w1}, 1) != ({w2}, 1)}}\")\n  println(\"outer {{[Outer {{ w: {w1}, n: 0 }}] == [Outer {{ w: {w2}, n: 0 }}]}}\")\n}}\n"),
+    );
+    runs_both(&t, "h12.ker", "opt true\ntuple false\nouter true\n");
+    // The same for `Ord` and `Show`.
+    t.file(
+        "ord.ker",
+        &format!("{BOX_W}impl Ord[Box[t]] where Ord[t] {{\n  fn cmp(a: Box[t], b: Box[t]) -> Ordering = cmp(a.x, b.x)\n}}\nimpl Ord[W] {{\n  fn cmp(a: W, b: W) -> Ordering = cmp(b.tag, a.tag)\n}}\nfn main() {{\n  let (a, b) = (W {{ b: Box {{ x: 1 }}, tag: 1 }}, W {{ b: Box {{ x: 2 }}, tag: 2 }})\n  println(\"lt {{[a] < [b]}} {{cmp([a], [b])}}\")\n}}\n"),
+    );
+    runs_both(&t, "ord.ker", "lt false Greater\n");
+    t.file(
+        "showg.ker",
+        "struct Box[t] { x: t }\nimpl Show[Box[t]] where Show[t] {\n  fn show(a: Box[t]) -> String = \"BOX\"\n}\nstruct W { b: Box[Int], tag: Int }\nimpl Show[W] {\n  fn show(a: W) -> String = \"W!\"\n}\nfn main() {\n  println(show([W { b: Box { x: 1 }, tag: 0 }]))\n  println(\"opt {Some(W { b: Box { x: 1 }, tag: 0 })}\")\n}\n",
+    );
+    runs_both(&t, "showg.ker", "[W!]\nopt Some(W!)\n");
+    // q01: the effect-law harness registers `W`'s impl the same way.
+    t.file(
+        "q01.ker",
+        &format!("{BOX_W}effect Cell {{\n  ping(n: Int) -> Int\n  law same(n: Int) {{ ping(n) }} == {{ ping(n) }}\n}}\nfn h(body: () -> a ! {{Cell | e}}) -> a ! e {{ handle body() {{ ping(n) => resume(n) }} }}\ntest laws Cell for h\nfn main() {{\n  println(\"ok\")\n}}\n"),
+    );
+    runs_both(&t, "q01.ker", "ok\n");
+    let r = ker(&t, "", &["test", "--no-cache", t.path("q01.ker").to_str().unwrap()]);
+    assert!(r.code == 0 && r.out.contains("1 passed, 0 failed"), "q01 test: {}", r.all());
+    // h2: without its own impl, `NoEq`'s `Box[Int]` field needs the generic impl.
+    t.file("h2.ker", "struct Box[t] { x: t }\nimpl Eq[Box[t]] where Eq[t] {\n  fn eq(a: Box[t], b: Box[t]) -> Bool = a.x == b.x\n}\nstruct NoEq { b: Box[Int], tag: Int }\nfn main() {\n  println(\"field {NoEq { b: Box { x: 1 }, tag: 0 } == NoEq { b: Box { x: 2 }, tag: 0 }}\")\n}\n");
+    for b in ["--eval", "--native"] {
+        let r = ker(&t, "", &["run", b, t.path("h2.ker").to_str().unwrap()]);
+        assert!(r.code != 0 && r.all().contains("UNSUPPORTED RUNTIME"), "h2 {b}: {}", r.all());
+    }
+    // `W`'s `Eq` impl does not hide its `Inner` from `show`.
+    t.file(
+        "show.ker",
+        "struct Inner { v: Int }\nimpl Show[Inner] {\n  fn show(a: Inner) -> String = \"IN\"\n}\nstruct W { i: Inner, tag: Int }\nimpl Eq[W] {\n  fn eq(a: W, b: W) -> Bool = a.tag == b.tag\n}\nfn main() {\n  println(show(W { i: Inner { v: 1 }, tag: 0 }))\n  println(\"eq {[W { i: Inner { v: 1 }, tag: 0 }] == [W { i: Inner { v: 2 }, tag: 0 }]}\")\n}\n",
+    );
+    runs_both(&t, "show.ker", "W { i: IN, tag: 0 }\neq true\n");
+    // `W`'s `Box[String]` is never compared, so `impl Eq[Box[Int]]` stays.
+    t.file(
+        "insts.ker",
+        "struct Box[t] { x: t }\nimpl Eq[Box[Int]] {\n  fn eq(a: Box[Int], b: Box[Int]) -> Bool = a.x % 10 == b.x % 10\n}\nstruct W { b: Box[String], tag: Int }\nimpl Eq[W] {\n  fn eq(a: W, b: W) -> Bool = a.tag == b.tag\n}\nfn main() {\n  println(\"w {[W { b: Box { x: \"a\" }, tag: 0 }] == [W { b: Box { x: \"b\" }, tag: 0 }]}\")\n  println(\"box {[Box { x: 1 }] == [Box { x: 11 }]}\")\n}\n",
+    );
+    runs_both(&t, "insts.ker", "w true\nbox true\n");
 }
 
 // ---------------------------------------------------------------------------
