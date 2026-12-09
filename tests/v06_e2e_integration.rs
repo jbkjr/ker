@@ -137,7 +137,7 @@ fn describe(o: Outcome[Int]) -> String {
   }
 }
 
-fn main() ! {Console} {
+fn main() ! {Console, Sync} {
   let xs = [1, 2, 3, 4, 5, 6, 7, 8]
   let k = 10
   println(show(par_map(xs, fn(x) { x * x + k })))

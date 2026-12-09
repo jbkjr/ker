@@ -59,7 +59,7 @@ Commands:
   :quit           (:q)      leave the REPL (Ctrl-D works too)
 
 Defining a name again replaces the old definition. Expressions may use the
-runtime's effects (Console, FS, Clock, Rand); handle any other effect inside
+runtime's effects (Console, FS, Clock, Rand, Sync); handle any other effect inside
 the expression. Multi-line input: keep typing while a bracket is open or the
 input is unfinished, and a blank line submits it as it is.";
 

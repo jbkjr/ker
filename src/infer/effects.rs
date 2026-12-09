@@ -493,6 +493,7 @@ impl<'r> Infer<'r> {
                 "RuntimeStats" => "reads the runtime's allocation counters",
                 "Clock" => "reads the clock",
                 "Rand" => "uses randomness",
+                "Sync" => "uses a shared cell (`std::shared`), whose value depends on the schedule",
                 "Diverge" => "might not terminate",
                 _ => "performs this effect",
             }

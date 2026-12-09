@@ -47,9 +47,9 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("codepoint_str", Some("prim"), "(Int) -> String", &[], "Internal: the one-character string of a Unicode scalar value, or \"\" (behind `str::from_codepoint`)."),
     ("panic", Some("prim"), "(String) -> Unit", &[], "Internal: trap with category `panic` (behind `panic`)."),
     ("isolate_run", Some("prim"), "(() -> a) -> Result[a, (String, String)]", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
-    ("shared_new", Some("prim"), "(a) -> Int", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
-    ("shared_read", Some("prim"), "(Int) -> a", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
-    ("shared_swap", Some("prim"), "(Int, a) -> a", &[], "Internal: install a value in an RCU cell and return the old one (behind `shared::swap`)."),
+    ("shared_new", Some("prim"), "(a) -> Int ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
+    ("shared_read", Some("prim"), "(Int) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
+    ("shared_swap", Some("prim"), "(Int, a) -> a ! {Sync}", &[], "Internal: atomically install a value in an RCU cell and return the one it replaced (behind `shared::swap`)."),
 ];
 
 /// The `std` sub-modules. Their functions are prelude definitions named

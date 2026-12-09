@@ -4798,6 +4798,43 @@ static KtStorage *ps_spawn_msg(KtCtx *c, const KtStorage *program, const char *w
     return r;
 }
 
+/* Programs that interpret their arguments as code (std::process `SHELLS`,
+ * plus `ash`): refused by base name, ignoring ASCII case, so `/BIN/SH` or
+ * `Bash` cannot smuggle a command line past an argv-only runner. */
+static int ps_is_shell(const KtStorage *program) {
+    static const char *const shells[] = {
+        "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh",
+        "cmd", "cmd.exe", "powershell", "pwsh", "env"
+    };
+    if (!program) return 0;
+    const char *p = (const char *)program->data;
+    size_t n = (size_t)program->bytes, b = n;
+    while (b > 0 && p[b - 1] != '/') b--;
+    for (size_t i = 0; i < sizeof shells / sizeof shells[0]; i++) {
+        size_t sl = strlen(shells[i]), j = 0;
+        if (n - b != sl) continue;
+        while (j < sl) {
+            char ch = p[b + j];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (ch != shells[i][j]) break;
+            j++;
+        }
+        if (j == sl) return 1;
+    }
+    return 0;
+}
+/* Whether child `pid` has ended, without reaping it: an unreaped leader
+ * keeps its pid (and so its process group id) from being reused, so a
+ * later kill(-pid) can only reach this child's group. */
+static int ps_ended(pid_t pid) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) != 0) {
+        if (errno != EINTR) return 1;
+    }
+    return si.si_pid == pid;
+}
+
 int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
                           const KtStorage *env, int clear_env,
                           const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
@@ -4808,6 +4845,15 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
     *err = str_alloc_unchecked(c, "", 0);
     *code = NULL;
     *msg = NULL;
+    if (ps_is_shell(program)) {
+        static const char tail[] = "` interprets its arguments as code; run the program directly with an argv";
+        KtPsBuf b = { NULL, 0, 0 };
+        int ok = ps_put(&b, "`", 1) && ps_put(&b, program->data, (size_t)program->bytes) && ps_put(&b, tail, sizeof tail - 1);
+        *code = str_alloc_unchecked(c, "E_PROCESS_SHELL", 15);
+        *msg = ok ? str_alloc_unchecked(c, (const char *)b.p, b.n) : str_alloc_unchecked(c, "shell refused", 13);
+        free(b.p);
+        return 0;
+    }
     size_t na = ps_arr_len(args), nk = ps_arr_len(env);
     char **argv = NULL, **envp = NULL, **cands = NULL;
     char *cwd_c = NULL, *prog_c = NULL;
@@ -4923,6 +4969,8 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
         goto failed;
     }
     if (pid == 0) {
+        /* Its own process group, so a timeout kills whatever it started. */
+        (void)setpgid(0, 0);
         struct sigaction dfl;
         memset(&dfl, 0, sizeof dfl);
         dfl.sa_handler = SIG_DFL;
@@ -4955,6 +5003,9 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
         }
         _exit(127);
     }
+    /* Also from the parent, so the group exists before any kill(-pid)
+     * (whichever runs first wins; EACCES after the exec is harmless). */
+    (void)setpgid(pid, pid);
     ps_close(&pin[0]);
     ps_close(&pout[1]);
     ps_close(&perr[1]);
@@ -4983,15 +5034,16 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
     int64_t deadline = timeout_ms > 0 ? ps_now_ms() + timeout_ms : 0;
     int exited = 0, wst = 0, timed_out = 0, mem_ok = 1;
     unsigned char chunk[16384];
+    /* The child is reaped only after the loop (ps_ended leaves it a
+     * zombie), and the deadline also covers draining its pipes after it
+     * exits: a descendant still holding stdout or stderr open must not hang
+     * the caller past its timeout. A timeout kills the child's whole group. */
     for (;;) {
-        if (!exited) {
-            pid_t w = waitpid(pid, &wst, WNOHANG);
-            if (w == pid) exited = 1;
-        }
+        if (!exited) exited = ps_ended(pid);
         int64_t now = ps_now_ms();
-        if (!exited && timeout_ms > 0 && now >= deadline) {
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+        if (timeout_ms > 0 && now >= deadline) {
+            kill(-pid, SIGKILL);
+            if (!exited) kill(pid, SIGKILL);
             timed_out = 1;
             break;
         }
@@ -5004,10 +5056,20 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
         if (pout[0] >= 0) { pf[np].fd = pout[0]; pf[np].events = POLLIN; pf[np].revents = 0; ix_out = (int)np++; }
         if (perr[0] >= 0) { pf[np].fd = perr[0]; pf[np].events = POLLIN; pf[np].revents = 0; ix_err = (int)np++; }
         int wait_ms = exited ? -1 : 10;
-        if (!exited && timeout_ms > 0 && deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+        if (timeout_ms > 0) {
+            int64_t left = deadline - now;
+            if (left > 1000000) left = 1000000; /* fits an int; the loop re-polls */
+            if (wait_ms < 0 || left < wait_ms) wait_ms = (int)left;
+        }
         int pr = poll(np ? pf : NULL, np, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
+            /* cannot wait on the pipes: stop the child rather than block
+             * in the reaping waitpid below */
+            if (!exited) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+            }
             break;
         }
         int *rfd[2] = { &pout[0], &perr[0] };
@@ -5036,6 +5098,7 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
     ps_close(&pin[1]);
     ps_close(&pout[0]);
     ps_close(&perr[0]);
+    while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
     sigaction(SIGPIPE, &old_pipe, NULL);
     if (timed_out) {
         char tail[96];

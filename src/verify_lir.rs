@@ -3090,10 +3090,15 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
         let init_ok = l.funcs.get(&g.init).and_then(|f| l.sigs.get(f.sig.index())).is_some_and(|sig| {
             sig.params.is_empty() && sig.status == Status::NORMAL && sig.result == g.val
         });
+        // v0.6-rc2 (Fable H9): a Pod global (`let pair = (1, 2)`, a
+        // scalar struct) is stored boxed in its `KtValue` slot like any
+        // other marshalable value (`kt_box_pod_N` on write; a read copies the
+        // payload out and releases the box), so only a Pod that cannot be
+        // boxed (align > 64, refused by `kt_value_marshalable`) is invalid.
         if !init_ok
             || !storage_val(l, g.val)
             || !kt_value_marshalable(l, g.val.rep)
-            || matches!(g.val.rep, Rep::FnPtr(_) | Rep::Pod(_))
+            || matches!(g.val.rep, Rep::FnPtr(_))
         {
             errors.push(format!("invalid global {gi}"));
         }

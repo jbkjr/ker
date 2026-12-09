@@ -35,6 +35,14 @@ KtRcuCell *kt_rcu_cell_new(KtCtx *c, KtValue initial, int *err);
  * thread). Thread-safe among writers and readers. KT_RCU_OK, or an error
  * with the cell unchanged. */
 int kt_rcu_swap(KtRcuCell *, KtCtx *writer, KtValue v);
+/* kt_rcu_swap that also hands back the snapshot it displaced: *old (owned
+ * by writer) is a copy of exactly the value this swap replaced. The copy is
+ * packed under the writers' lock, between reading the current snapshot and
+ * exchanging it, so of any number of concurrent swaps each gets a distinct
+ * displaced value and none is lost or seen twice. KT_RCU_OK, or an error
+ * with the cell unchanged and *old Unit; traps writer only when copying the
+ * packed value into it runs out of memory (the swap has happened then). */
+int kt_rcu_swap_copy(KtRcuCell *, KtCtx *writer, KtValue v, KtValue *old);
 /* One reader per thread (or per concurrent read site); thread-safe. */
 KtRcuReader *kt_rcu_reader_new(KtRcuCell *);
 void kt_rcu_reader_free(KtRcuReader *);

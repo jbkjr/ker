@@ -69,10 +69,13 @@ pub enum Capability {
     /// `Process` (v0.6): spawning a program (`std::process`, argv only,
     /// never a shell).
     Process,
+    /// `Sync` (v0.6-rc2): the `std::shared` cells, mutable state whose
+    /// value depends on when other code swapped it.
+    Sync,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 14] = [
         Capability::ReadFS,
         Capability::WriteFS,
         Capability::ReadDir,
@@ -86,6 +89,7 @@ impl Capability {
         Capability::RuntimeStats,
         Capability::NativeFFI,
         Capability::Process,
+        Capability::Sync,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -103,6 +107,7 @@ impl Capability {
             Capability::RuntimeStats => "RuntimeStats",
             Capability::NativeFFI => "NativeFFI",
             Capability::Process => "Process",
+            Capability::Sync => "Sync",
         }
     }
 
@@ -210,7 +215,25 @@ pub fn normalize_rel_path(p: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
+/// The IP address a host names literally: an IPv4 dotted quad, or an IPv6
+/// literal written bare (`::1`) or bracketed (`[::1]`).
+fn host_ip(h: &str) -> Option<std::net::IpAddr> {
+    match h.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(std::net::IpAddr::V6),
+        None => h.parse().ok(),
+    }
+}
+
+/// Whether `host` matches a `net_hosts` pattern. IP literals compare as
+/// addresses, so `[::1]`, `::1` and `0:0:0:0:0:0:0:1` are one host; a
+/// `*.suffix` pattern matches any proper subdomain of a name (never an IP
+/// literal); any other name must be equal, ignoring ASCII case.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    match (host_ip(pattern), host_ip(host)) {
+        (Some(p), Some(h)) => return p == h,
+        (_, Some(_)) => return false,
+        _ => {}
+    }
     let pattern = pattern.to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     match pattern.strip_prefix("*.") {
@@ -219,7 +242,29 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// The host part of a `NetHost` request, without an optional `:port`
+/// (`api.example.com:443`, `[::1]:8080`). A bare IPv6 literal's colons are
+/// part of the address, not a port.
+fn net_request_host(h: &str) -> &str {
+    let port_ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    if h.starts_with('[') {
+        return match h.split_once("]:") {
+            Some((a, port)) if port_ok(port) => &h[..a.len() + 1],
+            _ => h,
+        };
+    }
+    match h.split_once(':') {
+        Some((a, port)) if !port.contains(':') && port_ok(port) => a,
+        _ => h,
+    }
+}
+
+/// A valid `net_hosts` entry: a DNS name or IPv4 literal, optionally under
+/// a `*.` wildcard, or an IPv6 literal (bare or bracketed).
 fn valid_host_pattern(h: &str) -> bool {
+    if host_ip(h).is_some() {
+        return true;
+    }
     let body = h.strip_prefix("*.").unwrap_or(h);
     !body.is_empty() && body.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
@@ -410,7 +455,7 @@ impl CapsFile {
                 }
             }
             CapRequest::NetHost(h) => {
-                let host = h.rsplit_once(':').map(|(a, port)| if port.chars().all(|c| c.is_ascii_digit()) { a } else { h }).unwrap_or(h);
+                let host = net_request_host(h);
                 if g.net_hosts.iter().any(|pat| host_matches(pat, host)) {
                     Ok(())
                 } else {
@@ -627,6 +672,31 @@ mod tests {
         assert!(!host_matches("*.example.com", "example.com"));
         assert!(!host_matches("*.example.com", "evilexample.com"));
         assert!(host_matches("API.example.com", "api.EXAMPLE.com"));
+    }
+
+    #[test]
+    fn ipv6_host_patterns_canonicalize() {
+        for p in ["::1", "[::1]", "fe80::1", "[2001:db8::42]", "127.0.0.1", "*.example.com"] {
+            assert!(valid_host_pattern(p), "{p}");
+        }
+        for p in ["[::1", "::1]", "[127.0.0.1]", "[]", "*.[::1]", ""] {
+            assert!(!valid_host_pattern(p), "{p}");
+        }
+        assert!(host_matches("::1", "[::1]"));
+        assert!(host_matches("[::1]", "::1"));
+        assert!(host_matches("[::1]", "0:0:0:0:0:0:0:1"));
+        assert!(host_matches("2001:DB8::42", "[2001:db8:0::42]"));
+        assert!(!host_matches("::1", "::2"));
+        assert!(!host_matches("::1", "127.0.0.1"));
+        // a wildcard names subdomains, never an IP literal
+        assert!(!host_matches("*.0.0.1", "127.0.0.1"));
+        assert!(!host_matches("localhost", "[::1]"));
+        assert_eq!(net_request_host("[::1]:8080"), "[::1]");
+        assert_eq!(net_request_host("[::1]"), "[::1]");
+        assert_eq!(net_request_host("::1"), "::1");
+        assert_eq!(net_request_host("fe80::1:80"), "fe80::1:80");
+        assert_eq!(net_request_host("api.example.com:443"), "api.example.com");
+        assert_eq!(net_request_host("127.0.0.1"), "127.0.0.1");
     }
 
     #[test]

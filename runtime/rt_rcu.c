@@ -100,17 +100,55 @@ static void reclaim_locked(KtRcuCell *cell) {
         else pp = &s->next;
     }
 }
-int kt_rcu_swap(KtRcuCell *cell, KtCtx *writer, KtValue v) {
-    Snap *s;
-    int e = snap_make(writer, v, &s);
-    if (e) return e;
-    pthread_mutex_lock(&cell->mu);
+/* Publishes s (under cell->mu) and retires the snapshot it replaces. When
+ * out is not NULL, the displaced snapshot is packed into *out first, while
+ * the lock still makes it the current one: 0, or a KT_ERR_* code with the
+ * cell unchanged. */
+static uint32_t swap_locked(KtRcuCell *cell, Snap *s, KtXfer **out) {
+    if (out) {
+        /* Writers serialize on mu, so cur cannot change before the
+         * exchange below: the value packed is the one displaced. */
+        Snap *cur = atomic_load_explicit(&cell->cur, memory_order_seq_cst);
+        uint32_t e = kt_xfer_pack(cur->heap, cur->root, out); /* reads only the heap's image */
+        if (e) return e;
+    }
     s->version = ++cell->version;
     Snap *old = atomic_exchange_explicit(&cell->cur, s, memory_order_seq_cst);
     old->retired_at = atomic_fetch_add_explicit(&cell->epoch, 1u, memory_order_seq_cst);
     old->next = cell->retired; cell->retired = old; ++cell->nretired;
     reclaim_locked(cell);
+    return 0;
+}
+int kt_rcu_swap(KtRcuCell *cell, KtCtx *writer, KtValue v) {
+    Snap *s;
+    int e = snap_make(writer, v, &s);
+    if (e) return e;
+    pthread_mutex_lock(&cell->mu);
+    (void)swap_locked(cell, s, NULL);
     pthread_mutex_unlock(&cell->mu);
+    return KT_RCU_OK;
+}
+static void xfer_release(void *p);
+int kt_rcu_swap_copy(KtRcuCell *cell, KtCtx *writer, KtValue v, KtValue *old) {
+    *old = kt_unit();
+    Snap *s;
+    int e = snap_make(writer, v, &s);
+    if (e) return e;
+    KtXfer *x = NULL;
+    pthread_mutex_lock(&cell->mu);
+    uint32_t pe = swap_locked(cell, s, &x);
+    pthread_mutex_unlock(&cell->mu);
+    if (pe) {
+        snap_free(s); /* never published */
+        return pe == KT_ERR_OOM ? KT_RCU_E_NOMEM : KT_RCU_E_TRANSFER;
+    }
+    /* The message is self-contained: the displaced snapshot may already be
+     * reclaimed. Unpacking traps writer only on OOM; the resource frees x. */
+    KtResource *res = kt_resource_reserve(writer);
+    kt_resource_arm(writer, res, xfer_release, x);
+    *old = kt_xfer_unpack(writer, x);
+    kt_resource_disarm(writer, res);
+    kt_xfer_free(x);
     return KT_RCU_OK;
 }
 
