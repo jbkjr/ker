@@ -1,10 +1,16 @@
-//! Staged v0.2b/v1.0 C-header & Python wrapper generator (`--emit-header`, `--emit-python`).
+//! Staged v0.2b/v0.8/v1.0 C-header & Python wrapper generator (`--emit-header`, `--emit-python`).
 //!
 //! Delivers the 5-model Council's #1 unanimous Pareto shrinker:
 //! turning `ker build --shared` into a zero-boilerplate, opaque, versioned C ABI
 //! and typed Python module (`import my_ker_mod`) with `KtCtx` isolation and
 //! clean error/trap translation. `KtHeader` and runtime internals stay strictly
 //! opaque across the boundary.
+//!
+//! v0.8 (Wave 8-2B) adds first-class Safe DLPack v1.0 tensor interop (`AbiTy::Tensor`):
+//! self-contained DLPack v1.0 C declarations, copy-by-default context-isolated C ABI
+//! tensor bridge functions (`emit_dlpack_c_shim`), and zero-dependency stdlib Python
+//! `PyCapsule` + `KerTensor` bindings with cross-thread GC safety and `OpaqueHandle`
+//! zero-copy interop.
 
 #![allow(dead_code)]
 
@@ -30,6 +36,7 @@ pub enum AbiTy {
     BytesView,
     F64Slice,
     OpaqueHandle(String),
+    Tensor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +85,12 @@ fn py_ident(raw: &str) -> String {
     }
 }
 
+fn exports_use_tensors(exports: &[ExportSig]) -> bool {
+    exports
+        .iter()
+        .any(|e| e.ret == AbiTy::Tensor || e.params.iter().any(|p| p.ty == AbiTy::Tensor))
+}
+
 fn c_type(ty: &AbiTy) -> String {
     match ty {
         AbiTy::Unit => "void".into(),
@@ -96,6 +109,7 @@ fn c_type(ty: &AbiTy) -> String {
         AbiTy::BytesView => "KtBytesView".into(),
         AbiTy::F64Slice => "KtF64Slice".into(),
         AbiTy::OpaqueHandle(_) => "KtOpaqueHandle *".into(),
+        AbiTy::Tensor => "KtHandle".into(),
     }
 }
 
@@ -116,6 +130,7 @@ fn py_type_hint(ty: &AbiTy) -> &'static str {
         AbiTy::BytesView => "bytes",
         AbiTy::F64Slice => "Sequence[float]",
         AbiTy::OpaqueHandle(_) => "KerHandle",
+        AbiTy::Tensor => "KerTensor",
     }
 }
 
@@ -151,7 +166,7 @@ fn py_ctype(ty: &AbiTy) -> &'static str {
         AbiTy::Dual => "_KtAbiDual",
         AbiTy::BytesView => "_KtBytesView",
         AbiTy::F64Slice => "_KtF64Slice",
-        AbiTy::OpaqueHandle(_) => "ctypes.c_void_p",
+        AbiTy::OpaqueHandle(_) | AbiTy::Tensor => "ctypes.c_void_p",
     }
 }
 
@@ -257,9 +272,326 @@ pub fn export_sigs_from_lir(lir: &crate::lir::Lir, exports: &[crate::mir::Sym]) 
     Ok(out)
 }
 
+fn emit_dlpack_header_decls(s: &mut String, pfx: &str) {
+    let _ = writeln!(s, "#ifndef KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "#define KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "enum {{ KT_STATUS_INVALID = 4 }};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "#ifndef KER_KT_HANDLE_DEFINED");
+    let _ = writeln!(s, "#define KER_KT_HANDLE_DEFINED");
+    let _ = writeln!(s, "typedef KtOpaqueHandle *KtHandle;");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "/* Self-contained DLPack v1.0 ABI declarations (zero external headers). */");
+    let _ = writeln!(s, "#ifndef KER_DLPACK_ABI_DEFINED");
+    let _ = writeln!(s, "#define KER_DLPACK_ABI_DEFINED");
+    let _ = writeln!(s, "#if !defined(KER_RT_TENSOR_H) && !defined(DLPACK_DLPACK_H_)");
+    let _ = writeln!(s, "typedef enum {{");
+    let _ = writeln!(s, "    kDLCPU = 1,");
+    let _ = writeln!(s, "    kDLCUDA = 2,");
+    let _ = writeln!(s, "    kDLCUDAHost = 3,");
+    let _ = writeln!(s, "    kDLOpenCL = 4,");
+    let _ = writeln!(s, "    kDLVulkan = 7,");
+    let _ = writeln!(s, "    kDLMetal = 8,");
+    let _ = writeln!(s, "    kDLVPI = 9,");
+    let _ = writeln!(s, "    kDLROCM = 10,");
+    let _ = writeln!(s, "    kDLROCMHost = 11,");
+    let _ = writeln!(s, "    kDLExtDev = 12,");
+    let _ = writeln!(s, "    kDLCUDAManaged = 13,");
+    let _ = writeln!(s, "    kDLOneAPI = 14,");
+    let _ = writeln!(s, "    kDLWebGPU = 15,");
+    let _ = writeln!(s, "    kDLHexagon = 16");
+    let _ = writeln!(s, "}} DLDeviceType;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    DLDeviceType device_type;");
+    let _ = writeln!(s, "    int32_t device_id;");
+    let _ = writeln!(s, "}} DLDevice;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef enum {{");
+    let _ = writeln!(s, "    kDLInt = 0U,");
+    let _ = writeln!(s, "    kDLUInt = 1U,");
+    let _ = writeln!(s, "    kDLFloat = 2U,");
+    let _ = writeln!(s, "    kDLOpaqueHandle = 3U,");
+    let _ = writeln!(s, "    kDLBfloat = 4U,");
+    let _ = writeln!(s, "    kDLComplex = 5U,");
+    let _ = writeln!(s, "    kDLBool = 6U");
+    let _ = writeln!(s, "}} DLDataTypeCode;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    uint8_t code;");
+    let _ = writeln!(s, "    uint8_t bits;");
+    let _ = writeln!(s, "    uint16_t lanes;");
+    let _ = writeln!(s, "}} DLDataType;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    void *data;");
+    let _ = writeln!(s, "    DLDevice device;");
+    let _ = writeln!(s, "    int32_t ndim;");
+    let _ = writeln!(s, "    DLDataType dtype;");
+    let _ = writeln!(s, "    int64_t *shape;");
+    let _ = writeln!(s, "    int64_t *strides;");
+    let _ = writeln!(s, "    uint64_t byte_offset;");
+    let _ = writeln!(s, "}} DLTensor;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct DLManagedTensor {{");
+    let _ = writeln!(s, "    DLTensor dl_tensor;");
+    let _ = writeln!(s, "    void *manager_ctx;");
+    let _ = writeln!(s, "    void (*deleter)(struct DLManagedTensor *self);");
+    let _ = writeln!(s, "}} DLManagedTensor;");
+    let _ = writeln!(s, "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)");
+    let _ = writeln!(s, "_Static_assert(sizeof(DLDevice) == 8 && sizeof(DLDataType) == 4, \"DLPack v1.0 ABI\");");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s, "#endif /* !KER_RT_TENSOR_H && !DLPACK_DLPACK_H_ */");
+    let _ = writeln!(s, "#endif /* KER_DLPACK_ABI_DEFINED */");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "#ifndef KER_TENSOR_DTYPE_DEFINED");
+    let _ = writeln!(s, "#define KER_TENSOR_DTYPE_DEFINED");
+    let _ = writeln!(s, "enum {{");
+    let _ = writeln!(s, "    KER_DTYPE_F64  = 1,");
+    let _ = writeln!(s, "    KER_DTYPE_I64  = 4,");
+    let _ = writeln!(s, "    KER_DTYPE_F32  = 6,");
+    let _ = writeln!(s, "    KER_DTYPE_BF16 = 7,");
+    let _ = writeln!(s, "    KER_DTYPE_F16  = 8,");
+    let _ = writeln!(s, "    KER_DTYPE_I32  = 9,");
+    let _ = writeln!(s, "    KER_DTYPE_BOOL = 10");
+    let _ = writeln!(s, "}};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "/* Safe copy-by-default DLPack v1.0 tensor bridge (always runs under kt_ctx_run).");
+    let _ = writeln!(s, " * {pfx}_tensor_from_dlpack copies into Ker-owned storage and calls src->deleter");
+    let _ = writeln!(s, " * exactly once (even on error or trap). {pfx}_tensor_to_dlpack returns a");
+    let _ = writeln!(s, " * slab-decoupled, read-only contiguous DLManagedTensor safe to destroy on any");
+    let _ = writeln!(s, " * thread even after kt_ctx_free(ctx). */");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle);");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
+    let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h);");
+    let _ = writeln!(s);
+}
+
+/// Emit a strict-C11 DLPack v1.0 bridge shim for a shared Ker module exporting tensors.
+///
+/// The emitted C unit includes `rt_tensor.h` and implements the four context-isolated
+/// C ABI entry points declared by [`emit_c_header`]:
+/// - `<pfx>_tensor_from_dlpack`: copy-by-default import via `kt_tensor_try_from_dlpack_copy(ctx, src, 1)`
+///   with guaranteed exactly-once foreign deleter invocation on every path.
+/// - `<pfx>_tensor_to_dlpack`: slab-decoupled, atomically refcounted, read-only contiguous export
+///   safe to read and destroy on any thread even after `kt_ctx_free(ctx)`.
+/// - `<pfx>_tensor_meta`: non-copying dtype/ndim/shape inspection.
+/// - `<pfx>_tensor_drop`: safe context-validated tensor handle release.
+pub fn emit_dlpack_c_shim(module: &str) -> String {
+    let pfx = c_ident(module);
+    let mut s = String::new();
+    let _ = writeln!(s, "/* Generated by ker --emit-dlpack-shim for module `{module}` (ABI v{KER_EXPORT_ABI_VERSION}). */");
+    let _ = writeln!(s, "#include \"rt_tensor.h\"");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "#ifndef KER_RT_STATUS_DEFINED");
+    let _ = writeln!(s, "#define KER_RT_STATUS_DEFINED");
+    let _ = writeln!(s, "enum {{ KT_STATUS_OK = 0, KT_STATUS_ABORT = 1, KT_STATUS_YIELD = 2, KT_STATUS_TRAP = 3 }};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s, "#ifndef KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "#define KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "enum {{ KT_STATUS_INVALID = 4 }};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s, "#ifndef KER_KT_HANDLE_DEFINED");
+    let _ = writeln!(s, "#define KER_KT_HANDLE_DEFINED");
+    let _ = writeln!(s, "typedef KtOpaqueHandle *KtHandle;");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dlpack_consume_unentered(DLManagedTensor *src) {{");
+    let _ = writeln!(s, "    if (src && src->deleter) {{");
+    let _ = writeln!(s, "        void (*del)(DLManagedTensor *) = src->deleter;");
+    let _ = writeln!(s, "        src->deleter = NULL;");
+    let _ = writeln!(s, "        del(src);");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    DLManagedTensor *src;");
+    let _ = writeln!(s, "    KtHandle out;");
+    let _ = writeln!(s, "    const char *err;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int entered;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_FromDlpackFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_from_dlpack_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_FromDlpackFrame *f = ({pfx}_FromDlpackFrame *)arg;");
+    let _ = writeln!(s, "    f->entered = 1;");
+    let _ = writeln!(s, "    if (!f->has_out) {{");
+    let _ = writeln!(s, "        {pfx}_dlpack_consume_unentered(f->src);");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: null out_handle\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtTensor *t = kt_tensor_try_from_dlpack_copy(c, f->src, 1, &f->err);");
+    let _ = writeln!(s, "    if (!t) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, f->err ? f->err : \"dlpack: invalid tensor\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    kt_handle_issue(c, &t->h);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "    f->out = (KtHandle)(void *)t;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle);");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "        {pfx}_dlpack_consume_unentered(src);");
+    let _ = writeln!(s, "        return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    {pfx}_FromDlpackFrame frame;");
+    let _ = writeln!(s, "    frame.src = src;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.err = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_handle != NULL);");
+    let _ = writeln!(s, "    frame.entered = 0;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_from_dlpack_thunk, &frame);");
+    let _ = writeln!(s, "    if (!frame.entered) {{");
+    let _ = writeln!(s, "        {pfx}_dlpack_consume_unentered(src);");
+    let _ = writeln!(s, "        return st == KT_STATUS_OK ? KT_STATUS_TRAP : st;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) {{");
+    let _ = writeln!(s, "        return st;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (frame.invalid) {{");
+    let _ = writeln!(s, "        return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    *out_handle = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtHandle h;");
+    let _ = writeln!(s, "    DLManagedTensor *out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_ToDlpackFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_to_dlpack_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_ToDlpackFrame *f = ({pfx}_ToDlpackFrame *)arg;");
+    let _ = writeln!(s, "    if (!f->has_out) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: null out_dlm\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)(void *)f->h;");
+    let _ = writeln!(s, "    if (!hdr || !kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: invalid or non-tensor handle\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    f->out = kt_tensor_to_dlpack(c, (const KtTensor *)(const void *)hdr);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "        return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    {pfx}_ToDlpackFrame frame;");
+    let _ = writeln!(s, "    frame.h = h;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_dlm != NULL);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_to_dlpack_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) {{");
+    let _ = writeln!(s, "        return st;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (frame.invalid) {{");
+    let _ = writeln!(s, "        return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    *out_dlm = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtHandle h;");
+    let _ = writeln!(s, "    uint16_t *out_dtype;");
+    let _ = writeln!(s, "    uint32_t *out_ndim;");
+    let _ = writeln!(s, "    int64_t *out_shape;");
+    let _ = writeln!(s, "    uint32_t shape_cap;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_TensorMetaFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_tensor_meta_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_TensorMetaFrame *f = ({pfx}_TensorMetaFrame *)arg;");
+    let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)(void *)f->h;");
+    let _ = writeln!(s, "    if (!hdr || !kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: invalid or non-tensor handle\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (!f->out_shape && f->shape_cap > 0u) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: null out_shape with nonzero shape_cap\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    const KtTensor *t = (const KtTensor *)(const void *)hdr;");
+    let _ = writeln!(s, "    uint16_t dt = kt_tensor_dtype(t);");
+    let _ = writeln!(s, "    uint32_t nd = kt_tensor_ndim(t);");
+    let _ = writeln!(s, "    const int64_t *dims = kt_tensor_dims(t);");
+    let _ = writeln!(s, "    if (f->out_dtype) *f->out_dtype = dt;");
+    let _ = writeln!(s, "    if (f->out_ndim) *f->out_ndim = nd;");
+    let _ = writeln!(s, "    if (f->out_shape) {{");
+    let _ = writeln!(s, "        if (f->shape_cap < nd) {{");
+    let _ = writeln!(s, "            for (uint32_t i = 0; i < f->shape_cap; i++) f->out_shape[i] = dims[i];");
+    let _ = writeln!(s, "            c->error = (KtError){{ KT_ERR_INVALID, 0u, \"dlpack: shape buffer too small\" }};");
+    let _ = writeln!(s, "            f->invalid = 1;");
+    let _ = writeln!(s, "            return;");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "        for (uint32_t i = 0; i < nd; i++) f->out_shape[i] = dims[i];");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
+    let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "        return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    {pfx}_TensorMetaFrame frame;");
+    let _ = writeln!(s, "    frame.h = h;");
+    let _ = writeln!(s, "    frame.out_dtype = out_dtype;");
+    let _ = writeln!(s, "    frame.out_ndim = out_ndim;");
+    let _ = writeln!(s, "    frame.out_shape = out_shape;");
+    let _ = writeln!(s, "    frame.shape_cap = shape_cap;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_tensor_meta_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) {{");
+    let _ = writeln!(s, "        return st;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    return frame.invalid ? KT_STATUS_INVALID : KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_tensor_drop_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    KtHeader *hdr = (KtHeader *)arg;");
+    let _ = writeln!(s, "    if (!kt_ctx_owns_header(c, hdr) || hdr->desc_id != KT_D_TENSOR) {{");
+    let _ = writeln!(s, "        kt_trap(c, KT_ERR_INVALID, 0u, \"invalid tensor handle: not a live tensor of this context\");");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    kt_drop(c, hdr);");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h);");
+    let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h) {{");
+    let _ = writeln!(s, "    if (!ctx || !h || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_tensor_drop_thunk, (void *)h);");
+    let _ = writeln!(s, "}}");
+    s
+}
+
 /// Emit a self-contained, strict-C11 embedder header (`KtHeader` remains opaque).
 pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> String {
-    let guard = format!("KER_EMBED_{}_H", c_ident(module).to_ascii_uppercase());
+    let pfx = c_ident(module);
+    let guard = format!("KER_EMBED_{}_H", pfx.to_ascii_uppercase());
+    let uses_tensors = exports_use_tensors(exports);
     let mut s = String::new();
     let _ = writeln!(s, "/* Generated by ker --emit-header (ABI v{KER_EXPORT_ABI_VERSION}, hash {abi_hash}). */");
     let _ = writeln!(s, "#ifndef {guard}");
@@ -303,6 +635,9 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
     let _ = writeln!(s, " * kt_handle_drop traps (KT_STATUS_TRAP, KT_ERR_INVALID). */");
     let _ = writeln!(s, "int32_t kt_handle_drop(KtCtx *ctx, KtOpaqueHandle *handle);");
     let _ = writeln!(s);
+    if uses_tensors {
+        emit_dlpack_header_decls(&mut s, &pfx);
+    }
     for ex in exports {
         if let Some(doc) = &ex.doc {
             let _ = writeln!(s, "/* {} */", doc.replace("*/", "* /"));
@@ -331,6 +666,11 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
 
 /// Emit a typed Python 3 `ctypes` module wrapping a `--shared` Ker library.
 pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exports: &[ExportSig]) -> String {
+    let pfx = c_ident(module);
+    let uses_handles = exports
+        .iter()
+        .any(|e| matches!(e.ret, AbiTy::OpaqueHandle(_)) || e.params.iter().any(|p| matches!(p.ty, AbiTy::OpaqueHandle(_))));
+    let uses_tensors = exports_use_tensors(exports);
     let mut s = String::new();
     let _ = writeln!(s, "\"\"\"Generated Python wrapper for Ker module `{module}` (ABI v{KER_EXPORT_ABI_VERSION}, hash {abi_hash}).\"\"\"");
     let _ = writeln!(s, "from __future__ import annotations");
@@ -340,7 +680,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "from array import array as _py_array");
     let _ = writeln!(s, "from dataclasses import dataclass");
     let _ = writeln!(s, "from pathlib import Path");
-    let _ = writeln!(s, "from typing import Optional, Sequence, Union");
+    let _ = writeln!(s, "from typing import Optional, Sequence, Tuple, Union");
     let _ = writeln!(s);
     let _ = writeln!(s, "ABI_VERSION = {KER_EXPORT_ABI_VERSION}");
     let _ = writeln!(s, "ABI_HASH = {abi_hash:?}");
@@ -348,20 +688,24 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "KT_STATUS_ABORT = 1");
     let _ = writeln!(s, "KT_STATUS_YIELD = 2");
     let _ = writeln!(s, "KT_STATUS_TRAP = 3");
+    let _ = writeln!(s, "KT_STATUS_INVALID = 4");
     let _ = writeln!(s);
     let _ = writeln!(s, "@dataclass(frozen=True)");
     let _ = writeln!(s, "class Dual:");
     let _ = writeln!(s, "    primal: float");
     let _ = writeln!(s, "    tangent: float");
     let _ = writeln!(s);
-    let _ = writeln!(s, "class KerTrapError(RuntimeError):");
+    let _ = writeln!(s, "class KerError(RuntimeError):");
+    let _ = writeln!(s, "    \"\"\"Base error raised by the Ker FFI and DLPack bridge.\"\"\"");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "class KerTrapError(KerError):");
     let _ = writeln!(s, "    def __init__(self, code: int, span: int, message: str) -> None:");
     let _ = writeln!(s, "        super().__init__(f\"Ker trap {{code}} at span {{span}}: {{message}}\")");
     let _ = writeln!(s, "        self.code = code");
     let _ = writeln!(s, "        self.span = span");
     let _ = writeln!(s, "        self.message = message");
     let _ = writeln!(s);
-    let _ = writeln!(s, "class KerAbortError(Exception):");
+    let _ = writeln!(s, "class KerAbortError(KerError):");
     let _ = writeln!(s, "    \"\"\"Raised when a Ker export exits with an unhandled Throw/abort.\"\"\"");
     let _ = writeln!(s);
     let _ = writeln!(s, "class _KtAbiDual(ctypes.Structure):");
@@ -373,6 +717,125 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "class _KtF64Slice(ctypes.Structure):");
     let _ = writeln!(s, "    _fields_ = [(\"data\", ctypes.POINTER(ctypes.c_double)), (\"len\", ctypes.c_size_t)]");
     let _ = writeln!(s);
+    if uses_tensors {
+        let _ = writeln!(s, "KT_TENSOR_MAX_NDIM = 16");
+        let _ = writeln!(s, "KT_DTYPE_F64 = 1");
+        let _ = writeln!(s, "KT_DTYPE_I64 = 4");
+        let _ = writeln!(s, "KT_DTYPE_F32 = 6");
+        let _ = writeln!(s, "KT_DTYPE_BF16 = 7");
+        let _ = writeln!(s, "KT_DTYPE_F16 = 8");
+        let _ = writeln!(s, "KT_DTYPE_I32 = 9");
+        let _ = writeln!(s, "KT_DTYPE_BOOL = 10");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "_DTYPE_NAMES = {{");
+        let _ = writeln!(s, "    KT_DTYPE_F64: \"float64\",");
+        let _ = writeln!(s, "    KT_DTYPE_F32: \"float32\",");
+        let _ = writeln!(s, "    KT_DTYPE_BF16: \"bfloat16\",");
+        let _ = writeln!(s, "    KT_DTYPE_F16: \"float16\",");
+        let _ = writeln!(s, "    KT_DTYPE_I64: \"int64\",");
+        let _ = writeln!(s, "    KT_DTYPE_I32: \"int32\",");
+        let _ = writeln!(s, "    KT_DTYPE_BOOL: \"bool\",");
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "K_DL_CPU = 1");
+        let _ = writeln!(s, "K_DL_INT = 0");
+        let _ = writeln!(s, "K_DL_UINT = 1");
+        let _ = writeln!(s, "K_DL_FLOAT = 2");
+        let _ = writeln!(s, "K_DL_BFLOAT = 4");
+        let _ = writeln!(s, "K_DL_BOOL = 6");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class _DLDevice(ctypes.Structure):");
+        let _ = writeln!(s, "    _fields_ = [(\"device_type\", ctypes.c_int32), (\"device_id\", ctypes.c_int32)]");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class _DLDataType(ctypes.Structure):");
+        let _ = writeln!(s, "    _fields_ = [(\"code\", ctypes.c_uint8), (\"bits\", ctypes.c_uint8), (\"lanes\", ctypes.c_uint16)]");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class _DLTensor(ctypes.Structure):");
+        let _ = writeln!(s, "    _fields_ = [");
+        let _ = writeln!(s, "        (\"data\", ctypes.c_void_p),");
+        let _ = writeln!(s, "        (\"device\", _DLDevice),");
+        let _ = writeln!(s, "        (\"ndim\", ctypes.c_int32),");
+        let _ = writeln!(s, "        (\"dtype\", _DLDataType),");
+        let _ = writeln!(s, "        (\"shape\", ctypes.POINTER(ctypes.c_int64)),");
+        let _ = writeln!(s, "        (\"strides\", ctypes.POINTER(ctypes.c_int64)),");
+        let _ = writeln!(s, "        (\"byte_offset\", ctypes.c_uint64),");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class _DLManagedTensor(ctypes.Structure):");
+        let _ = writeln!(s, "    _fields_ = [");
+        let _ = writeln!(s, "        (\"dl_tensor\", _DLTensor),");
+        let _ = writeln!(s, "        (\"manager_ctx\", ctypes.c_void_p),");
+        let _ = writeln!(s, "        (\"deleter\", ctypes.c_void_p),");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "_DL_DELETER_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p)");
+        let _ = writeln!(s, "_CAPSULE_DESTRUCTOR_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p)");
+        let _ = writeln!(s, "# Private PYFUNCTYPE handles keep the GIL held and never mutate ctypes.pythonapi.");
+        let _ = writeln!(s, "_PyCapsule_New = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, _CAPSULE_DESTRUCTOR_T");
+        let _ = writeln!(s, ")((\"PyCapsule_New\", ctypes.pythonapi))");
+        let _ = writeln!(s, "_PyCapsule_IsValid_obj = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.c_int, ctypes.py_object, ctypes.c_char_p");
+        let _ = writeln!(s, ")((\"PyCapsule_IsValid\", ctypes.pythonapi))");
+        let _ = writeln!(s, "_PyCapsule_GetPointer_obj = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p");
+        let _ = writeln!(s, ")((\"PyCapsule_GetPointer\", ctypes.pythonapi))");
+        let _ = writeln!(s, "_PyCapsule_SetName_obj = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.c_int, ctypes.py_object, ctypes.c_char_p");
+        let _ = writeln!(s, ")((\"PyCapsule_SetName\", ctypes.pythonapi))");
+        let _ = writeln!(s, "# Raw c_void_p variants used inside PyCapsule_Destructor where ob_refcnt == 0.");
+        let _ = writeln!(s, "_PyCapsule_IsValid_raw = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p");
+        let _ = writeln!(s, ")((\"PyCapsule_IsValid\", ctypes.pythonapi))");
+        let _ = writeln!(s, "_PyCapsule_GetPointer_raw = ctypes.PYFUNCTYPE(");
+        let _ = writeln!(s, "    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p");
+        let _ = writeln!(s, ")((\"PyCapsule_GetPointer\", ctypes.pythonapi))");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "# PyCapsule stores the raw const char * name without copying; pin both buffers.");
+        let _ = writeln!(s, "_DLPACK_NAME_BUF = ctypes.create_string_buffer(b\"dltensor\")");
+        let _ = writeln!(s, "_DLPACK_USED_BUF = ctypes.create_string_buffer(b\"used_dltensor\")");
+        let _ = writeln!(s, "_DLPACK_NAME_PTR = ctypes.cast(_DLPACK_NAME_BUF, ctypes.c_char_p)");
+        let _ = writeln!(s, "_DLPACK_USED_PTR = ctypes.cast(_DLPACK_USED_BUF, ctypes.c_char_p)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "def _invoke_dlpack_deleter(dlm_ptr: int) -> None:");
+        let _ = writeln!(s, "    if not dlm_ptr:");
+        let _ = writeln!(s, "        return");
+        let _ = writeln!(s, "    dlm = ctypes.cast(dlm_ptr, ctypes.POINTER(_DLManagedTensor)).contents");
+        let _ = writeln!(s, "    fn = dlm.deleter");
+        let _ = writeln!(s, "    if fn:");
+        let _ = writeln!(s, "        dlm.deleter = None");
+        let _ = writeln!(s, "        _DL_DELETER_T(fn)(dlm_ptr)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "def _make_dlpack_destructor():");
+        let _ = writeln!(s, "    _is_valid = _PyCapsule_IsValid_raw");
+        let _ = writeln!(s, "    _get_ptr = _PyCapsule_GetPointer_raw");
+        let _ = writeln!(s, "    _name_buf = _DLPACK_NAME_BUF");
+        let _ = writeln!(s, "    _used_buf = _DLPACK_USED_BUF");
+        let _ = writeln!(s, "    _name_ptr = _DLPACK_NAME_PTR");
+        let _ = writeln!(s, "    _cast = ctypes.cast");
+        let _ = writeln!(s, "    _ptr_t = ctypes.POINTER(_DLManagedTensor)");
+        let _ = writeln!(s, "    _del_t = _DL_DELETER_T");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _destructor(cap_ptr: int) -> None:");
+        let _ = writeln!(s, "        # Keep name buffers reachable across interpreter shutdown.");
+        let _ = writeln!(s, "        _ = (_name_buf, _used_buf)");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            if cap_ptr and _is_valid(cap_ptr, _name_ptr):");
+        let _ = writeln!(s, "                ptr = _get_ptr(cap_ptr, _name_ptr)");
+        let _ = writeln!(s, "                if ptr:");
+        let _ = writeln!(s, "                    dlm = _cast(ptr, _ptr_t).contents");
+        let _ = writeln!(s, "                    fn = dlm.deleter");
+        let _ = writeln!(s, "                    if fn:");
+        let _ = writeln!(s, "                        dlm.deleter = None");
+        let _ = writeln!(s, "                        _del_t(fn)(ptr)");
+        let _ = writeln!(s, "        except Exception:");
+        let _ = writeln!(s, "            pass");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    return _CAPSULE_DESTRUCTOR_T(_destructor)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "_DLPACK_CAPSULE_DESTRUCTOR = _make_dlpack_destructor()");
+        let _ = writeln!(s);
+    }
     let _ = writeln!(s, "def _load_library(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL:");
     let _ = writeln!(s, "    path = Path(lib_path) if lib_path is not None else Path(__file__).with_name({lib_filename:?})");
     let _ = writeln!(s, "    lib = ctypes.CDLL(str(path))");
@@ -393,12 +856,26 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "    lib.kt_ctx_abort_discard.restype = None");
     // Bound only when some export passes handles: a library without any
     // need not link the drop entry point.
-    let uses_handles = exports
-        .iter()
-        .any(|e| matches!(e.ret, AbiTy::OpaqueHandle(_)) || e.params.iter().any(|p| matches!(p.ty, AbiTy::OpaqueHandle(_))));
     if uses_handles {
         let _ = writeln!(s, "    lib.kt_handle_drop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
         let _ = writeln!(s, "    lib.kt_handle_drop.restype = ctypes.c_int32");
+    }
+    if uses_tensors {
+        let _ = writeln!(s, "    lib.{pfx}_tensor_from_dlpack.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_from_dlpack.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_to_dlpack.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_to_dlpack.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_meta.argtypes = [");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint16),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint32),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_int64),");
+        let _ = writeln!(s, "        ctypes.c_uint32,");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_meta.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_drop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
+        let _ = writeln!(s, "    lib.{pfx}_tensor_drop.restype = None");
     }
     for ex in exports {
         let sym = c_ident(&ex.c_symbol);
@@ -471,6 +948,77 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        state = \"closed\" if self._ptr is None else hex(self._ptr)");
     let _ = writeln!(s, "        return f\"KerHandle({{self._kind}}, {{state}})\"");
     let _ = writeln!(s);
+    if uses_tensors {
+        let _ = writeln!(s, "class KerTensor(KerHandle):");
+        let _ = writeln!(s, "    \"\"\"An immutable Ker CPU tensor owned by one KerContext, supporting safe DLPack v1.0 interop.\"\"\"");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    __slots__ = ()");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __init__(self, owner: \"KerContext\", ptr: int) -> None:");
+        let _ = writeln!(s, "        super().__init__(owner, ptr, \"Tensor\")");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _raw_tensor_for(self, ctx: \"KerContext\") -> int:");
+        let _ = writeln!(s, "        if self._ptr is None:");
+        let _ = writeln!(s, "            raise KerError(\"KerTensor is closed\")");
+        let _ = writeln!(s, "        if self._owner is not ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerTensor belongs to another KerContext\")");
+        let _ = writeln!(s, "        return self._ptr");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def dtype_code(self) -> int:");
+        let _ = writeln!(s, "        dt, _ = self._owner._tensor_meta(self)");
+        let _ = writeln!(s, "        return dt");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def dtype(self) -> str:");
+        let _ = writeln!(s, "        dt, _ = self._owner._tensor_meta(self)");
+        let _ = writeln!(s, "        return _DTYPE_NAMES.get(dt, f\"unknown({{dt}})\")");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def shape(self) -> Tuple[int, ...]:");
+        let _ = writeln!(s, "        _, dims = self._owner._tensor_meta(self)");
+        let _ = writeln!(s, "        return dims");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def ndim(self) -> int:");
+        let _ = writeln!(s, "        return len(self.shape)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __dlpack_device__(self) -> Tuple[int, int]:");
+        let _ = writeln!(s, "        return (K_DL_CPU, 0)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __dlpack__(");
+        let _ = writeln!(s, "        self,");
+        let _ = writeln!(s, "        stream: Optional[int] = None,");
+        let _ = writeln!(s, "        *,");
+        let _ = writeln!(s, "        max_version: Optional[Tuple[int, int]] = None,");
+        let _ = writeln!(s, "        dl_device: Optional[Tuple[int, int]] = None,");
+        let _ = writeln!(s, "        copy: Optional[bool] = None,");
+        let _ = writeln!(s, "    ) -> object:");
+        let _ = writeln!(s, "        _ = (stream, max_version, copy)");
+        let _ = writeln!(s, "        if dl_device is not None and tuple(dl_device) != (K_DL_CPU, 0):");
+        let _ = writeln!(s, "            raise BufferError(\"KerTensor only supports CPU device (1, 0)\")");
+        let _ = writeln!(s, "        return self._owner.tensor_to_dlpack(self)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def close(self) -> None:");
+        let _ = writeln!(s, "        ptr, self._ptr = self._ptr, None");
+        let _ = writeln!(s, "        owner = self._owner");
+        let _ = writeln!(s, "        if ptr is None or owner is None:");
+        let _ = writeln!(s, "            return");
+        let _ = writeln!(s, "        owner._release_tensor(ptr)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __enter__(self) -> \"KerTensor\":");
+        let _ = writeln!(s, "        return self");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __repr__(self) -> str:");
+        let _ = writeln!(s, "        if self._ptr is None:");
+        let _ = writeln!(s, "            return \"KerTensor(closed)\"");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            dt, dims = self._owner._tensor_meta(self)");
+        let _ = writeln!(s, "            return f\"KerTensor(dtype={{_DTYPE_NAMES.get(dt, dt)}}, shape={{dims}})\"");
+        let _ = writeln!(s, "        except Exception:");
+        let _ = writeln!(s, "            return f\"KerTensor({{hex(self._ptr)}})\"");
+        let _ = writeln!(s);
+    }
     let _ = writeln!(s, "class KerContext:");
     let _ = writeln!(s, "    \"\"\"Isolated Ker execution context (each instance owns its own heap and error state).\"\"\"");
     let _ = writeln!(s);
@@ -508,6 +1056,90 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        self._handles.add(h)");
     let _ = writeln!(s, "        return h");
     let _ = writeln!(s);
+    if uses_tensors {
+        let _ = writeln!(s, "    def _release_tensor(self, ptr: int) -> None:");
+        let _ = writeln!(s, "        if not self._ctx or self._lib.kt_ctx_poisoned(self._ctx):");
+        let _ = writeln!(s, "            return  # a trapped or closed context already freed its heap");
+        let _ = writeln!(s, "        self._lib.{pfx}_tensor_drop(self._ctx, ptr)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _wrap_tensor(self, ptr: Optional[int]) -> KerTensor:");
+        let _ = writeln!(s, "        if not ptr:");
+        let _ = writeln!(s, "            raise KerError(\"Ker export returned a NULL tensor handle\")");
+        let _ = writeln!(s, "        t = KerTensor(self, ptr)");
+        let _ = writeln!(s, "        self._handles.add(t)");
+        let _ = writeln!(s, "        return t");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _tensor_meta(self, tensor: Union[KerTensor, KerHandle]) -> Tuple[int, Tuple[int, ...]]:");
+        let _ = writeln!(s, "        if not self._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerContext is closed\")");
+        let _ = writeln!(s, "        if isinstance(tensor, KerTensor):");
+        let _ = writeln!(s, "            ptr = tensor._raw_tensor_for(self)");
+        let _ = writeln!(s, "        elif isinstance(tensor, KerHandle):");
+        let _ = writeln!(s, "            ptr = tensor._raw_for(self, \"Tensor\")");
+        let _ = writeln!(s, "        else:");
+        let _ = writeln!(s, "            raise TypeError(\"expected a KerTensor or Tensor KerHandle, not \" + type(tensor).__name__)");
+        let _ = writeln!(s, "        dtype = ctypes.c_uint16(0)");
+        let _ = writeln!(s, "        ndim = ctypes.c_uint32(0)");
+        let _ = writeln!(s, "        shape_buf = (ctypes.c_int64 * KT_TENSOR_MAX_NDIM)()");
+        let _ = writeln!(s, "        status = self._lib.{pfx}_tensor_meta(");
+        let _ = writeln!(s, "            self._ctx, ptr, ctypes.byref(dtype), ctypes.byref(ndim), shape_buf, KT_TENSOR_MAX_NDIM");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._check_status(status)");
+        let _ = writeln!(s, "        return int(dtype.value), tuple(int(shape_buf[i]) for i in range(int(ndim.value)))");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def tensor_from_dlpack(self, obj: object) -> KerTensor:");
+        let _ = writeln!(s, "        \"\"\"Copy-import a DLPack v1.0 producer (or 'dltensor' PyCapsule) into this KerContext.\"\"\"");
+        let _ = writeln!(s, "        if not self._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerContext is closed\")");
+        let _ = writeln!(s, "        cap = obj.__dlpack__() if hasattr(obj, \"__dlpack__\") else obj");
+        let _ = writeln!(s, "        if not _PyCapsule_IsValid_obj(cap, _DLPACK_NAME_PTR):");
+        let _ = writeln!(s, "            if _PyCapsule_IsValid_obj(cap, _DLPACK_USED_PTR):");
+        let _ = writeln!(s, "                raise KerError(\"DLPack capsule has already been consumed ('used_dltensor')\")");
+        let _ = writeln!(s, "            raise KerError(\"expected a valid 'dltensor' PyCapsule from __dlpack__()\")");
+        let _ = writeln!(s, "        dlm_ptr = _PyCapsule_GetPointer_obj(cap, _DLPACK_NAME_PTR)");
+        let _ = writeln!(s, "        if not dlm_ptr:");
+        let _ = writeln!(s, "            raise KerError(\"DLPack capsule contains NULL DLManagedTensor pointer\")");
+        let _ = writeln!(s, "        if _PyCapsule_SetName_obj(cap, _DLPACK_USED_PTR) != 0:");
+        let _ = writeln!(s, "            raise KerError(\"failed to mark DLPack capsule as 'used_dltensor'\")");
+        let _ = writeln!(s, "        out_h = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "        status = self._lib.{pfx}_tensor_from_dlpack(self._ctx, dlm_ptr, ctypes.byref(out_h))");
+        let _ = writeln!(s, "        self._check_status(status)");
+        let _ = writeln!(s, "        return self._wrap_tensor(out_h.value)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def tensor_to_dlpack(self, tensor: Union[KerTensor, KerHandle]) -> object:");
+        let _ = writeln!(s, "        \"\"\"Export a KerTensor (or Tensor KerHandle) as a slab-decoupled 'dltensor' PyCapsule.\"\"\"");
+        let _ = writeln!(s, "        if not self._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerContext is closed\")");
+        let _ = writeln!(s, "        if isinstance(tensor, KerTensor):");
+        let _ = writeln!(s, "            ptr = tensor._raw_tensor_for(self)");
+        let _ = writeln!(s, "        elif isinstance(tensor, KerHandle):");
+        let _ = writeln!(s, "            ptr = tensor._raw_for(self, \"Tensor\")");
+        let _ = writeln!(s, "        else:");
+        let _ = writeln!(s, "            raise TypeError(\"expected a KerTensor or Tensor KerHandle, not \" + type(tensor).__name__)");
+        let _ = writeln!(s, "        out_dlm = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "        status = self._lib.{pfx}_tensor_to_dlpack(self._ctx, ptr, ctypes.byref(out_dlm))");
+        let _ = writeln!(s, "        self._check_status(status)");
+        let _ = writeln!(s, "        dlm_ptr = out_dlm.value");
+        let _ = writeln!(s, "        if not dlm_ptr:");
+        let _ = writeln!(s, "            raise KerError(\"Ker tensor_to_dlpack returned NULL\")");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            return _PyCapsule_New(dlm_ptr, _DLPACK_NAME_PTR, _DLPACK_CAPSULE_DESTRUCTOR)");
+        let _ = writeln!(s, "        except BaseException:");
+        let _ = writeln!(s, "            _invoke_dlpack_deleter(dlm_ptr)");
+        let _ = writeln!(s, "            raise");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def take_tensor(self, handle: KerHandle) -> KerTensor:");
+        let _ = writeln!(s, "        \"\"\"Transfer ownership of a Tensor KerHandle into a KerTensor with zero copies.\"\"\"");
+        let _ = writeln!(s, "        if isinstance(handle, KerTensor):");
+        let _ = writeln!(s, "            handle._raw_tensor_for(self)");
+        let _ = writeln!(s, "            return handle");
+        let _ = writeln!(s, "        if not isinstance(handle, KerHandle):");
+        let _ = writeln!(s, "            raise TypeError(\"handle must be a KerHandle, not \" + type(handle).__name__)");
+        let _ = writeln!(s, "        ptr = handle._raw_for(self, \"Tensor\")");
+        let _ = writeln!(s, "        handle._ptr = None");
+        let _ = writeln!(s, "        return self._wrap_tensor(ptr)");
+        let _ = writeln!(s);
+    }
     let _ = writeln!(s, "    def __del__(self) -> None:");
     let _ = writeln!(s, "        self.close()");
     let _ = writeln!(s);
@@ -528,6 +1160,8 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        msg = ctypes.c_char_p(None)");
     let _ = writeln!(s, "        self._lib.kt_ctx_error(self._ctx, ctypes.byref(code), ctypes.byref(span), ctypes.byref(msg))");
     let _ = writeln!(s, "        text = msg.value.decode(\"utf-8\", \"replace\") if msg.value else \"trap\"");
+    let _ = writeln!(s, "        if status == KT_STATUS_INVALID:");
+    let _ = writeln!(s, "            raise KerError(text)");
     let _ = writeln!(s, "        raise KerTrapError(int(code.value), int(span.value), text)");
     let _ = writeln!(s);
     for ex in exports {
@@ -556,6 +1190,15 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
                     let _ = writeln!(s, "        if not isinstance({pn}, KerHandle):");
                     let _ = writeln!(s, "            raise TypeError(\"{pn} must be a KerHandle, not \" + type({pn}).__name__)");
                     let _ = writeln!(s, "        _arg_{pn} = ctypes.c_void_p({pn}._raw_for(self, {kind:?}))");
+                    call_args.push(format!("_arg_{pn}"));
+                }
+                AbiTy::Tensor => {
+                    let _ = writeln!(s, "        if isinstance({pn}, KerTensor):");
+                    let _ = writeln!(s, "            _arg_{pn} = ctypes.c_void_p({pn}._raw_tensor_for(self))");
+                    let _ = writeln!(s, "        elif isinstance({pn}, KerHandle) and {pn}.kind == \"Tensor\":");
+                    let _ = writeln!(s, "            _arg_{pn} = ctypes.c_void_p({pn}._raw_for(self, \"Tensor\"))");
+                    let _ = writeln!(s, "        else:");
+                    let _ = writeln!(s, "            raise TypeError(\"{pn} must be a KerTensor, not \" + type({pn}).__name__)");
                     call_args.push(format!("_arg_{pn}"));
                 }
                 AbiTy::Bool => {
@@ -614,6 +1257,9 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
             }
             AbiTy::OpaqueHandle(kind) => {
                 let _ = writeln!(s, "        return self._wrap(_out.value, {kind:?})");
+            }
+            AbiTy::Tensor => {
+                let _ = writeln!(s, "        return self._wrap_tensor(_out.value)");
             }
             AbiTy::BytesView => {
                 let _ = writeln!(s, "        return ctypes.string_at(_out.data, _out.len)");
@@ -827,5 +1473,86 @@ print("PYTHON_BINDGEN_OK")
             }],
         );
         assert!(hdr.contains("int32_t kt_export_f(KtCtx *ctx, uint32_t c, int16_t *out);"), "{hdr}");
+        assert!(!hdr.contains("KER_DLPACK_ABI_DEFINED"), "non-tensor module should omit DLPack decls");
+    }
+
+    #[test]
+    fn dlpack_c_header_shim_and_python_wrapper_emit_cleanly() {
+        let exports = vec![
+            ExportSig {
+                name: "tensor_sum".into(),
+                c_symbol: "kt_export_tensor_sum".into(),
+                params: vec![ExportParam { name: "t".into(), ty: AbiTy::Tensor }],
+                ret: AbiTy::F64,
+                doc: Some("Strict f64 reduction over a tensor.".into()),
+            },
+            ExportSig {
+                name: "tensor_matmul".into(),
+                c_symbol: "kt_export_tensor_matmul".into(),
+                params: vec![
+                    ExportParam { name: "a".into(), ty: AbiTy::Tensor },
+                    ExportParam { name: "b".into(), ty: AbiTy::Tensor },
+                ],
+                ret: AbiTy::Tensor,
+                doc: Some("2D matrix multiplication.".into()),
+            },
+            ExportSig {
+                name: "step_weights".into(),
+                c_symbol: "kt_export_step_weights".into(),
+                params: vec![
+                    ExportParam { name: "weights".into(), ty: AbiTy::OpaqueHandle("Tensor".into()) },
+                    ExportParam { name: "x".into(), ty: AbiTy::Tensor },
+                ],
+                ret: AbiTy::OpaqueHandle("Tensor".into()),
+                doc: None,
+            },
+        ];
+
+        let header = emit_c_header("ker_ml", "sha256:dlpack08", &exports);
+        assert!(!header.contains("KtHeader"), "KtHeader must remain opaque across FFI!");
+        assert!(header.contains("#ifndef KER_DLPACK_ABI_DEFINED"), "{header}");
+        assert!(header.contains("typedef struct DLManagedTensor"), "{header}");
+        assert!(header.contains("typedef KtOpaqueHandle *KtHandle;"), "{header}");
+        assert!(header.contains("int32_t ker_ml_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle);"), "{header}");
+        assert!(header.contains("int32_t ker_ml_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);"), "{header}");
+        assert!(header.contains("int32_t ker_ml_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);"), "{header}");
+        assert!(header.contains("void ker_ml_tensor_drop(KtCtx *ctx, KtHandle h);"), "{header}");
+        assert!(header.contains("int32_t kt_export_tensor_sum(KtCtx *ctx, KtHandle t, double *out);"), "{header}");
+        assert!(header.contains("int32_t kt_export_tensor_matmul(KtCtx *ctx, KtHandle a, KtHandle b, KtHandle *out);"), "{header}");
+
+        let shim = emit_dlpack_c_shim("ker_ml");
+        assert!(shim.contains("kt_tensor_try_from_dlpack_copy(c, f->src, 1, &f->err)"), "{shim}");
+        assert!(shim.contains("kt_tensor_to_dlpack(c, (const KtTensor *)(const void *)hdr)"), "{shim}");
+        assert!(shim.contains("kt_ctx_run(ctx, ker_ml_from_dlpack_thunk, &frame)"), "{shim}");
+        assert!(shim.contains("void ker_ml_tensor_drop(KtCtx *ctx, KtHandle h)"), "{shim}");
+
+        let py = emit_python_wrapper("ker_ml", "libker_ml.so", "sha256:dlpack08", &exports);
+        assert!(py.contains("class KerTensor(KerHandle):"), "{py}");
+        assert!(py.contains("def tensor_from_dlpack("), "{py}");
+        assert!(py.contains("def __dlpack__("), "{py}");
+        assert!(py.contains("def __dlpack_device__("), "{py}");
+        assert!(py.contains("lib.ker_ml_tensor_from_dlpack.argtypes"), "{py}");
+        assert!(py.contains("lib.kt_handle_drop.argtypes"), "{py}");
+        assert!(py.contains("PyCapsule_New"), "{py}");
+        assert!(py.contains("PyCapsule_SetName"), "{py}");
+
+        // Syntax-check generated Python with python3 ast.parse (zero external deps).
+        let check = Command::new("python3")
+            .args(["-c", "import ast, sys; ast.parse(sys.stdin.read()); print('PY_AST_OK')"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                child.stdin.take().unwrap().write_all(py.as_bytes())?;
+                child.wait_with_output()
+            })
+            .expect("python3 ast.parse");
+        assert!(
+            check.status.success() && String::from_utf8_lossy(&check.stdout).contains("PY_AST_OK"),
+            "generated Python failed ast.parse:\n{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
 }
