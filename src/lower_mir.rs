@@ -355,6 +355,7 @@ impl<'p> Lx<'p> {
             IrType::Float => self.t_prim("Float"),
             IrType::Bool => self.t_prim("Bool"),
             IrType::Cap(e) if self.is_dir_effect(*e) => self.t_prim("Dir"),
+            IrType::Tensor(..) => self.t_prim("Tensor"),
             IrType::Unit | IrType::Cap(_) => self.t_unit(),
             IrType::I8 => self.t_prim("I8"),
             IrType::I16 => self.t_prim("I16"),
@@ -556,6 +557,7 @@ impl<'p> Lx<'p> {
             IrType::Int => Class::I64,
             IrType::Float => Class::F64,
             IrType::Cap(e) if self.is_dir_effect(*e) => Class::Ref,
+            IrType::Tensor(..) => Class::Ref,
             IrType::Unit | IrType::Cap(_) => Class::Unit,
             IrType::Bool => Class::Bool,
             IrType::I8 => Class::Sized(lir::ScalarKind::I8),
@@ -4168,6 +4170,9 @@ impl<'p> Lx<'p> {
             }};
         }
         let r = match op {
+            B::Tensor(_) | B::FloatSameBits | B::AdGrad | B::AdValueAndGrad | B::AdJvp | B::AdVjp | B::AdStopGradient => {
+                return self.tensor_builtin(sc, op, vals, vty);
+            }
             B::IntAdd | B::IntSub | B::IntMul => {
                 let n = match op {
                     B::IntAdd => "add_i64",
@@ -4703,6 +4708,18 @@ impl<'p> Lx<'p> {
             }
             Class::Sized(k) => self.rt(RtOp::Cmp(lir_cmp(c), k), bt, vec![x, y], sp),
             Class::F32 => self.rt(RtOp::Cmp(lir_cmp(c), lir::ScalarKind::F32), bt, vec![x, y], sp),
+            _ if matches!(t, IrType::Tensor(..)) => match c {
+                ir::CmpOp::Eq => self.rt(RtOp::Tensor(lir::TRt::Eq), bt, vec![x, y], sp),
+                ir::CmpOp::Ne => {
+                    let e = self.rt(RtOp::Tensor(lir::TRt::Eq), bt, vec![x, y], sp);
+                    self.prim("not", bt, vec![e], sp)
+                }
+                _ => {
+                    let r = self.rt(RtOp::Tensor(lir::TRt::Cmp), it, vec![x, y], sp);
+                    let zero = self.int(0, sp);
+                    self.prim(&cmp_prim(c, "i64"), bt, vec![r, zero], sp)
+                }
+            },
             _ if *t == IrType::String => match c {
                 ir::CmpOp::Eq => self.rt(RtOp::StrEq, bt, vec![x, y], sp),
                 ir::CmpOp::Ne => {
@@ -4731,6 +4748,12 @@ impl<'p> Lx<'p> {
         let mt = self.tyx(sc, t)?;
         let it = self.t_prim("Int");
         let bt = self.t_prim("Bool");
+        if matches!(t, IrType::Tensor(..)) {
+            // Law Zero total order: -1 / 0 / 1 (0 iff equal, as `Helper::Eq` reports).
+            let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
+            let _ = (bt, eq_only);
+            return Ok(self.rt(RtOp::Tensor(lir::TRt::Cmp), it, vec![x, y], sp));
+        }
         let simple = !matches!(self.class(t), Class::Pod | Class::Ref | Class::Val) || *t == IrType::String;
         if !simple {
             let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
@@ -4771,6 +4794,7 @@ impl<'p> Lx<'p> {
             IrType::String => self.rt(RtOp::ShowStr, st, vec![x], sp),
             IrType::U64 => self.rt(RtOp::ShowU64, st, vec![x], sp),
             IrType::F32 => self.rt(RtOp::ShowF32, st, vec![x], sp),
+            IrType::Tensor(..) => self.rt(RtOp::Tensor(lir::TRt::Show), st, vec![x], sp),
             IrType::Char => self.rt(RtOp::ShowChar, st, vec![x], sp),
             IrType::Bool => {
                 let (a, b) = (self.str_lit("true", sp), self.str_lit("false", sp));
@@ -5765,5 +5789,280 @@ impl<'p> Lx<'p> {
         let vs = self.rt(vo, at_v, vec![dv], sp);
         let es = self.coll_entries(sc, c, ks, Some(vs), None)?;
         Ok(self.let_(l, d, es, sp))
+    }
+}
+
+// ---- v0.8 tensors ---------------------------------------------------------
+/// `KT_DTYPE_*` code of a tensor dtype.
+fn kt_dtype(d: crate::tensor::DType) -> u16 {
+    use crate::tensor::DType as D;
+    match d {
+        D::F64 => 1,
+        D::I64 => 4,
+        D::F32 => 6,
+        D::BF16 => 7,
+        D::F16 => 8,
+        D::I32 => 9,
+        D::Bool => 10,
+    }
+}
+
+/// The IR type of a tensor element (`BF16`/`F16` elements are `F32` values).
+fn elem_ir(d: crate::tensor::DType) -> IrType {
+    use crate::tensor::DType as D;
+    match d {
+        D::F64 => IrType::Float,
+        D::F32 | D::BF16 | D::F16 => IrType::F32,
+        D::I64 => IrType::Int,
+        D::I32 => IrType::I32,
+        D::Bool => IrType::Bool,
+    }
+}
+
+/// How the C glue passes an element: `double`, `int64_t` or a boolean.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlueKind {
+    F,
+    I,
+    B,
+}
+
+fn glue_kind(d: crate::tensor::DType) -> GlueKind {
+    use crate::tensor::DType as D;
+    match d {
+        D::F64 | D::F32 | D::BF16 | D::F16 => GlueKind::F,
+        D::I64 | D::I32 => GlueKind::I,
+        D::Bool => GlueKind::B,
+    }
+}
+
+impl<'p> Lx<'p> {
+    fn tensor_dtype(&self, sc: &Scope, t: &IrType) -> R<crate::tensor::DType> {
+        match t {
+            IrType::Tensor(d, _) => Ok(*d),
+            _ => Err(self.uns(sc, format!("native code cannot use a value of type `{}` as a tensor", self.type_name(t)))),
+        }
+    }
+
+    fn glue_ty(&mut self, k: GlueKind) -> T {
+        match k {
+            GlueKind::F => self.t_prim("Float"),
+            GlueKind::I => self.t_prim("Int"),
+            GlueKind::B => self.t_prim("Bool"),
+        }
+    }
+
+    /// An element value as the glue's `double` / `int64_t` / boolean.
+    fn to_glue(&mut self, sc: &Scope, e: E, t: &IrType) -> R<E> {
+        let sp = sc.sp;
+        Ok(match self.class(t) {
+            Class::F32 => {
+                let ft = self.t_prim("Float");
+                self.rt(RtOp::Num(lir::NumOp::ToF64, lir::ScalarKind::F32), ft, vec![e], sp)
+            }
+            Class::Sized(k) => {
+                let it = self.t_prim("Int");
+                self.rt(RtOp::Num(lir::NumOp::ToI64, k), it, vec![e], sp)
+            }
+            Class::F64 | Class::I64 | Class::Bool => e,
+            _ => return Err(self.uns(sc, format!("native code cannot use a value of type `{}` as a tensor element", self.type_name(t)))),
+        })
+    }
+
+    /// A glue result as an element of dtype `d` (exact: the glue already
+    /// rounded it to `d`).
+    fn from_glue(&mut self, e: E, d: crate::tensor::DType, sp: SpanId) -> E {
+        use crate::tensor::DType as D;
+        match d {
+            D::F32 | D::BF16 | D::F16 => {
+                let t = self.t_prim("F32");
+                self.rt(RtOp::Num(lir::NumOp::FromF64, lir::ScalarKind::F32), t, vec![e], sp)
+            }
+            D::I32 => {
+                let t = self.t_prim("I32");
+                self.rt(RtOp::Num(lir::NumOp::FromI64, lir::ScalarKind::I32), t, vec![e], sp)
+            }
+            _ => e,
+        }
+    }
+
+    /// `if numel(t) > 0 { Some(op(t)) } else { None }`.
+    fn tensor_option(&mut self, sc: &Scope, t0: E, k: lir::TRt, gk: GlueKind, d: Option<crate::tensor::DType>, el: IrType) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let ot = self.std_ty(sc, "Option", vec![el])?;
+        let omt = self.tyx(sc, &ot)?;
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        let mut lets = Vec::new();
+        let (tl, tmt) = self.tmp(&mut lets, t0);
+        let tv = self.var(tl, tmt, sp);
+        let n = self.rt(RtOp::Tensor(lir::TRt::Numel), it, vec![tv], sp);
+        let zero = self.int(0, sp);
+        let cond = self.prim("gt_i64", bt, vec![n, zero], sp);
+        let tv = self.var(tl, tmt, sp);
+        let gt = self.glue_ty(gk);
+        let g = self.rt(RtOp::Tensor(k), gt, vec![tv], sp);
+        let v = match d {
+            Some(d) => self.from_glue(g, d, sp),
+            None => g,
+        };
+        let none = self.ctor_sym(&ot, 0).map_err(|m| self.uns(sc, m))?;
+        let some = self.ctor_sym(&ot, 1).map_err(|m| self.uns(sc, m))?;
+        let s = self.mk(omt, M::Construct(some, vec![v]), sp);
+        let nn = self.mk(omt, M::Construct(none, vec![]), sp);
+        let body = self.if_(cond, s, nn, sp);
+        Ok((self.wrap_lets(lets, body, sp), ot))
+    }
+
+    /// A `std::tensor` primitive, `float::same_bits` or `ad::stop_gradient`.
+    /// Tensor operands are refcounted `KtTensor`s; elementwise ops consume
+    /// theirs (Perceus FBIP reuse in the runtime).
+    fn tensor_builtin(&mut self, sc: &mut Scope, op: ir::BuiltinOp, vals: Vec<(E, IrType)>, vty: &IrType) -> R<(E, IrType)> {
+        use crate::tensor::DType as D;
+        use ir::TensorOp as O;
+        use lir::TRt;
+        let sp = sc.sp;
+        let tt = self.t_prim("Tensor");
+        let it = self.t_prim("Int");
+        let bt = self.t_prim("Bool");
+        let ev: Vec<E> = vals.iter().map(|v| v.0).collect();
+        let top = match op {
+            ir::BuiltinOp::Tensor(t) => t,
+            ir::BuiltinOp::FloatSameBits => {
+                let mut xs = Vec::new();
+                for (e, t) in &vals {
+                    xs.push(self.coerce(sc, *e, t, &IrType::Float)?);
+                }
+                return Ok((self.rt(RtOp::Tensor(TRt::SameBits), bt, xs, sp), IrType::Bool));
+            }
+            ir::BuiltinOp::AdStopGradient => return Ok(vals[0].clone()),
+            _ => return Err(self.uns(sc, format!("native code does not support `{}` outside a differentiated function", op.name()))),
+        };
+        let out = |me: &mut Self, k: TRt, args: Vec<E>| me.rt(RtOp::Tensor(k), tt, args, sp);
+        let ai_t = IrType::Array(Box::new(IrType::Int));
+        Ok(match top {
+            O::FromArray(d) => {
+                let (_, ak) = self.arr_ops(sc, &vals[0].1)?;
+                let k = match ak {
+                    ArrKind::F64 => TRt::FromArrayF(kt_dtype(d)),
+                    ArrKind::I64 => TRt::FromArrayI(kt_dtype(d)),
+                    ArrKind::Val => TRt::FromArrayV(kt_dtype(d)),
+                };
+                (out(self, k, ev), vty.clone())
+            }
+            O::ToArray => {
+                let d = self.tensor_dtype(sc, &vals[0].1)?;
+                let el = elem_ir(d);
+                let at = IrType::Array(Box::new(el.clone()));
+                let mt = self.tyx(sc, &at)?;
+                let k = match self.arr_kind(&el) {
+                    ArrKind::F64 => TRt::ToArrayF,
+                    ArrKind::I64 => TRt::ToArrayI,
+                    ArrKind::Val => TRt::ToArrayV,
+                };
+                (self.rt(RtOp::Tensor(k), mt, ev, sp), at)
+            }
+            O::Full(d) | O::FromScalar(d) => {
+                let v = self.to_glue(sc, ev[0], &vals[0].1)?;
+                let dims = if matches!(top, O::Full(_)) {
+                    ev[1]
+                } else {
+                    let mt = self.tyx(sc, &ai_t)?;
+                    self.rt(RtOp::ArrayNewI64, mt, vec![], sp)
+                };
+                let k = match glue_kind(d) {
+                    GlueKind::F => TRt::FullF(kt_dtype(d)),
+                    GlueKind::I => TRt::FullI(kt_dtype(d)),
+                    GlueKind::B => TRt::FullB,
+                };
+                (out(self, k, vec![v, dims]), vty.clone())
+            }
+            O::Shape => {
+                let mt = self.tyx(sc, &ai_t)?;
+                (self.rt(RtOp::Tensor(TRt::Shape), mt, ev, sp), ai_t)
+            }
+            O::Dim => (self.rt(RtOp::Tensor(TRt::Dim), it, ev, sp), IrType::Int),
+            O::Numel => (self.rt(RtOp::Tensor(TRt::Numel), it, ev, sp), IrType::Int),
+            O::Get(_) | O::ToScalar | O::Dot | O::SumStrict | O::ReduceSum => {
+                let d = self.tensor_dtype(sc, &vals[0].1)?;
+                let gk = glue_kind(d);
+                let k = match (top, gk) {
+                    (O::Get(r), _) if r > 4 => return Err(self.uns(sc, "native code indexes tensors of rank at most 4")),
+                    (O::Get(r), GlueKind::F) => TRt::GetF(r),
+                    (O::Get(r), GlueKind::I) => TRt::GetI(r),
+                    (O::Get(r), GlueKind::B) => TRt::GetB(r),
+                    (O::ToScalar, GlueKind::F) => TRt::ItemF,
+                    (O::ToScalar, GlueKind::I) => TRt::ItemI,
+                    (O::ToScalar, GlueKind::B) => TRt::ItemB,
+                    (O::Dot, GlueKind::F) => TRt::DotF,
+                    (O::Dot, GlueKind::I) => TRt::DotI,
+                    (O::SumStrict, GlueKind::F) => TRt::SumF(true),
+                    (O::ReduceSum, GlueKind::F) => TRt::SumF(false),
+                    (O::SumStrict | O::ReduceSum, GlueKind::I) => TRt::SumI,
+                    _ => return Err(self.uns(sc, format!("native code does not support `{}` on Bool tensors", op.name()))),
+                };
+                let gt = self.glue_ty(gk);
+                let g = self.rt(RtOp::Tensor(k), gt, ev, sp);
+                (self.from_glue(g, d, sp), elem_ir(d))
+            }
+            O::MaxOpt | O::ArgmaxOpt | O::MeanOpt => {
+                let d = self.tensor_dtype(sc, &vals[0].1)?;
+                let gk = glue_kind(d);
+                match (top, gk) {
+                    (O::ArgmaxOpt, GlueKind::F | GlueKind::I) => self.tensor_option(sc, ev[0], TRt::Argmax, GlueKind::I, None, IrType::Int)?,
+                    (O::MaxOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MaxF, gk, Some(d), elem_ir(d))?,
+                    (O::MaxOpt, GlueKind::I) => self.tensor_option(sc, ev[0], TRt::MaxI, gk, Some(d), elem_ir(d))?,
+                    (O::MeanOpt, GlueKind::F) => self.tensor_option(sc, ev[0], TRt::MeanF, gk, Some(d), elem_ir(d))?,
+                    _ => return Err(self.uns(sc, format!("native code does not support `{}` on {} tensors", op.name(), d))),
+                }
+            }
+            O::Cast(d) => (out(self, TRt::Cast(kt_dtype(d)), ev), vty.clone()),
+            O::Scale => {
+                let d = self.tensor_dtype(sc, &vals[1].1)?;
+                let v = self.to_glue(sc, ev[0], &vals[0].1)?;
+                let mt = self.tyx(sc, &ai_t)?;
+                let dims = self.rt(RtOp::ArrayNewI64, mt, vec![], sp);
+                let k = match glue_kind(d) {
+                    GlueKind::F => TRt::FullF(kt_dtype(d)),
+                    GlueKind::I => TRt::FullI(kt_dtype(d)),
+                    GlueKind::B => return Err(self.uns(sc, "native code cannot scale a Bool tensor")),
+                };
+                let s = out(self, k, vec![v, dims]);
+                (out(self, TRt::Binary(crate::tensor::ad::BinaryOp::Mul as u8), vec![s, ev[1]]), vty.clone())
+            }
+            O::LayerNorm => {
+                let eps = self.to_glue(sc, ev[3], &vals[3].1)?;
+                (out(self, TRt::LayerNorm, vec![ev[0], ev[1], ev[2], eps]), vty.clone())
+            }
+            _ => {
+                let k = match top {
+                    O::Reshape => TRt::Reshape,
+                    O::Permute => TRt::Permute,
+                    O::BroadcastTo => TRt::Broadcast,
+                    O::UnbroadcastTo => TRt::Unbroadcast,
+                    O::Concat => TRt::Concat,
+                    O::Slice => TRt::Slice,
+                    O::Pad => TRt::Pad,
+                    O::Gather => TRt::Gather,
+                    O::ScatterAdd => TRt::ScatterNew,
+                    O::ScatterAddInto => TRt::ScatterInto,
+                    O::Select => TRt::Select,
+                    O::Unary(u) => TRt::Unary(u as u8),
+                    O::Binary(b) => TRt::Binary(b as u8),
+                    O::Compare(c) => TRt::Compare(c as u8),
+                    O::Softmax => TRt::Softmax,
+                    O::MatMul => TRt::MatMul,
+                    O::Bmm => TRt::Bmm,
+                    O::DotGeneral => TRt::DotGeneral,
+                    O::Conv2d => TRt::Conv2d,
+                    O::Conv2dBackInput => TRt::Conv2dBackInput,
+                    O::Conv2dBackWeight => TRt::Conv2dBackWeight,
+                    O::SumAxes(s) => TRt::SumAxes(s),
+                    _ => return Err(self.internal(sc.src, sc.span, format!("native lowering: unhandled tensor op {top:?}"))),
+                };
+                let _ = D::F64;
+                (out(self, k, ev), vty.clone())
+            }
+        })
     }
 }

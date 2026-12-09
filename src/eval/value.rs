@@ -43,6 +43,11 @@ pub enum Value<'p> {
     /// Text a hand-written `Show` impl produced for a value nested inside
     /// the one being shown (printed as is).
     Shown(Rc<str>),
+    /// v0.8: a pure value tensor (`Tensor[T, Shape]`).
+    Tensor(Rc<crate::tensor::TensorVal>),
+    /// v0.8: a value under compile-time AD tracing (a node of the graph
+    /// being recorded); never reaches a running program.
+    Traced(crate::tensor::NodeId),
 }
 
 /// Whether dropping `v` would recurse into a nested value only it owns.
@@ -185,6 +190,7 @@ fn compare_at(a: &Value, b: &Value, total: bool, depth: usize) -> Result<Option<
             (Value::U64(x), Value::U64(y)) => return Ok(Some(x.cmp(y))),
             (Value::F32(x), Value::F32(y)) => return Ok(Some(numpy_cmp(*x as f64, *y as f64))),
             (Value::Bool(x), Value::Bool(y)) => return Ok(Some(x.cmp(y))),
+            (Value::Tensor(x), Value::Tensor(y)) => return Ok(Some(x.as_ref().cmp(y.as_ref()))),
             (Value::Unit, Value::Unit) => return Ok(Some(Ordering::Equal)),
             (Value::Str(x), Value::Str(y)) => return Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
             (Value::Tuple(xs), Value::Tuple(ys)) => return compare_seq(xs, ys, total, depth),
@@ -345,6 +351,43 @@ fn key_cmp_at(a: &Value, b: &Value, depth: usize) -> Result<Ordering, TooDeep> {
     }
 }
 
+/// v0.8 `Show` for a tensor: `tensor(x)` at rank 0, otherwise nested
+/// row-major brackets, `tensor([[1.0, 2.0], [3.0, 4.0]])`; elements as their
+/// scalar `Show` (`F32`/`BF16`/`F16` as `F32`).
+pub fn show_tensor(out: &mut String, t: &crate::tensor::TensorVal) {
+    use crate::tensor::DType;
+    let shape = t.shape().to_vec();
+    let flat = t.to_f64_vec();
+    let elem = |out: &mut String, i: usize| match t.dtype() {
+        DType::F64 => out.push_str(&show_float(flat[i])),
+        DType::F32 | DType::BF16 | DType::F16 => out.push_str(&format!("{:?}", flat[i] as f32)),
+        DType::I64 | DType::I32 => out.push_str(&t.i64_data().map(|d| d[i]).unwrap_or(0).to_string()),
+        DType::Bool => out.push_str(if flat[i] != 0.0 { "true" } else { "false" }),
+    };
+    out.push_str("tensor(");
+    if shape.is_empty() {
+        elem(out, 0);
+    } else {
+        fn rec(out: &mut String, shape: &[usize], base: usize, elem: &dyn Fn(&mut String, usize)) {
+            out.push('[');
+            let inner: usize = shape[1..].iter().product();
+            for i in 0..shape[0] {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if shape.len() == 1 {
+                    elem(out, base + i);
+                } else {
+                    rec(out, &shape[1..], base + i * inner, elem);
+                }
+            }
+            out.push(']');
+        }
+        rec(out, &shape, 0, &elem);
+    }
+    out.push(')');
+}
+
 /// `Show` for a Float: the shortest round-tripping digits, positional when
 /// `1e-4 <= |x| < 1e16`, scientific otherwise (exactly Rust's `{:?}`).
 pub fn show_float(x: f64) -> String {
@@ -398,6 +441,8 @@ pub fn show(prog: &Program, v: &Value) -> String {
                 Value::Prompt(_) => out.push_str("<handle>"),
                 Value::Shown(s) => out.push_str(s),
                 Value::Dir(_) => out.push_str("<dir>"),
+                Value::Tensor(t) => show_tensor(&mut out, t),
+                Value::Traced(_) => out.push_str("<traced>"),
                 Value::Ctor(ty, _, fields) if collection_kind(*ty).is_some() && matches!(fields.first(), Some(Value::Array(_))) => {
                     let Some(Value::Array(es)) = fields.first() else { unreachable!() };
                     match collection_kind(*ty) {

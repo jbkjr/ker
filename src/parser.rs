@@ -94,6 +94,9 @@ struct Parser<'a> {
     /// (A1). False inside `( )`, `[ ]`, record braces, match arms and
     /// handler clauses, where newlines are insignificant.
     nl: bool,
+    /// v0.8: parsing the argument of `Fin[...]`, where an integer literal is
+    /// an index-set size.
+    in_fin: bool,
 }
 
 fn is_item_start(t: &Tok, next: &Tok) -> bool {
@@ -126,7 +129,7 @@ fn starts_expr(t: &Tok) -> bool {
 
 impl<'a> Parser<'a> {
     fn new(toks: &'a [Token], source: SourceId, diags: Vec<Diagnostic>, next_id: &'a mut u32, src: &'a str) -> Parser<'a> {
-        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false }
+        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false, in_fin: false }
     }
 
     fn id(&mut self) -> NodeId {
@@ -216,8 +219,8 @@ impl<'a> Parser<'a> {
         self.error_code("E_PARSE", span, msg)
     }
 
-    /// Reserved (v0.8): `i =>` / `i, j =>` index binders right after `[` or
-    /// `for`. Returns the number of tokens up to and including the `=>`.
+    /// v0.8: `i =>` / `i, j =>` index binders right after `[` or `for`.
+    /// Returns the number of tokens up to and including the `=>`.
     fn index_binders_ahead(&self) -> Option<usize> {
         let mut n = 0;
         loop {
@@ -232,14 +235,38 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn index_comprehension_error<T>(&mut self, start: usize) -> PResult<T> {
-        let n = self.index_binders_ahead().unwrap_or(1);
-        let end = self.toks[(self.pos + n - 1).min(self.toks.len() - 1)].span.end;
-        self.error_code(
-            "E_UNSUPPORTED",
-            Span::new(start, end),
-            "Typed index comprehensions (`[i => expr]`, `[i, j => expr]`, `for i => expr`) land in v0.8. For now write `range(0, n).map(fn(i) { ... })` or a `for i in range(0, n) { ... }` loop.",
-        )
+    /// v0.8: the binders and body of `[i, j => e]` (after `[`; closes the
+    /// bracket) or of the generator `for i => e` (after `for`). At most
+    /// three binders; their index sets are inferred (no annotations).
+    fn index_comprehension(&mut self, start: usize, generator: bool) -> PResult<Expr> {
+        let mut binders = Vec::new();
+        loop {
+            let t = self.bump();
+            if let Tok::Lower(s) = &t.tok {
+                let kind = if s == "_" { PatKind::Wild } else { PatKind::Var(s.clone()) };
+                let id = self.id();
+                binders.push(Pat { id, kind, span: t.span });
+            }
+            if self.eat(&Tok::FatArrow) {
+                break;
+            }
+            self.bump();
+        }
+        if binders.len() > 3 {
+            let span = Span::new(start, self.prev_end());
+            return self.error_code("E_UNSUPPORTED", span, "An index comprehension binds at most three indices (`[i, j, k => e]`); nest comprehensions or reshape for more axes.");
+        }
+        let body = if generator {
+            self.expr()?
+        } else {
+            let saved = std::mem::replace(&mut self.nl, false);
+            let b = self.struct_ok(|p| p.expr());
+            self.nl = saved;
+            let b = b?;
+            self.expect(&Tok::RBracket, "to close the index comprehension `[i => ...]`")?;
+            b
+        };
+        Ok(self.mk(ExprKind::Comprehension { binders, body: Box::new(body), generator }, start))
     }
 
     /// A `law` item inside a `trait` or `effect` (v0.4 L1), when the
@@ -753,6 +780,7 @@ impl<'a> Parser<'a> {
                 }
                 "tco" => AttrKind::Tco,
                 "kernel" => AttrKind::Kernel,
+                "exact" => AttrKind::Exact,
                 "fbip" => {
                     if self.eat(&Tok::LParen) {
                         let n = match self.peek().clone() {
@@ -772,7 +800,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {
-                    return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@fbip`, `@fbip(n)`, `@tco` and `@kernel` (totality is `total fn`).", name));
+                    return self.error(nspan, format!("`@{}` is not an attribute Ker knows. The attributes are `@fbip`, `@fbip(n)`, `@tco`, `@kernel` and `@exact` (totality is `total fn`).", name));
                 }
             };
             let span = Span::new(start, self.prev_end());
@@ -1528,16 +1556,24 @@ impl<'a> Parser<'a> {
             }
             Tok::Lower(_) | Tok::Upper(_) => {
                 let path = self.upper_path("for a type name")?;
-                let args = if self.eat(&Tok::LBracket) { self.type_args("to close the type arguments")? } else { Vec::new() };
+                let fin = path.qual.is_empty() && path.name == "Fin";
+                let saved = std::mem::replace(&mut self.in_fin, fin);
+                let args = if self.eat(&Tok::LBracket) { self.type_args("to close the type arguments") } else { Ok(Vec::new()) };
+                self.in_fin = saved;
+                let args = args?;
                 Ok(TypeExpr::Named { path, args, span: Span::new(start, self.prev_end()) })
             }
             Tok::LBracket => {
                 let span = self.span();
                 self.shape_reserved(span, "A bare `[...]` in a type")
             }
+            Tok::Int(n) if self.in_fin && n >= 0 => {
+                let span = self.bump().span;
+                Ok(TypeExpr::Nat(n as u64, span))
+            }
             Tok::Int(_) | Tok::BigInt(_) => {
                 let span = self.span();
-                self.shape_reserved(span, "An integer literal in a type")
+                self.shape_reserved(span, "An integer literal in a type (outside `Fin[n]`)")
             }
             Tok::DotDot => {
                 let span = Span::new(start, self.toks[(self.pos + 1).min(self.toks.len() - 1)].span.end);
@@ -1796,6 +1832,7 @@ impl<'a> Parser<'a> {
             Tok::Star => BinOp::Mul,
             Tok::Slash => BinOp::Div,
             Tok::Percent => BinOp::Mod,
+            Tok::At => BinOp::MatMul,
             _ => return None,
         })
     }
@@ -1809,14 +1846,6 @@ impl<'a> Parser<'a> {
             // statement (so a leading `-` is a negation, not a subtraction).
             if self.stmt_break() && !matches!(self.peek(), Tok::PipeGt | Tok::Kw(Kw::And | Kw::Or) | Tok::PlusPlus) {
                 break;
-            }
-            if self.at(&Tok::At) {
-                let span = self.span();
-                return self.error_code(
-                    "E_RESERVED_MATMUL",
-                    span,
-                    "The `@` matrix-multiplication operator is reserved for `std::tensor` (Ker v0.8). Use `array::dot(a, b)` or `matmul(a, b)`.",
-                );
             }
             let Some(op) = self.peek_binop() else { break };
             let prec = op.precedence();
@@ -2164,7 +2193,7 @@ impl<'a> Parser<'a> {
                     return Ok(self.mk(ExprKind::Dict(Vec::new()), start));
                 }
                 if self.index_binders_ahead().is_some() {
-                    return self.index_comprehension_error(start);
+                    return self.index_comprehension(start, false);
                 }
                 self.struct_ok(|p| {
                     if p.eat(&Tok::RBracket) {
@@ -2254,7 +2283,7 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::For) => {
                 self.bump();
                 if self.index_binders_ahead().is_some() {
-                    return self.index_comprehension_error(start);
+                    return self.index_comprehension(start, true);
                 }
                 let pat = self.pat()?;
                 if !self.eat_kw(Kw::In) {

@@ -44,19 +44,31 @@ impl<'r> Lowerer<'r> {
             let id = EffectIdx(self.prog.effects.len() as u32);
             self.effect_map.insert(e.id, id);
             let np = e.params.len();
+            let mut unbounded = Vec::new();
             let ops = e
                 .ops
                 .iter()
-                .map(|o| {
+                .enumerate()
+                .map(|(k, o)| {
                     let (params, ret) = match &self.t.op_schemes[o.index()].ty {
                         Ty::Fn(ps, ret, _) => (ps.iter().map(|p| self.decl_ty(p, np)).collect(), self.decl_ty(ret, np)),
                         _ => (vec![], IrType::Erased),
                     };
                     let m = r.op(*o).sig.op_mod();
+                    if m == crate::ast::OpMod::Multi {
+                        let finite = match &self.t.op_schemes[o.index()].ty {
+                            Ty::Fn(_, ret, _) => finite_ty(r, ret),
+                            _ => false,
+                        };
+                        if !finite {
+                            unbounded.push((id.0, k as u32));
+                        }
+                    }
                     OpDef { name: r.op(*o).name.clone(), params, ret, multi: m == crate::ast::OpMod::Multi, abort: m == crate::ast::OpMod::Abort }
                 })
                 .collect();
             self.prog.effects.push(EffectDef { id, name: e.name.clone(), params: e.params.clone(), ops, host: e.host, cap: e.is_cap });
+            self.unbounded_multi.extend(unbounded);
         }
     }
 
@@ -263,6 +275,13 @@ impl<'r> Lowerer<'r> {
         self.ir_with(t, &|_| None)
     }
 
+    /// v0.8 `Tensor[t, s]`: its dtype and static dims.
+    fn tensor_ir(&self, args: &[Ty]) -> IrType {
+        let dt = args.first().and_then(crate::tensor::lang::dtype_of_ty).unwrap_or(crate::tensor::DType::F64);
+        let dims = args.get(1).map(|s| crate::tensor::lang::static_dims(self.r, s)).unwrap_or_default();
+        IrType::Tensor(dt, dims)
+    }
+
     fn ir_with(&self, t: &Ty, leaf: &dyn Fn(&Ty) -> Option<IrType>) -> IrType {
         if let Some(x) = leaf(t) {
             return x;
@@ -312,6 +331,12 @@ impl<'r> Lowerer<'r> {
                         _ => IrType::Erased,
                     },
                     TyCon::Bytes | TyCon::Never | TyCon::Cap(_) => IrType::Erased,
+                    // v0.8: index values are ordinals; BF16/F16 scalars are
+                    // carried at F32 precision; tensors keep their dtype
+                    // and static dims (`-1` for a runtime axis).
+                    TyCon::Fin(_) | TyCon::DynFin => IrType::Int,
+                    TyCon::BF16 | TyCon::F16 => IrType::F32,
+                    TyCon::Tensor => self.tensor_ir(args),
                 }
             }
             Ty::Tuple(items) if items.is_empty() => IrType::Unit,
@@ -713,4 +738,15 @@ fn ty_extent(t: &Ty, cap: usize) -> (usize, usize) {
         }
     }
     (depth, nodes)
+}
+
+/// v0.8: whether a `multi` operation's result ranges over a finite set
+/// (`Bool`, `Unit`, `Fin[K]`, a runtime index set, a `derive(Ix)` enum
+/// or a tuple of them): exact AD enumerates every branch.
+fn finite_ty(r: &crate::resolve::Resolved, t: &Ty) -> bool {
+    match t {
+        Ty::Con(TyCon::Bool, _) => true,
+        Ty::Tuple(ts) => ts.iter().all(|x| finite_ty(r, x)),
+        other => crate::tensor::lang::is_index_set(r, other),
+    }
 }

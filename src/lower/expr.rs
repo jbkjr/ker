@@ -566,7 +566,14 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::FieldGet { base: a, field }, ty, b)
             }
             ExprKind::Index(base, idx) => {
-                if !matches!(self.ety_surface(cx, base), Ty::Con(TyCon::Array, _) | Ty::Error) {
+                let bt = self.ety_surface(cx, base);
+                if matches!(bt, Ty::Con(TyCon::Tensor, _)) {
+                    let x = self.atom(cx, base, b);
+                    let i = self.atom(cx, idx, b);
+                    let ty = self.ety(cx, e);
+                    return self.tensor_index(cx, &bt, x, i, ty, b);
+                }
+                if !matches!(bt, Ty::Con(TyCon::Array, _) | Ty::Error) {
                     return self.index_read(cx, e, base, idx, b);
                 }
                 let x = self.atom(cx, base, b);
@@ -656,6 +663,7 @@ impl<'r> Lowerer<'r> {
             }
             ExprKind::Try(x) => self.try_expr(cx, e, x, b),
             ExprKind::NamedArg { value, .. } => self.atom(cx, value, b),
+            ExprKind::Comprehension { .. } => Atom::Unit,
             ExprKind::Placeholder => Atom::Unit,
             ExprKind::StructLit { base, fields, .. } => self.struct_lit(cx, e, base.as_deref(), fields, b),
             ExprKind::Dict(entries) => self.dict_lit(cx, e, entries, b),
@@ -844,6 +852,7 @@ impl<'r> Lowerer<'r> {
                 };
                 self.bind_expr(cx, sw, ret, b)
             }
+            ValueRef::Builtin(bi) if self.is_tensor_builtin(bi) => self.tensor_call(cx, bi, &inst, args, arg_tys, ret, span, b),
             ValueRef::Builtin(bi) => {
                 if let Some(f) = self.core_builtin(cx, bi, &inst, span) {
                     return self.bind_rhs(cx, IrRhs::CallDirect { func: f, args }, ret, b);

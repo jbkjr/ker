@@ -50,11 +50,76 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("shared_new", Some("prim"), "(a) -> Int ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
     ("shared_read", Some("prim"), "(Int) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
     ("shared_swap", Some("prim"), "(Int, a) -> a ! {Sync}", &[], "Internal: atomically install a value in an RCU cell and return the one it replaced (behind `shared::swap`)."),
+    // ---- v0.8: std::tensor, std::ad, std::ix -------------------------------
+    ("zeros", Some("tensor"), "() -> Tensor[t, s]", &[], "A tensor of zeros; its dtype and shape come from its type."),
+    ("ones", Some("tensor"), "() -> Tensor[t, s]", &[], "A tensor of ones."),
+    ("full", Some("tensor"), "(t) -> Tensor[t, s]", &[], "A tensor with every element `x`."),
+    ("from_array", Some("tensor"), "(Array[t]) -> Tensor[t, s]", &[], "The elements in row-major order; traps unless the length is the shape's size."),
+    ("to_array", Some("tensor"), "(Tensor[t, s]) -> Array[t]", &[], "The elements in row-major order."),
+    ("sized", Some("tensor"), "(Array[t], (Tensor[t, n]) -> a ! e) -> a ! e", &[], "with x <- tensor::sized(xs): a rank-1 tensor over a fresh runtime index set."),
+    ("refine_shape", Some("tensor"), "(Array[t], (Int, Int), (Tensor[t, (r, c)]) -> a ! e) -> a ! e", &[], "with x <- tensor::refine_shape(xs, (r, c)): a matrix over fresh runtime index sets; traps unless r * c = len(xs)."),
+    ("window", Some("tensor"), "(Tensor[t, s], Int, Int, (Tensor[t, w]) -> a ! e) -> a ! e", &[], "with x <- tensor::window(t, start, len): elements start..start+len of a rank-1 tensor over a fresh index set; traps when out of range."),
+    ("shape", Some("tensor"), "(Tensor[t, s]) -> Array[Int]", &[], "The dims, row-major."),
+    ("len", Some("tensor"), "(Tensor[t, s]) -> Int", &[], "The number of elements."),
+    ("cast_f32", Some("tensor"), "(Tensor[t, s]) -> Tensor[F32, s]", &[], "Every element as F32 (round to nearest even)."),
+    ("cast_f64", Some("tensor"), "(Tensor[t, s]) -> Tensor[Float, s]", &[], "Every element as Float."),
+    ("cast_bf16", Some("tensor"), "(Tensor[t, s]) -> Tensor[BF16, s]", &[], "Every element as BF16 (round to nearest even)."),
+    ("cast_f16", Some("tensor"), "(Tensor[t, s]) -> Tensor[F16, s]", &[], "Every element as F16 (round to nearest even)."),
+    ("cast_i64", Some("tensor"), "(Tensor[t, s]) -> Tensor[Int, s]", &[], "Every element as Int (truncating; traps on NaN or overflow)."),
+    ("reshape", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s2]", &[], "The same elements at the result shape (sizes must agree)."),
+    ("transpose", Some("tensor"), "(Tensor[t, (m, n)]) -> Tensor[t, (n, m)]", &[], "The matrix transpose."),
+    ("broadcast", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s2]", &[], "NumPy right-aligned broadcast to the result shape."),
+    ("concatenate", Some("tensor"), "(Tensor[t, a], Tensor[t, b]) -> Tensor[t, c]", &[], "Join along the first axis."),
+    ("gather", Some("tensor"), "(Tensor[t, (v, d)], Tensor[Int, m]) -> Tensor[t, (m, d)]", &[], "Rows by index (an embedding lookup); traps on an out-of-range index."),
+    ("scatter_add", Some("tensor"), "(Tensor[t, (v, d)], Tensor[Int, m], Tensor[t, (m, d)]) -> Tensor[t, (v, d)]", &[], "Add each update row into the row its index names."),
+    ("select", Some("tensor"), "(Tensor[Bool, s], Tensor[t, s], Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise `if c { a } else { b }`; the unselected side never leaks (no `0 * inf`)."),
+    ("lt", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[Bool, s]", &[], "Elementwise `<`."),
+    ("gt", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[Bool, s]", &[], "Elementwise `>`."),
+    ("add", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise `+` (also `a + b`)."),
+    ("sub", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise `-`."),
+    ("mul", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise `*`."),
+    ("div", Some("tensor"), "(Tensor[t, s], Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise `/`."),
+    ("scale", Some("tensor"), "(t, Tensor[t, s]) -> Tensor[t, s]", &[], "Every element times `k`."),
+    ("neg", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise negation."),
+    ("abs", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise absolute value."),
+    ("exp", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise e^x."),
+    ("log", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise natural logarithm."),
+    ("sqrt", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise square root."),
+    ("tanh", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise tanh."),
+    ("relu", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Elementwise max(x, 0)."),
+    ("softmax", Some("tensor"), "(Tensor[t, s]) -> Tensor[t, s]", &[], "Numerically stable softmax over the last axis."),
+    ("layernorm", Some("tensor"), "(Tensor[t, s], Tensor[t, d], Tensor[t, d], t) -> Tensor[t, s]", &[], "layernorm(x, gamma, beta, eps) over the last axis."),
+    ("matmul", Some("tensor"), "(Tensor[t, (m, k)], Tensor[t, (k, n)]) -> Tensor[t, (m, n)]", &[], "Matrix product (also `a @ b`); a fast reassociating contraction."),
+    ("bmm", Some("tensor"), "(Tensor[t, (b, m, k)], Tensor[t, (b, k, n)]) -> Tensor[t, (b, m, n)]", &[], "Batched matrix product (fast)."),
+    ("dot", Some("tensor"), "(Tensor[t, n], Tensor[t, n]) -> t", &[], "Inner product (fast)."),
+    ("conv2d", Some("tensor"), "(Tensor[t, (n, c, h, w)], Tensor[t, (o, c, kh, kw)]) -> Tensor[t, (n, o, oh, ow)]", &[], "NCHW convolution, stride 1, no padding (fast)."),
+    ("sum_strict", Some("tensor"), "(Tensor[t, s]) -> t", &[], "Strict left-to-right row-major sum from -0.0 (bit-reproducible)."),
+    ("reduce_sum", Some("tensor"), "(Tensor[t, s]) -> t", &[], "Fast (reassociating, pairwise) sum."),
+    ("max_opt", Some("tensor"), "(Tensor[t, s]) -> Option[t]", &[], "The largest element (NaN-aware total order), `None` when empty."),
+    ("argmax_opt", Some("tensor"), "(Tensor[t, s]) -> Option[Int]", &[], "The row-major position of the largest element, `None` when empty."),
+    ("mean_opt", Some("tensor"), "(Tensor[t, s]) -> Option[t]", &[], "The mean, `None` when empty."),
+    ("__comp1", Some("tensor"), "((i) -> t ! e) -> Tensor[t, i] ! e", &[("Ix", "i")], "Internal: `[i => e]`."),
+    ("__comp2", Some("tensor"), "((i, j) -> t ! e) -> Tensor[t, (i, j)] ! e", &[("Ix", "i"), ("Ix", "j")], "Internal: `[i, j => e]`."),
+    ("__comp3", Some("tensor"), "((i, j, k) -> t ! e) -> Tensor[t, (i, j, k)] ! e", &[("Ix", "i"), ("Ix", "j"), ("Ix", "k")], "Internal: `[i, j, k => e]`."),
+    ("__sum_for1", Some("tensor"), "((i) -> t ! e) -> t ! e", &[("Ix", "i")], "Internal: `sum(for i => e)`."),
+    ("__sum_for2", Some("tensor"), "((i, j) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j")], "Internal: `sum(for i, j => e)`."),
+    ("__sum_for3", Some("tensor"), "((i, j, k) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j"), ("Ix", "k")], "Internal: `sum(for i, j, k => e)`."),
+    ("__reduce_sum_for1", Some("tensor"), "((i) -> t ! e) -> t ! e", &[("Ix", "i")], "Internal: `reduce_sum(for i => e)`."),
+    ("__reduce_sum_for2", Some("tensor"), "((i, j) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j")], "Internal: `reduce_sum(for i, j => e)`."),
+    ("__reduce_sum_for3", Some("tensor"), "((i, j, k) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j"), ("Ix", "k")], "Internal: `reduce_sum(for i, j, k => e)`."),
+    ("grad", Some("ad"), "((p) -> Float ! e) -> total (p) -> p", &[], "The gradient of a scalar function of tensors (compile-time reverse mode)."),
+    ("value_and_grad", Some("ad"), "((p) -> Float ! e) -> total (p) -> (Float, p)", &[], "The value and the gradient."),
+    ("jvp", Some("ad"), "((p) -> q ! e, p, p) -> (q, q)", &[], "jvp(f, x, v): f(x) and the forward-mode derivative along v."),
+    ("vjp", Some("ad"), "((p) -> q ! e, p, q) -> (q, p)", &[], "vjp(f, x, ct): f(x) and the reverse-mode cotangent pullback."),
+    ("stop_gradient", Some("ad"), "(a) -> a", &[], "The identity, with no gradient flowing through it."),
+    ("ordinal", Some("ix"), "(i) -> Int", &[("Ix", "i")], "The position of an index in its index set."),
+    ("from_int", Some("ix"), "(Int) -> Option[i]", &[("Ix", "i")], "The index at a position, `None` when out of range."),
+    ("same_bits", Some("float"), "(Float, Float) -> Bool", &[], "Bitwise equality (tells -0.0 from 0.0 and NaN payloads apart)."),
 ];
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix"];
 
 /// Prelude types (with their constructors) that live in a `std` sub-module
 /// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.
@@ -95,7 +160,7 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
 
 /// Every type name the prelude binds (`I64`/`F64` are `Int`/`Float`): it
 /// names the built-in unless a module declares or imports its own.
-pub(super) const BUILTIN_TYPE_NAMES: &[&str] = &["Int", "Float", "I8", "I16", "I32", "F32", "U8", "U16", "U32", "U64", "Char", "Bytes", "Never", "Bool", "String", "Unit", "Array", "I64", "F64"];
+pub(super) const BUILTIN_TYPE_NAMES: &[&str] = &["Int", "Float", "I8", "I16", "I32", "F32", "U8", "U16", "U32", "U64", "Char", "Bytes", "Never", "Bool", "String", "Unit", "Array", "I64", "F64", "Tensor", "Fin", "BF16", "F16"];
 
 /// Register the built-in types, effects, traits and functions in `r`, and
 /// return the prelude layer every module scope starts from.
@@ -119,6 +184,10 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
         ("String", BuiltinType::String, 0),
         ("Unit", BuiltinType::Unit, 0),
         ("Array", BuiltinType::Array, 1),
+        ("Tensor", BuiltinType::Tensor, 2),
+        ("Fin", BuiltinType::Fin, 1),
+        ("BF16", BuiltinType::BF16, 0),
+        ("F16", BuiltinType::F16, 0),
     ];
     let mut prelude = ModScope::default();
     for (name, bt, arity) in builtin_types {
@@ -126,6 +195,7 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
         let params = match arity {
             0 => vec![],
             1 => vec!["a".to_string()],
+            _ if bt == BuiltinType::Tensor => vec!["t".to_string(), "s".to_string()],
             _ => vec!["k".to_string(), "v".to_string()],
         };
         let param_kinds = vec![Kind::Type; params.len()];
@@ -148,7 +218,11 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
             | BuiltinType::U64
             | BuiltinType::Char
             | BuiltinType::Bytes
-            | BuiltinType::Never => {}
+            | BuiltinType::Never
+            | BuiltinType::Tensor
+            | BuiltinType::Fin
+            | BuiltinType::BF16
+            | BuiltinType::F16 => {}
         }
     }
     // `I64` and `F64` are the same types as `Int` and `Float`.

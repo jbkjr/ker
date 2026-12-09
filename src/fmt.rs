@@ -952,6 +952,7 @@ impl<'a> Printer<'a> {
                 self.w("}");
             }
             TypeExpr::Infer(_) => self.w("_"),
+            TypeExpr::Nat(n, _) => self.w(&n.to_string()),
         }
     }
 
@@ -1239,6 +1240,24 @@ impl<'a> Printer<'a> {
                 self.w(name);
                 self.w(": ");
                 self.expr(value, 0);
+            }
+            ExprKind::Comprehension { binders, body, generator } => {
+                let names: Vec<String> = binders.iter().map(|p| match &p.kind {
+                    PatKind::Var(n) => n.clone(),
+                    _ => "_".to_string(),
+                }).collect();
+                if *generator {
+                    self.w("for ");
+                    self.w(&names.join(", "));
+                    self.w(" => ");
+                    self.expr(body, 0);
+                } else {
+                    self.w("[");
+                    self.w(&names.join(", "));
+                    self.w(" => ");
+                    self.expr(body, 0);
+                    self.w("]");
+                }
             }
             ExprKind::Placeholder => self.w("_"),
             ExprKind::StructLit { path, base, fields } => {

@@ -748,9 +748,10 @@ fn reserved_slice_syntax() {
     // No `f[T](x)` type application: `f[Int](x)` is an index then a call.
     let e = tail_of("f[Int](x)");
     assert!(matches!(&e.kind, ExprKind::Call(callee, _) if matches!(callee.kind, ExprKind::Index(..))));
-    // Infix `@` is reserved for matrix multiplication.
-    let e = assert_error("fn f(a, b) { a @ b }", "E_RESERVED_MATMUL");
-    assert!(e.message.contains("matmul"), "{}", e.message);
+    // Infix `@` is matrix multiplication (v0.8), binding like `*`.
+    let e = tail_of("a + b @ c");
+    assert!(matches!(&e.kind, ExprKind::Binary(BinOp::Add, _, r) if matches!(r.kind, ExprKind::Binary(BinOp::MatMul, ..))));
+    canonical("fn f(a, b) {\n  a @ b\n}\n");
 }
 
 #[test]

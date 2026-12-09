@@ -259,7 +259,7 @@ fn type_vars(t: &TypeExpr, out: &mut Vec<String>) {
             type_vars(ret, out);
         }
         TypeExpr::Record { fields, .. } => fields.iter().for_each(|(_, a)| type_vars(a, out)),
-        TypeExpr::Infer(_) => {}
+        TypeExpr::Infer(_) | TypeExpr::Nat(..) => {}
     }
 }
 
@@ -283,7 +283,7 @@ fn subst(t: &TypeExpr, map: &[(String, TypeExpr)]) -> TypeExpr {
             is_total: *is_total,
         },
         TypeExpr::Record { fields, rest, span } => TypeExpr::Record { fields: fields.iter().map(|(n, a)| (n.clone(), subst(a, map))).collect(), rest: rest.clone(), span: *span },
-        TypeExpr::Infer(_) => t.clone(),
+        TypeExpr::Infer(_) | TypeExpr::Nat(..) => t.clone(),
     }
 }
 
@@ -751,7 +751,7 @@ fn qualify_type(t: &TypeExpr, qual: &[String]) -> TypeExpr {
             is_total: *is_total,
         },
         TypeExpr::Record { fields, rest, span } => TypeExpr::Record { fields: fields.iter().map(|(n, a)| (n.clone(), qualify_type(a, qual))).collect(), rest: rest.clone(), span: *span },
-        TypeExpr::Var(..) | TypeExpr::Infer(_) => t.clone(),
+        TypeExpr::Var(..) | TypeExpr::Infer(_) | TypeExpr::Nat(..) => t.clone(),
     }
 }
 
@@ -847,7 +847,7 @@ impl<'m> Incomparable<'m> {
     fn holds_fn(&self, t: &TypeExpr, m: usize) -> bool {
         match t {
             TypeExpr::Fn { .. } | TypeExpr::Infer(_) => true,
-            TypeExpr::Var(..) => false,
+            TypeExpr::Var(..) | TypeExpr::Nat(..) => false,
             TypeExpr::Named { path, args, .. } => self.resolve(m, path).is_some_and(|k| self.with_fn.contains(&k)) || args.iter().any(|a| self.holds_fn(a, m)),
             TypeExpr::Tuple(ts, _) => ts.iter().any(|a| self.holds_fn(a, m)),
             TypeExpr::Record { fields, rest, .. } => rest.is_some() || fields.iter().any(|(_, a)| self.holds_fn(a, m)),
@@ -957,6 +957,7 @@ pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) 
         let mut out = Vec::with_capacity(items.len());
         let mut extra = Vec::new();
         for mut item in items {
+            tensor_sugar(&mut item, &mut s.next, source, diags);
             reject_local_defaults(&mut item, source, diags);
             let span = item.span;
             let mut keep = true;
@@ -1255,6 +1256,7 @@ fn transcript_types_ok(e: &EffectDecl) -> bool {
         match t {
             TypeExpr::Var(v, _) => params.contains(v),
             TypeExpr::Infer(_) => false,
+            TypeExpr::Nat(..) => true,
             TypeExpr::Named { args, .. } => args.iter().all(|a| closed(a, params)),
             TypeExpr::Tuple(ts, _) => ts.iter().all(|a| closed(a, params)),
             TypeExpr::Fn { params: ps, ret, row, .. } => row.as_ref().is_none_or(|r| r.rest.is_none()) && ps.iter().all(|a| closed(a, params)) && closed(ret, params),
@@ -2499,4 +2501,105 @@ pub(super) fn rewrite_calls(r: &mut Resolved, s: &mut Sugar, diags: &mut Vec<Dia
         r.graph = DepGraph::new(all);
     }
     r.laws = std::mem::take(&mut s.laws);
+}
+
+// ---------------------------------------------------------------------------
+// v0.8 tensor sugar
+
+/// `std::tensor::name` as the prelude sees it (immune to user shadowing).
+fn tensor_path(name: &str, sp: Span) -> Path {
+    let mut qual = home_qual(&[super::STD_MODULE.to_string()]);
+    qual.push(HOME_SEP.to_string());
+    qual.push("tensor".to_string());
+    Path { qual, name: name.into(), span: sp }
+}
+
+/// v0.8: `[i, j => e]` becomes `tensor::__comp2(fn(i, j) { e })`, `sum(for l => e)`
+/// `tensor::__sum_for1(fn(l) { e })` (strict, no intermediate tensor),
+/// `reduce_sum(for l => e)` `tensor::__reduce_sum_for1(...)` and `a @ b`
+/// `tensor::matmul(a, b)`. A generator anywhere else is an error.
+struct TensorSugar<'a> {
+    next: &'a mut u32,
+    source: SourceId,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl TensorSugar<'_> {
+    fn id(&mut self) -> NodeId {
+        let id = NodeId(*self.next);
+        *self.next += 1;
+        id
+    }
+
+    fn lambda(&mut self, binders: Vec<Pat>, body: Expr) -> Expr {
+        let sp = body.span;
+        let params = binders
+            .into_iter()
+            .map(|p| {
+                let name = match &p.kind {
+                    PatKind::Var(n) => n.clone(),
+                    _ => "_".to_string(),
+                };
+                Param { id: p.id, name, ty: None, span: p.span, pat: None, default: None }
+            })
+            .collect();
+        let blk = Block { stmts: Vec::new(), tail: Some(Box::new(body)), span: sp };
+        Expr { id: self.id(), kind: ExprKind::Lambda(params, blk), span: sp }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Expr>, sp: Span) -> ExprKind {
+        let f = Expr { id: self.id(), kind: ExprKind::Var(tensor_path(name, sp)), span: sp };
+        ExprKind::Call(Box::new(f), args)
+    }
+}
+
+impl VisitMut for TensorSugar<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        let sp = e.span;
+        let kind = std::mem::replace(&mut e.kind, ExprKind::Tuple(Vec::new()));
+        e.kind = match kind {
+            ExprKind::Call(f, mut args)
+                if args.len() == 1
+                    && matches!(&f.kind, ExprKind::Var(p) if p.qual.is_empty() && (p.name == "sum" || p.name == "reduce_sum"))
+                    && matches!(&args[0].kind, ExprKind::Comprehension { generator: true, .. }) =>
+            {
+                let strict = matches!(&f.kind, ExprKind::Var(p) if p.name == "sum");
+                let ExprKind::Comprehension { binders, body, .. } = std::mem::replace(&mut args[0].kind, ExprKind::Tuple(Vec::new())) else { unreachable!() };
+                let n = binders.len();
+                let lam = self.lambda(binders, *body);
+                let name = if strict { format!("__sum_for{}", n) } else { format!("__reduce_sum_for{}", n) };
+                self.call(&name, vec![lam], sp)
+            }
+            ExprKind::Comprehension { binders, body, generator: false } => {
+                let n = binders.len();
+                let lam = self.lambda(binders, *body);
+                self.call(&format!("__comp{}", n), vec![lam], sp)
+            }
+            ExprKind::Comprehension { generator: true, .. } => {
+                self.diags.push(Diagnostic::error(
+                    "E_UNSUPPORTED",
+                    self.source,
+                    sp,
+                    "A generator `for i => e` is only allowed as the argument of `sum` (strict, left to right) or `reduce_sum` (fast); build a tensor with `[i => e]`.",
+                ));
+                ExprKind::Tuple(Vec::new())
+            }
+            ExprKind::Binary(BinOp::MatMul, a, b) => self.call("matmul", vec![*a, *b], sp),
+            other => other,
+        };
+        walk_expr_mut(self, e);
+    }
+}
+
+/// Apply [`TensorSugar`] to every body in `item`.
+fn tensor_sugar(item: &mut Item, next: &mut u32, source: SourceId, diags: &mut Vec<Diagnostic>) {
+    let mut v = TensorSugar { next, source, diags };
+    match &mut item.kind {
+        ItemKind::Fn(f) => v.visit_fn(f),
+        ItemKind::Impl(i) => i.methods.iter_mut().for_each(|f| v.visit_fn(f)),
+        ItemKind::Let(l) => v.visit_expr(&mut l.value),
+        ItemKind::Test(t) => walk_block_mut(&mut v, &mut t.body),
+        ItemKind::Prop(p) => walk_block_mut(&mut v, &mut p.body),
+        _ => {}
+    }
 }

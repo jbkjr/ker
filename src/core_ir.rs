@@ -127,6 +127,10 @@ pub enum IrType {
     Param(u32),
     /// Statically unknown type (uniform representation; never inspected).
     Erased,
+    /// v0.8 pure value tensor: its dtype and static dims (row-major; `-1`
+    /// for an axis whose index set is only known at run time). The index
+    /// sets themselves are erased: an index value is an `Int` ordinal.
+    Tensor(crate::tensor::DType, Vec<i64>),
 }
 
 impl IrType {
@@ -859,6 +863,128 @@ pub enum BuiltinOp {
     ParseInt,
     /// `prim::parse_float(s)`: `Option[Float]` of the trimmed text.
     ParseFloat,
+    // ---- v0.8 (IR v2, additive) ----------------------------------------
+    /// A `std::tensor` primitive (see [`TensorOp`]).
+    Tensor(TensorOp),
+    /// `float::same_bits(a, b)`: bitwise equality of two `Float`s (tells
+    /// `-0.0` from `0.0` and distinct NaN payloads apart).
+    FloatSameBits,
+    /// `ad::grad(f)` / `ad::value_and_grad(f)` / `ad::jvp(f, x, v)` /
+    /// `ad::vjp(f, x, ct)`: replaced by the compile-time AD pass
+    /// (`crate::tensor::lang::ad_pass`) before either back end runs, so a
+    /// back end never sees one.
+    AdGrad,
+    AdValueAndGrad,
+    AdJvp,
+    AdVjp,
+    /// `ad::stop_gradient(x)`: the identity at run time; a gradient barrier
+    /// for the AD pass.
+    AdStopGradient,
+}
+
+/// v0.8 `std::tensor` primitives. Shapes and axes travel as `Array[Int]`
+/// arguments (row-major dims); tensor arguments are pure values. Each
+/// result type is the `Let`'s type (its dtype and static dims).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TensorOp {
+    /// `(xs: Array[e], dims)`: a tensor of `xs` in row-major order; traps
+    /// unless `len(xs)` is the product of `dims`.
+    FromArray(crate::tensor::DType),
+    /// `(t) -> Array[e]`: the elements in row-major order.
+    ToArray,
+    /// `(v: e, dims)`: every element `v`.
+    Full(crate::tensor::DType),
+    /// `(t) -> Array[Int]`.
+    Shape,
+    /// `(t, axis) -> Int`.
+    Dim,
+    /// `(t) -> Int`: the number of elements.
+    Numel,
+    /// `(t, i0, ..., i(r-1)) -> e`: one element by ordinals (the index
+    /// types make these in range; traps otherwise).
+    Get(u8),
+    /// `(t) -> t'`: every element converted (round to nearest even).
+    Cast(crate::tensor::DType),
+    /// `(t, dims)`: same elements, new dims; traps on a size mismatch.
+    Reshape,
+    /// `(t, perm)`: result axis `i` is operand axis `perm[i]`.
+    Permute,
+    /// `(t, dims)`: NumPy right-aligned broadcast.
+    BroadcastTo,
+    /// `(t, dims)`: sum over the broadcast axes (adjoint of `BroadcastTo`).
+    UnbroadcastTo,
+    /// `(a, b, axis)`.
+    Concat,
+    /// `(t, starts, lens)`: a window; traps when out of range.
+    Slice,
+    /// `(t, lo, hi)`: zero padding.
+    Pad,
+    /// `(src, idx: Tensor[I64], axis)`: traps on an out-of-range index.
+    Gather,
+    /// `(idx, updates, axis, dims)`: `updates` added into zeros of `dims`.
+    ScatterAdd,
+    /// `(base, idx, updates, axis)`: `updates` added into `base`.
+    ScatterAddInto,
+    /// `(cond: Tensor[Bool], a, b)`: broadcasting; never computes `0 * inf`.
+    Select,
+    Unary(crate::tensor::ad::UnaryOp),
+    /// `(a, b)`: elementwise with broadcasting.
+    Binary(crate::tensor::ad::BinaryOp),
+    /// `(a, b) -> Tensor[Bool]`: elementwise with broadcasting.
+    Compare(crate::tensor::CmpDir),
+    /// `(s: Float, t)`.
+    Scale,
+    /// `(t, axis)`: numerically stable softmax.
+    Softmax,
+    /// `(x, gamma, beta, eps: Float)`: over the last axis.
+    LayerNorm,
+    /// `(a, b)`: fast (reassociating) contractions.
+    MatMul,
+    Bmm,
+    Dot,
+    /// `(a, b, lhs_contract, rhs_contract, lhs_batch, rhs_batch)`.
+    DotGeneral,
+    /// `(x, w, cfg = [sh, sw, ph_lo, ph_hi, pw_lo, pw_hi])`: NCHW.
+    Conv2d,
+    /// `(gy, w, cfg, input_hw)`.
+    Conv2dBackInput,
+    /// `(x, gy, cfg, kernel_hw)`.
+    Conv2dBackWeight,
+    /// `(t) -> e`: strict left-to-right row-major sum from `-0.0`.
+    SumStrict,
+    /// `(t) -> e`: reassociating (pairwise) sum.
+    ReduceSum,
+    /// `(t, axes)`: sum over `axes` (strict when `true`).
+    SumAxes(bool),
+    /// `(t) -> Option[e]` / `Option[Int]` / `Option[e]`.
+    MaxOpt,
+    ArgmaxOpt,
+    MeanOpt,
+    /// `(t) -> e`: the only element (traps unless there is exactly one).
+    ToScalar,
+    /// `(x: e)`: a rank-0 tensor.
+    FromScalar(crate::tensor::DType),
+}
+
+impl TensorOp {
+    /// Number of arguments.
+    pub fn arity(self) -> usize {
+        use TensorOp::*;
+        match self {
+            ToArray | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | ToScalar | FromScalar(_) => 1,
+            Get(r) => 1 + r as usize,
+            FromArray(_) | Full(_) | Dim | Reshape | Permute | BroadcastTo | UnbroadcastTo | Binary(_) | Compare(_) | Scale | Softmax | MatMul | Bmm | Dot | SumAxes(_) => 2,
+            Concat | Slice | Pad | Gather | Select | Conv2d => 3,
+            ScatterAdd | ScatterAddInto | LayerNorm | Conv2dBackInput | Conv2dBackWeight => 4,
+            DotGeneral => 6,
+        }
+    }
+
+    /// Reassociating contractions and reductions (`@exact` rejects them;
+    /// `ker audit` lists them).
+    pub fn is_fast(self) -> bool {
+        matches!(self, TensorOp::MatMul | TensorOp::Bmm | TensorOp::Dot | TensorOp::DotGeneral | TensorOp::Conv2d | TensorOp::Conv2dBackInput | TensorOp::Conv2dBackWeight | TensorOp::ReduceSum | TensorOp::SumAxes(false))
+    }
 }
 
 impl BuiltinOp {
@@ -866,6 +992,7 @@ impl BuiltinOp {
         match self {
             BuiltinOp::Compare(c) => format!("compare{}", c.as_str()),
             BuiltinOp::Num(op, k) => format!("num_{:?}_{}", op, k.name()).to_lowercase(),
+            BuiltinOp::Tensor(op) => format!("tensor_{:?}", op).to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>().trim_end_matches('_').to_string(),
             other => {
                 let s = format!("{:?}", other);
                 let mut out = String::new();
@@ -888,6 +1015,10 @@ impl BuiltinOp {
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
+            Tensor(op) => op.arity(),
+            AdGrad | AdValueAndGrad | AdStopGradient => 1,
+            AdJvp | AdVjp => 3,
+            FloatSameBits => 2,
             Approx | StrSlice | ArraySet => 3,
             _ => 2,
         }
@@ -1212,7 +1343,7 @@ impl Verifier<'_> {
             }
             IrRhs::Builtin { op, args, arg_types } => {
                 args.iter().for_each(|a| self.atom(a));
-                if args.len() != op.arity() || arg_types.len() != args.len() {
+                if args.len() != op.arity() || (arg_types.len() != args.len() && !(matches!(op, BuiltinOp::Tensor(_)) && arg_types.is_empty())) {
                     self.err(format!("builtin {} with {} args", op.name(), args.len()));
                 }
             }
@@ -1335,6 +1466,10 @@ impl fmt::Display for IrType {
             IrType::Char => write!(f, "Char"),
             IrType::Bytes => write!(f, "Bytes"),
             IrType::Cap(e) => write!(f, "Cap[E{}]", e.0),
+            IrType::Tensor(dt, dims) => {
+                let ds: Vec<String> = dims.iter().map(|d| if *d < 0 { "?".to_string() } else { d.to_string() }).collect();
+                write!(f, "Tensor[{}, ({})]", dt.name(), ds.join(", "))
+            }
             IrType::Array(t) => write!(f, "Array[{}]", t),
             IrType::Tuple(ts) => {
                 write!(f, "(")?;

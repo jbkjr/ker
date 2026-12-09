@@ -559,6 +559,10 @@ impl<'r> Enc<'r> {
                 }
             }
             TypeExpr::Infer(_) => self.tag("infer"),
+            TypeExpr::Nat(n, _) => {
+                self.tag("nat");
+                self.n(*n);
+            }
         }
     }
 
@@ -949,6 +953,11 @@ impl<'r> Enc<'r> {
                 self.tag("named");
                 self.s(name);
                 self.expr(value);
+            }
+            ExprKind::Comprehension { binders, body, generator } => {
+                self.tag(if *generator { "for_gen" } else { "comprehension" });
+                self.n(binders.len() as u64);
+                self.expr(body);
             }
             ExprKind::Placeholder => self.tag("placeholder"),
             ExprKind::StructLit { path, base, fields } => {

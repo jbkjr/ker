@@ -221,6 +221,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     resolve::check_cyclic_constants(&resolved, &mut diags);
     diags.extend(crate::tco::check_program(&resolved));
+    diags.extend(crate::tensor_attrs::check_program(&resolved, &typed));
     diags.append(&mut typed.diagnostics);
     let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
@@ -263,6 +264,26 @@ pub fn check_tco_backend(c: &mut Checked) {
         let (Some(src), Some(span)) = (e.source, e.span) else { continue };
         let mut d = Diagnostic::error(&e.code, SourceId(src), span, e.message.clone())
             .with_hint("Make the recursive call the last thing the function does (pass an accumulator), or return it wrapped in one constructor (`Cons(x, f(rest))`); otherwise remove `@tco`.");
+        d.stamp(&c.sources);
+        c.diagnostics.push(d);
+        added = true;
+    }
+    if added {
+        diag::sort_diagnostics(&mut c.diagnostics);
+    }
+}
+
+/// `ker check`'s back-end AD check (v0.8): differentiation is resolved when
+/// a program is lowered, so a program that checks cleanly and calls
+/// `ad::*` is lowered as a build would, and its `E_AD_*` errors are
+/// reported by `ker check` too.
+pub fn check_ad_backend(c: &mut Checked) {
+    if !c.ok() || !c.sources.files().iter().any(|s| s.text.contains("ad::")) {
+        return;
+    }
+    let Err(diags) = crate::lower::lower_program_with(c, c.opts.release, c.opts.contracts_verify_proved) else { return };
+    let mut added = false;
+    for mut d in diags.into_iter().filter(|d| d.code.starts_with("E_AD_")) {
         d.stamp(&c.sources);
         c.diagnostics.push(d);
         added = true;

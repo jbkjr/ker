@@ -103,6 +103,11 @@ pub enum BuiltinType {
     String,
     Unit,
     Array,
+    /// v0.8 `Tensor[t, s]`, `Fin[n]`, `BF16`, `F16`.
+    Tensor,
+    Fin,
+    BF16,
+    F16,
 }
 
 #[derive(Clone, Debug)]

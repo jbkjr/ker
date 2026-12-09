@@ -47,6 +47,8 @@ pub struct NativeOptions {
     pub emit_header: Option<PathBuf>,
     /// Also write a Python `ctypes` wrapper module (`--emit-python`).
     pub emit_python: Option<PathBuf>,
+    /// v0.8 `[numerical] backend` of the package being built.
+    pub numerical: crate::pkg::manifest::NumericalBackend,
 }
 
 impl Default for NativeOptions {
@@ -63,6 +65,7 @@ impl Default for NativeOptions {
             shared: false,
             emit_header: None,
             emit_python: None,
+            numerical: crate::pkg::manifest::NumericalBackend::Reference,
         }
     }
 }
@@ -370,7 +373,7 @@ pub fn build_binary(
     };
     let candidates = compiler_candidates(opts);
     // The runtime archive, built once per compiler configuration.
-    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: opts.shared };
+    let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: opts.shared, numerical: opts.numerical };
     let mut rt = crate::native_rt::ensure_libkerrt(&rt_opts);
     if rt.is_err() && candidates.len() > 1 {
         for cand in &candidates[1..] {

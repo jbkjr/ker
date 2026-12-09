@@ -23,6 +23,10 @@ mod expr;
 mod matching;
 mod handlers;
 mod desugar;
+mod tensor;
+mod ad_pass;
+mod kernels;
+pub use kernels::{emit_kernels, kernel_defs, KernelMlir};
 
 /// Maximum number of instances of one definition (guards polymorphic
 /// recursion; review F9: counted per definition, not program-wide).
@@ -63,6 +67,12 @@ pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roo
     l.roots();
     l.drain();
     l.check_core_insts();
+    if l.diags.is_empty() {
+        let unbounded = std::mem::take(&mut l.unbounded_multi);
+        let spans = std::mem::take(&mut l.ad_spans);
+        let d = ad_pass::resolve_ad(&mut l.prog, &unbounded, &spans);
+        l.diags.extend(d);
+    }
     if !l.diags.is_empty() {
         return Err(l.diags);
     }
@@ -220,6 +230,11 @@ pub struct Lowerer<'r> {
     next_synth: u32,
     /// Lowered trait default methods, by trait, method and instance.
     defaults: HashMap<String, FnId>,
+    /// v0.8: `multi` operations (effect, op) whose result ranges over an
+    /// unbounded type (exact AD cannot enumerate them).
+    unbounded_multi: std::collections::HashSet<(u32, u32)>,
+    /// v0.8: the source span of each `ad::*` call, by (function, local).
+    ad_spans: HashMap<(String, u32), Span>,
 }
 
 impl<'r> Lowerer<'r> {
@@ -246,6 +261,8 @@ impl<'r> Lowerer<'r> {
             cmp_insts: HashMap::new(),
             inst_impls: Vec::new(),
             effect_map: HashMap::new(),
+            unbounded_multi: Default::default(),
+            ad_spans: HashMap::new(),
             instances: HashMap::new(),
             wrappers: HashMap::new(),
             globals: HashMap::new(),

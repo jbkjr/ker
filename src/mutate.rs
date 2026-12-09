@@ -138,7 +138,7 @@ impl Collector<'_> {
             BinOp::Ne => (Tok::Ne, &[(MutationKind::Comparison, "==")]),
             BinOp::And => (Tok::Kw(Kw::And), &[(MutationKind::Logic, "or")]),
             BinOp::Or => (Tok::Kw(Kw::Or), &[(MutationKind::Logic, "and")]),
-            BinOp::Pipe | BinOp::Concat => return,
+            BinOp::Pipe | BinOp::Concat | BinOp::MatMul => return,
         };
         if let Some(span) = self.token_in(lo, hi, |t| *t == tok) {
             for (kind, to) in swaps {

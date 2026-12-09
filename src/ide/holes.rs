@@ -543,6 +543,11 @@ fn scope(c: &Checked, nodes: &Nodes, hole: &HoleGoal) -> Vec<Binding> {
         .map(String::as_str)
         .collect();
     for (name, v) in kerd::visible_values(c) {
+        // v0.8 `ad::*` are program transformations (and `stop_gradient`
+        // an identity at every type): never a fill.
+        if matches!(v, ValueRef::Builtin(b) if r.builtins[b.index()].module == Some("ad")) {
+            continue;
+        }
         let implicit_helper = match v {
             ValueRef::Def(d) => r.def(d).is_std,
             ValueRef::Builtin(_) => true,

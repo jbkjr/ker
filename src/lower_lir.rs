@@ -694,6 +694,7 @@ fn runtime_nominal(sym: &Sym, args: &[Arg]) -> Option<Result<RtObj, T>> {
         "Set" => RtObj::Set,
         "Ord" if args.is_empty() => RtObj::Ord,
         "Dir" if args.is_empty() => RtObj::Dir,
+        "Tensor" if args.is_empty() => RtObj::Tensor,
         _ => return None,
     }))
 }

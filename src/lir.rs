@@ -98,6 +98,8 @@ pub enum RtObj {
     /// Linear confined directory capability (`KtDir*`, not refcounted: no Dup/Box).
     Dir,
     Closure(Sig),
+    /// v0.8 `KtTensor*` (a pure value: refcounted, never mutated when shared).
+    Tensor,
 }
 impl RtObj {
     /// Objects backed by a `KtStorage` cell (inline 64B-aligned storage).
@@ -998,6 +1000,8 @@ pub enum RtOp {
     DirRemoveFile,
     DirRemoveDir,
     DirRename,
+    /// v0.8 tensor primitives (`tensor_spec`).
+    Tensor(TRt),
 }
 impl RtOp {
     /// Observable host / filesystem interaction (never pure, never reordered).
@@ -1135,6 +1139,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::ValToF64 => rt_spec(vec![val_b], vec![f], false, true, "kt_val_as_f64($c, $0)"),
         RtOp::ValCast => rt_spec(vec![val_o], vec![val_o], false, false, "$0"),
         RtOp::Num(nop, k) => return num_spec(nop, k),
+        RtOp::Tensor(t) => tensor_spec(t),
         RtOp::Cmp(cop, k) => {
             let s = c(T::Scalar(k));
             let tmpl = if k == ScalarKind::F32 {
@@ -1321,6 +1326,153 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::DirRename => rt_spec(vec![dir_b, s_b, s_b], vec![i32t, io_err], true, false, ""),
     })
 }
+/// v0.8 `std::tensor` primitives (`runtime/rt_tensor_glue.c`). Dtype
+/// operands are `KT_DTYPE_*` codes; ops borrow their operands unless noted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TRt {
+    FromArrayF(u16),
+    FromArrayI(u16),
+    FromArrayV(u16),
+    ToArrayF,
+    ToArrayI,
+    ToArrayV,
+    FullF(u16),
+    FullI(u16),
+    FullB,
+    Shape,
+    Dim,
+    Numel,
+    GetF(u8),
+    GetI(u8),
+    GetB(u8),
+    ItemF,
+    ItemI,
+    ItemB,
+    Cast(u16),
+    Reshape,
+    Permute,
+    Broadcast,
+    Unbroadcast,
+    Concat,
+    Slice,
+    Pad,
+    Gather,
+    ScatterNew,
+    ScatterInto,
+    Select,
+    /// Consumes its operand (Perceus FBIP: in place when unique).
+    Unary(u8),
+    /// Consumes both operands (in place when one is unique and full-shape).
+    Binary(u8),
+    Compare(u8),
+    Softmax,
+    LayerNorm,
+    MatMul,
+    Bmm,
+    DotF,
+    DotI,
+    DotGeneral,
+    Conv2d,
+    Conv2dBackInput,
+    Conv2dBackWeight,
+    SumF(bool),
+    SumI,
+    SumAxes(bool),
+    MaxF,
+    MaxI,
+    Argmax,
+    MeanF,
+    Show,
+    Eq,
+    Cmp,
+    SameBits,
+}
+
+/// Ownership/effect table and C template of each tensor primitive.
+pub fn tensor_spec(op: TRt) -> RtSpec {
+    use Mode::{Borrowed as Bw, Copy as Cp, Owned as Ow};
+    let t = (RtTy::Obj(RtObj::Tensor), Bw);
+    let to = (RtTy::Obj(RtObj::Tensor), Ow);
+    let ai = (RtTy::Obj(RtObj::ArrayI64), Bw);
+    let af = (RtTy::Obj(RtObj::ArrayF64), Bw);
+    let (i, f, b) = ((RtTy::I64, Cp), (RtTy::F64, Cp), (RtTy::Bool, Cp));
+    let s_o = (RtTy::Obj(RtObj::String), Ow);
+    let ai_o = (RtTy::Obj(RtObj::ArrayI64), Ow);
+    let af_o = (RtTy::Obj(RtObj::ArrayF64), Ow);
+    let sp = |p: Vec<(RtTy, Mode)>, r: (RtTy, Mode), c: &str| rt_spec(p, vec![r], true, true, c);
+    match op {
+        TRt::FromArrayF(d) => sp(vec![af, ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
+        TRt::FromArrayI(d) => sp(vec![ai, ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
+        TRt::FromArrayV(d) => sp(vec![(RtTy::Obj(RtObj::ArrayVal), Bw), ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
+        TRt::ToArrayV => sp(vec![t], (RtTy::Obj(RtObj::ArrayVal), Ow), "kt_tg_to_array_val($c, $0)"),
+        TRt::ToArrayF => sp(vec![t], af_o, "kt_tg_to_array_f64($c, $0)"),
+        TRt::ToArrayI => sp(vec![t], ai_o, "kt_tg_to_array_i64($c, $0)"),
+        TRt::FullF(d) => sp(vec![f, ai], to, &format!("kt_tg_full_f($c, {d}, $0, $1)")),
+        TRt::FullI(d) => sp(vec![i, ai], to, &format!("kt_tg_full_i($c, {d}, $0, $1)")),
+        TRt::FullB => sp(vec![b, ai], to, "kt_tg_full_b($c, $0, $1)"),
+        TRt::Shape => sp(vec![t], ai_o, "kt_tg_shape($c, $0)"),
+        TRt::Dim => rt_spec(vec![t, i], vec![i], false, true, "kt_tg_dim($c, $0, $1)"),
+        TRt::Numel => rt_spec(vec![t], vec![i], false, false, "kt_tg_numel($0)"),
+        TRt::GetF(r) | TRt::GetI(r) | TRt::GetB(r) => {
+            let (res, name) = match op {
+                TRt::GetF(_) => (f, "f"),
+                TRt::GetI(_) => (i, "i"),
+                _ => (b, "b"),
+            };
+            let mut ps = vec![t];
+            let mut ix = Vec::new();
+            for k in 0..4usize {
+                if k < r as usize {
+                    ps.push(i);
+                    ix.push(format!("${}", k + 1));
+                } else {
+                    ix.push("0".to_string());
+                }
+            }
+            rt_spec(ps, vec![res], false, true, &format!("kt_tg_get_{name}($c, $0, {r}, {})", ix.join(", ")))
+        }
+        TRt::ItemF => rt_spec(vec![t], vec![f], false, true, "kt_tg_item_f($c, $0)"),
+        TRt::ItemI => rt_spec(vec![t], vec![i], false, true, "kt_tg_item_i($c, $0)"),
+        TRt::ItemB => rt_spec(vec![t], vec![b], false, true, "kt_tg_item_b($c, $0)"),
+        TRt::Cast(d) => sp(vec![t], to, &format!("kt_tg_cast($c, $0, {d})")),
+        TRt::Reshape => sp(vec![t, ai], to, "kt_tg_reshape($c, $0, $1)"),
+        TRt::Permute => sp(vec![t, ai], to, "kt_tg_permute($c, $0, $1)"),
+        TRt::Broadcast => sp(vec![t, ai], to, "kt_tg_broadcast($c, $0, $1)"),
+        TRt::Unbroadcast => sp(vec![t, ai], to, "kt_tg_unbroadcast($c, $0, $1)"),
+        TRt::Concat => sp(vec![t, t, i], to, "kt_tg_concat($c, $0, $1, $2)"),
+        TRt::Slice => sp(vec![t, ai, ai], to, "kt_tg_slice($c, $0, $1, $2)"),
+        TRt::Pad => sp(vec![t, ai, ai], to, "kt_tg_pad($c, $0, $1, $2)"),
+        TRt::Gather => sp(vec![t, t, i], to, "kt_tg_gather($c, $0, $1, $2)"),
+        TRt::ScatterNew => sp(vec![t, t, i, ai], to, "kt_tg_scatter_new($c, $0, $1, $2, $3)"),
+        TRt::ScatterInto => sp(vec![t, t, t, i], to, "kt_tg_scatter_into($c, $0, $1, $2, $3)"),
+        TRt::Select => sp(vec![t, t, t], to, "kt_tg_select($c, $0, $1, $2)"),
+        TRt::Unary(k) => sp(vec![to], to, &format!("kt_tg_unary($c, $0, {k})")),
+        TRt::Binary(k) => sp(vec![to, to], to, &format!("kt_tg_binary($c, $0, $1, {k})")),
+        TRt::Compare(k) => sp(vec![t, t], to, &format!("kt_tg_compare($c, $0, $1, {k})")),
+        TRt::Softmax => sp(vec![t, i], to, "kt_tg_softmax($c, $0, $1)"),
+        TRt::LayerNorm => sp(vec![t, t, t, f], to, "kt_tg_layernorm($c, $0, $1, $2, $3)"),
+        TRt::MatMul => sp(vec![t, t], to, "kt_tg_matmul($c, $0, $1)"),
+        TRt::Bmm => sp(vec![t, t], to, "kt_tg_bmm($c, $0, $1)"),
+        TRt::DotF => sp(vec![t, t], f, "kt_tg_dot_f($c, $0, $1)"),
+        TRt::DotI => sp(vec![t, t], i, "kt_tg_dot_i($c, $0, $1)"),
+        TRt::DotGeneral => sp(vec![t, t, ai, ai, ai, ai], to, "kt_tg_dot_general($c, $0, $1, $2, $3, $4, $5)"),
+        TRt::Conv2d => sp(vec![t, t, ai], to, "kt_tg_conv2d($c, $0, $1, $2)"),
+        TRt::Conv2dBackInput => sp(vec![t, t, ai, ai], to, "kt_tg_conv2d_bi($c, $0, $1, $2, $3)"),
+        TRt::Conv2dBackWeight => sp(vec![t, t, ai, ai], to, "kt_tg_conv2d_bw($c, $0, $1, $2, $3)"),
+        TRt::SumF(s) => sp(vec![t], f, &format!("kt_tg_sum_f($c, $0, {})", s as u8)),
+        TRt::SumI => sp(vec![t], i, "kt_tg_sum_i($c, $0)"),
+        TRt::SumAxes(s) => sp(vec![t, ai], to, &format!("kt_tg_sum_axes($c, $0, $1, {})", s as u8)),
+        TRt::MaxF => sp(vec![t], f, "kt_tg_max_f($c, $0)"),
+        TRt::MaxI => sp(vec![t], i, "kt_tg_max_i($c, $0)"),
+        TRt::Argmax => sp(vec![t], i, "kt_tg_argmax($c, $0)"),
+        TRt::MeanF => sp(vec![t], f, "kt_tg_mean_f($c, $0)"),
+        TRt::Show => sp(vec![t], s_o, "kt_tg_show($c, $0)"),
+        TRt::Eq => rt_spec(vec![t, t], vec![b], false, false, "kt_tg_eq($0, $1)"),
+        TRt::Cmp => rt_spec(vec![t, t], vec![i], false, false, "kt_tg_cmp($0, $1)"),
+        TRt::SameBits => rt_spec(vec![f, f], vec![b], false, false, "kt_tg_same_bits($0, $1)"),
+    }
+}
+
 fn num_spec(op: NumOp, k: ScalarKind) -> Option<RtSpec> {
     use Mode::Copy as Cp;
     let s = (RtTy::Scalar(k), Cp);

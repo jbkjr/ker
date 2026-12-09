@@ -631,7 +631,7 @@ fn is_monomorphic(t: &core_ir::IrType) -> bool {
         Tuple(ts) | Adt(_, ts) => ts.iter().all(is_monomorphic),
         Record(fs) => fs.iter().all(|(_, t)| is_monomorphic(t)),
         Fn(ps, r) | Cont(ps, r) => ps.iter().all(is_monomorphic) && is_monomorphic(r),
-        I8 | I16 | I32 | U8 | U16 | U32 | U64 | F32 | Char | Bytes | Cap(_) => true,
+        I8 | I16 | I32 | U8 | U16 | U32 | U64 | F32 | Char | Bytes | Cap(_) | Tensor(..) => true,
     }
 }
 

@@ -49,6 +49,10 @@ fn extract_ker_fences(markdown: &str) -> Vec<(usize, String)> {
 }
 
 fn check_doc_snippets(rel_path: &str, min_blocks: usize, native_parity: bool) {
+    check_doc_snippets_inner(rel_path, min_blocks, native_parity, false);
+}
+
+fn check_doc_snippets_inner(rel_path: &str, min_blocks: usize, native_parity: bool, asan_stats: bool) {
     let path = repo_root().join(rel_path);
     let md = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
@@ -105,31 +109,87 @@ fn check_doc_snippets(rel_path: &str, min_blocks: usize, native_parity: bool) {
                 .unwrap_or_else(|e| panic!("doc snippet {} trapped in main: {}", label, e));
 
             if native_parity {
-                let report = native::build_binary(
-                    &prog,
-                    &NativeOptions {
-                        output: tmp_dir.join(format!("doc_native_{}", i)),
-                        ..NativeOptions::default()
-                    },
-                )
-                .unwrap_or_else(|e| panic!("doc snippet {} failed native build: {}", label, e));
-                let out = Command::new(&report.binary_path)
-                    .output()
-                    .expect("run native doc snippet");
-                assert!(
-                    out.status.success(),
-                    "doc snippet {} failed native run:\nstdout:\n{}\nstderr:\n{}",
-                    label,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr),
-                );
-                assert_eq!(
-                    host.stdout.as_bytes(),
-                    out.stdout.as_slice(),
-                    "doc snippet {} evaluator/native stdout mismatch",
-                    label,
-                );
-                let _ = std::fs::remove_file(&report.binary_path);
+                if asan_stats {
+                    let ev = Command::new(ker_bin())
+                        .args(["run", "--eval", file_path.to_str().unwrap()])
+                        .output()
+                        .expect("spawn ker run --eval");
+                    assert!(
+                        ev.status.success(),
+                        "doc snippet {} failed `ker run --eval`:\nstdout:\n{}\nstderr:\n{}",
+                        label,
+                        String::from_utf8_lossy(&ev.stdout),
+                        String::from_utf8_lossy(&ev.stderr),
+                    );
+                    let nat = Command::new(ker_bin())
+                        .args(["run", "--native-only", "--asan", "--stats", file_path.to_str().unwrap()])
+                        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+                        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+                        .output()
+                        .expect("spawn ker run --native-only --asan --stats");
+                    let nat_err = String::from_utf8_lossy(&nat.stderr);
+                    for bad in ["AddressSanitizer", "runtime error:", "LeakSanitizer", "UndefinedBehaviorSanitizer"] {
+                        assert!(!nat_err.contains(bad), "doc snippet {} sanitizer report:\n{}", label, nat_err);
+                    }
+                    assert!(
+                        nat.status.success(),
+                        "doc snippet {} failed `ker run --native-only --asan --stats`:\nstdout:\n{}\nstderr:\n{}",
+                        label,
+                        String::from_utf8_lossy(&nat.stdout),
+                        nat_err,
+                    );
+                    let ev_out = String::from_utf8_lossy(&ev.stdout);
+                    let nat_raw = String::from_utf8_lossy(&nat.stdout);
+                    let nat_out: String = nat_raw.lines().filter(|l| !l.starts_with("STATS ")).map(|l| format!("{l}\n")).collect();
+                    assert_eq!(
+                        ev_out.as_ref(),
+                        nat_out.as_str(),
+                        "doc snippet {} evaluator/native stdout mismatch",
+                        label,
+                    );
+                    assert_eq!(
+                        host.stdout,
+                        ev_out.as_ref(),
+                        "doc snippet {} in-process/CLI evaluator stdout mismatch",
+                        label,
+                    );
+                    let exit_line = nat_raw
+                        .lines()
+                        .find(|l| l.starts_with("STATS label=exit "))
+                        .unwrap_or_else(|| panic!("doc snippet {} missing STATS label=exit line:\n{}", label, nat_raw));
+                    let live_bytes: i64 = exit_line
+                        .split_whitespace()
+                        .find_map(|kv| kv.strip_prefix("live_bytes="))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| panic!("doc snippet {} missing live_bytes in: {}", label, exit_line));
+                    assert_eq!(live_bytes, 0, "doc snippet {} leaked native heap bytes:\n{}", label, exit_line);
+                } else {
+                    let report = native::build_binary(
+                        &prog,
+                        &NativeOptions {
+                            output: tmp_dir.join(format!("doc_native_{}", i)),
+                            ..NativeOptions::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("doc snippet {} failed native build: {}", label, e));
+                    let out = Command::new(&report.binary_path)
+                        .output()
+                        .expect("run native doc snippet");
+                    assert!(
+                        out.status.success(),
+                        "doc snippet {} failed native run:\nstdout:\n{}\nstderr:\n{}",
+                        label,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                    assert_eq!(
+                        host.stdout.as_bytes(),
+                        out.stdout.as_slice(),
+                        "doc snippet {} evaluator/native stdout mismatch",
+                        label,
+                    );
+                    let _ = std::fs::remove_file(&report.binary_path);
+                }
             }
         }
 
@@ -203,6 +263,27 @@ fn reference_ch4_passes_ker_doc_test() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("7 passed, 0 failed"), "{}", stdout);
+}
+
+/// Chapter 5 (v0.8): typed index sets, pure tensors, comprehensions,
+/// compile-time AD, `@exact`/`@kernel`, StableHLO export and `[numerical]`.
+/// Every block is canonically formatted and passes `--eval == --native-only --asan --stats`
+/// with `live_bytes == 0`.
+#[test]
+fn reference_ch5_ker_snippets_check_test_and_run_natively() {
+    check_doc_snippets_inner("docs/reference/05-tensors-and-ad.md", 10, true, true);
+}
+
+#[test]
+fn reference_ch5_passes_ker_doc_test() {
+    let out = Command::new(ker_bin())
+        .args(["doc", "--test", "docs/reference/05-tensors-and-ad.md"])
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn ker doc --test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("10 passed, 0 failed"), "{}", stdout);
 }
 
 #[test]

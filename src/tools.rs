@@ -154,6 +154,64 @@ pub struct Audit {
     /// Every trait law per `impl` and every effect law per `test laws`
     /// binding, with how it is verified (v0.4 L1).
     pub laws: Vec<LawEntry>,
+    /// v0.8 tensor numerics: the backend, the fast contractions, and the
+    /// `@exact` / `@kernel` functions.
+    pub numerical: NumericalAudit,
+}
+
+/// v0.8 `ker audit` numerics section.
+#[derive(Clone, Debug, Default)]
+pub struct NumericalAudit {
+    /// The package's `[numerical] backend` (`reference` for a single file).
+    pub backend: String,
+    /// `(function, operation, line)` of every fast (reassociating)
+    /// contraction user code calls: these run on `backend`.
+    pub fast_contractions: Vec<(String, String, usize)>,
+    /// `@exact` functions (no fast contraction anywhere inside).
+    pub exact: Vec<String>,
+    /// `@kernel` functions (exported by `ker build --emit-stablehlo`).
+    pub kernels: Vec<String>,
+}
+
+impl NumericalAudit {
+    fn of(c: &Checked) -> NumericalAudit {
+        let r = &c.resolved;
+        let line = |d: DefId, sp: crate::span::Span| c.sources.files().get(r.def(d).source.0 as usize).map(|f| f.line_col(sp.start).line).unwrap_or(0);
+        let fast = crate::tensor_attrs::fast_contractions(r).into_iter().map(|(d, op, sp)| (r.def(d).name.clone(), op.replace('`', ""), line(d, sp))).collect();
+        let names = |k: AttrKind| crate::tensor_attrs::attributed(r, k).into_iter().map(|d| r.def(d).name.clone()).collect();
+        NumericalAudit { backend: crate::pkg::manifest::NumericalBackend::Reference.as_str().to_string(), fast_contractions: fast, exact: names(AttrKind::Exact), kernels: names(AttrKind::Kernel) }
+    }
+
+    /// Anything to report beyond the default backend.
+    pub fn is_interesting(&self) -> bool {
+        self.backend != "reference" || !self.fast_contractions.is_empty() || !self.exact.is_empty() || !self.kernels.is_empty()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = format!("\nnumerical backend: {} (fast contractions run here; strict sums and @exact code never do)\n", self.backend);
+        if self.fast_contractions.is_empty() {
+            out.push_str("  fast contractions: none\n");
+        } else {
+            out.push_str(&format!("  fast contractions ({}):\n", self.fast_contractions.len()));
+            for (f, op, line) in &self.fast_contractions {
+                out.push_str(&format!("    {}  {} (line {})\n", f, op, line));
+            }
+        }
+        out.push_str(&format!("  @exact: {}\n", if self.exact.is_empty() { "none".to_string() } else { self.exact.join(", ") }));
+        out.push_str(&format!("  @kernel: {}\n", if self.kernels.is_empty() { "none".to_string() } else { self.kernels.join(", ") }));
+        out
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj()
+            .with("backend", self.backend.as_str())
+            .with(
+                "fast_contractions",
+                Json::Array(self.fast_contractions.iter().map(|(f, op, line)| Json::obj().with("function", f.as_str()).with("op", op.as_str()).with("line", *line)).collect()),
+            )
+            .with("exact", self.exact.clone())
+            .with("kernels", self.kernels.clone())
+    }
 }
 
 /// One law instance in `ker audit`.
@@ -1137,6 +1195,7 @@ pub fn audit(c: &Checked) -> Audit {
         entries,
         program,
         laws: law_entries(c),
+        numerical: NumericalAudit::of(c),
     }
 }
 
@@ -1227,6 +1286,9 @@ impl Audit {
                 out.push_str(&format!("  {:width$}  {}  ({}:{})\n", label, detail, l.file, l.line, width = width));
             }
         }
+        if self.numerical.is_interesting() {
+            out.push_str(&self.numerical.render());
+        }
         out
     }
 
@@ -1238,6 +1300,7 @@ impl Audit {
             .with("file", self.file.as_str())
             .with("source_digest", self.source_digest.as_str())
             .with("program", self.program.clone())
+            .with("numerical", self.numerical.to_json())
             .with(
                 "definitions",
                 Json::Array(
@@ -1475,6 +1538,7 @@ fn pattern_ty(r: &Resolved, te: &TypeExpr, vars: &mut HashMap<String, Ty>, s: &m
     Some(match te {
         TypeExpr::Var(v, _) => vars.get(v).cloned()?,
         TypeExpr::Infer(_) => s.fresh_ty(),
+        TypeExpr::Nat(n, _) => Ty::Con(crate::types::TyCon::Fin(*n), vec![]),
         TypeExpr::Tuple(items, _) if items.is_empty() => Ty::unit(),
         TypeExpr::Tuple(items, _) => Ty::Tuple(items.iter().map(|i| pattern_ty(r, i, vars, s)).collect::<Option<_>>()?),
         TypeExpr::Fn { params, ret, row, .. } => {

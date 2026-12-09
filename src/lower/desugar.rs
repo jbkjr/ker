@@ -344,9 +344,20 @@ impl<'r> Lowerer<'r> {
                 let tn = r.trait_(tr).name.as_str();
                 // `from_int` at `Int` and `from_float` at `Float` are the
                 // identity.
-                let identity = matches!((tn, &self_ty), ("FromInt", Ty::Con(TyCon::Int, _)) | ("FromFloat", Ty::Con(TyCon::Float, _)));
+                let identity = matches!((tn, &self_ty), ("FromInt", Ty::Con(TyCon::Int | TyCon::Fin(_), _)) | ("FromFloat", Ty::Con(TyCon::Float, _)));
                 if identity && args.len() == 1 {
                     return IrRhs::Atom(args[0].clone());
+                }
+                if let Ty::Con(TyCon::Tensor, _) = &self_ty {
+                    use crate::tensor::ad::{BinaryOp as Bo, UnaryOp as Uo};
+                    let top = match mname.as_str() {
+                        "add" => TensorOp::Binary(Bo::Add),
+                        "sub" => TensorOp::Binary(Bo::Sub),
+                        "mul" => TensorOp::Binary(Bo::Mul),
+                        "div" => TensorOp::Binary(Bo::Div),
+                        _ => TensorOp::Unary(Uo::Neg),
+                    };
+                    return IrRhs::Builtin { op: BuiltinOp::Tensor(top), args, arg_types: arg_tys };
                 }
                 let op = builtin_method_op(tn, &mname, &self_ty);
                 IrRhs::Builtin { op, args, arg_types: arg_tys }
@@ -419,6 +430,11 @@ impl<'r> Lowerer<'r> {
                 let effect_args = self.op_effect_args(cx, o, inst);
                 IrRhs::Perform { effect: self.effect_map[&op.effect], op: op.index as u32, args, effect_args, target: None }
             }
+            ValueRef::Builtin(bi) if self.is_tensor_builtin(bi) => {
+                let mut wb: Binds = Vec::new();
+                let a = self.tensor_call(&mut wcx, bi, inst, args, ptys.clone(), ret.clone(), Span::DUMMY, &mut wb);
+                IrRhs::Expr(Box::new(wrap(wb, IrExpr::Atom(a))))
+            }
             ValueRef::Builtin(bi) => IrRhs::Builtin { op: builtin_op(r.builtins[bi.index()].name, r.builtins[bi.index()].module), args, arg_types: ptys.clone() },
             ValueRef::Method(tr, i) => {
                 let mut wb: Binds = Vec::new();
@@ -459,6 +475,13 @@ impl<'r> Lowerer<'r> {
             Ty::Con(_, a) => a.clone(),
             _ => return None,
         };
+        if matches!(self_ty, Ty::Con(TyCon::Tensor, _)) {
+            return Some(match (mname.as_str(), args) {
+                ("index", [t, k]) => self.tensor_index(cx, &self_ty, t.clone(), k.clone(), ret.clone(), b),
+                ("has", [_, _]) => Atom::Bool(true),
+                _ => return None,
+            });
+        }
         if matches!(self_ty, Ty::Con(TyCon::Array, _)) {
             let elem = targs.first().cloned().unwrap_or(Ty::Error);
             return Some(match (mname.as_str(), args) {

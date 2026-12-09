@@ -667,6 +667,149 @@ impl<'r> Infer<'r> {
     }
 
 
+    fn tensor_set_sig(&mut self, bn: &str) -> (Vec<Ty>, Ty, Vec<Ty>) {
+        let elem = self.s.fresh_ty();
+        let dynset = |s: &mut Self, name: &str| Ty::Con(TyCon::DynFin, vec![s.s.fresh_rigid(name, Kind::Type)]);
+        let tensor = |e: &Ty, s: Ty| Ty::Con(TyCon::Tensor, vec![e.clone(), s]);
+        let (want, bound): (Vec<Ty>, Ty) = match bn {
+            "sized" => {
+                let n = dynset(self, "n");
+                (vec![Ty::Con(TyCon::Array, vec![elem.clone()])], tensor(&elem, n))
+            }
+            "refine_shape" => {
+                let (rr, cc) = (dynset(self, "r"), dynset(self, "c"));
+                (vec![Ty::Con(TyCon::Array, vec![elem.clone()]), Ty::Tuple(vec![Ty::int(), Ty::int()])], tensor(&elem, Ty::Tuple(vec![rr, cc])))
+            }
+            _ => {
+                let src = self.s.fresh_ty();
+                let w = dynset(self, "w");
+                (vec![tensor(&elem, src), Ty::int(), Ty::int()], tensor(&elem, w))
+            }
+        };
+        let mut sks = Vec::new();
+        bound.walk(&mut |x| {
+            if let Ty::Rigid(_) = x {
+                sks.push(x.clone());
+            }
+        });
+        (want, bound, sks)
+    }
+
+    fn tensor_skolems_escape(&mut self, sks: &[Ty], ret: &Ty, n0: u32, trail_mark: usize) -> bool {
+        let mut escapes = false;
+        self.s.zonk(ret).walk(&mut |x| escapes |= sks.contains(x));
+        if !escapes {
+            self.s.zonk(&self.ambient).walk(&mut |x| escapes |= sks.contains(x));
+        }
+        if !escapes {
+            let older: Vec<u32> = self.s.trail_since(trail_mark).iter().copied().filter(|u| *u < n0).collect();
+            for u in older {
+                self.s.zonk(&Ty::Var(u)).walk(&mut |x| escapes |= sks.contains(x));
+                if escapes {
+                    break;
+                }
+            }
+        }
+        if !escapes {
+            for oh in &self.open_handlers {
+                for (args, _) in &oh.seen {
+                    for a in args {
+                        self.s.zonk(a).walk(&mut |x| escapes |= sks.contains(x));
+                    }
+                }
+            }
+        }
+        if !escapes {
+            let outer: Vec<NodeId> = self.scope.iter().map(|(id, _)| *id).collect();
+            for id in outer {
+                for t in [self.out.binder_types.get(&id).cloned(), self.out.pat_types.get(&id).cloned()].into_iter().flatten() {
+                    self.s.zonk(&t).walk(&mut |x| escapes |= sks.contains(x));
+                }
+                if escapes {
+                    break;
+                }
+            }
+        }
+        escapes
+    }
+
+    /// v0.8 `tensor::sized(xs, fn(x) { ... })` / `tensor::refine_shape(...)`
+    /// / `tensor::window(...)`: direct callback form with the same skolem
+    /// scope and escape checks as `with x <- tensor::...`.
+    pub(super) fn call_tensor_set(&mut self, e: &'r Expr, callee: &'r Expr, bi: BuiltinId, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let bn = self.r.builtins[bi.index()].name;
+        let (want, bound, sks) = self.tensor_set_sig(bn);
+        for (a, t) in args[..want.len()].iter().zip(&want) {
+            self.expr(a, Some(t));
+        }
+        let ret = self.expected_or_fresh(expected);
+        let row = self.s.fresh_erow();
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
+        let cb = Ty::Fn(vec![bound], Box::new(ret.clone()), Box::new(row.clone()));
+        self.expr(args[want.len()], Some(&cb));
+        let escapes = self.tensor_skolems_escape(&sks, &ret, n0, trail_mark);
+        self.s.trail_end(was_trail);
+        if escapes {
+            let msg = format!("The index set opened by `tensor::{}` can't escape its callback (through the result or an outer variable).", bn);
+            self.error("E_SKOLEM_ESCAPE", e.span, msg).hint = Some("Return plain data, such as a `Float` or `tensor::to_array(x)`, from the callback.".into());
+        }
+        let mut ps = want;
+        ps.push(cb);
+        let fty = Ty::Fn(ps, Box::new(ret.clone()), Box::new(row.clone()));
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone() });
+        self.out.expr_types.insert(callee.id, fty);
+        self.use_effects_at(&row, e.span, bn, Some(e.id), true);
+        ret
+    }
+
+    /// v0.8 `with x <- tensor::sized(xs)` / `tensor::refine_shape(xs, (r, c))`
+    /// / `tensor::window(t, start, len)`: the rest of the block receives a
+    /// tensor over fresh runtime index sets (skolems) that cannot escape it
+    /// (through its result or an outer binding such as a captured `var`).
+    pub(super) fn with_tensor_set(&mut self, expr: &'r Expr, callee: &'r Expr, bi: BuiltinId, args: Vec<&'r Expr>, pat: Option<&'r Pat>, b: &'r Block, rest: usize, expected: Option<&Ty>) -> Ty {
+        let bn = self.r.builtins[bi.index()].name;
+        let (want, bound, sks) = self.tensor_set_sig(bn);
+        if args.len() != want.len() {
+            let msg = format!("`with x <- tensor::{}(...)` takes {} argument{}.", bn, want.len(), if want.len() == 1 { "" } else { "s" });
+            self.error("E_ARITY", expr.span, msg);
+            return Ty::Error;
+        }
+        for (a, t) in args.iter().zip(&want) {
+            self.expr(a, Some(t));
+        }
+        let ret = self.expected_or_fresh(expected);
+        let row = self.s.fresh_erow();
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
+        let saved = std::mem::replace(&mut self.ambient, row.clone());
+        self.ctx.push(EffCtx::Lambda);
+        let mark = self.scope.len();
+        if let Some(p) = pat {
+            self.pat(p, &bound);
+        }
+        self.block_from(b, rest, Some(&ret));
+        self.scope.truncate(mark);
+        self.ctx.pop();
+        self.ambient = saved;
+        let escapes = self.tensor_skolems_escape(&sks, &ret, n0, trail_mark);
+        self.s.trail_end(was_trail);
+        if escapes {
+            let msg = format!("The index set opened by `tensor::{}` can't escape the rest of its block (through the result or an outer variable).", bn);
+            self.error("E_SKOLEM_ESCAPE", expr.span, msg).hint = Some("Return plain data, such as a `Float` or `tensor::to_array(x)`, from the rest of the block.".into());
+        }
+        let cb = Ty::Fn(vec![bound], Box::new(ret.clone()), Box::new(row.clone()));
+        let mut ps = want;
+        ps.push(cb.clone());
+        let fty = Ty::Fn(ps, Box::new(ret.clone()), Box::new(row.clone()));
+        self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone() });
+        self.out.expr_types.insert(callee.id, fty);
+        self.use_effects_at(&row, expr.span, bn, Some(expr.id), true);
+        self.out.with_info.insert(expr.id, (cb, ret.clone()));
+        self.out.expr_types.insert(expr.id, ret.clone());
+        ret
+    }
+
     /// `h.op` on a named handler `h : E@s`: the operation, performing the
     /// instanced label `E@s`.
     pub(super) fn cap_op(&mut self, eff: EffectId, cargs: &[Ty], name: &str, span: Span, e: &'r Expr) -> Ty {

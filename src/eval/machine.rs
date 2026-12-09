@@ -406,6 +406,10 @@ pub(crate) struct Machine<'p, 'h> {
     pub(super) empty: Rc<[Value<'p>]>,
     pub(super) option_ty: Option<TypeIdx>,
     pub(super) ordering_ty: Option<TypeIdx>,
+    /// v0.8: the compile-time AD tracer, while one is recording.
+    pub(crate) tracer: Option<Box<super::trace::Tracer>>,
+    /// Step count at which a trace gives up (`E_AD_UNBOUNDED_MULTI`).
+    pub(crate) trace_budget: u64,
     /// Hand-written core-trait impls by type (`Program::core_impls`).
     pub(super) core: HashMap<(TypeIdx, CoreTrait), FnId>,
     /// v0.4-rc3: the law harness's evaluator intrinsics (functions the
@@ -472,6 +476,8 @@ impl<'p, 'h> Machine<'p, 'h> {
             empty: Rc::from(Vec::new()),
             option_ty,
             ordering_ty,
+            tracer: None,
+            trace_budget: u64::MAX,
             core: prog.core_impls.iter().map(|c| ((c.ty, c.trait_), c.func)).collect(),
             law_fns: prog
                 .functions
@@ -890,6 +896,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             let r = match step {
                 Step::Eval(e) => {
                     self.stats.steps += 1;
+                    if self.tracer.is_some() {
+                        self.trace_step_check()?;
+                    }
                     let len = self.stack.len();
                     if len > self.depth_limit {
                         // v0.4-rc3 (Fable High): only real nesting counts. A
@@ -1341,6 +1350,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let class = self.class_of(*func);
                 Value::Closure(Rc::new(ClosureValue { func: *func, captures, class }))
             }
+            IrRhs::Builtin { op: BuiltinOp::Tensor(t), args, .. } => self.tensor_builtin(*t, args, mv)?,
             IrRhs::Builtin { op, args, .. } => self.builtin(*op, args, mv)?,
             IrRhs::ContractCheck { kind, cond, message, source, blame, proved, .. } => match self.atom(cond) {
                 Value::Bool(true) => Value::Unit,
