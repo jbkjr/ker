@@ -1,0 +1,169 @@
+/// std::fs: path helpers and file reads and writes with typed errors.
+///
+/// Paths are `/`-separated strings. `normalize` resolves `.` and `..`
+/// lexically and never climbs above a relative path's start, so a joined
+/// path cannot escape its base. Reads and writes go through the prelude's
+/// `ReadFS` / `WriteFS` effects, which a package's `ker.caps` must grant.
+pub fn is_absolute(p: String) -> Bool { str::starts_with(p, "/") }
+
+/// The path's components, without empty ones or `.`, with `..` resolved;
+/// `None` when a relative path would climb above its start.
+pub fn components(p: String) -> Option[Array[String]] {
+  var out = []
+  var ok = true
+  for seg in str::split(p, "/") {
+    if seg == "" or seg == "." {
+      out = out
+    } else if seg == ".." {
+      if len(out) == 0 {
+        if not is_absolute(p) { ok = false }
+      } else {
+        var shorter = []
+        var i = 0
+        while i < len(out) - 1 {
+          shorter = push(shorter, out[i])
+          i += 1
+        }
+        out = shorter
+      }
+    } else {
+      out = push(out, seg)
+    }
+  }
+  if ok { Some(out) } else { None }
+}
+
+/// The lexically normalized path (`a/./b/../c` is `a/c`); `None` when a
+/// relative path climbs above its start.
+pub fn normalize(p: String) -> Option[String] {
+  match components(p) {
+    None => None,
+    Some(cs) => {
+      let body = str::join(cs, "/")
+      if is_absolute(p) {
+        Some("/{body}")
+      } else if body == "" {
+        Some(".")
+      } else {
+        Some(body)
+      }
+    }
+  }
+}
+
+/// `rel` under `base`; `None` when `rel` is absolute or climbs out of
+/// `base`.
+pub fn join_within(base: String, rel: String) -> Option[String] {
+  if is_absolute(rel) {
+    None
+  } else {
+    match components(rel) {
+      None => None,
+      Some(cs) => {
+        if len(cs) == 0 {
+          Some(base)
+        } else {
+          let tail = str::join(cs, "/")
+          if str::ends_with(base, "/") { Some("{base}{tail}") } else { Some("{base}/{tail}") }
+        }
+      }
+    }
+  }
+}
+
+/// The last component (`""` for `/`).
+pub fn base_name(p: String) -> String {
+  match components(p) {
+    Some(cs) => if len(cs) == 0 { "" } else { cs[len(cs) - 1] },
+    None => "",
+  }
+}
+
+/// Everything before the last component (`.` for a bare name).
+pub fn dir_name(p: String) -> String {
+  match components(p) {
+    Some(cs) => {
+      var head = []
+      var i = 0
+      while i < len(cs) - 1 {
+        head = push(head, cs[i])
+        i += 1
+      }
+      let body = str::join(head, "/")
+      if is_absolute(p) { "/{body}" } else if body == "" { "." } else { body }
+    }
+    None => ".",
+  }
+}
+
+/// The extension after the last `.` of the base name, if any.
+pub fn extension(p: String) -> Option[String] {
+  let b = base_name(p)
+  let parts = str::split(b, ".")
+  if len(parts) < 2 or (len(parts) == 2 and parts[0] == "") {
+    None
+  } else {
+    Some(parts[len(parts) - 1])
+  }
+}
+
+/// Read a whole file as text.
+pub fn read_text(path: String) -> Result[String, IoError] ! ReadFS { read_file(path) }
+
+/// Read a file as lines (without `\n` / `\r\n`).
+pub fn read_lines(path: String) -> Result[Array[String], IoError] ! ReadFS {
+  match read_file(path) {
+    Err(e) => Err(e),
+    Ok(text) => {
+      var out = []
+      if text != "" {
+        let lines = str::split(text, "\n")
+        var n = len(lines)
+        if str::ends_with(text, "\n") { n -= 1 }
+        var i = 0
+        while i < n {
+          var l = lines[i]
+          if str::ends_with(l, "\r") { l = str::slice(l, 0, str::char_len(l) - 1) }
+          out = push(out, l)
+          i += 1
+        }
+      }
+      Ok(out)
+    }
+  }
+}
+
+/// Write a whole file.
+pub fn write_text(path: String, content: String) -> Result[Unit, IoError] ! WriteFS { fs::try_write_text(path, content) }
+
+fn fake_files(body: () -> a ! {ReadFS | e}) -> a ! e {
+  handle body() {
+    read_file(path) => {
+      if path == "/data/a.txt" {
+        resume(Ok("one\r\ntwo\n"))
+      } else {
+        resume(Err(io_error::new(NotFound, path, "no such file")))
+      }
+    }
+  }
+}
+
+test "fs path helpers" {
+  let ok = normalize("a/./b/../c") == Some("a/c") and normalize("/x/../../y") == Some("/y") and normalize("../etc") == None and normalize("") == Some(".")
+  assert ok
+  let ok2 = join_within("/srv/data", "in/x.csv") == Some("/srv/data/in/x.csv") and join_within("/srv", "../etc/passwd") == None and join_within("/srv", "/etc") == None
+  assert ok2
+  let ok3 = base_name("/a/b.tar.gz") == "b.tar.gz" and dir_name("/a/b.tar.gz") == "/a" and dir_name("b") == "." and extension("/a/b.tar.gz") == Some("gz")
+  assert ok3
+  let ok4 = extension(".bashrc") == None and extension("Makefile") == None and base_name("/") == ""
+  assert ok4
+}
+
+test "fs reads through ReadFS" {
+  let lines = fake_files(fn() { read_lines("/data/a.txt") })
+  let ok = match lines { Ok(ls) => ls == ["one", "two"], Err(_) => false }
+  assert ok
+  let missing = fake_files(fn() { read_text("/data/missing") })
+  let ok2 = match missing { Ok(_) => false, Err(e) => e.kind() == NotFound }
+  assert ok2
+}

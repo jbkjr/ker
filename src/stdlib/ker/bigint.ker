@@ -1,0 +1,519 @@
+/// std::bigint: arbitrary-precision signed integers.
+///
+/// A `BigInt` is a sign and a magnitude of base-10^9 limbs, least
+/// significant first, with no leading zero limbs; zero is never negative.
+/// That canonical form makes the derived `==` numeric equality; use
+/// `compare` for numeric order. Division truncates toward zero (the
+/// remainder takes the dividend's sign), as in C, Rust and `int::quot`.
+pub struct BigInt { neg: Bool, mag: Array[Int] }
+
+fn limb_base() -> Int { 1000000000 }
+
+fn trim_mag(m: Array[Int]) -> Array[Int] {
+  var n = len(m)
+  while n > 0 and m[n - 1] == 0 {
+    n -= 1
+  }
+  var out = []
+  var i = 0
+  while i < n {
+    out = push(out, m[i])
+    i += 1
+  }
+  out
+}
+
+fn make(neg: Bool, mag: Array[Int]) -> BigInt {
+  let m = trim_mag(mag)
+  BigInt { neg: neg and len(m) > 0, mag: m }
+}
+
+pub fn zero() -> BigInt { BigInt { neg: false, mag: [] } }
+
+pub fn is_zero(a: BigInt) -> Bool { len(a.mag) == 0 }
+
+pub fn is_negative(a: BigInt) -> Bool { a.neg }
+
+/// Any `Int`, including the most negative one.
+pub fn from_int(n: Int) -> BigInt {
+  var q = n
+  var mag = []
+  while q != 0 {
+    mag = push(mag, abs(int::rem(q, limb_base())))
+    q = int::quot(q, limb_base())
+  }
+  make(n < 0, mag)
+}
+
+/// The value as an `Int`, when it fits.
+pub fn to_int(a: BigInt) -> Option[Int] {
+  if compare(a, from_int(9223372036854775807)) > 0 or compare(a, from_int(-9223372036854775807 - 1)) < 0 {
+    None
+  } else {
+    var acc = 0
+    var i = len(a.mag) - 1
+    while i >= 0 {
+      if a.neg {
+        acc = acc * limb_base() - a.mag[i]
+      } else {
+        acc = acc * limb_base() + a.mag[i]
+      }
+      i -= 1
+    }
+    Some(acc)
+  }
+}
+
+fn cmp_mag(a: Array[Int], b: Array[Int]) -> Int {
+  if len(a) != len(b) {
+    if len(a) < len(b) { -1 } else { 1 }
+  } else {
+    var i = len(a) - 1
+    var r = 0
+    while i >= 0 and r == 0 {
+      if a[i] < b[i] {
+        r = -1
+      } else if a[i] > b[i] {
+        r = 1
+      }
+      i -= 1
+    }
+    r
+  }
+}
+
+/// -1, 0 or 1 as `a` is less than, equal to or greater than `b`.
+pub fn compare(a: BigInt, b: BigInt) -> Int {
+  if a.neg != b.neg {
+    if a.neg { -1 } else { 1 }
+  } else if a.neg {
+    cmp_mag(b.mag, a.mag)
+  } else {
+    cmp_mag(a.mag, b.mag)
+  }
+}
+
+fn add_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
+  var out = []
+  var carry = 0
+  var i = 0
+  let n = max(len(a), len(b))
+  while i < n {
+    var t = carry
+    if i < len(a) { t += a[i] }
+    if i < len(b) { t += b[i] }
+    out = push(out, t % limb_base())
+    carry = floor_div(t, limb_base())
+    i += 1
+  }
+  if carry > 0 { out = push(out, carry) }
+  out
+}
+
+/// `a - b` for `|a| >= |b|`.
+fn sub_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
+  var out = []
+  var borrow = 0
+  var i = 0
+  while i < len(a) {
+    var t = a[i] - borrow
+    if i < len(b) { t -= b[i] }
+    if t < 0 {
+      t += limb_base()
+      borrow = 1
+    } else {
+      borrow = 0
+    }
+    out = push(out, t)
+    i += 1
+  }
+  trim_mag(out)
+}
+
+pub fn neg(a: BigInt) -> BigInt { make(not a.neg, a.mag) }
+
+pub fn abs_big(a: BigInt) -> BigInt { make(false, a.mag) }
+
+pub fn add(a: BigInt, b: BigInt) -> BigInt {
+  if a.neg == b.neg {
+    make(a.neg, add_mag(a.mag, b.mag))
+  } else if cmp_mag(a.mag, b.mag) >= 0 {
+    make(a.neg, sub_mag(a.mag, b.mag))
+  } else {
+    make(b.neg, sub_mag(b.mag, a.mag))
+  }
+}
+
+pub fn sub(a: BigInt, b: BigInt) -> BigInt { add(a, neg(b)) }
+
+fn zeros(n: Int) -> Array[Int] {
+  var out = []
+  var i = 0
+  while i < n {
+    out = push(out, 0)
+    i += 1
+  }
+  out
+}
+
+fn mul_mag(a: Array[Int], b: Array[Int]) -> Array[Int] {
+  if len(a) == 0 or len(b) == 0 {
+    []
+  } else {
+    var out = zeros(len(a) + len(b))
+    var i = 0
+    while i < len(a) {
+      var carry = 0
+      var j = 0
+      while j < len(b) {
+        let t = out[i + j] + a[i] * b[j] + carry
+        out[i + j] = t % limb_base()
+        carry = floor_div(t, limb_base())
+        j += 1
+      }
+      var k = i + len(b)
+      while carry > 0 {
+        let t = out[k] + carry
+        out[k] = t % limb_base()
+        carry = floor_div(t, limb_base())
+        k += 1
+      }
+      i += 1
+    }
+    trim_mag(out)
+  }
+}
+
+pub fn mul(a: BigInt, b: BigInt) -> BigInt { make(a.neg != b.neg, mul_mag(a.mag, b.mag)) }
+
+/// `m * k + c` for a small `0 <= k, c < 10^9`.
+fn mul_small_add(m: Array[Int], k: Int, c: Int) -> Array[Int] {
+  var out = []
+  var carry = c
+  var i = 0
+  while i < len(m) {
+    let t = m[i] * k + carry
+    out = push(out, t % limb_base())
+    carry = floor_div(t, limb_base())
+    i += 1
+  }
+  while carry > 0 {
+    out = push(out, carry % limb_base())
+    carry = floor_div(carry, limb_base())
+  }
+  trim_mag(out)
+}
+
+/// `(m / d, m % d)` for a small `0 < d < 10^9`.
+fn divmod_small(m: Array[Int], d: Int) -> (Array[Int], Int) {
+  var q = zeros(len(m))
+  var r = 0
+  var i = len(m) - 1
+  while i >= 0 {
+    let cur = r * limb_base() + m[i]
+    q[i] = floor_div(cur, d)
+    r = cur % d
+    i -= 1
+  }
+  (trim_mag(q), r)
+}
+
+/// Schoolbook long division of magnitudes, one base-10^9 quotient limb at a
+/// time; each limb is found by binary search.
+fn divmod_mag(a: Array[Int], b: Array[Int]) -> (Array[Int], Array[Int]) {
+  if cmp_mag(a, b) < 0 {
+    ([], a)
+  } else if len(b) == 1 {
+    let (q, r) = divmod_small(a, b[0])
+    (q, trim_mag([r]))
+  } else {
+    var q = zeros(len(a))
+    var rem = []
+    var i = len(a) - 1
+    while i >= 0 {
+      rem = mul_small_add(rem, limb_base(), a[i])
+      var lo = 0
+      var hi = limb_base() - 1
+      while lo < hi {
+        let mid = floor_div(lo + hi + 1, 2)
+        if cmp_mag(mul_small_add(b, mid, 0), rem) <= 0 {
+          lo = mid
+        } else {
+          hi = mid - 1
+        }
+      }
+      q[i] = lo
+      if lo > 0 {
+        rem = sub_mag(rem, mul_small_add(b, lo, 0))
+      }
+      i -= 1
+    }
+    (trim_mag(q), rem)
+  }
+}
+
+/// `(a quot b, a rem b)`, truncating toward zero; `None` when `b` is zero.
+pub fn div_rem(a: BigInt, b: BigInt) -> Option[(BigInt, BigInt)] {
+  if is_zero(b) {
+    None
+  } else {
+    let (q, r) = divmod_mag(a.mag, b.mag)
+    Some((make(a.neg != b.neg, q), make(a.neg, r)))
+  }
+}
+
+/// `a` to the power `e`; `None` for a negative `e`.
+pub fn pow(a: BigInt, e: Int) -> Option[BigInt] {
+  if e < 0 {
+    None
+  } else {
+    var result = from_int(1)
+    var base = a
+    var k = e
+    while k > 0 {
+      if k % 2 == 1 { result = mul(result, base) }
+      k = floor_div(k, 2)
+      if k > 0 { base = mul(base, base) }
+    }
+    Some(result)
+  }
+}
+
+/// The non-negative greatest common divisor (`gcd(0, 0) == 0`).
+pub fn gcd(a: BigInt, b: BigInt) -> BigInt {
+  var x = abs_big(a)
+  var y = abs_big(b)
+  while not is_zero(y) {
+    let (_, r) = divmod_mag(x.mag, y.mag)
+    x = y
+    y = make(false, r)
+  }
+  x
+}
+
+fn is_digit(c: String) -> Bool { c >= "0" and c <= "9" }
+
+fn digit_value(c: String) -> Int {
+  match str::parse_int(c) {
+    Ok(n) => n,
+    Err(_) => 0,
+  }
+}
+
+/// A decimal integer with an optional `+` or `-` sign.
+pub fn parse(s: String) -> Option[BigInt] {
+  let cs = str::chars(s)
+  var start = 0
+  var negative = false
+  if len(cs) > 0 and (cs[0] == "-" or cs[0] == "+") {
+    negative = cs[0] == "-"
+    start = 1
+  }
+  if start >= len(cs) {
+    None
+  } else {
+    var ok = true
+    var mag = []
+    var i = start
+    while i < len(cs) {
+      if is_digit(cs[i]) {
+        mag = mul_small_add(mag, 10, digit_value(cs[i]))
+      } else {
+        ok = false
+      }
+      i += 1
+    }
+    if ok { Some(make(negative, mag)) } else { None }
+  }
+}
+
+fn pad9(n: Int) -> String {
+  var s = show(n)
+  while str::len(s) < 9 {
+    s = "0{s}"
+  }
+  s
+}
+
+/// Decimal, with a leading `-` when negative.
+pub fn to_string(a: BigInt) -> String {
+  if is_zero(a) {
+    "0"
+  } else {
+    var parts = []
+    if a.neg { parts = push(parts, "-") }
+    var i = len(a.mag) - 1
+    parts = push(parts, show(a.mag[i]))
+    i -= 1
+    while i >= 0 {
+      parts = push(parts, pad9(a.mag[i]))
+      i -= 1
+    }
+    str::join(parts, "")
+  }
+}
+
+fn hex_value(c: String) -> Int {
+  if is_digit(c) {
+    digit_value(c)
+  } else {
+    match c {
+      "a" => 10, "b" => 11, "c" => 12, "d" => 13, "e" => 14, "f" => 15,
+      "A" => 10, "B" => 11, "C" => 12, "D" => 13, "E" => 14, "F" => 15,
+      _ => -1,
+    }
+  }
+}
+
+fn hex_digit(d: Int) -> String {
+  let digits = str::chars("0123456789abcdef")
+  digits[d]
+}
+
+/// Hexadecimal with an optional sign and an optional `0x` / `0X` prefix.
+pub fn parse_hex(s: String) -> Option[BigInt] {
+  let cs = str::chars(s)
+  var i = 0
+  var negative = false
+  if len(cs) > 0 and (cs[0] == "-" or cs[0] == "+") {
+    negative = cs[0] == "-"
+    i = 1
+  }
+  if i + 1 < len(cs) and cs[i] == "0" and (cs[i + 1] == "x" or cs[i + 1] == "X") {
+    i += 2
+  }
+  if i >= len(cs) {
+    None
+  } else {
+    var ok = true
+    var mag = []
+    while i < len(cs) {
+      let d = hex_value(cs[i])
+      if d < 0 {
+        ok = false
+      } else {
+        mag = mul_small_add(mag, 16, d)
+      }
+      i += 1
+    }
+    if ok { Some(make(negative, mag)) } else { None }
+  }
+}
+
+/// Lowercase hexadecimal without a prefix, with a leading `-` when negative.
+pub fn to_hex(a: BigInt) -> String {
+  if is_zero(a) {
+    "0"
+  } else {
+    var digits = []
+    var m = a.mag
+    while len(m) > 0 {
+      let (q, r) = divmod_small(m, 16)
+      digits = push(digits, hex_digit(r))
+      m = q
+    }
+    var parts = []
+    if a.neg { parts = push(parts, "-") }
+    var i = len(digits) - 1
+    while i >= 0 {
+      parts = push(parts, digits[i])
+      i -= 1
+    }
+    str::join(parts, "")
+  }
+}
+
+fn big(s: String) -> BigInt {
+  match parse(s) {
+    Some(b) => b,
+    None => zero(),
+  }
+}
+
+fn dec(a: BigInt) -> String { to_string(a) }
+
+test "bigint parse and format round trip" {
+  let ok = dec(big("0")) == "0" and dec(big("-0")) == "0" and dec(big("+42")) == "42"
+  assert ok
+  let long = "-123456789012345678901234567890"
+  let ok2 = dec(big(long)) == long and dec(big("1000000000")) == "1000000000"
+  assert ok2
+  let bad = parse("12a") == None and parse("") == None and parse("-") == None
+  assert bad
+}
+
+test "bigint from_int and to_int at the edges" {
+  let lo = from_int(-9223372036854775807 - 1)
+  let ok = dec(lo) == "-9223372036854775808" and to_int(lo) == Some(-9223372036854775807 - 1)
+  assert ok
+  let hi = add(from_int(9223372036854775807), from_int(1))
+  let ok2 = to_int(hi) == None and dec(hi) == "9223372036854775808"
+  assert ok2
+}
+
+test "bigint add and sub" {
+  let a = big("999999999999999999")
+  let ok = dec(add(a, from_int(1))) == "1000000000000000000" and dec(sub(from_int(5), from_int(12))) == "-7"
+  assert ok
+  let ok2 = dec(add(big("-1000000000"), big("1"))) == "-999999999" and is_zero(sub(a, a))
+  assert ok2
+  let ok3 = dec(add(from_int(-3), from_int(-4))) == "-7" and dec(sub(from_int(-3), from_int(-4))) == "1"
+  assert ok3
+}
+
+test "bigint mul and pow" {
+  let ok = dec(mul(big("123456789123456789"), big("-987654321987654321"))) == "-121932631356500531347203169112635269"
+  assert ok
+  let p = pow(from_int(2), 100)
+  let ok2 = p == Some(big("1267650600228229401496703205376")) and pow(from_int(7), -1) == None
+  assert ok2
+  let ok3 = pow(from_int(-3), 3) == Some(from_int(-27)) and pow(zero(), 0) == Some(from_int(1))
+  assert ok3
+}
+
+test "bigint div_rem truncates toward zero" {
+  let ok = div_rem(from_int(7), from_int(2)) == Some((from_int(3), from_int(1)))
+  assert ok
+  let ok2 = div_rem(from_int(-7), from_int(2)) == Some((from_int(-3), from_int(-1)))
+  assert ok2
+  let ok3 = div_rem(from_int(7), from_int(-2)) == Some((from_int(-3), from_int(1))) and div_rem(from_int(1), zero()) == None
+  assert ok3
+  let n = big("1267650600228229401496703205376")
+  let d = big("98765432109876543")
+  let ok4 = div_rem(n, d) == Some((big("12834962325866"), big("87847483307644138")))
+  assert ok4
+  let ok5 = div_rem(from_int(5), from_int(9)) == Some((zero(), from_int(5)))
+  assert ok5
+}
+
+test "bigint gcd and compare" {
+  let ok = gcd(from_int(48), from_int(-18)) == from_int(6) and gcd(zero(), zero()) == zero()
+  assert ok
+  let ok2 = gcd(big("1267650600228229401496703205376"), big("1000000000000")) == big("4096")
+  assert ok2
+  let ok3 = compare(from_int(-5), from_int(3)) == -1 and compare(big("100000000000"), big("99999999999")) == 1 and compare(from_int(-2), from_int(-2)) == 0
+  assert ok3
+  let ok4 = compare(from_int(-10), from_int(-9)) == -1
+  assert ok4
+}
+
+test "bigint hex" {
+  let ok = to_hex(from_int(255)) == "ff" and to_hex(from_int(-4096)) == "-1000" and to_hex(zero()) == "0"
+  assert ok
+  let ok2 = parse_hex("0xFF") == Some(from_int(255)) and parse_hex("-0x10") == Some(from_int(-16)) and parse_hex("0xg") == None
+  assert ok2
+  let p = pow(from_int(2), 128)
+  let ok3 = Some(to_hex(match p { Some(v) => v, None => zero() })) == Some("100000000000000000000000000000000")
+  assert ok3
+}
+
+test "bigint add is commutative" (a: Int, b: Int) {
+  add(from_int(a), from_int(b)) == add(from_int(b), from_int(a))
+}
+
+test "bigint div_rem reconstructs" (a: Int, b: Int) {
+  match div_rem(from_int(a), from_int(b)) {
+    None => b == 0,
+    Some((q, r)) => add(mul(q, from_int(b)), r) == from_int(a) and compare(abs_big(r), abs_big(from_int(b))) < 0,
+  }
+}

@@ -1,0 +1,156 @@
+/// std::arena: an `Arena[t]` of values addressed by typed `Id[t]` handles.
+///
+/// Graphs, ECS worlds and compiler IRs store their nodes in one arena and
+/// link them by `Id`, with no mutable references. An arena is a value:
+/// updating a uniquely owned arena happens in place, and an older snapshot
+/// stays valid. A removed slot is reused only after its generation is
+/// bumped, so a stale `Id` finds nothing instead of the new occupant.
+pub struct Id[t] { index: Int, gen: Int, tag: Option[t] }
+
+pub struct Arena[t] { values: Array[Option[t]], gens: Array[Int], free: Array[Int], count: Int }
+
+pub fn empty() -> Arena[t] { Arena { values: [], gens: [], free: [], count: 0 } }
+
+pub fn size(a: Arena[t]) -> Int { a.count }
+
+/// The handle's slot number (for display and ordering).
+pub fn id_index(id: Id[t]) -> Int { id.index }
+
+fn mk_id(index: Int, gen: Int) -> Id[t] { Id { index, gen, tag: None } }
+
+fn occupied(o: Option[t]) -> Bool {
+  match o {
+    Some(_) => true,
+    None => false,
+  }
+}
+
+fn live(a: Arena[t], id: Id[t]) -> Bool {
+  id.index >= 0 and id.index < len(a.gens) and a.gens[id.index] == id.gen and occupied(a.values[id.index])
+}
+
+/// Store `v`, reusing a freed slot when there is one.
+pub fn insert(a: Arena[t], v: t) -> (Arena[t], Id[t]) {
+  var ar = a
+  if len(ar.free) > 0 {
+    let i = ar.free[len(ar.free) - 1]
+    var rest = []
+    var k = 0
+    while k < len(ar.free) - 1 {
+      rest = push(rest, ar.free[k])
+      k += 1
+    }
+    ar.free = rest
+    ar.values[i] = Some(v)
+    ar.count += 1
+    (ar, mk_id(i, ar.gens[i]))
+  } else {
+    let i = len(ar.values)
+    ar.values = push(ar.values, Some(v))
+    ar.gens = push(ar.gens, 0)
+    ar.count += 1
+    (ar, mk_id(i, 0))
+  }
+}
+
+pub fn get(a: Arena[t], id: Id[t]) -> Option[t] {
+  if live(a, id) { a.values[id.index] } else { None }
+}
+
+pub fn contains(a: Arena[t], id: Id[t]) -> Bool { live(a, id) }
+
+/// Replace the value behind a live `id`; `None` when `id` is stale.
+pub fn set(a: Arena[t], id: Id[t], v: t) -> Option[Arena[t]] {
+  if live(a, id) {
+    var ar = a
+    ar.values[id.index] = Some(v)
+    Some(ar)
+  } else {
+    None
+  }
+}
+
+/// Remove the value behind `id` (every copy of `id` goes stale).
+pub fn remove(a: Arena[t], id: Id[t]) -> (Arena[t], Option[t]) {
+  if live(a, id) {
+    var ar = a
+    let old = ar.values[id.index]
+    ar.values[id.index] = None
+    ar.gens[id.index] = ar.gens[id.index] + 1
+    ar.free = push(ar.free, id.index)
+    ar.count -= 1
+    (ar, old)
+  } else {
+    (a, None)
+  }
+}
+
+/// The live handles, in slot order.
+pub fn ids(a: Arena[t]) -> Array[Id[t]] {
+  var out = []
+  var i = 0
+  while i < len(a.values) {
+    if occupied(a.values[i]) {
+      out = push(out, mk_id(i, a.gens[i]))
+    }
+    i += 1
+  }
+  out
+}
+
+fn unwrap_or(o: Option[t], d: t) -> t {
+  match o {
+    Some(x) => x,
+    None => d,
+  }
+}
+
+test "arena insert get remove and stale ids" {
+  let (a1, x) = insert(empty(), "x")
+  let (a2, y) = insert(a1, "y")
+  let ok = size(a2) == 2 and get(a2, x) == Some("x") and get(a2, y) == Some("y")
+  assert ok
+  let (a3, gone) = remove(a2, x)
+  let ok2 = gone == Some("x") and get(a3, x) == None and size(a3) == 1
+  assert ok2
+  let (a4, z) = insert(a3, "z")
+  let ok3 = id_index(z) == id_index(x) and z != x and get(a4, x) == None and get(a4, z) == Some("z")
+  assert ok3
+  let (_, again) = remove(a4, x)
+  let ok4 = again == None and get(a2, x) == Some("x")
+  assert ok4
+}
+
+test "arena set and ids" {
+  let (a1, x) = insert(empty(), 1)
+  let (a2, y) = insert(a1, 2)
+  let a3 = unwrap_or(set(a2, y, 20), a2)
+  let ok = get(a3, y) == Some(20) and get(a2, y) == Some(2)
+  assert ok
+  let (a4, _) = remove(a3, x)
+  let ok2 = set(a4, x, 5) == None and len(ids(a4)) == 1 and ids(a4)[0] == y
+  assert ok2
+}
+
+struct Node { name: String, next: Option[Id[Node]] }
+
+test "arena holds a cycle by ids" {
+  let (g1, a) = insert(empty(), Node { name: "a", next: None })
+  let (g2, b) = insert(g1, Node { name: "b", next: Some(a) })
+  let g3 = unwrap_or(set(g2, a, Node { name: "a", next: Some(b) }), g2)
+  var cur = a
+  var names = []
+  var steps = 0
+  while steps < 4 {
+    match get(g3, cur) {
+      Some(n) => {
+        names = push(names, n.name)
+        cur = unwrap_or(n.next, cur)
+      }
+      None => {}
+    }
+    steps += 1
+  }
+  let ok = str::join(names, "") == "abab"
+  assert ok
+}

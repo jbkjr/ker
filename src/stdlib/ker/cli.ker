@@ -1,0 +1,292 @@
+/// std::cli: declarative command-line parsing with generated `--help`.
+///
+/// Declare flags (`--verbose`, `-v`), options with values (`--out FILE`,
+/// `--out=FILE`, `-o FILE`, `-oFILE`, with an optional default) and
+/// positionals (required or optional, in order). Parsing is strict:
+/// unknown options, missing values, repeats, missing positionals and
+/// extra arguments are errors with a code; `--` ends option parsing.
+pub type ArgKind = Flag | Opt(Option[String]) | Pos(Bool)
+
+pub struct ArgSpec { name: String, short: String, help: String, kind: ArgKind }
+
+pub struct CliSpec { name: String, about: String, args: Array[ArgSpec] }
+
+pub struct Matches { flags: Array[String], values: Dict[String, String], rest: Array[String] }
+
+pub type CliResult = Parsed(Matches) | Help(String) | Failed(String, String)
+
+pub fn spec(name: String, about: String) -> CliSpec { CliSpec { name, about, args: [] } }
+
+pub fn with_arg(s: CliSpec, a: ArgSpec) -> CliSpec { CliSpec { ..s, args: push(s.args, a) } }
+
+pub fn flag(name: String, short: String, help: String) -> ArgSpec { ArgSpec { name, short, help, kind: Flag } }
+
+pub fn option(name: String, short: String, help: String, default: Option[String]) -> ArgSpec { ArgSpec { name, short, help, kind: Opt(default) } }
+
+pub fn positional(name: String, help: String, required: Bool) -> ArgSpec { ArgSpec { name, short: "", help, kind: Pos(required) } }
+
+pub fn has_flag(m: Matches, name: String) -> Bool {
+  var found = false
+  for f in m.flags {
+    if f == name { found = true }
+  }
+  found
+}
+
+pub fn value(m: Matches, name: String) -> Option[String] { dict::get(m.values, name) }
+
+fn is_pos(a: ArgSpec) -> Bool {
+  match a.kind {
+    Pos(_) => true,
+    _ => false,
+  }
+}
+
+fn find_long(s: CliSpec, name: String) -> Option[ArgSpec] {
+  var out = None
+  for a in s.args {
+    if a.name == name and not is_pos(a) and out == None { out = Some(a) }
+  }
+  out
+}
+
+fn find_short(s: CliSpec, c: String) -> Option[ArgSpec] {
+  var out = None
+  for a in s.args {
+    if a.short == c and c != "" and out == None { out = Some(a) }
+  }
+  out
+}
+
+fn pad_right(s: String, width: Int) -> String {
+  var out = s
+  while str::char_len(out) < width {
+    out = "{out} "
+  }
+  out
+}
+
+fn upper_name(n: String) -> String {
+  let lower = str::chars("abcdefghijklmnopqrstuvwxyz")
+  let upper = str::chars("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+  var parts = []
+  for c in str::chars(n) {
+    var u = c
+    for i in lower.indices() {
+      if lower[i] == c { u = upper[i] }
+    }
+    parts = push(parts, u)
+  }
+  str::join(parts, "")
+}
+
+/// `--help` text.
+pub fn help(s: CliSpec) -> String {
+  var usage = "usage: {s.name} [OPTIONS]"
+  var arg_lines = []
+  var opt_lines = []
+  for a in s.args {
+    let short = if a.short == "" { "" } else { "-{a.short}, " }
+    match a.kind {
+      Pos(req) => {
+        usage = if req { "{usage} <{a.name}>" } else { "{usage} [{a.name}]" }
+        arg_lines = push(arg_lines, "  {pad_right(a.name, 22)} {a.help}")
+      }
+      Flag => {
+        opt_lines = push(opt_lines, "  {pad_right("{short}--{a.name}", 22)} {a.help}")
+      }
+      Opt(d) => {
+        let extra = match d { Some(v) => " [default: {v}]", None => "" }
+        opt_lines = push(opt_lines, "  {pad_right("{short}--{a.name} <{upper_name(a.name)}>", 22)} {a.help}{extra}")
+      }
+    }
+  }
+  opt_lines = push(opt_lines, "  {pad_right("-h, --help", 22)} print this help")
+  var out = ["{s.name} - {s.about}", "", usage]
+  if len(arg_lines) > 0 {
+    out = push(out, "")
+    out = push(out, "arguments:")
+    for l in arg_lines { out = push(out, l) }
+  }
+  out = push(out, "")
+  out = push(out, "options:")
+  for l in opt_lines { out = push(out, l) }
+  let body = str::join(out, "\n")
+  "{body}\n"
+}
+
+/// Parse `argv` (without the program name).
+pub fn parse(s: CliSpec, argv: Array[String]) -> CliResult {
+  var flags = []
+  var values = [:]
+  var pos = []
+  var failure = None
+  var wants_help = false
+  var only_pos = false
+  var i = 0
+  while i < len(argv) and failure == None and not wants_help {
+    let a = argv[i]
+    i += 1
+    if only_pos or a == "-" or not str::starts_with(a, "-") {
+      pos = push(pos, a)
+    } else if a == "--" {
+      only_pos = true
+    } else if a == "--help" or a == "-h" {
+      wants_help = true
+    } else {
+      var spec_name = ""
+      var inline = None
+      var found = None
+      if str::starts_with(a, "--") {
+        let body = str::slice(a, 2, str::char_len(a))
+        let pieces = str::split(body, "=")
+        spec_name = pieces[0]
+        if len(pieces) > 1 {
+          var tail = []
+          var k = 1
+          while k < len(pieces) {
+            tail = push(tail, pieces[k])
+            k += 1
+          }
+          inline = Some(str::join(tail, "="))
+        }
+        found = find_long(s, spec_name)
+        if found == None { failure = Some(("E_CLI_UNKNOWN", "unknown option `--{spec_name}`")) }
+      } else {
+        let c = str::slice(a, 1, 2)
+        if str::char_len(a) > 2 { inline = Some(str::slice(a, 2, str::char_len(a))) }
+        found = find_short(s, c)
+        if found == None { failure = Some(("E_CLI_UNKNOWN", "unknown option `-{c}`")) }
+      }
+      match found {
+        None => {}
+        Some(spec) => {
+          match spec.kind {
+            Flag => {
+              if inline != None {
+                failure = Some(("E_CLI_UNKNOWN", "`--{spec.name}` takes no value"))
+              } else if has_flag(Matches { flags, values, rest: [] }, spec.name) {
+                failure = Some(("E_CLI_REPEAT", "`--{spec.name}` given twice"))
+              } else {
+                flags = push(flags, spec.name)
+              }
+            }
+            _ => {
+              var v = ""
+              match inline {
+                Some(x) => { v = x }
+                None => {
+                  if i < len(argv) {
+                    v = argv[i]
+                    i += 1
+                  } else {
+                    failure = Some(("E_CLI_MISSING_VALUE", "`--{spec.name}` needs a value"))
+                  }
+                }
+              }
+              if failure == None {
+                if dict::contains(values, spec.name) {
+                  failure = Some(("E_CLI_REPEAT", "`--{spec.name}` given twice"))
+                } else {
+                  values = dict::insert(values, spec.name, v)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if wants_help {
+    Help(help(s))
+  } else {
+    match failure {
+      Some((code, msg)) => Failed(code, msg),
+      None => finish_parse(s, flags, values, pos, only_pos),
+    }
+  }
+}
+
+fn finish_parse(s: CliSpec, flags: Array[String], values0: Dict[String, String], pos: Array[String], only_pos: Bool) -> CliResult {
+  var values = values0
+  var next = 0
+  var failure = None
+  for a in s.args {
+    match a.kind {
+      Pos(required) => {
+        if next < len(pos) {
+          values = dict::insert(values, a.name, pos[next])
+          next += 1
+        } else if required and failure == None {
+          failure = Some(("E_CLI_MISSING", "missing <{a.name}>"))
+        }
+      }
+      Opt(Some(d)) => {
+        if not dict::contains(values, a.name) { values = dict::insert(values, a.name, d) }
+      }
+      _ => {}
+    }
+  }
+  var rest = []
+  while next < len(pos) {
+    rest = push(rest, pos[next])
+    next += 1
+  }
+  match failure {
+    Some((code, msg)) => Failed(code, msg),
+    None => {
+      if len(rest) > 0 and not only_pos {
+        Failed("E_CLI_EXTRA", "unexpected argument `{rest[0]}`")
+      } else {
+        Parsed(Matches { flags, values, rest })
+      }
+    }
+  }
+}
+
+fn tool() -> CliSpec {
+  with_arg(with_arg(with_arg(with_arg(spec("tool", "does things"), flag("verbose", "v", "say more")), option("out", "o", "output file", Some("a.out"))), positional("input", "input file", true)), positional("extra", "extra file", false))
+}
+
+fn code(r: CliResult) -> String {
+  match r {
+    Parsed(_) => "ok",
+    Help(_) => "help",
+    Failed(c, _) => c,
+  }
+}
+
+fn got(r: CliResult, name: String) -> Option[String] {
+  match r {
+    Parsed(m) => value(m, name),
+    _ => None,
+  }
+}
+
+test "cli parses flags options and positionals" {
+  let r = parse(tool(), ["-v", "--out=x.bin", "in.txt"])
+  let ok = got(r, "out") == Some("x.bin") and got(r, "input") == Some("in.txt") and got(r, "extra") == None
+  assert ok
+  let ok2 = match r { Parsed(m) => has_flag(m, "verbose"), _ => false }
+  assert ok2
+  let r2 = parse(tool(), ["in", "-ofile", "more"])
+  let ok3 = got(r2, "out") == Some("file") and got(r2, "extra") == Some("more") and got(parse(tool(), ["in"]), "out") == Some("a.out")
+  assert ok3
+  let ok4 = match parse(tool(), ["in", "e", "--", "-x"]) { Parsed(m) => m.rest == ["-x"], _ => false }
+  assert ok4
+}
+
+test "cli is strict" {
+  let ok = code(parse(tool(), ["--nope", "in"])) == "E_CLI_UNKNOWN" and code(parse(tool(), ["in", "--out"])) == "E_CLI_MISSING_VALUE"
+  assert ok
+  let ok2 = code(parse(tool(), [])) == "E_CLI_MISSING" and code(parse(tool(), ["a", "b", "c"])) == "E_CLI_EXTRA"
+  assert ok2
+  let ok3 = code(parse(tool(), ["-v", "-v", "in"])) == "E_CLI_REPEAT" and code(parse(tool(), ["--verbose=1", "in"])) == "E_CLI_UNKNOWN"
+  assert ok3
+}
+
+test "cli help" {
+  let h = match parse(tool(), ["--help"]) { Help(t) => t, _ => "" }
+  let ok = str::starts_with(h, "tool - does things\n\nusage: tool [OPTIONS] <input> [extra]\n") and str::contains(h, "-o, --out <OUT>") and str::contains(h, "[default: a.out]") and str::contains(h, "-h, --help")
+  assert ok
+}

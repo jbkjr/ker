@@ -1,0 +1,310 @@
+/// std::bytes: bounds-checked packing of fixed-width numbers.
+///
+/// Buffers are `Array[Int]` of bytes (0..255). Widths are `I8 I16 I32 I64
+/// U8 U16 U32 U64` and `F32 F64`, in big- or little-endian order. Packing a
+/// value that does not fit, or reading past the end of a buffer, is `None`,
+/// never truncation or a trap. `U64` values are limited to what `Int` holds
+/// (0 .. 2^63 - 1). Floats are encoded bit-exactly (IEEE 754, round to
+/// nearest even for `F32`; NaN becomes the canonical quiet NaN).
+pub type Width = I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64
+
+pub type Endian = Big | Little
+
+pub fn width_size(w: Width) -> Int {
+  match w {
+    I8 => 1, U8 => 1,
+    I16 => 2, U16 => 2,
+    I32 => 4, U32 => 4, F32 => 4,
+    I64 => 8, U64 => 8, F64 => 8,
+  }
+}
+
+fn signed(w: Width) -> Bool {
+  match w {
+    I8 => true, I16 => true, I32 => true, I64 => true,
+    _ => false,
+  }
+}
+
+fn is_float_width(w: Width) -> Bool {
+  match w {
+    F32 => true, F64 => true,
+    _ => false,
+  }
+}
+
+fn int_min() -> Int { -9223372036854775807 - 1 }
+
+fn int_max() -> Int { 9223372036854775807 }
+
+/// The inclusive range a width holds, as `Int`s.
+pub fn width_range(w: Width) -> (Int, Int) {
+  match w {
+    I8 => (-128, 127),
+    I16 => (-32768, 32767),
+    I32 => (-2147483648, 2147483647),
+    I64 => (int_min(), int_max()),
+    U8 => (0, 255),
+    U16 => (0, 65535),
+    U32 => (0, 4294967295),
+    U64 => (0, int_max()),
+    _ => (0, -1),
+  }
+}
+
+fn in_order(bs: Array[Int], e: Endian) -> Array[Int] {
+  match e {
+    Big => bs,
+    Little => {
+      var out = []
+      var i = len(bs) - 1
+      while i >= 0 {
+        out = push(out, bs[i])
+        i -= 1
+      }
+      out
+    }
+  }
+}
+
+/// Integer `v` as `w` in byte order `e`; `None` when it does not fit.
+pub fn pack_int(w: Width, e: Endian, v: Int) -> Option[Array[Int]] {
+  let (lo, hi) = width_range(w)
+  if is_float_width(w) or v < lo or v > hi {
+    None
+  } else {
+    let n = width_size(w)
+    // Big-endian two's complement: shift right a byte at a time.
+    var big = []
+    var k = n - 1
+    while k >= 0 {
+      big = push(big, bit_and(bit_shr(v, 8 * k), 255))
+      k -= 1
+    }
+    Some(in_order(big, e))
+  }
+}
+
+/// The integer of width `w` at `offset`; `None` when it overruns `buf`.
+pub fn unpack_int(buf: Array[Int], offset: Int, w: Width, e: Endian) -> Option[Int] {
+  let n = width_size(w)
+  if is_float_width(w) or offset < 0 or offset + n > len(buf) {
+    None
+  } else {
+    var raw = []
+    var i = 0
+    while i < n {
+      raw = push(raw, bit_and(buf[offset + i], 255))
+      i += 1
+    }
+    let bs = in_order(raw, e)
+    var v = 0
+    if signed(w) and bs[0] >= 128 { v = -1 }
+    var j = 0
+    while j < n {
+      v = bit_shl(v, 8) + bs[j]
+      j += 1
+    }
+    if not signed(w) and v < 0 { None } else { Some(v) }
+  }
+}
+
+fn two_pow(k: Int) -> Float {
+  var x = 1.0
+  var i = 0
+  if k >= 0 {
+    while i < k {
+      x = x * 2.0
+      i += 1
+    }
+  } else {
+    while i < 0 - k {
+      x = x * 0.5
+      i += 1
+    }
+  }
+  x
+}
+
+fn neg_zero(x: Float) -> Bool { x == 0.0 and 1.0 / x < 0.0 }
+
+/// IEEE 754 fields of `x` for a format with `mbits` fraction bits and
+/// exponent bias `bias`: (sign, biased exponent, fraction), rounded to
+/// nearest even.
+fn float_fields(x: Float, mbits: Int, bias: Int) -> (Int, Int, Int) {
+  let emax = 2 * bias + 1
+  let sign = if x < 0.0 or neg_zero(x) { 1 } else { 0 }
+  if float::is_nan(x) {
+    (0, emax, bit_shl(1, mbits - 1))
+  } else if not float::is_finite(x) {
+    (sign, emax, 0)
+  } else if x == 0.0 {
+    (sign, 0, 0)
+  } else {
+    var a = if x < 0.0 { 0.0 - x } else { x }
+    var ex = 0
+    while a >= 2.0 {
+      a = a * 0.5
+      ex += 1
+    }
+    while a < 1.0 and ex > 1 - bias {
+      a = a * 2.0
+      ex -= 1
+    }
+    let normal = a >= 1.0
+    let scaled = if normal { (a - 1.0) * two_pow(mbits) } else { a * two_pow(mbits) }
+    var m = to_int(scaled)
+    let frac = scaled - to_float(m)
+    if frac > 0.5 or (frac == 0.5 and m % 2 == 1) { m += 1 }
+    var biased = if normal { ex + bias } else { 0 }
+    if m == bit_shl(1, mbits) {
+      m = 0
+      biased += 1
+    }
+    if biased >= emax { (sign, emax, 0) } else { (sign, biased, m) }
+  }
+}
+
+fn field_bytes(sign: Int, biased: Int, m: Int, n: Int, mbits: Int) -> Array[Int] {
+  // Top byte: sign and the high exponent bits; the rest from (exp, frac).
+  let ebits = 8 * n - 1 - mbits
+  var out = []
+  var k = n - 1
+  while k >= 0 {
+    let lo = 8 * k
+    var b = 0
+    var bit = 7
+    while bit >= 0 {
+      let pos = lo + bit
+      var v = 0
+      if pos == 8 * n - 1 {
+        v = sign
+      } else if pos >= mbits {
+        v = bit_and(bit_shr(biased, pos - mbits), 1)
+      } else {
+        v = bit_and(bit_shr(m, pos), 1)
+      }
+      b = b * 2 + v
+      bit -= 1
+    }
+    out = push(out, b)
+    k -= 1
+  }
+  let _ = ebits
+  out
+}
+
+/// `x` as `F32` (rounded) or `F64`; `None` for an integer width.
+pub fn pack_float(w: Width, e: Endian, x: Float) -> Option[Array[Int]] {
+  match w {
+    F64 => {
+      let (s, b, m) = float_fields(x, 52, 1023)
+      Some(in_order(field_bytes(s, b, m, 8, 52), e))
+    }
+    F32 => {
+      let (s, b, m) = float_fields(x, 23, 127)
+      Some(in_order(field_bytes(s, b, m, 4, 23), e))
+    }
+    _ => None,
+  }
+}
+
+fn bit_at(bs: Array[Int], pos: Int, n: Int) -> Int {
+  let byte = bs[n - 1 - floor_div(pos, 8)]
+  bit_and(bit_shr(byte, pos % 8), 1)
+}
+
+fn infinity() -> Float {
+  var x = 1.0e300
+  while float::is_finite(x) {
+    x = x * 1.0e10
+  }
+  x
+}
+
+/// The float of width `w` at `offset`; `None` when it overruns `buf`.
+pub fn unpack_float(buf: Array[Int], offset: Int, w: Width, e: Endian) -> Option[Float] {
+  let n = width_size(w)
+  if not is_float_width(w) or offset < 0 or offset + n > len(buf) {
+    None
+  } else {
+    var raw = []
+    var i = 0
+    while i < n {
+      raw = push(raw, bit_and(buf[offset + i], 255))
+      i += 1
+    }
+    let bs = in_order(raw, e)
+    let mbits = if n == 8 { 52 } else { 23 }
+    let bias = if n == 8 { 1023 } else { 127 }
+    let sign = bit_at(bs, 8 * n - 1, n)
+    var biased = 0
+    var p = 8 * n - 2
+    while p >= mbits {
+      biased = biased * 2 + bit_at(bs, p, n)
+      p -= 1
+    }
+    var m = 0
+    var q = mbits - 1
+    while q >= 0 {
+      m = m * 2 + bit_at(bs, q, n)
+      q -= 1
+    }
+    let emax = 2 * bias + 1
+    let mag = if biased == emax {
+      if m == 0 { infinity() } else { infinity() - infinity() }
+    } else if biased == 0 {
+      to_float(m) * two_pow(0 - mbits) * two_pow(1 - bias)
+    } else {
+      (1.0 + to_float(m) * two_pow(0 - mbits)) * two_pow(biased - bias)
+    }
+    if sign == 1 { Some(0.0 - mag) } else { Some(mag) }
+  }
+}
+
+fn unwrap_bytes(o: Option[Array[Int]]) -> Array[Int] {
+  match o {
+    Some(b) => b,
+    None => [],
+  }
+}
+
+test "bytes integers round trip at their bounds" {
+  let widths = [I8, I16, I32, I64, U8, U16, U32, U64]
+  var ok = true
+  for w in widths {
+    let (lo, hi) = width_range(w)
+    for e in [Big, Little] {
+      for v in [lo, lo + 1, 0, hi - 1, hi] {
+        let b = unwrap_bytes(pack_int(w, e, v))
+        if len(b) != width_size(w) or unpack_int(b, 0, w, e) != Some(v) { ok = false }
+      }
+      if hi < int_max() and pack_int(w, e, hi + 1) != None { ok = false }
+      if lo > int_min() and pack_int(w, e, lo - 1) != None { ok = false }
+    }
+  }
+  assert ok
+  let ok2 = pack_int(U16, Big, 4660) == Some([18, 52]) and pack_int(U16, Little, 4660) == Some([52, 18]) and pack_int(I32, Big, -2) == Some([255, 255, 255, 254])
+  assert ok2
+  let ok3 = unpack_int([1, 2], 1, U16, Big) == None and unpack_int([1, 2], -1, U8, Big) == None and pack_int(F32, Big, 1) == None
+  assert ok3
+}
+
+test "bytes floats are bit exact" {
+  let ok = pack_float(F64, Big, 1.0) == Some([63, 240, 0, 0, 0, 0, 0, 0]) and pack_float(F64, Big, -1.5) == Some([191, 248, 0, 0, 0, 0, 0, 0])
+  assert ok
+  let ok2 = pack_float(F32, Big, 0.25) == Some([62, 128, 0, 0]) and pack_float(F32, Little, 1.0) == Some([0, 0, 128, 63])
+  assert ok2
+  let ok3 = pack_float(F64, Big, -0.0) == Some([128, 0, 0, 0, 0, 0, 0, 0]) and pack_float(F64, Big, infinity()) == Some([127, 240, 0, 0, 0, 0, 0, 0])
+  assert ok3
+  let ok4 = pack_float(F64, Big, 5.0e-324) == Some([0, 0, 0, 0, 0, 0, 0, 1]) and pack_float(F32, Big, 0.1) == Some([61, 204, 204, 205])
+  assert ok4
+  var ok5 = true
+  for x in [0.1, -2.5e-300, 1.7976931348623157e308, 3.141592653589793, 5.0e-324, -0.0, 12345.678] {
+    if unpack_float(unwrap_bytes(pack_float(F64, Little, x)), 0, F64, Little) != Some(x) { ok5 = false }
+  }
+  assert ok5
+  let nan = unpack_float(unwrap_bytes(pack_float(F64, Big, infinity() - infinity())), 0, F64, Big)
+  let ok6 = match nan { Some(v) => float::is_nan(v), None => false }
+  assert ok6
+}

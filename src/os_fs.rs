@@ -102,6 +102,12 @@ mod platform {
     pub const O_CREAT: c_int = 0x40;
     pub type Mode = u32;
     const O_PATH: c_int = 0x200000;
+    // arm64 has its own <asm/fcntl.h> values; x86_64 uses asm-generic.
+    const O_NOFOLLOW: c_int = if cfg!(target_arch = "aarch64") {
+        0x8000
+    } else {
+        0x20000
+    };
     pub const AT_REMOVEDIR: c_int = 0x200;
     pub const NAME_OFFSET: usize = 19;
 
@@ -112,12 +118,23 @@ mod platform {
         resolve: u64,
     }
     const SYS_OPENAT2: c_long = 437;
+    const ENOSYS: c_int = 38;
     const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
     const RESOLVE_BENEATH: u64 = 0x08;
+    /// Everything `openat2` is asked to enforce: stay beneath the
+    /// directory descriptor, follow no symlink (magic `/proc` links
+    /// included) and cross no mount.
+    const RESOLVE: u64 = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV;
+
+    // 0: not yet known; 1: openat2 works; 2: the kernel has no openat2
+    // (ENOSYS, before Linux 5.6), so every open walks components instead.
+    static OPENAT2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     extern "C" {
         fn syscall(number: c_long, ...) -> c_long;
+        fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
         fn __errno_location() -> *mut c_int;
     }
 
@@ -126,25 +143,87 @@ mod platform {
     }
 
     pub fn open_relative(fd: RawFd, path: &CStr, flags: c_int, mode: u16) -> Result<File> {
-        let how = OpenHow {
-            flags: (flags | O_CLOEXEC) as u64,
-            mode: mode.into(),
-            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV,
-        };
-        let raw = unsafe {
-            syscall(
-                SYS_OPENAT2,
-                fd,
-                path.as_ptr(),
-                &how as *const OpenHow,
-                std::mem::size_of::<OpenHow>(),
-            )
-        };
-        if raw < 0 {
-            Err(last_error())
-        } else {
-            Ok(unsafe { File::from_raw_fd(raw as RawFd) })
+        use std::sync::atomic::Ordering;
+        if OPENAT2.load(Ordering::Relaxed) != 2 {
+            let how = OpenHow {
+                flags: (flags | O_CLOEXEC) as u64,
+                mode: mode.into(),
+                resolve: RESOLVE,
+            };
+            let raw = unsafe {
+                syscall(
+                    SYS_OPENAT2,
+                    fd,
+                    path.as_ptr(),
+                    &how as *const OpenHow,
+                    std::mem::size_of::<OpenHow>(),
+                )
+            };
+            if raw >= 0 {
+                OPENAT2.store(1, Ordering::Relaxed);
+                return Ok(unsafe { File::from_raw_fd(raw as RawFd) });
+            }
+            let err = io::Error::last_os_error();
+            // Only a kernel without the syscall falls back; every other
+            // error (EXDEV, ELOOP, EACCES, a seccomp EPERM, ...) stands.
+            if err.raw_os_error() != Some(ENOSYS) {
+                return Err(io_error(err));
+            }
+            OPENAT2.store(2, Ordering::Relaxed);
         }
+        open_walk(fd, path, flags, mode)
+    }
+
+    /// The pre-5.6 fallback: resolve `path` one component at a time with
+    /// `openat(..., O_NOFOLLOW)`, so a symlink anywhere (magic links
+    /// included) fails with `ELOOP`/`ENOTDIR` instead of being followed;
+    /// refuse `..` and absolute paths, so nothing resolves above `fd`; and
+    /// require every directory on the way to sit on `fd`'s device (what
+    /// `RESOLVE_NO_XDEV` enforces). Intermediate directories are opened
+    /// `O_PATH`, which needs only search permission, as `openat2` does.
+    pub(super) fn open_walk(fd: RawFd, path: &CStr, flags: c_int, mode: u16) -> Result<File> {
+        let bytes = path.to_bytes();
+        if bytes.first() == Some(&b'/') {
+            return Err(error(InvalidPath, "absolute path below a directory capability"));
+        }
+        let segs: Vec<&[u8]> = bytes.split(|b| *b == b'/').collect();
+        if segs.iter().any(|s| s.is_empty() || *s == b"..") {
+            return Err(error(InvalidPath, "empty or parent component below a directory capability"));
+        }
+        let start = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let dev = start.metadata().map_err(io_error)?.dev();
+        let open_one = |dir: RawFd, name: &[u8], flags: c_int, mode: u16| -> Result<File> {
+            let name = CString::new(name).map_err(|_| error(InvalidPath, "NUL in path"))?;
+            let raw = unsafe { openat(dir, name.as_ptr(), flags | O_NOFOLLOW | O_CLOEXEC, c_int::from(mode)) };
+            if raw < 0 {
+                Err(last_error())
+            } else {
+                Ok(unsafe { File::from_raw_fd(raw) })
+            }
+        };
+        let (leaf, dirs) = segs.split_last().expect("split yields at least one segment");
+        let mut cur: Option<File> = None;
+        for seg in dirs {
+            let at = cur.as_ref().map_or(fd, |f| f.as_raw_fd());
+            let next = open_one(at, seg, O_PATH | O_DIRECTORY, 0)?;
+            let m = next.metadata().map_err(io_error)?;
+            if m.file_type().is_symlink() {
+                return Err(error(SymlinkEscape, "symlink in capability path"));
+            }
+            if !m.is_dir() {
+                return Err(error(NotDirectory, "non-directory path component"));
+            }
+            check_same_device(dev, m.dev())?;
+            cur = Some(next);
+        }
+        let at = cur.as_ref().map_or(fd, |f| f.as_raw_fd());
+        let f = open_one(at, leaf, flags, mode)?;
+        // `O_PATH | O_NOFOLLOW` opens a final symlink itself rather than
+        // failing; the leaf checks (`leaf_info`) see its mode and refuse it.
+        if flags & O_PATH == 0 {
+            check_same_device(dev, f.metadata().map_err(io_error)?.dev())?;
+        }
+        Ok(f)
     }
 
     pub fn leaf_info(fd: RawFd, leaf: &CStr, root_dev: u64) -> Result<LeafInfo> {
@@ -582,6 +661,35 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The pre-5.6 fallback (taken only when `openat2` is `ENOSYS`) keeps
+    /// `openat2`'s guarantees: no symlink followed, nothing above the
+    /// directory descriptor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pre_openat2_walk_refuses_symlinks_and_parents() {
+        let f = Fixture::new();
+        let root = f.root();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/f.txt"), "x").unwrap();
+        fs::write(f.0.join("secret"), "s").unwrap();
+        symlink(&f.0, root.join("a/up")).unwrap();
+        symlink("b/f.txt", root.join("a/link.txt")).unwrap();
+        symlink("/proc/self/root", root.join("magic")).unwrap();
+        let dir = File::open(&root).unwrap();
+        let fd = dir.as_raw_fd();
+        let mut s = String::new();
+        platform::open_walk(fd, c"a/b/f.txt", 0, 0).unwrap().read_to_string(&mut s).unwrap();
+        assert_eq!(s, "x");
+        assert!(platform::open_walk(fd, c".", O_DIRECTORY, 0).is_ok());
+        for (path, flags) in [(c"a/up/secret", 0), (c"a/up", O_DIRECTORY), (c"a/link.txt", 0), (c"magic/etc/passwd", 0)] {
+            let kind = platform::open_walk(fd, path, flags, 0).unwrap_err().kind;
+            assert!(matches!(kind, SymlinkEscape | NotDirectory), "{path:?}: {kind:?}");
+        }
+        for path in [c"../root/a/b/f.txt", c"a/../../secret", c"/etc/passwd", c"a//b/f.txt"] {
+            assert_eq!(platform::open_walk(fd, path, 0, 0).unwrap_err().kind, InvalidPath, "{path:?}");
         }
     }
 

@@ -1,0 +1,279 @@
+/// std::csv: RFC 4180 CSV parsing and writing, streamed.
+///
+/// A `Parser` is fed text in chunks of any size (`feed`) and hands back
+/// each record as soon as it is complete, so memory stays bounded by the
+/// longest record however large the input. Quoted fields may contain the
+/// delimiter, `""` escapes and line breaks; records end at `\n`, `\r\n` or
+/// a lone `\r`. Malformed input is a `CsvError` with its line and record
+/// number, never a silently repaired field.
+pub struct CsvError { line: Int, record: Int, message: String }
+
+pub struct Parser {
+  delim: String,
+  state: Int,
+  field: Array[String],
+  record: Array[String],
+  started: Bool,
+  pending_cr: Bool,
+  line: Int,
+  records: Int,
+  err: Option[CsvError],
+}
+
+// Parser states.
+fn st_field_start() -> Int { 0 }
+fn st_unquoted() -> Int { 1 }
+fn st_quoted() -> Int { 2 }
+fn st_after_quote() -> Int { 3 }
+
+pub fn new_parser(delim: String) -> Parser {
+  Parser { delim, state: 0, field: [], record: [], started: false, pending_cr: false, line: 1, records: 0, err: None }
+}
+
+fn take_field(p: Parser) -> Parser {
+  var q = p
+  q.record = push(q.record, str::join(q.field, ""))
+  q.field = []
+  q
+}
+
+fn fail(p: Parser, msg: String) -> Parser {
+  var q = p
+  q.err = Some(CsvError { line: q.line, record: q.records + 1, message: msg })
+  q
+}
+
+fn has_error(p: Parser) -> Bool {
+  match p.err {
+    Some(_) => true,
+    None => false,
+  }
+}
+
+/// Feed one chunk; returns the parser and the records it completed.
+pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
+  var q = p
+  var done = []
+  let cs = str::chars(chunk)
+  var i = 0
+  while i < len(cs) and not has_error(q) {
+    let c = cs[i]
+    i += 1
+    let skip = q.pending_cr and c == "\n"
+    q.pending_cr = false
+    if not skip {
+      let newline = c == "\n" or c == "\r"
+      if q.state == st_quoted() {
+        if c == "\"" {
+          q.state = st_after_quote()
+        } else {
+          if c == "\n" { q.line += 1 }
+          q.field = push(q.field, c)
+        }
+      } else if q.state == st_after_quote() and c == "\"" {
+        q.field = push(q.field, "\"")
+        q.state = st_quoted()
+      } else if q.state == st_after_quote() and not newline and c != q.delim {
+        q = fail(q, "unexpected `{c}` after a closing quote")
+      } else if q.state == st_unquoted() and c == "\"" {
+        q = fail(q, "a quote inside an unquoted field (quote the whole field and double the quote)")
+      } else if c == q.delim {
+        q = take_field(q)
+        q.state = st_field_start()
+        q.started = true
+      } else if newline {
+        q = take_field(q)
+        done = push(done, q.record)
+        q.record = []
+        q.records += 1
+        q.line += 1
+        q.state = st_field_start()
+        q.started = false
+        q.pending_cr = c == "\r"
+      } else if q.state == st_field_start() and c == "\"" {
+        q.state = st_quoted()
+        q.started = true
+      } else {
+        q.field = push(q.field, c)
+        q.state = st_unquoted()
+        q.started = true
+      }
+    }
+  }
+  (q, done)
+}
+
+/// End of input: the last record (if unterminated), or the error.
+pub fn finish(p: Parser) -> Result[Array[Array[String]], CsvError] {
+  match p.err {
+    Some(e) => Err(e),
+    None => {
+      if p.state == st_quoted() {
+        Err(CsvError { line: p.line, record: p.records + 1, message: "quoted field is not closed before end of input" })
+      } else if p.started {
+        let q = take_field(p)
+        Ok([q.record])
+      } else {
+        Ok([])
+      }
+    }
+  }
+}
+
+fn append_all(xs: Array[Array[String]], ys: Array[Array[String]]) -> Array[Array[String]] {
+  var out = xs
+  for y in ys {
+    out = push(out, y)
+  }
+  out
+}
+
+/// Parse a whole document with delimiter `delim`.
+pub fn parse_with(text: String, delim: String) -> Result[Array[Array[String]], CsvError] {
+  let (p, recs) = feed(new_parser(delim), text)
+  match finish(p) {
+    Ok(last) => Ok(append_all(recs, last)),
+    Err(e) => Err(e),
+  }
+}
+
+pub fn parse(text: String) -> Result[Array[Array[String]], CsvError] { parse_with(text, ",") }
+
+/// Fold `f` over the records of a stream of chunks, one record in memory
+/// at a time.
+pub fn fold_records(chunks: Array[String], delim: String, init: b, f: (b, Array[String]) -> b ! e) -> Result[b, CsvError] ! e {
+  var p = new_parser(delim)
+  var acc = init
+  for chunk in chunks {
+    let (q, recs) = feed(p, chunk)
+    p = q
+    for r in recs {
+      acc = f(acc, r)
+    }
+  }
+  match finish(p) {
+    Ok(last) => {
+      for r in last {
+        acc = f(acc, r)
+      }
+      Ok(acc)
+    }
+    Err(e) => Err(e),
+  }
+}
+
+/// Fold over lines (without `\n` / `\r\n`), with 1-based line numbers.
+pub fn fold_lines(text: String, init: b, f: (b, Int, String) -> b ! e) -> b ! e {
+  var acc = init
+  if text != "" {
+    let lines = str::split(text, "\n")
+    var n = len(lines)
+    if str::ends_with(text, "\n") { n -= 1 }
+    var i = 0
+    while i < n {
+      var line = lines[i]
+      if str::ends_with(line, "\r") {
+        line = str::slice(line, 0, str::char_len(line) - 1)
+      }
+      acc = f(acc, i + 1, line)
+      i += 1
+    }
+  }
+  acc
+}
+
+/// Fold over `text` in pieces of at most `size` characters, with each
+/// piece's 0-based character offset.
+pub fn fold_chunks(text: String, size: Int, init: b, f: (b, Int, String) -> b ! e) -> b ! e {
+  var acc = init
+  let n = str::char_len(text)
+  var at = 0
+  if size > 0 {
+    while at < n {
+      let end = min(at + size, n)
+      acc = f(acc, at, str::slice(text, at, end))
+      at = end
+    }
+  }
+  acc
+}
+
+/// RFC 4180 quoting: quote a field holding the delimiter, a quote, a line
+/// break, or leading/trailing space; double inner quotes.
+pub fn quote_field(field: String, delim: String) -> String {
+  let needs = str::contains(field, delim) or str::contains(field, "\"") or str::contains(field, "\n") or str::contains(field, "\r") or str::starts_with(field, " ") or str::ends_with(field, " ")
+  if needs {
+    let inner = str::join(str::split(field, "\""), "\"\"")
+    "\"{inner}\""
+  } else {
+    field
+  }
+}
+
+/// One CRLF-terminated record (RFC 4180 §2).
+pub fn format_record(fields: Array[String], delim: String) -> String {
+  var parts = []
+  for f in fields {
+    parts = push(parts, quote_field(f, delim))
+  }
+  let body = str::join(parts, delim)
+  "{body}\r\n"
+}
+
+fn rows(r: Result[Array[Array[String]], CsvError]) -> Array[Array[String]] {
+  match r {
+    Ok(x) => x,
+    Err(_) => [["<error>"]],
+  }
+}
+
+fn err_line(r: Result[Array[Array[String]], CsvError]) -> Int {
+  match r {
+    Ok(_) => 0,
+    Err(e) => e.line,
+  }
+}
+
+test "csv rfc 4180 fields" {
+  let ok = rows(parse("a,b,c\r\n1,2,3\r\n")) == [["a", "b", "c"], ["1", "2", "3"]]
+  assert ok
+  let ok2 = rows(parse("\"a,b\",\"say \"\"hi\"\"\",\"x\ny\"\n")) == [["a,b", "say \"hi\"", "x\ny"]]
+  assert ok2
+  let ok3 = rows(parse("a,,\n,\n")) == [["a", "", ""], ["", ""]] and rows(parse("a,")) == [["a", ""]] and rows(parse("")) == []
+  assert ok3
+  let ok4 = rows(parse("x\ry\r")) == [["x"], ["y"]] and rows(parse_with("a;b,c\n", ";")) == [["a", "b,c"]]
+  assert ok4
+}
+
+test "csv errors carry their line" {
+  let ok = err_line(parse("ok\nba\"d\n")) == 2 and err_line(parse("a\n\"open\nstill")) == 3 and err_line(parse("\"a\"b\n")) == 1
+  assert ok
+}
+
+test "csv streaming in chunks matches whole parsing" {
+  let text = "name,note\r\nann,\"multi\nline, with \"\"q\"\"\"\r\nbob,plain\r\n"
+  let chunked = fold_records(["na", "me,no", "te\r", "\nann,\"mul", "ti\nline, with \"", "\"q\"\"\"\r\nbob,pl", "ain\r\n"], ",", [], fn(acc, r) { push(acc, r) })
+  let ok = chunked == parse(text)
+  assert ok
+  let count = fold_records(["a\nb\n", "c"], ",", 0, fn(n, r) { n + len(r) })
+  let ok2 = count == Ok(3)
+  assert ok2
+}
+
+test "csv writer round trips" {
+  let rec = ["plain", "with,comma", "with \"quote\"", "multi\nline", " pad", ""]
+  let line = format_record(rec, ",")
+  let ok = line == "plain,\"with,comma\",\"with \"\"quote\"\"\",\"multi\nline\",\" pad\",\r\n"
+  assert ok
+  let ok2 = rows(parse(line)) == [rec]
+  assert ok2
+}
+
+test "csv fold_lines and fold_chunks" {
+  let lines = fold_lines("one\r\ntwo\nthree", [], fn(acc, n, l) { push(acc, "{n}:{l}") })
+  let ok = lines == ["1:one", "2:two", "3:three"]
+  assert ok
+  let sizes = fold_chunks("abcdefghij", 4, [], fn(acc, off, c) { push(acc, "{off}:{c}") })
+  let ok2 = sizes == ["0:abcd", "4:efgh", "8:ij"]
+  assert ok2
+}

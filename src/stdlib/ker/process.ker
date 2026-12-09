@@ -1,0 +1,117 @@
+/// std::process: running programs by argv, never through a shell.
+///
+/// A `ProcessSpec` is a program and an argument vector; nothing in it is
+/// ever parsed by a shell, and shells themselves (`sh -c ...`) are refused.
+/// Running one performs the `Process` effect, so it shows in every
+/// signature on the way to `main`, and a package needs the `Process`
+/// capability granted in `ker.caps` before its code may spawn anything.
+pub struct ProcessSpec { program: String, args: Array[String], env: Array[(String, String)], clear_env: Bool, cwd: Option[String], stdin: String }
+
+pub struct ProcessOutput { status: Int, stdout: String, stderr: String }
+
+pub struct ProcessError { code: String, message: String }
+
+/// The host runs a validated spec (with a wall-clock timeout in ms).
+pub effect Process {
+  spawn(spec: ProcessSpec, timeout_ms: Int) -> Result[ProcessOutput, ProcessError]
+}
+
+pub fn command(program: String) -> ProcessSpec {
+  ProcessSpec { program, args: [], env: [], clear_env: false, cwd: None, stdin: "" }
+}
+
+pub fn arg(spec: ProcessSpec, a: String) -> ProcessSpec {
+  ProcessSpec { ..spec, args: push(spec.args, a) }
+}
+
+pub fn args(spec: ProcessSpec, xs: Array[String]) -> ProcessSpec {
+  var out = spec.args
+  for x in xs {
+    out = push(out, x)
+  }
+  ProcessSpec { ..spec, args: out }
+}
+
+pub fn env(spec: ProcessSpec, key: String, value: String) -> ProcessSpec {
+  ProcessSpec { ..spec, env: push(spec.env, (key, value)) }
+}
+
+pub fn clear_env(spec: ProcessSpec) -> ProcessSpec { ProcessSpec { ..spec, clear_env: true } }
+
+pub fn in_dir(spec: ProcessSpec, dir: String) -> ProcessSpec { ProcessSpec { ..spec, cwd: Some(dir) } }
+
+pub fn with_stdin(spec: ProcessSpec, text: String) -> ProcessSpec { ProcessSpec { ..spec, stdin: text } }
+
+/// Programs that run their arguments as code.
+pub fn shells() -> Array[String] {
+  ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "cmd", "cmd.exe", "powershell", "pwsh", "env"]
+}
+
+fn base_name(p: String) -> String {
+  let parts = str::split(p, "/")
+  parts[len(parts) - 1]
+}
+
+fn contains_str(xs: Array[String], x: String) -> Bool {
+  var found = false
+  for y in xs {
+    if y == x { found = true }
+  }
+  found
+}
+
+/// Check a spec before it is run: a non-empty program that is not a shell
+/// and well-formed environment names.
+pub fn validate(spec: ProcessSpec) -> Result[ProcessSpec, ProcessError] {
+  var bad_env = false
+  for (k, _) in spec.env {
+    if k == "" or str::contains(k, "=") { bad_env = true }
+  }
+  if spec.program == "" {
+    Err(ProcessError { code: "E_PROCESS_SPEC", message: "empty program" })
+  } else if contains_str(shells(), base_name(spec.program)) {
+    Err(ProcessError { code: "E_PROCESS_SHELL", message: "`{spec.program}` interprets its arguments as code; run the program directly with an argv" })
+  } else if bad_env {
+    Err(ProcessError { code: "E_PROCESS_SPEC", message: "an environment variable name is empty or contains `=`" })
+  } else {
+    Ok(spec)
+  }
+}
+
+/// Validate and run `spec`, killing it after `timeout_ms`.
+pub fn run(spec: ProcessSpec, timeout_ms: Int) -> Result[ProcessOutput, ProcessError] ! Process {
+  match validate(spec) {
+    Ok(s) => spawn(s, timeout_ms),
+    Err(e) => Err(e),
+  }
+}
+
+/// A test double: answers every spawn by echoing the argv.
+fn echo_host(body: () -> a ! {Process | e}) -> a ! e {
+  handle body() {
+    spawn(spec, _) => resume(Ok(ProcessOutput { status: 0, stdout: str::join(spec.args, " "), stderr: "" })),
+  }
+}
+
+fn code_of(r: Result[ProcessOutput, ProcessError]) -> String {
+  match r {
+    Ok(_) => "ok",
+    Err(e) => e.code,
+  }
+}
+
+test "process specs are argv only" {
+  let s = args(arg(command("/bin/echo"), "hello"), ["$(id)", "; rm -rf /"])
+  let out = echo_host(fn() { run(s, 1000) })
+  let ok = match out { Ok(o) => o.stdout == "hello $(id) ; rm -rf /", Err(_) => false }
+  assert ok
+}
+
+test "process refuses shells and bad specs" {
+  let ok = code_of(echo_host(fn() { run(args(command("/bin/sh"), ["-c", "id"]), 1000) })) == "E_PROCESS_SHELL"
+  assert ok
+  let ok2 = code_of(echo_host(fn() { run(command(""), 1000) })) == "E_PROCESS_SPEC" and code_of(echo_host(fn() { run(env(command("ls"), "A=B", "c"), 1000) })) == "E_PROCESS_SPEC"
+  assert ok2
+  let ok3 = code_of(echo_host(fn() { run(clear_env(in_dir(with_stdin(command("cat"), "x"), "/tmp")), 1000) })) == "ok"
+  assert ok3
+}

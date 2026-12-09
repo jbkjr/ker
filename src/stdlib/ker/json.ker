@@ -1,0 +1,621 @@
+/// std::json: RFC 8259 JSON values, a strict parser and formatter, typed
+/// field decoding, and JSON Schema generation.
+///
+/// The parser accepts exactly RFC 8259 (no trailing commas, comments,
+/// leading zeros, bare control characters or duplicate keys) and limits
+/// nesting to 128 levels. Decoding goes through `field` / `as_int` / ...,
+/// and `decode_checked` runs an opaque type's invariant on the decoded
+/// value, so decoding can never forge a value its constructor refuses.
+///
+/// Until Ker has a char-from-code builtin, this pure-Ker codec decodes
+/// `\uXXXX` escapes only for printable ASCII, tab, newline and carriage
+/// return (others are `E_JSON_UNSUPPORTED_ESCAPE`), and formats a string
+/// holding any other control character as an error; the host codec
+/// (`std::json` in Rust) handles all of Unicode.
+pub type Json = JNull | JBool(Bool) | JInt(Int) | JFloat(Float) | JStr(String) | JArr(Array[Json]) | JObj(Array[(String, Json)])
+
+pub struct JsonError { code: String, pos: Int, message: String }
+
+fn max_depth() -> Int { 128 }
+
+fn jerr(code: String, pos: Int, message: String) -> JsonError { JsonError { code, pos, message } }
+
+fn at(cs: Array[String], i: Int) -> String {
+  if i >= 0 and i < len(cs) { cs[i] } else { "" }
+}
+
+fn skip_ws(cs: Array[String], i0: Int) -> Int {
+  var i = i0
+  while at(cs, i) == " " or at(cs, i) == "\n" or at(cs, i) == "\r" or at(cs, i) == "\t" {
+    i += 1
+  }
+  i
+}
+
+fn is_digit(c: String) -> Bool { c >= "0" and c <= "9" and c != "" }
+
+fn hex_value(c: String) -> Int {
+  let digits = str::chars("0123456789abcdef")
+  let upper = str::chars("0123456789ABCDEF")
+  var v = -1
+  for k in digits.indices() {
+    if digits[k] == c or upper[k] == c { v = k }
+  }
+  v
+}
+
+fn printable_ascii() -> Array[String] {
+  str::chars(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~")
+}
+
+fn join_range(cs: Array[String], a: Int, b: Int) -> String {
+  var parts = []
+  var i = a
+  while i < b {
+    parts = push(parts, cs[i])
+    i += 1
+  }
+  str::join(parts, "")
+}
+
+fn parse_string(cs: Array[String], start: Int) -> Result[(String, Int), JsonError] {
+  var i = start + 1
+  var out = []
+  var result = None
+  while result == None {
+    let c = at(cs, i)
+    if c == "" {
+      result = Some(Err(jerr("E_JSON_SYNTAX", i, "unterminated string")))
+    } else if c == "\"" {
+      result = Some(Ok((str::join(out, ""), i + 1)))
+    } else if c == "\\" {
+      let e = at(cs, i + 1)
+      i += 2
+      if e == "\"" or e == "\\" or e == "/" {
+        out = push(out, e)
+      } else if e == "n" {
+        out = push(out, "\n")
+      } else if e == "r" {
+        out = push(out, "\r")
+      } else if e == "t" {
+        out = push(out, "\t")
+      } else if e == "u" {
+        var v = 0
+        var ok = true
+        var k = 0
+        while k < 4 {
+          let h = hex_value(at(cs, i + k))
+          if h < 0 { ok = false } else { v = v * 16 + h }
+          k += 1
+        }
+        i += 4
+        if not ok {
+          result = Some(Err(jerr("E_JSON_SYNTAX", i - 4, "bad \\u escape")))
+        } else if v >= 32 and v <= 126 {
+          out = push(out, printable_ascii()[v - 32])
+        } else if v == 10 {
+          out = push(out, "\n")
+        } else if v == 13 {
+          out = push(out, "\r")
+        } else if v == 9 {
+          out = push(out, "\t")
+        } else {
+          result = Some(Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", i - 6, "this \\u escape needs the host JSON codec")))
+        }
+      } else if e == "b" or e == "f" {
+        result = Some(Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", i - 2, "control-character escapes need the host JSON codec")))
+      } else {
+        result = Some(Err(jerr("E_JSON_SYNTAX", i - 2, "invalid escape")))
+      }
+    } else if c < " " {
+      result = Some(Err(jerr("E_JSON_SYNTAX", i, "control character in string (escape it)")))
+    } else {
+      out = push(out, c)
+      i += 1
+    }
+  }
+  match result {
+    Some(r) => r,
+    None => Err(jerr("E_JSON_SYNTAX", i, "unterminated string")),
+  }
+}
+
+fn parse_number(cs: Array[String], start: Int) -> Result[(Json, Int), JsonError] {
+  var i = start
+  if at(cs, i) == "-" { i += 1 }
+  let int_start = i
+  while is_digit(at(cs, i)) { i += 1 }
+  if i == int_start {
+    Err(jerr("E_JSON_NUMBER", i, "a number needs digits"))
+  } else if i - int_start > 1 and at(cs, int_start) == "0" {
+    Err(jerr("E_JSON_NUMBER", int_start, "leading zeros are not allowed"))
+  } else {
+    var is_float = false
+    var ok = true
+    if at(cs, i) == "." {
+      i += 1
+      is_float = true
+      let f = i
+      while is_digit(at(cs, i)) { i += 1 }
+      if i == f { ok = false }
+    }
+    if ok and (at(cs, i) == "e" or at(cs, i) == "E") {
+      i += 1
+      is_float = true
+      if at(cs, i) == "+" or at(cs, i) == "-" { i += 1 }
+      let x = i
+      while is_digit(at(cs, i)) { i += 1 }
+      if i == x { ok = false }
+    }
+    let text = join_range(cs, start, i)
+    if not ok {
+      Err(jerr("E_JSON_NUMBER", i, "`{text}` is not a number"))
+    } else {
+      let as_int = if is_float { None } else { match str::parse_int(text) { Ok(n) => Some(n), Err(_) => None } }
+      match as_int {
+        Some(n) => Ok((JInt(n), i)),
+        None => match str::parse_float(text) {
+          Ok(x) => if float::is_finite(x) { Ok((JFloat(x), i)) } else { Err(jerr("E_JSON_NUMBER", start, "`{text}` is out of range")) },
+          Err(_) => Err(jerr("E_JSON_NUMBER", start, "`{text}` is not a number")),
+        },
+      }
+    }
+  }
+}
+
+fn lit(cs: Array[String], i: Int, word: String, v: Json) -> Result[(Json, Int), JsonError] {
+  let w = str::chars(word)
+  var ok = true
+  for k in w.indices() {
+    if at(cs, i + k) != w[k] { ok = false }
+  }
+  if ok { Ok((v, i + len(w))) } else { Err(jerr("E_JSON_SYNTAX", i, "invalid literal")) }
+}
+
+fn has_key(fields: Array[(String, Json)], k: String) -> Bool {
+  var found = false
+  for (x, _) in fields {
+    if x == k { found = true }
+  }
+  found
+}
+
+fn parse_value(cs: Array[String], i0: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  let i = skip_ws(cs, i0)
+  let c = at(cs, i)
+  if c == "" {
+    Err(jerr("E_JSON_SYNTAX", i, "unexpected end of input"))
+  } else if c == "n" {
+    lit(cs, i, "null", JNull)
+  } else if c == "t" {
+    lit(cs, i, "true", JBool(true))
+  } else if c == "f" {
+    lit(cs, i, "false", JBool(false))
+  } else if c == "\"" {
+    match parse_string(cs, i) {
+      Ok((s, j)) => Ok((JStr(s), j)),
+      Err(e) => Err(e),
+    }
+  } else if c == "-" or is_digit(c) {
+    parse_number(cs, i)
+  } else if c == "[" or c == "{{" {
+    if depth >= max_depth() {
+      Err(jerr("E_JSON_DEPTH", i, "nesting deeper than 128"))
+    } else if c == "[" {
+      parse_array(cs, i, depth + 1)
+    } else {
+      parse_object(cs, i, depth + 1)
+    }
+  } else {
+    Err(jerr("E_JSON_SYNTAX", i, "unexpected `{c}`"))
+  }
+}
+
+fn parse_array(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  var i = skip_ws(cs, start + 1)
+  var items = []
+  var result = None
+  if at(cs, i) == "]" {
+    result = Some(Ok((JArr([]), i + 1)))
+  }
+  while result == None {
+    match parse_value(cs, i, depth) {
+      Err(e) => { result = Some(Err(e)) }
+      Ok((v, j)) => {
+        items = push(items, v)
+        let k = skip_ws(cs, j)
+        if at(cs, k) == "," {
+          i = k + 1
+        } else if at(cs, k) == "]" {
+          result = Some(Ok((JArr(items), k + 1)))
+        } else {
+          result = Some(Err(jerr("E_JSON_SYNTAX", k, "expected `,` or `]`")))
+        }
+      }
+    }
+  }
+  match result {
+    Some(r) => r,
+    None => Err(jerr("E_JSON_SYNTAX", i, "unterminated array")),
+  }
+}
+
+fn parse_object(cs: Array[String], start: Int, depth: Int) -> Result[(Json, Int), JsonError] {
+  var i = skip_ws(cs, start + 1)
+  var fields = []
+  var result = None
+  if at(cs, i) == "}}" {
+    result = Some(Ok((JObj([]), i + 1)))
+  }
+  while result == None {
+    let ks = skip_ws(cs, i)
+    if at(cs, ks) != "\"" {
+      result = Some(Err(jerr("E_JSON_SYNTAX", ks, "expected a string key")))
+    } else {
+      match parse_string(cs, ks) {
+        Err(e) => { result = Some(Err(e)) }
+        Ok((key, j)) => {
+          let colon = skip_ws(cs, j)
+          if has_key(fields, key) {
+            result = Some(Err(jerr("E_JSON_DUPLICATE_KEY", ks, "duplicate key `{key}`")))
+          } else if at(cs, colon) != ":" {
+            result = Some(Err(jerr("E_JSON_SYNTAX", colon, "expected `:`")))
+          } else {
+            match parse_value(cs, colon + 1, depth) {
+              Err(e) => { result = Some(Err(e)) }
+              Ok((v, after)) => {
+                fields = push(fields, (key, v))
+                let k = skip_ws(cs, after)
+                if at(cs, k) == "," {
+                  i = k + 1
+                } else if at(cs, k) == "}}" {
+                  result = Some(Ok((JObj(fields), k + 1)))
+                } else {
+                  result = Some(Err(jerr("E_JSON_SYNTAX", k, "expected `,` or `}}`")))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  match result {
+    Some(r) => r,
+    None => Err(jerr("E_JSON_SYNTAX", i, "unterminated object")),
+  }
+}
+
+/// Parse exactly one JSON text.
+pub fn parse(text: String) -> Result[Json, JsonError] {
+  let cs = str::chars(text)
+  match parse_value(cs, 0, 0) {
+    Err(e) => Err(e),
+    Ok((v, j)) => {
+      let k = skip_ws(cs, j)
+      if k == len(cs) { Ok(v) } else { Err(jerr("E_JSON_SYNTAX", k, "trailing characters after the value")) }
+    }
+  }
+}
+
+fn escape(s: String) -> Result[String, JsonError] {
+  var parts = ["\""]
+  var bad = false
+  for c in str::chars(s) {
+    if c == "\"" {
+      parts = push(parts, "\\\"")
+    } else if c == "\\" {
+      parts = push(parts, "\\\\")
+    } else if c == "\n" {
+      parts = push(parts, "\\n")
+    } else if c == "\r" {
+      parts = push(parts, "\\r")
+    } else if c == "\t" {
+      parts = push(parts, "\\t")
+    } else if c < " " {
+      bad = true
+    } else {
+      parts = push(parts, c)
+    }
+  }
+  parts = push(parts, "\"")
+  if bad { Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", 0, "a control character needs the host JSON codec")) } else { Ok(str::join(parts, "")) }
+}
+
+fn format_float(x: Float) -> Result[String, JsonError] {
+  if not float::is_finite(x) {
+    Err(jerr("E_JSON_NONFINITE", 0, "{x} has no JSON form"))
+  } else {
+    let s = show(x)
+    if str::contains(s, ".") or str::contains(s, "e") or str::contains(s, "E") { Ok(s) } else { Ok("{s}.0") }
+  }
+}
+
+/// Compact RFC 8259 text.
+pub fn format(j: Json) -> Result[String, JsonError] {
+  match j {
+    JNull => Ok("null"),
+    JBool(b) => Ok(if b { "true" } else { "false" }),
+    JInt(n) => Ok(show(n)),
+    JFloat(x) => format_float(x),
+    JStr(s) => escape(s),
+    JArr(xs) => {
+      var parts = []
+      var failure = None
+      for x in xs {
+        match format(x) {
+          Ok(t) => { parts = push(parts, t) }
+          Err(e) => { failure = Some(e) }
+        }
+      }
+      match failure {
+        Some(e) => Err(e),
+        None => Ok("[{str::join(parts, ",")}]"),
+      }
+    }
+    JObj(fs) => {
+      var parts = []
+      var failure = None
+      for (k, v) in fs {
+        match (escape(k), format(v)) {
+          (Ok(kt), Ok(vt)) => { parts = push(parts, "{kt}:{vt}") },
+          (Err(e), _) => { failure = Some(e) },
+          (_, Err(e)) => { failure = Some(e) }
+        }
+      }
+      match failure {
+        Some(e) => Err(e),
+        None => Ok("{{{str::join(parts, ",")}}}"),
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Typed decoding
+// ---------------------------------------------------------------------------
+
+/// A decode failure: a code, a JSON-Pointer-style path and a message.
+pub struct DecodeError { code: String, path: String, message: String }
+
+fn derr(code: String, message: String) -> DecodeError { DecodeError { code, path: "", message } }
+
+/// Prefix the error's path with one segment.
+pub fn within(e: DecodeError, segment: String) -> DecodeError { DecodeError { ..e, path: "/{segment}{e.path}" } }
+
+pub fn as_int(j: Json) -> Result[Int, DecodeError] {
+  match j {
+    JInt(n) => Ok(n),
+    _ => Err(derr("E_DECODE_TYPE", "expected an integer")),
+  }
+}
+
+pub fn as_float(j: Json) -> Result[Float, DecodeError] {
+  match j {
+    JInt(n) => Ok(to_float(n)),
+    JFloat(x) => Ok(x),
+    _ => Err(derr("E_DECODE_TYPE", "expected a number")),
+  }
+}
+
+pub fn as_bool(j: Json) -> Result[Bool, DecodeError] {
+  match j {
+    JBool(b) => Ok(b),
+    _ => Err(derr("E_DECODE_TYPE", "expected a boolean")),
+  }
+}
+
+pub fn as_str(j: Json) -> Result[String, DecodeError] {
+  match j {
+    JStr(s) => Ok(s),
+    _ => Err(derr("E_DECODE_TYPE", "expected a string")),
+  }
+}
+
+/// Decode every element of an array with `f`.
+pub fn as_array(j: Json, f: (Json) -> Result[a, DecodeError]) -> Result[Array[a], DecodeError] {
+  match j {
+    JArr(xs) => {
+      var out = []
+      var failure = None
+      var i = 0
+      while i < len(xs) and failure == None {
+        match f(xs[i]) {
+          Ok(v) => { out = push(out, v) }
+          Err(e) => { failure = Some(within(e, show(i))) }
+        }
+        i += 1
+      }
+      match failure {
+        Some(e) => Err(e),
+        None => Ok(out),
+      }
+    }
+    _ => Err(derr("E_DECODE_TYPE", "expected an array")),
+  }
+}
+
+/// The value of field `name` of an object.
+pub fn get(j: Json, name: String) -> Option[Json] {
+  match j {
+    JObj(fs) => {
+      var out = None
+      for (k, v) in fs {
+        if k == name and out == None { out = Some(v) }
+      }
+      out
+    }
+    _ => None,
+  }
+}
+
+/// Decode required field `name` with `f`.
+pub fn field(j: Json, name: String, f: (Json) -> Result[a, DecodeError]) -> Result[a, DecodeError] {
+  match j {
+    JObj(_) => match get(j, name) {
+      Some(v) => match f(v) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(within(e, name)),
+      },
+      None => Err(derr("E_DECODE_MISSING", "missing field `{name}`")),
+    },
+    _ => Err(derr("E_DECODE_TYPE", "expected an object")),
+  }
+}
+
+/// Refuse an object with fields outside `allowed`.
+pub fn only_fields(j: Json, allowed: Array[String]) -> Result[Unit, DecodeError] {
+  match j {
+    JObj(fs) => {
+      var failure = None
+      for (k, _) in fs {
+        var ok = false
+        for a in allowed {
+          if a == k { ok = true }
+        }
+        if not ok and failure == None { failure = Some(within(derr("E_DECODE_UNKNOWN_FIELD", "unknown field `{k}`"), k)) }
+      }
+      match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+      }
+    }
+    _ => Err(derr("E_DECODE_TYPE", "expected an object")),
+  }
+}
+
+/// Decode with `f`, then require the opaque type's `invariant`: a value
+/// that fails it is `E_DECODE_INVARIANT`, never returned.
+pub fn decode_checked(j: Json, f: (Json) -> Result[a, DecodeError], invariant: (a) -> Bool, what: String) -> Result[a, DecodeError] {
+  match f(j) {
+    Err(e) => Err(e),
+    Ok(v) => if invariant(v) { Ok(v) } else { Err(derr("E_DECODE_INVARIANT", "the decoded value breaks the invariant of {what}")) },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+/// The wire shape of a value: `SObject(title, [(field, schema, required)])`.
+pub type Schema = SNull | SBool | SInt | SNumber | SStr | SArray(Schema) | SNullable(Schema) | SObject(String, Array[(String, Schema, Bool)])
+
+fn schema_body(s: Schema) -> Array[(String, Json)] {
+  match s {
+    SNull => [("type", JStr("null"))],
+    SBool => [("type", JStr("boolean"))],
+    SInt => [("type", JStr("integer"))],
+    SNumber => [("type", JStr("number"))],
+    SStr => [("type", JStr("string"))],
+    SArray(x) => [("type", JStr("array")), ("items", JObj(schema_body(x)))],
+    SNullable(x) => [("anyOf", JArr([JObj(schema_body(x)), JObj([("type", JStr("null"))])]))],
+    SObject(title, fields) => {
+      var props = []
+      var required = []
+      for (name, fs, req) in fields {
+        props = push(props, (name, JObj(schema_body(fs))))
+        if req { required = push(required, JStr(name)) }
+      }
+      [("title", JStr(title)), ("type", JStr("object")), ("properties", JObj(props)), ("required", JArr(required)), ("additionalProperties", JBool(false))]
+    }
+  }
+}
+
+/// JSON Schema Draft 2020-12 for `s`.
+pub fn to_json_schema(s: Schema) -> Json {
+  var out = [("$schema", JStr("https://json-schema.org/draft/2020-12/schema"))]
+  for kv in schema_body(s) {
+    out = push(out, kv)
+  }
+  JObj(out)
+}
+
+fn text(r: Result[String, JsonError]) -> String {
+  match r {
+    Ok(s) => s,
+    Err(e) => "<{e.code}>",
+  }
+}
+
+fn round(s: String) -> String {
+  match parse(s) {
+    Ok(j) => text(format(j)),
+    Err(e) => "<{e.code}@{e.pos}>",
+  }
+}
+
+test "json parse and format" {
+  let ok = round(" {{\"a\": [1, -2.5e3, true, null, \"x\\u0041\\n\"], \"b\": {{}}}} ") == "{{\"a\":[1,-2500.0,true,null,\"xA\\n\"],\"b\":{{}}}}"
+  assert ok
+  let ok2 = round("9223372036854775807") == "9223372036854775807" and round("\"caf\\u00e9\"") == "<E_JSON_UNSUPPORTED_ESCAPE@4>"
+  assert ok2
+  let ok3 = round("\"é😀\"") == "\"é😀\"" and round("[]") == "[]" and round("0.5") == "0.5"
+  assert ok3
+}
+
+test "json rejects what RFC 8259 rejects" {
+  var ok = true
+  for bad in ["", "[1,]", "{{\"a\":1,}}", "01", "1.", ".5", "-", "1e", "'x'", "[1 2]", "\"\\x\"", "\"a\nb\"", "nul", "1 2", "{{a:1}}", "NaN", "1e999"] {
+    match parse(bad) {
+      Ok(_) => { ok = false }
+      Err(_) => {}
+    }
+  }
+  assert ok
+  let dup = round("{{\"a\": 1, \"a\": 2}}") == "<E_JSON_DUPLICATE_KEY@9>"
+  assert dup
+  var deep = ""
+  var i = 0
+  while i < 200 {
+    deep = "[{deep}]"
+    i += 1
+  }
+  let ok2 = str::starts_with(round(deep), "<E_JSON_DEPTH")
+  assert ok2
+}
+
+struct Job { name: String, done: Int, tags: Array[String] }
+
+fn percent(n: Int) -> Bool { n >= 0 and n <= 100 }
+
+fn decode_job(j: Json) -> Result[Job, DecodeError] {
+  match only_fields(j, ["name", "done", "tags"]) {
+    Err(e) => Err(e),
+    Ok(_) => match (field(j, "name", as_str), field(j, "done", fn(v) { decode_checked(v, as_int, percent, "Percent") }), field(j, "tags", fn(v) { as_array(v, as_str) })) {
+      (Ok(name), Ok(done), Ok(tags)) => Ok(Job { name, done, tags }),
+      (Err(e), _, _) => Err(e),
+      (_, Err(e), _) => Err(e),
+      (_, _, Err(e)) => Err(e),
+    },
+  }
+}
+
+fn decode_text(s: String) -> String {
+  match parse(s) {
+    Err(e) => e.code,
+    Ok(j) => match decode_job(j) {
+      Ok(job) => "{job.name}:{job.done}:{str::join(job.tags, ",")}",
+      Err(e) => "{e.code}@{e.path}",
+    },
+  }
+}
+
+test "json typed decoding enforces invariants" {
+  let ok = decode_text("{{\"name\":\"build\",\"done\":40,\"tags\":[\"a\",\"b\"]}}") == "build:40:a,b"
+  assert ok
+  let ok2 = decode_text("{{\"name\":\"x\",\"done\":250,\"tags\":[]}}") == "E_DECODE_INVARIANT@/done"
+  assert ok2
+  let ok3 = decode_text("{{\"name\":\"x\",\"done\":1,\"tags\":[\"a\",3]}}") == "E_DECODE_TYPE@/tags/1"
+  assert ok3
+  let ok4 = decode_text("{{\"name\":\"x\",\"done\":1,\"tags\":[],\"extra\":1}}") == "E_DECODE_UNKNOWN_FIELD@/extra" and decode_text("{{\"done\":1,\"tags\":[]}}") == "E_DECODE_MISSING@"
+  assert ok4
+}
+
+test "json schema" {
+  let s = SObject("Job", [("name", SStr, true), ("tags", SArray(SStr), true), ("owner", SNullable(SStr), false)])
+  let t = text(format(to_json_schema(s)))
+  let ok = str::starts_with(t, "{{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"Job\",\"type\":\"object\"")
+  assert ok
+  let ok2 = str::contains(t, "\"required\":[\"name\",\"tags\"],\"additionalProperties\":false") and str::contains(t, "\"owner\":{{\"anyOf\":[{{\"type\":\"string\"}},{{\"type\":\"null\"}}]}}")
+  assert ok2
+}

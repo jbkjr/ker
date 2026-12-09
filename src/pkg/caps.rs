@@ -61,10 +61,18 @@ pub enum Capability {
     /// `RuntimeStats` (allocation counters): observes the runtime, so a
     /// dependency needs a grant like any other host effect (audit F-L2).
     RuntimeStats,
+    /// `NativeFFI` (v0.6): the package ships C code or links a C library
+    /// (a non-empty `[native]` table). C runs with the whole process's
+    /// authority, outside every Ker guarantee, so a consumer must grant it
+    /// explicitly: no effect row can show what C code does.
+    NativeFFI,
+    /// `Process` (v0.6): spawning a program (`std::process`, argv only,
+    /// never a shell).
+    Process,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 11] = [
+    pub const ALL: [Capability; 13] = [
         Capability::ReadFS,
         Capability::WriteFS,
         Capability::ReadDir,
@@ -76,6 +84,8 @@ impl Capability {
         Capability::Console,
         Capability::Foreign,
         Capability::RuntimeStats,
+        Capability::NativeFFI,
+        Capability::Process,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -91,6 +101,8 @@ impl Capability {
             Capability::Console => "Console",
             Capability::Foreign => "Foreign",
             Capability::RuntimeStats => "RuntimeStats",
+            Capability::NativeFFI => "NativeFFI",
+            Capability::Process => "Process",
         }
     }
 
@@ -117,12 +129,22 @@ impl fmt::Display for Capability {
 /// The capability an effect label requires, if it is a host capability.
 /// `Stdout`, `Stderr` and `Stdin` (and their alias `Console`) map to
 /// `Console`; scoped instances (`ReadDir@s`) map to their base effect.
+/// `NativeFFI` is never an effect: it comes from a package's `[native]`
+/// table ([`native_ffi_requirement`]), so no effect label maps to it.
 pub fn capability_for_effect(label: &str) -> Option<Capability> {
     let base = label.split('@').next().unwrap_or(label);
     match base {
         "Stdout" | "Stderr" | "Stdin" | "Console" => Some(Capability::Console),
+        "NativeFFI" => None,
         other => Capability::parse(other),
     }
+}
+
+/// The capability a package's `[native]` table requires: `NativeFFI` when
+/// it declares any C source, header, include directory, library or
+/// pkg-config name.
+pub fn native_ffi_requirement(spec: Option<&super::manifest::NativeSpec>) -> Option<Capability> {
+    spec.filter(|s| s.requires_native_ffi()).map(|_| Capability::NativeFFI)
 }
 
 /// [`capability_for_effect`], also expanding the standard row alias `FS`
@@ -607,5 +629,26 @@ mod tests {
         assert_eq!(capability_for_effect("ReadDir@s"), Some(Capability::ReadDir));
         assert_eq!(capability_for_effect("Clock"), Some(Capability::Clock));
         assert_eq!(capability_for_effect("Throw"), None);
+        // A user effect named `NativeFFI` cannot stand in for the grant.
+        assert_eq!(capability_for_effect("NativeFFI"), None);
+    }
+
+    #[test]
+    fn native_ffi_is_a_grantable_capability_required_by_native_tables() {
+        use super::super::manifest::{NativeSpec, PkgConfigNames};
+        assert_eq!(Capability::parse("NativeFFI"), Some(Capability::NativeFFI));
+        assert_eq!(native_ffi_requirement(None), None);
+        assert_eq!(native_ffi_requirement(Some(&NativeSpec::default())), None);
+        let spec = NativeSpec { libs: vec!["m".into()], ..NativeSpec::default() };
+        assert_eq!(native_ffi_requirement(Some(&spec)), Some(Capability::NativeFFI));
+        let spec = NativeSpec { pkg_config: PkgConfigNames(vec!["libpq".into()]), ..NativeSpec::default() };
+        assert_eq!(native_ffi_requirement(Some(&spec)), Some(Capability::NativeFFI));
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let caps = parse_caps(&format!("[grant.c_math]\ndigest = \"{}\"\ncaps = [\"NativeFFI\"]\n", digest)).unwrap();
+        let required: BTreeSet<Capability> = [Capability::NativeFFI].into_iter().collect();
+        caps.check_required("c_math", &digest, &required).unwrap();
+        let none = parse_caps(&format!("[grant.c_math]\ndigest = \"{}\"\ncaps = []\n", digest)).unwrap();
+        assert_eq!(none.check_required("c_math", &digest, &required).unwrap_err().code, "E_CAPS_UNGRANTED");
+        assert_eq!(CapsFile::default().check_required("c_math", &digest, &required).unwrap_err().code, "E_CAPS_UNGRANTED");
     }
 }

@@ -30,12 +30,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::caps::{capabilities_for_label, Capability, CapsFile, TrustFile, CAPS_FILE, TRUST_FILE};
-use super::hash::{hash_package, HashEngine, HashReport, PackageScope, ParamMode};
+use super::hash::{hash_package, native_digest, HashEngine, HashReport, NativeDigest, PackageScope, ParamMode};
 use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
 use super::scope::ScopePolicy;
 use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
 use crate::ast::{Block, Expr, ExprKind, FnDecl, InterpPart, ItemKind, Param, PlaceSeg, Stmt};
-use crate::native::link::{build_linked_binary, compile_package_object, object_profile, LinkedReport, ObjectManifest};
+use super::manifest::NativePathKind;
+use crate::native::link::{
+    build_linked_binary_with_native, compile_native_sources, compile_package_object, object_profile, resolve_pkg_config, CObject, CSourceInput, LinkedReport, NativeCompileInput, NativeLinkInputs, ObjectManifest,
+    PkgConfigFlags,
+};
 use crate::native::NativeOptions;
 use crate::driver::{self, CheckOptions, Checked};
 use crate::json::Json;
@@ -44,7 +48,8 @@ use crate::sha256::sha256;
 use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
-pub const KIFACE_FORMAT_VERSION: u32 = 2;
+/// Format 3 (v0.6) adds the package's `[native]` metadata.
+pub const KIFACE_FORMAT_VERSION: u32 = 3;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -156,7 +161,53 @@ pub struct Kiface {
     /// (format v2): effect rows anywhere in the types of all its
     /// definitions (private helpers, impl methods, returned closures,
     /// default arguments) and of its data types' fields. Sorted names.
+    /// `NativeFFI` is listed exactly when [`Kiface::native`] is present.
     pub capabilities: Vec<String>,
+    /// The package's C code (format v3): what its `[native]` table compiles
+    /// and links, with the digest of every input, so `ker audit` and
+    /// `ker iface` show every C-wrapped dependency.
+    pub native: Option<NativeIface>,
+}
+
+/// A package's `[native]` metadata as clients and audits see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeIface {
+    /// `(path, sha256 digest)` of each C source, in declaration order.
+    pub c_sources: Vec<(String, String)>,
+    /// `(path, sha256 digest)` of each declared header.
+    pub headers: Vec<(String, String)>,
+    pub include_dirs: Vec<String>,
+    pub libs: Vec<String>,
+    pub pkg_config: Vec<String>,
+    /// [`super::hash::NativeDigest::digest`]: over every C input.
+    pub digest: String,
+}
+
+impl NativeIface {
+    pub fn from_digest(d: &NativeDigest) -> NativeIface {
+        let pairs = |v: &[super::hash::NativeFileDigest]| v.iter().map(|f| (f.path.clone(), f.digest.clone())).collect();
+        NativeIface {
+            c_sources: pairs(&d.c_sources),
+            headers: pairs(&d.headers),
+            include_dirs: d.include_dirs.clone(),
+            libs: d.libs.clone(),
+            pkg_config: d.pkg_config.clone(),
+            digest: d.digest.clone(),
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let files = |v: &[(String, String)]| Json::Array(v.iter().map(|(p, d)| Json::obj().with("path", p.as_str()).with("digest", d.as_str())).collect());
+        let strs = |v: &[String]| Json::Array(v.iter().map(|s| Json::from(s.as_str())).collect());
+        Json::obj()
+            .with("requires", Capability::NativeFFI.as_str())
+            .with("c_sources", files(&self.c_sources))
+            .with("headers", files(&self.headers))
+            .with("include_dirs", strs(&self.include_dirs))
+            .with("libs", strs(&self.libs))
+            .with("pkg_config", strs(&self.pkg_config))
+            .with("digest", self.digest.as_str())
+    }
 }
 
 struct W {
@@ -398,6 +449,20 @@ impl Kiface {
             w.str(&t.digest);
         }
         w.strs(&self.capabilities);
+        w.bool(self.native.is_some());
+        if let Some(n) = &self.native {
+            for files in [&n.c_sources, &n.headers] {
+                w.len(files.len());
+                for (p, d) in files {
+                    w.str(p);
+                    w.str(d);
+                }
+            }
+            w.strs(&n.include_dirs);
+            w.strs(&n.libs);
+            w.strs(&n.pkg_config);
+            w.str(&n.digest);
+        }
         if w.overflow {
             return Err(PkgError::new("E_KIFACE_TOO_LARGE", format!("the .kiface of `{}` has a field longer than 4 GiB", self.pkg_id)));
         }
@@ -520,10 +585,26 @@ impl Kiface {
             templates.push(Template { module: r.str()?, source: r.str()?, digest: r.str()? });
         }
         let capabilities = r.strs()?;
+        let native = if r.bool()? {
+            let mut file_lists = Vec::new();
+            for _ in 0..2 {
+                let n = r.count(MIN_FIELD)?;
+                let mut files = R::vec(n)?;
+                for _ in 0..n {
+                    files.push((r.str()?, r.str()?));
+                }
+                file_lists.push(files);
+            }
+            let headers = file_lists.pop().unwrap_or_default();
+            let c_sources = file_lists.pop().unwrap_or_default();
+            Some(NativeIface { c_sources, headers, include_dirs: r.strs()?, libs: r.strs()?, pkg_config: r.strs()?, digest: r.str()? })
+        } else {
+            None
+        };
         if r.i != body.len() {
             return Err(corrupt("trailing bytes in .kiface"));
         }
-        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities };
+        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native };
         if k.compute_abi_hash() != k.abi_iface_hash {
             return Err(corrupt("abi_iface_hash does not match the exported symbols"));
         }
@@ -534,6 +615,18 @@ impl Kiface {
         }
         if let Some(c) = k.capabilities.iter().find(|c| Capability::parse(c).is_none()) {
             return Err(corrupt(format!("unknown capability `{}`", c)));
+        }
+        // A `.kiface` cannot hide C code: `NativeFFI` is listed exactly
+        // when native metadata is present, and every digest is well formed.
+        let lists_ffi = k.capabilities.iter().any(|c| c == Capability::NativeFFI.as_str());
+        if lists_ffi != k.native.is_some() {
+            return Err(corrupt("`NativeFFI` and the [native] metadata disagree"));
+        }
+        if let Some(n) = &k.native {
+            let digests = n.c_sources.iter().chain(&n.headers).map(|(_, d)| d).chain(std::iter::once(&n.digest));
+            if let Some(bad) = digests.into_iter().find(|d| !super::is_sha256_digest(d)) {
+                return Err(corrupt(format!("[native] digest `{}` is not a sha256: digest", bad)));
+            }
         }
         if k.edition != EDITION {
             return Err(PkgError::new("E_KIFACE_VERSION", format!(".kiface edition `{}` is not supported (expected `{}`)", k.edition, EDITION)));
@@ -607,7 +700,7 @@ impl Kiface {
             })
             .collect();
         let templates: Vec<Json> = self.templates.iter().map(|t| Json::obj().with("module", t.module.as_str()).with("digest", t.digest.as_str()).with("bytes", t.source.len())).collect();
-        Json::obj()
+        let j = Json::obj()
             .with("schema_version", 2i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker iface")
             .with("format", "KERI")
@@ -622,8 +715,37 @@ impl Kiface {
             .with("effects", Json::Array(effects))
             .with("traits", Json::Array(traits))
             .with("templates", Json::Array(templates))
-            .with("capabilities", strs(&self.capabilities))
+            .with("capabilities", strs(&self.capabilities));
+        match &self.native {
+            Some(n) => j.with("native", n.to_json()),
+            None => j,
+        }
     }
+
+    /// Record `pkg`'s `[native]` metadata (and its `NativeFFI`
+    /// requirement), computed from the files on disk.
+    pub fn attach_native(&mut self, pkg: &ResolvedPackage) -> PkgResult<()> {
+        let base: BTreeSet<Capability> = self.capabilities.iter().filter_map(|c| Capability::parse(c)).collect();
+        let (caps, native) = native_parts(pkg, base)?;
+        self.capabilities = caps;
+        self.native = native;
+        Ok(())
+    }
+}
+
+/// The capability list and `[native]` metadata a package's `.kiface`
+/// carries: `base` (from its effect rows) plus `NativeFFI` exactly when the
+/// package declares C code, whose inputs are hashed from disk.
+fn native_parts(pkg: &ResolvedPackage, mut base: BTreeSet<Capability>) -> PkgResult<(Vec<String>, Option<NativeIface>)> {
+    let native = match pkg.native_spec() {
+        Some(spec) => Some(NativeIface::from_digest(&native_digest(&pkg.dir, spec)?)),
+        None => None,
+    };
+    base.remove(&Capability::NativeFFI);
+    if native.is_some() {
+        base.insert(Capability::NativeFFI);
+    }
+    Ok((base.into_iter().map(|c| c.as_str().to_string()).collect(), native))
 }
 
 // ===========================================================================
@@ -1022,6 +1144,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         traits,
         templates,
         capabilities: package_capabilities(c, scope).into_iter().map(|c| c.as_str().to_string()).collect(),
+        native: None,
     };
     k.abi_iface_hash = k.compute_abi_hash();
     debug_assert_eq!(k.abi_iface_hash, report.abi_iface_hash);
@@ -1119,6 +1242,8 @@ pub struct BuildStats {
     pub frontend_runs: u32,
     /// Native package objects (`<pkg>.o`) compiled by this coordinator.
     pub object_builds: u32,
+    /// `[native]` C objects compiled by this coordinator.
+    pub native_c_builds: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1502,6 +1627,9 @@ impl BuildCoordinator {
         for (name, k) in deps {
             h.str(name).str(&digest_of(&k.encode()));
         }
+        if let Some(native) = &pkg.native_digest {
+            h.str("native").str(native);
+        }
         h.digest()
     }
 
@@ -1536,6 +1664,10 @@ impl BuildCoordinator {
         let (c, scope) = checked?;
         let report = hash_package(&c, &scope);
         let cacheable = super::lock::tree_digest(&tree) == pkg.digest && super::lock::compute_tree_digest(&pkg.dir).is_ok_and(|d| d == pkg.digest);
+        // The package's C inputs (v0.6 `[native]`), hashed from disk: a C
+        // edit leaves the Ker semantic hash alone but must reach the
+        // `.kiface` (digests, `NativeFFI`) and every native build.
+        let (caps_now, native_now) = native_parts(pkg, package_capabilities(&c, &scope))?;
         if let (Some(st), Some(k)) = (&prev, &intact) {
             // A1 / Astra rc2 B1: the semantic hash covers every exported
             // shape (parameter names, defaults, laws, trait-method and
@@ -1544,8 +1676,7 @@ impl BuildCoordinator {
             // checked too, since `ker.caps` enforcement reads it from the
             // `.kiface`. A `.kiface` another compiler build wrote is never
             // reused (Astra rc2 M9): its build id would outlive the switch.
-            let caps_now: Vec<String> = package_capabilities(&c, &scope).iter().map(|c| c.as_str().to_string()).collect();
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.compiler_build_id == super::compiler_build_id() {
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.native == native_now && k.compiler_build_id == super::compiler_build_id() {
                 if cacheable {
                     let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
                     write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
@@ -1555,7 +1686,9 @@ impl BuildCoordinator {
             }
         }
         let artifact = artifact_text(&c, &scope, &report)?;
-        let kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
+        let mut kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
+        kiface.native = native_now;
+        kiface.capabilities = caps_now;
         let kbytes = kiface.encode();
         if cacheable {
             write_atomic(&artifact_path, artifact.as_bytes())?;
@@ -1619,10 +1752,25 @@ impl BuildCoordinator {
             TrustFile::load(&root.dir)?;
         }
         for name in graph.transitive_deps(&graph.root) {
-            let (Some(k), Some(p)) = (built.get(&name), graph.packages.get(&name)) else { continue };
-            let required = k.required_capabilities();
+            let Some(p) = graph.packages.get(&name) else { continue };
+            // `NativeFFI` comes from the dependency's own manifest as well
+            // as its `.kiface`, so no build artifact can drop it.
+            let mut required = built.get(&name).map(Kiface::required_capabilities).unwrap_or_default();
+            required.extend(super::caps::native_ffi_requirement(p.manifest.native.as_ref()));
             if !required.is_empty() {
-                caps.check_required(&name, &p.digest, &required)?;
+                caps.check_required(&name, &p.digest, &required).map_err(|e| {
+                    if e.code == "E_CAPS_UNGRANTED" && required.contains(&Capability::NativeFFI) && !caps.grants.get(&name).is_some_and(|g| g.allows(Capability::NativeFFI)) {
+                        PkgError::new(
+                            "E_CAPS_UNGRANTED",
+                            format!(
+                                "dependency `{}` ships C code ([native]) and needs `NativeFFI`, which ker.caps does not grant; C runs with the whole process's authority, so review it and add \"NativeFFI\" to [grant.{}] caps",
+                                name, name
+                            ),
+                        )
+                    } else {
+                        e
+                    }
+                })?;
             }
         }
         Ok(())
@@ -1748,10 +1896,92 @@ pub struct NativeWorkspaceBuild {
     pub objects: Vec<ObjectBuild>,
     /// The root executable (a binary package).
     pub binary: Option<LinkedReport>,
+    /// `[native]` C builds (v0.6), one per package with a `[native]`
+    /// table, in build order.
+    pub native_c: Vec<NativeCBuild>,
+}
+
+/// One package's compiled `[native]` C sources.
+#[derive(Clone, Debug)]
+pub struct NativeCBuild {
+    pub name: String,
+    /// [`NativeDigest::digest`] of the package's native inputs.
+    pub native_digest: String,
+    /// One per `c_sources` entry, in declaration order.
+    pub objects: Vec<CObject>,
+    /// `-l` libraries the package (and its pkg-config entries) link.
+    pub libs: Vec<String>,
+    /// `-L` directories from pkg-config.
+    pub lib_dirs: Vec<PathBuf>,
+}
+
+impl NativeCBuild {
+    /// Objects compiled by this build (the rest were reused).
+    pub fn compiled(&self) -> usize {
+        self.objects.iter().filter(|o| o.compiled).count()
+    }
 }
 
 fn native_error(e: crate::native::NativeError) -> PkgError {
     PkgError::new("E_NATIVE_BUILD", format!("error[{}]: {}", e.code, e.message))
+}
+
+/// A `[native]` C step's error keeps its own code (`E_NATIVE_C_COMPILE`,
+/// `E_NATIVE_PKG_CONFIG_FLAG`, ...).
+fn native_c_error(e: crate::native::NativeError) -> PkgError {
+    const KEPT: [&str; 8] = ["E_NATIVE_C_COMPILE", "E_NATIVE_PKG_CONFIG_FLAG", "E_NATIVE_PKG_CONFIG", "E_NATIVE_INVALID_LIB", "E_NATIVE_LINK", "E_CC_NOT_FOUND", "E_CC_FAILED", "E_IO"];
+    match KEPT.iter().find(|c| **c == e.code) {
+        Some(code) => PkgError::new(code, e.message),
+        None => native_error(e),
+    }
+}
+
+/// What `ker audit` shows for one package with a `[native]` table: every C
+/// input with its digest, what it links, and whether the root's `ker.caps`
+/// grants `NativeFFI` for the package's exact digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAudit {
+    pub package: String,
+    /// The package's tree digest (what a grant pins).
+    pub digest: String,
+    pub root: bool,
+    pub native: NativeIface,
+    /// The root package's own C code needs no grant.
+    pub granted: bool,
+}
+
+impl NativeAudit {
+    pub fn to_json(&self) -> Json {
+        Json::obj()
+            .with("package", self.package.as_str())
+            .with("digest", self.digest.as_str())
+            .with("root", self.root)
+            .with("capability", Capability::NativeFFI.as_str())
+            .with("granted", self.granted)
+            .with("native", self.native.to_json())
+    }
+}
+
+/// Every package of the workspace at `root_dir` that ships C code, in
+/// build order, with its native inputs and `NativeFFI` grant state. A
+/// package whose native inputs fail to resolve (an escaping path, a
+/// symlink, a missing file) is an error, as in a build.
+pub fn native_audit(root_dir: &Path, opts: &ResolveOptions) -> PkgResult<Vec<NativeAudit>> {
+    let graph = resolve_workspace(root_dir, opts)?;
+    let root = &graph.packages[&graph.root];
+    let caps_path = root.dir.join(CAPS_FILE);
+    let caps = if super::input_is_file(&caps_path) { CapsFile::load(&root.dir)? } else { CapsFile::default() };
+    let mut out = Vec::new();
+    for name in &graph.order {
+        let pkg = &graph.packages[name];
+        let Some(spec) = pkg.native_spec() else { continue };
+        let digest = native_digest(&pkg.dir, spec)?;
+        let is_root = *name == graph.root;
+        let need: BTreeSet<Capability> = [Capability::NativeFFI].into_iter().collect();
+        let granted = is_root || caps.check_required(name, &pkg.digest, &need).is_ok();
+        out.push(NativeAudit { package: name.clone(), digest: pkg.digest.clone(), root: is_root, native: NativeIface::from_digest(&digest), granted });
+    }
+    Ok(out)
 }
 
 const OBJECT_STAMP_HEADER: &str = "ker-object-stamp v2";
@@ -1908,6 +2138,14 @@ impl BuildCoordinator {
             let deps = Self::deps_ifaces(&wb.graph, &name, &built);
             objects.push(self.ensure_object(&wb.graph, &name, &deps, &fp_of(&name)?, opts, &profile, lowering, &policy)?);
         }
+        // `[native]` C sources of every package (the root's too), after the
+        // capability check in `build_workspace` granted `NativeFFI`.
+        let mut native_c = Vec::new();
+        for name in wb.graph.order.clone() {
+            if let Some(b) = self.ensure_native_c(&wb.graph.packages[&name], opts, &profile)? {
+                native_c.push(b);
+            }
+        }
         let root_name = wb.graph.root.clone();
         let root = &wb.graph.packages[&root_name];
         let deps = Self::deps_ifaces(&wb.graph, &root_name, &built);
@@ -1933,12 +2171,74 @@ impl BuildCoordinator {
             let dep_objs: Vec<(ObjectManifest, PathBuf)> = objects.iter().map(|o| (o.manifest.clone(), o.object_path.clone())).collect();
             let cache = self.native_dir(&root_name, &profile);
             self.guard_target_path(&cache)?;
-            Some(build_linked_binary(&program, opts, &dep_objs, &cache).map_err(native_error)?)
+            let mut link_in = NativeLinkInputs::default();
+            for b in &native_c {
+                link_in.objects.extend(b.objects.iter().map(|o| o.object_path.clone()));
+                for d in &b.lib_dirs {
+                    if !link_in.lib_dirs.contains(d) {
+                        link_in.lib_dirs.push(d.clone());
+                    }
+                }
+                for l in &b.libs {
+                    if !link_in.libs.contains(l) {
+                        link_in.libs.push(l.clone());
+                    }
+                }
+            }
+            Some(build_linked_binary_with_native(&program, opts, &dep_objs, &link_in, &cache).map_err(native_error)?)
         } else {
             let o = self.ensure_object(&wb.graph, &root_name, &deps, &fp_of(&root_name)?, opts, &profile, lowering, &policy)?;
             objects.push(o);
             None
         };
-        Ok(NativeWorkspaceBuild { workspace: wb, profile, objects, binary })
+        Ok(NativeWorkspaceBuild { workspace: wb, profile, objects, binary, native_c })
+    }
+
+    /// `[native]` C objects compiled by this coordinator.
+    pub fn native_c_build_count(&self, name: &str) -> u32 {
+        self.stats(name).native_c_builds
+    }
+
+    /// Compile `pkg`'s `[native]` C sources into content-addressed objects
+    /// under `<target>/<pkg>/native/<profile>/c/` (reused while their
+    /// inputs are unchanged; see [`compile_native_sources`]). The native
+    /// inputs are re-hashed and must still match what resolution recorded
+    /// (and `ker.lock` pinned), so a file edited after the capability check
+    /// is refused rather than compiled.
+    fn ensure_native_c(&mut self, pkg: &ResolvedPackage, opts: &NativeOptions, profile: &str) -> PkgResult<Option<NativeCBuild>> {
+        let Some(spec) = pkg.native_spec() else { return Ok(None) };
+        let nd = native_digest(&pkg.dir, spec)?;
+        if let Some(want) = &pkg.native_digest {
+            if *want != nd.digest {
+                return Err(PkgError::new("E_NATIVE_CHANGED", format!("the [native] inputs of `{}` changed during the build; rebuild", pkg.name)));
+            }
+        }
+        let pc = if spec.pkg_config.is_empty() { PkgConfigFlags::default() } else { resolve_pkg_config(&spec.pkg_config).map_err(native_c_error)? };
+        let mut sources = Vec::new();
+        for rel in &spec.c_sources {
+            let path = super::hash::resolve_native_path(&pkg.dir, rel, NativePathKind::CSource)?;
+            let digest = nd.source_digest(rel).ok_or_else(|| PkgError::new("E_NATIVE_INVALID", format!("[native].c_sources `{}` has no digest", rel)))?.to_string();
+            sources.push(CSourceInput { rel: rel.clone(), path, digest });
+        }
+        let mut include_dirs = Vec::new();
+        for rel in &spec.include_dirs {
+            include_dirs.push(super::hash::resolve_native_path(&pkg.dir, rel, NativePathKind::IncludeDir)?);
+        }
+        let out_dir = self.native_dir(&pkg.name, profile).join("c");
+        self.guard_target_path(&out_dir)?;
+        std::fs::create_dir_all(&out_dir).map_err(|e| PkgError::new("E_IO", format!("{}: {}", out_dir.display(), e)))?;
+        guard_no_symlinks(&self.target_dir, &out_dir)?;
+        let mut libs: Vec<String> = Vec::new();
+        for l in spec.libs.iter().chain(pc.libs.iter()) {
+            if !libs.contains(l) {
+                libs.push(l.clone());
+            }
+        }
+        let lib_dirs = pc.lib_dirs.clone();
+        let input = NativeCompileInput { pkg: pkg.name.clone(), sources, include_dirs, native_digest: nd.digest.clone(), pkg_config: pc };
+        let objects = compile_native_sources(&input, opts, &out_dir).map_err(native_c_error)?;
+        let compiled = objects.iter().filter(|o| o.compiled).count() as u32;
+        self.stats.entry(pkg.name.clone()).or_default().native_c_builds += compiled;
+        Ok(Some(NativeCBuild { name: pkg.name.clone(), native_digest: nd.digest, objects, libs, lib_dirs }))
     }
 }
