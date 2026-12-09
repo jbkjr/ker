@@ -1535,12 +1535,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_unit(&mut self) -> Result<(), Vec<String>> {
-        let cli_exe = self.config.is_some() && matches!(self.mode, EmitMode::Exe { .. });
-        if cli_exe {
-            self.out.push_str(
-                "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
-            );
-        }
+        self.out.push_str(
+            "#if !defined(_POSIX_C_SOURCE) && !defined(__APPLE__)\n#define _POSIX_C_SOURCE 200809L\n#endif\n",
+        );
         self.emit_preamble();
         self.emit_runtime_helpers();
         self.emit_pod_forward_decls();
@@ -1978,7 +1975,11 @@ static int64_t kt_c6_net_token(void) {
 #if defined(__APPLE__)
         arc4random_buf(&kt_r, sizeof kt_r);
 #else
+#ifdef O_CLOEXEC
         int kt_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+#else
+        int kt_fd = open("/dev/urandom", O_RDONLY);
+#endif
         if (kt_fd < 0) return 0;
         size_t kt_got = 0;
         while (kt_got < sizeof kt_r) {

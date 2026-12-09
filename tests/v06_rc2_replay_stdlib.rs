@@ -119,18 +119,23 @@ fn item1_net_handles_are_random_63bit_and_bracketed_ipv6_parses() {
 
 #[test]
 fn item2_process_timeout_kills_grandchild_and_host_refuses_shells_case_insensitively() {
-    // Direct child spawns a grandchild (`sleep 10`) inheriting stdout, then
+    // Direct child spawns a grandchild (`sleep(10)`) inheriting stdout, then
     // exits immediately. A 600ms timeout must kill the process group and return
     // E_PROCESS_TIMEOUT promptly (not wait 10s for the grandchild!).
+    let t = TempDir::new("proc-gc");
+    t.write(
+        "spawn_gc.c",
+        "#include <unistd.h>\nint main(void) { if (fork() == 0) { sleep(10); _exit(0); } _exit(0); }\n",
+    );
+    let src = t.path("spawn_gc.c");
+    let helper = t.path("spawn_gc");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let build = Command::new(&cc).arg(&src).arg("-o").arg(&helper).output().unwrap();
+    assert!(build.status.success(), "cc helper failed: {}", text(&build.stderr));
+
     let req = Json::obj()
-        .with("program", "python3")
-        .with(
-            "args",
-            Json::Array(vec![
-                Json::Str("-c".into()),
-                Json::Str("import subprocess, sys; subprocess.Popen(['sleep', '10']); sys.exit(0)".into()),
-            ]),
-        )
+        .with("program", helper.to_str().unwrap())
+        .with("args", Json::Array(vec![]))
         .with("env", Json::Array(vec![]))
         .with("clear_env", false)
         .with("cwd", Json::Null)
