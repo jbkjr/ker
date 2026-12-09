@@ -231,12 +231,59 @@ pub fn tco_check(program: &Program) -> Vec<NativeError> {
     tco_errors(program, &lir)
 }
 
+fn shared_module_name(output: &Path) -> String {
+    let out_path = if output.extension().is_none() {
+        output.with_extension(dylib_ext())
+    } else {
+        output.to_path_buf()
+    };
+    let module = out_path
+        .file_stem()
+        .map(|s| {
+            let s = s.to_string_lossy();
+            s.strip_prefix("lib").unwrap_or(&s).to_string()
+        })
+        .unwrap_or_else(|| "ker".into());
+    if module.is_empty() { "ker".to_string() } else { module }
+}
+
+fn kt_tensor_dtype_code(d: crate::tensor::DType) -> u16 {
+    use crate::tensor::DType as D;
+    match d {
+        D::F64 => 1,
+        D::I64 => 4,
+        D::F32 => 6,
+        D::BF16 => 7,
+        D::F16 => 8,
+        D::I32 => 9,
+        D::Bool => 10,
+    }
+}
+
 /// Core IR → MIR → LIR → C11 (`runtime_v2.h`).
 fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let functions = lowered.mir.defs.len();
-    let lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
+    let mut lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
+    if opts.shared {
+        for &fid in &program.exports {
+            if let (Some(Some(sym)), Some(func)) = (lowered.fn_syms.get(fid.index()), program.functions.get(fid.index())) {
+                let offset = func.captures.len();
+                for (pi, (_, ty)) in func.params.iter().enumerate() {
+                    if let crate::core_ir::IrType::Tensor(dt, dims) = ty {
+                        lir.export_tensor_params.insert(
+                            (sym.clone(), offset + pi),
+                            crate::lir::ExportTensorSpec {
+                                dtype: kt_tensor_dtype_code(*dt),
+                                dims: dims.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
     if let Some(e) = tco_errors(program, &lir).into_iter().next() {
         return Err(e);
     }
@@ -252,8 +299,23 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError
     config.stats = opts.stats;
     config.reuse = opts.reuse;
     let exports = if opts.shared { lowered.exports.clone() } else { Vec::new() };
-    let c = crate::c_emit_v2::emit_c11_with_config(&lir, &exports, &config).map_err(|e| lir_errors("C emission", e))?;
-    let sigs = if opts.shared { crate::bindgen::export_sigs_from_lir(&lir, &exports).map_err(|e| NativeError::new("E_NATIVE_UNSUPPORTED", format!("shared-library export: {e}")))? } else { Vec::new() };
+    let sigs = if opts.shared {
+        crate::bindgen::export_sigs_from_lir(&lir, &exports)
+            .map_err(|e| NativeError::new("E_NATIVE_UNSUPPORTED", format!("shared-library export: {e}")))?
+    } else {
+        Vec::new()
+    };
+    let mut c = crate::c_emit_v2::emit_c11_with_config(&lir, &exports, &config).map_err(|e| lir_errors("C emission", e))?;
+    if opts.shared
+        && sigs.iter().any(|e| {
+            e.ret == crate::bindgen::AbiTy::Tensor
+                || e.params.iter().any(|p| p.ty == crate::bindgen::AbiTy::Tensor)
+        })
+    {
+        let module = shared_module_name(&opts.output);
+        c.push('\n');
+        c.push_str(&crate::bindgen::emit_dlpack_c_shim(&module));
+    }
     Ok(Lowered { c, functions, exports: sigs })
 }
 
@@ -510,11 +572,7 @@ pub fn build_binary(
         fs::write(&c_path, c).map_err(io)?;
     }
     if opts.shared {
-        let module = out_path.file_stem().map(|s| {
-            let s = s.to_string_lossy();
-            s.strip_prefix("lib").unwrap_or(&s).to_string()
-        }).unwrap_or_else(|| "ker".into());
-        let module = if module.is_empty() { "ker".to_string() } else { module };
+        let module = shared_module_name(&out_path);
         let abi_hash = crate::sha256::sha256_hex(format!("{:?}", lowered.exports).as_bytes());
         let abi_hash = &abi_hash[..16];
         if let Some(h) = &opts.emit_header {

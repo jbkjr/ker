@@ -114,6 +114,22 @@ impl DType {
             _ => (i64::MIN as i128, i64::MAX as i128),
         }
     }
+
+    fn checked_add_int(self, a: i64, b: i64) -> Option<i64> {
+        match self {
+            DType::I32 => i32::try_from(a).ok()?.checked_add(i32::try_from(b).ok()?).map(i64::from),
+            DType::I64 => a.checked_add(b),
+            _ => None,
+        }
+    }
+
+    fn checked_mul_int(self, a: i64, b: i64) -> Option<i64> {
+        match self {
+            DType::I32 => i32::try_from(a).ok()?.checked_mul(i32::try_from(b).ok()?).map(i64::from),
+            DType::I64 => a.checked_mul(b),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for DType {
@@ -233,6 +249,8 @@ pub enum TensorError {
     Bounds { axis: usize, index: i64, dim: usize },
     DType(String),
     Overflow(String),
+    DivZero(String),
+    Conversion(String),
     Invalid(String),
 }
 
@@ -243,6 +261,8 @@ impl TensorError {
             TensorError::Bounds { .. } => "E_TENSOR_BOUNDS",
             TensorError::DType(_) => "E_TENSOR_DTYPE",
             TensorError::Overflow(_) => "E_TENSOR_OVERFLOW",
+            TensorError::DivZero(_) => "E_TENSOR_DIVZERO",
+            TensorError::Conversion(_) => "E_TENSOR_CONVERSION",
             TensorError::Invalid(_) => "E_TENSOR_INVALID",
         }
     }
@@ -251,7 +271,12 @@ impl TensorError {
 impl fmt::Display for TensorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TensorError::Shape(m) | TensorError::DType(m) | TensorError::Overflow(m) | TensorError::Invalid(m) => {
+            TensorError::Shape(m)
+            | TensorError::DType(m)
+            | TensorError::Overflow(m)
+            | TensorError::DivZero(m)
+            | TensorError::Conversion(m)
+            | TensorError::Invalid(m) => {
                 write!(f, "{}: {}", self.code(), m)
             }
             TensorError::Bounds { axis, index, dim } => {
@@ -300,6 +325,36 @@ pub fn numel(shape: &[usize]) -> TResult<usize> {
     }
     if n > (isize::MAX as usize) / 16 {
         return Err(TensorError::Overflow(format!("element count of shape {:?} exceeds the address space", shape)));
+    }
+    Ok(n)
+}
+
+fn max_tensor_bytes() -> usize {
+    let mut cap: usize = if usize::BITS >= 64 {
+        4usize << 30
+    } else {
+        usize::MAX / 4
+    };
+    if let Ok(s) = std::env::var("KER_MEM_LIMIT_MB") {
+        if let Ok(mb) = s.trim().parse::<u64>() {
+            if mb > 0 {
+                let lim = mb.saturating_mul(1024 * 1024);
+                if let Ok(lim_u) = usize::try_from(lim) {
+                    cap = cap.min(lim_u);
+                }
+            }
+        }
+    }
+    cap
+}
+
+fn alloc_numel(shape: &[usize]) -> TResult<usize> {
+    let n = numel(shape)?;
+    if n > max_tensor_bytes() / 8 {
+        return Err(TensorError::Overflow(format!(
+            "tensor allocation for shape {:?} exceeds memory limit",
+            shape
+        )));
     }
     Ok(n)
 }
@@ -579,24 +634,24 @@ impl Ring for f64 {
     }
 }
 
-impl Ring for i128 {
+impl Ring for i64 {
     fn start(_: bool) -> Self {
         0
     }
     fn zero() -> Self {
         0
     }
-    fn mul(self, o: Self, _: DType) -> Option<Self> {
-        self.checked_mul(o)
+    fn mul(self, o: Self, dt: DType) -> Option<Self> {
+        dt.checked_mul_int(self, o)
     }
-    fn add(self, o: Self, _: DType) -> Option<Self> {
-        self.checked_add(o)
+    fn add(self, o: Self, dt: DType) -> Option<Self> {
+        dt.checked_add_int(self, o)
     }
 }
 
 enum Nums {
     F(Vec<f64>),
-    I(Vec<i128>),
+    I(Vec<i64>),
 }
 
 /// An immutable tensor value with canonical row-major storage.
@@ -680,8 +735,24 @@ impl TensorVal {
     }
 
     pub fn full(dtype: DType, shape: &[usize], value: f64) -> TResult<Self> {
-        let n = numel(shape)?;
+        let n = alloc_numel(shape)?;
         Self::from_f64_as(dtype, shape, vec![value; n])
+    }
+
+    pub fn full_i64(dtype: DType, shape: &[usize], value: i64) -> TResult<Self> {
+        if !dtype.is_int() {
+            return Err(TensorError::DType(format!("full_i64 needs an integer dtype, got {}", dtype)));
+        }
+        let (lo, hi) = dtype.int_range();
+        if (value as i128) < lo || (value as i128) > hi {
+            return Err(TensorError::Overflow(format!("{} does not fit {}", value, dtype)));
+        }
+        let n = alloc_numel(shape)?;
+        Self::build(dtype, shape.to_vec(), Data::I(vec![value; n]))
+    }
+
+    pub fn scalar_i64(dtype: DType, value: i64) -> TResult<Self> {
+        Self::full_i64(dtype, &[], value)
     }
 
     /// `+0.0` / `0` / `false` everywhere.
@@ -698,6 +769,7 @@ impl TensorVal {
         if dtype == DType::Bool && n > 2 {
             return Err(TensorError::DType("arange over Bool needs n <= 2".into()));
         }
+        alloc_numel(&[n])?;
         Self::from_f64_as(dtype, &[n], (0..n).map(|i| i as f64).collect())
     }
 
@@ -823,7 +895,7 @@ impl TensorVal {
     fn nums(&self, op: &str) -> TResult<Nums> {
         match &self.data {
             Data::F(v) => Ok(Nums::F(v.clone())),
-            Data::I(v) => Ok(Nums::I(v.iter().map(|&x| x as i128).collect())),
+            Data::I(v) => Ok(Nums::I(v.clone())),
             Data::B(_) => Err(TensorError::DType(format!("{} is not defined on Bool tensors", op))),
         }
     }
@@ -833,14 +905,12 @@ impl TensorVal {
             Nums::F(v) => Self::build(dtype, shape, Data::F(v)),
             Nums::I(v) => {
                 let (lo, hi) = dtype.int_range();
-                let mut out = Vec::with_capacity(v.len());
-                for x in v {
-                    if x < lo || x > hi {
+                for &x in &v {
+                    if (x as i128) < lo || (x as i128) > hi {
                         return Err(TensorError::Overflow(format!("{}: {} overflows {}", op, x, dtype)));
                     }
-                    out.push(x as i64);
                 }
-                Self::build(dtype, shape, Data::I(out))
+                Self::build(dtype, shape, Data::I(v))
             }
         }
     }
@@ -919,6 +989,7 @@ impl TensorVal {
     ) -> TResult<Self> {
         self.same_dtype(other, op)?;
         let shape = broadcast_shapes(&self.shape, &other.shape)?;
+        alloc_numel(&shape)?;
         let ma = bcast_map(&self.shape, &shape);
         let mb = bcast_map(&other.shape, &shape);
         let data = match (&self.data, &other.data) {
@@ -952,7 +1023,7 @@ impl TensorVal {
     pub fn div(&self, other: &TensorVal) -> TResult<Self> {
         self.binary(other, "div", |a, b| a / b, |a, b| {
             if b == 0 {
-                Err(TensorError::Invalid("integer division by zero".into()))
+                Err(TensorError::DivZero("integer division by zero".into()))
             } else {
                 a.checked_div(b).ok_or_else(|| ovf("div", a, b))
             }
@@ -982,6 +1053,7 @@ impl TensorVal {
     pub fn compare(&self, other: &TensorVal, dir: CmpDir) -> TResult<Self> {
         self.same_dtype(other, "compare")?;
         let shape = broadcast_shapes(&self.shape, &other.shape)?;
+        alloc_numel(&shape)?;
         let ma = bcast_map(&self.shape, &shape);
         let mb = bcast_map(&other.shape, &shape);
         let out = ma.iter().zip(&mb).map(|(&i, &j)| dir.holds(self.elem_cmp(other, i, j))).collect();
@@ -1017,6 +1089,7 @@ impl TensorVal {
         }
         a.same_dtype(b, "select")?;
         let shape = broadcast_shapes(&broadcast_shapes(&cond.shape, &a.shape)?, &b.shape)?;
+        alloc_numel(&shape)?;
         let mc = bcast_map(&cond.shape, &shape);
         let ma = bcast_map(&a.shape, &shape);
         let mb = bcast_map(&b.shape, &shape);
@@ -1042,17 +1115,30 @@ impl TensorVal {
             (Data::B(v), _) if dtype.is_int() => Data::I(v.iter().map(|&b| b as i64).collect()),
             (Data::I(v), d) if d.is_float() => Data::F(v.iter().map(|&x| x as f64).collect()),
             (Data::I(v), DType::Bool) => Data::B(v.iter().map(|&x| x != 0).collect()),
-            (Data::I(v), _) => Data::I(v.clone()),
+            (Data::I(v), _) => {
+                let (lo, hi) = dtype.int_range();
+                for &x in v {
+                    if (x as i128) < lo || (x as i128) > hi {
+                        return Err(TensorError::Conversion(format!("cast: {} does not fit {}", x, dtype)));
+                    }
+                }
+                Data::I(v.clone())
+            }
             (Data::F(v), d) if d.is_float() => Data::F(v.clone()),
             (Data::F(v), DType::Bool) => Data::B(v.iter().map(|&x| x != 0.0).collect()),
             (Data::F(v), _) => {
+                let (lo, hi) = dtype.int_range();
                 let mut out = Vec::with_capacity(v.len());
                 for &x in v {
                     let t = x.trunc();
                     if !t.is_finite() || t < -9.223372036854776e18 || t >= 9.223372036854776e18 {
-                        return Err(TensorError::Invalid(format!("cast: {} has no {} value", x, dtype)));
+                        return Err(TensorError::Conversion(format!("cast: {} has no {} value", x, dtype)));
                     }
-                    out.push(t as i64);
+                    let iv = t as i64;
+                    if (iv as i128) < lo || (iv as i128) > hi {
+                        return Err(TensorError::Conversion(format!("cast: {} does not fit {}", x, dtype)));
+                    }
+                    out.push(iv);
                 }
                 Data::I(out)
             }
@@ -1101,11 +1187,12 @@ impl TensorVal {
         }
         for a in 0..r {
             if starts[a].checked_add(lens[a]).map_or(true, |e| e > self.shape[a]) {
-                return Err(TensorError::Bounds { axis: a, index: (starts[a] + lens[a].min(1)) as i64, dim: self.shape[a] });
+                let bad_idx = starts[a].saturating_add(lens[a].min(1)).min(i64::MAX as usize) as i64;
+                return Err(TensorError::Bounds { axis: a, index: bad_idx, dim: self.shape[a] });
             }
         }
         let shape = lens.to_vec();
-        let n = numel(&shape)?;
+        let n = alloc_numel(&shape)?;
         let st = row_major_strides(&self.shape);
         let mut idx = vec![0; r];
         let mut src = Vec::with_capacity(n);
@@ -1162,7 +1249,7 @@ impl TensorVal {
         if !broadcasts_to(&self.shape, shape) {
             return shape_err(format!("cannot broadcast {:?} to {:?}", self.shape, shape));
         }
-        numel(shape)?;
+        alloc_numel(shape)?;
         Ok(self.take_flat(&bcast_map(&self.shape, shape), shape.to_vec()))
     }
 
@@ -1195,7 +1282,7 @@ impl TensorVal {
         }
         let mut shape = first.shape.clone();
         shape[axis] = total;
-        let n = numel(&shape)?;
+        let n = alloc_numel(&shape)?;
         let outer: usize = shape[..axis].iter().product();
         let inner: usize = shape[axis + 1..].iter().product();
         let mut data = match first.data {
@@ -1235,8 +1322,8 @@ impl TensorVal {
         let rax: Vec<usize> = (0..r).filter(|&a| red[a]).collect();
         let oshape: Vec<usize> = keep.iter().map(|&a| self.shape[a]).collect();
         let rshape: Vec<usize> = rax.iter().map(|&a| self.shape[a]).collect();
-        let on = numel(&oshape)?;
-        let rn = numel(&rshape)?;
+        let on = alloc_numel(&oshape)?;
+        let rn = alloc_numel(&rshape)?;
         let st = row_major_strides(&self.shape);
         let nums = self.nums("sum")?;
         let mut oidx = vec![0; oshape.len()];
@@ -1262,9 +1349,9 @@ impl TensorVal {
                     SumMode::Pairwise => pairwise_sum(&gathered_f, self.dtype),
                 }),
                 Nums::I(_) => {
-                    let mut acc: i128 = 0;
+                    let mut acc: i64 = 0;
                     for &x in &gathered_i {
-                        acc = acc.checked_add(x).ok_or_else(|| TensorError::Overflow("sum overflows".into()))?;
+                        acc = self.dtype.checked_add_int(acc, x).ok_or_else(|| TensorError::Overflow("sum overflows".into()))?;
                     }
                     io.push(acc);
                 }
@@ -1431,6 +1518,7 @@ impl TensorVal {
     pub fn dot_general(&self, rhs: &TensorVal, dims: &DotDims) -> TResult<Self> {
         self.same_dtype(rhs, "dot_general")?;
         let shape = dot_general_shape(&self.shape, &rhs.shape, dims)?;
+        alloc_numel(&shape)?;
         let out = match (self.nums("dot_general")?, rhs.nums("dot_general")?) {
             (Nums::F(a), Nums::F(b)) => Nums::F(dot_general_impl(&a, &self.shape, &b, &rhs.shape, dims, &shape, self.dtype)?),
             (Nums::I(a), Nums::I(b)) => Nums::I(dot_general_impl(&a, &self.shape, &b, &rhs.shape, dims, &shape, self.dtype)?),
@@ -1465,6 +1553,7 @@ impl TensorVal {
     pub fn conv2d(&self, w: &TensorVal, bias: Option<&TensorVal>, cfg: &ConvCfg) -> TResult<Self> {
         self.same_dtype(w, "conv2d")?;
         let shape = conv2d_shape(&self.shape, &w.shape, cfg)?;
+        alloc_numel(&shape)?;
         let out = match (self.nums("conv2d")?, w.nums("conv2d")?) {
             (Nums::F(x), Nums::F(k)) => Nums::F(conv_fwd(&x, &self.shape, &k, &w.shape, cfg, &shape, self.dtype)?),
             (Nums::I(x), Nums::I(k)) => Nums::I(conv_fwd(&x, &self.shape, &k, &w.shape, cfg, &shape, self.dtype)?),
@@ -1532,6 +1621,7 @@ impl TensorVal {
     pub fn gather(&self, indices: &TensorVal, axis: usize) -> TResult<Self> {
         let ix = Self::index_list(indices)?;
         let shape = gather_shape(&self.shape, &indices.shape, axis)?;
+        alloc_numel(&shape)?;
         let dim = self.shape[axis];
         if let Some(&bad) = ix.iter().find(|&&i| i < 0 || i as u64 >= dim as u64) {
             return Err(TensorError::Bounds { axis, index: bad, dim });
@@ -1574,7 +1664,7 @@ impl TensorVal {
                     match (&mut acc, &upd) {
                         (Nums::F(a), Nums::F(b)) => a[base + k] = self.dtype.round(a[base + k] + b[u]),
                         (Nums::I(a), Nums::I(b)) => {
-                            a[base + k] = a[base + k].checked_add(b[u]).ok_or_else(|| TensorError::Overflow("scatter_add".into()))?
+                            a[base + k] = self.dtype.checked_add_int(a[base + k], b[u]).ok_or_else(|| TensorError::Overflow("scatter_add".into()))?
                         }
                         _ => return Err(TensorError::DType("scatter_add: mixed storage".into())),
                     }

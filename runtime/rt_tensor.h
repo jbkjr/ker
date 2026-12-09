@@ -254,9 +254,27 @@ typedef struct DLManagedTensor {
     void (*deleter)(struct DLManagedTensor *self);
 } DLManagedTensor;
 
-_Static_assert(sizeof(DLDevice) == 8 && sizeof(DLDataType) == 4, "DLPack v1.0 ABI");
+#define DLPACK_MAJOR_VERSION 1u
+#define DLPACK_MINOR_VERSION 0u
+#define DLPACK_FLAG_BITMASK_READ_ONLY (UINT64_C(1) << 0)
+#define DLPACK_FLAG_BITMASK_IS_COPIED (UINT64_C(1) << 1)
 
-/* Non-trapping copy-import from DLPack v1.0:
+typedef struct {
+    uint32_t major;
+    uint32_t minor;
+} DLPackVersion;
+
+typedef struct DLManagedTensorVersioned {
+    DLPackVersion version;
+    void *manager_ctx;
+    void (*deleter)(struct DLManagedTensorVersioned *self);
+    uint64_t flags;
+    DLTensor dl_tensor;
+} DLManagedTensorVersioned;
+
+_Static_assert(sizeof(DLDevice) == 8 && sizeof(DLDataType) == 4 && sizeof(DLPackVersion) == 8, "DLPack v1.0 ABI");
+
+/* Non-trapping copy-import from DLPack v1.0 (legacy DLManagedTensor):
  *   - ALWAYS copies into fresh Ker-owned storage (never aliases foreign buffers).
  *   - Validates CPU device, lanes==1, dtype, 0 <= ndim <= 16, non-negative shape,
  *     overflow-checked numel & strides (including negative/transposed/sliced strides
@@ -266,11 +284,22 @@ _Static_assert(sizeof(DLDevice) == 8 && sizeof(DLDataType) == 4, "DLPack v1.0 AB
  *   - Returns NULL and sets *out_err on invalid input. */
 KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
                                          int consume_deleter, const char **out_err);
-/* Trapping wrapper around kt_tensor_try_from_dlpack_copy (traps KT_ERR_INVALID). */
+/* Non-trapping copy-import from DLPack v1.0 DLManagedTensorVersioned. */
+KtTensor *kt_tensor_try_from_dlpack_versioned_copy(KtCtx *c, DLManagedTensorVersioned *src,
+                                                   int consume_deleter, const char **out_err);
+/* Trapping wrappers around kt_tensor_try_from_dlpack*_copy (trap KT_ERR_INVALID). */
 KtTensor *kt_tensor_from_dlpack_copy(KtCtx *c, DLManagedTensor *src, int consume_deleter);
+KtTensor *kt_tensor_from_dlpack_versioned_copy(KtCtx *c, DLManagedTensorVersioned *src, int consume_deleter);
 /* Exports a contiguous read-only DLManagedTensor completely decoupled from
  * KtCtx's slab (independent malloc'd control block + atomic-RC buffer). Safe
  * to read and delete on any thread even after kt_ctx_free(c). */
 DLManagedTensor *kt_tensor_to_dlpack(KtCtx *c, const KtTensor *t);
+/* Exports a defensive fresh-copy legacy DLManagedTensor (never aliases outline
+ * storage, so a legacy consumer mutating the buffer can never mutate Ker). */
+DLManagedTensor *kt_tensor_to_dlpack_copy(KtCtx *c, const KtTensor *t);
+/* Exports a DLPack v1.0 DLManagedTensorVersioned:
+ *   - force_copy == 0: zero-copy outline when canonical+outline, flags = READ_ONLY.
+ *   - force_copy != 0: fresh copied buffer, flags = IS_COPIED. */
+DLManagedTensorVersioned *kt_tensor_to_dlpack_versioned(KtCtx *c, const KtTensor *t, int force_copy);
 
 #endif /* KER_RT_TENSOR_H */

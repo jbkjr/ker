@@ -327,6 +327,17 @@ pub struct Lir {
     /// of its cycle. A merged member keeps a copy of the others' bodies, so
     /// their calls no longer show the cycle; `@tco` is checked against it.
     pub tail_cycles: BTreeMap<Sym, BTreeSet<Sym>>,
+    /// v0.8-rc2b: expected `(dtype, dims)` for shared-library exported tensor
+    /// parameters (`(export Sym, user_param_index) -> ExportTensorSpec`).
+    pub export_tensor_params: BTreeMap<(Sym, usize), ExportTensorSpec>,
+}
+/// Expected tensor parameter metadata at a shared-library export boundary
+/// (`dtype` is a `KT_DTYPE_*` code; each dim is `>= 0` for a static axis or
+/// `-1` for a dynamic axis).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportTensorSpec {
+    pub dtype: u16,
+    pub dims: Vec<i64>,
 }
 impl Default for Lir {
     fn default() -> Self {
@@ -342,6 +353,7 @@ impl Default for Lir {
             trap_messages: BTreeMap::new(),
             tco: BTreeSet::new(),
             tail_cycles: BTreeMap::new(),
+            export_tensor_params: BTreeMap::new(),
         }
     }
 }

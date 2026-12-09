@@ -41,7 +41,7 @@ static void copy_msg(char *dst, size_t cap, const char *msg) {
  * ====================================================================== */
 
 #define XV6_MAGIC (KT_V6_EPOCH_DICT & ~UINT64_C(0xff))
-enum { XN_FIXED = 1, XN_STORAGE = 2, XN_ORD = 3, XN_V6 = 4 };
+enum { XN_FIXED = 1, XN_STORAGE = 2, XN_ORD = 3, XN_V6 = 4, XN_SHAPE = 5, XN_TENSOR = 6 };
 typedef struct {
     uint32_t kind, desc_id;
     uint16_t tag, hflags, dtype, pad;
@@ -131,6 +131,8 @@ static int xdesc(KtCtx *src, const KtHeader *h, KtTypeDesc *out) {
     if (id == KT_D_CONS) { *out = cons; return 1; }
     if (id == KT_D_STORAGE) { out->scan_kind = KT_SCAN_STORAGE; return 1; }
     if (id == KT_D_ORD) { out->scan_kind = KT_SCAN_ORD; return 1; }
+    if (id == KT_D_SHAPE) { out->scan_kind = KT_SCAN_SHAPE; return 1; }
+    if (id == KT_D_TENSOR) { out->scan_kind = KT_SCAN_TENSOR; return 1; }
     if (id < KT_D_BUILTIN_COUNT || id == KT_D_CONT || id == KT_D_CONT_FRAME) return 0;
     if (!src || !src->image || id >= src->image->ndescs) return 0;
     *out = src->image->descs[id];
@@ -143,12 +145,15 @@ static int is_v6_node(const KtStorage *s) {
     return s->dtype == KT_DTYPE_VAL && (s->epoch & ~UINT64_C(0xff)) == XV6_MAGIC;
 }
 static int storage_ok(const KtStorage *s) {
+    if (s->lease) return 0;
     switch (s->dtype) {
     case KT_DTYPE_F64: case KT_DTYPE_I64: return s->bytes % 8 == 0 && (s->bytes == 0 || s->data);
-    case KT_DTYPE_STRING: case KT_DTYPE_BYTES: return s->bytes == 0 || s->data;
+    case KT_DTYPE_F32: case KT_DTYPE_I32: return s->bytes % 4 == 0 && (s->bytes == 0 || s->data);
+    case KT_DTYPE_BF16: case KT_DTYPE_F16: return s->bytes % 2 == 0 && (s->bytes == 0 || s->data);
+    case KT_DTYPE_BOOL: case KT_DTYPE_STRING: case KT_DTYPE_BYTES: return s->bytes == 0 || s->data;
     case KT_DTYPE_VAL:
         if (s->bytes % sizeof(KtValue) != 0) return 0;
-        if (is_v6_node(s)) return !s->lease && s->capacity >= s->bytes && (s->capacity == 0 || s->data);
+        if (is_v6_node(s)) return s->capacity >= s->bytes && (s->capacity == 0 || s->data);
         return s->bytes == 0 || s->data;
     default: return 0;
     }
@@ -194,6 +199,17 @@ static uint32_t pack_children(Packer *pk, const KtHeader *h) {
         for (uint32_t i = 0; i < d.nstrong && r > 0; i++) r = push_child(pk, fixed_child(h, i));
     } else if (d.scan_kind == KT_SCAN_ORD) {
         if (!ord_ok((const KtOrd *)(const void *)h)) return KT_ERR_THREAD; /* no children */
+    } else if (d.scan_kind == KT_SCAN_SHAPE) {
+        const KtShape *sh = (const KtShape *)(const void *)h;
+        if (sh->ndim > 64u) return KT_ERR_THREAD;
+        for (uint32_t i = 0; i < sh->ndim; i++) {
+            if (sh->dims_strides[i] < 0) return KT_ERR_THREAD;
+        }
+    } else if (d.scan_kind == KT_SCAN_TENSOR) {
+        const KtTensor *t = (const KtTensor *)(const void *)h;
+        if (!t->storage || !t->shape) return KT_ERR_THREAD;
+        r = push_child(pk, &t->storage->h);
+        if (r > 0) r = push_child(pk, &t->shape->h);
     } else {
         const KtStorage *s = (const KtStorage *)(const void *)h;
         if (!storage_ok(s)) return KT_ERR_THREAD;
@@ -232,6 +248,19 @@ static uint32_t pack_emit(Packer *pk, const KtHeader *h) {
         memcpy(x->raw + x->nraw, &o->cmp, sizeof o->cmp);
         memcpy(x->raw + x->nraw + sizeof o->cmp, &o->hash, sizeof o->hash);
         x->nraw += (size_t)n->nraw;
+    } else if (d.scan_kind == KT_SCAN_SHAPE) {
+        const KtShape *sh = (const KtShape *)(const void *)h;
+        size_t nraw = (size_t)sh->ndim * 2u * sizeof(int64_t);
+        n->kind = XN_SHAPE; n->nwords = sh->ndim; n->nraw = nraw;
+        if (!grow((void **)&x->raw, &x->raw_cap, x->nraw + nraw, 1)) return KT_ERR_OOM;
+        if (nraw) memcpy(x->raw + x->nraw, sh->dims_strides, nraw);
+        x->nraw += nraw;
+    } else if (d.scan_kind == KT_SCAN_TENSOR) {
+        const KtTensor *t = (const KtTensor *)(const void *)h;
+        n->kind = XN_TENSOR; n->nwords = 2u; n->epoch = t->byte_offset;
+        if (!grow((void **)&x->words, &x->words_cap, x->nwords + 2u, sizeof *x->words)) return KT_ERR_OOM;
+        x->words[x->nwords++] = enc_child(pk, &t->storage->h);
+        x->words[x->nwords++] = enc_child(pk, &t->shape->h);
     } else {
         const KtStorage *s = (const KtStorage *)(const void *)h;
         n->kind = XN_STORAGE; n->dtype = s->dtype;
@@ -278,6 +307,7 @@ static uint32_t pack_emit(Packer *pk, const KtHeader *h) {
             if (cnt > x->scratch_cap) x->scratch_cap = cnt;
         } else {
             n->nraw = s->bytes;
+            n->pad = (s->flags & KT_STORAGE_OUTLINE) ? 1u : 0u;
             if (!grow((void **)&x->raw, &x->raw_cap, x->nraw + (size_t)s->bytes, 1)) return KT_ERR_OOM;
             if (s->bytes) memcpy(x->raw + x->nraw, s->data, (size_t)s->bytes);
             x->nraw += (size_t)s->bytes;
@@ -380,10 +410,28 @@ KtValue kt_xfer_unpack(KtCtx *dst, KtXfer *x) {
                 memcpy((unsigned char *)h + sizeof(KtHeader) + i * sizeof p, &p, sizeof p);
             }
             if (n->nraw) memcpy((unsigned char *)h + sizeof(KtHeader) + n->nwords * sizeof(KtHeader *), raw, (size_t)n->nraw);
+        } else if (n->kind == XN_SHAPE) {
+            uint32_t ndim = n->nwords;
+            int64_t dims[64], strides[64];
+            if (ndim > 64u) kt_trap(dst, KT_ERR_INVALID, 0, "transfer: tensor rank too large");
+            if (ndim > 0u) {
+                memcpy(dims, raw, (size_t)ndim * sizeof(int64_t));
+                memcpy(strides, raw + (size_t)ndim * sizeof(int64_t), (size_t)ndim * sizeof(int64_t));
+            }
+            h = &kt_shape_new(dst, ndim, dims, strides)->h;
+        } else if (n->kind == XN_TENSOR) {
+            KtStorage *st = (KtStorage *)(void *)dec_child(x, w[0]);
+            KtShape *sh = (KtShape *)(void *)dec_child(x, w[1]);
+            if (!st || !sh) kt_trap(dst, KT_ERR_INVALID, 0, "transfer: null tensor storage or shape");
+            kt_retain(dst, &st->h);
+            kt_retain(dst, &sh->h);
+            h = &kt_tensor_new(dst, st, sh, n->epoch)->h;
         } else if (n->dtype == KT_DTYPE_VAL) {
             size_t cnt = n->nwords / 2;
             for (size_t i = 0; i < cnt; i++) x->scratch[i] = dec_value(x, w[2 * i], w[2 * i + 1]);
             h = &kt_array_new_val(dst, x->scratch, cnt)->h; /* retains each element */
+        } else if (n->pad) {
+            h = &kt_storage_new_outline(dst, n->dtype, n->nraw ? raw : NULL, (size_t)n->nraw)->h;
         } else {
             h = &kt_storage_new(dst, n->dtype, n->nraw ? raw : NULL, (size_t)n->nraw)->h;
         }

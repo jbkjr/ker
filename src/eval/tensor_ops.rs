@@ -29,10 +29,11 @@ pub(super) fn scalar_value<'p>(dt: DType, s: Scalar) -> Value<'p> {
 
 impl<'p, 'h> Machine<'p, 'h> {
     fn tensor_err(&self, e: TensorError) -> super::trap::EvalError {
-        let cat = match e {
-            TensorError::Bounds { .. } => TrapCategory::Bounds,
-            TensorError::Overflow(_) => TrapCategory::Arithmetic,
-            _ => TrapCategory::Bounds,
+        let cat = match &e {
+            TensorError::Bounds { .. } | TensorError::Shape(_) => TrapCategory::Bounds,
+            TensorError::Overflow(_) | TensorError::DivZero(_) => TrapCategory::Arithmetic,
+            TensorError::Conversion(_) => TrapCategory::Conversion,
+            TensorError::DType(_) | TensorError::Invalid(_) => TrapCategory::Internal,
         };
         self.trap(cat, e.code(), e.to_string())
     }
@@ -169,14 +170,11 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Array(Rc::new(xs))
             }
             Full(dt) => {
-                let x = self.scalar_f64(&v[0])?;
                 let dims = self.usizes(&v[1])?;
                 if let (true, Value::Int(i)) = (dt.is_int(), &v[0]) {
-                    let n = dims.iter().product::<usize>();
-                    let xs = vec![Value::Int(*i); n];
-                    let t = self.tensor_of(dt, &dims, &xs)?;
-                    self.t(Ok(t))?
+                    self.t(TensorVal::full_i64(dt, &dims, *i))?
                 } else {
+                    let x = self.scalar_f64(&v[0])?;
                     self.t(TensorVal::full(dt, &dims, x))?
                 }
             }
@@ -193,7 +191,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let ax = self.usize1(&v[1])?;
                 match t.shape().get(ax) {
                     Some(d) => Value::Int(*d as i64),
-                    None => return Err(self.tensor_err(TensorError::Invalid(format!("axis {} is out of range for rank {}", ax, t.rank())))),
+                    None => return Err(self.tensor_err(TensorError::Bounds { axis: ax, index: ax as i64, dim: t.rank() })),
                 }
             }
             Numel => Value::Int(self.tval(&v[0])?.numel() as i64),
@@ -307,9 +305,16 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.t(x.compare(&y, d))?
             }
             Scale => {
-                let s = self.scalar_f64(&v[0])?;
                 let t = self.tval(&v[1])?;
-                let st = TensorVal::scalar(t.dtype(), s).map_err(|e| self.tensor_err(e))?;
+                let st = if t.dtype().is_int() {
+                    match &v[0] {
+                        Value::Int(i) => TensorVal::scalar_i64(t.dtype(), *i),
+                        _ => TensorVal::scalar(t.dtype(), self.scalar_f64(&v[0])?),
+                    }
+                } else {
+                    TensorVal::scalar(t.dtype(), self.scalar_f64(&v[0])?)
+                }
+                .map_err(|e| self.tensor_err(e))?;
                 self.t(st.mul(&t))?
             }
             Softmax => {

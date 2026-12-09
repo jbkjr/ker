@@ -23,8 +23,21 @@ typedef struct {
 
 static int is_intlike(uint16_t dt) { return dt == KT_DTYPE_I64 || dt == KT_DTYPE_I32 || dt == KT_DTYPE_BOOL; }
 
+static size_t tg_alloc_cap(KtCtx *c) {
+    size_t cap = (sizeof(size_t) >= 8) ? ((size_t)4ULL << 30) : (SIZE_MAX / 4u);
+    size_t lim = kt_ctx_memory_limit(c);
+    return lim < cap ? lim : cap;
+}
+
 static void *tg_alloc(KtCtx *c, size_t n, size_t sz) {
-    void *p = calloc(n ? n : 1, sz);
+    if (sz > 0u && n > SIZE_MAX / sz) {
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: tensor allocation size overflows");
+    }
+    size_t bytes = n * sz;
+    if (bytes > tg_alloc_cap(c)) {
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: tensor allocation exceeds memory limit");
+    }
+    void *p = calloc(n ? n : 1u, sz);
     if (!p) kt_trap(c, KT_ERR_OOM, 0, "out of memory");
     return p;
 }
@@ -50,10 +63,45 @@ static double dt_round(uint16_t dt, double x) {
     }
 }
 
-static size_t numel_of(uint32_t nd, const int64_t *d) {
-    size_t n = 1;
-    for (uint32_t k = 0; k < nd; k++) n *= (size_t)d[k];
+/* Returns 0 on success, -1 on negative dimension, -2 on overflow / element cap. */
+static int numel_try(uint32_t nd, const int64_t *d, size_t *out) {
+    int has_zero = 0;
+    for (uint32_t k = 0; k < nd; k++) {
+        if (d[k] < 0) return -1;
+        if (d[k] == 0) has_zero = 1;
+    }
+    if (has_zero) {
+        *out = 0u;
+        return 0;
+    }
+    size_t n = 1u;
+    size_t max_elems = (size_t)INT64_MAX / 16u;
+    for (uint32_t k = 0; k < nd; k++) {
+        size_t u = (size_t)d[k];
+        if (u > SIZE_MAX / n) return -2;
+        n *= u;
+        if (n > max_elems) return -2;
+    }
+    *out = n;
+    return 0;
+}
+
+static size_t numel_checked(KtCtx *c, uint32_t nd, const int64_t *d) {
+    size_t n = 0u;
+    int r = numel_try(nd, d, &n);
+    if (r == -1) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: negative dimension");
+    if (r != 0) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: tensor element count overflows");
     return n;
+}
+
+/* Check numel and dense buffer allocation cap before allocating (no trap). */
+static int check_dense_shape(KtCtx *c, uint32_t nd, const int64_t *d, size_t *out_n) {
+    size_t n = 0u;
+    int r = numel_try(nd, d, &n);
+    if (r != 0) return r;
+    if (n > tg_alloc_cap(c) / 8u) return -2;
+    if (out_n) *out_n = n;
+    return 0;
 }
 
 static void bump(uint32_t nd, const int64_t *dims, int64_t *idx) {
@@ -69,10 +117,10 @@ static void d_init(KtCtx *c, D *x, uint16_t dt, uint32_t nd, const int64_t *dims
     x->dt = dt;
     x->nd = nd;
     for (uint32_t k = 0; k < nd; k++) {
-        if (dims[k] < 0) kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_SHAPE: negative dimension");
+        if (dims[k] < 0) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: negative dimension");
         x->d[k] = dims[k];
     }
-    x->n = numel_of(nd, x->d);
+    x->n = numel_checked(c, nd, x->d);
     x->isint = is_intlike(dt);
     if (x->isint) x->i = (int64_t *)tg_alloc(c, x->n, sizeof(int64_t));
     else x->f = (double *)tg_alloc(c, x->n, sizeof(double));
@@ -148,14 +196,14 @@ static int numpy_cmp(double a, double b) {
 KtTensor *kt_tg_from_array(KtCtx *c, KtStorage *xs, uint16_t dtype, KtStorage *dims) {
     int64_t d[TG_MAX] = {0};
     uint32_t nd = dims_of(c, dims, d);
-    D x;
-    d_init(c, &x, dtype, nd, d);
+    size_t want_n = numel_checked(c, nd, d);
     int boxed = xs->dtype == KT_DTYPE_VAL;
     size_t n = boxed ? (size_t)(xs->bytes / sizeof(KtValue)) : arr_len(xs);
-    if (n != x.n) {
-        d_free(&x);
+    if (n != want_n) {
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: the array length is not the shape's size");
     }
+    D x;
+    d_init(c, &x, dtype, nd, d);
     for (size_t k = 0; k < n; k++) {
         if (boxed) {
             KtValue v = ((const KtValue *)xs->data)[k];
@@ -216,7 +264,11 @@ KtTensor *kt_tg_full_f(KtCtx *c, uint16_t dtype, double v, KtStorage *dims) {
     uint32_t nd = dims_of(c, dims, d);
     D x;
     d_init(c, &x, dtype, nd, d);
-    for (size_t k = 0; k < x.n; k++) x.f[k] = v;
+    if (x.isint) {
+        for (size_t k = 0; k < x.n; k++) x.i[k] = (int64_t)v;
+    } else {
+        for (size_t k = 0; k < x.n; k++) x.f[k] = v;
+    }
     return d_store(c, &x);
 }
 
@@ -225,7 +277,11 @@ KtTensor *kt_tg_full_i(KtCtx *c, uint16_t dtype, int64_t v, KtStorage *dims) {
     uint32_t nd = dims_of(c, dims, d);
     D x;
     d_init(c, &x, dtype, nd, d);
-    for (size_t k = 0; k < x.n; k++) x.i[k] = v;
+    if (x.isint) {
+        for (size_t k = 0; k < x.n; k++) x.i[k] = v;
+    } else {
+        for (size_t k = 0; k < x.n; k++) x.f[k] = (double)v;
+    }
     return d_store(c, &x);
 }
 
@@ -303,15 +359,27 @@ KtTensor *kt_tg_cast(KtCtx *c, KtTensor *t, uint16_t dtype) {
     for (size_t k = 0; k < x.n; k++) {
         double v = x.isint ? (double)x.i[k] : x.f[k];
         if (y.isint) {
-            if (dtype == KT_DTYPE_BOOL) y.i[k] = v != 0.0;
-            else if (x.isint) y.i[k] = x.i[k];
-            else {
+            if (dtype == KT_DTYPE_BOOL) y.i[k] = x.isint ? (x.i[k] != 0) : (v != 0.0);
+            else if (x.isint) {
+                if (dtype == KT_DTYPE_I32 && (x.i[k] < INT32_MIN || x.i[k] > INT32_MAX)) {
+                    d_free(&x);
+                    d_free(&y);
+                    kt_trap(c, KT_ERR_CONVERSION, 0, "E_TENSOR_CONVERSION: cast value does not fit I32");
+                }
+                y.i[k] = x.i[k];
+            } else {
                 if (!isfinite(v) || v < -9.223372036854776e18 || v >= 9.223372036854776e18) {
                     d_free(&x);
                     d_free(&y);
-                    kt_trap(c, KT_ERR_CONVERSION, 0, "E_TENSOR_OVERFLOW: cast of a non-finite or out-of-range value");
+                    kt_trap(c, KT_ERR_CONVERSION, 0, "E_TENSOR_CONVERSION: cast of a non-finite or out-of-range value");
                 }
-                y.i[k] = (int64_t)v;
+                int64_t iv = (int64_t)v;
+                if (dtype == KT_DTYPE_I32 && (iv < INT32_MIN || iv > INT32_MAX)) {
+                    d_free(&x);
+                    d_free(&y);
+                    kt_trap(c, KT_ERR_CONVERSION, 0, "E_TENSOR_CONVERSION: cast value does not fit I32");
+                }
+                y.i[k] = iv;
             }
         } else {
             y.f[k] = v;
@@ -324,8 +392,11 @@ KtTensor *kt_tg_cast(KtCtx *c, KtTensor *t, uint16_t dtype) {
 static KtTensor *reshape_dense(KtCtx *c, KtTensor *t, uint32_t nd, const int64_t *d) {
     D x, y;
     d_load(c, t, &x);
-    if (numel_of(nd, d) != x.n) {
+    size_t dn = 0u;
+    int nr = numel_try(nd, d, &dn);
+    if (nr != 0 || dn != x.n) {
         d_free(&x);
+        if (nr == -2) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: reshape element count overflows");
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: reshape changes the number of elements");
     }
     d_init(c, &y, x.dt, nd, d);
@@ -350,8 +421,16 @@ KtTensor *kt_tg_permute(KtCtx *c, KtTensor *t, KtStorage *perm) {
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: permutation has the wrong rank");
     }
     int64_t od[TG_MAX] = {0}, st[TG_MAX] = {0};
+    int seen[TG_MAX] = {0};
     const int64_t *p = arr_i64(perm);
-    for (size_t k = 0; k < r; k++) od[k] = x.d[p[k]];
+    for (size_t k = 0; k < r; k++) {
+        if (p[k] < 0 || (size_t)p[k] >= r || seen[p[k]]) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: invalid permutation");
+        }
+        seen[p[k]] = 1;
+        od[k] = x.d[p[k]];
+    }
     int64_t s = 1;
     for (size_t k = r; k-- > 0;) {
         st[k] = s;
@@ -414,6 +493,10 @@ static double sum_seq(const double *v, size_t n, uint16_t dt, int strict) {
 
 /* sum over the axes flagged in red[] (engine sum_axes) */
 static void sum_axes_dense(KtCtx *c, D *x, const int *red, int strict, D *y) {
+    if (x->dt == KT_DTYPE_BOOL) {
+        d_free(x);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: sum is not defined on Bool tensors");
+    }
     int64_t od[TG_MAX] = {0}, rd[TG_MAX] = {0}, st[TG_MAX] = {0};
     uint32_t ko = 0, kr = 0;
     uint32_t keep[TG_MAX] = {0}, rax[TG_MAX] = {0};
@@ -427,8 +510,8 @@ static void sum_axes_dense(KtCtx *c, D *x, const int *red, int strict, D *y) {
         else { keep[ko] = a; od[ko++] = x->d[a]; }
     }
     d_init(c, y, x->dt, ko, od);
-    size_t rn = numel_of(kr, rd);
-    double *g = (double *)tg_alloc(c, rn, sizeof(double));
+    size_t rn = numel_checked(c, kr, rd);
+    double *g = x->isint ? NULL : (double *)tg_alloc(c, rn, sizeof(double));
     int64_t oidx[TG_MAX] = {0};
     for (size_t o = 0; o < y->n; o++) {
         int64_t base = 0;
@@ -439,8 +522,11 @@ static void sum_axes_dense(KtCtx *c, D *x, const int *red, int strict, D *y) {
             for (size_t r = 0; r < rn; r++) {
                 int64_t f = base;
                 for (uint32_t k = 0; k < kr; k++) f += ridx[k] * st[rax[k]];
-                if (__builtin_add_overflow(acc, x->i[f], &acc)) {
+                if (__builtin_add_overflow(acc, x->i[f], &acc) ||
+                    (x->dt == KT_DTYPE_I32 && (acc < INT32_MIN || acc > INT32_MAX))) {
                     free(g);
+                    d_free(y);
+                    d_free(x);
                     kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: sum overflows");
                 }
                 bump(kr, rd, ridx);
@@ -494,7 +580,12 @@ KtTensor *kt_tg_concat(KtCtx *c, KtTensor *a, KtTensor *b, int64_t axis) {
     }
     int64_t od[TG_MAX] = {0};
     memcpy(od, x.d, sizeof od);
-    od[axis] = x.d[axis] + y.d[axis];
+    if (__builtin_add_overflow(x.d[axis], y.d[axis], &od[axis]) ||
+        check_dense_shape(c, x.nd, od, NULL) != 0) {
+        d_free(&x);
+        d_free(&y);
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: concatenate overflows");
+    }
     d_init(c, &z, x.dt, x.nd, od);
     int64_t idx[TG_MAX] = {0};
     for (size_t k = 0; k < z.n; k++) {
@@ -523,7 +614,7 @@ KtTensor *kt_tg_slice(KtCtx *c, KtTensor *t, KtStorage *starts, KtStorage *lens)
     int64_t od[TG_MAX] = {0};
     const int64_t *s0 = arr_i64(starts), *ln = arr_i64(lens);
     for (uint32_t k = 0; k < x.nd; k++) {
-        if (s0[k] < 0 || ln[k] < 0 || s0[k] + ln[k] > x.d[k]) {
+        if (s0[k] < 0 || ln[k] < 0 || s0[k] > x.d[k] || ln[k] > x.d[k] - s0[k]) {
             d_free(&x);
             kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_BOUNDS: window out of range");
         }
@@ -553,7 +644,21 @@ KtTensor *kt_tg_pad(KtCtx *c, KtTensor *t, KtStorage *lo, KtStorage *hi) {
     }
     const int64_t *l = arr_i64(lo), *h = arr_i64(hi);
     int64_t od[TG_MAX] = {0};
-    for (uint32_t k = 0; k < x.nd; k++) od[k] = x.d[k] + l[k] + h[k];
+    for (uint32_t k = 0; k < x.nd; k++) {
+        if (l[k] < 0 || h[k] < 0) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: negative pad amount");
+        }
+        int64_t tmp = 0;
+        if (__builtin_add_overflow(x.d[k], l[k], &tmp) || __builtin_add_overflow(tmp, h[k], &od[k])) {
+            d_free(&x);
+            kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: pad overflows");
+        }
+    }
+    if (check_dense_shape(c, x.nd, od, NULL) != 0) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: pad overflows");
+    }
     d_init(c, &y, x.dt, x.nd, od);
     int64_t idx[TG_MAX] = {0};
     for (size_t k = 0; k < x.n; k++) {
@@ -578,9 +683,21 @@ KtTensor *kt_tg_scatter_into(KtCtx *c, KtTensor *base, KtTensor *idx, KtTensor *
     d_load(c, base, &b);
     d_load(c, idx, &ix);
     d_load(c, upd, &u);
+    if (b.dt != u.dt) {
+        d_free(&b); d_free(&ix); d_free(&u);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: scatter_add dtype mismatch");
+    }
+    if (b.dt == KT_DTYPE_BOOL) {
+        d_free(&b); d_free(&ix); d_free(&u);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: scatter_add is not defined on Bool tensors");
+    }
+    if (ix.dt != KT_DTYPE_I64 && ix.dt != KT_DTYPE_I32) {
+        d_free(&b); d_free(&ix); d_free(&u);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: scatter_add indices must be I64 or I32");
+    }
     /* updates: base[..axis] ++ idx.shape ++ base[axis+1..] (engine scatter_add) */
-    uint32_t ax = (uint32_t)axis;
-    int ok = ax < b.nd && u.nd == b.nd - 1 + ix.nd;
+    int ok = axis >= 0 && (uint64_t)axis < b.nd && u.nd == b.nd - 1 + ix.nd;
+    uint32_t ax = ok ? (uint32_t)axis : 0u;
     for (uint32_t k = 0; ok && k < ax; k++) ok = u.d[k] == b.d[k];
     for (uint32_t k = 0; ok && k < ix.nd; k++) ok = u.d[ax + k] == ix.d[k];
     for (uint32_t k = ax + 1; ok && k < b.nd; k++) ok = u.d[k - 1 + ix.nd] == b.d[k];
@@ -603,8 +720,17 @@ KtTensor *kt_tg_scatter_into(KtCtx *c, KtTensor *base, KtTensor *idx, KtTensor *
         for (uint32_t a = 0; a < ax; a++) f += uidx[a] * bst[a];
         f += j * bst[ax];
         for (uint32_t a = ax + 1; a < b.nd; a++) f += uidx[a - 1 + ix.nd] * bst[a];
-        if (b.isint) b.i[f] += u.i[k];
-        else b.f[f] = dt_round(b.dt, b.f[f] + u.f[k]);
+        if (b.isint) {
+            int64_t sum = 0;
+            if (__builtin_add_overflow(b.i[f], u.i[k], &sum) ||
+                (b.dt == KT_DTYPE_I32 && (sum < INT32_MIN || sum > INT32_MAX))) {
+                d_free(&b); d_free(&ix); d_free(&u);
+                kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: scatter_add overflows");
+            }
+            b.i[f] = sum;
+        } else {
+            b.f[f] = dt_round(b.dt, b.f[f] + u.f[k]);
+        }
         bump(u.nd, u.d, uidx);
     }
     d_free(&ix);
@@ -613,11 +739,13 @@ KtTensor *kt_tg_scatter_into(KtCtx *c, KtTensor *base, KtTensor *idx, KtTensor *
 }
 
 KtTensor *kt_tg_scatter_new(KtCtx *c, KtTensor *idx, KtTensor *upd, int64_t axis, KtStorage *dims) {
-    KtTensor *z = kt_tg_full_f(c, kt_tensor_dtype(upd), 0.0, dims);
-    if (is_intlike(kt_tensor_dtype(upd))) {
-        kt_drop(c, &z->h);
-        z = kt_tg_full_i(c, kt_tensor_dtype(upd), 0, dims);
+    uint16_t dt = kt_tensor_dtype(upd);
+    if (dt == KT_DTYPE_BOOL) {
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: scatter_add is not defined on Bool tensors");
     }
+    KtTensor *z = is_intlike(dt)
+        ? kt_tg_full_i(c, dt, 0, dims)
+        : kt_tg_full_f(c, dt, 0.0, dims);
     KtTensor *r = kt_tg_scatter_into(c, z, idx, upd, axis);
     kt_drop(c, &z->h);
     return r;
@@ -808,7 +936,7 @@ KtTensor *kt_tg_layernorm(KtCtx *c, KtTensor *t, KtTensor *gt, KtTensor *bt, dou
 
 /* ---- contractions ----------------------------------------------------- */
 
-static void dot_general_dense(KtCtx *c, const D *a, const D *b, uint32_t nb, const int64_t *lb, const int64_t *rb,
+static void dot_general_dense(KtCtx *c, D *a, D *b, uint32_t nb, const int64_t *lb, const int64_t *rb,
                               uint32_t ncn, const int64_t *lc, const int64_t *rc, D *out) {
     int64_t sa[TG_MAX] = {0}, sb[TG_MAX] = {0}, s = 1;
     for (uint32_t k = a->nd; k-- > 0;) { sa[k] = s; s *= a->d[k]; }
@@ -835,12 +963,12 @@ static void dot_general_dense(KtCtx *c, const D *a, const D *b, uint32_t nb, con
     for (uint32_t q = 0; q < nrf; q++) od[ond++] = b->d[rf[q]];
     for (uint32_t q = 0; q < ncn; q++) {
         cd[q] = a->d[lc[q]];
-        if (cd[q] != b->d[rc[q]]) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: contracting dims differ");
+        if (cd[q] != b->d[rc[q]]) { d_free(a); d_free(b); kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: contracting dims differ"); }
     }
     for (uint32_t q = 0; q < nb; q++)
-        if (a->d[lb[q]] != b->d[rb[q]]) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: batch dims differ");
+        if (a->d[lb[q]] != b->d[rb[q]]) { d_free(a); d_free(b); kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: batch dims differ"); }
     d_init(c, out, a->dt, ond, od);
-    size_t cn = numel_of(ncn, cd);
+    size_t cn = numel_checked(c, ncn, cd);
     int64_t oidx[TG_MAX] = {0};
     for (size_t o = 0; o < out->n; o++) {
         int64_t ab = 0, bb = 0;
@@ -851,10 +979,15 @@ static void dot_general_dense(KtCtx *c, const D *a, const D *b, uint32_t nb, con
         if (a->isint) {
             int64_t acc = 0;
             for (size_t k = 0; k < cn; k++) {
-                int64_t ai = ab, bi = bb, p;
+                int64_t ai = ab, bi = bb, p = 0;
                 for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
-                if (__builtin_mul_overflow(a->i[ai], b->i[bi], &p) || __builtin_add_overflow(acc, p, &acc))
+                if (__builtin_mul_overflow(a->i[ai], b->i[bi], &p) ||
+                    (a->dt == KT_DTYPE_I32 && (p < INT32_MIN || p > INT32_MAX)) ||
+                    __builtin_add_overflow(acc, p, &acc) ||
+                    (a->dt == KT_DTYPE_I32 && (acc < INT32_MIN || acc > INT32_MAX))) {
+                    d_free(out); d_free(a); d_free(b);
                     kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: dot_general");
+                }
                 bump(ncn, cd, cidx);
             }
             out->i[o] = acc;
@@ -877,10 +1010,10 @@ static KtTensor *dg(KtCtx *c, KtTensor *at, KtTensor *bt, uint32_t nb, const int
     D a, b, o;
     d_load(c, at, &a);
     d_load(c, bt, &b);
-    if (a.dt != b.dt) {
+    if (a.dt != b.dt || a.dt == KT_DTYPE_BOOL) {
         d_free(&a);
         d_free(&b);
-        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: contraction of mixed dtypes");
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: invalid contraction dtype");
     }
     dot_general_dense(c, &a, &b, nb, lb, rb, ncn, lc, rc, &o);
     d_free(&a);
@@ -1047,6 +1180,10 @@ KtTensor *kt_tg_conv2d_bw(KtCtx *c, KtTensor *xt, KtTensor *gt, KtStorage *cfgs,
 double kt_tg_sum_f(KtCtx *c, KtTensor *t, int strict) {
     D x;
     d_load(c, t, &x);
+    if (x.isint) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: float sum requires a float tensor");
+    }
     double r = sum_seq(x.f, x.n, x.dt, strict);
     d_free(&x);
     return r;
@@ -1055,9 +1192,14 @@ double kt_tg_sum_f(KtCtx *c, KtTensor *t, int strict) {
 int64_t kt_tg_sum_i(KtCtx *c, KtTensor *t) {
     D x;
     d_load(c, t, &x);
+    if (x.dt != KT_DTYPE_I64 && x.dt != KT_DTYPE_I32) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: sum is not defined on Bool tensors");
+    }
     int64_t acc = 0;
     for (size_t k = 0; k < x.n; k++) {
-        if (__builtin_add_overflow(acc, x.i[k], &acc)) {
+        if (__builtin_add_overflow(acc, x.i[k], &acc) ||
+            (x.dt == KT_DTYPE_I32 && (acc < INT32_MIN || acc > INT32_MAX))) {
             d_free(&x);
             kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: sum overflows");
         }
@@ -1119,6 +1261,10 @@ int64_t kt_tg_argmax(KtCtx *c, KtTensor *t) {
 double kt_tg_mean_f(KtCtx *c, KtTensor *t) {
     D x;
     d_load(c, t, &x);
+    if (x.isint) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_INVALID, 0, "E_TENSOR_DTYPE: mean requires a float tensor");
+    }
     double s = sum_seq(x.f, x.n, x.dt, 1);
     double r = dt_round(x.dt, s / dt_round(x.dt, (double)x.n));
     d_free(&x);
@@ -1172,7 +1318,7 @@ KtStorage *kt_tg_show(KtCtx *c, KtTensor *t) {
     Buf b = {NULL, 0, 0};
     put(c, &b, "tensor(", 7);
     if (x.nd == 0) show_elem(c, &b, &x, 0);
-    else show_rec(c, &b, &x, 0, 0, numel_of(x.nd, x.d));
+    else show_rec(c, &b, &x, 0, 0, x.n);
     put(c, &b, ")", 1);
     KtStorage *s = kt_str_new(c, b.p, b.n);
     free(b.p);

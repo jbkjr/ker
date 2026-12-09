@@ -1303,6 +1303,93 @@ static void test_dlpack_v1(KtCtx *c) {
     puts("PASS 6: DLPack v1.0 copy-import, OOM deleter, rejection & 4-thread + concurrent COW/bulk_free TSan export");
 }
 
+
+typedef struct {
+    int64_t dims[2];
+    uint32_t ndim;
+} AbsurdShapeArg;
+
+static void trap_absurd_zeros(KtCtx *c, void *arg) {
+    AbsurdShapeArg *a = (AbsurdShapeArg *)arg;
+    (void)kt_tensor_zeros(c, KT_DTYPE_F64, a->ndim, a->dims);
+}
+
+static void fake_dl_versioned_deleter(DLManagedTensorVersioned *self) {
+    FakeDlCtx *fc = (FakeDlCtx *)self->manager_ctx;
+    atomic_fetch_add(&fc->deleter_calls, 1);
+}
+
+static void test_rc2_overflow_and_dlpack_versioned(KtCtx *c) {
+    /* 1. Absurd allocation sizes trap KT_ERR_OVERFLOW cleanly without aborting */
+    AbsurdShapeArg a1 = { { INT64_MAX, 0 }, 1u };
+    expect_trap(trap_absurd_zeros, &a1, KT_ERR_OVERFLOW);
+    AbsurdShapeArg a2 = { { INT64_C(99999999999999), 0 }, 1u };
+    expect_trap(trap_absurd_zeros, &a2, KT_ERR_OVERFLOW);
+    AbsurdShapeArg a3 = { { INT64_C(1) << 31, INT64_C(1) << 31 }, 2u };
+    expect_trap(trap_absurd_zeros, &a3, KT_ERR_OVERFLOW);
+
+    /* 2. DLPack v1.0 versioned export: force_copy=0 (READ_ONLY) vs force_copy=1 (IS_COPIED)
+     *    and kt_tensor_to_dlpack_copy defensive copy isolation on large outline tensor */
+    int64_t ld[1] = { 600 };
+    KtTensor *big = kt_tensor_full_f64(c, KT_DTYPE_F64, 1u, ld, 7.25);
+    CHECK((big->storage->flags & KT_STORAGE_OUTLINE) != 0);
+
+    DLManagedTensorVersioned *v_ro = kt_tensor_to_dlpack_versioned(c, big, 0);
+    CHECK(v_ro != NULL);
+    CHECK(v_ro->version.major == DLPACK_MAJOR_VERSION && v_ro->version.minor == DLPACK_MINOR_VERSION);
+    CHECK((v_ro->flags & DLPACK_FLAG_BITMASK_READ_ONLY) != 0);
+    CHECK((v_ro->flags & DLPACK_FLAG_BITMASK_IS_COPIED) == 0);
+    CHECK(v_ro->dl_tensor.data == big->storage->data); /* zero-copy outline view */
+
+    DLManagedTensorVersioned *v_cp = kt_tensor_to_dlpack_versioned(c, big, 1);
+    CHECK(v_cp != NULL);
+    CHECK(v_cp->version.major == DLPACK_MAJOR_VERSION && v_cp->version.minor == DLPACK_MINOR_VERSION);
+    CHECK((v_cp->flags & DLPACK_FLAG_BITMASK_IS_COPIED) != 0);
+    CHECK((v_cp->flags & DLPACK_FLAG_BITMASK_READ_ONLY) == 0);
+    CHECK(v_cp->dl_tensor.data != big->storage->data);
+    CHECK(v_cp->dl_tensor.data != v_ro->dl_tensor.data);
+    ((double *)v_cp->dl_tensor.data)[0] = 999.0;
+    CHECK(((const double *)big->storage->data)[0] == 7.25);
+    CHECK(((const double *)v_ro->dl_tensor.data)[0] == 7.25);
+
+    DLManagedTensor *l_cp = kt_tensor_to_dlpack_copy(c, big);
+    CHECK(l_cp != NULL && l_cp->dl_tensor.data != big->storage->data);
+    ((double *)l_cp->dl_tensor.data)[0] = -123.0;
+    CHECK(((const double *)big->storage->data)[0] == 7.25);
+
+    /* 3. DLPack v1.0 versioned import: roundtrip + bad major version rejection + exactly-once deleter */
+    const char *err = NULL;
+    KtTensor *imp = kt_tensor_try_from_dlpack_versioned_copy(c, v_ro, 1, &err);
+    CHECK(imp != NULL && err == NULL);
+    int64_t z0[1] = { 0 };
+    CHECK(kt_tensor_get_f64(c, imp, z0) == 7.25);
+    kt_drop(c, &imp->h);
+
+    v_cp->deleter(v_cp);
+    l_cp->deleter(l_cp);
+    kt_drop(c, &big->h);
+
+    FakeDlCtx fc = { 0 };
+    double buf[2] = { 1.5, 2.5 };
+    int64_t sh[1] = { 2 };
+    DLManagedTensorVersioned bad_ver;
+    memset(&bad_ver, 0, sizeof bad_ver);
+    bad_ver.version = (DLPackVersion){ 2u, 0u };
+    bad_ver.manager_ctx = &fc;
+    bad_ver.deleter = fake_dl_versioned_deleter;
+    bad_ver.dl_tensor.data = buf;
+    bad_ver.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
+    bad_ver.dl_tensor.ndim = 1;
+    bad_ver.dl_tensor.dtype = (DLDataType){ kDLFloat, 64u, 1u };
+    bad_ver.dl_tensor.shape = sh;
+    err = NULL;
+    CHECK(kt_tensor_try_from_dlpack_versioned_copy(c, &bad_ver, 1, &err) == NULL);
+    CHECK(err != NULL && atomic_load(&fc.deleter_calls) == 1);
+
+    check_no_leaks(c);
+    puts("PASS 7: RC2 absurd-shape overflow traps & DLPack v1.0 versioned/copy isolation");
+}
+
 static void run_all_tests(KtCtx *c, void *arg) {
     (void)arg;
     test_dtypes_and_conversions(c);
@@ -1311,6 +1398,7 @@ static void run_all_tests(KtCtx *c, void *arg) {
     test_contractions(c);
     test_conv2d_and_ml_ops(c);
     test_dlpack_v1(c);
+    test_rc2_overflow_and_dlpack_versioned(c);
     check_no_leaks(c);
 }
 

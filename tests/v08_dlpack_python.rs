@@ -1404,3 +1404,168 @@ int main(void) {{
         "ASan/UBSan reported errors:\n{stderr}"
     );
 }
+
+#[test]
+fn v08_dlpack_v10_versioned_readonly_copy_and_exit_finalization_safety() {
+    let dir = unique_test_dir("py_v10");
+    let lib_name = if cfg!(target_os = "macos") {
+        format!("lib{MODULE_NAME}_v10.dylib")
+    } else {
+        format!("lib{MODULE_NAME}_v10.so")
+    };
+    let opts = RtBuildOpts {
+        opt_level: 2,
+        sanitize: false,
+        pic: true,
+        ..RtBuildOpts::default()
+    };
+    let (_rt, _lib_path, _py_path) = build_shared_lib(&dir, &lib_name, &opts);
+
+    // 1. Versioned (1, 0) read-only/copy semantics + legacy BufferError + defensive copy
+    let py_v10 = r#"
+import ctypes
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import ker_v08_dlpack as mod
+
+_PyCapsule_IsValid = ctypes.PYFUNCTYPE(
+    ctypes.c_int, ctypes.py_object, ctypes.c_char_p
+)(("PyCapsule_IsValid", ctypes.pythonapi))
+_PyCapsule_GetPointer = ctypes.PYFUNCTYPE(
+    ctypes.c_void_p, ctypes.py_object, ctypes.c_char_p
+)(("PyCapsule_GetPointer", ctypes.pythonapi))
+_PyCapsule_SetName = ctypes.PYFUNCTYPE(
+    ctypes.c_int, ctypes.py_object, ctypes.c_char_p
+)(("PyCapsule_SetName", ctypes.pythonapi))
+DELETER_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+with mod.KerContext() as ctx:
+    # Build a large (>4KB) outline F64 tensor via NumPy if available, else ctypes
+    try:
+        import numpy as np
+        has_np = True
+    except ImportError:
+        has_np = False
+
+    if has_np:
+        src = np.arange(600, dtype=np.float64)
+        # Import versioned capsule directly (NumPy max_version=(1, 0))
+        t = ctx.tensor_from_dlpack(src.__dlpack__(max_version=(1, 0)))
+        assert t.shape == (600,) and t.dtype == "float64"
+        src[0] = -999.0  # mutate original numpy array -> Ker tensor must be isolated
+
+        # Versioned default / copy=False -> read-only view (write raises ValueError!)
+        v_ro = np.from_dlpack(t)
+        assert not v_ro.flags.writeable, "versioned DLPack view must be read-only"
+        try:
+            v_ro[0] = 12345.0
+            raise AssertionError("writing to read-only DLPack view must raise ValueError")
+        except ValueError:
+            pass
+        v_nc = np.from_dlpack(t, copy=False)
+        assert not v_nc.flags.writeable
+        assert float(v_nc[0]) == 0.0 and float(v_nc[599]) == 599.0
+
+        # copy=True -> fresh writable copy that does NOT share memory with copy=False
+        v_cp = np.from_dlpack(t, copy=True)
+        assert v_cp.flags.writeable
+        assert not np.shares_memory(v_cp, v_nc), "copy=True must not share memory with copy=False"
+        v_cp[0] = 777.0
+        assert float(v_nc[0]) == 0.0
+        assert abs(ctx.tensor_sum(t) - (599.0 * 600.0 / 2.0)) < 1e-9
+
+        # Legacy copy=False MUST raise BufferError (cannot expose mutable alias of immutable Ker tensor)
+        try:
+            t.__dlpack__(copy=False)
+            raise AssertionError("legacy __dlpack__(copy=False) must raise BufferError")
+        except BufferError:
+            pass
+
+        # Legacy default __dlpack__() returns a defensive copy: mutating it cannot mutate Ker tensor!
+        leg_cap = t.__dlpack__()
+        assert _PyCapsule_IsValid(leg_cap, b"dltensor") == 1
+        ptr = _PyCapsule_GetPointer(leg_cap, b"dltensor")
+        dlm = ctypes.cast(ptr, ctypes.POINTER(mod._DLManagedTensor)).contents
+        assert _PyCapsule_SetName(leg_cap, b"used_dltensor") == 0
+        arr_ptr = ctypes.cast(dlm.dl_tensor.data, ctypes.POINTER(ctypes.c_double))
+        arr_ptr[0] = -888.0
+        del_fn = dlm.deleter
+        dlm.deleter = None
+        DELETER_T(del_fn)(ptr)
+        assert abs(ctx.tensor_sum(t) - (599.0 * 600.0 / 2.0)) < 1e-9
+        t.close()
+        assert ctx.ctx_live_bytes() == 0
+        print("NUMPY_V10_OK")
+    else:
+        print("NUMPY_SKIPPED")
+
+print("DLPACK_V10_TEST_OK")
+"#;
+
+    let out = Command::new("python3")
+        .args(["-c", py_v10])
+        .arg(&dir)
+        .output()
+        .expect("run python3 v1.0 test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("DLPACK_V10_TEST_OK"),
+        "v1.0 test failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+
+    // 2. Subprocess leaving unconsumed legacy + versioned capsules in Python globals at exit MUST exit 0 (no Py_FinalizeEx segfault!)
+    let py_exit = r#"
+import ctypes
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import ker_v08_dlpack as mod
+
+_PyCapsule_New = ctypes.PYFUNCTYPE(
+    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+)(("PyCapsule_New", ctypes.pythonapi))
+
+class SimpleProducer:
+    def __init__(self, n):
+        self.buf = (ctypes.c_double * n)(*[float(i) for i in range(n)])
+        self.shape = (ctypes.c_int64 * 1)(n)
+        self.dlm = mod._DLManagedTensor()
+        self.dlm.dl_tensor.data = ctypes.addressof(self.buf)
+        self.dlm.dl_tensor.device = mod._DLDevice(1, 0)
+        self.dlm.dl_tensor.ndim = 1
+        self.dlm.dl_tensor.dtype = mod._DLDataType(mod.K_DL_FLOAT, 64, 1)
+        self.dlm.dl_tensor.shape = self.shape
+        self.dlm.dl_tensor.strides = None
+        self.dlm.dl_tensor.byte_offset = 0
+        self.dlm.manager_ctx = None
+        self.dlm.deleter = None
+    def __dlpack__(self, stream=None):
+        return _PyCapsule_New(ctypes.addressof(self.dlm), b"dltensor", None)
+
+GLOBAL_UNCONSUMED = []
+with mod.KerContext() as ctx:
+    for n in (8, 600):  # both inline and outline tensors!
+        p = SimpleProducer(n)
+        with ctx.tensor_from_dlpack(p) as t:
+            GLOBAL_UNCONSUMED.append(t.__dlpack__())
+            GLOBAL_UNCONSUMED.append(t.__dlpack__(max_version=(1, 0)))
+            GLOBAL_UNCONSUMED.append(t.__dlpack__(max_version=(1, 0), copy=True))
+print("LEAVING_UNCONSUMED_AT_EXIT")
+"#;
+
+    let exit_out = Command::new("python3")
+        .args(["-c", py_exit])
+        .arg(&dir)
+        .output()
+        .expect("run python3 exit-finalization test");
+    let e_stdout = String::from_utf8_lossy(&exit_out.stdout);
+    let e_stderr = String::from_utf8_lossy(&exit_out.stderr);
+    assert!(
+        exit_out.status.success() && e_stdout.contains("LEAVING_UNCONSUMED_AT_EXIT"),
+        "Py_FinalizeEx unconsumed capsule exit test failed (status={:?}):\nstdout:\n{e_stdout}\nstderr:\n{e_stderr}",
+        exit_out.status
+    );
+}

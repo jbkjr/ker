@@ -208,10 +208,17 @@ static uint64_t checked_mul_u64(KtCtx *c, uint64_t a, uint64_t b) {
 static uint64_t compute_numel_checked(KtCtx *c, uint32_t ndim, const int64_t *dims) {
     if (ndim > KT_TENSOR_MAX_NDIM) kt_trap(c, KT_ERR_INVALID, 0, "tensor ndim exceeds max");
     if (ndim > 0 && !dims) kt_trap(c, KT_ERR_INVALID, 0, "null dims");
-    uint64_t n = 1u;
+    int has_zero = 0;
     for (uint32_t i = 0; i < ndim; i++) {
         if (dims[i] < 0) kt_trap(c, KT_ERR_INVALID, 0, "negative dimension");
+        if (dims[i] == 0) has_zero = 1;
+    }
+    if (has_zero) return 0u;
+    uint64_t n = 1u;
+    uint64_t max_elems = (uint64_t)INT64_MAX / 16u;
+    for (uint32_t i = 0; i < ndim; i++) {
         n = checked_mul_u64(c, n, (uint64_t)dims[i]);
+        if (n > max_elems) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: tensor numel exceeds address space");
     }
     return n;
 }
@@ -241,6 +248,8 @@ static KtTensor *tensor_alloc_canonical(KtCtx *c, uint16_t dtype, uint32_t ndim,
     size_t numel = (size_t)numel64;
     size_t elem = kt_dtype_size(dtype);
     size_t bytes = checked_mul_sz(c, numel, elem);
+    size_t hard_cap = (sizeof(size_t) >= 8) ? ((size_t)4ULL << 30) : (SIZE_MAX / 4u);
+    if (bytes > hard_cap) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: tensor allocation exceeds 4 GiB limit");
     int64_t strides[KT_TENSOR_MAX_NDIM];
     compute_canonical_strides(c, ndim, dims, strides);
     KtStorage *s = kt_storage_new_tensor(c, dtype, src, bytes);
@@ -2877,11 +2886,27 @@ typedef struct {
     void (*deleter)(DLManagedTensor *);
 } KtDlpackImportGuard;
 
+typedef struct {
+    DLManagedTensorVersioned *src;
+    void (*deleter)(DLManagedTensorVersioned *);
+} KtDlpackVersionedImportGuard;
+
 static void dlpack_guard_release(void *arg) {
     KtDlpackImportGuard *g = (KtDlpackImportGuard *)arg;
     if (g && g->deleter && g->src) {
         void (*del)(DLManagedTensor *) = g->deleter;
         DLManagedTensor *s = g->src;
+        g->deleter = NULL;
+        g->src = NULL;
+        del(s);
+    }
+}
+
+static void dlpack_versioned_guard_release(void *arg) {
+    KtDlpackVersionedImportGuard *g = (KtDlpackVersionedImportGuard *)arg;
+    if (g && g->deleter && g->src) {
+        void (*del)(DLManagedTensorVersioned *) = g->deleter;
+        DLManagedTensorVersioned *s = g->src;
         g->deleter = NULL;
         g->src = NULL;
         del(s);
@@ -2896,69 +2921,66 @@ static void dlpack_consume_now(DLManagedTensor *src, int consume_deleter) {
     }
 }
 
-KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
-                                         int consume_deleter, const char **out_err) {
-    if (out_err) *out_err = NULL;
-    if (!c || !src) {
-        if (out_err) *out_err = "dlpack: null context or managed tensor";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+static void dlpack_consume_versioned_now(DLManagedTensorVersioned *src, int consume_deleter) {
+    if (consume_deleter && src && src->deleter) {
+        void (*del)(DLManagedTensorVersioned *) = src->deleter;
+        src->deleter = NULL;
+        del(src);
     }
+}
 
-    const DLTensor *dl = &src->dl_tensor;
+static int dlpack_validate_dltensor(const DLTensor *dl, uint16_t *out_dtype, uint32_t *out_ndim,
+                                    int64_t dims[KT_TENSOR_MAX_NDIM],
+                                    int64_t strides[KT_TENSOR_MAX_NDIM],
+                                    const char **out_err) {
     if (dl->device.device_type != kDLCPU) {
         if (out_err) *out_err = "dlpack: only kDLCPU device is supported";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
     uint16_t dtype = dlpack_to_ker_dtype(dl->dtype);
     if (dtype == 0u) {
         if (out_err) *out_err = "dlpack: unsupported dtype or lanes != 1";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
     if (dl->ndim < 0 || dl->ndim > (int32_t)KT_TENSOR_MAX_NDIM) {
         if (out_err) *out_err = "dlpack: ndim out of range [0, 16]";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
     uint32_t ndim = (uint32_t)dl->ndim;
     if (ndim > 0u && !dl->shape) {
         if (out_err) *out_err = "dlpack: null shape for ndim > 0";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
 
     size_t elem = kt_dtype_size(dtype);
-    int64_t dims[KT_TENSOR_MAX_NDIM];
-    int64_t strides[KT_TENSOR_MAX_NDIM];
     uint64_t numel = 1u;
+    int has_zero = 0;
     for (uint32_t i = 0; i < ndim; i++) {
         if (dl->shape[i] < 0) {
             if (out_err) *out_err = "dlpack: negative shape dimension";
-            dlpack_consume_now(src, consume_deleter);
-            return NULL;
+            return 0;
         }
         dims[i] = dl->shape[i];
-        if (dims[i] == 0) {
-            numel = 0u;
-        } else if (numel > UINT64_MAX / (uint64_t)dims[i]) {
-            if (out_err) *out_err = "dlpack: shape product overflow";
-            dlpack_consume_now(src, consume_deleter);
-            return NULL;
-        } else {
+        if (dims[i] == 0) has_zero = 1;
+    }
+    if (has_zero) {
+        numel = 0u;
+    } else {
+        for (uint32_t i = 0; i < ndim; i++) {
+            if (numel > UINT64_MAX / (uint64_t)dims[i]) {
+                if (out_err) *out_err = "dlpack: shape product overflow";
+                return 0;
+            }
             numel *= (uint64_t)dims[i];
         }
     }
-    if (numel > (uint64_t)(SIZE_MAX / elem)) {
+    if (numel > (uint64_t)(SIZE_MAX / elem) || numel > (uint64_t)INT64_MAX / 16u) {
         if (out_err) *out_err = "dlpack: tensor byte size overflow";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
     if (numel > 0u && !dl->data) {
         if (out_err) *out_err = "dlpack: null data pointer on non-empty tensor";
-        dlpack_consume_now(src, consume_deleter);
-        return NULL;
+        return 0;
     }
 
     if (dl->strides) {
@@ -2969,15 +2991,13 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
             uint32_t i = k - 1u;
             if (st > (uint64_t)INT64_MAX) {
                 if (out_err) *out_err = "dlpack: canonical stride overflow";
-                dlpack_consume_now(src, consume_deleter);
-                return NULL;
+                return 0;
             }
             strides[i] = (int64_t)st;
             if (dims[i] == 0) st = 0u;
             else if (st > UINT64_MAX / (uint64_t)dims[i]) {
                 if (out_err) *out_err = "dlpack: canonical stride overflow";
-                dlpack_consume_now(src, consume_deleter);
-                return NULL;
+                return 0;
             } else st *= (uint64_t)dims[i];
         }
     }
@@ -2987,8 +3007,7 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
         if (dl->byte_offset > (uint64_t)PTRDIFF_MAX ||
             dl->byte_offset > UINTPTR_MAX - (uintptr_t)dl->data) {
             if (out_err) *out_err = "dlpack: byte_offset overflow";
-            dlpack_consume_now(src, consume_deleter);
-            return NULL;
+            return 0;
         }
         uintptr_t base_addr = (uintptr_t)dl->data + (uintptr_t)dl->byte_offset;
         uint64_t max_neg_bytes = 0u, max_pos_bytes = 0u;
@@ -2997,35 +3016,30 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
             int64_t st = strides[i];
             if (st == INT64_MIN) {
                 if (out_err) *out_err = "dlpack: stride overflow (INT64_MIN)";
-                dlpack_consume_now(src, consume_deleter);
-                return NULL;
+                return 0;
             }
             uint64_t mag = st < 0 ? (uint64_t)(-st) : (uint64_t)st;
             uint64_t dm1 = (uint64_t)(dims[i] - 1);
             if (mag > (uint64_t)PTRDIFF_MAX / dm1) {
                 if (out_err) *out_err = "dlpack: stride * dim overflow";
-                dlpack_consume_now(src, consume_deleter);
-                return NULL;
+                return 0;
             }
             uint64_t elem_span = mag * dm1;
             if (elem_span > (uint64_t)PTRDIFF_MAX / (uint64_t)elem) {
                 if (out_err) *out_err = "dlpack: stride byte extent overflow";
-                dlpack_consume_now(src, consume_deleter);
-                return NULL;
+                return 0;
             }
             uint64_t byte_span = elem_span * (uint64_t)elem;
             if (st < 0) {
                 if (max_neg_bytes > (uint64_t)PTRDIFF_MAX - byte_span) {
                     if (out_err) *out_err = "dlpack: negative extent overflow";
-                    dlpack_consume_now(src, consume_deleter);
-                    return NULL;
+                    return 0;
                 }
                 max_neg_bytes += byte_span;
             } else {
                 if (max_pos_bytes > (uint64_t)PTRDIFF_MAX - byte_span) {
                     if (out_err) *out_err = "dlpack: positive extent overflow";
-                    dlpack_consume_now(src, consume_deleter);
-                    return NULL;
+                    return 0;
                 }
                 max_pos_bytes += byte_span;
             }
@@ -3034,23 +3048,18 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
             max_pos_bytes > (uint64_t)(UINTPTR_MAX - base_addr) ||
             (uint64_t)elem > (uint64_t)(UINTPTR_MAX - base_addr - (uintptr_t)max_pos_bytes)) {
             if (out_err) *out_err = "dlpack: address extent wraps address space";
-            dlpack_consume_now(src, consume_deleter);
-            return NULL;
+            return 0;
         }
     }
 
-    /* Arm cleanup resource so src->deleter runs exactly once even on OOM trap. */
-    KtDlpackImportGuard guard = { NULL, NULL };
-    KtResource *res = NULL;
-    if (consume_deleter && src->deleter) {
-        res = kt_resource_reserve(c);
-        guard.src = src;
-        guard.deleter = src->deleter;
-        src->deleter = NULL;
-        kt_resource_arm(c, res, dlpack_guard_release, &guard);
-    }
+    *out_dtype = dtype;
+    *out_ndim = ndim;
+    return 1;
+}
 
-    /* Always copy into fresh Ker-owned canonical storage (never aliases foreign memory). */
+static KtTensor *dlpack_copy_from_dltensor(KtCtx *c, const DLTensor *dl, uint16_t dtype,
+                                           uint32_t ndim, const int64_t *dims, const int64_t *strides) {
+    size_t elem = kt_dtype_size(dtype);
     size_t out_numel = 0;
     KtTensor *out = tensor_alloc_canonical(c, dtype, ndim, dims, NULL, &out_numel);
     if (out_numel > 0) {
@@ -3068,6 +3077,39 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
             flat++;
         } while (coord_next(ndim, dims, coord));
     }
+    return out;
+}
+
+KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
+                                         int consume_deleter, const char **out_err) {
+    if (out_err) *out_err = NULL;
+    if (!c || !src) {
+        if (out_err) *out_err = "dlpack: null context or managed tensor";
+        dlpack_consume_now(src, consume_deleter);
+        return NULL;
+    }
+
+    uint16_t dtype = 0u;
+    uint32_t ndim = 0u;
+    int64_t dims[KT_TENSOR_MAX_NDIM];
+    int64_t strides[KT_TENSOR_MAX_NDIM];
+    if (!dlpack_validate_dltensor(&src->dl_tensor, &dtype, &ndim, dims, strides, out_err)) {
+        dlpack_consume_now(src, consume_deleter);
+        return NULL;
+    }
+
+    /* Arm cleanup resource so src->deleter runs exactly once even on OOM trap. */
+    KtDlpackImportGuard guard = { NULL, NULL };
+    KtResource *res = NULL;
+    if (consume_deleter && src->deleter) {
+        res = kt_resource_reserve(c);
+        guard.src = src;
+        guard.deleter = src->deleter;
+        src->deleter = NULL;
+        kt_resource_arm(c, res, dlpack_guard_release, &guard);
+    }
+
+    KtTensor *out = dlpack_copy_from_dltensor(c, &src->dl_tensor, dtype, ndim, dims, strides);
 
     if (res) {
         kt_resource_disarm(c, res);
@@ -3076,10 +3118,59 @@ KtTensor *kt_tensor_try_from_dlpack_copy(KtCtx *c, DLManagedTensor *src,
     return out;
 }
 
+KtTensor *kt_tensor_try_from_dlpack_versioned_copy(KtCtx *c, DLManagedTensorVersioned *src,
+                                                   int consume_deleter, const char **out_err) {
+    if (out_err) *out_err = NULL;
+    if (!c || !src) {
+        if (out_err) *out_err = "dlpack: null context or versioned managed tensor";
+        dlpack_consume_versioned_now(src, consume_deleter);
+        return NULL;
+    }
+    if (src->version.major != DLPACK_MAJOR_VERSION) {
+        if (out_err) *out_err = "dlpack: unsupported DLPack major version";
+        dlpack_consume_versioned_now(src, consume_deleter);
+        return NULL;
+    }
+
+    uint16_t dtype = 0u;
+    uint32_t ndim = 0u;
+    int64_t dims[KT_TENSOR_MAX_NDIM];
+    int64_t strides[KT_TENSOR_MAX_NDIM];
+    if (!dlpack_validate_dltensor(&src->dl_tensor, &dtype, &ndim, dims, strides, out_err)) {
+        dlpack_consume_versioned_now(src, consume_deleter);
+        return NULL;
+    }
+
+    KtDlpackVersionedImportGuard guard = { NULL, NULL };
+    KtResource *res = NULL;
+    if (consume_deleter && src->deleter) {
+        res = kt_resource_reserve(c);
+        guard.src = src;
+        guard.deleter = src->deleter;
+        src->deleter = NULL;
+        kt_resource_arm(c, res, dlpack_versioned_guard_release, &guard);
+    }
+
+    KtTensor *out = dlpack_copy_from_dltensor(c, &src->dl_tensor, dtype, ndim, dims, strides);
+
+    if (res) {
+        kt_resource_disarm(c, res);
+        dlpack_versioned_guard_release(&guard);
+    }
+    return out;
+}
+
 KtTensor *kt_tensor_from_dlpack_copy(KtCtx *c, DLManagedTensor *src, int consume_deleter) {
     const char *err = NULL;
     KtTensor *t = kt_tensor_try_from_dlpack_copy(c, src, consume_deleter, &err);
     if (!t) kt_trap(c, KT_ERR_INVALID, 0, err ? err : "invalid dlpack tensor");
+    return t;
+}
+
+KtTensor *kt_tensor_from_dlpack_versioned_copy(KtCtx *c, DLManagedTensorVersioned *src, int consume_deleter) {
+    const char *err = NULL;
+    KtTensor *t = kt_tensor_try_from_dlpack_versioned_copy(c, src, consume_deleter, &err);
+    if (!t) kt_trap(c, KT_ERR_INVALID, 0, err ? err : "invalid versioned dlpack tensor");
     return t;
 }
 
@@ -3093,6 +3184,15 @@ typedef struct KtDlpackExport {
     void *owned_buf;
     _Atomic uint32_t consumed;
 } KtDlpackExport;
+
+typedef struct KtDlpackVersionedExport {
+    DLManagedTensorVersioned dlm;
+    int64_t shape[KT_TENSOR_MAX_NDIM];
+    int64_t strides[KT_TENSOR_MAX_NDIM];
+    void *outline_handle;
+    void *owned_buf;
+    _Atomic uint32_t consumed;
+} KtDlpackVersionedExport;
 
 static void kt_dlpack_export_deleter(DLManagedTensor *self) {
     if (!self) return;
@@ -3110,7 +3210,67 @@ static void kt_dlpack_export_deleter(DLManagedTensor *self) {
     free(exp);
 }
 
-DLManagedTensor *kt_tensor_to_dlpack(KtCtx *c, const KtTensor *t) {
+static void kt_dlpack_versioned_export_deleter(DLManagedTensorVersioned *self) {
+    if (!self) return;
+    KtDlpackVersionedExport *exp = (KtDlpackVersionedExport *)self->manager_ctx;
+    if (!exp) return;
+    if (atomic_exchange_explicit(&exp->consumed, 1u, memory_order_acq_rel) != 0u) {
+        return;
+    }
+    if (exp->outline_handle) {
+        kt_storage_outline_release(exp->outline_handle);
+    }
+    if (exp->owned_buf) {
+        free(exp->owned_buf);
+    }
+    free(exp);
+}
+
+static void *dlpack_export_buffer(KtCtx *c, const KtTensor *t, size_t total_bytes,
+                                  int allow_zero_copy, void *exp_to_free,
+                                  void **out_outline, void **out_owned) {
+    *out_outline = NULL;
+    *out_owned = NULL;
+    if (total_bytes == 0u) return NULL;
+    if (allow_zero_copy && (t->flags & KT_TENSOR_CANONICAL) && (t->storage->flags & KT_STORAGE_OUTLINE)) {
+        void *oh = kt_storage_outline_retain(t->storage);
+        if (oh) {
+            *out_outline = oh;
+            return t->storage->data;
+        }
+    }
+    if (total_bytes > SIZE_MAX - 64u) {
+        free(exp_to_free);
+        kt_trap(c, KT_ERR_OVERFLOW, 0, "dlpack export buffer overflow");
+    }
+    size_t padded = (total_bytes + 63u) & ~(size_t)63u;
+    void *buf = aligned_alloc(64, padded);
+    if (!buf) {
+        free(exp_to_free);
+        kt_trap(c, KT_ERR_OOM, 0, "dlpack export buffer oom");
+    }
+    if (t->flags & KT_TENSOR_CANONICAL) {
+        memcpy(buf, t->storage->data, total_bytes);
+    } else {
+        uint32_t ndim = t->ndim;
+        const int64_t *dims = kt_tensor_dims(t);
+        const int64_t *ts = kt_tensor_strides(t);
+        size_t elem = kt_dtype_size(t->storage->dtype);
+        const unsigned char *base = tensor_base_const(t);
+        unsigned char *dst = (unsigned char *)buf;
+        int64_t coord[KT_TENSOR_MAX_NDIM] = {0};
+        size_t flat = 0;
+        do {
+            const unsigned char *sp = base + coord_byte_offset(ndim, ts, coord, elem);
+            memcpy(dst + flat * elem, sp, elem);
+            flat++;
+        } while (coord_next(ndim, dims, coord));
+    }
+    *out_owned = buf;
+    return buf;
+}
+
+static DLManagedTensor *tensor_to_dlpack_impl(KtCtx *c, const KtTensor *t, int allow_zero_copy) {
     check_tensor(c, t);
     uint16_t dtype = t->storage->dtype;
     uint32_t ndim = t->ndim;
@@ -3130,47 +3290,8 @@ DLManagedTensor *kt_tensor_to_dlpack(KtCtx *c, const KtTensor *t) {
         exp->strides[i] = exp_strides[i];
     }
 
-    void *data_ptr = NULL;
-    if (total_bytes > 0) {
-        /* Fast zero-copy path for canonical KT_STORAGE_OUTLINE buffers:
-         * bump independent atomic refcount (automatically blocks in-place reuse
-         * in Ker via kt_storage_donatable and outlives kt_ctx_free cleanly!). */
-        if ((t->flags & KT_TENSOR_CANONICAL) && (t->storage->flags & KT_STORAGE_OUTLINE)) {
-            void *oh = kt_storage_outline_retain(t->storage);
-            if (oh) {
-                exp->outline_handle = oh;
-                data_ptr = t->storage->data;
-            }
-        }
-        if (!data_ptr) {
-            if (total_bytes > SIZE_MAX - 64u) {
-                free(exp);
-                kt_trap(c, KT_ERR_OVERFLOW, 0, "dlpack export buffer overflow");
-            }
-            size_t padded = (total_bytes + 63u) & ~(size_t)63u;
-            void *buf = aligned_alloc(64, padded);
-            if (!buf) {
-                free(exp);
-                kt_trap(c, KT_ERR_OOM, 0, "dlpack export buffer oom");
-            }
-            if (t->flags & KT_TENSOR_CANONICAL) {
-                memcpy(buf, t->storage->data, total_bytes);
-            } else {
-                const unsigned char *base = tensor_base_const(t);
-                unsigned char *dst = (unsigned char *)buf;
-                const int64_t *ts = kt_tensor_strides(t);
-                int64_t coord[KT_TENSOR_MAX_NDIM] = {0};
-                size_t flat = 0;
-                do {
-                    const unsigned char *sp = base + coord_byte_offset(ndim, ts, coord, elem);
-                    memcpy(dst + flat * elem, sp, elem);
-                    flat++;
-                } while (coord_next(ndim, dims, coord));
-            }
-            exp->owned_buf = buf;
-            data_ptr = buf;
-        }
-    }
+    void *data_ptr = dlpack_export_buffer(c, t, total_bytes, allow_zero_copy, exp,
+                                          &exp->outline_handle, &exp->owned_buf);
 
     exp->dlm.dl_tensor.data = data_ptr;
     exp->dlm.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
@@ -3181,5 +3302,50 @@ DLManagedTensor *kt_tensor_to_dlpack(KtCtx *c, const KtTensor *t) {
     exp->dlm.dl_tensor.byte_offset = 0u;
     exp->dlm.manager_ctx = exp;
     exp->dlm.deleter = kt_dlpack_export_deleter;
+    return &exp->dlm;
+}
+
+DLManagedTensor *kt_tensor_to_dlpack(KtCtx *c, const KtTensor *t) {
+    return tensor_to_dlpack_impl(c, t, 1);
+}
+
+DLManagedTensor *kt_tensor_to_dlpack_copy(KtCtx *c, const KtTensor *t) {
+    return tensor_to_dlpack_impl(c, t, 0);
+}
+
+DLManagedTensorVersioned *kt_tensor_to_dlpack_versioned(KtCtx *c, const KtTensor *t, int force_copy) {
+    check_tensor(c, t);
+    uint16_t dtype = t->storage->dtype;
+    uint32_t ndim = t->ndim;
+    const int64_t *dims = kt_tensor_dims(t);
+    uint64_t numel = kt_tensor_numel(t);
+    size_t elem = kt_dtype_size(dtype);
+    if (numel > (uint64_t)(SIZE_MAX / elem)) kt_trap(c, KT_ERR_OVERFLOW, 0, "dlpack export overflow");
+    size_t total_bytes = (size_t)numel * elem;
+
+    int64_t exp_strides[KT_TENSOR_MAX_NDIM] = {0};
+    if (ndim > 0) compute_canonical_strides(c, ndim, dims, exp_strides);
+    KtDlpackVersionedExport *exp = calloc(1, sizeof *exp);
+    if (!exp) kt_trap(c, KT_ERR_OOM, 0, "dlpack export allocation failure");
+    atomic_init(&exp->consumed, 0u);
+    for (uint32_t i = 0; i < ndim; i++) {
+        exp->shape[i] = dims[i];
+        exp->strides[i] = exp_strides[i];
+    }
+
+    void *data_ptr = dlpack_export_buffer(c, t, total_bytes, force_copy ? 0 : 1, exp,
+                                          &exp->outline_handle, &exp->owned_buf);
+
+    exp->dlm.version = (DLPackVersion){ DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION };
+    exp->dlm.manager_ctx = exp;
+    exp->dlm.deleter = kt_dlpack_versioned_export_deleter;
+    exp->dlm.flags = force_copy ? DLPACK_FLAG_BITMASK_IS_COPIED : DLPACK_FLAG_BITMASK_READ_ONLY;
+    exp->dlm.dl_tensor.data = data_ptr;
+    exp->dlm.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
+    exp->dlm.dl_tensor.ndim = (int32_t)ndim;
+    exp->dlm.dl_tensor.dtype = ker_to_dlpack_dtype(dtype);
+    exp->dlm.dl_tensor.shape = (ndim > 0u) ? exp->shape : NULL;
+    exp->dlm.dl_tensor.strides = (ndim > 0u) ? exp->strides : NULL;
+    exp->dlm.dl_tensor.byte_offset = 0u;
     return &exp->dlm;
 }
