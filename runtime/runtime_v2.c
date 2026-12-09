@@ -4123,9 +4123,195 @@ static int path_to_cstr(const KtStorage *path, char *small, size_t small_cap, ch
     return 1;
 }
 
+/* ---- ker.caps directory scopes (matching `caps_probe` in src/host.rs) ----
+ * In package mode the compiler puts a probe in front of each file operation
+ * a dependency performs: a `read_file` of
+ * "\1kercaps\1" pkg "\1" mode "\1" dirs ("\2"-separated) "\1" path. The
+ * answer is `path` when it resolves under a granted directory, else a denial
+ * marker ("\0ker.caps: " message) that every host file operation refuses with
+ * PermissionDenied. */
+
+static const char kt_caps_magic[] = "\001kercaps\001";
+#define KT_CAPS_MAGIC_LEN (sizeof kt_caps_magic - 1)
+static const char kt_caps_denied[] = "\000ker.caps: ";
+#define KT_CAPS_DENIED_LEN (sizeof kt_caps_denied - 1)
+
+static int caps_has_prefix(const KtStorage *path, const char *pre, size_t n) {
+    return path && path->dtype == KT_DTYPE_STRING && (size_t)path->bytes >= n && memcmp(path->data, pre, n) == 0;
+}
+
+static int caps_denied_err(KtCtx *c, const KtStorage *path, KtStorage **out_err) {
+    size_t n = (size_t)path->bytes - KT_CAPS_DENIED_LEN;
+    char msg[512];
+    if (n > 400) n = 400;
+    snprintf(msg, sizeof msg, "ker.caps: %.*s", (int)n, (const char *)path->data + KT_CAPS_DENIED_LEN);
+    set_io_err(c, out_err, msg);
+    return KT_IO_PERMISSION_DENIED;
+}
+
+static char *caps_dup(const char *p, size_t n) {
+    char *s = malloc(n + 1);
+    if (!s) return NULL;
+    memcpy(s, p, n);
+    s[n] = '\0';
+    return s;
+}
+
+/* The canonical absolute form of `path`; a missing last component is
+ * resolved through its parent. NULL when it cannot be resolved. */
+static char *caps_canonical(const char *path) {
+    size_t pn = strlen(path);
+    char *abs;
+    if (path[0] == '/') {
+        abs = caps_dup(path, pn);
+    } else {
+        size_t cap = 256;
+        char *cwd = NULL;
+        for (;;) {
+            cwd = malloc(cap);
+            if (!cwd) return NULL;
+            if (getcwd(cwd, cap)) break;
+            free(cwd);
+            if (errno != ERANGE || cap > 65536) return NULL;
+            cap *= 2;
+        }
+        size_t cn = strlen(cwd);
+        abs = malloc(cn + 1 + pn + 1);
+        if (abs) {
+            memcpy(abs, cwd, cn);
+            abs[cn] = '/';
+            memcpy(abs + cn + 1, path, pn + 1);
+        }
+        free(cwd);
+    }
+    if (!abs) return NULL;
+    char *r = realpath(abs, NULL);
+    if (r) {
+        free(abs);
+        return r;
+    }
+    size_t an = strlen(abs);
+    while (an > 1 && abs[an - 1] == '/') abs[--an] = '\0';
+    char *slash = strrchr(abs, '/');
+    if (!slash) {
+        free(abs);
+        return NULL;
+    }
+    char *base = slash + 1;
+    if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        free(abs);
+        return NULL;
+    }
+    *slash = '\0';
+    char *pr = realpath(slash == abs ? "/" : abs, NULL);
+    if (!pr) {
+        free(abs);
+        return NULL;
+    }
+    size_t prn = strlen(pr), bn = strlen(base);
+    char *out = malloc(prn + 1 + bn + 1);
+    if (out) {
+        size_t o = prn;
+        memcpy(out, pr, prn);
+        if (o == 0 || pr[o - 1] != '/') out[o++] = '/';
+        memcpy(out + o, base, bn + 1);
+    }
+    free(pr);
+    free(abs);
+    return out;
+}
+
+/* Whether canonical `p` is directory `d` (length `dn`) or lies beneath it. */
+static int caps_under(const char *p, const char *d, size_t dn) {
+    while (dn > 1 && d[dn - 1] == '/') dn--;
+    if (strlen(p) < dn || memcmp(p, d, dn) != 0) return 0;
+    return p[dn] == '\0' || p[dn] == '/' || (dn == 1 && d[0] == '/');
+}
+
+static size_t caps_put(char *buf, size_t at, const char *s, size_t n) {
+    memcpy(buf + at, s, n);
+    return at + n;
+}
+
+static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) {
+    const char *s = (const char *)path->data + KT_CAPS_MAGIC_LEN;
+    size_t n = (size_t)path->bytes - KT_CAPS_MAGIC_LEN;
+    const char *f[4] = { s, s, s, s };
+    size_t fl[4] = { 0, 0, 0, 0 };
+    size_t start = 0;
+    int k = 0;
+    for (size_t i = 0; i <= n && k < 4; i++) {
+        if (k < 3 ? (i == n || s[i] == '\001') : i == n) {
+            f[k] = s + start;
+            fl[k] = i - start;
+            k++;
+            start = i + 1;
+        }
+    }
+    const char *rel = f[3];
+    size_t rl = fl[3];
+    int allowed = 0;
+    if (k == 4 && rl > 0 && !memchr(rel, '\0', rl)) {
+        char *rp = caps_dup(rel, rl);
+        char *canon = rp ? caps_canonical(rp) : NULL;
+        if (canon) {
+            const char *d = f[2], *end = f[2] + fl[2];
+            while (d < end && !allowed) {
+                const char *e = memchr(d, '\002', (size_t)(end - d));
+                if (!e) e = end;
+                if (e > d && caps_under(canon, d, (size_t)(e - d))) allowed = 1;
+                d = e + 1;
+            }
+            free(canon);
+        }
+        free(rp);
+    }
+    KtStorage *out;
+    if (allowed) {
+        out = str_alloc_unchecked(c, rel, rl);
+    } else {
+        /* "dependency `P` may M only under `D1`, `D2` (not `REL`)" */
+        size_t cap = KT_CAPS_DENIED_LEN + 96 + fl[0] + fl[1] + 4 * fl[2] + 2 * rl;
+        char *m = malloc(cap);
+        if (!m) {
+            out = str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
+        } else {
+            size_t o = caps_put(m, 0, kt_caps_denied, KT_CAPS_DENIED_LEN);
+            o = caps_put(m, o, "dependency `", 12);
+            o = caps_put(m, o, f[0], fl[0]);
+            o = caps_put(m, o, "` may ", 6);
+            o = caps_put(m, o, f[1], fl[1]);
+            if (fl[2] == 0) {
+                o = caps_put(m, o, " no directory", 13);
+            } else {
+                o = caps_put(m, o, " only under `", 13);
+                for (size_t i = 0; i < fl[2]; i++) {
+                    if (f[2][i] == '\002') o = caps_put(m, o, "`, `", 4);
+                    else m[o++] = f[2][i];
+                }
+                m[o++] = '`';
+            }
+            o = caps_put(m, o, " (not `", 7);
+            for (size_t i = 0; i < rl; i++) {
+                if (rel[i] == '\0') o = caps_put(m, o, "\\0", 2);
+                else m[o++] = rel[i];
+            }
+            o = caps_put(m, o, "`)", 2);
+            fprintf(stderr, "ker.caps: denied: %.*s\n", (int)(o - KT_CAPS_DENIED_LEN), m + KT_CAPS_DENIED_LEN);
+            out = str_alloc_unchecked(c, m, o);
+            free(m);
+        }
+    }
+    if (out_content) *out_content = out;
+    else kt_drop(c, &out->h);
+    return KT_IO_OK;
+}
+
 int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, KtStorage **out_err) {
     if (out_content) *out_content = NULL;
     if (out_err) *out_err = NULL;
+    if (caps_has_prefix(path, kt_caps_magic, KT_CAPS_MAGIC_LEN)) return caps_probe(c, path, out_content);
+    if (caps_has_prefix(path, kt_caps_denied, KT_CAPS_DENIED_LEN)) return caps_denied_err(c, path, out_err);
     char small[512];
     char *cpath = NULL;
     if (!path_to_cstr(path, small, sizeof small, &cpath)) {
@@ -4168,6 +4354,7 @@ int kt_host_write_file(KtCtx *c, const KtStorage *path, const KtStorage *content
         set_io_err(c, out_err, "invalid content");
         return KT_IO_INVALID_INPUT;
     }
+    if (caps_has_prefix(path, kt_caps_denied, KT_CAPS_DENIED_LEN)) return caps_denied_err(c, path, out_err);
     char small[512];
     char *cpath = NULL;
     if (!path_to_cstr(path, small, sizeof small, &cpath)) {
@@ -4203,6 +4390,7 @@ struct KtDir {
 int kt_dir_open(KtCtx *c, const KtStorage *path, int writable, KtDir **out_dir, KtStorage **out_err) {
     if (out_dir) *out_dir = NULL;
     if (out_err) *out_err = NULL;
+    if (caps_has_prefix(path, kt_caps_denied, KT_CAPS_DENIED_LEN)) return caps_denied_err(c, path, out_err);
     char small[512];
     char *cpath = NULL;
     if (!path_to_cstr(path, small, sizeof small, &cpath)) {

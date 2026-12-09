@@ -770,7 +770,14 @@ pub fn valid_module_segment(name: &str) -> bool {
 
 /// Names a package may not take: they would shadow the standard library.
 pub fn is_reserved_package_name(name: &str) -> bool {
-    name == crate::resolve::STD_MODULE || name == crate::resolve::STD_PRIVATE_SUB || crate::resolve::STD_SUBS.contains(&name)
+    name == crate::resolve::STD_MODULE || name == crate::resolve::STD_PRIVATE_SUB || crate::resolve::STD_SUBS.contains(&name) || is_keyword_package_name(name)
+}
+
+/// Ker keywords (and the literal and declaration words a module path cannot
+/// spell) may not name a package: `use fn` or `match::x` would not parse.
+pub fn is_keyword_package_name(name: &str) -> bool {
+    const EXTRA: &[&str] = &["true", "false", "itest", "law", "spec", "mod", "total", "cap", "prop"];
+    crate::lexer::Kw::from_str(name).is_some() || EXTRA.contains(&name)
 }
 
 fn build_exec_error(doc: &TomlDoc, line: usize, col: usize, what: &str) -> PkgError {

@@ -34,12 +34,169 @@ pub struct TestOptions {
     pub max_shrinks: u32,
     /// v0.4: names of tests and properties not to run (hermetic cache hits).
     pub skip: Vec<String>,
+    /// v0.4-rc2 A3: tests and properties not to run, by identity
+    /// `(source name, test name)` ([`test_identity`]): two modules may each
+    /// have a test of the same name.
+    pub skip_ids: Vec<(String, String)>,
+    /// v0.4-rc2 A14: `itest`s, by identity. They run on the real host
+    /// (`StdHost`) instead of the hermetic one, and are never skipped.
+    pub live_ids: Vec<(String, String)>,
+    /// v0.4-rc2 F-M2: `(owner, law)` of every law with a `requires` guard. A
+    /// sample the guard rejects does not count, and a law whose guard
+    /// accepts none of the samples fails (it was never exercised).
+    pub guarded_laws: Vec<(String, String)>,
 }
 
 impl Default for TestOptions {
     fn default() -> Self {
-        TestOptions { seed: DEFAULT_SEED, samples: DEFAULT_SAMPLES, filter: None, exact: false, repl_replay: false, file: None, prop_param_names: Vec::new(), max_shrinks: 2000, skip: Vec::new() }
+        TestOptions {
+            seed: DEFAULT_SEED,
+            samples: DEFAULT_SAMPLES,
+            filter: None,
+            exact: false,
+            repl_replay: false,
+            file: None,
+            prop_param_names: Vec::new(),
+            max_shrinks: 2000,
+            skip: Vec::new(),
+            skip_ids: Vec::new(),
+            live_ids: Vec::new(),
+            guarded_laws: Vec::new(),
+        }
     }
+}
+
+/// A test's identity across modules: the name of the source it was lowered
+/// from (its module) and its name.
+pub fn test_identity(program: &Program, source: u32, name: &str) -> (String, String) {
+    (program.sources.get(source as usize).cloned().unwrap_or_default(), name.to_string())
+}
+
+/// The trap message a rejected `requires` guard raises in a law property
+/// marked by [`mark_requires_guards`].
+const REQUIRES_REJECTED: &str = "ker:requires-rejected";
+
+/// A copy of `program` in which the `requires` guard of every law listed in
+/// `guarded` traps with [`REQUIRES_REJECTED`] instead of passing vacuously.
+/// The guard is desugared to `if !(guard) { true } else { body }`, which
+/// lowers to a `switch` on `compare==(guard, false)` whose `true` arm
+/// returns `true`; the first such switch in the property (or a function of
+/// the same source it calls or creates) is the guard.
+fn mark_requires_guards(program: &Program, guarded: &[(String, String)]) -> Program {
+    use crate::core_ir::{Atom, BuiltinOp, CmpOp, IrExpr, IrRhs, SwitchPat};
+    fn mark(e: &mut IrExpr, source: u32, negs: &mut Vec<crate::core_ir::LocalId>) -> bool {
+        match e {
+            IrExpr::Let { var, rhs, body, .. } => {
+                if let IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args, .. } = rhs {
+                    if matches!(args.get(1), Some(Atom::Bool(false))) {
+                        negs.push(*var);
+                    }
+                }
+                if let IrRhs::Expr(inner) = rhs {
+                    if mark(inner, source, negs) {
+                        return true;
+                    }
+                }
+                mark(body, source, negs)
+            }
+            IrExpr::Switch { scrut: Atom::Local(l), arms, .. } if negs.contains(l) => {
+                for a in arms.iter_mut() {
+                    if matches!(a.pat, SwitchPat::Bool(true)) && matches!(a.body, IrExpr::Atom(Atom::Bool(true))) {
+                        a.body = IrExpr::Trap { message: REQUIRES_REJECTED.to_string(), source, span: crate::span::Span::default() };
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+    let mut p = program.clone();
+    for prop in &program.props {
+        let Some(law) = &prop.law else { continue };
+        if !guarded.iter().any(|(o, l)| *o == law.owner && *l == law.law) {
+            continue;
+        }
+        // The property itself, then the functions of its source it calls or
+        // creates (an effect law observes its side inside a handler).
+        let mut todo = vec![prop.func];
+        let mut seen = HashSet::new();
+        while let Some(f) = todo.pop() {
+            if !seen.insert(f) {
+                continue;
+            }
+            let func = &mut p.functions[f.index()];
+            let source = func.source;
+            if mark(&mut func.body, source, &mut Vec::new()) {
+                break;
+            }
+            let mut refs = Vec::new();
+            collect_closures(&p.functions[f.index()].body, &mut refs);
+            todo.extend(refs.into_iter().filter(|g| p.functions.get(g.index()).is_some_and(|gf| gf.source == source)));
+        }
+    }
+    p
+}
+
+fn collect_closures(e: &crate::core_ir::IrExpr, out: &mut Vec<FnId>) {
+    use crate::core_ir::{IrExpr, IrRhs};
+    match e {
+        IrExpr::Let { rhs, body, .. } => {
+            match rhs {
+                IrRhs::MakeClosure { func, .. } | IrRhs::CallDirect { func, .. } => out.push(*func),
+                IrRhs::Handle(h) => {
+                    out.push(h.body.func);
+                    out.extend(h.clauses.iter().map(|c| c.handler.func));
+                }
+                IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => collect_closures(inner, out),
+                _ => {}
+            }
+            collect_closures(body, out);
+        }
+        IrExpr::Switch { arms, default, .. } => {
+            arms.iter().for_each(|a| collect_closures(&a.body, out));
+            if let Some(d) = default {
+                collect_closures(d, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `(owner, law)` of every law with a `requires` guard in a checked program
+/// (for [`TestOptions::guarded_laws`]).
+pub fn guarded_laws(c: &crate::driver::Checked) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for m in &c.resolved.modules {
+        for item in &m.ast.items {
+            let (owner, laws) = match &item.kind {
+                crate::ast::ItemKind::Trait(t) => (&t.name, &t.laws),
+                crate::ast::ItemKind::Effect(e) => (&e.name, &e.laws),
+                _ => continue,
+            };
+            for l in laws.iter().filter(|l| l.requires.is_some()) {
+                out.push((owner.clone(), l.name.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Identities ([`test_identity`]) of the `itest`s of a checked and lowered
+/// program (for [`TestOptions::live_ids`]).
+pub fn itest_ids(c: &crate::driver::Checked, program: &Program) -> Vec<(String, String)> {
+    let mut live = HashSet::new();
+    for m in &c.resolved.modules {
+        let src = c.sources.get(m.source).name.clone();
+        for item in &m.ast.items {
+            if let crate::ast::ItemKind::Test(t) = &item.kind {
+                if t.itest {
+                    live.insert((src.clone(), t.name.clone()));
+                }
+            }
+        }
+    }
+    program.tests.iter().map(|t| test_identity(program, t.source, &t.name)).filter(|id| live.contains(id)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +292,8 @@ fn shell_quote(s: &str) -> String {
 
 /// Run every `test` and `prop` of `program` hermetically.
 pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
+    let marked = if opts.guarded_laws.is_empty() { None } else { Some(mark_requires_guards(program, &opts.guarded_laws)) };
+    let program = marked.as_ref().unwrap_or(program);
     on_big_stack(move || {
         let moves = Moves::build(program);
         let mut host = CaptureHost::new();
@@ -144,16 +303,34 @@ pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
             report.setup_error = Some(e);
             return report;
         }
-        let wanted = |name: &str| !opts.skip.iter().any(|s| s == name) && opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true);
+        let live = |source: u32, name: &str| opts.live_ids.contains(&test_identity(program, source, name));
+        let wanted = |source: u32, name: &str| {
+            let skipped = !live(source, name) && (opts.skip.iter().any(|s| s == name) || opts.skip_ids.contains(&test_identity(program, source, name)));
+            !skipped && opts.filter.as_ref().map(|f| if opts.exact { name == f } else { name.contains(f.as_str()) }).unwrap_or(true)
+        };
+        // `itest`s run on the real host, in a machine of their own; their stdout
+        // goes to stderr so the report (or `--json` document) stays parseable.
+        let mut std_host = crate::host::StdHost::for_tests();
+        let any_live = program.tests.iter().any(|t| live(t.source, &t.name) && wanted(t.source, &t.name));
+        let mut live_m: Option<Result<Machine, EvalError>> = if any_live {
+            let mut lm = Machine::new(program, &moves, &mut std_host);
+            Some(lm.init_globals().map(|()| lm))
+        } else {
+            None
+        };
         for t in &program.tests {
-            if !wanted(&t.name) {
+            if !wanted(t.source, &t.name) {
                 continue;
             }
-            let r = m.call(t.func, Vec::new());
+            let r = match live_m.as_mut() {
+                Some(Ok(lm)) if live(t.source, &t.name) => lm.call(t.func, Vec::new()),
+                Some(Err(e)) if live(t.source, &t.name) => Err(e.clone()),
+                _ => m.call(t.func, Vec::new()),
+            };
             report.outcomes.push(TestOutcome { kind: TestKind::Test, name: t.name.clone(), passed: r.is_ok(), source: t.source, span: t.span, samples_run: 0, error: r.err(), counterexample: None, law: None, law_status: None });
         }
         for (pi, p) in program.props.iter().enumerate() {
-            if !wanted(&p.name) {
+            if !wanted(p.source, &p.name) {
                 continue;
             }
             let names = opts.prop_param_names.get(pi).cloned().unwrap_or_default();
@@ -167,6 +344,8 @@ enum PropRun<'p> {
     Pass,
     False,
     Trap(EvalError),
+    /// A `requires` guard rejected the input (see [`mark_requires_guards`]).
+    Rejected,
     /// An effect law whose two sides were observably different:
     /// `(lhs, rhs, lhs_trace, rhs_trace)`.
     Unequal(Vec<Value<'p>>),
@@ -181,6 +360,7 @@ fn check_once<'p>(m: &mut Machine<'p, '_>, func: FnId, args: Vec<Value<'p>>, eff
             _ => PropRun::Unequal(parts.to_vec()),
         },
         Ok(_) => PropRun::Trap(EvalError::new(TrapCategory::Internal, "E_TRAP_INTERNAL", "property did not return a Bool")),
+        Err(e) if e.message == REQUIRES_REJECTED => PropRun::Rejected,
         Err(e) => PropRun::Trap(e.clone()),
     }
 }
@@ -195,6 +375,8 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
     let mut outcome = TestOutcome { kind, name: p.name.clone(), passed: true, source: p.source, span: p.span, samples_run: 0, error: None, counterexample: None, law: p.law.clone(), law_status };
     let names: Vec<String> = if names.len() == p.params.len() { names } else { (1..=p.params.len()).map(|i| format!("arg{}", i)).collect() };
     let inhabit = Inhabit::new(prog);
+    let guarded = p.law.as_ref().is_some_and(|l| opts.guarded_laws.iter().any(|(o, n)| *o == l.owner && *n == l.law));
+    let mut accepted = 0u32;
     for i in 0..samples {
         let size = ((i as u64 * 31) / samples as u64).min(30) as u32;
         let mut gen = Gen { prog, rng: &mut rng, depth: 0, inhabit: &inhabit };
@@ -209,6 +391,10 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
         };
         outcome.samples_run = i + 1;
         let first = check_once(m, p.func, args.clone(), effect_law);
+        if matches!(first, PropRun::Rejected) {
+            continue;
+        }
+        accepted += 1;
         if matches!(first, PropRun::Pass) {
             continue;
         }
@@ -228,7 +414,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
                     let mut trial = cur.clone();
                     trial[j] = cand;
                     let r = check_once(m, p.func, trial.clone(), effect_law);
-                    if !matches!(r, PropRun::Pass) {
+                    if !matches!(r, PropRun::Pass | PropRun::Rejected) {
                         cur = trial;
                         failure = r;
                         steps += 1;
@@ -243,7 +429,7 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
             PropRun::False => "returned false".to_string(),
             PropRun::Unequal(parts) => effect_law_failure(prog, p.law.as_ref(), parts),
             PropRun::Trap(e) => format!("trapped: {} [{}]", e.message, e.category),
-            PropRun::Pass => String::new(),
+            PropRun::Pass | PropRun::Rejected => String::new(),
         };
         let replay = replay_command(opts, &p.name);
         outcome.passed = false;
@@ -262,6 +448,10 @@ fn run_prop<'p>(m: &mut Machine<'p, '_>, p: &'p PropDef, opts: &TestOptions, nam
             replay_cmd: replay,
         });
         return outcome;
+    }
+    if guarded && accepted == 0 {
+        outcome.passed = false;
+        outcome.error = Some(EvalError { category: TrapCategory::Internal, code: "E_PROP_VACUOUS".into(), message: format!("the `requires` guard rejected all {} samples, so the law was never exercised (vacuous)", samples), source: Some(p.source), span: Some(p.span), is_unhandled_throw: false });
     }
     outcome
 }
@@ -917,7 +1107,7 @@ impl TestReport {
         Json::obj()
             .with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker test")
-            .with("tool_version", env!("CARGO_PKG_VERSION"))
+            .with("tool_version", crate::pkg::TOOL_VERSION)
             .with("file", self.file.clone())
             .with("seed", seed_json(self.seed))
             .with("samples", self.samples)

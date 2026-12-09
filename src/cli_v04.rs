@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::{exit_ok, header, Opts, RunDir, VERSION};
+use super::{exit_ok, header, Opts, RunDir};
+use crate::driver::CheckOptions;
+use crate::pkg::kiface::CheckMode;
 use crate::driver::Checked;
 use crate::ide::docgen::{self, DocModule, DocTest, DocTestMode, DocTestStatus};
 use crate::json::Json;
@@ -71,6 +73,40 @@ fn pkg_err(err: &mut dyn Write, e: &PkgError) -> i32 {
     }
 }
 
+/// F-M4: the protocol-2 JSON envelope of a package-level failure (a
+/// manifest, lock, caps, trust or build error before any source report).
+fn pkg_err_json(tool: &str, root: &Path, e: &PkgError) -> Json {
+    let mut diag = Json::obj().with("code", e.code).with("severity", "error").with("message", e.message.as_str());
+    if let Some(f) = &e.file {
+        diag = diag.with("file", f.as_str()).with("line", e.line).with("col", e.col);
+    }
+    let mut doc = Json::obj()
+        .with("schema_version", 1i64)
+        .with("protocol", crate::json::PROTOCOL_VERSION)
+        .with("tool", tool)
+        .with("tool_version", crate::pkg::TOOL_VERSION)
+        .with("package_dir", root.display().to_string())
+        .with("ok", false)
+        .with("phase", "package")
+        .with("code", e.code)
+        .with("error", e.message.as_str())
+        .with("error_count", 1i64)
+        .with("diagnostics", Json::Array(vec![diag]));
+    if tool == "ker test" {
+        doc = doc.with("passed", 0i64).with("failed", 0i64).with("setup_error", Json::Null).with("tests", Json::Array(Vec::new()));
+    }
+    doc
+}
+
+/// Report a package-level failure: the JSON envelope on stdout under
+/// `--json`, and the rendered error on stderr.
+fn pkg_fail(opts: &Opts, tool: &str, root: &Path, e: &PkgError, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if opts.has("--json") {
+        let _ = writeln!(out, "{}", pkg_err_json(tool, root, e).to_pretty());
+    }
+    pkg_err(err, e)
+}
+
 fn pkg_header(tool: &str, c: &Checked, scope: &PackageScope) -> Json {
     header(tool, c).with("package", scope.name.as_str())
 }
@@ -78,23 +114,50 @@ fn pkg_header(tool: &str, c: &Checked, scope: &PackageScope) -> Json {
 /// Commands that take a package directory.
 pub(super) const PACKAGE_COMMANDS: &[&str] = &["check", "build", "run", "test", "hash", "graph", "iface", "query", "audit"];
 
+/// A8/F-L7: the root package's check profile for `cmd`, as in single-file
+/// mode: `check` takes `--strict` and `--release`, `build` `--release`, and
+/// every command `--contracts`.
+fn package_mode(cmd: &str, opts: &Opts, err: &mut dyn Write) -> Result<CheckMode, i32> {
+    let verify_proved = super::contracts_verify_proved(opts, err)?;
+    let copts = CheckOptions {
+        release: matches!(cmd, "check" | "build") && opts.has("--release"),
+        strict: cmd == "check" && opts.has("--strict"),
+        contracts_verify_proved: verify_proved,
+        shared_exports: false,
+    };
+    Ok(CheckMode { include_tests: cmd == "test", opts: copts })
+}
+
 /// Run `cmd` on the package at `root`.
 pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let tool = format!("ker {}", cmd);
     let mut coord = BuildCoordinator::new(&target_dir(opts, root));
+    coord.root_mode = match package_mode(cmd, opts, err) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    // A16/F-H3: `ker test` loads `tests/**` and the dev-dependencies.
+    coord.resolve.include_dev = cmd == "test";
     if cmd == "build" || (cmd == "run" && super::wants_native(opts)) {
         return native_package(cmd, opts, root, &mut coord, out, err);
     }
     let (wb, mut c, scope) = match coord.check_root(root) {
         Ok(x) => x,
-        Err(e) => return pkg_err(err, &e),
+        Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
     };
     let json = opts.has("--json");
+    let not_ok = |c: &Checked, out: &mut dyn Write, err: &mut dyn Write| {
+        if json {
+            let _ = writeln!(out, "{}", c.report_json().with("tool", tool.as_str()).with("tool_version", crate::pkg::TOOL_VERSION).with("package", scope.name.as_str()).to_pretty());
+        }
+        let _ = write!(err, "{}", c.render());
+        1
+    };
     match cmd {
         "check" => super::report_check(&mut c, opts, out),
         "hash" => {
             if !c.ok() {
-                let _ = write!(err, "{}", c.render());
-                return 1;
+                return not_ok(&c, out, err);
             }
             let rep = hash_package(&c, &scope);
             if json {
@@ -114,8 +177,7 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
         }
         "iface" => {
             if !c.ok() {
-                let _ = write!(err, "{}", c.render());
-                return 1;
+                return not_ok(&c, out, err);
             }
             let edition = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.edition.clone()).unwrap_or_else(|| crate::pkg::EDITION.to_string());
             let k = extract_kiface(&c, &scope, &edition);
@@ -131,7 +193,7 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
         "audit" => {
             let a = crate::tools::audit(&c);
             if json {
-                let _ = writeln!(out, "{}", a.to_json().with("package", scope.name.as_str()).to_pretty());
+                let _ = writeln!(out, "{}", a.to_json().with("tool_version", crate::pkg::TOOL_VERSION).with("package", scope.name.as_str()).to_pretty());
             } else {
                 let _ = write!(out, "{}", a.render());
             }
@@ -147,8 +209,17 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());
                 return 1;
             }
-            match crate::lower::lower_program_with(&c, false, false) {
-                Ok(p) => super::cmd_run(&c, &p, opts, err),
+            let policy = match crate::pkg::scope::ScopePolicy::for_graph(&wb.graph) {
+                Ok(p) => p,
+                Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
+            };
+            match crate::lower::lower_program_with(&c, c.opts.release, c.opts.contracts_verify_proved) {
+                Ok(mut p) => {
+                    // A4/F-B3: confine each dependency's file operations to
+                    // its ker.caps directories.
+                    crate::pkg::scope::instrument(&mut p, &policy);
+                    super::cmd_run(&c, &p, opts, err)
+                }
                 Err(diags) => {
                     for d in diags {
                         let _ = writeln!(err, "{}", d.render(&c.sources));
@@ -157,7 +228,7 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 }
             }
         }
-        "test" => package_test(opts, root, &c, &scope, out, err),
+        "test" => package_test(opts, root, &wb, &c, &scope, out, err),
         _ => super::usage(err),
     }
 }
@@ -223,13 +294,7 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
     let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats: opts.has("--stats"), keep_c: opts.has("--keep-c"), ..NativeOptions::default() };
     let nb = match coord.build_native(root, &nopts) {
         Ok(nb) => nb,
-        Err(e) => {
-            if opts.has("--json") {
-                let doc = Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", "ker build").with("tool_version", VERSION).with("ok", false).with("code", e.code).with("error", e.message.as_str());
-                let _ = writeln!(out, "{}", doc.to_pretty());
-            }
-            return pkg_err(err, &e);
-        }
+        Err(e) => return pkg_fail(opts, &format!("ker {}", cmd), root, &e, out, err),
     };
     if cmd == "run" {
         let Some(bin) = &nb.binary else {
@@ -256,7 +321,7 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
             .with("schema_version", 1i64)
             .with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker build")
-            .with("tool_version", VERSION)
+            .with("tool_version", crate::pkg::TOOL_VERSION)
             .with("package", nb.workspace.graph.root.as_str())
             .with("ok", true)
             .with("profile", nb.profile.as_str())
@@ -291,14 +356,23 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
 /// Tier 1 (`ast_def_hash`) of every user definition it reaches. Tier 3
 /// alone tracks what *compiling* a definition consumes, so a callee's body
 /// edit that keeps its ABI would leave it unchanged; a test's result depends
-/// on that body, so every reachable body is part of the key. Standard
+/// on that body, so every reachable body is part of the key. Reachability
+/// follows the dispatch graph (A2/F-B4: a trait method call reaches the impl
+/// method it resolves to), and every user `impl` body is included, since
+/// implicit dispatch (`==`, `show`, interpolation) leaves no edge. Standard
 /// library definitions are covered by `compiler_build_id`.
 fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolve::DefId) -> String {
     let r = &c.resolved;
+    let g = r.graph_with_dispatch();
     let mut seen = std::collections::BTreeSet::new();
     let mut work = vec![test];
+    for d in &r.defs {
+        if !d.is_std && matches!(d.kind, DefKind::Impl | DefKind::ImplMethod) && seen.insert(d.id) {
+            work.push(d.id);
+        }
+    }
     while let Some(d) = work.pop() {
-        for &dep in r.graph.deps(d) {
+        for &dep in g.deps(d) {
             if !r.def(dep).is_std && seen.insert(dep) {
                 work.push(dep);
             }
@@ -306,14 +380,18 @@ fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolv
     }
     let mut parts: Vec<(String, String)> = seen.iter().map(|d| (format!("{}:{}", r.def(*d).kind.as_str(), r.def(*d).qualified), engine.ast_def_hash(*d))).collect();
     parts.sort();
-    let mut text = format!("ker-test-behaviour v1\n{}\n", engine.semantic_dep_hash(test));
+    let mut text = format!("ker-test-behaviour v2\n{}\n", engine.semantic_dep_hash(test));
     for (k, h) in parts {
         text.push_str(&format!("{}={}\n", k, h));
     }
     format!("sha256:{}", crate::sha256::sha256_hex(text.as_bytes()))
 }
 
-fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// `ker test` on a package: its tests and properties under `src/**` and
+/// `tests/**`, each identified by `(module source, name)` (A3), with passing
+/// hermetic results cached (section 2.3). `itest`s run on the real host
+/// under the root's `ker.caps` and are never cached or skipped (A14).
+fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let json = opts.has("--json");
     if !c.ok() {
         if json {
@@ -323,7 +401,7 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         }
         return 1;
     }
-    let p = match crate::lower::lower_program_with(c, false, false) {
+    let mut p = match crate::lower::lower_program_with(c, c.opts.release, c.opts.contracts_verify_proved) {
         Ok(p) => p,
         Err(diags) => {
             if json {
@@ -340,40 +418,44 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         Ok(n) => n,
         Err(code) => return code,
     };
-    // Unique test and property names of the package with their Tier 3 hash,
-    // and which tests are live host integration tests (`itest`).
+    if let Some(code) = super::test_hole_gate(c, &p, &root.display().to_string(), json, out, err) {
+        return code;
+    }
+    let policy = match crate::pkg::scope::ScopePolicy::for_graph(&wb.graph) {
+        Ok(p) => p,
+        Err(e) => return pkg_fail(opts, "ker test", root, &e, out, err),
+    };
+    crate::pkg::scope::instrument(&mut p, &policy);
+    let live = crate::eval::itest_ids(c, &p);
+    let contract_mode = if c.opts.contracts_verify_proved { "verify-proved" } else { "default" };
+    let profile = if c.opts.release { "release" } else { "debug" };
+    // The package's tests and properties by identity, with their cache key.
+    // An identity two definitions share (cannot happen for checked code) is
+    // never cached.
     let mut engine = HashEngine::new(c);
-    let mut keys: BTreeMap<String, (HermeticTestKey, bool)> = BTreeMap::new();
-    let mut dup: Vec<String> = Vec::new();
-    let itests: Vec<String> = scope
-        .modules
-        .iter()
-        .flat_map(|m| c.resolved.modules[*m].ast.items.iter())
-        .filter_map(|i| match &i.kind {
-            crate::ast::ItemKind::Test(t) if t.itest => Some(t.name.clone()),
-            _ => None,
-        })
-        .collect();
-    let defs: Vec<_> = c.resolved.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Test | DefKind::Prop) && scope.modules.contains(&d.module)).map(|d| (d.id, d.name.clone(), d.kind)).collect();
-    for (id, name, kind) in defs {
-        let is_itest = kind == DefKind::Test && itests.contains(&name);
+    let mut keys: BTreeMap<(String, String), (HermeticTestKey, bool)> = BTreeMap::new();
+    let mut dup: Vec<(String, String)> = Vec::new();
+    let defs: Vec<_> = c.resolved.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Test | DefKind::Prop) && scope.modules.contains(&d.module)).map(|d| (d.id, d.source, d.name.clone(), d.kind)).collect();
+    for (id, source, name, kind) in defs {
+        let ident = (c.sources.get(source).name.clone(), name);
+        let is_itest = kind == DefKind::Test && live.contains(&ident);
         let key = HermeticTestKey {
             semantic_dep_hash: test_behaviour_hash(&mut engine, c, id),
-            compiler_build_id: crate::pkg::COMPILER_BUILD_ID.to_string(),
-            runtime_abi_hash: format!("eval:{}", VERSION),
+            compiler_build_id: crate::pkg::compiler_build_id().to_string(),
+            runtime_abi_hash: format!("eval:{}:{}", crate::pkg::TOOL_VERSION, crate::pkg::compiler_build_id()),
             target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
             backend: "eval".to_string(),
-            profile_opt_level: "debug".to_string(),
+            profile_opt_level: profile.to_string(),
             cc_id_and_flags_incl_sanitizers: "none".to_string(),
-            contract_mode: "default".to_string(),
+            contract_mode: contract_mode.to_string(),
             foreign_lib_digests: Vec::new(),
             fixture_digests: Vec::new(),
             seed,
             samples,
             is_itest,
         };
-        if keys.insert(name.clone(), (key, is_itest)).is_some() {
-            dup.push(name);
+        if keys.insert(ident.clone(), (key, is_itest)).is_some() {
+            dup.push(ident);
         }
     }
     for d in dup {
@@ -398,15 +480,15 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         Some(f) if exact => n == f,
         Some(f) => n.contains(f),
     };
-    let mut hits: Vec<(String, String)> = Vec::new();
+    let mut hits: Vec<((String, String), String)> = Vec::new();
     if let Some(tc) = cache.as_mut() {
-        for (name, (key, itest)) in &keys {
-            if *itest || !selected(name) {
+        for (ident, (key, itest)) in &keys {
+            if *itest || !selected(&ident.1) {
                 continue;
             }
             if let Ok(Some(r)) = tc.lookup(key) {
                 if r.passed {
-                    hits.push((name.clone(), r.summary));
+                    hits.push((ident.clone(), r.summary));
                 }
             }
         }
@@ -418,16 +500,22 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         exact,
         file: Some(root.display().to_string()),
         prop_param_names: crate::eval::prop_param_names(c),
-        skip: hits.iter().map(|(n, _)| n.clone()).collect(),
+        skip_ids: hits.iter().map(|(n, _)| n.clone()).collect(),
+        live_ids: live.clone(),
+        guarded_laws: crate::eval::guarded_laws(c),
         ..crate::eval::TestOptions::default()
     };
     let report = crate::eval::run_tests(&p, &topts);
     let mut stored = 0usize;
     let mut itest_ran = 0usize;
     for o in &report.outcomes {
-        match keys.get(&o.name) {
-            Some((_, true)) => itest_ran += 1,
-            Some((key, false)) if o.passed => {
+        let ident = crate::eval::test_identity(&p, o.source, &o.name);
+        if live.contains(&ident) {
+            itest_ran += 1;
+            continue;
+        }
+        if let Some((key, false)) = keys.get(&ident) {
+            if o.passed {
                 if let Some(tc) = cache.as_mut() {
                     let summary = if o.samples_run > 0 { format!("ok: {} samples", o.samples_run) } else { "ok".to_string() };
                     if tc.store(key, &crate::pkg::cache::CachedTestResult { passed: true, summary }).unwrap_or(false) {
@@ -435,13 +523,12 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
                     }
                 }
             }
-            _ => {}
         }
     }
     let ran = report.outcomes.len();
     let failed = report.failed();
     if json {
-        let cached: Vec<Json> = hits.iter().map(|(n, s)| Json::obj().with("name", n.as_str()).with("status", "cached").with("summary", s.as_str())).collect();
+        let cached: Vec<Json> = hits.iter().map(|((m, n), s)| Json::obj().with("name", n.as_str()).with("module", m.as_str()).with("status", "cached").with("summary", s.as_str())).collect();
         let doc = report
             .to_json(&p.sources, Some(&c.sources))
             .with("package", scope.name.as_str())
@@ -456,7 +543,7 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         let body = rendered.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
         let body = body.rfind("\nresult: ").map(|i| &body[..i]).unwrap_or(body);
         let _ = writeln!(out, "running {} test(s) from package {} (seed {}, {} samples per prop; {} cached)", ran + hits.len(), scope.name, seed, samples, hits.len());
-        for (n, s) in &hits {
+        for ((_, n), s) in &hits {
             let _ = writeln!(out, "  ok    test {:?} (cached: {})", n, s);
         }
         let _ = writeln!(out, "{}", body.trim_end_matches('\n'));
@@ -467,7 +554,7 @@ fn package_test(opts: &Opts, root: &Path, c: &Checked, scope: &PackageScope, out
         }
         let _ = writeln!(out, "result: {} passed ({} cached), {} failed", report.passed() + hits.len(), hits.len(), failed);
     }
-    if failed == 0 {
+    if failed == 0 && report.setup_error.is_none() {
         0
     } else {
         1
@@ -548,7 +635,10 @@ pub fn markdown_doctests(file: &str, text: &str) -> Vec<DocTest> {
     out
 }
 
-fn doc_modules(path: &str, err: &mut dyn Write) -> Result<Vec<DocModule>, i32> {
+/// The documented modules at `path` and the module loader their doctests
+/// compile against (A18): the package's own modules and its dependencies'
+/// `.kiface` templates, or the file's directory.
+fn doc_modules(path: &str, err: &mut dyn Write) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleLoader<'static>>), i32> {
     let p = Path::new(path);
     if p.extension().and_then(|e| e.to_str()) == Some("md") {
         let text = std::fs::read_to_string(p).map_err(|e| {
@@ -556,13 +646,21 @@ fn doc_modules(path: &str, err: &mut dyn Write) -> Result<Vec<DocModule>, i32> {
             2
         })?;
         let summary = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().to_string();
-        return Ok(vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }]);
+        let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        return Ok((vec![DocModule { name: path.to_string(), summary, items: Vec::new(), doctests: markdown_doctests(path, &text) }], Box::new(crate::driver::dir_loader(base))));
     }
-    let (c, modules): (Checked, Option<std::collections::BTreeSet<usize>>) = match package_root(Some(path)) {
+    type Loader = Box<crate::driver::ModuleLoader<'static>>;
+    let (c, modules, loader): (Checked, Option<std::collections::BTreeSet<usize>>, Loader) = match package_root(Some(path)) {
         Some(root) => {
             let mut coord = BuildCoordinator::new(&root.join("target"));
-            match coord.check_root(&root) {
-                Ok((_, c, scope)) => (c, Some(scope.modules)),
+            let checked = coord.check_root(&root).and_then(|(wb, c, scope)| {
+                let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+                let deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
+                let loader = crate::pkg::kiface::package_loader(&wb.graph.packages[&wb.graph.root], &deps)?;
+                Ok((c, Some(scope.modules), loader))
+            });
+            match checked {
+                Ok(x) => x,
                 Err(e) => return Err(pkg_err(err, &e)),
             }
         }
@@ -571,7 +669,7 @@ fn doc_modules(path: &str, err: &mut dyn Write) -> Result<Vec<DocModule>, i32> {
                 return Err(code);
             }
             match crate::driver::load_path(p).map(crate::driver::check) {
-                Ok(c) => (c, None),
+                Ok(c) => (c, None, Box::new(crate::driver::dir_loader(p.parent().map(Path::to_path_buf).unwrap_or_default())) as Loader),
                 Err(e) => {
                     let _ = writeln!(err, "error: {}", crate::diag::escape_controls(&e));
                     return Err(2);
@@ -583,20 +681,21 @@ fn doc_modules(path: &str, err: &mut dyn Write) -> Result<Vec<DocModule>, i32> {
         let _ = write!(err, "{}", c.render());
         return Err(1);
     }
-    Ok(match modules {
+    let mods = match modules {
         Some(ms) => ms.iter().map(|m| docgen::extract_module(&c, *m)).collect(),
         None => docgen::extract_docs(&c),
-    })
+    };
+    Ok((mods, loader))
 }
 
 pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let path = opts.file(0).unwrap_or(".");
-    let mods = match doc_modules(path, err) {
+    let (mods, loader) = match doc_modules(path, err) {
         Ok(m) => m,
         Err(code) => return code,
     };
     if opts.has("--test") {
-        return doc_test(&mods, opts.has("--json"), out);
+        return doc_test(&mods, &*loader, opts.has("--json"), out);
     }
     let format = opts.value("--format").unwrap_or("md");
     if format != "md" && format != "html" {
@@ -632,10 +731,10 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
     0
 }
 
-fn doc_test(mods: &[DocModule], json: bool, out: &mut dyn Write) -> i32 {
+fn doc_test(mods: &[DocModule], loader: &crate::driver::ModuleLoader<'_>, json: bool, out: &mut dyn Write) -> i32 {
     let mut results = Vec::new();
     for m in mods {
-        results.extend(docgen::run_doctests(m));
+        results.extend(docgen::run_doctests_with(m, loader));
     }
     let count = |s: DocTestStatus| results.iter().filter(|r| r.status == s).count();
     let (pass, fail, skip) = (count(DocTestStatus::Pass), count(DocTestStatus::Fail), count(DocTestStatus::Skipped));
@@ -655,7 +754,7 @@ fn doc_test(mods: &[DocModule], json: bool, out: &mut dyn Write) -> i32 {
             .with("schema_version", 1i64)
             .with("protocol", crate::json::PROTOCOL_VERSION)
             .with("tool", "ker doc --test")
-            .with("tool_version", VERSION)
+            .with("tool_version", crate::pkg::TOOL_VERSION)
             .with("ok", fail == 0)
             .with("passed", pass)
             .with("failed", fail)

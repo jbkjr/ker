@@ -44,7 +44,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> P
             return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; package trees must contain only regular files", path.display())));
         }
         if meta.is_dir() {
-            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+            // Build output is skipped only at the package root: a
+            // `src/target/` directory holds modules the loader reads, so it
+            // is part of the package's content (audit A5 / F-B1).
+            if name.starts_with('.') || (dir == root && SKIP_DIRS.contains(&name.as_str())) {
                 continue;
             }
             collect_files(root, &path, out)?;
@@ -345,7 +348,19 @@ impl<'o> Resolver<'o> {
                         }
                     }
                 }
-                let (_, dir) = best.ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("no version of `{}` matching {} in registry {}", dep.name, req, reg_dir.display())))?;
+                let (dir_version, dir) = best.ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("no version of `{}` matching {} in registry {}", dep.name, req, reg_dir.display())))?;
+                // The directory name selected the version; the manifest
+                // inside must agree on both name and version (audit A11).
+                let m = load_manifest(&dir)?;
+                if m.name != dep.name {
+                    return Err(PkgError::new("E_DEP_NAME_MISMATCH", format!("registry entry {} for `{}` declares package name `{}`", dir.display(), dep.name, m.name)));
+                }
+                if m.version != dir_version || !req.matches(&m.version) {
+                    return Err(PkgError::new(
+                        "E_DEP_VERSION_MISMATCH",
+                        format!("registry entry {} for `{}` declares version {} (directory {}, requirement {})", dir.display(), dep.name, m.version, dir_version, req),
+                    ));
+                }
                 Ok((canonical(&dir)?, LockSource::Registry(relative_path(&self.root_dir, &reg_dir))))
             }
             DepSource::Git { url, reference } => {
@@ -460,8 +475,12 @@ impl DepGraph {
                 ));
             }
         }
+        // A lock written with the root's `[dev-dependencies]` also pins
+        // them; a build that leaves them out does not make it stale.
+        let dev: BTreeSet<&str> = self.packages.get(&self.root).map(|r| r.manifest.dev_dependencies.keys().map(String::as_str).collect()).unwrap_or_default();
+        let dev_closure: BTreeSet<String> = lock_closure(lock, dev.iter().copied());
         for name in lock.packages.keys() {
-            if !self.packages.contains_key(name) {
+            if !self.packages.contains_key(name) && !dev_closure.contains(name) {
                 return Err(PkgError::new("E_LOCK_STALE", format!("ker.lock pins `{}`, which the workspace no longer uses", name)));
             }
         }
@@ -497,6 +516,20 @@ impl DepGraph {
             .with("packages", Json::Array(packages))
             .with("edges", Json::Array(edges))
     }
+}
+
+/// `start` and everything the lock says they depend on.
+fn lock_closure<'a>(lock: &Lockfile, start: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut work: Vec<String> = start.map(str::to_string).collect();
+    while let Some(n) = work.pop() {
+        if seen.insert(n.clone()) {
+            if let Some(p) = lock.get(&n) {
+                work.extend(p.dependencies.iter().cloned());
+            }
+        }
+    }
+    seen
 }
 
 #[cfg(test)]

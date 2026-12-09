@@ -1073,7 +1073,14 @@ impl<'r> Infer<'r> {
             }
             DefKind::Test => {
                 let ItemKind::Test(t) = &r.item(d).kind else { return };
-                self.ambient = Ty::row(vec![(DIVERGE.into(), vec![])], Ty::RowEmpty);
+                let mut labels: Vec<(String, Vec<Ty>)> = vec![(DIVERGE.into(), vec![])];
+                if t.itest {
+                    // v0.4-rc2 A14: an `itest` is a live integration test. It
+                    // runs on the real host (under the root's `ker.caps`), is
+                    // never cached, and may use the host effects.
+                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats"].iter().map(|l| (l.to_string(), vec![])));
+                }
+                self.ambient = Ty::row(labels, Ty::RowEmpty);
                 self.ctx.push(EffCtx::Test(t.name.clone()));
                 self.block(&t.body, None);
                 self.resolve_tail_goals();

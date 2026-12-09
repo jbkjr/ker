@@ -124,6 +124,76 @@ impl HostIoError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `ker.caps` directory scopes at run time (A4/F-B3)
+//
+// In package mode, [`crate::pkg::scope::instrument`] puts a *probe* in front
+// of every file-system operation a dependency's code performs: a host
+// `ReadFS.read_file` of `CAPS_PROBE_MAGIC pkg \1 mode \1 dirs \1 path` (dirs
+// separated by `\2`) on an effect nothing handles. The host answers with the
+// path to use: the original one when it lies under a granted directory, or
+// a denial marker (`CAPS_DENIED_PREFIX message`) that every host file
+// operation (here and in the native runtime) refuses with
+// `PermissionDenied`. The same check runs in `runtime/runtime_v2.c`.
+
+/// Prefix of a scope probe's argument.
+pub const CAPS_PROBE_MAGIC: &str = "\u{1}kercaps\u{1}";
+/// Prefix of the path a denied probe answers with (a NUL, so it can never
+/// name a real file).
+pub const CAPS_DENIED_PREFIX: &str = "\u{0}ker.caps: ";
+
+/// Answer a scope probe: `Some(path to use)` when `arg` is one, `None` for
+/// an ordinary path. A denial is also reported on standard error.
+pub fn caps_probe(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix(CAPS_PROBE_MAGIC)?;
+    let mut parts = rest.splitn(4, '\u{1}');
+    let (pkg, mode, dirs, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let dirs: Vec<&str> = dirs.split('\u{2}').filter(|d| !d.is_empty()).collect();
+    if caps_path_allowed(&dirs, path) {
+        return Some(path.to_string());
+    }
+    let shown = if dirs.is_empty() { "no directory".to_string() } else { format!("only under {}", dirs.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
+    let msg = format!("dependency `{}` may {} {} (not `{}`)", pkg, mode, shown, path.replace('\0', "\\0"));
+    eprintln!("ker.caps: denied: {}", msg);
+    Some(format!("{}{}", CAPS_DENIED_PREFIX, msg))
+}
+
+/// The error a host file operation on a denial marker returns.
+pub fn caps_denied(path: &str) -> Option<HostIoError> {
+    path.strip_prefix(CAPS_DENIED_PREFIX).map(|m| HostIoError { kind: IoKind::PermissionDenied, message: format!("ker.caps: {}", m) })
+}
+
+/// Whether `path` (relative to the working directory) resolves to one of
+/// the absolute, canonical `dirs` or beneath one. A path whose file does not
+/// exist yet is resolved through its parent directory; anything that cannot
+/// be resolved is denied.
+pub fn caps_path_allowed(dirs: &[&str], path: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    if dirs.is_empty() || path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let p = Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(d) => d.join(p),
+            Err(_) => return false,
+        }
+    };
+    let canon: PathBuf = match std::fs::canonicalize(&abs) {
+        Ok(c) => c,
+        Err(_) => {
+            let (Some(parent), Some(Component::Normal(base))) = (abs.parent(), abs.components().next_back()) else { return false };
+            match std::fs::canonicalize(parent) {
+                Ok(pc) => pc.join(base),
+                Err(_) => return false,
+            }
+        }
+    };
+    dirs.iter().any(|d| canon.starts_with(Path::new(d)))
+}
+
 /// The world outside the program: what unhandled host operations do.
 pub trait HostEnv: Send {
     fn println(&mut self, s: &str);
@@ -195,12 +265,20 @@ impl SplitMix64 {
 /// time-seeded generator. Stats lines go to stderr.
 pub struct StdHost {
     rng: SplitMix64,
+    stdout_to_stderr: bool,
 }
 
 impl StdHost {
     pub fn new() -> StdHost {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)) }
+        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false }
+    }
+
+    /// The real host with the program's stdout sent to stderr: `itest`s run
+    /// live, but the test runner owns stdout (its report, or the `--json`
+    /// document).
+    pub fn for_tests() -> StdHost {
+        StdHost { stdout_to_stderr: true, ..StdHost::new() }
     }
 }
 
@@ -213,6 +291,10 @@ impl Default for StdHost {
 impl HostEnv for StdHost {
     fn println(&mut self, s: &str) {
         use std::io::Write;
+        if self.stdout_to_stderr {
+            let _ = writeln!(std::io::stderr().lock(), "{}", s);
+            return;
+        }
         let out = std::io::stdout();
         let mut l = out.lock();
         let _ = writeln!(l, "{}", s);
@@ -220,6 +302,10 @@ impl HostEnv for StdHost {
 
     fn print(&mut self, s: &str) {
         use std::io::Write;
+        if self.stdout_to_stderr {
+            let _ = write!(std::io::stderr().lock(), "{}", s);
+            return;
+        }
         let out = std::io::stdout();
         let mut l = out.lock();
         let _ = write!(l, "{}", s);
@@ -241,10 +327,19 @@ impl HostEnv for StdHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        if let Some(p) = caps_probe(path) {
+            return Ok(p);
+        }
+        if let Some(e) = caps_denied(path) {
+            return Err(e);
+        }
         std::fs::read_to_string(path).map_err(|e| HostIoError::from_io(&e, format!("cannot read: {}", e)))
     }
 
     fn write_file(&mut self, path: &str, content: &str) -> Result<(), HostIoError> {
+        if let Some(e) = caps_denied(path) {
+            return Err(e);
+        }
         std::fs::write(path, content).map_err(|e| HostIoError::from_io(&e, format!("cannot write: {}", e)))
     }
 
@@ -331,6 +426,11 @@ impl HostEnv for CaptureHost {
     }
 
     fn read_file(&mut self, path: &str) -> Result<String, HostIoError> {
+        // Hermetic: a scope probe passes (there is no real file system to
+        // protect).
+        if let Some(rest) = path.strip_prefix(CAPS_PROBE_MAGIC) {
+            return Ok(rest.splitn(4, '\u{1}').nth(3).unwrap_or("").to_string());
+        }
         self.files.get(path).cloned().ok_or_else(|| HostIoError { kind: IoKind::NotFound, message: "no such file".into() })
     }
 

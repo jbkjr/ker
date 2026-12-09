@@ -29,21 +29,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::caps::{capability_for_effect, Capability, CapsFile, CAPS_FILE};
+use super::caps::{capabilities_for_label, Capability, CapsFile, TrustFile, CAPS_FILE, TRUST_FILE};
 use super::hash::{hash_package, HashEngine, HashReport, PackageScope, ParamMode};
 use super::lock::{resolve_workspace, DepGraph, Lockfile, ResolveOptions, ResolvedPackage, LOCK_FILE};
-use super::{digest_of, write_atomic, HashBuf, PkgError, PkgResult, COMPILER_BUILD_ID, EDITION};
+use super::scope::ScopePolicy;
+use super::{digest_of, write_atomic, HashBuf, PkgError, PkgResult, EDITION};
 use crate::ast::ItemKind;
 use crate::native::link::{build_linked_binary, compile_package_object, object_profile, LinkedReport, ObjectManifest};
 use crate::native::NativeOptions;
-use crate::driver::{self, Checked};
+use crate::driver::{self, CheckOptions, Checked};
 use crate::json::Json;
 use crate::resolve::{DefId, DefKind, STD_MODULE};
 use crate::sha256::sha256;
 use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
-pub const KIFACE_FORMAT_VERSION: u32 = 1;
+pub const KIFACE_FORMAT_VERSION: u32 = 2;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -151,10 +152,17 @@ pub struct Kiface {
     pub traits: Vec<TraitIface>,
     /// Sorted by module.
     pub templates: Vec<Template>,
+    /// Every host capability the package's checked code can exercise
+    /// (format v2): effect rows anywhere in the types of all its
+    /// definitions (private helpers, impl methods, returned closures,
+    /// default arguments) and of its data types' fields. Sorted names.
+    pub capabilities: Vec<String>,
 }
 
 struct W {
     out: Vec<u8>,
+    /// A length did not fit the format's `u32` (the encoding is invalid).
+    overflow: bool,
 }
 
 impl W {
@@ -164,15 +172,25 @@ impl W {
     fn u32(&mut self, v: u32) {
         self.out.extend_from_slice(&v.to_le_bytes());
     }
+    /// A length or count, checked against `u32` (never truncated).
+    fn len(&mut self, n: usize) {
+        match u32::try_from(n) {
+            Ok(v) => self.u32(v),
+            Err(_) => {
+                self.overflow = true;
+                self.u32(u32::MAX);
+            }
+        }
+    }
     fn bool(&mut self, b: bool) {
         self.u8(b as u8);
     }
     fn str(&mut self, s: &str) {
-        self.u32(s.len() as u32);
+        self.len(s.len());
         self.out.extend_from_slice(s.as_bytes());
     }
     fn strs(&mut self, v: &[String]) {
-        self.u32(v.len() as u32);
+        self.len(v.len());
         for s in v {
             self.str(s);
         }
@@ -188,6 +206,20 @@ struct R<'a> {
     b: &'a [u8],
     i: usize,
 }
+
+// Smallest encoded size of each record kind (all strings empty, all lists
+// empty): `R::count` rejects counts the remaining bytes cannot hold.
+const MIN_STR: usize = 4;
+const MIN_ID: usize = 3 * MIN_STR;
+const MIN_EXPORT: usize = MIN_ID + 4 * MIN_STR + 2 * 4 + 1 + 3 + 4 + 4 + 3 * MIN_STR;
+const MIN_PARAM_MODE: usize = 1;
+const MIN_ADT: usize = MIN_ID + 4 + 2 + 4;
+const MIN_CTOR: usize = 4 + MIN_STR + 4;
+const MIN_FIELD: usize = 2 * MIN_STR;
+const MIN_EFFECT: usize = MIN_ID + 1 + 4 + 4;
+const MIN_TRAIT: usize = MIN_ID + MIN_STR + 4 + 4 + 4;
+const MIN_METHOD: usize = MIN_STR + 2;
+const MIN_TEMPLATE: usize = 3 * MIN_STR;
 
 fn corrupt(msg: impl Into<String>) -> PkgError {
     PkgError::new("E_KIFACE_CORRUPT", msg)
@@ -216,13 +248,23 @@ impl<'a> R<'a> {
             x => Err(corrupt(format!("invalid boolean byte {}", x))),
         }
     }
-    fn count(&mut self) -> PkgResult<usize> {
+    /// An element count whose elements each take at least `min_size`
+    /// encoded bytes: a count the rest of the file cannot hold is corrupt,
+    /// so a forged count never drives a large allocation (audit A19).
+    fn count(&mut self, min_size: usize) -> PkgResult<usize> {
         let n = self.u32()? as usize;
-        // Every element takes at least one byte: a larger count is corrupt.
-        if n > self.b.len() - self.i {
+        let remaining = self.b.len() - self.i;
+        if n.checked_mul(min_size.max(1)).map_or(true, |need| need > remaining) {
             return Err(corrupt("element count exceeds the file size"));
         }
         Ok(n)
+    }
+    /// A vector for `n` elements (already bounded by [`Self::count`]),
+    /// reporting allocation failure instead of aborting.
+    fn vec<T>(n: usize) -> PkgResult<Vec<T>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| corrupt("cannot allocate the decoded .kiface"))?;
+        Ok(v)
     }
     fn str(&mut self) -> PkgResult<String> {
         let n = self.u32()? as usize;
@@ -230,8 +272,12 @@ impl<'a> R<'a> {
         String::from_utf8(s.to_vec()).map_err(|_| corrupt("invalid UTF-8 in .kiface"))
     }
     fn strs(&mut self) -> PkgResult<Vec<String>> {
-        let n = self.count()?;
-        (0..n).map(|_| self.str()).collect()
+        let n = self.count(MIN_STR)?;
+        let mut v = Self::vec(n)?;
+        for _ in 0..n {
+            v.push(self.str()?);
+        }
+        Ok(v)
     }
     fn id(&mut self) -> PkgResult<SymbolId> {
         Ok(SymbolId { pkg: self.str()?, module: self.str()?, def_path: self.str()? })
@@ -261,8 +307,18 @@ impl Kiface {
     }
 
     /// Canonical binary encoding.
+    ///
+    /// # Panics
+    /// When a string or list is longer than the format's `u32` lengths
+    /// allow (more than 4 GiB); [`Kiface::try_encode`] reports it instead.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = W { out: Vec::new() };
+        self.try_encode().expect("a .kiface field exceeds the format's u32 length")
+    }
+
+    /// [`Kiface::encode`], failing with `E_KIFACE_TOO_LARGE` when a length
+    /// does not fit the format's `u32` (never a truncated length).
+    pub fn try_encode(&self) -> PkgResult<Vec<u8>> {
+        let mut w = W { out: Vec::new(), overflow: false };
         w.out.extend_from_slice(KIFACE_MAGIC);
         w.u32(KIFACE_FORMAT_VERSION);
         w.str(&self.pkg_id);
@@ -270,7 +326,7 @@ impl Kiface {
         w.str(&self.compiler_build_id);
         w.str(&self.abi_iface_hash);
         w.str(&self.semantic_dep_hash);
-        w.u32(self.exports.len() as u32);
+        w.len(self.exports.len());
         for e in &self.exports {
             w.id(&e.id);
             w.str(&e.kind);
@@ -287,7 +343,7 @@ impl Kiface {
             w.bool(e.may_diverge);
             w.bool(e.is_generic);
             w.strs(&e.attrs);
-            w.u32(e.param_modes.len() as u32);
+            w.len(e.param_modes.len());
             for m in &e.param_modes {
                 w.u8(match m {
                     ParamMode::Owned => 1,
@@ -298,52 +354,56 @@ impl Kiface {
             w.str(&e.abi_iface_hash);
             w.str(&e.semantic_dep_hash);
         }
-        w.u32(self.adts.len() as u32);
+        w.len(self.adts.len());
         for a in &self.adts {
             w.id(&a.id);
             w.strs(&a.params);
             w.bool(a.opaque);
             w.bool(a.is_struct);
-            w.u32(a.ctors.len() as u32);
+            w.len(a.ctors.len());
             for c in &a.ctors {
                 w.u32(c.tag);
                 w.str(&c.name);
-                w.u32(c.fields.len() as u32);
+                w.len(c.fields.len());
                 for (n, t) in &c.fields {
                     w.str(n);
                     w.str(t);
                 }
             }
         }
-        w.u32(self.effects.len() as u32);
+        w.len(self.effects.len());
         for e in &self.effects {
             w.id(&e.id);
             w.bool(e.is_cap);
             w.strs(&e.params);
             w.strs(&e.ops);
         }
-        w.u32(self.traits.len() as u32);
+        w.len(self.traits.len());
         for t in &self.traits {
             w.id(&t.id);
             w.str(&t.param);
             w.strs(&t.supertraits);
             w.strs(&t.assoc_types);
-            w.u32(t.methods.len() as u32);
+            w.len(t.methods.len());
             for (s, total, default) in &t.methods {
                 w.str(s);
                 w.bool(*total);
                 w.bool(*default);
             }
         }
-        w.u32(self.templates.len() as u32);
+        w.len(self.templates.len());
         for t in &self.templates {
             w.str(&t.module);
             w.str(&t.source);
             w.str(&t.digest);
         }
+        w.strs(&self.capabilities);
+        if w.overflow {
+            return Err(PkgError::new("E_KIFACE_TOO_LARGE", format!("the .kiface of `{}` has a field longer than 4 GiB", self.pkg_id)));
+        }
         let sum = sha256(&w.out);
         w.out.extend_from_slice(&sum);
-        w.out
+        Ok(w.out)
     }
 
     /// Decode and validate.
@@ -368,8 +428,8 @@ impl Kiface {
         let compiler_build_id = r.str()?;
         let abi_iface_hash = r.str()?;
         let semantic_dep_hash = r.str()?;
-        let n = r.count()?;
-        let mut exports = Vec::with_capacity(n);
+        let n = r.count(MIN_EXPORT)?;
+        let mut exports = R::vec(n)?;
         for _ in 0..n {
             let id = r.id()?;
             let kind = r.str()?;
@@ -383,8 +443,8 @@ impl Kiface {
             let may_diverge = r.bool()?;
             let is_generic = r.bool()?;
             let attrs = r.strs()?;
-            let nm = r.count()?;
-            let mut param_modes = Vec::with_capacity(nm);
+            let nm = r.count(MIN_PARAM_MODE)?;
+            let mut param_modes = R::vec(nm)?;
             for _ in 0..nm {
                 param_modes.push(match r.u8()? {
                     1 => ParamMode::Owned,
@@ -414,20 +474,20 @@ impl Kiface {
                 semantic_dep_hash,
             });
         }
-        let n = r.count()?;
-        let mut adts = Vec::with_capacity(n);
+        let n = r.count(MIN_ADT)?;
+        let mut adts = R::vec(n)?;
         for _ in 0..n {
             let id = r.id()?;
             let params = r.strs()?;
             let opaque = r.bool()?;
             let is_struct = r.bool()?;
-            let nc = r.count()?;
-            let mut ctors = Vec::with_capacity(nc);
+            let nc = r.count(MIN_CTOR)?;
+            let mut ctors = R::vec(nc)?;
             for _ in 0..nc {
                 let tag = r.u32()?;
                 let name = r.str()?;
-                let nf = r.count()?;
-                let mut fields = Vec::with_capacity(nf);
+                let nf = r.count(MIN_FIELD)?;
+                let mut fields = R::vec(nf)?;
                 for _ in 0..nf {
                     fields.push((r.str()?, r.str()?));
                 }
@@ -435,34 +495,35 @@ impl Kiface {
             }
             adts.push(AdtIface { id, params, opaque, is_struct, ctors });
         }
-        let n = r.count()?;
-        let mut effects = Vec::with_capacity(n);
+        let n = r.count(MIN_EFFECT)?;
+        let mut effects = R::vec(n)?;
         for _ in 0..n {
             effects.push(EffectIface { id: r.id()?, is_cap: r.bool()?, params: r.strs()?, ops: r.strs()? });
         }
-        let n = r.count()?;
-        let mut traits = Vec::with_capacity(n);
+        let n = r.count(MIN_TRAIT)?;
+        let mut traits = R::vec(n)?;
         for _ in 0..n {
             let id = r.id()?;
             let param = r.str()?;
             let supertraits = r.strs()?;
             let assoc_types = r.strs()?;
-            let nm = r.count()?;
-            let mut methods = Vec::with_capacity(nm);
+            let nm = r.count(MIN_METHOD)?;
+            let mut methods = R::vec(nm)?;
             for _ in 0..nm {
                 methods.push((r.str()?, r.bool()?, r.bool()?));
             }
             traits.push(TraitIface { id, param, supertraits, assoc_types, methods });
         }
-        let n = r.count()?;
-        let mut templates = Vec::with_capacity(n);
+        let n = r.count(MIN_TEMPLATE)?;
+        let mut templates = R::vec(n)?;
         for _ in 0..n {
             templates.push(Template { module: r.str()?, source: r.str()?, digest: r.str()? });
         }
+        let capabilities = r.strs()?;
         if r.i != body.len() {
             return Err(corrupt("trailing bytes in .kiface"));
         }
-        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates };
+        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities };
         if k.compute_abi_hash() != k.abi_iface_hash {
             return Err(corrupt("abi_iface_hash does not match the exported symbols"));
         }
@@ -470,6 +531,9 @@ impl Kiface {
             if digest_of(t.source.as_bytes()) != t.digest {
                 return Err(corrupt(format!("template `{}` does not match its digest", t.module)));
             }
+        }
+        if let Some(c) = k.capabilities.iter().find(|c| Capability::parse(c).is_none()) {
+            return Err(corrupt(format!("unknown capability `{}`", c)));
         }
         if k.edition != EDITION {
             return Err(PkgError::new("E_KIFACE_VERSION", format!(".kiface edition `{}` is not supported (expected `{}`)", k.edition, EDITION)));
@@ -482,10 +546,14 @@ impl Kiface {
         Kiface::decode(&bytes).map_err(|e| e.in_file(&path.display().to_string()))
     }
 
-    /// The host capabilities this package's exported functions require,
-    /// from their effect rows (Ker's effect typing makes them visible).
+    /// The host capabilities this package can exercise: every capability
+    /// in an effect row anywhere in its checked code (not only the
+    /// top-level rows of exported functions; audit F-B2), plus those
+    /// exported rows.
     pub fn required_capabilities(&self) -> BTreeSet<Capability> {
-        self.exports.iter().flat_map(|e| e.effect_row.iter()).filter_map(|l| capability_for_effect(l)).collect()
+        let rows = self.exports.iter().flat_map(|e| e.effect_row.iter()).flat_map(|l| capabilities_for_label(l));
+        let all = self.capabilities.iter().filter_map(|c| Capability::parse(c));
+        rows.chain(all).collect()
     }
 
     /// `ker iface --json` (schema version 2).
@@ -554,6 +622,7 @@ impl Kiface {
             .with("effects", Json::Array(effects))
             .with("traits", Json::Array(traits))
             .with("templates", Json::Array(templates))
+            .with("capabilities", strs(&self.capabilities))
     }
 }
 
@@ -566,6 +635,75 @@ fn symbol_id(c: &Checked, pkg: &str, d: DefId) -> SymbolId {
     let module = c.resolved.modules[di.module].path.join("::");
     let def_path = di.qualified.strip_prefix(&format!("{}::", module)).unwrap_or(&di.qualified).to_string();
     SymbolId { pkg: pkg.to_string(), module, def_path }
+}
+
+/// Every host capability `scope`'s checked code can exercise (audit
+/// F-B2/F-L2): the effect labels anywhere in the types of all its
+/// definitions (private helpers, impl methods, default arguments, global
+/// constants, returned or stored closures, callback parameters), in the
+/// effect rows their bodies perform, and in its constructors' field types.
+/// Tests and properties are excluded: they run only under `ker test` of
+/// their own package.
+pub fn package_capabilities(c: &Checked, scope: &PackageScope) -> BTreeSet<Capability> {
+    fn walk(t: &Ty, out: &mut BTreeSet<Capability>) {
+        match t {
+            Ty::Fn(ps, ret, row) => {
+                for p in ps {
+                    walk(p, out);
+                }
+                walk(ret, out);
+                walk_row(row, out);
+            }
+            Ty::Con(_, args) | Ty::Tuple(args) => {
+                for a in args {
+                    walk(a, out);
+                }
+            }
+            // A record row's labels are field names: only their types count.
+            Ty::Record(row) => {
+                let (fields, _) = row.row_parts();
+                for (_, ts) in fields {
+                    for t in &ts {
+                        walk(t, out);
+                    }
+                }
+            }
+            Ty::RowExt(..) => walk_row(t, out),
+            Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::RowEmpty | Ty::Error => {}
+        }
+    }
+    fn walk_row(row: &Ty, out: &mut BTreeSet<Capability>) {
+        let (labels, _) = row.row_parts();
+        for (l, args) in labels {
+            out.extend(capabilities_for_label(&label_shown(&l)));
+            for a in &args {
+                walk(a, out);
+            }
+        }
+    }
+    let r = &c.resolved;
+    let z = |t: &Ty| c.typed.subst.zonk(t);
+    let mut out = BTreeSet::new();
+    for di in r.defs.iter().filter(|d| !d.is_std && scope.owns(d) && !matches!(d.kind, DefKind::Test | DefKind::Prop)) {
+        let d = di.id;
+        if let Some(sc) = c.typed.schemes.get(&d) {
+            walk(&z(&sc.ty), &mut out);
+        }
+        if let Some(t) = c.typed.def_types.get(&d) {
+            walk(&z(t), &mut out);
+        }
+        if let Some(row) = c.typed.fn_rows.get(&d) {
+            walk_row(&z(row), &mut out);
+        }
+        if let (DefKind::Type, Some(t)) = (di.kind, di.type_id) {
+            for cid in &r.types[t.index()].ctors {
+                if let Some(sc) = c.typed.ctor_schemes.get(cid.index()) {
+                    walk(&z(&sc.ty), &mut out);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Build the `.kiface` of `scope` from a checked program.
@@ -680,7 +818,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
     let mut k = Kiface {
         pkg_id: scope.name.clone(),
         edition: edition.to_string(),
-        compiler_build_id: COMPILER_BUILD_ID.to_string(),
+        compiler_build_id: super::compiler_build_id().to_string(),
         abi_iface_hash: String::new(),
         semantic_dep_hash: report.semantic_dep_hash.clone(),
         exports,
@@ -688,6 +826,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         effects,
         traits,
         templates,
+        capabilities: package_capabilities(c, scope).into_iter().map(|c| c.as_str().to_string()).collect(),
     };
     k.abi_iface_hash = k.compute_abi_hash();
     debug_assert_eq!(k.abi_iface_hash, report.abi_iface_hash);
@@ -858,22 +997,86 @@ impl BuildState {
     }
 }
 
-/// Every `.ker` file under `src/`, as `(module path, relative file)`.
+/// The synthetic module a binary package's entry `use`s so that every module
+/// under `src/` is loaded and checked, imported by `main` or not (audit
+/// A16 / F-H3). It holds only `use` items and is not part of the package's
+/// scope (no definitions, no template).
+pub const ALL_MODULES: &str = "ker_all_modules__";
+
+/// What a package check loads and how it checks the root package.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckMode {
+    /// Also load `tests/**/*.ker` (as `<pkg>::tests::...`), for `ker test`.
+    pub include_tests: bool,
+    /// The root package's build profile (`--strict`, `--release`,
+    /// `--contracts=verify-proved`). Dependencies always check with the
+    /// default profile: their interface does not depend on it.
+    pub opts: CheckOptions,
+}
+
+/// Every `.ker` module of a package, as `(module path, relative file)`.
 /// `src/lib.ker` is the package module itself; `src/main.ker` is the
-/// binary entry (path `[]`); `src/a/b.ker` is `<pkg>::a::b`.
-fn package_modules(pkg: &ResolvedPackage) -> PkgResult<Vec<(Vec<String>, String)>> {
-    let mut out = Vec::new();
+/// binary entry (path `[]`); `src/a/b.ker` is `<pkg>::a::b`; with
+/// `include_tests`, `tests/a.ker` is `<pkg>::tests::a`. A file whose name is
+/// not a module path (`src/My-Notes.ker`) cannot be imported and is skipped.
+fn package_modules(pkg: &ResolvedPackage, include_tests: bool) -> PkgResult<Vec<(Vec<String>, String)>> {
+    let mut out: Vec<(Vec<String>, String)> = Vec::new();
     for rel in super::lock::tree_files(&pkg.dir)? {
-        let Some(inner) = rel.strip_prefix("src/") else { continue };
-        let Some(stem) = inner.strip_suffix(".ker") else { continue };
-        let path: Vec<String> = match stem {
-            "main" => Vec::new(),
-            "lib" => vec![pkg.name.clone()],
-            s => std::iter::once(pkg.name.clone()).chain(s.split('/').map(str::to_string)).collect(),
+        let (inner, under_tests) = match (rel.strip_prefix("src/"), rel.strip_prefix("tests/")) {
+            (Some(i), _) => (i, false),
+            (None, Some(i)) if include_tests => (i, true),
+            _ => continue,
         };
+        let Some(stem) = inner.strip_suffix(".ker") else { continue };
+        let path: Vec<String> = match (under_tests, stem) {
+            (false, "main") => Vec::new(),
+            (false, "lib") => vec![pkg.name.clone()],
+            (false, s) => std::iter::once(pkg.name.clone()).chain(s.split('/').map(str::to_string)).collect(),
+            (true, s) => [pkg.name.clone(), "tests".to_string()].into_iter().chain(s.split('/').map(str::to_string)).collect(),
+        };
+        if !path.iter().all(|s| super::manifest::valid_module_segment(s)) {
+            continue;
+        }
+        if path.get(1).map(String::as_str) == Some(ALL_MODULES) {
+            return Err(PkgError::new("E_BUILD_MODULE_NAME", format!("package `{}`: `{}` is a reserved module name", pkg.name, rel)));
+        }
+        if let Some((_, other)) = out.iter().find(|(p, _)| *p == path) {
+            return Err(PkgError::new("E_BUILD_MODULE_CONFLICT", format!("package `{}`: `{}` and `{}` are both module `{}`", pkg.name, other, rel, path.join("::"))));
+        }
         out.push((path, rel));
     }
     Ok(out)
+}
+
+/// Read a package source file, refusing one that is (or lies under) a
+/// symlink or resolves outside the package directory (audit A5 / F-B1:
+/// the loader reads exactly the files the tree digest covers).
+fn read_package_file(dir: &Path, rel: &str) -> PkgResult<String> {
+    let mut cur = dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| PkgError::new("E_IO", format!("{}: {}", cur.display(), e)))?;
+        if meta.file_type().is_symlink() {
+            return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; package sources must be regular files inside the package", cur.display())));
+        }
+    }
+    let canon_dir = dir.canonicalize().map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
+    let canon = cur.canonicalize().map_err(|e| PkgError::new("E_IO", format!("{}: {}", cur.display(), e)))?;
+    if !canon.starts_with(&canon_dir) {
+        return Err(PkgError::new("E_TREE_SYMLINK", format!("{} resolves outside package directory {}", cur.display(), canon_dir.display())));
+    }
+    super::read_text(&cur, "E_IO")
+}
+
+/// The package's scope, without the synthetic [`ALL_MODULES`] module.
+fn package_scope(c: &Checked, name: &str, is_bin: bool) -> PackageScope {
+    let mut scope = PackageScope::by_prefix(c, name, is_bin);
+    let hidden: Vec<usize> = scope.modules.iter().copied().filter(|m| c.resolved.modules[*m].path.get(1).map(String::as_str) == Some(ALL_MODULES)).collect();
+    for m in hidden {
+        scope.modules.remove(&m);
+        scope.export_modules.remove(&m);
+    }
+    scope
 }
 
 /// Check one package with the real frontend. Its own modules come from its
@@ -883,50 +1086,97 @@ pub fn check_package(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> 
     check_package_with(pkg, deps, true)
 }
 
+/// The module loader a snippet compiled against package `pkg` uses (A18:
+/// `ker doc --test`): the package's own modules (`use pkg::m`) from its
+/// directory, and each dependency's modules from its `.kiface` templates.
+pub fn package_loader(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> PkgResult<Box<driver::ModuleLoader<'static>>> {
+    let files: BTreeMap<Vec<String>, String> = package_modules(pkg, false)?.into_iter().collect();
+    let (own_dir, own_name, deps) = (pkg.dir.clone(), pkg.name.clone(), deps.clone());
+    Ok(Box::new(move |path: &[String]| -> Option<(String, String)> {
+        let first = path.first()?;
+        if *first == own_name {
+            let rel = files.get(path)?;
+            return read_package_file(&own_dir, rel).ok().map(|text| (format!("pkg:{}/{}", own_name, rel), text));
+        }
+        let k = deps.get(first)?;
+        let module = path.join("::");
+        let t = k.template(&module)?;
+        Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
+    }))
+}
+
 /// [`check_package`]; with `strict = false` a package that does not
 /// typecheck is returned with its diagnostics instead of an error (what
 /// `ker check` reports).
 pub fn check_package_with(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>, strict: bool) -> PkgResult<(Checked, PackageScope)> {
-    let modules = package_modules(pkg)?;
-    if modules.is_empty() {
+    check_package_mode(pkg, deps, strict, CheckMode::default())
+}
+
+/// [`check_package_with`] under a [`CheckMode`]. Every module under `src/`
+/// is loaded and checked, whether or not the entry imports it.
+pub fn check_package_mode(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>, strict: bool, mode: CheckMode) -> PkgResult<(Checked, PackageScope)> {
+    let modules = package_modules(pkg, mode.include_tests)?;
+    if !modules.iter().any(|(_, rel)| rel.starts_with("src/")) {
         return Err(PkgError::new("E_BUILD_NO_SOURCES", format!("package `{}` has no .ker files under src/", pkg.name)));
     }
     let own_dir = pkg.dir.clone();
     let own_name = pkg.name.clone();
+    let is_bin = modules.iter().any(|(p, _)| p.is_empty());
+    // Modules other than the entry, which the entry loads through
+    // `ALL_MODULES` (binary) or `use`s directly (library).
+    let others: Vec<Vec<String>> = modules.iter().filter(|(p, _)| !p.is_empty()).map(|(p, _)| p.clone()).collect();
+    let all_modules_text: String = others.iter().map(|p| format!("use {}\n", p.join("::"))).collect();
+    let files: BTreeMap<Vec<String>, String> = modules.iter().cloned().collect();
     let deps_for_loader = deps.clone();
+    let load_error: std::rc::Rc<std::cell::RefCell<Option<PkgError>>> = std::rc::Rc::default();
+    let load_error_in = load_error.clone();
     let loader = move |path: &[String]| -> Option<(String, String)> {
         let first = path.first()?;
         if *first == own_name {
-            let rel = if path.len() == 1 { "src/lib.ker".to_string() } else { format!("src/{}.ker", path[1..].join("/")) };
-            let text = std::fs::read_to_string(own_dir.join(&rel)).ok()?;
-            return Some((format!("pkg:{}/{}", own_name, rel), text));
+            if path.len() == 2 && path[1] == ALL_MODULES {
+                return Some((format!("pkg:{}/<all modules>", own_name), all_modules_text.clone()));
+            }
+            let rel = files.get(path)?;
+            return match read_package_file(&own_dir, rel) {
+                Ok(text) => Some((format!("pkg:{}/{}", own_name, rel), text)),
+                Err(e) => {
+                    load_error_in.borrow_mut().get_or_insert(e);
+                    None
+                }
+            };
         }
         let k = deps_for_loader.get(first)?;
         let module = path.join("::");
         let t = k.template(&module)?;
         Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
     };
-    let (entry_name, entry_text, is_bin) = match modules.iter().find(|(p, _)| p.is_empty()) {
+    let (entry_name, entry_text) = match modules.iter().find(|(p, _)| p.is_empty()) {
         Some((_, rel)) => {
-            let text = super::read_text(&pkg.dir.join(rel), "E_IO")?;
-            (format!("pkg:{}/{}", pkg.name, rel), text, true)
+            let mut text = read_package_file(&pkg.dir, rel)?;
+            if !others.is_empty() {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("use {}::{}\n", pkg.name, ALL_MODULES));
+            }
+            (format!("pkg:{}/{}", pkg.name, rel), text)
         }
-        None => {
-            let uses: String = modules.iter().map(|(p, _)| format!("use {}\n", p.join("::"))).collect();
-            (format!("pkg:{}/<package>", pkg.name), uses, false)
-        }
+        None => (format!("pkg:{}/<package>", pkg.name), all_modules_text_for(&others)),
     };
-    let c = driver::check(driver::load(&entry_name, &entry_text, &loader));
+    let c = driver::check_with(driver::load(&entry_name, &entry_text, &loader), mode.opts);
+    if let Some(e) = load_error.borrow_mut().take() {
+        return Err(e);
+    }
     if !c.ok() {
         if !strict {
-            let scope = PackageScope::by_prefix(&c, &pkg.name, is_bin);
+            let scope = package_scope(&c, &pkg.name, is_bin);
             return Ok((c, scope));
         }
         return Err(check_failed(&c, &format!("package `{}`", pkg.name)));
     }
     // Only declared dependencies may be imported.
     let allowed: BTreeSet<&str> = pkg.deps.iter().map(String::as_str).collect();
-    let scope = PackageScope::by_prefix(&c, &pkg.name, is_bin);
+    let scope = package_scope(&c, &pkg.name, is_bin);
     for mi in &scope.modules {
         for item in &c.resolved.modules[*mi].ast.items {
             if let ItemKind::Use(u) = &item.kind {
@@ -938,6 +1188,10 @@ pub fn check_package_with(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>
         }
     }
     Ok((c, scope))
+}
+
+fn all_modules_text_for(paths: &[Vec<String>]) -> String {
+    paths.iter().map(|p| format!("use {}\n", p.join("::"))).collect()
 }
 
 /// The package's compiled code: every lowered function whose origin the
@@ -971,7 +1225,7 @@ fn artifact_text(c: &Checked, scope: &PackageScope, report: &HashReport) -> PkgR
         ));
     }
     lines.sort();
-    let mut text = format!("// ker artifact v1 package={} compiler={}\n// semantic_dep_hash={}\n", scope.name, COMPILER_BUILD_ID, report.semantic_dep_hash);
+    let mut text = format!("// ker artifact v1 package={} compiler={}\n// semantic_dep_hash={}\n", scope.name, super::compiler_build_id(), report.semantic_dep_hash);
     for l in lines {
         text.push_str(&l);
         text.push('\n');
@@ -983,12 +1237,15 @@ fn artifact_text(c: &Checked, scope: &PackageScope, report: &HashReport) -> PkgR
 pub struct BuildCoordinator {
     pub target_dir: PathBuf,
     pub resolve: ResolveOptions,
+    /// How the root package is checked (`ker test` loads `tests/`; the
+    /// `--strict`, `--release` and `--contracts` profile).
+    pub root_mode: CheckMode,
     stats: BTreeMap<String, BuildStats>,
 }
 
 impl BuildCoordinator {
     pub fn new(target_dir: &Path) -> BuildCoordinator {
-        BuildCoordinator { target_dir: target_dir.to_path_buf(), resolve: ResolveOptions::default(), stats: BTreeMap::new() }
+        BuildCoordinator { target_dir: target_dir.to_path_buf(), resolve: ResolveOptions::default(), root_mode: CheckMode::default(), stats: BTreeMap::new() }
     }
 
     pub fn stats(&self, name: &str) -> BuildStats {
@@ -1037,7 +1294,7 @@ impl BuildCoordinator {
 
     fn input_fingerprint(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>) -> String {
         let mut h = HashBuf::new("ker.build.input/v1");
-        h.str(COMPILER_BUILD_ID).str(&pkg.name).str(&pkg.digest).str(&pkg.manifest.edition);
+        h.str(super::compiler_build_id()).str(&pkg.name).str(&pkg.digest).str(&pkg.manifest.edition);
         h.u64(deps.len() as u64);
         for (name, k) in deps {
             h.str(name).str(&digest_of(&k.encode()));
@@ -1064,7 +1321,11 @@ impl BuildCoordinator {
         let (c, scope) = check_package(pkg, deps)?;
         let report = hash_package(&c, &scope);
         if let (Some(st), Some(k)) = (&prev, &intact) {
-            if st.semantic_dep_hash == report.semantic_dep_hash {
+            // A1: the semantic hash covers every exported shape (parameter
+            // names, defaults, laws); the capability set is checked too,
+            // since `ker.caps` enforcement reads it from the `.kiface`.
+            let caps_now: Vec<String> = package_capabilities(&c, &scope).iter().map(|c| c.as_str().to_string()).collect();
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now {
                 let new_state = BuildState { input_fingerprint: fp, ..st.clone() };
                 write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
                 self.stats.entry(name.to_string()).or_default().warm += 1;
@@ -1089,7 +1350,7 @@ impl BuildCoordinator {
         Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Rebuilt, kiface, kiface_path, artifact_path, hashes: Some(report) })
     }
 
-    fn deps_ifaces(graph: &DepGraph, name: &str, built: &BTreeMap<String, Kiface>) -> BTreeMap<String, Kiface> {
+    pub fn deps_ifaces(graph: &DepGraph, name: &str, built: &BTreeMap<String, Kiface>) -> BTreeMap<String, Kiface> {
         graph.transitive_deps(name).into_iter().filter_map(|d| built.get(&d).map(|k| (d, k.clone()))).collect()
     }
 
@@ -1099,6 +1360,20 @@ impl BuildCoordinator {
         let root = &graph.packages[&graph.root];
         let caps_path = root.dir.join(CAPS_FILE);
         let caps = if caps_path.is_file() { CapsFile::load(&root.dir)? } else { CapsFile::default() };
+        // A17/F-M5: every grant names a dependency of this workspace (a
+        // dev-dependency counts even when it is not loaded), and pins the
+        // digest `ker.lock` records for it.
+        for dep in caps.grants.keys() {
+            if !graph.packages.contains_key(dep) && !root.manifest.dev_dependencies.contains_key(dep) && *dep != graph.root {
+                return Err(PkgError::new("E_CAPS_UNKNOWN_DEP", format!("ker.caps grants `{}`, which is not a dependency of `{}`", dep, graph.root)));
+            }
+        }
+        if root.dir.join(LOCK_FILE).is_file() {
+            caps.verify_against_lock(&Lockfile::load(&root.dir)?)?;
+        }
+        if root.dir.join(TRUST_FILE).is_file() {
+            TrustFile::load(&root.dir)?;
+        }
         for name in graph.transitive_deps(&graph.root) {
             let (Some(k), Some(p)) = (built.get(&name), graph.packages.get(&name)) else { continue };
             let required = k.required_capabilities();
@@ -1166,9 +1441,43 @@ impl BuildCoordinator {
         let wb = self.build_workspace_with(root_dir, false)?;
         let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let deps = Self::deps_ifaces(&wb.graph, &wb.graph.root, &built);
-        let (c, scope) = check_package_with(&wb.graph.packages[&wb.graph.root], &deps, false)?;
+        let root = &wb.graph.packages[&wb.graph.root];
+        let (c, scope) = check_package_mode(root, &deps, false, self.root_mode)?;
+        if c.ok() {
+            verify_trust(root, &c, &scope)?;
+        }
         Ok((wb, c, scope))
     }
+}
+
+/// A17/F-M5: check `trust.ker` (when present) against the root package.
+/// Ker has no foreign-import syntax yet, so a record cannot be matched to a
+/// C symbol or library; each must name a function of the root package whose
+/// source text still has the reviewed `source_digest`.
+pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -> PkgResult<()> {
+    if !root.dir.join(TRUST_FILE).is_file() {
+        return Ok(());
+    }
+    let trust = TrustFile::load(&root.dir)?;
+    for (name, rec) in &trust.records {
+        let def = c.resolved.defs.iter().find(|d| d.kind == DefKind::Fn && d.name == *name && scope.modules.contains(&d.module));
+        let Some(def) = def else {
+            return Err(PkgError::at("E_TRUST_UNKNOWN", TRUST_FILE, rec.line, 1, format!("trust.ker records `{}`, which is not a function of package `{}`", name, root.name)));
+        };
+        let text = &c.sources.get(def.source).text;
+        let src = text.get(def.span.start..def.span.end).unwrap_or("");
+        let digest = digest_of(src.as_bytes());
+        if digest != rec.source_digest {
+            return Err(PkgError::at(
+                "E_TRUST_DIGEST_MISMATCH",
+                TRUST_FILE,
+                rec.line,
+                1,
+                format!("the source of `{}` changed since {} reviewed it: it is now {} (reviewed {})", name, rec.reviewer, digest, rec.source_digest),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -1222,28 +1531,44 @@ impl BuildCoordinator {
     /// Compile `name`'s object for `profile` unless the current one was
     /// built from the same inputs (its stamp holds the package's input
     /// fingerprint).
-    fn ensure_object(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>, opts: &NativeOptions, profile: &str) -> PkgResult<ObjectBuild> {
+    fn ensure_object(&mut self, graph: &DepGraph, name: &str, deps: &BTreeMap<String, Kiface>, opts: &NativeOptions, profile: &str, policy: &ScopePolicy) -> PkgResult<ObjectBuild> {
         let dir = self.native_dir(name, profile);
         let obj = self.object_path(name, profile);
         let man_path = dir.join(format!("{}.osyms", name));
         let stamp_path = dir.join(format!("{}.ostamp", name));
         let fp = self.read_state(name).map(|s| s.input_fingerprint).ok_or_else(|| PkgError::new("E_BUILD_STATE", format!("package `{}` has no build state", name)))?;
-        let stamp = format!("{}\n{}\n", OBJECT_STAMP_HEADER, fp);
-        if obj.is_file() && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
-            if let Some(manifest) = std::fs::read_to_string(&man_path).ok().and_then(|t| ObjectManifest::parse(&t)) {
-                return Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest, compiled: false });
+        // The stamp pins the inputs (the package's input fingerprint and the
+        // root's `ker.caps` scope policy, which the object's probes carry)
+        // and the SHA-256 of the published `.o` and `.osyms` (A12/F-M1): a
+        // corrupted or replaced output is rebuilt, never linked.
+        let inputs = format!("{}\n{}\n{}\n", OBJECT_STAMP_HEADER, fp, policy.digest());
+        if let Ok(stamp) = std::fs::read_to_string(&stamp_path) {
+            if let Some(rest) = stamp.strip_prefix(inputs.as_str()) {
+                let mut lines = rest.lines();
+                let (want_obj, want_man) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+                let obj_ok = std::fs::read(&obj).map(|b| digest_of(&b) == want_obj).unwrap_or(false);
+                let man = std::fs::read(&man_path).ok().filter(|b| digest_of(b) == want_man);
+                if obj_ok {
+                    if let Some(manifest) = man.and_then(|b| String::from_utf8(b).ok()).and_then(|t| ObjectManifest::parse(&t)) {
+                        return Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest, compiled: false });
+                    }
+                }
             }
         }
         let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
         let (c, scope) = check_package(pkg, deps)?;
         let roots = object_roots(&c, &scope);
-        let program = crate::lower::lower_program_rooted(&c, false, false, &roots).map_err(|diags| {
+        let mut program = crate::lower::lower_program_rooted(&c, false, false, &roots).map_err(|diags| {
             let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
             PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", name, msgs.join("\n")))
         })?;
+        super::scope::instrument(&mut program, policy);
         let provide: BTreeSet<String> = roots.iter().map(|d| c.resolved.def(*d).qualified.clone()).collect();
         let report = compile_package_object(&program, name, &provide, opts, &obj).map_err(native_error)?;
-        write_atomic(&man_path, report.manifest.to_text().as_bytes())?;
+        let man_text = report.manifest.to_text();
+        write_atomic(&man_path, man_text.as_bytes())?;
+        let obj_digest = digest_of(&std::fs::read(&obj).map_err(|e| PkgError::new("E_IO", format!("{}: {}", obj.display(), e)))?);
+        let stamp = format!("{}{}\n{}\n", inputs, obj_digest, digest_of(man_text.as_bytes()));
         write_atomic(&stamp_path, stamp.as_bytes())?;
         self.stats.entry(name.to_string()).or_default().object_builds += 1;
         Ok(ObjectBuild { name: name.to_string(), object_path: obj, manifest: report.manifest, compiled: true })
@@ -1254,10 +1579,14 @@ impl BuildCoordinator {
     /// binary root links its own translation unit against those objects
     /// and the cached `libkerrt.a` at `opts.output`. Dependencies are never
     /// recompiled for a client: generic code is specialized in the client
-    /// from the `.kiface` templates, everything else is linked.
+    /// from the `.kiface` templates, everything else is linked. The root is
+    /// checked under [`Self::root_mode`] (`--strict`, `--release`,
+    /// `--contracts`), refuses typed holes, and every package's file
+    /// operations are confined to its `ker.caps` directories.
     pub fn build_native(&mut self, root_dir: &Path, opts: &NativeOptions) -> PkgResult<NativeWorkspaceBuild> {
         let wb = self.build_workspace(root_dir)?;
         let profile = object_profile(opts).map_err(native_error)?;
+        let policy = ScopePolicy::for_graph(&wb.graph)?;
         let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let mut objects = Vec::new();
         for name in wb.graph.order.clone() {
@@ -1265,22 +1594,35 @@ impl BuildCoordinator {
                 continue;
             }
             let deps = Self::deps_ifaces(&wb.graph, &name, &built);
-            objects.push(self.ensure_object(&wb.graph, &name, &deps, opts, &profile)?);
+            objects.push(self.ensure_object(&wb.graph, &name, &deps, opts, &profile, &policy)?);
         }
         let root_name = wb.graph.root.clone();
         let root = &wb.graph.packages[&root_name];
         let deps = Self::deps_ifaces(&wb.graph, &root_name, &built);
+        let (c, scope) = check_package_mode(root, &deps, true, self.root_mode)?;
+        verify_trust(root, &c, &scope)?;
+        if let Some(h) = c.holes().first() {
+            let f = c.sources.get(h.source);
+            let lc = f.line_col(h.span.start);
+            return Err(PkgError::at(
+                "E_HOLE_IN_BUILD",
+                &f.name,
+                lc.line,
+                lc.col,
+                format!("package `{}` still contains the typed hole `?{}`; a native binary cannot be built until it is filled (`ker check --json` lists candidates)", root_name, h.name),
+            ));
+        }
         let binary = if root.dir.join("src/main.ker").is_file() {
-            let (c, _) = check_package(root, &deps)?;
-            let program = crate::lower::lower_program(&c).map_err(|diags| {
+            let mut program = crate::lower::lower_program_with(&c, c.opts.release, c.opts.contracts_verify_proved).map_err(|diags| {
                 let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
                 PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", root_name, msgs.join("\n")))
             })?;
+            super::scope::instrument(&mut program, &policy);
             let dep_objs: Vec<(ObjectManifest, PathBuf)> = objects.iter().map(|o| (o.manifest.clone(), o.object_path.clone())).collect();
             let cache = self.native_dir(&root_name, &profile);
             Some(build_linked_binary(&program, opts, &dep_objs, &cache).map_err(native_error)?)
         } else {
-            let o = self.ensure_object(&wb.graph, &root_name, &deps, opts, &profile)?;
+            let o = self.ensure_object(&wb.graph, &root_name, &deps, opts, &profile, &policy)?;
             objects.push(o);
             None
         };

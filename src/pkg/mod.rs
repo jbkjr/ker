@@ -27,6 +27,7 @@ pub mod hash;
 pub mod kiface;
 pub mod lock;
 pub mod manifest;
+pub mod scope;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -37,9 +38,64 @@ use crate::sha256::{sha256, to_hex};
 /// The only Ker edition this toolchain accepts.
 pub const EDITION: &str = "2026";
 
-/// Identifies this compiler build in cache keys and `.kiface` files. Any
-/// change to the compiler version changes every cache key derived from it.
+/// The version part of [`compiler_build_id`].
 pub const COMPILER_BUILD_ID: &str = concat!("ker-", env!("CARGO_PKG_VERSION"), "+v04-pkg");
+
+/// The `tool_version` of the v0.4 JSON reports (F-L5). The crate version in
+/// `Cargo.toml` (and `ker --version`) still names the 0.2 series.
+pub const TOOL_VERSION: &str = "0.4.0";
+
+/// Identifies this compiler build in cache keys, build stamps and
+/// `.kiface` files: [`COMPILER_BUILD_ID`] plus the SHA-256 of the running
+/// executable (audit A13), so rebuilding the compiler at the same crate
+/// version never reuses artifacts or test passes of the old binary. The
+/// digest is computed once per process. When the executable cannot be read
+/// the id falls back to a per-process value, which never matches a stored
+/// one (everything rebuilds rather than reusing something stale).
+pub fn compiler_build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| match executable_digest() {
+        Some(hex) => format!("{}+exe.{}", COMPILER_BUILD_ID, &hex[..32]),
+        None => {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            format!("{}+exe.unreadable.{}.{}", COMPILER_BUILD_ID, std::process::id(), nanos)
+        }
+    })
+}
+
+/// SHA-256 (hex) of the running executable. Hashing a debug build takes
+/// over a second, so the digest is remembered in the cache directory
+/// (`$KER_CACHE_DIR`, else `<tmp>/ker-cache`) under a key of the
+/// executable's path, size, modification time and inode: a rebuilt
+/// compiler changes them and is hashed afresh.
+fn executable_digest() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let meta = std::fs::metadata(&exe).ok()?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    #[cfg(unix)]
+    let node = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{}", meta.dev(), meta.ino(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let node = String::new();
+    let key = format!("ker-exe-id/v1\n{}\n{}\n{}\n{}\n{}", exe.display(), meta.len(), mtime, node, COMPILER_BUILD_ID);
+    let cache_dir = match std::env::var_os("KER_CACHE_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => std::env::temp_dir().join("ker-cache"),
+    };
+    let memo = cache_dir.join(format!("exe-id-{}", &to_hex(&sha256(key.as_bytes()))[..32]));
+    if let Ok(text) = std::fs::read_to_string(&memo) {
+        let t = text.trim();
+        if t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Some(t.to_string());
+        }
+    }
+    let hex = to_hex(&sha256(&std::fs::read(&exe).ok()?));
+    let _ = write_atomic(&memo, hex.as_bytes());
+    Some(hex)
+}
 
 /// A package-manager error with a stable code and, when it comes from a
 /// file, a 1-based line and column.

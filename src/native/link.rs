@@ -158,7 +158,7 @@ fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
 
 /// A digest of everything besides the C text that shapes an object.
 fn profile_key(opts: &NativeOptions, tc: &Toolchain) -> String {
-    let text = format!("{:?}|{}|{}|{}|{:?}|{}|{}", tc.argv, opts.opt_level, opts.sanitize, opts.reuse, opts.extra_cflags, tc.rt.key, crate::pkg::COMPILER_BUILD_ID);
+    let text = format!("{:?}|{}|{}|{}|{:?}|{}|{}", tc.argv, opts.opt_level, opts.sanitize, opts.reuse, opts.extra_cflags, tc.rt.key, crate::pkg::compiler_build_id());
     crate::sha256::sha256_hex(text.as_bytes())[..16].to_string()
 }
 
@@ -281,11 +281,20 @@ pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(Obj
     let client_obj = cache_dir.join(format!("client-{}.o", &digest[..24]));
     let mut compile_ms = 0;
     let mut warnings = Vec::new();
-    let reused = client_obj.is_file();
+    // A12/F-M1: a cached client object is reused only while its bytes still
+    // have the SHA-256 recorded next to it when it was compiled.
+    let sidecar = cache_dir.join(format!("client-{}.o.sha256", &digest[..24]));
+    let obj_digest = |p: &Path| std::fs::read(p).ok().map(|b| crate::sha256::sha256_hex(&b));
+    let reused = match (obj_digest(&client_obj), std::fs::read_to_string(&sidecar)) {
+        (Some(have), Ok(want)) => have == want.trim(),
+        _ => false,
+    };
     if !reused {
         let (ms, w) = compile_object(&tc, opts, &c, &client_obj)?;
         compile_ms = ms;
         warnings = w;
+        let have = obj_digest(&client_obj).ok_or_else(|| NativeError::new("E_IO", format!("cannot read {}", client_obj.display())))?;
+        crate::pkg::write_atomic(&sidecar, format!("{}\n", have).as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
     }
     let output = std::path::absolute(&opts.output).map_err(io)?;
     if let Some(parent) = output.parent() {

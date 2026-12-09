@@ -310,7 +310,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 let doc = Json::obj()
                     .with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION)
                     .with("tool", tool)
-                    .with("tool_version", VERSION)
+                    .with("tool_version", crate::pkg::TOOL_VERSION)
                     .with("file", path)
                     .with("ok", false)
                     .with("code", "E_IO")
@@ -437,7 +437,7 @@ fn report_check(c: &mut Checked, opts: &Opts, out: &mut dyn Write) -> i32 {
     driver::check_tco_backend(c);
     let perf = if opts.has("--perf") && c.ok() { Some(crate::perf::perf_diagnostics(c)) } else { None };
     if opts.has("--json") {
-        let mut doc = c.report_json();
+        let mut doc = c.report_json().with("tool_version", crate::pkg::TOOL_VERSION);
         if let Some(p) = &perf {
             doc = doc.with("perf", crate::perf::perf_json(c, p));
         }
@@ -557,7 +557,7 @@ fn test_numbers(opts: &Opts, err: &mut dyn Write) -> Result<(u64, u32), i32> {
 
 fn header(tool: &str, c: &Checked) -> Json {
     let f = c.sources.get(c.entry);
-    Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", tool).with("tool_version", VERSION).with("file", f.name.as_str()).with("source_digest", f.sha256_digest())
+    Json::obj().with("schema_version", 1i64).with("protocol", crate::json::PROTOCOL_VERSION).with("tool", tool).with("tool_version", crate::pkg::TOOL_VERSION).with("file", f.name.as_str()).with("source_digest", f.sha256_digest())
 }
 
 fn with_checked(path: Option<&str>, err: &mut dyn Write, f: impl FnOnce(&Checked, &mut dyn Write) -> i32) -> i32 {
@@ -1091,9 +1091,30 @@ fn cmd_test(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mu
         Ok(n) => n,
         Err(code) => return code,
     };
+    if let Some(code) = test_hole_gate(c, p, opts.file(0).unwrap_or("<file>"), opts.has("--json"), out, err) {
+        return code;
+    }
+    let topts = TestOptions {
+        seed,
+        samples,
+        filter: opts.value("--filter").map(|s| s.to_string()),
+        exact: opts.has("--exact"),
+        file: opts.file(0).map(|s| s.to_string()),
+        prop_param_names: eval::prop_param_names(c),
+        // v0.4-rc2: `itest`s run on the real host; a `requires` guard that
+        // accepts no sample fails its law.
+        live_ids: eval::itest_ids(c, p),
+        guarded_laws: eval::guarded_laws(c),
+        ..TestOptions::default()
+    };
+    cmd_test_run(c, p, &topts, opts, out)
+}
+
+/// `ker test` refuses a program with typed holes (`E_HOLE_IN_TEST`), in
+/// file and package mode alike: `Some(exit code)` when it has one.
+fn test_hole_gate(c: &Checked, p: &Program, path: &str, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
     let holes = collect_holes(c, p);
     if !holes.is_empty() {
-        let path = opts.file(0).unwrap_or("<file>");
         let mut hole_diags: Vec<Diagnostic> = holes
             .iter()
             .map(|(name, src, span)| {
@@ -1109,25 +1130,20 @@ fn cmd_test(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &mu
             })
             .collect();
         crate::diag::sort_diagnostics(&mut hole_diags);
-        if opts.has("--json") {
+        if json {
             let _ = writeln!(out, "{}", test_compile_failure_json(c, "holes", &hole_diags).to_pretty());
         } else {
             for d in &hole_diags {
                 let _ = writeln!(err, "{}", d.render(&c.sources));
             }
         }
-        return 1;
+        return Some(1);
     }
-    let topts = TestOptions {
-        seed,
-        samples,
-        filter: opts.value("--filter").map(|s| s.to_string()),
-        exact: opts.has("--exact"),
-        file: opts.file(0).map(|s| s.to_string()),
-        prop_param_names: eval::prop_param_names(c),
-        ..TestOptions::default()
-    };
-    let report = eval::run_tests(p, &topts);
+    None
+}
+
+fn cmd_test_run(c: &Checked, p: &Program, topts: &TestOptions, opts: &Opts, out: &mut dyn Write) -> i32 {
+    let report = eval::run_tests(p, topts);
     if opts.has("--json") {
         let _ = writeln!(out, "{}", report.to_json(&p.sources, Some(&c.sources)).to_pretty());
     } else {

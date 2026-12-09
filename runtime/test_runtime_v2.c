@@ -2329,6 +2329,78 @@ static void v03_wave1_tests(void) {
     v3_wave2a_test();
 }
 
+/* ker.caps scope probes (v0.4-rc2 A4/F-B3): `kt_host_read_file` answers a
+ * probe with the path when it lies under a granted directory, else with a
+ * denial marker that every host file operation refuses. */
+static KtStorage *caps_probe_of(KtCtx *c, const char *dirs, const char *path) {
+    char buf[1024];
+    int n = snprintf(buf, sizeof buf, "\001kercaps\001dep\001read\001%s\001%s", dirs, path);
+    assert(n > 0 && (size_t)n < sizeof buf);
+    KtStorage *arg = kt_str_new(c, buf, (size_t)n), *out = NULL, *err = NULL;
+    assert(kt_host_read_file(c, arg, &out, &err) == KT_IO_OK);
+    assert(out && !err);
+    kt_drop(c, &arg->h);
+    return out;
+}
+
+static void caps_probe_test(KtCtx *c) {
+    char base[128], data[160], ok[192], secret[192], fresh[192], escape[224], dirs[400];
+    snprintf(base, sizeof base, "/tmp/ker_caps_test_%ld", (long)getpid());
+    snprintf(data, sizeof data, "%s/data", base);
+    snprintf(ok, sizeof ok, "%s/ok.txt", data);
+    snprintf(secret, sizeof secret, "%s/secret.txt", base);
+    snprintf(fresh, sizeof fresh, "%s/new.txt", data);
+    snprintf(escape, sizeof escape, "%s/../secret.txt", data);
+    (void)mkdir(base, 0700);
+    (void)mkdir(data, 0700);
+    FILE *f = fopen(ok, "w"); assert(f); fputs("fine\n", f); fclose(f);
+    f = fopen(secret, "w"); assert(f); fputs("TOP\n", f); fclose(f);
+    char *real = realpath(data, NULL); assert(real);
+    snprintf(dirs, sizeof dirs, "/nonexistent-dir\002%s", real);
+    free(real);
+
+    KtStorage *a = caps_probe_of(c, dirs, ok);
+    assert_str_eq_c(a, ok);
+    KtStorage *content = NULL, *err = NULL;
+    assert(kt_host_read_file(c, a, &content, &err) == KT_IO_OK);
+    assert_str_eq_c(content, "fine\n");
+    kt_drop(c, &content->h); kt_drop(c, &a->h);
+
+    KtStorage *b = caps_probe_of(c, dirs, fresh); /* not created yet */
+    assert_str_eq_c(b, fresh);
+    kt_drop(c, &b->h);
+
+    const char *denied_paths[3] = { secret, escape, "" };
+    for (int i = 0; i < 3; i++) {
+        KtStorage *d = caps_probe_of(c, dirs, denied_paths[i]);
+        assert(d->bytes > 11 && memcmp(d->data, "\000ker.caps: ", 11) == 0);
+        content = NULL; err = NULL;
+        assert(kt_host_read_file(c, d, &content, &err) == KT_IO_PERMISSION_DENIED);
+        assert(!content && err);
+        kt_drop(c, &err->h);
+        KtStorage *body = kt_str_new(c, "x", 1);
+        err = NULL;
+        assert(kt_host_write_file(c, d, body, &err) == KT_IO_PERMISSION_DENIED);
+        assert(err);
+        kt_drop(c, &err->h); kt_drop(c, &body->h);
+        KtDir *dir = NULL;
+        err = NULL;
+        assert(kt_dir_open(c, d, 0, &dir, &err) == KT_IO_PERMISSION_DENIED);
+        assert(!dir && err);
+        kt_drop(c, &err->h);
+        kt_drop(c, &d->h);
+    }
+    /* No granted directory at all. */
+    KtStorage *e = caps_probe_of(c, "", ok);
+    assert(e->bytes > 11 && memcmp(e->data, "\000ker.caps: ", 11) == 0);
+    kt_drop(c, &e->h);
+
+    assert(unlink(ok) == 0);
+    assert(unlink(secret) == 0);
+    assert(rmdir(data) == 0);
+    assert(rmdir(base) == 0);
+}
+
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
     uint64_t key[]={UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908)};
@@ -2346,6 +2418,7 @@ int main(void) {
     set_test(c);
     rc2_audit_test();
     v03_wave1_tests();
+    caps_probe_test(c);
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

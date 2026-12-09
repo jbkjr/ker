@@ -58,10 +58,13 @@ pub enum Capability {
     Env,
     Console,
     Foreign,
+    /// `RuntimeStats` (allocation counters): observes the runtime, so a
+    /// dependency needs a grant like any other host effect (audit F-L2).
+    RuntimeStats,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Capability::ReadFS,
         Capability::WriteFS,
         Capability::ReadDir,
@@ -72,6 +75,7 @@ impl Capability {
         Capability::Env,
         Capability::Console,
         Capability::Foreign,
+        Capability::RuntimeStats,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -86,6 +90,7 @@ impl Capability {
             Capability::Env => "Env",
             Capability::Console => "Console",
             Capability::Foreign => "Foreign",
+            Capability::RuntimeStats => "RuntimeStats",
         }
     }
 
@@ -98,7 +103,7 @@ impl Capability {
         matches!(self, Capability::ReadFS | Capability::WriteFS | Capability::ReadDir | Capability::WriteDir)
     }
 
-    fn writes(self) -> bool {
+    pub fn writes(self) -> bool {
         matches!(self, Capability::WriteFS | Capability::WriteDir)
     }
 }
@@ -117,6 +122,15 @@ pub fn capability_for_effect(label: &str) -> Option<Capability> {
     match base {
         "Stdout" | "Stderr" | "Stdin" | "Console" => Some(Capability::Console),
         other => Capability::parse(other),
+    }
+}
+
+/// [`capability_for_effect`], also expanding the standard row alias `FS`
+/// (written in source type annotations).
+pub fn capabilities_for_label(label: &str) -> Vec<Capability> {
+    match label.split('@').next().unwrap_or(label) {
+        "FS" => vec![Capability::ReadFS, Capability::WriteFS],
+        _ => capability_for_effect(label).into_iter().collect(),
     }
 }
 

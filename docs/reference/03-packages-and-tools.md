@@ -37,6 +37,8 @@ geometry = { path = "../geometry" }
 fixtures = { path = "../fixtures" }
 ```
 
+A package name must be an identifier that is not a keyword (`fn`, `test`, `itest`, `true`, ...). For a dependency resolved from a registry, the manifest's name and version must match its directory and satisfy the version requirement (`E_DEP_NAME_MISMATCH`, `E_DEP_VERSION_MISMATCH`). Every `.ker` file under `src/` is part of the package and is type-checked, whether or not anything imports it. `ker test` also loads `tests/**/*.ker` (as `<pkg>::tests::...`) and the dev-dependencies.
+
 A manifest has no build scripts, procedural macros or hooks: keys such as `build`, `build-script`, `build-dependencies`, `scripts`, `pre-build`, `hooks`, `install` or `proc-macro` are rejected (`E_BUILD_SCRIPT_FORBIDDEN`). **Building a Ker package never runs code from the package or its dependencies**, and resolving dependencies never reaches the network: `path` dependencies, local registry mirrors and vendored `git` checkouts are read from disk. The only programs a build runs are the compiler itself and the system C toolchain on generated C.
 
 ### 1.2 `ker.lock`
@@ -56,9 +58,11 @@ read_dirs = ["data"]
 write_dirs = ["out/cache"]
 ```
 
-A dependency whose interface requires a capability it was not granted fails the workspace build (`E_CAPS_UNGRANTED`) before any of its code is compiled.
+A dependency that needs a capability it was not granted fails `check`, `build`, `run` and `test` (`E_CAPS_UNGRANTED`) before any of the root's code is compiled. What a dependency needs is everything its code can perform, not just its exported signatures: private helpers, closures it returns, trait impls, default arguments and transitive dependencies all count, and so does `RuntimeStats`. A grant must name a dependency of the workspace (`E_CAPS_UNKNOWN_DEP`; a dev-dependency counts) and, when there is a `ker.lock`, pin the digest the lock records (`E_CAPS_DIGEST_MISMATCH`).
 
-`trust.ker` records the audited foreign wrappers a workspace accepts as pure. Each `trusted pure` entry pins the C symbol it wraps, the digest of the foreign library, the digest of the wrapper's source, a reviewer and a note; a wrapper whose library or source changed since review is rejected (`E_TRUST_DIGEST_MISMATCH`).
+**Directory scopes are enforced when the program runs.** With `read_dirs` (or `write_dirs`) a dependency's file operations reach only files under those directories, which are resolved against the root package's directory. This applies to direct `read_file` / `write_file` performs, to `fs::open_read_dir` / `fs::open_write_dir`, and to the standard-library wrappers (`fs::read_text` and the rest) it calls, on the evaluator (`ker run`, `ker test`) and in native code (`ker run --native`, `ker build`) alike. Before each such operation the dependency's code asks the host whether the path resolves (symlinks and `..` included) under a granted directory. A path that does not is refused with `Err(IoError(PermissionDenied, ...))` and a `ker.caps: denied: ...` line on standard error. A grant without a directory list leaves that capability unscoped. The root package itself is never restricted. A handler the program installs cannot intercept the scope check, though it does still intercept the dependency's file operation. `net_hosts` is recorded and checked against grants, but Ker has no network host operations yet, so nothing reaches the network.
+
+`trust.ker` records the audited foreign wrappers a workspace accepts as pure. Each `trusted pure` entry pins the C symbol it wraps, the digest of the foreign library, the digest of the wrapper's source, a reviewer and a note. When the root package has a `trust.ker`, `check`, `build`, `run` and `test` load and verify it. Each entry must name a function of the root package (`E_TRUST_UNKNOWN`), and that function's source text must still have the reviewed `source_digest` (`E_TRUST_DIGEST_MISMATCH`, which prints the current digest). Ker has no foreign-import syntax yet, so `symbol` and `foreign_lib_digest` are recorded but cannot be checked against code.
 
 ```text
 trusted pure fast_sqrt {
@@ -108,7 +112,9 @@ Each dependency is compiled once into two artifacts under `target/<package>/`:
 * a **`.kiface`**: the package's exported types, effects, traits and function signatures, the generic function templates clients specialize, and each function's parameter passing modes (`Owned` or `Borrowed`, taken from the back end's borrow inference, so a client calls a dependency exactly as the dependency compiled itself);
 * a **native object** (`<package>.o`) holding the compiled code of its non-generic functions, with a symbol manifest.
 
-A client is checked against its dependencies' `.kiface` files and never re-reads their sources. Generic code (`map_pair[a, b]`, `list::map`) is specialized inside the client from the templates; everything else is called through the linker. The final executable links the client's own object, the dependency objects and the cached runtime library.
+A client is checked against its dependencies' `.kiface` files and never re-reads their sources. Only a narrow class of dependency functions is called through the linker: non-generic top-level functions whose compiled code does not depend on the translation unit's own numbering. Such a function takes and returns only scalars, performs no effect, allocates nothing, installs no handler, reads no global and calls only primitives and other such functions. Everything else, including generic code (`map_pair[a, b]`, `list::map`), effectful code, closures and anything that allocates, is compiled inside the client from the templates. The final executable links the client's own object, the dependency objects and the cached runtime library.
+
+Objects are published atomically, and their stamp records the SHA-256 of the `.o` and its symbol manifest (and of the client object). An output that was corrupted or replaced is rebuilt, never linked. A warm rebuild (a change that leaves every hash below unchanged) also requires the package's capability set to be unchanged.
 
 ### 2.2 Three-tier hashing
 
@@ -116,7 +122,7 @@ Every definition has three hashes, and each decides a different kind of rebuild:
 
 | Tier | Covers | A change means |
 |---|---|---|
-| `ast_def_hash` | the definition's own syntax | its own code is recompiled |
+| `ast_def_hash` | the definition's own syntax, including public parameter names, default arguments and trait / effect law bodies | its own code is recompiled |
 | `abi_iface_hash` | its exported signature, layout and passing modes | clients must be re-checked |
 | `semantic_dep_hash` | everything compiling it consumes, transitively | anything specialized from it is rebuilt |
 
@@ -134,9 +140,9 @@ backend  profile_opt_level  cc_id_and_flags_incl_sanitizers  contract_mode
 foreign_lib_digests  fixture_digests  seed  samples
 ```
 
-A test whose key is unchanged is reported as `ok ... (cached)` without running; changing anything the test's code depends on, the seed, the sample count or the compiler makes it run again. Failures are never cached. `ker test --no-cache` runs everything.
+A test whose key is unchanged is reported as `ok ... (cached)` without running. Changing anything the test's code depends on makes it run again, and so does changing the seed, the sample count, `--contracts`, `--release` or the compiler (whose build id includes a digest of the `ker` executable). The code a test depends on includes the impl methods its trait calls dispatch to, and every `impl` body of the package. Failures are never cached. `ker test --no-cache` runs everything. A test is identified by its module and its name, so two modules may each have a test called `"parses"`. `ker test` refuses a package with typed holes (`E_HOLE_IN_TEST`), as `ker build` does (`E_HOLE_IN_BUILD`).
 
-**Integration tests are never cached.** An `itest` observes the outside world (files, clocks, the network), so its result cannot be keyed by its code:
+**Integration tests are never cached.** An `itest` observes the outside world, so its result cannot be keyed by its code. It may use the host effects (`Console`, `FS`, `Clock`, `Rand`, `RuntimeStats`) without handling them (no `E_NONHERMETIC_TEST`). It runs on the real host, under the root's `ker.caps` scopes, and is never cached or skipped:
 
 ```ker
 total fn parse_port(s: String) -> Int {
@@ -168,7 +174,7 @@ result: 2 passed (1 cached), 0 failed
 
 ### 3.1 `kerd`: the language server
 
-`ker lsp` (also installed as `kerd`) speaks the Language Server Protocol over stdin and stdout: diagnostics on open and change, hover types and effects, go to definition, completion, formatting, document symbols and code actions. On a typed hole the code action offers the ranked candidates of **`?hole` synthesis**: terms built from the variables and functions in scope whose type and effects fit the hole. `ker check --json` reports the same candidates under `holes`.
+`ker lsp` (also installed as `kerd`) speaks the Language Server Protocol over stdin and stdout: diagnostics on open and change, hover types and effects, go to definition, completion, formatting, document symbols and code actions. On a typed hole the code action offers the ranked candidates of **`?hole` synthesis**: terms built from the variables and functions in scope whose type and effects fit the hole. `ker check --json` lists every hole under `holes` with its expected type, allowed effects, the variables in scope and ranked `candidates`. The CLI's candidates come from the checker's own search, not the editor's: the two lists can differ, and a CLI candidate is not re-checked before it is reported. Treat it as a hint, and use the code action for fills that are checked.
 
 ```ker,ignore
 fn area(w: Int, h: Int) -> Int {
@@ -176,11 +182,11 @@ fn area(w: Int, h: Int) -> Int {
 }
 ```
 
-`ker check --strict`, `ker build` and `ker test` refuse programs with holes; `ker run` runs a program up to its first hole.
+`ker check --strict`, `ker build` and `ker test` refuse programs with holes, for files and packages alike; `ker run` runs a program up to its first hole. In package mode `check` takes `--strict` and `--release`, `build` takes `--release`, and every command takes `--contracts`, just as for a single file.
 
 ### 3.2 `ker doc` and `ker doc --test`
 
-`ker doc PATH` renders the `///` documentation of a file or package as Markdown (`--format html` for HTML; `--out DIR` writes one file per module). `ker doc --test PATH` runs every fenced `ker` example in the documentation comments (or, for a `.md` file, in the Markdown) as a doctest: an example must check, its tests must pass and its `main` must run. Fences tagged `ker,ignore` are skipped and `ker,compile_fail` examples must fail to compile.
+`ker doc PATH` renders the `///` documentation of a file or package as Markdown (`--format html` for HTML; `--out DIR` writes one file per module). `ker doc --test PATH` runs every fenced `ker` example in the documentation comments (or, for a `.md` file, in the Markdown) as a doctest: an example must check, its tests must pass and its `main` must run. Fences tagged `ker,ignore` are skipped and `ker,compile_fail` examples must fail to compile. An example compiles against the documented code: in a package it may `use` the package's own modules and its dependencies, and for a file the modules beside it.
 
 ```ker
 /// Doubles a number.
@@ -258,7 +264,7 @@ Commands: `:type EXPR`, `:effects [EXPR]`, `:doc NAME`, `:list`, `:load FILE`, `
 
 ### 3.5 JSON protocol v2
 
-`check`, `test`, `audit`, `iface`, `query`, `hash`, `graph`, `build` (packages) and `doc --test` accept `--json` and print one JSON document on stdout. Every document carries `"protocol": 2` next to its `schema_version`, plus `tool` and `tool_version`. For `check`, `test`, `audit`, `iface`, `query`, `hash` and `graph`, a file that cannot be read still produces a document (`"code": "E_IO"`, exit 2).
+`check`, `test`, `audit`, `iface`, `query`, `hash`, `graph`, `build` (packages) and `doc --test` accept `--json` and print one JSON document on stdout. Every document carries `"protocol": 2` next to its `schema_version`, plus `tool` and `tool_version`. For `check`, `test`, `audit`, `iface`, `query`, `hash` and `graph`, a file that cannot be read still produces a document (`"code": "E_IO"`, exit 2). On a package, a failure before any source is checked (manifest, lock, `ker.caps`, `trust.ker` or a dependency's build) also produces one: `"ok": false`, `"phase": "package"`, the error's `code` and `error`, and one entry in `diagnostics`. The v0.4 reports carry `"tool_version": "0.4.0"`.
 
 ---
 
@@ -294,7 +300,9 @@ test "defaults" {
 
 ### 4.2 L1 executable laws and `@unlawful`
 
-A trait can state laws. `ker test` generates one property test per law and concrete `impl`, and a failing law reports a shrunk counterexample naming the trait, the impl and the law. `@unlawful(law, "reason")` opts one impl out of one law (`@unlawful("reason")` out of all of them); the reason is mandatory, and `ker audit` lists every opt-out. Sampling marks a law `tested`; only `proved` laws license rewrites.
+A trait can state laws. `ker test` generates one property test per law and concrete `impl`, and a failing law reports a shrunk counterexample naming the trait, the impl and the law. `@unlawful(law, "reason")` opts one impl out of one law (`@unlawful("reason")` out of all of them); the reason is mandatory, and `ker audit` lists every opt-out. Sampling marks a law `tested`; only `proved` laws license rewrites. A sample that a law's `requires` guard rejects does not count, and a law whose guard rejects every sample fails (`E_PROP_VACUOUS`) instead of passing vacuously.
+
+The generators are bounded. An `Int` is usually within the current size (which grows to 30 over the run), with occasional edge values (0, ±1, ±2) and occasional values anywhere in ±1,000,000. `Float`s follow the same pattern. A `String` has at most 16 characters, and an `Array` at most 32 elements (and no more than the current size).
 
 ```ker
 trait Monoid[a] {

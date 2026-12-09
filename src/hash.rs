@@ -164,6 +164,11 @@ impl<'r> Enc<'r> {
         match (&item.kind, di.kind) {
             (ItemKind::Fn(f), DefKind::Fn) => {
                 self.n(vis_code(f.vis));
+                // Callers outside the module name a public function's
+                // parameters (`f(x: 1)`), so the names are interface.
+                if f.vis != Visibility::Private {
+                    self.param_names(&f.params);
+                }
                 self.fn_decl(f);
             }
             (ItemKind::Impl(imp), DefKind::ImplMethod) => {
@@ -171,6 +176,7 @@ impl<'r> Enc<'r> {
                 self.ty(&imp.ty);
                 if let Some(f) = di.method.and_then(|m| imp.methods.get(m)) {
                     self.s(&f.name);
+                    self.param_names(&f.params);
                     self.fn_decl(f);
                 }
             }
@@ -246,6 +252,7 @@ impl<'r> Enc<'r> {
                 self.tyvars = e.params.clone();
                 self.n(e.params.len() as u64);
                 self.op_sigs(&e.ops);
+                self.laws(&e.laws);
             }
             (ItemKind::Trait(t), _) => {
                 self.n(vis_code(t.vis));
@@ -264,6 +271,7 @@ impl<'r> Enc<'r> {
                     }
                 }
                 self.op_sigs(&t.methods);
+                self.laws(&t.laws);
             }
             (ItemKind::Test(t), _) => {
                 self.s(&t.name);
@@ -368,6 +376,51 @@ impl<'r> Enc<'r> {
             if let Some(pat) = &p.pat {
                 self.tag("ppat");
                 self.pat(pat);
+            }
+            // A default argument is evaluated at each call site that omits
+            // it (in clients too), so editing it changes the definition.
+            if let Some(d) = &p.default {
+                self.tag("pdefault");
+                self.expr(d);
+            }
+        }
+    }
+
+    /// Parameter names, for definitions callers can address by name.
+    fn param_names(&mut self, ps: &[Param]) {
+        self.tag("pnames");
+        self.n(ps.len() as u64);
+        for p in ps {
+            self.s(&p.name);
+        }
+    }
+
+    /// Executable `law`s of a trait or effect (v0.4 L1): clients run them
+    /// against their impls and handlers, so they are part of the
+    /// declaration (absent laws hash as nothing).
+    fn laws(&mut self, laws: &[LawDecl]) {
+        if laws.is_empty() {
+            return;
+        }
+        self.tag("laws");
+        self.n(laws.len() as u64);
+        for l in laws {
+            self.s(&l.name);
+            self.params(&l.params);
+            match &l.requires {
+                Some(e) => {
+                    self.tag("requires");
+                    self.expr(e);
+                }
+                None => self.tag("none"),
+            }
+            self.block(&l.body);
+            match &l.rhs {
+                Some(b) => {
+                    self.tag("rhs");
+                    self.block(b);
+                }
+                None => self.tag("none"),
             }
         }
     }
