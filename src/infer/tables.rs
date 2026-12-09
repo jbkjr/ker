@@ -56,23 +56,29 @@ impl Typed {
         None
     }
 
-    /// Whether `ty` mentions (at its head too unless `below_head`) a type
-    /// whose owner replaced the derived core trait `tr` (`Eq`, `Ord`,
-    /// `Show`, ...) with a hand-written impl. The derived structural
-    /// runtime operations can't call such an impl yet.
+    /// Whether a value of type `ty` can contain (at its head too unless
+    /// `below_head`) a type whose owner replaced the derived core trait `tr`
+    /// (`Eq`, `Ord`, `Show`, ...) with a hand-written impl, looking through
+    /// the fields of data types. The derived structural runtime operations
+    /// call such an impl only once `register_core_impls` records it. An
+    /// incomplete search (non-regular nesting) counts as a yes whenever any
+    /// impl of `tr` exists.
     pub fn mentions_core_override(&self, r: &Resolved, tr: TraitId, ty: &Ty, below_head: bool) -> bool {
         let mut found = false;
         let mut first = true;
-        ty.walk(&mut |t| {
+        let complete = self.reach_types(r, ty, &mut |t| {
             let head = std::mem::replace(&mut first, false);
-            if found || (head && below_head) {
-                return;
-            }
-            if let Ty::Con(TyCon::Adt(_), _) = t {
-                found |= matches!(self.explicit_instance(r, tr, t), Some(Instance::Impl(..)));
+            if !found && !(head && below_head) && matches!(t, Ty::Con(TyCon::Adt(_), _)) {
+                found = matches!(self.explicit_instance(r, tr, t), Some(Instance::Impl(..)));
             }
         });
-        found
+        found || (!complete && r.impls.iter().any(|i| i.trait_id == Some(tr)))
+    }
+
+    /// Visit `t` and every type its values can contain (see [`reach`]);
+    /// false when the search stopped early.
+    pub fn reach_types(&self, r: &Resolved, t: &Ty, visit: &mut dyn FnMut(&Ty)) -> bool {
+        reach(r, &self.ctor_schemes, t, visit)
     }
 
     /// Scheme of a value reference (for instance matching during lowering).

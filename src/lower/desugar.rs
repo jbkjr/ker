@@ -267,7 +267,7 @@ impl<'r> Lowerer<'r> {
         let lt = self.ety(cx, l);
         if !matches!(self.t.instance_for(r, tr, &lt_s), Some(Instance::Impl(..))) {
             let ct = if is_eq { CoreTrait::Eq } else { CoreTrait::Ord };
-            if self.t.mentions_core_override(r, tr, &lt_s, true) && !self.register_core_impls(tr, ct, &lt_s, cx.def) {
+            if self.core_override(tr, &lt_s, true) && !self.register_core_impls(tr, ct, &lt_s, cx.def) {
                 let what = if is_eq { "Comparing values that contain a type with a hand-written `Eq` impl" } else { "Ordering values that contain a type with a hand-written `Ord` impl" };
                 self.core_override_unsupported(cx.def, span, what);
             }
@@ -321,13 +321,13 @@ impl<'r> Lowerer<'r> {
                     return Some(self.instance(*md, iargs));
                 }
             }
-            if !self.t.mentions_core_override(r, tr, p, false) || self.register_core_impls(tr, ct, p, cx.def) {
+            if !self.core_override(tr, p, false) || self.register_core_impls(tr, ct, p, cx.def) {
                 return None;
             }
         }
         for (trn, _) in bf.bounds {
             let Some(tr) = r.trait_named(trn) else { continue };
-            if r.trait_(tr).structural && self.t.mentions_core_override(r, tr, &cinst, false) {
+            if r.trait_(tr).structural && self.core_override(tr, &cinst, false) {
                 self.core_override_unsupported(cx.def, span, "This built-in, at a type with a hand-written core-trait impl,");
                 break;
             }

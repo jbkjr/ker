@@ -646,8 +646,22 @@ impl Resolved {
         self.modules.iter().position(|m| m.source == s).unwrap_or(0)
     }
 
+    /// A compiler-generated `$mod::<module>::$::<qual>::name` (see
+    /// `sugar::split_home`): that module, and `<qual>::name` as written there.
+    fn home_rel(&self, path: &Path) -> Option<(usize, Path)> {
+        let (home, rel) = super::sugar::split_home(&path.qual)?;
+        if rel.is_empty() {
+            return None;
+        }
+        let i = self.modules.iter().position(|lm| lm.path[..] == *home)?;
+        Some((i, Path { qual: rel.to_vec(), ..path.clone() }))
+    }
+
     /// Look up a (possibly qualified) type name from module `m`.
     pub fn lookup_type(&self, m: usize, path: &Path) -> Option<TypeRef> {
+        if let Some((i, p)) = self.home_rel(path) {
+            return self.lookup_type(i, &p);
+        }
         // Compiler-derived effect transcript types (`State::Call`) are
         // registered under their joined name (v0.4 L1).
         if !path.qual.is_empty() {
@@ -662,6 +676,9 @@ impl Resolved {
     }
 
     pub fn lookup_effect(&self, m: usize, path: &Path) -> Option<EffectId> {
+        if let Some((i, p)) = self.home_rel(path) {
+            return self.lookup_effect(i, &p);
+        }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.effects.get(&path.name).copied(),
             Qual::Effect(_) => None,
@@ -669,6 +686,9 @@ impl Resolved {
     }
 
     pub fn lookup_row_alias(&self, m: usize, path: &Path) -> Option<RowAliasId> {
+        if let Some((i, p)) = self.home_rel(path) {
+            return self.lookup_row_alias(i, &p);
+        }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.rows.get(&path.name).copied(),
             Qual::Effect(_) => None,
@@ -690,6 +710,9 @@ impl Resolved {
     }
 
     pub fn lookup_trait(&self, m: usize, path: &Path) -> Option<TraitId> {
+        if let Some((i, p)) = self.home_rel(path) {
+            return self.lookup_trait(i, &p);
+        }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.traits.get(&path.name).copied(),
             Qual::Effect(_) => None,
@@ -697,6 +720,9 @@ impl Resolved {
     }
 
     pub fn lookup_value(&self, m: usize, path: &Path) -> Option<ValueRef> {
+        if let Some((i, p)) = self.home_rel(path) {
+            return self.lookup_value(i, &p);
+        }
         // Derived effect helpers (`State::record`, `State::Call::Put`) live
         // under their joined name (v0.4 L1).
         if !path.qual.is_empty() {

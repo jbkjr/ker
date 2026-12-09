@@ -1269,9 +1269,13 @@ pub fn scaffold_package(dir: &Path, name: Option<&str>, kind: ScaffoldKind, mode
     Ok(ScaffoldReport { root: dir.to_path_buf(), name, kind, files: written })
 }
 
-/// `ker new <name> [--lib]` inside `parent`.
+/// `ker new <name> [--lib]` inside `parent`. Every existing directory on
+/// the way to the new one is checked first (Fable rc5 High: `ker new
+/// lnk/p1` with `lnk` a symlink).
 pub fn ker_new(parent: &Path, name: &str, kind: ScaffoldKind) -> PkgResult<ScaffoldReport> {
-    scaffold_package(&parent.join(name), Some(name), kind, ScaffoldMode::New)
+    let dir = parent.join(name);
+    super::guard_out_dir(&dir, "`ker new` / `ker init` never write through a symlink")?;
+    scaffold_package(&dir, Some(name), kind, ScaffoldMode::New)
 }
 
 /// `ker init [--lib]` in `dir` (name derived from the directory unless given).

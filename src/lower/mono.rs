@@ -278,7 +278,10 @@ impl<'r> Lowerer<'r> {
                     TyCon::Adt(tid) => match self.type_map.get(tid) {
                         Some(id) => {
                             let xs: Vec<IrType> = args.iter().map(|x| self.ir_with(x, leaf)).collect();
-                            if !xs.is_empty() {
+                            // Only concrete instantiations: a declaration
+                            // type's `Param`s (`Tree[k]` inside `Tree`) are
+                            // not a use at other type arguments.
+                            if !xs.is_empty() && !xs.iter().any(IrType::has_param) {
                                 let mut seen = self.adt_insts.borrow_mut();
                                 let v = seen.entry(*id).or_default();
                                 if !v.contains(&xs) {
@@ -580,16 +583,17 @@ impl<'r> Lowerer<'r> {
         Some(fid)
     }
 
-    /// Record the hand-written impls of core trait `tr` on the data types
-    /// inside `t` (for the evaluator's structural comparison / `show`).
-    /// False when one is generic (its instance depends on type arguments
-    /// the runtime doesn't carry). An impl for one instantiation of a
-    /// generic type (`impl Eq[Box[Int]]`) is checked once lowering is done
+    /// Record the hand-written impls of core trait `tr` on the data types a
+    /// value of type `t` can contain, through the fields of data types (for
+    /// the structural comparison / `show`). False when one is generic (its
+    /// instance depends on type arguments the runtime doesn't carry) or the
+    /// search was incomplete. An impl for one instantiation of a generic
+    /// type (`impl Eq[Box[Int]]`) is checked once lowering is done
     /// (`check_core_insts`); `site` is the function that asked.
     pub(super) fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty, site: DefId) -> bool {
         let r = self.r;
         let mut found: Vec<Ty> = Vec::new();
-        t.walk(&mut |x| {
+        let complete = self.t.reach_types(r, t, &mut |x| {
             if let Ty::Con(TyCon::Adt(_), _) = x {
                 if !found.contains(x) {
                     found.push(x.clone());
@@ -601,7 +605,7 @@ impl<'r> Lowerer<'r> {
             CoreTrait::Ord => "cmp",
             CoreTrait::Show => "show",
         };
-        let mut ok = true;
+        let mut ok = complete;
         for x in found {
             let Ty::Con(TyCon::Adt(tid), targs) = &x else { continue };
             let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, &x) else { continue };
@@ -625,15 +629,40 @@ impl<'r> Lowerer<'r> {
         ok
     }
 
+    /// `Typed::mentions_core_override` at a structural compare/show site,
+    /// recording each data-type instantiation the site's values can contain
+    /// (what the runtime may hand a registered core impl there).
+    pub(super) fn core_override(&mut self, tr: TraitId, t: &Ty, below_head: bool) -> bool {
+        let mut reached = Vec::new();
+        self.t.reach_types(self.r, t, &mut |x| {
+            if matches!(x, Ty::Con(TyCon::Adt(_), a) if !a.is_empty()) {
+                reached.push(x.clone());
+            }
+        });
+        for x in reached {
+            if let IrType::Adt(id, xs) = self.ir(&x) {
+                let v = self.cmp_insts.entry(id).or_default();
+                if !v.contains(&xs) {
+                    v.push(xs);
+                }
+            }
+        }
+        self.t.mentions_core_override(self.r, tr, t, below_head)
+    }
+
     /// The runtime keys core impls by data type, not by its arguments, so
     /// an impl for one instantiation (`impl Eq[Box[Int]]`, or an alias of
-    /// it) is only sound while the program uses no other instantiation of
-    /// that type. Otherwise it is dropped (values of the type compare
-    /// structurally), and a comparison the user wrote that needed it is
-    /// reported as unsupported; the law harness's speculative registration
-    /// is dropped silently, which only makes the law stricter.
+    /// it) is only sound while no other instantiation of that type reaches
+    /// a structural comparison or `show`: one the program's structural
+    /// sites reach or, when effect laws compare whole observations (handler
+    /// states, closure captures) at run time, any the program lowers.
+    /// Otherwise it is dropped (values of the type compare structurally),
+    /// and a comparison the user wrote that needed it is reported as
+    /// unsupported; the law harness's speculative registration is dropped
+    /// silently, which only makes the law stricter.
     pub(super) fn check_core_insts(&mut self) {
-        let seen = self.adt_insts.borrow().clone();
+        let effect_laws = self.prog.props.iter().any(|p| p.law.as_ref().is_some_and(|l| l.is_effect));
+        let seen = if effect_laws { self.adt_insts.borrow().clone() } else { self.cmp_insts.clone() };
         let mut reported = HashSet::new();
         for (ty, args, def, quiet) in std::mem::take(&mut self.inst_impls) {
             let others = seen.get(&ty).is_some_and(|v| v.iter().any(|a| !type_args_match(a, &args)));

@@ -84,20 +84,34 @@ pub fn tree_files(dir: &Path) -> PkgResult<Vec<String>> {
     Ok(package_files(dir)?.into_iter().map(|(r, _)| r).collect())
 }
 
-/// SHA-256 over a package's content tree: for every file in sorted order,
-/// its relative path and the SHA-256 of its bytes (length-delimited).
-pub fn compute_tree_digest(dir: &Path) -> PkgResult<String> {
+/// A package's files, each read once: relative path, path and bytes.
+pub fn read_tree(dir: &Path) -> PkgResult<Vec<(String, PathBuf, Vec<u8>)>> {
     if !dir.is_dir() {
         return Err(PkgError::new("E_TREE_IO", format!("{} is not a directory", dir.display())));
     }
-    let files = package_files(dir)?;
+    package_files(dir)?
+        .into_iter()
+        .map(|(rel, path)| {
+            let bytes = super::read_input(&path).map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", path.display(), e)))?;
+            Ok((rel, path, bytes))
+        })
+        .collect()
+}
+
+/// SHA-256 over a package's content tree: for every file in sorted order,
+/// its relative path and the SHA-256 of its bytes (length-delimited).
+pub fn tree_digest(files: &[(String, PathBuf, Vec<u8>)]) -> String {
     let mut h = HashBuf::new("ker.tree/v1");
     h.u64(files.len() as u64);
-    for (rel, path) in &files {
-        let bytes = super::read_input(path).map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", path.display(), e)))?;
-        h.str(rel).str(&to_hex(&sha256(&bytes)));
+    for (rel, _, bytes) in files {
+        h.str(rel).str(&to_hex(&sha256(bytes)));
     }
-    Ok(h.digest())
+    h.digest()
+}
+
+/// [`tree_digest`] of the package at `dir` as it is now.
+pub fn compute_tree_digest(dir: &Path) -> PkgResult<String> {
+    Ok(tree_digest(&read_tree(dir)?))
 }
 
 // ===========================================================================

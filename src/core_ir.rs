@@ -152,6 +152,19 @@ impl IrType {
         })
     }
 
+    /// Does this type mention a `Param` (a declaration type, not a
+    /// concrete instantiation)?
+    pub fn has_param(&self) -> bool {
+        match self {
+            IrType::Param(_) => true,
+            IrType::Array(t) => t.has_param(),
+            IrType::Tuple(ts) | IrType::Adt(_, ts) => ts.iter().any(IrType::has_param),
+            IrType::Record(fs) => fs.iter().any(|(_, t)| t.has_param()),
+            IrType::Fn(ps, r) | IrType::Cont(ps, r) => ps.iter().any(IrType::has_param) || r.has_param(),
+            _ => false,
+        }
+    }
+
     /// Replace `Param(i)` with `args[i]`.
     pub fn subst(&self, args: &[IrType]) -> IrType {
         match self {

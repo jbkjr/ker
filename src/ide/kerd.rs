@@ -73,8 +73,8 @@ struct Entry {
     /// Hole synthesis for this revision, computed on first request.
     /// Validated synthesis per hole span, computed on first request.
     holes: std::cell::RefCell<BTreeMap<(usize, usize), HoleCandidates>>,
-    /// Disk inputs this check read, with the stamp each had (see
-    /// [`disk_stamp`]). A changed stamp invalidates the entry (Fable N6).
+    /// Inputs this check read, with the stamp each had (see
+    /// [`input_stamp`]). A changed stamp invalidates the entry (Fable N6).
     disk: BTreeMap<String, String>,
     /// The package (`ker.toml`) the document belongs to, if any.
     package: Option<PkgRoot>,
@@ -114,12 +114,15 @@ impl PkgRoot {
     }
 }
 
-/// The content stamp of a disk input key (see [`Entry::disk`]): `f:<path>`
-/// a file's SHA-256 (`-` when missing), `l:<dir>` the list of files in the
-/// package tree at `dir` (each file's content is an `f:` key of its own).
-fn disk_stamp(key: &str) -> String {
+/// The content stamp of an input key (see [`Entry::disk`]) over the open
+/// buffers `overlay` (by canonical path): `f:<path>` the SHA-256 of the
+/// buffer or file a read sees now (`-` when missing; Fable rc5 B3: a
+/// buffer read is stamped too, so saving, reverting or closing it is seen),
+/// `l:<dir>` the list of files on disk in the package tree at `dir` (each
+/// file's content is an `f:` key of its own).
+fn input_stamp(key: &str, overlay: &HashMap<std::path::PathBuf, String>) -> String {
     if let Some(p) = key.strip_prefix("f:") {
-        return std::fs::read(p).map(|b| crate::sha256::sha256_hex(&b)).unwrap_or_else(|_| "-".into());
+        return crate::pkg::input_stamp(std::path::Path::new(p), overlay);
     }
     if let Some(d) = key.strip_prefix("l:") {
         // The disk alone: no editor overlay applies here.
@@ -142,14 +145,17 @@ fn is_config_uri(uri: &str) -> bool {
 /// directory with a `ker.toml`, when the document lies under its `src/`
 /// or `tests/`. A manifest that does not parse still makes the directory a
 /// package (its name is then empty), so the package phase reports the
-/// syntax error as batch does (Astra rc4 M9).
+/// syntax error as batch does (Astra rc4 M9). Manifests are read through
+/// the package reader, so under [`crate::pkg::with_inputs`] an open
+/// `ker.toml` buffer decides, as it does for the package phase (Fable rc5
+/// B3).
 fn package_root(uri: &str) -> Option<PkgRoot> {
     let local = file_path(uri)?;
     let path = std::path::Path::new(&local);
     let mut depth = 1;
     let mut top = std::ffi::OsString::new();
     let mut dir = path.parent()?;
-    while !dir.join(crate::pkg::manifest::MANIFEST_FILE).is_file() {
+    while !crate::pkg::input_is_file(&dir.join(crate::pkg::manifest::MANIFEST_FILE)) {
         top = dir.file_name()?.to_os_string();
         depth += 1;
         dir = dir.parent()?;
@@ -161,7 +167,7 @@ fn package_root(uri: &str) -> Option<PkgRoot> {
     for _ in 0..depth {
         prefix = prefix.rsplit_once('/')?.0;
     }
-    let text = std::fs::read_to_string(dir.join(crate::pkg::manifest::MANIFEST_FILE)).ok()?;
+    let text = crate::pkg::read_text(&dir.join(crate::pkg::manifest::MANIFEST_FILE), "E_IO").ok()?;
     let name = crate::pkg::manifest::parse_manifest(&text).map(|m| m.name).unwrap_or_default();
     Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix.to_string(), name, tests: top == "tests" })
 }
@@ -232,12 +238,12 @@ fn overlay_digest(overlay: &HashMap<std::path::PathBuf, String>) -> String {
 /// still mixed keeps the stamps that make it stale (Fable B3).
 fn package_setup(root: &PkgRoot, overlay: &HashMap<std::path::PathBuf, String>, digest: String) -> PkgSetup {
     let listing = format!("l:{}", root.dir.display());
-    let listed = disk_stamp(&listing);
+    let listed = input_stamp(&listing, overlay);
     let mut retried = false;
     loop {
         let (mut s, read) = crate::pkg::with_inputs(overlay.clone(), || package_phase(root));
         let read: Vec<(String, String)> = read.into_iter().map(|(p, h)| (format!("f:{}", p.display()), h)).collect();
-        if retried || read.iter().all(|(k, h)| disk_stamp(k) == *h) {
+        if retried || read.iter().all(|(k, h)| input_stamp(k, overlay) == *h) {
             s.stamps.extend(read);
             s.stamps.insert(listing, listed);
             s.overlay = digest;
@@ -296,7 +302,8 @@ fn package_phase(root: &PkgRoot) -> PkgSetup {
         for (name, p) in &g.packages {
             if *name != g.root {
                 out.dep_uris.insert(name.clone(), dir_uri(&root.uri_prefix, &root.dir, &p.dir));
-                out.stamps.insert(format!("l:{}", p.dir.display()), disk_stamp(&format!("l:{}", p.dir.display())));
+                let listing = format!("l:{}", p.dir.display());
+                out.stamps.insert(listing.clone(), input_stamp(&listing, &HashMap::new()));
                 out.dirs.extend(p.dir.canonicalize().ok());
             }
         }
@@ -481,7 +488,7 @@ impl KerdDb {
         let key = (root.dir.clone(), root.tests);
         let digest = overlay_digest(overlay);
         if let Some(s) = self.setups.get(&key) {
-            if s.overlay == digest && s.stamps.iter().all(|(k, v)| disk_stamp(k) == *v) {
+            if s.overlay == digest && s.stamps.iter().all(|(k, v)| input_stamp(k, overlay) == *v) {
                 return s.clone();
             }
         }
@@ -498,8 +505,9 @@ impl KerdDb {
     /// the document's own errors.
     fn check_once(&mut self, uri: &str, text: &str, quick: bool) -> CheckOnce {
         let mut imports = BTreeMap::new();
-        let package = package_root(uri);
         let overlay = self.overlay();
+        // The package over the same buffers its phase reads (Fable rc5 B3).
+        let (package, root_read) = crate::pkg::with_inputs(overlay.clone(), || package_root(uri));
         let setup = match &package {
             Some(p) if quick => self.setups.get(&(p.dir.clone(), p.tests)).cloned(),
             Some(p) => Some(self.setup_for(p, &overlay)),
@@ -544,12 +552,12 @@ impl KerdDb {
                 }),
             }
         });
-        for (p, h) in read {
+        for (p, h) in read.into_iter().chain(root_read) {
             // The package phase and this check read the file at different
             // contents (Fable B3 `u08`): stale until both agree.
             let s = disk.entry(format!("f:{}", p.display())).or_insert_with(|| h.clone());
             if *s != h {
-                *s = "conflict".into();
+                *s = crate::pkg::STAMP_CONFLICT.into();
             }
         }
         // The IDE never shows the frontend's own hole candidates (it runs
@@ -581,10 +589,11 @@ impl KerdDb {
         // past that the old stamps leave the entry stale for the next
         // refresh, never silently clean).
         let mut attempt = 0;
+        let overlay = self.overlay();
         let (checked, imports, disk, package, pkg_dirs) = loop {
             let r = self.check_once(uri, &text, false);
             attempt += 1;
-            if attempt >= 4 || r.2.iter().all(|(k, v)| disk_stamp(k) == *v) {
+            if attempt >= 4 || r.2.iter().all(|(k, v)| input_stamp(k, &overlay) == *v) {
                 break r;
             }
         };
@@ -711,11 +720,12 @@ impl KerdDb {
     /// not find: a module created, deleted or re-created since (on disk or
     /// as a buffer) makes the entry stale even when nothing it read changed.
     fn rescan_disk(&mut self) {
+        let overlay = self.overlay();
         let mut stamps: HashMap<&str, String> = HashMap::new();
         let mut stale = Vec::new();
         for (uri, e) in &self.entries {
             let moved = e.imports.iter().any(|(path, old)| resolve_import(&self.files, uri, e.package.as_ref(), path) != *old);
-            if moved || e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| disk_stamp(k)) != old) {
+            if moved || e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| input_stamp(k, &overlay)) != old) {
                 stale.push(uri.clone());
             }
         }

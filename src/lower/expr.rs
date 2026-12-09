@@ -1322,7 +1322,7 @@ impl<'r> Lowerer<'r> {
             }
         }
         if let Some(tr) = r.trait_named("Show") {
-            if self.t.mentions_core_override(r, tr, t, false) && !self.register_core_impls(tr, CoreTrait::Show, t, cx.def) {
+            if self.core_override(tr, t, false) && !self.register_core_impls(tr, CoreTrait::Show, t, cx.def) {
                 self.core_override_unsupported(cx.def, Span::DUMMY, "Showing a value that contains a generic type with a hand-written `Show` impl");
             }
         }

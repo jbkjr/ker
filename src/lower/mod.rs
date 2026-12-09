@@ -169,9 +169,11 @@ pub struct Lowerer<'r> {
     t: &'r Typed,
     prog: Program,
     type_map: HashMap<TypeId, TypeIdx>,
-    /// Every argument list each generic data type is lowered at (see
+    /// Every concrete argument list each generic data type is lowered at,
+    /// and those a structural compare/show site can reach (see
     /// `check_core_insts`).
     adt_insts: std::cell::RefCell<HashMap<TypeIdx, Vec<Vec<IrType>>>>,
+    cmp_insts: HashMap<TypeIdx, Vec<Vec<IrType>>>,
     /// Core impls registered for one instantiation of a generic type
     /// (`impl Eq[Box[Int]]`): type, its arguments, the impl's def, and
     /// whether only the law harness asked for it.
@@ -241,6 +243,7 @@ impl<'r> Lowerer<'r> {
             },
             type_map: HashMap::new(),
             adt_insts: Default::default(),
+            cmp_insts: HashMap::new(),
             inst_impls: Vec::new(),
             effect_map: HashMap::new(),
             instances: HashMap::new(),

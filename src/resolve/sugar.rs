@@ -37,13 +37,42 @@ pub const DEFAULT_PREFIX: &str = "$default:";
 /// `$`, so user code cannot write one.
 pub(super) const HOME_QUAL: &str = "$mod";
 
+/// Separates a [`HOME_QUAL`] module path from a qualifier written in that
+/// module: `$mod::a::$::cc::name` means `cc::name` as module `a` sees it.
+const HOME_SEP: &str = "$";
+
 /// Is `qual` a [`HOME_QUAL`] qualifier?
 pub(super) fn is_home_qual(qual: &[String]) -> bool {
     qual.first().is_some_and(|s| s == HOME_QUAL)
 }
 
+/// A [`HOME_QUAL`] qualifier's module path and the qualifier written in
+/// that module (empty for a free name).
+pub(super) fn split_home(qual: &[String]) -> Option<(&[String], &[String])> {
+    if !is_home_qual(qual) {
+        return None;
+    }
+    let rest = &qual[1..];
+    Some(match rest.iter().position(|s| s == HOME_SEP) {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, &[]),
+    })
+}
+
 fn home_qual(module_path: &[String]) -> Vec<String> {
     std::iter::once(HOME_QUAL.to_string()).chain(module_path.iter().cloned()).collect()
+}
+
+/// `qual` as written in the module `home` names (a [`HOME_QUAL`]): a free
+/// name gets `home`, a qualified one (`cc::Ask`) `home::$::cc`.
+fn home_path(home: &[String], qual: &[String]) -> Vec<String> {
+    if qual.is_empty() {
+        return home.to_vec();
+    }
+    if is_home_qual(qual) {
+        return qual.to_vec();
+    }
+    home.iter().map(String::as_str).chain(std::iter::once(HOME_SEP)).chain(qual.iter().map(String::as_str)).map(str::to_string).collect()
 }
 
 /// State carried from [`expand`] to [`rewrite_calls`].
@@ -451,8 +480,8 @@ impl<'a> Lexical<'a> {
 
     fn path(&self, p: &mut Path) {
         if let LexMode::Qualify(q) = &self.mode {
-            if p.qual.is_empty() && !self.bound(&p.name) {
-                p.qual = q.to_vec();
+            if !p.qual.is_empty() || !self.bound(&p.name) {
+                p.qual = home_path(q, &p.qual);
             }
         }
     }
@@ -685,14 +714,13 @@ fn lexical_walk(bound: &[String], mode: LexMode<'_>, blocks: &mut [&mut Block], 
     }
 }
 
-/// `t` with every unqualified named type qualified by `qual`.
+/// `t` with every named type resolved where the [`HOME_QUAL`] `qual`
+/// names (see [`home_path`]).
 fn qualify_type(t: &TypeExpr, qual: &[String]) -> TypeExpr {
     match t {
         TypeExpr::Named { path, args, span } => {
             let mut path = path.clone();
-            if path.qual.is_empty() {
-                path.qual = qual.to_vec();
-            }
+            path.qual = home_path(qual, &path.qual);
             TypeExpr::Named { path, args: args.iter().map(|a| qualify_type(a, qual)).collect(), span: *span }
         }
         TypeExpr::Tuple(ts, sp) => TypeExpr::Tuple(ts.iter().map(|a| qualify_type(a, qual)).collect(), *sp),
@@ -706,9 +734,7 @@ fn qualify_type(t: &TypeExpr, qual: &[String]) -> TypeExpr {
                     .iter()
                     .map(|l| {
                         let mut name = l.name.clone();
-                        if name.qual.is_empty() {
-                            name.qual = qual.to_vec();
-                        }
+                        name.qual = home_path(qual, &name.qual);
                         RowLabel { name, args: l.args.iter().map(|a| qualify_type(a, qual)).collect(), instance: l.instance.as_ref().map(|i| qualify_type(i, qual)), span: l.span }
                     })
                     .collect(),
@@ -789,8 +815,10 @@ impl<'m> Incomparable<'m> {
     /// The declaration `path` names as module `m` sees it.
     fn resolve(&self, m: usize, path: &Path) -> Option<(usize, String)> {
         let declares = |mi: usize| self.decls.contains(&(mi, path.name.clone()));
-        let qual: Vec<String> = if is_home_qual(&path.qual) { Vec::new() } else { path.qual.clone() };
-        let from = if is_home_qual(&path.qual) { self.mods.find(&path.qual[1..]).unwrap_or(m) } else { m };
+        let (from, qual) = match split_home(&path.qual) {
+            Some((home, rel)) => (self.mods.find(home).unwrap_or(m), rel.to_vec()),
+            None => (m, path.qual.clone()),
+        };
         match self.mods.locate(from, &qual, &path.name, &declares, 0) {
             Some(mi) => Some((mi, path.name.clone())),
             // v0.4-rc4b (Astra H5): a built-in type name this module does

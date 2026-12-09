@@ -228,24 +228,31 @@ pub(crate) fn read_text(path: &Path, code: &'static str) -> PkgResult<String> {
 // ===========================================================================
 
 /// An editor's unsaved buffers laid over the files a package phase reads
-/// ([`with_inputs`]), and every file it read from disk.
+/// ([`with_inputs`]), and every input it read.
 #[derive(Default)]
 struct Inputs {
     /// Unsaved buffers by canonical path.
     overlay: std::collections::HashMap<PathBuf, String>,
-    /// Each file read from disk, with the SHA-256 of the bytes read (`-`
-    /// when it was missing).
+    /// Each input read (from its buffer or the disk), stamped as
+    /// [`input_stamp`] stamps it, or [`STAMP_CONFLICT`] when two reads of
+    /// it saw different content.
     read: std::collections::BTreeMap<PathBuf, String>,
 }
+
+/// The stamp of an input read twice at different contents during one
+/// [`with_inputs`] run: it never matches [`input_stamp`], so the caller
+/// treats the run as raced and checks again.
+pub const STAMP_CONFLICT: &str = "conflict";
 
 thread_local! {
     static INPUTS: std::cell::RefCell<Option<Inputs>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f` with `overlay` (unsaved buffers by canonical path) in place of
-/// those files, and return every file it read from disk, stamped with the
-/// content it saw: the one reader package checks go through, so a caller
-/// can tell whether an input changed while `f` ran.
+/// those files, and return every input it read, buffer or file, stamped
+/// with the content it saw: the one reader package checks go through, so
+/// a caller can tell (with [`input_stamp`]) whether an input changed while
+/// or since `f` ran.
 pub fn with_inputs<R>(overlay: std::collections::HashMap<PathBuf, String>, f: impl FnOnce() -> R) -> (R, std::collections::BTreeMap<PathBuf, String>) {
     let prev = INPUTS.with(|i| i.replace(Some(Inputs { overlay, read: Default::default() })));
     let r = f();
@@ -253,10 +260,32 @@ pub fn with_inputs<R>(overlay: std::collections::HashMap<PathBuf, String>, f: im
     (r, inputs.read)
 }
 
-/// `path` as overlays key it: canonical, or (for a file not on disk yet)
-/// its canonical directory joined with its name.
+/// `path` as overlays key it: canonical, or (for a file not on disk yet,
+/// possibly in directories not created yet) its nearest existing ancestor,
+/// canonical, joined with the rest of the path (`.` and `..` resolved).
 pub fn canonical_path(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+    let mut rest = Vec::new();
+    let mut cur = path;
+    let mut base = loop {
+        match cur.canonicalize() {
+            Ok(c) => break c,
+            Err(_) => {
+                rest.push(cur.components().next_back()?);
+                cur = cur.parent()?;
+            }
+        }
+    };
+    for c in rest.iter().rev() {
+        match c {
+            std::path::Component::Normal(s) => base.push(s),
+            std::path::Component::ParentDir => {
+                base.pop();
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(base)
 }
 
 /// The unsaved buffer laid over `path`, if any.
@@ -271,28 +300,51 @@ fn overlay_text(path: &Path) -> Option<String> {
     })
 }
 
+/// Record a read of `path`; a second read at other content marks it
+/// [`STAMP_CONFLICT`] (Fable rc5 B2: the last read never hides the first).
 fn record_read(path: &Path, stamp: String) {
     INPUTS.with(|i| {
         if let Some(i) = i.borrow_mut().as_mut() {
-            i.read.insert(path.to_path_buf(), stamp);
+            let s = i.read.entry(path.to_path_buf()).or_insert_with(|| stamp.clone());
+            if *s != stamp {
+                *s = STAMP_CONFLICT.into();
+            }
         }
     });
 }
 
-/// Read a package input: the overlay's buffer, else the file (recorded).
-pub fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
-    if let Some(t) = overlay_text(path) {
-        return Ok(t.into_bytes());
+fn stamp_of(r: &std::io::Result<Vec<u8>>) -> String {
+    r.as_ref().map(|b| crate::sha256::sha256_hex(b)).unwrap_or_else(|_| "-".into())
+}
+
+/// The stamp a read of `path` over `overlay` (unsaved buffers by canonical
+/// path) records now: the SHA-256 of the buffer, else of the file (`-`
+/// when missing). Saving, reverting or closing a buffer changes it exactly
+/// when the content a package phase would read changes (Fable rc5 B3).
+pub fn input_stamp(path: &Path, overlay: &std::collections::HashMap<PathBuf, String>) -> String {
+    match canonical_path(path).and_then(|c| overlay.get(&c)) {
+        Some(t) => crate::sha256::sha256_hex(t.as_bytes()),
+        None => stamp_of(&std::fs::read(path)),
     }
-    let r = std::fs::read(path);
-    record_read(path, r.as_ref().map(|b| crate::sha256::sha256_hex(b)).unwrap_or_else(|_| "-".into()));
+}
+
+/// Read a package input: the overlay's buffer, else the file (recorded
+/// either way).
+pub fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
+    let r = match overlay_text(path) {
+        Some(t) => Ok(t.into_bytes()),
+        None => std::fs::read(path),
+    };
+    record_read(path, stamp_of(&r));
     r
 }
 
 /// Does the package input `path` exist (as a buffer or a file)? A missing
-/// file is recorded, so creating it changes the inputs.
+/// file or a buffer is recorded, so creating the file, or editing or
+/// closing the buffer, changes the inputs.
 pub(crate) fn input_is_file(path: &Path) -> bool {
-    if overlay_text(path).is_some() {
+    if let Some(t) = overlay_text(path) {
+        record_read(path, crate::sha256::sha256_hex(t.as_bytes()));
         return true;
     }
     let found = path.is_file();
@@ -367,20 +419,32 @@ pub fn guard_no_symlinks_for(base: &Path, path: &Path, reason: &str) -> PkgResul
 }
 
 /// Refuse (`E_TREE_SYMLINK`) when the directory `path` a command writes
-/// into is a symlink or, for a relative `path`, any directory on the way to
-/// it is: `../X/api` checks `..`, `../X` and `../X/api` (Fable rc4 High).
+/// into is a symlink or, for a relative `path`, any existing directory on
+/// the way to it is: `../X/api` checks `..`, `../X` and `../X/api` (Fable
+/// rc4 High). A missing directory (created later as a real one) does not
+/// end the walk, and `..` steps back over the component before it, which
+/// was checked not to be a link, so `nope/../lnk/api` checks `lnk` (Fable
+/// rc5 High).
 pub fn guard_out_dir(path: &Path, reason: &str) -> PkgResult<()> {
+    use std::path::Component;
     let path: PathBuf = path.components().collect();
     if path.is_absolute() {
         return guard_no_symlinks_for(&path, &path, reason);
     }
     let mut cur = PathBuf::new();
     for c in path.components() {
-        cur.push(c);
+        match c {
+            Component::ParentDir if matches!(cur.components().next_back(), Some(Component::Normal(_))) => {
+                cur.pop();
+                continue;
+            }
+            Component::CurDir => continue,
+            c => cur.push(c),
+        }
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; {}", cur.display(), reason))),
             Ok(_) => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
             Err(e) => return Err(PkgError::io("E_IO", &cur, e)),
         }
     }

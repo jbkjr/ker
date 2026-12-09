@@ -1524,8 +1524,18 @@ impl BuildCoordinator {
             }
         }
         self.stats.entry(name.to_string()).or_default().frontend_runs += 1;
-        let (c, scope) = check_package(pkg, deps)?;
+        // Fable rc5 B2: compile the bytes read once here, and cache the
+        // result only when they are what the fingerprint covers and still
+        // what is on disk afterwards (no edit raced the build).
+        let tree = super::lock::read_tree(&pkg.dir)?;
+        let snapshot = tree.iter().filter_map(|(_, p, b)| Some((super::canonical_path(p)?, String::from_utf8(b.clone()).ok()?))).collect();
+        let (checked, read) = super::with_inputs(snapshot, || check_package(pkg, deps));
+        for (p, stamp) in read {
+            super::record_read(&p, stamp);
+        }
+        let (c, scope) = checked?;
         let report = hash_package(&c, &scope);
+        let cacheable = super::lock::tree_digest(&tree) == pkg.digest && super::lock::compute_tree_digest(&pkg.dir).is_ok_and(|d| d == pkg.digest);
         if let (Some(st), Some(k)) = (&prev, &intact) {
             // A1 / Astra rc2 B1: the semantic hash covers every exported
             // shape (parameter names, defaults, laws, trait-method and
@@ -1536,8 +1546,10 @@ impl BuildCoordinator {
             // reused (Astra rc2 M9): its build id would outlive the switch.
             let caps_now: Vec<String> = package_capabilities(&c, &scope).iter().map(|c| c.as_str().to_string()).collect();
             if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.compiler_build_id == super::compiler_build_id() {
-                let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
-                write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
+                if cacheable {
+                    let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
+                    write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
+                }
                 self.stats.entry(name.to_string()).or_default().warm += 1;
                 return Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Warm, kiface: k.clone(), kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp });
             }
@@ -1545,17 +1557,19 @@ impl BuildCoordinator {
         let artifact = artifact_text(&c, &scope, &report)?;
         let kiface = extract_with_report(&c, &scope, &pkg.manifest.edition, &report);
         let kbytes = kiface.encode();
-        write_atomic(&artifact_path, artifact.as_bytes())?;
-        write_atomic(&kiface_path, &kbytes)?;
-        let state = BuildState {
-            dir,
-            input_fingerprint: fp.clone(),
-            semantic_dep_hash: report.semantic_dep_hash.clone(),
-            kiface_digest: digest_of(&kbytes),
-            artifact_digest: digest_of(artifact.as_bytes()),
-            builds: prev.map(|s| s.builds).unwrap_or(0) + 1,
-        };
-        write_atomic(&self.state_path(name), state.to_text().as_bytes())?;
+        if cacheable {
+            write_atomic(&artifact_path, artifact.as_bytes())?;
+            write_atomic(&kiface_path, &kbytes)?;
+            let state = BuildState {
+                dir,
+                input_fingerprint: fp.clone(),
+                semantic_dep_hash: report.semantic_dep_hash.clone(),
+                kiface_digest: digest_of(&kbytes),
+                artifact_digest: digest_of(artifact.as_bytes()),
+                builds: prev.map(|s| s.builds).unwrap_or(0) + 1,
+            };
+            write_atomic(&self.state_path(name), state.to_text().as_bytes())?;
+        }
         self.stats.entry(name.to_string()).or_default().rebuilds += 1;
         Ok(PackageBuild { name: name.to_string(), outcome: BuildOutcome::Rebuilt, kiface, kiface_path, artifact_path, hashes: Some(report), input_fingerprint: fp })
     }
@@ -1578,15 +1592,23 @@ impl BuildCoordinator {
 
     /// Enforce the root's `ker.caps` against what each dependency's
     /// exported effect rows require.
-    fn check_caps(graph: &DepGraph, built: &BTreeMap<String, Kiface>) -> PkgResult<()> {
+    fn check_caps(graph: &DepGraph, built: &BTreeMap<String, Kiface>, opts: &ResolveOptions) -> PkgResult<()> {
         let root = &graph.packages[&graph.root];
         let caps_path = root.dir.join(CAPS_FILE);
         let caps = if super::input_is_file(&caps_path) { CapsFile::load(&root.dir)? } else { CapsFile::default() };
         // A17/F-M5: every grant names a dependency of this workspace (a
-        // dev-dependency counts even when it is not loaded), and pins the
-        // digest `ker.lock` records for it.
+        // dev-dependency and, Fable rc5 High, its own dependencies count
+        // even when they are not loaded), and pins the digest `ker.lock`
+        // records for it.
+        let mut with_dev: Option<BTreeSet<String>> = None;
         for dep in caps.grants.keys() {
-            if !graph.packages.contains_key(dep) && !root.manifest.dev_dependencies.contains_key(dep) && *dep != graph.root {
+            let known = graph.packages.contains_key(dep)
+                || root.manifest.dev_dependencies.contains_key(dep)
+                || *dep == graph.root
+                || with_dev
+                    .get_or_insert_with(|| resolve_workspace(&root.dir, &ResolveOptions { include_dev: true, ..opts.clone() }).map(|g| g.packages.into_keys().collect()).unwrap_or_default())
+                    .contains(dep);
+            if !known {
                 return Err(PkgError::new("E_CAPS_UNKNOWN_DEP", format!("ker.caps grants `{}`, which is not a dependency of `{}`", dep, graph.root)));
             }
         }
@@ -1624,7 +1646,7 @@ impl BuildCoordinator {
         let mut builds = Vec::new();
         for name in &graph.order {
             if *name == graph.root {
-                Self::check_caps(&graph, &built)?;
+                Self::check_caps(&graph, &built, &self.resolve)?;
                 if !include_root {
                     continue;
                 }
