@@ -69,7 +69,7 @@ pub fn join_within(base: String, rel: String) -> Option[String] {
           Some(base)
         } else {
           let tail = str::join(cs, "/")
-          if str::ends_with(base, "/") { Some("{base}{tail}") } else { Some("{base}/{tail}") }
+          if base == "" { Some(tail) } else if str::ends_with(base, "/") { Some("{base}{tail}") } else { Some("{base}/{tail}") }
         }
       }
     }
@@ -156,7 +156,7 @@ fn fake_files(body: () -> a ! {ReadFS | e}) -> a ! e {
 test "fs path helpers" {
   let ok = normalize("a/./b/../c") == Some("a/c") and normalize("/x/../../y") == Some("/y") and normalize("../etc") == None and normalize("") == Some(".")
   assert ok
-  let ok2 = join_within("/srv/data", "in/x.csv") == Some("/srv/data/in/x.csv") and join_within("/srv", "../etc/passwd") == None and join_within("/srv", "/etc") == None
+  let ok2 = join_within("/srv/data", "in/x.csv") == Some("/srv/data/in/x.csv") and join_within("/srv/data/", "in/x.csv") == Some("/srv/data/in/x.csv") and join_within("", "etc/passwd") == Some("etc/passwd") and join_within("/srv", ".") == Some("/srv") and join_within("/srv", "../etc/passwd") == None and join_within("/srv", "/etc") == None
   assert ok2
   let ok3 = base_name("/a/b.tar.gz") == "b.tar.gz" and dir_name("/a/b.tar.gz") == "/a" and dir_name("b") == "." and extension("/a/b.tar.gz") == Some("gz")
   assert ok3

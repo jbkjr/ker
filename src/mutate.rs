@@ -14,16 +14,17 @@
 //!   `not (g)`, `return e` → `return not (e)`.
 //!
 //! Each mutant is the original text with one span replaced. [`run`] first
-//! runs the unmutated suite (it must pass), then for each mutant writes the
-//! mutated file into a scratch directory, type-checks it in process (a
-//! mutant that no longer checks is *unviable* and not counted), and runs
-//! `ker test` on it with a timeout. A failing suite or a timeout kills the
-//! mutant; a passing suite lets it survive. The kill rate is
-//! killed / (killed + survived), and the report lists every survivor: each
-//! one is a behaviour change no test noticed.
+//! runs the unmutated suite on both the target and a scratch copy (both must
+//! pass), then for each mutant writes the mutated file into a scratch
+//! directory, type-checks it (a mutant that no longer checks is *unviable*
+//! and not counted), and runs `ker test` on it with a timeout. A failing
+//! suite or a timeout kills the mutant; a passing suite lets it survive. The
+//! kill rate is killed / (killed + survived), and the report lists every
+//! survivor: each one is a behaviour change no test noticed. If mutants were
+//! generated but none were viable, `run` fails with `E_MUTATE_ALL_UNVIABLE`.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -312,12 +313,13 @@ impl MutationReport {
         self.results.iter().filter(|r| r.outcome == Outcome::Survived).map(|r| &r.mutant).collect()
     }
 
-    /// killed / (killed + survived); 1.0 when nothing was viable.
+    /// killed / (killed + survived); 1.0 when no mutants were proposed, 0.0
+    /// when mutants were proposed but none were viable.
     pub fn kill_rate(&self) -> f64 {
         let k = self.killed();
         let viable = k + self.survivors().len();
         if viable == 0 {
-            1.0
+            if self.results.is_empty() { 1.0 } else { 0.0 }
         } else {
             k as f64 / viable as f64
         }
@@ -371,7 +373,8 @@ impl MutationReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MutateError {
-    /// `E_MUTATE_IO`, `E_MUTATE_PARSE`, `E_MUTATE_BASELINE`, `E_MUTATE_SPAWN`.
+    /// `E_MUTATE_IO`, `E_MUTATE_PARSE`, `E_MUTATE_BASELINE`, `E_MUTATE_SPAWN`,
+    /// `E_MUTATE_ALL_UNVIABLE`.
     pub code: &'static str,
     pub message: String,
 }
@@ -393,8 +396,7 @@ enum RunEnd {
     TimedOut,
 }
 
-/// `ker test FILE` with a deadline. Output is discarded.
-fn run_suite(opts: &MutateOptions, file: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
+fn suite_cmd(opts: &MutateOptions, file: &Path) -> Command {
     let mut cmd = Command::new(&opts.ker);
     cmd.arg("test").arg("--seed").arg(opts.seed.to_string());
     if let Some(n) = opts.samples {
@@ -404,7 +406,12 @@ fn run_suite(opts: &MutateOptions, file: &Path, limit: Duration) -> Result<RunEn
         // A package: never answer from the hermetic test cache.
         cmd.arg("--no-cache");
     }
-    run_ker(cmd, file, limit)
+    cmd
+}
+
+/// `ker test FILE` with a deadline. Output is discarded.
+fn run_suite(opts: &MutateOptions, file: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
+    run_ker(suite_cmd(opts, file), file, limit)
 }
 
 /// `ker check DIR` (a package copy) with a deadline: whether a mutant
@@ -433,6 +440,42 @@ fn run_ker(mut cmd: Command, file: &Path, limit: Duration) -> Result<RunEnd, Mut
     }
 }
 
+/// Run a `ker` command for baseline validation, capturing stderr/stdout so a
+/// failing baseline reports the underlying diagnostic.
+fn run_ker_captured(mut cmd: Command, file: &Path, limit: Duration) -> Result<(RunEnd, String), MutateError> {
+    use std::io::Read;
+    cmd.arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| err("E_MUTATE_SPAWN", format!("cannot run {}: {e}", cmd.get_program().to_string_lossy())))?;
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out_t = drain(child.stdout.take().map(|x| Box::new(x) as Box<dyn Read + Send>));
+    let err_t = drain(child.stderr.take().map(|x| Box::new(x) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break RunEnd::Exit(status.code().unwrap_or(-1)),
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break RunEnd::TimedOut;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(err("E_MUTATE_SPAWN", format!("waiting for ker: {e}"))),
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    let detail = if !stderr.trim().is_empty() { stderr.trim().to_string() } else { stdout.trim().to_string() };
+    Ok((end, detail))
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -450,7 +493,7 @@ fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() && !name.starts_with('.') && name != "target" {
+            if ft.is_dir() && !name.starts_with('.') && !(dir == root && (name == "target" || name == "ker-target")) {
                 walk(root, &path, out)?;
             } else if ft.is_file() && name.ends_with(".ker") {
                 let text = std::fs::read_to_string(&path).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display())))?;
@@ -465,21 +508,144 @@ fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
     Ok(out)
 }
 
-/// Copy a package (without `target/` and hidden entries) to `to`.
+/// Lexically normalize an absolute path (resolving `.` and `..`) when
+/// `canonicalize()` cannot reach a missing target.
+fn normalize_abs(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Relative path from canonical `base` to canonical `target` (matching
+/// `crate::pkg::lock::relative_path`, keeping manifest path dependencies
+/// relative as `manifest.rs` requires while still resolving to the exact
+/// canonical dependency directory from inside scratch).
+fn relative_path(base: &Path, target: &Path) -> String {
+    let b: Vec<Component> = base.components().collect();
+    let t: Vec<Component> = target.components().collect();
+    let common = b.iter().zip(&t).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..b.len() {
+        parts.push("..".into());
+    }
+    for c in &t[common..] {
+        parts.push(c.as_os_str().to_string_lossy().to_string());
+    }
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Rebase a relative path from `from_canon` so it resolves to the same
+/// canonical directory when interpreted relative to `to_canon`.
+fn rebase_rel_path(from_canon: &Path, to_canon: &Path, rel: &str) -> String {
+    let joined = from_canon.join(rel);
+    let target = joined.canonicalize().unwrap_or_else(|_| normalize_abs(&joined));
+    relative_path(to_canon, &target)
+}
+
+/// Copy a package (without root `target/`/`ker-target/` and hidden entries)
+/// to `to`, rebasing relative `path = "..."` / `registry = "..."` entries in
+/// the copied `ker.toml` (and `ker.lock` when present) so dependencies
+/// resolve cleanly from inside the scratch directory.
 fn copy_package(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)?.flatten() {
-        let name = entry.file_name();
-        let lossy = name.to_string_lossy();
-        if lossy.starts_with('.') || lossy == "target" {
-            continue;
+    fn copy_tree(root: &Path, cur: &Path, dst: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(cur)?.flatten() {
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            if lossy.starts_with('.') || (cur == root && (lossy == "target" || lossy == "ker-target")) {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                copy_tree(root, &entry.path(), &dst.join(&name))?;
+            } else if ft.is_file() {
+                std::fs::copy(entry.path(), dst.join(&name))?;
+            }
         }
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            copy_package(&entry.path(), &to.join(&name))?;
-        } else if ft.is_file() {
-            std::fs::copy(entry.path(), to.join(&name))?;
+        Ok(())
+    }
+    copy_tree(from, from, to)?;
+    let from_canon = from.canonicalize()?;
+    let to_canon = to.canonicalize()?;
+    if let Ok(mut manifest) = crate::pkg::manifest::load_manifest(to) {
+        let mut changed = false;
+        for dep in manifest.dependencies.values_mut().chain(manifest.dev_dependencies.values_mut()) {
+            match &mut dep.source {
+                crate::pkg::manifest::DepSource::Path(p) => {
+                    *p = rebase_rel_path(&from_canon, &to_canon, p);
+                    changed = true;
+                }
+                crate::pkg::manifest::DepSource::Registry { registry, .. } if !Path::new(registry).is_absolute() => {
+                    *registry = rebase_rel_path(&from_canon, &to_canon, registry);
+                    changed = true;
+                }
+                _ => {}
+            }
         }
+        if changed {
+            std::fs::write(to.join(crate::pkg::manifest::MANIFEST_FILE), manifest.to_toml())?;
+        }
+    }
+    if to.join(crate::pkg::lock::LOCK_FILE).is_file() {
+        if let Ok(mut lock) = crate::pkg::lock::Lockfile::load(to) {
+            let mut changed = false;
+            for lp in lock.packages.values_mut() {
+                match &mut lp.source {
+                    crate::pkg::lock::LockSource::Path(p) => {
+                        *p = rebase_rel_path(&from_canon, &to_canon, p);
+                        changed = true;
+                    }
+                    crate::pkg::lock::LockSource::Registry(p) if !Path::new(p).is_absolute() => {
+                        *p = rebase_rel_path(&from_canon, &to_canon, p);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                lock.write(to).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.message))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prepare a worker scratch directory for single-file mutation testing,
+/// preserving any sibling/nested `.ker` modules imported by the target file.
+fn prepare_single_dir(dir: &Path, name: &str, src: &str, extras: &[(PathBuf, String)]) -> Result<PathBuf, MutateError> {
+    std::fs::create_dir_all(dir).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", dir.display())))?;
+    for (rel, text) in extras {
+        let dst = dir.join(rel);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", p.display())))?;
+        }
+        std::fs::write(&dst, text).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", dst.display())))?;
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, src).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Fail loudly when mutants were generated but zero were viable.
+fn ensure_any_viable(target: &Path, results: &[MutantResult]) -> Result<(), MutateError> {
+    let viable = results.iter().filter(|r| !matches!(r.outcome, Outcome::Unviable(_))).count();
+    if !results.is_empty() && viable == 0 {
+        return Err(err(
+            "E_MUTATE_ALL_UNVIABLE",
+            format!("{}: all {} mutant(s) were unviable (0 viable mutants tested)", target.display(), results.len()),
+        ));
     }
     Ok(())
 }
@@ -498,19 +664,46 @@ fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, Muta
         }
     }
     for (i, (_, m)) in all.iter_mut().enumerate() {
-        m.id = i;
+        m.id = i + 1;
     }
     let started = Instant::now();
-    match run_suite(opts, root, Duration::from_secs(600))? {
-        RunEnd::Exit(0) => {}
-        RunEnd::Exit(code) => return Err(err("E_MUTATE_BASELINE", format!("`ker test {}` fails before any mutation (exit {code}); mutation testing needs a passing suite", root.display()))),
-        RunEnd::TimedOut => return Err(err("E_MUTATE_BASELINE", "the unmutated suite did not finish in 600 s")),
+    match run_ker_captured(suite_cmd(opts, root), root, Duration::from_secs(600))? {
+        (RunEnd::Exit(0), _) => {}
+        (RunEnd::Exit(code), detail) => {
+            let extra = if detail.is_empty() { String::new() } else { format!("\n{detail}") };
+            return Err(err("E_MUTATE_BASELINE", format!("`ker test {}` fails before any mutation (exit {code}); mutation testing needs a passing suite{extra}", root.display())));
+        }
+        (RunEnd::TimedOut, _) => return Err(err("E_MUTATE_BASELINE", "the unmutated suite did not finish in 600 s")),
     }
     let baseline = started.elapsed();
     let timeout = opts.timeout.unwrap_or_else(|| (baseline * 10).max(Duration::from_secs(5)));
     let scratch_root = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);
     static PKG_RUNS: AtomicUsize = AtomicUsize::new(0);
     let scratch = Scratch(scratch_root.join(format!("ker-mutate-pkg-{}-{}", std::process::id(), PKG_RUNS.fetch_add(1, Ordering::SeqCst))));
+
+    // Verify the unmutated scratch copy once before mutating so broken path
+    // deps or scratch setup fail loudly instead of marking every mutant unviable.
+    let w0 = scratch.0.join("w0");
+    copy_package(root, &w0).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", w0.display())))?;
+    let mut check_cmd = Command::new(&opts.ker);
+    check_cmd.arg("check");
+    match run_ker_captured(check_cmd, &w0, timeout)? {
+        (RunEnd::Exit(0), _) => {}
+        (RunEnd::Exit(code), detail) => {
+            let extra = if detail.is_empty() { String::new() } else { format!("\n{detail}") };
+            return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` fails `ker check` before any mutation (exit {code}){extra}", root.display())));
+        }
+        (RunEnd::TimedOut, _) => return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` timed out during `ker check`", root.display()))),
+    }
+    match run_ker_captured(suite_cmd(opts, &w0), &w0, timeout)? {
+        (RunEnd::Exit(0), _) => {}
+        (RunEnd::Exit(code), detail) => {
+            let extra = if detail.is_empty() { String::new() } else { format!("\n{detail}") };
+            return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` fails `ker test` before any mutation (exit {code}){extra}", root.display())));
+        }
+        (RunEnd::TimedOut, _) => return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` timed out during baseline `ker test`", root.display()))),
+    }
+
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<MutantResult>> = Mutex::new(Vec::new());
     let failure: Mutex<Option<MutateError>> = Mutex::new(None);
@@ -519,9 +712,11 @@ fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, Muta
             let (next, results, failure, all, files, scratch) = (&next, &results, &failure, &all, &files, &scratch.0);
             s.spawn(move || {
                 let dir = scratch.join(format!("w{worker}"));
-                if let Err(e) = copy_package(root, &dir) {
-                    *failure.lock().unwrap() = Some(err("E_MUTATE_IO", format!("{}: {e}", dir.display())));
-                    return;
+                if worker != 0 {
+                    if let Err(e) = copy_package(root, &dir) {
+                        *failure.lock().unwrap() = Some(err("E_MUTATE_IO", format!("{}: {e}", dir.display())));
+                        return;
+                    }
                 }
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -560,6 +755,7 @@ fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, Muta
     }
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.mutant.id);
+    ensure_any_viable(root, &results)?;
     Ok(MutationReport { file: root.to_path_buf(), results, baseline, timeout })
 }
 
@@ -573,11 +769,35 @@ pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateEr
     let all = mutants(&src).map_err(|e| err("E_MUTATE_PARSE", e))?;
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main.ker".into());
 
+    // Discover transitively imported sibling / nested `.ker` modules so they
+    // are copied into each worker's scratch directory alongside the target.
+    let mut extra_modules: Vec<(PathBuf, String)> = Vec::new();
+    let parent = file.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    if let Ok(front) = crate::driver::load_path(file) {
+        for sf in front.sources.files() {
+            if sf.id == front.entry || sf.name.starts_with('<') {
+                continue;
+            }
+            let p = Path::new(&sf.name);
+            let rel = if parent.as_os_str().is_empty() {
+                p.to_path_buf()
+            } else if let Ok(r) = p.strip_prefix(&parent) {
+                r.to_path_buf()
+            } else {
+                continue;
+            };
+            extra_modules.push((rel, sf.text.clone()));
+        }
+    }
+
     let started = Instant::now();
-    match run_suite(opts, file, Duration::from_secs(600))? {
-        RunEnd::Exit(0) => {}
-        RunEnd::Exit(code) => return Err(err("E_MUTATE_BASELINE", format!("`ker test {}` fails before any mutation (exit {code}); mutation testing needs a passing suite", file.display()))),
-        RunEnd::TimedOut => return Err(err("E_MUTATE_BASELINE", "the unmutated suite did not finish in 600 s")),
+    match run_ker_captured(suite_cmd(opts, file), file, Duration::from_secs(600))? {
+        (RunEnd::Exit(0), _) => {}
+        (RunEnd::Exit(code), detail) => {
+            let extra = if detail.is_empty() { String::new() } else { format!("\n{detail}") };
+            return Err(err("E_MUTATE_BASELINE", format!("`ker test {}` fails before any mutation (exit {code}); mutation testing needs a passing suite{extra}", file.display())));
+        }
+        (RunEnd::TimedOut, _) => return Err(err("E_MUTATE_BASELINE", "the unmutated suite did not finish in 600 s")),
     }
     let baseline = started.elapsed();
     let timeout = opts.timeout.unwrap_or_else(|| (baseline * 10).max(Duration::from_secs(5)));
@@ -588,19 +808,43 @@ pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateEr
     let scratch = Scratch(root.join(unique));
     std::fs::create_dir_all(&scratch.0).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", scratch.0.display())))?;
 
+    // Verify the unmutated scratch copy once before mutating so missing
+    // sibling imports or scratch issues fail loudly instead of yielding 0 viable.
+    let w0 = scratch.0.join("w0");
+    let w0_path = prepare_single_dir(&w0, &name, &src, &extra_modules)?;
+    let w0_checked = crate::driver::check(crate::driver::load(&w0_path.display().to_string(), &src, &crate::driver::dir_loader(w0.clone())));
+    if let Some(d) = w0_checked.errors().next() {
+        return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` fails to check before any mutation: {}", file.display(), d.message)));
+    }
+    match run_ker_captured(suite_cmd(opts, &w0_path), &w0_path, timeout)? {
+        (RunEnd::Exit(0), _) => {}
+        (RunEnd::Exit(code), detail) => {
+            let extra = if detail.is_empty() { String::new() } else { format!("\n{detail}") };
+            return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` fails `ker test` before any mutation (exit {code}){extra}", file.display())));
+        }
+        (RunEnd::TimedOut, _) => return Err(err("E_MUTATE_BASELINE", format!("scratch copy of `{}` timed out during baseline `ker test`", file.display()))),
+    }
+
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<MutantResult>> = Mutex::new(Vec::new());
     let failure: Mutex<Option<MutateError>> = Mutex::new(None);
     std::thread::scope(|s| {
         for worker in 0..opts.jobs.max(1) {
-            let (next, results, failure, all, src, scratch, name) = (&next, &results, &failure, &all, &src, &scratch.0, &name);
+            let (next, results, failure, all, src, scratch, name, extras) = (&next, &results, &failure, &all, &src, &scratch.0, &name, &extra_modules);
             s.spawn(move || {
                 let dir = scratch.join(format!("w{worker}"));
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    *failure.lock().unwrap() = Some(err("E_MUTATE_IO", format!("{}: {e}", dir.display())));
-                    return;
-                }
-                let path = dir.join(name);
+                let path = if worker == 0 {
+                    dir.join(name)
+                } else {
+                    match prepare_single_dir(&dir, name, src, extras) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            *failure.lock().unwrap() = Some(e);
+                            return;
+                        }
+                    }
+                };
+                let loader = crate::driver::dir_loader(dir.clone());
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(m) = all.get(i) else { break };
@@ -608,7 +852,7 @@ pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateEr
                         break;
                     }
                     let text = apply(src, m);
-                    let checked = crate::driver::check_str(name, &text);
+                    let checked = crate::driver::check(crate::driver::load(&path.display().to_string(), &text, &loader));
                     let outcome = if let Some(d) = checked.errors().next() {
                         Outcome::Unviable(d.message.clone())
                     } else if let Err(e) = std::fs::write(&path, &text) {
@@ -635,13 +879,14 @@ pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateEr
     }
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.mutant.id);
+    ensure_any_viable(file, &results)?;
     Ok(MutationReport { file: file.to_path_buf(), results, baseline, timeout })
 }
 
 /// `ker mutate FILE [--timeout-ms N] [--jobs N] [--seed N] [--samples N]
 /// [--min-kill-rate PCT] [--json] [--list]`. Exit 0 when the kill rate
 /// meets the minimum (default 0), 1 when it does not, 2 on usage or
-/// setup errors.
+/// setup errors (including `E_MUTATE_ALL_UNVIABLE`).
 pub fn run_cli(ker: &Path, args: &[String], out: &mut dyn std::io::Write, errw: &mut dyn std::io::Write) -> i32 {
     let mut opts = MutateOptions::new(ker);
     let (mut file, mut json, mut list, mut min_rate) = (None, false, false, 0.0f64);

@@ -74,7 +74,7 @@ commands:\n\
                                unsupported features unless --allow-eval-fallback is passed;\n\
                                --native-only, --no-reuse, --asan and --opt <0-3> imply --native;\n\
                                --stats works on both\n\
-  run --record PATH [--trace-mask EFFECT,...] FILE | run --replay PATH FILE\n\
+  run --record PATH [--trace-mask EFFECT,...] FILE | run --replay PATH [--trace-mask EFFECT,...] FILE\n\
                                record every host effect of an evaluator run (stdout, stderr,\n\
                                stdin, files, clock, randomness, network, processes) to a\n\
                                digest-sealed NDJSON trace, or rerun from a trace with no host\n\
@@ -115,7 +115,7 @@ pub fn main() -> i32 {
 /// Parsed command-line options of one command.
 struct Opts {
     flags: Vec<String>,
-    values: HashMap<String, String>,
+    values: HashMap<String, Vec<String>>,
     positional: Vec<String>,
 }
 
@@ -125,7 +125,11 @@ impl Opts {
     }
 
     fn value(&self, f: &str) -> Option<&str> {
-        self.values.get(f).map(|s| s.as_str())
+        self.values.get(f).and_then(|v| v.last()).map(|s| s.as_str())
+    }
+
+    fn values_of(&self, f: &str) -> &[String] {
+        self.values.get(f).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
     fn file(&self, i: usize) -> Option<&str> {
@@ -174,7 +178,7 @@ fn parse_opts(args: &[String], bools: &[&str], valued: &[&str]) -> Result<Opts, 
                     v.clone()
                 }
             };
-            o.values.insert(name, v);
+            o.values.entry(name).or_default().push(v);
         } else if bools.contains(&name.as_str()) {
             if inline.is_some() {
                 return Err(format!("option `{}` does not take a value", name));
@@ -839,8 +843,8 @@ fn check_trace_options(opts: &Opts, err: &mut dyn Write) -> Result<(), i32> {
         let _ = writeln!(err, "error: --record and --replay cannot be combined: record a run first, then replay its trace");
         return Err(2);
     }
-    if opts.value("--trace-mask").is_some() && !record {
-        let _ = writeln!(err, "error: --trace-mask chooses what --record leaves out of a trace (a replay reads the mask from the trace), so it needs --record");
+    if opts.value("--trace-mask").is_some() && !record && !replay {
+        let _ = writeln!(err, "error: --trace-mask chooses which effects stay outside a trace, so it needs --record or --replay");
         return Err(2);
     }
     if record || replay {
@@ -856,26 +860,93 @@ fn check_trace_options(opts: &Opts, err: &mut dyn Write) -> Result<(), i32> {
 }
 
 fn trace_policy(opts: &Opts, err: &mut dyn Write) -> Result<TracePolicy, i32> {
-    let Some(list) = opts.value("--trace-mask") else { return Ok(TracePolicy::record_all()) };
     let mut kinds = Vec::new();
-    for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match EffectKind::parse(name) {
-            Some(k) => kinds.push(k),
-            None => {
-                let known: Vec<&str> = EffectKind::ALL.iter().map(|k| k.as_str()).collect();
-                let _ = writeln!(err, "error: --trace-mask: `{name}` is not a host effect (expected one of {})", known.join(", "));
-                return Err(2);
+    for list in opts.values_of("--trace-mask") {
+        for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match EffectKind::parse(name) {
+                Some(k) => kinds.push(k),
+                None => {
+                    let known: Vec<&str> = EffectKind::ALL.iter().map(|k| k.as_str()).collect();
+                    let _ = writeln!(err, "error: --trace-mask: `{name}` is not a host effect (expected one of {})", known.join(", "));
+                    return Err(2);
+                }
             }
         }
     }
     Ok(TracePolicy::masking(&kinds))
 }
 
+/// Deterministic SHA-256 over all user source files in `c` (single-file or
+/// package input), recorded in the L5 trace header as `program_hash`.
+fn program_hash(c: &Checked) -> String {
+    let mut parts: Vec<(&str, String, &str)> = c
+        .sources
+        .files()
+        .iter()
+        .filter(|f| !f.name.starts_with("<std") && f.module.first().map(|m| m.as_str()) != Some("std"))
+        .map(|f| {
+            let role = if f.id == c.entry { "entry" } else { "mod" };
+            let key = if f.id == c.entry {
+                f.module.join("::")
+            } else if f.name.starts_with("pkg:") || f.name.starts_with("kiface:") {
+                f.name.clone()
+            } else {
+                f.module.join("::")
+            };
+            (role, key, f.sha256_digest())
+        })
+        .collect();
+    parts.sort();
+    let mut buf = String::from("ker-program-hash/v1\n");
+    for (role, key, digest) in parts {
+        buf.push_str(role);
+        buf.push('\t');
+        buf.push_str(&key);
+        buf.push('\t');
+        buf.push_str(digest);
+        buf.push('\n');
+    }
+    format!("sha256:{}", crate::sha256::sha256_hex(buf.as_bytes()))
+}
+
+/// Whether writing the `--record` trace to `target` would overwrite the entry
+/// file or any loaded source file of `c`.
+fn record_would_overwrite_source(c: &Checked, opts: &Opts, target: &Path) -> Option<String> {
+    if let Some(arg0) = opts.file(0) {
+        let p = Path::new(arg0);
+        if p.is_file() && same_file(p, target) {
+            return Some(arg0.to_string());
+        }
+    }
+    let root = Path::new(opts.file(0).unwrap_or("."));
+    for f in c.sources.files() {
+        if f.name.starts_with('<') {
+            continue;
+        }
+        if let Some(rest) = f.name.strip_prefix("pkg:") {
+            if let Some((_, rel)) = rest.split_once('/') {
+                let cand = root.join(rel);
+                if cand.is_file() && same_file(&cand, target) {
+                    return Some(cand.display().to_string());
+                }
+            }
+        } else {
+            let p = Path::new(&f.name);
+            if p.is_file() && same_file(p, target) {
+                return Some(f.name.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Runs `main` on the evaluator behind a recording or replaying host. A
 /// recorded run writes its trace even when it traps, so the failure can be
-/// replayed. A replay prints what the recorded run printed, then reports
-/// the first divergence (`E_REPLAY_MISMATCH`), any recorded calls left over
-/// (`E_REPLAY_UNCONSUMED`), or a trace that fails its digest
+/// replayed. A replay verifies `--trace-mask` against the trace header before
+/// running live effects, verifies `program_hash`, streams verified `Stdout`
+/// and `Stderr` in exact recorded interleaved order, and aborts immediately
+/// on the first divergence (`E_REPLAY_MISMATCH`), any recorded calls left
+/// over (`E_REPLAY_UNCONSUMED`), or a trace that fails its digest
 /// (`E_TRACE_DIGEST`).
 fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn Write) -> i32 {
     if let Some(path) = opts.value("--record") {
@@ -883,8 +954,13 @@ fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn 
             Ok(p) => p,
             Err(code) => return code,
         };
+        if let Some(src) = record_would_overwrite_source(c, opts, Path::new(path)) {
+            let _ = writeln!(err, "error: the trace output `{path}` would overwrite the source file `{src}`.\nhint: choose another path for `--record`.");
+            return 2;
+        }
         let name = c.sources.get(c.entry).name.clone();
-        let mut host = RecordingHost::new(StdHost::new(), &name, &policy);
+        let ph = program_hash(c);
+        let mut host = RecordingHost::new_with_hash(StdHost::new(), &name, ph, &policy);
         let result = eval::run_main_with(p, &mut host);
         let (_, trace) = host.finish();
         let _ = std::io::stdout().flush();
@@ -895,6 +971,10 @@ fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn 
         return report_eval(c, p, result, stats, err);
     }
     let Some(path) = opts.value("--replay") else { return run_on_evaluator(c, p, stats, err) };
+    let cli_policy = match trace_policy(opts, err) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -916,22 +996,45 @@ fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn 
             return 1;
         }
     };
-    let mut host = match ReplayHost::new(trace, StdHost::new()) {
+    // H2: never trust `"masked"` from the trace header alone; require the CLI
+    // `--trace-mask` set to match before executing any code or live effects.
+    if let Err(e) = trace.check_policy(&cli_policy) {
+        let _ = writeln!(err, "{e}");
+        return 1;
+    }
+    let ph = program_hash(c);
+    let prog_check = trace.check_program_hash(&ph);
+    // If any effect is masked (live effects would execute), refuse a
+    // mismatched program immediately before executing a single instruction.
+    if let Err(ref pe) = prog_check {
+        if !trace.masked.is_empty() {
+            let _ = writeln!(err, "{pe}");
+            return 1;
+        }
+    }
+    let mut host = match ReplayHost::with_policy(trace, &cli_policy, StdHost::new()) {
         Ok(h) => h,
         Err(e) => {
             let _ = writeln!(err, "{e}");
             return 1;
         }
     };
+    // Astra #10: emit verified Stdout and Stderr immediately in recorded
+    // interleaved order when the program matches (suppress output when
+    // program_hash mismatches so no stale output leaks before the error).
+    host.stream_output = prog_check.is_ok();
     let result = eval::run_main_with(p, &mut host);
-    {
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(host.stdout.as_bytes());
-        let _ = stdout.flush();
-    }
-    let _ = write!(err, "{}", host.stderr);
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     if let Err(e) = host.finish() {
         let _ = writeln!(err, "{e}");
+        if let Err(pe) = prog_check {
+            let _ = writeln!(err, "{pe}");
+        }
+        return 1;
+    }
+    if let Err(pe) = prog_check {
+        let _ = writeln!(err, "{pe}");
         return 1;
     }
     report_eval(c, p, result, stats, err)

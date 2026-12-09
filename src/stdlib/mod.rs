@@ -14,12 +14,17 @@
 //! only exposes the sources and a way to check and test them
 //! ([`check_module`], [`test_module`]).
 
+#[cfg(test)]
 pub mod arena;
 pub mod bigint;
+#[cfg(test)]
 pub mod bytes_pack;
+#[cfg(test)]
 pub mod csv;
 pub mod json_codec;
+#[cfg(test)]
 pub mod regex;
+#[cfg(test)]
 pub mod time_proc_cli;
 
 use crate::driver::{self, Checked};
@@ -115,5 +120,23 @@ mod tests {
             assert!(!report.outcomes.is_empty(), "{} has no tests", m.path);
             assert!(report.ok(), "{}: {} test(s) failed", m.path, report.failed());
         }
+    }
+
+    #[test]
+    fn regex_oracle_is_linear_on_catastrophic_patterns() {
+        use std::time::{Duration, Instant};
+        let hay = "a".repeat(50_000);
+        for pat in ["(a+)+b", "(a|aa)*c", "(a*)*b"] {
+            let re = regex::Regex::new(pat).unwrap();
+            let t = Instant::now();
+            assert!(!re.is_match(&hay));
+            let took = t.elapsed();
+            let limit = if cfg!(debug_assertions) { Duration::from_millis(500) } else { Duration::from_millis(50) };
+            assert!(took < limit, "{pat} on 50k a's took {took:?}");
+        }
+        let re = regex::Regex::new(r"(\w+)@(\w+)\.com").unwrap();
+        let hay2 = "mail ada@example.com now";
+        let caps = re.captures(hay2).unwrap();
+        assert_eq!((caps.text(hay2, 1), caps.text(hay2, 2)), (Some("ada"), Some("example")));
     }
 }
