@@ -181,48 +181,82 @@ fn fence_of(line: &str) -> Option<(char, usize, &str)> {
 /// four-backtick fence can wrap a three-backtick one. A fence left open at
 /// the end becomes a doctest that fails with `E_DOCTEST_UNTERMINATED`
 /// instead of silently testing nothing (Fable F-H1).
+///
+/// List items are containers too (Fable rc3 `mdlist`): a fence belongs to
+/// the innermost open item whose content column its line reaches, and its
+/// indentation (at most three spaces) counts from that column, so fences
+/// under `10.` or a wide `-    ` marker run while eight spaces under a
+/// nested item is indented code. A fence ends with its item. An HTML
+/// comment block (`<!--` through `-->`) holds no fences.
 pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = (usize, &'a str)>) -> Vec<DocTest> {
     let mut out = Vec::new();
-    // (fence char, run length, mode, opening line, source, quote depth)
-    let mut open: Option<(char, usize, Option<DocTestMode>, usize, String, usize)> = None;
+    // (fence char, run length, mode, opening line, source, quote depth, content column)
+    let mut open: Option<(char, usize, Option<DocTestMode>, usize, String, usize, usize)> = None;
     let mut index = 0;
+    // Content columns of the open list items, innermost last, and the
+    // blockquote depth they were opened at.
+    let mut lists: Vec<usize> = Vec::new();
+    let mut list_depth = 0;
+    let mut in_comment = false;
     for (line_no, raw) in lines {
         // A fence inside a blockquote (a `> ` line opening a `ker` fence) is a code block too
         // (Fable rc2: it was neither run nor counted).
         let (depth, text) = unquote(raw);
-        if let Some((_, _, mode, start, src, d)) = &mut open {
-            // Leaving the blockquote that holds a fence ends it (CommonMark).
-            if depth < *d {
+        let blank = text.trim().is_empty();
+        let indent = text.len() - text.trim_start_matches(' ').len();
+        if let Some((ch, n, mode, start, src, d, col)) = &mut open {
+            let text = if depth > *d { requote(raw, *d) } else { text };
+            // Leaving the blockquote or list item that holds a fence ends
+            // it (CommonMark); a closing fence there still closes it.
+            let left = depth < *d || (!blank && indent < *col);
+            let closes = fence_of(strip_cols(text, *col)).is_some_and(|(c, m, info)| c == *ch && m >= *n && info.trim().is_empty());
+            if left || closes {
                 if let Some(mode) = *mode {
                     out.push(DocTest { file: file.into(), item: item.into(), block_index: index, line: *start, source: std::mem::take(src), mode });
                     index += 1;
                 }
                 open = None;
+                if closes {
+                    continue;
+                }
+            } else {
+                src.push_str(text);
+                src.push('\n');
+                continue;
             }
         }
-        match &mut open {
-            Some((ch, n, mode, start, src, d)) => {
-                let text = if depth > *d { requote(raw, *d) } else { text };
-                let closes = fence_of(text).is_some_and(|(c, m, info)| c == *ch && m >= *n && info.trim().is_empty());
-                if closes {
-                    if let Some(mode) = *mode {
-                        out.push(DocTest { file: file.into(), item: item.into(), block_index: index, line: *start, source: std::mem::take(src), mode });
-                        index += 1;
-                    }
-                    open = None;
-                } else {
-                    src.push_str(text);
-                    src.push('\n');
-                }
-            }
-            None => {
-                if let Some((ch, n, info)) = fence_of(text) {
-                    open = Some((ch, n, fence_mode(info), line_no, String::new(), depth));
-                }
-            }
+        if in_comment {
+            in_comment = !text.contains("-->");
+            continue;
+        }
+        if depth != list_depth {
+            lists.clear();
+            list_depth = depth;
+        }
+        if blank {
+            continue;
+        }
+        // Items this line is not indented into are closed.
+        while lists.last().is_some_and(|c| indent < *c) {
+            lists.pop();
+        }
+        let mut col = lists.last().copied().unwrap_or(0);
+        let mut rest = strip_cols(text, col);
+        // New list items opened on this line, each moving the content column.
+        while let Some((width, inner)) = list_marker(rest) {
+            col += width;
+            lists.push(col);
+            rest = inner;
+        }
+        if fence_of(rest).is_none() && rest.len() - rest.trim_start_matches(' ').len() <= 3 && rest.trim_start().starts_with("<!--") {
+            in_comment = !rest.contains("-->");
+            continue;
+        }
+        if let Some((ch, n, info)) = fence_of(rest) {
+            open = Some((ch, n, fence_mode(info), line_no, String::new(), depth, col));
         }
     }
-    if let Some((ch, n, _, start, _, _)) = open {
+    if let Some((ch, n, _, start, _, _, _)) = open {
         let fence: String = std::iter::repeat_n(ch, n).collect();
         out.push(DocTest {
             file: file.into(),
@@ -234,6 +268,51 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
         });
     }
     out
+}
+
+/// `text` with up to `cols` leading spaces removed.
+fn strip_cols(text: &str, cols: usize) -> &str {
+    let spaces = text.len() - text.trim_start_matches(' ').len();
+    &text[spaces.min(cols)..]
+}
+
+/// A list item marker opening `line` (CommonMark): up to three spaces, a
+/// bullet (`-`, `+`, `*`) or one to nine digits and `.` or `)`, then a
+/// space or the end of the line. Returns the width up to the item's
+/// content column and the text from there. Five or more spaces after the
+/// marker put the content one space past it (the rest is indented code).
+/// A thematic break (`- - -`, `***`) is not an item.
+fn list_marker(line: &str) -> Option<(usize, &str)> {
+    let lead = line.len() - line.trim_start_matches(' ').len();
+    if lead > 3 {
+        return None;
+    }
+    let body = &line[lead..];
+    let t: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.len() >= 3 && t.chars().all(|c| c == t.chars().next().unwrap_or(' ')) && matches!(t.chars().next(), Some('-' | '*' | '_')) {
+        return None;
+    }
+    let marker = match body.as_bytes().first()? {
+        b'-' | b'+' | b'*' => 1,
+        b'0'..=b'9' => {
+            let digits = body.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 9 || !matches!(body.as_bytes().get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    let after = &body[marker..];
+    if after.trim().is_empty() {
+        return Some((lead + marker + 1, ""));
+    }
+    let spaces = after.len() - after.trim_start_matches(' ').len();
+    match spaces {
+        0 => None,
+        1..=4 => Some((lead + marker + spaces, &after[spaces..])),
+        _ => Some((lead + marker + 1, &after[1..])),
+    }
 }
 
 /// A line's blockquote depth and its text inside the quotes: each marker is

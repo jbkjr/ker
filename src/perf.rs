@@ -24,7 +24,8 @@ use crate::core_ir::{IrExpr, IrRhs, ResumeKind};
 use crate::diag::Diagnostic;
 use crate::driver::Checked;
 use crate::json::Json;
-use crate::resolve::DefKind;
+use crate::ast::NodeId;
+use crate::resolve::{DefKind, LocalId, Res, Resolved};
 use crate::span::{SourceId, Span};
 use crate::totality::{visit_block, visit_expr};
 
@@ -59,7 +60,7 @@ pub fn perf_diagnostics(c: &Checked) -> Vec<PerfDiag> {
         }
         let Some(f) = r.fn_decl(d.id) else { continue };
         reuse_lost(d.source, f, &mut out);
-        copy_in_loop(d.source, c.sources.get(d.source), &f.body, &mut out);
+        copy_in_loop(r, d.source, c.sources.get(d.source), &f.body, &mut out);
     }
     for (d, source, span, why) in crate::tco::non_tail_recursive_calls(r) {
         let name = &r.def(d).name;
@@ -190,109 +191,222 @@ fn each_stmt<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
     }
 }
 
-/// Does evaluating `value` keep a second handle on the collection `x`:
-/// `x` itself, a tuple, array, record, struct or constructor holding it, a
-/// closure that captures it, or an `if`/`match`/block whose result can be
-/// one of those (Fable rc2: struct fields and `if`/`match` bindings were
-/// missed).
-fn holds(value: &Expr, x: &str) -> bool {
-    let tail = |b: &Block| b.tail.as_ref().is_some_and(|t| holds(t, x));
+/// The local binder a plain variable reference resolves to.
+fn binder_of(r: &Resolved, e: &Expr) -> Option<NodeId> {
+    match (&e.kind, r.res.get(&e.id)) {
+        (ExprKind::Var(p), Some(Res::Local(LocalId(b)))) if p.qual.is_empty() => Some(*b),
+        _ => None,
+    }
+}
+
+/// Does evaluating `value` keep a second handle on a collection bound to
+/// one of `set`: such a variable itself, a tuple, array, record, struct or
+/// constructor holding it, a closure that captures it, or an
+/// `if`/`match`/block whose result can be one of those (Fable rc2: struct
+/// fields and `if`/`match` bindings were missed). Variables are compared
+/// by resolved binder, never by spelling (Astra rc3 #9).
+fn holds(r: &Resolved, value: &Expr, set: &BTreeSet<NodeId>) -> bool {
+    let tail = |b: &Block| b.tail.as_ref().is_some_and(|t| holds(r, t, set));
     match &value.kind {
-        _ if var_name(value) == Some(x) => true,
-        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().any(|e| holds(e, x)),
-        ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Ctor(_)) => args.iter().any(|e| holds(e, x)),
-        ExprKind::Record(fs) => fs.iter().any(|f| holds(&f.value, x)),
-        ExprKind::StructLit { base, fields, .. } => base.as_ref().is_some_and(|b| holds(b, x)) || fields.iter().any(|f| holds(&f.value, x)),
-        ExprKind::Lambda(..) => first_use(value, x).is_some(),
-        ExprKind::If(_, then, els) => tail(then) || els.as_ref().is_some_and(|e| holds(e, x)),
-        ExprKind::Match(_, arms) => arms.iter().any(|a| holds(&a.body, x)),
+        _ if binder_of(r, value).is_some_and(|b| set.contains(&b)) => true,
+        ExprKind::Array(xs) | ExprKind::Tuple(xs) => xs.iter().any(|e| holds(r, e, set)),
+        ExprKind::Call(callee, args) if matches!(callee.kind, ExprKind::Ctor(_)) => args.iter().any(|e| holds(r, e, set)),
+        ExprKind::Record(fs) => fs.iter().any(|f| holds(r, &f.value, set)),
+        ExprKind::StructLit { base, fields, .. } => base.as_ref().is_some_and(|b| holds(r, b, set)) || fields.iter().any(|f| holds(r, &f.value, set)),
+        ExprKind::Lambda(..) => {
+            let mut hit = false;
+            visit_expr(value, &mut |x| hit |= binder_of(r, x).is_some_and(|b| set.contains(&b)));
+            hit
+        }
+        ExprKind::If(_, then, els) => tail(then) || els.as_ref().is_some_and(|e| holds(r, e, set)),
+        ExprKind::Match(_, arms) => arms.iter().any(|a| holds(r, &a.body, set)),
         ExprKind::Block(b) => tail(b),
         _ => false,
     }
 }
 
-/// `x` stored into another collection (`push(ys, x)`, `ys.push(x)`), which
-/// outlives the iteration.
-fn stored_elsewhere(value: &Expr, x: &str) -> Option<Span> {
+/// The binders of `pat` that hold a collection of `set` when `pat` is
+/// matched against `value`: tuple patterns against tuple expressions pair
+/// up element by element, otherwise every binder of a pattern whose value
+/// holds one.
+fn pat_holders(r: &Resolved, pat: &Pat, value: &Expr, set: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    match (&pat.kind, &value.kind) {
+        (PatKind::Tuple(ps), ExprKind::Tuple(es)) if ps.len() == es.len() => {
+            ps.iter().zip(es).flat_map(|(p, e)| pat_holders(r, p, e, set)).collect()
+        }
+        _ if holds(r, value, set) => pat.binders().into_iter().map(|(id, _)| id).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A collection of `set` stored into another collection (`push(ys, x)`,
+/// `ys.push(x)`), which outlives the iteration.
+fn stored_elsewhere(r: &Resolved, value: &Expr, set: &BTreeSet<NodeId>) -> Option<Span> {
     let mut hit = None;
+    let held = |e: &Expr| binder_of(r, e).is_some_and(|b| set.contains(&b));
     visit_expr(value, &mut |e| {
         let ExprKind::Call(callee, args) = &e.kind else { return };
         let stored: Vec<&Expr> = match &callee.kind {
             ExprKind::Var(p) if matches!(p.name.as_str(), "push" | "insert" | "set" | "append") => args.iter().skip(1).collect(),
-            ExprKind::Field(recv, m, _) if matches!(m.as_str(), "push" | "insert" | "set" | "append") && var_name(recv) != Some(x) => args.iter().collect(),
+            ExprKind::Field(recv, m, _) if matches!(m.as_str(), "push" | "insert" | "set" | "append") && !held(recv) => args.iter().collect(),
             _ => Vec::new(),
         };
-        if let Some(a) = stored.into_iter().find(|a| var_name(a) == Some(x)) {
+        if let Some(a) = stored.into_iter().find(|a| held(a)) {
             hit.get_or_insert(a.span);
         }
     });
     hit
 }
 
-/// The reference that forces the in-place update of `x` at `update` to
-/// copy (Astra A20 / Fable F-H10), in statement order: an alias bound
-/// before the update and still used after it in the same iteration, or a
-/// handle that outlives the iteration (assigned to another variable or
-/// stored in another collection) anywhere in the loop. An alias that is
-/// dead before the update, or created after it, costs nothing.
-fn copy_forcing_alias(stmts: &[&Stmt], uses: &[(String, usize)], x: &str, update: Span) -> Option<Span> {
-    // A later `let`/`var` of the same name shadows the alias from there on.
-    let rebound = |name: &str, after: usize| {
-        stmts
-            .iter()
-            .filter_map(|s| match s {
-                Stmt::Let { pat, span, .. } if span.start > after && pat_binds(pat, name) => Some(span.end),
-                Stmt::Var { name: n, span, .. } if span.start > after && n == name => Some(span.end),
-                _ => None,
-            })
-            .min()
-            .unwrap_or(usize::MAX)
-    };
-    let used_after_from = |names: &[String], from: usize| {
-        uses.iter().any(|(n, at)| *at >= update.end && names.contains(n) && *at < rebound(n, from))
-    };
-    // Variables declared inside the iteration die with it, so assigning
-    // one an alias only matters while it is still read after the update
-    // (Astra rc2 #12: `scratch = xs` after `xs[0] = i`).
-    let locals: BTreeSet<&str> = stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Var { name, .. } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
+/// What one loop iteration binds, reads and writes, by resolved binder.
+struct Iteration<'a> {
+    /// Bindings in source order: (position, pattern binders or the `var`,
+    /// pattern if any, the bound value, the span to report).
+    binds: Vec<(usize, Vec<NodeId>, Option<&'a Pat>, &'a Expr, Span)>,
+    /// Whole-variable assignments `v = e` (not `v += e`, not `v[i] = e`):
+    /// (position, binder, value).
+    writes: Vec<(usize, NodeId, &'a Expr)>,
+    /// Reads of a local, by position (an element update `v[i] = e` reads `v`).
+    reads: Vec<(NodeId, usize)>,
+    /// Binders declared inside the iteration (they die with it).
+    locals: BTreeSet<NodeId>,
+}
+
+fn iteration<'a>(r: &Resolved, stmts: &[&'a Stmt], body: &'a Block) -> Iteration<'a> {
+    let mut it = Iteration { binds: Vec::new(), writes: Vec::new(), reads: Vec::new(), locals: BTreeSet::new() };
     for s in stmts {
         match s {
-            Stmt::Let { pat, value, span, .. } if span.start < update.start && holds(value, x) => {
-                let names: Vec<String> = pat.binders().into_iter().map(|(_, n)| n).collect();
-                if used_after_from(&names, span.start) {
-                    return Some(value.span);
-                }
+            Stmt::Let { pat, value, span, .. } => {
+                let bs: Vec<NodeId> = pat.binders().into_iter().map(|(id, _)| id).collect();
+                it.locals.extend(bs.iter().copied());
+                it.binds.push((span.start, bs, Some(pat), value, value.span));
             }
-            Stmt::Var { name, value, span, .. } if span.start < update.start && holds(value, x) => {
-                if used_after_from(std::slice::from_ref(name), span.start) {
-                    return Some(value.span);
-                }
+            Stmt::Var { id, value, span, .. } => {
+                it.locals.insert(*id);
+                it.binds.push((span.start, vec![*id], None, value, value.span));
             }
-            Stmt::Assign { target, value, span, .. } if target.name != x && holds(value, x) => {
-                if !locals.contains(target.name.as_str()) || (span.start < update.start && used_after_from(std::slice::from_ref(&target.name), span.start)) {
-                    return Some(value.span);
+            Stmt::Assign { target, op, value, span } => {
+                let Some(Res::Local(LocalId(b))) = r.res.get(&target.id) else { continue };
+                if target.segs.is_empty() && op.is_none() {
+                    it.writes.push((span.start, *b, value));
+                } else {
+                    it.reads.push((*b, target.name_span.start));
                 }
             }
             _ => {}
         }
+    }
+    // `match` arms bind their pattern from the scrutinee (Fable rc3: a
+    // live match binder was missed).
+    let mut arms: Vec<(usize, Vec<NodeId>, &'a Pat, &'a Expr, Span)> = Vec::new();
+    fn walk<'a>(e: &'a Expr, out: &mut Vec<(usize, Vec<NodeId>, &'a Pat, &'a Expr, Span)>) {
+        if let ExprKind::Match(scrut, arms) = &e.kind {
+            for a in arms {
+                let bs = a.pat.binders().into_iter().map(|(id, _)| id).collect();
+                out.push((a.pat.span.start, bs, &a.pat, &**scrut, scrut.span));
+            }
+        }
+        crate::totality::for_each_child(e, &mut |c| match c {
+            crate::totality::Child::Expr(x) => walk(x, out),
+            crate::totality::Child::Block(x) => walk_block(x, out),
+        });
+    }
+    fn walk_block<'a>(b: &'a Block, out: &mut Vec<(usize, Vec<NodeId>, &'a Pat, &'a Expr, Span)>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => walk(value, out),
+                Stmt::Fn(f) => walk_block(&f.body, out),
+            }
+        }
+        if let Some(t) = &b.tail {
+            walk(t, out);
+        }
+    }
+    walk_block(body, &mut arms);
+    for (at, bs, pat, scrut, span) in arms {
+        it.locals.extend(bs.iter().copied());
+        it.binds.push((at, bs, Some(pat), scrut, span));
+    }
+    it.binds.sort_by_key(|b| b.0);
+    visit_block(body, &mut |e| {
+        if let Some(b) = binder_of(r, e) {
+            it.reads.push((b, e.span.start));
+        }
+    });
+    it
+}
+
+/// The reference that forces the in-place update of the collection bound
+/// to `x` at `update` to copy (Astra A20 / Fable F-H10): an alias bound
+/// before the update, directly or through further aliases and `match`
+/// binders (Fable rc3 two hops), that is not overwritten before the update
+/// and is still read after it in the same iteration; or a handle that
+/// outlives the iteration (assigned to a variable declared outside it, or
+/// stored in another collection) anywhere in the loop. An alias that is
+/// dead before the update, or created after it, costs nothing.
+fn copy_forcing_alias(r: &Resolved, it: &Iteration<'_>, stmts: &[&Stmt], x: NodeId, update: Span) -> Option<Span> {
+    let before = |at: usize| at < update.start;
+    // Every binder holding the collection when the update runs, with the
+    // span of the value that made it an alias.
+    let mut set: BTreeSet<NodeId> = BTreeSet::from([x]);
+    let mut made: Vec<(NodeId, usize, Span)> = Vec::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (at, bs, pat, value, span) in &it.binds {
+            if !before(*at) {
+                continue;
+            }
+            let holders = match pat {
+                Some(p) => pat_holders(r, p, value, &set),
+                None if holds(r, value, &set) => bs.clone(),
+                None => Vec::new(),
+            };
+            for b in holders {
+                if set.insert(b) {
+                    made.push((b, *at, *span));
+                    changed = true;
+                }
+            }
+        }
+        for (at, b, value) in &it.writes {
+            if before(*at) && *b != x && holds(r, value, &set) && set.insert(*b) {
+                made.push((*b, *at, value.span));
+                changed = true;
+            }
+        }
+    }
+    // A handle stored where it outlives the iteration.
+    for (_, b, value) in &it.writes {
+        if *b != x && !it.locals.contains(b) && holds(r, value, &set) {
+            return Some(value.span);
+        }
+    }
+    for s in stmts {
         let value = match s {
             Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => value,
             Stmt::Fn(_) => continue,
         };
-        if let Some(at) = stored_elsewhere(value, x) {
+        if let Some(at) = stored_elsewhere(r, value, &set) {
             return Some(at);
+        }
+    }
+    // An iteration-local alias still alive across the update.
+    made.sort_by_key(|m| m.1);
+    for (b, at, span) in made {
+        // Overwritten between becoming an alias and the update: dead.
+        if it.writes.iter().any(|(w, wb, v)| *wb == b && *w > at && before(*w) && !holds(r, v, &BTreeSet::from([x]))) {
+            continue;
+        }
+        let next_write = it.writes.iter().filter(|(w, wb, _)| *wb == b && *w >= update.end).map(|w| w.0).min().unwrap_or(usize::MAX);
+        if it.reads.iter().any(|(rb, p)| *rb == b && *p >= update.end && *p < next_write) {
+            return Some(span);
         }
     }
     None
 }
 
-fn copy_in_loop(source: SourceId, file: &crate::span::SourceFile, body: &Block, out: &mut Vec<PerfDiag>) {
+fn copy_in_loop(r: &Resolved, source: SourceId, file: &crate::span::SourceFile, body: &Block, out: &mut Vec<PerfDiag>) {
     let mut loops: Vec<&Block> = Vec::new();
     fn collect<'a>(b: &'a Block, loops: &mut Vec<&'a Block>) {
         let mut push = |e: &'a Expr| {
@@ -322,26 +436,17 @@ fn copy_in_loop(source: SourceId, file: &crate::span::SourceFile, body: &Block, 
         walk_block(b, &mut push);
     }
     collect(body, &mut loops);
-    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut seen: BTreeSet<(NodeId, usize)> = BTreeSet::new();
     for lb in loops {
         let mut stmts: Vec<&Stmt> = Vec::new();
         each_stmt(lb, &mut |s| stmts.push(s));
-        // Every read of a name in the iteration, by position.
-        let mut uses: Vec<(String, usize)> = Vec::new();
-        visit_block(lb, &mut |e| {
-            if let Some(n) = var_name(e) {
-                uses.push((n.to_string(), e.span.start));
-            }
-        });
-        for s in &stmts {
-            if let Stmt::Assign { target, .. } = s {
-                uses.push((target.name.clone(), target.name_span.start));
-            }
-        }
+        let it = iteration(r, &stmts, lb);
         for s in &stmts {
             let Some((name, span)) = in_place_update(s) else { continue };
-            let Some(alias) = copy_forcing_alias(&stmts, &uses, name, span) else { continue };
-            if !seen.insert((name.to_string(), span.start)) {
+            let Stmt::Assign { target, .. } = s else { continue };
+            let Some(Res::Local(LocalId(x))) = r.res.get(&target.id) else { continue };
+            let Some(alias) = copy_forcing_alias(r, &it, &stmts, *x, span) else { continue };
+            if !seen.insert((*x, span.start)) {
                 continue;
             }
             let at = file.line_col(alias.start);

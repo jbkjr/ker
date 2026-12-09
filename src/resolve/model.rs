@@ -700,11 +700,47 @@ impl Resolved {
             if let Some(v) = self.scopes[m].values.get(&path.to_text()) {
                 return Some(*v);
             }
+            if let Some(v) = self.lookup_effect_helper(m, path) {
+                return Some(v);
+            }
         }
         match self.scope_for_qual(m, &path.qual)? {
             Qual::Scope(s) => s.values.get(&path.name).copied(),
             Qual::Effect(e) => self.effect(e).ops.iter().find(|o| self.op(**o).name == path.name).map(|o| ValueRef::Op(*o)),
         }
+    }
+
+    /// v0.4-rc4b (Fable High `r07_imported_record`): a derived helper of an
+    /// effect reached through an import or a module path (`use m::{E}` then
+    /// `E::record`, or `m::E::replay`, `m::E::Call::Put`). The helper is
+    /// declared next to the effect under its joined name (`E::record`), so
+    /// the path is split at the segment that names the effect and the rest
+    /// is looked up in the effect's own module.
+    fn lookup_effect_helper(&self, m: usize, path: &Path) -> Option<ValueRef> {
+        if path.qual.first().is_some_and(|q| q == super::sugar::HOME_QUAL) {
+            return None;
+        }
+        for i in 0..path.qual.len() {
+            let effect = match self.scope_for_qual(m, &path.qual[..i])? {
+                Qual::Scope(s) => s.effects.get(&path.qual[i]).copied(),
+                Qual::Effect(_) => None,
+            };
+            let Some(e) = effect else { continue };
+            let info = self.effect(e);
+            if info.host {
+                return None;
+            }
+            let mut joined = info.name.clone();
+            for seg in &path.qual[i + 1..] {
+                joined.push_str("::");
+                joined.push_str(seg);
+            }
+            joined.push_str("::");
+            joined.push_str(&path.name);
+            let home = if info.module == m { &self.scopes[m] } else { &self.exports[info.module] };
+            return home.values.get(&joined).copied();
+        }
+        None
     }
 
     fn scope_for_qual(&self, m: usize, qual: &[String]) -> Option<Qual<'_>> {

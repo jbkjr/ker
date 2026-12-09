@@ -555,6 +555,7 @@ impl<'a> Printer<'a> {
                     }
                     self.w(" for ");
                     self.w(&b.handler.to_text());
+                    self.w(&b.observe.suffix());
                 }
                 None => {
                     self.w(if t.itest { "itest " } else { "test " });

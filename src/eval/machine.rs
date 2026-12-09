@@ -410,7 +410,7 @@ pub(crate) struct Machine<'p, 'h> {
     pub(super) core: HashMap<(TypeIdx, CoreTrait), FnId>,
     /// v0.4-rc3: the law harness's evaluator intrinsics (functions the
     /// resolver generates as `$law::begin` / `$law::snapshot` /
-    /// `$law::admit`), by function.
+    /// `$law::reject`), by function.
     law_fns: Vec<(FnId, LawIntrinsic)>,
     /// The stack depth `$law::begin` recorded: `$law::snapshot` reads the
     /// state of every handler installed above it.
@@ -436,9 +436,10 @@ enum LawIntrinsic {
     /// The state of every stateful handler frame (handler `state` and
     /// captured `var` cells) installed above the mark, outermost first.
     Snapshot,
-    /// `admit(rejected)`: a `requires` guard that rejected the sample
-    /// discards it (the trap the property runner counts as a rejection).
-    Admit,
+    /// `reject()`: a `requires` guard rejected the sample, which is
+    /// discarded (the trap the property runner counts as a rejection; Astra
+    /// rc3 H2: explicit, never found by searching the compiled guard).
+    Reject,
 }
 
 /// The trap message of a sample a law's `requires` guard rejected (the
@@ -478,8 +479,8 @@ impl<'p, 'h> Machine<'p, 'h> {
                         LawIntrinsic::Begin
                     } else if f.name.contains("$law::snapshot") {
                         LawIntrinsic::Snapshot
-                    } else if f.name.contains("$law::admit") {
-                        LawIntrinsic::Admit
+                    } else if f.name.contains("$law::reject") {
+                        LawIntrinsic::Reject
                     } else {
                         return None;
                     };
@@ -521,8 +522,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             return u32::MAX - 2 - (visiting.len() - pos) as u32;
         } else {
             visiting.push(func);
-            let raw = format!("{:?}|{:?}|{:?}|{:?}|{:?}", f.kind, f.captures, f.params, f.ret, f.body);
-            let key = self.canonical_code(&raw, visiting);
+            // v0.4-rc4b (Fable B1, Astra H3): a typed key over the IR,
+            // never a rewrite of its printed text.
+            let key = super::closure_key::key(f, &mut |g| self.class_rec(g, visiting));
             visiting.pop();
             key
         };
@@ -538,41 +540,8 @@ impl<'p, 'h> Machine<'p, 'h> {
         c
     }
 
-    /// `raw` (a function's `Debug` text) without spans or source indices,
-    /// with every `FnId(n)` replaced by `n`'s class.
-    fn canonical_code(&mut self, raw: &str, visiting: &mut Vec<FnId>) -> String {
-        let mut out = String::with_capacity(raw.len());
-        let mut rest = raw;
-        loop {
-            let next = [rest.find("FnId("), rest.find("Span {"), rest.find("source: ")].into_iter().flatten().min();
-            let Some(at) = next else {
-                out.push_str(rest);
-                break;
-            };
-            out.push_str(&rest[..at]);
-            let tail = &rest[at..];
-            if let Some(t) = tail.strip_prefix("FnId(") {
-                let end = t.find(')').unwrap_or(t.len());
-                let n: u32 = t[..end].parse().unwrap_or(u32::MAX);
-                let c = self.class_rec(FnId(n), visiting);
-                out.push_str(&format!("C({})", c));
-                rest = t.get(end + 1..).unwrap_or("");
-            } else if tail.starts_with("Span {") {
-                let end = tail.find('}').map(|e| e + 1).unwrap_or(tail.len());
-                out.push('S');
-                rest = &tail[end..];
-            } else {
-                let t = &tail["source: ".len()..];
-                let end = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
-                out.push_str("source");
-                rest = &t[end..];
-            }
-        }
-        out
-    }
-
     /// Run a law-harness intrinsic in place of entering its function.
-    fn law_intrinsic(&mut self, k: LawIntrinsic, args: Vec<Value<'p>>) -> R<Step<'p>> {
+    fn law_intrinsic(&mut self, k: LawIntrinsic) -> R<Step<'p>> {
         match k {
             LawIntrinsic::Begin => {
                 // The call's own return frame (if any) is popped on return.
@@ -590,10 +559,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                     .collect();
                 Ok(Step::Return(Value::Array(Rc::new(states))))
             }
-            LawIntrinsic::Admit => match args.first() {
-                Some(Value::Bool(true)) => Err(self.trap(TrapCategory::Internal, "E_TRAP", REQUIRES_REJECTED)),
-                _ => Ok(Step::Return(Value::Unit)),
-            },
+            LawIntrinsic::Reject => Err(self.trap(TrapCategory::Internal, "E_TRAP", REQUIRES_REJECTED)),
         }
     }
 
@@ -676,6 +642,80 @@ impl<'p, 'h> Machine<'p, 'h> {
             Value::Record(fs) => Value::Record(Rc::from(fs.iter().map(|(l, x)| Ok((*l, self.shown_at(x, d)?))).collect::<R<Vec<_>>>()?)),
             other => other.clone(),
         })
+    }
+
+    /// Are two law observations the same (v0.4-rc4b, Fable High)? Values
+    /// of a data type with a hand-written `Eq` impl (registered in
+    /// `Program::core_impls`) are compared with that impl wherever they
+    /// occur, so a handler state or result is compared as its type defines
+    /// equality; everything else is compared structurally with the key
+    /// order (NaN equal to itself; closures by code class, then captures,
+    /// themselves compared this way; continuations by identity).
+    pub(crate) fn law_equal(&mut self, a: &Value<'p>, b: &Value<'p>) -> R<bool> {
+        self.law_equal_at(a, b, 0)
+    }
+
+    fn law_equal_at(&mut self, a: &Value<'p>, b: &Value<'p>, depth: usize) -> R<bool> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(self.too_deep());
+        }
+        let (mut a, mut b) = (a, b);
+        loop {
+            let (xs, ys): (&[Value<'p>], &[Value<'p>]) = match (a, b) {
+                (Value::Ctor(t1, _, _), Value::Ctor(t2, _, _)) if t1 == t2 && self.core.contains_key(&(*t1, CoreTrait::Eq)) => {
+                    let f = self.core[&(*t1, CoreTrait::Eq)];
+                    let r = self.call_nested(f, vec![a.clone(), b.clone()])?;
+                    return Ok(matches!(r, Value::Bool(true)));
+                }
+                (Value::Ctor(t1, c1, f1), Value::Ctor(t2, c2, f2)) => {
+                    if t1 != t2 || c1 != c2 || f1.len() != f2.len() {
+                        return Ok(false);
+                    }
+                    let n = f1.len();
+                    if n == 0 {
+                        return Ok(true);
+                    }
+                    for (x, y) in f1[..n - 1].iter().zip(&f2[..n - 1]) {
+                        if !self.law_equal_at(x, y, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    // Loop on the last field instead of recursing (long lists).
+                    a = &f1[n - 1];
+                    b = &f2[n - 1];
+                    continue;
+                }
+                (Value::Tuple(xs), Value::Tuple(ys)) => (&xs[..], &ys[..]),
+                (Value::Array(xs), Value::Array(ys)) => (&xs[..], &ys[..]),
+                (Value::Record(xs), Value::Record(ys)) => {
+                    if xs.len() != ys.len() || xs.iter().zip(ys.iter()).any(|((l, _), (k, _))| l != k) {
+                        return Ok(false);
+                    }
+                    let xv: Vec<Value<'p>> = xs.iter().map(|(_, v)| v.clone()).collect();
+                    let yv: Vec<Value<'p>> = ys.iter().map(|(_, v)| v.clone()).collect();
+                    if xv.len() != yv.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in xv.iter().zip(&yv) {
+                        if !self.law_equal_at(x, y, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (Value::Closure(x), Value::Closure(y)) if x.class == y.class => (&x.captures[..], &y.captures[..]),
+                _ => return Ok(key_cmp_checked(a, b).map_err(|_| self.too_deep())? == Ordering::Equal),
+            };
+            if xs.len() != ys.len() {
+                return Ok(false);
+            }
+            for (x, y) in xs.iter().zip(ys) {
+                if !self.law_equal_at(x, y, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
     }
 
     /// Structural comparison that calls hand-written `Eq` (when `eq_only`)
@@ -1112,7 +1152,7 @@ impl<'p, 'h> Machine<'p, 'h> {
         if !self.law_fns.is_empty() {
             if let Some(&(_, k)) = self.law_fns.iter().find(|(g, _)| *g == func) {
                 self.stats.calls += 1;
-                return self.law_intrinsic(k, args);
+                return self.law_intrinsic(k);
             }
         }
         let mut env = vec![Value::Poison; f.num_locals as usize];

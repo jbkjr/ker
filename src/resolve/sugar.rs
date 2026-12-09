@@ -56,6 +56,20 @@ pub(super) struct Sugar {
     impl_traits: HashMap<(usize, Span), Option<(usize, String)>>,
     /// Modules that already received the law harness intrinsics.
     law_intrinsics: HashSet<usize>,
+    /// Every hand-written `impl Eq[T]` at a concrete, non-generic named
+    /// type outside `std`: the module it is written in and `T` as written
+    /// there.
+    eq_impls: Vec<(usize, TypeExpr)>,
+    /// Each module's path (for `$mod::` qualifiers).
+    mod_paths: Vec<Vec<String>>,
+}
+
+impl Sugar {
+    /// The types of [`Sugar::eq_impls`] as module `m` names them (another
+    /// module's types through its own scope, `$mod::a::T`).
+    fn eq_types(&self, m: usize) -> Vec<TypeExpr> {
+        self.eq_impls.iter().map(|(im, t)| if *im == m { t.clone() } else { qualify_type(t, &home_qual(&self.mod_paths[*im])) }).collect()
+    }
 }
 
 /// Is `name` a compiler-synthesized definition (hidden default or derived
@@ -443,11 +457,23 @@ impl<'a> Lexical<'a> {
         }
     }
 
+    /// v0.4-rc4b (Fable High `h02_type_annot`, Astra M6): a type written in
+    /// the law (a `let`/`var` annotation, a lambda or local `fn` parameter
+    /// or result type, an ascription) names the type the declaring module
+    /// sees, never a same-named type of the module the law is expanded in.
+    /// Type variables are left alone.
+    fn ty(&self, t: &mut Option<TypeExpr>) {
+        if let (LexMode::Qualify(q), Some(x)) = (&self.mode, t.as_mut()) {
+            *x = qualify_type(x, q);
+        }
+    }
+
     fn block(&mut self, b: &mut Block) {
         let mark = self.scope.len();
         for s in &mut b.stmts {
             match s {
-                Stmt::Let { pat, value, .. } => {
+                Stmt::Let { pat, ty, value, .. } => {
+                    self.ty(ty);
                     self.visit_expr(value);
                     self.visit_pat(pat);
                     self.scope.extend(pat_names(pat));
@@ -465,11 +491,13 @@ impl<'a> Lexical<'a> {
                     self.scope.push(f.name.clone());
                     let inner = self.scope.len();
                     for p in &mut f.params {
+                        self.ty(&mut p.ty);
                         if let Some(q) = &mut p.pat {
                             self.visit_pat(q);
                         }
                         self.scope.extend(param_names(p));
                     }
+                    self.ty(&mut f.ret);
                     self.scope.push("result".to_string());
                     for c in &mut f.contracts {
                         self.visit_expr(&mut c.expr);
@@ -479,7 +507,8 @@ impl<'a> Lexical<'a> {
                     self.scope.truncate(inner);
                 }
                 Stmt::Expr(e) => self.visit_expr(e),
-                Stmt::Var { name, value, .. } => {
+                Stmt::Var { name, ty, value, .. } => {
+                    self.ty(ty);
                     self.visit_expr(value);
                     self.scope.push(name.clone());
                 }
@@ -561,9 +590,16 @@ impl VisitMut for Lexical<'_> {
                 }
                 fields.iter_mut().for_each(|f| self.visit_expr(&mut f.value));
             }
+            ExprKind::Ascribe(inner, t) => {
+                self.visit_expr(inner);
+                if let LexMode::Qualify(q) = &self.mode {
+                    *t = qualify_type(t, q);
+                }
+            }
             ExprKind::Lambda(ps, body) => {
                 let mark = self.scope.len();
                 for p in ps.iter_mut() {
+                    self.ty(&mut p.ty);
                     if let Some(q) = &mut p.pat {
                         self.visit_pat(q);
                     }
@@ -684,6 +720,10 @@ fn mentions_var(t: &TypeExpr, v: &str) -> bool {
 /// by their declaring module and name, resolved the way the module that
 /// writes them sees them, so an unrelated module's same-named type never
 /// changes the answer.
+/// The built-in type names (`resolve::builtins::register_prelude`), which
+/// resolve to the built-in unless a module declares or imports its own.
+const BUILTIN_TYPE_NAMES: &[&str] = &["Int", "Float", "I8", "I16", "I32", "F32", "U8", "U16", "U32", "U64", "Char", "Bytes", "Never", "Bool", "String", "Unit", "Array", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"];
+
 struct Incomparable<'m> {
     mods: &'m ModuleMap,
     /// Every declared type (struct, enum, alias), by module and name.
@@ -743,6 +783,10 @@ impl<'m> Incomparable<'m> {
         let from = if is_home_qual(&path.qual) { self.mods.find(&path.qual[1..]).unwrap_or(m) } else { m };
         match self.mods.locate(from, &qual, &path.name, &declares, 0) {
             Some(mi) => Some((mi, path.name.clone())),
+            // v0.4-rc4b (Astra H5): a built-in type name this module does
+            // not itself declare or import is the built-in, never some
+            // unrelated module's same-named type.
+            None if qual.is_empty() && BUILTIN_TYPE_NAMES.contains(&path.name.as_str()) => None,
             None if qual.is_empty() => {
                 let mut it = self.decls.iter().filter(|(_, n)| *n == path.name);
                 match (it.next(), it.next()) {
@@ -825,8 +869,22 @@ fn transcript_refs(modules: &[LoadedModule]) -> HashSet<String> {
 }
 
 pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) -> Sugar {
-    let mut s = Sugar { next: SUGAR_BASE, laws: Vec::new(), impl_traits: HashMap::new(), law_intrinsics: HashSet::new() };
     let mods = ModuleMap::new(modules);
+    let mut eq_impls = Vec::new();
+    for (m, lm) in modules.iter().enumerate() {
+        if mods.std == Some(m) {
+            continue;
+        }
+        for it in &lm.ast.items {
+            if let ItemKind::Impl(i) = &it.kind {
+                let concrete = matches!(&i.ty, TypeExpr::Named { args, .. } if args.is_empty());
+                if i.trait_name.name == "Eq" && i.bounds.is_empty() && concrete && !has_type_vars(&i.ty) {
+                    eq_impls.push((m, i.ty.clone()));
+                }
+            }
+        }
+    }
+    let mut s = Sugar { next: SUGAR_BASE, laws: Vec::new(), impl_traits: HashMap::new(), law_intrinsics: HashSet::new(), eq_impls, mod_paths: mods.paths.clone() };
     let incomparable = Incomparable::new(modules, &mods);
     let recorded = transcript_refs(modules);
     let mut traits = Vec::new();
@@ -996,13 +1054,17 @@ fn default_fn(b: &mut B, vis: Visibility, owner: &str, ty: Option<&TypeExpr>, de
 }
 
 /// The body of a `Bool` law with its (already fresh) guard:
-/// `if not (guard) { true } else { body }`.
+/// `if not (guard) { $law::reject() } else { body }`. v0.4-rc4b (Astra
+/// H2): the rejection is an explicit intrinsic the evaluator turns into the
+/// trap the property runner counts as a discarded sample, so no branch of
+/// the compiled program is ever searched for or rewritten (a guard with
+/// its own `if` inside can no longer discard falsifying inputs).
 fn guarded(b: &mut B, requires: Option<Expr>, body: Expr) -> Expr {
     match requires {
         None => body,
         Some(r) => {
             let not = b.e(ExprKind::Unary(UnOp::Not, Box::new(r)));
-            let t = b.e(ExprKind::Bool(true));
+            let t = b.callv(LAW_REJECT, Vec::new());
             let then = b.block(Vec::new(), t);
             let els = b.bexpr(Block { stmts: Vec::new(), tail: Some(Box::new(body)), span: b.sp });
             b.e(ExprKind::If(Box::new(not), then, Some(Box::new(els))))
@@ -1047,6 +1109,12 @@ fn expand_trait_laws(s: &mut Sugar, traits: &[Decl<TraitDecl>], mods: &ModuleMap
     }
     let Some(tr) = tr else { return };
     let same_module = tr.module == m;
+    // A guarded law needs `$law::reject` in this module (Astra H2).
+    if !has_type_vars(&i.ty) && laws.iter().any(|l| l.requires.is_some()) && s.law_intrinsics.insert(m) {
+        let eqs = s.eq_types(m);
+        let mut b = B { next: &mut s.next, sp: span };
+        extra.extend(law_intrinsics(&mut b, &eqs));
+    }
     for law in laws {
         if let Some(u) = i.unlawful.iter().find(|u| u.law.as_ref().map(|(n, _)| n == &law.name).unwrap_or(true)) {
             s.laws.push(record(&law.name, LawStatus::Unlawful(u.reason.clone()), None));
@@ -1369,7 +1437,7 @@ fn transcript_items(b: &mut B, e: &EffectDecl, incomparable: &Incomparable, modu
 /// cells) into `snap_var`. A side that never completes keeps the initial
 /// (empty) snapshot.
 #[allow(clippy::too_many_arguments)]
-fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Block, trace_var: &str, ok_var: Option<&str>, done_var: &str, snap_var: Option<&str>) -> Expr {
+fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Block, trace_var: &str, ok_var: Option<&str>, done_var: &str, extra: &SideObs) -> Expr {
     let inner = b.thunk(side);
     let rec_f = b.e(ExprKind::Var(record.clone()));
     let rec = b.call(rec_f, vec![inner]);
@@ -1378,10 +1446,23 @@ fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Bloc
     let pat = b.ptuple(vec![rp, tp]);
     let s1 = b.let_(pat, rec);
     let mut stmts = vec![s1];
-    if let Some(sv) = snap_var {
-        let snap = b.callv(LAW_SNAPSHOT, Vec::new());
-        stmts.push(b.assign(sv, None, snap));
-    }
+    let snap_var = match extra {
+        SideObs::Nothing => None,
+        SideObs::Snapshot(sv) => {
+            let snap = b.callv(LAW_SNAPSHOT, Vec::new());
+            stmts.push(b.assign(sv, None, snap));
+            Some(sv)
+        }
+        SideObs::By(qv, obs) => {
+            // `$q = [obs()]`, run under the same handler after the side
+            // (outside `record`, so its operations are not transcribed).
+            let f = b.e(ExprKind::Var(obs.clone()));
+            let o = b.call(f, Vec::new());
+            let arr = b.e(ExprKind::Array(vec![o]));
+            stmts.push(b.assign(qv, None, arr));
+            None
+        }
+    };
     let tv = b.var("$t");
     stmts.push(b.assign(trace_var, None, tv));
     let t = b.e(ExprKind::Bool(true));
@@ -1405,27 +1486,105 @@ fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Bloc
     b.bexpr(blk)
 }
 
+/// What an equivalence law observes of a side besides its result.
+enum SideObs {
+    /// Nothing (`without state`, or a handler whose `return` clause
+    /// projects its state).
+    Nothing,
+    /// The final state of every handler installed for the side, into the
+    /// named variable.
+    Snapshot(String),
+    /// `[obs()]` run under the handler after the side, into the variable.
+    By(String, Path),
+}
+
 /// The law harness's evaluator intrinsics (see `eval::machine`), generated
-/// once into each module that binds effect laws.
+/// once into each module that binds effect laws or guards a trait law.
 const LAW_BEGIN: &str = "$law::begin";
 const LAW_SNAPSHOT: &str = "$law::snapshot";
-const LAW_ADMIT: &str = "$law::admit";
+const LAW_REJECT: &str = "$law::reject";
+/// `fn $law::eqs() -> Unit`: names one `$law::eqN` per hand-written `Eq`
+/// impl the module can see, so lowering registers those impls for the
+/// evaluator's structural comparison (`Program::core_impls`), which the law
+/// runner then uses on results and handler states (v0.4-rc4b, Fable High).
+const LAW_EQS: &str = "$law::eqs";
 
-/// `fn $law::begin() -> Unit`, `fn $law::snapshot() -> Array[Int]` and
-/// `fn $law::admit(rejected: Bool) -> Unit`. Their bodies are placeholders:
-/// the evaluator runs each as an intrinsic (`snapshot`'s array holds the
-/// handler states, of whatever types).
-fn law_intrinsics(b: &mut B) -> Vec<Item> {
+/// `fn $law::begin() -> Unit`, `fn $law::snapshot() -> Array[Int]`,
+/// `fn $law::reject() -> Bool` and `fn $law::eqs() -> Unit` (with its
+/// `$law::eqN(x: T, y: T) -> Bool = [x] == [y]` helpers, one per type in
+/// `eqs`). The first three bodies are placeholders: the evaluator runs each
+/// as an intrinsic (`snapshot`'s array holds the handler states, of
+/// whatever types; `reject` discards the sample).
+fn law_intrinsics(b: &mut B, eqs: &[TypeExpr]) -> Vec<Item> {
     let sp = b.sp;
     let unit = b.e(ExprKind::Unit);
     let begin = b.fn_item(Visibility::Private, LAW_BEGIN, Vec::new(), Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(unit)), span: sp }, sp);
     let arr = b.e(ExprKind::Array(Vec::new()));
     let snap_ty = b.ty("Array", vec![b.ty("Int", Vec::new())]);
     let snapshot = b.fn_item(Visibility::Private, LAW_SNAPSHOT, Vec::new(), Some(snap_ty), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(arr)), span: sp }, sp);
+    let f = b.e(ExprKind::Bool(false));
+    let reject = b.fn_item(Visibility::Private, LAW_REJECT, Vec::new(), Some(b.ty("Bool", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(f)), span: sp }, sp);
+    let mut items = vec![begin, snapshot, reject];
+    let mut refs = Vec::new();
+    for (k, t) in eqs.iter().enumerate() {
+        let name = format!("$law::eq{}", k);
+        let px = b.param("x", t.clone());
+        let py = b.param("y", t.clone());
+        let x = b.var("x");
+        let y = b.var("y");
+        let ax = b.e(ExprKind::Array(vec![x]));
+        let ay = b.e(ExprKind::Array(vec![y]));
+        let cmp = b.e(ExprKind::Binary(BinOp::Eq, Box::new(ax), Box::new(ay)));
+        items.push(b.fn_item(Visibility::Private, &name, vec![px, py], Some(b.ty("Bool", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(cmp)), span: sp }, sp));
+        let pw = b.pwild();
+        let fv = b.var(&name);
+        refs.push(b.let_(pw, fv));
+    }
     let unit = b.e(ExprKind::Unit);
-    let p = b.param("rejected", b.ty("Bool", Vec::new()));
-    let admit = b.fn_item(Visibility::Private, LAW_ADMIT, vec![p], Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: Vec::new(), tail: Some(Box::new(unit)), span: sp }, sp);
-    vec![begin, snapshot, admit]
+    items.push(b.fn_item(Visibility::Private, LAW_EQS, Vec::new(), Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: refs, tail: Some(Box::new(unit)), span: sp }, sp));
+    items
+}
+
+/// Does every stateful `handle` written in `f`'s body project its state
+/// into its `return` clause (and is there at least one)? Then the handler's
+/// result already shows the state as the handler means it to be seen
+/// (`return(x) => (x, join(chunks))`), and the law compares that result
+/// instead of the state's raw representation (v0.4-rc4b, Fable High).
+fn projects_state(f: &FnDecl) -> bool {
+    struct Handles(Vec<(String, Option<Expr>)>);
+    impl VisitMut for Handles {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Handle(_, h) = &e.kind {
+                if let Some((_, name, _)) = &h.state {
+                    self.0.push((name.clone(), h.ret.as_ref().map(|(_, r)| r.clone())));
+                }
+            }
+            walk_expr_mut(self, e);
+        }
+    }
+    struct Mentions<'a>(&'a str, bool);
+    impl VisitMut for Mentions<'_> {
+        fn visit_expr(&mut self, e: &mut Expr) {
+            if let ExprKind::Var(p) = &e.kind {
+                if p.qual.is_empty() && p.name == self.0 {
+                    self.1 = true;
+                }
+            }
+            walk_expr_mut(self, e);
+        }
+    }
+    let mut body = f.body.clone();
+    let mut hs = Handles(Vec::new());
+    walk_block_mut(&mut hs, &mut body);
+    !hs.0.is_empty()
+        && hs.0.into_iter().all(|(name, ret)| match ret {
+            Some(mut r) => {
+                let mut m = Mentions(&name, false);
+                m.visit_expr(&mut r);
+                m.1
+            }
+            None => false,
+        })
 }
 
 /// The side's outer trace (what it wrote to `Stdout` and `Stderr`) becomes
@@ -1535,12 +1694,24 @@ fn expand_effect_binding(
     let record = Path { qual: home.clone().unwrap_or_default(), name: format!("{}::record", e.name), span: bd.span };
     // v0.4-rc3: equivalence laws observe the handler's final state through
     // evaluator intrinsics (see `observe`), declared once per module.
-    if e.laws.iter().any(|l| l.rhs.is_some()) && s.law_intrinsics.insert(m) {
+    if s.law_intrinsics.insert(m) {
+        let eqs = s.eq_types(m);
         let mut b = B { next: &mut s.next, sp: bd.span };
-        extra.extend(law_intrinsics(&mut b));
+        extra.extend(law_intrinsics(&mut b, &eqs));
     }
+    // v0.4-rc4b (Fable High): what besides each side's result is compared.
+    // By default the final handler state (the runner compares it with the
+    // state type's own `Eq` when there is one), unless every stateful
+    // `handle` in the handler projects its state into its `return` clause;
+    // `without state` compares results only; `by obs` adds `obs()`.
+    let side_obs = |side: char| match &bd.observe {
+        LawObserve::State if projects_state(hf) => SideObs::Nothing,
+        LawObserve::State => SideObs::Snapshot(format!("$s{}", side)),
+        LawObserve::WithoutState => SideObs::Nothing,
+        LawObserve::By(p) => SideObs::By(format!("$q{}", side), p.clone()),
+    };
     for law in &e.laws {
-        let name = format!("law {}{}::{} for {}", e.name, type_args_text(&bd.args), law.name, hf.name);
+        let name = format!("law {}{}::{} for {}{}", e.name, type_args_text(&bd.args), law.name, hf.name, bd.observe.suffix());
         let mut b = B { next: &mut s.next, sp: law.span };
         // Setup arguments keep the handler's parameter names (so a
         // counterexample reads `init = 1, v = 0`) unless a law parameter
@@ -1571,24 +1742,20 @@ fn expand_effect_binding(
             x
         };
         let mut stmts = Vec::new();
+        // Hand-written `Eq` impls the runner may compare with.
+        let eqs = b.callv(LAW_EQS, Vec::new());
+        stmts.push(Stmt::Expr(eqs));
         if let (Some(_), Some(r)) = (&law.rhs, &law.requires) {
             // v0.4-rc3 (Astra H5 / Fable M): the guard is decided before
-            // either side runs, outside every handler. A rejected sample is
-            // discarded (`if !(guard) { true } else { false }` is the shape
-            // the property runner marks; `$law::admit` discards it either
-            // way), so neither side ever runs for it.
+            // either side runs, outside every handler. v0.4-rc4b (Astra
+            // H2): a rejected sample is discarded by the explicit
+            // `$law::reject()` intrinsic, so neither side ever runs for it:
+            // `let _ = if !(guard) { $law::reject() } else { true }`.
             let g = fresh_guard(&mut b, r);
-            let not = b.e(ExprKind::Unary(UnOp::Not, Box::new(g)));
-            let t = b.e(ExprKind::Bool(true));
-            let then = b.block(Vec::new(), t);
-            let f = b.e(ExprKind::Bool(false));
-            let els = b.bexpr(Block { stmts: Vec::new(), tail: Some(Box::new(f)), span: b.sp });
-            let rejected = b.e(ExprKind::If(Box::new(not), then, Some(Box::new(els))));
-            let rp = b.pvar("$rejected");
-            stmts.push(b.let_(rp, rejected));
-            let rv = b.var("$rejected");
-            let admit = b.callv(LAW_ADMIT, vec![rv]);
-            stmts.push(Stmt::Expr(admit));
+            let guard = b.e(ExprKind::Bool(true));
+            let checked = guarded(&mut b, Some(g), guard);
+            let pw = b.pwild();
+            stmts.push(b.let_(pw, checked));
         }
         let empty = b.e(ExprKind::Array(Vec::new()));
         stmts.push(b.var_stmt("$tl", empty));
@@ -1598,29 +1765,41 @@ fn expand_effect_binding(
             Some(rhs) => {
                 let lhs = fresh_block(&mut b, &law.body);
                 let rhs = fresh_block(&mut b, rhs);
-                let empty = b.e(ExprKind::Array(Vec::new()));
-                stmts.push(b.var_stmt("$sl", empty));
-                let ol = observe(&mut b, &record, &hf.name, &hnames, lhs, "$tl", None, "$dl", Some("$sl"));
+                let (obs_l, obs_r) = (side_obs('l'), side_obs('r'));
+                let obs_var = |o: &SideObs| match o {
+                    SideObs::Nothing => None,
+                    SideObs::Snapshot(v) | SideObs::By(v, _) => Some(v.clone()),
+                };
+                if let Some(v) = obs_var(&obs_l) {
+                    let empty = b.e(ExprKind::Array(Vec::new()));
+                    stmts.push(b.var_stmt(&v, empty));
+                }
+                let ol = observe(&mut b, &record, &hf.name, &hnames, lhs, "$tl", None, "$dl", &obs_l);
                 let olp = b.pvar("$ol");
                 stmts.push(b.let_(olp, ol));
                 let empty = b.e(ExprKind::Array(Vec::new()));
                 stmts.push(b.var_stmt("$tr", empty));
                 let f = b.e(ExprKind::Bool(false));
                 stmts.push(b.var_stmt("$dr", f));
-                let empty = b.e(ExprKind::Array(Vec::new()));
-                stmts.push(b.var_stmt("$sr", empty));
-                let or = observe(&mut b, &record, &hf.name, &hnames, rhs, "$tr", None, "$dr", Some("$sr"));
+                if let Some(v) = obs_var(&obs_r) {
+                    let empty = b.e(ExprKind::Array(Vec::new()));
+                    stmts.push(b.var_stmt(&v, empty));
+                }
+                let or = observe(&mut b, &record, &hf.name, &hnames, rhs, "$tr", None, "$dr", &obs_r);
                 let orp = b.pvar("$or");
                 stmts.push(b.let_(orp, or));
                 // Each side's observation: the handler's result with the
                 // outer trace (or whatever an aborting handler returned
                 // instead; a handler generic in the body's result cannot
                 // forge a completed side's value), whether the side ran to
-                // completion, and the final state of the handlers it ran
-                // under. Then each side's transcript.
-                let l = vec![b.var("$ol"), b.var("$dl"), b.var("$sl")];
+                // completion, and (see `side_obs`) the final state of the
+                // handlers it ran under or what `obs()` saw. Then each
+                // side's transcript.
+                let mut l = vec![b.var("$ol"), b.var("$dl")];
+                l.extend(obs_var(&obs_l).map(|v| b.var(&v)));
                 let l = b.tuple(l);
-                let r = vec![b.var("$or"), b.var("$dr"), b.var("$sr")];
+                let mut r = vec![b.var("$or"), b.var("$dr")];
+                r.extend(obs_var(&obs_r).map(|v| b.var(&v)));
                 let r = b.tuple(r);
                 let parts = vec![l, r, b.var("$tl"), b.var("$tr")];
                 b.tuple(parts)
@@ -1636,7 +1815,7 @@ fn expand_effect_binding(
                 let guard = law.requires.as_ref().map(|g| fresh_guard(&mut b, g));
                 let checked = guarded(&mut b, guard, body);
                 let side = b.block(Vec::new(), checked);
-                let ol = observe(&mut b, &record, &hf.name, &hnames, side, "$tl", Some("$ok"), "$dl", None);
+                let ol = observe(&mut b, &record, &hf.name, &hnames, side, "$tl", Some("$ok"), "$dl", &SideObs::Nothing);
                 let olp = b.pvar("$ol");
                 stmts.push(b.let_(olp, ol));
                 let ok = b.var("$ok");
@@ -2112,7 +2291,14 @@ impl HoistWith<'_> {
                     _ => expr.id,
                 };
                 if let Some(ls) = self.lets.remove(&key) {
-                    out.extend(ls);
+                    // v0.4-rc4b (Astra H4): an argument's initializer may
+                    // itself hold a reordered `with` (in a block or lambda
+                    // passed as that argument); hoist its lets first, or
+                    // they are lost with the inner call's effects.
+                    for mut l in ls {
+                        self.visit_stmt(&mut l);
+                        out.push(l);
+                    }
                 }
             }
             out.push(st);

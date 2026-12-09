@@ -275,6 +275,22 @@ impl LspServer {
     }
 
     pub fn handle(&mut self, msg: Json) -> Vec<Json> {
+        // v0.4-rc4b (Fable High `newfile`): a document request refreshes the
+        // checks it reads (a module created on disk with no notification is
+        // found then), so it also publishes whatever diagnostics changed.
+        let refreshes = msg.get("id").is_some()
+            && matches!(
+                msg.get("method").and_then(Json::as_str),
+                Some("textDocument/hover" | "textDocument/definition" | "textDocument/completion" | "textDocument/formatting" | "textDocument/documentSymbol" | "textDocument/codeAction")
+            );
+        let mut out = self.handle_request(msg);
+        if refreshes && self.state == State::Running {
+            out.extend(self.publish(None));
+        }
+        out
+    }
+
+    fn handle_request(&mut self, msg: Json) -> Vec<Json> {
         let id = msg.get("id").cloned();
         if msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
             || id

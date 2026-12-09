@@ -337,6 +337,37 @@ pub struct LawBinding {
     pub args: Vec<TypeExpr>,
     pub handler: Path,
     pub span: Span,
+    /// How each side's handler is observed (v0.4-rc4b, Fable High):
+    /// `test laws E for h` compares results and final handler state,
+    /// `... without state` only results, `... by obs` results plus what
+    /// `obs()` returns when run under the handler after the side.
+    pub observe: LawObserve,
+}
+
+/// What a `test laws` binding compares besides each side's result.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LawObserve {
+    /// The handlers' final state (with the state type's `Eq` impl when it
+    /// has one), unless every stateful `handle` in the handler function
+    /// projects its state into its `return` clause.
+    State,
+    /// `without state`: the results (and output) only.
+    WithoutState,
+    /// `by obs`: the result of `obs()` (a function of no arguments that
+    /// may perform the effect's operations), run after the side under the
+    /// same handler.
+    By(Path),
+}
+
+impl LawObserve {
+    /// The modifier as written after the handler (empty for the default).
+    pub fn suffix(&self) -> String {
+        match self {
+            LawObserve::State => String::new(),
+            LawObserve::WithoutState => " without state".into(),
+            LawObserve::By(p) => format!(" by {}", p.to_text()),
+        }
+    }
 }
 
 /// Verification status of one law for one instance (v0.4 L1). Only

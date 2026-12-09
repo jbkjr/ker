@@ -62,6 +62,7 @@
 //! shrinking and report a replay command.
 
 mod builtins;
+mod closure_key;
 pub(crate) mod machine;
 mod trap;
 pub(crate) mod value;

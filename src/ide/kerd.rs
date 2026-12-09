@@ -89,6 +89,10 @@ struct PkgRoot {
     /// client's spelling of the directory.
     uri_prefix: String,
     name: String,
+    /// The document lies under `tests/`: checked as `ker test` checks it,
+    /// with the `[dev-dependencies]` and `tests/**` loaded (Fable High
+    /// `tests`).
+    tests: bool,
 }
 
 impl PkgRoot {
@@ -97,12 +101,21 @@ impl PkgRoot {
         if path.first()? != &self.name {
             return None;
         }
-        let rel = if path.len() == 1 { "src/lib.ker".to_string() } else { format!("src/{}.ker", path[1..].join("/")) };
+        let rel = if path.len() == 1 {
+            "src/lib.ker".to_string()
+        } else if self.tests && path.len() > 2 && path[1] == "tests" {
+            format!("tests/{}.ker", path[2..].join("/"))
+        } else {
+            format!("src/{}.ker", path[1..].join("/"))
+        };
         Some(format!("{}/{}", self.uri_prefix, rel))
     }
 }
 
-/// The content stamp of a disk input key (see [`Entry::disk`]).
+/// The content stamp of a disk input key (see [`Entry::disk`]): `f:<path>`
+/// a file (`-` when missing), `t:<dir>` a package tree, `w:<dir>` the
+/// package-phase inputs of the workspace rooted at `dir` (see
+/// [`workspace_stamp`]).
 fn disk_stamp(key: &str) -> String {
     if let Some(p) = key.strip_prefix("f:") {
         return std::fs::read(p).map(|b| crate::sha256::sha256_hex(&b)).unwrap_or_else(|_| "-".into());
@@ -110,7 +123,44 @@ fn disk_stamp(key: &str) -> String {
     if let Some(d) = key.strip_prefix("t:") {
         return crate::pkg::lock::compute_tree_digest(std::path::Path::new(d)).unwrap_or_else(|_| "-".into());
     }
+    if let Some(d) = key.strip_prefix("w:") {
+        return workspace_stamp(std::path::Path::new(d));
+    }
     String::new()
+}
+
+/// A stamp over everything the package phase of `ker check` reads besides
+/// package trees (v0.4-rc4b, Fable Highs `toml` / `t32_mixfuzz`, Astra M8):
+/// the root's `ker.caps`, `ker.lock` and `trust.ker`, and the `ker.toml` of
+/// every package reachable through path dependencies (dev-dependencies
+/// included), each recorded as missing when it is. A manifest that is
+/// fixed, a dependency directory that appears, or a grant that changes all
+/// change it, so a failed resolution is retried as soon as it could pass.
+fn workspace_stamp(root: &std::path::Path) -> String {
+    use crate::pkg::manifest::{parse_manifest, DepSource, MANIFEST_FILE};
+    let mut parts: Vec<String> = Vec::new();
+    for f in [crate::pkg::caps::CAPS_FILE, crate::pkg::caps::TRUST_FILE, crate::pkg::lock::LOCK_FILE] {
+        let s = disk_stamp(&format!("f:{}", root.join(f).display()));
+        parts.push(format!("{f}={s}"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(dir.clone()) || seen.len() > 512 {
+            continue;
+        }
+        let text = std::fs::read_to_string(dir.join(MANIFEST_FILE));
+        parts.push(format!("{}={}", dir.display(), text.as_deref().map(|t| crate::sha256::sha256_hex(t.as_bytes())).unwrap_or_else(|_| "-".into())));
+        let Ok(m) = text.as_deref().map_err(|_| ()).and_then(|t| parse_manifest(t).map_err(|_| ())) else { continue };
+        for d in m.dependencies.values().chain(m.dev_dependencies.values()) {
+            if let DepSource::Path(p) = &d.source {
+                todo.push(dir.join(p));
+            } else {
+                parts.push(format!("{}:{:?}", d.name, d.source));
+            }
+        }
+    }
+    crate::sha256::sha256_hex(parts.join("\n").as_bytes())
 }
 
 /// The package a `file:` document belongs to: the nearest enclosing
@@ -136,36 +186,72 @@ fn package_root(uri: &str) -> Option<PkgRoot> {
     }
     let text = std::fs::read_to_string(dir.join(crate::pkg::manifest::MANIFEST_FILE)).ok()?;
     let name = crate::pkg::manifest::parse_manifest(&text).ok()?.name;
-    Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix.to_string(), name })
+    Some(PkgRoot { dir: dir.to_path_buf(), uri_prefix: prefix.to_string(), name, tests: top == "tests" })
 }
 
-/// Dependencies of a package-mode document: each dependency compiled to
-/// its `.kiface` as `ker check` does, the root's `ker.caps` enforced, and
-/// failures kept as diagnostics rather than aborting the check.
+/// The package phase of a package-mode document, computed exactly as
+/// `ker check` (or, under `tests/`, `ker test`) computes it.
 struct PkgSetup {
+    /// Every dependency's compiled interface (its `.kiface`), by name.
     deps: BTreeMap<String, crate::pkg::kiface::Kiface>,
-    errors: Vec<crate::pkg::PkgError>,
-    inputs: Vec<String>,
+    /// The URI prefix of each dependency's directory, spelled from the
+    /// root's URI (so open buffers and definitions use the client's
+    /// spelling).
+    dep_uris: BTreeMap<String, String>,
+    /// The first package-phase error, the one batch reports.
+    error: Option<crate::pkg::PkgError>,
+    /// The disk inputs, stamped before the package phase ran (Fable B2).
+    stamps: BTreeMap<String, String>,
 }
 
-fn package_setup(root: &PkgRoot) -> PkgSetup {
-    use crate::pkg::kiface::BuildCoordinator;
-    use crate::pkg::{caps, lock};
-    let mut out = PkgSetup { deps: BTreeMap::new(), errors: vec![], inputs: vec![] };
-    for f in [crate::pkg::manifest::MANIFEST_FILE, caps::CAPS_FILE, lock::LOCK_FILE] {
-        out.inputs.push(format!("f:{}", root.dir.join(f).display()));
-    }
-    let graph = match lock::resolve_workspace(&root.dir, &lock::ResolveOptions::default()) {
-        Ok(g) => g,
-        Err(e) => {
-            out.errors.push(e);
-            return out;
+/// The URI of `dir` spelled from `base_uri`, the URI of `base` (both
+/// directories): `../lib` from `file:///w/app` is `file:///w/lib`, keeping
+/// the client's spelling of the common ancestor.
+fn dir_uri(base_uri: &str, base: &std::path::Path, dir: &std::path::Path) -> String {
+    let fallback = || format!("file://{}", dir.display());
+    let (Ok(b), Ok(d)) = (base.canonicalize(), dir.canonicalize()) else { return fallback() };
+    let bc: Vec<_> = b.components().collect();
+    let dc: Vec<_> = d.components().collect();
+    let common = bc.iter().zip(&dc).take_while(|(x, y)| x == y).count();
+    let mut uri = base_uri.to_string();
+    for _ in common..bc.len() {
+        match uri.rsplit_once('/') {
+            Some((head, _)) if head.len() > "file://".len() => uri = head.to_string(),
+            _ => return fallback(),
         }
-    };
-    let rootp = &graph.packages[&graph.root];
-    if rootp.dir.join(lock::LOCK_FILE).is_file() {
-        if let Err(e) = lock::Lockfile::load(&rootp.dir).and_then(|l| graph.verify_against_lock(&l)) {
-            out.errors.push(e);
+    }
+    for c in &dc[common..] {
+        uri.push('/');
+        uri.push_str(&c.as_os_str().to_string_lossy());
+    }
+    uri
+}
+
+/// v0.4-rc4b (Fable B3): the package phase through the very function batch
+/// `ker check` runs, [`BuildCoordinator::check_root`] (workspace
+/// resolution, `ker.lock`, every dependency compiled to its `.kiface`,
+/// `ker.caps` grants and their lock pins, `trust.ker`), so the LSP reports
+/// exactly the error batch reports, and nothing batch does not. Its inputs
+/// are stamped first (Fable B2). When the phase fails, the dependencies
+/// that do compile are still loaded, so the document's own diagnostics stay
+/// useful.
+fn package_setup(root: &PkgRoot) -> PkgSetup {
+    use crate::pkg::kiface::{BuildCoordinator, CheckMode};
+    use crate::pkg::lock;
+    let opts = lock::ResolveOptions { include_dev: root.tests, ..Default::default() };
+    let mut stamps = BTreeMap::new();
+    for key in [format!("w:{}", root.dir.display()), format!("t:{}", root.dir.display())] {
+        let s = disk_stamp(&key);
+        stamps.insert(key, s);
+    }
+    let graph = lock::resolve_workspace(&root.dir, &opts).ok();
+    if let Some(g) = &graph {
+        for (name, p) in &g.packages {
+            if *name != g.root {
+                let key = format!("t:{}", p.dir.display());
+                let s = disk_stamp(&key);
+                stamps.insert(key, s);
+            }
         }
     }
     let target = std::env::var("KER_TARGET_DIR")
@@ -174,34 +260,171 @@ fn package_setup(root: &PkgRoot) -> PkgSetup {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| root.dir.join("target"));
     let mut coord = BuildCoordinator::new(&target);
-    let mut built = BTreeMap::new();
-    for name in graph.order.iter().filter(|n| **n != graph.root) {
-        out.inputs.push(format!("t:{}", graph.packages[name].dir.display()));
-        let deps = BuildCoordinator::deps_ifaces(&graph, name, &built);
-        match coord.compile_package_if_stale(&graph, name, &deps) {
-            Ok(b) => {
-                built.insert(name.clone(), b.kiface);
-            }
-            Err(e) => out.errors.push(e),
+    coord.resolve = opts.clone();
+    coord.root_mode = CheckMode { include_tests: root.tests, ..Default::default() };
+    let mut out = PkgSetup { deps: BTreeMap::new(), dep_uris: BTreeMap::new(), error: None, stamps };
+    let graph = match coord.check_root(&root.dir) {
+        Ok((wb, _, _)) => {
+            let built: BTreeMap<String, crate::pkg::kiface::Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
+            out.deps = BuildCoordinator::deps_ifaces(&wb.graph, &wb.graph.root, &built);
+            Some(wb.graph)
         }
-    }
-    let grants = if rootp.dir.join(caps::CAPS_FILE).is_file() { caps::CapsFile::load(&rootp.dir) } else { Ok(caps::CapsFile::default()) };
-    match grants {
-        Ok(grants) => {
-            for name in graph.transitive_deps(&graph.root) {
-                let (Some(k), Some(p)) = (built.get(&name), graph.packages.get(&name)) else { continue };
-                let required = k.required_capabilities();
-                if !required.is_empty() {
-                    if let Err(e) = grants.check_required(&name, &p.digest, &required) {
-                        out.errors.push(e);
+        Err(e) => {
+            out.error = Some(e);
+            // Best effort: load what compiles.
+            graph.map(|g| {
+                let mut built = BTreeMap::new();
+                for name in g.order.iter().filter(|n| **n != g.root) {
+                    let deps = BuildCoordinator::deps_ifaces(&g, name, &built);
+                    if let Ok(b) = coord.compile_package_if_stale(&g, name, &deps) {
+                        built.insert(name.clone(), b.kiface);
                     }
                 }
+                out.deps = BuildCoordinator::deps_ifaces(&g, &g.root, &built);
+                g
+            })
+        }
+    };
+    if let Some(g) = graph {
+        for (name, p) in &g.packages {
+            if *name != g.root {
+                out.dep_uris.insert(name.clone(), dir_uri(&root.uri_prefix, &root.dir, &p.dir));
             }
         }
-        Err(e) => out.errors.push(e),
     }
-    out.deps = BuildCoordinator::deps_ifaces(&graph, &graph.root, &built);
     out
+}
+
+/// One check of a document: the result, the imports it resolved (`None`
+/// for a missing module), the disk inputs it read with their stamps, its
+/// package, and the further modules its whole-package check read.
+type CheckOnce = (Checked, BTreeMap<Vec<String>, Option<String>>, BTreeMap<String, String>, Option<PkgRoot>, BTreeSet<String>);
+
+/// A dependency package's module `path` as a package-mode check loads it,
+/// under the URI the client spells its file with: an open buffer with
+/// unsaved edits is what the root sees (Fable B4); otherwise the compiled
+/// `.kiface` template, named by its real file so a definition resolves
+/// there (Astra M7).
+fn dep_module(
+    files: &BTreeMap<String, String>,
+    open_by_path: &HashMap<std::path::PathBuf, String>,
+    setup: &PkgSetup,
+    path: &[String],
+) -> Option<(String, String)> {
+    let dep = path.first()?;
+    let k = setup.deps.get(dep)?;
+    let module = path.join("::");
+    let file_uri = setup.dep_uris.get(dep).map(|prefix| {
+        let rel = if path.len() == 1 { "src/lib.ker".to_string() } else { format!("src/{}.ker", path[1..].join("/")) };
+        format!("{prefix}/{rel}")
+    });
+    if let Some(fu) = &file_uri {
+        let open = files.get_key_value(fu).or_else(|| {
+            let canon = std::path::Path::new(&file_path(fu)?).canonicalize().ok()?;
+            files.get_key_value(open_by_path.get(&canon)?)
+        });
+        if let Some((u, t)) = open {
+            return Some((u.clone(), t.clone()));
+        }
+    }
+    let t = k.template(&module)?;
+    let name = match &file_uri {
+        Some(fu) if file_path(fu).is_some_and(|p| std::path::Path::new(&p).is_file()) => fu.clone(),
+        _ => format!("kiface:{}/{}", k.pkg_id, module),
+    };
+    Some((name, t.source.clone()))
+}
+
+/// The whole-package check batch `ker check` (or `ker test` under
+/// `tests/`) runs on the root package, with open buffers in place of their
+/// files (Fable B3: checks that span unrelated modules, such as two
+/// `impl`s of one trait for one type, are reported only there). Returns
+/// the diagnostics of `entry_uri` and the module URIs the check read, or
+/// `None` when the document is not one of the package's modules.
+/// Modules are enumerated as `package_modules` does for batch.
+fn package_wide(
+    files: &BTreeMap<String, String>,
+    open_by_path: &HashMap<std::path::PathBuf, String>,
+    entry_uri: &str,
+    pkg: &PkgRoot,
+    setup: &PkgSetup,
+) -> Option<(Vec<Diagnostic>, BTreeSet<String>)> {
+    use crate::pkg::kiface::ALL_MODULES;
+    use crate::pkg::manifest::valid_module_segment;
+    let mut rels: BTreeSet<String> = crate::pkg::lock::tree_files(&pkg.dir).ok()?.into_iter().collect();
+    // A module open in the editor but not yet saved is part of the package
+    // the user sees (batch on a mirror of the buffers loads it too).
+    let prefix = format!("{}/", pkg.uri_prefix);
+    rels.extend(files.keys().filter_map(|u| u.strip_prefix(&prefix)).filter(|r| r.ends_with(".ker")).map(str::to_string));
+    let mut modules: Vec<(Vec<String>, String)> = Vec::new();
+    for rel in rels {
+        let (inner, under_tests) = match (rel.strip_prefix("src/"), rel.strip_prefix("tests/")) {
+            (Some(i), _) => (i, false),
+            (None, Some(i)) if pkg.tests => (i, true),
+            _ => continue,
+        };
+        let Some(stem) = inner.strip_suffix(".ker") else { continue };
+        let path: Vec<String> = match (under_tests, stem) {
+            (false, "main") => Vec::new(),
+            (false, "lib") => vec![pkg.name.clone()],
+            (false, s) => std::iter::once(pkg.name.clone()).chain(s.split('/').map(str::to_string)).collect(),
+            (true, s) => [pkg.name.clone(), "tests".to_string()].into_iter().chain(s.split('/').map(str::to_string)).collect(),
+        };
+        if !path.iter().all(|s| valid_module_segment(s)) || modules.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        modules.push((path, format!("{prefix}{rel}")));
+    }
+    if !modules.iter().any(|(_, u)| u == entry_uri) {
+        return None;
+    }
+    let read = |u: &str| -> Option<String> {
+        if let Some(t) = files.get(u) {
+            return Some(t.clone());
+        }
+        let p = file_path(u)?;
+        if let Some(open) = std::path::Path::new(&p).canonicalize().ok().and_then(|c| open_by_path.get(&c)) {
+            return files.get(open).cloned();
+        }
+        std::fs::read_to_string(p).ok()
+    };
+    let others: Vec<&Vec<String>> = modules.iter().filter(|(p, _)| !p.is_empty()).map(|(p, _)| p).collect();
+    let all_text: String = others.iter().map(|p| format!("use {}\n", p.join("::"))).collect();
+    let (entry_name, entry_text) = match modules.iter().find(|(p, _)| p.is_empty()) {
+        Some((_, u)) => {
+            let mut text = read(u)?;
+            if !others.is_empty() {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("use {}::{}\n", pkg.name, ALL_MODULES));
+            }
+            (u.clone(), text)
+        }
+        None => (format!("pkg:{}/<package>", pkg.name), all_text.clone()),
+    };
+    let loader = |path: &[String]| -> Option<(String, String)> {
+        if path.first() == Some(&pkg.name) {
+            if path.len() == 2 && path[1] == ALL_MODULES {
+                return Some((format!("pkg:{}/<all modules>", pkg.name), all_text.clone()));
+            }
+            let (_, u) = modules.iter().find(|(p, _)| p.as_slice() == path)?;
+            return Some((u.clone(), read(u)?));
+        }
+        dep_module(files, open_by_path, setup, path)
+    };
+    let mut c = holes::quietly(|| driver::check(driver::load(&entry_name, &entry_text, &loader)));
+    driver::check_tco_backend(&mut c);
+    let mut seen = std::collections::HashSet::new();
+    let diags = c
+        .diagnostics
+        .iter()
+        .filter(|d| c.sources.get(d.source).name == entry_uri)
+        .filter(|d| seen.insert((d.code.clone(), d.span, d.message.clone())))
+        .cloned()
+        .collect();
+    let deps = c.sources.files().iter().map(|f| f.name.clone()).filter(|n| n != entry_uri && n != driver::PRELUDE_NAME && !n.starts_with("pkg:")).collect();
+    Some((diags, deps))
 }
 
 /// The module an import names, as [`KerdDb::recheck`] resolves it.
@@ -212,7 +435,6 @@ fn resolve_import(files: &BTreeMap<String, String>, root: &str, pkg: Option<&Pkg
     let uri = pkg.module_uri(path)?;
     (files.contains_key(&uri) || file_path(&uri).is_some_and(|p| std::path::Path::new(&p).is_file())).then_some(uri)
 }
-
 /// A loader over a check's own sources by module path, for rechecking an
 /// edited entry against exactly the modules it loaded.
 pub(crate) fn sources_loader(c: &Checked) -> impl Fn(&[String]) -> Option<(String, String)> {
@@ -232,6 +454,9 @@ pub struct KerdDb {
     entries: BTreeMap<String, Entry>,
     dirty: BTreeSet<String>,
     stats: Stats,
+    /// The package phase per package root (and `tests/` mode), reused
+    /// while its stamped inputs are unchanged.
+    setups: HashMap<(std::path::PathBuf, bool), std::rc::Rc<PkgSetup>>,
 }
 
 /// The module file `use a::b` names from the document `root`, resolved as
@@ -312,28 +537,61 @@ impl KerdDb {
         self.stats.clone()
     }
 
-    fn recheck(&mut self, uri: &str) -> bool {
-        let Some(text) = self.files.get(uri) else {
-            return self.entries.remove(uri).is_some();
-        };
+    /// The package phase for `root`, reused while every input it stamped is
+    /// unchanged on disk (edits in open buffers of the root package do not
+    /// touch it).
+    fn setup_for(&mut self, root: &PkgRoot) -> std::rc::Rc<PkgSetup> {
+        let key = (root.dir.clone(), root.tests);
+        if let Some(s) = self.setups.get(&key) {
+            if s.stamps.iter().all(|(k, v)| disk_stamp(k) == *v) {
+                return s.clone();
+            }
+        }
+        let s = std::rc::Rc::new(package_setup(root));
+        self.setups.insert(key, s.clone());
+        s
+    }
+
+    /// Check `uri` once: the checked program, its imports (missing ones
+    /// as `None`), its disk inputs with the stamp each had when read, and
+    /// its package.
+    fn check_once(&mut self, uri: &str, text: &str) -> CheckOnce {
         let mut imports = BTreeMap::new();
         let mut disk = BTreeMap::new();
         let package = package_root(uri);
-        let setup = package.as_ref().map(package_setup);
+        let setup = package.as_ref().map(|p| self.setup_for(p));
+        if let Some(s) = &setup {
+            disk.extend(s.stamps.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        // Open `file:` buffers by canonical path, so a dependency's module is
+        // found open whatever the spelling of its URI (Fable B4).
+        let open_by_path: HashMap<std::path::PathBuf, String> = self
+            .files
+            .keys()
+            .filter_map(|u| Some((std::path::Path::new(&file_path(u)?).canonicalize().ok()?, u.clone())))
+            .collect();
         // The driver owns all AST node IDs for this compilation.
         let front = {
             let imports = std::cell::RefCell::new(&mut imports);
             let disk = std::cell::RefCell::new(&mut disk);
             let files = &self.files;
-            // An open buffer, else the file on disk, whose stamp is kept.
+            // An open buffer, else the file on disk, whose stamp is kept
+            // (a missing file is stamped missing).
             let read = |n: String| -> Option<(String, String)> {
                 let text = match files.get(&n) {
                     Some(t) => t.clone(),
                     None => {
                         let p = file_path(&n)?;
-                        let t = std::fs::read_to_string(&p).ok()?;
-                        disk.borrow_mut().insert(format!("f:{p}"), crate::sha256::sha256_hex(t.as_bytes()));
-                        t
+                        match std::fs::read_to_string(&p) {
+                            Ok(t) => {
+                                disk.borrow_mut().insert(format!("f:{p}"), crate::sha256::sha256_hex(t.as_bytes()));
+                                t
+                            }
+                            Err(_) => {
+                                disk.borrow_mut().insert(format!("f:{p}"), "-".into());
+                                return None;
+                            }
+                        }
                     }
                 };
                 Some((n, text))
@@ -348,10 +606,7 @@ impl KerdDb {
                         imports.borrow_mut().insert(path.to_vec(), target.clone());
                         return target.and_then(&read);
                     }
-                    let k = setup.deps.get(path.first()?)?;
-                    let module = path.join("::");
-                    let t = k.template(&module)?;
-                    Some((format!("kiface:{}/{}", k.pkg_id, module), t.source.clone()))
+                    dep_module(files, &open_by_path, setup, path)
                 }),
                 _ => driver::load(uri, text, &|path| {
                     let target = resolve_uri(files, uri, path);
@@ -366,19 +621,51 @@ impl KerdDb {
         // The batch `check` also reports `@tco` calls the backend cannot
         // turn into jumps (Fable F-H2).
         driver::check_tco_backend(&mut checked);
-        if let Some(setup) = setup {
-            for e in &setup.errors {
+        let mut wide_deps = BTreeSet::new();
+        if let (Some(pkg), Some(setup)) = (&package, &setup) {
+            let entry = checked.entry;
+            if let Some(e) = &setup.error {
+                // Batch `ker check` stops at the package phase and reports
+                // its one error, not what a missing dependency cascades
+                // into (Fable B3); the module is still compiled above for
+                // hover and definitions.
                 let mut message = e.message.clone();
                 if let Some(file) = &e.file {
                     message = format!("{message} ({file})");
                 }
-                checked.diagnostics.push(Diagnostic::error(e.code, checked.entry, Span::new(0, 0), message));
-            }
-            for key in setup.inputs {
-                let stamp = disk_stamp(&key);
-                disk.insert(key, stamp);
+                checked.diagnostics.retain(|d| d.source != entry);
+                checked.diagnostics.push(Diagnostic::error(e.code, entry, Span::new(0, 0), message));
+            } else if let Some((diags, deps)) = package_wide(&self.files, &open_by_path, uri, pkg, setup) {
+                // Whole-package checks (coherence across unrelated modules,
+                // one `main`) are what batch reports for this file.
+                checked.diagnostics.retain(|d| d.source != entry);
+                checked.diagnostics.extend(diags.into_iter().map(|mut d| {
+                    d.source = entry;
+                    d
+                }));
+                wide_deps = deps;
             }
         }
+        (checked, imports, disk, package, wide_deps)
+    }
+
+    fn recheck(&mut self, uri: &str) -> bool {
+        let Some(text) = self.files.get(uri).cloned() else {
+            return self.entries.remove(uri).is_some();
+        };
+        // v0.4-rc4b (Fable B2): every disk input is stamped as it was read,
+        // before the check used it; if any changed while the check ran, its
+        // result may mix old and new inputs, so check again (a few times;
+        // past that the old stamps leave the entry stale for the next
+        // refresh, never silently clean).
+        let mut attempt = 0;
+        let (checked, imports, disk, package, wide_deps) = loop {
+            let r = self.check_once(uri, &text);
+            attempt += 1;
+            if attempt >= 4 || r.2.iter().all(|(k, v)| disk_stamp(k) == *v) {
+                break r;
+            }
+        };
         let module = checked.resolved.entry_module();
         let m = &checked.resolved.modules[module];
         let source = checked.sources.get(checked.entry);
@@ -446,6 +733,7 @@ impl KerdDb {
             .iter()
             .filter(|s| s.id != checked.entry && s.name != driver::PRELUDE_NAME)
             .map(|s| s.name.clone())
+            .chain(wide_deps)
             .collect();
         // A module whose imports changed changes its dependents' dependency
         // sets too, so they must be rechecked to learn them (Astra A10).
@@ -496,11 +784,16 @@ impl KerdDb {
     }
 
     /// Mark entries whose disk inputs changed since their check.
+    /// v0.4-rc4b (Fable Highs `newfile` / `newmod` / `t32_mixfuzz`, Astra M8):
+    /// also every import the check resolved, including the ones it could
+    /// not find: a module created, deleted or re-created since (on disk or
+    /// as a buffer) makes the entry stale even when nothing it read changed.
     fn rescan_disk(&mut self) {
         let mut stamps: HashMap<&str, String> = HashMap::new();
         let mut stale = Vec::new();
         for (uri, e) in &self.entries {
-            if e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| disk_stamp(k)) != old) {
+            let moved = e.imports.iter().any(|(path, old)| resolve_import(&self.files, uri, e.package.as_ref(), path) != *old);
+            if moved || e.disk.iter().any(|(k, old)| stamps.entry(k).or_insert_with(|| disk_stamp(k)) != old) {
                 stale.push(uri.clone());
             }
         }
@@ -626,7 +919,61 @@ impl KerdDb {
             }
         }
         let cache = e.holes.borrow();
-        spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect()
+        let out = spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect();
+        drop(cache);
+        self.guard_dependents(uri, out)
+    }
+
+    /// Drop fills that break an open file importing `uri` (Fable
+    /// xcontract). A fill keeps `uri`'s signatures and effect rows, so only
+    /// an importer whose checks read imported bodies (contracts,
+    /// obligations, `total`, invariants; see `body_sensitive`) can change:
+    /// each such open importer is re-checked with the filled text in place
+    /// of `uri`'s buffer, and a fill adding any error there is not offered.
+    fn guard_dependents(&mut self, uri: &str, mut reports: Vec<HoleCandidates>) -> Vec<HoleCandidates> {
+        let Some(base) = self.files.get(uri).cloned() else {
+            return reports;
+        };
+        let canon = |u: &str| file_path(u).and_then(|p| std::path::Path::new(&p).canonicalize().ok());
+        let me = canon(uri);
+        let errors = |c: &Checked| -> BTreeSet<(String, usize, usize)> {
+            c.diagnostics
+                .iter()
+                .filter(|d| d.is_error() && d.source == c.entry)
+                .map(|d| (d.code.clone(), d.span.start, d.span.end))
+                .collect()
+        };
+        let dependents: Vec<(String, String, BTreeSet<(String, usize, usize)>)> = self
+            .entries
+            .iter()
+            .filter(|(u, e)| {
+                u.as_str() != uri
+                    && e.body_sensitive
+                    && e.dependencies.iter().any(|d| d == uri || (me.is_some() && canon(d) == me))
+            })
+            .filter_map(|(u, e)| Some((u.clone(), self.files.get(u)?.clone(), errors(&e.checked))))
+            .collect();
+        if dependents.is_empty() || reports.iter().all(|r| r.candidates.is_empty()) {
+            return reports;
+        }
+        let digest = crate::sha256::sha256_hex(base.as_bytes());
+        for r in &mut reports {
+            let (Some(before), Some(after)) = (base.get(..r.span.start), base.get(r.span.end..)) else {
+                continue;
+            };
+            let mut verdicts = BTreeMap::new();
+            for cand in &r.candidates {
+                self.files.insert(uri.into(), format!("{before}{}{after}", cand.expr));
+                let ok = dependents.iter().all(|(du, dt, old)| {
+                    let (c, ..) = holes::quietly(|| self.check_once(du, dt));
+                    errors(&c).is_subset(old)
+                });
+                verdicts.insert(cand.expr.clone(), ok);
+            }
+            self.files.insert(uri.into(), base.clone());
+            holes::retain(r, &digest, |e| verdicts.get(e).copied().unwrap_or(false));
+        }
+        reports
     }
 
     /// The holes intersecting the byte range `lo..=hi`, synthesizing and
@@ -654,7 +1001,9 @@ impl KerdDb {
             }
         }
         let cache = e.holes.borrow();
-        spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect()
+        let out = spans.iter().filter_map(|s| cache.get(&(s.start, s.end)).cloned()).collect();
+        drop(cache);
+        self.guard_dependents(uri, out)
     }
 
     pub fn hover(&mut self, uri: &str, line: usize, col: usize) -> Option<Hover> {
@@ -782,9 +1131,11 @@ impl KerdDb {
             .iter()
             .find(|h| h.source == c.entry && h.span.start <= offset && offset <= h.span.end)
         {
-            return holes::synthesize(c, &e.nodes, hole)
-                .candidates
+            let report = holes::synthesize(c, &e.nodes, hole);
+            return self
+                .guard_dependents(uri, vec![report])
                 .into_iter()
+                .flat_map(|r| r.candidates)
                 .map(|h| Completion {
                     label: h.expr,
                     detail: h.ty,

@@ -713,18 +713,36 @@ fn finish(c: &Checked, h: &HoleGoal, p: Pending, valid: &[bool]) -> HoleCandidat
             rank: (report.candidates.len() + 1) as u32,
         });
     }
+    settle(&mut report, c.sources.get(h.source).sha256_digest());
+    report
+}
+
+/// Keep only the candidates `keep` accepts, renumbering their ranks and
+/// re-deriving the single repair edit (Fable xcontract: a fill breaking
+/// an open importer is not offered).
+pub(crate) fn retain(report: &mut HoleCandidates, digest: &str, mut keep: impl FnMut(&str) -> bool) {
+    report.candidates.retain(|cand| keep(&cand.expr));
+    settle(report, digest);
+}
+
+/// Number the candidates by rank and offer the one-edit repair only for a
+/// unique candidate of a complete search.
+fn settle(report: &mut HoleCandidates, digest: &str) {
+    for (i, cand) in report.candidates.iter_mut().enumerate() {
+        cand.rank = (i + 1) as u32;
+    }
+    report.single_repair_edit = None;
     if report.candidates.len() == 1 && !report.truncated {
         let candidate = &report.candidates[0];
         report.single_repair_edit = Some(RepairEdit {
             description: format!("fill with `{}`", candidate.expr),
-            start: h.span.start,
-            end: h.span.end,
+            start: report.span.start,
+            end: report.span.end,
             replacement: candidate.expr.clone(),
-            required_digest: c.sources.get(h.source).sha256_digest().into(),
+            required_digest: digest.into(),
             applicability: "maybe-incorrect".into(),
         });
     }
-    report
 }
 
 /// The top-level function whose source holds `h`, when its copies can stand

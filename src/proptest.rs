@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::core_ir::{FnId, IrType, Program, PropDef, TypeIdx};
 use crate::eval::machine::{Machine, Moves};
-use crate::eval::value::{collection_kind, key_cmp_checked};
+use crate::eval::value::collection_kind;
 use crate::eval::{key_cmp, on_big_stack, show, type_name, EvalError, TrapCategory, Value, DEFAULT_SAMPLES, DEFAULT_SEED};
 use crate::host::{CaptureHost, SplitMix64};
 use crate::json::Json;
@@ -86,98 +86,11 @@ pub fn test_identity(program: &Program, source: u32, name: &str) -> (String, Str
     (program.sources.get(source as usize).cloned().unwrap_or_default(), name.to_string())
 }
 
-/// The trap message a rejected `requires` guard raises in a law property
-/// marked by [`mark_requires_guards`]. Public so a law expansion can raise
-/// it explicitly (any guard shape): the runner counts every trap with this
+/// The trap message of a rejected `requires` guard: a law's generated guard
+/// calls the `$law::reject()` intrinsic (v0.4-rc4b, Astra H2), which the
+/// evaluator raises as this trap; the runner counts every trap with this
 /// exact message as a rejected sample, never as a pass or a failure.
 pub const REQUIRES_REJECTED: &str = "ker:requires-rejected";
-
-/// A copy of `program` in which the `requires` guard of every law listed in
-/// `guarded` traps with [`REQUIRES_REJECTED`] instead of passing vacuously.
-/// The guard is desugared to `if !(guard) { true } else { body }`, which
-/// lowers to a `switch` on `compare==(guard, false)` whose `true` arm
-/// returns `true`; the first such switch in the property (or a function of
-/// the same source it calls or creates) is the guard.
-fn mark_requires_guards(program: &Program, guarded: &[(String, String)]) -> Program {
-    use crate::core_ir::{Atom, BuiltinOp, CmpOp, IrExpr, IrRhs, SwitchPat};
-    fn mark(e: &mut IrExpr, source: u32, negs: &mut Vec<crate::core_ir::LocalId>) -> bool {
-        match e {
-            IrExpr::Let { var, rhs, body, .. } => {
-                if let IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args, .. } = rhs {
-                    if matches!(args.get(1), Some(Atom::Bool(false))) {
-                        negs.push(*var);
-                    }
-                }
-                if let IrRhs::Expr(inner) = rhs {
-                    if mark(inner, source, negs) {
-                        return true;
-                    }
-                }
-                mark(body, source, negs)
-            }
-            IrExpr::Switch { scrut: Atom::Local(l), arms, .. } if negs.contains(l) => {
-                for a in arms.iter_mut() {
-                    if matches!(a.pat, SwitchPat::Bool(true)) && matches!(a.body, IrExpr::Atom(Atom::Bool(true))) {
-                        a.body = IrExpr::Trap { message: REQUIRES_REJECTED.to_string(), source, span: crate::span::Span::default() };
-                        return true;
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-    let mut p = program.clone();
-    for prop in &program.props {
-        let Some(law) = &prop.law else { continue };
-        if !guarded.iter().any(|(o, l)| *o == law.owner && *l == law.law) {
-            continue;
-        }
-        // The property itself, then the functions of its source it calls or
-        // creates (an effect law observes its side inside a handler).
-        let mut todo = vec![prop.func];
-        let mut seen = HashSet::new();
-        while let Some(f) = todo.pop() {
-            if !seen.insert(f) {
-                continue;
-            }
-            let func = &mut p.functions[f.index()];
-            let source = func.source;
-            if mark(&mut func.body, source, &mut Vec::new()) {
-                break;
-            }
-            let mut refs = Vec::new();
-            collect_closures(&p.functions[f.index()].body, &mut refs);
-            todo.extend(refs.into_iter().filter(|g| p.functions.get(g.index()).is_some_and(|gf| gf.source == source)));
-        }
-    }
-    p
-}
-
-fn collect_closures(e: &crate::core_ir::IrExpr, out: &mut Vec<FnId>) {
-    use crate::core_ir::{IrExpr, IrRhs};
-    match e {
-        IrExpr::Let { rhs, body, .. } => {
-            match rhs {
-                IrRhs::MakeClosure { func, .. } | IrRhs::CallDirect { func, .. } => out.push(*func),
-                IrRhs::Handle(h) => {
-                    out.push(h.body.func);
-                    out.extend(h.clauses.iter().map(|c| c.handler.func));
-                }
-                IrRhs::Expr(inner) | IrRhs::Loop { body: inner, .. } => collect_closures(inner, out),
-                _ => {}
-            }
-            collect_closures(body, out);
-        }
-        IrExpr::Switch { arms, default, .. } => {
-            arms.iter().for_each(|a| collect_closures(&a.body, out));
-            if let Some(d) = default {
-                collect_closures(d, out);
-            }
-        }
-        _ => {}
-    }
-}
 
 /// `(owner, law)` of every law with a `requires` guard in a checked program
 /// (for [`TestOptions::guarded_laws`]).
@@ -308,8 +221,6 @@ fn shell_quote(s: &str) -> String {
 
 /// Run every `test` and `prop` of `program` hermetically.
 pub fn run_tests(program: &Program, opts: &TestOptions) -> TestReport {
-    let marked = if opts.guarded_laws.is_empty() { None } else { Some(mark_requires_guards(program, &opts.guarded_laws)) };
-    let program = marked.as_ref().unwrap_or(program);
     on_big_stack(move || {
         let moves = Moves::build(program);
         let mut host = CaptureHost::new();
@@ -363,7 +274,7 @@ enum PropRun<'p> {
     Pass,
     False,
     Trap(EvalError),
-    /// A `requires` guard rejected the input (see [`mark_requires_guards`]).
+    /// A `requires` guard rejected the input (`$law::reject()`, see [`REQUIRES_REJECTED`]).
     Rejected,
     /// An effect law whose two sides were observably different:
     /// `(lhs, rhs, lhs_trace, rhs_trace)`.
@@ -374,9 +285,10 @@ fn check_once<'p>(m: &mut Machine<'p, '_>, func: FnId, args: Vec<Value<'p>>, eff
     match &m.call(func, args) {
         Ok(Value::Bool(true)) if !effect_law => PropRun::Pass,
         Ok(Value::Bool(false)) if !effect_law => PropRun::False,
-        Ok(Value::Tuple(parts)) if effect_law && parts.len() == 4 => match key_cmp_checked(&parts[0], &parts[1]) {
-            Ok(Ordering::Equal) => PropRun::Pass,
-            _ => PropRun::Unequal(parts.to_vec()),
+        Ok(Value::Tuple(parts)) if effect_law && parts.len() == 4 => match m.law_equal(&parts[0], &parts[1]) {
+            Ok(true) => PropRun::Pass,
+            Ok(false) => PropRun::Unequal(parts.to_vec()),
+            Err(e) => PropRun::Trap(e),
         },
         Ok(_) => PropRun::Trap(EvalError::new(TrapCategory::Internal, "E_TRAP_INTERNAL", "property did not return a Bool")),
         Err(e) if e.message == REQUIRES_REJECTED => PropRun::Rejected,

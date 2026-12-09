@@ -645,11 +645,30 @@ impl<'a> Parser<'a> {
                         hname = self.expect_lower("for the handler function")?.0;
                     }
                     let handler = Path { qual, name: hname, span: Span::new(hstart, self.prev_end()) };
+                    // v0.4-rc4b: `without state` / `by obs` choose what
+                    // besides each side's result is compared.
+                    let observe = if self.at_word("without") && self.peek_word_at(1, "state") {
+                        self.bump();
+                        self.bump();
+                        LawObserve::WithoutState
+                    } else if self.at_word("by") {
+                        self.bump();
+                        let ostart = self.span().start;
+                        let mut oqual = Vec::new();
+                        let (mut oname, _) = self.expect_lower("for the observation function (as in `test laws Cache for run_cache by observe`)")?;
+                        while self.eat(&Tok::ColonColon) {
+                            oqual.push(oname);
+                            oname = self.expect_lower("for the observation function")?.0;
+                        }
+                        LawObserve::By(Path { qual: oqual, name: oname, span: Span::new(ostart, self.prev_end()) })
+                    } else {
+                        LawObserve::State
+                    };
                     let span = Span::new(bstart, self.prev_end());
-                    let name = format!("laws {}{} for {}", effect.to_text(), type_args_text(&args), handler.to_text());
+                    let name = format!("laws {}{} for {}{}", effect.to_text(), type_args_text(&args), handler.to_text(), observe.suffix());
                     self.eat(&Tok::Semi);
                     let body = Block { stmts: Vec::new(), tail: None, span };
-                    ItemKind::Test(TestDecl { name, body, laws: Some(LawBinding { effect, args, handler, span }), itest: false })
+                    ItemKind::Test(TestDecl { name, body, laws: Some(LawBinding { effect, args, handler, span, observe }), itest: false })
                 } else {
                     let name = self.expect_str("for the test name")?;
                     // `test "name" (x: Int) { bool_expr }` is a property test;
