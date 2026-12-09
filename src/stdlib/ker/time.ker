@@ -1,0 +1,252 @@
+/// std::time: instants, durations and ISO-8601 (RFC 3339) UTC text.
+///
+/// An `Instant` is milliseconds since 1970-01-01T00:00:00Z on the
+/// proleptic Gregorian calendar (no leap seconds); a `Duration` is a signed
+/// span of milliseconds. Only `now` performs an effect (`Clock`).
+pub struct Instant { unix_ms: Int }
+
+pub struct Duration { ms: Int }
+
+pub fn now() -> Instant ! Clock { Instant { unix_ms: now_ms() } }
+
+pub fn from_unix_ms(ms: Int) -> Instant { Instant { unix_ms: ms } }
+
+pub fn millis(n: Int) -> Duration { Duration { ms: n } }
+
+pub fn seconds(n: Int) -> Duration { Duration { ms: n * 1000 } }
+
+pub fn minutes(n: Int) -> Duration { seconds(n * 60) }
+
+pub fn hours(n: Int) -> Duration { minutes(n * 60) }
+
+pub fn days(n: Int) -> Duration { hours(n * 24) }
+
+pub fn add(t: Instant, d: Duration) -> Instant { Instant { unix_ms: t.unix_ms + d.ms } }
+
+pub fn since(later: Instant, earlier: Instant) -> Duration { Duration { ms: later.unix_ms - earlier.unix_ms } }
+
+/// Days since 1970-01-01 of a Gregorian date (H. Hinnant's algorithm).
+pub fn days_from_civil(y0: Int, m: Int, d: Int) -> Int {
+  let y = if m <= 2 { y0 - 1 } else { y0 }
+  let era = floor_div(y, 400)
+  let yoe = y - era * 400
+  let mp = (m + 9) % 12
+  let doy = floor_div(153 * mp + 2, 5) + d - 1
+  let doe = yoe * 365 + floor_div(yoe, 4) - floor_div(yoe, 100) + doy
+  era * 146097 + doe - 719468
+}
+
+/// The (year, month, day) of a day count since 1970-01-01.
+pub fn civil_from_days(z0: Int) -> (Int, Int, Int) {
+  let z = z0 + 719468
+  let era = floor_div(z, 146097)
+  let doe = z - era * 146097
+  let yoe = floor_div(doe - floor_div(doe, 1460) + floor_div(doe, 36524) - floor_div(doe, 146096), 365)
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + floor_div(yoe, 4) - floor_div(yoe, 100))
+  let mp = floor_div(5 * doy + 2, 153)
+  let d = doy - floor_div(153 * mp + 2, 5) + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn leap(y: Int) -> Bool { (y % 4 == 0 and y % 100 != 0) or y % 400 == 0 }
+
+fn days_in_month(y: Int, m: Int) -> Int {
+  if m == 2 {
+    if leap(y) { 29 } else { 28 }
+  } else if m == 4 or m == 6 or m == 9 or m == 11 {
+    30
+  } else {
+    31
+  }
+}
+
+fn pad(n: Int, width: Int) -> String {
+  var s = show(n)
+  while str::len(s) < width {
+    s = "0{s}"
+  }
+  s
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn format_iso8601(t: Instant) -> String {
+  let day = floor_div(t.unix_ms, 86400000)
+  let rem = t.unix_ms % 86400000
+  let (y, mo, d) = civil_from_days(day)
+  let h = floor_div(rem, 3600000)
+  let mi = floor_div(rem, 60000) % 60
+  let s = floor_div(rem, 1000) % 60
+  let ms = rem % 1000
+  "{pad(y, 4)}-{pad(mo, 2)}-{pad(d, 2)}T{pad(h, 2)}:{pad(mi, 2)}:{pad(s, 2)}.{pad(ms, 3)}Z"
+}
+
+fn digits_at(cs: Array[String], at: Int, n: Int) -> Option[Int] {
+  if at < 0 or at + n > len(cs) {
+    None
+  } else {
+    var v = 0
+    var ok = true
+    var i = 0
+    while i < n {
+      let c = cs[at + i]
+      if c >= "0" and c <= "9" {
+        v = v * 10 + match str::parse_int(c) { Ok(k) => k, Err(_) => 0 }
+      } else {
+        ok = false
+      }
+      i += 1
+    }
+    if ok { Some(v) } else { None }
+  }
+}
+
+fn char_at(cs: Array[String], i: Int) -> String {
+  if i >= 0 and i < len(cs) { cs[i] } else { "" }
+}
+
+/// Parse `2026-12-09T10:30:00Z`, `2026-12-09T03:30:00.5-07:00` or a bare
+/// `2026-12-09` (midnight UTC). Fractions past milliseconds are truncated.
+pub fn parse_iso8601(s: String) -> Option[Instant] {
+  let cs = str::chars(s)
+  match (digits_at(cs, 0, 4), digits_at(cs, 5, 2), digits_at(cs, 8, 2)) {
+    (Some(y), Some(mo), Some(d)) => {
+      if char_at(cs, 4) != "-" or char_at(cs, 7) != "-" or mo < 1 or mo > 12 or d < 1 or d > days_in_month(y, mo) {
+        None
+      } else {
+        let date_ms = days_from_civil(y, mo, d) * 86400000
+        if len(cs) == 10 {
+          Some(Instant { unix_ms: date_ms })
+        } else {
+          parse_time_part(cs, date_ms)
+        }
+      }
+    }
+    _ => None,
+  }
+}
+
+fn parse_time_part(cs: Array[String], date_ms: Int) -> Option[Instant] {
+  let sep = char_at(cs, 10)
+  if (sep != "T" and sep != "t" and sep != " ") or char_at(cs, 13) != ":" or char_at(cs, 16) != ":" {
+    None
+  } else {
+    match (digits_at(cs, 11, 2), digits_at(cs, 14, 2), digits_at(cs, 17, 2)) {
+      (Some(h), Some(mi), Some(sec)) => {
+        if h > 23 or mi > 59 or sec > 59 {
+          None
+        } else {
+          var i = 19
+          var frac = 0
+          var ok = true
+          if char_at(cs, i) == "." {
+            i += 1
+            let start = i
+            var scale = 100
+            while char_at(cs, i) >= "0" and char_at(cs, i) <= "9" and char_at(cs, i) != "" {
+              if i - start < 3 {
+                frac += scale * match str::parse_int(cs[i]) { Ok(k) => k, Err(_) => 0 }
+                scale = floor_div(scale, 10)
+              }
+              i += 1
+            }
+            if i == start { ok = false }
+          }
+          let z = char_at(cs, i)
+          var offset = 0
+          if (z == "Z" or z == "z") and i + 1 == len(cs) {
+            offset = 0
+          } else if (z == "+" or z == "-") and i + 6 == len(cs) and char_at(cs, i + 3) == ":" {
+            match (digits_at(cs, i + 1, 2), digits_at(cs, i + 4, 2)) {
+              (Some(oh), Some(om)) => {
+                if oh > 23 or om > 59 { ok = false }
+                offset = (oh * 60 + om) * 60000
+                if z == "-" { offset = 0 - offset }
+              }
+              _ => { ok = false }
+            }
+          } else {
+            ok = false
+          }
+          if ok {
+            Some(Instant { unix_ms: date_ms + ((h * 60 + mi) * 60 + sec) * 1000 + frac - offset })
+          } else {
+            None
+          }
+        }
+      }
+      _ => None,
+    }
+  }
+}
+
+/// `1h2m3.004s` style; `0s` for zero, `-` prefix when negative.
+pub fn format_duration(d: Duration) -> String {
+  if d.ms == 0 {
+    "0s"
+  } else {
+    var ms = abs(d.ms)
+    let h = floor_div(ms, 3600000)
+    ms = ms % 3600000
+    let m = floor_div(ms, 60000)
+    ms = ms % 60000
+    let s = floor_div(ms, 1000)
+    let frac = ms % 1000
+    var parts = []
+    if d.ms < 0 { parts = push(parts, "-") }
+    if h > 0 { parts = push(parts, "{h}h") }
+    if m > 0 { parts = push(parts, "{m}m") }
+    if frac > 0 {
+      parts = push(parts, "{s}.{pad(frac, 3)}s")
+    } else if s > 0 {
+      parts = push(parts, "{s}s")
+    }
+    str::join(parts, "")
+  }
+}
+
+fn iso(ms: Int) -> String { format_iso8601(from_unix_ms(ms)) }
+
+fn parsed(s: String) -> Int {
+  match parse_iso8601(s) {
+    Some(t) => t.unix_ms,
+    None => -1,
+  }
+}
+
+test "time iso8601 formatting" {
+  let ok = iso(0) == "1970-01-01T00:00:00.000Z" and iso(-1) == "1969-12-31T23:59:59.999Z" and iso(951782400000) == "2000-02-29T00:00:00.000Z"
+  assert ok
+  let ok2 = iso(253402300799999) == "9999-12-31T23:59:59.999Z" and iso(-62135596800000) == "0001-01-01T00:00:00.000Z"
+  assert ok2
+}
+
+test "time iso8601 parsing" {
+  let ok = parsed("2026-12-09T10:30:00Z") == 1796812200000 and parsed("2026-12-09T03:30:00-07:00") == 1796812200000
+  assert ok
+  let ok2 = parsed("2026-12-09T10:30:00.123456Z") == 1796812200123 and parsed("2026-12-09") == days_from_civil(2026, 12, 9) * 86400000
+  assert ok2
+  let bad = parse_iso8601("2026-02-29") == None and parse_iso8601("2026-13-01") == None and parse_iso8601("2026-12-09T24:00:00Z") == None
+  assert bad
+  let bad2 = parse_iso8601("2026-12-09T10:30:00") == None and parse_iso8601("26-12-09") == None and parse_iso8601("2026-12-09T10:30:00.Z") == None
+  assert bad2
+}
+
+test "time durations" {
+  let ok = format_duration(millis(3723004)) == "1h2m3.004s" and format_duration(seconds(-90)) == "-1m30s" and format_duration(millis(0)) == "0s"
+  assert ok
+  let ok2 = since(add(from_unix_ms(5), seconds(1)), from_unix_ms(5)) == millis(1000) and days(1) == hours(24)
+  assert ok2
+}
+
+test "time civil round trip" (z: Int) {
+  let d = z % 3000000 - 1500000
+  let (y, m, dd) = civil_from_days(d)
+  days_from_civil(y, m, dd) == d
+}
+
+test "time format then parse" (ms: Int) {
+  let t = ms % 200000000000000
+  parsed(iso(t)) == t
+}

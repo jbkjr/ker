@@ -127,6 +127,271 @@ pub struct LinkedReport {
     pub client_c_digest: String,
     pub compile_ms: u128,
     pub warnings: Vec<String>,
+    /// `[native]` C objects linked in (v0.6), in link order.
+    pub native_objects: Vec<PathBuf>,
+    /// `[native]` libraries linked as `-l<name>`, in link order.
+    pub native_libs: Vec<String>,
+}
+
+// ===========================================================================
+// `[native]` C packaging (v0.6)
+// ===========================================================================
+
+/// Compiler and linker inputs from `pkg-config`, restricted to the four
+/// flag kinds that only add search paths, libraries and macro definitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PkgConfigFlags {
+    /// `-I<abs dir>`.
+    pub include_dirs: Vec<PathBuf>,
+    /// `-D<NAME>` or `-D<NAME>=<value>`.
+    pub defines: Vec<String>,
+    /// `-L<abs dir>`.
+    pub lib_dirs: Vec<PathBuf>,
+    /// `-l<name>`.
+    pub libs: Vec<String>,
+}
+
+impl PkgConfigFlags {
+    pub fn is_empty(&self) -> bool {
+        self.include_dirs.is_empty() && self.defines.is_empty() && self.lib_dirs.is_empty() && self.libs.is_empty()
+    }
+
+    /// A stable text form (for cache keys).
+    pub fn key_text(&self) -> String {
+        let dirs = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\u{1f}");
+        format!("I={}\u{1e}D={}\u{1e}L={}\u{1e}l={}", dirs(&self.include_dirs), self.defines.join("\u{1f}"), dirs(&self.lib_dirs), self.libs.join("\u{1f}"))
+    }
+
+    fn merge(&mut self, other: PkgConfigFlags) {
+        fn add<T: PartialEq>(into: &mut Vec<T>, from: Vec<T>) {
+            for x in from {
+                if !into.contains(&x) {
+                    into.push(x);
+                }
+            }
+        }
+        add(&mut self.include_dirs, other.include_dirs);
+        add(&mut self.defines, other.defines);
+        add(&mut self.lib_dirs, other.lib_dirs);
+        add(&mut self.libs, other.libs);
+    }
+}
+
+fn safe_flag_path(p: &str) -> bool {
+    p.starts_with('/') && p.len() > 1 && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-' | '/' | '@' | ','))
+}
+
+fn safe_define(d: &str) -> bool {
+    let (name, value) = d.split_once('=').unwrap_or((d, ""));
+    let mut cs = name.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+}
+
+/// Parse `pkg-config --cflags --libs` output, accepting only `-I<abs
+/// dir>`, `-L<abs dir>`, `-l<name>` and `-D<NAME>[=<value>]` tokens. Any
+/// other token (`-Wl,...`, `-fplugin=...`, `-pthread`, `-framework`,
+/// `@file`, a bare word, a quote or backslash escape) is
+/// `E_NATIVE_PKG_CONFIG_FLAG`: pkg-config metadata can never smuggle
+/// arbitrary compiler or linker flags into a build.
+pub fn parse_pkg_config_output(name: &str, text: &str) -> Result<PkgConfigFlags, NativeError> {
+    let bad = |tok: &str, why: &str| NativeError::new("E_NATIVE_PKG_CONFIG_FLAG", format!("pkg-config `{name}` emitted `{tok}`: {why}; only -I, -L, -l and -D are accepted"));
+    let mut out = PkgConfigFlags::default();
+    for tok in text.split_ascii_whitespace() {
+        if tok.contains(['\\', '"', '\'', '`', '$', ';', '|', '&', '<', '>', '*', '?']) {
+            return Err(bad(tok, "shell metacharacters or escapes"));
+        }
+        let (flag, rest) = tok.split_at(tok.len().min(2));
+        match flag {
+            "-I" if safe_flag_path(rest) => out.include_dirs.push(PathBuf::from(rest)),
+            "-L" if safe_flag_path(rest) => out.lib_dirs.push(PathBuf::from(rest)),
+            "-l" if crate::pkg::manifest::valid_native_lib_name(rest) => out.libs.push(rest.to_string()),
+            "-D" if safe_define(rest) => out.defines.push(rest.to_string()),
+            "-I" | "-L" => return Err(bad(tok, "the directory must be an absolute plain path")),
+            "-l" => return Err(bad(tok, "not a plain library name")),
+            "-D" => return Err(bad(tok, "not a plain macro definition")),
+            _ => return Err(bad(tok, "not an allowed flag")),
+        }
+    }
+    let mut dedup = PkgConfigFlags::default();
+    dedup.merge(out);
+    Ok(dedup)
+}
+
+/// Run `pkg-config --cflags --libs <name>` for each name (each a validated
+/// plain name, never a flag) and parse the output strictly
+/// ([`parse_pkg_config_output`]). `pkg-config` itself is a trusted host
+/// tool: no package-provided program ever runs.
+pub fn resolve_pkg_config(names: &[String]) -> Result<PkgConfigFlags, NativeError> {
+    let mut all = PkgConfigFlags::default();
+    for name in names {
+        if !crate::pkg::manifest::valid_native_lib_name(name) {
+            return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{name}` is not a plain pkg-config package name")));
+        }
+        let out = Command::new("pkg-config").arg("--cflags").arg("--libs").arg(name).output().map_err(|e| {
+            NativeError::new("E_NATIVE_PKG_CONFIG", format!("cannot run pkg-config for `{name}`: {e}"))
+        })?;
+        if !out.status.success() {
+            return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config does not know `{name}`: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        let text = String::from_utf8(out.stdout).map_err(|_| NativeError::new("E_NATIVE_PKG_CONFIG_FLAG", format!("pkg-config `{name}` emitted non-UTF-8 output")))?;
+        all.merge(parse_pkg_config_output(name, &text)?);
+    }
+    Ok(all)
+}
+
+/// One C translation unit of a package's `[native]` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CSourceInput {
+    /// Path relative to the package root (as declared).
+    pub rel: String,
+    /// The resolved file ([`crate::pkg::hash::resolve_native_path`]).
+    pub path: PathBuf,
+    /// `sha256:` of its bytes.
+    pub digest: String,
+}
+
+/// Everything one package's `[native]` C sources are compiled with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeCompileInput {
+    pub pkg: String,
+    pub sources: Vec<CSourceInput>,
+    /// Resolved `-I` directories inside the package, in declaration order.
+    pub include_dirs: Vec<PathBuf>,
+    /// [`crate::pkg::hash::NativeDigest::digest`]: covers every header and
+    /// include-directory file, so editing one recompiles.
+    pub native_digest: String,
+    pub pkg_config: PkgConfigFlags,
+}
+
+/// One compiled `[native]` C object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CObject {
+    pub source: String,
+    /// `<out>/<stem>-<key prefix>.o`, named by its inputs.
+    pub object_path: PathBuf,
+    /// Digest of every input that shapes the object.
+    pub key: String,
+    /// Compiled by this call (`false`: reused from the cache).
+    pub compiled: bool,
+}
+
+fn cobject_key(profile: &str, input: &NativeCompileInput, src: &CSourceInput) -> String {
+    let dirs: Vec<String> = input.include_dirs.iter().map(|d| d.display().to_string()).collect();
+    let text = format!("ker.cobj/v1\n{profile}\n{}\n{}\n{}\n{}\n{}\n{}", input.pkg, src.rel, src.digest, input.native_digest, dirs.join("\u{1f}"), input.pkg_config.key_text());
+    crate::sha256::sha256_hex(text.as_bytes())
+}
+
+/// Compile one C file to `obj` through a private temporary name and an
+/// atomic rename.
+fn compile_c_file(tc: &Toolchain, opts: &NativeOptions, src: &Path, include_dirs: &[PathBuf], defines: &[String], obj: &Path) -> Result<u128, NativeError> {
+    let dir = obj.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let stem = obj.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "c".into());
+    let tmp_obj = dir.join(format!(".{}-{}-{}-{}.o", stem, std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed), nanos));
+    let mut flags: Vec<OsString> = ["-std=c11", "-x", "c"].iter().map(Into::into).collect();
+    flags.push(format!("-O{}", opts.opt_level).into());
+    if opts.sanitize {
+        flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-fno-sanitize-recover=all"].iter().map(Into::into));
+    }
+    flags.extend(opts.extra_cflags.iter().map(Into::into));
+    for d in include_dirs {
+        flags.push("-I".into());
+        flags.push(d.clone().into());
+    }
+    for d in defines {
+        flags.push(format!("-D{d}").into());
+    }
+    flags.push("-c".into());
+    flags.push(src.into());
+    flags.push("-o".into());
+    flags.push(tmp_obj.clone().into());
+    let start = std::time::Instant::now();
+    let cc = tc.argv.join(" ");
+    let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {
+        NativeError::new(if e.kind() == std::io::ErrorKind::NotFound { "E_CC_NOT_FOUND" } else { "E_CC_FAILED" }, format!("{cc}: {e}"))
+    })?;
+    if !result.status.success() {
+        let _ = std::fs::remove_file(&tmp_obj);
+        return Err(NativeError::new("E_NATIVE_C_COMPILE", format!("{cc} {}: {}\n{}", src.display(), result.status, String::from_utf8_lossy(&result.stderr))));
+    }
+    if let Err(e) = std::fs::rename(&tmp_obj, obj) {
+        let _ = std::fs::remove_file(&tmp_obj);
+        return Err(io(e));
+    }
+    Ok(start.elapsed().as_millis())
+}
+
+/// Compile a package's `[native]` C sources into content-addressed objects
+/// in `out_dir`: each object is named by the digest of its source, every
+/// header and include file the package declares, the include directories,
+/// the pkg-config flags and the compiler profile, and is reused while its
+/// bytes still match the SHA-256 recorded beside it (a corrupted or
+/// replaced object is recompiled, never linked). Editing a C source or a
+/// header changes its key and recompiles exactly the affected objects.
+pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, out_dir: &Path) -> Result<Vec<CObject>, NativeError> {
+    if input.sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tc = toolchain(opts)?;
+    let profile = profile_key(opts, &tc);
+    let mut include_dirs = input.include_dirs.clone();
+    include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
+    let mut out = Vec::new();
+    for src in &input.sources {
+        let key = cobject_key(&profile, input, src);
+        let stem: String = src.rel.trim_end_matches(".c").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        let obj = out_dir.join(format!("{}-{}.o", stem, &key[..16]));
+        let sidecar = out_dir.join(format!("{}-{}.o.sha256", stem, &key[..16]));
+        let have = std::fs::read(&obj).ok().map(|b| crate::sha256::sha256_hex(&b));
+        let want = std::fs::read_to_string(&sidecar).ok();
+        let reused = matches!((&have, &want), (Some(h), Some(w)) if h == w.trim());
+        if !reused {
+            compile_c_file(&tc, opts, &src.path, &include_dirs, &input.pkg_config.defines, &obj)?;
+            let digest = std::fs::read(&obj).map(|b| crate::sha256::sha256_hex(&b)).map_err(io)?;
+            crate::pkg::write_atomic(&sidecar, format!("{digest}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+        }
+        out.push(CObject { source: src.rel.clone(), object_path: obj, key: format!("sha256:{key}"), compiled: !reused });
+    }
+    Ok(out)
+}
+
+/// What a binary links besides Ker code: `[native]` C objects, `-L`
+/// directories from pkg-config and `-l` libraries (each a validated plain
+/// name; every flag is its own argument, never a shell word).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeLinkInputs {
+    pub objects: Vec<PathBuf>,
+    pub lib_dirs: Vec<PathBuf>,
+    pub libs: Vec<String>,
+}
+
+impl NativeLinkInputs {
+    fn link_flags(&self) -> Result<Vec<OsString>, NativeError> {
+        let mut flags: Vec<OsString> = Vec::new();
+        for o in &self.objects {
+            if !std::fs::symlink_metadata(o).map(|m| m.is_file()).unwrap_or(false) {
+                return Err(NativeError::new("E_NATIVE_LINK", format!("native object {} is not a regular file", o.display())));
+            }
+            flags.push(o.clone().into());
+        }
+        for d in &self.lib_dirs {
+            if !safe_flag_path(&d.display().to_string()) {
+                return Err(NativeError::new("E_NATIVE_PKG_CONFIG_FLAG", format!("library directory `{}` is not an absolute plain path", d.display())));
+            }
+            flags.push(format!("-L{}", d.display()).into());
+        }
+        for l in &self.libs {
+            if !crate::pkg::manifest::valid_native_lib_name(l) {
+                return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{l}` is not a plain library name")));
+            }
+            flags.push(format!("-l{l}").into());
+        }
+        Ok(flags)
+    }
 }
 
 struct Toolchain {
@@ -265,6 +530,13 @@ pub fn object_profile(opts: &NativeOptions) -> Result<String, NativeError> {
 /// unchanged client (e.g. after a dependency's private body edit) only
 /// relinks.
 pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(ObjectManifest, PathBuf)], cache_dir: &Path) -> Result<LinkedReport, NativeError> {
+    build_linked_binary_with_native(program, opts, deps, &NativeLinkInputs::default(), cache_dir)
+}
+
+/// [`build_linked_binary`], also linking `native`: the `[native]` C objects
+/// (after the Ker objects) and the `-L` / `-l` inputs (after the runtime).
+pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, deps: &[(ObjectManifest, PathBuf)], native: &NativeLinkInputs, cache_dir: &Path) -> Result<LinkedReport, NativeError> {
+    let native_flags = native.link_flags()?;
     let tc = toolchain(opts)?;
     let (lir, lowered) = lower(program, opts)?;
     let Some(entry) = lowered.entry.clone() else {
@@ -318,7 +590,10 @@ pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(Obj
             flags.push(obj.clone().into());
         }
     }
+    let n_objects = native.objects.len();
+    flags.extend(native_flags.iter().take(n_objects).cloned());
     flags.push(tc.rt.archive_path.clone().into());
+    flags.extend(native_flags.iter().skip(n_objects).cloned());
     // Fable rc3 High: the linker writes a private sibling that is renamed
     // onto `output` only once it is complete. Concurrent warm builds sharing
     // `target/bin/<name>` then never see `ld: open() failed` or a missing
@@ -342,5 +617,61 @@ pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(Obj
     super::publish_linked(&link_tmp, &output)?;
     let mut imported: Vec<String> = report.imported.iter().filter_map(|(s, _)| by_sym.get(s).cloned()).collect();
     imported.sort();
-    Ok(LinkedReport { binary_path: output, imported, client_object_reused: reused, client_c_digest: digest, compile_ms, warnings })
+    Ok(LinkedReport {
+        binary_path: output,
+        imported,
+        client_object_reused: reused,
+        client_c_digest: digest,
+        compile_ms,
+        warnings,
+        native_objects: native.objects.clone(),
+        native_libs: native.libs.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkg_config_output_accepts_only_search_paths_libraries_and_defines() {
+        let f = parse_pkg_config_output("libpq", "-I/opt/homebrew/include/postgresql -DLIBPQ_X=1 -L/opt/homebrew/lib -lpq -lpq\n").unwrap();
+        assert_eq!(f.include_dirs, vec![PathBuf::from("/opt/homebrew/include/postgresql")]);
+        assert_eq!(f.defines, vec!["LIBPQ_X=1".to_string()]);
+        assert_eq!(f.lib_dirs, vec![PathBuf::from("/opt/homebrew/lib")]);
+        assert_eq!(f.libs, vec!["pq".to_string()], "repeats dropped");
+        assert!(parse_pkg_config_output("x", "").unwrap().is_empty());
+        for evil in [
+            "-Wl,-rpath,/tmp/evil",
+            "-fplugin=/tmp/evil.so",
+            "@/tmp/response-file",
+            "-pthread",
+            "-framework Security",
+            "-Irelative/dir",
+            "-I/tmp/a\\ b",
+            "-l-lfoo",
+            "-DX=$(touch /tmp/p)",
+            "-D1BAD",
+            "-B/tmp/evil",
+            "-specs=/tmp/evil",
+            "-o /tmp/x",
+            "evil.o",
+            "-I\"/tmp\"",
+        ] {
+            let e = parse_pkg_config_output("x", evil).unwrap_err();
+            assert_eq!(e.code, "E_NATIVE_PKG_CONFIG_FLAG", "{evil}");
+        }
+        assert_eq!(resolve_pkg_config(&["--libs".to_string()]).unwrap_err().code, "E_NATIVE_INVALID_LIB");
+    }
+
+    #[test]
+    fn link_inputs_refuse_flag_shaped_libraries_and_missing_objects() {
+        let bad_lib = NativeLinkInputs { libs: vec!["-Wl,--evil".into()], ..NativeLinkInputs::default() };
+        assert_eq!(bad_lib.link_flags().unwrap_err().code, "E_NATIVE_INVALID_LIB");
+        let missing = NativeLinkInputs { objects: vec![PathBuf::from("/nonexistent/ker/x.o")], ..NativeLinkInputs::default() };
+        assert_eq!(missing.link_flags().unwrap_err().code, "E_NATIVE_LINK");
+        let ok = NativeLinkInputs { lib_dirs: vec![PathBuf::from("/usr/lib")], libs: vec!["m".into(), "sqlite3".into()], ..NativeLinkInputs::default() };
+        let flags: Vec<String> = ok.link_flags().unwrap().into_iter().map(|f| f.to_string_lossy().to_string()).collect();
+        assert_eq!(flags, vec!["-L/usr/lib", "-lm", "-lsqlite3"]);
+    }
 }

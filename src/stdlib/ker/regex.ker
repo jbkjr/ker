@@ -1,0 +1,637 @@
+/// std::regex: linear-time regular expressions (Thompson NFA, PikeVM).
+///
+/// A search costs O(len(text) * len(program)) whatever the pattern: there
+/// is no backtracking, so `(a+)+b` cannot blow up. Matching is
+/// leftmost-first (earliest start, then the preferred alternative and the
+/// greedy or lazy choice of each quantifier). Positions are character
+/// offsets.
+///
+/// Syntax: literals, `.` (any char but newline), classes `[a-z]` `[^...]`,
+/// `\d \D \w \W \s \S`, `\` before punctuation, anchors `^ $`, groups
+/// `(...)` and `(?:...)`, `|`, and `* + ? {m} {m,} {m,n}` (each lazy with a
+/// trailing `?`); repetition bounds are at most 100.
+pub type ClassItem = CRange(String, String) | CDigit(Bool) | CWord(Bool) | CSpace(Bool)
+
+pub type Pred = PAny | PLit(String) | PClass(Bool, Array[ClassItem])
+
+type Node = NEmpty | NPred(Pred) | NStart | NEnd | NCat(Array[Node]) | NAlt(Array[Node]) | NRep(Node, Int, Int, Bool) | NGroup(Int, Node)
+
+type Inst = IChar(Pred) | ISplit(Int, Int) | IJmp(Int) | ISave(Int) | IStart | IEnd | IMatch
+
+pub struct Regex { pattern: String, prog: Array[Inst], groups: Int }
+
+pub struct RegexError { pos: Int, message: String }
+
+struct PState { cs: Array[String], pos: Int, groups: Int, err: Option[RegexError] }
+
+fn peek(st: PState) -> String {
+  if st.pos < len(st.cs) { st.cs[st.pos] } else { "" }
+}
+
+fn fail(st: PState, msg: String) -> PState {
+  match st.err {
+    Some(_) => st,
+    None => PState { ..st, err: Some(RegexError { pos: st.pos, message: msg }) },
+  }
+}
+
+fn ok(st: PState) -> Bool { st.err == None }
+
+fn is_digit(c: String) -> Bool { c >= "0" and c <= "9" and c != "" }
+
+fn is_word(c: String) -> Bool { (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or is_digit(c) or c == "_" }
+
+fn is_space(c: String) -> Bool { c == " " or c == "\t" or c == "\n" or c == "\r" }
+
+fn item_matches(it: ClassItem, c: String) -> Bool {
+  match it {
+    CRange(lo, hi) => c >= lo and c <= hi,
+    CDigit(neg) => is_digit(c) != neg,
+    CWord(neg) => is_word(c) != neg,
+    CSpace(neg) => is_space(c) != neg,
+  }
+}
+
+fn pred_matches(p: Pred, c: String) -> Bool {
+  match p {
+    PAny => c != "\n",
+    PLit(k) => c == k,
+    PClass(negated, items) => {
+      var hit = false
+      for it in items {
+        if item_matches(it, c) { hit = true }
+      }
+      hit != negated
+    }
+  }
+}
+
+fn punctuation() -> String { "\\.+*?()|[]{{}}^$-/ " }
+
+fn escape_item(st0: PState) -> (PState, Option[ClassItem]) {
+  let c = peek(st0)
+  let st = PState { ..st0, pos: st0.pos + 1 }
+  if c == "d" { (st, Some(CDigit(false))) }
+  else if c == "D" { (st, Some(CDigit(true))) }
+  else if c == "w" { (st, Some(CWord(false))) }
+  else if c == "W" { (st, Some(CWord(true))) }
+  else if c == "s" { (st, Some(CSpace(false))) }
+  else if c == "S" { (st, Some(CSpace(true))) }
+  else if c == "n" { (st, Some(CRange("\n", "\n"))) }
+  else if c == "t" { (st, Some(CRange("\t", "\t"))) }
+  else if c == "r" { (st, Some(CRange("\r", "\r"))) }
+  else if c != "" and str::contains(punctuation(), c) { (st, Some(CRange(c, c))) }
+  else if c == "" { (fail(st0, "trailing backslash"), None) }
+  else { (fail(st0, "unknown escape `\\{c}`"), None) }
+}
+
+fn parse_class(st0: PState) -> (PState, Node) {
+  var st = st0
+  var negated = false
+  if peek(st) == "^" {
+    negated = true
+    st = PState { ..st, pos: st.pos + 1 }
+  }
+  var items = []
+  var first = true
+  var closed = false
+  while ok(st) and not closed {
+    let c = peek(st)
+    if c == "" {
+      st = fail(st, "unclosed `[`")
+    } else if c == "]" and not first {
+      st = PState { ..st, pos: st.pos + 1 }
+      closed = true
+    } else {
+      first = false
+      st = PState { ..st, pos: st.pos + 1 }
+      var lo = c
+      var single = true
+      if c == "\\" {
+        let (s2, it) = escape_item(st)
+        st = s2
+        match it {
+          Some(CRange(a, _)) => { lo = a },
+          Some(other) => {
+            items = push(items, other)
+            single = false
+          },
+          None => {},
+        }
+      }
+      if single and ok(st) {
+        if peek(st) == "-" and st.pos + 1 < len(st.cs) and st.cs[st.pos + 1] != "]" {
+          let hi = st.cs[st.pos + 1]
+          st = PState { ..st, pos: st.pos + 2 }
+          if hi < lo { st = fail(st, "character range out of order") } else { items = push(items, CRange(lo, hi)) }
+        } else {
+          items = push(items, CRange(lo, lo))
+        }
+      }
+    }
+  }
+  (st, NPred(PClass(negated, items)))
+}
+
+fn parse_atom(st0: PState) -> (PState, Node) {
+  let c = peek(st0)
+  let st = PState { ..st0, pos: st0.pos + 1 }
+  if c == "" {
+    (fail(st0, "unexpected end of pattern"), NEmpty)
+  } else if c == "." {
+    (st, NPred(PAny))
+  } else if c == "^" {
+    (st, NStart)
+  } else if c == "$" {
+    (st, NEnd)
+  } else if c == "[" {
+    parse_class(st)
+  } else if c == "\\" {
+    let (s2, it) = escape_item(st)
+    match it {
+      Some(CRange(a, b)) => if a == b { (s2, NPred(PLit(a))) } else { (s2, NPred(PClass(false, [CRange(a, b)]))) },
+      Some(other) => (s2, NPred(PClass(false, [other]))),
+      None => (s2, NEmpty),
+    }
+  } else if c == "(" {
+    var s2 = st
+    var idx = -1
+    if peek(s2) == "?" {
+      if s2.pos + 1 < len(s2.cs) and s2.cs[s2.pos + 1] == ":" {
+        s2 = PState { ..s2, pos: s2.pos + 2 }
+      } else {
+        s2 = fail(s2, "only `(?:...)` groups are supported")
+      }
+    } else {
+      idx = s2.groups + 1
+      s2 = PState { ..s2, groups: idx }
+    }
+    let (s3, inner) = parse_alt(s2)
+    if peek(s3) != ")" {
+      (fail(s3, "unclosed `(`"), NEmpty)
+    } else {
+      let s4 = PState { ..s3, pos: s3.pos + 1 }
+      if idx < 0 { (s4, inner) } else { (s4, NGroup(idx, inner)) }
+    }
+  } else if c == ")" {
+    (fail(st0, "unmatched `)`"), NEmpty)
+  } else if c == "*" or c == "+" or c == "?" {
+    (fail(st0, "nothing to repeat before `{c}`"), NEmpty)
+  } else {
+    (st, NPred(PLit(c)))
+  }
+}
+
+fn read_number(st0: PState) -> (PState, Int) {
+  var st = st0
+  var v = -1
+  while is_digit(peek(st)) and v < 100000 {
+    let d = match str::parse_int(peek(st)) { Ok(k) => k, Err(_) => 0 }
+    v = if v < 0 { d } else { v * 10 + d }
+    st = PState { ..st, pos: st.pos + 1 }
+  }
+  (st, v)
+}
+
+/// `{m}`, `{m,}` or `{m,n}` at `st.pos` (on the `{`): the bounds, or `None`
+/// (nothing consumed) when the brace is a literal.
+fn counted(st0: PState) -> (PState, Option[(Int, Int)]) {
+  let (s1, lo) = read_number(PState { ..st0, pos: st0.pos + 1 })
+  if lo < 0 {
+    (st0, None)
+  } else if peek(s1) == "}}" {
+    (PState { ..s1, pos: s1.pos + 1 }, Some((lo, lo)))
+  } else if peek(s1) == "," {
+    let s2 = PState { ..s1, pos: s1.pos + 1 }
+    if peek(s2) == "}}" {
+      (PState { ..s2, pos: s2.pos + 1 }, Some((lo, -1)))
+    } else {
+      let (s3, hi) = read_number(s2)
+      if hi < 0 or peek(s3) != "}}" { (st0, None) } else { (PState { ..s3, pos: s3.pos + 1 }, Some((lo, hi))) }
+    }
+  } else {
+    (st0, None)
+  }
+}
+
+fn parse_repeat(st0: PState) -> (PState, Node) {
+  let (s1, atom) = parse_atom(st0)
+  var st = s1
+  var node = atom
+  var quantified = false
+  var more = true
+  while ok(st) and more {
+    let c = peek(st)
+    var bounds = None
+    if c == "*" {
+      bounds = Some((0, -1))
+      st = PState { ..st, pos: st.pos + 1 }
+    } else if c == "+" {
+      bounds = Some((1, -1))
+      st = PState { ..st, pos: st.pos + 1 }
+    } else if c == "?" {
+      bounds = Some((0, 1))
+      st = PState { ..st, pos: st.pos + 1 }
+    } else if c == "{{" {
+      let (s2, b) = counted(st)
+      st = s2
+      bounds = b
+    }
+    match bounds {
+      None => { more = false },
+      Some((lo, hi)) => {
+        let empty = match node { NStart => true, NEnd => true, NEmpty => true, _ => false }
+        if empty {
+          st = fail(st, "nothing to repeat")
+        } else if quantified {
+          st = fail(st, "a quantifier cannot follow another (group it)")
+        } else if (hi >= 0 and hi < lo) or lo > 100 or hi > 100 {
+          st = fail(st, "repetition bounds out of order or above 100")
+        } else {
+          var greedy = true
+          if peek(st) == "?" {
+            greedy = false
+            st = PState { ..st, pos: st.pos + 1 }
+          }
+          node = NRep(node, lo, hi, greedy)
+          quantified = true
+        }
+      },
+    }
+  }
+  (st, node)
+}
+
+fn parse_concat(st0: PState) -> (PState, Node) {
+  var st = st0
+  var items = []
+  while ok(st) and peek(st) != "" and peek(st) != "|" and peek(st) != ")" {
+    let (s2, n) = parse_repeat(st)
+    st = s2
+    items = push(items, n)
+  }
+  if len(items) == 0 { (st, NEmpty) } else if len(items) == 1 { (st, items[0]) } else { (st, NCat(items)) }
+}
+
+fn parse_alt(st0: PState) -> (PState, Node) {
+  let (s1, first) = parse_concat(st0)
+  var st = s1
+  var branches = [first]
+  while ok(st) and peek(st) == "|" {
+    let (s2, n) = parse_concat(PState { ..st, pos: st.pos + 1 })
+    st = s2
+    branches = push(branches, n)
+  }
+  if len(branches) == 1 { (st, first) } else { (st, NAlt(branches)) }
+}
+
+fn emit(prog0: Array[Inst], n: Node) -> Array[Inst] {
+  var prog = prog0
+  match n {
+    NEmpty => {},
+    NPred(p) => { prog = push(prog, IChar(p)) },
+    NStart => { prog = push(prog, IStart) },
+    NEnd => { prog = push(prog, IEnd) },
+    NCat(xs) => {
+      for x in xs { prog = emit(prog, x) }
+    },
+    NAlt(bs) => {
+      var jumps = []
+      var i = 0
+      while i < len(bs) {
+        if i + 1 < len(bs) {
+          let split = len(prog)
+          prog = push(prog, ISplit(0, 0))
+          prog = emit(prog, bs[i])
+          jumps = push(jumps, len(prog))
+          prog = push(prog, IJmp(0))
+          prog[split] = ISplit(split + 1, len(prog))
+        } else {
+          prog = emit(prog, bs[i])
+        }
+        i += 1
+      }
+      for j in jumps { prog[j] = IJmp(len(prog)) }
+    },
+    NGroup(g, inner) => {
+      prog = push(prog, ISave(2 * g))
+      prog = emit(prog, inner)
+      prog = push(prog, ISave(2 * g + 1))
+    },
+    NRep(body, lo, hi, greedy) => {
+      var k = 0
+      while k < lo {
+        prog = emit(prog, body)
+        k += 1
+      }
+      if hi < 0 {
+        let split = len(prog)
+        prog = push(prog, ISplit(0, 0))
+        prog = emit(prog, body)
+        prog = push(prog, IJmp(split))
+        prog[split] = if greedy { ISplit(split + 1, len(prog)) } else { ISplit(len(prog), split + 1) }
+      } else {
+        var splits = []
+        var r = lo
+        while r < hi {
+          splits = push(splits, len(prog))
+          prog = push(prog, ISplit(0, 0))
+          prog = emit(prog, body)
+          r += 1
+        }
+        for s in splits {
+          prog[s] = if greedy { ISplit(s + 1, len(prog)) } else { ISplit(len(prog), s + 1) }
+        }
+      }
+    },
+  }
+  prog
+}
+
+/// Compile `pattern`.
+pub fn compile(pattern: String) -> Result[Regex, RegexError] {
+  let (st, ast) = parse_alt(PState { cs: str::chars(pattern), pos: 0, groups: 0, err: None })
+  match st.err {
+    Some(e) => Err(e),
+    None => {
+      if st.pos < len(st.cs) {
+        Err(RegexError { pos: st.pos, message: "unexpected `{st.cs[st.pos]}`" })
+      } else {
+        let body = emit([ISave(0)], ast)
+        Ok(Regex { pattern, prog: push(push(body, ISave(1)), IMatch), groups: st.groups })
+      }
+    }
+  }
+}
+
+struct Threads { pcs: Array[Int], caps: Array[Array[Int]], seen: Array[Bool] }
+
+fn no_threads(n: Int) -> Threads {
+  var seen = []
+  var i = 0
+  while i < n {
+    seen = push(seen, false)
+    i += 1
+  }
+  Threads { pcs: [], caps: [], seen }
+}
+
+/// Add `pc0` and everything it reaches without consuming input, in
+/// priority order (an explicit stack, so deep programs cannot overflow).
+fn add_thread(prog: Array[Inst], list0: Threads, pc0: Int, pos: Int, slots0: Array[Int], n: Int) -> Threads {
+  var list = list0
+  var stack_pc = [pc0]
+  var stack_slots = [slots0]
+  var top = 1
+  while top > 0 {
+    top -= 1
+    var pc = stack_pc[top]
+    var slots = stack_slots[top]
+    var going = true
+    while going {
+      if list.seen[pc] {
+        going = false
+      } else {
+        list.seen[pc] = true
+        match prog[pc] {
+          IJmp(t) => { pc = t },
+          ISplit(a, b) => {
+            if top < len(stack_pc) {
+              stack_pc[top] = b
+              stack_slots[top] = slots
+            } else {
+              stack_pc = push(stack_pc, b)
+              stack_slots = push(stack_slots, slots)
+            }
+            top += 1
+            pc = a
+          },
+          ISave(s) => {
+            if s < len(slots) { slots[s] = pos }
+            pc += 1
+          },
+          IStart => if pos == 0 { pc += 1 } else { going = false },
+          IEnd => if pos == n { pc += 1 } else { going = false },
+          _ => {
+            list.pcs = push(list.pcs, pc)
+            list.caps = push(list.caps, slots)
+            going = false
+          },
+        }
+      }
+    }
+  }
+  list
+}
+
+fn fresh_slots(k: Int) -> Array[Int] {
+  var out = []
+  var i = 0
+  while i < k {
+    out = push(out, -1)
+    i += 1
+  }
+  out
+}
+
+/// The PikeVM: capture slots of the leftmost-first match at or after
+/// `start` (char offsets), or `None`.
+fn run(re: Regex, cs: Array[String], start: Int) -> Option[Array[Int]] {
+  let n = len(cs)
+  let m = len(re.prog)
+  let nslots = 2 * (re.groups + 1)
+  var clist = no_threads(m)
+  var matched = None
+  var pos = start
+  var done = start > n
+  while not done {
+    if matched == None {
+      clist = add_thread(re.prog, clist, 0, pos, fresh_slots(nslots), n)
+    }
+    if len(clist.pcs) == 0 {
+      done = true
+    } else {
+      let ch = if pos < n { cs[pos] } else { "" }
+      var nlist = no_threads(m)
+      var i = 0
+      var cut = false
+      while i < len(clist.pcs) and not cut {
+        match re.prog[clist.pcs[i]] {
+          IMatch => {
+            matched = Some(clist.caps[i])
+            cut = true
+          },
+          IChar(p) => {
+            if ch != "" and pred_matches(p, ch) {
+              nlist = add_thread(re.prog, nlist, clist.pcs[i] + 1, pos + 1, clist.caps[i], n)
+            }
+          },
+          _ => {},
+        }
+        i += 1
+      }
+      if ch == "" {
+        done = true
+      } else {
+        clist = nlist
+        pos += 1
+      }
+    }
+  }
+  matched
+}
+
+pub fn is_match(re: Regex, text: String) -> Bool { run(re, str::chars(text), 0) != None }
+
+/// The (start, end) char span of the leftmost-first match.
+pub fn find(re: Regex, text: String) -> Option[(Int, Int)] {
+  match run(re, str::chars(text), 0) {
+    Some(s) => Some((s[0], s[1])),
+    None => None,
+  }
+}
+
+/// Group spans of the first match (`None` for a group that did not take
+/// part); group 0 is the whole match.
+pub fn captures(re: Regex, text: String) -> Option[Array[Option[(Int, Int)]]] {
+  match run(re, str::chars(text), 0) {
+    None => None,
+    Some(s) => {
+      var out = []
+      var g = 0
+      while g <= re.groups {
+        out = push(out, if s[2 * g] < 0 or s[2 * g + 1] < 0 { None } else { Some((s[2 * g], s[2 * g + 1])) })
+        g += 1
+      }
+      Some(out)
+    }
+  }
+}
+
+fn all_matches(re: Regex, cs: Array[String]) -> Array[Array[Int]] {
+  var out = []
+  var at = 0
+  var going = true
+  while going and at <= len(cs) {
+    match run(re, cs, at) {
+      None => { going = false },
+      Some(s) => {
+        out = push(out, s)
+        at = if s[1] == s[0] { s[1] + 1 } else { s[1] }
+      },
+    }
+  }
+  out
+}
+
+/// Every non-overlapping match, left to right.
+pub fn find_all(re: Regex, text: String) -> Array[(Int, Int)] {
+  var out = []
+  for s in all_matches(re, str::chars(text)) {
+    out = push(out, (s[0], s[1]))
+  }
+  out
+}
+
+fn span_text(cs: Array[String], a: Int, b: Int) -> String {
+  var parts = []
+  var i = a
+  while i < b {
+    parts = push(parts, cs[i])
+    i += 1
+  }
+  str::join(parts, "")
+}
+
+/// Replace every match with `rep`, where `$0`..`$9` insert a group's text
+/// and `$$` is a `$`.
+pub fn replace_all(re: Regex, text: String, rep: String) -> String {
+  let cs = str::chars(text)
+  let rs = str::chars(rep)
+  var out = []
+  var last = 0
+  for s in all_matches(re, cs) {
+    out = push(out, span_text(cs, last, s[0]))
+    var i = 0
+    while i < len(rs) {
+      if rs[i] == "$" and i + 1 < len(rs) and rs[i + 1] == "$" {
+        out = push(out, "$")
+        i += 2
+      } else if rs[i] == "$" and i + 1 < len(rs) and is_digit(rs[i + 1]) {
+        let g = match str::parse_int(rs[i + 1]) { Ok(k) => k, Err(_) => 0 }
+        if g <= re.groups and s[2 * g] >= 0 and s[2 * g + 1] >= 0 {
+          out = push(out, span_text(cs, s[2 * g], s[2 * g + 1]))
+        }
+        i += 2
+      } else {
+        out = push(out, rs[i])
+        i += 1
+      }
+    }
+    last = s[1]
+  }
+  out = push(out, span_text(cs, last, len(cs)))
+  str::join(out, "")
+}
+
+fn re(p: String) -> Regex {
+  match compile(p) {
+    Ok(r) => r,
+    Err(_) => Regex { pattern: p, prog: [IMatch], groups: 0 },
+  }
+}
+
+fn compiles(p: String) -> Bool {
+  match compile(p) {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+}
+
+test "regex literals classes anchors and captures" {
+  let date = re("^(\\d{{4}})-(\\d{{2}})-(\\d{{2}})$")
+  let ok = captures(date, "2026-12-09") == Some([Some((0, 10)), Some((0, 4)), Some((5, 7)), Some((8, 10))]) and captures(date, "2026-12-09x") == None
+  assert ok
+  let kv = re("([a-z]+)=([0-9]+)")
+  let ok2 = find_all(kv, "a=1 b=22 c") == [(0, 3), (4, 8)] and find(re("b+"), "a\nbb") == Some((2, 4))
+  assert ok2
+  let ok3 = is_match(re("[^abc]"), "abcd") and not is_match(re("[^abc]"), "cab") and is_match(re("a\\.b"), "a.b") and not is_match(re("a\\.b"), "axb")
+  assert ok3
+  let ok4 = find(re("é+"), "café é") == Some((3, 4)) and find(re("x*"), "aaa") == Some((0, 0))
+  assert ok4
+}
+
+test "regex leftmost first, greedy and lazy" {
+  let ok = find(re("a|ab"), "ab") == Some((0, 1)) and find(re("ab|a"), "ab") == Some((0, 2)) and find(re("a+?"), "baaa") == Some((1, 2))
+  assert ok
+  let ok2 = find(re("<.*>"), "<a><b>") == Some((0, 6)) and find(re("<.*?>"), "<a><b>") == Some((0, 3)) and find_all(re("a{{2,3}}"), "aaaaaaa") == [(0, 3), (3, 6)]
+  assert ok2
+  let ok3 = match captures(re("(a)|b"), "b") { Some(cs) => cs[1] == None, None => false }
+  assert ok3
+}
+
+test "regex replace_all" {
+  let ok = replace_all(re("(\\w+)@(\\w+)"), "ann@x bob@y", "$2:$1") == "x:ann y:bob" and replace_all(re("x*"), "abc", "-") == "-a-b-c-" and replace_all(re("a"), "banana", "$0$$") == "ba$na$na$"
+  assert ok
+}
+
+test "regex errors" {
+  var ok = true
+  for p in ["(", ")", "[a", "a**", "*a", "a{{3,1}}", "a{{101}}", "\\q", "(?=a)", "^*"] {
+    if compiles(p) { ok = false }
+  }
+  assert ok
+  let ok2 = is_match(re("a{{,3}}"), "a{{,3}}")
+  assert ok2
+}
+
+test "regex nested quantifiers stay linear" {
+  var text = ""
+  var i = 0
+  while i < 300 {
+    text = "{text}a"
+    i += 1
+  }
+  let ok = not is_match(re("(a+)+b"), text) and not is_match(re("(a|aa)*c"), text)
+  assert ok
+}

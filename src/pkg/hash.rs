@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::manifest::{NativePathKind, NativeSpec};
 use super::HashBuf;
 use crate::ast::*;
 use crate::driver::Checked;
@@ -712,4 +713,178 @@ pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
     }
     let defs = pairs.into_iter().map(|(_, d)| d).collect();
     HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest(), lir_modes }
+}
+
+// ---------------------------------------------------------------------------
+// Native (`[native]`) inputs
+
+/// One C input file: its path relative to the package root and the
+/// `sha256:` digest of its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeFileDigest {
+    pub path: String,
+    pub digest: String,
+}
+
+/// Everything a package's `[native]` table feeds the C toolchain, hashed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeDigest {
+    /// In declaration order.
+    pub c_sources: Vec<NativeFileDigest>,
+    pub headers: Vec<NativeFileDigest>,
+    /// Every regular file under the include directories and every header
+    /// beside a C source (what `#include` can reach inside the package),
+    /// sorted by path.
+    pub include_files: Vec<NativeFileDigest>,
+    pub include_dirs: Vec<String>,
+    pub libs: Vec<String>,
+    pub pkg_config: Vec<String>,
+    /// Over all of the above (`ker.native/v1`).
+    pub digest: String,
+}
+
+/// Resolve a `[native]` path inside `pkg_dir`, refusing anything that is
+/// not exactly a regular file (an existing directory for
+/// [`NativePathKind::IncludeDir`]) inside the package: a malformed or
+/// escaping path (re-checked here, since a [`NativeSpec`] can be built
+/// without the manifest parser), a symlink anywhere on the way
+/// (`E_TREE_SYMLINK`), a missing file (`E_NATIVE_MISSING`) and anything that
+/// resolves outside the package root (`E_NATIVE_PATH_ESCAPE`).
+pub fn resolve_native_path(pkg_dir: &std::path::Path, rel: &str, kind: NativePathKind) -> super::PkgResult<std::path::PathBuf> {
+    use super::PkgError;
+    if let Err((code, why)) = super::manifest::check_native_path(rel, kind) {
+        return Err(PkgError::new(code, format!("[native].{}: {}", kind.key(), why)));
+    }
+    let mut cur = pkg_dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; [native] inputs must be regular files inside the package", cur.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PkgError::new("E_NATIVE_MISSING", format!("[native].{} names `{}`, which does not exist in the package", kind.key(), rel)));
+            }
+            Err(e) => return Err(PkgError::new("E_IO", format!("{}: {}", cur.display(), e))),
+        }
+    }
+    let meta = std::fs::symlink_metadata(&cur).map_err(|e| PkgError::new("E_IO", format!("{}: {}", cur.display(), e)))?;
+    let shape_ok = match kind {
+        NativePathKind::IncludeDir => meta.is_dir(),
+        NativePathKind::CSource | NativePathKind::Header => meta.is_file(),
+    };
+    if !shape_ok {
+        let want = if kind == NativePathKind::IncludeDir { "a directory" } else { "a regular file" };
+        return Err(PkgError::new("E_NATIVE_INVALID", format!("[native].{}: `{}` is not {}", kind.key(), rel, want)));
+    }
+    let root = pkg_dir.canonicalize().map_err(|e| PkgError::new("E_IO", format!("{}: {}", pkg_dir.display(), e)))?;
+    let canon = cur.canonicalize().map_err(|e| PkgError::new("E_IO", format!("{}: {}", cur.display(), e)))?;
+    if !canon.starts_with(&root) {
+        return Err(PkgError::new("E_NATIVE_PATH_ESCAPE", format!("[native].{}: `{}` resolves outside the package root {}", kind.key(), rel, root.display())));
+    }
+    Ok(cur)
+}
+
+fn native_file_digest(path: &std::path::Path, rel: &str) -> super::PkgResult<NativeFileDigest> {
+    let bytes = super::read_input(path).map_err(|e| super::PkgError::new("E_IO", format!("{}: {}", path.display(), e)))?;
+    Ok(NativeFileDigest { path: rel.to_string(), digest: super::digest_of(&bytes) })
+}
+
+/// Every regular file under `dir` (keyed by its path relative to
+/// `pkg_dir`), refusing symlinks; with `only_headers`, `.h` files only.
+fn collect_native_dir(pkg_dir: &std::path::Path, dir: &std::path::Path, recursive: bool, only_headers: bool, out: &mut BTreeMap<String, std::path::PathBuf>) -> super::PkgResult<()> {
+    use super::PkgError;
+    let rd = std::fs::read_dir(dir).map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| PkgError::new("E_IO", format!("{}: {}", path.display(), e)))?;
+        if meta.file_type().is_symlink() {
+            return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; [native] include directories must hold only regular files", path.display())));
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if meta.is_dir() {
+            if recursive && !name.starts_with('.') {
+                collect_native_dir(pkg_dir, &path, recursive, only_headers, out)?;
+            }
+        } else if meta.is_file() && (!only_headers || name.ends_with(".h")) {
+            let rel: Vec<String> = path.strip_prefix(pkg_dir).unwrap_or(&path).components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            out.insert(rel.join("/"), path);
+        }
+    }
+    Ok(())
+}
+
+/// Hash a package's `[native]` inputs: each C source and declared header
+/// (resolved with [`resolve_native_path`]), every file an `#include` can
+/// reach inside the package (the include directories, recursively, and the
+/// headers beside each C source), and the library and pkg-config names.
+/// Editing any of them changes the digest, which keys the C objects, the
+/// `ker.lock` pin and the `.kiface`.
+pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::PkgResult<NativeDigest> {
+    let mut c_sources = Vec::new();
+    let mut reachable: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    for rel in &spec.c_sources {
+        let path = resolve_native_path(pkg_dir, rel, NativePathKind::CSource)?;
+        c_sources.push(native_file_digest(&path, rel)?);
+        if let Some(parent) = path.parent() {
+            collect_native_dir(pkg_dir, parent, false, true, &mut reachable)?;
+        }
+    }
+    let mut headers = Vec::new();
+    for rel in &spec.headers {
+        let path = resolve_native_path(pkg_dir, rel, NativePathKind::Header)?;
+        headers.push(native_file_digest(&path, rel)?);
+    }
+    for rel in &spec.include_dirs {
+        let path = resolve_native_path(pkg_dir, rel, NativePathKind::IncludeDir)?;
+        collect_native_dir(pkg_dir, &path, true, false, &mut reachable)?;
+    }
+    let mut include_files = Vec::new();
+    for (rel, path) in &reachable {
+        include_files.push(native_file_digest(path, rel)?);
+    }
+    let mut h = HashBuf::new("ker.native/v1");
+    for (tag, files) in [("c_sources", &c_sources), ("headers", &headers), ("include_files", &include_files)] {
+        h.str(tag).u64(files.len() as u64);
+        for f in files {
+            h.str(&f.path).str(&f.digest);
+        }
+    }
+    for (tag, names) in [("include_dirs", &spec.include_dirs), ("libs", &spec.libs), ("pkg_config", &spec.pkg_config.0)] {
+        h.str(tag).u64(names.len() as u64);
+        for n in names {
+            h.str(n);
+        }
+    }
+    Ok(NativeDigest {
+        c_sources,
+        headers,
+        include_files,
+        include_dirs: spec.include_dirs.clone(),
+        libs: spec.libs.clone(),
+        pkg_config: spec.pkg_config.0.clone(),
+        digest: h.digest(),
+    })
+}
+
+impl NativeDigest {
+    /// The digest of the C source at `rel`.
+    pub fn source_digest(&self, rel: &str) -> Option<&str> {
+        self.c_sources.iter().find(|f| f.path == rel).map(|f| f.digest.as_str())
+    }
+
+    pub fn to_json(&self) -> Json {
+        let files = |v: &[NativeFileDigest]| Json::Array(v.iter().map(|f| Json::obj().with("path", f.path.as_str()).with("digest", f.digest.as_str())).collect());
+        let strs = |v: &[String]| Json::Array(v.iter().map(|s| Json::from(s.as_str())).collect());
+        Json::obj()
+            .with("c_sources", files(&self.c_sources))
+            .with("headers", files(&self.headers))
+            .with("include_files", files(&self.include_files))
+            .with("include_dirs", strs(&self.include_dirs))
+            .with("libs", strs(&self.libs))
+            .with("pkg_config", strs(&self.pkg_config))
+            .with("digest", self.digest.as_str())
+    }
 }

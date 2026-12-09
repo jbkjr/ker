@@ -710,12 +710,139 @@ impl PartialEq for Dependency {
     }
 }
 
-/// Declarative C library metadata. Strings only; nothing is executed.
+/// The `pkg-config` package names a `[native]` table declares, in
+/// declaration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PkgConfigNames(pub Vec<String>);
+
+impl PkgConfigNames {
+    /// The name when exactly one is declared (the v0.4 single-value
+    /// `pkg-config = "name"` form); `None` for none or several. Iterate (the
+    /// type derefs to `[String]`) to see every name.
+    pub fn as_deref(&self) -> Option<&str> {
+        match self.0.as_slice() {
+            [one] => Some(one.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl std::ops::Deref for PkgConfigNames {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+/// Declarative C library packaging (`[native]`). Strings only: nothing in
+/// the table is executed, and every value is validated when the manifest is
+/// parsed.
+///
+/// * `c_sources`, `include_dirs` and `headers` are relative paths inside the
+///   package root: absolute paths, `..` and the build output directories
+///   are `E_NATIVE_PATH_ESCAPE`, any other malformed path `E_NATIVE_INVALID`.
+///   That they exist as regular files (directories) with no symlink on the
+///   way is checked against the file system when the package is hashed and
+///   built ([`crate::pkg::hash::resolve_native_path`], `E_TREE_SYMLINK`).
+/// * `libs` and `pkg_config` are plain names (`[A-Za-z0-9_.+-]+`, never
+///   starting with `-` or `.`), never flags: `E_NATIVE_INVALID_LIB`. The v0.4
+///   single-value spellings (`lib = "..."`, `header = "..."`) keep the v0.4
+///   code `E_NATIVE_INVALID`.
+///
+/// A package whose `[native]` table declares anything requires the
+/// `NativeFFI` capability, which every consumer must grant in `ker.caps`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeSpec {
+    /// C translation units compiled into content-addressed objects.
+    pub c_sources: Vec<String>,
+    /// Directories passed to the C compiler as `-I<package>/<dir>`.
+    pub include_dirs: Vec<String>,
     pub headers: Vec<String>,
+    /// Libraries linked as `-l<name>`.
     pub libs: Vec<String>,
-    pub pkg_config: Option<String>,
+    pub pkg_config: PkgConfigNames,
+}
+
+impl NativeSpec {
+    /// Declares nothing (an empty `[native]` table).
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty() && self.include_dirs.is_empty() && self.headers.is_empty() && self.libs.is_empty() && self.pkg_config.is_empty()
+    }
+
+    /// Does the package wrap C code or link a C library (and so require
+    /// the `NativeFFI` capability)?
+    pub fn requires_native_ffi(&self) -> bool {
+        !self.is_empty()
+    }
+}
+
+/// What a `[native]` path names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePathKind {
+    /// A `.c` translation unit.
+    CSource,
+    /// A `.h` header.
+    Header,
+    /// An include directory.
+    IncludeDir,
+}
+
+impl NativePathKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            NativePathKind::CSource => "c_sources",
+            NativePathKind::Header => "headers",
+            NativePathKind::IncludeDir => "include_dirs",
+        }
+    }
+}
+
+/// Check a `[native]` path's shape (no file-system access): `Err((code,
+/// reason))` for an absolute path, `..`, a build output directory
+/// (`E_NATIVE_PATH_ESCAPE`) or a malformed, hidden or wrongly suffixed path
+/// (`E_NATIVE_INVALID`).
+pub fn check_native_path(p: &str, kind: NativePathKind) -> Result<(), (&'static str, String)> {
+    if p.is_empty() {
+        return Err(("E_NATIVE_INVALID", "an empty path".into()));
+    }
+    if p.starts_with('/') || p.contains('\\') {
+        return Err(("E_NATIVE_PATH_ESCAPE", format!("`{}` is absolute; [native] paths are relative to the package root", p)));
+    }
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.iter().any(|s| *s == "..") {
+        return Err(("E_NATIVE_PATH_ESCAPE", format!("`{}` climbs out of the package root with `..`", p)));
+    }
+    if parts.first().is_some_and(|first| super::lock::is_skipped_root_dir(first)) {
+        return Err(("E_NATIVE_PATH_ESCAPE", format!("`{}` is inside the build output directory, not the package's content", p)));
+    }
+    let charset_ok = p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-' | '/'));
+    if !charset_ok {
+        return Err(("E_NATIVE_INVALID", format!("`{}` is not a plain relative path (letters, digits, `_ . + - /` only)", p)));
+    }
+    if let Some(bad) = parts.iter().find(|s| s.is_empty() || s.starts_with('.') || s.starts_with('-')) {
+        return Err(("E_NATIVE_INVALID", format!("`{}` has an empty, hidden or dash-leading component `{}`", p, bad)));
+    }
+    let suffix_ok = match kind {
+        NativePathKind::CSource => p.ends_with(".c"),
+        NativePathKind::Header => p.ends_with(".h"),
+        NativePathKind::IncludeDir => true,
+    };
+    if !suffix_ok {
+        let want = if kind == NativePathKind::CSource { ".c" } else { ".h" };
+        return Err(("E_NATIVE_INVALID", format!("`{}` in `{}` must end in `{}`", p, kind.key(), want)));
+    }
+    Ok(())
+}
+
+/// Is `name` a plain library or `pkg-config` package name: non-empty,
+/// `[A-Za-z0-9_.+-]` only, at most 128 bytes, and not starting with `-` or
+/// `.` (so it can never be read as a compiler or linker flag)?
+pub fn valid_native_lib_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -754,7 +881,26 @@ const BUILD_EXEC_KEYS: &[&str] = &[
 ];
 
 /// `[native]` keys that would hand arbitrary flags or commands to a tool.
-const NATIVE_EXEC_KEYS: &[&str] = &["cflags", "ldflags", "flags", "command", "commands", "script", "run", "exec", "build", "cc", "linker"];
+const NATIVE_EXEC_KEYS: &[&str] = &[
+    "cflags",
+    "ldflags",
+    "flags",
+    "command",
+    "commands",
+    "script",
+    "run",
+    "exec",
+    "build",
+    "cc",
+    "linker",
+    "link_args",
+    "link-args",
+    "compile_args",
+    "compile-args",
+    "defines",
+    "plugin",
+    "plugins",
+];
 
 /// Is `name` a valid package name (also a valid Ker module name, and not
 /// `std`, one of its sub-modules or a keyword-like reserved name)?
@@ -888,53 +1034,82 @@ fn parse_deps(doc: &TomlDoc, section: &str) -> PkgResult<BTreeMap<String, Depend
     Ok(out)
 }
 
-fn safe_native_value(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('-') && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '/' | '-'))
+/// Append `values` to `into`, keeping declaration order and dropping
+/// repeats (library and include order matter to the C toolchain).
+fn extend_unique(into: &mut Vec<String>, values: Vec<String>) {
+    for v in values {
+        if !into.contains(&v) {
+            into.push(v);
+        }
+    }
 }
 
 fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
     let Some(sec) = doc.section("native") else { return Ok(None) };
     let mut spec = NativeSpec::default();
+    let mut pkg_config_seen = false;
     for (key, e) in &sec.entries {
-        if NATIVE_EXEC_KEYS.contains(&key.as_str()) {
+        if NATIVE_EXEC_KEYS.contains(&key.as_str()) || BUILD_EXEC_KEYS.contains(&key.as_str()) {
             return Err(PkgError::at(
                 "E_NATIVE_EXEC_FORBIDDEN",
                 &doc.file,
                 e.key_line,
                 e.key_col,
-                format!("`[native].{}` would pass flags or commands to a tool; [native] only declares headers, libraries and a pkg-config name", key),
+                format!("`[native].{}` would pass flags or commands to a tool; [native] only declares C sources, include directories, headers, libraries and pkg-config names", key),
             ));
         }
+        // The v0.4 single-value spellings keep their v0.4 error code.
+        let legacy = matches!(key.as_str(), "header" | "lib") || (matches!(key.as_str(), "pkg-config" | "pkg_config") && e.val.as_str().is_some());
         let values = match key.as_str() {
-            "header" | "lib" | "pkg-config" | "pkg_config" => vec![want_str(doc, e, key)?.to_string()],
-            "headers" | "libs" => want_str_array(doc, e, key)?,
+            "header" | "lib" => vec![want_str(doc, e, key)?.to_string()],
+            "pkg-config" | "pkg_config" => match &e.val {
+                TomlVal::Str(s) => vec![s.clone()],
+                _ => want_str_array(doc, e, key)?,
+            },
+            "headers" | "libs" | "c_sources" | "c-sources" | "include_dirs" | "include-dirs" => want_str_array(doc, e, key)?,
             _ => return Err(unknown_key(doc, e, "native", key)),
         };
+        let path_kind = match key.as_str() {
+            "header" | "headers" => Some(NativePathKind::Header),
+            "c_sources" | "c-sources" => Some(NativePathKind::CSource),
+            "include_dirs" | "include-dirs" => Some(NativePathKind::IncludeDir),
+            _ => None,
+        };
         for v in &values {
-            if !safe_native_value(v) {
-                return Err(PkgError::at("E_NATIVE_INVALID", &doc.file, e.line, e.col, format!("`{}` is not a plain header, library or pkg-config name", v)));
+            match path_kind {
+                Some(kind) => {
+                    if let Err((code, why)) = check_native_path(v, kind) {
+                        return Err(PkgError::at(code, &doc.file, e.line, e.col, format!("[native].{}: {}", key, why)));
+                    }
+                }
+                None => {
+                    if !valid_native_lib_name(v) {
+                        let code = if legacy { "E_NATIVE_INVALID" } else { "E_NATIVE_INVALID_LIB" };
+                        return Err(PkgError::at(
+                            code,
+                            &doc.file,
+                            e.line,
+                            e.col,
+                            format!("[native].{}: `{}` is not a plain library or pkg-config name (`[A-Za-z0-9_.+-]`, never a flag)", key, v),
+                        ));
+                    }
+                }
             }
         }
         match key.as_str() {
-            "header" | "headers" => spec.headers.extend(values),
-            "lib" | "libs" => spec.libs.extend(values),
+            "header" | "headers" => extend_unique(&mut spec.headers, values),
+            "lib" | "libs" => extend_unique(&mut spec.libs, values),
+            "c_sources" | "c-sources" => extend_unique(&mut spec.c_sources, values),
+            "include_dirs" | "include-dirs" => extend_unique(&mut spec.include_dirs, values),
             _ => {
-                if spec.pkg_config.is_some() {
+                if pkg_config_seen {
                     return Err(PkgError::at("E_TOML_DUPLICATE_KEY", &doc.file, e.key_line, e.key_col, "pkg-config named twice"));
                 }
-                spec.pkg_config = values.into_iter().next();
+                pkg_config_seen = true;
+                extend_unique(&mut spec.pkg_config.0, values);
             }
         }
     }
-    for h in &spec.headers {
-        if !h.ends_with(".h") {
-            return Err(PkgError::at("E_NATIVE_INVALID", &doc.file, sec.line, sec.col, format!("header `{}` must end in `.h`", h)));
-        }
-    }
-    spec.headers.sort();
-    spec.headers.dedup();
-    spec.libs.sort();
-    spec.libs.dedup();
     Ok(Some(spec))
 }
 
@@ -1090,14 +1265,10 @@ impl Manifest {
         }
         if let Some(n) = &self.native {
             s.push_str("\n[native]\n");
-            if !n.headers.is_empty() {
-                s.push_str(&format!("headers = {}\n", toml_str_array(&n.headers)));
-            }
-            if !n.libs.is_empty() {
-                s.push_str(&format!("libs = {}\n", toml_str_array(&n.libs)));
-            }
-            if let Some(p) = &n.pkg_config {
-                s.push_str(&format!("pkg-config = {}\n", toml_quote(p)));
+            for (key, values) in [("c_sources", &n.c_sources), ("include_dirs", &n.include_dirs), ("headers", &n.headers), ("libs", &n.libs), ("pkg_config", &n.pkg_config.0)] {
+                if !values.is_empty() {
+                    s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
+                }
             }
         }
         s
@@ -1324,5 +1495,48 @@ mod tests {
         assert!(r("~1.2.0").matches(&v("1.2.7")) && !r("~1.2.0").matches(&v("1.3.0")));
         assert!(r("=1.2.0").matches(&v("1.2.0")) && !r("=1.2.0").matches(&v("1.2.1")));
         assert!(!r("^1.0.0").matches(&v("1.1.0-beta")));
+    }
+
+    const BASE: &str = "[package]\nname = \"c_math\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+
+    #[test]
+    fn native_table_parses_and_round_trips() {
+        let m = parse_manifest(&format!(
+            "{}[native]\nc_sources = [\"csrc/shim.c\", \"csrc/more.c\", \"csrc/shim.c\"]\ninclude_dirs = [\"csrc\", \"vendor/inc\"]\nheaders = [\"csrc/shim.h\"]\nlibs = [\"sqlite3\", \"m\"]\npkg_config = [\"libpq\"]\n",
+            BASE
+        ))
+        .unwrap();
+        let n = m.native.as_ref().unwrap();
+        assert_eq!(n.c_sources, vec!["csrc/shim.c".to_string(), "csrc/more.c".to_string()], "declaration order, repeats dropped");
+        assert_eq!(n.include_dirs, vec!["csrc".to_string(), "vendor/inc".to_string()]);
+        assert_eq!(n.libs, vec!["sqlite3".to_string(), "m".to_string()]);
+        assert_eq!(n.pkg_config.as_deref(), Some("libpq"));
+        assert!(n.requires_native_ffi());
+        let canon = m.to_toml();
+        assert_eq!(parse_manifest(&canon).unwrap(), m);
+        assert_eq!(parse_manifest(&canon).unwrap().to_toml(), canon);
+        // An empty table declares nothing and needs no capability.
+        let empty = parse_manifest(&format!("{}[native]\n", BASE)).unwrap();
+        assert!(!empty.native.unwrap().requires_native_ffi());
+    }
+
+    #[test]
+    fn native_table_rejects_escapes_and_flag_injection() {
+        let code = |body: &str| parse_manifest(&format!("{}[native]\n{}\n", BASE, body)).unwrap_err().code;
+        for escape in ["c_sources = [\"../evil.c\"]", "c_sources = [\"/etc/evil.c\"]", "include_dirs = [\"csrc/../../x\"]", "headers = [\"target/x.h\"]", "c_sources = [\"a\\\\b.c\"]"] {
+            assert_eq!(code(escape), "E_NATIVE_PATH_ESCAPE", "{}", escape);
+        }
+        for invalid in ["c_sources = [\"csrc/x.cpp\"]", "headers = [\"csrc/x.c\"]", "c_sources = [\".hidden/x.c\"]", "c_sources = [\"a//b.c\"]", "include_dirs = [\"-Iinc\"]", "c_sources = [\"x y.c\"]"] {
+            assert_eq!(code(invalid), "E_NATIVE_INVALID", "{}", invalid);
+        }
+        for inject in ["libs = [\"-Wl,--evil\"]", "libs = [\"-lfoo\"]", "libs = [\"foo bar\"]", "libs = [\"$(rm -rf /)\"]", "pkg_config = [\"--libs\"]", "pkg_config = [\"x;y\"]", "libs = [\"\"]", "libs = [\"@file\"]"] {
+            assert_eq!(code(inject), "E_NATIVE_INVALID_LIB", "{}", inject);
+        }
+        for exec in ["cflags = [\"-O3\"]", "link_args = [\"-Wl,-x\"]", "defines = [\"X\"]", "build = \"make\""] {
+            assert_eq!(code(exec), "E_NATIVE_EXEC_FORBIDDEN", "{}", exec);
+        }
+        // The v0.4 single-value spellings keep their v0.4 code.
+        assert_eq!(code("lib = \"-lfoo\""), "E_NATIVE_INVALID");
+        assert_eq!(code("pkg-config = \"a\"\npkg_config = [\"b\"]"), "E_TOML_DUPLICATE_KEY");
     }
 }

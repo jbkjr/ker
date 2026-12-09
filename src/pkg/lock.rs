@@ -29,6 +29,12 @@ const SKIP_DIRS: &[&str] = &["target", "ker-target"];
 /// Files never part of a package's content (derived state).
 const SKIP_FILES: &[&str] = &[LOCK_FILE];
 
+/// Is `name`, as a top-level directory of a package, build output rather
+/// than package content (so no `[native]` path may point into it)?
+pub fn is_skipped_root_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
 // ===========================================================================
 // Tree digest
 // ===========================================================================
@@ -170,6 +176,11 @@ pub struct LockedPackage {
     pub digest: String,
     /// Direct dependency names, sorted.
     pub dependencies: Vec<String>,
+    /// For a package with a `[native]` table: the digest of its C inputs
+    /// ([`super::hash::native_digest`]: every C source, header and include
+    /// directory file, the libraries and the pkg-config names). Written as
+    /// `native_digest = "sha256:..."` only for such packages.
+    pub native_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -191,6 +202,9 @@ impl Lockfile {
             let mut deps = p.dependencies.clone();
             deps.sort();
             s.push_str(&format!("dependencies = {}\n", toml_str_array(&deps)));
+            if let Some(n) = &p.native_digest {
+                s.push_str(&format!("native_digest = {}\n", toml_quote(n)));
+            }
         }
         s
     }
@@ -221,7 +235,7 @@ impl Lockfile {
                 return Err(PkgError::at("E_LOCK_SYNTAX", LOCK_FILE, sec.line, sec.col, format!("unknown section [{}]", sec_name)));
             };
             for (k, e) in &sec.entries {
-                if !matches!(k.as_str(), "version" | "source" | "digest" | "dependencies") {
+                if !matches!(k.as_str(), "version" | "source" | "digest" | "dependencies" | "native_digest") {
                     return Err(PkgError::at("E_LOCK_SYNTAX", LOCK_FILE, e.key_line, e.key_col, format!("unknown key `{}` in [{}]", k, sec_name)));
                 }
             }
@@ -241,7 +255,17 @@ impl Lockfile {
                 Some(e) => want_str_array(&doc, e, "dependencies")?,
                 None => Vec::new(),
             };
-            packages.insert(name.to_string(), LockedPackage { name: name.to_string(), version, source, digest, dependencies });
+            let native_digest = match sec.entries.get("native_digest") {
+                Some(e) => {
+                    let d = want_str(&doc, e, "native_digest")?.to_string();
+                    if !is_sha256_digest(&d) {
+                        return Err(PkgError::at("E_LOCK_SYNTAX", LOCK_FILE, e.line, e.col, format!("`{}` is not a sha256: digest", d)));
+                    }
+                    Some(d)
+                }
+                None => None,
+            };
+            packages.insert(name.to_string(), LockedPackage { name: name.to_string(), version, source, digest, dependencies, native_digest });
         }
         if !packages.contains_key(&root) {
             return Err(PkgError::at("E_LOCK_SYNTAX", LOCK_FILE, 1, 1, format!("root package `{}` has no entry", root)));
@@ -298,6 +322,16 @@ pub struct ResolvedPackage {
     /// Direct dependency names (including dev-dependencies of the root when
     /// requested), sorted.
     pub deps: Vec<String>,
+    /// The digest of the package's C inputs when its `[native]` table
+    /// declares anything ([`super::hash::native_digest`]).
+    pub native_digest: Option<String>,
+}
+
+impl ResolvedPackage {
+    /// The package's declared `[native]` table, when it declares anything.
+    pub fn native_spec(&self) -> Option<&super::manifest::NativeSpec> {
+        self.manifest.native.as_ref().filter(|n| n.requires_native_ffi())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -439,9 +473,16 @@ impl<'o> Resolver<'o> {
         }
         self.stack.pop();
         let digest = compute_tree_digest(&dir)?;
+        // Every `[native]` path must name a regular file (directory) inside
+        // the package with no symlink on the way, checked here so a bad
+        // dependency fails at resolution, before anything is built.
+        let native_digest = match manifest.native.as_ref().filter(|n| n.requires_native_ffi()) {
+            Some(spec) => Some(super::hash::native_digest(&dir, spec).map_err(|e| e.in_file(&dir.join(super::manifest::MANIFEST_FILE).display().to_string()))?.digest),
+            None => None,
+        };
         let version = manifest.version.clone();
         let dep_names: Vec<String> = deps.keys().cloned().collect();
-        self.packages.insert(name.to_string(), ResolvedPackage { name: name.to_string(), version, source, dir, manifest, digest, deps: dep_names });
+        self.packages.insert(name.to_string(), ResolvedPackage { name: name.to_string(), version, source, dir, manifest, digest, deps: dep_names, native_digest });
         self.order.push(name.to_string());
         Ok(())
     }
@@ -462,7 +503,17 @@ impl DepGraph {
             .packages
             .values()
             .map(|p| {
-                (p.name.clone(), LockedPackage { name: p.name.clone(), version: p.version.clone(), source: p.source.clone(), digest: p.digest.clone(), dependencies: p.deps.clone() })
+                (
+                    p.name.clone(),
+                    LockedPackage {
+                        name: p.name.clone(),
+                        version: p.version.clone(),
+                        source: p.source.clone(),
+                        digest: p.digest.clone(),
+                        dependencies: p.deps.clone(),
+                        native_digest: p.native_digest.clone(),
+                    },
+                )
             })
             .collect();
         Lockfile { root: self.root.clone(), packages }
@@ -504,6 +555,18 @@ impl DepGraph {
                     format!("package `{}` does not match ker.lock (locked {}, found {}); its contents changed or were tampered with", p.name, l.digest, p.digest),
                 ));
             }
+            // A dependency's C inputs are pinned as well: a lock written
+            // before the package declared `[native]` is stale, and a changed
+            // C source or library list is a mismatch.
+            if p.source != LockSource::Root && l.native_digest != p.native_digest {
+                let (code, why) = match (&l.native_digest, &p.native_digest) {
+                    (None, Some(_)) => ("E_LOCK_STALE", "now declares [native] C code that ker.lock does not pin; re-lock and review it".to_string()),
+                    (Some(_), None) => ("E_LOCK_STALE", "no longer declares the [native] C code ker.lock pins; re-lock the workspace".to_string()),
+                    (Some(a), Some(b)) => ("E_LOCK_DIGEST_MISMATCH", format!("has different [native] C inputs (locked {}, found {})", a, b)),
+                    (None, None) => unreachable!("the digests differ"),
+                };
+                return Err(PkgError::new(code, format!("package `{}` {}", p.name, why)));
+            }
         }
         // A lock written with the root's `[dev-dependencies]` also pins
         // them; a build that leaves them out does not make it stale.
@@ -524,13 +587,17 @@ impl DepGraph {
             .iter()
             .map(|n| {
                 let p = &self.packages[n];
-                Json::obj()
+                let j = Json::obj()
                     .with("name", p.name.as_str())
                     .with("version", p.version.to_string())
                     .with("source", p.source.to_text())
                     .with("digest", p.digest.as_str())
                     .with("edition", p.manifest.edition.as_str())
-                    .with("dependencies", Json::Array(p.deps.iter().map(|d| Json::from(d.as_str())).collect()))
+                    .with("dependencies", Json::Array(p.deps.iter().map(|d| Json::from(d.as_str())).collect()));
+                match &p.native_digest {
+                    Some(d) => j.with("native_digest", d.as_str()),
+                    None => j,
+                }
             })
             .collect();
         let edges: Vec<Json> = self
