@@ -47,16 +47,21 @@ pub fn load(name: &str, text: &str, loader: &ModuleLoader) -> Frontend {
     let mut seen: HashSet<Vec<String>> = HashSet::new();
     let mut queue: VecDeque<usize> = VecDeque::from([1]);
     while let Some(mi) = queue.pop_front() {
-        let uses: Vec<Vec<String>> = modules[mi]
-            .ast
-            .items
-            .iter()
-            .filter_map(|it| match &it.kind {
-                ItemKind::Use(u) if u.path.first().map(|s| s.as_str()) != Some(STD_MODULE) => Some(u.path.clone()),
-                _ => None,
-            })
-            .collect();
+        let uses: Vec<Vec<String>> = modules[mi].ast.items.iter().filter_map(|it| if let ItemKind::Use(u) = &it.kind { Some(u.path.clone()) } else { None }).collect();
         for path in uses {
+            // v0.6: `use std::json` (or `use std::json::{parse}`) loads the
+            // embedded pure-Ker module `std::json` once, as module path
+            // `std::json`; every other `std::` path names the prelude.
+            if path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
+                if let Some(m) = stdlib_module_of(&path) {
+                    let mpath: Vec<String> = m.path.split("::").map(str::to_string).collect();
+                    if modules[mi].path != mpath && seen.insert(mpath.clone()) {
+                        add(&mut sources, &mut modules, &mut diagnostics, &stdlib_source_name(m), mpath, m.source);
+                        queue.push_back(modules.len() - 1);
+                    }
+                }
+                continue;
+            }
             // `use a::b` may name module `a::b` or item `b` of module `a`.
             let candidates: Vec<Vec<String>> = if path.len() >= 2 { vec![path.clone(), path[..path.len() - 1].to_vec()] } else { vec![path.clone()] };
             for cand in candidates {
@@ -73,6 +78,22 @@ pub fn load(name: &str, text: &str, loader: &ModuleLoader) -> Frontend {
         }
     }
     Frontend { sources, modules, diagnostics, entry }
+}
+
+/// The embedded standard-library module a `use std::...` path names:
+/// `std::json`, or an item of it (`std::json::parse`). `None` for the
+/// prelude's own sub-modules and items (`std::dict`, `std::show`).
+pub fn stdlib_module_of(path: &[String]) -> Option<&'static crate::stdlib::StdModule> {
+    if path.len() < 2 || path[0] != STD_MODULE {
+        return None;
+    }
+    crate::stdlib::MODULES.iter().find(|m| m.path.strip_prefix("std::") == Some(path[1].as_str()))
+}
+
+/// The source name diagnostics show for an embedded module
+/// (`<std>/json.ker`).
+pub fn stdlib_source_name(m: &crate::stdlib::StdModule) -> String {
+    format!("<std>/{}", m.file.strip_prefix("std/").unwrap_or(m.file))
 }
 
 /// Loader resolving module paths relative to a directory.
@@ -143,8 +164,8 @@ impl Checked {
 
     /// Diagnostics in the entry file and its non-std modules.
     pub fn user_diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
-        let std_src = self.resolved.modules[self.resolved.std_module].source;
-        self.diagnostics.iter().filter(move |d| d.source != std_src)
+        // The prelude and the embedded `std::*` modules are library code.
+        self.diagnostics.iter().filter(move |d| self.sources.get(d.source).module.first().map(String::as_str) != Some(STD_MODULE))
     }
 
     pub fn report_json(&self) -> Json {

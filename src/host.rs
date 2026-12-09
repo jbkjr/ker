@@ -147,6 +147,16 @@ pub const CAPS_PROBE_MAGIC: &str = "\u{1}kercaps\u{1}";
 /// name a real file).
 pub const CAPS_DENIED_PREFIX: &str = "\u{0}ker.caps: ";
 
+/// Whether `host` matches a `net_hosts` pattern (`*.suffix` matches any
+/// proper subdomain; anything else must be equal, ignoring ASCII case).
+pub fn net_host_matches(pattern: &str, host: &str) -> bool {
+    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{}", suffix)),
+        None => host == pattern,
+    }
+}
+
 /// Answer a scope probe: `Some(path to use)` when `arg` is one, `None` for
 /// an ordinary path. An allowed path is answered with its fully resolved
 /// form (every symlink followed, [`caps_resolve`]), so the operation that
@@ -158,6 +168,17 @@ pub fn caps_probe(arg: &str) -> Option<String> {
     let mut parts = rest.splitn(4, '\u{1}');
     let (pkg, mode, dirs, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let dirs: Vec<&str> = dirs.split('\u{2}').filter(|d| !d.is_empty()).collect();
+    if mode == "connect to" || mode == "listen on" {
+        // v0.6 `net_hosts`: the "dirs" are host patterns (`api.example.com`,
+        // `*.cdn.example.com`, `127.0.0.1`); deny by default.
+        if !path.is_empty() && !path.contains(['\0', '\u{1}', '\u{2}']) && dirs.iter().any(|p| net_host_matches(p, path)) {
+            return Some(path.to_string());
+        }
+        let shown = if dirs.is_empty() { "no host".to_string() } else { format!("only {}", dirs.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
+        let msg = format!("dependency `{}` may {} {} (not `{}`)", pkg, mode, shown, path.replace('\0', "\\0"));
+        eprintln!("ker.caps: denied: {}", msg);
+        return Some(format!("{}{}", CAPS_DENIED_PREFIX, msg));
+    }
     if let Some(resolved) = caps_allowed_target(&dirs, path) {
         if let Some(s) = resolved.to_str() {
             return Some(s.to_string());
@@ -282,6 +303,181 @@ pub trait HostEnv: Send {
     fn uniform(&mut self) -> f64;
     /// Uniform in `[lo, hi]` (`lo <= hi` is checked by the evaluator).
     fn rand_int(&mut self, lo: i64, hi: i64) -> i64;
+    /// v0.6 `Net.<op>` (`net_listen`, `net_port`, `net_accept`,
+    /// `net_connect`, `net_read`, `net_write`, `net_close`) with scalar
+    /// arguments (strings and integers): the reply (an integer handle or
+    /// byte count, text, or null), or an I/O error. A host without a network
+    /// refuses every operation.
+    fn net(&mut self, op: &str, args: &[crate::json::Json]) -> Result<crate::json::Json, HostIoError> {
+        let _ = args;
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_UNAVAILABLE: this host provides no network (`{}`)", op) })
+    }
+    /// v0.6 `std::process` `Process.spawn`: `req` holds the validated spec
+    /// (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`) and
+    /// `timeout_ms`; the reply is `{status, stdout, stderr}`, or an error
+    /// whose message starts with its `E_PROCESS_*` code. A host without
+    /// process support refuses.
+    fn process(&mut self, req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
+        let _ = req;
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "E_PROCESS_UNAVAILABLE: this host cannot start programs".into() })
+    }
+}
+
+/// The real network behind `StdHost` (v0.6 `Net`): blocking TCP sockets
+/// by handle. Hosts are IP literals or `localhost` (no name resolution,
+/// like the native reactor); a `ker.caps` denial marker
+/// ([`CAPS_DENIED_PREFIX`]) is refused before any socket is made.
+#[derive(Default)]
+pub struct NetTable {
+    next: i64,
+    listeners: BTreeMap<i64, std::net::TcpListener>,
+    conns: BTreeMap<i64, std::net::TcpStream>,
+}
+
+/// The socket address of `host:port`: `E_NET_DENIED` for a host a
+/// `ker.caps` scope probe refused, `E_NET_INVALID` for one that is not an
+/// IP literal or `localhost` or a port out of range.
+pub fn net_addr(host: &str, port: i64) -> Result<std::net::SocketAddr, HostIoError> {
+    if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
+        return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
+    }
+    let port = u16::try_from(port).map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: port {} is out of range", port) })?;
+    let ip: std::net::IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse().map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or `localhost`", host) })?
+    };
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+impl NetTable {
+    fn io(e: std::io::Error) -> HostIoError {
+        HostIoError { kind: IoKind::Other, message: format!("E_NET_IO: {}", e) }
+    }
+
+    fn handle(&mut self) -> i64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Perform one `Net` operation (see [`HostEnv::net`]).
+    pub fn op(&mut self, op: &str, args: &[crate::json::Json]) -> Result<crate::json::Json, HostIoError> {
+        use crate::json::Json;
+        use std::io::{Read, Write};
+        let s = |i: usize| args.get(i).and_then(Json::as_str).unwrap_or("");
+        let n = |i: usize| args.get(i).and_then(Json::as_i64).unwrap_or(-1);
+        let closed = || HostIoError { kind: IoKind::NotFound, message: "E_NET_CLOSED: no such open socket".into() };
+        match op {
+            "net_listen" => {
+                let l = std::net::TcpListener::bind(net_addr(s(0), n(1))?).map_err(Self::io)?;
+                let h = self.handle();
+                self.listeners.insert(h, l);
+                Ok(Json::Int(h))
+            }
+            "net_port" => Ok(Json::Int(self.listeners.get(&n(0)).and_then(|l| l.local_addr().ok()).map(|a| a.port() as i64).unwrap_or(-1))),
+            "net_accept" => {
+                let l = self.listeners.get(&n(0)).ok_or_else(closed)?;
+                let (c, _) = l.accept().map_err(Self::io)?;
+                let h = self.handle();
+                self.conns.insert(h, c);
+                Ok(Json::Int(h))
+            }
+            "net_connect" => {
+                let c = std::net::TcpStream::connect(net_addr(s(0), n(1))?).map_err(Self::io)?;
+                let h = self.handle();
+                self.conns.insert(h, c);
+                Ok(Json::Int(h))
+            }
+            "net_read" => {
+                let c = self.conns.get_mut(&n(0)).ok_or_else(closed)?;
+                let mut buf = vec![0u8; n(1).clamp(0, 1 << 20) as usize];
+                let got = c.read(&mut buf).map_err(Self::io)?;
+                buf.truncate(got);
+                String::from_utf8(buf).map(Json::Str).map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: "E_NET_IO: the data read is not UTF-8".into() })
+            }
+            "net_write" => {
+                let c = self.conns.get_mut(&n(0)).ok_or_else(closed)?;
+                c.write_all(s(1).as_bytes()).map_err(Self::io)?;
+                Ok(Json::Int(s(1).len() as i64))
+            }
+            "net_close" => {
+                self.listeners.remove(&n(0));
+                self.conns.remove(&n(0));
+                Ok(Json::Null)
+            }
+            _ => Err(HostIoError { kind: IoKind::Other, message: format!("E_NET_INVALID: unknown operation `{}`", op) }),
+        }
+    }
+}
+
+/// Run a `std::process` spec on the real host (argv only: no shell).
+pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
+    use crate::json::Json;
+    use std::io::Write;
+    let fail = |code: &str, m: String| HostIoError { kind: IoKind::Other, message: format!("{}: {}", code, m) };
+    let program = req.get("program").and_then(Json::as_str).unwrap_or("");
+    let mut cmd = std::process::Command::new(program);
+    for a in req.get("args").and_then(Json::as_array).unwrap_or(&[]) {
+        cmd.arg(a.as_str().unwrap_or(""));
+    }
+    if req.get("clear_env").and_then(Json::as_bool).unwrap_or(false) {
+        cmd.env_clear();
+    }
+    for kv in req.get("env").and_then(Json::as_array).unwrap_or(&[]) {
+        if let Some([k, v]) = kv.as_array() {
+            cmd.env(k.as_str().unwrap_or(""), v.as_str().unwrap_or(""));
+        }
+    }
+    if let Some(d) = req.get("cwd").and_then(Json::as_str) {
+        cmd.current_dir(d);
+    }
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| fail("E_PROCESS_SPAWN", format!("cannot start `{}`: {}", program, e)))?;
+    // Feed stdin and drain stdout/stderr while the child runs, so a child
+    // that writes more than a pipe buffer (or reads its input late) neither
+    // blocks nor hits the timeout spuriously.
+    let input = req.get("stdin").and_then(Json::as_str).unwrap_or("").as_bytes().to_vec();
+    let stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut si) = stdin {
+            let _ = si.write_all(&input);
+        }
+    });
+    fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut b);
+            }
+            b
+        })
+    }
+    let (out_t, err_t) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let timeout = req.get("timeout_ms").and_then(Json::as_i64).unwrap_or(0);
+    let status = if timeout > 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout as u64);
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(fail("E_PROCESS_TIMEOUT", format!("`{}` ran longer than {} ms", program, timeout)));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Err(e) => return Err(fail("E_PROCESS_SPAWN", e.to_string())),
+            }
+        }
+    } else {
+        child.wait().map_err(|e| fail("E_PROCESS_SPAWN", e.to_string()))?
+    };
+    let _ = writer.join();
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(Json::obj()
+        .with("status", Json::Int(status.code().map(i64::from).unwrap_or(-1)))
+        .with("stdout", Json::Str(String::from_utf8_lossy(&stdout).into_owned()))
+        .with("stderr", Json::Str(String::from_utf8_lossy(&stderr).into_owned())))
 }
 
 /// SplitMix64: the generator behind host randomness and property tests.
@@ -329,12 +525,13 @@ impl SplitMix64 {
 pub struct StdHost {
     rng: SplitMix64,
     stdout_to_stderr: bool,
+    net: NetTable,
 }
 
 impl StdHost {
     pub fn new() -> StdHost {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false }
+        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false, net: NetTable::default() }
     }
 
     /// The real host with the program's stdout sent to stderr: `itest`s run
@@ -416,6 +613,14 @@ impl HostEnv for StdHost {
 
     fn rand_int(&mut self, lo: i64, hi: i64) -> i64 {
         self.rng.range_i64(lo, hi)
+    }
+
+    fn net(&mut self, op: &str, args: &[crate::json::Json]) -> Result<crate::json::Json, HostIoError> {
+        self.net.op(op, args)
+    }
+
+    fn process(&mut self, req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
+        run_process(req)
     }
 }
 

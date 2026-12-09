@@ -1,0 +1,401 @@
+# Ker Reference, Chapter 4: Concurrency and the Standard Library (v0.6)
+
+This chapter covers what v0.6 adds: parallel and isolated computation, shared cells, structured task groups, the network and process capabilities, recording and replaying a run, the standard-library modules you import with `use std::...`, and mutation testing with `ker mutate`.
+
+Every fenced `ker` block in this chapter is a complete program. CI checks each one, requires canonical formatting, runs its tests, and runs its `main` on the reference evaluator and as a native binary, requiring the same output from both. `ker doc --test docs/reference/04-concurrency-and-stdlib.md` runs the same blocks as doctests.
+
+---
+
+## 1. Concurrency
+
+Ker's concurrency follows from its effect system. A function with no effects in its signature cannot observe the order in which it runs, so the compiler may run it in parallel. Everything that does observe the outside world (output, files, the network, other processes) is an effect, so it shows in the signature of every function on the way to `main`, and a handler can replace it in a test.
+
+### 1.1 `par_map`
+
+`par_map(xs, f)` is `map(xs, f)` for a pure `f`. The native backend evaluates it on a work-stealing pool and returns the results in input order whatever the schedule. The evaluator runs it in order. Both give the same array.
+
+```ker
+fn collatz(n: Int) -> Int {
+  var x = n
+  var steps = 0
+  while x != 1 {
+    x = if x % 2 == 0 { int::quot(x, 2) } else { 3 * x + 1 }
+    steps += 1
+  }
+  steps
+}
+
+fn main() ! Console {
+  let steps = par_map([6, 7, 27, 97], collatz)
+  println(show(steps))
+}
+```
+
+A trap inside `f` ends the program on both backends. Contain it with `isolate::run` (section 1.2). On the native backend, results cross threads, so they must be transferable: numbers, strings, arrays, tuples and records of those. Dictionaries are not transferable.
+
+### 1.2 `isolate::run`
+
+`isolate::run(f)` runs the thunk `f` in a fresh isolate. On the native backend, that is its own context and thread, sharing no mutable state with the caller. A trap inside `f` is contained and returned as `Err(TrapInfo)`, and the caller carries on. This covers division by zero, an out-of-bounds index, `panic` and stack overflow. `TrapInfo.category` is the same on both backends: `"arithmetic"`, `"bounds"`, `"panic"`, `"stack-overflow"`, `"key"`, `"conversion"`, `"contract"` and so on. The `message` text may differ between backends.
+
+```ker
+fn ratio(a: Int, b: Int) -> Int {
+  int::quot(a, b)
+}
+
+fn describe(r: Result[Int, TrapInfo]) -> String {
+  match r {
+    Ok(v) => "ok {v}",
+    Err(t) => "trapped ({t.category})",
+  }
+}
+
+fn main() ! Console {
+  println(describe(isolate::run(fn() { ratio(10, 2) })))
+  println(describe(isolate::run(fn() { ratio(1, 0) })))
+  let xs = [1, 2, 3]
+  println(describe(isolate::run(fn() { xs[5] })))
+  println(describe(isolate::run(fn() {
+    panic("gave up")
+    0
+  })))
+}
+```
+
+There is no way to catch a trap within the same computation. The boundary is the isolate.
+
+### 1.3 Shared cells
+
+A `Shared[a]` holds one value that readers see atomically:
+
+- `shared::new(v)` makes a cell.
+- `shared::read(s)` returns its current value.
+- `shared::swap(s, v)` installs `v` and returns the previous value.
+
+Native code backs the cell with the read-copy-update cell of the runtime: reads take no lock, and values are copied in and out.
+
+```ker
+fn main() ! Console {
+  let config = shared::new(("v1", 10))
+  let (was, _) = shared::swap(config, ("v2", 20))
+  let (name, limit) = shared::read(config)
+  println("{was} -> {name} (limit {limit})")
+}
+```
+
+### 1.4 Structured task groups
+
+`task::group(body)` runs `body` as a task scope. Inside it:
+
+- `task::spawn(work)` starts a task.
+- `task::spawn_finally(work, fin)` starts one with a cleanup.
+- `task::join(t)` waits for a task.
+- `task::cancel(t)` cancels one that has not run yet.
+- `task::yield_now()` and `task::sleep(ms)` let waiting tasks run.
+
+Tasks run cooperatively, in a deterministic order: spawn order, at each `join`, `yield_now` and `sleep`, and at the end of the scope. No task outlives its scope: every task still waiting when `body` returns runs before `group` returns. `group` returns `body`'s value and every task's `Outcome`, in spawn order.
+
+A task cancelled before it runs reports `Cancelled(None)`, or `Cancelled(Some(v))` when it was spawned with a `finally` that returned `v`. `task::sleep` advances the group's virtual clock (`task::now`), so timing logic is testable and reproducible.
+
+```ker
+fn describe(o: Outcome[Int]) -> String {
+  match o {
+    Done(v) => "done {v}",
+    Cancelled(None) => "cancelled",
+    Cancelled(Some(v)) => "cancelled, finally {v}",
+  }
+}
+
+fn main() ! Console {
+  let (sum, outcomes) = task::group(fn() {
+    let a = task::spawn(fn() { 10 * 10 })
+    let b = task::spawn(fn() { 7 })
+    let c = task::spawn_finally(fn() { 1000 }, fn() { -1 })
+    let d = task::spawn(fn() { 3 })
+    task::cancel(c)
+    task::cancel(d)
+    task::sleep(25)
+    let t = task::now()
+    match (task::join(a), task::join(b)) {
+      (Done(x), Done(y)) => x + y + t,
+      _ => 0,
+    }
+  })
+  println("sum {sum}")
+  for o in outcomes {
+    println(describe(o))
+  }
+}
+```
+
+Task bodies are thunks, so the scope that spawns them owns them. A task cannot leak, and nothing in the language can detach one.
+
+### 1.5 The network: `Net`
+
+`Net` is a host effect with TCP operations:
+
+- `net::listen(host, port)` and `net::port(listener)`
+- `net::accept(listener)` and `net::connect(host, port)`
+- `net::read(conn, max)` and `net::write(conn, data)`
+- `net::close(conn)` and `net::close_listener(listener)`
+
+Each operation returns `Result[_, IoError]`, except `port` and the two closes. Hosts are IP literals or `localhost`, and there is no name resolution. Each failure has a code at the start of its message:
+
+| Code | Meaning |
+|------|---------|
+| `E_NET_DENIED` | `ker.caps` does not allow the host |
+| `E_NET_INVALID` | the port is out of range, or the host is not an IP literal or `localhost` |
+| `E_NET_IO` | the read or write failed |
+| `E_NET_CLOSED` | the handle is already closed |
+
+Because `Net` is an effect, code that talks to the network can be tested against a handler, with no sockets at all:
+
+```ker
+/// Send `msg` and return the reply.
+fn ask(port: Int, msg: String) -> Result[String, IoError] ! Net {
+  match net::connect("127.0.0.1", port) {
+    Err(e) => Err(e),
+    Ok(c) => {
+      let reply = match net::write(c, msg) {
+        Ok(_) => net::read(c, 4096),
+        Err(e) => Err(e),
+      }
+      net::close(c)
+      reply
+    }
+  }
+}
+
+/// A fake peer that answers every message with `echo: <message>`.
+fn fake_peer(body: () -> a ! {Net | e}) -> a ! e {
+  handle body() state last = "" {
+    net_listen(h, p) => resume(Ok(1)),
+    net_port(l) => resume(4000),
+    net_accept(l) => resume(Ok(2)),
+    net_connect(h, p) => resume(Ok(3)),
+    net_read(c, max) => resume(Ok("echo: {last}")),
+    net_write(c, data) => {
+      last = data
+      resume(Ok(str::len(data)))
+    }
+    net_close(id) => resume(()),
+  }
+}
+
+test "ask writes the message and returns the reply" {
+  let r = fake_peer(fn() { ask(4000, "ping") })
+  let ok = r == Ok("echo: ping")
+  assert ok
+}
+```
+
+**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched case-insensitively. Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
+
+```toml
+[grant.netlib]
+digest = "sha256:..."
+caps = ["Net"]
+net_hosts = ["127.0.0.1"]
+```
+
+```text
+$ ker run app
+connected
+ker.caps: denied: dependency `netlib` may connect to only `127.0.0.1` (not `10.255.255.1`)
+refused: IoError(PermissionDenied, "", "E_NET_DENIED: ker.caps: dependency `netlib` may connect to only `127.0.0.1` (not `10.255.255.1`)")
+```
+
+### 1.6 Processes: `std::process`
+
+`std::process` runs programs by argument vector, never through a shell. Building a spec uses these functions:
+
+- `process::command(program)` starts a spec.
+- `arg`, `args`, `env`, `clear_env`, `in_dir` and `with_stdin` refine it.
+
+`process::run(spec, timeout_ms)` validates the spec, runs it and kills it after the timeout. It returns `ProcessOutput { status, stdout, stderr }` or a `ProcessError` with one of these codes:
+
+| Code | Meaning |
+|------|---------|
+| `E_PROCESS_SHELL` | the program is a shell |
+| `E_PROCESS_SPEC` | the program is empty or an environment name is malformed |
+| `E_PROCESS_SPAWN` | the program could not start |
+| `E_PROCESS_TIMEOUT` | the program ran past the timeout |
+
+Shells (`sh`, `bash`, `zsh`, `cmd`, `powershell`, `env`, ...) are refused because they run their arguments as code. Running anything performs the `process::Process` effect. A dependency needs the `Process` capability in `ker.caps` before its code may spawn anything. As with `Net`, a handler stands in for the host in tests:
+
+```ker
+use std::process
+
+fn head_commit(dir: String) -> Result[String, String] ! {process::Process} {
+  let spec = process::in_dir(process::args(process::command("git"), ["rev-parse", "HEAD"]), dir)
+  match process::run(spec, 5000) {
+    Ok(out) => if out.status == 0 { Ok(str::trim(out.stdout)) } else { Err(out.stderr) },
+    Err(e) => Err(e.code),
+  }
+}
+
+/// Answers every spawn with a fixed commit id, as `git` would.
+fn fake_git(body: () -> a ! {process::Process | e}) -> a ! e {
+  handle body() {
+    process::spawn(spec, timeout) => resume(Ok(process::ProcessOutput { status: 0, stdout: "4f2a9c1\n", stderr: "" })),
+  }
+}
+
+test "head_commit trims the output" {
+  let r = fake_git(fn() { head_commit("/src/ker") })
+  let ok = r == Ok("4f2a9c1")
+  assert ok
+}
+
+test "a shell is refused before anything runs" {
+  let r = fake_git(fn() {
+    process::run(process::args(process::command("/bin/sh"), ["-c", "id"]), 1000)
+  })
+  let ok = match r {
+    Err(e) => e.code == "E_PROCESS_SHELL",
+    Ok(_) => false,
+  }
+  assert ok
+}
+```
+
+On the native backend, `process::run` mirrors the evaluator in each of these:
+
+- argument vector and `PATH` search
+- environment ordering
+- the timeout
+- lossy UTF-8 decoding of the output
+- the error messages
+
+---
+
+## 2. Recording and replaying a run
+
+`ker run --record trace.ndjson FILE` runs `main` on the evaluator and records every host effect it performs to a trace:
+
+| Effects | Covers |
+|---------|--------|
+| `Stdout`, `Stderr`, `Stdin` | the console |
+| `ReadFS`, `WriteFS` | files |
+| `Clock`, `Rand` | time and randomness |
+| `Net`, `Process` | the network and other processes |
+
+`ker run --replay trace.ndjson FILE` runs the program again with no host access. Every effect is answered from the trace, so a failure reproduces bit for bit, including a trap. Both flags work on a single file and on a package (`ker run --record t.ndjson app/`).
+
+```text
+$ ker run --record t.ndjson roll.ker
+roll 407386 at 1796829070809
+$ ker run --replay t.ndjson roll.ker
+roll 407386 at 1796829070809
+```
+
+A trace is canonical NDJSON:
+
+- a header naming the format (`ker-trace/v1`), the program and the masked effects
+- one line per call and one per reply
+- a trailer carrying the SHA-256 of everything before it
+
+Floats are stored as their IEEE-754 bits. Replay is strict and stops at the first problem:
+
+| Error | Cause |
+|-------|-------|
+| `E_TRACE_DIGEST` | the trace was edited or truncated, so its digest does not match |
+| `E_REPLAY_MISMATCH` | the run asked for something other than the next recorded call; the error names the call number, what was recorded and what was asked |
+| `E_REPLAY_UNCONSUMED` | the run ended with recorded calls left over |
+
+`--trace-mask Clock,Rand` leaves effects outside the trace. A masked effect is passed to the live host while recording, is never written to the trace, and is served live again on replay. A trace that contains an event for a masked effect is refused, so a trace can neither observe nor inject an answer for a masked effect. Recording and replay run on the evaluator: `--record` and `--replay` cannot be combined with the native-only options.
+
+---
+
+## 3. The standard library
+
+`use std::<module>` loads a module of the standard library, written in Ker and embedded in the compiler. Imports work in single files, packages, `ker test`, `ker doc --test`, the REPL and the language server. Programs that use these modules run the same on both backends.
+
+| Module | Contents |
+|--------|----------|
+| `std::bigint` | arbitrary-precision integers: `from_int`, `parse`, `add`, `sub`, `mul`, `div_rem`, `pow`, `compare`, `to_string` |
+| `std::regex` | linear-time regular expressions (Thompson NFA, PikeVM): `compile`, `is_match`, `find`, `find_all`, `captures`, `replace_all` |
+| `std::arena` | `Arena[t]` with generational `Id[t]` handles for graphs and cyclic structures |
+| `std::csv` | RFC 4180 parsing (streaming `feed` / `finish`) and writing (`format_record`) |
+| `std::json` | `parse`, `format` and typed decoders (`as_int`, `field`, ...) with error paths |
+| `std::bytes` | fixed-width integer and float packing (`pack_int`, `unpack_float`, ...) in either byte order |
+| `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers |
+| `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
+| `std::process` | argv-only processes (section 1.6) |
+| `std::cli` | declarative command-line parsing with generated help |
+
+```ker
+use std::bigint
+use std::json
+use std::regex
+use std::time
+
+fn factorial(n: Int) -> bigint::BigInt {
+  var acc = bigint::from_int(1)
+  var k = 2
+  while k <= n {
+    acc = bigint::mul(acc, bigint::from_int(k))
+    k += 1
+  }
+  acc
+}
+
+fn main() ! Console {
+  println(bigint::to_string(factorial(25)))
+  match json::parse("{{\"name\": \"ker\", \"version\": 6}}") {
+    Ok(doc) => {
+      match json::field(doc, "version", json::as_int) {
+        Ok(v) => println("version {v}"),
+        Err(e) => println("bad document"),
+      }
+    }
+    Err(e) => println("not JSON"),
+  }
+  match regex::compile("(\\w+)@(\\w+)") {
+    Ok(re) => println(regex::replace_all(re, "ann@x bob@y", "$2:$1")),
+    Err(e) => println("bad pattern"),
+  }
+  match time::parse_iso8601("2026-12-09T03:30:00-07:00") {
+    Some(t) => println(time::format_iso8601(t)),
+    None => println("bad timestamp"),
+  }
+}
+```
+
+---
+
+## 4. Mutation testing: `ker mutate`
+
+`ker mutate <file|package>` checks how well the tests pin down the code. It makes small changes to the program one at a time and reruns the tests after each change. The changes are mutants:
+
+- flipping a comparison
+- swapping `and` and `or`
+- moving a boundary literal by one
+- negating a branch
+
+A mutant is *killed* when a test fails or times out, *survives* when every test still passes, and is *unviable* when it no longer type-checks. The report lists every survivor with its position. Each survivor is either a missing test or code that does not affect behaviour.
+
+```text
+$ ker mutate src/stdlib/ker/time.ker
+mutate: src/stdlib/ker/time.ker: 233 mutants: 212 killed (6 by timeout), 0 survived, 21 unviable
+kill rate: 100.0% (212/212)
+```
+
+| Option | Effect |
+|--------|--------|
+| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 0.6.0) |
+| `--min-kill N` | fails when the kill rate is below N percent |
+| `--timeout SECS` | bounds each test run |
+| `--list` | shows the mutants without running anything |
+
+Every module of the standard library is held to at least 80% under `ker mutate`.
+
+---
+
+## 5. Backend notes
+
+- `par_map` results must be transferable on the native backend (no dictionaries).
+- `TrapInfo.category` is identical on both backends; `TrapInfo.message` may differ.
+- Native `Shared` cells live for the whole process.
+- Task groups are deterministic and cooperative, so their output is identical on both backends.
+- `Net` and `Process` handles on the native backend are process-wide.
+- `--record` and `--replay` run on the evaluator.

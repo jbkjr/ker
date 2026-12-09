@@ -41,9 +41,10 @@ pub const EDITION: &str = "2026";
 /// The version part of [`compiler_build_id`].
 pub const COMPILER_BUILD_ID: &str = concat!("ker-", env!("CARGO_PKG_VERSION"), "+v04-pkg");
 
-/// The `tool_version` of the v0.4 JSON reports (F-L5). The crate version in
-/// `Cargo.toml` (and `ker --version`) still names the 0.2 series.
-pub const TOOL_VERSION: &str = "0.4.0";
+/// The `tool_version` of every JSON report (F-L5) and of `ker --version`:
+/// the v0.6 toolchain. The crate version in `Cargo.toml` still names the
+/// 0.2 series.
+pub const TOOL_VERSION: &str = "0.6.0";
 
 /// Identifies this compiler build in cache keys, build stamps and
 /// `.kiface` files: [`COMPILER_BUILD_ID`] plus the SHA-256 of the running

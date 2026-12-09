@@ -382,7 +382,9 @@ impl ModuleMap {
                 return Some(m);
             }
             for u in &self.uses[m] {
-                if u.path.first().map(String::as_str) == Some(super::STD_MODULE) {
+                // Prelude paths; an embedded module (`std::process`) is a
+                // module like any other.
+                if u.path.first().map(String::as_str) == Some(super::STD_MODULE) && (u.path.len() < 2 || self.find(&u.path[..2]).is_none()) {
                     continue;
                 }
                 let from = if u.items.iter().any(|(n, _)| n == name) {
@@ -399,6 +401,11 @@ impl ModuleMap {
             return std_declares();
         }
         if qual[0] == super::STD_MODULE {
+            if qual.len() == 2 {
+                if let Some(t) = self.find(qual) {
+                    return self.locate(t, &[], name, declares, depth + 1);
+                }
+            }
             return std_declares();
         }
         for u in &self.uses[m] {

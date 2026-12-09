@@ -38,6 +38,12 @@
 #error "rt_collections.h needs the runtime's private ABI (do not define KER_RT_EMBEDDER_ONLY)"
 #endif
 
+/* The `epoch` word of a Dict / SortedDict (and Set) root: generated code
+ * checks it to tell a v6 collection handle from an ordinary Array[Value]
+ * storage when it narrows a dynamically typed reference. */
+#define KT_V6_EPOCH_DICT (UINT64_C(0x4b5636c000000000) | UINT64_C(1))
+#define KT_V6_EPOCH_SDICT (UINT64_C(0x4b5636c000000000) | UINT64_C(6))
+
 /* ---- Law Zero scalar helpers ------------------------------------------- */
 /* Three-way NumPy total order on doubles (-1, 0, 1); identical to comparing
  * kt_float_order(a) with kt_float_order(b). */

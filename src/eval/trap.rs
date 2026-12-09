@@ -37,11 +37,23 @@ pub enum TrapCategory {
     StackOverflow,
     /// An IR `Trap` (unreachable code) or an evaluator invariant violation.
     Internal,
+    /// v0.6: `panic(msg)`.
+    Panic,
+}
+
+/// The `TrapInfo.category` text `isolate::run` reports for a trap (one word
+/// per family, shared by the evaluator and the native runtime).
+pub fn trap_info_category(c: TrapCategory) -> &'static str {
+    match c {
+        TrapCategory::Contract(_) => "contract",
+        other => other.as_str(),
+    }
 }
 
 impl TrapCategory {
     pub fn as_str(self) -> &'static str {
         match self {
+            TrapCategory::Panic => "panic",
             TrapCategory::Arithmetic => "arithmetic",
             TrapCategory::Bounds => "bounds",
             TrapCategory::Conversion => "conversion",
@@ -73,6 +85,7 @@ impl TrapCategory {
             TrapCategory::Continuation => "RUNTIME ERROR: CONTINUATION".into(),
             TrapCategory::StackOverflow => "RUNTIME ERROR: STACK OVERFLOW".into(),
             TrapCategory::Internal => "RUNTIME ERROR".into(),
+            TrapCategory::Panic => "PANIC".into(),
         }
     }
 

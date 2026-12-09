@@ -555,6 +555,26 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
         });
         out
     }
+
+    fn net(&mut self, op: &str, args: &[Json]) -> Result<Json, HostIoError> {
+        let inner = &mut self.inner;
+        let mut out = Ok(Json::Null);
+        self.recorder.call(EffectKind::Net, op, args.to_vec(), || {
+            out = inner.net(op, args);
+            io_result(&out, |j| j.clone())
+        });
+        out
+    }
+
+    fn process(&mut self, req: &Json) -> Result<Json, HostIoError> {
+        let inner = &mut self.inner;
+        let mut out = Ok(Json::Null);
+        self.recorder.call(EffectKind::Process, "spawn", vec![req.clone()], || {
+            out = inner.process(req);
+            io_result(&out, |j| j.clone())
+        });
+        out
+    }
 }
 
 /// A host that answers every recorded effect from a trace. Masked effects
@@ -676,6 +696,22 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
             return self.live.rand_int(lo, hi);
         }
         self.answer(EffectKind::Rand, "rand_int", vec![Json::Int(lo), Json::Int(hi)]).and_then(|v| v.as_i64()).unwrap_or(lo)
+    }
+
+    fn net(&mut self, op: &str, args: &[Json]) -> Result<Json, HostIoError> {
+        if self.replayer.is_masked(EffectKind::Net) {
+            return self.live.net(op, args);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        self.answer(EffectKind::Net, op, args.to_vec()).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
+    }
+
+    fn process(&mut self, req: &Json) -> Result<Json, HostIoError> {
+        if self.replayer.is_masked(EffectKind::Process) {
+            return self.live.process(req);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        self.answer(EffectKind::Process, "spawn", vec![req.clone()]).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
     }
 }
 

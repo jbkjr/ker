@@ -794,6 +794,11 @@ impl Resolved {
         if segs[0] == STD_MODULE && !self.scopes[m].modules.contains_key(STD_MODULE) {
             scope = &self.exports[self.std_module];
             segs = &segs[1..];
+            // v0.6: `std::json::parse` names a loaded embedded module.
+            if let Some(i) = segs.first().and_then(|s| self.modules.iter().position(|lm| lm.path.len() == 2 && lm.path[0] == STD_MODULE && lm.path[1] == *s)) {
+                scope = &self.exports[i];
+                segs = &segs[1..];
+            }
         }
         for seg in segs {
             match scope.modules.get(seg)? {

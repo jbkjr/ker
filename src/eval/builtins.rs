@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use crate::core_ir::{Atom, BuiltinOp, CmpOp, EffectDef, NumOp, ScalarKind};
+use crate::core_ir::{Atom, BuiltinOp, CmpOp, EffectDef, IrType, NumOp, ScalarKind};
 use crate::host::{DirValue, HostIoError, IoKind};
 
 use super::machine::{Machine, R};
@@ -86,8 +86,95 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
                 Ok(Value::Int(self.host.rand_int(lo, hi)))
             }
+            ("Net", _) => {
+                use crate::json::Json;
+                let jargs: Vec<Json> = args
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) => Json::Str(s.to_string()),
+                        Value::Int(n) => Json::Int(*n),
+                        _ => Json::Null,
+                    })
+                    .collect();
+                let r = self.host.net(oname, &jargs);
+                match oname {
+                    "net_port" => Ok(Value::Int(r.ok().and_then(|j| j.as_i64()).unwrap_or(-1))),
+                    "net_close" => Ok(Value::Unit),
+                    "net_read" => self.io_result(r.map(|j| Value::Str(Rc::from(j.as_str().unwrap_or("")))), ""),
+                    _ => {
+                        let host = str_arg(0).map(|s| s.to_string()).unwrap_or_default();
+                        let host = if host.starts_with(crate::host::CAPS_DENIED_PREFIX) { String::new() } else { host };
+                        self.io_result(r.map(|j| Value::Int(j.as_i64().unwrap_or(-1))), &host)
+                    }
+                }
+            }
+            ("Process", "spawn") => self.process_spawn(e, op, &args),
             _ => Err(self.trap(TrapCategory::UnhandledEffect, "E_UNHANDLED_EFFECT", format!("the runtime does not provide `{}.{}`", e.name, oname))),
         }
+    }
+
+    /// `std::process` `Process.spawn(spec, timeout_ms)` on the host: the
+    /// spec struct (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`)
+    /// as JSON, the reply as `Result[ProcessOutput, ProcessError]` (types
+    /// read off the operation's declared result).
+    fn process_spawn(&mut self, e: &'p EffectDef, op: u32, args: &[Value<'p>]) -> R<Value<'p>> {
+        use crate::json::Json;
+        let bad = |m: &Self| m.internal("`Process.spawn` received arguments of the wrong type");
+        let ret = e.ops.get(op as usize).map(|o| &o.ret);
+        let Some(IrType::Adt(rt, targs)) = ret else { return Err(bad(self)) };
+        let (Some(IrType::Adt(out_t, _)), Some(IrType::Adt(err_t, _))) = (targs.first(), targs.get(1)) else { return Err(bad(self)) };
+        let Some(Value::Ctor(_, _, f)) = args.first() else { return Err(bad(self)) };
+        let s = |v: &Value| match v {
+            Value::Str(s) => Json::Str(s.to_string()),
+            _ => Json::Null,
+        };
+        let strs = |v: &Value| match v {
+            Value::Array(xs) => Json::Array(xs.iter().map(s).collect()),
+            _ => Json::Array(vec![]),
+        };
+        let env = match f.get(2) {
+            Some(Value::Array(xs)) => Json::Array(
+                xs.iter()
+                    .map(|kv| match kv {
+                        Value::Tuple(p) if p.len() == 2 => Json::Array(vec![s(&p[0]), s(&p[1])]),
+                        _ => Json::Null,
+                    })
+                    .collect(),
+            ),
+            _ => Json::Array(vec![]),
+        };
+        let cwd = match f.get(4) {
+            Some(Value::Ctor(_, _, inner)) if !inner.is_empty() => s(&inner[0]),
+            _ => Json::Null,
+        };
+        let req = Json::obj()
+            .with("program", f.first().map(s).unwrap_or(Json::Null))
+            .with("args", f.get(1).map(strs).unwrap_or(Json::Array(vec![])))
+            .with("env", env)
+            .with("clear_env", Json::Bool(matches!(f.get(3), Some(Value::Bool(true)))))
+            .with("cwd", cwd)
+            .with("stdin", f.get(5).map(s).unwrap_or(Json::Str(String::new())))
+            .with("timeout_ms", Json::Int(match args.get(1) {
+                Some(Value::Int(n)) => *n,
+                _ => 0,
+            }));
+        let (rt, out_t, err_t) = (*rt, *out_t, *err_t);
+        Ok(match self.host.process(&req) {
+            Ok(j) => {
+                let st = Value::Int(j.get("status").and_then(Json::as_i64).unwrap_or(-1));
+                let so = Value::Str(Rc::from(j.get("stdout").and_then(Json::as_str).unwrap_or("")));
+                let se = Value::Str(Rc::from(j.get("stderr").and_then(Json::as_str).unwrap_or("")));
+                Value::Ctor(rt, 0, Rc::from(vec![Value::Ctor(out_t, 0, Rc::from(vec![st, so, se]))]))
+            }
+            Err(he) => {
+                let (code, msg) = match he.message.split_once(": ") {
+                    Some((c, m)) if c.starts_with("E_") => (c.to_string(), m.to_string()),
+                    _ => ("E_PROCESS_SPAWN".to_string(), he.message.clone()),
+                };
+                let pe = Value::Ctor(err_t, 0, Rc::from(vec![Value::Str(Rc::from(code)), Value::Str(Rc::from(msg))]));
+                Value::Ctor(rt, 1, Rc::from(vec![pe]))
+            }
+        })
     }
 
     // ---- builtins -------------------------------------------------------
@@ -270,6 +357,41 @@ impl<'p, 'h> Machine<'p, 'h> {
             StrEndsWith => Value::Bool(self.string(&a)?.ends_with(&*self.string(&b)?)),
             StrContains => Value::Bool(self.string(&a)?.contains(&*self.string(&b)?)),
             StrTrim => Value::Str(Rc::from(self.string(&a)?.trim())),
+            StrFromCodepoint => {
+                let n = self.int(&a)?;
+                let c = u32::try_from(n).ok().and_then(char::from_u32);
+                Value::Str(Rc::from(c.map(String::from).unwrap_or_default()))
+            }
+            Panic => {
+                let m = self.string(&a)?;
+                return Err(self.trap(TrapCategory::Panic, "E_TRAP_PANIC", m.to_string()));
+            }
+            IsolateRun => {
+                let r = self.isolate_call(&a)?;
+                let Some(rt) = self.prog.std_type("Result") else { return Err(self.internal("std Result is missing")) };
+                match r {
+                    Ok(v) => Value::Ctor(rt, 0, Rc::from(vec![v])),
+                    Err((cat, msg)) => {
+                        let info = Value::Tuple(Rc::from(vec![Value::Str(Rc::from(cat)), Value::Str(Rc::from(msg))]));
+                        Value::Ctor(rt, 1, Rc::from(vec![info]))
+                    }
+                }
+            }
+            SharedNew => {
+                self.shared_cells.push(a);
+                Value::Int(self.shared_cells.len() as i64 - 1)
+            }
+            SharedRead | SharedSwap => {
+                let h = self.int(&a)?;
+                let Some(slot) = usize::try_from(h).ok().filter(|i| *i < self.shared_cells.len()) else {
+                    return Err(self.internal("shared: not a cell handle"));
+                };
+                if op == SharedRead {
+                    self.shared_cells[slot].clone()
+                } else {
+                    std::mem::replace(&mut self.shared_cells[slot], b)
+                }
+            }
             StrSplit => {
                 let (s, sep) = (self.string(&a)?, self.string(&b)?);
                 if sep.is_empty() {

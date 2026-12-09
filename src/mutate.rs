@@ -354,6 +354,10 @@ impl MutationReport {
             })
             .collect();
         Json::obj()
+            .with("schema_version", 1i64)
+            .with("protocol", crate::json::PROTOCOL_VERSION)
+            .with("tool", "ker mutate")
+            .with("tool_version", crate::pkg::TOOL_VERSION)
             .with("file", self.file.display().to_string())
             .with("mutants", self.results.len())
             .with("killed", self.killed())
@@ -396,8 +400,24 @@ fn run_suite(opts: &MutateOptions, file: &Path, limit: Duration) -> Result<RunEn
     if let Some(n) = opts.samples {
         cmd.arg("--samples").arg(n.to_string());
     }
+    if file.is_dir() {
+        // A package: never answer from the hermetic test cache.
+        cmd.arg("--no-cache");
+    }
+    run_ker(cmd, file, limit)
+}
+
+/// `ker check DIR` (a package copy) with a deadline: whether a mutant
+/// still compiles.
+fn check_package(opts: &MutateOptions, dir: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
+    let mut cmd = Command::new(&opts.ker);
+    cmd.arg("check");
+    run_ker(cmd, dir, limit)
+}
+
+fn run_ker(mut cmd: Command, file: &Path, limit: Duration) -> Result<RunEnd, MutateError> {
     cmd.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| err("E_MUTATE_SPAWN", format!("cannot run {}: {e}", opts.ker.display())))?;
+    let mut child = cmd.spawn().map_err(|e| err("E_MUTATE_SPAWN", format!("cannot run {}: {e}", cmd.get_program().to_string_lossy())))?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -421,8 +441,134 @@ impl Drop for Scratch {
     }
 }
 
-/// Mutation-test `file` (a single-file Ker program with tests).
+/// The `.ker` sources of a package (relative path, text), outside
+/// `target/` and hidden directories, in path order.
+fn package_sources(root: &Path) -> Result<Vec<(PathBuf, String)>, MutateError> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), MutateError> {
+        let rd = std::fs::read_dir(dir).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", dir.display())))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() && !name.starts_with('.') && name != "target" {
+                walk(root, &path, out)?;
+            } else if ft.is_file() && name.ends_with(".ker") {
+                let text = std::fs::read_to_string(&path).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display())))?;
+                out.push((path.strip_prefix(root).unwrap_or(&path).to_path_buf(), text));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Copy a package (without `target/` and hidden entries) to `to`.
+fn copy_package(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy.starts_with('.') || lossy == "target" {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_package(&entry.path(), &to.join(&name))?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Mutation-test a package directory: every `.ker` source is mutated in a
+/// private copy of the package; a mutant that makes `ker check` fail is
+/// unviable, otherwise `ker test --no-cache` judges it. Each mutant's
+/// `item` names its file (`src/util.ker: fn clamp`).
+fn run_package(root: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateError> {
+    let files = package_sources(root)?;
+    let mut all: Vec<(usize, Mutant)> = Vec::new();
+    for (fi, (rel, src)) in files.iter().enumerate() {
+        for mut m in mutants(src).map_err(|e| err("E_MUTATE_PARSE", format!("{}: {e}", rel.display())))? {
+            m.item = format!("{}: {}", rel.display(), m.item);
+            all.push((fi, m));
+        }
+    }
+    for (i, (_, m)) in all.iter_mut().enumerate() {
+        m.id = i;
+    }
+    let started = Instant::now();
+    match run_suite(opts, root, Duration::from_secs(600))? {
+        RunEnd::Exit(0) => {}
+        RunEnd::Exit(code) => return Err(err("E_MUTATE_BASELINE", format!("`ker test {}` fails before any mutation (exit {code}); mutation testing needs a passing suite", root.display()))),
+        RunEnd::TimedOut => return Err(err("E_MUTATE_BASELINE", "the unmutated suite did not finish in 600 s")),
+    }
+    let baseline = started.elapsed();
+    let timeout = opts.timeout.unwrap_or_else(|| (baseline * 10).max(Duration::from_secs(5)));
+    let scratch_root = opts.scratch.clone().unwrap_or_else(std::env::temp_dir);
+    static PKG_RUNS: AtomicUsize = AtomicUsize::new(0);
+    let scratch = Scratch(scratch_root.join(format!("ker-mutate-pkg-{}-{}", std::process::id(), PKG_RUNS.fetch_add(1, Ordering::SeqCst))));
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<MutantResult>> = Mutex::new(Vec::new());
+    let failure: Mutex<Option<MutateError>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for worker in 0..opts.jobs.max(1) {
+            let (next, results, failure, all, files, scratch) = (&next, &results, &failure, &all, &files, &scratch.0);
+            s.spawn(move || {
+                let dir = scratch.join(format!("w{worker}"));
+                if let Err(e) = copy_package(root, &dir) {
+                    *failure.lock().unwrap() = Some(err("E_MUTATE_IO", format!("{}: {e}", dir.display())));
+                    return;
+                }
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((fi, m)) = all.get(i) else { break };
+                    if failure.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let (rel, src) = &files[*fi];
+                    let path = dir.join(rel);
+                    let judged = std::fs::write(&path, apply(src, m)).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", path.display()))).and_then(|_| match check_package(opts, &dir, timeout)? {
+                        RunEnd::Exit(0) => Ok(match run_suite(opts, &dir, timeout)? {
+                            RunEnd::Exit(0) => Outcome::Survived,
+                            RunEnd::Exit(code) => Outcome::Killed(code),
+                            RunEnd::TimedOut => Outcome::TimedOut,
+                        }),
+                        _ => Ok(Outcome::Unviable("the mutated package does not check".into())),
+                    });
+                    let restored = std::fs::write(&path, src);
+                    match (judged, restored) {
+                        (Ok(outcome), Ok(())) => results.lock().unwrap().push(MutantResult { mutant: m.clone(), outcome }),
+                        (Err(e), _) => {
+                            *failure.lock().unwrap() = Some(e);
+                            break;
+                        }
+                        (_, Err(e)) => {
+                            *failure.lock().unwrap() = Some(err("E_MUTATE_IO", format!("{}: {e}", path.display())));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = failure.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.mutant.id);
+    Ok(MutationReport { file: root.to_path_buf(), results, baseline, timeout })
+}
+
+/// Mutation-test `file` (a single-file Ker program with tests), or every
+/// module of a package when `file` is a package directory.
 pub fn run(file: &Path, opts: &MutateOptions) -> Result<MutationReport, MutateError> {
+    if file.is_dir() {
+        return run_package(file, opts);
+    }
     let src = std::fs::read_to_string(file).map_err(|e| err("E_MUTATE_IO", format!("{}: {e}", file.display())))?;
     let all = mutants(&src).map_err(|e| err("E_MUTATE_PARSE", e))?;
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "main.ker".into());
@@ -514,6 +660,8 @@ pub fn run_cli(ker: &Path, args: &[String], out: &mut dyn std::io::Write, errw: 
             "--json" => Ok(json = true),
             "--list" => Ok(list = true),
             "--timeout-ms" => num(a).map(|n| opts.timeout = Some(Duration::from_millis(n))),
+            "--timeout" => num(a).map(|n| opts.timeout = Some(Duration::from_secs(n))),
+            "--min-kill" => num(a).map(|n| min_rate = n.min(100) as f64 / 100.0),
             "--jobs" => num(a).map(|n| opts.jobs = n.max(1) as usize),
             "--seed" => num(a).map(|n| opts.seed = n),
             "--samples" => num(a).map(|n| opts.samples = Some(n.clamp(1, u32::MAX as u64) as u32)),
@@ -529,29 +677,36 @@ pub fn run_cli(ker: &Path, args: &[String], out: &mut dyn std::io::Write, errw: 
         }
     }
     let Some(file) = file else {
-        let _ = writeln!(errw, "usage: ker mutate FILE [--timeout-ms N] [--jobs N] [--seed N] [--samples N] [--min-kill-rate PCT] [--json] [--list]");
+        let _ = writeln!(errw, "usage: ker mutate FILE|PACKAGE_DIR [--timeout SECS | --timeout-ms N] [--jobs N] [--seed N] [--samples N] [--min-kill PCT] [--json] [--list]");
         return 2;
     };
     if list {
-        let src = match std::fs::read_to_string(&file) {
+        let sources = if file.is_dir() {
+            package_sources(&file).map_err(|e| e.to_string())
+        } else {
+            std::fs::read_to_string(&file).map(|s| vec![(file.clone(), s)]).map_err(|e| format!("error[E_MUTATE_IO]: {}: {e}", file.display()))
+        };
+        let sources = match sources {
             Ok(s) => s,
             Err(e) => {
-                let _ = writeln!(errw, "error[E_MUTATE_IO]: {}: {e}", file.display());
+                let _ = writeln!(errw, "{e}");
                 return 2;
             }
         };
-        return match mutants(&src) {
-            Ok(ms) => {
-                for m in ms {
-                    let _ = writeln!(out, "{}:{}:{}: #{} {}", file.display(), m.line, m.col, m.id, m.describe());
+        for (path, src) in sources {
+            match mutants(&src) {
+                Ok(ms) => {
+                    for m in ms {
+                        let _ = writeln!(out, "{}:{}:{}: #{} {}", path.display(), m.line, m.col, m.id, m.describe());
+                    }
                 }
-                0
+                Err(e) => {
+                    let _ = writeln!(errw, "error[E_MUTATE_PARSE]: {}: {e}", path.display());
+                    return 2;
+                }
             }
-            Err(e) => {
-                let _ = writeln!(errw, "error[E_MUTATE_PARSE]: {e}");
-                2
-            }
-        };
+        }
+        return 0;
     }
     match run(&file, &opts) {
         Ok(report) => {

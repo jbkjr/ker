@@ -772,6 +772,7 @@ fn gate_08_c_embedding_zero_copy_aligned_f64_arrays() {
         .arg(&t.0)
         .args([&driver, &check, &gen])
         .arg(rt.join("runtime_v2.c"))
+        .arg(rt.join("rt_collections.c"))
         .args(["-lm", "-lpthread", "-o"])
         .arg(&bin)
         .output()
@@ -1336,7 +1337,7 @@ fn run_c_host(t: &Temp, name: &str, gen: &Path, units: &[(&str, &str)]) -> (Stri
     for (file, src) in units {
         cmd.arg(t.file(file, src));
     }
-    let o = cmd.arg(gen).arg(rt.join("runtime_v2.c")).args(["-lm", "-lpthread", "-o"]).arg(&bin).output().unwrap();
+    let o = cmd.arg(gen).arg(rt.join("runtime_v2.c")).arg(rt.join("rt_collections.c")).args(["-lm", "-lpthread", "-o"]).arg(&bin).output().unwrap();
     assert!(o.status.success(), "{name}: cc failed:\n{}", text(&o.stderr));
     let run = sanitized(&mut Command::new(&bin)).output().unwrap();
     let (out, err) = (text(&run.stdout), text(&run.stderr));

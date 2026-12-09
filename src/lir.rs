@@ -843,6 +843,11 @@ pub enum RtOp {
     ArrayPushF64,
     ArrayPushI64,
     ArrayPushVal,
+    /// v0.6 `sort` / `array::sort` over `Array[Int]`: stable Timsort
+    /// (`kt_v6_array_sort`), in place when the array is unique.
+    ArraySortI64,
+    /// The same over `Array[Float]`, by the Law Zero total order.
+    ArraySortF64,
     ArrayConcatF64,
     ArrayConcatI64,
     ArrayConcatVal,
@@ -867,6 +872,39 @@ pub enum RtOp {
     StrEndsWith,
     StrContains,
     StrTrim,
+    /// `prim::codepoint_str`: the UTF-8 string of one scalar value (`""`
+    /// when the Int is not a Unicode scalar value).
+    StrFromCodepoint,
+    /// v0.6 `prim::panic(msg)`: traps (`panic: msg`).
+    Panic,
+    /// v0.6 `std::shared`: an RCU cell (`rt_rcu`) by handle; values are
+    /// copied in (borrowed) and out (owned).
+    SharedNew,
+    SharedRead,
+    SharedSwap,
+    /// v0.6 `prim::isolate_run(f)` (`f` a zero-argument closure as a
+    /// value): results `(ok: Bool, value: Val, category: String,
+    /// message: String)` from `kt_isolate_run`.
+    IsolateRun,
+    /// v0.6 `par_map(xs, f)` through `kt_par_map`: input array kind and
+    /// result array kind (0 = `I64`, 1 = `F64`, 2 = `Val`); `f` (a
+    /// one-argument closure as a value) is called on pool workers.
+    ParMap(u8, u8),
+    /// v0.6 host `Net` (blocking TCP, matching `NetTable` in src/host.rs):
+    /// the fallible ones result `(status: I32, value, error message, error
+    /// path)` with the `KT_IO_*` status codes; handles are process-wide.
+    NetListen,
+    NetConnect,
+    NetAccept,
+    NetRead,
+    NetWrite,
+    NetPort,
+    NetClose,
+    /// v0.6 host `std::process` `Process.spawn` (`kt_host_process_spawn`):
+    /// params `(program, args, env pairs, clear_env, has_cwd, cwd, stdin,
+    /// timeout_ms)`, results `(ran: Bool, status: I64, stdout, stderr,
+    /// code, message)`.
+    ProcessSpawn,
     StrSplit,
     StrJoin,
     StrCmp,
@@ -1123,6 +1161,8 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::ArraySetVal => rt_spec(vec![arr(O::ArrayVal, Ow), i, val_o], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_set_val($c, $0, $1, $2)"),
         RtOp::ArrayPushF64 => rt_spec(vec![arr(O::ArrayF64, Ow), f], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_push_f64($c, $0, $1)"),
         RtOp::ArrayPushI64 => rt_spec(vec![arr(O::ArrayI64, Ow), i], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_push_i64($c, $0, $1)"),
+        RtOp::ArraySortI64 => rt_spec(vec![arr(O::ArrayI64, Ow)], vec![arr(O::ArrayI64, Ow)], true, true, "kt_v6_array_sort($c, $0, NULL)"),
+        RtOp::ArraySortF64 => rt_spec(vec![arr(O::ArrayF64, Ow)], vec![arr(O::ArrayF64, Ow)], true, true, "kt_v6_array_sort($c, $0, NULL)"),
         RtOp::ArrayPushVal => rt_spec(vec![arr(O::ArrayVal, Ow), val_o], vec![arr(O::ArrayVal, Ow)], true, true, "kt_array_push_val($c, $0, $1)"),
         RtOp::ArrayConcatF64 => rt_spec(vec![arr(O::ArrayF64, Ow), arr(O::ArrayF64, Bw)], vec![arr(O::ArrayF64, Ow)], true, true, "kt_array_concat_f64($c, $0, $1)"),
         RtOp::ArrayConcatI64 => rt_spec(vec![arr(O::ArrayI64, Ow), arr(O::ArrayI64, Bw)], vec![arr(O::ArrayI64, Ow)], true, true, "kt_array_concat_i64($c, $0, $1)"),
@@ -1153,8 +1193,35 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::StrChars => rt_spec(vec![s_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_str_chars($c, $0)"),
         RtOp::StrStartsWith => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_starts_with($0, $1)"),
         RtOp::StrEndsWith => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_ends_with($0, $1)"),
-        RtOp::StrContains => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_contains($0, $1)"),
+        RtOp::StrContains => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_v6_str_contains($0, $1)"),
         RtOp::StrTrim => rt_spec(vec![s_b], vec![s_o], true, true, "kt_str_trim($c, $0)"),
+        RtOp::StrFromCodepoint => rt_spec(vec![i], vec![s_o], true, true, "kt_str_from_codepoint($c, $0)"),
+        RtOp::Panic => rt_spec(vec![s_b], vec![u], true, true, "kt_c6_panic($c, $0)"),
+        RtOp::SharedNew => rt_spec(vec![val_b], vec![i], true, true, "kt_c6_shared_new($c, $0)"),
+        RtOp::SharedRead => rt_spec(vec![i], vec![val_o], true, true, "kt_c6_shared_read($c, $0)"),
+        RtOp::SharedSwap => rt_spec(vec![i, val_b], vec![val_o], true, true, "kt_c6_shared_swap($c, $0, $1)"),
+        RtOp::IsolateRun => rt_spec(vec![val_b], vec![bl, val_o, s_o, s_o], true, true, ""),
+        RtOp::NetListen | RtOp::NetConnect => rt_spec(vec![s_b, i], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::NetAccept => rt_spec(vec![i], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::NetRead => rt_spec(vec![i, i], vec![i32t, s_o, s_o, s_o], true, false, ""),
+        RtOp::NetWrite => rt_spec(vec![i, s_b], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::NetPort => rt_spec(vec![i], vec![i], false, false, "kt_c6_net_port($0)"),
+        RtOp::NetClose => rt_spec(vec![i], vec![u], false, false, "(kt_c6_net_close($0), (uint8_t)0)"),
+        RtOp::ProcessSpawn => rt_spec(
+            vec![s_b, arr(O::ArrayVal, Bw), arr(O::ArrayVal, Bw), bl, bl, s_b, s_b, i],
+            vec![bl, i, s_o, s_o, s_o, s_o],
+            true,
+            false,
+            "",
+        ),
+        RtOp::ParMap(ik, ok) => {
+            let kind = |k: u8| match k {
+                0 => O::ArrayI64,
+                1 => O::ArrayF64,
+                _ => O::ArrayVal,
+            };
+            rt_spec(vec![arr(kind(ik), Bw), val_b], vec![arr(kind(ok), Ow)], true, true, "")
+        }
         RtOp::StrSplit => rt_spec(vec![s_b, s_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_str_split($c, $0, $1)"),
         RtOp::StrJoin => rt_spec(vec![arr(O::ArrayVal, Bw), s_b], vec![s_o], true, true, "kt_str_join($c, $0, $1)"),
         RtOp::StrCmp => rt_spec(vec![s_b, s_b], vec![i], false, false, "(int64_t)kt_str_cmp($0, $1)"),
@@ -1194,37 +1261,37 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
                 vec![o(T::Obj(O::Dict))],
                 true,
                 true,
-                &format!("kt_dict_new($c, $0, (uint32_t){}, (uint32_t){})", tag(k), tag(v)),
+                &format!("kt_c6_dict_new($c, $0, (uint32_t){}, (uint32_t){})", tag(k), tag(v)),
             )
         }
-        RtOp::DictPut => rt_spec(vec![o(T::Obj(O::Dict)), val_o, val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_put($c, $0, $1, $2)"),
+        RtOp::DictPut => rt_spec(vec![o(T::Obj(O::Dict)), val_o, val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_c6_dict_put($c, $0, $1, $2)"),
         RtOp::DictRemove => rt_spec(vec![o(T::Obj(O::Dict)), val_o], vec![o(T::Obj(O::Dict))], true, true, "kt_dict_remove_owned($c, $0, $1)"),
         RtOp::DictGet => rt_spec(vec![b(T::Obj(O::Dict)), val_b], vec![bl, val_o], false, false, ""),
-        RtOp::DictSize => rt_spec(vec![b(T::Obj(O::Dict))], vec![i], false, false, "(int64_t)kt_dict_size($0)"),
-        RtOp::DictEq => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_dict_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
-        RtOp::DictCmp => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![i], true, true, "(int64_t)kt_dict_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
-        RtOp::DictSameBindings => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_dict_same_bindings($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictSize => rt_spec(vec![b(T::Obj(O::Dict))], vec![i], false, false, "(int64_t)kt_c6_dict_size($0)"),
+        RtOp::DictEq => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_c6_dict_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictCmp => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![i], true, true, "(int64_t)kt_c6_dict_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::DictSameBindings => rt_spec(vec![b(T::Obj(O::Dict)), b(T::Obj(O::Dict))], vec![bl], true, true, "kt_c6_dict_same_bindings($c, $0, $1, kt_cmp_value_builtin, NULL)"),
         RtOp::DictKeys => rt_spec(vec![b(T::Obj(O::Dict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_dict_to_array($c, $0, 0)"),
         RtOp::DictValues => rt_spec(vec![b(T::Obj(O::Dict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_dict_to_array($c, $0, 1)"),
-        RtOp::SortedNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_new($c, $0)"),
-        RtOp::SortedPut => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o, val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_put($c, $0, $1, $2)"),
+        RtOp::SortedNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::SortedDict))], true, true, "kt_c6_sorted_new($c, $0)"),
+        RtOp::SortedPut => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o, val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_c6_sorted_put($c, $0, $1, $2)"),
         RtOp::SortedRemove => rt_spec(vec![o(T::Obj(O::SortedDict)), val_o], vec![o(T::Obj(O::SortedDict))], true, true, "kt_sorted_remove_owned($c, $0, $1)"),
         RtOp::SortedGet => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b], vec![bl, val_o], false, false, ""),
-        RtOp::SortedSize => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![i], false, false, "(int64_t)kt_sorted_size($0)"),
+        RtOp::SortedSize => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![i], false, false, "(int64_t)kt_c6_sorted_size($0)"),
         RtOp::SortedMin | RtOp::SortedMax => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![bl, val_o, val_o], false, false, ""),
-        RtOp::SortedEq => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![bl], true, true, "kt_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
-        RtOp::SortedCmp => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![i], true, true, "(int64_t)kt_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SortedEq => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![bl], true, true, "kt_c6_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SortedCmp => rt_spec(vec![b(T::Obj(O::SortedDict)), b(T::Obj(O::SortedDict))], vec![i], true, true, "(int64_t)kt_c6_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
         RtOp::SortedKeys => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 0)"),
         RtOp::SortedValues => rt_spec(vec![b(T::Obj(O::SortedDict))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 1)"),
         RtOp::SortedRangeKeys => rt_spec(vec![b(T::Obj(O::SortedDict)), val_b, val_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_range_keys($c, $0, $1, $2)"),
-        RtOp::SetNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::Set))], true, true, "kt_set_new($c, $0)"),
-        RtOp::SetInsert => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_set_insert($c, $0, $1)"),
+        RtOp::SetNew => rt_spec(vec![b(T::Obj(O::Ord))], vec![o(T::Obj(O::Set))], true, true, "kt_c6_set_new($c, $0)"),
+        RtOp::SetInsert => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_c6_set_insert($c, $0, $1)"),
         RtOp::SetRemove => rt_spec(vec![o(T::Obj(O::Set)), val_o], vec![o(T::Obj(O::Set))], true, true, "kt_sorted_remove_owned($c, $0, $1)"),
-        RtOp::SetContains => rt_spec(vec![b(T::Obj(O::Set)), val_b], vec![bl], false, false, "kt_set_contains($0, $1)"),
-        RtOp::SetSize => rt_spec(vec![b(T::Obj(O::Set))], vec![i], false, false, "(int64_t)kt_set_size($0)"),
+        RtOp::SetContains => rt_spec(vec![b(T::Obj(O::Set)), val_b], vec![bl], false, false, "kt_c6_set_contains($0, $1)"),
+        RtOp::SetSize => rt_spec(vec![b(T::Obj(O::Set))], vec![i], false, false, "(int64_t)kt_c6_sorted_size($0)"),
         RtOp::SetToArray => rt_spec(vec![b(T::Obj(O::Set))], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_to_array($c, $0, 0)"),
-        RtOp::SetEq => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![bl], true, true, "kt_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
-        RtOp::SetCmp => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![i], true, true, "(int64_t)kt_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SetEq => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![bl], true, true, "kt_c6_sorted_eq($c, $0, $1, kt_cmp_value_builtin, NULL)"),
+        RtOp::SetCmp => rt_spec(vec![b(T::Obj(O::Set)), b(T::Obj(O::Set))], vec![i], true, true, "(int64_t)kt_c6_sorted_cmp($c, $0, $1, kt_cmp_value_builtin, NULL)"),
         RtOp::SetMin | RtOp::SetMax => rt_spec(vec![b(T::Obj(O::Set))], vec![bl, val_o, val_o], false, false, ""),
         RtOp::SetRangeKeys => rt_spec(vec![b(T::Obj(O::Set)), val_b, val_b], vec![arr(O::ArrayVal, Ow)], true, true, "kt_sorted_range_keys($c, $0, $1, $2)"),
         RtOp::HostPrint => rt_spec(vec![s_b], vec![u], false, false, "(kt_host_print($0), (uint8_t)0)"),

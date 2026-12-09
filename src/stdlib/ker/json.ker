@@ -7,11 +7,9 @@
 /// and `decode_checked` runs an opaque type's invariant on the decoded
 /// value, so decoding can never forge a value its constructor refuses.
 ///
-/// Until Ker has a char-from-code builtin, this pure-Ker codec decodes
-/// `\uXXXX` escapes only for printable ASCII, tab, newline and carriage
-/// return (others are `E_JSON_UNSUPPORTED_ESCAPE`), and formats a string
-/// holding any other control character as an error; the host codec
-/// (`std::json` in Rust) handles all of Unicode.
+/// Every `\uXXXX` escape decodes to its Unicode scalar value (a UTF-16
+/// surrogate pair to one supplementary character; an unpaired surrogate is
+/// `E_JSON_SURROGATE`), via `str::from_codepoint`.
 pub type Json = JNull | JBool(Bool) | JInt(Int) | JFloat(Float) | JStr(String) | JArr(Array[Json]) | JObj(Array[(String, Json)])
 
 pub struct JsonError { code: String, pos: Int, message: String }
@@ -42,6 +40,25 @@ fn hex_value(c: String) -> Int {
     if digits[k] == c or upper[k] == c { v = k }
   }
   v
+}
+
+/// The value of four hex digits at `cs[i..i + 4]`, or -1.
+fn hex4(cs: Array[String], i: Int) -> Int {
+  var v = 0
+  var k = 0
+  while k < 4 {
+    let h = hex_value(at(cs, i + k))
+    if h < 0 or v < 0 { v = -1 } else { v = v * 16 + h }
+    k += 1
+  }
+  v
+}
+
+fn push_codepoint(out: Array[String], v: Int) -> Array[String] {
+  match str::from_codepoint(v) {
+    Some(c) => push(out, c),
+    None => out,
+  }
 }
 
 fn printable_ascii() -> Array[String] {
@@ -80,30 +97,28 @@ fn parse_string(cs: Array[String], start: Int) -> Result[(String, Int), JsonErro
       } else if e == "t" {
         out = push(out, "\t")
       } else if e == "u" {
-        var v = 0
-        var ok = true
-        var k = 0
-        while k < 4 {
-          let h = hex_value(at(cs, i + k))
-          if h < 0 { ok = false } else { v = v * 16 + h }
-          k += 1
-        }
+        let v = hex4(cs, i)
         i += 4
-        if not ok {
+        if v < 0 {
           result = Some(Err(jerr("E_JSON_SYNTAX", i - 4, "bad \\u escape")))
-        } else if v >= 32 and v <= 126 {
-          out = push(out, printable_ascii()[v - 32])
-        } else if v == 10 {
-          out = push(out, "\n")
-        } else if v == 13 {
-          out = push(out, "\r")
-        } else if v == 9 {
-          out = push(out, "\t")
+        } else if v >= 55296 and v <= 56319 {
+          // A high surrogate must be followed by `\u` and a low surrogate.
+          let lo = if at(cs, i) == "\\" and at(cs, i + 1) == "u" { hex4(cs, i + 2) } else { -1 }
+          if lo >= 56320 and lo <= 57343 {
+            i += 6
+            out = push_codepoint(out, 65536 + (v - 55296) * 1024 + (lo - 56320))
+          } else {
+            result = Some(Err(jerr("E_JSON_SURROGATE", i - 6, "unpaired high surrogate in \\u escape")))
+          }
+        } else if v >= 56320 and v <= 57343 {
+          result = Some(Err(jerr("E_JSON_SURROGATE", i - 6, "unpaired low surrogate in \\u escape")))
         } else {
-          result = Some(Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", i - 6, "this \\u escape needs the host JSON codec")))
+          out = push_codepoint(out, v)
         }
-      } else if e == "b" or e == "f" {
-        result = Some(Err(jerr("E_JSON_UNSUPPORTED_ESCAPE", i - 2, "control-character escapes need the host JSON codec")))
+      } else if e == "b" {
+        out = push_codepoint(out, 8)
+      } else if e == "f" {
+        out = push_codepoint(out, 12)
       } else {
         result = Some(Err(jerr("E_JSON_SYNTAX", i - 2, "invalid escape")))
       }
@@ -298,6 +313,18 @@ pub fn parse(text: String) -> Result[Json, JsonError] {
   }
 }
 
+/// `\u00XX` for a control character (below U+0020).
+fn control_escape(c: String) -> String {
+  let digits = str::chars("0123456789abcdef")
+  var out = ""
+  var k = 0
+  while k < 32 {
+    if str::from_codepoint(k) == Some(c) { out = "\\u00{digits[int::quot(k, 16)]}{digits[int::rem(k, 16)]}" }
+    k += 1
+  }
+  out
+}
+
 fn escape(s: String) -> Result[String, JsonError] {
   var parts = ["\""]
   var bad = false
@@ -313,7 +340,8 @@ fn escape(s: String) -> Result[String, JsonError] {
     } else if c == "\t" {
       parts = push(parts, "\\t")
     } else if c < " " {
-      bad = true
+      let e = control_escape(c)
+      if e == "" { bad = true } else { parts = push(parts, e) }
     } else {
       parts = push(parts, c)
     }
@@ -547,8 +575,12 @@ fn round(s: String) -> String {
 test "json parse and format" {
   let ok = round(" {{\"a\": [1, -2.5e3, true, null, \"x\\u0041\\n\"], \"b\": {{}}}} ") == "{{\"a\":[1,-2500.0,true,null,\"xA\\n\"],\"b\":{{}}}}"
   assert ok
-  let ok2 = round("9223372036854775807") == "9223372036854775807" and round("\"caf\\u00e9\"") == "<E_JSON_UNSUPPORTED_ESCAPE@4>"
+  let ok2 = round("9223372036854775807") == "9223372036854775807" and round("\"caf\\u00e9\"") == "\"café\""
   assert ok2
+  let ok_pair = round("\"\\ud83d\\ude00!\"") == "\"😀!\"" and round("\"\\u20AC\"") == "\"€\"" and round("\"\\b\\f\\u0001\"") == "\"\\u0008\\u000c\\u0001\""
+  assert ok_pair
+  let ok_bad = round("\"\\ud83d\"") == "<E_JSON_SURROGATE@1>" and round("\"\\ude00\"") == "<E_JSON_SURROGATE@1>" and round("\"\\u12g4\"") == "<E_JSON_SYNTAX@3>"
+  assert ok_bad
   let ok3 = round("\"é😀\"") == "\"é😀\"" and round("[]") == "[]" and round("0.5") == "0.5"
   assert ok3
 }

@@ -119,7 +119,9 @@ impl<'r> Lowerer<'r> {
             }
         }
         for d in &r.defs {
-            if d.is_std {
+            // The prelude's and the embedded `std::*` modules' own tests are
+            // the library's, not the program's.
+            if d.is_std || r.modules[d.module].path.first().is_some_and(|s| s == crate::resolve::STD_MODULE) {
                 continue;
             }
             match (&d.kind, &r.item(d.id).kind) {

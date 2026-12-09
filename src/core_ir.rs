@@ -838,6 +838,19 @@ pub enum BuiltinOp {
     StrContains,
     /// `str::trim(s)`: without leading/trailing Unicode whitespace.
     StrTrim,
+    /// `prim::codepoint_str(n)`: the one-character string of Unicode scalar
+    /// value `n`, or `""` when `n` is not one (behind `str::from_codepoint`).
+    StrFromCodepoint,
+    /// `prim::panic(msg)`: a trap of category `panic` (v0.6).
+    Panic,
+    /// `prim::isolate_run(f)`: `f()` under a trap boundary, a trap becoming
+    /// `Err((category, message))` (v0.6, behind `isolate::run`).
+    IsolateRun,
+    /// `prim::shared_new(v)` / `shared_read(h)` / `shared_swap(h, v)`: the
+    /// RCU cell behind `std::shared` (v0.6).
+    SharedNew,
+    SharedRead,
+    SharedSwap,
     /// `str::split(s, sep)`: Python `s.split(sep)`; traps on an empty `sep`.
     StrSplit,
     /// `str::join(xs, sep)`.
@@ -873,7 +886,8 @@ impl BuiltinOp {
         match self {
             Num(op, _) => op.arity(),
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
-            StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | ParseInt | ParseFloat => 1,
+            StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
+            Panic | IsolateRun | SharedNew | SharedRead => 1,
             Approx | StrSlice | ArraySet => 3,
             _ => 2,
         }

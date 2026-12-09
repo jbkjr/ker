@@ -9247,6 +9247,7 @@ mod tests {
             .arg(&rt_dir)
             .arg(&gen_obj)
             .arg(rt_dir.join("runtime_v2.c"))
+            .arg(rt_dir.join("rt_collections.c"))
             .arg("-o")
             .arg(&bin)
             .output()
@@ -11623,7 +11624,8 @@ mod tests {
             .arg("-I")
             .arg(&dir)
             .arg(&gen_o)
-            .arg(rt.join("runtime_v2.c"));
+            .arg(rt.join("runtime_v2.c"))
+            .arg(rt.join("rt_collections.c"));
         for (fname, src) in extra {
             let p = dir.join(fname);
             std::fs::write(&p, src).expect("write extra file");
@@ -12304,6 +12306,7 @@ int main(void) {
             .arg(&rt_dir)
             .arg(&gen_c)
             .arg(rt_dir.join("runtime_v2.c"))
+            .arg(rt_dir.join("rt_collections.c"))
             .arg("-o")
             .arg(&lib)
             .output()

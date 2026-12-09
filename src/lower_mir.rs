@@ -1392,7 +1392,7 @@ impl<'a> Refine<'a> {
             B::FloorMod | B::StrByteLen | B::StrCharLen => IrType::Int,
             B::FloatAdd | B::FloatSub | B::FloatMul | B::FloatDiv | B::FloatNeg | B::Sqrt | B::Exp | B::Log | B::ToFloat | B::Dot => IrType::Float,
             B::Approx | B::Compare(_) | B::StrStartsWith | B::StrEndsWith | B::StrContains => IrType::Bool,
-            B::Show | B::StrConcat | B::StrSlice | B::FormatSpec | B::StrTrim | B::StrJoin => IrType::String,
+            B::Show | B::StrConcat | B::StrSlice | B::FormatSpec | B::StrTrim | B::StrFromCodepoint | B::StrJoin => IrType::String,
             B::StrChars | B::StrSplit => IrType::Array(Box::new(IrType::String)),
             B::Range => IrType::Array(Box::new(IrType::Int)),
             B::Scale => IrType::Array(Box::new(IrType::Float)),
@@ -1580,7 +1580,7 @@ impl<'p> Lx<'p> {
             self.reach[f.index()] = true;
             // A runtime-collection primitive gets a runtime body: what its
             // prelude body calls is not needed.
-            if self.coll_prim(f).is_some() {
+            if self.coll_prim(f).is_some() || self.sort_prim(f).is_some() || self.par_map_prim(f) {
                 continue;
             }
             each_fn_ref(&p.functions[f.index()].body, &mut |g| work.push(g));
@@ -2489,9 +2489,16 @@ impl<'p> Lx<'p> {
             params.push(ml);
             sc.bind(*l, ml, t.clone());
         }
-        let prim_body = match self.coll_prim(f) {
-            Some((op, c)) => self.coll_body(&sc, f, &op, &c, &params)?,
-            None => None,
+        let prim_body = match (self.coll_prim(f), self.sort_prim(f)) {
+            (Some((op, c)), _) => self.coll_body(&sc, f, &op, &c, &params)?,
+            (None, Some(op)) => {
+                let sp = sc.sp;
+                let at = self.tyx(&sc, &sig.ret)?;
+                let xs = self.var(params[0], at, sp);
+                Some(self.rt(op, at, vec![xs], sp))
+            }
+            (None, None) if self.par_map_prim(f) => Some(self.par_map_body(&sc, f, &params)?),
+            (None, None) => None,
         };
         let body = match prim_body {
             Some(b) => b,
@@ -3428,6 +3435,17 @@ impl<'p> Lx<'p> {
                     // perform reaches the host: call the runtime directly.
                     return self.host_fs_perform(sc, effect, op, args);
                 }
+                if ed.host && ed.name == "Net" && !self.handled_effects.contains(&(effect.index() as u32)) {
+                    return self.host_net_perform(sc, effect, op, args);
+                }
+                if ed.host && ed.name == "Process" && !self.handled_effects.contains(&(effect.index() as u32)) {
+                    let (pts, _) = self.op_types(effect, &[], op);
+                    let mut es = Vec::with_capacity(args.len());
+                    for (a, t) in args.iter().zip(&pts) {
+                        es.push(self.atom_as(sc, a, t)?);
+                    }
+                    return self.host_process_call(sc, effect, op, es);
+                }
                 self.effect(effect, effect_args).map_err(|m| self.uns(sc, m))?
             }
         };
@@ -3531,6 +3549,131 @@ impl<'p> Lx<'p> {
         Ok((self.mk(rt, M::Match(call, vec![(Pattern::Tuple(pats), body)]), sp), res_ty))
     }
 
+    /// A host `Net` operation that no handler in the program can reach, as
+    /// a direct runtime call.
+    fn host_net_perform(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, args: &[Atom]) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let (pts, _) = self.op_types(eff, &[], op);
+        let mut lets = Vec::new();
+        let mut ls = Vec::with_capacity(args.len());
+        for (a, t) in args.iter().zip(&pts) {
+            let e = self.atom_as(sc, a, t)?;
+            let (l, _) = self.tmp(&mut lets, e);
+            ls.push(l);
+        }
+        let (m, res_ty) = self.host_net_call(sc, eff, op, &ls)?;
+        Ok((self.wrap_lets(lets, m, sp), res_ty))
+    }
+
+    /// The runtime call behind host `Net` operation `op` on the argument
+    /// locals `args` (as `NetTable` in src/host.rs): the fallible operations
+    /// build their `Result[_, IoError]` from the runtime's status, value,
+    /// message and error path.
+    fn host_net_call(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, args: &[Local]) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let od = &self.p.effects[eff.index()].ops[op as usize];
+        let name = od.name.clone();
+        let res_ty = od.ret.clone();
+        let strt = self.t_prim("String");
+        let it = self.t_prim("Int");
+        let (rop, string_args): (RtOp, &[bool]) = match name.as_str() {
+            "net_listen" => (RtOp::NetListen, &[true, false]),
+            "net_connect" => (RtOp::NetConnect, &[true, false]),
+            "net_accept" => (RtOp::NetAccept, &[false]),
+            "net_read" => (RtOp::NetRead, &[false, false]),
+            "net_write" => (RtOp::NetWrite, &[false, true]),
+            "net_port" => (RtOp::NetPort, &[false]),
+            "net_close" => (RtOp::NetClose, &[false]),
+            other => return Err(self.uns(sc, format!("native code has no host `Net.{other}`"))),
+        };
+        if args.len() != string_args.len() {
+            return Err(self.internal(sc.src, sc.span, "native lowering: bad `Net` operation arity"));
+        }
+        let mut rargs = Vec::with_capacity(args.len());
+        for (l, s) in args.iter().zip(string_args) {
+            rargs.push(self.var(*l, if *s { strt } else { it }, sp));
+        }
+        match rop {
+            RtOp::NetPort => return Ok((self.rt(rop, it, rargs, sp), res_ty)),
+            RtOp::NetClose => {
+                let ut = self.t_prim("Unit");
+                return Ok((self.rt(rop, ut, rargs, sp), res_ty));
+            }
+            _ => {}
+        }
+        let st_t = self.t_prim("I32");
+        let vt = if rop == RtOp::NetRead { strt } else { it };
+        let (st, v, err, path) = (self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local());
+        let tt = self.intern(Ty::Tuple(vec![st_t, vt, strt, strt]));
+        let call = self.rt(rop, tt, rargs, sp);
+        let okv = self.var(v, vt, sp);
+        let body = self.io_result(sc, &res_ty, st, okv, err, path, false)?;
+        let rt = self.ety(body);
+        let pat = Pattern::Tuple(vec![Pattern::Bind(st), Pattern::Bind(v), Pattern::Bind(err), Pattern::Bind(path)]);
+        Ok((self.mk(rt, M::Match(call, vec![(pat, body)]), sp), res_ty))
+    }
+
+    /// The host's `std::process` `Process.spawn(spec, timeout_ms)` as a
+    /// runtime call (`kt_host_process_spawn`): the `ProcessSpec` fields
+    /// (`program`, `args`, `env`, `clear_env`, `cwd`, `stdin`) are projected
+    /// here, the runtime reads the `env` pairs, and the reply becomes the
+    /// `Result[ProcessOutput, ProcessError]`.
+    fn host_process_call(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, args: Vec<E>) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let od = &self.p.effects[eff.index()].ops[op as usize];
+        let (name, res_ty) = (od.name.clone(), od.ret.clone());
+        let (pts, _) = self.op_types(eff, &[], op);
+        let spec_ty = pts.first().cloned().unwrap_or(IrType::Erased);
+        let fields = if matches!(spec_ty, IrType::Adt(..)) { self.ctor_fields(&spec_ty, 0) } else { vec![] };
+        let IrType::Adt(_, rtargs) = &res_ty else { return Err(self.uns(sc, format!("native code has no host `Process.{name}`"))) };
+        let (Some(out_ty), Some(err_ty)) = (rtargs.first().cloned(), rtargs.get(1).cloned()) else {
+            return Err(self.uns(sc, format!("native code has no host `Process.{name}`")));
+        };
+        if name != "spawn" || args.len() != 2 || fields.len() != 6 {
+            return Err(self.uns(sc, format!("native code has no host `Process.{name}`")));
+        }
+        let (bt, it, strt) = (self.t_prim("Bool"), self.t_prim("Int"), self.t_prim("String"));
+        let mut lets = Vec::new();
+        let mut ai = args.into_iter();
+        let (spec_e, timeout_e) = (ai.next().unwrap(), ai.next().unwrap());
+        let (sl, stt) = self.tmp(&mut lets, spec_e);
+        let mut fe = Vec::with_capacity(6);
+        for (fi, ft) in fields.iter().enumerate() {
+            let ftt = self.tyx(sc, ft)?;
+            let sv = self.var(sl, stt, sp);
+            fe.push(self.mk(ftt, M::Field(sv, fi as u32), sp));
+        }
+        // `cwd: Option[String]` as (given?, directory).
+        let (cl, ctt) = self.tmp(&mut lets, fe[4]);
+        let some = self.ctor_sym(&fields[4], 1).map_err(|m| self.uns(sc, m))?;
+        let (tv, fv) = (self.lit(Literal::Bool(true), sp), self.lit(Literal::Bool(false), sp));
+        let cv = self.var(cl, ctt, sp);
+        let has_cwd = self.mk(bt, M::Match(cv, vec![(Pattern::Construct(some.clone(), vec![Pattern::Wild]), tv), (Pattern::Wild, fv)]), sp);
+        let d = self.fresh_local();
+        let (cv2, dv, empty) = (self.var(cl, ctt, sp), self.var(d, strt, sp), self.str_lit("", sp));
+        let dir = self.mk(strt, M::Match(cv2, vec![(Pattern::Construct(some, vec![Pattern::Bind(d)]), dv), (Pattern::Wild, empty)]), sp);
+        let rargs = vec![fe[0], fe[1], fe[2], fe[3], has_cwd, dir, fe[5], timeout_e];
+        let tt = self.intern(Ty::Tuple(vec![bt, it, strt, strt, strt, strt]));
+        let call = self.rt(RtOp::ProcessSpawn, tt, rargs, sp);
+        let ls: Vec<Local> = (0..6).map(|_| self.fresh_local()).collect();
+        let (rmt, omt, emt) = (self.tyx(sc, &res_ty)?, self.tyx(sc, &out_ty)?, self.tyx(sc, &err_ty)?);
+        let okc = self.ctor_sym(&res_ty, 0).map_err(|m| self.uns(sc, m))?;
+        let errc = self.ctor_sym(&res_ty, 1).map_err(|m| self.uns(sc, m))?;
+        let outc = self.ctor_sym(&out_ty, 0).map_err(|m| self.uns(sc, m))?;
+        let pec = self.ctor_sym(&err_ty, 0).map_err(|m| self.uns(sc, m))?;
+        let (st, so, se) = (self.var(ls[1], it, sp), self.var(ls[2], strt, sp), self.var(ls[3], strt, sp));
+        let outv = self.mk(omt, M::Construct(outc, vec![st, so, se]), sp);
+        let okv = self.mk(rmt, M::Construct(okc, vec![outv]), sp);
+        let (cd, ms) = (self.var(ls[4], strt, sp), self.var(ls[5], strt, sp));
+        let pev = self.mk(emt, M::Construct(pec, vec![cd, ms]), sp);
+        let errv = self.mk(rmt, M::Construct(errc, vec![pev]), sp);
+        let ran = self.var(ls[0], bt, sp);
+        let body = self.if_(ran, okv, errv, sp);
+        let pat = Pattern::Tuple(ls.into_iter().map(Pattern::Bind).collect());
+        let m = self.mk(rmt, M::Match(call, vec![(pat, body)]), sp);
+        Ok((self.wrap_lets(lets, m, sp), res_ty))
+    }
+
     /// `main`'s body under the host's file effects. When the program handles
     /// `ReadFS` / `WriteFS` itself somewhere, a perform may or may not reach
     /// such a handler, so the host's implementation becomes an outermost
@@ -3539,9 +3682,11 @@ impl<'p> Lx<'p> {
         let sp = sc.sp;
         let p = self.p;
         for (ei, ed) in p.effects.iter().enumerate() {
+            // `Net` and `Process` get a clause for every operation (v0.6).
             let fs_op = match ed.name.as_str() {
-                "ReadFS" => "read_file",
-                "WriteFS" => "write_file",
+                "ReadFS" => Some("read_file"),
+                "WriteFS" => Some("write_file"),
+                "Net" | "Process" => None,
                 _ => continue,
             };
             if !ed.host || !self.handled_effects.contains(&(ei as u32)) {
@@ -3551,11 +3696,28 @@ impl<'p> Lx<'p> {
             let (esym, ops) = self.effect(eff, &[]).map_err(|m| self.uns(sc, m))?;
             let mut clauses = Vec::new();
             for (oi, o) in ed.ops.iter().enumerate() {
-                if o.name != fs_op {
+                if fs_op.is_some_and(|f| o.name != f) {
                     continue;
                 }
                 let (pts, _) = self.op_types(eff, &[], oi as u32);
                 let args: Vec<Local> = pts.iter().map(|_| self.fresh_local()).collect();
+                if fs_op.is_none() {
+                    let (call, _) = if ed.name == "Net" {
+                        self.host_net_call(sc, eff, oi as u32, &args)?
+                    } else {
+                        let mut es = Vec::with_capacity(args.len());
+                        for (l, t) in args.iter().zip(&pts) {
+                            let mt = self.tyx(sc, t)?;
+                            es.push(self.var(*l, mt, sp));
+                        }
+                        self.host_process_call(sc, eff, oi as u32, es)?
+                    };
+                    let k = self.fresh_local();
+                    let rt = self.tyx(sc, ret)?;
+                    let resume = self.mk(rt, M::Resume(k, call, None), sp);
+                    clauses.push(Clause { op: ops[oi].clone(), args, k: Some(k), shape: ResumeKind::Tail, body: resume });
+                    continue;
+                }
                 let content = match (args.get(1), pts.get(1)) {
                     (Some(c), Some(ct)) => {
                         let mt = self.tyx(sc, ct)?;
@@ -4131,6 +4293,10 @@ impl<'p> Lx<'p> {
                 let x = a!(0, IrType::String);
                 (self.rt(RtOp::StrTrim, strt, vec![x], sp), IrType::String)
             }
+            B::StrFromCodepoint => {
+                let x = a!(0, IrType::Int);
+                (self.rt(RtOp::StrFromCodepoint, strt, vec![x], sp), IrType::String)
+            }
             B::StrSplit => {
                 let (x, y) = (a!(0, IrType::String), a!(1, IrType::String));
                 let t = IrType::Array(Box::new(IrType::String));
@@ -4141,6 +4307,56 @@ impl<'p> Lx<'p> {
                 let t = IrType::Array(Box::new(IrType::String));
                 let (x, y) = (a!(0, t), a!(1, IrType::String));
                 (self.rt(RtOp::StrJoin, strt, vec![x, y], sp), IrType::String)
+            }
+            B::Panic => {
+                let x = a!(0, IrType::String);
+                let ut = self.t_prim("Unit");
+                (self.rt(RtOp::Panic, ut, vec![x], sp), IrType::Unit)
+            }
+            B::SharedNew => {
+                let (e, t) = vals[0].clone();
+                let x = self.boxv(sc, e, &t)?;
+                let it = self.t_prim("Int");
+                (self.rt(RtOp::SharedNew, it, vec![x], sp), IrType::Int)
+            }
+            B::SharedRead | B::SharedSwap => {
+                let h = a!(0, IrType::Int);
+                let mut args = vec![h];
+                if op == B::SharedSwap {
+                    let (e, t) = vals[1].clone();
+                    args.push(self.boxv(sc, e, &t)?);
+                }
+                let vt = self.t_value();
+                let o = if op == B::SharedRead { RtOp::SharedRead } else { RtOp::SharedSwap };
+                let r = self.rt(o, vt, args, sp);
+                (self.unbox(sc, r, vty)?, vty.clone())
+            }
+            B::IsolateRun => {
+                // `f` as a value: the runtime calls it in a fresh context
+                // through the zero-argument closure trampoline.
+                let (f, ft) = vals[0].clone();
+                let IrType::Adt(_, targs) = vty else { return Err(self.uns(sc, "isolate::run: unexpected result type")) };
+                let elt = targs.first().cloned().unwrap_or(IrType::Unit);
+                let fv = self.boxv(sc, f, &ft)?;
+                let vt = self.t_value();
+                let bt2 = self.t_prim("Bool");
+                let tt = self.intern(Ty::Tuple(vec![bt2, vt, strt, strt]));
+                let call = self.rt(RtOp::IsolateRun, tt, vec![fv], sp);
+                let rmt = self.tyx(sc, vty)?;
+                let ok = self.ctor_sym(vty, 0).map_err(|m| self.uns(sc, m))?;
+                let err = self.ctor_sym(vty, 1).map_err(|m| self.uns(sc, m))?;
+                let (b, v, c, m) = (self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local());
+                let vv = self.var(v, vt, sp);
+                let x = self.unbox(sc, vv, &elt)?;
+                let okv = self.mk(rmt, M::Construct(ok, vec![x]), sp);
+                let pt = self.intern(Ty::Tuple(vec![strt, strt]));
+                let (cv, mv2) = (self.var(c, strt, sp), self.var(m, strt, sp));
+                let pair = self.prim("tuple", pt, vec![cv, mv2], sp);
+                let errv = self.mk(rmt, M::Construct(err, vec![pair]), sp);
+                let bv = self.var(b, bt2, sp);
+                let body = self.if_(bv, okv, errv, sp);
+                let pat = Pattern::Tuple(vec![Pattern::Bind(b), Pattern::Bind(v), Pattern::Bind(c), Pattern::Bind(m)]);
+                (self.mk(rmt, M::Match(call, vec![(pat, body)]), sp), vty.clone())
             }
             B::ParseInt => {
                 let x = a!(0, IrType::String);
@@ -5080,6 +5296,70 @@ impl<'p> Lx<'p> {
             args.push(Arg::Type(self.ty(&c.val)?));
         }
         Ok(self.intern(Ty::App(prim_sym(name), args)))
+    }
+
+    /// v0.6: the prelude's `sort` / `array::sort` at `Array[Int]` or
+    /// `Array[Float]` is the runtime's stable Timsort (`kt_v6_array_sort`)
+    /// instead of the prelude merge sort. Both are stable sorts by the same
+    /// total order (Law Zero for `Float`), so the results are identical.
+    fn sort_prim(&self, f: FnId) -> Option<RtOp> {
+        let func = &self.p.functions[f.index()];
+        if !func.captures.is_empty()
+            || self.p.sources.get(func.source as usize).map(String::as_str) != Some(crate::driver::PRELUDE_NAME)
+        {
+            return None;
+        }
+        let base = func.name.split('<').next()?;
+        if base != "sort" && base != "array::sort" {
+            return None;
+        }
+        let s = &self.sigs[f.index()];
+        if s.params.len() != 1 {
+            return None;
+        }
+        match &s.params[0] {
+            IrType::Array(el) => match **el {
+                IrType::Int => Some(RtOp::ArraySortI64),
+                IrType::Float => Some(RtOp::ArraySortF64),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// v0.6: the prelude's `par_map(xs, f)`, which native code runs on the
+    /// runtime's work-stealing pool (`kt_par_map`) instead of `map`.
+    fn par_map_prim(&self, f: FnId) -> bool {
+        let func = &self.p.functions[f.index()];
+        func.captures.is_empty()
+            && func.name.split('<').next() == Some("par_map")
+            && self.p.sources.get(func.source as usize).map(String::as_str) == Some(crate::driver::PRELUDE_NAME)
+            && self.sigs[f.index()].params.len() == 2
+    }
+
+    /// `par_map`'s runtime body: `kt_par_map` over the input array with the
+    /// closure as a value (called through the one-argument closure
+    /// trampoline on each worker); results collected in input order.
+    fn par_map_body(&mut self, sc: &Scope, f: FnId, params: &[Local]) -> R<E> {
+        let sp = sc.sp;
+        let sig = self.sigs[f.index()].clone();
+        let (xt, ft, rt) = (sig.params[0].clone(), sig.params[1].clone(), sig.ret.clone());
+        let (IrType::Array(a), IrType::Array(b)) = (&xt, &rt) else {
+            return Err(self.uns(sc, "par_map: unexpected signature"));
+        };
+        let code = |k: ArrKind| match k {
+            ArrKind::I64 => 0u8,
+            ArrKind::F64 => 1,
+            ArrKind::Val => 2,
+        };
+        let (ik, ok) = (code(self.arr_kind(a)), code(self.arr_kind(b)));
+        let xmt = self.tyx(sc, &xt)?;
+        let fmt = self.tyx(sc, &ft)?;
+        let rmt = self.tyx(sc, &rt)?;
+        let xs = self.var(params[0], xmt, sp);
+        let fv0 = self.var(params[1], fmt, sp);
+        let fv = self.boxv(sc, fv0, &ft)?;
+        Ok(self.rt(RtOp::ParMap(ik, ok), rmt, vec![xs, fv], sp))
     }
 
     /// The prelude primitive `f` implements over a runtime collection: the

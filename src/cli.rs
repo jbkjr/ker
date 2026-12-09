@@ -24,16 +24,17 @@ use crate::lower;
 use crate::native::{self, NativeError, NativeOptions};
 use crate::span::{SourceId, Span};
 use crate::tools;
+use crate::trace::{EffectKind, RecordingHost, ReplayHost, Trace, TracePolicy};
 
 #[path = "cli_v04.rs"]
 mod v04;
 
-/// The toolchain version `ker --version` reports (the v0.4 language and
+/// The toolchain version `ker --version` reports (the v0.6 language and
 /// tools; the crate version in `Cargo.toml` is unchanged). It equals
 /// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
 macro_rules! ker_version {
     () => {
-        "0.4.0"
+        "0.6.0"
     };
 }
 
@@ -61,6 +62,9 @@ tools:\n\
   doc [--format md|html] [--out DIR] PATH\n\
                                render `///` documentation of a file or package\n\
   doc --test [--json] PATH     run fenced ```ker examples (in doc comments or a .md file)\n\
+  mutate [--json] [--min-kill PCT] [--timeout SECS] FILE|PACKAGE_DIR\n\
+                               mutation testing: mutate operators, literals and branches,\n\
+                               rerun the tests, report the kill rate and every survivor\n\
   lsp (alias: kerd)            the language server on stdin/stdout (LSP, JSON-RPC)\n\
 \n\
 commands:\n\
@@ -70,6 +74,11 @@ commands:\n\
                                unsupported features unless --allow-eval-fallback is passed;\n\
                                --native-only, --no-reuse, --asan and --opt <0-3> imply --native;\n\
                                --stats works on both\n\
+  run --record PATH [--trace-mask EFFECT,...] FILE | run --replay PATH FILE\n\
+                               record every host effect of an evaluator run (stdout, stderr,\n\
+                               stdin, files, clock, randomness, network, processes) to a\n\
+                               digest-sealed NDJSON trace, or rerun from a trace with no host\n\
+                               access; masked effects stay live and are never recorded\n\
   test [--seed N] [--samples N] [--filter TEXT [--exact]] [--contracts=default|verify-proved] [--json] FILE\n\
                                run every `test`, unit and property (seeded, shrinking, replayable);\n\
                                refuses programs with unfilled `?hole`s;\n\
@@ -185,6 +194,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return 2;
     };
     let rest = &args[1..];
+    if cmd == "mutate" {
+        // v0.6: mutation testing parses its own options (`ker mutate --help`
+        // prints its usage line).
+        if rest.iter().any(|a| a == "--help" || a == "-h") {
+            let _ = writeln!(out, "usage: ker mutate FILE|PACKAGE_DIR [--timeout SECS | --timeout-ms N] [--jobs N] [--seed N] [--samples N] [--min-kill PCT] [--json] [--list]");
+            return 0;
+        }
+        let ker = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ker"));
+        return crate::mutate::run_cli(&ker, rest, out, err);
+    }
     let spec: (&[&str], &[&str]) = match cmd.as_str() {
         "check" => (&["--json", "--release", "--strict", "--perf"], &["--contracts", "--target-dir"]),
         "hash" | "audit" | "query" | "graph" | "iface" => (&["--json"], &["--target-dir"]),
@@ -193,7 +212,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         "new" => (&["--lib"], &[]),
         "init" => (&["--lib"], &["--name"]),
         "doc" => (&["--test", "--json"], &["--out", "--format"]),
-        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir"]),
+        "run" => (&["--eval", "--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--stats", "--asan"], &["--opt", "--contracts", "--target-dir", "--record", "--replay", "--trace-mask"]),
         "build" => (&["--no-reuse", "--asan", "--keep-c", "--stats", "--native-only", "--release", "--shared", "--json"], &["--out", "--opt", "--contracts", "--emit-header", "--emit-python", "--target-dir"]),
         "test" => (&["--json", "--exact", "--no-cache", "--release"], &["--seed", "--samples", "--filter", "--contracts", "--target-dir"]),
         "help" | "--help" | "-h" => {
@@ -260,6 +279,11 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         if !native_only.is_empty() {
             let _ = writeln!(err, "error: --eval runs the reference evaluator, so it cannot be combined with {}", native_only.join(", "));
             return 2;
+        }
+    }
+    if cmd == "run" {
+        if let Err(code) = check_trace_options(&opts, err) {
+            return code;
         }
     }
     if cmd == "build" && !opts.has("--shared") {
@@ -802,7 +826,119 @@ fn native_exit(e: &NativeError) -> i32 {
 
 fn run_on_evaluator(c: &Checked, p: &Program, stats: bool, err: &mut dyn Write) -> i32 {
     let mut host = StdHost::new();
-    match eval::run_main_with(p, &mut host) {
+    let result = eval::run_main_with(p, &mut host);
+    report_eval(c, p, result, stats, err)
+}
+
+/// `--record` / `--replay` / `--trace-mask` (L5): rejected up front when
+/// combined with each other wrongly or with a native-only option, since a
+/// trace is taken at the reference evaluator's host boundary.
+fn check_trace_options(opts: &Opts, err: &mut dyn Write) -> Result<(), i32> {
+    let (record, replay) = (opts.value("--record").is_some(), opts.value("--replay").is_some());
+    if record && replay {
+        let _ = writeln!(err, "error: --record and --replay cannot be combined: record a run first, then replay its trace");
+        return Err(2);
+    }
+    if opts.value("--trace-mask").is_some() && !record {
+        let _ = writeln!(err, "error: --trace-mask chooses what --record leaves out of a trace (a replay reads the mask from the trace), so it needs --record");
+        return Err(2);
+    }
+    if record || replay {
+        let native: Vec<&str> = ["--native", "--native-only", "--allow-eval-fallback", "--no-reuse", "--asan", "--opt"].into_iter().filter(|f| opts.has(f) || opts.value(f).is_some()).collect();
+        if !native.is_empty() {
+            let which = if record { "--record" } else { "--replay" };
+            let _ = writeln!(err, "error: {which} traces the reference evaluator's host effects, so it cannot be combined with {}", native.join(", "));
+            return Err(2);
+        }
+        trace_policy(opts, err)?;
+    }
+    Ok(())
+}
+
+fn trace_policy(opts: &Opts, err: &mut dyn Write) -> Result<TracePolicy, i32> {
+    let Some(list) = opts.value("--trace-mask") else { return Ok(TracePolicy::record_all()) };
+    let mut kinds = Vec::new();
+    for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match EffectKind::parse(name) {
+            Some(k) => kinds.push(k),
+            None => {
+                let known: Vec<&str> = EffectKind::ALL.iter().map(|k| k.as_str()).collect();
+                let _ = writeln!(err, "error: --trace-mask: `{name}` is not a host effect (expected one of {})", known.join(", "));
+                return Err(2);
+            }
+        }
+    }
+    Ok(TracePolicy::masking(&kinds))
+}
+
+/// Runs `main` on the evaluator behind a recording or replaying host. A
+/// recorded run writes its trace even when it traps, so the failure can be
+/// replayed. A replay prints what the recorded run printed, then reports
+/// the first divergence (`E_REPLAY_MISMATCH`), any recorded calls left over
+/// (`E_REPLAY_UNCONSUMED`), or a trace that fails its digest
+/// (`E_TRACE_DIGEST`).
+fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn Write) -> i32 {
+    if let Some(path) = opts.value("--record") {
+        let policy = match trace_policy(opts, err) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let name = c.sources.get(c.entry).name.clone();
+        let mut host = RecordingHost::new(StdHost::new(), &name, &policy);
+        let result = eval::run_main_with(p, &mut host);
+        let (_, trace) = host.finish();
+        let _ = std::io::stdout().flush();
+        if let Err(e) = std::fs::write(path, trace.to_ndjson()) {
+            let _ = writeln!(err, "error: cannot write the trace to {path}: {e}");
+            return 2;
+        }
+        return report_eval(c, p, result, stats, err);
+    }
+    let Some(path) = opts.value("--replay") else { return run_on_evaluator(c, p, stats, err) };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "error: cannot read the trace {path}: {e}");
+            return 2;
+        }
+    };
+    let trace = match Trace::from_ndjson(&text) {
+        Ok(t) => t,
+        Err(e) if e.code == "E_TRACE_SYNTAX" => match Trace::from_json(&text) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = writeln!(err, "{e}");
+                return 1;
+            }
+        },
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return 1;
+        }
+    };
+    let mut host = match ReplayHost::new(trace, StdHost::new()) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return 1;
+        }
+    };
+    let result = eval::run_main_with(p, &mut host);
+    {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(host.stdout.as_bytes());
+        let _ = stdout.flush();
+    }
+    let _ = write!(err, "{}", host.stderr);
+    if let Err(e) = host.finish() {
+        let _ = writeln!(err, "{e}");
+        return 1;
+    }
+    report_eval(c, p, result, stats, err)
+}
+
+fn report_eval(c: &Checked, p: &Program, result: Result<eval::RunOutcome, eval::EvalError>, stats: bool, err: &mut dyn Write) -> i32 {
+    match result {
         Ok(outcome) => {
             if stats {
                 let _ = writeln!(err, "{}", outcome.stats.report_line("total"));
@@ -861,6 +997,9 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "{}", d.render(&c.sources));
     }
     let stats = opts.has("--stats");
+    if opts.value("--record").is_some() || opts.value("--replay").is_some() {
+        return run_traced(c, p, opts, stats, err);
+    }
     // Review C3: native-only options select the native back end on their own
     // (`--eval` with any of them is rejected up front in `run`).
     if !wants_native(opts) {

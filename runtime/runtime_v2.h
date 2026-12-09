@@ -572,6 +572,9 @@ int kt_str_starts_with(const KtStorage *s, const KtStorage *sub);
 int kt_str_ends_with(const KtStorage *s, const KtStorage *sub);
 int kt_str_contains(const KtStorage *s, const KtStorage *sub);
 KtStorage *kt_str_trim(KtCtx *ctx, const KtStorage *s);
+/* The UTF-8 string of Unicode scalar value cp; "" when cp is not one
+ * (negative, above U+10FFFF, or a surrogate). */
+KtStorage *kt_str_from_codepoint(KtCtx *ctx, int64_t cp);
 KtStorage *kt_str_split(KtCtx *ctx, const KtStorage *s, const KtStorage *sep);
 KtStorage *kt_str_join(KtCtx *ctx, const KtStorage *arr_val, const KtStorage *sep);
 int kt_str_cmp(const KtStorage *a, const KtStorage *b);
@@ -666,6 +669,21 @@ void kt_host_debug_trace(const KtStorage *label, const KtStorage *shown);
  * with an owned diagnostic string in *out_err (if non-NULL). */
 int kt_host_read_file(KtCtx *ctx, const KtStorage *path, KtStorage **out_content, KtStorage **out_err);
 int kt_host_write_file(KtCtx *ctx, const KtStorage *path, const KtStorage *content, KtStorage **out_err);
+/* v0.6 std::process on the host (run_process in src/host.rs): runs `program`
+ * with `args` (a Val array of strings) by argv, never through a shell, after
+ * applying the `env` pairs (a Val array of `(String, String)` tuples) over
+ * the parent environment (or over an empty one with clear_env) in directory
+ * `cwd` (NULL: inherited), feeding
+ * `stdin_text` and collecting stdout and stderr (invalid UTF-8 becomes
+ * U+FFFD). timeout_ms > 0 kills the program after that long. Returns 1 when
+ * it ran (status: its exit code, or -1 after a signal), else 0 with `code`
+ * ("E_PROCESS_SPAWN" / "E_PROCESS_TIMEOUT") and `msg`. Every out-string is
+ * set (empty when unused). */
+int kt_host_process_spawn(KtCtx *ctx, const KtStorage *program, const KtStorage *args,
+                          const KtStorage *env, int clear_env,
+                          const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
+                          int64_t *status, KtStorage **out, KtStorage **err,
+                          KtStorage **code, KtStorage **msg);
 
 typedef struct KtDir KtDir;
 /* Confined directory capability backed by an owned dirfd armed via

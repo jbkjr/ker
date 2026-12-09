@@ -228,7 +228,7 @@ fn caps_grants_must_name_workspace_dependencies_and_match_the_lock() {
     assert_eq!(j.get("protocol").and_then(|v| v.as_i64()), Some(2));
     assert_eq!(j.get("ok").and_then(|v| v.as_bool()), Some(false));
     assert_eq!(jstr(&j, "tool"), "ker check");
-    assert_eq!(jstr(&j, "tool_version"), "0.4.0");
+    assert_eq!(jstr(&j, "tool_version"), "0.6.0");
     assert_eq!(j.get("diagnostics").and_then(|v| v.as_array()).map(|a| a.len()), Some(1));
     // The same envelope for test and build.
     for cmd in ["test", "build", "hash", "iface", "graph", "audit"] {
@@ -422,7 +422,7 @@ fn corrupted_native_objects_are_rebuilt_not_linked() {
     let o = ker(&app, &["build", "--json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let j = json_of(&o);
-    assert_eq!(jstr(&j, "tool_version"), "0.4.0");
+    assert_eq!(jstr(&j, "tool_version"), "0.6.0");
     let objects = j.get("objects").and_then(|v| v.as_array()).unwrap().to_vec();
     let obj = app.join(jstr(&objects[0], "object"));
     // rc3: objects are content-addressed; the stamp is `<pkg>.ostamp` beside them.

@@ -185,6 +185,26 @@ fn reference_ch3_passes_ker_doc_test() {
     assert!(stdout.contains("0 failed"), "{}", stdout);
 }
 
+/// Chapter 4 (v0.6): concurrency, `Net`, `std::process`, record/replay and
+/// the `use std::...` modules. Every block is canonically formatted and
+/// runs on both backends with identical stdout.
+#[test]
+fn reference_ch4_ker_snippets_check_test_and_run_natively() {
+    check_doc_snippets("docs/reference/04-concurrency-and-stdlib.md", 7, true);
+}
+
+#[test]
+fn reference_ch4_passes_ker_doc_test() {
+    let out = Command::new(ker_bin())
+        .args(["doc", "--test", "docs/reference/04-concurrency-and-stdlib.md"])
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn ker doc --test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("7 passed, 0 failed"), "{}", stdout);
+}
+
 #[test]
 fn all_examples_pass_fmt_check_test_and_run() {
     let examples_dir = repo_root().join("examples");

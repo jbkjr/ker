@@ -1568,12 +1568,18 @@ pub struct BuildCoordinator {
     /// How the root package is checked (`ker test` loads `tests/`; the
     /// `--strict`, `--release` and `--contracts` profile).
     pub root_mode: CheckMode,
+    /// `ker audit` (v0.6): report what each dependency requires and what
+    /// `ker.caps` grants instead of refusing a missing or stale grant (a
+    /// malformed `ker.caps` is still refused). Auditing only type-checks
+    /// (no package code runs), and it is how a dependency is reviewed
+    /// before it is granted.
+    pub review_grants: bool,
     stats: BTreeMap<String, BuildStats>,
 }
 
 impl BuildCoordinator {
     pub fn new(target_dir: &Path) -> BuildCoordinator {
-        BuildCoordinator { target_dir: target_dir.to_path_buf(), resolve: ResolveOptions::default(), root_mode: CheckMode::default(), stats: BTreeMap::new() }
+        BuildCoordinator { target_dir: target_dir.to_path_buf(), resolve: ResolveOptions::default(), root_mode: CheckMode::default(), review_grants: false, stats: BTreeMap::new() }
     }
 
     pub fn stats(&self, name: &str) -> BuildStats {
@@ -1725,7 +1731,10 @@ impl BuildCoordinator {
 
     /// Enforce the root's `ker.caps` against what each dependency's
     /// exported effect rows require.
-    fn check_caps(graph: &DepGraph, built: &BTreeMap<String, Kiface>, opts: &ResolveOptions) -> PkgResult<()> {
+    /// Validate `ker.caps` against the graph, `ker.lock` and `trust.ker`;
+    /// with `enforce`, also refuse a dependency that requires a capability
+    /// its grant (at its current digest) does not give.
+    fn check_caps(graph: &DepGraph, built: &BTreeMap<String, Kiface>, opts: &ResolveOptions, enforce: bool) -> PkgResult<()> {
         let root = &graph.packages[&graph.root];
         let caps_path = root.dir.join(CAPS_FILE);
         let caps = if super::input_is_file(&caps_path) { CapsFile::load(&root.dir)? } else { CapsFile::default() };
@@ -1750,6 +1759,9 @@ impl BuildCoordinator {
         }
         if super::input_is_file(&root.dir.join(TRUST_FILE)) {
             TrustFile::load(&root.dir)?;
+        }
+        if !enforce {
+            return Ok(());
         }
         for name in graph.transitive_deps(&graph.root) {
             let Some(p) = graph.packages.get(&name) else { continue };
@@ -1794,7 +1806,7 @@ impl BuildCoordinator {
         let mut builds = Vec::new();
         for name in &graph.order {
             if *name == graph.root {
-                Self::check_caps(&graph, &built, &self.resolve)?;
+                Self::check_caps(&graph, &built, &self.resolve, !self.review_grants)?;
                 if !include_root {
                     continue;
                 }

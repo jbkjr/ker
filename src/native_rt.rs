@@ -27,8 +27,19 @@ pub const RUNTIME_V2_H: &str = include_str!("../runtime/runtime_v2.h");
 /// The runtime ABI v2 implementation, embedded at build time.
 pub const RUNTIME_V2_C: &str = include_str!("../runtime/runtime_v2.c");
 
+/// The v0.6 runtime translation units archived next to `runtime_v2.c` in
+/// `libkerrt.a` (header name, header, source name, source): production
+/// collections (Wave 6-1B), the multi-core / structured-concurrency
+/// runtime, the RCU `Shared` cell and the `Net` reactor (Wave 6-1A).
+pub const RUNTIME_V6_UNITS: &[(&str, &str, &str, &str)] = &[
+    ("rt_collections.h", include_str!("../runtime/rt_collections.h"), "rt_collections.c", include_str!("../runtime/rt_collections.c")),
+    ("rt_net.h", include_str!("../runtime/rt_net.h"), "rt_net.c", include_str!("../runtime/rt_net.c")),
+    ("rt_async.h", include_str!("../runtime/rt_async.h"), "rt_async.c", include_str!("../runtime/rt_async.c")),
+    ("rt_rcu.h", include_str!("../runtime/rt_rcu.h"), "rt_rcu.c", include_str!("../runtime/rt_rcu.c")),
+];
+
 /// Bumped whenever the cache layout or the build recipe below changes.
-const CACHE_FORMAT: &str = "ker-libkerrt-cache-v1";
+const CACHE_FORMAT: &str = "ker-libkerrt-cache-v2";
 
 /// How to build `libkerrt.a`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,8 +112,11 @@ pub fn link_args(opts: &RtBuildOpts) -> Vec<String> {
     if opts.sanitize {
         args.extend(sanitize_flags());
     }
+    // v0.6: the archive holds the multi-core pool, isolates and the RCU
+    // cell (pthreads) on every platform.
+    args.push("-pthread".into());
     if !cfg!(target_os = "macos") {
-        args.push("-pthread".into());
+        args.push("-lm".into());
     }
     args
 }
@@ -225,6 +239,9 @@ fn entry_is_valid(entry: &Path) -> bool {
     archive_ok
         && fs::read_to_string(entry.join("KEY")).ok().as_deref().map(str::trim) == Some(key)
         && fs::read_to_string(entry.join("runtime_v2.h")).ok().as_deref() == Some(RUNTIME_V2_H)
+        && RUNTIME_V6_UNITS
+            .iter()
+            .all(|(hn, h, _, _)| fs::read_to_string(entry.join(hn)).ok().as_deref() == Some(*h))
 }
 
 fn cache_key(opts: &RtBuildOpts, cc_version: &str) -> String {
@@ -236,6 +253,12 @@ fn cache_key(opts: &RtBuildOpts, cc_version: &str) -> String {
     part(CACHE_FORMAT.as_bytes());
     part(RUNTIME_V2_H.as_bytes());
     part(RUNTIME_V2_C.as_bytes());
+    for (hn, h, cn, c) in RUNTIME_V6_UNITS {
+        part(hn.as_bytes());
+        part(h.as_bytes());
+        part(cn.as_bytes());
+        part(c.as_bytes());
+    }
     part(opts.cc.join("\0").as_bytes());
     part(cc_version.as_bytes());
     part(&[opts.opt_level, opts.sanitize as u8, opts.pic as u8]);
@@ -261,27 +284,36 @@ fn cc_version(cc: &[String]) -> Result<String, String> {
 fn build_into(dir: &Path, opts: &RtBuildOpts) -> Result<(), String> {
     let io = |what: &str, e: std::io::Error| format!("libkerrt: {what}: {e}");
     fs::write(dir.join("runtime_v2.h"), RUNTIME_V2_H).map_err(|e| io("writing runtime_v2.h", e))?;
-    let src = dir.join("runtime_v2.c");
-    fs::write(&src, RUNTIME_V2_C).map_err(|e| io("writing runtime_v2.c", e))?;
-    let obj = dir.join("runtime_v2.o");
-
-    let cc = Command::new(&opts.cc[0])
-        .args(&opts.cc[1..])
-        .arg("-c")
-        .args(compile_flags(opts))
-        .arg("-I")
-        .arg(dir)
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .map_err(|e| io(&format!("running `{}`", opts.cc.join(" ")), e))?;
-    if !cc.status.success() {
-        return Err(format!(
-            "libkerrt: compiling runtime_v2.c failed:\n{}{}",
-            String::from_utf8_lossy(&cc.stdout),
-            String::from_utf8_lossy(&cc.stderr)
-        ));
+    let mut units: Vec<(&str, &str)> = vec![("runtime_v2.c", RUNTIME_V2_C)];
+    for (hn, h, cn, c) in RUNTIME_V6_UNITS {
+        fs::write(dir.join(hn), h).map_err(|e| io(&format!("writing {hn}"), e))?;
+        units.push((cn, c));
+    }
+    let mut objs = Vec::new();
+    for (name, text) in units {
+        let src = dir.join(name);
+        fs::write(&src, text).map_err(|e| io(&format!("writing {name}"), e))?;
+        let obj = dir.join(name.replace(".c", ".o"));
+        let cc = Command::new(&opts.cc[0])
+            .args(&opts.cc[1..])
+            .arg("-c")
+            .args(compile_flags(opts))
+            .arg("-pthread")
+            .arg("-I")
+            .arg(dir)
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .map_err(|e| io(&format!("running `{}`", opts.cc.join(" ")), e))?;
+        if !cc.status.success() {
+            return Err(format!(
+                "libkerrt: compiling {name} failed:\n{}{}",
+                String::from_utf8_lossy(&cc.stdout),
+                String::from_utf8_lossy(&cc.stderr)
+            ));
+        }
+        objs.push(obj);
     }
 
     let ar_prog = std::env::var("AR")
@@ -291,7 +323,7 @@ fn build_into(dir: &Path, opts: &RtBuildOpts) -> Result<(), String> {
     let ar = Command::new(&ar_prog)
         .arg("rcs")
         .arg(dir.join("libkerrt.a"))
-        .arg(&obj)
+        .args(&objs)
         .output()
         .map_err(|e| io(&format!("running `{ar_prog}`"), e))?;
     if !ar.status.success() {

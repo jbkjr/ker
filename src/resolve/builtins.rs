@@ -44,11 +44,17 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("open_read_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_read_dir(path); scoped read-only directory capability `ReadDir@s`."),
     ("open_write_dir", Some("fs"), "(String, (Unit) -> a) -> a", &[], "with dir <- fs::open_write_dir(path); scoped writable directory capability `WriteDir@s`."),
     ("push", None, "(Array[a], a) -> Array[a]", &[], "Copy with one element appended (in place when unique)."),
+    ("codepoint_str", Some("prim"), "(Int) -> String", &[], "Internal: the one-character string of a Unicode scalar value, or \"\" (behind `str::from_codepoint`)."),
+    ("panic", Some("prim"), "(String) -> Unit", &[], "Internal: trap with category `panic` (behind `panic`)."),
+    ("isolate_run", Some("prim"), "(() -> a) -> Result[a, (String, String)]", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
+    ("shared_new", Some("prim"), "(a) -> Int", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
+    ("shared_read", Some("prim"), "(Int) -> a", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
+    ("shared_swap", Some("prim"), "(Int, a) -> a", &[], "Internal: install a value in an RCU cell and return the old one (behind `shared::swap`)."),
 ];
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net"];
 
 /// Prelude types (with their constructors) that live in a `std` sub-module
 /// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.

@@ -132,6 +132,26 @@ test "arena set and ids" {
   assert ok2
 }
 
+test "arena reuses each freed slot once and bounds-checks handles" {
+  let (a1, x) = insert(empty(), 1)
+  let (a2, y) = insert(a1, 2)
+  let (a3, z) = insert(a2, 3)
+  let all = ids(a3)
+  let ok = len(all) == 3 and all[0] == x and all[1] == y and all[2] == z
+  assert ok
+  let ok2 = get(a1, y) == None and contains(a1, z) == false and contains(a3, z)
+  assert ok2
+  let (a4, _) = remove(a3, x)
+  let (a5, _) = remove(a4, y)
+  let (a6, p) = insert(a5, 10)
+  let (a7, q) = insert(a6, 20)
+  let ok3 = size(a5) == 1 and size(a6) == 2 and size(a7) == 3 and id_index(p) == 1 and id_index(q) == 0
+  assert ok3
+  let (a8, r) = insert(a7, 30)
+  let ok4 = id_index(r) == 3 and size(a8) == 4 and get(a8, p) == Some(10) and get(a8, q) == Some(20) and len(ids(a8)) == 4
+  assert ok4
+}
+
 struct Node { name: String, next: Option[Id[Node]] }
 
 test "arena holds a cycle by ids" {

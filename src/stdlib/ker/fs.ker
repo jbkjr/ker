@@ -4,6 +4,11 @@
 /// lexically and never climbs above a relative path's start, so a joined
 /// path cannot escape its base. Reads and writes go through the prelude's
 /// `ReadFS` / `WriteFS` effects, which a package's `ker.caps` must grant.
+///
+/// `use std::fs` binds `fs::` to this module, so it re-exports the
+/// prelude's directory capabilities and `try_*` helpers under the same names.
+pub use std::fs::{open_read_dir, open_write_dir, try_read_text, try_write_text}
+
 pub fn is_absolute(p: String) -> Bool { str::starts_with(p, "/") }
 
 /// The path's components, without empty ones or `.`, with `..` resolved;

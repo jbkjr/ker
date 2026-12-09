@@ -2611,6 +2611,22 @@ KtStorage *kt_str_trim(KtCtx *c, const KtStorage *s) {
     return str_alloc_unchecked(c, (const char *)s->data + lo, hi - lo);
 }
 
+KtStorage *kt_str_from_codepoint(KtCtx *c, int64_t cp) {
+    unsigned char b[4];
+    size_t n = 0;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) n = 0;
+    else if (cp < 0x80) { b[0] = (unsigned char)cp; n = 1; }
+    else if (cp < 0x800) { b[0] = (unsigned char)(0xC0 | (cp >> 6)); b[1] = (unsigned char)(0x80 | (cp & 0x3F)); n = 2; }
+    else if (cp < 0x10000) {
+        b[0] = (unsigned char)(0xE0 | (cp >> 12)); b[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        b[2] = (unsigned char)(0x80 | (cp & 0x3F)); n = 3;
+    } else {
+        b[0] = (unsigned char)(0xF0 | (cp >> 18)); b[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        b[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (unsigned char)(0x80 | (cp & 0x3F)); n = 4;
+    }
+    return str_alloc_unchecked(c, (const char *)b, n);
+}
+
 KtStorage *kt_str_split(KtCtx *c, const KtStorage *s, const KtStorage *sep) {
     if (!s || !sep || s->dtype != KT_DTYPE_STRING || sep->dtype != KT_DTYPE_STRING)
         kt_trap(c, KT_ERR_INVALID, 0, "str_split dtype");
@@ -4381,6 +4397,88 @@ static size_t caps_put(char *buf, size_t at, const char *s, size_t n) {
     return at + n;
 }
 
+static int caps_ascii_ieq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+/* `net_hosts` pattern match (net_host_matches in src/host.rs): an exact
+ * host, or `*.suffix` for any host strictly below `suffix`; ASCII case is
+ * ignored. */
+static int caps_net_match(const char *p, size_t pl, const char *h, size_t hl) {
+    if (pl >= 2 && p[0] == '*' && p[1] == '.') {
+        size_t sl = pl - 2;
+        return hl > sl + 1 && h[hl - sl - 1] == '.' && caps_ascii_ieq(h + hl - sl, p + 2, sl);
+    }
+    return pl == hl && caps_ascii_ieq(p, h, pl);
+}
+
+/* The v0.6 `net_hosts` probe (modes "connect to" / "listen on"): the
+ * "dirs" field holds host patterns and the path is the host; deny by
+ * default. Same answers and messages as caps_probe in src/host.rs. */
+static int caps_probe_net(KtCtx *c, const char *const f[4], const size_t fl[4], KtStorage **out_content) {
+    const char *host = f[3];
+    size_t hl = fl[3];
+    int allowed = 0;
+    if (hl > 0 && !memchr(host, '\0', hl) && !memchr(host, '\001', hl) && !memchr(host, '\002', hl)) {
+        const char *d = f[2], *end = f[2] + fl[2];
+        while (d < end && !allowed) {
+            const char *e = memchr(d, '\002', (size_t)(end - d));
+            if (!e) e = end;
+            if (e > d && caps_net_match(d, (size_t)(e - d), host, hl)) allowed = 1;
+            d = e + 1;
+        }
+    }
+    KtStorage *out;
+    if (allowed) {
+        out = str_alloc_unchecked(c, host, hl);
+    } else {
+        /* "dependency `P` may M only `H1`, `H2` (not `HOST`)" */
+        size_t cap = KT_CAPS_DENIED_LEN + 96 + fl[0] + fl[1] + 4 * fl[2] + 2 * hl;
+        char *m = malloc(cap);
+        if (!m) {
+            out = str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
+        } else {
+            size_t o = caps_put(m, 0, kt_caps_denied, KT_CAPS_DENIED_LEN);
+            o = caps_put(m, o, "dependency `", 12);
+            o = caps_put(m, o, f[0], fl[0]);
+            o = caps_put(m, o, "` may ", 6);
+            o = caps_put(m, o, f[1], fl[1]);
+            int any = 0;
+            const char *d = f[2], *end = f[2] + fl[2];
+            while (d < end) {
+                const char *e = memchr(d, '\002', (size_t)(end - d));
+                if (!e) e = end;
+                if (e > d) {
+                    o = caps_put(m, o, any ? "`, `" : " only `", any ? 4 : 7);
+                    o = caps_put(m, o, d, (size_t)(e - d));
+                    any = 1;
+                }
+                d = e + 1;
+            }
+            if (any) m[o++] = '`';
+            else o = caps_put(m, o, " no host", 8);
+            o = caps_put(m, o, " (not `", 7);
+            for (size_t i = 0; i < hl; i++) {
+                if (host[i] == '\0') o = caps_put(m, o, "\\0", 2);
+                else m[o++] = host[i];
+            }
+            o = caps_put(m, o, "`)", 2);
+            fprintf(stderr, "ker.caps: denied: %.*s\n", (int)(o - KT_CAPS_DENIED_LEN), m + KT_CAPS_DENIED_LEN);
+            out = str_alloc_unchecked(c, m, o);
+            free(m);
+        }
+    }
+    if (out_content) *out_content = out;
+    else kt_drop(c, &out->h);
+    return KT_IO_OK;
+}
+
 static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) {
     const char *s = (const char *)path->data + KT_CAPS_MAGIC_LEN;
     size_t n = (size_t)path->bytes - KT_CAPS_MAGIC_LEN;
@@ -4396,6 +4494,8 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
             start = i + 1;
         }
     }
+    if (k == 4 && ((fl[1] == 10 && memcmp(f[1], "connect to", 10) == 0) || (fl[1] == 9 && memcmp(f[1], "listen on", 9) == 0)))
+        return caps_probe_net(c, f, fl, out_content);
     const char *rel = f[3];
     size_t rl = fl[3];
     int allowed = 0;
@@ -4529,6 +4629,463 @@ int kt_host_write_file(KtCtx *c, const KtStorage *path, const KtStorage *content
         return errno_to_io_kind(err);
     }
     return KT_IO_OK;
+}
+
+/* ---- v0.6 std::process (matching run_process in src/host.rs) ------------
+ * fork + execve by argv (never a shell), with Rust's `Command` semantics:
+ * a changed environment is the parent's (or an empty one) plus the given
+ * variables, sorted by name; a program without `/` is searched in the given
+ * PATH, else the parent's; stdin is fed and stdout/stderr drained while the
+ * child runs; the timeout covers the child's lifetime. */
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#if defined(__APPLE__)
+/* A dylib (the bindgen library mode) cannot reference `environ` directly. */
+#include <crt_externs.h>
+#define ps_environ (*_NSGetEnviron())
+#else
+extern char **environ;
+#define ps_environ environ
+#endif
+
+typedef struct { unsigned char *p; size_t n, cap; } KtPsBuf;
+
+static int ps_put(KtPsBuf *b, const void *d, size_t n) {
+    if (b->cap - b->n < n) {
+        size_t nc = b->cap ? b->cap : 256;
+        while (nc - b->n < n) {
+            if (nc > SIZE_MAX / 2) return 0;
+            nc *= 2;
+        }
+        unsigned char *q = realloc(b->p, nc);
+        if (!q) return 0;
+        b->p = q;
+        b->cap = nc;
+    }
+    if (n) memcpy(b->p + b->n, d, n);
+    b->n += n;
+    return 1;
+}
+
+/* String::from_utf8_lossy: each maximal invalid subsequence (and an
+ * incomplete sequence at the end) becomes one U+FFFD. */
+static KtStorage *ps_lossy(KtCtx *c, const unsigned char *s, size_t n) {
+    static const unsigned char rep[3] = { 0xEF, 0xBF, 0xBD };
+    KtPsBuf b = { NULL, 0, 0 };
+    size_t i = 0;
+    int ok = 1;
+    while (i < n && ok) {
+        unsigned char x = s[i];
+        if (x < 0x80) {
+            ok = ps_put(&b, &x, 1);
+            i++;
+            continue;
+        }
+        size_t w = (x >= 0xC2 && x <= 0xDF) ? 2 : (x >= 0xE0 && x <= 0xEF) ? 3 : (x >= 0xF0 && x <= 0xF4) ? 4 : 0;
+        if (w == 0) {
+            ok = ps_put(&b, rep, 3);
+            i++;
+            continue;
+        }
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (x == 0xE0) lo = 0xA0;
+        else if (x == 0xED) hi = 0x9F;
+        else if (x == 0xF0) lo = 0x90;
+        else if (x == 0xF4) hi = 0x8F;
+        size_t k = 1;
+        if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) {
+            k = 2;
+            while (k < w && i + k < n && (s[i + k] & 0xC0) == 0x80) k++;
+        }
+        if (k == w) {
+            ok = ps_put(&b, s + i, w);
+            i += w;
+        } else {
+            ok = ps_put(&b, rep, 3);
+            i += k;
+        }
+    }
+    KtStorage *r = ok ? str_alloc_unchecked(c, (const char *)b.p, b.n) : str_alloc_unchecked(c, "", 0);
+    free(b.p);
+    return r;
+}
+
+static size_t ps_arr_len(const KtStorage *a) {
+    return a && a->dtype == KT_DTYPE_VAL ? (size_t)(a->bytes / sizeof(KtValue)) : 0;
+}
+static const KtStorage *ps_arr_str(const KtStorage *a, size_t i) {
+    const KtValue *e = (const KtValue *)a->data;
+    const KtStorage *s = e[i].tag == KT_REF ? (const KtStorage *)(const void *)e[i].u.p : NULL;
+    return s && s->dtype == KT_DTYPE_STRING ? s : NULL;
+}
+/* The strings of the `(String, String)` tuple at element i of an env array.
+ * A tuple of two pointers is a fixed-layout heap cell whose pointer fields
+ * follow the header in order (lower_lir `build_heap_layout_from_fields`);
+ * its descriptor is checked before the fields are read. */
+_Static_assert(sizeof(KtHeader) == 16, "ps_env_pair: tuple fields start after a 16-byte header");
+static int ps_env_pair(const KtCtx *c, const KtStorage *env, size_t i, const KtStorage **k, const KtStorage **v) {
+    const KtValue *e = (const KtValue *)env->data;
+    *k = *v = NULL;
+    if (e[i].tag != KT_REF || !e[i].u.p) return 0;
+    const KtHeader *t = e[i].u.p;
+    uint32_t id = t->desc_id;
+    if (!c->image || id < KT_D_BUILTIN_COUNT || id >= c->image->ndescs) return 0;
+    const KtTypeDesc *d = &c->image->descs[id];
+    if (d->scan_kind != KT_SCAN_FIXED || d->nstrong < 2 || d->bytes < sizeof(KtHeader) + 2 * sizeof(KtHeader *)) return 0;
+    KtHeader *const *f = (KtHeader *const *)(const void *)((const unsigned char *)t + sizeof(KtHeader));
+    for (int j = 0; j < 2; j++) {
+        if (!f[j] || f[j]->desc_id != KT_D_STORAGE || ((const KtStorage *)(const void *)f[j])->dtype != KT_DTYPE_STRING) return 0;
+    }
+    *k = (const KtStorage *)(const void *)f[0];
+    *v = (const KtStorage *)(const void *)f[1];
+    return 1;
+}
+static int ps_has_nul(const KtStorage *s) {
+    return s && s->bytes && memchr(s->data, '\0', (size_t)s->bytes) != NULL;
+}
+/* A NUL-terminated copy of the string (NULL: ""), or NULL when out of memory. */
+static char *ps_cstr(const KtStorage *s) {
+    size_t n = s ? (size_t)s->bytes : 0;
+    char *r = malloc(n + 1);
+    if (!r) return NULL;
+    if (n) memcpy(r, s->data, n);
+    r[n] = '\0';
+    return r;
+}
+/* "key=value" of two strings. */
+static char *ps_kv(const KtStorage *k, const KtStorage *v) {
+    size_t kn = k ? (size_t)k->bytes : 0, vn = v ? (size_t)v->bytes : 0;
+    char *r = malloc(kn + vn + 2);
+    if (!r) return NULL;
+    if (kn) memcpy(r, k->data, kn);
+    r[kn] = '=';
+    if (vn) memcpy(r + kn + 1, v->data, vn);
+    r[kn + 1 + vn] = '\0';
+    return r;
+}
+static size_t ps_keylen(const char *e) {
+    const char *q = strchr(e, '=');
+    return q ? (size_t)(q - e) : strlen(e);
+}
+static int ps_keycmp(const void *a, const void *b) {
+    const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+    size_t xn = ps_keylen(x), yn = ps_keylen(y);
+    int r = memcmp(x, y, xn < yn ? xn : yn);
+    return r ? r : (xn < yn ? -1 : xn > yn ? 1 : 0);
+}
+static void ps_free_list(char **v) {
+    if (!v) return;
+    for (char **p = v; *p; p++) free(*p);
+    free(v);
+}
+static int64_t ps_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+static void ps_close(int *fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+/* "cannot start `PROGRAM`: WHAT" */
+static KtStorage *ps_spawn_msg(KtCtx *c, const KtStorage *program, const char *what) {
+    KtPsBuf b = { NULL, 0, 0 };
+    int ok = ps_put(&b, "cannot start `", 14) && ps_put(&b, program ? program->data : "", program ? (size_t)program->bytes : 0) &&
+             ps_put(&b, "`: ", 3) && ps_put(&b, what, strlen(what));
+    KtStorage *r = ok ? str_alloc_unchecked(c, (const char *)b.p, b.n) : str_alloc_unchecked(c, "cannot start", 12);
+    free(b.p);
+    return r;
+}
+
+int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
+                          const KtStorage *env, int clear_env,
+                          const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
+                          int64_t *status, KtStorage **out, KtStorage **err,
+                          KtStorage **code, KtStorage **msg) {
+    *status = -1;
+    *out = str_alloc_unchecked(c, "", 0);
+    *err = str_alloc_unchecked(c, "", 0);
+    *code = NULL;
+    *msg = NULL;
+    size_t na = ps_arr_len(args), nk = ps_arr_len(env);
+    char **argv = NULL, **envp = NULL, **cands = NULL;
+    char *cwd_c = NULL, *prog_c = NULL;
+    const KtStorage **env_k = NULL, **env_v = NULL;
+    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 }, perr[2] = { -1, -1 }, pex[2] = { -1, -1 };
+    int spawn_errno = 0, ran = 0;
+    const char *spawn_what = NULL;
+    KtPsBuf bo = { NULL, 0, 0 }, be = { NULL, 0, 0 };
+
+    env_k = calloc(nk + 1, sizeof *env_k);
+    env_v = calloc(nk + 1, sizeof *env_v);
+    if (!env_k || !env_v) goto oom;
+    for (size_t i = 0; i < nk; i++) {
+        if (!ps_env_pair(c, env, i, &env_k[i], &env_v[i])) {
+            spawn_what = "malformed environment";
+            goto failed;
+        }
+    }
+    int nul = !program || ps_has_nul(program) || ps_has_nul(cwd);
+    for (size_t i = 0; i < na; i++) nul |= ps_has_nul(ps_arr_str(args, i));
+    for (size_t i = 0; i < nk; i++) nul |= ps_has_nul(env_k[i]) || ps_has_nul(env_v[i]);
+    if (nul) {
+        spawn_what = "nul byte found in provided data";
+        goto failed;
+    }
+    prog_c = ps_cstr(program);
+    argv = calloc(na + 2, sizeof *argv);
+    if (!prog_c || !argv || !(argv[0] = ps_cstr(program))) goto oom;
+    for (size_t i = 0; i < na; i++)
+        if (!(argv[i + 1] = ps_cstr(ps_arr_str(args, i)))) goto oom;
+    if (cwd && !(cwd_c = ps_cstr(cwd))) goto oom;
+
+    /* The environment, when changed: sorted by name, the last value wins. */
+    const char *user_path = NULL;
+    if (clear_env || nk > 0) {
+        size_t base = 0;
+        if (!clear_env) for (char **e = ps_environ; e && *e; e++) base++;
+        envp = calloc(base + nk + 1, sizeof *envp);
+        if (!envp) goto oom;
+        size_t ne = 0;
+        if (!clear_env)
+            for (char **e = ps_environ; e && *e; e++)
+                if (!(envp[ne++] = strdup(*e))) goto oom;
+        for (size_t i = 0; i < nk; i++) {
+            char *kv = ps_kv(env_k[i], env_v[i]);
+            if (!kv) goto oom;
+            size_t kl = ps_keylen(kv), w = 0;
+            for (size_t j = 0; j < ne; j++) {
+                if (ps_keylen(envp[j]) == kl && memcmp(envp[j], kv, kl) == 0) free(envp[j]);
+                else envp[w++] = envp[j];
+            }
+            ne = w;
+            envp[ne++] = kv;
+            envp[ne] = NULL;
+        }
+        envp[ne] = NULL;
+        qsort(envp, ne, sizeof *envp, ps_keycmp);
+        for (size_t j = 0; j < ne; j++)
+            if (strncmp(envp[j], "PATH=", 5) == 0) user_path = envp[j] + 5;
+        /* Only a PATH the spec sets itself replaces the parent's for the search. */
+        int set_path = 0;
+        for (size_t i = 0; i < nk; i++) {
+            const KtStorage *k = env_k[i];
+            if (k && k->bytes == 4 && memcmp(k->data, "PATH", 4) == 0) set_path = 1;
+        }
+        if (!set_path) user_path = NULL;
+    }
+    int has_slash = strchr(prog_c, '/') != NULL;
+    size_t ncand = 0;
+    if (!has_slash) {
+        const char *path = user_path ? user_path : getenv("PATH");
+        if (!path) path = "/usr/bin:/bin";
+        size_t parts = 1;
+        for (const char *q = path; *q; q++) parts += *q == ':';
+        cands = calloc(parts + 1, sizeof *cands);
+        if (!cands) goto oom;
+        const char *d = path;
+        for (;;) {
+            const char *e = strchr(d, ':');
+            size_t dl = e ? (size_t)(e - d) : strlen(d);
+            size_t pl = strlen(prog_c);
+            char *cand = malloc(dl + pl + 3);
+            if (!cand) goto oom;
+            if (dl == 0) {
+                memcpy(cand, "./", 2);
+                memcpy(cand + 2, prog_c, pl + 1);
+            } else {
+                memcpy(cand, d, dl);
+                cand[dl] = '/';
+                memcpy(cand + dl + 1, prog_c, pl + 1);
+            }
+            cands[ncand++] = cand;
+            if (!e) break;
+            d = e + 1;
+        }
+    }
+
+    if (pipe(pin) != 0 || pipe(pout) != 0 || pipe(perr) != 0 || pipe(pex) != 0) {
+        spawn_errno = errno;
+        goto failed;
+    }
+    int *all[8] = { &pin[0], &pin[1], &pout[0], &pout[1], &perr[0], &perr[1], &pex[0], &pex[1] };
+    for (int i = 0; i < 8; i++) (void)fcntl(*all[i], F_SETFD, FD_CLOEXEC);
+    struct sigaction ign, old_pipe;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    sigaction(SIGPIPE, &ign, &old_pipe);
+    pid_t pid = fork();
+    if (pid < 0) {
+        spawn_errno = errno;
+        sigaction(SIGPIPE, &old_pipe, NULL);
+        goto failed;
+    }
+    if (pid == 0) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof dfl);
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(SIGPIPE, &dfl, NULL);
+        int e = 0;
+        if (dup2(pin[0], 0) < 0 || dup2(pout[1], 1) < 0 || dup2(perr[1], 2) < 0) e = errno;
+        else if (cwd_c && chdir(cwd_c) != 0) e = errno;
+        else {
+            char **ev = envp ? envp : ps_environ;
+            if (has_slash) {
+                execve(prog_c, argv, ev);
+                e = errno;
+            } else {
+                int eacces = 0;
+                e = ENOENT;
+                for (size_t j = 0; j < ncand; j++) {
+                    execve(cands[j], argv, ev);
+                    if (errno == EACCES) eacces = 1;
+                    else if (errno != ENOENT && errno != ENOTDIR) {
+                        e = errno;
+                        break;
+                    }
+                }
+                if (eacces && (e == ENOENT || e == ENOTDIR)) e = EACCES;
+            }
+        }
+        if (write(pex[1], &e, sizeof e) < 0) {
+            /* nothing more to report */
+        }
+        _exit(127);
+    }
+    ps_close(&pin[0]);
+    ps_close(&pout[1]);
+    ps_close(&perr[1]);
+    ps_close(&pex[1]);
+    int ex = 0;
+    ssize_t r;
+    do {
+        r = read(pex[0], &ex, sizeof ex);
+    } while (r < 0 && errno == EINTR);
+    ps_close(&pex[0]);
+    if (r == (ssize_t)sizeof ex) {
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        sigaction(SIGPIPE, &old_pipe, NULL);
+        spawn_errno = ex;
+        goto failed;
+    }
+
+    const unsigned char *in = stdin_text ? (const unsigned char *)stdin_text->data : NULL;
+    size_t in_n = stdin_text ? (size_t)stdin_text->bytes : 0, in_off = 0;
+    if (in_n == 0) ps_close(&pin[1]);
+    else (void)fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(pout[0], F_SETFL, fcntl(pout[0], F_GETFL) | O_NONBLOCK);
+    (void)fcntl(perr[0], F_SETFL, fcntl(perr[0], F_GETFL) | O_NONBLOCK);
+    if (timeout_ms > INT64_C(1000000000000)) timeout_ms = INT64_C(1000000000000);
+    int64_t deadline = timeout_ms > 0 ? ps_now_ms() + timeout_ms : 0;
+    int exited = 0, wst = 0, timed_out = 0, mem_ok = 1;
+    unsigned char chunk[16384];
+    for (;;) {
+        if (!exited) {
+            pid_t w = waitpid(pid, &wst, WNOHANG);
+            if (w == pid) exited = 1;
+        }
+        int64_t now = ps_now_ms();
+        if (!exited && timeout_ms > 0 && now >= deadline) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
+            timed_out = 1;
+            break;
+        }
+        if (exited) ps_close(&pin[1]);
+        if (exited && pout[0] < 0 && perr[0] < 0) break;
+        struct pollfd pf[3];
+        nfds_t np = 0;
+        int ix_in = -1, ix_out = -1, ix_err = -1;
+        if (pin[1] >= 0) { pf[np].fd = pin[1]; pf[np].events = POLLOUT; pf[np].revents = 0; ix_in = (int)np++; }
+        if (pout[0] >= 0) { pf[np].fd = pout[0]; pf[np].events = POLLIN; pf[np].revents = 0; ix_out = (int)np++; }
+        if (perr[0] >= 0) { pf[np].fd = perr[0]; pf[np].events = POLLIN; pf[np].revents = 0; ix_err = (int)np++; }
+        int wait_ms = exited ? -1 : 10;
+        if (!exited && timeout_ms > 0 && deadline - now < wait_ms) wait_ms = (int)(deadline - now);
+        int pr = poll(np ? pf : NULL, np, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        int *rfd[2] = { &pout[0], &perr[0] };
+        int rix[2] = { ix_out, ix_err };
+        KtPsBuf *rb[2] = { &bo, &be };
+        for (int q = 0; q < 2; q++) {
+            if (rix[q] < 0 || !pf[rix[q]].revents) continue;
+            ssize_t g = read(*rfd[q], chunk, sizeof chunk);
+            if (g > 0) mem_ok &= ps_put(rb[q], chunk, (size_t)g);
+            else if (g == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) ps_close(rfd[q]);
+        }
+        if (ix_in >= 0 && pf[ix_in].revents) {
+            if (pf[ix_in].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                ps_close(&pin[1]);
+            } else {
+                ssize_t w = write(pin[1], in + in_off, in_n - in_off);
+                if (w > 0) {
+                    in_off += (size_t)w;
+                    if (in_off == in_n) ps_close(&pin[1]);
+                } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    ps_close(&pin[1]);
+                }
+            }
+        }
+    }
+    ps_close(&pin[1]);
+    ps_close(&pout[0]);
+    ps_close(&perr[0]);
+    sigaction(SIGPIPE, &old_pipe, NULL);
+    if (timed_out) {
+        char tail[96];
+        snprintf(tail, sizeof tail, "` ran longer than %" PRId64 " ms", timeout_ms);
+        KtPsBuf b = { NULL, 0, 0 };
+        int ok = ps_put(&b, "`", 1) && ps_put(&b, program->data, (size_t)program->bytes) && ps_put(&b, tail, strlen(tail));
+        *code = str_alloc_unchecked(c, "E_PROCESS_TIMEOUT", 17);
+        *msg = ok ? str_alloc_unchecked(c, (const char *)b.p, b.n) : str_alloc_unchecked(c, "timeout", 7);
+        free(b.p);
+        goto done;
+    }
+    if (!mem_ok) goto oom;
+    ran = 1;
+    *status = WIFEXITED(wst) ? (int64_t)WEXITSTATUS(wst) : -1;
+    kt_drop(c, &(*out)->h);
+    kt_drop(c, &(*err)->h);
+    *out = ps_lossy(c, bo.p, bo.n);
+    *err = ps_lossy(c, be.p, be.n);
+    goto done;
+
+oom:
+    spawn_errno = ENOMEM;
+failed:
+    for (int i = 0; i < 2; i++) {
+        ps_close(&pin[i]);
+        ps_close(&pout[i]);
+        ps_close(&perr[i]);
+        ps_close(&pex[i]);
+    }
+    *code = str_alloc_unchecked(c, "E_PROCESS_SPAWN", 15);
+    if (spawn_what) {
+        *msg = ps_spawn_msg(c, program, spawn_what);
+    } else {
+        char what[256];
+        snprintf(what, sizeof what, "%s (os error %d)", strerror(spawn_errno), spawn_errno);
+        *msg = ps_spawn_msg(c, program, what);
+    }
+done:
+    if (!*code) *code = str_alloc_unchecked(c, "", 0);
+    if (!*msg) *msg = str_alloc_unchecked(c, "", 0);
+    free(bo.p);
+    free(be.p);
+    ps_free_list(argv);
+    ps_free_list(envp);
+    ps_free_list(cands);
+    free(env_k);
+    free(env_v);
+    free(cwd_c);
+    free(prog_c);
+    return ran;
 }
 
 /* ---- Confined Directory Capabilities (matching src/os_fs.rs) ----------- */

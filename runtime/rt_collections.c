@@ -28,6 +28,8 @@
  * ========================================================================== */
 #define V6_MAGIC UINT64_C(0x4b5636c000000000)
 enum { V6N_DICT = 1, V6N_ESPINE, V6N_ELEAF, V6N_ISPINE, V6N_ILEAF, V6N_SDICT, V6N_SNODE, V6N_SCRATCH };
+_Static_assert((V6_MAGIC | V6N_DICT) == KT_V6_EPOCH_DICT && (V6_MAGIC | V6N_SDICT) == KT_V6_EPOCH_SDICT,
+               "rt_collections.h root epochs");
 #define V6_NODE_MAX 2048u
 static const unsigned char v6_zero[V6_NODE_MAX] = {0};
 /* A removed Dict entry's key slot: not KT_REF, so the scanner ignores it. */

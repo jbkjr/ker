@@ -732,7 +732,7 @@ total fn list__to_array(xs: List[a]) -> Array[a] {
 
 /// The elements in ascending `cmp` order (stable).
 total fn list__sort(xs: List[a]) -> List[a] where Ord[a] {
-  to_list(sort_range(list__to_array(xs), 0, list__len(xs)))
+  to_list(array__sort(list__to_array(xs)))
 }
 
 /// The decimal `Int` in `s` (surrounding whitespace allowed), or an error.
@@ -749,6 +749,13 @@ total fn str__parse_float(s: String) -> Result[Float, Error] {
     Some(x) => Ok(x),
     None => Err(Error("invalid float: {show(s)}")),
   }
+}
+
+/// The one-character string of Unicode scalar value `n` (`U+0000` to
+/// `U+10FFFF` except the surrogates `U+D800`..`U+DFFF`), or `None`.
+total fn str__from_codepoint(n: Int) -> Option[String] {
+  let s = prim::codepoint_str(n)
+  if s == "" { None } else { Some(s) }
 }
 
 total fn option__map(o: Option[a], f: (a) -> b ! e) -> Option[b] ! e {
@@ -1415,4 +1422,310 @@ fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
   } else {
     false
   }
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency (v0.6): `par_map`, isolates, the `Shared` RCU cell,
+// structured task groups and the `Net` capability.
+
+/// `map(xs, f)`, evaluated in parallel by the native backend (a
+/// work-stealing pool; results in input order whatever the schedule) and in
+/// order by the evaluator. `f` is pure, so both give the same array; a trap
+/// in `f` ends the program on both (contain it with `isolate::run`).
+pub fn par_map(xs: Array[a], f: (a) -> b) -> Array[b] {
+  map(xs, f)
+}
+
+/// A trap that `isolate::run` contained: its category (`"arithmetic"`,
+/// `"bounds"`, `"panic"`, `"stack-overflow"`, `"key"`, `"conversion"`,
+/// `"contract"`, ...) and message.
+pub struct TrapInfo { category: String, message: String }
+
+/// Stop with a trap of category `panic`. Like every trap it is fatal to the
+/// computation (there is no in-computation catch); `isolate::run` turns it
+/// into a value.
+pub fn panic(msg: String) -> Unit {
+  prim::panic(msg)
+}
+
+/// Run `f` in a fresh isolate (on the native backend: its own context and
+/// thread, sharing no mutable state with the caller). A trap inside `f`
+/// (division by zero, an out-of-bounds index, `panic`, stack overflow, ...)
+/// is contained and returned as `Err(TrapInfo)`; the caller carries on.
+total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] {
+  match prim::isolate_run(f) {
+    Ok(v) => Ok(v),
+    Err(p) => {
+      let (c, m) = p
+      Err(TrapInfo { category: c, message: m })
+    },
+  }
+}
+
+/// A cell holding one value that readers see atomically: `shared::read`
+/// returns the current value, `shared::swap` installs a new one and returns
+/// the old one. Native code backs it with the RCU cell of `rt_rcu`
+/// (lock-free reads; values are copied in and out).
+pub opaque type Shared[a] = SharedCell(Int)
+
+/// A new cell holding `v`.
+total fn shared__new(v: a) -> Shared[a] {
+  SharedCell(prim::shared_new(v))
+}
+
+/// The cell's current value.
+total fn shared__read(s: Shared[a]) -> a {
+  let SharedCell(h) = s
+  prim::shared_read(h)
+}
+
+/// Install `v` and return the previous value.
+total fn shared__swap(s: Shared[a], v: a) -> a {
+  let SharedCell(h) = s
+  prim::shared_swap(h, v)
+}
+
+/// A task of a `task::group`: its number in spawn order (from 0).
+pub type Task = Task(Int)
+
+/// How a task ended: `Done` with its value, or `Cancelled` before it ran
+/// (with the value of its `finally`, when it was spawned with one).
+pub type Outcome[a] = Done(a) | Cancelled(Option[a])
+
+/// The operations of a `task::group` body. Prefer the `task::` wrappers.
+pub effect Async[a] {
+  async_spawn(work: () -> a, fin: Option[() -> a]) -> Task
+  async_join(t: Task) -> Outcome[a]
+  async_cancel(t: Task) -> Unit
+  async_yield() -> Unit
+  async_sleep(ms: Int) -> Unit
+  async_now() -> Int
+}
+
+/// One task slot of a group: waiting to run, or finished.
+type TaskSlot[a] = Waiting(() -> a, Option[() -> a]) | Finished(Outcome[a])
+
+/// Start `work` in the enclosing group; it runs no later than the group's end.
+total fn task__spawn(work: () -> a) -> Task ! Async[a] {
+  async_spawn(work, None)
+}
+
+/// Like `task::spawn`; if the task is cancelled before it runs, `fin` runs
+/// instead and its value is reported as `Cancelled(Some(v))`.
+total fn task__spawn_finally(work: () -> a, fin: () -> a) -> Task ! Async[a] {
+  async_spawn(work, Some(fin))
+}
+
+/// Wait for `t` (running every earlier waiting task first) and return its outcome.
+total fn task__join(t: Task) -> Outcome[a] ! Async[a] {
+  async_join(t)
+}
+
+/// Cancel `t` if it has not run yet (its `finally` runs now); no effect otherwise.
+total fn task__cancel(t: Task) -> Unit ! Async[a] {
+  async_cancel(t)
+}
+
+/// Let the oldest waiting task run.
+total fn task__yield_now() -> Unit ! Async[a] {
+  async_yield()
+}
+
+/// Advance the group's virtual clock by `ms` milliseconds, then yield.
+total fn task__sleep(ms: Int) -> Unit ! Async[a] {
+  async_sleep(ms)
+}
+
+/// The group's virtual clock in milliseconds (0 at the start).
+total fn task__now() -> Int ! Async[a] {
+  async_now()
+}
+
+/// Run `body` as a structured task scope: tasks it spawns run cooperatively
+/// in a deterministic order (spawn order, at `join`, `yield_now`, `sleep`
+/// and the scope's end), and none outlives the scope: every task still
+/// waiting when `body` returns runs before `group` does. Returns `body`'s
+/// value and every task's outcome in spawn order.
+pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e {
+  handle body() state st = ([], 0, 0) {
+    return(x) => {
+      let (slots, _, _) = st
+      let done = task_run_upto(slots, len(slots) - 1)
+      (x, task_outcomes(done))
+    },
+    async_spawn(w, fin) => {
+      let (slots, clock, next) = st
+      st = (push(slots, Waiting(w, fin)), clock, next)
+      resume(Task(len(slots)))
+    },
+    async_join(t) => {
+      let (slots, clock, next) = st
+      let Task(i) = t
+      let done = task_run_upto(slots, i)
+      st = (done, clock, next)
+      resume(task_outcome_at(done, i))
+    },
+    async_cancel(t) => {
+      let (slots, clock, next) = st
+      let Task(i) = t
+      st = (task_cancel_at(slots, i), clock, next)
+      resume(())
+    },
+    async_yield() => {
+      let (slots, clock, next) = st
+      let done = task_run_next(slots, 0)
+      st = (done, clock, next)
+      resume(())
+    },
+    async_sleep(ms) => {
+      let (slots, clock, next) = st
+      let done = task_run_next(slots, 0)
+      st = (done, clock + max(ms, 0), next)
+      resume(())
+    },
+    async_now() => {
+      let (_, clock, _) = st
+      resume(clock)
+    },
+  }
+}
+
+/// Run every waiting task at index `<= i`, in order.
+fn task_run_upto(slots: Array[TaskSlot[a]], i: Int) -> Array[TaskSlot[a]] {
+  task_run_from(slots, 0, min(i, len(slots) - 1))
+}
+
+fn task_run_from(slots: Array[TaskSlot[a]], j: Int, i: Int) -> Array[TaskSlot[a]]
+  decreases i + 1 - j
+{
+  if j > i {
+    slots
+  } else {
+    task_run_from(task_run_one(slots, j), j + 1, i)
+  }
+}
+
+/// Run task `j` if it is waiting.
+fn task_run_one(slots: Array[TaskSlot[a]], j: Int) -> Array[TaskSlot[a]] {
+  match slots[j] {
+    Waiting(w, _) => prim::set(slots, j, Finished(Done(w()))),
+    Finished(_) => slots,
+  }
+}
+
+/// Run the oldest waiting task at index `>= j`, if any.
+fn task_run_next(slots: Array[TaskSlot[a]], j: Int) -> Array[TaskSlot[a]]
+  decreases len(slots) - j
+{
+  if j >= len(slots) {
+    slots
+  } else {
+    match slots[j] {
+      Waiting(_, _) => task_run_one(slots, j),
+      Finished(_) => task_run_next(slots, j + 1),
+    }
+  }
+}
+
+fn task_cancel_at(slots: Array[TaskSlot[a]], i: Int) -> Array[TaskSlot[a]] {
+  if i < 0 or i >= len(slots) {
+    slots
+  } else {
+    match slots[i] {
+      Waiting(_, None) => prim::set(slots, i, Finished(Cancelled(None))),
+      Waiting(_, Some(fin)) => prim::set(slots, i, Finished(Cancelled(Some(fin())))),
+      Finished(_) => slots,
+    }
+  }
+}
+
+fn task_outcome_at(slots: Array[TaskSlot[a]], i: Int) -> Outcome[a] {
+  match slots[i] {
+    Finished(o) => o,
+    Waiting(_, _) => Cancelled(None),
+  }
+}
+
+fn task_outcomes(slots: Array[TaskSlot[a]]) -> Array[Outcome[a]] {
+  map(slots, fn(s) {
+    match s {
+      Finished(o) => o,
+      Waiting(_, _) => Cancelled(None),
+    }
+  })
+}
+
+/// The host network capability (deny by default for a dependency: `ker.caps`
+/// grants `Net` and lists the hosts it may reach in `net_hosts`). Hosts are
+/// IP literals or `localhost` (no name resolution). Prefer the `net::`
+/// wrappers, which work on `Listener` and `Conn` handles.
+pub effect Net {
+  net_listen(host: String, port: Int) -> Result[Int, IoError]
+  net_port(listener: Int) -> Int
+  net_accept(listener: Int) -> Result[Int, IoError]
+  net_connect(host: String, port: Int) -> Result[Int, IoError]
+  net_read(conn: Int, max: Int) -> Result[String, IoError]
+  net_write(conn: Int, data: String) -> Result[Int, IoError]
+  net_close(id: Int) -> Unit
+}
+
+/// A listening TCP socket.
+pub opaque type Listener = Listener(Int)
+
+/// A TCP connection.
+pub opaque type Conn = Conn(Int)
+
+/// Listen on `host:port` (port 0 picks a free port; see `net::port`).
+total fn net__listen(host: String, port: Int) -> Result[Listener, IoError] ! Net {
+  match net_listen(host, port) {
+    Ok(h) => Ok(Listener(h)),
+    Err(e) => Err(e),
+  }
+}
+
+/// The local port a listener is bound to.
+total fn net__port(l: Listener) -> Int ! Net {
+  let Listener(h) = l
+  net_port(h)
+}
+
+/// Wait for the next incoming connection.
+total fn net__accept(l: Listener) -> Result[Conn, IoError] ! Net {
+  let Listener(h) = l
+  match net_accept(h) {
+    Ok(c) => Ok(Conn(c)),
+    Err(e) => Err(e),
+  }
+}
+
+/// Connect to `host:port`.
+total fn net__connect(host: String, port: Int) -> Result[Conn, IoError] ! Net {
+  match net_connect(host, port) {
+    Ok(c) => Ok(Conn(c)),
+    Err(e) => Err(e),
+  }
+}
+
+/// Read up to `max` bytes (`""` at the end of the stream).
+total fn net__read(c: Conn, max: Int) -> Result[String, IoError] ! Net {
+  let Conn(h) = c
+  net_read(h, max)
+}
+
+/// Write `data`; returns the number of bytes written.
+total fn net__write(c: Conn, data: String) -> Result[Int, IoError] ! Net {
+  let Conn(h) = c
+  net_write(h, data)
+}
+
+/// Close a connection.
+total fn net__close(c: Conn) -> Unit ! Net {
+  let Conn(h) = c
+  net_close(h)
+}
+
+/// Close a listener.
+total fn net__close_listener(l: Listener) -> Unit ! Net {
+  let Listener(h) = l
+  net_close(h)
 }

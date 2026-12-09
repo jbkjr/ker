@@ -423,6 +423,8 @@ pub(crate) struct Machine<'p, 'h> {
     /// first use; `u32::MAX` until then.
     fn_class: Vec<u32>,
     class_ids: HashMap<String, u32>,
+    /// v0.6: the `std::shared` cells (`prim::shared_new` returns an index).
+    pub(super) shared_cells: Vec<Value<'p>>,
 }
 
 /// The evaluator intrinsics of the effect-law harness (v0.4-rc3, Fable
@@ -491,6 +493,21 @@ impl<'p, 'h> Machine<'p, 'h> {
             depth_limit: MAX_EVAL_FRAMES,
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
+            shared_cells: Vec::new(),
+        }
+    }
+
+    /// v0.6 `prim::isolate_run`: call closure `f` with no arguments under a
+    /// trap boundary. A trap (any category but an uncaught `Throw`, which
+    /// a pure thunk cannot raise) becomes `Err((category, message))`; the
+    /// machine's own stack is restored either way.
+    pub(super) fn isolate_call(&mut self, f: &Value<'p>) -> R<Result<Value<'p>, (String, String)>> {
+        let Value::Closure(c) = f else { return Err(self.internal("isolate::run: not a closure")) };
+        let (func, caps) = (c.func, c.captures.clone());
+        match self.call_nested(func, caps) {
+            Ok(v) => Ok(Ok(v)),
+            Err(e) if e.is_unhandled_throw => Err(e),
+            Err(e) => Ok(Err((crate::eval::trap::trap_info_category(e.category).to_string(), e.message))),
         }
     }
 

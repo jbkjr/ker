@@ -17,8 +17,13 @@
 //! (a package's own modules) and `kiface:NAME/..` (a dependency's templates
 //! specialized in a client). The root package is never restricted.
 //!
-//! `net_hosts` has nothing to attach to yet: Ker has no network host
-//! operations, so no code can reach the network.
+//! v0.6: `net_hosts` scopes `Net` the same way. Every `net_connect` /
+//! `net_listen` a dependency performs first probes the host with the
+//! dependency's host patterns (mode `connect to` / `listen on`); a host
+//! outside them is replaced by a denial marker that the host's network
+//! layer refuses with `E_NET_DENIED` before any socket is created. A
+//! dependency without a `Net` grant, or with no `net_hosts`, reaches no
+//! host (deny by default).
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -98,6 +103,14 @@ impl ScopePolicy {
                 };
                 scopes.insert(cap, s);
             }
+            // v0.6 `Net`: a dependency reaches only its grant's `net_hosts`
+            // (deny by default: no grant, or a grant without hosts, reaches
+            // nothing).
+            let hosts = match grant {
+                Some(g) if g.caps.contains(&Capability::Net) => g.net_hosts.clone(),
+                _ => Vec::new(),
+            };
+            scopes.insert(Capability::Net, Some(hosts));
             packages.insert(name.clone(), DirScope { scopes });
         }
         Ok(ScopePolicy { packages })
@@ -172,6 +185,7 @@ fn site(p: &Program, probe: EffectIdx, rhs: &IrRhs) -> Option<Capability> {
             match (ed.host, ed.name.as_str(), name) {
                 (true, "ReadFS", Some("read_file")) => Some(Capability::ReadFS),
                 (true, "WriteFS", Some("write_file")) => Some(Capability::WriteFS),
+                (true, "Net", Some("net_connect" | "net_listen")) => Some(Capability::Net),
                 _ => None,
             }
         }
@@ -179,6 +193,15 @@ fn site(p: &Program, probe: EffectIdx, rhs: &IrRhs) -> Option<Capability> {
         IrRhs::Builtin { op: BuiltinOp::OpenWriteDir, args, .. } if !args.is_empty() => Some(Capability::WriteDir),
         IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => site(p, probe, body),
         _ => None,
+    }
+}
+
+/// Whether the `Net` operation in `rhs` (see [`site`]) is `net_listen`.
+fn net_listen_site(p: &Program, rhs: &IrRhs) -> bool {
+    match rhs {
+        IrRhs::Perform { effect, op, .. } => p.effects.get(effect.index()).and_then(|e| e.ops.get(*op as usize)).is_some_and(|o| o.name == "net_listen"),
+        IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => net_listen_site(p, body),
+        _ => false,
     }
 }
 
@@ -360,7 +383,13 @@ impl Rewriter<'_> {
                 let (s, r, x, err, p2) = (self.local(), self.local(), self.local(), self.local(), self.local());
                 *path_arg(&mut rhs).expect("path argument") = Atom::Local(p2);
                 self.probes += 1;
-                let mode = if cap.writes() { "write" } else { "read" };
+                let mode = if cap == Capability::Net {
+                    if net_listen_site(self.p, &rhs) { "listen on" } else { "connect to" }
+                } else if cap.writes() {
+                    "write"
+                } else {
+                    "read"
+                };
                 let prefix = format!("{}{}\u{1}{}\u{1}{}\u{1}", CAPS_PROBE_MAGIC, self.pkg, mode, dirs.join("\u{2}"));
                 let denied = format!("{}dependency `{}`: the scope probe failed", CAPS_DENIED_PREFIX, self.pkg);
                 let pr = self.probe;

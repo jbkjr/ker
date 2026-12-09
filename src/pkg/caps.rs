@@ -133,6 +133,12 @@ impl fmt::Display for Capability {
 /// table ([`native_ffi_requirement`]), so no effect label maps to it.
 pub fn capability_for_effect(label: &str) -> Option<Capability> {
     let base = label.split('@').next().unwrap_or(label);
+    // A standard-library module's host effect (`std::process::Process`)
+    // maps like its bare name.
+    let base = match base.strip_prefix("std::").and_then(|r| r.split_once("::")) {
+        Some((_, name)) => name,
+        None => base,
+    };
     match base {
         "Stdout" | "Stderr" | "Stdin" | "Console" => Some(Capability::Console),
         "NativeFFI" => None,

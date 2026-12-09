@@ -115,3 +115,44 @@ test "process refuses shells and bad specs" {
   let ok3 = code_of(echo_host(fn() { run(clear_env(in_dir(with_stdin(command("cat"), "x"), "/tmp")), 1000) })) == "ok"
   assert ok3
 }
+
+/// A test double that reports every field of the spec it is asked to run
+/// (and answers with the timeout as the status).
+fn spec_host(body: () -> a ! {Process | e}) -> a ! e {
+  handle body() {
+    spawn(spec, t) => {
+      let vars = str::join(map(spec.env, fn(kv) {
+        let (k, v) = kv
+        "{k}={v}"
+      }), ",")
+      let dir = match spec.cwd {
+        Some(d) => d,
+        None => "-",
+      }
+      resume(Ok(ProcessOutput { status: t, stdout: "{spec.program}|{str::join(spec.args, " ")}|{vars}|{spec.clear_env}|{dir}|{spec.stdin}", stderr: "" }))
+    },
+  }
+}
+
+test "process specs carry every field to the host" {
+  let plain = match spec_host(fn() { run(command("ls"), 5) }) {
+    Ok(o) => o.stdout == "ls|||false|-|" and o.status == 5,
+    Err(_) => false,
+  }
+  assert plain
+  let full = match spec_host(fn() { run(with_stdin(in_dir(clear_env(env(args(arg(command("cat"), "-n"), ["a", "b"]), "K", "V")), "/tmp"), "in"), 9) }) {
+    Ok(o) => o.stdout == "cat|-n a b|K=V|true|/tmp|in",
+    Err(_) => false,
+  }
+  assert full
+}
+
+test "process accepts well-formed environment names" {
+  let ok = code_of(echo_host(fn() { run(env(env(command("ls"), "K", "V"), "PATH", "/bin"), 1000) })) == "ok"
+  assert ok
+  let status = match echo_host(fn() { run(command("ls"), 1000) }) {
+    Ok(o) => o.status,
+    Err(_) => -1,
+  }
+  assert status == 0
+}

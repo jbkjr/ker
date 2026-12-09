@@ -282,7 +282,11 @@ fn collect_effect(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item
             r.exports[m].values.insert(op.name.clone(), ValueRef::Op(oid));
         }
     }
-    let host = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats");
+    // v0.6: `Net` (prelude) and `std::process`'s `Process` reach the host
+    // too: an unhandled operation goes to the host's network / process
+    // layer (and is recorded by `ker run --record`).
+    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net"))
+        || (e.name == "Process" && r.modules[m].path == ["std", "process"]);
     // Thread-safety metadata: the host console streams, file
     // system and clock are certified thread-safe; the
     // context-bound RNG, the runtime counters, user effects
@@ -418,6 +422,19 @@ fn resolve_impl_traits(r: &mut Resolved, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+/// The loaded embedded standard-library module (`std::json`) that the
+/// `use` path names from module `importer`: the module itself
+/// (`use std::json`, `use std::json::{parse}`) or the module of one of its
+/// items (`use std::json::parse`). A module's own path never names itself,
+/// so `std::fs` can still re-export the prelude's `std::fs` sub-module.
+pub(super) fn stdlib_import_target(r: &Resolved, path: &[String], importer: usize) -> Option<usize> {
+    if path.len() < 2 || path[0] != STD_MODULE {
+        return None;
+    }
+    let find = |p: &[String]| r.modules.iter().position(|m| m.path == p && !m.is_std());
+    find(&path[..2]).filter(|t| *t != importer && path.len() <= 3)
+}
+
 /// Modules in dependency order (each after the modules it `use`s), with
 /// `E_MODULE_CYCLE` reported for every `use` that closes a cycle. The
 /// module graph within a package must be a DAG.
@@ -430,6 +447,9 @@ fn module_order(r: &Resolved, diags: &mut Vec<Diagnostic>) -> Vec<usize> {
         for item in &module.ast.items {
             if let ItemKind::Use(u) = &item.kind {
                 if u.path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
+                    if let Some(t) = stdlib_import_target(r, &u.path, m) {
+                        edges[m].push((t, u.span));
+                    }
                     continue;
                 }
                 let target = find(&u.path).or_else(|| if u.path.len() >= 2 { find(&u.path[..u.path.len() - 1]) } else { None });
@@ -506,8 +526,12 @@ fn apply_use(r: &Resolved, u: &UseDecl, scope_in: &ModScope, scope: &mut ModScop
         }
         found
     };
+    // v0.6: an embedded standard-library module (`std::json`) is imported
+    // like any other module, below.
+    let importer = r.modules.iter().position(|m| m.source == source).unwrap_or(usize::MAX);
+    let stdlib_module = stdlib_import_target(r, path, importer).is_some();
     // std and its sub-modules.
-    if path.first().map(|s| s.as_str()) == Some(STD_MODULE) {
+    if path.first().map(|s| s.as_str()) == Some(STD_MODULE) && !stdlib_module {
         if path.get(1).map(|s| s.as_str()) == Some("sorted_set") {
             diags.push(
                 Diagnostic::error("E_UNKNOWN_MODULE", source, u.span, "`std::sorted_set` was merged into `std::set`.".to_string())

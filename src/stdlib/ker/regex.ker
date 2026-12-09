@@ -149,13 +149,14 @@ fn parse_atom(st0: PState) -> (PState, Node) {
   } else if c == "\\" {
     let (s2, it) = escape_item(st)
     match it {
-      Some(CRange(a, b)) => if a == b { (s2, NPred(PLit(a))) } else { (s2, NPred(PClass(false, [CRange(a, b)]))) },
+      // An escape outside a class names one character (`\n`, `\.`, ...).
+      Some(CRange(a, _)) => (s2, NPred(PLit(a))),
       Some(other) => (s2, NPred(PClass(false, [other]))),
       None => (s2, NEmpty),
     }
   } else if c == "(" {
     var s2 = st
-    var idx = -1
+    var group = None
     if peek(s2) == "?" {
       if s2.pos + 1 < len(s2.cs) and s2.cs[s2.pos + 1] == ":" {
         s2 = PState { ..s2, pos: s2.pos + 2 }
@@ -163,15 +164,19 @@ fn parse_atom(st0: PState) -> (PState, Node) {
         s2 = fail(s2, "only `(?:...)` groups are supported")
       }
     } else {
-      idx = s2.groups + 1
-      s2 = PState { ..s2, groups: idx }
+      let g = s2.groups + 1
+      group = Some(g)
+      s2 = PState { ..s2, groups: g }
     }
     let (s3, inner) = parse_alt(s2)
     if peek(s3) != ")" {
       (fail(s3, "unclosed `(`"), NEmpty)
     } else {
       let s4 = PState { ..s3, pos: s3.pos + 1 }
-      if idx < 0 { (s4, inner) } else { (s4, NGroup(idx, inner)) }
+      match group {
+        Some(g) => (s4, NGroup(g, inner)),
+        None => (s4, inner),
+      }
     }
   } else if c == ")" {
     (fail(st0, "unmatched `)`"), NEmpty)
@@ -182,15 +187,24 @@ fn parse_atom(st0: PState) -> (PState, Node) {
   }
 }
 
+/// The decimal number at `st.pos` (one character parses as an integer
+/// exactly when it is a digit), or -1 when there is no digit.
 fn read_number(st0: PState) -> (PState, Int) {
   var st = st0
-  var v = -1
-  while is_digit(peek(st)) and v < 100000 {
-    let d = match str::parse_int(peek(st)) { Ok(k) => k, Err(_) => 0 }
-    v = if v < 0 { d } else { v * 10 + d }
-    st = PState { ..st, pos: st.pos + 1 }
+  var v = 0
+  var digits = 0
+  var going = true
+  while going and v < 100000 {
+    match str::parse_int(peek(st)) {
+      Ok(d) => {
+        v = v * 10 + d
+        digits += 1
+        st = PState { ..st, pos: st.pos + 1 }
+      }
+      Err(_) => { going = false }
+    }
   }
-  (st, v)
+  (st, if digits > 0 { v } else { -1 })
 }
 
 /// `{m}`, `{m,}` or `{m,n}` at `st.pos` (on the `{`): the bounds, or `None`
@@ -300,11 +314,13 @@ fn emit(prog0: Array[Inst], n: Node) -> Array[Inst] {
       var i = 0
       while i < len(bs) {
         if i + 1 < len(bs) {
+          // Placeholders (self-targets) are patched once the targets exist.
           let split = len(prog)
-          prog = push(prog, ISplit(0, 0))
+          prog = push(prog, ISplit(split, split))
           prog = emit(prog, bs[i])
-          jumps = push(jumps, len(prog))
-          prog = push(prog, IJmp(0))
+          let jump = len(prog)
+          jumps = push(jumps, jump)
+          prog = push(prog, IJmp(jump))
           prog[split] = ISplit(split + 1, len(prog))
         } else {
           prog = emit(prog, bs[i])
@@ -326,7 +342,7 @@ fn emit(prog0: Array[Inst], n: Node) -> Array[Inst] {
       }
       if hi < 0 {
         let split = len(prog)
-        prog = push(prog, ISplit(0, 0))
+        prog = push(prog, ISplit(split, split))
         prog = emit(prog, body)
         prog = push(prog, IJmp(split))
         prog[split] = if greedy { ISplit(split + 1, len(prog)) } else { ISplit(len(prog), split + 1) }
@@ -334,8 +350,9 @@ fn emit(prog0: Array[Inst], n: Node) -> Array[Inst] {
         var splits = []
         var r = lo
         while r < hi {
-          splits = push(splits, len(prog))
-          prog = push(prog, ISplit(0, 0))
+          let s = len(prog)
+          splits = push(splits, s)
+          prog = push(prog, ISplit(s, s))
           prog = emit(prog, body)
           r += 1
         }
@@ -387,6 +404,9 @@ fn add_thread(prog: Array[Inst], list0: Threads, pc0: Int, pos: Int, slots0: Arr
     top -= 1
     var pc = stack_pc[top]
     var slots = stack_slots[top]
+    // A thread stops at the first instruction it has already visited: a
+    // failed anchor or a consuming instruction stays put, so the next
+    // pass ends it.
     var going = true
     while going {
       if list.seen[pc] {
@@ -407,15 +427,14 @@ fn add_thread(prog: Array[Inst], list0: Threads, pc0: Int, pos: Int, slots0: Arr
             pc = a
           },
           ISave(s) => {
-            if s < len(slots) { slots[s] = pos }
+            slots[s] = pos
             pc += 1
           },
-          IStart => if pos == 0 { pc += 1 } else { going = false },
-          IEnd => if pos == n { pc += 1 } else { going = false },
+          IStart => { if pos == 0 { pc += 1 } },
+          IEnd => { if pos == n { pc += 1 } },
           _ => {
             list.pcs = push(list.pcs, pc)
             list.caps = push(list.caps, slots)
-            going = false
           },
         }
       }
@@ -500,7 +519,8 @@ pub fn captures(re: Regex, text: String) -> Option[Array[Option[(Int, Int)]]] {
       var out = []
       var g = 0
       while g <= re.groups {
-        out = push(out, if s[2 * g] < 0 or s[2 * g + 1] < 0 { None } else { Some((s[2 * g], s[2 * g + 1])) })
+        // A matching thread sets a group's end whenever it set its start.
+        out = push(out, if s[2 * g] < 0 { None } else { Some((s[2 * g], s[2 * g + 1])) })
         g += 1
       }
       Some(out)
@@ -517,7 +537,8 @@ fn all_matches(re: Regex, cs: Array[String]) -> Array[Array[Int]] {
       None => { going = false },
       Some(s) => {
         out = push(out, s)
-        at = if s[1] == s[0] { s[1] + 1 } else { s[1] }
+        // After an empty match, step past it.
+        at = max(s[1], s[0] + 1)
       },
     }
   }
@@ -554,18 +575,27 @@ pub fn replace_all(re: Regex, text: String, rep: String) -> String {
     out = push(out, span_text(cs, last, s[0]))
     var i = 0
     while i < len(rs) {
-      if rs[i] == "$" and i + 1 < len(rs) and rs[i + 1] == "$" {
-        out = push(out, "$")
-        i += 2
-      } else if rs[i] == "$" and i + 1 < len(rs) and is_digit(rs[i + 1]) {
-        let g = match str::parse_int(rs[i + 1]) { Ok(k) => k, Err(_) => 0 }
-        if g <= re.groups and s[2 * g] >= 0 and s[2 * g + 1] >= 0 {
-          out = push(out, span_text(cs, s[2 * g], s[2 * g + 1]))
-        }
-        i += 2
-      } else {
+      let next = if i + 1 < len(rs) { rs[i + 1] } else { "" }
+      if rs[i] != "$" {
         out = push(out, rs[i])
         i += 1
+      } else if next == "$" {
+        out = push(out, "$")
+        i += 2
+      } else {
+        // `$` then a digit names a group; otherwise the `$` is literal.
+        match str::parse_int(next) {
+          Ok(g) => {
+            if g <= re.groups and s[2 * g] >= 0 {
+              out = push(out, span_text(cs, s[2 * g], s[2 * g + 1]))
+            }
+            i += 2
+          }
+          Err(_) => {
+            out = push(out, "$")
+            i += 1
+          }
+        }
       }
     }
     last = s[1]
@@ -574,10 +604,21 @@ pub fn replace_all(re: Regex, text: String, rep: String) -> String {
   str::join(out, "")
 }
 
+/// A test pattern; one that does not compile fails the test.
 fn re(p: String) -> Regex {
   match compile(p) {
     Ok(r) => r,
-    Err(_) => Regex { pattern: p, prog: [IMatch], groups: 0 },
+    Err(e) => {
+      panic("test pattern `{p}` does not compile: {e.message}")
+      Regex { pattern: p, prog: [], groups: e.pos }
+    }
+  }
+}
+
+fn error_message(p: String) -> String {
+  match compile(p) {
+    Ok(_) => "",
+    Err(e) => e.message,
   }
 }
 
@@ -617,11 +658,42 @@ test "regex replace_all" {
 
 test "regex errors" {
   var ok = true
-  for p in ["(", ")", "[a", "a**", "*a", "a{{3,1}}", "a{{101}}", "\\q", "(?=a)", "^*"] {
+  for p in ["(", ")", "[a", "a**", "*a", "+a", "?a", "a{{3,1}}", "a{{2,0}}", "a{{101}}", "a{{101,}}", "a{{1,101}}", "\\q", "(?=a)", "(?", "^*", "$*", "(?:)*", "(?:^)*", "[a-"] {
     if compiles(p) { ok = false }
   }
   assert ok
-  let ok2 = is_match(re("a{{,3}}"), "a{{,3}}")
+  let ok2 = is_match(re("a{{,3}}"), "a{{,3}}") and find(re("a{{,3}}"), "xa{{,3}}") == Some((1, 6)) and find(re("a{{2,3x"), "a{{2,3x") == Some((0, 6))
+  assert ok2
+  let ok3 = compiles("a{{100}}") and compiles("a{{1,100}}") and compiles("[a-a]") and error_message("a\\") == "trailing backslash" and error_message("\\q") == "unknown escape `\\q`"
+  assert ok3
+}
+
+test "regex escapes and classes" {
+  let ok = find_all(re("\\w+"), "ab_Z9 -yz,AZ") == [(0, 5), (7, 9), (10, 12)] and is_match(re("^\\w$"), "B") and find(re("\\W"), "a_9-") == Some((3, 4))
+  assert ok
+  let ok2 = find_all(re("\\s"), "a b\tc\nd\re") == [(1, 2), (3, 4), (5, 6), (7, 8)] and find(re("\\S+"), " \tab ") == Some((2, 4)) and find(re("\\D"), "12a") == Some((2, 3))
+  assert ok2
+  let ok3 = is_match(re("[^a]"), "^") and is_match(re("[]a]"), "]") and is_match(re("[\\d]"), "5") and not is_match(re("[\\d]"), "\\")
+  assert ok3
+  let ok4 = is_match(re("[a]b"), "ab") and not is_match(re("[a]b"), "bb") and is_match(re("[a-]"), "-") and not is_match(re("[a-]"), "b") and is_match(re("[a-a]"), "a")
+  assert ok4
+}
+
+test "regex groups and counted repetition" {
+  let ok = captures(re("(y)(?:x)"), "zyx") == Some([Some((1, 3)), Some((1, 2))]) and captures(re("(a*)b"), "b") == Some([Some((0, 1)), Some((0, 0))])
+  assert ok
+  let ok2 = find(re("ab?c"), "ac") == Some((0, 2)) and find(re("ab?c"), "abc") == Some((0, 3)) and find(re("a{{2,}}"), "aaaa") == Some((0, 4))
+  assert ok2
+  let ok3 = find(re("ba{{0}}c"), "bc") == Some((0, 2)) and find(re("ba{{0,0}}c"), "bc") == Some((0, 2)) and find(re("ba{{0,0}}c"), "bac") == None
+  assert ok3
+  let ok4 = find(re("a{{1,3}}?"), "aaa") == Some((0, 1)) and find(re("a{{1,3}}?b"), "aaab") == Some((0, 4)) and find(re("a|b"), "xb") == Some((1, 2))
+  assert ok4
+}
+
+test "regex replacement templates" {
+  let ok = replace_all(re("(b)"), "abc", "x1y") == "ax1yc" and replace_all(re("b"), "abc", "x$") == "ax$c" and replace_all(re("b"), "abc", "$a") == "a$ac"
+  assert ok
+  let ok2 = replace_all(re("(b)"), "abc", "[$5]") == "a[]c" and replace_all(re("(x)|b"), "abc", "[$1]") == "a[]c"
   assert ok2
 }
 

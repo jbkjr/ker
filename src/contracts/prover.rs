@@ -2430,6 +2430,7 @@ pub(super) fn builtin_may_trap(name: &str, module: Option<&str>, vals: &[AV]) ->
                 "str",
                 "len" | "char_len" | "chars" | "parse_int" | "parse_float" | "starts_with" | "ends_with" | "trim" | "contains" | "join"
             ) | ("array", "len" | "scale" | "sum" | "sort")
+                | ("prim", "codepoint_str")
         );
     }
     match name {

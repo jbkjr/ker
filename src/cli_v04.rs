@@ -141,6 +141,9 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
     // A16/F-H3: `ker test` loads `tests/**` and the dev-dependencies;
     // `ker audit` lists the dev-dependencies' capabilities too (rc5).
     coord.resolve.include_dev = matches!(cmd, "test" | "audit");
+    // v0.6: `ker audit` is the review before a grant, so it lists ungranted
+    // and stale grants instead of refusing them (it runs no package code).
+    coord.review_grants = cmd == "audit";
     if cmd == "build" || (cmd == "run" && super::wants_native(opts)) {
         return native_package(cmd, opts, root, &mut coord, out, err);
     }
@@ -203,12 +206,23 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 Ok(d) => d,
                 Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
             };
+            // v0.6: the root's own `[native]` table (its C code needs no
+            // grant: it is the package being built).
+            let root_native = wb.graph.packages.get(&wb.graph.root).and_then(|p| NativeAudit::of(p, None));
             if json {
                 let rows: Vec<Json> = deps.iter().map(DepCaps::to_json).collect();
-                let doc = a.to_json().with("tool_version", crate::pkg::TOOL_VERSION).with("package", scope.name.as_str()).with("dependencies", Json::Array(rows));
+                let doc = a
+                    .to_json()
+                    .with("tool_version", crate::pkg::TOOL_VERSION)
+                    .with("package", scope.name.as_str())
+                    .with("native", root_native.as_ref().map(NativeAudit::to_json).unwrap_or(Json::Null))
+                    .with("dependencies", Json::Array(rows));
                 let _ = writeln!(out, "{}", doc.to_pretty());
             } else {
                 let _ = write!(out, "{}", a.render());
+                if let Some(n) = &root_native {
+                    let _ = write!(out, "\nnative (root package {}):\n{}", scope.name, n.render("  "));
+                }
                 let _ = write!(out, "{}", render_dependency_caps(&deps));
             }
             exit_ok(&c)
@@ -263,6 +277,8 @@ struct DepCaps {
     read_dirs: Vec<String>,
     write_dirs: Vec<String>,
     net_hosts: Vec<String>,
+    /// v0.6: the dependency's `[native]` table, when it declares anything.
+    native: Option<NativeAudit>,
 }
 
 impl DepCaps {
@@ -278,6 +294,69 @@ impl DepCaps {
             .with("read_dirs", self.read_dirs.clone())
             .with("write_dirs", self.write_dirs.clone())
             .with("net_hosts", self.net_hosts.clone())
+            .with("native", self.native.as_ref().map(NativeAudit::to_json).unwrap_or(Json::Null))
+    }
+}
+
+/// A package's declarative `[native]` C packaging in `ker audit` (v0.6):
+/// what C it compiles and links, the digest the lockfile pins over those
+/// inputs, and whether the consumer granted `NativeFFI`.
+struct NativeAudit {
+    c_sources: Vec<String>,
+    include_dirs: Vec<String>,
+    headers: Vec<String>,
+    libs: Vec<String>,
+    pkg_config: Vec<String>,
+    native_digest: Option<String>,
+    /// `None` for the root package (its own C code needs no grant);
+    /// otherwise whether the root's `ker.caps` grants this dependency
+    /// `NativeFFI` (at its current digest).
+    native_ffi_granted: Option<bool>,
+}
+
+impl NativeAudit {
+    fn of(p: &crate::pkg::lock::ResolvedPackage, native_ffi_granted: Option<bool>) -> Option<NativeAudit> {
+        let spec = p.manifest.native.as_ref().filter(|n| n.requires_native_ffi())?;
+        Some(NativeAudit {
+            c_sources: spec.c_sources.clone(),
+            include_dirs: spec.include_dirs.clone(),
+            headers: spec.headers.clone(),
+            libs: spec.libs.clone(),
+            pkg_config: spec.pkg_config.0.clone(),
+            native_digest: p.native_digest.clone(),
+            native_ffi_granted,
+        })
+    }
+
+    fn grant_text(&self) -> &'static str {
+        match self.native_ffi_granted {
+            None => "not needed (root package)",
+            Some(true) => "granted",
+            Some(false) => "NOT granted (add \"NativeFFI\" to this dependency's ker.caps grant)",
+        }
+    }
+
+    fn to_json(&self) -> Json {
+        Json::obj()
+            .with("c_sources", self.c_sources.clone())
+            .with("include_dirs", self.include_dirs.clone())
+            .with("headers", self.headers.clone())
+            .with("libs", self.libs.clone())
+            .with("pkg_config", self.pkg_config.clone())
+            .with("native_digest", self.native_digest.clone().map(Json::Str).unwrap_or(Json::Null))
+            .with("requires", "NativeFFI")
+            .with("native_ffi_granted", self.native_ffi_granted.map(Json::Bool).unwrap_or(Json::Null))
+    }
+
+    fn render(&self, indent: &str) -> String {
+        let list = |v: &[String]| if v.is_empty() { "none".to_string() } else { v.join(", ") };
+        let mut s = String::new();
+        for (k, v) in [("c_sources", &self.c_sources), ("include_dirs", &self.include_dirs), ("headers", &self.headers), ("libs", &self.libs), ("pkg_config", &self.pkg_config)] {
+            s.push_str(&format!("{indent}{k}: {}\n", list(v)));
+        }
+        s.push_str(&format!("{indent}native_digest: {}\n", self.native_digest.as_deref().unwrap_or("none")));
+        s.push_str(&format!("{indent}NativeFFI: {}\n", self.grant_text()));
+        s
     }
 }
 
@@ -291,7 +370,9 @@ fn dependency_caps(wb: &WorkspaceBuild) -> Result<Vec<DepCaps>, PkgError> {
         let (Some(p), Some(b)) = (wb.graph.packages.get(&name), wb.get(&name)) else { continue };
         let required: Vec<String> = b.kiface.required_capabilities().iter().map(|c| c.as_str().to_string()).collect();
         let g = caps.grants.get(&name);
+        let ffi = g.is_some_and(|g| g.dep_digest == p.digest && g.caps.contains(&crate::pkg::caps::Capability::NativeFFI));
         rows.push(DepCaps {
+            native: NativeAudit::of(p, Some(ffi)),
             name: name.clone(),
             version: p.version.to_string(),
             digest: p.digest.clone(),
@@ -327,6 +408,10 @@ fn render_dependency_caps(deps: &[DepCaps]) -> String {
                     }
                 }
             }
+        }
+        if let Some(n) = &d.native {
+            out.push_str("    native:\n");
+            out.push_str(&n.render("      "));
         }
     }
     out
