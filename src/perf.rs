@@ -264,8 +264,9 @@ struct Iteration<'a> {
     /// pattern if any, the bound value, the span to report).
     binds: Vec<(usize, Vec<NodeId>, Option<&'a Pat>, &'a Expr, Span)>,
     /// Whole-variable assignments `v = e` (not `v += e`, not `v[i] = e`):
-    /// (position, binder, value).
-    writes: Vec<(usize, NodeId, &'a Expr)>,
+    /// (position, binder, value, a direct statement of the loop body, so
+    /// it runs on every iteration).
+    writes: Vec<(usize, NodeId, &'a Expr, bool)>,
     /// Reads of a local, by position (an element update `v[i] = e` reads `v`).
     reads: Vec<(NodeId, usize)>,
     /// Binders declared inside the iteration (they die with it).
@@ -288,7 +289,7 @@ fn iteration<'a>(r: &Resolved, stmts: &[&'a Stmt], body: &'a Block) -> Iteration
             Stmt::Assign { target, op, value, span } => {
                 let Some(Res::Local(LocalId(b))) = r.res.get(&target.id) else { continue };
                 if target.segs.is_empty() && op.is_none() {
-                    it.writes.push((span.start, *b, value));
+                    it.writes.push((span.start, *b, value, body.stmts.iter().any(|t| std::ptr::eq(t, *s))));
                 } else {
                     it.reads.push((*b, target.name_span.start));
                 }
@@ -369,16 +370,20 @@ fn copy_forcing_alias(r: &Resolved, it: &Iteration<'_>, stmts: &[&Stmt], x: Node
                 }
             }
         }
-        for (at, b, value) in &it.writes {
+        for (at, b, value, _) in &it.writes {
             if before(*at) && *b != x && holds(r, value, &set) && set.insert(*b) {
                 made.push((*b, *at, value.span));
                 changed = true;
             }
         }
     }
-    // A handle stored where it outlives the iteration.
-    for (_, b, value) in &it.writes {
-        if *b != x && !it.locals.contains(b) && holds(r, value, &set) {
+    // Unconditionally overwritten with something else after `at` and
+    // before the update: no longer an alias when the update runs.
+    let overwritten = |b: NodeId, at: usize| it.writes.iter().any(|(w, wb, v, every)| *every && *wb == b && *w > at && before(*w) && !holds(r, v, &BTreeSet::from([x])));
+    // A handle stored where it outlives the iteration (unless overwritten
+    // before the update, Astra rc4 F).
+    for (at, b, value, _) in &it.writes {
+        if *b != x && !it.locals.contains(b) && holds(r, value, &set) && !(before(*at) && overwritten(*b, *at)) {
             return Some(value.span);
         }
     }
@@ -395,10 +400,10 @@ fn copy_forcing_alias(r: &Resolved, it: &Iteration<'_>, stmts: &[&Stmt], x: Node
     made.sort_by_key(|m| m.1);
     for (b, at, span) in made {
         // Overwritten between becoming an alias and the update: dead.
-        if it.writes.iter().any(|(w, wb, v)| *wb == b && *w > at && before(*w) && !holds(r, v, &BTreeSet::from([x]))) {
+        if overwritten(b, at) {
             continue;
         }
-        let next_write = it.writes.iter().filter(|(w, wb, _)| *wb == b && *w >= update.end).map(|w| w.0).min().unwrap_or(usize::MAX);
+        let next_write = it.writes.iter().filter(|(w, wb, _, every)| *every && *wb == b && *w >= update.end).map(|w| w.0).min().unwrap_or(usize::MAX);
         if it.reads.iter().any(|(rb, p)| *rb == b && *p >= update.end && *p < next_write) {
             return Some(span);
         }

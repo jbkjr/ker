@@ -276,7 +276,17 @@ impl<'r> Lowerer<'r> {
                     TyCon::Unit => IrType::Unit,
                     TyCon::Array => IrType::Array(Box::new(a(0))),
                     TyCon::Adt(tid) => match self.type_map.get(tid) {
-                        Some(id) => IrType::Adt(*id, args.iter().map(|x| self.ir_with(x, leaf)).collect()),
+                        Some(id) => {
+                            let xs: Vec<IrType> = args.iter().map(|x| self.ir_with(x, leaf)).collect();
+                            if !xs.is_empty() {
+                                let mut seen = self.adt_insts.borrow_mut();
+                                let v = seen.entry(*id).or_default();
+                                if !v.contains(&xs) {
+                                    v.push(xs.clone());
+                                }
+                            }
+                            IrType::Adt(*id, xs)
+                        }
                         None => IrType::Erased,
                     },
                     TyCon::I8 => IrType::I8,
@@ -573,8 +583,10 @@ impl<'r> Lowerer<'r> {
     /// Record the hand-written impls of core trait `tr` on the data types
     /// inside `t` (for the evaluator's structural comparison / `show`).
     /// False when one is generic (its instance depends on type arguments
-    /// the runtime doesn't carry).
-    pub(super) fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty) -> bool {
+    /// the runtime doesn't carry). An impl for one instantiation of a
+    /// generic type (`impl Eq[Box[Int]]`) is checked once lowering is done
+    /// (`check_core_insts`); `site` is the function that asked.
+    pub(super) fn register_core_impls(&mut self, tr: TraitId, ct: CoreTrait, t: &Ty, site: DefId) -> bool {
         let r = self.r;
         let mut found: Vec<Ty> = Vec::new();
         t.walk(&mut |x| {
@@ -591,7 +603,7 @@ impl<'r> Lowerer<'r> {
         };
         let mut ok = true;
         for x in found {
-            let Ty::Con(TyCon::Adt(tid), _) = &x else { continue };
+            let Ty::Con(TyCon::Adt(tid), targs) = &x else { continue };
             let Some(Instance::Impl(imp, iargs)) = self.t.instance_for(r, tr, &x) else { continue };
             let Some((_, md)) = r.impls[imp.index()].methods.iter().find(|(n, _)| n == mname).cloned() else { continue };
             if !iargs.is_empty() {
@@ -599,6 +611,11 @@ impl<'r> Lowerer<'r> {
                 continue;
             }
             let Some(ty) = self.type_map.get(tid).copied() else { continue };
+            if !targs.is_empty() {
+                let args = targs.iter().map(|a| self.ir(a)).collect();
+                let quiet = r.def(site).name.starts_with("$law::eq");
+                self.inst_impls.push((ty, args, r.impls[imp.index()].def, quiet));
+            }
             if self.prog.core_impls.iter().any(|c| c.ty == ty && c.trait_ == ct) {
                 continue;
             }
@@ -606,6 +623,33 @@ impl<'r> Lowerer<'r> {
             self.prog.core_impls.push(CoreImpl { ty, trait_: ct, func });
         }
         ok
+    }
+
+    /// The runtime keys core impls by data type, not by its arguments, so
+    /// an impl for one instantiation (`impl Eq[Box[Int]]`, or an alias of
+    /// it) is only sound while the program uses no other instantiation of
+    /// that type. Otherwise it is dropped (values of the type compare
+    /// structurally), and a comparison the user wrote that needed it is
+    /// reported as unsupported; the law harness's speculative registration
+    /// is dropped silently, which only makes the law stricter.
+    pub(super) fn check_core_insts(&mut self) {
+        let seen = self.adt_insts.borrow().clone();
+        let mut reported = HashSet::new();
+        for (ty, args, def, quiet) in std::mem::take(&mut self.inst_impls) {
+            let others = seen.get(&ty).is_some_and(|v| v.iter().any(|a| !type_args_match(a, &args)));
+            if !others {
+                continue;
+            }
+            self.prog.core_impls.retain(|c| c.ty != ty);
+            if !quiet && reported.insert(def) {
+                let d = self.r.def(def);
+                let name = self.prog.types.get(ty.index()).map(|t| t.name.clone()).unwrap_or_default();
+                self.diags.push(
+                    Diagnostic::error("E_UNSUPPORTED_RUNTIME", d.source, d.span, format!("This impl covers one instantiation of `{}`, but the program also uses `{}` at other type arguments, and the evaluator cannot tell them apart inside a container.", name, name))
+                        .with_hint("Compare the value itself, not inside an array, tuple or record."),
+                );
+            }
+        }
     }
 }
 

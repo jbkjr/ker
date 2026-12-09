@@ -173,6 +173,9 @@ pub struct LawEntry {
     pub licenses_rewrites: bool,
     /// The generated `ker test` property, when one runs.
     pub test: Option<String>,
+    /// `without state` or `by obs` when an effect law skips comparing the
+    /// raw handler state; empty otherwise.
+    pub observe: String,
     pub file: String,
     pub line: usize,
 }
@@ -197,6 +200,7 @@ fn law_entries(c: &Checked) -> Vec<LawEntry> {
                 },
                 licenses_rewrites: l.status.licenses_rewrites(),
                 test: l.test_name.clone(),
+                observe: l.observe.clone(),
                 file: f.name.clone(),
                 line: f.line_col(l.span.start).line,
             }
@@ -1210,7 +1214,11 @@ impl Audit {
             for (l, label) in self.laws.iter().zip(&labels) {
                 let detail = match (&l.reason, &l.test) {
                     (Some(r), _) => format!("UNLAWFUL: {:?}", r),
-                    (None, Some(_)) => "tested by `ker test` (sampled, not proved)".to_string(),
+                    (None, Some(_)) if l.observe.is_empty() => "tested by `ker test` (sampled, not proved)".to_string(),
+                    (None, Some(_)) => match l.observe.strip_prefix("by ") {
+                        Some(f) => format!("tested by `ker test` by {f}: compares {f}() instead of the handler state (sampled, not proved)"),
+                        None => format!("tested by `ker test` {}: handler state not compared (sampled, not proved)", l.observe),
+                    },
                     (None, None) if l.kind == "effect" && l.instance.is_empty() => "unchecked (no `test laws` binding)".to_string(),
                     (None, None) if l.status == "unchecked" => "unchecked (generic impl: no generated inputs)".to_string(),
                     (None, None) => l.status.to_uppercase(),
@@ -1278,6 +1286,7 @@ impl Audit {
                                 .with("reason", opt(&l.reason))
                                 .with("licenses_rewrites", l.licenses_rewrites)
                                 .with("test", opt(&l.test))
+                                .with("observe", if l.observe.is_empty() { Json::Null } else { Json::from(l.observe.as_str()) })
                                 .with("file", l.file.as_str())
                                 .with("line", l.line)
                         })

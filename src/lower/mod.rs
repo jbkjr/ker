@@ -62,6 +62,7 @@ pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roo
     l.extra_roots = roots.to_vec();
     l.roots();
     l.drain();
+    l.check_core_insts();
     if !l.diags.is_empty() {
         return Err(l.diags);
     }
@@ -168,6 +169,13 @@ pub struct Lowerer<'r> {
     t: &'r Typed,
     prog: Program,
     type_map: HashMap<TypeId, TypeIdx>,
+    /// Every argument list each generic data type is lowered at (see
+    /// `check_core_insts`).
+    adt_insts: std::cell::RefCell<HashMap<TypeIdx, Vec<Vec<IrType>>>>,
+    /// Core impls registered for one instantiation of a generic type
+    /// (`impl Eq[Box[Int]]`): type, its arguments, the impl's def, and
+    /// whether only the law harness asked for it.
+    inst_impls: Vec<(TypeIdx, Vec<IrType>, DefId, bool)>,
     effect_map: HashMap<EffectId, EffectIdx>,
     instances: HashMap<String, FnId>,
     wrappers: HashMap<String, FnId>,
@@ -232,6 +240,8 @@ impl<'r> Lowerer<'r> {
                 exports: vec![],
             },
             type_map: HashMap::new(),
+            adt_insts: Default::default(),
+            inst_impls: Vec::new(),
             effect_map: HashMap::new(),
             instances: HashMap::new(),
             wrappers: HashMap::new(),

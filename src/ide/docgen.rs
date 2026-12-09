@@ -187,7 +187,10 @@ fn fence_of(line: &str) -> Option<(char, usize, &str)> {
 /// indentation (at most three spaces) counts from that column, so fences
 /// under `10.` or a wide `-    ` marker run while eight spaces under a
 /// nested item is indented code. A fence ends with its item. An HTML
-/// comment block (`<!--` through `-->`) holds no fences.
+/// comment block (`<!--` through `-->`, or the end of the blockquote or
+/// list item it opened in) holds no fences; inside another HTML block (a
+/// line opening with a tag, up to the next blank line) `<!--` opens none.
+/// Tabs in a line's indentation count to tab stops of 4.
 pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = (usize, &'a str)>) -> Vec<DocTest> {
     let mut out = Vec::new();
     // (fence char, run length, mode, opening line, source, quote depth, content column)
@@ -197,8 +200,12 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
     // blockquote depth they were opened at.
     let mut lists: Vec<usize> = Vec::new();
     let mut list_depth = 0;
-    let mut in_comment = false;
+    // An open HTML comment's (quote depth, content column).
+    let mut comment: Option<(usize, usize)> = None;
+    let mut in_html = false;
     for (line_no, raw) in lines {
+        let expanded = expand_indent_tabs(raw);
+        let raw = expanded.as_ref();
         // A fence inside a blockquote (a `> ` line opening a `ker` fence) is a code block too
         // (Fable rc2: it was neither run nor counted).
         let (depth, text) = unquote(raw);
@@ -225,15 +232,22 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
                 continue;
             }
         }
-        if in_comment {
-            in_comment = !text.contains("-->");
-            continue;
+        if let Some((d, col)) = comment {
+            // It ends at `-->` or with its container (Fable rc4 High).
+            if depth >= d && (blank || indent >= col) {
+                if text.contains("-->") {
+                    comment = None;
+                }
+                continue;
+            }
+            comment = None;
         }
         if depth != list_depth {
             lists.clear();
             list_depth = depth;
         }
         if blank {
+            in_html = false;
             continue;
         }
         // Items this line is not indented into are closed.
@@ -248,9 +262,15 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
             lists.push(col);
             rest = inner;
         }
-        if fence_of(rest).is_none() && rest.len() - rest.trim_start_matches(' ').len() <= 3 && rest.trim_start().starts_with("<!--") {
-            in_comment = !rest.contains("-->");
-            continue;
+        let html = (rest.len() - rest.trim_start_matches(' ').len() <= 3).then(|| rest.trim_start()).filter(|t| t.starts_with('<'));
+        if let Some(t) = html {
+            if t.starts_with("<!--") && !in_html {
+                if !t.contains("-->") {
+                    comment = Some((depth, col));
+                }
+                continue;
+            }
+            in_html |= t[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
         }
         if let Some((ch, n, info)) = fence_of(rest) {
             open = Some((ch, n, fence_mode(info), line_no, String::new(), depth, col));
@@ -268,6 +288,26 @@ pub fn parse_fences<'a>(file: &str, item: &str, lines: impl IntoIterator<Item = 
         });
     }
     out
+}
+
+/// `line` with each tab in its indentation expanded to the next multiple
+/// of 4 columns (CommonMark).
+fn expand_indent_tabs(line: &str) -> std::borrow::Cow<'_, str> {
+    let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+    if !line[..lead].contains('\t') {
+        return line.into();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    for c in line[..lead].chars() {
+        if c == '\t' {
+            let n = 4 - out.len() % 4;
+            out.extend(std::iter::repeat_n(' ', n));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push_str(&line[lead..]);
+    out.into()
 }
 
 /// `text` with up to `cols` leading spaces removed.

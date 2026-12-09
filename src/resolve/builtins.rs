@@ -87,6 +87,10 @@ fn core_trait_methods(name: &str) -> Vec<OpSig> {
     }]
 }
 
+/// Every type name the prelude binds (`I64`/`F64` are `Int`/`Float`): it
+/// names the built-in unless a module declares or imports its own.
+pub(super) const BUILTIN_TYPE_NAMES: &[&str] = &["Int", "Float", "I8", "I16", "I32", "F32", "U8", "U16", "U32", "U64", "Char", "Bytes", "Never", "Bool", "String", "Unit", "Array", "I64", "F64"];
+
 /// Register the built-in types, effects, traits and functions in `r`, and
 /// return the prelude layer every module scope starts from.
 pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
@@ -144,6 +148,7 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
     // `I64` and `F64` are the same types as `Int` and `Float`.
     prelude.types.insert("I64".into(), TypeRef::Type(r.ty_int));
     prelude.types.insert("F64".into(), TypeRef::Type(r.ty_float));
+    debug_assert!(prelude.types.len() == BUILTIN_TYPE_NAMES.len() && prelude.types.keys().all(|k| BUILTIN_TYPE_NAMES.contains(&k.as_str())));
     // Diverge: the hidden may-diverge effect. Unhandleable, no operations;
     // `Div` is the legacy v0.1 spelling.
     let div = EffectId(0);

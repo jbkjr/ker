@@ -4251,6 +4251,12 @@ static char *caps_resolve(const char *abs) {
                     free(target);
                     goto fail;
                 }
+                /* A target that is not UTF-8 cannot be a Ker path: denied,
+                 * as the evaluator's `caps_resolve` does (v0.4-rc5). */
+                if (!utf8((const unsigned char *)target, (size_t)tn)) {
+                    free(target);
+                    goto fail;
+                }
                 /* Continue from the link's directory (or the root) with the
                  * link's target followed by the unprocessed remainder. */
                 size_t rn = strlen(rest + j);

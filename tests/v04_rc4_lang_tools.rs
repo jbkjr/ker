@@ -192,16 +192,18 @@ fn user_eq_impls_decide_state_equality() {
 }
 
 #[test]
-fn state_projecting_return_compares_results_only() {
+fn state_projecting_handler_opts_out_explicitly() {
     let t = Temp::new("project");
-    // `return` renders the chunks into one string: chunking is invisible.
+    // `return` renders the chunks into one string, but the raw chunks still
+    // differ: a handler that hides its representation says `without state`
+    // (v0.4-rc5: no implicit opt-out).
     let r = test_file(
         &t,
         "writer.ker",
-        "effect Writer {\n  tell(w: String) -> Unit\n  law tell_tell(a: String, b: String) { tell(a); tell(b) } == { tell(a ++ b) }\n}\nfn chunks(xs: Array[String], i: Int, acc: String) -> String = if i >= len(xs) { acc } else { chunks(xs, i + 1, acc ++ xs[i]) }\nfn writer(body: () -> a ! {Writer | e}) -> (a, String) ! e {\n  handle body() state out = [] {\n    tell(w) => {\n      out = push(out, w)\n      resume(())\n    },\n    return(x) => (x, chunks(out, 0, \"\")),\n  }\n}\ntest laws Writer for writer\n",
+        "effect Writer {\n  tell(w: String) -> Unit\n  law tell_tell(a: String, b: String) { tell(a); tell(b) } == { tell(a ++ b) }\n}\nfn chunks(xs: Array[String], i: Int, acc: String) -> String = if i >= len(xs) { acc } else { chunks(xs, i + 1, acc ++ xs[i]) }\nfn writer(body: () -> a ! {Writer | e}) -> (a, String) ! e {\n  handle body() state out = [] {\n    tell(w) => {\n      out = push(out, w)\n      resume(())\n    },\n    return(x) => (x, chunks(out, 0, \"\")),\n  }\n}\ntest laws Writer for writer\ntest laws Writer for writer without state\n",
     );
-    assert_eq!(r.code, 0, "{}", r.all());
-    passes(&r, "law Writer::tell_tell for writer");
+    fails(&r, "law Writer::tell_tell for writer");
+    passes(&r, "law Writer::tell_tell for writer without state");
     // A projection that exposes the bug still fails (sloppy adds).
     let r = test_file(
         &t,

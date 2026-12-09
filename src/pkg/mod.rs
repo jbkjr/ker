@@ -219,7 +219,105 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> PkgResult<()> {
 }
 
 pub(crate) fn read_text(path: &Path, code: &'static str) -> PkgResult<String> {
-    std::fs::read_to_string(path).map_err(|e| PkgError::io(code, path, e))
+    let bytes = read_input(path).map_err(|e| PkgError::io(code, path, e))?;
+    String::from_utf8(bytes).map_err(|_| PkgError::io(code, path, std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")))
+}
+
+// ===========================================================================
+// Package inputs (v0.4-rc5, Fable B3–B5)
+// ===========================================================================
+
+/// An editor's unsaved buffers laid over the files a package phase reads
+/// ([`with_inputs`]), and every file it read from disk.
+#[derive(Default)]
+struct Inputs {
+    /// Unsaved buffers by canonical path.
+    overlay: std::collections::HashMap<PathBuf, String>,
+    /// Each file read from disk, with the SHA-256 of the bytes read (`-`
+    /// when it was missing).
+    read: std::collections::BTreeMap<PathBuf, String>,
+}
+
+thread_local! {
+    static INPUTS: std::cell::RefCell<Option<Inputs>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `overlay` (unsaved buffers by canonical path) in place of
+/// those files, and return every file it read from disk, stamped with the
+/// content it saw: the one reader package checks go through, so a caller
+/// can tell whether an input changed while `f` ran.
+pub fn with_inputs<R>(overlay: std::collections::HashMap<PathBuf, String>, f: impl FnOnce() -> R) -> (R, std::collections::BTreeMap<PathBuf, String>) {
+    let prev = INPUTS.with(|i| i.replace(Some(Inputs { overlay, read: Default::default() })));
+    let r = f();
+    let inputs = INPUTS.with(|i| i.replace(prev)).unwrap_or_default();
+    (r, inputs.read)
+}
+
+/// `path` as overlays key it: canonical, or (for a file not on disk yet)
+/// its canonical directory joined with its name.
+pub fn canonical_path(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok().or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+}
+
+/// The unsaved buffer laid over `path`, if any.
+fn overlay_text(path: &Path) -> Option<String> {
+    INPUTS.with(|i| {
+        let i = i.borrow();
+        let overlay = &i.as_ref()?.overlay;
+        if overlay.is_empty() {
+            return None;
+        }
+        overlay.get(&canonical_path(path)?).cloned()
+    })
+}
+
+fn record_read(path: &Path, stamp: String) {
+    INPUTS.with(|i| {
+        if let Some(i) = i.borrow_mut().as_mut() {
+            i.read.insert(path.to_path_buf(), stamp);
+        }
+    });
+}
+
+/// Read a package input: the overlay's buffer, else the file (recorded).
+pub fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Some(t) = overlay_text(path) {
+        return Ok(t.into_bytes());
+    }
+    let r = std::fs::read(path);
+    record_read(path, r.as_ref().map(|b| crate::sha256::sha256_hex(b)).unwrap_or_else(|_| "-".into()));
+    r
+}
+
+/// Does the package input `path` exist (as a buffer or a file)? A missing
+/// file is recorded, so creating it changes the inputs.
+pub(crate) fn input_is_file(path: &Path) -> bool {
+    if overlay_text(path).is_some() {
+        return true;
+    }
+    let found = path.is_file();
+    if !found {
+        record_read(path, "-".into());
+    }
+    found
+}
+
+/// Unsaved buffers under `dir` with no file on disk yet, as `(relative
+/// path, path)`: new modules the package already has in the editor.
+pub(crate) fn overlay_new_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    INPUTS.with(|i| {
+        let i = i.borrow();
+        let Some(i) = i.as_ref().filter(|i| !i.overlay.is_empty()) else { return Vec::new() };
+        let Ok(base) = dir.canonicalize() else { return Vec::new() };
+        i.overlay
+            .keys()
+            .filter(|p| !p.exists())
+            .filter_map(|p| {
+                let rel: Vec<String> = p.strip_prefix(&base).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+                Some((rel.join("/"), dir.join(p.strip_prefix(&base).ok()?)))
+            })
+            .collect()
+    })
 }
 
 /// Refuse (`E_TREE_SYMLINK`) when `base` (a build target directory) or any
@@ -246,11 +344,15 @@ pub fn guard_no_symlinks_for(base: &Path, path: &Path, reason: &str) -> PkgResul
             Err(e) => Err(PkgError::io("E_IO", p, e)),
         }
     };
-    let mut cur = base.to_path_buf();
+    // Rebuilt from its components, so a trailing slash (`lnk/`) cannot make
+    // `lstat` follow a link (Fable rc4 High).
+    let base: PathBuf = base.components().collect();
+    let mut cur = base.clone();
     if !check(&cur)? {
         return Ok(());
     }
-    let Ok(rest) = path.strip_prefix(base) else { return Ok(()) };
+    let path: PathBuf = path.components().collect();
+    let Ok(rest) = path.strip_prefix(&base) else { return Ok(()) };
     for comp in rest.components() {
         match comp {
             std::path::Component::Normal(s) => cur.push(s),
@@ -259,6 +361,27 @@ pub fn guard_no_symlinks_for(base: &Path, path: &Path, reason: &str) -> PkgResul
         }
         if !check(&cur)? {
             return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Refuse (`E_TREE_SYMLINK`) when the directory `path` a command writes
+/// into is a symlink or, for a relative `path`, any directory on the way to
+/// it is: `../X/api` checks `..`, `../X` and `../X/api` (Fable rc4 High).
+pub fn guard_out_dir(path: &Path, reason: &str) -> PkgResult<()> {
+    let path: PathBuf = path.components().collect();
+    if path.is_absolute() {
+        return guard_no_symlinks_for(&path, &path, reason);
+    }
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; {}", cur.display(), reason))),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
+            Err(e) => return Err(PkgError::io("E_IO", &cur, e)),
         }
     }
     Ok(())

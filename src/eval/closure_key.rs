@@ -8,7 +8,8 @@
 //!   the function's own position),
 //! * its identity (`id`, `name`, `origin`) erased,
 //! * every local binder renumbered in order of first occurrence
-//!   (alpha-renaming), and
+//!   (alpha-renaming), and every loop id (with its `break`/`continue`
+//!   targets) likewise,
 //! * every function it names (`MakeClosure`, `CallDirect`, handler pieces)
 //!   replaced by that function's code class,
 //!
@@ -42,7 +43,7 @@ pub(super) fn normalize(f: &Function, class: &mut dyn FnMut(FnId) -> u32) -> Fun
     n.origin = None;
     n.source = 0;
     n.span = Span::DUMMY;
-    let mut v = Norm { locals: HashMap::new(), class };
+    let mut v = Norm { locals: HashMap::new(), loops: HashMap::new(), class };
     for (l, _) in n.captures.iter_mut() {
         v.local(l);
     }
@@ -55,6 +56,7 @@ pub(super) fn normalize(f: &Function, class: &mut dyn FnMut(FnId) -> u32) -> Fun
 
 struct Norm<'a> {
     locals: HashMap<u32, u32>,
+    loops: HashMap<u32, u32>,
     class: &'a mut dyn FnMut(FnId) -> u32,
 }
 
@@ -62,6 +64,12 @@ impl Norm<'_> {
     fn local(&mut self, l: &mut LocalId) {
         let next = self.locals.len() as u32;
         l.0 = *self.locals.entry(l.0).or_insert(next);
+    }
+
+    /// Loop ids come from a program-wide counter: renumber them like binders.
+    fn loop_id(&mut self, id: &mut u32) {
+        let next = self.loops.len() as u32;
+        *id = *self.loops.entry(*id).or_insert(next);
     }
 
     fn func(&mut self, f: &mut FnId) {
@@ -175,13 +183,19 @@ impl Norm<'_> {
                 }
             }
             IrRhs::Expr(e) => self.expr(e),
-            IrRhs::Loop { body, .. } => self.expr(body),
+            IrRhs::Loop { id, body } => {
+                self.loop_id(id);
+                self.expr(body);
+            }
             IrRhs::Assign { var, value } => {
                 self.local(var);
                 self.atom(value);
             }
-            IrRhs::Break { value, .. } => self.atom(value),
-            IrRhs::Continue { .. } => {}
+            IrRhs::Break { id, value } => {
+                self.loop_id(id);
+                self.atom(value);
+            }
+            IrRhs::Continue { id } => self.loop_id(id),
             IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => self.rhs(body),
         }
     }

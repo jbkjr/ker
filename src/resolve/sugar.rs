@@ -699,7 +699,21 @@ fn qualify_type(t: &TypeExpr, qual: &[String]) -> TypeExpr {
         TypeExpr::Fn { params, ret, row, span, is_total } => TypeExpr::Fn {
             params: params.iter().map(|a| qualify_type(a, qual)).collect(),
             ret: Box::new(qualify_type(ret, qual)),
-            row: row.clone(),
+            // v0.4-rc5 (Astra C): effect labels too (`() -> Int ! {Ask}`).
+            row: row.as_ref().map(|r| RowExpr {
+                labels: r
+                    .labels
+                    .iter()
+                    .map(|l| {
+                        let mut name = l.name.clone();
+                        if name.qual.is_empty() {
+                            name.qual = qual.to_vec();
+                        }
+                        RowLabel { name, args: l.args.iter().map(|a| qualify_type(a, qual)).collect(), instance: l.instance.as_ref().map(|i| qualify_type(i, qual)), span: l.span }
+                    })
+                    .collect(),
+                ..r.clone()
+            }),
             span: *span,
             is_total: *is_total,
         },
@@ -720,10 +734,6 @@ fn mentions_var(t: &TypeExpr, v: &str) -> bool {
 /// by their declaring module and name, resolved the way the module that
 /// writes them sees them, so an unrelated module's same-named type never
 /// changes the answer.
-/// The built-in type names (`resolve::builtins::register_prelude`), which
-/// resolve to the built-in unless a module declares or imports its own.
-const BUILTIN_TYPE_NAMES: &[&str] = &["Int", "Float", "I8", "I16", "I32", "F32", "U8", "U16", "U32", "U64", "Char", "Bytes", "Never", "Bool", "String", "Unit", "Array", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"];
-
 struct Incomparable<'m> {
     mods: &'m ModuleMap,
     /// Every declared type (struct, enum, alias), by module and name.
@@ -786,7 +796,7 @@ impl<'m> Incomparable<'m> {
             // v0.4-rc4b (Astra H5): a built-in type name this module does
             // not itself declare or import is the built-in, never some
             // unrelated module's same-named type.
-            None if qual.is_empty() && BUILTIN_TYPE_NAMES.contains(&path.name.as_str()) => None,
+            None if qual.is_empty() && super::builtins::BUILTIN_TYPE_NAMES.contains(&path.name.as_str()) => None,
             None if qual.is_empty() => {
                 let mut it = self.decls.iter().filter(|(_, n)| *n == path.name);
                 match (it.next(), it.next()) {
@@ -877,8 +887,7 @@ pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) 
         }
         for it in &lm.ast.items {
             if let ItemKind::Impl(i) = &it.kind {
-                let concrete = matches!(&i.ty, TypeExpr::Named { args, .. } if args.is_empty());
-                if i.trait_name.name == "Eq" && i.bounds.is_empty() && concrete && !has_type_vars(&i.ty) {
+                if i.trait_name.name == "Eq" && i.bounds.is_empty() && !has_type_vars(&i.ty) {
                     eq_impls.push((m, i.ty.clone()));
                 }
             }
@@ -1010,7 +1019,7 @@ pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) 
         }
         for law in &e.laws {
             let source = modules[ed.module].source;
-            s.laws.push(LawRecord { kind: "effect", owner: e.name.clone(), instance: String::new(), law: law.name.clone(), status: LawStatus::Unchecked, module: ed.module, source, span: law.span, test_name: None });
+            s.laws.push(LawRecord { kind: "effect", owner: e.name.clone(), instance: String::new(), law: law.name.clone(), status: LawStatus::Unchecked, module: ed.module, source, span: law.span, test_name: None, observe: String::new() });
         }
     }
     s
@@ -1100,6 +1109,7 @@ fn expand_trait_laws(s: &mut Sugar, traits: &[Decl<TraitDecl>], mods: &ModuleMap
         source,
         span,
         test_name,
+        observe: String::new(),
     };
     if laws.is_empty() {
         if let Some(u) = i.unlawful.iter().find(|u| u.law.is_none()) {
@@ -1488,8 +1498,7 @@ fn observe(b: &mut B, record: &Path, handler: &str, hargs: &[String], side: Bloc
 
 /// What an equivalence law observes of a side besides its result.
 enum SideObs {
-    /// Nothing (`without state`, or a handler whose `return` clause
-    /// projects its state).
+    /// Nothing (`without state`).
     Nothing,
     /// The final state of every handler installed for the side, into the
     /// named variable.
@@ -1543,48 +1552,6 @@ fn law_intrinsics(b: &mut B, eqs: &[TypeExpr]) -> Vec<Item> {
     let unit = b.e(ExprKind::Unit);
     items.push(b.fn_item(Visibility::Private, LAW_EQS, Vec::new(), Some(b.ty("Unit", Vec::new())), empty_row(sp), Vec::new(), Block { stmts: refs, tail: Some(Box::new(unit)), span: sp }, sp));
     items
-}
-
-/// Does every stateful `handle` written in `f`'s body project its state
-/// into its `return` clause (and is there at least one)? Then the handler's
-/// result already shows the state as the handler means it to be seen
-/// (`return(x) => (x, join(chunks))`), and the law compares that result
-/// instead of the state's raw representation (v0.4-rc4b, Fable High).
-fn projects_state(f: &FnDecl) -> bool {
-    struct Handles(Vec<(String, Option<Expr>)>);
-    impl VisitMut for Handles {
-        fn visit_expr(&mut self, e: &mut Expr) {
-            if let ExprKind::Handle(_, h) = &e.kind {
-                if let Some((_, name, _)) = &h.state {
-                    self.0.push((name.clone(), h.ret.as_ref().map(|(_, r)| r.clone())));
-                }
-            }
-            walk_expr_mut(self, e);
-        }
-    }
-    struct Mentions<'a>(&'a str, bool);
-    impl VisitMut for Mentions<'_> {
-        fn visit_expr(&mut self, e: &mut Expr) {
-            if let ExprKind::Var(p) = &e.kind {
-                if p.qual.is_empty() && p.name == self.0 {
-                    self.1 = true;
-                }
-            }
-            walk_expr_mut(self, e);
-        }
-    }
-    let mut body = f.body.clone();
-    let mut hs = Handles(Vec::new());
-    walk_block_mut(&mut hs, &mut body);
-    !hs.0.is_empty()
-        && hs.0.into_iter().all(|(name, ret)| match ret {
-            Some(mut r) => {
-                let mut m = Mentions(&name, false);
-                m.visit_expr(&mut r);
-                m.1
-            }
-            None => false,
-        })
 }
 
 /// The side's outer trace (what it wrote to `Stdout` and `Stderr`) becomes
@@ -1701,11 +1668,10 @@ fn expand_effect_binding(
     }
     // v0.4-rc4b (Fable High): what besides each side's result is compared.
     // By default the final handler state (the runner compares it with the
-    // state type's own `Eq` when there is one), unless every stateful
-    // `handle` in the handler projects its state into its `return` clause;
-    // `without state` compares results only; `by obs` adds `obs()`.
+    // state type's own `Eq` when there is one); a handler that hides its
+    // representation says so: `without state` compares results only, `by
+    // obs` adds `obs()` (v0.4-rc5: no implicit opt-out).
     let side_obs = |side: char| match &bd.observe {
-        LawObserve::State if projects_state(hf) => SideObs::Nothing,
         LawObserve::State => SideObs::Snapshot(format!("$s{}", side)),
         LawObserve::WithoutState => SideObs::Nothing,
         LawObserve::By(p) => SideObs::By(format!("$q{}", side), p.clone()),
@@ -1834,7 +1800,7 @@ fn expand_effect_binding(
         let meta = LawMeta { owner: e.name.clone(), instance: instance.clone(), law: law.name.clone(), is_effect: true, equivalence: law.rhs.is_some() };
         let item_span = if ed.module == m { law.span } else { bd.span };
         extra.push(Item { kind: ItemKind::Prop(PropDecl { name: name.clone(), params, body, law: Some(meta) }), span: item_span });
-        s.laws.push(LawRecord { kind: "effect", owner: e.name.clone(), instance: instance.clone(), law: law.name.clone(), status: LawStatus::Tested, module: m, source, span: bd.span, test_name: Some(name) });
+        s.laws.push(LawRecord { kind: "effect", owner: e.name.clone(), instance: instance.clone(), law: law.name.clone(), status: LawStatus::Tested, module: m, source, span: bd.span, test_name: Some(name), observe: bd.observe.suffix().trim().to_string() });
     }
 }
 

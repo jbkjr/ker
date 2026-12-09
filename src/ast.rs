@@ -348,8 +348,7 @@ pub struct LawBinding {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LawObserve {
     /// The handlers' final state (with the state type's `Eq` impl when it
-    /// has one), unless every stateful `handle` in the handler function
-    /// projects its state into its `return` clause.
+    /// has one).
     State,
     /// `without state`: the results (and output) only.
     WithoutState,

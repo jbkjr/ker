@@ -282,7 +282,8 @@ fn compiler_candidates(opts: &NativeOptions) -> Vec<Vec<String>> {
 }
 
 /// A private sibling of `output` for the linker to write
-/// (`.<name>.tmp.<pid>.<counter>`). Fable rc3 High: the linker never writes
+/// (`.ker-link-<pid>-<counter>-<nanos>.tmp`: bounded, so a long `-o` name
+/// never makes it exceed `NAME_MAX`; Astra rc4 Low). Fable rc3 High: the linker never writes
 /// the final path itself, so concurrent builds sharing a target directory
 /// never see a half-written or missing executable; [`publish_linked`]
 /// renames the finished file into place.
@@ -290,9 +291,8 @@ pub(crate) fn link_tmp_path(output: &Path) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let name = output.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
     let parent = output.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    parent.join(format!(".{}.tmp.{}.{}.{}", name, std::process::id(), n, nanos))
+    parent.join(format!(".ker-link-{}-{}-{}.tmp", std::process::id(), n, nanos))
 }
 
 /// Rename the linker's temporary output onto `output` (atomic on one file

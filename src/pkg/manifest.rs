@@ -1035,7 +1035,7 @@ pub fn parse_manifest_named(file: &str, text: &str) -> PkgResult<Manifest> {
 pub fn load_manifest(dir: &Path) -> PkgResult<Manifest> {
     let path = dir.join(MANIFEST_FILE);
     let file = path.display().to_string();
-    let bytes = std::fs::read(&path).map_err(|e| {
+    let bytes = super::read_input(&path).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound { "E_MANIFEST_MISSING" } else { "E_IO" };
         PkgError::new(code, format!("{}: {}", file, e))
     })?;

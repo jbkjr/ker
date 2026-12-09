@@ -138,8 +138,9 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
         Ok(m) => m,
         Err(code) => return code,
     };
-    // A16/F-H3: `ker test` loads `tests/**` and the dev-dependencies.
-    coord.resolve.include_dev = cmd == "test";
+    // A16/F-H3: `ker test` loads `tests/**` and the dev-dependencies;
+    // `ker audit` lists the dev-dependencies' capabilities too (rc5).
+    coord.resolve.include_dev = matches!(cmd, "test" | "audit");
     if cmd == "build" || (cmd == "run" && super::wants_native(opts)) {
         return native_package(cmd, opts, root, &mut coord, out, err);
     }
@@ -252,6 +253,8 @@ struct DepCaps {
     name: String,
     version: String,
     digest: String,
+    /// A `[dev-dependencies]` entry of the root (only `ker test` links it).
+    dev: bool,
     required: Vec<String>,
     /// `None`: no grant for this dependency in `ker.caps`.
     granted: Option<Vec<String>>,
@@ -268,6 +271,7 @@ impl DepCaps {
             .with("name", self.name.as_str())
             .with("version", self.version.as_str())
             .with("digest", self.digest.as_str())
+            .with("dev", self.dev)
             .with("required", self.required.clone())
             .with("granted", self.granted.clone().map(Json::from).unwrap_or(Json::Null))
             .with("grant_digest_current", self.grant_current)
@@ -291,6 +295,7 @@ fn dependency_caps(wb: &WorkspaceBuild) -> Result<Vec<DepCaps>, PkgError> {
             name: name.clone(),
             version: p.version.to_string(),
             digest: p.digest.clone(),
+            dev: root.manifest.dev_dependencies.contains_key(&name) && !root.manifest.dependencies.contains_key(&name),
             required,
             granted: g.map(|g| g.caps.iter().map(|c| c.as_str().to_string()).collect()),
             grant_current: g.is_some_and(|g| g.dep_digest == p.digest),
@@ -309,7 +314,7 @@ fn render_dependency_caps(deps: &[DepCaps]) -> String {
     let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
     let mut out = String::from("\ndependencies:\n");
     for d in deps {
-        out.push_str(&format!("  {} {}\n", d.name, d.version));
+        out.push_str(&format!("  {} {}{}\n", d.name, d.version, if d.dev { " [dev-dependencies]" } else { "" }));
         out.push_str(&format!("    requires: {}\n", list(&d.required)));
         match &d.granted {
             None => out.push_str("    granted:  nothing (no ker.caps grant)\n"),
@@ -698,13 +703,10 @@ pub(super) fn cmd_new_init(cmd: &str, opts: &Opts, out: &mut dyn Write, err: &mu
         // Fable rc3 High: a symlinked package directory is refused before
         // canonicalization would follow it (the scaffold then checks
         // every path it writes beneath the directory).
-        match std::fs::symlink_metadata(dir) {
-            Ok(m) if m.file_type().is_symlink() => Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; `ker new` / `ker init` never write through a symlink", dir.display()))),
-            _ => {
-                let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-                ker_init(&dir, opts.value("--name"), kind)
-            }
-        }
+        crate::pkg::guard_out_dir(dir, "`ker new` / `ker init` never write through a symlink").and_then(|()| {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            ker_init(&dir, opts.value("--name"), kind)
+        })
     };
     match res {
         Ok(r) => {
@@ -868,12 +870,7 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
 /// system paths such as macOS's `/tmp` are links), or at any output file.
 fn doc_out_guard(dir: &Path, files: &[PathBuf]) -> Result<(), PkgError> {
     const WHY: &str = "`ker doc --out` never writes through a symlink";
-    if dir.is_relative() {
-        let rel: PathBuf = dir.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
-        if let Some(first @ std::path::Component::Normal(_)) = rel.components().next() {
-            crate::pkg::guard_no_symlinks_for(Path::new(first.as_os_str()), &rel, WHY)?;
-        }
-    }
+    crate::pkg::guard_out_dir(dir, WHY)?;
     for f in files {
         crate::pkg::guard_no_symlinks_for(dir, f, WHY)?;
     }

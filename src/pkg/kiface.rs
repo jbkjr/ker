@@ -1251,6 +1251,10 @@ fn package_modules(pkg: &ResolvedPackage, include_tests: bool) -> PkgResult<Vec<
 /// symlink or resolves outside the package directory (audit A5 / F-B1:
 /// the loader reads exactly the files the tree digest covers).
 fn read_package_file(dir: &Path, rel: &str) -> PkgResult<String> {
+    // An unsaved buffer the editor lays over the package (v0.4-rc5).
+    if super::overlay_new_files(dir).iter().any(|(r, _)| r == rel) {
+        return super::read_text(&dir.join(rel), "E_IO");
+    }
     let mut cur = dir.to_path_buf();
     for seg in rel.split('/') {
         cur.push(seg);
@@ -1577,7 +1581,7 @@ impl BuildCoordinator {
     fn check_caps(graph: &DepGraph, built: &BTreeMap<String, Kiface>) -> PkgResult<()> {
         let root = &graph.packages[&graph.root];
         let caps_path = root.dir.join(CAPS_FILE);
-        let caps = if caps_path.is_file() { CapsFile::load(&root.dir)? } else { CapsFile::default() };
+        let caps = if super::input_is_file(&caps_path) { CapsFile::load(&root.dir)? } else { CapsFile::default() };
         // A17/F-M5: every grant names a dependency of this workspace (a
         // dev-dependency counts even when it is not loaded), and pins the
         // digest `ker.lock` records for it.
@@ -1586,10 +1590,10 @@ impl BuildCoordinator {
                 return Err(PkgError::new("E_CAPS_UNKNOWN_DEP", format!("ker.caps grants `{}`, which is not a dependency of `{}`", dep, graph.root)));
             }
         }
-        if root.dir.join(LOCK_FILE).is_file() {
+        if super::input_is_file(&root.dir.join(LOCK_FILE)) {
             caps.verify_against_lock(&Lockfile::load(&root.dir)?)?;
         }
-        if root.dir.join(TRUST_FILE).is_file() {
+        if super::input_is_file(&root.dir.join(TRUST_FILE)) {
             TrustFile::load(&root.dir)?;
         }
         for name in graph.transitive_deps(&graph.root) {
@@ -1613,7 +1617,7 @@ impl BuildCoordinator {
     fn build_workspace_with(&mut self, root_dir: &Path, include_root: bool) -> PkgResult<WorkspaceBuild> {
         let graph = resolve_workspace(root_dir, &self.resolve)?;
         let root = &graph.packages[&graph.root];
-        if root.dir.join(LOCK_FILE).is_file() {
+        if super::input_is_file(&root.dir.join(LOCK_FILE)) {
             graph.verify_against_lock(&Lockfile::load(&root.dir)?)?;
         }
         let mut built: BTreeMap<String, Kiface> = BTreeMap::new();
@@ -1673,7 +1677,7 @@ impl BuildCoordinator {
 /// C symbol or library; each must name a function of the root package whose
 /// source text still has the reviewed `source_digest`.
 pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -> PkgResult<()> {
-    if !root.dir.join(TRUST_FILE).is_file() {
+    if !super::input_is_file(&root.dir.join(TRUST_FILE)) {
         return Ok(());
     }
     let trust = TrustFile::load(&root.dir)?;

@@ -368,6 +368,51 @@ fn main() ! Console {
 }
 ```
 
+The final handler state is compared by default, with the state type's own `Eq` impl when it has one. A handler that deliberately keeps a representation the laws should not see says so in the binding: `test laws E for h without state` compares results and output only, and `test laws E for h by obs` compares what `obs()` returns when run under the handler after each side instead of the raw state. `ker audit` lists both opt-outs next to the law (`"observe"` in `--json`).
+
+```ker
+effect Writer {
+  tell(w: String) -> Unit
+  contents() -> String
+
+  law tell_tell(a: String, b: String) {
+    tell(a)
+    tell(b)
+  } == { tell(a ++ b) }
+}
+
+fn chunked(body: () -> a ! {Writer | e}) -> a ! e {
+  handle body() state out = [] {
+    tell(w) => {
+      out = push(out, w)
+      resume(())
+    }
+    contents() => resume(str::join(out, "")),
+  }
+}
+
+fn written() -> String ! Writer = contents()
+
+effect Sq {
+  sq(n: Int) -> Int
+
+  law pure(n: Int) { sq(n) } == { n * n }
+}
+
+fn counted(body: () -> a ! {Sq | e}) -> a ! e {
+  handle body() state calls = 0 {
+    sq(n) => {
+      calls = calls + 1
+      resume(n * n)
+    }
+  }
+}
+
+test laws Writer for chunked by written
+
+test laws Sq for counted without state
+```
+
 ### 4.4 `ker audit`
 
 `ker audit` prints a program's or package's capability manifest: which effects `main` and each public function may perform, with the call chain that brings each one in, the laws of every trait and effect with their status (`proved`, `tested`, `unlawful` or `unchecked`), and every `@unlawful` reason. Its header names the toolchain release (`ker 0.4.0`). On a package it also lists each dependency with the capabilities its `.kiface` requires and those the root's `ker.caps` grants (with the grant's `read_dirs`, `write_dirs` and `net_hosts`, and whether the grant pins the dependency's current digest). `--json` gives the same report as protocol v2 JSON, the dependencies under `"dependencies"`.

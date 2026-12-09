@@ -63,12 +63,25 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> P
     Ok(())
 }
 
-/// The files that make up a package, as sorted `/`-separated relative paths.
-pub fn tree_files(dir: &Path) -> PkgResult<Vec<String>> {
+/// A package's files, sorted by `/`-separated relative path, with the
+/// editor's new unsaved modules (see [`super::with_inputs`]).
+fn package_files(dir: &Path) -> PkgResult<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     collect_files(dir, dir, &mut files)?;
-    files.sort();
-    Ok(files.into_iter().map(|(r, _)| r).collect())
+    for (rel, path) in super::overlay_new_files(dir) {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let skipped = parts.iter().any(|s| s.starts_with('.')) || (parts.len() > 1 && SKIP_DIRS.contains(&parts[0])) || (parts.len() == 1 && SKIP_FILES.contains(&parts[0]));
+        if !skipped && !files.iter().any(|(r, _)| *r == rel) {
+            files.push((rel, path));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// The files that make up a package, as sorted `/`-separated relative paths.
+pub fn tree_files(dir: &Path) -> PkgResult<Vec<String>> {
+    Ok(package_files(dir)?.into_iter().map(|(r, _)| r).collect())
 }
 
 /// SHA-256 over a package's content tree: for every file in sorted order,
@@ -77,13 +90,11 @@ pub fn compute_tree_digest(dir: &Path) -> PkgResult<String> {
     if !dir.is_dir() {
         return Err(PkgError::new("E_TREE_IO", format!("{} is not a directory", dir.display())));
     }
-    let mut files = Vec::new();
-    collect_files(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let files = package_files(dir)?;
     let mut h = HashBuf::new("ker.tree/v1");
     h.u64(files.len() as u64);
     for (rel, path) in &files {
-        let bytes = std::fs::read(path).map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", path.display(), e)))?;
+        let bytes = super::read_input(path).map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", path.display(), e)))?;
         h.str(rel).str(&to_hex(&sha256(&bytes)));
     }
     Ok(h.digest())
@@ -291,8 +302,13 @@ pub struct ResolveOptions {
     pub git_cache: Option<PathBuf>,
 }
 
+/// A missing dependency directory records its manifest as absent, so the
+/// directory reappearing changes the package inputs (kerd's stamps).
 fn canonical(p: &Path) -> PkgResult<PathBuf> {
-    p.canonicalize().map_err(|e| PkgError::new("E_DEP_NOT_FOUND", format!("{}: {}", p.display(), e)))
+    p.canonicalize().map_err(|e| {
+        super::input_is_file(&p.join(super::manifest::MANIFEST_FILE));
+        PkgError::new("E_DEP_NOT_FOUND", format!("{}: {}", p.display(), e))
+    })
 }
 
 /// Relative path from `base` to `target` (both absolute, canonical).

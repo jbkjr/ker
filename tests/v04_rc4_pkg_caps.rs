@@ -234,7 +234,7 @@ fn eight_concurrent_warm_builds_all_succeed_and_leave_a_working_binary() {
         assert_eq!(code(&run), 0);
         assert_eq!(String::from_utf8_lossy(&run.stdout), if round == 0 { "42\n" } else { "43\n" });
         // No linker temporaries are left behind.
-        let leftovers: Vec<PathBuf> = files_under(&app.join("target/bin")).into_iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().contains(".tmp.")).unwrap_or(false)).collect();
+        let leftovers: Vec<PathBuf> = files_under(&app.join("target/bin")).into_iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(".ker-link-")).unwrap_or(false)).collect();
         assert!(leftovers.is_empty(), "round {}: {:?}", round, leftovers);
     }
 }

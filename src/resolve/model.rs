@@ -461,6 +461,9 @@ pub struct LawRecord {
     pub span: Span,
     /// The generated property (`ker test` name) when the status is `Tested`.
     pub test_name: Option<String>,
+    /// An effect law's opt-out from comparing handler state, as written
+    /// (`without state`, `by obs`); empty when state is compared.
+    pub observe: String,
 }
 
 /// Output of name resolution.
