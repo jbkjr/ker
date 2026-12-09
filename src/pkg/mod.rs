@@ -230,13 +230,19 @@ pub(crate) fn read_text(path: &Path, code: &'static str) -> PkgResult<String> {
 /// `target` (or `target/<pkg>`) symlink cannot redirect build outputs
 /// (Fable rc2 High).
 pub fn guard_no_symlinks(base: &Path, path: &Path) -> PkgResult<()> {
+    guard_no_symlinks_for(base, path, "build outputs are never written through a symlink in the target directory")
+}
+
+/// [`guard_no_symlinks`] with the reason the refusal gives (`ker init`,
+/// `ker new` and `ker doc --out` use it for the files they write; Fable rc3
+/// High). `path` itself is checked too, so a planted file symlink is
+/// refused as well as a directory one.
+pub fn guard_no_symlinks_for(base: &Path, path: &Path, reason: &str) -> PkgResult<()> {
     let check = |p: &Path| -> PkgResult<bool> {
         match std::fs::symlink_metadata(p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; build outputs are never written through a symlink in the target directory", p.display())))
-            }
+            Ok(m) if m.file_type().is_symlink() => Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; {}", p.display(), reason))),
             Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
             Err(e) => Err(PkgError::io("E_IO", p, e)),
         }
     };
@@ -249,7 +255,7 @@ pub fn guard_no_symlinks(base: &Path, path: &Path) -> PkgResult<()> {
         match comp {
             std::path::Component::Normal(s) => cur.push(s),
             std::path::Component::CurDir => continue,
-            _ => return Err(PkgError::new("E_TREE_SYMLINK", format!("{} leaves the target directory {}", path.display(), base.display()))),
+            _ => return Err(PkgError::new("E_TREE_SYMLINK", format!("{} leaves {}", path.display(), base.display()))),
         }
         if !check(&cur)? {
             return Ok(());

@@ -4244,6 +4244,13 @@ static char *caps_resolve(const char *abs) {
                     }
                     tcap *= 2;
                 }
+                /* A symlink with an empty target (`.d/e -> ""`) names
+                 * nothing the kernel can open: unresolvable, so denied (the
+                 * evaluator's `caps_resolve` agrees). */
+                if (tn == 0) {
+                    free(target);
+                    goto fail;
+                }
                 /* Continue from the link's directory (or the root) with the
                  * link's target followed by the unprocessed remainder. */
                 size_t rn = strlen(rest + j);

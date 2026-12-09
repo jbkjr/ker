@@ -193,11 +193,22 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
             0
         }
         "audit" => {
-            let a = crate::tools::audit(&c);
+            let mut a = crate::tools::audit(&c);
+            // Fable rc3 Medium: the header names this toolchain's version,
+            // and each dependency's required and granted capabilities are
+            // listed.
+            a.tool_version = crate::pkg::TOOL_VERSION.to_string();
+            let deps = match dependency_caps(&wb) {
+                Ok(d) => d,
+                Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
+            };
             if json {
-                let _ = writeln!(out, "{}", a.to_json().with("tool_version", crate::pkg::TOOL_VERSION).with("package", scope.name.as_str()).to_pretty());
+                let rows: Vec<Json> = deps.iter().map(DepCaps::to_json).collect();
+                let doc = a.to_json().with("tool_version", crate::pkg::TOOL_VERSION).with("package", scope.name.as_str()).with("dependencies", Json::Array(rows));
+                let _ = writeln!(out, "{}", doc.to_pretty());
             } else {
                 let _ = write!(out, "{}", a.render());
+                let _ = write!(out, "{}", render_dependency_caps(&deps));
             }
             exit_ok(&c)
         }
@@ -233,6 +244,87 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
         "test" => package_test(opts, root, &wb, &c, &scope, out, err),
         _ => super::usage(err),
     }
+}
+
+/// One dependency's capabilities in `ker audit`: what its `.kiface` says
+/// it can exercise, and what the root's `ker.caps` grants it.
+struct DepCaps {
+    name: String,
+    version: String,
+    digest: String,
+    required: Vec<String>,
+    /// `None`: no grant for this dependency in `ker.caps`.
+    granted: Option<Vec<String>>,
+    /// The grant pins the dependency's current digest.
+    grant_current: bool,
+    read_dirs: Vec<String>,
+    write_dirs: Vec<String>,
+    net_hosts: Vec<String>,
+}
+
+impl DepCaps {
+    fn to_json(&self) -> Json {
+        Json::obj()
+            .with("name", self.name.as_str())
+            .with("version", self.version.as_str())
+            .with("digest", self.digest.as_str())
+            .with("required", self.required.clone())
+            .with("granted", self.granted.clone().map(Json::from).unwrap_or(Json::Null))
+            .with("grant_digest_current", self.grant_current)
+            .with("read_dirs", self.read_dirs.clone())
+            .with("write_dirs", self.write_dirs.clone())
+            .with("net_hosts", self.net_hosts.clone())
+    }
+}
+
+/// Every transitive dependency of the root, by name.
+fn dependency_caps(wb: &WorkspaceBuild) -> Result<Vec<DepCaps>, PkgError> {
+    use crate::pkg::caps::{CapsFile, CAPS_FILE};
+    let root = &wb.graph.packages[&wb.graph.root];
+    let caps = if root.dir.join(CAPS_FILE).is_file() { CapsFile::load(&root.dir)? } else { CapsFile::default() };
+    let mut rows = Vec::new();
+    for name in wb.graph.transitive_deps(&wb.graph.root) {
+        let (Some(p), Some(b)) = (wb.graph.packages.get(&name), wb.get(&name)) else { continue };
+        let required: Vec<String> = b.kiface.required_capabilities().iter().map(|c| c.as_str().to_string()).collect();
+        let g = caps.grants.get(&name);
+        rows.push(DepCaps {
+            name: name.clone(),
+            version: p.version.to_string(),
+            digest: p.digest.clone(),
+            required,
+            granted: g.map(|g| g.caps.iter().map(|c| c.as_str().to_string()).collect()),
+            grant_current: g.is_some_and(|g| g.dep_digest == p.digest),
+            read_dirs: g.map(|g| g.read_dirs.clone()).unwrap_or_default(),
+            write_dirs: g.map(|g| g.write_dirs.clone()).unwrap_or_default(),
+            net_hosts: g.map(|g| g.net_hosts.clone()).unwrap_or_default(),
+        });
+    }
+    Ok(rows)
+}
+
+fn render_dependency_caps(deps: &[DepCaps]) -> String {
+    if deps.is_empty() {
+        return "\ndependencies: none\n".to_string();
+    }
+    let list = |v: &[String]| if v.is_empty() { "nothing".to_string() } else { v.join(", ") };
+    let mut out = String::from("\ndependencies:\n");
+    for d in deps {
+        out.push_str(&format!("  {} {}\n", d.name, d.version));
+        out.push_str(&format!("    requires: {}\n", list(&d.required)));
+        match &d.granted {
+            None => out.push_str("    granted:  nothing (no ker.caps grant)\n"),
+            Some(g) => {
+                let stale = if d.grant_current { "" } else { " (grant pins another digest)" };
+                out.push_str(&format!("    granted:  {}{}\n", list(g), stale));
+                for (k, v) in [("read_dirs", &d.read_dirs), ("write_dirs", &d.write_dirs), ("net_hosts", &d.net_hosts)] {
+                    if !v.is_empty() {
+                        out.push_str(&format!("    {}: {}\n", k, v.join(", ")));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn short(h: &str) -> &str {
@@ -603,8 +695,16 @@ pub(super) fn cmd_new_init(cmd: &str, opts: &Opts, out: &mut dyn Write, err: &mu
         // Canonicalized so `.` names the directory (the package name
         // defaults to its last component).
         let dir = Path::new(opts.file(0).unwrap_or("."));
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        ker_init(&dir, opts.value("--name"), kind)
+        // Fable rc3 High: a symlinked package directory is refused before
+        // canonicalization would follow it (the scaffold then checks
+        // every path it writes beneath the directory).
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.file_type().is_symlink() => Err(PkgError::new("E_TREE_SYMLINK", format!("{} is a symlink; `ker new` / `ker init` never write through a symlink", dir.display()))),
+            _ => {
+                let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+                ker_init(&dir, opts.value("--name"), kind)
+            }
+        }
     };
     match res {
         Ok(r) => {
@@ -763,6 +863,26 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
     Ok((mods, loader))
 }
 
+/// `ker doc --out <dir>`: no symlink at `<dir>`, at any directory leading
+/// to a relative `<dir>` (an absolute one is checked from `<dir>` itself:
+/// system paths such as macOS's `/tmp` are links), or at any output file.
+fn doc_out_guard(dir: &Path, files: &[PathBuf]) -> Result<(), PkgError> {
+    const WHY: &str = "`ker doc --out` never writes through a symlink";
+    if dir.is_relative() {
+        let rel: PathBuf = dir.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
+        if let Some(first @ std::path::Component::Normal(_)) = rel.components().next() {
+            crate::pkg::guard_no_symlinks_for(Path::new(first.as_os_str()), &rel, WHY)?;
+        }
+    }
+    for f in files {
+        crate::pkg::guard_no_symlinks_for(dir, f, WHY)?;
+    }
+    if files.is_empty() {
+        crate::pkg::guard_no_symlinks_for(dir, dir, WHY)?;
+    }
+    Ok(())
+}
+
 pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let path = opts.file(0).unwrap_or(".");
     let (mods, loader) = match doc_modules(path) {
@@ -789,14 +909,30 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
     match opts.value("--out") {
         Some(dir) => {
             let dir = Path::new(dir);
+            let files: Vec<std::path::PathBuf> = mods
+                .iter()
+                .map(|m| {
+                    let base: String = m.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' }).collect();
+                    dir.join(format!("{}.{}", base.trim_matches('_'), format))
+                })
+                .collect();
+            // Fable rc3 High: refuse (`E_TREE_SYMLINK`) before writing
+            // anything when `<dir>`, a directory on the way to it (for a
+            // relative `<dir>`), or any output file is a symlink, so a
+            // planted link cannot redirect the docs outside `<dir>`.
+            if let Err(e) = doc_out_guard(dir, &files) {
+                if opts.has("--json") {
+                    let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &e).to_pretty());
+                }
+                return pkg_err(err, &e);
+            }
             if let Err(e) = std::fs::create_dir_all(dir) {
                 let _ = writeln!(err, "error: cannot create {}: {}", dir.display(), e);
                 return 2;
             }
             let mut index = String::new();
-            for m in &mods {
-                let base: String = m.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' }).collect();
-                let file = dir.join(format!("{}.{}", base.trim_matches('_'), format));
+            for (m, file) in mods.iter().zip(&files) {
+                let file = file.clone();
                 if let Err(e) = std::fs::write(&file, render(m)) {
                     let _ = writeln!(err, "error: cannot write {}: {}", file.display(), e);
                     return 2;

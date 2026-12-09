@@ -371,10 +371,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             exit_ok(c)
         }),
         "audit" => with_checked(opts.file(0), err, |c, _err| {
-            let a = tools::audit(c);
+            let mut a = tools::audit(c);
             if json {
+                // Single-file JSON envelopes keep the crate version, like
+                // `ker check --json`.
                 let _ = writeln!(out, "{}", a.to_json().to_pretty());
             } else {
+                // Fable rc3 Medium: the human header names the toolchain's
+                // release (as `ker --version` does), not the crate's
+                // pre-release version.
+                a.tool_version = crate::pkg::TOOL_VERSION.to_string();
                 let _ = write!(out, "{}", a.render());
             }
             exit_ok(c)

@@ -15,7 +15,7 @@
 pub mod link;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::core_ir::Program;
 use crate::span::Span;
@@ -281,6 +281,44 @@ fn compiler_candidates(opts: &NativeOptions) -> Vec<Vec<String>> {
     }
 }
 
+/// A private sibling of `output` for the linker to write
+/// (`.<name>.tmp.<pid>.<counter>`). Fable rc3 High: the linker never writes
+/// the final path itself, so concurrent builds sharing a target directory
+/// never see a half-written or missing executable; [`publish_linked`]
+/// renames the finished file into place.
+pub(crate) fn link_tmp_path(output: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = output.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let parent = output.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    parent.join(format!(".{}.tmp.{}.{}.{}", name, std::process::id(), n, nanos))
+}
+
+/// Rename the linker's temporary output onto `output` (atomic on one file
+/// system). The temporary file is removed when the rename fails.
+pub(crate) fn publish_linked(tmp: &Path, output: &Path) -> Result<(), NativeError> {
+    // macOS compilers drop debug info next to a binary linked with `-g`
+    // (`<tmp>.dSYM`); it follows the binary, best effort.
+    let with_dsym = |p: &Path| {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".dSYM");
+        PathBuf::from(s)
+    };
+    let tmp_dsym = with_dsym(tmp);
+    if tmp_dsym.is_dir() {
+        let out_dsym = with_dsym(output);
+        let _ = std::fs::remove_dir_all(&out_dsym);
+        if std::fs::rename(&tmp_dsym, &out_dsym).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp_dsym);
+        }
+    }
+    std::fs::rename(tmp, output).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        NativeError::new("E_IO", format!("{}: {}", output.display(), e))
+    })
+}
+
 /// The platform's shared-library file extension.
 fn dylib_ext() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -412,9 +450,18 @@ pub fn build_binary(
     flags.push(rt.archive_path.clone().into());
     if opts.shared {
         flags.push(if cfg!(target_os = "macos") { "-dynamiclib" } else { "-shared" }.into());
+        if cfg!(target_os = "macos") {
+            // The linker writes a temporary sibling (below); the library's
+            // install name stays the final path, as with `-o <output>`.
+            flags.push("-install_name".into());
+            flags.push(output.clone().into());
+        }
     }
+    // Fable rc3 High: link into a private sibling, then rename it onto the
+    // final path, so a concurrent build never observes a partial output.
+    let link_tmp = link_tmp_path(&output);
     flags.push("-o".into());
-    flags.push(output.clone().into());
+    flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&rt_opts).into_iter().map(Into::into));
     flags.push("-lm".into());
     let argv = rt_opts.cc.clone();
@@ -436,6 +483,7 @@ pub fn build_binary(
     let result = Command::new(&argv[0]).args(&argv[1..]).args(&flags).output();
     let cc = argv.join(" ");
     let result = result.map_err(|e| {
+        let _ = fs::remove_file(&link_tmp);
         NativeError::new(
             if e.kind() == std::io::ErrorKind::NotFound {
                 "E_CC_NOT_FOUND"
@@ -448,11 +496,13 @@ pub fn build_binary(
     let compile_ms = start.elapsed().as_millis();
     let stderr = String::from_utf8_lossy(&result.stderr);
     if !result.status.success() {
+        let _ = fs::remove_file(&link_tmp);
         return Err(NativeError::new(
             "E_CC_FAILED",
             format!("{cc}: {}\n{stderr}", result.status),
         ));
     }
+    publish_linked(&link_tmp, &output)?;
     if opts.keep_c {
         fs::write(&c_path, c).map_err(io)?;
     }

@@ -319,17 +319,27 @@ pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(Obj
         }
     }
     flags.push(tc.rt.archive_path.clone().into());
+    // Fable rc3 High: the linker writes a private sibling that is renamed
+    // onto `output` only once it is complete. Concurrent warm builds sharing
+    // `target/bin/<name>` then never see `ld: open() failed` or a missing
+    // executable: each publishes a whole file atomically.
+    let link_tmp = super::link_tmp_path(&output);
     flags.push("-o".into());
-    flags.push(output.clone().into());
+    flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&tc.rt_opts).into_iter().map(Into::into));
     flags.push("-lm".into());
     let start = std::time::Instant::now();
     let cc = tc.argv.join(" ");
-    let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_CC_FAILED", format!("{cc}: {e}")))?;
+    let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {
+        let _ = std::fs::remove_file(&link_tmp);
+        NativeError::new("E_CC_FAILED", format!("{cc}: {e}"))
+    })?;
     compile_ms += start.elapsed().as_millis();
     if !result.status.success() {
+        let _ = std::fs::remove_file(&link_tmp);
         return Err(NativeError::new("E_CC_FAILED", format!("{cc} (link): {}\n{}", result.status, String::from_utf8_lossy(&result.stderr))));
     }
+    super::publish_linked(&link_tmp, &output)?;
     let mut imported: Vec<String> = report.imported.iter().filter_map(|(s, _)| by_sym.get(s).cloned()).collect();
     imported.sort();
     Ok(LinkedReport { binary_path: output, imported, client_object_reused: reused, client_c_digest: digest, compile_ms, warnings })

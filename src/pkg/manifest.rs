@@ -1212,6 +1212,13 @@ pub fn scaffold_package(dir: &Path, name: Option<&str>, kind: ScaffoldKind, mode
     if !valid_package_name(&name) {
         return Err(PkgError::new("E_MANIFEST_INVALID_NAME", format!("invalid package name `{}`", name)));
     }
+    // Fable rc3 High: nothing is written through a symlink planted at the
+    // package directory or at any path the scaffold writes (`src`,
+    // `ker.toml`, `ker.caps`, `src/main.ker`, `src/lib.ker`), checked before
+    // the first file is created.
+    for rel in ["ker.toml", "ker.caps", "src/main.ker", "src/lib.ker"] {
+        super::guard_no_symlinks_for(dir, &dir.join(rel), "`ker new` / `ker init` never write through a symlink")?;
+    }
     match mode {
         ScaffoldMode::New => {
             if dir.exists() {

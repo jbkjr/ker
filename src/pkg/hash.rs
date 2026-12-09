@@ -691,6 +691,14 @@ pub fn hash_package(c: &Checked, scope: &PackageScope) -> HashReport {
     // carries them. Each module's re-exports, in source order.
     let mut modules: Vec<usize> = scope.modules.iter().copied().collect();
     modules.sort_by_key(|m| c.resolved.modules[*m].path.join("::"));
+    // Astra rc3 B1: the set of importable modules is part of the interface,
+    // including modules with no declarations at all (an empty
+    // `src/empty.ker` is still `use dep::empty`-able, and removing it breaks
+    // that import). The `.kiface` carries one template per exported module,
+    // so a warm reuse must never survive a change to that set.
+    for mi in &modules {
+        sem.str("module").str(&c.resolved.modules[*mi].path.join("::")).bool(scope.export_modules.contains(mi));
+    }
     for mi in modules {
         let m = &c.resolved.modules[mi];
         for item in &m.ast.items {

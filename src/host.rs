@@ -237,6 +237,13 @@ pub fn caps_resolve(path: &str) -> Option<std::path::PathBuf> {
                     return None;
                 }
                 let target = std::fs::read_link(&candidate).ok()?;
+                // Fable rc3 High: a symlink with an empty target
+                // (`.d/e -> ""`) names nothing the kernel can open, and the
+                // native runtime's `caps_canonical` denies it. The evaluator
+                // denies it too, rather than resolving it to `.d` itself.
+                if target.as_os_str().is_empty() {
+                    return None;
+                }
                 if target.is_absolute() {
                     out = PathBuf::from("/");
                 }

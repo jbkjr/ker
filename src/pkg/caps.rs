@@ -204,6 +204,38 @@ impl Grant {
             &self.read_dirs
         }
     }
+
+    /// Whether this grant covers `cap` on its own. A `ReadFS` grant also
+    /// opens read directory handles (`ReadDir`), and a `WriteFS` grant
+    /// writable ones (`WriteDir`), scoped by the same `read_dirs` /
+    /// `write_dirs` (03-packages-and-tools: "a `ReadFS` (or `ReadDir`)
+    /// grant opens a directory handle"; Fable rc3 Medium).
+    pub fn allows(&self, cap: Capability) -> bool {
+        self.caps.contains(&cap)
+            || match cap {
+                Capability::ReadDir => self.caps.contains(&Capability::ReadFS),
+                Capability::WriteDir => self.caps.contains(&Capability::WriteFS),
+                _ => false,
+            }
+    }
+
+    /// Whether this grant covers every capability of `required` (a
+    /// package's whole requirement). Besides [`Self::allows`], a standalone
+    /// `ReadDir` (`WriteDir`) grant covers the `ReadFS` (`WriteFS`) that
+    /// `fs::open_read_dir` (`open_write_dir`) is typed with, when the
+    /// package does use directory handles: opening one is how the handle is
+    /// minted. Such a grant still confines plain `read_file` (`write_file`)
+    /// calls to nowhere at run time ([`super::scope::ScopePolicy`] scopes
+    /// `ReadFS` only by a `ReadFS` grant), so it opens directory handles
+    /// inside `read_dirs` (`write_dirs`) and nothing else.
+    pub fn allows_in(&self, cap: Capability, required: &BTreeSet<Capability>) -> bool {
+        self.allows(cap)
+            || match cap {
+                Capability::ReadFS => self.caps.contains(&Capability::ReadDir) && required.contains(&Capability::ReadDir),
+                Capability::WriteFS => self.caps.contains(&Capability::WriteDir) && required.contains(&Capability::WriteDir),
+                _ => false,
+            }
+    }
 }
 
 /// Parse `ker.caps` text.
@@ -329,7 +361,7 @@ impl CapsFile {
             }
             other => other?,
         };
-        if !g.caps.contains(&cap) {
+        if !g.allows(cap) {
             return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` uses `{}`, which ker.caps does not grant", dep, cap)));
         }
         match req {
@@ -363,6 +395,14 @@ impl CapsFile {
     /// Check that every capability in `required` is granted to `dep`.
     pub fn check_required(&self, dep: &str, actual_digest: &str, required: &BTreeSet<Capability>) -> PkgResult<()> {
         for cap in required {
+            // A standalone `ReadDir` / `WriteDir` grant covers the `ReadFS` /
+            // `WriteFS` row of opening a directory handle (see
+            // [`Grant::allows_in`]).
+            if let Some(g) = self.grants.get(dep).filter(|g| g.dep_digest == actual_digest) {
+                if g.allows_in(*cap, required) {
+                    continue;
+                }
+            }
             self.check(dep, actual_digest, CapRequest::Effect(*cap))?;
         }
         Ok(())
