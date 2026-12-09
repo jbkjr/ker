@@ -435,9 +435,13 @@ fn corrupted_native_objects_are_rebuilt_not_linked() {
     std::fs::write(&obj, b"not an object").unwrap();
     let o = ker(&app, &["build", "--json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert_eq!(json_of(&o).get("objects_compiled").and_then(|v| v.as_i64()), Some(1));
+    let j2 = json_of(&o);
+    assert_eq!(j2.get("objects_compiled").and_then(|v| v.as_i64()), Some(1));
+    // Re-read the active content-addressed object path (ELF .o hashes can change on rebuild).
+    let objects2 = j2.get("objects").and_then(|v| v.as_array()).unwrap();
+    let obj2 = app.join(jstr(&objects2[0], "object"));
     // The same for the symbol manifest.
-    let syms = obj.with_extension("osyms");
+    let syms = obj2.with_extension("osyms");
     let text = std::fs::read_to_string(&syms).unwrap();
     std::fs::write(&syms, text.replace("sym ", "sym x")).unwrap();
     let o = ker(&app, &["build", "--json"]);
