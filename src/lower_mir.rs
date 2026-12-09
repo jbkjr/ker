@@ -4337,6 +4337,7 @@ impl<'p> Lx<'p> {
                 let (f, ft) = vals[0].clone();
                 let IrType::Adt(_, targs) = vty else { return Err(self.uns(sc, "isolate::run: unexpected result type")) };
                 let elt = targs.first().cloned().unwrap_or(IrType::Unit);
+                let f = self.erase_pod_closure(sc, f, &ft)?;
                 let fv = self.boxv(sc, f, &ft)?;
                 let vt = self.t_value();
                 let bt2 = self.t_prim("Bool");
@@ -5358,8 +5359,47 @@ impl<'p> Lx<'p> {
         let rmt = self.tyx(sc, &rt)?;
         let xs = self.var(params[0], xmt, sp);
         let fv0 = self.var(params[1], fmt, sp);
+        let fv0 = self.erase_pod_closure(sc, fv0, &ft)?;
         let fv = self.boxv(sc, fv0, &ft)?;
         Ok(self.rt(RtOp::ParMap(ik, ok), rmt, vec![xs, fv], sp))
+    }
+
+    /// v0.6-rc2 (FB1): a closure that `par_map` or `isolate::run` calls
+    /// through the runtime's trampoline takes and returns erased `Value`s.
+    /// When a parameter or the result is a Pod here (an all-scalar tuple or
+    /// record), the closure is wrapped in one whose parameters and result
+    /// are `Erased`, so the boxing on either side is this program's own
+    /// (`boxv` / `unbox`: the same `Box#n` heap descriptor every other
+    /// erased slot of that type uses), never the trampoline's Pod-layout box.
+    /// A nominal struct is still `Ref` here (ADTs are classified after
+    /// lowering); `lower_lir` boxes it by its Pod layout everywhere, which
+    /// is what the trampoline does too. Other closures pass unchanged.
+    fn erase_pod_closure(&mut self, sc: &Scope, f: E, ft: &IrType) -> R<E> {
+        let IrType::Fn(ps, r) = ft else { return Ok(f) };
+        let pod = ps.iter().chain(std::iter::once(&**r)).any(|t| self.class(t) == Class::Pod);
+        if !pod {
+            return Ok(f);
+        }
+        let sp = sc.sp;
+        let vt = self.t_value();
+        let mut lets = Vec::new();
+        let (fl, fty) = self.tmp(&mut lets, f);
+        let mut params = Vec::with_capacity(ps.len());
+        let mut args = Vec::with_capacity(ps.len());
+        for p in ps {
+            let l = self.fresh_local();
+            params.push(l);
+            let v = self.var(l, vt, sp);
+            args.push(self.unbox(sc, v, p)?);
+        }
+        let fv = self.var(fl, fty, sp);
+        let rmt = self.tyx(sc, r)?;
+        let call = self.mk(rmt, M::Call(fv, args), sp);
+        let body = self.boxv(sc, call, r)?;
+        let row = self.row(true);
+        let lt = self.intern(Ty::Fn(vec![vt; ps.len()], vt, row));
+        let lam = self.mk(lt, M::Lambda(params, body), sp);
+        Ok(self.wrap_lets(lets, lam, sp))
     }
 
     /// The prelude primitive `f` implements over a runtime collection: the

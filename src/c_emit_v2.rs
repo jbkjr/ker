@@ -1878,11 +1878,14 @@ KT_MAYBE_UNUSED static KtValue kt_c6_shared_read(KtCtx *kt_ctx, int64_t kt_h) {
     kt_rcu_reader_free(kt_r);
     return kt_v;
 }
+/* v0.6-rc2 (FB2): one atomic step. The displaced value is copied out under
+ * the cell's writer lock (kt_rcu_swap_copy), so concurrent swaps never
+ * return the same old value or lose one (a read followed by a swap did). */
 KT_MAYBE_UNUSED static KtValue kt_c6_shared_swap(KtCtx *kt_ctx, int64_t kt_h, KtValue kt_v) {
-    KtValue kt_old = kt_c6_shared_read(kt_ctx, kt_h);
-    if (kt_rcu_swap(kt_c6_cell(kt_ctx, kt_h), kt_ctx, kt_v) != KT_RCU_OK) {
-        kt_value_drop(kt_ctx, kt_old);
-        kt_trap(kt_ctx, KT_ERR_THREAD, 0U, "shared::swap: the value cannot be shared");
+    KtValue kt_old = kt_unit();
+    int kt_e = kt_rcu_swap_copy(kt_c6_cell(kt_ctx, kt_h), kt_ctx, kt_v, &kt_old);
+    if (kt_e != KT_RCU_OK) {
+        kt_trap(kt_ctx, kt_e == KT_RCU_E_NOMEM ? KT_ERR_OOM : KT_ERR_THREAD, 0U, "shared::swap: the value cannot be shared");
     }
     return kt_old;
 }
@@ -1927,32 +1930,127 @@ KT_MAYBE_UNUSED static const char *kt_c6_trap_message(const char *kt_msg) {
  * every out-string (empty when unused). */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+/* Handles are random positive 63-bit tokens (never 1, 2, 3, ...), so a
+ * handle neither reveals how many sockets the process opened nor names
+ * another socket when guessed or kept after close; lookups go by token.
+ * Each socket is armed as a resource of the context that opened it, before
+ * its fd exists, so a trap in that context closes it (no fd leaks); close
+ * disarms it, and a context that ends with sockets still open releases them
+ * through the same resources. */
+typedef struct { int64_t token; int fd; } KtC6NetRes; /* a resource's argument */
+typedef struct {
+    int64_t token;
+    int fd;
+    uint8_t kind;     /* 1 listener, 2 connection */
+    KtCtx *owner;     /* the context whose resource list holds `res` */
+    KtResource *res;
+    KtC6NetRes *arg;
+} KtC6Net;
 static pthread_mutex_t kt_c6_net_mu = PTHREAD_MUTEX_INITIALIZER;
-static int *kt_c6_net_fds;        /* handle h at index h - 1: its fd, or -1 once closed */
-static uint8_t *kt_c6_net_kinds;  /* 1 listener, 2 connection */
-static int64_t kt_c6_net_n, kt_c6_net_cap;
+static KtC6Net *kt_c6_net_tab;
+static size_t kt_c6_net_n, kt_c6_net_cap;
 static const char kt_c6_net_denied[] = "\000ker.caps: ";
 #define KT_C6_NET_DENIED_LEN (sizeof kt_c6_net_denied - 1)
 
-static int64_t kt_c6_net_add(int kt_fd, uint8_t kt_kind) {
+/* The table index of token h (of the given kind; 0: either), else -1.
+ * Callers hold kt_c6_net_mu. */
+static ptrdiff_t kt_c6_net_find(int64_t kt_h, uint8_t kt_kind) {
+    if (kt_h <= 0) return -1;
+    for (size_t kt_i = 0; kt_i < kt_c6_net_n; kt_i++) {
+        if (kt_c6_net_tab[kt_i].token == kt_h) return (kt_kind == 0 || kt_c6_net_tab[kt_i].kind == kt_kind) ? (ptrdiff_t)kt_i : -1;
+    }
+    return -1;
+}
+/* A fresh token: cryptographically random (arc4random_buf on Apple,
+ * /dev/urandom elsewhere, where a strict POSIX build may hide the BSD
+ * call), positive, and unused. 0 when no entropy is available. Callers hold
+ * kt_c6_net_mu. */
+static int64_t kt_c6_net_token(void) {
+    for (int kt_try = 0; kt_try < 16; kt_try++) {
+        uint64_t kt_r = 0;
+#if defined(__APPLE__)
+        arc4random_buf(&kt_r, sizeof kt_r);
+#else
+        int kt_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (kt_fd < 0) return 0;
+        size_t kt_got = 0;
+        while (kt_got < sizeof kt_r) {
+            ssize_t kt_n = read(kt_fd, (unsigned char *)&kt_r + kt_got, sizeof kt_r - kt_got);
+            if (kt_n < 0 && errno == EINTR) continue;
+            if (kt_n <= 0) break;
+            kt_got += (size_t)kt_n;
+        }
+        close(kt_fd);
+        if (kt_got < sizeof kt_r) return 0;
+#endif
+        int64_t kt_t = (int64_t)(kt_r & UINT64_C(0x7fffffffffffffff));
+        if (kt_t != 0 && kt_c6_net_find(kt_t, 0) < 0) return kt_t;
+    }
+    return 0;
+}
+/* A socket resource's release (a trap, or a context ending with the socket
+ * open): drop the entry and close its fd. A socket that was never published
+ * closes the fd its argument holds; one another context already closed
+ * names no entry and closes nothing (its fd number may be reused by now). */
+static void kt_c6_net_release(void *kt_p) {
+    KtC6NetRes *kt_a = kt_p;
+    int kt_fd = -1;
+    pthread_mutex_lock(&kt_c6_net_mu);
+    ptrdiff_t kt_i = kt_a->token ? kt_c6_net_find(kt_a->token, 0) : -1;
+    if (kt_i >= 0) {
+        kt_fd = kt_c6_net_tab[kt_i].fd;
+        kt_c6_net_tab[kt_i] = kt_c6_net_tab[--kt_c6_net_n];
+    } else if (!kt_a->token) {
+        kt_fd = kt_a->fd;
+    }
+    pthread_mutex_unlock(&kt_c6_net_mu);
+    if (kt_fd >= 0) close(kt_fd);
+    free(kt_a);
+}
+/* Reserve and arm a socket's resource before the socket exists (a trap
+ * after this point closes whatever fd `(*kt_arg)->fd` holds). 0 on OOM. */
+static KtResource *kt_c6_net_arm(KtCtx *kt_ctx, KtC6NetRes **kt_arg) {
+    KtResource *kt_res = kt_resource_reserve(kt_ctx);
+    KtC6NetRes *kt_a = malloc(sizeof *kt_a);
+    if (!kt_a) {
+        kt_resource_disarm(kt_ctx, kt_res);
+        return NULL;
+    }
+    kt_a->token = 0;
+    kt_a->fd = -1;
+    kt_resource_arm(kt_ctx, kt_res, kt_c6_net_release, kt_a);
+    *kt_arg = kt_a;
+    return kt_res;
+}
+/* Undo kt_c6_net_arm for a socket that is not published: close its fd. */
+static void kt_c6_net_unarm(KtCtx *kt_ctx, KtResource *kt_res, KtC6NetRes *kt_a) {
+    kt_resource_disarm(kt_ctx, kt_res);
+    if (kt_a->fd >= 0) close(kt_a->fd);
+    free(kt_a);
+}
+/* Publish armed socket `kt_a->fd` under a fresh token: the token, or -1
+ * (no memory or entropy; the socket stays armed and unpublished). */
+static int64_t kt_c6_net_add(KtCtx *kt_ctx, KtResource *kt_res, KtC6NetRes *kt_a, uint8_t kt_kind) {
     int64_t kt_h = -1;
     pthread_mutex_lock(&kt_c6_net_mu);
     if (kt_c6_net_n == kt_c6_net_cap) {
-        int64_t kt_nc = kt_c6_net_cap ? 2 * kt_c6_net_cap : 16;
-        int *kt_f = realloc(kt_c6_net_fds, (size_t)kt_nc * sizeof *kt_f);
-        if (kt_f) kt_c6_net_fds = kt_f;
-        uint8_t *kt_k = kt_f ? realloc(kt_c6_net_kinds, (size_t)kt_nc) : NULL;
-        if (kt_k) { kt_c6_net_kinds = kt_k; kt_c6_net_cap = kt_nc; }
+        size_t kt_nc = kt_c6_net_cap ? 2 * kt_c6_net_cap : 8;
+        KtC6Net *kt_t = realloc(kt_c6_net_tab, kt_nc * sizeof *kt_t);
+        if (kt_t) { kt_c6_net_tab = kt_t; kt_c6_net_cap = kt_nc; }
     }
-    if (kt_c6_net_n < kt_c6_net_cap) {
-        kt_c6_net_fds[kt_c6_net_n] = kt_fd;
-        kt_c6_net_kinds[kt_c6_net_n] = kt_kind;
-        kt_h = ++kt_c6_net_n;
+    int64_t kt_tok = kt_c6_net_n < kt_c6_net_cap ? kt_c6_net_token() : 0;
+    if (kt_tok > 0) {
+        kt_c6_net_tab[kt_c6_net_n++] = (KtC6Net){kt_tok, kt_a->fd, kt_kind, kt_ctx, kt_res, kt_a};
+        kt_a->token = kt_tok;
+        kt_a->fd = -1;
+        kt_h = kt_tok;
     }
     pthread_mutex_unlock(&kt_c6_net_mu);
     return kt_h;
@@ -1961,9 +2059,48 @@ static int64_t kt_c6_net_add(int kt_fd, uint8_t kt_kind) {
 static int kt_c6_net_get(int64_t kt_h, uint8_t kt_kind) {
     int kt_fd = -1;
     pthread_mutex_lock(&kt_c6_net_mu);
-    if (kt_h >= 1 && kt_h <= kt_c6_net_n && (kt_kind == 0 || kt_c6_net_kinds[kt_h - 1] == kt_kind)) kt_fd = kt_c6_net_fds[kt_h - 1];
+    ptrdiff_t kt_i = kt_c6_net_find(kt_h, kt_kind);
+    if (kt_i >= 0) kt_fd = kt_c6_net_tab[kt_i].fd;
     pthread_mutex_unlock(&kt_c6_net_mu);
     return kt_fd;
+}
+/* Close handle h: drop its entry, disarm its resource when this context
+ * armed it (another context's resource stays armed and releases nothing),
+ * and close the fd. An unknown handle is a no-op, as in the evaluator. */
+KT_MAYBE_UNUSED static void kt_c6_net_close_in(KtCtx *kt_ctx, int64_t kt_h) {
+    KtC6Net kt_e = {0};
+    int kt_found = 0;
+    pthread_mutex_lock(&kt_c6_net_mu);
+    ptrdiff_t kt_i = kt_c6_net_find(kt_h, 0);
+    if (kt_i >= 0) {
+        kt_e = kt_c6_net_tab[kt_i];
+        kt_c6_net_tab[kt_i] = kt_c6_net_tab[--kt_c6_net_n];
+        kt_found = 1;
+    }
+    pthread_mutex_unlock(&kt_c6_net_mu);
+    if (!kt_found) return;
+    if (kt_e.owner == kt_ctx) {
+        kt_resource_disarm(kt_ctx, kt_e.res);
+        free(kt_e.arg);
+    }
+    close(kt_e.fd);
+}
+/* The `net::close` template passes no context: generated code names its own
+ * `kt_ctx`, which is the context to disarm in. */
+#define kt_c6_net_close(kt_h) kt_c6_net_close_in(kt_ctx, (kt_h))
+/* Close every socket context `kt_ctx` still holds (the end of `main`, so a
+ * clean run reports `live_bytes=0` with sockets left open). */
+KT_MAYBE_UNUSED static void kt_c6_net_close_owned(KtCtx *kt_ctx) {
+    for (;;) {
+        int64_t kt_h = 0;
+        pthread_mutex_lock(&kt_c6_net_mu);
+        for (size_t kt_i = 0; kt_i < kt_c6_net_n; kt_i++) {
+            if (kt_c6_net_tab[kt_i].owner == kt_ctx) { kt_h = kt_c6_net_tab[kt_i].token; break; }
+        }
+        pthread_mutex_unlock(&kt_c6_net_mu);
+        if (!kt_h) return;
+        kt_c6_net_close_in(kt_ctx, kt_h);
+    }
 }
 static KtStorage *kt_c6_net_str(KtCtx *kt_ctx, const char *kt_s, size_t kt_n) {
     return kt_str_new(kt_ctx, kt_s, kt_n);
@@ -2021,8 +2158,32 @@ static int kt_c6_utf8_ok(const unsigned char *kt_s, size_t kt_n) {
     return 1;
 }
 
+/* A strict dotted-quad IPv4 literal: exactly four decimal octets of one to
+ * three digits, each at most 255, and no leading zeros (`010.0.0.1` is
+ * rejected rather than read as decimal or octal, as Rust's parser does). */
+static int kt_c6_ipv4(const char *kt_s, struct in_addr *kt_out) {
+    uint32_t kt_v = 0;
+    for (int kt_part = 0; kt_part < 4; kt_part++) {
+        if (kt_part > 0 && *kt_s++ != '.') return 0;
+        if (*kt_s < '0' || *kt_s > '9') return 0;
+        if (kt_s[0] == '0' && kt_s[1] >= '0' && kt_s[1] <= '9') return 0;
+        unsigned kt_o = 0;
+        int kt_d = 0;
+        while (*kt_s >= '0' && *kt_s <= '9') {
+            if (++kt_d > 3) return 0;
+            kt_o = kt_o * 10U + (unsigned)(*kt_s++ - '0');
+        }
+        if (kt_o > 255U) return 0;
+        kt_v = (kt_v << 8) | kt_o;
+    }
+    if (*kt_s != '\0') return 0;
+    kt_out->s_addr = htonl(kt_v);
+    return 1;
+}
+
 /* net_addr: E_NET_DENIED for a refused scope probe, E_NET_INVALID for a
- * port out of range or a host that is not an IP literal or `localhost`. */
+ * port out of range or a host that is not an IP literal or `localhost`.
+ * An IPv6 literal may be written bare (`::1`) or bracketed (`[::1]`). */
 static int32_t kt_c6_net_addr(KtCtx *kt_ctx, const KtStorage *kt_host, int64_t kt_port, struct sockaddr_storage *kt_sa, socklen_t *kt_len, const KtStorage **kt_epath, KtStorage **kt_err, KtStorage **kt_opath) {
     const char *kt_h = (const char *)kt_host->data;
     size_t kt_hl = (size_t)kt_host->bytes;
@@ -2064,12 +2225,20 @@ static int32_t kt_c6_net_addr(KtCtx *kt_ctx, const KtStorage *kt_host, int64_t k
             kt_v4->sin_port = htons((uint16_t)kt_port);
             *kt_len = (socklen_t)sizeof *kt_v4;
             kt_ok = 1;
-        } else if (inet_pton(AF_INET, kt_buf, &kt_v4->sin_addr) == 1) {
+        } else if (kt_c6_ipv4(kt_buf, &kt_v4->sin_addr)) {
             kt_v4->sin_family = AF_INET;
             kt_v4->sin_port = htons((uint16_t)kt_port);
             *kt_len = (socklen_t)sizeof *kt_v4;
             kt_ok = 1;
-        } else if (inet_pton(AF_INET6, kt_buf, &kt_v6->sin6_addr) == 1) {
+        } else if (kt_hl >= 2 && kt_buf[0] == '[' && kt_buf[kt_hl - 1] == ']') {
+            kt_buf[kt_hl - 1] = '\0';
+            if (inet_pton(AF_INET6, kt_buf + 1, &kt_v6->sin6_addr) == 1) {
+                kt_v6->sin6_family = AF_INET6;
+                kt_v6->sin6_port = htons((uint16_t)kt_port);
+                *kt_len = (socklen_t)sizeof *kt_v6;
+                kt_ok = 1;
+            }
+        } else if (strchr(kt_buf, ':') && inet_pton(AF_INET6, kt_buf, &kt_v6->sin6_addr) == 1) {
             kt_v6->sin6_family = AF_INET6;
             kt_v6->sin6_port = htons((uint16_t)kt_port);
             *kt_len = (socklen_t)sizeof *kt_v6;
@@ -2097,28 +2266,41 @@ KT_MAYBE_UNUSED static int32_t kt_c6_net_open(KtCtx *kt_ctx, const KtStorage *kt
     *kt_out = 0;
     int32_t kt_st = kt_c6_net_addr(kt_ctx, kt_host, kt_port, &kt_sa, &kt_len, &kt_ep, kt_err, kt_opath);
     if (kt_st != KT_IO_OK) return kt_st;
-    int kt_fd = socket(kt_sa.ss_family, SOCK_STREAM, 0);
-    if (kt_fd < 0) return kt_c6_net_os(kt_ctx, errno, kt_ep, kt_err, kt_opath);
-    kt_c6_net_nosigpipe(kt_fd);
-    if (kt_connect) {
-        if (connect(kt_fd, (struct sockaddr *)(void *)&kt_sa, kt_len) != 0) {
-            int kt_e = errno;
-            close(kt_fd);
-            return kt_c6_net_os(kt_ctx, kt_e, kt_ep, kt_err, kt_opath);
-        }
+    KtC6NetRes *kt_a = NULL;
+    KtResource *kt_res = kt_c6_net_arm(kt_ctx, &kt_a);
+    if (!kt_res) return kt_c6_net_os(kt_ctx, ENOMEM, kt_ep, kt_err, kt_opath);
+    int kt_e = 0;
+    kt_a->fd = socket(kt_sa.ss_family, SOCK_STREAM, 0);
+    if (kt_a->fd < 0) {
+        kt_e = errno;
     } else {
-        int kt_one = 1;
-        (void)setsockopt(kt_fd, SOL_SOCKET, SO_REUSEADDR, &kt_one, (socklen_t)sizeof kt_one);
-        if (bind(kt_fd, (struct sockaddr *)(void *)&kt_sa, kt_len) != 0 || listen(kt_fd, 128) != 0) {
-            int kt_e = errno;
-            close(kt_fd);
-            return kt_c6_net_os(kt_ctx, kt_e, kt_ep, kt_err, kt_opath);
+        kt_c6_net_nosigpipe(kt_a->fd);
+        if (kt_connect) {
+            if (connect(kt_a->fd, (struct sockaddr *)(void *)&kt_sa, kt_len) == 0) {
+                kt_e = 0;
+            } else if (errno != EINTR) {
+                kt_e = errno;
+            } else {
+                /* An interrupted connect keeps going in the background (a
+                 * retry would fail with EALREADY): wait for it to finish. */
+                struct pollfd kt_p = {kt_a->fd, POLLOUT, 0};
+                int kt_pr, kt_se = 0;
+                socklen_t kt_sl = (socklen_t)sizeof kt_se;
+                do { kt_pr = poll(&kt_p, 1, -1); } while (kt_pr < 0 && errno == EINTR);
+                if (kt_pr < 0) kt_e = errno;
+                else if (getsockopt(kt_a->fd, SOL_SOCKET, SO_ERROR, &kt_se, &kt_sl) != 0) kt_e = errno;
+                else kt_e = kt_se;
+            }
+        } else {
+            int kt_one = 1;
+            (void)setsockopt(kt_a->fd, SOL_SOCKET, SO_REUSEADDR, &kt_one, (socklen_t)sizeof kt_one);
+            if (bind(kt_a->fd, (struct sockaddr *)(void *)&kt_sa, kt_len) != 0 || listen(kt_a->fd, 128) != 0) kt_e = errno;
         }
     }
-    int64_t kt_h = kt_c6_net_add(kt_fd, kt_connect ? 2 : 1);
+    int64_t kt_h = kt_e ? -1 : kt_c6_net_add(kt_ctx, kt_res, kt_a, kt_connect ? 2 : 1);
     if (kt_h < 0) {
-        close(kt_fd);
-        return kt_c6_net_os(kt_ctx, ENOMEM, kt_ep, kt_err, kt_opath);
+        kt_c6_net_unarm(kt_ctx, kt_res, kt_a);
+        return kt_c6_net_os(kt_ctx, kt_e ? kt_e : ENOMEM, kt_ep, kt_err, kt_opath);
     }
     *kt_out = kt_h;
     return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
@@ -2127,14 +2309,16 @@ KT_MAYBE_UNUSED static int32_t kt_c6_net_accept(KtCtx *kt_ctx, int64_t kt_l, int
     *kt_out = 0;
     int kt_lfd = kt_c6_net_get(kt_l, 1);
     if (kt_lfd < 0) return kt_c6_net_fail(kt_ctx, KT_IO_NOT_FOUND, "E_NET_CLOSED: no such open socket", NULL, kt_err, kt_opath);
-    int kt_fd;
-    do { kt_fd = accept(kt_lfd, NULL, NULL); } while (kt_fd < 0 && errno == EINTR);
-    if (kt_fd < 0) return kt_c6_net_os(kt_ctx, errno, NULL, kt_err, kt_opath);
-    kt_c6_net_nosigpipe(kt_fd);
-    int64_t kt_h = kt_c6_net_add(kt_fd, 2);
+    KtC6NetRes *kt_a = NULL;
+    KtResource *kt_res = kt_c6_net_arm(kt_ctx, &kt_a);
+    if (!kt_res) return kt_c6_net_os(kt_ctx, ENOMEM, NULL, kt_err, kt_opath);
+    do { kt_a->fd = accept(kt_lfd, NULL, NULL); } while (kt_a->fd < 0 && errno == EINTR);
+    int kt_e = kt_a->fd < 0 ? errno : 0;
+    if (!kt_e) kt_c6_net_nosigpipe(kt_a->fd);
+    int64_t kt_h = kt_e ? -1 : kt_c6_net_add(kt_ctx, kt_res, kt_a, 2);
     if (kt_h < 0) {
-        close(kt_fd);
-        return kt_c6_net_os(kt_ctx, ENOMEM, NULL, kt_err, kt_opath);
+        kt_c6_net_unarm(kt_ctx, kt_res, kt_a);
+        return kt_c6_net_os(kt_ctx, kt_e ? kt_e : ENOMEM, NULL, kt_err, kt_opath);
     }
     *kt_out = kt_h;
     return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
@@ -2144,9 +2328,13 @@ KT_MAYBE_UNUSED static int32_t kt_c6_net_read(KtCtx *kt_ctx, int64_t kt_c, int64
     int kt_fd = kt_c6_net_get(kt_c, 2);
     if (kt_fd < 0) return kt_c6_net_fail(kt_ctx, KT_IO_NOT_FOUND, "E_NET_CLOSED: no such open socket", NULL, kt_err, kt_opath);
     size_t kt_n = kt_max < 0 ? 0U : (kt_max > (INT64_C(1) << 20) ? (size_t)1 << 20 : (size_t)kt_max);
-    unsigned char *kt_buf = malloc(kt_n ? kt_n : 1U);
+    /* A zero-byte read returns "" at once (the evaluator's empty buffer);
+     * it never blocks on, or consumes from, the socket. */
+    if (kt_n == 0) return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
+    unsigned char *kt_buf = malloc(kt_n);
     if (!kt_buf) return kt_c6_net_os(kt_ctx, ENOMEM, NULL, kt_err, kt_opath);
-    ssize_t kt_got = recv(kt_fd, kt_buf, kt_n, 0);
+    ssize_t kt_got;
+    do { kt_got = recv(kt_fd, kt_buf, kt_n, 0); } while (kt_got < 0 && errno == EINTR);
     if (kt_got < 0) {
         int kt_e = errno;
         free(kt_buf);
@@ -2187,16 +2375,6 @@ KT_MAYBE_UNUSED static int64_t kt_c6_net_port(int64_t kt_l) {
     if (kt_sa.ss_family == AF_INET) return (int64_t)ntohs(((struct sockaddr_in *)(void *)&kt_sa)->sin_port);
     if (kt_sa.ss_family == AF_INET6) return (int64_t)ntohs(((struct sockaddr_in6 *)(void *)&kt_sa)->sin6_port);
     return -1;
-}
-KT_MAYBE_UNUSED static void kt_c6_net_close(int64_t kt_h) {
-    int kt_fd = -1;
-    pthread_mutex_lock(&kt_c6_net_mu);
-    if (kt_h >= 1 && kt_h <= kt_c6_net_n) {
-        kt_fd = kt_c6_net_fds[kt_h - 1];
-        kt_c6_net_fds[kt_h - 1] = -1;
-    }
-    pthread_mutex_unlock(&kt_c6_net_mu);
-    if (kt_fd >= 0) close(kt_fd);
 }
 KT_MAYBE_UNUSED static KtValue kt_c6_pm_tramp(KtCtx *kt_ctx, KtValue kt_e, KtHeader *kt_clo, void *kt_aux);
 KT_MAYBE_UNUSED static KtValue kt_c6_iso_tramp(KtCtx *kt_ctx, KtValue kt_in, void *kt_aux);
@@ -2335,9 +2513,28 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     /// v0.6: the closure trampolines `kt_par_map` (one argument) and
     /// `kt_isolate_run` (no argument) call on another context: a switch on
     /// the closure's env descriptor over every closure signature of that
-    /// arity whose parameter and result pack into a `KtValue`. The context
-    /// gets the program's globals first (a fresh worker or isolate context
-    /// has none).
+    /// arity whose parameter and result pack into a `KtValue`.
+    ///
+    /// Globals: the runtime lends a worker or isolate context the submitting
+    /// context's already initialized globals (`rt_async.c`), so the
+    /// initializers run once per program, not once per worker and job; a
+    /// context that got none (no globals were lent) still initializes its
+    /// own.
+    ///
+    /// v0.6-rc2: a signature shared with a `ctl` / `multi` handler's
+    /// continuation is dispatched like any other (Neon B4): its closures are
+    /// ordinary closures, and a continuation itself never gets here (it
+    /// cannot be marked shared, so `par_map` and `isolate::run` refuse it
+    /// first).
+    ///
+    /// Pods (FB1): a closure over an all-scalar tuple or record reaches the
+    /// trampoline through `lower_mir`'s erased wrapper (`erase_pod_closure`),
+    /// which boxes with the program's own `Box#n` heap descriptor, so its
+    /// signature here is `Erased`. A nominal struct is classified Pod only
+    /// after MIR lowering; everywhere else the program boxes it with
+    /// `Op::Box` on its Pod layout (`KtBox_N`, `kt_box_pod_N`) and unboxes
+    /// it by that descriptor, which is what `pack_kt_value_expr` and
+    /// `unpack_kt_value_expr` do here as well.
     fn emit_c6_trampolines(&mut self) -> Result<(), Vec<String>> {
         let has_globals = !self.lir.globals.is_empty();
         let envs = self.closure_envs.clone();
@@ -2356,9 +2553,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             }
             self.out.push_str("    switch (kt_clo->desc_id) {\n");
             for (cs, bindings) in &envs {
-                if self.cont_sigs.contains(cs) {
-                    continue;
-                }
                 let sig = self.lir.sigs[cs.index()].clone();
                 // A leading evidence parameter gets the root (empty) evidence:
                 // `par_map` and `isolate::run` take pure closures.
@@ -6325,6 +6519,8 @@ static void kt_main_thunk(KtCtx *kt_ctx, void *kt_raw_arg) {{
     kt_finalizer_finish(kt_ctx);
     if (kt_ctx->status == K_OK) {{
 {drop_res}    }}
+    /* sockets `main` left open close here, releasing their resources */
+    kt_c6_net_close_owned(kt_ctx);
 }}
 
 static void kt_cli_report_trap(uint32_t kt_code, const char *kt_msg) {{

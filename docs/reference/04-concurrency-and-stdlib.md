@@ -31,7 +31,7 @@ fn main() ! Console {
 }
 ```
 
-A trap inside `f` ends the program on both backends. Contain it with `isolate::run` (section 1.2). On the native backend, results cross threads, so they must be transferable: numbers, strings, arrays, tuples and records of those. Dictionaries are not transferable.
+A trap inside `f` ends the program on both backends. Contain it with `isolate::run` (section 1.2). On the native backend, inputs, captured values and results cross threads, so they must be transferable: numbers, strings, arrays, tuples, records and structs of those, and `Dict`, `SortedDict` and `Set` (deep-copied with their key order). Closures and handles (`Net`, `Process`, directories) are not transferable.
 
 ### 1.2 `isolate::run`
 
@@ -69,12 +69,14 @@ A `Shared[a]` holds one value that readers see atomically:
 
 - `shared::new(v)` makes a cell.
 - `shared::read(s)` returns its current value.
-- `shared::swap(s, v)` installs `v` and returns the previous value.
+- `shared::swap(s, v)` installs `v` and returns the previous value, atomically: when several threads swap the same cell, each previous value is returned to exactly one of them.
+
+Every operation on a cell performs the `Sync` effect. A cell's value depends on when other code swapped it, so `Sync` marks the functions whose result can depend on the schedule. A `par_map` callback and an `isolate::run` thunk must be pure, so neither can touch a cell, and a `par_map` result never depends on how its work was scheduled. A top-level `let` cannot perform `Sync` either, so a cell is made at run time and passed to whoever needs it. `main` lists `Sync` like any other effect it allows. In a package, a dependency needs the `Sync` capability granted in `ker.caps`.
 
 Native code backs the cell with the read-copy-update cell of the runtime: reads take no lock, and values are copied in and out.
 
 ```ker
-fn main() ! Console {
+fn main() ! {Console, Sync} {
   let config = shared::new(("v1", 10))
   let (was, _) = shared::swap(config, ("v2", 20))
   let (name, limit) = shared::read(config)
@@ -92,7 +94,7 @@ fn main() ! Console {
 - `task::cancel(t)` cancels one that has not run yet.
 - `task::yield_now()` and `task::sleep(ms)` let waiting tasks run.
 
-Tasks run cooperatively, in a deterministic order: spawn order, at each `join`, `yield_now` and `sleep`, and at the end of the scope. No task outlives its scope: every task still waiting when `body` returns runs before `group` returns. `group` returns `body`'s value and every task's `Outcome`, in spawn order.
+Tasks run cooperatively, in a deterministic order: spawn order, at each `join`, `yield_now` and `sleep`, and at the end of the scope. No task outlives its scope: every task still waiting when `body` returns runs before `group` returns. `group` returns `body`'s value and every task's `Outcome`, in spawn order. If `body` aborts instead (an uncaught `throw`, say), the tasks still waiting never run, but the `finally` of each one spawned with `task::spawn_finally` still runs, newest first, before the abort continues. Because a cleanup must run only once, `body` may not use a `multi` effect (`group` requires `OneShot` of the effects it passes through).
 
 A task cancelled before it runs reports `Cancelled(None)`, or `Cancelled(Some(v))` when it was spawned with a `finally` that returned `v`. `task::sleep` advances the group's virtual clock (`task::now`), so timing logic is testable and reproducible.
 
@@ -138,7 +140,7 @@ Task bodies are thunks, so the scope that spawns them owns them. A task cannot l
 - `net::read(conn, max)` and `net::write(conn, data)`
 - `net::close(conn)` and `net::close_listener(listener)`
 
-Each operation returns `Result[_, IoError]`, except `port` and the two closes. Hosts are IP literals or `localhost`, and there is no name resolution. Each failure has a code at the start of its message:
+Each operation returns `Result[_, IoError]`, except `port` and the two closes. Hosts are IP literals or `localhost`, and there is no name resolution. An IPv4 literal is four decimal numbers from 0 to 255 with no leading zeros (`010.0.0.1` is refused rather than read as octal), and an IPv6 literal may be written bare or in brackets (`::1` or `[::1]`). A handle names one socket and nothing else: closing it twice does nothing, and a closed or made-up handle fails with `E_NET_CLOSED`. Each failure has a code at the start of its message:
 
 | Code | Meaning |
 |------|---------|
@@ -188,7 +190,7 @@ test "ask writes the message and returns the reply" {
 }
 ```
 
-**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched case-insensitively. Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
+**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched case-insensitively. IP literals compare as addresses, so the patterns `::1` and `[::1]` both allow `[::1]` and `0:0:0:0:0:0:0:1`, and a `*.suffix` pattern never matches an IP literal. Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
 
 ```toml
 [grant.netlib]
@@ -220,7 +222,7 @@ refused: IoError(PermissionDenied, "", "E_NET_DENIED: ker.caps: dependency `netl
 | `E_PROCESS_SPAWN` | the program could not start |
 | `E_PROCESS_TIMEOUT` | the program ran past the timeout |
 
-Shells (`sh`, `bash`, `zsh`, `cmd`, `powershell`, `env`, ...) are refused because they run their arguments as code. Running anything performs the `process::Process` effect. A dependency needs the `Process` capability in `ker.caps` before its code may spawn anything. As with `Net`, a handler stands in for the host in tests:
+Shells (`sh`, `bash`, `zsh`, `cmd`, `powershell`, `env`, ...) are refused because they run their arguments as code; the native host also refuses them by base name ignoring case (`/bin/SH`). The program runs in its own process group. When the timeout passes, the whole group is killed, including anything the program started, and `run` returns `E_PROCESS_TIMEOUT`. That holds even after the program itself has exited, if something it started still holds its output open. Running anything performs the `process::Process` effect. A dependency needs the `Process` capability in `ker.caps` before its code may spawn anything. As with `Net`, a handler stands in for the host in tests:
 
 ```ker
 use std::process
@@ -302,7 +304,7 @@ Floats are stored as their IEEE-754 bits. Replay is strict and stops at the firs
 | `E_REPLAY_MISMATCH` | the run asked for something other than the next recorded call; the error names the call number, what was recorded and what was asked |
 | `E_REPLAY_UNCONSUMED` | the run ended with recorded calls left over |
 
-`--trace-mask Clock,Rand` leaves effects outside the trace. A masked effect is passed to the live host while recording, is never written to the trace, and is served live again on replay. A trace that contains an event for a masked effect is refused, so a trace can neither observe nor inject an answer for a masked effect. Recording and replay run on the evaluator: `--record` and `--replay` cannot be combined with the native-only options.
+`--trace-mask Clock,Rand` leaves effects outside the trace. A masked effect is passed to the live host while recording, is never written to the trace, and is served live again on replay. A trace that contains an event for a masked effect is refused, so a trace can neither observe nor inject an answer for a masked effect. A replay needs the same `--trace-mask` the recording used (`ker run --replay t.ndjson --trace-mask Clock,Rand FILE`): the mask decides which effects reach the live host, so it comes from the command line, never from the trace file, and a replay whose mask differs from the trace's is refused. Recording and replay run on the evaluator: `--record` and `--replay` cannot be combined with the native-only options.
 
 ---
 
@@ -393,9 +395,11 @@ Every module of the standard library is held to at least 80% under `ker mutate`.
 
 ## 5. Backend notes
 
-- `par_map` results must be transferable on the native backend (no dictionaries).
+- What crosses into a native `par_map` or `isolate::run` must be transferable (section 1.1). `Dict`, `SortedDict` and `Set` are, and arrive as deep copies.
+- Top-level `let` values are computed once per run, also on the native backend: `par_map` workers and isolates read the program's values rather than computing their own.
+- Native `Dict`, `SortedDict` and `Set` have fast paths for scalar keys and values (`Int`, `Float`, `Bool`, `String` and `Bytes`). Other instantiations (tuple or record keys, say) use the generic prelude implementation, with the same results.
 - `TrapInfo.category` is identical on both backends; `TrapInfo.message` may differ.
 - Native `Shared` cells live for the whole process.
 - Task groups are deterministic and cooperative, so their output is identical on both backends.
-- `Net` and `Process` handles on the native backend are process-wide.
+- `Net` and `Process` handles on the native backend are process-wide. A native `Net` handle is a random 63-bit token, so it reveals nothing about other sockets and cannot be guessed. A socket is closed when the context that opened it traps, and when `main` returns.
 - `--record` and `--replay` run on the evaluator.

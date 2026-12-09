@@ -1465,22 +1465,31 @@ total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] {
 /// A cell holding one value that readers see atomically: `shared::read`
 /// returns the current value, `shared::swap` installs a new one and returns
 /// the old one. Native code backs it with the RCU cell of `rt_rcu`
-/// (lock-free reads; values are copied in and out).
+/// (lock-free reads; values are copied in and out). Every operation performs
+/// `Sync`: what a read returns depends on which swaps ran before it.
 pub opaque type Shared[a] = SharedCell(Int)
 
+/// Shared mutable state that other tasks, isolates and pool workers may
+/// change: the `std::shared` cell operations perform it. The runtime
+/// provides it (`main` may perform it, like `Console`), and it has no
+/// operations a program can call or handle. A pure callback cannot perform
+/// it, so `par_map`'s `f` never reads a value that depends on the schedule.
+pub effect Sync {}
+
 /// A new cell holding `v`.
-total fn shared__new(v: a) -> Shared[a] {
+total fn shared__new(v: a) -> Shared[a] ! Sync {
   SharedCell(prim::shared_new(v))
 }
 
 /// The cell's current value.
-total fn shared__read(s: Shared[a]) -> a {
+total fn shared__read(s: Shared[a]) -> a ! Sync {
   let SharedCell(h) = s
   prim::shared_read(h)
 }
 
-/// Install `v` and return the previous value.
-total fn shared__swap(s: Shared[a], v: a) -> a {
+/// Install `v` and return the previous value, atomically: of any number of
+/// concurrent swaps, each returns a different value.
+total fn shared__swap(s: Shared[a], v: a) -> a ! Sync {
   let SharedCell(h) = s
   prim::shared_swap(h, v)
 }
@@ -1545,13 +1554,27 @@ total fn task__now() -> Int ! Async[a] {
 /// in a deterministic order (spawn order, at `join`, `yield_now`, `sleep`
 /// and the scope's end), and none outlives the scope: every task still
 /// waiting when `body` returns runs before `group` does. Returns `body`'s
-/// value and every task's outcome in spawn order.
-pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e {
-  handle body() state st = ([], 0, 0) {
+/// value and every task's outcome in spawn order. When `body` aborts (an
+/// uncaught `Throw`, say), the tasks still waiting never run, but the
+/// `finally` of each one spawned with `task::spawn_finally` still runs,
+/// newest first; `OneShot[e]` keeps a `multi` effect from running them twice.
+pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e where OneShot[e] {
+  handle {
+    let x = body()
+    // `return` and `finally` cannot change handler state, so the body's
+    // end joins `Task(-1)` (every task still waiting) and commits that with
+    // `resume`: after a normal end `finally` finds no waiting task and never
+    // runs a cleanup a second time
+    let _ = async_join(Task(-1))
+    x
+  } state st = ([], 0, 0) {
     return(x) => {
       let (slots, _, _) = st
-      let done = task_run_upto(slots, len(slots) - 1)
-      (x, task_outcomes(done))
+      (x, task_outcomes(slots))
+    },
+    finally => {
+      let (slots, _, _) = st
+      task_finalize_down(slots, len(slots) - 1)
     },
     async_spawn(w, fin) => {
       let (slots, clock, next) = st
@@ -1561,9 +1584,10 @@ pub fn task__group(body: () -> r ! {Async[a] | e}) -> (r, Array[Outcome[a]]) ! e
     async_join(t) => {
       let (slots, clock, next) = st
       let Task(i) = t
-      let done = task_run_upto(slots, i)
+      // `Task(-1)` (never a spawned task) runs every task still waiting
+      let done = task_run_upto(slots, if i < 0 { len(slots) - 1 } else { i })
       st = (done, clock, next)
-      resume(task_outcome_at(done, i))
+      resume(if i < 0 { Cancelled(None) } else { task_outcome_at(done, i) })
     },
     async_cancel(t) => {
       let (slots, clock, next) = st
@@ -1624,6 +1648,25 @@ fn task_run_next(slots: Array[TaskSlot[a]], j: Int) -> Array[TaskSlot[a]]
       Waiting(_, _) => task_run_one(slots, j),
       Finished(_) => task_run_next(slots, j + 1),
     }
+  }
+}
+
+/// Run the `finally` of every task still waiting at index `<= i`, newest
+/// first (an aborted group's cleanups, LIFO); their values are discarded.
+fn task_finalize_down(slots: Array[TaskSlot[a]], i: Int) -> Unit
+  decreases i + 1
+{
+  if i < 0 {
+    ()
+  } else {
+    match slots[i] {
+      Waiting(_, Some(fin)) => {
+        let _ = fin()
+        ()
+      },
+      _ => (),
+    }
+    task_finalize_down(slots, i - 1)
   }
 }
 

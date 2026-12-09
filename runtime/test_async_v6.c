@@ -4,7 +4,8 @@
  * capability over the kqueue/epoll reactor.
  *
  *   clang -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -pthread \
- *     -fsanitize=thread test_async_v6.c rt_async.c rt_rcu.c rt_net.c runtime_v2.c */
+ *     -fsanitize=thread test_async_v6.c rt_async.c rt_rcu.c rt_net.c \
+ *     rt_collections.c runtime_v2.c */
 #if defined(__APPLE__)
 # ifndef _DARWIN_C_SOURCE
 #  define _DARWIN_C_SOURCE 1
@@ -22,6 +23,7 @@
 #include "rt_async.h"
 #include "rt_rcu.h"
 #include "rt_net.h"
+#include "rt_collections.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,6 +205,140 @@ static void xfer_tests(KtCtx *a) {
     puts("PASS v0.6 kt_xfer: DAG-preserving deep copy, immortal by reference, 200k Cons iteratively, non-transferable rejected (0 leaks)");
 }
 
+/* ---- FB3: v6 Dict / SortedDict / Set cross contexts (kt_xfer deep-copies
+ * the KT_D_ORD and every collection node: epoch, capacity, raw tail). */
+static KtValue skey(KtCtx *c, const char *pfx, int i) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%s%d", pfx, i);
+    return kt_ref(&kt_str_new(c, buf, (size_t)n)->h);
+}
+/* [Dict[String, Int] (500 keys, one removed), empty Dict[Int, Int],
+ *  SortedDict[Int, Dict] (nested, the same dict under every key: a DAG),
+ *  Set[String] (200)] */
+static KtStorage *collections(KtCtx *a) {
+    KtOrd *so = kt_ord_new(a, KT_KEY_STRING, NULL, NULL, NULL, NULL);
+    KtV6Dict *d = kt_v6_dict_new(a, so, KT_REF, KT_INT);
+    for (int i = 0; i < 500; i++) d = kt_v6_dict_put(a, d, skey(a, "k", i), kt_int(3 * i));
+    KtValue k7 = skey(a, "k", 7);
+    d = kt_v6_dict_remove(a, d, k7);
+    kt_value_drop(a, k7);
+    KtV6Dict *e = kt_v6_dict_new(a, &int_ord, KT_INT, KT_INT);
+    KtV6SortedDict *sd = kt_v6_sdict_new(a, &int_ord);
+    for (int i = 0; i < 300; i++) {
+        kt_retain(a, kt_v6_dict_header(d));
+        sd = kt_v6_sdict_put(a, sd, kt_int(i), kt_ref(kt_v6_dict_header(d)));
+    }
+    KtV6Set *s = kt_v6_set_new(a, so);
+    for (int i = 0; i < 200; i++) s = kt_v6_set_insert(a, s, skey(a, "s", i));
+    KtValue el[4] = { kt_ref(kt_v6_dict_header(d)), kt_ref(kt_v6_dict_header(e)),
+                      kt_ref(kt_v6_sdict_header(sd)), kt_ref(kt_v6_sdict_header(s)) };
+    KtStorage *arr = kt_array_new_val(a, el, 4);
+    for (int i = 0; i < 4; i++) kt_value_drop(a, el[i]);
+    kt_drop(a, (KtHeader *)(void *)so);
+    return arr;
+}
+/* Check a copy of collections() owned by c (and usable there). */
+static void check_collections(KtCtx *c, KtStorage *arr) {
+    KtValue *el = arr->data;
+    KtV6Dict *d = (KtV6Dict *)el[0].u.p, *e = (KtV6Dict *)el[1].u.p;
+    KtV6SortedDict *sd = (KtV6SortedDict *)el[2].u.p;
+    KtV6Set *s = (KtV6Set *)el[3].u.p;
+    CHECK(kt_v6_dict_size(d) == 499 && kt_v6_dict_size(e) == 0 && kt_v6_sdict_size(sd) == 300 && kt_v6_set_size(s) == 200);
+    for (int i = 0; i < 500; i += 7) {
+        KtValue k = skey(c, "k", i), v = kt_unit();
+        CHECK(kt_v6_dict_get(c, d, k, &v) == (i != 7) && (i == 7 || v.u.i == 3 * i));
+        kt_value_drop(c, k);
+    }
+    KtV6DictIter it;
+    KtValue k, v;
+    kt_v6_dict_iter(d, &it);
+    CHECK(kt_v6_dict_iter_next(&it, &k, &v) && str_is((const KtStorage *)(void *)k.u.p, "k0") && v.u.i == 0);
+    CHECK(kt_v6_dict_iter_next(&it, &k, &v) && str_is((const KtStorage *)(void *)k.u.p, "k1") && v.u.i == 3);
+    for (int i = 0; i < 300; i += 37) {
+        CHECK(kt_v6_sdict_get(sd, kt_int(i), &v) && v.u.p == (void *)d); /* the DAG survives */
+    }
+    for (int i = 0; i < 200; i += 13) {
+        KtValue x = skey(c, "s", i);
+        CHECK(kt_v6_set_contains(s, x));
+        kt_value_drop(c, x);
+    }
+    /* The copies are ordinary collections of c: they grow (copy on write). */
+    kt_retain(c, kt_v6_dict_header(d));
+    KtV6Dict *d2 = kt_v6_dict_put(c, d, skey(c, "new", 1), kt_int(-1));
+    kt_retain(c, kt_v6_dict_header(e));
+    KtV6Dict *e2 = kt_v6_dict_put(c, e, kt_int(5), kt_int(6));
+    kt_retain(c, kt_v6_sdict_header(s));
+    KtV6Set *s2 = kt_v6_set_insert(c, s, skey(c, "s", 9999));
+    CHECK(kt_v6_dict_size(d2) == 500 && kt_v6_dict_size(d) == 499 && kt_v6_dict_size(e2) == 1 && kt_v6_dict_size(e) == 0);
+    CHECK(kt_v6_set_size(s2) == 201 && kt_v6_set_size(s) == 200);
+    kt_drop(c, kt_v6_dict_header(d2));
+    kt_drop(c, kt_v6_dict_header(e2));
+    kt_drop(c, kt_v6_sdict_header(s2));
+}
+static KtValue iso_collections(KtCtx *ch, KtValue in, void *aux) {
+    (void)aux;
+    check_collections(ch, (KtStorage *)in.u.p);
+    KtStorage *arr = (KtStorage *)(void *)in.u.p;
+    int64_t n = (int64_t)kt_v6_dict_size((KtV6Dict *)((KtValue *)arr->data)[0].u.p);
+    kt_value_drop(ch, in);
+    return kt_int(n);
+}
+static KtValue pm_collections(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
+    (void)elem; (void)aux;
+    check_collections(w, (KtStorage *)(void *)env);
+    return kt_int((int64_t)kt_v6_sdict_size((KtV6SortedDict *)((KtValue *)((KtStorage *)(void *)env)->data)[2].u.p));
+}
+static KtXfer *g_foreign_x;
+static void foreign_unpack_body(KtCtx *c) {
+    (void)kt_xfer_unpack(c, g_foreign_x);
+    CHECK(!"unreachable: a Dict cannot enter a context with another SipHash key");
+}
+static KtPool *g_pool4;
+static void xfer_collections_body(KtCtx *a) {
+    uint64_t base = live(a);
+    KtCtx *b = kt_ctx_new_child(a);
+    CHECK(b);
+    KtStorage *arr = collections(a);
+    check_collections(a, arr);
+    KtXfer *x = NULL;
+    CHECK(kt_xfer_pack(a, kt_ref(&arr->h), &x) == 0 && x);
+    KtValue v = kt_xfer_unpack(b, x);
+    kt_xfer_free(x);
+    CHECK(v.tag == KT_REF && v.u.p != (void *)arr);
+    check_collections(b, (KtStorage *)v.u.p);
+    kt_value_drop(b, v);
+    CHECK(live(b) == 0);
+    kt_ctx_free(b);
+    /* across an isolate and a par_map */
+    KtIsolateResult r;
+    CHECK(kt_isolate_run(a, iso_collections, kt_ref(&arr->h), NULL, NULL, &r) == KT_ISO_OK && r.value.u.i == 499);
+    int64_t xs[16] = { 0 };
+    KtStorage *in = kt_array_new_i64(a, xs, 16);
+    KtStorage *out = kt_par_map(a, g_pool4, in, pm_collections, &arr->h, NULL, KT_DTYPE_I64);
+    for (int i = 0; i < 16; i++) CHECK(((int64_t *)out->data)[i] == 300);
+    kt_drop(a, &in->h);
+    kt_drop(a, &out->h);
+    /* A context with its own SipHash key refuses a keyed Dict. */
+    CHECK(kt_xfer_pack(a, kt_ref(&arr->h), &g_foreign_x) == 0);
+    KtCtx *o = new_ctx();
+    uint32_t code = 0;
+    CHECK(run(o, foreign_unpack_body) == K_TRAP && kt_ctx_error(o, &code, NULL, NULL) && code == KT_ERR_THREAD);
+    kt_ctx_free(o);
+    kt_xfer_free(g_foreign_x);
+    kt_drop(a, &arr->h);
+    CHECK(live(a) == base);
+}
+static void xfer_collection_tests(void) {
+    g_pool4 = kt_pool_new(4);
+    CHECK(g_pool4);
+    KtCtx *a = new_ctx();
+    CHECK(run(a, xfer_collections_body) == K_OK && live(a) == 0);
+    kt_ctx_free(a);
+    kt_pool_free(g_pool4);
+    g_pool4 = NULL;
+    puts("PASS v0.6 kt_xfer collections: Dict (String keys, a removed key, insertion order), empty Dict, SortedDict of Dicts (DAG kept), Set deep-copied with their Ords across contexts, an isolate and a par_map; a foreign SipHash key traps (0 leaks)");
+}
+
 /* ===================================================================== */
 /* 3. Work-stealing kt_par_map                                            */
 /* ===================================================================== */
@@ -235,11 +371,30 @@ static KtValue nested_sum(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
     kt_drop(w, &in->h); kt_drop(w, &out->h);
     return kt_int(s);
 }
+/* Fable H1: a par_map worker runs an isolate whose thread (not a worker)
+ * maps on the same pool while the outer map holds its submit lock: the
+ * inner map must fall back to running sequentially, not deadlock. */
+static KtValue iso_inner_map(KtCtx *ch, KtValue in, void *aux) {
+    KtStorage *out = kt_par_map(ch, aux, (KtStorage *)in.u.p, inner_double, NULL, NULL, KT_DTYPE_I64);
+    int64_t s = kt_array_sum_i64(ch, out);
+    kt_drop(ch, &out->h);
+    kt_value_drop(ch, in);
+    return kt_int(s);
+}
+static KtValue par_isolate_par(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
+    (void)env;
+    int64_t xs[4] = { elem.u.i, elem.u.i + 1, elem.u.i + 2, elem.u.i + 3 };
+    KtStorage *in = kt_array_new_i64(w, xs, 4);
+    KtIsolateResult r;
+    CHECK(kt_isolate_run(w, iso_inner_map, kt_ref(&in->h), aux, NULL, &r) == KT_ISO_OK && r.status == KT_ISO_OK);
+    kt_drop(w, &in->h);
+    return r.value;
+}
 static KtValue div_at(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
     (void)env; (void)aux;
     return kt_int(kt_i64_quot(w, 1000, elem.u.i == 77777 ? 0 : 1));
 }
-static KtPool *g_pool8, *g_pool4;
+static KtPool *g_pool8;
 static void par_map_body(KtCtx *c) {
     enum { N = 100000 };
     uint64_t base = live(c);
@@ -291,8 +446,11 @@ static void par_map_body(KtCtx *c) {
     KtStorage *small = kt_array_new_i64(c, sk, 64);
     KtStorage *nested = kt_par_map(c, g_pool4, small, nested_sum, NULL, g_pool4, KT_DTYPE_I64);
     for (int i = 0; i < 64; i++) CHECK(((int64_t *)nested->data)[i] == 6 * i + 6);
+    /* par_map -> isolate -> par_map on one pool (H1: no deadlock). */
+    KtStorage *viaiso = kt_par_map(c, g_pool4, small, par_isolate_par, NULL, g_pool4, KT_DTYPE_I64);
+    for (int i = 0; i < 64; i++) CHECK(((int64_t *)viaiso->data)[i] == 8 * i + 12);
     KtHeader *drops[] = { &out8->h, &out4->h, &seq->h, &strs->h, &boxes->h, &skout->h, &skin->h,
-                          &small->h, &nested->h, &in->h, &env->h };
+                          &small->h, &nested->h, &viaiso->h, &in->h, &env->h };
     for (size_t i = 0; i < sizeof drops / sizeof *drops; i++) kt_drop(c, drops[i]);
     CHECK(live(c) == base);
 }
@@ -304,6 +462,39 @@ static void par_map_trap_body(KtCtx *c) {
     free(xs);
     (void)kt_par_map(c, g_pool8, in, div_at, NULL, NULL, KT_DTYPE_I64);
     CHECK(!"unreachable: the worker's trap is re-raised in the parent");
+}
+/* H9: workers (and isolates) borrow the parent's initialized globals,
+ * published shared, instead of each initializing its own copy. */
+static KtValue read_globals(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
+    (void)env; (void)aux;
+    CHECK(w->nglobals == 2 && w->globals[1].tag == KT_INT && w->globals[1].u.i == 77);
+    KtHeader *g = w->globals[0].u.p;
+    CHECK(w->globals[0].tag == KT_REF && kt_header_is_shared(g) && str_is((const KtStorage *)(void *)g, "global-table"));
+    kt_retain(w, g); /* atomic: every worker touches the one shared global */
+    kt_drop(w, g);
+    return kt_int(elem.u.i + (int64_t)((const KtStorage *)(void *)g)->bytes);
+}
+static KtValue iso_globals(KtCtx *ch, KtValue in, void *aux) {
+    (void)aux;
+    CHECK(ch->nglobals == 2 && ch->globals[0].tag == KT_REF && kt_header_is_shared(ch->globals[0].u.p));
+    return in;
+}
+static void globals_body(KtCtx *c) {
+    kt_ctx_init_globals(c, 2);
+    c->globals[0] = kt_ref(&str(c, "global-table")->h);
+    c->globals[1] = kt_int(77);
+    int64_t xs[1000];
+    for (int i = 0; i < 1000; i++) xs[i] = i;
+    KtStorage *in = kt_array_new_i64(c, xs, 1000);
+    for (int round = 0; round < 4; round++) {
+        KtStorage *out = kt_par_map(c, g_pool8, in, read_globals, NULL, NULL, KT_DTYPE_I64);
+        for (int i = 0; i < 1000; i++) CHECK(((int64_t *)out->data)[i] == i + 12);
+        kt_drop(c, &out->h);
+    }
+    KtIsolateResult r;
+    CHECK(kt_isolate_run(c, iso_globals, kt_int(5), NULL, NULL, &r) == KT_ISO_OK && r.value.u.i == 5);
+    CHECK(c->globals[0].tag == KT_REF && str_is((const KtStorage *)(void *)c->globals[0].u.p, "global-table"));
+    kt_drop(c, &in->h);
 }
 static void par_map_tests(void) {
     g_pool8 = kt_pool_new(8); g_pool4 = kt_pool_new(4);
@@ -319,8 +510,12 @@ static void par_map_tests(void) {
     KtCtx *c2 = new_ctx();
     CHECK(run(c2, par_map_body) == K_OK && live(c2) == 0);
     kt_ctx_free(c2);
+    /* Globals lent to workers: still the parent's after the maps (1 block). */
+    KtCtx *g = new_ctx();
+    CHECK(run(g, globals_body) == K_OK && live(g) == 1);
+    kt_ctx_free(g);
     kt_pool_free(g_pool8); kt_pool_free(g_pool4);
-    puts("PASS v0.6 kt_par_map: 100k items on 8 and 4 Chase-Lev workers, deterministic order, borrowed input shared+non-donatable+untouched, heap results copied back, stealing, nested, worker trap re-raised (0 leaks)");
+    puts("PASS v0.6 kt_par_map: 100k items on 8 and 4 Chase-Lev workers, deterministic order, borrowed input shared+non-donatable+untouched, heap results copied back, stealing, nested, par_map->isolate->par_map on one pool (no deadlock), globals lent shared, worker trap re-raised (0 leaks)");
 }
 
 /* ===================================================================== */
@@ -689,6 +884,74 @@ static void rcu_tests(void) {
            RCU_READERS, RCU_WRITERS, RCU_WRITERS * RCU_SWAPS, (unsigned long long)reads);
 }
 
+/* FB2: `shared::swap` is kt_rcu_swap_copy, one atomic exchange. 8 threads
+ * swap 2500 distinct boxes each; every value installed is handed back as
+ * someone's old value exactly once (or is the final one): no duplicates,
+ * none lost. A read-then-swap would hand two swappers the same old value. */
+enum { SWAP_THREADS = 8, SWAPS_EACH = 2500 };
+typedef struct { KtRcuCell *cell; int id; int64_t *got; } SwapArgs;
+static void *swap_worker(void *arg) {
+    SwapArgs *a = arg;
+    KtCtx *wc = new_ctx();
+    for (int k = 0; k < SWAPS_EACH; k++) {
+        Box *b = box(wc, (int64_t)(a->id + 1) * 1000000 + k);
+        KtValue old = kt_unit();
+        CHECK(kt_rcu_swap_copy(a->cell, wc, kt_ref(&b->h), &old) == KT_RCU_OK);
+        kt_drop(wc, &b->h);
+        CHECK(old.tag == KT_REF && !kt_header_is_shared(old.u.p) && rc_of(old.u.p) == 1);
+        a->got[k] = ((Box *)old.u.p)->v;
+        kt_value_drop(wc, old);
+    }
+    CHECK(live(wc) == 0);
+    kt_ctx_free(wc);
+    return NULL;
+}
+static int cmp_i64(const void *x, const void *y) {
+    int64_t a = *(const int64_t *)x, b = *(const int64_t *)y;
+    return (a > b) - (a < b);
+}
+static void rcu_swap_tests(void) {
+    enum { TOTAL = SWAP_THREADS * SWAPS_EACH };
+    KtCtx *c = new_ctx();
+    Box *b0 = box(c, 0);
+    int err = -1;
+    KtRcuCell *cell = kt_rcu_cell_new(c, kt_ref(&b0->h), &err);
+    CHECK(cell && err == KT_RCU_OK);
+    kt_drop(c, &b0->h);
+    int64_t *got = calloc(TOTAL + 1, sizeof *got), *want = calloc(TOTAL + 1, sizeof *want);
+    CHECK(got && want);
+    SwapArgs sa[SWAP_THREADS];
+    pthread_t th[SWAP_THREADS];
+    for (int i = 0; i < SWAP_THREADS; i++) {
+        sa[i] = (SwapArgs){ cell, i, got + (size_t)i * SWAPS_EACH };
+        CHECK(pthread_create(&th[i], NULL, swap_worker, &sa[i]) == 0);
+    }
+    for (int i = 0; i < SWAP_THREADS; i++) pthread_join(th[i], NULL);
+    KtRcuReader *r = kt_rcu_reader_new(cell);
+    CHECK(r);
+    KtValue fin = kt_rcu_read(r);
+    CHECK(kt_rcu_read_version(r) == 1 + (uint64_t)TOTAL);
+    got[TOTAL] = ((Box *)fin.u.p)->v;
+    kt_rcu_read_end(r);
+    kt_rcu_reader_free(r);
+    want[0] = 0;
+    for (int i = 0; i < SWAP_THREADS; i++)
+        for (int k = 0; k < SWAPS_EACH; k++) want[1 + i * SWAPS_EACH + k] = (int64_t)(i + 1) * 1000000 + k;
+    qsort(got, TOTAL + 1, sizeof *got, cmp_i64);
+    qsort(want, TOTAL + 1, sizeof *want, cmp_i64);
+    int dups = 0, lost = 0;
+    for (int i = 0; i < TOTAL; i++) dups += got[i] == got[i + 1];
+    for (int i = 0; i <= TOTAL; i++) lost += got[i] != want[i];
+    CHECK(dups == 0 && lost == 0);
+    free(got);
+    free(want);
+    kt_rcu_free(cell);
+    CHECK(live(c) == 0);
+    kt_ctx_free(c);
+    printf("PASS v0.6 shared::swap (kt_rcu_swap_copy): %d threads x %d swaps, every old value returned exactly once (0 duplicates, 0 lost, 0 leaks)\n",
+           SWAP_THREADS, SWAPS_EACH);
+}
+
 /* ===================================================================== */
 /* 7. Net capability + reactor                                            */
 /* ===================================================================== */
@@ -912,10 +1175,12 @@ int main(void) {
     xfer_tests(c);
     CHECK(live(c) == 0);
     kt_ctx_free(c);
+    xfer_collection_tests();
     par_map_tests();
     async_tests();
     isolate_tests();
     rcu_tests();
+    rcu_swap_tests();
     net_tests();
     puts("ALL V0.6 ASYNC RUNTIME TESTS PASSED");
     return 0;

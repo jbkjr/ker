@@ -284,14 +284,16 @@ fn collect_effect(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item
     }
     // v0.6: `Net` (prelude) and `std::process`'s `Process` reach the host
     // too: an unhandled operation goes to the host's network / process
-    // layer (and is recorded by `ker run --record`).
-    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net"))
+    // layer (and is recorded by `ker run --record`). v0.6-rc2: `Sync` (the
+    // `std::shared` cells) is provided by the runtime too; it has no
+    // operations, so nothing ever reaches the host through it.
+    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net" | "Sync"))
         || (e.name == "Process" && r.modules[m].path == ["std", "process"]);
     // Thread-safety metadata: the host console streams, file
-    // system and clock are certified thread-safe; the
-    // context-bound RNG, the runtime counters, user effects
-    // and capability handles are not.
-    let thread_safe = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock");
+    // system and clock are certified thread-safe, and so are the
+    // RCU cells behind `Sync`; the context-bound RNG, the runtime
+    // counters, user effects and capability handles are not.
+    let thread_safe = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Sync");
     // Row labels identify effects, so they must be unique:
     // an entry-module `Throw` next to std's `Throw` gets its
     // own label (shown as `Throw`; see `types::label_name`).

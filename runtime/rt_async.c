@@ -12,6 +12,7 @@
 # endif
 #endif
 #include "rt_async.h"
+#include "rt_collections.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -24,14 +25,29 @@ static void copy_msg(char *dst, size_t cap, const char *msg) {
 
 /* ======================================================================
  * Cross-context value transfer
+ *
+ * v0.6-rc2 (FB3): besides fixed-layout objects and plain storages, a
+ * message carries the v0.6 collections (rt_collections.h: Dict,
+ * SortedDict, Set). Their nodes are Val storages whose `epoch` holds the
+ * collection magic and whose raw tail [bytes, capacity) holds unscanned
+ * columns; both are copied exactly (XN_V6). Their comparator evidence (a
+ * heap KtOrd, KT_D_ORD) is copied when it refers to no heap data (XN_ORD):
+ * every builtin key kind (Int, Float, String, Bytes) and a generic order
+ * made of code only. A Dict's index is keyed by its context's SipHash key,
+ * so it may only be unpacked into a context of the same family (a
+ * kt_ctx_new_child descendant of one root, which shares the key); another
+ * key is refused (KT_ERR_THREAD) instead of yielding a map that cannot find
+ * its own keys.
  * ====================================================================== */
 
-enum { XN_FIXED = 1, XN_STORAGE = 2 };
+#define XV6_MAGIC (KT_V6_EPOCH_DICT & ~UINT64_C(0xff))
+enum { XN_FIXED = 1, XN_STORAGE = 2, XN_ORD = 3, XN_V6 = 4 };
 typedef struct {
     uint32_t kind, desc_id;
     uint16_t tag, hflags, dtype, pad;
-    uint32_t nwords;   /* FIXED: strong pointers; Val storage: 2 per element */
-    uint64_t nraw;     /* FIXED: trailing raw bytes; other storage: payload bytes */
+    uint32_t nwords;   /* FIXED: strong pointers; Val / V6 storage: 2 per scanned element */
+    uint64_t nraw;     /* FIXED: trailing raw bytes; V6: capacity; ORD: code pointers; other storage: payload bytes */
+    uint64_t epoch;    /* V6: the node's collection magic */
     size_t word_off, raw_off;
 } XNode;
 struct KtXfer {
@@ -39,6 +55,8 @@ struct KtXfer {
     uint64_t *words; size_t nwords, words_cap;
     unsigned char *raw; size_t nraw, raw_cap;
     uint64_t root_tag, root_word;
+    int keyed;                 /* carries a hashed Dict: dst must share sip_key */
+    uint64_t sip_key[2];
     KtHeader **built;          /* unpack scratch: one per node */
     KtValue *scratch;          /* unpack scratch: the longest Val array */
     size_t scratch_cap;
@@ -56,7 +74,7 @@ static size_t ptr_hash(const void *p, size_t cap) {
     return (size_t)x & (cap - 1);
 }
 static int map_grow(PtrMap *m) {
-    size_t ncap = m->cap ? m->cap * 2 : 1024;
+    size_t ncap = m->cap ? m->cap * 2 : 16;
     const KtHeader **k = calloc(ncap, sizeof *k);
     uint32_t *v = calloc(ncap, sizeof *v);
     if (!k || !v) { free(k); free(v); return 0; }
@@ -89,9 +107,12 @@ static uint32_t map_get(const PtrMap *m, const KtHeader *h, int *found) {
     return s ? *s : 0;
 }
 
+/* Arrays start at 4 elements (Astra #7): a message per par_map result is
+ * typically one small node, and a 64-element start cost ~3.5 KB each (a
+ * million String results: GBs of resident scratch). */
 static int grow(void **p, size_t *cap, size_t need, size_t elem) {
     if (need <= *cap) return 1;
-    size_t ncap = *cap ? *cap : 64;
+    size_t ncap = *cap ? *cap : 4;
     while (ncap < need) { if (ncap > SIZE_MAX / 2 / elem) return 0; ncap *= 2; }
     void *q = realloc(*p, ncap * elem);
     if (!q) return 0;
@@ -109,19 +130,34 @@ static int xdesc(KtCtx *src, const KtHeader *h, KtTypeDesc *out) {
     uint32_t id = h->desc_id;
     if (id == KT_D_CONS) { *out = cons; return 1; }
     if (id == KT_D_STORAGE) { out->scan_kind = KT_SCAN_STORAGE; return 1; }
+    if (id == KT_D_ORD) { out->scan_kind = KT_SCAN_ORD; return 1; }
     if (id < KT_D_BUILTIN_COUNT || id == KT_D_CONT || id == KT_D_CONT_FRAME) return 0;
     if (!src || !src->image || id >= src->image->ndescs) return 0;
     *out = src->image->descs[id];
     return out->scan_kind == KT_SCAN_FIXED && out->bytes >= sizeof(KtHeader) &&
            out->nstrong <= (out->bytes - sizeof(KtHeader)) / sizeof(KtHeader *);
 }
+/* A v0.6 collection node (rt_collections.c's v6_node): a Val storage with
+ * the collection magic in its epoch and raw columns past `bytes`. */
+static int is_v6_node(const KtStorage *s) {
+    return s->dtype == KT_DTYPE_VAL && (s->epoch & ~UINT64_C(0xff)) == XV6_MAGIC;
+}
 static int storage_ok(const KtStorage *s) {
     switch (s->dtype) {
     case KT_DTYPE_F64: case KT_DTYPE_I64: return s->bytes % 8 == 0 && (s->bytes == 0 || s->data);
     case KT_DTYPE_STRING: case KT_DTYPE_BYTES: return s->bytes == 0 || s->data;
-    case KT_DTYPE_VAL: return s->bytes % sizeof(KtValue) == 0 && (s->bytes == 0 || s->data);
+    case KT_DTYPE_VAL:
+        if (s->bytes % sizeof(KtValue) != 0) return 0;
+        if (is_v6_node(s)) return !s->lease && s->capacity >= s->bytes && (s->capacity == 0 || s->data);
+        return s->bytes == 0 || s->data;
     default: return 0;
     }
+}
+/* Comparator evidence that refers to no heap data: its kind and code
+ * pointers are all of it, and they are valid on every thread. */
+static int ord_ok(const KtOrd *o) {
+    return (unsigned)o->kind <= KT_KEY_GENERIC && !o->data_owner && !o->data &&
+           (o->kind != KT_KEY_GENERIC || o->cmp);
 }
 static KtHeader *fixed_child(const KtHeader *h, uint32_t i) {
     KtHeader *p;
@@ -156,6 +192,8 @@ static uint32_t pack_children(Packer *pk, const KtHeader *h) {
     int r = 1;
     if (d.scan_kind == KT_SCAN_FIXED) {
         for (uint32_t i = 0; i < d.nstrong && r > 0; i++) r = push_child(pk, fixed_child(h, i));
+    } else if (d.scan_kind == KT_SCAN_ORD) {
+        if (!ord_ok((const KtOrd *)(const void *)h)) return KT_ERR_THREAD; /* no children */
     } else {
         const KtStorage *s = (const KtStorage *)(const void *)h;
         if (!storage_ok(s)) return KT_ERR_THREAD;
@@ -186,10 +224,45 @@ static uint32_t pack_emit(Packer *pk, const KtHeader *h) {
         if (n->nraw) memcpy(x->raw + x->nraw,
                             (const unsigned char *)h + sizeof(KtHeader) + d.nstrong * sizeof(KtHeader *), (size_t)n->nraw);
         x->nraw += (size_t)n->nraw;
+    } else if (d.scan_kind == KT_SCAN_ORD) {
+        const KtOrd *o = (const KtOrd *)(const void *)h;
+        n->kind = XN_ORD; n->dtype = (uint16_t)o->kind;
+        n->nraw = sizeof o->cmp + sizeof o->hash;
+        if (!grow((void **)&x->raw, &x->raw_cap, x->nraw + (size_t)n->nraw, 1)) return KT_ERR_OOM;
+        memcpy(x->raw + x->nraw, &o->cmp, sizeof o->cmp);
+        memcpy(x->raw + x->nraw + sizeof o->cmp, &o->hash, sizeof o->hash);
+        x->nraw += (size_t)n->nraw;
     } else {
         const KtStorage *s = (const KtStorage *)(const void *)h;
         n->kind = XN_STORAGE; n->dtype = s->dtype;
-        if (s->dtype == KT_DTYPE_VAL) {
+        if (is_v6_node(s)) {
+            /* Scanned prefix as (tag, word) pairs; the whole capacity as raw
+             * bytes with the prefix zeroed (Unit slots until unpack fills
+             * them), so the raw columns past `bytes` travel unchanged. */
+            size_t cnt = (size_t)(s->bytes / sizeof(KtValue)), cap = (size_t)s->capacity;
+            if (cnt > UINT32_MAX / 2) return KT_ERR_OOM;
+            n->kind = XN_V6; n->epoch = s->epoch;
+            n->nwords = (uint32_t)(2 * cnt); n->nraw = cap;
+            if (!grow((void **)&x->words, &x->words_cap, x->nwords + 2 * cnt, sizeof *x->words) ||
+                !grow((void **)&x->raw, &x->raw_cap, x->nraw + cap, 1)) return KT_ERR_OOM;
+            const KtValue *e = (const KtValue *)s->data;
+            for (size_t i = 0; i < cnt; i++) {
+                uint64_t w;
+                if (e[i].tag == KT_REF) w = enc_child(pk, e[i].u.p);
+                else memcpy(&w, &e[i].u, sizeof w);
+                x->words[x->nwords++] = e[i].tag;
+                x->words[x->nwords++] = w;
+            }
+            if (cap) {
+                memset(x->raw + x->nraw, 0, (size_t)s->bytes);
+                memcpy(x->raw + x->nraw + s->bytes, (const unsigned char *)s->data + s->bytes, cap - (size_t)s->bytes);
+            }
+            x->nraw += cap;
+            if (s->epoch == KT_V6_EPOCH_DICT && !x->keyed && pk->src) {
+                x->keyed = 1;
+                memcpy(x->sip_key, pk->src->sip_key, sizeof x->sip_key);
+            }
+        } else if (s->dtype == KT_DTYPE_VAL) {
             size_t cnt = (size_t)(s->bytes / sizeof(KtValue));
             if (cnt > UINT32_MAX / 2) return KT_ERR_OOM;
             n->nwords = (uint32_t)(2 * cnt);
@@ -270,13 +343,35 @@ static KtValue dec_value(const KtXfer *x, uint64_t tag, uint64_t w) {
 }
 
 KtValue kt_xfer_unpack(KtCtx *dst, KtXfer *x) {
+    if (x->keyed && memcmp(x->sip_key, dst->sip_key, sizeof x->sip_key) != 0)
+        kt_trap(dst, KT_ERR_THREAD, 0, "transfer: a Dict cannot cross to a context with another hash key");
     for (size_t k = 0; k < x->nnodes; k++) x->built[k] = NULL;
     for (size_t k = 0; k < x->nnodes; k++) {
         const XNode *n = &x->nodes[k];
         const uint64_t *w = x->words + n->word_off;
         const unsigned char *raw = x->raw + n->raw_off;
         KtHeader *h;
-        if (n->kind == XN_FIXED) {
+        if (n->kind == XN_ORD) {
+            KtCompare cmp; KtHash hash;
+            memcpy(&cmp, raw, sizeof cmp);
+            memcpy(&hash, raw + sizeof cmp, sizeof hash);
+            h = &kt_ord_new(dst, (KtKeyKind)n->dtype, cmp, hash, NULL, NULL)->h;
+        } else if (n->kind == XN_V6) {
+            /* The raw image (prefix zeroed: Unit slots) under a Bytes
+             * dtype, then the scanned prefix, then the Val dtype and magic:
+             * the scanner never sees a half-built node. */
+            KtStorage *s = kt_storage_new(dst, KT_DTYPE_BYTES, n->nraw ? raw : NULL, (size_t)n->nraw);
+            size_t cnt = n->nwords / 2;
+            KtValue *slots = (KtValue *)s->data;
+            for (size_t i = 0; i < cnt; i++) {
+                slots[i] = dec_value(x, w[2 * i], w[2 * i + 1]);
+                kt_value_retain(dst, slots[i]);
+            }
+            s->dtype = KT_DTYPE_VAL;
+            s->bytes = (uint64_t)cnt * sizeof(KtValue);
+            s->epoch = n->epoch;
+            h = &s->h;
+        } else if (n->kind == XN_FIXED) {
             h = kt_alloc(dst, n->desc_id, n->tag);
             h->flags = n->hflags;
             for (uint32_t i = 0; i < n->nwords; i++) {
@@ -660,9 +755,48 @@ static int64_t dq_steal(Deque *d) {
     return x;
 }
 
+/* ---- Program globals lent to worker and isolate contexts ----------------
+ * v0.6-rc2 (Fable H9). Generated code initializes the program's globals
+ * once, on the main context. A context that runs Ker code for it on another
+ * thread (a pool worker, an isolate) gets a copy of the slot array: every
+ * slot borrows the submitter's reference, so the worker neither retains nor
+ * releases it and never re-runs an initializer (which cost a full
+ * initialization per worker per par_map call). Before any other thread can
+ * see them, the values are marked shared on the submitter's thread
+ * (globals_publish), so workers retain and release what they read from a
+ * slot atomically. The submitter outlives every borrower (a par_map joins
+ * its workers, an isolate is joined), and a borrower returns the array
+ * unreleased (ctx_free_lent; a trap frees it unreleased as well). */
+static int globals_publish(KtCtx *c) {
+    if (!c->globals || !c->nglobals) return 0;
+    for (size_t i = 0; i < c->nglobals; i++) {
+        KtValue v = c->globals[i];
+        if (v.tag == KT_REF && v.u.p && !kt_header_mark_shared(c, v.u.p)) return 0;
+    }
+    return 1;
+}
+/* A child context of parent on the calling thread; with lend, it borrows
+ * parent's published globals (else it has none and initializes its own). */
+static KtCtx *ctx_new_lent(const KtCtx *parent, int lend) {
+    KtCtx *w = kt_ctx_new_child(parent);
+    if (w && lend) {
+        KtValue *g = malloc(parent->nglobals * sizeof *g);
+        if (!g) { kt_ctx_free(w); return NULL; }
+        memcpy(g, parent->globals, parent->nglobals * sizeof *g);
+        w->globals = g; w->nglobals = parent->nglobals;
+    }
+    return w;
+}
+static void ctx_free_lent(KtCtx *w, int lend) {
+    if (!w) return;
+    if (lend) { free(w->globals); w->globals = NULL; w->nglobals = 0; } /* borrowed: not released */
+    kt_ctx_free(w);
+}
+
 typedef struct { uint64_t tag, bits; KtXfer *x; } ParRes;
 typedef struct {
     const KtCtx *parent; const KtStorage *input; size_t n; uint16_t out_dtype;
+    int lend;                       /* workers borrow parent's globals */
     KtParMapFn fn; KtHeader *env; void *aux;
     size_t nchunks, csize;
     ParRes *res;
@@ -758,7 +892,7 @@ static void run_job(KtWorker *me, ParJob *j) {
             if (ch < 0) break; /* every deque is empty: no work is left to take */
         }
         if (!w) {
-            w = kt_ctx_new_child(j->parent);
+            w = ctx_new_lent(j->parent, j->lend);
             if (!w) { job_fail(j, KT_ERR_OOM, 0, "par_map: worker context allocation"); break; }
             atomic_fetch_add_explicit(&j->used, 1u, memory_order_relaxed);
         }
@@ -768,11 +902,11 @@ static void run_job(KtWorker *me, ParJob *j) {
             uint32_t code = 0, span = 0; const char *msg = NULL;
             (void)kt_ctx_error(w, &code, &span, &msg);
             job_fail(j, code, span, msg);
-            kt_ctx_free(w); w = NULL;
+            ctx_free_lent(w, j->lend); w = NULL;
             break;
         }
     }
-    if (w) kt_ctx_free(w);
+    if (w) ctx_free_lent(w, j->lend);
     atomic_fetch_add_explicit(&j->steals, steals, memory_order_relaxed);
 }
 static void *worker_main(void *arg) {
@@ -903,15 +1037,29 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
         kt_trap(c, KT_ERR_INVALID, 0, "par_map: arguments");
     size_t n = in_len(input);
     if (!pool || tl_worker || n == 0) return par_map_seq(c, input, fn, env, aux, out_dtype);
-    /* Publish the inputs as shared before any worker can see them. */
+    /* Publish the inputs (and the globals workers borrow) as shared before
+     * any worker can see them. */
     if (!kt_header_mark_shared(c, &input->h) || (env && !kt_header_mark_shared(c, env)))
         kt_trap(c, KT_ERR_THREAD, 0, "par_map: a continuation cannot cross threads");
-    KtResource *res = kt_resource_reserve(c);
+    int lend = globals_publish(c);
+    /* One job at a time per pool. When the pool is busy, this map runs
+     * sequentially on c (Fable H1): it may be an isolate that a worker of
+     * the running job spawned, and waiting for the job would wait for this
+     * very isolate (a deadlock). The result is the same either way. */
+    KtResource *res = kt_resource_reserve(c); /* may trap: before taking the lock */
+    if (pthread_mutex_trylock(&pool->submit) != 0) {
+        kt_resource_disarm(c, res);
+        return par_map_seq(c, input, fn, env, aux, out_dtype);
+    }
     ParJob *j = calloc(1, sizeof *j);
     if (j) j->res = calloc(n, sizeof *j->res);
-    if (!j || !j->res) { job_release(j); kt_resource_disarm(c, res); kt_trap(c, KT_ERR_OOM, 0, "par_map: job allocation"); }
+    if (!j || !j->res) {
+        job_release(j); kt_resource_disarm(c, res);
+        pthread_mutex_unlock(&pool->submit);
+        kt_trap(c, KT_ERR_OOM, 0, "par_map: job allocation");
+    }
     kt_resource_arm(c, res, job_release, j);
-    j->parent = c; j->input = input; j->n = n; j->out_dtype = out_dtype;
+    j->parent = c; j->input = input; j->n = n; j->out_dtype = out_dtype; j->lend = lend;
     j->fn = fn; j->env = env; j->aux = aux;
     atomic_init(&j->cancel, 0); atomic_init(&j->trap_code, 0u);
     atomic_init(&j->steals, 0u); atomic_init(&j->used, 0u);
@@ -922,7 +1070,6 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
     int borrowed = is_heap(&input->h);
     if (borrowed) kt_storage_borrow(input);
 
-    pthread_mutex_lock(&pool->submit);
     pthread_mutex_lock(&pool->mu);
     /* Deal contiguous runs of chunks; the workers are idle (active == 0). */
     for (unsigned k = 0; k < pool->n; k++) {
@@ -973,6 +1120,7 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
 typedef struct {
     const KtCtx *parent; KtIsolateFn fn; void *aux; KtXfer *in, *out;
     size_t memory_limit;
+    int lend;                       /* the child borrows parent's globals */
     int32_t status; uint32_t err, span; char msg[160];
 } IsoJob;
 static void iso_entry(KtCtx *ch, void *arg) {
@@ -988,7 +1136,7 @@ static void iso_entry(KtCtx *ch, void *arg) {
 }
 static void *iso_main(void *arg) {
     IsoJob *j = arg;
-    KtCtx *ch = kt_ctx_new_child(j->parent);
+    KtCtx *ch = ctx_new_lent(j->parent, j->lend);
     if (!ch) {
         j->status = KT_ISO_TRAPPED; j->err = KT_ERR_OOM;
         copy_msg(j->msg, sizeof j->msg, "isolate: context allocation");
@@ -1003,7 +1151,7 @@ static void *iso_main(void *arg) {
         copy_msg(j->msg, sizeof j->msg, msg); /* on this thread: msg may be thread-local */
         kt_xfer_free(j->out); j->out = NULL;
     }
-    kt_ctx_free(ch); /* the child's heap (all of it, after a trap) goes here */
+    ctx_free_lent(ch, j->lend); /* the child's heap (all of it, after a trap) goes here */
     return NULL;
 }
 static void xfer_release(void *p) { kt_xfer_free(p); }
@@ -1022,6 +1170,7 @@ int32_t kt_isolate_run(KtCtx *parent, KtIsolateFn fn, KtValue input, void *aux,
     memset(&j, 0, sizeof j);
     j.parent = parent; j.fn = fn; j.aux = aux;
     j.memory_limit = opts ? opts->memory_limit : 0;
+    j.lend = globals_publish(parent); /* before the thread exists */
     uint32_t e = kt_xfer_pack(parent, input, &j.in);
     if (e) { kt_resource_disarm(parent, res); return iso_fail(out, e, "isolate: the input cannot cross the isolate boundary"); }
     size_t stack = opts && opts->stack_bytes ? opts->stack_bytes : WORKER_STACK;

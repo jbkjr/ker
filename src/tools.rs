@@ -136,7 +136,8 @@ pub struct AuditEntry {
     /// returned closures), deduplicated and sorted (e.g. `["ReadFS.read_file", "Stdout.println"]`).
     pub leaf_sinks: Vec<String>,
     /// Built-in host effects (`Stdout`, `Stderr`, `Stdin`, `ReadFS`, `WriteFS`,
-    /// `Clock`, `Rand`, `RuntimeStats`) that this definition installs a `handle` over.
+    /// `Clock`, `Rand`, `RuntimeStats`, `Net`, `Sync`) that this definition installs a
+    /// `handle` over (`Sync` has no operations, so it never appears here).
     pub intercepts_host: Vec<String>,
     pub digest: String,
     pub dep_digest: String,

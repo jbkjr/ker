@@ -1078,7 +1078,7 @@ impl<'r> Infer<'r> {
                     // v0.4-rc2 A14: an `itest` is a live integration test. It
                     // runs on the real host (under the root's `ker.caps`), is
                     // never cached, and may use the host effects.
-                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats"].iter().map(|l| (l.to_string(), vec![])));
+                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats", "Sync"].iter().map(|l| (l.to_string(), vec![])));
                 }
                 self.ambient = Ty::row(labels, Ty::RowEmpty);
                 self.ctx.push(EffCtx::Test(t.name.clone()));
@@ -1469,7 +1469,7 @@ impl<'r> Infer<'r> {
                         })
                         .collect();
                     if !bad.is_empty() {
-                        let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
+                        let msg = format!("`main` performs {} but nothing handles it. Only Console (Stdout, Stderr, Stdin), FS (ReadFS, WriteFS), Clock, Rand, RuntimeStats, Sync, Throw and Div are provided by the runtime.", bad.iter().map(|b| format!("`{}`", label_name(b))).collect::<Vec<_>>().join(", "));
                         self.error("E_UNHANDLED_EFFECT", span, msg).hint = Some("Install a handler for these effects inside `main`.".into());
                     }
                 }
