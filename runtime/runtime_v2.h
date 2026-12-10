@@ -110,7 +110,7 @@ _Static_assert(sizeof(KtCons)==32 && sizeof(KtValue)==16, "value ABI");
 enum { KT_UNIT, KT_INT, KT_FLOAT, KT_REF };
 enum { KT_SCAN_FIXED, KT_SCAN_STORAGE, KT_SCAN_DICT, KT_SCAN_PAGE,
        KT_SCAN_SORTED, KT_SCAN_NODE, KT_SCAN_SHAPE, KT_SCAN_LEASE, KT_SCAN_TENSOR, KT_SCAN_ORD,
-       KT_SCAN_CONT, KT_SCAN_CONT_FRAME };
+       KT_SCAN_CONT, KT_SCAN_CONT_FRAME, KT_SCAN_DEV_HANDLE };
 enum { KT_D_CONS, KT_D_STORAGE, KT_D_DICT, KT_D_PAGE, KT_D_SORTED,
        KT_D_NODE, KT_D_SHAPE, KT_D_LEASE, KT_D_TENSOR, KT_D_ORD, KT_D_BUILTIN_COUNT };
 enum {
@@ -407,6 +407,18 @@ enum { KT_CONT_F_DETACHED=1u, KT_CONT_F_RESUMED=2u };
 /* Reserved descriptor ids (outside the image's id range). */
 #define KT_D_CONT UINT32_C(0xFFFFFF00)
 #define KT_D_CONT_FRAME UINT32_C(0xFFFFFF01)
+#define KT_D_DEV_HANDLE UINT32_C(0xFFFFFF02)
+/* v1.1-rc2: Perceus-managed opaque device-tensor handle box.
+ * Keeps runtime_v2.o / libkerrt.a 100% free of dlopen or GPU symbols while
+ * giving DeviceTensor true Perceus refcounting (rc==1 donation + O(1) drop). */
+typedef void (*KtDevDropFn)(KtCtx *, void *);
+typedef struct KtDevBox {
+    KtHeader h;          /* rc-managed; desc_id KT_D_DEV_HANDLE */
+    void *payload;       /* owned handle (e.g. KtDeviceTensor*), cleared to NULL when moved/dropped */
+    KtDevDropFn drop_fn; /* invoked on rc -> 0 if non-NULL and payload != NULL */
+    int64_t sess_id;     /* owning session index in emitted wrapper */
+} KtDevBox;
+KtDevBox *kt_dev_box_new(KtCtx *c, void *payload, KtDevDropFn drop_fn, int64_t sess_id);
 /* resume_fn borrows the frame; it consumes v and returns an owned value. ev
  * is the live evidence the frame's function was (re)entered with: a frame
  * never keeps a pointer to a stack KtEvFrame, it rebuilds its own frames on

@@ -568,10 +568,12 @@ static const KtTypeDesc cont_descs[]={
     {sizeof(KtCont),_Alignof(KtCont),0,KT_SCAN_CONT},
     {sizeof(KtContFrame),_Alignof(KtContFrame),0,KT_SCAN_CONT_FRAME}
 };
+static const KtTypeDesc dev_handle_desc={sizeof(KtDevBox),_Alignof(KtDevBox),0,KT_SCAN_DEV_HANDLE};
 static const KtTypeDesc *desc(KtCtx *c,uint32_t id) {
     if (id<KT_D_BUILTIN_COUNT) return &builtin[id];
     if (id==KT_D_CONT) return &cont_descs[0];
     if (id==KT_D_CONT_FRAME) return &cont_descs[1];
+    if (id==KT_D_DEV_HANDLE) return &dev_handle_desc;
     if (!c->image || id>=c->image->ndescs) kt_trap(c,KT_ERR_INVALID,0,"descriptor id");
     return &c->image->descs[id];
 }
@@ -780,6 +782,7 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
     /* Payload values are opaque here: a frame's drop_fn releases them. */
     case KT_SCAN_CONT: { KtContFrame *fr=((KtCont *)h)->frames; f(c,fr?&fr->hdr:NULL,a); break; }
     case KT_SCAN_CONT_FRAME: { KtContFrame *fr=((KtContFrame *)h)->next; f(c,fr?&fr->hdr:NULL,a); break; }
+    case KT_SCAN_DEV_HANDLE: break;
     default: kt_trap(c,KT_ERR_INVALID,0,"scanner");
     }
 }
@@ -799,6 +802,11 @@ static void destroy(KtCtx *c,Block *work) {
             KtContFrame *fr=(KtContFrame *)h; KtDropFrameFn drop_fn=fr->drop_fn;
             fr->drop_fn=NULL;
             if (drop_fn) drop_fn(c,fr); /* may drop further objects (own worklist) */
+        }
+        if (h->desc_id==KT_D_DEV_HANDLE) {
+            KtDevBox *db=(KtDevBox *)h; KtDevDropFn drop_fn=db->drop_fn; void *pl=db->payload;
+            db->drop_fn=NULL; db->payload=NULL;
+            if (drop_fn && pl) drop_fn(c,pl);
         }
         scan(c,h,drop_visit,&work);
         /* Inline data is freed with its header; outline data detaches & drops its atomic ref;
@@ -822,7 +830,7 @@ int kt_header_mark_shared(KtCtx *c,KtHeader *h) {
     while (w) {
         Block *b=w; w=b->link;
         KtHeader *x=(KtHeader *)((unsigned char *)b+64);
-        if (x->desc_id==KT_D_CONT || x->desc_id==KT_D_CONT_FRAME) ok=0;
+        if (x->desc_id==KT_D_CONT || x->desc_id==KT_D_CONT_FRAME || x->desc_id==KT_D_DEV_HANDLE) ok=0;
         scan(c,x,shared_visit,&w);
     }
     /* Publication itself must be a release; this orders the rc flips before
@@ -857,6 +865,11 @@ void kt_free_token(KtCtx *c,KtHeader *h) {
 }
 KtCons *kt_cons(KtCtx *c,KtHeader *tail,int64_t head) {
     KtCons *p=(KtCons *)kt_alloc(c,KT_D_CONS,0); p->tail=tail; p->head=head; return p;
+}
+KtDevBox *kt_dev_box_new(KtCtx *c,void *payload,KtDevDropFn drop_fn,int64_t sess_id) {
+    KtDevBox *db=(KtDevBox *)cell(c,sizeof(KtDevBox),KT_D_DEV_HANDLE,0);
+    db->payload=payload; db->drop_fn=drop_fn; db->sess_id=sess_id;
+    return db;
 }
 static int utf8(const unsigned char *p,size_t n) {
     for (size_t i=0;i<n;) {
