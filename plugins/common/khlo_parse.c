@@ -1268,13 +1268,13 @@ static int parse_operands_and_types(Parser *p, size_t line, const char *s, size_
     for (size_t i = 0; i < ntoks; i++) {
         uint32_t vid = 0;
         if (!scope_lookup(p, toks[i].ptr, toks[i].len, &vid)) {
-            free(ids); free(toks); free(tys);
             set_err(p, line, "undefined SSA value %.*s", (int)toks[i].len, toks[i].ptr);
+            free(ids); free(toks); free(tys);
             return 0;
         }
         if (!khlo_type_eq(&p->mod->values[vid], &tys[i])) {
-            free(ids); free(toks); free(tys);
             set_err(p, line, "return value type mismatch for %.*s", (int)toks[i].len, toks[i].ptr);
+            free(ids); free(toks); free(tys);
             return 0;
         }
         ids[i] = vid;

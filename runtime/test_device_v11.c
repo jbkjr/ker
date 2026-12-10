@@ -155,16 +155,20 @@ static const char *err_cstr(KtHeader *h) {
 }
 
 static char g_plugin_dir[PATH_MAX];
+#if defined(__APPLE__)
 static char g_metal_path[PATH_MAX], g_metal_sha[65];
 static char g_metal_manifest[PATH_MAX], g_metal_msha[65];
+#endif
 static char g_pjrt_path[PATH_MAX], g_pjrt_sha[65];
 static char g_pjrt_manifest[PATH_MAX], g_pjrt_msha[65];
 static char g_pjrt_ref_path[PATH_MAX], g_pjrt_ref_sha[65];
 static char g_mock_path[PATH_MAX], g_mock_sha[65];
 static char g_bad_abi_path[PATH_MAX], g_bad_abi_sha[65];
 
+#if defined(__APPLE__)
 static const char METAL_EXPECTED_CAPS[] =
     "ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32";
+#endif
 static const char PJRT_EXPECTED_CAPS[] =
     "ker-pjrt-v0;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64";
 
@@ -501,12 +505,16 @@ static void run_mock_oom(KtCtx *c, void *arg) {
 
 static void test_verified_loader_and_mocks(void) {
     char tmp_dir[PATH_MAX];
+#if defined(__APPLE__)
     snprintf(tmp_dir, sizeof tmp_dir, "/private/tmp/ker_v11_loader_test_%ld", (long)getpid());
+#else
+    snprintf(tmp_dir, sizeof tmp_dir, "/tmp/ker_v11_loader_test_%ld", (long)getpid());
+#endif
     CHECK(mkdir(tmp_dir, 0755) == 0);
     CHECK(chmod(tmp_dir, 0755) == 0);
 
     /* 1. Tampered byte -> E_DEVICE_PLUGIN_DIGEST_MISMATCH */
-    char tampered[PATH_MAX];
+    char tampered[PATH_MAX + 64];
     snprintf(tampered, sizeof tampered, "%s/tampered.dylib", tmp_dir);
     copy_file(g_mock_path, tampered, 0755);
     int fd = open(tampered, O_RDWR);
@@ -529,7 +537,7 @@ static void test_verified_loader_and_mocks(void) {
     }
 
     /* 2. Symlinked plugin -> E_DEVICE_PLUGIN_SYMLINK */
-    char sym_file[PATH_MAX];
+    char sym_file[PATH_MAX + 64];
     snprintf(sym_file, sizeof sym_file, "%s/sym_mock.dylib", tmp_dir);
     CHECK(symlink(g_mock_path, sym_file) == 0);
     {
@@ -545,7 +553,7 @@ static void test_verified_loader_and_mocks(void) {
     }
 
     /* 3. Group/world-writable file -> E_DEVICE_PLUGIN_MUTABLE */
-    char mut_file[PATH_MAX];
+    char mut_file[PATH_MAX + 64];
     snprintf(mut_file, sizeof mut_file, "%s/mutable.dylib", tmp_dir);
     copy_file(g_mock_path, mut_file, 0777);
     {
@@ -561,7 +569,7 @@ static void test_verified_loader_and_mocks(void) {
     }
 
     /* 4. Group/world-writable directory -> E_DEVICE_PLUGIN_MUTABLE */
-    char mut_dir[PATH_MAX], mut_dir_file[PATH_MAX];
+    char mut_dir[PATH_MAX + 64], mut_dir_file[PATH_MAX + 128];
     snprintf(mut_dir, sizeof mut_dir, "%s/world_dir", tmp_dir);
     CHECK(mkdir(mut_dir, 0777) == 0);
     CHECK(chmod(mut_dir, 0777) == 0);
@@ -1382,8 +1390,10 @@ int main(int argc, char **argv) {
 #endif
 
     snprintf(g_plugin_dir, sizeof g_plugin_dir, "%s", pdir);
+#if defined(__APPLE__)
     snprintf(g_metal_path, sizeof g_metal_path, "%s/libker_metal%s", pdir, ext);
     snprintf(g_metal_manifest, sizeof g_metal_manifest, "%s/plugins/ker_metal/ker_metal.accel.toml", repo);
+#endif
     snprintf(g_pjrt_path, sizeof g_pjrt_path, "%s/libker_pjrt%s", pdir, ext);
     snprintf(g_pjrt_manifest, sizeof g_pjrt_manifest, "%s/plugins/ker_pjrt/ker_pjrt_cpu_ref.accel.toml", repo);
     snprintf(g_pjrt_ref_path, sizeof g_pjrt_ref_path, "%s/libker_pjrt_cpu_ref%s", pdir, ext);
