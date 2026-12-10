@@ -1,0 +1,110 @@
+// 06 · Iterators and higher-order functions
+// Unit 2 · Algebraic Structure & Laws
+//
+// THE SHIFT
+//   A loop mixes two things: the SHAPE of the traversal (visit each item,
+//   keep some, combine them) and the PART that is specific to your problem.
+//   `map`, `filter`, `fold` and `group_by` name the common shapes, so you
+//   write only the specific part, as a small function. Python has these
+//   too; the difference in Ker is that functions are ordinary values with
+//   honest types. `fn(x) { x * k }` is a closure that remembers `k`, and
+//   `total (Int) -> Int` is the type of a function value that promises to
+//   terminate (a plain `(Int) -> Int` promises nothing about stopping).
+//
+//   `fold(xs, init, f)` is the mother of them all: `map`, `filter`, `sum`,
+//   `max`... are folds with a particular `f`. Seeing a loop as a fold is
+//   the first step to Lesson 08, where the combining function obeys laws.
+//
+//   `range(a, b)` is lazy: it is two numbers, not an array. A `for` over
+//   `range(0, 4000000000)` that returns at step 9 does 9 steps of work.
+//
+// YOUR TASK
+//   Fill every `?todo`. Run:
+//     python3 course/check.py --lesson 06
+//
+// HINT 1: A closure is written `fn(x) { x * k }`; returning one from
+//   `make_scaler` is all it takes. `compose` returns `fn(x) { f(g(x)) }`.
+// HINT 2: `spent_by` is a pipeline: `orders |> filter(...) |> fold(0, ...)`,
+//   where the fold's function is `fn(acc, o) { acc + o.cents }`.
+// HINT 3: `group_by(orders, fn(o) { o.customer })` gives a
+//   `Dict[String, Array[Order]]`. In `first_square_over`, return the first
+//   `n` with `n * n > limit`.
+
+struct Order { customer: String, item: String, cents: Int }
+
+fn order(customer: String, item: String, cents: Int) -> Order {
+  Order { customer, item, cents }
+}
+
+/// A function that multiplies by `k`.
+fn make_scaler(k: Int) -> total (Int) -> Int {
+  ?todo
+}
+
+/// `f` after `g`: the function `x => f(g(x))`.
+fn compose(f: total (b) -> c, g: total (a) -> b) -> total (a) -> c {
+  ?todo
+}
+
+/// The total spent by `customer`.
+fn spent_by(orders: Array[Order], customer: String) -> Int {
+  ?todo
+}
+
+/// Each customer's orders, customers in first-seen order.
+fn orders_by_customer(orders: Array[Order]) -> Dict[String, Array[String]] {
+  let groups: Dict[String, Array[Order]] = ?todo
+  dict::map_values(groups, fn(os) { map(os, fn(o) { o.item }) })
+}
+
+/// The smallest `n >= 0` whose square exceeds `limit`.
+fn first_square_over(limit: Int) -> Int {
+  for n in range(0, 4000000000) {
+    if ?todo { return n }
+  }
+  -1
+}
+
+fn orders() -> Array[Order] {
+  let first = [order("ada", "tea", 250), order("bo", "cake", 400), order("ada", "scone", 300)]
+  first ++ [order("cy", "tea", 250), order("bo", "tea", 250)]
+}
+
+test "closures remember what they captured" {
+  let triple = make_scaler(3)
+  let negate = make_scaler(-1)
+  assert triple(7) == 21
+  assert map([1, 2, 3], triple) == [3, 6, 9]
+  assert compose(negate, triple)(5) == -15
+  let shout = compose(fn(s) { s ++ "!" }, fn(n) { "{n}" })
+  assert shout(42) == "42!"
+}
+
+test "filter then fold is a query" {
+  assert spent_by(orders(), "ada") == 550
+  assert spent_by(orders(), "bo") == 650
+  assert spent_by(orders(), "nobody") == 0
+}
+
+test "group_by keeps first-seen order" {
+  let g = orders_by_customer(orders())
+  assert g.keys() == ["ada", "bo", "cy"]
+  assert g["ada"] == ["tea", "scone"]
+  assert g["bo"] == ["cake", "tea"]
+}
+
+test "ranges are lazy" {
+  assert range(1, 6).map(fn(i) { i * i }) == [1, 4, 9, 16, 25]
+  assert range(0, 101).fold(0, fn(acc, i) { acc + i }) == 5050
+  assert range(0, 1000000000000).any(fn(i) { i * 7 % 10 == 3 })
+  assert first_square_over(50) == 8
+  assert first_square_over(1000000) == 1001
+}
+
+fn main() ! Console {
+  println("ada spent {spent_by(orders(), "ada")} cents")
+  for (who, items) in orders_by_customer(orders()) {
+    println("{who}: {str::join(items, ", ")}")
+  }
+  println("first square over a million: {first_square_over(1000000)}^2")
+}

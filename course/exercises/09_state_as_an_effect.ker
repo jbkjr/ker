@@ -1,0 +1,134 @@
+// 09 · State as an effect
+// Unit 3 · Algebraic Effects & Handlers (one primitive for everything)
+//
+// THE SHIFT
+//   Mutable state usually means "a box somewhere that code writes into".
+//   Turn it around: a function that needs state ASKS for it. `get()` is a
+//   question ("what is the current value?") and `put(v)` is an
+//   announcement ("from now on it is v"). The function's type says it asks
+//   these questions (`! State[Int]`), and someone else answers them.
+//
+//   That someone is a handler. `handle body() state cur = init { ... }`
+//   runs `body`, and whenever `body` performs `get()`, the `get() =>`
+//   clause runs instead; `resume(v)` sends the answer `v` back and lets
+//   `body` continue from where it asked. The handler's `state` is its own
+//   private memory, updated only by its clauses.
+//
+//   The payoff: the code that asks never changes, while the meaning comes
+//   from outside. `traced_state` below answers the same questions as
+//   `run_state` but also keeps a history of every `put`, with no edit to
+//   `fresh` or `label`. Exceptions, generators, async, backtracking and
+//   probability (Lessons 10 to 12) are all this same mechanism.
+//
+// YOUR TASK
+//   Fill the `?todo` holes: the clauses of `run_state`, then `fresh` and
+//   the `Node` case of `label`. Run:
+//     python3 course/check.py --lesson 09
+//
+// HINT 1: A plain operation's clause must end by answering with `resume`:
+//   `get()` answers with the current state, `cur`. For `put(v)`, store `v` in
+//   `cur`; that clause already resumes for you.
+// HINT 2: `fresh` asks for the counter with `get()`, then announces
+//   `put(n + 1)`, and builds "{prefix}{n}" from the number it was given.
+// HINT 3: Label the left subtree before the right one, so names are handed
+//   out left to right: `let l2 = label(l)`, then the right, then
+//   `Node(l2, r2)`.
+
+effect Counter { tick() -> Unit }
+
+effect State[s] {
+  get() -> s
+  put(v: s) -> Unit
+}
+
+/// Run `body`, counting its ticks.
+fn count_ticks(body: () -> a ! {Counter | e}) -> (a, Int) ! e {
+  handle body() state n = 0 {
+    return(x) => (x, n),
+    tick() => {
+      n += 1
+      resume()
+    }
+  }
+}
+
+/// Run `body` with a state that starts at `init`; return its result and the
+/// final state.
+fn run_state(init: s, body: () -> a ! {State[s] | e}) -> (a, s) ! e {
+  handle body() state cur = init {
+    return(x) => (x, cur),
+    get() => resume(?todo),
+    put(v) => {
+      cur = ?todo
+      resume()
+    }
+  }
+}
+
+/// The same questions, a different answer: also remember every `put`.
+fn traced_state(init: s, body: () -> a ! {State[s] | e}) -> (a, Array[s]) ! e {
+  handle body() state st = (init, []) {
+    return(x) => (x, st.1),
+    get() => resume(st.0),
+    put(v) => {
+      st = (v, st.1.push(v))
+      resume()
+    }
+  }
+}
+
+/// A fresh name each time: "x0", then "y1", then "x2", ...
+fn fresh(prefix: String) -> String ! State[Int] {
+  let n: Int = ?todo
+  put(?todo)
+  ?todo
+}
+
+type Tree = Leaf(String) | Node(Tree, Tree)
+
+/// Give every leaf a fresh name, left to right.
+fn label(t: Tree) -> Tree ! State[Int] {
+  match t {
+    Leaf(s) => Leaf(fresh(s)),
+    Node(l, r) => ?todo,
+  }
+}
+
+test "a handler counts what the body asks for" {
+  let (r, n) = count_ticks(fn() {
+    tick()
+    tick()
+    tick()
+    42
+  })
+  assert r == 42 and n == 3
+}
+
+test "state is a conversation with the handler" {
+  let (names, next) = run_state(0, fn() { [fresh("x"), fresh("y"), fresh("x")] })
+  assert names == ["x0", "y1", "x2"]
+  assert next == 3
+  let (_, from_ten) = run_state(10, fn() { fresh("t") })
+  assert from_ten == 11
+}
+
+test "the same code, labelled from any starting point" {
+  let t = Node(Leaf("a"), Node(Leaf("b"), Leaf("a")))
+  let (out, n) = run_state(0, fn() { label(t) })
+  assert out == Node(Leaf("a0"), Node(Leaf("b1"), Leaf("a2")))
+  assert n == 3
+}
+
+test "a different handler gives the same code a different meaning" {
+  let (names, trail) = traced_state(5, fn() { [fresh("v"), fresh("v")] })
+  assert names == ["v5", "v6"]
+  assert trail == [6, 7]
+}
+
+fn main() ! Console {
+  let t = Node(Leaf("tmp"), Node(Leaf("tmp"), Leaf("acc")))
+  let (out, n) = run_state(0, fn() { label(t) })
+  println("{show(out)} used {n} names")
+  let (_, trail) = traced_state(0, fn() { label(t) })
+  println("the counter went through {trail}")
+}

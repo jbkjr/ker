@@ -1,0 +1,170 @@
+// 16 · FBIP: in-place reuse
+// Unit 5 · Performance Without a Borrow Checker
+//
+// THE SHIFT
+//   In Python, `ys = xs; ys.append(1)` changes `xs` too: one list, two
+//   names. Purely functional languages remove that aliasing bug by never
+//   mutating, and pay for it by allocating a new value on every update.
+//   Rust removes it with a borrow checker, and you pay by proving to the
+//   compiler who may write where.
+//
+//   Ker keeps the functional meaning (an update never changes a value
+//   someone else holds) and gets the speed back at run time. Every heap
+//   value carries a reference count. When an update consumes the only
+//   reference (count 1), the native compiler writes the new value into the
+//   old memory. When the value is shared, it copies just the changed part
+//   (copy-on-write). There are no annotations to write, and correctness
+//   never depends on the optimisation. The question to ask is "who still
+//   holds this value?", not "is this write allowed?".
+//
+//   `@fbip(0)` ("functional but in-place, zero allocations") turns the
+//   optimisation into a promise the native build checks: the function may
+//   not allocate, and every call site must hand it a value nobody else
+//   holds. `ker check` cannot verify it, so for this lesson the checker
+//   also builds natively and prints the counters: `adt_allocs` counts new
+//   cells, `adt_reuses` counts cells rewritten in place.
+//
+// YOUR TASK
+//   1. Fill the three holes. Each rebuilds the shape it just matched, from
+//      the pieces it matched.
+//   2. Predict `xs` after `scale(xs, 2)` in the sharing test.
+//   3. Once the tests pass, the checker builds natively and `main` breaks
+//      a promise (E_FBIP). Fix the call it complains about.
+//   Run:
+//     python3 course/check.py --lesson 16
+//   Afterwards, compare the counters with reuse switched off:
+//     ker run --native-only --stats --no-reuse course/exercises/16_fbip_in_place_reuse.ker
+//
+// HINT 1: `scale_all` puts `x * k` in front of the scaled rest:
+//   `Cons(x * k, scale_all(rest, k))`. `rev_onto` moves the head onto the
+//   accumulator: `rev_onto(t, Cons(h, acc))`. `bump` rebuilds the node:
+//   `Node(bump(l, d), v + d, bump(r, d))`.
+// HINT 2: Values never change behind your back: after `scale(xs, 2)`, `xs`
+//   is still `Cons(1, Cons(2, Cons(3, Nil)))`.
+// HINT 3: `main` prints `kept` after scaling it, so `kept` is shared at the
+//   call and an `@fbip(0)` function cannot take it. Call the unannotated
+//   `scale(kept, 2)` instead: it copies the three cells and leaves `kept`
+//   alone (see the `shared_scale` counters).
+
+use std::list::{List, Cons, Nil}
+
+/// The list 1, 2, ..., n consed onto `acc`, built back to front.
+fn upto(n: Int, acc: List[Int]) -> List[Int]
+  decreases n
+{
+  if n <= 0 { acc } else { upto(n - 1, Cons(n, acc)) }
+}
+
+/// Multiply every element by `k`, reusing each cell of a unique list.
+@fbip(0)
+fn scale_all(xs: List[Int], k: Int) -> List[Int] {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => ?todo,
+  }
+}
+
+/// Reverse `xs` onto `acc`: each cell moves from one list to the other.
+@fbip(0)
+fn rev_onto(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => ?todo,
+  }
+}
+
+/// The same body as `scale_all`, without the promise: it reuses cells when
+/// it can and copies them when the list is shared.
+fn scale(xs: List[Int], k: Int) -> List[Int] {
+  match xs {
+    Nil => Nil,
+    Cons(x, rest) => Cons(x * k, scale(rest, k)),
+  }
+}
+
+/// A read-only traversal borrows the list: no allocation, no reference
+/// count traffic, and the caller keeps the list.
+fn total(xs: List[Int]) -> Int {
+  match xs {
+    Nil => 0,
+    Cons(x, rest) => x + total(rest),
+  }
+}
+
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+/// Add `d` to every label, reusing every node of a unique tree.
+@fbip(0)
+fn bump(t: Tree, d: Int) -> Tree {
+  match t {
+    Leaf => Leaf,
+    Node(l, v, r) => ?todo,
+  }
+}
+
+/// Arrays update in place too when unique; `xs[i] = v` never changes a copy
+/// someone else holds.
+fn relu_in_place(xs: Array[Float]) -> Array[Float] {
+  var ys = xs
+  for i in range(0, len(ys)) {
+    if ys[i] < 0.0 {
+      ys[i] = 0.0
+    }
+  }
+  ys
+}
+
+test "scale, reverse and bump" {
+  assert scale_all(upto(3, Nil), 10) == Cons(10, Cons(20, Cons(30, Nil)))
+  assert rev_onto(upto(3, Nil), Nil) == Cons(3, Cons(2, Cons(1, Nil)))
+  let t = Node(Node(Leaf, 1, Leaf), 2, Leaf)
+  assert bump(t, 10) == Node(Node(Leaf, 11, Leaf), 12, Leaf)
+}
+
+test "sharing is always safe" {
+  let xs = upto(3, Nil)
+  let ys = scale(xs, 2)
+  assert ys == Cons(2, Cons(4, Cons(6, Nil)))
+  assert xs == ?after_sharing
+  let a = [1.0, -2.0, 3.0]
+  let b = relu_in_place(a)
+  assert b == [1.0, 0.0, 3.0]
+  assert a == [1.0, -2.0, 3.0]
+}
+
+test "reversing twice is the identity" (n: Int) {
+  let xs = upto(n % 40, Nil)
+  rev_onto(rev_onto(xs, Nil), Nil) == xs
+}
+
+test "scaling scales the total" (n: Int, k: Int) {
+  let m = n % 40
+  let c = k % 1000
+  total(scale_all(upto(m, Nil), c)) == c * total(upto(m, Nil))
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs = upto(5, Nil)
+  bench_reset_stats()
+  let ys = scale_all(xs, 10)
+  bench_report_stats("unique_scale_all")
+  println(show(ys))
+
+  let ws = upto(4, Nil)
+  bench_reset_stats()
+  let back = rev_onto(ws, Nil)
+  bench_report_stats("unique_rev_onto")
+  println(show(back))
+
+  let kept = upto(3, Nil)
+  bench_reset_stats()
+  let doubled = scale_all(kept, 2)
+  bench_report_stats("shared_scale")
+  println("{show(kept)} -> {show(doubled)}")
+
+  let t = Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Leaf))
+  bench_reset_stats()
+  let t2 = bump(t, 100)
+  bench_report_stats("unique_bump")
+  println(show(t2))
+}

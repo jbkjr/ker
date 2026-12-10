@@ -1,0 +1,130 @@
+// Lesson 08 · Executable laws (reference solution)
+// Unit 2 · Algebraic Structure & Laws
+//
+// Why it works: a `Tally` keeps the total and the count, not the mean, and
+// combines them by adding both. Addition is associative and `(0, 0)` adds
+// nothing, so the monoid laws hold and `ker test` confirms them on hundreds
+// of generated tallies. Because the laws hold, any grouping of the data
+// gives the same answer: `fold_chunks` may split the work however it likes.
+
+trait Monoid[a] {
+  total fn empty() -> a
+  total fn combine(x: a, y: a) -> a
+
+  law left_identity(x: a) { combine(empty(), x) == x }
+  law right_identity(x: a) { combine(x, empty()) == x }
+  law associative(x: a, y: a, z: a) { combine(combine(x, y), z) == combine(x, combine(y, z)) }
+}
+
+impl Monoid[Int] {
+  fn empty() -> Int = 0
+
+  fn combine(x: Int, y: Int) -> Int = x + y
+}
+
+impl Monoid[String] {
+  fn empty() -> String = ""
+
+  fn combine(x: String, y: String) -> String = x ++ y
+}
+
+/// Everything you need to compute a mean, in a form that combines.
+struct Tally { total: Int, count: Int }
+
+impl Monoid[Tally] {
+  fn empty() -> Tally = Tally { total: 0, count: 0 }
+
+  fn combine(x: Tally, y: Tally) -> Tally {
+    Tally { total: x.total + y.total, count: x.count + y.count }
+  }
+}
+
+/// The largest value seen, if any. `None` means "nothing seen yet", and it
+/// is exactly the identity `max` lacks on its own: adding `None` to any
+/// associative operation makes it a monoid.
+struct Best { value: Option[Int] }
+
+impl Monoid[Best] {
+  fn empty() -> Best = Best { value: None }
+
+  fn combine(x: Best, y: Best) -> Best {
+    match (x.value, y.value) {
+      (Some(a), Some(b)) => Best { value: Some(max(a, b)) },
+      (None, _) => y,
+      (_, None) => x,
+    }
+  }
+}
+
+/// Combine everything, left to right.
+total fn concat_all(xs: Array[a]) -> a where Monoid[a] {
+  fold(xs, empty(), combine)
+}
+
+/// Combine in chunks of `size`, then combine the chunk results: the shape a
+/// parallel or distributed reduction takes.
+fn fold_chunks(xs: Array[a], size: Int) -> a where Monoid[a] {
+  var partials = []
+  var chunk = empty()
+  var n = 0
+  for x in xs {
+    chunk = combine(chunk, x)
+    n += 1
+    if n == size {
+      partials = partials.push(chunk)
+      chunk = empty()
+      n = 0
+    }
+  }
+  concat_all(partials.push(chunk))
+}
+
+fn tally(x: Int) -> Tally {
+  Tally { total: x, count: 1 }
+}
+
+fn best(x: Int) -> Best {
+  Best { value: Some(x) }
+}
+
+/// The mean of a tally, if it has seen anything.
+fn mean(t: Tally) -> Option[Float] {
+  if t.count == 0 { None } else { Some(to_float(t.total) / to_float(t.count)) }
+}
+
+test "concat_all works for every lawful monoid" {
+  assert concat_all([1, 2, 3, 4]) == 10
+  assert concat_all(["ab", "c", "", "de"]) == "abcde"
+  assert concat_all(map([2, 4, 9], tally)) == Tally { total: 15, count: 3 }
+  let none: Array[Tally] = []
+  assert mean(concat_all(none)) == None
+  assert concat_all(map([3, -2, 7, 5], best)) == best(7)
+  assert concat_all(map([-4, -9], best)) == best(-4)
+  let nothing: Array[Best] = []
+  assert concat_all(nothing) == Best { value: None }
+}
+
+test "the mean of chunk means is wrong; the tally of tallies is right" {
+  let xs = [1, 2, 3, 4, 100]
+  let t = fold_chunks(map(xs, tally), 2)
+  assert mean(t) == Some(22.0)
+  // Averaging the averages of [1, 2], [3, 4] and [100] would give 35.0.
+}
+
+test "chunking never changes a lawful answer" (xs: Array[Int], size: Int) {
+  let k = abs(size) % 5 + 1
+  let tallies = map(xs, tally)
+  let bests = map(xs, best)
+  fold_chunks(tallies, k) == concat_all(tallies) and fold_chunks(bests, k) == concat_all(bests)
+}
+
+fn main() ! Console {
+  let xs = [1, 2, 3, 4, 100]
+  let t = fold_chunks(map(xs, tally), 2)
+  println("total {t.total} over {t.count} values")
+  match mean(t) {
+    Some(m) => println("mean {m:.1f}"),
+    None => println("no data"),
+  }
+  println("best of {xs}: {show(fold_chunks(map(xs, best), 2).value)}")
+}

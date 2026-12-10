@@ -1,0 +1,128 @@
+// 10 · Handler order and rollback
+// Unit 3 · Algebraic Effects & Handlers (one primitive for everything)
+//
+// THE SHIFT
+//   In most languages, "undo the partial writes when this fails" needs a
+//   transaction manager, an undo log, or a careful `try/except` that
+//   restores a snapshot. With handlers it is a question of NESTING ORDER.
+//
+//   A handler wraps a computation and owns whatever state it keeps. If the
+//   error handler (`attempt`) sits INSIDE the store handler, a failure is
+//   caught while the store is still alive, so the store carries on and hands
+//   back its state, half-finished writes and all. If the error handler sits
+//   OUTSIDE, a failure unwinds through the store handler first, and the
+//   store's state is thrown away with it. That is a rollback, and nobody
+//   wrote any undo code.
+//
+//   So the meaning of a program is not only in the functions it calls, but
+//   in the order its handlers are stacked. The prelude names the safe order
+//   (`transactional`) so a call site cannot get it backwards by accident.
+//
+// YOUR TASK
+//   `leaky` is written for you. Write `atomic`: the same two handlers,
+//   stacked the other way round, so a failed order changes nothing. Run:
+//     python3 course/check.py --lesson 10
+//
+// HINT 1: `with f(args)` followed by the rest of the block means
+//   `f(args, fn() { rest })`. In `leaky`, `in_memory` is outermost and
+//   `attempt` is inside it. Put `with attempt()` first instead.
+// HINT 2: Inside `attempt`, call `in_memory(stock, fn() { reserve(order) })`
+//   directly; it returns a pair `(result, stock_after)`.
+// HINT 3: `with attempt()`, then
+//   `let (_, after) = in_memory(stock, fn() { reserve(order) })`, then
+//   `after`. A throw inside `reserve` skips straight past `in_memory`.
+
+alias Stock = Dict[String, Int]
+
+effect Store {
+  load(item: String) -> Int
+  save(item: String, qty: Int) -> Unit
+}
+
+/// Take every line of `order` out of stock, failing on the first shortfall.
+fn reserve(order: Array[(String, Int)]) ! {Store, Throw[String]} {
+  for (item, qty) in order {
+    let left = load(item) - qty
+    save(item, left)
+    if left < 0 { throw("not enough {item}") }
+  }
+}
+
+/// A store kept in handler state: the result and the final stock.
+fn in_memory(stock0: Stock, body: () -> a ! {Store | e}) -> (a, Stock) ! e {
+  handle body() state stock = stock0 {
+    return(x) => (x, stock),
+    load(item) => resume(stock.get_or(item, 0)),
+    save(item, qty) => {
+      stock[item] = qty
+      resume()
+    }
+  }
+}
+
+/// `Throw` handled inside `Store`: the store survives, partial writes and all.
+fn leaky(stock: Stock, order: Array[(String, Int)]) -> (Result[Unit, String], Stock) {
+  with in_memory(stock)
+  with attempt()
+  reserve(order)
+}
+
+/// `Throw` handled outside `Store`: a failed order takes its store with it.
+fn atomic(stock: Stock, order: Array[(String, Int)]) -> Result[Stock, String] {
+  ?todo
+}
+
+/// Run a batch of orders, one transaction each; a refused order must leave
+/// the stock exactly as it found it.
+fn process(stock: Stock, orders: Array[Array[(String, Int)]]) -> (Stock, Array[String]) {
+  var current = stock
+  var log = []
+  for order in orders {
+    match atomic(current, order) {
+      Ok(after) => {
+        current = after
+        log = log.push("ok")
+      }
+      Err(msg) => {
+        log = log.push(msg)
+      }
+    }
+  }
+  (current, log)
+}
+
+fn shelf() -> Stock {
+  ["tea": 5, "cups": 2]
+}
+
+test "inside: a failed order keeps its partial writes" {
+  let (r, after) = leaky(shelf(), [("tea", 3), ("cups", 4)])
+  assert r == Err("not enough cups")
+  assert after == ["tea": 2, "cups": -2]
+}
+
+test "outside: a failed order rolls back" {
+  assert atomic(shelf(), [("tea", 3), ("cups", 4)]) == Err("not enough cups")
+  assert atomic(shelf(), [("tea", 3), ("cups", 1)]) == Ok(["tea": 2, "cups": 1])
+}
+
+test "a batch only ever sees whole orders" {
+  let orders = [[("tea", 2)], [("tea", 1), ("cups", 9)], [("cups", 2), ("tea", 3)]]
+  let (after, log) = process(shelf(), orders)
+  assert log == ["ok", "not enough cups", "ok"]
+  assert after == ["tea": 0, "cups": 0]
+}
+
+test "the prelude names the safe order: transactional" {
+  let r = transactional(fn(b) { in_memory(shelf(), b) }, fn() { reserve([("cups", 3)]) })
+  assert r == Err("not enough cups")
+}
+
+fn main() ! Console {
+  let bad = [("tea", 3), ("cups", 4)]
+  let (r, kept) = leaky(shelf(), bad)
+  println("leaky:  {show(r)}, stock left as {kept}")
+  println("atomic: {show(atomic(shelf(), bad))}, stock still {shelf()}")
+  let (after, log) = process(shelf(), [[("tea", 2)], [("cups", 9)], [("cups", 2)]])
+  println("batch: {log} -> {after}")
+}

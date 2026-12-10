@@ -1,0 +1,153 @@
+// Lesson 15 · Totality and contracts (reference solution)
+// Unit 4 · Nothing Ambient: Capabilities, Totality & Proof
+//
+// Why it works: each `total fn` gives the checker what it needs to prove
+// the body safe. `mean` moves "the array is not empty" to its callers with
+// `requires`; `mean_or` proves it locally with a guard; `gcd` and `search`
+// name a measure (`decreases`) that shrinks on every recursive call, and
+// `search`'s `requires` plus the `lo < hi` guard prove every `xs[mid]` in
+// range. `ker audit` then reports those obligations as proved. `percent`
+// stays a plain `fn`: its `ensures` cannot be proved (a negative `part`
+// breaks it), so it is checked at run time and traps with category
+// "contract", which `isolate::run` turns into a value we can test.
+
+/// Plain `fn`: indexing and division are checked when it runs.
+fn mean_plain(xs: Array[Int]) -> Int {
+  floor_div(sum(xs), len(xs))
+}
+
+/// The caller must prove the array is non-empty.
+total fn mean(xs: Array[Int]) -> Int
+  requires len(xs) > 0
+{
+  floor_div(sum(xs), len(xs))
+}
+
+/// No precondition: the guard proves the division safe.
+total fn mean_or(xs: Array[Int], fallback: Int) -> Int {
+  if len(xs) == 0 { fallback } else { floor_div(sum(xs), len(xs)) }
+}
+
+total fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  requires lo <= hi
+  ensures result >= lo and result <= hi
+{
+  if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Every `ys[i]` is in range because `len(xs) == len(ys)`.
+total fn dot(xs: Array[Int], ys: Array[Int]) -> Int
+  requires len(xs) == len(ys)
+{
+  var acc = 0
+  for i in range(0, len(xs)) {
+    acc += xs[i] * ys[i]
+  }
+  acc
+}
+
+/// Euclid. `b` shrinks on every call (`a % b < b`), so it terminates.
+total fn gcd(a: Int, b: Int) -> Int
+  requires a >= 0 and b >= 0
+  decreases b
+{
+  if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// Binary search in `xs[lo..hi]`; the window `hi - lo` halves each call.
+total fn search(xs: Array[Int], target: Int, lo: Int, hi: Int) -> Option[Int]
+  requires 0 <= lo and hi <= len(xs)
+  decreases hi - lo
+{
+  if lo >= hi {
+    None
+  } else {
+    let mid = lo + floor_div(hi - lo, 2)
+    if xs[mid] == target {
+      Some(mid)
+    } else if xs[mid] < target {
+      search(xs, target, mid + 1, hi)
+    } else {
+      search(xs, target, lo, mid)
+    }
+  }
+}
+
+total fn find_sorted(xs: Array[Int], target: Int) -> Option[Int] {
+  search(xs, target, 0, len(xs))
+}
+
+/// Plain `fn` with contracts: both are checked when it runs.
+fn percent(part: Int, whole: Int) -> Int
+  requires whole > 0
+  ensures result >= 0
+{
+  floor_div(100 * part, whole)
+}
+
+/// Run `f` in an isolate and name the trap it hit, if any.
+fn trap_of(f: () -> Int) -> String {
+  match isolate::run(f) {
+    Ok(v) => "ok {v}",
+    Err(t) => t.category,
+  }
+}
+
+test "mean and mean_or" {
+  assert mean([2, 4, 9]) == 5
+  assert mean_or([], -1) == -1
+  assert mean_or([10, 20], -1) == 15
+}
+
+test "clamp, dot and gcd" {
+  assert clamp(15, 0, 10) == 10
+  assert clamp(-3, 0, 10) == 0
+  assert clamp(4, 0, 10) == 4
+  assert dot([1, 2, 3], [4, 5, 6]) == 32
+  assert gcd(12, 18) == 6
+  assert gcd(7, 0) == 7
+}
+
+test "binary search" {
+  let xs = [1, 3, 5, 7, 9, 11]
+  assert find_sorted(xs, 7) == Some(3)
+  assert find_sorted(xs, 1) == Some(0)
+  assert find_sorted(xs, 4) == None
+  assert find_sorted([], 4) == None
+}
+
+test "plain code traps; isolate::run turns a trap into a value" {
+  // `floor_div` has its own `requires b != 0`, so this is a contract trap.
+  assert trap_of(fn() { mean_plain([]) }) == "contract"
+  assert trap_of(fn() { [1, 2, 3][5] }) == "bounds"
+  assert trap_of(fn() { percent(3, 4) }) == "ok 75"
+  assert trap_of(fn() { percent(-5, 10) }) == "contract"
+}
+
+test "clamp stays in range" (x: Int, lo: Int, span: Int) {
+  span < 0 or (clamp(x, lo, lo + span) >= lo and clamp(x, lo, lo + span) <= lo + span)
+}
+
+test "gcd divides both arguments" (a: Int, b: Int) {
+  // `%` is floored, so both arguments are in 0..1000.
+  let x = a % 1000
+  let y = b % 1000
+  let g = gcd(x, y)
+  g == 0 or (x % g == 0 and y % g == 0)
+}
+
+test "search finds exactly what is there" (seed: Int, target: Int) {
+  let xs = range(0, 20).map(fn(i) { 3 * i + seed % 3 })
+  let t = target % 70
+  match find_sorted(xs, t) {
+    Some(i) => xs[i] == t,
+    None => not xs.any(fn(x) { x == t }),
+  }
+}
+
+fn main() ! Console {
+  println("mean [2, 4, 9] = {mean([2, 4, 9])}")
+  println("gcd(84, 36) = {gcd(84, 36)}")
+  println("find 9 -> {find_sorted([1, 3, 5, 7, 9, 11], 9)}")
+  println("percent(-5, 10) -> {trap_of(fn() { percent(-5, 10) })}")
+}

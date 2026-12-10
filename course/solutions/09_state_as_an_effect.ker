@@ -1,0 +1,111 @@
+// Lesson 09 · State as an effect (reference solution)
+// Unit 3 · Algebraic Effects & Handlers
+//
+// Why it works: `fresh` and `label` never touch a variable. They ASK for
+// the current number (`get()`) and ANNOUNCE a new one (`put(n)`), and the
+// handler decides what those requests mean. `run_state` answers them from
+// its own `state`; `traced_state` answers them the same way but also keeps
+// every value it was told. The code that asks never changes.
+
+effect Counter { tick() -> Unit }
+
+effect State[s] {
+  get() -> s
+  put(v: s) -> Unit
+}
+
+/// Run `body`, counting its ticks.
+fn count_ticks(body: () -> a ! {Counter | e}) -> (a, Int) ! e {
+  handle body() state n = 0 {
+    return(x) => (x, n),
+    tick() => {
+      n += 1
+      resume()
+    }
+  }
+}
+
+/// Run `body` with a state that starts at `init`; return its result and the
+/// final state.
+fn run_state(init: s, body: () -> a ! {State[s] | e}) -> (a, s) ! e {
+  handle body() state cur = init {
+    return(x) => (x, cur),
+    get() => resume(cur),
+    put(v) => {
+      cur = v
+      resume()
+    }
+  }
+}
+
+/// The same questions, a different answer: also remember every `put`.
+fn traced_state(init: s, body: () -> a ! {State[s] | e}) -> (a, Array[s]) ! e {
+  handle body() state st = (init, []) {
+    return(x) => (x, st.1),
+    get() => resume(st.0),
+    put(v) => {
+      st = (v, st.1.push(v))
+      resume()
+    }
+  }
+}
+
+/// A fresh name each time: "x0", then "y1", then "x2", ...
+fn fresh(prefix: String) -> String ! State[Int] {
+  let n: Int = get()
+  put(n + 1)
+  "{prefix}{n}"
+}
+
+type Tree = Leaf(String) | Node(Tree, Tree)
+
+/// Give every leaf a fresh name, left to right.
+fn label(t: Tree) -> Tree ! State[Int] {
+  match t {
+    Leaf(s) => Leaf(fresh(s)),
+    Node(l, r) => {
+      let l2 = label(l)
+      let r2 = label(r)
+      Node(l2, r2)
+    }
+  }
+}
+
+test "a handler counts what the body asks for" {
+  let (r, n) = count_ticks(fn() {
+    tick()
+    tick()
+    tick()
+    42
+  })
+  assert r == 42 and n == 3
+}
+
+test "state is a conversation with the handler" {
+  let (names, next) = run_state(0, fn() { [fresh("x"), fresh("y"), fresh("x")] })
+  assert names == ["x0", "y1", "x2"]
+  assert next == 3
+  let (_, from_ten) = run_state(10, fn() { fresh("t") })
+  assert from_ten == 11
+}
+
+test "the same code, labelled from any starting point" {
+  let t = Node(Leaf("a"), Node(Leaf("b"), Leaf("a")))
+  let (out, n) = run_state(0, fn() { label(t) })
+  assert out == Node(Leaf("a0"), Node(Leaf("b1"), Leaf("a2")))
+  assert n == 3
+}
+
+test "a different handler gives the same code a different meaning" {
+  let (names, trail) = traced_state(5, fn() { [fresh("v"), fresh("v")] })
+  assert names == ["v5", "v6"]
+  assert trail == [6, 7]
+}
+
+fn main() ! Console {
+  let t = Node(Leaf("tmp"), Node(Leaf("tmp"), Leaf("acc")))
+  let (out, n) = run_state(0, fn() { label(t) })
+  println("{show(out)} used {n} names")
+  let (_, trail) = traced_state(0, fn() { label(t) })
+  println("the counter went through {trail}")
+}

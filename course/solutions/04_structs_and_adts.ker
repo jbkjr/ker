@@ -1,0 +1,115 @@
+// Lesson 04 · Structs and algebraic data types (reference solution)
+// Unit 1 · Values & Processes
+//
+// Why it works: a sum type lists every shape a value can take, and `match`
+// must handle each one, so the compiler finds the case you forgot. `Expr`
+// is data that describes a computation; `eval`, `render` and `simplify`
+// are three different interpretations of the same data.
+
+struct Account { owner: String, balance: Int, frozen: Bool }
+
+/// The account after a deposit; a frozen account is returned unchanged.
+fn deposit(a: Account, amount: Int) -> Account {
+  if a.frozen { a } else { Account { ..a, balance: a.balance + amount } }
+}
+
+type Shape =
+  | Circle { r: Float }
+  | Rect { w: Float, h: Float }
+  | Triangle { base: Float, height: Float }
+
+fn area(s: Shape) -> Float {
+  match s {
+    Circle { r } => 3.141592653589793 * r * r,
+    Rect { w, h } => w * h,
+    Triangle { base, height } => 0.5 * base * height,
+  }
+}
+
+/// An arithmetic expression as a tree.
+type Expr = Num(Int) | Add(Expr, Expr) | Mul(Expr, Expr) | Neg(Expr)
+
+fn eval(e: Expr) -> Int {
+  match e {
+    Num(n) => n,
+    Add(a, b) => eval(a) + eval(b),
+    Mul(a, b) => eval(a) * eval(b),
+    Neg(a) => 0 - eval(a),
+  }
+}
+
+/// Fully parenthesised text for `e`.
+fn render(e: Expr) -> String {
+  match e {
+    Num(n) => "{n}",
+    Add(a, b) => "({render(a)} + {render(b)})",
+    Mul(a, b) => "({render(a)} * {render(b)})",
+    Neg(a) => "-{render(a)}",
+  }
+}
+
+/// Remove `+ 0`, `* 1` and double negation, bottom up.
+fn simplify(e: Expr) -> Expr {
+  match e {
+    Num(n) => Num(n),
+    Add(a, b) => {
+      match (simplify(a), simplify(b)) {
+        (Num(0), y) => y,
+        (x, Num(0)) => x,
+        (x, y) => Add(x, y),
+      }
+    }
+    Mul(a, b) => {
+      match (simplify(a), simplify(b)) {
+        (Num(1), y) => y,
+        (x, Num(1)) => x,
+        (x, y) => Mul(x, y),
+      }
+    }
+    Neg(a) => {
+      match simplify(a) {
+        Neg(x) => x,
+        x => Neg(x),
+      }
+    }
+  }
+}
+
+test "struct update makes a new value" {
+  let a = Account { owner: "ada", balance: 10, frozen: false }
+  let b = deposit(a, 5)
+  assert b.balance == 15
+  assert a.balance == 10
+  assert b.owner == "ada"
+  let ice = Account { ..a, frozen: true }
+  assert deposit(ice, 100) == ice
+}
+
+test "match covers every shape" {
+  assert area(Rect { w: 3.0, h: 4.0 }) == 12.0
+  assert area(Triangle { base: 3.0, height: 4.0 }) == 6.0
+  assert approx(area(Circle { r: 1.0 }), 3.14159, 1e-5)
+}
+
+test "one tree, three interpretations" {
+  // (2 + 3) * -(4)
+  let e = Mul(Add(Num(2), Num(3)), Neg(Num(4)))
+  assert eval(e) == -20
+  assert render(e) == "((2 + 3) * -4)"
+}
+
+test "simplify keeps the meaning and drops the noise" {
+  let e = Add(Mul(Num(1), Neg(Neg(Num(7)))), Num(0))
+  assert simplify(e) == Num(7)
+  assert eval(simplify(e)) == eval(e)
+  let f = Mul(Add(Num(0), Num(5)), Add(Num(2), Num(1)))
+  assert render(simplify(f)) == "(5 * (2 + 1))"
+}
+
+fn main() ! Console {
+  let e = Mul(Add(Num(2), Num(3)), Neg(Num(4)))
+  println("{render(e)} = {eval(e)}")
+  let noisy = Add(Mul(Num(1), Neg(Neg(Num(7)))), Num(0))
+  println("{render(noisy)} simplifies to {render(simplify(noisy))}")
+  println("area of a 3x4 rectangle: {area(Rect { w: 3.0, h: 4.0 })}")
+}

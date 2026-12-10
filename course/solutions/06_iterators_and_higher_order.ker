@@ -1,0 +1,90 @@
+// Lesson 06 · Iterators and higher-order functions (reference solution)
+// Unit 2 · Algebraic Structure & Laws
+//
+// Why it works: functions are values. `make_scaler(3)` returns a closure
+// that remembers `k = 3`, `compose` glues two functions into a third, and
+// `map`, `filter`, `fold` and `group_by` each capture one shape of loop so
+// you only write the part that differs. `range(a, b)` is lazy: it never
+// builds an array, so a `for` over four billion numbers that returns early
+// costs only the steps it takes. The `total` in `total (Int) -> Int`
+// promises the function value terminates, which is what lets tests call it
+// inside an `assert`.
+
+struct Order { customer: String, item: String, cents: Int }
+
+fn order(customer: String, item: String, cents: Int) -> Order {
+  Order { customer, item, cents }
+}
+
+/// A function that multiplies by `k`.
+fn make_scaler(k: Int) -> total (Int) -> Int {
+  fn(x) { x * k }
+}
+
+/// `f` after `g`: the function `x => f(g(x))`.
+fn compose(f: total (b) -> c, g: total (a) -> b) -> total (a) -> c {
+  fn(x) { f(g(x)) }
+}
+
+/// The total spent by `customer`.
+fn spent_by(orders: Array[Order], customer: String) -> Int {
+  orders |> filter(fn(o) { o.customer == customer }) |> fold(0, fn(acc, o) { acc + o.cents })
+}
+
+/// Each customer's orders, customers in first-seen order.
+fn orders_by_customer(orders: Array[Order]) -> Dict[String, Array[String]] {
+  let groups: Dict[String, Array[Order]] = group_by(orders, fn(o) { o.customer })
+  dict::map_values(groups, fn(os) { map(os, fn(o) { o.item }) })
+}
+
+/// The smallest `n >= 0` whose square exceeds `limit`.
+fn first_square_over(limit: Int) -> Int {
+  for n in range(0, 4000000000) {
+    if n * n > limit { return n }
+  }
+  -1
+}
+
+fn orders() -> Array[Order] {
+  let first = [order("ada", "tea", 250), order("bo", "cake", 400), order("ada", "scone", 300)]
+  first ++ [order("cy", "tea", 250), order("bo", "tea", 250)]
+}
+
+test "closures remember what they captured" {
+  let triple = make_scaler(3)
+  let negate = make_scaler(-1)
+  assert triple(7) == 21
+  assert map([1, 2, 3], triple) == [3, 6, 9]
+  assert compose(negate, triple)(5) == -15
+  let shout = compose(fn(s) { s ++ "!" }, fn(n) { "{n}" })
+  assert shout(42) == "42!"
+}
+
+test "filter then fold is a query" {
+  assert spent_by(orders(), "ada") == 550
+  assert spent_by(orders(), "bo") == 650
+  assert spent_by(orders(), "nobody") == 0
+}
+
+test "group_by keeps first-seen order" {
+  let g = orders_by_customer(orders())
+  assert g.keys() == ["ada", "bo", "cy"]
+  assert g["ada"] == ["tea", "scone"]
+  assert g["bo"] == ["cake", "tea"]
+}
+
+test "ranges are lazy" {
+  assert range(1, 6).map(fn(i) { i * i }) == [1, 4, 9, 16, 25]
+  assert range(0, 101).fold(0, fn(acc, i) { acc + i }) == 5050
+  assert range(0, 1000000000000).any(fn(i) { i * 7 % 10 == 3 })
+  assert first_square_over(50) == 8
+  assert first_square_over(1000000) == 1001
+}
+
+fn main() ! Console {
+  println("ada spent {spent_by(orders(), "ada")} cents")
+  for (who, items) in orders_by_customer(orders()) {
+    println("{who}: {str::join(items, ", ")}")
+  }
+  println("first square over a million: {first_square_over(1000000)}^2")
+}

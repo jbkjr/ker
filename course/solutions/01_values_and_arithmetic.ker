@@ -1,0 +1,82 @@
+// Lesson 01 · Values and arithmetic (reference solution)
+// Unit 1 · Values & Processes
+//
+// Why it works: every name here is bound once with `let` and never changes,
+// so each function is a plain equation from inputs to output. Integer
+// arithmetic is exact and checked, `floor_div` and `%` round toward negative
+// infinity exactly like Python's `//` and `%`, and `/` only ever means real
+// division, so "what does 7 / 2 mean?" never has to be guessed.
+
+/// Split `cents` between `people` as evenly as possible: everyone's share,
+/// and the cents left over.
+fn split_bill(cents: Int, people: Int) -> (Int, Int) {
+  let each = floor_div(cents, people)
+  let leftover = cents % people
+  (each, leftover)
+}
+
+/// The exact mean of two whole numbers, as a `Float`.
+fn mean2(a: Int, b: Int) -> Float {
+  to_float(a + b) / 2.0
+}
+
+/// A 24-hour clock reading `minutes` after midnight. Negative and very large
+/// values wrap around the day, the way a real clock does.
+fn clock(minutes: Int) -> String {
+  let in_day = minutes % (24 * 60)
+  let h = floor_div(in_day, 60)
+  let m = in_day % 60
+  "{h:02d}:{m:02d}"
+}
+
+/// One receipt line, with the money rounded to cents.
+fn receipt_line(item: String, qty: Int, unit_price: Float) -> String {
+  let total = to_float(qty) * unit_price
+  "{qty} x {item} @ {unit_price:.2f} = {total:.2f}"
+}
+
+test "floor division and modulo round like Python" {
+  assert floor_div(7, 2) == 3
+  assert floor_div(-7, 2) == -4
+  assert -7 % 3 == 2
+  assert 7 % -3 == -2
+  // Truncating division is still there when you ask for it by name.
+  assert int::quot(-7, 2) == -3
+  assert int::rem(-7, 2) == -1
+}
+
+test "split_bill shares cents fairly" {
+  assert split_bill(1000, 3) == (333, 1)
+  assert split_bill(900, 3) == (300, 0)
+  assert split_bill(5, 7) == (0, 5)
+  let (each, leftover) = split_bill(12345, 4)
+  assert each * 4 + leftover == 12345
+}
+
+test "mean2 is real division" {
+  assert mean2(7, 8) == 7.5
+  assert mean2(-3, 2) == -0.5
+  assert mean2(4, 4) == 4.0
+}
+
+test "the clock wraps in both directions" {
+  assert clock(0) == "00:00"
+  assert clock(75) == "01:15"
+  assert clock(1439) == "23:59"
+  assert clock(1440) == "00:00"
+  assert clock(-30) == "23:30"
+  assert clock(-1500) == "23:00"
+}
+
+test "receipt lines format money to two places" {
+  assert receipt_line("tea", 3, 2.5) == "3 x tea @ 2.50 = 7.50"
+  assert receipt_line("scone", 1, 3.333) == "1 x scone @ 3.33 = 3.33"
+}
+
+fn main() ! Console {
+  let (each, leftover) = split_bill(1000, 3)
+  println("each pays {each} cents, {leftover} left over")
+  println("mean of 7 and 8 is {mean2(7, 8)}")
+  println("30 minutes before midnight: {clock(-30)}")
+  println(receipt_line("tea", 3, 2.5))
+}

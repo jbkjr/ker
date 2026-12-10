@@ -1,0 +1,125 @@
+// 18 · Typed tensors and shapes
+// Unit 6 · Tensors, Gradients & Devices
+//
+// THE SHIFT
+//   In NumPy a shape is run-time data. Add a (2, 3) array to a (3,) array
+//   and it broadcasts without a word; multiply (2, 3) by (2, 3) with `@` and
+//   you hear about it when that line runs. `img[..., 2]` means "blue" only
+//   by convention, and nothing stops you reading "channel 2" of an axis that
+//   holds something else.
+//
+//   In Ker the shape is part of the type. `Tensor[Float, (Fin[2], Fin[3])]`
+//   is a 2x3 matrix of 64-bit floats, and each axis is an index set: `Fin[n]`
+//   for the positions 0 to n - 1, or an enum that writes `derive(Ix)`, whose
+//   constructors are its positions. `t[i, j]` takes one index per axis, each
+//   from that axis's own set, so a read cannot go out of range and needs no
+//   check, even in a `total fn`. Shapes that disagree are a compile error.
+//
+//   `[i, j => e]` builds a tensor by evaluating `e` at every index, and
+//   takes its shape from the tensors `e` reads. `sum(for k => e)` adds
+//   strictly from left to right, so the result has the same bits on every
+//   machine. `reduce_sum` and `a @ b` are the fast versions: they may
+//   reassociate the additions (pairwise on a CPU, a tree on a GPU), so the
+//   last bits may differ between machines. Mark a function `@exact` and the
+//   compiler rejects every fast contraction inside it.
+//
+//   When a size comes from data, `with x <- tensor::sized(xs)` turns the
+//   array into a tensor over a fresh index set, valid to the end of the
+//   block. That set is a type of its own, so `x` cannot be confused with any
+//   other tensor, and `tensor::len(x)` is its size.
+//
+// YOUR TASK
+//   1. Read the TYPE MISMATCH: `weights` has the right numbers on the wrong
+//      axis. Give it the `Channel` axis.
+//   2. Fill `?todo` in `grayscale`: pixel (i, j)'s weighted channel sum.
+//   3. Read EXACT FAST OP and make `matvec` bit-reproducible.
+//   4. Fill `?todo` in `mean`, using the tensor `x`.
+//   5. Predict `?shape`: `tensor::shape` returns the axis sizes as an array.
+//   Run:
+//     python3 course/check.py --lesson 18
+//   Afterwards, change a size in `image`'s type and see where the checker
+//   stops you.
+//
+// HINT 1: `weights` returns `Tensor[Float, Channel]`: three numbers either
+//   way, but only the `Channel` axis can be read with `Red`, `Green` and
+//   `Blue`. Then `grayscale` is `[i, j => sum(for c => w[c] * img[i, j, c])]`.
+// HINT 2: In `matvec`, replace `reduce_sum` with the strict `sum`, as the
+//   error's hint says. `mean` is
+//   `sum(for i => x[i]) / to_float(tensor::len(x))`.
+// HINT 3: `grayscale` keeps the image's first two axes, `(Fin[2], Fin[3])`,
+//   so `?shape` is `[2, 3]`.
+
+/// A pixel's colour channels. `derive(Ix)` makes the enum an axis: its
+/// constructors are its positions, in order.
+type Channel = Red | Green | Blue derive(Ix)
+
+/// How much each channel contributes to perceived brightness.
+total fn weights() -> Tensor[Float, Fin[3]] {
+  tensor::from_array([0.25, 0.5, 0.25])
+}
+
+/// One brightness per pixel of a 2x3 colour image.
+total fn grayscale(
+  img: Tensor[Float, (Fin[2], Fin[3], Channel)],
+) -> Tensor[Float, (Fin[2], Fin[3])] {
+  let w = weights()
+  [i, j => ?todo]
+}
+
+/// A matrix times a vector, bit for bit the same on every backend.
+@exact
+total fn matvec(
+  m: Tensor[Float, (Fin[2], Fin[3])],
+  v: Tensor[Float, Fin[3]],
+) -> Tensor[Float, Fin[2]] {
+  [i => reduce_sum(for k => m[i, k] * v[k])]
+}
+
+/// The mean of readings whose count is known only at run time.
+fn mean(readings: Array[Float]) -> Float {
+  with x <- tensor::sized(readings)
+  ?todo
+}
+
+/// A 2x3 image: a dark row, then a bright row with a blue pixel at its end.
+total fn image() -> Tensor[Float, (Fin[2], Fin[3], Channel)] {
+  tensor::from_array([0.0, 0.0, 0.0, 0.2, 0.2, 0.2, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8, 0.0, 0.0, 1.0])
+}
+
+test "an enum is an axis" {
+  assert ix::ordinal(Red) == 0
+  assert ix::ordinal(Blue) == 2
+  let green: Option[Channel] = ix::from_int(1)
+  assert green == Some(Green)
+  assert weights()[Green] == 0.5
+}
+
+test "grayscale keeps the image's first two axes" {
+  let g = grayscale(image())
+  assert tensor::shape(g) == ?shape
+  assert g[0, 2] == 0.25
+  assert g[1, 0] == 1.0
+  assert tensor::to_array(g) == [0.0, 0.2, 0.25, 1.0, 0.8, 0.25]
+}
+
+test "an exact product" {
+  let m: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 0.0, -1.0])
+  assert tensor::to_array(matvec(m, v)) == [-2.0, -2.0]
+}
+
+test "the mean of a constant is that constant" (k: Int, n: Int) {
+  let c = to_float(k % 100)
+  let readings = range(0, n % 20 + 1).map(fn(_) { c })
+  mean(readings) == c
+}
+
+fn main() ! Console {
+  let g = grayscale(image())
+  println(show(g))
+  let m: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([0.5, 0.25, -1.0])
+  println(show(matvec(m, v)))
+  println(show(m @ tensor::transpose(m)))
+  println(show(mean([2.0, 4.0, 6.0, 8.0, 10.0])))
+}

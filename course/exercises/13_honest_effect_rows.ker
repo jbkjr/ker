@@ -1,0 +1,115 @@
+// 13 · Honest effect rows
+// Unit 4 · Nothing Ambient: Capabilities, Totality & Proof
+//
+// THE SHIFT
+//   In Python any function can call `time.time()`, `random.random()` or
+//   `print` without saying so, so you cannot tell from a signature whether
+//   a function is safe to cache, retry, test without setup or run in
+//   parallel. You have to read its body, and the bodies of everything it
+//   calls.
+//
+//   In Ker the signature tells you. The list after `!` (the effect row)
+//   names everything a function may do besides compute: `! Clock` reads
+//   the time, `! Rand` draws random numbers, `! Console` prints. No row
+//   means pure. The compiler checks the row against the body AND against
+//   every callee, so it cannot drift out of date, and `ker audit` prints,
+//   for each function, the call chain that brings each effect in.
+//
+//   The habit this builds is "functional core, imperative shell": push the
+//   decisions into pure functions that take plain values, and keep the
+//   effects in a thin shell that asks the world and passes the answers in.
+//
+// YOUR TASK
+//   Three signatures below lie about what their functions do, so this file
+//   does not compile. Read each error, make the effect rows honest, then
+//   fill the `?todo` holes in the pure core. Run:
+//     python3 course/check.py --lesson 13
+//   Afterwards, try: ker audit course/exercises/13_honest_effect_rows.ker
+//
+// HINT 1: `now_ms()` belongs to the `Clock` effect and `rand_int` to
+//   `Rand`. A function that performs one, or calls something that does,
+//   lists it after `!`, as in `fn roll(n: Int) -> Array[Int] ! Rand`.
+// HINT 2: `report` calls both shell functions and prints, so its row is
+//   `! {Console, Clock, Rand}`. Do not add effects to the pure functions:
+//   that would hide the problem, not fix it.
+// HINT 3: `hour_of` is `floor_div(ms, 3600000) % 24` (whole hours, wrapped
+//   into a day). `summarise` counts sixes with
+//   `len(rolls.filter(fn(r) { r == 6 }))`.
+
+/// Pure: the greeting for an hour of the day (0 to 23).
+fn greeting(hour: Int) -> String {
+  if hour < 12 {
+    "good morning"
+  } else if hour < 18 {
+    "good afternoon"
+  } else {
+    "good evening"
+  }
+}
+
+/// Pure: the hour of the day (UTC) of a time in milliseconds.
+fn hour_of(ms: Int) -> Int {
+  ?todo
+}
+
+/// Shell: the same greeting, for whenever "now" is.
+fn greet_now(name: String) -> String {
+  "{greeting(hour_of(now_ms()))}, {name}"
+}
+
+/// Shell: `n` rolls of a die.
+fn roll(n: Int) -> Array[Int] {
+  range(0, n).map(fn(_) { rand_int(1, 6) })
+}
+
+/// Pure: a one-line summary of some rolls.
+fn summarise(rolls: Array[Int]) -> String {
+  let sixes: Int = ?todo
+  "{len(rolls)} rolls, total {sum(rolls)}, {sixes} six(es)"
+}
+
+/// The program's shell: ask the world, then hand plain values to the core.
+fn report(name: String) ! Console {
+  println(greet_now(name))
+  println(summarise(roll(10)))
+}
+
+/// Answer every clock question with the same instant.
+fn frozen_clock(at_ms: Int, body: () -> a ! {Clock | e}) -> a ! e {
+  handle body() {
+    now_ms() => resume(at_ms),
+  }
+}
+
+test "the pure core needs no world at all" {
+  assert greeting(9) == "good morning"
+  assert greeting(15) == "good afternoon"
+  assert greeting(21) == "good evening"
+  assert hour_of(0) == 0
+  assert hour_of(13 * 3600000 + 59) == 13
+  assert hour_of(-1) == 23
+  assert summarise([6, 1, 6]) == "3 rolls, total 13, 2 six(es)"
+}
+
+test "every instant has an hour, even before 1970" (ms: Int) {
+  let h = hour_of(ms)
+  h >= 0 and h < 24
+}
+
+test "the shell is tested by answering its questions" {
+  let g = frozen_clock(20 * 3600000, fn() { greet_now("ada") })
+  assert g == "good evening, ada"
+  let rolls = seeded(1, fn() { roll(50) })
+  assert len(rolls) == 50
+  assert all(rolls, fn(r) { r >= 1 and r <= 6 })
+  assert seeded(1, fn() { roll(50) }) == rolls
+}
+
+fn main() ! Console {
+  // A real program would declare `! {Console, Clock, Rand}` and call
+  // `report` directly. Pinning the clock and the seed keeps this demo's
+  // output the same on every run.
+  with frozen_clock(9 * 3600000)
+  with seeded(42)
+  report("ada")
+}

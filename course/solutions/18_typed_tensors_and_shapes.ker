@@ -1,0 +1,87 @@
+// Lesson 18 · Typed tensors and shapes (reference solution)
+// Unit 6 · Tensors, Gradients & Devices
+//
+// Why it works: every axis is a type, so the weights are indexed by the
+// same `Channel` set as the image's last axis, and `w[c] * img[i, j, c]`
+// cannot pair a channel with anything but itself. The comprehension's
+// `i` and `j` range over the image's first two axes, so the result has
+// their shape, `(Fin[2], Fin[3])`, without anyone writing it down twice.
+// `matvec` adds with the strict `sum`, which `@exact` allows, so it gives
+// the same bits on every machine. `mean` meets a size it only learns at run
+// time: `tensor::sized` gives that size a fresh index set for the rest of
+// the block, and `tensor::len(x)` reads it back.
+
+/// A pixel's colour channels. `derive(Ix)` makes the enum an axis: its
+/// constructors are its positions, in order.
+type Channel = Red | Green | Blue derive(Ix)
+
+/// How much each channel contributes to perceived brightness.
+total fn weights() -> Tensor[Float, Channel] {
+  tensor::from_array([0.25, 0.5, 0.25])
+}
+
+/// One brightness per pixel of a 2x3 colour image.
+total fn grayscale(
+  img: Tensor[Float, (Fin[2], Fin[3], Channel)],
+) -> Tensor[Float, (Fin[2], Fin[3])] {
+  let w = weights()
+  [i, j => sum(for c => w[c] * img[i, j, c])]
+}
+
+/// A matrix times a vector, bit for bit the same on every backend.
+@exact
+total fn matvec(
+  m: Tensor[Float, (Fin[2], Fin[3])],
+  v: Tensor[Float, Fin[3]],
+) -> Tensor[Float, Fin[2]] {
+  [i => sum(for k => m[i, k] * v[k])]
+}
+
+/// The mean of readings whose count is known only at run time.
+fn mean(readings: Array[Float]) -> Float {
+  with x <- tensor::sized(readings)
+  sum(for i => x[i]) / to_float(tensor::len(x))
+}
+
+/// A 2x3 image: a dark row, then a bright row with a blue pixel at its end.
+total fn image() -> Tensor[Float, (Fin[2], Fin[3], Channel)] {
+  tensor::from_array([0.0, 0.0, 0.0, 0.2, 0.2, 0.2, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8, 0.0, 0.0, 1.0])
+}
+
+test "an enum is an axis" {
+  assert ix::ordinal(Red) == 0
+  assert ix::ordinal(Blue) == 2
+  let green: Option[Channel] = ix::from_int(1)
+  assert green == Some(Green)
+  assert weights()[Green] == 0.5
+}
+
+test "grayscale keeps the image's first two axes" {
+  let g = grayscale(image())
+  assert tensor::shape(g) == [2, 3]
+  assert g[0, 2] == 0.25
+  assert g[1, 0] == 1.0
+  assert tensor::to_array(g) == [0.0, 0.2, 0.25, 1.0, 0.8, 0.25]
+}
+
+test "an exact product" {
+  let m: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 0.0, -1.0])
+  assert tensor::to_array(matvec(m, v)) == [-2.0, -2.0]
+}
+
+test "the mean of a constant is that constant" (k: Int, n: Int) {
+  let c = to_float(k % 100)
+  let readings = range(0, n % 20 + 1).map(fn(_) { c })
+  mean(readings) == c
+}
+
+fn main() ! Console {
+  let g = grayscale(image())
+  println(show(g))
+  let m: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([0.5, 0.25, -1.0])
+  println(show(matvec(m, v)))
+  println(show(m @ tensor::transpose(m)))
+  println(show(mean([2.0, 4.0, 6.0, 8.0, 10.0])))
+}

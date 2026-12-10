@@ -1,0 +1,107 @@
+// Lesson 10 · Handler order and rollback (reference solution)
+// Unit 3 · Algebraic Effects & Handlers
+//
+// Why it works: a handler owns the state it keeps. In `leaky`, `attempt`
+// handles `Throw` INSIDE the store, so the failure is caught while the
+// store is still running and the store returns its state, partial writes
+// included. In `atomic`, `Throw` is handled OUTSIDE the store, so a failure
+// unwinds through the store handler and its state is discarded with it:
+// rollback, with no undo log. Same `reserve`, same handlers, two lines
+// swapped. The prelude's `transactional` names the safe order.
+
+alias Stock = Dict[String, Int]
+
+effect Store {
+  load(item: String) -> Int
+  save(item: String, qty: Int) -> Unit
+}
+
+/// Take every line of `order` out of stock, failing on the first shortfall.
+fn reserve(order: Array[(String, Int)]) ! {Store, Throw[String]} {
+  for (item, qty) in order {
+    let left = load(item) - qty
+    save(item, left)
+    if left < 0 { throw("not enough {item}") }
+  }
+}
+
+/// A store kept in handler state: the result and the final stock.
+fn in_memory(stock0: Stock, body: () -> a ! {Store | e}) -> (a, Stock) ! e {
+  handle body() state stock = stock0 {
+    return(x) => (x, stock),
+    load(item) => resume(stock.get_or(item, 0)),
+    save(item, qty) => {
+      stock[item] = qty
+      resume()
+    }
+  }
+}
+
+/// `Throw` handled inside `Store`: the store survives, partial writes and all.
+fn leaky(stock: Stock, order: Array[(String, Int)]) -> (Result[Unit, String], Stock) {
+  with in_memory(stock)
+  with attempt()
+  reserve(order)
+}
+
+/// `Throw` handled outside `Store`: a failed order takes its store with it.
+fn atomic(stock: Stock, order: Array[(String, Int)]) -> Result[Stock, String] {
+  with attempt()
+  let (_, after) = in_memory(stock, fn() { reserve(order) })
+  after
+}
+
+/// Run a batch of orders, one transaction each; a refused order must leave
+/// the stock exactly as it found it.
+fn process(stock: Stock, orders: Array[Array[(String, Int)]]) -> (Stock, Array[String]) {
+  var current = stock
+  var log = []
+  for order in orders {
+    match atomic(current, order) {
+      Ok(after) => {
+        current = after
+        log = log.push("ok")
+      }
+      Err(msg) => {
+        log = log.push(msg)
+      }
+    }
+  }
+  (current, log)
+}
+
+fn shelf() -> Stock {
+  ["tea": 5, "cups": 2]
+}
+
+test "inside: a failed order keeps its partial writes" {
+  let (r, after) = leaky(shelf(), [("tea", 3), ("cups", 4)])
+  assert r == Err("not enough cups")
+  assert after == ["tea": 2, "cups": -2]
+}
+
+test "outside: a failed order rolls back" {
+  assert atomic(shelf(), [("tea", 3), ("cups", 4)]) == Err("not enough cups")
+  assert atomic(shelf(), [("tea", 3), ("cups", 1)]) == Ok(["tea": 2, "cups": 1])
+}
+
+test "a batch only ever sees whole orders" {
+  let orders = [[("tea", 2)], [("tea", 1), ("cups", 9)], [("cups", 2), ("tea", 3)]]
+  let (after, log) = process(shelf(), orders)
+  assert log == ["ok", "not enough cups", "ok"]
+  assert after == ["tea": 0, "cups": 0]
+}
+
+test "the prelude names the safe order: transactional" {
+  let r = transactional(fn(b) { in_memory(shelf(), b) }, fn() { reserve([("cups", 3)]) })
+  assert r == Err("not enough cups")
+}
+
+fn main() ! Console {
+  let bad = [("tea", 3), ("cups", 4)]
+  let (r, kept) = leaky(shelf(), bad)
+  println("leaky:  {show(r)}, stock left as {kept}")
+  println("atomic: {show(atomic(shelf(), bad))}, stock still {shelf()}")
+  let (after, log) = process(shelf(), [[("tea", 2)], [("cups", 9)], [("cups", 2)]])
+  println("batch: {log} -> {after}")
+}

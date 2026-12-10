@@ -1,0 +1,140 @@
+// Lesson 20 · Kernels and devices (reference solution)
+// Unit 6 · Tensors, Gradients & Devices
+//
+// Why it works: `sgd_step` is a pure `total fn` with static shapes and no
+// strict sum, so it compiles to one device program that holds the forward
+// pass, its derivative and the update. The weights are uploaded once, stay
+// on the device for every step, and come back once. Each step donates the
+// weights it replaces, so the kernel may write the new weights into the old
+// buffer; `w` is reassigned at once, so the donation is its last use. In
+// `forecast`, both batches need `w`, so only the second call may donate it.
+// The "reference" device computes exactly what the host computes, which is
+// why the device run and the host run agree bit for bit.
+
+/// Four points `(x1, x2)`.
+total fn inputs() -> Tensor[F32, (Fin[4], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0]))
+}
+
+/// Their targets, which `3 x1 - x2` fits exactly.
+total fn targets() -> Tensor[F32, (Fin[4], Fin[1])] {
+  tensor::cast_f32(tensor::from_array([3.0, -1.0, 2.0, 7.0]))
+}
+
+/// Mean squared error of the linear model `inputs() @ w`.
+total fn loss(w: Tensor[F32, (Fin[2], Fin[1])]) -> F32 {
+  let r = inputs() @ w - targets()
+  tensor::reduce_sum(r * r) / 4.0
+}
+
+/// One step of gradient descent, compiled whole for the device: the loss,
+/// its gradient and the update.
+@kernel
+total fn sgd_step(w: Tensor[F32, (Fin[2], Fin[1])]) -> Tensor[F32, (Fin[2], Fin[1])] {
+  let lr: F32 = 0.1
+  w - tensor::scale(lr, ad::grad(loss)(w))
+}
+
+/// The model's predictions for three new points.
+@kernel
+total fn predict(
+  w: Tensor[F32, (Fin[2], Fin[1])],
+  x: Tensor[F32, (Fin[3], Fin[2])],
+) -> Tensor[F32, (Fin[3], Fin[1])] {
+  x @ w
+}
+
+/// The device's own description of itself.
+fn describe() -> String ! {DeviceOpen, Throw[DeviceError]} {
+  with dev <- device::open("reference")
+  device::info(dev)
+}
+
+/// Train on the device: upload once, run `steps` compiled steps, download
+/// once.
+fn train_on_device(
+  steps: Int,
+) -> Tensor[F32, (Fin[2], Fin[1])] ! {DeviceOpen, Throw[DeviceError]} {
+  let w0: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  with dev <- device::open("reference")
+  let step = device::compile(dev, sgd_step)
+  var w = device::to_device(dev, w0)
+  for _ in range(0, steps) {
+    w = step(device::donate(w))
+  }
+  device::to_host(dev, w)
+}
+
+/// Predictions for two batches with the same weights.
+fn forecast(
+  w_host: Tensor[F32, (Fin[2], Fin[1])],
+  a_host: Tensor[F32, (Fin[3], Fin[2])],
+  b_host: Tensor[F32, (Fin[3], Fin[2])],
+) -> (Tensor[F32, (Fin[3], Fin[1])], Tensor[F32, (Fin[3], Fin[1])]) ! {DeviceOpen, Throw[DeviceError]} {
+  with dev <- device::open("reference")
+  let run = device::compile(dev, predict)
+  let w = device::to_device(dev, w_host)
+  let ya = run(w, device::to_device(dev, a_host))
+  let yb = run(device::donate(w), device::to_device(dev, b_host))
+  (device::to_host(dev, ya), device::to_host(dev, yb))
+}
+
+/// The same training on the host. A kernel is an ordinary `total fn`, so it
+/// runs here too.
+fn train_on_host(steps: Int) -> Tensor[F32, (Fin[2], Fin[1])] {
+  var w: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  for _ in range(0, steps) {
+    w = sgd_step(w)
+  }
+  w
+}
+
+/// `train_on_device`, with a device error turned into `None`.
+fn trained(steps: Int) -> Option[Tensor[F32, (Fin[2], Fin[1])]] ! DeviceOpen {
+  handle { Some(train_on_device(steps)) } {
+    throw(e) => None,
+  }
+}
+
+total fn batch_a() -> Tensor[F32, (Fin[3], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([1.0, 1.0, 0.0, 2.0, 3.0, 0.0]))
+}
+
+total fn batch_b() -> Tensor[F32, (Fin[3], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([2.0, 2.0, 1.0, 0.0, 0.0, 1.0]))
+}
+
+test "the device computes what the host computes" {
+  let on_device = trained(50)
+  let on_host = train_on_host(50)
+  assert on_device == Some(on_host)
+}
+
+test "training recovers the line" {
+  let w = train_on_host(100)
+  let truth: Tensor[F32, (Fin[2], Fin[1])] = tensor::cast_f32(tensor::from_array([3.0, -1.0]))
+  let err = tensor::reduce_sum(tensor::abs(w - truth))
+  assert err < 0.001
+}
+
+test "both batches are forecast with the same weights" {
+  let w: Tensor[F32, (Fin[2], Fin[1])] = tensor::cast_f32(tensor::from_array([3.0, -1.0]))
+  let r = handle { Some(forecast(w, batch_a(), batch_b())) } {
+    throw(e) => None,
+  }
+  assert r == Some((predict(w, batch_a()), predict(w, batch_b())))
+}
+
+fn main() ! {Console, DeviceOpen} {
+  handle {
+    println("device: {describe()}")
+    let w = train_on_device(100)
+    println("w = {show(w)}")
+    println("same as on the host: {show(w == train_on_host(100))}")
+    let (ya, yb) = forecast(w, batch_a(), batch_b())
+    println("batch a: {show(ya)}")
+    println("batch b: {show(yb)}")
+  } {
+    throw(e) => println("device error: {show(e)}"),
+  }
+}

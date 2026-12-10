@@ -1,0 +1,173 @@
+// 17 · Concurrency and isolates
+// Unit 5 · Performance Without a Borrow Checker
+//
+// THE SHIFT
+//   Parallel Python means choosing between threads that share every object
+//   (and race on it, when the GIL lets them run at all) and processes that
+//   share nothing but pickle every argument across. Either way, whether the
+//   answer depends on the schedule is yours to work out.
+//
+//   In Ker the question has a short answer. `par_map(xs, f)` is `map(xs, f)`
+//   for a pure `f`: the native backend runs it on a work-stealing pool, one
+//   worker per core, and returns the results in input order. A pure `f`
+//   cannot observe which worker ran it or when, so the result is the array
+//   `map` gives, bit for bit, on any number of threads. The only thing the
+//   compiler asks about is transfer: inputs, captured values and results
+//   cross threads, so their types must be `Send`. Concrete types are checked
+//   directly; a type parameter is `Send` only when the function says so,
+//   with `where Send[a]`, which passes the question on to its callers.
+//
+//   A trap inside `par_map` still ends the program. When you run code you
+//   do not trust, run it in an isolate: `isolate::run(fn() { ... })` runs
+//   the thunk in a fresh context that shares no mutable state with yours,
+//   and hands back `Ok(value)` or `Err(TrapInfo)`. `TrapInfo.category` is a
+//   short name such as "arithmetic", "bounds" or "contract", the same on
+//   every backend. One bad job becomes one bad value, not a dead batch.
+//
+// YOUR TASK
+//   1. `par_apply` does not compile (NOT SEND). Give it the bounds the
+//      checker asks for.
+//   2. Fill `?scores` in `grid_search`: every candidate's error, computed
+//      in parallel.
+//   3. Fill the `Err` arm of `run_all`, then predict what the trapped job
+//      reports in the last test (`?trapped`).
+//   Run:
+//     python3 course/check.py --lesson 17
+//   Afterwards, run it natively on one worker and on many; the output does
+//   not change:
+//     KER_THREADS=1 ker run --native-only course/exercises/17_concurrency_and_isolates.ker
+//
+// HINT 1: The bounds go after the return type, before `{`:
+//   `-> Array[b] where Send[a], Send[b] {`. Every caller then proves them
+//   for its own concrete types, which `Int` and `String` satisfy.
+// HINT 2: `?scores` is `par_map(candidates, fn(p) { mse(data, p.0, p.1) })`.
+//   `p` is a pair `(a, b)`, and `p.0`, `p.1` read its parts.
+// HINT 3: The `Err` arm is `"{n}: trapped ({t.category})"`. Job 3 computes
+//   `int::quot(100, 0)`, a division by zero, so `?trapped` is
+//   `"3: trapped (arithmetic)"`.
+
+/// A tiny deterministic random-number generator (linear congruential).
+fn lcg(s: Int) -> Int {
+  (1103515245 * s + 12345) % 2147483648
+}
+
+fn uniform(s: Int) -> Float {
+  to_float(s) / 2147483648.0
+}
+
+/// Monte Carlo estimate of pi from `n` random points in the unit square.
+fn pi_estimate(seed: Int, n: Int) -> Float {
+  var s = seed
+  var inside = 0
+  for _ in range(0, n) {
+    s = lcg(s)
+    let x = uniform(s)
+    s = lcg(s)
+    let y = uniform(s)
+    if x * x + y * y <= 1.0 {
+      inside += 1
+    }
+  }
+  4.0 * to_float(inside) / to_float(n)
+}
+
+/// `par_map` for any element and result types that may cross threads.
+fn par_apply(xs: Array[a], f: (a) -> b) -> Array[b] {
+  par_map(xs, f)
+}
+
+/// Mean squared error of the line `y = a * x + b` on `data`.
+fn mse(data: Array[(Float, Float)], a: Float, b: Float) -> Float {
+  var err = 0.0
+  for (x, y) in data {
+    let d = a * x + b - y
+    err += d * d
+  }
+  err / to_float(len(data))
+}
+
+/// Every (a, b) with both in 0.0, 0.5, ..., 4.0.
+fn grid() -> Array[(Float, Float)] {
+  var g = []
+  for i in range(0, 9) {
+    for j in range(0, 9) {
+      g = g.push((0.5 * to_float(i), 0.5 * to_float(j)))
+    }
+  }
+  g
+}
+
+/// Score every candidate in parallel; return the one with the least error.
+fn grid_search(
+  data: Array[(Float, Float)],
+  candidates: Array[(Float, Float)],
+) -> (Float, Float) {
+  let losses: Array[Float] = ?scores
+  var best = 0
+  for i in range(1, len(candidates)) {
+    if losses[i] < losses[best] {
+      best = i
+    }
+  }
+  candidates[best]
+}
+
+/// A job that traps on one input: a stand-in for code you do not trust.
+fn risky(n: Int) -> Int {
+  int::quot(100, n - 3)
+}
+
+/// Run each job in its own isolate, so one trap cannot sink the batch.
+fn run_all(jobs: Array[Int]) -> Array[String] {
+  jobs.map(fn(n) {
+    match isolate::run(fn() { risky(n) }) {
+      Ok(v) => "{n}: {v}",
+      Err(t) => ?todo,
+    }
+  })
+}
+
+fn line_data() -> Array[(Float, Float)] {
+  range(0, 6).map(fn(i) { (to_float(i), 2.0 * to_float(i) + 1.0) })
+}
+
+test "par_map gives exactly what map gives" (xs: Array[Int]) {
+  let f = fn(x: Int) { x % 1000 * (x % 1000) + 1 }
+  par_map(xs, f) == xs.map(f)
+}
+
+test "par_apply works for any Send types" {
+  let squares = par_apply([1, 2, 3], fn(x) { x * x })
+  assert squares == [1, 4, 9]
+  let lengths = par_apply(["a", "bb", "ccc"], str::len)
+  assert lengths == [1, 2, 3]
+}
+
+test "parallel Monte Carlo is deterministic" {
+  let seeds = [11, 22, 33, 44]
+  let a = par_map(seeds, fn(s) { pi_estimate(s, 1000) })
+  let b = seeds.map(fn(s) { pi_estimate(s, 1000) })
+  assert a == b
+  assert a.all(fn(e) { e > 2.8 and e < 3.5 })
+}
+
+test "grid search recovers the line" {
+  let best = grid_search(line_data(), grid())
+  assert best == (2.0, 1.0)
+}
+
+test "a trap in one job does not sink the batch" {
+  assert run_all([1, 3, 5]) == ["1: -50", ?trapped, "5: 50"]
+}
+
+fn main() ! Console {
+  let seeds = range(1, 9).map(fn(i) { i * 7919 })
+  let estimates = par_map(seeds, fn(s) { pi_estimate(s, 2000) })
+  let mean = sum(estimates) / to_float(len(estimates))
+  println("pi ~ {mean:.3f} from {len(seeds)} parallel runs")
+  let (a, b) = grid_search(line_data(), grid())
+  println("best line: y = {a:.1f} x + {b:.1f}")
+  for line in run_all([1, 3, 5]) {
+    println(line)
+  }
+}

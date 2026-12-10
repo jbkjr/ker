@@ -1,0 +1,144 @@
+// Lesson 19 · Automatic differentiation (reference solution)
+// Unit 6 · Tensors, Gradients & Devices
+//
+// Why it works: `ad::grad(cube)` and `ad::grad(ad::grad(cube))` are
+// functions the compiler wrote from `cube`, so they are called like any
+// other: 3x^2 and 6x at 3 are 27 and 18. `step` asks for the loss and its
+// gradient in one call and moves `w` against the gradient. The gradient is
+// a fresh value with `w`'s shape, so nothing accumulates between steps and
+// there is nothing to reset. `positive_part` chooses per element with
+// `tensor::select`, a straight-line operation the compiler can
+// differentiate: the gradient is 1 where an entry was kept and 0 where it
+// was replaced by zero. `mlp_loss` takes a tuple of two weight matrices,
+// and its gradient is a tuple of the same two shapes.
+
+total fn cube(x: Float) -> Float {
+  x * x * x
+}
+
+/// Four points `(x1, x2)`.
+total fn inputs() -> Tensor[F32, (Fin[4], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0]))
+}
+
+/// Their targets, which `3 x1 - x2` fits exactly.
+total fn targets() -> Tensor[F32, (Fin[4], Fin[1])] {
+  tensor::cast_f32(tensor::from_array([3.0, -1.0, 2.0, 7.0]))
+}
+
+/// Mean squared error of the linear model `inputs() @ w`.
+total fn loss(w: Tensor[F32, (Fin[2], Fin[1])]) -> F32 {
+  let r = inputs() @ w - targets()
+  tensor::reduce_sum(r * r) / 4.0
+}
+
+/// One step of gradient descent: the loss before the step, and the weights
+/// after it.
+fn step(w: Tensor[F32, (Fin[2], Fin[1])], lr: F32) -> (F32, Tensor[F32, (Fin[2], Fin[1])]) {
+  let (l, g) = ad::value_and_grad(loss)(w)
+  (l, w - tensor::scale(lr, g))
+}
+
+/// `steps` steps of gradient descent from zero weights.
+fn fit(steps: Int) -> Tensor[F32, (Fin[2], Fin[1])] {
+  var w: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  for _ in range(0, steps) {
+    let (_, next) = step(w, 0.1)
+    w = next
+  }
+  w
+}
+
+/// The sum of the positive entries of `x`.
+total fn positive_part(x: Tensor[F32, Fin[3]]) -> F32 {
+  let zero: Tensor[F32, Fin[3]] = tensor::zeros()
+  tensor::reduce_sum(tensor::select(tensor::gt(x, zero), x, zero))
+}
+
+/// A two-layer network on the same data: three `tanh` hidden units, then a
+/// linear output.
+total fn mlp_loss(p: (Tensor[F32, (Fin[2], Fin[3])], Tensor[F32, (Fin[3], Fin[1])])) -> F32 {
+  let (w1, w2) = p
+  let r = tensor::tanh(inputs() @ w1) @ w2 - targets()
+  tensor::reduce_sum(r * r) / 4.0
+}
+
+/// Small, fixed starting weights for the network.
+total fn mlp_init() -> (Tensor[F32, (Fin[2], Fin[3])], Tensor[F32, (Fin[3], Fin[1])]) {
+  let w1: Tensor[F32, (Fin[2], Fin[3])] = tensor::cast_f32(tensor::from_array([0.1, -0.2, 0.3, 0.4, -0.5, 0.6]))
+  let w2: Tensor[F32, (Fin[3], Fin[1])] = tensor::cast_f32(tensor::from_array([0.5, -0.5, 0.25]))
+  (w1, w2)
+}
+
+/// Gradient descent on both layers at once: the gradient of a pair of
+/// matrices is a pair of matrices.
+fn mlp_fit(
+  p0: (Tensor[F32, (Fin[2], Fin[3])], Tensor[F32, (Fin[3], Fin[1])]),
+  steps: Int,
+) -> (Tensor[F32, (Fin[2], Fin[3])], Tensor[F32, (Fin[3], Fin[1])]) {
+  let lr: F32 = 0.05
+  var p = p0
+  for _ in range(0, steps) {
+    let (w1, w2) = p
+    let (g1, g2) = ad::grad(mlp_loss)(p)
+    p = (w1 - tensor::scale(lr, g1), w2 - tensor::scale(lr, g2))
+  }
+  p
+}
+
+test "derivatives of a polynomial" {
+  assert ad::grad(cube)(3.0) == 27.0
+  assert ad::grad(ad::grad(cube))(3.0) == 18.0
+}
+
+test "the derivative matches a finite difference" (n: Int) {
+  let x = to_float(n % 20) / 4.0
+  let h = 0.001
+  let numeric = (cube(x + h) - cube(x - h)) / (2.0 * h)
+  let d = numeric - ad::grad(cube)(x)
+  d * d < 1e-8
+}
+
+test "the gradient at zero, worked by hand" {
+  // At w = 0 the residuals are -targets, so the gradient
+  // (2 / 4) * inputs^T * residuals is (-9.5, 3.0).
+  let w: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  let (l, g) = ad::value_and_grad(loss)(w)
+  assert l == 15.75
+  assert tensor::to_array(g) == [-9.5, 3.0]
+}
+
+test "gradient descent recovers the line" {
+  let w = fit(100)
+  let truth: Tensor[F32, (Fin[2], Fin[1])] = tensor::cast_f32(tensor::from_array([3.0, -1.0]))
+  let err = tensor::reduce_sum(tensor::abs(w - truth))
+  assert err < 0.001
+}
+
+test "select sends the gradient only where it chose" {
+  let x: Tensor[F32, Fin[3]] = tensor::cast_f32(tensor::from_array([-1.0, 0.5, 2.0]))
+  assert positive_part(x) == 2.5
+  let g = ad::grad(positive_part)(x)
+  assert tensor::to_array(g) == [0.0, 1.0, 1.0]
+}
+
+test "the network learns" {
+  let before = mlp_loss(mlp_init())
+  let p = mlp_fit(mlp_init(), 200)
+  let after = mlp_loss(p)
+  assert after < before / 100.0
+}
+
+fn main() ! Console {
+  println("d/dx x^3 at 3 = {show(ad::grad(cube)(3.0))}")
+  println("d2/dx2 x^3 at 3 = {show(ad::grad(ad::grad(cube))(3.0))}")
+  var w: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  for i in range(0, 61) {
+    let (l, next) = step(w, 0.1)
+    if i % 20 == 0 { println("step {i}: loss {show(l)}") }
+    w = next
+  }
+  println("w = {show(w)}")
+  let p = mlp_fit(mlp_init(), 200)
+  println("network loss: {show(mlp_loss(mlp_init()))} -> {show(mlp_loss(p))}")
+}
