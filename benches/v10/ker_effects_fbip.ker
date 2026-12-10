@@ -1,0 +1,339 @@
+// Ker v1.0 Benchmark Suite 6: Effects & FBIP
+//   6a. Tail-resumptive State effect (1M steps, continuation_allocs=0)
+//   6b. Once (ctl) & Many (multi) throughput at call depths 1 and 32
+//   6c. Perceus FBIP: @fbip(0) list reverse (unique vs aliased) + Red-Black tree (unique vs aliased)
+//   6d. Effect-based Reverse-Mode AD tape (100k & 1M ops, constant stack)
+
+use std::list::{List, Cons, Nil}
+
+// --- 6a. Tail State ---
+effect Acc { step(i: Int) -> Int }
+
+fn tail_loop(i: Int, n: Int) ! Acc {
+  var k = i
+  while k <= n {
+    let _ = step(k)
+    k += 1
+  }
+}
+
+fn run_tail_once(n: Int) -> Int {
+  let (_, total) = handle tail_loop(1, n) state acc = 0 {
+    return(u) => (u, acc),
+    step(i) => {
+      acc = acc + bit_xor(i * 3 + 1, bit_and(acc, 1023))
+      resume(acc)
+    }
+  }
+  total
+}
+
+// --- 6b. Once & Many at depth 1 and 32 ---
+effect Ask { ctl ask() -> Int }
+effect Flip { multi flip() -> Bool }
+
+fn deep_ask(d: Int) -> Int ! Ask = if d == 0 { ask() } else { 1 + deep_ask(d - 1) }
+fn deep_flip(d: Int) -> Int ! Flip = if d == 0 { if flip() { 1 } else { 2 } } else { 1 + deep_flip(d - 1) }
+
+fn run_once_d(d: Int) -> Int {
+  handle deep_ask(d) { ask() => resume(1) + 1 }
+}
+
+fn run_many_d(d: Int) -> Int {
+  handle deep_flip(d) { flip() => resume(true) + resume(false) }
+}
+
+fn once_loop(k: Int, d: Int) -> Int {
+  var acc = 0
+  var i = 0
+  while i < k {
+    acc += run_once_d(d)
+    i += 1
+  }
+  acc
+}
+
+fn many_loop(k: Int, d: Int) -> Int {
+  var acc = 0
+  var i = 0
+  while i < k {
+    acc += run_many_d(d)
+    i += 1
+  }
+  acc
+}
+
+// --- 6c. FBIP List Reverse & Red-Black Tree ---
+@fbip(0)
+fn rev_fbip_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => rev_fbip_acc(t, Cons(h, acc)),
+  }
+}
+
+fn rev_cow_acc(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => rev_cow_acc(t, Cons(h, acc)),
+  }
+}
+
+fn build_seq_list(n: Int, acc: List[Int]) -> List[Int] {
+  if n <= 0 { acc } else { build_seq_list(n - 1, Cons(n, acc)) }
+}
+
+type Color = Red | Black
+type Tree = Leaf | Node(Color, Tree, Int, Tree)
+
+fn rb_balance(color: Color, l: Tree, v: Int, r: Tree) -> Tree {
+  match (color, l, v, r) {
+    (Black, Node(Red, Node(Red, a, x, b), y, c), z, d) => Node(Red, Node(Black, a, x, b), y, Node(Black, c, z, d)),
+    (Black, Node(Red, a, x, Node(Red, b, y, c)), z, d) => Node(Red, Node(Black, a, x, b), y, Node(Black, c, z, d)),
+    (Black, a, x, Node(Red, Node(Red, b, y, c), z, d)) => Node(Red, Node(Black, a, x, b), y, Node(Black, c, z, d)),
+    (Black, a, x, Node(Red, b, y, Node(Red, c, z, d))) => Node(Red, Node(Black, a, x, b), y, Node(Black, c, z, d)),
+    _ => Node(color, l, v, r),
+  }
+}
+
+fn rb_ins(t: Tree, x: Int) -> Tree {
+  match t {
+    Leaf => Node(Red, Leaf, x, Leaf),
+    Node(color, l, v, r) => if x < v {
+      rb_balance(color, rb_ins(l, x), v, r)
+    } else if x > v {
+      rb_balance(color, l, v, rb_ins(r, x))
+    } else {
+      t
+    },
+  }
+}
+
+fn rb_insert(t: Tree, x: Int) -> Tree {
+  match rb_ins(t, x) {
+    Node(_, l, v, r) => Node(Black, l, v, r),
+    Leaf => Leaf,
+  }
+}
+
+fn rb_to_list(t: Tree, acc: List[Int]) -> List[Int] {
+  match t {
+    Leaf => acc,
+    Node(_, l, v, r) => rb_to_list(l, Cons(v, rb_to_list(r, acc))),
+  }
+}
+
+fn rb_list_checksum(xs: List[Int]) -> (Int, Int) {
+  var cur = xs
+  var cnt = 0
+  var acc = 0
+  var done = false
+  while not done {
+    match cur {
+      Nil => { done = true },
+      Cons(h, t) => {
+        acc = wrapping_add(acc, wrapping_mul(h, bit_and(cnt, 7) + 1))
+        cnt += 1
+        cur = t
+      }
+    }
+  }
+  (cnt, acc)
+}
+
+fn sm_mix(x: Int) -> Int {
+  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687)
+  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685)
+  bit_xor(z2, bit_shr(z2, 31))
+}
+
+fn gen_keys(n: Int) -> Array[Int] {
+  var ks: Array[Int] = []
+  var st = 42424242
+  var i = 0
+  while i < n {
+    st = wrapping_add(st, -7046029254386353131)
+    ks = push(ks, bit_shr(sm_mix(st), 1))
+    i += 1
+  }
+  ks
+}
+
+// --- 6d. Effect-based Reverse-Mode AD tape (08_reverse_ad_ml) ---
+type Var = Var(Int, Float)
+
+effect RevAD {
+  ctl vadd(a: Var, b: Var) -> Var
+  ctl vmul(a: Var, b: Var) -> Var
+}
+
+fn add_grad(g: Dict[Int, Float], id: Int, delta: Float) -> Dict[Int, Float] {
+  dict::insert(g, id, g.get_or(id, 0.0) + delta)
+}
+
+fn backprop(n_inputs: Int, body: () -> Var ! {RevAD | e}) -> (Float, Dict[Int, Float]) ! e {
+  handle body() state next_id = n_inputs {
+    return(Var(loss_id, loss_val)) => (loss_val, [loss_id: 1.0]),
+    vadd(Var(ia, va), Var(ib, vb)) => {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va + vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy), ib, dy))
+    }
+    vmul(Var(ia, va), Var(ib, vb)) => {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va * vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy * vb), ib, dy * va))
+    }
+  }
+}
+
+fn revad_chain(n: Int) -> Var ! RevAD {
+  var x = Var(0, 1.0)
+  var i = 0
+  while i < n {
+    if i % 2 == 0 {
+      x = vadd(x, Var(1, 0.5))
+    } else {
+      x = vmul(x, Var(-1, 1.0))
+    }
+    i += 1
+  }
+  x
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let tail_n = 5000 // @PARAM:TAIL_N
+  let once_d1 = 200 // @PARAM:ONCE_D1
+  let once_d32 = 200 // @PARAM:ONCE_D32
+  let many_d1 = 200 // @PARAM:MANY_D1
+  let many_d32 = 200 // @PARAM:MANY_D32
+  let rev_n = 500 // @PARAM:REV_N
+  let rb_n = 200 // @PARAM:RB_N
+  let revad_n1 = 200 // @PARAM:REVAD_N1
+  let revad_n2 = 500 // @PARAM:REVAD_N2
+
+  let l_tail = "tail_state"
+  let l_o1 = "once_d1"
+  let l_o32 = "once_d32"
+  let l_m1 = "many_d1"
+  let l_m32 = "many_d32"
+  let l_rev_u = "fbip_rev_unique"
+  let l_rev_a = "fbip_rev_aliased"
+  let l_rb_u = "rb_unique"
+  let l_rb_a = "rb_aliased"
+  let l_rad1 = "revad_effects_small"
+  let l_rad2 = "revad_effects_large"
+
+  // 6a. Tail state (must report continuation_allocs=0)
+  bench_reset_stats()
+  let t0 = now_ms()
+  let tail_res = run_tail_once(tail_n)
+  let t1 = now_ms()
+  bench_report_stats(l_tail)
+  println("BENCH case=tail_state n={tail_n} elapsed_ms={t1 - t0} checksum={tail_res}")
+
+  // 6b. Once / Many throughput at depth 1 & 32
+  bench_reset_stats()
+  let t2 = now_ms()
+  let c_o1 = once_loop(once_d1, 1)
+  let t3 = now_ms()
+  bench_report_stats(l_o1)
+  println("BENCH case=once_d1 n={once_d1} elapsed_ms={t3 - t2} checksum={c_o1}")
+
+  bench_reset_stats()
+  let t4 = now_ms()
+  let c_o32 = once_loop(once_d32, 32)
+  let t5 = now_ms()
+  bench_report_stats(l_o32)
+  println("BENCH case=once_d32 n={once_d32} elapsed_ms={t5 - t4} checksum={c_o32}")
+
+  bench_reset_stats()
+  let t6 = now_ms()
+  let c_m1 = many_loop(many_d1, 1)
+  let t7 = now_ms()
+  bench_report_stats(l_m1)
+  println("BENCH case=many_d1 n={many_d1} elapsed_ms={t7 - t6} checksum={c_m1}")
+
+  bench_reset_stats()
+  let t8 = now_ms()
+  let c_m32 = many_loop(many_d32, 32)
+  let t9 = now_ms()
+  bench_report_stats(l_m32)
+  println("BENCH case=many_d32 n={many_d32} elapsed_ms={t9 - t8} checksum={c_m32}")
+
+  // 6c(i). @fbip(0) List reverse: unique (0 fresh allocs, N adt_reuses) vs aliased (N fresh allocs, 0 adt_reuses)
+  let rev_in_u = build_seq_list(rev_n, Nil)
+  bench_reset_stats()
+  let tr0 = now_ms()
+  let rev_out_u = rev_fbip_acc(rev_in_u, Nil)
+  let tr1 = now_ms()
+  bench_report_stats(l_rev_u)
+  let (_, rchk_u) = rb_list_checksum(rev_out_u)
+  println("BENCH case=fbip_rev_unique n={rev_n} elapsed_ms={tr1 - tr0} checksum={rchk_u}")
+
+  let rev_in_a = build_seq_list(rev_n, Nil)
+  bench_reset_stats()
+  let tr2 = now_ms()
+  let rev_out_a = rev_cow_acc(rev_in_a, Nil)
+  let tr3 = now_ms()
+  bench_report_stats(l_rev_a)
+  let (_, rchk_orig) = rb_list_checksum(rev_in_a)
+  let (_, rchk_a) = rb_list_checksum(rev_out_a)
+  println("BENCH case=fbip_rev_aliased n={rev_n} elapsed_ms={tr3 - tr2} orig_chk={rchk_orig} checksum={rchk_a}")
+
+  // 6c(ii). Red-Black tree FBIP unique vs aliased
+  let keys = gen_keys(rb_n)
+  bench_reset_stats()
+  let t10 = now_ms()
+  var t_uniq = Leaf
+  var i = 0
+  while i < rb_n {
+    t_uniq = rb_insert(t_uniq, keys[i])
+    i += 1
+  }
+  let t11 = now_ms()
+  bench_report_stats(l_rb_u)
+  let (ucnt, uchk) = rb_list_checksum(rb_to_list(t_uniq, Nil))
+  println("BENCH case=rb_unique n={rb_n} elapsed_ms={t11 - t10} count={ucnt} checksum={uchk}")
+
+  bench_reset_stats()
+  let t12 = now_ms()
+  var t_shared = Leaf
+  var snaps: Array[Tree] = []
+  var j = 0
+  while j < rb_n {
+    t_shared = rb_insert(t_shared, keys[j])
+    snaps = push(snaps, t_shared)
+    j += 1
+  }
+  let t13 = now_ms()
+  bench_report_stats(l_rb_a)
+  let (scnt, schk) = rb_list_checksum(rb_to_list(t_shared, Nil))
+  let kept_snaps = len(snaps)
+  println("BENCH case=rb_aliased n={rb_n} elapsed_ms={t13 - t12} count={scnt} snaps={kept_snaps} checksum={schk}")
+
+  // 6d. Effect-based Reverse AD tape (two sizes: 100k & 1M in --full)
+  bench_reset_stats()
+  let t14 = now_ms()
+  let (loss1, g1) = backprop(2, fn() { revad_chain(revad_n1) })
+  let t15 = now_ms()
+  bench_report_stats(l_rad1)
+  let dx1 = g1.get_or(0, 0.0)
+  let db1 = g1.get_or(1, 0.0)
+  let nodes1 = dict::len(g1)
+  println("BENCH case=revad_effects_small n={revad_n1} elapsed_ms={t15 - t14} loss={loss1} dx={dx1} db={db1} nodes={nodes1} checksum={nodes1}")
+
+  bench_reset_stats()
+  let t16 = now_ms()
+  let (loss2, g2) = backprop(2, fn() { revad_chain(revad_n2) })
+  let t17 = now_ms()
+  bench_report_stats(l_rad2)
+  let dx2 = g2.get_or(0, 0.0)
+  let db2 = g2.get_or(1, 0.0)
+  let nodes2 = dict::len(g2)
+  println("BENCH case=revad_effects_large n={revad_n2} elapsed_ms={t17 - t16} loss={loss2} dx={dx2} db={db2} nodes={nodes2} checksum={nodes2}")
+}

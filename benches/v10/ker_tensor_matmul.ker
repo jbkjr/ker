@@ -1,0 +1,81 @@
+// Ker v1.0 Benchmark Suite 8a: CPU Tensor matmul (F64 & F32)
+// Compiled into temporary packages for both `[numerical] backend = "reference"`
+// and `[numerical] backend = "accelerate"` via `ker build --release --opt 2`.
+
+fn build_mat_data(n: Int, mult_i: Int, mult_j: Int) -> Array[Float] {
+  var xs: Array[Float] = []
+  var i = 0
+  while i < n {
+    var j = 0
+    while j < n {
+      let raw = ((i * mult_i + j * mult_j) % 97) - 48
+      xs = push(xs, to_float(raw) * 0.01)
+      j += 1
+    }
+    i += 1
+  }
+  xs
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let l_f64 = "tensor_matmul_f64"
+  let l_f32 = "tensor_matmul_f32"
+  let n = 16 // @PARAM:N
+  let reps = 2 // @PARAM:REPS
+
+  let a_arr = build_mat_data(n, 31, 17)
+  let b_arr = build_mat_data(n, 13, 29)
+
+  let a64: Tensor[F64, (Fin[16], Fin[16])] = tensor::from_array(a_arr) // @DIM:N
+  let b64: Tensor[F64, (Fin[16], Fin[16])] = tensor::from_array(b_arr) // @DIM:N
+
+  // Warmup F64
+  let _ = a64 @ b64
+
+  bench_reset_stats()
+  let t0 = now_ms()
+  var c64: Tensor[F64, (Fin[16], Fin[16])] = a64 @ b64 // @DIM:N
+  var r = 1
+  while r < reps {
+    c64 = a64 @ b64
+    r += 1
+  }
+  let t1 = now_ms()
+  bench_report_stats(l_f64)
+  let sum64 = tensor::reduce_sum(c64)
+  let c64_arr = tensor::to_array(c64)
+  var tr64 = 0.0
+  var d = 0
+  while d < n {
+    tr64 = tr64 + c64_arr[d * n + d]
+    d += 1
+  }
+  println("BENCH case=matmul_f64 n={n} reps={reps} elapsed_ms={t1 - t0} sum={sum64} trace={tr64} corner={c64_arr[n * n - 1]}")
+
+  let a32: Tensor[F32, (Fin[16], Fin[16])] = tensor::cast_f32(a64) // @DIM:N
+  let b32: Tensor[F32, (Fin[16], Fin[16])] = tensor::cast_f32(b64) // @DIM:N
+
+  // Warmup F32
+  let _ = a32 @ b32
+
+  bench_reset_stats()
+  let t2 = now_ms()
+  var c32: Tensor[F32, (Fin[16], Fin[16])] = a32 @ b32 // @DIM:N
+  var r2 = 1
+  while r2 < reps {
+    c32 = a32 @ b32
+    r2 += 1
+  }
+  let t3 = now_ms()
+  bench_report_stats(l_f32)
+  let c32_as_64: Tensor[F64, (Fin[16], Fin[16])] = tensor::cast_f64(c32) // @DIM:N
+  let sum32 = tensor::reduce_sum(c32_as_64)
+  let c32_arr = tensor::to_array(c32_as_64)
+  var tr32 = 0.0
+  var d2 = 0
+  while d2 < n {
+    tr32 = tr32 + c32_arr[d2 * n + d2]
+    d2 += 1
+  }
+  println("BENCH case=matmul_f32 n={n} reps={reps} elapsed_ms={t3 - t2} sum={sum32} trace={tr32} corner={c32_arr[n * n - 1]}")
+}

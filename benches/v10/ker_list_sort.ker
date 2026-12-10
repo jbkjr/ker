@@ -1,0 +1,103 @@
+// Ker v1.0 Benchmark Suite 2: List::sort
+// Exercises random, sorted, and reverse distributions for unique vs aliased lists.
+
+use std::list::{List, Cons, Nil}
+
+fn sm_mix(x: Int) -> Int {
+  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687)
+  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685)
+  bit_xor(z2, bit_shr(z2, 31))
+}
+
+fn rev_list(xs: List[Int], acc: List[Int]) -> List[Int] {
+  match xs {
+    Nil => acc,
+    Cons(h, t) => rev_list(t, Cons(h, acc)),
+  }
+}
+
+fn gen_list(n: Int, dist: Int) -> List[Int] {
+  var acc: List[Int] = Nil
+  var st = 123456789
+  var i = 0
+  while i < n {
+    st = wrapping_add(st, -7046029254386353131)
+    let r = bit_shr(sm_mix(st), 1)
+    let v = if dist == 0 {
+      r
+    } else if dist == 1 {
+      i
+    } else {
+      n - i
+    }
+    acc = Cons(v, acc)
+    i += 1
+  }
+  rev_list(acc, Nil)
+}
+
+fn list_checksum(xs: List[Int]) -> (Int, Bool) {
+  var cur = xs
+  var acc = 0
+  var prev = -9223372036854775807 - 1
+  var ok = true
+  var i = 0
+  var done = false
+  while not done {
+    match cur {
+      Nil => { done = true },
+      Cons(h, t) => {
+        if i > 0 and prev > h {
+          ok = false
+        }
+        prev = h
+        acc = wrapping_add(acc, wrapping_mul(h, bit_and(i, 7) + 1))
+        i += 1
+        cur = t
+      }
+    }
+  }
+  (acc, ok)
+}
+
+fn list_head_or(xs: List[Int], def: Int) -> Int {
+  match xs {
+    Nil => def,
+    Cons(h, _) => h,
+  }
+}
+
+fn run_unique(n: Int, dist: Int, name: String) ! {Console, Clock, RuntimeStats} {
+  let xs = gen_list(n, dist)
+  let label = "list_sort_unique_" ++ name
+  bench_reset_stats()
+  let t0 = now_ms()
+  let ys = list::sort(xs)
+  let t1 = now_ms()
+  bench_report_stats(label)
+  let (chk, ok) = list_checksum(ys)
+  println("BENCH case=list_sort_unique_{name} n={n} elapsed_ms={t1 - t0} ok={ok} checksum={chk}")
+}
+
+fn run_aliased(n: Int, dist: Int, name: String) ! {Console, Clock, RuntimeStats} {
+  let xs = gen_list(n, dist)
+  let label = "list_sort_aliased_" ++ name
+  bench_reset_stats()
+  let t0 = now_ms()
+  let ys = list::sort(xs)
+  let t1 = now_ms()
+  bench_report_stats(label)
+  let orig0 = list_head_or(xs, 0)
+  let (chk, ok) = list_checksum(ys)
+  println("BENCH case=list_sort_aliased_{name} n={n} elapsed_ms={t1 - t0} ok={ok} orig0={orig0} checksum={chk}")
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let n = 500 // @PARAM:N
+  run_unique(n, 0, "random")
+  run_unique(n, 1, "sorted")
+  run_unique(n, 2, "reverse")
+  run_aliased(n, 0, "random")
+  run_aliased(n, 1, "sorted")
+  run_aliased(n, 2, "reverse")
+}

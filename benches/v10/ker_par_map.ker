@@ -1,0 +1,57 @@
+// Ker v1.0 Benchmark Suite 7: Multi-Core par_map Scaling (Ker map vs par_map)
+// Runs an identical compute-bound SplitMix kernel sequentially (`map`) and on
+// Ker's work-stealing pool (`par_map`), verifying bit-identical checksums.
+
+fn compute_item(seed: Int, iters: Int) -> Int {
+  var x = wrapping_add(seed, -7046029254386353131)
+  var i = 0
+  while i < iters {
+    let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687)
+    let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685)
+    x = bit_xor(z2, bit_shr(z2, 31))
+    x = wrapping_add(x, i)
+    i += 1
+  }
+  x
+}
+
+fn xor_checksum(xs: Array[Int]) -> Int {
+  var acc = 0
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    acc = bit_xor(acc, wrapping_mul(xs[i], i + 1))
+    i += 1
+  }
+  acc
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let l_seq = "par_map_seq"
+  let l_par = "par_map_pool"
+  let n = 64 // @PARAM:N
+  let iters = 50 // @PARAM:ITERS
+
+  var xs: Array[Int] = []
+  var i = 0
+  while i < n {
+    xs = push(xs, i + 1)
+    i += 1
+  }
+
+  bench_reset_stats()
+  let t0 = now_ms()
+  let seq_out = map(xs, fn(s) { compute_item(s, iters) })
+  let t1 = now_ms()
+  bench_report_stats(l_seq)
+  let seq_chk = xor_checksum(seq_out)
+  println("BENCH case=ker_map_1t n={n} iters={iters} elapsed_ms={t1 - t0} checksum={seq_chk}")
+
+  bench_reset_stats()
+  let t2 = now_ms()
+  let par_out = par_map(xs, fn(s) { compute_item(s, iters) })
+  let t3 = now_ms()
+  bench_report_stats(l_par)
+  let par_chk = xor_checksum(par_out)
+  println("BENCH case=ker_par_map_all n={n} iters={iters} elapsed_ms={t3 - t2} checksum={par_chk}")
+}

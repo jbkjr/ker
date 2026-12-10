@@ -1,0 +1,90 @@
+// Ker v1.0 Benchmark Suite 8b: Compile-Time Reverse AD MLP Training Step
+// 2-layer MLP: h = relu(X @ W1 + b1), y = h @ W2 + b2, loss = mean((y - target)^2)
+// Differentiated via `ad::value_and_grad`, compiled with `reference` and `accelerate`.
+
+fn build_2d(rows: Int, cols: Int, mi: Int, mj: Int, scale: Float) -> Array[Float] {
+  var xs: Array[Float] = []
+  var i = 0
+  while i < rows {
+    var j = 0
+    while j < cols {
+      let raw = ((i * mi + j * mj + 7) % 89) - 44
+      xs = push(xs, to_float(raw) * scale)
+      j += 1
+    }
+    i += 1
+  }
+  xs
+}
+
+fn build_1d(n: Int, mi: Int, scale: Float) -> Array[Float] {
+  var xs: Array[Float] = []
+  var i = 0
+  while i < n {
+    let raw = ((i * mi + 3) % 41) - 20
+    xs = push(xs, to_float(raw) * scale)
+    i += 1
+  }
+  xs
+}
+
+total fn mlp_loss(
+  p: (
+    Tensor[F64, (Fin[8], Fin[8])], // @MLP_W1
+    Tensor[F64, Fin[8]], // @MLP_B1
+    Tensor[F64, (Fin[8], Fin[2])], // @MLP_W2
+    Tensor[F64, Fin[2]], // @MLP_B2
+    Tensor[F64, (Fin[4], Fin[8])], // @MLP_X
+    Tensor[F64, (Fin[4], Fin[2])], // @MLP_Y
+  ),
+) -> Float {
+  let (w1, b1, w2, b2, x_in, y_in) = p
+  let x = ad::stop_gradient(x_in)
+  let target = ad::stop_gradient(y_in)
+  let b1_b: Tensor[F64, (Fin[4], Fin[8])] = tensor::broadcast(b1) // @MLP_H
+  let h = tensor::relu(x @ w1 + b1_b)
+  let b2_b: Tensor[F64, (Fin[4], Fin[2])] = tensor::broadcast(b2) // @MLP_Y
+  let pred = h @ w2 + b2_b
+  let diff = pred - target
+  let inv_n = 0.125 // @PARAM:INV_BO
+  tensor::reduce_sum(diff * diff) * inv_n
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let l_mlp = "tensor_mlp_ad"
+  let batch = 4 // @PARAM:BATCH
+  let in_d = 8 // @PARAM:IN_D
+  let hid_d = 8 // @PARAM:HID_D
+  let out_d = 2 // @PARAM:OUT_D
+  let steps = 3 // @PARAM:STEPS
+  let lr = 0.01
+
+  let x: Tensor[F64, (Fin[4], Fin[8])] = tensor::from_array(build_2d(batch, in_d, 19, 7, 0.02)) // @MLP_X
+  let y: Tensor[F64, (Fin[4], Fin[2])] = tensor::from_array(build_2d(batch, out_d, 11, 23, 0.02)) // @MLP_Y
+  var w1: Tensor[F64, (Fin[8], Fin[8])] = tensor::from_array(build_2d(in_d, hid_d, 13, 29, 0.01)) // @MLP_W1
+  var b1: Tensor[F64, Fin[8]] = tensor::from_array(build_1d(hid_d, 5, 0.005)) // @MLP_B1
+  var w2: Tensor[F64, (Fin[8], Fin[2])] = tensor::from_array(build_2d(hid_d, out_d, 17, 31, 0.01)) // @MLP_W2
+  var b2: Tensor[F64, Fin[2]] = tensor::from_array(build_1d(out_d, 7, 0.005)) // @MLP_B2
+
+  // Warmup
+  let (loss0, _) = ad::value_and_grad(mlp_loss)((w1, b1, w2, b2, x, y))
+
+  bench_reset_stats()
+  let t0 = now_ms()
+  var last_loss = loss0
+  var last_gnorm = 0.0
+  var s = 0
+  while s < steps {
+    let (lv, (gw1, gb1, gw2, gb2, _, _)) = ad::value_and_grad(mlp_loss)((w1, b1, w2, b2, x, y))
+    last_loss = lv
+    last_gnorm = tensor::reduce_sum(gw1 * gw1) + tensor::reduce_sum(gb1 * gb1) + tensor::reduce_sum(gw2 * gw2) + tensor::reduce_sum(gb2 * gb2)
+    w1 = w1 - tensor::scale(lr, gw1)
+    b1 = b1 - tensor::scale(lr, gb1)
+    w2 = w2 - tensor::scale(lr, gw2)
+    b2 = b2 - tensor::scale(lr, gb2)
+    s += 1
+  }
+  let t1 = now_ms()
+  bench_report_stats(l_mlp)
+  println("BENCH case=mlp_ad batch={batch} in={in_d} hid={hid_d} out={out_d} steps={steps} elapsed_ms={t1 - t0} loss0={loss0} loss_end={last_loss} gnorm={last_gnorm}")
+}
