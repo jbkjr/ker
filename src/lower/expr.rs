@@ -1314,7 +1314,7 @@ impl<'r> Lowerer<'r> {
 
     /// `Display` of a value: a hand-written `display`, the text itself for a
     /// `String`, otherwise `show`.
-    fn display(&mut self, cx: &mut FnCx, v: Atom, t: &Ty, b: &mut Binds) -> Atom {
+    pub(super) fn display(&mut self, cx: &mut FnCx, v: Atom, t: &Ty, b: &mut Binds) -> Atom {
         let r = self.r;
         if let Ty::Con(TyCon::String, _) = t {
             return v;

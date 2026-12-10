@@ -1028,6 +1028,21 @@ impl<'r> Infer<'r> {
             // A constructor application holds its arguments; another call's
             // result is described by its type.
             ExprKind::Call(c, args) if matches!(c.kind, ExprKind::Ctor(_)) => args.iter().for_each(|a| self.value_refs(a, out)),
+            // v1.0-rc2 (Sol task 15): ... unless that type can hide a
+            // closure (a function, a type variable, a nominal type): then
+            // the result may hold on to the callee or what it was given
+            // (`let g = wrap(fn() { k(()) })`).
+            ExprKind::Call(c, args) => {
+                let mut may_hide = true;
+                if let Some(t) = self.out.expr_types.get(&e.id) {
+                    may_hide = false;
+                    self.s.zonk(t).walk(&mut |x| may_hide |= matches!(x, Ty::Fn(..) | Ty::Var(_) | Ty::Rigid(_) | Ty::Con(TyCon::Adt(_), _)));
+                }
+                if may_hide {
+                    self.value_refs(c, out);
+                    args.iter().for_each(|a| self.value_refs(a, out));
+                }
+            }
             _ => {}
         }
     }

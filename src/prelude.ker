@@ -1023,6 +1023,13 @@ total fn insert_at(xs: Array[a], i: Int, x: a) -> Array[a] {
   })
 }
 
+// `xs` without its element at index `i` (`0 <= i < len(xs)`).
+total fn remove_at(xs: Array[a], i: Int) -> Array[a] {
+  tabulate(len(xs) - 1, fn(j) {
+    if j < i { xs[j] } else { xs[j + 1] }
+  })
+}
+
 total fn sdict_keys(es: Array[(k, v)]) -> Array[k] {
   map(es, fn(e) {
     let (key, _) = e
@@ -1057,6 +1064,17 @@ total fn sorted_dict__get(d: SortedDict[k, v], key: k) -> Option[v] where Ord[k]
     Some(val)
   } else {
     None
+  }
+}
+
+/// A copy without the entry for `key` (unchanged when `key` is absent).
+total fn sorted_dict__remove(d: SortedDict[k, v], key: k) -> SortedDict[k, v] where Ord[k] {
+  let SortedDictRepr(es) = d
+  let (found, i) = sorted_search(sdict_keys(es), key, 0, len(es))
+  if found {
+    SortedDictRepr(remove_at(es, i))
+  } else {
+    d
   }
 }
 
@@ -1228,6 +1246,41 @@ total fn array__enumerate(xs: Array[a]) -> Array[(Int, a)] {
     (push(pairs, (i, x)), i + 1)
   })
   out
+}
+
+/// The elements of `xs` grouped by `key(x)`: each distinct key, in order of
+/// first occurrence, bound to its elements in their original order
+/// (`group_by([1, 2, 3, 4], fn(x) { x % 2 })` gives `[1: [1, 3], 0: [2, 4]]`).
+/// `key` runs once per element, in order.
+pub total fn group_by(xs: Array[a], key: (a) -> k ! e) -> Dict[k, Array[a]] ! e where Ord[k] {
+  let ks = map(xs, key)
+  // Each distinct key's group number, in order of first occurrence.
+  let (ids, firsts) = fold(ks, (dict__empty(), []), fn(acc, g) {
+    let (seen, order) = acc
+    if dict__contains(seen, g) { acc } else { (dict__insert(seen, g, len(order)), push(order, g)) }
+  })
+  // (group, position) pairs sorted: each group's positions, ascending.
+  let tagged = array__sort(tabulate(len(xs), fn(i) { (dict__get_or(ids, ks[i], 0), i) }))
+  let (done, last, _) = fold(tagged, ([], [], -1), fn(acc, t) {
+    let (groups, cur, g) = acc
+    let (gi, i) = t
+    if gi == g {
+      (groups, push(cur, xs[i]), g)
+    } else if g < 0 {
+      (groups, [xs[i]], gi)
+    } else {
+      (push(groups, cur), [xs[i]], gi)
+    }
+  })
+  let groups = if len(xs) == 0 { done } else { push(done, last) }
+  fold(tabulate(len(firsts), fn(j) { j }), dict__empty(), fn(d, j) {
+    dict__insert_new(d, firsts[j], groups[j])
+  })
+}
+
+/// `group_by` as `array::group_by`.
+total fn array__group_by(xs: Array[a], key: (a) -> k ! e) -> Dict[k, Array[a]] ! e where Ord[k] {
+  group_by(xs, key)
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,8 +1524,10 @@ fn range_all_from(i: Int, end: Int, p: (Int) -> Bool ! e) -> Bool ! e
 /// `map(xs, f)`, evaluated in parallel by the native backend (a
 /// work-stealing pool; results in input order whatever the schedule) and in
 /// order by the evaluator. `f` is pure, so both give the same array; a trap
-/// in `f` ends the program on both (contain it with `isolate::run`).
-pub fn par_map(xs: Array[a], f: (a) -> b) -> Array[b] {
+/// in `f` ends the program on both (contain it with `isolate::run`). The
+/// elements, the results and everything `f` captures cross to pool threads,
+/// so they must be `Send` (no continuation, no thread-affine capability).
+pub fn par_map(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b] {
   map(xs, f)
 }
 
@@ -1492,7 +1547,9 @@ pub fn panic(msg: String) -> Unit {
 /// thread, sharing no mutable state with the caller). A trap inside `f`
 /// (division by zero, an out-of-bounds index, `panic`, stack overflow, ...)
 /// is contained and returned as `Err(TrapInfo)`; the caller carries on.
-total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] {
+/// What `f` captures and its result cross the isolate boundary, so they
+/// must be `Send`.
+total fn isolate__run(f: () -> a) -> Result[a, TrapInfo] where Send[a] {
   match prim::isolate_run(f) {
     Ok(v) => Ok(v),
     Err(p) => {
@@ -1555,13 +1612,14 @@ pub effect Async[a] {
 type TaskSlot[a] = Waiting(() -> a, Option[() -> a]) | Finished(Outcome[a])
 
 /// Start `work` in the enclosing group; it runs no later than the group's end.
-total fn task__spawn(work: () -> a) -> Task ! Async[a] {
+/// `work` and its result must be `Send` (it may not capture a continuation).
+total fn task__spawn(work: () -> a) -> Task ! Async[a] where Send[a] {
   async_spawn(work, None)
 }
 
 /// Like `task::spawn`; if the task is cancelled before it runs, `fin` runs
 /// instead and its value is reported as `Cancelled(Some(v))`.
-total fn task__spawn_finally(work: () -> a, fin: () -> a) -> Task ! Async[a] {
+total fn task__spawn_finally(work: () -> a, fin: () -> a) -> Task ! Async[a] where Send[a] {
   async_spawn(work, Some(fin))
 }
 

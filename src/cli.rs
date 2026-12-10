@@ -29,12 +29,12 @@ use crate::trace::{EffectKind, RecordingHost, ReplayHost, Trace, TracePolicy};
 #[path = "cli_v04.rs"]
 mod v04;
 
-/// The toolchain version `ker --version` reports (the v0.6 language and
-/// tools; the crate version in `Cargo.toml` is unchanged). It equals
+/// The toolchain version `ker --version` reports (the v1.0 language and
+/// tools, equal to the crate version in `Cargo.toml`). It equals
 /// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
 macro_rules! ker_version {
     () => {
-        "0.8.0"
+        "1.0.0"
     };
 }
 
@@ -686,6 +686,38 @@ pub(super) fn clobbers_source(target: &Path) -> bool {
             .is_some_and(|n| n.eq_ignore_ascii_case(crate::pkg::manifest::MANIFEST_FILE))
 }
 
+/// v1.0-rc2 (Daybreak Blue DB-1): write a tool output file atomically, the
+/// way [`crate::pkg::write_atomic`] does: the bytes go to a fresh sibling
+/// temporary file (`create_new`, so a link planted at its name is never
+/// followed), which is synced and then renamed over `target`. A symlink at
+/// `target` is refused rather than written through, and one swapped in
+/// after the checks that precede this call is replaced by the rename, never
+/// followed, so the output cannot be redirected onto another file.
+pub(super) fn write_output_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the output path is a symbolic link; refusing to write through it"));
+    }
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{}.tmp.{}.{}", name, std::process::id(), n));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Do two paths name the same file? Existing files are compared by identity
 /// (device and inode on Unix, which also sees through case-insensitive file
 /// systems, symlinks and `./`); otherwise by canonicalized parent directory
@@ -1327,7 +1359,9 @@ fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<(&str, &std:
             let _ = writeln!(err, "error: the MLIR output `{}` would overwrite a source file.\nhint: choose another output with `-o OUT.mlir`.", t.display());
             return 1;
         }
-        if let Err(e) = std::fs::write(t, &text) {
+        // DB-1: atomic sibling write, so a symlink swapped in after the
+        // checks above is replaced, never written through.
+        if let Err(e) = write_output_atomic(t, text.as_bytes()) {
             let _ = writeln!(err, "error: cannot write {}: {}", t.display(), e);
             return 2;
         }

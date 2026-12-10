@@ -3,6 +3,7 @@
 //! default methods and core-trait impl tables.
 
 use super::*;
+use super::handlers::ThrowAs;
 
 impl<'r> Lowerer<'r> {
     // -----------------------------------------------------------------------
@@ -513,23 +514,31 @@ impl<'r> Lowerer<'r> {
         }
         let plocals: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
         let witnesses: Vec<Ty> = self.t.throw_witnesses.get(&d).map(|ws| ws.iter().map(|t| self.conc(&cx, t)).collect()).unwrap_or_default();
-        let body = if witnesses.is_empty() {
+        // v1.0-rc2 (Sol task 03): the errors `main` lets escape end the
+        // program with their `Display` text on both back ends.
+        let shown: Vec<Ty> = if self.prog.entry == Some(p.fid) { self.uncaught_throw_types(&cx, &fty) } else { Vec::new() };
+        let body = if witnesses.is_empty() && shown.is_empty() {
             self.fn_body(&mut cx, f, &plocals, &params, &ret, RecTarget::Def(d), Some(d), &[])
         } else {
-            // Fable Twist C: one `Throw[t]` → `Throw[Error]` conversion
-            // handler per witness, at this function's boundary.
             let ids: Vec<NodeId> = f.params.iter().map(|p| p.id).collect();
             let ptys: Vec<IrType> = params.iter().map(|(_, t)| t.clone()).collect();
             let ret2 = ret.clone();
             let ids2 = ids.clone();
-            self.throw_boundary(&mut cx, witnesses, ids, ret.clone(), f.span, Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| {
+            let body_in = move |s: &mut Lowerer<'r>, c: &mut FnCx| {
                 let pl: Vec<LocalId> = ids2.iter().map(|id| match c.env.get(id) {
                     Some(Bind::Local(l, _)) => *l,
                     _ => LocalId(0),
                 }).collect();
                 let ps: Vec<(LocalId, IrType)> = pl.iter().copied().zip(ptys).collect();
                 s.fn_body(c, f, &pl, &ps, &ret2, RecTarget::Def(d), Some(d), &[])
-            }))
+            };
+            // Fable Twist C: one `Throw[t]` → `Throw[Error]` conversion
+            // handler per witness, at this function's boundary; around
+            // them, `main`'s `Throw[t]` → `Throw[String]` (display) ones.
+            let (ids3, ret3, span) = (ids.clone(), ret.clone(), f.span);
+            let converted: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r> =
+                Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.throw_boundary(c, witnesses, ThrowAs::Error, ids3, ret3, span, Box::new(body_in)));
+            self.throw_boundary(&mut cx, shown, ThrowAs::Text, ids, ret.clone(), f.span, converted)
         };
         let kind = if r.def(d).kind == DefKind::ImplMethod { FnKind::Method } else { FnKind::Def };
         let origin = Some(r.def(d).qualified.clone());
@@ -537,6 +546,30 @@ impl<'r> Lowerer<'r> {
         self.set_fn(p.fid, name, origin, kind, vec![], params, ret, body, &cx, span);
         self.prog.functions[p.fid.index()].fbip = fbip_of(&f.attrs);
         self.prog.functions[p.fid.index()].tco = crate::core_ir::tco_of(&f.attrs);
+    }
+
+    /// v1.0-rc2 (Sol task 03): the error types `main` (of type `fty`) may
+    /// let escape that are not already text: each `Throw[t]` of its row
+    /// with `t` other than `String`. An uncaught `Throw[String]` reaches the
+    /// top level as its text on both back ends; [`ThrowAs::Text`] boundaries
+    /// turn every other one into that.
+    fn uncaught_throw_types(&self, cx: &FnCx, fty: &Ty) -> Vec<Ty> {
+        let r = self.r;
+        let Some(label) = r.effects.iter().find(|e| e.name == "Throw" && r.modules[e.module].is_std()).map(|e| e.label.clone()) else {
+            return Vec::new();
+        };
+        let Ty::Fn(_, _, row) = self.conc(cx, fty) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Ty> = Vec::new();
+        for (l, args) in row.row_parts().0 {
+            if let (true, [t]) = (l == label, args.as_slice()) {
+                if !matches!(t, Ty::Con(TyCon::String, _) | Ty::Error) && !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn global(&mut self, d: DefId) -> GlobalId {

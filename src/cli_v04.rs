@@ -1045,7 +1045,9 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
             let mut index = String::new();
             for (m, file) in mods.iter().zip(&files) {
                 let file = file.clone();
-                if let Err(e) = std::fs::write(&file, render(m)) {
+                // DB-1: atomic sibling write, so a link swapped in after
+                // `doc_out_guard` is replaced, never written through.
+                if let Err(e) = super::write_output_atomic(&file, render(m).as_bytes()) {
                     let _ = writeln!(err, "error: cannot write {}: {}", file.display(), e);
                     return 2;
                 }

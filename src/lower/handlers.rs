@@ -6,6 +6,15 @@ use super::*;
 use super::expr::visit_stmt;
 use super::matching::ArmBody;
 
+/// What a `Throw` conversion boundary ([`Lowerer::throw_boundary`]) throws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThrowAs {
+    /// `Throw[Error]`, through `ToError` (a function declaring `Throw[Error]`).
+    Error,
+    /// `Throw[String]`, the thrown value's `Display` (`main`'s uncaught errors).
+    Text,
+}
+
 impl<'r> Lowerer<'r> {
     // -----------------------------------------------------------------------
     // Handlers
@@ -195,27 +204,44 @@ impl<'r> Lowerer<'r> {
     }
 
     /// Run `inner` under one handler per witness `t`, each converting
-    /// `Throw[t].throw(err)` to `Throw[Error].throw(to_error(err))`.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn throw_boundary(&mut self, cx: &mut FnCx, ws: Vec<Ty>, caps: Vec<NodeId>, ret: IrType, span: Span, inner: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r>) -> IrExpr {
+    /// `Throw[t].throw(err)` to `Throw[Error].throw(to_error(err))`
+    /// ([`ThrowAs::Error`]), or to `Throw[String].throw(text)` with `text`
+    /// the `Display` rendering of `err` (its `Show` without one,
+    /// [`ThrowAs::Text`]).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn throw_boundary(&mut self, cx: &mut FnCx, ws: Vec<Ty>, to: ThrowAs, caps: Vec<NodeId>, ret: IrType, span: Span, inner: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r>) -> IrExpr {
         let r = self.r;
-        let (Some(t), Some(throw), Some(tr), Some(err_tid)) = (ws.first().cloned(), self.throw_effect(), r.trait_named("ToError"), self.std_tid("Error")) else {
+        let (Some(t), Some(throw)) = (ws.first().cloned(), self.throw_effect()) else {
             return inner(self, cx);
+        };
+        // The thrown type after conversion, and (for `Error`) its `ToError`.
+        let (target, to_error) = match to {
+            ThrowAs::Error => {
+                let (Some(tr), Some(err_tid)) = (r.trait_named("ToError"), self.std_tid("Error")) else {
+                    return inner(self, cx);
+                };
+                (Ty::Con(TyCon::Adt(err_tid), vec![]), Some(tr))
+            }
+            ThrowAs::Text => (Ty::string(), None),
         };
         let rest = ws[1..].to_vec();
         let (caps2, ret2) = (caps.clone(), ret.clone());
-        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, "throw.body", &caps, vec![], ret.clone(), span, move |s, c, _, _| s.throw_boundary(c, rest, caps2, ret2, span, inner));
+        let (bf, bcaps) = self.lift(cx, FnKind::HandlerBody, "throw.body", &caps, vec![], ret.clone(), span, move |s, c, _, _| s.throw_boundary(c, rest, to, caps2, ret2, span, inner));
         let tt = self.ir(&t);
-        let err = Ty::Con(TyCon::Adt(err_tid), vec![]);
-        let err_ir = self.ir(&err);
+        let target_ir = self.ir(&target);
         let kty = IrType::Cont(vec![IrType::Erased], Box::new(ret.clone()));
         let (tt2, ret3) = (tt.clone(), ret.clone());
         let (cf, ccaps) = self.lift(cx, FnKind::HandlerClause, "throw.convert", &[], vec![(None, tt.clone()), (None, kty)], ret.clone(), span, move |s, c, ps, _| {
             let mut b = Vec::new();
-            let fty = Ty::Fn(vec![t], Box::new(err), Box::new(Ty::RowEmpty));
-            let rhs = s.method_call(c, tr, 0, &fty, vec![Atom::Local(ps[0])], vec![tt2]);
-            let e2 = s.bind_rhs(c, rhs, err_ir.clone(), &mut b);
-            let res = s.bind_rhs(c, IrRhs::Perform { effect: throw, op: 0, args: vec![e2], effect_args: vec![err_ir], target: None }, ret3, &mut b);
+            let e2 = match to_error {
+                Some(tr) => {
+                    let fty = Ty::Fn(vec![t], Box::new(target), Box::new(Ty::RowEmpty));
+                    let rhs = s.method_call(c, tr, 0, &fty, vec![Atom::Local(ps[0])], vec![tt2]);
+                    s.bind_rhs(c, rhs, target_ir.clone(), &mut b)
+                }
+                None => s.display(c, Atom::Local(ps[0]), &t, &mut b),
+            };
+            let res = s.bind_rhs(c, IrRhs::Perform { effect: throw, op: 0, args: vec![e2], effect_args: vec![target_ir], target: None }, ret3, &mut b);
             wrap(b, IrExpr::Atom(res))
         });
         let h = IrHandler {

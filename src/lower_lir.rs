@@ -1299,6 +1299,22 @@ fn is_abort_perform(mir: &Mir, e: E) -> bool {
     mir.effects.get(&l.effect).is_some_and(|d| d.ops.iter().any(|o| o.name == *op && o.abort))
 }
 
+/// v1.0-rc2 (Sol task 11): does evaluating `e` always end in an abortive
+/// `perform` (so it never completes normally)? The `perform` itself, the
+/// same under its `Mask`/`Dup` evidence, a strict operation one of whose
+/// operands never completes (the value cast of the `perform`'s result,
+/// say: operands are evaluated first), or a `let` whose bound value or body
+/// never completes.
+fn never_completes(mir: &Mir, e: E) -> bool {
+    match &mir.exprs[e.index()].op {
+        M::Perform(..) => is_abort_perform(mir, e),
+        M::Mask(_, _, b) | M::Dup(_, b) => never_completes(mir, *b),
+        M::Rt(_, args) | M::Prim(_, args) | M::Construct(_, args) => args.iter().any(|&a| never_completes(mir, a)),
+        M::Let(_, a, b) => never_completes(mir, *a) || never_completes(mir, *b),
+        _ => false,
+    }
+}
+
 /// Verify that every normally completing path in a `Tail` clause ends in `M::Resume(k, v, st)`
 /// with `k` occurring nowhere else.
 fn verify_tail_clause_shape(
@@ -1329,6 +1345,14 @@ fn verify_tail_clause_shape(
             }
             Ok(())
         }
+        // v1.0-rc2 (Sol task 11): the same under its `Mask`/`Dup` evidence
+        // or the value cast of its (never produced) result.
+        M::Mask(..) | M::Dup(..) | M::Rt(..) | M::Prim(..) | M::Construct(..) if never_completes(mir, e) => {
+            if mentions_local(mir, e, k) {
+                return Err("continuation passed to an operation".into());
+            }
+            Ok(())
+        }
         M::Let(l, a, b) => {
             if mentions_local(mir, *a, k) {
                 return Err("continuation used in non-tail let binding".into());
@@ -1336,7 +1360,7 @@ fn verify_tail_clause_shape(
             if *l == k {
                 return Err("continuation shadowed".into());
             }
-            if is_abort_perform(mir, *a) {
+            if never_completes(mir, *a) {
                 return Ok(());
             }
             verify_tail_clause_shape(mir, *b, k, expect_state)
@@ -3002,7 +3026,89 @@ impl<'a> LowerCtx<'a> {
                 break;
             }
         }
+        self.infer_zero_alloc_summaries();
         Ok(())
+    }
+
+    /// v1.0-rc2 (Sol task 04): zero-allocation summaries for functions not
+    /// marked `@fbip`, so an `@fbip(0)` function may call them (`range`, a
+    /// `for i in range(...)` loop's iterator). A function earns one when
+    /// every instruction of its finalized body is one that cannot allocate
+    /// (scalar constants, non-allocating primitives and runtime calls, value
+    /// packs, field reads, reference counting) and every call goes to a
+    /// function with a summary; greatest fixpoint, so self-recursion proves
+    /// itself. The summary is the signature's `fbip` flag, which makes
+    /// `verify_lir` re-check the body under the `@fbip(0)` rules: an
+    /// inference mistake is a verification error, never a silent pass.
+    /// Runs after tail-call merging, which compares the flag across a cycle.
+    fn infer_zero_alloc_summaries(&mut self) {
+        let mut cands: BTreeSet<Sym> = self
+            .funcs
+            .iter()
+            .filter(|(_, f)| {
+                let sig = &self.sigs[f.sig.index()];
+                !sig.fbip
+                    && sig.status == Status::NORMAL
+                    && sig.unique_params.is_empty()
+                    && !sig.params.iter().any(|v| matches!(v.rep, Rep::Evidence | Rep::Prompt))
+            })
+            .map(|(s, _)| s.clone())
+            .collect();
+        loop {
+            let drop: Vec<Sym> = cands
+                .iter()
+                .filter(|s| !self.zero_alloc_body(&self.funcs[*s], &cands))
+                .cloned()
+                .collect();
+            if drop.is_empty() {
+                break;
+            }
+            for s in drop {
+                cands.remove(&s);
+            }
+        }
+        // A fresh signature each: signatures are shared by equality (other
+        // functions, and closure types through `closure_val_for`), and a
+        // closure type marked `fbip` would demand it of every thunk.
+        for s in cands {
+            let mut sig = self.sigs[self.funcs[&s].sig.index()].clone();
+            sig.fbip = true;
+            let sid = self.alloc_sig(sig);
+            if let Some(f) = self.funcs.get_mut(&s) {
+                f.sig = sid;
+            }
+        }
+    }
+
+    /// Can no instruction of `f` allocate, given that the functions in
+    /// `summarized` (and those already `@fbip`) do not?
+    fn zero_alloc_body(&self, f: &Fun, summarized: &BTreeSet<Sym>) -> bool {
+        let callee_ok = |t: &Target| match t {
+            Target::Direct(s) => {
+                summarized.contains(s) || self.funcs.get(s).is_some_and(|g| self.sigs[g.sig.index()].fbip && self.sigs[g.sig.index()].unique_params.is_empty())
+            }
+            Target::Prim(p) => primitive(*p).is_some_and(|p| p.allocation == Allocation::None && p.sig.status == Status::NORMAL),
+            _ => false,
+        };
+        let value_layout = |k: &Layout| matches!(self.ty_env.layouts.get(k.index()).map(|d| d.kind), Some(LayoutKind::Pod | LayoutKind::Dual));
+        f.blocks.iter().all(|b| {
+            let ops_ok = b.insts.iter().all(|(_, op, _)| match op {
+                Op::Const(_) | Op::Field(..) | Op::Unbox(..) | Op::Borrow(_) | Op::Dup(_) | Op::Drop(_) => true,
+                Op::Pure(p, _) => !matches!(*p, NEW_PROMPT | ROOT_EVIDENCE) && callee_ok(&Target::Prim(*p)),
+                Op::Pack(k, _) => value_layout(k),
+                // A nullary constructor is an immortal singleton.
+                Op::AllocTag(_, _, kvs) => kvs.is_empty(),
+                Op::RtCall(rop, _) => rt_op_spec(*rop).is_some_and(|s| !s.may_allocate),
+                Op::Call(t, _) => callee_ok(t),
+                _ => false,
+            });
+            let term_ok = match &b.end.0 {
+                Term::Jump(_) | Term::Branch(..) | Term::Switch(..) | Term::Return(_) | Term::Trap(..) => true,
+                Term::TailCall(t, _) => callee_ok(t),
+                _ => false,
+            };
+            ops_ok && term_ok
+        })
     }
 
     /// Value type of a runtime-call operand (`RtTy` resolved against this program).
