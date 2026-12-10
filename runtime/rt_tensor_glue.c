@@ -3,6 +3,7 @@
  * accumulates (sums, contractions, convolutions, softmax, layernorm,
  * scatter) runs on a dense row-major f64/i64 copy with the reference
  * oracle's order and per-step rounding. */
+#pragma STDC FP_CONTRACT OFF
 #include "rt_tensor_glue.h"
 
 #include <math.h>
@@ -476,19 +477,25 @@ KtTensor *kt_tg_broadcast(KtCtx *c, KtTensor *t, KtStorage *dims) {
     return kt_tensor_view_broadcast(c, t, ond, od);
 }
 
+/* Locked v1.1-rc2 pairwise recursive summation in f64 (bit-identical to engine.rs and khlo_eval.c). */
+static double pairwise_sum_f64(const double *v, size_t n) {
+    if (n == 0u) return 0.0;
+    if (n <= 4u) {
+        double acc = v[0];
+        for (size_t k = 1u; k < n; k++) acc += v[k];
+        return acc;
+    }
+    size_t mid = n / 2u;
+    return pairwise_sum_f64(v, mid) + pairwise_sum_f64(v + mid, n - mid);
+}
+
 static double sum_seq(const double *v, size_t n, uint16_t dt, int strict) {
     if (strict) {
         double acc = n ? -0.0 : 0.0;
         for (size_t k = 0; k < n; k++) acc = dt_round(dt, acc + v[k]);
         return acc;
     }
-    if (n == 0) return 0.0;
-    if (n <= 4) {
-        double acc = v[0];
-        for (size_t k = 1; k < n; k++) acc = dt_round(dt, acc + v[k]);
-        return acc;
-    }
-    return dt_round(dt, sum_seq(v, n / 2, dt, 0) + sum_seq(v + n / 2, n - n / 2, dt, 0));
+    return dt_round(dt, pairwise_sum_f64(v, n));
 }
 
 /* sum over the axes flagged in red[] (engine sum_axes) */
@@ -992,14 +999,14 @@ static void dot_general_dense(KtCtx *c, D *a, D *b, uint32_t nb, const int64_t *
             }
             out->i[o] = acc;
         } else {
-            double acc = cn ? -0.0 : 0.0;
+            double acc = 0.0;
             for (size_t k = 0; k < cn; k++) {
                 int64_t ai = ab, bi = bb;
                 for (uint32_t q = 0; q < ncn; q++) { ai += cidx[q] * sa[lc[q]]; bi += cidx[q] * sb[rc[q]]; }
-                acc = dt_round(a->dt, acc + dt_round(a->dt, a->f[ai] * b->f[bi]));
+                acc += a->f[ai] * b->f[bi];
                 bump(ncn, cd, cidx);
             }
-            out->f[o] = acc;
+            out->f[o] = dt_round(a->dt, acc);
         }
         bump(ond, od, oidx);
     }
@@ -1093,9 +1100,6 @@ static Cfg cfg_of(KtCtx *c, KtStorage *cfg) {
     return r;
 }
 
-static double mulr(uint16_t dt, double a, double b) { return dt_round(dt, a * b); }
-static double addr(uint16_t dt, double a, double b) { return dt_round(dt, a + b); }
-
 KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
     Cfg cf = cfg_of(c, cfgs);
     const int64_t *cv = arr_i64(cfgs);
@@ -1116,7 +1120,7 @@ KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
         for (int64_t o = 0; o < co; o++)
             for (int64_t i = 0; i < ho; i++)
                 for (int64_t j = 0; j < wo; j++) {
-                    double acc = ci * kh * kw > 0 ? -0.0 : 0.0;
+                    double acc = 0.0;
                     for (int64_t cc = 0; cc < ci; cc++)
                         for (int64_t p = 0; p < kh; p++)
                             for (int64_t q = 0; q < kw; q++) {
@@ -1124,9 +1128,9 @@ KtTensor *kt_tg_conv2d(KtCtx *c, KtTensor *xt, KtTensor *wt, KtStorage *cfgs) {
                                 double xv = 0.0;
                                 if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww))
                                     xv = x.f[((b * ci + cc) * h + hh) * wd + ww];
-                                acc = addr(x.dt, acc, mulr(x.dt, xv, w.f[((o * ci + cc) * kh + p) * kw + q]));
+                                acc += xv * w.f[((o * ci + cc) * kh + p) * kw + q];
                             }
-                    y.f[k++] = acc;
+                    y.f[k++] = dt_round(x.dt, acc);
                 }
     d_free(&x);
     d_free(&w);
@@ -1153,10 +1157,11 @@ KtTensor *kt_tg_conv2d_bi(KtCtx *c, KtTensor *gt, KtTensor *wt, KtStorage *cfgs,
                                 int64_t hh, ww;
                                 if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww)) {
                                     int64_t k = ((b * ci + cc) * h + hh) * wd + ww;
-                                    x.f[k] = addr(g.dt, x.f[k], mulr(g.dt, gv, w.f[((o * ci + cc) * kh + p) * kw + q]));
+                                    x.f[k] += gv * w.f[((o * ci + cc) * kh + p) * kw + q];
                                 }
                             }
                 }
+    for (size_t idx = 0; idx < x.n; idx++) x.f[idx] = dt_round(g.dt, x.f[idx]);
     d_free(&g);
     d_free(&w);
     return d_store(c, &x);
@@ -1176,7 +1181,7 @@ KtTensor *kt_tg_conv2d_bw(KtCtx *c, KtTensor *xt, KtTensor *gt, KtStorage *cfgs,
         for (int64_t cc = 0; cc < ci; cc++)
             for (int64_t p = 0; p < kh; p++)
                 for (int64_t q = 0; q < kw; q++) {
-                    double acc = n * ho * wo > 0 ? -0.0 : 0.0;
+                    double acc = 0.0;
                     for (int64_t b = 0; b < n; b++)
                         for (int64_t i = 0; i < ho; i++)
                             for (int64_t j = 0; j < wo; j++) {
@@ -1184,9 +1189,9 @@ KtTensor *kt_tg_conv2d_bw(KtCtx *c, KtTensor *xt, KtTensor *gt, KtStorage *cfgs,
                                 double xv = 0.0;
                                 if (conv_src(i, p, cf.sh, cf.ph, h, &hh) && conv_src(j, q, cf.sw, cf.pw, wd, &ww))
                                     xv = x.f[((b * ci + cc) * h + hh) * wd + ww];
-                                acc = addr(x.dt, acc, mulr(x.dt, g.f[((b * co + o) * ho + i) * wo + j], xv));
+                                acc += g.f[((b * co + o) * ho + i) * wo + j] * xv;
                             }
-                    w.f[k++] = acc;
+                    w.f[k++] = dt_round(x.dt, acc);
                 }
     d_free(&x);
     d_free(&g);

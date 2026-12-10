@@ -317,12 +317,24 @@ static int64_t elem_read_i64(uint16_t dtype, const unsigned char *p) {
     }
 }
 
+static float rt_f64_to_f32_round_odd(double x) {
+    if (!isfinite(x)) return (float)x;
+    float t = (float)x;
+    if ((double)t == x) return t;
+    uint32_t bits;
+    memcpy(&bits, &t, sizeof bits);
+    if (fabs((double)t) > fabs(x)) bits -= 1u;
+    bits |= 1u;
+    memcpy(&t, &bits, sizeof t);
+    return t;
+}
+
 static void elem_write_f64(uint16_t dtype, unsigned char *p, double v) {
     switch (dtype) {
     case KT_DTYPE_F64: memcpy(p, &v, sizeof v); break;
     case KT_DTYPE_F32: { float f = (float)v; memcpy(p, &f, sizeof f); break; }
-    case KT_DTYPE_BF16: { uint16_t b = kt_f32_to_bf16((float)v); memcpy(p, &b, sizeof b); break; }
-    case KT_DTYPE_F16: { uint16_t h = kt_f32_to_f16((float)v); memcpy(p, &h, sizeof h); break; }
+    case KT_DTYPE_BF16: { uint16_t b = kt_f32_to_bf16(rt_f64_to_f32_round_odd(v)); memcpy(p, &b, sizeof b); break; }
+    case KT_DTYPE_F16: { uint16_t h = kt_f32_to_f16(rt_f64_to_f32_round_odd(v)); memcpy(p, &h, sizeof h); break; }
     case KT_DTYPE_I64: { int64_t i = (int64_t)v; memcpy(p, &i, sizeof i); break; }
     case KT_DTYPE_I32: { int32_t i = (int32_t)v; memcpy(p, &i, sizeof i); break; }
     case KT_DTYPE_BOOL: p[0] = (v != 0.0) ? 1u : 0u; break;
@@ -1741,25 +1753,25 @@ static void matmul_2d_raw(KtCtx *c, uint16_t dtype, size_t M, size_t K, size_t N
         size_t mk = checked_mul_sz(c, M, K);
         size_t kn = checked_mul_sz(c, K, N);
         size_t mn = checked_mul_sz(c, M, N);
-        KtStorage *sa = kt_storage_new_tensor(c, KT_DTYPE_F32, NULL, checked_mul_sz(c, mk, sizeof(float)));
-        KtStorage *sb = kt_storage_new_tensor(c, KT_DTYPE_F32, NULL, checked_mul_sz(c, kn, sizeof(float)));
-        KtStorage *sc = kt_storage_new_tensor(c, KT_DTYPE_F32, NULL, checked_mul_sz(c, mn, sizeof(float)));
-        float *fa = (float *)sa->data;
-        float *fb = (float *)sb->data;
-        float *fc = (float *)sc->data;
+        KtStorage *sa = kt_storage_new_tensor(c, KT_DTYPE_F64, NULL, checked_mul_sz(c, mk, sizeof(double)));
+        KtStorage *sb = kt_storage_new_tensor(c, KT_DTYPE_F64, NULL, checked_mul_sz(c, kn, sizeof(double)));
+        KtStorage *sc = kt_storage_new_tensor(c, KT_DTYPE_F64, NULL, checked_mul_sz(c, mn, sizeof(double)));
+        double *da = (double *)sa->data;
+        double *db = (double *)sb->data;
+        double *dc = (double *)sc->data;
         const uint16_t *ua = (const uint16_t *)pa;
         const uint16_t *ub = (const uint16_t *)pb;
         uint16_t *uc = (uint16_t *)pc;
         if (dtype == KT_DTYPE_BF16) {
-            for (size_t i = 0; i < mk; i++) fa[i] = kt_bf16_to_f32(ua[i]);
-            for (size_t i = 0; i < kn; i++) fb[i] = kt_bf16_to_f32(ub[i]);
-            gemm_dispatch_f32(0, 0, M, N, K, fa, K, fb, N, 0.0f, fc, N);
-            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_bf16(fc[i]);
+            for (size_t i = 0; i < mk; i++) da[i] = (double)kt_bf16_to_f32(ua[i]);
+            for (size_t i = 0; i < kn; i++) db[i] = (double)kt_bf16_to_f32(ub[i]);
+            gemm_dispatch_f64(0, 0, M, N, K, da, K, db, N, 0.0, dc, N);
+            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_bf16(rt_f64_to_f32_round_odd(dc[i]));
         } else {
-            for (size_t i = 0; i < mk; i++) fa[i] = kt_f16_to_f32(ua[i]);
-            for (size_t i = 0; i < kn; i++) fb[i] = kt_f16_to_f32(ub[i]);
-            gemm_dispatch_f32(0, 0, M, N, K, fa, K, fb, N, 0.0f, fc, N);
-            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_f16(fc[i]);
+            for (size_t i = 0; i < mk; i++) da[i] = (double)kt_f16_to_f32(ua[i]);
+            for (size_t i = 0; i < kn; i++) db[i] = (double)kt_f16_to_f32(ub[i]);
+            gemm_dispatch_f64(0, 0, M, N, K, da, K, db, N, 0.0, dc, N);
+            for (size_t i = 0; i < mn; i++) uc[i] = kt_f32_to_f16(rt_f64_to_f32_round_odd(dc[i]));
         }
         kt_drop(c, &sc->h);
         kt_drop(c, &sb->h);
@@ -1941,12 +1953,12 @@ KtTensor *kt_tensor_dot(KtCtx *c, const KtTensor *a, const KtTensor *b) {
         }
         memcpy(dst, &acc, sizeof acc);
     } else if (dtype == KT_DTYPE_F32 || dtype == KT_DTYPE_BF16 || dtype == KT_DTYPE_F16) {
-        float acc = 0.0f;
+        double acc = 0.0;
         for (int64_t i = 0; i < n; i++) {
-            acc += elem_read_f32(dtype, ba + (ptrdiff_t)i * sa) *
-                   elem_read_f32(dtype, bb + (ptrdiff_t)i * sb);
+            acc += elem_read_f64(dtype, ba + (ptrdiff_t)i * sa) *
+                   elem_read_f64(dtype, bb + (ptrdiff_t)i * sb);
         }
-        elem_write_f32(dtype, dst, acc);
+        elem_write_f64(dtype, dst, acc);
     } else if (dtype == KT_DTYPE_I64) {
         int64_t acc = 0;
         for (int64_t i = 0; i < n; i++) {

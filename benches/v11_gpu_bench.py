@@ -296,7 +296,8 @@ def gen_metal_matmul_ker(
     cast: str,
     warmups: int,
     runs: int,
-    inner_reps: int,
+    rep_lo: int,
+    rep_hi: int,
     e2e_warmups: int,
     e2e_runs: int,
     e2e_inner: int,
@@ -363,15 +364,22 @@ fn run_bench() -> Unit ! {{Console, Clock, DeviceOpen, Throw[DeviceError]}} {{
     }}
     device::sync(gpu)
 
-    // Timed resident trials
+    // Timed resident trials using differencing (rep_hi - rep_lo >= 100 ms total wall time
+    // to eliminate integer-ms clock quantization and constant sync overhead)
     for _t in range(0, {runs}) {{
       let t0 = now_ms()
-      for _r in range(0, {inner_reps}) {{
+      for _r in range(0, {rep_lo}) {{
         c = k(device::donate(c), da, db)
       }}
       device::sync(gpu)
       let t1 = now_ms()
-      println("SAMPLE kind=resident inner={inner_reps} elapsed_ms={{t1 - t0}}")
+      let t2 = now_ms()
+      for _r in range(0, {rep_hi}) {{
+        c = k(device::donate(c), da, db)
+      }}
+      device::sync(gpu)
+      let t3 = now_ms()
+      println("SAMPLE kind=resident_diff rep_lo={rep_lo} rep_hi={rep_hi} dt_lo_ms={{t1 - t0}} dt_hi_ms={{t3 - t2}}")
     }}
 
     let c_host = device::to_host(gpu, c)
@@ -894,6 +902,8 @@ def build_ker_binary(
 
 
 def check_close(label: str, a: float, b: float, tol: float, ref_scale: float = 1.0) -> None:
+    if not (math.isfinite(a) and math.isfinite(b)):
+        raise RuntimeError(f"non-finite checksum ({label}): a={a!r} b={b!r}")
     diff = abs(a - b)
     scale = max(abs(a), abs(b), abs(ref_scale), 1.0)
     if diff > tol * scale:
@@ -988,19 +998,20 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
 
         # 1. Square matmul suite: N x {F32, F16} + F64 (n/a on Metal)
         for n in sizes:
-            # Inner reps ensure integer now_ms() resolves sub-ms kernels accurately
+            # High-precision rep counts: GPU uses differencing (rep_hi - rep_lo) targeting >= 100 ms
+            # total batch delta so integer now_ms() quantization error stays < 1% across every size!
             if n <= 128:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 120, 400, 1, 5, 20
+                inner_cpu, e2e_w, e2e_r, e2e_in = 400, 1, 5, 40
             elif n <= 256:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 60, 120, 1, 5, 10
+                inner_cpu, e2e_w, e2e_r, e2e_in = 120, 1, 5, 20
             elif n <= 512:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 30, 30, 2, 15, 4
+                inner_cpu, e2e_w, e2e_r, e2e_in = 30, 2, 11, 10
             elif n <= 1024:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 10, 6, 2, 10, 2
+                inner_cpu, e2e_w, e2e_r, e2e_in = 6, 2, 9, 4
             elif n <= 2048:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 3, 2, 1, 8, 1
+                inner_cpu, e2e_w, e2e_r, e2e_in = 2, 1, 7, 2
             else:
-                inner_gpu, inner_cpu, e2e_w, e2e_r, e2e_in = 1, 1, 1, 5, 1
+                inner_cpu, e2e_w, e2e_r, e2e_in = 1, 1, 5, 1
 
             for dtype, cast, tol in [
                 ("F32", "cast_f32", 1e-3),
@@ -1100,13 +1111,29 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     continue
 
+                # Select (rep_lo, rep_hi, gpu_runs) per (N, dtype) so each trial's
+                # (dt_hi - dt_lo) >= 100 ms (< 1% ms-clock quantization) within 30 s watchdog.
+                if n <= 128:
+                    rep_lo, rep_hi, gpu_runs = (100, 3600, min(runs, 5))
+                elif n <= 256:
+                    rep_lo, rep_hi, gpu_runs = (100, 3100, min(runs, 5))
+                elif n <= 512:
+                    rep_lo, rep_hi, gpu_runs = (200, 2200, 15) if dtype == "F16" else (150, 1650, 15)
+                elif n <= 1024:
+                    rep_lo, rep_hi, gpu_runs = (200, 1800, 15) if dtype == "F16" else (80, 580, 15)
+                elif n <= 2048:
+                    rep_lo, rep_hi, gpu_runs = (50, 350, 11) if dtype == "F16" else (20, 120, 11)
+                else:
+                    rep_lo, rep_hi, gpu_runs = (20, 120, 9) if dtype == "F16" else (5, 25, 9)
+                inner_gpu = rep_hi - rep_lo
+
                 # Metal GPU binary
                 gpu_dir = tmp / f"gpu_mm_{dtype}_{n}"
                 gpu_dir.mkdir()
                 (gpu_dir / "ker.caps").write_text(caps_text, encoding="utf-8")
                 gpu_src = gpu_dir / "gpu_mm.ker"
                 gpu_src.write_text(
-                    gen_metal_matmul_ker(n, ker_dtype, cast, warmups, runs, inner_gpu, e2e_w, e2e_r, e2e_in),
+                    gen_metal_matmul_ker(n, ker_dtype, cast, warmups, gpu_runs, rep_lo, rep_hi, e2e_w, e2e_r, e2e_in),
                     encoding="utf-8",
                 )
                 gpu_bin = gpu_dir / "gpu_mm_bin"
@@ -1119,11 +1146,18 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                 cold_row = parse_kv_lines(gpu_res["stdout"], "COLD ")[0]
-                res_samples = [
-                    float(r["elapsed_ms"]) / float(r["inner"])
-                    for r in parse_kv_lines(gpu_res["stdout"], "SAMPLE ")
-                    if r.get("kind") == "resident"
+                diff_rows = [
+                    r for r in parse_kv_lines(gpu_res["stdout"], "SAMPLE ")
+                    if r.get("kind") == "resident_diff"
                 ]
+                res_delta_ms = [float(r["dt_hi_ms"]) - float(r["dt_lo_ms"]) for r in diff_rows]
+                res_samples = [
+                    (float(r["dt_hi_ms"]) - float(r["dt_lo_ms"])) / float(int(r["rep_hi"]) - int(r["rep_lo"]))
+                    for r in diff_rows
+                    if (float(r["dt_hi_ms"]) - float(r["dt_lo_ms"])) > 0.0
+                ]
+                if not res_samples:
+                    raise RuntimeError(f"Metal GPU {dtype} N={n}: zero positive differenced timing samples: {diff_rows}")
                 e2e_samples = [
                     float(r["elapsed_ms"]) / float(r["inner"])
                     for r in parse_kv_lines(gpu_res["stdout"], "SAMPLE ")
@@ -1154,6 +1188,9 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
                     "metal_resident_gflops": gflops_matmul(n, res_ms),
                     "metal_resident_runs": len(res_samples),
                     "metal_resident_inner": inner_gpu,
+                    "metal_resident_rep_lo": rep_lo,
+                    "metal_resident_rep_hi": rep_hi,
+                    "metal_resident_batch_delta_ms": statistics.median(res_delta_ms),
                     "metal_e2e_ms": e2e_ms,
                     "metal_e2e_runs": len(e2e_samples),
                     "metal_cold_compile_ms": cold_ms,
@@ -1258,6 +1295,8 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
             "speedup_vs_cpu": (cpu_mlp_ms / gpu_mlp_ms) if gpu_mlp_ms > 0 else None,
             "loss0": float(mlp_gpu_row["loss0"]),
             "loss_end": float(mlp_gpu_row["loss_end"]),
+            "cpu_loss0": float(mlp_cpu_row["loss0"]),
+            "cpu_loss_end": float(mlp_cpu_row["loss_end"]),
             "verified": True,
         }
         print(
@@ -1325,9 +1364,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| Backend | Total Time | Per Step | Cold Compile + Warmup | Device Donations | `device_live_bytes` | `live_bytes` | Loss (`step 0 -> end`) | Speedup vs CPU |",
         "|:---|---:|---:|---:|---:|---:|---:|:---|---:|",
         f"| Ker Metal GPU | {mlp['metal_elapsed_ms']:.1f} ms | {mlp['metal_ms_per_step']:.2f} ms | {mlp['metal_cold_ms']:.0f} ms | {mlp['metal_device_donations']} | {mlp['metal_device_live_bytes']} | {mlp['metal_live_bytes']} | `{mlp['loss0']:.6f} -> {mlp['loss_end']:.6f}` | {sp_mlp} |",
-        f"| Ker CPU `accelerate` | {mlp['cpu_accelerate_elapsed_ms']:.1f} ms | {mlp['cpu_accelerate_ms_per_step']:.2f} ms | — | — | — | 0 | `{mlp['loss0']:.6f} -> {mlp['loss_end']:.6f}` | 1.00x |",
+        f"| Ker CPU `accelerate` | {mlp['cpu_accelerate_elapsed_ms']:.1f} ms | {mlp['cpu_accelerate_ms_per_step']:.2f} ms | — | — | — | 0 | `{mlp['cpu_loss0']:.6f} -> {mlp['cpu_loss_end']:.6f}` | 1.00x |",
         "",
-        "*Note: Every row is published verbatim, including small matrix sizes where Metal command-buffer launch overhead exceeds CPU AMX/BLAS. Both NumPy `float16` matmul and Ker CPU `F16` matmul (which accumulates in `f64` via generic `dot_general`) are non-BLAS and labeled accordingly.*",
+        "*Notes:*",
+        "1. *Every row is published verbatim, including small matrix sizes where Metal command-buffer dispatch overhead exceeds CPU AMX/BLAS. Resident GPU timings use differencing of two larger repetition batches (`rep_hi - rep_lo`, targeting >= 100 ms batch delta per trial) so integer-millisecond clock quantization stays below 1%.*",
+        "2. *Accumulation semantics: Ker CPU `F16` matmul is non-BLAS generic `dot_general` using Ker's locked `f64` round-once accumulation rule (bit-identical to the reference oracle), whereas Metal `F16` GEMM executes on Apple Silicon GPU tensor/matrix hardware with `f32` accumulation (verified at open time by both `4096x1.0` dot and `4096x0.1` reduction probes). NumPy `float16` matmul is non-BLAS and accumulates in `f16`.*",
+        "3. *MLP CPU effective throughput: the 20-step `ad::value_and_grad` MLP CPU baseline exhibits lower effective GFLOP/s than raw isolated single-GEMM Accelerate in section 1/9a because each step executes the full forward+backward AD graph (ReLU/mask, broadcast biases, elementwise scaling/loss, SGD updates, and intermediate host tensor allocations) around the GEMM calls, whereas Metal compiles the entire step into one fused MPSGraph executable with donated ping-pong device buffers.*",
         "",
     ])
     return "\n".join(lines)
@@ -1336,7 +1378,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ker v1.1 GPU vs CPU Benchmark Harness")
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--smoke", action="store_true", help="Run fast smoke suite (default)")
+    group.add_argument("--smoke", "--quick", action="store_true", help="Run fast smoke/quick suite (default)")
     group.add_argument("--full", action="store_true", help="Run full benchmark suite (N=512..4096, MLP B=256 D=1024)")
     parser.add_argument("--ker", default=None, help="Path to ker binary")
     parser.add_argument("--out", default=None, help="Optional Markdown output path")

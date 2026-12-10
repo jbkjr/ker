@@ -991,7 +991,23 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         return KT_DEV_ERR_PLUGIN;
     }
 
-    /* Stream SHA-256 directly from the held open fd */
+    /* Stream SHA-256 directly from the held open fd (and buffer bytes when dlopen is requested
+     * so we load ONLY a private 0700 verified copy — zero TOCTOU window!). */
+    const size_t max_plugin_bytes = (size_t)256u * 1024u * 1024u;
+    uint8_t *img = NULL;
+    size_t img_len = 0u, img_cap = 0u;
+    if (sym_name) {
+        size_t init_cap = (st_file.st_size > 0 && (uint64_t)st_file.st_size <= max_plugin_bytes)
+                          ? (size_t)st_file.st_size : 65536u;
+        img = (uint8_t *)malloc(init_cap ? init_cap : 1u);
+        if (!img) {
+            close(file_fd);
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_OOM: cannot buffer plugin image");
+            return KT_DEV_ERR_OOM;
+        }
+        img_cap = init_cap;
+    }
+
     KtSha256 sha;
     sha256_init(&sha);
     uint8_t rbuf[8192];
@@ -999,62 +1015,138 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         ssize_t n = read(file_fd, rbuf, sizeof rbuf);
         if (n < 0) {
             if (errno == EINTR) continue;
+            free(img);
             close(file_fd);
             snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: failed reading plugin bytes");
             return KT_DEV_ERR_UNAVAILABLE;
         }
         if (n == 0) break;
-        sha256_update(&sha, rbuf, (size_t)n);
+        size_t nu = (size_t)n;
+        sha256_update(&sha, rbuf, nu);
+        if (sym_name) {
+            if (nu > max_plugin_bytes - img_len) {
+                free(img);
+                close(file_fd);
+                snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: plugin image exceeds 256 MiB limit");
+                return KT_DEV_ERR_PLUGIN;
+            }
+            if (img_len + nu > img_cap) {
+                size_t new_cap = img_cap ? img_cap * 2u : 65536u;
+                while (new_cap < img_len + nu) new_cap = (new_cap <= max_plugin_bytes / 2u) ? (new_cap * 2u) : max_plugin_bytes;
+                uint8_t *ni = (uint8_t *)realloc(img, new_cap);
+                if (!ni) {
+                    free(img);
+                    close(file_fd);
+                    snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_OOM: cannot grow plugin image buffer");
+                    return KT_DEV_ERR_OOM;
+                }
+                img = ni;
+                img_cap = new_cap;
+            }
+            memcpy(img + img_len, rbuf, nu);
+            img_len += nu;
+        }
     }
+    close(file_fd);
+
     char actual_hex[65];
     sha256_final_hex(&sha, actual_hex);
 
     if (!ct_hex_eq(actual_hex, expected_sha256)) {
-        close(file_fd);
+        free(img);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_DIGEST_MISMATCH: expected %s got %s",
                  expected_sha256, actual_hex);
         return KT_DEV_ERR_PLUGIN;
     }
 
     if (!sym_name) {
-        close(file_fd);
+        free(img);
         return KT_DEV_ERR_OK;
     }
 
-    /* Verified in-place dlopen; NEVER call dlclose! */
-    void *handle = dlopen(canon, RTLD_NOW | RTLD_LOCAL);
+    /* Write verified bytes into a fresh private 0700 directory (mkdtemp) with O_CREAT|O_EXCL|O_NOFOLLOW
+     * and mode 0500 (via fchmod syscall), dlopen THAT private copy, then unlink + rmdir immediately.
+     * Any concurrent replacement of the original path can NEVER execute untrusted constructors! */
+    char tmp_dir[PATH_MAX];
+#if defined(__APPLE__)
+    snprintf(tmp_dir, sizeof tmp_dir, "/private/tmp/ker_plug_XXXXXX");
+#else
+    snprintf(tmp_dir, sizeof tmp_dir, "/tmp/ker_plug_XXXXXX");
+#endif
+    if (!mkdtemp(tmp_dir)) {
+        int saved = errno;
+        free(img);
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: mkdtemp failed (errno=%d)", saved);
+        return KT_DEV_ERR_UNAVAILABLE;
+    }
+    char tmp_file[PATH_MAX];
+#if defined(__APPLE__)
+    int tw = snprintf(tmp_file, sizeof tmp_file, "%s/plugin.dylib", tmp_dir);
+#else
+    int tw = snprintf(tmp_file, sizeof tmp_file, "%s/plugin.so", tmp_dir);
+#endif
+    if (tw <= 0 || (size_t)tw >= sizeof tmp_file) {
+        (void)rmdir(tmp_dir);
+        free(img);
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: private temp path too long");
+        return KT_DEV_ERR_PLUGIN;
+    }
+    int tmp_fd = open(tmp_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tmp_fd < 0) {
+        int saved = errno;
+        (void)rmdir(tmp_dir);
+        free(img);
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: cannot create private plugin copy (errno=%d)", saved);
+        return KT_DEV_ERR_UNAVAILABLE;
+    }
+    size_t written = 0u;
+    while (written < img_len) {
+        ssize_t w = write(tmp_fd, img + written, img_len - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(tmp_fd);
+            (void)unlink(tmp_file);
+            (void)rmdir(tmp_dir);
+            free(img);
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: failed writing private plugin copy (errno=%d)", saved);
+            return KT_DEV_ERR_UNAVAILABLE;
+        }
+        written += (size_t)w;
+    }
+    free(img);
+    img = NULL;
+
+    if (fchmod(tmp_fd, 0500) != 0) {
+        int saved = errno;
+        close(tmp_fd);
+        (void)unlink(tmp_file);
+        (void)rmdir(tmp_dir);
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: fchmod(0500) failed (errno=%d)", saved);
+        return KT_DEV_ERR_UNAVAILABLE;
+    }
+    close(tmp_fd);
+
+    /* dlopen the private verified copy; NEVER call dlclose! */
+    void *handle = dlopen(tmp_file, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         const char *dle = dlerror();
-        close(file_fd);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: dlopen failed: %s", dle ? dle : "unknown");
+        (void)unlink(tmp_file);
+        (void)rmdir(tmp_dir);
         return KT_DEV_ERR_PLUGIN;
     }
     void *sym = dlsym(handle, sym_name);
     if (!sym) {
         const char *dle = dlerror();
-        close(file_fd);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: missing symbol '%s': %s", sym_name, dle ? dle : "not found");
+        (void)unlink(tmp_file);
+        (void)rmdir(tmp_dir);
         return KT_DEV_ERR_PLUGIN;
     }
+    (void)unlink(tmp_file);
+    (void)rmdir(tmp_dir);
 
-    /* Verify via dladdr + stat that loaded image (st_dev, st_ino) == fstat(file_fd) */
-    Dl_info dli;
-    memset(&dli, 0, sizeof dli);
-    if (!dladdr(sym, &dli) || !dli.dli_fname) {
-        close(file_fd);
-        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_TOCTOU: dladdr could not verify loaded image");
-        return KT_DEV_ERR_PLUGIN;
-    }
-    struct stat st_loaded;
-    if (stat(dli.dli_fname, &st_loaded) != 0 ||
-        st_loaded.st_dev != st_file.st_dev ||
-        st_loaded.st_ino != st_file.st_ino) {
-        close(file_fd);
-        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_TOCTOU: loaded image dev/ino mismatch");
-        return KT_DEV_ERR_PLUGIN;
-    }
-
-    close(file_fd);
     if (out_sym) *out_sym = sym;
     return KT_DEV_ERR_OK;
 }
@@ -1087,6 +1179,19 @@ static const char CANARY_F16_DOT_MLIR[] =
     "  func.func @main(%arg0: tensor<1x4096xf16>, %arg1: tensor<4096x1xf16>) -> (tensor<1x1xf16>) {\n"
     "    %v0 = \"stablehlo.dot_general\"(%arg0, %arg1) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<1x4096xf16>, tensor<4096x1xf16>) -> tensor<1x1xf16>\n"
     "    return %v0 : tensor<1x1xf16>\n"
+    "  }\n"
+    "}\n";
+
+static const char CANARY_F16_REDUCE_MLIR[] =
+    "module @ker_f16_reduce_probe {\n"
+    "  func.func @main(%arg0: tensor<4096xf16>) -> (tensor<f16>) {\n"
+    "    %v0 = stablehlo.constant dense<0.0e0> : tensor<f16>\n"
+    "    %v1 = \"stablehlo.reduce\"(%arg0, %v0) ({\n"
+    "    ^bb0(%a: tensor<f16>, %b: tensor<f16>):\n"
+    "      %c = stablehlo.add %a, %b : tensor<f16>\n"
+    "      stablehlo.return %c : tensor<f16>\n"
+    "    }) {dimensions = array<i64: 0>} : (tensor<4096xf16>, tensor<f16>) -> tensor<f16>\n"
+    "    return %v1 : tensor<f16>\n"
     "  }\n"
     "}\n";
 
@@ -1254,6 +1359,65 @@ static int32_t run_f16_acc_probe(const KerAccelV1 *vt, KaDevice *dev, char *err_
     vt->buf_release(dev, ba);
     vt->buf_release(dev, bb);
     vt->prog_release(dev, prog);
+    if (res != KT_DEV_ERR_OK) return res;
+
+    /* Probe 2: 4096 * f16(0.1) reduce_sum -> F32/F64-accumulated 409.5 (rejects F16-accumulated 409.75!) */
+    KaCompileOpts rcopts;
+    memset(&rcopts, 0, sizeof rcopts);
+    rcopts.struct_size  = (uint32_t)sizeof rcopts;
+    rcopts.n_inputs     = 1u;
+    rcopts.n_outputs    = 1u;
+    rcopts.guard_output = KER_ACCEL_NO_GUARD;
+
+    KaProgram *rprog = NULL;
+    perr[0] = '\0';
+    st = vt->prog_compile(dev, CANARY_F16_REDUCE_MLIR, sizeof(CANARY_F16_REDUCE_MLIR) - 1u,
+                          &rcopts, &rprog, perr, sizeof perr);
+    if (st != KA_OK || !rprog) {
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 reduce probe compile failed: %s", perr);
+        return KT_DEV_ERR_PLUGIN;
+    }
+
+    uint16_t tenths[4096];
+    uint16_t tenth_h = khlo_f64_to_f16(0.1);
+    for (int i = 0; i < 4096; i++) tenths[i] = tenth_h;
+
+    KaTensorDesc dr;
+    memset(&dr, 0, sizeof dr);
+    dr.struct_size = (uint32_t)sizeof dr;
+    dr.dtype = KA_DTYPE_F16; dr.rank = 1u; dr.dims[0] = 4096;
+
+    KaBuffer *br = NULL;
+    if (vt->buf_upload(dev, &dr, tenths, sizeof tenths, &br) != KA_OK || !br) {
+        if (br) vt->buf_release(dev, br);
+        vt->prog_release(dev, rprog);
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 reduce probe upload failed");
+        return KT_DEV_ERR_PLUGIN;
+    }
+
+    KaBuffer *rins[1] = { br };
+    uint8_t rdon[1] = { 0u };
+    KaBuffer *rout = NULL;
+    KaFence *rfence = NULL;
+    perr[0] = '\0';
+    st = vt->execute(dev, rprog, rins, rdon, 1u, &rout, 1u, &rfence, perr, sizeof perr);
+    if (st != KA_OK || !rout || !rfence) {
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 reduce probe execute failed: %s", perr);
+        res = KT_DEV_ERR_PLUGIN;
+    } else {
+        int32_t wst = vt->fence_wait(dev, rfence, KT_DEV_DEFAULT_TIMEOUT_NS);
+        vt->fence_release(dev, rfence);
+        uint16_t res_h = 0u;
+        int32_t dst = (wst == KA_OK) ? vt->buf_download(dev, rout, &res_h, sizeof res_h) : KA_E_PROTOCOL;
+        float val = khlo_f16_to_f32(res_h);
+        if (wst != KA_OK || dst != KA_OK || fabsf(val - 409.5f) > 0.125f) {
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 reduce probe expected 409.5, got %.4f", (double)val);
+            res = KT_DEV_ERR_PLUGIN;
+        }
+    }
+    if (rout) vt->buf_release(dev, rout);
+    vt->buf_release(dev, br);
+    vt->prog_release(dev, rprog);
     return res;
 }
 
@@ -1267,16 +1431,46 @@ typedef struct KtDevFence {
     int             waited;
 } KtDevFence;
 
+/* Refcounted atomic external-pin token shared between KtDeviceTensor and zero-copy
+ * DLPack exports so deleters running on any thread (even after kt_device_close / kt_ctx_free)
+ * safely decrement pins and never UAF KtDeviceTensor! */
+typedef struct KtPinToken {
+    _Atomic int64_t rc;
+    _Atomic int32_t pins;
+} KtPinToken;
+
+static KtPinToken *pin_token_new(void) {
+    KtPinToken *t = (KtPinToken *)malloc(sizeof *t);
+    if (!t) return NULL;
+    atomic_init(&t->rc, 1);
+    atomic_init(&t->pins, 0);
+    return t;
+}
+
+static void pin_token_retain(KtPinToken *t) {
+    if (t) atomic_fetch_add_explicit(&t->rc, 1, memory_order_relaxed);
+}
+
+static void pin_token_release(KtPinToken *t) {
+    if (t && atomic_fetch_sub_explicit(&t->rc, 1, memory_order_acq_rel) == 1) {
+        free(t);
+    }
+}
+
+typedef struct KtDeviceCtxState KtDeviceCtxState;
+
 struct KtDeviceTensor {
-    _Atomic int64_t  rc;
-    _Atomic int32_t  external_pins;
-    KtDeviceSession *session;
-    KaBuffer        *buf;
-    KtDevFence      *fence;
-    KaTensorDesc     desc;
-    uint64_t         nbytes;
-    KtDeviceTensor  *prev;
-    KtDeviceTensor  *next;
+    _Atomic int64_t   rc;
+    KtPinToken       *pin_token;
+    KtDeviceSession  *session;
+    KtDeviceCtxState *owner_state;
+    int               in_detached_list;
+    KaBuffer         *buf;
+    KtDevFence       *fence;
+    KaTensorDesc      desc;
+    uint64_t          nbytes;
+    KtDeviceTensor   *prev;
+    KtDeviceTensor   *next;
 };
 
 struct KtDeviceProgram {
@@ -1290,6 +1484,8 @@ struct KtDeviceProgram {
     uint32_t         has_guard;
     uint32_t         n_aliases;
     KaAliasPair     *aliases;
+    uint32_t         n_expected_outputs;
+    KhloType        *expected_outputs;
     KtDeviceProgram *prev;
     KtDeviceProgram *next;
 };
@@ -1308,12 +1504,13 @@ struct KtDeviceSession {
     KtDeviceSession *next;
 };
 
-typedef struct KtDeviceCtxState {
+struct KtDeviceCtxState {
     const KtDevicePin *pins;
     size_t             npins;
     KtDeviceSession   *sessions;
+    KtDeviceTensor    *detached_tensors; /* tensors whose session closed while host handles may still drop */
     KaStats            closed_stats; /* cumulative counters from closed/aborted sessions + host misses */
-} KtDeviceCtxState;
+};
 
 /* Global quarantine list for hung drivers that timed out on device_abort so
  * they are never UAF'd and never reported as unreferenced leaks by ASan. */
@@ -1389,7 +1586,9 @@ static void session_teardown(KtDeviceCtxState *st, KtDeviceSession *s, int is_ab
     }
     session_unlink_from_ctx(st, s);
 
-    /* Tear down any remaining host tensor wrappers on this session */
+    /* Detach remaining host tensor wrappers: release device buffer & fence immediately,
+     * but keep the lightweight KtDeviceTensor shell on st->detached_tensors so any
+     * Perceus KtDevBox that outlives kt_device_close can call kt_dev_tensor_drop safely! */
     while (s->tensors) {
         KtDeviceTensor *dt = s->tensors;
         s->tensors = dt->next;
@@ -1401,7 +1600,11 @@ static void session_teardown(KtDeviceCtxState *st, KtDeviceSession *s, int is_ab
             dt->buf = NULL;
         }
         dt->session = NULL;
-        free(dt);
+        dt->owner_state = st;
+        dt->in_detached_list = 1;
+        dt->next = st->detached_tensors;
+        if (st->detached_tensors) st->detached_tensors->prev = dt;
+        st->detached_tensors = dt;
     }
 
     /* Tear down any remaining compiled programs on this session */
@@ -1410,6 +1613,7 @@ static void session_teardown(KtDeviceCtxState *st, KtDeviceSession *s, int is_ab
         s->programs = p->next;
         p->prev = p->next = NULL;
         if (p->prog && s->dev) s->vt.prog_release(s->dev, p->prog);
+        free(p->expected_outputs);
         free(p->aliases);
         free(p);
     }
@@ -1631,25 +1835,56 @@ int32_t kt_device_compile(KtCtx *c, KtDeviceSession *dev, const KtKernelSpec *sp
         }
     }
 
+    /* Strictly parse & validate canonical MLIR before passing to any plugin,
+     * rejecting decoy/duplicate attributes and recording expected output types. */
+    uint32_t n_raw_outputs = spec->n_user_outputs + (spec->has_guard ? 1u : 0u);
+    KhloModule *parsed_mod = NULL;
+    char err_buf[512] = {0};
+    if (khlo_parse_module(spec->mlir_utf8, (size_t)spec->mlir_len, &parsed_mod, err_buf, sizeof err_buf) != 0) {
+        return fail_dev(c, KT_DEV_ERR_PLUGIN, err_buf[0] ? err_buf : "invalid canonical StableHLO MLIR", out_err_msg);
+    }
+    if (parsed_mod->entry.n_args != spec->n_inputs || parsed_mod->entry.n_rets != n_raw_outputs) {
+        khlo_module_free(parsed_mod);
+        return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_compile: MLIR input/output arity mismatch", out_err_msg);
+    }
+    if (spec->has_guard) {
+        const KhloType *gt = &parsed_mod->values[parsed_mod->entry.ret_ids[spec->n_user_outputs]];
+        if (gt->dtype != KA_DTYPE_BOOL || gt->rank != 0u) {
+            khlo_module_free(parsed_mod);
+            return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_compile: guard return must be scalar tensor<i1>", out_err_msg);
+        }
+    }
+    KhloType *expected_outputs = n_raw_outputs ? (KhloType *)calloc(n_raw_outputs, sizeof *expected_outputs) : NULL;
+    if (n_raw_outputs && !expected_outputs) {
+        khlo_module_free(parsed_mod);
+        return fail_dev(c, KT_DEV_ERR_OOM, "kt_device_compile: expected outputs oom", out_err_msg);
+    }
+    for (uint32_t i = 0; i < n_raw_outputs; i++) {
+        expected_outputs[i] = parsed_mod->values[parsed_mod->entry.ret_ids[i]];
+    }
+    khlo_module_free(parsed_mod);
+
     KaCompileOpts copts;
     memset(&copts, 0, sizeof copts);
     copts.struct_size  = (uint32_t)sizeof copts;
     copts.n_inputs     = spec->n_inputs;
-    copts.n_outputs    = spec->n_user_outputs + (spec->has_guard ? 1u : 0u);
+    copts.n_outputs    = n_raw_outputs;
     copts.guard_output = spec->has_guard ? spec->n_user_outputs : KER_ACCEL_NO_GUARD;
     copts.n_aliases    = spec->n_aliases;
     copts.aliases      = spec->aliases;
 
     KaProgram *raw_prog = NULL;
-    char err_buf[512] = {0};
+    err_buf[0] = '\0';
     int32_t st = dev->vt.prog_compile(dev->dev, spec->mlir_utf8, spec->mlir_len,
                                       &copts, &raw_prog, err_buf, sizeof err_buf);
     if (st != KA_OK || !raw_prog) {
+        free(expected_outputs);
         return fail_dev(c, ka_to_dev_err(st), err_buf[0] ? err_buf : "prog_compile failed", out_err_msg);
     }
 
     KtDeviceProgram *dp = (KtDeviceProgram *)calloc(1u, sizeof *dp);
     if (!dp) {
+        free(expected_outputs);
         dev->vt.prog_release(dev->dev, raw_prog);
         return fail_dev(c, KT_DEV_ERR_OOM, "kt_device_compile: oom", out_err_msg);
     }
@@ -1662,9 +1897,12 @@ int32_t kt_device_compile(KtCtx *c, KtDeviceSession *dev, const KtKernelSpec *sp
     dp->n_user_outputs = spec->n_user_outputs;
     dp->has_guard = spec->has_guard ? 1u : 0u;
     dp->n_aliases = spec->n_aliases;
+    dp->n_expected_outputs = n_raw_outputs;
+    dp->expected_outputs = expected_outputs;
     if (spec->n_aliases > 0u && spec->aliases) {
         dp->aliases = (KaAliasPair *)malloc((size_t)spec->n_aliases * sizeof(KaAliasPair));
         if (!dp->aliases) {
+            free(dp->expected_outputs);
             dev->vt.prog_release(dev->dev, raw_prog);
             free(dp);
             return fail_dev(c, KT_DEV_ERR_OOM, "kt_device_compile: alias oom", out_err_msg);
@@ -1690,6 +1928,7 @@ void kt_device_program_release(KtCtx *c, KtDeviceProgram *prog) {
         if (prog->next) prog->next->prev = prog->prev;
         if (prog->prog && s->dev) s->vt.prog_release(s->dev, prog->prog);
     }
+    free(prog->expected_outputs);
     free(prog->aliases);
     free(prog);
 }
@@ -1699,9 +1938,13 @@ static KtDeviceTensor *wrap_dev_buffer(KtDeviceSession *dev, KaBuffer *buf,
                                        KtDevFence *fence) {
     KtDeviceTensor *dt = (KtDeviceTensor *)calloc(1u, sizeof *dt);
     if (!dt) return NULL;
+    KtPinToken *tok = pin_token_new();
+    if (!tok) { free(dt); return NULL; }
     atomic_init(&dt->rc, 1);
-    atomic_init(&dt->external_pins, 0);
+    dt->pin_token = tok;
     dt->session = dev;
+    dt->owner_state = (dev && dev->owner_ctx) ? (KtDeviceCtxState *)dev->owner_ctx->device_state : NULL;
+    dt->in_detached_list = 0;
     dt->buf = buf;
     dt->fence = fence;
     if (fence) dev_fence_retain(fence);
@@ -1825,9 +2068,18 @@ void kt_dev_tensor_drop(KtCtx *c, KtDeviceTensor *dt) {
         if (dt->prev) dt->prev->next = dt->next;
         else s->tensors = dt->next;
         if (dt->next) dt->next->prev = dt->prev;
+        dt->prev = dt->next = NULL;
         dev_fence_release(s, dt->fence);
         if (dt->buf && s->dev) s->vt.buf_release(s->dev, dt->buf);
+    } else if (dt->in_detached_list && dt->owner_state) {
+        KtDeviceCtxState *st = dt->owner_state;
+        if (dt->prev) dt->prev->next = dt->next;
+        else st->detached_tensors = dt->next;
+        if (dt->next) dt->next->prev = dt->prev;
+        dt->prev = dt->next = NULL;
+        dt->in_detached_list = 0;
     }
+    pin_token_release(dt->pin_token);
     free(dt);
 }
 
@@ -1892,9 +2144,10 @@ int32_t kt_device_run(KtCtx *c, KtDeviceSession *dev, KtDeviceProgram *prog,
                 if (j != i && inputs[j] == dt) { dup_in_call = 1; break; }
             }
             int owned = (owned_mask && owned_mask[i] != 0u);
+            int32_t pins = dt->pin_token ? atomic_load_explicit(&dt->pin_token->pins, memory_order_acquire) : 0;
             if (owned && !dup_in_call && !c->storage_reuse_off &&
                 atomic_load_explicit(&dt->rc, memory_order_acquire) == 1 &&
-                atomic_load_explicit(&dt->external_pins, memory_order_acquire) == 0) {
+                pins == 0) {
                 donate_flags[i] = 1u;
             } else if (ctx_st) {
                 ctx_st->closed_stats.donations_miss++;
@@ -2002,12 +2255,16 @@ int32_t kt_device_run(KtCtx *c, KtDeviceSession *dev, KtDeviceProgram *prog,
         kt.dtype = odesc.dtype; kt.rank = odesc.rank;
         memcpy(kt.dims, odesc.dims, sizeof odesc.dims);
         uint64_t nb = 0;
-        if (bst != KA_OK || !khlo_type_nbytes(&kt, &nb)) {
+        int type_match = (i < prog->n_expected_outputs) && khlo_type_eq(&kt, &prog->expected_outputs[i]);
+        if (bst != KA_OK || !khlo_type_nbytes(&kt, &nb) || !type_match) {
             for (uint32_t j = 0; j < i; j++) { kt_dev_tensor_drop(c, out_tensors[j]); out_tensors[j] = NULL; }
             for (uint32_t j = i; j < n_user_outputs; j++) if (raw_out[j]) dev->vt.buf_release(dev->dev, raw_out[j]);
             dev_fence_release(dev, shared_fence);
             free(raw_out);
-            return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_run: invalid output descriptor", out_err_msg);
+            return fail_dev(c, KT_DEV_ERR_PLUGIN,
+                            type_match ? "kt_device_run: invalid output descriptor"
+                                       : "kt_device_run: plugin output dtype/shape mismatch",
+                            out_err_msg);
         }
         KtDeviceTensor *odt = wrap_dev_buffer(dev, raw_out[i], &odesc, nb, shared_fence);
         if (!odt) {
@@ -2084,6 +2341,14 @@ void kt_device_ctx_drain_aborted(KtCtx *c) {
     }
 
     if (is_ctx_free) {
+        while (st->detached_tensors) {
+            KtDeviceTensor *dt = st->detached_tensors;
+            st->detached_tensors = dt->next;
+            dt->prev = dt->next = NULL;
+            dt->in_detached_list = 0;
+            pin_token_release(dt->pin_token);
+            free(dt);
+        }
         free(st);
         c->device_state = NULL;
     }
@@ -2128,6 +2393,28 @@ int32_t kt_device_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev,
     return KT_DEV_ERR_OK;
 }
 
+typedef struct KtDlpackHostWrap {
+    DLManagedTensorVersioned  dlm;
+    DLManagedTensorVersioned *inner;
+    KtPinToken               *token;
+} KtDlpackHostWrap;
+
+static void host_dlpack_deleter(DLManagedTensorVersioned *self) {
+    if (!self) return;
+    KtDlpackHostWrap *w = (KtDlpackHostWrap *)self->manager_ctx;
+    if (!w) return;
+    if (w->token) {
+        atomic_fetch_sub_explicit(&w->token->pins, 1, memory_order_acq_rel);
+        pin_token_release(w->token);
+    }
+    if (w->inner && w->inner->deleter) {
+        void (*del)(DLManagedTensorVersioned *) = w->inner->deleter;
+        w->inner->deleter = NULL;
+        del(w->inner);
+    }
+    free(w);
+}
+
 int32_t kt_device_dlpack_export(KtCtx *c, KtDeviceSession *dev, const KtDeviceTensor *dt,
                                 int force_copy, DLManagedTensorVersioned **out_dlm,
                                 KtHeader **out_err_msg) {
@@ -2140,13 +2427,35 @@ int32_t kt_device_dlpack_export(KtCtx *c, KtDeviceSession *dev, const KtDeviceTe
     if (wst != KA_OK) {
         return fail_dev(c, ka_to_dev_err(wst), "kt_device_dlpack_export: fence wait failed", out_err_msg);
     }
-    if (!force_copy) {
-        /* Mark externally pinned so Perceus donation will never recycle this buffer. */
-        atomic_fetch_add_explicit(&((KtDeviceTensor *)dt)->external_pins, 1, memory_order_acq_rel);
+    if (force_copy) {
+        int32_t st = dev->vt.dlpack_export(dev->dev, dt->buf, 1, out_dlm);
+        if (st != KA_OK || !*out_dlm) {
+            return fail_dev(c, ka_to_dev_err(st), "dlpack_export failed", out_err_msg);
+        }
+        return KT_DEV_ERR_OK;
     }
-    int32_t st = dev->vt.dlpack_export(dev->dev, dt->buf, force_copy, out_dlm);
-    if (st != KA_OK || !*out_dlm) {
+
+    /* Zero-copy export: wrap plugin DLManagedTensorVersioned so running the returned deleter
+     * atomically releases the host external pin (even if deleter runs after kt_device_close!). */
+    KtDlpackHostWrap *w = (KtDlpackHostWrap *)calloc(1u, sizeof *w);
+    if (!w) {
+        return fail_dev(c, KT_DEV_ERR_OOM, "kt_device_dlpack_export: wrapper oom", out_err_msg);
+    }
+    DLManagedTensorVersioned *inner = NULL;
+    int32_t st = dev->vt.dlpack_export(dev->dev, dt->buf, 0, &inner);
+    if (st != KA_OK || !inner) {
+        free(w);
         return fail_dev(c, ka_to_dev_err(st), "dlpack_export failed", out_err_msg);
     }
+    w->dlm = *inner;
+    w->dlm.manager_ctx = w;
+    w->dlm.deleter = host_dlpack_deleter;
+    w->inner = inner;
+    if (dt->pin_token) {
+        pin_token_retain(dt->pin_token);
+        atomic_fetch_add_explicit(&dt->pin_token->pins, 1, memory_order_acq_rel);
+        w->token = dt->pin_token;
+    }
+    *out_dlm = &w->dlm;
     return KT_DEV_ERR_OK;
 }

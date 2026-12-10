@@ -169,6 +169,12 @@ def main() -> int:
     run_cmd([*c_common, str(bad_abi_src), "-o", str(bad_abi_out)])
     built.append(("mock_bad_abi", bad_abi_out))
 
+    # 6. Hostile constructor fixture for loader TOCTOU swap-race verification
+    hostile_out = out_dir / f"libmock_hostile_ctor{ext}"
+    hostile_src = plugins_dir / "mock_accel" / "mock_hostile_ctor.c"
+    run_cmd([*c_common, str(hostile_src), "-o", str(hostile_out)])
+    built.append(("mock_hostile_ctor", hostile_out))
+
     print("\n=== Built Ker v1.1 Accelerator Plugins ===")
     for name, path in built:
         digest = sha256_file(path)

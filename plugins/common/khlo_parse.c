@@ -567,21 +567,119 @@ static int extract_value_tokens(const char *s, size_t len, Slice **out_toks, siz
     return 1;
 }
 
-/* Attribute helpers */
-static const char *find_attr_key(const char *s, size_t len, const char *key, size_t *out_rem) {
-    size_t klen = strlen(key);
-    for (size_t i = 0; i + klen + 3u <= len; i++) {
-        if (memcmp(s + i, key, klen) == 0 &&
-            s[i + klen] == ' ' && s[i + klen + 1u] == '=' && s[i + klen + 2u] == ' ') {
-            int prev_ok = (i == 0u) || !(isalnum((unsigned char)s[i - 1u]) || s[i - 1u] == '_');
-            if (prev_ok) {
-                size_t off = i + klen + 3u;
-                *out_rem = len - off;
-                return s + off;
+/* Strict canonical attribute parser helpers (rejects duplicate & unknown/decoy keys) */
+typedef struct {
+    const char *key;
+    size_t      klen;
+    const char *val;
+    size_t      vlen;
+} AttrKV;
+
+static int kv_eq(const AttrKV *kv, const char *name) {
+    size_t n = strlen(name);
+    return kv->klen == n && memcmp(kv->key, name, n) == 0;
+}
+
+static int is_valid_attr_key(const char *s, size_t len) {
+    if (len == 0u) return 0;
+    if (!(isalpha((unsigned char)s[0]) || s[0] == '_')) return 0;
+    for (size_t i = 1u; i < len; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_')) return 0;
+    }
+    return 1;
+}
+
+/* Find matching closing delimiter for s[0] ('{', '(', '[', '<'), ignoring -> */
+static int find_matching_close(const char *s, size_t len, char open_ch, char close_ch, size_t *out_pos) {
+    if (len == 0u || s[0] != open_ch) return 0;
+    int depth = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '-' && i + 1u < len && s[i + 1u] == '>') { i++; continue; }
+        if (c == '(' || c == '[' || c == '{' || c == '<') {
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}' || c == '>') {
+            depth--;
+            if (depth < 0) return 0;
+            if (depth == 0) {
+                if (c != close_ch) return 0;
+                *out_pos = i;
+                return 1;
             }
         }
     }
-    return NULL;
+    return 0;
+}
+
+/* Parse comma-separated `key = val` pairs; rejects duplicate keys, empty items, or malformed entries. */
+static int parse_kv_list(const char *s, size_t len, AttrKV *out, uint32_t max_n, uint32_t *out_n) {
+    *out_n = 0u;
+    s = trim_view(s, len, &len);
+    if (len == 0u) return 1;
+    size_t start = 0u;
+    int depth = 0;
+    for (size_t i = 0; i <= len; i++) {
+        int at_end = (i == len);
+        char c = at_end ? ',' : s[i];
+        if (!at_end && c == '-' && i + 1u < len && s[i + 1u] == '>') { i++; continue; }
+        if (!at_end && (c == '(' || c == '[' || c == '{' || c == '<')) { depth++; continue; }
+        if (!at_end && (c == ')' || c == ']' || c == '}' || c == '>')) {
+            if (--depth < 0) return 0;
+            continue;
+        }
+        if (at_end || (c == ',' && depth == 0)) {
+            if (at_end && depth != 0) return 0;
+            size_t plen = 0u;
+            const char *part = trim_view(s + start, i - start, &plen);
+            if (plen == 0u) return 0; /* empty entry or trailing comma */
+            /* Find first top-level '=' */
+            size_t eq_pos = plen;
+            int pd = 0;
+            for (size_t j = 0; j < plen; j++) {
+                char pc = part[j];
+                if (pc == '-' && j + 1u < plen && part[j + 1u] == '>') { j++; continue; }
+                if (pc == '(' || pc == '[' || pc == '{' || pc == '<') pd++;
+                else if (pc == ')' || pc == ']' || pc == '}' || pc == '>') { if (--pd < 0) return 0; }
+                else if (pc == '=' && pd == 0) { eq_pos = j; break; }
+            }
+            if (eq_pos == plen) return 0;
+            size_t klen = 0u, vlen = 0u;
+            const char *key = trim_view(part, eq_pos, &klen);
+            const char *val = trim_view(part + eq_pos + 1u, plen - eq_pos - 1u, &vlen);
+            if (!is_valid_attr_key(key, klen) || vlen == 0u) return 0;
+            /* Reject duplicate attribute keys */
+            for (uint32_t j = 0; j < *out_n; j++) {
+                if (out[j].klen == klen && memcmp(out[j].key, key, klen) == 0) return 0;
+            }
+            if (*out_n >= max_n) return 0;
+            out[*out_n].key = key;
+            out[*out_n].klen = klen;
+            out[*out_n].val = val;
+            out[*out_n].vlen = vlen;
+            (*out_n)++;
+            start = i + 1u;
+        }
+    }
+    return 1;
+}
+
+static int parse_braced_kv(const char *s, size_t len, AttrKV *out, uint32_t max_n, uint32_t *out_n) {
+    s = trim_view(s, len, &len);
+    size_t cl = 0u;
+    if (!find_matching_close(s, len, '{', '}', &cl) || cl != len - 1u) return 0;
+    return parse_kv_list(s + 1u, len - 2u, out, max_n, out_n);
+}
+
+static int parse_tagged_kv(const char *val, size_t vlen, const char *prefix,
+                           AttrKV *out, uint32_t max_n, uint32_t *out_n) {
+    val = trim_view(val, vlen, &vlen);
+    size_t plen = strlen(prefix);
+    if (plen == 0u || prefix[plen - 1u] != '<') return 0;
+    if (vlen < plen + 1u || memcmp(val, prefix, plen) != 0) return 0;
+    size_t cl = 0u;
+    if (!find_matching_close(val + plen - 1u, vlen - (plen - 1u), '<', '>', &cl)) return 0;
+    if (plen - 1u + cl != vlen - 1u) return 0;
+    return parse_kv_list(val + plen, vlen - plen - 1u, out, max_n, out_n);
 }
 
 static int parse_i64_csv(const char *s, size_t len, int64_t *out, uint32_t max_n, uint32_t *out_n) {
@@ -590,9 +688,9 @@ static int parse_i64_csv(const char *s, size_t len, int64_t *out, uint32_t max_n
     if (len == 0u) return 1;
     const char *p = s;
     const char *end = s + len;
-    while (p < end) {
+    for (;;) {
         while (p < end && isspace((unsigned char)*p)) p++;
-        if (p >= end) break;
+        if (p >= end) return 0; /* trailing comma */
         if (*out_n >= max_n) return 0;
         char buf[64];
         size_t blen = 0;
@@ -600,6 +698,7 @@ static int parse_i64_csv(const char *s, size_t len, int64_t *out, uint32_t max_n
             if (blen + 1u >= sizeof buf) return 0;
             buf[blen++] = *p++;
         }
+        if (blen == 0u) return 0;
         buf[blen] = '\0';
         char *ep = NULL;
         errno = 0;
@@ -607,48 +706,63 @@ static int parse_i64_csv(const char *s, size_t len, int64_t *out, uint32_t max_n
         if (errno != 0 || !ep || *ep != '\0') return 0;
         out[(*out_n)++] = (int64_t)v;
         while (p < end && isspace((unsigned char)*p)) p++;
-        if (p < end) {
-            if (*p != ',') return 0;
-            p++;
-        }
+        if (p >= end) break;
+        if (*p != ',') return 0;
+        p++;
     }
     return 1;
 }
 
-static int parse_attr_array_i64(const char *attrs, size_t len, const char *key,
-                                int64_t *out, uint32_t max_n, uint32_t *out_n) {
-    size_t rem = 0;
-    const char *r = find_attr_key(attrs, len, key, &rem);
-    if (!r || !starts_with(r, rem, "array<i64")) return 0;
-    r += 9u; rem -= 9u;
-    if (rem > 0u && r[0] == '>') { *out_n = 0u; return 1; }
-    if (rem == 0u || r[0] != ':') return 0;
-    r++; rem--;
-    const char *gt = (const char *)memchr(r, '>', rem);
-    if (!gt) return 0;
-    return parse_i64_csv(r, (size_t)(gt - r), out, max_n, out_n);
+static int parse_val_array_i64(const char *val, size_t vlen, int64_t *out, uint32_t max_n, uint32_t *out_n) {
+    val = trim_view(val, vlen, &vlen);
+    if (!starts_with(val, vlen, "array<i64")) return 0;
+    if (val[vlen - 1u] != '>') return 0;
+    const char *r = val + 9u;
+    size_t rem = vlen - 9u;
+    if (rem == 1u && r[0] == '>') { *out_n = 0u; return 1; }
+    if (rem < 2u || r[0] != ':') return 0;
+    return parse_i64_csv(r + 1u, rem - 2u, out, max_n, out_n);
 }
 
-static int parse_attr_list_i64(const char *attrs, size_t len, const char *key,
-                               int64_t *out, uint32_t max_n, uint32_t *out_n) {
-    size_t rem = 0;
-    const char *r = find_attr_key(attrs, len, key, &rem);
-    if (!r || rem == 0u || r[0] != '[') return 0;
-    r++; rem--;
-    const char *cl = (const char *)memchr(r, ']', rem);
-    if (!cl) return 0;
-    return parse_i64_csv(r, (size_t)(cl - r), out, max_n, out_n);
+static int parse_val_array_u32(const char *val, size_t vlen, uint32_t *out, uint32_t max_n, uint32_t *out_n) {
+    int64_t tmp[KER_ACCEL_MAX_RANK];
+    uint32_t n = 0;
+    if (!parse_val_array_i64(val, vlen, tmp, max_n, &n)) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (tmp[i] < 0 || tmp[i] >= (int64_t)KER_ACCEL_MAX_RANK) return 0;
+        out[i] = (uint32_t)tmp[i];
+    }
+    *out_n = n;
+    return 1;
 }
 
-static int parse_attr_int(const char *attrs, size_t len, const char *key, int64_t *out) {
-    size_t rem = 0;
-    const char *r = find_attr_key(attrs, len, key, &rem);
-    if (!r || rem == 0u) return 0;
+static int parse_val_list_i64(const char *val, size_t vlen, int64_t *out, uint32_t max_n, uint32_t *out_n) {
+    val = trim_view(val, vlen, &vlen);
+    if (vlen < 2u || val[0] != '[' || val[vlen - 1u] != ']') return 0;
+    return parse_i64_csv(val + 1u, vlen - 2u, out, max_n, out_n);
+}
+
+static int parse_val_list_u32(const char *val, size_t vlen, uint32_t *out, uint32_t max_n, uint32_t *out_n) {
+    int64_t tmp[KER_ACCEL_MAX_RANK];
+    uint32_t n = 0;
+    if (!parse_val_list_i64(val, vlen, tmp, max_n, &n)) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (tmp[i] < 0 || tmp[i] >= (int64_t)KER_ACCEL_MAX_RANK) return 0;
+        out[i] = (uint32_t)tmp[i];
+    }
+    *out_n = n;
+    return 1;
+}
+
+/* Exact `<int>` or `<int> : i64` with zero trailing tokens */
+static int parse_val_int_i64(const char *val, size_t vlen, int64_t *out) {
+    val = trim_view(val, vlen, &vlen);
+    if (vlen == 0u) return 0;
     char buf[64];
-    size_t blen = 0;
-    while (blen < rem && (isdigit((unsigned char)r[blen]) || (blen == 0u && r[blen] == '-'))) {
+    size_t blen = 0u;
+    while (blen < vlen && (isdigit((unsigned char)val[blen]) || (blen == 0u && val[blen] == '-'))) {
         if (blen + 1u >= sizeof buf) return 0;
-        buf[blen] = r[blen];
+        buf[blen] = val[blen];
         blen++;
     }
     if (blen == 0u) return 0;
@@ -657,8 +771,37 @@ static int parse_attr_int(const char *attrs, size_t len, const char *key, int64_
     errno = 0;
     long long v = strtoll(buf, &ep, 10);
     if (errno != 0 || !ep || *ep != '\0') return 0;
+    size_t tlen = 0u;
+    const char *tail = trim_view(val + blen, vlen - blen, &tlen);
+    if (tlen > 0u) {
+        if (tail[0] != ':') return 0;
+        tail = trim_view(tail + 1u, tlen - 1u, &tlen);
+        if (tlen != 3u || memcmp(tail, "i64", 3) != 0) return 0;
+    }
     *out = (int64_t)v;
     return 1;
+}
+
+static int parse_val_bool(const char *val, size_t vlen, int *out) {
+    val = trim_view(val, vlen, &vlen);
+    if (vlen == 4u && memcmp(val, "true", 4) == 0) { if (out) *out = 1; return 1; }
+    if (vlen == 5u && memcmp(val, "false", 5) == 0) { if (out) *out = 0; return 1; }
+    return 0;
+}
+
+static int parse_val_cmp_dir(const char *val, size_t vlen, KhloCmpDir *out) {
+    val = trim_view(val, vlen, &vlen);
+    const char *pfx = "#stablehlo<comparison_direction ";
+    size_t plen = strlen(pfx);
+    if (vlen != plen + 3u || memcmp(val, pfx, plen) != 0 || val[vlen - 1u] != '>') return 0;
+    const char *d = val + plen;
+    if (d[0] == 'E' && d[1] == 'Q') { *out = KHLO_CMP_EQ; return 1; }
+    if (d[0] == 'N' && d[1] == 'E') { *out = KHLO_CMP_NE; return 1; }
+    if (d[0] == 'L' && d[1] == 'T') { *out = KHLO_CMP_LT; return 1; }
+    if (d[0] == 'L' && d[1] == 'E') { *out = KHLO_CMP_LE; return 1; }
+    if (d[0] == 'G' && d[1] == 'T') { *out = KHLO_CMP_GT; return 1; }
+    if (d[0] == 'G' && d[1] == 'E') { *out = KHLO_CMP_GE; return 1; }
+    return 0;
 }
 
 /* Parse a single scalar literal into raw dtype bytes */
@@ -733,17 +876,14 @@ static int parse_scalar_lit(const char *tok, size_t tlen, uint32_t dtype, uint8_
 }
 
 /* Parse dense<...> into KhloOp constant */
-static int parse_dense_constant(const char *head, size_t hlen, const KhloType *ty, KhloOp *op) {
-    const char *d = NULL;
-    for (size_t i = 0; i + 6u <= hlen; i++) {
-        if (memcmp(head + i, "dense<", 6) == 0) { d = head + i + 6u; break; }
-    }
-    if (!d) return 0;
-    size_t rem = (size_t)((head + hlen) - d);
-    const char *gt = (const char *)memchr(d, '>', rem);
-    if (!gt) return 0;
+static int parse_dense_constant(const char *attrs, size_t alen, const KhloType *ty, KhloOp *op) {
+    attrs = trim_view(attrs, alen, &alen);
+    if (alen < 7u || memcmp(attrs, "dense<", 6) != 0 || attrs[alen - 1u] != '>') return 0;
+    const char *d = attrs + 6u;
+    size_t dlen = alen - 7u;
+    if (memchr(d, '>', dlen) != NULL) return 0;
     size_t ilen = 0;
-    const char *inner = trim_view(d, (size_t)(gt - d), &ilen);
+    const char *inner = trim_view(d, dlen, &ilen);
 
     uint64_t numel = 0, nbytes = 0;
     if (!khlo_type_numel(ty, &numel) || !khlo_type_nbytes(ty, &nbytes)) return 0;
@@ -882,22 +1022,60 @@ static int parse_conv_dim_spec(const char *s, size_t len, int is_rhs,
     return 1;
 }
 
+static int parse_val_pad_pairs(const char *val, size_t vlen, uint32_t nsp,
+                               int64_t pad_lo[KHLO_MAX_SPATIAL], int64_t pad_hi[KHLO_MAX_SPATIAL]) {
+    val = trim_view(val, vlen, &vlen);
+    size_t cl = 0u;
+    if (!find_matching_close(val, vlen, '[', ']', &cl) || cl != vlen - 1u) return 0;
+    const char *p = val + 1u;
+    const char *end = val + vlen - 1u;
+    for (uint32_t i = 0; i < nsp; i++) {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p != '[') return 0;
+        size_t pcl = 0u;
+        if (!find_matching_close(p, (size_t)(end - p), '[', ']', &pcl)) return 0;
+        int64_t pair[2]; uint32_t pn = 0;
+        if (!parse_i64_csv(p + 1u, pcl - 1u, pair, 2u, &pn) || pn != 2u) return 0;
+        pad_lo[i] = pair[0];
+        pad_hi[i] = pair[1];
+        p += pcl + 1u;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (i + 1u < nsp) {
+            if (p >= end || *p != ',') return 0;
+            p++;
+        }
+    }
+    while (p < end && isspace((unsigned char)*p)) p++;
+    return p == end;
+}
+
 static int parse_conv_attrs(const char *attrs, size_t alen, KhloOp *op) {
-    size_t rem = 0;
-    const char *r = find_attr_key(attrs, alen, "dim_numbers", &rem);
-    if (!r) return 0;
+    const char *cur = trim_view(attrs, alen, &alen);
+    const char *end = cur + alen;
+    /* 1. Required leading `dim_numbers = [...]x[...]->[...]` */
+    if (!starts_with(cur, (size_t)(end - cur), "dim_numbers")) return 0;
+    cur += 11u;
+    while (cur < end && isspace((unsigned char)*cur)) cur++;
+    if (cur >= end || *cur != '=') return 0;
+    cur++;
     const char *groups[3];
     size_t glens[3];
-    const char *cur = r;
-    const char *end = r + rem;
     for (int g = 0; g < 3; g++) {
-        const char *o = (const char *)memchr(cur, '[', (size_t)(end - cur));
-        if (!o) return 0;
-        const char *c = (const char *)memchr(o + 1, ']', (size_t)(end - (o + 1)));
-        if (!c) return 0;
-        groups[g] = o + 1;
-        glens[g] = (size_t)(c - (o + 1));
-        cur = c + 1;
+        while (cur < end && isspace((unsigned char)*cur)) cur++;
+        if (g == 1) {
+            if (cur >= end || *cur != 'x') return 0;
+            cur++;
+            while (cur < end && isspace((unsigned char)*cur)) cur++;
+        } else if (g == 2) {
+            if (cur + 2 > end || cur[0] != '-' || cur[1] != '>') return 0;
+            cur += 2;
+            while (cur < end && isspace((unsigned char)*cur)) cur++;
+        }
+        size_t cl = 0u;
+        if (!find_matching_close(cur, (size_t)(end - cur), '[', ']', &cl)) return 0;
+        groups[g] = cur + 1u;
+        glens[g] = cl - 1u;
+        cur += cl + 1u;
     }
     uint32_t nsp0 = 0, nsp1 = 0, nsp2 = 0;
     if (!parse_conv_dim_spec(groups[0], glens[0], 0, &op->u.conv.lhs_batch, &op->u.conv.lhs_feat, op->u.conv.lhs_spatial, &nsp0)) return 0;
@@ -913,71 +1091,69 @@ static int parse_conv_attrs(const char *attrs, size_t alen, KhloOp *op) {
         op->u.conv.lhs_dilate[i] = 1;
         op->u.conv.rhs_dilate[i] = 1;
     }
-    int64_t tmp[KHLO_MAX_SPATIAL];
-    uint32_t tn = 0;
-    if (parse_attr_list_i64(attrs, alen, "stride", tmp, KHLO_MAX_SPATIAL, &tn)) {
-        if (tn != nsp0) return 0;
-        for (uint32_t i = 0; i < nsp0; i++) op->u.conv.stride[i] = tmp[i];
-    }
-    if (parse_attr_list_i64(attrs, alen, "lhs_dilate", tmp, KHLO_MAX_SPATIAL, &tn)) {
-        if (tn != nsp0) return 0;
-        for (uint32_t i = 0; i < nsp0; i++) op->u.conv.lhs_dilate[i] = tmp[i];
-    }
-    if (parse_attr_list_i64(attrs, alen, "rhs_dilate", tmp, KHLO_MAX_SPATIAL, &tn)) {
-        if (tn != nsp0) return 0;
-        for (uint32_t i = 0; i < nsp0; i++) op->u.conv.rhs_dilate[i] = tmp[i];
-    }
-    /* pad = [[lo0, hi0], [lo1, hi1]] */
-    size_t prem = 0;
-    const char *pr = find_attr_key(attrs, alen, "pad", &prem);
-    if (pr) {
-        const char *pcur = pr;
-        const char *pend = pr + prem;
-        if (pcur >= pend || *pcur != '[') return 0;
-        pcur++;
-        for (uint32_t i = 0; i < nsp0; i++) {
-            const char *o = (const char *)memchr(pcur, '[', (size_t)(pend - pcur));
-            if (!o) return 0;
-            const char *c = (const char *)memchr(o + 1, ']', (size_t)(pend - (o + 1)));
-            if (!c) return 0;
-            int64_t pair[2]; uint32_t pn = 0;
-            if (!parse_i64_csv(o + 1, (size_t)(c - (o + 1)), pair, 2u, &pn) || pn != 2u) return 0;
-            op->u.conv.pad_lo[i] = pair[0];
-            op->u.conv.pad_hi[i] = pair[1];
-            pcur = c + 1;
-        }
-    }
     op->u.conv.feature_group_count = 1;
     op->u.conv.batch_group_count = 1;
-    (void)parse_attr_int(attrs, alen, "feature_group_count", &op->u.conv.feature_group_count);
-    (void)parse_attr_int(attrs, alen, "batch_group_count", &op->u.conv.batch_group_count);
+
+    /* 2. Optional `, window = { stride = ..., pad = ..., lhs_dilate = ..., rhs_dilate = ... }` */
+    while (cur < end && isspace((unsigned char)*cur)) cur++;
+    if (cur < end && *cur == ',') {
+        cur++;
+        while (cur < end && isspace((unsigned char)*cur)) cur++;
+        if (!starts_with(cur, (size_t)(end - cur), "window")) return 0;
+        cur += 6u;
+        while (cur < end && isspace((unsigned char)*cur)) cur++;
+        if (cur >= end || *cur != '=') return 0;
+        cur++;
+        while (cur < end && isspace((unsigned char)*cur)) cur++;
+        size_t wcl = 0u;
+        if (!find_matching_close(cur, (size_t)(end - cur), '{', '}', &wcl)) return 0;
+        AttrKV wkv[8]; uint32_t nw = 0u;
+        if (!parse_braced_kv(cur, wcl + 1u, wkv, 8u, &nw)) return 0;
+        for (uint32_t i = 0; i < nw; i++) {
+            int64_t tmp[KHLO_MAX_SPATIAL]; uint32_t tn = 0u;
+            if (kv_eq(&wkv[i], "stride")) {
+                if (!parse_val_list_i64(wkv[i].val, wkv[i].vlen, tmp, KHLO_MAX_SPATIAL, &tn) || tn != nsp0) return 0;
+                for (uint32_t k = 0; k < nsp0; k++) op->u.conv.stride[k] = tmp[k];
+            } else if (kv_eq(&wkv[i], "lhs_dilate")) {
+                if (!parse_val_list_i64(wkv[i].val, wkv[i].vlen, tmp, KHLO_MAX_SPATIAL, &tn) || tn != nsp0) return 0;
+                for (uint32_t k = 0; k < nsp0; k++) op->u.conv.lhs_dilate[k] = tmp[k];
+            } else if (kv_eq(&wkv[i], "rhs_dilate")) {
+                if (!parse_val_list_i64(wkv[i].val, wkv[i].vlen, tmp, KHLO_MAX_SPATIAL, &tn) || tn != nsp0) return 0;
+                for (uint32_t k = 0; k < nsp0; k++) op->u.conv.rhs_dilate[k] = tmp[k];
+            } else if (kv_eq(&wkv[i], "pad")) {
+                if (!parse_val_pad_pairs(wkv[i].val, wkv[i].vlen, nsp0, op->u.conv.pad_lo, op->u.conv.pad_hi)) return 0;
+            } else {
+                return 0; /* unknown/decoy key in window */
+            }
+        }
+        cur += wcl + 1u;
+    }
+
+    /* 3. Optional `{ batch_group_count = ..., feature_group_count = ... }` */
+    while (cur < end && isspace((unsigned char)*cur)) cur++;
+    if (cur < end) {
+        size_t bcl = 0u;
+        if (!find_matching_close(cur, (size_t)(end - cur), '{', '}', &bcl)) return 0;
+        AttrKV gkv[8]; uint32_t ng = 0u;
+        if (!parse_braced_kv(cur, bcl + 1u, gkv, 8u, &ng)) return 0;
+        for (uint32_t i = 0; i < ng; i++) {
+            if (kv_eq(&gkv[i], "feature_group_count")) {
+                if (!parse_val_int_i64(gkv[i].val, gkv[i].vlen, &op->u.conv.feature_group_count)) return 0;
+            } else if (kv_eq(&gkv[i], "batch_group_count")) {
+                if (!parse_val_int_i64(gkv[i].val, gkv[i].vlen, &op->u.conv.batch_group_count)) return 0;
+            } else {
+                return 0; /* unknown/decoy key in conv attr dict */
+            }
+        }
+        cur += bcl + 1u;
+    }
+
+    while (cur < end && isspace((unsigned char)*cur)) cur++;
+    if (cur != end) return 0;
     if (op->u.conv.feature_group_count < 1 || op->u.conv.batch_group_count < 1) return 0;
-    return 1;
-}
-
-static int parse_u32_arr_attr(const char *attrs, size_t alen, const char *key,
-                              uint32_t *out, uint32_t max_n, uint32_t *out_n) {
-    int64_t tmp[KER_ACCEL_MAX_RANK];
-    uint32_t n = 0;
-    if (!parse_attr_array_i64(attrs, alen, key, tmp, max_n, &n)) return 0;
-    for (uint32_t i = 0; i < n; i++) {
-        if (tmp[i] < 0 || tmp[i] >= (int64_t)KER_ACCEL_MAX_RANK) return 0;
-        out[i] = (uint32_t)tmp[i];
+    for (uint32_t i = 0; i < nsp0; i++) {
+        if (op->u.conv.stride[i] <= 0 || op->u.conv.lhs_dilate[i] <= 0 || op->u.conv.rhs_dilate[i] <= 0) return 0;
     }
-    *out_n = n;
-    return 1;
-}
-
-static int parse_u32_list_attr(const char *attrs, size_t alen, const char *key,
-                               uint32_t *out, uint32_t max_n, uint32_t *out_n) {
-    int64_t tmp[KER_ACCEL_MAX_RANK];
-    uint32_t n = 0;
-    if (!parse_attr_list_i64(attrs, alen, key, tmp, max_n, &n)) return 0;
-    for (uint32_t i = 0; i < n; i++) {
-        if (tmp[i] < 0 || tmp[i] >= (int64_t)KER_ACCEL_MAX_RANK) return 0;
-        out[i] = (uint32_t)tmp[i];
-    }
-    *out_n = n;
     return 1;
 }
 
@@ -1068,143 +1244,366 @@ static int finish_op(Parser *p, size_t line, const char *base, size_t base_len, 
         op.results[i] = vid;
     }
 
-    /* Parse op-specific attributes */
+    /* Parse op-specific attributes strictly (reject duplicate & unknown/decoy keys) */
+    attrs = trim_view(attrs, alen, &alen);
     int attr_ok = 1;
     switch (kind) {
     case KHLO_OP_CONSTANT:
-        if (n_operands != 0u || n_results != 1u) attr_ok = 0;
+        if (n_operands != 0u || n_results != 1u || n_regions != 0u) attr_ok = 0;
         else attr_ok = parse_dense_constant(attrs, alen, &res_types[0], &op);
         break;
     case KHLO_OP_ADD: case KHLO_OP_SUBTRACT: case KHLO_OP_MULTIPLY: case KHLO_OP_DIVIDE:
     case KHLO_OP_POWER: case KHLO_OP_MAXIMUM: case KHLO_OP_MINIMUM: case KHLO_OP_AND: case KHLO_OP_OR:
-        attr_ok = (n_operands == 2u && n_results == 1u);
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u && alen == 0u);
         break;
     case KHLO_OP_NEGATE: case KHLO_OP_ABS: case KHLO_OP_EXPONENTIAL: case KHLO_OP_LOG:
     case KHLO_OP_SQRT: case KHLO_OP_TANH: case KHLO_OP_SINE: case KHLO_OP_COSINE: case KHLO_OP_NOT:
     case KHLO_OP_CONVERT: case KHLO_OP_RESHAPE:
-        attr_ok = (n_operands == 1u && n_results == 1u);
+        attr_ok = (n_operands == 1u && n_results == 1u && n_regions == 0u && alen == 0u);
         break;
     case KHLO_OP_SELECT:
-        attr_ok = (n_operands == 3u && n_results == 1u);
+        attr_ok = (n_operands == 3u && n_results == 1u && n_regions == 0u && alen == 0u);
         break;
     case KHLO_OP_COMPARE: {
-        attr_ok = 0;
-        if (n_operands == 2u && n_results == 1u) {
-            const char *needle = "#stablehlo<comparison_direction ";
-            size_t nlen = strlen(needle);
-            for (size_t i = 0; i + nlen + 2u <= alen; i++) {
-                if (memcmp(attrs + i, needle, nlen) == 0) {
-                    const char *d = attrs + i + nlen;
-                    if (d[0] == 'E' && d[1] == 'Q') { op.u.compare.dir = KHLO_CMP_EQ; attr_ok = 1; }
-                    else if (d[0] == 'N' && d[1] == 'E') { op.u.compare.dir = KHLO_CMP_NE; attr_ok = 1; }
-                    else if (d[0] == 'L' && d[1] == 'T') { op.u.compare.dir = KHLO_CMP_LT; attr_ok = 1; }
-                    else if (d[0] == 'L' && d[1] == 'E') { op.u.compare.dir = KHLO_CMP_LE; attr_ok = 1; }
-                    else if (d[0] == 'G' && d[1] == 'T') { op.u.compare.dir = KHLO_CMP_GT; attr_ok = 1; }
-                    else if (d[0] == 'G' && d[1] == 'E') { op.u.compare.dir = KHLO_CMP_GE; attr_ok = 1; }
-                    break;
-                }
+        AttrKV kv[4]; uint32_t nkv = 0u;
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "comparison_direction") &&
+                  parse_val_cmp_dir(kv[0].val, kv[0].vlen, &op.u.compare.dir);
+        break;
+    }
+    case KHLO_OP_BROADCAST_IN_DIM: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
+        attr_ok = (n_operands == 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "broadcast_dimensions") &&
+                  parse_val_array_u32(kv[0].val, kv[0].vlen, op.u.bcast.dims, KER_ACCEL_MAX_RANK, &op.u.bcast.n_dims);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            if (op.u.bcast.n_dims != at->rank) attr_ok = 0;
+            int seen[KER_ACCEL_MAX_RANK] = {0};
+            for (uint32_t d = 0; attr_ok && d < op.u.bcast.n_dims; d++) {
+                if (op.u.bcast.dims[d] >= res_types[0].rank || seen[op.u.bcast.dims[d]]) attr_ok = 0;
+                else seen[op.u.bcast.dims[d]] = 1;
             }
         }
         break;
     }
-    case KHLO_OP_BROADCAST_IN_DIM:
-        attr_ok = (n_operands == 1u && n_results == 1u) &&
-                  parse_u32_arr_attr(attrs, alen, "broadcast_dimensions",
-                                     op.u.bcast.dims, KER_ACCEL_MAX_RANK, &op.u.bcast.n_dims);
+    case KHLO_OP_TRANSPOSE: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
+        attr_ok = (n_operands == 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "permutation") &&
+                  parse_val_array_u32(kv[0].val, kv[0].vlen, op.u.transpose.perm, KER_ACCEL_MAX_RANK, &op.u.transpose.n_perm);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            if (op.u.transpose.n_perm != at->rank || op.u.transpose.n_perm != res_types[0].rank) attr_ok = 0;
+            int seen[KER_ACCEL_MAX_RANK] = {0};
+            for (uint32_t d = 0; attr_ok && d < op.u.transpose.n_perm; d++) {
+                if (op.u.transpose.perm[d] >= at->rank || seen[op.u.transpose.perm[d]]) attr_ok = 0;
+                else seen[op.u.transpose.perm[d]] = 1;
+            }
+        }
         break;
-    case KHLO_OP_TRANSPOSE:
-        attr_ok = (n_operands == 1u && n_results == 1u) &&
-                  parse_u32_arr_attr(attrs, alen, "permutation",
-                                     op.u.transpose.perm, KER_ACCEL_MAX_RANK, &op.u.transpose.n_perm);
-        break;
+    }
     case KHLO_OP_SLICE: {
-        uint32_t n0 = 0, n1 = 0, n2 = 0;
-        attr_ok = (n_operands == 1u && n_results == 1u) &&
-                  parse_attr_array_i64(attrs, alen, "start_indices", op.u.slice.starts, KER_ACCEL_MAX_RANK, &n0) &&
-                  parse_attr_array_i64(attrs, alen, "limit_indices", op.u.slice.limits, KER_ACCEL_MAX_RANK, &n1) &&
-                  parse_attr_array_i64(attrs, alen, "strides", op.u.slice.strides, KER_ACCEL_MAX_RANK, &n2) &&
-                  n0 == n1 && n0 == n2;
+        AttrKV kv[8]; uint32_t nkv = 0u;
+        uint32_t n0 = 0, n1 = 0, n2 = 0, seen = 0u;
+        attr_ok = (n_operands == 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 8u, &nkv) && nkv == 3u;
+        for (uint32_t i = 0; attr_ok && i < nkv; i++) {
+            if (kv_eq(&kv[i], "start_indices")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.slice.starts, KER_ACCEL_MAX_RANK, &n0);
+                seen |= 1u;
+            } else if (kv_eq(&kv[i], "limit_indices")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.slice.limits, KER_ACCEL_MAX_RANK, &n1);
+                seen |= 2u;
+            } else if (kv_eq(&kv[i], "strides")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.slice.strides, KER_ACCEL_MAX_RANK, &n2);
+                seen |= 4u;
+            } else {
+                attr_ok = 0;
+            }
+        }
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            if (seen != 7u || n0 != n1 || n0 != n2 || n0 != at->rank || n0 != res_types[0].rank) attr_ok = 0;
+            for (uint32_t d = 0; attr_ok && d < n0; d++) {
+                int64_t st = op.u.slice.starts[d], lm = op.u.slice.limits[d], sr = op.u.slice.strides[d];
+                if (st < 0 || lm < st || lm > at->dims[d] || sr <= 0) { attr_ok = 0; break; }
+                int64_t span = lm - st;
+                int64_t expect = (span == 0) ? 0 : (1 + (span - 1) / sr);
+                if (res_types[0].dims[d] != expect) attr_ok = 0;
+            }
+        }
         op.u.slice.n_dims = n0;
         break;
     }
     case KHLO_OP_PAD: {
-        uint32_t n0 = 0, n1 = 0, n2 = 0;
-        attr_ok = (n_operands == 2u && n_results == 1u) &&
-                  parse_attr_array_i64(attrs, alen, "edge_padding_low", op.u.pad.low, KER_ACCEL_MAX_RANK, &n0) &&
-                  parse_attr_array_i64(attrs, alen, "edge_padding_high", op.u.pad.high, KER_ACCEL_MAX_RANK, &n1) &&
-                  parse_attr_array_i64(attrs, alen, "interior_padding", op.u.pad.interior, KER_ACCEL_MAX_RANK, &n2) &&
-                  n0 == n1 && n0 == n2;
+        AttrKV kv[8]; uint32_t nkv = 0u;
+        uint32_t n0 = 0, n1 = 0, n2 = 0, seen = 0u;
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 8u, &nkv) && nkv == 3u;
+        for (uint32_t i = 0; attr_ok && i < nkv; i++) {
+            if (kv_eq(&kv[i], "edge_padding_low")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.pad.low, KER_ACCEL_MAX_RANK, &n0);
+                seen |= 1u;
+            } else if (kv_eq(&kv[i], "edge_padding_high")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.pad.high, KER_ACCEL_MAX_RANK, &n1);
+                seen |= 2u;
+            } else if (kv_eq(&kv[i], "interior_padding")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.pad.interior, KER_ACCEL_MAX_RANK, &n2);
+                seen |= 4u;
+            } else {
+                attr_ok = 0;
+            }
+        }
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            const KhloType *pt = &p->mod->values[operands[1]];
+            if (seen != 7u || n0 != n1 || n0 != n2 || n0 != at->rank || n0 != res_types[0].rank || pt->rank != 0u) attr_ok = 0;
+            for (uint32_t d = 0; attr_ok && d < n0; d++) {
+                if (op.u.pad.interior[d] < 0) attr_ok = 0;
+            }
+        }
         op.u.pad.n_dims = n0;
         break;
     }
-    case KHLO_OP_REVERSE:
-        attr_ok = (n_operands == 1u && n_results == 1u) &&
-                  parse_u32_arr_attr(attrs, alen, "dimensions",
-                                     op.u.reverse.dims, KER_ACCEL_MAX_RANK, &op.u.reverse.n_dims);
+    case KHLO_OP_REVERSE: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
+        attr_ok = (n_operands == 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "dimensions") &&
+                  parse_val_array_u32(kv[0].val, kv[0].vlen, op.u.reverse.dims, KER_ACCEL_MAX_RANK, &op.u.reverse.n_dims);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            int seen[KER_ACCEL_MAX_RANK] = {0};
+            for (uint32_t d = 0; attr_ok && d < op.u.reverse.n_dims; d++) {
+                if (op.u.reverse.dims[d] >= at->rank || seen[op.u.reverse.dims[d]]) attr_ok = 0;
+                else seen[op.u.reverse.dims[d]] = 1;
+            }
+        }
         break;
+    }
     case KHLO_OP_CONCATENATE: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
         int64_t ax = -1;
-        attr_ok = (n_operands >= 1u && n_results == 1u) &&
-                  parse_attr_int(attrs, alen, "dimension", &ax) &&
-                  ax >= 0 && ax < (int64_t)KER_ACCEL_MAX_RANK;
-        if (attr_ok) op.u.concat.axis = (uint32_t)ax;
+        attr_ok = (n_operands >= 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "dimension") &&
+                  parse_val_int_i64(kv[0].val, kv[0].vlen, &ax) &&
+                  ax >= 0 && ax < (int64_t)res_types[0].rank;
+        if (attr_ok) {
+            op.u.concat.axis = (uint32_t)ax;
+            for (uint32_t i = 0; i < n_operands; i++) {
+                if (p->mod->values[operands[i]].rank != res_types[0].rank) { attr_ok = 0; break; }
+            }
+        }
         break;
     }
     case KHLO_OP_DOT_GENERAL: {
+        AttrKV kv[4], inner[8]; uint32_t nkv = 0u, ninner = 0u;
         uint32_t nb0 = 0, nb1 = 0, nc0 = 0, nc1 = 0;
-        (void)parse_u32_list_attr(attrs, alen, "lhs_batching_dimensions", op.u.dot.lhs_batch, KER_ACCEL_MAX_RANK, &nb0);
-        (void)parse_u32_list_attr(attrs, alen, "rhs_batching_dimensions", op.u.dot.rhs_batch, KER_ACCEL_MAX_RANK, &nb1);
-        (void)parse_u32_list_attr(attrs, alen, "lhs_contracting_dimensions", op.u.dot.lhs_contract, KER_ACCEL_MAX_RANK, &nc0);
-        (void)parse_u32_list_attr(attrs, alen, "rhs_contracting_dimensions", op.u.dot.rhs_contract, KER_ACCEL_MAX_RANK, &nc1);
-        attr_ok = (n_operands == 2u && n_results == 1u && nb0 == nb1 && nc0 == nc1);
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "dot_dimension_numbers") &&
+                  parse_tagged_kv(kv[0].val, kv[0].vlen, "#stablehlo.dot<", inner, 8u, &ninner);
+        for (uint32_t i = 0; attr_ok && i < ninner; i++) {
+            if (kv_eq(&inner[i], "lhs_batching_dimensions")) {
+                attr_ok = parse_val_list_u32(inner[i].val, inner[i].vlen, op.u.dot.lhs_batch, KER_ACCEL_MAX_RANK, &nb0);
+            } else if (kv_eq(&inner[i], "rhs_batching_dimensions")) {
+                attr_ok = parse_val_list_u32(inner[i].val, inner[i].vlen, op.u.dot.rhs_batch, KER_ACCEL_MAX_RANK, &nb1);
+            } else if (kv_eq(&inner[i], "lhs_contracting_dimensions")) {
+                attr_ok = parse_val_list_u32(inner[i].val, inner[i].vlen, op.u.dot.lhs_contract, KER_ACCEL_MAX_RANK, &nc0);
+            } else if (kv_eq(&inner[i], "rhs_contracting_dimensions")) {
+                attr_ok = parse_val_list_u32(inner[i].val, inner[i].vlen, op.u.dot.rhs_contract, KER_ACCEL_MAX_RANK, &nc1);
+            } else {
+                attr_ok = 0;
+            }
+        }
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            const KhloType *bt = &p->mod->values[operands[1]];
+            if (nb0 != nb1 || nc0 != nc1) attr_ok = 0;
+            int ua[KER_ACCEL_MAX_RANK] = {0}, ub[KER_ACCEL_MAX_RANK] = {0};
+            for (uint32_t i = 0; attr_ok && i < nb0; i++) {
+                if (op.u.dot.lhs_batch[i] >= at->rank || op.u.dot.rhs_batch[i] >= bt->rank ||
+                    ua[op.u.dot.lhs_batch[i]] || ub[op.u.dot.rhs_batch[i]]) attr_ok = 0;
+                else { ua[op.u.dot.lhs_batch[i]] = 1; ub[op.u.dot.rhs_batch[i]] = 1; }
+            }
+            for (uint32_t i = 0; attr_ok && i < nc0; i++) {
+                if (op.u.dot.lhs_contract[i] >= at->rank || op.u.dot.rhs_contract[i] >= bt->rank ||
+                    ua[op.u.dot.lhs_contract[i]] || ub[op.u.dot.rhs_contract[i]]) attr_ok = 0;
+                else { ua[op.u.dot.lhs_contract[i]] = 1; ub[op.u.dot.rhs_contract[i]] = 1; }
+            }
+        }
         op.u.dot.n_batch = nb0;
         op.u.dot.n_contract = nc0;
         break;
     }
     case KHLO_OP_CONVOLUTION:
-        attr_ok = (n_operands == 2u && n_results == 1u) && parse_conv_attrs(attrs, alen, &op);
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u) && parse_conv_attrs(attrs, alen, &op);
         break;
-    case KHLO_OP_REDUCE:
+    case KHLO_OP_REDUCE: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
         attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 1u && reg0 != NULL) &&
-                  parse_u32_arr_attr(attrs, alen, "dimensions", op.u.reduce.dims, KER_ACCEL_MAX_RANK, &op.u.reduce.n_dims) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "dimensions") &&
+                  parse_val_array_u32(kv[0].val, kv[0].vlen, op.u.reduce.dims, KER_ACCEL_MAX_RANK, &op.u.reduce.n_dims) &&
                   detect_binary_region_kind(reg0, &op.u.reduce.reducer_kind);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            int seen[KER_ACCEL_MAX_RANK] = {0};
+            for (uint32_t d = 0; attr_ok && d < op.u.reduce.n_dims; d++) {
+                if (op.u.reduce.dims[d] >= at->rank || seen[op.u.reduce.dims[d]]) attr_ok = 0;
+                else seen[op.u.reduce.dims[d]] = 1;
+            }
+        }
         op.u.reduce.body = reg0;
         break;
+    }
     case KHLO_OP_GATHER: {
+        AttrKV kv[8], inner[8]; uint32_t nkv = 0u, ninner = 0u;
         int64_t ivd = -1;
+        uint32_t seen_top = 0u, seen_in = 0u;
         op.u.gather.n_offset_dims = 0;
-        (void)parse_u32_list_attr(attrs, alen, "offset_dims", op.u.gather.offset_dims, KER_ACCEL_MAX_RANK, &op.u.gather.n_offset_dims);
-        (void)parse_u32_list_attr(attrs, alen, "collapsed_slice_dims", op.u.gather.collapsed_slice_dims, KER_ACCEL_MAX_RANK, &op.u.gather.n_collapsed);
-        attr_ok = (n_operands == 2u && n_results == 1u) &&
-                  parse_u32_list_attr(attrs, alen, "start_index_map", op.u.gather.start_index_map, KER_ACCEL_MAX_RANK, &op.u.gather.n_start_index_map) &&
-                  parse_attr_int(attrs, alen, "index_vector_dim", &ivd) && ivd >= 0 && ivd <= (int64_t)KER_ACCEL_MAX_RANK &&
-                  parse_attr_array_i64(attrs, alen, "slice_sizes", op.u.gather.slice_sizes, KER_ACCEL_MAX_RANK, &op.u.gather.n_slice_sizes);
-        if (attr_ok) op.u.gather.index_vector_dim = (uint32_t)ivd;
+        op.u.gather.n_collapsed = 0;
+        attr_ok = (n_operands == 2u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 8u, &nkv);
+        for (uint32_t i = 0; attr_ok && i < nkv; i++) {
+            if (kv_eq(&kv[i], "dimension_numbers")) {
+                attr_ok = parse_tagged_kv(kv[i].val, kv[i].vlen, "#stablehlo.gather<", inner, 8u, &ninner);
+                for (uint32_t j = 0; attr_ok && j < ninner; j++) {
+                    if (kv_eq(&inner[j], "offset_dims")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.gather.offset_dims, KER_ACCEL_MAX_RANK, &op.u.gather.n_offset_dims);
+                    } else if (kv_eq(&inner[j], "collapsed_slice_dims")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.gather.collapsed_slice_dims, KER_ACCEL_MAX_RANK, &op.u.gather.n_collapsed);
+                    } else if (kv_eq(&inner[j], "start_index_map")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.gather.start_index_map, KER_ACCEL_MAX_RANK, &op.u.gather.n_start_index_map);
+                        seen_in |= 1u;
+                    } else if (kv_eq(&inner[j], "index_vector_dim")) {
+                        attr_ok = parse_val_int_i64(inner[j].val, inner[j].vlen, &ivd);
+                        seen_in |= 2u;
+                    } else {
+                        attr_ok = 0;
+                    }
+                }
+                seen_top |= 1u;
+            } else if (kv_eq(&kv[i], "slice_sizes")) {
+                attr_ok = parse_val_array_i64(kv[i].val, kv[i].vlen, op.u.gather.slice_sizes, KER_ACCEL_MAX_RANK, &op.u.gather.n_slice_sizes);
+                seen_top |= 2u;
+            } else if (kv_eq(&kv[i], "indices_are_sorted")) {
+                attr_ok = parse_val_bool(kv[i].val, kv[i].vlen, NULL);
+            } else {
+                attr_ok = 0;
+            }
+        }
+        if (attr_ok) {
+            const KhloType *xt = &p->mod->values[operands[0]];
+            const KhloType *it = &p->mod->values[operands[1]];
+            if (seen_top != 3u || seen_in != 3u || ivd < 0 || ivd > (int64_t)it->rank ||
+                op.u.gather.n_slice_sizes != xt->rank) attr_ok = 0;
+            for (uint32_t d = 0; attr_ok && d < xt->rank; d++) {
+                if (op.u.gather.slice_sizes[d] < 0 || op.u.gather.slice_sizes[d] > xt->dims[d]) attr_ok = 0;
+            }
+            for (uint32_t k = 0; attr_ok && k < op.u.gather.n_start_index_map; k++) {
+                if (op.u.gather.start_index_map[k] >= xt->rank) attr_ok = 0;
+            }
+            for (uint32_t k = 0; attr_ok && k < op.u.gather.n_offset_dims; k++) {
+                if (op.u.gather.offset_dims[k] >= res_types[0].rank) attr_ok = 0;
+            }
+            for (uint32_t k = 0; attr_ok && k < op.u.gather.n_collapsed; k++) {
+                if (op.u.gather.collapsed_slice_dims[k] >= xt->rank) attr_ok = 0;
+            }
+            if (attr_ok) op.u.gather.index_vector_dim = (uint32_t)ivd;
+        }
         break;
     }
     case KHLO_OP_SCATTER: {
+        AttrKV kv[8], inner[8]; uint32_t nkv = 0u, ninner = 0u;
         int64_t ivd = -1;
+        uint32_t seen_top = 0u, seen_in = 0u;
         op.u.scatter.n_update_window_dims = 0;
         op.u.scatter.n_inserted_window_dims = 0;
-        (void)parse_u32_list_attr(attrs, alen, "update_window_dims", op.u.scatter.update_window_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_update_window_dims);
-        (void)parse_u32_list_attr(attrs, alen, "inserted_window_dims", op.u.scatter.inserted_window_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_inserted_window_dims);
         attr_ok = (n_operands == 3u && n_results == 1u && n_regions == 1u && reg0 != NULL) &&
-                  parse_u32_list_attr(attrs, alen, "scatter_dims_to_operand_dims", op.u.scatter.scatter_dims_to_operand_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_scatter_dims) &&
-                  parse_attr_int(attrs, alen, "index_vector_dim", &ivd) && ivd >= 0 && ivd <= (int64_t)KER_ACCEL_MAX_RANK &&
+                  parse_braced_kv(attrs, alen, kv, 8u, &nkv) &&
                   detect_binary_region_kind(reg0, &op.u.scatter.combiner_kind);
-        if (attr_ok) op.u.scatter.index_vector_dim = (uint32_t)ivd;
+        for (uint32_t i = 0; attr_ok && i < nkv; i++) {
+            if (kv_eq(&kv[i], "scatter_dimension_numbers")) {
+                attr_ok = parse_tagged_kv(kv[i].val, kv[i].vlen, "#stablehlo.scatter<", inner, 8u, &ninner);
+                for (uint32_t j = 0; attr_ok && j < ninner; j++) {
+                    if (kv_eq(&inner[j], "update_window_dims")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.scatter.update_window_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_update_window_dims);
+                    } else if (kv_eq(&inner[j], "inserted_window_dims")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.scatter.inserted_window_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_inserted_window_dims);
+                    } else if (kv_eq(&inner[j], "scatter_dims_to_operand_dims")) {
+                        attr_ok = parse_val_list_u32(inner[j].val, inner[j].vlen, op.u.scatter.scatter_dims_to_operand_dims, KER_ACCEL_MAX_RANK, &op.u.scatter.n_scatter_dims);
+                        seen_in |= 1u;
+                    } else if (kv_eq(&inner[j], "index_vector_dim")) {
+                        attr_ok = parse_val_int_i64(inner[j].val, inner[j].vlen, &ivd);
+                        seen_in |= 2u;
+                    } else {
+                        attr_ok = 0;
+                    }
+                }
+                seen_top |= 1u;
+            } else if (kv_eq(&kv[i], "indices_are_sorted")) {
+                attr_ok = parse_val_bool(kv[i].val, kv[i].vlen, NULL);
+            } else if (kv_eq(&kv[i], "unique_indices")) {
+                attr_ok = parse_val_bool(kv[i].val, kv[i].vlen, NULL);
+            } else {
+                attr_ok = 0;
+            }
+        }
+        if (attr_ok) {
+            const KhloType *xt = &p->mod->values[operands[0]];
+            const KhloType *it = &p->mod->values[operands[1]];
+            const KhloType *ut = &p->mod->values[operands[2]];
+            if (seen_top != 1u || seen_in != 3u || ivd < 0 || ivd > (int64_t)it->rank) attr_ok = 0;
+            for (uint32_t k = 0; attr_ok && k < op.u.scatter.n_scatter_dims; k++) {
+                if (op.u.scatter.scatter_dims_to_operand_dims[k] >= xt->rank) attr_ok = 0;
+            }
+            for (uint32_t k = 0; attr_ok && k < op.u.scatter.n_update_window_dims; k++) {
+                if (op.u.scatter.update_window_dims[k] >= ut->rank) attr_ok = 0;
+            }
+            for (uint32_t k = 0; attr_ok && k < op.u.scatter.n_inserted_window_dims; k++) {
+                if (op.u.scatter.inserted_window_dims[k] >= xt->rank) attr_ok = 0;
+            }
+            if (attr_ok) op.u.scatter.index_vector_dim = (uint32_t)ivd;
+        }
         op.u.scatter.body = reg0;
         break;
     }
-    case KHLO_OP_DYNAMIC_SLICE:
-        attr_ok = (n_operands >= 1u && n_results == 1u) &&
-                  parse_attr_array_i64(attrs, alen, "slice_sizes", op.u.dyn_slice.slice_sizes, KER_ACCEL_MAX_RANK, &op.u.dyn_slice.n_slice_sizes);
+    case KHLO_OP_DYNAMIC_SLICE: {
+        AttrKV kv[4]; uint32_t nkv = 0u;
+        attr_ok = (n_operands >= 1u && n_results == 1u && n_regions == 0u) &&
+                  parse_braced_kv(attrs, alen, kv, 4u, &nkv) &&
+                  nkv == 1u && kv_eq(&kv[0], "slice_sizes") &&
+                  parse_val_array_i64(kv[0].val, kv[0].vlen, op.u.dyn_slice.slice_sizes, KER_ACCEL_MAX_RANK, &op.u.dyn_slice.n_slice_sizes);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            if (op.u.dyn_slice.n_slice_sizes != at->rank || n_operands != 1u + at->rank) attr_ok = 0;
+            for (uint32_t d = 0; attr_ok && d < at->rank; d++) {
+                if (op.u.dyn_slice.slice_sizes[d] < 0 || op.u.dyn_slice.slice_sizes[d] > at->dims[d]) attr_ok = 0;
+            }
+        }
         break;
-    case KHLO_OP_DYNAMIC_UPDATE_SLICE:
-        attr_ok = (n_operands >= 2u && n_results == 1u);
+    }
+    case KHLO_OP_DYNAMIC_UPDATE_SLICE: {
+        attr_ok = (n_operands >= 2u && n_results == 1u && n_regions == 0u && alen == 0u);
+        if (attr_ok) {
+            const KhloType *at = &p->mod->values[operands[0]];
+            const KhloType *ut = &p->mod->values[operands[1]];
+            if (n_operands != 2u + at->rank || ut->rank != at->rank) attr_ok = 0;
+            for (uint32_t d = 0; attr_ok && d < at->rank; d++) {
+                if (ut->dims[d] > at->dims[d]) attr_ok = 0;
+            }
+        }
         break;
+    }
     case KHLO_OP_WHILE:
         attr_ok = (n_operands == n_results && n_regions == 2u && reg0 != NULL && reg1 != NULL &&
+                   alen == 0u &&
                    reg0->n_args == n_operands && reg0->n_rets == 1u &&
                    reg1->n_args == n_operands && reg1->n_rets == n_operands);
         op.u.while_op.cond = reg0;
@@ -1597,10 +1996,14 @@ static int parse_statement(Parser *p, size_t line, const char *s, size_t len) {
             if (p->n_frames >= KHLO_MAX_NESTING + 2u) {
                 set_err(p, line, "region nesting exceeds limit"); return 0;
             }
-            const char *head = after_name;
             size_t hlen = after_name_len >= 2u ? after_name_len - 2u : 0u;
+            const char *head = trim_view(after_name, hlen, &hlen);
+            size_t cl = 0u;
+            if (!find_matching_close(head, hlen, '(', ')', &cl) || cl != hlen - 1u) {
+                set_err(p, line, "malformed region op operand list"); return 0;
+            }
             Slice *otoks = NULL; size_t nops = 0;
-            if (!extract_value_tokens(head, hlen, &otoks, &nops)) { set_err(p, line, "out of memory"); return 0; }
+            if (!extract_value_tokens(head + 1u, cl - 1u, &otoks, &nops)) { set_err(p, line, "out of memory"); return 0; }
             uint32_t *op_ids = (nops > 0u) ? (uint32_t *)malloc(nops * sizeof(uint32_t)) : NULL;
             if (nops > 0u && !op_ids) { free(otoks); set_err(p, line, "out of memory"); return 0; }
             for (size_t i = 0; i < nops; i++) {
@@ -1641,36 +2044,88 @@ static int parse_statement(Parser *p, size_t line, const char *s, size_t len) {
         const char *sig = rhs + cpos + 3u;
         size_t slen = rhs_len - cpos - 3u;
 
-        /* Extract operands from part before '{' or 'dim_numbers' (for constants there are none) */
+        /* Strictly separate operands from trailing canonical attributes */
         uint32_t *op_ids = NULL;
         uint32_t nops = 0u;
-        if (kind != KHLO_OP_CONSTANT) {
-            const char *op_area = after_name;
-            size_t op_area_len = (size_t)((head + hlen) - after_name);
-            /* Stop before top-level '{' if present so attrs aren't scanned for '%' */
-            for (size_t i = 0; i < op_area_len; i++) {
-                if (op_area[i] == '{') { op_area_len = i; break; }
+        size_t rem_len = (size_t)((head + hlen) - after_name);
+        const char *rem = trim_view(after_name, rem_len, &rem_len);
+        const char *attr_ptr = "";
+        size_t attr_len = 0u;
+        if (kind == KHLO_OP_CONSTANT) {
+            attr_ptr = rem;
+            attr_len = rem_len;
+        } else if (rem_len > 0u && rem[0] == '(') {
+            size_t cl = 0u;
+            if (!find_matching_close(rem, rem_len, '(', ')', &cl)) {
+                set_err(p, line, "unclosed operand list"); return 0;
             }
-            Slice *otoks = NULL; size_t nt = 0;
-            if (!extract_value_tokens(op_area, op_area_len, &otoks, &nt)) {
+            /* Validate every comma-separated item inside (...) is strictly a %value */
+            Slice *parts = NULL; size_t np = 0u;
+            if (!split_top_comma(rem + 1u, cl - 1u, &parts, &np)) {
                 set_err(p, line, "out of memory"); return 0;
             }
-            if (nt > 0u) {
-                op_ids = (uint32_t *)malloc(nt * sizeof(uint32_t));
-                if (!op_ids) { free(otoks); set_err(p, line, "out of memory"); return 0; }
-                for (size_t i = 0; i < nt; i++) {
-                    if (!scope_lookup(p, otoks[i].ptr, otoks[i].len, &op_ids[i])) {
-                        set_err(p, line, "undefined operand %.*s", (int)otoks[i].len, otoks[i].ptr);
-                        free(op_ids); free(otoks); return 0;
+            if (np > 0u) {
+                op_ids = (uint32_t *)malloc(np * sizeof(uint32_t));
+                if (!op_ids) { free(parts); set_err(p, line, "out of memory"); return 0; }
+                for (size_t i = 0; i < np; i++) {
+                    if (parts[i].len < 2u || parts[i].ptr[0] != '%') {
+                        set_err(p, line, "invalid operand token");
+                        free(op_ids); free(parts); return 0;
+                    }
+                    for (size_t j = 1u; j < parts[i].len; j++) {
+                        char ch = parts[i].ptr[j];
+                        if (!(isalnum((unsigned char)ch) || ch == '_' || ch == '#')) {
+                            set_err(p, line, "invalid operand token");
+                            free(op_ids); free(parts); return 0;
+                        }
+                    }
+                    if (!scope_lookup(p, parts[i].ptr, parts[i].len, &op_ids[i])) {
+                        set_err(p, line, "undefined operand %.*s", (int)parts[i].len, parts[i].ptr);
+                        free(op_ids); free(parts); return 0;
                     }
                 }
-                nops = (uint32_t)nt;
+                nops = (uint32_t)np;
             }
-            free(otoks);
+            free(parts);
+            attr_ptr = trim_view(rem + cl + 1u, rem_len - cl - 1u, &attr_len);
+        } else {
+            /* Unquoted form: scan %name operands separated by commas; anything after goes to attr_ptr */
+            size_t cap = 4u;
+            op_ids = (uint32_t *)malloc(cap * sizeof(uint32_t));
+            if (!op_ids) { set_err(p, line, "out of memory"); return 0; }
+            size_t idx = 0u;
+            while (idx < rem_len && rem[idx] == '%') {
+                size_t st = idx++;
+                while (idx < rem_len && (isalnum((unsigned char)rem[idx]) || rem[idx] == '_' || rem[idx] == '#')) idx++;
+                if (idx == st + 1u) { free(op_ids); set_err(p, line, "empty operand name"); return 0; }
+                uint32_t vid = 0u;
+                if (!scope_lookup(p, rem + st, idx - st, &vid)) {
+                    set_err(p, line, "undefined operand %.*s", (int)(idx - st), rem + st);
+                    free(op_ids); return 0;
+                }
+                if (nops == cap) {
+                    cap *= 2u;
+                    uint32_t *ni = (uint32_t *)realloc(op_ids, cap * sizeof(uint32_t));
+                    if (!ni) { free(op_ids); set_err(p, line, "out of memory"); return 0; }
+                    op_ids = ni;
+                }
+                op_ids[nops++] = vid;
+                while (idx < rem_len && isspace((unsigned char)rem[idx])) idx++;
+                if (idx < rem_len && rem[idx] == ',') {
+                    idx++;
+                    while (idx < rem_len && isspace((unsigned char)rem[idx])) idx++;
+                    if (idx >= rem_len || rem[idx] != '%') {
+                        free(op_ids); set_err(p, line, "trailing comma in operand list"); return 0;
+                    }
+                } else {
+                    break;
+                }
+            }
+            attr_ptr = trim_view(rem + idx, rem_len - idx, &attr_len);
         }
 
         int ok = finish_op(p, line, base, base_len, n_results, kind, op_ids, nops,
-                           head, hlen, sig, slen, NULL, NULL, 0u);
+                           attr_ptr, attr_len, sig, slen, NULL, NULL, 0u);
         free(op_ids);
         return ok;
     }

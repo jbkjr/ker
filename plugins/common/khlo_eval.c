@@ -1,8 +1,48 @@
+#pragma STDC FP_CONTRACT OFF
 #include "khlo_eval.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static int i64_add_ok(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return 0;
+    *out = a + b;
+    return 1;
+}
+
+static int i64_sub_ok(int64_t a, int64_t b, int64_t *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return 0;
+    *out = a - b;
+    return 1;
+}
+
+static int i64_mul_ok(int64_t a, int64_t b, int64_t *out) {
+    if (a == 0 || b == 0) { *out = 0; return 1; }
+    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return 0;
+    if (a > 0) {
+        if (b > 0) { if (a > INT64_MAX / b) return 0; }
+        else       { if (b < INT64_MIN / a) return 0; }
+    } else {
+        if (b > 0) { if (a < INT64_MIN / b) return 0; }
+        else       { if (b < INT64_MAX / a) return 0; }
+    }
+    *out = a * b;
+    return 1;
+}
+
+/* Locked v1.1-rc2 pairwise recursive summation in f64 (bit-identical to engine.rs). */
+static double pairwise_sum_f64(const double *v, size_t n) {
+    if (n == 0u) return 0.0;
+    if (n <= 4u) {
+        double acc = v[0];
+        for (size_t k = 1u; k < n; k++) acc += v[k];
+        return acc;
+    }
+    size_t mid = n / 2u;
+    return pairwise_sum_f64(v, mid) + pairwise_sum_f64(v + mid, n - mid);
+}
 
 #define KHLO_WHILE_MAX_ITERS 10000000u
 
@@ -105,7 +145,7 @@ static void apply_binary_elem(KhloOpKind kind, uint32_t dt,
         case KHLO_OP_ADD:      r = (int64_t)((uint64_t)x + (uint64_t)y); break;
         case KHLO_OP_SUBTRACT: r = (int64_t)((uint64_t)x - (uint64_t)y); break;
         case KHLO_OP_MULTIPLY: r = (int64_t)((uint64_t)x * (uint64_t)y); break;
-        case KHLO_OP_DIVIDE:   r = (y != 0) ? (x / y) : 0; break;
+        case KHLO_OP_DIVIDE:   r = (y == 0) ? 0 : ((x == INT64_MIN && y == -1) ? INT64_MIN : (x / y)); break;
         case KHLO_OP_MAXIMUM:  r = (x > y) ? x : y; break;
         case KHLO_OP_MINIMUM:  r = (x < y) ? x : y; break;
         case KHLO_OP_AND:      r = x & y; break;
@@ -413,6 +453,26 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
     case KHLO_OP_SLICE: {
         const KhloType *at = &mod->values[op->inputs[0]];
         const uint8_t *a = slots[op->inputs[0]].data;
+        for (uint32_t d = 0; d < rt->rank; d++) {
+            if (op->u.slice.starts[d] < 0 || op->u.slice.strides[d] <= 0 ||
+                op->u.slice.starts[d] > at->dims[d]) {
+                ev_err(err_buf, err_cap, "khlo_eval: slice out of bounds");
+                return KA_E_SHAPE;
+            }
+            if (rt->dims[d] > 0) {
+                if (op->u.slice.starts[d] >= at->dims[d]) {
+                    ev_err(err_buf, err_cap, "khlo_eval: slice start out of bounds");
+                    return KA_E_SHAPE;
+                }
+                uint64_t last_idx = (uint64_t)(rt->dims[d] - 1);
+                uint64_t step = (uint64_t)op->u.slice.strides[d];
+                uint64_t max_off = (uint64_t)(at->dims[d] - 1 - op->u.slice.starts[d]);
+                if (last_idx > max_off / step) {
+                    ev_err(err_buf, err_cap, "khlo_eval: slice extent out of bounds");
+                    return KA_E_SHAPE;
+                }
+            }
+        }
         uint64_t astrides[KER_ACCEL_MAX_RANK];
         compute_strides(at, astrides);
         uint64_t ocoords[KER_ACCEL_MAX_RANK];
@@ -432,6 +492,12 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         const KhloType *at = &mod->values[op->inputs[0]];
         const uint8_t *a = slots[op->inputs[0]].data;
         const uint8_t *pv = slots[op->inputs[1]].data;
+        for (uint32_t d = 0; d < rt->rank; d++) {
+            if (op->u.pad.interior[d] < 0) {
+                ev_err(err_buf, err_cap, "khlo_eval: negative interior padding");
+                return KA_E_SHAPE;
+            }
+        }
         uint64_t astrides[KER_ACCEL_MAX_RANK];
         compute_strides(at, astrides);
         uint64_t ocoords[KER_ACCEL_MAX_RANK];
@@ -440,12 +506,21 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
             int in_src = 1;
             uint64_t aoff = 0u;
             for (uint32_t d = 0; d < rt->rank; d++) {
-                int64_t shifted = (int64_t)ocoords[d] - op->u.pad.low[d];
-                int64_t step = 1 + op->u.pad.interior[d];
-                if (shifted < 0 || (shifted % step) != 0) { in_src = 0; break; }
-                int64_t sc = shifted / step;
-                if (sc < 0 || sc >= at->dims[d]) { in_src = 0; break; }
-                aoff += (uint64_t)sc * astrides[d];
+                int64_t lo = op->u.pad.low[d];
+                uint64_t shifted = 0u;
+                if (lo >= 0) {
+                    if (ocoords[d] < (uint64_t)lo) { in_src = 0; break; }
+                    shifted = ocoords[d] - (uint64_t)lo;
+                } else {
+                    uint64_t neg_lo = (uint64_t)(-(lo + 1)) + 1u;
+                    if (ocoords[d] > UINT64_MAX - neg_lo) { in_src = 0; break; }
+                    shifted = ocoords[d] + neg_lo;
+                }
+                uint64_t step = (uint64_t)op->u.pad.interior[d] + 1u;
+                if ((shifted % step) != 0u) { in_src = 0; break; }
+                uint64_t sc = shifted / step;
+                if (sc >= (uint64_t)at->dims[d]) { in_src = 0; break; }
+                aoff += sc * astrides[d];
             }
             memcpy(out + i * resz, in_src ? (a + aoff * resz) : pv, resz);
         }
@@ -476,20 +551,24 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         uint32_t ax = op->u.concat.axis;
         uint64_t ostrides[KER_ACCEL_MAX_RANK];
         compute_strides(rt, ostrides);
-        int64_t ax_off = 0;
+        uint64_t ax_off = 0u;
         for (uint32_t k = 0; k < op->n_inputs; k++) {
             const KhloType *it = &mod->values[op->inputs[k]];
             const uint8_t *in = slots[op->inputs[k]].data;
+            if ((uint64_t)it->dims[ax] > (uint64_t)rt->dims[ax] - ax_off) {
+                ev_err(err_buf, err_cap, "khlo_eval: concat axis overflow");
+                return KA_E_SHAPE;
+            }
             uint64_t inumel = 0;
             (void)khlo_type_numel(it, &inumel);
             uint64_t icoords[KER_ACCEL_MAX_RANK];
             for (uint64_t i = 0; i < inumel; i++) {
                 unravel_index(i, it, icoords);
-                icoords[ax] += (uint64_t)ax_off;
+                icoords[ax] += ax_off;
                 uint64_t ooff = ravel_index(icoords, ostrides, rt->rank);
                 memcpy(out + ooff * resz, in + i * resz, resz);
             }
-            ax_off += it->dims[ax];
+            ax_off += (uint64_t)it->dims[ax];
         }
         return KA_OK;
     }
@@ -500,6 +579,63 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         const uint8_t *init = slots[op->inputs[1]].data;
         int is_red[KER_ACCEL_MAX_RANK] = {0};
         for (uint32_t d = 0; d < op->u.reduce.n_dims; d++) is_red[op->u.reduce.dims[d]] = 1;
+
+        /* Locked v1.1-rc2 rule: float ADD reduction gathers each output slice as f64,
+         * runs pairwise recursive summation in f64, combines with init in f64, and
+         * rounds ONCE to the output dtype via exact RNE (round-to-odd for F16/BF16). */
+        if (op->u.reduce.reducer_kind == KHLO_OP_ADD && khlo_dtype_is_float(rt->dtype)) {
+            uint32_t keep[KER_ACCEL_MAX_RANK], rax[KER_ACCEL_MAX_RANK];
+            uint32_t ko = 0u, kr = 0u;
+            KhloType red_t;
+            memset(&red_t, 0, sizeof red_t);
+            red_t.dtype = rt->dtype;
+            for (uint32_t d = 0; d < at->rank; d++) {
+                if (is_red[d]) {
+                    rax[kr++] = d;
+                    red_t.dims[red_t.rank++] = at->dims[d];
+                } else {
+                    keep[ko++] = d;
+                }
+            }
+            uint64_t rn = 1u;
+            if (!khlo_type_numel(&red_t, &rn)) {
+                ev_err(err_buf, err_cap, "khlo_eval: reduce slice numel overflow");
+                return KA_E_SHAPE;
+            }
+            if (rn == 0u) {
+                for (uint64_t o = 0; o < rnumel; o++) memcpy(out + o * resz, init, resz);
+                return KA_OK;
+            }
+            if (rn > SIZE_MAX / sizeof(double)) {
+                ev_err(err_buf, err_cap, "khlo_eval: oom");
+                return KA_E_OOM;
+            }
+            double *g = (double *)malloc((size_t)rn * sizeof(double));
+            if (!g) {
+                ev_err(err_buf, err_cap, "khlo_eval: oom");
+                return KA_E_OOM;
+            }
+            uint64_t astrides[KER_ACCEL_MAX_RANK];
+            compute_strides(at, astrides);
+            double init_v = load_f64(init, rt->dtype, 0u);
+            uint64_t ocoords[KER_ACCEL_MAX_RANK], rcoords[KER_ACCEL_MAX_RANK];
+            for (uint64_t o = 0; o < rnumel; o++) {
+                unravel_index(o, rt, ocoords);
+                uint64_t base = 0u;
+                for (uint32_t k = 0; k < ko; k++) base += ocoords[k] * astrides[keep[k]];
+                for (uint64_t ri = 0; ri < rn; ri++) {
+                    unravel_index(ri, &red_t, rcoords);
+                    uint64_t aoff = base;
+                    for (uint32_t k = 0; k < kr; k++) aoff += rcoords[k] * astrides[rax[k]];
+                    g[ri] = load_f64(a, at->dtype, aoff);
+                }
+                double s = pairwise_sum_f64(g, (size_t)rn);
+                store_f64(out, rt->dtype, o, s + init_v);
+            }
+            free(g);
+            return KA_OK;
+        }
+
         /* Initialize output with init scalar */
         for (uint64_t i = 0; i < rnumel; i++) memcpy(out + i * resz, init, resz);
         uint64_t an = 0;
@@ -574,7 +710,9 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
                     }
                     uint64_t aoff = ravel_index(acoords, astrides, at->rank);
                     uint64_t boff = ravel_index(bcoords, bstrides, bt->rank);
-                    acc += load_i64(a, rt->dtype, aoff) * load_i64(b, rt->dtype, boff);
+                    uint64_t pa = (uint64_t)load_i64(a, rt->dtype, aoff);
+                    uint64_t pb = (uint64_t)load_i64(b, rt->dtype, boff);
+                    acc = (int64_t)((uint64_t)acc + pa * pb);
                 }
                 store_i64(out, rt->dtype, oi, acc);
             } else {
@@ -632,15 +770,27 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
             for (int64_t ci = 0; ci < cin; ci++) {
                 lcoords[op->u.conv.lhs_feat] = (uint64_t)ci;
                 kcoords[op->u.conv.rhs_in_feat] = (uint64_t)ci;
+                if (op->u.conv.lhs_dilate[0] <= 0 || op->u.conv.lhs_dilate[1] <= 0) {
+                    ev_err(err_buf, err_cap, "khlo_eval: conv lhs_dilate must be > 0");
+                    return KA_E_SHAPE;
+                }
                 for (int64_t r0 = 0; r0 < kh; r0++) {
-                    int64_t h_dil = oh * op->u.conv.stride[0] - op->u.conv.pad_lo[0] + r0 * op->u.conv.rhs_dilate[0];
+                    int64_t t0 = 0, t1 = 0, t2 = 0, h_dil = 0;
+                    if (!i64_mul_ok(oh, op->u.conv.stride[0], &t0) ||
+                        !i64_sub_ok(t0, op->u.conv.pad_lo[0], &t1) ||
+                        !i64_mul_ok(r0, op->u.conv.rhs_dilate[0], &t2) ||
+                        !i64_add_ok(t1, t2, &h_dil)) continue;
                     if (h_dil < 0 || (h_dil % op->u.conv.lhs_dilate[0]) != 0) continue;
                     int64_t h_in = h_dil / op->u.conv.lhs_dilate[0];
                     if (h_in < 0 || h_in >= lh) continue;
                     lcoords[op->u.conv.lhs_spatial[0]] = (uint64_t)h_in;
                     kcoords[op->u.conv.rhs_spatial[0]] = (uint64_t)r0;
                     for (int64_t r1 = 0; r1 < kw; r1++) {
-                        int64_t w_dil = ow * op->u.conv.stride[1] - op->u.conv.pad_lo[1] + r1 * op->u.conv.rhs_dilate[1];
+                        int64_t u0 = 0, u1 = 0, u2 = 0, w_dil = 0;
+                        if (!i64_mul_ok(ow, op->u.conv.stride[1], &u0) ||
+                            !i64_sub_ok(u0, op->u.conv.pad_lo[1], &u1) ||
+                            !i64_mul_ok(r1, op->u.conv.rhs_dilate[1], &u2) ||
+                            !i64_add_ok(u1, u2, &w_dil)) continue;
                         if (w_dil < 0 || (w_dil % op->u.conv.lhs_dilate[1]) != 0) continue;
                         int64_t w_in = w_dil / op->u.conv.lhs_dilate[1];
                         if (w_in < 0 || w_in >= lw) continue;
@@ -699,10 +849,18 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
                 uint64_t ioff = ravel_index(icoords, istrides, it->rank);
                 int64_t sv = load_i64(idx, it->dtype, ioff);
                 uint32_t xd = op->u.gather.start_index_map[k];
-                int64_t max_s = xt->dims[xd] - op->u.gather.slice_sizes[xd];
-                if (max_s < 0) max_s = 0;
+                int64_t sl = op->u.gather.slice_sizes[xd];
+                if (sl < 0 || sl > xt->dims[xd]) {
+                    ev_err(err_buf, err_cap, "khlo_eval: gather slice_size out of bounds");
+                    return KA_E_SHAPE;
+                }
+                int64_t max_s = xt->dims[xd] - sl;
                 if (sv < 0) sv = 0;
                 if (sv > max_s) sv = max_s;
+                if ((uint64_t)sv >= (uint64_t)xt->dims[xd] - xcoords[xd]) {
+                    ev_err(err_buf, err_cap, "khlo_eval: gather index out of bounds");
+                    return KA_E_SHAPE;
+                }
                 xcoords[xd] += (uint64_t)sv;
             }
             uint64_t xoff = ravel_index(xcoords, xstrides, xt->rank);
@@ -781,7 +939,7 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
                         if (win_xdims[wi] == d) { wlen = win_t.dims[wi]; break; }
                     }
                 }
-                if (start_x[d] < 0 || start_x[d] + wlen > xt->dims[d]) { valid = 0; break; }
+                if (start_x[d] < 0 || wlen < 0 || wlen > xt->dims[d] || start_x[d] > xt->dims[d] - wlen) { valid = 0; break; }
             }
             if (!valid) continue;
 
@@ -813,8 +971,12 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         for (uint32_t d = 0; d < at->rank; d++) {
             const KhloType *st = &mod->values[op->inputs[1u + d]];
             int64_t s = load_i64(slots[op->inputs[1u + d]].data, st->dtype, 0u);
-            int64_t max_s = at->dims[d] - op->u.dyn_slice.slice_sizes[d];
-            if (max_s < 0) max_s = 0;
+            int64_t sl = op->u.dyn_slice.slice_sizes[d];
+            if (sl < 0 || sl > at->dims[d]) {
+                ev_err(err_buf, err_cap, "khlo_eval: dynamic_slice size out of bounds");
+                return KA_E_SHAPE;
+            }
+            int64_t max_s = at->dims[d] - sl;
             if (s < 0) s = 0;
             if (s > max_s) s = max_s;
             starts[d] = s;
@@ -843,8 +1005,11 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         for (uint32_t d = 0; d < at->rank; d++) {
             const KhloType *st = &mod->values[op->inputs[2u + d]];
             int64_t s = load_i64(slots[op->inputs[2u + d]].data, st->dtype, 0u);
+            if (ut->dims[d] < 0 || ut->dims[d] > at->dims[d]) {
+                ev_err(err_buf, err_cap, "khlo_eval: dynamic_update_slice size out of bounds");
+                return KA_E_SHAPE;
+            }
             int64_t max_s = at->dims[d] - ut->dims[d];
-            if (max_s < 0) max_s = 0;
             if (s < 0) s = 0;
             if (s > max_s) s = max_s;
             starts[d] = s;
