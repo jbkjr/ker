@@ -2558,18 +2558,45 @@ KtTensor *kt_tensor_scatter_add(KtCtx *c, const KtTensor *base, uint32_t axis,
     size_t inner_sz = (size_t)inner;
     size_t axis_stride = (size_t)bd[axis] * inner_sz;
 
-    /* Deterministic index order: outer -> j in 0..nidx-1 -> inner. */
-    for (uint64_t o = 0; o < outer; o++) {
-        unsigned char *d_outer = dp + (size_t)o * axis_stride * elem;
-        const unsigned char *u_outer = up + (size_t)o * nidx * inner_sz * elem;
-        for (size_t j = 0; j < nidx; j++) {
-            int64_t dst_idx = idx_vals[j];
-            unsigned char *d_row = d_outer + (size_t)dst_idx * inner_sz * elem;
-            const unsigned char *u_row = u_outer + j * inner_sz * elem;
-            for (size_t in = 0; in < inner_sz; in++) {
-                unsigned char *de = d_row + in * elem;
-                const unsigned char *ue = u_row + in * elem;
-                apply_bop_elem(c, dtype, KT_BOP_ADD, de, de, ue);
+    /* Deterministic index order: outer -> j in 0..nidx-1 -> inner.
+     * H3: Float dtypes accumulate per destination cell in f64 and round ONCE via RNE. */
+    if (kt_tensor_dtype_is_float(dtype)) {
+        KtStorage *acc_s = kt_storage_new_tensor(c, KT_DTYPE_F64, NULL,
+                                                 checked_mul_sz(c, base_numel, sizeof(double)));
+        double *acc = (double *)acc_s->data;
+        for (size_t i = 0; i < base_numel; i++) {
+            acc[i] = elem_read_f64(dtype, dp + i * elem);
+        }
+        for (uint64_t o = 0; o < outer; o++) {
+            size_t d_outer_off = (size_t)o * axis_stride;
+            const unsigned char *u_outer = up + (size_t)o * nidx * inner_sz * elem;
+            for (size_t j = 0; j < nidx; j++) {
+                int64_t dst_idx = idx_vals[j];
+                size_t d_row_off = d_outer_off + (size_t)dst_idx * inner_sz;
+                const unsigned char *u_row = u_outer + j * inner_sz * elem;
+                for (size_t in = 0; in < inner_sz; in++) {
+                    const unsigned char *ue = u_row + in * elem;
+                    acc[d_row_off + in] += elem_read_f64(dtype, ue);
+                }
+            }
+        }
+        for (size_t i = 0; i < base_numel; i++) {
+            elem_write_f64(dtype, dp + i * elem, acc[i]);
+        }
+        kt_drop(c, &acc_s->h);
+    } else {
+        for (uint64_t o = 0; o < outer; o++) {
+            unsigned char *d_outer = dp + (size_t)o * axis_stride * elem;
+            const unsigned char *u_outer = up + (size_t)o * nidx * inner_sz * elem;
+            for (size_t j = 0; j < nidx; j++) {
+                int64_t dst_idx = idx_vals[j];
+                unsigned char *d_row = d_outer + (size_t)dst_idx * inner_sz * elem;
+                const unsigned char *u_row = u_outer + j * inner_sz * elem;
+                for (size_t in = 0; in < inner_sz; in++) {
+                    unsigned char *de = d_row + in * elem;
+                    const unsigned char *ue = u_row + in * elem;
+                    apply_bop_elem(c, dtype, KT_BOP_ADD, de, de, ue);
+                }
             }
         }
     }

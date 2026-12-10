@@ -1504,7 +1504,15 @@ static int finish_op(Parser *p, size_t line, const char *base, size_t base_len, 
             if (seen_top != 3u || seen_in != 3u || ivd < 0 || ivd > (int64_t)it->rank ||
                 op.u.gather.n_slice_sizes != xt->rank) attr_ok = 0;
             for (uint32_t d = 0; attr_ok && d < xt->rank; d++) {
-                if (op.u.gather.slice_sizes[d] < 0 || op.u.gather.slice_sizes[d] > xt->dims[d]) attr_ok = 0;
+                int collapsed = 0;
+                for (uint32_t ci = 0; ci < op.u.gather.n_collapsed; ci++) {
+                    if (op.u.gather.collapsed_slice_dims[ci] == d) collapsed = 1;
+                }
+                if (op.u.gather.slice_sizes[d] < 0 ||
+                    (op.u.gather.slice_sizes[d] > xt->dims[d] &&
+                     !(xt->dims[d] == 0 && collapsed && op.u.gather.slice_sizes[d] == 1))) {
+                    attr_ok = 0;
+                }
             }
             for (uint32_t k = 0; attr_ok && k < op.u.gather.n_start_index_map; k++) {
                 if (op.u.gather.start_index_map[k] >= xt->rank) attr_ok = 0;
