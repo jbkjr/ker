@@ -362,6 +362,9 @@ impl<'p> Lx<'p> {
             IrType::Bool => self.t_prim("Bool"),
             IrType::Cap(e) if self.is_dir_effect(*e) => self.t_prim("Dir"),
             IrType::Tensor(..) => self.t_prim("Tensor"),
+            // v1.1: a `DeviceTensor[t, s, d]` (its type arguments phantom)
+            // is a reference-counted `KtDevBox` runtime object.
+            IrType::Adt(..) if self.is_device_tensor(t) => self.t_prim("DevBox"),
             IrType::Unit | IrType::Cap(_) => self.t_unit(),
             IrType::I8 => self.t_prim("I8"),
             IrType::I16 => self.t_prim("I16"),
@@ -564,6 +567,7 @@ impl<'p> Lx<'p> {
             IrType::Float => Class::F64,
             IrType::Cap(e) if self.is_dir_effect(*e) => Class::Ref,
             IrType::Tensor(..) => Class::Ref,
+            IrType::Adt(..) if self.is_device_tensor(t) => Class::Ref,
             IrType::Unit | IrType::Cap(_) => Class::Unit,
             IrType::Bool => Class::Bool,
             IrType::I8 => Class::Sized(lir::ScalarKind::I8),
@@ -645,6 +649,7 @@ impl<'p> Lx<'p> {
                     "uniform" => Some(RtOp::HostRandUniform),
                     "rand_int" => Some(RtOp::HostRandInt),
                     "bench_reset_stats" => Some(RtOp::HostBenchResetStats),
+                    "bench_report_stats" if self.p.device.used => Some(RtOp::Device(lir::DevRt::ReportStats)),
                     "bench_report_stats" => Some(RtOp::HostBenchReportStats),
                     _ => None,
                 })
@@ -4215,7 +4220,7 @@ impl<'p> Lx<'p> {
             | B::DeviceKernel
             | B::DeviceCompile
             | B::DeviceRun
-            | B::DeviceDonate => return self.device_builtin(sc, op, args, vals, vty),
+            | B::DeviceTakeDev => return self.device_builtin(sc, op, args, vals, vty),
             B::IntAdd | B::IntSub | B::IntMul => {
                 let n = match op {
                     B::IntAdd => "add_i64",
@@ -5372,6 +5377,11 @@ fn coll_scalar(t: &IrType) -> Option<(lir::ValTag, Option<lir::KeyKind>)> {
 }
 
 impl<'p> Lx<'p> {
+    /// Whether `t` is the std `DeviceTensor[t, s, d]` (a `DevBox`).
+    fn is_device_tensor(&self, t: &IrType) -> bool {
+        matches!(t, IrType::Adt(idx, _) if self.p.types.get(idx.index()).is_some_and(|d| d.name == "DeviceTensor") && self.p.std_type("DeviceTensor") == Some(*idx))
+    }
+
     /// The runtime collection behind `t`, if `t` is one.
     fn rt_coll(&self, t: &IrType) -> Option<RtColl> {
         let IrType::Adt(idx, args) = t else { return None };
@@ -6150,7 +6160,8 @@ impl<'p> Lx<'p> {
     }
 
     /// A v1.1 `std::device` primitive: a call of a generated
-    /// `kt_c11_dev_*` wrapper (effectful; handles are `Int`s). A kernel
+    /// `kt_c11_dev_*` wrapper (effectful; session and program handles are
+    /// `Int`s, a device tensor is a `DevBox` runtime object). A kernel
     /// (`prim::device_kernel`) is its baked spec's index.
     fn device_builtin(&mut self, sc: &mut Scope, op: ir::BuiltinOp, args: &[Atom], vals: Vec<(E, IrType)>, vty: &IrType) -> R<(E, IrType)> {
         use ir::BuiltinOp as B;
@@ -6181,24 +6192,30 @@ impl<'p> Lx<'p> {
                 (dev(self, D::TakeTensor, tt, vec![]), vty.clone())
             }
             B::DeviceTakeOutputs => {
-                let ai = IrType::Array(Box::new(IrType::Int));
-                let mt = self.tyx(sc, &ai)?;
-                (dev(self, D::TakeOutputs, mt, vec![]), ai)
+                // An `Array[DeviceTensor[..]]`: boxes in `KtValue` slots.
+                let mt = self.tyx(sc, vty)?;
+                (dev(self, D::TakeOutputs, mt, vec![]), vty.clone())
             }
             B::DeviceUpload => {
                 let h = int(self, sc, 0)?;
                 (dev(self, D::Upload, it, vec![h, vals[1].0]), IrType::Int)
             }
-            B::DeviceDownload | B::DeviceCompile => {
-                let h = int(self, sc, 0)?;
-                let x = int(self, sc, if op == B::DeviceCompile { 2 } else { 1 })?;
-                let k = if op == B::DeviceCompile { D::Compile } else { D::Download };
-                (dev(self, k, it, vec![h, x]), IrType::Int)
+            B::DeviceTakeDev => {
+                let bt = self.t_prim("DevBox");
+                (dev(self, D::TakeDev, bt, vec![]), vty.clone())
             }
-            B::DeviceSync | B::DeviceDonate => {
+            B::DeviceDownload => {
                 let h = int(self, sc, 0)?;
-                let k = if op == B::DeviceSync { D::Sync } else { D::Donate };
-                (dev(self, k, it, vec![h]), IrType::Int)
+                (dev(self, D::Download, it, vec![h, vals[1].0]), IrType::Int)
+            }
+            B::DeviceCompile => {
+                let h = int(self, sc, 0)?;
+                let x = int(self, sc, 2)?;
+                (dev(self, D::Compile, it, vec![h, x]), IrType::Int)
+            }
+            B::DeviceSync => {
+                let h = int(self, sc, 0)?;
+                (dev(self, D::Sync, it, vec![h]), IrType::Int)
             }
             B::DeviceInfo => {
                 let h = int(self, sc, 0)?;
@@ -6206,10 +6223,7 @@ impl<'p> Lx<'p> {
             }
             B::DeviceRun => {
                 let (h, p) = (int(self, sc, 0)?, int(self, sc, 1)?);
-                let ai = IrType::Array(Box::new(IrType::Int));
-                let (e, t) = vals[2].clone();
-                let ins = self.coerce(sc, e, &t, &ai)?;
-                (dev(self, D::Run, it, vec![h, p, ins]), IrType::Int)
+                (dev(self, D::Run, it, vec![h, p, vals[2].0]), IrType::Int)
             }
             B::DeviceKernel => {
                 let key = match args.get(1) {

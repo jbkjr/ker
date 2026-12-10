@@ -515,6 +515,9 @@ fn flatten_traced(g: &mut DiffGraph, v: &Value, t: &ArgTree, outs: &mut Vec<Node
                 Value::Tensor(x) => Ok(g.constant((**x).clone())),
                 Value::Float(x) => g.scalar(*dtype, *x),
                 Value::F32(x) => g.scalar(*dtype, *x as f64),
+                // A kernel's `Int` / `Bool` result (a rank-0 tensor).
+                Value::Int(i) if *dtype == DType::I64 => Ok(g.constant(crate::tensor::TensorVal::scalar_i64(DType::I64, *i).map_err(|e| ("E_AD_UNSUPPORTED".to_string(), format!("{e:?}")))?)),
+                Value::Bool(b) if *dtype == DType::Bool => g.scalar(DType::Bool, *b as u8 as f64),
                 _ => return Err(bad()),
             };
             outs.push(n.map_err(|e| (e.code().to_string(), e.to_string()))?);

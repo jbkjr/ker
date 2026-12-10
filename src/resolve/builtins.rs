@@ -133,15 +133,15 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("device_take_handle", Some("prim"), "() -> Int", &[], "Internal: the handle the last device primitive produced."),
     ("device_take_err", Some("prim"), "() -> String", &[], "Internal: the message of the last device failure."),
     ("device_take_tensor", Some("prim"), "() -> Tensor[t, s]", &[], "Internal: the host tensor the last download produced."),
-    ("device_take_outputs", Some("prim"), "() -> Array[Int]", &[], "Internal: the output handles of the last kernel run."),
+    ("device_take_outputs", Some("prim"), "() -> Array[a]", &[], "Internal: the output device tensors of the last kernel run."),
     ("device_upload", Some("prim"), "(Int, Tensor[t, s]) -> Int", &[], "Internal: copy a host tensor to a session (status)."),
-    ("device_download", Some("prim"), "(Int, Int) -> Int", &[], "Internal: copy a device tensor to the host (status)."),
+    ("device_take_dev", Some("prim"), "() -> a", &[], "Internal: the device tensor the last upload produced."),
+    ("device_download", Some("prim"), "(Int, a) -> Int", &[], "Internal: copy a device tensor to the host (status)."),
     ("device_sync", Some("prim"), "(Int) -> Int", &[], "Internal: drain a session (status)."),
     ("device_info", Some("prim"), "(Int) -> String", &[], "Internal: a session's capability string."),
     ("device_kernel", Some("prim"), "(a, String) -> Int", &[], "Internal: the evaluator's handle on a compiled kernel's function (0 natively)."),
     ("device_compile", Some("prim"), "(Int, String, Int) -> Int", &[], "Internal: compile a baked kernel spec on a session (status)."),
-    ("device_run", Some("prim"), "(Int, Int, Array[Int]) -> Int", &[], "Internal: run a compiled kernel on input handles (status); a donated input is consumed."),
-    ("device_donate", Some("prim"), "(Int) -> Int", &[], "Internal: mark a device tensor handle for donation to the next kernel run."),
+    ("device_run", Some("prim"), "(Int, Int, Array[a]) -> Int", &[], "Internal: run a compiled kernel on input device tensors (status); a uniquely referenced input is handed to the run."),
 ];
 
 /// v1.1: the `std::device` operations the checker types itself.

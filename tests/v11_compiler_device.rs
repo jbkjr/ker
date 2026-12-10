@@ -216,7 +216,10 @@ fn pin_device(dir: &Path, name: &str, manifest: &str, target: &str) -> String {
     device_section(name, &sha(&plugin_bytes(name)), &sha(manifest.as_bytes()), target)
 }
 
-const METAL_MANIFEST: &str = "[accel]\nname = \"metal\"\nabi = 1\ndtypes = [\"f32\", \"f16\", \"bf16\", \"i64\", \"i32\", \"bool\"]\nnumerics = \"no fast-math; f32 accumulation\"\nacc_f16 = \"f32\"\nacc_bf16 = \"f32\"\n";
+const METAL_MANIFEST: &str = "[accel]\nname = \"metal\"\nabi = 1\ndtypes = [\"f32\", \"f16\", \"bf16\", \"i64\", \"i32\", \"bool\"]\nnumerics = \"no fast-math; f32 accumulation\"\nacc_f16 = \"f32\"\nacc_bf16 = \"f32\"\ntarget = \"metal:0\"\n";
+
+/// A deterministic CPU plugin's manifest (the PJRT CPU reference).
+const CPU_REF_MANIFEST: &str = "[accel]\nname = \"cpu\"\nabi = 1\ndtypes = [\"f64\", \"f32\", \"i64\", \"bool\"]\ntarget = \"pjrt:cpu_ref\"\ndeterministic_cpu = true\n";
 
 // ---------------------------------------------------------------------------
 // 1. AD: F32 / F16 / BF16 losses keep their dtype; finite differences
@@ -548,11 +551,17 @@ const APP_MAIN: &str = "use trainer\n\nfn main() -> Unit ! {Console, DeviceOpen}
 /// A workspace whose dependency `trainer` opens "metal": the root pins
 /// metal and grants `trainer` the `grant` lines (at its digest).
 fn trainer_workspace(t: &Temp, grant: &str) {
+    dep_workspace(t, TRAINER_LIB, ("metal", METAL_MANIFEST, "metal:0"), grant);
+}
+
+/// A workspace whose dependency `trainer` is `lib`: the root pins device
+/// `pin` (name, manifest, target) and grants `trainer` the `grant` lines.
+fn dep_workspace(t: &Temp, lib: &str, (dev, dev_manifest, target): (&str, &str, &str), grant: &str) {
     t.file("trainer/ker.toml", &manifest("trainer", &[]));
-    t.file("trainer/src/lib.ker", TRAINER_LIB);
+    t.file("trainer/src/lib.ker", lib);
     t.file("app/ker.toml", &manifest("app", &[("trainer", "../trainer")]));
     t.file("app/src/main.ker", APP_MAIN);
-    let pin = pin_device(&t.path("app"), "metal", METAL_MANIFEST, "metal:0");
+    let pin = pin_device(&t.path("app"), dev, dev_manifest, target);
     // A first check names the dependency's digest.
     t.file("app/ker.caps", &format!("[grant.trainer]\ndigest = \"sha256:{}\"\ncaps = [\"Device\"]\n\n{pin}", "0".repeat(64)));
     let (_, err) = text(&ker(&["check"], &t.path("app")));
@@ -575,6 +584,47 @@ fn a_dependency_device_must_be_granted() {
     assert_eq!(ok_out(&["run", "--eval"], &t.path("app")), "1\n");
 }
 
+/// v1.1-rc2 (Fable FB-3, Daybreak DB-H1): a dependency's open sites come
+/// from its checked AST (recorded in its `.kiface`), not a text scan, so a
+/// space or a comment before the name, a closure, an impl method or a
+/// trait default cannot hide a device from `ker.caps`.
+#[test]
+fn every_dependency_open_site_needs_a_device_grant() {
+    let sig = "pub fn on(n: Int) -> Int ! {DeviceOpen, Throw[DeviceError]}";
+    let body = "with gpu <- device::open(\"pjrt_ref\")\n  device::sync(gpu)";
+    let trait_decl = "pub trait Run[a] {\n  fn run(x: a) -> Int ! {DeviceOpen, Throw[DeviceError]}\n}\n";
+    let variants = [
+        ("space", format!("{sig} {{\n  with gpu <- device::open (\"pjrt_ref\")\n  device::sync(gpu)\n  n\n}}\n")),
+        ("comment", format!("{sig} {{\n  with gpu <- device::open( // the CPU reference\n    \"pjrt_ref\")\n  device::sync(gpu)\n  n\n}}\n")),
+        ("closure", format!("{sig} {{\n  let go = fn() {{\n    {body}\n    n\n  }}\n  go()\n}}\n")),
+        ("impl_method", format!("{trait_decl}\nimpl Run[Int] {{\n  fn run(x: Int) -> Int ! {{DeviceOpen, Throw[DeviceError]}} {{\n    {body}\n    x\n  }}\n}}\n\n{sig} {{\n  run(n)\n}}\n")),
+        (
+            "trait_default",
+            format!("pub trait Run[a] {{\n  fn run(x: a) -> Int ! {{DeviceOpen, Throw[DeviceError]}} {{\n    {body}\n    1\n  }}\n}}\n\nimpl Run[Int] {{\n}}\n\n{sig} {{\n  run(n)\n}}\n"),
+        ),
+    ];
+    let pin = ("pjrt_ref", CPU_REF_MANIFEST, "pjrt:cpu_ref");
+    for (what, lib) in &variants {
+        // The library itself checks: the site is a real open.
+        let t = Temp::new(&format!("site_{what}"));
+        dep_workspace(&t, lib, pin, "caps = [\"Device\"]\n");
+        let (out, err) = text(&ker(&["check"], &t.path("app")));
+        assert!(err.contains("E_CAPS_UNGRANTED") && err.contains("pjrt_ref"), "{what}: a `Device` grant without `devices` admitted the dependency\n{lib}\n{out}\n{err}");
+        // Granting the device admits it, and the `.kiface` records it.
+        let t = Temp::new(&format!("site_{what}_ok"));
+        dep_workspace(&t, lib, pin, "caps = [\"Device\"]\ndevices = [\"pjrt_ref\"]\n");
+        let (out, err) = text(&ker(&["check"], &t.path("app")));
+        assert!(!err.contains("E_CAPS_UNGRANTED") && !err.contains("error"), "{what}: the granted device was refused\n{lib}\n{out}\n{err}");
+    }
+    // The interface records the open sites of the checked AST (here on the
+    // pin-free oracle, behind a comment).
+    let lib = variants[1].1.replace("pjrt_ref", "reference");
+    let k = ker::pkg::kiface::extract_kiface_from_source("trainer", "trainer", &lib).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(k.devices, vec!["reference".to_string()]);
+    let back = ker::pkg::kiface::Kiface::decode(&k.encode()).unwrap();
+    assert_eq!(back.devices, k.devices);
+}
+
 #[test]
 fn a_granted_device_must_be_pinned() {
     let e = ker::pkg::caps::parse_caps(&format!("[grant.trainer]\ndigest = \"sha256:{}\"\ncaps = [\"Device\"]\ndevices = [\"metal\"]\n", "0".repeat(64))).unwrap_err();
@@ -593,6 +643,30 @@ fn trust_ker_cannot_vouch_for_device_code() {
     t.file("app/trust.ker", &format!("trusted pure wrapped {{\n  symbol = \"wrapped\"\n  foreign_lib_digest = \"sha256:{z}\"\n  source_digest = \"sha256:{z}\"\n  reviewer = \"x\"\n  note = \"y\"\n}}\n"));
     let (out, err) = text(&ker(&["check"], &t.path("app")));
     assert!(format!("{out}{err}").contains("E_TRUST_DEVICE"), "{out}\n{err}");
+}
+
+/// v1.1-rc2 (Fable H5): a wrapper that runs no device code itself but
+/// returns a function that does (directly, or inside a tuple) is still
+/// device code to trust.ker: `ker audit`'s latent-effect analysis finds it.
+#[test]
+fn trust_ker_cannot_vouch_for_a_returned_device_closure() {
+    let opener = "fn opener() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  device::sync(gpu)\n  1\n}\n\n";
+    let main = "fn main() -> Unit ! {Console, DeviceOpen} {\n  handle {\n    println(show(use_it()))\n  } {\n    throw(e) => println(\"error: {show(e)}\"),\n  }\n}\n";
+    let wrappers = [
+        ("returned", "fn wrapped() -> () -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  opener\n}\n\nfn use_it() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  let f = wrapped()\n  f()\n}\n\n"),
+        ("in_a_tuple", "fn wrapped() -> (Int, () -> Int ! {DeviceOpen, Throw[DeviceError]}) {\n  (1, fn() { opener() })\n}\n\nfn use_it() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  let (_, f) = wrapped()\n  f()\n}\n\n"),
+    ];
+    let z = "0".repeat(64);
+    for (what, w) in wrappers {
+        let t = Temp::new(&format!("trust_{what}"));
+        t.file("app/ker.toml", &manifest("app", &[]));
+        t.file("app/src/main.ker", &format!("{opener}{w}{main}"));
+        // Without a trust record the program is fine.
+        ok_out(&["check"], &t.path("app"));
+        t.file("app/trust.ker", &format!("trusted pure wrapped {{\n  symbol = \"wrapped\"\n  foreign_lib_digest = \"sha256:{z}\"\n  source_digest = \"sha256:{z}\"\n  reviewer = \"x\"\n  note = \"y\"\n}}\n"));
+        let (out, err) = text(&ker(&["check"], &t.path("app")));
+        assert!(format!("{out}{err}").contains("E_TRUST_DEVICE"), "{what}:\n{out}\n{err}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +754,63 @@ fn eval_checks_dtypes_against_the_pinned_manifest() {
     assert!(lines[1].starts_with("error: DtypeUnsupported") && lines[1].contains("f64"), "{out}");
 }
 
+/// v1.1-rc2 (Fable H3): `--eval` checks every dtype inside the lowered
+/// module (an internal `f64` cast, not just the inputs and outputs) and the
+/// manifest's `unsupported_ops` by op name (generic-form ops included), as
+/// the native plugin would.
+#[test]
+fn eval_checks_every_module_dtype_and_op_limit_against_the_manifest() {
+    let t = Temp::new("dtype_inner");
+    let src = r#"@kernel
+total fn widen(x: Tensor[F32, (Fin[2],)]) -> Tensor[F32, (Fin[2],)] {
+  tensor::cast_f32(tensor::cast_f64(x))
+}
+
+@kernel
+total fn mm(a: Tensor[F32, (Fin[2], Fin[2])], b: Tensor[F32, (Fin[2], Fin[2])]) -> Tensor[F32, (Fin[2], Fin[2])] {
+  a @ b
+}
+
+fn widen_run() -> Tensor[F32, (Fin[2],)] ! {DeviceOpen, Throw[DeviceError]} {
+  let x: Tensor[F32, (Fin[2],)] = tensor::cast_f32(tensor::from_array([1.5, -2.0]))
+  with gpu <- device::open("metal")
+  let k = device::compile(gpu, widen)
+  device::to_host(gpu, k(device::to_device(gpu, x)))
+}
+
+fn mm_run() -> Tensor[F32, (Fin[2], Fin[2])] ! {DeviceOpen, Throw[DeviceError]} {
+  let a: Tensor[F32, (Fin[2], Fin[2])] = tensor::cast_f32(tensor::from_array([1.0, 2.0, 3.0, 4.0]))
+  with gpu <- device::open("metal")
+  let k = device::compile(gpu, mm)
+  device::to_host(gpu, k(device::to_device(gpu, a), device::to_device(gpu, a)))
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  handle { println(show(widen_run())) } {
+    throw(e) => println("error: {show(e)}"),
+  }
+  handle { println(show(mm_run())) } {
+    throw(e) => println("error: {show(e)}"),
+  }
+}
+"#;
+    t.file("m.ker", src);
+    let manifest = METAL_MANIFEST.replace("target = ", "unsupported_ops = [\"dot_general\"]\ntarget = ");
+    t.file("ker.caps", &pin_device(&t.0, "metal", &manifest, "metal:0"));
+    let mm_spec = {
+        let c = ker::driver::check_path(&t.path("m.ker")).unwrap();
+        let p = ker::lower::lower_program(&c).unwrap_or_else(|d| panic!("{d:?}"));
+        let w = p.device.kernel("widen").expect("widen is baked").clone();
+        assert!(w.dtypes().contains(&ker::tensor::DType::F64), "the internal f64 is a module dtype: {:?}", w.dtypes());
+        p.device.kernel("mm").expect("mm is baked").clone()
+    };
+    assert!(mm_spec.ops.iter().any(|o| o == "dot_general") && mm_spec.mlir.contains("\"stablehlo.dot_general\"("), "{}", mm_spec.mlir);
+    let out = ok_out(&["run", "--eval", "m.ker"], &t.0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("error: DtypeUnsupported") && lines[0].contains("f64"), "{out}");
+    assert!(lines[1].starts_with("error: OpUnsupported") && lines[1].contains("dot_general"), "{out}");
+}
+
 #[test]
 fn audit_reports_the_device_tcb_in_text_and_json() {
     let t = Temp::new("audit");
@@ -724,7 +855,7 @@ fn test_keys_carry_the_accelerator_abi_and_live_devices_are_itests() {
     );
     let file = t.file("k.ker", &src);
     let metal = pin_device(&t.0, "metal", METAL_MANIFEST, "metal:0");
-    let cpu = pin_device(&t.0, "cpu", METAL_MANIFEST, "pjrt:cpu_ref");
+    let cpu = pin_device(&t.0, "cpu", CPU_REF_MANIFEST, "pjrt:cpu_ref");
     t.file("ker.caps", &format!("{metal}\n{cpu}"));
     let c = ker::driver::check_path(&file).unwrap();
     assert!(c.ok(), "{}", c.render());
@@ -739,8 +870,41 @@ fn test_keys_carry_the_accelerator_abi_and_live_devices_are_itests() {
     let (k, live) = key("on cpu");
     assert!(!live, "the PJRT CPU reference is deterministic");
     let joined = k.join("\n");
-    assert!(joined.contains("accel_abi_version=1") && joined.contains(&sha(&plugin_bytes("cpu"))) && joined.contains(&sha(METAL_MANIFEST.as_bytes())), "{joined}");
+    assert!(joined.contains("accel_abi_version=1") && joined.contains(&sha(&plugin_bytes("cpu"))) && joined.contains(&sha(CPU_REF_MANIFEST.as_bytes())), "{joined}");
     assert_eq!(key("plain"), (Vec::new(), false));
+}
+
+/// v1.1-rc2 (Fable H4): a pin's `target` must be the one its verified
+/// manifest declares, and only the manifest's `deterministic_cpu = true`
+/// (never the target string) makes a device test hermetic.
+#[test]
+fn pin_targets_match_the_manifest_and_caching_follows_deterministic_cpu() {
+    let t = Temp::new("target");
+    let src = "fn on() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"cpu\")\n  0\n}\n\ntest \"t\" {\n  let n = handle { on() } {\n    throw(e) => 0,\n  }\n}\n";
+    t.file("m.ker", &gate(src));
+    let check = |caps: String| {
+        t.file("ker.caps", &caps);
+        ker::driver::check_path(&t.path("m.ker")).unwrap()
+    };
+    let test_key = |c: &ker::driver::Checked| {
+        let d = c.resolved.defs.iter().find(|d| d.name == "t").unwrap();
+        ker::device_checks::test_device_key(&c.resolved, d.id, &c.device_pins)
+    };
+    // The Metal plugin pinned as the PJRT CPU reference is refused.
+    let c = check(pin_device(&t.0, "cpu", METAL_MANIFEST, "pjrt:cpu_ref"));
+    assert!(codes(&c).contains(&"E_DEVICE_TARGET_MISMATCH".to_string()), "{}", c.render());
+    assert!(c.render().contains("metal:0"), "{}", c.render());
+    // A manifest that declares no target cannot be checked: refused.
+    let c = check(pin_device(&t.0, "cpu", &CPU_REF_MANIFEST.replace("target = \"pjrt:cpu_ref\"\n", ""), "pjrt:cpu_ref"));
+    assert!(codes(&c).contains(&"E_DEVICE_MANIFEST_INVALID".to_string()), "{}", c.render());
+    // The matching pin is accepted and, being deterministic, cacheable.
+    let c = check(pin_device(&t.0, "cpu", CPU_REF_MANIFEST, "pjrt:cpu_ref"));
+    assert!(c.ok(), "{}", c.render());
+    assert!(!test_key(&c).1, "deterministic_cpu = true is hermetic");
+    // The same target without `deterministic_cpu = true` is a live device.
+    let c = check(pin_device(&t.0, "cpu", &CPU_REF_MANIFEST.replace("deterministic_cpu = true", "deterministic_cpu = false"), "pjrt:cpu_ref"));
+    assert!(c.ok(), "{}", c.render());
+    assert!(test_key(&c).1, "a non-deterministic plugin is an itest whatever its target");
 }
 
 #[test]
@@ -823,4 +987,268 @@ fn c_emission_of_a_device_program_uses_the_frozen_abi() {
     assert_eq!(grad.aliases, vec![(0, 0)]);
     let affine = p.device.kernels.iter().find(|k| k.key == "affine").unwrap();
     assert!(affine.aliases.is_empty());
+}
+
+/// A-M1: a local `Bool` tensor lends values of unknown provenance to the
+/// runtime, which costs every owner the verifier's deep-uniqueness proof. The
+/// lowering used to infer a conditional `unique_result` for a function that
+/// returns its first argument anyway, and native compilation died with
+/// `E_INTERNAL_IR`; it must now withhold the postcondition and run.
+#[test]
+fn unused_local_bool_tensor_does_not_break_native_lowering() {
+    let t = Temp::new("am1");
+    t.file(
+        "am1.ker",
+        "@kernel\n\
+         total fn choose(x: Tensor[F16, Fin[3]], y: Tensor[F16, Fin[3]]) -> Tensor[F16, Fin[3]] {\n\
+         \x20 let m: Tensor[Bool, Fin[3]] = tensor::from_array([true, false, true])\n\
+         \x20 x\n\
+         }\n\
+         fn keep(x: Tensor[F32, Fin[2]], y: Tensor[F32, Fin[2]]) -> Tensor[F32, Fin[2]] {\n\
+         \x20 let m: Tensor[Bool, Fin[2]] = tensor::from_array([false, true])\n\
+         \x20 x\n\
+         }\n\
+         fn main() ! Console {\n\
+         \x20 let a: Tensor[F16, Fin[3]] = tensor::cast_f16(tensor::from_array([1.0, 2.0, 3.0]))\n\
+         \x20 println(show(choose(a, a)))\n\
+         \x20 let b: Tensor[F32, Fin[2]] = tensor::cast_f32(tensor::from_array([4.0, 5.0]))\n\
+         \x20 println(show(keep(b, b)))\n\
+         }\n",
+    );
+    let want = "tensor([1.0, 2.0, 3.0])\ntensor([4.0, 5.0])\n";
+    assert_eq!(ok_out(&["run", "--eval", "am1.ker"], &t.0), want);
+    let o = ker(&["run", "--native-only", "am1.ker"], &t.0);
+    let (out, err) = text(&o);
+    assert!(!err.contains("E_INTERNAL_IR"), "{err}");
+    assert!(o.status.success(), "native run failed:\n{out}\n{err}");
+    assert_eq!(out, want);
+}
+
+/// Fable H7: a session handle, device tensor or device closure may not
+/// outlive its `device::open` scope by any route, not only the scope's
+/// result: an outer `var`, an outer closure's parameter or an enclosing
+/// handler's operation all keep it past the session's close.
+#[test]
+fn device_values_cannot_escape_through_outer_vars_closures_or_handlers() {
+    const ROW: &str = "! {Console, DeviceOpen, Throw[DeviceError]}";
+    let escapes = [
+        ("var_handle", format!("fn go() -> Unit {ROW} {{\n  var saved = None\n  with gpu <- device::open(\"reference\")\n  saved = Some(gpu)\n  println(\"x\")\n}}\n")),
+        (
+            "var_tensor",
+            format!("fn go() -> Unit {ROW} {{\n  var saved = None\n  with gpu <- device::open(\"reference\")\n  let t: Tensor[F32, Fin[2]] = tensor::cast_f32(tensor::from_array([1.0, 2.0]))\n  saved = Some(device::to_device(gpu, t))\n  println(\"x\")\n}}\n"),
+        ),
+        ("var_callback", format!("fn go() -> Unit {ROW} {{\n  var saved = None\n  device::open(\"reference\", fn(gpu) {{ saved = Some(gpu) }})\n  println(\"x\")\n}}\n")),
+        ("outer_closure", format!("fn go() -> Unit {ROW} {{\n  var saved = []\n  let keep = fn(x) {{ saved = [x] }}\n  device::open(\"reference\", fn(gpu) {{ keep(gpu) }})\n  println(\"x\")\n}}\n")),
+        (
+            "outer_handler",
+            format!("effect Stash[a] {{\n  stash(x: a) -> Unit,\n}}\nfn go() -> Unit {ROW} {{\n  handle {{\n    with gpu <- device::open(\"reference\")\n    stash(gpu)\n  }} {{\n    stash(x) => resume(()),\n  }}\n  println(\"x\")\n}}\n"),
+        ),
+    ];
+    for (what, src) in &escapes {
+        let c = rejects(src, "E_DEVICE_ESCAPE");
+        assert!(c.render().contains("outlives the scope"), "{what}: {}", c.render());
+    }
+    // A `var` declared inside the scope may hold the handle.
+    accepts(&format!("fn go() -> Unit {ROW} {{\n  var n = 0\n  with gpu <- device::open(\"reference\")\n  var mine = None\n  mine = Some(gpu)\n  n = n + 1\n  println(show(n))\n}}\n"));
+}
+
+/// `device::open`'s row repeats `Throw[DeviceError]` (its own, and the
+/// body's): an unannotated `handle` around the scope takes both, and the
+/// second use of its slot must be passed as duplicate evidence, or the
+/// body's throw (here `DtypeUnsupported` from `device::compile` of an `F64`
+/// kernel on a Metal manifest) escapes the handler at run time.
+#[test]
+fn an_unannotated_handler_catches_a_device_scopes_own_and_body_throws() {
+    let t = Temp::new("dup-throw");
+    let section = pin_device(&t.0, "metal", METAL_MANIFEST, "metal:0");
+    t.file("ker.caps", &section);
+    t.file(
+        "f64.ker",
+        "@kernel\ntotal fn sq64(x: Tensor[Float, (Fin[2],)]) -> Tensor[Float, (Fin[2],)] {\n  x * x\n}\n\n\
+         fn try_compile_f64() -> String ! {DeviceOpen} {\n  handle {\n    with gpu <- device::open(\"metal\")\n    let _k = device::compile(gpu, sq64)\n    \"UNEXPECTED_OK\"\n  } {\n    throw(e) => match e {\n      DtypeUnsupported(_) => \"DtypeUnsupported\",\n      _ => \"OTHER:{show(e)}\",\n    },\n  }\n}\n\n\
+         fn try_upload_f64() -> String ! {DeviceOpen} {\n  let x: Tensor[Float, (Fin[2],)] = tensor::from_array([1.5, -2.0])\n  handle {\n    with gpu <- device::open(\"metal\")\n    let _d = device::to_device(gpu, x)\n    \"UNEXPECTED_OK\"\n  } {\n    throw(e) => match e {\n      DtypeUnsupported(_) => \"DtypeUnsupported\",\n      _ => \"OTHER:{show(e)}\",\n    },\n  }\n}\n\n\
+         fn main() -> Unit ! {Console, DeviceOpen} {\n  println(\"COMPILE={try_compile_f64()}\")\n  println(\"UPLOAD={try_upload_f64()}\")\n}\n",
+    );
+    assert_eq!(ok_out(&["run", "--eval", "f64.ker"], &t.0), "COMPILE=DtypeUnsupported\nUPLOAD=DtypeUnsupported\n");
+}
+
+/// Fable H7: the native loader refuses a `..` component in a pinned path,
+/// so `ker.caps` refuses it for every backend (`--eval` used to read it).
+#[test]
+fn pinned_device_paths_may_not_climb_with_dot_dot() {
+    let t = Temp::new("dotdot");
+    let section = pin_device(&t.path("app"), "cpu", CPU_REF_MANIFEST, "pjrt:cpu_ref");
+    t.file("app/m.ker", "fn main() -> Unit ! {Console, DeviceOpen} {\n  handle {\n    with gpu <- device::open(\"cpu\")\n    println(device::info(gpu))\n  } {\n    throw(e) => println(\"no device\"),\n  }\n}\n");
+    t.file("app/ker.caps", &section.replace("plugin = \"plugins/", "plugin = \"../app/plugins/"));
+    let o = ker(&["run", "--eval", "m.ker"], &t.path("app"));
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}\n{err}");
+    assert!(err.contains("E_CAPS_SYNTAX") && err.contains("`..`"), "{out}\n{err}");
+    t.file("app/ker.caps", &section.replace("manifest = \"plugins/", "manifest = \"plugins/../plugins/"));
+    let (out, err) = text(&ker(&["check", "m.ker"], &t.path("app")));
+    assert!(err.contains("E_CAPS_SYNTAX") || out.contains("E_CAPS_SYNTAX"), "{out}\n{err}");
+}
+
+/// An effect performed inside a `device::open` scope is blamed on the
+/// call that performs it, not on `device::open`; the opener's own
+/// effects (`DeviceOpen`, `Throw`) stay its own.
+#[test]
+fn a_device_scope_body_effect_is_blamed_on_its_own_call() {
+    for src in [
+        "fn go() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  let t0 = now_ms()\n  println(show(t0))\n}\n",
+        "fn go() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {\n  device::open(\"reference\", fn(gpu) { println(show(now_ms())) })\n}\n",
+    ] {
+        let c = rejects(src, "E_UNHANDLED_EFFECT");
+        let r = c.render();
+        assert!(r.contains("calls `now_ms`, which needs `Clock`"), "{r}");
+        assert!(!r.contains("calls `device::open`"), "{r}");
+    }
+    let c = rejects("fn go() -> Unit ! {Console, DeviceOpen} {\n  with gpu <- device::open(\"reference\")\n  println(\"x\")\n}\n", "E_UNHANDLED_EFFECT");
+    assert!(c.render().contains("calls `device::open`, which needs `Throw`"), "{}", c.render());
+}
+
+/// Run `file` on `--eval` and, when this build has the device runtime, on
+/// `--native-only`; both must succeed with stdout `want`.
+fn on_both_backends(dir: &Path, file: &str, want: &str) {
+    assert_eq!(ok_out(&["run", "--eval", file], dir), want, "--eval");
+    if ker::native::device_runtime_dir().is_some() {
+        assert_eq!(ok_out(&["run", "--native-only", file], dir), want, "--native-only");
+    }
+}
+
+/// Item 1: a `DeviceTensor` is a reference-counted box. Donating one that
+/// another name (a `let` alias, an `Option`, the other argument of the same
+/// call) still holds must not hand its buffer to the kernel: the donation
+/// copies, and the alias keeps its value.
+#[test]
+fn donating_an_aliased_device_tensor_leaves_the_alias_intact() {
+    let t = Temp::new("alias");
+    t.file(
+        "alias.ker",
+        "@kernel\ntotal fn step(w: Tensor[F32, (Fin[2],)]) -> Tensor[F32, (Fin[2],)] {\n  w + w\n}\n\n\
+         @kernel\ntotal fn k2(a: Tensor[F32, (Fin[2],)], b: Tensor[F32, (Fin[2],)]) -> Tensor[F32, (Fin[2],)] {\n  a - b\n}\n\n\
+         fn run() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {\n\
+         \x20 let w0: Tensor[F32, (Fin[2],)] = tensor::cast_f32(tensor::from_array([1.0, 2.0]))\n\
+         \x20 with gpu <- device::open(\"reference\")\n\
+         \x20 let k = device::compile(gpu, step)\n\
+         \x20 let kk = device::compile(gpu, k2)\n\
+         \x20 let x = device::to_device(gpu, w0)\n\
+         \x20 let saved = x\n\
+         \x20 let y = k(device::donate(x))\n\
+         \x20 println(show(device::to_host(gpu, saved)))\n\
+         \x20 println(show(device::to_host(gpu, y)))\n\
+         \x20 let x2 = device::to_device(gpu, w0)\n\
+         \x20 let r = Some(x2)\n\
+         \x20 let y2 = k(device::donate(x2))\n\
+         \x20 match r {\n    Some(v) => println(show(device::to_host(gpu, v))),\n    None => println(\"none\"),\n  }\n\
+         \x20 let x3 = device::to_device(gpu, w0)\n\
+         \x20 let s3 = x3\n\
+         \x20 let y3 = kk(s3, device::donate(x3))\n\
+         \x20 println(show(device::to_host(gpu, y3)))\n\
+         }\n\n\
+         fn main() -> Unit ! {Console, DeviceOpen} {\n  handle { run() } {\n    throw(e) => println(\"error: {show(e)}\"),\n  }\n}\n",
+    );
+    on_both_backends(&t.0, "alias.ker", "tensor([1.0, 2.0])\ntensor([2.0, 4.0])\ntensor([1.0, 2.0])\ntensor([0.0, 0.0])\n");
+}
+
+/// Item 1: `w = k(device::donate(w), g)` for 600 steps donates every step
+/// (the box is unique), keeps the device footprint flat instead of growing
+/// per step, and frees every host and device byte by exit.
+#[test]
+fn a_long_donating_loop_stays_flat_and_frees_everything() {
+    if ker::native::device_runtime_dir().is_none() {
+        return;
+    }
+    let t = Temp::new("train600");
+    t.file(
+        "train.ker",
+        "@kernel\ntotal fn step(w: Tensor[F32, (Fin[16], Fin[16])], g: Tensor[F32, (Fin[16], Fin[16])]) -> Tensor[F32, (Fin[16], Fin[16])] {\n  w - g\n}\n\n\
+         fn train(n: Int) -> Unit ! {Console, RuntimeStats, DeviceOpen, Throw[DeviceError]} {\n\
+         \x20 let z: Tensor[Float, (Fin[16], Fin[16])] = tensor::zeros()\n\
+         \x20 let w0 = tensor::cast_f32(z)\n\
+         \x20 let g0 = tensor::cast_f32(z)\n\
+         \x20 with gpu <- device::open(\"reference\")\n\
+         \x20 let k = device::compile(gpu, step)\n\
+         \x20 let g = device::to_device(gpu, g0)\n\
+         \x20 var w = device::to_device(gpu, w0)\n\
+         \x20 var i = 0\n\
+         \x20 while i < n {\n    w = k(device::donate(w), g)\n    i = i + 1\n    if i == 100 {\n      runtime_stats::report(\"step100\")\n    }\n  }\n\
+         \x20 runtime_stats::report(\"step600\")\n\
+         \x20 println(show(tensor::reduce_sum(device::to_host(gpu, w))))\n\
+         }\n\n\
+         fn main() -> Unit ! {Console, RuntimeStats, DeviceOpen} {\n  handle { train(600) } {\n    throw(e) => println(\"error: {show(e)}\"),\n  }\n}\n",
+    );
+    let out = ok_out(&["run", "--native-only", "--stats", "train.ker"], &t.0);
+    // `STATS device ...` follows the `STATS label=<l> ...` line it belongs to.
+    let field = |line: &str, key: &str| -> i64 {
+        line.split_whitespace().find_map(|kv| kv.strip_prefix(key)).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("no `{key}` in {line}\n{out}"))
+    };
+    let mut label = String::new();
+    let mut device: std::collections::BTreeMap<String, (i64, i64, i64)> = Default::default();
+    let mut exit = None;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("STATS label=") {
+            label = rest.split_whitespace().next().unwrap().to_string();
+            if label == "exit" {
+                exit = Some(line.to_string());
+            }
+        } else if line.starts_with("STATS device ") {
+            device.insert(label.clone(), (field(line, "live_bytes="), field(line, "donations="), field(line, "donation_misses=")));
+        }
+    }
+    let (bytes100, don100, miss100) = device["step100"];
+    let (bytes600, don600, miss600) = device["step600"];
+    assert_eq!((don100, miss100), (100, 0), "{out}");
+    assert_eq!((don600, miss600), (600, 0), "{out}");
+    assert!(bytes600 <= bytes100, "device memory grew from {bytes100} to {bytes600} bytes:\n{out}");
+    let exit = exit.unwrap_or_else(|| panic!("no exit stats:\n{out}"));
+    assert_eq!(field(&exit, "live_bytes="), 0, "{exit}");
+    assert_eq!(field(&exit, "device_live_bytes="), 0, "{exit}");
+    assert_eq!(field(&exit, "device_donations="), 600, "{exit}");
+    assert!(out.starts_with("0.0\n") || out.contains("\n0.0\n"), "{out}");
+}
+
+/// Item 1: `device::donate` is checked specially, so it is no value to
+/// store or pass (`[x].map(device::donate)` would donate behind the
+/// checker's back).
+#[test]
+fn device_donate_cannot_be_used_as_a_value() {
+    rejects("fn main() -> Unit {\n  let f = device::donate\n}\n", "E_DEVICE_VALUE");
+    rejects(
+        "fn h() -> Int ! {DeviceOpen, Throw[DeviceError]} {\n  with gpu <- device::open(\"reference\")\n  let t: Tensor[F32, (Fin[2],)] = tensor::cast_f32(tensor::from_array([1.0, 2.0]))\n  let x = device::to_device(gpu, t)\n  let ys = [x].map(device::donate)\n  0\n}\n\nfn main() -> Unit {}\n",
+        "E_DEVICE_VALUE",
+    );
+}
+
+/// Item 8: an `Int` or `Bool` kernel parameter or result is a rank-0 `I64`
+/// / `Bool` device tensor, on both backends.
+#[test]
+fn int_and_bool_kernel_scalars_are_rank_zero_device_tensors() {
+    let t = Temp::new("intk");
+    t.file(
+        "intk.ker",
+        "@kernel\ntotal fn shift(x: Tensor[F32, (Fin[3],)], k: Int) -> Tensor[F32, (Fin[3],)] {\n  x + tensor::cast_f32(tensor::full(k))\n}\n\n\
+         @kernel\ntotal fn pick(c: Bool, a: Tensor[F32, (Fin[2],)], b: Tensor[F32, (Fin[2],)]) -> (Tensor[F32, (Fin[2],)], Bool, Int) {\n  (tensor::select(tensor::full(c), a, b), c, 7)\n}\n\n\
+         fn run() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {\n\
+         \x20 let x: Tensor[F32, (Fin[3],)] = tensor::cast_f32(tensor::from_array([1.0, 2.0, 3.0]))\n\
+         \x20 let a: Tensor[F32, (Fin[2],)] = tensor::cast_f32(tensor::from_array([1.0, 2.0]))\n\
+         \x20 let b: Tensor[F32, (Fin[2],)] = tensor::cast_f32(tensor::from_array([5.0, 6.0]))\n\
+         \x20 let k0: Tensor[Int, ()] = tensor::full(10)\n\
+         \x20 let c0: Tensor[Bool, ()] = tensor::full(false)\n\
+         \x20 with gpu <- device::open(\"reference\")\n\
+         \x20 let ks = device::compile(gpu, shift)\n\
+         \x20 let kp = device::compile(gpu, pick)\n\
+         \x20 let y = ks(device::to_device(gpu, x), device::to_device(gpu, k0))\n\
+         \x20 println(show(device::to_host(gpu, y)))\n\
+         \x20 let (r, c, n) = kp(device::to_device(gpu, c0), device::to_device(gpu, a), device::to_device(gpu, b))\n\
+         \x20 println(show(device::to_host(gpu, r)))\n\
+         \x20 println(show(device::to_host(gpu, c)))\n\
+         \x20 println(show(device::to_host(gpu, n)))\n\
+         }\n\n\
+         fn main() -> Unit ! {Console, DeviceOpen} {\n  handle { run() } {\n    throw(e) => println(\"error: {show(e)}\"),\n  }\n}\n",
+    );
+    on_both_backends(&t.0, "intk.ker", "tensor([11.0, 12.0, 13.0])\ntensor([5.0, 6.0])\ntensor(false)\ntensor(7)\n");
+    // The exported module types the scalars as rank-0 `i64` / `i1`.
+    let mlir = ok_out(&["build", "--emit-stablehlo", "intk.ker"], &t.0);
+    assert!(mlir.contains("tensor<i64>") && mlir.contains("tensor<i1>"), "{mlir}");
 }

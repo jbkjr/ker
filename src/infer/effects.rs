@@ -271,17 +271,21 @@ impl<'r> Infer<'r> {
                 // An unannotated handler of this effect (its instance still
                 // open) catches every instance performed inside it, unless a
                 // nearer handler takes exactly this instance; it then checks
-                // that it saw only one (`close_handler`).
+                // that it saw only one (`close_handler`). It takes a second
+                // instance in the same row too (so two distinct ones are
+                // reported ambiguous rather than one slipping past it to an
+                // outer handler), and that second use of its slot is a
+                // duplicate whose evidence the call must repeat (`dups`).
                 let open_j = cands.iter().copied().find(|j| self.open_handlers.iter().any(|h| h.label == *l && h.args.iter().map(|a| self.s.zonk(a)).collect::<Vec<_>>() == al[*j].1));
                 let pick = cands
                     .iter()
                     .copied()
                     .find(|j| !consumed[*j] && open_j.is_none_or(|o| *j < o) && self.s.identical(&args, &al[*j].1))
-                    .or(open_j.filter(|j| !consumed[*j]))
+                    .or(open_j)
                     .or_else(|| cands.iter().copied().find(|j| !consumed[*j] && !self.s.args_apart(&args, &al[*j].1)));
                 let dup = if pick.is_none() { cands.iter().copied().find(|j| !self.s.args_apart(&args, &al[*j].1)) } else { None };
                 if let Some(j) = pick.or(dup) {
-                    if pick.is_some() {
+                    if pick.is_some() && !consumed[j] {
                         consumed[j] = true;
                     } else {
                         dups.push((l.clone(), al[j].1.clone()));
@@ -474,12 +478,28 @@ impl<'r> Infer<'r> {
             },
             None => format!("`{what}`"),
         };
+        let blame = self.effect_blame.take();
+        if !self.device_sites.is_empty() {
+            let labels = self.s.zonk(row).row_parts().0;
+            let top = self.device_sites.last_mut().expect("non-empty");
+            for (l, _) in labels {
+                top.entry(l).or_insert_with(|| (span, callee.clone()));
+            }
+        }
         let amb = self.ambient.clone();
         let mut missing = self.weaken(row, &amb, span, call);
         if missing.is_empty() {
             return;
         }
         missing.dedup();
+        // A `device::open` body's effect: blame the call in the body that
+        // performs it rather than `device::open` (when one call did it all).
+        let blamed = blame.and_then(|b| {
+            let mut sites = missing.iter().map(|m| b.get(m));
+            let first = sites.next()??.clone();
+            sites.all(|s| s.is_some_and(|x| x.0 == first.0)).then_some(first)
+        });
+        let (span, callee) = blamed.unwrap_or((span, callee));
         let missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
         let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(" and ");
         let ctx = self.ctx.last().cloned();
@@ -695,7 +715,11 @@ impl<'r> Infer<'r> {
         (want, bound, sks)
     }
 
-    fn tensor_skolems_escape(&mut self, sks: &[Ty], ret: &Ty, n0: u32, trail_mark: usize) -> bool {
+    /// Whether any of the scope's skolems `sks` leaks: into its result, the
+    /// ambient row, a type variable older than the scope (`n0`) bound while
+    /// it was checked (an outer `var`, an outer closure's parameter), an
+    /// argument an enclosing handler saw, or an outer binder.
+    pub(super) fn tensor_skolems_escape(&mut self, sks: &[Ty], ret: &Ty, n0: u32, trail_mark: usize) -> bool {
         let mut escapes = false;
         self.s.zonk(ret).walk(&mut |x| escapes |= sks.contains(x));
         if !escapes {

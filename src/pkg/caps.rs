@@ -233,9 +233,17 @@ pub fn valid_device_name(n: &str) -> bool {
     n.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// A pinned path may not depend on the environment (`~`, `$VAR`).
+/// A pinned path may not depend on the environment (`~`, `$VAR`) or
+/// climb with `..`: the native loader walks the path component by component
+/// and refuses `..`, so `--eval` must refuse it too (the same pin may not
+/// load under one backend and fail under the other).
 fn valid_pin_path(p: &str) -> bool {
-    !p.is_empty() && !p.starts_with('~') && !p.contains('$') && !p.contains('\0') && !p.contains('\\')
+    !p.is_empty()
+        && !p.starts_with('~')
+        && !p.contains('$')
+        && !p.contains('\0')
+        && !p.contains('\\')
+        && !Path::new(p).components().any(|c| c == Component::ParentDir)
 }
 
 fn parse_device(doc: &super::manifest::TomlDoc, name: &str, sec: &super::manifest::TomlSection, sec_name: &str) -> PkgResult<DeviceSpec> {
@@ -255,7 +263,7 @@ fn parse_device(doc: &super::manifest::TomlDoc, name: &str, sec: &super::manifes
         let e = need(k)?;
         let p = want_str(doc, e, k)?.to_string();
         if !valid_pin_path(&p) {
-            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} must be a fixed path (no `~`, `$VAR` or `\\`)", k, p)));
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} must be a fixed path (no `~`, `$VAR`, `\\` or `..` component)", k, p)));
         }
         Ok(p)
     };

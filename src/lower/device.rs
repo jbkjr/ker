@@ -2,19 +2,21 @@
 //!
 //! The checker types the `device::` operations itself; here each becomes a
 //! call of its prelude helper (`prim__device_session`, `_upload`, ...) over
-//! the status-returning `prim::device_*` primitives. A session handle and a
-//! device tensor's handle are `Int`s (a `DeviceTensor` is an opaque
-//! `DeviceTensorRepr(Int)`); device tensors are owned by their session,
-//! which releases every one still on it when it closes, and a donated one
-//! (`device::donate`) is consumed by the kernel run it is passed to.
+//! the status-returning `prim::device_*` primitives. A session handle is an
+//! `Int`; a `DeviceTensor` is a reference-counted value (natively a
+//! `KtDevBox` runtime object, see `lower_mir`), so its device buffer is
+//! released at its last use like any other value, and its session releases
+//! whatever is still alive when it closes. `device::donate` is the identity:
+//! a kernel run hands an input to the device (which may reuse its buffer)
+//! exactly when no other value refers to it.
 //!
 //! `device::compile(gpu, k)` registers `k` with the evaluator
 //! (`prim::device_kernel(k, key)`), compiles the kernel spec `key` on the
 //! session, and returns a synthesized closure over (session, program) that
-//! unpacks its device-tensor arguments, runs the program and repacks the
-//! outputs. After the AD pass, [`bake_kernels`] traces each compiled
-//! kernel's function (the `@kernel` itself or its derivative) and emits its
-//! StableHLO (`Program::device`).
+//! moves its device-tensor arguments into an input array, runs the program
+//! and repacks the outputs. After the AD pass, [`bake_kernels`] traces each
+//! compiled kernel's function (the `@kernel` itself or its derivative) and
+//! emits its StableHLO (`Program::device`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -104,9 +106,12 @@ impl<'r> Lowerer<'r> {
         for ((l, _), t) in params.iter().zip(dps.iter()) {
             self.device_inputs(&mut child, Atom::Local(*l), t, &mut ins, &mut bb);
         }
-        let ints = IrType::Array(Box::new(IrType::Int));
-        let arr = self.bind_rhs(&mut child, IrRhs::ArrayLit(ins), ints.clone(), &mut bb);
-        let rf = Ty::Fn(vec![int.clone(), int.clone(), Ty::Con(TyCon::Array, vec![int])], Box::new(Ty::Con(TyCon::Array, vec![Ty::Con(TyCon::Int, vec![])])), Box::new(throws));
+        // The inputs travel as one array of device tensors (their element
+        // and shape types are phantom, so any instantiation stands for all).
+        let slot = self.device_slot_ty();
+        let slots = Ty::Con(TyCon::Array, vec![slot]);
+        let arr = self.bind_rhs(&mut child, IrRhs::ArrayLit(ins), self.ir(&slots), &mut bb);
+        let rf = Ty::Fn(vec![int.clone(), int, slots.clone()], Box::new(slots), Box::new(throws));
         let outs = self.std_call(&mut child, "prim__device_run", rf, vec![Atom::Local(h), Atom::Local(p), arr], &mut bb);
         let mut next = 0i64;
         let res = self.device_outputs(&mut child, &outs, dr, &mut next, &mut bb);
@@ -117,12 +122,17 @@ impl<'r> Lowerer<'r> {
         self.bind_rhs(cx, IrRhs::MakeClosure { func: fid, captures: vec![args[0].clone(), prog] }, fty_ir, b)
     }
 
-    /// The `DeviceTensor` ADT index.
-    fn device_tensor_idx(&self) -> Option<TypeIdx> {
-        self.std_tid("DeviceTensor").and_then(|t| self.type_map.get(&t).copied())
+    /// `DeviceTensor[Unit, Unit, Unit]`: the element type of a kernel run's
+    /// input and output arrays (a device tensor's type arguments are
+    /// phantom, so one instantiation carries them all).
+    fn device_slot_ty(&self) -> Ty {
+        match self.std_tid("DeviceTensor") {
+            Some(t) => Ty::Con(TyCon::Adt(t), vec![Ty::unit(), Ty::unit(), Ty::unit()]),
+            None => Ty::unit(),
+        }
     }
 
-    /// Push the handles of the device tensors in `x` (of type `t`).
+    /// Push the device tensors in `x` (of type `t`), in order.
     fn device_inputs(&mut self, cx: &mut FnCx, x: Atom, t: &Ty, ins: &mut Vec<Atom>, b: &mut Binds) {
         match t {
             Ty::Tuple(ts) => {
@@ -131,23 +141,11 @@ impl<'r> Lowerer<'r> {
                     self.device_inputs(cx, e, et, ins, b);
                 }
             }
-            _ => {
-                let Some(idx) = self.device_tensor_idx() else { return };
-                let ty = self.ir(t);
-                let l = self.as_local(cx, x, ty.clone(), b);
-                let v = cx.fresh();
-                let sw = IrExpr::Switch {
-                    scrut: Atom::Local(l),
-                    ty,
-                    arms: vec![SwitchArm { pat: SwitchPat::Ctor { ty: idx, tag: 0 }, bindings: vec![(v, IrType::Int)], body: IrExpr::Atom(Atom::Local(v)) }],
-                    default: None,
-                };
-                ins.push(self.bind_expr(cx, sw, IrType::Int, b));
-            }
+            _ => ins.push(x),
         }
     }
 
-    /// The kernel's result (of type `t`) from its output handles `outs`.
+    /// The kernel's result (of type `t`) from its output tensors `outs`.
     fn device_outputs(&mut self, cx: &mut FnCx, outs: &Atom, t: &Ty, next: &mut i64, b: &mut Binds) -> Atom {
         match t {
             Ty::Tuple(ts) => {
@@ -155,11 +153,10 @@ impl<'r> Lowerer<'r> {
                 self.bind_rhs(cx, IrRhs::Tuple(parts), self.ir(t), b)
             }
             _ => {
-                let Some(idx) = self.device_tensor_idx() else { return Atom::Unit };
-                let ints = IrType::Array(Box::new(IrType::Int));
-                let hd = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![outs.clone(), Atom::Int(*next)], arg_types: vec![ints, IrType::Int] }, IrType::Int, b);
+                let slots = self.ir(&Ty::Con(TyCon::Array, vec![self.device_slot_ty()]));
+                let x = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![outs.clone(), Atom::Int(*next)], arg_types: vec![slots, IrType::Int] }, self.ir(t), b);
                 *next += 1;
-                self.bind_rhs(cx, IrRhs::Construct { ty: idx, tag: 0, args: vec![hd] }, self.ir(t), b)
+                x
             }
         }
     }
@@ -230,8 +227,8 @@ pub(super) fn bake_kernels(prog: &Program, halves: &super::ad_pass::HalfTable) -
         };
         let f = &prog.functions[kf.index()];
         let fh = halves.get(&kf).cloned().unwrap_or_default();
-        let trees: Result<Vec<_>, String> = f.params.iter().enumerate().map(|(i, (_, t))| super::ad_pass::arg_tree_h(t, fh.param(i))).collect();
-        let (args, ret) = match (trees, super::ad_pass::arg_tree_h(&f.ret, &fh.ret)) {
+        let trees: Result<Vec<_>, String> = f.params.iter().enumerate().map(|(i, (_, t))| super::ad_pass::kernel_tree_h(t, fh.param(i))).collect();
+        let (args, ret) = match (trees, super::ad_pass::kernel_tree_h(&f.ret, &fh.ret)) {
             (Ok(a), Ok(r)) => (a, r),
             (Err(m), _) | (_, Err(m)) => {
                 diags.push(fail("E_STABLEHLO_UNSUPPORTED", m));
@@ -262,9 +259,37 @@ pub(super) fn bake_kernels(prog: &Program, halves: &super::ad_pass::HalfTable) -
         let outputs: Vec<_> = outs.into_iter().map(|(d, s, _)| (d, s)).collect();
         let has_guard = vm.result_types.len() == outputs.len() + 1 && vm.result_types.last().is_some_and(|t| t == "tensor<i1>");
         let aliases = alias_pairs(&inputs, &outputs);
-        specs.push(DeviceKernelSpec { key, sha256: crate::sha256::sha256_hex(mlir.as_bytes()), mlir, inputs, outputs, has_guard, guarded_ops: vm.guarded_gathers + vm.guarded_scatters, aliases });
+        let module_dtypes = vm.elems.iter().filter_map(|e| elem_dtype(e)).collect();
+        let ops = vm.op_counts.keys().map(|o| o.strip_prefix("stablehlo.").unwrap_or(o).to_string()).collect();
+        specs.push(DeviceKernelSpec {
+            key,
+            sha256: crate::sha256::sha256_hex(mlir.as_bytes()),
+            mlir,
+            inputs,
+            outputs,
+            has_guard,
+            guarded_ops: vm.guarded_gathers + vm.guarded_scatters,
+            aliases,
+            module_dtypes,
+            ops,
+        });
     }
     (specs, diags)
+}
+
+/// The dtype of a StableHLO element type.
+fn elem_dtype(e: &str) -> Option<crate::tensor::DType> {
+    use crate::tensor::DType;
+    Some(match e {
+        "f64" => DType::F64,
+        "f32" => DType::F32,
+        "f16" => DType::F16,
+        "bf16" => DType::BF16,
+        "i64" => DType::I64,
+        "i32" => DType::I32,
+        "i1" => DType::Bool,
+        _ => return None,
+    })
 }
 
 /// Whether the program calls any `prim::device_*` primitive.

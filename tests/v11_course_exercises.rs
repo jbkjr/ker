@@ -333,3 +333,184 @@ fn the_checker_reports_an_unfinished_lesson() {
     assert!(out.contains("Lesson 18 · Typed tensors and shapes") && out.contains("[ ] Not done yet"), "{out}");
     assert!(out.contains("typed hole(s) left to fill") && out.contains("python3 course/check.py --hint 18"), "{out}");
 }
+
+static COPIES: AtomicUsize = AtomicUsize::new(0);
+
+/// A throwaway copy of the course (the checker, exercises and solutions)
+/// committed to a git repository of its own, so `--reset` and edited
+/// lessons never touch the real course. Removed on drop.
+struct CourseCopy(PathBuf);
+
+impl CourseCopy {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ker-v11-course-{tag}-{}-{}", std::process::id(), COPIES.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let copy = CourseCopy(dir);
+        std::fs::create_dir_all(copy.course()).unwrap();
+        std::fs::copy(course().join("check.py"), copy.course().join("check.py")).unwrap();
+        for sub in ["exercises", "solutions"] {
+            std::fs::create_dir_all(copy.course().join(sub)).unwrap();
+            for path in lessons(sub).values() {
+                std::fs::copy(path, copy.course().join(sub).join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        copy.git(&["init", "-q"]);
+        copy.git(&["add", "course"]);
+        copy.git(&["-c", "user.name=course", "-c", "user.email=course@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "starters"]);
+        copy
+    }
+
+    fn course(&self) -> PathBuf {
+        self.0.join("course")
+    }
+
+    fn git(&self, args: &[&str]) {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir(&self.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("spawn git {args:?}: {e}"));
+        assert!(o.status.success(), "git {args:?}:\n{}", report(&o));
+    }
+
+    fn check_py(&self, args: &[&str]) -> Output {
+        Command::new("python3")
+            .arg("course/check.py")
+            .args(args)
+            .current_dir(&self.0)
+            .env("KER_MEM_LIMIT_MB", "1024")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("spawn python3 course/check.py {args:?}: {e}"))
+    }
+}
+
+impl Drop for CourseCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// `--reset` refuses a symlinked exercise, backup file or either parent
+/// directory, and writes nothing through it: an outside file the link
+/// points at keeps its bytes, and so does the learner's exercise. With
+/// plain directories it restores the starter and keeps a private backup.
+#[test]
+fn the_checker_reset_refuses_symlinks_without_clobbering_outside_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let c = CourseCopy::new("reset");
+    let name = "01_values_and_arithmetic.ker";
+    let ex = c.course().join("exercises").join(name);
+    let backups = c.course().join(".backup");
+    let starter = read(&ex);
+    let edited = format!("{starter}// my own work\n");
+    std::fs::write(&ex, &edited).unwrap();
+    let outside = c.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join(name);
+    std::fs::write(&sentinel, "SENTINEL\n").unwrap();
+    let refused = |what: &str| {
+        let o = c.check_py(&["--reset", "01"]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success(), "{what}: --reset must refuse:\n{}", report(&o));
+        assert!(err.contains("symbolic link"), "{what}:\n{}", report(&o));
+        assert_eq!(read(&sentinel), "SENTINEL\n", "{what}: the outside file was written");
+    };
+
+    // 1. `.backup/<lesson>` is a symlink to an outside file.
+    std::fs::create_dir_all(&backups).unwrap();
+    symlink(&sentinel, backups.join(name)).unwrap();
+    refused(".backup/<lesson> symlink");
+    assert_eq!(read(&ex), edited, "the exercise must be untouched when the backup is refused");
+    std::fs::remove_file(backups.join(name)).unwrap();
+    std::fs::remove_dir(&backups).unwrap();
+
+    // 2. `.backup` itself is a symlink to an outside directory.
+    symlink(&outside, &backups).unwrap();
+    refused(".backup symlink");
+    assert_eq!(read(&ex), edited);
+    std::fs::remove_file(&backups).unwrap();
+
+    // 3. The exercise is a symlink to an outside file.
+    std::fs::remove_file(&ex).unwrap();
+    symlink(&sentinel, &ex).unwrap();
+    refused("exercise symlink");
+    assert!(!backups.join(name).exists(), "nothing may be backed up through a refused exercise");
+    std::fs::remove_file(&ex).unwrap();
+    std::fs::write(&ex, &edited).unwrap();
+
+    // 4. `exercises/` is a symlink to a directory elsewhere.
+    let real = c.course().join("exercises-real");
+    std::fs::rename(c.course().join("exercises"), &real).unwrap();
+    symlink(&real, c.course().join("exercises")).unwrap();
+    refused("exercises/ symlink");
+    assert_eq!(read(&real.join(name)), edited);
+    std::fs::remove_file(c.course().join("exercises")).unwrap();
+    std::fs::rename(&real, c.course().join("exercises")).unwrap();
+
+    // Plain directories: the starter is back, the edit is in a private backup.
+    let o = c.check_py(&["--reset", "01"]);
+    assert!(o.status.success(), "{}", report(&o));
+    assert_eq!(read(&ex), starter);
+    assert_eq!(read(&backups.join(name)), edited);
+    let mode = std::fs::symlink_metadata(backups.join(name)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the backup is private");
+    // A second edit replaces the (regular) backup.
+    std::fs::write(&ex, format!("{starter}// second try\n")).unwrap();
+    let o = c.check_py(&["--reset", "01"]);
+    assert!(o.status.success(), "{}", report(&o));
+    assert_eq!(read(&backups.join(name)), format!("{starter}// second try\n"));
+    assert_eq!(read(&sentinel), "SENTINEL\n");
+    let leftovers: Vec<String> = std::fs::read_dir(c.course().join("exercises"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+}
+
+/// The canonical solution without its `test` blocks still passes `ker
+/// check --strict` and `ker test` (which then runs nothing), but the lesson
+/// is not complete: its tests are part of what it asks for.
+#[test]
+fn the_checker_does_not_complete_a_lesson_whose_tests_were_deleted() {
+    let c = CourseCopy::new("notests");
+    let name = "02_pipelines_and_local_var.ker";
+    let solution = read(&course().join("solutions").join(name));
+    let ex = c.course().join("exercises").join(name);
+
+    std::fs::write(&ex, &solution).unwrap();
+    let o = c.check_py(&["--lesson", "02", "--ker", KER]);
+    assert!(o.status.success(), "the solution completes the lesson:\n{}", report(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Lesson 02 is complete"), "{}", report(&o));
+
+    let mut stripped = String::new();
+    let mut in_test = false;
+    for line in solution.lines() {
+        if line.starts_with("test \"") || line.starts_with("test laws ") || line.starts_with("itest \"") {
+            in_test = true;
+        }
+        if !in_test {
+            stripped.push_str(line);
+            stripped.push('\n');
+        }
+        if in_test && line == "}" {
+            in_test = false;
+        }
+    }
+    assert!(!stripped.contains("test \"") && stripped.len() < solution.len(), "{stripped}");
+    std::fs::write(&ex, &stripped).unwrap();
+    let o = c.check_py(&["--lesson", "02", "--ker", KER]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "a lesson without its tests is unfinished:\n{}", report(&o));
+    assert!(out.contains("[ ] Not done yet") && out.contains("ran none"), "{}", report(&o));
+}

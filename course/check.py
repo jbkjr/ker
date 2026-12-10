@@ -21,7 +21,10 @@ import concurrent.futures
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -60,6 +63,33 @@ class Run:
         return text if text else "(no output)"
 
 
+def run_bounded(cmd: list[str], timeout: float, cwd: Path | None = None, env: dict[str, str] | None = None) -> tuple[int | None, str, str]:
+    """Run `cmd` in a session of its own and return (exit code, stdout,
+    stderr); the code is None when it timed out. On a timeout the whole
+    process group is killed, so `ker`'s C compiler or the native program it
+    started cannot outlive the check."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            out, err = p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # A descendant left the group and still holds the pipes.
+            p.kill()
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    stream.close()
+            p.wait()
+            out, err = "", ""
+        return None, out or "", err or ""
+    return p.returncode, out, err
+
+
 class Ker:
     def __init__(self, binary: Path, timeout: float):
         self.binary = binary
@@ -71,12 +101,10 @@ class Ker:
         if extra_env:
             env.update(extra_env)
         cmd = [str(self.binary), *args]
-        try:
-            p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=self.timeout)
-        except subprocess.TimeoutExpired as e:
-            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        code, out, err = run_bounded(cmd, self.timeout, cwd=ROOT, env=env)
+        if code is None:
             return Run(list(args), None, out, f"timed out after {self.timeout:g} s: ker {' '.join(args)}")
-        return Run(list(args), p.returncode, p.stdout, p.stderr)
+        return Run(list(args), code, out, err)
 
 
 def find_ker(explicit: str | None) -> Path:
@@ -167,6 +195,25 @@ def has_tests(src: str) -> bool:
     return re.search(r'^(test "|test laws |itest "|\s*law )', src, re.M) is not None
 
 
+TEST_RESULT = re.compile(r"^result: (\d+) passed, (\d+) failed", re.M)
+
+
+def tests_run(r: Run) -> int:
+    """How many tests a `ker test` run executed (0 when it printed no
+    `result:` line, so an unreadable report never counts as tested)."""
+    m = TEST_RESULT.search(r.stdout)
+    return int(m.group(1)) + int(m.group(2)) if m else 0
+
+
+def solution_has_tests(path: Path) -> bool:
+    """Whether lesson `path`'s canonical solution is checked by tests."""
+    solution = SOLUTIONS / path.name
+    try:
+        return has_tests(solution.read_text(encoding="utf-8"))
+    except OSError:
+        return False
+
+
 def resolve(number: str) -> str:
     n = number.strip()
     if not n.isdigit() or not 1 <= int(n) <= LESSON_COUNT:
@@ -241,16 +288,25 @@ def hole_summary(ker: Ker, path: Path) -> str | None:
 def check_lesson(ker: Ker, path: Path) -> Verdict:
     """`ker check --strict`, then `ker test`, then `ker run` when there is a
     `main`. A lesson that promises `@fbip` also builds natively, because only
-    the native compiler verifies that promise, and shows the reuse counters."""
+    the native compiler verifies that promise, and shows the reuse counters.
+    A lesson whose solution has tests is done only when `ker test` runs at
+    least one: deleting the tests does not finish it."""
     src = path.read_text(encoding="utf-8")
     target = target_of(path)
     r = ker("check", "--strict", target)
     if not r.ok:
         return Verdict(False, "ker check --strict", r)
-    if has_tests(src):
+    needs_tests = solution_has_tests(path)
+    if needs_tests or has_tests(src):
         r = ker("test", "--no-cache", target)
         if not r.ok:
             return Verdict(False, "ker test", r)
+        if needs_tests and tests_run(r) < 1:
+            msg = (
+                f"This lesson is checked by its tests, but `ker test` ran none: put back the `test` blocks "
+                f"(python3 course/check.py --reset {path.name[:2]} restores the starter and backs up your version)."
+            )
+            return Verdict(False, "ker test", Run(r.args, 1, r.stdout, msg))
     last = r
     if has_main(src):
         last = ker("run", target)
@@ -359,25 +415,125 @@ def cmd_hint(number: str, tier: int | None) -> int:
     return 0
 
 
+def open_pinned_dir(path: Path, create: bool = False) -> int:
+    """Open directory `path` for `dir_fd` use, refusing a symlink or a
+    non-directory there (`lstat`, then `O_NOFOLLOW`, then a check that the
+    descriptor is the directory `lstat` saw), so every later step works in
+    this one directory however its path changes meanwhile."""
+    shown = target_of(path)
+    if create:
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as e:
+            die(f"cannot create {shown}/: {e}")
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        die(f"cannot inspect {shown}/: {e}")
+        raise AssertionError  # unreachable
+    if stat.S_ISLNK(st.st_mode):
+        die(f"refusing to use {shown}: it is a symbolic link, not a directory of this course")
+    if not stat.S_ISDIR(st.st_mode):
+        die(f"refusing to use {shown}: it is not a directory")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        die(f"cannot open {shown}/: {e}")
+        raise AssertionError  # unreachable
+    now = os.fstat(fd)
+    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+        os.close(fd)
+        die(f"refusing to use {shown}: it changed while it was being opened")
+    return fd
+
+
+def regular_file_in(dfd: int, name: str, shown: str) -> os.stat_result | None:
+    """`lstat` of `name` in directory `dfd`: None when absent; refuses a
+    symlink or anything but a regular file."""
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        die(f"refusing to touch {shown}: it is a symbolic link")
+    if not stat.S_ISREG(st.st_mode):
+        die(f"refusing to touch {shown}: it is not a regular file")
+    return st
+
+
+def write_new(dfd: int, name: str, data: bytes, mode: int) -> None:
+    """Create `name` in directory `dfd` (it must not exist: `O_EXCL`, and
+    `O_NOFOLLOW` so not even a dangling symlink is followed) and fill it."""
+    fd = os.open(name, os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dfd)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+
+
 def cmd_reset(number: str) -> int:
     path = exercise(number)
+    name = path.name
     rel = f"./{path.relative_to(COURSE).as_posix()}"
     try:
-        p = subprocess.run(["git", "-C", str(COURSE), "show", f"HEAD:{rel}"], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        die(f"cannot run git to restore {path.name}: {e}")
+        code, starter, err = run_bounded(["git", "-C", str(COURSE), "show", f"HEAD:{rel}"], 30)
+    except OSError as e:
+        die(f"cannot run git to restore {name}: {e}")
         raise AssertionError  # unreachable
-    if p.returncode != 0:
-        die(f"git has no committed starter for {path.name}: {p.stderr.strip()}")
-    current = path.read_text(encoding="utf-8")
-    if current == p.stdout:
-        print(f"{path.name} is already the starter file.")
-        return 0
-    BACKUPS.mkdir(exist_ok=True)
-    backup = BACKUPS / path.name
-    backup.write_text(current, encoding="utf-8")
-    path.write_text(p.stdout, encoding="utf-8")
-    print(f"Restored {path.relative_to(ROOT)}; your previous version is in {backup.relative_to(ROOT)}.")
+    if code is None:
+        die(f"git timed out restoring {name}")
+    if code != 0:
+        die(f"git has no committed starter for {name}: {err.strip()}")
+    ex_shown = target_of(path)
+    backup_shown = target_of(BACKUPS / name)
+    exfd = open_pinned_dir(EXERCISES)
+    try:
+        st = regular_file_in(exfd, name, ex_shown)
+        if st is None:
+            die(f"no exercise {ex_shown}")
+            raise AssertionError  # unreachable
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=exfd)
+        except OSError as e:
+            die(f"refusing to read {ex_shown}: {e}")
+            raise AssertionError  # unreachable
+        with os.fdopen(fd, "rb") as f:
+            current = f.read().decode("utf-8", errors="surrogateescape")
+        if current == starter:
+            print(f"{name} is already the starter file.")
+            return 0
+        bfd = open_pinned_dir(BACKUPS, create=True)
+        try:
+            # The previous backup (a regular file only) gives way to this one.
+            if regular_file_in(bfd, name, backup_shown) is not None:
+                try:
+                    os.unlink(name, dir_fd=bfd)
+                except FileNotFoundError:
+                    pass
+            try:
+                write_new(bfd, name, current.encode("utf-8", errors="surrogateescape"), 0o600)
+            except FileExistsError:
+                die(f"refusing to touch {backup_shown}: something was created there meanwhile")
+        finally:
+            os.close(bfd)
+        # The starter goes to a fresh sibling first, then replaces the
+        # exercise in one step: never a half-written lesson.
+        tmp = f".{name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            write_new(exfd, tmp, starter.encode("utf-8"), stat.S_IMODE(st.st_mode))
+            os.replace(tmp, name, src_dir_fd=exfd, dst_dir_fd=exfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=exfd)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(exfd)
+    print(f"Restored {ex_shown}; your previous version is in {backup_shown}.")
     return 0
 
 

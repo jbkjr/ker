@@ -19,7 +19,15 @@ pub fn lower_mir_to_lir(mir: &Mir) -> Result<Lir, Vec<String>> {
     ctx.analyze_effects_and_handlers()?;
     ctx.declare_all_defs_and_externs()?;
     ctx.lower_all_defs()?;
-    let lir = ctx.finish();
+    let inferred = std::mem::take(&mut ctx.unique_inferred);
+    let mut lir = ctx.finish();
+    // The inference above models what a return value is built from, not
+    // every way the verifier can lose track of it on the way (lending a
+    // value of unknown provenance to a retaining callee clears
+    // `deep_unique` on whatever it may alias). Withhold any inferred
+    // postcondition the verifier cannot prove rather than failing a sound
+    // program with `E_INTERNAL_IR`.
+    crate::verify_lir::withhold_unprovable_unique_results(&mut lir, &inferred);
 
     // Independent gate: every generated LIR module must pass verification.
     verify_lir_for_emission(&lir)?;
@@ -695,6 +703,7 @@ fn runtime_nominal(sym: &Sym, args: &[Arg]) -> Option<Result<RtObj, T>> {
         "Ord" if args.is_empty() => RtObj::Ord,
         "Dir" if args.is_empty() => RtObj::Dir,
         "Tensor" if args.is_empty() => RtObj::Tensor,
+        "DevBox" if args.is_empty() => RtObj::DevBox,
         _ => return None,
     }))
 }
@@ -1767,6 +1776,10 @@ struct LowerCtx<'a> {
     inspect_locals: BTreeSet<Local>,
     /// v0.3: the loops `crate::tco::form_tail_loops` made.
     tail_loops: crate::tco::LoopReport,
+    /// Functions whose `unique_result` / `unique_result_from` the lowering
+    /// inferred (rather than a contract declaring it). The verifier gets the
+    /// last word on them: see `verify_lir::withhold_unprovable_unique_results`.
+    unique_inferred: BTreeSet<Sym>,
     mir: &'a Mir,
     ty_env: TypeEnv,
     sigs: Vec<Signature>,
@@ -1805,6 +1818,7 @@ impl<'a> LowerCtx<'a> {
             inspect_by_def: BTreeMap::new(),
             inspect_locals: BTreeSet::new(),
             tail_loops: crate::tco::LoopReport::default(),
+            unique_inferred: BTreeSet::new(),
             sigs,
             handlers: Vec::new(),
             externs: BTreeMap::new(),
@@ -3026,6 +3040,7 @@ impl<'a> LowerCtx<'a> {
                 break;
             }
         }
+        self.unique_inferred = unique_candidates.into_iter().collect();
         self.infer_zero_alloc_summaries();
         Ok(())
     }

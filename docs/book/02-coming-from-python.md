@@ -203,7 +203,7 @@ fn mix(xs: Array[Float], ys: Array[Float]) -> Float {
 }
 ```
 
-Ker does not replace NumPy, PyTorch or JAX. It runs tensors on the CPU, and the bridge between them is [DLPack](https://dmlc.github.io/dlpack/latest/): a Ker library built with `ker build --shared --emit-python` takes and returns tensors that NumPy, PyTorch and JAX can read without copying, and it copies whatever comes in, so changing a NumPy array afterwards cannot change a Ker value. The [cookbook's fifth recipe](01-cookbook.md#recipe-5-tensors-gradients-and-the-python-bridge) walks through it end to end.
+Ker does not replace NumPy, PyTorch or JAX. It runs tensor code on the CPU, and compiled `@kernel` functions on a GPU through `std::device`; the bridge between Ker and those libraries is [DLPack](https://dmlc.github.io/dlpack/latest/): a Ker library built with `ker build --shared --emit-python` takes and returns tensors that NumPy, PyTorch and JAX can read without copying, and it copies whatever comes in, so changing a NumPy array afterwards cannot change a Ker value. The [cookbook's fifth recipe](01-cookbook.md#recipe-5-tensors-gradients-and-the-python-bridge) walks through it end to end.
 
 ---
 
@@ -212,7 +212,7 @@ Ker does not replace NumPy, PyTorch or JAX. It runs tensors on the CPU, and the 
 - **Ecosystem.** Ker has a standard library (JSON, CSV, regular expressions, big integers, time, processes, TCP, command-line parsing) and a package manager, but no hosted package registry: dependencies come from local paths, local mirrors or vendored git checkouts. There is nothing like PyPI.
 - **Exploration.** `ker repl` keeps declarations across inputs and `ker run` starts instantly on the evaluator, but there is no notebook integration, and `ker run` checks the whole program before running any of it.
 - **Dynamic tricks.** There is no `eval`, no monkey-patching, no `getattr` by string and no metaclasses. That is deliberate: each would make a function's behaviour depend on something outside its signature.
-- **GPUs.** Python reaches GPUs through PyTorch and JAX today. Ker 1.0 exports kernels to StableHLO and shares tensors over DLPack, but does not run on a GPU itself.
+- **GPUs.** PyTorch and JAX bring years of hand-tuned GPU kernels, multi-GPU training and a wide choice of hardware. Since 1.1, Ker runs `@kernel` functions and their gradients on a GPU through `std::device` (Apple Silicon Metal, or an OpenXLA PJRT provider, each a SHA-256-pinned plug-in; see [reference chapter 6](../reference/06-hardware-acceleration.md)), but it has no tuned kernel library and no multi-device training, and a Ker program cannot hand a GPU tensor to PyTorch or JAX: its DLPack bridge carries host tensors.
 
 ---
 

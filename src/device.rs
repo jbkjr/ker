@@ -47,11 +47,12 @@ impl DeviceUnit {
         self.kernels.iter().find(|k| k.key == key)
     }
 
-    /// Every device opened is the deterministic CPU oracle (or a
-    /// manifest-validated `pjrt:cpu_ref`): a test using only these is
-    /// hermetic and cacheable.
+    /// Every device opened is the deterministic CPU oracle or a pin whose
+    /// verified manifest declares `deterministic_cpu = true` (never the
+    /// `ker.caps` target string): a test using only these is hermetic and
+    /// cacheable.
     pub fn deterministic(&self) -> bool {
-        self.names.iter().all(|n| n == REFERENCE_DEVICE || self.pin(n).is_some_and(|p| p.target == "pjrt:cpu_ref"))
+        self.names.iter().all(|n| n == REFERENCE_DEVICE || self.pin(n).is_some_and(|p| p.manifest.deterministic_cpu))
     }
 }
 
@@ -86,6 +87,12 @@ pub struct AccelManifest {
     pub numerics: Option<String>,
     pub acc_f16: Option<String>,
     pub acc_bf16: Option<String>,
+    /// The target the plugin serves (`metal:0`, `pjrt:cpu_ref`); a pin's
+    /// `ker.caps` target must equal it.
+    pub target: Option<String>,
+    /// The plugin computes deterministically on the CPU (bit-identical
+    /// across runs), so tests on it stay hermetic and cacheable.
+    pub deterministic_cpu: bool,
 }
 
 impl AccelManifest {
@@ -140,6 +147,11 @@ pub fn parse_accel_manifest(file: &str, text: &str) -> Result<AccelManifest, Str
                 "numerics" => m.numerics = Some(st(&e.val)?),
                 "acc_f16" => m.acc_f16 = Some(st(&e.val)?),
                 "acc_bf16" => m.acc_bf16 = Some(st(&e.val)?),
+                "target" => m.target = Some(st(&e.val)?),
+                "deterministic_cpu" => match e.val {
+                    TomlVal::Bool(b) => m.deterministic_cpu = b,
+                    _ => return Err(format!("{file}: `deterministic_cpu` must be true or false")),
+                },
                 // Descriptive keys a plugin may carry (name, abi, version).
                 _ => {}
             }
@@ -147,6 +159,9 @@ pub fn parse_accel_manifest(file: &str, text: &str) -> Result<AccelManifest, Str
     }
     if !saw_dtypes {
         return Err(format!("{file}: the manifest must list its `dtypes`"));
+    }
+    if m.target.is_none() {
+        return Err(format!("{file}: the manifest must declare the `target` its plugin serves"));
     }
     m.dtypes.sort();
     m.dtypes.dedup();
@@ -235,6 +250,20 @@ fn load_pin(root: &Path, spec: &crate::pkg::caps::DeviceSpec) -> Result<DevicePi
     let (mpath, mbytes) = verified(root, &spec.manifest, &spec.manifest_digest, "manifest", "E_DEVICE_MANIFEST_DIGEST_MISMATCH")?;
     let text = String::from_utf8(mbytes).map_err(|_| ("E_DEVICE_MANIFEST_INVALID", format!("the manifest {} is not UTF-8", mpath.display())))?;
     let manifest = parse_accel_manifest(&mpath.display().to_string(), &text).map_err(|m| ("E_DEVICE_MANIFEST_INVALID", m))?;
+    // The pin's target is a claim about the plugin; the verified manifest
+    // is what the plugin says it serves. They must agree.
+    if manifest.target.as_deref() != Some(spec.target.as_str()) {
+        return Err((
+            "E_DEVICE_TARGET_MISMATCH",
+            format!(
+                "ker.caps pins device \"{}\" with target \"{}\", but its verified manifest {} declares target \"{}\"",
+                spec.name,
+                spec.target,
+                mpath.display(),
+                manifest.target.as_deref().unwrap_or("")
+            ),
+        ));
+    }
     let (ppath, _) = verified(root, &spec.plugin, &spec.digest, "plugin", "E_DEVICE_PLUGIN_DIGEST_MISMATCH")?;
     let provider = match (&spec.provider, &spec.provider_digest) {
         (Some(p), Some(d)) => Some(verified(root, p, d, "provider", "E_DEVICE_PLUGIN_DIGEST_MISMATCH")?.0),
@@ -273,6 +302,11 @@ pub struct DeviceKernelSpec {
     /// (input, output) buffers a run may reuse in place: each input paired
     /// with the first unused output of the same dtype and static shape.
     pub aliases: Vec<(u32, u32)>,
+    /// v1.1-rc2: every dtype any value in the module has (intermediates,
+    /// casts and constants included).
+    pub module_dtypes: Vec<DType>,
+    /// The StableHLO ops the module uses (`add`, `dot_general`, ...).
+    pub ops: Vec<String>,
 }
 
 impl DeviceKernelSpec {
@@ -284,10 +318,11 @@ impl DeviceKernelSpec {
         self.outputs.len() as u32
     }
 
-    /// The dtypes the kernel computes in (inputs and outputs).
+    /// The dtypes the kernel computes in: its inputs and outputs and every
+    /// value inside the module.
     pub fn dtypes(&self) -> Vec<DType> {
         let mut v: Vec<DType> = Vec::new();
-        for (d, _) in self.inputs.iter().chain(self.outputs.iter()) {
+        for d in self.inputs.iter().chain(self.outputs.iter()).map(|(d, _)| d).chain(&self.module_dtypes) {
             if !v.contains(d) {
                 v.push(*d);
             }

@@ -29,7 +29,7 @@
 //! per-op shape rules, region signatures, the gather validity guard and the
 //! function's return types.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use super::ad::{BinaryOp, DiffGraph, DiffOp, ScanSpec, UnaryOp};
@@ -927,6 +927,10 @@ pub struct ValidatedModule {
     pub scatters: usize,
     /// Scatters whose indices feed a returned `i1` `0 <= idx < dim` guard.
     pub guarded_scatters: usize,
+    /// v1.1-rc2: every element type any value in the module has (`f64`,
+    /// `i1`, ...): arguments, results, intermediates, constants and region
+    /// values, so a device's dtype check sees an internal `f64` cast.
+    pub elems: BTreeSet<String>,
 }
 
 /// A gather or scatter whose indices must be guarded.
@@ -979,7 +983,7 @@ enum Frame {
 struct OpRec {
     name: String,
     operands: Vec<String>,
-    attrs: String,
+    attrs: Attrs,
     /// v1.1: for an op with a region (`reduce`), the op that computes the
     /// first region's returned value (`stablehlo.and` for a guard).
     body: Option<String>,
@@ -1100,18 +1104,142 @@ fn parse_sig(sig: &str) -> Option<(Option<Vec<TType>>, Vec<TType>)> {
     }
 }
 
-fn find_key(s: &str, key: &str) -> Option<usize> {
-    let pat = format!("{} = ", key);
-    let mut from = 0;
-    while let Some(p) = s[from..].find(&pat) {
-        let at = from + p;
-        let prev_ok = s[..at].chars().last().map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'));
-        if prev_ok {
-            return Some(at + pat.len());
-        }
-        from = at + pat.len();
+/// A parsed attribute value. v1.1-rc2: op attributes are parsed into a
+/// typed map rather than searched as text, so a decoy key, a duplicate key
+/// or a value hidden inside another attribute cannot satisfy a check.
+#[derive(Clone, Debug, PartialEq)]
+enum AttrVal {
+    /// `N` or `N : i64`.
+    Int(i64),
+    Bool(bool),
+    /// `array<i64: ...>`.
+    Arr(Vec<i64>),
+    /// `[...]`.
+    List(Vec<i64>),
+    /// `[[lo, hi], ...]` (convolution padding).
+    Pairs(Vec<(i64, i64)>),
+    /// `#stablehlo<comparison_direction XX>`.
+    Dir(&'static str),
+    /// `dense<...>`: the literal's text.
+    Dense(String),
+    /// A nested attribute (`#stablehlo.gather<...>`, `#stablehlo.scatter<...>`,
+    /// `#stablehlo.dot<...>`, or a convolution `window = {...}`) by kind.
+    Dict(&'static str, Attrs),
+    /// A convolution's `dim_numbers = [..]x[..]->[..]`.
+    ConvDims(Box<[Vec<String>; 3]>),
+}
+
+/// An op's (or a nested attribute's) entries by key; every key is one the
+/// op accepts, and none repeats.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Attrs(BTreeMap<String, AttrVal>);
+
+impl Attrs {
+    fn get(&self, k: &str) -> Option<&AttrVal> {
+        self.0.get(k)
     }
-    None
+
+    fn arr(&self, k: &str) -> Option<Vec<i64>> {
+        match self.get(k) {
+            Some(AttrVal::Arr(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn list(&self, k: &str) -> Option<Vec<i64>> {
+        match self.get(k) {
+            Some(AttrVal::List(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    /// An optional `[...]` entry: absent gives `default`, any other form is
+    /// an error (never silently the default).
+    fn list_or(&self, k: &str, default: Vec<i64>, what: &str) -> Result<Vec<i64>, String> {
+        match self.get(k) {
+            None => Ok(default),
+            Some(AttrVal::List(v)) => Ok(v.clone()),
+            Some(_) => Err(format!("{}: malformed {}", what, k)),
+        }
+    }
+
+    fn int(&self, k: &str) -> Option<i64> {
+        match self.get(k) {
+            Some(AttrVal::Int(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// An optional boolean entry (absent is `false`, as in MLIR).
+    fn flag(&self, k: &str, what: &str) -> Result<bool, String> {
+        match self.get(k) {
+            None => Ok(false),
+            Some(AttrVal::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("{}: malformed {}", what, k)),
+        }
+    }
+
+    fn dict(&self, k: &str, kind: &str) -> Option<&Attrs> {
+        match self.get(k) {
+            Some(AttrVal::Dict(d, a)) if *d == kind => Some(a),
+            _ => None,
+        }
+    }
+
+    fn dir(&self) -> Option<&'static str> {
+        match self.get("comparison_direction") {
+            Some(AttrVal::Dir(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn dense(&self) -> Option<&str> {
+        match self.get("value") {
+            Some(AttrVal::Dense(s)) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+const CMP_DIRS: [&str; 6] = ["EQ", "NE", "LT", "LE", "GT", "GE"];
+
+/// The attribute keys each op accepts; any other key is rejected.
+fn op_attr_keys(short: &str) -> &'static [&'static str] {
+    match short {
+        "constant" => &["value"],
+        "compare" => &["comparison_direction"],
+        "transpose" => &["permutation"],
+        "broadcast_in_dim" => &["broadcast_dimensions"],
+        "slice" => &["start_indices", "limit_indices", "strides"],
+        "concatenate" => &["dimension"],
+        "dot_general" => &["dot_dimension_numbers"],
+        "convolution" => &["dim_numbers", "window", "batch_group_count", "feature_group_count"],
+        "reverse" | "reduce" => &["dimensions"],
+        "pad" => &["edge_padding_low", "edge_padding_high", "interior_padding"],
+        "gather" => &["dimension_numbers", "indices_are_sorted", "slice_sizes"],
+        "scatter" => &["indices_are_sorted", "scatter_dimension_numbers", "unique_indices"],
+        "dynamic_slice" => &["slice_sizes"],
+        _ => &[],
+    }
+}
+
+/// The keys a nested attribute of each kind accepts.
+fn nested_attr_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "gather" => &["offset_dims", "collapsed_slice_dims", "start_index_map", "index_vector_dim"],
+        "scatter" => &["update_window_dims", "inserted_window_dims", "scatter_dims_to_operand_dims", "index_vector_dim"],
+        "dot" => &["lhs_batching_dimensions", "rhs_batching_dimensions", "lhs_contracting_dimensions", "rhs_contracting_dimensions"],
+        "window" => &["stride", "pad", "lhs_dilate", "rhs_dilate"],
+        _ => &[],
+    }
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    let d = s.strip_prefix('-').unwrap_or(s);
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 fn parse_ints(s: &str) -> Option<Vec<i64>> {
@@ -1119,27 +1247,180 @@ fn parse_ints(s: &str) -> Option<Vec<i64>> {
     if s.is_empty() {
         return Some(Vec::new());
     }
-    s.split(',').map(|x| x.trim().parse::<i64>().ok()).collect()
+    s.split(',').map(|x| parse_int(x.trim())).collect()
 }
 
-fn attr_arr(s: &str, key: &str) -> Option<Vec<i64>> {
-    let rest = s[find_key(s, key)?..].strip_prefix("array<i64")?;
-    if rest.starts_with('>') {
+/// `s` starts with an opening bracket: its contents and the text after the
+/// matching close (of the same kind).
+fn split_group(s: &str) -> Option<(&str, &str)> {
+    let pos = depth_positions(s);
+    let &(_, open, d) = pos.first()?;
+    let want = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        _ => return None,
+    };
+    let &(at, close, _) = pos.iter().skip(1).find(|&&(_, c, dd)| dd == d && matches!(c, ')' | ']' | '}' | '>'))?;
+    (close == want).then(|| (&s[1..at], &s[at + 1..]))
+}
+
+/// `prefix` ends with an opening bracket whose match ends `s`: the text
+/// between them.
+fn enclosed<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let open = prefix.len().checked_sub(1)?;
+    let rest = s.strip_prefix(&prefix[..open])?;
+    if !rest.starts_with(&prefix[open..]) {
+        return None;
+    }
+    let (inner, after) = split_group(rest)?;
+    after.is_empty().then_some(inner)
+}
+
+fn is_attr_key(k: &str) -> bool {
+    k.bytes().next().is_some_and(|c| c.is_ascii_lowercase()) && k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// `k = v, k = v` -> a map, rejecting malformed entries, keys outside
+/// `allowed` and repeated keys.
+fn parse_entries(s: &str, allowed: &[&str], what: &str) -> Result<Attrs, String> {
+    let mut m = BTreeMap::new();
+    if s.trim().is_empty() {
+        return Ok(Attrs(m));
+    }
+    for part in split_top(s, ',') {
+        let (k, v) = part.split_once(" = ").ok_or_else(|| format!("{}: malformed attribute `{}`", what, part))?;
+        let k = k.trim();
+        if !is_attr_key(k) || !allowed.contains(&k) {
+            return Err(format!("{}: unknown attribute `{}`", what, k));
+        }
+        let v = parse_attr_value(v.trim(), what, k)?;
+        if m.insert(k.to_string(), v).is_some() {
+            return Err(format!("{}: duplicate attribute `{}`", what, k));
+        }
+    }
+    Ok(Attrs(m))
+}
+
+fn parse_attr_value(v: &str, what: &str, key: &str) -> Result<AttrVal, String> {
+    let bad = || format!("{}: malformed value for attribute `{}`", what, key);
+    if v == "true" || v == "false" {
+        return Ok(AttrVal::Bool(v == "true"));
+    }
+    if let Some(n) = parse_int(v.strip_suffix(" : i64").unwrap_or(v)) {
+        return Ok(AttrVal::Int(n));
+    }
+    if v == "array<i64>" {
+        return Ok(AttrVal::Arr(Vec::new()));
+    }
+    if let Some(inner) = enclosed(v, "array<") {
+        return inner.strip_prefix("i64:").and_then(parse_ints).map(AttrVal::Arr).ok_or_else(bad);
+    }
+    if let Some(inner) = enclosed(v, "#stablehlo<") {
+        let d = inner.strip_prefix("comparison_direction ").ok_or_else(bad)?;
+        return CMP_DIRS.iter().find(|x| **x == d).map(|x| AttrVal::Dir(x)).ok_or_else(bad);
+    }
+    if let Some(lit) = enclosed(v, "dense<") {
+        let ok = !lit.trim().is_empty() && lit.bytes().all(|c| c.is_ascii_alphanumeric() || b"[], .+-".contains(&c));
+        return if ok { Ok(AttrVal::Dense(lit.trim().to_string())) } else { Err(bad()) };
+    }
+    for kind in ["gather", "scatter", "dot"] {
+        if let Some(inner) = enclosed(v, &format!("#stablehlo.{}<", kind)) {
+            return Ok(AttrVal::Dict(kind, parse_entries(inner, nested_attr_keys(kind), &format!("{} {}", what, key))?));
+        }
+    }
+    if let Some(inner) = enclosed(v, "{") {
+        return Ok(AttrVal::Dict("window", parse_entries(inner, nested_attr_keys("window"), &format!("{} {}", what, key))?));
+    }
+    if let Some((lr, o)) = v.split_once("->") {
+        let group = |g: &str| -> Option<Vec<String>> {
+            let toks: Vec<String> = enclosed(g.trim(), "[")?.split(',').map(|t| t.trim().to_string()).collect();
+            toks.iter().all(|t| matches!(t.as_str(), "b" | "f" | "i" | "o") || parse_int(t).is_some_and(|n| n >= 0)).then_some(toks)
+        };
+        let (l, r) = lr.split_once('x').ok_or_else(bad)?;
+        return match [group(l), group(r), group(o)] {
+            [Some(l), Some(r), Some(o)] => Ok(AttrVal::ConvDims(Box::new([l, r, o]))),
+            _ => Err(bad()),
+        };
+    }
+    if let Some(inner) = enclosed(v, "[") {
+        if inner.trim_start().starts_with('[') {
+            let pairs: Option<Vec<(i64, i64)>> = split_top(inner, ',')
+                .iter()
+                .map(|p| match parse_ints(enclosed(p, "[")?)?[..] {
+                    [a, b] => Some((a, b)),
+                    _ => None,
+                })
+                .collect();
+            return pairs.map(AttrVal::Pairs).ok_or_else(bad);
+        }
+        return parse_ints(inner).map(AttrVal::List).ok_or_else(bad);
+    }
+    Err(bad())
+}
+
+/// `{k = v, ...}` (or nothing) after an op's operands.
+fn attr_dict(short: &str, s: &str) -> Result<Attrs, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(Attrs::default());
+    }
+    let inner = enclosed(s, "{").ok_or_else(|| format!("{}: unexpected text `{}` where an attribute dictionary belongs", short, s))?;
+    parse_entries(inner, op_attr_keys(short), short)
+}
+
+/// `%a, %b` -> the values (each element exactly one value).
+fn value_list(s: &str) -> Option<Vec<String>> {
+    if s.trim().is_empty() {
         return Some(Vec::new());
     }
-    let rest = rest.strip_prefix(':')?;
-    parse_ints(&rest[..rest.find('>')?])
+    split_top(s, ',').into_iter().map(|p| (value_tokens(&p) == [p.clone()]).then_some(p)).collect()
 }
 
-fn attr_list(s: &str, key: &str) -> Option<Vec<i64>> {
-    let rest = s[find_key(s, key)?..].strip_prefix('[')?;
-    parse_ints(&rest[..rest.find(']')?])
-}
-
-fn attr_int(s: &str, key: &str) -> Option<i64> {
-    let rest = &s[find_key(s, key)?..];
-    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
-    rest[..end].parse().ok()
+/// An op's text before its type signature -> its operands and attributes:
+/// generic form `"name"(%a, %b) {attrs}`, or the pretty forms the emitter
+/// writes (`name %a, %b`, `stablehlo.constant dense<..>`,
+/// `stablehlo.convolution(%a, %b) dim_numbers = .., window = {..} {..}`).
+fn parse_op_head(name: &str, head: &str) -> Result<(Vec<String>, Attrs), String> {
+    let short = name.strip_prefix("stablehlo.").unwrap_or(name);
+    let bad = |what: &str| format!("{}: malformed {}", short, what);
+    let operand_group = |s: &str| -> Result<(Vec<String>, String), String> {
+        let (ops, after) = split_group(s).filter(|_| s.starts_with('(')).ok_or_else(|| bad("operand list"))?;
+        Ok((value_list(ops).ok_or_else(|| bad("operand list"))?, after.to_string()))
+    };
+    let head = head.trim();
+    if let Some(q) = head.strip_prefix('"') {
+        let rest = q.strip_prefix(name).and_then(|r| r.strip_prefix('"')).ok_or_else(|| bad("op name"))?;
+        let (ops, after) = operand_group(rest)?;
+        return Ok((ops, attr_dict(short, &after)?));
+    }
+    let rest = head.strip_prefix(name).ok_or_else(|| bad("op name"))?;
+    match short {
+        "constant" => match parse_attr_value(rest.trim(), short, "value")? {
+            v @ AttrVal::Dense(_) => Ok((Vec::new(), Attrs(BTreeMap::from([("value".to_string(), v)])))),
+            _ => Err(bad("dense value")),
+        },
+        "convolution" => {
+            let (ops, after) = operand_group(rest)?;
+            let after = after.trim();
+            // `dim_numbers = .., window = {..}` then an optional `{..}`.
+            let last = depth_positions(after).into_iter().filter(|&(_, c, d)| c == '{' && d == 0).last().map(|p| p.0);
+            let (main, tail) = match last {
+                Some(p) if !after[..p].trim_end().ends_with('=') => (&after[..p], &after[p..]),
+                _ => (after, ""),
+            };
+            let mut attrs = parse_entries(main, op_attr_keys(short), short)?;
+            for (k, v) in attr_dict(short, tail)?.0 {
+                if attrs.0.insert(k.clone(), v).is_some() {
+                    return Err(format!("{}: duplicate attribute `{}`", short, k));
+                }
+            }
+            Ok((ops, attrs))
+        }
+        _ if rest.is_empty() || rest.starts_with(' ') => Ok((value_list(rest).ok_or_else(|| bad("operand list"))?, Attrs::default())),
+        _ => Err(bad("op")),
+    }
 }
 
 fn as_usizes(v: &[i64]) -> Option<Vec<usize>> {
@@ -1155,33 +1436,11 @@ fn is_int_elem(e: &str) -> bool {
     e == "i64" || e == "i32"
 }
 
-/// `[b, f, 0, 1]x[o, i, 0, 1]->[b, f, 0, 1]` -> three token lists.
-fn conv_dims(attrs: &str) -> Option<[Vec<String>; 3]> {
-    let rest = &attrs[find_key(attrs, "dim_numbers")?..];
-    let mut groups = Vec::new();
-    let mut r = rest;
-    for _ in 0..3 {
-        let open = r.find('[')?;
-        let close = r[open..].find(']')? + open;
-        groups.push(r[open + 1..close].split(',').map(|t| t.trim().to_string()).collect::<Vec<_>>());
-        r = &r[close + 1..];
-    }
-    Some([groups[0].clone(), groups[1].clone(), groups[2].clone()])
-}
-
-fn conv_pad(attrs: &str) -> Option<Vec<(i64, i64)>> {
-    let rest = &attrs[find_key(attrs, "pad")?..];
-    let end = rest.find("]]")?;
-    let flat: String = rest[..end].chars().filter(|&c| c != '[' && c != ']').collect();
-    let v = parse_ints(&flat)?;
-    if v.len() % 2 != 0 {
-        return None;
-    }
-    Some(v.chunks(2).map(|c| (c[0], c[1])).collect())
-}
-
-fn check_conv(o: &[TType], r: &TType, attrs: &str) -> Result<(), String> {
-    let [ls, rs, os] = conv_dims(attrs).ok_or("convolution: malformed dim_numbers")?;
+fn check_conv(o: &[TType], r: &TType, attrs: &Attrs) -> Result<(), String> {
+    let [ls, rs, os] = match attrs.get("dim_numbers") {
+        Some(AttrVal::ConvDims(d)) => (**d).clone(),
+        _ => return Err("convolution: malformed dim_numbers".into()),
+    };
     let (lhs, rhs) = (&o[0], &o[1]);
     let n = lhs.dims.len();
     if rhs.dims.len() != n || r.dims.len() != n || ls.len() != n || rs.len() != n || os.len() != n {
@@ -1193,14 +1452,23 @@ fn check_conv(o: &[TType], r: &TType, attrs: &str) -> Result<(), String> {
     let (ri, ro) = (pos(&rs, "i").ok_or("rhs has no i")?, pos(&rs, "o").ok_or("rhs has no o")?);
     let (ob, of) = (pos(&os, "b").ok_or("out has no b")?, pos(&os, "f").ok_or("out has no f")?);
     let one = vec![1i64; sp];
-    let stride = attr_list(attrs, "stride").unwrap_or_else(|| one.clone());
-    let pad = conv_pad(attrs).unwrap_or_else(|| vec![(0, 0); sp]);
-    let ld = attr_list(attrs, "lhs_dilate").unwrap_or_else(|| one.clone());
-    let rd = attr_list(attrs, "rhs_dilate").unwrap_or_else(|| one.clone());
+    let empty = Attrs::default();
+    let w = match attrs.get("window") {
+        None => &empty,
+        Some(_) => attrs.dict("window", "window").ok_or("convolution: malformed window")?,
+    };
+    let stride = w.list_or("stride", one.clone(), "convolution")?;
+    let pad = match w.get("pad") {
+        None => vec![(0, 0); sp],
+        Some(AttrVal::Pairs(p)) => p.clone(),
+        Some(_) => return Err("convolution: malformed pad".into()),
+    };
+    let ld = w.list_or("lhs_dilate", one.clone(), "convolution")?;
+    let rd = w.list_or("rhs_dilate", one.clone(), "convolution")?;
     if stride.len() != sp || pad.len() != sp || ld.len() != sp || rd.len() != sp || stride.iter().chain(&ld).chain(&rd).any(|&x| x < 1) {
         return Err("convolution: malformed window".into());
     }
-    if attr_int(attrs, "feature_group_count") != Some(1) || attr_int(attrs, "batch_group_count") != Some(1) {
+    if attrs.int("feature_group_count") != Some(1) || attrs.int("batch_group_count") != Some(1) {
         return Err("convolution: group counts must be 1".into());
     }
     if lhs.elem != rhs.elem || lhs.elem != r.elem {
@@ -1231,16 +1499,22 @@ fn check_conv(o: &[TType], r: &TType, attrs: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_gather(o: &[TType], r: &TType, attrs: &str) -> Result<(), String> {
+fn check_gather(o: &[TType], r: &TType, attrs: &Attrs) -> Result<(), String> {
     let (x, idx) = (&o[0], &o[1]);
     if !is_int_elem(&idx.elem) || x.elem != r.elem {
         return Err("gather: indices must be integers and the result must keep the operand element type".into());
     }
-    let offset = attr_list(attrs, "offset_dims").unwrap_or_default();
-    let collapsed = as_usizes(&attr_list(attrs, "collapsed_slice_dims").unwrap_or_default()).ok_or("gather: bad collapsed_slice_dims")?;
-    let sim = attr_list(attrs, "start_index_map").ok_or("gather: missing start_index_map")?;
-    let ivd = attr_int(attrs, "index_vector_dim").ok_or("gather: missing index_vector_dim")? as usize;
-    let sizes = as_usizes(&attr_arr(attrs, "slice_sizes").ok_or("gather: missing slice_sizes")?).ok_or("gather: bad slice_sizes")?;
+    // A sortedness promise the guard cannot check would let a backend
+    // assume it: refuse it.
+    if attrs.flag("indices_are_sorted", "gather")? {
+        return Err("gather: indices_are_sorted = true is not supported".into());
+    }
+    let dn = attrs.dict("dimension_numbers", "gather").ok_or("gather: missing dimension_numbers")?;
+    let offset = dn.list_or("offset_dims", Vec::new(), "gather")?;
+    let collapsed = as_usizes(&dn.list_or("collapsed_slice_dims", Vec::new(), "gather")?).ok_or("gather: bad collapsed_slice_dims")?;
+    let sim = dn.list("start_index_map").ok_or("gather: missing start_index_map")?;
+    let ivd = usize::try_from(dn.int("index_vector_dim").ok_or("gather: missing index_vector_dim")?).map_err(|_| "gather: bad index_vector_dim")?;
+    let sizes = as_usizes(&attrs.arr("slice_sizes").ok_or("gather: missing slice_sizes")?).ok_or("gather: bad slice_sizes")?;
     if sizes.len() != x.dims.len() || sizes.iter().zip(&x.dims).any(|(s, d)| s > d) || collapsed.iter().any(|&c| c >= sizes.len() || sizes[c] > 1) {
         return Err("gather: slice_sizes inconsistent with the operand".into());
     }
@@ -1272,7 +1546,7 @@ fn check_gather(o: &[TType], r: &TType, attrs: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_scatter(o: &[TType], r: &TType, attrs: &str, regions: &[RegionInfo]) -> Result<(), String> {
+fn check_scatter(o: &[TType], r: &TType, attrs: &Attrs, regions: &[RegionInfo]) -> Result<(), String> {
     if o.len() != 3 || *r != o[0] {
         return Err("scatter: result must equal the operand type".into());
     }
@@ -1280,10 +1554,16 @@ fn check_scatter(o: &[TType], r: &TType, attrs: &str, regions: &[RegionInfo]) ->
     if !is_int_elem(&idx.elem) || upd.elem != x.elem {
         return Err("scatter: integer indices and matching update element type required".into());
     }
-    let uwd = as_usizes(&attr_list(attrs, "update_window_dims").unwrap_or_default()).ok_or("scatter: bad update_window_dims")?;
-    let iwd = as_usizes(&attr_list(attrs, "inserted_window_dims").unwrap_or_default()).ok_or("scatter: bad inserted_window_dims")?;
-    let sdod = attr_list(attrs, "scatter_dims_to_operand_dims").ok_or("scatter: missing scatter_dims_to_operand_dims")?;
-    let ivd = attr_int(attrs, "index_vector_dim").ok_or("scatter: missing index_vector_dim")? as usize;
+    // `unique_indices = true` would let a backend drop the accumulation a
+    // scatter-add needs; sortedness is likewise unchecked.
+    if attrs.flag("unique_indices", "scatter")? || attrs.flag("indices_are_sorted", "scatter")? {
+        return Err("scatter: unique_indices / indices_are_sorted = true is not supported".into());
+    }
+    let dn = attrs.dict("scatter_dimension_numbers", "scatter").ok_or("scatter: missing scatter_dimension_numbers")?;
+    let uwd = as_usizes(&dn.list_or("update_window_dims", Vec::new(), "scatter")?).ok_or("scatter: bad update_window_dims")?;
+    let iwd = as_usizes(&dn.list_or("inserted_window_dims", Vec::new(), "scatter")?).ok_or("scatter: bad inserted_window_dims")?;
+    let sdod = dn.list("scatter_dims_to_operand_dims").ok_or("scatter: missing scatter_dims_to_operand_dims")?;
+    let ivd = usize::try_from(dn.int("index_vector_dim").ok_or("scatter: missing index_vector_dim")?).map_err(|_| "scatter: bad index_vector_dim")?;
     let ivsize = if ivd < idx.dims.len() { idx.dims[ivd] } else { 1 };
     let batch: Vec<usize> = idx.dims.iter().enumerate().filter(|(i, _)| *i != ivd).map(|(_, &d)| d).collect();
     if sdod.len() != ivsize || uwd.len() + iwd.len() != x.dims.len() || upd.dims.len() != batch.len() + uwd.len() {
@@ -1312,14 +1592,14 @@ fn check_binary_region(regions: &[RegionInfo], elem: &str, what: &str) -> Result
     Ok(())
 }
 
-fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[RegionInfo]) -> Result<(), String> {
+fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &Attrs, regions: &[RegionInfo]) -> Result<(), String> {
     let short = name.strip_prefix("stablehlo.").ok_or_else(|| format!("unknown op `{}`", name))?;
     let r = || res.first().ok_or_else(|| format!("{}: missing result type", name));
     let need = |k: usize| if o.len() == k { Ok(()) } else { Err(format!("{}: expected {} operands, got {}", name, k, o.len())) };
     match short {
         "constant" => {
             need(0)?;
-            if res.len() != 1 || !attrs.contains("dense<") {
+            if res.len() != 1 || attrs.dense().is_none() {
                 return Err("constant: needs one result and a dense value".into());
             }
         }
@@ -1351,8 +1631,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
             if o[0] != o[1] || r.dims != o[0].dims || r.elem != "i1" {
                 return Err("compare: operands must match and the result must be i1 of the same shape".into());
             }
-            let dir = attrs.split("#stablehlo<comparison_direction ").nth(1).and_then(|s| s.get(..2)).unwrap_or("");
-            if !["EQ", "NE", "LT", "LE", "GT", "GE"].contains(&dir) {
+            if attrs.dir().is_none() {
                 return Err("compare: missing or invalid comparison_direction".into());
             }
         }
@@ -1372,7 +1651,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "transpose" => {
             need(1)?;
-            let p = as_usizes(&attr_arr(attrs, "permutation").ok_or("transpose: missing permutation")?).ok_or("transpose: bad permutation")?;
+            let p = as_usizes(&attrs.arr("permutation").ok_or("transpose: missing permutation")?).ok_or("transpose: bad permutation")?;
             let r = r()?;
             if !is_perm(&p, o[0].dims.len()) || r.elem != o[0].elem || p.iter().map(|&i| o[0].dims[i]).collect::<Vec<_>>() != r.dims {
                 return Err("transpose: result is not the permuted operand".into());
@@ -1380,7 +1659,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "broadcast_in_dim" => {
             need(1)?;
-            let d = as_usizes(&attr_arr(attrs, "broadcast_dimensions").ok_or("broadcast_in_dim: missing broadcast_dimensions")?)
+            let d = as_usizes(&attrs.arr("broadcast_dimensions").ok_or("broadcast_in_dim: missing broadcast_dimensions")?)
                 .ok_or("broadcast_in_dim: bad dims")?;
             let r = r()?;
             let mut seen = HashSet::new();
@@ -1394,9 +1673,9 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "slice" => {
             need(1)?;
-            let st = attr_arr(attrs, "start_indices").ok_or("slice: missing start_indices")?;
-            let li = attr_arr(attrs, "limit_indices").ok_or("slice: missing limit_indices")?;
-            let sd = attr_arr(attrs, "strides").ok_or("slice: missing strides")?;
+            let st = attrs.arr("start_indices").ok_or("slice: missing start_indices")?;
+            let li = attrs.arr("limit_indices").ok_or("slice: missing limit_indices")?;
+            let sd = attrs.arr("strides").ok_or("slice: missing strides")?;
             let x = &o[0];
             let n = x.dims.len();
             if st.len() != n || li.len() != n || sd.len() != n {
@@ -1415,7 +1694,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
             }
         }
         "concatenate" => {
-            let d = attr_int(attrs, "dimension").ok_or("concatenate: missing dimension")? as usize;
+            let d = usize::try_from(attrs.int("dimension").ok_or("concatenate: missing dimension")?).map_err(|_| "concatenate: bad dimension")?;
             let r = r()?;
             let first = o.first().ok_or("concatenate: no operands")?;
             if d >= first.dims.len() || o.iter().any(|t| t.elem != r.elem || t.dims.len() != first.dims.len() || (0..t.dims.len()).any(|a| a != d && t.dims[a] != first.dims[a])) {
@@ -1429,16 +1708,14 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "dot_general" => {
             need(2)?;
-            let get = |k: &str| as_usizes(&attr_list(attrs, k).unwrap_or_default());
+            let dn = attrs.dict("dot_dimension_numbers", "dot").ok_or("dot_general: missing dot_dimension_numbers")?;
+            let get = |k: &str| dn.list_or(k, Vec::new(), "dot_general").ok().and_then(|v| as_usizes(&v));
             let dims = DotDims {
                 lhs_batch: get("lhs_batching_dimensions").ok_or("dot_general: bad dims")?,
                 rhs_batch: get("rhs_batching_dimensions").ok_or("dot_general: bad dims")?,
                 lhs_contract: get("lhs_contracting_dimensions").ok_or("dot_general: bad dims")?,
                 rhs_contract: get("rhs_contracting_dimensions").ok_or("dot_general: bad dims")?,
             };
-            if !attrs.contains("#stablehlo.dot<") {
-                return Err("dot_general: missing dot_dimension_numbers".into());
-            }
             let want = dot_general_shape(&o[0].dims, &o[1].dims, &dims).map_err(|e| format!("dot_general: {}", e))?;
             let r = r()?;
             if want != r.dims || o[0].elem != r.elem || o[1].elem != r.elem {
@@ -1451,16 +1728,16 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "reverse" => {
             need(1)?;
-            let d = attr_arr(attrs, "dimensions").ok_or("reverse: missing dimensions")?;
+            let d = attrs.arr("dimensions").ok_or("reverse: missing dimensions")?;
             if o[0] != *r()? || d.iter().any(|&x| x < 0 || x as usize >= o[0].dims.len()) {
                 return Err("reverse: bad dimensions or type change".into());
             }
         }
         "pad" => {
             need(2)?;
-            let lo = attr_arr(attrs, "edge_padding_low").ok_or("pad: missing edge_padding_low")?;
-            let hi = attr_arr(attrs, "edge_padding_high").ok_or("pad: missing edge_padding_high")?;
-            let it = attr_arr(attrs, "interior_padding").ok_or("pad: missing interior_padding")?;
+            let lo = attrs.arr("edge_padding_low").ok_or("pad: missing edge_padding_low")?;
+            let hi = attrs.arr("edge_padding_high").ok_or("pad: missing edge_padding_high")?;
+            let it = attrs.arr("interior_padding").ok_or("pad: missing interior_padding")?;
             let x = &o[0];
             if !o[1].is_scalar_of(&x.elem) || lo.len() != x.dims.len() || hi.len() != x.dims.len() || it.len() != x.dims.len() {
                 return Err("pad: malformed padding".into());
@@ -1478,7 +1755,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         }
         "reduce" => {
             need(2)?;
-            let d = as_usizes(&attr_arr(attrs, "dimensions").ok_or("reduce: missing dimensions")?).ok_or("reduce: bad dimensions")?;
+            let d = as_usizes(&attrs.arr("dimensions").ok_or("reduce: missing dimensions")?).ok_or("reduce: bad dimensions")?;
             let (x, init) = (&o[0], &o[1]);
             if !init.is_scalar_of(&x.elem) || d.iter().any(|&a| a >= x.dims.len()) {
                 return Err("reduce: init must be a scalar of the operand element type".into());
@@ -1497,7 +1774,7 @@ fn check_op(name: &str, o: &[TType], res: &[TType], attrs: &str, regions: &[Regi
         "scatter" => check_scatter(o, r()?, attrs, regions)?,
         "dynamic_slice" => {
             let x = o.first().ok_or("dynamic_slice: no operand")?;
-            let sizes = as_usizes(&attr_arr(attrs, "slice_sizes").ok_or("dynamic_slice: missing slice_sizes")?).ok_or("dynamic_slice: bad sizes")?;
+            let sizes = as_usizes(&attrs.arr("slice_sizes").ok_or("dynamic_slice: missing slice_sizes")?).ok_or("dynamic_slice: bad sizes")?;
             let r = r()?;
             if o.len() != 1 + x.dims.len()
                 || o[1..].iter().any(|t| !t.dims.is_empty() || !is_int_elem(&t.elem))
@@ -1573,6 +1850,7 @@ impl Validator {
     }
 
     fn define(&mut self, line: usize, name: &str, ty: TType) {
+        self.module.elems.insert(ty.elem.clone());
         if !self.defined.insert(name.to_string()) {
             self.err(line, format!("redefinition of {}", name));
             return;
@@ -1717,9 +1995,16 @@ impl Validator {
                 Some(Frame::Region(p)) => {
                     self.scopes.pop();
                     let (attrs, sig) = match rfind_top_colon(rest) {
-                        Some(c) => (rest[..c].to_string(), rest[c + 3..].to_string()),
+                        Some(c) => (attr_dict(p.name.strip_prefix("stablehlo.").unwrap_or(&p.name), &rest[..c]), rest[c + 3..].to_string()),
                         None => {
                             self.err(line, "region op without a type signature");
+                            return;
+                        }
+                    };
+                    let attrs = match attrs {
+                        Ok(a) => a,
+                        Err(e) => {
+                            self.err(line, e);
                             return;
                         }
                     };
@@ -1895,7 +2180,17 @@ impl Validator {
             rhs.split(|c: char| c == ' ' || c == '(').next().unwrap_or("").to_string()
         };
         if let Some(head) = rhs.strip_suffix("({") {
-            let operands = value_tokens(head);
+            let operands = match parse_op_head(&name, head) {
+                Ok((ops, attrs)) if attrs.0.is_empty() && head.starts_with('"') => ops,
+                Ok(_) => {
+                    self.err(line, format!("`{}`: a region op is written `\"name\"(operands) ({{` with its attributes after its regions", name));
+                    Vec::new()
+                }
+                Err(e) => {
+                    self.err(line, e);
+                    Vec::new()
+                }
+            };
             for o in &operands {
                 self.use_value(line, o);
             }
@@ -1907,13 +2202,18 @@ impl Validator {
             self.err(line, format!("`{}` has no type signature", name));
             return;
         };
-        let head = &rhs[..c];
-        let operands = value_tokens(head);
-        self.finish_op(line, &base, count, &name, &operands, head, &rhs[c + 3..], &[]);
+        let (operands, attrs) = match parse_op_head(&name, &rhs[..c]) {
+            Ok(x) => x,
+            Err(e) => {
+                self.err(line, e);
+                return;
+            }
+        };
+        self.finish_op(line, &base, count, &name, &operands, &attrs, &rhs[c + 3..], &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_op(&mut self, line: usize, base: &str, count: usize, name: &str, operands: &[String], attrs: &str, sig: &str, regions: &[RegionInfo]) {
+    fn finish_op(&mut self, line: usize, base: &str, count: usize, name: &str, operands: &[String], attrs: &Attrs, sig: &str, regions: &[RegionInfo]) {
         *self.module.op_counts.entry(name.to_string()).or_insert(0) += 1;
         let mut actual = Vec::with_capacity(operands.len());
         for o in operands {
@@ -1933,6 +2233,9 @@ impl Validator {
             }
             _ => {}
         }
+        for t in results.iter().chain(&actual) {
+            self.module.elems.insert(t.elem.clone());
+        }
         if results.len() != count {
             self.err(line, format!("`{}` declares {} results but defines {}", name, results.len(), count));
             return;
@@ -1941,7 +2244,7 @@ impl Validator {
             self.err(line, e);
         }
         let body = regions.first().and_then(|r| r.ret_names.first()).and_then(|v| self.defs.get(v)).map(|d| d.name.clone());
-        let rec = OpRec { name: name.to_string(), operands: operands.to_vec(), attrs: attrs.to_string(), body };
+        let rec = OpRec { name: name.to_string(), operands: operands.to_vec(), attrs: attrs.clone(), body };
         if count == 1 {
             self.define(line, base, results[0].clone());
             self.defs.insert(base.to_string(), rec);
@@ -1955,14 +2258,16 @@ impl Validator {
                 self.defs.insert(key, rec.clone());
             }
         }
-        let (kind, map_key) = match name {
-            "stablehlo.gather" => ("gather", "start_index_map"),
-            "stablehlo.scatter" => ("scatter", "scatter_dims_to_operand_dims"),
+        let (kind, dn_key, map_key) = match name {
+            "stablehlo.gather" => ("gather", "dimension_numbers", "start_index_map"),
+            "stablehlo.scatter" => ("scatter", "scatter_dimension_numbers", "scatter_dims_to_operand_dims"),
             _ => return,
         };
         // The bound a guard must check: the operand extent along the indexed
         // dimension (single-component index vectors, as emitted here).
-        let bound = attr_list(attrs, map_key)
+        let bound = attrs
+            .dict(dn_key, kind)
+            .and_then(|dn| dn.list(map_key))
             .and_then(|m| if let [d] = m[..] { usize::try_from(d).ok() } else { None })
             .and_then(|d| actual.first().and_then(|x| x.dims.get(d).copied()));
         if let Some(idx) = operands.get(1) {
@@ -1993,7 +2298,7 @@ impl Validator {
         let mut stack = vec![root];
         let mut compares: Vec<OpRec> = Vec::new();
         let mut broken: Option<String> = None;
-        let is_true = |defs: &HashMap<String, OpRec>, v: &str| defs.get(v).is_some_and(|r| r.name == "stablehlo.constant" && r.attrs.contains("dense<true>"));
+        let is_true = |defs: &HashMap<String, OpRec>, v: &str| defs.get(v).is_some_and(|r| r.name == "stablehlo.constant" && r.attrs.dense() == Some("true"));
         while let Some(v) = stack.pop() {
             if !seen.insert(v.clone()) {
                 continue;
@@ -2010,7 +2315,7 @@ impl Validator {
                 "stablehlo.reduce" if rec.body.as_deref() == Some("stablehlo.and") && rec.operands.get(1).is_some_and(|i| is_true(&self.defs, i)) => {
                     stack.extend(rec.operands.first().cloned());
                 }
-                "stablehlo.constant" if rec.attrs.contains("dense<true>") => {}
+                "stablehlo.constant" if rec.attrs.dense() == Some("true") => {}
                 other => {
                     let what = if other == "stablehlo.reduce" { format!("{} (a reduce that is not an `and` from `dense<true>`)", other) } else { other.to_string() };
                     broken.get_or_insert(what);
@@ -2023,13 +2328,13 @@ impl Validator {
         }
         let defs = &self.defs;
         let is_const = |v: &str, val: usize| {
-            defs.get(v).is_some_and(|r| r.name == "stablehlo.constant" && r.attrs.contains(&format!("dense<{}>", val)))
+            defs.get(v).is_some_and(|r| r.name == "stablehlo.constant" && r.attrs.dense() == Some(val.to_string().as_str()))
         };
         let has = |idx: &str, dir: &str, val: usize| {
             compares.iter().any(|c| {
                 c.operands.first().map(String::as_str) == Some(idx)
                     && c.operands.get(1).is_some_and(|b| is_const(b, val))
-                    && c.attrs.contains(&format!("comparison_direction {}>", dir))
+                    && c.attrs.dir() == Some(dir)
             })
         };
         let mut missing = Vec::new();
@@ -2258,6 +2563,36 @@ mod tests {
             Ok(_) => panic!("expected rejection containing `{}`:\n{}", needle, text),
             Err(errs) => assert!(errs.iter().any(|e| e.contains(needle)), "no error containing `{}` in {:?}", needle, errs),
         }
+    }
+
+    /// v1.1-rc2: attributes are parsed into a typed map, so a decoy key, a
+    /// repeated key or a value smuggled next to the real one is rejected
+    /// instead of satisfying a substring check.
+    #[test]
+    fn validator_rejects_decoy_and_duplicate_attributes() {
+        let ge = "{comparison_direction = #stablehlo<comparison_direction GE>}";
+        let lt = "{comparison_direction = #stablehlo<comparison_direction LT>}";
+        let decoy = "{comparison_direction = #stablehlo<comparison_direction GE>, decoy = #stablehlo<comparison_direction LT>}";
+        assert!(GOLDEN.contains(ge) && GOLDEN.contains(lt));
+        rejects(&GOLDEN.replace(ge, decoy), "unknown attribute `decoy`");
+        // The upper-bound compare is really GE: a decoy `LT` beside it must
+        // not count as the `idx < dim` guard.
+        rejects(&GOLDEN.replace(lt, decoy), "unknown attribute `decoy`");
+        let dup = "{comparison_direction = #stablehlo<comparison_direction GE>, comparison_direction = #stablehlo<comparison_direction LT>}";
+        rejects(&GOLDEN.replace(lt, dup), "duplicate attribute `comparison_direction`");
+        rejects(&GOLDEN.replace(lt, "{comparison_direction = #stablehlo<comparison_direction LT> }x"), "compare");
+        // Nested and attribute-free ops get the same treatment.
+        rejects(&GOLDEN.replace("index_vector_dim = 1>", "index_vector_dim = 1, decoy = [0]>"), "unknown attribute `decoy`");
+        rejects(&GOLDEN.replace("{dimension = 0 : i64}", "{dimension = 0 : i64, decoy = 1 : i64}"), "unknown attribute `decoy`");
+        rejects(&GOLDEN.replace("stablehlo.add %arg0, %0 :", "stablehlo.add %arg0, %0 {decoy = 1} :"), "malformed operand list");
+        rejects(&GOLDEN.replace("indices_are_sorted = false", "indices_are_sorted = true"), "indices_are_sorted");
+        // A constant's value is its one `dense<..>`: none smuggled beside it.
+        let c4 = "%6 = stablehlo.constant dense<4> : tensor<4xi64>";
+        assert!(GOLDEN.contains(c4));
+        let generic = "%6 = \"stablehlo.constant\"() {value = dense<4>} : () -> tensor<4xi64>";
+        assert!(validate_stablehlo_mlir(&GOLDEN.replace(c4, generic)).is_ok());
+        rejects(&GOLDEN.replace(c4, "%6 = \"stablehlo.constant\"() {value = dense<5>, value = dense<4>} : () -> tensor<4xi64>"), "duplicate attribute `value`");
+        rejects(&GOLDEN.replace(c4, "%6 = stablehlo.constant dense<5> {value = dense<4>} : tensor<4xi64>"), "malformed value");
     }
 
     #[test]

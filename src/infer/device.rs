@@ -100,13 +100,20 @@ impl<'r> Infer<'r> {
         }
     }
 
-    /// `E_DEVICE_ESCAPE` when the scope's result mentions its session.
-    fn device_escape(&mut self, ret: &Ty, sk: &Ty, span: Span) {
+    /// `E_DEVICE_ESCAPE` when the scope lets its session out: through its
+    /// result, or by storing a handle, device tensor or device closure
+    /// anywhere that outlives it (an outer `var`, an outer closure's
+    /// parameter, an enclosing handler's operation). `n0` / `trail_mark`
+    /// mark the type variables that existed before the scope was checked.
+    fn device_escape(&mut self, ret: &Ty, sk: &Ty, span: Span, n0: u32, trail_mark: usize) {
         let mut escapes = false;
         self.s.zonk(ret).walk(&mut |x| escapes |= x == sk);
         if escapes {
             let msg = format!("A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope returns `{}`.", self.show(&self.s.zonk(ret)));
             self.error("E_DEVICE_ESCAPE", span, msg).hint = Some("Copy results back with `device::to_host(gpu, t)` and return host tensors.".into());
+        } else if self.tensor_skolems_escape(std::slice::from_ref(sk), ret, n0, trail_mark) {
+            let msg = "A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope stores one where it outlives the scope (in an outer `var`, or as an argument to an outer closure or effect handler).";
+            self.error("E_DEVICE_ESCAPE", span, msg.to_string()).hint = Some("Keep device values inside the scope; copy results back with `device::to_host(gpu, t)` and store host tensors.".into());
         }
     }
 
@@ -120,15 +127,37 @@ impl<'r> Infer<'r> {
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
         let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(self.device_row(dev, &sk, false, row.clone())));
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
+        self.device_sites.push(Default::default());
         self.expr(args[1], Some(&cb));
-        self.device_escape(&ret, &sk, e.span);
+        self.device_escape(&ret, &sk, e.span, n0, trail_mark);
+        self.s.trail_end(was_trail);
         self.check_pred(&Pred::OneShot(row.clone()), e.span, self.source);
         let outer = self.device_open_row(row);
         let fty = Ty::Fn(vec![Ty::string(), cb], Box::new(ret.clone()), Box::new(outer.clone()));
         self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(b)), ty: fty.clone() });
         self.out.expr_types.insert(callee.id, fty);
+        self.end_device_sites();
         self.use_effects_at(&outer, e.span, "device::open", Some(e.id), true);
         ret
+    }
+
+    /// Close a device scope's first-use sites: pass them on to an enclosing
+    /// device scope, and arm them as the blame for the opener's own effect
+    /// check, minus the opener's own effects (`DeviceOpen`, `Throw`), which
+    /// stay `device::open`'s.
+    fn end_device_sites(&mut self) {
+        let mut sites = self.device_sites.pop().unwrap_or_default();
+        if let Some(parent) = self.device_sites.last_mut() {
+            for (l, s) in &sites {
+                parent.entry(l.clone()).or_insert_with(|| s.clone());
+            }
+        }
+        for (l, _) in self.s.zonk(&self.device_open_row(Ty::RowEmpty)).row_parts().0 {
+            sites.remove(&l);
+        }
+        self.effect_blame = Some(sites);
     }
 
     /// `with gpu <- device::open(name); rest`.
@@ -142,7 +171,10 @@ impl<'r> Infer<'r> {
         let ret = self.expected_or_fresh(expected);
         let row = self.s.fresh_erow();
         let lam_row = self.device_row(dev, &sk, false, row.clone());
+        let n0 = self.s.var_count();
+        let (was_trail, trail_mark) = self.s.trail_start();
         let saved = std::mem::replace(&mut self.ambient, lam_row.clone());
+        self.device_sites.push(Default::default());
         self.ctx.push(EffCtx::Lambda);
         let mark = self.scope.len();
         if let Some(p) = pat {
@@ -155,13 +187,15 @@ impl<'r> Infer<'r> {
         self.scope.truncate(mark);
         self.ctx.pop();
         self.ambient = saved;
-        self.device_escape(&ret, &sk, expr.span);
+        self.device_escape(&ret, &sk, expr.span, n0, trail_mark);
+        self.s.trail_end(was_trail);
         self.check_pred(&Pred::OneShot(row.clone()), expr.span, self.source);
         let cb = Ty::Fn(vec![cap], Box::new(ret.clone()), Box::new(lam_row));
         let outer = self.device_open_row(row);
         let fty = Ty::Fn(vec![Ty::string(), cb.clone()], Box::new(ret.clone()), Box::new(outer.clone()));
         self.out.insts.insert(callee.id, Inst { target: Target::Value(ValueRef::Builtin(bi)), ty: fty.clone() });
         self.out.expr_types.insert(callee.id, fty);
+        self.end_device_sites();
         self.use_effects_at(&outer, expr.span, "device::open", Some(expr.id), true);
         self.out.with_info.insert(expr.id, (cb, ret.clone()));
         self.out.expr_types.insert(expr.id, ret.clone());

@@ -896,10 +896,12 @@ pub enum BuiltinOp {
     DeviceTakeErr,
     /// `prim::device_take_tensor()`: the host tensor the last download produced.
     DeviceTakeTensor,
-    /// `prim::device_take_outputs()`: the output handles of the last run.
+    /// `prim::device_take_outputs()`: the output device tensors of the last run.
     DeviceTakeOutputs,
     /// `prim::device_upload(h, t)`: copy host tensor `t` to session `h` (status).
     DeviceUpload,
+    /// `prim::device_take_dev()`: the device tensor the last upload produced.
+    DeviceTakeDev,
     /// `prim::device_download(h, x)`: copy device tensor `x` to the host (status).
     DeviceDownload,
     /// `prim::device_sync(h)`: wait for session `h` (status).
@@ -913,11 +915,11 @@ pub enum BuiltinOp {
     /// `prim::device_compile(h, key, k)`: compile the kernel spec `key`
     /// (`Program::device`) on session `h` (status; the program follows).
     DeviceCompile,
-    /// `prim::device_run(h, p, ins)`: run program `p` on input handles
-    /// `ins` (status; the outputs follow). A donated input is consumed.
+    /// `prim::device_run(h, p, ins)`: run program `p` on the device
+    /// tensors `ins` (status; the outputs follow). A device tensor is
+    /// reference counted: an input no other value refers to is handed to the
+    /// run, which may reuse its buffer; any other input is only read.
     DeviceRun,
-    /// `prim::device_donate(x)`: mark handle `x` for donation (returns `x`).
-    DeviceDonate,
 }
 
 impl BuiltinOp {
@@ -926,7 +928,7 @@ impl BuiltinOp {
         use BuiltinOp::*;
         matches!(
             self,
-            DeviceOpen | DeviceClose | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceUpload | DeviceDownload | DeviceSync | DeviceInfo | DeviceKernel | DeviceCompile | DeviceRun | DeviceDonate
+            DeviceOpen | DeviceClose | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceUpload | DeviceDownload | DeviceSync | DeviceInfo | DeviceKernel | DeviceCompile | DeviceRun | DeviceTakeDev
         )
     }
 }
@@ -1064,8 +1066,8 @@ impl BuiltinOp {
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
-            DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs => 0,
-            DeviceOpen | DeviceClose | DeviceSync | DeviceInfo | DeviceDonate => 1,
+            DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
+            DeviceOpen | DeviceClose | DeviceSync | DeviceInfo => 1,
             DeviceCompile | DeviceRun => 3,
             Tensor(op) => op.arity(),
             AdGrad | AdValueAndGrad | AdStopGradient => 1,
