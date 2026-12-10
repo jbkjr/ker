@@ -1,0 +1,82 @@
+// Ker v1.0 Benchmark Suite 5: std::regex (Normal Match + ReDoS Bomb)
+// Pure-Ker Thompson NFA / PikeVM linear-time guarantee vs exponential backtracking.
+
+use std::regex
+
+fn repeat_a(n: Int) -> String {
+  var chunk = "a"
+  var out = ""
+  var rem = n
+  while rem > 0 {
+    if rem % 2 == 1 {
+      out = out ++ chunk
+    }
+    rem = floor_div(rem, 2)
+    if rem > 0 {
+      chunk = chunk ++ chunk
+    }
+  }
+  out
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let l_norm = "regex_normal"
+  let l_big = "regex_redos_big"
+  let lines = 50 // @PARAM:LINES
+  let redos_small = 18 // @PARAM:REDOS_SMALL
+  let redos_big = 2000 // @PARAM:REDOS_BIG
+
+  // 1. Normal structured pattern match across N lines
+  var corpus: Array[String] = []
+  var i = 0
+  while i < lines {
+    corpus = push(corpus, "req_id={i} user=alice{i}@example.org status=200")
+    i += 1
+  }
+
+  match regex::compile("[a-z0-9]+@[a-z]+\\.[a-z]+") {
+    Ok(re) => {
+      bench_reset_stats()
+      let t0 = now_ms()
+      var matches = 0
+      var span_chk = 0
+      var j = 0
+      while j < lines {
+        match regex::find(re, corpus[j]) {
+          Some((s, e)) => {
+            matches += 1
+            span_chk = wrapping_add(span_chk, s * 31 + e)
+          }
+          None => ()
+        }
+        j += 1
+      }
+      let t1 = now_ms()
+      bench_report_stats(l_norm)
+      println("BENCH case=regex_normal n={lines} elapsed_ms={t1 - t0} matches={matches} checksum={span_chk}")
+    }
+    Err(e) => println("ERROR regex compile normal: {e.message}")
+  }
+
+  // 2. Pathological ReDoS pattern `(a+)+b` against `a^K + "c"` (always false)
+  match regex::compile("(a+)+b") {
+    Ok(re_bomb) => {
+      let s_small = repeat_a(redos_small) ++ "c"
+      let t2 = now_ms()
+      let m_small = regex::is_match(re_bomb, s_small)
+      let t3 = now_ms()
+      let chk_small = if m_small { 1 } else { 0 }
+      println("BENCH case=regex_redos_small n={redos_small} elapsed_ms={t3 - t2} matched={m_small} checksum={chk_small}")
+
+      let s_big = repeat_a(redos_big) ++ "c"
+      bench_reset_stats()
+      let t4 = now_ms()
+      let m_big = regex::is_match(re_bomb, s_big)
+      let t5 = now_ms()
+      bench_report_stats(l_big)
+      let chk_big = if m_big { 1 } else { 0 }
+      println("BENCH case=regex_redos_big n={redos_big} elapsed_ms={t5 - t4} matched={m_big} checksum={chk_big}")
+    }
+    Err(e) => println("ERROR regex compile bomb: {e.message}")
+  }
+}

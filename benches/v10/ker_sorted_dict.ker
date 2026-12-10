@@ -1,0 +1,154 @@
+// Ker v1.0 Benchmark Suite 4: SortedDict[Int, Int] & SortedDict[String, Int]
+// Covers insert, lookup, sorted iteration, and shared snapshot COW overwrite.
+
+fn sm_mix(x: Int) -> Int {
+  let z1 = wrapping_mul(bit_xor(x, bit_shr(x, 30)), -4658895280553007687)
+  let z2 = wrapping_mul(bit_xor(z1, bit_shr(z1, 27)), -7723592293110705685)
+  bit_xor(z2, bit_shr(z2, 31))
+}
+
+fn gen_int_keys(n: Int) -> Array[Int] {
+  var ks: Array[Int] = []
+  var st = 987654321
+  var i = 0
+  while i < n {
+    st = wrapping_add(st, -7046029254386353131)
+    ks = push(ks, bit_shr(sm_mix(st), 1))
+    i += 1
+  }
+  ks
+}
+
+fn gen_str_keys(n: Int) -> Array[String] {
+  var ks: Array[String] = []
+  var st = 987654321
+  var i = 0
+  while i < n {
+    st = wrapping_add(st, -7046029254386353131)
+    let r = bit_shr(sm_mix(st), 1)
+    ks = push(ks, "user/acct_{r % 1000000}/k{i}")
+    i += 1
+  }
+  ks
+}
+
+fn bench_int_sdict(n: Int, ops: Int) ! {Console, Clock, RuntimeStats} {
+  let keys = gen_int_keys(n)
+  let l_ins = "sdict_int_insert"
+  let l_sh = "sdict_int_shared_overwrite"
+
+  bench_reset_stats()
+  let t0 = now_ms()
+  var d: SortedDict[Int, Int] = sorted_dict::empty()
+  var i = 0
+  while i < n {
+    d = sorted_dict::insert(d, keys[i], i + 1)
+    i += 1
+  }
+  let t1 = now_ms()
+  bench_report_stats(l_ins)
+  println("BENCH case=sdict_int_insert n={n} elapsed_ms={t1 - t0} len={sorted_dict::len(d)} checksum={sorted_dict::len(d)}")
+
+  let t2 = now_ms()
+  var lsum = 0
+  var j = 0
+  while j < n {
+    let idx = (j * 997 + 13) % n
+    lsum = wrapping_add(lsum, sorted_dict::get_or(d, keys[idx], 0))
+    j += 1
+  }
+  let t3 = now_ms()
+  println("BENCH case=sdict_int_lookup n={n} elapsed_ms={t3 - t2} checksum={lsum}")
+
+  let t4 = now_ms()
+  let vals = sorted_dict::values(d)
+  var isum = 0
+  var m = 0
+  let vlen = len(vals)
+  while m < vlen {
+    isum = wrapping_add(isum, wrapping_mul(vals[m], bit_and(m, 7) + 1))
+    m += 1
+  }
+  let t5 = now_ms()
+  println("BENCH case=sdict_int_iterate n={n} elapsed_ms={t5 - t4} checksum={isum}")
+
+  bench_reset_stats()
+  let t6 = now_ms()
+  var sh_sum = 0
+  var k = 0
+  while k < ops {
+    let idx = (k * 997 + 1) % n
+    let key = keys[idx]
+    let d2 = sorted_dict::insert(d, key, -1 - k)
+    sh_sum = wrapping_add(sh_sum, sorted_dict::get_or(d2, key, 0))
+    k += 1
+  }
+  let t7 = now_ms()
+  bench_report_stats(l_sh)
+  let orig0 = sorted_dict::get_or(d, keys[0], 0)
+  println("BENCH case=sdict_int_shared_overwrite n={n} ops={ops} elapsed_ms={t7 - t6} orig0={orig0} checksum={sh_sum}")
+}
+
+fn bench_str_sdict(n: Int, ops: Int) ! {Console, Clock, RuntimeStats} {
+  let keys = gen_str_keys(n)
+  let l_ins = "sdict_str_insert"
+  let l_sh = "sdict_str_shared_overwrite"
+
+  bench_reset_stats()
+  let t0 = now_ms()
+  var d: SortedDict[String, Int] = sorted_dict::empty()
+  var i = 0
+  while i < n {
+    d = sorted_dict::insert(d, keys[i], i + 1)
+    i += 1
+  }
+  let t1 = now_ms()
+  bench_report_stats(l_ins)
+  println("BENCH case=sdict_str_insert n={n} elapsed_ms={t1 - t0} len={sorted_dict::len(d)} checksum={sorted_dict::len(d)}")
+
+  let t2 = now_ms()
+  var lsum = 0
+  var j = 0
+  while j < n {
+    let idx = (j * 997 + 13) % n
+    lsum = wrapping_add(lsum, sorted_dict::get_or(d, keys[idx], 0))
+    j += 1
+  }
+  let t3 = now_ms()
+  println("BENCH case=sdict_str_lookup n={n} elapsed_ms={t3 - t2} checksum={lsum}")
+
+  let t4 = now_ms()
+  let vals = sorted_dict::values(d)
+  var isum = 0
+  var m = 0
+  let vlen = len(vals)
+  while m < vlen {
+    isum = wrapping_add(isum, wrapping_mul(vals[m], bit_and(m, 7) + 1))
+    m += 1
+  }
+  let t5 = now_ms()
+  println("BENCH case=sdict_str_iterate n={n} elapsed_ms={t5 - t4} checksum={isum}")
+
+  bench_reset_stats()
+  let t6 = now_ms()
+  var sh_sum = 0
+  var k = 0
+  while k < ops {
+    let idx = (k * 997 + 1) % n
+    let key = keys[idx]
+    let d2 = sorted_dict::insert(d, key, -1 - k)
+    sh_sum = wrapping_add(sh_sum, sorted_dict::get_or(d2, key, 0))
+    k += 1
+  }
+  let t7 = now_ms()
+  bench_report_stats(l_sh)
+  let orig0 = sorted_dict::get_or(d, keys[0], 0)
+  println("BENCH case=sdict_str_shared_overwrite n={n} ops={ops} elapsed_ms={t7 - t6} orig0={orig0} checksum={sh_sum}")
+}
+
+fn main() ! {Console, Clock, RuntimeStats} {
+  let n = 500 // @PARAM:N
+  let ops = 500 // @PARAM:OPS
+  bench_int_sdict(n, ops)
+  bench_str_sdict(n, ops)
+}
