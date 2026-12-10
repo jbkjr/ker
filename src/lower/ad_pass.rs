@@ -32,9 +32,66 @@ struct Target {
     captures: Vec<Atom>,
 }
 
+/// v1.1: where an `F16` / `BF16` scalar sits inside a lowered function's
+/// capture, parameter or result type. Core IR carries both at their
+/// run-time carrier `F32`; the AD pass and kernel export read this so a
+/// half-precision scalar is traced at its own dtype (a `BF16` learning
+/// rate is a `tensor<bf16>`, never an `f32` that then fails to multiply a
+/// `bf16` tensor).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Half {
+    #[default]
+    No,
+    Scalar(DType),
+    Tuple(Vec<Half>),
+}
+
+impl Half {
+    /// A tuple of `parts`, or `No` when none of them is half precision.
+    pub(crate) fn tuple(parts: Vec<Half>) -> Half {
+        if parts.iter().all(|h| *h == Half::No) {
+            Half::No
+        } else {
+            Half::Tuple(parts)
+        }
+    }
+
+    fn part(&self, i: usize) -> &Half {
+        match self {
+            Half::Tuple(ps) => ps.get(i).unwrap_or(&Half::No),
+            _ => &Half::No,
+        }
+    }
+}
+
+/// The half-precision positions of one lowered function.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FnHalf {
+    pub caps: Vec<Half>,
+    pub params: Vec<Half>,
+    pub ret: Half,
+}
+
+impl FnHalf {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.caps.iter().chain(self.params.iter()).all(|h| *h == Half::No) && self.ret == Half::No
+    }
+
+    pub(crate) fn param(&self, i: usize) -> &Half {
+        self.params.get(i).unwrap_or(&Half::No)
+    }
+
+    fn cap(&self, i: usize) -> &Half {
+        self.caps.get(i).unwrap_or(&Half::No)
+    }
+}
+
+/// Every function with a half-precision scalar in its signature.
+pub(crate) type HalfTable = std::collections::HashMap<FnId, FnHalf>;
+
 /// Resolve every `ad::*` call. `unbounded_multi` lists the `multi`
 /// operations (effect, op) whose result ranges over an unbounded type.
-pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32)>, spans: &std::collections::HashMap<(String, u32), crate::span::Span>, exact_roots: &[FnId]) -> Vec<Diagnostic> {
+pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32)>, spans: &std::collections::HashMap<(String, u32), crate::span::Span>, exact_roots: &[FnId], halves: &mut HalfTable) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut counter = 0usize;
     loop {
@@ -76,7 +133,7 @@ pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32
                 return diags;
             }
             counter += 1;
-            if let Err((code, msg)) = differentiate(prog, s, &target, counter, exact_reach.contains(&s.func)) {
+            if let Err((code, msg)) = differentiate(prog, s, &target, counter, exact_reach.contains(&s.func), halves) {
                 diags.push(Diagnostic::error(&code, SourceId(src), span, format!("`ad::{}`: {}", ad_name(s.op), msg)));
                 return diags;
             }
@@ -258,7 +315,9 @@ fn unbounded_perform(body: &IrExpr, unbounded: &HashSet<(u32, u32)>) -> Option<(
 
 // ---- argument shapes -------------------------------------------------------
 
-pub(super) fn arg_tree(t: &IrType) -> Result<ArgTree, String> {
+/// The graph leaves of a value of type `t`; `h` names the `F32`-carried
+/// scalars that are really `F16` / `BF16` (v1.1: kept at their own dtype).
+pub(super) fn arg_tree_h(t: &IrType, h: &Half) -> Result<ArgTree, String> {
     Ok(match t {
         IrType::Tensor(dt, dims) => {
             if dims.iter().any(|d| *d < 0) {
@@ -267,10 +326,26 @@ pub(super) fn arg_tree(t: &IrType) -> Result<ArgTree, String> {
             ArgTree::Leaf { dtype: *dt, shape: dims.iter().map(|d| *d as usize).collect(), scalar: false }
         }
         IrType::Float => ArgTree::Leaf { dtype: DType::F64, shape: vec![], scalar: true },
-        IrType::F32 => ArgTree::Leaf { dtype: DType::F32, shape: vec![], scalar: true },
-        IrType::Tuple(ts) => ArgTree::Tuple(ts.iter().map(arg_tree).collect::<Result<_, _>>()?),
-        other => return Err(format!("a differentiated function may take and capture only tensors, `Float`s and tuples of them (found `{}`)", other)),
+        IrType::F32 => {
+            let dtype = match h {
+                Half::Scalar(d @ (DType::F16 | DType::BF16)) => *d,
+                _ => DType::F32,
+            };
+            ArgTree::Leaf { dtype, shape: vec![], scalar: true }
+        }
+        IrType::Tuple(ts) => ArgTree::Tuple(ts.iter().enumerate().map(|(i, x)| arg_tree_h(x, h.part(i))).collect::<Result<_, _>>()?),
+        other => return Err(format!("a differentiated function may take and capture only tensors, `Float` / `F32` / `F16` / `BF16` scalars and tuples of them (found `{}`)", other)),
     })
+}
+
+/// The half-precision positions of an [`ArgTree`] (the inverse of
+/// [`arg_tree_h`] for the emitted derivative's own signature).
+fn tree_half(t: &ArgTree) -> Half {
+    match t {
+        ArgTree::Leaf { dtype: d @ (DType::F16 | DType::BF16), scalar: true, .. } => Half::Scalar(*d),
+        ArgTree::Leaf { .. } => Half::No,
+        ArgTree::Tuple(ts) => Half::tuple(ts.iter().map(tree_half).collect()),
+    }
 }
 
 fn leaf_count(t: &ArgTree) -> usize {
@@ -293,17 +368,18 @@ fn exact_ok(d: DiffGraph, exact: bool) -> Result<DiffGraph, (String, String)> {
     Ok(d)
 }
 
-fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize, exact: bool) -> Result<(), (String, String)> {
+fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize, exact: bool, halves: &mut HalfTable) -> Result<(), (String, String)> {
     let unsupported = |m: String| ("E_AD_UNSUPPORTED".to_string(), m);
     let tf = &prog.functions[target.func.0 as usize];
     if tf.params.len() != 1 {
         return Err(unsupported(format!("`{}` must take exactly one parameter (pass several tensors as a tuple)", tf.name)));
     }
-    let cap_trees: Vec<ArgTree> = tf.captures.iter().map(|(_, t)| arg_tree(t)).collect::<Result<_, _>>().map_err(unsupported)?;
+    let th = halves.get(&target.func).cloned().unwrap_or_default();
+    let cap_trees: Vec<ArgTree> = tf.captures.iter().enumerate().map(|(i, (_, t))| arg_tree_h(t, th.cap(i))).collect::<Result<_, _>>().map_err(unsupported)?;
     let p_ty = tf.params[0].1.clone();
     let q_ty = tf.ret.clone();
-    let p_tree = arg_tree(&p_ty).map_err(unsupported)?;
-    let q_tree = arg_tree(&q_ty).map_err(unsupported)?;
+    let p_tree = arg_tree_h(&p_ty, th.param(0)).map_err(unsupported)?;
+    let q_tree = arg_tree_h(&q_ty, &th.ret).map_err(unsupported)?;
     let base = tf.name.clone();
     let (src, span) = (tf.source, tf.span);
     let cap_tys: Vec<IrType> = tf.captures.iter().map(|(_, t)| t.clone()).collect();
@@ -331,7 +407,7 @@ fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize, 
     let (params, ret_ty, body) = match s.op {
         BuiltinOp::AdGrad | BuiltinOp::AdValueAndGrad => {
             if !matches!(&q_tree, ArgTree::Leaf { shape, .. } if shape.is_empty()) || !matches!(q_ty, IrType::Float | IrType::F32 | IrType::Tensor(..)) {
-                return Err(("E_AD_NOT_SCALAR".into(), "the differentiated function must return a scalar (`Float`)".into()));
+                return Err(("E_AD_NOT_SCALAR".into(), "the differentiated function must return a floating scalar (`Float`, `F32`, `F16` or `BF16`)".into()));
             }
             let d = exact_ok(value_and_grad_graph(&g).map_err(ae)?, exact)?;
             let x = p0.clone();
@@ -402,6 +478,20 @@ fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize, 
     };
     fun.num_locals = count_locals(&fun);
     prog.functions.push(fun);
+    // v1.1: the derivative's own half-precision positions (so `grad(grad(f))`
+    // and a kernel that runs it trace its `F16` / `BF16` scalars at their
+    // dtype too).
+    let (ph, qh) = (tree_half(&p_tree), tree_half(&q_tree));
+    let (params_h, ret_h) = match s.op {
+        BuiltinOp::AdGrad => (vec![ph.clone()], ph.clone()),
+        BuiltinOp::AdValueAndGrad => (vec![ph.clone()], Half::tuple(vec![qh.clone(), ph.clone()])),
+        BuiltinOp::AdJvp => (vec![ph.clone(), ph.clone()], Half::tuple(vec![qh.clone(), qh.clone()])),
+        _ => (vec![ph.clone(), qh.clone()], Half::tuple(vec![qh.clone(), ph.clone()])),
+    };
+    let fh = FnHalf { caps: cap_trees.iter().map(tree_half).collect(), params: params_h, ret: ret_h };
+    if !fh.is_empty() {
+        halves.insert(id, fh);
+    }
 
     // Replace the call site.
     let new_rhs = match s.op {
@@ -484,6 +574,8 @@ impl Emitter {
         self.bind(IrType::Array(Box::new(IrType::Int)), IrRhs::ArrayLit(xs.iter().map(|x| Atom::Int(*x as i64)).collect()))
     }
 
+    /// Zeros at `dt` itself (v1.1: never an `F64` tensor cast down, so an
+    /// `F32` / `F16` / `BF16` derivative carries no `f64` node).
     fn zeros(&mut self, dt: DType, shape: &[usize]) -> Atom {
         let dims = self.ints(shape);
         let z = match dt {
@@ -491,17 +583,7 @@ impl Emitter {
             DType::I64 | DType::I32 => Atom::Int(0),
             _ => Atom::Float(0.0),
         };
-        let (base, z) = match dt {
-            DType::F64 | DType::I64 | DType::Bool => (dt, z),
-            DType::I32 => (DType::I64, z),
-            _ => (DType::F64, z),
-        };
-        let t = self.op(tensor_ty(base, shape), TensorOp::Full(base), vec![z, dims]);
-        if base == dt {
-            t
-        } else {
-            self.op(tensor_ty(dt, shape), TensorOp::Cast(dt), vec![t])
-        }
+        self.op(tensor_ty(dt, shape), TensorOp::Full(dt), vec![z, dims])
     }
 
     /// The graph-input atoms of a value of shape `t` (scalars become rank-0
@@ -668,24 +750,26 @@ impl Emitter {
         self.ints(&[cfg.stride[0], cfg.stride[1], cfg.padding[0].0, cfg.padding[0].1, cfg.padding[1].0, cfg.padding[1].1])
     }
 
+    /// A constant at its own dtype: `FromArray(dt)` straight from the
+    /// literal elements (v1.1: never `FromArray(F64)` + `Cast`, which put a
+    /// `tensor<f64>` into every `F32` / `F16` / `BF16` derivative a kernel
+    /// re-traced). The elements are exact at `dt` (they were read from a
+    /// `dt` tensor), so building at `dt` rounds nothing.
     fn constant(&mut self, t: &crate::tensor::TensorVal) -> Atom {
         let shape = t.shape().to_vec();
         let dims = self.ints(&shape);
         let dt = t.dtype();
-        let (base, elems, ety) = if let Some(b) = t.bool_data() {
-            (DType::Bool, b.iter().map(|x| Atom::Bool(*x)).collect::<Vec<_>>(), IrType::Bool)
+        let (elems, ety) = if let Some(b) = t.bool_data() {
+            (b.iter().map(|x| Atom::Bool(*x)).collect::<Vec<_>>(), IrType::Bool)
         } else if let Some(i) = t.i64_data() {
-            (DType::I64, i.iter().map(|x| Atom::Int(*x)).collect(), IrType::Int)
+            (i.iter().map(|x| Atom::Int(*x)).collect(), IrType::Int)
+        } else if dt.is_int() {
+            (t.to_f64_vec().into_iter().map(|x| Atom::Int(x as i64)).collect(), IrType::Int)
         } else {
-            (DType::F64, t.to_f64_vec().into_iter().map(Atom::Float).collect(), IrType::Float)
+            (t.to_f64_vec().into_iter().map(Atom::Float).collect(), IrType::Float)
         };
         let xs = self.bind(IrType::Array(Box::new(ety)), IrRhs::ArrayLit(elems));
-        let c = self.op(tensor_ty(base, &shape), TensorOp::FromArray(base), vec![xs, dims]);
-        if base == dt {
-            c
-        } else {
-            self.op(tensor_ty(dt, &shape), TensorOp::Cast(dt), vec![c])
-        }
+        self.op(tensor_ty(dt, &shape), TensorOp::FromArray(dt), vec![xs, dims])
     }
 
     fn finish(self, result: Atom) -> IrExpr {

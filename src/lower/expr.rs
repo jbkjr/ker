@@ -191,12 +191,15 @@ impl<'r> Lowerer<'r> {
         }
         let mut caps = Vec::new();
         let mut cap_atoms = Vec::new();
+        // v1.1: the captures' and parameters' `F16` / `BF16` scalars.
+        let mut fh = super::ad_pass::FnHalf::default();
         for id in captures {
             if let Some(Bind::Local(l, t)) = cx.env.get(id) {
                 let nl = child.fresh();
                 child.env.insert(*id, Bind::Local(nl, t.clone()));
                 caps.push((nl, t.clone()));
                 cap_atoms.push(Atom::Local(*l));
+                fh.caps.push(self.binder_half(cx, *id));
             }
         }
         let mut ps = Vec::new();
@@ -205,9 +208,15 @@ impl<'r> Lowerer<'r> {
             let nl = child.fresh();
             if let Some(id) = id {
                 child.env.insert(id, Bind::Local(nl, t.clone()));
+                fh.params.push(self.binder_half(cx, id));
+            } else {
+                fh.params.push(super::ad_pass::Half::No);
             }
             ps.push((nl, t));
             plocals.push(nl);
+        }
+        if !fh.is_empty() {
+            self.halves.insert(fid, fh);
         }
         let b = body(self, &mut child, &plocals, fid);
         let origin = Some(self.r.def(cx.def).qualified.clone());
@@ -852,6 +861,7 @@ impl<'r> Lowerer<'r> {
                 };
                 self.bind_expr(cx, sw, ret, b)
             }
+            ValueRef::Builtin(bi) if crate::resolve::is_device_op(r.builtins[bi.index()].module, r.builtins[bi.index()].name) => self.device_call(cx, callee, bi, &inst, args, span, b),
             ValueRef::Builtin(bi) if self.is_tensor_builtin(bi) => self.tensor_call(cx, bi, &inst, args, arg_tys, ret, span, b),
             ValueRef::Builtin(bi) => {
                 if let Some(f) = self.core_builtin(cx, bi, &inst, span) {

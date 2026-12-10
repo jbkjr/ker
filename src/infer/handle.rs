@@ -93,6 +93,10 @@ impl<'r> Infer<'r> {
             if matches!(self.r.builtins[bi.index()].name, "open_read_dir" | "open_write_dir") && args.len() == 1 {
                 return self.with_open_dir(expr, callee, *bi, args[0], pat, b, rest, expected);
             }
+            // v1.1: `with gpu <- device::open("metal")`.
+            if self.r.builtins[bi.index()].module == Some("device") && self.r.builtins[bi.index()].name == "open" && args.len() == 1 {
+                return self.with_device_open(expr, callee, *bi, args[0], pat, b, rest, expected);
+            }
             let bf = &self.r.builtins[bi.index()];
             if bf.module == Some("tensor") && matches!(bf.name, "sized" | "refine_shape" | "window") {
                 return self.with_tensor_set(expr, callee, *bi, args, pat, b, rest, expected);

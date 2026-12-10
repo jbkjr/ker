@@ -25,6 +25,7 @@ mod handlers;
 mod desugar;
 mod tensor;
 mod ad_pass;
+mod device;
 mod kernels;
 pub use kernels::{emit_kernels, emit_kernels_in, kernel_defs, kernel_defs_in, KernelMlir};
 
@@ -52,6 +53,13 @@ pub fn lower_program_with(c: &Checked, release: bool, verify_proved: bool) -> Re
 /// rooted as exports, so a package object compiles every function it owns
 /// whether or not its own tests or `main` reach it.
 pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roots: &[DefId]) -> Result<Program, Vec<Diagnostic>> {
+    lower_program_halves(c, release, verify_proved, roots).map(|(p, _)| p)
+}
+
+/// [`lower_program_rooted`], also returning where each function's
+/// signature carries an `F16` / `BF16` scalar (v1.1: kernel export traces
+/// those at their own dtype).
+pub(crate) fn lower_program_halves(c: &Checked, release: bool, verify_proved: bool, roots: &[DefId]) -> Result<(Program, ad_pass::HalfTable), Vec<Diagnostic>> {
     if !c.ok() {
         return Err(c.errors().cloned().collect());
     }
@@ -79,8 +87,20 @@ pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roo
             .filter(|(k, _)| k.split('|').next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| exact.contains(&DefId(n))))
             .map(|(_, f)| *f)
             .collect();
-        let d = ad_pass::resolve_ad(&mut l.prog, &unbounded, &spans, &exact_roots);
+        let mut halves = std::mem::take(&mut l.halves);
+        let d = ad_pass::resolve_ad(&mut l.prog, &unbounded, &spans, &exact_roots, &mut halves);
+        l.halves = halves;
         l.diags.extend(d);
+        // v1.1: a program that opens devices carries its pins and the
+        // StableHLO of each kernel it compiles.
+        if l.diags.is_empty() && device::uses_device(&l.prog) {
+            l.prog.device.used = true;
+            l.prog.device.names = c.device_names.clone();
+            l.prog.device.pins = c.device_pins.clone();
+            let (specs, d) = device::bake_kernels(&l.prog, &l.halves);
+            l.prog.device.kernels = specs;
+            l.diags.extend(d);
+        }
     }
     if !l.diags.is_empty() {
         return Err(l.diags);
@@ -90,7 +110,7 @@ pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roo
         let entry = c.entry;
         return Err(errs.into_iter().map(|e| Diagnostic::error("E_INTERNAL_IR", entry, Span::DUMMY, format!("internal error: invalid Core IR: {}", e))).collect());
     }
-    Ok(prog)
+    Ok((prog, l.halves))
 }
 
 type Binds = Vec<(LocalId, IrType, IrRhs)>;
@@ -244,6 +264,9 @@ pub struct Lowerer<'r> {
     unbounded_multi: std::collections::HashSet<(u32, u32)>,
     /// v0.8: the source span of each `ad::*` call, by (function, local).
     ad_spans: HashMap<(String, u32), Span>,
+    /// v1.1: the `F16` / `BF16` scalars of each lowered function's
+    /// signature (Core IR carries them at `F32`).
+    halves: ad_pass::HalfTable,
 }
 
 impl<'r> Lowerer<'r> {
@@ -264,6 +287,7 @@ impl<'r> Lowerer<'r> {
                 sources: c.sources.files().iter().map(|f| f.name.clone()).collect(),
                 core_impls: vec![],
                 exports: vec![],
+                device: Default::default(),
             },
             type_map: HashMap::new(),
             adt_insts: Default::default(),
@@ -293,6 +317,7 @@ impl<'r> Lowerer<'r> {
             next_loop: 0,
             next_synth: 0,
             defaults: HashMap::new(),
+            halves: HashMap::new(),
         }
     }
 }

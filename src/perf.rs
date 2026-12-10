@@ -16,6 +16,9 @@
 //!   (`ctl` / `multi`: `Once` / `Many`) instead of resuming in tail
 //!   position, which allocates a continuation per `perform` where a
 //!   tail-resumptive clause runs as a direct call.
+//! - `device_no_donate` (v1.1, `W_DEVICE_NO_DONATE`) — a device tensor
+//!   replaced by a kernel call's result without `device::donate`, so the
+//!   device holds both buffers while the kernel runs.
 
 use std::collections::BTreeSet;
 
@@ -32,7 +35,8 @@ use crate::totality::{visit_block, visit_expr};
 /// One performance advisory.
 #[derive(Clone, Debug)]
 pub struct PerfDiag {
-    /// `reuse_lost`, `copy_in_loop`, `tco_broken` or `non_tail_handler`.
+    /// `reuse_lost`, `copy_in_loop`, `tco_broken`, `non_tail_handler` or
+    /// `device_no_donate`.
     pub kind: &'static str,
     pub diagnostic: Diagnostic,
 }
@@ -75,6 +79,16 @@ pub fn perf_diagnostics(c: &Checked) -> Vec<PerfDiag> {
     }
     backend_tco(c, &mut out);
     non_tail_handlers(c, &mut out);
+    for (source, span, name) in crate::device_checks::no_donate_sites(r, &c.typed) {
+        out.push(PerfDiag::new(
+            "device_no_donate",
+            "W_DEVICE_NO_DONATE",
+            source,
+            span,
+            format!("`{name}` is replaced by this call's result but passed without `device::donate`: the device keeps the old buffer alive while the kernel writes the new one."),
+            "Donate the tensor at its last use: `x = k(device::donate(x), ...)` lets the kernel reuse its buffer.",
+        ));
+    }
     out.sort_by_key(|p| (p.diagnostic.source.0, p.diagnostic.span.start, p.kind));
     out.dedup_by(|a, b| a.kind == b.kind && a.diagnostic.source == b.diagnostic.source && a.diagnostic.span == b.diagnostic.span);
     for p in &mut out {
@@ -562,7 +576,7 @@ fn non_tail_handlers(c: &Checked, out: &mut Vec<PerfDiag>) {
 
 /// `ker check --perf --json`: the advisories as a protocol-v2 document.
 pub fn perf_json(c: &Checked, diags: &[PerfDiag]) -> Json {
-    let mut counts: Vec<(&str, i64)> = ["reuse_lost", "copy_in_loop", "tco_broken", "non_tail_handler"].iter().map(|k| (*k, 0)).collect();
+    let mut counts: Vec<(&str, i64)> = ["reuse_lost", "copy_in_loop", "tco_broken", "non_tail_handler", "device_no_donate"].iter().map(|k| (*k, 0)).collect();
     for d in diags {
         if let Some(e) = counts.iter_mut().find(|(k, _)| *k == d.kind) {
             e.1 += 1;

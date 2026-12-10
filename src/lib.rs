@@ -11,6 +11,8 @@ pub mod c_emit_v2;
 pub mod cli;
 pub mod contracts;
 pub mod core_ir;
+pub mod device;
+pub mod device_checks;
 pub mod diag;
 pub mod driver;
 pub mod eval;

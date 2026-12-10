@@ -95,7 +95,8 @@ commands:\n\
   check [--json] [--release] [--strict] [--perf] [--contracts=default|verify-proved] FILE\n\
                                type- and effect-check (--strict rejects `?hole`s;\n\
                                JSON: versioned diagnostics + holes; --perf adds non-fatal\n\
-                               reuse_lost / copy_in_loop / tco_broken / non_tail_handler advisories)\n\
+                               reuse_lost / copy_in_loop / tco_broken / non_tail_handler /\n\
+                               device_no_donate advisories)\n\
   fmt [--check|--write] FILE   format canonically (prints to stdout by default)\n\
   hash [--json] FILE           content digests of every definition\n\
   graph [--json] FILE          dependency graph with definition and dependency digests\n\

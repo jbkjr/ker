@@ -1358,6 +1358,33 @@ pub struct CheckMode {
     pub opts: CheckOptions,
 }
 
+/// v1.1: the device names a package's modules open (`device::open("name")`;
+/// the checker requires the name to be a string literal), sorted.
+pub fn package_device_names(pkg: &ResolvedPackage) -> PkgResult<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for (_, rel) in package_modules(pkg, false)? {
+        let Ok(text) = std::fs::read_to_string(pkg.dir.join(&rel)) else { continue };
+        out.extend(device_names_in(&text));
+    }
+    Ok(out)
+}
+
+/// The string literals `device::open(` is called with in `text`.
+pub fn device_names_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("device::open(") {
+        rest = &rest[i + "device::open(".len()..];
+        let t = rest.trim_start();
+        if let Some(lit) = t.strip_prefix('"') {
+            if let Some(end) = lit.find('"') {
+                out.push(lit[..end].to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Every `.ker` module of a package, as `(module path, relative file)`.
 /// `src/lib.ker` is the package module itself; `src/main.ker` is the
 /// binary entry (path `[]`); `src/a/b.ker` is `<pkg>::a::b`; with
@@ -1787,6 +1814,11 @@ impl BuildCoordinator {
         }
         for name in graph.transitive_deps(&graph.root) {
             let Some(p) = graph.packages.get(&name) else { continue };
+            // v1.1: each device a dependency opens must be pinned by the
+            // root and listed in its grant's `devices`.
+            for dev in package_device_names(p)? {
+                caps.check_device(&name, &p.digest, &dev)?;
+            }
             // `NativeFFI` comes from the dependency's own manifest as well
             // as its `.kiface`, so no build artifact can drop it.
             let mut required = built.get(&name).map(Kiface::required_capabilities).unwrap_or_default();
@@ -1848,7 +1880,12 @@ impl BuildCoordinator {
         let wb = self.build_workspace(root_dir)?;
         let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let deps = Self::deps_ifaces(&wb.graph, &wb.graph.root, &built);
-        let (c, _) = check_package(&wb.graph.packages[&wb.graph.root], &deps)?;
+        let root = &wb.graph.packages[&wb.graph.root];
+        let (mut c, _) = check_package(root, &deps)?;
+        crate::device_checks::attach_pins(&mut c, &root.dir);
+        if !c.ok() {
+            return Err(check_failed(&c, &format!("package `{}`", root.name)));
+        }
         let program = crate::lower::lower_program(&c).map_err(|d| PkgError::new("E_BUILD_LOWER_FAILED", format!("{} diagnostics", d.len())))?;
         if program.entry.is_none() {
             return Err(PkgError::new("E_RUN_NO_MAIN", format!("package `{}` has no `fn main`", wb.graph.root)));
@@ -1868,7 +1905,8 @@ impl BuildCoordinator {
         let built: BTreeMap<String, Kiface> = wb.builds.iter().map(|b| (b.name.clone(), b.kiface.clone())).collect();
         let deps = Self::deps_ifaces(&wb.graph, &wb.graph.root, &built);
         let root = &wb.graph.packages[&wb.graph.root];
-        let (c, scope) = check_package_mode(root, &deps, false, self.root_mode)?;
+        let (mut c, scope) = check_package_mode(root, &deps, false, self.root_mode)?;
+        crate::device_checks::attach_pins(&mut c, &root.dir);
         if c.ok() {
             verify_trust(root, &c, &scope)?;
         }
@@ -1890,6 +1928,17 @@ pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -
         let Some(def) = def else {
             return Err(PkgError::at("E_TRUST_UNKNOWN", TRUST_FILE, rec.line, 1, format!("trust.ker records `{}`, which is not a function of package `{}`", name, root.name)));
         };
+        // v1.1: `Device` is a non-erasable foreign TCB: a reviewed wrapper
+        // cannot vouch for device code as `trusted pure`.
+        if crate::device_checks::device_use(&c.resolved, &c.typed, def.id).is_some() {
+            return Err(PkgError::at(
+                "E_TRUST_DEVICE",
+                TRUST_FILE,
+                rec.line,
+                1,
+                format!("trust.ker records `{}` as `trusted pure`, but it runs device code: `Device` is a foreign trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
+            ));
+        }
         let text = &c.sources.get(def.source).text;
         let src = text.get(def.span.start..def.span.end).unwrap_or("");
         let digest = digest_of(src.as_bytes());
@@ -2118,7 +2167,12 @@ impl BuildCoordinator {
             }
         }
         let pkg = graph.packages.get(name).ok_or_else(|| PkgError::new("E_DEP_NOT_FOUND", format!("`{}` is not in the dependency graph", name)))?;
-        let (c, scope) = check_package(pkg, deps)?;
+        let (mut c, scope) = check_package(pkg, deps)?;
+        // A dependency's devices are pinned by the workspace root.
+        crate::device_checks::attach_pins(&mut c, &graph.packages[&graph.root].dir);
+        if !c.ok() {
+            return Err(check_failed(&c, &format!("package `{}`", name)));
+        }
         let roots = object_roots(&c, &scope);
         let mut program = crate::lower::lower_program_rooted(&c, lowering.release, lowering.contracts_verify_proved, &roots).map_err(|diags| {
             let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
@@ -2186,7 +2240,11 @@ impl BuildCoordinator {
         let root_name = wb.graph.root.clone();
         let root = &wb.graph.packages[&root_name];
         let deps = Self::deps_ifaces(&wb.graph, &root_name, &built);
-        let (c, scope) = check_package_mode(root, &deps, true, self.root_mode)?;
+        let (mut c, scope) = check_package_mode(root, &deps, true, self.root_mode)?;
+        crate::device_checks::attach_pins(&mut c, &root.dir);
+        if !c.ok() {
+            return Err(check_failed(&c, &format!("package `{}`", root.name)));
+        }
         verify_trust(root, &c, &scope)?;
         if let Some(h) = c.holes().first() {
             let f = c.sources.get(h.source);

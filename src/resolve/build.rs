@@ -287,7 +287,8 @@ fn collect_effect(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item
     // layer (and is recorded by `ker run --record`). v0.6-rc2: `Sync` (the
     // `std::shared` cells) is provided by the runtime too; it has no
     // operations, so nothing ever reaches the host through it.
-    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net" | "Sync"))
+    // v1.1: `DeviceOpen` (opening an accelerator session) too.
+    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net" | "Sync" | "DeviceOpen"))
         || (e.name == "Process" && r.modules[m].path == ["std", "process"]);
     // Thread-safety metadata: the host console streams, file
     // system and clock are certified thread-safe, and so are the

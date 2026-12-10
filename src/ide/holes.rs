@@ -545,7 +545,10 @@ fn scope(c: &Checked, nodes: &Nodes, hole: &HoleGoal) -> Vec<Binding> {
     for (name, v) in kerd::visible_values(c) {
         // v0.8 `ad::*` are program transformations (and `stop_gradient`
         // an identity at every type): never a fill.
-        if matches!(v, ValueRef::Builtin(b) if r.builtins[b.index()].module == Some("ad")) {
+        // v1.1: `device::*` are scoped capability operations typed by the
+        // checker, whose placeholder schemes (`(a, b) -> c`) would match
+        // every goal: never a fill either.
+        if matches!(v, ValueRef::Builtin(b) if matches!(r.builtins[b.index()].module, Some("ad" | "device"))) {
             continue;
         }
         let implicit_helper = match v {

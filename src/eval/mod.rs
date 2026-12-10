@@ -62,6 +62,7 @@
 //! shrinking and report a replay command.
 
 mod builtins;
+mod device;
 mod tensor_ops;
 pub(crate) mod trace;
 mod closure_key;

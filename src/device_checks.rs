@@ -1,0 +1,462 @@
+//! Static `std::device` checks that run after type inference (v1.1).
+//!
+//! - The device names a program opens (`device::open("metal")`, always a
+//!   string literal: inference reports `E_DEVICE_NAME_DYNAMIC` otherwise),
+//!   and the verified `ker.caps` pins of the non-reference ones
+//!   (`E_DEVICE_PLUGIN_UNPINNED`, digest mismatches, bad manifests).
+//! - `E_EXACT_DEVICE`: an `@exact` function may not run device code (a
+//!   device kernel's arithmetic is not bit-reproducible across devices).
+//! - `E_DEVICE_DONATE_NOT_LAST_USE`: a `device::donate(x)` must be the last
+//!   use of `x` until `x` is reassigned (the kernel may reuse its buffer).
+//! - `W_DEVICE_NO_DONATE` (`ker check --perf`): a device tensor replaced by
+//!   a call's result without being donated to it.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::ast::{AttrKind, Block, Expr, ExprKind, ItemKind, NodeId, PlaceSeg, Stmt};
+use crate::device::{DevicePin, REFERENCE_DEVICE};
+use crate::diag::Diagnostic;
+use crate::infer::Typed;
+use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, ValueRef};
+use crate::span::{SourceId, Span};
+use crate::totality::{for_each_child, visit_block, Child};
+use crate::types::{Ty, TyCon};
+
+/// What the device checks found.
+#[derive(Default)]
+pub struct DeviceFacts {
+    /// Every device name the program opens, sorted and deduplicated.
+    pub names: Vec<String>,
+    /// The verified pins of the non-reference devices.
+    pub pins: Vec<DevicePin>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The body of a function, method or test definition.
+pub fn def_body(r: &Resolved, d: DefId) -> Option<&Block> {
+    if let Some(f) = r.fn_decl(d) {
+        return Some(&f.body);
+    }
+    match &r.item(d).kind {
+        ItemKind::Test(t) if r.def(d).kind == DefKind::Test => Some(&t.body),
+        _ => None,
+    }
+}
+
+/// The user (non-`std`) definitions with a body.
+fn user_bodies(r: &Resolved) -> impl Iterator<Item = (DefId, SourceId, &Block)> {
+    r.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Fn | DefKind::ImplMethod | DefKind::Test)).filter_map(move |d| def_body(r, d.id).map(|b| (d.id, d.source, b)))
+}
+
+/// `device::<name>` builtin called by `f`.
+fn device_builtin<'a>(r: &'a Resolved, f: &Expr) -> Option<&'a str> {
+    match r.res.get(&f.id) {
+        Some(Res::Value(ValueRef::Builtin(bi))) => {
+            let b = &r.builtins[bi.index()];
+            (b.module == Some("device") && crate::resolve::is_device_op(b.module, b.name)).then_some(b.name)
+        }
+        _ => None,
+    }
+}
+
+/// The `std` definition of `device::donate`.
+fn donate_def(r: &Resolved) -> Option<DefId> {
+    r.defs.iter().find(|d| d.is_std && (d.name == "device::donate" || d.name == "device__donate")).map(|d| d.id)
+}
+
+fn is_donate(r: &Resolved, donate: Option<DefId>, f: &Expr) -> bool {
+    matches!((r.res.get(&f.id), donate), (Some(Res::Value(ValueRef::Def(d))), Some(dd)) if *d == dd)
+}
+
+fn local_of(r: &Resolved, e: &Expr) -> Option<NodeId> {
+    match (&e.kind, r.res.get(&e.id)) {
+        (ExprKind::Var(_), Some(Res::Local(LocalId(x)))) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Device names and where each is first opened.
+fn open_sites(r: &Resolved) -> BTreeMap<String, (SourceId, Span)> {
+    let mut sites: BTreeMap<String, (SourceId, Span)> = BTreeMap::new();
+    for (_, source, body) in user_bodies(r) {
+        visit_block(body, &mut |e| {
+            if let ExprKind::Call(f, args) = &e.kind {
+                if device_builtin(r, f) == Some("open") {
+                    if let Some(Expr { kind: ExprKind::Str(n), span, .. }) = args.first() {
+                        sites.entry(n.clone()).or_insert((source, *span));
+                    }
+                }
+            }
+        });
+    }
+    sites
+}
+
+/// Verify the `ker.caps` pins at `root` of the non-reference devices
+/// `r` opens: the pins, and one diagnostic per failure at the open site.
+pub fn pins_at(r: &Resolved, root: &Path) -> (Vec<DevicePin>, Vec<Diagnostic>) {
+    let (mut pins, mut diags) = (Vec::new(), Vec::new());
+    for (name, (source, span)) in &open_sites(r) {
+        if name == REFERENCE_DEVICE {
+            continue;
+        }
+        match crate::device::load_pins(root, std::slice::from_ref(name)) {
+            Ok(mut p) => pins.append(&mut p),
+            Err(errs) => {
+                for (code, msg) in errs {
+                    let hint = match code {
+                        "E_DEVICE_PLUGIN_UNPINNED" => "Pin the device's plugin and manifest by SHA-256 in ker.caps, or open \"reference\" (the CPU oracle, which needs no pin).",
+                        _ => "Re-pin the device in ker.caps (`digest = \"sha256:...\"` must match the file's SHA-256).",
+                    };
+                    diags.push(Diagnostic::error(code, *source, *span, format!("Device \"{name}\" cannot be opened: {msg}.")).with_hint(hint));
+                }
+            }
+        }
+    }
+    (pins, diags)
+}
+
+/// Load the pins of a package-mode check from the workspace root's
+/// `ker.caps` (a dependency's devices are pinned by the root, never by the
+/// dependency itself), adding any pin failure to `c`'s diagnostics.
+pub fn attach_pins(c: &mut crate::driver::Checked, root: &Path) {
+    let (pins, diags) = pins_at(&c.resolved, root);
+    c.device_pins = pins;
+    c.diagnostics.extend(diags);
+}
+
+/// Every check above over the checked program whose entry file is
+/// `entry` (the `ker.caps` pins are read from its application root). A
+/// package-mode entry (`pkg:` or `kiface:`) is no file: its pins come from
+/// the workspace root through [`attach_pins`].
+pub fn check(r: &Resolved, t: &Typed, entry: &Path) -> DeviceFacts {
+    let mut facts = DeviceFacts { names: open_sites(r).into_keys().collect(), ..DeviceFacts::default() };
+    let entry_name = entry.to_string_lossy();
+    if !entry_name.starts_with("pkg:") && !entry_name.starts_with("kiface:") {
+        let (pins, diags) = pins_at(r, &crate::device::caps_root(entry));
+        facts.pins = pins;
+        facts.diagnostics = diags;
+    }
+    exact_device(r, t, &mut facts.diagnostics);
+    let donate = donate_def(r);
+    for (_, source, body) in user_bodies(r) {
+        let mut d = Donations { r, donate, source, live: BTreeMap::new(), errs: BTreeMap::new() };
+        d.block(body);
+        facts.diagnostics.extend(d.errs.into_values());
+    }
+    facts
+}
+
+/// The labels of an effect row.
+fn row_labels(row: &Ty) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut cur = row;
+    while let Ty::RowExt(l, _, rest) = cur {
+        out.push(l.as_str());
+        cur = rest;
+    }
+    out
+}
+
+/// Whether function `d` runs device code: it calls a `device::` operation,
+/// or its effect row has `DeviceOpen` or a `Device@d` session. `Some` holds
+/// the first device call's span, if any.
+pub fn device_use(r: &Resolved, t: &Typed, d: DefId) -> Option<Option<Span>> {
+    let f = r.fn_decl(d)?;
+    let open = r.effects.iter().find(|x| x.name == "DeviceOpen" && r.modules[x.module].is_std()).map(|x| x.label.clone());
+    let dev = r.effects.iter().find(|x| x.name == "Device" && x.is_cap && r.modules[x.module].is_std()).map(|x| crate::types::instanced_label(&x.label));
+    let mut site: Option<Span> = None;
+    visit_block(&f.body, &mut |e| {
+        if site.is_none() {
+            if let ExprKind::Call(callee, _) = &e.kind {
+                if device_builtin(r, callee).is_some() {
+                    site = Some(e.span);
+                }
+            }
+        }
+    });
+    let in_row = t.fn_rows.get(&d).is_some_and(|row| row_labels(row).iter().any(|l| Some(*l) == open.as_deref() || dev.as_deref().is_some_and(|p| l.starts_with(p))));
+    (site.is_some() || in_row).then_some(site)
+}
+
+/// `E_EXACT_DEVICE`.
+fn exact_device(r: &Resolved, t: &Typed, out: &mut Vec<Diagnostic>) {
+    for d in &r.defs {
+        if d.is_std || !matches!(d.kind, DefKind::Fn | DefKind::ImplMethod) {
+            continue;
+        }
+        let Some(f) = r.fn_decl(d.id) else { continue };
+        let Some(attr) = f.attrs.iter().find(|a| a.kind == AttrKind::Exact) else { continue };
+        if let Some(site) = device_use(r, t, d.id) {
+            out.push(
+                Diagnostic::error(
+                    "E_EXACT_DEVICE",
+                    d.source,
+                    site.unwrap_or(attr.span),
+                    format!("`{}` is marked `@exact`, but it runs device code: a device kernel's arithmetic (fused, reassociated, flushed to zero) is not bit-reproducible across devices.", f.name),
+                )
+                .with_hint("Run the computation on the host (call the `@kernel` function directly), or remove `@exact`."),
+            );
+        }
+    }
+}
+
+/// The `device::donate` last-use check: a forward walk in evaluation order
+/// keeping the locals donated and not yet reassigned. A branch joins by
+/// union; a loop body runs twice (its back edge).
+struct Donations<'a> {
+    r: &'a Resolved,
+    donate: Option<DefId>,
+    source: SourceId,
+    /// Donated local → the donation's span.
+    live: BTreeMap<NodeId, Span>,
+    /// Use position → diagnostic.
+    errs: BTreeMap<(usize, usize), Diagnostic>,
+}
+
+impl Donations<'_> {
+    fn union(&mut self, other: BTreeMap<NodeId, Span>) {
+        for (k, v) in other {
+            self.live.entry(k).or_insert(v);
+        }
+    }
+
+    fn used(&mut self, x: NodeId, at: Span) {
+        let Some(ds) = self.live.get(&x).copied() else { return };
+        let name = self.r.binders.get(&x).cloned().unwrap_or_else(|| "this tensor".into());
+        self.errs.entry((at.start, at.end)).or_insert_with(|| {
+            Diagnostic::error(
+                "E_DEVICE_DONATE_NOT_LAST_USE",
+                self.source,
+                ds,
+                format!("`{name}` is donated to a kernel here, but it is used again later: the kernel may reuse a donated tensor's buffer for its outputs."),
+            )
+            .with_note(format!("`{name}` is used again at byte {} (or on a later loop iteration) before it is reassigned.", at.start))
+            .with_hint(format!("Donate `{name}` only at its last use (`{name} = k(device::donate({name}), ...)`), or pass it without `device::donate`."))
+        });
+    }
+
+    fn twice(&mut self, f: &mut dyn FnMut(&mut Self)) {
+        let entry = self.live.clone();
+        f(self);
+        self.union(entry.clone());
+        f(self);
+        self.union(entry);
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Var(_) => {
+                if let Some(x) = local_of(self.r, e) {
+                    self.used(x, e.span);
+                }
+            }
+            ExprKind::Call(f, args) if args.len() == 1 && is_donate(self.r, self.donate, f) => {
+                self.expr(&args[0]);
+                if let Some(x) = local_of(self.r, &args[0]) {
+                    self.live.insert(x, e.span);
+                }
+            }
+            ExprKind::If(c, then, els) => {
+                self.expr(c);
+                let entry = self.live.clone();
+                self.block(then);
+                let after_then = std::mem::replace(&mut self.live, entry);
+                if let Some(e2) = els {
+                    self.expr(e2);
+                }
+                self.union(after_then);
+            }
+            ExprKind::Match(s, arms) => {
+                self.expr(s);
+                let entry = self.live.clone();
+                let mut joined = BTreeMap::new();
+                for a in arms {
+                    self.live = entry.clone();
+                    if let Some(g) = &a.guard {
+                        self.expr(g);
+                    }
+                    self.expr(&a.body);
+                    joined.extend(std::mem::take(&mut self.live));
+                }
+                self.live = if arms.is_empty() { entry } else { joined };
+            }
+            ExprKind::For { iter, body, .. } => {
+                self.expr(iter);
+                self.twice(&mut |me| me.block(body));
+            }
+            ExprKind::While { cond, body } => self.twice(&mut |me| {
+                me.expr(cond);
+                me.block(body);
+            }),
+            ExprKind::Lambda(_, body) => {
+                // Runs later (or never): uses inside it of a tensor donated
+                // before are flagged; its own donations may not happen.
+                let entry = self.live.clone();
+                self.block(body);
+                self.union(entry);
+            }
+            ExprKind::Handle(body, h) => {
+                self.expr(body);
+                let after = self.live.clone();
+                if let Some((_, _, i)) = &h.state {
+                    self.expr(i);
+                }
+                for c in &h.clauses {
+                    self.live = after.clone();
+                    self.expr(&c.body);
+                    let l = std::mem::take(&mut self.live);
+                    self.live = after.clone();
+                    self.union(l);
+                }
+                if let Some((_, rb)) = &h.ret {
+                    self.expr(rb);
+                }
+                if let Some(fin) = &h.finally {
+                    self.expr(&fin.body);
+                }
+            }
+            ExprKind::Block(b) => self.block(b),
+            _ => for_each_child(e, &mut |c| match c {
+                Child::Expr(x) => self.expr(x),
+                Child::Block(b) => self.block(b),
+            }),
+        }
+    }
+
+    fn block(&mut self, b: &Block) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => self.expr(value),
+                Stmt::Assign { target, value, .. } => {
+                    for seg in &target.segs {
+                        if let PlaceSeg::Index(i) = seg {
+                            self.expr(i);
+                        }
+                    }
+                    self.expr(value);
+                    if let Some(Res::Local(LocalId(x))) = self.r.res.get(&target.id) {
+                        if target.segs.is_empty() {
+                            self.live.remove(x);
+                        } else {
+                            self.used(*x, target.span);
+                        }
+                    }
+                }
+                Stmt::Fn(f) => {
+                    let entry = self.live.clone();
+                    self.block(&f.body);
+                    self.live = entry;
+                }
+            }
+        }
+        if let Some(t) = &b.tail {
+            self.expr(t);
+        }
+    }
+}
+
+/// The device part of test `d`'s hermetic cache key: the devices the code
+/// it reaches opens. A test on the deterministic CPU oracle ("reference",
+/// or a pin whose target is `pjrt:cpu_ref`) stays cacheable, its key
+/// extended with `accel_abi_version=1` and each such device's digests; a
+/// test that touches a live device (`true`) is an `itest`, never cached.
+pub fn test_device_key(r: &Resolved, d: DefId, pins: &[DevicePin]) -> (Vec<String>, bool) {
+    let mut reach = r.graph.transitive(d);
+    reach.insert(d);
+    let mut names: BTreeMap<String, ()> = BTreeMap::new();
+    for x in reach {
+        if r.def(x).is_std {
+            continue;
+        }
+        let Some(body) = def_body(r, x) else { continue };
+        visit_block(body, &mut |e| {
+            if let ExprKind::Call(f, args) = &e.kind {
+                if device_builtin(r, f) == Some("open") {
+                    if let Some(Expr { kind: ExprKind::Str(n), .. }) = args.first() {
+                        names.insert(n.clone(), ());
+                    }
+                }
+            }
+        });
+    }
+    if names.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut key = vec![format!("accel_abi_version={}", crate::device::ACCEL_ABI_VERSION)];
+    let mut live = false;
+    for n in names.keys() {
+        if n == REFERENCE_DEVICE {
+            key.push(format!("device:{n}:builtin"));
+            continue;
+        }
+        match pins.iter().find(|p| &p.name == n) {
+            Some(p) if p.target == "pjrt:cpu_ref" => {
+                key.push(format!("device:{n}:plugin=sha256:{}", p.plugin_sha256));
+                key.push(format!("device:{n}:manifest=sha256:{}", p.manifest_sha256));
+                if let Some(pd) = &p.provider_sha256 {
+                    key.push(format!("device:{n}:provider=sha256:{pd}"));
+                }
+            }
+            _ => live = true,
+        }
+    }
+    (key, live)
+}
+
+/// Whether `t` is `std`'s `DeviceTensor[..]`.
+pub fn is_device_tensor(r: &Resolved, t: &Ty) -> bool {
+    matches!(t, Ty::Con(TyCon::Adt(id), _) if r.types.get(id.index()).is_some_and(|ti| ti.name == "DeviceTensor" && r.modules[ti.module].is_std()))
+}
+
+/// `W_DEVICE_NO_DONATE` sites: `x = f(.., x, ..)` (or `let x = f(.., x,
+/// ..)`) where `x` is a device tensor passed without `device::donate`, so
+/// the device keeps the old buffer alive while the call writes the new
+/// one. Returns (source, span of the argument, name).
+pub fn no_donate_sites(r: &Resolved, t: &Typed) -> Vec<(SourceId, Span, String)> {
+    let mut out = Vec::new();
+    for (_, source, body) in user_bodies(r) {
+        let mut stmts: Vec<&Stmt> = Vec::new();
+        fn each<'a>(b: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+            for s in &b.stmts {
+                f(s);
+                match s {
+                    Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => walk(value, f),
+                    Stmt::Fn(fd) => each(&fd.body, f),
+                }
+            }
+            if let Some(tl) = &b.tail {
+                walk(tl, f);
+            }
+        }
+        fn walk<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Stmt)) {
+            for_each_child(e, &mut |c| match c {
+                Child::Expr(x) => walk(x, f),
+                Child::Block(b) => each(b, f),
+            });
+        }
+        each(body, &mut |s| stmts.push(s));
+        for s in stmts {
+            let (name, value) = match s {
+                Stmt::Assign { target, value, .. } if target.segs.is_empty() => (target.name.as_str(), value),
+                Stmt::Let { pat, value, .. } => match &pat.kind {
+                    crate::ast::PatKind::Var(n) => (n.as_str(), value),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let ExprKind::Call(_, args) = &value.kind else { continue };
+            for a in args {
+                let ExprKind::Var(p) = &a.kind else { continue };
+                if !p.qual.is_empty() || p.name != name || local_of(r, a).is_none() {
+                    continue;
+                }
+                if t.expr_types.get(&a.id).is_some_and(|ty| is_device_tensor(r, ty)) {
+                    out.push((source, a.span, name.to_string()));
+                }
+            }
+        }
+    }
+    out
+}

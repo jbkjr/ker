@@ -72,10 +72,15 @@ pub enum Capability {
     /// `Sync` (v0.6-rc2): the `std::shared` cells, mutable state whose
     /// value depends on when other code swapped it.
     Sync,
+    /// `Device` (v1.1): accelerator sessions (`DeviceOpen` and the scoped
+    /// `Device@d`). A plugin is native code with the process's authority,
+    /// so `ker audit` reports it as non-erasable `Foreign` TCB; any device
+    /// but the built-in "reference" oracle is pinned in `[device.<name>]`.
+    Device,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 14] = [
+    pub const ALL: [Capability; 15] = [
         Capability::ReadFS,
         Capability::WriteFS,
         Capability::ReadDir,
@@ -90,6 +95,7 @@ impl Capability {
         Capability::NativeFFI,
         Capability::Process,
         Capability::Sync,
+        Capability::Device,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -108,6 +114,7 @@ impl Capability {
             Capability::NativeFFI => "NativeFFI",
             Capability::Process => "Process",
             Capability::Sync => "Sync",
+            Capability::Device => "Device",
         }
     }
 
@@ -147,6 +154,8 @@ pub fn capability_for_effect(label: &str) -> Option<Capability> {
     match base {
         "Stdout" | "Stderr" | "Stdin" | "Console" => Some(Capability::Console),
         "NativeFFI" => None,
+        // v1.1: opening a session and running on it (`Device@d`).
+        "DeviceOpen" => Some(Capability::Device),
         other => Capability::parse(other),
     }
 }
@@ -181,6 +190,102 @@ pub struct Grant {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapsFile {
     pub grants: BTreeMap<String, Grant>,
+    /// v1.1: `[device.<name>]` plugin pins, by device name.
+    pub devices: BTreeMap<String, DeviceSpec>,
+    /// v1.1: each grant's `devices = [...]` (the pinned devices the
+    /// dependency may open), by dependency.
+    pub grant_devices: BTreeMap<String, Vec<String>>,
+}
+
+/// v1.1: one `[device.<name>]` section: the accelerator plugin a device
+/// name opens, pinned by digest, with its capability manifest.
+///
+/// ```text
+/// [device.metal]
+/// plugin = "plugins/ker_metal/libker_metal.dylib"
+/// digest = "sha256:..."
+/// manifest = "plugins/ker_metal/ker_metal.accel.toml"
+/// manifest_digest = "sha256:..."
+/// abi = 1
+/// target = "metal:0"
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSpec {
+    pub name: String,
+    /// Paths are relative to the application root (or absolute).
+    pub plugin: String,
+    pub digest: String,
+    pub manifest: String,
+    pub manifest_digest: String,
+    pub abi: i64,
+    pub target: String,
+    /// A PJRT provider library the host loader verifies and hands the plugin.
+    pub provider: Option<String>,
+    pub provider_digest: Option<String>,
+}
+
+/// The device every program may open without a pin: the deterministic CPU
+/// tensor oracle built into the compiler and the runtime.
+pub const REFERENCE_DEVICE: &str = "reference";
+
+/// A valid device name: lowercase letters, digits and `_`, starting with a letter.
+pub fn valid_device_name(n: &str) -> bool {
+    n.chars().next().is_some_and(|c| c.is_ascii_lowercase()) && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A pinned path may not depend on the environment (`~`, `$VAR`).
+fn valid_pin_path(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('~') && !p.contains('$') && !p.contains('\0') && !p.contains('\\')
+}
+
+fn parse_device(doc: &super::manifest::TomlDoc, name: &str, sec: &super::manifest::TomlSection, sec_name: &str) -> PkgResult<DeviceSpec> {
+    if !valid_device_name(name) {
+        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("invalid device name `{}` (lowercase letters, digits and `_`)", name)));
+    }
+    if name == REFERENCE_DEVICE {
+        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, "the \"reference\" device is built in and cannot be pinned to a plugin"));
+    }
+    for (k, e) in &sec.entries {
+        if !matches!(k.as_str(), "plugin" | "digest" | "manifest" | "manifest_digest" | "abi" | "target" | "provider" | "provider_digest") {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, format!("unknown key `{}` in [{}]", k, sec_name)));
+        }
+    }
+    let need = |k: &str| sec.entries.get(k).ok_or_else(|| PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("[{}] must set `{}`", sec_name, k)));
+    let path = |k: &str| -> PkgResult<String> {
+        let e = need(k)?;
+        let p = want_str(doc, e, k)?.to_string();
+        if !valid_pin_path(&p) {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} must be a fixed path (no `~`, `$VAR` or `\\`)", k, p)));
+        }
+        Ok(p)
+    };
+    let digest = |k: &str| -> PkgResult<String> {
+        let e = need(k)?;
+        let d = want_str(doc, e, k)?.to_string();
+        if !is_sha256_digest(&d) {
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("`{}` = {:?} is not a sha256: digest (64 lowercase hex digits)", k, d)));
+        }
+        Ok(d)
+    };
+    let abi_e = need("abi")?;
+    let abi = match &abi_e.val {
+        TomlVal::Int(n) => *n,
+        other => return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, abi_e.line, abi_e.col, format!("`abi` must be an integer, found {}", other.type_name()))),
+    };
+    if abi != 1 {
+        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, abi_e.line, abi_e.col, format!("`abi` = {} is not a supported accelerator ABI (this compiler speaks ABI 1)", abi)));
+    }
+    let te = need("target")?;
+    let target = want_str(doc, te, "target")?.to_string();
+    if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c == '$') {
+        return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, te.line, te.col, format!("`target` = {:?} is not a device target such as \"metal:0\"", target)));
+    }
+    let (provider, provider_digest) = match (sec.entries.contains_key("provider"), sec.entries.contains_key("provider_digest")) {
+        (true, true) => (Some(path("provider")?), Some(digest("provider_digest")?)),
+        (false, false) => (None, None),
+        _ => return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("[{}] must set both `provider` and `provider_digest`, or neither", sec_name))),
+    };
+    Ok(DeviceSpec { name: name.to_string(), plugin: path("plugin")?, digest: digest("digest")?, manifest: path("manifest")?, manifest_digest: digest("manifest_digest")?, abi, target, provider, provider_digest })
 }
 
 /// A concrete use of a capability by a dependency.
@@ -315,6 +420,9 @@ impl Grant {
 pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
     let doc = parse_toml(CAPS_FILE, text)?;
     let mut grants = BTreeMap::new();
+    let mut devices = BTreeMap::new();
+    let mut grant_devices: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut device_lists = Vec::new();
     for (sec_name, sec) in &doc.sections {
         if sec_name.is_empty() {
             if let Some((k, e)) = sec.entries.iter().next() {
@@ -322,14 +430,19 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             }
             continue;
         }
+        // v1.1: `[device.<name>]` pins an accelerator plugin.
+        if let Some(name) = sec_name.strip_prefix("device.") {
+            devices.insert(name.to_string(), parse_device(&doc, name, sec, sec_name)?);
+            continue;
+        }
         let Some(dep) = sec_name.strip_prefix("grant.") else {
-            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("unknown section [{}] (expected [grant.<dependency>])", sec_name)));
+            return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("unknown section [{}] (expected [grant.<dependency>] or [device.<name>])", sec_name)));
         };
         if !valid_package_name(dep) {
             return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("invalid dependency name `{}`", dep)));
         }
         for (k, e) in &sec.entries {
-            if !matches!(k.as_str(), "digest" | "caps" | "read_dirs" | "write_dirs" | "net_hosts") {
+            if !matches!(k.as_str(), "digest" | "caps" | "read_dirs" | "write_dirs" | "net_hosts" | "devices") {
                 return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, format!("unknown key `{}` in [{}]", k, sec_name)));
             }
         }
@@ -370,6 +483,22 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             let e = &sec.entries["net_hosts"];
             return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, "`net_hosts` scopes `Net`, which this grant does not list"));
         }
+        // v1.1: `devices` scopes `Device` to the listed pinned devices.
+        if let Some(e) = sec.entries.get("devices") {
+            let mut ds = want_str_array(&doc, e, "devices")?;
+            if !caps.contains(&Capability::Device) {
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, "`devices` scopes `Device`, which this grant does not list"));
+            }
+            for d in &ds {
+                if !valid_device_name(d) {
+                    return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.line, e.col, format!("invalid device name `{}`", d)));
+                }
+            }
+            ds.sort();
+            ds.dedup();
+            device_lists.push((ds.clone(), e.line, e.col));
+            grant_devices.insert(dep.to_string(), ds);
+        }
         read_dirs.sort();
         read_dirs.dedup();
         write_dirs.sort();
@@ -378,7 +507,13 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
         net_hosts.dedup();
         grants.insert(dep.to_string(), Grant { dep: dep.to_string(), dep_digest, caps, read_dirs, write_dirs, net_hosts });
     }
-    Ok(CapsFile { grants })
+    // A granted device must be pinned (or be the built-in oracle).
+    for (ds, line, col) in device_lists {
+        if let Some(d) = ds.iter().find(|d| *d != REFERENCE_DEVICE && !devices.contains_key(*d)) {
+            return Err(PkgError::at("E_DEVICE_PLUGIN_UNPINNED", CAPS_FILE, line, col, format!("device `{}` is granted but not pinned: add a [device.{}] section with its plugin and digests", d, d)));
+        }
+    }
+    Ok(CapsFile { grants, devices, grant_devices })
 }
 
 impl CapsFile {
@@ -403,8 +538,41 @@ impl CapsFile {
             if !g.net_hosts.is_empty() {
                 s.push_str(&format!("net_hosts = {}\n", toml_str_array(&g.net_hosts)));
             }
+            if let Some(ds) = self.grant_devices.get(&g.dep) {
+                s.push_str(&format!("devices = {}\n", toml_str_array(ds)));
+            }
+        }
+        for d in self.devices.values() {
+            s.push_str(&format!("\n[device.{}]\n", d.name));
+            s.push_str(&format!("plugin = {}\n", toml_quote(&d.plugin)));
+            s.push_str(&format!("digest = {}\n", toml_quote(&d.digest)));
+            s.push_str(&format!("manifest = {}\n", toml_quote(&d.manifest)));
+            s.push_str(&format!("manifest_digest = {}\n", toml_quote(&d.manifest_digest)));
+            if let (Some(p), Some(pd)) = (&d.provider, &d.provider_digest) {
+                s.push_str(&format!("provider = {}\n", toml_quote(p)));
+                s.push_str(&format!("provider_digest = {}\n", toml_quote(pd)));
+            }
+            s.push_str(&format!("abi = {}\n", d.abi));
+            s.push_str(&format!("target = {}\n", toml_quote(&d.target)));
         }
         s
+    }
+
+    /// v1.1: may `dep` open device `name`? The "reference" oracle needs only
+    /// the `Device` capability; any other device must be pinned here and
+    /// listed in the dependency's `devices`.
+    pub fn check_device(&self, dep: &str, actual_digest: &str, name: &str) -> PkgResult<()> {
+        self.check(dep, actual_digest, CapRequest::Effect(Capability::Device))?;
+        if name == REFERENCE_DEVICE {
+            return Ok(());
+        }
+        if !self.devices.contains_key(name) {
+            return Err(PkgError::new("E_DEVICE_PLUGIN_UNPINNED", format!("dependency `{}` opens device `{}`, which ker.caps does not pin ([device.{}])", dep, name, name)));
+        }
+        if !self.grant_devices.get(dep).is_some_and(|ds| ds.iter().any(|d| d == name)) {
+            return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` opens device `{}`, which its ker.caps grant does not list in `devices`", dep, name)));
+        }
+        Ok(())
     }
 
     /// The grant for `dep`, after checking it pins `actual_digest`.

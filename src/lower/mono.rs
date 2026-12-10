@@ -299,7 +299,13 @@ impl<'r> Lowerer<'r> {
                     TyCon::Array => IrType::Array(Box::new(a(0))),
                     TyCon::Adt(tid) => match self.type_map.get(tid) {
                         Some(id) => {
-                            let xs: Vec<IrType> = args.iter().map(|x| self.ir_with(x, leaf)).collect();
+                            let mut xs: Vec<IrType> = args.iter().map(|x| self.ir_with(x, leaf)).collect();
+                            // v1.1: `DeviceTensor[t, s, d]`'s session `d` is
+                            // phantom (a rigid skolem, erased): represent it
+                            // as `Unit` so native code sees a concrete type.
+                            if xs.len() == 3 && self.r.types[tid.index()].name == "DeviceTensor" && self.r.modules[self.r.types[tid.index()].module].is_std() {
+                                xs[2] = IrType::Unit;
+                            }
                             // Only concrete instantiations: a declaration
                             // type's `Param`s (`Tree[k]` inside `Tree`) are
                             // not a use at other type arguments.
@@ -331,6 +337,9 @@ impl<'r> Lowerer<'r> {
                         Some(Ty::Fn(ps, r, _)) => IrType::Cont(ps.iter().map(|x| self.ir_with(x, leaf)).collect(), Box::new(self.ir_with(r, leaf))),
                         _ => IrType::Erased,
                     },
+                    // v1.1: a device session handle (`Device[d]`) is the
+                    // runtime's session number.
+                    TyCon::Cap(e) if self.r.effect(*e).name == "Device" && self.r.modules[self.r.effect(*e).module].is_std() => IrType::Int,
                     TyCon::Bytes | TyCon::Never | TyCon::Cap(_) => IrType::Erased,
                     // v0.8: index values are ordinals; BF16/F16 scalars are
                     // carried at F32 precision; tensors keep their dtype
@@ -375,6 +384,14 @@ impl<'r> Lowerer<'r> {
         match self.t.binder_types.get(&id) {
             Some(t) => self.cty(cx, t),
             None => IrType::Erased,
+        }
+    }
+
+    /// v1.1: the `F16` / `BF16` scalars of a binder's concrete type.
+    pub(super) fn binder_half(&self, cx: &FnCx, id: NodeId) -> super::ad_pass::Half {
+        match self.t.binder_types.get(&id) {
+            Some(t) => half_of(&self.conc(cx, t)),
+            None => super::ad_pass::Half::No,
         }
     }
 
@@ -503,7 +520,14 @@ impl<'r> Lowerer<'r> {
             None => Ty::Error,
         };
         let (ptys, ret) = match self.conc(&cx, &fty) {
-            Ty::Fn(ps, ret, _) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(&ret)),
+            Ty::Fn(ps, ret, _) => {
+                // v1.1: record the signature's `F16` / `BF16` scalars.
+                let fh = super::ad_pass::FnHalf { caps: vec![], params: ps.iter().map(half_of).collect(), ret: half_of(&ret) };
+                if !fh.is_empty() {
+                    self.halves.insert(p.fid, fh);
+                }
+                (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(&ret))
+            }
             _ => (f.params.iter().map(|p| self.binder_ty(&cx, p.id)).collect(), IrType::Erased),
         };
         let mut params = Vec::new();
@@ -872,5 +896,18 @@ fn finite_ty(r: &crate::resolve::Resolved, t: &Ty) -> bool {
         Ty::Con(TyCon::Bool, _) => true,
         Ty::Tuple(ts) => ts.iter().all(|x| finite_ty(r, x)),
         other => crate::tensor::lang::is_index_set(r, other),
+    }
+}
+
+/// v1.1: where a concrete type holds an `F16` / `BF16` scalar (Core IR
+/// carries both at `F32`; the AD pass and kernel export trace them at their
+/// own dtype).
+pub(super) fn half_of(t: &Ty) -> super::ad_pass::Half {
+    use super::ad_pass::Half;
+    match t {
+        Ty::Con(TyCon::F16, _) => Half::Scalar(crate::tensor::DType::F16),
+        Ty::Con(TyCon::BF16, _) => Half::Scalar(crate::tensor::DType::BF16),
+        Ty::Tuple(ts) => Half::tuple(ts.iter().map(half_of).collect()),
+        _ => Half::No,
     }
 }

@@ -11,6 +11,7 @@ use crate::span::{SourceId, Span};
 use crate::totality::{DivKey, DivReason};
 use crate::types::*;
 
+mod device;
 mod effects;
 mod expr;
 mod handle;
@@ -19,6 +20,7 @@ mod solve;
 mod tables;
 mod tyexpr;
 
+pub use device::{DeviceKernelMode, DeviceKernelRef};
 pub use solve::dispatch_edges;
 
 use tables::builtin_pred;
@@ -141,6 +143,8 @@ pub struct Typed {
     pub invariants: Vec<InvariantInfo>,
     /// `for` loops (expression id) → the element type.
     pub for_items: HashMap<NodeId, Ty>,
+    /// v1.1: each `device::compile` call (its callee's id) → its kernel.
+    pub device_kernels: HashMap<NodeId, DeviceKernelRef>,
     pub subst: Subst,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -1113,7 +1117,11 @@ impl<'r> Infer<'r> {
             }
             DefKind::Test => {
                 let ItemKind::Test(t) = &r.item(d).kind else { return };
-                let mut labels: Vec<(String, Vec<Ty>)> = vec![(DIVERGE.into(), vec![])];
+                // v1.1: a test may open a device. On the deterministic
+                // oracle it stays hermetic (its cache key carries the
+                // accelerator ABI and pin digests); on a live device it is
+                // run as an itest (`device_checks::test_device_key`).
+                let mut labels: Vec<(String, Vec<Ty>)> = vec![(DIVERGE.into(), vec![]), ("DeviceOpen".into(), vec![])];
                 if t.itest {
                     // v0.4-rc2 A14: an `itest` is a live integration test. It
                     // runs on the real host (under the root's `ker.caps`), is

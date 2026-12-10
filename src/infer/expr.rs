@@ -102,6 +102,11 @@ impl<'r> Infer<'r> {
                     self.out.insts.insert(e.id, Inst { target: Target::Value(v), ty: Ty::Error });
                     return Ty::Error;
                 }
+                if crate::resolve::is_device_op(bf.module, bf.name) {
+                    self.device_value(e, bf.name);
+                    self.out.insts.insert(e.id, Inst { target: Target::Value(v), ty: Ty::Error });
+                    return Ty::Error;
+                }
                 let sc = self.out.builtin_schemes[b.index()].clone();
                 self.instantiate(&sc, e.span, name, true)
             }
@@ -832,35 +837,51 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// The builtins `call` types by their own rules, or `None`. Out of
+    /// line: recursion through nested calls multiplies `call`'s frame.
+    #[inline(never)]
+    fn special_builtin_call(&mut self, e: &'r Expr, callee: &'r Expr, callee_v: Option<ValueRef>, args: &[&'r Expr], expected: Option<&Ty>) -> Option<Ty> {
+        let r = self.r;
+        let Some(ValueRef::Builtin(b)) = callee_v else { return None };
+        let bf = &r.builtins[b.index()];
+        // `fs::open_read_dir(path, fn(dir) { ... })`: a scoped capability.
+        if args.len() == 2 && (bf.name == "open_read_dir" || bf.name == "open_write_dir") {
+            return Some(self.open_dir(e, callee, b, args, expected));
+        }
+        // v1.1: `device::open` / `compile` / `to_device` / `to_host` /
+        // `sync` / `info` (a session handle has no surface type).
+        if crate::resolve::is_device_op(bf.module, bf.name) {
+            let arity = if matches!(bf.name, "open" | "compile" | "to_device" | "to_host") { 2 } else { 1 };
+            if arity == args.len() {
+                return Some(self.device_call(e, callee, b, args, expected));
+            }
+        }
+        // `tensor::sized(xs, cb)` / `refine_shape(xs, rc, cb)` / `window(t, s, l, cb)`.
+        let arity = match (bf.module, bf.name) {
+            (Some("tensor"), "sized") => Some(2),
+            (Some("tensor"), "refine_shape") => Some(3),
+            (Some("tensor"), "window") => Some(4),
+            (Some("tensor"), "concatenate") => Some(2),
+            _ => None,
+        };
+        if arity == Some(args.len()) {
+            if bf.name == "concatenate" {
+                return Some(self.call_concatenate(e, callee, args, expected));
+            }
+            return Some(self.call_tensor_set(e, callee, b, args, expected));
+        }
+        None
+    }
+
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
         let r = self.r;
         let callee_v = match r.res.get(&callee.id) {
             Some(Res::Value(v)) => Some(*v),
             _ => None,
         };
-        // `fs::open_read_dir(path, fn(dir) { ... })`: a scoped capability.
-        if let (Some(ValueRef::Builtin(b)), 2) = (callee_v, args.len()) {
-            let bn = r.builtins[b.index()].name;
-            if bn == "open_read_dir" || bn == "open_write_dir" {
-                return self.open_dir(e, callee, b, args, expected);
-            }
-        }
-        // `tensor::sized(xs, cb)` / `refine_shape(xs, rc, cb)` / `window(t, s, l, cb)`.
-        if let Some(ValueRef::Builtin(b)) = callee_v {
-            let bf = &r.builtins[b.index()];
-            let arity = match (bf.module, bf.name) {
-                (Some("tensor"), "sized") => Some(2),
-                (Some("tensor"), "refine_shape") => Some(3),
-                (Some("tensor"), "window") => Some(4),
-                (Some("tensor"), "concatenate") => Some(2),
-                _ => None,
-            };
-            if arity == Some(args.len()) {
-                if bf.name == "concatenate" {
-                    return self.call_concatenate(e, callee, args, expected);
-                }
-                return self.call_tensor_set(e, callee, b, args, expected);
-            }
+        // `fs::open_read_dir`, `device::*`, `tensor::sized` and kin.
+        if let Some(t) = self.special_builtin_call(e, callee, callee_v, args, expected) {
+            return t;
         }
         // Receiver dot-call `x.f(args)` (not `(x.f)(args)`).
         if let ExprKind::Field(base, fname, nspan) = &callee.kind {

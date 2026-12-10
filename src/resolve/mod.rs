@@ -11,7 +11,7 @@ mod walk;
 
 pub use crate::ids::*;
 pub use build::{resolve, resolve_with};
-pub use builtins::{BUILTINS, STD_PRIVATE_SUB, STD_SUBS};
+pub use builtins::{is_device_op, BUILTINS, STD_PRIVATE_SUB, STD_SUBS};
 pub use checks::*;
 pub use model::*;
 pub use sugar::{is_synthetic_name, DEFAULT_PREFIX};
