@@ -672,9 +672,12 @@ pub fn embedded_v4(a: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
 
 /// Whether `ip` is a public unicast address (shared with
 /// `runtime/rt_net.c`). Non-public: IPv4 `0/8`, `10/8`, `100.64/10`,
-/// `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`;
-/// IPv6 `::/128`, `::1/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`; and any
-/// IPv6 address embedding a non-public IPv4 one ([`embedded_v4`]).
+/// `127/8`, `169.254/16`, `172.16/12`, `192.0.0/24`, `192.0.2/24`,
+/// `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/4`,
+/// `240/4`; IPv6 `::/96` (including `::/128`, `::1/128`, and IPv4-compatible
+/// `::a.b.c.d`), `fc00::/7`, `fe80::/10`, `ff00::/8`, `2001:db8::/32`,
+/// `2002::/16`, `2001:0000::/32`, `64:ff9b:1::/48`; and any IPv6 address
+/// embedding a non-public IPv4 one ([`embedded_v4`]).
 pub fn ip_is_public(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(a) => {
@@ -685,7 +688,12 @@ pub fn ip_is_public(ip: &std::net::IpAddr) -> bool {
                 || o[0] == 127
                 || (o[0] == 169 && o[1] == 254)
                 || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
                 || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
                 || o[0] >= 224)
         }
         std::net::IpAddr::V6(a) => {
@@ -693,7 +701,14 @@ pub fn ip_is_public(ip: &std::net::IpAddr) -> bool {
                 return ip_is_public(&std::net::IpAddr::V4(v4));
             }
             let s = a.segments();
-            !(a.is_unspecified() || a.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
+            !(s[..6] == [0, 0, 0, 0, 0, 0]
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || s[0] == 0x2002
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001))
         }
     }
 }
@@ -717,29 +732,9 @@ fn pattern_names_ip(pattern: &str, ip: &std::net::IpAddr) -> bool {
     }
 }
 
-/// Resolve `name` once. `KER_TEST_RESOLVE` (`name=ip|ip;name=ip`) is a
-/// deterministic test hook that replaces the system resolver (names it
-/// does not list do not resolve); `KER_TEST_RESOLVE_LOG` names a file each
-/// query is appended to, so a test can prove a denied host made none.
+/// Resolve `name` once via the OS resolver (no ambient env or filesystem hooks).
 pub fn resolve_once(name: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, HostIoError> {
-    if let Some(log) = std::env::var_os("KER_TEST_RESOLVE_LOG") {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = writeln!(f, "{}", name);
-        }
-    }
     let fail = || HostIoError { kind: IoKind::NotFound, message: format!("E_NET_RESOLVE: `{}` does not resolve", name) };
-    if let Some(map) = std::env::var("KER_TEST_RESOLVE").ok() {
-        for entry in map.split(';') {
-            if let Some((n, ips)) = entry.split_once('=') {
-                if n == name {
-                    let out: Vec<std::net::SocketAddr> = ips.split('|').filter_map(|s| s.parse::<std::net::IpAddr>().ok()).map(|ip| std::net::SocketAddr::new(ip, port)).collect();
-                    return if out.is_empty() { Err(fail()) } else { Ok(out) };
-                }
-            }
-        }
-        return Err(fail());
-    }
     use std::net::ToSocketAddrs;
     let out: Vec<std::net::SocketAddr> = (name, port).to_socket_addrs().map_err(|_| fail())?.collect();
     if out.is_empty() {
@@ -749,15 +744,19 @@ pub fn resolve_once(name: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, 
     }
 }
 
-/// The approved socket addresses of a `net_dial` (the invariants shared
-/// with `runtime/rt_net.c`): a denial marker is refused; the host is
-/// validated ([`dial_host`]); the chain's `net_hosts` are checked before
-/// any DNS query; the name is resolved once; every resolved address is
-/// classified ([`ip_is_public`]) and, when `public_only`, a non-public one
-/// refuses the whole dial before any connection, while for a restricted
-/// dependency a non-public one must also be granted literally. The caller
-/// connects to these exact addresses without resolving again.
-pub fn net_dial_addrs(host: &str, port: i64, public_only: bool, ticket: Option<&DialTicket>) -> Result<Vec<std::net::SocketAddr>, HostIoError> {
+/// [`net_dial_addrs`] parameterized by an explicit resolver callback so tests can
+/// inject deterministic resolution/query logging in-process with zero ambient env
+/// or filesystem side effects.
+pub fn net_dial_addrs_with_resolver<F>(
+    host: &str,
+    port: i64,
+    public_only: bool,
+    ticket: Option<&DialTicket>,
+    mut resolve: F,
+) -> Result<Vec<std::net::SocketAddr>, HostIoError>
+where
+    F: FnMut(&str, u16) -> Result<Vec<std::net::SocketAddr>, HostIoError>,
+{
     if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
         return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
     }
@@ -773,7 +772,7 @@ pub fn net_dial_addrs(host: &str, port: i64, public_only: bool, ticket: Option<&
     }
     let addrs = match kind {
         DialHost::Ip(ip) => vec![std::net::SocketAddr::new(ip, port)],
-        DialHost::Name(n) => resolve_once(&n, port)?,
+        DialHost::Name(n) => resolve(&n, port)?,
     };
     for a in &addrs {
         let ip = a.ip();
@@ -794,6 +793,18 @@ pub fn net_dial_addrs(host: &str, port: i64, public_only: bool, ticket: Option<&
     Ok(addrs)
 }
 
+/// The approved socket addresses of a `net_dial` (the invariants shared
+/// with `runtime/rt_net.c`): a denial marker is refused; the host is
+/// validated ([`dial_host`]); the chain's `net_hosts` are checked before
+/// any DNS query; the name is resolved once; every resolved address is
+/// classified ([`ip_is_public`]) and, when `public_only`, a non-public one
+/// refuses the whole dial before any connection, while for a restricted
+/// dependency a non-public one must also be granted literally. The caller
+/// connects to these exact addresses without resolving again.
+pub fn net_dial_addrs(host: &str, port: i64, public_only: bool, ticket: Option<&DialTicket>) -> Result<Vec<std::net::SocketAddr>, HostIoError> {
+    net_dial_addrs_with_resolver(host, port, public_only, ticket, resolve_once)
+}
+
 /// Hex text of bytes (how `Bytes` travel through [`HostEnv::net`] and the
 /// L5 trace).
 pub fn bytes_hex(b: &[u8]) -> String {
@@ -812,6 +823,9 @@ pub fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
+/// Explicit in-process DNS resolver callback for tests (never populated from env).
+pub type TestResolverFn = Box<dyn FnMut(&str, u16) -> Result<Vec<std::net::SocketAddr>, HostIoError> + Send>;
+
 /// The real network behind `StdHost` (v0.6 `Net`): blocking TCP sockets
 /// by unguessable 63-bit random handle. Hosts are IP literals or `localhost`
 /// (no name resolution, like the native reactor); a `ker.caps` denial marker
@@ -820,6 +834,8 @@ pub fn hex_bytes(s: &str) -> Option<Vec<u8>> {
 pub struct NetTable {
     listeners: BTreeMap<i64, std::net::TcpListener>,
     conns: BTreeMap<i64, std::net::TcpStream>,
+    test_resolver: Option<TestResolverFn>,
+    test_resolve_log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 /// The socket address of `host:port`: `E_NET_DENIED` for a host a
@@ -881,10 +897,33 @@ impl NetTable {
         }
     }
 
+    /// Inject an explicit in-process DNS resolver (for tests only; zero env/FS I/O).
+    pub fn set_test_resolver<F>(&mut self, f: F)
+    where
+        F: FnMut(&str, u16) -> Result<Vec<std::net::SocketAddr>, HostIoError> + Send + 'static,
+    {
+        self.test_resolver = Some(Box::new(f));
+    }
+
+    /// Attach an in-process log collecting every hostname that reaches DNS resolution.
+    pub fn set_test_resolve_log(&mut self, log: Arc<Mutex<Vec<String>>>) {
+        self.test_resolve_log = Some(log);
+    }
+
     /// v1.2 `net_dial(host, port, public_only)` (see [`net_dial_addrs`]):
     /// connects to the approved addresses in order, never resolving again.
     pub fn dial(&mut self, host: &str, port: i64, public_only: bool, ticket: Option<&DialTicket>) -> Result<i64, HostIoError> {
-        let addrs = net_dial_addrs(host, port, public_only, ticket)?;
+        let log = self.test_resolve_log.clone();
+        let resolver = &mut self.test_resolver;
+        let addrs = net_dial_addrs_with_resolver(host, port, public_only, ticket, |name, p| {
+            if let Some(ref l) = log {
+                l.lock().unwrap().push(name.to_string());
+            }
+            match resolver.as_mut() {
+                Some(f) => f(name, p),
+                None => resolve_once(name, p),
+            }
+        })?;
         let mut last = None;
         for a in &addrs {
             match std::net::TcpStream::connect(a) {
@@ -1259,6 +1298,21 @@ impl StdHost {
     /// document).
     pub fn for_tests() -> StdHost {
         StdHost { stdout_to_stderr: true, ..StdHost::new() }
+    }
+
+    /// Inject an explicit in-process DNS resolver for testing (never reads env).
+    pub fn with_test_resolver<F>(mut self, f: F) -> StdHost
+    where
+        F: FnMut(&str, u16) -> Result<Vec<std::net::SocketAddr>, HostIoError> + Send + 'static,
+    {
+        self.net.set_test_resolver(f);
+        self
+    }
+
+    /// Record every hostname that reaches DNS resolution in an in-process log.
+    pub fn with_test_resolve_log(mut self, log: Arc<Mutex<Vec<String>>>) -> StdHost {
+        self.net.set_test_resolve_log(log);
+        self
     }
 }
 

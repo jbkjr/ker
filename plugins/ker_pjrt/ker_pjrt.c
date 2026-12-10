@@ -762,11 +762,50 @@ static void kp_dlpack_deleter(DLManagedTensorVersioned *self) {
     free(e);
 }
 
-static int32_t kp_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+static int kp_dlpack_cpu_validate_bounds(const DLTensor *dl, uint64_t numel, uint64_t nbytes,
+                                         size_t esz, uint64_t backing_bytes) {
+    if (nbytes > (uint64_t)SIZE_MAX) return 0;
+    if (dl->strides) {
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            if (dl->strides[i] < 0) return 0;
+        }
+    }
+    if (numel == 0u) {
+        if (!dl->data && dl->byte_offset != 0u) return 0;
+        return dl->byte_offset <= backing_bytes;
+    }
+    if (!dl->data) return 0;
+    uint64_t max_extent = nbytes;
+    if (dl->strides) {
+        uint64_t max_elem = 0u;
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            uint64_t span = (uint64_t)(dl->shape[i] - 1);
+            uint64_t st = (uint64_t)dl->strides[i];
+            if (span > 0u && st > UINT64_MAX / span) return 0;
+            uint64_t term = span * st;
+            if (term > UINT64_MAX - max_elem) return 0;
+            max_elem += term;
+        }
+        if (max_elem == UINT64_MAX) return 0;
+        uint64_t end_elems = max_elem + 1u;
+        if (end_elems > UINT64_MAX / (uint64_t)esz) return 0;
+        max_extent = end_elems * (uint64_t)esz;
+    }
+    if (dl->byte_offset > backing_bytes || max_extent > backing_bytes - dl->byte_offset) {
+        return 0;
+    }
+    if (dl->byte_offset > (uint64_t)SIZE_MAX || max_extent > (uint64_t)SIZE_MAX - dl->byte_offset) {
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t kp_dlpack_import_copy_bounded(KaDevice *dev, DLManagedTensorVersioned *src,
+                                             uint64_t backing_bytes, KaBuffer **out_buf) {
     if (!dev || !src || !out_buf) { kp_consume_dlpack_once(src); return KA_E_PROTOCOL; }
     if (src->version.major != DLPACK_MAJOR_VERSION) { kp_consume_dlpack_once(src); return KA_E_ABI; }
     const DLTensor *dl = &src->dl_tensor;
-    if (dl->device.device_type != kDLCPU) { kp_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
+    if (dl->device.device_type != kDLCPU || dl->device.device_id != 0) { kp_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
     uint32_t dt = dltype_to_ka_pjrt(dl->dtype);
     size_t esz = ka_dtype_size(dt);
     if (esz == 0u || dl->ndim < 0 || dl->ndim > (int32_t)KER_ACCEL_MAX_RANK) {
@@ -788,25 +827,27 @@ static int32_t kp_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     }
     if (numel > UINT64_MAX / (uint64_t)esz) { kp_consume_dlpack_once(src); return KA_E_SHAPE; }
     uint64_t nbytes = numel * (uint64_t)esz;
-    if (nbytes > 0u && !dl->data) { kp_consume_dlpack_once(src); return KA_E_SHAPE; }
+    if (!kp_dlpack_cpu_validate_bounds(dl, numel, nbytes, esz, backing_bytes)) {
+        kp_consume_dlpack_once(src); return KA_E_SHAPE;
+    }
 
     uint8_t *flat = nbytes ? (uint8_t *)malloc((size_t)nbytes) : NULL;
     if (nbytes && !flat) { kp_consume_dlpack_once(src); return KA_E_OOM; }
     if (nbytes > 0u) {
-        const uint8_t *base = (const uint8_t *)dl->data + dl->byte_offset;
+        const uint8_t *base = (const uint8_t *)dl->data + (size_t)dl->byte_offset;
         if (!dl->strides) {
             memcpy(flat, base, (size_t)nbytes);
         } else {
             for (uint64_t i = 0; i < numel; i++) {
                 uint64_t tmp = i;
-                int64_t off = 0;
+                uint64_t off = 0u;
                 for (uint32_t r = desc.rank; r > 0u; r--) {
                     uint64_t dim = (uint64_t)desc.dims[r - 1u];
                     uint64_t c = dim ? (tmp % dim) : 0u;
                     tmp = dim ? (tmp / dim) : 0u;
-                    off += (int64_t)c * dl->strides[r - 1u];
+                    off += c * (uint64_t)dl->strides[r - 1u];
                 }
-                memcpy(flat + i * esz, base + off * (int64_t)esz, esz);
+                memcpy(flat + (size_t)(i * (uint64_t)esz), base + (size_t)(off * (uint64_t)esz), esz);
             }
         }
     }
@@ -814,6 +855,13 @@ static int32_t kp_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     free(flat);
     kp_consume_dlpack_once(src);
     return rc;
+}
+
+static int32_t kp_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+    (void)dev;
+    (void)out_buf;
+    kp_consume_dlpack_once(src);
+    return KA_E_PROTOCOL;
 }
 
 static int32_t kp_dlpack_export(KaDevice *dev, KaBuffer *buf, int force_copy,
@@ -876,7 +924,8 @@ int32_t ker_accel_v1_entry(uint32_t requested_major, uint32_t out_size, KerAccel
     out->execute            = kp_execute;
     out->fence_wait         = kp_fence_wait;
     out->fence_release      = kp_fence_release;
-    out->dlpack_import_copy = kp_dlpack_import_copy;
-    out->dlpack_export      = kp_dlpack_export;
+    out->dlpack_import_copy         = kp_dlpack_import_copy;
+    out->dlpack_export              = kp_dlpack_export;
+    out->dlpack_import_copy_bounded = kp_dlpack_import_copy_bounded;
     return KA_OK;
 }

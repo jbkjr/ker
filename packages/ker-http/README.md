@@ -5,10 +5,13 @@
 
 ## Security Architecture
 
-- **Zero socket / DNS / env / file I/O in C:** `csrc/kh_tls.c` touches only
-  OpenSSL memory BIOs (`BIO_new(BIO_s_mem())`). All dialing, DNS resolution,
-  SSRF filtering (`public_only = true` by default), and `ker.caps` `net_hosts`
-  enforcement stay inside Ker's capability-checked `Net` layer (`net::dial`).
+- **Zero socket / DNS / env I/O in C (and no file I/O except default CA roots):**
+  `csrc/kh_tls.c` touches only OpenSSL memory BIOs (`BIO_new(BIO_s_mem())`), with
+  no file I/O in C except OpenSSL's compiled-in default CA locations when
+  `ca_pem` is empty (zero file I/O when `ca_pem` bytes are supplied). All
+  dialing, DNS resolution, SSRF filtering (`public_only = true` by default), and
+  `ker.caps` `net_hosts` enforcement stay inside Ker's capability-checked `Net`
+  layer (`net::dial`).
 - **Strict TLS 1.2+ with mandatory peer verification:** initializes OpenSSL
   with `OPENSSL_INIT_NO_LOAD_CONFIG`, loads compiled-in system root locations
   (never `SSL_CERT_FILE`), loads custom CA PEM bundles strictly from `Bytes`

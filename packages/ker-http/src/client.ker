@@ -10,7 +10,7 @@
 /// - One request per connection (`Connection: close`), eliminating pipelining
 ///   and response-queue desync. Never reads proxy environment variables.
 use ker_http::url::{Url, parse_url, resolve_redirect, same_origin, host_header}
-use ker_http::h1::{Header, Request, Response, ResponseHead, HttpError, InvalidUrl, InvalidRequest, SmugglingError, ProtocolError, LimitExceeded, RedirectError, TransportError, TlsError, NoBody, FixedLength, Chunked, CloseDelimited, ascii_lower, header_get, max_header_bytes, default_max_body, serialize_request, find_header_end, parse_response_head, decode_chunked_stream}
+use ker_http::h1::{Header, Request, Response, ResponseHead, HttpError, InvalidUrl, InvalidRequest, SmugglingError, ProtocolError, LimitExceeded, RedirectError, TransportError, TlsError, NoBody, FixedLength, Chunked, CloseDelimited, ascii_lower, header_get, max_header_bytes, default_max_body, serialize_request, find_header_end, parse_response_head, chunked_decoder_new, chunked_decoder_feed, chunked_decoder_done, chunked_decoder_body}
 use ker_http::transport::{Transport, mock_response, mock_chunks, with_mock, mock_sent_string}
 
 pub struct ClientConfig {
@@ -124,44 +124,67 @@ fn exchange_on_conn(
   match send(conn, req_wire) {
     Err(msg) => Err(classify_transport_err(use_tls, msg)),
     Ok(_) => {
-      // Read incrementally until `\r\n\r\n`, enforcing the 64 KiB header cap before growth.
+      // Read incrementally through any interim 1xx responses (up to 16; 101 is
+      // rejected explicitly), retaining already-buffered bytes across heads.
       var raw: Array[Int] = []
-      var hdr_end = -1
+      var interim_count = 0
+      var final_head: Option[(ResponseHead, Array[Int])] = None
       var hdr_err: Option[HttpError] = None
-      while hdr_end < 0 and hdr_err == None {
-        match recv(conn, 16384) {
-          Err(msg) => {
-            hdr_err = Some(classify_transport_err(use_tls, msg))
-          }
-          Ok(chunk) => if len(chunk) == 0 {
-            hdr_err = Some(ProtocolError("unexpected EOF while reading response headers"))
-          } else {
-            raw = append_chunk(raw, chunk)
-            match find_header_end(raw, max_header_bytes()) {
-              Err(e) => {
-                hdr_err = Some(e)
-              }
-              Ok(Some(pos)) => {
-                hdr_end = pos
-              }
-              Ok(None) => (),
+      while final_head == None and hdr_err == None {
+        var hdr_end = -1
+        while hdr_end < 0 and hdr_err == None {
+          match find_header_end(raw, max_header_bytes()) {
+            Err(e) => {
+              hdr_err = Some(e)
             }
-          },
+            Ok(Some(pos)) => {
+              hdr_end = pos
+            }
+            Ok(None) => match recv(conn, 16384) {
+              Err(msg) => {
+                hdr_err = Some(classify_transport_err(use_tls, msg))
+              }
+              Ok(chunk) => if len(chunk) == 0 {
+                hdr_err = Some(ProtocolError("unexpected EOF while reading response headers"))
+              } else {
+                raw = append_chunk(raw, chunk)
+              },
+            },
+          }
+        }
+        if hdr_err == None {
+          match parse_response_head(raw, hdr_end, method, max_body) {
+            Err(e) => {
+              hdr_err = Some(e)
+            }
+            Ok(head) => {
+              let rest = slice_arr(raw, hdr_end, len(raw))
+              if head.status == 101 {
+                hdr_err = Some(ProtocolError("HTTP 101 Switching Protocols is not supported"))
+              } else if head.status >= 100 and head.status < 200 {
+                interim_count += 1
+                if interim_count > 16 {
+                  hdr_err = Some(LimitExceeded("too many interim 1xx HTTP responses (limit 16)"))
+                } else {
+                  raw = rest
+                }
+              } else {
+                final_head = Some((head, rest))
+              }
+            }
+          }
         }
       }
       match hdr_err {
         Some(e) => Err(e),
-        None => match parse_response_head(raw, hdr_end, method, max_body) {
-          Err(e) => Err(e),
-          Ok(head) => {
-            let initial_body = slice_arr(raw, hdr_end, len(raw))
-            match head.framing {
-              NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
-              FixedLength(cl) => read_fixed_body(conn, use_tls, head, initial_body, cl),
-              Chunked => read_chunked_body(conn, use_tls, head, initial_body, max_body),
-              CloseDelimited => read_close_body(conn, use_tls, head, initial_body, max_body),
-            }
-          }
+        None => match final_head {
+          None => Err(ProtocolError("no final HTTP response head")),
+          Some((head, initial_body)) => match head.framing {
+            NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
+            FixedLength(cl) => read_fixed_body(conn, use_tls, head, initial_body, cl),
+            Chunked => read_chunked_body(conn, use_tls, head, initial_body, max_body),
+            CloseDelimited => read_close_body(conn, use_tls, head, initial_body, max_body),
+          },
         },
       }
     }
@@ -204,42 +227,45 @@ fn read_chunked_body(
   buf0: Array[Int],
   max_body: Int,
 ) -> Result[Response, HttpError] ! {Transport, Diverge} {
-  var buf = buf0
-  let raw_cap = match checked_add(max_body, 65536) {
-    Some(s) => match checked_add(s, max_body) {
-      Some(s2) => s2,
-      None => s,
-    },
-    None => max_body,
-  }
-  var done: Option[Result[Response, HttpError]] = None
-  while done == None {
-    match decode_chunked_stream(buf, max_body) {
-      Err(e) => {
-        done = Some(Err(e))
-      }
-      Ok(Some((body, _))) => {
-        done = Some(Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body }))
-      }
-      Ok(None) => if len(buf) > raw_cap {
-        done = Some(Err(LimitExceeded("chunked wire framing exceeded safety cap")))
-      } else {
-        match recv(conn, 16384) {
-          Err(msg) => {
-            done = Some(Err(classify_transport_err(use_tls, msg)))
-          }
-          Ok(chunk) => if len(chunk) == 0 {
-            done = Some(Err(ProtocolError("truncated chunked response body")))
-          } else {
-            buf = append_chunk(buf, chunk)
-          },
+  match chunked_decoder_new(max_body) {
+    Err(e) => Err(e),
+    Ok(dec0) => match chunked_decoder_feed(dec0, buf0) {
+      Err(e) => Err(e),
+      Ok((dec1, _)) => {
+        var dec = dec1
+        var done: Option[Result[Response, HttpError]] = if chunked_decoder_done(dec) {
+          Some(Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: chunked_decoder_body(dec) }))
+        } else {
+          None
         }
-      },
-    }
-  }
-  match done {
-    Some(r) => r,
-    None => Err(ProtocolError("chunked read did not complete")),
+        while done == None {
+          match recv(conn, 16384) {
+            Err(msg) => {
+              done = Some(Err(classify_transport_err(use_tls, msg)))
+            }
+            Ok(chunk) => if len(chunk) == 0 {
+              done = Some(Err(ProtocolError("truncated chunked response body")))
+            } else {
+              match chunked_decoder_feed(dec, bytes::to_array(chunk)) {
+                Err(e) => {
+                  done = Some(Err(e))
+                }
+                Ok((next_dec, _)) => {
+                  dec = next_dec
+                  if chunked_decoder_done(dec) {
+                    done = Some(Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: chunked_decoder_body(dec) }))
+                  }
+                }
+              }
+            },
+          }
+        }
+        match done {
+          Some(r) => r,
+          None => Err(ProtocolError("chunked read did not complete")),
+        }
+      }
+    },
   }
 }
 
@@ -264,7 +290,7 @@ fn read_close_body(
       Ok(chunk) => if len(chunk) == 0 {
         eof = true
       } else {
-        if len(buf) + len(chunk) > max_body {
+        if len(chunk) > max_body - len(buf) {
           err = Some(LimitExceeded("response body exceeds max_body {max_body}"))
         } else {
           buf = append_chunk(buf, chunk)
@@ -549,6 +575,77 @@ test "client enforces max_body across fixed, chunked and close-delimited respons
     Ok(resp) => {
       assert resp.status == 204
       assert len(resp.body) == 0
+    }
+    Err(_) => assert false,
+  }
+  // F11: large max_body near i64::MAX on chunked response returns clean LimitExceeded, never traps.
+  let huge_cfg = ClientConfig { ..default_config(), max_body: 9223372036854775807 }
+  let (r5, _) = with_mock([mock_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")], fn() { get("https://example.com/huge-cap", huge_cfg) })
+  match r5 {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "client consumes interim 1xx responses (103 Early Hints, 100 Continue) and rejects 101" {
+  let cfg = default_config()
+  // 103 Early Hints + 200 OK delivered together in a single recv chunk!
+  let combo_one_chunk = mock_response("HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Final: yes\r\n\r\nhello")
+  let (r1, c1) = with_mock([combo_one_chunk], fn() { get("https://example.com/hints", cfg) })
+  assert len(c1) == 1 and c1[0].closed
+  match r1 {
+    Ok(resp) => {
+      assert resp.status == 200
+      assert header_get(resp.headers, "x-final") == Some("yes")
+      assert bytes::to_string(resp.body) == Some("hello")
+    }
+    Err(_) => assert false,
+  }
+  // 100 Continue + 200 OK delivered across separate chunks!
+  let cont_split = mock_chunks([bytes::from_string("HTTP/1.1 100 Continue\r\n\r\n"), bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")])
+  let (r2, _) = with_mock([cont_split], fn() {
+    post("https://example.com/upload", bytes::from_string("data"), [], cfg)
+  })
+  match r2 {
+    Ok(resp) => {
+      assert resp.status == 200
+      assert bytes::to_string(resp.body) == Some("ok")
+    }
+    Err(_) => assert false,
+  }
+  // 101 Switching Protocols explicitly rejected as ProtocolError
+  let (r3, _) = with_mock([mock_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")], fn() { get("https://example.com/ws", cfg) })
+  match r3 {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // > 16 interim 1xx responses hit LimitExceeded
+  var spam = ""
+  for _ in range(0, 17) {
+    spam = "{spam}HTTP/1.1 100 Continue\r\n\r\n"
+  }
+  spam = "{spam}HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+  let (r4, _) = with_mock([mock_response(spam)], fn() { get("https://example.com/spam", cfg) })
+  match r4 {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // 1-byte-at-a-time slow-drip chunked response decodes incrementally in O(N)
+  let wire_bytes = bytes::to_array(bytes::from_string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX-Tr: 1\r\n\r\n"))
+  var single_byte_chunks: Array[Bytes] = []
+  for b in wire_bytes {
+    match bytes::from_array([b]) {
+      Some(one) => {
+        single_byte_chunks = push(single_byte_chunks, one)
+      }
+      None => (),
+    }
+  }
+  let (r5, _) = with_mock([mock_chunks(single_byte_chunks)], fn() { get("https://example.com/drip", cfg) })
+  match r5 {
+    Ok(resp) => {
+      assert resp.status == 200
+      assert bytes::to_string(resp.body) == Some("hello world")
     }
     Err(_) => assert false,
   }

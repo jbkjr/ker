@@ -692,7 +692,46 @@ static void consume_dlpack_once(DLManagedTensorVersioned *src) {
     }
 }
 
-static int32_t ref_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+static int dlpack_cpu_validate_bounds(const DLTensor *dl, uint64_t numel, uint64_t nbytes,
+                                      size_t esz, uint64_t backing_bytes) {
+    if (nbytes > (uint64_t)SIZE_MAX) return 0;
+    if (dl->strides) {
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            if (dl->strides[i] < 0) return 0;
+        }
+    }
+    if (numel == 0u) {
+        if (!dl->data && dl->byte_offset != 0u) return 0;
+        return dl->byte_offset <= backing_bytes;
+    }
+    if (!dl->data) return 0;
+    uint64_t max_extent = nbytes;
+    if (dl->strides) {
+        uint64_t max_elem = 0u;
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            uint64_t span = (uint64_t)(dl->shape[i] - 1);
+            uint64_t st = (uint64_t)dl->strides[i];
+            if (span > 0u && st > UINT64_MAX / span) return 0;
+            uint64_t term = span * st;
+            if (term > UINT64_MAX - max_elem) return 0;
+            max_elem += term;
+        }
+        if (max_elem == UINT64_MAX) return 0;
+        uint64_t end_elems = max_elem + 1u;
+        if (end_elems > UINT64_MAX / (uint64_t)esz) return 0;
+        max_extent = end_elems * (uint64_t)esz;
+    }
+    if (dl->byte_offset > backing_bytes || max_extent > backing_bytes - dl->byte_offset) {
+        return 0;
+    }
+    if (dl->byte_offset > (uint64_t)SIZE_MAX || max_extent > (uint64_t)SIZE_MAX - dl->byte_offset) {
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t ref_dlpack_import_copy_bounded(KaDevice *dev, DLManagedTensorVersioned *src,
+                                              uint64_t backing_bytes, KaBuffer **out_buf) {
     if (!dev || !src || !out_buf) { consume_dlpack_once(src); return KA_E_PROTOCOL; }
     if (src->version.major != DLPACK_MAJOR_VERSION) { consume_dlpack_once(src); return KA_E_ABI; }
     const DLTensor *dl = &src->dl_tensor;
@@ -719,23 +758,25 @@ static int32_t ref_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *s
     if (!khlo_type_numel(&kt, &numel) || !khlo_type_nbytes(&kt, &nbytes)) {
         consume_dlpack_once(src); return KA_E_SHAPE;
     }
-    if (nbytes > 0u && !dl->data) { consume_dlpack_once(src); return KA_E_SHAPE; }
-
     size_t esz = khlo_dtype_size(dtype);
+    if (!dlpack_cpu_validate_bounds(dl, numel, nbytes, esz, backing_bytes)) {
+        consume_dlpack_once(src); return KA_E_SHAPE;
+    }
+
     uint8_t *flat = (nbytes > 0u) ? (uint8_t *)malloc((size_t)nbytes) : NULL;
     if (nbytes > 0u && !flat) { consume_dlpack_once(src); return KA_E_OOM; }
 
     if (nbytes > 0u) {
-        const uint8_t *base = (const uint8_t *)dl->data + dl->byte_offset;
+        const uint8_t *base = (const uint8_t *)dl->data + (size_t)dl->byte_offset;
         if (!dl->strides) {
             memcpy(flat, base, (size_t)nbytes);
         } else {
             uint64_t coords[KER_ACCEL_MAX_RANK];
             for (uint64_t i = 0; i < numel; i++) {
                 unravel_index(i, &kt, coords);
-                int64_t elem_off = 0;
-                for (uint32_t d = 0; d < kt.rank; d++) elem_off += (int64_t)coords[d] * dl->strides[d];
-                memcpy(flat + i * esz, base + elem_off * (int64_t)esz, esz);
+                uint64_t elem_off = 0u;
+                for (uint32_t d = 0; d < kt.rank; d++) elem_off += coords[d] * (uint64_t)dl->strides[d];
+                memcpy(flat + (size_t)(i * (uint64_t)esz), base + (size_t)(elem_off * (uint64_t)esz), esz);
             }
         }
     }
@@ -743,6 +784,15 @@ static int32_t ref_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *s
     free(flat);
     consume_dlpack_once(src);
     return rc;
+}
+
+static int32_t ref_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+    (void)dev;
+    (void)out_buf;
+    /* Raw kDLCPU DLManagedTensorVersioned carries no OS-verified backing extent;
+     * callers MUST supply a verified backing byte count via dlpack_import_copy_bounded. */
+    consume_dlpack_once(src);
+    return KA_E_PROTOCOL;
 }
 
 static int32_t ref_dlpack_export(KaDevice *dev, KaBuffer *buf, int force_copy,
@@ -809,8 +859,9 @@ static void fill_reference_vtable(KerAccelV1 *vt) {
     vt->execute            = ref_execute;
     vt->fence_wait         = ref_fence_wait;
     vt->fence_release      = ref_fence_release;
-    vt->dlpack_import_copy = ref_dlpack_import_copy;
-    vt->dlpack_export      = ref_dlpack_export;
+    vt->dlpack_import_copy         = ref_dlpack_import_copy;
+    vt->dlpack_export              = ref_dlpack_export;
+    vt->dlpack_import_copy_bounded = ref_dlpack_import_copy_bounded;
 }
 
 /* =========================================================================
@@ -2033,7 +2084,7 @@ int32_t kt_device_open(KtCtx *c, const char *name, KtDeviceSession **out_dev, Kt
             !vt.device_sync || !vt.device_stats || !vt.buf_upload || !vt.buf_describe ||
             !vt.buf_download || !vt.buf_release || !vt.prog_compile || !vt.prog_release ||
             !vt.execute || !vt.fence_wait || !vt.fence_release ||
-            !vt.dlpack_import_copy || !vt.dlpack_export) {
+            !vt.dlpack_import_copy || !vt.dlpack_export || !vt.dlpack_import_copy_bounded) {
             snprintf(err_buf, sizeof err_buf, "E_DEVICE_PLUGIN_ABI: plugin left mandatory vtable slots NULL");
             return fail_dev(c, KT_DEV_ERR_PLUGIN, err_buf, out_err_msg);
         }
@@ -2686,20 +2737,8 @@ void kt_device_ctx_drain_aborted(KtCtx *c) {
     }
 }
 
-int32_t kt_device_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev,
-                                     DLManagedTensorVersioned *src,
-                                     KtDeviceTensor **out_dt, KtHeader **out_err_msg) {
-    if (out_dt) *out_dt = NULL;
-    if (out_err_msg) *out_err_msg = NULL;
-    if (!c || !dev || !dev->dev || !src || !out_dt) {
-        consume_dlpack_once(src);
-        return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_dlpack_import_copy: invalid arguments", out_err_msg);
-    }
-    KaBuffer *raw_buf = NULL;
-    int32_t st = dev->vt.dlpack_import_copy(dev->dev, src, &raw_buf);
-    if (st != KA_OK || !raw_buf) {
-        return fail_dev(c, ka_to_dev_err(st), "dlpack_import_copy failed", out_err_msg);
-    }
+static int32_t finish_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev, KaBuffer *raw_buf,
+                                         KtDeviceTensor **out_dt, KtHeader **out_err_msg) {
     KaTensorDesc desc;
     memset(&desc, 0, sizeof desc);
     desc.struct_size = (uint32_t)sizeof desc;
@@ -2723,6 +2762,47 @@ int32_t kt_device_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev,
     }
     *out_dt = dt;
     return KT_DEV_ERR_OK;
+}
+
+int32_t kt_device_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev,
+                                     DLManagedTensorVersioned *src,
+                                     KtDeviceTensor **out_dt, KtHeader **out_err_msg) {
+    if (out_dt) *out_dt = NULL;
+    if (out_err_msg) *out_err_msg = NULL;
+    if (!c || !kt_device_session_valid(c, dev) || !src || !out_dt) {
+        consume_dlpack_once(src);
+        return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_dlpack_import_copy: invalid arguments", out_err_msg);
+    }
+    if (src->dl_tensor.device.device_type == kDLCPU) {
+        consume_dlpack_once(src);
+        return fail_dev(c, KT_DEV_ERR_PLUGIN,
+                        "kt_device_dlpack_import_copy: raw unbounded kDLCPU import refused; use kt_device_dlpack_import_copy_bounded",
+                        out_err_msg);
+    }
+    KaBuffer *raw_buf = NULL;
+    int32_t st = dev->vt.dlpack_import_copy(dev->dev, src, &raw_buf);
+    if (st != KA_OK || !raw_buf) {
+        return fail_dev(c, ka_to_dev_err(st), "dlpack_import_copy failed", out_err_msg);
+    }
+    return finish_dlpack_import_copy(c, dev, raw_buf, out_dt, out_err_msg);
+}
+
+int32_t kt_device_dlpack_import_copy_bounded(KtCtx *c, KtDeviceSession *dev,
+                                             DLManagedTensorVersioned *src,
+                                             uint64_t backing_bytes,
+                                             KtDeviceTensor **out_dt, KtHeader **out_err_msg) {
+    if (out_dt) *out_dt = NULL;
+    if (out_err_msg) *out_err_msg = NULL;
+    if (!c || !kt_device_session_valid(c, dev) || !src || !out_dt) {
+        consume_dlpack_once(src);
+        return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_dlpack_import_copy_bounded: invalid arguments", out_err_msg);
+    }
+    KaBuffer *raw_buf = NULL;
+    int32_t st = dev->vt.dlpack_import_copy_bounded(dev->dev, src, backing_bytes, &raw_buf);
+    if (st != KA_OK || !raw_buf) {
+        return fail_dev(c, ka_to_dev_err(st), "dlpack_import_copy_bounded failed", out_err_msg);
+    }
+    return finish_dlpack_import_copy(c, dev, raw_buf, out_dt, out_err_msg);
 }
 
 typedef struct KtDlpackHostWrap {
@@ -2868,8 +2948,8 @@ const char *kt_device_caps_cstr(const KtCtx *c, const KtDeviceSession *dev) {
     return dev->vt.caps ? dev->vt.caps : "";
 }
 
-int32_t kt_device_dlpack_device(const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id) {
-    if (!dev || dev->closed || !out_type || !out_id) return KT_DEV_ERR_PLUGIN;
+int32_t kt_device_dlpack_device(const KtCtx *c, const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id) {
+    if (!kt_device_session_valid(c, dev) || !out_type || !out_id) return KT_DEV_ERR_PLUGIN;
     *out_type = dev->dlpack_device_type;
     *out_id = dev->dlpack_device_id;
     return KT_DEV_ERR_OK;

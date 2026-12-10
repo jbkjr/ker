@@ -316,31 +316,230 @@ fn normalize_flag_tokens(text: &str) -> String {
     out.join(" ")
 }
 
-/// Extract package names from a `.pc` `Requires:` value, skipping version
-/// constraints (`=`, `<`, `>`, `<=`, `>=`, `!=` and the version token).
-fn parse_pc_requires(val: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut skip_next = false;
-    for raw_tok in val.split(|c: char| c.is_ascii_whitespace() || c == ',') {
-        let tok = raw_tok.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(tok, "=" | "<" | ">" | "<=" | ">=" | "!=") {
-            skip_next = true;
-            continue;
-        }
-        // Handle glued operator like `foo>=1.0`.
-        let name = tok.split(['=', '<', '>', '!']).next().unwrap_or("").trim();
-        if !name.is_empty() {
-            out.push(name.to_string());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PcCmpOp {
+    Eq,
+    Ge,
+    Le,
+    Gt,
+    Lt,
+}
+
+impl PcCmpOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            PcCmpOp::Eq => "=",
+            PcCmpOp::Ge => ">=",
+            PcCmpOp::Le => "<=",
+            PcCmpOp::Gt => ">",
+            PcCmpOp::Lt => "<",
         }
     }
-    out
+
+    fn matches(self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            PcCmpOp::Eq => ord == Equal,
+            PcCmpOp::Ge => ord != Less,
+            PcCmpOp::Le => ord != Greater,
+            PcCmpOp::Gt => ord == Greater,
+            PcCmpOp::Lt => ord == Less,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PcReq {
+    name: String,
+    constraint: Option<(PcCmpOp, String)>,
+}
+
+fn parse_pc_op(op: &str) -> Result<PcCmpOp, NativeError> {
+    match op {
+        "=" => Ok(PcCmpOp::Eq),
+        ">=" => Ok(PcCmpOp::Ge),
+        "<=" => Ok(PcCmpOp::Le),
+        ">" => Ok(PcCmpOp::Gt),
+        "<" => Ok(PcCmpOp::Lt),
+        _ => Err(NativeError::new(
+            "E_NATIVE_PKG_CONFIG",
+            format!("unsupported pkg-config version operator `{op}` (expected =, >=, <=, >, or <)"),
+        )),
+    }
+}
+
+/// Compare two `.pc` version strings using dotted numeric comparison when both
+/// are pure dotted decimals (so `2.0 == 2.0.0`, `2.10 > 2.2`, `2.0.1 > 2.0`)
+/// and Debian-style `vercmp` otherwise (supporting epochs, `~` pre-releases,
+/// letters, and arbitrary-length numeric runs).
+fn compare_pc_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn split_dotted_nums(s: &str) -> Option<Vec<&str>> {
+        if s.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in s.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(seg);
+        }
+        Some(parts)
+    }
+
+    fn cmp_digit_run(x: &str, y: &str) -> Ordering {
+        let xt = x.trim_start_matches('0');
+        let yt = y.trim_start_matches('0');
+        xt.len().cmp(&yt.len()).then_with(|| xt.cmp(yt))
+    }
+
+    if let (Some(ap), Some(bp)) = (split_dotted_nums(a), split_dotted_nums(b)) {
+        let n = ap.len().max(bp.len());
+        for i in 0..n {
+            let xa = ap.get(i).copied().unwrap_or("0");
+            let xb = bp.get(i).copied().unwrap_or("0");
+            let ord = cmp_digit_run(xa, xb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return Ordering::Equal;
+    }
+
+    fn split_epoch(s: &str) -> (&str, &str) {
+        if let Some((ep, rest)) = s.split_once(':') {
+            if !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit()) {
+                return (ep, rest);
+            }
+        }
+        ("0", s)
+    }
+
+    fn non_digit_rank(ch: Option<u8>) -> i32 {
+        match ch {
+            Some(b'~') => -1,
+            None => 0,
+            Some(c) if c.is_ascii_alphabetic() => c as i32,
+            Some(c) => (c as i32) + 256,
+        }
+    }
+
+    let (ae, ar) = split_epoch(a);
+    let (be, br) = split_epoch(b);
+    let ep_ord = cmp_digit_run(ae, be);
+    if ep_ord != Ordering::Equal {
+        return ep_ord;
+    }
+
+    let ab = ar.as_bytes();
+    let bb = br.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() || j < bb.len() {
+        while (i < ab.len() && !ab[i].is_ascii_digit()) || (j < bb.len() && !bb[j].is_ascii_digit()) {
+            let ca = if i < ab.len() && !ab[i].is_ascii_digit() { Some(ab[i]) } else { None };
+            let cb = if j < bb.len() && !bb[j].is_ascii_digit() { Some(bb[j]) } else { None };
+            let ord = non_digit_rank(ca).cmp(&non_digit_rank(cb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if ca.is_some() {
+                i += 1;
+            }
+            if cb.is_some() {
+                j += 1;
+            }
+        }
+        let i0 = i;
+        while i < ab.len() && ab[i].is_ascii_digit() {
+            i += 1;
+        }
+        let j0 = j;
+        while j < bb.len() && bb[j].is_ascii_digit() {
+            j += 1;
+        }
+        let ord = cmp_digit_run(&ar[i0..i], &br[j0..j]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Parse a `.pc` `Requires:` or `Requires.private:` list, preserving optional
+/// version predicates (`=`, `>=`, `<=`, `>`, `<`) and rejecting unsupported or
+/// malformed operators.
+fn parse_pc_requires(owner: &str, field: &str, val: &str) -> Result<Vec<PcReq>, NativeError> {
+    enum Tok<'a> {
+        Word(&'a str),
+        Op(&'a str),
+    }
+    let bytes = val.as_bytes();
+    let mut toks: Vec<Tok<'_>> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'=' | b'<' | b'>' | b'!') {
+            let start = i;
+            while i < bytes.len() && matches!(bytes[i], b'=' | b'<' | b'>' | b'!') {
+                i += 1;
+            }
+            toks.push(Tok::Op(&val[start..i]));
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b','
+                && !matches!(bytes[i], b'=' | b'<' | b'>' | b'!')
+            {
+                i += 1;
+            }
+            toks.push(Tok::Word(&val[start..i]));
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        let name = match toks[idx] {
+            Tok::Word(w) => w,
+            Tok::Op(op) => {
+                return Err(NativeError::new(
+                    "E_NATIVE_PKG_CONFIG",
+                    format!("pkg-config `{owner}` {field}: unexpected version operator `{op}` without package name"),
+                ));
+            }
+        };
+        idx += 1;
+        let constraint = if let Some(Tok::Op(op_str)) = toks.get(idx) {
+            let op = parse_pc_op(op_str)?;
+            idx += 1;
+            match toks.get(idx) {
+                Some(Tok::Word(ver)) if !ver.is_empty() => {
+                    idx += 1;
+                    Some((op, (*ver).to_string()))
+                }
+                _ => {
+                    return Err(NativeError::new(
+                        "E_NATIVE_PKG_CONFIG",
+                        format!("pkg-config `{owner}` {field}: missing version after `{name} {op_str}`"),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        out.push(PcReq {
+            name: name.to_string(),
+            constraint,
+        });
+    }
+    Ok(out)
 }
 
 fn find_pc_file(name: &str, extra_dir: Option<&Path>, dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -360,21 +559,21 @@ fn find_pc_file(name: &str, extra_dir: Option<&Path>, dirs: &[PathBuf]) -> Optio
     None
 }
 
-fn resolve_pc_recursive(
+struct ParsedPc {
+    version: Option<String>,
+    parent_dir: Option<PathBuf>,
+    flags: PkgConfigFlags,
+    requires: Vec<PcReq>,
+    requires_private: Vec<PcReq>,
+}
+
+fn load_and_parse_pc(
     name: &str,
     extra_dir: Option<&Path>,
     dirs: &[PathBuf],
-    visited: &mut BTreeSet<String>,
-    depth: usize,
-) -> Result<PkgConfigFlags, NativeError> {
+) -> Result<ParsedPc, NativeError> {
     if !crate::pkg::manifest::valid_native_lib_name(name) {
         return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{name}` is not a plain pkg-config package name")));
-    }
-    if depth > 16 {
-        return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config `{name}` exceeded maximum Requires recursion depth")));
-    }
-    if !visited.insert(name.to_string()) {
-        return Ok(PkgConfigFlags::default());
     }
     let Some(pc_path) = find_pc_file(name, extra_dir, dirs) else {
         return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config file `{name}.pc` not found in safe system/Homebrew directories")));
@@ -389,9 +588,11 @@ fn resolve_pc_recursive(
     if let Some(ref p) = parent_canon {
         vars.insert("pcfiledir".to_string(), p.display().to_string());
     }
+    let mut version: Option<String> = None;
     let mut cflags_parts: Vec<String> = Vec::new();
     let mut libs_parts: Vec<String> = Vec::new();
-    let mut requires: Vec<String> = Vec::new();
+    let mut requires: Vec<PcReq> = Vec::new();
+    let mut requires_private: Vec<PcReq> = Vec::new();
     for raw_line in text.lines() {
         let line = match raw_line.find('#') {
             Some(pos) => &raw_line[..pos],
@@ -419,7 +620,11 @@ fn resolve_pc_recursive(
         } else if let Some(c) = col_pos {
             let k = line[..c].trim();
             let v = expand_pc_vars(line[c + 1..].trim(), &vars);
-            if k.eq_ignore_ascii_case("Cflags") {
+            if k.eq_ignore_ascii_case("Version") {
+                if !v.is_empty() {
+                    version = Some(v);
+                }
+            } else if k.eq_ignore_ascii_case("Cflags") {
                 if !v.is_empty() {
                     cflags_parts.push(v);
                 }
@@ -428,24 +633,137 @@ fn resolve_pc_recursive(
                     libs_parts.push(v);
                 }
             } else if k.eq_ignore_ascii_case("Requires") {
-                requires.extend(parse_pc_requires(&v));
+                requires.extend(parse_pc_requires(name, "Requires", &v)?);
+            } else if k.eq_ignore_ascii_case("Requires.private") {
+                requires_private.extend(parse_pc_requires(name, "Requires.private", &v)?);
             }
         }
     }
     let combined = normalize_flag_tokens(&format!("{} {}", cflags_parts.join(" "), libs_parts.join(" ")));
-    let mut flags = parse_pkg_config_output(name, &combined)?;
-    for req in requires {
-        let sub = resolve_pc_recursive(&req, parent_canon.as_deref(), dirs, visited, depth + 1)?;
-        flags.merge(sub);
+    let flags = parse_pkg_config_output(name, &combined)?;
+    Ok(ParsedPc {
+        version,
+        parent_dir: parent_canon,
+        flags,
+        requires,
+        requires_private,
+    })
+}
+
+fn merge_cflags_only(dst: &mut PkgConfigFlags, src: &PkgConfigFlags) {
+    for p in &src.include_dirs {
+        if !dst.include_dirs.contains(p) {
+            dst.include_dirs.push(p.clone());
+        }
     }
-    Ok(flags)
+    for d in &src.defines {
+        if !dst.defines.contains(d) {
+            dst.defines.push(d.clone());
+        }
+    }
+}
+
+fn check_pc_constraint(
+    owner: &str,
+    req: &PcReq,
+    actual_version: Option<&str>,
+) -> Result<(), NativeError> {
+    let Some((op, ref wanted)) = req.constraint else {
+        return Ok(());
+    };
+    let Some(actual) = actual_version else {
+        return Err(NativeError::new(
+            "E_NATIVE_PKG_CONFIG",
+            format!("pkg-config `{owner}` requires `{} {} {}`, but `{}.pc` has no Version field", req.name, op.as_str(), wanted, req.name),
+        ));
+    };
+    let ord = compare_pc_versions(actual, wanted);
+    if !op.matches(ord) {
+        return Err(NativeError::new(
+            "E_NATIVE_PKG_CONFIG",
+            format!("pkg-config `{owner}` requires `{} {} {}`, but found version `{actual}`", req.name, op.as_str(), wanted),
+        ));
+    }
+    Ok(())
+}
+
+struct PcResolveState {
+    parsed: BTreeMap<String, ParsedPc>,
+    visited_full: BTreeSet<String>,
+    visited_cflags: BTreeSet<String>,
+    in_stack: BTreeSet<String>,
+}
+
+fn resolve_pc_recursive(
+    name: &str,
+    include_libs: bool,
+    extra_dir: Option<&Path>,
+    dirs: &[PathBuf],
+    state: &mut PcResolveState,
+    depth: usize,
+) -> Result<PkgConfigFlags, NativeError> {
+    if !crate::pkg::manifest::valid_native_lib_name(name) {
+        return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{name}` is not a plain pkg-config package name")));
+    }
+    if depth > 16 {
+        return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config `{name}` exceeded maximum Requires recursion depth")));
+    }
+    if !state.parsed.contains_key(name) {
+        let p = load_and_parse_pc(name, extra_dir, dirs)?;
+        state.parsed.insert(name.to_string(), p);
+    }
+    let already = if include_libs {
+        !state.visited_full.insert(name.to_string())
+    } else {
+        state.visited_full.contains(name) || !state.visited_cflags.insert(name.to_string())
+    };
+    if already || !state.in_stack.insert(name.to_string()) {
+        return Ok(PkgConfigFlags::default());
+    }
+
+    let (own_flags, parent_dir, requires, requires_private) = {
+        let p = state.parsed.get(name).unwrap();
+        (p.flags.clone(), p.parent_dir.clone(), p.requires.clone(), p.requires_private.clone())
+    };
+
+    let mut out = PkgConfigFlags::default();
+    if include_libs {
+        out.merge(own_flags);
+    } else {
+        merge_cflags_only(&mut out, &own_flags);
+    }
+
+    for req in &requires {
+        let sub = resolve_pc_recursive(&req.name, include_libs, parent_dir.as_deref(), dirs, state, depth + 1)?;
+        let actual_ver = state.parsed.get(&req.name).and_then(|p| p.version.as_deref());
+        check_pc_constraint(name, req, actual_ver)?;
+        if include_libs {
+            out.merge(sub);
+        } else {
+            merge_cflags_only(&mut out, &sub);
+        }
+    }
+    for req in &requires_private {
+        let sub = resolve_pc_recursive(&req.name, false, parent_dir.as_deref(), dirs, state, depth + 1)?;
+        let actual_ver = state.parsed.get(&req.name).and_then(|p| p.version.as_deref());
+        check_pc_constraint(name, req, actual_ver)?;
+        merge_cflags_only(&mut out, &sub);
+    }
+
+    state.in_stack.remove(name);
+    Ok(out)
 }
 
 /// Built-in safe `.pc` reader over explicit search directories (zero shell,
 /// passes all extracted flags through [`parse_pkg_config_output`]).
 pub fn resolve_pkg_config_from_pc_dirs(name: &str, dirs: &[PathBuf]) -> Result<PkgConfigFlags, NativeError> {
-    let mut visited = BTreeSet::new();
-    resolve_pc_recursive(name, None, dirs, &mut visited, 0)
+    let mut state = PcResolveState {
+        parsed: BTreeMap::new(),
+        visited_full: BTreeSet::new(),
+        visited_cflags: BTreeSet::new(),
+        in_stack: BTreeSet::new(),
+    };
+    resolve_pc_recursive(name, true, None, dirs, &mut state, 0)
 }
 
 /// Built-in safe `.pc` fallback over the fixed Homebrew/system pkgconfig

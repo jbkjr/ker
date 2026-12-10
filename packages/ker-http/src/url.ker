@@ -168,22 +168,92 @@ total fn is_hex_lower(b: Int) -> Bool {
   (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
 }
 
+total fn count_ipv6_side(side: Array[Int], allow_ipv4_tail: Bool) -> Option[Int] {
+  if len(side) == 0 {
+    Some(0)
+  } else if byte_at(side, 0) == 58 or byte_at(side, len(side) - 1) == 58 {
+    None
+  } else {
+    var groups = 0
+    var start = 0
+    var ok = true
+    for i in range(0, len(side) + 1) {
+      let at_end = i == len(side)
+      if at_end or byte_at(side, i) == 58 {
+        let chunk = slice_bytes(side, start, i)
+        if len(chunk) == 0 {
+          ok = false
+          break
+        }
+        var has_dot = false
+        for j in range(0, len(chunk)) {
+          if chunk[j] == 46 {
+            has_dot = true
+            break
+          }
+        }
+        if has_dot {
+          if at_end and allow_ipv4_tail and is_valid_ipv4(chunk) {
+            groups += 2
+          } else {
+            ok = false
+            break
+          }
+        } else if len(chunk) > 4 {
+          ok = false
+          break
+        } else {
+          var hex_ok = true
+          for j in range(0, len(chunk)) {
+            if not is_hex_lower(chunk[j]) {
+              hex_ok = false
+              break
+            }
+          }
+          if not hex_ok {
+            ok = false
+            break
+          }
+          groups += 1
+        }
+        start = i + 1
+      }
+    }
+    if ok { Some(groups) } else { None }
+  }
+}
+
 total fn is_valid_ipv6_inner(bs: Array[Int]) -> Bool {
   if len(bs) < 2 or len(bs) > 45 {
     false
   } else {
-    var has_colon = false
-    var ok = true
-    for i in range(0, len(bs)) {
-      let b = bs[i]
-      if b == 58 {
-        has_colon = true
-      } else if not is_hex_lower(b) and b != 46 {
-        ok = false
-        break
+    var dc_pos = -1
+    var dc_count = 0
+    var triple = false
+    for i in range(0, len(bs) - 1) {
+      if byte_at(bs, i) == 58 and byte_at(bs, i + 1) == 58 {
+        if i + 2 < len(bs) and byte_at(bs, i + 2) == 58 {
+          triple = true
+          break
+        }
+        if dc_pos < 0 {
+          dc_pos = i
+        }
+        dc_count += 1
       }
     }
-    ok and has_colon
+    if triple or dc_count > 1 {
+      false
+    } else if dc_pos < 0 {
+      count_ipv6_side(bs, true) == Some(8)
+    } else {
+      let left = slice_bytes(bs, 0, dc_pos)
+      let right = slice_bytes(bs, dc_pos + 2, len(bs))
+      match (count_ipv6_side(left, false), count_ipv6_side(right, true)) {
+        (Some(l), Some(r)) => l + r < 8,
+        _ => false,
+      }
+    }
   }
 }
 
@@ -468,7 +538,83 @@ total fn base_path_only(path_and_query: String) -> String {
   }
 }
 
-/// Resolve an HTTP `Location` header relative to `base`.
+total fn pop_str(xs: Array[String]) -> Array[String] {
+  var out: Array[String] = []
+  if len(xs) > 1 {
+    for i in range(0, len(xs) - 1) {
+      out = push(out, xs[i])
+    }
+  }
+  out
+}
+
+total fn split_path_query(raw: String) -> (String, String) {
+  let bs = bytes::to_array(bytes::from_string(raw))
+  var q_pos = len(bs)
+  for i in range(0, len(bs)) {
+    if bs[i] == 63 {
+      q_pos = i
+      break
+    }
+  }
+  let p = match bytes_arr_to_string(slice_bytes(bs, 0, q_pos)) {
+    Some(s) => s,
+    None => "",
+  }
+  let q = if q_pos < len(bs) {
+    match bytes_arr_to_string(slice_bytes(bs, q_pos, len(bs))) {
+      Some(s) => s,
+      None => "",
+    }
+  } else {
+    ""
+  }
+  (p, q)
+}
+
+total fn remove_dot_segments(path: String) -> String {
+  let bs = bytes::to_array(bytes::from_string(path))
+  if len(bs) == 0 {
+    "/"
+  } else {
+    let start0 = if byte_at(bs, 0) == 47 { 1 } else { 0 }
+    var segs: Array[String] = []
+    var seg_start = start0
+    var trailing_slash = false
+    for i in range(start0, len(bs) + 1) {
+      let at_end = i == len(bs)
+      if at_end or byte_at(bs, i) == 47 {
+        let seg = match bytes_arr_to_string(slice_bytes(bs, seg_start, i)) {
+          Some(s) => s,
+          None => "",
+        }
+        if seg == "." {
+          trailing_slash = at_end
+        } else if seg == ".." {
+          segs = pop_str(segs)
+          trailing_slash = at_end
+        } else if seg == "" and at_end {
+          trailing_slash = true
+        } else {
+          segs = push(segs, seg)
+          trailing_slash = false
+        }
+        seg_start = i + 1
+      }
+    }
+    if len(segs) == 0 {
+      "/"
+    } else {
+      var out = ""
+      for s in segs {
+        out = "{out}/{s}"
+      }
+      if trailing_slash { "{out}/" } else { out }
+    }
+  }
+}
+
+/// Resolve an HTTP `Location` header relative to `base` per RFC 3986 §5.2.2.
 pub total fn resolve_redirect(base: Url, location: String) -> Result[Url, String] {
   let bs = bytes::to_array(bytes::from_string(location))
   match check_raw_url_bytes(bs) {
@@ -478,17 +624,21 @@ pub total fn resolve_redirect(base: Url, location: String) -> Result[Url, String
         parse_url(location)
       } else if str::starts_with(location, "//") {
         parse_url("{base.scheme}:{location}")
-      } else if str::starts_with(location, "/") {
-        let target = strip_fragment(location)
-        Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: if target == "" { "/" } else { target } })
+      } else if str::starts_with(location, "#") {
+        Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: base.path_and_query })
       } else if str::starts_with(location, "?") {
         let q = strip_fragment(location)
         let p = base_path_only(base.path_and_query)
         Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: "{p}{q}" })
+      } else if str::starts_with(location, "/") {
+        let (raw_path, q) = split_path_query(strip_fragment(location))
+        let norm = remove_dot_segments(raw_path)
+        Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: "{norm}{q}" })
       } else {
-        let rel = strip_fragment(location)
+        let (rel_path, q) = split_path_query(strip_fragment(location))
         let dir = base_dir_prefix(base.path_and_query)
-        Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: "{dir}{rel}" })
+        let norm = remove_dot_segments("{dir}{rel_path}")
+        Ok(Url { scheme: base.scheme, host: base.host, port: base.port, path_and_query: "{norm}{q}" })
       }
     }
   }
@@ -528,8 +678,37 @@ test "url host_header, same_origin and redirect resolution" {
   assert resolve_redirect(a, "/next?k=2#h") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/next?k=2" })
   assert resolve_redirect(a, "rel.txt") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/rel.txt" })
   assert resolve_redirect(a, "//other.test:9000/p") == Ok(Url { scheme: "https", host: "other.test", port: 9000, path_and_query: "/p" })
+  // A4: RFC 3986 §5.2.2 fragment-only, query-only, and dot-segment normalization
+  assert resolve_redirect(a, "#top") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/b?x=1" })
+  assert resolve_redirect(a, "?q=2") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/b?q=2" })
+  assert resolve_redirect(a, "?q=2#frag") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/b?q=2" })
+  assert resolve_redirect(a, "../c") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/c" })
+  assert resolve_redirect(a, "../c?y=2#f") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/c?y=2" })
+  assert resolve_redirect(a, "./d") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/d" })
+  assert resolve_redirect(a, "..") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/" })
+  assert resolve_redirect(a, ".") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/a/" })
+  assert resolve_redirect(a, "../../../c") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/c" })
+  assert resolve_redirect(a, "/x/y/../z?k=1#h") == Ok(Url { scheme: "https", host: "example.com", port: 443, path_and_query: "/x/z?k=1" })
   match resolve_redirect(a, "javascript:alert(1)") {
     Err(_) => assert true,
     Ok(_) => assert false,
+  }
+}
+
+test "url enforces strict RFC 3986 IPv6 literals" {
+  // Valid IPv6 forms
+  assert parse_url("http://[::1]/") == Ok(Url { scheme: "http", host: "::1", port: 80, path_and_query: "/" })
+  assert parse_url("https://[2001:db8::1]:8443/p") == Ok(Url { scheme: "https", host: "2001:db8::1", port: 8443, path_and_query: "/p" })
+  assert parse_url("http://[::ffff:127.0.0.1]/") == Ok(Url { scheme: "http", host: "::ffff:127.0.0.1", port: 80, path_and_query: "/" })
+  assert parse_url("http://[1:2:3:4:5:6:7:8]/") == Ok(Url { scheme: "http", host: "1:2:3:4:5:6:7:8", port: 80, path_and_query: "/" })
+  assert parse_url("http://[1:2:3:4:5:6:127.0.0.1]/") == Ok(Url { scheme: "http", host: "1:2:3:4:5:6:127.0.0.1", port: 80, path_and_query: "/" })
+  assert parse_url("http://[::]/") == Ok(Url { scheme: "http", host: "::", port: 80, path_and_query: "/" })
+  // Invalid IPv6 forms
+  let bad_v6 = ["http://[1:2]/", "http://[1::2::3]/", "http://[:::1]/", "http://[1:::]/", "http://[:1:2:3:4:5:6:7:8]/", "http://[1:2:3:4:5:6:7:8:9]/", "http://[1:2:3:4:5:6:7::8]/", "http://[12345::1]/", "http://[127.0.0.1::1]/", "http://[::127.0.0.1:1]/", "http://[::ffff:127.0.0.01]/", "http://[::g]/", "http://[1:2:3:4:5:6::127.0.0.1]/"]
+  for u in bad_v6 {
+    match parse_url(u) {
+      Err(_) => assert true,
+      Ok(_) => assert false,
+    }
   }
 }

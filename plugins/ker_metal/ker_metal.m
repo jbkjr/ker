@@ -2164,7 +2164,47 @@ static void km_dlpack_deleter(DLManagedTensorVersioned *self) {
     free(e);
 }
 
-static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+static int km_dlpack_cpu_validate_bounds(const DLTensor *dl, uint64_t numel, uint64_t nbytes,
+                                         size_t esz, uint64_t backing_bytes) {
+    if (nbytes > (uint64_t)SIZE_MAX) return 0;
+    if (dl->strides) {
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            if (dl->strides[i] < 0) return 0;
+        }
+    }
+    if (numel == 0u) {
+        if (!dl->data && dl->byte_offset != 0u) return 0;
+        return dl->byte_offset <= backing_bytes;
+    }
+    if (!dl->data) return 0;
+    uint64_t max_extent = nbytes;
+    if (dl->strides) {
+        uint64_t max_elem = 0u;
+        for (int32_t i = 0; i < dl->ndim; i++) {
+            uint64_t span = (uint64_t)(dl->shape[i] - 1);
+            uint64_t st = (uint64_t)dl->strides[i];
+            if (span > 0u && st > UINT64_MAX / span) return 0;
+            uint64_t term = span * st;
+            if (term > UINT64_MAX - max_elem) return 0;
+            max_elem += term;
+        }
+        if (max_elem == UINT64_MAX) return 0;
+        uint64_t end_elems = max_elem + 1u;
+        if (end_elems > UINT64_MAX / (uint64_t)esz) return 0;
+        max_extent = end_elems * (uint64_t)esz;
+    }
+    if (dl->byte_offset > backing_bytes || max_extent > backing_bytes - dl->byte_offset) {
+        return 0;
+    }
+    if (dl->byte_offset > (uint64_t)SIZE_MAX || max_extent > (uint64_t)SIZE_MAX - dl->byte_offset) {
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t km_dlpack_import_copy_impl(KaDevice *dev, DLManagedTensorVersioned *src,
+                                          int has_backing_bytes, uint64_t backing_bytes,
+                                          KaBuffer **out_buf) {
     KmDevice *d = (KmDevice *)dev;
     if (!d || !src || !out_buf) { km_consume_dlpack_once(src); return KA_E_PROTOCOL; }
     if (src->version.major != DLPACK_MAJOR_VERSION) { km_consume_dlpack_once(src); return KA_E_ABI; }
@@ -2194,28 +2234,31 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     if (!khlo_type_numel(&kt, &numel) || !khlo_type_nbytes(&kt, &nbytes)) {
         km_consume_dlpack_once(src); return KA_E_SHAPE;
     }
-    if (nbytes > 0u && !dl->data) { km_consume_dlpack_once(src); return KA_E_SHAPE; }
 
     if (dl->device.device_type == kDLCPU) {
         if (dl->device.device_id != 0) { km_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
+        if (!has_backing_bytes) { km_consume_dlpack_once(src); return KA_E_PROTOCOL; }
         size_t esz = khlo_dtype_size(dtype);
+        if (!km_dlpack_cpu_validate_bounds(dl, numel, nbytes, esz, backing_bytes)) {
+            km_consume_dlpack_once(src); return KA_E_SHAPE;
+        }
         uint8_t *flat = (nbytes > 0u) ? (uint8_t *)malloc((size_t)nbytes) : NULL;
         if (nbytes > 0u && !flat) { km_consume_dlpack_once(src); return KA_E_OOM; }
         if (nbytes > 0u) {
-            const uint8_t *base = (const uint8_t *)dl->data + dl->byte_offset;
+            const uint8_t *base = (const uint8_t *)dl->data + (size_t)dl->byte_offset;
             if (!dl->strides) {
                 memcpy(flat, base, (size_t)nbytes);
             } else {
                 for (uint64_t i = 0; i < numel; i++) {
                     uint64_t tmp = i;
-                    int64_t elem_off = 0;
+                    uint64_t elem_off = 0u;
                     for (uint32_t r = kt.rank; r > 0u; r--) {
                         uint64_t dim = (uint64_t)kt.dims[r - 1u];
                         uint64_t c = dim ? (tmp % dim) : 0u;
                         tmp = dim ? (tmp / dim) : 0u;
-                        elem_off += (int64_t)c * dl->strides[r - 1u];
+                        elem_off += c * (uint64_t)dl->strides[r - 1u];
                     }
-                    memcpy(flat + i * esz, base + elem_off * (int64_t)esz, esz);
+                    memcpy(flat + (size_t)(i * (uint64_t)esz), base + (size_t)(elem_off * (uint64_t)esz), esz);
                 }
             }
         }
@@ -2228,19 +2271,27 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     if (dl->device.device_type == kDLMetal) {
         if (dl->device.device_id != 0) { km_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
         @autoreleasepool {
-            /* Validate C-contiguous strides for GPU-to-GPU blit */
+            /* Validate non-negative C-contiguous strides for GPU-to-GPU blit */
             if (dl->strides && dl->ndim > 0) {
-                int64_t want = 1;
-                for (int32_t r = dl->ndim - 1; r >= 0; r--) {
-                    if (dl->shape[r] > 1 && dl->strides[r] != want) {
+                for (int32_t r = 0; r < dl->ndim; r++) {
+                    if (dl->strides[r] < 0) {
                         km_consume_dlpack_once(src);
                         return KA_E_SHAPE;
                     }
-                    if (dl->shape[r] > 0 && want > INT64_MAX / dl->shape[r]) {
-                        km_consume_dlpack_once(src);
-                        return KA_E_SHAPE;
+                }
+                if (numel > 0u) {
+                    int64_t want = 1;
+                    for (int32_t r = dl->ndim - 1; r >= 0; r--) {
+                        if (dl->shape[r] > 1 && dl->strides[r] != want) {
+                            km_consume_dlpack_once(src);
+                            return KA_E_SHAPE;
+                        }
+                        if (dl->shape[r] > 0 && want > INT64_MAX / dl->shape[r]) {
+                            km_consume_dlpack_once(src);
+                            return KA_E_SHAPE;
+                        }
+                        want *= dl->shape[r];
                     }
-                    want *= dl->shape[r];
                 }
             }
             id<MTLDevice> mtl_dev = (__bridge id<MTLDevice>)d->mtl_dev_retained;
@@ -2249,8 +2300,19 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
                 km_consume_dlpack_once(src);
                 return KA_E_UNAVAILABLE;
             }
-            if ((nbytes > 0u && !src_mb) ||
-                (src_mb && (dl->byte_offset > [src_mb length] || nbytes > [src_mb length] - dl->byte_offset))) {
+            if ((nbytes > 0u && !src_mb) || (!src_mb && dl->byte_offset != 0u)) {
+                km_consume_dlpack_once(src);
+                return KA_E_SHAPE;
+            }
+            if (src_mb) {
+                uint64_t mtl_len = (uint64_t)[src_mb length];
+                if (dl->byte_offset > mtl_len || nbytes > mtl_len - dl->byte_offset) {
+                    km_consume_dlpack_once(src);
+                    return KA_E_SHAPE;
+                }
+            }
+            if (has_backing_bytes &&
+                (dl->byte_offset > backing_bytes || nbytes > backing_bytes - dl->byte_offset)) {
                 km_consume_dlpack_once(src);
                 return KA_E_SHAPE;
             }
@@ -2310,6 +2372,15 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
 
     km_consume_dlpack_once(src);
     return KA_E_UNAVAILABLE;
+}
+
+static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf) {
+    return km_dlpack_import_copy_impl(dev, src, 0, 0u, out_buf);
+}
+
+static int32_t km_dlpack_import_copy_bounded(KaDevice *dev, DLManagedTensorVersioned *src,
+                                             uint64_t backing_bytes, KaBuffer **out_buf) {
+    return km_dlpack_import_copy_impl(dev, src, 1, backing_bytes, out_buf);
 }
 
 static int32_t km_dlpack_export(KaDevice *dev, KaBuffer *buf, int force_copy,
@@ -2404,7 +2475,8 @@ int32_t ker_accel_v1_entry(uint32_t requested_major, uint32_t out_size, KerAccel
     out->execute            = km_execute;
     out->fence_wait         = km_fence_wait;
     out->fence_release      = km_fence_release;
-    out->dlpack_import_copy = km_dlpack_import_copy;
-    out->dlpack_export      = km_dlpack_export;
+    out->dlpack_import_copy         = km_dlpack_import_copy;
+    out->dlpack_export              = km_dlpack_export;
+    out->dlpack_import_copy_bounded = km_dlpack_import_copy_bounded;
     return KA_OK;
 }

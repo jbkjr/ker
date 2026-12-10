@@ -406,6 +406,12 @@ static int32_t mock_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *
     return KA_E_UNAVAILABLE;
 }
 
+static int32_t mock_dlpack_import_copy_bounded(KaDevice *dev, DLManagedTensorVersioned *src,
+                                               uint64_t backing_bytes, KaBuffer **out_buf) {
+    (void)backing_bytes;
+    return mock_dlpack_import_copy(dev, src, out_buf);
+}
+
 static int32_t mock_dlpack_export(KaDevice *dev, KaBuffer *buf, int force_copy,
                                   DLManagedTensorVersioned **out_dlm) {
     (void)dev; (void)buf; (void)force_copy; (void)out_dlm;
@@ -437,7 +443,8 @@ int32_t ker_accel_v1_entry(uint32_t requested_major, uint32_t out_size, KerAccel
     out->execute            = mock_execute;
     out->fence_wait         = mock_fence_wait;
     out->fence_release      = mock_fence_release;
-    out->dlpack_import_copy = mock_dlpack_import_copy;
-    out->dlpack_export      = mock_dlpack_export;
+    out->dlpack_import_copy         = mock_dlpack_import_copy;
+    out->dlpack_export              = mock_dlpack_export;
+    out->dlpack_import_copy_bounded = mock_dlpack_import_copy_bounded;
     return KA_OK;
 }

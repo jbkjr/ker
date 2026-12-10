@@ -895,8 +895,8 @@ KtStorage *kt_caps_dyn_view(KtCtx *ctx, const KtStorage *table);
 KtStorage *kt_caps_check_dial(KtCtx *ctx, const KtStorage *spec, const KtStorage *host);
 /* v1.2 `net_dial` (rt_net.c; net_dial_addrs in src/host.rs): validate the
  * host (IP literal or lowercase LDH name), check the pending scope chain
- * before any DNS query, resolve once (KER_TEST_RESOLVE replaces the
- * resolver for tests), classify every address (public_only refuses any
+ * before any DNS query, resolve once via getaddrinfo (test-only hooks are
+ * compiled in solely under -DKER_TEST_NET_HOOKS), classify every address (public_only refuses any
  * non-public one before connecting; a scoped dial needs a non-public one
  * granted literally) and connect to the approved addresses only. Returns
  * KT_IO_OK with *out_fd, or a KT_IO_* status with a message in msg. */

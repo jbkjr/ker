@@ -112,10 +112,17 @@ void kt_device_ctx_stats(const KtCtx *c, KaStats *out_stats);
 /* Boundary abort drain hook called by kt_ctx_run / kt_ctx_free after longjmp/trap. */
 void kt_device_ctx_drain_aborted(KtCtx *c);
 
-/* DLPack v1.0 device interop (import always copies; export copies if force_copy!=0 else pinned READ_ONLY). */
+/* DLPack v1.0 device interop (import always copies; export copies if force_copy!=0 else pinned READ_ONLY).
+ * kt_device_dlpack_import_copy accepts OS-bounded device tensors (e.g. kDLMetal) directly and refuses
+ * raw unbounded kDLCPU tensors; use kt_device_dlpack_import_copy_bounded with a verified backing byte
+ * extent for kDLCPU tensors. */
 int32_t kt_device_dlpack_import_copy(KtCtx *c, KtDeviceSession *dev,
                                      DLManagedTensorVersioned *src,
                                      KtDeviceTensor **out_dt, KtHeader **out_err_msg);
+int32_t kt_device_dlpack_import_copy_bounded(KtCtx *c, KtDeviceSession *dev,
+                                             DLManagedTensorVersioned *src,
+                                             uint64_t backing_bytes,
+                                             KtDeviceTensor **out_dt, KtHeader **out_err_msg);
 int32_t kt_device_dlpack_export(KtCtx *c, KtDeviceSession *dev, const KtDeviceTensor *dt,
                                 int force_copy, DLManagedTensorVersioned **out_dlm,
                                 KtHeader **out_err_msg);
@@ -131,7 +138,7 @@ int kt_device_session_valid(const KtCtx *c, const KtDeviceSession *dev);
 int kt_device_tensor_valid(const KtCtx *c, const KtDeviceTensor *dt);
 int kt_device_tensor_valid_for(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt);
 const char *kt_device_caps_cstr(const KtCtx *c, const KtDeviceSession *dev);
-int32_t kt_device_dlpack_device(const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id);
+int32_t kt_device_dlpack_device(const KtCtx *c, const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id);
 int32_t kt_device_compile_cached(KtCtx *c, KtDeviceSession *dev, const KtKernelSpec *spec,
                                  KtDeviceProgram **out_prog, KtHeader **out_err_msg);
 int32_t kt_device_tensor_meta(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt,

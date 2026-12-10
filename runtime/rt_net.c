@@ -560,8 +560,8 @@ int kt_conn_write_async(KtAsyncTask *t, KtConn *k, const void *buf, size_t n, si
  *      a last label that is not all digits: `0x7f.1`, `2130706433`);
  *   2. the scope chain's `net_hosts` are checked before any DNS query
  *      (`*.suffix` matches proper subdomains only);
- *   3. the name is resolved once (KER_TEST_RESOLVE: a deterministic test
- *      resolver; KER_TEST_RESOLVE_LOG: a file each query is appended to);
+ *   3. the name is resolved once via getaddrinfo (test-only hooks are
+ *      compiled in solely under -DKER_TEST_NET_HOOKS, never in release);
  *   4. every address is classified, unwrapping ::ffff:0:0/96 and
  *      64:ff9b::/96; with public_only a non-public one refuses the whole
  *      dial (no connect), and a scoped dial needs a non-public one granted
@@ -650,18 +650,30 @@ static int dial_embedded_v4(const uint8_t a[16], uint8_t out[4]) {
 
 static int dial_public(int family, const uint8_t a[16]) {
     if (family == 4) {
-        uint8_t o0 = a[0], o1 = a[1];
-        return !(o0 == 0 || o0 == 10 || (o0 == 100 && (o1 & 0xc0) == 64) || o0 == 127 || (o0 == 169 && o1 == 254)
-                 || (o0 == 172 && (o1 & 0xf0) == 16) || (o0 == 192 && o1 == 168) || o0 >= 224);
+        uint8_t o0 = a[0], o1 = a[1], o2 = a[2];
+        return !(o0 == 0 || o0 == 10 || (o0 == 100 && (o1 & 0xc0) == 64) || o0 == 127
+                 || (o0 == 169 && o1 == 254)
+                 || (o0 == 172 && (o1 & 0xf0) == 16)
+                 || (o0 == 192 && o1 == 0 && o2 == 0)    /* 192.0.0.0/24 IETF protocol */
+                 || (o0 == 192 && o1 == 0 && o2 == 2)    /* 192.0.2.0/24 TEST-NET-1 */
+                 || (o0 == 192 && o1 == 168)
+                 || (o0 == 198 && (o1 & 0xfe) == 18)     /* 198.18.0.0/15 benchmarking */
+                 || (o0 == 198 && o1 == 51 && o2 == 100) /* 198.51.100.0/24 TEST-NET-2 */
+                 || (o0 == 203 && o1 == 0 && o2 == 113)  /* 203.0.113.0/24 TEST-NET-3 */
+                 || o0 >= 224);
     }
     uint8_t v4[16] = {0};
     if (dial_embedded_v4(a, v4)) return dial_public(4, v4);
-    static const uint8_t zero[16] = {0};
-    static const uint8_t one[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-    if (!memcmp(a, zero, 16) || !memcmp(a, one, 16)) return 0;
+    static const uint8_t zero12[12] = {0};
+    if (!memcmp(a, zero12, 12)) return 0;                 /* ::/96 (incl. ::, ::1, ::a.b.c.d) */
     if ((a[0] & 0xfe) == 0xfc) return 0;                  /* fc00::/7 */
     if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return 0;  /* fe80::/10 */
     if (a[0] == 0xff) return 0;                           /* ff00::/8 */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0d && a[3] == 0xb8) return 0; /* 2001:db8::/32 doc */
+    if (a[0] == 0x20 && a[1] == 0x02) return 0;                                 /* 2002::/16 6to4 */
+    if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x00 && a[3] == 0x00) return 0; /* 2001:0000::/32 Teredo */
+    if (a[0] == 0x00 && a[1] == 0x64 && a[2] == 0xff && a[3] == 0x9b &&
+        a[4] == 0x00 && a[5] == 0x01) return 0;                                 /* 64:ff9b:1::/48 */
     return 1;
 }
 
@@ -833,7 +845,9 @@ KtStorage *kt_caps_check_dial(KtCtx *c, const KtStorage *spec, const KtStorage *
     return kt_str_new(c, h, hl);
 }
 
-/* KER_TEST_RESOLVE: "name=ip|ip;name=ip" (names it does not list fail). */
+#ifdef KER_TEST_NET_HOOKS
+/* Test-only resolver hook (never compiled into libkerrt.a or user binaries):
+ * KER_TEST_RESOLVE: "name=ip|ip;name=ip" (names it does not list fail). */
 static int dial_test_resolve(const char *map, const char *name, size_t nl, uint16_t port, struct sockaddr_storage *out, socklen_t *lens, size_t max, size_t *count) {
     const char *s = map;
     while (*s) {
@@ -860,10 +874,27 @@ static int dial_test_resolve(const char *map, const char *name, size_t nl, uint1
     }
     return 0;
 }
+#endif
 
 static void dial_ntop(const struct sockaddr_storage *ss, char *buf, size_t n) {
-    if (ss->ss_family == AF_INET) inet_ntop(AF_INET, &((const struct sockaddr_in *)(const void *)ss)->sin_addr, buf, (socklen_t)n);
-    else inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)(const void *)ss)->sin6_addr, buf, (socklen_t)n);
+    if (ss->ss_family == AF_INET) {
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)(const void *)ss)->sin_addr, buf, (socklen_t)n);
+    } else {
+        const uint8_t *a = (const uint8_t *)&((const struct sockaddr_in6 *)(const void *)ss)->sin6_addr;
+        /* RFC 5952 §5: only IPv4-mapped ::ffff:0:0/96 uses dotted-quad notation.
+         * BSD/macOS inet_ntop renders deprecated IPv4-compatible ::/96 as ::a.b.c.d,
+         * whereas Rust IpAddr::Display follows RFC 5952 hex form (::x:y). */
+        int zero12 = 1;
+        for (int i = 0; i < 12; i++) if (a[i] != 0) zero12 = 0;
+        if (zero12 && !(a[12] == 0 && a[13] == 0 && a[14] == 0 && a[15] <= 1)) {
+            uint16_t hi = (uint16_t)(((unsigned)a[12] << 8) | a[13]);
+            uint16_t lo = (uint16_t)(((unsigned)a[14] << 8) | a[15]);
+            if (hi == 0) snprintf(buf, n, "::%x", (unsigned)lo);
+            else snprintf(buf, n, "::%x:%x", (unsigned)hi, (unsigned)lo);
+            return;
+        }
+        inet_ntop(AF_INET6, a, buf, (socklen_t)n);
+    }
 }
 
 #define KT_DIAL_MAX_ADDRS 32
@@ -922,16 +953,19 @@ int32_t kt_net_dial_connect(const KtStorage *host, int64_t port, int public_only
         char name[256];
         memcpy(name, h, hl);
         name[hl] = '\0';
+        int ok = 0;
+#ifdef KER_TEST_NET_HOOKS
         const char *log = getenv("KER_TEST_RESOLVE_LOG");
         if (log && *log) {
             FILE *lf = fopen(log, "a");
             if (lf) { fprintf(lf, "%s\n", name); fclose(lf); }
         }
         const char *map = getenv("KER_TEST_RESOLVE");
-        int ok = 0;
         if (map) {
             ok = dial_test_resolve(map, name, hl, (uint16_t)port, addrs, lens, KT_DIAL_MAX_ADDRS, &count);
-        } else {
+        } else
+#endif
+        {
             struct addrinfo hints, *res = NULL;
             memset(&hints, 0, sizeof hints);
             hints.ai_family = AF_UNSPEC;

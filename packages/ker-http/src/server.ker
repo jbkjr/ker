@@ -1,5 +1,5 @@
 /// Simple hardened HTTP/1.1 loopback server helper over Ker's `Net` effect.
-use ker_http::h1::{Response, ServerRequest, HttpError, ProtocolError, LimitExceeded, TransportError, FixedLength, Chunked, max_header_bytes, default_max_body, find_header_end, parse_request_head, decode_chunked_stream, serialize_response}
+use ker_http::h1::{Response, ServerRequest, HttpError, ProtocolError, LimitExceeded, TransportError, FixedLength, Chunked, max_header_bytes, default_max_body, find_header_end, parse_request_head, chunked_decoder_new, chunked_decoder_feed, chunked_decoder_done, chunked_decoder_body, serialize_response}
 
 total fn append_chunk(dst0: Array[Int], chunk: Bytes) -> Array[Int] {
   var dst = dst0
@@ -118,19 +118,18 @@ fn read_server_request(
               None => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: arr_to_bytes(slice_arr(body_buf, 0, cl)) }),
             }
           }
-          Chunked => {
-            var done: Option[Result[ServerRequest, HttpError]] = None
-            while done == None {
-              match decode_chunked_stream(body_buf, max_body) {
-                Err(e) => {
-                  done = Some(Err(e))
-                }
-                Ok(Some((body, _))) => {
-                  done = Some(Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body }))
-                }
-                Ok(None) => if len(body_buf) > max_body + 65536 {
-                  done = Some(Err(LimitExceeded("chunked request exceeded safety cap")))
+          Chunked => match chunked_decoder_new(max_body) {
+            Err(e) => Err(e),
+            Ok(dec0) => match chunked_decoder_feed(dec0, body_buf) {
+              Err(e) => Err(e),
+              Ok((dec1, _)) => {
+                var dec = dec1
+                var done: Option[Result[ServerRequest, HttpError]] = if chunked_decoder_done(dec) {
+                  Some(Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: chunked_decoder_body(dec) }))
                 } else {
+                  None
+                }
+                while done == None {
                   match net::read_bytes(conn, 16384) {
                     Err(e) => {
                       done = Some(Err(TransportError(io_error::message(e))))
@@ -138,17 +137,27 @@ fn read_server_request(
                     Ok(chunk) => if len(chunk) == 0 {
                       done = Some(Err(ProtocolError("truncated chunked request body")))
                     } else {
-                      body_buf = append_chunk(body_buf, chunk)
+                      match chunked_decoder_feed(dec, bytes::to_array(chunk)) {
+                        Err(e) => {
+                          done = Some(Err(e))
+                        }
+                        Ok((next_dec, _)) => {
+                          dec = next_dec
+                          if chunked_decoder_done(dec) {
+                            done = Some(Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: chunked_decoder_body(dec) }))
+                          }
+                        }
+                      }
                     },
                   }
-                },
+                }
+                match done {
+                  Some(r) => r,
+                  None => Err(ProtocolError("chunked request read failed")),
+                }
               }
-            }
-            match done {
-              Some(r) => r,
-              None => Err(ProtocolError("chunked request read failed")),
-            }
-          }
+            },
+          },
           _ => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: bytes::from_string("") }),
         }
       }

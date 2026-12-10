@@ -121,6 +121,8 @@ typedef struct {
     int32_t (*dlpack_import_copy)(KaDevice *dev, DLManagedTensorVersioned *src, KaBuffer **out_buf);
     int32_t (*dlpack_export)(KaDevice *dev, KaBuffer *buf, int force_copy,
                              DLManagedTensorVersioned **out_dlm);
+    int32_t (*dlpack_import_copy_bounded)(KaDevice *dev, DLManagedTensorVersioned *src,
+                                          uint64_t backing_bytes, KaBuffer **out_buf);
 } KerAccelV1;
 
 typedef int32_t (*KerAccelEntryFn)(uint32_t requested_major, uint32_t out_size, KerAccelV1 *out);

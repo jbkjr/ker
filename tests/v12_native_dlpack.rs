@@ -72,6 +72,7 @@ impl Drop for Temp {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -318,6 +319,62 @@ fn builtin_safe_pc_reader_fallback_expands_vars_and_rejects_injection() {
     assert_eq!(flags.libs, vec!["top", "dep"]);
     assert!(flags.include_dirs.iter().any(|p| p == &root.join("include")), "inc={:?}", flags.include_dirs);
     assert!(flags.lib_dirs.iter().any(|p| p == &root.join("lib")), "lib={:?}", flags.lib_dirs);
+
+    // A6: `.pc` Requires / Requires.private version predicates MUST be enforced!
+    t.write(
+        "prefix/lib/pkgconfig/need_v2.pc",
+        "prefix=${pcfiledir}/../..\nName: need_v2\nRequires: dep >= 2.0\nLibs: -L${prefix}/lib -lneed\n",
+    );
+    let err_v1 = resolve_pkg_config_from_pc_dirs("need_v2", &dirs).unwrap_err();
+    assert_eq!(err_v1.code, "E_NATIVE_PKG_CONFIG", "dep >= 2.0 must fail against Version: 1.0, got {err_v1:?}");
+    assert!(err_v1.message.contains("1.0") && err_v1.message.contains("2.0"), "clear version error: {err_v1:?}");
+
+    // Requires.private version predicate also enforced (and merges Cflags only, not Libs)
+    t.write(
+        "prefix/lib/pkgconfig/priv_need_v2.pc",
+        "prefix=${pcfiledir}/../..\nName: priv_need_v2\nRequires.private: dep >= 2.0\nLibs: -L${prefix}/lib -lpriv\n",
+    );
+    let err_priv = resolve_pkg_config_from_pc_dirs("priv_need_v2", &dirs).unwrap_err();
+    assert_eq!(err_priv.code, "E_NATIVE_PKG_CONFIG", "Requires.private dep >= 2.0 must fail against 1.0: {err_priv:?}");
+
+    // Unsupported version operator (`!=`) rejected cleanly
+    t.write(
+        "prefix/lib/pkgconfig/bad_op.pc",
+        "Name: bad_op\nRequires: dep != 1.0\nLibs: -lbadop\n",
+    );
+    let err_op = resolve_pkg_config_from_pc_dirs("bad_op", &dirs).unwrap_err();
+    assert_eq!(err_op.code, "E_NATIVE_PKG_CONFIG", "unsupported operator != must fail: {err_op:?}");
+
+    // Upgrading dep.pc to 2.0 and 2.1 satisfies `dep >= 2.0` (and Requires.private merges Cflags only)
+    for ver in ["2.0", "2.1"] {
+        let dep_v = format!(
+            "prefix={}\nexec_prefix=${{prefix}}\nlibdir=${{exec_prefix}}/lib\nincludedir=${{prefix}}/include\n\nName: dep\nVersion: {ver}\nLibs: -L${{libdir}} -ldep\nCflags: -I${{includedir}}\n",
+            root.display()
+        );
+        t.write("prefix/lib/pkgconfig/dep.pc", &dep_v);
+        let ok_flags = resolve_pkg_config_from_pc_dirs("need_v2", &dirs)
+            .unwrap_or_else(|e| panic!("dep >= 2.0 should succeed for Version: {ver}: {e:?}"));
+        assert_eq!(ok_flags.libs, vec!["need", "dep"]);
+        let ok_priv = resolve_pkg_config_from_pc_dirs("priv_need_v2", &dirs)
+            .unwrap_or_else(|e| panic!("Requires.private dep >= 2.0 should succeed for Version: {ver}: {e:?}"));
+        assert_eq!(ok_priv.libs, vec!["priv"], "Requires.private must not leak Libs");
+        assert!(ok_priv.include_dirs.iter().any(|p| p == &root.join("include")));
+    }
+
+    // Multiple constraints on the same package (`dep >= 2.0, dep < 2.1` fails against 2.1, succeeds against 2.0)
+    t.write(
+        "prefix/lib/pkgconfig/range_dep.pc",
+        "Name: range_dep\nRequires: dep >= 2.0, dep < 2.1\nLibs: -lrng\n",
+    );
+    assert!(resolve_pkg_config_from_pc_dirs("range_dep", &dirs).is_err(), "2.1 must fail `< 2.1`");
+    t.write(
+        "prefix/lib/pkgconfig/dep.pc",
+        &format!(
+            "prefix={}\nName: dep\nVersion: 2.0\nLibs: -L${{prefix}}/lib -ldep\nCflags: -I${{prefix}}/include\n",
+            root.display()
+        ),
+    );
+    assert!(resolve_pkg_config_from_pc_dirs("range_dep", &dirs).is_ok(), "2.0 must satisfy `>= 2.0, < 2.1`");
 
     // Untrusted `.pc` attempting `-framework`, `-Wl,...`, or shell `$(...)` is rejected!
     for (name, bad_line) in [
@@ -634,6 +691,9 @@ class CpuF32Producer:
     def __dlpack_device__(self):
         return (iso.K_DL_CPU, 0)
 
+    def __buffer__(self, flags):
+        return memoryview(self._arr)
+
     def __dlpack__(self, stream=None, *, max_version=None, dl_device=None, copy=None):
         dlm = iso._DLManagedTensorVersioned()
         dlm.version.major = 1
@@ -767,6 +827,7 @@ pub total fn affine_f32(x: Tensor[F32, Fin[4]], y: Tensor[F32, Fin[4]]) -> Tenso
         "refkern_device_sync(",
         "refkern_device_dlpack_device(",
         "refkern_device_tensor_from_dlpack_versioned(",
+        "refkern_device_tensor_from_dlpack_versioned_bounded(",
         "refkern_device_tensor_to_dlpack_versioned(",
         "refkern_device_tensor_to_host(",
         "refkern_device_tensor_drop(",
@@ -802,6 +863,9 @@ class TrackedCpuTensor:
 
     def __dlpack_device__(self):
         return self._dev
+
+    def __buffer__(self, flags):
+        return memoryview(self._arr)
 
     def __dlpack__(self, stream=None, *, max_version=None, dl_device=None, copy=None):
         self.requested_max_version = max_version
@@ -904,15 +968,42 @@ with refkern.device("reference") as dev:
     except BufferError:
         pass
 
-    # Single-consume capsule check
-    once_cap = out.__dlpack__(max_version=(1, 0), copy=True)
-    reimp = dev.from_dlpack(once_cap)
-    assert reimp.shape == (4,)
+    # Verified KerDeviceTensor / KerTensor kDLCPU import + raw unbounded kDLCPU refusal
+    reimp_dev = dev.from_dlpack(out)
+    assert reimp_dev.shape == (4,)
+    reimp_host = dev.from_dlpack(host)
+    assert reimp_host.shape == (4,)
+
+    # Raw bare kDLCPU PyCapsule has no verified backing byte extent -> BufferError
+    raw_cpu_cap = out.__dlpack__(max_version=(1, 0), copy=True)
     try:
-        dev.from_dlpack(once_cap)
+        dev.from_dlpack(raw_cpu_cap)
+        raise AssertionError("expected raw unverified kDLCPU capsule rejection")
+    except BufferError:
+        pass
+
+    # Already-consumed capsule still rejected cleanly
+    consumed_cap = out.__dlpack__(max_version=(1, 0), copy=True)
+    _ = dev._ctx.tensor_from_dlpack(consumed_cap)
+    try:
+        dev.from_dlpack(consumed_cap)
         raise AssertionError("expected single-consume rejection")
     except refkern.KerError as e:
         assert "already been consumed" in str(e), e
+
+    # Lying kDLCPU producer (1-float backing buffer advertising 4 floats) -> KerError + 1 deleter call
+    class LyingCpuTensor(TrackedCpuTensor):
+        def __init__(self):
+            super().__init__([1.0])
+            self._shape = (ctypes.c_int64 * 1)(4)
+            self._strides = (ctypes.c_int64 * 1)(1)
+    lying = LyingCpuTensor()
+    try:
+        dev.from_dlpack(lying)
+        raise AssertionError("expected under-sized kDLCPU rejection")
+    except refkern.KerError:
+        pass
+    assert lying.deleter_calls == 1, f"expected lying.deleter_calls==1, got {{lying.deleter_calls}}"
 
     # copy=False returns READ_ONLY pinned view and BLOCKS donation until released!
     cap_ro = out.__dlpack__(max_version=(1, 0), copy=False)
@@ -1080,6 +1171,44 @@ static DLManagedTensorVersioned *make_cpu(const float v[4], _Atomic int *cnt) {
 }
 
 typedef struct {
+    DLManagedTensorVersioned dlm;
+    float *one_float;
+    int64_t shape[1];
+    int64_t strides[1];
+    _Atomic int *del_count;
+} ShortCpu;
+
+static void short_cpu_del(DLManagedTensorVersioned *self) {
+    ShortCpu *s = (ShortCpu *)self->manager_ctx;
+    atomic_fetch_add(s->del_count, 1);
+    free(s->one_float);
+    free(s);
+}
+
+static DLManagedTensorVersioned *make_cpu_short_lying(_Atomic int *cnt, int64_t stride0) {
+    ShortCpu *s = (ShortCpu *)calloc(1, sizeof *s);
+    assert(s != NULL);
+    s->one_float = (float *)malloc(sizeof(float));
+    assert(s->one_float != NULL);
+    *s->one_float = 7.0f;
+    s->shape[0] = 4;
+    s->strides[0] = stride0;
+    s->del_count = cnt;
+    s->dlm.version.major = 1u;
+    s->dlm.version.minor = 0u;
+    s->dlm.manager_ctx = s;
+    s->dlm.deleter = short_cpu_del;
+    s->dlm.dl_tensor.data = s->one_float;
+    s->dlm.dl_tensor.device.device_type = kDLCPU;
+    s->dlm.dl_tensor.device.device_id = 0;
+    s->dlm.dl_tensor.ndim = 1;
+    s->dlm.dl_tensor.dtype = (DLDataType){ (uint8_t)kDLFloat, 32u, 1u };
+    s->dlm.dl_tensor.shape = s->shape;
+    s->dlm.dl_tensor.strides = s->strides;
+    return &s->dlm;
+}
+
+typedef struct {
     DLManagedTensorVersioned *ro;
     DLManagedTensorVersioned *cp;
 } ThreadCaps;
@@ -1105,16 +1234,30 @@ int main(void) {
     assert(refkern_asan_device_open(ctx2, "reference", &s2) == KT_STATUS_OK);
 
     int32_t dt = 0, did = -1;
-    assert(refkern_asan_device_dlpack_device(s1, &dt, &did) == KT_STATUS_OK);
+    assert(refkern_asan_device_dlpack_device(ctx1, s1, &dt, &did) == KT_STATUS_OK);
     assert(dt == (int32_t)kDLCPU && did == 0);
 
     _Atomic int dels = 0;
     const float va[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     const float vb[4] = {10.0f, 20.0f, 30.0f, 40.0f};
     KtDeviceTensorHandle *a = NULL, *b = NULL, *out = NULL;
-    assert(refkern_asan_device_tensor_from_dlpack_versioned(ctx1, s1, make_cpu(va, &dels), &a) == KT_STATUS_OK);
-    assert(refkern_asan_device_tensor_from_dlpack_versioned(ctx1, s1, make_cpu(vb, &dels), &b) == KT_STATUS_OK);
+    assert(refkern_asan_device_tensor_from_dlpack_versioned_bounded(ctx1, s1, make_cpu(va, &dels), 4u * sizeof(float), &a) == KT_STATUS_OK);
+    assert(refkern_asan_device_tensor_from_dlpack_versioned_bounded(ctx1, s1, make_cpu(vb, &dels), 4u * sizeof(float), &b) == KT_STATUS_OK);
     assert(atomic_load(&dels) == 2);
+
+    /* DB-2: 1-float heap allocation advertising 4 floats MUST be rejected without ASan overflow:
+     * (a) bounded import with backing_bytes=4 vs nbytes=16,
+     * (b) unbounded import with kDLCPU,
+     * (c) negative stride even when backing_bytes is generous.
+     * Every rejected import must invoke foreign deleter EXACTLY ONCE! */
+    _Atomic int bad_dels = 0;
+    KtDeviceTensorHandle *bad_t = NULL;
+    assert(refkern_asan_device_tensor_from_dlpack_versioned_bounded(ctx1, s1, make_cpu_short_lying(&bad_dels, 1), sizeof(float), &bad_t) == KT_STATUS_INVALID);
+    assert(bad_t == NULL && atomic_load(&bad_dels) == 1);
+    assert(refkern_asan_device_tensor_from_dlpack_versioned(ctx1, s1, make_cpu_short_lying(&bad_dels, 1), &bad_t) == KT_STATUS_INVALID);
+    assert(bad_t == NULL && atomic_load(&bad_dels) == 2);
+    assert(refkern_asan_device_tensor_from_dlpack_versioned_bounded(ctx1, s1, make_cpu_short_lying(&bad_dels, -1), 1024u, &bad_t) == KT_STATUS_INVALID);
+    assert(bad_t == NULL && atomic_load(&bad_dels) == 3);
 
     /* Session mismatch rejected cleanly */
     KtDeviceTensorHandle *bad_out = NULL;
@@ -1127,12 +1270,14 @@ int main(void) {
     assert((cap_ro->flags & DLPACK_FLAG_BITMASK_READ_ONLY) != 0);
     assert((cap_cp->flags & DLPACK_FLAG_BITMASK_IS_COPIED) != 0);
 
-    /* Close tensors, sessions AND contexts FIRST! */
+    /* Close tensors, sessions AND verify DB-3/F5 stale-session rejection (0 ASan UAF!) before ctx_free! */
     refkern_asan_device_tensor_drop(ctx1, a);
     refkern_asan_device_tensor_drop(ctx1, b);
     refkern_asan_device_tensor_drop(ctx1, out);
     refkern_asan_device_close(ctx1, s1);
     refkern_asan_device_close(ctx2, s2);
+    assert(refkern_asan_device_dlpack_device(ctx1, s1, &dt, &did) == KT_STATUS_INVALID);
+    assert(refkern_asan_device_dlpack_device(ctx1, NULL, &dt, &did) == KT_STATUS_INVALID);
     kt_ctx_free(ctx1);
     kt_ctx_free(ctx2);
 
@@ -1462,6 +1607,16 @@ with metal_k.device("metal") as dev:
     assert vals_c == [20.0, 60.0, 120.0, 200.0], vals_c
     cap_copy_holder.append(cap_copy)
 
+    # Single-consume capsule check on kDLMetal (OS-bounded [MTLBuffer length] accepts raw capsule once!)
+    metal_once_cap = out.__dlpack__(max_version=(1, 0), copy=True)
+    reimp_m = dev.from_dlpack(metal_once_cap)
+    assert reimp_m.__dlpack_device__() == (8, 0) and reimp_m.shape == (4,)
+    try:
+        dev.from_dlpack(metal_once_cap)
+        raise AssertionError("expected single-consume rejection on Metal capsule")
+    except metal_k.KerError as e:
+        assert "already been consumed" in str(e), e
+
     # Pinned zero-copy export (copy=False): kDLMetal (8, 0), READ_ONLY, blocks donation!
     cap_ro = out.__dlpack__(max_version=(1, 0), copy=False)
     dt_r, flags_r, vals_r = read_metal_cap(cap_ro)
@@ -1608,6 +1763,63 @@ static DLManagedTensorVersioned *make_mtl(id<MTLDevice> dev, const float v[4], _
 }
 
 typedef struct {
+    DLManagedTensorVersioned dlm;
+    float *one_float;
+    int64_t shape[1];
+    int64_t strides[1];
+    _Atomic int32_t *dels;
+} CpuShortIn;
+
+static void cpu_short_in_del(DLManagedTensorVersioned *self) {
+    CpuShortIn *w = (CpuShortIn *)self->manager_ctx;
+    atomic_fetch_add(w->dels, 1);
+    free(w->one_float);
+    free(w);
+}
+
+static DLManagedTensorVersioned *make_cpu_short_in(_Atomic int32_t *dels) {
+    CpuShortIn *w = (CpuShortIn *)calloc(1u, sizeof *w);
+    assert(w != NULL);
+    w->one_float = (float *)malloc(sizeof(float));
+    assert(w->one_float != NULL);
+    *w->one_float = 3.0f;
+    w->shape[0] = 4;
+    w->strides[0] = 1;
+    w->dels = dels;
+    w->dlm.version = (DLPackVersion){ 1u, 0u };
+    w->dlm.manager_ctx = w;
+    w->dlm.deleter = cpu_short_in_del;
+    w->dlm.dl_tensor.data = w->one_float;
+    w->dlm.dl_tensor.device = (DLDevice){ kDLCPU, 0 };
+    w->dlm.dl_tensor.ndim = 1;
+    w->dlm.dl_tensor.dtype = (DLDataType){ (uint8_t)kDLFloat, 32u, 1u };
+    w->dlm.dl_tensor.shape = w->shape;
+    w->dlm.dl_tensor.strides = w->strides;
+    return &w->dlm;
+}
+
+static DLManagedTensorVersioned *make_mtl_custom(id<MTLDevice> dev, NSUInteger buf_bytes, int64_t dim0, int64_t stride0, _Atomic int32_t *dels) {
+    id<MTLBuffer> mb = [dev newBufferWithLength:buf_bytes options:MTLResourceStorageModeShared];
+    assert(mb != nil);
+    MtlIn *w = (MtlIn *)calloc(1u, sizeof *w);
+    assert(w != NULL);
+    w->shape[0] = dim0;
+    w->strides[0] = stride0;
+    w->mtl_buf_retained = (void *)CFBridgingRetain(mb);
+    w->dels = dels;
+    w->dlm.version = (DLPackVersion){ 1u, 0u };
+    w->dlm.manager_ctx = w;
+    w->dlm.deleter = mtl_in_del;
+    w->dlm.dl_tensor.data = w->mtl_buf_retained;
+    w->dlm.dl_tensor.device = (DLDevice){ kDLMetal, 0 };
+    w->dlm.dl_tensor.ndim = 1;
+    w->dlm.dl_tensor.dtype = (DLDataType){ (uint8_t)kDLFloat, 32u, 1u };
+    w->dlm.dl_tensor.shape = w->shape;
+    w->dlm.dl_tensor.strides = w->strides;
+    return &w->dlm;
+}
+
+typedef struct {
     DLManagedTensorVersioned *ro;
     DLManagedTensorVersioned *cp;
 } MetalCaps;
@@ -1640,7 +1852,7 @@ int main(void) {
         assert(metal_k_asan_device_open(ctx, "metal", &sess) == KT_STATUS_OK);
 
         int32_t dt = 0, did = -1;
-        assert(metal_k_asan_device_dlpack_device(sess, &dt, &did) == KT_STATUS_OK);
+        assert(metal_k_asan_device_dlpack_device(ctx, sess, &dt, &did) == KT_STATUS_OK);
         assert(dt == (int32_t)kDLMetal && did == 0);
 
         _Atomic int32_t dels = 0;
@@ -1651,16 +1863,29 @@ int main(void) {
         assert(metal_k_asan_device_tensor_from_dlpack_versioned(ctx, sess, make_mtl(mdev, vb, &dels), &b) == KT_STATUS_OK);
         assert(atomic_load(&dels) == 2);
 
+        /* DB-2 on Metal: reject under-sized kDLCPU (bounded & unbounded), under-sized kDLMetal, and negative-stride kDLMetal! */
+        _Atomic int32_t bad_dels = 0;
+        KtDeviceTensorHandle *bad_t = NULL;
+        assert(metal_k_asan_device_tensor_from_dlpack_versioned_bounded(ctx, sess, make_cpu_short_in(&bad_dels), sizeof(float), &bad_t) == KT_STATUS_INVALID);
+        assert(bad_t == NULL && atomic_load(&bad_dels) == 1);
+        assert(metal_k_asan_device_tensor_from_dlpack_versioned(ctx, sess, make_cpu_short_in(&bad_dels), &bad_t) == KT_STATUS_INVALID);
+        assert(bad_t == NULL && atomic_load(&bad_dels) == 2);
+        assert(metal_k_asan_device_tensor_from_dlpack_versioned(ctx, sess, make_mtl_custom(mdev, sizeof(float), 4, 1, &bad_dels), &bad_t) == KT_STATUS_INVALID);
+        assert(bad_t == NULL && atomic_load(&bad_dels) == 3);
+        assert(metal_k_asan_device_tensor_from_dlpack_versioned(ctx, sess, make_mtl_custom(mdev, 16u, 4, -1, &bad_dels), &bad_t) == KT_STATUS_INVALID);
+        assert(bad_t == NULL && atomic_load(&bad_dels) == 4);
+
         assert(metal_k_asan_kernel_saxpy_f32(ctx, sess, a, b, &out) == KT_STATUS_OK);
         DLManagedTensorVersioned *cap_ro = NULL, *cap_cp = NULL;
         assert(metal_k_asan_device_tensor_to_dlpack_versioned(ctx, sess, out, 0, &cap_ro) == KT_STATUS_OK);
         assert(metal_k_asan_device_tensor_to_dlpack_versioned(ctx, sess, out, 1, &cap_cp) == KT_STATUS_OK);
 
-        /* Close tensors, session, AND context FIRST! */
+        /* Close tensors & session, verify DB-3/F5 stale-session rejection (0 ASan UAF!), then free ctx! */
         metal_k_asan_device_tensor_drop(ctx, a);
         metal_k_asan_device_tensor_drop(ctx, b);
         metal_k_asan_device_tensor_drop(ctx, out);
         metal_k_asan_device_close(ctx, sess);
+        assert(metal_k_asan_device_dlpack_device(ctx, sess, &dt, &did) == KT_STATUS_INVALID);
         kt_ctx_free(ctx);
 
         /* Verify values and destroy Metal capsules from a second thread! */

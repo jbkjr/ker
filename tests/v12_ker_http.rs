@@ -598,7 +598,7 @@ fn hermetic_ker_http_unit_tests_fmt_and_check() {
     ker(Path::new(REPO_ROOT), &["fmt", "--check", src_dir.to_str().unwrap()]).ok();
     ker(Path::new(REPO_ROOT), &["check", "--target-dir", target_s, pkg.to_str().unwrap()]).ok();
     let r = ker(Path::new(REPO_ROOT), &["test", "--contracts=verify-proved", "--target-dir", target_s, pkg.to_str().unwrap()]);
-    r.ok().mentions("0 failed").mentions("0 itest").mentions("11 passed");
+    r.ok().mentions("0 failed").mentions("0 itest").mentions("14 passed");
     assert!(!r.all().contains("E_PROVER_SOUNDNESS_BUG"), "{}", r.dump());
 }
 
@@ -865,7 +865,7 @@ fn live_loopback_tls13_and_tls12_https_verification_and_failures() {
     grant_caps(
         &t,
         "cli",
-        &[("ker_http", "caps = [\"Net\", \"NativeFFI\", \"Foreign\"]\nnet_hosts = [\"127.0.0.1\", \"localhost\"]")],
+        &[("ker_http", "caps = [\"Net\", \"NativeFFI\", \"Foreign\"]\nnet_hosts = [\"127.0.0.1\", \"::1\", \"localhost\"]")],
     );
     let bin = t.path("tls-cli");
     ker(&t.path("cli"), &["build", "--asan", "--stats", ".", "--out", bin.to_str().unwrap()]).ok();
@@ -874,7 +874,6 @@ fn live_loopback_tls13_and_tls12_https_verification_and_failures() {
         let o = Command::new(&bin)
             .args([mode, url, ca])
             .env("KER_MEM_LIMIT_MB", "1024")
-            .env("KER_TEST_RESOLVE", "localhost=127.0.0.1")
             .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
             .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
             .output()
@@ -1157,13 +1156,10 @@ fn capability_ssrf_confused_deputy_and_audit_gates() {
         let bin = t.path("cap-deny-bin");
         ker(&t.path("app"), &["build", ".", "--out", bin.to_str().unwrap()]).ok();
 
-        let dns_log = t.path("dns.log");
         let run_one = |url: &str| -> Run {
             let o = Command::new(&bin)
                 .args([url, "any"])
                 .env("KER_MEM_LIMIT_MB", "1024")
-                .env("KER_TEST_RESOLVE", "denied.test=127.0.0.1;allowed.test=127.0.0.1")
-                .env("KER_TEST_RESOLVE_LOG", &dns_log)
                 .output()
                 .expect("run cap-deny-bin");
             Run {
@@ -1178,7 +1174,6 @@ fn capability_ssrf_confused_deputy_and_audit_gates() {
         let r_dns = run_one(&format!("http://denied.test:{}/secret", sink.port));
         r_dns.ok().mentions("E_NET_DENIED");
         assert_eq!(sink.hits(), 0, "denied net_hosts dial reached loopback listener!");
-        assert!(!dns_log.exists(), "denied hostname triggered DNS resolution!");
     }
 
     // (c) SSRF with `public_only = true`: loopback, metadata, RFC1918, and IPv4-mapped IPv6
@@ -1304,4 +1299,301 @@ fn capability_ssrf_confused_deputy_and_audit_gates() {
             .mentions("\"symbol\": \"kh_tls_read_plain\"")
             .mentions("\"symbol\": \"kh_tls_write_plain\"");
     }
+}
+
+// ===========================================================================
+// 7. Live loopback 1xx interim responses (A2/F8) & 1-byte fragmented TLS (A3)
+// ===========================================================================
+
+#[test]
+fn live_loopback_1xx_interim_responses_and_101_rejection() {
+    use std::io::{Read, Write};
+
+    let t = Temp::new("interim-1xx");
+    copy_ker_http(&t);
+    write_pkg_manifest(&t, "cli", "cli", &[("ker_http", "../ker-http")]);
+    t.write("cli/src/main.ker", TLS_CLIENT_MAIN);
+    grant_caps(
+        &t,
+        "cli",
+        &[("ker_http", "caps = [\"Net\", \"NativeFFI\", \"Foreign\"]\nnet_hosts = [\"127.0.0.1\"]")],
+    );
+    let bin = t.path("interim-cli");
+    ker(&t.path("cli"), &["build", "--asan", "--stats", ".", "--out", bin.to_str().unwrap()]).ok();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 1xx server");
+    let port = listener.local_addr().unwrap().port();
+    let srv_thread = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().expect("accept 1xx client");
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&req);
+            let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            match target {
+                "/early-combined" => {
+                    let wire = b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhints-ok";
+                    let _ = sock.write_all(wire);
+                }
+                "/continue-split" => {
+                    let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    let _ = sock.flush();
+                    thread::sleep(Duration::from_millis(15));
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\ncontinue-ok",
+                    );
+                }
+                "/multi-chunked" => {
+                    let _ = sock.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n");
+                    let _ = sock.flush();
+                    thread::sleep(Duration::from_millis(10));
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
+                    );
+                }
+                "/upgrade-101" => {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                }
+                _ => {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+            let _ = sock.flush();
+        }
+    });
+
+    let run_get = |path: &str| -> Run {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let o = Command::new(&bin)
+            .args(["get", &url, ""])
+            .env("KER_MEM_LIMIT_MB", "1024")
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run interim-cli");
+        Run {
+            code: o.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    };
+
+    let r1 = run_get("/early-combined");
+    r1.ok().assert_clean_sanitizers();
+    assert_eq!(live_bytes(&r1.out), 0, "{}", r1.dump());
+    assert_eq!(program_output(&r1.out).trim(), "ok:200:Some(\"hints-ok\")", "{}", r1.dump());
+
+    let r2 = run_get("/continue-split");
+    r2.ok().assert_clean_sanitizers();
+    assert_eq!(live_bytes(&r2.out), 0, "{}", r2.dump());
+    assert_eq!(program_output(&r2.out).trim(), "ok:200:Some(\"continue-ok\")", "{}", r2.dump());
+
+    let r3 = run_get("/multi-chunked");
+    r3.ok().assert_clean_sanitizers();
+    assert_eq!(live_bytes(&r3.out), 0, "{}", r3.dump());
+    assert_eq!(program_output(&r3.out).trim(), "ok:200:Some(\"abcd\")", "{}", r3.dump());
+
+    let r4 = run_get("/upgrade-101");
+    r4.ok().assert_clean_sanitizers();
+    assert_eq!(live_bytes(&r4.out), 0, "{}", r4.dump());
+    let out4 = program_output(&r4.out);
+    assert!(
+        out4.starts_with("err:ProtocolError(") && out4.contains("101"),
+        "expected ProtocolError for 101 Switching Protocols:\n{}",
+        r4.dump()
+    );
+
+    srv_thread.join().expect("join 1xx server");
+}
+
+const PY_FRAG_TLS_SERVER: &str = r#"import json, socket, ssl, sys, time
+
+cert, key, log_path = sys.argv[1], sys.argv[2], sys.argv[3]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+ctx.set_alpn_protocols(["http/1.1"])
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(4)
+port = srv.getsockname()[1]
+print(f"READY {port}", flush=True)
+
+def drip_one_byte(raw, data, counter):
+    for i in range(len(data)):
+        raw.sendall(data[i:i+1])
+        counter[0] += 1
+        time.sleep(0.0001)
+
+raw, _ = srv.accept()
+raw.settimeout(30.0)
+raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+in_bio = ssl.MemoryBIO()
+out_bio = ssl.MemoryBIO()
+tls = ctx.wrap_bio(in_bio, out_bio, server_side=True)
+
+hs_bytes = [0]
+app_bytes = [0]
+
+try:
+    while True:
+        try:
+            tls.do_handshake()
+            out = out_bio.read()
+            if out:
+                drip_one_byte(raw, out, hs_bytes)
+            break
+        except ssl.SSLWantReadError:
+            out = out_bio.read()
+            if out:
+                drip_one_byte(raw, out, hs_bytes)
+            chunk = raw.recv(4096)
+            if not chunk:
+                raise RuntimeError("EOF during handshake")
+            in_bio.write(chunk)
+        except ssl.SSLWantWriteError:
+            out = out_bio.read()
+            if out:
+                drip_one_byte(raw, out, hs_bytes)
+
+    req_buf = b""
+    while b"\r\n\r\n" not in req_buf:
+        try:
+            piece = tls.read(4096)
+            if not piece:
+                break
+            req_buf += piece
+        except ssl.SSLWantReadError:
+            out = out_bio.read()
+            if out:
+                drip_one_byte(raw, out, hs_bytes)
+            chunk = raw.recv(4096)
+            if not chunk:
+                break
+            in_bio.write(chunk)
+
+    payload = b"frag-" * 260  # 1300 bytes (> 1150)
+    resp = (
+        f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+        + payload
+    )
+    tls.write(resp)
+    out = out_bio.read()
+    if out:
+        drip_one_byte(raw, out, app_bytes)
+
+    try:
+        tls.unwrap()
+    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, OSError):
+        pass
+    out = out_bio.read()
+    if out:
+        try:
+            drip_one_byte(raw, out, app_bytes)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    with open(log_path, "w", encoding="utf-8") as lf:
+        lf.write(json.dumps({"ok": True, "hs_bytes": hs_bytes[0], "app_bytes": app_bytes[0]}) + "\n")
+except Exception as e:
+    with open(log_path, "w", encoding="utf-8") as lf:
+        lf.write(json.dumps({"ok": False, "error": str(e), "hs_bytes": hs_bytes[0], "app_bytes": app_bytes[0]}) + "\n")
+finally:
+    try:
+        raw.close()
+    except Exception:
+        pass
+    srv.close()
+"#;
+
+#[test]
+fn live_loopback_fragmented_one_byte_tls_handshake_and_response() {
+    let t = Temp::new("frag-tls");
+    copy_ker_http(&t);
+    let pki = TestPki::generate(&t);
+
+    write_pkg_manifest(&t, "cli", "cli", &[("ker_http", "../ker-http")]);
+    t.write("cli/src/main.ker", TLS_CLIENT_MAIN);
+    grant_caps(
+        &t,
+        "cli",
+        &[("ker_http", "caps = [\"Net\", \"NativeFFI\", \"Foreign\"]\nnet_hosts = [\"127.0.0.1\"]")],
+    );
+    let bin = t.path("frag-tls-cli");
+    ker(&t.path("cli"), &["build", "--asan", "--stats", ".", "--out", bin.to_str().unwrap()]).ok();
+
+    let script = t.write("frag_tls_srv.py", PY_FRAG_TLS_SERVER);
+    let log_path = t.path("frag_tls.json");
+    let mut child = Command::new("python3")
+        .arg(&script)
+        .args([
+            pki.valid_cert.to_str().unwrap(),
+            pki.valid_key.to_str().unwrap(),
+            log_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fragmented TLS server");
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read READY line");
+    let port: u16 = line
+        .trim()
+        .strip_prefix("READY ")
+        .unwrap_or_else(|| panic!("frag tls server failed to print READY: {line:?}"))
+        .parse()
+        .expect("parse port");
+
+    let url = format!("https://127.0.0.1:{port}/frag");
+    let o = Command::new(&bin)
+        .args(["get", &url, pki.ca_pem.to_str().unwrap()])
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .output()
+        .expect("run frag-tls-cli");
+    let r = Run {
+        code: o.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&o.stdout).into_owned(),
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+    };
+    let _ = child.wait();
+
+    let log_text = fs::read_to_string(&log_path).expect("read frag tls server log");
+    let log_json = Json::parse(log_text.trim()).expect("parse frag tls server log");
+    assert_eq!(log_json.get("ok").and_then(Json::as_bool), Some(true), "server log: {log_text}");
+    assert!(
+        log_json.get("hs_bytes").and_then(Json::as_i64).unwrap_or(0) > 600,
+        "expected >600 1-byte handshake writes: {log_text}"
+    );
+    assert!(
+        log_json.get("app_bytes").and_then(Json::as_i64).unwrap_or(0) > 1300,
+        "expected >1300 1-byte response writes: {log_text}"
+    );
+
+    r.ok().assert_clean_sanitizers();
+    assert_eq!(live_bytes(&r.out), 0, "{}", r.dump());
+    let expected_body = "frag-".repeat(260);
+    assert_eq!(
+        program_output(&r.out).trim(),
+        format!("ok:200:Some(\"{expected_body}\")"),
+        "{}",
+        r.dump()
+    );
 }

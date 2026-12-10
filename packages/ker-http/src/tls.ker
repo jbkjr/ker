@@ -71,8 +71,9 @@ fn net_write_all(sock: Conn, data: Bytes) -> Result[Unit, String] ! {Net, Diverg
   }
 }
 
-fn tls_flush_out(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, Foreign, Diverge} {
+fn tls_flush_out(sock: Conn, tls: Tls) -> Result[Int, String] ! {Net, Foreign, Diverge} {
   var err: Option[String] = None
+  var sent_total = 0
   var done = false
   while not done {
     let (rc, wire) = kh_tls_take_out(tls, 16384)
@@ -87,23 +88,27 @@ fn tls_flush_out(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, Foreign, 
           err = Some(m)
           done = true
         }
-        Ok(_) => (),
+        Ok(_) => {
+          sent_total += len(wire)
+        }
       }
     }
   }
   match err {
     Some(m) => Err(m),
-    None => Ok(()),
+    None => Ok(sent_total),
   }
 }
 
 fn tls_drive_handshake(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, Foreign, Diverge} {
-  var steps = 0
+  var no_progress = 0
+  var total_wire_in = 0
+  var total_iters = 0
   var result: Option[Result[Unit, String]] = None
   while result == None {
-    steps += 1
-    if steps > 512 {
-      result = Some(Err("tls error: handshake exceeded step limit"))
+    total_iters += 1
+    if total_iters > 1048576 {
+      result = Some(Err("tls error: handshake exceeded total iteration limit"))
     } else {
       let rc = kh_tls_handshake(tls)
       if rc < 0 {
@@ -115,7 +120,7 @@ fn tls_drive_handshake(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, For
           Err(m) => {
             result = Some(Err("tls error: {m}"))
           }
-          Ok(_) => if rc == 1 {
+          Ok(sent) => if rc == 1 {
             result = Some(Ok(()))
           } else {
             match net::read_bytes(sock, 16384) {
@@ -128,6 +133,18 @@ fn tls_drive_handshake(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, For
                 let fr = kh_tls_feed_in(tls, wire)
                 if fr < 0 {
                   result = Some(Err("tls error: {tls_error_text(tls)}"))
+                } else {
+                  total_wire_in += len(wire)
+                  if total_wire_in > 1048576 {
+                    result = Some(Err("tls error: handshake exceeded wire byte limit"))
+                  } else if sent > 0 or len(wire) > 0 {
+                    no_progress = 0
+                  } else {
+                    no_progress += 1
+                    if no_progress > 64 {
+                      result = Some(Err("tls error: handshake made no progress"))
+                    }
+                  }
                 }
               },
             }
@@ -150,8 +167,15 @@ fn tls_send_plain(
   var off = 0
   let total = len(data)
   var err: Option[String] = None
-  var stalled = 0
+  var no_progress = 0
+  var total_wire_in = 0
+  var total_iters = 0
   while off < total {
+    total_iters += 1
+    if total_iters > 1048576 {
+      err = Some("tls error: write exceeded total iteration limit")
+      break
+    }
     let end = if off + 16384 < total { off + 16384 } else { total }
     let chunk = slice_bytes_range(data, off, end)
     let n = kh_tls_write_plain(tls, chunk)
@@ -159,22 +183,20 @@ fn tls_send_plain(
       err = Some("tls error: {tls_error_text(tls)}")
       break
     }
+    var flushed = 0
     match tls_flush_out(sock, tls) {
       Err(m) => {
         err = Some("tls error: {m}")
         break
       }
-      Ok(_) => (),
+      Ok(sent) => {
+        flushed = sent
+      }
     }
     if n > 0 {
       off += n
-      stalled = 0
+      no_progress = 0
     } else {
-      stalled += 1
-      if stalled > 256 {
-        err = Some("tls error: write stalled")
-        break
-      }
       match net::read_bytes(sock, 16384) {
         Err(e) => {
           err = Some("tls error: {io_error::message(e)}")
@@ -188,6 +210,20 @@ fn tls_send_plain(
           if fr < 0 {
             err = Some("tls error: {tls_error_text(tls)}")
             break
+          }
+          total_wire_in += len(wire)
+          if total_wire_in > 1048576 {
+            err = Some("tls error: write exceeded wire byte limit")
+            break
+          }
+          if flushed > 0 or len(wire) > 0 {
+            no_progress = 0
+          } else {
+            no_progress += 1
+            if no_progress > 64 {
+              err = Some("tls error: write stalled")
+              break
+            }
           }
         },
       }
@@ -209,14 +245,16 @@ fn tls_recv_plain(
   } else {
     let cap = if max > 65536 { 65536 } else { max }
     var result: Option[Result[Bytes, String]] = None
-    var steps = 0
+    var no_progress = 0
+    var total_wire_in = 0
+    var total_iters = 0
     while result == None {
-      steps += 1
-      if steps > 1024 {
-        result = Some(Err("tls error: read exceeded step limit"))
+      total_iters += 1
+      if total_iters > 1048576 {
+        result = Some(Err("tls error: read exceeded total iteration limit"))
       } else {
         let (rc, plain) = kh_tls_read_plain(tls, cap)
-        if rc == 1 {
+        if rc == 1 and len(plain) > 0 {
           let _ = tls_flush_out(sock, tls)
           result = Some(Ok(plain))
         } else if rc == 2 {
@@ -228,7 +266,7 @@ fn tls_recv_plain(
             Err(m) => {
               result = Some(Err("tls error: {m}"))
             }
-            Ok(_) => match net::read_bytes(sock, 16384) {
+            Ok(sent) => match net::read_bytes(sock, 16384) {
               Err(e) => {
                 result = Some(Err("tls error: {io_error::message(e)}"))
               }
@@ -238,6 +276,18 @@ fn tls_recv_plain(
                 let fr = kh_tls_feed_in(tls, wire)
                 if fr < 0 {
                   result = Some(Err("tls error: {tls_error_text(tls)}"))
+                } else {
+                  total_wire_in += len(wire)
+                  if total_wire_in > 1048576 {
+                    result = Some(Err("tls error: read exceeded wire byte limit without plaintext"))
+                  } else if sent > 0 or len(wire) > 0 {
+                    no_progress = 0
+                  } else {
+                    no_progress += 1
+                    if no_progress > 64 {
+                      result = Some(Err("tls error: read made no progress"))
+                    }
+                  }
                 }
               },
             },

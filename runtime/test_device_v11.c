@@ -1280,12 +1280,18 @@ static void run_detached_dlpack_export(KtCtx *c, void *arg) {
     CHECK(ea->exported_dlm->dl_tensor.device.device_type ==
           (ea->cfg->expect_metal_dlpack ? kDLMetal : kDLCPU));
 
-    /* Also test force_copy=1 round-trip import into a new device tensor! */
+    /* Also test force_copy=1 round-trip import into a new device tensor!
+     * kDLMetal uses OS-verified [MTLBuffer length] via unbounded import;
+     * kDLCPU requires explicit verified backing_bytes via bounded import. */
     DLManagedTensorVersioned *copy_dlm = NULL;
     CHECK(kt_device_dlpack_export(c, dev, dt, 1, &copy_dlm, &err) == KT_DEV_ERR_OK);
     CHECK((copy_dlm->flags & DLPACK_FLAG_BITMASK_IS_COPIED) != 0u);
     KtDeviceTensor *imp = NULL;
-    CHECK(kt_device_dlpack_import_copy(c, dev, copy_dlm, &imp, &err) == KT_DEV_ERR_OK);
+    if (copy_dlm->dl_tensor.device.device_type == kDLMetal) {
+        CHECK(kt_device_dlpack_import_copy(c, dev, copy_dlm, &imp, &err) == KT_DEV_ERR_OK);
+    } else {
+        CHECK(kt_device_dlpack_import_copy_bounded(c, dev, copy_dlm, sizeof vals, &imp, &err) == KT_DEV_ERR_OK);
+    }
     KtTensor *back = NULL;
     CHECK(kt_device_download(c, dev, imp, &back, &err) == KT_DEV_ERR_OK);
     for (int64_t i = 0; i < 4; i++) {
@@ -1732,7 +1738,7 @@ static void run_backend_conformance(KtCtx *c, void *arg) {
         dlm.dl_tensor.strides = st;
         g_err_dlpack_deleter_calls = 0;
         KtDeviceTensor *imp = NULL;
-        CHECK(kt_device_dlpack_import_copy(c, dev, &dlm, &imp, &err) == KT_DEV_ERR_OK);
+        CHECK(kt_device_dlpack_import_copy_bounded(c, dev, &dlm, sizeof cpu_vals, &imp, &err) == KT_DEV_ERR_OK);
         CHECK(g_err_dlpack_deleter_calls == 1);
         KtTensor *hb = NULL;
         CHECK(kt_device_download(c, dev, imp, &hb, &err) == KT_DEV_ERR_OK);
@@ -1740,13 +1746,34 @@ static void run_backend_conformance(KtCtx *c, void *arg) {
         kt_drop(c, &hb->h);
         kt_dev_tensor_drop(c, imp);
 
+        /* Unbounded kDLCPU import MUST be refused without reading data & call deleter once! */
+        dlm.deleter = err_dlpack_deleter;
+        g_err_dlpack_deleter_calls = 0;
+        imp = NULL;
+        CHECK(kt_device_dlpack_import_copy(c, dev, &dlm, &imp, &err) != KT_DEV_ERR_OK);
+        CHECK(g_err_dlpack_deleter_calls == 1 && imp == NULL && err != NULL);
+        kt_drop(c, err); err = NULL;
+
+        /* Under-sized backing_bytes (4 bytes vs 16-byte tensor) MUST fail without OOB read! */
+        float *tiny = (float *)malloc(sizeof(float));
+        CHECK(tiny != NULL);
+        *tiny = 99.0f;
+        dlm.dl_tensor.data = tiny;
+        dlm.deleter = err_dlpack_deleter;
+        g_err_dlpack_deleter_calls = 0;
+        imp = NULL;
+        CHECK(kt_device_dlpack_import_copy_bounded(c, dev, &dlm, sizeof(float), &imp, &err) != KT_DEV_ERR_OK);
+        CHECK(g_err_dlpack_deleter_calls == 1 && imp == NULL && err != NULL);
+        kt_drop(c, err); err = NULL;
+        free(tiny);
+
         /* Bad DLPack major version must fail AND still call deleter exactly once! */
         memset(&dlm, 0, sizeof dlm);
         dlm.version.major = 99u;
         dlm.deleter = err_dlpack_deleter;
         g_err_dlpack_deleter_calls = 0;
         imp = NULL;
-        CHECK(kt_device_dlpack_import_copy(c, dev, &dlm, &imp, &err) != KT_DEV_ERR_OK);
+        CHECK(kt_device_dlpack_import_copy_bounded(c, dev, &dlm, 0u, &imp, &err) != KT_DEV_ERR_OK);
         CHECK(g_err_dlpack_deleter_calls == 1 && imp == NULL && err != NULL);
         kt_drop(c, err); err = NULL;
     }

@@ -741,7 +741,7 @@ fn a_denied_lookup_never_reaches_the_trace_and_a_revoked_grant_fails_closed_on_r
 // ---------------------------------------------------------------------------
 // net_dial
 
-const NET: &str = r#"fn dialed(r: Result[Conn, IoError]) -> String ! Net {
+const NET_IP_AND_SSRF: &str = r#"fn dialed(r: Result[Conn, IoError]) -> String ! Net {
   match r {
     Ok(c) => {
       net::close(c)
@@ -777,7 +777,6 @@ fn main() ! {Console, Net} {
           net::close(c)
         },
       }
-      println(dialed(net::dial("internal.test", port, false)))
       net::close_listener(l)
     },
   }
@@ -789,37 +788,182 @@ fn main() ! {Console, Net} {
   println(dialed(net::dial("169.254.169.254", 80, true)))
   println(dialed(net::dial("10.0.0.1", 80, true)))
   println(dialed(net::dial("127.0.0.1", 80, true)))
+  println(dialed(net::dial("192.0.0.1", 80, true)))
+  println(dialed(net::dial("198.18.0.1", 80, true)))
+  println(dialed(net::dial("192.0.2.1", 80, true)))
+  println(dialed(net::dial("198.51.100.1", 80, true)))
+  println(dialed(net::dial("203.0.113.1", 80, true)))
   println(dialed(net::dial("::ffff:127.0.0.1", 80, true)))
   println(dialed(net::dial("[::ffff:7f00:1]", 80, true)))
   println(dialed(net::dial("64:ff9b::7f00:1", 80, true)))
+  println(dialed(net::dial("64:ff9b:1::1", 80, true)))
+  println(dialed(net::dial("2001:db8::1", 80, true)))
+  println(dialed(net::dial("2002:101:101::1", 80, true)))
+  println(dialed(net::dial("2001::1", 80, true)))
+  println(dialed(net::dial("::1.1.1.1", 80, true)))
   println(dialed(net::dial("::1", 80, true)))
-  println(dialed(net::dial("internal.test", 80, true)))
   println(dialed(net::dial("127.0.0.1", 0, false)))
+}
+"#;
+
+const NET_DNS: &str = r#"fn dialed(r: Result[Conn, IoError]) -> String ! Net {
+  match r {
+    Ok(c) => {
+      net::close(c)
+      "connected"
+    },
+    Err(e) => show(e),
+  }
+}
+
+fn main() ! {Console, Net} {
+  match net::listen("127.0.0.1", 0) {
+    Err(e) => println("listen: " ++ show(e)),
+    Ok(l) => {
+      let port = net::port(l)
+      println(dialed(net::dial("internal.test", port, false)))
+      net::close_listener(l)
+    },
+  }
+  println(dialed(net::dial("0x7f.1", 80, false)))
+  println(dialed(net::dial("internal.test", 80, true)))
   println(dialed(net::dial("nope.test", 80, true)))
 }
 "#;
 
+struct CaptureStdHost {
+    inner: ker::host::StdHost,
+    stdout: String,
+}
+
+impl ker::host::HostEnv for CaptureStdHost {
+    fn println(&mut self, s: &str) {
+        self.stdout.push_str(s);
+        self.stdout.push('\n');
+    }
+    fn print(&mut self, s: &str) {
+        self.stdout.push_str(s);
+    }
+    fn read_line(&mut self) -> Result<String, String> {
+        self.inner.read_line()
+    }
+    fn bench_report_stats(&mut self, label: &str, stats: &ker::host::EvalStats) {
+        self.inner.bench_report_stats(label, stats);
+    }
+    fn read_file(&mut self, path: &str) -> Result<String, ker::host::HostIoError> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&mut self, path: &str, content: &str) -> Result<(), ker::host::HostIoError> {
+        self.inner.write_file(path, content)
+    }
+    fn open_read_dir(&mut self, path: &str) -> Result<u64, ker::host::HostIoError> {
+        self.inner.open_read_dir(path)
+    }
+    fn open_write_dir(&mut self, path: &str) -> Result<u64, ker::host::HostIoError> {
+        self.inner.open_write_dir(path)
+    }
+    fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, ker::host::HostIoError> {
+        self.inner.dir_read_text(handle, path)
+    }
+    fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, ker::host::HostIoError> {
+        self.inner.dir_list_dir(handle, path)
+    }
+    fn dir_write_text(&mut self, handle: u64, path: &str, content: &str) -> Result<(), ker::host::HostIoError> {
+        self.inner.dir_write_text(handle, path, content)
+    }
+    fn dir_close(&mut self, handle: u64) {
+        self.inner.dir_close(handle)
+    }
+    fn now_ms(&mut self) -> i64 {
+        self.inner.now_ms()
+    }
+    fn uniform(&mut self) -> f64 {
+        self.inner.uniform()
+    }
+    fn rand_int(&mut self, lo: i64, hi: i64) -> i64 {
+        self.inner.rand_int(lo, hi)
+    }
+    fn net(&mut self, op: &str, args: &[ker::json::Json]) -> Result<ker::json::Json, ker::host::HostIoError> {
+        self.inner.net(op, args)
+    }
+    fn process(&mut self, req: &ker::json::Json) -> Result<ker::json::Json, ker::host::HostIoError> {
+        self.inner.process(req)
+    }
+    fn args(&mut self) -> Vec<String> {
+        self.inner.args()
+    }
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, ker::host::HostIoError> {
+        self.inner.env_var(name)
+    }
+    fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
+        self.inner.check_dial_scope(spec, host)
+    }
+    fn check_spawn_scope(&mut self, spec: &str) {
+        self.inner.check_spawn_scope(spec)
+    }
+}
+
+fn eval_path_with_test_resolver(
+    target: &Path,
+    map: Vec<(&'static str, Vec<&'static str>)>,
+) -> (String, Vec<String>) {
+    use std::sync::{Arc, Mutex};
+    let prog = if target.is_dir() {
+        let mut coord = ker::pkg::kiface::BuildCoordinator::new(&target.join("target"));
+        let (wb, checked, _) = coord.check_root(target).expect("check_root");
+        assert!(checked.ok(), "check failed:\n{}", checked.render());
+        let mut p = ker::lower::lower_program_with(&checked, false, false).expect("lower");
+        let policy = ker::pkg::scope::ScopePolicy::for_graph(&wb.graph).expect("scope policy");
+        ker::pkg::scope::instrument(&mut p, &policy);
+        p
+    } else {
+        let front = ker::driver::load_path(target).expect("load_path");
+        let checked = ker::driver::check_with(front, ker::driver::CheckOptions::default());
+        assert!(checked.ok(), "check failed:\n{}", checked.render());
+        ker::lower::lower_program_with(&checked, false, false).expect("lower")
+    };
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let inner = ker::host::StdHost::new()
+        .with_test_resolve_log(log.clone())
+        .with_test_resolver(move |name, port| {
+            for (k, ips) in &map {
+                if *k == name {
+                    let addrs: Vec<std::net::SocketAddr> = ips
+                        .iter()
+                        .map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), port))
+                        .collect();
+                    return Ok(addrs);
+                }
+            }
+            Err(ker::host::HostIoError {
+                kind: ker::host::IoKind::NotFound,
+                message: format!("E_NET_RESOLVE: `{name}` does not resolve"),
+            })
+        });
+    let mut host = CaptureStdHost { inner, stdout: String::new() };
+    ker::eval::run_main_with(&prog, &mut host).expect("eval run_main_with");
+    let queries = log.lock().unwrap().clone();
+    (host.stdout, queries)
+}
+
 #[test]
 fn net_dial_round_trips_bytes_and_refuses_invalid_and_non_public_hosts() {
     let t = TempDir::new("net");
-    t.write("net.ker", NET);
+    t.write("net.ker", NET_IP_AND_SSRF);
     let mut outs = Vec::new();
-    for (backend, log) in [("--eval", "eval.log"), ("--native-only", "native.log")] {
-        let envs = [("KER_TEST_RESOLVE", OsString::from("internal.test=127.0.0.1|10.1.2.3")), ("KER_TEST_RESOLVE_LOG", t.path(log).into_os_string())];
+    for backend in ["--eval", "--native-only"] {
         let mut args = vec!["run", backend];
         if backend == "--native-only" {
             args.extend(["--asan", "--stats"]);
         }
         args.push("net.ker");
-        let o = ker_env(&t.0, &os(&args), &envs);
+        let o = ker_env(&t.0, &os(&args), &[]);
         assert_clean(backend, &text(&o.stderr));
         assert_ok(backend, &o);
         let out = text(&o.stdout);
         if backend == "--native-only" {
             assert_eq!(live_bytes(&out), 0, "{out}");
         }
-        // Only the two well-formed names were ever looked up.
-        assert_eq!(std::fs::read_to_string(t.path(log)).unwrap(), "internal.test\ninternal.test\nnope.test\n", "{backend}");
         outs.push(program_output(&out));
     }
     assert_eq!(outs[0], outs[1], "the evaluator and the native binary disagree");
@@ -830,26 +974,44 @@ fn net_dial_round_trips_bytes_and_refuses_invalid_and_non_public_hosts() {
     assert_eq!(l[2], "Ok(4)");
     assert_eq!(l[3], "Ok(b\"pong\")");
     assert_eq!(l[4], "Ok(b\"\")");
-    // A root package's non-public dial with public_only = false connects to
-    // the first approved address.
-    assert_eq!(l[5], "connected");
     let invalid = |h: &str| format!("IoError(InvalidInput, \"{h}\", \"E_NET_INVALID: `{h}` is not an IP literal or a lowercase DNS name\")");
-    assert_eq!(l[6], invalid("0x7f.1"));
-    assert_eq!(l[7], invalid("2130706433"));
-    assert_eq!(l[8], invalid("Example.com"));
-    assert_eq!(l[9], invalid("a..b"));
-    assert_eq!(l[10], invalid("-a.com"));
+    assert_eq!(l[5], invalid("0x7f.1"));
+    assert_eq!(l[6], invalid("2130706433"));
+    assert_eq!(l[7], invalid("Example.com"));
+    assert_eq!(l[8], invalid("a..b"));
+    assert_eq!(l[9], invalid("-a.com"));
     let ssrf = |h: &str, ip: &str| format!("IoError(PermissionDenied, \"{h}\", \"E_NET_DENIED: `{h}` resolves to the non-public address {ip}\")");
-    assert_eq!(l[11], ssrf("169.254.169.254", "169.254.169.254"));
-    assert_eq!(l[12], ssrf("10.0.0.1", "10.0.0.1"));
-    assert_eq!(l[13], ssrf("127.0.0.1", "127.0.0.1"));
-    assert_eq!(l[14], ssrf("::ffff:127.0.0.1", "::ffff:127.0.0.1"));
-    assert_eq!(l[15], ssrf("[::ffff:7f00:1]", "::ffff:127.0.0.1"));
-    assert_eq!(l[16], ssrf("64:ff9b::7f00:1", "64:ff9b::7f00:1"));
-    assert_eq!(l[17], ssrf("::1", "::1"));
-    assert_eq!(l[18], ssrf("internal.test", "127.0.0.1"));
-    assert_eq!(l[19], "IoError(InvalidInput, \"127.0.0.1\", \"E_NET_INVALID: port 0 is out of range\")");
-    assert_eq!(l[20], "IoError(NotFound, \"nope.test\", \"E_NET_RESOLVE: `nope.test` does not resolve\")");
+    assert_eq!(l[10], ssrf("169.254.169.254", "169.254.169.254"));
+    assert_eq!(l[11], ssrf("10.0.0.1", "10.0.0.1"));
+    assert_eq!(l[12], ssrf("127.0.0.1", "127.0.0.1"));
+    assert_eq!(l[13], ssrf("192.0.0.1", "192.0.0.1"));
+    assert_eq!(l[14], ssrf("198.18.0.1", "198.18.0.1"));
+    assert_eq!(l[15], ssrf("192.0.2.1", "192.0.2.1"));
+    assert_eq!(l[16], ssrf("198.51.100.1", "198.51.100.1"));
+    assert_eq!(l[17], ssrf("203.0.113.1", "203.0.113.1"));
+    assert_eq!(l[18], ssrf("::ffff:127.0.0.1", "::ffff:127.0.0.1"));
+    assert_eq!(l[19], ssrf("[::ffff:7f00:1]", "::ffff:127.0.0.1"));
+    assert_eq!(l[20], ssrf("64:ff9b::7f00:1", "64:ff9b::7f00:1"));
+    assert_eq!(l[21], ssrf("64:ff9b:1::1", "64:ff9b:1::1"));
+    assert_eq!(l[22], ssrf("2001:db8::1", "2001:db8::1"));
+    assert_eq!(l[23], ssrf("2002:101:101::1", "2002:101:101::1"));
+    assert_eq!(l[24], ssrf("2001::1", "2001::1"));
+    assert_eq!(l[25], ssrf("::1.1.1.1", "::101:101"));
+    assert_eq!(l[26], ssrf("::1", "::1"));
+    assert_eq!(l[27], "IoError(InvalidInput, \"127.0.0.1\", \"E_NET_INVALID: port 0 is out of range\")");
+
+    // In-process injected resolver (zero ambient env or filesystem side effects):
+    let dns_file = t.write("net_dns.ker", NET_DNS);
+    let (dns_out, queries) = eval_path_with_test_resolver(
+        &dns_file,
+        vec![("internal.test", vec!["127.0.0.1", "10.1.2.3"])],
+    );
+    assert_eq!(queries, vec!["internal.test", "internal.test", "nope.test"]);
+    let dl: Vec<&str> = dns_out.lines().collect();
+    assert_eq!(dl[0], "connected");
+    assert_eq!(dl[1], invalid("0x7f.1"));
+    assert_eq!(dl[2], ssrf("internal.test", "127.0.0.1"));
+    assert_eq!(dl[3], "IoError(NotFound, \"nope.test\", \"E_NET_RESOLVE: `nope.test` does not resolve\")");
 }
 
 #[test]
@@ -866,10 +1028,34 @@ fn dial_host_classification_units() {
     }
     assert!(matches!(dial_host("a.example.com"), Ok(DialHost::Name(_))));
     let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    for np in ["0.1.2.3", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.1.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe"] {
+    for np in [
+        "0.1.2.3", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1",
+        "169.254.169.254", "172.16.0.1", "172.31.255.255",
+        "192.0.0.0", "192.0.0.1", "192.0.0.255",
+        "192.0.2.0", "192.0.2.1", "192.0.2.255",
+        "192.168.1.1",
+        "198.18.0.0", "198.18.0.1", "198.19.255.255",
+        "198.51.100.0", "198.51.100.42", "198.51.100.255",
+        "203.0.113.0", "203.0.113.9", "203.0.113.255",
+        "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::1.1.1.1", "::127.0.0.1",
+        "fc00::1", "fd12::1", "fe80::1", "ff02::1",
+        "2001:db8::", "2001:db8::1", "2001:db8:ffff::1",
+        "2002::1", "2002:0101:0101::1",
+        "2001::1", "2001:0:4136:e378::1",
+        "64:ff9b:1::", "64:ff9b:1::1", "64:ff9b:1:ffff::1",
+        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:192.0.2.1", "::ffff:198.18.0.1",
+        "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::c000:201",
+    ] {
         assert!(!ip_is_public(&ip(np)), "{np} is public");
     }
-    for p in ["1.1.1.1", "93.184.216.34", "100.128.0.1", "172.32.0.1", "2606:4700::1111", "::ffff:1.1.1.1", "64:ff9b::101:101"] {
+    for p in [
+        "1.1.1.1", "93.184.216.34", "100.128.0.1", "172.32.0.1",
+        "192.0.1.1", "192.0.3.1", "198.17.255.255", "198.20.0.1",
+        "198.51.101.1", "203.0.114.1",
+        "2606:4700::1111", "2001:4860:4860::8888", "2001:db9::1", "2003::1", "64:ff9b:2::1",
+        "::ffff:1.1.1.1", "64:ff9b::101:101",
+    ] {
         assert!(ip_is_public(&ip(p)), "{p} is not public");
     }
     assert!(host_matches("*.example.com", "a.example.com"));
@@ -918,28 +1104,224 @@ fn wildcard_net_hosts_match_proper_subdomains_only_before_any_dns_query() {
     t.write("app/ker.toml", &manifest("app", &["wild"]));
     t.write("app/src/main.ker", WILD_APP);
     let app = t.path("app");
-    let resolve = OsString::from("a.example.com=127.0.0.1;b.a.example.com=127.0.0.1;example.com=127.0.0.1;evilexample.com=127.0.0.1");
+
+    // 1. In-process Rust evaluator with explicit test resolver & query log (zero env/FS hooks).
+    let fake_dns = || {
+        vec![
+            ("a.example.com", vec!["127.0.0.1"]),
+            ("b.a.example.com", vec!["127.0.0.1"]),
+            ("example.com", vec!["127.0.0.1"]),
+            ("evilexample.com", vec!["127.0.0.1"]),
+        ]
+    };
 
     grant_all(&app, &[("wild", "caps = [\"Net\"]\nnet_hosts = [\"*.example.com\", \"127.0.0.1\"]")]);
-    for (i, backend) in ["--eval", "--native-only"].into_iter().enumerate() {
-        let log = t.path(&format!("w{i}.log"));
-        let envs = [("KER_TEST_RESOLVE", resolve.clone()), ("KER_TEST_RESOLVE_LOG", log.clone().into_os_string())];
-        let o = ker_env(&app, &os(&["run", backend, "."]), &envs);
-        assert_ok(backend, &o);
-        let out = text(&o.stdout);
-        let l: Vec<&str> = out.lines().collect();
-        assert_eq!(l[0], "connected", "{backend}: {out}");
-        assert!(l[1].contains("E_NET_DENIED: ker.caps: dependency `wild` may dial only `*.example.com`, `127.0.0.1` (not `example.com`)"), "{backend}: {out}");
-        assert!(l[2].contains("E_NET_DENIED: ker.caps: dependency `wild` may dial only `*.example.com`, `127.0.0.1` (not `evilexample.com`)"), "{backend}: {out}");
-        assert_eq!(l[3], "connected", "{backend}: {out}");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "a.example.com\nb.a.example.com\n", "{backend}: a denied name was looked up");
-    }
-
-    // A name granted by pattern that resolves to a non-public address
-    // needs that address granted literally.
-    grant_all(&app, &[("wild", "caps = [\"Net\"]\nnet_hosts = [\"*.example.com\"]")]);
-    let envs = [("KER_TEST_RESOLVE", resolve)];
-    let out = parity_env(&app, ".", &envs);
+    let (out, queries) = eval_path_with_test_resolver(&app, fake_dns());
     let l: Vec<&str> = out.lines().collect();
-    assert!(l[0].contains("E_NET_DENIED: ker.caps: dependency `wild` may not dial `a.example.com`: it resolves to the non-public address 127.0.0.1, which its grant does not list"), "{out}");
+    assert_eq!(l[0], "connected", "eval: {out}");
+    assert!(l[1].contains("E_NET_DENIED: ker.caps: dependency `wild` may dial only `*.example.com`, `127.0.0.1` (not `example.com`)"), "eval: {out}");
+    assert!(l[2].contains("E_NET_DENIED: ker.caps: dependency `wild` may dial only `*.example.com`, `127.0.0.1` (not `evilexample.com`)"), "eval: {out}");
+    assert_eq!(l[3], "connected", "eval: {out}");
+    assert_eq!(queries, vec!["a.example.com", "b.a.example.com"], "a denied name was looked up");
+
+    // A name granted by pattern that resolves to a non-public address needs that address granted literally.
+    grant_all(&app, &[("wild", "caps = [\"Net\"]\nnet_hosts = [\"*.example.com\"]")]);
+    let (out2, queries2) = eval_path_with_test_resolver(&app, fake_dns());
+    let l2: Vec<&str> = out2.lines().collect();
+    assert!(l2[0].contains("E_NET_DENIED: ker.caps: dependency `wild` may not dial `a.example.com`: it resolves to the non-public address 127.0.0.1, which its grant does not list"), "{out2}");
+    assert_eq!(queries2, vec!["a.example.com", "b.a.example.com"]);
+
+    // 2. Test-only C harness compiling runtime/rt_net.c with -DKER_TEST_NET_HOOKS under ASan+UBSan
+    //    to verify the exact C scope-chain & pre-DNS check invariants without polluting release builds!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rt_dir = repo_root.join("runtime");
+    let harness_c = t.write(
+        "test_rt_net_wild.c",
+        r#"#include "runtime_v2.h"
+#include <arpa/inet.h>
+#include <assert.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct { int port; } RunArg;
+
+static void check_case(KtCtx *c, const char *spec_s, const char *host_s, int port, int expect_ok, const char *expect_sub) {
+    KtStorage *spec = kt_str_new(c, spec_s, strlen(spec_s));
+    KtStorage *host = kt_str_new(c, host_s, strlen(host_s));
+    KtStorage *checked = kt_caps_check_dial(c, spec, host);
+    int fd = -1;
+    char msg[512];
+    int32_t rc = kt_net_dial_connect(checked, (int64_t)port, 0, &fd, msg, sizeof msg);
+    if (expect_ok) {
+        assert(rc == KT_IO_OK && fd >= 0);
+        close(fd);
+    } else {
+        assert(rc == KT_IO_PERMISSION_DENIED && fd < 0);
+        assert(strstr(msg, expect_sub) != NULL);
+    }
+    kt_drop(c, &checked->h);
+    kt_drop(c, &host->h);
+    kt_drop(c, &spec->h);
+}
+
+static void thunk(KtCtx *c, void *arg) {
+    int port = ((RunArg *)arg)->port;
+    const char *spec_both = "wild\x01*.example.com\x02" "127.0.0.1";
+    check_case(c, spec_both, "a.example.com", port, 1, "");
+    check_case(c, spec_both, "example.com", port, 0, "E_NET_DENIED: ker.caps: dependency `wild`");
+    check_case(c, spec_both, "evilexample.com", port, 0, "E_NET_DENIED: ker.caps: dependency `wild`");
+    check_case(c, spec_both, "b.a.example.com", port, 1, "");
+
+    const char *spec_wild_only = "wild\x01*.example.com";
+    check_case(c, spec_wild_only, "a.example.com", port, 0, "resolves to the non-public address 127.0.0.1");
+}
+
+int main(void) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(srv, (struct sockaddr *)&addr, sizeof addr) == 0);
+    assert(listen(srv, 8) == 0);
+    socklen_t alen = sizeof addr;
+    assert(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0);
+    int port = ntohs(addr.sin_port);
+
+    KtCtx *ctx = kt_ctx_new();
+    assert(ctx != NULL);
+    RunArg ra = { port };
+    assert(kt_ctx_run(ctx, thunk, &ra) == 0);
+    kt_ctx_free(ctx);
+    close(srv);
+    puts("RT_NET_WILD_OK");
+    return 0;
+}
+"#,
+    );
+    let harness_bin = t.path("test_rt_net_wild");
+    let cc_bin = std::env::var("CC").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "cc".into());
+    let mut cc_parts = cc_bin.split_ascii_whitespace();
+    let cc_exe = cc_parts.next().unwrap_or("cc");
+    let comp = Command::new(cc_exe)
+        .args(cc_parts)
+        .args([
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DKER_TEST_NET_HOOKS",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-I",
+        ])
+        .arg(&rt_dir)
+        .arg(&harness_c)
+        .arg(rt_dir.join("rt_net.c"))
+        .arg(rt_dir.join("rt_async.c"))
+        .arg(rt_dir.join("rt_collections.c"))
+        .arg(rt_dir.join("runtime_v2.c"))
+        .arg("-lm")
+        .arg("-lpthread")
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile test_rt_net_wild");
+    assert!(comp.status.success(), "compile test_rt_net_wild failed:\n{}", text(&comp.stderr));
+
+    let c_log = t.path("rt_net_wild.log");
+    let run = Command::new(&harness_bin)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("KER_TEST_RESOLVE", "a.example.com=127.0.0.1;b.a.example.com=127.0.0.1;example.com=127.0.0.1;evilexample.com=127.0.0.1")
+        .env("KER_TEST_RESOLVE_LOG", &c_log)
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .output()
+        .expect("run test_rt_net_wild");
+    assert_clean("test_rt_net_wild", &text(&run.stderr));
+    assert_ok("test_rt_net_wild", &run);
+    assert!(text(&run.stdout).contains("RT_NET_WILD_OK"), "{}", both(&run));
+    assert_eq!(
+        std::fs::read_to_string(&c_log).unwrap(),
+        "a.example.com\nb.a.example.com\na.example.com\n",
+        "C runtime queried a denied hostname"
+    );
+}
+
+#[test]
+fn release_binaries_and_ker_run_ignore_ker_test_resolve_env_hooks() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+
+    let t = TempDir::new("no-dns-hook");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop_bg = stop.clone();
+    let hits_bg = hits.clone();
+    let bg = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok((_s, _)) = listener.accept() {
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    t.write(
+        "probe.ker",
+        &format!(
+            "fn main() ! {{Console, Net}} {{\n  match net::dial(\"env-hook-blocked.invalid\", {port}, false) {{\n    Ok(c) => {{ net::close(c); println(\"CONNECTED\") }},\n    Err(e) => println(show(e)),\n  }}\n}}\n"
+        ),
+    );
+    let bin = t.path("probe-bin");
+    let built = ker_in(&t.0, &["build", "probe.ker", "--out", bin.to_str().unwrap()]);
+    assert_ok("build probe", &built);
+
+    let log_eval = t.path("eval_should_not_exist.log");
+    let log_native = t.path("native_should_not_exist.log");
+
+    let eval_out = ker_env(
+        &t.0,
+        &os(&["run", "--eval", "probe.ker"]),
+        &[
+            ("KER_TEST_RESOLVE", OsString::from("env-hook-blocked.invalid=127.0.0.1")),
+            ("KER_TEST_RESOLVE_LOG", log_eval.clone().into_os_string()),
+        ],
+    );
+    assert_ok("eval probe", &eval_out);
+    assert!(
+        text(&eval_out.stdout).contains("E_NET_RESOLVE"),
+        "ker run --eval must ignore KER_TEST_RESOLVE:\n{}",
+        both(&eval_out)
+    );
+    assert!(!log_eval.exists(), "ker run --eval must NOT create KER_TEST_RESOLVE_LOG file!");
+
+    let nat_out = Command::new(&bin)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("KER_TEST_RESOLVE", "env-hook-blocked.invalid=127.0.0.1")
+        .env("KER_TEST_RESOLVE_LOG", &log_native)
+        .output()
+        .expect("run compiled probe-bin");
+    assert_ok("native probe", &nat_out);
+    assert!(
+        text(&nat_out.stdout).contains("E_NET_RESOLVE"),
+        "compiled Ker binary must ignore KER_TEST_RESOLVE:\n{}",
+        both(&nat_out)
+    );
+    assert!(!log_native.exists(), "compiled Ker binary must NOT create KER_TEST_RESOLVE_LOG file!");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = bg.join();
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "ambient KER_TEST_RESOLVE must never redirect a dial!");
 }

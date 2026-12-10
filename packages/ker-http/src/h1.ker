@@ -573,10 +573,6 @@ total fn analyze_framing(
           break
         }
         Some(n) => {
-          if n > cap {
-            err = Some(LimitExceeded("Content-Length {n} exceeds max_body {cap}"))
-            break
-          }
           cl_val = n
         }
       }
@@ -592,14 +588,22 @@ total fn analyze_framing(
       } else if has_te {
         Ok(Chunked)
       } else if cl_count == 1 {
-        Ok(FixedLength(cl_val))
+        if cl_val > cap {
+          Err(LimitExceeded("Content-Length {cl_val} exceeds max_body {cap}"))
+        } else {
+          Ok(FixedLength(cl_val))
+        }
       } else {
         Ok(CloseDelimited)
       }
     } else if has_te {
       Ok(Chunked)
     } else if cl_count == 1 {
-      Ok(FixedLength(cl_val))
+      if cl_val > cap {
+        Err(LimitExceeded("Content-Length {cl_val} exceeds max_body {cap}"))
+      } else {
+        Ok(FixedLength(cl_val))
+      }
     } else {
       Ok(FixedLength(0))
     },
@@ -726,6 +730,214 @@ pub total fn parse_request_head(
   }
 }
 
+pub type ChunkedPhase =
+  | ChunkSizeLine
+  | ChunkData(Int)
+  | ChunkDataCrLf
+  | ChunkTrailers
+  | ChunkDone
+
+pub struct ChunkedDecoder {
+  phase: ChunkedPhase,
+  max_body: Int,
+  wire_seen: Int,
+  wire_cap: Int,
+  pending: Array[Int],
+  out: Array[Int],
+}
+
+/// Create a fresh incremental O(N) chunked transfer-encoding decoder with
+/// overflow-safe wire framing cap.
+pub total fn chunked_decoder_new(max_body: Int) -> Result[ChunkedDecoder, HttpError] {
+  let cap = if max_body < 0 { 0 } else { max_body }
+  match checked_add(cap, 65536) {
+    None => Err(LimitExceeded("max_body {cap} exceeds safe chunked framing limit")),
+    Some(s) => {
+      let wire_cap = match checked_add(s, cap) {
+        Some(s2) => s2,
+        None => s,
+      }
+      Ok(ChunkedDecoder { phase: ChunkSizeLine, max_body: cap, wire_seen: 0, wire_cap, pending: [], out: [] })
+    }
+  }
+}
+
+pub total fn chunked_decoder_done(dec: ChunkedDecoder) -> Bool {
+  match dec.phase {
+    ChunkDone => true,
+    _ => false,
+  }
+}
+
+pub total fn chunked_decoder_body(dec: ChunkedDecoder) -> Bytes {
+  arr_to_bytes(dec.out)
+}
+
+/// Feed a chunk of wire bytes into an incremental chunked decoder, visiting
+/// every wire byte at most once (O(N) even for 1-byte-at-a-time slow-drip).
+/// Returns `(next_decoder, consumed_bytes_from_chunk)`.
+pub total fn chunked_decoder_feed(
+  dec0: ChunkedDecoder,
+  chunk: Array[Int],
+) -> Result[(ChunkedDecoder, Int), HttpError] {
+  var phase = dec0.phase
+  let cap = dec0.max_body
+  var wire_seen = dec0.wire_seen
+  let wire_cap = dec0.wire_cap
+  var pending = dec0.pending
+  var out = dec0.out
+  var idx = 0
+  var err: Option[HttpError] = None
+  for _ in range(0, len(chunk)) {
+    if idx >= len(chunk) or err != None { break }
+    match phase {
+      ChunkDone => break,
+      ChunkSizeLine => {
+        let b = byte_at(chunk, idx)
+        idx += 1
+        if b == 0 {
+          err = Some(ProtocolError("NUL byte in chunk size line"))
+        } else if len(pending) > 0 and byte_at(pending, len(pending) - 1) == 13 {
+          if b != 10 {
+            err = Some(ProtocolError("bare CR in chunk size line"))
+          } else {
+            let line_len = len(pending) - 1
+            var hex_end = line_len
+            var ext_bad = false
+            for i in range(0, line_len) {
+              if byte_at(pending, i) == 59 {
+                hex_end = i
+                for j in range(i + 1, line_len) {
+                  let eb = byte_at(pending, j)
+                  if eb == 0 or eb == 127 or (eb < 32 and eb != 9) {
+                    ext_bad = true
+                    break
+                  }
+                }
+                break
+              }
+            }
+            if ext_bad {
+              err = Some(ProtocolError("invalid control character in chunk extension"))
+            } else {
+              match parse_hex_checked(pending, 0, hex_end) {
+                None => {
+                  err = Some(ProtocolError("invalid or overflowing chunk size"))
+                }
+                Some(chunk_size) => {
+                  pending = []
+                  if chunk_size == 0 {
+                    phase = ChunkTrailers
+                  } else if chunk_size > cap {
+                    err = Some(LimitExceeded("chunked body exceeds max_body {cap}"))
+                  } else {
+                    match checked_add(len(out), chunk_size) {
+                      None => {
+                        err = Some(LimitExceeded("chunked body size overflow"))
+                      }
+                      Some(total_len) => if total_len > cap {
+                        err = Some(LimitExceeded("chunked body exceeds max_body {cap}"))
+                      } else {
+                        phase = ChunkData(chunk_size)
+                      },
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else if b == 10 {
+          err = Some(ProtocolError("bare LF in chunk size line"))
+        } else {
+          pending = push(pending, b)
+          if len(pending) >= 1024 {
+            err = Some(LimitExceeded("chunk size header line exceeds 1024 bytes"))
+          }
+        }
+      }
+      ChunkData(rem) => {
+        let avail = len(chunk) - idx
+        let take = if rem < avail { rem } else { avail }
+        for k in range(idx, idx + take) {
+          if 0 <= k and k < len(chunk) {
+            out = push(out, chunk[k])
+          }
+        }
+        idx += take
+        if rem - take == 0 {
+          phase = ChunkDataCrLf
+        } else {
+          phase = ChunkData(rem - take)
+        }
+      }
+      ChunkDataCrLf => {
+        let b = byte_at(chunk, idx)
+        idx += 1
+        if len(pending) == 0 {
+          if b != 13 {
+            err = Some(ProtocolError("missing CRLF after chunk payload"))
+          } else {
+            pending = push(pending, b)
+          }
+        } else if b != 10 {
+          err = Some(ProtocolError("missing CRLF after chunk payload"))
+        } else {
+          pending = []
+          phase = ChunkSizeLine
+        }
+      }
+      ChunkTrailers => {
+        let b = byte_at(chunk, idx)
+        idx += 1
+        if b == 0 {
+          err = Some(ProtocolError("NUL byte in HTTP headers"))
+        } else if len(pending) > 0 and byte_at(pending, len(pending) - 1) == 13 and b != 10 {
+          err = Some(ProtocolError("bare CR in HTTP headers"))
+        } else if b == 10 and (len(pending) == 0 or byte_at(pending, len(pending) - 1) != 13) {
+          err = Some(ProtocolError("bare LF in HTTP headers"))
+        } else {
+          pending = push(pending, b)
+          let plen = len(pending)
+          if plen == 2 and byte_at(pending, 0) == 13 and byte_at(pending, 1) == 10 {
+            pending = []
+            phase = ChunkDone
+          } else if plen >= 4 and byte_at(pending, plen - 4) == 13 and byte_at(pending, plen - 3) == 10 and byte_at(pending, plen - 2) == 13 and byte_at(pending, plen - 1) == 10 {
+            match parse_header_lines(pending, 0, plen - 2) {
+              Err(e) => {
+                err = Some(e)
+              }
+              Ok(_) => {
+                pending = []
+                phase = ChunkDone
+              }
+            }
+          } else if plen >= 16384 {
+            err = Some(LimitExceeded("HTTP header block exceeds 16384 bytes"))
+          }
+        }
+      }
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => match checked_add(wire_seen, idx) {
+      None => Err(LimitExceeded("chunked wire framing exceeded safety cap")),
+      Some(next_wire) => {
+        wire_seen = next_wire
+        let is_done = match phase {
+          ChunkDone => true,
+          _ => false,
+        }
+        if not is_done and wire_seen > wire_cap {
+          Err(LimitExceeded("chunked wire framing exceeded safety cap"))
+        } else {
+          Ok((ChunkedDecoder { phase, max_body: cap, wire_seen, wire_cap, pending, out }, idx))
+        }
+      }
+    },
+  }
+}
+
 /// Incrementally decode an HTTP/1.1 `Transfer-Encoding: chunked` stream.
 ///
 /// Returns `Ok(None)` when `buf` is a valid incomplete prefix, `Ok(Some((body, consumed)))`
@@ -734,163 +946,16 @@ pub total fn decode_chunked_stream(
   buf: Array[Int],
   max_body: Int,
 ) -> Result[Option[(Bytes, Int)], HttpError] {
-  let cap = if max_body < 0 { 0 } else { max_body }
-  var out: Array[Int] = []
-  var pos = 0
-  var res: Option[Result[Option[(Bytes, Int)], HttpError]] = None
-  for _ in range(0, len(buf) + 1) {
-    if pos >= len(buf) {
-      res = Some(Ok(None))
-      break
-    }
-    // Scan chunk-size line up to CRLF (max 1024 bytes per chunk header line).
-    let line_limit = if pos + 1024 < len(buf) { pos + 1024 } else { len(buf) }
-    var crlf = -1
-    var line_err: Option[HttpError] = None
-    for i in range(pos, line_limit) {
-      let b = byte_at(buf, i)
-      if b == 0 {
-        line_err = Some(ProtocolError("NUL byte in chunk size line"))
-        break
-      }
-      if b == 10 {
-        line_err = Some(ProtocolError("bare LF in chunk size line"))
-        break
-      }
-      if b == 13 {
-        if i + 1 >= len(buf) {
-          // Need next byte to confirm LF.
-          break
-        }
-        if byte_at(buf, i + 1) != 10 {
-          line_err = Some(ProtocolError("bare CR in chunk size line"))
-          break
-        }
-        crlf = i
-        break
-      }
-    }
-    match line_err {
-      Some(e) => {
-        res = Some(Err(e))
-        break
-      }
-      None => (),
-    }
-    if crlf < 0 {
-      if len(buf) - pos >= 1024 {
-        res = Some(Err(LimitExceeded("chunk size header line exceeds 1024 bytes")))
+  match chunked_decoder_new(max_body) {
+    Err(e) => Err(e),
+    Ok(dec0) => match chunked_decoder_feed(dec0, buf) {
+      Err(e) => Err(e),
+      Ok((dec, consumed)) => if chunked_decoder_done(dec) {
+        Ok(Some((chunked_decoder_body(dec), consumed)))
       } else {
-        res = Some(Ok(None))
-      }
-      break
-    }
-    // Optional chunk extension starts at `;` (59); reject control chars in it.
-    var hex_end = crlf
-    var ext_bad = false
-    for i in range(pos, crlf) {
-      let b = byte_at(buf, i)
-      if b == 59 {
-        hex_end = i
-        for j in range(i + 1, crlf) {
-          let eb = byte_at(buf, j)
-          if eb == 0 or eb == 127 or (eb < 32 and eb != 9) {
-            ext_bad = true
-            break
-          }
-        }
-        break
-      }
-    }
-    if ext_bad {
-      res = Some(Err(ProtocolError("invalid control character in chunk extension")))
-      break
-    }
-    match parse_hex_checked(buf, pos, hex_end) {
-      None => {
-        res = Some(Err(ProtocolError("invalid or overflowing chunk size")))
-        break
-      }
-      Some(chunk_size) => {
-        let data_start = crlf + 2
-        if chunk_size == 0 {
-          // Consume optional trailer headers ending in empty line `\r\n`.
-          if data_start + 2 > len(buf) {
-            res = Some(Ok(None))
-            break
-          }
-          if byte_at(buf, data_start) == 13 and byte_at(buf, data_start + 1) == 10 {
-            res = Some(Ok(Some((arr_to_bytes(out), data_start + 2))))
-            break
-          }
-          // Non-empty trailer block: find `\r\n\r\n` within 16 KiB.
-          let trailer_slice = slice_arr(buf, data_start, len(buf))
-          match find_header_end(trailer_slice, 16384) {
-            Err(e) => {
-              res = Some(Err(e))
-              break
-            }
-            Ok(None) => {
-              res = Some(Ok(None))
-              break
-            }
-            Ok(Some(tr_end)) => match parse_header_lines(trailer_slice, 0, tr_end - 2) {
-              Err(e) => {
-                res = Some(Err(e))
-                break
-              }
-              Ok(_) => {
-                res = Some(Ok(Some((arr_to_bytes(out), data_start + tr_end))))
-                break
-              }
-            },
-          }
-        } else {
-          if chunk_size > cap {
-            res = Some(Err(LimitExceeded("chunked body exceeds max_body {cap}")))
-            break
-          }
-          match checked_add(len(out), chunk_size) {
-            None => {
-              res = Some(Err(LimitExceeded("chunked body size overflow")))
-              break
-            }
-            Some(total_len) => {
-              if total_len > cap {
-                res = Some(Err(LimitExceeded("chunked body exceeds max_body {cap}")))
-                break
-              }
-            }
-          }
-          match checked_add(data_start, chunk_size) {
-            None => {
-              res = Some(Err(LimitExceeded("chunked body offset overflow")))
-              break
-            }
-            Some(data_end) => {
-              if data_end + 2 > len(buf) {
-                res = Some(Ok(None))
-                break
-              }
-              if byte_at(buf, data_end) != 13 or byte_at(buf, data_end + 1) != 10 {
-                res = Some(Err(ProtocolError("missing CRLF after chunk payload")))
-                break
-              }
-              for k in range(data_start, data_end) {
-                if 0 <= k and k < len(buf) {
-                  out = push(out, buf[k])
-                }
-              }
-              pos = data_end + 2
-            }
-          }
-        }
-      }
-    }
-  }
-  match res {
-    Some(r) => r,
-    None => Err(ProtocolError("chunked decoder did not terminate cleanly")),
+        Ok(None)
+      },
+    },
   }
 }
 
@@ -905,42 +970,69 @@ pub total fn decode_chunked(data: Bytes, max_body: Int) -> Result[Bytes, HttpErr
 }
 
 /// Parse a complete HTTP/1.1 response from `Bytes` (pure helper).
+/// Consumes up to 16 interim `1xx` responses (rejecting `101 Switching Protocols`).
 pub total fn parse_response(
   wire: Bytes,
   req_method: String,
   max_body: Int,
 ) -> Result[Response, HttpError] {
-  let raw = bytes::to_array(wire)
-  match find_header_end(raw, max_header_bytes()) {
-    Err(e) => Err(e),
-    Ok(None) => Err(ProtocolError("incomplete HTTP response headers")),
-    Ok(Some(hdr_end)) => match parse_response_head(raw, hdr_end, req_method, max_body) {
-      Err(e) => Err(e),
-      Ok(head) => {
-        let rest = slice_arr(raw, hdr_end, len(raw))
-        match head.framing {
-          NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
-          FixedLength(cl) => if len(rest) < cl {
-            Err(ProtocolError("truncated HTTP response body"))
-          } else {
-            Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(slice_arr(rest, 0, cl)) })
-          },
-          Chunked => match decode_chunked_stream(rest, max_body) {
-            Err(e) => Err(e),
-            Ok(None) => Err(ProtocolError("truncated chunked response body")),
-            Ok(Some((body, _))) => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body }),
-          },
-          CloseDelimited => {
-            let cap = if max_body < 0 { 0 } else { max_body }
-            if len(rest) > cap {
-              Err(LimitExceeded("response body exceeds max_body {cap}"))
+  var raw = bytes::to_array(wire)
+  var interim = 0
+  var out: Option[Result[Response, HttpError]] = None
+  for _ in range(0, 18) {
+    if out != None { break }
+    match find_header_end(raw, max_header_bytes()) {
+      Err(e) => {
+        out = Some(Err(e))
+      }
+      Ok(None) => {
+        out = Some(Err(ProtocolError("incomplete HTTP response headers")))
+      }
+      Ok(Some(hdr_end)) => match parse_response_head(raw, hdr_end, req_method, max_body) {
+        Err(e) => {
+          out = Some(Err(e))
+        }
+        Ok(head) => {
+          let rest = slice_arr(raw, hdr_end, len(raw))
+          if head.status == 101 {
+            out = Some(Err(ProtocolError("HTTP 101 Switching Protocols is not supported")))
+          } else if head.status >= 100 and head.status < 200 {
+            interim += 1
+            if interim > 16 {
+              out = Some(Err(LimitExceeded("too many interim 1xx HTTP responses (limit 16)")))
             } else {
-              Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(rest) })
+              raw = rest
             }
+          } else {
+            out = Some(match head.framing {
+              NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
+              FixedLength(cl) => if len(rest) < cl {
+                Err(ProtocolError("truncated HTTP response body"))
+              } else {
+                Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(slice_arr(rest, 0, cl)) })
+              },
+              Chunked => match decode_chunked_stream(rest, max_body) {
+                Err(e) => Err(e),
+                Ok(None) => Err(ProtocolError("truncated chunked response body")),
+                Ok(Some((body, _))) => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body }),
+              },
+              CloseDelimited => {
+                let cap = if max_body < 0 { 0 } else { max_body }
+                if len(rest) > cap {
+                  Err(LimitExceeded("response body exceeds max_body {cap}"))
+                } else {
+                  Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(rest) })
+                }
+              }
+            })
           }
         }
-      }
-    },
+      },
+    }
+  }
+  match out {
+    Some(r) => r,
+    None => Err(LimitExceeded("too many interim 1xx HTTP responses (limit 16)")),
   }
 }
 
@@ -1245,6 +1337,60 @@ test "h1 chunked edge cases and server request parser" {
   let req_smug = bytes::from_string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n")
   match parse_request(req_smug, 1024) {
     Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "h1 no-body responses (HEAD, 304, 204) allow Content-Length > max_body and validate syntax" {
+  // A5: HEAD 200 and GET 304 with Content-Length: 3 and max_body = 2 -> Ok with empty body
+  let head_200 = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+  match parse_response(head_200, "HEAD", 2) {
+    Ok(r) => {
+      assert r.status == 200
+      assert len(r.body) == 0
+      assert header_get(r.headers, "content-length") == Some("3")
+    }
+    Err(_) => assert false,
+  }
+  let get_304 = bytes::from_string("HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n")
+  match parse_response(get_304, "GET", 2) {
+    Ok(r) => {
+      assert r.status == 304
+      assert len(r.body) == 0
+    }
+    Err(_) => assert false,
+  }
+  let get_204 = bytes::from_string("HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\n")
+  match parse_response(get_204, "GET", 2) {
+    Ok(r) => {
+      assert r.status == 204
+      assert len(r.body) == 0
+    }
+    Err(_) => assert false,
+  }
+  // Syntax is still validated on HEAD / 304
+  let bad_head = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: +3\r\n\r\n")
+  match parse_response(bad_head, "HEAD", 2) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // F11: huge caller-supplied max_body near i64::MAX returns clean LimitExceeded, never traps
+  match chunked_decoder_new(9223372036854775807) {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // A2/F8: pure parse_response consumes 103 Early Hints and rejects 101 Switching Protocols
+  let eh = bytes::from_string("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+  match parse_response(eh, "GET", 1024) {
+    Ok(r) => {
+      assert r.status == 200
+      assert bytes::to_string(r.body) == Some("ok")
+    }
+    Err(_) => assert false,
+  }
+  let sw = bytes::from_string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+  match parse_response(sw, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
     _ => assert false,
   }
 }
