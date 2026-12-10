@@ -1,0 +1,2081 @@
+<!doctype html>
+<html lang="en" data-lens="simple" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/ker-mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+<script>
+  // Apply the saved theme and reading lens before first paint (app.js keeps them in sync afterwards).
+  (function () {
+    var d = document.documentElement;
+    try {
+      var t = window.localStorage.getItem("ker-site-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      d.setAttribute("data-theme", t);
+      var q = new URLSearchParams(window.location.search).get("lens");
+      var l = String(q || window.localStorage.getItem("ker-site-lens") || d.getAttribute("data-lens") || "simple").toLowerCase();
+      d.setAttribute("data-lens", l === "deep" || l === "fp" || l === "plt" ? "deep" : "simple");
+    } catch (e) {
+      /* storage unavailable: keep the page defaults */
+    }
+  })();
+</script>
+<script src="assets/app.js" defer></script>
+<title>Ker — Write it like Python. Trust it like a proof. Run it like C.</title>
+<meta name="description" content="Ker is a statically typed, capability-secure functional language: every effect, error and contract is in the signature, and immutable values are updated in place. Real programs, real compiler output, real benchmarks.">
+</head>
+<body>
+<header class="site-nav">
+  <div class="container nav-inner">
+    <a class="nav-brand" href="index.html" aria-label="Ker overview">
+      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+        <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+        <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+        <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+        <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+      </svg>
+      <span>Ker</span>
+      <span class="nav-version">v1.2</span>
+    </a>
+    <nav aria-label="Primary">
+      <ul class="nav-links">
+        <li><a href="index.html" aria-current="page">Overview</a></li>
+        <li><a href="fp.html">For FP &amp; PLT</a></li>
+        <li><a href="learn.html">Learn &amp; Course</a></li>
+        <li><a href="benchmarks.html">Benchmarks</a></li>
+      </ul>
+    </nav>
+    <div class="nav-controls">
+      <div class="lens-switch" role="group" aria-label="Reading lens">
+        <button type="button" class="lens-btn" data-lens-btn="simple" aria-pressed="true">Start Simple</button>
+        <button type="button" class="lens-btn" data-lens-btn="deep" aria-pressed="false">Go Deep</button>
+      </div>
+      <button type="button" class="icon-btn" data-theme-toggle aria-label="Switch theme" title="Switch theme"></button>
+      <button type="button" class="icon-btn nav-menu-btn" data-nav-toggle aria-expanded="false" aria-controls="nav-drawer" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="nav-drawer" id="nav-drawer" data-nav-drawer>
+    <nav class="nav-drawer-links" aria-label="Pages">
+      <a href="index.html" aria-current="page">Overview</a>
+      <a href="fp.html">For FP &amp; PLT</a>
+      <a href="learn.html">Learn &amp; Course</a>
+      <a href="benchmarks.html">Benchmarks</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ======================================================================
+     Hero
+     ====================================================================== -->
+<section class="hero">
+  <div class="container hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">Ker 1.2 · capability-secure functional programming</p>
+      <h1 class="display-title">Write it like Python. <em>Trust it like a proof.</em> Run it like C.</h1>
+      <p class="hero-thesis"><strong>Nothing ambient:</strong> every side effect, error, and contract appears in the signature — everything else is an immutable value updated in place.</p>
+      <p class="lead lens-simple">Ker reads like the Python you already write: loops, dictionaries, formatted strings, a mutable <code>var</code> when you want one. What changes is what you can rely on. A function that talks to the network, the disk or the clock says so in its type. A list you handed to someone else never changes under you. And the program your tests ran is the program you ship, compiled to native code through C.</p>
+      <p class="lead lens-deep">A strict language with row-polymorphic algebraic effects (<code>! {Store, Fail | e}</code>), Perceus reference counting with compile-time-checked FBIP reuse (<code>@fbip(0)</code>), Law Zero (<code>Ord : Eq</code>, a total order on floats), statically discharged <code>total fn</code> obligations, and digest-pinned capabilities for every dependency. One Rust binary with zero external crates: a reference evaluator and a C11 backend that must print the same bytes.</p>
+      <div class="callout callout-accent">
+        <div class="callout-title">Two ways to read this site</div>
+        Reading about Ker for the first time? Keep <strong>Start Simple</strong>. Coming from Haskell, Rust, OCaml or Koka? Flip to <strong>Go Deep</strong>. The switch lives in the top bar and changes every page.
+        <div class="lens-switch mt-1" role="group" aria-label="Reading lens">
+          <button type="button" class="lens-btn" data-lens-btn="simple" aria-pressed="true">Start Simple</button>
+          <button type="button" class="lens-btn" data-lens-btn="deep" aria-pressed="false">Go Deep</button>
+        </div>
+      </div>
+      <div class="btn-group mt-2">
+        <a class="btn btn-primary" href="learn.html">Start the 20-Lesson Course</a>
+        <a class="btn btn-secondary" href="fp.html?lens=fp">Deep-Dive for FP Bros</a>
+        <a class="btn btn-ghost" href="benchmarks.html">Read the Benchmarks</a>
+      </div>
+      <div class="receipt-strip">
+        <div class="receipt-stat"><strong>14/14</strong><span>site programs pass fmt, strict check, tests and eval&nbsp;==&nbsp;native under ASan</span></div>
+        <div class="receipt-stat"><strong>live_bytes=0</strong><span>at exit, for every one of them, on the native backend</span></div>
+        <div class="receipt-stat"><strong>0 crates</strong><span>external Rust dependencies in <code>Cargo.toml</code></span></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="workbench" data-tabs>
+        <div class="workbench-tabs" role="tablist" aria-label="Example programs">
+          <button type="button" class="workbench-tab is-active" role="tab" data-tab="checkout" aria-selected="true">Everyday Clarity</button>
+          <button type="button" class="workbench-tab" role="tab" data-tab="bank" aria-selected="false">Atomic Rollback</button>
+          <button type="button" class="workbench-tab" role="tab" data-tab="bayes" aria-selected="false">Multi-Shot Bayes</button>
+          <button type="button" class="workbench-tab" role="tab" data-tab="backprop" aria-selected="false">Effect Backprop</button>
+          <button type="button" class="workbench-tab" role="tab" data-tab="tensor" aria-selected="false">GPU Tensors &amp; AD</button>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="checkout" role="tabpanel" aria-label="Everyday Clarity">
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/01_checkout.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#wb-checkout">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="01_checkout.ker"><code id="wb-checkout">effect Pricing { price(item: String) -&gt; Int }
+
+/// Total cost in cents for a non-empty order. Pure except for `Pricing` and `Throw[String]`.
+total fn checkout(items: Array[String], discount_pct: Int) -&gt; Int ! {Pricing, Throw[String]}
+  requires len(items) &gt; 0 and discount_pct &gt;= 0 and discount_pct &lt;= 100
+{
+  var subtotal = 0
+  for item in items {
+    let cents = price(item)
+    if cents &lt; 0 { throw("unknown item: {item}") }
+    subtotal += cents
+  }
+  floor_div(subtotal * (100 - discount_pct), 100)
+}
+
+fn with_catalog(catalog: Dict[String, Int], body: () -&gt; a ! {Pricing | e}) -&gt; a ! e {
+  handle body() {
+    price(item) =&gt; resume(catalog.get_or(item, -1)),
+  }
+}
+
+fn quote(
+  catalog: Dict[String, Int],
+  items: Array[String],
+  discount_pct: Int,
+) -&gt; Result[Int, String]
+  requires len(items) &gt; 0 and discount_pct &gt;= 0 and discount_pct &lt;= 100
+{
+  with with_catalog(catalog)
+  with attempt()
+  checkout(items, discount_pct)
+}
+
+test "checkout computes discounted total and rejects unknown items" {
+  let catalog = ["book": 1200, "pen": 300]
+  assert quote(catalog, ["book", "pen"], 10) == Ok(1350)
+  assert quote(catalog, ["stapler"], 0) == Err("unknown item: stapler")
+}
+
+fn main() ! Console {
+  let catalog = ["book": 1200, "pen": 300]
+  match quote(catalog, ["book", "pen"], 10) {
+    Ok(cents) =&gt; println("total: ${floor_div(cents, 100)}.{cents % 100:02d}"),
+    Err(msg) =&gt; println("error: {msg}"),
+  }
+}</code></pre>
+          <div class="terminal-pane" data-tabs>
+            <div class="terminal-bar">
+              <div class="terminal-modes" role="tablist" aria-label="Receipts for 01_checkout.ker">
+                <button type="button" class="term-mode-btn is-active" role="tab" data-tab="run" aria-selected="true">ker run</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="native" aria-selected="false">native + ASan</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+              </div>
+              <span class="terminal-status">eval == native · live_bytes=0</span>
+            </div>
+<div class="terminal-output tab-panel" data-tab-panel="run"><span class="term-prompt">$ </span>ker run --eval site/snippets/01_checkout.ker
+total: $13.50</div>
+<div class="terminal-output tab-panel" data-tab-panel="native" hidden><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/01_checkout.ker
+total: $13.50
+<span class="term-stat">STATS label=exit allocs=27 adt_allocs=7 reuses=2 adt_reuses=0 frees=27 live_bytes=0 continuation_allocs=0</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/01_checkout.ker
+<span class="term-dim">running 1 test(s) from site/snippets/01_checkout.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "checkout computes discounted total and rejects unknown items"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/01_checkout.ker
+<span class="term-dim">capability audit: site/snippets/01_checkout.ker</span>
+<span class="term-dim">source digest: 890bd5d13058b3566d4f157639d9f402c60dae8ad6b67dacfa9b45de69f32c12 (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  checkout      Pricing, Throw
+                  termination: proved, may_trap: true, may_overflow: true
+                  obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+                  leaf sinks: Pricing.price, Throw.throw
+                  Pricing: checkout -&gt; Pricing.price
+                  Throw: checkout -&gt; Throw.throw
+  main          Stderr, Stdin, Stdout
+                  termination: proved, may_trap: true, may_overflow: true
+                  obligations: 0 proved, 3 unproved; ensures: 0/0 proved
+                  leaf sinks: Stdout.println
+                  Stderr: main -&gt; (declared in the signature)
+                  Stdin: main -&gt; (declared in the signature)
+                  Stdout: main -&gt; Stdout.println
+  quote         <span class="term-ok">PURE/TOTAL</span>
+                  termination: proved, may_trap: true, may_overflow: true
+                  obligations: 0 proved, 1 unproved; ensures: 0/0 proved
+  with_catalog  effects of its function arguments
+                  termination: proved, may_trap: true, may_overflow: true</div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="bank" role="tabpanel" aria-label="Atomic Rollback" hidden>
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/03_bank_effects.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#wb-bank">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="03_bank_effects.ker"><code id="wb-bank">alias Bank = Dict[String, Int]
+
+effect Store {
+  load(key: String) -&gt; Int
+  save(key: String, value: Int) -&gt; Unit
+}
+
+/// An operation returning `Never` never resumes, ending the handled computation.
+effect Fail { fail(msg: String) -&gt; Never }
+
+/// The effect row is the function's entire authority: `Store` and `Fail`, nothing else.
+pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
+  requires amount &gt; 0
+{
+  save(from, load(from) - amount)
+  save(to, load(to) + amount)
+  if load(from) &lt; 0 { fail("overdraft: {from}") }
+}
+
+pub total fn in_memory(bank0: Bank, body: () -&gt; a ! {Store | e}) -&gt; (a, Bank) ! e {
+  handle body() state bank = bank0 {
+    return(x) =&gt; (x, bank),
+    load(k) =&gt; resume(bank.get_or(k, 0)),
+    save(k, v) =&gt; {
+      bank = dict::insert(bank, k, v)
+      resume()
+    }
+  }
+}
+
+pub total fn refusable(body: () -&gt; a ! {Fail | e}) -&gt; Result[a, String] ! e {
+  handle body() {
+    return(x) =&gt; Ok(x),
+    fail(msg) =&gt; Err(msg),
+  }
+}
+
+/// Fail handled inside Store: a failed transfer keeps its partial writes.
+pub total fn leaky(bank: Bank, amount: Int) -&gt; (Result[Unit, String], Bank)
+  requires amount &gt; 0
+{
+  with in_memory(bank)
+  with refusable()
+  transfer("alice", "bob", amount)
+}
+
+/// Fail handled outside Store: the store state dies with the failed run.
+pub total fn atomic(bank: Bank, amount: Int) -&gt; Result[Bank, String]
+  requires amount &gt; 0
+{
+  with refusable()
+  let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) })
+  after
+}
+
+test "handler order decides whether a failed transfer rolls back" {
+  let bank = ["alice": 100, "bob": 0]
+  let (r, after) = leaky(bank, 140)
+  assert r == Err("overdraft: alice")
+  assert after["alice"] == -40
+  assert atomic(bank, 140) == Err("overdraft: alice")
+}
+
+fn main() ! Console {
+  let bank = ["alice": 100, "bob": 0]
+  let (r, leaked) = leaky(bank, 140)
+  println("leaky(140)  = {show(r)}, alice={leaked["alice"]}, bob={leaked["bob"]}")
+  println("atomic(140) = {show(atomic(bank, 140))}")
+  match atomic(bank, 60) {
+    Ok(after) =&gt; println("atomic(60)  = Ok(alice={after["alice"]}, bob={after["bob"]})"),
+    Err(msg) =&gt; println("refused: {msg}"),
+  }
+}</code></pre>
+          <div class="terminal-pane" data-tabs>
+            <div class="terminal-bar">
+              <div class="terminal-modes" role="tablist" aria-label="Receipts for 03_bank_effects.ker">
+                <button type="button" class="term-mode-btn is-active" role="tab" data-tab="run" aria-selected="true">ker run</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="native" aria-selected="false">native + ASan</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+              </div>
+              <span class="terminal-status">eval == native · live_bytes=0</span>
+            </div>
+<div class="terminal-output tab-panel" data-tab-panel="run"><span class="term-prompt">$ </span>ker run --eval site/snippets/03_bank_effects.ker
+leaky(140)  = Err("overdraft: alice"), alice=-40, bob=140
+atomic(140) = Err("overdraft: alice")
+atomic(60)  = Ok(alice=40, bob=60)</div>
+<div class="terminal-output tab-panel" data-tab-panel="native" hidden><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/03_bank_effects.ker
+leaky(140)  = Err("overdraft: alice"), alice=-40, bob=140
+atomic(140) = Err("overdraft: alice")
+atomic(60)  = Ok(alice=40, bob=60)
+<span class="term-stat">STATS label=exit allocs=87 adt_allocs=28 reuses=1 adt_reuses=0 frees=87 live_bytes=0 continuation_allocs=0</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/03_bank_effects.ker
+<span class="term-dim">running 1 test(s) from site/snippets/03_bank_effects.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "handler order decides whether a failed transfer rolls back"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/03_bank_effects.ker
+<span class="term-dim">capability audit: site/snippets/03_bank_effects.ker</span>
+<span class="term-dim">source digest: 18848684947d117401ba3dcabedd13be4c75598887334f87d6f7e5216b6179ca (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  atomic     <span class="term-ok">PURE/TOTAL</span>
+               termination: proved, may_trap: true, may_overflow: true
+               obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+  in_memory  effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: false
+  leaky      <span class="term-ok">PURE/TOTAL</span>
+               termination: proved, may_trap: true, may_overflow: true
+               obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+  main       Stderr, Stdin, Stdout
+               termination: proved, may_trap: true, may_overflow: true
+               obligations: 0 proved, 7 unproved; ensures: 0/0 proved
+               leaf sinks: Stdout.println
+               Stderr: main -&gt; (declared in the signature)
+               Stdin: main -&gt; (declared in the signature)
+               Stdout: main -&gt; Stdout.println
+  refusable  effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: false
+  transfer   Fail, Store
+               termination: proved, may_trap: true, may_overflow: true
+               leaf sinks: Fail.fail, Store.load, Store.save
+               Fail: transfer -&gt; Fail.fail
+               Store: transfer -&gt; Store.save</div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="bayes" role="tabpanel" aria-label="Multi-Shot Bayes" hidden>
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/04_bayesian_multi.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#wb-bayes">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="04_bayesian_multi.ker"><code id="wb-bayes">// One probabilistic model, two inference algorithms as effect handlers.
+// Bayesian Sprinkler network: P(rain | grass is wet) = 0.16038 / 0.44838 ~= 0.35769.
+
+effect Dist {
+  multi flip(p: Float) -&gt; Bool
+  reject() -&gt; Never
+}
+
+pub total fn model() -&gt; Bool ! Dist {
+  let rain = flip(0.2)
+  let sprinkler = flip(if rain { 0.01 } else { 0.4 })
+  let p_wet = if sprinkler and rain {
+    0.99
+  } else if sprinkler {
+    0.9
+  } else if rain {
+    0.8
+  } else {
+    0.0
+  }
+  if flip(p_wet) { rain } else { reject() }
+}
+
+/// Exact inference: multi-shot resume explores both branches of every flip.
+pub total fn enumerate(body: () -&gt; Bool ! {Dist | e}) -&gt; (Float, Float) ! e {
+  handle body() {
+    return(q) =&gt; (if q { 1.0 } else { 0.0 }, 1.0),
+    flip(p) =&gt; {
+      let (hit1, mass1) = resume(true)
+      let (hit0, mass0) = resume(false)
+      (p * hit1 + (1.0 - p) * hit0, p * mass1 + (1.0 - p) * mass0)
+    }
+    reject() =&gt; (0.0, 0.0),
+  }
+}
+
+pub total fn posterior(body: () -&gt; Bool ! {Dist | e}) -&gt; Float ! e {
+  let (hit, mass) = enumerate(body)
+  hit / mass
+}
+
+/// Rejection sampling: same model, different handler; randomness is a typed effect.
+pub total fn sample(body: () -&gt; Bool ! {Dist, Rand | e}) -&gt; Option[Bool] ! {Rand | e} {
+  handle body() {
+    return(q) =&gt; Some(q),
+    flip(p) =&gt; resume(uniform() &lt; p),
+    reject() =&gt; None,
+  }
+}
+
+pub total fn estimate(n: Int, body: () -&gt; Bool ! {Dist, Rand | e}) -&gt; Float ! {Rand | e}
+  requires n &gt; 0
+{
+  let (hits, kept) = range(0, n) |&gt; fold((0, 0), fn(acc, _) {
+    let (h, k) = acc
+    match sample(body) {
+      Some(true) =&gt; (h + 1, k + 1),
+      Some(false) =&gt; (h, k + 1),
+      None =&gt; (h, k),
+    }
+  })
+  to_float(hits) / to_float(kept)
+}
+
+test "exact Bayesian posterior" {
+  assert approx(posterior(model), 0.35769, 0.0001)
+}
+
+test "deterministic seeded Monte Carlo sampler agrees" {
+  with seeded(42)
+  let p = estimate(20000, model)
+  assert approx(p, 0.35769, 0.02)
+}
+
+fn main() ! Console {
+  let exact = posterior(model)
+  let mc = seeded(42, fn() { estimate(20000, model) })
+  println("Exact P(rain | wet)   = {exact:.5f}")
+  println("Monte Carlo (seed=42) = {mc:.5f}")
+}</code></pre>
+          <div class="terminal-pane" data-tabs>
+            <div class="terminal-bar">
+              <div class="terminal-modes" role="tablist" aria-label="Receipts for 04_bayesian_multi.ker">
+                <button type="button" class="term-mode-btn is-active" role="tab" data-tab="run" aria-selected="true">ker run</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="native" aria-selected="false">native + ASan</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+              </div>
+              <span class="terminal-status">eval == native · live_bytes=0</span>
+            </div>
+<div class="terminal-output tab-panel" data-tab-panel="run"><span class="term-prompt">$ </span>ker run --eval site/snippets/04_bayesian_multi.ker
+Exact P(rain | wet)   = 0.35769
+Monte Carlo (seed=42) = 0.36072</div>
+<div class="terminal-output tab-panel" data-tab-panel="native" hidden><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/04_bayesian_multi.ker
+Exact P(rain | wet)   = 0.35769
+Monte Carlo (seed=42) = 0.36072
+<span class="term-stat">STATS label=exit allocs=8972 adt_allocs=8936 reuses=0 adt_reuses=0 frees=8972 live_bytes=0 continuation_allocs=28</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/04_bayesian_multi.ker
+<span class="term-dim">running 2 test(s) from site/snippets/04_bayesian_multi.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "exact Bayesian posterior"
+  <span class="term-ok">ok</span>    test "deterministic seeded Monte Carlo sampler agrees"
+
+<span class="term-ok">result: 2 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/04_bayesian_multi.ker
+<span class="term-dim">capability audit: site/snippets/04_bayesian_multi.ker</span>
+<span class="term-dim">source digest: 3d8faab062780932b07c09317ba47b6cf01b418c5c1c984a9d2b2de4d2b0da45 (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  enumerate  effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: false
+  estimate   Rand + effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: true
+               leaf sinks: Rand.uniform
+               Rand: estimate -&gt; sample -&gt; Rand.uniform
+  main       Stderr, Stdin, Stdout
+               termination: proved, may_trap: true, may_overflow: true
+               obligations: 0 proved, 1 unproved; ensures: 0/0 proved
+               leaf sinks: Stdout.println
+               Stderr: main -&gt; (declared in the signature)
+               Stdin: main -&gt; (declared in the signature)
+               Stdout: main -&gt; Stdout.println
+  model      Dist
+               termination: proved, may_trap: true, may_overflow: false
+               leaf sinks: Dist.flip, Dist.reject
+               Dist: model -&gt; Dist.flip
+  posterior  effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: false
+  sample     Rand + effects of its function arguments
+               termination: proved, may_trap: true, may_overflow: false
+               leaf sinks: Rand.uniform
+               Rand: sample -&gt; Rand.uniform</div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="backprop" role="tabpanel" aria-label="Effect Backprop" hidden>
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/05_reverse_ad.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#wb-backprop">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="05_reverse_ad.ker"><code id="wb-backprop">// Reverse-mode Automatic Differentiation as a pure `ctl` effect handler.
+// Forward pass runs before `resume`; backward chain-rule pass runs after `resume`.
+
+type Var = Var(Int, Float)
+
+effect RevAD {
+  ctl vadd(a: Var, b: Var) -&gt; Var
+  ctl vsub(a: Var, b: Var) -&gt; Var
+  ctl vmul(a: Var, b: Var) -&gt; Var
+}
+
+fn add_grad(g: Dict[Int, Float], id: Int, delta: Float) -&gt; Dict[Int, Float] {
+  dict::insert(g, id, g.get_or(id, 0.0) + delta)
+}
+
+/// Pure reverse-mode backpropagation handler over any `RevAD` computation.
+pub total fn backprop(
+  n_inputs: Int,
+  body: () -&gt; Var ! {RevAD | e},
+) -&gt; (Float, Dict[Int, Float]) ! e {
+  handle body() state next_id = n_inputs {
+    return(Var(loss_id, loss_val)) =&gt; (loss_val, [loss_id: 1.0]),
+    vadd(Var(ia, va), Var(ib, vb)) =&gt; {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va + vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy), ib, dy))
+    }
+    vsub(Var(ia, va), Var(ib, vb)) =&gt; {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va - vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy), ib, 0.0 - dy))
+    }
+    vmul(Var(ia, va), Var(ib, vb)) =&gt; {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va * vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy * vb), ib, dy * va))
+    }
+  }
+}
+
+fn sq_err(w: Var, b: Var, x: Float, y: Float) -&gt; Var ! RevAD {
+  let pred = vadd(vmul(w, Var(-1, x)), b)
+  let diff = vsub(pred, Var(-2, y))
+  vmul(diff, diff)
+}
+
+fn loss_fn(w: Var, b: Var) -&gt; Var ! RevAD {
+  let e0 = sq_err(w, b, 0.0, -1.0)
+  let e1 = sq_err(w, b, 1.0, 1.5)
+  let e2 = sq_err(w, b, 2.0, 4.0)
+  let e3 = sq_err(w, b, 3.0, 6.5)
+  let total = vadd(vadd(e0, e1), vadd(e2, e3))
+  vmul(total, Var(-3, 0.25))
+}
+
+fn train(steps: Int, lr: Float, w: Float, b: Float) -&gt; (Float, Float, Float)
+  decreases steps
+{
+  let (loss, grads) = backprop(2, fn() { loss_fn(Var(0, w), Var(1, b)) })
+  if steps &lt;= 0 {
+    (w, b, loss)
+  } else {
+    let dw = grads.get_or(0, 0.0)
+    let db = grads.get_or(1, 0.0)
+    train(steps - 1, lr, w - lr * dw, b - lr * db)
+  }
+}
+
+test "reverse-mode AD matches exact derivatives on fan-out" {
+  // f(x) = x*x + x  =&gt;  f(3) = 12, f'(3) = 7
+  let (val, grads) = backprop(1, fn() {
+    let x = Var(0, 3.0)
+    vadd(vmul(x, x), x)
+  })
+  assert approx(val, 12.0, 1e-6)
+  assert approx(grads[0], 7.0, 1e-6)
+}
+
+test "gradient descent with effect-based backprop converges" {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0)
+  assert loss &lt; 0.0001
+  assert approx(w, 2.5, 0.01)
+  assert approx(b, -1.0, 0.01)
+}
+
+fn main() ! Console {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0)
+  println("w    = {w:.4f} (true: 2.5000)")
+  println("b    = {b:.4f} (true: -1.0000)")
+  println("loss = {loss:.6f}")
+}</code></pre>
+          <div class="terminal-pane" data-tabs>
+            <div class="terminal-bar">
+              <div class="terminal-modes" role="tablist" aria-label="Receipts for 05_reverse_ad.ker">
+                <button type="button" class="term-mode-btn is-active" role="tab" data-tab="run" aria-selected="true">ker run</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="native" aria-selected="false">native + ASan</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+              </div>
+              <span class="terminal-status">eval == native · live_bytes=0</span>
+            </div>
+<div class="terminal-output tab-panel" data-tab-panel="run"><span class="term-prompt">$ </span>ker run --eval site/snippets/05_reverse_ad.ker
+w    = 2.4995 (true: 2.5000)
+b    = -0.9989 (true: -1.0000)
+loss = 0.000000</div>
+<div class="terminal-output tab-panel" data-tab-panel="native" hidden><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/05_reverse_ad.ker
+w    = 2.4995 (true: 2.5000)
+b    = -0.9989 (true: -1.0000)
+loss = 0.000000
+<span class="term-stat">STATS label=exit allocs=18527 adt_allocs=14639 reuses=2420 adt_reuses=2420 frees=18527 live_bytes=0 continuation_allocs=0</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/05_reverse_ad.ker
+<span class="term-dim">running 2 test(s) from site/snippets/05_reverse_ad.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "reverse-mode AD matches exact derivatives on fan-out"
+  <span class="term-ok">ok</span>    test "gradient descent with effect-based backprop converges"
+
+<span class="term-ok">result: 2 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/05_reverse_ad.ker
+<span class="term-dim">capability audit: site/snippets/05_reverse_ad.ker</span>
+<span class="term-dim">source digest: a91e516cf08507643e92e1ca5c3161ca8250462770515cc165847693c8f69e7c (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  add_grad  <span class="term-ok">PURE/TOTAL</span>
+              termination: proved, may_trap: true, may_overflow: false
+  backprop  effects of its function arguments
+              termination: proved, may_trap: true, may_overflow: true
+  loss_fn   RevAD
+              termination: proved, may_trap: true, may_overflow: true
+              leaf sinks: RevAD.vadd, RevAD.vmul, RevAD.vsub
+              RevAD: loss_fn -&gt; RevAD.vadd
+  main      Stderr, Stdin, Stdout
+              termination: guarded, may_trap: true, may_overflow: true
+              leaf sinks: Stdout.println
+              Stderr: main -&gt; (declared in the signature)
+              Stdin: main -&gt; (declared in the signature)
+              Stdout: main -&gt; Stdout.println
+  sq_err    RevAD
+              termination: proved, may_trap: true, may_overflow: true
+              leaf sinks: RevAD.vadd, RevAD.vmul, RevAD.vsub
+              RevAD: sq_err -&gt; RevAD.vadd
+  train     <span class="term-ok">PURE/TOTAL</span>
+              termination: guarded, may_trap: true, may_overflow: true</div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="tensor" role="tabpanel" aria-label="GPU Tensors and AD" hidden>
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/10_tensor_ad_device.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#wb-tensor">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="10_tensor_ad_device.ker"><code id="wb-tensor">// L4 Typed Index Sets (`Fin[4]`), compile-time `ad::value_and_grad`, `@kernel`,
+// and scoped `std::device` sessions with statically checked buffer donation.
+
+total fn mse_loss(w: Tensor[F32, Fin[4]]) -&gt; F32 {
+  let target: Tensor[F32, Fin[4]] = tensor::cast_f32(tensor::from_array([1.0, 2.0, 3.0, 4.0]))
+  let diff = w - target
+  tensor::reduce_sum(diff * diff)
+}
+
+@kernel
+total fn sgd_step(w: Tensor[F32, Fin[4]], g: Tensor[F32, Fin[4]]) -&gt; Tensor[F32, Fin[4]] {
+  let lr: Tensor[F32, Fin[4]] = tensor::cast_f32(tensor::full(0.1))
+  w - lr * g
+}
+
+fn train_on_device() -&gt; (F32, Tensor[F32, Fin[4]]) ! {DeviceOpen, Throw[DeviceError]} {
+  let w0: Tensor[F32, Fin[4]] = tensor::zeros()
+  with dev &lt;- device::open("reference")
+  let vg = device::compile(dev, ad::value_and_grad(mse_loss))
+  let upd = device::compile(dev, sgd_step)
+  var w = device::to_device(dev, w0)
+  var last_loss = tensor::reduce_sum(tensor::cast_f32(tensor::from_array([0.0])))
+  for i in range(0, 10) {
+    let (lv, g) = vg(w)
+    w = upd(device::donate(w), g)
+    if i == 9 {
+      last_loss = tensor::reduce_sum(device::to_host(dev, lv))
+    }
+  }
+  (last_loss, device::to_host(dev, w))
+}
+
+test "device session trains F32 weights with donated buffers" {
+  let res = attempt(train_on_device)
+  assert match res {
+    Ok((_, w)) =&gt; tensor::shape(w) == [4],
+    Err(_) =&gt; false,
+  }
+}
+
+fn main() ! {Console, DeviceOpen} {
+  match attempt(train_on_device) {
+    Ok((loss, w)) =&gt; {
+      println("loss = {show(loss)}")
+      println("w    = {show(w)}")
+    }
+    Err(e) =&gt; println("error: {show(e)}"),
+  }
+}</code></pre>
+          <div class="terminal-pane" data-tabs>
+            <div class="terminal-bar">
+              <div class="terminal-modes" role="tablist" aria-label="Receipts for 10_tensor_ad_device.ker">
+                <button type="button" class="term-mode-btn is-active" role="tab" data-tab="run" aria-selected="true">ker run</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="native" aria-selected="false">native + ASan</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+                <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+              </div>
+              <span class="terminal-status">device_live_bytes=0</span>
+            </div>
+<div class="terminal-output tab-panel" data-tab-panel="run"><span class="term-prompt">$ </span>ker run --eval site/snippets/10_tensor_ad_device.ker
+loss = 0.54043204
+w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])</div>
+<div class="terminal-output tab-panel" data-tab-panel="native" hidden><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/10_tensor_ad_device.ker
+loss = 0.54043204
+w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])
+<span class="term-stat">STATS label=exit allocs=161 adt_allocs=16 reuses=20 adt_reuses=0 frees=161 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=10 device_donation_misses=10</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/10_tensor_ad_device.ker
+<span class="term-dim">running 1 test(s) from site/snippets/10_tensor_ad_device.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "device session trains F32 weights with donated buffers"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/10_tensor_ad_device.ker
+<span class="term-dim">capability audit: site/snippets/10_tensor_ad_device.ker</span>
+<span class="term-dim">source digest: 32bcc2377553d075f022e6980cdc295e779744ccbb819066fd8c09f1381e5212 (ker 1.2.0)</span>
+program (main) needs: DeviceOpen, Stderr, Stdin, Stdout
+
+  main             DeviceOpen, Stderr, Stdin, Stdout
+                     termination: proved, may_trap: true, may_overflow: false
+                     leaf sinks: Stdout.println
+                     DeviceOpen: main -&gt; (declared in the signature)
+                     Stderr: main -&gt; (declared in the signature)
+                     Stdin: main -&gt; (declared in the signature)
+                     Stdout: main -&gt; Stdout.println
+  mse_loss         <span class="term-ok">PURE/TOTAL</span>
+                     termination: proved, may_trap: true, may_overflow: false
+  sgd_step         <span class="term-ok">PURE/TOTAL</span>
+                     termination: proved, may_trap: true, may_overflow: false
+  train_on_device  DeviceOpen, Throw
+                     termination: proved, may_trap: true, may_overflow: false
+                     DeviceOpen: train_on_device -&gt; (declared in the signature)
+                     Throw: train_on_device -&gt; (declared in the signature)
+
+numerical backend: reference (fast contractions run here; strict sums and @exact code never do)
+  fast contractions (3):
+    mse_loss  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:7)
+    train_on_device  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:22)
+    train_on_device  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:27)
+  @exact: none
+  @kernel: sgd_step
+
+device: Device (Foreign TCB, non-erasable)
+  reference: built-in deterministic CPU oracle (accel ABI 1)
+  kernel sgd_step sha256:366e460e84cb4ccad318ba6e3d061285740a751d216c6b177db812aeb550d58f
+  kernel value_and_grad:mse_loss sha256:80ceed5ab4639fb4cc8a91cc70d5413ea5e4d2587a656741091c64618f56e4b7
+  note: system frameworks / transitive dynamic deps: unpinned</div>
+          </div>
+        </div>
+      </div>
+      <p class="code-caption">Every program on this site is a file in <a href="snippets/01_checkout.ker"><code>site/snippets/</code></a>. <a href="verify_site.py"><code>site/verify_site.py</code></a> runs <code>ker fmt --check</code>, <code>ker check --strict</code> and <code>ker test</code> on each one, then requires <code>ker run --eval</code> and a native AddressSanitizer build to print identical bytes with <code>live_bytes=0</code> at exit. The terminal panes are that run's output, <a href="snippets/outputs.json">pasted verbatim</a>. The tensor example uses the built-in <code>"reference"</code> CPU device; the same code opens <code>"metal"</code> on Apple Silicon once the plugin is pinned.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     1. Mutation without aliasing
+     ====================================================================== -->
+<section class="section" id="values">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">01 · Values</p>
+      <h2>Mutation without aliasing</h2>
+      <p class="lead lens-simple">In Python, <code>b = a</code> doesn't copy a list. Write <code>b[0] = 99</code> and <code>a</code> changes too: the bug behind every defensive <code>.copy()</code>. In Ker, <code>var b = a</code> also costs nothing, but writing to <code>b</code> changes only <code>b</code>. Step through it below.</p>
+      <p class="lead lens-deep">Value semantics, implemented with Perceus reference counting. Sharing is O(1) (<code>rc += 1</code>); the first write to a shared value copies once; every write to a uniquely owned value (<code>rc == 1</code>) happens in place. The same uniqueness analysis lets the native compiler check <code>@fbip(0)</code>: zero fresh allocations when the input is unique.</p>
+    </div>
+
+    <div data-memory-demo></div>
+    <p class="code-caption">Heap addresses in the visualizer are illustrative. The counters in the receipt below come from the real native run of the whole file.</p>
+
+    <div class="split mt-2">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">site/snippets/02_value_mutation.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#code-values">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="02_value_mutation.ker"><code id="code-values">/// Value semantics without aliasing: updates change only the variable you wrote.
+/// When uniquely owned (`rc == 1`), the native backend mutates storage in place.
+total fn update_demo() -&gt; (Array[Int], Array[Int]) {
+  let a = [10, 20, 30]
+  var b = a
+  b[0] = 99
+  b[1] = 88
+  (a, b)
+}
+
+fn grid_demo() -&gt; (Array[Array[Int]], Array[Array[Int]]) {
+  var grid = [[0, 0], [0, 0]]
+  let before = grid
+  grid[1][0] = 7
+  (before, grid)
+}
+
+test "updates never alias earlier bindings" {
+  let (a, b) = update_demo()
+  assert a == [10, 20, 30]
+  assert b == [99, 88, 30]
+  let (before, after) = grid_demo()
+  assert before == [[0, 0], [0, 0]]
+  assert after == [[0, 0], [7, 0]]
+}
+
+fn main() ! Console {
+  let (a, b) = update_demo()
+  println("a = {show(a)}")
+  println("b = {show(b)}")
+  let (before, after) = grid_demo()
+  println("before = {show(before)}")
+  println("grid   = {show(after)}")
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/02_value_mutation.ker
+a = [10, 20, 30]
+b = [99, 88, 30]
+before = [[0, 0], [0, 0]]
+grid   = [[0, 0], [7, 0]]
+<span class="term-stat">STATS label=exit allocs=97 adt_allocs=2 reuses=6 adt_reuses=0 frees=97 live_bytes=0 continuation_allocs=0</span></div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>What changes, and what doesn't</h3>
+        <div class="lens-simple stack">
+          <p>Line 5 gives <code>b</code> the same list as <code>a</code>. Nothing is copied yet. Line 6 writes to <code>b</code>, and only <code>b</code> changes: <code>a</code> is still <code>[10, 20, 30]</code> when the function returns it. The same holds for nested data: <code>grid[1][0] = 7</code> leaves <code>before</code> untouched.</p>
+          <p>You keep the habits that make Python pleasant (a loop, an index, <code>+=</code>) and lose the class of bug where one part of a program edits data another part is still reading. No <code>copy.deepcopy</code>, no "who else has a reference to this?"</p>
+          <p>The function is marked <code>total fn</code> and has no <code>!</code> in its signature, so the compiler also knows it finishes and does nothing but compute.</p>
+        </div>
+        <div class="lens-deep stack">
+          <p><code>update_demo</code> is pure and total despite the <code>var</code>: an uncaptured <code>var</code> is a block-local binding, elaborated as a scoped <code>State@x</code> effect only when a closure or <code>with</code> continuation captures it. Line 6 finds <code>rc == 2</code> and copies once; line 7 finds <code>rc == 1</code> and writes in place.</p>
+          <p>The exit line is the whole-program total: <code>allocs=97 frees=97 live_bytes=0</code>, with <code>reuses=6</code> in-place updates, under AddressSanitizer and UBSan. No tracing GC, no borrow checker, no <code>&amp;mut</code>: uniqueness is a runtime fact the compiler exploits, and <code>ker check --perf</code> flags loops where it is lost.</p>
+          <p>The cost is honest too: an aliased update pays one copy of the touched storage (wide-paged for <code>Dict</code>, path-copying for <code>SortedDict</code>). <a href="benchmarks.html#sort">The benchmarks</a> publish the aliased worst case next to the unique one.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     2. Handler order
+     ====================================================================== -->
+<section class="section section-alt" id="effects">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">02 · Effects</p>
+      <h2>Swap two lines, change the semantics</h2>
+      <p class="lead lens-simple"><code>transfer</code> moves money and fails on an overdraft. It doesn't know how balances are stored or what "fail" should do; the caller decides by choosing handlers. Put the failure handler outside the storage handler and a failed transfer rolls back. Swap the two and the half-finished write leaks out. No mocks, no database, no transaction API: the order of two <code>with</code> lines is the transaction semantics.</p>
+      <p class="lead lens-deep"><code>transfer : (String, String, Int) -> Unit ! {Store, Fail}</code>. Handlers are ordinary functions, and <code>with f(args)</code> followed by <code>rest</code> is literally <code>f(args, fn() { rest })</code>. <code>refusable</code> outside <code>in_memory</code> yields <code>Result[Bank, String]</code> with state discarded on abort; the reverse yields <code>(Result[Unit, String], Bank)</code>. That is <code>runExcept . runStateT</code> versus <code>runState . runExceptT</code>, chosen at the call site with no transformer stack and no <code>lift</code>.</p>
+    </div>
+
+    <div data-handler-demo></div>
+
+    <div class="split mt-2">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">site/snippets/03_bank_effects.ker · lines 38–54</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#code-handlers">Copy</button>
+        </div>
+        <pre data-snippet="03_bank_effects.ker"><code id="code-handlers">/// Fail handled inside Store: a failed transfer keeps its partial writes.
+pub total fn leaky(bank: Bank, amount: Int) -&gt; (Result[Unit, String], Bank)
+  requires amount &gt; 0
+{
+  with in_memory(bank)
+  with refusable()
+  transfer("alice", "bob", amount)
+}
+
+/// Fail handled outside Store: the store state dies with the failed run.
+pub total fn atomic(bank: Bank, amount: Int) -&gt; Result[Bank, String]
+  requires amount &gt; 0
+{
+  with refusable()
+  let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) })
+  after
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --eval site/snippets/03_bank_effects.ker
+leaky(140)  = Err("overdraft: alice"), alice=-40, bob=140
+atomic(140) = Err("overdraft: alice")
+atomic(60)  = Ok(alice=40, bob=60)</div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>Why this matters outside banking</h3>
+        <div class="lens-simple stack">
+          <p>Most "it worked in the test" bugs come from code that reaches out to something hidden: a global, a database connection, a clock. In Ker that reaching-out has a name (<code>Store</code>, <code>Fail</code>) and lives in the signature, so a test can answer it with a dictionary and production can answer it with a real store.</p>
+          <p>The test in this file needs no mocking library. It calls <code>leaky</code> and <code>atomic</code> with an in-memory bank and checks the results. The whole program, test included, runs the same way compiled to native code.</p>
+        </div>
+        <div class="lens-deep stack">
+          <p>Handlers here are deep and tail-resumptive (<code>load</code>/<code>save</code> are plain operations), so the native backend compiles them to direct calls: <code>continuation_allocs=0</code> on this program's exit line. <code>Fail.fail</code> returns <code>Never</code>, which unwinds and runs inner <code>finally</code> clauses before its clause.</p>
+          <p>Because <code>in_memory</code> is generic in the row <code>e</code>, a <code>Store</code> operation hidden inside a caller's <code>e</code> skips it (<code>Mask[L]</code>): handlers can't capture effects they were not given. <a href="fp.html#effects">§1 of the FP page</a> covers the semantics in full.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     3. Five primitives
+     ====================================================================== -->
+<section class="section" id="primitives">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">03 · The whole language</p>
+      <h2>Five primitives, one notation</h2>
+      <p class="lead lens-simple">Ker keeps the number of ideas small so each one can carry weight. Everything on this site, from checkout totals to GPU training loops, is built from these five.</p>
+      <p class="lead lens-deep">Iverson's test for a notation is whether it is a tool of thought. Ker's bet is that values, functions, effects, handlers and propositions are enough: generators, exceptions, state, mocks, probabilistic inference and backpropagation are all handlers, not language features.</p>
+    </div>
+    <div class="primitives-grid">
+      <div class="primitive-card">
+        <div class="primitive-num">01</div>
+        <h3>Values</h3>
+        <span class="primitive-syntax">let · var · [ ] · struct</span>
+        <p class="lens-simple">Numbers, text, lists, dictionaries, records. Nothing you hold changes under you; an update gives you a new version, made in place when nobody else is looking.</p>
+        <p class="lens-deep">Immutable algebraic data with value semantics. Perceus RC plus FBIP reuse make updates in place at <code>rc == 1</code>; an uncaptured <code>var</code> is a local binding, a captured one a scoped <code>State@x</code>.</p>
+      </div>
+      <div class="primitive-card">
+        <div class="primitive-num">02</div>
+        <h3>Functions &amp; <code>total fn</code></h3>
+        <span class="primitive-syntax">fn · total fn</span>
+        <p class="lens-simple">A signature is a complete contract: inputs, output, and everything the function may do. Mark it <code>total</code> and the compiler proves it finishes and never divides by zero or reads past the end of a list.</p>
+        <p class="lens-deep">Pure unless the row after <code>!</code> says otherwise. <code>total fn</code> discharges termination and domain obligations (divisors, indices, callee <code>requires</code>) statically; anything else may carry a hidden <code>Diverge</code> that <code>ker audit</code> reports.</p>
+      </div>
+      <div class="primitive-card">
+        <div class="primitive-num">03</div>
+        <h3>Questions</h3>
+        <span class="primitive-syntax">effect</span>
+        <p class="lens-simple">An effect is a question your code can ask without knowing who answers: "what does this item cost?", "save this", "flip a coin". The signature lists the questions.</p>
+        <p class="lens-deep">Algebraic effects with four operation kinds: plain (tail-resumptive, compiled to direct calls), <code>ctl</code> (one-shot), <code>multi</code> (multi-shot) and <code>-> Never</code> (abortive). Rows are polymorphic: <code>! {Pricing | e}</code>.</p>
+      </div>
+      <div class="primitive-card">
+        <div class="primitive-num">04</div>
+        <h3>Answers</h3>
+        <span class="primitive-syntax">handle · with</span>
+        <p class="lens-simple">A handler answers the questions: a real database in production, a dictionary in a test. Swap the handler, keep the code. That is how Ker tests without a mocking framework.</p>
+        <p class="lens-deep">Deep handlers with <code>state</code>, <code>return</code> and <code>finally</code> (which requires <code>OneShot[e]</code>). <code>with f(a)</code> then <code>rest</code> is literally <code>f(a, fn() { rest })</code>. Masking keeps handlers from capturing effects they were not given.</p>
+      </div>
+      <div class="primitive-card">
+        <div class="primitive-num">05</div>
+        <h3>Propositions</h3>
+        <span class="primitive-syntax">requires · law · test</span>
+        <p class="lens-simple">Claims that tools check: "this list is not empty", "combining with nothing changes nothing", "this costs $13.50". Not comments: checks the compiler or the test runner enforces.</p>
+        <p class="lens-deep">Contracts proved statically where possible and checked at run time otherwise; trait <code>law</code>s sampled with shrinking by <code>ker test</code> (only proved laws license rewrites); hermetic unit and property tests.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     4. Bugs other languages accept
+     ====================================================================== -->
+<section class="section section-alt" id="bugs">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">04 · Correctness</p>
+      <h2>Bugs other languages silently accept</h2>
+      <p class="lead lens-simple">Four everyday mistakes that most languages let through without a word, and what Ker does instead. Each tab shows the working program and, next to it, the real message you get when you make the mistake.</p>
+      <p class="lead lens-deep">Four places where Ker turns a convention into a checked property: lawful equality, domain-safe totality, executable algebraic laws and verified allocation-free reuse. Right-hand panes are real diagnostics from <code>ker 1.2.0</code> on minimal counterexamples.</p>
+    </div>
+
+    <div data-tabs>
+      <div class="tab-list" role="tablist" aria-label="Checked properties">
+        <button type="button" class="tab-btn is-active" role="tab" data-tab="law-zero" aria-selected="true">Law Zero</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="total" aria-selected="false">Static <code>total fn</code></button>
+        <button type="button" class="tab-btn" role="tab" data-tab="laws" aria-selected="false">Executable <code>law</code>s</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="fbip" aria-selected="false">Zero-alloc <code>@fbip(0)</code></button>
+      </div>
+
+      <div class="tab-panel split" data-tab-panel="law-zero" role="tabpanel">
+        <div class="code-card">
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/06_law_zero.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#code-law-zero">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="06_law_zero.ker"><code id="code-law-zero">// Law Zero: `==` and `&lt;` always agree with `cmp` for built-in and derived types.
+// Floats use NumPy total order; explicit IEEE comparisons live under `float::ieee_*`.
+
+test "Law Zero gives total order on Float and clear collection equality" {
+  let nan = 0.0 / 0.0
+  assert nan == nan
+  assert -0.0 == 0.0
+  assert sort([3.0, nan, -1.0, 0.0]) == [-1.0, 0.0, 3.0, nan]
+  assert not float::ieee_eq(nan, nan)
+  assert float::is_nan(nan)
+
+  let a = ["x": 1, "y": 2]
+  let b = ["y": 2, "x": 1]
+  assert a != b
+  assert dict::same_bindings(a, b)
+
+  let sa: SortedDict[String, Int] = ["x": 1, "y": 2]
+  let sb: SortedDict[String, Int] = ["y": 2, "x": 1]
+  assert sa == sb
+
+  let s1 = set::insert(set::insert(set::empty(), 2), 1)
+  let s2 = set::insert(set::insert(set::empty(), 1), 2)
+  assert s1 == s2
+}
+
+fn main() ! Console {
+  let nan = 0.0 / 0.0
+  println("nan == nan         : {show(nan == nan)}")
+  println("-0.0 == 0.0        : {show(-0.0 == 0.0)}")
+  println("sort with NaN      : {show(sort([3.0, nan, -1.0, 0.0]))}")
+  println("float::ieee_eq     : {show(float::ieee_eq(nan, nan))}")
+
+  let a = ["x": 1, "y": 2]
+  let b = ["y": 2, "x": 1]
+  println("Dict a == b        : {show(a == b)}")
+  println("same_bindings(a,b) : {show(dict::same_bindings(a, b))}")
+
+  let sa: SortedDict[String, Int] = ["x": 1, "y": 2]
+  let sb: SortedDict[String, Int] = ["y": 2, "x": 1]
+  let s1 = set::insert(set::insert(set::empty(), 2), 1)
+  let s2 = set::insert(set::insert(set::empty(), 1), 2)
+  println("SortedDict sa == sb: {show(sa == sb)}")
+  println("Set s1 == s2       : {show(s1 == s2)}")
+}</code></pre>
+          <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --eval site/snippets/06_law_zero.ker
+nan == nan         : true
+-0.0 == 0.0        : true
+sort with NaN      : [-1.0, 0.0, 3.0, NaN]
+float::ieee_eq     : false
+Dict a == b        : false
+same_bindings(a,b) : true
+SortedDict sa == sb: true
+Set s1 == s2       : true</div>
+          </div>
+        </div>
+        <div class="stack">
+          <h3>One NaN, and the sort is wrong</h3>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">Python 3.15.2 and Node, same data</span></div></div>
+<div class="terminal-output"><span class="term-prompt">&gt;&gt;&gt; </span>nan = float('nan')
+<span class="term-prompt">&gt;&gt;&gt; </span>nan == nan
+False
+<span class="term-prompt">&gt;&gt;&gt; </span>sorted([3.0, nan, -1.0, 0.0])
+<span class="term-warn">[3.0, nan, -1.0, 0.0]</span>
+<span class="term-prompt">&gt; </span>[3, NaN, -1, 0].sort((a, b) =&gt; a - b)
+<span class="term-warn">[ 3, NaN, -1, 0 ]</span></div>
+          </div>
+          <p class="lens-simple">Both runtimes return the list unsorted and raise nothing. In Ker, <code>==</code> and <code>&lt;</code> always agree, so <code>sort</code> puts <code>NaN</code> last and finishes the job. If you need IEEE behaviour for numerics, ask for it by name: <code>float::ieee_eq</code>.</p>
+          <p class="lens-deep">Law Zero: for every type, <code>==</code> and <code>&lt;</code> agree with <code>cmp</code> (<code>Ord : Eq</code>). Floats use the NumPy total order (NaN last, <code>-0.0 == 0.0</code>); IEEE predicates live under <code>float::ieee_*</code>. Containers inherit lawful ordering, so <code>Set</code> and <code>SortedDict</code> compare canonically.</p>
+          <div class="callout callout-warn">
+            <div class="callout-title">The tradeoff, stated plainly</div>
+            <code>Dict</code> keeps insertion order, and equality respects it: <code>["x": 1, "y": 2] != ["y": 2, "x": 1]</code> in Ker, while Python says they are equal. Use <code>dict::same_bindings</code> or <code>SortedDict</code> when you mean "same keys and values". Python users will meet this once.
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-panel split" data-tab-panel="total" role="tabpanel" hidden>
+        <div class="code-card">
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/08_total_fn.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#code-total">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="08_total_fn.ker"><code id="code-total">// `fn` checks domain preconditions at run time (trapping cleanly on failure).
+// `total fn` proves termination, divisors, and array bounds before running.
+
+fn mean_plain(xs: Array[Int]) -&gt; Int {
+  floor_div(sum(xs), len(xs))
+}
+
+/// Caller must prove `len(xs) &gt; 0`; no division-by-zero trap is possible.
+total fn mean(xs: Array[Int]) -&gt; Int
+  requires len(xs) &gt; 0
+{
+  floor_div(sum(xs), len(xs))
+}
+
+/// Guard discharges the divisor obligation locally.
+total fn mean_or(xs: Array[Int], fallback: Int) -&gt; Int {
+  if len(xs) == 0 { fallback } else { floor_div(sum(xs), len(xs)) }
+}
+
+/// Loop range `0..len(xs)` proves `xs[i]` is always in bounds: zero bounds traps.
+total fn indexed_sum(xs: Array[Int]) -&gt; Int {
+  var total = 0
+  for i in range(0, len(xs)) {
+    total += xs[i]
+  }
+  total
+}
+
+test "total functions discharge divisor and bounds obligations statically" {
+  assert mean([2, 4, 9]) == 5
+  assert mean_or([], -1) == -1
+  assert mean_plain([1, 2]) == 1
+  assert indexed_sum([10, 20, 30]) == 60
+}
+
+fn main() ! Console {
+  let samples = [2, 4, 9]
+  println("mean([2, 4, 9])      = {mean(samples)}")
+  println("mean_or([], -1)      = {mean_or([], -1)}")
+  println("indexed_sum(samples) = {indexed_sum(samples)}")
+}</code></pre>
+          <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker audit site/snippets/08_total_fn.ker
+<span class="term-dim">capability audit: site/snippets/08_total_fn.ker</span>
+<span class="term-dim">source digest: dfcce6a71e763dbeb05cd2e03a388161c96c8a48c3390a271731df14fbb178ff (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  indexed_sum  <span class="term-ok">PURE/TOTAL</span>
+                 termination: proved, may_trap: true, may_overflow: false
+                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+  main         Stderr, Stdin, Stdout
+                 termination: proved, may_trap: true, may_overflow: true
+                 obligations: 0 proved, 1 unproved; ensures: 0/0 proved
+                 leaf sinks: Stdout.println
+                 Stderr: main -&gt; (declared in the signature)
+                 Stdin: main -&gt; (declared in the signature)
+                 Stdout: main -&gt; Stdout.println
+  mean         <span class="term-ok">PURE/TOTAL</span>
+                 termination: proved, may_trap: true, may_overflow: true
+                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+  mean_or      <span class="term-ok">PURE/TOTAL</span>
+                 termination: proved, may_trap: true, may_overflow: true
+                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved
+  mean_plain   <span class="term-ok">PURE/TOTAL</span>
+                 termination: proved, may_trap: true, may_overflow: true
+                 obligations: 0 proved, 1 unproved; ensures: 0/0 proved</div>
+          </div>
+        </div>
+        <div class="stack">
+          <h3>Division by zero, caught before it runs</h3>
+          <p class="lens-simple">Remove the <code>requires len(xs) > 0</code> line and Ker refuses to compile, pointing at the exact expression that could divide by zero. A plain <code>fn</code> like <code>mean_plain</code> still compiles; it checks at run time and stops cleanly instead.</p>
+          <p class="lens-deep">Every partial primitive carries its domain as a <code>requires</code>; inside <code>total fn</code> each becomes a proof obligation discharged from <code>requires</code>, guards (<code>mean_or</code>) or loop ranges (<code>indexed_sum</code>). The audit counts them: <code>mean</code> 1 proved, <code>mean_plain</code> 1 unproved. Overflow is reported separately (<code>may_overflow</code>), not swept into "total".</p>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">mean.ker, without the requires line</span></div></div>
+<div class="terminal-output"><span class="term-prompt">$ </span>ker check --strict mean.ker
+<span class="term-warn">-- TOTAL OBLIGATION --------------------------------------- mean.ker:2:3</span>
+
+Cannot prove precondition `requires b != 0` of `floor_div` inside `total fn mean`.
+
+2 |   floor_div(sum(xs), len(xs))
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+<span class="term-key">note: Precondition `requires b != 0` is declared on `floor_div` at &lt;std&gt;/prelude.ker:634:3.</span>
+
+<span class="term-key">hint: Add a guard (`if ... { ... }`), lift the precondition into `requires`, or drop `total`.</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-panel split" data-tab-panel="laws" role="tabpanel" hidden>
+        <div class="code-card">
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/07_executable_law.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#code-laws">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="07_executable_law.ker"><code id="code-laws">// L1 Executable Laws: trait laws are checked against every impl by `ker test` with shrinking.
+
+trait Combine[a] {
+  fn unit() -&gt; a
+  fn combine(x: a, y: a) -&gt; a
+
+  law left_unit(x: a) { combine(unit(), x) == x }
+  law right_unit(x: a) { combine(x, unit()) == x }
+  law assoc(x: a, y: a, z: a) { combine(combine(x, y), z) == combine(x, combine(y, z)) }
+}
+
+/// Keep the longer word; on a tie, keep the left one.
+struct Longest { word: String }
+
+impl Combine[Longest] {
+  fn unit() -&gt; Longest = Longest { word: "" }
+
+  fn combine(x: Longest, y: Longest) -&gt; Longest {
+    if str::len(y.word) &gt; str::len(x.word) { y } else { x }
+  }
+}
+
+test "longest picks the longest word with left-bias on ties" {
+  let a = Longest { word: "ab" }
+  let b = Longest { word: "abcd" }
+  let c = Longest { word: "xyzw" }
+  let w = combine(combine(a, b), c)
+  assert w.word == "abcd"
+}
+
+fn main() ! Console {
+  let words = ["ker", "algebraic", "effects", "perceus"]
+  var best: Longest = unit()
+  for w in words {
+    best = combine(best, Longest { word: w })
+  }
+  println("longest: {best.word}")
+}</code></pre>
+          <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker test --no-cache site/snippets/07_executable_law.ker
+<span class="term-dim">running 4 test(s) from site/snippets/07_executable_law.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "longest picks the longest word with left-bias on ties"
+  <span class="term-ok">ok</span>    law Combine[Longest]::left_unit (100 samples, tested)
+  <span class="term-ok">ok</span>    law Combine[Longest]::right_unit (100 samples, tested)
+  <span class="term-ok">ok</span>    law Combine[Longest]::assoc (100 samples, tested)
+
+<span class="term-ok">result: 4 passed, 0 failed</span></div>
+          </div>
+        </div>
+        <div class="stack">
+          <h3>The rule lives next to the code, and runs</h3>
+          <p class="lens-simple">A trait can state rules every implementation must follow: here, "combining with the empty value changes nothing". <code>ker test</code> generates inputs and checks each rule against each implementation. Change the empty value from <code>""</code> to <code>"a"</code> and the test runner finds the smallest input that breaks it.</p>
+          <p class="lens-deep"><code>law</code> declarations are checked by <code>ker test</code> against every <code>impl</code> with generated, shrunk samples, and <code>ker audit</code> labels each law <code>tested</code>, <code>proved</code>, <code>unlawful</code> or <code>unchecked</code>. Only proved laws license optimizer rewrites. Note what the audit says about this impl: its methods are not <code>total</code>, so they carry <code>Diverge</code>.</p>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">longest_bad.ker: unit() returns "a"</span></div></div>
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>ker test --no-cache longest_bad.ker
+<span class="term-dim">running 4 test(s) from longest_bad.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "longest picks the longest word with left-bias on ties"
+  <span class="term-warn">FAIL</span>  law Combine[Longest]::left_unit (1 samples, tested)
+        failed after 0 passing sample(s): the law returned false
+        counterexample:  x = Longest { word: "" }
+        shrunk (0 step(s)): x = Longest { word: "" }
+        replay: ker test --seed 42 --exact --filter 'law Combine[Longest]::left_unit' longest_bad.ker
+  <span class="term-warn">FAIL</span>  law Combine[Longest]::right_unit (1 samples, tested)
+        failed after 0 passing sample(s): the law returned false
+        counterexample:  x = Longest { word: "" }
+        shrunk (0 step(s)): x = Longest { word: "" }
+        replay: ker test --seed 42 --exact --filter 'law Combine[Longest]::right_unit' longest_bad.ker
+  <span class="term-ok">ok</span>    law Combine[Longest]::assoc (100 samples, tested)
+
+<span class="term-warn">result: 2 passed, 2 failed</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-panel split" data-tab-panel="fbip" role="tabpanel" hidden>
+        <div class="code-card">
+          <div class="code-header">
+            <div class="code-header-left"><span class="code-filename">site/snippets/09_fbip_reverse.ker</span><span class="code-badge">verified</span></div>
+            <button type="button" class="copy-btn" data-copy-code="#code-fbip">Copy</button>
+          </div>
+          <pre class="has-lines" data-snippet="09_fbip_reverse.ker"><code id="code-fbip">// Perceus FBIP in-place list reversal: `@fbip(0)` enforces zero fresh allocations
+// at build time when inputs are uniquely owned (`adt_allocs=0`, `adt_reuses=10000`).
+
+use std::list::{List, Cons, Nil}
+
+pub total fn build_list(n: Int, acc: List[Int]) -&gt; List[Int]
+  requires n &gt;= 0
+  decreases n
+{
+  if n == 0 { acc } else { build_list(n - 1, Cons(n, acc)) }
+}
+
+@fbip(0)
+total fn reverse_acc(xs: List[Int], acc: List[Int]) -&gt; List[Int] {
+  match xs {
+    Nil =&gt; acc,
+    Cons(h, t) =&gt; reverse_acc(t, Cons(h, acc)),
+  }
+}
+
+@fbip(0)
+total fn reverse(xs: List[Int]) -&gt; List[Int] {
+  reverse_acc(xs, Nil)
+}
+
+pub total fn list_sum(xs: List[Int], acc: Int) -&gt; Int {
+  match xs {
+    Nil =&gt; acc,
+    Cons(h, t) =&gt; list_sum(t, acc + h),
+  }
+}
+
+test "reverse is an involution" {
+  let xs = build_list(20, Nil)
+  let rev = reverse(xs)
+  assert list_sum(rev, 0) == 210
+  assert reverse(rev) == build_list(20, Nil)
+}
+
+test "reverse twice is identity" (n: Int) {
+  let k = if n &lt; 0 { 0 } else if n &gt; 50 { 50 } else { n }
+  let xs = build_list(k, Nil)
+  reverse(reverse(xs)) == build_list(k, Nil)
+}
+
+fn main() ! {Console, RuntimeStats} {
+  let xs = build_list(10000, Nil)
+  bench_reset_stats()
+  let rev = reverse(xs)
+  bench_report_stats("unique_reverse_10000")
+  println("sum = {list_sum(rev, 0)}")
+}</code></pre>
+          <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/09_fbip_reverse.ker
+<span class="term-stat">STATS label=unique_reverse_10000 allocs=1 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=0 live_bytes=640128 continuation_allocs=0</span>
+sum = 50005000
+<span class="term-stat">STATS label=exit allocs=4 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=10004 live_bytes=0 continuation_allocs=0</span></div>
+          </div>
+        </div>
+        <div class="stack">
+          <h3>A performance promise the compiler holds you to</h3>
+          <p class="lens-simple">Reversing a 10,000-element list here allocates nothing: each cell of the old list becomes a cell of the new one. <code>@fbip(0)</code> turns that into a promise. If a later edit makes the function allocate, the build fails instead of the program quietly getting slower.</p>
+          <p class="lens-deep">The <code>unique_reverse_10000</code> window reports <code>adt_allocs=0 adt_reuses=10000</code>; the list is still live there (<code>live_bytes=640128</code>), and the exit line returns to <code>live_bytes=0</code>. <code>@fbip(0)</code> is checked by the native compiler; with aliased input the same function stays correct and allocates (100,000-cell worst case: <a href="benchmarks.html#effects">2.000 ms vs &lt;1 ms</a>).</p>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">push_front.ker: one fresh cell</span></div></div>
+<div class="terminal-output"><span class="term-prompt">$ </span>ker build -o push_front push_front.ker
+<span class="term-warn">error[E_FBIP]: `push_front` is marked `@fbip` but allocates, or loses memory it should reuse in place (@fbip(0) fresh allocation)</span>
+  --&gt; push_front.ker:3:1
+
+3 | @fbip(0)
+  | ^^^^^^^^
+4 | total fn push_front(xs: List[Int]) -&gt; List[Int] {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+5 |   Cons(0, xs)
+  |   ^^^^^^^^^^^
+6 | }
+  | ^</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     5. Translate your mental model
+     ====================================================================== -->
+<section class="section" id="bridges">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">05 · Coming from</p>
+      <h2>Translate your mental model</h2>
+      <p class="lead">The same program in the language you know and in Ker. The Python and Rust versions were run and their output diffed against Ker's: byte-for-byte identical. What you gain, and what you give up, is listed underneath.</p>
+    </div>
+
+    <div data-tabs>
+      <div class="tab-list" role="tablist" aria-label="Source language">
+        <button type="button" class="tab-btn is-active" role="tab" data-tab="python" aria-selected="true">Coming from Python</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="rust" aria-selected="false">Coming from Rust</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="haskell" aria-selected="false">Coming from Haskell</button>
+      </div>
+
+      <div class="tab-panel stack" data-tab-panel="python" role="tabpanel">
+        <div class="compare-grid">
+          <div class="code-card">
+            <div class="code-header">
+              <div class="code-header-left"><span class="code-filename">site/snippets/11_python_bridge.ker</span><span class="code-badge">verified</span></div>
+              <button type="button" class="copy-btn" data-copy-code="#code-py-ker">Copy</button>
+            </div>
+            <pre class="has-lines" data-snippet="11_python_bridge.ker"><code id="code-py-ker">// Coming from Python: familiar loops, dicts, interpolation, and floor division,
+// backed by static types, value semantics, and explicit effects.
+
+fn word_lengths(text: String) -&gt; Dict[String, Int] {
+  var out: Dict[String, Int] = [:]
+  for w in str::split(text, " ") {
+    out[w] = str::len(w)
+  }
+  out
+}
+
+test "word_lengths and Python-matching floor division" {
+  let lengths = word_lengths("nothing is ambient")
+  assert lengths["ambient"] == 7
+  assert lengths.get("missing") == None
+  assert lengths.get_or("missing", 0) == 0
+  assert -7 % 3 == 2
+  assert floor_div(-7, 2) == -4
+}
+
+fn main() ! Console {
+  let lengths = word_lengths("nothing is ambient")
+  for (word, n) in lengths {
+    println("{word:&gt;8}: {n}")
+  }
+  println("{-7 % 3} {floor_div(-7, 2)} {7.0 / 2.0}")
+  println("missing = {show(lengths.get("missing"))}, default = {lengths.get_or("missing", 0)}")
+}</code></pre>
+            <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --eval site/snippets/11_python_bridge.ker
+ nothing: 7
+      is: 2
+ ambient: 7
+2 -4 3.5
+missing = None, default = 0</div>
+            </div>
+          </div>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">bridge.py</span></div></div>
+            <pre class="has-lines" data-lang="python"><code>def word_lengths(text: str) -&gt; dict[str, int]:
+    out: dict[str, int] = {}
+    for w in text.split(" "):
+        out[w] = len(w)
+    return out
+
+
+lengths = word_lengths("nothing is ambient")
+for word, n in lengths.items():
+    print(f"{word:&gt;8}: {n}")
+print(-7 % 3, -7 // 2, 7.0 / 2.0)
+print(f"missing = {lengths.get('missing')}, default = {lengths.get('missing', 0)}")</code></pre>
+            <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>python3 bridge.py
+ nothing: 7
+      is: 2
+ ambient: 7
+2 -4 3.5
+missing = None, default = 0</div>
+            </div>
+          </div>
+        </div>
+        <div class="gain-tradeoff">
+          <div class="callout callout-ok">
+            <div class="callout-title">What you gain</div>
+            Types checked before anything runs, with inference inside functions. <code>%</code> and <code>floor_div</code> round like Python's <code>%</code> and <code>//</code>, and <code>/</code> on two <code>Int</code>s is a compile error instead of a surprise. <code>main ! Console</code> is the only place output can come from. A dict you pass to a helper can't be mutated behind your back, and the native build is a standalone binary.
+          </div>
+          <div class="callout callout-warn">
+            <div class="callout-title">What you give up</div>
+            Function signatures need types. No duck typing, monkeypatching, <code>eval</code> or runtime reflection. Dict equality respects insertion order. The ecosystem is small: no PyPI, and calling C goes through a declared, digest-pinned <code>extern "C"</code> package rather than <code>ctypes</code>.
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-panel stack" data-tab-panel="rust" role="tabpanel" hidden>
+        <div class="compare-grid">
+          <div class="code-card">
+            <div class="code-header">
+              <div class="code-header-left"><span class="code-filename">site/snippets/12_rust_bridge.ker</span><span class="code-badge">verified</span></div>
+              <button type="button" class="copy-btn" data-copy-code="#code-rs-ker">Copy</button>
+            </div>
+            <pre class="has-lines" data-snippet="12_rust_bridge.ker"><code id="code-rs-ker">// Coming from Rust: in-place array updates without `&amp;mut` or lifetimes,
+// plus typed `Throw[ParseError]` errors recovered with `attempt`.
+
+struct Vec2 { x: Float, y: Float }
+
+struct Particle { pos: Vec2, vel: Vec2 }
+
+/// Advance every particle by `dt`; uniquely owned input is updated in place.
+fn step(ps: Array[Particle], dt: Float) -&gt; Array[Particle] {
+  var out = ps
+  for i in range(0, len(out)) {
+    out[i].pos.x += out[i].vel.x * dt
+    out[i].pos.y += out[i].vel.y * dt
+  }
+  out
+}
+
+type ParseError = Empty | NotANumber(String)
+
+fn parse_age(s: String) -&gt; Int ! Throw[ParseError] {
+  let t = str::trim(s)
+  if t == "" { throw(Empty) }
+  match str::parse_int(t) {
+    Ok(n) =&gt; n,
+    Err(_) =&gt; throw(NotANumber(t)),
+  }
+}
+
+test "step preserves start snapshot and parse_age reports typed errors" {
+  let start = [Particle { pos: Vec2 { x: 0.0, y: 0.0 }, vel: Vec2 { x: 1.0, y: 2.0 } }]
+  let later = step(step(start, 0.5), 0.5)
+  assert later[0].pos.x == 1.0 and later[0].pos.y == 2.0
+  assert start[0].pos.x == 0.0
+  assert attempt(fn() { parse_age(" 42 ") }) == Ok(42)
+  assert attempt(fn() { parse_age("") }) == Err(Empty)
+  assert attempt(fn() { parse_age("forty") }) == Err(NotANumber("forty"))
+}
+
+fn main() ! Console {
+  let start = [Particle { pos: Vec2 { x: 0.0, y: 0.0 }, vel: Vec2 { x: 1.0, y: 2.0 } }]
+  let later = step(step(start, 0.5), 0.5)
+  println("pos=({later[0].pos.x}, {later[0].pos.y}); start.x={start[0].pos.x}")
+  println("age(42)    = {show(attempt(fn() { parse_age(" 42 ") }))}")
+  println("age(empty) = {show(attempt(fn() { parse_age("") }))}")
+  println("age(forty) = {show(attempt(fn() { parse_age("forty") }))}")
+}</code></pre>
+            <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --eval site/snippets/12_rust_bridge.ker
+pos=(1.0, 2.0); start.x=0.0
+age(42)    = Ok(42)
+age(empty) = Err(Empty)
+age(forty) = Err(NotANumber("forty"))</div>
+            </div>
+          </div>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">bridge.rs</span></div></div>
+            <pre class="has-lines" data-lang="rust"><code>#[derive(Clone, Copy, Debug)]
+struct Vec2 { x: f64, y: f64 }
+
+#[derive(Clone, Copy, Debug)]
+struct Particle { pos: Vec2, vel: Vec2 }
+
+// Mutates through `&amp;mut`; a caller who wants the old state must clone first.
+fn step(ps: &amp;mut [Particle], dt: f64) {
+    for p in ps.iter_mut() {
+        p.pos.x += p.vel.x * dt;
+        p.pos.y += p.vel.y * dt;
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ParseError { Empty, NotANumber(String) }
+
+fn parse_age(s: &amp;str) -&gt; Result&lt;i64, ParseError&gt; {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    t.parse::&lt;i64&gt;().map_err(|_| ParseError::NotANumber(t.to_string()))
+}
+
+fn main() {
+    let start = vec![Particle { pos: Vec2 { x: 0.0, y: 0.0 }, vel: Vec2 { x: 1.0, y: 2.0 } }];
+    let mut later = start.clone(); // the snapshot is your job
+    step(&amp;mut later, 0.5);
+    step(&amp;mut later, 0.5);
+    println!("pos=({:?}, {:?}); start.x={:?}", later[0].pos.x, later[0].pos.y, start[0].pos.x);
+    println!("age(42)    = {:?}", parse_age(" 42 "));
+    println!("age(empty) = {:?}", parse_age(""));
+    println!("age(forty) = {:?}", parse_age("forty"));
+}</code></pre>
+            <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>rustc -O --edition 2021 bridge.rs &amp;&amp; ./bridge
+pos=(1.0, 2.0); start.x=0.0
+age(42)    = Ok(42)
+age(empty) = Err(Empty)
+age(forty) = Err(NotANumber("forty"))</div>
+            </div>
+          </div>
+        </div>
+        <div class="gain-tradeoff">
+          <div class="callout callout-ok">
+            <div class="callout-title">What you gain</div>
+            In-place updates without <code>&amp;mut</code>, lifetimes or <code>.clone()</code> bookkeeping: <code>start</code> keeps its value because the update copies only when the data is shared. Typed errors are an effect (<code>Throw[ParseError]</code>) that composes with every other effect, and <code>attempt</code> turns them back into a <code>Result</code>. Dependencies get no authority unless granted by digest, and building never runs their code.
+          </div>
+          <div class="callout callout-warn">
+            <div class="callout-title">What you give up</div>
+            Raw speed on mutation-heavy code: Rust's <code>slice::sort</code> sorts 1,000,000 random integers in 10.45 ms to Ker's 55.00 ms. Reference counts cost something on every share. No <code>unsafe</code>, no raw pointers, no control over layout, no <code>dyn Trait</code>, and C is reached only through declared <code>extern "C"</code> packages.
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-panel stack" data-tab-panel="haskell" role="tabpanel" hidden>
+        <div class="compare-grid">
+          <div class="code-card">
+            <div class="code-header">
+              <div class="code-header-left"><span class="code-filename">site/snippets/13_haskell_bridge.ker</span><span class="code-badge">verified</span></div>
+              <button type="button" class="copy-btn" data-copy-code="#code-hs-ker">Copy</button>
+            </div>
+            <pre class="has-lines" data-snippet="13_haskell_bridge.ker"><code id="code-hs-ker">// Coming from Haskell: unbounded `ctl` producers replace lazy lists,
+// and handler nesting replaces `StateT` / `ExceptT` transformer stacks.
+
+effect Yield { ctl yield(value: Int) -&gt; Unit }
+
+fn powers_of_two() ! Yield {
+  var x = 1
+  while true {
+    yield(x)
+    x *= 2
+  }
+}
+
+fn take_while(keep: (Int) -&gt; Bool, body: () -&gt; Unit ! {Yield | e}) -&gt; Array[Int] ! e {
+  handle body() state got = [] {
+    return(_) =&gt; got,
+    yield(v) =&gt; {
+      if keep(v) {
+        got = got.push(v)
+        resume()
+      } else {
+        got
+      }
+    }
+  }
+}
+
+effect Counter { bump() -&gt; Unit }
+
+fn count(body: () -&gt; a ! {Counter | e}) -&gt; (a, Int) ! e {
+  handle body() state n = 0 {
+    return(x) =&gt; (x, n),
+    bump() =&gt; {
+      n += 1
+      resume()
+    }
+  }
+}
+
+fn work() -&gt; Int ! {Counter, Throw[String]} {
+  bump()
+  bump()
+  throw("gave up")
+}
+
+test "ctl stops infinite producer and handler order matches mtl" {
+  let powers = take_while(fn(v) { v &lt; 100 }, powers_of_two)
+  let lost = attempt(fn() { count(work) })
+  let kept = count(fn() { attempt(work) })
+  assert powers == [1, 2, 4, 8, 16, 32, 64]
+  assert lost == Err("gave up")
+  assert kept == (Err("gave up"), 2)
+}
+
+fn main() ! Console {
+  println("powers &lt; 100 = {show(take_while(fn(v) { v &lt; 100 }, powers_of_two))}")
+  println("state lost   = {show(attempt(fn() { count(work) }))}")
+  println("state kept   = {show(count(fn() { attempt(work) }))}")
+}</code></pre>
+            <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run --eval site/snippets/13_haskell_bridge.ker
+powers &lt; 100 = [1, 2, 4, 8, 16, 32, 64]
+state lost   = Err("gave up")
+state kept   = (Err("gave up"), 2)</div>
+            </div>
+          </div>
+          <div class="code-card">
+            <div class="code-header"><div class="code-header-left"><span class="code-filename">Bridge.hs (mtl)</span></div></div>
+            <pre class="has-lines" data-lang="haskell"><code>{-# LANGUAGE FlexibleContexts #-}
+import Control.Monad.Except (MonadError, throwError)
+import Control.Monad.State (MonadState, modify, runState, runStateT)
+import Control.Monad.Trans.Except (runExcept, runExceptT)
+
+-- A lazy infinite list stands in for Ker's `ctl` producer.
+powersOfTwo :: [Int]
+powersOfTwo = iterate (* 2) 1
+-- takeWhile (&lt; 100) powersOfTwo == [1,2,4,8,16,32,64]
+
+-- One computation; the transformer order decides what survives a failure.
+work :: (MonadState Int m, MonadError String m) =&gt; m Int
+work = do
+  modify (+ 1)
+  modify (+ 1)
+  throwError "gave up"
+
+lost :: Either String (Int, Int)
+lost = runExcept (runStateT work 0)   -- Left "gave up"
+
+kept :: (Either String Int, Int)
+kept = runState (runExceptT work) 0   -- (Left "gave up",2)</code></pre>
+            <p class="code-caption" style="padding:0 1rem 1rem;color:var(--code-muted)">Shown for comparison, with results in comments; this side was not compiled for the page.</p>
+          </div>
+        </div>
+        <div class="gain-tradeoff">
+          <div class="callout callout-ok">
+            <div class="callout-title">What you gain</div>
+            Effect rows instead of transformer stacks: no <code>lift</code>, no <code>mtl</code> instance plumbing, and the order of two <code>with</code> lines picks <code>runExcept . runStateT</code> or <code>runState . runExceptT</code>. Strict evaluation and reference counting make space use predictable, with no thunk leaks. Infinite producers are <code>ctl</code> effects that the consumer stops.
+          </div>
+          <div class="callout callout-warn">
+            <div class="callout-title">What you give up</div>
+            No laziness by default, no higher-kinded types, type families, GADTs or multi-parameter classes, and so no abstracting over "any monad". The type-level programming you may enjoy in GHC is out of scope by design. Generators replace lazy lists, which is more explicit and sometimes more verbose.
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     6. Performance
+     ====================================================================== -->
+<section class="section section-alt" id="performance">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">06 · Performance</p>
+      <h2>Measured performance, worst cases included</h2>
+      <p class="lead lens-simple">Value semantics and safety checks are not free, so we publish what they cost. Every number below is a median of five runs on one Apple M5 Max, from <a href="../BENCHMARKS.md">BENCHMARKS.md</a>, including the rows where Rust, C or NumPy are faster.</p>
+      <p class="lead lens-deep">Medians of five timed rounds with cross-language checksums, peak RSS and <code>--stats</code> counters; <code>live_bytes=0</code> verified on every Ker binary. Unique and aliased (copy-on-write) variants are reported side by side. Ker's clock has 1 ms resolution, so fast Ker rows are whole milliseconds.</p>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-value accent" data-bench="13.95 TF/s">13.95 TF/s</div>
+        <div class="kpi-label">4096² F32 matmul, Metal GPU</div>
+        <div class="kpi-sub">MLP training step: <span data-bench="55.79x">55.79x</span> vs CPU</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value accent" data-bench="2.000 ms">2.000 ms</div>
+        <div class="kpi-label">1,000,000 effect operations</div>
+        <div class="kpi-sub"><span data-bench="continuation_allocs=0">continuation_allocs=0</span> (C: 0.872 ms)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value accent" data-bench="7.33x">7.33x</div>
+        <div class="kpi-label"><code>par_map</code> on 8 threads</div>
+        <div class="kpi-sub"><span data-bench="15.91x speedup">15.91x speedup</span> on 18 cores</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-value ok" data-bench="69.00 ms">69.00 ms</div>
+        <div class="kpi-label">ReDoS <code>(a+)+b</code> on a<sup>50,000</sup>c</div>
+        <div class="kpi-sub">Python <code>re</code>: <span data-bench="TIMEOUT (>3000 ms)">TIMEOUT (&gt;3000 ms)</span></div>
+      </div>
+    </div>
+
+    <div data-bench-charts data-bench-default="gpu"></div>
+
+    <div class="grid-2 mt-2">
+      <div class="callout callout-warn">
+        <div class="callout-title">Where Ker is slower, today</div>
+        Rust leads on raw mutable throughput: <code>slice::sort</code> 10.45 ms vs Ker 55.00 ms on a million random integers; <code>HashMap</code> looks up a million random keys in 31.78 ms vs Ker's 127.00 ms. C-backed Python <code>re</code> scans ordinary text in 0.723 ms vs 59.00 ms for pure-Ker <code>std::regex</code>. NumPy's hand-written backprop beats Ker's compile-time AD on a small CPU MLP (0.574 ms vs 21.00 ms).
+      </div>
+      <div class="callout callout-ok">
+        <div class="callout-title">What the cost buys</div>
+        Every Ker collection row keeps an O(1) snapshot of the previous version, insertion order for <code>Dict</code>, SipHash-1-3 against hash flooding, linear-time regex, deterministic <code>par_map</code> output order, and <code>live_bytes=0</code> at exit. <a href="benchmarks.html">All nine sections, with reproduction commands</a>.
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     7. Nothing ambient: security receipts
+     ====================================================================== -->
+<section class="section" id="security">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">07 · Security</p>
+      <h2>Nothing ambient: capabilities and supply-chain receipts</h2>
+      <p class="lead lens-simple">Most supply-chain attacks need code that quietly does more than it claims: reads your SSH keys, phones home, runs a script at install time. Ker makes each of those visible and refusable. These are real outputs, not diagrams.</p>
+      <p class="lead lens-deep">Capabilities are effects. <code>ker audit</code> derives the manifest from the checked program; <code>ker.caps</code> grants dependencies authority by <code>ker.lock</code> digest and scopes it (<code>read_dirs</code>, <code>write_dirs</code>, <code>net_hosts</code>, <code>env_vars</code>) along every restricted package on the call chain, statically and dynamically; foreign code is a declared, audited trusted computing base.</p>
+    </div>
+
+    <div class="workbench" data-tabs>
+      <div class="workbench-tabs" role="tablist" aria-label="Security receipts">
+        <button type="button" class="workbench-tab is-active" role="tab" data-tab="audit" aria-selected="true">ker audit</button>
+        <button type="button" class="workbench-tab" role="tab" data-tab="caps" aria-selected="false">ker.caps</button>
+        <button type="button" class="workbench-tab" role="tab" data-tab="nm" aria-selected="false">nm -u kh_tls.o</button>
+        <button type="button" class="workbench-tab" role="tab" data-tab="cli" aria-selected="false">14_cli_args_env.ker</button>
+      </div>
+
+      <div class="tab-panel" data-tab-panel="audit" role="tabpanel">
+        <div class="code-header"><div class="code-header-left"><span class="code-filename">examples/07_security_audit.ker</span><span class="code-badge">ker 1.2.0</span></div></div>
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>ker audit examples/07_security_audit.ker
+<span class="term-dim">capability audit: examples/07_security_audit.ker</span>
+<span class="term-dim">source digest: 1c298ab58618300a8e2aaa0c12f4f477964439f590a76486cd7834884877d013 (ker 1.2.0)</span>
+program (main) needs: Stdout
+
+  main             Stdout
+                     termination: proved, may_trap: true, may_overflow: false
+                     obligations: 0 proved, 1 unproved; ensures: 0/0 proved
+                     leaf sinks: Stdout.println
+                     Stdout: main -&gt; Stdout.println
+  run_silently     effects of its function arguments
+                     termination: proved, may_trap: true, may_overflow: false
+                     intercepts host: Stderr, Stdin, Stdout
+  sandbox_demo     Stdout
+                     termination: proved, may_trap: true, may_overflow: false
+                     leaf sinks: Stdout.println
+                     Stdout: sandbox_demo -&gt; save_report -&gt; Stdout.println
+  sandboxed_fs     SandboxErr + effects of its function arguments
+                     termination: proved, may_trap: true, may_overflow: false
+                     leaf sinks: SandboxErr.denied
+                     intercepts host: ReadFS, WriteFS
+                     SandboxErr: sandboxed_fs -&gt; SandboxErr.denied
+  save_report      Stdout, WriteFS
+                     termination: proved, may_trap: true, may_overflow: false
+                     leaf sinks: Stdout.println, WriteFS.write_file
+                     Stdout: save_report -&gt; Stdout.println
+                     WriteFS: save_report -&gt; WriteFS.write_file
+  score_portfolio  <span class="term-ok">PURE/TOTAL</span>
+                     termination: proved, may_trap: true, may_overflow: false
+                     obligations: 1 proved, 0 unproved; ensures: 0/0 proved</div>
+      </div>
+
+      <div class="tab-panel" data-tab-panel="caps" role="tabpanel" hidden>
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">ker.caps</span><span class="code-badge">ker check: ok</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#code-caps">Copy</button>
+        </div>
+        <pre data-lang="toml"><code id="code-caps"># ker.caps: nothing is granted unless it is listed here, pinned by digest.
+[grant.ker_http]
+digest = "sha256:756e5adac460cce9c9308016c3efd5227975f3b7803d5f74ce4dfa6becfd1e88"
+caps = ["Net", "NativeFFI", "Foreign"]
+net_hosts = ["api.example.com"]
+
+# Apple Silicon GPU: the plugin and its manifest are pinned by SHA-256.
+[device.metal]
+plugin = "plugins/build/libker_metal.dylib"
+digest = "sha256:536f1cea4e96d794731b3bae09e371cbcf020c7c5bbe34f394c1a622c9006c8b"
+manifest = "plugins/ker_metal/ker_metal.accel.toml"
+manifest_digest = "sha256:3da0208519b52f66476d19beafa13ae59fba8e42ab4c2af09347b652bacbc1a4"
+abi = 1
+target = "metal:0"</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>ker check .
+<span class="term-warn">error[E_CAPS_UNGRANTED]: dependency `ker_http` ships C code ([native]) and needs `NativeFFI`, which ker.caps does not grant; C runs with the whole process's authority, so review it and add "NativeFFI" to [grant.ker_http] caps</span>
+<span class="term-prompt">$ </span>ker check .
+<span class="term-warn">error[E_CAPS_DIGEST_MISMATCH]: the ker.caps grant for `ker_http` pins sha256:0000000000000000000000000000000000000000000000000000000000000000 but the dependency is now sha256:756e5adac460cce9c9308016c3efd5227975f3b7803d5f74ce4dfa6becfd1e88; review the new version and re-grant</span>
+<span class="term-prompt">$ </span>ker check .
+<span class="term-ok">ok: no errors</span></div>
+        </div>
+      </div>
+
+      <div class="tab-panel" data-tab-panel="nm" role="tabpanel" hidden>
+        <div class="code-header"><div class="code-header-left"><span class="code-filename">packages/ker-http/csrc/kh_tls.c · macOS arm64, Apple clang 21</span><span class="code-badge">0 forbidden symbols</span></div></div>
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>cc -std=c11 -O2 -I/opt/homebrew/opt/openssl@3/include -Ipackages/ker-http/csrc -c packages/ker-http/csrc/kh_tls.c -o kh_tls.o
+<span class="term-prompt">$ </span>nm -u kh_tls.o
+_BIO_ctrl
+_BIO_ctrl_pending
+_BIO_free
+_BIO_new
+_BIO_new_mem_buf
+_BIO_read
+_BIO_s_mem
+_BIO_test_flags
+_BIO_write
+_ERR_clear_error
+_ERR_error_string_n
+_ERR_get_error
+_ERR_peek_last_error
+_OPENSSL_init_ssl
+_PEM_read_bio_X509
+_SSL_CTX_clear_options
+_SSL_CTX_ctrl
+_SSL_CTX_free
+_SSL_CTX_get_cert_store
+_SSL_CTX_load_verify_locations
+_SSL_CTX_new
+_SSL_CTX_set_alpn_protos
+_SSL_CTX_set_options
+_SSL_CTX_set_verify
+_SSL_CTX_set_verify_depth
+_SSL_ctrl
+_SSL_do_handshake
+_SSL_free
+_SSL_get0_param
+_SSL_get1_peer_certificate
+_SSL_get_error
+_SSL_get_verify_result
+_SSL_new
+_SSL_read
+_SSL_set1_host
+_SSL_set_bio
+_SSL_set_connect_state
+_SSL_shutdown
+_SSL_write
+_TLS_client_method
+_X509_STORE_add_cert
+_X509_VERIFY_PARAM_set1_ip_asc
+_X509_VERIFY_PARAM_set_hostflags
+_X509_free
+_X509_get_default_cert_dir
+_X509_get_default_cert_file
+_X509_verify_cert_error_string
+___memcpy_chk
+___stack_chk_fail
+___stack_chk_guard
+_calloc
+_free
+_memcpy
+_snprintf
+_strlen</div>
+      </div>
+
+      <div class="tab-panel" data-tab-panel="cli" role="tabpanel" hidden>
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">site/snippets/14_cli_args_env.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#code-cli">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="14_cli_args_env.ker"><code id="code-cli">// Ker v1.2 `Args` &amp; `Env` effects with declarative `std::cli` parsing.
+// Hermetic tests supply arguments and environment variables via handlers.
+
+use std::cli
+use std::cli::{Parsed, Help, Failed}
+
+fn build_spec() -&gt; cli::CliSpec {
+  cli::spec("report", "generate a summary report") |&gt; cli::with_arg(cli::flag("verbose", "v", "show detailed output")) |&gt; cli::with_arg(cli::option("out", "o", "output path", Some("report.txt"))) |&gt; cli::with_arg(cli::positional("target", "target name", false))
+}
+
+fn run_cli() -&gt; String ! {Args, Env} {
+  let mode = match env_var("KER_SITE_MODE") {
+    Ok(Some(v)) =&gt; v,
+    _ =&gt; "dev",
+  }
+  match cli::parse_args(build_spec()) {
+    Parsed(m) =&gt; {
+      let out = match cli::value(m, "out") {
+        Some(p) =&gt; p,
+        None =&gt; "report.txt",
+      }
+      let target = match cli::value(m, "target") {
+        Some(t) =&gt; t,
+        None =&gt; "default",
+      }
+      let verb = cli::has_flag(m, "verbose")
+      "mode={mode} target={target} out={out} verbose={show(verb)}"
+    }
+    Help(_) =&gt; "help",
+    Failed(code, msg) =&gt; "error {code}: {msg}",
+  }
+}
+
+test "cli::with_args and cli::with_env test CLI code hermetically" {
+  let summary = cli::with_args(["-v", "--out=summary.json", "metrics"], fn() { cli::with_env(["KER_SITE_MODE": "prod"], run_cli) })
+  assert summary == "mode=prod target=metrics out=summary.json verbose=true"
+}
+
+fn main() ! {Console, Args, Env} {
+  println(run_cli())
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker test --no-cache site/snippets/14_cli_args_env.ker
+<span class="term-dim">running 1 test(s) from site/snippets/14_cli_args_env.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "cli::with_args and cli::with_env test CLI code hermetically"
+
+<span class="term-ok">result: 1 passed, 0 failed</span>
+<span class="term-prompt">$ </span>ker run --eval site/snippets/14_cli_args_env.ker
+mode=dev target=default out=report.txt verbose=false</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2 mt-2">
+      <div class="stack-sm">
+        <h3>How to read these receipts</h3>
+        <p class="lens-simple"><strong>ker audit</strong> lists what each function may do. <code>score_portfolio</code> is <code>PURE/TOTAL</code>: it cannot touch a file even by accident. <code>main</code> needs only <code>Stdout</code>, because the file writes go to a sandbox handler. <strong>ker.caps</strong> is the only way a dependency gets authority: <code>ker_http</code> ships C code, so it is refused until you grant <code>NativeFFI</code>, and the grant stops working the moment its source changes.</p>
+        <p class="lens-deep"><strong>ker audit</strong>: per-definition rows, call chains to each leaf sink, termination and overflow facts, and <code>intercepts host</code> for handlers that capture host effects. <strong>ker.caps</strong>: grants pin the <code>ker.lock</code> source-tree digest (<code>E_CAPS_DIGEST_MISMATCH</code> on any change). Scopes are checked against every restricted package on the chain, statically along direct calls and dynamically through closures and handlers, so a narrowly granted package cannot launder authority through a trusted one.</p>
+      </div>
+      <div class="stack-sm">
+        <h3>&nbsp;</h3>
+        <p class="lens-simple"><strong>nm -u</strong> lists every outside function the TLS code can call. It is only OpenSSL working on in-memory buffers plus basic memory helpers: no sockets, no DNS, no environment variables, no file opens, no running programs. All networking stays in Ker, where <code>ker.caps</code> can limit it to the hosts you name. <strong>Args and Env</strong> are effects too, so a test can hand a program fake arguments and variables without touching the real process.</p>
+        <p class="lens-deep"><strong>nm -u</strong>: the Sans-I/O shim imports only <code>BIO_*</code>/<code>SSL_*</code>/<code>X509_*</code>/<code>ERR_*</code>/<code>PEM_*</code>, libc memory helpers and the stack protector. <code>tests/v12_ker_http.rs</code> fails the build on any of 18 forbidden imports (<code>socket</code>, <code>connect</code>, <code>getaddrinfo</code>, <code>getenv</code>, <code>fopen</code>, <code>open</code>, <code>dlopen</code>, <code>exec*</code>, <code>system</code>, <code>popen</code>…) and parses ELF output the same way on Linux. <code>X509_get_default_cert_*</code> only name OpenSSL's built-in CA paths, used when no CA bundle is passed in. <strong>Args/Env</strong>: <code>env_vars</code> grants are exact names; a lookup outside them is <code>E_ENV_DENIED</code> before the environment is read.</p>
+      </div>
+    </div>
+
+    <div class="kpi-grid cols-5 mt-2">
+      <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">external Rust crates</div><div class="kpi-sub">empty [dependencies]; one package in Cargo.lock</div></div>
+      <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">build scripts or macros</div><div class="kpi-sub">E_BUILD_SCRIPT_FORBIDDEN</div></div>
+      <div class="kpi-card"><div class="kpi-value">1,305/1,305</div><div class="kpi-label">macOS tests</div><div class="kpi-sub">+ 86/86 on Linux, GCC 13</div></div>
+      <div class="kpi-card"><div class="kpi-value ok">PASS</div><div class="kpi-label">Daybreak Blue T1–T6</div><div class="kpi-sub">0 Critical / High / Medium</div></div>
+      <div class="kpi-card"><div class="kpi-value accent">14/14</div><div class="kpi-label">site programs</div><div class="kpi-sub">re-verified on every site build</div></div>
+    </div>
+    <p class="code-caption">The macOS suite and the 14/14 site check were re-run when this site was built; the Linux and red-team figures are from the v1.2 release gate. Details in the <a href="benchmarks.html#verification">verification matrix</a>.</p>
+  </div>
+</section>
+
+<!-- ======================================================================
+     8. What Ker omits
+     ====================================================================== -->
+<section class="section section-alt" id="omits">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">08 · Scope</p>
+      <h2>What Ker deliberately omits</h2>
+      <p class="lead">A language is also the list of things it refuses to do. If one of these is essential to your work, Ker is probably the wrong tool today, and we would rather you knew now.</p>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Not in Ker</th><th>Why</th><th>What you use instead</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Higher-kinded types, type families</strong></td><td>Keeps inference, error messages and monomorphized code generation predictable.</td><td>Effects for most monad-shaped abstractions; single-parameter traits; concrete types.</td></tr>
+          <tr><td><strong>Multi-parameter traits, <code>dyn Trait</code></strong></td><td>All dispatch is static and monomorphized.</td><td>Sum types, closures, and handlers when behaviour is chosen at run time.</td></tr>
+          <tr><td><strong>Laziness by default</strong></td><td>Strict evaluation keeps space and cost predictable, and reference counting needs it.</td><td><code>ctl</code> generators (<code>Yield</code>), lazy <code>range</code>.</td></tr>
+          <tr><td><strong><code>unsafe</code>, raw pointers</strong></td><td>Memory safety is not opt-out; foreign code is a declared trusted base instead.</td><td><code>extern "C"</code> over a package's own C sources, with typed handle tables and <code>trust.ker</code> for audited wrappers.</td></tr>
+          <tr><td><strong>Build scripts, procedural macros</strong></td><td>Building a package never runs code from it or its dependencies.</td><td>Declarative <code>ker.toml</code>; C sources and libraries listed as data under <code>[native]</code>.</td></tr>
+          <tr><td><strong>A central hosted registry (yet)</strong></td><td>Post-v1.2. Builds never fetch from the network.</td><td>Path dependencies, local registry mirrors and vendored git checkouts, each pinned in <code>ker.lock</code>.</td></tr>
+          <tr><td><strong>Bundled CUDA / ROCm / TPU binaries</strong></td><td>Post-v1.2. You bring vendor providers and pin them yourself.</td><td><code>libker_pjrt</code> speaks OpenXLA PJRT C-API v0; the <code>"reference"</code> CPU device and Apple Metal ship today.</td></tr>
+          <tr><td><strong>Wrapping integer overflow</strong></td><td>A silently wrapped balance is a bug, not a number.</td><td>64-bit <code>Int</code> traps on overflow, in the evaluator and in native code; <code>std::bigint</code> for arbitrary precision.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     9. Get started
+     ====================================================================== -->
+<section class="section" id="start">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">09 · Start</p>
+      <h2>Get started in 60 seconds</h2>
+      <p class="lead">You need stable Rust and, for native builds, <code>clang</code>. The compiler is one binary with no crates to download.</p>
+    </div>
+
+    <div class="split">
+      <div class="stack-sm">
+        <div class="install-bar"><code>cargo build --release</code><button type="button" class="copy-btn" data-copy="cargo build --release">Copy</button></div>
+        <div class="install-bar"><code>export PATH="$PWD/target/release:$PATH"</code><button type="button" class="copy-btn" data-copy="export PATH=&quot;$PWD/target/release:$PATH&quot;">Copy</button></div>
+        <div class="install-bar"><code>ker new my_app &amp;&amp; cd my_app</code><button type="button" class="copy-btn" data-copy="ker new my_app &amp;&amp; cd my_app">Copy</button></div>
+        <div class="install-bar"><code>ker test</code><button type="button" class="copy-btn" data-copy="ker test">Copy</button></div>
+        <div class="install-bar"><code>ker run --native --asan</code><button type="button" class="copy-btn" data-copy="ker run --native --asan">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --list</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --list">Copy</button></div>
+      </div>
+      <div class="code-card">
+        <div class="code-header"><div class="code-header-left"><span class="code-filename">what you should see</span></div></div>
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>ker new my_app
+created binary package `my_app` at ./my_app
+  ker.caps
+  ker.toml
+  src/main.ker
+<span class="term-prompt">$ </span>cd my_app &amp;&amp; ker test
+<span class="term-dim">running 1 test(s) from package my_app (seed 42, 100 samples per prop; 0 cached)</span>
+  <span class="term-ok">ok</span>    test "greeting names the package"
+<span class="term-dim">cache: 0 hit(s), 1 ran, 0 itest (never cached)</span>
+<span class="term-ok">result: 1 passed (0 cached), 0 failed</span>
+<span class="term-prompt">$ </span>ker run --native --asan
+hello from my_app</div>
+      </div>
+    </div>
+
+    <div class="grid-3 mt-2">
+      <div class="card">
+        <div class="card-kicker">Editor</div>
+        <h3>VS Code and Cursor</h3>
+        <p>An extension with no npm dependencies in <code>editors/vscode</code>, running <code>ker lsp</code>: diagnostics, <code>?hole</code> quick fixes, hover with effect rows, semantic tokens, inlay hints, signature help.</p>
+      </div>
+      <div class="card">
+        <div class="card-kicker">Editor</div>
+        <h3>Zed</h3>
+        <p>A dev extension in <code>editors/zed</code> with the tree-sitter grammar. It installs from your clone after you generate and commit the parser locally, as described in <a href="learn.html#editors">Learn</a>.</p>
+      </div>
+      <div class="card">
+        <div class="card-kicker">Server</div>
+        <h3><code>ker lsp</code> v1.2</h3>
+        <p>Check-only by construction: it never starts a process, reads disk only inside the roots your editor authorized, and bounds every frame and document.</p>
+      </div>
+    </div>
+
+    <div class="grid-3 mt-2">
+      <a class="card card-interactive" href="learn.html">
+        <div class="card-kicker">New to functional programming</div>
+        <h3>Learn &amp; the 20-lesson course →</h3>
+        <p>Start from Python habits. Twenty small exercises with typed holes, tiered hints and a checker that tells you what's left.</p>
+      </a>
+      <a class="card card-interactive" href="fp.html?lens=fp">
+        <div class="card-kicker">Haskell, OCaml, Rust, Koka, Lean</div>
+        <h3>The FP &amp; PLT deep dive →</h3>
+        <p>Row-polymorphic effects, masking, <code>OneShot</code>, Perceus and FBIP, Law Zero, typed index sets, FFI, and an honest feature matrix.</p>
+      </a>
+      <a class="card card-interactive" href="benchmarks.html">
+        <div class="card-kicker">Evaluating Ker</div>
+        <h3>Benchmarks &amp; security →</h3>
+        <p>All nine benchmark sections with hardware and commands, the T1–T6 threat model, and the verification matrix.</p>
+      </a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-col">
+        <a class="nav-brand" href="index.html" aria-label="Ker overview">
+          <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+            <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+            <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+            <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+            <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+          </svg>
+          <span>Ker</span>
+        </a>
+        <p class="muted mt-1" style="font-size:.88rem;max-width:34ch">A statically typed, capability-secure functional language. Nothing ambient: what a function may do is in its signature.</p>
+      </div>
+      <div class="footer-col">
+        <h4>Site</h4>
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="fp.html">For FP &amp; PLT</a></li>
+          <li><a href="learn.html">Learn &amp; Course</a></li>
+          <li><a href="benchmarks.html">Benchmarks &amp; security</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Documentation</h4>
+        <ul>
+          <li><a href="../README.md">README</a></li>
+          <li><a href="../TUTORIAL.md">Tutorial</a></li>
+          <li><a href="../docs/book/README.md">The Ker Book</a></li>
+          <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
+          <li><a href="../course/README.md">The 20-lesson course</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Receipts</h4>
+        <ul>
+          <li><a href="../BENCHMARKS.md">BENCHMARKS.md</a></li>
+          <li><a href="../SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
+          <li><a href="verify_site.py">site/verify_site.py</a></li>
+          <li><a href="snippets/outputs.json">Verified snippet outputs</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
+      <span class="footer-stamp">14/14 site programs re-verified by site/verify_site.py</span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

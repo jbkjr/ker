@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="en" data-lens="simple" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="assets/ker-mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/style.css">
+<script>
+  // Apply the saved theme and reading lens before first paint (app.js keeps them in sync afterwards).
+  (function () {
+    var d = document.documentElement;
+    try {
+      var t = window.localStorage.getItem("ker-site-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      d.setAttribute("data-theme", t);
+      var q = new URLSearchParams(window.location.search).get("lens");
+      var l = String(q || window.localStorage.getItem("ker-site-lens") || d.getAttribute("data-lens") || "simple").toLowerCase();
+      d.setAttribute("data-lens", l === "deep" || l === "fp" || l === "plt" ? "deep" : "simple");
+    } catch (e) {
+      /* storage unavailable: keep the page defaults */
+    }
+  })();
+</script>
+<script src="assets/app.js" defer></script>
+<title>Learn Ker — your first 5 minutes and the 20-lesson course</title>
+<meta name="description" content="Learn Ker from the Python you already know: four verified programs explained line by line, a 20-lesson hands-on course with typed holes and tiered hints, editor setup for VS Code, Cursor and Zed, and a reading map.">
+</head>
+<body>
+<header class="site-nav">
+  <div class="container nav-inner">
+    <a class="nav-brand" href="index.html" aria-label="Ker overview">
+      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+        <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+        <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+        <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+        <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+      </svg>
+      <span>Ker</span>
+      <span class="nav-version">v1.2</span>
+    </a>
+    <nav aria-label="Primary">
+      <ul class="nav-links">
+        <li><a href="index.html">Overview</a></li>
+        <li><a href="fp.html">For FP &amp; PLT</a></li>
+        <li><a href="learn.html" aria-current="page">Learn &amp; Course</a></li>
+        <li><a href="benchmarks.html">Benchmarks</a></li>
+      </ul>
+    </nav>
+    <div class="nav-controls">
+      <div class="lens-switch" role="group" aria-label="Reading lens">
+        <button type="button" class="lens-btn" data-lens-btn="simple" aria-pressed="true">Start Simple</button>
+        <button type="button" class="lens-btn" data-lens-btn="deep" aria-pressed="false">Go Deep</button>
+      </div>
+      <button type="button" class="icon-btn" data-theme-toggle aria-label="Switch theme" title="Switch theme"></button>
+      <button type="button" class="icon-btn nav-menu-btn" data-nav-toggle aria-expanded="false" aria-controls="nav-drawer" aria-label="Menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </div>
+  </div>
+  <div class="nav-drawer" id="nav-drawer" data-nav-drawer>
+    <nav class="nav-drawer-links" aria-label="Pages">
+      <a href="index.html">Overview</a>
+      <a href="fp.html">For FP &amp; PLT</a>
+      <a href="learn.html" aria-current="page">Learn &amp; Course</a>
+      <a href="benchmarks.html">Benchmarks</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<header class="page-header">
+  <div class="container">
+    <p class="eyebrow">Learn &amp; Course</p>
+    <h1 class="display-title">Start from Python. <em>Finish with proofs and GPUs.</em></h1>
+    <p class="lead lens-simple">You don't need to know functional programming, effect systems or Rust. If you can write a Python loop, you can read Ker. This page walks through four small programs line by line, then hands you a 20-lesson course where the compiler tells you exactly what is left to do.</p>
+    <p class="lead lens-deep">The fast path for experienced programmers: skim the four annotated programs (the <strong>Go Deep</strong> notes give the precise semantics), run the course checker to see the typed-hole workflow, then jump to the reference chapters. The <a href="fp.html">FP &amp; PLT page</a> covers the theory in one place.</p>
+    <div class="btn-group mt-2">
+      <a class="btn btn-primary" href="#first-5">Your first 5 minutes</a>
+      <a class="btn btn-secondary" href="#course">The 20-lesson course</a>
+      <a class="btn btn-ghost" href="#editors">Set up your editor</a>
+    </div>
+    <nav class="section-nav" aria-label="On this page">
+      <a href="#first-5"><span class="section-num">1</span> First 5 minutes</a>
+      <a href="#course"><span class="section-num">2</span> The course</a>
+      <a href="#editors"><span class="section-num">3</span> Editors</a>
+      <a href="#reading"><span class="section-num">4</span> What to read next</a>
+    </nav>
+  </div>
+</header>
+
+<!-- ======================================================================
+     First 5 minutes
+     ====================================================================== -->
+<section class="section" id="first-5">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">1 · Your first 5 minutes</p>
+      <h2>Four programs, read line by line</h2>
+      <p class="lead">Each program below is a real file in <code>site/snippets/</code>, checked and run on every site build. Line numbers in the notes match the listing. Build the compiler with <code>cargo build --release</code> and you can run any of them yourself with <code>ker run</code>.</p>
+    </div>
+
+    <!-- Step 1 -->
+    <div class="split" id="step-checkout">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">1 · site/snippets/01_checkout.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#learn-checkout">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="01_checkout.ker"><code id="learn-checkout">effect Pricing { price(item: String) -&gt; Int }
+
+/// Total cost in cents for a non-empty order. Pure except for `Pricing` and `Throw[String]`.
+total fn checkout(items: Array[String], discount_pct: Int) -&gt; Int ! {Pricing, Throw[String]}
+  requires len(items) &gt; 0 and discount_pct &gt;= 0 and discount_pct &lt;= 100
+{
+  var subtotal = 0
+  for item in items {
+    let cents = price(item)
+    if cents &lt; 0 { throw("unknown item: {item}") }
+    subtotal += cents
+  }
+  floor_div(subtotal * (100 - discount_pct), 100)
+}
+
+fn with_catalog(catalog: Dict[String, Int], body: () -&gt; a ! {Pricing | e}) -&gt; a ! e {
+  handle body() {
+    price(item) =&gt; resume(catalog.get_or(item, -1)),
+  }
+}
+
+fn quote(
+  catalog: Dict[String, Int],
+  items: Array[String],
+  discount_pct: Int,
+) -&gt; Result[Int, String]
+  requires len(items) &gt; 0 and discount_pct &gt;= 0 and discount_pct &lt;= 100
+{
+  with with_catalog(catalog)
+  with attempt()
+  checkout(items, discount_pct)
+}
+
+test "checkout computes discounted total and rejects unknown items" {
+  let catalog = ["book": 1200, "pen": 300]
+  assert quote(catalog, ["book", "pen"], 10) == Ok(1350)
+  assert quote(catalog, ["stapler"], 0) == Err("unknown item: stapler")
+}
+
+fn main() ! Console {
+  let catalog = ["book": 1200, "pen": 300]
+  match quote(catalog, ["book", "pen"], 10) {
+    Ok(cents) =&gt; println("total: ${floor_div(cents, 100)}.{cents % 100:02d}"),
+    Err(msg) =&gt; println("error: {msg}"),
+  }
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run site/snippets/01_checkout.ker
+total: $13.50
+<span class="term-prompt">$ </span>ker test site/snippets/01_checkout.ker
+<span class="term-dim">running 1 test(s) from site/snippets/01_checkout.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "checkout computes discounted total and rejects unknown items"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>A checkout total that can't touch anything else</h3>
+        <ol class="trace-list">
+          <li class="trace-step"><span class="trace-num">1</span><div><code>effect Pricing</code> declares a question the code may ask: "what does this item cost?" It says nothing about where the answer comes from.</div></li>
+          <li class="trace-step"><span class="trace-num">4</span><div>The signature is the whole contract: a list of items and a discount in, an <code>Int</code> out, and <code>! {Pricing, Throw[String]}</code>: it may ask for prices and may fail with a message. Nothing else. No file, no network, no clock.</div></li>
+          <li class="trace-step"><span class="trace-num">5</span><div><code>requires</code> states what callers must guarantee. Because the function is <code>total</code>, the compiler proves it finishes and never crashes, given those conditions.</div></li>
+          <li class="trace-step"><span class="trace-num">7</span><div><code>var subtotal = 0</code> is an ordinary variable you can add to (line 11). It lives only inside this function, so the function is still predictable from the outside.</div></li>
+          <li class="trace-step"><span class="trace-num">13</span><div><code>floor_div</code> is whole-number division that rounds down, like Python's <code>//</code>. Ker's <code>/</code> only works on decimals, so <code>7 / 2</code> on two whole numbers is a compile error asking what you meant.</div></li>
+          <li class="trace-step"><span class="trace-num">16</span><div><code>with_catalog</code> is a <em>handler</em>: it answers <code>price</code> questions from a dictionary. A test can use a dictionary; production code could use a database. <code>checkout</code> never changes.</div></li>
+          <li class="trace-step"><span class="trace-num">29</span><div>Two <code>with</code> lines install the handlers for the rest of the block: prices come from the catalog, and <code>attempt()</code> turns a <code>throw</code> into an <code>Err</code> value.</div></li>
+          <li class="trace-step is-ok"><span class="trace-num">34</span><div>The test lives next to the code and needs no mocking library: it passes a two-item catalog and checks both the happy path and the unknown-item error.</div></li>
+        </ol>
+        <p class="lens-deep"><code>checkout</code> is total with a row of two effects; <code>with_catalog</code> is row-polymorphic in <code>e</code> and resumes in tail position, so the native build compiles <code>price</code> to a direct call (<code>continuation_allocs=0</code>). <code>with attempt()</code> is literally <code>attempt(fn() { checkout(items, discount_pct) })</code>.</p>
+      </div>
+    </div>
+
+    <!-- Step 2 -->
+    <div class="split mt-3" id="step-values">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">2 · site/snippets/02_value_mutation.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#learn-values">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="02_value_mutation.ker"><code id="learn-values">/// Value semantics without aliasing: updates change only the variable you wrote.
+/// When uniquely owned (`rc == 1`), the native backend mutates storage in place.
+total fn update_demo() -&gt; (Array[Int], Array[Int]) {
+  let a = [10, 20, 30]
+  var b = a
+  b[0] = 99
+  b[1] = 88
+  (a, b)
+}
+
+fn grid_demo() -&gt; (Array[Array[Int]], Array[Array[Int]]) {
+  var grid = [[0, 0], [0, 0]]
+  let before = grid
+  grid[1][0] = 7
+  (before, grid)
+}
+
+test "updates never alias earlier bindings" {
+  let (a, b) = update_demo()
+  assert a == [10, 20, 30]
+  assert b == [99, 88, 30]
+  let (before, after) = grid_demo()
+  assert before == [[0, 0], [0, 0]]
+  assert after == [[0, 0], [7, 0]]
+}
+
+fn main() ! Console {
+  let (a, b) = update_demo()
+  println("a = {show(a)}")
+  println("b = {show(b)}")
+  let (before, after) = grid_demo()
+  println("before = {show(before)}")
+  println("grid   = {show(after)}")
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run site/snippets/02_value_mutation.ker
+a = [10, 20, 30]
+b = [99, 88, 30]
+before = [[0, 0], [0, 0]]
+grid   = [[0, 0], [7, 0]]</div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>Changing a copy never changes the original</h3>
+        <ol class="trace-list">
+          <li class="trace-step"><span class="trace-num">4</span><div><code>let a = [10, 20, 30]</code>: a list that <code>a</code> will always refer to.</div></li>
+          <li class="trace-step"><span class="trace-num">5</span><div><code>var b = a</code>: in Python this would make <code>b</code> another name for the same list. In Ker, <code>b</code> gets the same <em>value</em>. Nothing is copied yet, so it's free.</div></li>
+          <li class="trace-step"><span class="trace-num">6</span><div><code>b[0] = 99</code> changes only <code>b</code>. Ker copies the list at this moment, because <code>a</code> is still using it.</div></li>
+          <li class="trace-step"><span class="trace-num">7</span><div><code>b[1] = 88</code>: <code>b</code> now has its own list, so this write happens in place, with no copy.</div></li>
+          <li class="trace-step"><span class="trace-num">14</span><div>Nested data works the same way: changing one cell of <code>grid</code> leaves the <code>before</code> snapshot from line 13 untouched.</div></li>
+          <li class="trace-step is-ok"><span class="trace-num">18</span><div>The test pins all four results down. The output shows <code>a</code> is still <code>[10, 20, 30]</code>.</div></li>
+        </ol>
+        <p class="lens-deep">Value semantics over Perceus RC: the first write at <code>rc == 2</code> copies, subsequent writes at <code>rc == 1</code> are in place. The native run of this file reports <code>reuses=6</code> and <code>live_bytes=0</code> at exit; the <a href="index.html#values">memory visualizer</a> on the overview steps through it.</p>
+      </div>
+    </div>
+
+    <!-- Step 3 -->
+    <div class="split mt-3" id="step-python">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">3 · site/snippets/11_python_bridge.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#learn-python">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="11_python_bridge.ker"><code id="learn-python">// Coming from Python: familiar loops, dicts, interpolation, and floor division,
+// backed by static types, value semantics, and explicit effects.
+
+fn word_lengths(text: String) -&gt; Dict[String, Int] {
+  var out: Dict[String, Int] = [:]
+  for w in str::split(text, " ") {
+    out[w] = str::len(w)
+  }
+  out
+}
+
+test "word_lengths and Python-matching floor division" {
+  let lengths = word_lengths("nothing is ambient")
+  assert lengths["ambient"] == 7
+  assert lengths.get("missing") == None
+  assert lengths.get_or("missing", 0) == 0
+  assert -7 % 3 == 2
+  assert floor_div(-7, 2) == -4
+}
+
+fn main() ! Console {
+  let lengths = word_lengths("nothing is ambient")
+  for (word, n) in lengths {
+    println("{word:&gt;8}: {n}")
+  }
+  println("{-7 % 3} {floor_div(-7, 2)} {7.0 / 2.0}")
+  println("missing = {show(lengths.get("missing"))}, default = {lengths.get_or("missing", 0)}")
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run site/snippets/11_python_bridge.ker
+ nothing: 7
+      is: 2
+ ambient: 7
+2 -4 3.5
+missing = None, default = 0</div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>Python habits that carry over</h3>
+        <ol class="trace-list">
+          <li class="trace-step"><span class="trace-num">4</span><div>Parameter and return types are written out: <code>String</code> in, <code>Dict[String, Int]</code> out. Inside the function, types are inferred.</div></li>
+          <li class="trace-step"><span class="trace-num">5</span><div><code>[:]</code> is an empty dictionary. Line 7 sets a key exactly as in Python.</div></li>
+          <li class="trace-step"><span class="trace-num">9</span><div>The last expression of a block is its value, so no <code>return</code> is needed.</div></li>
+          <li class="trace-step"><span class="trace-num">15</span><div><code>.get(k)</code> returns <code>None</code> or <code>Some(value)</code> instead of raising <code>KeyError</code>; <code>.get_or(k, 0)</code> is Python's <code>d.get(k, 0)</code>.</div></li>
+          <li class="trace-step"><span class="trace-num">17</span><div><code>%</code> and <code>floor_div</code> round toward negative infinity, exactly like Python's <code>%</code> and <code>//</code>: <code>-7 % 3</code> is <code>2</code>.</div></li>
+          <li class="trace-step"><span class="trace-num">21</span><div><code>main() ! Console</code>: the only function allowed to print says so. <code>"{word:>8}"</code> is an f-string with the same alignment syntax.</div></li>
+        </ol>
+        <p class="lens-deep">Iteration over a <code>Dict</code> follows insertion order, as in Python 3.7+, and equality respects that order (Law Zero). <code>show</code> is the <code>Show</code> trait; interpolation uses <code>Display</code>. The <a href="index.html#bridges">side-by-side Python version</a> on the overview prints byte-identical output.</p>
+      </div>
+    </div>
+
+    <!-- Step 4 -->
+    <div class="split mt-3" id="step-cli">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">4 · site/snippets/14_cli_args_env.ker · lines 11–41</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#learn-cli">Copy</button>
+        </div>
+        <pre data-snippet="14_cli_args_env.ker"><code id="learn-cli">fn run_cli() -&gt; String ! {Args, Env} {
+  let mode = match env_var("KER_SITE_MODE") {
+    Ok(Some(v)) =&gt; v,
+    _ =&gt; "dev",
+  }
+  match cli::parse_args(build_spec()) {
+    Parsed(m) =&gt; {
+      let out = match cli::value(m, "out") {
+        Some(p) =&gt; p,
+        None =&gt; "report.txt",
+      }
+      let target = match cli::value(m, "target") {
+        Some(t) =&gt; t,
+        None =&gt; "default",
+      }
+      let verb = cli::has_flag(m, "verbose")
+      "mode={mode} target={target} out={out} verbose={show(verb)}"
+    }
+    Help(_) =&gt; "help",
+    Failed(code, msg) =&gt; "error {code}: {msg}",
+  }
+}
+
+test "cli::with_args and cli::with_env test CLI code hermetically" {
+  let summary = cli::with_args(["-v", "--out=summary.json", "metrics"], fn() { cli::with_env(["KER_SITE_MODE": "prod"], run_cli) })
+  assert summary == "mode=prod target=metrics out=summary.json verbose=true"
+}
+
+fn main() ! {Console, Args, Env} {
+  println(run_cli())
+}</code></pre>
+        <div class="terminal-pane">
+<div class="terminal-output"><span class="term-prompt">$ </span>ker run site/snippets/14_cli_args_env.ker
+mode=dev target=default out=report.txt verbose=false
+<span class="term-prompt">$ </span>ker test site/snippets/14_cli_args_env.ker
+<span class="term-dim">running 1 test(s) from site/snippets/14_cli_args_env.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "cli::with_args and cli::with_env test CLI code hermetically"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>A command-line tool you can test without a shell</h3>
+        <ol class="trace-list">
+          <li class="trace-step"><span class="trace-num">11</span><div><code>! {Args, Env}</code>: reading command-line arguments and environment variables are effects too, so the signature tells you this function looks at both.</div></li>
+          <li class="trace-step"><span class="trace-num">12</span><div><code>env_var</code> returns <code>Ok(Some(value))</code>, <code>Ok(None)</code> when unset, or an error when access is denied. The <code>_</code> case covers the last two.</div></li>
+          <li class="trace-step"><span class="trace-num">16</span><div><code>cli::parse_args</code> reads the arguments against a declared spec and returns one of three outcomes: parsed values, a help request, or a failure with a message.</div></li>
+          <li class="trace-step is-ok"><span class="trace-num">34</span><div>The test supplies fake arguments and a fake <code>KER_SITE_MODE</code> with <code>cli::with_args</code> and <code>cli::with_env</code>. They are handlers, so the real process environment is never read.</div></li>
+          <li class="trace-step"><span class="trace-num">39</span><div><code>main</code> declares <code>Console</code>, <code>Args</code> and <code>Env</code>. Run with no arguments, it prints the defaults.</div></li>
+        </ol>
+        <p class="lens-deep">For a dependency, <code>Env</code> is granted per variable name in <code>ker.caps</code> (<code>env_vars</code>, exact names, no globs); a lookup outside the list is <code>E_ENV_DENIED</code> before the environment is consulted. <code>Args</code> is granted whole. <code>ker audit</code> on this file traces <code>run_cli</code>'s authority to its leaf sinks (<code>Args.args</code>, <code>Env.env_var</code>) and lists <code>cli::with_args</code> as a handler that <code>intercepts host: Args</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     Course
+     ====================================================================== -->
+<section class="section section-alt" id="course">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">2 · The course</p>
+      <h2>Twenty lessons, six units, one checker</h2>
+      <p class="lead">Each lesson is a Ker file that doesn't compile, or doesn't pass its tests, until you finish it. You edit files in <code>course/exercises/</code>; <code>course/check.py</code> (standard-library Python, nothing to install) tells you what's still wrong, offers hints in tiers, and marks the lesson done when it passes.</p>
+    </div>
+
+    <div class="split">
+      <div class="stack-sm">
+        <div class="install-bar"><code>python3 course/check.py</code><button type="button" class="copy-btn" data-copy="python3 course/check.py">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --lesson 03</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --lesson 03">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --hint 03 --tier 1</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --hint 03 --tier 1">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --list</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --list">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --reset 03</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --reset 03">Copy</button></div>
+        <p class="code-caption">With no arguments the checker finds the first lesson you haven't finished. <code>--reset</code> restores a starter file from git and saves your version in <code>course/.backup/</code> first.</p>
+      </div>
+      <div class="terminal-pane" data-tabs>
+        <div class="terminal-bar">
+          <div class="terminal-modes" role="tablist" aria-label="Course checker">
+            <button type="button" class="term-mode-btn is-active" role="tab" data-tab="next" aria-selected="true">check.py</button>
+            <button type="button" class="term-mode-btn" role="tab" data-tab="list" aria-selected="false">--list</button>
+            <button type="button" class="term-mode-btn" role="tab" data-tab="hint" aria-selected="false">--hint 03 --tier 1</button>
+          </div>
+          <span class="terminal-status">fresh checkout</span>
+        </div>
+<div class="terminal-output is-tall tab-panel" data-tab-panel="next"><span class="term-prompt">$ </span>python3 course/check.py
+Progress: 0/20 lessons complete.
+
+========================================================================
+Lesson 01 · Values and arithmetic
+Unit 1 · Values &amp; Processes (the Python bridge)
+file: course/exercises/01_values_and_arithmetic.ker
+========================================================================
+
+  THE SHIFT
+    In Python, `x = 3` puts a label on an object, and the label can be moved
+    later. In Ker, `let x = 3` says "x IS 3" for the rest of the block, the
+    way a definition does in maths. A function is then just an equation from
+    its inputs to its output, which you can read, test and trust in
+    isolation.
+
+    Numbers are honest too. `Int` is exact and 64-bit: overflow stops the
+    program (a trap) instead of quietly wrapping round. `/` means real
+    division only, so `7 / 2` on two Ints is a compile error that asks what
+    you meant. `floor_div(a, b)` and `a % b` round toward negative infinity,
+    exactly like Python's `//` and `%`, which is what makes clock and
+    calendar arithmetic come out right for negative numbers.
+
+  YOUR TASK
+    Replace each `?to&#100;o` typed hole with an expression. `ker check --json`
+    tells you the type each hole needs and suggests candidates in scope; the
+    tests then pin down the behaviour. Run:
+      python3 course/check.py --lesson 01
+
+[ ] Not done yet: 4 typed hole(s) left to fill. Each one says what it needs:
+
+  course/exercises/01_values_and_arithmetic.ker:35:3  ?to&#100;o needs `(Int, Int)`
+      in scope: cents: Int, people: Int
+  course/exercises/01_values_and_arithmetic.ker:40:3  ?to&#100;o needs `Float`
+      in scope: a: Int, b: Int
+  course/exercises/01_values_and_arithmetic.ker:46:3  ?to&#100;o needs `String`
+      in scope: minutes: Int
+  course/exercises/01_values_and_arithmetic.ker:52:3  ?to&#100;o needs `String`
+      in scope: item: String, qty: Int, unit_price: Float, total: Float
+
+Stuck? python3 course/check.py --hint 01
+See every hole's expected type: ker check --json course/exercises/01_values_and_arithmetic.ker</div>
+<div class="terminal-output is-tall tab-panel" data-tab-panel="list" hidden><span class="term-prompt">$ </span>python3 course/check.py --list
+
+Unit 1 · Values &amp; Processes (the Python bridge)
+  [ ] 01 · Values and arithmetic
+  [ ] 02 · Pipelines and local `var`
+  [ ] 03 · Collections and snapshots
+  [ ] 04 · Structs and algebraic data types
+
+Unit 2 · Algebraic Structure &amp; Laws
+  [ ] 05 · Option, Result, Throw and `?`
+  [ ] 06 · Iterators and higher-order functions
+  [ ] 07 · Traits and Law Zero
+  [ ] 08 · Executable laws
+
+Unit 3 · Algebraic Effects &amp; Handlers (one primitive for everything)
+  [ ] 09 · State as an effect
+  [ ] 10 · Handler order and rollback
+  [ ] 11 · Effects instead of mocks
+  [ ] 12 · Multi-shot effects and probability
+
+Unit 4 · Nothing Ambient: Capabilities, Totality &amp; Proof
+  [ ] 13 · Honest effect rows
+  [ ] 14 · Scoped capabilities
+  [ ] 15 · Totality and contracts
+
+Unit 5 · Performance Without a Borrow Checker
+  [ ] 16 · FBIP: in-place reuse
+  [ ] 17 · Concurrency and isolates
+
+Unit 6 · Tensors, Gradients &amp; Devices
+  [ ] 18 · Typed tensors and shapes
+  [ ] 19 · Automatic differentiation
+  [ ] 20 · Kernels and devices
+
+0/20 lessons complete.</div>
+<div class="terminal-output is-tall tab-panel" data-tab-panel="hint" hidden><span class="term-prompt">$ </span>python3 course/check.py --hint 03 --tier 1
+Hints for lesson 03 · Collections and snapshots
+
+HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` writes one. So a count goes up with `counts[w] = counts.get_or(w, 0) + 1`.
+
+(2 more: python3 course/check.py --hint 03 --tier 2)</div>
+      </div>
+    </div>
+
+    <div class="grid-3 mt-2">
+      <div class="card">
+        <div class="card-kicker">Task type</div>
+        <h3>Typed holes</h3>
+        <p><code>?to&#100;o</code> stands for an expression you write. The compiler knows the type the hole needs and what's in scope, and the checker prints both, as in the transcript above.</p>
+      </div>
+      <div class="card">
+        <div class="card-kicker">Task type</div>
+        <h3>Errors to read</h3>
+        <p>Some lessons ship with a deliberate compile error, such as a missing <code>Send</code> bound. The task is to read the diagnostic and fix what it points at.</p>
+      </div>
+      <div class="card">
+        <div class="card-kicker">Task type</div>
+        <h3>Predictions</h3>
+        <p>A hole in a test (<code>assert xs == ?after_sharing</code>) asks what you expect a value to be. Write your guess; the test tells you if you were right.</p>
+      </div>
+    </div>
+
+    <div class="course-units mt-3">
+      <details class="unit-accordion" open>
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 1</span><span class="unit-title">Values &amp; Processes (the Python bridge)</span><span class="unit-meta">lessons 01–04</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">01</div><div><strong>Values and arithmetic</strong><span>Immutable bindings; <code>floor_div</code>, <code>%</code> and <code>/</code> that mean one thing each; formatted strings.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">02</div><div><strong>Pipelines and local <code>var</code></strong><span><code>|&gt;</code> pipelines; a <code>var</code> that stays local, so the function is still pure.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">03</div><div><strong>Collections and snapshots</strong><span>Arrays and dicts as values: updating one never changes a copy someone else holds.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">04</div><div><strong>Structs and algebraic data types</strong><span>Struct update syntax; sum types; the compiler finding a missing <code>match</code> case.</span></div></li>
+          </ul>
+        </div>
+      </details>
+      <details class="unit-accordion">
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 2</span><span class="unit-title">Algebraic Structure &amp; Laws</span><span class="unit-meta">lessons 05–08</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">05</div><div><strong>Option, Result, Throw and <code>?</code></strong><span>Absence and failure as values; <code>Throw</code> as an effect; <code>?</code> to propagate.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">06</div><div><strong>Iterators and higher-order functions</strong><span><code>map</code>, <code>filter</code>, <code>fold</code> and <code>group_by</code>; closures and composition.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">07</div><div><strong>Traits and Law Zero</strong><span>Traits; one total order for <code>==</code> and <code>&lt;</code>, <code>NaN</code> included.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">08</div><div><strong>Executable laws</strong><span>Writing a lawful monoid; generated law checks finding a bug examples miss.</span></div></li>
+          </ul>
+        </div>
+      </details>
+      <details class="unit-accordion">
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 3</span><span class="unit-title">Algebraic Effects &amp; Handlers</span><span class="unit-meta">lessons 09–12</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">09</div><div><strong>State as an effect</strong><span>Declaring an effect and writing the handler that gives it meaning.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">10</div><div><strong>Handler order and rollback</strong><span>Stacking handlers; how their order decides whether a failure rolls state back.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">11</div><div><strong>Effects instead of mocks</strong><span>Test handlers in place of mocking libraries.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">12</div><div><strong>Multi-shot effects and probability</strong><span>Resuming more than once: exact inference and sampling from one model.</span></div></li>
+          </ul>
+        </div>
+      </details>
+      <details class="unit-accordion">
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 4</span><span class="unit-title">Nothing Ambient: Capabilities, Totality &amp; Proof</span><span class="unit-meta">lessons 13–15</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">13</div><div><strong>Honest effect rows</strong><span>Signatures that state every effect; a pure core with effects at the edge.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">14</div><div><strong>Scoped capabilities</strong><span>Capabilities that exist only inside a scope; <code>finally</code> cleanup.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">15</div><div><strong>Totality and contracts</strong><span><code>total fn</code>, <code>requires</code>, <code>ensures</code> and <code>decreases</code>, checked before anything runs.</span></div></li>
+          </ul>
+        </div>
+      </details>
+      <details class="unit-accordion">
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 5</span><span class="unit-title">Performance Without a Borrow Checker</span><span class="unit-meta">lessons 16–17</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">16</div><div><strong>FBIP: in-place reuse</strong><span>Reference counting that updates unique values in place; the <code>@fbip(0)</code> promise. Builds natively, so it needs <code>clang</code>.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">17</div><div><strong>Concurrency and isolates</strong><span><code>par_map</code> for pure functions; <code>Send</code> bounds; containing traps with <code>isolate::run</code>.</span></div></li>
+          </ul>
+        </div>
+      </details>
+      <details class="unit-accordion">
+        <summary>
+          <div class="unit-summary-left"><span class="unit-num">Unit 6</span><span class="unit-title">Tensors, Gradients &amp; Devices</span><span class="unit-meta">lessons 18–20</span></div>
+          <span class="unit-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="unit-body">
+          <ul class="lesson-list">
+            <li class="lesson-item"><div class="lesson-num">18</div><div><strong>Typed tensors and shapes</strong><span><code>Fin[n]</code> and <code>derive(Ix)</code> axes; comprehensions; strict <code>sum</code> vs fast <code>reduce_sum</code>; <code>@exact</code>; <code>tensor::sized</code>.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">19</div><div><strong>Automatic differentiation</strong><span><code>ad::value_and_grad</code>, <code>ad::grad(ad::grad(f))</code>, gradient descent in <code>F32</code>, <code>tensor::select</code> instead of <code>if</code>.</span></div></li>
+            <li class="lesson-item"><div class="lesson-num">20</div><div><strong>Kernels and devices</strong><span><code>@kernel</code>, <code>device::open</code>, <code>compile</code>, <code>to_device</code>, <code>donate</code>, <code>to_host</code>, on the built-in <code>"reference"</code> device: no GPU needed.</span></div></li>
+          </ul>
+        </div>
+      </details>
+    </div>
+    <p class="code-caption">Reference solutions live in <a href="../course/solutions/01_values_and_arithmetic.ker"><code>course/solutions/</code></a>, each with a short "Why it works" note. <code>python3 course/check.py --verify-solutions</code> is the course's own CI gate: every solution must pass strict checks and tests and print identical bytes under the evaluator and an ASan native build, and every starter must fail as distributed.</p>
+  </div>
+</section>
+
+<!-- ======================================================================
+     Editors
+     ====================================================================== -->
+<section class="section" id="editors">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">3 · Editors</p>
+      <h2>Editor setup</h2>
+      <p class="lead">Both editor integrations use the same language server, <code>ker lsp</code> (v1.2), which ships inside the <code>ker</code> binary. Put <code>ker</code> on your <code>PATH</code> first: <code>cargo install --path .</code> from the Ker checkout.</p>
+    </div>
+    <div class="grid-2">
+      <div class="card stack-sm">
+        <div class="card-kicker">VS Code and Cursor</div>
+        <h3><code>editors/vscode</code></h3>
+        <p>Copy or symlink the folder into your extensions directory and reload the window. The extension has no npm dependencies and starts the server as <code>ker lsp</code> with an argument vector, never through a shell.</p>
+        <div class="install-bar"><code>ln -s "$PWD/editors/vscode" ~/.vscode/extensions/ker-lang.ker-1.2.0</code><button type="button" class="copy-btn" data-copy="ln -s &quot;$PWD/editors/vscode&quot; ~/.vscode/extensions/ker-lang.ker-1.2.0">Copy</button></div>
+        <p>For Cursor, use <code>~/.cursor/extensions/ker-lang.ker-1.2.0</code>. You get diagnostics per document version, quick fixes for repairs and ranked <code>?hole</code> fills, hover with effect rows and totality, completion, signature help, inlay hints for inferred types and effect rows, formatting, and diagnostics on <code>ker.toml</code>, <code>ker.caps</code> and <code>trust.ker</code>.</p>
+        <p class="lens-deep"><code>ker.server.path</code> is machine-scoped: the extension reads only your user setting, so a workspace's <code>.vscode/settings.json</code> can never choose which binary runs.</p>
+      </div>
+      <div class="card stack-sm">
+        <div class="card-kicker">Zed</div>
+        <h3><code>editors/zed</code></h3>
+        <p>Ker has no public mirror yet, so the Zed extension installs as a dev extension from your clone, with one extra local step: Zed builds the tree-sitter grammar from a git commit, so you generate the parser and commit it on a branch first.</p>
+        <div class="install-bar"><code>cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate</code><button type="button" class="copy-btn" data-copy="cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate">Copy</button></div>
+        <p>Commit the generated <code>src/</code> on a branch, point <code>[grammars.ker]</code> in <code>extension.toml</code> at <code>file:///absolute/path/to/ker</code> and that commit, then choose <strong>Extensions → Install Dev Extension</strong> and pick <code>editors/zed</code>. The extension downloads nothing; it runs <code>ker lsp</code> from your <code>PATH</code>.</p>
+      </div>
+    </div>
+    <div class="callout mt-2">
+      <div class="callout-title">What the language server will not do</div>
+      <code>ker lsp</code> is check-only. It never starts a process (no C compiler, <code>pkg-config</code>, tests or program runs while serving a request), reads disk only inside the workspace roots your editor authorized, and bounds every frame and document. Opening an untrusted repository in your editor does not run its code.
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================================
+     Reading map
+     ====================================================================== -->
+<section class="section section-alt" id="reading">
+  <div class="container">
+    <div class="section-header">
+      <p class="eyebrow">4 · What to read next</p>
+      <h2>Reading map</h2>
+      <p class="lead">The documentation lives in the repository as Markdown. Pick an entry point by where you're coming from.</p>
+    </div>
+
+    <h3>Start here</h3>
+    <div class="grid-3 mt-1">
+      <a class="card card-interactive" href="../TUTORIAL.md">
+        <div class="card-kicker">Tutorial</div>
+        <h3>Notation as a tool of thought</h3>
+        <p>The five primitives (values, functions, questions, answers, propositions), built up from small examples.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/book/00-how-to-think-in-ker.md">
+        <div class="card-kicker">Book · 00</div>
+        <h3>How to think in Ker</h3>
+        <p>The habits that change: nothing ambient, Law Zero, <code>total fn</code> vs plain <code>fn</code>, values without aliasing, and effects as questions with handlers as answers.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/book/01-cookbook.md">
+        <div class="card-kicker">Book · 01</div>
+        <h3>Cookbook</h3>
+        <p>Five recipes: a CLI over JSON and CSV, capability-confined file I/O, deterministic testing and replay, multi-core work, and tensors with the Python bridge.</p>
+      </a>
+    </div>
+
+    <h3 class="mt-3">Coming from another language</h3>
+    <div class="grid-3 mt-1">
+      <a class="card card-interactive" href="../docs/book/02-coming-from-python.md">
+        <div class="card-kicker">Book · 02</div>
+        <h3>Coming from Python</h3>
+        <p>What carries over, what changes (static types, integers that trap on overflow, effects in signatures), and what you give up.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/book/03-coming-from-rust.md">
+        <div class="card-kicker">Book · 03</div>
+        <h3>Coming from Rust</h3>
+        <p>In-place updates without <code>&amp;mut</code>, <code>@fbip(0)</code>, single-parameter traits, and what replaces <code>dyn Trait</code>.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/book/04-coming-from-haskell.md">
+        <div class="card-kicker">Book · 04</div>
+        <h3>Coming from Haskell</h3>
+        <p>Effects instead of transformer stacks, strictness instead of laziness, and the type-level features Ker leaves out.</p>
+      </a>
+    </div>
+
+    <h3 class="mt-3">Reference</h3>
+    <div class="grid-3 mt-1">
+      <a class="card card-interactive" href="../docs/reference/01-surface-and-effects.md">
+        <div class="card-kicker">Reference · 01</div>
+        <h3>Surface and effects</h3>
+        <p>Types and collections, operation kinds, handlers, <code>finally</code>, <code>Mask</code>, <code>OneShot</code>, contracts and <code>total fn</code>.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/reference/02-memory-fbip-ffi.md">
+        <div class="card-kicker">Reference · 02</div>
+        <h3>Memory, FBIP and FFI</h3>
+        <p>Perceus, reuse, TRMC, borrowed parameters, effect lowering, <code>extern "C"</code> and the prover oracle.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/reference/03-packages-and-tools.md">
+        <div class="card-kicker">Reference · 03</div>
+        <h3>Packages and tools</h3>
+        <p><code>ker.toml</code>, <code>ker.lock</code>, <code>ker.caps</code>, <code>trust.ker</code>, native packages, <code>ker lsp</code> and the CLI.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/reference/04-concurrency-and-stdlib.md">
+        <div class="card-kicker">Reference · 04</div>
+        <h3>Concurrency and stdlib</h3>
+        <p><code>par_map</code>, isolates, structured task groups, and the standard library modules.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/reference/05-tensors-and-ad.md">
+        <div class="card-kicker">Reference · 05</div>
+        <h3>Tensors and AD</h3>
+        <p>Index sets, tensors as values, compile-time differentiation, <code>@kernel</code> and StableHLO export.</p>
+      </a>
+      <a class="card card-interactive" href="../docs/reference/06-hardware-acceleration.md">
+        <div class="card-kicker">Reference · 06</div>
+        <h3>Hardware acceleration</h3>
+        <p><code>std::device</code>, the plugin ABI, Metal and PJRT plugins, donation, and the DLPack bridge.</p>
+      </a>
+    </div>
+
+    <h3 class="mt-3">A real package</h3>
+    <div class="grid-2 mt-1">
+      <a class="card card-interactive" href="../packages/ker-http/README.md">
+        <div class="card-kicker">packages/ker-http</div>
+        <h3>HTTP/1.1 and TLS over OpenSSL 3</h3>
+        <p>A complete package with a Sans-I/O C shim, a <code>Transport</code> effect with network and mock handlers, and its own tests. A good model for writing a package that wraps C.</p>
+      </a>
+      <a class="card card-interactive" href="../course/README.md">
+        <div class="card-kicker">course/</div>
+        <h3>Course README</h3>
+        <p>How lessons are built, the three task types, the checker's exact sequence of checks, and the maintainers' verification gate.</p>
+      </a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <div class="footer-grid">
+      <div class="footer-col">
+        <a class="nav-brand" href="index.html" aria-label="Ker overview">
+          <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+            <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+            <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+            <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+            <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+          </svg>
+          <span>Ker</span>
+        </a>
+        <p class="muted mt-1" style="font-size:.88rem;max-width:34ch">A statically typed, capability-secure functional language. Nothing ambient: what a function may do is in its signature.</p>
+      </div>
+      <div class="footer-col">
+        <h4>Site</h4>
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="fp.html">For FP &amp; PLT</a></li>
+          <li><a href="learn.html">Learn &amp; Course</a></li>
+          <li><a href="benchmarks.html">Benchmarks &amp; security</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Documentation</h4>
+        <ul>
+          <li><a href="../README.md">README</a></li>
+          <li><a href="../TUTORIAL.md">Tutorial</a></li>
+          <li><a href="../docs/book/README.md">The Ker Book</a></li>
+          <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
+          <li><a href="../course/README.md">The 20-lesson course</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Receipts</h4>
+        <ul>
+          <li><a href="../BENCHMARKS.md">BENCHMARKS.md</a></li>
+          <li><a href="../SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
+          <li><a href="verify_site.py">site/verify_site.py</a></li>
+          <li><a href="snippets/outputs.json">Verified snippet outputs</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
+      <span class="footer-stamp">14/14 site programs re-verified by site/verify_site.py</span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
