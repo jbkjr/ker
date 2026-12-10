@@ -724,12 +724,52 @@ impl<'r> Infer<'r> {
         }
     }
 
+    /// rc2 (Neon L3): two different skolems with one name (`n` from two
+    /// `with x <- tensor::sized(...)`) print alike; label them `n#1`,
+    /// `n#2` in order of appearance. `None` when no name is shared.
+    fn distinct_rigid_labels(&self, expected: &Ty, actual: &Ty) -> Option<(String, String)> {
+        let (ez, az) = (self.s.zonk(expected), self.s.zonk(actual));
+        let mut order: Vec<u32> = Vec::new();
+        for t in [&ez, &az] {
+            t.walk(&mut |x| {
+                if let Ty::Rigid(v) = x {
+                    if !order.contains(v) {
+                        order.push(*v);
+                    }
+                }
+            });
+        }
+        let mut s2 = self.s.clone();
+        let mut fresh: HashMap<u32, Ty> = HashMap::new();
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for v in &order {
+            let name = self.s.rigid_name(*v).to_string();
+            if order.iter().filter(|w| self.s.rigid_name(**w) == name).count() < 2 {
+                continue;
+            }
+            let k = count.entry(name.clone()).or_insert(0);
+            *k += 1;
+            fresh.insert(*v, s2.fresh_rigid(&format!("{}#{}", name, k), Kind::Type));
+        }
+        if fresh.is_empty() {
+            return None;
+        }
+        let relabel = |t: &Ty| t.map_vars(&mut |x| if let Ty::Rigid(v) = x { fresh.get(v).cloned() } else { None });
+        let mut p = TyPrinter::new(self.r, &s2);
+        Some((p.ty(&relabel(&ez)), p.ty(&relabel(&az))))
+    }
+
     pub(super) fn report_mismatch(&mut self, expected: &Ty, actual: &Ty, span: Span, err: UnifyError) {
         let mut p = TyPrinter::new(self.r, &self.s);
-        let e = p.ty(expected);
-        let a = p.ty(actual);
+        let mut e = p.ty(expected);
+        let mut a = p.ty(actual);
         let ed = p.desc(expected);
         let ad = p.desc(actual);
+        if e == a {
+            if let Some((e2, a2)) = self.distinct_rigid_labels(expected, actual) {
+                (e, a) = (e2, a2);
+            }
+        }
         let ez = self.s.zonk_display(expected);
         let az = self.s.zonk_display(actual);
         let (code, msg) = match &err {

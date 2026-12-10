@@ -19,7 +19,7 @@ use crate::json::Json;
 use crate::native::NativeOptions;
 use crate::pkg::cache::{HermeticTestKey, TestCache};
 use crate::pkg::hash::{hash_package_with_numerical, HashEngine, PackageScope};
-use crate::pkg::kiface::{extract_kiface, BuildCoordinator, WorkspaceBuild};
+use crate::pkg::kiface::{extract_kiface_with_numerical, BuildCoordinator, WorkspaceBuild};
 use crate::pkg::manifest::{ker_init, ker_new, ScaffoldKind, MANIFEST_FILE};
 use crate::pkg::PkgError;
 use crate::resolve::DefKind;
@@ -143,7 +143,7 @@ pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, e
         Ok(x) => x,
         Err(e) => return pkg_fail(opts, tool, root, &e, out, err),
     };
-    super::cmd_emit_stablehlo(&mut c, opts, Some(scope.name.as_str()), out, err)
+    super::cmd_emit_stablehlo(&mut c, opts, Some((scope.name.as_str(), &scope.modules)), out, err)
 }
 
 /// Run `cmd` on the package at `root`.
@@ -204,8 +204,7 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
             }
             let edition = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.edition.clone()).unwrap_or_else(|| crate::pkg::EDITION.to_string());
             let numerical = wb.graph.packages.get(&wb.graph.root).map(|p| p.manifest.numerical).unwrap_or_default();
-            let mut k = extract_kiface(&c, &scope, &edition);
-            k.numerical = numerical.as_str().to_string();
+            let k = extract_kiface_with_numerical(&c, &scope, &edition, numerical);
             if json {
                 let doc = pkg_header("ker iface", &c, &scope).with("kiface", k.to_json());
                 let _ = writeln!(out, "{}", doc.to_pretty());
@@ -494,6 +493,14 @@ fn native_package(cmd: &str, opts: &Opts, root: &Path, coord: &mut BuildCoordina
         // to `target/bin/`.
         (None, None) => target_dir(opts, root).join("bin").join(&name),
     };
+    // rc2: `ker build PKG -o src/lib.ker` must not overwrite a source.
+    for t in [output.clone(), { let mut p = output.as_os_str().to_os_string(); p.push(".c"); PathBuf::from(p) }] {
+        if run_dir.is_none() && super::clobbers_source(&t) {
+            let _ = writeln!(err, "error: the build output `{}` would overwrite a source file.
+hint: choose another output with `-o PATH`.", t.display());
+            return 2;
+        }
+    }
     // Fable rc2 High: never create `target/bin` (or anything else) through
     // a symlinked `target` or `target/bin`.
     let target = target_dir(opts, root);

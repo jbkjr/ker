@@ -117,8 +117,88 @@ impl<'r> Lowerer<'r> {
         self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Range, args: vec![Atom::Int(0), n], arg_types: vec![IrType::Int, IrType::Int] }, IrType::Array(Box::new(IrType::Int)), b)
     }
 
-    /// The `Int` ordinal of index value `v` of set `ax`.
+    /// The number of values of the single-axis index set `ax`.
+    fn ix_size(&mut self, cx: &mut FnCx, ax: &Ty, extra: &[(Atom, IrType)], span: Span, b: &mut Binds) -> Atom {
+        match self.witness(cx, axis_dim(self.r, ax), extra, b) {
+            Some(n) => n,
+            None => {
+                let msg = format!("`{}` is not an index set whose size is known here (use `Fin[n]`, a `derive(Ix)` enum, or a set opened by `with x <- tensor::sized(xs)` with a tensor over it in scope).", self.ty_text(ax));
+                self.terr(cx, "E_TENSOR_DYNAMIC_SHAPE", span, msg);
+                Atom::Int(0)
+            }
+        }
+    }
+
+    fn int_op(&mut self, cx: &mut FnCx, op: BuiltinOp, x: Atom, y: Atom, b: &mut Binds) -> Atom {
+        let ty = if matches!(op, BuiltinOp::Compare(_)) { IrType::Bool } else { IrType::Int };
+        self.bind_rhs(cx, IrRhs::Builtin { op, args: vec![x, y], arg_types: vec![IrType::Int, IrType::Int] }, ty, b)
+    }
+
+    /// rc2 (Neon H2 / Fable H3): `ix::from_int(n)` at a flat tuple of index
+    /// sets: the row-major unflattening of `n` (the last axis varies
+    /// fastest), `None` unless `0 <= n < size`.
+    fn ix_from_int_tuple(&mut self, cx: &mut FnCx, axes: &[Ty], n: Atom, ret: &Ty, extra: &[(Atom, IrType)], span: Span, b: &mut Binds) -> Atom {
+        let rty = self.ir(ret);
+        let Some(otid) = self.std_tid("Option") else { return Atom::Unit };
+        let oidx = self.type_map[&otid];
+        let sizes: Vec<Atom> = axes.iter().map(|ax| self.ix_size(cx, ax, extra, span, b)).collect();
+        let mut total = Atom::Int(1);
+        for s in &sizes {
+            total = self.int_op(cx, BuiltinOp::IntMul, total, s.clone(), b);
+        }
+        let nonneg = self.int_op(cx, BuiltinOp::Compare(CmpOp::Ge), n.clone(), Atom::Int(0), b);
+        let below = self.int_op(cx, BuiltinOp::Compare(CmpOp::Lt), n.clone(), total, b);
+        // In range: the components, last axis first.
+        let mut ib: Binds = Vec::new();
+        let mut rem = n;
+        let mut comps: Vec<Atom> = vec![Atom::Unit; axes.len()];
+        for k in (0..axes.len()).rev() {
+            let c = self.int_op(cx, BuiltinOp::IntRem, rem.clone(), sizes[k].clone(), &mut ib);
+            rem = self.int_op(cx, BuiltinOp::IntQuot, rem, sizes[k].clone(), &mut ib);
+            comps[k] = match &axes[k] {
+                Ty::Con(TyCon::Adt(tid), _) if is_ix_enum(self.r, *tid) => {
+                    let vals = self.ix_values(cx, &axes[k], extra, span, &mut ib);
+                    let ety = self.ir(&axes[k]);
+                    self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::ArrayGet, args: vec![vals, c], arg_types: vec![IrType::Array(Box::new(ety.clone())), IrType::Int] }, ety, &mut ib)
+                }
+                _ => c,
+            };
+        }
+        let tty = IrType::Tuple(axes.iter().map(|a| self.ir(a)).collect());
+        let tup = self.bind_rhs(cx, IrRhs::Tuple(comps), tty, &mut ib);
+        let some = self.bind_rhs(cx, IrRhs::Construct { ty: oidx, tag: 1, args: vec![tup] }, rty.clone(), &mut ib);
+        let none = |cx: &mut FnCx| {
+            let var = cx.fresh();
+            IrExpr::Let { var, ty: rty.clone(), rhs: IrRhs::Construct { ty: oidx, tag: 0, args: vec![] }, body: Box::new(IrExpr::Atom(Atom::Local(var))) }
+        };
+        let (none_hi, none_lo) = (none(cx), none(cx));
+        let in_range = wrap(ib, IrExpr::Atom(some));
+        let inner = IrExpr::Switch { scrut: below, ty: IrType::Bool, arms: vec![SwitchArm { pat: SwitchPat::Bool(true), bindings: vec![], body: in_range }], default: Some(Box::new(none_hi)) };
+        let sw = IrExpr::Switch { scrut: nonneg, ty: IrType::Bool, arms: vec![SwitchArm { pat: SwitchPat::Bool(true), bindings: vec![], body: inner }], default: Some(Box::new(none_lo)) };
+        self.bind_expr(cx, sw, rty, b)
+    }
+
+    /// The `Int` ordinal of index value `v` of set `ax` (row-major for a
+    /// flat tuple of sets, rc2).
     pub(super) fn ix_ordinal(&mut self, cx: &mut FnCx, ax: &Ty, v: Atom, b: &mut Binds) -> Atom {
+        if let Ty::Tuple(axes) = ax {
+            let vt = self.ir(ax);
+            let vl = self.as_local(cx, v, vt, b);
+            let mut acc = Atom::Int(0);
+            for (k, a) in axes.iter().enumerate() {
+                let it = self.ir(a);
+                let c = self.bind_rhs(cx, IrRhs::FieldGet { base: Atom::Local(vl), field: Field::Index(k as u32) }, it, b);
+                let o = self.ix_ordinal(cx, a, c, b);
+                if k == 0 {
+                    acc = o;
+                } else {
+                    let s = self.ix_size(cx, a, &[], Span::DUMMY, b);
+                    let m = self.int_op(cx, BuiltinOp::IntMul, acc, s, b);
+                    acc = self.int_op(cx, BuiltinOp::IntAdd, m, o, b);
+                }
+            }
+            return acc;
+        }
         if let Ty::Con(TyCon::Adt(tid), _) = ax {
             if is_ix_enum(self.r, *tid) {
                 let ctors = self.r.ty(*tid).ctors.clone();
@@ -224,6 +304,9 @@ impl<'r> Lowerer<'r> {
                     Ty::Con(_, xs) => xs.first().cloned().unwrap_or(Ty::Error),
                     _ => Ty::Error,
                 };
+                if let Ty::Tuple(axes) = &ax {
+                    return self.ix_from_int_tuple(cx, axes, a(0), &rt, &extra, span, b);
+                }
                 let vals = self.ix_values(cx, &ax, &extra, span, b);
                 let f = Ty::Fn(vec![Ty::int(), Ty::Con(TyCon::Array, vec![ax.clone()])], Box::new(rt.clone()), Box::new(Ty::RowEmpty));
                 self.std_call(cx, "ix_from_int_in", f, vec![a(0), vals], b)
@@ -324,16 +407,7 @@ impl<'r> Lowerer<'r> {
                 let dims = self.dims_atom(cx, &Self::shape_of(&rt), &extra, span, b);
                 op!(TensorOp::BroadcastTo, vec![a(0), dims])
             }
-            (_, "concatenate") => {
-                if let (Some(x), Some(y), Some(z)) = (self.static_shape(&ps[0]), self.static_shape(&ps[1]), self.static_shape(&rt)) {
-                    let ok = x.len() == y.len() && x.len() == z.len() && !x.is_empty() && x[1..] == y[1..] && x[1..] == z[1..] && x[0] + y[0] == z[0];
-                    if !ok {
-                        let msg = format!("`tensor::concatenate` of shapes {:?} and {:?} along the first axis does not give {:?}.", x, y, z);
-                        self.mismatch(cx, span, msg);
-                    }
-                }
-                op!(TensorOp::Concat, vec![a(0), a(1), Atom::Int(0)])
-            }
+            (_, "concatenate") => self.concatenate(cx, &ps, &rt, a(0), a(1), &extra, ret, span, b),
             (_, "gather") => op!(TensorOp::Gather, vec![a(0), a(1), Atom::Int(0)]),
             (_, "scatter_add") => op!(TensorOp::ScatterAddInto, vec![a(0), a(1), a(2), Atom::Int(0)]),
             (_, "select") => op!(TensorOp::Select, vec![a(0), a(1), a(2)]),
@@ -388,6 +462,19 @@ impl<'r> Lowerer<'r> {
                     Some(Ty::Fn(fp, fr, row)) => (fp.clone(), (**fr).clone(), (**row).clone()),
                     _ => (vec![], Ty::Error, Ty::RowEmpty),
                 };
+                // rc2 (Fable H3): one binder per axis; a binder over a whole
+                // tuple shape (`[p => m[p]]` on a matrix) has no single range.
+                if let Some(ax) = fps.iter().find(|ax| matches!(ax, Ty::Tuple(_))) {
+                    let names: Vec<&str> = ["i", "j", "k", "l", "m", "n"].into_iter().take(shape_axes(ax).len()).collect();
+                    let msg = format!(
+                        "A comprehension binds one index per axis, but this binder ranges over the whole shape `{}`: write `[{} => ...]` (and index with `m[{}]`).",
+                        self.ty_text(ax),
+                        names.join(", "),
+                        names.join(", ")
+                    );
+                    self.terr(cx, "E_COMPREHENSION_SHAPE", span, msg);
+                    return Atom::Unit;
+                }
                 let mut ixs = Vec::new();
                 for ax in &fps {
                     ixs.push(self.ix_values(cx, ax, &extra, span, b));
@@ -437,6 +524,75 @@ impl<'r> Lowerer<'r> {
                 Atom::Unit
             }
         }
+    }
+
+    /// `tensor::concatenate(x, y)` along the first axis (rc2, Astra B2). The
+    /// builtin's type leaves the result shape free (there is no type-level
+    /// arithmetic), so the shapes are checked here: statically when every
+    /// size is known, and otherwise at run time, trapping `E_TENSOR_SHAPE`
+    /// before a tensor whose dims contradict its type can exist.
+    #[allow(clippy::too_many_arguments)]
+    fn concatenate(&mut self, cx: &mut FnCx, ps: &[Ty], rt: &Ty, x: Atom, y: Atom, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
+        let ax = |t: &Ty| shape_axes(&Self::shape_of(t));
+        let (xa, ya, za) = (ax(ps.first().unwrap_or(&Ty::Error)), ax(ps.get(1).unwrap_or(&Ty::Error)), ax(rt));
+        let shown = |s: &Self, axes: &[Ty]| format!("({})", axes.iter().map(|t| s.ty_text(t)).collect::<Vec<_>>().join(", "));
+        if xa.is_empty() || xa.len() != ya.len() || xa.len() != za.len() {
+            let msg = format!(
+                "`tensor::concatenate` joins two tensors of the same rank (at least 1) into one of that rank, but here the shapes are {}, {} and the result {} (annotate the result's type).",
+                shown(self, &xa),
+                shown(self, &ya),
+                shown(self, &za)
+            );
+            self.mismatch(cx, span, msg);
+            return Atom::Unit;
+        }
+        let (xd, yd, zd): (Vec<i64>, Vec<i64>, Vec<i64>) = (xa.iter().map(|t| axis_dim(self.r, t)).collect(), ya.iter().map(|t| axis_dim(self.r, t)).collect(), za.iter().map(|t| axis_dim(self.r, t)).collect());
+        // A known size is a static one (`>= 0`) or a runtime set opened by a
+        // `with` (`<= -2`, equal exactly when it is the same set).
+        let known = |d: i64| d != -1;
+        let mut bad = false;
+        for k in 1..xd.len() {
+            for (p, q) in [(xd[k], yd[k]), (xd[k], zd[k]), (yd[k], zd[k])] {
+                if known(p) && known(q) && p != q {
+                    bad = true;
+                }
+            }
+        }
+        let all_static = xd.iter().chain(&yd).chain(&zd).all(|d| *d >= 0);
+        if all_static && xd[0] + yd[0] != zd[0] {
+            bad = true;
+        }
+        if bad {
+            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", shown(self, &xa), shown(self, &ya), shown(self, &za));
+            self.mismatch(cx, span, msg);
+            return Atom::Unit;
+        }
+        if all_static {
+            return self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret, b);
+        }
+        // Some size is known only at run time: compare the joined dims with
+        // the result type's.
+        // (The witnesses for runtime sizes come from the operands and the
+        // locals, never from the joined tensor itself.)
+        let c = self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret.clone(), b);
+        let want = self.dims_atom(cx, &Self::shape_of(rt), extra, span, b);
+        let ints = IrType::Array(Box::new(IrType::Int));
+        let got = self.top(cx, TensorOp::Shape, vec![c.clone()], ints.clone(), b);
+        let same = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![got, want.clone()], arg_types: vec![ints.clone(), ints] }, IrType::Bool, b);
+        // Mismatch: broadcasting to the declared dims traps (`E_TENSOR_SHAPE:
+        // cannot broadcast ...`) unless the joined dims broadcast to them; a
+        // reshape to a negative dim traps (`E_TENSOR_SHAPE`) in that case.
+        let mut fb: Binds = Vec::new();
+        let bc = self.top(cx, TensorOp::BroadcastTo, vec![c.clone(), want], ret.clone(), &mut fb);
+        let neg = self.consts(cx, &[-1], &mut fb);
+        let trap = self.top(cx, TensorOp::Reshape, vec![bc, neg], ret.clone(), &mut fb);
+        let sw = IrExpr::Switch {
+            scrut: same,
+            ty: IrType::Bool,
+            arms: vec![SwitchArm { pat: SwitchPat::Bool(true), bindings: vec![], body: IrExpr::Atom(c) }],
+            default: Some(Box::new(wrap(fb, IrExpr::Atom(trap)))),
+        };
+        self.bind_expr(cx, sw, ret, b)
     }
 
     /// `ad::grad(f)` and friends: kept as `Ad*` builtins until the

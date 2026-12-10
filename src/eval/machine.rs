@@ -1234,6 +1234,10 @@ impl<'p, 'h> Machine<'p, 'h> {
             IrExpr::Let { var, rhs, body, .. } => self.eval_let(*var, rhs, body),
             IrExpr::Switch { scrut, arms, default, .. } => {
                 let v = self.atom(scrut);
+                // rc2 (Neon M6): `match` on a differentiated value.
+                if self.tracer.is_some() && !arms.is_empty() && matches!(v, Value::Traced(_)) {
+                    return Err(self.ad_unsupported("a `match` (or `if`) on a differentiated value is data-dependent control flow, which cannot be differentiated".into()));
+                }
                 for arm in arms {
                     let hit = match (&arm.pat, &v) {
                         (SwitchPat::Ctor { tag, .. }, Value::Ctor(_, t, fields)) => {

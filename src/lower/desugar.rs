@@ -403,7 +403,7 @@ impl<'r> Lowerer<'r> {
                 }
             }
         }
-        let key = format!("{:?}|{}", v, fty);
+        let key = format!("{:?}|{}{}", v, fty, super::mono::ix_key(&self.conc(cx, inst)));
         if let Some(f) = self.wrappers.get(&key) {
             return *f;
         }

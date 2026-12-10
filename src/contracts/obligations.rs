@@ -5,6 +5,61 @@
 
 use super::*;
 
+/// A literal element of a tensor built from literals.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TLit {
+    Int(i64),
+    Float(f64),
+}
+
+/// `e` as a numeric literal (`3`, `-2`, `1.5`).
+pub(super) fn tlit(e: &Expr) -> Option<TLit> {
+    match &unwrap_trivial(e).kind {
+        ExprKind::Int(n) => Some(TLit::Int(*n)),
+        ExprKind::Float(f) => Some(TLit::Float(*f)),
+        ExprKind::Unary(UnOp::Neg, x) => match tlit(x)? {
+            TLit::Int(n) => n.checked_neg().map(TLit::Int),
+            TLit::Float(f) => Some(TLit::Float(-f)),
+        },
+        _ => None,
+    }
+}
+
+/// The initializer of the `let` that binds `id` (a plain `let x = ...`;
+/// `let` bindings are immutable) anywhere in `b`.
+pub(super) fn block_let_init(b: &Block, id: NodeId) -> Option<&Expr> {
+    for s in &b.stmts {
+        let found = match s {
+            Stmt::Let { pat, value, .. } => {
+                if pat.id == id && matches!(pat.kind, PatKind::Var(_)) {
+                    return Some(value);
+                }
+                expr_let_init(value, id)
+            }
+            Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::Assign { value, .. } => expr_let_init(value, id),
+            Stmt::With { expr, .. } => expr_let_init(expr, id),
+            Stmt::Fn(f) => block_let_init(&f.body, id),
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    b.tail.as_ref().and_then(|t| expr_let_init(t, id))
+}
+
+fn expr_let_init(e: &Expr, id: NodeId) -> Option<&Expr> {
+    let mut out = None;
+    crate::totality::for_each_child(e, &mut |c| {
+        if out.is_none() {
+            out = match c {
+                Child::Expr(x) => expr_let_init(x, id),
+                Child::Block(b) => block_let_init(b, id),
+            };
+        }
+    });
+    out
+}
+
 /// Builtins whose runtime cost is O(n) in a collection or string length.
 pub(super) fn is_on_builtin(name: &str, module: Option<&str>) -> bool {
     match (module, name) {
@@ -905,6 +960,7 @@ impl<'r> Prover<'r> {
                         | (Some("array"), "dot")
                         | (Some("str"), "slice" | "split")
                         | (None, "set" | "bit_shl" | "bit_shr")
+                        | (Some("tensor"), "from_array" | "gather" | "scatter_add" | "cast_i64" | "cast_i32")
                 );
                 if domain_builtin {
                     let full = match bi.module {
@@ -1176,6 +1232,9 @@ impl<'r> Prover<'r> {
         if !self.report_calls {
             return;
         }
+        if module == Some("tensor") {
+            return self.check_tensor_domain(site, span, name, args, vals, env);
+        }
         let kind = match (module, name, args.len()) {
             (Some("str"), "slice", 3) => DomainKind::StrSlice,
             (Some("str"), "split", 2) => DomainKind::Separator,
@@ -1259,6 +1318,181 @@ impl<'r> Prover<'r> {
             )
             .with_hint(format!("Add a guard (`if {miss} {{ ... }}`), lift `requires {miss}` into the signature, or drop `total`.")),
         );
+    }
+
+    /// rc2 (Neon H6): the v0.8 tensor builtins that trap at run time are
+    /// domain obligations inside a `total fn` (`E_TOTAL_OBLIGATION`):
+    /// - `tensor::from_array(xs)`: `len(xs)` is the result shape's size;
+    /// - `tensor::refine_shape(xs, (r, c))`: `r * c == len(xs)`;
+    /// - `tensor::window(t, start, len)`: `0 <= start`, `0 <= len` and
+    ///   `start + len <= dim`;
+    /// - `tensor::gather` / `tensor::scatter_add`: every index is a row of
+    ///   the table (proved only for literal indices; a `@kernel` reports
+    ///   index validity as its exported guard result instead);
+    /// - integer `tensor::div`: no zero divisor (`/` is not defined on
+    ///   integer tensors);
+    /// - `tensor::cast_i64` / `cast_i32` from a float tensor: every element
+    ///   is finite and in range.
+    ///
+    /// Discharge is syntactic: literal arrays (inline, or a `let`-bound
+    /// local), lengths the environment knows exactly, and the prover's
+    /// interval and difference facts for `window` bounds.
+    pub(super) fn check_tensor_domain(&mut self, site: NodeId, span: Span, name: &str, args: &[&Expr], vals: &[AV], env: &Env) {
+        use crate::types::Ty;
+        let av = |i: usize| vals.get(i).cloned().unwrap_or(AV::Top);
+        let s_of = |e: &Expr| crate::fmt::expr_to_string(e);
+        let ty_of = |e: &Expr| self.typed.expr_types.get(&e.id).map(|t| self.typed.subst.zonk(t));
+        let tensor_parts = |t: Option<Ty>| match t {
+            Some(Ty::Con(crate::types::TyCon::Tensor, a)) if a.len() == 2 => Some((a[0].clone(), a[1].clone())),
+            _ => None,
+        };
+        let dims_of = |e: &Expr| tensor_parts(ty_of(e)).map(|(_, s)| crate::tensor::lang::static_dims(self.r, &s));
+        let is_float = |e: &Expr| tensor_parts(ty_of(e)).and_then(|(d, _)| crate::tensor::lang::dtype_of_ty(&d)).is_some_and(|d| d.is_float());
+        let is_int = |e: &Expr| tensor_parts(ty_of(e)).and_then(|(d, _)| crate::tensor::lang::dtype_of_ty(&d)).is_some_and(|d| d.is_int());
+        let in_kernel = self.domain_probing.is_empty()
+            && self.cur_def.is_some_and(|d| self.r.fn_decl(d).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel)));
+        let missing: Option<String> = match (name, args.len()) {
+            ("from_array", 1) => {
+                let want = tensor_parts(self.typed.expr_types.get(&site).map(|t| self.typed.subst.zonk(t)))
+                    .and_then(|(_, s)| crate::tensor::lang::shape_axes(&s).iter().try_fold(1u64, |acc, a| acc.checked_mul(crate::tensor::lang::static_size(self.r, a)?)));
+                let ok = want.is_some_and(|n| self.array_len_is(args[0], n as i128, env));
+                (!ok).then(|| match want {
+                    Some(n) => format!("len({}) == {}", s_of(args[0]), n),
+                    None => format!("len({}) == the size of a shape known only at run time", s_of(args[0])),
+                })
+            }
+            ("refine_shape", 2 | 3) => {
+                let dims = match &unwrap_trivial(args[1]).kind {
+                    ExprKind::Tuple(items) if items.len() == 2 => {
+                        let lit = |e: &Expr| match tlit(e) {
+                            Some(TLit::Int(v)) if v >= 0 => Some(v),
+                            _ => None,
+                        };
+                        lit(&items[0]).zip(lit(&items[1]))
+                    }
+                    _ => None,
+                };
+                let ok = dims.and_then(|(r, c)| (r as i128).checked_mul(c as i128)).is_some_and(|n| self.array_len_is(args[0], n, env));
+                (!ok).then(|| format!("the dims of {} multiply to len({})", s_of(args[1]), s_of(args[0])))
+            }
+            ("window", 3 | 4) => {
+                let (start, len) = (args[1], args[2]);
+                let dim = dims_of(args[0]).filter(|d| d.len() == 1).map(|d| d[0]).filter(|d| *d >= 0);
+                let mut miss = Vec::new();
+                if !self.prove_nonneg(start, &av(1), env) {
+                    miss.push(format!("0 <= {}", s_of(start)));
+                }
+                if !self.prove_nonneg(len, &av(2), env) {
+                    miss.push(format!("0 <= {}", s_of(len)));
+                }
+                let fits = dim.is_some_and(|d| {
+                    let by_iv = matches!((av(1).iv().hi, av(2).iv().hi), (Some(a), Some(b)) if (a as i128) + (b as i128) <= d as i128);
+                    by_iv
+                        || self
+                            .eval_linear(start, env)
+                            .zip(self.eval_linear(len, env))
+                            .and_then(|(a, b)| a.add(b))
+                            .is_some_and(|l| self.prove_linear_lt(l, Linear::Const(d as i128 + 1), env))
+                });
+                if !fits {
+                    let d = match dim {
+                        Some(d) => d.to_string(),
+                        None => format!("the length of {}", s_of(args[0])),
+                    };
+                    miss.push(format!("{} + {} <= {}", s_of(start), s_of(len), d));
+                }
+                (!miss.is_empty()).then(|| miss.join(" and "))
+            }
+            ("gather", 2) | ("scatter_add", 3) if !in_kernel => {
+                let rows = dims_of(args[0]).and_then(|d| d.first().copied()).filter(|d| *d >= 0);
+                let ok = rows.is_some_and(|v| self.tensor_literals(args[1]).is_some_and(|xs| xs.iter().all(|x| matches!(x, TLit::Int(i) if *i >= 0 && (*i as i128) < v as i128))));
+                (!ok).then(|| format!("every index in {} names a row of {}", s_of(args[1]), s_of(args[0])))
+            }
+            ("div", 2) if is_int(args[1]) => self.check_tensor_int_divisor(args[1]),
+            ("cast_i64" | "cast_i32", 1) if is_float(args[0]) => {
+                let bound = if name == "cast_i64" { i64::MAX as f64 } else { i32::MAX as f64 };
+                let ok = self.tensor_literals(args[0]).is_some_and(|xs| {
+                    xs.iter().all(|x| match x {
+                        TLit::Int(i) => (*i as f64).abs() < bound,
+                        TLit::Float(f) => f.is_finite() && f.trunc().abs() < bound,
+                    })
+                });
+                (!ok).then(|| format!("every element of {} is finite and fits {}", s_of(args[0]), if name == "cast_i64" { "Int" } else { "I32" }))
+            }
+            _ => None,
+        };
+        let Some(miss) = missing else { return };
+        self.trap = true;
+        if !self.in_total {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E_TOTAL_OBLIGATION",
+                self.source,
+                span,
+                format!("Cannot prove that `tensor::{name}` does not trap inside `total fn {}` (missing `{miss}`).", self.cur_fn_name),
+            )
+            .with_hint(match name {
+                "gather" | "scatter_add" => "Index with literal rows (`tensor::from_array([...])`), export the function as a `@kernel` (whose module reports index validity), or drop `total`.".to_string(),
+                "from_array" => "Give the array a literal length that matches the shape, use `with x <- tensor::sized(xs)` for a size from data, or drop `total`.".to_string(),
+                _ => format!("Guard the call (`if {miss} {{ ... }}`) where the prover can see it, compute in a form it can check, or drop `total`."),
+            }),
+        );
+    }
+
+    /// An integer `/` on tensors: the divisor tensor has no zero element.
+    /// `None` when proved, else the missing fact.
+    pub(super) fn check_tensor_int_divisor(&self, divisor: &Expr) -> Option<String> {
+        let ok = self.tensor_literals(divisor).is_some_and(|xs| xs.iter().all(|x| matches!(x, TLit::Int(i) if *i != 0)));
+        (!ok).then(|| format!("no element of {} is 0", crate::fmt::expr_to_string(divisor)))
+    }
+
+    /// Whether the array `xs` has exactly `n` elements: a literal, or a local
+    /// whose length the environment pins.
+    fn array_len_is(&self, xs: &Expr, n: i128, env: &Env) -> bool {
+        let xs = unwrap_trivial(xs);
+        if let ExprKind::Array(items) = &xs.kind {
+            return items.len() as i128 == n;
+        }
+        if let Some(id) = self.local(xs) {
+            if let Some(ExprKind::Array(items)) = self.let_init(id).map(|e| &unwrap_trivial(e).kind) {
+                return items.len() as i128 == n;
+            }
+            return env.diff_ub(Atom::Len(id), Atom::Zero).is_some_and(|w| w <= n) && env.diff_ub(Atom::Zero, Atom::Len(id)).is_some_and(|w| w <= -n);
+        }
+        false
+    }
+
+    /// The elements of a tensor built from literals: `tensor::from_array`
+    /// of a literal array or `tensor::full` of a literal (inline, or bound
+    /// by a `let` in the function being checked).
+    fn tensor_literals(&self, e: &Expr) -> Option<Vec<TLit>> {
+        let mut e = unwrap_trivial(e);
+        if let Some(id) = self.local(e) {
+            e = unwrap_trivial(self.let_init(id)?);
+        }
+        let (callee, args) = e.call_parts()?;
+        let Some(Res::Value(ValueRef::Builtin(b))) = self.r.res.get(&callee.id) else { return None };
+        let bi = &self.r.builtins[b.index()];
+        if bi.module != Some("tensor") || args.len() != 1 {
+            return None;
+        }
+        match bi.name {
+            "from_array" => match &unwrap_trivial(args[0]).kind {
+                ExprKind::Array(items) => items.iter().map(tlit).collect(),
+                _ => None,
+            },
+            "full" => Some(vec![tlit(args[0])?]),
+            _ => None,
+        }
+    }
+
+    /// The initializer of the immutable `let x = ...` binding `id` in the
+    /// function the main walk is checking.
+    fn let_init(&self, id: NodeId) -> Option<&'r Expr> {
+        let f = self.r.fn_decl(self.cur_def?)?;
+        block_let_init(&f.body, id)
     }
 
     /// Enforce static `decreases` proof on a recursive call inside a `total fn`.

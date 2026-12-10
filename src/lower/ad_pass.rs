@@ -34,7 +34,7 @@ struct Target {
 
 /// Resolve every `ad::*` call. `unbounded_multi` lists the `multi`
 /// operations (effect, op) whose result ranges over an unbounded type.
-pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32)>, spans: &std::collections::HashMap<(String, u32), crate::span::Span>) -> Vec<Diagnostic> {
+pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32)>, spans: &std::collections::HashMap<(String, u32), crate::span::Span>, exact_roots: &[FnId]) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut counter = 0usize;
     loop {
@@ -42,6 +42,8 @@ pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32
         if sites.is_empty() {
             break;
         }
+        // rc2 (Fable H1): functions an `@exact` function runs.
+        let exact_reach: BTreeSet<usize> = exact_roots.iter().flat_map(|f| reachable(prog, *f)).collect();
         let site_funcs: HashSet<usize> = sites.iter().map(|s| s.func).collect();
         let mut progressed = false;
         for s in &sites {
@@ -74,7 +76,7 @@ pub(super) fn resolve_ad(prog: &mut Program, unbounded_multi: &HashSet<(u32, u32
                 return diags;
             }
             counter += 1;
-            if let Err((code, msg)) = differentiate(prog, s, &target, counter) {
+            if let Err((code, msg)) = differentiate(prog, s, &target, counter, exact_reach.contains(&s.func)) {
                 diags.push(Diagnostic::error(&code, SourceId(src), span, format!("`ad::{}`: {}", ad_name(s.op), msg)));
                 return diags;
             }
@@ -279,7 +281,19 @@ fn leaf_count(t: &ArgTree) -> usize {
 
 // ---- differentiation and emission -------------------------------------------
 
-fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize) -> Result<(), (String, String)> {
+/// rc2 (Fable H1): a derivative an `@exact` function runs may not contain a
+/// fast contraction (the backward pass of `softmax`, `layernorm` or a
+/// broadcast sums in a backend-chosen order).
+fn exact_ok(d: DiffGraph, exact: bool) -> Result<DiffGraph, (String, String)> {
+    if exact {
+        if let Err(crate::tensor::ad::ExactError::FastContraction { op, .. }) = crate::tensor::ad::validate_exact(&d) {
+            return Err(("E_EXACT_FAST_OP".into(), format!("the derivative runs `{}`, a fast contraction that may reassociate its additions, inside an `@exact` function (write the derivative by hand with strict `sum(for ...)`, or remove `@exact`)", op)));
+        }
+    }
+    Ok(d)
+}
+
+fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize, exact: bool) -> Result<(), (String, String)> {
     let unsupported = |m: String| ("E_AD_UNSUPPORTED".to_string(), m);
     let tf = &prog.functions[target.func.0 as usize];
     if tf.params.len() != 1 {
@@ -319,7 +333,7 @@ fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize) 
             if !matches!(&q_tree, ArgTree::Leaf { shape, .. } if shape.is_empty()) || !matches!(q_ty, IrType::Float | IrType::F32 | IrType::Tensor(..)) {
                 return Err(("E_AD_NOT_SCALAR".into(), "the differentiated function must return a scalar (`Float`)".into()));
             }
-            let d = value_and_grad_graph(&g).map_err(ae)?;
+            let d = exact_ok(value_and_grad_graph(&g).map_err(ae)?, exact)?;
             let x = p0.clone();
             let mut ins = cap_leaves.clone();
             em.leaf_atoms(x, &p_tree, &mut ins);
@@ -336,7 +350,7 @@ fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize) 
             }
         }
         BuiltinOp::AdJvp => {
-            let d = jvp_graph(&g).map_err(ae)?;
+            let d = exact_ok(jvp_graph(&g).map_err(ae)?, exact)?;
             let x = p0.clone();
             let t = p1.clone().expect("tangent parameter");
             let mut ins = cap_leaves.clone();
@@ -356,7 +370,7 @@ fn differentiate(prog: &mut Program, s: &Site, target: &Target, counter: usize) 
             (vec![p_ty.clone(), p_ty.clone()], rt, r)
         }
         _ => {
-            let d = vjp_graph(&g).map_err(ae)?;
+            let d = exact_ok(vjp_graph(&g).map_err(ae)?, exact)?;
             let x = p0.clone();
             let ct = p1.clone().expect("cotangent parameter");
             let mut ins = cap_leaves.clone();
@@ -551,7 +565,13 @@ impl Emitter {
                 DiffOp::Binary(b) => self.op(ty, TensorOp::Binary(*b), vec![x(0, &at), x(1, &at)]),
                 DiffOp::Compare(d) => self.op(ty, TensorOp::Compare(*d), vec![x(0, &at), x(1, &at)]),
                 DiffOp::Select => self.op(ty, TensorOp::Select, vec![x(0, &at), x(1, &at), x(2, &at)]),
-                DiffOp::StopGradient => x(0, &at),
+                // rc2 (Fable FB3 / Astra H4): kept as the barrier builtin
+                // (the identity at run time), so differentiating the
+                // emitted derivative again still sees it.
+                DiffOp::StopGradient => {
+                    let v = x(0, &at);
+                    self.bind(ty.clone(), IrRhs::Builtin { op: BuiltinOp::AdStopGradient, args: vec![v], arg_types: vec![ty] })
+                }
                 DiffOp::Cast(dt) => self.op(ty, TensorOp::Cast(*dt), vec![x(0, &at)]),
                 DiffOp::Reshape(s) => {
                     let d = self.ints(s);
@@ -617,6 +637,7 @@ impl Emitter {
                     let d = self.ints(shape);
                     self.op(ty, TensorOp::ScatterAdd, vec![x(0, &at), x(1, &at), Atom::Int(*axis as i64), d])
                 }
+                DiffOp::ScatterAddInto { axis } => self.op(ty, TensorOp::ScatterAddInto, vec![x(0, &at), x(1, &at), x(2, &at), Atom::Int(*axis as i64)]),
                 DiffOp::FiniteEnum { .. } => {
                     let w = x(0, &at);
                     let mut acc: Option<Atom> = None;

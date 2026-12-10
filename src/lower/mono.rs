@@ -455,8 +455,10 @@ impl<'r> Lowerer<'r> {
             return self.mono_limit(d, format!("is instantiated at types too large to specialize (more than {} levels or {} nodes; polymorphic recursion?)", MAX_MONO_TYPE_DEPTH, MAX_MONO_TYPE_NODES));
         }
         let kinds = self.t.schemes.get(&d).map(|s| s.kinds.clone()).unwrap_or_default();
-        let targs: Vec<IrType> = args.iter().zip(kinds.iter().chain(std::iter::repeat(&Kind::Type))).filter(|(_, k)| **k == Kind::Type).map(|(t, _)| self.ir(t)).collect();
-        let key = format!("{}|{}", d.0, targs.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+        let type_args: Vec<&Ty> = args.iter().zip(kinds.iter().chain(std::iter::repeat(&Kind::Type))).filter(|(_, k)| **k == Kind::Type).map(|(t, _)| t).collect();
+        let targs: Vec<IrType> = type_args.iter().map(|t| self.ir(t)).collect();
+        // rc2 (Fable FB1): the index sets are part of an instance's identity.
+        let key = format!("{}|{}", d.0, targs.iter().zip(&type_args).map(|(t, s)| format!("{}{}", t, ix_key(s))).collect::<Vec<_>>().join(","));
         if let Some(f) = self.instances.get(&key) {
             return *f;
         }
@@ -591,7 +593,7 @@ impl<'r> Lowerer<'r> {
             Ty::Fn(ps, rt, _) => (ps.iter().map(|x| self.ir(x)).collect::<Vec<_>>(), self.ir(rt)),
             _ => (ids.iter().map(|_| IrType::Erased).collect(), IrType::Erased),
         };
-        let key = format!("{}#{}|{}", tr.0, i, IrType::Fn(ptys.clone(), Box::new(ret.clone())));
+        let key = format!("{}#{}|{}{}", tr.0, i, IrType::Fn(ptys.clone(), Box::new(ret.clone())), ix_key(&cinst));
         if let Some(f) = self.defaults.get(&key) {
             return Some(*f);
         }
@@ -709,6 +711,73 @@ impl<'r> Lowerer<'r> {
             }
         }
     }
+}
+
+/// v0.8 (rc2, Fable FB1): the index sets inside a (concrete) type, by
+/// position, for instance keys. Core IR erases `Fin[n]` and runtime sets to
+/// `Int`, so two instantiations of a shape-generic function (`Fin[1]` and
+/// `Fin[3]`, a tuple shape, a runtime set) would otherwise share one
+/// specialization and its baked-in sizes. Empty when `t` mentions no index
+/// set, so the keys of other programs are unchanged.
+pub(super) fn ix_key(t: &Ty) -> String {
+    fn mentions(t: &Ty) -> bool {
+        match t {
+            Ty::Con(TyCon::Fin(_) | TyCon::DynFin, _) => true,
+            Ty::Con(_, a) | Ty::Tuple(a) => a.iter().any(mentions),
+            Ty::Fn(p, r, _) => p.iter().any(mentions) || mentions(r),
+            Ty::Record(r) => mentions(r),
+            Ty::RowExt(_, a, r) => a.iter().any(mentions) || mentions(r),
+            _ => false,
+        }
+    }
+    fn go(t: &Ty, out: &mut String) {
+        match t {
+            Ty::Con(TyCon::Fin(n), _) => out.push_str(&format!("F{}", n)),
+            Ty::Con(TyCon::DynFin, args) => match args.first() {
+                Some(Ty::Rigid(v)) => out.push_str(&format!("D{}", v)),
+                _ => out.push_str("D?"),
+            },
+            Ty::Con(TyCon::Array | TyCon::Adt(_) | TyCon::Tensor | TyCon::Cont, a) | Ty::Tuple(a) => {
+                out.push('(');
+                for x in a {
+                    go(x, out);
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            Ty::Fn(p, r, _) => {
+                out.push('(');
+                for x in p {
+                    go(x, out);
+                    out.push(',');
+                }
+                out.push_str("->");
+                go(r, out);
+                out.push(')');
+            }
+            Ty::Record(row) => {
+                let (labels, _) = row.row_parts();
+                let mut fs: Vec<(String, Option<Ty>)> = labels.into_iter().map(|(l, a)| (label_display(&l).to_string(), a.into_iter().next())).collect();
+                fs.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push('{');
+                for (n, x) in fs {
+                    out.push_str(&n);
+                    out.push(':');
+                    if let Some(x) = x {
+                        go(&x, out);
+                    }
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            _ => out.push('.'),
+        }
+    }
+    let mut out = String::new();
+    if mentions(t) {
+        go(t, &mut out);
+    }
+    out
 }
 
 /// Nesting depth and node count of a type, counting stops after `cap` nodes.

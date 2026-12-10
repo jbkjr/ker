@@ -33,6 +33,12 @@ impl<'p, 'h> Machine<'p, 'h> {
         self.tracer.is_some()
     }
 
+    /// rc2: `E_AD_UNSUPPORTED` for a differentiated value that decides
+    /// control flow (a structural comparison, a `match` on it).
+    pub(super) fn ad_unsupported(&mut self, msg: String) -> super::trap::EvalError {
+        self.ad_fail("E_AD_UNSUPPORTED", msg)
+    }
+
     fn ad_fail(&mut self, code: &str, msg: String) -> super::trap::EvalError {
         if let Some(t) = self.tracer.as_mut() {
             if t.error.is_none() {
@@ -69,11 +75,12 @@ impl<'p, 'h> Machine<'p, 'h> {
 
     /// A scalar primitive applied to a traced operand.
     pub(super) fn trace_scalar_op(&mut self, op: BuiltinOp, a: Value<'p>, b: Value<'p>) -> R<Value<'p>> {
+        // rc2 (Neon M2): `F32` scalars differentiate like `Float` ones.
         let bin = match op {
-            BuiltinOp::FloatAdd | BuiltinOp::Num(NumOp::Add, ScalarKind::F64) => Some(BinaryOp::Add),
-            BuiltinOp::FloatSub | BuiltinOp::Num(NumOp::Sub, ScalarKind::F64) => Some(BinaryOp::Sub),
-            BuiltinOp::FloatMul | BuiltinOp::Num(NumOp::Mul, ScalarKind::F64) => Some(BinaryOp::Mul),
-            BuiltinOp::FloatDiv | BuiltinOp::Num(NumOp::Div, ScalarKind::F64) => Some(BinaryOp::Div),
+            BuiltinOp::FloatAdd | BuiltinOp::Num(NumOp::Add, ScalarKind::F64 | ScalarKind::F32) => Some(BinaryOp::Add),
+            BuiltinOp::FloatSub | BuiltinOp::Num(NumOp::Sub, ScalarKind::F64 | ScalarKind::F32) => Some(BinaryOp::Sub),
+            BuiltinOp::FloatMul | BuiltinOp::Num(NumOp::Mul, ScalarKind::F64 | ScalarKind::F32) => Some(BinaryOp::Mul),
+            BuiltinOp::FloatDiv | BuiltinOp::Num(NumOp::Div, ScalarKind::F64 | ScalarKind::F32) => Some(BinaryOp::Div),
             _ => None,
         };
         if let Some(bo) = bin {
@@ -82,10 +89,10 @@ impl<'p, 'h> Machine<'p, 'h> {
             return self.rec(r);
         }
         let un = match op {
-            BuiltinOp::FloatNeg | BuiltinOp::Num(NumOp::Neg, ScalarKind::F64) => Some(UnaryOp::Neg),
-            BuiltinOp::Sqrt => Some(UnaryOp::Sqrt),
-            BuiltinOp::Exp => Some(UnaryOp::Exp),
-            BuiltinOp::Log => Some(UnaryOp::Log),
+            BuiltinOp::FloatNeg | BuiltinOp::Num(NumOp::Neg, ScalarKind::F64 | ScalarKind::F32) => Some(UnaryOp::Neg),
+            BuiltinOp::Sqrt | BuiltinOp::Num(NumOp::Sqrt, ScalarKind::F64 | ScalarKind::F32) => Some(UnaryOp::Sqrt),
+            BuiltinOp::Exp | BuiltinOp::Num(NumOp::Exp, ScalarKind::F64 | ScalarKind::F32) => Some(UnaryOp::Exp),
+            BuiltinOp::Log | BuiltinOp::Num(NumOp::Log, ScalarKind::F64 | ScalarKind::F32) => Some(UnaryOp::Log),
             _ => None,
         };
         if let Some(uo) = un {
@@ -339,15 +346,12 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
                 self.g().broadcast_to(s, &dims)
             }
+            // rc2 (Fable H7): one node, so the primal adds in the order
+            // `tensor::scatter_add` does (not `b + scatter_add(zeros, ...)`).
             ScatterAddInto => {
                 let (b, i, u) = (self.node(&v[0])?, self.node(&v[1])?, self.node(&v[2])?);
                 let ax = self.usize_of(&v[3])?;
-                let shape = self.g().shape(b).to_vec();
-                let s = match self.g().scatter_add(i, u, ax, &shape) {
-                    Ok(s) => s,
-                    Err(e) => return Err(self.ad_fail(e.code(), e.to_string())),
-                };
-                self.g().add(b, s)
+                self.g().scatter_add_into(b, i, u, ax)
             }
             Conv2dBackInput => {
                 let (gy, w) = (self.node(&v[0])?, self.node(&v[1])?);

@@ -73,12 +73,20 @@ pub fn static_size(r: &Resolved, t: &Ty) -> Option<u64> {
     }
 }
 
-/// Is `t` an index set (static or opened at run time)?
+/// Is `t` an index set (static or opened at run time)? Products are flat
+/// (rc2, Astra H3): `((Fin[2], Fin[3]), Fin[4])` is not one.
 pub fn is_index_set(r: &Resolved, t: &Ty) -> bool {
+    match t {
+        Ty::Tuple(items) => !items.is_empty() && items.iter().all(|x| is_axis_set(r, x)),
+        other => is_axis_set(r, other),
+    }
+}
+
+/// A single-axis index set: `Fin[n]`, a runtime set or a `derive(Ix)` enum.
+pub fn is_axis_set(r: &Resolved, t: &Ty) -> bool {
     match t {
         Ty::Con(TyCon::Fin(_) | TyCon::DynFin, _) => true,
         Ty::Con(TyCon::Adt(tid), _) => is_ix_enum(r, *tid),
-        Ty::Tuple(items) => !items.is_empty() && items.iter().all(|x| is_index_set(r, x)),
         _ => false,
     }
 }

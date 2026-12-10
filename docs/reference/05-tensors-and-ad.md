@@ -106,6 +106,8 @@ fn main() ! Console {
 
 When a size comes from data, `with x <- tensor::sized(xs)` turns an array into a rank-1 tensor over a fresh index set, valid for the rest of the block. `tensor::refine_shape(xs, (r, c))` makes a matrix (and traps unless `r * c` is the array's length), and `tensor::window(t, start, len)` views part of a rank-1 tensor (trapping when it does not fit). Each fresh index set is a distinct type, and it cannot escape its block: a function that tried to return `x` would expose a type with no name outside it. Two tensors opened separately never share an index set, so their elements cannot be mixed up by index.
 
+Inside a `total fn`, every tensor builtin that can trap is a proof obligation (`E_TOTAL_OBLIGATION`), like an array index. The checker proves `tensor::from_array(xs)` when `xs` has a known length equal to the shape's size, and `tensor::window(t, start, len)` when it can prove `0 <= start`, `0 <= len` and `start + len <= dim`, for instance from a `requires`. `tensor::refine_shape`, `gather`, `scatter_add`, integer `tensor::div` and `tensor::cast_i64` from a float tensor need literal arguments it can check. A `@kernel` may `gather` and `scatter_add` with any indices, because its exported module reports their validity (section 5).
+
 ```ker
 fn main() ! Console {
   let readings = [2.0, 4.0, 6.0, 8.0]
@@ -154,7 +156,7 @@ fn main() ! Console {
 
 ### 3.1 `@exact`
 
-A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead.
+A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead. A call the checker cannot follow, through a function value or a trait method at a type parameter, is `E_EXACT_INDIRECT_CALL`; `ad::grad(f)` is followed into `f`, and a derivative whose graph needs a fast contraction (that of `softmax`, say) is `E_EXACT_FAST_OP` when the program is compiled.
 
 ```ker
 @exact
@@ -184,6 +186,8 @@ fn main() ! Console {
 
 Broadcasts sum their gradient back over the axes they expanded, so a bias added to every row gets the sum of the rows' gradients. `ad::grad(ad::grad(f))` is the second derivative.
 
+The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`) is `E_AD_UNSUPPORTED`, and so is a tensor whose size is known only at run time. Use `tensor::select` for a data-dependent choice.
+
 ```ker
 total fn loss(p: (Tensor[Float, (Fin[3], Fin[2])], Tensor[Float, Fin[2]])) -> Float {
   let (w, b) = p
@@ -212,7 +216,7 @@ fn main() ! Console {
 
 ### 4.1 Masks, convolutions and attention
 
-`tensor::select` differentiates into each branch only where that branch was selected. Guarding a `log` with a second `select`, so that the unselected input is a safe value, keeps a `NaN` out of the gradient as well as the value. The same works for `tensor::conv2d`, `gather`, `softmax` and `layernorm`, the pieces of a convolutional network or a transformer block.
+`tensor::select` differentiates into each branch only where that branch was selected. Guarding a `log` with a second `select`, so that the unselected input is a safe value, keeps a `NaN` out of the gradient as well as the value. The same works for `tensor::conv2d`, `gather`, `softmax` and `layernorm`, the pieces of a convolutional network or a transformer block. The guard below tests `x > 0`, and under Law Zero's total order a `NaN` sorts above `0.0`: a `NaN` element passes the guard and its `log` stays `NaN`, as it should.
 
 ```ker
 total fn safe_log_sum(x: Tensor[Float, Fin[3]]) -> Float {
@@ -276,7 +280,7 @@ fn main() ! Console {
 
 ## 5. Kernels and StableHLO
 
-A `@kernel` function is a pure `total fn` over tensors that `ker build --emit-stablehlo` exports as a StableHLO MLIR module, for accelerator compilers such as XLA and IREE. A kernel that is not a `total fn`, or that performs effects, is `E_KERNEL_NOT_PURE`. StableHLO has no reduction with a fixed order, so a strict sum inside a kernel or anything it calls (`sum(for ...)`, `tensor::sum_strict`) is `E_KERNEL_STRICT_SUM`. Use `reduce_sum` there. A kernel may take its gradient with `ad::grad`; the exported module computes the gradient. Each kernel's tensors need static shapes.
+A `@kernel` function is a pure `total fn` over tensors that `ker build --emit-stablehlo` exports as a StableHLO MLIR module, for accelerator compilers such as XLA and IREE. A kernel that is not a `total fn`, or that performs effects, is `E_KERNEL_NOT_PURE`. StableHLO has no reduction with a fixed order, so a strict sum inside a kernel or anything it calls (`sum(for ...)`, `tensor::sum_strict`) is `E_KERNEL_STRICT_SUM`. Use `reduce_sum` there. A kernel may take its gradient with `ad::grad`; the exported module computes the gradient. Each kernel's tensors need static shapes. A kernel is a top-level function with one signature: a generic kernel, one that takes or returns a function, or an `impl` method is `E_KERNEL_SIGNATURE`. Integer arithmetic traps on overflow in Ker but wraps in StableHLO, so a kernel computes in a float dtype (`E_STABLEHLO_UNSUPPORTED` otherwise). A kernel that gathers or scatters returns one more result, a `tensor<i1>` that is true when every index was in range, since StableHLO clamps an out-of-range index instead of trapping. A package exports its own kernels, not its dependencies'; two kernels with the same name are exported as `module__name`.
 
 ```ker
 @kernel
@@ -333,7 +337,7 @@ backend = "accelerate"    # "reference" (default), "accelerate" or "openblas"
 * `accelerate` calls Apple's Accelerate framework on macOS (the build adds `-DKT_USE_ACCELERATE` and links `-framework Accelerate`). Elsewhere it falls back to `reference`.
 * `openblas` calls OpenBLAS (`-DKT_USE_OPENBLAS`, `-lopenblas`), which must be installed.
 
-A BLAS library sums in its own order, so `@` may differ from the reference result in the last bits. Strict sums, comprehensions and `@exact` functions never use the backend, so they agree everywhere. The backend is pinned in the package's build fingerprint and its `.kiface` (format 4): changing it rebuilds the package. `ker audit` reports the backend, every fast contraction in the package with its line, and the `@exact` and `@kernel` functions.
+A BLAS library sums in its own order, so `@` may differ from the reference result in the last bits. Strict sums, comprehensions and `@exact` functions never use the backend, so they agree everywhere. The backend is pinned in the package's build fingerprint and its `.kiface` (format 4): changing it rebuilds the package. A binary links one backend, and the root package's `[numerical] backend` governs it: a dependency's fast contractions run on the root's backend, whatever its own manifest says. `ker audit` reports the backend, every fast contraction in the package and its dependencies with its module, file and line, and the `@exact` and `@kernel` functions.
 
 ## 7. Backend notes
 

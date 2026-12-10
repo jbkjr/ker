@@ -164,9 +164,9 @@ pub struct Audit {
 pub struct NumericalAudit {
     /// The package's `[numerical] backend` (`reference` for a single file).
     pub backend: String,
-    /// `(function, operation, line)` of every fast (reassociating)
-    /// contraction user code calls: these run on `backend`.
-    pub fast_contractions: Vec<(String, String, usize)>,
+    /// Every fast (reassociating) contraction user code calls, in the
+    /// package and its dependencies: these run on `backend`.
+    pub fast_contractions: Vec<FastContraction>,
     /// `@exact` functions (no fast contraction anywhere inside).
     pub exact: Vec<String>,
     /// `@kernel` functions (exported by `ker build --emit-stablehlo`).
@@ -177,7 +177,20 @@ impl NumericalAudit {
     fn of(c: &Checked) -> NumericalAudit {
         let r = &c.resolved;
         let line = |d: DefId, sp: crate::span::Span| c.sources.files().get(r.def(d).source.0 as usize).map(|f| f.line_col(sp.start).line).unwrap_or(0);
-        let fast = crate::tensor_attrs::fast_contractions(r).into_iter().map(|(d, op, sp)| (r.def(d).name.clone(), op.replace('`', ""), line(d, sp))).collect();
+        let fast = crate::tensor_attrs::fast_contractions(r)
+            .into_iter()
+            .map(|(d, op, sp)| {
+                let info = r.def(d);
+                let path = &r.modules[info.module].path;
+                FastContraction {
+                    function: info.name.clone(),
+                    op: op.replace('`', ""),
+                    line: line(d, sp),
+                    module: if path.is_empty() { "main".to_string() } else { path.join("::") },
+                    file: c.sources.files().get(info.source.0 as usize).map(|f| f.name.clone()).unwrap_or_default(),
+                }
+            })
+            .collect();
         let names = |k: AttrKind| crate::tensor_attrs::attributed(r, k).into_iter().map(|d| r.def(d).name.clone()).collect();
         NumericalAudit { backend: crate::pkg::manifest::NumericalBackend::Reference.as_str().to_string(), fast_contractions: fast, exact: names(AttrKind::Exact), kernels: names(AttrKind::Kernel) }
     }
@@ -193,8 +206,8 @@ impl NumericalAudit {
             out.push_str("  fast contractions: none\n");
         } else {
             out.push_str(&format!("  fast contractions ({}):\n", self.fast_contractions.len()));
-            for (f, op, line) in &self.fast_contractions {
-                out.push_str(&format!("    {}  {} (line {})\n", f, op, line));
+            for f in &self.fast_contractions {
+                out.push_str(&format!("    {}  {} ({}, {}:{})\n", f.function, f.op, f.module, f.file, f.line));
             }
         }
         out.push_str(&format!("  @exact: {}\n", if self.exact.is_empty() { "none".to_string() } else { self.exact.join(", ") }));
@@ -207,11 +220,28 @@ impl NumericalAudit {
             .with("backend", self.backend.as_str())
             .with(
                 "fast_contractions",
-                Json::Array(self.fast_contractions.iter().map(|(f, op, line)| Json::obj().with("function", f.as_str()).with("op", op.as_str()).with("line", *line)).collect()),
+                Json::Array(
+                    self.fast_contractions
+                        .iter()
+                        .map(|f| Json::obj().with("function", f.function.as_str()).with("op", f.op.as_str()).with("line", f.line).with("module", f.module.as_str()).with("file", f.file.as_str()))
+                        .collect(),
+                ),
             )
             .with("exact", self.exact.clone())
             .with("kernels", self.kernels.clone())
     }
+}
+
+/// One fast contraction in `ker audit` (rc2: with its module and file, so
+/// a dependency's contractions are told apart from the package's own).
+#[derive(Clone, Debug, Default)]
+pub struct FastContraction {
+    pub function: String,
+    pub op: String,
+    pub line: usize,
+    /// The module path (`pkg::sub`; `main` for an entry file).
+    pub module: String,
+    pub file: String,
 }
 
 /// One law instance in `ker audit`.

@@ -121,6 +121,10 @@ pub enum DiffOp {
     Gather { axis: usize },
     /// Inputs `indices, updates`; adds into zeros of `shape`.
     ScatterAdd { axis: usize, shape: Vec<usize> },
+    /// Inputs `base, indices, updates`: `updates` added into `base` at
+    /// `indices` along `axis`, in the order of `tensor::scatter_add` (rc2,
+    /// Fable H7: `base + scatter_add(zeros, ...)` rounds differently).
+    ScatterAddInto { axis: usize },
     /// Exact finite `multi` marginal `sum_k weights[k] * branches[k]`.
     FiniteEnum { weights: NodeId, branches: Vec<NodeId> },
     Scan(ScanSpec),
@@ -174,6 +178,7 @@ impl DiffOp {
             DiffOp::Conv2dBackWeight { .. } => "conv2d_backward_weight",
             DiffOp::Gather { .. } => "gather",
             DiffOp::ScatterAdd { .. } => "scatter_add",
+            DiffOp::ScatterAddInto { .. } => "scatter_add_into",
             DiffOp::FiniteEnum { .. } => "finite_enum",
             DiffOp::Scan(_) => "scan",
             DiffOp::OuterEffect { .. } => "outer_effect",
@@ -195,6 +200,7 @@ impl DiffOp {
                 | DiffOp::Conv2dBackInput { .. }
                 | DiffOp::Conv2dBackWeight { .. }
                 | DiffOp::ScatterAdd { .. }
+                | DiffOp::ScatterAddInto { .. }
                 | DiffOp::Softmax { .. }
                 | DiffOp::LayerNorm { .. }
         )
@@ -208,6 +214,7 @@ impl DiffOp {
             DiffOp::Select => vec![1, 2],
             DiffOp::Gather { .. } => vec![0],
             DiffOp::ScatterAdd { .. } => vec![1],
+            DiffOp::ScatterAddInto { .. } => vec![0, 2],
             _ => (0..n_inputs).collect(),
         }
     }
@@ -820,6 +827,23 @@ impl DiffGraph {
         Ok(self.push(DiffOp::ScatterAdd { axis, shape: shape.to_vec() }, vec![idx, updates], shape.to_vec(), dt))
     }
 
+    /// `base` plus `updates` scattered (added) at `idx` along `axis`, in the
+    /// order `tensor::scatter_add` adds them (bit-identical to the primal).
+    pub fn scatter_add_into(&mut self, base: NodeId, idx: NodeId, updates: NodeId, axis: usize) -> AResult<NodeId> {
+        self.numeric(base, "scatter_add")?;
+        self.index_operand(idx)?;
+        self.same_dtype(base, updates, "scatter_add")?;
+        let shape = self.shape(base).to_vec();
+        if axis >= shape.len() {
+            return gerr(format!("scatter_add: axis {} out of range for rank {}", axis, shape.len()));
+        }
+        if gather_shape(&shape, self.shape(idx), axis)? != self.shape(updates) {
+            return gerr(format!("scatter_add: updates {:?} do not match shape {:?} along axis {}", self.shape(updates), shape, axis));
+        }
+        let dt = self.dtype(base);
+        Ok(self.push(DiffOp::ScatterAddInto { axis }, vec![base, idx, updates], shape, dt))
+    }
+
     /// Exact finite marginal `sum_k weights[k] * branches[k]` (weights `[K]`).
     pub fn finite_enum(&mut self, weights: NodeId, branches: &[NodeId]) -> AResult<NodeId> {
         self.float(weights, "finite_enum weights")?;
@@ -1079,6 +1103,7 @@ impl DiffGraph {
             DiffOp::Conv2dBackWeight { cfg, kernel_hw } => x(0)?.conv2d_backward_weight(x(1)?, cfg, *kernel_hw)?,
             DiffOp::Gather { axis } => x(0)?.gather(x(1)?, *axis)?,
             DiffOp::ScatterAdd { axis, shape } => TensorVal::zeros(n.dtype, shape)?.scatter_add(x(0)?, x(1)?, *axis)?,
+            DiffOp::ScatterAddInto { axis } => x(0)?.scatter_add(x(1)?, x(2)?, *axis)?,
             DiffOp::FiniteEnum { .. } => {
                 let w = x(0)?;
                 let mut acc: Option<TensorVal> = None;
@@ -1478,6 +1503,19 @@ fn jvp_rule(g: &DiffGraph, d: &mut DiffGraph, id: usize, map: &[Option<NodeId>],
         DiffOp::ScatterAdd { axis, shape } => {
             let idx = p(0)?;
             opt_map(t(1), |tu| d.scatter_add(idx, tu, *axis, shape))?
+        }
+        // Linear in `base` and `updates`: `db` with `du` scattered into it.
+        DiffOp::ScatterAddInto { axis } => {
+            let idx = p(1)?;
+            match (t(0), t(2)) {
+                (Some(tb), Some(tu)) => Some(d.scatter_add_into(tb, idx, tu, *axis)?),
+                (Some(tb), None) => Some(tb),
+                (None, Some(tu)) => {
+                    let s = g.node(n.inputs[0]).shape.clone();
+                    Some(d.scatter_add(idx, tu, *axis, &s)?)
+                }
+                (None, None) => None,
+            }
         }
         DiffOp::FiniteEnum { .. } => {
             let w = p(0)?;
@@ -2096,6 +2134,15 @@ fn vjp_rule(
             if act(1) {
                 let idx = p(0)?;
                 out.push((1, d.gather(ct, idx, *axis)?));
+            }
+        }
+        DiffOp::ScatterAddInto { axis } => {
+            if act(0) {
+                out.push((0, ct));
+            }
+            if act(2) {
+                let idx = p(1)?;
+                out.push((2, d.gather(ct, idx, *axis)?));
             }
         }
         DiffOp::FiniteEnum { .. } => {
