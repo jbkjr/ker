@@ -1,0 +1,18 @@
+# The Zed extension: a standalone crate compiled to WebAssembly by Zed.
+# It is not part of the root Ker package, which has no dependencies; the
+# empty `[workspace]` keeps Cargo from looking for one above it.
+[package]
+name = "zed_ker"
+version = "1.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.6.0"
+
+[workspace]

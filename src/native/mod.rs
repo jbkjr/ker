@@ -116,6 +116,35 @@ impl fmt::Display for NativeError {
     }
 }
 
+thread_local! {
+    /// v1.2: set while `ker lsp` handles a message on this thread.
+    static NO_EXEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// v1.2 (`ker lsp`): run `f` on this thread with every child process the
+/// toolchain could start (`cc`/`clang`, `pkg-config`, `ar`, a `Process`
+/// effect) refused: the language server only parses and checks.
+pub fn forbid_exec<R>(f: impl FnOnce() -> R) -> R {
+    let prev = NO_EXEC.with(|c| c.replace(true));
+    let r = f();
+    NO_EXEC.with(|c| c.set(prev));
+    r
+}
+
+/// May this thread start a child process (see [`forbid_exec`])?
+pub fn exec_allowed() -> bool {
+    !NO_EXEC.with(|c| c.get())
+}
+
+/// `Err(E_LSP_NO_EXEC)` under [`forbid_exec`].
+pub(crate) fn guard_exec(what: &str) -> Result<(), NativeError> {
+    if exec_allowed() {
+        Ok(())
+    } else {
+        Err(NativeError::new("E_LSP_NO_EXEC", format!("the language server never runs {what}; build from a terminal with `ker build`")))
+    }
+}
+
 impl std::error::Error for NativeError {}
 
 /// The lowered program: C11 source plus what the build needs to know.
@@ -417,6 +446,7 @@ pub fn build_binary(
         time::Instant,
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    guard_exec("the C compiler")?;
     if opts.opt_level > 3 {
         return Err(NativeError::new(
             "E_CC_FAILED",

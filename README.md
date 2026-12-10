@@ -78,20 +78,20 @@ Common commands:
 |---|---|
 | `ker check [--json] [--strict] [--perf] PATH` | Type-, effect-, and contract-check a file or package; `--perf` reports reuse, loop-copy, TCO, and handler-capture advisories. |
 | `ker test [--seed N] [--samples N] PATH` | Run hermetic unit tests, shrinking property tests, executable `law`s, and uncached `itest`s (12-field test cache for packages). |
-| `ker run [--eval\|--native] [--record\|--replay TRACE] PATH` | Execute `main` on the evaluator or native C11 backend, or record/replay host effects as a digest-sealed trace. |
+| `ker run [--eval\|--native] [--record\|--replay TRACE] PATH [-- ARGS...]` | Execute `main` on the evaluator or native C11 backend, or record/replay host effects (including `Args` and `Env`) as a digest-sealed `ker-trace/v2` trace. Everything after `--` reaches the program unchanged through `Args`. |
 | `ker build [--release] [--asan] [--shared] [--emit-stablehlo] PATH` | Compile a standalone binary, a C/Python shared library (`--emit-header`, `--emit-python`), or validated StableHLO MLIR for `@kernel` functions. |
 | `ker doc [--format md\|html] [--out DIR] PATH` | Render `///` API docs as Markdown or HTML; `ker doc --test PATH` runs fenced `ker` doctests in source or Markdown files. |
 | `ker repl` | Interactive session preserving declarations, types, effects, and doc comments across inputs. |
 | `ker audit [--json] PATH` | Print the compiler-verified capability manifest, call chains, totality/overflow facts, and foreign-trust summary. |
 | `ker new NAME [--lib]` / `ker init` | Scaffold a declarative package (`ker.toml`, `src/`). |
 | `ker fmt [--check\|--write] PATH` | Canonical source formatter. |
-| `ker lsp` (`kerd`) / `ker mutate` / `ker query` / `ker hash` | Language server with `?hole` synthesis, mutation testing, type/effect search, and three-tier content digests. |
+| `ker lsp` (`kerd`) / `ker mutate` / `ker query` / `ker hash` | Workspace-confined, check-only language server (`?hole` synthesis, references, signature help, semantic tokens, inlay hints), mutation testing, type/effect search, and three-tier content digests. |
 
 Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I/O error, `3` runtime trap (overflow, bounds, failed contract; traps skip `finally` and terminate cleanly on both backends).
 
-## What is in v1.1 (and what is not)
+## What is in v1.2 (and what is not)
 
-### Included in v1.1
+### Included in v1.2
 
 - **Effects and capabilities.** Functions are pure unless their signature lists effects after `!`. One mechanism (`effect`, `handle`, `with`, `ctl`, `multi`, `-> Never`, `finally` with `OneShot[e]`) covers typed errors (`Throw[e]`, `?`, `attempt`), state, generators, test doubles, probabilistic inference, and reverse-mode autodiff. Directory capabilities (`fs::open_read_dir`, `fs::open_write_dir`) are OS-confined beneath a root directory and cannot escape their scope.
 - **Value semantics with Perceus in-place reuse.** Local `var`, `for`/`while`, and nested updates (`grid[i][j] = v`, `cfg.port = 8080`) never alias. When a heap value has a single owner, the native C11 backend updates it in place; `@fbip(0)` verifies zero fresh allocations at build time, and `ker check --perf` flags copy-on-write regressions.
@@ -101,13 +101,21 @@ Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I
 - **Tensors, compile-time AD, StableHLO export, and DLPack v1.0.** Pure `Tensor[T, Ix]` values with index sets (`Fin[n]`, `derive(Ix)`, tuples, and scoped `tensor::sized`), compile-time reverse-mode `ad::grad` / `ad::value_and_grad` (preserving F32/F16/BF16 as well as F64), `@exact` reproducibility guards, optional Apple Accelerate / OpenBLAS CPU backends, `@kernel` export to validated StableHLO MLIR, and a copy-by-default DLPack C-ABI / Python `ctypes` bridge (`ker build --shared`) for NumPy, PyTorch, and JAX.
 - **Hardware acceleration (`std::device`, v1.1).** Zero-bloat C11 accelerator plugin ABI (`ker_accel_abi.h`, linked only when `Device` is used), scoped `Device[d]` / `DeviceTensor[T, S, d]` capabilities (skolem-checked, `!Send`, `OneShot`, banned in `@exact` and `trust.ker`), buffer donation (`device::donate`), synchronous 64-bit gather/scatter bounds guards with mandatory `2^32 + 1` open-time canary, SHA-256 `[device.*]` pinning in `ker.caps` verified by an `openat(O_NOFOLLOW)` loader that `dlopen`s only a private copy of the bytes it hashed, and Foreign TCB reporting in `ker audit`. Ships with the built-in `"reference"` CPU oracle, live Apple Silicon `libker_metal.dylib` (Metal / MPSGraph, F32/F16/BF16, `kDLMetal` DLPack v1.0 through the C runtime API), and `libker_pjrt` speaking OpenXLA PJRT C-API v0 (CI-verified via `libker_pjrt_cpu_ref`, compatible with standard CUDA, ROCm, TPU, and CPU PJRT providers).
 
-### Explicitly post-v1.1
+New in v1.2:
+
+- **Program arguments and environment.** The `Args` (`args()`) and `Env` (`env_var(name)`) effects give `main` its command line and environment on both backends. `ker run PATH -- ARGS...` passes arguments through byte for byte, `std::cli::parse_args` reads them, `cli::with_args` / `cli::with_env` / `env::with_vars` fake them in tests, and `ker-trace/v2` records and replays both. A dependency reads only the variables its `ker.caps` grant lists in `env_vars`.
+- **No confused deputies.** `read_dirs`, `write_dirs`, `net_hosts` and `env_vars` scopes are checked against every restricted package on an operation's static call chain, so a narrowly granted dependency cannot borrow a more trusted one's authority. Spawned processes inherit only the variables every package on the chain lists.
+- **SSRF-safe DNS and binary sockets.** `net::dial(host, port, public_only)` resolves a name once, classifies every address (IPv4-mapped and NAT64 forms included), connects only to an address it approved, and with `public_only = true` refuses loopback, private, link-local and multicast ranges. `net::read_bytes` / `net::write_bytes` carry arbitrary `Bytes`.
+- **Calling C from Ker: `extern "C"`.** Packages declare C functions over their own `[native]` sources. The declared C header is authoritative (`E_EXTERN_SIG_MISMATCH` at build time), callers carry the non-erasable `Foreign` effect, and `ker audit` reports every symbol. `trust.ker` certifies a one-extern wrapper as `trusted pure` against its C symbol, its package's native digest and its own source digest, with `thread_safe = true` required before `par_map` or `isolate` may run it.
+- **Per-OS native packaging.** `[native.macos]` (with `frameworks` and subprocess-free `homebrew` prefixes) and `[native.linux]` subtables, a built-in `.pc` fallback when `pkg-config` is absent, and one native digest shared by both platforms.
+- **Device DLPack from C and Python.** `ker build --shared` libraries that use a device export a session API and per-kernel entry points; `KerDeviceTensor` implements `__dlpack__` (copy by default, a read-only pinned `kDLMetal` view with `copy=False`) and `__dlpack_device__`.
+- **HTTP and HTTPS: `packages/ker-http`.** An official companion package with a hardened HTTP/1.1 client and server in Ker and a memory-BIO OpenSSL 3 TLS shim (`[native.macos] homebrew = ["openssl@3"]`). Every connection goes through `net::dial`, redirects are off by default, and the `Transport` effect makes client code testable without a network.
+- **Hardened `ker lsp` and editor extensions.** The language server never starts a process, reads disk only inside the workspace roots the editor authorized, bounds every frame and document, and versions its edits. It adds references, signature help, semantic tokens, inlay hints and incremental sync. Extensions for VS Code / Cursor ([`editors/vscode`](editors/vscode/README.md)) and Zed ([`editors/zed`](editors/zed/README.md), with the tree-sitter grammar in [`editors/tree-sitter-ker`](editors/tree-sitter-ker/README.md)) run it.
+
+### Explicitly post-v1.2
 
 - **Prebuilt CUDA / ROCm / TPU PJRT provider binaries.** `libker_pjrt` speaks OpenXLA PJRT C-API v0 and is CI-verified end-to-end via `libker_pjrt_cpu_ref`; external vendor PJRT providers (CUDA, ROCm, TPU) are brought and SHA-256-pinned by the user in `ker.caps` rather than bundled in this repository.
-- **TLS / HTTPS companion package.** Stdlib `Net` provides TCP to IP literals and `localhost` with no DNS resolution. TLS and HTTP/HTTPS are deferred to an official post-v1.0 companion package (`ker-http`).
-- **Hosted central package registry.** v1.0 resolves dependencies from local paths, local registry mirrors, and vendored git checkouts rather than a central hosted server.
-- **Calling C directly from Ker source.** C and Python can call Ker libraries (`ker build --shared`), and packages can bundle C sources under `[native]` (gated by `NativeFFI` in `ker.caps`), but there is no `extern "C"` declaration syntax in Ker source yet.
-- **Process `argv` for standalone binaries.** `std::cli` parses an `Array[String]` supplied by the caller; reading process arguments from a standalone binary is not yet a host effect.
+- **Hosted central package registry.** Dependencies resolve from local paths, local registry mirrors, and vendored git checkouts rather than a central hosted server.
 - **Higher-kinded types, multi-parameter traits, and `dyn Trait`.** Omitted by design to keep inference, error messages, and monomorphized codegen predictable.
 
 ## Documentation
@@ -127,6 +135,7 @@ Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I
   - [Chapter 4: Concurrency and the Standard Library](docs/reference/04-concurrency-and-stdlib.md)
   - [Chapter 5: Tensors and Automatic Differentiation](docs/reference/05-tensors-and-ad.md)
   - [Chapter 6: Hardware Acceleration](docs/reference/06-hardware-acceleration.md)
+- **Editor extensions (`editors/`)** — [VS Code and Cursor](editors/vscode/README.md), [Zed](editors/zed/README.md), and the [tree-sitter grammar](editors/tree-sitter-ker/README.md), all running `ker lsp`.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Reproducible native, reuse, and worst-case aliased performance measurements.
 - **[SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)** — Threat classes T1–T6 covering capability isolation, memory safety, arithmetic/codegen safety, toolchain hardening, confused deputies, and FFI buffer boundaries.
 

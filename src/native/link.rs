@@ -462,6 +462,9 @@ pub fn resolve_pkg_config_builtin(name: &str) -> Result<PkgConfigFlags, NativeEr
 /// reading `.pc` files directly from fixed safe directories with zero shell
 /// execution and passing all flags through [`parse_pkg_config_output`].
 pub fn resolve_pkg_config(names: &[String]) -> Result<PkgConfigFlags, NativeError> {
+    if !names.is_empty() {
+        super::guard_exec("pkg-config")?;
+    }
     let mut all = PkgConfigFlags::default();
     for name in names {
         if !crate::pkg::manifest::valid_native_lib_name(name) {
@@ -1015,6 +1018,7 @@ struct Toolchain {
 }
 
 fn toolchain(opts: &NativeOptions) -> Result<Toolchain, NativeError> {
+    super::guard_exec("the C compiler")?;
     if opts.opt_level > 3 {
         return Err(NativeError::new("E_CC_FAILED", "optimization level must be 0–3"));
     }

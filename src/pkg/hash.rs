@@ -873,6 +873,9 @@ fn native_file_digest(path: &std::path::Path, rel: &str) -> super::PkgResult<Nat
 /// `pkg_dir`), refusing symlinks; with `only_headers`, `.h` files only.
 fn collect_native_dir(pkg_dir: &std::path::Path, dir: &std::path::Path, recursive: bool, only_headers: bool, out: &mut BTreeMap<String, std::path::PathBuf>) -> super::PkgResult<()> {
     use super::PkgError;
+    if !super::input_allowed(dir) {
+        return Err(PkgError::new("E_IO", format!("{}: outside the authorized workspace", dir.display())));
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;
     for entry in rd {
         let entry = entry.map_err(|e| PkgError::new("E_IO", format!("{}: {}", dir.display(), e)))?;

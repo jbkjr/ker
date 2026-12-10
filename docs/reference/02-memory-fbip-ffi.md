@@ -373,7 +373,7 @@ Deep recursion traps cleanly instead of crashing: every generated function check
 
 ### 3.2 Host effects
 
-`Console`, `Clock`, `Rand`, `RuntimeStats`, `ReadFS` (`read_file`) and `WriteFS` (`write_file`) run natively with the same results as the evaluator, including the `IoError` values of failed file operations. The ambient `read_file` and `write_file` resolve paths against the working directory, as the evaluator does; for confinement, open a directory capability (`fs::open_read_dir` / `fs::open_write_dir`), whose operations cannot leave its root. A program may also handle these effects itself (for instance to mock files); performs its handlers do not catch still reach the host.
+`Console`, `Clock`, `Rand`, `RuntimeStats`, `ReadFS` (`read_file`) and `WriteFS` (`write_file`) run natively with the same results as the evaluator, including the `IoError` values of failed file operations; so do the v1.2 `Args` (the arguments, snapshotted once before `main` and before any thread starts), `Env` and the byte-level `Net` operations, with the same `ker.caps` scope checks. The ambient `read_file` and `write_file` resolve paths against the working directory, as the evaluator does; for confinement, open a directory capability (`fs::open_read_dir` / `fs::open_write_dir`), whose operations cannot leave its root. A program may also handle these effects itself (for instance to mock files); performs its handlers do not catch still reach the host.
 
 ---
 
@@ -397,7 +397,7 @@ ker build --shared -o libarithmetic --emit-header arithmetic.h --emit-python ari
 
 This produces `libarithmetic.dylib` on macOS or `libarithmetic.so` on Linux, plus a C header and Python `ctypes` module. The library exports the entry file's non-generic `pub` functions (excluding `main`); private helpers stay internal, and a library does not need a `main`. Two exports whose names map to the same C symbol are a compile error (`E_NATIVE_UNSUPPORTED`); rename one. The generated header specifies an ABI version and hash and keeps runtime object headers private.
 
-An exported function may perform only host effects (`Console`, `Clock`, `Rand`, `ReadFS`, `WriteFS`, `RuntimeStats`) besides diverging. A `pub fn` that performs a user effect (including `Throw`) is rejected with `E_NATIVE_UNSUPPORTED`, because nothing at the library boundary could handle it: handle the effect inside the library and export the handled function instead. `KT_STATUS_ABORT` is therefore not produced by exports.
+An exported function may perform only host effects (`Console`, `Clock`, `Rand`, `ReadFS`, `WriteFS`, `RuntimeStats`) besides diverging. A `pub fn` that performs a user effect (including `Throw`) is rejected with `E_NATIVE_UNSUPPORTED`, because nothing at the library boundary could handle it: handle the effect inside the library and export the handled function instead. `KT_STATUS_ABORT` is therefore not produced by exports. An export may not read `Args` or `Env` either (v1.2): a library cannot read the host process's command line or environment, so the host passes what it needs as arguments.
 
 The example's entry point is `int32_t kt_export_add_checked(KtCtx *ctx, int64_t p0, int64_t p1, int64_t *out)`. The return code is a status, not the Ker function's result; read the output parameter only on success. A `Unit` result needs no output parameter.
 
@@ -466,6 +466,60 @@ Every export validates its arguments before running Ker code, and a rejected arg
 A `Bool` argument is normalised: any nonzero byte is `true`. A host owns each handle an export returns and must release it once with `kt_handle_drop`; the handle stays valid until then (or until the context traps or is freed). Dropping 100,000 handles in a loop leaves the context's `live_bytes` where it started.
 
 In Python, handles are `KerHandle` objects. A method taking a handle accepts only a `KerHandle` of the parameter's type (otherwise, including for a raw integer, it raises `TypeError`) that is still open and belongs to the same context (otherwise `ValueError`). `KerHandle.close()` releases it (idempotent; also on garbage collection and at the end of a `with` block), and closing a `KerContext` invalidates its handles.
+
+### 4.3 Calling C from Ker: `extern "C"` (v1.2)
+
+The other direction: Ker code calls C functions that a package compiles from its own `[native]` sources ([Chapter 3](03-packages-and-tools.md), section 1.6). An `extern "C"` block declares them:
+
+```text
+// cmath/src/lib.ker, in a package whose ker.toml has
+//   [native]  c_sources = ["csrc/cm.c"]  headers = ["csrc/cm.h"]
+pub extern "C" {
+  type Counter drop cm_counter_free
+  fn cm_add(a: Int, b: Int) -> Int ! Foreign
+  fn half(x: Float) -> Float = "cm_half" ! Foreign
+  fn cm_str_len(s: String) -> Int ! Foreign
+  fn cm_fill(k: Int, out buf: Bytes) -> I32 ! Foreign
+  fn cm_counter_new(start: Int) -> Option[Counter] ! Foreign
+  fn cm_counter_bump(c: Counter) -> Int ! Foreign
+}
+```
+
+Each `fn` names its C symbol (the Ker name, or the string after `=`) and carries the operation-less `Foreign` effect. A block or an item may be `pub`.
+
+**Where externs may appear.** Only in a package whose `ker.toml` has a non-empty `[native]` table (`E_EXTERN_NO_NATIVE`), so every package that reaches C needs `NativeFFI`, and its callers need `Foreign`, granted in `ker.caps` and pinned to its digest. The ABI string must be `"C"` (`E_EXTERN_ABI`). A symbol may not be `main`, a `kt_` runtime name, or a C11/POSIX reserved name such as `malloc`, `free`, `getenv`, `system` or `sqrt` (`E_EXTERN_SYMBOL`): wrap a libc function in a package shim with its own prefix. A symbol is declared once per package (`E_EXTERN_DUPLICATE`). A single file has no `[native]` table, so it cannot declare externs:
+
+```ker,compile_fail
+extern "C" {
+  fn cm_half(x: Float) -> Float ! Foreign
+}
+
+fn main() ! {Console, Foreign} {
+  println(show(cm_half(2.0)))
+}
+```
+
+**The header is the authority.** A package with externs must list its C headers in `[native] headers` (`E_EXTERN_NO_HEADER`). At build time Ker compiles a check unit that includes those headers and redeclares every extern's exact C prototype, so a mismatch between the Ker declaration and the C header (a wrong width, a missing parameter) fails the build with `E_EXTERN_SIG_MISMATCH` instead of corrupting the stack at run time.
+
+**Marshaling.**
+
+| Ker parameter or result | C |
+|---|---|
+| `Int`, `I8` … `U64` | `int64_t`, `int8_t` … `uint64_t`, by value |
+| `Bool` | `uint8_t` (a result other than 0 or 1 traps) |
+| `Float`, `F32` | `double`, `float` |
+| `Unit` result | `void` |
+| `String`, `Bytes` parameter | two arguments, `const uint8_t *ptr, size_t len`: borrowed for the call, never NUL-terminated (embedded NULs pass through) |
+| `out buf: Bytes` parameter | the caller passes a capacity; C receives `uint8_t *buf, size_t cap, size_t *out_len` over fresh zeroed storage. Writing `*out_len > cap` traps; the call returns the `Bytes` (or `(result, Bytes)`) |
+| `type T drop f` | a foreign handle (below); `Option[T]` maps C `NULL` to `None` |
+
+Callbacks, variadic functions, raw pointers, C structs and `String` results are refused (`E_EXTERN_TYPE`).
+
+**Foreign handles.** A pointer C returns for `type T drop f` never becomes a Ker value. The runtime stores it in a per-context handle table and gives Ker an unguessable 63-bit ID tagged with its type; `T` is opaque, distinct from every other handle type, and neither `Send`, `Eq` nor data. The pointer is passed back to C only for a live ID of the right type from the same context; a stale, closed, wrong-type or foreign-context ID traps before any C runs. `f(ptr)` runs exactly once: at the handle's last use (Perceus drop), at `ffi::close(h)` (idempotent), when a trap drains the context, or when the context is freed. A C function returning `NULL` for a non-`Option` handle traps.
+
+**Effects, totality and trust.** `Foreign` stays in the row of every caller, and `ker audit` reports it (with each symbol, the package's native digest and its trust status) and never erases it. A `total fn` may not call an uncertified extern (`E_DIVERGENCE`), and `@exact` code may not reach foreign code at all (`E_EXACT_FOREIGN`). A `trust.ker` entry (Chapter 3, section 1.3) in the wrapper's own package certifies it as `trusted pure`: that wrapper's row drops `Foreign`, so pure and `total` code may call it, while the audit still lists it. Wrappers that touch foreign handles cannot be certified (`E_TRUST_FOREIGN_HANDLE`), and `par_map` / `isolate` accept a certified wrapper only with `thread_safe = true` (`E_FOREIGN_NOT_THREAD_SAFE`): pure is not the same as thread-safe.
+
+**Running.** Foreign code runs natively only. Plain `ker run` compiles and runs natively when `main` can reach an extern; `--eval`, `--record`, `--replay` and the REPL refuse it before running anything (`E_EVAL_FOREIGN`, exit 2). A hermetic `test` reaches C only through certified wrappers; an `itest` may call externs directly and is never cached.
 
 ---
 

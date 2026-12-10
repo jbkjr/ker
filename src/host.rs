@@ -971,6 +971,9 @@ pub fn run_process_scoped(req: &crate::json::Json, inherit: Option<&[String]>) -
     use std::time::{Duration, Instant};
 
     let fail = |code: &str, m: String| HostIoError { kind: IoKind::Other, message: format!("{}: {}", code, m) };
+    if !crate::native::exec_allowed() {
+        return Err(fail("E_LSP_NO_EXEC", "the language server never starts processes".into()));
+    }
     let program = req.get("program").and_then(Json::as_str).unwrap_or("");
     if program.is_empty() {
         return Err(fail("E_PROCESS_SPEC", "empty program".into()));

@@ -237,6 +237,9 @@ struct Inputs {
     /// [`input_stamp`] stamps it, or [`STAMP_CONFLICT`] when two reads of
     /// it saw different content.
     read: std::collections::BTreeMap<PathBuf, String>,
+    /// v1.2 (`ker lsp`): the canonical directories disk reads are confined
+    /// to; `None` reads anywhere (batch tools).
+    confine: Option<Vec<PathBuf>>,
 }
 
 /// The stamp of an input read twice at different contents during one
@@ -254,10 +257,33 @@ thread_local! {
 /// a caller can tell (with [`input_stamp`]) whether an input changed while
 /// or since `f` ran.
 pub fn with_inputs<R>(overlay: std::collections::HashMap<PathBuf, String>, f: impl FnOnce() -> R) -> (R, std::collections::BTreeMap<PathBuf, String>) {
-    let prev = INPUTS.with(|i| i.replace(Some(Inputs { overlay, read: Default::default() })));
+    with_inputs_confined(overlay, None, f)
+}
+
+/// [`with_inputs`] whose disk reads are confined to the canonical
+/// directories `confine` (v1.2 `ker lsp` workspace roots): a read of a file
+/// outside them fails (`PermissionDenied`) without opening it and is not
+/// recorded, and a package tree outside them is never listed. `None`
+/// confines nothing.
+pub fn with_inputs_confined<R>(overlay: std::collections::HashMap<PathBuf, String>, confine: Option<Vec<PathBuf>>, f: impl FnOnce() -> R) -> (R, std::collections::BTreeMap<PathBuf, String>) {
+    let prev = INPUTS.with(|i| i.replace(Some(Inputs { overlay, read: Default::default(), confine })));
     let r = f();
     let inputs = INPUTS.with(|i| i.replace(prev)).unwrap_or_default();
     (r, inputs.read)
+}
+
+/// May the current [`with_inputs_confined`] run touch `path` on disk? Its
+/// canonical form (symlinks resolved) must lie under a confining root.
+pub(crate) fn input_allowed(path: &Path) -> bool {
+    INPUTS.with(|i| {
+        let i = i.borrow();
+        let Some(roots) = i.as_ref().and_then(|i| i.confine.as_ref()) else { return true };
+        canonical_path(path).is_some_and(|c| roots.iter().any(|r| c.starts_with(r)))
+    })
+}
+
+fn outside_workspace(path: &Path) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{} is outside the authorized workspace", path.display()))
 }
 
 /// `path` as overlays key it: canonical, or (for a file not on disk yet,
@@ -333,6 +359,7 @@ pub fn input_stamp(path: &Path, overlay: &std::collections::HashMap<PathBuf, Str
 pub fn read_input(path: &Path) -> std::io::Result<Vec<u8>> {
     let r = match overlay_text(path) {
         Some(t) => Ok(t.into_bytes()),
+        None if !input_allowed(path) => return Err(outside_workspace(path)),
         None => std::fs::read(path),
     };
     record_read(path, stamp_of(&r));
@@ -346,6 +373,9 @@ pub(crate) fn input_is_file(path: &Path) -> bool {
     if let Some(t) = overlay_text(path) {
         record_read(path, crate::sha256::sha256_hex(t.as_bytes()));
         return true;
+    }
+    if !input_allowed(path) {
+        return false;
     }
     let found = path.is_file();
     if !found {

@@ -1,0 +1,20 @@
+{
+  "name": "tree-sitter-ker",
+  "version": "1.2.0",
+  "description": "Ker grammar for tree-sitter (highlighting, brackets, indentation and outline in Zed)",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "main": "grammar.js",
+  "keywords": ["tree-sitter", "parser", "ker"],
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "check": "node --test test/grammar_check.mjs"
+  },
+  "dependencies": {},
+  "tree-sitter": [
+    {
+      "scope": "source.ker",
+      "file-types": ["ker"]
+    }
+  ]
+}

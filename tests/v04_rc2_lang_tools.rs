@@ -517,20 +517,29 @@ fn transport_errors_answer_and_keep_serving() {
     let uri = "file:///rc2b/t.ker";
     let mut input = Vec::new();
     input.extend(frame(INIT));
-    // A malformed header block, a body that is not UTF-8, and a body over
-    // the size limit: each gets a JSON-RPC error and the server goes on.
+    // A malformed header block and a body that is not UTF-8: each gets a
+    // JSON-RPC error and the server goes on.
     input.extend(b"Content-Length: nope\r\n\r\n");
     input.extend(b"Content-Length: 2\r\n\r\n\xff\xfe");
-    input.extend(format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1).into_bytes());
-    input.extend(std::iter::repeat_n(b' ', MAX_LSP_MESSAGE_BYTES + 1));
     input.extend(frame(&open(uri, "fn f() -> Int { \"s\" }\n")));
     input.extend(frame(SHUTDOWN));
     input.extend(frame(EXIT));
     let (clean, msgs) = session(input);
     assert!(clean, "the server must keep serving after transport errors");
     let errors = msgs.iter().filter(|m| m.get("error").and_then(|e| e.get("code")).and_then(Json::as_i64) == Some(-32700)).count();
-    assert_eq!(errors, 3, "{msgs:?}");
+    assert_eq!(errors, 2, "{msgs:?}");
     assert_eq!(last_codes(&msgs, uri), vec!["E_TYPE_MISMATCH"]);
+    // v1.2 (Astra + Fable): a body over the size limit is refused at once
+    // and ends the session; its bytes are never drained.
+    let mut input = frame(INIT);
+    input.extend(format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE_BYTES + 1).into_bytes());
+    input.extend(std::iter::repeat_n(b' ', MAX_LSP_MESSAGE_BYTES + 1));
+    input.extend(frame(&open(uri, "fn f() -> Int { \"s\" }\n")));
+    let mut cursor = Cursor::new(input);
+    let mut out = Vec::new();
+    let refused = LspServer::new().run(&mut cursor, &mut out);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("too large")), "{refused:?}");
+    assert!((cursor.position() as usize) < 64 * 1024, "the oversized body must not be drained");
     // End of input inside a header block ends the session without a panic.
     let mut input = frame(INIT);
     input.extend(b"Content-Length: 10\r\n");

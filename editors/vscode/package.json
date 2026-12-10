@@ -1,0 +1,89 @@
+{
+  "name": "ker",
+  "displayName": "Ker",
+  "description": "Ker language support for VS Code and Cursor: syntax highlighting and the `ker lsp` language server (diagnostics, hover, definition, references, completion, formatting, quick fixes, semantic tokens, inlay hints, signature help).",
+  "version": "1.2.0",
+  "publisher": "ker-lang",
+  "license": "MIT OR Apache-2.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": ["Programming Languages", "Formatters", "Linters"],
+  "keywords": ["ker", "lsp", "effects"],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:ker",
+    "workspaceContains:**/ker.toml"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In an untrusted workspace `ker lsp` analyses open buffers only: it reads no files from disk and never runs a build. `ker.server.path` is honoured only from user (machine) settings.",
+      "restrictedConfigurations": ["ker.server.path"]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Virtual (non-file) documents are analysed as unsaved buffers."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "ker",
+        "aliases": ["Ker", "ker"],
+        "extensions": [".ker"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ker",
+        "scopeName": "source.ker",
+        "path": "./syntaxes/ker.tmLanguage.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "ker",
+        "scopes": {
+          "interface": ["entity.name.type.interface.ker"],
+          "enumMember": ["variable.other.enummember.ker"],
+          "decorator": ["entity.name.function.decorator.ker"]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Ker",
+      "properties": {
+        "ker.server.path": {
+          "type": "string",
+          "default": "ker",
+          "scope": "machine",
+          "markdownDescription": "The `ker` executable that serves `ker lsp`: a bare name is looked up on `PATH`. Machine-scoped, so a workspace can never choose the binary that runs."
+        },
+        "ker.inlayHints.enable": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show inferred `let`/`var` types and inferred effect rows as inlay hints."
+        },
+        "ker.formatOnSave": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Format Ker files with `ker fmt` rules (through the server) when they are saved."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "ker.restartServer",
+        "title": "Ker: Restart Language Server"
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/lsp_e2e.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

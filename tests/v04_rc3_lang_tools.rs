@@ -350,7 +350,9 @@ fn lsp_watched_files_save_and_definition_into_unopened_files() {
     let c = t.uri("c.ker");
     let b = t.uri("b.ker");
     let mut server = LspServer::new();
-    let caps = server.handle(Json::parse(INIT).unwrap());
+    // v1.2: unopened files are read only under an authorized workspace root.
+    let init = rpc("initialize", Some(0), Json::obj().with("rootUri", t.uri("")));
+    let caps = server.handle(Json::parse(&init).unwrap());
     let sync = caps[0].get("result").and_then(|r| r.get("capabilities")).and_then(|c| c.get("textDocumentSync")).unwrap();
     assert!(sync.get("save").is_some(), "{sync:?}");
     let msgs = server.handle(Json::parse(&open(&c, "use b\nfn h() -> Int { b::f() + 1 }\n")).unwrap());

@@ -69,15 +69,25 @@ A dependency that needs a capability it was not granted fails `check`, `build`, 
 
 A process a restricted dependency spawns (`std::process`) inherits only the environment variables every package on its call chain lists in `env_vars` (none without an `Env` grant), plus the ones the `ProcessSpec` sets explicitly.
 
-`trust.ker` records the audited foreign wrappers a workspace accepts as pure. Each `trusted pure` entry pins the C symbol it wraps, the digest of the foreign library, the digest of the wrapper's source, a reviewer and a note. When the root package has a `trust.ker`, `check`, `build`, `run` and `test` load and verify it. Each entry must name a function of the root package (`E_TRUST_UNKNOWN`), and that function's source text must still have the reviewed `source_digest` (`E_TRUST_DIGEST_MISMATCH`, which prints the current digest). Ker has no foreign-import syntax yet, so `symbol` and `foreign_lib_digest` are recorded but cannot be checked against code.
+`trust.ker` records the audited foreign wrappers a package accepts as pure. It lives in the package that defines the wrappers, beside its `ker.toml`, and `check`, `build`, `run` and `test` verify it whenever that package is checked, as the root or as a dependency. Each `trusted pure` entry names one function of the package, bare (`c_sqrt`) or qualified (`c_math::shim::c_sqrt`, needed when the bare name is ambiguous), and pins what was reviewed: the C symbol it wraps, the package's `[native]` digest (section 1.6) as `foreign_lib_digest`, the digest of the wrapper's own source, a reviewer and a note. Since v1.2 every field is checked against the code:
+
+* The entry must name exactly one function of the package (`E_TRUST_UNKNOWN`).
+* A wrapper that reaches an `extern "C"` function (Chapter 2, section 4.3) must call exactly that one extern, directly (`E_TRUST_FOREIGN`), declare its result type and row (`-> Float`, or `-> T ! {...}` for its other effects), and keep foreign handles out of its signature (`E_TRUST_FOREIGN_HANDLE`): a handle's C state can change between calls, so such a wrapper is never pure.
+* The extern's C symbol must be the reviewed `symbol` (`E_TRUST_SYMBOL_MISMATCH`), and the package's current `[native]` digest must be the reviewed `foreign_lib_digest`, so editing the C sources, headers or library names voids the certificate (`E_TRUST_DIGEST_MISMATCH`, which prints the current digest).
+* The wrapper's source text must still have the reviewed `source_digest` (`E_TRUST_DIGEST_MISMATCH`).
+* A function that performs `Foreign` without an extern, or that runs device code, cannot be certified (`E_TRUST_FOREIGN`, `E_TRUST_DEVICE`): those trusted computing bases are never erased.
+
+A verified wrapper's row drops `Foreign`, so pure and `total` code may call it, and `ker audit` still reports the extern behind it with the reviewer. `trusted pure` is not a claim of thread safety: `par_map`, `isolate` and the other functions that run code on another thread accept a certified wrapper only when its entry also says `thread_safe = true` (`E_FOREIGN_NOT_THREAD_SAFE` otherwise).
 
 ```text
-trusted pure fast_sqrt {
-  symbol = "sqrt"
+// c_math/trust.ker
+trusted pure c_sqrt {
+  symbol = "cm_sqrt"
   foreign_lib_digest = "sha256:..."
   source_digest = "sha256:..."
   reviewer = "jack"
-  note = "libm sqrt: pure, total on all doubles"
+  note = "cm_sqrt wraps libm sqrt: pure, total on all doubles, no global state"
+  thread_safe = true
 }
 ```
 
@@ -106,7 +116,31 @@ ker build              # native executable at target/bin/hello
 ker build --json       # the same, with a machine-readable build report
 ```
 
-Build output goes to `target/` in the package (`--target-dir DIR` or `KER_TARGET_DIR` move it). Nothing is written through a symlink there: when the target directory itself, `target/<package>`, `target/bin` or any directory below them is a symlink, the build stops with `E_TREE_SYMLINK` before it creates any file or directory. The linker writes a private temporary file beside the executable, which is renamed onto `target/bin/<name>` (or the `--out` path) once it is complete, so concurrent builds sharing a target directory never observe a partial or missing executable. `ker --version` prints the toolchain version (`ker 0.4.0`), the same as every JSON report's `tool_version`.
+Build output goes to `target/` in the package (`--target-dir DIR` or `KER_TARGET_DIR` move it). Nothing is written through a symlink there: when the target directory itself, `target/<package>`, `target/bin` or any directory below them is a symlink, the build stops with `E_TREE_SYMLINK` before it creates any file or directory. The linker writes a private temporary file beside the executable, which is renamed onto `target/bin/<name>` (or the `--out` path) once it is complete, so concurrent builds sharing a target directory never observe a partial or missing executable. `ker --version` prints the toolchain version (`ker 1.2.0`), the same as every JSON report's `tool_version`.
+
+### 1.6 Native C sources: `[native]`
+
+A package can ship C code with its Ker sources. Its `[native]` table lists C translation units, include directories, headers, libraries and `pkg-config` names, all as data. A compiler flag, command or script there (`cflags`, `ldflags`, `command`, ...) is `E_NATIVE_EXEC_FORBIDDEN`. Paths are relative to the package root and stay inside it: an absolute path, `..` or a path into the build output is `E_NATIVE_PATH_ESCAPE`, and a symlink on the way is `E_TREE_SYMLINK`. Library and `pkg-config` names are plain names, never flags (`E_NATIVE_INVALID_LIB`).
+
+```toml
+[native]
+c_sources = ["csrc/cm.c"]
+include_dirs = ["csrc"]
+headers = ["csrc/cm.h"]
+libs = ["m"]
+
+[native.macos]
+frameworks = ["Accelerate"]
+homebrew = ["openssl@3"]
+
+[native.linux]
+libs = ["ssl", "crypto"]
+pkg_config = ["libssl"]
+```
+
+v1.2 adds the platform subtables `[native.macos]` and `[native.linux]`. Each takes the same keys as `[native]`, and a build on that OS adds them to the common table. `frameworks` (linked as `-framework <Name>`) and `homebrew` are macOS-only: in `[native]` or `[native.linux]` they are `E_NATIVE_INVALID`, and any other subtable name is `E_MANIFEST_UNKNOWN_SECTION`. A `homebrew` formula is resolved with no subprocess, only under `/opt/homebrew/opt/<name>` and then `/usr/local/opt/<name>`, and contributes that prefix's `include/` and `lib/` (`E_NATIVE_HOMEBREW` when neither has both). A `pkg_config` name runs the system `pkg-config`, whose output may only add `-I`, `-L`, `-l` and `-D` (`E_NATIVE_PKG_CONFIG_FLAG`). When `pkg-config` is not installed, Ker reads the `.pc` file itself from a fixed list of system and Homebrew directories.
+
+A package whose `[native]` table or either subtable declares anything needs the `NativeFFI` capability, which every consumer grants in `ker.caps`, pinned to the package's digest. The package's **native digest** covers every C source and declared header, every file an `#include` can reach inside the package, and all library, `pkg-config`, framework and Homebrew names from both subtables. It is the same on macOS and Linux, so one `ker.lock` serves both. It keys the compiled C objects and the `.kiface`, and `trust.ker` records it as `foreign_lib_digest` (section 1.3). The externs that call this code are described in Chapter 2, section 4.3.
 
 ---
 
@@ -181,7 +215,18 @@ result: 2 passed (1 cached), 0 failed
 
 ### 3.1 `kerd`: the language server
 
-`ker lsp` (also installed as `kerd`) speaks the Language Server Protocol over stdin and stdout: diagnostics on open and change, hover types and effects, go to definition, completion, formatting, document symbols and code actions. On a typed hole the code action offers the ranked candidates of **`?hole` synthesis**: terms built from the variables and functions in scope whose type and effects fit the hole. `ker check --json` lists every hole under `holes` with its expected type, allowed effects, the variables in scope and ranked `candidates`. The CLI's candidates come from the checker's own search, not the editor's: the two lists can differ, and a CLI candidate is not re-checked before it is reported. Treat it as a hint, and use the code action for fills that are checked.
+`ker lsp` (also installed as `kerd`) speaks the Language Server Protocol over stdin and stdout: diagnostics on open and change, hover types and effects, go to definition, completion, formatting, document symbols and code actions. v1.2 adds find references, signature help (also inside a string's `{expr}` interpolation), semantic tokens, inlay hints (the inferred types of `let` bindings and the inferred effect rows of functions that leave theirs implicit), and incremental document sync. Positions are UTF-16 code units, as LSP requires, and diagnostics carry the document version they were computed for.
+
+The v1.2 server treats a workspace as untrusted input:
+
+* **Check only.** It type- and effect-checks and never starts a process: no C compiler, `pkg-config`, test or program runs while it serves a request (`E_LSP_NO_EXEC` if any code path tries).
+* **Confined to the workspace.** Only `file:` URIs with an empty or `localhost` authority are local. Disk reads, including the walk up to the nearest `ker.toml`, stay inside the roots the client named in `initialize` (`rootUri`, `workspaceFolders`). A document outside them is checked from its editor buffer only, and a package input outside them is `E_WORKSPACE_CONFINED`. A client that sends `initializationOptions.trusted = false` grants no roots at all.
+* **Bounded.** A frame header is at most 8 KiB and a body at most 16 MiB; at most 256 documents of at most 8 MiB each (64 MiB in all) are open at once. Exceeding a framing limit ends the session.
+* **Versioned edits.** Code-action edits are `documentChanges` bound to the document version they were computed from, and closing a document clears its diagnostics.
+
+The editor extensions under `editors/` run this server: `editors/vscode` for VS Code and Cursor (no npm dependencies; it reads `ker.server.path` only from user settings, never from a workspace, and restarts the server once if it exits) and `editors/zed` for Zed, with the tree-sitter grammar in `editors/tree-sitter-ker`. Each has a README with install steps.
+
+On a typed hole the code action offers the ranked candidates of **`?hole` synthesis**: terms built from the variables and functions in scope whose type and effects fit the hole. `ker check --json` lists every hole under `holes` with its expected type, allowed effects, the variables in scope and ranked `candidates`. The CLI's candidates come from the checker's own search, not the editor's: the two lists can differ, and a CLI candidate is not re-checked before it is reported. Treat it as a hint, and use the code action for fills that are checked.
 
 ```ker,compile_fail
 fn area(w: Int, h: Int) -> Int {
@@ -271,7 +316,7 @@ Commands: `:type EXPR`, `:effects [EXPR]`, `:doc NAME`, `:list`, `:load FILE`, `
 
 ### 3.5 JSON protocol v2
 
-`check`, `test`, `audit`, `iface`, `query`, `hash`, `graph`, `build` (packages) and `doc --test` accept `--json` and print one JSON document on stdout. Every document carries `"protocol": 2` next to its `schema_version`, plus `tool` and `tool_version`. For `check`, `test`, `audit`, `iface`, `query`, `hash` and `graph`, a file that cannot be read still produces a document (`"code": "E_IO"`, exit 2). On a package, a failure before any source is checked (manifest, lock, `ker.caps`, `trust.ker` or a dependency's build) also produces one: `"ok": false`, `"phase": "package"`, the error's `code` and `error`, and one entry in `diagnostics`. The v0.4 reports carry `"tool_version": "0.4.0"`.
+`check`, `test`, `audit`, `iface`, `query`, `hash`, `graph`, `build` (packages) and `doc --test` accept `--json` and print one JSON document on stdout. Every document carries `"protocol": 2` next to its `schema_version`, plus `tool` and `tool_version`. For `check`, `test`, `audit`, `iface`, `query`, `hash` and `graph`, a file that cannot be read still produces a document (`"code": "E_IO"`, exit 2). On a package, a failure before any source is checked (manifest, lock, `ker.caps`, `trust.ker` or a dependency's build) also produces one: `"ok": false`, `"phase": "package"`, the error's `code` and `error`, and one entry in `diagnostics`. The v1.2 reports carry `"tool_version": "1.2.0"`.
 
 ---
 
@@ -420,4 +465,4 @@ test laws Sq for counted without state
 
 ### 4.4 `ker audit`
 
-`ker audit` prints a program's or package's capability manifest: which effects `main` and each public function may perform, with the call chain that brings each one in, the laws of every trait and effect with their status (`proved`, `tested`, `unlawful` or `unchecked`), and every `@unlawful` reason. Its header names the toolchain release (`ker 0.4.0`). On a package it also lists each dependency with the capabilities its `.kiface` requires and those the root's `ker.caps` grants (with the grant's `read_dirs`, `write_dirs` and `net_hosts`, and whether the grant pins the dependency's current digest). `--json` gives the same report as protocol v2 JSON, the dependencies under `"dependencies"`.
+`ker audit` prints a program's or package's capability manifest: which effects `main` and each public function may perform, with the call chain that brings each one in, the laws of every trait and effect with their status (`proved`, `tested`, `unlawful` or `unchecked`), and every `@unlawful` reason. Its header names the toolchain release (`ker 1.2.0`). On a package it also lists each dependency with the capabilities its `.kiface` requires and those the root's `ker.caps` grants (with the grant's `read_dirs`, `write_dirs` and `net_hosts`, and whether the grant pins the dependency's current digest). `--json` gives the same report as protocol v2 JSON, the dependencies under `"dependencies"`.

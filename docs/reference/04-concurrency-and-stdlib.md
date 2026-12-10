@@ -292,6 +292,52 @@ On the native backend, `process::run` mirrors the evaluator in each of these:
 - lossy UTF-8 decoding of the output
 - the error messages
 
+### 1.7 HTTP and HTTPS: the `ker_http` package (v1.2)
+
+HTTP is not in the standard library. The companion package `packages/ker-http` (`ker_http`) provides an HTTP/1.1 client and a one-connection server written in Ker, with HTTPS through a small OpenSSL 3 shim in its `[native]` sources. The shim works only on in-memory buffers: every socket, DNS lookup and `net_hosts` check goes through `net::dial`, so the SSRF rules of section 1.5 and the grants of every package on the call chain apply to each request and each redirect hop. A client adds it as a path dependency in `ker.toml`:
+
+```toml
+[dependencies]
+ker_http = { path = "../packages/ker-http" }
+```
+
+and grants it in `ker.caps`:
+
+```toml
+[grant.ker_http]
+digest = "sha256:..."
+caps = ["Net", "NativeFFI", "Foreign"]
+net_hosts = ["api.example.com"]
+```
+
+Requests are written against the `Transport` effect (`dial`, `send`, `recv`, `close`). `ker_http::with_net` handles it with `Net` and the TLS shim. `ker_http::with_mock(replies, body)` handles it with scripted replies and returns the result together with what was sent on each connection, so client code is tested on the evaluator with no network:
+
+```text
+use ker_http
+
+fn main() -> () ! {Console, Net, Foreign, Diverge} {
+  let cfg = ker_http::default_config()
+  match ker_http::with_net(fn() { ker_http::get("https://api.example.com/status", cfg) }) {
+    Ok(resp) => println("status={resp.status} bytes={len(resp.body)}"),
+    Err(err) => println("http error: {show(err)}"),
+  }
+}
+```
+
+The client API is `request`, `get`, `get_with_headers` and `post`, configured by a `ClientConfig`. `default_config()` sets `public_only = true`, turns redirects off, caps a body at 16 MiB and trusts the system root certificates (`ca_pem` takes a PEM bundle as `Bytes` instead). The client sets the `Host`, `Content-Length`, `Transfer-Encoding` and `Connection: close` headers itself. It sends one request per connection and reads no proxy environment variables. It rejects:
+
+- CRLF injection
+- `Transfer-Encoding` together with `Content-Length`
+- duplicate or overflowing lengths
+- obsolete line folding
+- bare CR or LF
+
+It also enforces the header and body limits before allocating. TLS is version 1.2 or later, with peer verification always on, SNI, and strict host-name or IP matching.
+
+With `follow_redirects = true`, the client follows at most `max_redirects` hops (10 by default). It refuses an HTTPS-to-HTTP downgrade, drops `Authorization`, `Cookie` and `Proxy-Authorization` when the origin changes, and dials afresh for each hop. Errors are `HttpError` values (`InvalidUrl`, `SmugglingError`, `LimitExceeded`, `RedirectError`, `TlsError`, ...).
+
+On the server side, `serve_once(listener, handler)` and `serve_raw_once` accept one plain HTTP/1.1 connection from `net::listen`. They parse the request under the same rules and write the handler's response.
+
 ---
 
 ## 2. Recording and replaying a run

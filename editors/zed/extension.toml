@@ -1,0 +1,19 @@
+id = "ker"
+name = "Ker"
+version = "1.2.0"
+schema_version = 1
+authors = ["Ker contributors"]
+description = "Ker: tree-sitter highlighting, outline and brackets, and the `ker lsp` language server."
+
+[language_servers.ker-lsp]
+name = "ker lsp"
+languages = ["Ker"]
+
+# Zed builds the grammar from git, at a commit that contains
+# editors/tree-sitter-ker with its generated parser (`tree-sitter generate`).
+# Ker has no public mirror yet: point `repository` at your clone
+# (`file:///absolute/path/to/ker`) and `rev` at that commit (see README.md).
+[grammars.ker]
+repository = "file:///path/to/ker"
+rev = "main"
+path = "editors/tree-sitter-ker"

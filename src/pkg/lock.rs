@@ -40,6 +40,9 @@ pub fn is_skipped_root_dir(name: &str) -> bool {
 // ===========================================================================
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> PkgResult<()> {
+    if !super::input_allowed(dir) {
+        return Err(PkgError::new("E_TREE_IO", format!("{}: outside the authorized workspace", dir.display())));
+    }
     let rd = std::fs::read_dir(dir).map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", dir.display(), e)))?;
     for entry in rd {
         let entry = entry.map_err(|e| PkgError::new("E_TREE_IO", format!("{}: {}", dir.display(), e)))?;
@@ -396,11 +399,17 @@ impl<'o> Resolver<'o> {
         match &dep.source {
             DepSource::Path(p) => {
                 let dir = canonical(&declaring_dir.join(p)).map_err(|e| PkgError::new("E_DEP_NOT_FOUND", format!("path dependency `{}`: {}", dep.name, e.message)))?;
+                if !super::input_allowed(&dir) {
+                    return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("path dependency `{}` ({}) is outside the editor's authorized workspace roots", dep.name, dir.display())));
+                }
                 let rel = relative_path(&self.root_dir, &dir);
                 Ok((dir, LockSource::Path(rel)))
             }
             DepSource::Registry { registry, req } => {
                 let reg_dir = canonical(&declaring_dir.join(registry)).map_err(|e| PkgError::new("E_DEP_NOT_FOUND", format!("registry for `{}`: {}", dep.name, e.message)))?;
+                if !super::input_allowed(&reg_dir) {
+                    return Err(PkgError::new("E_WORKSPACE_CONFINED", format!("the registry for `{}` ({}) is outside the editor's authorized workspace roots", dep.name, reg_dir.display())));
+                }
                 let pkg_dir = reg_dir.join(&dep.name);
                 let mut best: Option<(Semver, PathBuf)> = None;
                 if let Ok(rd) = std::fs::read_dir(&pkg_dir) {

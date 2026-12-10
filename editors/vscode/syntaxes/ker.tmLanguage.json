@@ -1,0 +1,258 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Ker",
+  "scopeName": "source.ker",
+  "fileTypes": ["ker"],
+  "comment": "Kept in sync with src/lexer.rs (tests/v12_lsp_editors.rs checks every keyword). The server's semantic tokens refine this grammar where the checker resolves a name.",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#contracts" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#strings" },
+    { "include": "#holes" },
+    { "include": "#numbers" },
+    { "include": "#operators" },
+    { "include": "#types" },
+    { "include": "#calls" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.shebang.ker",
+          "match": "\\A#!.*$"
+        },
+        {
+          "name": "comment.line.documentation.ker",
+          "match": "///(?!/).*$"
+        },
+        {
+          "name": "comment.line.double-slash.ker",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "comment": "`@attr` and `@attr(...)`: the `@` must touch the name.",
+          "match": "(@)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.attribute.ker" },
+            "2": { "name": "entity.name.function.decorator.ker" }
+          }
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "comment": "`requires` / `ensures` / `decreases` clauses: `result` names the return value inside them.",
+          "begin": "\\b(requires|ensures|decreases)\\b",
+          "beginCaptures": { "1": { "name": "keyword.other.contract.ker" } },
+          "end": "(?=\\{|$|\\b(?:requires|ensures|decreases)\\b)",
+          "patterns": [
+            { "name": "variable.language.result.ker", "match": "\\bresult\\b" },
+            { "include": "#comments" },
+            { "include": "#keywords" },
+            { "include": "#strings" },
+            { "include": "#numbers" },
+            { "include": "#operators" },
+            { "include": "#types" },
+            { "include": "#calls" },
+            { "include": "#identifiers" }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.ker" },
+            "2": { "name": "entity.name.function.ker" }
+          }
+        },
+        {
+          "match": "\\b(ctl)\\s+([a-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.operation.ker" },
+            "2": { "name": "entity.name.function.operation.ker" }
+          }
+        },
+        {
+          "match": "\\b(struct|type|alias|effect|trait|opaque)\\s+([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.ker" },
+            "2": { "name": "entity.name.type.ker" }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(\"C\")",
+          "captures": {
+            "1": { "name": "keyword.declaration.extern.ker" },
+            "2": { "name": "string.quoted.double.abi.ker" }
+          }
+        },
+        {
+          "match": "\\b(law|prop|spec)\\s+([a-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.other.law.ker" },
+            "2": { "name": "entity.name.function.law.ker" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ker",
+          "match": "\\b(if|else|match|for|while|in|break|continue|return|resume|handle|with)\\b"
+        },
+        {
+          "name": "keyword.declaration.ker",
+          "match": "\\b(fn|let|var|type|alias|effect|trait|impl|struct|extern|use|pub|opaque|where)\\b"
+        },
+        {
+          "name": "keyword.other.contract.ker",
+          "match": "\\b(requires|ensures|decreases|assert|test|itest)\\b"
+        },
+        {
+          "name": "keyword.operator.word.ker",
+          "match": "\\b(not|and|or|as)\\b"
+        },
+        {
+          "name": "constant.language.boolean.ker",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "comment": "Contextual keywords (CONTEXTUAL_KEYWORDS): ordinary identifiers except in these positions.",
+          "patterns": [
+            { "name": "storage.modifier.total.ker", "match": "\\b(total)\\b(?=\\s+(?:pub\\s+)?fn\\b)" },
+            { "name": "storage.modifier.ker", "match": "\\b(multi|tail)\\b(?=\\s+(?:ctl|fn|resume|[a-z_][A-Za-z0-9_]*\\s*\\())" },
+            { "name": "keyword.declaration.operation.ker", "match": "\\b(ctl)\\b(?=\\s+[a-z_])" },
+            { "name": "keyword.declaration.state.ker", "match": "\\b(state)\\b(?=\\s+[a-z_][A-Za-z0-9_]*\\s*(?::|=))" },
+            { "name": "keyword.control.handler.ker", "match": "\\b(finally|abort)\\b(?=\\s*(?:=>|\\())" },
+            { "name": "keyword.other.law.ker", "match": "\\b(spec|law|prop|invariant)\\b(?=\\s+(?:[a-z_\"{]|requires|ensures))" },
+            { "name": "keyword.other.derive.ker", "match": "\\b(derive)\\b(?=\\s*\\()" },
+            { "name": "keyword.other.capability.ker", "match": "\\b(cap)\\b(?=\\s*(?:effect\\b|\\{|[A-Z]))" },
+            { "name": "keyword.other.row.ker", "match": "\\b(row)\\b(?=\\s+[A-Z])" },
+            { "name": "keyword.other.package.ker", "match": "\\b(pkg)\\b(?=::)" },
+            { "name": "variable.language.result.ker", "match": "\\b(result)\\b(?=\\s*(?:==|!=|<=|>=|<|>)\\s)" }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "comment": "Raw strings `r\"...\"` and `r#\"...\"#`: no escapes, no interpolation, may span lines.",
+          "name": "string.quoted.other.raw.ker",
+          "begin": "\\br(#*)\"",
+          "end": "\"\\1",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.ker" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.ker" } }
+        },
+        {
+          "comment": "Ordinary strings stop at the end of the line; `{expr}` interpolates and `{{` / `}}` are literal braces.",
+          "name": "string.quoted.double.ker",
+          "begin": "\"",
+          "end": "\"|$",
+          "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.ker" } },
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.ker" } },
+          "patterns": [
+            { "name": "constant.character.escape.ker", "match": "\\\\[ntr\\\\\"]" },
+            { "name": "invalid.illegal.escape.ker", "match": "\\\\." },
+            { "name": "constant.character.escape.brace.ker", "match": "\\{\\{|\\}\\}" },
+            {
+              "name": "meta.interpolation.ker",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.ker" } },
+              "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.ker" } },
+              "contentName": "source.ker.embedded",
+              "patterns": [{ "include": "$self" }]
+            }
+          ]
+        }
+      ]
+    },
+    "holes": {
+      "patterns": [
+        {
+          "comment": "`?name` is a typed hole, but `expr?` right after a value is the postfix try operator.",
+          "name": "variable.other.hole.ker",
+          "match": "(?<![A-Za-z0-9_)\\]}\"?])\\?[a-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "keyword.operator.try.ker",
+          "match": "\\?"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.ker",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.ker",
+          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.ker",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.arrow.ker", "match": "->|=>|<-" },
+        { "name": "keyword.operator.pipe.ker", "match": "\\|>" },
+        { "name": "keyword.operator.comparison.ker", "match": "==|!=|<=|>=" },
+        { "name": "keyword.operator.assignment.compound.ker", "match": "\\+=|-=|\\*=|/=" },
+        { "name": "keyword.operator.concat.ker", "match": "\\+\\+" },
+        { "name": "keyword.operator.range.ker", "match": "\\.\\." },
+        { "name": "punctuation.separator.namespace.ker", "match": "::" },
+        { "name": "keyword.operator.effect.ker", "match": "!" },
+        { "name": "keyword.operator.arithmetic.ker", "match": "[+\\-*/%]" },
+        { "name": "keyword.operator.comparison.ker", "match": "[<>]" },
+        { "name": "keyword.operator.assignment.ker", "match": "=" },
+        { "name": "punctuation.separator.ker", "match": "[,;:|.]" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.ker",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+          "captures": { "1": { "name": "entity.name.function.call.ker" } }
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(?=::)",
+          "captures": { "1": { "name": "entity.name.namespace.ker" } }
+        },
+        {
+          "name": "variable.other.ker",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}
