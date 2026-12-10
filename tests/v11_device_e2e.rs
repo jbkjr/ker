@@ -1206,6 +1206,7 @@ fn main() -> Unit ! Console {
 //    f64 Round-Once Parity, Native O(1) scatter_add K=4096 & INT64_MAX Traps
 // ===========================================================================
 
+#[cfg(target_os = "macos")]
 fn run_native_asan(label: &str, dir: &Path, file: &str) -> (String, ExitStats) {
     let nat = ker_cmd(&["run", "--native-only", "--asan", "--stats", file], dir);
     let (nat_raw, nat_err) = text(&nat);
