@@ -1,0 +1,555 @@
+/// Hardened HTTP/1.1 & HTTPS client built over the `Transport` effect.
+///
+/// Safe-by-default posture:
+/// - `public_only = true` (SSRF protection on by default via `net_dial`).
+/// - `follow_redirects = false` (opt-in redirects, hard-capped at 10 hops).
+/// - Refuses HTTPS → HTTP redirect downgrades.
+/// - Strips `Authorization`, `Cookie`, and `Proxy-Authorization` whenever a
+///   redirect changes scheme, host, or port, and performs a fresh `dial` on
+///   every hop so `ker.caps`, SSRF, and TLS checks re-apply.
+/// - One request per connection (`Connection: close`), eliminating pipelining
+///   and response-queue desync. Never reads proxy environment variables.
+use ker_http::url::{Url, parse_url, resolve_redirect, same_origin, host_header}
+use ker_http::h1::{Header, Request, Response, ResponseHead, HttpError, InvalidUrl, InvalidRequest, SmugglingError, ProtocolError, LimitExceeded, RedirectError, TransportError, TlsError, NoBody, FixedLength, Chunked, CloseDelimited, ascii_lower, header_get, max_header_bytes, default_max_body, serialize_request, find_header_end, parse_response_head, decode_chunked_stream}
+use ker_http::transport::{Transport, mock_response, mock_chunks, with_mock, mock_sent_string}
+
+pub struct ClientConfig {
+  public_only: Bool,
+  follow_redirects: Bool,
+  max_redirects: Int,
+  max_body: Int,
+  ca_pem: Bytes,
+}
+
+/// Safe default client configuration: `public_only = true`,
+/// `follow_redirects = false`, `max_redirects = 10`, `max_body = 16 MiB`,
+/// system root certificates (`ca_pem = empty`).
+pub total fn default_config() -> ClientConfig {
+  ClientConfig { public_only: true, follow_redirects: false, max_redirects: 10, max_body: default_max_body(), ca_pem: bytes::from_string("") }
+}
+
+total fn classify_transport_err(use_tls: Bool, msg: String) -> HttpError {
+  if use_tls and str::starts_with(msg, "tls error:") {
+    TlsError(msg)
+  } else {
+    TransportError(msg)
+  }
+}
+
+total fn append_chunk(dst0: Array[Int], chunk: Bytes) -> Array[Int] {
+  var dst = dst0
+  let bs = bytes::to_array(chunk)
+  for i in range(0, len(bs)) {
+    dst = push(dst, bs[i])
+  }
+  dst
+}
+
+total fn slice_arr(bs: Array[Int], start: Int, end: Int) -> Array[Int] {
+  var out: Array[Int] = []
+  let lo = if start < 0 { 0 } else { start }
+  let hi = if end > len(bs) { len(bs) } else { end }
+  for i in range(lo, hi) {
+    if 0 <= i and i < len(bs) {
+      out = push(out, bs[i])
+    }
+  }
+  out
+}
+
+total fn arr_to_bytes(xs: Array[Int]) -> Bytes {
+  match bytes::from_array(xs) {
+    Some(b) => b,
+    None => bytes::from_string(""),
+  }
+}
+
+total fn is_redirect_status(status: Int) -> Bool {
+  status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+}
+
+total fn strip_cross_origin_headers(headers: Array[Header]) -> Array[Header] {
+  var out: Array[Header] = []
+  for h in headers {
+    let low = ascii_lower(h.name)
+    if low != "authorization" and low != "cookie" and low != "proxy-authorization" {
+      out = push(out, h)
+    }
+  }
+  out
+}
+
+total fn strip_body_headers(headers: Array[Header]) -> Array[Header] {
+  var out: Array[Header] = []
+  for h in headers {
+    let low = ascii_lower(h.name)
+    if low != "content-type" and low != "content-encoding" and low != "content-language" {
+      out = push(out, h)
+    }
+  }
+  out
+}
+
+fn execute_once(
+  method: String,
+  u: Url,
+  headers: Array[Header],
+  body: Bytes,
+  cfg: ClientConfig,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  let max_body = if cfg.max_body < 0 { 0 } else { cfg.max_body }
+  match serialize_request(method, u.path_and_query, host_header(u), headers, body) {
+    Err(e) => Err(e),
+    Ok(req_wire) => {
+      let use_tls = u.scheme == "https"
+      match dial(u.host, u.port, use_tls, cfg.public_only, cfg.ca_pem) {
+        Err(msg) => Err(classify_transport_err(use_tls, msg)),
+        Ok(conn) => {
+          let outcome = exchange_on_conn(conn, use_tls, method, req_wire, max_body)
+          close(conn)
+          outcome
+        }
+      }
+    }
+  }
+}
+
+fn exchange_on_conn(
+  conn: Int,
+  use_tls: Bool,
+  method: String,
+  req_wire: Bytes,
+  max_body: Int,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  match send(conn, req_wire) {
+    Err(msg) => Err(classify_transport_err(use_tls, msg)),
+    Ok(_) => {
+      // Read incrementally until `\r\n\r\n`, enforcing the 64 KiB header cap before growth.
+      var raw: Array[Int] = []
+      var hdr_end = -1
+      var hdr_err: Option[HttpError] = None
+      while hdr_end < 0 and hdr_err == None {
+        match recv(conn, 16384) {
+          Err(msg) => {
+            hdr_err = Some(classify_transport_err(use_tls, msg))
+          }
+          Ok(chunk) => if len(chunk) == 0 {
+            hdr_err = Some(ProtocolError("unexpected EOF while reading response headers"))
+          } else {
+            raw = append_chunk(raw, chunk)
+            match find_header_end(raw, max_header_bytes()) {
+              Err(e) => {
+                hdr_err = Some(e)
+              }
+              Ok(Some(pos)) => {
+                hdr_end = pos
+              }
+              Ok(None) => (),
+            }
+          },
+        }
+      }
+      match hdr_err {
+        Some(e) => Err(e),
+        None => match parse_response_head(raw, hdr_end, method, max_body) {
+          Err(e) => Err(e),
+          Ok(head) => {
+            let initial_body = slice_arr(raw, hdr_end, len(raw))
+            match head.framing {
+              NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
+              FixedLength(cl) => read_fixed_body(conn, use_tls, head, initial_body, cl),
+              Chunked => read_chunked_body(conn, use_tls, head, initial_body, max_body),
+              CloseDelimited => read_close_body(conn, use_tls, head, initial_body, max_body),
+            }
+          }
+        },
+      }
+    }
+  }
+}
+
+fn read_fixed_body(
+  conn: Int,
+  use_tls: Bool,
+  head: ResponseHead,
+  buf0: Array[Int],
+  cl: Int,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  var buf = buf0
+  var err: Option[HttpError] = None
+  while len(buf) < cl and err == None {
+    let rem = cl - len(buf)
+    let ask = if rem > 16384 { 16384 } else { rem }
+    match recv(conn, ask) {
+      Err(msg) => {
+        err = Some(classify_transport_err(use_tls, msg))
+      }
+      Ok(chunk) => if len(chunk) == 0 {
+        err = Some(ProtocolError("truncated HTTP response body (expected {cl} bytes, got {len(buf)})"))
+      } else {
+        buf = append_chunk(buf, chunk)
+      },
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(slice_arr(buf, 0, cl)) }),
+  }
+}
+
+fn read_chunked_body(
+  conn: Int,
+  use_tls: Bool,
+  head: ResponseHead,
+  buf0: Array[Int],
+  max_body: Int,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  var buf = buf0
+  let raw_cap = match checked_add(max_body, 65536) {
+    Some(s) => match checked_add(s, max_body) {
+      Some(s2) => s2,
+      None => s,
+    },
+    None => max_body,
+  }
+  var done: Option[Result[Response, HttpError]] = None
+  while done == None {
+    match decode_chunked_stream(buf, max_body) {
+      Err(e) => {
+        done = Some(Err(e))
+      }
+      Ok(Some((body, _))) => {
+        done = Some(Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body }))
+      }
+      Ok(None) => if len(buf) > raw_cap {
+        done = Some(Err(LimitExceeded("chunked wire framing exceeded safety cap")))
+      } else {
+        match recv(conn, 16384) {
+          Err(msg) => {
+            done = Some(Err(classify_transport_err(use_tls, msg)))
+          }
+          Ok(chunk) => if len(chunk) == 0 {
+            done = Some(Err(ProtocolError("truncated chunked response body")))
+          } else {
+            buf = append_chunk(buf, chunk)
+          },
+        }
+      },
+    }
+  }
+  match done {
+    Some(r) => r,
+    None => Err(ProtocolError("chunked read did not complete")),
+  }
+}
+
+fn read_close_body(
+  conn: Int,
+  use_tls: Bool,
+  head: ResponseHead,
+  buf0: Array[Int],
+  max_body: Int,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  var buf = buf0
+  var err: Option[HttpError] = None
+  if len(buf) > max_body {
+    err = Some(LimitExceeded("response body exceeds max_body {max_body}"))
+  }
+  var eof = false
+  while not eof and err == None {
+    match recv(conn, 16384) {
+      Err(msg) => {
+        err = Some(classify_transport_err(use_tls, msg))
+      }
+      Ok(chunk) => if len(chunk) == 0 {
+        eof = true
+      } else {
+        if len(buf) + len(chunk) > max_body {
+          err = Some(LimitExceeded("response body exceeds max_body {max_body}"))
+        } else {
+          buf = append_chunk(buf, chunk)
+        }
+      },
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(buf) }),
+  }
+}
+
+/// Execute an HTTP/1.1 or HTTPS request over the `Transport` effect.
+pub fn request(
+  req: Request,
+  cfg: ClientConfig,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  match parse_url(req.url) {
+    Err(m) => Err(InvalidUrl(m)),
+    Ok(start_url) => {
+      let hop_limit = if cfg.max_redirects < 0 {
+        0
+      } else if cfg.max_redirects > 10 {
+        10
+      } else {
+        cfg.max_redirects
+      }
+      var cur_url = start_url
+      var cur_method = req.method
+      var cur_headers = req.headers
+      var cur_body = req.body
+      var hops = 0
+      var result: Option[Result[Response, HttpError]] = None
+      while result == None {
+        match execute_once(cur_method, cur_url, cur_headers, cur_body, cfg) {
+          Err(e) => {
+            result = Some(Err(e))
+          }
+          Ok(resp) => if not cfg.follow_redirects or not is_redirect_status(resp.status) {
+            result = Some(Ok(resp))
+          } else {
+            match header_get(resp.headers, "location") {
+              None => {
+                result = Some(Ok(resp))
+              }
+              Some(loc) => if hops >= hop_limit {
+                result = Some(Err(RedirectError("too many redirects (limit {hop_limit})")))
+              } else {
+                match resolve_redirect(cur_url, loc) {
+                  Err(m) => {
+                    result = Some(Err(RedirectError("invalid redirect Location `{loc}`: {m}")))
+                  }
+                  Ok(next_url) => if cur_url.scheme == "https" and next_url.scheme == "http" {
+                    result = Some(Err(RedirectError("refusing HTTPS to HTTP redirect downgrade")))
+                  } else {
+                    if not same_origin(cur_url, next_url) {
+                      cur_headers = strip_cross_origin_headers(cur_headers)
+                    }
+                    if resp.status == 303 or ((resp.status == 301 or resp.status == 302) and cur_method == "POST") {
+                      cur_method = "GET"
+                      cur_body = bytes::from_string("")
+                      cur_headers = strip_body_headers(cur_headers)
+                    }
+                    cur_url = next_url
+                    hops += 1
+                  },
+                }
+              },
+            }
+          },
+        }
+      }
+      match result {
+        Some(r) => r,
+        None => Err(ProtocolError("request loop terminated without result")),
+      }
+    }
+  }
+}
+
+/// Perform an HTTP/HTTPS `GET` request.
+pub fn get(
+  url_str: String,
+  cfg: ClientConfig,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  request(Request { method: "GET", url: url_str, headers: [], body: bytes::from_string("") }, cfg)
+}
+
+/// Perform an HTTP/HTTPS `GET` request with custom caller headers.
+pub fn get_with_headers(
+  url_str: String,
+  headers: Array[Header],
+  cfg: ClientConfig,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  request(Request { method: "GET", url: url_str, headers, body: bytes::from_string("") }, cfg)
+}
+
+/// Perform an HTTP/HTTPS `POST` request with a `Bytes` body and headers.
+pub fn post(
+  url_str: String,
+  body: Bytes,
+  headers: Array[Header],
+  cfg: ClientConfig,
+) -> Result[Response, HttpError] ! {Transport, Diverge} {
+  request(Request { method: "POST", url: url_str, headers, body }, cfg)
+}
+
+test "client get and post round-trip via hermetic with_mock" {
+  let cfg = default_config()
+  let reply = mock_response("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Echo: yes\r\n\r\nhello")
+  let (res, conns) = with_mock([reply], fn() { get("https://Example.COM/a?b=1", cfg) })
+  assert len(conns) == 1
+  assert conns[0].host == "example.com"
+  assert conns[0].port == 443
+  assert conns[0].tls
+  assert conns[0].public_only
+  assert conns[0].closed
+  assert mock_sent_string(conns[0]) == Some("GET /a?b=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+  match res {
+    Ok(r) => {
+      assert r.status == 200
+      assert header_get(r.headers, "x-echo") == Some("yes")
+      assert bytes::to_string(r.body) == Some("hello")
+    }
+    Err(_) => assert false,
+  }
+  // Fragmented chunked response.
+  let frag = mock_chunks([bytes::from_string("HTTP/1.1 200 OK\r\nTran"), bytes::from_string("sfer-Encoding: chunked\r\n\r\n5\r\nhe"), bytes::from_string("llo\r\n6\r\n world\r\n0\r\n\r\n")])
+  let (res2, conns2) = with_mock([frag], fn() {
+    post("http://api.example.com:8080/submit", bytes::from_string("payload"), [Header { name: "X-Key", value: "abc" }], cfg)
+  })
+  assert len(conns2) == 1
+  assert conns2[0].closed
+  assert mock_sent_string(conns2[0]) == Some("POST /submit HTTP/1.1\r\nHost: api.example.com:8080\r\nConnection: close\r\nContent-Length: 7\r\nX-Key: abc\r\n\r\npayload")
+  match res2 {
+    Ok(r) => assert bytes::to_string(r.body) == Some("hello world"),
+    Err(_) => assert false,
+  }
+}
+
+test "client rejects header injection before dialing and smuggling on response" {
+  let cfg = default_config()
+  let (res, conns) = with_mock([mock_response("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")], fn() {
+    get_with_headers("https://example.com/", [Header { name: "X-A", value: "ok\r\nX-Evil: 1" }], cfg)
+  })
+  assert len(conns) == 0
+  match res {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  let (res2, conns2) = with_mock([mock_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")], fn() { get("https://example.com/", cfg) })
+  assert len(conns2) == 1
+  assert conns2[0].closed
+  match res2 {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "client redirects: off by default, refuses https->http downgrade, strips auth cross-origin" {
+  let r302 = mock_response("HTTP/1.1 302 Found\r\nLocation: https://other.example.com/final\r\nContent-Length: 0\r\n\r\n")
+  let r200 = mock_response("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+  // Default config: follow_redirects = false returns 302 untouched.
+  let (res_off, conns_off) = with_mock([r302, r200], fn() { get("https://start.example.com/begin", default_config()) })
+  assert len(conns_off) == 1
+  match res_off {
+    Ok(r) => assert r.status == 302,
+    Err(_) => assert false,
+  }
+  // Opt-in redirects across origin strip Authorization, Cookie, and Proxy-Authorization.
+  let cfg_on = ClientConfig { ..default_config(), follow_redirects: true }
+  let hdrs = [Header { name: "Authorization", value: "Bearer secret" }, Header { name: "Cookie", value: "sid=xyz" }, Header { name: "Proxy-Authorization", value: "Basic abc" }, Header { name: "X-Keep", value: "yes" }]
+  let (res_on, conns_on) = with_mock([r302, r200], fn() {
+    get_with_headers("https://start.example.com/begin", hdrs, cfg_on)
+  })
+  assert len(conns_on) == 2
+  assert conns_on[0].host == "start.example.com"
+  assert conns_on[1].host == "other.example.com"
+  let sent1 = match mock_sent_string(conns_on[0]) {
+    Some(s) => s,
+    None => "",
+  }
+  let sent2 = match mock_sent_string(conns_on[1]) {
+    Some(s) => s,
+    None => "",
+  }
+  assert str::contains(sent1, "Authorization: Bearer secret")
+  assert str::contains(sent1, "Cookie: sid=xyz")
+  assert not str::contains(sent2, "Authorization")
+  assert not str::contains(sent2, "Cookie")
+  assert not str::contains(sent2, "Proxy-Authorization")
+  assert str::contains(sent2, "X-Keep: yes")
+  match res_on {
+    Ok(r) => assert bytes::to_string(r.body) == Some("done"),
+    Err(_) => assert false,
+  }
+  // Same-origin redirect keeps Authorization.
+  let r302_same = mock_response("HTTP/1.1 302 Found\r\nLocation: /same-origin\r\nContent-Length: 0\r\n\r\n")
+  let (_, conns_same) = with_mock([r302_same, r200], fn() {
+    get_with_headers("https://start.example.com/begin", [Header { name: "Authorization", value: "Bearer keep" }], cfg_on)
+  })
+  let sent_same = match mock_sent_string(conns_same[1]) {
+    Some(s) => s,
+    None => "",
+  }
+  assert str::contains(sent_same, "Authorization: Bearer keep")
+  // Cross-origin port change strips credentials too.
+  let r302_port = mock_response("HTTP/1.1 302 Found\r\nLocation: http://start.example.com:8081/next\r\nContent-Length: 0\r\n\r\n")
+  let (_, conns_port) = with_mock([r302_port, r200], fn() {
+    get_with_headers("http://start.example.com:8080/begin", [Header { name: "Authorization", value: "Bearer drop" }, Header { name: "Cookie", value: "a=1" }], cfg_on)
+  })
+  let sent_port = match mock_sent_string(conns_port[1]) {
+    Some(s) => s,
+    None => "",
+  }
+  assert not str::contains(sent_port, "Authorization")
+  assert not str::contains(sent_port, "Cookie")
+  // HTTPS -> HTTP downgrade refused before second dial!
+  let r302_down = mock_response("HTTP/1.1 302 Found\r\nLocation: http://start.example.com/insecure\r\nContent-Length: 0\r\n\r\n")
+  let (res_down, conns_down) = with_mock([r302_down, r200], fn() { get("https://start.example.com/secure", cfg_on) })
+  assert len(conns_down) == 1
+  match res_down {
+    Err(RedirectError(_)) => assert true,
+    _ => assert false,
+  }
+  // Max redirects limit enforced (capped at 10 even if config asks for 99).
+  let rloop = mock_response("HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+  let cfg_cap = ClientConfig { ..default_config(), follow_redirects: true, max_redirects: 2 }
+  let (res_loop, conns_loop) = with_mock([rloop, rloop, rloop, rloop], fn() { get("https://example.com/loop", cfg_cap) })
+  assert len(conns_loop) == 3
+  match res_loop {
+    Err(RedirectError(_)) => assert true,
+    _ => assert false,
+  }
+  // 303 rewrites POST -> GET with empty body; 307 preserves POST and body.
+  let r303 = mock_response("HTTP/1.1 303 See Other\r\nLocation: /after\r\nContent-Length: 0\r\n\r\n")
+  let (_, conns_303) = with_mock([r303, r200], fn() {
+    post("https://example.com/submit", bytes::from_string("abc"), [Header { name: "Content-Type", value: "text/plain" }], cfg_on)
+  })
+  let sent_303 = match mock_sent_string(conns_303[1]) {
+    Some(s) => s,
+    None => "",
+  }
+  assert str::starts_with(sent_303, "GET /after HTTP/1.1\r\n")
+  assert not str::contains(sent_303, "Content-Type")
+  let r307 = mock_response("HTTP/1.1 307 Temporary Redirect\r\nLocation: /retry\r\nContent-Length: 0\r\n\r\n")
+  let (_, conns_307) = with_mock([r307, r200], fn() {
+    post("https://example.com/submit", bytes::from_string("abc"), [Header { name: "Content-Type", value: "text/plain" }], cfg_on)
+  })
+  let sent_307 = match mock_sent_string(conns_307[1]) {
+    Some(s) => s,
+    None => "",
+  }
+  assert str::starts_with(sent_307, "POST /retry HTTP/1.1\r\n")
+  assert str::ends_with(sent_307, "\r\n\r\nabc")
+}
+
+test "client enforces max_body across fixed, chunked and close-delimited responses" {
+  let small = ClientConfig { ..default_config(), max_body: 4 }
+  let (r1, c1) = with_mock([mock_response("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")], fn() { get("https://example.com/big-cl", small) })
+  assert c1[0].closed
+  match r1 {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  let (r2, c2) = with_mock([mock_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")], fn() { get("https://example.com/big-chunked", small) })
+  assert c2[0].closed
+  match r2 {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  let (r3, c3) = with_mock([mock_chunks([bytes::from_string("HTTP/1.1 200 OK\r\n\r\nabc"), bytes::from_string("def")])], fn() { get("https://example.com/big-close", small) })
+  assert c3[0].closed
+  match r3 {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // 204 No Content succeeds with empty body.
+  let (r4, _) = with_mock([mock_response("HTTP/1.1 204 No Content\r\n\r\n")], fn() { get("https://example.com/empty", small) })
+  match r4 {
+    Ok(resp) => {
+      assert resp.status == 204
+      assert len(resp.body) == 0
+    }
+    Err(_) => assert false,
+  }
+}

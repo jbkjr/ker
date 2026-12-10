@@ -1,0 +1,16 @@
+[package]
+name = "ker_http"
+version = "0.1.0"
+edition = "2026"
+description = "Official Ker HTTP/1.1 & HTTPS companion package (Sans-I/O OpenSSL 3 TLS)"
+
+[native]
+c_sources = ["csrc/kh_tls.c"]
+headers = ["csrc/kh_tls.h"]
+
+[native.macos]
+homebrew = ["openssl@3"]
+libs = ["ssl", "crypto"]
+
+[native.linux]
+libs = ["ssl", "crypto"]

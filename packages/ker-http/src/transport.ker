@@ -1,0 +1,183 @@
+/// Swappable byte-stream transport effect for HTTP/1.1 and HTTPS.
+///
+/// Production code handles `Transport` with `ker_http::with_net` (which dials
+/// through Ker's capability-checked `Net` effect and drives the Sans-I/O
+/// OpenSSL 3 TLS memory BIOs). Unit tests handle `Transport` hermetically
+/// with `with_mock` on the reference evaluator.
+pub effect Transport {
+  dial(host: String, port: Int, tls: Bool, public_only: Bool, ca_pem: Bytes) -> Result[Int, String]
+  send(conn: Int, data: Bytes) -> Result[Unit, String]
+  recv(conn: Int, max: Int) -> Result[Bytes, String]
+  close(conn: Int) -> Unit
+}
+
+/// Recorded state of one connection dialed under `with_mock`.
+pub struct MockConn {
+  host: String,
+  port: Int,
+  tls: Bool,
+  public_only: Bool,
+  sent: Array[Int],
+  closed: Bool,
+}
+
+/// Scripted server behavior for one `dial` call under `with_mock`.
+pub struct MockReply { dial_error: Option[String], chunks: Array[Bytes] }
+
+/// Convenience constructor for a mock reply that succeeds on dial and delivers `chunks`.
+pub total fn mock_chunks(chunks: Array[Bytes]) -> MockReply {
+  MockReply { dial_error: None, chunks }
+}
+
+/// Convenience constructor for a single-chunk string mock reply.
+pub total fn mock_response(wire: String) -> MockReply {
+  MockReply { dial_error: None, chunks: [bytes::from_string(wire)] }
+}
+
+/// Convenience constructor for a mock reply that fails during `dial`.
+pub total fn mock_dial_error(msg: String) -> MockReply {
+  MockReply { dial_error: Some(msg), chunks: [] }
+}
+
+total fn append_bytes(dst0: Array[Int], data: Bytes) -> Array[Int] {
+  var dst = dst0
+  let src = bytes::to_array(data)
+  for i in range(0, len(src)) {
+    dst = push(dst, src[i])
+  }
+  dst
+}
+
+total fn take_mock_chunk(
+  chunks: Array[Bytes],
+  ci0: Int,
+  off0: Int,
+  max: Int,
+) -> (Bytes, Int, Int) {
+  if max <= 0 {
+    (bytes::from_string(""), ci0, off0)
+  } else {
+    var ci = ci0
+    var off = off0
+    var out = bytes::from_string("")
+    for _ in range(0, len(chunks) + 1) {
+      if 0 <= ci and ci < len(chunks) {
+        let cur = bytes::to_array(chunks[ci])
+        if off >= len(cur) {
+          ci += 1
+          off = 0
+        } else {
+          let rem = len(cur) - off
+          let take = if rem > max { max } else { rem }
+          var piece: Array[Int] = []
+          for k in range(0, take) {
+            let idx = off + k
+            if 0 <= idx and idx < len(cur) {
+              piece = push(piece, cur[idx])
+            }
+          }
+          out = match bytes::from_array(piece) {
+            Some(b) => b,
+            None => bytes::from_string(""),
+          }
+          off = off + take
+          if off >= len(cur) {
+            ci += 1
+            off = 0
+          }
+          break
+        }
+      } else {
+        break
+      }
+    }
+    (out, ci, off)
+  }
+}
+
+/// Pure hermetic `Transport` handler for unit tests on the reference evaluator.
+///
+/// Each `dial` consumes the next entry of `replies` in order and records the
+/// dialed target, bytes sent, and close state in the returned `Array[MockConn]`.
+pub fn with_mock(
+  replies: Array[MockReply],
+  body: () -> a ! {Transport | e},
+) -> (a, Array[MockConn]) ! e {
+  let init_conns: Array[MockConn] = []
+  let init_cursors: Array[(Int, Int, Int)] = []
+  handle body() state st = (init_conns, 0, init_cursors) {
+    return(x) => {
+      let (conns, _, _) = st
+      (x, conns)
+    }
+    dial(host, port, tls, public_only, _ca_pem) => {
+      let (conns0, next_idx, cursors0) = st
+      if next_idx >= len(replies) {
+        resume(Err("mock: unexpected dial #{next_idx} to {host}:{port}"))
+      } else {
+        let rep = replies[next_idx]
+        let rec = MockConn { host, port, tls, public_only, sent: [], closed: false }
+        let id = len(conns0)
+        let conns = push(conns0, rec)
+        let cursors = push(cursors0, (next_idx, 0, 0))
+        st = (conns, next_idx + 1, cursors)
+        match rep.dial_error {
+          Some(msg) => resume(Err(msg)),
+          None => resume(Ok(id)),
+        }
+      }
+    }
+    send(conn, data) => {
+      let (conns0, next_idx, cursors0) = st
+      if conn < 0 or conn >= len(conns0) {
+        resume(Err("mock: invalid connection handle"))
+      } else {
+        var conns = conns0
+        let c = conns[conn]
+        if c.closed {
+          resume(Err("mock: send on closed connection"))
+        } else {
+          conns[conn] = MockConn { ..c, sent: append_bytes(c.sent, data) }
+          st = (conns, next_idx, cursors0)
+          resume(Ok(()))
+        }
+      }
+    }
+    recv(conn, max) => {
+      let (conns0, next_idx, cursors0) = st
+      if conn < 0 or conn >= len(conns0) {
+        resume(Err("mock: invalid connection handle"))
+      } else {
+        let c = conns0[conn]
+        if c.closed {
+          resume(Err("mock: recv on closed connection"))
+        } else {
+          var cursors = cursors0
+          let (rep_idx, ci, off) = cursors[conn]
+          let (chunk, ci2, off2) = take_mock_chunk(replies[rep_idx].chunks, ci, off, max)
+          cursors[conn] = (rep_idx, ci2, off2)
+          st = (conns0, next_idx, cursors)
+          resume(Ok(chunk))
+        }
+      }
+    }
+    close(conn) => {
+      let (conns0, next_idx, cursors0) = st
+      if conn >= 0 and conn < len(conns0) {
+        var conns = conns0
+        let c = conns[conn]
+        conns[conn] = MockConn { ..c, closed: true }
+        st = (conns, next_idx, cursors0)
+      }
+      resume(())
+    }
+  }
+}
+
+/// Convert the recorded bytes sent on a `MockConn` to UTF-8 text if valid.
+pub total fn mock_sent_string(c: MockConn) -> Option[String] {
+  match bytes::from_array(c.sent) {
+    Some(b) => bytes::to_string(b),
+    None => None,
+  }
+}

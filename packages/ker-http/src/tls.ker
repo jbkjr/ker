@@ -1,0 +1,364 @@
+/// Sans-I/O OpenSSL 3 memory-BIO TLS bindings and `Net`-backed `Transport` handler.
+///
+/// The C shim (`csrc/kh_tls.c`) only reads and writes OpenSSL memory BIOs;
+/// every socket open, DNS resolution, SSRF check, and `ker.caps` `net_hosts`
+/// enforcement runs in Ker's `Net` layer via `net::dial`.
+use ker_http::transport::{Transport}
+
+pub extern "C" {
+  type Tls drop kh_tls_free
+  fn kh_tls_new(host: String, ca_pem: Bytes) -> Option[Tls] ! Foreign
+  fn kh_tls_feed_in(tls: Tls, wire: Bytes) -> I32 ! Foreign
+  fn kh_tls_take_out(tls: Tls, out buf: Bytes) -> I32 ! Foreign
+  fn kh_tls_handshake(tls: Tls) -> I32 ! Foreign
+  fn kh_tls_write_plain(tls: Tls, data: Bytes) -> Int ! Foreign
+  fn kh_tls_read_plain(tls: Tls, out buf: Bytes) -> I32 ! Foreign
+  fn kh_tls_shutdown(tls: Tls) -> I32 ! Foreign
+  fn kh_tls_last_error(tls: Tls, out buf: Bytes) -> I32 ! Foreign
+}
+
+fn slice_bytes_range(data: Bytes, start: Int, end: Int) -> Bytes {
+  if start <= 0 and end >= len(data) {
+    data
+  } else {
+    let raw = bytes::to_array(data)
+    let lo = if start < 0 { 0 } else { start }
+    let hi = if end > len(raw) { len(raw) } else { end }
+    var out: Array[Int] = []
+    for i in range(lo, hi) {
+      if 0 <= i and i < len(raw) {
+        out = push(out, raw[i])
+      }
+    }
+    match bytes::from_array(out) {
+      Some(b) => b,
+      None => bytes::from_string(""),
+    }
+  }
+}
+
+fn tls_error_text(tls: Tls) -> String ! {Foreign, Diverge} {
+  let (_, raw) = kh_tls_last_error(tls, 512)
+  match bytes::to_string(raw) {
+    Some(s) => if s == "" { "tls error: unknown failure" } else { s },
+    None => "tls error: non-UTF-8 OpenSSL error",
+  }
+}
+
+fn net_write_all(sock: Conn, data: Bytes) -> Result[Unit, String] ! {Net, Diverge} {
+  var off = 0
+  let total = len(data)
+  var err: Option[String] = None
+  while off < total {
+    let chunk = slice_bytes_range(data, off, total)
+    match net::write_bytes(sock, chunk) {
+      Err(e) => {
+        err = Some(io_error::message(e))
+        break
+      }
+      Ok(n) => {
+        if n <= 0 {
+          err = Some("socket write returned 0 bytes")
+          break
+        }
+        off += n
+      }
+    }
+  }
+  match err {
+    Some(m) => Err(m),
+    None => Ok(()),
+  }
+}
+
+fn tls_flush_out(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, Foreign, Diverge} {
+  var err: Option[String] = None
+  var done = false
+  while not done {
+    let (rc, wire) = kh_tls_take_out(tls, 16384)
+    if rc < 0 {
+      err = Some(tls_error_text(tls))
+      done = true
+    } else if rc == 0 or len(wire) == 0 {
+      done = true
+    } else {
+      match net_write_all(sock, wire) {
+        Err(m) => {
+          err = Some(m)
+          done = true
+        }
+        Ok(_) => (),
+      }
+    }
+  }
+  match err {
+    Some(m) => Err(m),
+    None => Ok(()),
+  }
+}
+
+fn tls_drive_handshake(sock: Conn, tls: Tls) -> Result[Unit, String] ! {Net, Foreign, Diverge} {
+  var steps = 0
+  var result: Option[Result[Unit, String]] = None
+  while result == None {
+    steps += 1
+    if steps > 512 {
+      result = Some(Err("tls error: handshake exceeded step limit"))
+    } else {
+      let rc = kh_tls_handshake(tls)
+      if rc < 0 {
+        let msg = tls_error_text(tls)
+        let _ = tls_flush_out(sock, tls)
+        result = Some(Err("tls error: {msg}"))
+      } else {
+        match tls_flush_out(sock, tls) {
+          Err(m) => {
+            result = Some(Err("tls error: {m}"))
+          }
+          Ok(_) => if rc == 1 {
+            result = Some(Ok(()))
+          } else {
+            match net::read_bytes(sock, 16384) {
+              Err(e) => {
+                result = Some(Err("tls error: handshake read failed: {io_error::message(e)}"))
+              }
+              Ok(wire) => if len(wire) == 0 {
+                result = Some(Err("tls error: unexpected EOF during handshake"))
+              } else {
+                let fr = kh_tls_feed_in(tls, wire)
+                if fr < 0 {
+                  result = Some(Err("tls error: {tls_error_text(tls)}"))
+                }
+              },
+            }
+          },
+        }
+      }
+    }
+  }
+  match result {
+    Some(r) => r,
+    None => Err("tls error: handshake terminated unexpectedly"),
+  }
+}
+
+fn tls_send_plain(
+  sock: Conn,
+  tls: Tls,
+  data: Bytes,
+) -> Result[Unit, String] ! {Net, Foreign, Diverge} {
+  var off = 0
+  let total = len(data)
+  var err: Option[String] = None
+  var stalled = 0
+  while off < total {
+    let end = if off + 16384 < total { off + 16384 } else { total }
+    let chunk = slice_bytes_range(data, off, end)
+    let n = kh_tls_write_plain(tls, chunk)
+    if n < 0 {
+      err = Some("tls error: {tls_error_text(tls)}")
+      break
+    }
+    match tls_flush_out(sock, tls) {
+      Err(m) => {
+        err = Some("tls error: {m}")
+        break
+      }
+      Ok(_) => (),
+    }
+    if n > 0 {
+      off += n
+      stalled = 0
+    } else {
+      stalled += 1
+      if stalled > 256 {
+        err = Some("tls error: write stalled")
+        break
+      }
+      match net::read_bytes(sock, 16384) {
+        Err(e) => {
+          err = Some("tls error: {io_error::message(e)}")
+          break
+        }
+        Ok(wire) => if len(wire) == 0 {
+          err = Some("tls error: unexpected EOF during write")
+          break
+        } else {
+          let fr = kh_tls_feed_in(tls, wire)
+          if fr < 0 {
+            err = Some("tls error: {tls_error_text(tls)}")
+            break
+          }
+        },
+      }
+    }
+  }
+  match err {
+    Some(m) => Err(m),
+    None => Ok(()),
+  }
+}
+
+fn tls_recv_plain(
+  sock: Conn,
+  tls: Tls,
+  max: Int,
+) -> Result[Bytes, String] ! {Net, Foreign, Diverge} {
+  if max <= 0 {
+    Ok(bytes::from_string(""))
+  } else {
+    let cap = if max > 65536 { 65536 } else { max }
+    var result: Option[Result[Bytes, String]] = None
+    var steps = 0
+    while result == None {
+      steps += 1
+      if steps > 1024 {
+        result = Some(Err("tls error: read exceeded step limit"))
+      } else {
+        let (rc, plain) = kh_tls_read_plain(tls, cap)
+        if rc == 1 {
+          let _ = tls_flush_out(sock, tls)
+          result = Some(Ok(plain))
+        } else if rc == 2 {
+          result = Some(Ok(bytes::from_string("")))
+        } else if rc < 0 {
+          result = Some(Err("tls error: {tls_error_text(tls)}"))
+        } else {
+          match tls_flush_out(sock, tls) {
+            Err(m) => {
+              result = Some(Err("tls error: {m}"))
+            }
+            Ok(_) => match net::read_bytes(sock, 16384) {
+              Err(e) => {
+                result = Some(Err("tls error: {io_error::message(e)}"))
+              }
+              Ok(wire) => if len(wire) == 0 {
+                result = Some(Err("tls error: unexpected EOF without close_notify"))
+              } else {
+                let fr = kh_tls_feed_in(tls, wire)
+                if fr < 0 {
+                  result = Some(Err("tls error: {tls_error_text(tls)}"))
+                }
+              },
+            },
+          }
+        }
+      }
+    }
+    match result {
+      Some(r) => r,
+      None => Err("tls error: read terminated unexpectedly"),
+    }
+  }
+}
+
+fn tls_close_conn(sock: Conn, tls: Tls) ! {Net, Foreign, Diverge} {
+  let _ = kh_tls_shutdown(tls)
+  let _ = tls_flush_out(sock, tls)
+  ffi::close(tls)
+  net::close(sock)
+}
+
+struct NetConn { sock: Conn, tls: Option[Tls], closed: Bool }
+
+fn close_all_conns(conns: Array[NetConn]) ! {Net, Foreign, Diverge} {
+  for c in conns {
+    if not c.closed {
+      match c.tls {
+        Some(t) => tls_close_conn(c.sock, t),
+        None => net::close(c.sock),
+      }
+    }
+  }
+}
+
+/// Handle `Transport` over Ker's capability-checked `Net` effect and Sans-I/O
+/// OpenSSL 3 TLS.
+///
+/// Always dials strictly through `net::dial(host, port, public_only)` and
+/// passes the original URL `host` to OpenSSL for SNI and SAN verification.
+pub fn with_net(
+  body: () -> a ! {Transport | e},
+) -> a ! {Net, Foreign, Diverge | e} where OneShot[e] {
+  let init: Array[NetConn] = []
+  handle body() state conns = init {
+    dial(host, port, use_tls, public_only, ca_pem) => {
+      match net::dial(host, port, public_only) {
+        Err(e) => resume(Err(io_error::message(e))),
+        Ok(sock) => if not use_tls {
+          let id = len(conns)
+          conns = push(conns, NetConn { sock, tls: None, closed: false })
+          resume(Ok(id))
+        } else {
+          match kh_tls_new(host, ca_pem) {
+            None => {
+              net::close(sock)
+              resume(Err("tls error: failed to initialize TLS context (invalid host or CA PEM)"))
+            }
+            Some(t) => match tls_drive_handshake(sock, t) {
+              Err(msg) => {
+                ffi::close(t)
+                net::close(sock)
+                resume(Err(msg))
+              }
+              Ok(_) => {
+                let id = len(conns)
+                conns = push(conns, NetConn { sock, tls: Some(t), closed: false })
+                resume(Ok(id))
+              }
+            },
+          }
+        },
+      }
+    }
+    send(conn_id, data) => {
+      if conn_id < 0 or conn_id >= len(conns) {
+        resume(Err("invalid connection handle"))
+      } else {
+        let c = conns[conn_id]
+        if c.closed {
+          resume(Err("send on closed connection"))
+        } else {
+          match c.tls {
+            Some(t) => resume(tls_send_plain(c.sock, t, data)),
+            None => resume(net_write_all(c.sock, data)),
+          }
+        }
+      }
+    }
+    recv(conn_id, max) => {
+      if conn_id < 0 or conn_id >= len(conns) {
+        resume(Err("invalid connection handle"))
+      } else {
+        let c = conns[conn_id]
+        if c.closed {
+          resume(Err("recv on closed connection"))
+        } else {
+          match c.tls {
+            Some(t) => resume(tls_recv_plain(c.sock, t, max)),
+            None => match net::read_bytes(c.sock, max) {
+              Ok(b) => resume(Ok(b)),
+              Err(e) => resume(Err(io_error::message(e))),
+            },
+          }
+        }
+      }
+    }
+    close(conn_id) => {
+      if conn_id >= 0 and conn_id < len(conns) {
+        let c = conns[conn_id]
+        if not c.closed {
+          match c.tls {
+            Some(t) => tls_close_conn(c.sock, t),
+            None => net::close(c.sock),
+          }
+          var next = conns
+          next[conn_id] = NetConn { sock: c.sock, tls: None, closed: true }
+          conns = next
+        }
+      }
+      resume(())
+    }
+    finally => close_all_conns(conns),
+  }
+}

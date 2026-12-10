@@ -1,0 +1,202 @@
+/// Simple hardened HTTP/1.1 loopback server helper over Ker's `Net` effect.
+use ker_http::h1::{Response, ServerRequest, HttpError, ProtocolError, LimitExceeded, TransportError, FixedLength, Chunked, max_header_bytes, default_max_body, find_header_end, parse_request_head, decode_chunked_stream, serialize_response}
+
+total fn append_chunk(dst0: Array[Int], chunk: Bytes) -> Array[Int] {
+  var dst = dst0
+  let bs = bytes::to_array(chunk)
+  for i in range(0, len(bs)) {
+    dst = push(dst, bs[i])
+  }
+  dst
+}
+
+total fn slice_arr(bs: Array[Int], start: Int, end: Int) -> Array[Int] {
+  var out: Array[Int] = []
+  let lo = if start < 0 { 0 } else { start }
+  let hi = if end > len(bs) { len(bs) } else { end }
+  for i in range(lo, hi) {
+    if 0 <= i and i < len(bs) {
+      out = push(out, bs[i])
+    }
+  }
+  out
+}
+
+total fn arr_to_bytes(xs: Array[Int]) -> Bytes {
+  match bytes::from_array(xs) {
+    Some(b) => b,
+    None => bytes::from_string(""),
+  }
+}
+
+fn slice_bytes(data: Bytes, start: Int, end: Int) -> Bytes {
+  if start <= 0 and end >= len(data) {
+    data
+  } else {
+    arr_to_bytes(slice_arr(bytes::to_array(data), start, end))
+  }
+}
+
+fn write_all(conn: Conn, data: Bytes) -> Result[Unit, HttpError] ! {Net, Diverge} {
+  var off = 0
+  let total = len(data)
+  var err: Option[HttpError] = None
+  while off < total {
+    let chunk = slice_bytes(data, off, total)
+    match net::write_bytes(conn, chunk) {
+      Err(e) => {
+        err = Some(TransportError(io_error::message(e)))
+        break
+      }
+      Ok(n) => if n <= 0 {
+        err = Some(TransportError("server write returned 0 bytes"))
+        break
+      } else {
+        off += n
+      },
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => Ok(()),
+  }
+}
+
+fn read_server_request(
+  conn: Conn,
+  max_body: Int,
+) -> Result[ServerRequest, HttpError] ! {Net, Diverge} {
+  var raw: Array[Int] = []
+  var hdr_end = -1
+  var hdr_err: Option[HttpError] = None
+  while hdr_end < 0 and hdr_err == None {
+    match net::read_bytes(conn, 16384) {
+      Err(e) => {
+        hdr_err = Some(TransportError(io_error::message(e)))
+      }
+      Ok(chunk) => if len(chunk) == 0 {
+        hdr_err = Some(ProtocolError("unexpected EOF while reading HTTP request headers"))
+      } else {
+        raw = append_chunk(raw, chunk)
+        match find_header_end(raw, max_header_bytes()) {
+          Err(e) => {
+            hdr_err = Some(e)
+          }
+          Ok(Some(pos)) => {
+            hdr_end = pos
+          }
+          Ok(None) => (),
+        }
+      },
+    }
+  }
+  match hdr_err {
+    Some(e) => Err(e),
+    None => match parse_request_head(raw, hdr_end, max_body) {
+      Err(e) => Err(e),
+      Ok(head) => {
+        var body_buf = slice_arr(raw, hdr_end, len(raw))
+        match head.framing {
+          FixedLength(cl) => {
+            var err: Option[HttpError] = None
+            while len(body_buf) < cl and err == None {
+              let rem = cl - len(body_buf)
+              let ask = if rem > 16384 { 16384 } else { rem }
+              match net::read_bytes(conn, ask) {
+                Err(e) => {
+                  err = Some(TransportError(io_error::message(e)))
+                }
+                Ok(chunk) => if len(chunk) == 0 {
+                  err = Some(ProtocolError("truncated HTTP request body"))
+                } else {
+                  body_buf = append_chunk(body_buf, chunk)
+                },
+              }
+            }
+            match err {
+              Some(e) => Err(e),
+              None => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: arr_to_bytes(slice_arr(body_buf, 0, cl)) }),
+            }
+          }
+          Chunked => {
+            var done: Option[Result[ServerRequest, HttpError]] = None
+            while done == None {
+              match decode_chunked_stream(body_buf, max_body) {
+                Err(e) => {
+                  done = Some(Err(e))
+                }
+                Ok(Some((body, _))) => {
+                  done = Some(Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body }))
+                }
+                Ok(None) => if len(body_buf) > max_body + 65536 {
+                  done = Some(Err(LimitExceeded("chunked request exceeded safety cap")))
+                } else {
+                  match net::read_bytes(conn, 16384) {
+                    Err(e) => {
+                      done = Some(Err(TransportError(io_error::message(e))))
+                    }
+                    Ok(chunk) => if len(chunk) == 0 {
+                      done = Some(Err(ProtocolError("truncated chunked request body")))
+                    } else {
+                      body_buf = append_chunk(body_buf, chunk)
+                    },
+                  }
+                },
+              }
+            }
+            match done {
+              Some(r) => r,
+              None => Err(ProtocolError("chunked request read failed")),
+            }
+          }
+          _ => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: bytes::from_string("") }),
+        }
+      }
+    },
+  }
+}
+
+/// Accept one HTTP/1.1 connection on `listener`, parse the request, invoke
+/// `handler`, serialize and write the response, and close the connection.
+pub fn serve_once(
+  listener: Listener,
+  handler: (ServerRequest) -> Response ! e,
+) -> Result[Unit, HttpError] ! {Net, Diverge | e} {
+  match net::accept(listener) {
+    Err(e) => Err(TransportError(io_error::message(e))),
+    Ok(conn) => {
+      let res = match read_server_request(conn, default_max_body()) {
+        Err(e) => Err(e),
+        Ok(req) => {
+          let resp = handler(req)
+          match serialize_response(resp.status, resp.reason, resp.headers, resp.body) {
+            Err(e) => Err(e),
+            Ok(wire) => write_all(conn, wire),
+          }
+        }
+      }
+      net::close(conn)
+      res
+    }
+  }
+}
+
+/// Accept one HTTP/1.1 connection on `listener`, parse the request, invoke
+/// `handler` to produce raw wire bytes (e.g. a chunked response), write them,
+/// and close the connection.
+pub fn serve_raw_once(
+  listener: Listener,
+  handler: (ServerRequest) -> Bytes ! e,
+) -> Result[Unit, HttpError] ! {Net, Diverge | e} {
+  match net::accept(listener) {
+    Err(e) => Err(TransportError(io_error::message(e))),
+    Ok(conn) => {
+      let res = match read_server_request(conn, default_max_body()) {
+        Err(e) => Err(e),
+        Ok(req) => write_all(conn, handler(req)),
+      }
+      net::close(conn)
+      res
+    }
+  }
+}

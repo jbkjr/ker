@@ -1,0 +1,16 @@
+/// Official `ker_http` companion package: Sans-I/O OpenSSL 3 TLS + hardened
+/// pure-Ker HTTP/1.1 client and loopback server.
+///
+/// Consumers grant `ker_http` its capabilities and host allowlist in `ker.caps`:
+/// ```toml
+/// [grant.ker_http]
+/// digest = "sha256:..."
+/// caps = ["Net", "NativeFFI", "Foreign"]
+/// net_hosts = ["api.example.com"]
+/// ```
+pub use ker_http::url::{Url, parse_url, resolve_redirect, same_origin, host_header}
+pub use ker_http::h1::{Header, Request, Response, ServerRequest, BodyFraming, NoBody, FixedLength, Chunked, CloseDelimited, ResponseHead, RequestHead, HttpError, InvalidUrl, InvalidRequest, SmugglingError, ProtocolError, LimitExceeded, RedirectError, TransportError, TlsError, ascii_lower, header_get, max_header_bytes, max_header_count, default_max_body, serialize_request, serialize_response, serialize_chunked_response, find_header_end, parse_response_head, parse_request_head, parse_response, parse_request, decode_chunked_stream, decode_chunked}
+pub use ker_http::transport::{Transport, MockConn, MockReply, mock_chunks, mock_response, mock_dial_error, with_mock, mock_sent_string}
+pub use ker_http::tls::{with_net}
+pub use ker_http::client::{ClientConfig, default_config, request, get, get_with_headers, post}
+pub use ker_http::server::{serve_once, serve_raw_once}

@@ -4993,14 +4993,15 @@ impl<'p> Lx<'p> {
             let _ = (bt, eq_only);
             return Ok(self.rt(RtOp::Tensor(lir::TRt::Cmp), it, vec![x, y], sp));
         }
-        let simple = !matches!(self.class(t), Class::Pod | Class::Ref | Class::Val) || *t == IrType::String;
+        let simple = !matches!(self.class(t), Class::Pod | Class::Ref | Class::Val) || *t == IrType::String || *t == IrType::Bytes;
         if !simple {
             let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
             return self.call_helper(sc, if eq_only { Helper::Eq } else { Helper::Cmp }, t, vec![x, y]);
         }
-        if *t == IrType::String {
+        if *t == IrType::String || *t == IrType::Bytes {
             let (x, y) = (self.var(a, mt, sp), self.var(b, mt, sp));
-            let r = self.rt(RtOp::StrCmp, it, vec![x, y], sp);
+            let op = if *t == IrType::Bytes { RtOp::BytesCmp } else { RtOp::StrCmp };
+            let r = self.rt(op, it, vec![x, y], sp);
             let mut lets = Vec::new();
             let (rl, _) = self.tmp(&mut lets, r);
             let rv = self.var(rl, it, sp);

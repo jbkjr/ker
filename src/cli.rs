@@ -791,8 +791,27 @@ fn sorted_user_defs(c: &Checked) -> Vec<&crate::resolve::DefInfo> {
     defs
 }
 
-fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let Some(path) = opts.file(0) else { return usage(err) };
+fn collect_ker_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for p in entries {
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "target" && !name.starts_with('.') {
+                collect_ker_files(&p, out)?;
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("ker") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn fmt_one_file(path: &str, check: bool, write: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -802,14 +821,14 @@ fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     match crate::fmt::format_source(&text) {
         Ok(formatted) => {
-            if opts.has("--check") {
+            if check {
                 if formatted == text {
                     0
                 } else {
                     let _ = writeln!(err, "{} is not formatted", path);
                     1
                 }
-            } else if opts.has("--write") {
+            } else if write {
                 if formatted != text {
                     if let Err(e) = std::fs::write(path, &formatted) {
                         let _ = writeln!(err, "error: cannot write {}: {}", path, e);
@@ -831,6 +850,32 @@ fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             1
         }
     }
+}
+
+fn cmd_fmt(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(path) = opts.file(0) else { return usage(err) };
+    let check = opts.has("--check");
+    let write = opts.has("--write");
+    if Path::new(path).is_dir() {
+        if !check && !write {
+            let _ = writeln!(err, "error: `ker fmt` on a directory requires `--check` or `--write`");
+            return 2;
+        }
+        let mut files = Vec::new();
+        if let Err(e) = collect_ker_files(Path::new(path), &mut files) {
+            let _ = writeln!(err, "error: cannot read directory {}: {}", path, e);
+            return 2;
+        }
+        let mut status = 0;
+        for f in files {
+            let rc = fmt_one_file(&f.display().to_string(), check, write, out, err);
+            if rc != 0 {
+                status = if status == 2 || rc == 2 { 2 } else { 1 };
+            }
+        }
+        return status;
+    }
+    fmt_one_file(path, check, write, out, err)
 }
 
 // ---------------------------------------------------------------------------

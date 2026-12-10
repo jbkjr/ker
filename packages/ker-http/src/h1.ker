@@ -1,0 +1,1250 @@
+/// Hardened pure-Ker HTTP/1.1 codec over `Bytes` (total functions).
+///
+/// Enforces strict RFC 9110 / 9112 parsing and smuggling defenses:
+/// - Rejects CR/LF/NUL/control bytes (`< 0x21`) in request method and target.
+/// - Caller cannot set or override framing headers (`Host`, `Content-Length`,
+///   `Transfer-Encoding`, `Connection`).
+/// - Rejects `Transfer-Encoding` combined with `Content-Length`, duplicate or
+///   non-digit or overflowing `Content-Length` (parsed via `Checked[Int]`),
+///   unknown `Transfer-Encoding` values, obs-fold, bare LF/CR, and whitespace
+///   before `:`.
+/// - Enforces hard limits before allocation: 64 KiB header block, 100 header
+///   fields, and configurable `max_body` (default 16 MiB).
+pub struct Header { name: String, value: String }
+
+pub struct Request {
+  method: String,
+  url: String,
+  headers: Array[Header],
+  body: Bytes,
+}
+
+pub struct Response {
+  status: Int,
+  reason: String,
+  headers: Array[Header],
+  body: Bytes,
+}
+
+pub struct ServerRequest {
+  method: String,
+  target: String,
+  headers: Array[Header],
+  body: Bytes,
+}
+
+pub type BodyFraming = NoBody | FixedLength(Int) | Chunked | CloseDelimited
+
+pub struct ResponseHead {
+  status: Int,
+  reason: String,
+  headers: Array[Header],
+  framing: BodyFraming,
+}
+
+pub struct RequestHead {
+  method: String,
+  target: String,
+  headers: Array[Header],
+  framing: BodyFraming,
+}
+
+pub type HttpError =
+  | InvalidUrl(String)
+  | InvalidRequest(String)
+  | SmugglingError(String)
+  | ProtocolError(String)
+  | LimitExceeded(String)
+  | RedirectError(String)
+  | TransportError(String)
+  | TlsError(String)
+
+pub total fn max_header_bytes() -> Int {
+  65536
+}
+
+pub total fn max_header_count() -> Int {
+  100
+}
+
+pub total fn default_max_body() -> Int {
+  16777216
+}
+
+total fn byte_at(bs: Array[Int], i: Int) -> Int {
+  if 0 <= i and i < len(bs) { bs[i] } else { -1 }
+}
+
+total fn ascii_lower_byte(b: Int) -> Int {
+  if b >= 65 and b <= 90 { b + 32 } else { b }
+}
+
+/// ASCII-lowercase a string.
+pub total fn ascii_lower(s: String) -> String {
+  let bs = bytes::to_array(bytes::from_string(s))
+  var out: Array[Int] = []
+  for i in range(0, len(bs)) {
+    out = push(out, ascii_lower_byte(bs[i]))
+  }
+  match bytes::from_array(out) {
+    Some(b) => match bytes::to_string(b) {
+      Some(res) => res,
+      None => s,
+    },
+    None => s,
+  }
+}
+
+/// RFC 9110 `tchar`: token characters allowed in HTTP methods and header names.
+total fn is_tchar(b: Int) -> Bool {
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 33 or b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 45 or b == 46 or b == 94 or b == 95 or b == 96 or b == 124 or b == 126
+}
+
+total fn is_valid_token_bytes(bs: Array[Int]) -> Bool {
+  if len(bs) == 0 {
+    false
+  } else {
+    var ok = true
+    for i in range(0, len(bs)) {
+      if not is_tchar(bs[i]) {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+total fn is_valid_target_bytes(bs: Array[Int]) -> Bool {
+  if len(bs) == 0 or byte_at(bs, 0) != 47 {
+    false
+  } else {
+    var ok = true
+    for i in range(0, len(bs)) {
+      let b = bs[i]
+      if b < 33 or b > 126 {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+total fn is_valid_header_val_bytes(bs: Array[Int]) -> Bool {
+  var ok = true
+  for i in range(0, len(bs)) {
+    let b = bs[i]
+    if b == 0 or b == 10 or b == 13 or b == 127 or (b < 32 and b != 9) {
+      ok = false
+      break
+    }
+  }
+  ok
+}
+
+total fn is_valid_host_val_bytes(bs: Array[Int]) -> Bool {
+  if len(bs) == 0 {
+    false
+  } else {
+    var ok = true
+    for i in range(0, len(bs)) {
+      let b = bs[i]
+      if b < 33 or b > 126 {
+        ok = false
+        break
+      }
+    }
+    ok
+  }
+}
+
+total fn is_owned_framing_header(name_lower: String) -> Bool {
+  name_lower == "host" or name_lower == "content-length" or name_lower == "transfer-encoding" or name_lower == "connection"
+}
+
+total fn slice_arr(bs: Array[Int], start: Int, end: Int) -> Array[Int] {
+  var out: Array[Int] = []
+  let lo = if start < 0 { 0 } else { start }
+  let hi = if end > len(bs) { len(bs) } else { end }
+  for i in range(lo, hi) {
+    if 0 <= i and i < len(bs) {
+      out = push(out, bs[i])
+    }
+  }
+  out
+}
+
+total fn arr_to_bytes(xs: Array[Int]) -> Bytes {
+  match bytes::from_array(xs) {
+    Some(b) => b,
+    None => bytes::from_string(""),
+  }
+}
+
+total fn arr_to_string(xs: Array[Int]) -> Option[String] {
+  match bytes::from_array(xs) {
+    Some(b) => bytes::to_string(b),
+    None => None,
+  }
+}
+
+total fn push_str_bytes(dst0: Array[Int], s: String) -> Array[Int] {
+  var dst = dst0
+  let src = bytes::to_array(bytes::from_string(s))
+  for i in range(0, len(src)) {
+    dst = push(dst, src[i])
+  }
+  dst
+}
+
+total fn push_all_bytes(dst0: Array[Int], src: Array[Int]) -> Array[Int] {
+  var dst = dst0
+  for i in range(0, len(src)) {
+    dst = push(dst, src[i])
+  }
+  dst
+}
+
+/// Look up the first header matching `name` (ASCII case-insensitive).
+pub total fn header_get(headers: Array[Header], name: String) -> Option[String] {
+  let target = ascii_lower(name)
+  var found: Option[String] = None
+  for h in headers {
+    if ascii_lower(h.name) == target {
+      found = Some(h.value)
+      break
+    }
+  }
+  found
+}
+
+/// Strictly parse an unsigned decimal integer using `Checked[Int]` (never traps).
+pub total fn parse_decimal_checked(bs: Array[Int], start: Int, end: Int) -> Option[Int] {
+  if start >= end {
+    None
+  } else {
+    var acc = 0
+    var ok = true
+    for i in range(start, end) {
+      let b = byte_at(bs, i)
+      if b < 48 or b > 57 {
+        ok = false
+        break
+      }
+      match checked_mul(acc, 10) {
+        None => {
+          ok = false
+          break
+        }
+        Some(p) => match checked_add(p, b - 48) {
+          None => {
+            ok = false
+            break
+          }
+          Some(n) => {
+            acc = n
+          }
+        },
+      }
+    }
+    if ok { Some(acc) } else { None }
+  }
+}
+
+total fn hex_digit_val(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    b - 48
+  } else if b >= 65 and b <= 70 {
+    b - 55
+  } else if b >= 97 and b <= 102 {
+    b - 87
+  } else {
+    -1
+  }
+}
+
+/// Strictly parse an unsigned hexadecimal integer using `Checked[Int]` (never traps).
+total fn parse_hex_checked(bs: Array[Int], start: Int, end: Int) -> Option[Int] {
+  if start >= end {
+    None
+  } else {
+    var acc = 0
+    var ok = true
+    for i in range(start, end) {
+      let d = hex_digit_val(byte_at(bs, i))
+      if d < 0 {
+        ok = false
+        break
+      }
+      match checked_mul(acc, 16) {
+        None => {
+          ok = false
+          break
+        }
+        Some(p) => match checked_add(p, d) {
+          None => {
+            ok = false
+            break
+          }
+          Some(n) => {
+            acc = n
+          }
+        },
+      }
+    }
+    if ok { Some(acc) } else { None }
+  }
+}
+
+total fn format_hex_lower(n0: Int) -> String {
+  if n0 <= 0 {
+    "0"
+  } else {
+    let digits = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    var rev: Array[Int] = []
+    var n = n0
+    for _ in range(0, 16) {
+      if n <= 0 { break }
+      let r = int::rem(n, 16)
+      if 0 <= r and r < len(digits) {
+        rev = push(rev, digits[r])
+      }
+      n = int::quot(n, 16)
+    }
+    var out: Array[Int] = []
+    for k in range(0, len(rev)) {
+      let idx = len(rev) - 1 - k
+      if 0 <= idx and idx < len(rev) {
+        out = push(out, rev[idx])
+      }
+    }
+    match arr_to_string(out) {
+      Some(s) => s,
+      None => "0",
+    }
+  }
+}
+
+/// Validate and serialize an HTTP/1.1 request to wire bytes.
+///
+/// The client owns `Host`, `Content-Length`, `Transfer-Encoding`, and
+/// `Connection`; caller attempts to inject or override them are rejected.
+pub total fn serialize_request(
+  method: String,
+  target: String,
+  host_hdr: String,
+  headers: Array[Header],
+  body: Bytes,
+) -> Result[Bytes, HttpError] {
+  let m_bytes = bytes::to_array(bytes::from_string(method))
+  let t_bytes = bytes::to_array(bytes::from_string(target))
+  let h_bytes = bytes::to_array(bytes::from_string(host_hdr))
+  if not is_valid_token_bytes(m_bytes) {
+    Err(InvalidRequest("invalid HTTP method `{method}`"))
+  } else if not is_valid_target_bytes(t_bytes) {
+    Err(InvalidRequest("invalid HTTP request target"))
+  } else if not is_valid_host_val_bytes(h_bytes) {
+    Err(InvalidRequest("invalid Host header value"))
+  } else if len(headers) > max_header_count() {
+    Err(LimitExceeded("too many request headers"))
+  } else {
+    var hdr_err: Option[HttpError] = None
+    for h in headers {
+      let nb = bytes::to_array(bytes::from_string(h.name))
+      let vb = bytes::to_array(bytes::from_string(h.value))
+      if not is_valid_token_bytes(nb) {
+        hdr_err = Some(InvalidRequest("invalid header name `{h.name}`"))
+        break
+      }
+      let low = ascii_lower(h.name)
+      if is_owned_framing_header(low) {
+        hdr_err = Some(InvalidRequest("caller may not set client-owned header `{h.name}`"))
+        break
+      }
+      if not is_valid_header_val_bytes(vb) {
+        hdr_err = Some(InvalidRequest("invalid control character in header `{h.name}`"))
+        break
+      }
+    }
+    match hdr_err {
+      Some(e) => Err(e),
+      None => {
+        var out: Array[Int] = []
+        out = push_str_bytes(out, "{method} {target} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n")
+        let body_len = len(body)
+        if body_len > 0 or method == "POST" or method == "PUT" or method == "PATCH" {
+          out = push_str_bytes(out, "Content-Length: {body_len}\r\n")
+        }
+        for h in headers {
+          out = push_str_bytes(out, "{h.name}: {h.value}\r\n")
+        }
+        out = push_str_bytes(out, "\r\n")
+        if len(out) > max_header_bytes() {
+          Err(LimitExceeded("serialized request headers exceed 64 KiB"))
+        } else {
+          out = push_all_bytes(out, bytes::to_array(body))
+          Ok(arr_to_bytes(out))
+        }
+      }
+    }
+  }
+}
+
+/// Scan `raw` for the `\r\n\r\n` header terminator within `limit` bytes.
+///
+/// Rejects NUL, bare LF, and bare CR immediately, and enforces `limit` before
+/// the caller allocates unbounded header storage.
+pub total fn find_header_end(raw: Array[Int], limit: Int) -> Result[Option[Int], HttpError] {
+  let scan_end = if len(raw) < limit { len(raw) } else { limit }
+  var found = -1
+  var err: Option[HttpError] = None
+  for i in range(0, scan_end) {
+    let b = byte_at(raw, i)
+    if b == 0 {
+      err = Some(ProtocolError("NUL byte in HTTP headers"))
+      break
+    }
+    if b == 10 {
+      if i == 0 or byte_at(raw, i - 1) != 13 {
+        err = Some(ProtocolError("bare LF in HTTP headers"))
+        break
+      }
+      if i >= 3 and byte_at(raw, i - 3) == 13 and byte_at(raw, i - 2) == 10 {
+        found = i + 1
+        break
+      }
+    }
+    if b == 13 {
+      if i + 1 < len(raw) and byte_at(raw, i + 1) != 10 {
+        err = Some(ProtocolError("bare CR in HTTP headers"))
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => if found >= 0 {
+      Ok(Some(found))
+    } else if len(raw) >= limit {
+      Err(LimitExceeded("HTTP header block exceeds {limit} bytes"))
+    } else {
+      Ok(None)
+    },
+  }
+}
+
+total fn trim_ows(bs: Array[Int], start: Int, end: Int) -> (Int, Int) {
+  var lo = start
+  for i in range(start, end) {
+    let b = byte_at(bs, i)
+    if b == 32 or b == 9 {
+      lo = i + 1
+    } else {
+      break
+    }
+  }
+  var hi = end
+  for k in range(lo, end) {
+    let idx = end - 1 - (k - lo)
+    let b = byte_at(bs, idx)
+    if b == 32 or b == 9 {
+      hi = idx
+    } else {
+      break
+    }
+  }
+  (lo, hi)
+}
+
+total fn parse_header_lines(
+  raw: Array[Int],
+  start: Int,
+  end: Int,
+) -> Result[Array[Header], HttpError] {
+  var headers: Array[Header] = []
+  var pos = start
+  var err: Option[HttpError] = None
+  for _ in range(0, end - start + 1) {
+    if pos >= end { break }
+    var line_end = end
+    for i in range(pos, end) {
+      if i + 1 < end and byte_at(raw, i) == 13 and byte_at(raw, i + 1) == 10 {
+        line_end = i
+        break
+      }
+    }
+    if line_end == pos {
+      pos = line_end + 2
+      break
+    }
+    if len(headers) >= max_header_count() {
+      err = Some(LimitExceeded("HTTP header count exceeds 100"))
+      break
+    }
+    let first = byte_at(raw, pos)
+    if first == 32 or first == 9 {
+      err = Some(ProtocolError("obsolete line folding (obs-fold) is forbidden"))
+      break
+    }
+    var colon = -1
+    for i in range(pos, line_end) {
+      if byte_at(raw, i) == 58 {
+        colon = i
+        break
+      }
+    }
+    if colon < 0 {
+      err = Some(ProtocolError("malformed HTTP header: missing colon"))
+      break
+    }
+    if colon == pos {
+      err = Some(ProtocolError("empty HTTP header name"))
+      break
+    }
+    let before_colon = byte_at(raw, colon - 1)
+    if before_colon == 32 or before_colon == 9 {
+      err = Some(ProtocolError("whitespace before colon in HTTP header name"))
+      break
+    }
+    let name_bytes = slice_arr(raw, pos, colon)
+    if not is_valid_token_bytes(name_bytes) {
+      err = Some(ProtocolError("invalid character in HTTP header name"))
+      break
+    }
+    let (vlo, vhi) = trim_ows(raw, colon + 1, line_end)
+    let val_bytes = slice_arr(raw, vlo, vhi)
+    if not is_valid_header_val_bytes(val_bytes) {
+      err = Some(ProtocolError("forbidden control character in HTTP header value"))
+      break
+    }
+    match (arr_to_string(name_bytes), arr_to_string(val_bytes)) {
+      (Some(n), Some(v)) => {
+        headers = push(headers, Header { name: n, value: v })
+      }
+      _ => {
+        err = Some(ProtocolError("invalid UTF-8 in HTTP header"))
+        break
+      }
+    }
+    pos = line_end + 2
+  }
+  match err {
+    Some(e) => Err(e),
+    None => Ok(headers),
+  }
+}
+
+total fn analyze_framing(
+  headers: Array[Header],
+  max_body: Int,
+  is_response: Bool,
+  status: Int,
+  req_method: String,
+) -> Result[BodyFraming, HttpError] {
+  let cap = if max_body < 0 { 0 } else { max_body }
+  var has_te = false
+  var cl_count = 0
+  var cl_val = 0
+  var err: Option[HttpError] = None
+  for h in headers {
+    let low = ascii_lower(h.name)
+    if low == "transfer-encoding" {
+      if has_te {
+        err = Some(SmugglingError("duplicate Transfer-Encoding header"))
+        break
+      }
+      has_te = true
+      let te_low = ascii_lower(h.value)
+      if te_low != "chunked" {
+        err = Some(SmugglingError("unsupported Transfer-Encoding `{h.value}` (only `chunked` is accepted)"))
+        break
+      }
+    } else if low == "content-length" {
+      cl_count += 1
+      if cl_count > 1 {
+        err = Some(SmugglingError("duplicate Content-Length header"))
+        break
+      }
+      let vb = bytes::to_array(bytes::from_string(h.value))
+      match parse_decimal_checked(vb, 0, len(vb)) {
+        None => {
+          err = Some(ProtocolError("invalid or overflowing Content-Length `{h.value}`"))
+          break
+        }
+        Some(n) => {
+          if n > cap {
+            err = Some(LimitExceeded("Content-Length {n} exceeds max_body {cap}"))
+            break
+          }
+          cl_val = n
+        }
+      }
+    }
+  }
+  match err {
+    Some(e) => Err(e),
+    None => if has_te and cl_count > 0 {
+      Err(SmugglingError("both Transfer-Encoding and Content-Length present"))
+    } else if is_response {
+      if (status >= 100 and status < 200) or status == 204 or status == 304 or req_method == "HEAD" {
+        Ok(NoBody)
+      } else if has_te {
+        Ok(Chunked)
+      } else if cl_count == 1 {
+        Ok(FixedLength(cl_val))
+      } else {
+        Ok(CloseDelimited)
+      }
+    } else if has_te {
+      Ok(Chunked)
+    } else if cl_count == 1 {
+      Ok(FixedLength(cl_val))
+    } else {
+      Ok(FixedLength(0))
+    },
+  }
+}
+
+/// Parse an HTTP/1.1 response head (`raw[0..hdr_end]`, ending with `\r\n\r\n`).
+pub total fn parse_response_head(
+  raw: Array[Int],
+  hdr_end: Int,
+  req_method: String,
+  max_body: Int,
+) -> Result[ResponseHead, HttpError] {
+  if hdr_end < 4 or hdr_end > len(raw) or hdr_end > max_header_bytes() {
+    Err(ProtocolError("invalid HTTP response header span"))
+  } else {
+    var first_crlf = -1
+    for i in range(0, hdr_end - 1) {
+      if byte_at(raw, i) == 13 and byte_at(raw, i + 1) == 10 {
+        first_crlf = i
+        break
+      }
+    }
+    if first_crlf < 12 {
+      Err(ProtocolError("malformed HTTP status line"))
+    } else {
+      let ver_ok = byte_at(raw, 0) == 72 and byte_at(raw, 1) == 84 and byte_at(raw, 2) == 84 and byte_at(raw, 3) == 80 and byte_at(raw, 4) == 47 and byte_at(raw, 5) == 49 and byte_at(raw, 6) == 46 and (byte_at(raw, 7) == 49 or byte_at(raw, 7) == 48) and byte_at(raw, 8) == 32
+      let d0 = byte_at(raw, 9)
+      let d1 = byte_at(raw, 10)
+      let d2 = byte_at(raw, 11)
+      let digits_ok = d0 >= 49 and d0 <= 53 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57
+      let after_ok = first_crlf == 12 or byte_at(raw, 12) == 32
+      if not ver_ok or not digits_ok or not after_ok {
+        Err(ProtocolError("invalid HTTP version or status code"))
+      } else {
+        let status = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+        let reason_bytes = if first_crlf > 13 { slice_arr(raw, 13, first_crlf) } else { [] }
+        if not is_valid_header_val_bytes(reason_bytes) {
+          Err(ProtocolError("invalid control character in HTTP reason phrase"))
+        } else {
+          let reason = match arr_to_string(reason_bytes) {
+            Some(r) => r,
+            None => "",
+          }
+          let hdr_start = first_crlf + 2
+          let hdr_body_end = hdr_end - 2
+          match parse_header_lines(raw, hdr_start, hdr_body_end) {
+            Err(e) => Err(e),
+            Ok(headers) => match analyze_framing(headers, max_body, true, status, req_method) {
+              Err(e) => Err(e),
+              Ok(framing) => Ok(ResponseHead { status, reason, headers, framing }),
+            },
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Parse an HTTP/1.1 request head (`raw[0..hdr_end]`, ending with `\r\n\r\n`).
+pub total fn parse_request_head(
+  raw: Array[Int],
+  hdr_end: Int,
+  max_body: Int,
+) -> Result[RequestHead, HttpError] {
+  if hdr_end < 4 or hdr_end > len(raw) or hdr_end > max_header_bytes() {
+    Err(ProtocolError("invalid HTTP request header span"))
+  } else {
+    var first_crlf = -1
+    for i in range(0, hdr_end - 1) {
+      if byte_at(raw, i) == 13 and byte_at(raw, i + 1) == 10 {
+        first_crlf = i
+        break
+      }
+    }
+    if first_crlf < 12 {
+      Err(ProtocolError("malformed HTTP request line"))
+    } else {
+      var sp1 = -1
+      var sp2 = -1
+      var extra_sp = false
+      for i in range(0, first_crlf) {
+        if byte_at(raw, i) == 32 {
+          if sp1 < 0 {
+            sp1 = i
+          } else if sp2 < 0 {
+            sp2 = i
+          } else {
+            extra_sp = true
+            break
+          }
+        }
+      }
+      if extra_sp or sp1 <= 0 or sp2 <= sp1 + 1 or first_crlf - (sp2 + 1) != 8 {
+        Err(ProtocolError("malformed HTTP request line"))
+      } else {
+        let m_bytes = slice_arr(raw, 0, sp1)
+        let t_bytes = slice_arr(raw, sp1 + 1, sp2)
+        let v_bytes = slice_arr(raw, sp2 + 1, first_crlf)
+        let v_ok = arr_to_string(v_bytes) == Some("HTTP/1.1") or arr_to_string(v_bytes) == Some("HTTP/1.0")
+        if not is_valid_token_bytes(m_bytes) or not is_valid_target_bytes(t_bytes) or not v_ok {
+          Err(ProtocolError("invalid HTTP request method, target, or version"))
+        } else {
+          let method = match arr_to_string(m_bytes) {
+            Some(s) => s,
+            None => "",
+          }
+          let target = match arr_to_string(t_bytes) {
+            Some(s) => s,
+            None => "",
+          }
+          let hdr_start = first_crlf + 2
+          let hdr_body_end = hdr_end - 2
+          match parse_header_lines(raw, hdr_start, hdr_body_end) {
+            Err(e) => Err(e),
+            Ok(headers) => match analyze_framing(headers, max_body, false, 0, method) {
+              Err(e) => Err(e),
+              Ok(framing) => Ok(RequestHead { method, target, headers, framing }),
+            },
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Incrementally decode an HTTP/1.1 `Transfer-Encoding: chunked` stream.
+///
+/// Returns `Ok(None)` when `buf` is a valid incomplete prefix, `Ok(Some((body, consumed)))`
+/// when the final `0\r\n...\r\n` terminator has been consumed, or `Err(HttpError)`.
+pub total fn decode_chunked_stream(
+  buf: Array[Int],
+  max_body: Int,
+) -> Result[Option[(Bytes, Int)], HttpError] {
+  let cap = if max_body < 0 { 0 } else { max_body }
+  var out: Array[Int] = []
+  var pos = 0
+  var res: Option[Result[Option[(Bytes, Int)], HttpError]] = None
+  for _ in range(0, len(buf) + 1) {
+    if pos >= len(buf) {
+      res = Some(Ok(None))
+      break
+    }
+    // Scan chunk-size line up to CRLF (max 1024 bytes per chunk header line).
+    let line_limit = if pos + 1024 < len(buf) { pos + 1024 } else { len(buf) }
+    var crlf = -1
+    var line_err: Option[HttpError] = None
+    for i in range(pos, line_limit) {
+      let b = byte_at(buf, i)
+      if b == 0 {
+        line_err = Some(ProtocolError("NUL byte in chunk size line"))
+        break
+      }
+      if b == 10 {
+        line_err = Some(ProtocolError("bare LF in chunk size line"))
+        break
+      }
+      if b == 13 {
+        if i + 1 >= len(buf) {
+          // Need next byte to confirm LF.
+          break
+        }
+        if byte_at(buf, i + 1) != 10 {
+          line_err = Some(ProtocolError("bare CR in chunk size line"))
+          break
+        }
+        crlf = i
+        break
+      }
+    }
+    match line_err {
+      Some(e) => {
+        res = Some(Err(e))
+        break
+      }
+      None => (),
+    }
+    if crlf < 0 {
+      if len(buf) - pos >= 1024 {
+        res = Some(Err(LimitExceeded("chunk size header line exceeds 1024 bytes")))
+      } else {
+        res = Some(Ok(None))
+      }
+      break
+    }
+    // Optional chunk extension starts at `;` (59); reject control chars in it.
+    var hex_end = crlf
+    var ext_bad = false
+    for i in range(pos, crlf) {
+      let b = byte_at(buf, i)
+      if b == 59 {
+        hex_end = i
+        for j in range(i + 1, crlf) {
+          let eb = byte_at(buf, j)
+          if eb == 0 or eb == 127 or (eb < 32 and eb != 9) {
+            ext_bad = true
+            break
+          }
+        }
+        break
+      }
+    }
+    if ext_bad {
+      res = Some(Err(ProtocolError("invalid control character in chunk extension")))
+      break
+    }
+    match parse_hex_checked(buf, pos, hex_end) {
+      None => {
+        res = Some(Err(ProtocolError("invalid or overflowing chunk size")))
+        break
+      }
+      Some(chunk_size) => {
+        let data_start = crlf + 2
+        if chunk_size == 0 {
+          // Consume optional trailer headers ending in empty line `\r\n`.
+          if data_start + 2 > len(buf) {
+            res = Some(Ok(None))
+            break
+          }
+          if byte_at(buf, data_start) == 13 and byte_at(buf, data_start + 1) == 10 {
+            res = Some(Ok(Some((arr_to_bytes(out), data_start + 2))))
+            break
+          }
+          // Non-empty trailer block: find `\r\n\r\n` within 16 KiB.
+          let trailer_slice = slice_arr(buf, data_start, len(buf))
+          match find_header_end(trailer_slice, 16384) {
+            Err(e) => {
+              res = Some(Err(e))
+              break
+            }
+            Ok(None) => {
+              res = Some(Ok(None))
+              break
+            }
+            Ok(Some(tr_end)) => match parse_header_lines(trailer_slice, 0, tr_end - 2) {
+              Err(e) => {
+                res = Some(Err(e))
+                break
+              }
+              Ok(_) => {
+                res = Some(Ok(Some((arr_to_bytes(out), data_start + tr_end))))
+                break
+              }
+            },
+          }
+        } else {
+          if chunk_size > cap {
+            res = Some(Err(LimitExceeded("chunked body exceeds max_body {cap}")))
+            break
+          }
+          match checked_add(len(out), chunk_size) {
+            None => {
+              res = Some(Err(LimitExceeded("chunked body size overflow")))
+              break
+            }
+            Some(total_len) => {
+              if total_len > cap {
+                res = Some(Err(LimitExceeded("chunked body exceeds max_body {cap}")))
+                break
+              }
+            }
+          }
+          match checked_add(data_start, chunk_size) {
+            None => {
+              res = Some(Err(LimitExceeded("chunked body offset overflow")))
+              break
+            }
+            Some(data_end) => {
+              if data_end + 2 > len(buf) {
+                res = Some(Ok(None))
+                break
+              }
+              if byte_at(buf, data_end) != 13 or byte_at(buf, data_end + 1) != 10 {
+                res = Some(Err(ProtocolError("missing CRLF after chunk payload")))
+                break
+              }
+              for k in range(data_start, data_end) {
+                if 0 <= k and k < len(buf) {
+                  out = push(out, buf[k])
+                }
+              }
+              pos = data_end + 2
+            }
+          }
+        }
+      }
+    }
+  }
+  match res {
+    Some(r) => r,
+    None => Err(ProtocolError("chunked decoder did not terminate cleanly")),
+  }
+}
+
+/// Decode a complete chunked transfer-encoded `Bytes` buffer.
+pub total fn decode_chunked(data: Bytes, max_body: Int) -> Result[Bytes, HttpError] {
+  let raw = bytes::to_array(data)
+  match decode_chunked_stream(raw, max_body) {
+    Err(e) => Err(e),
+    Ok(None) => Err(ProtocolError("incomplete chunked body")),
+    Ok(Some((body, _))) => Ok(body),
+  }
+}
+
+/// Parse a complete HTTP/1.1 response from `Bytes` (pure helper).
+pub total fn parse_response(
+  wire: Bytes,
+  req_method: String,
+  max_body: Int,
+) -> Result[Response, HttpError] {
+  let raw = bytes::to_array(wire)
+  match find_header_end(raw, max_header_bytes()) {
+    Err(e) => Err(e),
+    Ok(None) => Err(ProtocolError("incomplete HTTP response headers")),
+    Ok(Some(hdr_end)) => match parse_response_head(raw, hdr_end, req_method, max_body) {
+      Err(e) => Err(e),
+      Ok(head) => {
+        let rest = slice_arr(raw, hdr_end, len(raw))
+        match head.framing {
+          NoBody => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: bytes::from_string("") }),
+          FixedLength(cl) => if len(rest) < cl {
+            Err(ProtocolError("truncated HTTP response body"))
+          } else {
+            Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(slice_arr(rest, 0, cl)) })
+          },
+          Chunked => match decode_chunked_stream(rest, max_body) {
+            Err(e) => Err(e),
+            Ok(None) => Err(ProtocolError("truncated chunked response body")),
+            Ok(Some((body, _))) => Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body }),
+          },
+          CloseDelimited => {
+            let cap = if max_body < 0 { 0 } else { max_body }
+            if len(rest) > cap {
+              Err(LimitExceeded("response body exceeds max_body {cap}"))
+            } else {
+              Ok(Response { status: head.status, reason: head.reason, headers: head.headers, body: arr_to_bytes(rest) })
+            }
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Parse a complete HTTP/1.1 request from `Bytes` (pure helper).
+pub total fn parse_request(wire: Bytes, max_body: Int) -> Result[ServerRequest, HttpError] {
+  let raw = bytes::to_array(wire)
+  match find_header_end(raw, max_header_bytes()) {
+    Err(e) => Err(e),
+    Ok(None) => Err(ProtocolError("incomplete HTTP request headers")),
+    Ok(Some(hdr_end)) => match parse_request_head(raw, hdr_end, max_body) {
+      Err(e) => Err(e),
+      Ok(head) => {
+        let rest = slice_arr(raw, hdr_end, len(raw))
+        match head.framing {
+          FixedLength(cl) => if len(rest) < cl {
+            Err(ProtocolError("truncated HTTP request body"))
+          } else {
+            Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: arr_to_bytes(slice_arr(rest, 0, cl)) })
+          },
+          Chunked => match decode_chunked_stream(rest, max_body) {
+            Err(e) => Err(e),
+            Ok(None) => Err(ProtocolError("truncated chunked request body")),
+            Ok(Some((body, _))) => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body }),
+          },
+          _ => Ok(ServerRequest { method: head.method, target: head.target, headers: head.headers, body: bytes::from_string("") }),
+        }
+      }
+    },
+  }
+}
+
+/// Serialize an HTTP/1.1 response with exact `Content-Length` and `Connection: close`.
+pub total fn serialize_response(
+  status: Int,
+  reason: String,
+  headers: Array[Header],
+  body: Bytes,
+) -> Result[Bytes, HttpError] {
+  let r_bytes = bytes::to_array(bytes::from_string(reason))
+  if status < 100 or status > 599 {
+    Err(InvalidRequest("invalid HTTP status code {status}"))
+  } else if not is_valid_header_val_bytes(r_bytes) {
+    Err(InvalidRequest("invalid control character in reason phrase"))
+  } else if len(headers) > max_header_count() {
+    Err(LimitExceeded("too many response headers"))
+  } else {
+    var hdr_err: Option[HttpError] = None
+    for h in headers {
+      let nb = bytes::to_array(bytes::from_string(h.name))
+      let vb = bytes::to_array(bytes::from_string(h.value))
+      if not is_valid_token_bytes(nb) or not is_valid_header_val_bytes(vb) {
+        hdr_err = Some(InvalidRequest("invalid response header `{h.name}`"))
+        break
+      }
+      let low = ascii_lower(h.name)
+      if low == "content-length" or low == "transfer-encoding" or low == "connection" {
+        hdr_err = Some(InvalidRequest("serializer owns `{h.name}`"))
+        break
+      }
+    }
+    match hdr_err {
+      Some(e) => Err(e),
+      None => {
+        var out: Array[Int] = []
+        out = push_str_bytes(out, "HTTP/1.1 {status} {reason}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n")
+        for h in headers {
+          out = push_str_bytes(out, "{h.name}: {h.value}\r\n")
+        }
+        out = push_str_bytes(out, "\r\n")
+        out = push_all_bytes(out, bytes::to_array(body))
+        Ok(arr_to_bytes(out))
+      }
+    }
+  }
+}
+
+/// Serialize an HTTP/1.1 response using `Transfer-Encoding: chunked`.
+pub total fn serialize_chunked_response(
+  status: Int,
+  reason: String,
+  headers: Array[Header],
+  chunks: Array[Bytes],
+) -> Result[Bytes, HttpError] {
+  let r_bytes = bytes::to_array(bytes::from_string(reason))
+  if status < 100 or status > 599 {
+    Err(InvalidRequest("invalid HTTP status code {status}"))
+  } else if not is_valid_header_val_bytes(r_bytes) {
+    Err(InvalidRequest("invalid control character in reason phrase"))
+  } else if len(headers) > max_header_count() {
+    Err(LimitExceeded("too many response headers"))
+  } else {
+    var hdr_err: Option[HttpError] = None
+    for h in headers {
+      let nb = bytes::to_array(bytes::from_string(h.name))
+      let vb = bytes::to_array(bytes::from_string(h.value))
+      if not is_valid_token_bytes(nb) or not is_valid_header_val_bytes(vb) {
+        hdr_err = Some(InvalidRequest("invalid response header `{h.name}`"))
+        break
+      }
+      let low = ascii_lower(h.name)
+      if low == "content-length" or low == "transfer-encoding" or low == "connection" {
+        hdr_err = Some(InvalidRequest("serializer owns `{h.name}`"))
+        break
+      }
+    }
+    match hdr_err {
+      Some(e) => Err(e),
+      None => {
+        var out: Array[Int] = []
+        out = push_str_bytes(out, "HTTP/1.1 {status} {reason}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n")
+        for h in headers {
+          out = push_str_bytes(out, "{h.name}: {h.value}\r\n")
+        }
+        out = push_str_bytes(out, "\r\n")
+        for c in chunks {
+          if len(c) > 0 {
+            let hx = format_hex_lower(len(c))
+            out = push_str_bytes(out, "{hx}\r\n")
+            out = push_all_bytes(out, bytes::to_array(c))
+            out = push_str_bytes(out, "\r\n")
+          }
+        }
+        out = push_str_bytes(out, "0\r\n\r\n")
+        Ok(arr_to_bytes(out))
+      }
+    }
+  }
+}
+
+test "h1 request serializer blocks CRLF injection and forged framing headers" {
+  // Valid request.
+  let ok = serialize_request("GET", "/hello?x=1", "example.com", [Header { name: "X-Test", value: "ok" }], bytes::from_string(""))
+  match ok {
+    Ok(b) => assert bytes::to_string(b) == Some("GET /hello?x=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nX-Test: ok\r\n\r\n"),
+    Err(_) => assert false,
+  }
+  // CRLF / space / control in target or method.
+  match serialize_request("GET", "/a\r\nEvil: 1", "example.com", [], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  match serialize_request("GET", "/a b", "example.com", [], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  match serialize_request("G\r\nET", "/", "example.com", [], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  // CRLF / NUL / space-before-colon in caller headers.
+  match serialize_request("GET", "/", "example.com", [Header { name: "X-A", value: "1\r\nX-B: 2" }], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  match serialize_request("GET", "/", "example.com", [Header { name: "X-A ", value: "1" }], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  match serialize_request("GET", "/", "example.com", [Header { name: "", value: "1" }], bytes::from_string("")) {
+    Err(InvalidRequest(_)) => assert true,
+    _ => assert false,
+  }
+  // Client owns Host, Content-Length, Transfer-Encoding, Connection.
+  for forged in ["Host", "host", "Content-Length", "Transfer-Encoding", "Connection"] {
+    match serialize_request("GET", "/", "example.com", [Header { name: forged, value: "evil" }], bytes::from_string("")) {
+      Err(InvalidRequest(_)) => assert true,
+      _ => assert false,
+    }
+  }
+}
+
+test "h1 response parser rejects smuggling, duplicate/overflow CL, obs-fold, bare LF, and bad TE" {
+  // TE + CL smuggling.
+  let te_cl = bytes::from_string("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+  match parse_response(te_cl, "GET", 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  // Duplicate Content-Length (even identical values).
+  let dup_cl = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi")
+  match parse_response(dup_cl, "GET", 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  // Overflowing Content-Length (must not trap!).
+  let ovf_cl = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999999999999\r\n\r\n")
+  match parse_response(ovf_cl, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Non-digit Content-Length.
+  let bad_cl = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello")
+  match parse_response(bad_cl, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Unknown Transfer-Encoding.
+  let bad_te = bytes::from_string("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")
+  match parse_response(bad_te, "GET", 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+  // Obs-fold.
+  let obs = bytes::from_string("HTTP/1.1 200 OK\r\nX-A: one\r\n two\r\nContent-Length: 0\r\n\r\n")
+  match parse_response(obs, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Bare LF.
+  let bare_lf = bytes::from_string("HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n")
+  match parse_response(bare_lf, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Space before colon.
+  let sp_col = bytes::from_string("HTTP/1.1 200 OK\r\nX-Bad : 1\r\nContent-Length: 0\r\n\r\n")
+  match parse_response(sp_col, "GET", 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "h1 enforces header count, header size, max_body and decodes chunked responses" {
+  // Chunked round-trip with binary NULs.
+  let bin = match bytes::from_array([0, 1, 255, 65, 0]) {
+    Some(b) => b,
+    None => bytes::from_string(""),
+  }
+  let wire = match serialize_chunked_response(200, "OK", [Header { name: "X-Mode", value: "chunked" }], [bytes::from_string("hello "), bin, bytes::from_string("!")]) {
+    Ok(b) => b,
+    Err(_) => bytes::from_string(""),
+  }
+  match parse_response(wire, "GET", 1024) {
+    Ok(resp) => {
+      assert resp.status == 200
+      assert header_get(resp.headers, "x-mode") == Some("chunked")
+      assert bytes::to_array(resp.body) == [104, 101, 108, 108, 111, 32, 0, 1, 255, 65, 0, 33]
+    }
+    Err(_) => assert false,
+  }
+  // Chunked max_body enforced.
+  match parse_response(wire, "GET", 4) {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // Content-Length > max_body enforced before body copy.
+  let big_cl = bytes::from_string("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nshort")
+  match parse_response(big_cl, "GET", 100) {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // > 100 headers rejected.
+  var many = "HTTP/1.1 200 OK\r\n"
+  for i in range(0, 101) {
+    many = "{many}X-H-{i}: v\r\n"
+  }
+  many = "{many}\r\n"
+  match parse_response(bytes::from_string(many), "GET", 1024) {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+  // > 64 KiB header block rejected by find_header_end.
+  var big_str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  for _ in range(0, 10) {
+    big_str = "{big_str}{big_str}"
+  }
+  let huge = bytes::to_array(bytes::from_string("{big_str}AAAA"))
+  match find_header_end(huge, max_header_bytes()) {
+    Err(LimitExceeded(_)) => assert true,
+    _ => assert false,
+  }
+}
+
+test "h1 chunked edge cases and server request parser" {
+  // Uppercase hex, chunk extension, and trailer headers.
+  let ext = bytes::from_string("A;ext=1\r\n0123456789\r\n0\r\nX-Trailer: ok\r\n\r\n")
+  match decode_chunked(ext, 1024) {
+    Ok(b) => assert bytes::to_string(b) == Some("0123456789"),
+    Err(_) => assert false,
+  }
+  // Overflowing hex chunk size (must never trap!).
+  match decode_chunked(bytes::from_string("ffffffffffffffffffffffff\r\n0\r\n\r\n"), 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Missing CRLF after chunk payload.
+  match decode_chunked(bytes::from_string("3\r\nabcXX0\r\n\r\n"), 1024) {
+    Err(ProtocolError(_)) => assert true,
+    _ => assert false,
+  }
+  // Server request parsing (POST with Content-Length & smuggling rejection).
+  let req_wire = bytes::from_string("POST /upload?k=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nX-Tag: hi\r\n\r\ndata")
+  match parse_request(req_wire, 1024) {
+    Ok(r) => {
+      assert r.method == "POST"
+      assert r.target == "/upload?k=1"
+      assert header_get(r.headers, "x-tag") == Some("hi")
+      assert bytes::to_string(r.body) == Some("data")
+    }
+    Err(_) => assert false,
+  }
+  let req_smug = bytes::from_string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n")
+  match parse_request(req_smug, 1024) {
+    Err(SmugglingError(_)) => assert true,
+    _ => assert false,
+  }
+}

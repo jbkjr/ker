@@ -1,4 +1,5 @@
 /target
+packages/*/target
 *.ker.c
 .DS_Store
 *.dSYM
