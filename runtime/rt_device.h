@@ -120,4 +120,23 @@ int32_t kt_device_dlpack_export(KtCtx *c, KtDeviceSession *dev, const KtDeviceTe
                                 int force_copy, DLManagedTensorVersioned **out_dlm,
                                 KtHeader **out_err_msg);
 
+/* v1.2: per-KtCtx auxiliary device state (replaces _Thread_local KtC11Dev in emitted C)
+ * and embedder/bindgen session & tensor validation helpers. */
+typedef void (*KtDeviceAuxDrainFn)(KtCtx *c, void *aux, int is_ctx_free);
+void *kt_device_ctx_get_aux(KtCtx *c);
+void  kt_device_ctx_set_aux(KtCtx *c, void *aux, KtDeviceAuxDrainFn drain_fn);
+const char *kt_device_set_last_error(KtCtx *c, KtHeader *err_str, const char *fallback);
+
+int kt_device_session_valid(const KtCtx *c, const KtDeviceSession *dev);
+int kt_device_tensor_valid(const KtCtx *c, const KtDeviceTensor *dt);
+int kt_device_tensor_valid_for(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt);
+const char *kt_device_caps_cstr(const KtCtx *c, const KtDeviceSession *dev);
+int32_t kt_device_dlpack_device(const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id);
+int32_t kt_device_compile_cached(KtCtx *c, KtDeviceSession *dev, const KtKernelSpec *spec,
+                                 KtDeviceProgram **out_prog, KtHeader **out_err_msg);
+int32_t kt_device_tensor_meta(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt,
+                              uint16_t *out_dtype, uint32_t *out_ndim,
+                              int64_t *out_shape, uint32_t shape_cap);
+int32_t kt_device_session_stats(const KtCtx *c, const KtDeviceSession *dev, KaStats *out_stats);
+
 #endif

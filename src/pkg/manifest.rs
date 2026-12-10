@@ -734,6 +734,35 @@ impl std::ops::Deref for PkgConfigNames {
     }
 }
 
+/// Platform-specific `[native.<os>]` subtable (v1.2: `[native.macos]` or
+/// `[native.linux]`). `frameworks` and `homebrew` are only valid in
+/// `[native.macos]` (enforced by the manifest parser and linker).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativePlatformSpec {
+    pub c_sources: Vec<String>,
+    pub include_dirs: Vec<String>,
+    pub headers: Vec<String>,
+    pub libs: Vec<String>,
+    pub pkg_config: PkgConfigNames,
+    /// macOS-only: frameworks linked as `"-framework"`, `"<Name>"`.
+    pub frameworks: Vec<String>,
+    /// macOS-only: Homebrew formula names resolved under fixed prefixes
+    /// `/opt/homebrew/opt/<name>` then `/usr/local/opt/<name>` (zero subprocesses).
+    pub homebrew: Vec<String>,
+}
+
+impl NativePlatformSpec {
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.include_dirs.is_empty()
+            && self.headers.is_empty()
+            && self.libs.is_empty()
+            && self.pkg_config.is_empty()
+            && self.frameworks.is_empty()
+            && self.homebrew.is_empty()
+    }
+}
+
 /// Declarative C library packaging (`[native]`). Strings only: nothing in
 /// the table is executed, and every value is validated when the manifest is
 /// parsed.
@@ -748,9 +777,13 @@ impl std::ops::Deref for PkgConfigNames {
 ///   starting with `-` or `.`), never flags: `E_NATIVE_INVALID_LIB`. The v0.4
 ///   single-value spellings (`lib = "..."`, `header = "..."`) keep the v0.4
 ///   code `E_NATIVE_INVALID`.
+/// * v1.2 platform subtables `[native.macos]` and `[native.linux]` carry
+///   OS-specific inputs (`[native.macos]` also allows `frameworks` and
+///   `homebrew`).
 ///
-/// A package whose `[native]` table declares anything requires the
-/// `NativeFFI` capability, which every consumer must grant in `ker.caps`.
+/// A package whose `[native]` table or any OS subtable declares anything
+/// requires the `NativeFFI` capability, which every consumer must grant in
+/// `ker.caps`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeSpec {
     /// C translation units compiled into content-addressed objects.
@@ -761,18 +794,70 @@ pub struct NativeSpec {
     /// Libraries linked as `-l<name>`.
     pub libs: Vec<String>,
     pub pkg_config: PkgConfigNames,
+    /// Optional `[native.macos]` subtable.
+    pub macos: NativePlatformSpec,
+    /// Optional `[native.linux]` subtable.
+    pub linux: NativePlatformSpec,
 }
 
 impl NativeSpec {
-    /// Declares nothing (an empty `[native]` table).
+    /// Declares nothing (neither base `[native]` nor any OS subtable has entries).
     pub fn is_empty(&self) -> bool {
-        self.c_sources.is_empty() && self.include_dirs.is_empty() && self.headers.is_empty() && self.libs.is_empty() && self.pkg_config.is_empty()
+        self.c_sources.is_empty()
+            && self.include_dirs.is_empty()
+            && self.headers.is_empty()
+            && self.libs.is_empty()
+            && self.pkg_config.is_empty()
+            && self.macos.is_empty()
+            && self.linux.is_empty()
     }
 
-    /// Does the package wrap C code or link a C library (and so require
-    /// the `NativeFFI` capability)?
+    /// Does the package wrap C code or link a C library on ANY platform (and so
+    /// require the `NativeFFI` capability on every host)?
     pub fn requires_native_ffi(&self) -> bool {
         !self.is_empty()
+    }
+
+    /// Merge base `[native]` with the subtable for `os` (`"macos"` or `"linux"`).
+    pub fn for_os(&self, os: &str) -> NativePlatformSpec {
+        let mut out = NativePlatformSpec {
+            c_sources: self.c_sources.clone(),
+            include_dirs: self.include_dirs.clone(),
+            headers: self.headers.clone(),
+            libs: self.libs.clone(),
+            pkg_config: self.pkg_config.clone(),
+            frameworks: Vec::new(),
+            homebrew: Vec::new(),
+        };
+        let plat = match os {
+            "macos" => Some(&self.macos),
+            "linux" => Some(&self.linux),
+            _ => None,
+        };
+        if let Some(p) = plat {
+            extend_unique(&mut out.c_sources, p.c_sources.clone());
+            extend_unique(&mut out.include_dirs, p.include_dirs.clone());
+            extend_unique(&mut out.headers, p.headers.clone());
+            extend_unique(&mut out.libs, p.libs.clone());
+            extend_unique(&mut out.pkg_config.0, p.pkg_config.0.clone());
+            if os == "macos" {
+                extend_unique(&mut out.frameworks, p.frameworks.clone());
+                extend_unique(&mut out.homebrew, p.homebrew.clone());
+            }
+        }
+        out
+    }
+
+    /// Merge base `[native]` with the current host OS subtable for compilation
+    /// and linking.
+    pub fn for_host(&self) -> NativePlatformSpec {
+        if cfg!(target_os = "macos") {
+            self.for_os("macos")
+        } else if cfg!(target_os = "linux") {
+            self.for_os("linux")
+        } else {
+            self.for_os("")
+        }
     }
 }
 
@@ -908,6 +993,29 @@ pub fn valid_native_lib_name(name: &str) -> bool {
         && !name.starts_with('-')
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+}
+
+/// Is `name` a valid macOS framework identifier (`^[A-Za-z][A-Za-z0-9_]*$`,
+/// at most 128 bytes)? Emitted only as two separate argv entries `"-framework"`,
+/// `"<Name>"` on macOS.
+pub fn valid_macos_framework_name(name: &str) -> bool {
+    let mut cs = name.chars();
+    !name.is_empty()
+        && name.len() <= 128
+        && matches!(cs.next(), Some(c) if c.is_ascii_alphabetic())
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Is `name` a valid Homebrew formula name (`^[A-Za-z0-9_.@+-]+$`, never
+/// containing `/` or `..`, never starting with `-` or `.`, at most 128 bytes)?
+pub fn valid_homebrew_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains("..")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '+' | '-'))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1111,9 +1219,9 @@ fn extend_unique(into: &mut Vec<String>, values: Vec<String>) {
     }
 }
 
-fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
-    let Some(sec) = doc.section("native") else { return Ok(None) };
-    let mut spec = NativeSpec::default();
+fn parse_native_section(doc: &TomlDoc, sec_name: &str, allow_macos_keys: bool) -> PkgResult<NativePlatformSpec> {
+    let Some(sec) = doc.section(sec_name) else { return Ok(NativePlatformSpec::default()) };
+    let mut spec = NativePlatformSpec::default();
     let mut pkg_config_seen = false;
     for (key, e) in &sec.entries {
         if NATIVE_EXEC_KEYS.contains(&key.as_str()) || BUILD_EXEC_KEYS.contains(&key.as_str()) {
@@ -1122,8 +1230,43 @@ fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
                 &doc.file,
                 e.key_line,
                 e.key_col,
-                format!("`[native].{}` would pass flags or commands to a tool; [native] only declares C sources, include directories, headers, libraries and pkg-config names", key),
+                format!("`[{sec_name}].{key}` would pass flags or commands to a tool; [native] only declares C sources, include directories, headers, libraries, pkg-config names, and (on macOS) frameworks/homebrew"),
             ));
+        }
+        if matches!(key.as_str(), "frameworks" | "homebrew") {
+            if !allow_macos_keys {
+                return Err(PkgError::at(
+                    "E_NATIVE_INVALID",
+                    &doc.file,
+                    e.key_line,
+                    e.key_col,
+                    format!("[{sec_name}].{key} is only allowed inside [native.macos]"),
+                ));
+            }
+            let values = want_str_array(doc, e, key)?;
+            for v in &values {
+                let ok = if key == "frameworks" { valid_macos_framework_name(v) } else { valid_homebrew_name(v) };
+                if !ok {
+                    let rule = if key == "frameworks" {
+                        "a valid macOS framework name (`^[A-Za-z][A-Za-z0-9_]*$`)"
+                    } else {
+                        "a valid Homebrew formula name (`^[A-Za-z0-9_.@+-]+$`, no `/` or `..`, never starting with `-` or `.`)"
+                    };
+                    return Err(PkgError::at(
+                        "E_NATIVE_INVALID",
+                        &doc.file,
+                        e.line,
+                        e.col,
+                        format!("[{sec_name}].{key}: `{v}` is not {rule}"),
+                    ));
+                }
+            }
+            if key == "frameworks" {
+                extend_unique(&mut spec.frameworks, values);
+            } else {
+                extend_unique(&mut spec.homebrew, values);
+            }
+            continue;
         }
         // The v0.4 single-value spellings keep their v0.4 error code.
         let legacy = matches!(key.as_str(), "header" | "lib") || (matches!(key.as_str(), "pkg-config" | "pkg_config") && e.val.as_str().is_some());
@@ -1134,7 +1277,7 @@ fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
                 _ => want_str_array(doc, e, key)?,
             },
             "headers" | "libs" | "c_sources" | "c-sources" | "include_dirs" | "include-dirs" => want_str_array(doc, e, key)?,
-            _ => return Err(unknown_key(doc, e, "native", key)),
+            _ => return Err(unknown_key(doc, e, sec_name, key)),
         };
         let path_kind = match key.as_str() {
             "header" | "headers" => Some(NativePathKind::Header),
@@ -1146,7 +1289,7 @@ fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
             match path_kind {
                 Some(kind) => {
                     if let Err((code, why)) = check_native_path(v, kind) {
-                        return Err(PkgError::at(code, &doc.file, e.line, e.col, format!("[native].{}: {}", key, why)));
+                        return Err(PkgError::at(code, &doc.file, e.line, e.col, format!("[{sec_name}].{key}: {why}")));
                     }
                 }
                 None => {
@@ -1157,7 +1300,7 @@ fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
                             &doc.file,
                             e.line,
                             e.col,
-                            format!("[native].{}: `{}` is not a plain library or pkg-config name (`[A-Za-z0-9_.+-]`, never a flag)", key, v),
+                            format!("[{sec_name}].{key}: `{v}` is not a plain library or pkg-config name (`[A-Za-z0-9_.+-]`, never a flag)"),
                         ));
                     }
                 }
@@ -1177,7 +1320,25 @@ fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
             }
         }
     }
-    Ok(Some(spec))
+    Ok(spec)
+}
+
+fn parse_native(doc: &TomlDoc) -> PkgResult<Option<NativeSpec>> {
+    if doc.section("native").is_none() && doc.section("native.macos").is_none() && doc.section("native.linux").is_none() {
+        return Ok(None);
+    }
+    let base = parse_native_section(doc, "native", false)?;
+    let macos = parse_native_section(doc, "native.macos", true)?;
+    let linux = parse_native_section(doc, "native.linux", false)?;
+    Ok(Some(NativeSpec {
+        c_sources: base.c_sources,
+        include_dirs: base.include_dirs,
+        headers: base.headers,
+        libs: base.libs,
+        pkg_config: base.pkg_config,
+        macos,
+        linux,
+    }))
 }
 
 /// Parse `ker.toml` text.
@@ -1198,7 +1359,7 @@ pub fn parse_manifest_named(file: &str, text: &str) -> PkgResult<Manifest> {
                     return Err(PkgError::at("E_MANIFEST_UNKNOWN_KEY", &doc.file, e.key_line, e.key_col, format!("`{}` must be inside a section such as [package]", k)));
                 }
             }
-            "package" | "dependencies" | "dev-dependencies" | "native" | "numerical" => {}
+            "package" | "dependencies" | "dev-dependencies" | "native" | "native.macos" | "native.linux" | "numerical" => {}
             _ => return Err(PkgError::at("E_MANIFEST_UNKNOWN_SECTION", &doc.file, sec.line, sec.col, format!("unknown section [{}]", name))),
         }
     }
@@ -1332,10 +1493,47 @@ impl Manifest {
             }
         }
         if let Some(n) = &self.native {
-            s.push_str("\n[native]\n");
-            for (key, values) in [("c_sources", &n.c_sources), ("include_dirs", &n.include_dirs), ("headers", &n.headers), ("libs", &n.libs), ("pkg_config", &n.pkg_config.0)] {
-                if !values.is_empty() {
-                    s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
+            let base_non_empty = !n.c_sources.is_empty()
+                || !n.include_dirs.is_empty()
+                || !n.headers.is_empty()
+                || !n.libs.is_empty()
+                || !n.pkg_config.is_empty();
+            if base_non_empty || (n.macos.is_empty() && n.linux.is_empty()) {
+                s.push_str("\n[native]\n");
+                for (key, values) in [("c_sources", &n.c_sources), ("include_dirs", &n.include_dirs), ("headers", &n.headers), ("libs", &n.libs), ("pkg_config", &n.pkg_config.0)] {
+                    if !values.is_empty() {
+                        s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
+                    }
+                }
+            }
+            if !n.macos.is_empty() {
+                s.push_str("\n[native.macos]\n");
+                for (key, values) in [
+                    ("c_sources", &n.macos.c_sources),
+                    ("include_dirs", &n.macos.include_dirs),
+                    ("headers", &n.macos.headers),
+                    ("libs", &n.macos.libs),
+                    ("pkg_config", &n.macos.pkg_config.0),
+                    ("frameworks", &n.macos.frameworks),
+                    ("homebrew", &n.macos.homebrew),
+                ] {
+                    if !values.is_empty() {
+                        s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
+                    }
+                }
+            }
+            if !n.linux.is_empty() {
+                s.push_str("\n[native.linux]\n");
+                for (key, values) in [
+                    ("c_sources", &n.linux.c_sources),
+                    ("include_dirs", &n.linux.include_dirs),
+                    ("headers", &n.linux.headers),
+                    ("libs", &n.linux.libs),
+                    ("pkg_config", &n.linux.pkg_config.0),
+                ] {
+                    if !values.is_empty() {
+                        s.push_str(&format!("{} = {}\n", key, toml_str_array(values)));
+                    }
                 }
             }
         }

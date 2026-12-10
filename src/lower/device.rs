@@ -214,11 +214,24 @@ pub(super) fn kernel_sites(prog: &Program) -> Vec<(String, Option<FnId>, FnId)> 
     out
 }
 
-/// Trace, emit and validate the StableHLO of every compiled kernel.
+/// Trace, emit and validate the StableHLO of every compiled kernel (plus any
+/// extra entry-module `@kernel` functions baked for `--shared` bindgen).
+#[allow(dead_code)]
 pub(super) fn bake_kernels(prog: &Program, halves: &super::ad_pass::HalfTable) -> (Vec<DeviceKernelSpec>, Vec<Diagnostic>) {
+    bake_kernels_with(prog, halves, &[])
+}
+
+pub(super) fn bake_kernels_with(prog: &Program, halves: &super::ad_pass::HalfTable, extra: &[(String, FnId)]) -> (Vec<DeviceKernelSpec>, Vec<Diagnostic>) {
     let mut specs = Vec::new();
     let mut diags = Vec::new();
-    for (key, kf, site) in kernel_sites(prog) {
+    let mut sites = kernel_sites(prog);
+    for (key, kf) in extra {
+        if !sites.iter().any(|(k2, _, _)| k2 == key) {
+            sites.push((key.clone(), Some(*kf), *kf));
+        }
+    }
+    sites.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, kf, site) in sites {
         let at = &prog.functions[site.index()];
         let fail = |code: &str, m: String| Diagnostic::error(code, SourceId(at.source), at.span, format!("`device::compile` cannot compile the kernel `{}`: {}", key, m));
         let Some(kf) = kf else {

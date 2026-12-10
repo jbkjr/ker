@@ -93,11 +93,30 @@ pub(crate) fn lower_program_halves(c: &Checked, release: bool, verify_proved: bo
         l.diags.extend(d);
         // v1.1: a program that opens devices carries its pins and the
         // StableHLO of each kernel it compiles.
-        if l.diags.is_empty() && device::uses_device(&l.prog) {
-            l.prog.device.used = true;
+        // v1.2: a `--shared` library also bakes its entry module's non-generic
+        // `@kernel` functions so C/Python embedders can run them via
+        // `KerDeviceSession` without Ker-side `device::open`.
+        let uses_dev = device::uses_device(&l.prog);
+        let shared_kernels: Vec<(String, FnId)> = if l.diags.is_empty() && l.shared_exports {
+            let entry = l.r.entry_module();
+            l.r.defs
+                .iter()
+                .filter(|d| !d.is_std && d.kind == DefKind::Fn && d.module == entry && d.name != "main")
+                .filter(|d| l.r.fn_decl(d.id).is_some_and(|f| f.attrs.iter().any(|a| a.kind == ast::AttrKind::Kernel)))
+                .filter(|d| !l.t.schemes.get(&d.id).is_some_and(|sc| sc.kinds.iter().any(|k| !k.is_row())))
+                .filter_map(|d| {
+                    let fid = l.instances.get(&format!("{}|", d.id.0)).copied()?;
+                    Some((d.qualified.clone(), fid))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if l.diags.is_empty() && (uses_dev || !shared_kernels.is_empty()) {
+            l.prog.device.used = uses_dev;
             l.prog.device.names = c.device_names.clone();
             l.prog.device.pins = c.device_pins.clone();
-            let (specs, d) = device::bake_kernels(&l.prog, &l.halves);
+            let (specs, d) = device::bake_kernels_with(&l.prog, &l.halves, &shared_kernels);
             l.prog.device.kernels = specs;
             l.diags.extend(d);
         }

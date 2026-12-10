@@ -1100,11 +1100,14 @@ const DEVICE_C_HELPERS: &str = r#"/* A device tensor's reference: the payload of
  * releases it when its count reaches zero; a session's close releases the
  * device tensors still alive on it first (and leaves each record, emptied,
  * to its box), so dropping a box before or after its session closes is
- * safe and nothing is released twice. */
+ * safe and nothing is released twice.
+ *
+ * v1.2: KtC11Dev hangs off KtCtx::device_state (via kt_device_ctx_get_aux /
+ * kt_device_ctx_set_aux) instead of _Thread_local, so multiple KtCtx* instances
+ * on one thread never interfere and all memory drains cleanly on trap/ctx_free. */
 typedef struct KtC11DevRef { KtDeviceTensor *t; int64_t sess; struct KtC11DevRef *prev, *next; } KtC11DevRef;
 typedef struct { KtDeviceProgram *p; int64_t sess; size_t spec; } KtC11DevProg;
 typedef struct {
-    KtCtx *ctx;
     KtDeviceSession **sess; size_t nsess, capsess;
     KtC11DevRef *refs;
     KtC11DevProg *prog; size_t nprog, capprog;
@@ -1115,7 +1118,33 @@ typedef struct {
     KtValue *take_out; size_t ntake_out, captake_out;
     KtDeviceTensor **run_in; KtDeviceTensor **run_out; KtDevBox **run_box; uint8_t *run_owned; size_t caprun_in, caprun_out;
 } KtC11Dev;
-static _Thread_local KtC11Dev kt_c11_dev;
+static void kt_c11_dev_drain_cb(KtCtx *kt_ctx, void *kt_aux, int kt_is_ctx_free) {
+    (void)kt_is_ctx_free;
+    KtC11Dev *kt_d = (KtC11Dev *)kt_aux;
+    if (!kt_d) return;
+    while (kt_d->refs) {
+        KtC11DevRef *kt_r = kt_d->refs;
+        kt_d->refs = kt_r->next;
+        if (kt_r->t) kt_dev_tensor_drop(kt_ctx, kt_r->t);
+        free(kt_r);
+    }
+    free(kt_d->sess);
+    free(kt_d->prog);
+    free(kt_d->take_out);
+    free(kt_d->run_in);
+    free(kt_d->run_out);
+    free(kt_d);
+}
+static KtC11Dev *kt_c11_dev_get(KtCtx *kt_ctx) {
+    KtC11Dev *kt_d = (KtC11Dev *)kt_device_ctx_get_aux(kt_ctx);
+    if (!kt_d) {
+        kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);
+        kt_d = (KtC11Dev *)calloc(1u, sizeof *kt_d);
+        if (!kt_d) kt_trap(kt_ctx, KT_ERR_OOM, 0U, "device: out of memory");
+        kt_device_ctx_set_aux(kt_ctx, kt_d, kt_c11_dev_drain_cb);
+    }
+    return kt_d;
+}
 static void *kt_c11_dev_grow(KtCtx *kt_ctx, void *kt_p, size_t *kt_cap, size_t kt_need, size_t kt_elem) {
     if (kt_need <= *kt_cap) return kt_p;
     size_t kt_n = *kt_cap ? *kt_cap : 16;
@@ -1125,24 +1154,18 @@ static void *kt_c11_dev_grow(KtCtx *kt_ctx, void *kt_p, size_t *kt_cap, size_t k
     *kt_cap = kt_n;
     return kt_q;
 }
-static void kt_c11_dev_register(KtCtx *kt_ctx) {
-    if (kt_c11_dev.ctx != kt_ctx) {
-        kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);
-        kt_c11_dev.ctx = kt_ctx;
-    }
-}
-static int64_t kt_c11_dev_fail(KtCtx *kt_ctx, int32_t kt_st, KtHeader *kt_err, const char *kt_why) {
-    if (kt_c11_dev.take_err) kt_drop(kt_ctx, kt_c11_dev.take_err);
-    kt_c11_dev.take_err = kt_err ? kt_err : &kt_str_new(kt_ctx, kt_why, strlen(kt_why))->h;
+static int64_t kt_c11_dev_fail(KtCtx *kt_ctx, KtC11Dev *kt_d, int32_t kt_st, KtHeader *kt_err, const char *kt_why) {
+    if (kt_d->take_err) kt_drop(kt_ctx, kt_d->take_err);
+    kt_d->take_err = kt_err ? kt_err : &kt_str_new(kt_ctx, kt_why, strlen(kt_why))->h;
     return (int64_t)(kt_st >= 1 && kt_st <= 6 ? kt_st : KT_DEV_ERR_PLUGIN);
 }
-static KtDeviceSession *kt_c11_dev_session(int64_t kt_h) {
-    if (kt_h < 0 || (size_t)kt_h >= kt_c11_dev.nsess) return NULL;
-    return kt_c11_dev.sess[kt_h];
+static KtDeviceSession *kt_c11_dev_session(const KtC11Dev *kt_d, int64_t kt_h) {
+    if (!kt_d || kt_h < 0 || (size_t)kt_h >= kt_d->nsess) return NULL;
+    return kt_d->sess[kt_h];
 }
-static void kt_c11_dev_unlink(KtC11DevRef *kt_r) {
+static void kt_c11_dev_unlink(KtC11Dev *kt_d, KtC11DevRef *kt_r) {
     if (kt_r->prev) kt_r->prev->next = kt_r->next;
-    else kt_c11_dev.refs = kt_r->next;
+    else if (kt_d) kt_d->refs = kt_r->next;
     if (kt_r->next) kt_r->next->prev = kt_r->prev;
     kt_r->prev = kt_r->next = NULL;
 }
@@ -1151,11 +1174,12 @@ static void kt_c11_dev_drop_cb(KtCtx *kt_ctx, void *kt_payload) {
     KtC11DevRef *kt_r = (KtC11DevRef *)kt_payload;
     if (kt_r->t) kt_dev_tensor_drop(kt_ctx, kt_r->t);
     kt_r->t = NULL;
-    kt_c11_dev_unlink(kt_r);
+    KtC11Dev *kt_d = (KtC11Dev *)kt_device_ctx_get_aux(kt_ctx);
+    kt_c11_dev_unlink(kt_d, kt_r);
     free(kt_r);
 }
 /* A box owning the (one) reference kt_t of a device tensor on session kt_h. */
-static KtDevBox *kt_c11_dev_box(KtCtx *kt_ctx, int64_t kt_h, KtDeviceTensor *kt_t) {
+static KtDevBox *kt_c11_dev_box(KtCtx *kt_ctx, KtC11Dev *kt_d, int64_t kt_h, KtDeviceTensor *kt_t) {
     KtC11DevRef *kt_r = (KtC11DevRef *)malloc(sizeof *kt_r);
     if (!kt_r) {
         kt_dev_tensor_drop(kt_ctx, kt_t);
@@ -1164,9 +1188,9 @@ static KtDevBox *kt_c11_dev_box(KtCtx *kt_ctx, int64_t kt_h, KtDeviceTensor *kt_
     kt_r->t = kt_t;
     kt_r->sess = kt_h;
     kt_r->prev = NULL;
-    kt_r->next = kt_c11_dev.refs;
-    if (kt_c11_dev.refs) kt_c11_dev.refs->prev = kt_r;
-    kt_c11_dev.refs = kt_r;
+    kt_r->next = kt_d->refs;
+    if (kt_d->refs) kt_d->refs->prev = kt_r;
+    kt_d->refs = kt_r;
     return kt_dev_box_new(kt_ctx, kt_r, kt_c11_dev_drop_cb, kt_h);
 }
 /* The device tensor of box kt_b if it is alive on session kt_h. */
@@ -1175,113 +1199,123 @@ static KtDeviceTensor *kt_c11_dev_tensor(const KtDevBox *kt_b, int64_t kt_h) {
     return kt_r && kt_r->t && kt_r->sess == kt_h ? kt_r->t : NULL;
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_open(KtCtx *kt_ctx, const void *kt_name) {
-    kt_c11_dev_register(kt_ctx);
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
     KtDeviceSession *kt_s = NULL;
     KtHeader *kt_err = NULL;
     int32_t kt_st = kt_device_open(kt_ctx, kt_sdata(kt_name), &kt_s, &kt_err);
-    if (kt_st != KT_DEV_ERR_OK || !kt_s) return kt_c11_dev_fail(kt_ctx, kt_st ? kt_st : KT_DEV_ERR_UNAVAILABLE, kt_err, "device::open failed");
-    kt_c11_dev.sess = kt_c11_dev_grow(kt_ctx, kt_c11_dev.sess, &kt_c11_dev.capsess, kt_c11_dev.nsess + 1, sizeof *kt_c11_dev.sess);
-    kt_c11_dev.sess[kt_c11_dev.nsess] = kt_s;
-    kt_c11_dev.take_handle = (int64_t)kt_c11_dev.nsess++;
+    if (kt_st != KT_DEV_ERR_OK || !kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, kt_st ? kt_st : KT_DEV_ERR_UNAVAILABLE, kt_err, "device::open failed");
+    kt_d->sess = kt_c11_dev_grow(kt_ctx, kt_d->sess, &kt_d->capsess, kt_d->nsess + 1, sizeof *kt_d->sess);
+    kt_d->sess[kt_d->nsess] = kt_s;
+    kt_d->take_handle = (int64_t)kt_d->nsess++;
     return 0;
 }
 KT_MAYBE_UNUSED static uint8_t kt_c11_dev_close(KtCtx *kt_ctx, int64_t kt_h) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
     if (!kt_s) return (uint8_t)0;
     /* Device tensors still referenced from Ker values: release them now (the
      * session frees its buffers); their boxes keep the emptied records. */
-    for (KtC11DevRef *kt_r = kt_c11_dev.refs; kt_r; kt_r = kt_r->next) {
+    for (KtC11DevRef *kt_r = kt_d->refs; kt_r; kt_r = kt_r->next) {
         if (kt_r->t && kt_r->sess == kt_h) {
             kt_dev_tensor_drop(kt_ctx, kt_r->t);
             kt_r->t = NULL;
         }
     }
-    for (size_t kt_i = 0; kt_i < kt_c11_dev.nprog; kt_i++) {
-        KtC11DevProg *kt_e = &kt_c11_dev.prog[kt_i];
+    for (size_t kt_i = 0; kt_i < kt_d->nprog; kt_i++) {
+        KtC11DevProg *kt_e = &kt_d->prog[kt_i];
         if (kt_e->p && kt_e->sess == kt_h) {
             kt_device_program_release(kt_ctx, kt_e->p);
             kt_e->p = NULL;
         }
     }
-    kt_c11_dev.sess[kt_h] = NULL;
+    kt_d->sess[kt_h] = NULL;
     kt_device_close(kt_ctx, kt_s);
     return (uint8_t)0;
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_take_handle(KtCtx *kt_ctx) {
-    (void)kt_ctx;
-    return kt_c11_dev.take_handle;
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    return kt_d->take_handle;
 }
 KT_MAYBE_UNUSED static KtHeader *kt_c11_dev_take_err(KtCtx *kt_ctx) {
-    KtHeader *kt_e = kt_c11_dev.take_err;
-    kt_c11_dev.take_err = NULL;
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtHeader *kt_e = kt_d->take_err;
+    kt_d->take_err = NULL;
     return kt_e ? kt_e : &kt_str_new(kt_ctx, "", 0)->h;
 }
 KT_MAYBE_UNUSED static KtHeader *kt_c11_dev_take_tensor(KtCtx *kt_ctx) {
-    KtTensor *kt_t = kt_c11_dev.take_tensor;
-    kt_c11_dev.take_tensor = NULL;
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtTensor *kt_t = kt_d->take_tensor;
+    kt_d->take_tensor = NULL;
     if (!kt_t) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: no downloaded tensor");
     return &kt_t->h;
 }
 KT_MAYBE_UNUSED static KtHeader *kt_c11_dev_take_dev(KtCtx *kt_ctx) {
-    KtDevBox *kt_b = kt_c11_dev.take_dev;
-    kt_c11_dev.take_dev = NULL;
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDevBox *kt_b = kt_d->take_dev;
+    kt_d->take_dev = NULL;
     if (!kt_b) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: no uploaded tensor");
     return &kt_b->h;
 }
 KT_MAYBE_UNUSED static KtHeader *kt_c11_dev_take_outputs(KtCtx *kt_ctx) {
-    size_t kt_n = kt_c11_dev.ntake_out;
-    kt_c11_dev.ntake_out = 0;
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    size_t kt_n = kt_d->ntake_out;
+    kt_d->ntake_out = 0;
     KtStorage *kt_a = kt_array_new_val(kt_ctx, NULL, 0U);
-    for (size_t kt_i = 0; kt_i < kt_n; kt_i++) kt_a = kt_array_push_val(kt_ctx, kt_a, kt_c11_dev.take_out[kt_i]);
+    for (size_t kt_i = 0; kt_i < kt_n; kt_i++) kt_a = kt_array_push_val(kt_ctx, kt_a, kt_d->take_out[kt_i]);
     return &kt_a->h;
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_upload(KtCtx *kt_ctx, int64_t kt_h, const void *kt_x) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
-    if (!kt_s) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device session is closed");
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
+    if (!kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device session is closed");
     KtDeviceTensor *kt_t = NULL;
     KtHeader *kt_err = NULL;
     int32_t kt_st = kt_device_upload(kt_ctx, kt_s, (const KtTensor *)kt_x, &kt_t, &kt_err);
-    if (kt_st != KT_DEV_ERR_OK || !kt_t) return kt_c11_dev_fail(kt_ctx, kt_st, kt_err, "device::to_device failed");
-    if (kt_c11_dev.take_dev) kt_drop(kt_ctx, &kt_c11_dev.take_dev->h);
-    kt_c11_dev.take_dev = kt_c11_dev_box(kt_ctx, kt_h, kt_t);
+    if (kt_st != KT_DEV_ERR_OK || !kt_t) return kt_c11_dev_fail(kt_ctx, kt_d, kt_st, kt_err, "device::to_device failed");
+    if (kt_d->take_dev) kt_drop(kt_ctx, &kt_d->take_dev->h);
+    kt_d->take_dev = kt_c11_dev_box(kt_ctx, kt_d, kt_h, kt_t);
     return 0;
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_download(KtCtx *kt_ctx, int64_t kt_h, const KtDevBox *kt_x) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
-    if (!kt_s) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device session is closed");
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
+    if (!kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device session is closed");
     KtDeviceTensor *kt_dt = kt_c11_dev_tensor(kt_x, kt_h);
-    if (!kt_dt) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device tensor belongs to a closed or another session");
+    if (!kt_dt) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device tensor belongs to a closed or another session");
     KtTensor *kt_t = NULL;
     KtHeader *kt_err = NULL;
     int32_t kt_st = kt_device_download(kt_ctx, kt_s, kt_dt, &kt_t, &kt_err);
-    if (kt_st != KT_DEV_ERR_OK || !kt_t) return kt_c11_dev_fail(kt_ctx, kt_st, kt_err, "device::to_host failed");
-    if (kt_c11_dev.take_tensor) kt_drop(kt_ctx, &kt_c11_dev.take_tensor->h);
-    kt_c11_dev.take_tensor = kt_t;
+    if (kt_st != KT_DEV_ERR_OK || !kt_t) return kt_c11_dev_fail(kt_ctx, kt_d, kt_st, kt_err, "device::to_host failed");
+    if (kt_d->take_tensor) kt_drop(kt_ctx, &kt_d->take_tensor->h);
+    kt_d->take_tensor = kt_t;
     return 0;
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_sync(KtCtx *kt_ctx, int64_t kt_h) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
-    if (!kt_s) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device session is closed");
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
+    if (!kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device session is closed");
     KtHeader *kt_err = NULL;
     int32_t kt_st = kt_device_sync(kt_ctx, kt_s, &kt_err);
-    return kt_st == KT_DEV_ERR_OK ? 0 : kt_c11_dev_fail(kt_ctx, kt_st, kt_err, "device::sync failed");
+    return kt_st == KT_DEV_ERR_OK ? 0 : kt_c11_dev_fail(kt_ctx, kt_d, kt_st, kt_err, "device::sync failed");
 }
 KT_MAYBE_UNUSED static KtHeader *kt_c11_dev_info(KtCtx *kt_ctx, int64_t kt_h) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
     if (!kt_s) return &kt_str_new(kt_ctx, "closed", 6)->h;
     return kt_device_info(kt_ctx, kt_s);
 }
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_compile(KtCtx *kt_ctx, int64_t kt_h, int64_t kt_k) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
-    if (!kt_s) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device session is closed");
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
+    if (!kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device session is closed");
     if (kt_k < 0 || (size_t)kt_k >= KT_C11_NKERNELS) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: unknown kernel spec");
     KtDeviceProgram *kt_p = NULL;
     KtHeader *kt_err = NULL;
     int32_t kt_st = kt_device_compile(kt_ctx, kt_s, &kt_c11_kernels[kt_k], &kt_p, &kt_err);
-    if (kt_st != KT_DEV_ERR_OK || !kt_p) return kt_c11_dev_fail(kt_ctx, kt_st, kt_err, "device::compile failed");
-    kt_c11_dev.prog = kt_c11_dev_grow(kt_ctx, kt_c11_dev.prog, &kt_c11_dev.capprog, kt_c11_dev.nprog + 1, sizeof *kt_c11_dev.prog);
-    kt_c11_dev.prog[kt_c11_dev.nprog] = (KtC11DevProg){kt_p, kt_h, (size_t)kt_k};
-    kt_c11_dev.take_handle = (int64_t)kt_c11_dev.nprog++;
+    if (kt_st != KT_DEV_ERR_OK || !kt_p) return kt_c11_dev_fail(kt_ctx, kt_d, kt_st, kt_err, "device::compile failed");
+    kt_d->prog = kt_c11_dev_grow(kt_ctx, kt_d->prog, &kt_d->capprog, kt_d->nprog + 1, sizeof *kt_d->prog);
+    kt_d->prog[kt_d->nprog] = (KtC11DevProg){kt_p, kt_h, (size_t)kt_k};
+    kt_d->take_handle = (int64_t)kt_d->nprog++;
     return 0;
 }
 /* Run program kt_p on the device tensors of array kt_ins (borrowed). An
@@ -1291,59 +1325,60 @@ KT_MAYBE_UNUSED static int64_t kt_c11_dev_compile(KtCtx *kt_ctx, int64_t kt_h, i
  * box is emptied first. Any other input is only read, so an alias made
  * before a `device::donate` stays live. */
 KT_MAYBE_UNUSED static int64_t kt_c11_dev_run(KtCtx *kt_ctx, int64_t kt_h, int64_t kt_p, const void *kt_ins) {
-    KtDeviceSession *kt_s = kt_c11_dev_session(kt_h);
-    if (!kt_s) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the device session is closed");
-    if (kt_p < 0 || (size_t)kt_p >= kt_c11_dev.nprog || !kt_c11_dev.prog[kt_p].p || kt_c11_dev.prog[kt_p].sess != kt_h)
-        return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "the kernel belongs to a closed or another session");
-    const KtKernelSpec *kt_spec = &kt_c11_kernels[kt_c11_dev.prog[kt_p].spec];
+    KtC11Dev *kt_d = kt_c11_dev_get(kt_ctx);
+    KtDeviceSession *kt_s = kt_c11_dev_session(kt_d, kt_h);
+    if (!kt_s) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the device session is closed");
+    if (kt_p < 0 || (size_t)kt_p >= kt_d->nprog || !kt_d->prog[kt_p].p || kt_d->prog[kt_p].sess != kt_h)
+        return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "the kernel belongs to a closed or another session");
+    const KtKernelSpec *kt_spec = &kt_c11_kernels[kt_d->prog[kt_p].spec];
     const KtStorage *kt_a = (const KtStorage *)kt_ins;
     if (kt_a->dtype != KT_DTYPE_VAL) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: kernel inputs are not device tensors");
     const KtValue *kt_vs = (const KtValue *)kt_a->data;
     size_t kt_n = (size_t)(kt_a->bytes / sizeof(KtValue));
     if (kt_n != kt_spec->n_inputs) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: kernel input count mismatch");
     size_t kt_slot = sizeof(KtDeviceTensor *) + sizeof(KtDevBox *) + 1;
-    kt_c11_dev.run_in = kt_c11_dev_grow(kt_ctx, kt_c11_dev.run_in, &kt_c11_dev.caprun_in, kt_n + 1, kt_slot);
-    kt_c11_dev.run_box = (KtDevBox **)(void *)(kt_c11_dev.run_in + kt_c11_dev.caprun_in);
-    kt_c11_dev.run_owned = (uint8_t *)(void *)(kt_c11_dev.run_box + kt_c11_dev.caprun_in);
+    kt_d->run_in = kt_c11_dev_grow(kt_ctx, kt_d->run_in, &kt_d->caprun_in, kt_n + 1, kt_slot);
+    kt_d->run_box = (KtDevBox **)(void *)(kt_d->run_in + kt_d->caprun_in);
+    kt_d->run_owned = (uint8_t *)(void *)(kt_d->run_box + kt_d->caprun_in);
     for (size_t kt_i = 0; kt_i < kt_n; kt_i++) {
         KtDevBox *kt_b = kt_vs[kt_i].tag == KT_REF ? (KtDevBox *)(void *)kt_vs[kt_i].u.p : NULL;
         if (!kt_b || kt_b->h.desc_id != KT_D_DEV_HANDLE) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, "device: a kernel input is not a device tensor");
         KtDeviceTensor *kt_t = kt_c11_dev_tensor(kt_b, kt_h);
-        if (!kt_t) return kt_c11_dev_fail(kt_ctx, KT_DEV_ERR_LOST, NULL, "a kernel input belongs to a closed or another session");
-        kt_c11_dev.run_in[kt_i] = kt_t;
-        kt_c11_dev.run_box[kt_i] = kt_b;
+        if (!kt_t) return kt_c11_dev_fail(kt_ctx, kt_d, KT_DEV_ERR_LOST, NULL, "a kernel input belongs to a closed or another session");
+        kt_d->run_in[kt_i] = kt_t;
+        kt_d->run_box[kt_i] = kt_b;
     }
     for (size_t kt_i = 0; kt_i < kt_n; kt_i++) {
-        uint8_t kt_own = kt_unique(&kt_c11_dev.run_box[kt_i]->h) ? 1U : 0U;
+        uint8_t kt_own = kt_unique(&kt_d->run_box[kt_i]->h) ? 1U : 0U;
         for (size_t kt_j = 0; kt_own && kt_j < kt_n; kt_j++) {
-            if (kt_j != kt_i && (kt_c11_dev.run_box[kt_j] == kt_c11_dev.run_box[kt_i] || kt_c11_dev.run_in[kt_j] == kt_c11_dev.run_in[kt_i])) kt_own = 0U;
+            if (kt_j != kt_i && (kt_d->run_box[kt_j] == kt_d->run_box[kt_i] || kt_d->run_in[kt_j] == kt_d->run_in[kt_i])) kt_own = 0U;
         }
-        kt_c11_dev.run_owned[kt_i] = kt_own;
+        kt_d->run_owned[kt_i] = kt_own;
     }
     /* An owned input's reference moves to the run (which releases it on
      * every path): empty its box first. */
     for (size_t kt_i = 0; kt_i < kt_n; kt_i++) {
-        if (!kt_c11_dev.run_owned[kt_i]) continue;
-        KtDevBox *kt_b = kt_c11_dev.run_box[kt_i];
+        if (!kt_d->run_owned[kt_i]) continue;
+        KtDevBox *kt_b = kt_d->run_box[kt_i];
         KtC11DevRef *kt_r = (KtC11DevRef *)kt_b->payload;
         kt_b->payload = NULL;
         kt_r->t = NULL;
-        kt_c11_dev_unlink(kt_r);
+        kt_c11_dev_unlink(kt_d, kt_r);
         free(kt_r);
     }
     uint32_t kt_m = kt_spec->n_user_outputs;
-    kt_c11_dev.run_out = kt_c11_dev_grow(kt_ctx, kt_c11_dev.run_out, &kt_c11_dev.caprun_out, (size_t)kt_m + 1, sizeof(KtDeviceTensor *));
-    for (uint32_t kt_i = 0; kt_i < kt_m; kt_i++) kt_c11_dev.run_out[kt_i] = NULL;
+    kt_d->run_out = kt_c11_dev_grow(kt_ctx, kt_d->run_out, &kt_d->caprun_out, (size_t)kt_m + 1, sizeof(KtDeviceTensor *));
+    for (uint32_t kt_i = 0; kt_i < kt_m; kt_i++) kt_d->run_out[kt_i] = NULL;
     KtHeader *kt_err = NULL;
-    int32_t kt_st = kt_device_run(kt_ctx, kt_s, kt_c11_dev.prog[kt_p].p, (KtDeviceTensor *const *)kt_c11_dev.run_in, kt_c11_dev.run_owned, (uint32_t)kt_n, kt_c11_dev.run_out, kt_m, &kt_err);
-    if (kt_st != KT_DEV_ERR_OK) return kt_c11_dev_fail(kt_ctx, kt_st, kt_err, "device kernel run failed");
-    kt_c11_dev.take_out = kt_c11_dev_grow(kt_ctx, kt_c11_dev.take_out, &kt_c11_dev.captake_out, (size_t)kt_m + 1, sizeof(KtValue));
+    int32_t kt_st = kt_device_run(kt_ctx, kt_s, kt_d->prog[kt_p].p, (KtDeviceTensor *const *)kt_d->run_in, kt_d->run_owned, (uint32_t)kt_n, kt_d->run_out, kt_m, &kt_err);
+    if (kt_st != KT_DEV_ERR_OK) return kt_c11_dev_fail(kt_ctx, kt_d, kt_st, kt_err, "device kernel run failed");
+    kt_d->take_out = kt_c11_dev_grow(kt_ctx, kt_d->take_out, &kt_d->captake_out, (size_t)kt_m + 1, sizeof(KtValue));
     for (uint32_t kt_i = 0; kt_i < kt_m; kt_i++) {
-        KtDevBox *kt_o = kt_c11_dev_box(kt_ctx, kt_h, kt_c11_dev.run_out[kt_i]);
-        kt_c11_dev.take_out[kt_i] = kt_ref_inline(&kt_o->h);
-        kt_c11_dev.ntake_out = (size_t)kt_i + 1;
+        KtDevBox *kt_o = kt_c11_dev_box(kt_ctx, kt_d, kt_h, kt_d->run_out[kt_i]);
+        kt_d->take_out[kt_i] = kt_ref_inline(&kt_o->h);
+        kt_d->ntake_out = (size_t)kt_i + 1;
     }
-    kt_c11_dev.ntake_out = kt_m;
+    kt_d->ntake_out = kt_m;
     return 0;
 }
 /* `runtime_stats::report` in a program that uses a device: the host line,
@@ -1810,7 +1845,7 @@ impl<'a> Emitter<'a> {
         );
         self.emit_preamble();
         self.emit_runtime_helpers();
-        if self.lir.device.used {
+        if self.lir.device.used || !self.lir.device.kernels.is_empty() {
             self.emit_device_support();
         }
         self.emit_pod_forward_decls();
@@ -7189,8 +7224,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         } else {
             ""
         };
-        let device = self.lir.device.used;
-        let device_init = if device { "    kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);\n    kt_c11_dev.ctx = kt_ctx;\n" } else { "" };
+        let device = self.lir.device.used || !self.lir.device.kernels.is_empty();
+        let device_init = if device { "    kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);\n" } else { "" };
         let stats_print = match (stats, device) {
             (false, _) => "",
             (true, false) => "    {\n        KtStats kt_s = kt_stats(kt_ctx);\n        printf(\"STATS label=exit allocs=%\" PRIu64 \" adt_allocs=%\" PRIu64 \" reuses=%\" PRIu64 \" adt_reuses=%\" PRIu64 \" frees=%\" PRIu64 \" live_bytes=%\" PRIu64 \" continuation_allocs=%\" PRIu64 \"\\n\",\n               kt_s.allocations, kt_s.adt_allocs, kt_s.reuses, kt_s.adt_reuses, kt_s.frees, kt_s.live_bytes, kt_s.cont_allocs);\n        fflush(stdout);\n    }\n",

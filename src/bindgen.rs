@@ -54,6 +54,56 @@ pub struct ExportSig {
     pub doc: Option<String>,
 }
 
+/// v1.2: one baked `@kernel` exposed via `<pfx>_kernel_<name>` on a `--shared`
+/// library that carries device support.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKernelAbi {
+    /// Index into `kt_c11_kernels[]`.
+    pub index: usize,
+    /// Portable C11/Python identifier suffix (unique within the module).
+    pub name: String,
+    /// Original kernel key in `DeviceUnit::kernels` (e.g. `"add_f32"`, `"grad:loss"`).
+    pub key: String,
+    pub n_inputs: u32,
+    pub n_outputs: u32,
+    pub has_guard: bool,
+}
+
+/// Build the device-kernel ABI table from `lir.device.kernels`, giving each
+/// kernel a unique portable C11/Python identifier suffix.
+pub fn device_kernels_from_lir(lir: &crate::lir::Lir) -> Vec<DeviceKernelAbi> {
+    let mut used = std::collections::HashSet::<String>::new();
+    let mut out = Vec::with_capacity(lir.device.kernels.len());
+    for (index, k) in lir.device.kernels.iter().enumerate() {
+        let mut raw = k.key.replace("::", "_").replace(':', "_");
+        while raw.contains("__") {
+            raw = raw.replace("__", "_");
+        }
+        let mut base = c_ident(raw.trim_matches('_'));
+        while base.starts_with('_') {
+            base.remove(0);
+        }
+        if base.is_empty() {
+            base = format!("k{index}");
+        }
+        let mut name = base.clone();
+        let mut suffix = 1usize;
+        while !used.insert(name.clone()) {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        out.push(DeviceKernelAbi {
+            index,
+            name,
+            key: k.key.clone(),
+            n_inputs: k.n_inputs(),
+            n_outputs: k.n_user_outputs(),
+            has_guard: k.has_guard,
+        });
+    }
+    out
+}
+
 fn c_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for (i, ch) in raw.chars().enumerate() {
@@ -467,6 +517,643 @@ fn emit_dlpack_header_decls(s: &mut String, pfx: &str) {
     let _ = writeln!(s, "int32_t {pfx}_tensor_meta(KtCtx *ctx, KtHandle h, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
     let _ = writeln!(s, "void {pfx}_tensor_drop(KtCtx *ctx, KtHandle h);");
     let _ = writeln!(s);
+}
+
+fn emit_device_header_decls(s: &mut String, pfx: &str, device_kernels: &[DeviceKernelAbi]) {
+    let _ = writeln!(s, "/* v1.2 Device Session & kDLMetal / Device DLPack v1.0 C ABI. */");
+    let _ = writeln!(s, "#ifndef KER_DEVICE_HANDLE_TYPES_DEFINED");
+    let _ = writeln!(s, "#define KER_DEVICE_HANDLE_TYPES_DEFINED");
+    let _ = writeln!(s, "typedef struct KtDeviceSessionHandle KtDeviceSessionHandle;");
+    let _ = writeln!(s, "typedef struct KtDeviceTensorHandle KtDeviceTensorHandle;");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "/* Open/close a pinned accelerator session (e.g. \"metal\", \"reference\").");
+    let _ = writeln!(s, " * Verified ker.caps pins are registered automatically on first open. */");
+    let _ = writeln!(s, "int32_t {pfx}_device_open(KtCtx *ctx, const char *name, KtDeviceSessionHandle **out_sess);");
+    let _ = writeln!(s, "void {pfx}_device_close(KtCtx *ctx, KtDeviceSessionHandle *sess);");
+    let _ = writeln!(s, "int32_t {pfx}_device_info(KtCtx *ctx, KtDeviceSessionHandle *sess, KtBytesView *out_info);");
+    let _ = writeln!(s, "int32_t {pfx}_device_sync(KtCtx *ctx, KtDeviceSessionHandle *sess);");
+    let _ = writeln!(s, "/* Returns (kDLMetal=8, 0) on Metal, (kDLCPU=1, 0) on \"reference\". */");
+    let _ = writeln!(s, "int32_t {pfx}_device_dlpack_device(KtDeviceSessionHandle *sess, int32_t *out_type, int32_t *out_id);");
+    let _ = writeln!(s, "/* Copy-import a DLPack v1.0 tensor onto `sess` (always copies on device and");
+    let _ = writeln!(s, " * consumes dlm->deleter exactly once on every path, including error/trap). */");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_from_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, DLManagedTensorVersioned *dlm, KtDeviceTensorHandle **out_dt);");
+    let _ = writeln!(s, "/* Export a device tensor as DLPack v1.0. copy != 0 returns an independent copy");
+    let _ = writeln!(s, " * (DLPACK_FLAG_BITMASK_IS_COPIED); copy == 0 returns a pinned READ_ONLY view");
+    let _ = writeln!(s, " * blocking donation until the consumer deleter runs (safe on any thread even");
+    let _ = writeln!(s, " * after {pfx}_device_close and kt_ctx_free). */");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, int32_t copy, DLManagedTensorVersioned **out_dlm);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_host(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, KtOpaqueHandle **out_cpu_tensor);");
+    let _ = writeln!(s, "void {pfx}_device_tensor_drop(KtCtx *ctx, KtDeviceTensorHandle *dt);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_meta(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
+    let _ = writeln!(s, "int32_t {pfx}_device_stats(KtCtx *ctx, KtDeviceSessionHandle *sess, uint64_t *out_live_bytes, uint64_t *out_live_buffers, uint64_t *out_submissions, uint64_t *out_donations_hit, uint64_t *out_donations_miss);");
+    let _ = writeln!(s, "/* Run baked kernel `kernel_idx` on `sess` with optional per-input donate_mask");
+    let _ = writeln!(s, " * (donate_mask[i] != 0 transfers ownership of inputs[i] to the call). */");
+    let _ = writeln!(s, "int32_t {pfx}_device_kernel_run(KtCtx *ctx, KtDeviceSessionHandle *sess, uint32_t kernel_idx, KtDeviceTensorHandle *const *inputs, const uint8_t *donate_mask, uint32_t n_inputs, KtDeviceTensorHandle **outputs, uint32_t n_outputs);");
+    for k in device_kernels {
+        let mut params = vec!["KtCtx *ctx".to_string(), "KtDeviceSessionHandle *sess".to_string()];
+        for i in 0..k.n_inputs {
+            params.push(format!("KtDeviceTensorHandle *in{i}"));
+        }
+        for o in 0..k.n_outputs {
+            params.push(format!("KtDeviceTensorHandle **out{o}"));
+        }
+        let _ = writeln!(
+            s,
+            "/* Device-resident @kernel `{}` (index {}, {} in, {} out). */",
+            c_comment_safe(&k.key),
+            k.index,
+            k.n_inputs,
+            k.n_outputs
+        );
+        let _ = writeln!(s, "int32_t {pfx}_kernel_{}({});", c_ident(&k.name), params.join(", "));
+    }
+    let _ = writeln!(s);
+}
+
+/// Emit the strict-C11 device session, device DLPack v1.0, and direct
+/// `@kernel` C ABI shim for a shared Ker library carrying device support.
+pub fn emit_device_c_shim(module: &str, device_kernels: &[DeviceKernelAbi]) -> String {
+    let pfx = c_ident(module);
+    let mut s = String::new();
+    let _ = writeln!(s, "/* Generated by ker --emit-device-shim for module `{}` (ABI v{KER_EXPORT_ABI_VERSION}). */", c_comment_safe(module));
+    let _ = writeln!(s, "#include \"rt_device.h\"");
+    let _ = writeln!(s, "#include <string.h>");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "#ifndef KER_RT_STATUS_DEFINED");
+    let _ = writeln!(s, "#define KER_RT_STATUS_DEFINED");
+    let _ = writeln!(s, "enum {{ KT_STATUS_OK = 0, KT_STATUS_ABORT = 1, KT_STATUS_YIELD = 2, KT_STATUS_TRAP = 3 }};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s, "#ifndef KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "#define KER_RT_STATUS_INVALID_DEFINED");
+    let _ = writeln!(s, "enum {{ KT_STATUS_INVALID = 4 }};");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s, "#ifndef KER_DEVICE_HANDLE_TYPES_DEFINED");
+    let _ = writeln!(s, "#define KER_DEVICE_HANDLE_TYPES_DEFINED");
+    let _ = writeln!(s, "typedef struct KtDeviceSessionHandle KtDeviceSessionHandle;");
+    let _ = writeln!(s, "typedef struct KtDeviceTensorHandle KtDeviceTensorHandle;");
+    let _ = writeln!(s, "#endif");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_consume_dlpack_unentered(DLManagedTensorVersioned *src) {{");
+    let _ = writeln!(s, "    if (src && src->deleter) {{");
+    let _ = writeln!(s, "        void (*del)(DLManagedTensorVersioned *) = src->deleter;");
+    let _ = writeln!(s, "        src->deleter = NULL;");
+    let _ = writeln!(s, "        del(src);");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 1. <pfx>_device_open
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    const char *name;");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevOpenFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_open_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevOpenFrame *f = ({pfx}_DevOpenFrame *)arg;");
+    let _ = writeln!(s, "    kt_device_register_pins(c, kt_c11_device_pins, KT_C11_NPINS);");
+    let _ = writeln!(s, "    if (!f->has_out || !f->name || !f->name[0]) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_open: invalid arguments\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceSession *sess = NULL;");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_open(c, f->name, &sess, &err);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK || !sess) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_open failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "    f->out = (KtDeviceSessionHandle *)(void *)sess;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_open(KtCtx *ctx, const char *name, KtDeviceSessionHandle **out_sess);");
+    let _ = writeln!(s, "int32_t {pfx}_device_open(KtCtx *ctx, const char *name, KtDeviceSessionHandle **out_sess) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevOpenFrame frame;");
+    let _ = writeln!(s, "    frame.name = name;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_sess != NULL);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_open_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    *out_sess = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 2. <pfx>_device_close
+    let _ = writeln!(s, "static void {pfx}_dev_close_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)arg;");
+    let _ = writeln!(s, "    if (kt_device_session_valid(c, s)) {{");
+    let _ = writeln!(s, "        kt_device_close(c, s);");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "void {pfx}_device_close(KtCtx *ctx, KtDeviceSessionHandle *sess);");
+    let _ = writeln!(s, "void {pfx}_device_close(KtCtx *ctx, KtDeviceSessionHandle *sess) {{");
+    let _ = writeln!(s, "    if (!ctx || !sess || kt_ctx_poisoned(ctx)) return;");
+    let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_dev_close_thunk, (void *)sess);");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 3. <pfx>_device_info
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    KtBytesView out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevInfoFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_info_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevInfoFrame *f = ({pfx}_DevInfoFrame *)arg;");
+    let _ = writeln!(s, "    if (!f->has_out) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_info: null out_info\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    const char *caps = kt_device_caps_cstr(c, (const KtDeviceSession *)(const void *)f->sess);");
+    let _ = writeln!(s, "    if (!caps) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_info: invalid or closed session\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    f->out.data = (const uint8_t *)caps;");
+    let _ = writeln!(s, "    f->out.len = strlen(caps);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_info(KtCtx *ctx, KtDeviceSessionHandle *sess, KtBytesView *out_info);");
+    let _ = writeln!(s, "int32_t {pfx}_device_info(KtCtx *ctx, KtDeviceSessionHandle *sess, KtBytesView *out_info) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevInfoFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.out.data = NULL;");
+    let _ = writeln!(s, "    frame.out.len = 0u;");
+    let _ = writeln!(s, "    frame.has_out = (out_info != NULL);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_info_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    *out_info = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 4. <pfx>_device_sync
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevSyncFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_sync_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevSyncFrame *f = ({pfx}_DevSyncFrame *)arg;");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)(void *)f->sess;");
+    let _ = writeln!(s, "    if (!kt_device_session_valid(c, s)) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_sync: invalid or closed session\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_sync(c, s, &err);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_sync failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_sync(KtCtx *ctx, KtDeviceSessionHandle *sess);");
+    let _ = writeln!(s, "int32_t {pfx}_device_sync(KtCtx *ctx, KtDeviceSessionHandle *sess) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevSyncFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_sync_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    return frame.invalid ? KT_STATUS_INVALID : KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 5. <pfx>_device_dlpack_device
+    let _ = writeln!(s, "int32_t {pfx}_device_dlpack_device(KtDeviceSessionHandle *sess, int32_t *out_type, int32_t *out_id);");
+    let _ = writeln!(s, "int32_t {pfx}_device_dlpack_device(KtDeviceSessionHandle *sess, int32_t *out_type, int32_t *out_id) {{");
+    let _ = writeln!(s, "    return kt_device_dlpack_device((const KtDeviceSession *)(const void *)sess, out_type, out_id) == KT_DEV_ERR_OK ? KT_STATUS_OK : KT_STATUS_INVALID;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 6. <pfx>_device_tensor_from_dlpack_versioned
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    DLManagedTensorVersioned *src;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle *out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int entered;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevFromDlpackFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_from_dlpack_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevFromDlpackFrame *f = ({pfx}_DevFromDlpackFrame *)arg;");
+    let _ = writeln!(s, "    f->entered = 1;");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)(void *)f->sess;");
+    let _ = writeln!(s, "    if (!f->has_out || !f->src || !kt_device_session_valid(c, s)) {{");
+    let _ = writeln!(s, "        {pfx}_dev_consume_dlpack_unentered(f->src);");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, !f->has_out ? \"device_dlpack: null out_dt\" : (!f->src ? \"device_dlpack: null dlpack tensor\" : \"device_dlpack: invalid or closed session\") }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceTensor *dt = NULL;");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_dlpack_import_copy(c, s, f->src, &dt, &err);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK || !dt) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_tensor_from_dlpack_versioned failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "    f->out = (KtDeviceTensorHandle *)(void *)dt;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_from_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, DLManagedTensorVersioned *dlm, KtDeviceTensorHandle **out_dt);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_from_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, DLManagedTensorVersioned *dlm, KtDeviceTensorHandle **out_dt) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) {{");
+    let _ = writeln!(s, "        {pfx}_dev_consume_dlpack_unentered(dlm);");
+    let _ = writeln!(s, "        return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    {pfx}_DevFromDlpackFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.src = dlm;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_dt != NULL);");
+    let _ = writeln!(s, "    frame.entered = 0;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_from_dlpack_thunk, &frame);");
+    let _ = writeln!(s, "    if (!frame.entered) {{");
+    let _ = writeln!(s, "        {pfx}_dev_consume_dlpack_unentered(dlm);");
+    let _ = writeln!(s, "        return st == KT_STATUS_OK ? KT_STATUS_TRAP : st;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    *out_dt = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 7. <pfx>_device_tensor_to_dlpack_versioned
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle *dt;");
+    let _ = writeln!(s, "    int32_t copy;");
+    let _ = writeln!(s, "    DLManagedTensorVersioned *out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevToDlpackFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_to_dlpack_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevToDlpackFrame *f = ({pfx}_DevToDlpackFrame *)arg;");
+    let _ = writeln!(s, "    if (!f->has_out) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_dlpack: null out_dlm\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)(void *)f->sess;");
+    let _ = writeln!(s, "    const KtDeviceTensor *t = (const KtDeviceTensor *)(const void *)f->dt;");
+    let _ = writeln!(s, "    if (!kt_device_tensor_valid_for(c, s, t)) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_dlpack: invalid, closed, or mismatched-session device tensor\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    DLManagedTensorVersioned *dlm = NULL;");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_dlpack_export(c, s, t, f->copy ? 1 : 0, &dlm, &err);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK || !dlm) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_tensor_to_dlpack_versioned failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "    f->out = dlm;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, int32_t copy, DLManagedTensorVersioned **out_dlm);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_dlpack_versioned(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, int32_t copy, DLManagedTensorVersioned **out_dlm) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevToDlpackFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.dt = dt;");
+    let _ = writeln!(s, "    frame.copy = copy;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_dlm != NULL);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_to_dlpack_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    *out_dlm = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 8. <pfx>_device_tensor_to_host
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle *dt;");
+    let _ = writeln!(s, "    KtOpaqueHandle *out;");
+    let _ = writeln!(s, "    int has_out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevToHostFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_to_host_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevToHostFrame *f = ({pfx}_DevToHostFrame *)arg;");
+    let _ = writeln!(s, "    if (!f->has_out) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_to_host: null out_cpu_tensor\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)(void *)f->sess;");
+    let _ = writeln!(s, "    const KtDeviceTensor *t = (const KtDeviceTensor *)(const void *)f->dt;");
+    let _ = writeln!(s, "    if (!kt_device_tensor_valid_for(c, s, t)) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_to_host: invalid, closed, or mismatched-session device tensor\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtTensor *host_t = NULL;");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_download(c, s, t, &host_t, &err);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK || !host_t) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_tensor_to_host failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    kt_handle_issue(c, &host_t->h);");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "    f->out = (KtOpaqueHandle *)(void *)host_t;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_host(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, KtOpaqueHandle **out_cpu_tensor);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_to_host(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, KtOpaqueHandle **out_cpu_tensor) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevToHostFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.dt = dt;");
+    let _ = writeln!(s, "    frame.out = NULL;");
+    let _ = writeln!(s, "    frame.has_out = (out_cpu_tensor != NULL);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_to_host_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    *out_cpu_tensor = frame.out;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 9. <pfx>_device_tensor_drop
+    let _ = writeln!(s, "static void {pfx}_dev_tensor_drop_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    KtDeviceTensor *t = (KtDeviceTensor *)arg;");
+    let _ = writeln!(s, "    if (kt_device_tensor_valid(c, t)) {{");
+    let _ = writeln!(s, "        kt_dev_tensor_drop(c, t);");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "void {pfx}_device_tensor_drop(KtCtx *ctx, KtDeviceTensorHandle *dt);");
+    let _ = writeln!(s, "void {pfx}_device_tensor_drop(KtCtx *ctx, KtDeviceTensorHandle *dt) {{");
+    let _ = writeln!(s, "    if (!ctx || !dt || kt_ctx_poisoned(ctx)) return;");
+    let _ = writeln!(s, "    (void)kt_ctx_run(ctx, {pfx}_dev_tensor_drop_thunk, (void *)dt);");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 10. <pfx>_device_tensor_meta
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle *dt;");
+    let _ = writeln!(s, "    uint16_t *out_dtype;");
+    let _ = writeln!(s, "    uint32_t *out_ndim;");
+    let _ = writeln!(s, "    int64_t *out_shape;");
+    let _ = writeln!(s, "    uint32_t shape_cap;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevTensorMetaFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_tensor_meta_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevTensorMetaFrame *f = ({pfx}_DevTensorMetaFrame *)arg;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_tensor_meta(c, (const KtDeviceSession *)(const void *)f->sess, (const KtDeviceTensor *)(const void *)f->dt, f->out_dtype, f->out_ndim, f->out_shape, f->shape_cap);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_tensor_meta: invalid, closed, or mismatched-session device tensor\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_meta(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap);");
+    let _ = writeln!(s, "int32_t {pfx}_device_tensor_meta(KtCtx *ctx, KtDeviceSessionHandle *sess, KtDeviceTensorHandle *dt, uint16_t *out_dtype, uint32_t *out_ndim, int64_t *out_shape, uint32_t shape_cap) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevTensorMetaFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.dt = dt;");
+    let _ = writeln!(s, "    frame.out_dtype = out_dtype;");
+    let _ = writeln!(s, "    frame.out_ndim = out_ndim;");
+    let _ = writeln!(s, "    frame.out_shape = out_shape;");
+    let _ = writeln!(s, "    frame.shape_cap = shape_cap;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_tensor_meta_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    return frame.invalid ? KT_STATUS_INVALID : KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 11. <pfx>_device_stats
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    KaStats out;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevStatsFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_stats_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevStatsFrame *f = ({pfx}_DevStatsFrame *)arg;");
+    let _ = writeln!(s, "    int32_t dst = kt_device_session_stats(c, (const KtDeviceSession *)(const void *)f->sess, &f->out);");
+    let _ = writeln!(s, "    if (dst != KT_DEV_ERR_OK) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_stats: invalid or closed session\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_stats(KtCtx *ctx, KtDeviceSessionHandle *sess, uint64_t *out_live_bytes, uint64_t *out_live_buffers, uint64_t *out_submissions, uint64_t *out_donations_hit, uint64_t *out_donations_miss);");
+    let _ = writeln!(s, "int32_t {pfx}_device_stats(KtCtx *ctx, KtDeviceSessionHandle *sess, uint64_t *out_live_bytes, uint64_t *out_live_buffers, uint64_t *out_submissions, uint64_t *out_donations_hit, uint64_t *out_donations_miss) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevStatsFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    memset(&frame.out, 0, sizeof frame.out);");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_stats_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    if (frame.invalid) return KT_STATUS_INVALID;");
+    let _ = writeln!(s, "    if (out_live_bytes) *out_live_bytes = frame.out.live_bytes;");
+    let _ = writeln!(s, "    if (out_live_buffers) *out_live_buffers = frame.out.live_buffers;");
+    let _ = writeln!(s, "    if (out_submissions) *out_submissions = frame.out.submissions;");
+    let _ = writeln!(s, "    if (out_donations_hit) *out_donations_hit = frame.out.donations_hit;");
+    let _ = writeln!(s, "    if (out_donations_miss) *out_donations_miss = frame.out.donations_miss;");
+    let _ = writeln!(s, "    return KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 12. <pfx>_device_kernel_run
+    let _ = writeln!(s, "typedef struct {{");
+    let _ = writeln!(s, "    KtDeviceSessionHandle *sess;");
+    let _ = writeln!(s, "    uint32_t kernel_idx;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle *const *inputs;");
+    let _ = writeln!(s, "    const uint8_t *donate_mask;");
+    let _ = writeln!(s, "    uint32_t n_inputs;");
+    let _ = writeln!(s, "    KtDeviceTensorHandle **outputs;");
+    let _ = writeln!(s, "    uint32_t n_outputs;");
+    let _ = writeln!(s, "    int invalid;");
+    let _ = writeln!(s, "}} {pfx}_DevKernelRunFrame;");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "static void {pfx}_dev_kernel_run_thunk(KtCtx *c, void *arg) {{");
+    let _ = writeln!(s, "    {pfx}_DevKernelRunFrame *f = ({pfx}_DevKernelRunFrame *)arg;");
+    let _ = writeln!(s, "    KtDeviceSession *s = (KtDeviceSession *)(void *)f->sess;");
+    let _ = writeln!(s, "    if (!kt_device_session_valid(c, s)) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: invalid or closed session\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if ((size_t)f->kernel_idx >= KT_C11_NKERNELS) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: unknown kernel index\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    const KtKernelSpec *spec = &kt_c11_kernels[f->kernel_idx];");
+    let _ = writeln!(s, "    if (f->n_inputs != spec->n_inputs || f->n_outputs != spec->n_user_outputs) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: kernel arity mismatch\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if ((f->n_inputs > 0u && !f->inputs) || (f->n_outputs > 0u && !f->outputs)) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: null input/output buffer\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (f->n_inputs > 64u || f->n_outputs > 64u) {{");
+    let _ = writeln!(s, "        c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: kernel arity exceeds 64\" }};");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceTensor *in_ptrs[64];");
+    let _ = writeln!(s, "    uint8_t own_mask[64];");
+    let _ = writeln!(s, "    KtDeviceTensor *out_ptrs[64];");
+    let _ = writeln!(s, "    for (uint32_t i = 0u; i < f->n_inputs; i++) {{");
+    let _ = writeln!(s, "        KtDeviceTensor *t = (KtDeviceTensor *)(void *)f->inputs[i];");
+    let _ = writeln!(s, "        if (!kt_device_tensor_valid_for(c, s, t)) {{");
+    let _ = writeln!(s, "            c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: input tensor is invalid, closed, or belongs to another session\" }};");
+    let _ = writeln!(s, "            f->invalid = 1;");
+    let _ = writeln!(s, "            return;");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "        in_ptrs[i] = t;");
+    let _ = writeln!(s, "        own_mask[i] = (f->donate_mask && f->donate_mask[i] != 0u) ? 1u : 0u;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    for (uint32_t i = 0u; i < f->n_inputs; i++) {{");
+    let _ = writeln!(s, "        if (!own_mask[i]) continue;");
+    let _ = writeln!(s, "        for (uint32_t j = 0u; j < f->n_inputs; j++) {{");
+    let _ = writeln!(s, "            if (j != i && in_ptrs[j] == in_ptrs[i]) {{");
+    let _ = writeln!(s, "                c->error = (KtError){{ KT_ERR_INVALID, 0u, \"device_kernel_run: cannot donate an input tensor that is aliased in the same call\" }};");
+    let _ = writeln!(s, "                f->invalid = 1;");
+    let _ = writeln!(s, "                return;");
+    let _ = writeln!(s, "            }}");
+    let _ = writeln!(s, "        }}");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    KtDeviceProgram *prog = NULL;");
+    let _ = writeln!(s, "    KtHeader *err = NULL;");
+    let _ = writeln!(s, "    int32_t cst = kt_device_compile_cached(c, s, spec, &prog, &err);");
+    let _ = writeln!(s, "    if (cst != KT_DEV_ERR_OK || !prog) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_kernel_run: compile failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) {{ kt_drop(c, err); err = NULL; }}");
+    let _ = writeln!(s, "    int32_t rst = kt_device_run(c, s, prog, f->n_inputs ? in_ptrs : NULL, f->donate_mask ? own_mask : NULL, f->n_inputs, f->n_outputs ? out_ptrs : NULL, f->n_outputs, &err);");
+    let _ = writeln!(s, "    if (rst != KT_DEV_ERR_OK) {{");
+    let _ = writeln!(s, "        (void)kt_device_set_last_error(c, err, \"device_kernel_run: execute failed\");");
+    let _ = writeln!(s, "        f->invalid = 1;");
+    let _ = writeln!(s, "        return;");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    if (err) kt_drop(c, err);");
+    let _ = writeln!(s, "    for (uint32_t o = 0u; o < f->n_outputs; o++) {{");
+    let _ = writeln!(s, "        f->outputs[o] = (KtDeviceTensorHandle *)(void *)out_ptrs[o];");
+    let _ = writeln!(s, "    }}");
+    let _ = writeln!(s, "    c->error = (KtError){{ 0u, 0u, NULL }};");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+    let _ = writeln!(s, "int32_t {pfx}_device_kernel_run(KtCtx *ctx, KtDeviceSessionHandle *sess, uint32_t kernel_idx, KtDeviceTensorHandle *const *inputs, const uint8_t *donate_mask, uint32_t n_inputs, KtDeviceTensorHandle **outputs, uint32_t n_outputs);");
+    let _ = writeln!(s, "int32_t {pfx}_device_kernel_run(KtCtx *ctx, KtDeviceSessionHandle *sess, uint32_t kernel_idx, KtDeviceTensorHandle *const *inputs, const uint8_t *donate_mask, uint32_t n_inputs, KtDeviceTensorHandle **outputs, uint32_t n_outputs) {{");
+    let _ = writeln!(s, "    if (!ctx || kt_ctx_poisoned(ctx)) return KT_STATUS_TRAP;");
+    let _ = writeln!(s, "    {pfx}_DevKernelRunFrame frame;");
+    let _ = writeln!(s, "    frame.sess = sess;");
+    let _ = writeln!(s, "    frame.kernel_idx = kernel_idx;");
+    let _ = writeln!(s, "    frame.inputs = inputs;");
+    let _ = writeln!(s, "    frame.donate_mask = donate_mask;");
+    let _ = writeln!(s, "    frame.n_inputs = n_inputs;");
+    let _ = writeln!(s, "    frame.outputs = outputs;");
+    let _ = writeln!(s, "    frame.n_outputs = n_outputs;");
+    let _ = writeln!(s, "    frame.invalid = 0;");
+    let _ = writeln!(s, "    int32_t st = kt_ctx_run(ctx, {pfx}_dev_kernel_run_thunk, &frame);");
+    let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+    let _ = writeln!(s, "    return frame.invalid ? KT_STATUS_INVALID : KT_STATUS_OK;");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s);
+
+    // 13. Per-kernel direct device-resident wrappers <pfx>_kernel_<name>
+    for k in device_kernels {
+        let kn = c_ident(&k.name);
+        let mut params = vec!["KtCtx *ctx".to_string(), "KtDeviceSessionHandle *sess".to_string()];
+        for i in 0..k.n_inputs {
+            params.push(format!("KtDeviceTensorHandle *in{i}"));
+        }
+        for o in 0..k.n_outputs {
+            params.push(format!("KtDeviceTensorHandle **out{o}"));
+        }
+        let sig = format!("int32_t {pfx}_kernel_{kn}({})", params.join(", "));
+        let _ = writeln!(s, "{sig};");
+        let _ = writeln!(s, "{sig} {{");
+        if k.n_outputs > 0 {
+            let null_checks: Vec<String> = (0..k.n_outputs).map(|o| format!("!out{o}")).collect();
+            let _ = writeln!(s, "    if ({}) {{", null_checks.join(" || "));
+            let _ = writeln!(s, "        return {pfx}_device_kernel_run(ctx, sess, {}u, NULL, NULL, {}u, NULL, {}u);", k.index, k.n_inputs, k.n_outputs);
+            let _ = writeln!(s, "    }}");
+        }
+        if k.n_inputs > 0 {
+            let ins: Vec<String> = (0..k.n_inputs).map(|i| format!("in{i}")).collect();
+            let _ = writeln!(s, "    KtDeviceTensorHandle *ins[{}] = {{ {} }};", k.n_inputs, ins.join(", "));
+        }
+        if k.n_outputs > 0 {
+            let _ = writeln!(s, "    KtDeviceTensorHandle *outs[{}] = {{ NULL }};", k.n_outputs);
+        }
+        let in_arg = if k.n_inputs > 0 { "ins" } else { "NULL" };
+        let out_arg = if k.n_outputs > 0 { "outs" } else { "NULL" };
+        let _ = writeln!(
+            s,
+            "    int32_t st = {pfx}_device_kernel_run(ctx, sess, {}u, {in_arg}, NULL, {}u, {out_arg}, {}u);",
+            k.index, k.n_inputs, k.n_outputs
+        );
+        let _ = writeln!(s, "    if (st != KT_STATUS_OK) return st;");
+        for o in 0..k.n_outputs {
+            let _ = writeln!(s, "    *out{o} = outs[{o}];");
+        }
+        let _ = writeln!(s, "    return KT_STATUS_OK;");
+        let _ = writeln!(s, "}}");
+        let _ = writeln!(s);
+    }
+    s
 }
 
 /// Emit a strict-C11 DLPack v1.0 bridge shim for a shared Ker module exporting tensors.
@@ -885,9 +1572,21 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
 
 /// Emit a self-contained, strict-C11 embedder header (`KtHeader` remains opaque).
 pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> String {
+    emit_c_header_with_device(module, abi_hash, exports, false, &[])
+}
+
+/// Emit a self-contained, strict-C11 embedder header with optional v1.2
+/// device-session, `kDLMetal`/device DLPack, and direct `@kernel` declarations.
+pub fn emit_c_header_with_device(
+    module: &str,
+    abi_hash: &str,
+    exports: &[ExportSig],
+    has_device: bool,
+    device_kernels: &[DeviceKernelAbi],
+) -> String {
     let pfx = c_ident(module);
     let guard = format!("KER_EMBED_{}_H", pfx.to_ascii_uppercase());
-    let uses_tensors = exports_use_tensors(exports);
+    let uses_dlpack = exports_use_tensors(exports) || has_device;
     let mut s = String::new();
     let _ = writeln!(s, "/* Generated by ker --emit-header (ABI v{KER_EXPORT_ABI_VERSION}, hash {}). */", c_comment_safe(abi_hash));
     let _ = writeln!(s, "#ifndef {guard}");
@@ -934,8 +1633,11 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
     let _ = writeln!(s, " * kt_handle_drop traps (KT_STATUS_TRAP, KT_ERR_INVALID). */");
     let _ = writeln!(s, "int32_t kt_handle_drop(KtCtx *ctx, KtOpaqueHandle *handle);");
     let _ = writeln!(s);
-    if uses_tensors {
+    if uses_dlpack {
         emit_dlpack_header_decls(&mut s, &pfx);
+    }
+    if has_device {
+        emit_device_header_decls(&mut s, &pfx, device_kernels);
     }
     for ex in exports {
         if let Some(doc) = &ex.doc {
@@ -965,11 +1667,24 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
 
 /// Emit a typed Python 3 `ctypes` module wrapping a `--shared` Ker library.
 pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exports: &[ExportSig]) -> String {
+    emit_python_wrapper_with_device(module, lib_filename, abi_hash, exports, false, &[])
+}
+
+/// Emit a typed Python 3 `ctypes` module wrapping a `--shared` Ker library,
+/// including `KerDeviceSession` and `KerDeviceTensor` when `has_device` is true.
+pub fn emit_python_wrapper_with_device(
+    module: &str,
+    lib_filename: &str,
+    abi_hash: &str,
+    exports: &[ExportSig],
+    has_device: bool,
+    device_kernels: &[DeviceKernelAbi],
+) -> String {
     let pfx = c_ident(module);
     let uses_handles = exports
         .iter()
         .any(|e| matches!(e.ret, AbiTy::OpaqueHandle(_)) || e.params.iter().any(|p| matches!(p.ty, AbiTy::OpaqueHandle(_))));
-    let uses_tensors = exports_use_tensors(exports);
+    let uses_dlpack = exports_use_tensors(exports) || has_device;
     let mut s = String::new();
     let mod_doc = format!("Generated Python wrapper for Ker module `{}` (ABI v{KER_EXPORT_ABI_VERSION}, hash {}).", c_comment_safe(module), c_comment_safe(abi_hash));
     let _ = writeln!(s, "{}", py_str_lit(&mod_doc));
@@ -1017,7 +1732,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "class _KtF64Slice(ctypes.Structure):");
     let _ = writeln!(s, "    _fields_ = [(\"data\", ctypes.POINTER(ctypes.c_double)), (\"len\", ctypes.c_size_t)]");
     let _ = writeln!(s);
-    if uses_tensors {
+    if uses_dlpack {
         let _ = writeln!(s, "KT_TENSOR_MAX_NDIM = 16");
         let _ = writeln!(s, "KT_DTYPE_F64 = 1");
         let _ = writeln!(s, "KT_DTYPE_I64 = 4");
@@ -1038,6 +1753,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let _ = writeln!(s, "}}");
         let _ = writeln!(s);
         let _ = writeln!(s, "K_DL_CPU = 1");
+        let _ = writeln!(s, "K_DL_METAL = 8");
         let _ = writeln!(s, "K_DL_INT = 0");
         let _ = writeln!(s, "K_DL_UINT = 1");
         let _ = writeln!(s, "K_DL_FLOAT = 2");
@@ -1123,7 +1839,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let _ = writeln!(s, "    lib.kt_handle_drop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
         let _ = writeln!(s, "    lib.kt_handle_drop.restype = ctypes.c_int32");
     }
-    if uses_tensors {
+    if uses_dlpack {
         let _ = writeln!(s, "    lib.{pfx}_tensor_from_dlpack.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
         let _ = writeln!(s, "    lib.{pfx}_tensor_from_dlpack.restype = ctypes.c_int32");
         let _ = writeln!(s, "    lib.{pfx}_tensor_from_dlpack_versioned.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
@@ -1169,6 +1885,69 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let _ = writeln!(s, "    lib._dlpack_name_versioned = lib.{pfx}_dlpack_name_versioned()");
         let _ = writeln!(s, "    lib._dlpack_name_used_legacy = lib.{pfx}_dlpack_name_used_legacy()");
         let _ = writeln!(s, "    lib._dlpack_name_used_versioned = lib.{pfx}_dlpack_name_used_versioned()");
+    }
+    if has_device {
+        let _ = writeln!(s, "    lib.{pfx}_device_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_open.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_close.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
+        let _ = writeln!(s, "    lib.{pfx}_device_close.restype = None");
+        let _ = writeln!(s, "    lib.{pfx}_device_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_KtBytesView)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_info.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
+        let _ = writeln!(s, "    lib.{pfx}_device_sync.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_dlpack_device.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_dlpack_device.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_from_dlpack_versioned.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_from_dlpack_versioned.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_to_dlpack_versioned.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_to_dlpack_versioned.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_to_host.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_to_host.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_drop.argtypes = [ctypes.c_void_p, ctypes.c_void_p]");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_drop.restype = None");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_meta.argtypes = [");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint16),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint32),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_int64),");
+        let _ = writeln!(s, "        ctypes.c_uint32,");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s, "    lib.{pfx}_device_tensor_meta.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_stats.argtypes = [");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint64),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint64),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint64),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint64),");
+        let _ = writeln!(s, "        ctypes.POINTER(ctypes.c_uint64),");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s, "    lib.{pfx}_device_stats.restype = ctypes.c_int32");
+        let _ = writeln!(s, "    lib.{pfx}_device_kernel_run.argtypes = [");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_uint32,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_uint32,");
+        let _ = writeln!(s, "        ctypes.c_void_p,");
+        let _ = writeln!(s, "        ctypes.c_uint32,");
+        let _ = writeln!(s, "    ]");
+        let _ = writeln!(s, "    lib.{pfx}_device_kernel_run.restype = ctypes.c_int32");
+        for k in device_kernels {
+            let kn = c_ident(&k.name);
+            let mut kargs = vec!["ctypes.c_void_p".to_string(), "ctypes.c_void_p".to_string()];
+            for _ in 0..k.n_inputs {
+                kargs.push("ctypes.c_void_p".to_string());
+            }
+            for _ in 0..k.n_outputs {
+                kargs.push("ctypes.POINTER(ctypes.c_void_p)".to_string());
+            }
+            let _ = writeln!(s, "    lib.{pfx}_kernel_{kn}.argtypes = [{}]", kargs.join(", "));
+            let _ = writeln!(s, "    lib.{pfx}_kernel_{kn}.restype = ctypes.c_int32");
+        }
     }
     for ex in exports {
         let sym = c_ident(&ex.c_symbol);
@@ -1241,7 +2020,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        state = \"closed\" if self._ptr is None else hex(self._ptr)");
     let _ = writeln!(s, "        return f\"KerHandle({{self._kind}}, {{state}})\"");
     let _ = writeln!(s);
-    if uses_tensors {
+    if uses_dlpack {
         let _ = writeln!(s, "class KerTensor(KerHandle):");
         let _ = writeln!(s, "    \"\"\"An immutable Ker CPU tensor owned by one KerContext, supporting safe DLPack v1.0 interop.\"\"\"");
         let _ = writeln!(s);
@@ -1316,6 +2095,395 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let _ = writeln!(s, "            return f\"KerTensor({{hex(self._ptr)}})\"");
         let _ = writeln!(s);
     }
+    if has_device {
+        let _ = writeln!(s, "class _DonatedDeviceTensor:");
+        let _ = writeln!(s, "    \"\"\"Marker wrapper returned by KerDeviceSession.donate(dt) to donate a tensor buffer.\"\"\"");
+        let _ = writeln!(s, "    __slots__ = (\"tensor\",)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __init__(self, tensor: \"KerDeviceTensor\") -> None:");
+        let _ = writeln!(s, "        self.tensor = tensor");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class KerDeviceTensor:");
+        let _ = writeln!(s, "    \"\"\"An immutable Ker accelerator tensor owned by one KerDeviceSession (DLPack v1.0).\"\"\"");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    __slots__ = (\"_session\", \"_ctx\", \"_ptr\", \"__weakref__\")");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __init__(self, session: \"KerDeviceSession\", ptr: int) -> None:");
+        let _ = writeln!(s, "        self._session = session");
+        let _ = writeln!(s, "        self._ctx = session._ctx");
+        let _ = writeln!(s, "        self._ptr = ptr");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def closed(self) -> bool:");
+        let _ = writeln!(s, "        return self._ptr is None");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _raw_for(self, session: \"KerDeviceSession\") -> int:");
+        let _ = writeln!(s, "        if self._ptr is None:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceTensor is closed\")");
+        let _ = writeln!(s, "        if self._session is not session:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceTensor belongs to another KerDeviceSession\")");
+        let _ = writeln!(s, "        if session._sess is None or not session._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        return self._ptr");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def dtype_code(self) -> int:");
+        let _ = writeln!(s, "        dt, _ = self._session._tensor_meta(self)");
+        let _ = writeln!(s, "        return dt");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def dtype(self) -> str:");
+        let _ = writeln!(s, "        dt, _ = self._session._tensor_meta(self)");
+        let _ = writeln!(s, "        return _DTYPE_NAMES.get(dt, f\"unknown({{dt}})\")");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def shape(self) -> Tuple[int, ...]:");
+        let _ = writeln!(s, "        _, dims = self._session._tensor_meta(self)");
+        let _ = writeln!(s, "        return dims");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def ndim(self) -> int:");
+        let _ = writeln!(s, "        return len(self.shape)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __dlpack_device__(self) -> Tuple[int, int]:");
+        let _ = writeln!(s, "        self._raw_for(self._session)");
+        let _ = writeln!(s, "        return self._session.dlpack_device");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __dlpack__(");
+        let _ = writeln!(s, "        self,");
+        let _ = writeln!(s, "        stream: Optional[int] = None,");
+        let _ = writeln!(s, "        *,");
+        let _ = writeln!(s, "        max_version: Optional[Tuple[int, int]] = None,");
+        let _ = writeln!(s, "        dl_device: Optional[Tuple[int, int]] = None,");
+        let _ = writeln!(s, "        copy: Optional[bool] = None,");
+        let _ = writeln!(s, "    ) -> object:");
+        let _ = writeln!(s, "        _ = stream");
+        let _ = writeln!(s, "        ptr = self._raw_for(self._session)");
+        let _ = writeln!(s, "        dev = self._session.dlpack_device");
+        let _ = writeln!(s, "        if dl_device is not None and tuple(dl_device) != dev:");
+        let _ = writeln!(s, "            raise BufferError(f\"KerDeviceTensor resides on device {{dev}}, cannot export to {{tuple(dl_device)}}\")");
+        let _ = writeln!(s, "        if max_version is not None and tuple(max_version) < (1, 0):");
+        let _ = writeln!(s, "            raise BufferError(\"KerDeviceTensor requires DLPack v1.0+ (pass max_version=(1, 0))\")");
+        let _ = writeln!(s, "        do_copy = True if copy is None else bool(copy)");
+        let _ = writeln!(s, "        out_dlm = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_tensor_to_dlpack_versioned(");
+        let _ = writeln!(s, "            self._ctx._ctx, self._session._sess, ptr, 1 if do_copy else 0, ctypes.byref(out_dlm)");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        dlm_ptr = out_dlm.value");
+        let _ = writeln!(s, "        if not dlm_ptr:");
+        let _ = writeln!(s, "            raise KerError(\"device_tensor_to_dlpack_versioned returned NULL\")");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            return _PyCapsule_New(dlm_ptr, self._ctx._lib._dlpack_name_versioned, self._ctx._lib._dlpack_dtor_versioned)");
+        let _ = writeln!(s, "        except BaseException:");
+        let _ = writeln!(s, "            self._ctx._lib.{pfx}_dlpack_delete_versioned(dlm_ptr)");
+        let _ = writeln!(s, "            raise");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def to_host(self) -> KerTensor:");
+        let _ = writeln!(s, "        \"\"\"Wait for device completion and copy this device tensor to a host KerTensor.\"\"\"");
+        let _ = writeln!(s, "        ptr = self._raw_for(self._session)");
+        let _ = writeln!(s, "        out_h = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_tensor_to_host(");
+        let _ = writeln!(s, "            self._ctx._ctx, self._session._sess, ptr, ctypes.byref(out_h)");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        return self._ctx._wrap_tensor(out_h.value)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def close(self) -> None:");
+        let _ = writeln!(s, "        ptr, self._ptr = self._ptr, None");
+        let _ = writeln!(s, "        ctx = self._ctx");
+        let _ = writeln!(s, "        if ptr is None or ctx is None:");
+        let _ = writeln!(s, "            return");
+        let _ = writeln!(s, "        if not ctx._ctx or ctx._lib.kt_ctx_poisoned(ctx._ctx):");
+        let _ = writeln!(s, "            return");
+        let _ = writeln!(s, "        ctx._lib.{pfx}_device_tensor_drop(ctx._ctx, ptr)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __enter__(self) -> \"KerDeviceTensor\":");
+        let _ = writeln!(s, "        return self");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __exit__(self, exc_type, exc, tb) -> None:");
+        let _ = writeln!(s, "        self.close()");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __del__(self) -> None:");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            self.close()");
+        let _ = writeln!(s, "        except Exception:");
+        let _ = writeln!(s, "            pass");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __repr__(self) -> str:");
+        let _ = writeln!(s, "        if self._ptr is None:");
+        let _ = writeln!(s, "            return \"KerDeviceTensor(closed)\"");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            dt, dims = self._session._tensor_meta(self)");
+        let _ = writeln!(s, "            return f\"KerDeviceTensor(device={{self._session.dlpack_device}}, dtype={{_DTYPE_NAMES.get(dt, dt)}}, shape={{dims}})\"");
+        let _ = writeln!(s, "        except Exception:");
+        let _ = writeln!(s, "            return f\"KerDeviceTensor({{hex(self._ptr)}})\"");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "class KerDeviceSession:");
+        let _ = writeln!(s, "    \"\"\"Scoped accelerator device session supporting DLPack v1.0 and direct @kernel execution.\"\"\"");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __init__(self, ctx: \"KerContext\", name: str, *, _owns_ctx: bool = False) -> None:");
+        let _ = writeln!(s, "        if not ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerContext is closed\")");
+        let _ = writeln!(s, "        self._ctx = ctx");
+        let _ = writeln!(s, "        self._owns_ctx = _owns_ctx");
+        let _ = writeln!(s, "        self._name = name");
+        let _ = writeln!(s, "        self._sess: Optional[int] = None");
+        let _ = writeln!(s, "        self._tensors = weakref.WeakSet()");
+        let _ = writeln!(s, "        out_sess = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "        status = ctx._lib.{pfx}_device_open(ctx._ctx, name.encode(\"utf-8\"), ctypes.byref(out_sess))");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            ctx._check_status(status)");
+        let _ = writeln!(s, "        except BaseException:");
+        let _ = writeln!(s, "            if _owns_ctx:");
+        let _ = writeln!(s, "                ctx.close()");
+        let _ = writeln!(s, "            raise");
+        let _ = writeln!(s, "        if not out_sess.value:");
+        let _ = writeln!(s, "            if _owns_ctx:");
+        let _ = writeln!(s, "                ctx.close()");
+        let _ = writeln!(s, "            raise KerError(\"device_open returned NULL session\")");
+        let _ = writeln!(s, "        self._sess = out_sess.value");
+        let _ = writeln!(s, "        dt = ctypes.c_int32(0)");
+        let _ = writeln!(s, "        did = ctypes.c_int32(0)");
+        let _ = writeln!(s, "        dst = ctx._lib.{pfx}_device_dlpack_device(self._sess, ctypes.byref(dt), ctypes.byref(did))");
+        let _ = writeln!(s, "        if dst != KT_STATUS_OK:");
+        let _ = writeln!(s, "            self.close()");
+        let _ = writeln!(s, "            raise KerError(\"device_dlpack_device failed\")");
+        let _ = writeln!(s, "        self._dlpack_device = (int(dt.value), int(did.value))");
+        let _ = writeln!(s, "        ctx._sessions.add(self)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def closed(self) -> bool:");
+        let _ = writeln!(s, "        return self._sess is None or not self._ctx._ctx");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    @property");
+        let _ = writeln!(s, "    def dlpack_device(self) -> Tuple[int, int]:");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        return self._dlpack_device");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __enter__(self) -> \"KerDeviceSession\":");
+        let _ = writeln!(s, "        return self");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __exit__(self, exc_type, exc, tb) -> None:");
+        let _ = writeln!(s, "        self.close()");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def close(self) -> None:");
+        let _ = writeln!(s, "        sess, self._sess = self._sess, None");
+        let _ = writeln!(s, "        ctx = getattr(self, \"_ctx\", None)");
+        let _ = writeln!(s, "        if sess is not None and ctx is not None and ctx._ctx and not ctx._lib.kt_ctx_poisoned(ctx._ctx):");
+        let _ = writeln!(s, "            ctx._lib.{pfx}_device_close(ctx._ctx, sess)");
+        let _ = writeln!(s, "        for t in list(getattr(self, \"_tensors\", ())):");
+        let _ = writeln!(s, "            t.close()");
+        let _ = writeln!(s, "        if getattr(self, \"_owns_ctx\", False) and ctx is not None:");
+        let _ = writeln!(s, "            self._owns_ctx = False");
+        let _ = writeln!(s, "            ctx.close()");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def __del__(self) -> None:");
+        let _ = writeln!(s, "        try:");
+        let _ = writeln!(s, "            self.close()");
+        let _ = writeln!(s, "        except Exception:");
+        let _ = writeln!(s, "            pass");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _wrap_tensor(self, ptr: Optional[int]) -> KerDeviceTensor:");
+        let _ = writeln!(s, "        if not ptr:");
+        let _ = writeln!(s, "            raise KerError(\"Ker device operation returned a NULL tensor handle\")");
+        let _ = writeln!(s, "        t = KerDeviceTensor(self, ptr)");
+        let _ = writeln!(s, "        self._tensors.add(t)");
+        let _ = writeln!(s, "        return t");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _tensor_meta(self, tensor: KerDeviceTensor) -> Tuple[int, Tuple[int, ...]]:");
+        let _ = writeln!(s, "        ptr = tensor._raw_for(self)");
+        let _ = writeln!(s, "        dtype = ctypes.c_uint16(0)");
+        let _ = writeln!(s, "        ndim = ctypes.c_uint32(0)");
+        let _ = writeln!(s, "        shape_buf = (ctypes.c_int64 * KT_TENSOR_MAX_NDIM)()");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_tensor_meta(");
+        let _ = writeln!(s, "            self._ctx._ctx, self._sess, ptr, ctypes.byref(dtype), ctypes.byref(ndim), shape_buf, KT_TENSOR_MAX_NDIM");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        return int(dtype.value), tuple(int(shape_buf[i]) for i in range(int(ndim.value)))");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def info(self) -> str:");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        out = _KtBytesView()");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_info(self._ctx._ctx, self._sess, ctypes.byref(out))");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        return ctypes.string_at(out.data, out.len).decode(\"utf-8\", \"replace\") if out.len else \"\"");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def sync(self) -> None:");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_sync(self._ctx._ctx, self._sess)");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def stats(self) -> dict:");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        live_b = ctypes.c_uint64(0)");
+        let _ = writeln!(s, "        live_bufs = ctypes.c_uint64(0)");
+        let _ = writeln!(s, "        subs = ctypes.c_uint64(0)");
+        let _ = writeln!(s, "        dhit = ctypes.c_uint64(0)");
+        let _ = writeln!(s, "        dmiss = ctypes.c_uint64(0)");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_stats(");
+        let _ = writeln!(s, "            self._ctx._ctx, self._sess, ctypes.byref(live_b), ctypes.byref(live_bufs), ctypes.byref(subs), ctypes.byref(dhit), ctypes.byref(dmiss)");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        return {{");
+        let _ = writeln!(s, "            \"live_bytes\": int(live_b.value),");
+        let _ = writeln!(s, "            \"live_buffers\": int(live_bufs.value),");
+        let _ = writeln!(s, "            \"submissions\": int(subs.value),");
+        let _ = writeln!(s, "            \"donations_hit\": int(dhit.value),");
+        let _ = writeln!(s, "            \"donations_miss\": int(dmiss.value),");
+        let _ = writeln!(s, "        }}");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def donate(self, tensor: KerDeviceTensor) -> _DonatedDeviceTensor:");
+        let _ = writeln!(s, "        \"\"\"Mark a KerDeviceTensor for buffer donation at its last use in a kernel call.\"\"\"");
+        let _ = writeln!(s, "        if not isinstance(tensor, KerDeviceTensor):");
+        let _ = writeln!(s, "            raise TypeError(\"donate expects a KerDeviceTensor, not \" + type(tensor).__name__)");
+        let _ = writeln!(s, "        tensor._raw_for(self)");
+        let _ = writeln!(s, "        return _DonatedDeviceTensor(tensor)");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def from_dlpack(self, obj: object) -> KerDeviceTensor:");
+        let _ = writeln!(s, "        \"\"\"Copy-import a DLPack v1.0 producer (or 'dltensor_versioned' PyCapsule) onto this device.\"\"\"");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        dev = self._dlpack_device");
+        let _ = writeln!(s, "        if hasattr(obj, \"__dlpack__\"):");
+        let _ = writeln!(s, "            src_dev = tuple(obj.__dlpack_device__()) if hasattr(obj, \"__dlpack_device__\") else None");
+        let _ = writeln!(s, "            try:");
+        let _ = writeln!(s, "                cap = obj.__dlpack__(max_version=(1, 0), dl_device=dev)");
+        let _ = writeln!(s, "            except TypeError:");
+        let _ = writeln!(s, "                if src_dev is None or src_dev == dev or src_dev == (K_DL_CPU, 0):");
+        let _ = writeln!(s, "                    cap = obj.__dlpack__(max_version=(1, 0))");
+        let _ = writeln!(s, "                else:");
+        let _ = writeln!(s, "                    raise BufferError(f\"cannot import DLPack tensor from device {{src_dev}} onto {{dev}}\")");
+        let _ = writeln!(s, "            except BufferError:");
+        let _ = writeln!(s, "                if src_dev == (K_DL_CPU, 0) and dev != (K_DL_CPU, 0):");
+        let _ = writeln!(s, "                    cap = obj.__dlpack__(max_version=(1, 0))");
+        let _ = writeln!(s, "                else:");
+        let _ = writeln!(s, "                    raise");
+        let _ = writeln!(s, "        else:");
+        let _ = writeln!(s, "            cap = obj");
+        let _ = writeln!(s, "        if _PyCapsule_IsValid_obj(cap, b\"dltensor_versioned\"):");
+        let _ = writeln!(s, "            dlm_ptr = _PyCapsule_GetPointer_obj(cap, b\"dltensor_versioned\")");
+        let _ = writeln!(s, "            if not dlm_ptr:");
+        let _ = writeln!(s, "                raise KerError(\"DLPack capsule contains NULL DLManagedTensorVersioned pointer\")");
+        let _ = writeln!(s, "            if _PyCapsule_SetName_obj(cap, self._ctx._lib._dlpack_name_used_versioned) != 0:");
+        let _ = writeln!(s, "                raise KerError(\"failed to mark DLPack capsule as 'used_dltensor_versioned'\")");
+        let _ = writeln!(s, "            out_dt = ctypes.c_void_p(0)");
+        let _ = writeln!(s, "            status = self._ctx._lib.{pfx}_device_tensor_from_dlpack_versioned(");
+        let _ = writeln!(s, "                self._ctx._ctx, self._sess, dlm_ptr, ctypes.byref(out_dt)");
+        let _ = writeln!(s, "            )");
+        let _ = writeln!(s, "            self._ctx._check_status(status)");
+        let _ = writeln!(s, "            return self._wrap_tensor(out_dt.value)");
+        let _ = writeln!(s, "        if _PyCapsule_IsValid_obj(cap, b\"used_dltensor_versioned\"):");
+        let _ = writeln!(s, "            raise KerError(\"DLPack capsule has already been consumed ('used_dltensor_versioned')\")");
+        let _ = writeln!(s, "        if _PyCapsule_IsValid_obj(cap, b\"used_dltensor\"):");
+        let _ = writeln!(s, "            raise KerError(\"DLPack capsule has already been consumed ('used_dltensor')\")");
+        let _ = writeln!(s, "        if _PyCapsule_IsValid_obj(cap, b\"dltensor\"):");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession.from_dlpack requires a DLPack v1.0 'dltensor_versioned' PyCapsule\")");
+        let _ = writeln!(s, "        raise KerError(\"expected a valid 'dltensor_versioned' PyCapsule from __dlpack__(max_version=(1, 0))\")");
+        let _ = writeln!(s);
+        let _ = writeln!(s, "    def _run_kernel_donating(self, kernel_idx: int, inputs: Sequence[object], n_outputs: int, donate: Sequence[int]) -> object:");
+        let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+        let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+        let _ = writeln!(s, "        n_in = len(inputs)");
+        let _ = writeln!(s, "        donate_set = set(donate)");
+        let _ = writeln!(s, "        ptrs = (ctypes.c_void_p * n_in)()" );
+        let _ = writeln!(s, "        mask = (ctypes.c_uint8 * n_in)()");
+        let _ = writeln!(s, "        donated_objs = []");
+        let _ = writeln!(s, "        for i, item in enumerate(inputs):");
+        let _ = writeln!(s, "            is_don = i in donate_set");
+        let _ = writeln!(s, "            if isinstance(item, _DonatedDeviceTensor):");
+        let _ = writeln!(s, "                is_don = True");
+        let _ = writeln!(s, "                dt = item.tensor");
+        let _ = writeln!(s, "            elif isinstance(item, KerDeviceTensor):");
+        let _ = writeln!(s, "                dt = item");
+        let _ = writeln!(s, "            else:");
+        let _ = writeln!(s, "                raise TypeError(\"kernel input must be a KerDeviceTensor, not \" + type(item).__name__)");
+        let _ = writeln!(s, "            ptrs[i] = dt._raw_for(self)");
+        let _ = writeln!(s, "            mask[i] = 1 if is_don else 0");
+        let _ = writeln!(s, "            if is_don:");
+        let _ = writeln!(s, "                donated_objs.append(dt)");
+        let _ = writeln!(s, "        outs = (ctypes.c_void_p * n_outputs)() if n_outputs > 0 else None");
+        let _ = writeln!(s, "        # Guard against aliased donation before entering C so Python handles stay consistent.");
+        let _ = writeln!(s, "        for i in range(n_in):");
+        let _ = writeln!(s, "            if mask[i]:");
+        let _ = writeln!(s, "                for j in range(n_in):");
+        let _ = writeln!(s, "                    if j != i and ptrs[j] == ptrs[i]:");
+        let _ = writeln!(s, "                        raise KerError(\"cannot donate an input tensor that is aliased in the same kernel call\")");
+        let _ = writeln!(s, "        for dt in donated_objs:");
+        let _ = writeln!(s, "            dt._ptr = None");
+        let _ = writeln!(s, "        status = self._ctx._lib.{pfx}_device_kernel_run(");
+        let _ = writeln!(s, "            self._ctx._ctx,");
+        let _ = writeln!(s, "            self._sess,");
+        let _ = writeln!(s, "            kernel_idx,");
+        let _ = writeln!(s, "            ctypes.cast(ptrs, ctypes.c_void_p) if n_in > 0 else None,");
+        let _ = writeln!(s, "            ctypes.cast(mask, ctypes.c_void_p) if n_in > 0 else None,");
+        let _ = writeln!(s, "            n_in,");
+        let _ = writeln!(s, "            ctypes.cast(outs, ctypes.c_void_p) if n_outputs > 0 else None,");
+        let _ = writeln!(s, "            n_outputs,");
+        let _ = writeln!(s, "        )");
+        let _ = writeln!(s, "        self._ctx._check_status(status)");
+        let _ = writeln!(s, "        if n_outputs == 0:");
+        let _ = writeln!(s, "            return None");
+        let _ = writeln!(s, "        if n_outputs == 1:");
+        let _ = writeln!(s, "            return self._wrap_tensor(outs[0])");
+        let _ = writeln!(s, "        return tuple(self._wrap_tensor(outs[o]) for o in range(n_outputs))");
+        let _ = writeln!(s);
+        for k in device_kernels {
+            let kn = c_ident(&k.name);
+            let py_kname = py_ident(&format!("kernel_{kn}"));
+            let mut sig_params = vec!["self".to_string()];
+            for i in 0..k.n_inputs {
+                sig_params.push(format!("in{i}: Union[KerDeviceTensor, _DonatedDeviceTensor]"));
+            }
+            sig_params.push("*".to_string());
+            sig_params.push("donate: Sequence[int] = ()".to_string());
+            let ret_hint = match k.n_outputs {
+                0 => "None",
+                1 => "KerDeviceTensor",
+                _ => "Tuple[KerDeviceTensor, ...]",
+            };
+            let _ = writeln!(s, "    def {py_kname}({}) -> {ret_hint}:", sig_params.join(", "));
+            let kdoc = format!("Run baked @kernel `{}` on this device session with zero host round-trips.", c_comment_safe(&k.key));
+            let _ = writeln!(s, "        {}", py_str_lit(&kdoc));
+            let _ = writeln!(s, "        if self._sess is None or not self._ctx._ctx:");
+            let _ = writeln!(s, "            raise KerError(\"KerDeviceSession is closed\")");
+            let in_names: Vec<String> = (0..k.n_inputs).map(|i| format!("in{i}")).collect();
+            let in_list = format!("[{}]", in_names.join(", "));
+            let _ = writeln!(s, "        _inputs = {in_list}");
+            let _ = writeln!(s, "        if donate or any(isinstance(x, _DonatedDeviceTensor) for x in _inputs):");
+            let _ = writeln!(s, "            return self._run_kernel_donating({}, _inputs, {}, donate)", k.index, k.n_outputs);
+            let mut call_args = vec!["self._ctx._ctx".to_string(), "self._sess".to_string()];
+            for i in 0..k.n_inputs {
+                let _ = writeln!(s, "        if not isinstance(in{i}, KerDeviceTensor):");
+                let _ = writeln!(s, "            raise TypeError(\"in{i} must be a KerDeviceTensor, not \" + type(in{i}).__name__)");
+                let _ = writeln!(s, "        _p{i} = ctypes.c_void_p(in{i}._raw_for(self))");
+                call_args.push(format!("_p{i}"));
+            }
+            for o in 0..k.n_outputs {
+                let _ = writeln!(s, "        _o{o} = ctypes.c_void_p(0)");
+                call_args.push(format!("ctypes.byref(_o{o})"));
+            }
+            let _ = writeln!(s, "        _status = self._ctx._lib.{pfx}_kernel_{kn}({})", call_args.join(", "));
+            let _ = writeln!(s, "        self._ctx._check_status(_status)");
+            match k.n_outputs {
+                0 => {
+                    let _ = writeln!(s, "        return None");
+                }
+                1 => {
+                    let _ = writeln!(s, "        return self._wrap_tensor(_o0.value)");
+                }
+                _ => {
+                    let wrapped: Vec<String> = (0..k.n_outputs).map(|o| format!("self._wrap_tensor(_o{o}.value)")).collect();
+                    let _ = writeln!(s, "        return ({},)", wrapped.join(", "));
+                }
+            }
+            let _ = writeln!(s);
+        }
+    }
     let _ = writeln!(s, "class KerContext:");
     let _ = writeln!(s, "    \"\"\"Isolated Ker execution context (each instance owns its own heap and error state).\"\"\"");
     let _ = writeln!(s);
@@ -1323,6 +2491,9 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        self._lib = _load_library(lib_path)");
     let _ = writeln!(s, "        self._ctx = self._lib.kt_ctx_new()");
     let _ = writeln!(s, "        self._handles = weakref.WeakSet()");
+    if has_device {
+        let _ = writeln!(s, "        self._sessions = weakref.WeakSet()");
+    }
     let _ = writeln!(s, "        if not self._ctx:");
     let _ = writeln!(s, "            raise MemoryError(\"kt_ctx_new returned NULL\")");
     let _ = writeln!(s);
@@ -1335,6 +2506,11 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "    def close(self) -> None:");
     let _ = writeln!(s, "        ctx = getattr(self, \"_ctx\", None)");
     let _ = writeln!(s, "        if ctx:");
+    if has_device {
+        let _ = writeln!(s, "            for s in list(getattr(self, \"_sessions\", ())):");
+        let _ = writeln!(s, "                s._owns_ctx = False");
+        let _ = writeln!(s, "                s.close()");
+    }
     let _ = writeln!(s, "            # Handles die with their context: freeing it releases their memory.");
     let _ = writeln!(s, "            for h in list(getattr(self, \"_handles\", ())):");
     let _ = writeln!(s, "                h._ptr = None");
@@ -1353,7 +2529,7 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
     let _ = writeln!(s, "        self._handles.add(h)");
     let _ = writeln!(s, "        return h");
     let _ = writeln!(s);
-    if uses_tensors {
+    if uses_dlpack {
         let _ = writeln!(s, "    def _release_tensor(self, ptr: int) -> None:");
         let _ = writeln!(s, "        if not self._ctx or self._lib.kt_ctx_poisoned(self._ctx):");
         let _ = writeln!(s, "            return  # a trapped or closed context already freed its heap");
@@ -1464,6 +2640,12 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
         let _ = writeln!(s, "        ptr = handle._raw_for(self, \"Tensor\")");
         let _ = writeln!(s, "        handle._ptr = None");
         let _ = writeln!(s, "        return self._wrap_tensor(ptr)");
+        let _ = writeln!(s);
+    }
+    if has_device {
+        let _ = writeln!(s, "    def device(self, name: str) -> KerDeviceSession:");
+        let _ = writeln!(s, "        \"\"\"Open a scoped KerDeviceSession (e.g. 'metal' or 'reference') bound to this KerContext.\"\"\"");
+        let _ = writeln!(s, "        return KerDeviceSession(self, name, _owns_ctx=False)");
         let _ = writeln!(s);
     }
     let _ = writeln!(s, "    def __del__(self) -> None:");
@@ -1594,6 +2776,13 @@ pub fn emit_python_wrapper(module: &str, lib_filename: &str, abi_hash: &str, exp
                 let _ = writeln!(s, "        return [float(_out.data[i]) for i in range(_out.len)]");
             }
         }
+        let _ = writeln!(s);
+    }
+    if has_device {
+        let _ = writeln!(s, "def device(name: str, lib_path: Optional[Union[str, Path]] = None) -> KerDeviceSession:");
+        let _ = writeln!(s, "    \"\"\"Open a standalone KerDeviceSession backed by its own isolated KerContext.\"\"\"");
+        let _ = writeln!(s, "    ctx = KerContext(lib_path)");
+        let _ = writeln!(s, "    return KerDeviceSession(ctx, name, _owns_ctx=True)");
         let _ = writeln!(s);
     }
     s

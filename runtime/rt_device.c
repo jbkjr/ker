@@ -696,7 +696,7 @@ static int32_t ref_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *s
     if (!dev || !src || !out_buf) { consume_dlpack_once(src); return KA_E_PROTOCOL; }
     if (src->version.major != DLPACK_MAJOR_VERSION) { consume_dlpack_once(src); return KA_E_ABI; }
     const DLTensor *dl = &src->dl_tensor;
-    if (dl->device.device_type != kDLCPU) { consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
+    if (dl->device.device_type != kDLCPU || dl->device.device_id != 0) { consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
     uint32_t dtype = dltype_to_ka(dl->dtype);
     if (dtype == 0u) { consume_dlpack_once(src); return KA_E_DTYPE; }
     if (dl->ndim < 0 || dl->ndim > (int32_t)KER_ACCEL_MAX_RANK) { consume_dlpack_once(src); return KA_E_SHAPE; }
@@ -1788,6 +1788,9 @@ struct KtDeviceSession {
     _Atomic int      aborted;
     int              closed;
     int              is_reference;
+    int32_t          dlpack_device_type;
+    int32_t          dlpack_device_id;
+    uint64_t         host_donations_miss;
     KerAccelV1       vt;
     KaDevice        *dev;
     KtResource      *res;
@@ -1799,11 +1802,14 @@ struct KtDeviceSession {
 };
 
 struct KtDeviceCtxState {
-    const KtDevicePin *pins;
-    size_t             npins;
-    KtDeviceSession   *sessions;
-    KtDeviceTensor    *detached_tensors; /* tensors whose session closed while host handles may still drop */
-    KaStats            closed_stats; /* cumulative counters from closed/aborted sessions + host misses */
+    const KtDevicePin  *pins;
+    size_t              npins;
+    KtDeviceSession    *sessions;
+    KtDeviceTensor     *detached_tensors; /* tensors whose session closed while host handles may still drop */
+    KaStats             closed_stats; /* cumulative counters from closed/aborted sessions */
+    void               *aux;
+    KtDeviceAuxDrainFn  aux_drain_fn;
+    char                last_err[1024];
 };
 
 /* Global quarantine list for hung drivers that timed out on device_abort so
@@ -1928,6 +1934,7 @@ static void session_teardown(KtDeviceCtxState *st, KtDeviceSession *s, int is_ab
             st->closed_stats.donations_miss += final_st.donations_miss;
             st->closed_stats.pool_reuses    += final_st.pool_reuses;
         }
+        st->closed_stats.donations_miss += s->host_donations_miss;
         if (is_abort && dst == KA_E_TIMEOUT) {
             /* Driver hung on abort: quarantine handle without calling device_close or free! */
             quarantined = 1;
@@ -2076,6 +2083,29 @@ int32_t kt_device_open(KtCtx *c, const char *name, KtDeviceSession **out_dev, Kt
     }
     atomic_init(&sess->aborted, 0);
     sess->is_reference = is_reference;
+    if (is_reference) {
+        sess->dlpack_device_type = (int32_t)kDLCPU;
+        sess->dlpack_device_id = 0;
+    } else if (target && strncmp(target, "metal", 5u) == 0) {
+        sess->dlpack_device_type = (int32_t)kDLMetal;
+        const char *colon = strchr(target, ':');
+        sess->dlpack_device_id = (colon && isdigit((unsigned char)colon[1])) ? (int32_t)strtol(colon + 1, NULL, 10) : 0;
+    } else if (target && strncmp(target, "cuda", 4u) == 0) {
+        sess->dlpack_device_type = (int32_t)kDLCUDA;
+        const char *colon = strchr(target, ':');
+        sess->dlpack_device_id = (colon && isdigit((unsigned char)colon[1])) ? (int32_t)strtol(colon + 1, NULL, 10) : 0;
+    } else if (target && strncmp(target, "rocm", 4u) == 0) {
+        sess->dlpack_device_type = (int32_t)kDLROCM;
+        const char *colon = strchr(target, ':');
+        sess->dlpack_device_id = (colon && isdigit((unsigned char)colon[1])) ? (int32_t)strtol(colon + 1, NULL, 10) : 0;
+    } else if (target && strncmp(target, "vulkan", 6u) == 0) {
+        sess->dlpack_device_type = (int32_t)kDLVulkan;
+        const char *colon = strchr(target, ':');
+        sess->dlpack_device_id = (colon && isdigit((unsigned char)colon[1])) ? (int32_t)strtol(colon + 1, NULL, 10) : 0;
+    } else {
+        sess->dlpack_device_type = (int32_t)kDLCPU;
+        sess->dlpack_device_id = 0;
+    }
     sess->vt = vt;
     sess->dev = raw_dev;
     sess->owner_ctx = c;
@@ -2402,7 +2432,6 @@ int32_t kt_device_run(KtCtx *c, KtDeviceSession *dev, KtDeviceProgram *prog,
         return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_run: invalid session or arity", out_err_msg);
     }
 
-    KtDeviceCtxState *ctx_st = (KtDeviceCtxState *)c->device_state;
     uint32_t n_raw_outputs = n_user_outputs + (prog->has_guard ? 1u : 0u);
 
     KaBuffer **raw_in = n_inputs ? (KaBuffer **)calloc(n_inputs, sizeof *raw_in) : NULL;
@@ -2443,8 +2472,8 @@ int32_t kt_device_run(KtCtx *c, KtDeviceSession *dev, KtDeviceProgram *prog,
                 atomic_load_explicit(&dt->rc, memory_order_acquire) == 1 &&
                 pins == 0) {
                 donate_flags[i] = 1u;
-            } else if (ctx_st) {
-                ctx_st->closed_stats.donations_miss++;
+            } else {
+                dev->host_donations_miss++;
             }
         }
     }
@@ -2615,6 +2644,7 @@ void kt_device_ctx_stats(const KtCtx *c, KaStats *out_stats) {
             out_stats->donations_miss += cur.donations_miss;
             out_stats->pool_reuses    += cur.pool_reuses;
         }
+        out_stats->donations_miss += s->host_donations_miss;
     }
 }
 
@@ -2632,6 +2662,14 @@ void kt_device_ctx_drain_aborted(KtCtx *c) {
             session_teardown(st, s, 1, 0);
         }
         s = next;
+    }
+
+    if (st->aux_drain_fn && st->aux && (is_ctx_free || c->poisoned)) {
+        KtDeviceAuxDrainFn fn = st->aux_drain_fn;
+        void *aux = st->aux;
+        st->aux = NULL;
+        st->aux_drain_fn = NULL;
+        fn(c, aux, is_ctx_free);
     }
 
     if (is_ctx_free) {
@@ -2751,5 +2789,143 @@ int32_t kt_device_dlpack_export(KtCtx *c, KtDeviceSession *dev, const KtDeviceTe
         w->token = dt->pin_token;
     }
     *out_dlm = &w->dlm;
+    return KT_DEV_ERR_OK;
+}
+
+/* =========================================================================
+ * v1.2 Per-KtCtx Auxiliary State & Embedder Validation Helpers
+ * ========================================================================= */
+
+void *kt_device_ctx_get_aux(KtCtx *c) {
+    if (!c || !c->device_state) return NULL;
+    return ((KtDeviceCtxState *)c->device_state)->aux;
+}
+
+void kt_device_ctx_set_aux(KtCtx *c, void *aux, KtDeviceAuxDrainFn drain_fn) {
+    if (!c) return;
+    KtDeviceCtxState *st = ensure_ctx_state(c);
+    st->aux = aux;
+    st->aux_drain_fn = drain_fn;
+}
+
+const char *kt_device_set_last_error(KtCtx *c, KtHeader *err_str, const char *fallback) {
+    const char *msg = (fallback && fallback[0]) ? fallback : "device error";
+    if (!c) return msg;
+    KtDeviceCtxState *st = ensure_ctx_state(c);
+    const char *src = msg;
+    size_t len = strlen(msg);
+    if (err_str && err_str->desc_id == KT_D_STORAGE) {
+        const KtStorage *s = (const KtStorage *)(const void *)err_str;
+        if (s->data && s->bytes > 0u) {
+            src = (const char *)s->data;
+            len = (size_t)s->bytes;
+        }
+    }
+    if (len >= sizeof(st->last_err)) len = sizeof(st->last_err) - 1u;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        st->last_err[i] = (ch >= 0x20u && ch < 0x7Fu) ? (char)ch : ((ch == '\n' || ch == '\t') ? ' ' : '?');
+    }
+    st->last_err[len] = '\0';
+    if (err_str) kt_drop(c, err_str);
+    c->error = (KtError){ KT_ERR_INVALID, 0u, st->last_err };
+    return st->last_err;
+}
+
+int kt_device_session_valid(const KtCtx *c, const KtDeviceSession *dev) {
+    if (!c || !dev || !c->device_state) return 0;
+    const KtDeviceCtxState *st = (const KtDeviceCtxState *)c->device_state;
+    for (const KtDeviceSession *s = st->sessions; s; s = s->next) {
+        if (s == dev) return !s->closed && s->dev != NULL;
+    }
+    return 0;
+}
+
+int kt_device_tensor_valid_for(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt) {
+    if (!dt || !kt_device_session_valid(c, dev)) return 0;
+    for (const KtDeviceTensor *cur = dev->tensors; cur; cur = cur->next) {
+        if (cur == dt) return cur->buf != NULL && cur->session == dev;
+    }
+    return 0;
+}
+
+int kt_device_tensor_valid(const KtCtx *c, const KtDeviceTensor *dt) {
+    if (!c || !dt || !c->device_state) return 0;
+    const KtDeviceCtxState *st = (const KtDeviceCtxState *)c->device_state;
+    for (const KtDeviceSession *s = st->sessions; s; s = s->next) {
+        for (const KtDeviceTensor *cur = s->tensors; cur; cur = cur->next) {
+            if (cur == dt) return 1;
+        }
+    }
+    for (const KtDeviceTensor *cur = st->detached_tensors; cur; cur = cur->next) {
+        if (cur == dt) return 1;
+    }
+    return 0;
+}
+
+const char *kt_device_caps_cstr(const KtCtx *c, const KtDeviceSession *dev) {
+    if (!kt_device_session_valid(c, dev)) return NULL;
+    return dev->vt.caps ? dev->vt.caps : "";
+}
+
+int32_t kt_device_dlpack_device(const KtDeviceSession *dev, int32_t *out_type, int32_t *out_id) {
+    if (!dev || dev->closed || !out_type || !out_id) return KT_DEV_ERR_PLUGIN;
+    *out_type = dev->dlpack_device_type;
+    *out_id = dev->dlpack_device_id;
+    return KT_DEV_ERR_OK;
+}
+
+int32_t kt_device_compile_cached(KtCtx *c, KtDeviceSession *dev, const KtKernelSpec *spec,
+                                 KtDeviceProgram **out_prog, KtHeader **out_err_msg) {
+    if (out_prog) *out_prog = NULL;
+    if (out_err_msg) *out_err_msg = NULL;
+    if (!c || !dev || !spec || !spec->mlir_utf8 || !out_prog) {
+        return fail_dev(c, KT_DEV_ERR_PLUGIN, "kt_device_compile_cached: invalid arguments", out_err_msg);
+    }
+    char key[65];
+    if (spec->mlir_sha256 && strlen(spec->mlir_sha256) == 64u) {
+        memcpy(key, spec->mlir_sha256, 65u);
+    } else {
+        KtSha256 sha;
+        sha256_init(&sha);
+        sha256_update(&sha, (const uint8_t *)spec->mlir_utf8, (size_t)spec->mlir_len);
+        sha256_final_hex(&sha, key);
+    }
+    for (KtDeviceProgram *p = dev->programs; p; p = p->next) {
+        if (strcmp(p->cache_key, key) == 0 &&
+            p->n_inputs == spec->n_inputs &&
+            p->n_user_outputs == spec->n_user_outputs &&
+            p->has_guard == spec->has_guard) {
+            /* Borrowed from dev->programs (session_teardown frees all cached programs). */
+            *out_prog = p;
+            return KT_DEV_ERR_OK;
+        }
+    }
+    return kt_device_compile(c, dev, spec, out_prog, out_err_msg);
+}
+
+int32_t kt_device_tensor_meta(const KtCtx *c, const KtDeviceSession *dev, const KtDeviceTensor *dt,
+                              uint16_t *out_dtype, uint32_t *out_ndim,
+                              int64_t *out_shape, uint32_t shape_cap) {
+    if (!kt_device_tensor_valid_for(c, dev, dt)) return KT_DEV_ERR_PLUGIN;
+    if (!out_shape && shape_cap > 0u) return KT_DEV_ERR_PLUGIN;
+    if (out_dtype) *out_dtype = (uint16_t)dt->desc.dtype;
+    if (out_ndim) *out_ndim = dt->desc.rank;
+    if (out_shape) {
+        if (shape_cap < dt->desc.rank) {
+            for (uint32_t i = 0; i < shape_cap; i++) out_shape[i] = dt->desc.dims[i];
+            return KT_DEV_ERR_PLUGIN;
+        }
+        for (uint32_t i = 0; i < dt->desc.rank; i++) out_shape[i] = dt->desc.dims[i];
+    }
+    return KT_DEV_ERR_OK;
+}
+
+int32_t kt_device_session_stats(const KtCtx *c, const KtDeviceSession *dev, KaStats *out_stats) {
+    if (!out_stats) return KT_DEV_ERR_PLUGIN;
+    memset(out_stats, 0, sizeof *out_stats);
+    if (!kt_device_session_valid(c, dev)) return KT_DEV_ERR_PLUGIN;
+    if (dev->vt.device_stats(dev->dev, out_stats) != KA_OK) return KT_DEV_ERR_PLUGIN;
+    out_stats->donations_miss += dev->host_donations_miss;
     return KT_DEV_ERR_OK;
 }

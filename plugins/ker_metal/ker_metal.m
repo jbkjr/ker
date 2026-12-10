@@ -2197,6 +2197,7 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     if (nbytes > 0u && !dl->data) { km_consume_dlpack_once(src); return KA_E_SHAPE; }
 
     if (dl->device.device_type == kDLCPU) {
+        if (dl->device.device_id != 0) { km_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
         size_t esz = khlo_dtype_size(dtype);
         uint8_t *flat = (nbytes > 0u) ? (uint8_t *)malloc((size_t)nbytes) : NULL;
         if (nbytes > 0u && !flat) { km_consume_dlpack_once(src); return KA_E_OOM; }
@@ -2225,6 +2226,7 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
     }
 
     if (dl->device.device_type == kDLMetal) {
+        if (dl->device.device_id != 0) { km_consume_dlpack_once(src); return KA_E_UNAVAILABLE; }
         @autoreleasepool {
             /* Validate C-contiguous strides for GPU-to-GPU blit */
             if (dl->strides && dl->ndim > 0) {
@@ -2241,9 +2243,14 @@ static int32_t km_dlpack_import_copy(KaDevice *dev, DLManagedTensorVersioned *sr
                     want *= dl->shape[r];
                 }
             }
+            id<MTLDevice> mtl_dev = (__bridge id<MTLDevice>)d->mtl_dev_retained;
             id<MTLBuffer> src_mb = (__bridge id<MTLBuffer>)dl->data;
-            if (nbytes > 0u && (!src_mb || dl->byte_offset > [src_mb length] ||
-                                nbytes > [src_mb length] - dl->byte_offset)) {
+            if (src_mb && [src_mb device].registryID != mtl_dev.registryID) {
+                km_consume_dlpack_once(src);
+                return KA_E_UNAVAILABLE;
+            }
+            if ((nbytes > 0u && !src_mb) ||
+                (src_mb && (dl->byte_offset > [src_mb length] || nbytes > [src_mb length] - dl->byte_offset))) {
                 km_consume_dlpack_once(src);
                 return KA_E_SHAPE;
             }

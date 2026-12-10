@@ -229,6 +229,41 @@ pub fn load_pins(root: &Path, names: &[String]) -> Result<Vec<DevicePin>, Vec<Pi
     }
 }
 
+/// v1.2: verify and load every `[device.<name>]` pin declared in the `ker.caps`
+/// at `root` (returning `Ok(vec![])` when no `ker.caps` file exists). Used by
+/// `ker build --shared` so a shared library exposing `@kernel`s / `KerDeviceSession`
+/// carries all verified device pins from the project root without needing a
+/// Ker-side `device::open("metal")` literal.
+pub fn load_all_pins(root: &Path) -> Result<Vec<DevicePin>, Vec<PinError>> {
+    let caps_path = root.join(crate::pkg::caps::CAPS_FILE);
+    if !caps_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let caps = match std::fs::read_to_string(&caps_path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| crate::pkg::caps::parse_caps(&t).map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(m) => return Err(vec![("E_CAPS_SYNTAX", m)]),
+    };
+    let mut pins = Vec::new();
+    let mut errs = Vec::new();
+    for (name, spec) in &caps.devices {
+        if name == REFERENCE_DEVICE {
+            continue;
+        }
+        match load_pin(root, spec) {
+            Ok(p) => pins.push(p),
+            Err(e) => errs.push(e),
+        }
+    }
+    if errs.is_empty() {
+        Ok(pins)
+    } else {
+        Err(errs)
+    }
+}
+
 fn resolve(root: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
     let abs = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };

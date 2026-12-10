@@ -37,8 +37,8 @@ use super::{digest_of, guard_no_symlinks, write_atomic, HashBuf, PkgError, PkgRe
 use crate::ast::{Block, Expr, ExprKind, FnDecl, InterpPart, ItemKind, Param, PlaceSeg, Stmt};
 use super::manifest::NativePathKind;
 use crate::native::link::{
-    build_linked_binary_with_native, compile_native_sources, compile_package_object, object_profile, resolve_pkg_config, CObject, CSourceInput, LinkedReport, NativeCompileInput, NativeLinkInputs, ObjectManifest,
-    PkgConfigFlags,
+    build_linked_binary_with_native, compile_native_sources, compile_package_object, object_profile, resolve_homebrew, resolve_pkg_config, CObject, CSourceInput, HomebrewFlags, LinkedReport,
+    NativeCompileInput, NativeLinkInputs, ObjectManifest, PkgConfigFlags,
 };
 use crate::native::NativeOptions;
 use crate::driver::{self, CheckOptions, Checked};
@@ -177,6 +177,56 @@ pub struct Kiface {
     pub devices: Vec<String>,
 }
 
+/// One platform subtable (`[native.macos]` or `[native.linux]`) in `.kiface`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativePlatformIface {
+    pub c_sources: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub include_dirs: Vec<String>,
+    pub libs: Vec<String>,
+    pub pkg_config: Vec<String>,
+    pub frameworks: Vec<String>,
+    pub homebrew: Vec<String>,
+}
+
+impl NativePlatformIface {
+    pub fn from_digest(d: &super::hash::NativePlatformDigest) -> NativePlatformIface {
+        let pairs = |v: &[super::hash::NativeFileDigest]| v.iter().map(|f| (f.path.clone(), f.digest.clone())).collect();
+        NativePlatformIface {
+            c_sources: pairs(&d.c_sources),
+            headers: pairs(&d.headers),
+            include_dirs: d.include_dirs.clone(),
+            libs: d.libs.clone(),
+            pkg_config: d.pkg_config.clone(),
+            frameworks: d.frameworks.clone(),
+            homebrew: d.homebrew.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.headers.is_empty()
+            && self.include_dirs.is_empty()
+            && self.libs.is_empty()
+            && self.pkg_config.is_empty()
+            && self.frameworks.is_empty()
+            && self.homebrew.is_empty()
+    }
+
+    pub fn to_json(&self) -> Json {
+        let files = |v: &[(String, String)]| Json::Array(v.iter().map(|(p, d)| Json::obj().with("path", p.as_str()).with("digest", d.as_str())).collect());
+        let strs = |v: &[String]| Json::Array(v.iter().map(|s| Json::from(s.as_str())).collect());
+        Json::obj()
+            .with("c_sources", files(&self.c_sources))
+            .with("headers", files(&self.headers))
+            .with("include_dirs", strs(&self.include_dirs))
+            .with("libs", strs(&self.libs))
+            .with("pkg_config", strs(&self.pkg_config))
+            .with("frameworks", strs(&self.frameworks))
+            .with("homebrew", strs(&self.homebrew))
+    }
+}
+
 /// A package's `[native]` metadata as clients and audits see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeIface {
@@ -187,7 +237,9 @@ pub struct NativeIface {
     pub include_dirs: Vec<String>,
     pub libs: Vec<String>,
     pub pkg_config: Vec<String>,
-    /// [`super::hash::NativeDigest::digest`]: over every C input.
+    pub macos: NativePlatformIface,
+    pub linux: NativePlatformIface,
+    /// [`super::hash::NativeDigest::digest`]: over every C input (portable across OSes).
     pub digest: String,
 }
 
@@ -200,6 +252,8 @@ impl NativeIface {
             include_dirs: d.include_dirs.clone(),
             libs: d.libs.clone(),
             pkg_config: d.pkg_config.clone(),
+            macos: NativePlatformIface::from_digest(&d.macos),
+            linux: NativePlatformIface::from_digest(&d.linux),
             digest: d.digest.clone(),
         }
     }
@@ -214,6 +268,8 @@ impl NativeIface {
             .with("include_dirs", strs(&self.include_dirs))
             .with("libs", strs(&self.libs))
             .with("pkg_config", strs(&self.pkg_config))
+            .with("macos", self.macos.to_json())
+            .with("linux", self.linux.to_json())
             .with("digest", self.digest.as_str())
     }
 }
@@ -469,6 +525,20 @@ impl Kiface {
             w.strs(&n.include_dirs);
             w.strs(&n.libs);
             w.strs(&n.pkg_config);
+            for plat in [&n.macos, &n.linux] {
+                for files in [&plat.c_sources, &plat.headers] {
+                    w.len(files.len());
+                    for (p, d) in files {
+                        w.str(p);
+                        w.str(d);
+                    }
+                }
+                w.strs(&plat.include_dirs);
+                w.strs(&plat.libs);
+                w.strs(&plat.pkg_config);
+                w.strs(&plat.frameworks);
+                w.strs(&plat.homebrew);
+            }
             w.str(&n.digest);
         }
         w.str(&self.numerical);
@@ -596,18 +666,36 @@ impl Kiface {
         }
         let capabilities = r.strs()?;
         let native = if r.bool()? {
-            let mut file_lists = Vec::new();
-            for _ in 0..2 {
+            let read_pairs = |r: &mut R<'_>| -> PkgResult<Vec<(String, String)>> {
                 let n = r.count(MIN_FIELD)?;
                 let mut files = R::vec(n)?;
                 for _ in 0..n {
                     files.push((r.str()?, r.str()?));
                 }
-                file_lists.push(files);
+                Ok(files)
+            };
+            let c_sources = read_pairs(&mut r)?;
+            let headers = read_pairs(&mut r)?;
+            let include_dirs = r.strs()?;
+            let libs = r.strs()?;
+            let pkg_config = r.strs()?;
+            let mut plats = Vec::with_capacity(2);
+            for _ in 0..2 {
+                let pc_sources = read_pairs(&mut r)?;
+                let pheaders = read_pairs(&mut r)?;
+                plats.push(NativePlatformIface {
+                    c_sources: pc_sources,
+                    headers: pheaders,
+                    include_dirs: r.strs()?,
+                    libs: r.strs()?,
+                    pkg_config: r.strs()?,
+                    frameworks: r.strs()?,
+                    homebrew: r.strs()?,
+                });
             }
-            let headers = file_lists.pop().unwrap_or_default();
-            let c_sources = file_lists.pop().unwrap_or_default();
-            Some(NativeIface { c_sources, headers, include_dirs: r.strs()?, libs: r.strs()?, pkg_config: r.strs()?, digest: r.str()? })
+            let linux = plats.pop().unwrap_or_default();
+            let macos = plats.pop().unwrap_or_default();
+            Some(NativeIface { c_sources, headers, include_dirs, libs, pkg_config, macos, linux, digest: r.str()? })
         } else {
             None
         };
@@ -641,7 +729,16 @@ impl Kiface {
             return Err(corrupt("`NativeFFI` and the [native] metadata disagree"));
         }
         if let Some(n) = &k.native {
-            let digests = n.c_sources.iter().chain(&n.headers).map(|(_, d)| d).chain(std::iter::once(&n.digest));
+            let digests = n
+                .c_sources
+                .iter()
+                .chain(&n.headers)
+                .chain(&n.macos.c_sources)
+                .chain(&n.macos.headers)
+                .chain(&n.linux.c_sources)
+                .chain(&n.linux.headers)
+                .map(|(_, d)| d)
+                .chain(std::iter::once(&n.digest));
             if let Some(bad) = digests.into_iter().find(|d| !super::is_sha256_digest(d)) {
                 return Err(corrupt(format!("[native] digest `{}` is not a sha256: digest", bad)));
             }
@@ -1993,12 +2090,16 @@ pub struct NativeCBuild {
     pub name: String,
     /// [`NativeDigest::digest`] of the package's native inputs.
     pub native_digest: String,
-    /// One per `c_sources` entry, in declaration order.
+    /// One per host `c_sources` entry, in declaration order.
     pub objects: Vec<CObject>,
     /// `-l` libraries the package (and its pkg-config entries) link.
     pub libs: Vec<String>,
-    /// `-L` directories from pkg-config.
+    /// `-L` directories from Homebrew and pkg-config.
     pub lib_dirs: Vec<PathBuf>,
+    /// macOS frameworks (`-framework <Name>`) from `[native.macos].frameworks`.
+    pub frameworks: Vec<String>,
+    /// Canonical resolved Homebrew prefixes (for cache/profile observability; never written to `ker.lock`).
+    pub homebrew_prefixes: Vec<PathBuf>,
 }
 
 impl NativeCBuild {
@@ -2018,7 +2119,18 @@ fn native_error(e: crate::native::NativeError) -> PkgError {
 /// A `[native]` C step's error keeps its own code (`E_NATIVE_C_COMPILE`,
 /// `E_NATIVE_PKG_CONFIG_FLAG`, ...).
 fn native_c_error(e: crate::native::NativeError) -> PkgError {
-    const KEPT: [&str; 8] = ["E_NATIVE_C_COMPILE", "E_NATIVE_PKG_CONFIG_FLAG", "E_NATIVE_PKG_CONFIG", "E_NATIVE_INVALID_LIB", "E_NATIVE_LINK", "E_CC_NOT_FOUND", "E_CC_FAILED", "E_IO"];
+    const KEPT: [&str; 10] = [
+        "E_NATIVE_C_COMPILE",
+        "E_NATIVE_PKG_CONFIG_FLAG",
+        "E_NATIVE_PKG_CONFIG",
+        "E_NATIVE_HOMEBREW",
+        "E_NATIVE_INVALID",
+        "E_NATIVE_INVALID_LIB",
+        "E_NATIVE_LINK",
+        "E_CC_NOT_FOUND",
+        "E_CC_FAILED",
+        "E_IO",
+    ];
     match KEPT.iter().find(|c| **c == e.code) {
         Some(code) => PkgError::new(code, e.message),
         None => native_error(e),
@@ -2282,6 +2394,11 @@ impl BuildCoordinator {
                         link_in.libs.push(l.clone());
                     }
                 }
+                for fw in &b.frameworks {
+                    if !link_in.frameworks.contains(fw) {
+                        link_in.frameworks.push(fw.clone());
+                    }
+                }
             }
             Some(build_linked_binary_with_native(&program, opts, &dep_objs, &link_in, &cache).map_err(native_error)?)
         } else {
@@ -2311,15 +2428,25 @@ impl BuildCoordinator {
                 return Err(PkgError::new("E_NATIVE_CHANGED", format!("the [native] inputs of `{}` changed during the build; rebuild", pkg.name)));
             }
         }
-        let pc = if spec.pkg_config.is_empty() { PkgConfigFlags::default() } else { resolve_pkg_config(&spec.pkg_config).map_err(native_c_error)? };
+        let host = spec.for_host();
+        let hb = if host.homebrew.is_empty() {
+            HomebrewFlags::default()
+        } else {
+            resolve_homebrew(&host.homebrew).map_err(native_c_error)?
+        };
+        let pc = if host.pkg_config.is_empty() {
+            PkgConfigFlags::default()
+        } else {
+            resolve_pkg_config(&host.pkg_config).map_err(native_c_error)?
+        };
         let mut sources = Vec::new();
-        for rel in &spec.c_sources {
+        for rel in &host.c_sources {
             let path = super::hash::resolve_native_path(&pkg.dir, rel, NativePathKind::CSource)?;
             let digest = nd.source_digest(rel).ok_or_else(|| PkgError::new("E_NATIVE_INVALID", format!("[native].c_sources `{}` has no digest", rel)))?.to_string();
             sources.push(CSourceInput { rel: rel.clone(), path, digest });
         }
         let mut include_dirs = Vec::new();
-        for rel in &spec.include_dirs {
+        for rel in &host.include_dirs {
             include_dirs.push(super::hash::resolve_native_path(&pkg.dir, rel, NativePathKind::IncludeDir)?);
         }
         let out_dir = self.native_dir(&pkg.name, profile).join("c");
@@ -2327,16 +2454,37 @@ impl BuildCoordinator {
         std::fs::create_dir_all(&out_dir).map_err(|e| PkgError::new("E_IO", format!("{}: {}", out_dir.display(), e)))?;
         guard_no_symlinks(&self.target_dir, &out_dir)?;
         let mut libs: Vec<String> = Vec::new();
-        for l in spec.libs.iter().chain(pc.libs.iter()) {
+        for l in host.libs.iter().chain(pc.libs.iter()) {
             if !libs.contains(l) {
                 libs.push(l.clone());
             }
         }
-        let lib_dirs = pc.lib_dirs.clone();
-        let input = NativeCompileInput { pkg: pkg.name.clone(), sources, include_dirs, native_digest: nd.digest.clone(), pkg_config: pc };
+        let mut lib_dirs: Vec<PathBuf> = Vec::new();
+        for d in hb.lib_dirs.iter().chain(pc.lib_dirs.iter()) {
+            if !lib_dirs.contains(d) {
+                lib_dirs.push(d.clone());
+            }
+        }
+        let homebrew_prefixes = hb.prefixes.clone();
+        let input = NativeCompileInput {
+            pkg: pkg.name.clone(),
+            sources,
+            include_dirs,
+            native_digest: nd.digest.clone(),
+            pkg_config: pc,
+            homebrew: hb,
+        };
         let objects = compile_native_sources(&input, opts, &out_dir).map_err(native_c_error)?;
         let compiled = objects.iter().filter(|o| o.compiled).count() as u32;
         self.stats.entry(pkg.name.clone()).or_default().native_c_builds += compiled;
-        Ok(Some(NativeCBuild { name: pkg.name.clone(), native_digest: nd.digest, objects, libs, lib_dirs }))
+        Ok(Some(NativeCBuild {
+            name: pkg.name.clone(),
+            native_digest: nd.digest,
+            objects,
+            libs,
+            lib_dirs,
+            frameworks: host.frameworks,
+            homebrew_prefixes,
+        }))
     }
 }

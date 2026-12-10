@@ -131,6 +131,8 @@ pub struct LinkedReport {
     pub native_objects: Vec<PathBuf>,
     /// `[native]` libraries linked as `-l<name>`, in link order.
     pub native_libs: Vec<String>,
+    /// `[native.macos]` frameworks linked as `-framework <Name>`, in link order.
+    pub native_frameworks: Vec<String>,
 }
 
 // ===========================================================================
@@ -219,26 +221,347 @@ pub fn parse_pkg_config_output(name: &str, text: &str) -> Result<PkgConfigFlags,
     Ok(dedup)
 }
 
+/// Fixed safe directories searched by the built-in `.pc` fallback when the
+/// `pkg-config` binary is absent on the host (e.g. macOS without Homebrew
+/// pkg-config installed).
+fn safe_pc_search_dirs(name: &str) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(format!("/opt/homebrew/opt/{name}/lib/pkgconfig")),
+        PathBuf::from("/opt/homebrew/lib/pkgconfig"),
+        PathBuf::from(format!("/usr/local/opt/{name}/lib/pkgconfig")),
+        PathBuf::from("/usr/local/lib/pkgconfig"),
+        PathBuf::from("/usr/lib/pkgconfig"),
+        PathBuf::from("/usr/lib/aarch64-linux-gnu/pkgconfig"),
+        PathBuf::from("/usr/lib/x86_64-linux-gnu/pkgconfig"),
+    ]
+}
+
+fn normalize_abs_path_str(p: &str) -> String {
+    if !p.starts_with('/') {
+        return p.to_string();
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+/// Safely expand `${var}` placeholders in a `.pc` value without running a
+/// shell. Bounded iterations prevent cyclic variable definitions.
+fn expand_pc_vars(raw: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut cur = raw.to_string();
+    for _ in 0..16 {
+        let mut next = String::with_capacity(cur.len());
+        let bytes = cur.as_bytes();
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'$' {
+                    next.push('$');
+                    i += 2;
+                    continue;
+                }
+                if bytes[i + 1] == b'{' {
+                    if let Some(rel_end) = cur[i + 2..].find('}') {
+                        let key = &cur[i + 2..i + 2 + rel_end];
+                        if let Some(val) = vars.get(key) {
+                            next.push_str(val);
+                            i = i + 2 + rel_end + 1;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = cur[i..].chars().next().unwrap();
+            next.push(ch);
+            i += ch.len_utf8();
+        }
+        cur = next;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+fn normalize_flag_tokens(text: &str) -> String {
+    let mut out = Vec::new();
+    for tok in text.split_ascii_whitespace() {
+        if let Some(p) = tok.strip_prefix("-I") {
+            if p.starts_with('/') && !p.contains(['\\', '"', '\'', '`', '$', ';', '|', '&', '<', '>', '*', '?']) {
+                out.push(format!("-I{}", normalize_abs_path_str(p)));
+                continue;
+            }
+        } else if let Some(p) = tok.strip_prefix("-L") {
+            if p.starts_with('/') && !p.contains(['\\', '"', '\'', '`', '$', ';', '|', '&', '<', '>', '*', '?']) {
+                out.push(format!("-L{}", normalize_abs_path_str(p)));
+                continue;
+            }
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
+}
+
+/// Extract package names from a `.pc` `Requires:` value, skipping version
+/// constraints (`=`, `<`, `>`, `<=`, `>=`, `!=` and the version token).
+fn parse_pc_requires(val: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for raw_tok in val.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(tok, "=" | "<" | ">" | "<=" | ">=" | "!=") {
+            skip_next = true;
+            continue;
+        }
+        // Handle glued operator like `foo>=1.0`.
+        let name = tok.split(['=', '<', '>', '!']).next().unwrap_or("").trim();
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn find_pc_file(name: &str, extra_dir: Option<&Path>, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let fname = format!("{name}.pc");
+    if let Some(d) = extra_dir {
+        let p = d.join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for d in dirs {
+        let p = d.join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_pc_recursive(
+    name: &str,
+    extra_dir: Option<&Path>,
+    dirs: &[PathBuf],
+    visited: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<PkgConfigFlags, NativeError> {
+    if !crate::pkg::manifest::valid_native_lib_name(name) {
+        return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{name}` is not a plain pkg-config package name")));
+    }
+    if depth > 16 {
+        return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config `{name}` exceeded maximum Requires recursion depth")));
+    }
+    if !visited.insert(name.to_string()) {
+        return Ok(PkgConfigFlags::default());
+    }
+    let Some(pc_path) = find_pc_file(name, extra_dir, dirs) else {
+        return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config file `{name}.pc` not found in safe system/Homebrew directories")));
+    };
+    let meta = std::fs::metadata(&pc_path).map_err(|e| NativeError::new("E_NATIVE_PKG_CONFIG", format!("cannot read `{}`: {e}", pc_path.display())))?;
+    if meta.len() > 256 * 1024 {
+        return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config file `{}` exceeds 256 KiB limit", pc_path.display())));
+    }
+    let text = std::fs::read_to_string(&pc_path).map_err(|e| NativeError::new("E_NATIVE_PKG_CONFIG", format!("cannot read `{}`: {e}", pc_path.display())))?;
+    let parent_canon = pc_path.parent().and_then(|p| p.canonicalize().ok()).or_else(|| pc_path.parent().map(Path::to_path_buf));
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref p) = parent_canon {
+        vars.insert("pcfiledir".to_string(), p.display().to_string());
+    }
+    let mut cflags_parts: Vec<String> = Vec::new();
+    let mut libs_parts: Vec<String> = Vec::new();
+    let mut requires: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let line = match raw_line.find('#') {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let eq_pos = line.find('=');
+        let col_pos = line.find(':');
+        let is_var = match (eq_pos, col_pos) {
+            (Some(e), Some(c)) => e < c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if is_var {
+            let e = eq_pos.unwrap();
+            let k = line[..e].trim();
+            let v = line[e + 1..].trim();
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let expanded = expand_pc_vars(v, &vars);
+                vars.insert(k.to_string(), expanded);
+            }
+        } else if let Some(c) = col_pos {
+            let k = line[..c].trim();
+            let v = expand_pc_vars(line[c + 1..].trim(), &vars);
+            if k.eq_ignore_ascii_case("Cflags") {
+                if !v.is_empty() {
+                    cflags_parts.push(v);
+                }
+            } else if k.eq_ignore_ascii_case("Libs") {
+                if !v.is_empty() {
+                    libs_parts.push(v);
+                }
+            } else if k.eq_ignore_ascii_case("Requires") {
+                requires.extend(parse_pc_requires(&v));
+            }
+        }
+    }
+    let combined = normalize_flag_tokens(&format!("{} {}", cflags_parts.join(" "), libs_parts.join(" ")));
+    let mut flags = parse_pkg_config_output(name, &combined)?;
+    for req in requires {
+        let sub = resolve_pc_recursive(&req, parent_canon.as_deref(), dirs, visited, depth + 1)?;
+        flags.merge(sub);
+    }
+    Ok(flags)
+}
+
+/// Built-in safe `.pc` reader over explicit search directories (zero shell,
+/// passes all extracted flags through [`parse_pkg_config_output`]).
+pub fn resolve_pkg_config_from_pc_dirs(name: &str, dirs: &[PathBuf]) -> Result<PkgConfigFlags, NativeError> {
+    let mut visited = BTreeSet::new();
+    resolve_pc_recursive(name, None, dirs, &mut visited, 0)
+}
+
+/// Built-in safe `.pc` fallback over the fixed Homebrew/system pkgconfig
+/// directories when the `pkg-config` binary is absent on the host.
+pub fn resolve_pkg_config_builtin(name: &str) -> Result<PkgConfigFlags, NativeError> {
+    let dirs = safe_pc_search_dirs(name);
+    resolve_pkg_config_from_pc_dirs(name, &dirs)
+}
+
 /// Run `pkg-config --cflags --libs <name>` for each name (each a validated
 /// plain name, never a flag) and parse the output strictly
-/// ([`parse_pkg_config_output`]). `pkg-config` itself is a trusted host
-/// tool: no package-provided program ever runs.
+/// ([`parse_pkg_config_output`]). When the `pkg-config` binary is absent on
+/// the host (e.g. macOS), falls back to [`resolve_pkg_config_builtin`],
+/// reading `.pc` files directly from fixed safe directories with zero shell
+/// execution and passing all flags through [`parse_pkg_config_output`].
 pub fn resolve_pkg_config(names: &[String]) -> Result<PkgConfigFlags, NativeError> {
     let mut all = PkgConfigFlags::default();
     for name in names {
         if !crate::pkg::manifest::valid_native_lib_name(name) {
             return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{name}` is not a plain pkg-config package name")));
         }
-        let out = Command::new("pkg-config").arg("--cflags").arg("--libs").arg(name).output().map_err(|e| {
-            NativeError::new("E_NATIVE_PKG_CONFIG", format!("cannot run pkg-config for `{name}`: {e}"))
-        })?;
-        if !out.status.success() {
-            return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config does not know `{name}`: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        match Command::new("pkg-config").arg("--cflags").arg("--libs").arg(name).output() {
+            Ok(out) => {
+                if !out.status.success() {
+                    return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("pkg-config does not know `{name}`: {}", String::from_utf8_lossy(&out.stderr).trim())));
+                }
+                let text = String::from_utf8(out.stdout).map_err(|_| NativeError::new("E_NATIVE_PKG_CONFIG_FLAG", format!("pkg-config `{name}` emitted non-UTF-8 output")))?;
+                all.merge(parse_pkg_config_output(name, &text)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all.merge(resolve_pkg_config_builtin(name)?);
+            }
+            Err(e) => {
+                return Err(NativeError::new("E_NATIVE_PKG_CONFIG", format!("cannot run pkg-config for `{name}`: {e}")));
+            }
         }
-        let text = String::from_utf8(out.stdout).map_err(|_| NativeError::new("E_NATIVE_PKG_CONFIG_FLAG", format!("pkg-config `{name}` emitted non-UTF-8 output")))?;
-        all.merge(parse_pkg_config_output(name, &text)?);
     }
     Ok(all)
+}
+
+/// Resolved Homebrew formula directories (zero subprocesses; resolved ONLY
+/// under fixed `/opt/homebrew/opt/<name>` then `/usr/local/opt/<name>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HomebrewFlags {
+    /// Canonical resolved formula prefixes (recorded in build-profile / object
+    /// cache keys, never in `ker.lock`).
+    pub prefixes: Vec<PathBuf>,
+    /// `-I<prefix>/include` directories.
+    pub include_dirs: Vec<PathBuf>,
+    /// Allowed canonical include directories for depfile header verification
+    /// (both `<opt>/include` and canonical Cellar `include`).
+    pub allowed_inc_dirs: Vec<PathBuf>,
+    /// `-L<prefix>/lib` directories.
+    pub lib_dirs: Vec<PathBuf>,
+}
+
+impl HomebrewFlags {
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.include_dirs.is_empty() && self.lib_dirs.is_empty()
+    }
+
+    pub fn key_text(&self) -> String {
+        let dirs = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\u{1f}");
+        format!("HB_P={}\u{1e}HB_I={}\u{1e}HB_L={}", dirs(&self.prefixes), dirs(&self.include_dirs), dirs(&self.lib_dirs))
+    }
+}
+
+/// Resolve Homebrew formulas under explicit root prefixes (testing hook).
+pub fn resolve_homebrew_in(names: &[String], opt_roots: &[&Path]) -> Result<HomebrewFlags, NativeError> {
+    let mut out = HomebrewFlags::default();
+    let push_uniq = |v: &mut Vec<PathBuf>, p: PathBuf| {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    };
+    for name in names {
+        if !crate::pkg::manifest::valid_homebrew_name(name) {
+            return Err(NativeError::new("E_NATIVE_INVALID", format!("`{name}` is not a valid Homebrew formula name")));
+        }
+        let mut found = None;
+        for root in opt_roots {
+            let cand = root.join(name);
+            if !cand.is_dir() {
+                continue;
+            }
+            let Ok(canon) = cand.canonicalize() else { continue };
+            let inc = canon.join("include");
+            let lib = canon.join("lib");
+            if inc.is_dir() && lib.is_dir() {
+                found = Some((cand, canon, inc, lib));
+                break;
+            }
+        }
+        let Some((cand, canon, inc, lib)) = found else {
+            let tried: Vec<String> = opt_roots.iter().map(|r| r.join(name).display().to_string()).collect();
+            return Err(NativeError::new(
+                "E_NATIVE_HOMEBREW",
+                format!("Homebrew formula `{name}` (with include/ and lib/) not found under {}", tried.join(" or ")),
+            ));
+        };
+        push_uniq(&mut out.prefixes, canon.clone());
+        push_uniq(&mut out.include_dirs, inc.clone());
+        push_uniq(&mut out.lib_dirs, lib);
+        push_uniq(&mut out.allowed_inc_dirs, inc.canonicalize().unwrap_or(inc));
+        let opt_inc = cand.join("include");
+        push_uniq(&mut out.allowed_inc_dirs, opt_inc.canonicalize().unwrap_or(opt_inc));
+    }
+    Ok(out)
+}
+
+/// Zero-subprocess Homebrew resolution: resolves each validated formula name
+/// ONLY under fixed prefixes `/opt/homebrew/opt/<name>` then `/usr/local/opt/<name>`.
+pub fn resolve_homebrew(names: &[String]) -> Result<HomebrewFlags, NativeError> {
+    const ROOTS: [&str; 2] = ["/opt/homebrew/opt", "/usr/local/opt"];
+    let roots: Vec<&Path> = ROOTS.iter().map(Path::new).collect();
+    resolve_homebrew_in(names, &roots)
 }
 
 /// One C translation unit of a package's `[native]` table.
@@ -263,6 +586,9 @@ pub struct NativeCompileInput {
     /// include-directory file, so editing one recompiles.
     pub native_digest: String,
     pub pkg_config: PkgConfigFlags,
+    /// Resolved macOS Homebrew formula prefixes/include/lib dirs (pinned in
+    /// the object cache key, never in `ker.lock`).
+    pub homebrew: HomebrewFlags,
 }
 
 /// One compiled `[native]` C object.
@@ -279,7 +605,16 @@ pub struct CObject {
 
 fn cobject_key(profile: &str, input: &NativeCompileInput, src: &CSourceInput) -> String {
     let dirs: Vec<String> = input.include_dirs.iter().map(|d| d.display().to_string()).collect();
-    let text = format!("ker.cobj/v1\n{profile}\n{}\n{}\n{}\n{}\n{}\n{}", input.pkg, src.rel, src.digest, input.native_digest, dirs.join("\u{1f}"), input.pkg_config.key_text());
+    let text = format!(
+        "ker.cobj/v1\n{profile}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        input.pkg,
+        src.rel,
+        src.digest,
+        input.native_digest,
+        dirs.join("\u{1f}"),
+        input.pkg_config.key_text(),
+        input.homebrew.key_text()
+    );
     crate::sha256::sha256_hex(text.as_bytes())
 }
 
@@ -530,8 +865,15 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
     let tc = toolchain(opts)?;
     let profile = profile_key(opts, &tc);
     let mut include_dirs = input.include_dirs.clone();
+    include_dirs.extend(input.homebrew.include_dirs.iter().cloned());
     include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
-    let allowed_pc_inc: Vec<PathBuf> = input.pkg_config.include_dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+    let mut allowed_pc_inc: Vec<PathBuf> = input.pkg_config.include_dirs.iter().map(|d| d.canonicalize().unwrap_or_else(|_| d.clone())).collect();
+    for d in &input.homebrew.allowed_inc_dirs {
+        let c = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if !allowed_pc_inc.contains(&c) {
+            allowed_pc_inc.push(c);
+        }
+    }
     let mut out = Vec::new();
     for src in &input.sources {
         let pkg_root = infer_pkg_root(src);
@@ -562,17 +904,19 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
 }
 
 /// What a binary links besides Ker code: `[native]` C objects, `-L`
-/// directories from pkg-config and `-l` libraries (each a validated plain
-/// name; every flag is its own argument, never a shell word).
+/// directories from pkg-config / Homebrew, `-l` libraries, and macOS
+/// `-framework <Name>` pairs (every name validated; every flag is its own
+/// argument, never a shell word).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeLinkInputs {
     pub objects: Vec<PathBuf>,
     pub lib_dirs: Vec<PathBuf>,
     pub libs: Vec<String>,
+    pub frameworks: Vec<String>,
 }
 
 impl NativeLinkInputs {
-    fn link_flags(&self) -> Result<Vec<OsString>, NativeError> {
+    pub(crate) fn link_flags(&self) -> Result<Vec<OsString>, NativeError> {
         let mut flags: Vec<OsString> = Vec::new();
         for o in &self.objects {
             if !std::fs::symlink_metadata(o).map(|m| m.is_file()).unwrap_or(false) {
@@ -591,6 +935,15 @@ impl NativeLinkInputs {
                 return Err(NativeError::new("E_NATIVE_INVALID_LIB", format!("`{l}` is not a plain library name")));
             }
             flags.push(format!("-l{l}").into());
+        }
+        for fw in &self.frameworks {
+            if !crate::pkg::manifest::valid_macos_framework_name(fw) {
+                return Err(NativeError::new("E_NATIVE_INVALID", format!("`{fw}` is not a valid macOS framework name")));
+            }
+            if cfg!(target_os = "macos") {
+                flags.push("-framework".into());
+                flags.push(fw.clone().into());
+            }
         }
         Ok(flags)
     }
@@ -693,7 +1046,7 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<(crate::lir::Lir, cr
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let mut lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| super::fbip_error(program, &e).unwrap_or_else(|| super::lir_errors("lowering", e)))?;
-    if program.device.used {
+    if program.device.used || !program.device.kernels.is_empty() {
         lir.device = program.device.clone();
     }
     lir.entry_reads_args = program.entry_reads_args;
@@ -888,6 +1241,7 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
         warnings,
         native_objects: native.objects.clone(),
         native_libs: native.libs.clone(),
+        native_frameworks: native.frameworks.clone(),
     })
 }
 

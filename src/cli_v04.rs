@@ -323,15 +323,91 @@ impl DepCaps {
     }
 }
 
-/// A package's declarative `[native]` C packaging in `ker audit` (v0.6):
-/// what C it compiles and links, the digest the lockfile pins over those
-/// inputs, and whether the consumer granted `NativeFFI`.
+/// A platform-specific `[native.<os>]` subtable in `ker audit` (v1.2).
+struct NativePlatformAudit {
+    c_sources: Vec<String>,
+    include_dirs: Vec<String>,
+    headers: Vec<String>,
+    libs: Vec<String>,
+    pkg_config: Vec<String>,
+    frameworks: Vec<String>,
+    homebrew: Vec<String>,
+}
+
+impl NativePlatformAudit {
+    fn of(p: &crate::pkg::manifest::NativePlatformSpec) -> Self {
+        Self {
+            c_sources: p.c_sources.clone(),
+            include_dirs: p.include_dirs.clone(),
+            headers: p.headers.clone(),
+            libs: p.libs.clone(),
+            pkg_config: p.pkg_config.0.clone(),
+            frameworks: p.frameworks.clone(),
+            homebrew: p.homebrew.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.include_dirs.is_empty()
+            && self.headers.is_empty()
+            && self.libs.is_empty()
+            && self.pkg_config.is_empty()
+            && self.frameworks.is_empty()
+            && self.homebrew.is_empty()
+    }
+
+    fn to_json(&self) -> Json {
+        Json::obj()
+            .with("c_sources", self.c_sources.clone())
+            .with("include_dirs", self.include_dirs.clone())
+            .with("headers", self.headers.clone())
+            .with("libs", self.libs.clone())
+            .with("pkg_config", self.pkg_config.clone())
+            .with("frameworks", self.frameworks.clone())
+            .with("homebrew", self.homebrew.clone())
+    }
+
+    fn render(&self, label: &str, indent: &str, include_macos_keys: bool) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut s = format!("{indent}{label}:\n");
+        let sub = format!("{indent}  ");
+        for (k, v) in [
+            ("c_sources", &self.c_sources),
+            ("include_dirs", &self.include_dirs),
+            ("headers", &self.headers),
+            ("libs", &self.libs),
+            ("pkg_config", &self.pkg_config),
+        ] {
+            if !v.is_empty() {
+                s.push_str(&format!("{sub}{k}: {}\n", v.join(", ")));
+            }
+        }
+        if include_macos_keys {
+            for (k, v) in [("frameworks", &self.frameworks), ("homebrew", &self.homebrew)] {
+                if !v.is_empty() {
+                    s.push_str(&format!("{sub}{k}: {}\n", v.join(", ")));
+                }
+            }
+        }
+        s
+    }
+}
+
+/// A package's declarative `[native]` C packaging in `ker audit` (v0.6/v1.2):
+/// what C it compiles and links (including `[native.macos]` and `[native.linux]`),
+/// the digest the lockfile pins over those inputs, and whether the consumer
+/// granted `NativeFFI`.
 struct NativeAudit {
     c_sources: Vec<String>,
     include_dirs: Vec<String>,
     headers: Vec<String>,
     libs: Vec<String>,
     pkg_config: Vec<String>,
+    macos: NativePlatformAudit,
+    linux: NativePlatformAudit,
     native_digest: Option<String>,
     /// `None` for the root package (its own C code needs no grant);
     /// otherwise whether the root's `ker.caps` grants this dependency
@@ -348,6 +424,8 @@ impl NativeAudit {
             headers: spec.headers.clone(),
             libs: spec.libs.clone(),
             pkg_config: spec.pkg_config.0.clone(),
+            macos: NativePlatformAudit::of(&spec.macos),
+            linux: NativePlatformAudit::of(&spec.linux),
             native_digest: p.native_digest.clone(),
             native_ffi_granted,
         })
@@ -368,6 +446,8 @@ impl NativeAudit {
             .with("headers", self.headers.clone())
             .with("libs", self.libs.clone())
             .with("pkg_config", self.pkg_config.clone())
+            .with("macos", self.macos.to_json())
+            .with("linux", self.linux.to_json())
             .with("native_digest", self.native_digest.clone().map(Json::Str).unwrap_or(Json::Null))
             .with("requires", "NativeFFI")
             .with("native_ffi_granted", self.native_ffi_granted.map(Json::Bool).unwrap_or(Json::Null))
@@ -379,6 +459,8 @@ impl NativeAudit {
         for (k, v) in [("c_sources", &self.c_sources), ("include_dirs", &self.include_dirs), ("headers", &self.headers), ("libs", &self.libs), ("pkg_config", &self.pkg_config)] {
             s.push_str(&format!("{indent}{k}: {}\n", list(v)));
         }
+        s.push_str(&self.macos.render("macos", indent, true));
+        s.push_str(&self.linux.render("linux", indent, false));
         s.push_str(&format!("{indent}native_digest: {}\n", self.native_digest.as_deref().unwrap_or("none")));
         s.push_str(&format!("{indent}NativeFFI: {}\n", self.grant_text()));
         s

@@ -229,7 +229,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     diags.append(&mut typed.diagnostics);
     let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
-    let dev = crate::device_checks::check(&resolved, &typed, Path::new(&sources.get(entry).name));
+    let dev = crate::device_checks::check_with(&resolved, &typed, Path::new(&sources.get(entry).name), opts.shared_exports);
     diags.extend(dev.diagnostics);
     if opts.strict && !typed.holes.is_empty() {
         for h in &typed.holes {

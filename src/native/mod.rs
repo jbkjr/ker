@@ -123,6 +123,8 @@ struct Lowered {
     c: String,
     functions: usize,
     exports: Vec<crate::bindgen::ExportSig>,
+    has_device: bool,
+    device_kernels: Vec<crate::bindgen::DeviceKernelAbi>,
 }
 
 fn lir_errors(stage: &str, errs: Vec<String>) -> NativeError {
@@ -270,10 +272,10 @@ pub fn device_runtime_dir() -> Option<PathBuf> {
     (d.join("rt_device.c").is_file() && d.join("rt_device.h").is_file() && d.join("ker_accel_abi.h").is_file()).then_some(d)
 }
 
-/// [`device_runtime_dir`] for a program that uses `Device` (`None` for one
-/// that does not).
+/// [`device_runtime_dir`] for a program that uses `Device` or carries baked
+/// `@kernel`s (`None` for one that does not).
 pub fn device_runtime(program: &Program) -> Result<Option<PathBuf>, NativeError> {
-    if !program.device.used {
+    if !program.device.used && program.device.kernels.is_empty() {
         return Ok(None);
     }
     match device_runtime_dir() {
@@ -291,7 +293,8 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let functions = lowered.mir.defs.len();
     let mut lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
-    if program.device.used {
+    let has_device = program.device.used || !program.device.kernels.is_empty();
+    if has_device {
         lir.device = program.device.clone();
     }
     lir.entry_reads_args = program.entry_reads_args;
@@ -334,18 +337,26 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError
     } else {
         Vec::new()
     };
+    let device_kernels = if opts.shared && has_device {
+        crate::bindgen::device_kernels_from_lir(&lir)
+    } else {
+        Vec::new()
+    };
     let mut c = crate::c_emit_v2::emit_c11_with_config(&lir, &exports, &config).map_err(|e| lir_errors("C emission", e))?;
-    if opts.shared
-        && sigs.iter().any(|e| {
-            e.ret == crate::bindgen::AbiTy::Tensor
-                || e.params.iter().any(|p| p.ty == crate::bindgen::AbiTy::Tensor)
-        })
-    {
+    let uses_tensors = sigs.iter().any(|e| {
+        e.ret == crate::bindgen::AbiTy::Tensor
+            || e.params.iter().any(|p| p.ty == crate::bindgen::AbiTy::Tensor)
+    });
+    if opts.shared && (uses_tensors || has_device) {
         let module = shared_module_name(&opts.output);
         c.push('\n');
         c.push_str(&crate::bindgen::emit_dlpack_c_shim(&module));
+        if has_device {
+            c.push('\n');
+            c.push_str(&crate::bindgen::emit_device_c_shim(&module, &device_kernels));
+        }
     }
-    Ok(Lowered { c, functions, exports: sigs })
+    Ok(Lowered { c, functions, exports: sigs, has_device, device_kernels })
 }
 
 /// Translate a program to a single C11 translation unit targeting the
@@ -623,16 +634,34 @@ pub fn build_binary(
     }
     if opts.shared {
         let module = shared_module_name(&out_path);
-        let abi_hash = crate::sha256::sha256_hex(format!("{:?}", lowered.exports).as_bytes());
+        let abi_seed = if lowered.has_device {
+            format!("{:?}|device|{:?}", lowered.exports, lowered.device_kernels)
+        } else {
+            format!("{:?}", lowered.exports)
+        };
+        let abi_hash = crate::sha256::sha256_hex(abi_seed.as_bytes());
         let abi_hash = &abi_hash[..16];
         if let Some(ph) = &pinned_header {
-            let header = crate::bindgen::emit_c_header(&module, abi_hash, &lowered.exports);
+            let header = crate::bindgen::emit_c_header_with_device(
+                &module,
+                abi_hash,
+                &lowered.exports,
+                lowered.has_device,
+                &lowered.device_kernels,
+            );
             ph.write_bytes_atomic(header.as_bytes(), 0o644)
                 .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
         }
         if let Some(pp) = &pinned_python {
             let lib_file = out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let wrapper = crate::bindgen::emit_python_wrapper(&module, &lib_file, abi_hash, &lowered.exports);
+            let wrapper = crate::bindgen::emit_python_wrapper_with_device(
+                &module,
+                &lib_file,
+                abi_hash,
+                &lowered.exports,
+                lowered.has_device,
+                &lowered.device_kernels,
+            );
             pp.write_bytes_atomic(wrapper.as_bytes(), 0o644)
                 .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
         }

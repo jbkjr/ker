@@ -745,7 +745,45 @@ pub struct NativeFileDigest {
     pub digest: String,
 }
 
-/// Everything a package's `[native]` table feeds the C toolchain, hashed.
+/// Platform-specific `[native.<os>]` inputs, hashed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativePlatformDigest {
+    pub c_sources: Vec<NativeFileDigest>,
+    pub headers: Vec<NativeFileDigest>,
+    pub include_dirs: Vec<String>,
+    pub libs: Vec<String>,
+    pub pkg_config: Vec<String>,
+    pub frameworks: Vec<String>,
+    pub homebrew: Vec<String>,
+}
+
+impl NativePlatformDigest {
+    pub fn is_empty(&self) -> bool {
+        self.c_sources.is_empty()
+            && self.headers.is_empty()
+            && self.include_dirs.is_empty()
+            && self.libs.is_empty()
+            && self.pkg_config.is_empty()
+            && self.frameworks.is_empty()
+            && self.homebrew.is_empty()
+    }
+
+    pub fn to_json(&self) -> Json {
+        let files = |v: &[NativeFileDigest]| Json::Array(v.iter().map(|f| Json::obj().with("path", f.path.as_str()).with("digest", f.digest.as_str())).collect());
+        let strs = |v: &[String]| Json::Array(v.iter().map(|s| Json::from(s.as_str())).collect());
+        Json::obj()
+            .with("c_sources", files(&self.c_sources))
+            .with("headers", files(&self.headers))
+            .with("include_dirs", strs(&self.include_dirs))
+            .with("libs", strs(&self.libs))
+            .with("pkg_config", strs(&self.pkg_config))
+            .with("frameworks", strs(&self.frameworks))
+            .with("homebrew", strs(&self.homebrew))
+    }
+}
+
+/// Everything a package's `[native]` table (and its `[native.macos]` /
+/// `[native.linux]` subtables) feeds the C toolchain, hashed portably.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeDigest {
     /// In declaration order.
@@ -758,7 +796,11 @@ pub struct NativeDigest {
     pub include_dirs: Vec<String>,
     pub libs: Vec<String>,
     pub pkg_config: Vec<String>,
-    /// Over all of the above (`ker.native/v1`).
+    /// Hashed `[native.macos]` subtable (always hashed, even on Linux).
+    pub macos: NativePlatformDigest,
+    /// Hashed `[native.linux]` subtable (always hashed, even on macOS).
+    pub linux: NativePlatformDigest,
+    /// Over all of the above (`ker.native/v1`, portable across macOS and Linux).
     pub digest: String,
 }
 
@@ -838,46 +880,101 @@ fn collect_native_dir(pkg_dir: &std::path::Path, dir: &std::path::Path, recursiv
     Ok(())
 }
 
-/// Hash a package's `[native]` inputs: each C source and declared header
-/// (resolved with [`resolve_native_path`]), every file an `#include` can
-/// reach inside the package (the include directories and the parent
-/// directories of every C source and declared header, recursively, covering
-/// subdirectory headers and `.inc`/`.def` includes), and the library and
-/// pkg-config names. Editing any of them changes the digest, which keys the
-/// C objects, the `ker.lock` pin and the `.kiface`.
-pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::PkgResult<NativeDigest> {
+fn scan_native_paths(
+    pkg_dir: &std::path::Path,
+    c_sources_in: &[String],
+    headers_in: &[String],
+    include_dirs_in: &[String],
+    reachable: &mut BTreeMap<String, std::path::PathBuf>,
+    scanned_dirs: &mut std::collections::BTreeSet<std::path::PathBuf>,
+) -> super::PkgResult<(Vec<NativeFileDigest>, Vec<NativeFileDigest>)> {
     let mut c_sources = Vec::new();
-    let mut reachable: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
-    let mut scanned_dirs: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
-    for rel in &spec.c_sources {
+    for rel in c_sources_in {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::CSource)?;
         c_sources.push(native_file_digest(&path, rel)?);
         if let Some(parent) = path.parent() {
             if scanned_dirs.insert(parent.to_path_buf()) {
-                collect_native_dir(pkg_dir, parent, true, false, &mut reachable)?;
+                collect_native_dir(pkg_dir, parent, true, false, reachable)?;
             }
         }
     }
     let mut headers = Vec::new();
-    for rel in &spec.headers {
+    for rel in headers_in {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::Header)?;
         headers.push(native_file_digest(&path, rel)?);
         if let Some(parent) = path.parent() {
             if scanned_dirs.insert(parent.to_path_buf()) {
-                collect_native_dir(pkg_dir, parent, true, false, &mut reachable)?;
+                collect_native_dir(pkg_dir, parent, true, false, reachable)?;
             }
         }
     }
-    for rel in &spec.include_dirs {
+    for rel in include_dirs_in {
         let path = resolve_native_path(pkg_dir, rel, NativePathKind::IncludeDir)?;
         if scanned_dirs.insert(path.clone()) {
-            collect_native_dir(pkg_dir, &path, true, false, &mut reachable)?;
+            collect_native_dir(pkg_dir, &path, true, false, reachable)?;
         }
     }
+    Ok((c_sources, headers))
+}
+
+fn hash_platform_digest(h: &mut HashBuf, prefix: &str, p: &NativePlatformDigest) {
+    for (tag, files) in [("c_sources", &p.c_sources), ("headers", &p.headers)] {
+        h.str(&format!("{prefix}.{tag}")).u64(files.len() as u64);
+        for f in files {
+            h.str(&f.path).str(&f.digest);
+        }
+    }
+    for (tag, names) in [
+        ("include_dirs", &p.include_dirs),
+        ("libs", &p.libs),
+        ("pkg_config", &p.pkg_config),
+        ("frameworks", &p.frameworks),
+        ("homebrew", &p.homebrew),
+    ] {
+        h.str(&format!("{prefix}.{tag}")).u64(names.len() as u64);
+        for n in names {
+            h.str(n);
+        }
+    }
+}
+
+/// Hash a package's `[native]` inputs (including `[native.macos]` and
+/// `[native.linux]`): each C source and declared header (resolved with
+/// [`resolve_native_path`]), every file an `#include` can reach inside the
+/// package (the include directories and the parent directories of every C
+/// source and declared header, recursively, covering subdirectory headers and
+/// `.inc`/`.def` includes), and all library, pkg-config, framework and
+/// homebrew names. Editing any of them changes the digest, which keys the C
+/// objects, the `ker.lock` pin and the `.kiface`, identically on macOS and
+/// Linux.
+pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::PkgResult<NativeDigest> {
+    let mut reachable: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+    let mut scanned_dirs: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
+    let (c_sources, headers) = scan_native_paths(pkg_dir, &spec.c_sources, &spec.headers, &spec.include_dirs, &mut reachable, &mut scanned_dirs)?;
+    let (mac_c, mac_h) = scan_native_paths(pkg_dir, &spec.macos.c_sources, &spec.macos.headers, &spec.macos.include_dirs, &mut reachable, &mut scanned_dirs)?;
+    let (lin_c, lin_h) = scan_native_paths(pkg_dir, &spec.linux.c_sources, &spec.linux.headers, &spec.linux.include_dirs, &mut reachable, &mut scanned_dirs)?;
     let mut include_files = Vec::new();
     for (rel, path) in &reachable {
         include_files.push(native_file_digest(path, rel)?);
     }
+    let macos = NativePlatformDigest {
+        c_sources: mac_c,
+        headers: mac_h,
+        include_dirs: spec.macos.include_dirs.clone(),
+        libs: spec.macos.libs.clone(),
+        pkg_config: spec.macos.pkg_config.0.clone(),
+        frameworks: spec.macos.frameworks.clone(),
+        homebrew: spec.macos.homebrew.clone(),
+    };
+    let linux = NativePlatformDigest {
+        c_sources: lin_c,
+        headers: lin_h,
+        include_dirs: spec.linux.include_dirs.clone(),
+        libs: spec.linux.libs.clone(),
+        pkg_config: spec.linux.pkg_config.0.clone(),
+        frameworks: spec.linux.frameworks.clone(),
+        homebrew: spec.linux.homebrew.clone(),
+    };
     let mut h = HashBuf::new("ker.native/v1");
     for (tag, files) in [("c_sources", &c_sources), ("headers", &headers), ("include_files", &include_files)] {
         h.str(tag).u64(files.len() as u64);
@@ -891,6 +988,8 @@ pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::Pkg
             h.str(n);
         }
     }
+    hash_platform_digest(&mut h, "macos", &macos);
+    hash_platform_digest(&mut h, "linux", &linux);
     Ok(NativeDigest {
         c_sources,
         headers,
@@ -898,14 +997,21 @@ pub fn native_digest(pkg_dir: &std::path::Path, spec: &NativeSpec) -> super::Pkg
         include_dirs: spec.include_dirs.clone(),
         libs: spec.libs.clone(),
         pkg_config: spec.pkg_config.0.clone(),
+        macos,
+        linux,
         digest: h.digest(),
     })
 }
 
 impl NativeDigest {
-    /// The digest of the C source at `rel`.
+    /// The digest of the C source at `rel` (searching base and OS subtables).
     pub fn source_digest(&self, rel: &str) -> Option<&str> {
-        self.c_sources.iter().find(|f| f.path == rel).map(|f| f.digest.as_str())
+        self.c_sources
+            .iter()
+            .chain(self.macos.c_sources.iter())
+            .chain(self.linux.c_sources.iter())
+            .find(|f| f.path == rel)
+            .map(|f| f.digest.as_str())
     }
 
     pub fn to_json(&self) -> Json {
@@ -918,6 +1024,8 @@ impl NativeDigest {
             .with("include_dirs", strs(&self.include_dirs))
             .with("libs", strs(&self.libs))
             .with("pkg_config", strs(&self.pkg_config))
+            .with("macos", self.macos.to_json())
+            .with("linux", self.linux.to_json())
             .with("digest", self.digest.as_str())
     }
 }

@@ -195,17 +195,69 @@ pub fn attach_pins(c: &mut crate::driver::Checked, root: &Path) {
     c.diagnostics.extend(diags);
 }
 
+/// First non-generic `@kernel` function declared in the entry module, if any.
+fn first_entry_kernel(r: &Resolved, t: &Typed) -> Option<(SourceId, Span)> {
+    let entry = r.entry_module();
+    r.defs
+        .iter()
+        .find(|d| {
+            !d.is_std
+                && d.kind == DefKind::Fn
+                && d.module == entry
+                && r.fn_decl(d.id).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel))
+                && !t.schemes.get(&d.id).is_some_and(|sc| sc.kinds.iter().any(|k| !k.is_row()))
+        })
+        .map(|d| (d.source, d.span))
+}
+
 /// Every check above over the checked program whose entry file is
 /// `entry` (the `ker.caps` pins are read from its application root). A
 /// package-mode entry (`pkg:` or `kiface:`) is no file: its pins come from
 /// the workspace root through [`attach_pins`].
 pub fn check(r: &Resolved, t: &Typed, entry: &Path) -> DeviceFacts {
-    let mut facts = DeviceFacts { names: open_sites(r).into_keys().collect(), ..DeviceFacts::default() };
+    check_with(r, t, entry, false)
+}
+
+/// [`check`] with `shared_exports`: when building a `--shared` library that
+/// declares `@kernel`s or uses `std::device`, also verify and load all
+/// `[device.*]` pins from `ker.caps` at the application root so C/Python
+/// embedders can open any pinned device (e.g. `"metal"`) at runtime.
+pub fn check_with(r: &Resolved, t: &Typed, entry: &Path, shared_exports: bool) -> DeviceFacts {
+    let sites = open_sites(r);
+    let mut facts = DeviceFacts { names: sites.keys().cloned().collect(), ..DeviceFacts::default() };
     let entry_name = entry.to_string_lossy();
     if !entry_name.starts_with("pkg:") && !entry_name.starts_with("kiface:") {
-        let (pins, diags) = pins_at(r, &crate::device::caps_root(entry));
+        let root = crate::device::caps_root(entry);
+        let (pins, diags) = pins_at(r, &root);
         facts.pins = pins;
         facts.diagnostics = diags;
+        if shared_exports {
+            let kernel_site = first_entry_kernel(r, t);
+            if kernel_site.is_some() || !sites.is_empty() {
+                let (source, span) = kernel_site
+                    .or_else(|| sites.values().next().copied())
+                    .unwrap_or((r.modules[r.entry_module()].source, Span::DUMMY));
+                match crate::device::load_all_pins(&root) {
+                    Ok(all) => {
+                        for p in all {
+                            if !facts.pins.iter().any(|existing| existing.name == p.name) {
+                                facts.pins.push(p);
+                            }
+                        }
+                    }
+                    Err(errs) => {
+                        for (code, msg) in errs {
+                            if !facts.diagnostics.iter().any(|d| d.code == code && d.message.contains(&msg)) {
+                                facts.diagnostics.push(
+                                    Diagnostic::error(code, source, span, format!("Device pin in ker.caps is invalid: {msg}."))
+                                        .with_hint(pin_hint(code)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     exact_device(r, t, &mut facts.diagnostics);
     let donate = donate_def(r);

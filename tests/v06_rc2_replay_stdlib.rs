@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use ker::host::{net_addr, run_process, CaptureHost, NetTable};
 use ker::json::Json;
 use ker::mutate::{self, MutateOptions};
-use ker::native::link::{compile_native_sources, CSourceInput, NativeCompileInput, PkgConfigFlags};
+use ker::native::link::{compile_native_sources, CSourceInput, HomebrewFlags, NativeCompileInput, PkgConfigFlags};
 use ker::native::NativeOptions;
 use ker::pkg::hash::native_digest;
 use ker::pkg::kiface::BuildCoordinator;
@@ -476,6 +476,7 @@ fn item7_native_hashes_subdir_headers_and_inc_and_guards_outside_includes() {
         include_dirs: vec![],
         native_digest: esc_nd.digest,
         pkg_config: PkgConfigFlags::default(),
+        homebrew: HomebrewFlags::default(),
     };
     let out_dir = t.path("obj-out");
     let err = compile_native_sources(&esc_in, &NativeOptions::default(), &out_dir).unwrap_err();
@@ -498,6 +499,7 @@ fn item7_native_hashes_subdir_headers_and_inc_and_guards_outside_includes() {
         include_dirs: vec![],
         native_digest: w_nd.digest,
         pkg_config: PkgConfigFlags::default(),
+        homebrew: HomebrewFlags::default(),
     };
     let w_out = t.path("warm-out");
     let r1 = compile_native_sources(&w_in, &NativeOptions::default(), &w_out).unwrap();
