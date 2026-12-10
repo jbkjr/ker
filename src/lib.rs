@@ -17,6 +17,7 @@ pub mod eval;
 pub mod exhaust;
 pub mod fmt;
 pub mod fmt_spec;
+pub mod fs_atomic;
 pub mod hash;
 pub mod host;
 pub mod ids;

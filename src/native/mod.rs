@@ -346,101 +346,10 @@ fn compiler_candidates(opts: &NativeOptions) -> Vec<Vec<String>> {
     }
 }
 
-/// A private sibling of `output` for the linker to write
-/// (`.ker-link-<pid>-<counter>-<nanos>.tmp`: bounded, so a long `-o` name
-/// never makes it exceed `NAME_MAX`; Astra rc4 Low). Fable rc3 High: the linker never writes
-/// the final path itself, so concurrent builds sharing a target directory
-/// never see a half-written or missing executable; [`publish_linked`]
-/// renames the finished file into place.
-pub(crate) fn link_tmp_path(output: &Path) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let parent = output.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    parent.join(format!(".ker-link-{}-{}-{}.tmp", std::process::id(), n, nanos))
-}
-
-fn reject_symlink(target: &Path) -> Result<(), NativeError> {
-    match std::fs::symlink_metadata(target) {
-        Ok(m) if m.file_type().is_symlink() => Err(NativeError::new(
-            "E_TREE_SYMLINK",
-            format!("{} is a symlink; refusing to write build output through a symlink", target.display()),
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Write a build artifact (`--keep-c`, `--emit-header`, `--emit-python`) via
-/// a private `create_new` sibling temp file + atomic `rename`, refusing any
-/// symlink at `target` (Daybreak Blue DB-1 TOCTOU hardening). Even if an
-/// attacker swaps `target` to a symlink between the pre-rename `lstat` check
-/// and `rename`, POSIX `rename(2)` replaces the symlink entry itself and
-/// never opens or modifies the symlink target.
-fn write_output_atomic(target: &Path, bytes: &[u8]) -> Result<(), NativeError> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    reject_symlink(target)?;
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let (tmp, mut file) = loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let cand = parent.join(format!(".ker-out-{}-{}-{}.tmp", std::process::id(), n, nanos));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
-            Ok(f) => break (cand, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(NativeError::new("E_IO", format!("{}: {}", target.display(), e))),
-        }
-    };
-    let write_res = file.write_all(bytes).and_then(|()| file.flush());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(NativeError::new("E_IO", format!("{}: {}", target.display(), e)));
-    }
-    if let Err(e) = reject_symlink(target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        NativeError::new("E_IO", format!("{}: {}", target.display(), e))
-    })
-}
-
-/// Rename the linker's temporary output onto `output` (atomic on one file
-/// system). The temporary file is removed when the rename fails.
-pub(crate) fn publish_linked(tmp: &Path, output: &Path) -> Result<(), NativeError> {
-    if let Err(e) = reject_symlink(output) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e);
-    }
-    // macOS compilers drop debug info next to a binary linked with `-g`
-    // (`<tmp>.dSYM`); it follows the binary, best effort.
-    let with_dsym = |p: &Path| {
-        let mut s = p.as_os_str().to_os_string();
-        s.push(".dSYM");
-        PathBuf::from(s)
-    };
-    let tmp_dsym = with_dsym(tmp);
-    if tmp_dsym.is_dir() {
-        let out_dsym = with_dsym(output);
-        let _ = std::fs::remove_dir_all(&out_dsym);
-        if std::fs::rename(&tmp_dsym, &out_dsym).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp_dsym);
-        }
-    }
-    std::fs::rename(tmp, output).map_err(|e| {
-        let _ = std::fs::remove_file(tmp);
-        NativeError::new("E_IO", format!("{}: {}", output.display(), e))
-    })
+pub(crate) fn with_dsym(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(".dSYM");
+    PathBuf::from(s)
 }
 
 /// The platform's shared-library file extension.
@@ -473,12 +382,9 @@ pub fn build_binary(
             "optimization level must be 0–3",
         ));
     }
-    let lowered = if (opts.emit_header.is_some() || opts.emit_python.is_some()) && !opts.shared {
+    if (opts.emit_header.is_some() || opts.emit_python.is_some()) && !opts.shared {
         return Err(NativeError::new("E_NATIVE_UNSUPPORTED", "`--emit-header` / `--emit-python` need `--shared`"));
-    } else {
-        lower(program, opts)?
-    };
-    let c = &lowered.c;
+    }
     let io = |e: std::io::Error| NativeError::new("E_IO", e.to_string());
     // A shared library gets the platform extension unless one was given.
     let out_path = if opts.shared && opts.output.extension().is_none() {
@@ -492,16 +398,36 @@ pub fn build_binary(
         p.push(".c");
         PathBuf::from(p)
     };
-    reject_symlink(&output)?;
-    if opts.keep_c {
-        reject_symlink(&c_path)?;
-    }
-    if let Some(h) = &opts.emit_header {
-        reject_symlink(h)?;
-    }
-    if let Some(py) = &opts.emit_python {
-        reject_symlink(py)?;
-    }
+    // Daybreak Blue T4: pin every verified parent directory as an OwnedFd
+    // BEFORE lowering or invoking `cc`, so a parent-directory swap during
+    // compilation cannot redirect any output.
+    const WHY_OUT: &str = "refusing to write build output through a symlink";
+    let pinned_out = crate::fs_atomic::PinnedOutputTarget::pin_existing(&out_path, WHY_OUT)
+        .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
+    let pinned_c = if opts.keep_c {
+        Some(
+            crate::fs_atomic::PinnedOutputTarget::pin_existing(&c_path, WHY_OUT)
+                .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?,
+        )
+    } else {
+        None
+    };
+    let pinned_header = match &opts.emit_header {
+        Some(h) => Some(
+            crate::fs_atomic::PinnedOutputTarget::pin_existing(h, WHY_OUT)
+                .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?,
+        ),
+        None => None,
+    };
+    let pinned_python = match &opts.emit_python {
+        Some(py) => Some(
+            crate::fs_atomic::PinnedOutputTarget::pin_existing(py, WHY_OUT)
+                .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?,
+        ),
+        None => None,
+    };
+    let lowered = lower(program, opts)?;
+    let c = &lowered.c;
     let candidates = compiler_candidates(opts);
     // The runtime archive, built once per compiler configuration.
     let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: opts.shared, numerical: opts.numerical };
@@ -591,9 +517,14 @@ pub fn build_binary(
             flags.push(output.clone().into());
         }
     }
-    // Fable rc3 High: link into a private sibling, then rename it onto the
-    // final path, so a concurrent build never observes a partial output.
-    let link_tmp = link_tmp_path(&output);
+    // Daybreak Blue T4 + Fable rc3 High: link into our private 0o700 staging
+    // temp directory (never into `output`'s parent path, which could be swapped
+    // while `cc` runs), then publish into the pinned `dirfd`.
+    let link_tmp = temp.join(if opts.shared {
+        format!("linked.{}", dylib_ext())
+    } else {
+        "linked.bin".to_string()
+    });
     flags.push("-o".into());
     flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&rt_opts).into_iter().map(Into::into));
@@ -636,22 +567,33 @@ pub fn build_binary(
             format!("{cc}: {}\n{stderr}", result.status),
         ));
     }
-    publish_linked(&link_tmp, &output)?;
-    if opts.keep_c {
-        write_output_atomic(&c_path, c.as_bytes())?;
+    let link_tmp_dsym = with_dsym(&link_tmp);
+    if std::fs::symlink_metadata(&link_tmp_dsym).is_ok_and(|m| m.is_dir()) {
+        pinned_out
+            .publish_dsym_from(&link_tmp_dsym)
+            .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
+    }
+    pinned_out
+        .publish_file_from(&link_tmp, 0o755)
+        .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
+    if let Some(pc) = &pinned_c {
+        pc.write_bytes_atomic(c.as_bytes(), 0o644)
+            .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
     }
     if opts.shared {
         let module = shared_module_name(&out_path);
         let abi_hash = crate::sha256::sha256_hex(format!("{:?}", lowered.exports).as_bytes());
         let abi_hash = &abi_hash[..16];
-        if let Some(h) = &opts.emit_header {
+        if let Some(ph) = &pinned_header {
             let header = crate::bindgen::emit_c_header(&module, abi_hash, &lowered.exports);
-            write_output_atomic(h, header.as_bytes())?;
+            ph.write_bytes_atomic(header.as_bytes(), 0o644)
+                .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
         }
-        if let Some(py) = &opts.emit_python {
+        if let Some(pp) = &pinned_python {
             let lib_file = out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let wrapper = crate::bindgen::emit_python_wrapper(&module, &lib_file, abi_hash, &lowered.exports);
-            write_output_atomic(py, wrapper.as_bytes())?;
+            pp.write_bytes_atomic(wrapper.as_bytes(), 0o644)
+                .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
         }
     }
     let version = version_text.lines().next().unwrap_or_default();

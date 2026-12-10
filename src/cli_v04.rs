@@ -134,6 +134,10 @@ fn package_mode(cmd: &str, opts: &Opts, err: &mut dyn Write) -> Result<CheckMode
 /// `@kernel` functions as StableHLO MLIR.
 pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let tool = "ker build";
+    let pinned_out = match super::pin_stablehlo_target(opts, err) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
     let mut coord = BuildCoordinator::new(&target_dir(opts, root));
     coord.root_mode = match package_mode("build", opts, err) {
         Ok(m) => m,
@@ -143,7 +147,7 @@ pub(super) fn package_stablehlo(opts: &Opts, root: &Path, out: &mut dyn Write, e
         Ok(x) => x,
         Err(e) => return pkg_fail(opts, tool, root, &e, out, err),
     };
-    super::cmd_emit_stablehlo(&mut c, opts, Some((scope.name.as_str(), &scope.modules)), out, err)
+    super::cmd_emit_stablehlo(&mut c, opts, Some((scope.name.as_str(), &scope.modules)), pinned_out.as_ref(), out, err)
 }
 
 /// Run `cmd` on the package at `root`.
@@ -509,8 +513,13 @@ hint: choose another output with `-o PATH`.", t.display());
             return pkg_fail(opts, &format!("ker {}", cmd), root, &e, out, err);
         }
     }
-    if let Some(parent) = output.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if run_dir.is_none() {
+        if let Err(e) = crate::fs_atomic::PinnedOutputTarget::pin_or_create(
+            &output,
+            "build outputs are never written through a symlink",
+        ) {
+            return pkg_fail(opts, &format!("ker {}", cmd), root, &e.into_pkg_error(), out, err);
+        }
     }
     let numerical = crate::pkg::manifest::load_manifest(root).map(|m| m.numerical).unwrap_or_default();
     let nopts = NativeOptions { output, opt_level: opt, reuse: !opts.has("--no-reuse"), sanitize: opts.has("--asan"), stats: opts.has("--stats"), keep_c: opts.has("--keep-c"), numerical, ..NativeOptions::default() };
@@ -980,23 +989,39 @@ fn doc_modules(path: &str) -> Result<(Vec<DocModule>, Box<crate::driver::ModuleL
     Ok((mods, loader))
 }
 
-/// `ker doc --out <dir>`: no symlink at `<dir>`, at any directory leading
-/// to a relative `<dir>` (an absolute one is checked from `<dir>` itself:
-/// system paths such as macOS's `/tmp` are links), or at any output file.
-fn doc_out_guard(dir: &Path, files: &[PathBuf]) -> Result<(), PkgError> {
-    const WHY: &str = "`ker doc --out` never writes through a symlink";
-    crate::pkg::guard_out_dir(dir, WHY)?;
-    for f in files {
-        crate::pkg::guard_no_symlinks_for(dir, f, WHY)?;
-    }
-    if files.is_empty() {
-        crate::pkg::guard_no_symlinks_for(dir, dir, WHY)?;
-    }
-    Ok(())
-}
-
 pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    const WHY_DOC: &str = "`ker doc --out` never writes through a symlink";
     let path = opts.file(0).unwrap_or(".");
+    let is_test = opts.has("--test");
+    let format = opts.value("--format").unwrap_or("md");
+    if !is_test && format != "md" && format != "html" {
+        let _ = writeln!(err, "error: --format takes `html` or `md` (got `{}`)", format);
+        return 2;
+    }
+    // Daybreak Blue T4: when `--out` already exists, pin its verified `dirfd`
+    // BEFORE reading/checking sources; if it does not exist yet, still verify
+    // no ancestor symlink exists (including `nope/../lnk/api`) before doing
+    // work, and create it via `mkdirat` + `openat(O_NOFOLLOW)` once checked.
+    let pre_pinned = if !is_test {
+        if let Some(dir_str) = opts.value("--out") {
+            let dir = Path::new(dir_str);
+            match crate::fs_atomic::PinnedOutputDir::open_existing(dir, WHY_DOC) {
+                Ok(pinned) => Some(pinned),
+                Err(e) if e.is_not_found() => None,
+                Err(e) => {
+                    let pe = e.into_pkg_error();
+                    if opts.has("--json") {
+                        let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &pe).to_pretty());
+                    }
+                    return pkg_err(err, &pe);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (mods, loader) = match doc_modules(path) {
         Ok(m) => m,
         Err(f) => {
@@ -1009,49 +1034,54 @@ pub(super) fn cmd_doc(opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> 
             return f.code;
         }
     };
-    if opts.has("--test") {
+    if is_test {
         return doc_test(&mods, &*loader, opts.has("--json"), out);
-    }
-    let format = opts.value("--format").unwrap_or("md");
-    if format != "md" && format != "html" {
-        let _ = writeln!(err, "error: --format takes `html` or `md` (got `{}`)", format);
-        return 2;
     }
     let render = |m: &DocModule| if format == "html" { docgen::render_module_html(m) } else { docgen::render_module_markdown(m) };
     match opts.value("--out") {
-        Some(dir) => {
-            let dir = Path::new(dir);
-            let files: Vec<std::path::PathBuf> = mods
+        Some(dir_str) => {
+            let dir = Path::new(dir_str);
+            let pinned_dir = match pre_pinned {
+                Some(p) => p,
+                None => match crate::fs_atomic::PinnedOutputDir::open_or_create(dir, WHY_DOC) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let pe = e.into_pkg_error();
+                        if opts.has("--json") {
+                            let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &pe).to_pretty());
+                        }
+                        return pkg_err(err, &pe);
+                    }
+                },
+            };
+            let leaves: Vec<String> = mods
                 .iter()
                 .map(|m| {
                     let base: String = m.name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' }).collect();
-                    dir.join(format!("{}.{}", base.trim_matches('_'), format))
+                    format!("{}.{}", base.trim_matches('_'), format)
                 })
                 .collect();
-            // Fable rc3 High: refuse (`E_TREE_SYMLINK`) before writing
-            // anything when `<dir>`, a directory on the way to it (for a
-            // relative `<dir>`), or any output file is a symlink, so a
-            // planted link cannot redirect the docs outside `<dir>`.
-            if let Err(e) = doc_out_guard(dir, &files) {
-                if opts.has("--json") {
-                    let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &e).to_pretty());
+            // Fable rc3 High + Daybreak Blue T4: preflight every target leaf
+            // against the pinned `dirfd` before writing any file.
+            for leaf in &leaves {
+                if let Err(e) = pinned_dir.reject_symlink_leaf(std::ffi::OsStr::new(leaf), WHY_DOC) {
+                    let pe = e.into_pkg_error();
+                    if opts.has("--json") {
+                        let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &pe).to_pretty());
+                    }
+                    return pkg_err(err, &pe);
                 }
-                return pkg_err(err, &e);
-            }
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                let _ = writeln!(err, "error: cannot create {}: {}", dir.display(), e);
-                return 2;
             }
             let mut index = String::new();
-            for (m, file) in mods.iter().zip(&files) {
-                let file = file.clone();
-                // DB-1: atomic sibling write, so a link swapped in after
-                // `doc_out_guard` is replaced, never written through.
-                if let Err(e) = super::write_output_atomic(&file, render(m).as_bytes()) {
-                    let _ = writeln!(err, "error: cannot write {}: {}", file.display(), e);
-                    return 2;
+            for (m, leaf) in mods.iter().zip(&leaves) {
+                if let Err(e) = pinned_dir.write_bytes_atomic(std::ffi::OsStr::new(leaf), render(m).as_bytes(), 0o644, WHY_DOC) {
+                    let pe = e.into_pkg_error();
+                    if opts.has("--json") {
+                        let _ = writeln!(out, "{}", pkg_err_json("ker doc", dir, &pe).to_pretty());
+                    }
+                    return pkg_err(err, &pe);
                 }
-                index.push_str(&format!("wrote {}\n", file.display()));
+                index.push_str(&format!("wrote {}\n", dir.join(leaf).display()));
             }
             let _ = write!(out, "{}", index);
         }

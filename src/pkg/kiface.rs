@@ -1957,6 +1957,9 @@ impl NativeCBuild {
 }
 
 fn native_error(e: crate::native::NativeError) -> PkgError {
+    if e.code == "E_TREE_SYMLINK" {
+        return PkgError::new("E_TREE_SYMLINK", e.message);
+    }
     PkgError::new("E_NATIVE_BUILD", format!("error[{}]: {}", e.code, e.message))
 }
 

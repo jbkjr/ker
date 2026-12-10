@@ -498,14 +498,19 @@ fn test2_db2_hostile_filenames_no_python_or_c_injection() {
             assert_python_ast_clean(&format!("{kind}/{rel}"), &py_out);
             assert_c11_header_valid(&format!("{kind}/{rel}"), &h_out);
 
-            // For the scalar triple-quote + newline breakout case, also actually
-            // import and run the wrapper in Python 3 to verify `_load_library()`
-            // finds the exact `.dylib`/`.so` and never creates `INJECTED`.
+            // For the triple-quote + newline breakout case (both scalar and
+            // tensor), also actually import and run the wrapper in Python 3 to
+            // verify `_load_library()` finds the exact `.dylib`/`.so` and never
+            // creates `INJECTED`. Register `sys.modules[spec.name] = mod` BEFORE
+            // `exec_module` so Python 3.11 `dataclasses` + `from __future__
+            // import annotations` resolves the module cleanly on Linux Bookworm
+            // as well as newer Python releases.
             if kind == "scalar" && i == 0 {
                 let run_py = r#"
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("hostile_mod", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
 assert not hasattr(mod, "INJECTED"), "INJECTED attribute appeared on module!"
 with mod.KerContext() as ctx:
@@ -522,6 +527,30 @@ print("PY_IMPORT_OK")
                 assert!(
                     pr.status.success() && text(&pr.stdout).contains("PY_IMPORT_OK"),
                     "scalar hostile Python runtime load failed:\n{}",
+                    both(&pr)
+                );
+            }
+            if kind == "tensor" && i == 0 {
+                let run_py = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("hostile_tensor_mod", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+assert not hasattr(mod, "INJECTED"), "INJECTED attribute appeared on module!"
+with mod.KerContext() as ctx:
+    assert hasattr(ctx, "twice"), "expected twice export on KerContext"
+print("PY_TENSOR_IMPORT_OK")
+"#;
+                let pr = Command::new("python3")
+                    .args(["-c", run_py])
+                    .arg(&py_out)
+                    .env("KER_MEM_LIMIT_MB", "1024")
+                    .output()
+                    .unwrap();
+                assert!(
+                    pr.status.success() && text(&pr.stdout).contains("PY_TENSOR_IMPORT_OK"),
+                    "tensor hostile Python runtime load failed:\n{}",
                     both(&pr)
                 );
             }
@@ -1202,4 +1231,361 @@ fn main() ! Console {
             "KER_THREADS={threads} leaked native heap:\n{so}"
         );
     }
+}
+
+// ============================================================================
+// Test 6 (Daybreak Blue T4): Parent-directory symlink-swap TOCTOU regression
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn test6_t4_parent_directory_swap_toctou_all_outputs() {
+    use std::os::unix::fs::symlink;
+
+    let t = TempDir::new("t4-parent-swap");
+    let lib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let shared_src = "pub fn add(a: Int, b: Int) -> Int { a + b }\n";
+    let exe_src = "fn main() ! Console { println(\"hello\") }\n";
+    let kernel_src = concat!(
+        "/// Doubles a 2-element F64 tensor.\n",
+        "@kernel\n",
+        "total fn kd(x: Tensor[F64, Fin[2]]) -> Tensor[F64, Fin[2]] {\n",
+        "  x + x\n",
+        "}\n",
+        "fn main() { () }\n",
+    );
+    t.write("prog.ker", shared_src);
+    t.write("app.ker", exe_src);
+    t.write("kernel.ker", kernel_src);
+
+    // Deterministic Python CC wrapper (no `.sh`, no `chmod`): when invoked on
+    // `unit.c`, atomically parks `parent` -> `parent_parked` and plants
+    // `parent -> outside` before invoking the real C compiler.
+    let wrapper_py = t.write(
+        "cc_swap_wrapper.py",
+        r#"import os, shlex, sys
+real_cc = shlex.split(os.environ["KER_SWAP_REAL_CC"])
+args = sys.argv[1:]
+parent = os.environ.get("KER_SWAP_PARENT", "")
+parked = os.environ.get("KER_SWAP_PARKED", "")
+outside = os.environ.get("KER_SWAP_OUTSIDE", "")
+marker = os.environ.get("KER_SWAP_MARKER", "")
+if parent and any(a.endswith("unit.c") for a in args) and os.path.isdir(parent) and not os.path.islink(parent):
+    os.rename(parent, parked)
+    os.symlink(outside, parent)
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write("swapped\n")
+os.execvp(real_cc[0], real_cc + args)
+"#,
+    );
+    let cache_dir = t.0.join("rt_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cc_wrapper_cmd = format!("python3 {}", wrapper_py.display());
+    let real_cc = cc_bin();
+
+    let assert_no_temp_leftovers = |dir: &Path, label: &str| {
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| {
+                n.starts_with(".ker-out-")
+                    || n.starts_with(".ker-link-")
+                    || n.starts_with(".ker-dsym-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{label}: temp leftovers in {}: {leftovers:?}", dir.display());
+    };
+
+    // Helper for deterministic CC-window parent-swap attack on one case.
+    let run_cc_swap_case = |case: &str,
+                            outside_files: &[&str],
+                            args: &[&str]|
+     -> (PathBuf, PathBuf, PathBuf, Output) {
+        let cdir = t.0.join(case);
+        let parent = cdir.join("parent");
+        let parked = cdir.join("parent_parked");
+        let outside = cdir.join("outside");
+        let lib_out = cdir.join("lib_out");
+        let marker = cdir.join("swapped.marker");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&lib_out).unwrap();
+        std::fs::write(cdir.join("prog.ker"), shared_src).unwrap();
+        std::fs::write(cdir.join("app.ker"), exe_src).unwrap();
+        for f in outside_files {
+            let p = outside.join(f);
+            if let Some(pp) = p.parent() {
+                std::fs::create_dir_all(pp).unwrap();
+            }
+            std::fs::write(&p, "DO NOT OVERWRITE").unwrap();
+        }
+        let env = [
+            ("CC", cc_wrapper_cmd.as_str()),
+            ("KER_SWAP_REAL_CC", real_cc.as_str()),
+            ("KER_SWAP_PARENT", parent.to_str().unwrap()),
+            ("KER_SWAP_PARKED", parked.to_str().unwrap()),
+            ("KER_SWAP_OUTSIDE", outside.to_str().unwrap()),
+            ("KER_SWAP_MARKER", marker.to_str().unwrap()),
+            ("KER_CACHE_DIR", cache_dir.to_str().unwrap()),
+        ];
+        let o = ker_in_env(&cdir, args, &env);
+        assert_eq!(code(&o), 0, "{case}: build failed:\n{}", both(&o));
+        assert!(marker.is_file(), "{case}: CC wrapper did not trigger parent swap!");
+        assert!(
+            std::fs::symlink_metadata(&parent)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{case}: parent was not swapped to symlink!"
+        );
+        for f in outside_files {
+            assert_eq!(
+                std::fs::read_to_string(outside.join(f)).unwrap(),
+                "DO NOT OVERWRITE",
+                "{case}: outside/{f} was overwritten across parent swap!"
+            );
+        }
+        assert_no_temp_leftovers(&outside, case);
+        assert_no_temp_leftovers(&parked, case);
+        (parent, parked, outside, o)
+    };
+
+    // 6a. `--emit-header parent/victim.h` under deterministic CC parent swap.
+    let lib_h = format!("lib_out/libh.{lib_ext}");
+    let (_, parked_h, _, _) = run_cc_swap_case(
+        "swap_header",
+        &["victim.h"],
+        &[
+            "build",
+            "--shared",
+            "-o",
+            &lib_h,
+            "--emit-header",
+            "parent/victim.h",
+            "prog.ker",
+        ],
+    );
+    assert!(
+        std::fs::read_to_string(parked_h.join("victim.h"))
+            .unwrap()
+            .contains("kt_export_add"),
+        "header did not land in pinned parent inode"
+    );
+
+    // 6b. `--emit-python parent/victim.py` under deterministic CC parent swap.
+    let lib_py = format!("lib_out/libpy.{lib_ext}");
+    let (_, parked_py, _, _) = run_cc_swap_case(
+        "swap_python",
+        &["victim.py"],
+        &[
+            "build",
+            "--shared",
+            "-o",
+            &lib_py,
+            "--emit-python",
+            "parent/victim.py",
+            "prog.ker",
+        ],
+    );
+    assert!(
+        std::fs::read_to_string(parked_py.join("victim.py"))
+            .unwrap()
+            .contains("class KerContext"),
+        "python wrapper did not land in pinned parent inode"
+    );
+
+    // 6c. `--keep-c -o parent/app` under deterministic CC parent swap.
+    let (_, parked_keepc, _, _) = run_cc_swap_case(
+        "swap_keep_c",
+        &["app", "app.c"],
+        &["build", "--keep-c", "-o", "parent/app", "app.ker"],
+    );
+    assert!(
+        std::fs::read_to_string(parked_keepc.join("app.c"))
+            .unwrap()
+            .contains("runtime_v2.h"),
+        "kept C file did not land in pinned parent inode"
+    );
+    let run_app = Command::new(parked_keepc.join("app"))
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .output()
+        .unwrap();
+    assert_eq!(code(&run_app), 0, "pinned binary failed:\n{}", both(&run_app));
+    assert_eq!(text(&run_app.stdout), "hello\n");
+
+    // 6d. `-o parent/victim` (plain & `--asan` with `.dSYM`) under deterministic CC parent swap.
+    let (_, parked_bin, _, _) = run_cc_swap_case(
+        "swap_bin",
+        &["victim"],
+        &["build", "-o", "parent/victim", "app.ker"],
+    );
+    let run_bin = Command::new(parked_bin.join("victim"))
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .output()
+        .unwrap();
+    assert_eq!(code(&run_bin), 0, "pinned victim binary failed:\n{}", both(&run_bin));
+    assert_eq!(text(&run_bin.stdout), "hello\n");
+
+    let (_, parked_asan, _, _) = run_cc_swap_case(
+        "swap_bin_asan",
+        &["victim", "victim.dSYM/sentinel"],
+        &["build", "--asan", "-o", "parent/victim", "app.ker"],
+    );
+    assert!(parked_asan.join("victim").is_file());
+
+    // 6e. Pre-existing symlinked parent (`parent_sym -> outside`) is refused
+    // across ALL 6 output surfaces with E_TREE_SYMLINK, leaving every victim untouched.
+    let pre_dir = t.0.join("pre_existing_sym_parent");
+    let pre_out = pre_dir.join("outside");
+    std::fs::create_dir_all(&pre_out).unwrap();
+    std::fs::write(pre_dir.join("prog.ker"), shared_src).unwrap();
+    std::fs::write(pre_dir.join("app.ker"), exe_src).unwrap();
+    std::fs::write(pre_dir.join("kernel.ker"), kernel_src).unwrap();
+    symlink(&pre_out, pre_dir.join("parent_sym")).unwrap();
+    for victim_name in [
+        "victim.h",
+        "victim.py",
+        "app",
+        "app.c",
+        "victim",
+        "victim.mlir",
+        "kernel.md",
+    ] {
+        std::fs::write(pre_out.join(victim_name), "DO NOT OVERWRITE").unwrap();
+    }
+
+    let pre_cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "pre_header",
+            vec![
+                "build",
+                "--shared",
+                "-o",
+                "ok_h",
+                "--emit-header",
+                "parent_sym/victim.h",
+                "prog.ker",
+            ],
+        ),
+        (
+            "pre_python",
+            vec![
+                "build",
+                "--shared",
+                "-o",
+                "ok_py",
+                "--emit-python",
+                "parent_sym/victim.py",
+                "prog.ker",
+            ],
+        ),
+        (
+            "pre_keep_c",
+            vec!["build", "--keep-c", "-o", "parent_sym/app", "app.ker"],
+        ),
+        ("pre_bin", vec!["build", "-o", "parent_sym/victim", "app.ker"]),
+        (
+            "pre_stablehlo",
+            vec![
+                "build",
+                "--emit-stablehlo",
+                "-o",
+                "parent_sym/victim.mlir",
+                "kernel.ker",
+            ],
+        ),
+        ("pre_doc", vec!["doc", "--out", "parent_sym", "kernel.ker"]),
+    ];
+    for (label, args) in pre_cases {
+        let o = ker_in(&pre_dir, &args);
+        assert_ne!(code(&o), 0, "{label}: symlinked parent accepted:\n{}", both(&o));
+        assert!(
+            text(&o.stderr).contains("E_TREE_SYMLINK"),
+            "{label}: expected E_TREE_SYMLINK:\n{}",
+            both(&o)
+        );
+    }
+    for victim_name in [
+        "victim.h",
+        "victim.py",
+        "app",
+        "app.c",
+        "victim",
+        "victim.mlir",
+        "kernel.md",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(pre_out.join(victim_name)).unwrap(),
+            "DO NOT OVERWRITE",
+            "pre-existing symlinked parent modified outside/{victim_name}!"
+        );
+    }
+
+    // 6f. `--emit-stablehlo -o parent/victim.mlir` & `ker doc --out parent`
+    // concurrent parent-swap race: toggle `parent` <-> `parent_parked` +
+    // `symlink(outside, parent)` while `ker` runs. `outside/victim.mlir` and
+    // `outside/kernel.md` must stay 100% untouched across every round.
+    let race_dir = t.0.join("swap_stablehlo_and_doc");
+    let r_parent = race_dir.join("parent");
+    let r_parked = race_dir.join("parent_parked");
+    let r_outside = race_dir.join("outside");
+    std::fs::create_dir_all(&r_parent).unwrap();
+    std::fs::create_dir_all(&r_outside).unwrap();
+    std::fs::write(race_dir.join("kernel.ker"), kernel_src).unwrap();
+    std::fs::write(r_outside.join("victim.mlir"), "DO NOT OVERWRITE").unwrap();
+    std::fs::write(r_outside.join("kernel.md"), "DO NOT OVERWRITE").unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let bg_parent = r_parent.clone();
+    let bg_parked = r_parked.clone();
+    let bg_outside = r_outside.clone();
+    let racer = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if std::fs::rename(&bg_parent, &bg_parked).is_ok() {
+                let _ = symlink(&bg_outside, &bg_parent);
+                std::thread::sleep(Duration::from_micros(150));
+                let _ = std::fs::remove_file(&bg_parent);
+                let _ = std::fs::rename(&bg_parked, &bg_parent);
+            }
+            std::thread::sleep(Duration::from_micros(150));
+        }
+    });
+
+    for round in 0..16 {
+        let _ = ker_in(
+            &race_dir,
+            &[
+                "build",
+                "--emit-stablehlo",
+                "-o",
+                "parent/victim.mlir",
+                "kernel.ker",
+            ],
+        );
+        let _ = ker_in(&race_dir, &["doc", "--out", "parent", "kernel.ker"]);
+        assert_eq!(
+            std::fs::read_to_string(r_outside.join("victim.mlir")).unwrap(),
+            "DO NOT OVERWRITE",
+            "round {round}: --emit-stablehlo overwrote outside/victim.mlir!"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r_outside.join("kernel.md")).unwrap(),
+            "DO NOT OVERWRITE",
+            "round {round}: ker doc --out overwrote outside/kernel.md!"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    racer.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(r_outside.join("victim.mlir")).unwrap(),
+        "DO NOT OVERWRITE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(r_outside.join("kernel.md")).unwrap(),
+        "DO NOT OVERWRITE"
+    );
+    assert_no_temp_leftovers(&r_outside, "stablehlo_doc_race");
 }

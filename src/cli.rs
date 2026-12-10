@@ -322,6 +322,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return code;
         }
         let Some(path) = opts.file(0) else { return usage(err) };
+        let pinned_out = match pin_stablehlo_target(&opts, err) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
         let copts = CheckOptions { release: opts.has("--release"), strict: false, contracts_verify_proved: verify_proved, shared_exports: false };
         let mut c = match driver::load_path(Path::new(path)).map(|front| driver::check_with(front, copts)) {
             Ok(c) => c,
@@ -330,7 +334,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 return 2;
             }
         };
-        return cmd_emit_stablehlo(&mut c, &opts, None, out, err);
+        return cmd_emit_stablehlo(&mut c, &opts, None, pinned_out.as_ref(), out, err);
     }
     if cmd == "build" && opts.has("--json") && opts.has("--shared") {
         let _ = writeln!(err, "error: --json reports package builds; it cannot be combined with --shared");
@@ -686,36 +690,31 @@ pub(super) fn clobbers_source(target: &Path) -> bool {
             .is_some_and(|n| n.eq_ignore_ascii_case(crate::pkg::manifest::MANIFEST_FILE))
 }
 
-/// v1.0-rc2 (Daybreak Blue DB-1): write a tool output file atomically, the
-/// way [`crate::pkg::write_atomic`] does: the bytes go to a fresh sibling
-/// temporary file (`create_new`, so a link planted at its name is never
-/// followed), which is synced and then renamed over `target`. A symlink at
-/// `target` is refused rather than written through, and one swapped in
-/// after the checks that precede this call is replaced by the rename, never
-/// followed, so the output cannot be redirected onto another file.
-pub(super) fn write_output_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the output path is a symbolic link; refusing to write through it"));
-    }
-    let parent = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
+/// Pin `--emit-stablehlo --out` before loading or checking sources so a
+/// parent-directory swap during compilation cannot redirect the MLIR write
+/// (Daybreak Blue T4).
+fn pin_stablehlo_target(
+    opts: &Opts,
+    err: &mut dyn Write,
+) -> Result<Option<crate::fs_atomic::PinnedOutputTarget>, i32> {
+    let Some(out_str) = opts.value("--out") else {
+        return Ok(None);
     };
-    let name = target.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{}.tmp.{}.{}", name, std::process::id(), n));
-    let result = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, target)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let t = Path::new(out_str);
+    if clobbers_source(t) {
+        let _ = writeln!(err, "error: the MLIR output `{}` would overwrite a source file.\nhint: choose another output with `-o OUT.mlir`.", t.display());
+        return Err(1);
     }
-    result
+    match crate::fs_atomic::PinnedOutputTarget::pin_existing(
+        t,
+        "refusing to write MLIR output through a symlink",
+    ) {
+        Ok(pinned) => Ok(Some(pinned)),
+        Err(e) => {
+            let _ = writeln!(err, "error: cannot write {}: {}", t.display(), e);
+            Err(2)
+        }
+    }
 }
 
 /// Do two paths name the same file? Existing files are compared by identity
@@ -1317,7 +1316,7 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
 /// package as validated StableHLO MLIR (modules separated by `// -----`,
 /// the `mlir-opt --split-input-file` convention), to `--out` or stdout.
 /// `--json` reports the kernels (protocol 2) instead of printing the MLIR.
-fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<(&str, &std::collections::BTreeSet<usize>)>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<(&str, &std::collections::BTreeSet<usize>)>, pinned_out: Option<&crate::fs_atomic::PinnedOutputTarget>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let scope = package.map(|(_, m)| m);
     let package = package.map(|(n, _)| n);
     let json = opts.has("--json");
@@ -1359,9 +1358,25 @@ fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<(&str, &std:
             let _ = writeln!(err, "error: the MLIR output `{}` would overwrite a source file.\nhint: choose another output with `-o OUT.mlir`.", t.display());
             return 1;
         }
-        // DB-1: atomic sibling write, so a symlink swapped in after the
-        // checks above is replaced, never written through.
-        if let Err(e) = write_output_atomic(t, text.as_bytes()) {
+        // Daybreak Blue T4: publish through the pre-pinned parent `dirfd`.
+        let fallback_pin;
+        let pinned = match pinned_out {
+            Some(p) => p,
+            None => match crate::fs_atomic::PinnedOutputTarget::pin_existing(
+                t,
+                "refusing to write MLIR output through a symlink",
+            ) {
+                Ok(p) => {
+                    fallback_pin = p;
+                    &fallback_pin
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: cannot write {}: {}", t.display(), e);
+                    return 2;
+                }
+            },
+        };
+        if let Err(e) = pinned.write_bytes_atomic(text.as_bytes(), 0o644) {
             let _ = writeln!(err, "error: cannot write {}: {}", t.display(), e);
             return 2;
         }

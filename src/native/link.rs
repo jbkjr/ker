@@ -738,6 +738,11 @@ pub fn build_linked_binary(program: &Program, opts: &NativeOptions, deps: &[(Obj
 /// [`build_linked_binary`], also linking `native`: the `[native]` C objects
 /// (after the Ker objects) and the `-L` / `-l` inputs (after the runtime).
 pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, deps: &[(ObjectManifest, PathBuf)], native: &NativeLinkInputs, cache_dir: &Path) -> Result<LinkedReport, NativeError> {
+    let pinned_out = crate::fs_atomic::PinnedOutputTarget::pin_or_create(
+        &opts.output,
+        "refusing to write build output through a symlink",
+    )
+    .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
     let native_flags = native.link_flags()?;
     let tc = toolchain(opts)?;
     let (lir, lowered) = lower(program, opts)?;
@@ -778,9 +783,6 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
         crate::pkg::write_atomic(&sidecar, format!("{}\n", have).as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
     }
     let output = std::path::absolute(&opts.output).map_err(io)?;
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent).map_err(io)?;
-    }
     let mut flags: Vec<OsString> = Vec::new();
     if opts.sanitize {
         flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"].iter().map(Into::into));
@@ -796,11 +798,35 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
     flags.extend(native_flags.iter().take(n_objects).cloned());
     flags.push(tc.rt.archive_path.clone().into());
     flags.extend(native_flags.iter().skip(n_objects).cloned());
-    // Fable rc3 High: the linker writes a private sibling that is renamed
-    // onto `output` only once it is complete. Concurrent warm builds sharing
-    // `target/bin/<name>` then never see `ld: open() failed` or a missing
-    // executable: each publishes a whole file atomically.
-    let link_tmp = super::link_tmp_path(&output);
+    // Daybreak Blue T4 + Fable rc3 High: link inside a private 0o700 staging
+    // directory, then publish into the pre-pinned `dirfd`.
+    static LINK_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let stage_dir = loop {
+        let p = std::env::temp_dir().join(format!(
+            "ker-link-{}-{}",
+            std::process::id(),
+            LINK_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match builder.create(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(e)),
+        }
+    };
+    struct StageCleanup(PathBuf);
+    impl Drop for StageCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _stage_cleanup = StageCleanup(stage_dir.clone());
+    let link_tmp = stage_dir.join("linked.bin");
     flags.push("-o".into());
     flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&tc.rt_opts).into_iter().map(Into::into));
@@ -808,15 +834,21 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
     let start = std::time::Instant::now();
     let cc = tc.argv.join(" ");
     let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {
-        let _ = std::fs::remove_file(&link_tmp);
         NativeError::new("E_CC_FAILED", format!("{cc}: {e}"))
     })?;
     compile_ms += start.elapsed().as_millis();
     if !result.status.success() {
-        let _ = std::fs::remove_file(&link_tmp);
         return Err(NativeError::new("E_CC_FAILED", format!("{cc} (link): {}\n{}", result.status, String::from_utf8_lossy(&result.stderr))));
     }
-    super::publish_linked(&link_tmp, &output)?;
+    let link_tmp_dsym = super::with_dsym(&link_tmp);
+    if std::fs::symlink_metadata(&link_tmp_dsym).is_ok_and(|m| m.is_dir()) {
+        pinned_out
+            .publish_dsym_from(&link_tmp_dsym)
+            .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
+    }
+    pinned_out
+        .publish_file_from(&link_tmp, 0o755)
+        .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
     let mut imported: Vec<String> = report.imported.iter().filter_map(|(s, _)| by_sym.get(s).cloned()).collect();
     imported.sort();
     Ok(LinkedReport {
