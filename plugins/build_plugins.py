@@ -93,6 +93,7 @@ def main() -> int:
         "-std=c11",
         "-shared",
         "-fPIC",
+        "-ffp-contract=off",
         "-Wall",
         "-Wextra",
         "-Werror",

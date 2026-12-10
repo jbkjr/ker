@@ -159,15 +159,15 @@ static const char *err_cstr(KtHeader *h) {
 
 static char g_plugin_dir[PATH_MAX];
 #if defined(__APPLE__)
-static char g_metal_path[PATH_MAX], g_metal_sha[65];
-static char g_metal_manifest[PATH_MAX], g_metal_msha[65];
+static char g_metal_path[PATH_MAX + 128], g_metal_sha[65];
+static char g_metal_manifest[PATH_MAX + 128], g_metal_msha[65];
 #endif
-static char g_pjrt_path[PATH_MAX], g_pjrt_sha[65];
-static char g_pjrt_manifest[PATH_MAX], g_pjrt_msha[65];
-static char g_pjrt_ref_path[PATH_MAX], g_pjrt_ref_sha[65];
-static char g_mock_path[PATH_MAX], g_mock_sha[65];
-static char g_bad_abi_path[PATH_MAX], g_bad_abi_sha[65];
-static char g_hostile_path[PATH_MAX];
+static char g_pjrt_path[PATH_MAX + 128], g_pjrt_sha[65];
+static char g_pjrt_manifest[PATH_MAX + 128], g_pjrt_msha[65];
+static char g_pjrt_ref_path[PATH_MAX + 128], g_pjrt_ref_sha[65];
+static char g_mock_path[PATH_MAX + 128], g_mock_sha[65];
+static char g_bad_abi_path[PATH_MAX + 128], g_bad_abi_sha[65];
+static char g_hostile_path[PATH_MAX + 128];
 
 #if defined(__APPLE__)
 static const char METAL_EXPECTED_CAPS[] =
@@ -547,6 +547,84 @@ static const char MLIR_DECOY_ADD_ATTR[] =
     "  }\n"
     "}\n";
 
+/* === v1.1-final Stream B Regression Kernels === */
+
+static const char MLIR_F16_DOT3[] =
+    "module @f16_dot3 {\n"
+    "  func.func @main(%arg0: tensor<1x3xf16>, %arg1: tensor<3x1xf16>) -> (tensor<1x1xf16>) {\n"
+    "    %r = \"stablehlo.dot_general\"(%arg0, %arg1) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<1x3xf16>, tensor<3x1xf16>) -> tensor<1x1xf16>\n"
+    "    return %r : tensor<1x1xf16>\n"
+    "  }\n"
+    "}\n";
+
+static const char MLIR_BARE_CAST_F16[] =
+    "module @bare_cast_f16 {\n"
+    "  func.func @main(%arg0: tensor<6xf32>) -> (tensor<6xf16>) {\n"
+    "    %r = stablehlo.convert %arg0 : (tensor<6xf32>) -> tensor<6xf16>\n"
+    "    return %r : tensor<6xf16>\n"
+    "  }\n"
+    "}\n";
+
+static const char MLIR_EMPTY_GATHER_IDX[] =
+    "module @empty_gather_idx {\n"
+    "  func.func @main(%arg0: tensor<4x2xf32>, %arg1: tensor<0xi64>) -> (tensor<0x2xf32>, tensor<i1>) {\n"
+    "    %v0 = stablehlo.constant dense<0> : tensor<0xi64>\n"
+    "    %v1 = stablehlo.constant dense<4> : tensor<0xi64>\n"
+    "    %v2 = \"stablehlo.compare\"(%arg1, %v0) {comparison_direction = #stablehlo<comparison_direction GE>} : (tensor<0xi64>, tensor<0xi64>) -> tensor<0xi1>\n"
+    "    %v3 = \"stablehlo.compare\"(%arg1, %v1) {comparison_direction = #stablehlo<comparison_direction LT>} : (tensor<0xi64>, tensor<0xi64>) -> tensor<0xi1>\n"
+    "    %v4 = stablehlo.and %v2, %v3 : tensor<0xi1>\n"
+    "    %v5 = stablehlo.constant dense<true> : tensor<i1>\n"
+    "    %v6 = \"stablehlo.reduce\"(%v4, %v5) ({\n"
+    "    ^bb0(%a: tensor<i1>, %b: tensor<i1>):\n"
+    "      %c = stablehlo.and %a, %b : tensor<i1>\n"
+    "      stablehlo.return %c : tensor<i1>\n"
+    "    }) {dimensions = array<i64: 0>} : (tensor<0xi1>, tensor<i1>) -> tensor<i1>\n"
+    "    %v7 = \"stablehlo.gather\"(%arg0, %arg1) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 2>} : (tensor<4x2xf32>, tensor<0xi64>) -> tensor<0x2xf32>\n"
+    "    return %v7, %v6 : tensor<0x2xf32>, tensor<i1>\n"
+    "  }\n"
+    "}\n";
+
+static const char MLIR_EMPTY_GATHER_SRC[] =
+    "module @empty_gather_src {\n"
+    "  func.func @main(%arg0: tensor<0x2xf32>, %arg1: tensor<1xi64>) -> (tensor<1x2xf32>, tensor<i1>) {\n"
+    "    %v0 = stablehlo.constant dense<0> : tensor<1xi64>\n"
+    "    %v2 = \"stablehlo.compare\"(%arg1, %v0) {comparison_direction = #stablehlo<comparison_direction GE>} : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>\n"
+    "    %v3 = \"stablehlo.compare\"(%arg1, %v0) {comparison_direction = #stablehlo<comparison_direction LT>} : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>\n"
+    "    %v4 = stablehlo.and %v2, %v3 : tensor<1xi1>\n"
+    "    %v5 = stablehlo.constant dense<true> : tensor<i1>\n"
+    "    %v6 = \"stablehlo.reduce\"(%v4, %v5) ({\n"
+    "    ^bb0(%a: tensor<i1>, %b: tensor<i1>):\n"
+    "      %c = stablehlo.and %a, %b : tensor<i1>\n"
+    "      stablehlo.return %c : tensor<i1>\n"
+    "    }) {dimensions = array<i64: 0>} : (tensor<1xi1>, tensor<i1>) -> tensor<i1>\n"
+    "    %v7 = \"stablehlo.gather\"(%arg0, %arg1) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 2>} : (tensor<0x2xf32>, tensor<1xi64>) -> tensor<1x2xf32>\n"
+    "    return %v7, %v6 : tensor<1x2xf32>, tensor<i1>\n"
+    "  }\n"
+    "}\n";
+
+static const char MLIR_SCATTER_BF16_1024[] =
+    "module @scatter_bf16_1024 {\n"
+    "  func.func @main(%arg0: tensor<4xbf16>, %arg1: tensor<1024xi64>, %arg2: tensor<1024xbf16>) -> (tensor<4xbf16>, tensor<i1>) {\n"
+    "    %v0 = stablehlo.constant dense<0> : tensor<1024xi64>\n"
+    "    %v1 = stablehlo.constant dense<4> : tensor<1024xi64>\n"
+    "    %v2 = \"stablehlo.compare\"(%arg1, %v0) {comparison_direction = #stablehlo<comparison_direction GE>} : (tensor<1024xi64>, tensor<1024xi64>) -> tensor<1024xi1>\n"
+    "    %v3 = \"stablehlo.compare\"(%arg1, %v1) {comparison_direction = #stablehlo<comparison_direction LT>} : (tensor<1024xi64>, tensor<1024xi64>) -> tensor<1024xi1>\n"
+    "    %v4 = stablehlo.and %v2, %v3 : tensor<1024xi1>\n"
+    "    %v5 = stablehlo.constant dense<true> : tensor<i1>\n"
+    "    %v6 = \"stablehlo.reduce\"(%v4, %v5) ({\n"
+    "    ^bb0(%a: tensor<i1>, %b: tensor<i1>):\n"
+    "      %c = stablehlo.and %a, %b : tensor<i1>\n"
+    "      stablehlo.return %c : tensor<i1>\n"
+    "    }) {dimensions = array<i64: 0>} : (tensor<1024xi1>, tensor<i1>) -> tensor<i1>\n"
+    "    %v7 = \"stablehlo.scatter\"(%arg0, %arg1, %arg2) ({\n"
+    "    ^bb0(%sa: tensor<bf16>, %sb: tensor<bf16>):\n"
+    "      %sc = stablehlo.add %sa, %sb : tensor<bf16>\n"
+    "      stablehlo.return %sc : tensor<bf16>\n"
+    "    }) {indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false} : (tensor<4xbf16>, tensor<1024xi64>, tensor<1024xbf16>) -> tensor<4xbf16>\n"
+    "    return %v7, %v6 : tensor<4xbf16>, tensor<i1>\n"
+    "  }\n"
+    "}\n";
+
 static int is_f16_nan(uint16_t h)  { return (h & 0x7FFFu) > 0x7C00u; }
 static int is_bf16_nan(uint16_t b) { return (b & 0x7FFFu) > 0x7F80u; }
 
@@ -686,11 +764,11 @@ static void run_bad_output_desc_test(KtCtx *c, void *arg) {
 }
 
 typedef struct {
-    char        good_src[PATH_MAX];
-    char        evil_src[PATH_MAX];
-    char        target[PATH_MAX];
-    char        stage_good[PATH_MAX];
-    char        stage_evil[PATH_MAX];
+    char        good_src[PATH_MAX + 64];
+    char        evil_src[PATH_MAX + 64];
+    char        target[PATH_MAX + 64];
+    char        stage_good[PATH_MAX + 64];
+    char        stage_evil[PATH_MAX + 64];
     _Atomic int stop;
     _Atomic uint64_t swaps;
 } ToctouRaceArg;
@@ -733,6 +811,23 @@ static void run_race_open_once(KtCtx *c, void *arg) {
         CHECK(st == KT_DEV_ERR_PLUGIN || st == KT_DEV_ERR_UNAVAILABLE);
         kt_drop(c, err);
         ra->opened_ok = 0;
+    }
+}
+
+typedef struct {
+    const KtDevicePin *pin;
+    int                count;
+} OpenLoopArg;
+
+static void run_open_loop(KtCtx *c, void *arg) {
+    const OpenLoopArg *la = (const OpenLoopArg *)arg;
+    kt_device_register_pins(c, la->pin, 1u);
+    for (int i = 0; i < la->count; i++) {
+        KtDeviceSession *dev = NULL;
+        KtHeader *err = NULL;
+        CHECK(kt_device_open(c, la->pin->name, &dev, &err) == KT_DEV_ERR_OK);
+        CHECK(dev != NULL && err == NULL);
+        kt_device_close(c, dev);
     }
 }
 
@@ -914,6 +1009,32 @@ static void test_verified_loader_and_mocks(void) {
         kt_ctx_free(c);
     }
 
+    /* 12b. Strengthened FB-3 F16 dot3 overflow probe: [30000,30000,0].[1,1,1] -> inf -> REJECTED! */
+    {
+        OpenFailCase fc = {
+            .pin = { "badf16d3o", g_mock_path, g_mock_sha, NULL, NULL, NULL, NULL, "mock:bad_f16_dot3_overflow", NULL, 1u },
+            .dev_name = "badf16d3o",
+            .expect_err_code = KT_DEV_ERR_PLUGIN,
+            .expect_substr = "f16 dot3 probe"
+        };
+        KtCtx *c = kt_ctx_new();
+        CHECK(kt_ctx_run(c, run_open_fail, &fc) == K_OK);
+        kt_ctx_free(c);
+    }
+
+    /* 12c. Strengthened FB-3 F16 dot3 NaN probe: [NaN,1,0].[1,1,1] -> inf -> REJECTED! */
+    {
+        OpenFailCase fc = {
+            .pin = { "badf16d3n", g_mock_path, g_mock_sha, NULL, NULL, NULL, NULL, "mock:bad_f16_dot3_nan", NULL, 1u },
+            .dev_name = "badf16d3n",
+            .expect_err_code = KT_DEV_ERR_PLUGIN,
+            .expect_substr = "expected NaN"
+        };
+        KtCtx *c = kt_ctx_new();
+        CHECK(kt_ctx_run(c, run_open_fail, &fc) == K_OK);
+        kt_ctx_free(c);
+    }
+
     /* 13. Hostile/buggy plugin returning mismatched output shape -> KT_DEV_ERR_PLUGIN */
     {
         KtDevicePin pin = { "badout", g_mock_path, g_mock_sha, NULL, NULL, NULL, NULL, "mock:bad_output_desc", NULL, 1u };
@@ -933,7 +1054,7 @@ static void test_verified_loader_and_mocks(void) {
         snprintf(race.target,     sizeof race.target,     "%s/race_target.dylib", tmp_dir);
         snprintf(race.stage_good, sizeof race.stage_good, "%s/stage_good.dylib",  tmp_dir);
         snprintf(race.stage_evil, sizeof race.stage_evil, "%s/stage_evil.dylib",  tmp_dir);
-        char marker[PATH_MAX];
+        char marker[PATH_MAX + 64];
         snprintf(marker, sizeof marker, "%s/toctou_pwned.marker", tmp_dir);
         (void)unlink(marker);
         setenv("KER_TOCTOU_MARKER_FILE", marker, 1);
@@ -972,6 +1093,58 @@ static void test_verified_loader_and_mocks(void) {
         unlink(race.good_src);
         unlink(race.evil_src);
         unlink(race.target);
+    }
+
+    /* 15. H1: 1,000-open digest-cached dlopen timing (< 3 s) & flat RSS check! */
+    {
+        KtDevicePin mpin = { "mock_perf", g_mock_path, g_mock_sha, NULL, NULL, NULL, NULL, "mock:ok", NULL, 1u };
+        OpenLoopArg warm = { &mpin, 5 };
+        KtCtx *cw = kt_ctx_new();
+        CHECK(kt_ctx_run(cw, run_open_loop, &warm) == K_OK);
+        kt_ctx_free(cw);
+
+        struct rusage ru0, ru1;
+        memset(&ru0, 0, sizeof ru0);
+        getrusage(RUSAGE_SELF, &ru0);
+#if defined(__APPLE__)
+        double rss_before = (double)ru0.ru_maxrss / (1024.0 * 1024.0);
+#else
+        double rss_before = (double)ru0.ru_maxrss / 1024.0;
+#endif
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        OpenLoopArg bench = { &mpin, 1000 };
+        KtCtx *cb = kt_ctx_new();
+        CHECK(kt_ctx_run(cb, run_open_loop, &bench) == K_OK);
+        kt_ctx_free(cb);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+
+        memset(&ru1, 0, sizeof ru1);
+        getrusage(RUSAGE_SELF, &ru1);
+#if defined(__APPLE__)
+        double rss_after = (double)ru1.ru_maxrss / (1024.0 * 1024.0);
+#else
+        double rss_after = (double)ru1.ru_maxrss / 1024.0;
+#endif
+        double elapsed_s = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double rss_delta = rss_after - rss_before;
+        printf("  [dlopen-cache] 1000 opens of mock_accel: %.1f ms, peak_rss=%.1f MB (delta=+%.1f MB)\n",
+               elapsed_s * 1000.0, rss_after, rss_delta);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        CHECK(elapsed_s < 15.0);
+        CHECK(rss_delta < 512.0);
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        CHECK(elapsed_s < 15.0);
+        CHECK(rss_delta < 512.0);
+# else
+        CHECK(elapsed_s < 3.0);
+        CHECK(rss_delta < 32.0);
+# endif
+#else
+        CHECK(elapsed_s < 3.0);
+        CHECK(rss_delta < 32.0);
+#endif
     }
 
     /* Clean up temp test files via POSIX unlink/rmdir */
@@ -2017,6 +2190,133 @@ static void run_rc2_numerics_and_safety(KtCtx *c, void *arg) {
         /* Keep w and dup(dx) alive across kt_device_close to prove post-close drop safety! */
         KtDeviceTensor *dx_dup = kt_dev_tensor_dup(dx);
         kt_device_program_release(c, prog);
+
+        /* 8. FB-3: F16 dot_general F32-accumulation (all 4 Fable cases + RNE tie) */
+        {
+            KtKernelSpec sp = make_spec("f16_dot3", MLIR_F16_DOT3, 2u, 1u, 0u, NULL, 0u);
+            KtDeviceProgram *dp = NULL;
+            CHECK(kt_device_compile(c, dev, &sp, &dp, &err) == KT_DEV_ERR_OK);
+            static const struct {
+                uint16_t a[3];
+                uint16_t b[3];
+                uint16_t expect;
+                int      expect_nan;
+            } dot3_tests[5] = {
+                /* [30000, 30000, 0] . [1, 1, 1] == 60000.0 (0x7b53) */
+                { { 0x7753u, 0x7753u, 0x0000u }, { 0x3c00u, 0x3c00u, 0x3c00u }, 0x7b53u, 0 },
+                /* [20000, 20000, -20000] . [1, 1, 1] == 20000.0 (0x74e2) */
+                { { 0x74e2u, 0x74e2u, 0xf4e2u }, { 0x3c00u, 0x3c00u, 0x3c00u }, 0x74e2u, 0 },
+                /* [256, 256, 1] . [256, -256, 3] == 3.0 (0x4200) */
+                { { 0x5c00u, 0x5c00u, 0x3c00u }, { 0x5c00u, 0xdc00u, 0x4200u }, 0x4200u, 0 },
+                /* [NaN, 1, 0] . [1, 1, 1] == NaN */
+                { { 0x7e00u, 0x3c00u, 0x0000u }, { 0x3c00u, 0x3c00u, 0x3c00u }, 0x7e00u, 1 },
+                /* [2048, 1, 0] . [1, 1, 1] == 2048.0 (0x6800, RNE tie-to-even!) */
+                { { 0x6800u, 0x3c00u, 0x0000u }, { 0x3c00u, 0x3c00u, 0x3c00u }, 0x6800u, 0 }
+            };
+            int64_t da3[2] = {1, 3}, db3[2] = {3, 1};
+            for (int ti = 0; ti < 5; ti++) {
+                KtTensor *ha = kt_tensor_from_data(c, KT_DTYPE_F16, 2u, da3, dot3_tests[ti].a, 6u);
+                KtTensor *hb = kt_tensor_from_data(c, KT_DTYPE_F16, 2u, db3, dot3_tests[ti].b, 6u);
+                KtDeviceTensor *da = NULL, *db = NULL, *dout = NULL;
+                CHECK(kt_device_upload(c, dev, ha, &da, &err) == KT_DEV_ERR_OK);
+                CHECK(kt_device_upload(c, dev, hb, &db, &err) == KT_DEV_ERR_OK);
+                kt_drop(c, &ha->h); kt_drop(c, &hb->h);
+                KtDeviceTensor *ins[2] = { da, db }; uint8_t own[2] = { 1u, 1u };
+                CHECK(kt_device_run(c, dev, dp, ins, own, 2u, &dout, 1u, &err) == KT_DEV_ERR_OK);
+                KtTensor *ho = NULL;
+                CHECK(kt_device_download(c, dev, dout, &ho, &err) == KT_DEV_ERR_OK);
+                uint16_t got = 0u;
+                memcpy(&got, ho->storage->data, 2u);
+                if (dot3_tests[ti].expect_nan) CHECK(is_f16_nan(got));
+                else CHECK(got == dot3_tests[ti].expect);
+                kt_drop(c, &ho->h); kt_dev_tensor_drop(c, dout);
+            }
+            kt_device_program_release(c, dp);
+        }
+
+        /* 9. FB-3: Bare cast_f16([NaN, -0.0, 2049, 2051, 2^-25, -1e-9]) bit-exact IEEE RNE */
+        {
+            KtKernelSpec sp = make_spec("bare_cast_f16", MLIR_BARE_CAST_F16, 1u, 1u, 0u, NULL, 0u);
+            KtDeviceProgram *cp = NULL;
+            CHECK(kt_device_compile(c, dev, &sp, &cp, &err) == KT_DEV_ERR_OK);
+            float fin[6] = { (float)NAN, -0.0f, 2049.0f, 2051.0f, 2.9802322387695312e-8f, -1e-9f };
+            int64_t d6[1] = {6};
+            KtTensor *hx = kt_tensor_from_data(c, KT_DTYPE_F32, 1u, d6, fin, sizeof fin);
+            KtDeviceTensor *dx_c = NULL, *dout = NULL;
+            CHECK(kt_device_upload(c, dev, hx, &dx_c, &err) == KT_DEV_ERR_OK);
+            kt_drop(c, &hx->h);
+            uint8_t own1[1] = { 1u };
+            CHECK(kt_device_run(c, dev, cp, &dx_c, own1, 1u, &dout, 1u, &err) == KT_DEV_ERR_OK);
+            KtTensor *ho = NULL;
+            CHECK(kt_device_download(c, dev, dout, &ho, &err) == KT_DEV_ERR_OK);
+            const uint16_t *p16 = (const uint16_t *)ho->storage->data;
+            CHECK(is_f16_nan(p16[0]));
+            CHECK(p16[1] == 0x8000u); /* -0.0 */
+            CHECK(p16[2] == 0x6800u); /* 2049 -> 2048 (RNE!) */
+            CHECK(p16[3] == 0x6802u); /* 2051 -> 2052 (RNE!) */
+            CHECK(p16[4] == 0x0000u); /* 2^-25 -> +0.0 (subnormal RNE!) */
+            CHECK(p16[5] == 0x8000u); /* -1e-9 -> -0.0 */
+            kt_drop(c, &ho->h); kt_dev_tensor_drop(c, dout); kt_device_program_release(c, cp);
+        }
+
+        /* 10. FB-3: Empty gather (n_idx == 0) never aborts with exit 134! */
+        {
+            KtKernelSpec sp = make_spec("empty_gather_idx", MLIR_EMPTY_GATHER_IDX, 2u, 1u, 1u, NULL, 0u);
+            KtDeviceProgram *ep = NULL;
+            CHECK(kt_device_compile(c, dev, &sp, &ep, &err) == KT_DEV_ERR_OK);
+            int64_t sd[2] = {4, 2}, id[1] = {0};
+            KtTensor *hs = kt_tensor_zeros(c, KT_DTYPE_F32, 2u, sd);
+            KtTensor *hi = kt_tensor_zeros(c, KT_DTYPE_I64, 1u, id);
+            KtDeviceTensor *ds = NULL, *di = NULL, *dout = NULL;
+            CHECK(kt_device_upload(c, dev, hs, &ds, &err) == KT_DEV_ERR_OK);
+            CHECK(kt_device_upload(c, dev, hi, &di, &err) == KT_DEV_ERR_OK);
+            kt_drop(c, &hs->h); kt_drop(c, &hi->h);
+            KtDeviceTensor *ins[2] = { ds, di }; uint8_t own[2] = { 1u, 1u };
+            CHECK(kt_device_run(c, dev, ep, ins, own, 2u, &dout, 1u, &err) == KT_DEV_ERR_OK);
+            KtTensor *ho = NULL;
+            CHECK(kt_device_download(c, dev, dout, &ho, &err) == KT_DEV_ERR_OK);
+            CHECK(kt_tensor_ndim(ho) == 2u && kt_tensor_dims(ho)[0] == 0 && kt_tensor_dims(ho)[1] == 2);
+            kt_drop(c, &ho->h); kt_dev_tensor_drop(c, dout); kt_device_program_release(c, ep);
+        }
+
+        /* 11. H3: 1,024 BF16 duplicate-index scatter_add == exact 73.5 (0x4293) on host & device! */
+        {
+            KtKernelSpec sp = make_spec("scatter_bf16_1024", MLIR_SCATTER_BF16_1024, 3u, 1u, 1u, NULL, 0u);
+            KtDeviceProgram *bp = NULL;
+            CHECK(kt_device_compile(c, dev, &sp, &bp, &err) == KT_DEV_ERR_OK);
+            int64_t bd[1] = {4}, id[1] = {1024};
+            uint16_t base_v[4] = { 0x0000u, 0x0000u, 0x0000u, 0x0000u };
+            int64_t *iv = (int64_t *)calloc(1024u, sizeof(int64_t));
+            uint16_t *uv = (uint16_t *)malloc(1024u * sizeof(uint16_t));
+            CHECK(iv && uv);
+            for (int k = 0; k < 1024; k++) { iv[k] = 0; uv[k] = 0x3d93u; } /* bf16(0.072) = 0.07177734375 */
+            KtTensor *hb = kt_tensor_from_data(c, KT_DTYPE_BF16, 1u, bd, base_v, sizeof base_v);
+            KtTensor *hi = kt_tensor_from_data(c, KT_DTYPE_I64,  1u, id, iv, 1024u * sizeof(int64_t));
+            KtTensor *hu = kt_tensor_from_data(c, KT_DTYPE_BF16, 1u, id, uv, 1024u * sizeof(uint16_t));
+            free(iv); free(uv);
+
+            /* Verify host rt_tensor.c kt_tensor_scatter_add matches exact 73.5 (0x4293)! */
+            KtTensor *h_sc = kt_tensor_scatter_add(c, hb, 0u, hi, hu);
+            const uint16_t *hp = (const uint16_t *)h_sc->storage->data;
+            CHECK(hp[0] == 0x4293u && hp[1] == 0x0000u && hp[2] == 0x0000u && hp[3] == 0x0000u);
+            kt_drop(c, &h_sc->h);
+
+            /* Verify device backend (reference / pjrt_ref / metal) matches exact 73.5 (0x4293)! */
+            KtDeviceTensor *db = NULL, *di = NULL, *du = NULL, *dout = NULL;
+            CHECK(kt_device_upload(c, dev, hb, &db, &err) == KT_DEV_ERR_OK);
+            CHECK(kt_device_upload(c, dev, hi, &di, &err) == KT_DEV_ERR_OK);
+            CHECK(kt_device_upload(c, dev, hu, &du, &err) == KT_DEV_ERR_OK);
+            kt_drop(c, &hb->h); kt_drop(c, &hi->h); kt_drop(c, &hu->h);
+            KtDeviceTensor *ins[3] = { db, di, du }; uint8_t own[3] = { 1u, 1u, 1u };
+            CHECK(kt_device_run(c, dev, bp, ins, own, 3u, &dout, 1u, &err) == KT_DEV_ERR_OK);
+            KtTensor *ho = NULL;
+            CHECK(kt_device_download(c, dev, dout, &ho, &err) == KT_DEV_ERR_OK);
+            const uint16_t *dp_out = (const uint16_t *)ho->storage->data;
+            CHECK(dp_out[0] == 0x4293u && dp_out[1] == 0x0000u && dp_out[2] == 0x0000u && dp_out[3] == 0x0000u);
+            kt_drop(c, &ho->h); kt_dev_tensor_drop(c, dout); kt_device_program_release(c, bp);
+            printf("  [%s] FB-3 F16 dot3/cast_f16/empty-gather & H3 BF16 1024-scatter_add==73.5 (0x4293) OK\n", cfg->dev_name);
+        }
+
         kt_device_close(c, dev);
 
         /* Dropping detached tensors AFTER kt_device_close must be 100% UAF/double-free/leak-free! */
@@ -2024,6 +2324,27 @@ static void run_rc2_numerics_and_safety(KtCtx *c, void *arg) {
         kt_dev_tensor_drop(c, dx);
         kt_dev_tensor_drop(c, dx_dup);
     }
+}
+
+static void run_empty_gather_src_trap(KtCtx *c, void *arg) {
+    const BackendCfg *cfg = (const BackendCfg *)arg;
+    kt_device_register_pins(c, cfg->pins, cfg->npins);
+    KtDeviceSession *dev = NULL; KtHeader *err = NULL;
+    CHECK(kt_device_open(c, cfg->dev_name, &dev, &err) == KT_DEV_ERR_OK);
+    KtKernelSpec sp = make_spec("empty_gather_src", MLIR_EMPTY_GATHER_SRC, 2u, 1u, 1u, NULL, 0u);
+    KtDeviceProgram *prog = NULL;
+    CHECK(kt_device_compile(c, dev, &sp, &prog, &err) == KT_DEV_ERR_OK);
+    int64_t sd[2] = {0, 2}, id[1] = {1};
+    int64_t idx[1] = {0};
+    KtTensor *hs = kt_tensor_zeros(c, KT_DTYPE_F32, 2u, sd);
+    KtTensor *hi = kt_tensor_from_data(c, KT_DTYPE_I64, 1u, id, idx, sizeof idx);
+    KtDeviceTensor *ds = NULL, *di = NULL, *dout = NULL;
+    CHECK(kt_device_upload(c, dev, hs, &ds, &err) == KT_DEV_ERR_OK);
+    CHECK(kt_device_upload(c, dev, hi, &di, &err) == KT_DEV_ERR_OK);
+    kt_drop(c, &hs->h); kt_drop(c, &hi->h);
+    KtDeviceTensor *ins[2] = { ds, di }; uint8_t own[2] = { 1u, 1u };
+    (void)kt_device_run(c, dev, prog, ins, own, 2u, &dout, 1u, &err);
+    CHECK(0 && "unreachable: gather from dim_len=0 with n_idx=1 must trap KT_ERR_BOUNDS");
 }
 
 static void run_full_suite_for_backend(const BackendCfg *cfg, const char *label) {
@@ -2122,6 +2443,19 @@ static void run_full_suite_for_backend(const BackendCfg *cfg, const char *label)
             kt_ctx_free(c);
         }
     }
+
+    /* 7. FB-3: Empty-source gather (dim_len=0, n_idx=1) traps KT_ERR_BOUNDS cleanly (never exit 134!) */
+    {
+        KtCtx *c = kt_ctx_new();
+        CHECK(kt_ctx_run(c, run_empty_gather_src_trap, (void *)cfg) == K_TRAP);
+        uint32_t code = 0; const char *msg = NULL;
+        CHECK(kt_ctx_error(c, &code, NULL, &msg));
+        CHECK(code == KT_ERR_BOUNDS);
+        CHECK(msg != NULL && strcmp(msg, "bounds: tensor index") == 0);
+        KaStats st; kt_device_ctx_stats(c, &st);
+        CHECK(st.live_buffers == 0u && st.live_programs == 0u && st.live_bytes == 0u);
+        kt_ctx_free(c);
+    }
 }
 
 /* =========================================================================
@@ -2129,8 +2463,11 @@ static void run_full_suite_for_backend(const BackendCfg *cfg, const char *label)
  * ========================================================================= */
 
 int main(int argc, char **argv) {
-    const char *pdir = (argc > 1 && argv[1][0]) ? argv[1] : "/tmp/ker-v11-runtime/plugins/build";
-    const char *repo = (argc > 2 && argv[2][0]) ? argv[2] : "/tmp/ker-v11-runtime";
+    const char *pdir_in = (argc > 1 && argv[1][0]) ? argv[1] : "plugins/build";
+    const char *repo_in = (argc > 2 && argv[2][0]) ? argv[2] : ".";
+    char pdir_abs[PATH_MAX], repo_abs[PATH_MAX];
+    const char *pdir = realpath(pdir_in, pdir_abs) ? pdir_abs : pdir_in;
+    const char *repo = realpath(repo_in, repo_abs) ? repo_abs : repo_in;
     const char *ext  =
 #if defined(__APPLE__)
         ".dylib";

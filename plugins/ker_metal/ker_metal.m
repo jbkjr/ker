@@ -279,6 +279,37 @@ static MPSGraphTensor *from_u16_bits(MPSGraph *g, MPSGraphTensor *t, MPSDataType
     return [g reinterpretCastTensor:t toType:rdt name:nil];
 }
 
+static int khlo_type_is_empty(const KhloType *t) {
+    uint64_t n = 0;
+    return khlo_type_numel(t, &n) && n == 0u;
+}
+
+/* Exact IEEE-754 RNE downcast helper: Apple MPSGraph bare F32->F16 castTensor
+ * uses a fast-math epilogue that mangles NaN->Inf, -0.0->+0.0, and RNE ties
+ * (e.g. 2049->2050). Round-tripping through UInt16 bits forces exact hardware
+ * IEEE-754 RNE conversion with bit-exact NaN, -0.0, and subnormals. */
+static MPSGraphTensor *cast_to_mps_dtype(MPSGraph *g, MPSGraphTensor *t, MPSDataType rdt) {
+    MPSGraphTensor *c = [g castTensor:t toType:rdt name:nil];
+    if (rdt == MPSDataTypeFloat16) {
+        c = from_u16_bits(g, to_u16_bits(g, c), MPSDataTypeFloat16);
+    }
+    return c;
+}
+
+static MPSGraphTensor *make_zero_tensor_mps(MPSGraph *g, const KhloType *rt, MPSShape *rshape, MPSDataType rdt) {
+    if (is_f16_or_bf16(rt->dtype)) {
+        uint16_t z = 0u;
+        MPSGraphTensor *sc = [g constantWithData:[NSData dataWithBytes:&z length:2]
+                                           shape:@[@1] dataType:MPSDataTypeUInt16];
+        NSMutableArray<NSNumber *> *ones = [NSMutableArray arrayWithCapacity:(rt->rank ? rt->rank : 1u)];
+        for (uint32_t i = 0; i < (rt->rank ? rt->rank : 1u); i++) [ones addObject:@1];
+        MPSGraphTensor *b = [g broadcastTensor:[g reshapeTensor:sc withShape:ones name:nil]
+                                       toShape:rshape name:nil];
+        return from_u16_bits(g, b, rdt);
+    }
+    return [g constantWithScalar:0.0 shape:rshape dataType:rdt];
+}
+
 static MPSGraphTensor *apply_binary_mps(KmLower *L, KhloOpKind kind, uint32_t dt,
                                         MPSGraphTensor *a, MPSGraphTensor *b) {
     MPSGraph *g = L->graph;
@@ -511,6 +542,10 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         lower_fail(L, KA_E_DTYPE, "E_DEVICE_DTYPE_UNSUPPORTED: Metal/MPSGraph does not support F64");
         return 0;
     }
+    if (khlo_type_is_empty(rt)) {
+        env[@(rvid)] = (id)[NSNull null];
+        return 1;
+    }
     MPSShape *rshape = mps_shape_from_khlo(rt);
     MPSGraphTensor *res = nil;
 
@@ -547,7 +582,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
             MPSGraphTensor *a32 = [g castTensor:a toType:MPSDataTypeFloat32 name:nil];
             MPSGraphTensor *b32 = [g castTensor:b toType:MPSDataTypeFloat32 name:nil];
             MPSGraphTensor *r32 = apply_binary_mps(L, op->kind, KA_DTYPE_F32, a32, b32);
-            res = r32 ? [g castTensor:r32 toType:rdt name:nil] : nil;
+            res = r32 ? cast_to_mps_dtype(g, r32, rdt) : nil;
         } else {
             res = apply_binary_mps(L, op->kind, rt->dtype, a, b);
         }
@@ -591,7 +626,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         case KHLO_OP_COSINE:      r = [g cosWithTensor:w name:nil]; break;
         default: break;
         }
-        res = (up16 && r) ? [g castTensor:r toType:rdt name:nil] : r;
+        res = (up16 && r) ? cast_to_mps_dtype(g, r, rdt) : r;
         break;
     }
 
@@ -640,9 +675,22 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         break;
     }
 
-    case KHLO_OP_CONVERT:
-        res = [g castTensor:env[@(op->inputs[0])] toType:rdt name:nil];
+    case KHLO_OP_CONVERT: {
+        const KhloType *at = &L->mod->values[op->inputs[0]];
+        MPSGraphTensor *a = env[@(op->inputs[0])];
+        if (at->dtype == rt->dtype) {
+            res = a;
+        } else if (at->dtype == KA_DTYPE_BF16 && rt->dtype == KA_DTYPE_F16) {
+            MPSGraphTensor *f32 = [g castTensor:a toType:MPSDataTypeFloat32 name:nil];
+            res = cast_to_mps_dtype(g, f32, MPSDataTypeFloat16);
+        } else if (at->dtype == KA_DTYPE_F16 && rt->dtype == KA_DTYPE_BF16) {
+            MPSGraphTensor *f32 = [g castTensor:a toType:MPSDataTypeFloat32 name:nil];
+            res = [g castTensor:f32 toType:MPSDataTypeBFloat16 name:nil];
+        } else {
+            res = cast_to_mps_dtype(g, a, rdt);
+        }
         break;
+    }
 
     case KHLO_OP_RESHAPE: {
         MPSGraphTensor *a = env[@(op->inputs[0])];
@@ -732,6 +780,14 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         MPSGraphTensor *a = env[@(op->inputs[0])];
         MPSGraphTensor *pv = env[@(op->inputs[1])];
         int bit16 = is_f16_or_bf16(rt->dtype);
+        if (khlo_type_is_empty(at)) {
+            MPSGraphTensor *pvw = bit16 ? to_u16_bits(g, pv) : pv;
+            NSMutableArray<NSNumber *> *ones_r = [NSMutableArray arrayWithCapacity:(rt->rank ? rt->rank : 1u)];
+            for (uint32_t d = 0; d < (rt->rank ? rt->rank : 1u); d++) [ones_r addObject:@1];
+            res = [g broadcastTensor:[g reshapeTensor:pvw withShape:ones_r name:nil] toShape:rshape name:nil];
+            if (bit16) res = from_u16_bits(g, res, rdt);
+            break;
+        }
         if (bit16) {
             a = to_u16_bits(g, a);
             pv = to_u16_bits(g, pv);
@@ -848,10 +904,11 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         int bit16 = is_f16_or_bf16(rt->dtype);
         NSMutableArray<MPSGraphTensor *> *arr = [NSMutableArray arrayWithCapacity:op->n_inputs];
         for (uint32_t i = 0; i < op->n_inputs; i++) {
+            if (khlo_type_is_empty(&L->mod->values[op->inputs[i]])) continue;
             MPSGraphTensor *t = env[@(op->inputs[i])];
             [arr addObject:(bit16 ? to_u16_bits(g, t) : t)];
         }
-        res = [g concatTensors:arr dimension:(NSInteger)op->u.concat.axis name:nil];
+        res = (arr.count == 1u) ? arr[0] : [g concatTensors:arr dimension:(NSInteger)op->u.concat.axis name:nil];
         if (bit16) res = from_u16_bits(g, res, rdt);
         break;
     }
@@ -881,7 +938,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         if (op->u.reduce.n_dims == 0u) {
             MPSGraphTensor *r = apply_binary_mps(L, op->u.reduce.reducer_kind, work_ka, wa,
                                                  [g broadcastTensor:wi toShape:rshape name:nil]);
-            res = (up16 && r) ? [g castTensor:r toType:rdt name:nil] : r;
+            res = (up16 && r) ? cast_to_mps_dtype(g, r, rdt) : r;
             break;
         }
         NSMutableArray<NSNumber *> *axes = [NSMutableArray arrayWithCapacity:op->u.reduce.n_dims];
@@ -915,7 +972,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         MPSGraphTensor *init_b = [g broadcastTensor:[g reshapeTensor:wi withShape:ones name:nil]
                                             toShape:rshape name:nil];
         MPSGraphTensor *comb = apply_binary_mps(L, op->u.reduce.reducer_kind, work_ka, red, init_b);
-        res = (up16 && comb) ? [g castTensor:comb toType:rdt name:nil] : comb;
+        res = (up16 && comb) ? cast_to_mps_dtype(g, comb, rdt) : comb;
         break;
     }
 
@@ -938,6 +995,23 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         uint32_t n_af = 0, n_bf = 0;
         for (uint32_t d = 0; d < at->rank; d++) if (!a_used[d]) a_free[n_af++] = d;
         for (uint32_t d = 0; d < bt->rank; d++) if (!b_used[d]) b_free[n_bf++] = d;
+
+        int64_t B = 1, M = 1, N = 1, K = 1;
+        for (uint32_t i = 0; i < op->u.dot.n_batch; i++)    B *= at->dims[op->u.dot.lhs_batch[i]];
+        for (uint32_t i = 0; i < n_af; i++)                 M *= at->dims[a_free[i]];
+        for (uint32_t i = 0; i < n_bf; i++)                 N *= bt->dims[b_free[i]];
+        for (uint32_t i = 0; i < op->u.dot.n_contract; i++) K *= at->dims[op->u.dot.lhs_contract[i]];
+
+        if (K == 0) {
+            res = make_zero_tensor_mps(g, rt, rshape, rdt);
+            break;
+        }
+
+        int bit16 = is_f16_or_bf16(rt->dtype);
+        if (bit16) {
+            a = to_u16_bits(g, a);
+            b = to_u16_bits(g, b);
+        }
 
         /* Permute A -> [batch..., a_free..., contract...] */
         if (at->rank > 1u) {
@@ -976,17 +1050,27 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
             if (!ident) b = [g transposeTensor:b permutation:pb name:nil];
         }
 
-        int64_t B = 1, M = 1, N = 1, K = 1;
-        for (uint32_t i = 0; i < op->u.dot.n_batch; i++)    B *= at->dims[op->u.dot.lhs_batch[i]];
-        for (uint32_t i = 0; i < n_af; i++)                 M *= at->dims[a_free[i]];
-        for (uint32_t i = 0; i < n_bf; i++)                 N *= bt->dims[b_free[i]];
-        for (uint32_t i = 0; i < op->u.dot.n_contract; i++) K *= at->dims[op->u.dot.lhs_contract[i]];
+        MPSGraphTensor *am = [g reshapeTensor:a withShape:@[@(B), @(M), @(K)] name:nil];
+        MPSGraphTensor *bm = [g reshapeTensor:b withShape:@[@(B), @(K), @(N)] name:nil];
+        if (bit16) {
+            am = from_u16_bits(g, am, rdt);
+            bm = from_u16_bits(g, bm, rdt);
+        }
 
-        if (K == 0) {
-            res = [g constantWithScalar:0.0 shape:rshape dataType:rdt];
+        if (rt->dtype == KA_DTYPE_F16) {
+            /* FB-3: Native MPSGraph Float16 matmul overflows intermediate partial sums
+             * and drops NaN; compute in Float32 (true hardware F32 accumulation) and
+             * downcast via bit-exact IEEE-754 RNE cast_to_mps_dtype! */
+            MPSGraphTensor *am32 = [g castTensor:am toType:MPSDataTypeFloat32 name:nil];
+            MPSGraphTensor *bm32 = [g castTensor:bm toType:MPSDataTypeFloat32 name:nil];
+            MPSGraphTensor *mm32 = [g matrixMultiplicationWithPrimaryTensor:am32 secondaryTensor:bm32 name:nil];
+            MPSGraphTensor *mm32_r = [g reshapeTensor:mm32 withShape:rshape name:nil];
+            res = cast_to_mps_dtype(g, mm32_r, MPSDataTypeFloat16);
+        } else if (rt->dtype == KA_DTYPE_BF16) {
+            /* Keep BF16 matmul native (Apple Silicon hardware already accumulates in F32). */
+            MPSGraphTensor *mm = [g matrixMultiplicationWithPrimaryTensor:am secondaryTensor:bm name:nil];
+            res = from_u16_bits(g, [g reshapeTensor:to_u16_bits(g, mm) withShape:rshape name:nil], rdt);
         } else {
-            MPSGraphTensor *am = [g reshapeTensor:a withShape:@[@(B), @(M), @(K)] name:nil];
-            MPSGraphTensor *bm = [g reshapeTensor:b withShape:@[@(B), @(K), @(N)] name:nil];
             MPSGraphTensor *mm = [g matrixMultiplicationWithPrimaryTensor:am secondaryTensor:bm name:nil];
             res = [g reshapeTensor:mm withShape:rshape name:nil];
         }
@@ -1000,6 +1084,10 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         }
         const KhloType *lt = &L->mod->values[op->inputs[0]];
         const KhloType *kt = &L->mod->values[op->inputs[1]];
+        if (khlo_type_is_empty(lt) || khlo_type_is_empty(kt)) {
+            res = make_zero_tensor_mps(g, rt, rshape, rdt);
+            break;
+        }
         MPSGraphTensor *lhs = env[@(op->inputs[0])];
         MPSGraphTensor *rhs = env[@(op->inputs[1])];
 
@@ -1112,7 +1200,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         uint64_t n_idx = 0;
         (void)khlo_type_numel(it, &n_idx);
         if (dim_len == 0 || n_idx == 0u) {
-            res = [g constantWithScalar:0.0 shape:rshape dataType:rdt];
+            res = make_zero_tensor_mps(g, rt, rshape, rdt);
             break;
         }
         /* Clamp index in original full-width integer dtype (Int64/Int32) BEFORE casting to Int32
@@ -1295,7 +1383,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
                                    indicesTensor:idx_b
                                             mode:smode
                                             name:nil];
-        res = (up16 && sc) ? [g castTensor:sc toType:rdt name:nil] : sc;
+        res = (up16 && sc) ? cast_to_mps_dtype(g, sc, rdt) : sc;
         break;
     }
 
@@ -1351,6 +1439,7 @@ static int lower_op(KmLower *L, const KhloBlock *cur_blk, const KhloOp *op,
         MPSGraphTensor *a = env[@(op->inputs[0])];
         MPSGraphTensor *u = env[@(op->inputs[1])];
         if (at->rank == 0u) { res = u; break; }
+        if (khlo_type_is_empty(ut)) { res = a; break; }
         int bit16 = is_f16_or_bf16(rt->dtype);
         if (bit16) {
             a = to_u16_bits(g, a);
@@ -1704,11 +1793,16 @@ static int32_t km_prog_compile(KaDevice *dev, const char *mlir_utf8, uint64_t ml
                 km_set_err(err_buf, err_cap, "E_DEVICE_DTYPE_UNSUPPORTED: Metal/MPSGraph unsupported input dtype");
                 return KA_E_DTYPE;
             }
-            MPSGraphTensor *ph = [graph placeholderWithShape:mps_shape_from_khlo(at)
-                                                    dataType:dt
-                                                        name:[NSString stringWithFormat:@"arg%u", i]];
-            [placeholders addObject:ph];
-            env[@(aid)] = ph;
+            if (khlo_type_is_empty(at)) {
+                [placeholders addObject:(id)[NSNull null]];
+                env[@(aid)] = (id)[NSNull null];
+            } else {
+                MPSGraphTensor *ph = [graph placeholderWithShape:mps_shape_from_khlo(at)
+                                                        dataType:dt
+                                                            name:[NSString stringWithFormat:@"arg%u", i]];
+                [placeholders addObject:ph];
+                env[@(aid)] = ph;
+            }
         }
 
         KmLower L = { mod, graph, err_buf, err_cap, KA_OK };
@@ -1720,8 +1814,13 @@ static int32_t km_prog_compile(KaDevice *dev, const char *mlir_utf8, uint64_t ml
 
         NSMutableArray<MPSGraphTensor *> *outputs = [NSMutableArray arrayWithCapacity:mod->entry.n_rets];
         for (uint32_t i = 0; i < mod->entry.n_rets; i++) {
-            MPSGraphTensor *ot = env[@(mod->entry.ret_ids[i])];
-            if (!ot) {
+            uint32_t rid = mod->entry.ret_ids[i];
+            if (khlo_type_is_empty(&mod->values[rid])) {
+                [outputs addObject:(id)[NSNull null]];
+                continue;
+            }
+            MPSGraphTensor *ot = env[@(rid)];
+            if (!ot || (id)ot == [NSNull null]) {
                 khlo_module_free(mod);
                 km_set_err(err_buf, err_cap, "ker_metal: missing output tensor");
                 return KA_E_COMPILE;
@@ -1867,6 +1966,7 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         NSMutableDictionary<MPSGraphTensor *, MPSGraphTensorData *> *feeds =
             [NSMutableDictionary dictionaryWithCapacity:n_inputs];
         for (uint32_t i = 0; i < n_inputs; i++) {
+            if ((id)placeholders[i] == [NSNull null]) continue;
             KmBuf *ib = (KmBuf *)inputs[i];
             MPSDataType mdt = MPSDataTypeFloat32;
             (void)ka_to_mps_dtype(ib->desc.dtype, &mdt);
@@ -1883,6 +1983,7 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         int duplicate_out_src[64];
         for (uint32_t o = 0; o < n_outputs; o++) {
             if (o < 64u) duplicate_out_src[o] = -1;
+            if ((id)out_tensors[o] == [NSNull null]) continue;
             MPSGraphTensor *ot = out_tensors[o];
             if (resultsDict[ot] != nil && o < 64u) {
                 for (uint32_t prev = 0; prev < o; prev++) {
@@ -1904,11 +2005,13 @@ static int32_t km_execute(KaDevice *dev, KaProgram *prog,
         if (max_wait_ev > 0u) {
             [mpsCB encodeWaitForEvent:event value:max_wait_ev];
         }
-        [graph encodeToCommandBuffer:mpsCB
-                               feeds:feeds
-                    targetOperations:nil
-                   resultsDictionary:resultsDict
-                 executionDescriptor:nil];
+        if (resultsDict.count > 0u) {
+            [graph encodeToCommandBuffer:mpsCB
+                                   feeds:feeds
+                        targetOperations:nil
+                       resultsDictionary:resultsDict
+                     executionDescriptor:nil];
+        }
 
         /* Blit any duplicate output aliases cleanly on GPU */
         for (uint32_t o = 0; o < n_outputs && o < 64u; o++) {

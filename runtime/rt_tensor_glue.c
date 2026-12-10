@@ -3,7 +3,9 @@
  * accumulates (sums, contractions, convolutions, softmax, layernorm,
  * scatter) runs on a dense row-major f64/i64 copy with the reference
  * oracle's order and per-step rounding. */
-#pragma STDC FP_CONTRACT OFF
+#if defined(__clang__)
+# pragma STDC FP_CONTRACT OFF
+#endif
 #include "rt_tensor_glue.h"
 
 #include <math.h>
@@ -736,7 +738,8 @@ KtTensor *kt_tg_scatter_into(KtCtx *c, KtTensor *base, KtTensor *idx, KtTensor *
             }
             b.i[f] = sum;
         } else {
-            b.f[f] = dt_round(b.dt, b.f[f] + u.f[k]);
+            /* H3: Accumulate float scatter_add updates in f64; d_store rounds ONCE via RNE. */
+            b.f[f] += u.f[k];
         }
         bump(u.nd, u.d, uidx);
     }
@@ -897,7 +900,8 @@ KtTensor *kt_tg_softmax(KtCtx *c, KtTensor *t, int64_t axis) {
                 size_t p = base + (size_t)(k * inner);
                 e[k] = dt_round(x.dt, exp(dt_round(x.dt, x.f[p] - m)));
             }
-            double s = sum_seq(e, (size_t)d, x.dt, 1);
+            /* FB-2: Pairwise f64 round-once sum matching engine.rs and khlo_eval.c. */
+            double s = sum_seq(e, (size_t)d, x.dt, 0);
             for (int64_t k = 0; k < d; k++) x.f[base + (size_t)(k * inner)] = dt_round(x.dt, e[k] / s);
         }
     }
@@ -921,12 +925,13 @@ KtTensor *kt_tg_layernorm(KtCtx *c, KtTensor *t, KtTensor *gt, KtTensor *bt, dou
     double *sq = (double *)tg_alloc(c, d, sizeof(double));
     for (size_t r = 0; r < rows; r++) {
         double *row = x.f + r * d;
-        double mu = dt_round(x.dt, sum_seq(row, d, x.dt, 1) / dn);
+        /* FB-2: Pairwise f64 round-once sums matching engine.rs and khlo_eval.c. */
+        double mu = dt_round(x.dt, sum_seq(row, d, x.dt, 0) / dn);
         for (size_t k = 0; k < d; k++) {
             xc[k] = dt_round(x.dt, row[k] - mu);
             sq[k] = dt_round(x.dt, xc[k] * xc[k]);
         }
-        double var = dt_round(x.dt, sum_seq(sq, d, x.dt, 1) / dn);
+        double var = dt_round(x.dt, sum_seq(sq, d, x.dt, 0) / dn);
         double den = dt_round(x.dt, sqrt(dt_round(x.dt, var + ep)));
         for (size_t k = 0; k < d; k++) {
             double y = dt_round(x.dt, xc[k] / den);

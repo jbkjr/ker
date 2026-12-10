@@ -1,4 +1,6 @@
-#pragma STDC FP_CONTRACT OFF
+#if defined(__clang__)
+# pragma STDC FP_CONTRACT OFF
+#endif
 #include "khlo_eval.h"
 #include <limits.h>
 #include <math.h>
@@ -823,6 +825,10 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         uint32_t non_col[KER_ACCEL_MAX_RANK], n_nc = 0;
         for (uint32_t d = 0; d < xt->rank; d++) if (!is_col[d]) non_col[n_nc++] = d;
 
+        uint64_t xnumel = 0u;
+        (void)khlo_type_numel(xt, &xnumel);
+        if (xnumel == 0u || rnumel == 0u) return KA_OK;
+
         uint64_t ocoords[KER_ACCEL_MAX_RANK];
         for (uint64_t oi = 0; oi < rnumel; oi++) {
             unravel_index(oi, rt, ocoords);
@@ -877,6 +883,7 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         const uint8_t *idx = slots[op->inputs[1]].data;
         const uint8_t *upd = slots[op->inputs[2]].data;
         if (rnbytes > 0u) memcpy(out, x, (size_t)rnbytes);
+        if (rnumel == 0u) return KA_OK;
 
         uint64_t xstrides[KER_ACCEL_MAX_RANK], istrides[KER_ACCEL_MAX_RANK], ustrides[KER_ACCEL_MAX_RANK];
         compute_strides(xt, xstrides);
@@ -912,6 +919,24 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
         }
         uint64_t n_win = 1u;
         (void)khlo_type_numel(&win_t, &n_win);
+
+        /* H3: Float scatter_add accumulates per destination cell in f64 (initialized
+         * from base) and rounds ONCE per destination cell via exact RNE. */
+        double *facc = NULL;
+        if (op->u.scatter.combiner_kind == KHLO_OP_ADD && khlo_dtype_is_float(rt->dtype)) {
+            if (rnumel > SIZE_MAX / sizeof(double)) {
+                ev_err(err_buf, err_cap, "khlo_eval: oom");
+                return KA_E_OOM;
+            }
+            facc = (double *)malloc((size_t)rnumel * sizeof(double));
+            if (!facc) {
+                ev_err(err_buf, err_cap, "khlo_eval: oom");
+                return KA_E_OOM;
+            }
+            for (uint64_t i = 0; i < rnumel; i++) {
+                facc[i] = load_f64(x, rt->dtype, i);
+            }
+        }
 
         /* Deterministic row-major index order over batch elements! */
         uint64_t bcoords[KER_ACCEL_MAX_RANK], wcoords[KER_ACCEL_MAX_RANK];
@@ -956,8 +981,18 @@ static int32_t eval_op(const KhloModule *mod, const KhloOp *op,
                 for (uint32_t j = 0; j < n_wx; j++) xcoords[win_xdims[j]] += wcoords[j];
                 uint64_t uoff = ravel_index(ucoords, ustrides, ut->rank);
                 uint64_t xoff = ravel_index(xcoords, xstrides, xt->rank);
-                apply_binary_elem(op->u.scatter.combiner_kind, rt->dtype, out, xoff, upd, uoff, out, xoff);
+                if (facc) {
+                    facc[xoff] += load_f64(upd, rt->dtype, uoff);
+                } else {
+                    apply_binary_elem(op->u.scatter.combiner_kind, rt->dtype, out, xoff, upd, uoff, out, xoff);
+                }
             }
+        }
+        if (facc) {
+            for (uint64_t i = 0; i < rnumel; i++) {
+                store_f64(out, rt->dtype, i, facc[i]);
+            }
+            free(facc);
         }
         return KA_OK;
     }

@@ -193,7 +193,7 @@ static int32_t ka_to_dev_err(int32_t ka) {
 static KtHeader *make_ker_err_str(KtCtx *c, const char *msg) {
     if (!c) return NULL;
     if (!msg || !msg[0]) msg = "device error";
-    char clean[512];
+    char clean[1024];
     size_t i = 0;
     for (; msg[i] && i + 1u < sizeof clean; i++) {
         unsigned char ch = (unsigned char)msg[i];
@@ -835,26 +835,96 @@ static int check_file_mode_and_owner(const struct stat *st, uid_t euid) {
 /* On macOS, /tmp, /var, and /etc are root-owned system symlinks to private/{tmp,var,etc}.
  * Canonicalize ONLY those three top-level macOS system symlinks before enforcing O_NOFOLLOW
  * on every component of the resolved path. */
+/* H1: Process-wide digest-keyed dlopen cache (mutex-protected, dynamic growth >= 64).
+ * Every device::open still opens the pinned path with O_NOFOLLOW, validates owner/mode,
+ * and streams SHA-256 from the held fd; cache hits reuse the verified mapping with zero
+ * temp files, zero extra dlopen mappings, and flat RSS across repeated opens. */
+typedef struct {
+    char  sha256_hex[65];
+    char *sym_name;
+    void *dl_handle;
+    void *sym_ptr;
+} KtDlCacheEntry;
+
+static pthread_mutex_t g_dlcache_mu = PTHREAD_MUTEX_INITIALIZER;
+static KtDlCacheEntry *g_dlcache = NULL;
+static size_t          g_dlcache_len = 0u;
+static size_t          g_dlcache_cap = 0u;
+
+static int normalize_sha256_pin(const char *expected, char out_hex[65]) {
+    if (!expected) return 0;
+    if (strncmp(expected, "sha256:", 7) == 0) expected += 7;
+    if (strlen(expected) != 64u) return 0;
+    for (size_t i = 0; i < 64u; i++) {
+        unsigned char ch = (unsigned char)expected[i];
+        if (!isxdigit(ch)) return 0;
+        out_hex[i] = (char)tolower(ch);
+    }
+    out_hex[64] = '\0';
+    return 1;
+}
+
+/* Caller holds g_dlcache_mu. */
+static void *dlcache_find_sym_locked(const char sha_hex[65], const char *sym_name) {
+    for (size_t i = 0; i < g_dlcache_len; i++) {
+        if (strcmp(g_dlcache[i].sha256_hex, sha_hex) == 0 &&
+            strcmp(g_dlcache[i].sym_name, sym_name) == 0) {
+            return g_dlcache[i].sym_ptr;
+        }
+    }
+    return NULL;
+}
+
+/* Caller holds g_dlcache_mu. */
+static void *dlcache_find_handle_locked(const char sha_hex[65]) {
+    for (size_t i = 0; i < g_dlcache_len; i++) {
+        if (strcmp(g_dlcache[i].sha256_hex, sha_hex) == 0) {
+            return g_dlcache[i].dl_handle;
+        }
+    }
+    return NULL;
+}
+
+/* Caller holds g_dlcache_mu. */
+static void dlcache_insert_locked(const char sha_hex[65], const char *sym_name,
+                                  void *dl_handle, void *sym_ptr) {
+    if (dlcache_find_sym_locked(sha_hex, sym_name) != NULL) return;
+    if (g_dlcache_len == g_dlcache_cap) {
+        size_t ncap = g_dlcache_cap ? (g_dlcache_cap * 2u) : 64u;
+        KtDlCacheEntry *narr = (KtDlCacheEntry *)realloc(g_dlcache, ncap * sizeof *narr);
+        if (!narr) return;
+        g_dlcache = narr;
+        g_dlcache_cap = ncap;
+    }
+    size_t slen = strlen(sym_name) + 1u;
+    char *sname = (char *)malloc(slen);
+    if (!sname) return;
+    memcpy(sname, sym_name, slen);
+    memcpy(g_dlcache[g_dlcache_len].sha256_hex, sha_hex, 65u);
+    g_dlcache[g_dlcache_len].sym_name = sname;
+    g_dlcache[g_dlcache_len].dl_handle = dl_handle;
+    g_dlcache[g_dlcache_len].sym_ptr = sym_ptr;
+    g_dlcache_len++;
+}
+
 static int canonicalize_macos_root_prefix(const char *path, char *out, size_t out_cap) {
 #if defined(__APPLE__)
-    static const struct { const char *pfx; size_t len; const char *target; const char *repl; } syslinks[3] = {
-        { "/tmp/", 5u, "private/tmp", "/private/tmp/" },
-        { "/var/", 5u, "private/var", "/private/var/" },
-        { "/etc/", 5u, "private/etc", "/private/etc/" }
+    static const struct { const char *dir; size_t dlen; const char *target; const char *repl; } syslinks[3] = {
+        { "/tmp", 4u, "private/tmp", "/private/tmp" },
+        { "/var", 4u, "private/var", "/private/var" },
+        { "/etc", 4u, "private/etc", "/private/etc" }
     };
     for (int i = 0; i < 3; i++) {
-        if (strncmp(path, syslinks[i].pfx, syslinks[i].len) == 0) {
-            char dir_only[8];
-            memcpy(dir_only, syslinks[i].pfx, syslinks[i].len - 1u);
-            dir_only[syslinks[i].len - 1u] = '\0';
+        if (strncmp(path, syslinks[i].dir, syslinks[i].dlen) == 0 &&
+            (path[syslinks[i].dlen] == '/' || path[syslinks[i].dlen] == '\0')) {
             struct stat lst;
-            if (lstat(dir_only, &lst) == 0 && S_ISLNK(lst.st_mode) && lst.st_uid == 0u) {
+            if (lstat(syslinks[i].dir, &lst) == 0 && S_ISLNK(lst.st_mode) && lst.st_uid == 0u) {
                 char linkbuf[64];
-                ssize_t n = readlink(dir_only, linkbuf, sizeof(linkbuf) - 1u);
+                ssize_t n = readlink(syslinks[i].dir, linkbuf, sizeof(linkbuf) - 1u);
                 if (n > 0) {
                     linkbuf[n] = '\0';
                     if (strcmp(linkbuf, syslinks[i].target) == 0) {
-                        int w = snprintf(out, out_cap, "%s%s", syslinks[i].repl, path + syslinks[i].len);
+                        int w = snprintf(out, out_cap, "%s%s", syslinks[i].repl, path + syslinks[i].dlen);
                         return (w > 0 && (size_t)w < out_cap);
                     }
                 }
@@ -864,6 +934,61 @@ static int canonicalize_macos_root_prefix(const char *path, char *out, size_t ou
 #endif
     int w = snprintf(out, out_cap, "%s", path);
     return (w > 0 && (size_t)w < out_cap);
+}
+
+/* Verify that candidate directory path is absolute, contains zero symlinks, and
+ * every component satisfies check_dir_mode_and_owner (root/euid, non-writable or sticky). */
+static int verify_safe_dir_path(const char *raw, char *out_canon, size_t out_cap, uid_t euid, int dir_flags) {
+    if (!raw || raw[0] != '/') return 0;
+    char trimmed[PATH_MAX];
+    size_t rlen = strlen(raw);
+    while (rlen > 1u && raw[rlen - 1u] == '/') rlen--;
+    if (rlen == 0u || rlen >= sizeof trimmed) return 0;
+    memcpy(trimmed, raw, rlen);
+    trimmed[rlen] = '\0';
+
+    char canon[PATH_MAX];
+    if (!canonicalize_macos_root_prefix(trimmed, canon, sizeof canon)) return 0;
+    size_t clen_all = strlen(canon);
+    if (clen_all == 0u || clen_all >= out_cap) return 0;
+
+    int cur_fd = open("/", dir_flags);
+    if (cur_fd < 0) return 0;
+    struct stat st_root;
+    if (fstat(cur_fd, &st_root) != 0 || !check_dir_mode_and_owner(&st_root, euid)) {
+        close(cur_fd);
+        return 0;
+    }
+
+    const char *p = canon + 1;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0u || clen >= NAME_MAX) { close(cur_fd); return 0; }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) { close(cur_fd); return 0; }
+
+        int next_fd = openat(cur_fd, comp, dir_flags | O_NOFOLLOW);
+        if (next_fd < 0) { close(cur_fd); return 0; }
+        struct stat st_dir;
+        if (fstat(next_fd, &st_dir) != 0 || !S_ISDIR(st_dir.st_mode) ||
+            !check_dir_mode_and_owner(&st_dir, euid)) {
+            close(next_fd);
+            close(cur_fd);
+            return 0;
+        }
+        close(cur_fd);
+        cur_fd = next_fd;
+        if (!slash) break;
+        p = slash + 1;
+    }
+    close(cur_fd);
+    memcpy(out_canon, canon, clen_all + 1u);
+    return 1;
 }
 
 static int32_t verify_and_optionally_dlopen(const char *path, const char *expected_sha256,
@@ -885,7 +1010,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
     }
 
     uid_t euid = geteuid();
-    #if defined(O_SEARCH)
+#if defined(O_SEARCH)
     const int dir_flags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
 #elif defined(O_PATH)
     const int dir_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
@@ -991,12 +1116,26 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         return KT_DEV_ERR_PLUGIN;
     }
 
-    /* Stream SHA-256 directly from the held open fd (and buffer bytes when dlopen is requested
+    /* Check if the expected digest+symbol is already cached (only to avoid buffering
+     * the plugin image in RAM on cache hits; we STILL hash every byte from file_fd!). */
+    int want_buffer = 0;
+    if (sym_name) {
+        char exp_norm[65];
+        int already_cached = 0;
+        if (normalize_sha256_pin(expected_sha256, exp_norm)) {
+            pthread_mutex_lock(&g_dlcache_mu);
+            already_cached = (dlcache_find_sym_locked(exp_norm, sym_name) != NULL);
+            pthread_mutex_unlock(&g_dlcache_mu);
+        }
+        want_buffer = !already_cached;
+    }
+
+    /* Stream SHA-256 directly from the held open fd (and buffer bytes on cache miss
      * so we load ONLY a private 0700 verified copy — zero TOCTOU window!). */
     const size_t max_plugin_bytes = (size_t)256u * 1024u * 1024u;
     uint8_t *img = NULL;
     size_t img_len = 0u, img_cap = 0u;
-    if (sym_name) {
+    if (want_buffer) {
         size_t init_cap = (st_file.st_size > 0 && (uint64_t)st_file.st_size <= max_plugin_bytes)
                           ? (size_t)st_file.st_size : 65536u;
         img = (uint8_t *)malloc(init_cap ? init_cap : 1u);
@@ -1023,7 +1162,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         if (n == 0) break;
         size_t nu = (size_t)n;
         sha256_update(&sha, rbuf, nu);
-        if (sym_name) {
+        if (want_buffer) {
             if (nu > max_plugin_bytes - img_len) {
                 free(img);
                 close(file_fd);
@@ -1064,21 +1203,63 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         return KT_DEV_ERR_OK;
     }
 
-    /* Write verified bytes into a fresh private 0700 directory (mkdtemp) with O_CREAT|O_EXCL|O_NOFOLLOW
-     * and mode 0500 (via fchmod syscall), dlopen THAT private copy, then unlink + rmdir immediately.
-     * Any concurrent replacement of the original path can NEVER execute untrusted constructors! */
-    char tmp_dir[PATH_MAX];
-#if defined(__APPLE__)
-    snprintf(tmp_dir, sizeof tmp_dir, "/private/tmp/ker_plug_XXXXXX");
-#else
-    snprintf(tmp_dir, sizeof tmp_dir, "/tmp/ker_plug_XXXXXX");
-#endif
-    if (!mkdtemp(tmp_dir)) {
-        int saved = errno;
+    /* Check process-wide digest cache under mutex (also serializes cold-miss dlopen/dlerror). */
+    pthread_mutex_lock(&g_dlcache_mu);
+    void *cached_sym = dlcache_find_sym_locked(actual_hex, sym_name);
+    if (cached_sym) {
+        pthread_mutex_unlock(&g_dlcache_mu);
         free(img);
-        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: mkdtemp failed (errno=%d)", saved);
-        return KT_DEV_ERR_UNAVAILABLE;
+        if (out_sym) *out_sym = cached_sym;
+        return KT_DEV_ERR_OK;
     }
+
+    /* If this exact digest was already dlopen'd for another symbol, reuse its handle. */
+    void *existing_handle = dlcache_find_handle_locked(actual_hex);
+    if (existing_handle) {
+        void *sym = dlsym(existing_handle, sym_name);
+        if (!sym) {
+            const char *dle = dlerror();
+            pthread_mutex_unlock(&g_dlcache_mu);
+            free(img);
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: missing symbol '%s': %.500s",
+                     sym_name, dle ? dle : "not found");
+            return KT_DEV_ERR_PLUGIN;
+        }
+        dlcache_insert_locked(actual_hex, sym_name, existing_handle, sym);
+        pthread_mutex_unlock(&g_dlcache_mu);
+        free(img);
+        if (out_sym) *out_sym = sym;
+        return KT_DEV_ERR_OK;
+    }
+
+    /* Cache miss: write verified bytes into a fresh private 0700 directory (respecting a
+     * verified non-symlink TMPDIR with fallback to /private/tmp or /tmp), O_CREAT|O_EXCL|O_NOFOLLOW,
+     * mode 0500 (via fchmod), dlopen THAT private copy, then unlink + rmdir immediately. */
+    char tmp_base[PATH_MAX - 64];
+    char tmp_dir[PATH_MAX - 32];
+    int mk_ok = 0;
+    const char *env_tmp = getenv("TMPDIR");
+    if (env_tmp && verify_safe_dir_path(env_tmp, tmp_base, sizeof tmp_base, euid, dir_flags)) {
+        int dw = snprintf(tmp_dir, sizeof tmp_dir, "%s/ker_plug_XXXXXX", tmp_base);
+        if (dw > 0 && (size_t)dw < sizeof tmp_dir && mkdtemp(tmp_dir) != NULL) {
+            mk_ok = 1;
+        }
+    }
+    if (!mk_ok) {
+#if defined(__APPLE__)
+        snprintf(tmp_dir, sizeof tmp_dir, "/private/tmp/ker_plug_XXXXXX");
+#else
+        snprintf(tmp_dir, sizeof tmp_dir, "/tmp/ker_plug_XXXXXX");
+#endif
+        if (!mkdtemp(tmp_dir)) {
+            int saved = errno;
+            pthread_mutex_unlock(&g_dlcache_mu);
+            free(img);
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: mkdtemp failed (errno=%d)", saved);
+            return KT_DEV_ERR_UNAVAILABLE;
+        }
+    }
+
     char tmp_file[PATH_MAX];
 #if defined(__APPLE__)
     int tw = snprintf(tmp_file, sizeof tmp_file, "%s/plugin.dylib", tmp_dir);
@@ -1087,6 +1268,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
 #endif
     if (tw <= 0 || (size_t)tw >= sizeof tmp_file) {
         (void)rmdir(tmp_dir);
+        pthread_mutex_unlock(&g_dlcache_mu);
         free(img);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: private temp path too long");
         return KT_DEV_ERR_PLUGIN;
@@ -1095,6 +1277,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
     if (tmp_fd < 0) {
         int saved = errno;
         (void)rmdir(tmp_dir);
+        pthread_mutex_unlock(&g_dlcache_mu);
         free(img);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: cannot create private plugin copy (errno=%d)", saved);
         return KT_DEV_ERR_UNAVAILABLE;
@@ -1108,6 +1291,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
             close(tmp_fd);
             (void)unlink(tmp_file);
             (void)rmdir(tmp_dir);
+            pthread_mutex_unlock(&g_dlcache_mu);
             free(img);
             snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: failed writing private plugin copy (errno=%d)", saved);
             return KT_DEV_ERR_UNAVAILABLE;
@@ -1122,6 +1306,7 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
         close(tmp_fd);
         (void)unlink(tmp_file);
         (void)rmdir(tmp_dir);
+        pthread_mutex_unlock(&g_dlcache_mu);
         snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_UNAVAILABLE: fchmod(0500) failed (errno=%d)", saved);
         return KT_DEV_ERR_UNAVAILABLE;
     }
@@ -1131,21 +1316,37 @@ static int32_t verify_and_optionally_dlopen(const char *path, const char *expect
     void *handle = dlopen(tmp_file, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         const char *dle = dlerror();
-        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: dlopen failed: %s", dle ? dle : "unknown");
+        const char *dmsg = dle ? dle : "unknown";
+        if (strstr(dmsg, "@loader_path") != NULL ||
+            strstr(dmsg, "@rpath") != NULL ||
+            strstr(dmsg, "Library not loaded") != NULL ||
+            strstr(dmsg, "cannot open shared object file") != NULL) {
+            snprintf(err_buf, err_cap,
+                     "E_DEVICE_PLUGIN_PROTOCOL: dlopen failed (pinned Ker plugins/providers must be self-contained with no unpinned sibling libraries; @loader_path/@rpath dependencies are not supported): %.450s",
+                     dmsg);
+        } else {
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: dlopen failed: %.600s", dmsg);
+        }
         (void)unlink(tmp_file);
         (void)rmdir(tmp_dir);
+        pthread_mutex_unlock(&g_dlcache_mu);
         return KT_DEV_ERR_PLUGIN;
     }
     void *sym = dlsym(handle, sym_name);
     if (!sym) {
         const char *dle = dlerror();
-        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: missing symbol '%s': %s", sym_name, dle ? dle : "not found");
+        snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: missing symbol '%s': %.500s",
+                 sym_name, dle ? dle : "not found");
         (void)unlink(tmp_file);
         (void)rmdir(tmp_dir);
+        pthread_mutex_unlock(&g_dlcache_mu);
         return KT_DEV_ERR_PLUGIN;
     }
     (void)unlink(tmp_file);
     (void)rmdir(tmp_dir);
+
+    dlcache_insert_locked(actual_hex, sym_name, handle, sym);
+    pthread_mutex_unlock(&g_dlcache_mu);
 
     if (out_sym) *out_sym = sym;
     return KT_DEV_ERR_OK;
@@ -1178,6 +1379,14 @@ static const char CANARY_F16_DOT_MLIR[] =
     "module @ker_f16_acc_probe {\n"
     "  func.func @main(%arg0: tensor<1x4096xf16>, %arg1: tensor<4096x1xf16>) -> (tensor<1x1xf16>) {\n"
     "    %v0 = \"stablehlo.dot_general\"(%arg0, %arg1) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<1x4096xf16>, tensor<4096x1xf16>) -> tensor<1x1xf16>\n"
+    "    return %v0 : tensor<1x1xf16>\n"
+    "  }\n"
+    "}\n";
+
+static const char CANARY_F16_DOT3_MLIR[] =
+    "module @ker_f16_dot3_probe {\n"
+    "  func.func @main(%arg0: tensor<1x3xf16>, %arg1: tensor<3x1xf16>) -> (tensor<1x1xf16>) {\n"
+    "    %v0 = \"stablehlo.dot_general\"(%arg0, %arg1) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<1x3xf16>, tensor<3x1xf16>) -> tensor<1x1xf16>\n"
     "    return %v0 : tensor<1x1xf16>\n"
     "  }\n"
     "}\n";
@@ -1359,6 +1568,91 @@ static int32_t run_f16_acc_probe(const KerAccelV1 *vt, KaDevice *dev, char *err_
     vt->buf_release(dev, ba);
     vt->buf_release(dev, bb);
     vt->prog_release(dev, prog);
+    if (res != KT_DEV_ERR_OK) return res;
+
+    /* Probe 1b (FB-3): small F16 dot_general overflow, cancellation & NaN propagation
+     * ([30000,30000,0].[1,1,1]==60000, [20000,20000,-20000].[1,1,1]==20000,
+     *  [256,256,1].[256,-256,3]==3, [NaN,1,0].[1,1,1]==NaN) to reject native F16 acc! */
+    {
+        KaProgram *d3prog = NULL;
+        perr[0] = '\0';
+        st = vt->prog_compile(dev, CANARY_F16_DOT3_MLIR, sizeof(CANARY_F16_DOT3_MLIR) - 1u,
+                              &copts, &d3prog, perr, sizeof perr);
+        if (st != KA_OK || !d3prog) {
+            snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe compile failed: %s", perr);
+            return KT_DEV_ERR_PLUGIN;
+        }
+        static const struct {
+            float a[3];
+            float b[3];
+            float expect;
+            float tol;
+            int   expect_nan;
+            const char *label;
+        } dot3_cases[4] = {
+            { { 30000.0f, 30000.0f,      0.0f }, {   1.0f,    1.0f, 1.0f }, 60000.0f, 32.0f, 0, "[30000,30000,0].[1,1,1]" },
+            { { 20000.0f, 20000.0f, -20000.0f }, {   1.0f,    1.0f, 1.0f }, 20000.0f, 16.0f, 0, "[20000,20000,-20000].[1,1,1]" },
+            { {   256.0f,   256.0f,      1.0f }, { 256.0f, -256.0f, 3.0f },     3.0f,  0.01f, 0, "[256,256,1].[256,-256,3]" },
+            { {       0.0f,   1.0f,      0.0f }, {   1.0f,    1.0f, 1.0f },     0.0f,  0.0f, 1, "[NaN,1,0].[1,1,1]" }
+        };
+        KaTensorDesc d3a, d3b;
+        memset(&d3a, 0, sizeof d3a);
+        d3a.struct_size = (uint32_t)sizeof d3a;
+        d3a.dtype = KA_DTYPE_F16; d3a.rank = 2u; d3a.dims[0] = 1; d3a.dims[1] = 3;
+        d3b = d3a; d3b.dims[0] = 3; d3b.dims[1] = 1;
+
+        for (int ci = 0; ci < 4 && res == KT_DEV_ERR_OK; ci++) {
+            uint16_t ha[3], hb[3];
+            for (int k = 0; k < 3; k++) {
+                ha[k] = (dot3_cases[ci].expect_nan && k == 0) ? 0x7e00u : khlo_f32_to_f16(dot3_cases[ci].a[k]);
+                hb[k] = khlo_f32_to_f16(dot3_cases[ci].b[k]);
+            }
+            KaBuffer *b3a = NULL, *b3b = NULL, *b3o = NULL;
+            KaFence *f3 = NULL;
+            if (vt->buf_upload(dev, &d3a, ha, sizeof ha, &b3a) != KA_OK ||
+                vt->buf_upload(dev, &d3b, hb, sizeof hb, &b3b) != KA_OK) {
+                if (b3a) vt->buf_release(dev, b3a);
+                if (b3b) vt->buf_release(dev, b3b);
+                snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe upload failed");
+                res = KT_DEV_ERR_PLUGIN;
+                break;
+            }
+            KaBuffer *ins3[2] = { b3a, b3b };
+            uint8_t don3[2] = { 0u, 0u };
+            perr[0] = '\0';
+            st = vt->execute(dev, d3prog, ins3, don3, 2u, &b3o, 1u, &f3, perr, sizeof perr);
+            if (st != KA_OK || !b3o || !f3) {
+                snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe execute failed: %s", perr);
+                res = KT_DEV_ERR_PLUGIN;
+            } else {
+                int32_t wst = vt->fence_wait(dev, f3, KT_DEV_DEFAULT_TIMEOUT_NS);
+                vt->fence_release(dev, f3);
+                uint16_t rh = 0u;
+                int32_t dst = (wst == KA_OK) ? vt->buf_download(dev, b3o, &rh, sizeof rh) : KA_E_PROTOCOL;
+                float val = khlo_f16_to_f32(rh);
+                if (wst != KA_OK || dst != KA_OK) {
+                    snprintf(err_buf, err_cap, "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe download failed");
+                    res = KT_DEV_ERR_PLUGIN;
+                } else if (dot3_cases[ci].expect_nan) {
+                    if (!isnan(val)) {
+                        snprintf(err_buf, err_cap,
+                                 "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe %s expected NaN, got %g (0x%04x)",
+                                 dot3_cases[ci].label, (double)val, (unsigned)rh);
+                        res = KT_DEV_ERR_PLUGIN;
+                    }
+                } else if (!isfinite(val) || fabsf(val - dot3_cases[ci].expect) > dot3_cases[ci].tol) {
+                    snprintf(err_buf, err_cap,
+                             "E_DEVICE_PLUGIN_PROTOCOL: f16 dot3 probe %s expected %.1f, got %g (0x%04x)",
+                             dot3_cases[ci].label, (double)dot3_cases[ci].expect, (double)val, (unsigned)rh);
+                    res = KT_DEV_ERR_PLUGIN;
+                }
+            }
+            if (b3o) vt->buf_release(dev, b3o);
+            vt->buf_release(dev, b3a);
+            vt->buf_release(dev, b3b);
+        }
+        vt->prog_release(dev, d3prog);
+    }
     if (res != KT_DEV_ERR_OK) return res;
 
     /* Probe 2: 4096 * f16(0.1) reduce_sum -> F32/F64-accumulated 409.5 (rejects F16-accumulated 409.75!) */
@@ -1680,7 +1974,7 @@ int32_t kt_device_open(KtCtx *c, const char *name, KtDeviceSession **out_dev, Kt
     memset(&vt, 0, sizeof vt);
     void *pjrt_get_api = NULL;
     const char *target = "reference:0";
-    char err_buf[512] = {0};
+    char err_buf[1024] = {0};
 
     if (is_reference) {
         fill_reference_vtable(&vt);

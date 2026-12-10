@@ -1661,3 +1661,161 @@ fn reference_and_pjrt_ref_int64_max_scatter_oob_traps_exit_3() {
         &[i64::MAX, i64::MAX - 1],
     );
 }
+
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_fb3_f16_matmul_cast_empty_gather_and_h3_bf16_scatter_parity() {
+    let t = Temp::new("metal-final-fb3-h3");
+    stage_metal_and_pjrt_caps(&t);
+
+    let zeros_1024 = std::iter::repeat("0").take(1024).collect::<Vec<_>>().join(",");
+    let src = format!(
+        r#"@kernel
+total fn f16_dot3(
+  a: Tensor[F16, (Fin[1], Fin[3])],
+  b: Tensor[F16, (Fin[3], Fin[1])],
+) -> Tensor[F16, (Fin[1], Fin[1])] {{
+  a @ b
+}}
+
+@kernel
+total fn bare_cast_f16(x: Tensor[F32, Fin[3]]) -> Tensor[F16, Fin[3]] {{
+  tensor::cast_f16(x)
+}}
+
+@kernel
+total fn empty_gather_k(
+  tbl: Tensor[F32, (Fin[4], Fin[2])],
+  ix: Tensor[Int, Fin[0]],
+) -> Tensor[F32, (Fin[0], Fin[2])] {{
+  tensor::gather(tbl, ix)
+}}
+
+@kernel
+total fn scatter_bf16_1024(
+  base: Tensor[BF16, (Fin[4], Fin[1])],
+  ix: Tensor[Int, Fin[1024]],
+  upd: Tensor[BF16, (Fin[1024], Fin[1])],
+) -> Tensor[BF16, (Fin[4], Fin[1])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+@kernel
+total fn f16_softmax_16(x: Tensor[F16, (Fin[1], Fin[16])]) -> Tensor[F16, (Fin[1], Fin[16])] {{
+  tensor::softmax(x)
+}}
+
+@kernel
+total fn f16_layernorm_16(
+  x: Tensor[F16, (Fin[1], Fin[16])],
+  g: Tensor[F16, Fin[16]],
+  b: Tensor[F16, Fin[16]],
+) -> Tensor[F16, (Fin[1], Fin[16])] {{
+  let ef: Tensor[Float, Fin[1]] = tensor::from_array([0.001])
+  let eps: F16 = tensor::reduce_sum(tensor::cast_f16(ef))
+  tensor::layernorm(x, g, b, eps)
+}}
+
+fn is_nan(v: Float) -> Bool {{
+  not float::ieee_eq(v, v)
+}}
+
+fn run_all() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let nan = 0.0 / 0.0
+
+  // 1. Live Metal FB-3 F16 matmul (all 4 Fable cases) + bare cast_f16 + empty gather
+  with gpu <- device::open("metal")
+  let kd = device::compile(gpu, f16_dot3)
+  let kc = device::compile(gpu, bare_cast_f16)
+  let kg = device::compile(gpu, empty_gather_k)
+  let ks_m = device::compile(gpu, scatter_bf16_1024)
+
+  let b_ones: Tensor[F16, (Fin[3], Fin[1])] = tensor::cast_f16(tensor::from_array([1.0, 1.0, 1.0]))
+  let db_ones = device::to_device(gpu, b_ones)
+
+  let a1: Tensor[F16, (Fin[1], Fin[3])] = tensor::cast_f16(tensor::from_array([30000.0, 30000.0, 0.0]))
+  let r1 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, kd(device::to_device(gpu, a1), db_ones))))
+
+  let a2: Tensor[F16, (Fin[1], Fin[3])] = tensor::cast_f16(tensor::from_array([20000.0, 20000.0, -20000.0]))
+  let r2 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, kd(device::to_device(gpu, a2), db_ones))))
+
+  let a3: Tensor[F16, (Fin[1], Fin[3])] = tensor::cast_f16(tensor::from_array([256.0, 256.0, 1.0]))
+  let b3: Tensor[F16, (Fin[3], Fin[1])] = tensor::cast_f16(tensor::from_array([256.0, -256.0, 3.0]))
+  let r3 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, kd(device::to_device(gpu, a3), device::to_device(gpu, b3)))))
+
+  let a4: Tensor[F16, (Fin[1], Fin[3])] = tensor::cast_f16(tensor::from_array([nan, 1.0, 0.0]))
+  let r4 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, kd(device::to_device(gpu, a4), db_ones))))
+
+  println("FB3_DOT={{show((r1 == 60000.0, r2 == 20000.0, r3 == 3.0, is_nan(r4)))}}")
+
+  let cin: Tensor[F32, Fin[3]] = tensor::cast_f32(tensor::from_array([nan, -0.0, 2049.0]))
+  let cout = tensor::to_array(tensor::cast_f64(device::to_host(gpu, kc(device::to_device(gpu, cin)))))
+  println("FB3_CAST={{show((is_nan(cout[0]), float::same_bits(cout[1], -0.0), float::same_bits(cout[2], 2048.0)))}}")
+
+  let tbl: Tensor[F32, (Fin[4], Fin[2])] = tensor::zeros()
+  let eix: Tensor[Int, Fin[0]] = tensor::zeros()
+  let eg = device::to_host(gpu, kg(device::to_device(gpu, tbl), device::to_device(gpu, eix)))
+  println("FB3_EMPTY_GATHER={{show(eg)}}")
+
+  // 2. H3: 1,024 BF16 duplicate-index scatter_add -> exact 73.5 across host, reference, pjrt_ref, metal!
+  let sbase: Tensor[BF16, (Fin[4], Fin[1])] = tensor::zeros()
+  let six: Tensor[Int, Fin[1024]] = tensor::from_array([{zeros_1024}])
+  let supd: Tensor[BF16, (Fin[1024], Fin[1])] = tensor::cast_bf16(tensor::full(0.072))
+
+  let h_sc = tensor::to_array(tensor::cast_f64(tensor::scatter_add(sbase, six, supd)))
+  let m_sc = tensor::to_array(tensor::cast_f64(device::to_host(gpu, ks_m(device::to_device(gpu, sbase), device::to_device(gpu, six), device::to_device(gpu, supd)))))
+  device::sync(gpu)
+
+  with rdev <- device::open("reference")
+  let ks_r = device::compile(rdev, scatter_bf16_1024)
+  let r_sc = tensor::to_array(tensor::cast_f64(device::to_host(rdev, ks_r(device::to_device(rdev, sbase), device::to_device(rdev, six), device::to_device(rdev, supd)))))
+
+  with pdev <- device::open("pjrt_ref")
+  let ks_p = device::compile(pdev, scatter_bf16_1024)
+  let p_sc = tensor::to_array(tensor::cast_f64(device::to_host(pdev, ks_p(device::to_device(pdev, sbase), device::to_device(pdev, six), device::to_device(pdev, supd)))))
+
+  println("H3_SCAT={{show((h_sc[0] == 73.5, r_sc[0] == 73.5, p_sc[0] == 73.5, m_sc[0] == 73.5))}}")
+
+  // 3. FB-2: host native vs reference vs pjrt_ref bit-identical F16 softmax & layernorm
+  let sm_in: Tensor[F16, (Fin[1], Fin[16])] = tensor::cast_f16(tensor::from_array([
+    0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8,
+    -0.1, -0.2, -0.3, -0.4, 0.15, 0.25, 0.35, 0.45,
+  ]))
+  let g16: Tensor[F16, Fin[16]] = tensor::ones()
+  let b16: Tensor[F16, Fin[16]] = tensor::zeros()
+  let ef16: Tensor[Float, Fin[1]] = tensor::from_array([0.001])
+  let eps16: F16 = tensor::reduce_sum(tensor::cast_f16(ef16))
+
+  let h_sm = show(tensor::cast_f64(tensor::softmax(sm_in)))
+  let r_sm = show(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, f16_softmax_16)(device::to_device(rdev, sm_in)))))
+  let p_sm = show(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, f16_softmax_16)(device::to_device(pdev, sm_in)))))
+
+  let h_ln = show(tensor::cast_f64(tensor::layernorm(sm_in, g16, b16, eps16)))
+  let r_ln = show(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, f16_layernorm_16)(device::to_device(rdev, sm_in), device::to_device(rdev, g16), device::to_device(rdev, b16)))))
+  let p_ln = show(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, f16_layernorm_16)(device::to_device(pdev, sm_in), device::to_device(pdev, g16), device::to_device(pdev, b16)))))
+
+  println("FB2_PARITY={{show((h_sm == r_sm, h_sm == p_sm, h_ln == r_ln, h_ln == p_ln))}}")
+}}
+
+fn main() -> Unit ! {{Console, DeviceOpen}} {{
+  handle {{
+    run_all()
+  }} {{
+    throw(e) => println("ERROR: {{show(e)}}"),
+  }}
+}}
+"#
+    );
+    t.file("fb3_h3.ker", &src);
+    let (out, _stats) = run_native_asan("metal-final-fb3-h3", &t.0, "fb3_h3.ker");
+    assert!(!out.contains("ERROR:"), "{out}");
+    let expected = "\
+FB3_DOT=(true, true, true, true)
+FB3_CAST=(true, true, true)
+FB3_EMPTY_GATHER=tensor([])
+H3_SCAT=(true, true, true, true)
+FB2_PARITY=(true, true, true, true)
+";
+    assert_eq!(out, expected, "unexpected FB-3 / H3 / FB-2 output:\n{out}");
+}

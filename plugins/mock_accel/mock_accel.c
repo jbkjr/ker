@@ -27,6 +27,8 @@ typedef enum {
     MOCK_MODE_OK = 0,
     MOCK_MODE_LYING_CANARY,
     MOCK_MODE_BAD_F16_ACC,
+    MOCK_MODE_BAD_F16_DOT3_OVERFLOW,
+    MOCK_MODE_BAD_F16_DOT3_NAN,
     MOCK_MODE_BAD_F16_REDUCE,
     MOCK_MODE_BAD_GUARD_BYTE,
     MOCK_MODE_BAD_OUTPUT_DESC,
@@ -78,6 +80,8 @@ static int32_t mock_open(const KaOpenOpts *opts, KaDevice **out_dev, char *err_b
     if (opts && opts->target) {
         if (strcmp(opts->target, "mock:lying_canary") == 0) d->mode = MOCK_MODE_LYING_CANARY;
         else if (strcmp(opts->target, "mock:bad_f16_acc") == 0) d->mode = MOCK_MODE_BAD_F16_ACC;
+        else if (strcmp(opts->target, "mock:bad_f16_dot3_overflow") == 0) d->mode = MOCK_MODE_BAD_F16_DOT3_OVERFLOW;
+        else if (strcmp(opts->target, "mock:bad_f16_dot3_nan") == 0) d->mode = MOCK_MODE_BAD_F16_DOT3_NAN;
         else if (strcmp(opts->target, "mock:bad_f16_reduce") == 0) d->mode = MOCK_MODE_BAD_F16_REDUCE;
         else if (strcmp(opts->target, "mock:bad_guard_byte") == 0) d->mode = MOCK_MODE_BAD_GUARD_BYTE;
         else if (strcmp(opts->target, "mock:bad_output_desc") == 0) d->mode = MOCK_MODE_BAD_OUTPUT_DESC;
@@ -221,6 +225,7 @@ static int32_t mock_prog_compile(KaDevice *dev, const char *mlir_utf8, uint64_t 
     p->guard_output = opts ? opts->guard_output : KER_ACCEL_NO_GUARD;
     p->is_canary = (strcmp(mod->module_name, "ker_guard_canary") == 0 ||
                     strcmp(mod->module_name, "ker_f16_acc_probe") == 0 ||
+                    strcmp(mod->module_name, "ker_f16_dot3_probe") == 0 ||
                     strcmp(mod->module_name, "ker_f16_reduce_probe") == 0);
     (void)0;
     pthread_mutex_lock(&d->mu);
@@ -283,6 +288,19 @@ static int32_t mock_execute(KaDevice *dev, KaProgram *prog,
                strcmp(p->mod->module_name, "ker_f16_acc_probe") == 0 && n_outputs == 1u) {
         uint16_t bad = khlo_f32_to_f16(2048.0f); /* simulate F16 saturation! */
         memcpy(muts[0].data, &bad, sizeof bad);
+    } else if (d->mode == MOCK_MODE_BAD_F16_DOT3_OVERFLOW &&
+               strcmp(p->mod->module_name, "ker_f16_dot3_probe") == 0 && n_outputs == 1u) {
+        uint16_t bad = 0x7c00u; /* simulate F16 overflow -> +inf! */
+        memcpy(muts[0].data, &bad, sizeof bad);
+    } else if (d->mode == MOCK_MODE_BAD_F16_DOT3_NAN &&
+               strcmp(p->mod->module_name, "ker_f16_dot3_probe") == 0 && n_outputs == 1u && n_inputs >= 1u) {
+        const MockBuf *ib0 = (const MockBuf *)inputs[0];
+        uint16_t a0 = 0u;
+        if (ib0 && ib0->nbytes >= 2u) memcpy(&a0, ib0->data, 2u);
+        if ((a0 & 0x7fffu) > 0x7c00u) {
+            uint16_t bad = 0x7c00u; /* simulate NaN dropped to +inf! */
+            memcpy(muts[0].data, &bad, sizeof bad);
+        }
     } else if (d->mode == MOCK_MODE_BAD_F16_REDUCE &&
                strcmp(p->mod->module_name, "ker_f16_reduce_probe") == 0 && n_outputs == 1u) {
         uint16_t bad = khlo_f32_to_f16(409.75f); /* simulate F16-accumulated 4096*0.1 drift! */
