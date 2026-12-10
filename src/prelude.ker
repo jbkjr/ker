@@ -1888,7 +1888,12 @@ pub cap effect Device {}
 
 /// A tensor resident on session `d`'s device: an immutable value that
 /// `device::to_host` copies back. Neither `Send` nor `Data`.
-pub opaque type DeviceTensor[t, s, d] = DeviceTensorRepr(Int)
+///
+/// It is reference counted like any other value: the device buffer is
+/// released when the last reference goes away (or when its session closes,
+/// whichever comes first). Native code represents it as a runtime handle
+/// box; under `--eval` it is the session and the oracle's tensor.
+pub opaque type DeviceTensor[t, s, d] = DeviceTensorRepr(Int, Tensor[t, s])
 
 /// Why a device operation failed.
 pub type DeviceError =
@@ -1940,13 +1945,12 @@ fn prim__device_session(name: String, body: (Int) -> r ! e) -> r ! {DeviceOpen, 
 /// Internal: `device::to_device`.
 total fn prim__device_upload(h: Int, x: Tensor[a, s]) -> DeviceTensor[a, s, d] ! Throw[DeviceError] {
   prim__device_check(prim::device_upload(h, x))
-  DeviceTensorRepr(prim::device_take_handle())
+  prim::device_take_dev()
 }
 
 /// Internal: `device::to_host`.
 total fn prim__device_download(h: Int, t: DeviceTensor[a, s, d]) -> Tensor[a, s] ! Throw[DeviceError] {
-  let DeviceTensorRepr(x) = t
-  prim__device_check(prim::device_download(h, x))
+  prim__device_check(prim::device_download(h, t))
   prim::device_take_tensor()
 }
 
@@ -1966,15 +1970,16 @@ total fn prim__device_compile(h: Int, key: String, k: Int) -> Int ! Throw[Device
   prim::device_take_handle()
 }
 
-/// Internal: run program `p` on the input handles; the output handles.
-total fn prim__device_run(h: Int, p: Int, ins: Array[Int]) -> Array[Int] ! Throw[DeviceError] {
+/// Internal: run program `p` on the input device tensors; the outputs.
+total fn prim__device_run(h: Int, p: Int, ins: Array[a]) -> Array[a] ! Throw[DeviceError] {
   prim__device_check(prim::device_run(h, p, ins))
   prim::device_take_outputs()
 }
 
-/// `device::donate(t)`: `t` itself, which the next kernel run consumes (so
-/// it may reuse its buffer); the checker asserts `t` is not used again.
+/// `device::donate(t)`: `t` itself. The checker asserts this is `t`'s last
+/// use, so the kernel run it is passed to holds the only reference and may
+/// reuse its buffer. A run only ever reuses an input no other value refers
+/// to, so an alias made earlier (`let saved = t`) stays readable.
 total fn device__donate(t: DeviceTensor[a, s, d]) -> DeviceTensor[a, s, d] {
-  let DeviceTensorRepr(x) = t
-  DeviceTensorRepr(prim::device_donate(x))
+  t
 }

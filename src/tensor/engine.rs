@@ -606,40 +606,42 @@ impl Data {
     }
 }
 
-/// Numeric view used by contractions: floats in `f64` (rounded to the dtype
-/// per operation), integers in checked `i128`.
+/// Numeric view used by contractions (`dot_general`, convolutions).
+///
+/// The locked accumulation rule (v1.1-rc2, Fable FB-1), shared bit for bit
+/// by the C runtime and the device plugins' reference evaluator: a float
+/// contraction accumulates its products in `f64` from `0.0`, in row-major
+/// contracting order, and rounds to the result dtype once per output
+/// element (`finish`). Integers accumulate in checked `i64` at their width.
 trait Ring: Copy {
-    fn start(nonempty: bool) -> Self;
     fn zero() -> Self;
     fn mul(self, o: Self, dt: DType) -> Option<Self>;
     fn add(self, o: Self, dt: DType) -> Option<Self>;
+    /// The accumulated value at the result dtype.
+    fn finish(self, dt: DType) -> Self;
 }
 
 impl Ring for f64 {
-    fn start(nonempty: bool) -> Self {
-        if nonempty {
-            -0.0
-        } else {
-            0.0
-        }
-    }
     fn zero() -> Self {
         0.0
     }
-    fn mul(self, o: Self, dt: DType) -> Option<Self> {
-        Some(dt.round(self * o))
+    fn mul(self, o: Self, _: DType) -> Option<Self> {
+        Some(self * o)
     }
-    fn add(self, o: Self, dt: DType) -> Option<Self> {
-        Some(dt.round(self + o))
+    fn add(self, o: Self, _: DType) -> Option<Self> {
+        Some(self + o)
+    }
+    fn finish(self, dt: DType) -> Self {
+        dt.round(self)
     }
 }
 
 impl Ring for i64 {
-    fn start(_: bool) -> Self {
-        0
-    }
     fn zero() -> Self {
         0
+    }
+    fn finish(self, _: DType) -> Self {
+        self
     }
     fn mul(self, o: Self, dt: DType) -> Option<Self> {
         dt.checked_mul_int(self, o)
@@ -1688,12 +1690,17 @@ fn strict_sum(xs: &[f64], dt: DType) -> f64 {
     acc
 }
 
+/// `reduce_sum`'s pairwise tree, under the locked accumulation rule (see
+/// [`Ring`]): the tree sums in `f64` and rounds to `dt` once.
 fn pairwise_sum(xs: &[f64], dt: DType) -> f64 {
-    match xs.len() {
-        0 => 0.0,
-        n if n <= 4 => xs[1..].iter().fold(xs[0], |acc, &x| dt.round(acc + x)),
-        n => dt.round(pairwise_sum(&xs[..n / 2], dt) + pairwise_sum(&xs[n / 2..], dt)),
+    fn tree(xs: &[f64]) -> f64 {
+        match xs.len() {
+            0 => 0.0,
+            n if n <= 4 => xs[1..].iter().fold(xs[0], |acc, &x| acc + x),
+            n => tree(&xs[..n / 2]) + tree(&xs[n / 2..]),
+        }
     }
+    dt.round(tree(xs))
 }
 
 /// Shapes and dimension numbers for a broadcasting batched matmul.
@@ -1748,7 +1755,7 @@ fn dot_general_impl<T: Ring>(
         for (k, &d) in rf.iter().enumerate() {
             bb += oidx[nb + lf.len() + k] * sb[d];
         }
-        let mut acc = T::start(cn > 0);
+        let mut acc = T::zero();
         let mut cidx = vec![0; cshape.len()];
         for _ in 0..cn {
             let mut ai = ab;
@@ -1761,7 +1768,7 @@ fn dot_general_impl<T: Ring>(
             acc = acc.add(p, dt).ok_or_else(|| TensorError::Overflow("dot_general sum".into()))?;
             bump(&mut cidx, &cshape);
         }
-        res.push(acc);
+        res.push(acc.finish(dt));
         bump(&mut oidx, out);
     }
     Ok(res)
@@ -1782,7 +1789,7 @@ fn conv_fwd<T: Ring>(x: &[T], xs: &[usize], w: &[T], ws: &[usize], cfg: &ConvCfg
         for o in 0..co {
             for i in 0..ho {
                 for j in 0..wo {
-                    let mut acc = T::start(ci * kh * kw > 0);
+                    let mut acc = T::zero();
                     for c in 0..ci {
                         for p in 0..kh {
                             for q in 0..kw {
@@ -1796,7 +1803,7 @@ fn conv_fwd<T: Ring>(x: &[T], xs: &[usize], w: &[T], ws: &[usize], cfg: &ConvCfg
                             }
                         }
                     }
-                    out.push(acc);
+                    out.push(acc.finish(dt));
                 }
             }
         }
@@ -1830,7 +1837,7 @@ fn conv_bwd_input<T: Ring>(g: &[T], gs: &[usize], w: &[T], ws: &[usize], cfg: &C
             }
         }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|x| x.finish(dt)).collect())
 }
 
 fn conv_bwd_weight<T: Ring>(x: &[T], xs: &[usize], g: &[T], gs: &[usize], cfg: &ConvCfg, ws: &[usize], dt: DType) -> TResult<Vec<T>> {
@@ -1843,7 +1850,7 @@ fn conv_bwd_weight<T: Ring>(x: &[T], xs: &[usize], g: &[T], gs: &[usize], cfg: &
         for c in 0..ci {
             for p in 0..kh {
                 for q in 0..kw {
-                    let mut acc = T::start(n * ho * wo > 0);
+                    let mut acc = T::zero();
                     for b in 0..n {
                         for i in 0..ho {
                             for j in 0..wo {
@@ -1856,7 +1863,7 @@ fn conv_bwd_weight<T: Ring>(x: &[T], xs: &[usize], g: &[T], gs: &[usize], cfg: &
                             }
                         }
                     }
-                    out.push(acc);
+                    out.push(acc.finish(dt));
                 }
             }
         }
@@ -2053,6 +2060,31 @@ mod tests {
         let e = TensorVal::zeros(DType::F64, &[2, 0]).unwrap().sum_axis_strict(1).unwrap();
         assert_eq!(e.shape(), &[2]);
         assert!(e.f64_data().unwrap().iter().all(|x| x.to_bits() == 0));
+    }
+
+    #[test]
+    fn contractions_and_sums_accumulate_in_f64_and_round_once() {
+        // The locked rule (Fable FB-1): per-operation half-precision
+        // rounding would stall these at 2048 (F16) and 256 (BF16).
+        let a = TensorVal::ones(DType::F16, &[1, 4096]).unwrap();
+        let b = TensorVal::ones(DType::F16, &[4096, 1]).unwrap();
+        assert_eq!(a.matmul(&b).unwrap().f64_data().unwrap()[0], 4096.0);
+        let sum = |t: TensorVal| t.reduce_sum_all().unwrap().f64_data().unwrap()[0];
+        assert_eq!(sum(TensorVal::ones(DType::F16, &[4096]).unwrap()), 4096.0);
+        assert_eq!(sum(TensorVal::from_f64_as(DType::F16, &[4096], vec![0.1; 4096]).unwrap()), 409.5);
+        assert_eq!(sum(TensorVal::ones(DType::BF16, &[512]).unwrap()), 512.0);
+        // One rounding at the end: 1 + 2^-24 + 2^-24 is 1 + 2^-23 in F32
+        // (per-operation rounding would lose both halves to ties-to-even).
+        let h = 2f64.powi(-24);
+        let x = TensorVal::from_f64_as(DType::F32, &[1, 3], vec![1.0, h, h]).unwrap();
+        let ones = TensorVal::ones(DType::F32, &[3, 1]).unwrap();
+        assert_eq!(x.matmul(&ones).unwrap().f64_data().unwrap()[0], 1.0 + 2f64.powi(-23));
+        assert_eq!(sum(TensorVal::from_f64_as(DType::F32, &[3], vec![1.0, h, h]).unwrap()), 1.0 + 2f64.powi(-23));
+        // The accumulator starts from +0.0.
+        let z = TensorVal::from_f64(&[1, 1], vec![-0.0]).unwrap();
+        assert_eq!(z.matmul(&f64t(&[1, 1], &[1.0])).unwrap().f64_data().unwrap()[0].to_bits(), 0.0f64.to_bits());
+        // Strict sums keep their per-step rounding and -0.0 start.
+        assert_eq!(TensorVal::ones(DType::F16, &[4096]).unwrap().sum_strict().unwrap().f64_data().unwrap()[0], 2048.0);
     }
 
     #[test]

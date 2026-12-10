@@ -519,6 +519,12 @@ pub struct Infer<'r> {
     // v0.2a effects.
     pub(super) tail_goals: Vec<TailGoal>,
     pub(super) open_handlers: Vec<OpenHandler>,
+    /// v1.1: per open `device::open` scope, the first call site (span and
+    /// callee) of each effect label its body performs, so a missing effect
+    /// is blamed on that call rather than on `device::open`.
+    pub(super) device_sites: Vec<HashMap<String, (Span, String)>>,
+    /// Set for exactly one `use_effects_at`: the sites to blame instead.
+    pub(super) effect_blame: Option<HashMap<String, (Span, String)>>,
     pub(super) collectors: Vec<Collector>,
     /// Labels (with arguments) of the handlers enclosing the current
     /// expression.
@@ -626,6 +632,8 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         reported_too_large: false,
         tail_goals: Vec::new(),
         open_handlers: Vec::new(),
+        device_sites: Vec::new(),
+        effect_blame: None,
         collectors: Vec::new(),
         handled: Vec::new(),
         nest: 0,

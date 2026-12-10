@@ -3,6 +3,10 @@ use crate::lir::*;
 use crate::mir::{Instance, Label, Literal, Sym};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 type Set<T> = BTreeSet<T>;
+/// The error a `unique_result` (or conditional `unique_result_from`)
+/// function's unprovable return raises; `withhold_unprovable_unique_results`
+/// keys on it.
+const NON_UNIQUE_RESULT: &str = "unique_result function returned non-unique value";
 fn id(i: usize) -> B {
     B(i as u32)
 }
@@ -2200,7 +2204,7 @@ impl Flow<'_> {
                         ret_info.unique && ret_info.deep_unique
                     };
                     if !ok {
-                        self.err("unique_result function returned non-unique value");
+                        self.err(NON_UNIQUE_RESULT);
                     }
                 }
                 if matches!(self.val(*v).rep, Rep::Evidence | Rep::Prompt) {
@@ -2998,6 +3002,55 @@ fn verify_fun(
         .map(|e| format!("{sym:?}: {e}"))
         .collect()
 }
+/// Nullary constructors are statically allocated (immortal), so returning
+/// one never breaks a uniqueness postcondition.
+fn immortal_tags_of(l: &Lir) -> BTreeMap<Layout, Set<u16>> {
+    let mut immortal_tags: BTreeMap<Layout, Set<u16>> = BTreeMap::new();
+    for f in l.funcs.values() {
+        for b in &f.blocks {
+            for (_, op, _) in &b.insts {
+                if let Op::AllocTag(k, tag, fields) = op {
+                    if fields.is_empty() {
+                        immortal_tags.entry(*k).or_default().insert(*tag);
+                    }
+                }
+            }
+        }
+    }
+    immortal_tags
+}
+
+/// Withhold every *inferred* uniqueness postcondition (`unique_result` or
+/// `unique_result_from` on a function in `inferred`) that this verifier
+/// cannot prove, until none is left. Clearing one can only weaken its
+/// callers' proofs, never strengthen another's, so the loop removes exactly
+/// the postconditions that do not hold together. Contract-declared
+/// postconditions are never touched: a failure there stays an error.
+pub(crate) fn withhold_unprovable_unique_results(l: &mut Lir, inferred: &Set<Sym>) {
+    let immortal_tags = immortal_tags_of(l);
+    loop {
+        let failing: Vec<Sig> = inferred
+            .iter()
+            .filter_map(|s| l.funcs.get(s).map(|f| (s, f)))
+            .filter(|(_, f)| {
+                l.sigs
+                    .get(f.sig.index())
+                    .is_some_and(|sig| sig.unique_result || !sig.unique_result_from.is_empty())
+            })
+            .filter(|(s, f)| verify_fun(l, s, f, &immortal_tags).iter().any(|e| e.contains(NON_UNIQUE_RESULT)))
+            .map(|(_, f)| f.sig)
+            .collect();
+        if failing.is_empty() {
+            return;
+        }
+        for sig in failing {
+            let sig = &mut l.sigs[sig.index()];
+            sig.unique_result = false;
+            sig.unique_result_from.clear();
+        }
+    }
+}
+
 pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
     let mut errors = validate_layouts(l);
     if l.version != 1 {
@@ -3160,18 +3213,7 @@ pub fn verify_lir(l: &Lir) -> Result<(), Vec<String>> {
             }
         }
     }
-    let mut immortal_tags: BTreeMap<Layout, Set<u16>> = BTreeMap::new();
-    for f in l.funcs.values() {
-        for b in &f.blocks {
-            for (_, op, _) in &b.insts {
-                if let Op::AllocTag(k, tag, fields) = op {
-                    if fields.is_empty() {
-                        immortal_tags.entry(*k).or_default().insert(*tag);
-                    }
-                }
-            }
-        }
-    }
+    let immortal_tags = immortal_tags_of(l);
     if errors.is_empty() {
         for (s, f) in &l.funcs {
             errors.extend(verify_fun(l, s, f, &immortal_tags));

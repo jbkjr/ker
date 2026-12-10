@@ -317,8 +317,22 @@ fn unbounded_perform(body: &IrExpr, unbounded: &HashSet<(u32, u32)>) -> Option<(
 
 /// The graph leaves of a value of type `t`; `h` names the `F32`-carried
 /// scalars that are really `F16` / `BF16` (v1.1: kept at their own dtype).
+/// A differentiated function's leaves are floats; see [`kernel_tree_h`].
 pub(super) fn arg_tree_h(t: &IrType, h: &Half) -> Result<ArgTree, String> {
+    tree_h(t, h, false)
+}
+
+/// [`arg_tree_h`] for a device or exported kernel's own signature (v1.1-rc2,
+/// Fable H6): `Int` and `Bool` scalars are rank-0 `I64` / `Bool` tensors
+/// too (data, never differentiated: `ad::grad` still rejects them).
+pub(super) fn kernel_tree_h(t: &IrType, h: &Half) -> Result<ArgTree, String> {
+    tree_h(t, h, true)
+}
+
+fn tree_h(t: &IrType, h: &Half, kernel: bool) -> Result<ArgTree, String> {
     Ok(match t {
+        IrType::Int if kernel => ArgTree::Leaf { dtype: DType::I64, shape: vec![], scalar: true },
+        IrType::Bool if kernel => ArgTree::Leaf { dtype: DType::Bool, shape: vec![], scalar: true },
         IrType::Tensor(dt, dims) => {
             if dims.iter().any(|d| *d < 0) {
                 return Err("a differentiated function's tensors need static shapes (a runtime index set from `with x <- tensor::sized(..)` has no compile-time size)".into());
@@ -333,7 +347,8 @@ pub(super) fn arg_tree_h(t: &IrType, h: &Half) -> Result<ArgTree, String> {
             };
             ArgTree::Leaf { dtype, shape: vec![], scalar: true }
         }
-        IrType::Tuple(ts) => ArgTree::Tuple(ts.iter().enumerate().map(|(i, x)| arg_tree_h(x, h.part(i))).collect::<Result<_, _>>()?),
+        IrType::Tuple(ts) => ArgTree::Tuple(ts.iter().enumerate().map(|(i, x)| tree_h(x, h.part(i), kernel)).collect::<Result<_, _>>()?),
+        other if kernel => return Err(format!("a kernel may take and return only tensors, `Float` / `F32` / `F16` / `BF16` / `Int` / `Bool` scalars and tuples of them (found `{}`)", other)),
         other => return Err(format!("a differentiated function may take and capture only tensors, `Float` / `F32` / `F16` / `BF16` scalars and tuples of them (found `{}`)", other)),
     })
 }
@@ -764,14 +779,14 @@ impl Emitter {
         // scale factors in large AD graphs — emit a single `TensorOp::Full(dt)`
         // instead of an N-element `ArrayLit`, keeping large models O(1) to emit.
         if n > 0 && (1..n).all(|i| t.bits(i) == t.bits(0)) {
-            let v = if let Some(b) = t.bool_data() {
-                Atom::Bool(b[0])
-            } else if let Some(i) = t.i64_data() {
-                Atom::Int(i[0])
-            } else if dt.is_int() {
-                Atom::Int(t.to_f64_vec()[0] as i64)
-            } else {
-                Atom::Float(t.to_f64_vec()[0])
+            // Element 0 alone: never materialise the whole splat as `f64`s.
+            use crate::tensor::Scalar;
+            let v = match t.get(&vec![0; shape.len()]) {
+                Ok(Scalar::B(b)) => Atom::Bool(b),
+                Ok(Scalar::I(i)) => Atom::Int(i),
+                Ok(Scalar::F(x)) if dt.is_int() => Atom::Int(x as i64),
+                Ok(Scalar::F(x)) => Atom::Float(x),
+                Err(_) => unreachable!("a non-empty tensor has an element at the zero index"),
             };
             return self.op(tensor_ty(dt, &shape), TensorOp::Full(dt), vec![v, dims]);
         }

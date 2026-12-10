@@ -100,6 +100,10 @@ pub enum RtObj {
     Closure(Sig),
     /// v0.8 `KtTensor*` (a pure value: refcounted, never mutated when shared).
     Tensor,
+    /// v1.1 `DeviceTensor`: a `KtDevBox*` (`KT_D_DEV_HANDLE`) owning one
+    /// reference to a device tensor, released when the box's count reaches
+    /// zero (or by its session's close, whichever comes first).
+    DevBox,
 }
 impl RtObj {
     /// Objects backed by a `KtStorage` cell (inline 64B-aligned storage).
@@ -1034,18 +1038,23 @@ pub enum DevRt {
     TakeErr,
     TakeTensor,
     TakeOutputs,
-    /// `(session, host tensor) -> status`; the tensor handle via `TakeHandle`.
+    /// `(session, host tensor) -> status`; the device tensor via `TakeDev`.
     Upload,
-    /// `(session, tensor handle) -> status`; the tensor via `TakeTensor`.
+    /// `() -> device tensor`: the box the last upload produced.
+    TakeDev,
+    /// `(session, device tensor) -> status`; the tensor via `TakeTensor`.
     Download,
     Sync,
     Info,
     /// `(session, kernel spec index) -> status`; the program via `TakeHandle`.
     Compile,
-    /// `(session, program, input handles) -> status`; outputs via `TakeOutputs`.
+    /// `(session, program, input device tensors) -> status`; outputs via
+    /// `TakeOutputs`. An input whose box is uniquely referenced is handed
+    /// to the run (which may donate its buffer); any other is borrowed.
     Run,
-    /// `(tensor handle) -> tensor handle`, marked owned by its next run.
-    Donate,
+    /// `runtime_stats::report(label)` in a program that uses a device: the
+    /// host statistics line, then the device's.
+    ReportStats,
 }
 impl RtOp {
     /// Observable host / filesystem interaction (never pure, never reordered).
@@ -1092,8 +1101,10 @@ pub fn device_spec(op: DevRt) -> RtSpec {
     let s_o = (RtTy::Obj(RtObj::String), Ow);
     let t_b = (RtTy::Obj(RtObj::Tensor), Bw);
     let t_o = (RtTy::Obj(RtObj::Tensor), Ow);
-    let ai_b = (RtTy::Obj(RtObj::ArrayI64), Bw);
-    let ai_o = (RtTy::Obj(RtObj::ArrayI64), Ow);
+    let d_b = (RtTy::Obj(RtObj::DevBox), Bw);
+    let d_o = (RtTy::Obj(RtObj::DevBox), Ow);
+    let av_b = (RtTy::Obj(RtObj::ArrayVal), Bw);
+    let av_o = (RtTy::Obj(RtObj::ArrayVal), Ow);
     let sp = |p: Vec<(RtTy, Mode)>, r: (RtTy, Mode), c: &str| rt_spec(p, vec![r], true, true, c);
     match op {
         DevRt::Open => sp(vec![s_b], i, "kt_c11_dev_open($c, $0)"),
@@ -1101,14 +1112,15 @@ pub fn device_spec(op: DevRt) -> RtSpec {
         DevRt::TakeHandle => sp(vec![], i, "kt_c11_dev_take_handle($c)"),
         DevRt::TakeErr => sp(vec![], s_o, "kt_c11_dev_take_err($c)"),
         DevRt::TakeTensor => sp(vec![], t_o, "kt_c11_dev_take_tensor($c)"),
-        DevRt::TakeOutputs => sp(vec![], ai_o, "kt_c11_dev_take_outputs($c)"),
+        DevRt::TakeOutputs => sp(vec![], av_o, "kt_c11_dev_take_outputs($c)"),
         DevRt::Upload => sp(vec![i, t_b], i, "kt_c11_dev_upload($c, $0, $1)"),
-        DevRt::Download => sp(vec![i, i], i, "kt_c11_dev_download($c, $0, $1)"),
+        DevRt::TakeDev => sp(vec![], d_o, "kt_c11_dev_take_dev($c)"),
+        DevRt::Download => sp(vec![i, d_b], i, "kt_c11_dev_download($c, $0, $1)"),
         DevRt::Sync => sp(vec![i], i, "kt_c11_dev_sync($c, $0)"),
         DevRt::Info => sp(vec![i], s_o, "kt_c11_dev_info($c, $0)"),
         DevRt::Compile => sp(vec![i, i], i, "kt_c11_dev_compile($c, $0, $1)"),
-        DevRt::Run => sp(vec![i, i, ai_b], i, "kt_c11_dev_run($c, $0, $1, $2)"),
-        DevRt::Donate => sp(vec![i], i, "kt_c11_dev_donate($c, $0)"),
+        DevRt::Run => sp(vec![i, i, av_b], i, "kt_c11_dev_run($c, $0, $1, $2)"),
+        DevRt::ReportStats => rt_spec(vec![s_b], vec![u], false, false, "kt_c11_dev_report_stats($c, $0)"),
     }
 }
 /// Abstract runtime-call operand type, resolved against a `Lir` by `rt_op_sig`.

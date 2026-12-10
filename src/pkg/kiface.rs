@@ -49,7 +49,7 @@ use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
 /// Format 3 (v0.6) adds the package's `[native]` metadata.
-pub const KIFACE_FORMAT_VERSION: u32 = 4;
+pub const KIFACE_FORMAT_VERSION: u32 = 5;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -170,6 +170,11 @@ pub struct Kiface {
     /// The package's `[numerical] backend` (format v4): `reference`,
     /// `accelerate` or `openblas`.
     pub numerical: String,
+    /// The device names the package's own code opens (format v5), sorted:
+    /// every `device::open("name")` site on its checked AST (functions,
+    /// impl methods, trait defaults, closures, tests, ...). `ker.caps`
+    /// enforcement reads them from here.
+    pub devices: Vec<String>,
 }
 
 /// A package's `[native]` metadata as clients and audits see it.
@@ -467,6 +472,7 @@ impl Kiface {
             w.str(&n.digest);
         }
         w.str(&self.numerical);
+        w.strs(&self.devices);
         if w.overflow {
             return Err(PkgError::new("E_KIFACE_TOO_LARGE", format!("the .kiface of `{}` has a field longer than 4 GiB", self.pkg_id)));
         }
@@ -609,10 +615,14 @@ impl Kiface {
         if super::manifest::NumericalBackend::parse(&numerical).is_none() {
             return Err(corrupt(format!("unknown [numerical] backend `{}`", numerical)));
         }
+        let devices = r.strs()?;
+        if devices.iter().any(String::is_empty) || devices.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(corrupt("device names must be non-empty, sorted and unique"));
+        }
         if r.i != body.len() {
             return Err(corrupt("trailing bytes in .kiface"));
         }
-        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native, numerical };
+        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native, numerical, devices };
         if k.compute_abi_hash() != k.abi_iface_hash {
             return Err(corrupt("abi_iface_hash does not match the exported symbols"));
         }
@@ -724,7 +734,8 @@ impl Kiface {
             .with("traits", Json::Array(traits))
             .with("templates", Json::Array(templates))
             .with("capabilities", strs(&self.capabilities))
-            .with("numerical", self.numerical.as_str());
+            .with("numerical", self.numerical.as_str())
+            .with("devices", strs(&self.devices));
         match &self.native {
             Some(n) => j.with("native", n.to_json()),
             None => j,
@@ -1165,6 +1176,7 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         capabilities: package_capabilities(c, scope).into_iter().map(|c| c.as_str().to_string()).collect(),
         native: None,
         numerical: super::manifest::NumericalBackend::Reference.as_str().to_string(),
+        devices: crate::device_checks::package_device_names(&c.resolved, &scope.modules),
     };
     k.abi_iface_hash = k.compute_abi_hash();
     debug_assert_eq!(k.abi_iface_hash, report.abi_iface_hash);
@@ -1358,32 +1370,6 @@ pub struct CheckMode {
     pub opts: CheckOptions,
 }
 
-/// v1.1: the device names a package's modules open (`device::open("name")`;
-/// the checker requires the name to be a string literal), sorted.
-pub fn package_device_names(pkg: &ResolvedPackage) -> PkgResult<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    for (_, rel) in package_modules(pkg, false)? {
-        let Ok(text) = std::fs::read_to_string(pkg.dir.join(&rel)) else { continue };
-        out.extend(device_names_in(&text));
-    }
-    Ok(out)
-}
-
-/// The string literals `device::open(` is called with in `text`.
-pub fn device_names_in(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("device::open(") {
-        rest = &rest[i + "device::open(".len()..];
-        let t = rest.trim_start();
-        if let Some(lit) = t.strip_prefix('"') {
-            if let Some(end) = lit.find('"') {
-                out.push(lit[..end].to_string());
-            }
-        }
-    }
-    out
-}
 
 /// Every `.ker` module of a package, as `(module path, relative file)`.
 /// `src/lib.ker` is the package module itself; `src/main.ker` is the
@@ -1722,6 +1708,7 @@ impl BuildCoordinator {
         // edit leaves the Ker semantic hash alone but must reach the
         // `.kiface` (digests, `NativeFFI`) and every native build.
         let (caps_now, native_now) = native_parts(pkg, package_capabilities(&c, &scope))?;
+        let devices_now = crate::device_checks::package_device_names(&c.resolved, &scope.modules);
         if let (Some(st), Some(k)) = (&prev, &intact) {
             // A1 / Astra rc2 B1: the semantic hash covers every exported
             // shape (parameter names, defaults, laws, trait-method and
@@ -1730,7 +1717,7 @@ impl BuildCoordinator {
             // checked too, since `ker.caps` enforcement reads it from the
             // `.kiface`. A `.kiface` another compiler build wrote is never
             // reused (Astra rc2 M9): its build id would outlive the switch.
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() {
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.devices == devices_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() {
                 if cacheable {
                     let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
                     write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
@@ -1815,9 +1802,14 @@ impl BuildCoordinator {
         for name in graph.transitive_deps(&graph.root) {
             let Some(p) = graph.packages.get(&name) else { continue };
             // v1.1: each device a dependency opens must be pinned by the
-            // root and listed in its grant's `devices`.
-            for dev in package_device_names(p)? {
-                caps.check_device(&name, &p.digest, &dev)?;
+            // root and listed in its grant's `devices`. rc2: the names come
+            // from its `.kiface` (the open sites of its checked AST), never
+            // a scan of its source text.
+            let Some(k) = built.get(&name) else {
+                return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` has no checked interface, so the devices it opens cannot be verified against ker.caps", name)));
+            };
+            for dev in &k.devices {
+                caps.check_device(&name, &p.digest, dev)?;
             }
             // `NativeFFI` comes from the dependency's own manifest as well
             // as its `.kiface`, so no build artifact can drop it.
@@ -1929,14 +1921,15 @@ pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -
             return Err(PkgError::at("E_TRUST_UNKNOWN", TRUST_FILE, rec.line, 1, format!("trust.ker records `{}`, which is not a function of package `{}`", name, root.name)));
         };
         // v1.1: `Device` is a non-erasable foreign TCB: a reviewed wrapper
-        // cannot vouch for device code as `trusted pure`.
-        if crate::device_checks::device_use(&c.resolved, &c.typed, def.id).is_some() {
+        // cannot vouch for device code as `trusted pure`, whether it runs
+        // it or (rc2) returns it in a closure.
+        if crate::device_checks::device_use_or_latent(c, def.id) {
             return Err(PkgError::at(
                 "E_TRUST_DEVICE",
                 TRUST_FILE,
                 rec.line,
                 1,
-                format!("trust.ker records `{}` as `trusted pure`, but it runs device code: `Device` is a foreign trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
+                format!("trust.ker records `{}` as `trusted pure`, but it runs device code or returns a function that does: `Device` is a foreign trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
             ));
         }
         let text = &c.sources.get(def.source).text;

@@ -5,7 +5,8 @@
 //! The kernels are lowered as extra roots (so a kernel `main` never calls
 //! still exports), after the AD pass: a kernel that takes `ad::grad(loss)`
 //! exports its gradient computation. Each kernel's tensors need static
-//! shapes; `Float` / `F32` parameters and results are rank-0 tensors.
+//! shapes; scalar (`Float`, `F32`, `F16`, `BF16`, `Int`, `Bool`) parameters
+//! and results are rank-0 tensors.
 
 use std::collections::BTreeSet;
 
@@ -108,8 +109,8 @@ pub fn emit_kernels_in(c: &Checked, scope: Option<&BTreeSet<usize>>) -> Result<V
         let f = &prog.functions[fid.0 as usize];
         // v1.1: `F16` / `BF16` scalar parameters and results keep their dtype.
         let fh = halves.get(&fid).cloned().unwrap_or_default();
-        let trees: Result<Vec<_>, String> = f.params.iter().enumerate().map(|(k, (_, t))| super::ad_pass::arg_tree_h(t, fh.param(k))).collect();
-        let ret = super::ad_pass::arg_tree_h(&f.ret, &fh.ret);
+        let trees: Result<Vec<_>, String> = f.params.iter().enumerate().map(|(k, (_, t))| super::ad_pass::kernel_tree_h(t, fh.param(k))).collect();
+        let ret = super::ad_pass::kernel_tree_h(&f.ret, &fh.ret);
         let (args, ret) = match (trees, ret) {
             (Ok(a), Ok(r)) => (a, r),
             (Err(m), _) | (_, Err(m)) => {

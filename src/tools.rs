@@ -433,7 +433,7 @@ fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
 /// Because this operates on `TypeId`s without expanding instantiations, even
 /// polymorphic-recursive ADTs (`type Bomb[a] = More(Bomb[(a, a, a, a)]) | Stop`)
 /// finish in linear time with zero type-size blowup.
-fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
+pub(crate) fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
     let mut used: Vec<Vec<bool>> = c.resolved.types.iter().map(|ti| vec![false; ti.params.len()]).collect();
     fn mark_positive(t: &Ty, used: &[Vec<bool>], out: &mut [bool]) -> bool {
         let mut changed = false;
@@ -493,7 +493,7 @@ fn adt_used_params(c: &Checked) -> Vec<Vec<bool>> {
 /// result type, and of what those functions return in turn (review D3).
 /// Parameters of a returned function are skipped: effects of a callback it
 /// calls show up in its own row.
-fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -> (Vec<String>, bool) {
+pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -> (Vec<String>, bool) {
     let root = match c.resolved.def(d).kind {
         DefKind::Let => match c
             .typed

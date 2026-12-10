@@ -92,7 +92,7 @@ fn main() ! {Console, DeviceOpen} {
 
 Every lifetime, concurrency, continuation, and reproducibility invariant is enforced at check time:
 
-* **No skolem escape (`E_DEVICE_ESCAPE`).** Neither `Device[d]`, `DeviceTensor[T, S, d]`, nor a closure performing `Device@d` may leave the `device::open` block. Copy values back with `device::to_host(gpu, t)` before returning.
+* **No skolem escape (`E_DEVICE_ESCAPE`).** Neither `Device[d]`, `DeviceTensor[T, S, d]`, nor a closure performing `Device@d` may leave the `device::open` block: not as the block's result, and not by being stored where it outlives the block (an outer `var`, or an argument to a closure or effect handler defined outside it). A `var` declared inside the block may hold one. Copy values back with `device::to_host(gpu, t)` before returning or storing them.
 * **Thread-affine (`!Send`, `E_NOT_SEND`).** `Device[d]` and `DeviceTensor[T, S, d]` are neither `Send` nor `Data`, so they cannot cross `par_map`, `isolate::run`, or `task::spawn`.
 * **One-shot scopes (`OneShot`, `E_NOT_ONESHOT`).** Because a device session closes in a `finally` handler, a `multi` effect cannot resume inside a `device::open` block.
 * **No `@exact` device execution (`E_EXACT_DEVICE`).** Functions marked `@exact` promise host bit-reproducibility and cannot call device operations or carry `DeviceOpen` / `Device@d`.
@@ -327,6 +327,8 @@ Every device advertises its numerical contract in its `.accel.toml` manifest and
 Key guarantees:
 
 * **`fast-v1` F16/BF16 accumulation probe.** On Metal, reductions and matrix multiplications may reassociate, and half-precision contractions accumulate in `f32` rather than overflowing `f16` at 2048. Whenever a plugin advertises `acc_f16=f32`, `kt_device_open` runs a live dot-product probe summing 4096 ones (`1.0_f16 * 1.0_f16`) and rejects the plugin with `E_DEVICE_PLUGIN_PROTOCOL` unless the result equals `4096.0`.
+* **Round-once `exact-oracle` accumulation.** The `"reference"` device, `--eval`'s tensor engine and the PJRT CPU reference accumulate every contraction and reduction (`dot_general`, `convolution`, `reduce` sums) in `f64` and round to the result dtype once, at the end, for `F32` as well as `F16` / `BF16`. They never round a partial sum to the narrow dtype, so the oracle has no per-step rounding error for a fast device to be compared against.
+* **`fast-v1` does not keep `F32` subnormals.** Metal's fast floating-point mode may flush subnormal `F32` inputs, intermediates and results (magnitudes below `2^-126`) to a zero of the same sign, where the `exact-oracle` devices keep them. Compare `fast-v1` results near zero with an absolute tolerance, not bit for bit. `F16` / `BF16` values keep their bit patterns on upload and download; the flush applies to `F32` arithmetic on the GPU.
 * **Hard `F64` rejection on Metal.** Apple Silicon GPUs have no native `f64` execution; `libker_metal.dylib` and `ker_metal.accel.toml` omit `f64`. Attempting to compile an `F64` kernel or upload an `F64` tensor throws `DeviceError::DtypeUnsupported` identically under `--eval` (checked against the manifest) and `--native-only`.
 * **Synchronous 64-bit `gather` / `scatter` bounds guard.** StableHLO clamps out-of-range gather/scatter indices rather than trapping. Ker therefore appends a trailing scalar `tensor<i1>` guard to every kernel containing `gather` or `scatter`, computed in signed 64-bit `i64` arithmetic as the conjunction `all(0 <= idx && idx < dim)`. Before returning any user output tensor, `kt_device_run` synchronously waits on the fence, checks that the guard buffer has `rank == 0` and `KA_DTYPE_BOOL`, downloads 1 byte into a `0xFF` sentinel, traps `KT_ERR_INVALID` on any byte other than `0x00`/`0x01`, and traps `KT_ERR_BOUNDS` (exit code `3`, `bounds: tensor index`) on `0x00`.
 * **Mandatory `2^32 + 1` canary at `device::open`.** Every non-`"reference"` plugin must pass a live `i64` gather-guard canary during `kt_device_open` testing an in-bounds index, `-1`, `dim`, and `4294967297` (`2^32 + 1`), catching any backend that silently narrows 64-bit indices to 32 bits. Failure aborts `device::open` with `E_DEVICE_PLUGIN_PROTOCOL`.
@@ -358,7 +360,7 @@ fn main() ! {Console, DeviceOpen} {
 
 ## 6. `ker.caps` pinning, verified loader, `ker audit`, and test caching
 
-Every device other than `"reference"` must be pinned in the application root's `ker.caps` under `[device.<name>]`. Relative paths resolve against the application root; `~`, `$VAR`, and `\` are rejected (`E_CAPS_SYNTAX`).
+Every device other than `"reference"` must be pinned in the application root's `ker.caps` under `[device.<name>]`. Relative paths resolve against the application root; `~`, `$VAR`, `\`, and `..` components are rejected (`E_CAPS_SYNTAX`) for every backend, `--eval` included, because the native loader refuses `..` too. The pin's `target` must equal the `target` its verified manifest declares (`E_DEVICE_TARGET_MISMATCH`), so a Metal plugin cannot be pinned as the deterministic CPU reference.
 
 ```toml
 # ker.caps — Apple Silicon Metal plugin
@@ -388,24 +390,25 @@ caps = ["Device"]
 devices = ["metal"]
 ```
 
-A dependency cannot pin its own plugin: only the root `ker.caps` declares `[device.<name>]`, and `[grant.<dep>]` must list both `caps = ["Device"]` and every non-reference device name in `devices = [...]` (`E_CAPS_UNGRANTED` otherwise).
+A dependency cannot pin its own plugin: only the root `ker.caps` declares `[device.<name>]`, and `[grant.<dep>]` must list both `caps = ["Device"]` and every non-reference device name in `devices = [...]` (`E_CAPS_UNGRANTED` otherwise). The device names a dependency opens are read from its syntax tree, not its text: every `device::open` in its functions, closures, `impl` methods, trait default methods, tests, and constants, recorded in its compiled interface. Spacing (`device::open ("metal")`), comments, or moving the call into a method do not hide one from the grant check. A dependency whose interface is unavailable fails closed (`E_CAPS_UNGRANTED`).
 
-### 6.1 Verified in-place loader (`openat(O_NOFOLLOW)`)
+### 6.1 Verified loader: private verified copy (`openat(O_NOFOLLOW)`)
 
-At compile time, `ker` verifies the plugin, manifest, and optional provider SHA-256 digests and bakes their resolved absolute paths and digests into `KtDevicePin[]`. At runtime, `kt_device_open` re-verifies every pinned file before calling `dlopen`:
+At compile time, `ker` verifies the plugin, manifest, and optional provider SHA-256 digests and bakes their resolved absolute paths and digests into `KtDevicePin[]`. At runtime, `kt_device_open` re-verifies every pinned file and loads only bytes it has verified:
 
-1. Walks from `/` component-by-component using `openat(..., O_NOFOLLOW)` (canonicalizing only macOS's root-owned system symlinks `/tmp`, `/var`, `/etc`). Any symlink directory or file is rejected with `E_DEVICE_PLUGIN_SYMLINK`.
+1. Walks from `/` component-by-component using `openat(..., O_NOFOLLOW)` (canonicalizing only macOS's root-owned system symlinks `/tmp`, `/var`, `/etc`). A `.` or `..` component is rejected (`E_DEVICE_PLUGIN_PROTOCOL`), any symlink directory or file with `E_DEVICE_PLUGIN_SYMLINK`, and a component that is missing or cannot be opened with `E_DEVICE_PLUGIN_UNAVAILABLE`.
 2. Checks `fstat` ownership (`uid == 0` or `uid == euid`) and mode bits on every traversed directory and the final regular file (rejecting group/world-writable paths with `E_DEVICE_PLUGIN_MUTABLE`, while permitting root-owned sticky temp directories such as `/private/tmp`).
-3. Streams SHA-256 directly from the held open file descriptor and compares in constant time against the baked digest (`E_DEVICE_PLUGIN_DIGEST_MISMATCH`).
-4. Calls `dlopen` and resolves `ker_accel_v1_entry` (and `GetPjrtApi` for a pinned PJRT provider).
-5. Calls `dladdr` on the resolved symbol and `stat`s `dli_fname`, asserting `st_dev` and `st_ino` match the held open file descriptor (`E_DEVICE_PLUGIN_TOCTOU`).
-6. Negotiates `KerAccelV1` (`magic`, `abi_major == 1`, `struct_size`, non-NULL vtable slots: `E_DEVICE_PLUGIN_ABI`), checks `vt.caps` against the manifest (`E_DEVICE_PLUGIN_CAPS_MISMATCH`), opens the hardware session, and runs the mandatory `i64` guard canary and F16 accumulation probe (`E_DEVICE_PLUGIN_PROTOCOL`).
+3. Reads the file once through the held descriptor (at most 256 MiB), hashing as it reads, and compares in constant time against the baked digest (`E_DEVICE_PLUGIN_DIGEST_MISMATCH`). The manifest goes through the same check, so a manifest changed after the build also reports `E_DEVICE_PLUGIN_DIGEST_MISMATCH` at run time; `E_DEVICE_MANIFEST_DIGEST_MISMATCH` is the check-time code.
+4. Writes the verified bytes into a fresh private directory (`mkdtemp`, mode `0700`) with `O_CREAT | O_EXCL | O_NOFOLLOW`, makes the copy read-only (`0500`), `dlopen`s that private copy (never the pinned path), resolves `ker_accel_v1_entry` (and `GetPjrtApi` for a pinned PJRT provider), and then unlinks the copy and removes the directory. The code `dlopen` maps is the code that was hashed: replacing the pinned file after the check cannot run unverified constructors. This replaces the `dladdr` inode comparison of earlier builds (`E_DEVICE_PLUGIN_TOCTOU` is retired). Failures to create or write the copy report `E_DEVICE_PLUGIN_UNAVAILABLE`.
+5. Negotiates `KerAccelV1` (`magic`, `abi_major == 1`, `struct_size`, non-NULL vtable slots: `E_DEVICE_PLUGIN_ABI`), checks `vt.caps` against the manifest (`E_DEVICE_PLUGIN_CAPS_MISMATCH`), opens the hardware session, and runs the mandatory `i64` guard canary and F16 accumulation probe (`E_DEVICE_PLUGIN_PROTOCOL`).
+
+**Trust boundary: other users, not your own uid.** The loader trusts files and directories owned by root or by the process's effective uid, and defends against everyone else and against path tricks (symlinks, `..`, replacing a file after it was verified). It does not defend against code running as the same user: such a process can already rewrite the files it owns, write into the private copy's directory before `dlopen`, or attach to the Ker process. Keep plugin directories owned by root or by the user that runs the program, and not writable by anyone else. See `SECURITY_THREAT_MODEL.md` § T6.
 
 ### 6.2 `ker audit`, `trust.ker` ban, and test caching
 
 * **`ker audit` (text and JSON protocol 2).** Any program that opens a device reports `device: Device (Foreign TCB, non-erasable)` (JSON: `capability: "Device"`, `tcb: "Foreign"`, `erasable: false`, `accel_abi_version: 1`), every opened device's target and SHA-256 pins, every compiled kernel's StableHLO SHA-256, and an explicit note that `system frameworks / transitive dynamic deps: unpinned`.
 * **`trust.ker` ban (`E_TRUST_DEVICE`).** Device execution is a non-erasable Foreign TCB; a `trusted pure` entry in `trust.ker` cannot wrap a function that uses `std::device`.
-* **Test caching vs `itest`.** A `test` reaching only `"reference"` or a deterministic `target = "pjrt:cpu_ref"` pin remains hermetic and cacheable, with `accel_abi_version=1` and the plugin/manifest/provider digests hashed into its test-cache key. A test reaching any live hardware device (such as `"metal"`) is automatically treated as an uncached `itest`.
+* **Test caching vs `itest`.** A `test` reaching only `"reference"`, or pins whose verified manifests declare `deterministic_cpu = true` (such as `ker_pjrt_cpu_ref.accel.toml`), remains hermetic and cacheable, with `accel_abi_version=1` and the plugin/manifest/provider digests hashed into its test-cache key. The decision follows the verified manifest, never the pin's `target` string. A test reaching any other device (such as `"metal"`, whose manifest says `deterministic_cpu = false`) is automatically treated as an uncached `itest`.
 
 ## 7. Building and using plugins (`ker_metal` and `ker_pjrt`) and `kDLMetal` DLPack
 
@@ -421,6 +424,8 @@ python3 plugins/build_plugins.py --out /path/to/plugins
 
 * **`plugins/ker_metal` (`libker_metal.dylib`, macOS Apple Silicon).** Lowers all 37 canonical Ker StableHLO ops to Apple `MPSGraph`, executes asynchronously on an `MTLCommandQueue` with `MTLEvent`-fenced power-of-2 buffer pooling, enforces hard `F64` rejection, and exposes `kDLMetal` DLPack v1.0 interop (`dl_tensor.data` carries the `MTLBuffer` handle directly, with `DLPACK_FLAG_BITMASK_READ_ONLY` zero-copy pinned views that block Perceus donation until the consumer runs the deleter, or `DLPACK_FLAG_BITMASK_IS_COPIED` copies).
 * **`plugins/ker_pjrt` (`libker_pjrt.{dylib,so}`, macOS and Linux).** Speaks the standard OpenXLA PJRT C-API v0 (`plugins/ker_pjrt/pjrt_c_api.h`), receiving the host-verified `GetPjrtApi` symbol pointer via `KaOpenOpts::pjrt_get_api`. CI verifies the full PJRT path end-to-end against `libker_pjrt_cpu_ref`; standard OpenXLA PJRT providers for CUDA, ROCm, TPU, and CPU plug in through the same `[device.*]` `provider` + `provider_digest` pin without rebuilding Ker.
+
+**`kDLMetal` DLPack is a C runtime API, not part of the Ker language in v1.1.** Embedders that link the native runtime call `kt_device_dlpack_export` (a `DeviceTensor` out as a zero-copy pinned read-only view, or as a copy with `force_copy`) and `kt_device_dlpack_import_copy` (a producer's tensor in, always copied), declared in `runtime/rt_device.h`. `std::device` has no DLPack operation, so a Ker program cannot export or import a device tensor itself, and the `ker build --shared` DLPack bridge (Chapter 5, section 8) carries host `Tensor` values only.
 
 Once `ker.caps` pins `"metal"`, running on Apple Silicon GPU uses the same `ker run` / `ker build` workflow as `"reference"`:
 
@@ -451,7 +456,7 @@ Compile-time diagnostics, advisories, and runtime loader error prefixes introduc
 
 | Code | Phase | Meaning |
 | --- | --- | --- |
-| `E_DEVICE_ESCAPE` | check | `Device[d]`, `DeviceTensor[T, S, d]`, or a `Device@d` closure leaves its `device::open` scope |
+| `E_DEVICE_ESCAPE` | check | `Device[d]`, `DeviceTensor[T, S, d]`, or a `Device@d` closure leaves its `device::open` scope (as its result, or stored in an outer `var`, closure, or handler) |
 | `E_DEVICE_NAME_DYNAMIC` | check | `device::open` argument is not a string literal |
 | `E_DEVICE_KERNEL_VALUE` | check | `device::compile` kernel is generic, computed, or has unsupported parameter/result types |
 | `E_DEVICE_VALUE` | check | a `device::*` operation is used as a first-class value instead of called directly |
@@ -462,16 +467,18 @@ Compile-time diagnostics, advisories, and runtime loader error prefixes introduc
 | `E_TRUST_DEVICE` | check | `trust.ker` attempts to vouch for a function using `std::device` |
 | `E_DEVICE_PLUGIN_UNPINNED` | check / runtime | non-`"reference"` device is not pinned in root `ker.caps` (or granted without a pin) |
 | `E_DEVICE_PLUGIN_MISSING` | check | pinned plugin, manifest, or provider file cannot be read |
-| `E_DEVICE_PLUGIN_DIGEST_MISMATCH` | check / runtime | plugin or provider SHA-256 disagrees with `ker.caps` / baked pin |
-| `E_DEVICE_MANIFEST_DIGEST_MISMATCH` | check / runtime | `.accel.toml` manifest SHA-256 disagrees with `ker.caps` |
-| `E_DEVICE_MANIFEST_INVALID` | check | `.accel.toml` manifest is not valid UTF-8, TOML, or omits valid `dtypes` |
-| `E_CAPS_UNGRANTED` | check | a dependency opens a device not granted in `[grant.<dep>]` (`caps` + `devices`) |
+| `E_DEVICE_PLUGIN_DIGEST_MISMATCH` | check / runtime | plugin or provider SHA-256 disagrees with `ker.caps` / baked pin; at run time also a manifest changed after the build (the loader checks all three files the same way) |
+| `E_DEVICE_MANIFEST_DIGEST_MISMATCH` | check | `.accel.toml` manifest SHA-256 disagrees with `ker.caps` (at run time a tampered manifest reports `E_DEVICE_PLUGIN_DIGEST_MISMATCH`) |
+| `E_DEVICE_MANIFEST_INVALID` | check | `.accel.toml` manifest is not valid UTF-8 or TOML, omits valid `dtypes` or its `target`, or sets a non-Boolean `deterministic_cpu` |
+| `E_DEVICE_TARGET_MISMATCH` | check | the pin's `target` differs from the `target` its verified manifest declares |
+| `E_CAPS_UNGRANTED` | check | a dependency opens a device not granted in `[grant.<dep>]` (`caps` + `devices`), or its compiled interface is unavailable |
 | `W_DEVICE_NO_DONATE` | `check --perf` | advisory: a `DeviceTensor` is replaced by a kernel call without `device::donate` |
+| `E_DEVICE_PLUGIN_UNAVAILABLE` | runtime (`Unavailable`) | a pinned path component is missing or cannot be opened or read, or the private verified copy cannot be created, written, or made read-only |
+| `E_DEVICE_PLUGIN_OOM` | runtime (`Oom`) | the loader cannot buffer the plugin image it verifies |
 | `E_DEVICE_PLUGIN_SYMLINK` | runtime (`PluginError`) | `openat(O_NOFOLLOW)` encountered a symlink in the plugin/provider/manifest path |
 | `E_DEVICE_PLUGIN_MUTABLE` | runtime (`PluginError`) | traversed directory or plugin file is group/world-writable or untrusted owner |
-| `E_DEVICE_PLUGIN_TOCTOU` | runtime (`PluginError`) | `dladdr` + `stat` `st_dev`/`st_ino` disagreed with the verified open file descriptor |
 | `E_DEVICE_PLUGIN_ABI` | runtime (`PluginError`) | plugin ABI negotiation failed or left mandatory `KerAccelV1` vtable slots NULL |
 | `E_DEVICE_PLUGIN_CAPS_MISMATCH` | runtime (`PluginError`) | runtime `KerAccelV1::caps` disagreed with the pinned manifest's `caps` string |
-| `E_DEVICE_PLUGIN_PROTOCOL` | runtime (`PluginError`) | loader path error, missing symbol, `i64` guard canary failure, or F16 probe failure |
+| `E_DEVICE_PLUGIN_PROTOCOL` | runtime (`PluginError`) | loader path error (relative `.` / `..` component, path ends at a directory, image over 256 MiB), `dlopen` failure, missing symbol, `i64` guard canary failure, or F16 probe failure |
 | `E_DEVICE_DTYPE_UNSUPPORTED` | runtime (`DtypeUnsupported`) | plugin rejected a tensor or kernel dtype (such as `F64` on Metal) |
 | `KT_ERR_BOUNDS` (`exit 3`) | runtime trap | guarded `gather`/`scatter` index out of `[0, dim)` (`bounds: tensor index`) |

@@ -379,7 +379,7 @@ Boundaries worth knowing:
 
 ## Recipe 5: Tensors, gradients and the Python bridge
 
-Ker 1.0 has CPU tensors as pure values, compile-time automatic differentiation, export of pure tensor kernels to StableHLO (the input format of the XLA and IREE accelerator compilers), and a copy-by-default DLPack bridge to NumPy, PyTorch and JAX. It does **not** run tensors on a GPU itself; that is planned as separately versioned plug-ins after 1.0. Today, the GPU path is: export a `@kernel` to StableHLO and compile it with XLA or IREE, or hand tensors to PyTorch or JAX through DLPack.
+Ker has CPU tensors as pure values, compile-time automatic differentiation, export of pure tensor kernels to StableHLO (the input format of the XLA and IREE accelerator compilers), and a copy-by-default DLPack bridge to NumPy, PyTorch and JAX. Since 1.1 it also runs `@kernel` functions and their gradients on accelerators itself, through `std::device`: Apple Silicon Metal, or an OpenXLA PJRT provider, each loaded as a SHA-256-pinned plug-in ([reference chapter 6](../reference/06-hardware-acceleration.md)). You can still export a `@kernel` to StableHLO and compile it with XLA or IREE yourself, or hand host tensors to PyTorch or JAX through DLPack. This recipe stays on the CPU.
 
 ### Shapes are types
 

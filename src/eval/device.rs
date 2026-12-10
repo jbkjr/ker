@@ -9,9 +9,15 @@
 //!
 //! The prelude's `prim__device_*` wrappers drive these primitives: each
 //! returns a status (0, or a `DeviceError` tag 1..6) and leaves its result
-//! (a handle, the error message, a tensor, output handles) in a take slot.
+//! (a handle, the error message, a tensor, output tensors) in a take slot.
+//!
+//! A device tensor is an ordinary reference-counted value here:
+//! `DeviceTensorRepr(session, tensor)`. Dropping its last reference frees
+//! it, a closed session makes it unusable, and a kernel run only ever reads
+//! its inputs, so `device::donate` (the identity) never invalidates an
+//! alias: `let saved = x; k(device::donate(x)); device::to_host(gpu, saved)`
+//! reads `saved` exactly as native code does.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::machine::{Machine, R};
@@ -33,20 +39,10 @@ struct Session {
     pin: Option<usize>,
 }
 
-/// A tensor resident on a session.
-struct DevTensor {
-    session: usize,
-    value: Rc<TensorVal>,
-    /// Marked by `device::donate`: the next run consumes it.
-    donated: bool,
-}
-
 /// The evaluator's device state.
 #[derive(Default)]
 pub(crate) struct DeviceState<'p> {
     sessions: Vec<Option<Session>>,
-    tensors: HashMap<i64, DevTensor>,
-    next_tensor: i64,
     /// `device::compile`'s kernels: the host function and its spec key.
     kernels: Vec<(Value<'p>, String)>,
     /// Compiled programs: (session, kernel).
@@ -54,7 +50,8 @@ pub(crate) struct DeviceState<'p> {
     take_handle: i64,
     take_err: String,
     take_tensor: Option<Rc<TensorVal>>,
-    take_outputs: Vec<i64>,
+    take_dev: Option<Value<'p>>,
+    take_outputs: Vec<Value<'p>>,
 }
 
 impl<'p, 'h> Machine<'p, 'h> {
@@ -117,7 +114,6 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let h = self.dev_int(&a)?;
                 if let Ok(s) = self.dev_session(h) {
                     self.device.sessions[s] = None;
-                    self.device.tensors.retain(|_, t| t.session != s);
                 }
                 Value::Unit
             }
@@ -127,7 +123,11 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Some(t) => Value::Tensor(t),
                 None => return Err(self.internal("device: no downloaded tensor")),
             },
-            DeviceTakeOutputs => Value::Array(Rc::new(std::mem::take(&mut self.device.take_outputs).into_iter().map(Value::Int).collect())),
+            DeviceTakeOutputs => Value::Array(Rc::new(std::mem::take(&mut self.device.take_outputs))),
+            DeviceTakeDev => match self.device.take_dev.take() {
+                Some(v) => v,
+                None => return Err(self.internal("device: no uploaded tensor")),
+            },
             DeviceUpload => {
                 let h = self.dev_int(&a)?;
                 let s = match self.dev_session(h) {
@@ -138,22 +138,21 @@ impl<'p, 'h> Machine<'p, 'h> {
                 if let Err(m) = self.dev_dtype_ok(s, t.dtype(), "tensors") {
                     return Ok(self.dev_fail(DTYPE_UNSUPPORTED, m));
                 }
-                let id = self.dev_store(s, t.clone());
-                self.device.take_handle = id;
+                self.device.take_dev = Some(self.dev_value(s, t.clone()));
                 Value::Int(0)
             }
             DeviceDownload => {
-                let (h, x) = (self.dev_int(&a)?, self.dev_int(&b)?);
+                let h = self.dev_int(&a)?;
                 let s = match self.dev_session(h) {
                     Ok(s) => s,
                     Err(m) => return Ok(self.dev_fail(LOST, m)),
                 };
-                match self.device.tensors.get(&x).filter(|t| t.session == s) {
+                match self.dev_tensor(&b, s)? {
                     Some(t) => {
-                        self.device.take_tensor = Some(t.value.clone());
+                        self.device.take_tensor = Some(t);
                         Value::Int(0)
                     }
-                    None => self.dev_fail(LOST, "the device tensor was donated to a kernel run or belongs to a closed session".into()),
+                    None => self.dev_fail(LOST, "the device tensor belongs to a closed or another session".into()),
                 }
             }
             DeviceSync => {
@@ -207,7 +206,7 @@ impl<'p, 'h> Machine<'p, 'h> {
                         }
                     }
                     if let Some((name, m)) = self.dev_manifest(s) {
-                        if let Some(op) = m.unsupported_ops.iter().find(|o| spec.mlir.contains(&format!("stablehlo.{o} "))) {
+                        if let Some(op) = spec.ops.iter().find(|o| m.unsupported_ops.iter().any(|u| u.strip_prefix("stablehlo.").unwrap_or(u) == o.as_str())) {
                             let msg = format!("device \"{name}\" does not support `stablehlo.{op}` (kernel `{key}`)");
                             return Ok(self.dev_fail(OP_UNSUPPORTED, msg));
                         }
@@ -223,47 +222,44 @@ impl<'p, 'h> Machine<'p, 'h> {
                     Ok(s) => s,
                     Err(m) => return Ok(self.dev_fail(LOST, m)),
                 };
-                let Value::Array(ins) = &c else { return Err(self.internal("device: expected input handles")) };
-                let mut handles = Vec::with_capacity(ins.len());
+                let Value::Array(ins) = &c else { return Err(self.internal("device: expected input tensors")) };
+                let mut inputs = Vec::with_capacity(ins.len());
                 for v in ins.iter() {
-                    handles.push(self.dev_int(v)?);
+                    match self.dev_tensor(v, s)? {
+                        Some(t) => inputs.push(t),
+                        None => return Ok(self.dev_fail(LOST, "a kernel input belongs to a closed or another session".into())),
+                    }
                 }
                 drop(c);
-                self.dev_run(s, p, &handles)?
-            }
-            DeviceDonate => {
-                let x = self.dev_int(&a)?;
-                if let Some(t) = self.device.tensors.get_mut(&x) {
-                    t.donated = true;
-                }
-                Value::Int(x)
+                self.dev_run(s, p, inputs)?
             }
             _ => return Err(self.internal("not a device primitive")),
         })
     }
 
-    fn dev_store(&mut self, session: usize, value: Rc<TensorVal>) -> i64 {
-        let id = self.device.next_tensor;
-        self.device.next_tensor += 1;
-        self.device.tensors.insert(id, DevTensor { session, value, donated: false });
-        id
+    /// A device tensor on session `session`: `DeviceTensorRepr(session, t)`.
+    fn dev_value(&self, session: usize, t: Rc<TensorVal>) -> Value<'p> {
+        let ty = self.prog.std_type("DeviceTensor").unwrap_or(crate::core_ir::TypeIdx(0));
+        Value::Ctor(ty, 0, Rc::from(vec![Value::Int(session as i64), Value::Tensor(t)]))
+    }
+
+    /// The tensor of device tensor `v` if it lives on open session `s`.
+    fn dev_tensor(&self, v: &Value<'p>, s: usize) -> R<Option<Rc<TensorVal>>> {
+        let Value::Ctor(_, _, fs) = v else { return Err(self.internal("device: expected a device tensor")) };
+        match (fs.first(), fs.get(1)) {
+            (Some(Value::Int(sess)), Some(Value::Tensor(t))) => Ok((*sess == s as i64 && self.device.sessions.get(s).is_some_and(|x| x.is_some())).then(|| t.clone())),
+            _ => Err(self.internal("device: malformed device tensor")),
+        }
     }
 
     /// Run program `p` on the oracle: rebuild the kernel's host arguments
     /// from the input tensors, call it, and store its flattened results.
-    fn dev_run(&mut self, s: usize, p: i64, handles: &[i64]) -> R<Value<'p>> {
+    fn dev_run(&mut self, s: usize, p: i64, inputs: Vec<Rc<TensorVal>>) -> R<Value<'p>> {
         let Some(&(ps, k)) = usize::try_from(p).ok().and_then(|p| self.device.programs.get(p)) else {
             return Err(self.internal("device: unknown program"));
         };
         if ps != s {
             return Ok(self.dev_fail(LOST, "the kernel was compiled for another session".into()));
-        }
-        let mut inputs = Vec::with_capacity(handles.len());
-        for h in handles {
-            match self.device.tensors.get(h).filter(|t| t.session == s) {
-                Some(t) => inputs.push(t.value.clone()),
-                None => return Ok(self.dev_fail(LOST, "a kernel input was donated to an earlier run or belongs to a closed session".into())),
-            }
         }
         let (kernel, key) = (self.device.kernels[k].0.clone(), self.device.kernels[k].1.clone());
         let Value::Closure(clo) = &kernel else { return Err(self.internal("device: the kernel is not a function")) };
@@ -290,17 +286,11 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
             Err(e) => return Err(e),
         };
-        // Donated inputs are consumed by the run.
-        for h in handles {
-            if self.device.tensors.get(h).is_some_and(|t| t.donated) {
-                self.device.tensors.remove(h);
-            }
-        }
         let out_dtypes: Vec<DType> = self.prog.device.kernel(&key).map(|sp| sp.outputs.iter().map(|(d, _)| *d).collect()).unwrap_or_default();
         let mut leaves = Vec::new();
         self.dev_leaves(&out, &ret, &out_dtypes, &mut leaves)?;
-        let ids = leaves.into_iter().map(|t| self.dev_store(s, t)).collect();
-        self.device.take_outputs = ids;
+        let outs = leaves.into_iter().map(|t| self.dev_value(s, t)).collect();
+        self.device.take_outputs = outs;
         Ok(Value::Int(0))
     }
 
