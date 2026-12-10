@@ -907,6 +907,55 @@ fn pin_targets_match_the_manifest_and_caching_follows_deterministic_cpu() {
     assert!(test_key(&c).1, "a non-deterministic plugin is an itest whatever its target");
 }
 
+/// v1.1-final: each pin failure's hint is about its own cause; only a
+/// digest mismatch is told to re-pin a digest.
+#[test]
+fn pin_failures_carry_a_hint_for_their_own_cause() {
+    let t = Temp::new("pin-hints");
+    t.file("m.ker", "fn main() -> Unit ! {Console, DeviceOpen} {\n  handle {\n    with gpu <- device::open(\"metal\")\n    println(device::info(gpu))\n  } {\n    throw(e) => println(\"no device\"),\n  }\n}\n");
+    let check = |caps: String| {
+        t.file("ker.caps", &caps);
+        ker::driver::check_path(&t.path("m.ker")).unwrap()
+    };
+    // Each case writes its plugin and manifest when it runs.
+    let cases: [(&str, &dyn Fn() -> String, &str); 4] = [
+        ("E_DEVICE_TARGET_MISMATCH", &|| pin_device(&t.0, "metal", METAL_MANIFEST, "metal:0").replace("target = \"metal:0\"", "target = \"metal:1\""), "Set the pin's `target`"),
+        ("E_DEVICE_MANIFEST_INVALID", &|| pin_device(&t.0, "metal", &METAL_MANIFEST.replace("target = \"metal:0\"\n", ""), "metal:0"), "Fix the plugin's manifest"),
+        ("E_DEVICE_PLUGIN_DIGEST_MISMATCH", &|| pin_device(&t.0, "metal", METAL_MANIFEST, "metal:0").replace(&sha(&plugin_bytes("metal")), &"0".repeat(64)), "`digest` (or `provider_digest`)"),
+        ("E_CAPS_SYNTAX", &|| "[device.metal\n".to_string(), "Fix ker.caps so it parses"),
+    ];
+    for (code, caps, hint) in cases {
+        let c = check(caps());
+        let r = c.render();
+        assert!(codes(&c).iter().any(|x| x == code) && r.contains(hint), "{code}:\n{r}");
+        if code != "E_DEVICE_PLUGIN_DIGEST_MISMATCH" {
+            assert!(!r.contains("sha256:..."), "{code} must not be told to re-pin a digest:\n{r}");
+        }
+    }
+}
+
+/// v1.1-final H5: a test that reaches a live device only through trait
+/// dispatch (an impl method, or a trait default body an impl inherits) is
+/// an `itest` on every run, never a cached hermetic pass.
+#[test]
+fn metal_test_reached_through_trait_is_not_cached() {
+    const OPEN: &str = "handle {\n      with gpu <- device::open(\"metal\")\n      device::sync(gpu)\n      1\n    } {\n      throw(e) => 0,\n    }";
+    let variants = [
+        ("impl", format!("struct Metal {{ n: Int }}\n\ntrait Backend[c] {{\n  fn run(self: c) -> Int ! DeviceOpen\n}}\n\nimpl Backend[Metal] {{\n  fn run(m) {{\n    {OPEN}\n  }}\n}}\n")),
+        ("default", format!("struct Metal {{ n: Int }}\n\ntrait Backend[c] {{\n  fn id(self: c) -> Int\n  fn run(self: c) -> Int ! DeviceOpen {{\n    {OPEN}\n  }}\n}}\n\nimpl Backend[Metal] {{\n  fn id(m) {{\n    m.n\n  }}\n}}\n")),
+    ];
+    for (what, decls) in &variants {
+        let t = Temp::new(&format!("trait-itest-{what}"));
+        t.file("app/ker.toml", &manifest("app", &[]));
+        t.file("app/src/main.ker", &format!("{decls}\ntest \"through a trait\" {{\n  let b = Metal {{ n: 1 }}\n  let n = b.run()\n}}\n\nfn main() {{\n}}\n"));
+        t.file("app/ker.caps", &pin_device(&t.path("app"), "metal", METAL_MANIFEST, "metal:0"));
+        for run in 1..=2 {
+            let out = ok_out(&["test"], &t.path("app"));
+            assert!(out.contains("1 itest") && out.contains("0 hit(s)") && !out.contains("cached: ok"), "{what}, run {run}:\n{out}");
+        }
+    }
+}
+
 #[test]
 fn package_tests_on_the_reference_device_run() {
     let t = Temp::new("pkgtest");
@@ -1052,6 +1101,58 @@ fn device_values_cannot_escape_through_outer_vars_closures_or_handlers() {
     accepts(&format!("fn go() -> Unit {ROW} {{\n  var n = 0\n  with gpu <- device::open(\"reference\")\n  var mine = None\n  mine = Some(gpu)\n  n = n + 1\n  println(show(n))\n}}\n"));
 }
 
+/// v1.1-final FB-1: calling an ordinary closure defined before a
+/// `device::open` scope inside it is no escape. The call subsumes the
+/// closure's open row into the scope's ambient row (which mentions
+/// `Device@d`), but those labels are the caller's, not the closure's.
+/// Storing, handing out or returning a device value is still
+/// `E_DEVICE_ESCAPE`, also after such a call.
+#[test]
+fn calling_an_outer_closure_inside_a_device_scope_is_no_escape() {
+    const ROW: &str = "! {Console, DeviceOpen, Throw[DeviceError]}";
+    const MAIN: &str = "fn main() -> Unit ! {Console, DeviceOpen} {\n  handle { go() } {\n    throw(e) => println(\"error: {show(e)}\"),\n  }\n}\n";
+    let t = Temp::new("outer-closure");
+    let programs = [
+        ("unary.ker", format!("fn go() -> Unit {ROW} {{\n  let add1 = fn(n: Int) {{ n + 1 }}\n  with gpu <- device::open(\"reference\")\n  println(show(add1(1)))\n}}\n\n{MAIN}"), "2\n"),
+        ("untyped.ker", format!("fn go() -> Unit {ROW} {{\n  let add1 = fn(n) {{ n + 1 }}\n  with gpu <- device::open(\"reference\")\n  println(show(add1(1)))\n  println(show(add1(2)))\n}}\n\n{MAIN}"), "2\n3\n"),
+        ("nullary.ker", format!("fn go() -> Unit {ROW} {{\n  let f = fn() {{ 1.5 }}\n  with gpu <- device::open(\"reference\")\n  println(show(f()))\n}}\n\n{MAIN}"), "1.5\n"),
+        (
+            "callback.ker",
+            format!("fn go() -> Unit {ROW} {{\n  let add1 = fn(n: Int) {{ n + 1 }}\n  let f = fn() {{ 1.5 }}\n  device::open(\"reference\", fn(gpu) {{\n    println(show(add1(1)))\n    println(show(f()))\n    device::sync(gpu)\n  }})\n}}\n\n{MAIN}"),
+            "2\n1.5\n",
+        ),
+    ];
+    for (file, src, want) in &programs {
+        accepts(src);
+        t.file(file, src);
+        on_both_backends(&t.0, file, want);
+    }
+    let escapes = [
+        (
+            "var_tensor",
+            format!("fn go() -> Unit {ROW} {{\n  var saved = None\n  let add1 = fn(n: Int) {{ n + 1 }}\n  with gpu <- device::open(\"reference\")\n  println(show(add1(1)))\n  let t: Tensor[F32, Fin[2]] = tensor::cast_f32(tensor::from_array([1.0, 2.0]))\n  saved = Some(device::to_device(gpu, t))\n  println(\"x\")\n}}\n"),
+        ),
+        (
+            "effect_arg",
+            format!("effect Stash[a] {{\n  stash(x: a) -> Unit,\n}}\nfn go() -> Unit {ROW} {{\n  let f = fn() {{ 1.5 }}\n  handle {{\n    with gpu <- device::open(\"reference\")\n    println(show(f()))\n    stash(gpu)\n  }} {{\n    stash(x) => resume(()),\n  }}\n  println(\"x\")\n}}\n"),
+        ),
+        (
+            "outer_closure_arg",
+            format!("fn go() -> Unit {ROW} {{\n  var saved = []\n  let keep = fn(x) {{ saved = [x] }}\n  let add1 = fn(n: Int) {{ n + 1 }}\n  device::open(\"reference\", fn(gpu) {{\n    println(show(add1(1)))\n    keep(gpu)\n  }})\n  println(\"x\")\n}}\n"),
+        ),
+    ];
+    for (what, src) in &escapes {
+        let c = rejects(src, "E_DEVICE_ESCAPE");
+        assert!(c.render().contains("outlives the scope"), "{what}: {}", c.render());
+    }
+    // Returning a closure that runs on the session, after calling an outer one.
+    let c = rejects(
+        &format!("fn go() -> Unit {ROW} {{\n  let add1 = fn(n: Int) {{ n + 1 }}\n  let k = device::open(\"reference\", fn(gpu) {{\n    println(show(add1(1)))\n    fn() {{ device::sync(gpu) }}\n  }})\n  println(\"x\")\n}}\n"),
+        "E_DEVICE_ESCAPE",
+    );
+    assert!(c.render().contains("this scope returns"), "{}", c.render());
+}
+
 /// `device::open`'s row repeats `Throw[DeviceError]` (its own, and the
 /// body's): an unannotated `handle` around the scope takes both, and the
 /// second use of its slot must be passed as duplicate evidence, or the
@@ -1116,10 +1217,62 @@ fn on_both_backends(dir: &Path, file: &str, want: &str) {
     }
 }
 
+/// v1.1-final FB-2: `softmax` and `layernorm` sum under the locked
+/// pairwise rule (`f64`, rounded once) on the host engine as StableHLO
+/// `reduce` does on the reference device, so the host, the device on
+/// `--eval` and the device on `--native-only` agree bit for bit in `Float`
+/// and `F16`. The rows are ones where a sequential, per-step-rounded sum
+/// differs: an `F16` sum of 256 and seven 0.1s stalls at 256.
+#[test]
+fn softmax_and_layernorm_agree_on_the_host_and_the_reference_device() {
+    let t = Temp::new("smln");
+    for (ty, cast) in [("Float", "cast_f64"), ("F16", "cast_f16")] {
+        let src = format!(
+            "total fn eps() -> {ty} {{\n  let ef: Tensor[Float, Fin[1]] = tensor::from_array([0.00001])\n  tensor::reduce_sum(tensor::{cast}(ef))\n}}\n\n\
+             @kernel\ntotal fn sm(x: Tensor[{ty}, (Fin[2], Fin[8])]) -> Tensor[{ty}, (Fin[2], Fin[8])] {{\n  tensor::softmax(x)\n}}\n\n\
+             @kernel\ntotal fn ln(x: Tensor[{ty}, (Fin[2], Fin[8])]) -> Tensor[{ty}, (Fin[2], Fin[8])] {{\n  let g: Tensor[{ty}, Fin[8]] = tensor::ones()\n  let b: Tensor[{ty}, Fin[8]] = tensor::zeros()\n  tensor::layernorm(x, g, b, eps())\n}}\n\n\
+             fn run() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{\n\
+             \x20 let xf: Tensor[Float, (Fin[2], Fin[8])] = tensor::from_array([0.0, -0.5, -1.0, -1.5, -2.0, -2.5, -3.0, -3.5, 256.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])\n\
+             \x20 let x: Tensor[{ty}, (Fin[2], Fin[8])] = tensor::{cast}(xf)\n\
+             \x20 let g: Tensor[{ty}, Fin[8]] = tensor::ones()\n\
+             \x20 let b: Tensor[{ty}, Fin[8]] = tensor::zeros()\n\
+             \x20 println(\"host softmax {{show(tensor::softmax(x))}}\")\n\
+             \x20 println(\"host layernorm {{show(tensor::layernorm(x, g, b, eps()))}}\")\n\
+             \x20 with gpu <- device::open(\"reference\")\n\
+             \x20 let ks = device::compile(gpu, sm)\n\
+             \x20 let kl = device::compile(gpu, ln)\n\
+             \x20 println(\"device softmax {{show(device::to_host(gpu, ks(device::to_device(gpu, x))))}}\")\n\
+             \x20 println(\"device layernorm {{show(device::to_host(gpu, kl(device::to_device(gpu, x))))}}\")\n\
+             }}\n\n\
+             fn main() -> Unit ! {{Console, DeviceOpen}} {{\n  handle {{ run() }} {{\n    throw(e) => println(\"error: {{show(e)}}\"),\n  }}\n}}\n"
+        );
+        let file = format!("smln_{ty}.ker");
+        t.file(&file, &src);
+        // `op -> (host line, device line)` of one run's output.
+        let split = |out: &str| -> Vec<(String, String)> {
+            let line = |who: &str, op: &str| {
+                out.lines().find_map(|l| l.strip_prefix(&format!("{who} {op} "))).unwrap_or_else(|| panic!("{ty}: no `{who} {op}` line in:\n{out}")).to_string()
+            };
+            ["softmax", "layernorm"].iter().map(|op| (line("host", op), line("device", op))).collect()
+        };
+        let eval = split(&ok_out(&["run", "--eval", &file], &t.0));
+        for ((host, dev), op) in eval.iter().zip(["softmax", "layernorm"]) {
+            assert_eq!(host, dev, "{ty} {op}: host vs device on --eval");
+        }
+        if ker::native::device_runtime_dir().is_some() {
+            let native = split(&ok_out(&["run", "--native-only", &file], &t.0));
+            for (((_, e), (_, n)), op) in eval.iter().zip(&native).zip(["softmax", "layernorm"]) {
+                assert_eq!(e, n, "{ty} {op}: the reference device on --eval vs --native-only");
+            }
+        }
+    }
+}
+
 /// Item 1: a `DeviceTensor` is a reference-counted box. Donating one that
 /// another name (a `let` alias, an `Option`, the other argument of the same
-/// call) still holds must not hand its buffer to the kernel: the donation
-/// copies, and the alias keeps its value.
+/// call) still holds must not hand its buffer to the kernel: the run
+/// borrows it (the kernel writes a fresh buffer), and the alias keeps its
+/// value.
 #[test]
 fn donating_an_aliased_device_tensor_leaves_the_alias_intact() {
     let t = Temp::new("alias");

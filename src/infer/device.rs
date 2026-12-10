@@ -105,13 +105,16 @@ impl<'r> Infer<'r> {
     /// anywhere that outlives it (an outer `var`, an outer closure's
     /// parameter, an enclosing handler's operation). `n0` / `trail_mark`
     /// mark the type variables that existed before the scope was checked.
+    /// Calling an outer closure inside the scope is no escape (FB-1): the
+    /// call subsumes its open row into the scope's ambient row (so the row
+    /// mentions `Device@d`), but those labels are the caller's, not the
+    /// closure's, and don't count (`callsite_rows`).
     fn device_escape(&mut self, ret: &Ty, sk: &Ty, span: Span, n0: u32, trail_mark: usize) {
-        let mut escapes = false;
-        self.s.zonk(ret).walk(&mut |x| escapes |= x == sk);
-        if escapes {
+        let sks = std::slice::from_ref(sk);
+        if self.mentions_skolems(ret, sks, true) {
             let msg = format!("A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope returns `{}`.", self.show(&self.s.zonk(ret)));
             self.error("E_DEVICE_ESCAPE", span, msg).hint = Some("Copy results back with `device::to_host(gpu, t)` and return host tensors.".into());
-        } else if self.tensor_skolems_escape(std::slice::from_ref(sk), ret, n0, trail_mark) {
+        } else if self.skolems_escape(sks, ret, n0, trail_mark, true) {
             let msg = "A device session, a tensor on it, or a function running on it can't leave the `device::open` scope that opened it, but this scope stores one where it outlives the scope (in an outer `var`, or as an argument to an outer closure or effect handler).";
             self.error("E_DEVICE_ESCAPE", span, msg.to_string()).hint = Some("Keep device values inside the scope; copy results back with `device::to_host(gpu, t)` and store host tensors.".into());
         }

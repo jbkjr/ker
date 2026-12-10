@@ -583,6 +583,11 @@ impl Subst {
         self.bindings[v as usize].is_some()
     }
 
+    /// The type `v` is bound to, one step (no chain following).
+    pub fn binding(&self, v: u32) -> Option<&Ty> {
+        self.bindings[v as usize].as_ref()
+    }
+
     pub fn bind_var(&mut self, v: u32, t: Ty) {
         self.set_binding(v, t);
     }

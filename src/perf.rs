@@ -85,8 +85,8 @@ pub fn perf_diagnostics(c: &Checked) -> Vec<PerfDiag> {
             "W_DEVICE_NO_DONATE",
             source,
             span,
-            format!("`{name}` is replaced by this call's result but passed without `device::donate`: the device keeps the old buffer alive while the kernel writes the new one."),
-            "Donate the tensor at its last use: `x = k(device::donate(x), ...)` lets the kernel reuse its buffer.",
+            format!("`{name}` is replaced by this call's result but passed without `device::donate`: the kernel reuses its buffer only if no other value still refers to it at run time (otherwise it writes a fresh buffer and counts a donation miss), and nothing checks that this is its last use."),
+            "Mark the last use: `x = k(device::donate(x), ...)` is checked statically (`E_DEVICE_DONATE_NOT_LAST_USE`) and documents that the kernel may reuse the buffer.",
         ));
     }
     out.sort_by_key(|p| (p.diagnostic.source.0, p.diagnostic.span.start, p.kind));

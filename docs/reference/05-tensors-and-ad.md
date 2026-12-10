@@ -130,7 +130,7 @@ fn main() ! Console {
 
 `reduce_sum(for i => e)` and `tensor::reduce_sum(t)` are the fast sums. They may reassociate the additions (pairwise on the CPU, a tree on an accelerator), so their low bits can differ from the strict sum. `tensor::sum_strict(t)` is the strict sum of a whole tensor.
 
-`a @ b` is `tensor::matmul(a, b)`. It binds like `*`. Matrix multiplication, `tensor::bmm`, `tensor::dot` and `tensor::conv2d` are fast contractions: they also may reassociate.
+`a @ b` is `tensor::matmul(a, b)`. It binds like `*`. Matrix multiplication, `tensor::bmm`, `tensor::dot` and `tensor::conv2d` are fast contractions: they also may reassociate. On the CPU (the evaluator, the native backend and the `"reference"` device), float contractions, `reduce_sum`, the sums inside `softmax` and `layernorm`, and each destination of `scatter_add` accumulate in `f64` and round to the result dtype once.
 
 ```ker
 total fn dot(a: Tensor[Float, Fin[3]], b: Tensor[Float, Fin[3]]) -> Float {
