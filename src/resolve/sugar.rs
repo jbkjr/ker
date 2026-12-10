@@ -191,7 +191,7 @@ impl B<'_> {
     }
 
     fn param(&mut self, name: &str, ty: TypeExpr) -> Param {
-        Param { id: self.id(), name: name.into(), ty: Some(ty), span: self.sp, pat: None, default: None }
+        Param { id: self.id(), name: name.into(), ty: Some(ty), span: self.sp, pat: None, default: None, out: false }
     }
 
     fn ty(&self, name: &str, args: Vec<TypeExpr>) -> TypeExpr {
@@ -236,6 +236,7 @@ impl B<'_> {
             contracts: Vec::new(),
             body,
             span,
+            ext: None,
         };
         Item { kind: ItemKind::Fn(f), span }
     }
@@ -1303,7 +1304,7 @@ fn transcript_items(b: &mut B, e: &EffectDecl, incomparable: &Incomparable, modu
     let reply_ty = format!("{}::Reply", e.name);
     let pvars: Vec<TypeExpr> = e.params.iter().map(|p| b.tvar(p)).collect();
     let mk_type = |name: &str, variants: Vec<Variant>| Item {
-        kind: ItemKind::Type(TypeDecl { vis: e.vis, opaque: false, name: name.into(), name_span: sp, params: e.params.clone(), variants, derives: Vec::new(), invariants: Vec::new() }),
+        kind: ItemKind::Type(TypeDecl { vis: e.vis, opaque: false, name: name.into(), name_span: sp, params: e.params.clone(), variants, derives: Vec::new(), invariants: Vec::new(), ext: None }),
         span: sp,
     };
     let call_variants = e
@@ -2551,7 +2552,7 @@ impl TensorSugar<'_> {
                     PatKind::Var(n) => n.clone(),
                     _ => "_".to_string(),
                 };
-                Param { id: p.id, name, ty: None, span: p.span, pat: None, default: None }
+                Param { id: p.id, name, ty: None, span: p.span, pat: None, default: None, out: false }
             })
             .collect();
         let blk = Block { stmts: Vec::new(), tail: Some(Box::new(body)), span: sp };

@@ -104,6 +104,9 @@ pub enum RtObj {
     /// reference to a device tensor, released when the box's count reaches
     /// zero (or by its session's close, whichever comes first).
     DevBox,
+    /// v1.2 Wave 3 foreign handle: a `KtForeign*` (`KT_D_FOREIGN`) whose id
+    /// names an entry of its context's handle table (`rt_ffi.h`).
+    Foreign,
 }
 impl RtObj {
     /// Objects backed by a `KtStorage` cell (inline 64B-aligned storage).
@@ -341,6 +344,9 @@ pub struct Lir {
     /// a non-UTF-8 program argument (`E_ARGS_NOT_UTF8`, exit 2) before
     /// `main` runs, as the evaluator does.
     pub entry_reads_args: bool,
+    /// v1.2 Wave 3: the program's `extern "C"` functions (the `kt_x_<n>`
+    /// thunks `c_emit_v2` emits) and foreign handle types.
+    pub ffi: crate::ffi::FfiUnit,
 }
 /// Expected tensor parameter metadata at a shared-library export boundary
 /// (`dtype` is a `KT_DTYPE_*` code; each dim is `>= 0` for a static axis or
@@ -367,6 +373,7 @@ impl Default for Lir {
             export_tensor_params: BTreeMap::new(),
             device: Default::default(),
             entry_reads_args: false,
+            ffi: Default::default(),
         }
     }
 }
@@ -1064,6 +1071,20 @@ pub enum RtOp {
     /// v1.1 `std::device` primitives (`device_spec`), through the generated
     /// `kt_c11_dev_*` wrappers over `rt_device.h`.
     Device(DevRt),
+    /// v1.2 Wave 3 foreign-function support (`ffi_spec`, `rt_ffi.h`).
+    Ffi(FfiRt),
+}
+/// v1.2 Wave 3 foreign-function primitives. The extern calls themselves are
+/// `Target::Extern` calls of the generated `kt_x_<n>` thunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FfiRt {
+    /// `(capacity) -> Bytes`: a zeroed `out` buffer (traps on a negative
+    /// capacity).
+    OutAlloc,
+    /// `(handle) -> Bool`: the handle wraps a NULL pointer (`Option` result).
+    IsNull,
+    /// `ffi::close(handle)`: drop the C object now (idempotent).
+    Close,
 }
 /// v1.1 `std::device` primitives. Each status-returning one gives `0` or a
 /// `DeviceError` tag (1..6) and leaves its result in a take slot.
@@ -1127,6 +1148,7 @@ impl RtOp {
                 | DirRemoveDir
                 | DirRename
                 | Device(_)
+                | Ffi(_)
                 | NetDial
                 | NetReadBytes
                 | NetWriteBytes
@@ -1168,6 +1190,16 @@ pub fn device_spec(op: DevRt) -> RtSpec {
         DevRt::Compile => sp(vec![i, i], i, "kt_c11_dev_compile($c, $0, $1)"),
         DevRt::Run => sp(vec![i, i, av_b], i, "kt_c11_dev_run($c, $0, $1, $2)"),
         DevRt::ReportStats => rt_spec(vec![s_b], vec![u], false, false, "kt_c11_dev_report_stats($c, $0)"),
+    }
+}
+/// Ownership/effect table and C template of each foreign-function primitive.
+pub fn ffi_spec(op: FfiRt) -> RtSpec {
+    use Mode::{Borrowed as Bw, Copy as Cp, Owned as Ow};
+    let h_b = (RtTy::Obj(RtObj::Foreign), Bw);
+    match op {
+        FfiRt::OutAlloc => rt_spec(vec![(RtTy::I64, Cp)], vec![(RtTy::Obj(RtObj::Bytes), Ow)], true, true, "kt_ffi_out_alloc($c, $0)"),
+        FfiRt::IsNull => rt_spec(vec![h_b], vec![(RtTy::Bool, Cp)], false, false, "kt_ffi_is_null($0)"),
+        FfiRt::Close => rt_spec(vec![h_b], vec![(RtTy::Unit, Cp)], false, true, "(kt_ffi_close($c, $0), (uint8_t)0)"),
     }
 }
 /// Abstract runtime-call operand type, resolved against a `Lir` by `rt_op_sig`.
@@ -1274,6 +1306,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::Num(nop, k) => return num_spec(nop, k),
         RtOp::Tensor(t) => tensor_spec(t),
         RtOp::Device(d) => device_spec(d),
+        RtOp::Ffi(k) => ffi_spec(k),
         RtOp::Cmp(cop, k) => {
             let s = c(T::Scalar(k));
             let tmpl = if k == ScalarKind::F32 {

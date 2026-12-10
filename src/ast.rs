@@ -167,6 +167,44 @@ pub struct TypeDecl {
     pub derives: Vec<Path>,
     /// `invariant expr` / `spec invariant expr` clauses.
     pub invariants: Vec<Invariant>,
+    /// v1.2: `type Tls drop kh_tls_free` inside `extern "C" { ... }`: an
+    /// opaque foreign handle type (no constructors).
+    pub ext: Option<ExternType>,
+}
+
+/// v1.2: the `extern "C" { ... }` block a declaration was written in. The
+/// parser flattens a block into its items (each keeps this record, so later
+/// passes see ordinary `fn` and `type` declarations) and the formatter
+/// regroups consecutive items of one block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternBlock {
+    /// The ABI string as written (only `"C"` is accepted: `E_EXTERN_ABI`).
+    pub abi: String,
+    pub abi_span: Span,
+    /// `pub extern "C" { ... }` (or `pub(pkg)`): the visibility every item
+    /// inside gets; `Private` lets each item carry its own.
+    pub vis: Visibility,
+    /// The whole block, `extern` to `}` (identifies the block).
+    pub span: Span,
+}
+
+/// v1.2: a foreign function declared in an `extern "C"` block. Its
+/// `FnDecl` has an empty body; the signature (with `out` parameters) is
+/// the C contract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternFn {
+    pub block: ExternBlock,
+    /// `= "real_symbol"`: the C symbol when it differs from the Ker name.
+    pub alias: Option<(String, Span)>,
+}
+
+/// v1.2: a foreign handle type declared in an `extern "C"` block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternType {
+    pub block: ExternBlock,
+    /// The C function `void drop(void *)` that releases a handle, exactly once.
+    pub drop: String,
+    pub drop_span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -544,6 +582,9 @@ pub struct Param {
     /// `delta: Int = 1`: the argument a call that omits it gets (v0.4;
     /// `fn` declarations only). Evaluated fresh at each call site.
     pub default: Option<Expr>,
+    /// v1.2: `out buf: Bytes` in an `extern "C"` function: the callee fills
+    /// a fresh buffer whose capacity the Ker caller passes as an `Int`.
+    pub out: bool,
 }
 
 impl Param {
@@ -621,9 +662,16 @@ pub struct FnDecl {
     pub contracts: Vec<Contract>,
     pub body: Block,
     pub span: Span,
+    /// v1.2: declared inside `extern "C" { ... }` (the body is empty).
+    pub ext: Option<Box<ExternFn>>,
 }
 
 impl FnDecl {
+    /// v1.2: the C symbol of an `extern "C"` function (its alias, or its name).
+    pub fn c_symbol(&self) -> Option<&str> {
+        self.ext.as_ref().map(|x| x.alias.as_ref().map(|(s, _)| s.as_str()).unwrap_or(self.name.as_str()))
+    }
+
     /// Byte offset right after the return type (or `)` of the parameter list).
     pub fn signature_end(&self) -> usize {
         if let Some(r) = &self.row {

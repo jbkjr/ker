@@ -47,6 +47,8 @@ pub enum Kw {
     In,
     As,
     Struct,
+    /// v1.2: `extern "C" { ... }` foreign declarations.
+    Extern,
 }
 
 /// Words the parser treats as keywords only in specific positions:
@@ -97,6 +99,7 @@ impl Kw {
             "in" => Kw::In,
             "as" => Kw::As,
             "struct" => Kw::Struct,
+            "extern" => Kw::Extern,
             _ => return None,
         })
     }
@@ -137,6 +140,7 @@ impl Kw {
             Kw::In => "in",
             Kw::As => "as",
             Kw::Struct => "struct",
+            Kw::Extern => "extern",
         }
     }
 }

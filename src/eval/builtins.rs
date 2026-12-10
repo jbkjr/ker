@@ -339,6 +339,12 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
         }
         Ok(match op {
+            // v1.2: foreign code runs only natively (`ker run` routes a
+            // program that reaches an extern there before it starts).
+            FfiCall(_) | FfiOutAlloc | FfiIsNull | FfiClose => {
+                let _ = (a, b, c);
+                return Err(self.trap(TrapCategory::Internal, "E_EVAL_FOREIGN", "foreign (extern \"C\") code cannot run on the reference evaluator; run the program natively"));
+            }
             DeviceOpen | DeviceClose | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceUpload | DeviceDownload | DeviceSync | DeviceInfo | DeviceKernel | DeviceCompile | DeviceRun | DeviceTakeDev => {
                 return self.device_builtin(op, a, b, c);
             }

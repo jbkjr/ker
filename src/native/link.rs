@@ -903,6 +903,64 @@ pub fn compile_native_sources(input: &NativeCompileInput, opts: &NativeOptions, 
     Ok(out)
 }
 
+/// v1.2 Wave 3: check a package's `extern "C"` declarations against its
+/// own `[native].headers`: a generated C11 unit includes the headers, then
+/// redeclares every C function the externs name (and each handle type's drop
+/// function) with the prototype Ker will call. A conflicting or missing
+/// declaration fails with `E_EXTERN_SIG_MISMATCH`. A passing check is
+/// recorded (keyed by the unit, the toolchain and every input digest) so an
+/// unchanged package is not rechecked.
+pub fn check_extern_headers(input: &NativeCompileInput, headers: &[PathBuf], prototypes: &[(String, String)], opts: &NativeOptions, out_dir: &Path) -> Result<(), NativeError> {
+    if prototypes.is_empty() {
+        return Ok(());
+    }
+    let tc = toolchain(opts)?;
+    let names: Vec<String> = headers.iter().map(|h| h.display().to_string()).collect();
+    let unit = crate::ffi::header_check_unit(&names, prototypes);
+    let mut include_dirs = input.include_dirs.clone();
+    include_dirs.extend(input.homebrew.include_dirs.iter().cloned());
+    include_dirs.extend(input.pkg_config.include_dirs.iter().cloned());
+    let mut key = format!("{}\n{}\n{}\n", profile_key(opts, &tc), input.native_digest, unit);
+    for d in &include_dirs {
+        key.push_str(&d.display().to_string());
+        key.push('\n');
+    }
+    let key = crate::sha256::sha256_hex(key.as_bytes());
+    std::fs::create_dir_all(out_dir).map_err(io)?;
+    let stamp = out_dir.join(format!("hdrchk-{}.ok", &key[..16]));
+    if std::fs::read_to_string(&stamp).is_ok_and(|t| t.trim() == key) {
+        return Ok(());
+    }
+    let src = out_dir.join(format!("hdrchk-{}.c", &key[..16]));
+    std::fs::write(&src, &unit).map_err(io)?;
+    let mut flags: Vec<OsString> = ["-std=c11", "-x", "c", "-fsyntax-only", "-Werror", "-Wno-unused"].iter().map(Into::into).collect();
+    for d in &include_dirs {
+        flags.push("-I".into());
+        flags.push(d.clone().into());
+    }
+    for d in &input.pkg_config.defines {
+        flags.push(format!("-D{d}").into());
+    }
+    flags.push(src.clone().into());
+    let out = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| NativeError::new("E_NATIVE_CC", format!("{}: {e}", tc.argv[0])))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let mut lines: Vec<&str> = err.lines().filter(|l| l.contains("error")).collect();
+        lines.truncate(8);
+        return Err(NativeError::new(
+            "E_EXTERN_SIG_MISMATCH",
+            format!(
+                "the `extern \"C\"` declarations of package `{}` do not match its [native] headers (C11 prototypes: {}):\n{}",
+                input.pkg,
+                prototypes.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>().join("; "),
+                lines.join("\n")
+            ),
+        ));
+    }
+    crate::pkg::write_atomic(&stamp, format!("{key}\n").as_bytes()).map_err(|e| NativeError::new("E_IO", e.message))?;
+    Ok(())
+}
+
 /// What a binary links besides Ker code: `[native]` C objects, `-L`
 /// directories from pkg-config / Homebrew, `-l` libraries, and macOS
 /// `-framework <Name>` pairs (every name validated; every flag is its own
@@ -1050,6 +1108,7 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<(crate::lir::Lir, cr
         lir.device = program.device.clone();
     }
     lir.entry_reads_args = program.entry_reads_args;
+    lir.ffi = program.ffi.clone();
     if let Some(e) = tco_errors(program, &lir).into_iter().next() {
         return Err(e);
     }

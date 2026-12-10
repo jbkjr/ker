@@ -38,6 +38,8 @@ pub const RUNTIME_V6_UNITS: &[(&str, &str, &str, &str)] = &[
     ("rt_rcu.h", include_str!("../runtime/rt_rcu.h"), "rt_rcu.c", include_str!("../runtime/rt_rcu.c")),
     ("rt_tensor.h", include_str!("../runtime/rt_tensor.h"), "rt_tensor.c", include_str!("../runtime/rt_tensor.c")),
     ("rt_tensor_glue.h", include_str!("../runtime/rt_tensor_glue.h"), "rt_tensor_glue.c", include_str!("../runtime/rt_tensor_glue.c")),
+    // v1.2 Wave 3: the foreign-handle table behind `extern "C"`.
+    ("rt_ffi.h", include_str!("../runtime/rt_ffi.h"), "rt_ffi.c", include_str!("../runtime/rt_ffi.c")),
 ];
 
 /// Bumped whenever the cache layout or the build recipe below changes.

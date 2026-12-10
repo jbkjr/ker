@@ -397,7 +397,11 @@ impl<'r> Infer<'r> {
                     // Honest `opaque`: outside its module an opaque type
                     // derives only what its owner opted into.
                     let tinfo = r.ty(*tid);
-                    if tinfo.opaque && tinfo.module != self.module && !tinfo.derives.iter().any(|d| *d == ti.name) {
+                    if tinfo.foreign.is_some() {
+                        // v1.2: a foreign handle has no structural traits
+                        // (no `==`, ordering or `show` of a C resource).
+                        Err(())
+                    } else if tinfo.opaque && tinfo.module != self.module && !tinfo.derives.iter().any(|d| *d == ti.name) {
                         Err(())
                     } else if self.adt_has_fn(*tid) {
                         Err(())

@@ -162,8 +162,78 @@ pub struct Audit {
     /// v1.2: definitions that perform (or return closures that perform)
     /// the operation-less `Foreign` effect. Foreign code is a trusted
     /// computing base no handler and no trust.ker record can erase, so the
-    /// audit always lists it.
+    /// audit always lists it. v1.2 Wave 3: also every definition that
+    /// reaches an `extern "C"` function, even through a `trusted pure`
+    /// wrapper whose row no longer shows `Foreign`.
     pub foreign: Vec<String>,
+    /// v1.2 Wave 3: every `extern "C"` function the program can see, with
+    /// its C contract, the `[native]` digest of the package shipping it
+    /// (the `NativeFFI` grant) and its trust.ker certificate, if any.
+    pub externs: Vec<ExternAudit>,
+}
+
+/// v1.2 Wave 3: one `extern "C"` function in `ker audit`.
+#[derive(Clone, Debug)]
+pub struct ExternAudit {
+    /// Qualified Ker name.
+    pub name: String,
+    pub symbol: String,
+    /// The C11 prototype Ker calls (empty when its signature is invalid).
+    pub prototype: String,
+    pub package: String,
+    pub native_digest: String,
+    /// The certifying `trusted pure` wrapper, its reviewer and whether it
+    /// is certified thread-safe.
+    pub trusted: Option<(String, String, bool)>,
+}
+
+impl ExternAudit {
+    fn of(c: &Checked) -> Vec<ExternAudit> {
+        let r = &c.resolved;
+        let policy = &r.foreign.policy;
+        let mut out: Vec<ExternAudit> = r
+            .defs
+            .iter()
+            .filter(|d| crate::ffi::is_extern(r, d.id))
+            .map(|d| {
+                let package = crate::ffi::module_package(r, policy, d.module).unwrap_or_default();
+                let mut wrappers: Vec<&crate::ffi::TrustCert> = r.foreign.trusted.values().filter(|t| t.extern_def == d.id).collect();
+                wrappers.sort_by(|a, b| a.record.wrapper.cmp(&b.record.wrapper));
+                ExternAudit {
+                    name: d.qualified.clone(),
+                    symbol: r.fn_decl(d.id).and_then(|f| f.c_symbol()).unwrap_or("").to_string(),
+                    prototype: c.typed.externs.get(&d.id).map(|x| x.c_prototype()).unwrap_or_default(),
+                    native_digest: policy.native.get(&package).cloned().unwrap_or_else(|| "none".into()),
+                    package,
+                    trusted: wrappers.first().map(|t| (t.record.wrapper.clone(), t.record.reviewer.clone(), t.thread_safe)),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    fn trust_text(&self) -> String {
+        match &self.trusted {
+            Some((w, who, ts)) => format!("trusted pure via `{}` (reviewed by {}{}): Foreign erased from the wrapper's row, still reported here", w, who, if *ts { ", thread_safe" } else { "" }),
+            None => "uncertified".to_string(),
+        }
+    }
+
+    fn to_json(&self) -> Json {
+        let j = Json::obj()
+            .with("name", self.name.as_str())
+            .with("symbol", self.symbol.as_str())
+            .with("prototype", self.prototype.as_str())
+            .with("package", self.package.as_str())
+            .with("native_digest", self.native_digest.as_str())
+            .with("capabilities", vec!["Foreign".to_string(), "NativeFFI".to_string()])
+            .with("certified", self.trusted.is_some());
+        match &self.trusted {
+            Some((w, who, ts)) => j.with("trust", Json::obj().with("wrapper", w.as_str()).with("reviewer", who.as_str()).with("thread_safe", *ts)),
+            None => j.with("trust", Json::Null),
+        }
+    }
 }
 
 /// v1.1 `ker audit` device section. `Device` is a non-erasable `Foreign`
@@ -440,6 +510,13 @@ pub(crate) fn foreign_use_or_latent(c: &Checked, d: DefId) -> bool {
     if row_of(c, d).is_some_and(|(ls, _)| ls.iter().any(|l| l == "Foreign")) {
         return true;
     }
+    let used = adt_used_params(c);
+    latent_effects(c, d, &used).0.iter().any(|l| l == "Foreign")
+}
+
+/// v1.2 Wave 3: `d` returns a function (or data holding one) that performs
+/// `Foreign` (its own row aside).
+pub(crate) fn latent_foreign(c: &Checked, d: DefId) -> bool {
     let used = adt_used_params(c);
     latent_effects(c, d, &used).0.iter().any(|l| l == "Foreign")
 }
@@ -1350,7 +1427,14 @@ pub fn audit(c: &Checked) -> Audit {
     };
     let entry_file = c.sources.get(c.entry);
     let effects_use_device = entries.iter().any(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "DeviceOpen" || l.starts_with("Device")));
-    let foreign: Vec<String> = entries.iter().filter(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "Foreign")).map(|e| e.name.clone()).collect();
+    // v1.2 Wave 3: `Foreign` stays in the audit even where a `trusted
+    // pure` certificate erased it from a wrapper's row.
+    let foreign: Vec<String> = entries
+        .iter()
+        .filter(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "Foreign") || !crate::ffi::reachable_externs(r, &[e.def]).is_empty())
+        .map(|e| e.name.clone())
+        .collect();
+    let externs = ExternAudit::of(c);
     Audit {
         file: entry_file.name.clone(),
         source_digest: entry_file.sha256_digest().to_string(),
@@ -1361,6 +1445,7 @@ pub fn audit(c: &Checked) -> Audit {
         numerical: NumericalAudit::of(c),
         device: DeviceAudit::of(c, effects_use_device),
         foreign,
+        externs,
     }
 }
 
@@ -1460,6 +1545,13 @@ impl Audit {
         if !self.foreign.is_empty() {
             out.push_str(&format!("\nforeign: Foreign (TCB, non-erasable): {}\n", self.foreign.join(", ")));
         }
+        if !self.externs.is_empty() {
+            out.push_str("extern \"C\" (Foreign + NativeFFI, non-erasable):\n");
+            for x in &self.externs {
+                out.push_str(&format!("  {}  C symbol `{}`: {}\n", x.name, x.symbol, x.prototype));
+                out.push_str(&format!("    package {} native_digest {}; {}\n", x.package, x.native_digest, x.trust_text()));
+            }
+        }
         out
     }
 
@@ -1478,7 +1570,13 @@ impl Audit {
                 if self.foreign.is_empty() {
                     Json::Null
                 } else {
-                    Json::obj().with("capability", "Foreign").with("tcb", "Foreign").with("erasable", false).with("definitions", self.foreign.clone())
+                    Json::obj()
+                        .with("capability", "Foreign")
+                        .with("tcb", "Foreign")
+                        .with("erasable", false)
+                        .with("definitions", self.foreign.clone())
+                        .with("native_ffi", !self.externs.is_empty())
+                        .with("externs", Json::Array(self.externs.iter().map(ExternAudit::to_json).collect()))
                 },
             )
             .with(

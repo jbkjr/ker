@@ -314,7 +314,7 @@ fn classify(text: &str) -> InputKind {
         // `fn(x) { ... }` is a lambda expression, `fn name(...)` a declaration.
         [Tok::Kw(Kw::Fn), Tok::LParen, ..] => InputKind::Expr,
         [Tok::Kw(Kw::Struct), ..] => InputKind::Decl,
-        [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Use | Kw::Pub | Kw::Opaque), ..] => InputKind::Decl,
+        [Tok::Kw(Kw::Fn | Kw::Type | Kw::Alias | Kw::Effect | Kw::Trait | Kw::Impl | Kw::Let | Kw::Test | Kw::Use | Kw::Pub | Kw::Opaque | Kw::Extern), ..] => InputKind::Decl,
         [Tok::At, ..] => InputKind::Decl,
         [Tok::Lower(w), Tok::Upper(_), ..] if w == "row" || w == "struct" || w == "enum" => InputKind::Decl,
         [Tok::Lower(w), Tok::Kw(Kw::Effect), ..] if w == "cap" => InputKind::Decl,
@@ -566,6 +566,20 @@ impl Repl {
                 }
             }
             let _ = write!(out, "{}", render_parse_errors(label, text, &parsed.diagnostics));
+            return;
+        }
+        // v1.2 Wave 3: the REPL runs everything on the reference evaluator,
+        // which cannot call C; refuse `extern "C"` before anything is defined.
+        let is_extern = |k: &ItemKind| match k {
+            ItemKind::Fn(f) => f.ext.is_some(),
+            ItemKind::Type(t) => t.ext.is_some(),
+            _ => false,
+        };
+        if parsed.module.items.iter().any(|i| is_extern(&i.kind)) {
+            let _ = writeln!(
+                out,
+                "error[E_EVAL_FOREIGN]: the REPL runs on the reference evaluator, which cannot call foreign (`extern \"C\"`) code; declare externs in a package with a [native] table and run it natively (`ker run PACKAGE_DIR`). Nothing was defined."
+            );
             return;
         }
         let mut fresh: Vec<Decl> = Vec::new();

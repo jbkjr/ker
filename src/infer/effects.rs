@@ -968,11 +968,17 @@ impl<'r> Infer<'r> {
                 let z = self.s.zonk(t);
                 let mut bad = false;
                 let mut device = false;
+                let mut foreign = false;
                 z.walk(&mut |x| {
                     bad |= matches!(x, Ty::Fn(..) | Ty::Con(TyCon::Cont | TyCon::Cap(_), _));
                     device |= self.is_device_tensor(x);
+                    foreign |= self.is_foreign_handle(x);
                 });
-                if device && !bad {
+                if foreign && !bad {
+                    // v1.2: a foreign handle is a key into its context's table.
+                    let msg = format!("This needs plain data, but `{}` contains a foreign handle (a C resource owned by this context).", self.show(&z));
+                    self.error("E_NOT_DATA", span, msg);
+                } else if device && !bad {
                     // v1.1: a device tensor is a handle into its session.
                     let msg = format!("This needs plain data, but `{}` contains a device tensor (copy it back with `device::to_host` first).", self.show(&z));
                     self.error("E_NOT_DATA", span, msg);
@@ -1181,6 +1187,8 @@ impl<'r> Infer<'r> {
                 Ty::Con(TyCon::Cap(e), _) if !self.r.effect(*e).thread_safe => why = Some((format!("it contains the thread-affine capability `{}`", self.r.effect(*e).name), handle_first.to_string())),
                 // v1.1: a device tensor belongs to its session's thread.
                 _ if self.is_device_tensor(x) => why = Some(("it contains a `DeviceTensor`, which belongs to the device session (and thread) that made it".to_string(), "Copy it to the host with `device::to_host` and send the host tensor.".to_string())),
+                // v1.2: a foreign handle lives in its context's handle table.
+                _ if self.is_foreign_handle(x) => why = Some((format!("it contains the foreign handle `{}`, which belongs to the context (and thread) that opened it", self.show(x)), "Keep foreign handles on the thread that created them.".to_string())),
                 Ty::Fn(_, _, row) => {
                     for (l, _) in self.s.zonk(row).row_parts().0 {
                         if !self.thread_safe_label(&l) {

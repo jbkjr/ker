@@ -248,6 +248,10 @@ impl<'c> HashEngine<'c> {
         let item = &r.modules[di.module].ast.items[di.item];
         match di.kind {
             DefKind::Fn | DefKind::ImplMethod | DefKind::Let => {
+                // v1.2 Wave 3: an extern's C symbol is part of its ABI.
+                if let Some(sym) = r.fn_decl(d).and_then(|f| f.c_symbol()) {
+                    h.str("extern").str(sym);
+                }
                 h.str(&self.normalized_scheme(d));
                 h.bool(self.is_generic(d));
                 h.bool(self.c.typed.div_reasons.contains_key(&d));
@@ -720,6 +724,19 @@ pub fn hash_package_with_numerical(c: &Checked, scope: &PackageScope, numerical:
         }
     }
     sem.str("numerical").str(&numerical_pin(numerical));
+    // v1.2 Wave 3: the foreign surface (externs, handle types) is ABI; the
+    // package's C digest and trust certificates decide its clients' rows.
+    let (externs, types) = super::kiface::foreign_parts(c, scope);
+    super::kiface::hash_foreign(&mut abi, &externs, &types);
+    if !externs.is_empty() {
+        let policy = &c.resolved.foreign.policy;
+        sem.str("native").str(policy.native.get(&scope.name).map(String::as_str).unwrap_or(""));
+        for (p, rec) in &policy.trust {
+            if *p == scope.name {
+                sem.str("trust").str(&rec.wrapper).str(&rec.symbol).str(&rec.foreign_lib_digest).str(&rec.source_digest).bool(rec.thread_safe);
+            }
+        }
+    }
     let defs = pairs.into_iter().map(|(_, d)| d).collect();
     HashReport { package: scope.name.clone(), defs, abi_iface_hash: abi.digest(), semantic_dep_hash: sem.digest(), lir_modes }
 }

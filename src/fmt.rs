@@ -26,13 +26,56 @@ pub fn check_formatted(src: &str) -> Result<bool, Vec<Diagnostic>> {
     Ok(format_source(src)? == src)
 }
 
+/// v1.2: the `extern "C"` block an item was declared in.
+fn extern_block_of(item: &Item) -> Option<&ExternBlock> {
+    match &item.kind {
+        ItemKind::Fn(f) => f.ext.as_ref().map(|x| &x.block),
+        ItemKind::Type(t) => t.ext.as_ref().map(|x| &x.block),
+        _ => None,
+    }
+}
+
 pub fn format_module(m: &Module, comments: &[Comment], src: &str) -> String {
     let mut p = Printer::new(comments, src);
     let mut prev_use = false;
-    for (i, item) in m.items.iter().enumerate() {
+    let mut i = 0;
+    while i < m.items.len() {
+        let item = &m.items[i];
         let is_use = matches!(item.kind, ItemKind::Use(_));
         if i > 0 && !(prev_use && is_use) {
             p.pending_blank = true;
+        }
+        // v1.2: consecutive declarations of one `extern "C"` block print
+        // as that block again.
+        if let Some(block) = extern_block_of(item) {
+            let mut j = i;
+            while j < m.items.len() && extern_block_of(&m.items[j]).map(|b| b.span) == Some(block.span) {
+                j += 1;
+            }
+            p.comments_before(block.span.start);
+            if p.blank_between(p.last_end, block.span.start) && !p.out.is_empty() {
+                p.pending_blank = true;
+            }
+            p.newline();
+            p.w(block.vis.prefix());
+            p.w("extern ");
+            p.w(&escape_source_string(&block.abi));
+            p.w(" {");
+            p.last_end = p.last_end.max(block.abi_span.end);
+            p.indent += 2;
+            for (k, it) in m.items[i..j].iter().enumerate() {
+                p.element_line(it.span.start, k == 0);
+                p.extern_item(it, block.vis);
+                p.trailing_comment(it.span.end);
+            }
+            p.comments_before(block.span.end.saturating_sub(1));
+            p.indent -= 2;
+            p.newline();
+            p.w("}");
+            p.trailing_comment(block.span.end);
+            prev_use = false;
+            i = j;
+            continue;
         }
         p.comments_before(item.span.start);
         if p.blank_between(p.last_end, item.span.start) && !p.out.is_empty() {
@@ -42,6 +85,7 @@ pub fn format_module(m: &Module, comments: &[Comment], src: &str) -> String {
         p.item(item);
         p.trailing_comment(item.span.end);
         prev_use = is_use;
+        i += 1;
     }
     p.comments_before(usize::MAX);
     let mut out = p.out.trim_end().to_string();
@@ -748,6 +792,9 @@ impl<'a> Printer<'a> {
             if i > 0 {
                 self.w(", ");
             }
+            if p.out {
+                self.w("out ");
+            }
             match &p.pat {
                 Some(pat) => self.pat(pat),
                 None => self.w(&p.name),
@@ -849,6 +896,49 @@ impl<'a> Printer<'a> {
             return None;
         }
         Some(s)
+    }
+
+    /// v1.2: one declaration inside an `extern "C"` block. Items of a `pub`
+    /// block take its visibility, so theirs is not repeated.
+    fn extern_item(&mut self, item: &Item, block_vis: Visibility) {
+        let own_vis = |v: Visibility| if block_vis == Visibility::Private { v.prefix() } else { "" };
+        match &item.kind {
+            ItemKind::Type(t) => {
+                self.w(own_vis(t.vis));
+                self.w("type ");
+                self.w(&t.name);
+                // Never valid (`E_EXTERN_TYPE`), but kept rather than lost.
+                self.type_params(&t.params);
+                if let Some(x) = &t.ext {
+                    self.w(" drop ");
+                    self.w(&x.drop);
+                }
+            }
+            ItemKind::Fn(f) => {
+                self.w(own_vis(f.vis));
+                self.w("fn ");
+                self.w(&f.name);
+                self.w("(");
+                self.params(&f.params);
+                self.w(")");
+                if let Some(r) = &f.ret {
+                    if !is_unit_name(r) {
+                        self.w(" -> ");
+                        self.ty(r);
+                    }
+                }
+                if let Some((sym, _)) = f.ext.as_ref().and_then(|x| x.alias.as_ref()) {
+                    self.w(" = ");
+                    self.w(&escape_source_string(sym));
+                }
+                if let Some(row) = &f.row {
+                    self.w(" ! ");
+                    self.row(row);
+                }
+            }
+            _ => self.item(item),
+        }
+        self.last_end = self.last_end.max(item.span.end);
     }
 
     fn fn_decl(&mut self, f: &FnDecl) {

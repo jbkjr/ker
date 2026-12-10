@@ -365,6 +365,8 @@ impl<'p> Lx<'p> {
             // v1.1: a `DeviceTensor[t, s, d]` (its type arguments phantom)
             // is a reference-counted `KtDevBox` runtime object.
             IrType::Adt(..) if self.is_device_tensor(t) => self.t_prim("DevBox"),
+            // v1.2 Wave 3: a foreign handle is a `KtForeign` runtime object.
+            IrType::Adt(..) if self.is_foreign(t) => self.t_prim("Foreign"),
             IrType::Unit | IrType::Cap(_) => self.t_unit(),
             IrType::I8 => self.t_prim("I8"),
             IrType::I16 => self.t_prim("I16"),
@@ -567,7 +569,7 @@ impl<'p> Lx<'p> {
             IrType::Float => Class::F64,
             IrType::Cap(e) if self.is_dir_effect(*e) => Class::Ref,
             IrType::Tensor(..) => Class::Ref,
-            IrType::Adt(..) if self.is_device_tensor(t) => Class::Ref,
+            IrType::Adt(..) if self.is_device_tensor(t) || self.is_foreign(t) => Class::Ref,
             IrType::Unit | IrType::Cap(_) => Class::Unit,
             IrType::Bool => Class::Bool,
             IrType::I8 => Class::Sized(lir::ScalarKind::I8),
@@ -686,7 +688,60 @@ impl<'p> Lx<'p> {
     fn finish(mut self) -> Mir {
         self.mir.traps = std::mem::take(&mut self.traps);
         compact(&mut self.mir);
+        foreign_closure(&mut self.mir);
         self.mir
+    }
+}
+
+/// v1.2 Wave 3: each definition's `foreign` set, the externs it calls
+/// directly or through the definitions it references (the verifier checks
+/// this transitive closure).
+fn foreign_closure(mir: &mut Mir) {
+    if mir.externs.is_empty() {
+        return;
+    }
+    let mut direct: BTreeMap<Sym, (BTreeSet<Sym>, BTreeSet<Sym>)> = BTreeMap::new();
+    for (s, d) in &mir.defs {
+        let (mut fx, mut refs) = (BTreeSet::new(), BTreeSet::new());
+        let mut stack: Vec<E> = vec![d.body];
+        stack.extend(d.contracts.iter().map(|c| c.pred));
+        let mut seen = BTreeSet::new();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match &mir.exprs[e.index()].op {
+                M::CallExtern(x, _) => {
+                    fx.insert(x.clone());
+                }
+                M::Ref(r, _) => {
+                    refs.insert(r.clone());
+                }
+                _ => {}
+            }
+            each_child(&mir.exprs[e.index()].op, &mut |c| stack.push(c));
+        }
+        direct.insert(s.clone(), (fx, refs));
+    }
+    let mut closure: BTreeMap<Sym, BTreeSet<Sym>> = direct.iter().map(|(s, (f, _))| (s.clone(), f.clone())).collect();
+    for (s, i) in &mir.imports {
+        closure.insert(s.clone(), i.executed_foreign.union(&i.latent_foreign).cloned().collect());
+    }
+    loop {
+        let old = closure.clone();
+        for (s, (_, refs)) in &direct {
+            for r in refs {
+                if let Some(f) = old.get(r) {
+                    closure.get_mut(s).unwrap().extend(f.iter().cloned());
+                }
+            }
+        }
+        if old == closure {
+            break;
+        }
+    }
+    for (s, d) in mir.defs.iter_mut() {
+        d.foreign = closure.remove(s).unwrap_or_default();
     }
 }
 
@@ -747,6 +802,9 @@ fn compact(mir: &mut Mir) {
     }
     for d in mir.defs.values() {
         tstack.push(d.sig.ty);
+    }
+    for x in mir.externs.values() {
+        tstack.push(x.sig.ty);
     }
     for a in mir.adts.values() {
         for v in &a.variants {
@@ -810,6 +868,9 @@ fn compact(mir: &mut Mir) {
     }
     for d in mir.defs.values_mut() {
         d.sig.ty = m(d.sig.ty);
+    }
+    for x in mir.externs.values_mut() {
+        x.sig.ty = m(x.sig.ty);
     }
     for a in mir.adts.values_mut() {
         for v in &mut a.variants {
@@ -2218,6 +2279,7 @@ impl<'p> Lx<'p> {
                 _ => true,
             },
             M::Rt(o, _) => o.is_effectful(),
+            M::CallExtern(..) => true,
             _ => false,
         };
         let row = self.row(eff);
@@ -4305,6 +4367,7 @@ impl<'p> Lx<'p> {
             | B::DeviceCompile
             | B::DeviceRun
             | B::DeviceTakeDev => return self.device_builtin(sc, op, args, vals, vty),
+            B::FfiCall(_) | B::FfiOutAlloc | B::FfiIsNull | B::FfiClose => return self.ffi_builtin(sc, op, vals, vty),
             B::IntAdd | B::IntSub | B::IntMul => {
                 let n = match op {
                     B::IntAdd => "add_i64",
@@ -5504,6 +5567,11 @@ fn coll_scalar(t: &IrType) -> Option<(lir::ValTag, Option<lir::KeyKind>)> {
 }
 
 impl<'p> Lx<'p> {
+    /// Whether `t` is a foreign handle type (`type T drop f`).
+    fn is_foreign(&self, t: &IrType) -> bool {
+        matches!(t, IrType::Adt(idx, _) if self.p.ffi.foreign_types.contains_key(&idx.0))
+    }
+
     /// Whether `t` is the std `DeviceTensor[t, s, d]` (a `DevBox`).
     fn is_device_tensor(&self, t: &IrType) -> bool {
         matches!(t, IrType::Adt(idx, _) if self.p.types.get(idx.index()).is_some_and(|d| d.name == "DeviceTensor") && self.p.std_type("DeviceTensor") == Some(*idx))
@@ -6284,6 +6352,60 @@ impl<'p> Lx<'p> {
         let nn = self.mk(omt, M::Construct(none, vec![]), sp);
         let body = self.if_(cond, s, nn, sp);
         Ok((self.wrap_lets(lets, body, sp), ot))
+    }
+
+    /// v1.2 Wave 3: an `extern "C"` call (a `Target::Extern` call of its
+    /// thunk `kt_x_<n>`, emitted by `c_emit_v2` from `Lir::ffi`) and the
+    /// `rt_ffi.h` primitives around it.
+    fn ffi_builtin(&mut self, sc: &mut Scope, op: ir::BuiltinOp, vals: Vec<(E, IrType)>, vty: &IrType) -> R<(E, IrType)> {
+        use ir::BuiltinOp as B;
+        use lir::FfiRt as F;
+        let sp = sc.sp;
+        Ok(match op {
+            B::FfiOutAlloc => {
+                let (e, t) = vals[0].clone();
+                let n = self.coerce(sc, e, &t, &IrType::Int)?;
+                let bt = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::Ffi(F::OutAlloc), bt, vec![n], sp), IrType::Bytes)
+            }
+            B::FfiIsNull => {
+                let bt = self.t_prim("Bool");
+                (self.rt(RtOp::Ffi(F::IsNull), bt, vec![vals[0].0], sp), IrType::Bool)
+            }
+            B::FfiClose => {
+                let ut = self.t_unit();
+                (self.rt(RtOp::Ffi(F::Close), ut, vec![vals[0].0], sp), IrType::Unit)
+            }
+            B::FfiCall(i) => {
+                let Some(x) = self.p.ffi.externs.get(i as usize) else {
+                    return Err(self.uns(sc, format!("unknown extern #{i}")));
+                };
+                let c_symbol = x.c_symbol.clone();
+                let mut args = Vec::with_capacity(vals.len());
+                let mut pts = Vec::with_capacity(vals.len());
+                for (e, t) in vals {
+                    pts.push(self.tyx(sc, &t)?);
+                    args.push(e);
+                }
+                let rt = self.tyx(sc, vty)?;
+                let s = sym("value", vec![crate::ffi::thunk_name(i as usize)]);
+                if !self.mir.externs.contains_key(&s) {
+                    let ty = self.intern(Ty::Fn(pts, rt, crate::mir::Row::default()));
+                    let decl = crate::mir::ExternDecl {
+                        id: s.clone(),
+                        library_digest: [0; 32],
+                        c_symbol,
+                        sig: Scheme { binders: vec![], bounds: vec![], ty },
+                        c_sig: crate::mir::CSig { params: vec![], result: crate::mir::CType::Void },
+                        thread_safe_cert: None,
+                        pure_cert: None,
+                    };
+                    self.mir.externs.insert(s.clone(), decl);
+                }
+                (self.mk(rt, M::CallExtern(s, args), sp), vty.clone())
+            }
+            _ => return Err(self.uns(sc, format!("{op:?} is not a foreign-function primitive"))),
+        })
     }
 
     /// A v1.1 `std::device` primitive: a call of a generated

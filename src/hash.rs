@@ -218,6 +218,12 @@ impl<'r> Enc<'r> {
                     }
                 }
                 self.derives_invariants(&t.derives, &t.invariants);
+                // v1.2: a foreign handle type's release function.
+                if let Some(x) = &t.ext {
+                    self.tag("extern_type");
+                    self.s(&x.block.abi);
+                    self.s(&x.drop);
+                }
             }
             (ItemKind::Struct(st), _) => {
                 self.n(vis_code(st.vis));
@@ -391,12 +397,22 @@ impl<'r> Enc<'r> {
             self.expr(&c.expr);
         }
         self.block(&f.body);
+        // v1.2: a foreign function's C contract (its symbol and ABI) is
+        // part of the definition: editing the alias changes every caller.
+        if let Some(x) = &f.ext {
+            self.tag("extern");
+            self.s(&x.block.abi);
+            self.s(f.c_symbol().unwrap_or(""));
+        }
     }
 
     fn params(&mut self, ps: &[Param]) {
         self.n(ps.len() as u64);
         for p in ps {
             self.bind(p.id);
+            if p.out {
+                self.tag("pout");
+            }
             self.opt_ty(p.ty.as_ref());
             if let Some(pat) = &p.pat {
                 self.tag("ppat");

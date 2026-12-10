@@ -337,6 +337,9 @@ pub struct Program {
     /// v1.2: `main` performs `Args`, so the program's arguments must be
     /// UTF-8 before it starts (`E_ARGS_NOT_UTF8`, exit 2).
     pub entry_reads_args: bool,
+    /// v1.2 Wave 3: the `extern "C"` functions the program calls (indexed by
+    /// [`BuiltinOp::FfiCall`]) and its foreign handle types (by `TypeIdx`).
+    pub ffi: crate::ffi::FfiUnit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -937,9 +940,27 @@ pub enum BuiltinOp {
     /// reference counted: an input no other value refers to is handed to the
     /// run, which may reuse its buffer; any other input is only read.
     DeviceRun,
+    // ---- v1.2 Wave 3 `extern "C"` (IR additive) --------------------------
+    /// Call extern `Program::ffi.externs[i]` with its Ker-side arguments
+    /// (an `out` parameter is the buffer `FfiOutAlloc` made, which the call
+    /// fills in place). Natively a `static` thunk; the evaluator cannot run
+    /// it (`E_EVAL_FOREIGN`).
+    FfiCall(u32),
+    /// `(cap: Int) -> Bytes`: a fresh zero-filled `out` buffer (traps when
+    /// `cap < 0`).
+    FfiOutAlloc,
+    /// `(h) -> Bool`: the handle is null (C returned NULL: `None`).
+    FfiIsNull,
+    /// `ffi::close(h)`: run the handle's drop function now (idempotent).
+    FfiClose,
 }
 
 impl BuiltinOp {
+    /// v1.2: an `extern "C"` primitive (native only).
+    pub fn is_ffi(self) -> bool {
+        matches!(self, BuiltinOp::FfiCall(_) | BuiltinOp::FfiOutAlloc | BuiltinOp::FfiIsNull | BuiltinOp::FfiClose)
+    }
+
     /// v1.1: a `std::device` host primitive.
     pub fn is_device(self) -> bool {
         use BuiltinOp::*;
@@ -1092,6 +1113,9 @@ impl BuiltinOp {
             AdJvp | AdVjp => 3,
             FloatSameBits => 2,
             Approx | StrSlice | ArraySet => 3,
+            // v1.2 Wave 3: an extern's arity is its own (the validator reads
+            // it from `Program::ffi`); the primitives around it take one.
+            FfiOutAlloc | FfiIsNull | FfiClose => 1,
             _ => 2,
         }
     }
@@ -1415,7 +1439,17 @@ impl Verifier<'_> {
             }
             IrRhs::Builtin { op, args, arg_types } => {
                 args.iter().for_each(|a| self.atom(a));
-                if args.len() != op.arity() || (arg_types.len() != args.len() && !(matches!(op, BuiltinOp::Tensor(_)) && arg_types.is_empty())) {
+                let arity = match op {
+                    BuiltinOp::FfiCall(i) => match self.p.ffi.externs.get(*i as usize) {
+                        Some(x) => x.params.len(),
+                        None => {
+                            self.err(format!("builtin {} names no extern", op.name()));
+                            args.len()
+                        }
+                    },
+                    _ => op.arity(),
+                };
+                if args.len() != arity || (arg_types.len() != args.len() && !(matches!(op, BuiltinOp::Tensor(_)) && arg_types.is_empty())) {
                     self.err(format!("builtin {} with {} args", op.name(), args.len()));
                 }
             }

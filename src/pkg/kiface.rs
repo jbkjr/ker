@@ -49,7 +49,7 @@ use crate::types::{label_shown, Ty, TyPrinter};
 
 pub const KIFACE_MAGIC: &[u8; 4] = b"KERI";
 /// Format 3 (v0.6) adds the package's `[native]` metadata.
-pub const KIFACE_FORMAT_VERSION: u32 = 5;
+pub const KIFACE_FORMAT_VERSION: u32 = 6;
 pub const KIFACE_EXT: &str = "kiface";
 
 // ===========================================================================
@@ -175,6 +175,75 @@ pub struct Kiface {
     /// impl methods, trait defaults, closures, tests, ...). `ker.caps`
     /// enforcement reads them from here.
     pub devices: Vec<String>,
+    /// v1.2 Wave 3 (format v6): the package's `extern "C"` functions, by
+    /// qualified name, with their C symbol and prototype. Part of the ABI
+    /// hash; `ker audit` reports them and `ker.caps` requires `Foreign`.
+    pub externs: Vec<ExternIface>,
+    /// v1.2 Wave 3 (format v6): its foreign handle types `(qualified name,
+    /// C drop function)`.
+    pub foreign_types: Vec<(String, String)>,
+    /// v1.2 Wave 3 (format v6): the package's verified `trust.ker`
+    /// records. A client re-binds each to the wrapper it names (by package
+    /// and name, source digest, C symbol and native digest) before trusting it.
+    pub trusted: Vec<super::caps::TrustRecord>,
+}
+
+/// One `extern "C"` function in `.kiface`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternIface {
+    pub name: String,
+    pub symbol: String,
+    pub prototype: String,
+}
+
+/// The `extern "C"` functions and foreign handle types a package owns.
+pub fn foreign_parts(c: &Checked, scope: &PackageScope) -> (Vec<ExternIface>, Vec<(String, String)>) {
+    let r = &c.resolved;
+    let mut externs: Vec<ExternIface> = r
+        .defs
+        .iter()
+        .filter(|d| scope.owns(d))
+        .filter_map(|d| c.typed.externs.get(&d.id))
+        .map(|x| ExternIface { name: x.name.clone(), symbol: x.c_symbol.clone(), prototype: x.c_prototype() })
+        .collect();
+    externs.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut types: Vec<(String, String)> = r
+        .types
+        .iter()
+        .filter(|ti| ti.def.is_some_and(|d| scope.owns(r.def(d))))
+        .filter_map(|ti| crate::ffi::foreign_ty(r, ti))
+        .map(|f| (f.name, f.drop))
+        .collect();
+    types.sort();
+    (externs, types)
+}
+
+/// `(symbol, C11 prototype)` of every C function a package's externs name:
+/// each extern, then each handle type's drop function.
+pub fn extern_prototypes(externs: &[ExternIface], types: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = externs.iter().map(|x| (x.symbol.clone(), x.prototype.clone())).collect();
+    for (_, drop) in types {
+        if !out.iter().any(|(s, _)| s == drop) {
+            out.push((drop.clone(), format!("void {}(void *)", drop)));
+        }
+    }
+    out
+}
+
+/// Hash a package's foreign surface into its ABI hash (nothing when it has
+/// none, so packages without C keep their v1.1 hashes).
+pub(crate) fn hash_foreign(h: &mut HashBuf, externs: &[ExternIface], types: &[(String, String)]) {
+    if externs.is_empty() && types.is_empty() {
+        return;
+    }
+    h.str("foreign").u64(externs.len() as u64);
+    for x in externs {
+        h.str(&x.name).str(&x.symbol).str(&x.prototype);
+    }
+    h.u64(types.len() as u64);
+    for (n, d) in types {
+        h.str(n).str(d);
+    }
 }
 
 /// One platform subtable (`[native.macos]` or `[native.linux]`) in `.kiface`.
@@ -410,6 +479,7 @@ impl Kiface {
         for e in exports {
             h.str(&e.key).str(&e.abi_iface_hash);
         }
+        hash_foreign(&mut h, &self.externs, &self.foreign_types);
         h.digest()
     }
 
@@ -543,6 +613,27 @@ impl Kiface {
         }
         w.str(&self.numerical);
         w.strs(&self.devices);
+        w.len(self.externs.len());
+        for x in &self.externs {
+            w.str(&x.name);
+            w.str(&x.symbol);
+            w.str(&x.prototype);
+        }
+        w.len(self.foreign_types.len());
+        for (n, d) in &self.foreign_types {
+            w.str(n);
+            w.str(d);
+        }
+        w.len(self.trusted.len());
+        for t in &self.trusted {
+            w.str(&t.wrapper);
+            w.str(&t.symbol);
+            w.str(&t.foreign_lib_digest);
+            w.str(&t.source_digest);
+            w.str(&t.reviewer);
+            w.str(&t.note);
+            w.bool(t.thread_safe);
+        }
         if w.overflow {
             return Err(PkgError::new("E_KIFACE_TOO_LARGE", format!("the .kiface of `{}` has a field longer than 4 GiB", self.pkg_id)));
         }
@@ -707,10 +798,31 @@ impl Kiface {
         if devices.iter().any(String::is_empty) || devices.windows(2).any(|w| w[0] >= w[1]) {
             return Err(corrupt("device names must be non-empty, sorted and unique"));
         }
+        let mut externs = Vec::new();
+        for _ in 0..r.u32()? {
+            externs.push(ExternIface { name: r.str()?, symbol: r.str()?, prototype: r.str()? });
+        }
+        let mut foreign_types = Vec::new();
+        for _ in 0..r.u32()? {
+            foreign_types.push((r.str()?, r.str()?));
+        }
+        let mut trusted = Vec::new();
+        for _ in 0..r.u32()? {
+            trusted.push(super::caps::TrustRecord {
+                wrapper: r.str()?,
+                symbol: r.str()?,
+                foreign_lib_digest: r.str()?,
+                source_digest: r.str()?,
+                reviewer: r.str()?,
+                note: r.str()?,
+                thread_safe: r.bool()?,
+                line: 0,
+            });
+        }
         if r.i != body.len() {
             return Err(corrupt("trailing bytes in .kiface"));
         }
-        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native, numerical, devices };
+        let k = Kiface { pkg_id, edition, compiler_build_id, abi_iface_hash, semantic_dep_hash, exports, adts, effects, traits, templates, capabilities, native, numerical, devices, externs, foreign_types, trusted };
         if k.compute_abi_hash() != k.abi_iface_hash {
             return Err(corrupt("abi_iface_hash does not match the exported symbols"));
         }
@@ -761,7 +873,10 @@ impl Kiface {
     pub fn required_capabilities(&self) -> BTreeSet<Capability> {
         let rows = self.exports.iter().flat_map(|e| e.effect_row.iter()).flat_map(|l| capabilities_for_label(l));
         let all = self.capabilities.iter().filter_map(|c| Capability::parse(c));
-        rows.chain(all).collect()
+        // v1.2 Wave 3: `extern "C"` functions perform `Foreign`, whatever
+        // trust.ker erases from the rows of their wrappers.
+        let ffi = (!self.externs.is_empty()).then_some(Capability::Foreign);
+        rows.chain(all).chain(ffi).collect()
     }
 
     /// `ker iface --json` (schema version 2).
@@ -832,7 +947,10 @@ impl Kiface {
             .with("templates", Json::Array(templates))
             .with("capabilities", strs(&self.capabilities))
             .with("numerical", self.numerical.as_str())
-            .with("devices", strs(&self.devices));
+            .with("devices", strs(&self.devices))
+            .with("externs", Json::Array(self.externs.iter().map(|x| Json::obj().with("name", x.name.as_str()).with("symbol", x.symbol.as_str()).with("prototype", x.prototype.as_str())).collect()))
+            .with("foreign_types", Json::Array(self.foreign_types.iter().map(|(n, d)| Json::obj().with("name", n.as_str()).with("drop", d.as_str())).collect()))
+            .with("trusted", Json::Array(self.trusted.iter().map(|t| Json::obj().with("wrapper", t.wrapper.as_str()).with("symbol", t.symbol.as_str()).with("thread_safe", t.thread_safe)).collect()));
         match &self.native {
             Some(n) => j.with("native", n.to_json()),
             None => j,
@@ -1274,7 +1392,11 @@ fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report:
         native: None,
         numerical: super::manifest::NumericalBackend::Reference.as_str().to_string(),
         devices: crate::device_checks::package_device_names(&c.resolved, &scope.modules),
+        externs: vec![],
+        foreign_types: vec![],
+        trusted: vec![],
     };
+    (k.externs, k.foreign_types) = foreign_parts(c, scope);
     k.abi_iface_hash = k.compute_abi_hash();
     debug_assert_eq!(k.abi_iface_hash, report.abi_iface_hash);
     k
@@ -1621,10 +1743,15 @@ pub fn check_package_mode(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>
         }
         None => (format!("pkg:{}/<package>", pkg.name), all_modules_text_for(&others)),
     };
-    let c = driver::check_with(driver::load(&entry_name, &entry_text, &loader), mode.opts);
+    let policy = foreign_policy(pkg, deps, is_bin)?;
+    let c = driver::check_with_foreign(driver::load(&entry_name, &entry_text, &loader), mode.opts, &policy);
     if let Some(e) = load_error.borrow_mut().take() {
         return Err(e);
     }
+    // v1.2 Wave 3: trust.ker first: a wrapper whose certificate does not
+    // bind also fails to type check (its body performs the `Foreign` its
+    // declared row leaves out), and the trust error says why.
+    verify_trust(pkg, &c, &package_scope(&c, &pkg.name, is_bin))?;
     if !c.ok() {
         if !strict {
             let scope = package_scope(&c, &pkg.name, is_bin);
@@ -1646,6 +1773,42 @@ pub fn check_package_mode(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>
         }
     }
     Ok((c, scope))
+}
+
+/// v1.2 Wave 3: a package's `trust.ker` records (verified by its check),
+/// carried in its `.kiface` for its clients.
+fn package_trusted(pkg: &ResolvedPackage) -> PkgResult<Vec<super::caps::TrustRecord>> {
+    if !super::input_is_file(&pkg.dir.join(TRUST_FILE)) {
+        return Ok(vec![]);
+    }
+    Ok(TrustFile::load(&pkg.dir)?.records.into_values().map(|mut r| {
+        r.line = 0;
+        r
+    }).collect())
+}
+
+/// v1.2 Wave 3: what the checker knows about the packages' C code: which
+/// packages ship it (and its digest), and the `trust.ker` certificates of
+/// the package and of its dependencies (carried in their `.kiface`).
+fn foreign_policy(pkg: &ResolvedPackage, deps: &BTreeMap<String, Kiface>, is_bin: bool) -> PkgResult<crate::ffi::ForeignPolicy> {
+    let mut policy = crate::ffi::ForeignPolicy { root: if is_bin { Some(pkg.name.clone()) } else { None }, ..Default::default() };
+    if let Some(d) = &pkg.native_digest {
+        policy.native.insert(pkg.name.clone(), d.clone());
+    }
+    for (name, k) in deps {
+        if let Some(n) = &k.native {
+            policy.native.insert(name.clone(), n.digest.clone());
+        }
+        for rec in &k.trusted {
+            policy.trust.push((name.clone(), rec.clone()));
+        }
+    }
+    if super::input_is_file(&pkg.dir.join(TRUST_FILE)) {
+        for rec in TrustFile::load(&pkg.dir)?.records.into_values() {
+            policy.trust.push((pkg.name.clone(), rec));
+        }
+    }
+    Ok(policy)
 }
 
 fn all_modules_text_for(paths: &[Vec<String>]) -> String {
@@ -1806,6 +1969,7 @@ impl BuildCoordinator {
         // `.kiface` (digests, `NativeFFI`) and every native build.
         let (caps_now, native_now) = native_parts(pkg, package_capabilities(&c, &scope))?;
         let devices_now = crate::device_checks::package_device_names(&c.resolved, &scope.modules);
+        let trusted_now = package_trusted(pkg)?;
         if let (Some(st), Some(k)) = (&prev, &intact) {
             // A1 / Astra rc2 B1: the semantic hash covers every exported
             // shape (parameter names, defaults, laws, trait-method and
@@ -1814,7 +1978,7 @@ impl BuildCoordinator {
             // checked too, since `ker.caps` enforcement reads it from the
             // `.kiface`. A `.kiface` another compiler build wrote is never
             // reused (Astra rc2 M9): its build id would outlive the switch.
-            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.devices == devices_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() {
+            if st.semantic_dep_hash == report.semantic_dep_hash && k.capabilities == caps_now && k.devices == devices_now && k.native == native_now && k.numerical == pkg.manifest.numerical.as_str() && k.compiler_build_id == super::compiler_build_id() && k.trusted == trusted_now {
                 if cacheable {
                     let new_state = BuildState { input_fingerprint: fp.clone(), ..st.clone() };
                     write_atomic(&self.state_path(name), new_state.to_text().as_bytes())?;
@@ -1828,6 +1992,7 @@ impl BuildCoordinator {
         kiface.native = native_now;
         kiface.capabilities = caps_now;
         kiface.numerical = pkg.manifest.numerical.as_str().to_string();
+        kiface.trusted = trusted_now;
         let kbytes = kiface.encode();
         if cacheable {
             write_atomic(&artifact_path, artifact.as_bytes())?;
@@ -1922,6 +2087,16 @@ impl BuildCoordinator {
                                 name, name
                             ),
                         )
+                    } else if e.code == "E_CAPS_UNGRANTED" && !k.externs.is_empty() && !caps.grants.get(&name).is_some_and(|g| g.allows(Capability::Foreign)) {
+                        PkgError::new(
+                            "E_CAPS_UNGRANTED",
+                            format!(
+                                "dependency `{}` declares `extern \"C\"` functions ({}) and needs `Foreign`, which ker.caps does not grant; add \"Foreign\" (with \"NativeFFI\") to [grant.{}] caps after reviewing its C code",
+                                name,
+                                k.externs.iter().map(|x| x.symbol.as_str()).collect::<Vec<_>>().join(", "),
+                                name
+                            ),
+                        )
                     } else {
                         e
                     }
@@ -1996,59 +2171,97 @@ impl BuildCoordinator {
         let root = &wb.graph.packages[&wb.graph.root];
         let (mut c, scope) = check_package_mode(root, &deps, false, self.root_mode)?;
         crate::device_checks::attach_pins(&mut c, &root.dir);
-        if c.ok() {
-            verify_trust(root, &c, &scope)?;
-        }
         Ok((wb, c, scope))
     }
 }
 
-/// A17/F-M5: check `trust.ker` (when present) against the root package.
-/// Ker has no foreign-import syntax yet, so a record cannot be matched to a
-/// C symbol or library; each must name a function of the root package whose
-/// source text still has the reviewed `source_digest`.
-pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -> PkgResult<()> {
-    if !super::input_is_file(&root.dir.join(TRUST_FILE)) {
+/// A17/F-M5: check a package's `trust.ker` (when present). Each record
+/// names a function of the package (bare, or v1.2 qualified
+/// `pkg::module::name`) whose source text still has the reviewed
+/// `source_digest`. v1.2 Wave 3: a wrapper that reaches an `extern "C"`
+/// function must call exactly that one extern directly, with the reviewed C
+/// `symbol` and the package's current `[native]` digest as
+/// `foreign_lib_digest`, keep foreign handles out of its signature
+/// (`E_TRUST_FOREIGN_HANDLE`) and declare its result and row.
+pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) -> PkgResult<()> {
+    if !super::input_is_file(&pkg.dir.join(TRUST_FILE)) {
         return Ok(());
     }
-    let trust = TrustFile::load(&root.dir)?;
+    let trust = TrustFile::load(&pkg.dir)?;
+    let r = &c.resolved;
+    let policy = &r.foreign.policy;
     for (name, rec) in &trust.records {
-        let def = c.resolved.defs.iter().find(|d| d.kind == DefKind::Fn && d.name == *name && scope.modules.contains(&d.module));
-        let Some(def) = def else {
-            return Err(PkgError::at("E_TRUST_UNKNOWN", TRUST_FILE, rec.line, 1, format!("trust.ker records `{}`, which is not a function of package `{}`", name, root.name)));
+        let err = |code: &'static str, msg: String| PkgError::at(code, TRUST_FILE, rec.line, 1, msg);
+        let cands: Vec<DefId> = r
+            .defs
+            .iter()
+            .filter(|d| d.kind == DefKind::Fn && scope.modules.contains(&d.module))
+            .filter(|d| if name.contains("::") { crate::ffi::qualified_in(r, policy, d.id) == *name } else { d.name == *name })
+            .map(|d| d.id)
+            .collect();
+        let def = match cands.as_slice() {
+            [d] => *d,
+            [] => return Err(err("E_TRUST_UNKNOWN", format!("trust.ker records `{}`, which is not a function of package `{}`", name, pkg.name))),
+            _ => return Err(err("E_TRUST_UNKNOWN", format!("trust.ker records `{}`, which names {} functions of package `{}`; write its qualified name (`{}`)", name, cands.len(), pkg.name, crate::ffi::qualified_in(r, policy, cands[0])))),
         };
         // v1.1: `Device` is a non-erasable foreign TCB: a reviewed wrapper
         // cannot vouch for device code as `trusted pure`, whether it runs
         // it or (rc2) returns it in a closure.
-        if crate::device_checks::device_use_or_latent(c, def.id) {
-            return Err(PkgError::at(
+        if c.ok() && crate::device_checks::device_use_or_latent(c, def) {
+            return Err(err(
                 "E_TRUST_DEVICE",
-                TRUST_FILE,
-                rec.line,
-                1,
                 format!("trust.ker records `{}` as `trusted pure`, but it runs device code or returns a function that does: `Device` is a foreign trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
             ));
         }
-        // v1.2: `Foreign` is non-erasable for the same reason.
-        if crate::tools::foreign_use_or_latent(c, def.id) {
-            return Err(PkgError::at(
+        let (direct, all) = crate::ffi::wrapper_externs(r, def);
+        if !all.is_empty() {
+            let shown = |xs: &std::collections::BTreeSet<DefId>| xs.iter().map(|x| format!("`{}`", r.def(*x).qualified)).collect::<Vec<_>>().join(", ");
+            if direct.len() != 1 || all != direct {
+                return Err(err(
+                    "E_TRUST_FOREIGN",
+                    format!("trust.ker can certify `{}` only as the wrapper of exactly one extern it calls directly, but it reaches {}", name, shown(&all)),
+                ));
+            }
+            let ext = *direct.iter().next().unwrap();
+            if c.typed.schemes.get(&def).is_some_and(|sc| crate::ffi::mentions_foreign(r, &sc.ty)) {
+                return Err(err(
+                    "E_TRUST_FOREIGN_HANDLE",
+                    format!("trust.ker cannot certify `{}`: its signature carries a foreign handle, whose C state can change between calls, so the wrapper is not pure", name),
+                ));
+            }
+            if r.fn_decl(def).is_some_and(|f| f.ret.is_none()) {
+                return Err(err("E_TRUST_FOREIGN", format!("the certified wrapper `{}` must declare its result type and effects (`-> T` or `-> T ! {{...}}`)", name)));
+            }
+            let symbol = r.fn_decl(ext).and_then(|f| f.c_symbol()).unwrap_or("").to_string();
+            if symbol != rec.symbol {
+                return Err(err("E_TRUST_SYMBOL_MISMATCH", format!("`{}` was reviewed wrapping `{}`, but it calls `{}` (C symbol `{}`)", name, rec.symbol, r.def(ext).qualified, symbol)));
+            }
+            let ext_pkg = crate::ffi::module_package(r, policy, r.def(ext).module).unwrap_or_default();
+            let lib = policy.native.get(&ext_pkg).cloned().unwrap_or_else(|| "none".into());
+            if lib != rec.foreign_lib_digest {
+                return Err(err(
+                    "E_TRUST_DIGEST_MISMATCH",
+                    format!("the C code behind `{}` (package `{}`) changed since {} reviewed it: its [native] digest is now {} (reviewed {})", name, ext_pkg, rec.reviewer, lib, rec.foreign_lib_digest),
+                ));
+            }
+        } else if c.ok() && crate::tools::foreign_use_or_latent(c, def) {
+            // v1.2: `Foreign` without an extern is non-erasable too.
+            return Err(err(
                 "E_TRUST_FOREIGN",
-                TRUST_FILE,
-                rec.line,
-                1,
                 format!("trust.ker records `{}` as `trusted pure`, but it performs `Foreign` or returns a function that does: foreign code is a trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
             ));
         }
-        let text = &c.sources.get(def.source).text;
-        let src = text.get(def.span.start..def.span.end).unwrap_or("");
-        let digest = digest_of(src.as_bytes());
+        let digest = crate::ffi::wrapper_source_digest(r, &c.sources, def);
         if digest != rec.source_digest {
-            return Err(PkgError::at(
+            return Err(err(
                 "E_TRUST_DIGEST_MISMATCH",
-                TRUST_FILE,
-                rec.line,
-                1,
                 format!("the source of `{}` changed since {} reviewed it: it is now {} (reviewed {})", name, rec.reviewer, digest, rec.source_digest),
+            ));
+        }
+        if !all.is_empty() && c.ok() && crate::tools::latent_foreign(c, def) {
+            return Err(err(
+                "E_TRUST_FOREIGN",
+                format!("trust.ker records `{}` as `trusted pure`, but it returns a function that performs `Foreign`; the certificate covers only the call itself", name),
             ));
         }
     }
@@ -2119,7 +2332,8 @@ fn native_error(e: crate::native::NativeError) -> PkgError {
 /// A `[native]` C step's error keeps its own code (`E_NATIVE_C_COMPILE`,
 /// `E_NATIVE_PKG_CONFIG_FLAG`, ...).
 fn native_c_error(e: crate::native::NativeError) -> PkgError {
-    const KEPT: [&str; 10] = [
+    const KEPT: [&str; 11] = [
+        "E_EXTERN_SIG_MISMATCH",
         "E_NATIVE_C_COMPILE",
         "E_NATIVE_PKG_CONFIG_FLAG",
         "E_NATIVE_PKG_CONFIG",
@@ -2327,6 +2541,19 @@ impl BuildCoordinator {
     /// `--contracts`), refuses typed holes, and every package's file
     /// operations are confined to its `ker.caps` directories.
     pub fn build_native(&mut self, root_dir: &Path, opts: &NativeOptions) -> PkgResult<NativeWorkspaceBuild> {
+        self.build_native_entry(root_dir, opts, None)
+    }
+
+    /// v1.2 Wave 3: build a binary whose entry is the root package's test
+    /// `test` (its identity `(source name, test name)`) instead of `main`.
+    /// `ker test` runs a test that reaches `extern "C"` code this way: the
+    /// reference evaluator cannot call C. The binary traps (non-zero exit)
+    /// when the test fails.
+    pub fn build_native_test(&mut self, root_dir: &Path, opts: &NativeOptions, test: &(String, String)) -> PkgResult<NativeWorkspaceBuild> {
+        self.build_native_entry(root_dir, opts, Some(test))
+    }
+
+    fn build_native_entry(&mut self, root_dir: &Path, opts: &NativeOptions, test: Option<&(String, String)>) -> PkgResult<NativeWorkspaceBuild> {
         let wb = self.build_workspace(root_dir)?;
         // The object profile: compiler, flags, sanitizers, runtime, and the
         // root's `--release` / `--contracts` lowering (Astra rc2 B2).
@@ -2344,14 +2571,6 @@ impl BuildCoordinator {
             let deps = Self::deps_ifaces(&wb.graph, &name, &built);
             objects.push(self.ensure_object(&wb.graph, &name, &deps, &fp_of(&name)?, opts, &profile, lowering, &policy)?);
         }
-        // `[native]` C sources of every package (the root's too), after the
-        // capability check in `build_workspace` granted `NativeFFI`.
-        let mut native_c = Vec::new();
-        for name in wb.graph.order.clone() {
-            if let Some(b) = self.ensure_native_c(&wb.graph.packages[&name], opts, &profile)? {
-                native_c.push(b);
-            }
-        }
         let root_name = wb.graph.root.clone();
         let root = &wb.graph.packages[&root_name];
         let deps = Self::deps_ifaces(&wb.graph, &root_name, &built);
@@ -2360,7 +2579,19 @@ impl BuildCoordinator {
         if !c.ok() {
             return Err(check_failed(&c, &format!("package `{}`", root.name)));
         }
-        verify_trust(root, &c, &scope)?;
+        // `[native]` C sources of every package (the root's too), after the
+        // capability check in `build_workspace` granted `NativeFFI`; v1.2
+        // Wave 3: first each package's externs against its headers.
+        let mut native_c = Vec::new();
+        for name in wb.graph.order.clone() {
+            let (externs, types) = if name == root_name { foreign_parts(&c, &scope) } else { built.get(&name).map(|k| (k.externs.clone(), k.foreign_types.clone())).unwrap_or_default() };
+            let protos = extern_prototypes(&externs, &types);
+            let pkg = wb.graph.packages[&name].clone();
+            if let Some(b) = self.ensure_native_c(&pkg, opts, &profile, &protos)? {
+                native_c.push(b);
+            }
+        }
+        let root = &wb.graph.packages[&root_name];
         if let Some(h) = c.holes().first() {
             let f = c.sources.get(h.source);
             let lc = f.line_col(h.span.start);
@@ -2372,12 +2603,19 @@ impl BuildCoordinator {
                 format!("package `{}` still contains the typed hole `?{}`; a native binary cannot be built until it is filled (`ker check --json` lists candidates)", root_name, h.name),
             ));
         }
-        let binary = if root.dir.join("src/main.ker").is_file() {
+        let binary = if test.is_some() || root.dir.join("src/main.ker").is_file() {
             let mut program = crate::lower::lower_program_with(&c, c.opts.release, c.opts.contracts_verify_proved).map_err(|diags| {
                 let msgs: Vec<String> = diags.iter().map(|d| d.render(&c.sources)).collect();
                 PkgError::new("E_BUILD_LOWER_FAILED", format!("package `{}` failed to lower:\n{}", root_name, msgs.join("\n")))
             })?;
             super::scope::instrument(&mut program, &policy);
+            if let Some(id) = test {
+                let Some(func) = program.tests.iter().find(|t| crate::proptest::test_identity(&program, t.source, &t.name) == *id).map(|t| t.func) else {
+                    return Err(PkgError::new("E_TEST_NOT_FOUND", format!("package `{}` has no test {:?} in {}", root_name, id.1, id.0)));
+                };
+                program.entry = Some(func);
+                program.entry_reads_args = false;
+            }
             let dep_objs: Vec<(ObjectManifest, PathBuf)> = objects.iter().map(|o| (o.manifest.clone(), o.object_path.clone())).collect();
             let cache = self.native_dir(&root_name, &profile);
             self.guard_target_path(&cache)?;
@@ -2420,7 +2658,7 @@ impl BuildCoordinator {
     /// inputs are re-hashed and must still match what resolution recorded
     /// (and `ker.lock` pinned), so a file edited after the capability check
     /// is refused rather than compiled.
-    fn ensure_native_c(&mut self, pkg: &ResolvedPackage, opts: &NativeOptions, profile: &str) -> PkgResult<Option<NativeCBuild>> {
+    fn ensure_native_c(&mut self, pkg: &ResolvedPackage, opts: &NativeOptions, profile: &str, prototypes: &[(String, String)]) -> PkgResult<Option<NativeCBuild>> {
         let Some(spec) = pkg.native_spec() else { return Ok(None) };
         let nd = native_digest(&pkg.dir, spec)?;
         if let Some(want) = &pkg.native_digest {
@@ -2474,6 +2712,19 @@ impl BuildCoordinator {
             pkg_config: pc,
             homebrew: hb,
         };
+        // v1.2 Wave 3: the package's externs against its own headers.
+        if !prototypes.is_empty() {
+            let mut headers = Vec::new();
+            for rel in &host.headers {
+                headers.push(super::hash::resolve_native_path(&pkg.dir, rel, NativePathKind::Header)?);
+            }
+            if headers.is_empty() {
+                return Err(PkgError::new("E_EXTERN_NO_HEADER", format!("package `{}` declares `extern \"C\"` functions but its [native] table lists no `headers` to check them against", pkg.name)));
+            }
+            let mut hin = input.clone();
+            hin.include_dirs.insert(0, pkg.dir.clone());
+            crate::native::link::check_extern_headers(&hin, &headers, prototypes, opts, &out_dir).map_err(native_c_error)?;
+        }
         let objects = compile_native_sources(&input, opts, &out_dir).map_err(native_c_error)?;
         let compiled = objects.iter().filter(|o| o.compiled).count() as u32;
         self.stats.entry(pkg.name.clone()).or_default().native_c_builds += compiled;

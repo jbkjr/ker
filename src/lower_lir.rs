@@ -704,6 +704,7 @@ fn runtime_nominal(sym: &Sym, args: &[Arg]) -> Option<Result<RtObj, T>> {
         "Dir" if args.is_empty() => RtObj::Dir,
         "Tensor" if args.is_empty() => RtObj::Tensor,
         "DevBox" if args.is_empty() => RtObj::DevBox,
+        "Foreign" if args.is_empty() => RtObj::Foreign,
         _ => return None,
     }))
 }
@@ -2681,6 +2682,14 @@ impl<'a> LowerCtx<'a> {
                 ),
                 _ => (vec![], self.val_of_ty(ext.sig.ty), Row::default()),
             };
+            // v1.2 Wave 3: an `extern "C"` thunk borrows its object
+            // arguments (C sees them only for the call).
+            let thunk = sym.2.path.last().is_some_and(|n| crate::ffi::thunk_index(n).is_some());
+            let params = if thunk {
+                params.into_iter().map(|v| if v.mode == Mode::Owned { Val { rep: v.rep, mode: Mode::Borrowed } } else { v }).collect()
+            } else {
+                params
+            };
             let mut sig = Signature::normal(params, ret);
             if row_has_non_diverge(&row) {
                 sig.status = Status::ABORT;
@@ -3403,6 +3412,7 @@ impl<'a> LowerCtx<'a> {
             export_tensor_params: BTreeMap::new(),
             device: Default::default(),
             entry_reads_args: false,
+            ffi: Default::default(),
         }
     }
 }
@@ -4105,6 +4115,17 @@ impl FnBuilder<'_, '_, '_> {
                     arg_vs.push(av);
                 }
                 let sig = self.ctx.sigs[sig_id.index()].clone();
+                // v1.2 Wave 3: an `extern "C"` thunk borrows its object
+                // arguments; the caller keeps (and later drops) them.
+                for (av, want) in arg_vs.iter_mut().zip(&sig.params) {
+                    let have = self.rf.vals[av.index()];
+                    if want.mode == Mode::Borrowed && have.mode == Mode::Owned && have.rep == want.rep {
+                        let bv = self.rf.fresh_val(Val::borrowed(have.rep));
+                        self.rf.borrow_owners.insert(bv, *av);
+                        self.rf.emit(self.cur_b, vec![bv], RawOp::Lir(Op::Borrow(*av)), span);
+                        *av = bv;
+                    }
+                }
                 if sig.status.abort {
                     let ok_v = self.rf.fresh_val(sig.result);
                     let ok_b = self.rf.new_block(vec![ok_v], false);

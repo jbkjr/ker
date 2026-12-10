@@ -17,6 +17,7 @@ pub mod diag;
 pub mod driver;
 pub mod eval;
 pub mod exhaust;
+pub mod ffi;
 pub mod fmt;
 pub mod fmt_spec;
 pub mod fs_atomic;

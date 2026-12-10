@@ -18,6 +18,9 @@ impl<'r> Lowerer<'r> {
             let id = TypeIdx(self.prog.types.len() as u32);
             self.type_map.insert(ti.id, id);
             self.prog.types.push(TypeDef { id, name: ti.name.clone(), params: ti.params.clone(), ctors: vec![] });
+            if let Some(f) = crate::ffi::foreign_ty(r, ti) {
+                self.prog.ffi.foreign_types.insert(id.0, f);
+            }
         }
         for ti in &r.types {
             let Some(&id) = self.type_map.get(&ti.id) else { continue };
@@ -540,6 +543,12 @@ impl<'r> Lowerer<'r> {
             params.push((l, ty));
         }
         let plocals: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
+        if f.ext.is_some() {
+            let body = self.extern_body(&mut cx, d, &params, &ret, f.span);
+            let origin = Some(r.def(d).qualified.clone());
+            self.set_fn(p.fid, name, origin, FnKind::Def, vec![], params, ret, body, &cx, f.span);
+            return;
+        }
         let witnesses: Vec<Ty> = self.t.throw_witnesses.get(&d).map(|ws| ws.iter().map(|t| self.conc(&cx, t)).collect()).unwrap_or_default();
         // v1.0-rc2 (Sol task 03): the errors `main` lets escape end the
         // program with their `Display` text on both back ends. v1.0-final
@@ -576,6 +585,85 @@ impl<'r> Lowerer<'r> {
         if !shown.is_empty() {
             self.entry_wrapper(p.fid, d, shown, ret, span);
         }
+    }
+
+    /// v1.2 Wave 3: the body of `extern "C"` function `d`: allocate each
+    /// `out` buffer, call the extern's thunk (`FfiCall`), map a NULL handle
+    /// to `None`, and pair the result with the filled buffer.
+    fn extern_body(&mut self, cx: &mut FnCx, d: DefId, params: &[(LocalId, IrType)], ret: &IrType, span: Span) -> IrExpr {
+        let source = cx.source;
+        let Some(x) = self.t.externs.get(&d) else {
+            return IrExpr::Trap { message: "internal: extern without a checked signature".into(), source, span };
+        };
+        let idx = match self.prog.ffi.externs.iter().position(|e| e.name == x.name) {
+            Some(i) => i,
+            None => {
+                self.prog.ffi.externs.push(x.clone());
+                self.prog.ffi.externs.len() - 1
+            }
+        };
+        let mut lets: Vec<(LocalId, IrType, IrRhs)> = Vec::new();
+        let (mut args, mut arg_types) = (Vec::new(), Vec::new());
+        let mut buf = None;
+        for ((l, t), p) in params.iter().zip(&x.params) {
+            if matches!(p, crate::ffi::FfiParam::OutBytes) {
+                let b = cx.fresh();
+                lets.push((b, IrType::Bytes, IrRhs::Builtin { op: BuiltinOp::FfiOutAlloc, args: vec![Atom::Local(*l)], arg_types: vec![IrType::Int] }));
+                args.push(Atom::Local(b));
+                arg_types.push(IrType::Bytes);
+                buf = Some(b);
+            } else {
+                args.push(Atom::Local(*l));
+                arg_types.push(t.clone());
+            }
+        }
+        // The Ker-level result `R` (without the buffer).
+        let kret = match (buf, ret) {
+            (Some(_), IrType::Tuple(ts)) if ts.len() == 2 => ts[0].clone(),
+            (Some(_), _) => IrType::Unit,
+            (None, t) => t.clone(),
+        };
+        let opt = matches!(x.ret, crate::ffi::FfiRet::OptHandle(_));
+        let raw_ty = match (&kret, opt) {
+            (IrType::Adt(_, a), true) if a.len() == 1 => a[0].clone(),
+            (t, _) => t.clone(),
+        };
+        let r = cx.fresh();
+        lets.push((r, raw_ty.clone(), IrRhs::Builtin { op: BuiltinOp::FfiCall(idx as u32), args, arg_types }));
+        let mut v = r;
+        if opt {
+            let IrType::Adt(oidx, _) = &kret else { unreachable!() };
+            let ctors = &self.prog.types[oidx.index()].ctors;
+            let tag_of = |n: &str| ctors.iter().find(|c| c.name == n).map(|c| c.tag);
+            let (Some(none), Some(some)) = (tag_of("None"), tag_of("Some")) else {
+                return IrExpr::Trap { message: "internal: Option has no None/Some".into(), source, span };
+            };
+            let z = cx.fresh();
+            lets.push((z, IrType::Bool, IrRhs::Builtin { op: BuiltinOp::FfiIsNull, args: vec![Atom::Local(r)], arg_types: vec![raw_ty.clone()] }));
+            let (o1, o2) = (cx.fresh(), cx.fresh());
+            let mk = |o: LocalId, tag: u32, args: Vec<Atom>| IrExpr::Let { var: o, ty: kret.clone(), rhs: IrRhs::Construct { ty: *oidx, tag, args }, body: Box::new(IrExpr::Atom(Atom::Local(o))) };
+            let sw = IrExpr::Switch {
+                scrut: Atom::Local(z),
+                ty: IrType::Bool,
+                arms: vec![SwitchArm { pat: SwitchPat::Bool(true), bindings: vec![], body: mk(o1, none, vec![]) }],
+                default: Some(Box::new(mk(o2, some, vec![Atom::Local(r)]))),
+            };
+            v = cx.fresh();
+            lets.push((v, kret.clone(), IrRhs::Expr(Box::new(sw))));
+        }
+        let mut body = match buf {
+            Some(b) if matches!(kret, IrType::Unit) => IrExpr::Atom(Atom::Local(b)),
+            Some(b) => {
+                let t = cx.fresh();
+                lets.push((t, ret.clone(), IrRhs::Tuple(vec![Atom::Local(v), Atom::Local(b)])));
+                IrExpr::Atom(Atom::Local(t))
+            }
+            None => IrExpr::Atom(Atom::Local(v)),
+        };
+        for (var, ty, rhs) in lets.into_iter().rev() {
+            body = IrExpr::Let { var, ty, rhs, body: Box::new(body) };
+        }
+        body
     }
 
     /// v1.0-final (Fable FB-1): the program's entry when `main` lets

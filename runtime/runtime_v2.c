@@ -323,6 +323,7 @@ void kt_ctx_free(KtCtx *c) {
     }
     free(c->imm_handles);
     kt_resource_drain(c); bulk_free(c); free(c->slab); c->slab=NULL;
+    if (c->ffi_free_fn) c->ffi_free_fn(c);
     if (c->device_drain_fn) c->device_drain_fn(c);
     host_strv_free(c->host_argv,(size_t)(c->host_argc>0?c->host_argc:0));
     host_strv_free(c->host_env,c->host_env_len);
@@ -594,11 +595,13 @@ static const KtTypeDesc cont_descs[]={
     {sizeof(KtContFrame),_Alignof(KtContFrame),0,KT_SCAN_CONT_FRAME}
 };
 static const KtTypeDesc dev_handle_desc={sizeof(KtDevBox),_Alignof(KtDevBox),0,KT_SCAN_DEV_HANDLE};
+static const KtTypeDesc foreign_desc={sizeof(KtForeign),_Alignof(KtForeign),0,KT_SCAN_FOREIGN};
 static const KtTypeDesc *desc(KtCtx *c,uint32_t id) {
     if (id<KT_D_BUILTIN_COUNT) return &builtin[id];
     if (id==KT_D_CONT) return &cont_descs[0];
     if (id==KT_D_CONT_FRAME) return &cont_descs[1];
     if (id==KT_D_DEV_HANDLE) return &dev_handle_desc;
+    if (id==KT_D_FOREIGN) return &foreign_desc;
     if (!c->image || id>=c->image->ndescs) kt_trap(c,KT_ERR_INVALID,0,"descriptor id");
     return &c->image->descs[id];
 }
@@ -808,6 +811,7 @@ static void scan(KtCtx *c,KtHeader *h,Visit f,void *a) {
     case KT_SCAN_CONT: { KtContFrame *fr=((KtCont *)h)->frames; f(c,fr?&fr->hdr:NULL,a); break; }
     case KT_SCAN_CONT_FRAME: { KtContFrame *fr=((KtContFrame *)h)->next; f(c,fr?&fr->hdr:NULL,a); break; }
     case KT_SCAN_DEV_HANDLE: break;
+    case KT_SCAN_FOREIGN: break;
     default: kt_trap(c,KT_ERR_INVALID,0,"scanner");
     }
 }
@@ -833,6 +837,9 @@ static void destroy(KtCtx *c,Block *work) {
             db->drop_fn=NULL; db->payload=NULL;
             if (drop_fn && pl) drop_fn(c,pl);
         }
+        /* A live foreign handle's C drop function runs exactly once: the
+         * table entry is removed (and its trap resource disarmed) first. */
+        if (h->desc_id==KT_D_FOREIGN && c->ffi_release_fn) c->ffi_release_fn(c,h);
         scan(c,h,drop_visit,&work);
         /* Inline data is freed with its header; outline data detaches & drops its atomic ref;
          * other external data belongs to its owner. */
@@ -855,7 +862,7 @@ int kt_header_mark_shared(KtCtx *c,KtHeader *h) {
     while (w) {
         Block *b=w; w=b->link;
         KtHeader *x=(KtHeader *)((unsigned char *)b+64);
-        if (x->desc_id==KT_D_CONT || x->desc_id==KT_D_CONT_FRAME || x->desc_id==KT_D_DEV_HANDLE) ok=0;
+        if (x->desc_id==KT_D_CONT || x->desc_id==KT_D_CONT_FRAME || x->desc_id==KT_D_DEV_HANDLE || x->desc_id==KT_D_FOREIGN) ok=0;
         scan(c,x,shared_visit,&w);
     }
     /* Publication itself must be a release; this orders the rc flips before
@@ -890,6 +897,12 @@ void kt_free_token(KtCtx *c,KtHeader *h) {
 }
 KtCons *kt_cons(KtCtx *c,KtHeader *tail,int64_t head) {
     KtCons *p=(KtCons *)kt_alloc(c,KT_D_CONS,0); p->tail=tail; p->head=head; return p;
+}
+KtForeign *kt_foreign_box_new(KtCtx *c,uint32_t type_tag) {
+    if (!type_tag) kt_trap(c,KT_ERR_INVALID,0,"foreign type tag");
+    KtForeign *f=(KtForeign *)cell(c,sizeof(KtForeign),KT_D_FOREIGN,0);
+    f->id=0; f->type_tag=type_tag; f->reserved=0;
+    return f;
 }
 KtDevBox *kt_dev_box_new(KtCtx *c,void *payload,KtDevDropFn drop_fn,int64_t sess_id) {
     KtDevBox *db=(KtDevBox *)cell(c,sizeof(KtDevBox),KT_D_DEV_HANDLE,0);
@@ -2770,6 +2783,14 @@ KtStorage *kt_str_new(KtCtx *c, const char *s_utf8, size_t byte_len) {
 
 KtStorage *kt_bytes_new(KtCtx *c, const uint8_t *data, size_t len) {
     return kt_storage_new(c, KT_DTYPE_BYTES, data, len);
+}
+KtStorage *kt_bytes_new_zeroed(KtCtx *c, size_t len) {
+    KtStorage *s=(KtStorage *)cell(c,sum(c,sizeof *s,len),KT_D_STORAGE,0);
+    s->lease=NULL; s->bytes=s->capacity=len; s->epoch=0;
+    atomic_store_explicit(&s->borrows,0,memory_order_relaxed);
+    s->dtype=KT_DTYPE_BYTES; s->flags=KT_STORAGE_INLINE; s->data=(unsigned char *)s+sizeof *s;
+    if (len) memset(s->data,0,len);
+    return s;
 }
 
 KtStorage *kt_bytes_from_i64_array(KtCtx *c, const KtStorage *a) {

@@ -14,6 +14,7 @@ use crate::types::*;
 mod device;
 mod effects;
 mod expr;
+mod ffi;
 mod handle;
 mod holes;
 mod solve;
@@ -94,6 +95,9 @@ pub struct Typed {
     pub with_info: HashMap<NodeId, (Ty, Ty)>,
     /// Final effect row of each function definition.
     pub fn_rows: HashMap<DefId, Ty>,
+    /// v1.2: the C ABI of each `extern "C"` function (only those whose
+    /// signature crosses the ABI; the others have an `E_EXTERN_TYPE`).
+    pub externs: HashMap<DefId, crate::ffi::ExternSig>,
     pub holes: Vec<HoleGoal>,
     pub div_reasons: HashMap<DefId, String>,
     pub ctor_schemes: Vec<Scheme>,
@@ -890,6 +894,10 @@ impl<'r> Infer<'r> {
         match di.kind {
             DefKind::Fn => {
                 let f = r.fn_decl(d).unwrap();
+                if f.ext.is_some() {
+                    self.prepare_extern(d, f);
+                    return;
+                }
                 let rigid = f.fully_annotated();
                 let mode = if rigid { Mode::Rigid } else { Mode::Flex };
                 let mut scope = HashMap::new();
@@ -1081,9 +1089,16 @@ impl<'r> Infer<'r> {
         match di.kind {
             DefKind::Fn | DefKind::ImplMethod => {
                 let f = r.fn_decl(d).unwrap();
+                if f.ext.is_some() {
+                    return;
+                }
                 let Some(sig) = self.sigs.get(&d).cloned() else { return };
+                // v1.2: a verified `trusted pure` wrapper's body may perform
+                // the `Foreign` its certificate erases from its row.
+                let trusted = r.foreign.trusted.contains_key(&d);
+                let body_row = if trusted { Ty::RowExt(ffi::FOREIGN.into(), vec![], Box::new(sig.row.clone())) } else { sig.row.clone() };
                 if f.row.is_some() {
-                    self.boundary_row = Some(sig.row.clone());
+                    self.boundary_row = Some(body_row.clone());
                 }
                 self.tvs = sig.scope.clone();
                 self.givens = self.with_supers(sig.givens.clone());
@@ -1102,7 +1117,7 @@ impl<'r> Infer<'r> {
                 for (tr, t, span) in &sig.wanted_bounds {
                     self.wanted.push(Wanted { tr: *tr, ty: t.clone(), span: *span, source: self.source, origin: Origin::Bound });
                 }
-                self.ambient = sig.row.clone();
+                self.ambient = body_row;
                 self.ctx.push(EffCtx::Fn {
                     name: f.name.clone(),
                     ret_end: f.ret.as_ref().map(|t| t.span().end),
@@ -1145,7 +1160,10 @@ impl<'r> Infer<'r> {
                     // v1.2: and read the command line and the environment
                     // (`Args`, `Env`); a plain `test` or `prop` stays
                     // hermetic (`cli::with_args`, `env::with_vars`).
-                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats", "Sync", "Args", "Env"].iter().map(|l| (l.to_string(), vec![])));
+                    // v1.2 Wave 3: and call `extern "C"` code (`Foreign`):
+                    // `ker test` then builds and runs it natively. A plain
+                    // `test` reaches C only through `trusted pure` wrappers.
+                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats", "Sync", "Args", "Env", "Foreign"].iter().map(|l| (l.to_string(), vec![])));
                 }
                 self.ambient = Ty::row(labels, Ty::RowEmpty);
                 self.ctx.push(EffCtx::Test(t.name.clone()));

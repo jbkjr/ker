@@ -308,6 +308,7 @@ impl<'r> Lowerer<'r> {
                 exports: vec![],
                 device: Default::default(),
                 entry_reads_args: crate::tools::main_effects(c).iter().any(|l| l == "Args"),
+                ffi: Default::default(),
             },
             type_map: HashMap::new(),
             adt_insts: Default::default(),

@@ -207,10 +207,20 @@ pub fn check(front: Frontend) -> Checked {
 
 /// Run every analysis for a build profile.
 pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
+    check_with_foreign(front, opts, &crate::ffi::ForeignPolicy::default())
+}
+
+/// [`check_with`] under a v1.2 `extern "C"` policy: which packages may
+/// declare externs (those with a `[native]` table), their native digests,
+/// and the `trust.ker` records to bind. With the default policy (a single
+/// file, or a package without `[native]`) every extern is
+/// `E_EXTERN_NO_NATIVE`.
+pub fn check_with_foreign(front: Frontend, opts: CheckOptions, policy: &crate::ffi::ForeignPolicy) -> Checked {
     let Frontend { sources, modules, diagnostics: mut diags, entry } = front;
     infer::register_sources(&sources);
     let mut resolved = resolve::resolve_with(modules, opts.release);
     diags.append(&mut resolved.diagnostics);
+    diags.extend(crate::ffi::prepare(&mut resolved, policy, &sources));
     let mut div = totality::analyze(&resolved);
     let mut typed = infer::infer_program(&resolved, &div);
     // Trait dispatch is a call of the impl method the types select (review
@@ -227,6 +237,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     diags.extend(crate::tco::check_program(&resolved));
     diags.extend(crate::tensor_attrs::check_program(&resolved, &typed));
     diags.append(&mut typed.diagnostics);
+    diags.extend(crate::ffi::check_program(&resolved, &typed));
     let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
     let dev = crate::device_checks::check_with(&resolved, &typed, Path::new(&sources.get(entry).name), opts.shared_exports);

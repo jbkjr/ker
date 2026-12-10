@@ -298,6 +298,7 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError
         lir.device = program.device.clone();
     }
     lir.entry_reads_args = program.entry_reads_args;
+    lir.ffi = program.ffi.clone();
     if opts.shared {
         for &fid in &program.exports {
             if let (Some(Some(sym)), Some(func)) = (lowered.fn_syms.get(fid.index()), program.functions.get(fid.index())) {

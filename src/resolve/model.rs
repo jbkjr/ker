@@ -126,6 +126,10 @@ pub struct TypeInfo {
     pub builtin: Option<BuiltinType>,
     /// Trait names written in `derive(...)` (last path segment).
     pub derives: Vec<String>,
+    /// v1.2: a foreign handle type (`type T drop f` in `extern "C"`): the
+    /// C drop function. It has no constructors and no structural traits,
+    /// and is neither `Send` nor `Data`.
+    pub foreign: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -562,6 +566,9 @@ pub struct Resolved {
     pub ty_array: TypeId,
     pub div_effect: EffectId,
     pub std_module: usize,
+    /// v1.2: the `extern "C"` facts of this check (placement policy and
+    /// verified `trust.ker` certificates; see [`crate::ffi::prepare`]).
+    pub foreign: crate::ffi::ForeignResolved,
 }
 
 impl Resolved {

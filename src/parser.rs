@@ -97,6 +97,9 @@ struct Parser<'a> {
     /// v0.8: parsing the argument of `Fin[...]`, where an integer literal is
     /// an index-set size.
     in_fin: bool,
+    /// v1.2: the items after the first of an `extern "C" { ... }` block,
+    /// which `module` appends after the item it was handed.
+    pending_items: Vec<Item>,
 }
 
 fn is_item_start(t: &Tok, next: &Tok) -> bool {
@@ -115,6 +118,7 @@ fn is_item_start(t: &Tok, next: &Tok) -> bool {
                 | Kw::Use
                 | Kw::Pub
                 | Kw::Opaque
+                | Kw::Extern
         ) | Tok::At
     ) || matches!((t, next), (Tok::Lower(w), Tok::Upper(_)) if w == "row")
         || matches!((t, next), (Tok::Lower(w), Tok::Str(_)) if w == "prop")
@@ -129,7 +133,7 @@ fn starts_expr(t: &Tok) -> bool {
 
 impl<'a> Parser<'a> {
     fn new(toks: &'a [Token], source: SourceId, diags: Vec<Diagnostic>, next_id: &'a mut u32, src: &'a str) -> Parser<'a> {
-        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false, in_fin: false }
+        Parser { toks, pos: 0, source, diags, next_id, src, depth: 0, no_struct: false, placeholders: Vec::new(), nl: false, in_fin: false, pending_items: Vec::new() }
     }
 
     fn id(&mut self) -> NodeId {
@@ -506,10 +510,12 @@ impl<'a> Parser<'a> {
             match self.item() {
                 Ok(it) => {
                     items.push(it);
+                    items.append(&mut self.pending_items);
                     self.report_placeholders();
                 }
                 Err(()) => {
                     self.placeholders.clear();
+                    self.pending_items.clear();
                     if self.diags.len() == before {
                         let span = self.span();
                         self.diags.push(Diagnostic::error("E_PARSE", self.source, span, "I could not parse this declaration."));
@@ -571,6 +577,18 @@ impl<'a> Parser<'a> {
         let attrs = self.attrs()?;
         let vis = self.visibility()?;
         let is_total = self.eat_total_fn();
+        if self.at_kw(Kw::Extern) {
+            if let Some(a) = attrs.first() {
+                return self.error(a.span, format!("`{}` goes on a Ker function, not on an `extern \"C\"` block.", a.to_text()));
+            }
+            if let Some(t) = is_total {
+                return self.error(t, "An `extern \"C\"` block cannot be `total`; certify a wrapper in trust.ker instead.");
+            }
+            let mut items = self.extern_block(start, vis)?;
+            let first = items.remove(0);
+            self.pending_items = items;
+            return Ok(first);
+        }
         if self.eat_kw(Kw::Use) {
             if let Some(a) = attrs.first() {
                 return self.error(a.span, "Attributes like `@fbip` go on functions, not on `use`.");
@@ -990,7 +1008,7 @@ impl<'a> Parser<'a> {
             }
         }
         let (derives, invariants) = self.derives_and_invariants()?;
-        Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants })
+        Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants, ext: None })
     }
 
     /// `enum Name[a] { A(Int), B { x: Int }, C }`: the same declaration as
@@ -1012,7 +1030,7 @@ impl<'a> Parser<'a> {
             return self.error(close, "An enum needs at least one constructor, like `enum Color { Red, Green }`.");
         }
         let (derives, invariants) = self.derives_and_invariants()?;
-        Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants })
+        Ok(TypeDecl { vis, opaque, name, name_span, params, variants, derives, invariants, ext: None })
     }
 
     /// One constructor of a `type` or `enum` declaration.
@@ -1346,7 +1364,7 @@ impl<'a> Parser<'a> {
                 let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
                 let default = self.default_value(defaults, "parameters of `fn` declarations and trait or effect operations (not anonymous functions, laws or tests)")?;
                 let id = self.id();
-                params.push(Param { id, name, ty, span: Span::new(sp.start, self.prev_end()), pat: None, default });
+                params.push(Param { id, name, ty, span: Span::new(sp.start, self.prev_end()), pat: None, default, out: false });
             } else {
                 // An irrefutable destructuring parameter: `Dual(a, da): Dual`.
                 let start = self.span().start;
@@ -1366,7 +1384,7 @@ impl<'a> Parser<'a> {
                 }
                 let id = self.id();
                 let name = format!("${}", params.len());
-                params.push(Param { id, name, ty, span: Span::new(start, self.prev_end()), pat: Some(pat), default: None });
+                params.push(Param { id, name, ty, span: Span::new(start, self.prev_end()), pat: Some(pat), default: None, out: false });
             }
             if !self.eat(&Tok::Comma) {
                 break;
@@ -1374,6 +1392,174 @@ impl<'a> Parser<'a> {
         }
         self.expect(&Tok::RParen, "to close the parameters")?;
         Ok(params)
+    }
+
+    /// v1.2: `[pub] extern "C" { type T drop free_fn  fn f(x: Int) -> Int ... }`,
+    /// flattened into its declarations (each records the block).
+    fn extern_block(&mut self, start: usize, vis: Visibility) -> PResult<Vec<Item>> {
+        self.bump();
+        let abi_span = self.span();
+        let abi = match self.peek().clone() {
+            Tok::Str(s) => {
+                self.bump();
+                s
+            }
+            _ => return self.error(abi_span, "`extern` needs its ABI string, as in `extern \"C\" { ... }`."),
+        };
+        self.expect(&Tok::LBrace, "to open the `extern` block")?;
+        let saved_nl = std::mem::replace(&mut self.nl, false);
+        let r = self.extern_items(vis);
+        self.nl = saved_nl;
+        let mut items = r?;
+        let span = Span::new(start, self.prev_end());
+        if items.is_empty() {
+            return self.error(span, "An `extern \"C\"` block declares at least one `type` or `fn`.");
+        }
+        let block = ExternBlock { abi, abi_span, vis, span };
+        for it in &mut items {
+            match &mut it.kind {
+                ItemKind::Fn(f) => {
+                    if let Some(x) = f.ext.as_mut() {
+                        x.block = block.clone();
+                    }
+                }
+                ItemKind::Type(t) => {
+                    if let Some(x) = t.ext.as_mut() {
+                        x.block = block.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(items)
+    }
+
+    fn extern_items(&mut self, block_vis: Visibility) -> PResult<Vec<Item>> {
+        let placeholder = ExternBlock { abi: String::new(), abi_span: Span::new(0, 0), vis: block_vis, span: Span::new(0, 0) };
+        let mut items = Vec::new();
+        loop {
+            if self.eat(&Tok::RBrace) {
+                return Ok(items);
+            }
+            if self.at(&Tok::Eof) {
+                let span = self.span();
+                return self.error(span, "This `extern` block is not closed with `}`.");
+            }
+            let istart = self.span().start;
+            let ivis = self.visibility()?;
+            let vis = if block_vis == Visibility::Private { ivis } else { block_vis };
+            match self.peek().clone() {
+                Tok::Kw(Kw::Type) => {
+                    self.bump();
+                    let (name, name_span) = self.expect_upper("for the foreign handle type's name")?;
+                    // Parsed so the checker can say why a handle cannot be
+                    // generic (`E_EXTERN_TYPE`).
+                    let params = self.type_params()?;
+                    if !self.at_word("drop") {
+                        let span = self.span();
+                        return self.error(span, "A foreign handle type names the C function that releases it: `type Tls drop tls_free`.");
+                    }
+                    self.bump();
+                    let drop_span = self.span();
+                    let drop = match self.peek().clone() {
+                        Tok::Lower(w) | Tok::Upper(w) => {
+                            self.bump();
+                            w
+                        }
+                        _ => return self.error(drop_span, "Expected the C function that releases the handle after `drop`."),
+                    };
+                    let ext = ExternType { block: placeholder.clone(), drop, drop_span };
+                    let decl = TypeDecl { vis, opaque: false, name, name_span, params, variants: Vec::new(), derives: Vec::new(), invariants: Vec::new(), ext: Some(ext) };
+                    items.push(Item { kind: ItemKind::Type(decl), span: Span::new(istart, self.prev_end()) });
+                }
+                Tok::Kw(Kw::Fn) => {
+                    self.bump();
+                    let f = self.extern_fn(vis, istart, placeholder.clone())?;
+                    items.push(Item { kind: ItemKind::Fn(f), span: Span::new(istart, self.prev_end()) });
+                }
+                _ => {
+                    let span = self.span();
+                    return self.error(span, "An `extern \"C\"` block holds `type Name drop free_fn` and `fn name(params) -> T` declarations.");
+                }
+            }
+            if !self.eat(&Tok::Semi) {
+                self.eat(&Tok::Comma);
+            }
+        }
+    }
+
+    /// `fn name([out] p: T, ...) [-> R] [= "c_symbol"] [! Foreign]` (no body).
+    fn extern_fn(&mut self, vis: Visibility, start: usize, block: ExternBlock) -> PResult<FnDecl> {
+        let (name, name_span) = self.expect_lower("for the foreign function's name")?;
+        self.expect(&Tok::LParen, "after the function name")?;
+        let mut params = Vec::new();
+        while !self.at(&Tok::RParen) {
+            let pstart = self.span().start;
+            let out = self.at_word("out") && matches!(self.peek_at(1), Tok::Lower(_));
+            if out {
+                self.bump();
+            }
+            let (pname, _) = self.expect_lower("for a parameter name")?;
+            if !self.eat(&Tok::Colon) {
+                let span = self.span();
+                return self.error(span, "Every parameter of an `extern \"C\"` function needs a type (`x: Int`).");
+            }
+            let ty = self.ty()?;
+            let id = self.id();
+            params.push(Param { id, name: pname, ty: Some(ty), span: Span::new(pstart, self.prev_end()), pat: None, default: None, out });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen, "to close the parameters")?;
+        let mut ret = None;
+        let mut row = None;
+        let mut alias = None;
+        if self.eat(&Tok::Arrow) {
+            ret = Some(self.ty_no_arrow_row()?);
+        }
+        let parse_alias = |p: &mut Self, alias: &mut Option<(String, Span)>| -> PResult<()> {
+            if alias.is_none() && p.eat(&Tok::Eq) {
+                let sp = p.span();
+                match p.peek().clone() {
+                    Tok::Str(s) => {
+                        p.bump();
+                        *alias = Some((s, sp));
+                    }
+                    _ => return p.error(sp, "`=` after a foreign function's signature names its C symbol: `= \"c_name\"`."),
+                }
+            }
+            Ok(())
+        };
+        parse_alias(self, &mut alias)?;
+        if self.eat(&Tok::Bang) {
+            row = Some(self.row()?);
+        }
+        parse_alias(self, &mut alias)?;
+        let end = self.prev_end();
+        if ret.is_none() {
+            ret = Some(TypeExpr::Named { path: Path::simple("Unit", Span::new(end, end)), args: Vec::new(), span: Span::new(end, end) });
+        }
+        let id = self.id();
+        let body = Block { stmts: Vec::new(), tail: None, span: Span::new(end, end) };
+        Ok(FnDecl {
+            vis,
+            attrs: Vec::new(),
+            is_total: false,
+            total_kw: None,
+            expr_body: false,
+            id,
+            name,
+            name_span,
+            params,
+            ret,
+            row,
+            bounds: Vec::new(),
+            contracts: Vec::new(),
+            body,
+            span: Span::new(start, end),
+            ext: Some(Box::new(ExternFn { block, alias })),
+        })
     }
 
     fn fn_decl(&mut self, vis: Visibility, attrs: Vec<Attr>, total_kw: Option<Span>, start: usize) -> PResult<FnDecl> {
@@ -1445,7 +1631,7 @@ impl<'a> Parser<'a> {
             self.block()?
         };
         let id = self.id();
-        Ok(FnDecl { vis, attrs, is_total, total_kw, expr_body, id, name, name_span, params, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()) })
+        Ok(FnDecl { vis, attrs, is_total, total_kw, expr_body, id, name, name_span, params, ret, row, bounds, contracts, body, span: Span::new(start, self.prev_end()), ext: None })
     }
 
     // -----------------------------------------------------------------------

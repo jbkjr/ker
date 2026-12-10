@@ -6,7 +6,7 @@
 //! a `ker.toml`, or when it has no path argument and the current directory
 //! has one. Single-file behaviour is unchanged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -262,6 +262,15 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 let _ = writeln!(err, "{} error(s); nothing was run.", c.errors().count());
                 return 1;
             }
+            // v1.2 Wave 3: a `main` that reaches an `extern "C"` function
+            // runs natively; the evaluator (`--eval`, traces) cannot call C.
+            if let Some(x) = crate::ffi::main_reaches_extern(&c.resolved) {
+                if opts.has("--eval") || opts.value("--record").is_some() || opts.value("--replay").is_some() {
+                    let _ = writeln!(err, "error[{}", crate::ffi::eval_foreign_message(&c.resolved, x).replacen(": ", "]: ", 1));
+                    return 2;
+                }
+                return native_package(cmd, opts, root, &mut coord, out, err);
+            }
             let policy = match crate::pkg::scope::ScopePolicy::for_graph(&wb.graph) {
                 Ok(p) => p,
                 Err(e) => return pkg_fail(opts, &tool, root, &e, out, err),
@@ -281,7 +290,7 @@ pub(super) fn package_command(cmd: &str, opts: &Opts, root: &Path, out: &mut dyn
                 }
             }
         }
-        "test" => package_test(opts, root, &wb, &c, &scope, out, err),
+        "test" => package_test(opts, root, &mut coord, &wb, &c, &scope, out, err),
         _ => super::usage(err),
     }
 }
@@ -700,11 +709,80 @@ fn test_behaviour_hash(engine: &mut HashEngine, c: &Checked, test: crate::resolv
     format!("sha256:{}", crate::sha256::sha256_hex(text.as_bytes()))
 }
 
+/// v1.2 Wave 3: build and run one test natively (it reaches `extern "C"`
+/// code, which the evaluator cannot call). The binary's output goes to
+/// `err`, as an evaluator `itest`'s does; a trap or any other non-zero exit
+/// fails the test.
+fn run_native_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, t: &crate::core_ir::TestDef, ident: &(String, String), err: &mut dyn Write) -> crate::eval::TestOutcome {
+    let fail_as = |category: crate::eval::TrapCategory, code: &str, message: String| crate::eval::TestOutcome {
+        kind: crate::eval::TestKind::Test,
+        name: t.name.clone(),
+        passed: false,
+        source: t.source,
+        span: t.span,
+        samples_run: 0,
+        error: Some(crate::eval::EvalError { category, code: code.to_string(), message, source: Some(t.source), span: Some(t.span), is_unhandled_throw: false }),
+        counterexample: None,
+        law: None,
+        law_status: None,
+    };
+    let fail = |code: &str, message: String| fail_as(crate::eval::TrapCategory::Internal, code, message);
+    let dir = match RunDir::create("test") {
+        Ok(d) => d,
+        Err(e) => return fail("E_IO", format!("cannot create a temporary directory: {e}")),
+    };
+    let numerical = crate::pkg::manifest::load_manifest(root).map(|m| m.numerical).unwrap_or_default();
+    let nopts = NativeOptions { output: dir.path.join("test"), sanitize: opts.has("--asan"), numerical, ..NativeOptions::default() };
+    let nb = match coord.build_native_test(root, &nopts, ident) {
+        Ok(nb) => nb,
+        Err(e) => return fail(e.code, format!("building the native test failed: {}", e.message)),
+    };
+    let Some(bin) = nb.binary else { return fail("E_NATIVE_BUILD", "the native test produced no binary".into()) };
+    let output = match std::process::Command::new(&bin.binary_path).output() {
+        Ok(o) => o,
+        Err(e) => return fail("E_IO", format!("cannot run the native test: {e}")),
+    };
+    let _ = err.write_all(&output.stdout);
+    let _ = err.write_all(&output.stderr);
+    if output.status.success() {
+        return crate::eval::TestOutcome { passed: true, error: None, ..fail("", String::new()) };
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let why = match output.status.code() {
+        Some(c) => format!("exit status {c}"),
+        None => "killed by a signal".to_string(),
+    };
+    let message = if last.is_empty() { format!("the native test failed ({why})") } else { format!("{last} ({why})") };
+    fail_as(native_trap_category(&last), "E_NATIVE_TEST_FAILED", message)
+}
+
+/// The report category of a native trap message (`bounds: array index`,
+/// `contract assert: ...`); any other failure stays `internal`.
+fn native_trap_category(msg: &str) -> crate::eval::TrapCategory {
+    use crate::core_ir::ContractKind as K;
+    use crate::eval::TrapCategory as T;
+    match msg.split(':').next().unwrap_or("").trim() {
+        "arithmetic" => T::Arithmetic,
+        "bounds" => T::Bounds,
+        "conversion" => T::Conversion,
+        "key" => T::Key,
+        "panic" => T::Panic,
+        "contract requires" => T::Contract(K::Requires),
+        "contract ensures" => T::Contract(K::Ensures),
+        "contract assert" => T::Contract(K::Assert),
+        "contract decreases" => T::Contract(K::Decreases),
+        "contract invariant" => T::Contract(K::Invariant),
+        _ => T::Internal,
+    }
+}
+
 /// `ker test` on a package: its tests and properties under `src/**` and
 /// `tests/**`, each identified by `(module source, name)` (A3), with passing
 /// hermetic results cached (section 2.3). `itest`s run on the real host
 /// under the root's `ker.caps` and are never cached or skipped (A14).
-fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn package_test(opts: &Opts, root: &Path, coord: &mut BuildCoordinator, wb: &WorkspaceBuild, c: &Checked, scope: &PackageScope, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let json = opts.has("--json");
     if !c.ok() {
         if json {
@@ -740,6 +818,27 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
     };
     crate::pkg::scope::instrument(&mut p, &policy);
     let live = crate::eval::itest_ids(c, &p);
+    // v1.2 Wave 3: a test that reaches `extern "C"` code runs natively (the
+    // evaluator cannot call C), with the packages' C code it reaches.
+    let foreign = &c.resolved.foreign.policy;
+    let native_tests: BTreeMap<(String, String), Vec<String>> = c
+        .resolved
+        .defs
+        .iter()
+        .filter(|d| !d.is_std && d.kind == DefKind::Test && scope.modules.contains(&d.module))
+        .filter_map(|d| {
+            let reached = crate::ffi::reachable_externs(&c.resolved, &[d.id]);
+            if reached.is_empty() {
+                return None;
+            }
+            let libs: BTreeSet<String> = reached
+                .iter()
+                .filter_map(|x| crate::ffi::module_package(&c.resolved, foreign, c.resolved.def(*x).module))
+                .map(|pkg| format!("{}={}", pkg, foreign.native.get(&pkg).map(String::as_str).unwrap_or("none")))
+                .collect();
+            Some(((c.sources.get(d.source).name.clone(), d.name.clone()), libs.into_iter().collect()))
+        })
+        .collect();
     let contract_mode = if c.opts.contracts_verify_proved { "verify-proved" } else { "default" };
     let profile = if c.opts.release { "release" } else { "debug" };
     // The package's tests and properties by identity, with their cache key.
@@ -755,16 +854,22 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
         // the deterministic oracle keys on the accelerator ABI and digests.
         let (accel_key, live_device) = crate::device_checks::test_device_key(&c.resolved, id, &c.device_pins);
         let is_itest = (kind == DefKind::Test && live.contains(&ident)) || live_device;
+        // v1.2 Wave 3: a native test (it reaches `extern "C"`) keys on the C
+        // code it links (each package's [native] digest) and the backend.
+        let native = native_tests.get(&ident);
+        let backend = if native.is_some() { "native" } else { "eval" };
+        let mut foreign_lib_digests = accel_key;
+        foreign_lib_digests.extend(native.into_iter().flatten().cloned());
         let key = HermeticTestKey {
             semantic_dep_hash: test_behaviour_hash(&mut engine, c, id),
             compiler_build_id: crate::pkg::compiler_build_id().to_string(),
-            runtime_abi_hash: format!("eval:{}:{}", crate::pkg::TOOL_VERSION, crate::pkg::compiler_build_id()),
+            runtime_abi_hash: format!("{}:{}:{}", backend, crate::pkg::TOOL_VERSION, crate::pkg::compiler_build_id()),
             target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
-            backend: "eval".to_string(),
+            backend: backend.to_string(),
             profile_opt_level: profile.to_string(),
-            cc_id_and_flags_incl_sanitizers: "none".to_string(),
+            cc_id_and_flags_incl_sanitizers: if native.is_some() && opts.has("--asan") { "asan".to_string() } else { "none".to_string() },
             contract_mode: contract_mode.to_string(),
-            foreign_lib_digests: accel_key,
+            foreign_lib_digests,
             fixture_digests: Vec::new(),
             seed,
             samples,
@@ -822,8 +927,9 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
         exact,
         file: Some(root.display().to_string()),
         prop_param_names: crate::eval::prop_param_names(c),
-        skip_ids: hits.iter().map(|(n, _)| n.clone()).collect(),
-        live_ids: live.clone(),
+        // Native tests run below, not on the evaluator.
+        skip_ids: hits.iter().map(|(n, _)| n.clone()).chain(native_tests.keys().cloned()).collect(),
+        live_ids: live.iter().filter(|id| !native_tests.contains_key(*id)).cloned().collect(),
         guarded_laws: crate::eval::guarded_laws(c),
         // Fable rc2 High: only the root package's own tests, properties
         // and `itest`s (`src/**`, `tests/**`) run. A dependency's tests run
@@ -832,7 +938,16 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
         source_prefixes: vec![format!("pkg:{}/", scope.name)],
         ..crate::eval::TestOptions::default()
     };
-    let report = crate::eval::run_tests(&p, &topts);
+    let mut report = crate::eval::run_tests(&p, &topts);
+    if report.setup_error.is_none() {
+        for ident in native_tests.keys() {
+            let Some(t) = p.tests.iter().find(|t| crate::eval::test_identity(&p, t.source, &t.name) == *ident) else { continue };
+            if !selected(&ident.1) || hits.iter().any(|(h, _)| h == ident) || !topts.covers_source(&p, t.source) {
+                continue;
+            }
+            report.outcomes.push(run_native_test(opts, root, coord, t, ident, err));
+        }
+    }
     let mut stored = 0usize;
     let mut itest_ran = 0usize;
     for o in &report.outcomes {

@@ -768,6 +768,7 @@ pub(super) fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (Some("prim"), "device_compile") => DeviceCompile,
         (Some("prim"), "device_run") => DeviceRun,
         (Some("prim"), "device_take_dev") => DeviceTakeDev,
+        (Some("ffi"), "close") => FfiClose,
         (Some("str"), "split") => StrSplit,
         (Some("str"), "join") => StrJoin,
         (Some("prim"), "parse_int") => ParseInt,

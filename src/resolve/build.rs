@@ -255,7 +255,11 @@ fn collect_type(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item, 
         ItemKind::Struct(st) => st.derives.iter().map(|p| p.name.clone()).collect(),
         _ => vec![],
     };
-    r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None, derives });
+    let foreign = match &item.kind {
+        ItemKind::Type(t) => t.ext.as_ref().map(|x| x.drop.clone()),
+        _ => None,
+    };
+    r.types.push(TypeInfo { id: tid, def: Some(d), name: name.clone(), params, param_kinds, is_struct, ctors, opaque, module: m, builtin: None, derives, foreign });
     cx.dup(diags, own.types.contains_key(&name), &name, name_span);
     own.types.insert(name.clone(), TypeRef::Type(tid));
     if let Some(i) = sub_home {

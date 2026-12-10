@@ -93,6 +93,15 @@ struct KtCtx {
      * environment set, every variable reads as unset. */
     int host_argc; char **host_argv;
     char **host_env; size_t host_env_len; int host_env_isolated;
+    /* v1.2 Wave 3 (appended): the context's foreign-handle table
+     * (rt_ffi.c), malloc-owned outside the KtSlab. The hooks are set when
+     * the first handle is bound, so runtime_v2.o links without rt_ffi.o:
+     * ffi_release_fn runs when a KT_D_FOREIGN box's count reaches zero and
+     * ffi_free_fn frees the table in kt_ctx_free (after the resource
+     * drain has released every live handle). */
+    void *ffi_table;
+    void (*ffi_release_fn)(KtCtx *, KtHeader *);
+    void (*ffi_free_fn)(KtCtx *);
 };
 /* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
  * e.g. a parallel map's workers. A borrowed storage is never updated in
@@ -121,7 +130,7 @@ _Static_assert(sizeof(KtCons)==32 && sizeof(KtValue)==16, "value ABI");
 enum { KT_UNIT, KT_INT, KT_FLOAT, KT_REF };
 enum { KT_SCAN_FIXED, KT_SCAN_STORAGE, KT_SCAN_DICT, KT_SCAN_PAGE,
        KT_SCAN_SORTED, KT_SCAN_NODE, KT_SCAN_SHAPE, KT_SCAN_LEASE, KT_SCAN_TENSOR, KT_SCAN_ORD,
-       KT_SCAN_CONT, KT_SCAN_CONT_FRAME, KT_SCAN_DEV_HANDLE };
+       KT_SCAN_CONT, KT_SCAN_CONT_FRAME, KT_SCAN_DEV_HANDLE, KT_SCAN_FOREIGN };
 enum { KT_D_CONS, KT_D_STORAGE, KT_D_DICT, KT_D_PAGE, KT_D_SORTED,
        KT_D_NODE, KT_D_SHAPE, KT_D_LEASE, KT_D_TENSOR, KT_D_ORD, KT_D_BUILTIN_COUNT };
 enum {
@@ -430,6 +439,22 @@ typedef struct KtDevBox {
     int64_t sess_id;     /* owning session index in emitted wrapper */
 } KtDevBox;
 KtDevBox *kt_dev_box_new(KtCtx *c, void *payload, KtDevDropFn drop_fn, int64_t sess_id);
+/* v1.2 Wave 3: a foreign handle (`type T drop f` in `extern "C"`). Ker code
+ * never sees the C pointer: the box holds an unguessable 63-bit id into the
+ * owning context's handle table (rt_ffi.h), which maps it to the pointer,
+ * the type tag and the C drop function. The box is reference counted,
+ * never shared across threads (kt_header_mark_shared refuses it) and never
+ * reused for another layout; id 0 is the null handle (`None`). */
+#define KT_D_FOREIGN UINT32_C(0xFFFFFF03)
+typedef struct KtForeign {
+    KtHeader h;          /* rc-managed; desc_id KT_D_FOREIGN */
+    uint64_t id;         /* 0: null; else a key of the context's table */
+    uint32_t type_tag;   /* the Ker type's tag (never 0) */
+    uint32_t reserved;
+} KtForeign;
+KtForeign *kt_foreign_box_new(KtCtx *c, uint32_t type_tag);
+/* A zero-filled Bytes value of `len` bytes (the `out` buffer of an extern). */
+KtStorage *kt_bytes_new_zeroed(KtCtx *c, size_t len);
 /* resume_fn borrows the frame; it consumes v and returns an owned value. ev
  * is the live evidence the frame's function was (re)entered with: a frame
  * never keeps a pointer to a stack KtEvFrame, it rebuilds its own frames on
@@ -793,8 +818,10 @@ static inline int kt_header_is_shared(const KtHeader *h) {
  * part of a partly shared graph is walked; a flat F64/I64/String/Bytes
  * storage costs O(1) (no per-element walk). Returns 1 when the graph may
  * cross threads, 0 when it holds a continuation or continuation frame (bound
- * to its context's prompt stack, with opaque payloads): such a graph must
- * stay on its thread (it is still marked as far as the walk reached).
+ * to its context's prompt stack, with opaque payloads), a device handle or a
+ * foreign handle (KT_D_FOREIGN, bound to its context's handle table): such a
+ * graph must stay on its thread (it is still marked as far as the walk
+ * reached).
  * kt_mark_shared is the original void form of the same walk. */
 int kt_header_mark_shared(KtCtx *, KtHeader *);
 int kt_value_mark_shared(KtCtx *, KtValue);

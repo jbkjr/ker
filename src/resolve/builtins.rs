@@ -148,6 +148,8 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("device_kernel", Some("prim"), "(a, String) -> Int", &[], "Internal: the evaluator's handle on a compiled kernel's function (0 natively)."),
     ("device_compile", Some("prim"), "(Int, String, Int) -> Int", &[], "Internal: compile a baked kernel spec on a session (status)."),
     ("device_run", Some("prim"), "(Int, Int, Array[a]) -> Int", &[], "Internal: run a compiled kernel on input device tensors (status); a uniquely referenced input is handed to the run."),
+    // v1.2 Wave 3: foreign handles (`type T drop f` in `extern \"C\"`).
+    ("close", Some("ffi"), "(a) -> Unit ! {Foreign}", &[], "ffi::close(h): run the foreign handle's C drop function now; a second close and the handle's later drop do nothing, and any other use of it traps."),
 ];
 
 /// v1.1: the `std::device` operations the checker types itself.
@@ -157,7 +159,7 @@ pub fn is_device_op(module: Option<&str>, name: &str) -> bool {
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix", "device", "bytes", "env"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix", "device", "bytes", "env", "ffi"];
 
 /// Prelude types (with their constructors) that live in a `std` sub-module
 /// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.
@@ -237,7 +239,7 @@ pub(super) fn register_prelude(r: &mut Resolved) -> ModScope {
             _ => vec!["k".to_string(), "v".to_string()],
         };
         let param_kinds = vec![Kind::Type; params.len()];
-        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, param_kinds, is_struct: false, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt), derives: vec![] });
+        r.types.push(TypeInfo { id, def: None, name: name.to_string(), params, param_kinds, is_struct: false, ctors: vec![], opaque: false, module: r.std_module, builtin: Some(bt), derives: vec![], foreign: None });
         prelude.types.insert(name.to_string(), TypeRef::Type(id));
         match bt {
             BuiltinType::Int => r.ty_int = id,

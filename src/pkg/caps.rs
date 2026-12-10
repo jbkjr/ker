@@ -741,12 +741,16 @@ pub struct TrustRecord {
     pub source_digest: String,
     pub reviewer: String,
     pub note: String,
+    /// v1.2: optional `thread_safe = true`: the reviewer also vouches that
+    /// the C code may run on several threads at once (`par_map`,
+    /// `isolate::run`, `task::spawn`). Pure is not thread-safe.
+    pub thread_safe: bool,
     pub line: usize,
 }
 
 impl PartialEq for TrustRecord {
     fn eq(&self, o: &TrustRecord) -> bool {
-        (&self.wrapper, &self.symbol, &self.foreign_lib_digest, &self.source_digest, &self.reviewer, &self.note) == (&o.wrapper, &o.symbol, &o.foreign_lib_digest, &o.source_digest, &o.reviewer, &o.note)
+        (&self.wrapper, &self.symbol, &self.foreign_lib_digest, &self.source_digest, &self.reviewer, &self.note, self.thread_safe) == (&o.wrapper, &o.symbol, &o.foreign_lib_digest, &o.source_digest, &o.reviewer, &o.note, o.thread_safe)
     }
 }
 
@@ -760,6 +764,11 @@ const TRUST_FIELDS: [&str; 5] = ["symbol", "foreign_lib_digest", "source_digest"
 fn is_ident(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_ascii_lowercase() || c == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A wrapper name: `name`, or v1.2 qualified `pkg::module::name`.
+fn is_wrapper_name(s: &str) -> bool {
+    !s.is_empty() && s.split("::").all(is_ident)
 }
 
 /// Parse `trust.ker`.
@@ -779,7 +788,7 @@ pub fn parse_trust(text: &str) -> PkgResult<TrustFile> {
             None => {
                 let words: Vec<&str> = line.split_whitespace().collect();
                 match words.as_slice() {
-                    ["trusted", "pure", name, "{"] if is_ident(name) => {
+                    ["trusted", "pure", name, "{"] if is_wrapper_name(name) => {
                         if records.contains_key(*name) {
                             return Err(err("E_TRUST_DUPLICATE", line_no, col, format!("wrapper `{}` is audited twice", name)));
                         }
@@ -813,6 +822,7 @@ pub fn parse_trust(text: &str) -> PkgResult<TrustFile> {
                         source_digest: fields["source_digest"].clone(),
                         reviewer: fields["reviewer"].clone(),
                         note: fields["note"].clone(),
+                        thread_safe: fields.get("thread_safe").is_some_and(|v| v == "true"),
                         line: *start,
                     };
                     records.insert(name.clone(), rec);
@@ -823,14 +833,16 @@ pub fn parse_trust(text: &str) -> PkgResult<TrustFile> {
                     return Err(err("E_TRUST_SYNTAX", line_no, col, "expected `field = \"value\"` or `}`".into()));
                 };
                 let k = k.trim();
-                if !TRUST_FIELDS.contains(&k) {
+                if !TRUST_FIELDS.contains(&k) && k != "thread_safe" {
                     return Err(err("E_TRUST_SYNTAX", line_no, col, format!("unknown field `{}`", k)));
                 }
                 // Reuse the TOML string grammar for the value.
                 let doc = parse_toml(TRUST_FILE, &format!("v = {}\n", v.trim())).map_err(|e| err("E_TRUST_SYNTAX", line_no, col, e.message))?;
-                let value = match &doc.sections[""].entries["v"].val {
-                    TomlVal::Str(s) => s.clone(),
-                    other => return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`{}` must be a string, found {}", k, other.type_name()))),
+                let value = match (&doc.sections[""].entries["v"].val, k) {
+                    (TomlVal::Bool(b), "thread_safe") => b.to_string(),
+                    (other, "thread_safe") => return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`thread_safe` must be true or false, found {}", other.type_name()))),
+                    (TomlVal::Str(s), _) => s.clone(),
+                    (other, _) => return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`{}` must be a string, found {}", k, other.type_name()))),
                 };
                 if fields.insert(k.to_string(), value).is_some() {
                     return Err(err("E_TRUST_SYNTAX", line_no, col, format!("`{}` given twice", k)));
@@ -859,6 +871,9 @@ impl TrustFile {
             s.push_str(&format!("  source_digest = {}\n", toml_quote(&r.source_digest)));
             s.push_str(&format!("  reviewer = {}\n", toml_quote(&r.reviewer)));
             s.push_str(&format!("  note = {}\n", toml_quote(&r.note)));
+            if r.thread_safe {
+                s.push_str("  thread_safe = true\n");
+            }
             s.push_str("}\n");
         }
         s
