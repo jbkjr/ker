@@ -376,6 +376,10 @@ impl<'r> Infer<'r> {
                 let rest = Ty::row(rest, at.clone());
                 if self.s.unify(&ct, &rest).is_err() {
                     missing.push(self.show_row(&ct));
+                } else if let Ty::Var(cv) = ct {
+                    if self.s.is_bound(cv) {
+                        self.callsite_rows.insert(cv);
+                    }
                 }
             }
             _ => {
@@ -720,41 +724,67 @@ impl<'r> Infer<'r> {
     /// it was checked (an outer `var`, an outer closure's parameter), an
     /// argument an enclosing handler saw, or an outer binder.
     pub(super) fn tensor_skolems_escape(&mut self, sks: &[Ty], ret: &Ty, n0: u32, trail_mark: usize) -> bool {
-        let mut escapes = false;
-        self.s.zonk(ret).walk(&mut |x| escapes |= sks.contains(x));
+        self.skolems_escape(sks, ret, n0, trail_mark, false)
+    }
+
+    /// [`Infer::tensor_skolems_escape`]; with `callsite`, the ambient labels
+    /// a call copied into an older function value's open row
+    /// (`callsite_rows`) don't count, everywhere but the ambient row
+    /// itself (the device scope check, FB-1).
+    pub(super) fn skolems_escape(&mut self, sks: &[Ty], ret: &Ty, n0: u32, trail_mark: usize, callsite: bool) -> bool {
+        let mut escapes = self.mentions_skolems(ret, sks, callsite);
         if !escapes {
             self.s.zonk(&self.ambient).walk(&mut |x| escapes |= sks.contains(x));
         }
         if !escapes {
             let older: Vec<u32> = self.s.trail_since(trail_mark).iter().copied().filter(|u| *u < n0).collect();
-            for u in older {
-                self.s.zonk(&Ty::Var(u)).walk(&mut |x| escapes |= sks.contains(x));
-                if escapes {
-                    break;
-                }
-            }
+            escapes = older.into_iter().any(|u| self.mentions_skolems(&Ty::Var(u), sks, callsite));
         }
         if !escapes {
-            for oh in &self.open_handlers {
-                for (args, _) in &oh.seen {
-                    for a in args {
-                        self.s.zonk(a).walk(&mut |x| escapes |= sks.contains(x));
-                    }
-                }
-            }
+            escapes = self.open_handlers.iter().any(|oh| oh.seen.iter().any(|(args, _)| args.iter().any(|a| self.mentions_skolems(a, sks, callsite))));
         }
         if !escapes {
             let outer: Vec<NodeId> = self.scope.iter().map(|(id, _)| *id).collect();
-            for id in outer {
-                for t in [self.out.binder_types.get(&id).cloned(), self.out.pat_types.get(&id).cloned()].into_iter().flatten() {
-                    self.s.zonk(&t).walk(&mut |x| escapes |= sks.contains(x));
-                }
-                if escapes {
-                    break;
-                }
-            }
+            escapes = outer.into_iter().any(|id| [self.out.binder_types.get(&id), self.out.pat_types.get(&id)].into_iter().flatten().any(|t| self.mentions_skolems(t, sks, callsite)));
         }
         escapes
+    }
+
+    /// Whether `t` mentions one of the skolems `sks` (after substitution).
+    /// With `callsite`, a variable in `callsite_rows` contributes only its
+    /// row's tail: its labels are an ambient row a call subsumed it into.
+    pub(super) fn mentions_skolems(&self, t: &Ty, sks: &[Ty], callsite: bool) -> bool {
+        if !callsite {
+            let mut found = false;
+            self.s.zonk(t).walk(&mut |x| found |= sks.contains(x));
+            return found;
+        }
+        self.mentions_skolems_past_calls(t, sks, &mut HashSet::new())
+    }
+
+    fn mentions_skolems_past_calls(&self, t: &Ty, sks: &[Ty], seen: &mut HashSet<u32>) -> bool {
+        match t {
+            Ty::Var(v) => {
+                // A variable already walked mentioned none (or the walk
+                // would have stopped).
+                if !seen.insert(*v) {
+                    return false;
+                }
+                let Some(mut b) = self.s.binding(*v) else { return false };
+                if self.callsite_rows.contains(v) {
+                    while let Ty::RowExt(_, _, rest) = b {
+                        b = rest;
+                    }
+                }
+                self.mentions_skolems_past_calls(b, sks, seen)
+            }
+            Ty::Rigid(_) => sks.contains(t),
+            Ty::Con(_, a) | Ty::Tuple(a) => a.iter().any(|x| self.mentions_skolems_past_calls(x, sks, seen)),
+            Ty::Fn(p, r, e) => p.iter().any(|x| self.mentions_skolems_past_calls(x, sks, seen)) || self.mentions_skolems_past_calls(r, sks, seen) || self.mentions_skolems_past_calls(e, sks, seen),
+            Ty::Record(r) => self.mentions_skolems_past_calls(r, sks, seen),
+            Ty::RowExt(_, a, r) => a.iter().any(|x| self.mentions_skolems_past_calls(x, sks, seen)) || self.mentions_skolems_past_calls(r, sks, seen),
+            Ty::Gen(_) | Ty::RowEmpty | Ty::Error => false,
+        }
     }
 
     /// v0.8 `tensor::sized(xs, fn(x) { ... })` / `tensor::refine_shape(...)`

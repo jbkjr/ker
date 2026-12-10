@@ -201,6 +201,6 @@ Indexing a tensor with a value of its own index set cannot go out of range, so i
 
 - **Types.** GADTs, type families, rank-N types and higher-kinded abstraction express invariants Ker cannot.
 - **Laziness when you want it.** Some algorithms (dynamic programming over lazy arrays, infinite structures shared between consumers) are simpler lazily.
-- **Runtime and ecosystem.** GHC's optimizer and fusion, green threads with STM, and Hackage. Ker 1.0 has no software transactional memory, no hosted package registry and no GPU runtime of its own.
+- **Runtime and ecosystem.** GHC's optimizer and fusion, green threads with STM, and Hackage. Ker has no software transactional memory and no hosted package registry. Its GPU support is opt-in: since v1.1, `std::device` runs `@kernel` tensor functions on accelerator plugins (Apple Silicon Metal, OpenXLA PJRT) pinned by SHA-256 in `ker.caps`, inside scoped device sessions.
 
 What Ker offers in return: effects without transformer stacks, cleanup that cannot run twice, value semantics with in-place updates and predictable memory, laws that run, equality that is an equivalence for every built-in and derived instance, and a capability manifest (`ker audit`) for every program.

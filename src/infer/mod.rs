@@ -523,6 +523,13 @@ pub struct Infer<'r> {
     /// callee) of each effect label its body performs, so a missing effect
     /// is blamed on that call rather than on `device::open`.
     pub(super) device_sites: Vec<HashMap<String, (Span, String)>>,
+    /// v1.1-final (FB-1): effect-row variables bound by call-site row
+    /// subsumption, the open tail of a called function value absorbing
+    /// the rest of the ambient row (`weaken`). Their labels are the
+    /// caller's, not effects the value performs, so the device escape
+    /// check doesn't count them (calling an outer closure inside a
+    /// `device::open` scope doesn't make it a device closure).
+    pub(super) callsite_rows: HashSet<u32>,
     /// Set for exactly one `use_effects_at`: the sites to blame instead.
     pub(super) effect_blame: Option<HashMap<String, (Span, String)>>,
     pub(super) collectors: Vec<Collector>,
@@ -633,6 +640,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         tail_goals: Vec::new(),
         open_handlers: Vec::new(),
         device_sites: Vec::new(),
+        callsite_rows: HashSet::new(),
         effect_blame: None,
         collectors: Vec::new(),
         handled: Vec::new(),

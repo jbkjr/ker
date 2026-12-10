@@ -1466,7 +1466,8 @@ impl TensorVal {
     }
 
     /// Numerically stable softmax along `axis`: `exp(x - max) / sum`, with the
-    /// sum in strict order.
+    /// sum under the locked pairwise rule (`f64`, rounded once; see
+    /// `Ring`), as every backend's StableHLO `reduce` computes it.
     pub fn softmax(&self, axis: usize) -> TResult<Self> {
         self.floats("softmax")?;
         let Some(m) = self.reduce_max_opt(axis)? else {
@@ -1475,13 +1476,14 @@ impl TensorVal {
         let mut keep = self.shape.clone();
         keep[axis] = 1;
         let e = self.sub(&m.reshape(&keep)?)?.exp()?;
-        let s = e.sum_axes(&[axis], SumMode::Strict)?.reshape(&keep)?;
+        let s = e.sum_axes(&[axis], SumMode::Pairwise)?.reshape(&keep)?;
         e.div(&s)
     }
 
     /// Layer normalization over the last axis:
     /// `(x - mean) / sqrt(var + eps) * gamma + beta` with the biased variance,
-    /// strict sums, and optional `gamma`/`beta` of shape `[D]`.
+    /// sums under the locked pairwise rule (as in [`softmax`](Self::softmax)),
+    /// and optional `gamma`/`beta` of shape `[D]`.
     pub fn layernorm(&self, eps: f64, gamma: Option<&TensorVal>, beta: Option<&TensorVal>) -> TResult<Self> {
         self.floats("layernorm")?;
         let r = self.rank();
@@ -1492,9 +1494,9 @@ impl TensorVal {
         let mut keep = self.shape.clone();
         keep[r - 1] = 1;
         let dn = TensorVal::scalar(self.dtype, d as f64)?;
-        let mu = self.sum_axes(&[r - 1], SumMode::Strict)?.reshape(&keep)?.div(&dn)?;
+        let mu = self.sum_axes(&[r - 1], SumMode::Pairwise)?.reshape(&keep)?.div(&dn)?;
         let xc = self.sub(&mu)?;
-        let var = xc.mul(&xc)?.sum_axes(&[r - 1], SumMode::Strict)?.reshape(&keep)?.div(&dn)?;
+        let var = xc.mul(&xc)?.sum_axes(&[r - 1], SumMode::Pairwise)?.reshape(&keep)?.div(&dn)?;
         let den = var.add(&TensorVal::scalar(self.dtype, eps)?)?.sqrt()?;
         let mut y = xc.div(&den)?;
         for (p, what) in [(gamma, "gamma"), (beta, "beta")] {
@@ -1642,7 +1644,10 @@ impl TensorVal {
 
     /// `self` plus `updates` added at `indices` along `axis` (the adjoint of
     /// [`gather`](Self::gather)). Updates are applied in row-major order of
-    /// `updates`, so duplicate indices accumulate deterministically.
+    /// `updates`, so duplicate indices accumulate deterministically. Under
+    /// the locked accumulation rule (see `Ring`), a float destination
+    /// cell accumulates its value and every update into it in `f64` and
+    /// rounds to the dtype once, after the last update.
     pub fn scatter_add(&self, indices: &TensorVal, updates: &TensorVal, axis: usize) -> TResult<Self> {
         self.same_dtype(updates, "scatter_add")?;
         let ix = Self::index_list(indices)?;
@@ -1658,13 +1663,17 @@ impl TensorVal {
         let inner: usize = self.shape[axis + 1..].iter().product();
         let mut acc = self.nums("scatter_add")?;
         let upd = updates.nums("scatter_add")?;
+        let mut touched = vec![false; if matches!(acc, Nums::F(_)) { self.numel() } else { 0 }];
         let mut u = 0;
         for o in 0..outer {
             for &i in ix {
                 let base = (o * dim + i as usize) * inner;
                 for k in 0..inner {
                     match (&mut acc, &upd) {
-                        (Nums::F(a), Nums::F(b)) => a[base + k] = self.dtype.round(a[base + k] + b[u]),
+                        (Nums::F(a), Nums::F(b)) => {
+                            a[base + k] += b[u];
+                            touched[base + k] = true;
+                        }
                         (Nums::I(a), Nums::I(b)) => {
                             a[base + k] = self.dtype.checked_add_int(a[base + k], b[u]).ok_or_else(|| TensorError::Overflow("scatter_add".into()))?
                         }
@@ -1672,6 +1681,11 @@ impl TensorVal {
                     }
                     u += 1;
                 }
+            }
+        }
+        if let Nums::F(a) = &mut acc {
+            for (x, _) in a.iter_mut().zip(&touched).filter(|(_, t)| **t) {
+                *x = self.dtype.round(*x);
             }
         }
         Self::from_nums(self.dtype, self.shape.clone(), acc, "scatter_add")
@@ -2217,6 +2231,34 @@ mod tests {
         let up = f64t(&[3], &[1e16, 1.0, -1e16]);
         assert_eq!(base.scatter_add(&ix, &up, 0).unwrap().to_f64_vec(), vec![0.0]);
         assert!(base.scatter_add(&TensorVal::from_i64(&[1], vec![1]).unwrap(), &f64t(&[1], &[1.0]), 0).is_err());
+    }
+
+    /// v1.1-final H3: duplicate-index updates of a half-precision cell
+    /// accumulate in `f64` from the cell's value and round once. Rounding
+    /// to BF16 after each of 1,024 updates of 0.0718 stalls well short of
+    /// the exact 73.5.
+    #[test]
+    fn scatter_add_half_precision_accumulates_in_f64_and_rounds_once() {
+        let step = 147.0 / 2048.0; // 0.07177734375, exact in BF16 and F16
+        let n = 1024;
+        for dt in [DType::BF16, DType::F16] {
+            let base = TensorVal::from_f64_as(dt, &[2, 1], vec![0.0, 1.0]).unwrap();
+            let ix = TensorVal::from_i64(&[n + 1], (0..=n as i64).map(|i| if i == n as i64 { 1 } else { 0 }).collect()).unwrap();
+            let up = TensorVal::from_f64_as(dt, &[n + 1, 1], vec![step; n + 1]).unwrap();
+            let s = base.scatter_add(&ix, &up, 0).unwrap();
+            assert_eq!(s.dtype(), dt);
+            assert_eq!(s.to_f64_vec(), vec![73.5, dt.round(1.0 + step)], "{dt}");
+            let mut stepwise = 0.0;
+            for _ in 0..n {
+                stepwise = dt.round(stepwise + step);
+            }
+            assert_ne!(stepwise, 73.5, "{dt}: per-step rounding must differ for this test to bite");
+        }
+        // A cell no update reaches keeps its value bit for bit.
+        let base = TensorVal::from_f64_as(DType::BF16, &[2], vec![-0.0, 3.0]).unwrap();
+        let s = base.scatter_add(&TensorVal::from_i64(&[1], vec![1]).unwrap(), &TensorVal::from_f64_as(DType::BF16, &[1], vec![0.5]).unwrap(), 0).unwrap();
+        assert_eq!(s.to_f64_vec()[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(s.to_f64_vec()[1], 3.5);
     }
 
     #[test]

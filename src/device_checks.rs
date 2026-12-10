@@ -12,7 +12,7 @@
 //! - `W_DEVICE_NO_DONATE` (`ker check --perf`): a device tensor replaced by
 //!   a call's result without being donated to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::ast::{AttrKind, Block, Expr, ExprKind, ItemKind, NodeId, PlaceSeg, Stmt};
@@ -164,16 +164,26 @@ pub fn pins_at(r: &Resolved, root: &Path) -> (Vec<DevicePin>, Vec<Diagnostic>) {
             Ok(mut p) => pins.append(&mut p),
             Err(errs) => {
                 for (code, msg) in errs {
-                    let hint = match code {
-                        "E_DEVICE_PLUGIN_UNPINNED" => "Pin the device's plugin and manifest by SHA-256 in ker.caps, or open \"reference\" (the CPU oracle, which needs no pin).",
-                        _ => "Re-pin the device in ker.caps (`digest = \"sha256:...\"` must match the file's SHA-256).",
-                    };
-                    diags.push(Diagnostic::error(code, *source, *span, format!("Device \"{name}\" cannot be opened: {msg}.")).with_hint(hint));
+                    diags.push(Diagnostic::error(code, *source, *span, format!("Device \"{name}\" cannot be opened: {msg}.")).with_hint(pin_hint(code)));
                 }
             }
         }
     }
     (pins, diags)
+}
+
+/// The repair hint for a pin failure, per error code.
+fn pin_hint(code: &str) -> &'static str {
+    match code {
+        "E_DEVICE_PLUGIN_UNPINNED" => "Pin the device's plugin and manifest by SHA-256 in ker.caps, or open \"reference\" (the CPU oracle, which needs no pin).",
+        "E_DEVICE_PLUGIN_DIGEST_MISMATCH" => "The plugin (or provider) file is not the one pinned. If the new file is trusted, re-pin it: `digest` (or `provider_digest`) in ker.caps must be \"sha256:\" plus its SHA-256.",
+        "E_DEVICE_MANIFEST_DIGEST_MISMATCH" => "The manifest is not the one pinned. If the new manifest is trusted, re-pin it: `manifest_digest` in ker.caps must be \"sha256:\" plus its SHA-256.",
+        "E_DEVICE_PLUGIN_MISSING" => "Check the `plugin`, `manifest` and `provider` paths in ker.caps: they are relative to the directory holding ker.caps, and the files must exist and be readable.",
+        "E_DEVICE_MANIFEST_INVALID" => "Fix the plugin's manifest: an `[accel]` table that lists its `dtypes` and the `target` it serves (then re-pin its `manifest_digest`), or pin the manifest that ships with the plugin.",
+        "E_DEVICE_TARGET_MISMATCH" => "Set the pin's `target` in ker.caps to the target the verified manifest declares, or pin the plugin built for the target you mean.",
+        "E_CAPS_SYNTAX" => "Fix ker.caps so it parses (the message names the problem); pinned paths are relative to the directory holding ker.caps and may not contain `..`.",
+        _ => "Fix the device's `[device.<name>]` section in ker.caps.",
+    }
 }
 
 /// Load the pins of a package-mode check from the workspace root's
@@ -471,24 +481,45 @@ impl Donations<'_> {
 /// never the unverified `ker.caps` target string) stays cacheable, its key
 /// extended with `accel_abi_version=1` and each such device's digests; a
 /// test that touches a live device (`true`) is an `itest`, never cached.
+/// A trait method use is followed conservatively (v1.1-final H5): to every
+/// impl's methods of that trait and to the trait's default bodies.
 pub fn test_device_key(r: &Resolved, d: DefId, pins: &[DevicePin]) -> (Vec<String>, bool) {
-    let mut reach = r.graph.transitive(d);
-    reach.insert(d);
+    let g = r.graph_with_dispatch();
+    let mut reach: BTreeSet<DefId> = BTreeSet::new();
+    let mut work = vec![d];
+    while let Some(x) = work.pop() {
+        if !reach.insert(x) {
+            continue;
+        }
+        work.extend(g.deps(x).iter().copied());
+        // A trait method use depends on the trait's definition only (its
+        // default bodies' calls are that definition's edges); dispatch may
+        // run any impl of it.
+        if let Some(t) = r.def(x).trait_id.filter(|_| r.def(x).kind == DefKind::Trait) {
+            for im in r.impls.iter().filter(|im| im.trait_id == Some(t)) {
+                work.extend(im.methods.iter().map(|(_, m)| *m));
+            }
+        }
+    }
     let mut names: BTreeMap<String, ()> = BTreeMap::new();
+    let mut on = |e: &Expr| {
+        if let ExprKind::Call(f, args) = &e.kind {
+            if device_builtin(r, f) == Some("open") {
+                if let Some(Expr { kind: ExprKind::Str(n), .. }) = args.first() {
+                    names.insert(n.clone(), ());
+                }
+            }
+        }
+    };
     for x in reach {
         if r.def(x).is_std {
             continue;
         }
-        let Some(body) = def_body(r, x) else { continue };
-        visit_block(body, &mut |e| {
-            if let ExprKind::Call(f, args) = &e.kind {
-                if device_builtin(r, f) == Some("open") {
-                    if let Some(Expr { kind: ExprKind::Str(n), .. }) = args.first() {
-                        names.insert(n.clone(), ());
-                    }
-                }
-            }
-        });
+        if let Some(body) = def_body(r, x) {
+            visit_block(body, &mut on);
+        } else if let (DefKind::Trait, ItemKind::Trait(t)) = (r.def(x).kind, &r.item(x).kind) {
+            t.methods.iter().filter_map(|m| m.default_body.as_ref()).for_each(|b| visit_block(b, &mut on));
+        }
     }
     if names.is_empty() {
         return (Vec::new(), false);
@@ -520,9 +551,10 @@ pub fn is_device_tensor(r: &Resolved, t: &Ty) -> bool {
 }
 
 /// `W_DEVICE_NO_DONATE` sites: `x = f(.., x, ..)` (or `let x = f(.., x,
-/// ..)`) where `x` is a device tensor passed without `device::donate`, so
-/// the device keeps the old buffer alive while the call writes the new
-/// one. Returns (source, span of the argument, name).
+/// ..)`) where `x` is a device tensor passed without `device::donate`. A
+/// run still reuses the buffer when the box is unique at run time; the
+/// advisory asks for the statically checked last-use marker. Returns
+/// (source, span of the argument, name).
 pub fn no_donate_sites(r: &Resolved, t: &Typed) -> Vec<(SourceId, Span, String)> {
     let mut out = Vec::new();
     for (_, source, body) in user_bodies(r) {
