@@ -212,7 +212,7 @@ Ker does not replace NumPy, PyTorch or JAX. It runs tensors on the CPU, and the 
 - **Ecosystem.** Ker has a standard library (JSON, CSV, regular expressions, big integers, time, processes, TCP, command-line parsing) and a package manager, but no hosted package registry: dependencies come from local paths, local mirrors or vendored git checkouts. There is nothing like PyPI.
 - **Exploration.** `ker repl` keeps declarations across inputs and `ker run` starts instantly on the evaluator, but there is no notebook integration, and `ker run` checks the whole program before running any of it.
 - **Dynamic tricks.** There is no `eval`, no monkey-patching, no `getattr` by string and no metaclasses. That is deliberate: each would make a function's behaviour depend on something outside its signature.
-- **GPUs.** Python reaches GPUs through PyTorch and JAX today. Ker 0.8 exports kernels to StableHLO and shares tensors over DLPack, but does not run on a GPU itself.
+- **GPUs.** Python reaches GPUs through PyTorch and JAX today. Ker 1.0 exports kernels to StableHLO and shares tensors over DLPack, but does not run on a GPU itself.
 
 ---
 

@@ -1,6 +1,6 @@
 # Cookbook
 
-Five end-to-end recipes. Each `ker` block is a complete program that CI checks, formats, tests, and runs on both the reference evaluator and the native backend (under AddressSanitizer), requiring identical output and no leaked memory. Shell, TOML, Python and output blocks show commands and their real output from Ker 0.8.
+Five end-to-end recipes. Each `ker` block is a complete program that CI checks, formats, tests, and runs on both the reference evaluator and the native backend (under AddressSanitizer), requiring identical output and no leaked memory. Shell, TOML, Python and output blocks show commands and their real output from Ker 1.0.
 
 | Recipe | You will use |
 |---|---|
@@ -127,8 +127,8 @@ error: E_CLI_UNKNOWN: unknown option `--frobnicate`
 Notes:
 
 - `with_temp_dir` is a prelude handler that answers `ReadFS` and `WriteFS` from an in-memory directory. `run` cannot tell the difference, because it only ever asked the questions in its signature. The same function runs against the real disk when you call it directly from a `main` that declares `ReadFS`.
-- **Boundary: command-line arguments.** Ker 0.8 has no host operation that reads the process's own arguments. `std::cli::parse` takes an `Array[String]`, so a parser can be tested exactly as above, but a standalone executable cannot yet receive its `argv`. A program embedded through `ker build --shared` can be passed them by its host.
-- **Boundary: no derived JSON codecs.** Ker 0.8 has no `derive(Encode, Decode)`; the derivable traits are `Eq`, `Ord`, `Show`, `Display`, `Arbitrary` and (for index sets) `Ix`. Decoding is written with the `std::json` combinators shown here, which report a JSON-Pointer-style path (`settings/min_qty`) on failure. `json::only_fields` rejects unknown fields, and `json::decode_checked` runs an invariant on the decoded value so decoding cannot build a value its constructor would refuse. `json::format` writes a `Json` value back out.
+- **Boundary: command-line arguments.** Ker 1.0 has no host operation that reads the process's own arguments. `std::cli::parse` takes an `Array[String]`, so a parser can be tested exactly as above, but a standalone executable cannot yet receive its `argv`. A program embedded through `ker build --shared` can be passed them by its host.
+- **Boundary: no derived JSON codecs.** Ker 1.0 has no `derive(Encode, Decode)`; the derivable traits are `Eq`, `Ord`, `Show`, `Display`, `Arbitrary` and (for index sets) `Ix`. Decoding is written with the `std::json` combinators shown here, which report a JSON-Pointer-style path (`settings/min_qty`) on failure. `json::only_fields` rejects unknown fields, and `json::decode_checked` runs an invariant on the decoded value so decoding cannot build a value its constructor would refuse. `json::format` writes a `Json` value back out.
 - `std::csv` also parses incrementally (`csv::new_parser`, `csv::feed`, `csv::finish`) with memory bounded by the longest record.
 
 ---
@@ -378,7 +378,7 @@ Boundaries worth knowing:
 
 ## Recipe 5: Tensors, gradients and the Python bridge
 
-Ker 0.8 has CPU tensors as pure values, compile-time automatic differentiation, export of pure tensor kernels to StableHLO (the input format of the XLA and IREE accelerator compilers), and a copy-by-default DLPack bridge to NumPy, PyTorch and JAX. It does **not** run tensors on a GPU itself; that is planned as separately versioned plug-ins after 1.0. Today, the GPU path is: export a `@kernel` to StableHLO and compile it with XLA or IREE, or hand tensors to PyTorch or JAX through DLPack.
+Ker 1.0 has CPU tensors as pure values, compile-time automatic differentiation, export of pure tensor kernels to StableHLO (the input format of the XLA and IREE accelerator compilers), and a copy-by-default DLPack bridge to NumPy, PyTorch and JAX. It does **not** run tensors on a GPU itself; that is planned as separately versioned plug-ins after 1.0. Today, the GPU path is: export a `@kernel` to StableHLO and compile it with XLA or IREE, or hand tensors to PyTorch or JAX through DLPack.
 
 ### Shapes are types
 

@@ -151,7 +151,7 @@ Ker's traits are deliberately smaller than Rust's:
 - an orphan rule like Rust's: an `impl` lives with the trait or with the type;
 - traits can state executable **laws** that `ker test` checks against every impl ([reference chapter 3, section 4.2](../reference/03-packages-and-tools.md#42-l1-executable-laws-and-unlawful)).
 
-For concurrency, Ker 0.8 has `par_map` (data parallelism over pure functions on a work-stealing pool), isolates (`isolate::run`, threads that share no mutable state), `Shared` cells for read-mostly shared state, and cooperative, deterministic task groups (`task::group`). It has no async I/O runtime comparable to Tokio.
+For concurrency, Ker 1.0 has `par_map` (data parallelism over pure functions on a work-stealing pool), isolates (`isolate::run`, threads that share no mutable state), `Shared` cells for read-mostly shared state, and cooperative, deterministic task groups (`task::group`). It has no async I/O runtime comparable to Tokio.
 
 ---
 
@@ -207,14 +207,14 @@ libs = ["m"]
 
 Such a package requires the `NativeFFI` capability, and every consumer must grant it for the package's exact digest in `ker.caps`; editing the C file changes the digest and invalidates the grant, so a change to native code always gets a new review.
 
-**Boundary:** Ker 0.8 can package and link C code this way, and C or Python can call into Ker (`ker build --shared` generates a C header and a Python module). But Ker source has no syntax yet for declaring and calling a foreign C function. Rust's `extern "C"` blocks have no Ker equivalent in this release.
+**Boundary:** Ker 1.0 can package and link C code this way, and C or Python can call into Ker (`ker build --shared` generates a C header and a Python module). But Ker source has no syntax yet for declaring and calling a foreign C function. Rust's `extern "C"` blocks have no Ker equivalent in this release.
 
 ---
 
 ## 6. Where Rust still wins
 
 - **Control over cost.** No reference counting, no checked arithmetic unless you ask, `#[repr(C)]` layouts, raw pointers and `unsafe` when you need them, and zero-cost static borrowing. In Ker's own measurements, handwritten C beat Ker's native code on both of its first benchmarks (about 1.3x on in-place list reversal and 3x on a loop of state-effect operations, December 2026); see [BENCHMARKS.md](../../BENCHMARKS.md). Well-written Rust would be in the same place as the C.
-- **Ecosystem and platforms.** crates.io, mature async I/O (Tokio), GPU and SIMD crates, embedded targets and Windows. Ker 0.8 targets macOS and Linux through a C compiler, has no hosted package registry, and runs tensors on the CPU only (with StableHLO export and DLPack for accelerators).
+- **Ecosystem and platforms.** crates.io, mature async I/O (Tokio), GPU and SIMD crates, embedded targets and Windows. Ker 1.0 targets macOS and Linux through a C compiler, has no hosted package registry, and runs tensors on the CPU only (with StableHLO export and DLPack for accelerators).
 - **Calling C.** Rust can declare and call any C function today; Ker can be called from C but cannot yet call C from Ker source.
 
 What Ker offers in return: value semantics without lifetime annotations, effects in every signature (so `ker audit` can say exactly what a dependency can do), builds that never execute dependency code, totality checking, and one mechanism for errors, state, generators, dependency injection and test doubles.

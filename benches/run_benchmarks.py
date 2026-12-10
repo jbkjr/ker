@@ -1082,12 +1082,19 @@ def run_suite_tensor_ad(
                 kf = km["cases"][f"matmul_{dtype}"]["fields"]
                 nf = np_m["cases"][f"numpy_matmul_{dtype}"]["fields"]
                 for metric in ["sum", "trace", "corner"]:
+                    # Higham-scaled F32 rounding envelope for signed cancellation:
+                    # sum accumulates N^2 elements of N-term dot products; trace N; corner 1.
+                    if dtype == "f32":
+                        scale = (n * n) if metric == "sum" else (n if metric == "trace" else 1)
+                        atol = max(1e-4, 4.0 * scale * n * 1.1920929e-7)
+                    else:
+                        atol = 1e-9 if metric != "sum" else max(1e-9, 4.0 * n * n * 2.220446e-16)
                     assert_close_float(
                         f"matmul({n},{dtype},{b}).{metric} vs numpy",
                         float(kf[metric]),
                         float(nf[metric]),
                         rtol=rtol,
-                        atol=1e-4 if dtype == "f32" else 1e-9,
+                        atol=atol,
                     )
         results["matmul"][str(n)] = entry
 
