@@ -681,18 +681,16 @@ import ctypes, sys
 sys.path.insert(0, sys.argv[1])
 import iso
 
-class CpuF32Producer:
+class CpuF32Producer(bytearray):
     def __init__(self, values):
-        self._arr = (ctypes.c_float * len(values))(*values)
+        super().__init__(bytes((ctypes.c_float * len(values))(*values)))
+        self._arr = (ctypes.c_float * len(values)).from_buffer(self)
         self._shape = (ctypes.c_int64 * 1)(len(values))
         self._strides = (ctypes.c_int64 * 1)(1)
         self._refs = []
 
     def __dlpack_device__(self):
         return (iso.K_DL_CPU, 0)
-
-    def __buffer__(self, flags):
-        return memoryview(self._arr)
 
     def __dlpack__(self, stream=None, *, max_version=None, dl_device=None, copy=None):
         dlm = iso._DLManagedTensorVersioned()
@@ -848,9 +846,10 @@ assert refkern.K_DL_METAL == 8
 
 DELETER_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
-class TrackedCpuTensor:
+class TrackedCpuTensor(bytearray):
     def __init__(self, values, *, dtype_code=refkern.K_DL_FLOAT, bits=32, dev=(1, 0)):
-        self._arr = (ctypes.c_float * len(values))(*values)
+        super().__init__(bytes((ctypes.c_float * len(values))(*values)))
+        self._arr = (ctypes.c_float * len(values)).from_buffer(self)
         self._shape = (ctypes.c_int64 * 1)(len(values))
         self._strides = (ctypes.c_int64 * 1)(1)
         self._dtype_code = dtype_code
@@ -863,9 +862,6 @@ class TrackedCpuTensor:
 
     def __dlpack_device__(self):
         return self._dev
-
-    def __buffer__(self, flags):
-        return memoryview(self._arr)
 
     def __dlpack__(self, stream=None, *, max_version=None, dl_device=None, copy=None):
         self.requested_max_version = max_version
