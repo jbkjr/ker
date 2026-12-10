@@ -186,6 +186,8 @@ KtStats kt_stats(const KtCtx *);
 void kt_ctx_set_sip_key(KtCtx *, uint64_t, uint64_t);
 void kt_fail_after(KtCtx *, uint64_t); /* deterministic allocation fault injection */
 void kt_ctx_set_image(KtCtx *, const KtImage *); /* before allocating; custom ids >= builtins */
+size_t kt_ctx_memory_limit(const KtCtx *);
+void kt_ctx_set_error(KtCtx *, uint32_t code, uint32_t span, const char *static_message);
 KtHeader *kt_alloc(KtCtx *, uint32_t, uint16_t);
 void kt_retain(KtCtx *, KtHeader *);
 /* Is h a live object allocated by this context's heap (not freed, not a

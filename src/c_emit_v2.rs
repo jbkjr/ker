@@ -6112,7 +6112,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         match ty {
             AbiTy::BytesView => "KtBytesView".into(),
             AbiTy::F64Slice => "KtF64Slice".into(),
-            AbiTy::OpaqueHandle(_) => "KtOpaqueHandle *".into(),
+            AbiTy::OpaqueHandle(_) | AbiTy::Tensor => "KtOpaqueHandle *".into(),
             AbiTy::Dual => "KtAbiDual".into(),
             _ => self.c_type(rep),
         }
@@ -6149,6 +6149,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
              typedef struct KtAbiDual { double primal; double tangent; } KtAbiDual;\n\
              typedef struct KtBytesView { const uint8_t *data; size_t len; } KtBytesView;\n\
              typedef struct KtF64Slice { const double *data; size_t len; } KtF64Slice;\n\
+             #endif\n\
+             #ifndef KER_RT_STATUS_INVALID_DEFINED\n\
+             #define KER_RT_STATUS_INVALID_DEFINED\n\
+             enum { KT_STATUS_INVALID = 4 };\n\
              #endif\n\n",
         );
         let res_slot = self.lir.globals.len();
@@ -6172,7 +6176,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 let _ = writeln!(self.out, "    {} p{i};", self.abi_c_type(t, p.rep));
             }
             let ret_abi = self.abi_c_type(&rty, sig.result.rep);
-            let _ = writeln!(self.out, "    int has_out;\n    {ret_abi} out;\n}} {frame};\n");
+            let _ = writeln!(self.out, "    int has_out;\n    int invalid;\n    {ret_abi} out;\n}} {frame};\n");
             let _ = writeln!(
                 self.out,
                 "static void {thunk}(KtCtx *kt_ctx, void *kt_raw_arg) {{\n    {frame} *kt_f = ({frame} *)kt_raw_arg;\n    kt_ensure_image(kt_ctx);"
@@ -6202,6 +6206,46 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             self.out,
                             "    if (!kt_f->p{i}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: NULL\");\n    if (!{owned}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: not a live object of this context\");\n    if ({mismatch}) kt_trap(kt_ctx, KT_ERR_INVALID, 0U, \"invalid handle argument {i}: wrong type\");"
                         );
+                    }
+                    AbiTy::Tensor => {
+                        let _ = writeln!(
+                            self.out,
+                            "    if (!kt_f->p{i}) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: NULL\"); kt_f->invalid = 1; return; }}"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "    KtHeader *kt_th{i} = (KtHeader *)(void *)kt_f->p{i};\n    if (!kt_handle_valid(kt_ctx, kt_th{i})) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: not a live object of this context\"); kt_f->invalid = 1; return; }}\n    if (kt_th{i}->desc_id != KT_D_TENSOR) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: not a tensor\"); kt_f->invalid = 1; return; }}"
+                        );
+                        if let Some(spec) = self.lir.export_tensor_params.get(&(sym.clone(), i)) {
+                            let dt_name = match spec.dtype {
+                                1 => "F64",
+                                4 => "I64",
+                                6 => "F32",
+                                7 => "BF16",
+                                8 => "F16",
+                                9 => "I32",
+                                10 => "Bool",
+                                _ => "unknown",
+                            };
+                            let _ = writeln!(
+                                self.out,
+                                "    const KtTensor *kt_tv{i} = (const KtTensor *)(const void *)kt_th{i};\n    if (kt_tensor_dtype(kt_tv{i}) != (uint16_t){}U) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: dtype mismatch (expected {dt_name})\"); kt_f->invalid = 1; return; }}\n    if (kt_tensor_ndim(kt_tv{i}) != (uint32_t){}U) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: rank mismatch (expected rank {})\"); kt_f->invalid = 1; return; }}",
+                                spec.dtype,
+                                spec.dims.len(),
+                                spec.dims.len(),
+                            );
+                            if spec.dims.iter().any(|&d| d >= 0) {
+                                let _ = writeln!(self.out, "    const int64_t *kt_td{i} = kt_tensor_dims(kt_tv{i});");
+                                for (ax, &dim) in spec.dims.iter().enumerate() {
+                                    if dim >= 0 {
+                                        let _ = writeln!(
+                                            self.out,
+                                            "    if (kt_td{i}[{ax}U] != INT64_C({dim})) {{ kt_ctx_set_error(kt_ctx, KT_ERR_INVALID, 0U, \"invalid tensor argument {i}: shape mismatch on axis {ax} (expected {dim})\"); kt_f->invalid = 1; return; }}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     AbiTy::BytesView | AbiTy::F64Slice => {
                         let _ = writeln!(
@@ -6241,7 +6285,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                             temps_to_drop.push(i);
                         }
                     }
-                    AbiTy::OpaqueHandle(_) => {
+                    AbiTy::OpaqueHandle(_) | AbiTy::Tensor => {
                         let _ = writeln!(self.out, "    KtHeader *kt_a{i} = (KtHeader *)(void *)kt_f->p{i};");
                         if p.mode == Mode::Owned {
                             let _ = writeln!(self.out, "    kt_retain(kt_ctx, kt_a{i});");
@@ -6270,7 +6314,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             for i in temps_to_drop {
                 let _ = writeln!(self.out, "    if (!kt_ctx->poisoned) kt_drop(kt_ctx, kt_a{i});");
             }
-            self.out.push_str("    kt_finalizer_finish(kt_ctx);\n    if (kt_ctx->status != K_OK) return;\n");
+            self.out.push_str("    kt_finalizer_finish(kt_ctx);\n    if (kt_ctx->status != K_OK) return;\n    kt_ctx_set_error(kt_ctx, 0U, 0U, NULL);\n");
             let owned_ref = sig.result.mode == Mode::Owned && matches!(sig.result.rep, Rep::Ref(_));
             match &rty {
                 AbiTy::Unit => self.out.push_str("    (void)kt_r;\n    (void)kt_f;\n"),
@@ -6292,7 +6336,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                         );
                     }
                 }
-                AbiTy::OpaqueHandle(_) => {
+                AbiTy::OpaqueHandle(_) | AbiTy::Tensor => {
                     if owned_ref {
                         self.out.push_str(
                             "    if (!kt_f->has_out) { kt_drop(kt_ctx, kt_r); kt_r = NULL; }\n",
@@ -6336,10 +6380,11 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 self.out,
                 "    int32_t kt_st = kt_ctx_run_margin(kt_ctx, {thunk}, &kt_frame, KT_EXPORT_MARGIN({stack_sum}U), KT_EXPORT_MIN_MARGIN({stack_max}U));"
             );
+            self.out.push_str("    if (kt_st != K_OK) return kt_st;\n    if (kt_frame.invalid) return KT_STATUS_INVALID;\n");
             if rty != AbiTy::Unit {
-                self.out.push_str("    if (kt_st == K_OK && kt_out) {\n        *kt_out = kt_frame.out;\n    }\n");
+                self.out.push_str("    if (kt_out) {\n        *kt_out = kt_frame.out;\n    }\n");
             }
-            self.out.push_str("    return kt_st;\n}\n\n");
+            self.out.push_str("    return K_OK;\n}\n\n");
         }
         Ok(())
     }

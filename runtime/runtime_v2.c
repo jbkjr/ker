@@ -305,6 +305,13 @@ void kt_ctx_set_memory_limit(KtCtx *c,size_t max_bytes) {
     if (!c || !owner(c) || c->poisoned) return;
     c->slab->max_bytes=max_bytes;
 }
+size_t kt_ctx_memory_limit(const KtCtx *c) {
+    return (c && c->slab) ? c->slab->max_bytes : SIZE_MAX;
+}
+void kt_ctx_set_error(KtCtx *c,uint32_t code,uint32_t span,const char *static_message) {
+    if (!c) return;
+    c->error=(KtError){code,span,static_message};
+}
 void kt_ctx_set_stats_enabled(KtCtx *c,int enabled) {
     if (!c || !owner(c) || c->poisoned) return;
     c->stats_enabled=enabled?1:0;
@@ -499,7 +506,11 @@ void kt_ctx_set_sip_key(KtCtx *c,uint64_t k0,uint64_t k1) {
 }
 void kt_fail_after(KtCtx *c,uint64_t n) { c->slab->fail_after=n; }
 void kt_ctx_set_image(KtCtx *c,const KtImage *im) {
-    if (c->slab->stats.live_blocks) kt_trap(c,KT_ERR_INVALID,0,"image already in use");
+    /* While c->image is NULL, only built-in descriptors (< KT_D_BUILTIN_COUNT,
+     * e.g. DLPack-imported KtTensor/KtStorage/KtShape) can exist on the slab;
+     * their descriptors are invariant across images. Never switch an active image. */
+    if (c->image != NULL && c->image != im && c->slab->stats.live_blocks)
+        kt_trap(c,KT_ERR_INVALID,0,"image already in use");
     c->image=im;
 }
 

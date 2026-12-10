@@ -3279,6 +3279,7 @@ impl<'a> LowerCtx<'a> {
             trap_messages: self.mir.traps.iter().map(|(sp, (code, msg))| ((*code, *sp), msg.clone())).collect(),
             tco: self.mir.tco_defs.clone(),
             tail_cycles: self.tail_loops.looped,
+            export_tensor_params: BTreeMap::new(),
         }
     }
 }
@@ -9186,6 +9187,29 @@ mod tests {
     /// Full v0.2b pipeline:
     ///   Mir -> verify_mir -> lower_mir_to_lir -> verify_lir_for_emission -> emit_c11 ->
     ///   clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wshadow -fsanitize=address,undefined -> run!
+    fn test_cc_cmd() -> Command {
+        if let Ok(spec) = std::env::var("CC") {
+            let trimmed = spec.trim();
+            if !trimmed.is_empty() {
+                if Path::new(trimmed).is_file() {
+                    return Command::new(trimmed);
+                }
+                let mut parts = trimmed.split_ascii_whitespace();
+                if let Some(prog) = parts.next() {
+                    let mut cmd = Command::new(prog);
+                    cmd.args(parts);
+                    return cmd;
+                }
+            }
+        }
+        for cand in ["cc", "clang", "gcc"] {
+            if Command::new(cand).arg("--version").output().is_ok() {
+                return Command::new(cand);
+            }
+        }
+        Command::new("cc")
+    }
+
     fn compile_and_run_mir(
         name: &str,
         mir: &Mir,
@@ -9205,7 +9229,7 @@ mod tests {
         std::fs::write(&gen_c, &c_code).expect("write gen.c");
 
         let gen_obj = dir.join("gen.o");
-        let compile_gen = Command::new("clang")
+        let compile_gen = test_cc_cmd()
             .args([
                 "-c",
                 "-std=c11",
@@ -9234,7 +9258,7 @@ mod tests {
         );
 
         let bin = dir.join("prog");
-        let link = Command::new("clang")
+        let link = test_cc_cmd()
             .args([
                 "-std=c11",
                 "-O2",
@@ -9249,6 +9273,7 @@ mod tests {
             .arg(&gen_obj)
             .arg(rt_dir.join("runtime_v2.c"))
             .arg(rt_dir.join("rt_collections.c"))
+            .arg("-lm")
             .arg("-o")
             .arg(&bin)
             .output()
@@ -11599,7 +11624,7 @@ mod tests {
         let gen_c = dir.join("gen.c");
         std::fs::write(&gen_c, c_code).expect("write gen.c");
         let gen_o = dir.join("gen.o");
-        let out = Command::new("clang")
+        let out = test_cc_cmd()
             .arg("-c")
             .args(GATE_CFLAGS)
             .args(["-Wpedantic", "-Wshadow", "-Wmisleading-indentation"])
@@ -11617,7 +11642,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let bin = dir.join("prog");
-        let mut cmd = Command::new("clang");
+        let mut cmd = test_cc_cmd();
         cmd.args(GATE_CFLAGS)
             .args(cflags)
             .arg("-I")
@@ -11634,7 +11659,7 @@ mod tests {
                 cmd.arg(p);
             }
         }
-        let out = cmd.arg("-o").arg(&bin).output().expect("run clang link");
+        let out = cmd.arg("-lm").arg("-o").arg(&bin).output().expect("run C link");
         assert!(out.status.success(), "{name}: link failed:\n{}", String::from_utf8_lossy(&out.stderr));
         bin
     }
@@ -12301,13 +12326,14 @@ int main(void) {
         std::fs::write(&gen_c, &c_code).unwrap();
         std::fs::write(dir.join("gate7.py"), &py).unwrap();
         let lib = dir.join(lib_name);
-        let cc = Command::new("clang")
+        let cc = test_cc_cmd()
             .args(["-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"])
             .arg("-I")
             .arg(&rt_dir)
             .arg(&gen_c)
             .arg(rt_dir.join("runtime_v2.c"))
             .arg(rt_dir.join("rt_collections.c"))
+            .arg("-lm")
             .arg("-o")
             .arg(&lib)
             .output()

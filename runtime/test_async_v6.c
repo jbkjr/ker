@@ -1168,6 +1168,183 @@ static void net_tests(void) {
            kt_reactor_backend());
 }
 
+
+/* ===================================================================== */
+/* 8. v0.8 Tensor transfer (par_map, isolate, RCU Shared, all 7 dtypes)   */
+/* ===================================================================== */
+
+static KtTensor *make_test_tensor(KtCtx *c, uint16_t dt, size_t n, uint8_t seed) {
+    size_t elem = kt_dtype_size(dt);
+    size_t bytes = n * elem;
+    unsigned char *tmp = (unsigned char *)malloc(bytes ? bytes : 1u);
+    CHECK(tmp != NULL);
+    for (size_t i = 0; i < bytes; i++) tmp[i] = (unsigned char)((seed + i * 13u) & 0xFFu);
+    KtStorage *st = kt_storage_new_tensor(c, dt, tmp, bytes);
+    free(tmp);
+    int64_t dims[1] = { (int64_t)n };
+    int64_t strides[1] = { 1 };
+    KtShape *sh = kt_shape_new(c, 1u, dims, strides);
+    return kt_tensor_new(c, st, sh, 0u);
+}
+
+static KtValue par_tensor_work(KtCtx *c, KtValue x, KtHeader *env, void *aux) {
+    (void)env; (void)aux;
+    CHECK(x.tag == KT_REF && x.u.p && x.u.p->desc_id == KT_D_TENSOR);
+    const KtTensor *t = (const KtTensor *)x.u.p;
+    uint16_t dt = t->storage->dtype;
+    size_t bytes = (size_t)t->storage->bytes;
+    size_t elem = kt_dtype_size(dt);
+    size_t n = elem ? bytes / elem : 0u;
+    KtTensor *out = make_test_tensor(c, dt, n, (uint8_t)(dt + 7u));
+    return kt_ref(&out->h);
+}
+
+static KtValue iso_tensor_work(KtCtx *c, KtValue arg, void *ud) {
+    (void)ud;
+    CHECK(arg.tag == KT_REF && arg.u.p && arg.u.p->desc_id == KT_D_TENSOR);
+    const KtTensor *t = (const KtTensor *)arg.u.p;
+    CHECK(t->ndim == 1u && t->storage->dtype == KT_DTYPE_F64);
+    CHECK((t->storage->flags & KT_STORAGE_OUTLINE) != 0);
+    size_t n = (size_t)t->shape->dims_strides[0];
+    CHECK(n == 600u);
+    KtTensor *out = make_test_tensor(c, KT_DTYPE_F64, n, 99u);
+    return kt_ref(&out->h);
+}
+
+typedef struct { KtRcuCell *cell; _Atomic int *done; int id; } TensorRcuArg;
+
+static void *tensor_rcu_reader(void *arg) {
+    TensorRcuArg *a = (TensorRcuArg *)arg;
+    KtCtx *rc = new_ctx();
+    KtRcuReader *r = kt_rcu_reader_new(a->cell);
+    CHECK(r != NULL);
+    int reads = 0;
+    while (atomic_load(a->done) == 0 || reads < 500) {
+        KtValue v = kt_rcu_read(r);
+        CHECK(v.tag == KT_REF && v.u.p && v.u.p->desc_id == KT_D_TENSOR);
+        const KtTensor *t = (const KtTensor *)v.u.p;
+        CHECK(kt_header_is_shared(&t->h) && kt_header_is_shared(&t->shape->h) && kt_header_is_shared(&t->storage->h));
+        CHECK(t->ndim == 1u && t->shape->dims_strides[0] == 600);
+        kt_rcu_read_end(r);
+        if ((reads & 63) == 63) {
+            KtValue cp = kt_rcu_read_copy(r, rc);
+            CHECK(cp.tag == KT_REF && cp.u.p->desc_id == KT_D_TENSOR && !kt_header_is_shared(cp.u.p));
+            kt_value_drop(rc, cp);
+        }
+        reads++;
+    }
+    kt_rcu_reader_free(r);
+    CHECK(live(rc) == 0);
+    kt_ctx_free(rc);
+    return NULL;
+}
+
+static void tensor_async_body(KtCtx *c) {
+    uint64_t base = live(c);
+    static const uint16_t dtypes[7] = {
+        KT_DTYPE_F64, KT_DTYPE_F32, KT_DTYPE_BF16, KT_DTYPE_F16,
+        KT_DTYPE_I64, KT_DTYPE_I32, KT_DTYPE_BOOL
+    };
+    /* 1. xfer pack/unpack across all 7 dtypes (inline + outline) + non-canonical view */
+    KtCtx *dst = new_ctx();
+    for (size_t i = 0; i < 7u; i++) {
+        size_t n = (i == 0u) ? 600u : 12u; /* i==0 exercises KT_STORAGE_OUTLINE */
+        KtTensor *t = make_test_tensor(c, dtypes[i], n, (uint8_t)(i + 1u));
+        if (i == 0u) CHECK((t->storage->flags & KT_STORAGE_OUTLINE) != 0);
+        KtXfer *x = NULL;
+        CHECK(kt_xfer_pack(c, kt_ref(&t->h), &x) == 0u && x != NULL);
+        KtValue u = kt_xfer_unpack(dst, x);
+        kt_xfer_free(x);
+        CHECK(u.tag == KT_REF && u.u.p && u.u.p->desc_id == KT_D_TENSOR);
+        const KtTensor *ut = (const KtTensor *)u.u.p;
+        CHECK(ut->storage->dtype == dtypes[i] && ut->ndim == 1u && ut->shape->dims_strides[0] == (int64_t)n);
+        CHECK(ut->storage->bytes == t->storage->bytes);
+        CHECK(memcmp(ut->storage->data, t->storage->data, (size_t)t->storage->bytes) == 0);
+        if (i == 0u) CHECK((ut->storage->flags & KT_STORAGE_OUTLINE) != 0);
+        kt_value_drop(dst, u);
+        kt_drop(c, &t->h);
+    }
+    /* Non-canonical strided view with nonzero byte_offset */
+    {
+        KtTensor *base_t = make_test_tensor(c, KT_DTYPE_F32, 16u, 55u);
+        int64_t vdims[2] = { 2, 3 }, vstrides[2] = { 1, 2 };
+        KtShape *vsh = kt_shape_new(c, 2u, vdims, vstrides);
+        kt_retain(c, &base_t->storage->h);
+        KtTensor *view = kt_tensor_new(c, base_t->storage, vsh, 8u);
+        KtXfer *x = NULL;
+        CHECK(kt_xfer_pack(c, kt_ref(&view->h), &x) == 0u && x != NULL);
+        KtValue u = kt_xfer_unpack(dst, x);
+        kt_xfer_free(x);
+        const KtTensor *uv = (const KtTensor *)u.u.p;
+        CHECK(uv->ndim == 2u && uv->byte_offset == 8u && uv->flags == view->flags);
+        CHECK(uv->shape->dims_strides[0] == 2 && uv->shape->dims_strides[1] == 3);
+        CHECK(uv->shape->dims_strides[2] == 1 && uv->shape->dims_strides[3] == 2);
+        kt_value_drop(dst, u);
+        kt_drop(c, &view->h);
+        kt_drop(c, &base_t->h);
+    }
+    CHECK(live(dst) == 0);
+    kt_ctx_free(dst);
+
+    /* 2. kt_par_map over all 7 dtypes (including outline) */
+    KtValue elems[7];
+    for (size_t i = 0; i < 7u; i++) {
+        KtTensor *t = make_test_tensor(c, dtypes[i], (i == 0u) ? 600u : 8u, (uint8_t)(i + 10u));
+        elems[i] = kt_ref(&t->h);
+    }
+    KtStorage *in_arr = kt_array_new_val(c, elems, 7u);
+    for (size_t i = 0; i < 7u; i++) kt_value_drop(c, elems[i]);
+    KtPool *pool = kt_pool_new(4u);
+    CHECK(pool != NULL);
+    KtStorage *out_arr = kt_par_map(c, pool, in_arr, par_tensor_work, NULL, NULL, KT_DTYPE_VAL);
+    kt_pool_free(pool);
+    CHECK(out_arr != NULL && kt_array_len(out_arr) == 7u);
+    for (size_t i = 0; i < 7u; i++) {
+        KtValue ov = ((const KtValue *)out_arr->data)[i];
+        CHECK(ov.tag == KT_REF && ov.u.p && ov.u.p->desc_id == KT_D_TENSOR);
+        CHECK(((const KtTensor *)ov.u.p)->storage->dtype == dtypes[i]);
+    }
+    kt_drop(c, &out_arr->h);
+    kt_drop(c, &in_arr->h);
+
+    /* 3. kt_isolate_run with outline KtTensor in and out */
+    KtTensor *big = make_test_tensor(c, KT_DTYPE_F64, 600u, 33u);
+    KtIsolateResult ir;
+    CHECK(kt_isolate_run(c, iso_tensor_work, kt_ref(&big->h), NULL, NULL, &ir) == KT_ISO_OK);
+    CHECK(ir.status == KT_ISO_OK && ir.value.tag == KT_REF && ir.value.u.p->desc_id == KT_D_TENSOR);
+    CHECK((((const KtTensor *)ir.value.u.p)->storage->flags & KT_STORAGE_OUTLINE) != 0);
+    kt_value_drop(c, ir.value);
+    kt_drop(c, &big->h);
+
+    /* 4. KtRcuCell concurrent readers + writer swapping outline KtTensor under TSan */
+    KtTensor *init_t = make_test_tensor(c, KT_DTYPE_F64, 600u, 1u);
+    int rerr = -1;
+    KtRcuCell *cell = kt_rcu_cell_new(c, kt_ref(&init_t->h), &rerr);
+    CHECK(cell != NULL && rerr == KT_RCU_OK);
+    kt_drop(c, &init_t->h);
+    _Atomic int rdone = 0;
+    pthread_t rth[2];
+    TensorRcuArg rargs[2] = { { cell, &rdone, 0 }, { cell, &rdone, 1 } };
+    for (int i = 0; i < 2; i++) CHECK(pthread_create(&rth[i], NULL, tensor_rcu_reader, &rargs[i]) == 0);
+    for (int k = 0; k < 200; k++) {
+        KtTensor *nt = make_test_tensor(c, KT_DTYPE_F64, 600u, (uint8_t)(k + 2));
+        CHECK(kt_rcu_swap(cell, c, kt_ref(&nt->h)) == KT_RCU_OK);
+        kt_drop(c, &nt->h);
+    }
+    atomic_store(&rdone, 1);
+    for (int i = 0; i < 2; i++) pthread_join(rth[i], NULL);
+    kt_rcu_free(cell);
+
+    CHECK(live(c) == base);
+}
+
+static void tensor_async_tests(void) {
+    KtCtx *c = new_ctx();
+    CHECK(run(c, tensor_async_body) == K_OK && live(c) == 0);
+    kt_ctx_free(c);
+    puts("PASS v0.8 tensor transfer: all 7 dtypes (inline+outline+strided) across xfer, par_map, isolate & RCU Shared (0 leaks)");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0); /* progress survives an abort */
     KtCtx *c = new_ctx();
@@ -1182,6 +1359,7 @@ int main(void) {
     rcu_tests();
     rcu_swap_tests();
     net_tests();
+    tensor_async_tests();
     puts("ALL V0.6 ASYNC RUNTIME TESTS PASSED");
     return 0;
 }
