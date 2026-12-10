@@ -29,6 +29,7 @@
 <meta name="description" content="Learn Ker from the Python you already know: four verified programs explained line by line, a 20-lesson hands-on course with typed holes and tiered hints, editor setup for VS Code, Cursor and Zed, and a reading map.">
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 <header class="site-nav">
   <div class="container nav-inner">
     <a class="nav-brand" href="index.html" aria-label="Ker overview">
@@ -44,7 +45,7 @@
     <nav aria-label="Primary">
       <ul class="nav-links">
         <li><a href="index.html">Overview</a></li>
-        <li><a href="fp.html">For FP &amp; PLT</a></li>
+        <li><a href="fp.html">FP &amp; Design</a></li>
         <li><a href="learn.html" aria-current="page">Learn &amp; Course</a></li>
         <li><a href="benchmarks.html">Benchmarks</a></li>
       </ul>
@@ -63,7 +64,7 @@
   <div class="nav-drawer" id="nav-drawer" data-nav-drawer>
     <nav class="nav-drawer-links" aria-label="Pages">
       <a href="index.html">Overview</a>
-      <a href="fp.html">For FP &amp; PLT</a>
+      <a href="fp.html">FP &amp; Design</a>
       <a href="learn.html" aria-current="page">Learn &amp; Course</a>
       <a href="benchmarks.html">Benchmarks</a>
     </nav>
@@ -77,13 +78,14 @@
     <p class="eyebrow">Learn &amp; Course</p>
     <h1 class="display-title">Start from Python. <em>Finish with proofs and GPUs.</em></h1>
     <p class="lead lens-simple">You don't need to know functional programming, effect systems or Rust. If you can write a Python loop, you can read Ker. This page walks through four small programs line by line, then hands you a 20-lesson course where the compiler tells you exactly what is left to do.</p>
-    <p class="lead lens-deep">The fast path for experienced programmers: skim the four annotated programs (the <strong>Go Deep</strong> notes give the precise semantics), run the course checker to see the typed-hole workflow, then jump to the reference chapters. The <a href="fp.html">FP &amp; PLT page</a> covers the theory in one place.</p>
+    <p class="lead lens-deep">The fast path for experienced programmers: skim the four annotated programs (the <strong>Go Deep</strong> notes give the precise semantics), run the course checker to see the typed-hole workflow, then jump to the reference chapters. The <a href="fp.html">FP &amp; Language Design page</a> covers the theory in one place.</p>
     <div class="btn-group mt-2">
-      <a class="btn btn-primary" href="#first-5">Your first 5 minutes</a>
-      <a class="btn btn-secondary" href="#course">The 20-lesson course</a>
+      <a class="btn btn-primary" href="#course-start">Start Lesson 01</a>
+      <a class="btn btn-secondary" href="#first-5">Your first 5 minutes</a>
       <a class="btn btn-ghost" href="#editors">Set up your editor</a>
     </div>
     <nav class="section-nav" aria-label="On this page">
+      <a href="#course-start"><span class="section-num">0</span> Lesson 01 in 60 seconds</a>
       <a href="#first-5"><span class="section-num">1</span> First 5 minutes</a>
       <a href="#course"><span class="section-num">2</span> The course</a>
       <a href="#editors"><span class="section-num">3</span> Editors</a>
@@ -91,6 +93,47 @@
     </nav>
   </div>
 </header>
+
+<!-- ======================================================================
+     Lesson 01 quick start
+     ====================================================================== -->
+<section class="section-tight" id="course-start">
+  <div class="container">
+    <div class="split">
+      <div class="callout callout-accent stack-sm">
+        <div class="callout-title">Start Lesson 01 in 60 seconds</div>
+        <p>You need <strong>Rust and Cargo</strong> (stable), <strong>Python 3</strong> for the course checker (standard library only), and <strong><code>clang</code></strong> for native builds and Lesson 16.</p>
+        <p><strong>From a local Ker checkout</strong>, run these at its root. Once a public release URL is published, a <code>git clone</code> line goes above step 1.</p>
+        <div class="install-bar"><code>cargo build --release</code><button type="button" class="copy-btn" data-copy="cargo build --release">Copy</button></div>
+        <div class="install-bar"><code>export PATH="$PWD/target/release:$PATH"</code><button type="button" class="copy-btn" data-copy="export PATH=&quot;$PWD/target/release:$PATH&quot;">Copy</button></div>
+        <div class="install-bar"><code>python3 course/check.py --lesson 01</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --lesson 01">Copy</button></div>
+        <p>The checker finds <code>./target/release/ker</code> by itself; the <code>PATH</code> line lets you type <code>ker</code> too. Open <code>course/exercises/01_values_and_arithmetic.ker</code>, replace each <code>?todo</code>, and run step 3 again. Stuck?</p>
+        <div class="install-bar"><code>python3 course/check.py --hint 01</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --hint 01">Copy</button></div>
+      </div>
+      <div class="code-card">
+        <div class="code-header"><div class="code-header-left"><span class="code-filename">what you should see (excerpt)</span></div></div>
+<div class="terminal-output is-tall"><span class="term-prompt">$ </span>python3 course/check.py --lesson 01
+========================================================================
+Lesson 01 · Values and arithmetic
+Unit 1 · Values &amp; Processes (the Python bridge)
+file: course/exercises/01_values_and_arithmetic.ker
+========================================================================
+<span class="term-dim">  (THE SHIFT and YOUR TASK notes; full transcript in section 2)</span>
+
+[ ] Not done yet: 4 typed hole(s) left to fill. Each one says what it needs:
+
+  course/exercises/01_values_and_arithmetic.ker:35:3  ?todo needs `(Int, Int)`
+      in scope: cents: Int, people: Int
+  course/exercises/01_values_and_arithmetic.ker:40:3  ?todo needs `Float`
+      in scope: a: Int, b: Int
+<span class="term-prompt">$ </span>python3 course/check.py --hint 01 --tier 1
+Hints for lesson 01 · Values and arithmetic
+
+HINT 1: `floor_div(cents, people)` is the share and `cents % people` the remainder. Return both as a tuple: `(each, leftover)`.</div>
+      </div>
+    </div>
+  </div>
+</section>
 
 <!-- ======================================================================
      First 5 minutes
@@ -171,7 +214,7 @@ total: $13.50
         <ol class="trace-list">
           <li class="trace-step"><span class="trace-num">1</span><div><code>effect Pricing</code> declares a question the code may ask: "what does this item cost?" It says nothing about where the answer comes from.</div></li>
           <li class="trace-step"><span class="trace-num">4</span><div>The signature is the whole contract: a list of items and a discount in, an <code>Int</code> out, and <code>! {Pricing, Throw[String]}</code>: it may ask for prices and may fail with a message. Nothing else. No file, no network, no clock.</div></li>
-          <li class="trace-step"><span class="trace-num">5</span><div><code>requires</code> states what callers must guarantee. Because the function is <code>total</code>, the compiler proves it finishes and never crashes, given those conditions.</div></li>
+          <li class="trace-step"><span class="trace-num">5</span><div><code>requires</code> states what callers must guarantee. Because the function is <code>total</code>, Ker proves termination and discharges domain conditions like nonzero divisors and in-bounds indices. Checked integer arithmetic can still trap on overflow (shown as <code>may_overflow: true</code> in <code>ker audit</code>).</div></li>
           <li class="trace-step"><span class="trace-num">7</span><div><code>var subtotal = 0</code> is an ordinary variable you can add to (line 11). It lives only inside this function, so the function is still predictable from the outside.</div></li>
           <li class="trace-step"><span class="trace-num">13</span><div><code>floor_div</code> is whole-number division that rounds down, like Python's <code>//</code>. Ker's <code>/</code> only works on decimals, so <code>7 / 2</code> on two whole numbers is a compile error asking what you meant.</div></li>
           <li class="trace-step"><span class="trace-num">16</span><div><code>with_catalog</code> is a <em>handler</em>: it answers <code>price</code> questions from a dictionary. A test can use a dictionary; production code could use a database. <code>checkout</code> never changes.</div></li>
@@ -241,7 +284,7 @@ grid   = [[0, 0], [7, 0]]</div>
           <li class="trace-step"><span class="trace-num">14</span><div>Nested data works the same way: changing one cell of <code>grid</code> leaves the <code>before</code> snapshot from line 13 untouched.</div></li>
           <li class="trace-step is-ok"><span class="trace-num">18</span><div>The test pins all four results down. The output shows <code>a</code> is still <code>[10, 20, 30]</code>.</div></li>
         </ol>
-        <p class="lens-deep">Value semantics over Perceus RC: the first write at <code>rc == 2</code> copies, subsequent writes at <code>rc == 1</code> are in place. The native run of this file reports <code>reuses=6</code> and <code>live_bytes=0</code> at exit; the <a href="index.html#values">memory visualizer</a> on the overview steps through it.</p>
+        <p class="lens-deep">Value semantics over Perceus RC: the first write at <code>rc == 2</code> copies, subsequent writes at <code>rc == 1</code> are in place. The native run of this file reports <code>reuses=6</code>, of which one is the in-place <code>b[1] = 88</code> update; the remaining five are array literals constructed in place. It also reports <code>live_bytes=0</code> at exit; the <a href="index.html#values">memory visualizer</a> on the overview steps through it.</p>
       </div>
     </div>
 
@@ -307,10 +350,10 @@ missing = None, default = 0</div>
     <div class="split mt-3" id="step-cli">
       <div class="code-card">
         <div class="code-header">
-          <div class="code-header-left"><span class="code-filename">4 · site/snippets/14_cli_args_env.ker · lines 11–41</span><span class="code-badge">verified</span></div>
-          <button type="button" class="copy-btn" data-copy-code="#learn-cli">Copy</button>
+          <div class="code-header-left"><span class="code-filename">4 · site/snippets/14_cli_args_env.ker · lines 11–41</span><span class="code-badge">verified</span> <a href="snippets/14_cli_args_env.ker" style="font-size:.8rem">Full runnable file</a></div>
+          <button type="button" class="copy-btn" data-copy-code="#learn-cli">Copy excerpt</button>
         </div>
-        <pre data-snippet="14_cli_args_env.ker"><code id="learn-cli">fn run_cli() -&gt; String ! {Args, Env} {
+        <pre class="has-lines" data-line-start="11" data-snippet="14_cli_args_env.ker"><code id="learn-cli">fn run_cli() -&gt; String ! {Args, Env} {
   let mode = match env_var("KER_SITE_MODE") {
     Ok(Some(v)) =&gt; v,
     _ =&gt; "dev",
@@ -419,20 +462,20 @@ file: course/exercises/01_values_and_arithmetic.ker
     calendar arithmetic come out right for negative numbers.
 
   YOUR TASK
-    Replace each `?to&#100;o` typed hole with an expression. `ker check --json`
+    Replace each `?todo` typed hole with an expression. `ker check --json`
     tells you the type each hole needs and suggests candidates in scope; the
     tests then pin down the behaviour. Run:
       python3 course/check.py --lesson 01
 
 [ ] Not done yet: 4 typed hole(s) left to fill. Each one says what it needs:
 
-  course/exercises/01_values_and_arithmetic.ker:35:3  ?to&#100;o needs `(Int, Int)`
+  course/exercises/01_values_and_arithmetic.ker:35:3  ?todo needs `(Int, Int)`
       in scope: cents: Int, people: Int
-  course/exercises/01_values_and_arithmetic.ker:40:3  ?to&#100;o needs `Float`
+  course/exercises/01_values_and_arithmetic.ker:40:3  ?todo needs `Float`
       in scope: a: Int, b: Int
-  course/exercises/01_values_and_arithmetic.ker:46:3  ?to&#100;o needs `String`
+  course/exercises/01_values_and_arithmetic.ker:46:3  ?todo needs `String`
       in scope: minutes: Int
-  course/exercises/01_values_and_arithmetic.ker:52:3  ?to&#100;o needs `String`
+  course/exercises/01_values_and_arithmetic.ker:52:3  ?todo needs `String`
       in scope: item: String, qty: Int, unit_price: Float, total: Float
 
 Stuck? python3 course/check.py --hint 01
@@ -485,7 +528,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
       <div class="card">
         <div class="card-kicker">Task type</div>
         <h3>Typed holes</h3>
-        <p><code>?to&#100;o</code> stands for an expression you write. The compiler knows the type the hole needs and what's in scope, and the checker prints both, as in the transcript above.</p>
+        <p><code>?todo</code> stands for an expression you write. The compiler knows the type the hole needs and what's in scope, and the checker prints both, as in the transcript above.</p>
       </div>
       <div class="card">
         <div class="card-kicker">Task type</div>
@@ -593,23 +636,29 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
     <div class="section-header">
       <p class="eyebrow">3 · Editors</p>
       <h2>Editor setup</h2>
-      <p class="lead">Both editor integrations use the same language server, <code>ker lsp</code> (v1.2), which ships inside the <code>ker</code> binary. Put <code>ker</code> on your <code>PATH</code> first: <code>cargo install --path .</code> from the Ker checkout.</p>
+      <p class="lead">Both editor integrations use the same language server, <code>ker lsp</code> (v1.2), which ships inside the <code>ker</code> binary. Run every command below from the root of your Ker checkout, starting with the one that puts <code>ker</code> on your <code>PATH</code>.</p>
+      <div class="install-bar"><code>cargo install --path .</code><button type="button" class="copy-btn" data-copy="cargo install --path .">Copy</button></div>
     </div>
     <div class="grid-2">
       <div class="card stack-sm">
         <div class="card-kicker">VS Code and Cursor</div>
         <h3><code>editors/vscode</code></h3>
-        <p>Copy or symlink the folder into your extensions directory and reload the window. The extension has no npm dependencies and starts the server as <code>ker lsp</code> with an argument vector, never through a shell.</p>
-        <div class="install-bar"><code>ln -s "$PWD/editors/vscode" ~/.vscode/extensions/ker-lang.ker-1.2.0</code><button type="button" class="copy-btn" data-copy="ln -s &quot;$PWD/editors/vscode&quot; ~/.vscode/extensions/ker-lang.ker-1.2.0">Copy</button></div>
-        <p>For Cursor, use <code>~/.cursor/extensions/ker-lang.ker-1.2.0</code>. You get diagnostics per document version, quick fixes for repairs and ranked <code>?hole</code> fills, hover with effect rows and totality, completion, signature help, inlay hints for inferred types and effect rows, formatting, and diagnostics on <code>ker.toml</code>, <code>ker.caps</code> and <code>trust.ker</code>.</p>
+        <p>Symlink the folder into your extensions directory and reload the window. The extension has no npm dependencies and starts the server as <code>ker lsp</code> with an argument vector, never through a shell.</p>
+        <p><strong>VS Code:</strong></p>
+        <div class="install-bar"><code>mkdir -p ~/.vscode/extensions &amp;&amp; ln -s "$PWD/editors/vscode" ~/.vscode/extensions/ker-lang.ker-1.2.0</code><button type="button" class="copy-btn" data-copy="mkdir -p ~/.vscode/extensions &amp;&amp; ln -s &quot;$PWD/editors/vscode&quot; ~/.vscode/extensions/ker-lang.ker-1.2.0">Copy</button></div>
+        <p><strong>Cursor:</strong></p>
+        <div class="install-bar"><code>mkdir -p ~/.cursor/extensions &amp;&amp; ln -s "$PWD/editors/vscode" ~/.cursor/extensions/ker-lang.ker-1.2.0</code><button type="button" class="copy-btn" data-copy="mkdir -p ~/.cursor/extensions &amp;&amp; ln -s &quot;$PWD/editors/vscode&quot; ~/.cursor/extensions/ker-lang.ker-1.2.0">Copy</button></div>
+        <p>You get diagnostics per document version, quick fixes for repairs and ranked <code>?hole</code> fills, hover with effect rows and totality, completion, signature help, inlay hints for inferred types and effect rows, formatting, and diagnostics on <code>ker.toml</code>, <code>ker.caps</code> and <code>trust.ker</code>.</p>
         <p class="lens-deep"><code>ker.server.path</code> is machine-scoped: the extension reads only your user setting, so a workspace's <code>.vscode/settings.json</code> can never choose which binary runs.</p>
       </div>
       <div class="card stack-sm">
         <div class="card-kicker">Zed</div>
         <h3><code>editors/zed</code></h3>
-        <p>Ker has no public mirror yet, so the Zed extension installs as a dev extension from your clone, with one extra local step: Zed builds the tree-sitter grammar from a git commit, so you generate the parser and commit it on a branch first.</p>
-        <div class="install-bar"><code>cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate</code><button type="button" class="copy-btn" data-copy="cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate">Copy</button></div>
-        <p>Commit the generated <code>src/</code> on a branch, point <code>[grammars.ker]</code> in <code>extension.toml</code> at <code>file:///absolute/path/to/ker</code> and that commit, then choose <strong>Extensions → Install Dev Extension</strong> and pick <code>editors/zed</code>. The extension downloads nothing; it runs <code>ker lsp</code> from your <code>PATH</code>.</p>
+        <p>Ker has no public mirror yet, so the Zed extension installs as a dev extension from your clone, with one extra local step: Zed builds the tree-sitter grammar from a git commit, so you generate the parser and commit it on a branch first. Each command runs from the checkout root (the first uses a subshell, so you stay there).</p>
+        <div class="install-bar"><code>(cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate)</code><button type="button" class="copy-btn" data-copy="(cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate)">Copy</button></div>
+        <div class="install-bar"><code>git switch -c zed-grammar &amp;&amp; git add editors/tree-sitter-ker/src &amp;&amp; git commit -m "tree-sitter-ker: generated parser"</code><button type="button" class="copy-btn" data-copy="git switch -c zed-grammar &amp;&amp; git add editors/tree-sitter-ker/src &amp;&amp; git commit -m &quot;tree-sitter-ker: generated parser&quot;">Copy</button></div>
+        <div class="install-bar"><code>echo "file://$PWD" &amp;&amp; git rev-parse HEAD</code><button type="button" class="copy-btn" data-copy="echo &quot;file://$PWD&quot; &amp;&amp; git rev-parse HEAD">Copy</button></div>
+        <p>Put those two values into <code>[grammars.ker]</code> as <code>repository</code> and <code>rev</code> in <a href="../editors/zed/extension.toml"><code>editors/zed/extension.toml</code></a>, then choose <strong>Extensions → Install Dev Extension</strong> in Zed and pick the <code>editors/zed</code> folder. The extension downloads nothing; it runs <code>ker lsp</code> from your <code>PATH</code>. Full steps: <a href="../editors/zed/README.md"><code>editors/zed/README.md</code></a>.</p>
       </div>
     </div>
     <div class="callout mt-2">
@@ -627,7 +676,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
     <div class="section-header">
       <p class="eyebrow">4 · What to read next</p>
       <h2>Reading map</h2>
-      <p class="lead">The documentation lives in the repository as Markdown. Pick an entry point by where you're coming from.</p>
+      <p class="lead">The documentation lives in the repository as Markdown. Pick an entry point by where you're coming from. These links (<code>../docs/</code>, <code>../course/</code> and the rest) resolve inside a local Ker repository checkout.</p>
     </div>
 
     <h3>Start here</h3>
@@ -739,7 +788,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
         <h4>Site</h4>
         <ul>
           <li><a href="index.html">Overview</a></li>
-          <li><a href="fp.html">For FP &amp; PLT</a></li>
+          <li><a href="fp.html">FP &amp; Design</a></li>
           <li><a href="learn.html">Learn &amp; Course</a></li>
           <li><a href="benchmarks.html">Benchmarks &amp; security</a></li>
         </ul>
@@ -753,6 +802,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
           <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
           <li><a href="../course/README.md">The 20-lesson course</a></li>
         </ul>
+        <p class="muted" style="font-size:.8rem">These links open Markdown files in a local Ker repository checkout.</p>
       </div>
       <div class="footer-col">
         <h4>Receipts</h4>
@@ -766,7 +816,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
     </div>
     <div class="footer-bottom">
       <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
-      <span class="footer-stamp">14/14 site programs re-verified by site/verify_site.py</span>
+      <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>
 </footer>

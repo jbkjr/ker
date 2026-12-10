@@ -25,10 +25,11 @@
   })();
 </script>
 <script src="assets/app.js" defer></script>
-<title>Ker for FP &amp; PLT — effects, Perceus, laws, index sets, FFI</title>
+<title>Ker for FP &amp; Language Design — effects, Perceus, laws, index sets, FFI</title>
 <meta name="description" content="Ker's semantics for Haskell, OCaml, Rust and Koka programmers: row-polymorphic effects with Mask[L] and OneShot, Perceus FBIP, Law Zero, total fn, typed index sets with compile-time AD, a capability-checked C FFI, and an honest feature matrix.">
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 <header class="site-nav">
   <div class="container nav-inner">
     <a class="nav-brand" href="index.html" aria-label="Ker overview">
@@ -44,7 +45,7 @@
     <nav aria-label="Primary">
       <ul class="nav-links">
         <li><a href="index.html">Overview</a></li>
-        <li><a href="fp.html" aria-current="page">For FP &amp; PLT</a></li>
+        <li><a href="fp.html" aria-current="page">FP &amp; Design</a></li>
         <li><a href="learn.html">Learn &amp; Course</a></li>
         <li><a href="benchmarks.html">Benchmarks</a></li>
       </ul>
@@ -63,7 +64,7 @@
   <div class="nav-drawer" id="nav-drawer" data-nav-drawer>
     <nav class="nav-drawer-links" aria-label="Pages">
       <a href="index.html">Overview</a>
-      <a href="fp.html" aria-current="page">For FP &amp; PLT</a>
+      <a href="fp.html" aria-current="page">FP &amp; Design</a>
       <a href="learn.html">Learn &amp; Course</a>
       <a href="benchmarks.html">Benchmarks</a>
     </nav>
@@ -74,9 +75,9 @@
 
 <header class="page-header">
   <div class="container">
-    <p class="eyebrow">For FP &amp; PLT</p>
+    <p class="eyebrow">Ker for FP &amp; Language Design</p>
     <h1 class="display-title">The semantics, <em>with receipts</em></h1>
-    <p class="lead lens-deep">Ker is strict, effect-typed and reference-counted. This page states what that means precisely, shows compiler-verified programs for each claim, and ends with a feature matrix that includes the things Haskell, OCaml, Rust and Koka do better. Every Ker listing on this page is a file in <code>site/snippets/</code> that passes <code>ker check --strict</code> and <code>ker test</code> and prints the same bytes under the evaluator and native AddressSanitizer builds.</p>
+    <p class="lead lens-deep">Ker is strict, effect-typed and reference-counted. Written for functional programmers and readers of programming language theory, this page states what that means precisely, shows compiler-verified programs for each claim, and ends with a feature matrix that includes the things Haskell, OCaml, Rust and Koka do better. Every Ker listing on this page is a file in <code>site/snippets/</code> that passes <code>ker check --strict</code> and <code>ker test</code> and prints the same bytes under the evaluator and native AddressSanitizer builds.</p>
     <p class="lead lens-simple">This page is the technical tour. You are reading it in <strong>Start Simple</strong>, so each section opens with a plain-language summary; switch to <strong>Go Deep</strong> in the top bar for the full detail. If you are new to functional programming, <a href="learn.html">Learn</a> is the better place to start.</p>
     <nav class="section-nav" aria-label="On this page">
       <a href="#effects"><span class="section-num">§1</span> Effects &amp; <code>Mask[L]</code></a>
@@ -157,14 +158,14 @@ atomic(60)  = Ok(alice=40, bob=60)
           <table class="data-table">
             <thead><tr><th>Declared as</th><th>Clause may</th><th>Native lowering</th></tr></thead>
             <tbody>
-              <tr><td><code>load(k) -> Int</code></td><td>must end in a tail <code>resume</code> or a <code>Never</code> expression</td><td>direct call; no continuation</td></tr>
-              <tr><td><code>ctl yield(v) -> Unit</code></td><td>resume at most once, drop, or post-process</td><td>one-shot; heap continuation only if the clause resumes later</td></tr>
+              <tr><td><code>load(k) -> Int</code></td><td>must end in a tail <code>resume</code> or a <code>Never</code> expression</td><td>evidence passing; a direct call when the handler is statically resolved; no continuation</td></tr>
+              <tr><td><code>ctl yield(v) -> Unit</code></td><td>resume at most once, drop, or post-process</td><td>one-shot; a tail resume compiles to a direct/evidence call; a non-tail resume with a pure postlude is tape-recorded (one heap tape record per op, not counted by <code>continuation_allocs</code>) or captured as a heap continuation (counted)</td></tr>
               <tr><td><code>multi flip(p) -> Bool</code></td><td>resume zero, one or many times</td><td>heap continuation per capture</td></tr>
               <tr><td><code>fail(m) -> Never</code></td><td>no <code>resume</code>; runs after inner <code>finally</code> clauses unwind</td><td>abortive unwind</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="lens-deep">Forgetting <code>resume()</code> in a plain clause is a compile error, not a silent abort. The measured costs on an M5 Max (<a href="benchmarks.html#effects">§6 of the benchmarks</a>): a tail-resumptive state loop runs 1,000,000 steps in <span data-bench="2.000 ms">2.000 ms</span>; <code>ctl</code> at handler depth 1 costs <span data-bench="11.00 ms (11.0 ns/op)">11.00 ms (11.0 ns/op)</span> per million; <code>multi</code> costs <span data-bench="21.00 ms (70.0 ns/op)">21.00 ms (70.0 ns/op)</span> per 300,000 with <span data-bench="continuation_allocs=1200000">continuation_allocs=1200000</span>. You pay for multi-shot only where you declared it.</p>
+        <p class="lens-deep">Forgetting <code>resume()</code> in a plain clause is a compile error, not a silent abort. The measured costs on an M5 Max (<a href="benchmarks.html#effects">§6 of the benchmarks</a>): a tail-resumptive state loop runs 1,000,000 steps in <span data-bench="2.000 ms">2.000 ms</span> (1 ms clock resolution; C baseline <span data-bench="0.872 ms">0.872 ms</span>); <code>ctl</code> at handler depth 1 costs <span data-bench="11.00 ms (11.0 ns/op)">11.00 ms (11.0 ns/op)</span> per million; <code>multi</code> costs <span data-bench="21.00 ms (70.0 ns/op)">21.00 ms (70.0 ns/op)</span> per 300,000 with <span data-bench="continuation_allocs=1200000">continuation_allocs=1200000</span>. You pay for multi-shot only where you declared it.</p>
         <p class="lens-simple">Most questions (like <code>load</code>) are answered on the spot, and the compiler turns them into ordinary function calls: the program above reports <code>continuation_allocs=0</code>. Only the rarer "answer more than once" kind, used for things like probability, costs extra, and you have to ask for it by name with <code>multi</code>.</p>
       </div>
     </div>
@@ -216,7 +217,7 @@ Monte Carlo (seed=42) = 0.36072
       <div class="stack">
         <h3>Backpropagation as a <code>ctl</code> handler</h3>
         <p class="lens-simple">Training a model needs the "backward pass": walking the calculation in reverse to see how each input affected the error. Here the forward step happens before <code>resume</code> and the backward step after it, so the handler is the whole algorithm in 20 lines.</p>
-        <p class="lens-deep">Each clause computes the primal, resumes with a fresh tape id, and applies the chain rule to the gradient map on the way out: the continuation is the tape. All three operations are <code>ctl</code> and resume exactly once, so the native run reports <code>continuation_allocs=0</code> and <code>adt_reuses=2420</code> as gradient dictionaries are updated in place. The production path is compile-time AD (§4); this is the same idea expressed as a library.</p>
+        <p class="lens-deep">Each clause computes the primal, resumes with a fresh tape id, and applies the chain rule to the gradient map on the way out: conceptually, the continuation is the tape. All three operations are <code>ctl</code>, resume exactly once and run a pure postlude. The handler qualifies for the tape transform, so <code>continuation_allocs=0</code>, while each operation still allocates a tape record (<code>allocs=18527</code> on this run's exit line; 197 ns/op in the benchmark, <span data-bench="197.00 ms">197.00 ms</span> for 1,000,000 ops). Gradient dictionaries are updated in place (<code>adt_reuses=2420</code>). The production path is compile-time AD (§4); this is the same idea expressed as a library.</p>
         <div class="code-card">
           <div class="code-header">
             <div class="code-header-left"><span class="code-filename">site/snippets/05_reverse_ad.ker · lines 16–45</span><span class="code-badge">verified</span></div>
@@ -272,7 +273,85 @@ loss = 0.000000
       <div class="callout callout-warn">
         <div class="callout-title"><code>OneShot[e]</code>: no <code>finally</code> under <code>multi</code></div>
         <p class="lens-simple">Cleanup code ("close this file when done") must run exactly once. Ker refuses to compile cleanup inside code that might be re-run several times by a <code>multi</code> handler, instead of closing the file twice or not at all.</p>
-        <p class="lens-deep">Pairing resource cleanup with nondeterminism is the classic hole of <code>bracket</code> over a <code>ListT</code>-style monad: one acquisition, an unclear number of releases. In Ker a <code>finally</code> clause requires <code>OneShot</code> on the body, <code>return</code> and <code>finally</code> rows, so a <code>multi</code> operation that could duplicate the cleanup is a type error. Cleanup runs once per acquisition, in LIFO order, on return, abort or cancellation; fatal traps (overflow, bounds, contract failure) skip it by design and exit with code 3.</p>
+        <p class="lens-deep">Pairing resource cleanup with nondeterminism means one acquisition and an unclear number of releases. Haskell prevents this by giving <code>ContT</code>/<code>LogicT</code> no <code>MonadUnliftIO</code>/<code>MonadMask</code> instance; Ker expresses the same restriction directly as <code>OneShot</code> on the effect row of a <code>finally</code> block. A <code>finally</code> clause requires <code>OneShot</code> on the body, <code>return</code> and <code>finally</code> rows, so a <code>multi</code> operation that could duplicate the cleanup is a type error. Cleanup runs once per acquisition, in LIFO order, on return, abort or cancellation; fatal traps (overflow, bounds, contract failure) skip it by design and exit with code 3.</p>
+      </div>
+    </div>
+
+    <div class="split mt-3" id="mask">
+      <div class="code-card">
+        <div class="code-header">
+          <div class="code-header-left"><span class="code-filename">site/snippets/15_mask_parametricity.ker</span><span class="code-badge">verified</span></div>
+          <button type="button" class="copy-btn" data-copy-code="#fp-mask">Copy</button>
+        </div>
+        <pre class="has-lines" data-snippet="15_mask_parametricity.ker"><code id="fp-mask">// Effect parametricity via compiler-inserted `Mask[Ask]`:
+// a private handler cannot capture a callback's `Ask` hidden in `e`.
+
+effect Ask { ask() -&gt; Int }
+
+/// Handles `Ask` privately with `7`. Because `f` is polymorphic in `e`, Ker inserts
+/// `Mask[Ask]` around `f()` while a direct `ask()` in the same scope still sees `7`.
+fn with_inner(f: () -&gt; Int ! e) -&gt; (Int, Int) ! e {
+  handle { (ask(), f()) } {
+    ask() =&gt; resume(7),
+  }
+}
+
+fn run_outer() -&gt; (Int, Int) {
+  handle { with_inner(fn() { ask() }) } {
+    ask() =&gt; resume(1),
+  }
+}
+
+test "Mask[Ask] prevents inner handler from capturing callback's Ask" {
+  let (inner_direct, callback) = run_outer()
+  assert inner_direct == 7
+  assert callback == 1
+}
+
+fn main() ! Console {
+  let (inner_direct, callback) = run_outer()
+  println("direct ask() in with_inner = {inner_direct}")
+  println("callback f() via Mask[Ask] = {callback}")
+}</code></pre>
+        <div class="terminal-pane" data-tabs>
+          <div class="terminal-bar">
+            <div class="terminal-modes" role="tablist" aria-label="Receipts for 15_mask_parametricity.ker">
+              <button type="button" class="term-mode-btn is-active" role="tab" data-tab="native" aria-selected="true">native + ASan</button>
+              <button type="button" class="term-mode-btn" role="tab" data-tab="test" aria-selected="false">ker test</button>
+              <button type="button" class="term-mode-btn" role="tab" data-tab="audit" aria-selected="false">ker audit</button>
+            </div>
+            <span class="terminal-status">outer=1, inner=7</span>
+          </div>
+<div class="terminal-output tab-panel" data-tab-panel="native"><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/15_mask_parametricity.ker
+direct ask() in with_inner = 7
+callback f() via Mask[Ask] = 1
+<span class="term-stat">STATS label=exit allocs=6 adt_allocs=0 reuses=0 adt_reuses=0 frees=6 live_bytes=0 continuation_allocs=0</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="test" hidden><span class="term-prompt">$ </span>ker test --no-cache site/snippets/15_mask_parametricity.ker
+<span class="term-dim">running 1 test(s) from site/snippets/15_mask_parametricity.ker (seed 42, 100 samples per prop)</span>
+  <span class="term-ok">ok</span>    test "Mask[Ask] prevents inner handler from capturing callback's Ask"
+
+<span class="term-ok">result: 1 passed, 0 failed</span></div>
+<div class="terminal-output tab-panel" data-tab-panel="audit" hidden><span class="term-prompt">$ </span>ker audit site/snippets/15_mask_parametricity.ker
+<span class="term-dim">capability audit: site/snippets/15_mask_parametricity.ker</span>
+<span class="term-dim">source digest: 1535fcee0cc2b81bfae4ff696a4da60cc2deac9ad988f56037288586eed76566 (ker 1.2.0)</span>
+program (main) needs: Stderr, Stdin, Stdout
+
+  main        Stderr, Stdin, Stdout
+                termination: proved, may_trap: true, may_overflow: false
+                leaf sinks: Stdout.println
+                Stderr: main -&gt; (declared in the signature)
+                Stdin: main -&gt; (declared in the signature)
+                Stdout: main -&gt; Stdout.println
+  run_outer   <span class="term-ok">PURE/TOTAL</span>
+                termination: proved, may_trap: true, may_overflow: false
+  with_inner  effects of its function arguments
+                termination: proved, may_trap: true, may_overflow: false</div>
+        </div>
+      </div>
+      <div class="stack">
+        <h3>Masking, checked by a running program</h3>
+        <p class="lens-simple"><code>with_inner</code> answers the question <code>ask()</code> privately with <code>7</code>, and it also runs a function you hand it. Your function's <code>ask()</code> still reaches <em>your</em> answer, <code>1</code>, not the helper's private one. The helper's own direct <code>ask()</code> gets <code>7</code>. The test asserts both, and the evaluator and the native build print the same two lines.</p>
+        <p class="lens-deep"><code>with_inner</code> is generic in <code>e</code> and handles <code>Ask</code> itself. At the call in <code>run_outer</code>, <code>e</code> is instantiated with <code>Ask</code>, yet the callback's <code>ask()</code> is not captured by <code>with_inner</code>'s handler: elaboration weakens <code>f()</code> under the rigid row variable and inserts <code>Mask[Ask]</code>, so the operation skips one <code>Ask</code> handler and reaches <code>run_outer</code>'s (<code>resume(1)</code>). A direct <code>ask()</code> in the same handled scope still sees <code>7</code>. That is effect parametricity: a function generic in <code>e</code> cannot observe or intercept the effects hidden in <code>e</code>. The receipt is the program itself: <code>outer=1</code> for the callback, <code>inner=7</code> for the direct question, asserted by <code>ker test</code> and identical under the evaluator and native ASan.</p>
       </div>
     </div>
 
@@ -283,8 +362,8 @@ loss = 0.000000
         <tbody>
           <tr><td>Effects in types</td><td>class constraints over a transformer stack</td><td>type-level list <code>Eff es</code> over <code>IO</code></td><td>row types</td><td class="cell-ker">row types <code>! {E | e}</code></td></tr>
           <tr><td>Semantics of combination</td><td>order of transformers</td><td>order of <code>run</code> functions</td><td>handler nesting</td><td class="cell-ker">handler nesting; order of <code>with</code> lines</td></tr>
-          <tr><td>Multi-shot resumption</td><td>via <code>ListT</code> / <code>LogicT</code></td><td>no general multi-shot continuations</td><td>yes</td><td class="cell-ker">yes, only for <code>multi</code> operations</td></tr>
-          <tr><td>Tail-resumptive operations</td><td>dictionary passing, specialisation-dependent</td><td>call through the effect environment</td><td>evidence passing, run in place</td><td class="cell-ker">direct calls, <code>continuation_allocs=0</code></td></tr>
+          <tr><td>Multi-shot resumption</td><td>via <code>ContT</code> or <code>LogicT</code> (<code>mtl</code> has no <code>ListT</code>)</td><td>no general multi-shot continuations</td><td>yes</td><td class="cell-ker">yes, only for <code>multi</code> operations</td></tr>
+          <tr><td>Tail-resumptive operations</td><td>dictionary passing, specialisation-dependent</td><td>call through the effect environment</td><td>evidence passing, run in place</td><td class="cell-ker">evidence passing; tail-resumptive clauses compile to direct calls when the handler is statically resolved, with zero continuation allocation either way</td></tr>
           <tr><td>Keeping a callback's effects away from an inner handler</td><td>explicit <code>lift</code></td><td>explicit <code>raise</code></td><td>explicit <code>mask</code></td><td class="cell-ker">compiler-inserted <code>Mask[L]</code></td></tr>
         </tbody>
       </table>
@@ -301,7 +380,7 @@ loss = 0.000000
       <p class="eyebrow">§2 · Evaluation and memory</p>
       <h2>Strict values, scoped <code>var</code>, Perceus FBIP</h2>
       <p class="lead lens-simple">Ker evaluates things in the order you write them, frees memory the moment the last reference goes away, and reuses memory in place whenever it safely can. You get the "nothing changes under you" guarantee of immutable data with the speed of editing in place, and no garbage-collector pauses.</p>
-      <p class="lead lens-deep">Call-by-value with Perceus reference counting: precise <code>dup</code>/<code>drop</code> insertion, reuse analysis that turns a match-and-rebuild on a unique cell into an in-place update, destination-passing style for constructor tail calls (TRMC), and cross-function borrow inference. FBIP is a checkable property: <code>@fbip(0)</code> fails the native build if a function would allocate on unique input.</p>
+      <p class="lead lens-deep">Call-by-value with Perceus reference counting: precise <code>dup</code>/<code>drop</code> insertion, reuse analysis that turns a match-and-rebuild on a unique cell into an in-place update, destination-passing style for constructor tail calls (TRMC), and cross-function borrow inference. FBIP is a checkable property: <code>@fbip(0)</code> fails the native build if a function could allocate, or if a call site cannot be shown to pass it unique input.</p>
     </div>
 
     <div class="split">
@@ -398,17 +477,20 @@ sum = 50005000
       <div class="stack">
         <h3>What the counters say</h3>
         <p class="lens-simple">Between the two <code>STATS</code> lines the program reverses a 10,000-element list. <code>adt_allocs=0</code> means it created no new list cells; <code>adt_reuses=10000</code> means it recycled every old one. At exit, <code>live_bytes=0</code>: nothing leaked. If someone later edits <code>reverse_acc</code> so it allocates, the build fails (second tab).</p>
-        <p class="lens-deep">In <code>reverse_acc</code>, the matched <code>Cons(h, t)</code> is dead after the match when <code>xs</code> is unique, so its cell is reused for <code>Cons(h, acc)</code>: <code>adt_allocs=0 adt_reuses=10000</code> in the measurement window. <code>@fbip(0)</code> states that as a contract on unique input; the native compiler checks it (<code>ker check --strict</code> alone does not). On aliased input the same code is still correct: it allocates instead, which is the copy-on-write half of the semantics.</p>
+        <p class="lens-deep">In <code>reverse_acc</code>, the matched <code>Cons(h, t)</code> is dead after the match when <code>xs</code> is unique, so its cell is reused for <code>Cons(h, acc)</code>: <code>adt_allocs=0 adt_reuses=10000</code> in the measurement window. <code>@fbip(0)</code> is a static contract on both the function and its callers: the build fails with <code>E_FBIP</code> if the body could allocate or if any call site cannot be shown to pass a uniquely owned argument (the native compiler checks it; <code>ker check --strict</code> alone does not). Remove <code>@fbip(0)</code> and the exact same code accepts shared input and falls back to copy-on-write (the benchmark's aliased row uses unannotated <code>rev_cow_acc</code>). The only run-time fallback inside <code>@fbip</code> is a multi-shot resume.</p>
         <div class="table-wrap">
           <table class="data-table">
             <thead><tr><th>Workload (BENCHMARKS.md §6, §3)</th><th class="num">Unique</th><th class="num">Aliased</th></tr></thead>
             <tbody>
-              <tr><td>List reverse, 100,000 cells</td><td class="num cell-ker" data-bench="&lt;1 ms">&lt;1 ms</td><td class="num" data-bench="2.000 ms">2.000 ms</td></tr>
+              <tr><td>List reverse, 100,000 cells (aliased: unannotated <code>rev_cow_acc</code>)</td><td class="num cell-ker" data-bench="&lt;1 ms">&lt;1 ms</td><td class="num" data-bench="2.000 ms">2.000 ms</td></tr>
               <tr><td>└ <code>--stats</code></td><td class="num" data-bench="`adt_allocs=0`, `adt_reuses=100000`"><code>adt_allocs=0</code>, <code>adt_reuses=100000</code></td><td class="num" data-bench="`adt_allocs=100000`, `adt_reuses=0`"><code>adt_allocs=100000</code>, <code>adt_reuses=0</code></td></tr>
+              <tr><td>Red-black tree, 50,000 inserts (aliased keeps every snapshot)</td><td class="num cell-ker" data-bench="28.00 ms">28.00 ms</td><td class="num" data-bench="35.00 ms">35.00 ms</td></tr>
+              <tr><td>└ <code>--stats</code> (both runs)</td><td class="num" data-bench="`adt_reuses=50000`, `adt_allocs=1592641`"><code>adt_reuses=50000</code>, <code>adt_allocs=1592641</code></td><td class="num" data-bench="Rust `BTreeSet`: 3.125 ms">Rust <code>BTreeSet</code>: 3.125 ms</td></tr>
               <tr><td><code>Dict</code> overwrite ×100,000 (N = 1,000,000)</td><td class="num cell-ker" data-bench="10.00 ms">10.00 ms</td><td class="num" data-bench="45.00 ms (0.45 us/op)">45.00 ms (0.45 us/op)</td></tr>
             </tbody>
           </table>
         </div>
+        <p class="code-caption">The red-black tree is the honest counterexample: Rust's mutable <code>BTreeSet</code> takes 3.125 ms for the same inserts. Reuse currently fires on direct match-and-rebuild; rebalancing through helper functions mostly allocates.</p>
       </div>
     </div>
 
@@ -416,7 +498,7 @@ sum = 50005000
       <div class="card">
         <div class="card-kicker">Scoped state</div>
         <h3><code>var</code> is <code>State@x</code></h3>
-        <p class="lens-simple">A <code>var</code> is a variable you can reassign, but only inside the block that owns it. No other function can see it change.</p>
+        <p class="lens-simple">A <code>var</code> is a variable you can reassign. A var is confined to its lexical scope (closures inside the same scope can capture it; it never escapes as an aliasable pointer across arbitrary references).</p>
         <p class="lens-deep">An uncaptured <code>var</code> is a local binding. When a closure or <code>with</code> continuation captures it mutably, it carries a fresh scoped <code>State@x</code> instance in its row and cannot escape the <code>var</code>'s scope (the same skolem-escape and <code>!Send</code> check as scoped capabilities). So <code>update_demo</code>, which assigns through <code>var b</code>, is still a pure <code>total fn</code>.</p>
       </div>
       <div class="card">
@@ -443,8 +525,8 @@ sum = 50005000
     <div class="section-header">
       <p class="eyebrow">§3 · Propositions</p>
       <h2>Law Zero, hidden <code>Diverge</code>, <code>total fn</code>, executable laws</h2>
-      <p class="lead lens-simple">Ker checks three kinds of promise. Comparisons always behave sensibly, even for the odd floating-point value <code>NaN</code>. Functions marked <code>total</code> are proven to finish without crashing. And rules a type claims to follow are tested automatically.</p>
-      <p class="lead lens-deep">Lawfulness is the default rather than a convention: <code>Ord : Eq</code> with <code>==</code>, <code>&lt;</code> and <code>cmp</code> agreeing for every type; termination as a tracked (hidden) effect; partiality discharged as proof obligations inside <code>total fn</code>; and trait laws that <code>ker test</code> samples against every <code>impl</code>, with only <em>proved</em> laws licensing rewrites.</p>
+      <p class="lead lens-simple">Ker checks three kinds of promise. Comparisons always behave sensibly, even for the odd floating-point value <code>NaN</code>. Functions marked <code>total</code> are proven to finish, never to divide by zero and never to read past the end of a list; integer overflow can still stop them, and <code>ker audit</code> says where. And rules a type claims to follow are tested automatically.</p>
+      <p class="lead lens-deep">Lawfulness is the default rather than a convention: <code>Ord : Eq</code> with <code>==</code>, <code>&lt;</code> and <code>cmp</code> agreeing for every built-in and derived instance; termination as a tracked (hidden) effect; partiality discharged as proof obligations inside <code>total fn</code>; and trait laws that <code>ker test</code> samples against every concrete <code>impl</code> as property tests, not proofs.</p>
     </div>
 
     <div class="grid-3">
@@ -520,7 +602,7 @@ total fn indexed_sum(xs: Array[Int]) -&gt; Int {
 program (main) needs: Stderr, Stdin, Stdout
 
   indexed_sum  <span class="term-ok">PURE/TOTAL</span>
-                 termination: proved, may_trap: true, may_overflow: false
+                 termination: proved, may_trap: true, may_overflow: true
                  obligations: 1 proved, 0 unproved; ensures: 0/0 proved
   main         Stderr, Stdin, Stdout
                  termination: proved, may_trap: true, may_overflow: true
@@ -566,7 +648,7 @@ impl Combine[Longest] {
         <div class="terminal-pane">
 <div class="terminal-output"><span class="term-prompt">$ </span>ker audit site/snippets/07_executable_law.ker
 <span class="term-dim">capability audit: site/snippets/07_executable_law.ker</span>
-<span class="term-dim">source digest: a902e9c2929952ed6b5c47e841a3845c3c0e9f9d6878c85614aefc053ad2061b (ker 1.2.0)</span>
+<span class="term-dim">source digest: 428b008500621ea478f4025ac3b214f6a65081c11c1497b20813d843393c5948 (ker 1.2.0)</span>
 program (main) needs: Diverge, Stderr, Stdin, Stdout
 
   Combine[Longest].combine  Diverge
@@ -595,20 +677,22 @@ laws (3 total, 0 @unlawful; only proved laws license rewrites):
       <div class="stack-sm">
         <h3>Law Zero</h3>
         <p class="lens-simple">In most languages <code>NaN == NaN</code> is false, which quietly breaks sorting, dictionary keys and deduplication. Ker uses one consistent ordering (NaN sorts last) and keeps the IEEE rule available under a clear name, <code>float::ieee_eq</code>.</p>
-        <p class="lens-deep">Haskell's <code>Ord Double</code> violates its own laws at NaN; Rust refuses <code>Ord</code> for <code>f64</code> and makes you choose <code>total_cmp</code>; OCaml's <code>compare</code> is total while <code>=</code> is IEEE, so they disagree. Ker picks the NumPy total order (NaN last, <code>-0.0 == 0.0</code>) for <code>==</code>, <code>&lt;</code> and <code>cmp</code> alike, which makes derived instances, <code>Set</code> and <code>SortedDict</code> lawful by construction. The visible cost: <code>Dict</code> equality is insertion-order-sensitive; <code>dict::same_bindings</code> and <code>SortedDict</code> give the other equality.</p>
+        <p class="lens-deep">Haskell's <code>Ord Double</code> violates its own laws at NaN; Rust refuses <code>Ord</code> for <code>f64</code> and makes you choose <code>total_cmp</code>; OCaml's <code>compare</code> is total while <code>=</code> is IEEE, so they disagree. Ker picks the NumPy total order (NaN last, <code>-0.0 == 0.0</code>) for <code>==</code>, <code>&lt;</code> and <code>cmp</code> alike, which makes derived instances, <code>Set</code> and <code>SortedDict</code> lawful by construction. Law Zero holds for all built-in and derived <code>Eq</code>/<code>Ord</code> instances. Hand-written <code>Eq</code>/<code>Ord</code> impls are trusted, not checked, in 1.2. The visible cost: <code>Dict</code> equality is insertion-order-sensitive; <code>dict::same_bindings</code> and <code>SortedDict</code> give the other equality.</p>
+        <p class="lens-deep">The documented substitutability caveat: <code>-0.0 == 0.0</code>, yet five IEEE/bit-level observers (<code>1.0/x</code>, <code>atan2</code>, <code>copysign</code>, <code>signbit</code>, <code>to_bits</code>) distinguish them. Equal floats are interchangeable everywhere except through those five.</p>
       </div>
       <div class="stack-sm">
         <h3>Hidden <code>Diverge</code> and <code>total fn</code></h3>
-        <p class="lens-simple">A plain function may loop forever or stop on a bad input; that's allowed, and <code>ker audit</code> reports it. A <code>total fn</code> must prove it does neither, before the program runs.</p>
-        <p class="lens-deep">Every non-<code>total</code> function carries an implicit <code>Diverge</code>, which <code>ker audit</code> surfaces (note the trait methods in the <code>07</code> audit: <code>termination: may-diverge</code>). A <code>total fn</code> must prove termination (structural recursion or a decreasing measure) and discharge every domain obligation (<code>xs[i]</code>, <code>d[k]</code>, division, <code>assert</code>, callee <code>requires</code>, and <code>total</code> trait methods even when the impl omits <code>total</code>) from <code>requires</code>, guards or loop ranges, or it fails with <code>E_TOTAL_OBLIGATION</code>. Overflow, OOM and stack depth are reported separately (<code>may_overflow</code>), not hidden inside "total". <code>--contracts=verify-proved</code> re-checks every proved fact at run time as a prover oracle.</p>
+        <p class="lens-simple">A plain function may loop forever or stop on a bad input; that's allowed, and <code>ker audit</code> reports it. A <code>total fn</code> must prove, before the program runs, that it finishes and that conditions like nonzero divisors and in-bounds indices hold. Checked integer arithmetic can still trap on overflow (shown as <code>may_overflow: true</code> in <code>ker audit</code>).</p>
+        <p class="lens-deep">An unmarked <code>pub fn</code>, trait method, or local <code>fn</code> carries an implicit <code>Diverge</code>; a private <code>fn</code> gets one only when the termination check cannot rule out divergence. <code>ker audit</code> surfaces it (note the trait methods in the <code>07</code> audit: <code>termination: may-diverge</code>). A <code>total fn</code> must prove termination (structural recursion or a decreasing measure) and discharge every domain obligation (<code>xs[i]</code>, <code>d[k]</code>, division, <code>assert</code>, callee <code>requires</code>, and <code>total</code> trait methods even when the impl omits <code>total</code>) from <code>requires</code>, guards or loop ranges, or it fails with <code>E_TOTAL_OBLIGATION</code>. Overflow, OOM and stack depth are reported separately, not hidden inside "total": <code>PURE/TOTAL</code> in audit output means an empty effect row with termination proved; domain checks live on the obligations line, and <code>may_trap</code> covers checked integer overflow, boundary <code>requires</code> checks, and builtins. That is why <code>indexed_sum</code> above reads <code>PURE/TOTAL</code> with <code>may_overflow: true</code>.</p>
+        <p class="lens-deep">Domain and contract obligations are discharged by a small interval and linear-arithmetic abstract interpreter (no SMT solver, no proof terms). A <code>total fn</code> vouches for named callees, not arbitrary function parameters. Proved checks are erased by default, and <code>--contracts=verify-proved</code> re-checks every proved fact at run time, aborting with <code>E_PROVER_SOUNDNESS_BUG</code> if the prover ever disagrees with reality.</p>
       </div>
     </div>
 
     <div class="split mt-2">
       <div class="stack-sm">
-        <h3>Laws are tests, and sometimes proofs</h3>
-        <p class="lens-simple">The <code>Combine</code> trait says "combining with <code>unit()</code> changes nothing" and "grouping doesn't matter". <code>ker test</code> checks these rules for every implementation, with 100 random samples each, and shrinks any failure to the smallest example.</p>
-        <p class="lens-deep"><code>law</code> declarations live in the trait and are sampled against every <code>impl</code> with generated, shrunk inputs (100 per law by default, seeded). The audit labels each law <code>tested</code>, <code>proved</code>, <code>unlawful</code> or <code>unchecked</code>; only <code>proved</code> laws license optimizer rewrites, so a sampled law never changes the meaning of code. Breaking the unit (<code>"a"</code> instead of <code>""</code>) fails both unit laws with counterexample <code>Longest { word: "" }</code> and a replay command.</p>
+        <h3>Laws are property tests</h3>
+        <p class="lens-simple">The <code>Combine</code> trait says "combining with <code>unit()</code> changes nothing" and "grouping doesn't matter". <code>ker test</code> checks these rules for every implementation, with 100 random samples each, and shrinks any failure to the smallest example. They are tests, not proofs.</p>
+        <p class="lens-deep">In Ker 1.2, every law is sampled (100 seeded cases, shrunk on failure) against every concrete impl; generic impls are reported unchecked. None is proved and no optimizer rewrite depends on a law; <code>proved</code> is a reserved audit status. <code>law</code> declarations live in the trait, and the audit labels each one (here: <code>tested by `ker test` (sampled, not proved)</code>). Breaking the unit (<code>"a"</code> instead of <code>""</code>) fails both unit laws with counterexample <code>Longest { word: "" }</code> and a replay command.</p>
       </div>
       <div class="code-card">
         <div class="code-header"><div class="code-header-left"><span class="code-filename">07 with <code>unit() = Longest { word: "a" }</code></span></div></div>
@@ -672,15 +756,13 @@ fn train_on_device() -&gt; (F32, Tensor[F32, Fin[4]]) ! {DeviceOpen, Throw[Devic
   let vg = device::compile(dev, ad::value_and_grad(mse_loss))
   let upd = device::compile(dev, sgd_step)
   var w = device::to_device(dev, w0)
-  var last_loss = tensor::reduce_sum(tensor::cast_f32(tensor::from_array([0.0])))
-  for i in range(0, 10) {
-    let (lv, g) = vg(w)
+  for _ in range(0, 9) {
+    let (_, g) = vg(w)
     w = upd(device::donate(w), g)
-    if i == 9 {
-      last_loss = tensor::reduce_sum(device::to_host(dev, lv))
-    }
   }
-  (last_loss, device::to_host(dev, w))
+  let (lv, g) = vg(w)
+  let w_final = upd(device::donate(w), g)
+  (tensor::reduce_sum(device::to_host(dev, lv)), device::to_host(dev, w_final))
 }
 
 test "device session trains F32 weights with donated buffers" {
@@ -704,7 +786,7 @@ fn main() ! {Console, DeviceOpen} {
 <div class="terminal-output"><span class="term-prompt">$ </span>ker run --native-only --asan --stats site/snippets/10_tensor_ad_device.ker
 loss = 0.54043204
 w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])
-<span class="term-stat">STATS label=exit allocs=161 adt_allocs=16 reuses=20 adt_reuses=0 frees=161 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=10 device_donation_misses=10</span></div>
+<span class="term-stat">STATS label=exit allocs=151 adt_allocs=15 reuses=21 adt_reuses=1 frees=151 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=10 device_donation_misses=10</span></div>
         </div>
       </div>
       <div class="stack">
@@ -716,20 +798,20 @@ w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])
           <li><strong>Devices as capabilities.</strong> <code>with dev &lt;- device::open("reference")</code> mints a skolem <code>d</code>, a handle <code>Device[d]</code> and the effect <code>Device@d</code>. Neither the handle, a <code>DeviceTensor[T, S, d]</code>, nor a closure performing <code>Device@d</code> may leave the block (<code>E_DEVICE_ESCAPE</code>), and none is <code>Send</code>.</li>
           <li><strong>Donation.</strong> <code>device::donate(w)</code> offers <code>w</code>'s buffer to the kernel. The built-in <code>"reference"</code> device borrows instead, which the counters report honestly as <code>device_donation_misses=10</code>; the Metal plugin accepts donations (88 in the MLP benchmark below).</li>
         </ul>
-        <p class="lens-simple">Line 18 opens a device, lines 19–20 compile the gradient and the update step for it, and the loop trains four numbers toward <code>[1, 2, 3, 4]</code>. The device handle can't be smuggled out of the block, so you can never use a GPU buffer after its session closes. On the built-in CPU device the run ends with <code>device_live_bytes=0</code>: every device buffer was freed.</p>
+        <p class="lens-simple">Line 18 opens a device, lines 19–20 compile the gradient and the update step for it, and lines 22–27 take ten training steps that move four numbers toward <code>[1, 2, 3, 4]</code>. The device handle can't be smuggled out of the block, so you can never use a GPU buffer after its session closes. On the built-in CPU device the run ends with <code>device_live_bytes=0</code>: every device buffer was freed.</p>
       </div>
     </div>
 
     <div class="kpi-grid cols-3 mt-2">
       <div class="kpi-card">
         <div class="kpi-value accent" data-bench="13.95 TF/s">13.95 TF/s</div>
-        <div class="kpi-label">Metal F32 matmul, 4096², resident</div>
-        <div class="kpi-sub">CPU <code>accelerate</code>: <span data-bench="53.00 ms (2.59 TF/s)">53.00 ms (2.59 TF/s)</span></div>
+        <div class="kpi-label">Metal F32 matmul, 4096², resident (excludes host↔GPU transfers)</div>
+        <div class="kpi-sub"><span data-bench="9.85 ms">9.85 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end; CPU <code>accelerate</code>: <span data-bench="53.00 ms (2.59 TF/s)">53.00 ms (2.59 TF/s)</span></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-value accent" data-bench="55.79x">55.79x</div>
-        <div class="kpi-label">20-step MLP training vs CPU</div>
-        <div class="kpi-sub"><span data-bench="14.0 ms">14.0 ms</span> on Metal vs <span data-bench="781.0 ms">781.0 ms</span>, <code>device_live_bytes</code> 0</div>
+        <div class="kpi-label">20-step MLP training vs Ker's CPU backend</div>
+        <div class="kpi-sub"><span data-bench="14.0 ms">14.0 ms</span> on Metal vs <span data-bench="781.0 ms">781.0 ms</span>, <code>device_live_bytes</code> 0. No external MLX/PyTorch baseline measured; NumPy is ~38x faster than that CPU backend on the small MLP.</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-value" data-bench="0.800 ms">0.800 ms</div>
@@ -797,15 +879,15 @@ w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])
           <li><strong>Trust is a reviewed, pinned certificate.</strong> A <code>trusted pure</code> entry pins the C symbol, the package's native digest and the source digest of the wrapper and every helper it reaches; editing any of them voids it. It erases <code>Foreign</code> and <code>Diverge</code> for that wrapper only. Without <code>thread_safe = true</code> a hidden marker follows the wrapper through aliases, closures and fields and keeps it off other threads (<code>E_FOREIGN_NOT_THREAD_SAFE</code>).</li>
           <li><strong>No foreign code in the evaluator or in hermetic tests.</strong> <code>--eval</code>, <code>--record</code> and <code>--replay</code> refuse externs (<code>E_EVAL_FOREIGN</code>); a <code>test</code> reaches C only through certified wrappers.</li>
         </ul>
-        <p class="lens-simple">In short: C code is allowed, but it is fenced. It must be part of the package's own source, its declarations are checked, it can't see Ker's memory, and anything calling it says <code>Foreign</code> in its signature, unless a named reviewer signed off on that exact code, and the sign-off breaks the moment the code changes.</p>
+        <p class="lens-simple">In short: C code is allowed, but it is fenced. It must be part of the package's own source, and anything calling it says <code>Foreign</code> in its signature, unless a named reviewer signed off on that exact code, and the sign-off breaks the moment the code changes. Native C code is part of your trusted base once granted <code>NativeFFI</code>; Ker checks the typed boundary (passing strings/bytes as borrowed pointer+length) and isolates opaque handles, so nothing reaches C without explicit manifest permission.</p>
       </div>
     </div>
 
     <div class="grid-2 mt-3">
       <div class="stack-sm">
         <h3>Sans-I/O TLS: <code>ker_http</code></h3>
-        <p class="lens-deep"><code>packages/ker-http</code> is an HTTP/1.1 client whose TLS is OpenSSL 3 driven entirely through memory BIOs. The C shim never touches the network: requests are written against a <code>Transport</code> effect (<code>dial</code>, <code>send</code>, <code>recv</code>, <code>close</code>), <code>ker_http::with_net</code> handles it with <code>Net</code>, and <code>ker_http::with_mock</code> handles it with scripted replies for tests. <code>tests/v12_ker_http.rs</code> compiles the shim and fails on any of 18 forbidden imports (<code>socket</code>, <code>connect</code>, <code>getaddrinfo</code>, <code>getenv</code>, <code>fopen</code>, <code>open</code>, <code>dlopen</code>, <code>exec*</code>, <code>system</code>, <code>popen</code>, …). The package's own suite is 14 Ker tests.</p>
-        <p class="lens-simple">The package that does HTTPS keeps all the networking in Ker, where your <code>ker.caps</code> decides which hosts it may reach. Its C part only encrypts and decrypts bytes in memory, and a test fails the build if that C code ever gains the ability to open a socket, read a file or run a program.</p>
+        <p class="lens-deep"><code>packages/ker-http</code> is an HTTP/1.1 client whose TLS is OpenSSL 3 driven entirely through memory BIOs. The C shim never touches the network: requests are written against a <code>Transport</code> effect (<code>dial</code>, <code>send</code>, <code>recv</code>, <code>close</code>), <code>ker_http::with_net</code> handles it with <code>Net</code>, and <code>ker_http::with_mock</code> handles it with scripted replies for tests. <code>tests/v12_ker_http.rs</code> compiles the shim and fails on any of 18 forbidden imports (<code>socket</code>, <code>connect</code>, <code>getaddrinfo</code>, <code>getenv</code>, <code>fopen</code>, <code>open</code>, <code>dlopen</code>, <code>exec*</code>, <code>system</code>, <code>popen</code>, …). The audited C shim imports none of 18 forbidden socket, DNS, env, file, or exec symbols (<code>nm -u kh_tls.o</code>) and never hands OpenSSL a file descriptor. When no custom CA bundle is passed, OpenSSL itself reads the system CA store (with <code>OPENSSL_INIT_NO_LOAD_CONFIG</code> disabling config loading). <code>libssl</code> and <code>libcrypto</code> remain in the trusted base. The package's own suite is 14 Ker tests.</p>
+        <p class="lens-simple">The package that does HTTPS keeps all the networking in Ker, where your <code>ker.caps</code> decides which hosts it may reach. Its own C code only encrypts and decrypts bytes in memory, and a test fails the build if that C code ever gains the ability to open a socket, read a file or run a program. OpenSSL, the library it calls, is still trusted code: when you don't pass your own certificate bundle, OpenSSL reads the system's certificate store.</p>
         <div class="code-card">
           <div class="code-header"><div class="code-header-left"><span class="code-filename">nm -u kh_tls.o · macOS arm64</span><span class="code-badge">0 forbidden</span></div></div>
 <div class="terminal-output"><span class="term-prompt">$ </span>nm -u kh_tls.o
@@ -911,10 +993,10 @@ target = "metal:0"</code></pre>
           <tr><td>Effects in function types</td><td class="cell-ker">row-polymorphic rows</td><td>monads, class constraints</td><td>not tracked (handlers untyped)</td><td>not tracked</td><td>row-polymorphic rows</td></tr>
           <tr><td>Effect handlers</td><td class="cell-ker">deep; plain, <code>ctl</code>, <code>multi</code>, <code>Never</code></td><td>libraries</td><td>native, one-shot</td><td><span class="verdict-no">no</span></td><td>native, multi-shot</td></tr>
           <tr><td>Memory management</td><td class="cell-ker">Perceus RC + reuse</td><td>tracing GC</td><td>tracing GC</td><td>ownership + borrow checker</td><td>Perceus RC + reuse</td></tr>
-          <tr><td>Checked allocation-free code</td><td class="cell-ker"><code>@fbip(0)</code></td><td><span class="verdict-no">no</span></td><td><span class="verdict-no">no</span></td><td>allocation is explicit</td><td><code>fip</code></td></tr>
+          <tr><td>Checked allocation-free code</td><td class="cell-ker"><code>@fbip(0)</code></td><td><span class="verdict-no">no</span></td><td><span class="verdict-no">no</span> in mainline OCaml; Jane Street's OxCaml checks <code>[@zero_alloc]</code></td><td>allocation is explicit</td><td><code>fip</code></td></tr>
           <tr><td>Termination tracking</td><td class="cell-ker"><code>total fn</code>, hidden <code>Diverge</code></td><td><span class="verdict-no">no</span></td><td><span class="verdict-no">no</span></td><td><span class="verdict-no">no</span></td><td><code>div</code> effect</td></tr>
           <tr><td>Float <code>==</code> / ordering</td><td class="cell-ker">total order, laws hold</td><td><code>Ord Double</code> unlawful at NaN</td><td><code>compare</code> total, <code>=</code> IEEE</td><td>no <code>Ord</code>; <code>total_cmp</code> opt-in</td><td>—</td></tr>
-          <tr><td>Executable trait laws</td><td class="cell-ker">built in (<code>law</code>)</td><td>libraries (QuickCheck)</td><td>libraries</td><td>libraries</td><td>—</td></tr>
+          <tr><td>Executable trait laws</td><td class="cell-ker">built in (<code>law</code>), sampled, not proved</td><td>libraries (QuickCheck)</td><td>libraries</td><td>libraries</td><td>—</td></tr>
           <tr><td>Higher-kinded abstraction</td><td class="cell-ker"><span class="verdict-no">no</span></td><td><span class="verdict-yes">yes</span>, plus type families, GADTs</td><td>via functors; GADTs</td><td>GATs only</td><td>—</td></tr>
           <tr><td>Dependency authority</td><td class="cell-ker">none unless granted by digest; nothing runs at build time</td><td>full; Template Haskell runs at build time</td><td>full; ppx rewriters run at build time</td><td>full; <code>build.rs</code> and proc macros run at build time</td><td>full process authority</td></tr>
           <tr><td>Calling C</td><td class="cell-ker"><code>extern "C"</code> in declared packages; typed handles</td><td>FFI, <code>Ptr</code></td><td>externals, C stubs</td><td><code>unsafe</code> FFI, raw pointers</td><td>extern declarations</td></tr>
@@ -927,7 +1009,7 @@ target = "metal:0"</code></pre>
     <div class="grid-2 mt-2">
       <div class="callout callout-warn">
         <div class="callout-title">Choose something else if…</div>
-        you need type-level programming (GHC), the largest systems ecosystem and control over layout (Rust), a mature module system and industrial track record (OCaml), or the research frontier of effect typing (Koka). You also give up raw mutable-collection throughput: Rust's <code>slice::sort</code> is about five times faster than Ker's on a million random integers (<a href="benchmarks.html#sort">benchmarks §1</a>).
+        you need type-level programming (GHC), the largest systems ecosystem and control over layout (Rust), a mature module system and industrial track record (OCaml), the research frontier of effect typing (Koka), or machine-checked proofs and dependent or refinement types (Lean, Idris, Liquid Haskell): Ker's laws are sampled tests and its <code>total fn</code> prover is a small abstract interpreter, not a proof assistant. You also give up raw mutable-collection throughput: Rust's <code>slice::sort</code> is about five times faster than Ker's on a million random integers (<a href="benchmarks.html#sort">benchmarks §1</a>).
       </div>
       <div class="callout callout-ok">
         <div class="callout-title">Choose Ker if…</div>
@@ -958,7 +1040,7 @@ target = "metal:0"</code></pre>
         <h4>Site</h4>
         <ul>
           <li><a href="index.html">Overview</a></li>
-          <li><a href="fp.html">For FP &amp; PLT</a></li>
+          <li><a href="fp.html">FP &amp; Design</a></li>
           <li><a href="learn.html">Learn &amp; Course</a></li>
           <li><a href="benchmarks.html">Benchmarks &amp; security</a></li>
         </ul>
@@ -972,6 +1054,7 @@ target = "metal:0"</code></pre>
           <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
           <li><a href="../course/README.md">The 20-lesson course</a></li>
         </ul>
+        <p class="muted" style="font-size:.8rem">These links open Markdown files in a local Ker repository checkout.</p>
       </div>
       <div class="footer-col">
         <h4>Receipts</h4>
@@ -985,7 +1068,7 @@ target = "metal:0"</code></pre>
     </div>
     <div class="footer-bottom">
       <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
-      <span class="footer-stamp">14/14 site programs re-verified by site/verify_site.py</span>
+      <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>
 </footer>
