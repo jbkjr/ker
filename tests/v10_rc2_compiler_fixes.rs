@@ -296,13 +296,9 @@ fn item04_fbip_zero_allocation_summaries() {
 #[test]
 fn item05_sorted_dict_remove() {
     let t = TempDir::new("sdict");
-    // Scalar keys and values: the evaluator (native code backs this
-    // instance with the runtime's B+ tree).
+    // Scalar keys and values (runtime B+ tree in native): both back ends.
     let src = "fn main() ! Console {\n  let d = sorted_dict::from_array([(3, \"c\"), (1, \"a\"), (2, \"b\")])\n  let d2 = sorted_dict::remove(d, 2)\n  println(show(sorted_dict::entries(d2)))\n  println(show(d2.remove(9).keys()))\n  println(show(sorted_dict::len(sorted_dict::remove(sorted_dict::remove(d, 1), 3))))\n  println(show(d.len()))\n}\n";
-    t.write("scalar.ker", src);
-    let o = ker_in(&t.0, &["run", "--eval", "scalar.ker"]);
-    assert_eq!(code(&o), 0, "{}", both(&o));
-    assert_eq!(text(&o.stdout), "[(1, \"a\"), (3, \"c\")]\n[1, 3]\n1\n3\n");
+    assert_eq!(parity(&t.0, "scalar", src), "[(1, \"a\"), (3, \"c\")]\n[1, 3]\n1\n3\n");
     // Prelude representation: both back ends.
     let src = "fn main() ! Console {\n  let d = sorted_dict::from_array([((2, 1), [1]), ((1, 5), [2, 3]), ((3, 0), [])])\n  let d2 = d.remove((1, 5))\n  println(show(d2.entries()))\n  println(show(sorted_dict::remove(d2, (7, 7)).len()))\n  println(show(sorted_dict::remove(sorted_dict::remove(d2, (2, 1)), (3, 0)).len()))\n}\n";
     assert_eq!(parity(&t.0, "tuple_keys", src), "[((2, 1), [1]), ((3, 0), [])]\n2\n0\n");

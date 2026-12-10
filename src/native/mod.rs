@@ -360,9 +360,68 @@ pub(crate) fn link_tmp_path(output: &Path) -> PathBuf {
     parent.join(format!(".ker-link-{}-{}-{}.tmp", std::process::id(), n, nanos))
 }
 
+fn reject_symlink(target: &Path) -> Result<(), NativeError> {
+    match std::fs::symlink_metadata(target) {
+        Ok(m) if m.file_type().is_symlink() => Err(NativeError::new(
+            "E_TREE_SYMLINK",
+            format!("{} is a symlink; refusing to write build output through a symlink", target.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Write a build artifact (`--keep-c`, `--emit-header`, `--emit-python`) via
+/// a private `create_new` sibling temp file + atomic `rename`, refusing any
+/// symlink at `target` (Daybreak Blue DB-1 TOCTOU hardening). Even if an
+/// attacker swaps `target` to a symlink between the pre-rename `lstat` check
+/// and `rename`, POSIX `rename(2)` replaces the symlink entry itself and
+/// never opens or modifies the symlink target.
+fn write_output_atomic(target: &Path, bytes: &[u8]) -> Result<(), NativeError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    reject_symlink(target)?;
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".ker-out-{}-{}-{}.tmp", std::process::id(), n, nanos));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(NativeError::new("E_IO", format!("{}: {}", target.display(), e))),
+        }
+    };
+    let write_res = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NativeError::new("E_IO", format!("{}: {}", target.display(), e)));
+    }
+    if let Err(e) = reject_symlink(target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        NativeError::new("E_IO", format!("{}: {}", target.display(), e))
+    })
+}
+
 /// Rename the linker's temporary output onto `output` (atomic on one file
 /// system). The temporary file is removed when the rename fails.
 pub(crate) fn publish_linked(tmp: &Path, output: &Path) -> Result<(), NativeError> {
+    if let Err(e) = reject_symlink(output) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
     // macOS compilers drop debug info next to a binary linked with `-g`
     // (`<tmp>.dSYM`); it follows the binary, best effort.
     let with_dsym = |p: &Path| {
@@ -433,6 +492,16 @@ pub fn build_binary(
         p.push(".c");
         PathBuf::from(p)
     };
+    reject_symlink(&output)?;
+    if opts.keep_c {
+        reject_symlink(&c_path)?;
+    }
+    if let Some(h) = &opts.emit_header {
+        reject_symlink(h)?;
+    }
+    if let Some(py) = &opts.emit_python {
+        reject_symlink(py)?;
+    }
     let candidates = compiler_candidates(opts);
     // The runtime archive, built once per compiler configuration.
     let mut rt_opts = crate::native_rt::RtBuildOpts { cc: candidates[0].clone(), opt_level: opts.opt_level, sanitize: opts.sanitize, pic: opts.shared, numerical: opts.numerical };
@@ -569,18 +638,20 @@ pub fn build_binary(
     }
     publish_linked(&link_tmp, &output)?;
     if opts.keep_c {
-        fs::write(&c_path, c).map_err(io)?;
+        write_output_atomic(&c_path, c.as_bytes())?;
     }
     if opts.shared {
         let module = shared_module_name(&out_path);
         let abi_hash = crate::sha256::sha256_hex(format!("{:?}", lowered.exports).as_bytes());
         let abi_hash = &abi_hash[..16];
         if let Some(h) = &opts.emit_header {
-            fs::write(h, crate::bindgen::emit_c_header(&module, abi_hash, &lowered.exports)).map_err(io)?;
+            let header = crate::bindgen::emit_c_header(&module, abi_hash, &lowered.exports);
+            write_output_atomic(h, header.as_bytes())?;
         }
         if let Some(py) = &opts.emit_python {
             let lib_file = out_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            fs::write(py, crate::bindgen::emit_python_wrapper(&module, &lib_file, abi_hash, &lowered.exports)).map_err(io)?;
+            let wrapper = crate::bindgen::emit_python_wrapper(&module, &lib_file, abi_hash, &lowered.exports);
+            write_output_atomic(py, wrapper.as_bytes())?;
         }
     }
     let version = version_text.lines().next().unwrap_or_default();

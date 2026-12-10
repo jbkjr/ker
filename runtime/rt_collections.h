@@ -170,7 +170,10 @@ KtStorage *kt_v6_array_sort(KtCtx *, KtStorage *arr, const KtOrd *ord);
  * cells are copied (kt_alloc with the same descriptor, strong fields
  * retained), so other references never see a change. O(n) on sorted and
  * strictly reverse-sorted lists. Consumes list. */
-enum { KT_V6_HEAD_I64 = 0, KT_V6_HEAD_F64 = 1, KT_V6_HEAD_VAL = 2, KT_V6_HEAD_REF = 3 };
+/* KT_V6_HEAD_CELL passes kt_ref(cell_a) and kt_ref(cell_b) directly to a
+ * KT_KEY_GENERIC KtOrd comparator so inline Pod/tuple/arbitrary heads sort
+ * in place with 0 cons-cell allocations. */
+enum { KT_V6_HEAD_I64 = 0, KT_V6_HEAD_F64 = 1, KT_V6_HEAD_VAL = 2, KT_V6_HEAD_REF = 3, KT_V6_HEAD_CELL = 4 };
 typedef struct { uint32_t tail_off, head_off; uint16_t cons_tag, head_kind; } KtV6ListLayout;
 /* The builtin KtCons list (KT_D_CONS cells, Int heads, NULL terminator). */
 extern const KtV6ListLayout kt_v6_cons_layout;

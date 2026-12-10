@@ -3689,10 +3689,213 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         Ok(())
     }
 
+    fn is_native_list_sort(sym: &Sym) -> bool {
+        sym.2.path.last().is_some_and(|s| s.contains("$ker_native_list_sort_"))
+    }
+
+    fn emit_native_list_sort(&mut self, sym: &Sym) -> Result<(), Vec<String>> {
+        let fun = &self.lir.funcs[sym];
+        let sig = &self.lir.sigs[fun.sig.index()];
+        let (fn_idx, cname) = self.fn_names[sym].clone();
+        if self.tail_bounce.contains(sym)
+            || (self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym))
+        {
+            return Err(vec![format!("native list::sort `{cname}` cannot bounce or yield")]);
+        }
+        let has_ev = sig.params.first() == Some(&Val::copy(Rep::Evidence));
+        let list_idx = usize::from(has_ev);
+        if sig.params.len() != list_idx + 1 {
+            return Err(vec![format!("native list::sort `{cname}` unexpected arity")]);
+        }
+        let list_param = sig.params[list_idx];
+        let (Rep::Ref(list_layout), Rep::Ref(res_layout)) = (list_param.rep, sig.result.rep) else {
+            return Err(vec![format!("native list::sort `{cname}` non-ref list signature")]);
+        };
+        if list_layout != res_layout || list_param.mode != Mode::Owned || sig.result.mode != Mode::Owned {
+            return Err(vec![format!("native list::sort `{cname}` ownership/layout mismatch")]);
+        }
+        let d = &self.lir.layouts[list_layout.index()];
+        if d.kind != LayoutKind::Heap || d.fields.len() != 2 || !d.tags.contains(&1) {
+            return Err(vec![format!("native list::sort `{cname}` invalid Cons layout")]);
+        }
+        let tail_matches: Vec<usize> = d
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (v.rep == Rep::Ref(list_layout)).then_some(i))
+            .collect();
+        if tail_matches.len() != 1 {
+            return Err(vec![format!("native list::sort `{cname}` ambiguous tail field")]);
+        }
+        let tail_idx = tail_matches[0];
+        let head_idx = 1 - tail_idx;
+        let tail_off = d.offsets[tail_idx];
+        let head_off = d.offsets[head_idx];
+        let head_rep = d.fields[head_idx].rep;
+        if head_rep == Rep::Erased {
+            return Err(vec![format!("native list::sort `{cname}` erased head unsupported")]);
+        }
+        let (head_sz, _) = size_align(self.lir, head_rep);
+
+        let mut cmp_sym: Option<Sym> = None;
+        for block in &fun.blocks {
+            for (_, op, _) in &block.insts {
+                if let Op::Call(Target::Direct(callee), _) = op {
+                    cmp_sym = Some(callee.clone());
+                }
+            }
+            if let Term::Invoke { callee: Target::Direct(callee), .. } = &block.end.0 {
+                cmp_sym = Some(callee.clone());
+            }
+        }
+
+        let entry_block = &fun.blocks[fun.entry.index()];
+        let mut params = String::from("KtCtx *kt_ctx");
+        for &pv in &entry_block.params {
+            let cty = self.c_type(fun.vals[pv.index()].rep);
+            let _ = write!(params, ", {cty} kt_v_{}", pv.0);
+        }
+        let list_v = entry_block.params[list_idx].0;
+        let ev_v_opt = has_ev.then(|| entry_block.params[0].0);
+        let storage = if self.link_provided.contains_key(sym) { "" } else { "KT_MAYBE_UNUSED static " };
+
+        if let Some(cmp_sym) = cmp_sym {
+            let cmp_fun = self
+                .lir
+                .funcs
+                .get(&cmp_sym)
+                .ok_or_else(|| vec![format!("native list::sort `{cname}` missing comparator")])?;
+            if self.yield_program && needs_frames(self.lir, cmp_fun, &self.yielding, &cmp_sym) {
+                return Err(vec![format!("native list::sort `{cname}` comparator may yield")]);
+            }
+            let cmp_sig = &self.lir.sigs[cmp_fun.sig.index()];
+            let cmp_cname = self.fn_names[&cmp_sym].1.clone();
+            let cmp_has_ev = cmp_sig.params.first() == Some(&Val::copy(Rep::Evidence));
+            let cmp_off = usize::from(cmp_has_ev);
+            if cmp_sig.params.len() != cmp_off + 2 {
+                return Err(vec![format!("native list::sort `{cname}` comparator arity mismatch")]);
+            }
+            let p0 = cmp_sig.params[cmp_off];
+            let p1 = cmp_sig.params[cmp_off + 1];
+            if p0.rep != head_rep || p1.rep != head_rep {
+                return Err(vec![format!("native list::sort `{cname}` comparator rep mismatch")]);
+            }
+            let head_cty = self.c_type(head_rep);
+            let env_ty = format!("KtListSortEnv_{fn_idx}");
+            let cmp_shim = format!("kt_list_sort_cmp_{fn_idx}");
+            if cmp_has_ev {
+                let _ = writeln!(self.out, "typedef struct {{ KtCtx *ctx; KtEvidence ev; }} {env_ty};");
+            }
+            let _ = writeln!(self.out, "static int {cmp_shim}(KtValue kt_a, KtValue kt_b, const void *kt_env) {{");
+            if cmp_has_ev {
+                let _ = writeln!(self.out, "    const {env_ty} *kt_e = (const {env_ty} *)kt_env;");
+                let _ = writeln!(self.out, "    KtCtx *kt_ctx = kt_e->ctx;");
+                let _ = writeln!(self.out, "    KtEvidence kt_ev = kt_e->ev;");
+            } else {
+                let _ = writeln!(self.out, "    KtCtx *kt_ctx = (KtCtx *)(uintptr_t)kt_env;");
+            }
+            if head_sz == 0 {
+                let zero = self.zero_expr(head_rep);
+                let _ = writeln!(self.out, "    (void)kt_a;");
+                let _ = writeln!(self.out, "    (void)kt_b;");
+                let _ = writeln!(self.out, "    {head_cty} kt_ha = {zero};");
+                let _ = writeln!(self.out, "    {head_cty} kt_hb = {zero};");
+            } else {
+                let li = list_layout.0;
+                let _ = writeln!(self.out, "    const KtHeap_{li} *kt_ca = (const KtHeap_{li} *)(const void *)kt_a.u.p;");
+                let _ = writeln!(self.out, "    const KtHeap_{li} *kt_cb = (const KtHeap_{li} *)(const void *)kt_b.u.p;");
+                let _ = writeln!(self.out, "    {head_cty} kt_ha = kt_ca->f{head_idx};");
+                let _ = writeln!(self.out, "    {head_cty} kt_hb = kt_cb->f{head_idx};");
+            }
+            if p0.mode == Mode::Owned && matches!(head_rep, Rep::Ref(_)) {
+                let _ = writeln!(self.out, "    kt_retain(kt_ctx, kt_ha);");
+            }
+            if p1.mode == Mode::Owned && matches!(head_rep, Rep::Ref(_)) {
+                let _ = writeln!(self.out, "    kt_retain(kt_ctx, kt_hb);");
+            }
+            if cmp_has_ev {
+                let _ = writeln!(self.out, "    int64_t kt_r = {cmp_cname}(kt_ctx, kt_ev, kt_ha, kt_hb);");
+            } else {
+                let _ = writeln!(self.out, "    int64_t kt_r = {cmp_cname}(kt_ctx, kt_ha, kt_hb);");
+            }
+            let _ = writeln!(self.out, "    return (kt_r > INT64_C(0)) - (kt_r < INT64_C(0));");
+            let _ = writeln!(self.out, "}}
+");
+
+            let h_off = if head_sz == 0 { 0u32 } else { head_off };
+            let _ = writeln!(self.out, "{storage}KtHeader *{cname}({params}) {{ /* frame <= 512 */");
+            let _ = writeln!(self.out, "    KT_STACK_CHECK(kt_ctx, 512U);");
+            if !cmp_has_ev {
+                if let Some(ev_v) = ev_v_opt {
+                    let _ = writeln!(self.out, "    (void)kt_v_{ev_v};");
+                }
+            }
+            let _ = writeln!(
+                self.out,
+                "    static const KtV6ListLayout kt_lay = {{ (uint32_t){tail_off}U, (uint32_t){h_off}U, (uint16_t)1U, (uint16_t)KT_V6_HEAD_CELL }};"
+            );
+            let _ = writeln!(self.out, "    KtOrd kt_ord;");
+            let _ = writeln!(self.out, "    memset(&kt_ord, 0, sizeof kt_ord);");
+            let _ = writeln!(self.out, "    kt_ord.h.desc_id = KT_D_ORD;");
+            let _ = writeln!(self.out, "    kt_ord.kind = KT_KEY_GENERIC;");
+            let _ = writeln!(self.out, "    kt_ord.cmp = {cmp_shim};");
+            if cmp_has_ev {
+                let ev_expr = match ev_v_opt {
+                    Some(v) => format!("kt_v_{v}"),
+                    None => "(KtEvidence)NULL".to_string(),
+                };
+                let _ = writeln!(self.out, "    {env_ty} kt_env = {{ kt_ctx, {ev_expr} }};");
+                let _ = writeln!(self.out, "    kt_ord.data = (const void *)&kt_env;");
+            } else {
+                let _ = writeln!(self.out, "    kt_ord.data = (const void *)kt_ctx;");
+            }
+            let _ = writeln!(self.out, "    return kt_v6_list_sort(kt_ctx, kt_v_{list_v}, &kt_lay, &kt_ord);");
+            let _ = writeln!(self.out, "}}
+");
+            return Ok(());
+        }
+
+        let (head_kind, ord_kind) = match head_rep {
+            Rep::I64 => ("KT_V6_HEAD_I64", None),
+            Rep::F64 => ("KT_V6_HEAD_F64", None),
+            Rep::Ref(hl) => match self.lir.layouts[hl.index()].kind {
+                LayoutKind::Runtime(RtObj::String) => ("KT_V6_HEAD_REF", Some("KT_KEY_STRING")),
+                LayoutKind::Runtime(RtObj::Bytes) => ("KT_V6_HEAD_REF", Some("KT_KEY_BYTES")),
+                other => return Err(vec![format!("native list::sort `{cname}` unexpected builtin ref head {other:?}")]),
+            },
+            other => return Err(vec![format!("native list::sort `{cname}` unexpected builtin head {other:?}")]),
+        };
+
+        let _ = writeln!(self.out, "{storage}KtHeader *{cname}({params}) {{ /* frame <= 512 */");
+        let _ = writeln!(self.out, "    KT_STACK_CHECK(kt_ctx, 512U);");
+        if let Some(ev_v) = ev_v_opt {
+            let _ = writeln!(self.out, "    (void)kt_v_{ev_v};");
+        }
+        let _ = writeln!(
+            self.out,
+            "    static const KtV6ListLayout kt_lay = {{ (uint32_t){tail_off}U, (uint32_t){head_off}U, (uint16_t)1U, (uint16_t){head_kind} }};"
+        );
+        if let Some(ok) = ord_kind {
+            let _ = writeln!(self.out, "    KtOrd kt_ord;");
+            let _ = writeln!(self.out, "    memset(&kt_ord, 0, sizeof kt_ord);");
+            let _ = writeln!(self.out, "    kt_ord.h.desc_id = KT_D_ORD;");
+            let _ = writeln!(self.out, "    kt_ord.kind = {ok};");
+            let _ = writeln!(self.out, "    return kt_v6_list_sort(kt_ctx, kt_v_{list_v}, &kt_lay, &kt_ord);");
+        } else {
+            let _ = writeln!(self.out, "    return kt_v6_list_sort(kt_ctx, kt_v_{list_v}, &kt_lay, NULL);");
+        }
+        let _ = writeln!(self.out, "}}
+");
+        Ok(())
+    }
+
     fn emit_function(&mut self, sym: &Sym) -> Result<(), Vec<String>> {
         if self.link_imported.contains_key(sym) {
             // v0.4: the body lives in the providing package's object.
             return Ok(());
+        }
+        if Self::is_native_list_sort(sym) {
+            return self.emit_native_list_sort(sym);
         }
         let fun = &self.lir.funcs[sym];
         let sig = &self.lir.sigs[fun.sig.index()];

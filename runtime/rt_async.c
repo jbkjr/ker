@@ -976,8 +976,30 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
+/* Optional KER_THREADS env override for kt_pool_new(0U): valid integer clamped
+ * to 1..=POOL_MAX_WORKERS; empty or non-integer values fall back to online cores. */
+static unsigned pool_env_threads(void) {
+    const char *s = getenv("KER_THREADS");
+    if (!s) return 0u;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return 0u;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s) return 0u;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return 0u;
+    if (errno == ERANGE) return v > 0 ? POOL_MAX_WORKERS : 1u;
+    if (v < 1) return 1u;
+    if ((unsigned long)v > POOL_MAX_WORKERS) return POOL_MAX_WORKERS;
+    return (unsigned)v;
+}
+
 KtPool *kt_pool_new(unsigned n) {
-    if (!n) { long k = sysconf(_SC_NPROCESSORS_ONLN); n = k > 0 ? (unsigned)k : 1u; }
+    if (!n) {
+        n = pool_env_threads();
+        if (!n) { long k = sysconf(_SC_NPROCESSORS_ONLN); n = k > 0 ? (unsigned)k : 1u; }
+    }
     if (n > POOL_MAX_WORKERS) n = POOL_MAX_WORKERS;
     KtPool *p = calloc(1, sizeof *p);
     if (!p) return NULL;

@@ -216,6 +216,12 @@ enum Helper {
     Cmp,
     /// Like `Cmp`, but for `==`/`!=` (prefers a user `Eq` impl).
     Eq,
+    /// Three-way comparison (`-1`/`0`/`1`) over any comparable element type
+    /// (scalars, Pods, ADTs, collections) for native `kt_v6_list_sort`.
+    ListCmp,
+    /// Direct user `impl Ord[T]` three-way comparison (`-1`/`0`/`1`) for
+    /// native `kt_v6_list_sort` when `merge_sorted<T>` calls `FnId` directly.
+    ListOrd(FnId),
 }
 
 impl<'p> Lx<'p> {
@@ -1482,6 +1488,16 @@ impl<'p> Lx<'p> {
         self.recursion_analysis();
         self.cap_flow();
         self.helpers_eff = p.core_impls.iter().any(|c| self.reach[c.func.index()] && self.effectful[c.func.index()]);
+        for f in &p.functions {
+            let i = f.id.index();
+            if self.reach[i] && !self.inlined[i] {
+                if let Some((el, direct_ord)) = self.list_sort_prim(f.id) {
+                    if (direct_ord.is_some() || !matches!(el, IrType::Int | IrType::Float | IrType::String | IrType::Bytes)) && self.helpers_eff {
+                        self.effectful[i] = true;
+                    }
+                }
+            }
+        }
         // Symbols for every lowered (non-inlined) function.
         let mut used_names: HashSet<String> = self.exports.iter().map(|s| s.2.path[0].clone()).collect();
         for f in &p.functions {
@@ -1492,7 +1508,11 @@ impl<'p> Lx<'p> {
             let s = if self.shared && p.exports.contains(&f.id) {
                 Sym(PKG.into(), vec!["prog".into()], DefPath { namespace: "value".into(), path: vec![export_name(&f.name)], disambiguator: 0 })
             } else {
-                let mut base = format!("f{}_{}", i, f.name);
+                let mut base = if self.list_sort_prim(f.id).is_some() {
+                    format!("f{}_$ker_native_list_sort_{}", i, f.name)
+                } else {
+                    format!("f{}_{}", i, f.name)
+                };
                 while used_names.contains(&base) {
                     base.push('_');
                 }
@@ -1582,7 +1602,15 @@ impl<'p> Lx<'p> {
             self.reach[f.index()] = true;
             // A runtime-collection primitive gets a runtime body: what its
             // prelude body calls is not needed.
-            if self.coll_prim(f).is_some() || self.sort_prim(f).is_some() || self.par_map_prim(f) {
+            let any_ord_impl = p.core_impls.iter().any(|c| c.trait_ == ir::CoreTrait::Ord);
+            if self.coll_prim(f).is_some()
+                || self.sort_prim(f).is_some()
+                || self.par_map_prim(f)
+                || self.list_sort_prim(f).is_some_and(|(el, direct_ord)| {
+                    direct_ord.is_none()
+                        && (!any_ord_impl || matches!(el, IrType::Int | IrType::Float | IrType::String | IrType::Bytes))
+                })
+            {
                 continue;
             }
             each_fn_ref(&p.functions[f.index()].body, &mut |g| work.push(g));
@@ -2491,16 +2519,17 @@ impl<'p> Lx<'p> {
             params.push(ml);
             sc.bind(*l, ml, t.clone());
         }
-        let prim_body = match (self.coll_prim(f), self.sort_prim(f)) {
-            (Some((op, c)), _) => self.coll_body(&sc, f, &op, &c, &params)?,
-            (None, Some(op)) => {
+        let prim_body = match (self.coll_prim(f), self.sort_prim(f), self.list_sort_prim(f)) {
+            (Some((op, c)), _, _) => self.coll_body(&sc, f, &op, &c, &params)?,
+            (None, Some(op), _) => {
                 let sp = sc.sp;
                 let at = self.tyx(&sc, &sig.ret)?;
                 let xs = self.var(params[0], at, sp);
                 Some(self.rt(op, at, vec![xs], sp))
             }
-            (None, None) if self.par_map_prim(f) => Some(self.par_map_body(&sc, f, &params)?),
-            (None, None) => None,
+            (None, None, Some((el, direct_ord))) => Some(self.list_sort_body(&sc, f, &el, direct_ord, &params)?),
+            (None, None, None) if self.par_map_prim(f) => Some(self.par_map_body(&sc, f, &params)?),
+            (None, None, None) => None,
         };
         let body = match prim_body {
             Some(b) => b,
@@ -4656,7 +4685,7 @@ impl<'p> Lx<'p> {
         let mt = self.tyx(sc, t)?;
         let (ps, rt) = match kind {
             Helper::Show => (vec![mt], self.t_prim("String")),
-            Helper::Cmp | Helper::Eq => (vec![mt, mt], self.t_prim("Int")),
+            Helper::Cmp | Helper::Eq | Helper::ListCmp | Helper::ListOrd(_) => (vec![mt, mt], self.t_prim("Int")),
         };
         let row = self.row(self.helpers_eff);
         let fty = self.intern(Ty::Fn(ps, rt, row));
@@ -4668,6 +4697,8 @@ impl<'p> Lx<'p> {
             Helper::Show => "show",
             Helper::Cmp => "cmp",
             Helper::Eq => "eq",
+            Helper::ListCmp => "list_cmp",
+            Helper::ListOrd(_) => "list_ord",
         };
         let s = Sym(PKG.into(), vec!["prog".into()], DefPath { namespace: "value".into(), path: vec![format!("{name}#h{n}")], disambiguator: 0 });
         self.helpers.insert(key, s.clone());
@@ -5029,6 +5060,38 @@ impl<'p> Lx<'p> {
                 };
                 (vec![a], body)
             }
+            Helper::ListCmp => {
+                let b = self.fresh_local();
+                let body = self.cmp_locals(&sc, a, b, t, false)?;
+                (vec![a, b], body)
+            }
+            Helper::ListOrd(ord_fn) => {
+                let b = self.fresh_local();
+                let s = self.sigs[ord_fn.index()].clone();
+                let mut args = Vec::new();
+                for (l, pt) in [a, b].iter().zip(s.params.iter()) {
+                    let v = self.var(*l, mt, sp);
+                    args.push(self.coerce(&sc, v, t, pt)?);
+                }
+                let callee = self.fn_ref(&sc, ord_fn)?;
+                let rt = self.tyx(&sc, &s.ret)?;
+                let c = self.mk(rt, M::Call(callee, args), sp);
+                let IrType::Adt(oi, _) = &s.ret else {
+                    return Err(self.uns(&sc, "a user `Ord` impl must return `Ordering`"));
+                };
+                let mut arms = Vec::new();
+                for (tag, ctor) in p.types[oi.index()].ctors.iter().enumerate() {
+                    let cs = self.ctor_sym(&s.ret, tag as u32).map_err(|m| self.uns(&sc, m))?;
+                    let v = match ctor.name.as_str() {
+                        "Less" => -1,
+                        "Greater" => 1,
+                        _ => 0,
+                    };
+                    arms.push((Pattern::Construct(cs, vec![]), self.int(v, sp)));
+                }
+                let body = self.mk(it, M::Match(c, arms), sp);
+                (vec![a, b], body)
+            }
             Helper::Cmp | Helper::Eq => {
                 let eq_only = kind == Helper::Eq;
                 let b = self.fresh_local();
@@ -5352,6 +5415,160 @@ impl<'p> Lx<'p> {
         }
     }
 
+    /// Inspect the prelude `list__sort<T> -> array__sort<T> -> sort_range<T> -> merge_sorted<T>`
+    /// chain to distinguish structural `BuiltinOp::Cmp` (`Some(None)`) from a direct user
+    /// `impl Ord[T]` method (`Some(Some(ord_fn))`). Returns `None` on unexpected shapes.
+    fn list_sort_ord_fn(&self, f: FnId) -> Option<Option<FnId>> {
+        let is_prelude = |id: FnId, a: &str, b: &str| -> bool {
+            let func = &self.p.functions[id.index()];
+            if func.kind != ir::FnKind::Def
+                || self.p.sources.get(func.source as usize).map(String::as_str) != Some(crate::driver::PRELUDE_NAME)
+            {
+                return false;
+            }
+            let base = func.name.split('<').next();
+            base == Some(a) || base == Some(b)
+        };
+        let find_call = |id: FnId, a: &str, b: &str| -> Option<FnId> {
+            let mut found = None;
+            each_rhs(&self.p.functions[id.index()].body, &mut |r| {
+                if let IrRhs::CallDirect { func, .. } = r {
+                    if is_prelude(*func, a, b) {
+                        found = Some(*func);
+                    }
+                }
+            });
+            found
+        };
+        let arr_sort = find_call(f, "array::sort", "array__sort")?;
+        let sort_range = find_call(arr_sort, "sort_range", "sort_range")?;
+        let merge_sorted = find_call(sort_range, "merge_sorted", "merge_sorted")?;
+        let mut has_builtin_cmp = false;
+        let mut ord_calls: Vec<FnId> = Vec::new();
+        each_rhs(&self.p.functions[merge_sorted.index()].body, &mut |r| match r {
+            IrRhs::Builtin { op: ir::BuiltinOp::TotalCmp, .. } => has_builtin_cmp = true,
+            IrRhs::CallDirect { func, .. }
+                if *func != merge_sorted && self.p.functions[func.index()].kind != ir::FnKind::Measure =>
+            {
+                if !ord_calls.contains(func) {
+                    ord_calls.push(*func);
+                }
+            }
+            _ => {}
+        });
+        if has_builtin_cmp && ord_calls.is_empty() {
+            return Some(None);
+        }
+        if !has_builtin_cmp && ord_calls.len() == 1 {
+            let g = ord_calls[0];
+            let gs = &self.sigs[g.index()];
+            if gs.caps.is_empty()
+                && gs.params.len() == 2
+                && matches!(&gs.ret, IrType::Adt(oi, _) if self.p.types.get(oi.index()).is_some_and(|td| td.name == "Ordering"))
+            {
+                return Some(Some(g));
+            }
+        }
+        None
+    }
+
+    /// v1.0-rc2b: the prelude's `list::sort` (`list__sort`) dispatches natively
+    /// to `kt_v6_list_sort` (0-alloc FBIP bottom-up natural merge sort on unique
+    /// lists, preserving shared lists and suffixes).
+    fn list_sort_prim(&self, f: FnId) -> Option<(IrType, Option<FnId>)> {
+        let func = &self.p.functions[f.index()];
+        if !func.captures.is_empty()
+            || self.p.sources.get(func.source as usize).map(String::as_str) != Some(crate::driver::PRELUDE_NAME)
+        {
+            return None;
+        }
+        let base = func.name.split('<').next()?;
+        if base != "list::sort" && base != "list__sort" {
+            return None;
+        }
+        let s = &self.sigs[f.index()];
+        if s.params.len() != 1 || s.params[0] != s.ret {
+            return None;
+        }
+        let IrType::Adt(idx, args) = &s.params[0] else { return None };
+        if self.p.std_type("List") != Some(*idx) || args.len() != 1 {
+            return None;
+        }
+        let td = self.p.types.get(idx.index())?;
+        if td.ctors.len() != 2
+            || td.ctors[0].name != "Nil"
+            || td.ctors[0].tag != 0
+            || !td.ctors[0].fields.is_empty()
+            || td.ctors[1].name != "Cons"
+            || td.ctors[1].tag != 1
+            || td.ctors[1].fields.len() != 2
+        {
+            return None;
+        }
+        let el = &args[0];
+        if has_erased(el) || matches!(el, IrType::Erased) {
+            return None;
+        }
+        if matches!(el, IrType::Int | IrType::Float | IrType::String | IrType::Bytes) {
+            return Some((el.clone(), None));
+        }
+        let direct_ord = self.list_sort_ord_fn(f)?;
+        if let Some(ord_fn) = direct_ord {
+            if self.effectful[ord_fn.index()] {
+                return None;
+            }
+        } else if self.p.core_impls.iter().any(|c| {
+            c.trait_ == ir::CoreTrait::Ord && self.reach[c.func.index()] && self.effectful[c.func.index()]
+        }) {
+            return None;
+        }
+        Some((el.clone(), direct_ord))
+    }
+
+    /// MIR carrier body for native `list::sort` (`c_emit_v2` replaces the body
+    /// of `$ker_native_list_sort_` functions with a direct `kt_v6_list_sort`
+    /// call). Keeps `xs` owned (`Mode::Owned`) and, for non-builtin element
+    /// types, retains the monomorphized element comparator (`Helper::ListCmp` or
+    /// `Helper::ListOrd`) directly in the lowered LIR call graph.
+    fn list_sort_body(&mut self, sc: &Scope, f: FnId, el: &IrType, direct_ord: Option<FnId>, params: &[Local]) -> R<E> {
+        let sp = sc.sp;
+        let list_ty = self.sigs[f.index()].ret.clone();
+        let lmt = self.tyx(sc, &list_ty)?;
+        let xs = self.var(params[0], lmt, sp);
+        if direct_ord.is_none() && matches!(el, IrType::Int | IrType::Float | IrType::String | IrType::Bytes) {
+            return Ok(xs);
+        }
+        let nil_ctor = self.ctor_sym(&list_ty, 0).map_err(|m| self.uns(sc, m))?;
+        let cons_ctor = self.ctor_sym(&list_ty, 1).map_err(|m| self.uns(sc, m))?;
+        let emt = self.tyx(sc, el)?;
+        let h = self.fresh_local();
+        let t = self.fresh_local();
+        let c_tmp = self.fresh_local();
+        let hv1 = self.var(h, emt, sp);
+        let hv2 = self.var(h, emt, sp);
+        let cmp_kind = match direct_ord {
+            Some(ord_fn) => Helper::ListOrd(ord_fn),
+            None => Helper::ListCmp,
+        };
+        let cmp_call = self.call_helper(sc, cmp_kind, el, vec![hv1, hv2])?;
+        let hv3 = self.var(h, emt, sp);
+        let tv = self.var(t, lmt, sp);
+        let rebuilt = self.mk(lmt, M::Construct(cons_ctor.clone(), vec![hv3, tv]), sp);
+        let cons_arm = self.let_(c_tmp, cmp_call, rebuilt, sp);
+        let nil_arm = self.mk(lmt, M::Construct(nil_ctor.clone(), vec![]), sp);
+        Ok(self.mk(
+            lmt,
+            M::Match(
+                xs,
+                vec![
+                    (Pattern::Construct(cons_ctor, vec![Pattern::Bind(h), Pattern::Bind(t)]), cons_arm),
+                    (Pattern::Construct(nil_ctor, vec![]), nil_arm),
+                ],
+            ),
+            sp,
+        ))
+    }
+
     /// v0.6: the prelude's `par_map(xs, f)`, which native code runs on the
     /// runtime's work-stealing pool (`kt_par_map`) instead of `map`.
     fn par_map_prim(&self, f: FnId) -> bool {
@@ -5438,7 +5655,7 @@ impl<'p> Lx<'p> {
         // Exactly the prelude functions over the representation.
         let kind = match (module, op) {
             ("dict", "empty" | "insert" | "insert_new" | "get" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "same_bindings") => CollKind::Dict,
-            ("sorted_dict", "empty" | "insert" | "get" | "contains" | "len" | "entries" | "keys" | "values" | "min_entry" | "max_entry" | "range") => CollKind::Sorted,
+            ("sorted_dict", "empty" | "insert" | "get" | "contains" | "remove" | "len" | "entries" | "keys" | "values" | "min_entry" | "max_entry" | "range") => CollKind::Sorted,
             ("set", "empty" | "insert" | "contains" | "remove" | "to_array" | "len" | "min" | "max" | "range") => CollKind::Set,
             _ => return None,
         };
@@ -5668,9 +5885,13 @@ impl<'p> Lx<'p> {
                 let k = self.boxv(sc, arg(1)?, &key)?;
                 self.rt(RtOp::SetInsert, ct, vec![arg(0)?, k], sp)
             }
-            (K::Dict | K::Set, "remove") => {
+            (K::Dict | K::Sorted | K::Set, "remove") => {
                 let k = self.boxv(sc, arg(1)?, &key)?;
-                let o = if c.kind == K::Dict { RtOp::DictRemove } else { RtOp::SetRemove };
+                let o = match c.kind {
+                    K::Dict => RtOp::DictRemove,
+                    K::Sorted => RtOp::SortedRemove,
+                    K::Set => RtOp::SetRemove,
+                };
                 self.rt(o, ct, vec![arg(0)?, k], sp)
             }
             (K::Dict | K::Sorted, "get") => {

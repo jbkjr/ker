@@ -1848,6 +1848,9 @@ static int l_lt(const LSort *x, const KtHeader *a, const KtHeader *b) {
         KtValue u, w; memcpy(&u, pa, sizeof u); memcpy(&w, pb, sizeof w);
         return v6_sort_vcmp(x->c, o, u, w) < 0;
     }
+    case KT_V6_HEAD_CELL:
+        return v6_key_cmp(o, kt_ref((KtHeader *)(uintptr_t)(const void *)a),
+                          kt_ref((KtHeader *)(uintptr_t)(const void *)b)) < 0;
     default: {
         KtHeader *u, *w; memcpy(&u, pa, sizeof u); memcpy(&w, pb, sizeof w);
         return v6_key_cmp(o, kt_ref(u), kt_ref(w)) < 0;
@@ -1871,6 +1874,9 @@ static void l_check_head(const LSort *x, const KtHeader *cell) {
         if (o) v6_check_key(x->c, o, v);
         return;
     }
+    case KT_V6_HEAD_CELL:
+        if (o && o->kind == KT_KEY_GENERIC) return;
+        break;
     default: {
         KtHeader *h; memcpy(&h, p, sizeof h);
         if (h && (o->kind == KT_KEY_STRING || o->kind == KT_KEY_BYTES || o->kind == KT_KEY_GENERIC)) return;
@@ -1940,7 +1946,8 @@ static void l_push(LSort *x, LRun r) {
     }
 }
 KtHeader *kt_v6_list_sort(KtCtx *c, KtHeader *list, const KtV6ListLayout *lay, const KtOrd *ord) {
-    if (!lay || lay->head_kind > KT_V6_HEAD_REF || (lay->head_kind == KT_V6_HEAD_REF && !ord) ||
+    if (!lay || lay->head_kind > KT_V6_HEAD_CELL ||
+        ((lay->head_kind == KT_V6_HEAD_REF || lay->head_kind == KT_V6_HEAD_CELL) && !ord) ||
         (ord && !v6_ord_valid(ord)))
         kt_trap(c, KT_ERR_INVALID, 0, "list sort: layout");
     LSort x; x.c = c; x.lay = lay; x.ord = ord; x.n = 0;
@@ -1948,9 +1955,12 @@ KtHeader *kt_v6_list_sort(KtCtx *c, KtHeader *list, const KtV6ListLayout *lay, c
     {   /* the tail must be one of the cell's strong pointer fields */
         size_t bytes; uint32_t nstrong;
         l_desc(c, list->desc_id, &bytes, &nstrong);
+        size_t hsz = lay->head_kind == KT_V6_HEAD_VAL ? sizeof(KtValue)
+                   : lay->head_kind == KT_V6_HEAD_CELL ? 0u
+                   : 8u;
         if (lay->tail_off < sizeof(KtHeader) || (lay->tail_off - sizeof(KtHeader)) % sizeof(KtHeader *) ||
             (lay->tail_off - sizeof(KtHeader)) / sizeof(KtHeader *) >= nstrong ||
-            (size_t)lay->head_off + (lay->head_kind == KT_V6_HEAD_VAL ? sizeof(KtValue) : 8) > bytes)
+            (size_t)lay->head_off + hsz > bytes)
             kt_trap(c, KT_ERR_INVALID, 0, "list sort: layout");
     }
     LRun cur; cur.head = cur.last = NULL; cur.len = 0;

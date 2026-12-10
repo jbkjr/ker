@@ -1097,6 +1097,13 @@ static void test_list_sort(void) {
 /* A user list type: Cons cells (tag 1) with a strong String head and a
  * strong tail, ended by a Nil cell (tag 2) that must stay the terminator. */
 typedef struct { KtHeader h; KtHeader *tail; KtHeader *head; } UCell;
+typedef struct { KtHeader h; KtHeader *tail; int64_t k; int64_t seq; } PairCell;
+static int cmp_pair_cell(KtValue a, KtValue b, const void *env) {
+    (void)env;
+    const PairCell *pa = (const PairCell *)(const void *)a.u.p;
+    const PairCell *pb = (const PairCell *)(const void *)b.u.p;
+    return (pa->k > pb->k) - (pa->k < pb->k);
+}
 static void test_list_sort_user_cells(void) {
     KtCtx *saved = C;
     C = kt_ctx_new();
@@ -1143,6 +1150,63 @@ static void test_list_sort_user_cells(void) {
         CHECK(live() == base);
     }
     kt_drop(C, &os->h);
+    /* Inline Pod pair head via KT_V6_HEAD_CELL: 0 allocs unique, stable, shared preserved. */
+    {
+        KtTypeDesc pdescs[KT_D_BUILTIN_COUNT + 1];
+        memset(pdescs, 0, sizeof pdescs);
+        pdescs[KT_D_BUILTIN_COUNT].bytes = sizeof(PairCell);
+        pdescs[KT_D_BUILTIN_COUNT].align = _Alignof(PairCell);
+        pdescs[KT_D_BUILTIN_COUNT].nstrong = 1;
+        pdescs[KT_D_BUILTIN_COUNT].scan_kind = KT_SCAN_FIXED;
+        KtImage pimg = { pdescs, KT_D_BUILTIN_COUNT + 1 };
+        kt_ctx_set_image(C, &pimg);
+        KtV6ListLayout play = {
+            (uint32_t)offsetof(PairCell, tail),
+            (uint32_t)offsetof(PairCell, k),
+            1u,
+            (uint16_t)KT_V6_HEAD_CELL
+        };
+        KtOrd pord;
+        memset(&pord, 0, sizeof pord);
+        pord.h.desc_id = KT_D_ORD;
+        pord.kind = KT_KEY_GENERIC;
+        pord.cmp = cmp_pair_cell;
+        uint64_t pbase = live();
+        for (int shared = 0; shared < 2; shared++) {
+            PairCell *nil = (PairCell *)(void *)kt_alloc(C, KT_D_BUILTIN_COUNT, 0);
+            nil->tail = NULL; nil->k = 0; nil->seq = 0;
+            KtHeader *l = &nil->h;
+            const size_t n = 400;
+            for (size_t i = n; i > 0; i--) {
+                size_t idx = i - 1;
+                PairCell *c = (PairCell *)(void *)kt_alloc(C, KT_D_BUILTIN_COUNT, 1);
+                c->tail = l; c->k = (int64_t)((idx * 37) % 17); c->seq = (int64_t)idx;
+                l = &c->h;
+            }
+            if (shared) kt_retain(C, l);
+            uint64_t a0 = allocs();
+            KtHeader *s = kt_v6_list_sort(C, l, &play, &pord);
+            if (!shared) CHECK(allocs() == a0);
+            size_t cnt = 0;
+            const PairCell *prev = NULL;
+            for (const PairCell *p = (const PairCell *)(const void *)s; p->h.tag == 1;
+                 prev = p, p = (const PairCell *)(const void *)p->tail, cnt++) {
+                if (prev) CHECK(prev->k < p->k || (prev->k == p->k && prev->seq < p->seq));
+            }
+            CHECK(cnt == n);
+            if (shared) {
+                size_t j = 0;
+                for (const PairCell *q = (const PairCell *)(const void *)l; q->h.tag == 1;
+                     q = (const PairCell *)(const void *)q->tail, j++) {
+                    CHECK(q->seq == (int64_t)j);
+                }
+                CHECK(j == n);
+                kt_drop(C, l);
+            }
+            kt_drop(C, s);
+            CHECK(live() == pbase);
+        }
+    }
     kt_ctx_free(C);
     C = saved;
 }

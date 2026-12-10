@@ -433,10 +433,11 @@ def measure_runs(
     warmup: int,
     runs: int,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute warmup + N sequential timed runs; aggregate median/IQR per BENCH case + peak RSS."""
     for _ in range(warmup):
-        run_watched(cmd, timeout_s=timeout_s)
+        run_watched(cmd, timeout_s=timeout_s, extra_env=extra_env)
 
     samples_by_case: dict[str, list[float]] = {}
     last_fields: dict[str, dict[str, str]] = {}
@@ -444,7 +445,7 @@ def measure_runs(
     peak_rss_mib = 0.0
 
     for _ in range(runs):
-        res = run_watched(cmd, timeout_s=timeout_s)
+        res = run_watched(cmd, timeout_s=timeout_s, extra_env=extra_env)
         wall_samples.append(res["wall_ms"])
         if res["rss_mib"] > peak_rss_mib:
             peak_rss_mib = res["rss_mib"]
@@ -621,6 +622,12 @@ def run_suite_list_sort(
         ker_m["cases"]["list_sort_aliased_random"]["fields"]["checksum"],
         c_m["cases"]["c_list_copy_random"]["fields"]["checksum"],
     )
+    for dist in ["random", "sorted", "reverse"]:
+        st_u = ker_st["stats"].get(f"list_sort_unique_{dist}", {})
+        if st_u.get("adt_allocs") != 0:
+            raise AssertionError(
+                f"list_sort_unique_{dist}({n}) expected adt_allocs=0 (FBIP kt_v6_list_sort), got {st_u}"
+            )
 
     return {
         "n": n,
@@ -961,12 +968,22 @@ def run_suite_par_map(
 
     ker_m = measure_runs([str(b_fast)], warmup=warmup, runs=runs)
     ker_st = collect_stats(b_stat)
+    ker_scaling: dict[str, Any] = {}
+    for th in [1, 2, 4, 8]:
+        ker_scaling[str(th)] = measure_runs(
+            [str(b_fast)], warmup=warmup, runs=runs, extra_env={"KER_THREADS": str(th)}
+        )
     rt_m = measure_runs([str(par_c_bin), str(n), str(iters)], warmup=warmup, runs=runs)
     rs_m = measure_runs([str(rust_bin), "par_map", str(n), str(iters)], warmup=warmup, runs=runs)
 
     chk = ker_m["cases"]["ker_map_1t"]["fields"]["checksum"]
     assert_eq_chk("par_map ker seq vs par", chk, ker_m["cases"]["ker_par_map_all"]["fields"]["checksum"])
     for th in [1, 2, 4, 8]:
+        assert_eq_chk(
+            f"par_map ker seq vs ker({th}t)",
+            chk,
+            ker_scaling[str(th)]["cases"]["ker_par_map_all"]["fields"]["checksum"],
+        )
         assert_eq_chk(f"par_map ker vs kerrt({th}t)", chk, rt_m["cases"][f"kerrt_par_map_{th}t"]["fields"]["checksum"])
         assert_eq_chk(f"par_map ker vs rust({th}t)", chk, rs_m["cases"][f"rust_threads_{th}t"]["fields"]["checksum"])
 
@@ -975,6 +992,7 @@ def run_suite_par_map(
         "iters": iters,
         "cpu_count": os.cpu_count() or 1,
         "ker": ker_m,
+        "ker_scaling": ker_scaling,
         "ker_stats": ker_st["stats"],
         "kerrt_scaling": rt_m,
         "rust_scaling": rs_m,
@@ -1234,9 +1252,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"`adt_allocs={st_u.get('adt_allocs', 'n/a')}`, `adt_reuses={st_u.get('adt_reuses', 'n/a')}`.*"
         )
         lines.append(
-            "**Honest note:** In the current compiler prelude, `list::sort` converts `List -> Array -> Timsort -> List` "
-            "rather than dispatching directly to `runtime/rt_collections.c`'s 0-alloc `kt_v6_list_sort`, so C's "
-            "in-place pointer-relinking natural merge sort allocates fewer nodes than Ker's `list::sort` today."
+            "**FBIP note:** Ker's `list::sort` dispatches directly to `kt_v6_list_sort` (stable bottom-up natural "
+            "merge sort), relinking uniquely owned cons cells in place with `adt_allocs=0` and transparently copying "
+            "from the first shared cell onward when aliased."
         )
         lines.append("")
 
@@ -1467,16 +1485,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         d = suites["par_map"]
         lines.append(f"## 7. Multi-Core `par_map` Scaling (N = {d['n']:,} items x {d['iters']:,} iters)")
         lines.append("")
-        lines.append("| Threads | `libkerrt` `kt_par_map` | Speedup vs 1T | Rust `std::thread::scope` | Rust Speedup |")
-        lines.append("|---|---:|---:|---:|---:|")
+        lines.append("| Threads | Ker `par_map` (`KER_THREADS`) | Ker Speedup | `libkerrt` `kt_par_map` | Runtime Speedup | Rust `std::thread::scope` | Rust Speedup |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+        k_1t = d["ker_scaling"]["1"]["cases"]["ker_par_map_all"]["median_ms"]
         rt_1t = d["kerrt_scaling"]["cases"]["kerrt_par_map_1t"]["median_ms"]
         rs_1t = d["rust_scaling"]["cases"]["rust_threads_1t"]["median_ms"]
         for th in [1, 2, 4, 8]:
+            k_ms = d["ker_scaling"][str(th)]["cases"]["ker_par_map_all"]["median_ms"]
             rt_ms = d["kerrt_scaling"]["cases"][f"kerrt_par_map_{th}t"]["median_ms"]
             rs_ms = d["rust_scaling"]["cases"][f"rust_threads_{th}t"]["median_ms"]
+            k_sp = f"{k_1t / k_ms:.2f}x" if k_ms > 0 else "n/a"
             rt_sp = f"{rt_1t / rt_ms:.2f}x" if rt_ms > 0 else "n/a"
             rs_sp = f"{rs_1t / rs_ms:.2f}x" if rs_ms > 0 else "n/a"
-            lines.append(f"| {th} | {_fmt_ms(rt_ms)} | {rt_sp} | {_fmt_ms(rs_ms)} | {rs_sp} |")
+            lines.append(f"| {th} | {_fmt_ms(k_ms)} | {k_sp} | {_fmt_ms(rt_ms)} | {rt_sp} | {_fmt_ms(rs_ms)} | {rs_sp} |")
         lines.append("")
         k_seq = d["ker"]["cases"]["ker_map_1t"]["median_ms"]
         k_par = d["ker"]["cases"]["ker_par_map_all"]["median_ms"]
