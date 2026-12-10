@@ -188,10 +188,9 @@ Each cell is one batch of `xN` products timed together, divided by `N`: time per
 
 ## 9. Hardware Acceleration: Apple M5 Max Metal GPU vs. CPU Accelerate & NumPy (v1.1)
 
-> Reproducible via `python3 benches/v11_gpu_bench.py --full --ker target/release/ker` (zero vendor links in `ker` or `libkerrt.a`; loads SHA-256-pinned `libker_metal.dylib` via `dlopen`).
+> Reproducible via `python3 benches/v11_gpu_bench.py --full --ker target/debug/ker` (zero vendor links in `ker` or `libkerrt.a`; loads SHA-256-pinned `libker_metal.dylib` via `dlopen`).
 
-
-- **Date (UTC):** 2026-12-10 07:49 UTC
+- **Date (UTC):** 2026-12-10 10:06 UTC
 - **Host:** Apple M5 Max (64 GiB, Darwin 27.2.0 (arm64))
 - **Python:** 3.15.2
 - **Build flags:** `ker build --release --opt 2 --stats`, `KER_MEM_LIMIT_MB=1024`, 30 s timeout / 4 GiB RSS watchdog
@@ -201,24 +200,27 @@ Each cell is one batch of `xN` products timed together, divided by `N`: time per
 
 | N | Dtype | Ker Metal (Resident) | Metal Throughput | Ker Metal (E2E) | Metal Cold Compile | Ker CPU `accelerate` | NumPy | Metal vs CPU | Verified |
 |---:|:---|---:|---:|---:|---:|---:|---:|---:|:---:|
-| 512 | F32 | 0.067 ms | 4.03 TF/s | 1.00 ms | 5 ms | 0.167 ms (1.61 TF/s) | 0.188 ms (1.43 TF/s) | 2.50x | ok |
-| 512 | F16 | 0.067 ms | 4.03 TF/s | 0.750 ms | 6 ms | 1956.0 ms (0.1 GF/s) (non-BLAS) | 119.7 ms (2.2 GF/s) (non-BLAS) | 29340.00x | ok |
-| 512 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 0.567 ms (473.7 GF/s) | 0.697 ms (384.9 GF/s) | — | ok |
-| 1024 | F32 | 0.200 ms | 10.74 TF/s | 1.50 ms | 6 ms | 0.833 ms (2.58 TF/s) | 1.27 ms (1.69 TF/s) | 4.17x | ok |
-| 1024 | F16 | 0.100 ms | 21.47 TF/s | 1.00 ms | 7 ms | 16082.0 ms (0.1 GF/s) (non-BLAS) | 981.2 ms (2.2 GF/s) (non-BLAS) | 160820.00x | ok |
-| 1024 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 3.33 ms (644.2 GF/s) | 3.06 ms (702.6 GF/s) | — | ok |
-| 2048 | F32 | 1.67 ms | 10.31 TF/s | 5.00 ms | 12 ms | 6.50 ms (2.64 TF/s) | 24.51 ms (701.1 GF/s) | 3.90x | ok |
-| 2048 | F16 | 0.667 ms | 25.77 TF/s | 3.00 ms | 9 ms | >30s timeout (non-BLAS) | 8427.8 ms (2.0 GF/s) (non-BLAS) | >30s / GPU | ok |
-| 2048 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 26.00 ms (660.8 GF/s) | 22.77 ms (754.6 GF/s) | — | ok |
-| 4096 | F32 | 11.00 ms | 12.49 TF/s | 23.00 ms | 31 ms | 53.00 ms (2.59 TF/s) | 91.31 ms (1.51 TF/s) | 4.82x | ok |
-| 4096 | F16 | 3.00 ms | 45.81 TF/s | 9.00 ms | 19 ms | >30s timeout (non-BLAS) | >30s timeout (non-BLAS) | >30s / GPU | ok |
-| 4096 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 217.5 ms (631.9 GF/s) | 167.1 ms (822.3 GF/s) | — | ok |
+| 512 | F32 | 0.039 ms | 6.82 TF/s | 0.800 ms | 5 ms | 0.167 ms (1.61 TF/s) | 0.186 ms (1.44 TF/s) | 4.24x | ok |
+| 512 | F16 | 0.036 ms | 7.46 TF/s | 0.700 ms | 7 ms | 236.0 ms (1.1 GF/s) (non-BLAS) | 120.2 ms (2.2 GF/s) (non-BLAS) | 6555.56x | ok |
+| 512 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 0.567 ms (473.7 GF/s) | 0.508 ms (528.9 GF/s) | — | ok |
+| 1024 | F32 | 0.176 ms | 12.20 TF/s | 1.50 ms | 6 ms | 0.833 ms (2.58 TF/s) | 1.28 ms (1.67 TF/s) | 4.73x | ok |
+| 1024 | F16 | 0.056 ms | 38.18 TF/s | 1.00 ms | 7 ms | 1816.0 ms (1.2 GF/s) (non-BLAS) | 998.2 ms (2.2 GF/s) (non-BLAS) | 32284.44x | ok |
+| 1024 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 3.33 ms (644.2 GF/s) | 3.03 ms (709.7 GF/s) | — | ok |
+| 2048 | F32 | 1.32 ms | 13.02 TF/s | 5.00 ms | 12 ms | 7.00 ms (2.45 TF/s) | 24.55 ms (699.8 GF/s) | 5.30x | ok |
+| 2048 | F16 | 0.343 ms | 50.04 TF/s | 2.50 ms | 9 ms | 25563.0 ms (0.7 GF/s) (non-BLAS) | 8449.8 ms (2.0 GF/s) (non-BLAS) | 74455.34x | ok |
+| 2048 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 26.00 ms (660.8 GF/s) | 25.01 ms (687.0 GF/s) | — | ok |
+| 4096 | F32 | 9.90 ms | 13.88 TF/s | 24.00 ms | 30 ms | 53.00 ms (2.59 TF/s) | 92.79 ms (1.48 TF/s) | 5.35x | ok |
+| 4096 | F16 | 2.52 ms | 54.54 TF/s | 10.00 ms | 19 ms | >30s timeout (non-BLAS) | >30s timeout (non-BLAS) | >30s / GPU | ok |
+| 4096 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 244.5 ms (562.1 GF/s) | 168.3 ms (816.8 GF/s) | — | ok |
 
 ### 9b. 20-Step Resident MLP Training (`B=256, D=1024`, F32 `ad::value_and_grad`)
 
 | Backend | Total Time | Per Step | Cold Compile + Warmup | Device Donations | `device_live_bytes` | `live_bytes` | Loss (`step 0 -> end`) | Speedup vs CPU |
 |:---|---:|---:|---:|---:|---:|---:|:---|---:|
-| Ker Metal GPU | 14.0 ms | 0.70 ms | 184 ms | 88 | 0 | 0 | `2.403642 -> 1.697358` | 56.57x |
-| Ker CPU `accelerate` | 792.0 ms | 39.60 ms | — | — | — | 0 | `2.403642 -> 1.697358` | 1.00x |
+| Ker Metal GPU | 14.0 ms | 0.70 ms | 22 ms | 88 | 0 | 0 | `2.403642 -> 1.697358` | 55.57x |
+| Ker CPU `accelerate` | 778.0 ms | 38.90 ms | — | — | — | 0 | `2.403642 -> 1.697357` | 1.00x |
 
-*Note: Every row is published verbatim, including small matrix sizes where Metal command-buffer launch overhead exceeds CPU AMX/BLAS. Both NumPy `float16` matmul and Ker CPU `F16` matmul (which accumulates in `f64` via generic `dot_general`) are non-BLAS and labeled accordingly.*
+*Notes:*
+1. *Every row is published verbatim, including small matrix sizes where Metal command-buffer dispatch overhead exceeds CPU AMX/BLAS. Resident GPU timings use differencing of two larger repetition batches (`rep_hi - rep_lo`, targeting >= 100 ms batch delta per trial) so integer-millisecond clock quantization stays below 1%.*
+2. *Accumulation semantics: Ker CPU `F16` matmul is non-BLAS generic `dot_general` using Ker's locked `f64` round-once accumulation rule (bit-identical to the reference oracle), whereas Metal `F16` GEMM executes on Apple Silicon GPU tensor/matrix hardware with `f32` accumulation (verified at open time by both `4096x1.0` dot and `4096x0.1` reduction probes). NumPy `float16` matmul is non-BLAS and accumulates in `f16`.*
+3. *MLP CPU effective throughput: the 20-step `ad::value_and_grad` MLP CPU baseline exhibits lower effective GFLOP/s than raw isolated single-GEMM Accelerate in section 9a because each step executes the full forward+backward AD graph (ReLU/mask, broadcast biases, elementwise scaling/loss, SGD updates, and intermediate host tensor allocations) around the GEMM calls, whereas Metal compiles the entire step into one fused MPSGraph executable with donated ping-pong device buffers.*
