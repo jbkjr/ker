@@ -124,7 +124,7 @@ fn main() -> Unit ! {Console, DeviceOpen} {
 }
 "#;
 
-const REFERENCE_E2E_OUT: &str = "tensor([[2.0, -4.0, 6.0], [1.0, 0.5, -2.0]])\nreference: CPU oracle (accel ABI 1)\ntensor([[6.0], [0.0]])\n";
+const REFERENCE_E2E_OUT: &str = "tensor([[2.0, -4.0, 6.0], [1.0, 0.5, -2.0]])\nker-reference-cpu-v1;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64\ntensor([[6.0], [0.0]])\n";
 
 /// A gather kernel whose index is checked by the module's trailing guard.
 const GATHER: &str = r#"@kernel

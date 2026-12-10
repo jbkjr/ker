@@ -171,9 +171,13 @@ impl<'p, 'h> Machine<'p, 'h> {
                         match sess {
                             Some((name, Some(p))) => {
                                 let pin = &self.prog.device.pins[p];
-                                format!("{name}: target {} (plugin sha256:{}), run on the CPU oracle under --eval", pin.target, pin.plugin_sha256)
+                                if let Some(caps) = &pin.manifest.caps {
+                                    caps.clone()
+                                } else {
+                                    format!("{name}: target {} (plugin sha256:{}), run on the CPU oracle under --eval", pin.target, pin.plugin_sha256)
+                                }
                             }
-                            Some((name, None)) => format!("{name}: CPU oracle (accel ABI {})", crate::device::ACCEL_ABI_VERSION),
+                            Some((_, None)) => "ker-reference-cpu-v1;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64".into(),
                             None => "closed".into(),
                         }
                     }
