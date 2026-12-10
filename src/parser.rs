@@ -1571,6 +1571,12 @@ impl<'a> Parser<'a> {
                 let span = self.bump().span;
                 Ok(TypeExpr::Nat(n as u64, span))
             }
+            // rc2: an oversized `Fin` size is an integer overflow, not
+            // reserved syntax.
+            Tok::BigInt(digits) if self.in_fin => {
+                let span = self.span();
+                self.error_code("E_INT_LITERAL_RANGE", span, format!("{} A `Fin[n]` size must be an `Int`.", big_int_message(&digits)))
+            }
             Tok::Int(_) | Tok::BigInt(_) => {
                 let span = self.span();
                 self.shape_reserved(span, "An integer literal in a type (outside `Fin[n]`)")

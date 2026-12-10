@@ -34,7 +34,7 @@ mod v04;
 /// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
 macro_rules! ker_version {
     () => {
-        "0.6.0"
+        "0.8.0"
     };
 }
 
@@ -678,6 +678,13 @@ fn with_lowered_opts(path: Option<&str>, check_opts: CheckOptions, err: &mut dyn
 /// (device and inode on Unix, which also sees through case-insensitive file
 /// systems, symlinks and `./`); otherwise by canonicalized parent directory
 /// plus file name.
+/// rc2: whether an output path names an existing Ker source (a `.ker` file) or a
+/// package manifest, which no build output may overwrite (a package's
+/// sources are loaded under display names, so this checks the file itself).
+pub(super) fn clobbers_source(target: &Path) -> bool {
+    target.is_file() && (target.extension().is_some_and(|e| e == "ker") || target.file_name().is_some_and(|n| n == crate::pkg::manifest::MANIFEST_FILE))
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1273,7 +1280,9 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
 /// package as validated StableHLO MLIR (modules separated by `// -----`,
 /// the `mlir-opt --split-input-file` convention), to `--out` or stdout.
 /// `--json` reports the kernels (protocol 2) instead of printing the MLIR.
-fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<(&str, &std::collections::BTreeSet<usize>)>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let scope = package.map(|(_, m)| m);
+    let package = package.map(|(n, _)| n);
     let json = opts.has("--json");
     let tool = "ker build";
     let fail = |c: &Checked, out: &mut dyn Write, err: &mut dyn Write| {
@@ -1290,7 +1299,7 @@ fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<&str>, out: 
     if !c.ok() {
         return fail(c, out, err);
     }
-    let kernels = match lower::emit_kernels(c) {
+    let kernels = match lower::emit_kernels_in(c, scope) {
         Ok(k) => k,
         Err(diags) => {
             for mut d in diags {
@@ -1309,7 +1318,7 @@ fn cmd_emit_stablehlo(c: &mut Checked, opts: &Opts, package: Option<&str>, out: 
     let text: String = kernels.iter().map(|k| k.mlir.as_str()).collect::<Vec<_>>().join("// -----\n");
     let target = opts.value("--out").map(PathBuf::from);
     if let Some(t) = &target {
-        if c.sources.files().iter().any(|f| same_file(Path::new(&f.name), t)) {
+        if clobbers_source(t) || c.sources.files().iter().any(|f| same_file(Path::new(&f.name), t)) {
             let _ = writeln!(err, "error: the MLIR output `{}` would overwrite a source file.\nhint: choose another output with `-o OUT.mlir`.", t.display());
             return 1;
         }
@@ -1414,7 +1423,7 @@ fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &m
         PathBuf::from(p)
     };
     for (target, what) in [(&output, "the output binary"), (&kept_c, "the kept C file")] {
-        if (what == "the output binary" || opts.has("--keep-c")) && same_file(Path::new(path), target) {
+        if (what == "the output binary" || opts.has("--keep-c")) && (same_file(Path::new(path), target) || clobbers_source(target)) {
             let _ = writeln!(
                 err,
                 "error: {} `{}` would overwrite the source file `{}`.\nhint: choose another output with `--out PATH` (or give the source a `.ker` extension).",

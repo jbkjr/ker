@@ -26,7 +26,7 @@ mod desugar;
 mod tensor;
 mod ad_pass;
 mod kernels;
-pub use kernels::{emit_kernels, kernel_defs, KernelMlir};
+pub use kernels::{emit_kernels, emit_kernels_in, kernel_defs, kernel_defs_in, KernelMlir};
 
 /// Maximum number of instances of one definition (guards polymorphic
 /// recursion; review F9: counted per definition, not program-wide).
@@ -70,7 +70,16 @@ pub fn lower_program_rooted(c: &Checked, release: bool, verify_proved: bool, roo
     if l.diags.is_empty() {
         let unbounded = std::mem::take(&mut l.unbounded_multi);
         let spans = std::mem::take(&mut l.ad_spans);
-        let d = ad_pass::resolve_ad(&mut l.prog, &unbounded, &spans);
+        // rc2 (Fable H1): the instances of `@exact` functions; a derivative
+        // they run must not bring in a fast contraction either.
+        let exact: HashSet<DefId> = crate::tensor_attrs::attributed(l.r, ast::AttrKind::Exact).into_iter().collect();
+        let exact_roots: Vec<FnId> = l
+            .instances
+            .iter()
+            .filter(|(k, _)| k.split('|').next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| exact.contains(&DefId(n))))
+            .map(|(_, f)| *f)
+            .collect();
+        let d = ad_pass::resolve_ad(&mut l.prog, &unbounded, &spans, &exact_roots);
         l.diags.extend(d);
     }
     if !l.diags.is_empty() {

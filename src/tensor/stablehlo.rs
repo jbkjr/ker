@@ -389,6 +389,34 @@ impl Emitter {
         let idt: Vec<DType> = n.inputs.iter().map(|i| g.dtype(*i)).collect();
         let (dt, shape) = (n.dtype, n.shape.clone());
         let t = tensor_type(dt, &shape);
+        // rc2 (Astra H5 / Neon M3): Ker's integer arithmetic traps on
+        // overflow (and on division by zero); StableHLO's wraps (or is
+        // undefined), so an exported kernel would silently disagree.
+        // Integer indices, gathers, comparisons, selects and shape ops are
+        // exact and stay.
+        let int_arith = dt.is_int()
+            && matches!(
+                &n.op,
+                DiffOp::Binary(_)
+                    | DiffOp::Unary(UnaryOp::Neg | UnaryOp::Abs)
+                    | DiffOp::DotGeneral(_)
+                    | DiffOp::Conv2d(_)
+                    | DiffOp::Conv2dBackInput { .. }
+                    | DiffOp::Conv2dBackWeight { .. }
+                    | DiffOp::ReduceSum { .. }
+                    | DiffOp::SumStrict { .. }
+                    | DiffOp::UnbroadcastTo(_)
+                    | DiffOp::ScatterAdd { .. }
+                    | DiffOp::ScatterAddInto { .. }
+                    | DiffOp::FiniteEnum { .. }
+            );
+        if int_arith {
+            return unsupported(format!(
+                "integer `{}` ({}) traps on overflow in Ker but wraps in StableHLO; compute in a float dtype inside a `@kernel` (cast with `tensor::cast_f64` / `cast_f32`)",
+                n.op.name(),
+                dt
+            ));
+        }
         Ok(match &n.op {
             DiffOp::Input { index, .. } => args[*index].clone(),
             DiffOp::Const(c) => self.op(format!("stablehlo.constant dense<{}> : {}", dense(c), t)),
@@ -613,14 +641,19 @@ impl Emitter {
                     ins[0], ins[1], off, axis, axis, q, arr(&sizes), tensor_type(dt, xs), tensor_type(idt[1], is), t
                 ))
             }
-            DiffOp::ScatterAdd { axis, shape: base } => {
-                let (is, us) = (&ish[0], &ish[1]);
-                self.guard(&ins[0], idt[0], is, base[*axis])?;
+            DiffOp::ScatterAdd { axis, .. } | DiffOp::ScatterAddInto { axis } => {
+                // `ScatterAdd` adds into zeros of its shape; `ScatterAddInto`
+                // (rc2) into its first operand.
+                let into = matches!(n.op, DiffOp::ScatterAddInto { .. });
+                let k = into as usize;
+                let base = shape.clone();
+                let (is, us, ix, up, it) = (&ish[k], &ish[k + 1], &ins[k], &ins[k + 1], idt[k]);
+                self.guard(ix, it, is, base[*axis])?;
                 let (q, r) = (is.len(), base.len());
                 let window: Vec<usize> = (0..*axis).chain(axis + q..q + r - 1).collect();
-                let z = self.splat(dt, base, 0.0);
+                let z = if into { ins[0].clone() } else { self.splat(dt, &base, 0.0) };
                 let res = self.fresh();
-                self.line(&format!("{} = \"stablehlo.scatter\"({}, {}, {}) ({{", res, z, ins[0], ins[1]));
+                self.line(&format!("{} = \"stablehlo.scatter\"({}, {}, {}) ({{", res, z, ix, up));
                 let s = tensor_type(dt, &[]);
                 let (a, b) = (self.fresh(), self.fresh());
                 self.line(&format!("^bb0({}: {}, {}: {}):", a, s, b, s));
@@ -631,7 +664,7 @@ impl Emitter {
                 let uw = if window.is_empty() { String::new() } else { format!("update_window_dims = {}, ", list(&window)) };
                 self.line(&format!(
                     "}}) {{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{}inserted_window_dims = [{}], scatter_dims_to_operand_dims = [{}], index_vector_dim = {}>, unique_indices = false}} : ({}, {}, {}) -> {}",
-                    uw, axis, axis, q, t, tensor_type(idt[0], is), tensor_type(dt, us), t
+                    uw, axis, axis, q, t, tensor_type(it, is), tensor_type(dt, us), t
                 ));
                 res
             }

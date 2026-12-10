@@ -252,6 +252,17 @@ impl<'r> Infer<'r> {
                             return Ty::Error;
                         }
                         let con = ti.builtin.map(|b| b.tycon()).unwrap_or(TyCon::Adt(tid));
+                        // rc2 (Astra H3): a shape is a flat tuple of index
+                        // sets; a nested product has no axis order.
+                        if con == TyCon::Tensor {
+                            if let Some(Ty::Tuple(items)) = args.get(1) {
+                                if items.iter().any(|x| matches!(x, Ty::Tuple(_))) {
+                                    let msg = "A tensor shape is an index set or a flat tuple of them, such as `(Fin[2], Fin[3], Fin[4])`; a tuple inside the shape is not an axis.".to_string();
+                                    self.error_in(m, "E_NESTED_INDEX_SET", *span, msg).hint = Some("Flatten the shape: `((Fin[2], Fin[3]), Fin[4])` is `(Fin[2], Fin[3], Fin[4])`.".into());
+                                    return Ty::Error;
+                                }
+                            }
+                        }
                         Ty::Con(con, args)
                     }
                     Some(TypeRef::Alias(a)) => {

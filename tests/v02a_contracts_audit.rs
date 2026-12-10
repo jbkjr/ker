@@ -1091,8 +1091,8 @@ fn show_bad_arr(xs: Array[BadShow]) -> String {
 #[test]
 fn cli_version_and_subcommand_help() {
     let dir = TempDir::new("cli-help");
-    // The CLI reports the language release (0.6.0), not the crate version.
-    let expected_ver = "ker 0.6.0".to_string();
+    // The CLI reports the language release (0.8.0), not the crate version.
+    let expected_ver = "ker 0.8.0".to_string();
     assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0-alpha");
 
     let ov = ker_in(&dir.0, &["--version"]);

@@ -1039,6 +1039,15 @@ pub fn extract_kiface(c: &Checked, scope: &PackageScope, edition: &str) -> Kifac
     extract_with_report(c, scope, edition, &report)
 }
 
+/// [`extract_kiface`] hashed under the package's `[numerical] backend`
+/// (rc2: `ker iface` must agree with `ker hash` and the build cache).
+pub fn extract_kiface_with_numerical(c: &Checked, scope: &PackageScope, edition: &str, numerical: super::manifest::NumericalBackend) -> Kiface {
+    let report = hash_package_with_numerical(c, scope, numerical);
+    let mut k = extract_with_report(c, scope, edition, &report);
+    k.numerical = numerical.as_str().to_string();
+    k
+}
+
 fn extract_with_report(c: &Checked, scope: &PackageScope, edition: &str, report: &HashReport) -> Kiface {
     let r = &c.resolved;
     let mut eng = HashEngine::new(c).with_lir_modes(&report.lir_modes);

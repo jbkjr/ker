@@ -91,6 +91,17 @@ impl<'r> Infer<'r> {
                 }
             }
             ValueRef::Builtin(b) => {
+                // rc2 (Astra B1 / Neon B1): the index sets these open are
+                // fresh skolems scoped to their callback. Their builtin
+                // scheme is an ordinary generic one, so a first-class use
+                // (`let s = tensor::sized`) could forge any static shape.
+                let bf = &r.builtins[b.index()];
+                if bf.module == Some("tensor") && matches!(bf.name, "sized" | "refine_shape" | "window") {
+                    let msg = format!("`tensor::{}` opens a fresh index set scoped to its callback, so it can't be used as a value (stored, passed or called indirectly, or called with the wrong number of arguments).", bf.name);
+                    self.error("E_TENSOR_SET_VALUE", e.span, msg).hint = Some(format!("Call it directly, `tensor::{}(..., fn(x) {{ ... }})`, or write `with x <- tensor::{}(...)`.", bf.name, bf.name));
+                    self.out.insts.insert(e.id, Inst { target: Target::Value(v), ty: Ty::Error });
+                    return Ty::Error;
+                }
                 let sc = self.out.builtin_schemes[b.index()].clone();
                 self.instantiate(&sc, e.span, name, true)
             }
@@ -683,7 +694,11 @@ impl<'r> Infer<'r> {
                 match text.trim().parse::<u64>() {
                     Ok(k) if k < *n => {}
                     _ => {
-                        let msg = format!("The index `{}` is out of range for `Fin[{}]` (valid indices are 0 to {}).", text.trim(), n, n.saturating_sub(1));
+                        let msg = if *n == 0 {
+                            format!("The index `{}` is out of range: `Fin[0]` has no valid indices (a tensor over it is empty).", text.trim())
+                        } else {
+                            format!("The index `{}` is out of range for `Fin[{}]` (valid indices are 0 to {}).", text.trim(), n, n - 1)
+                        };
                         self.error("E_INDEX_OUT_OF_RANGE", g.span, msg);
                     }
                 }
@@ -719,6 +734,12 @@ impl<'r> Infer<'r> {
 
     fn trait_op(&mut self, e: &'r Expr, trait_name: &str, method: u32, t: &Ty, origin: Origin) {
         let Some(tr) = self.r.trait_named(trait_name) else { return };
+        // rc2 (Neon M8): the goal at the type as far as it is known. An
+        // operand at an expected `Tensor[t, s]` (a call argument) binds `t`
+        // inside a type the solver only reads shallowly, and an unzonked
+        // element would split the goal into `Add[t]`, which fails once `t`
+        // turns out to be `BF16`/`F16` (they have no scalar arithmetic).
+        let t = &self.s.zonk(t);
         let fty = match trait_name {
             "Neg" => Ty::Fn(vec![t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty)),
             _ => Ty::Fn(vec![t.clone(), t.clone()], Box::new(t.clone()), Box::new(Ty::RowEmpty)),
@@ -764,17 +785,23 @@ impl<'r> Infer<'r> {
                 let t = self.expected_or_fresh(expected);
                 let arith = op != BinOp::Concat;
                 let goals_before = self.lit_goals.len();
-                for x in [l, rhs] {
+                let mut goals_after_l = goals_before;
+                for (k, x) in [l, rhs].into_iter().enumerate() {
                     if arith && is_num_literal(x) {
                         self.op_literal = Some(x.id);
                     }
                     self.expr(x, Some(&t));
                     self.op_literal = None;
+                    if k == 0 {
+                        goals_after_l = self.lit_goals.len();
+                    }
                 }
                 // `1 + "a"`: the literal left operand stayed open and the
                 // right one made it a non-number. Blame the right operand,
-                // as when the literal was `Int` outright.
-                if arith && is_num_literal(l) && !is_num_literal(rhs) && self.lit_goals.len() == goals_before + 1 {
+                // as when the literal was `Int` outright. (rc2, Neon H1: the
+                // goal must be the left operand's own, not one the right
+                // operand pushed, such as the index of `2.0 * v[1]`.)
+                if arith && is_num_literal(l) && !is_num_literal(rhs) && goals_after_l == goals_before + 1 {
                     let (float, gty) = (self.lit_goals[goals_before].float, self.lit_goals[goals_before].ty.clone());
                     let base = if float { Ty::float() } else { Ty::int() };
                     let not_a_number = match self.s.shallow(&gty) {
@@ -788,7 +815,7 @@ impl<'r> Infer<'r> {
                     };
                     if not_a_number {
                         let actual = self.s.zonk(&gty);
-                        self.lit_goals.pop();
+                        self.lit_goals.remove(goals_before);
                         self.unify_at(&base, &actual, rhs.span);
                     }
                 }
@@ -825,9 +852,13 @@ impl<'r> Infer<'r> {
                 (Some("tensor"), "sized") => Some(2),
                 (Some("tensor"), "refine_shape") => Some(3),
                 (Some("tensor"), "window") => Some(4),
+                (Some("tensor"), "concatenate") => Some(2),
                 _ => None,
             };
             if arity == Some(args.len()) {
+                if bf.name == "concatenate" {
+                    return self.call_concatenate(e, callee, args, expected);
+                }
                 return self.call_tensor_set(e, callee, b, args, expected);
             }
         }
@@ -882,6 +913,71 @@ impl<'r> Infer<'r> {
             _ => "this function".to_string(),
         };
         self.apply(e, callee, ft, callee_preds, name, None, args, expected)
+    }
+
+    /// `tensor::concatenate(x, y)`: the ordinary call, then the static size
+    /// check. Kept out of `call`, whose frame is on the recursion path of
+    /// deeply nested calls (a larger frame overflows the stack sooner).
+    #[inline(never)]
+    fn call_concatenate(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
+        let pmark = self.pending_preds.len();
+        let ft = self.expr(callee, None);
+        let callee_preds: Vec<(Pred, Span, SourceId)> = self.pending_preds.drain(pmark.min(self.pending_preds.len())..).collect();
+        let name = match &callee.kind {
+            ExprKind::Var(p) | ExprKind::Ctor(p) => p.to_text(),
+            _ => "this function".to_string(),
+        };
+        let t = self.apply(e, callee, ft, callee_preds, name, None, args, expected);
+        self.concatenate_static(e, args, &t, expected);
+        t
+    }
+
+    /// rc2 (Astra B2): `tensor::concatenate`'s type leaves the result shape
+    /// free (no type-level arithmetic), so check the sizes here when they
+    /// are all known: the other axes agree and the first axis adds up.
+    /// Shapes known only at run time are checked when the program runs.
+    fn concatenate_static(&mut self, e: &'r Expr, args: &[&'r Expr], t: &Ty, expected: Option<&Ty>) {
+        use crate::tensor::lang::{shape_axes, static_size};
+        let r = self.r;
+        let axes = |this: &Self, t: &Ty| -> Option<Vec<Ty>> {
+            let Ty::Con(TyCon::Tensor, a) = this.s.zonk(t) else { return None };
+            let s = a.get(1)?.clone();
+            let ok = |x: &Ty| matches!(x, Ty::Con(..) | Ty::Tuple(_));
+            if !ok(&s) {
+                return None;
+            }
+            let xs = shape_axes(&s);
+            xs.iter().all(|x| matches!(x, Ty::Con(..))).then_some(xs)
+        };
+        let ty_of = |this: &Self, a: &Expr| this.out.expr_types.get(&a.id).cloned().unwrap_or(Ty::Error);
+        let (tx, ty) = (ty_of(self, args[0]), ty_of(self, args[1]));
+        let tz = match (axes(self, t), expected) {
+            (None, Some(x)) => x.clone(),
+            _ => t.clone(),
+        };
+        let (Some(xa), Some(ya), Some(za)) = (axes(self, &tx), axes(self, &ty), axes(self, &tz)) else { return };
+        let size = |x: &Ty| static_size(r, x);
+        let mut bad = xa.is_empty() || xa.len() != ya.len() || xa.len() != za.len();
+        if !bad {
+            for k in 1..xa.len() {
+                for (p, q) in [(&xa[k], &ya[k]), (&xa[k], &za[k]), (&ya[k], &za[k])] {
+                    match (size(p), size(q)) {
+                        (Some(m), Some(n)) => bad |= m != n,
+                        // Runtime sets: the same set, or not comparable here.
+                        (None, None) => bad |= matches!((p, q), (Ty::Con(TyCon::DynFin, a), Ty::Con(TyCon::DynFin, b)) if a != b),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(m), Some(n), Some(k)) = (size(&xa[0]), size(&ya[0]), size(&za[0])) {
+                bad |= m.checked_add(n) != Some(k);
+            }
+        }
+        if bad {
+            let shown = |this: &Self, axes: &[Ty]| format!("({})", axes.iter().map(|x| this.show(x)).collect::<Vec<_>>().join(", "));
+            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", shown(self, &xa), shown(self, &ya), shown(self, &za));
+            self.error("E_TYPE_MISMATCH", e.span, msg);
+        }
     }
 
     /// `x.f(args)`: a field `f` must be called as `(x.f)(args)`; otherwise

@@ -262,8 +262,24 @@ impl<'p, 'h> Machine<'p, 'h> {
             operands[i] = self.arg(x, mv);
         }
         let [a, b, c] = operands;
-        if self.tracer.is_some() && (matches!(a, Value::Traced(_)) || matches!(b, Value::Traced(_))) {
-            return self.trace_scalar_op(op, a, b);
+        if self.tracer.is_some() {
+            // rc2 (Neon B4): a structural comparison reads a differentiated
+            // value at any depth (`(x, 0.0) < (1.0, 0.0)`, `[x] == [0.0]`):
+            // data-dependent control flow the derivative cannot follow.
+            if matches!(op, Compare(_) | TotalCmp) && (super::trace::has_traced(&a) || super::trace::has_traced(&b)) {
+                let what = match op {
+                    Compare(c) => c.as_str().to_string(),
+                    _ => "compare".to_string(),
+                };
+                return Err(self.ad_unsupported(format!("`{}` compares a differentiated value: data-dependent control flow cannot be differentiated", what)));
+            }
+            // rc2 (Neon H3 / Fable H2): building an array of differentiated
+            // values (a comprehension, `reduce_sum(for ...)`) just stores
+            // them; `tensor::from_array` turns them into graph nodes.
+            let stores = matches!(op, ArrayPush | ArraySet);
+            if !stores && (matches!(a, Value::Traced(_)) || matches!(b, Value::Traced(_))) {
+                return self.trace_scalar_op(op, a, b);
+            }
         }
         Ok(match op {
             Tensor(t) => {

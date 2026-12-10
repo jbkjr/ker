@@ -535,7 +535,7 @@ fn ker_audit_shows_the_toolchain_version_and_each_dependency_s_capabilities() {
     let o = ker(&app, &["audit"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let s = stdout(&o);
-    assert!(s.contains("(ker 0.6.0)"), "{}", s);
+    assert!(s.contains("(ker 0.8.0)"), "{}", s);
     assert!(!s.contains("0.2.0-alpha"), "{}", s);
     assert!(s.contains("dependencies:") && s.contains("  leak 0.1.0"), "{}", s);
     let req = s.lines().find(|l| l.trim_start().starts_with("requires:")).unwrap_or_else(|| panic!("{}", s));
@@ -546,7 +546,7 @@ fn ker_audit_shows_the_toolchain_version_and_each_dependency_s_capabilities() {
     let o = ker(&app, &["audit", "--json"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let j = json_of(&o);
-    assert_eq!(j.get("tool_version").and_then(|v| v.as_str()), Some("0.6.0"));
+    assert_eq!(j.get("tool_version").and_then(|v| v.as_str()), Some("0.8.0"));
     let deps = match j.get("dependencies") {
         Some(Json::Array(xs)) => xs.clone(),
         other => panic!("no dependencies array: {:?}", other.map(|v| v.to_pretty())),
@@ -584,5 +584,5 @@ fn single_file_audit_header_names_the_toolchain_release() {
     t.write("a.ker", "fn main() ! Console {\n  println(\"x\")\n}\n");
     let o = ker(&t.0, &["audit", "a.ker"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stdout(&o).contains("(ker 0.6.0)"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("(ker 0.8.0)"), "{}", stdout(&o));
 }

@@ -616,6 +616,22 @@ impl<'r> Infer<'r> {
                 return;
             }
         }
+        // rc2 (Neon L4): a comprehension (`[i => e]`, `sum(for i => e)`)
+        // whose index set nothing determines was defaulted to `Unit`; the
+        // fix is an annotation, never an `impl Ix`.
+        if let (Origin::Use(name), "Ix") = (&w.origin, trn.as_str()) {
+            let helper = name.rsplit("::").next().unwrap_or("");
+            if helper.starts_with("__comp") || helper.starts_with("__sum_for") || helper.starts_with("__reduce_sum_for") {
+                let msg = if matches!(t, Ty::Con(TyCon::Unit, _)) {
+                    "I can't tell which index set this comprehension ranges over: nothing fixes the type of its index.".to_string()
+                } else {
+                    format!("A comprehension's index ranges over an index set (`Fin[n]`, a runtime set or a `derive(Ix)` enum), but here it would range over `{}`.", tn)
+                };
+                self.error("E_COMPREHENSION_SHAPE", w.span, msg).hint =
+                    Some("Annotate the result (`let t: Tensor[Float, Fin[3]] = [i => ...]`) or index a tensor with the binder (`[i => x[i]]`).".to_string());
+                return;
+            }
+        }
         let (code, msg, hint) = match (&w.origin, trn.as_str()) {
             (Origin::BinOp { op, .. }, "Eq" | "Ord") => (
                 "E_NOT_COMPARABLE",

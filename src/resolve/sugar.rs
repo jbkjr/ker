@@ -933,6 +933,17 @@ pub(super) fn expand(modules: &mut [LoadedModule], diags: &mut Vec<Diagnostic>) 
     let recorded = transcript_refs(modules);
     let mut traits = Vec::new();
     let mut effects = Vec::new();
+    // rc2 (Neon M10): law bodies are copied from these declarations into
+    // per-impl properties, so they take the tensor sugar first (it is
+    // idempotent: the main loop below finds nothing left to rewrite).
+    for lm in modules.iter_mut() {
+        let source = lm.source;
+        for it in &mut lm.ast.items {
+            if matches!(it.kind, ItemKind::Trait(_) | ItemKind::Effect(_)) {
+                tensor_sugar(it, &mut s.next, source, diags);
+            }
+        }
+    }
     for (m, lm) in modules.iter().enumerate() {
         for it in &lm.ast.items {
             match &it.kind {
@@ -2600,6 +2611,30 @@ fn tensor_sugar(item: &mut Item, next: &mut u32, source: SourceId, diags: &mut V
         ItemKind::Let(l) => v.visit_expr(&mut l.value),
         ItemKind::Test(t) => walk_block_mut(&mut v, &mut t.body),
         ItemKind::Prop(p) => walk_block_mut(&mut v, &mut p.body),
+        // rc2 (Neon M10): trait default methods, laws and invariants are
+        // bodies too.
+        ItemKind::Trait(t) => {
+            for m in &mut t.methods {
+                if let Some(b) = &mut m.default_body {
+                    walk_block_mut(&mut v, b);
+                }
+                m.defaults.iter_mut().flatten().for_each(|d| v.visit_expr(d));
+            }
+            t.laws.iter_mut().for_each(|l| tensor_sugar_law(&mut v, l));
+        }
+        ItemKind::Effect(e) => e.laws.iter_mut().for_each(|l| tensor_sugar_law(&mut v, l)),
+        ItemKind::Type(t) => t.invariants.iter_mut().for_each(|i| v.visit_expr(&mut i.expr)),
+        ItemKind::Struct(s) => s.invariants.iter_mut().for_each(|i| v.visit_expr(&mut i.expr)),
         _ => {}
+    }
+}
+
+fn tensor_sugar_law(v: &mut TensorSugar, l: &mut LawDecl) {
+    if let Some(g) = &mut l.requires {
+        v.visit_expr(g);
+    }
+    walk_block_mut(v, &mut l.body);
+    if let Some(rhs) = &mut l.rhs {
+        walk_block_mut(v, rhs);
     }
 }

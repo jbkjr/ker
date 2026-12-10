@@ -1063,6 +1063,21 @@ impl<'r> Infer<'r> {
 
     /// Why a type is not `Send` (sealed auto-trait), if it isn't.
     fn not_send(&self, t: &Ty) -> Option<String> {
+        // rc2 (Neon M9): a tensor's shape is a phantom index-set type (a
+        // runtime set is a skolem); only its element decides `Send`.
+        fn erase_shapes(t: &Ty) -> Ty {
+            let all = |xs: &[Ty]| xs.iter().map(erase_shapes).collect::<Vec<_>>();
+            match t {
+                Ty::Con(TyCon::Tensor, a) => Ty::Con(TyCon::Tensor, a.first().map(erase_shapes).into_iter().collect()),
+                Ty::Con(c, a) => Ty::Con(*c, all(a)),
+                Ty::Fn(p, r, row) => Ty::Fn(all(p), Box::new(erase_shapes(r)), Box::new(erase_shapes(row))),
+                Ty::Tuple(a) => Ty::Tuple(all(a)),
+                Ty::Record(row) => Ty::Record(Box::new(erase_shapes(row))),
+                Ty::RowExt(l, a, rest) => Ty::RowExt(l.clone(), all(a), Box::new(erase_shapes(rest))),
+                other => other.clone(),
+            }
+        }
+        let t = erase_shapes(&self.s.zonk(t));
         let mut why = None;
         t.walk(&mut |x| {
             if why.is_some() {
