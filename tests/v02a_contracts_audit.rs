@@ -1908,3 +1908,66 @@ fn id(x: Int) -> Int {
     let id_block: Vec<&str> = text.lines().skip_while(|l| !l.trim_start().starts_with("id ")).take(3).collect();
     assert!(!id_block.iter().any(|l| l.contains("obligations:")), "{text}");
 }
+
+#[test]
+fn audit_may_overflow_detects_compound_assign_in_loops_and_nested_blocks() {
+    let src = "\
+total fn sum_for(xs: Array[Int]) -> Int {
+  var total = 0
+  for i in range(0, len(xs)) {
+    total += xs[i]
+  }
+  total
+}
+
+fn sum_while(n: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < n {
+    total += i
+    i += 1
+  }
+  total
+}
+
+fn sub_in_if(flag: Bool, x: Int) -> Int {
+  var acc = 10
+  if flag {
+    acc -= x
+  }
+  acc
+}
+
+fn mul_in_local(x: Int) -> Int {
+  fn step(v: Int) -> Int {
+    var r = 2
+    r *= v
+    r
+  }
+  step(x)
+}
+
+fn safe_float_for(xs: Array[Float]) -> Float {
+  var total = 0.0
+  for i in range(0, len(xs)) {
+    total += xs[i]
+  }
+  total
+}
+";
+    let c = check(src);
+    assert!(c.ok(), "{}", c.render());
+    let a = tools::audit(&c);
+    let may_ov = |name: &str| {
+        a.entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("missing audit entry for {name}"))
+            .may_overflow
+    };
+    assert!(may_ov("sum_for"), "for-loop += on Int must set may_overflow");
+    assert!(may_ov("sum_while"), "while-loop += on Int must set may_overflow");
+    assert!(may_ov("sub_in_if"), "if-block -= on Int must set may_overflow");
+    assert!(may_ov("mul_in_local"), "local fn *= on Int must set may_overflow");
+    assert!(!may_ov("safe_float_for"), "for-loop += on Float must not set may_overflow");
+}

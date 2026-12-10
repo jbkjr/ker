@@ -1214,20 +1214,35 @@ fn compute_may_overflow_defs(c: &Checked) -> HashSet<DefId> {
     };
     let check_block = |b: &Block, deps: &mut Vec<DefId>| -> bool {
         let mut ov = false;
-        let scan_stmts = |blk: &Block, ov: &mut bool| {
+        fn scan_stmts(
+            blk: &Block,
+            c: &Checked,
+            is_int_or_poly: &impl Fn(&Ty) -> bool,
+            ov: &mut bool,
+        ) {
             for s in &blk.stmts {
-                if let Stmt::Assign { op: Some(aop), value, .. } = s {
-                    if matches!(aop, AssignOp::Add | AssignOp::Sub | AssignOp::Mul) {
-                        if c.typed.expr_types.get(&value.id).is_some_and(&is_int_or_poly) {
+                match s {
+                    Stmt::Assign { op: Some(aop), value, .. } => {
+                        if matches!(aop, AssignOp::Add | AssignOp::Sub | AssignOp::Mul)
+                            && c.typed.expr_types.get(&value.id).is_some_and(is_int_or_poly)
+                        {
                             *ov = true;
                         }
                     }
+                    Stmt::Fn(fd) => scan_stmts(&fd.body, c, is_int_or_poly, ov),
+                    _ => {}
                 }
             }
-        };
-        scan_stmts(b, &mut ov);
+        }
+        scan_stmts(b, c, &is_int_or_poly, &mut ov);
         crate::totality::visit_block(b, &mut |e| match &e.kind {
-            ExprKind::Block(inner) => scan_stmts(inner, &mut ov),
+            ExprKind::Block(inner)
+            | ExprKind::Lambda(_, inner)
+            | ExprKind::If(_, inner, _)
+            | ExprKind::For { body: inner, .. }
+            | ExprKind::While { body: inner, .. } => {
+                scan_stmts(inner, c, &is_int_or_poly, &mut ov);
+            }
             ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) => {
                 if c.typed.expr_types.get(&e.id).is_some_and(&is_int_or_poly) {
                     ov = true;
