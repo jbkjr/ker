@@ -4,7 +4,7 @@ Ker is a compiled functional language built around one rule: **nothing ambient**
 
 Everything a function can do, need, assume, and guarantee appears in its signature. Everything else is an immutable value. Five primitives carry the whole language: **values**, **functions**, **questions (`effect`)**, **answers (`handle` / `with`)**, and **propositions (`requires` / `ensures` / `test`)**.
 
-> **Quick CLI map:** `ker run file.ker` runs a program · `ker check file.ker` checks types, effects, and contracts · `ker test file.ker` runs unit and property tests · `ker fmt file.ker` formats to stdout (`--write` in place, `--check` in CI) · `ker audit file.ker` lists every effect, capability, and overflow/trap site · `ker repl` starts an interactive session. For the concise spec, see [docs/reference/01-surface-and-effects.md](docs/reference/01-surface-and-effects.md).
+> **Quick CLI map:** `ker run file.ker` runs a program · `ker check file.ker` checks types, effects, and contracts · `ker test file.ker` runs unit and property tests · `ker fmt file.ker` formats to stdout (`--write` in place, `--check` in CI) · `ker audit file.ker` lists every effect, capability, and overflow/trap site · `ker doc --test file.md` runs fenced `ker` doctests · `ker repl` starts an interactive session. For deeper conceptual guides see [The Ker Book](docs/book/README.md); for the full spec see [docs/reference/01-surface-and-effects.md](docs/reference/01-surface-and-effects.md).
 
 ---
 
@@ -22,9 +22,7 @@ effect Store {
   save(key: String, value: Int) -> Unit
 }
 
-effect Fail {
-  fail(msg: String) -> Never
-}
+effect Fail { fail(msg: String) -> Never }
 
 pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
   requires amount > 0
@@ -80,7 +78,7 @@ fn main() ! Console {
 - **Booleans:** `and`, `or`, `not` (with `==`, `!=`, `<`, `<=`, `>`, `>=`).
 - **Division & modulo:** `/` is real (`Float`) division — `Int / Int` is a compile error. Use `floor_div(a, b)` for Python-style floored integer division and `%` for floored modulo (`-1 % 5 == 4`). Truncating division lives in `std::int` (`int::quot`, `int::rem`).
 - **Comments:** `// line comment` and `/// doc comment`.
-- **Strings & formatting:** `"{name}: {loss:.4f}"` supports Python-style format specs (`.4f`, `04d`, `>10`, `.2e`, `.1%`). Escape literal braces as `{{` / `}}`, or use raw strings `r"\d{4}"` / `r#"say "hi""#`. `len(s)` is $O(1)$ UTF-8 byte length; use `str::char_len(s)` or `str::chars(s)` for Unicode code points.
+- **Strings & formatting:** `"{name}: {loss:.4f}"` supports Python-style format specs (`.4f`, `04d`, `>10`, `.2e`, `.1%`). Escape literal braces as `{{` / `}}`, or use raw strings `r"\d{4}"` / `r#"say "hi""#`. `len(s)` is O(1) UTF-8 byte length; use `str::char_len(s)` or `str::chars(s)` for Unicode code points.
 
 ### Law Zero: One coherent `==` and `<` everywhere
 In Ker, `Ord` is a true refinement of `Eq`: **`a == b` iff `cmp(a, b) == Equal`**, and **`a < b` iff `cmp(a, b) == Less`**.
@@ -95,14 +93,9 @@ In Ker, `Ord` is a true refinement of `Eq`: **`a == b` iff `cmp(a, b) == Equal`*
 Structs and structural records use **`:`** everywhere (declarations, literals, updates, and patterns):
 
 ```ker
-struct Point {
-  x: Float,
-  y: Float,
-}
+struct Point { x: Float, y: Float }
 
-type Shape =
-  | Circle { radius: Float }
-  | Rect { width: Float, height: Float }
+type Shape = Circle { radius: Float } | Rect { width: Float, height: Float }
 
 total fn area(s: Shape) -> Float {
   match s {
@@ -124,7 +117,7 @@ total fn area(s: Shape) -> Float {
 | `Array[a]` | `[1, 2, 3]` | Indexed `0..len(xs) - 1` | Contiguous COW buffer; `xs.map(f)`, `xs.filter(p)`, `xs.push(v)`, `array::unique(xs)` |
 | `Dict[k, v]` | `["a": 1, "b": 2]`, empty `[:]` | **Insertion-ordered**; `==` is **order-sensitive** (`d1 == d2 <=> d1.entries() == d2.entries()`) | Derives `Ord`; use `dict::same_bindings(a, b)` for order-independent equality |
 | `SortedDict[k, v]` | typed `["a": 1]` or `sorted_dict::empty()` | **Sorted key order**; canonical order-independent `==` & `Ord` | `sd.range(lo, hi)` (half-open `[lo, hi)`), `min_entry()`, `max_entry()` |
-| `Set[k]` | `set::empty()` | **Canonical sorted set** (`{1, 2} == {2, 1}`, sorted iteration, `Ord`) | Use `array::unique(xs)` when you want insertion-order deduplication |
+| `Set[k]` | `set::empty()` | **Canonical sorted set** (order-independent `==`, sorted iteration, `Ord`) | Use `array::unique(xs)` when you want insertion-order deduplication |
 | `std::list::List[a]` | `use std::list::{List, Cons, Nil}` | Algebraic singly-linked list | Opt-in via `std::list` for recursive/FBIP algorithms |
 
 ```ker
@@ -159,7 +152,7 @@ total fn sum_squares(n: Int) -> Int {
 - **`for` snapshot rule:** `for x in xs { ... }` iterates over the value of `xs` at loop entry; updating `xs` inside the loop never invalidates iteration.
 - **`var` as a scoped `State@x` handler:**
   - An uncaptured local `var` compiles as a plain zero-overhead local variable — pure functions stay pure.
-  - When a closure or `with` block captures an outer `var`, it works like a scoped effect handler installed at that `var` declaration. The closure can read and update the `var` while the `var` is in scope, and the compiler prevents the closure from escaping that scope or crossing thread boundaries (`!Send`) — using the exact same check as scoped file capabilities.
+  - When a closure or `with` block captures an outer `var`, it works like a scoped effect handler installed at that `var` declaration. The closure can read and update the `var` while the `var` is in scope, and the compiler prevents the closure from escaping that scope or crossing thread boundaries (not `Send`) — using the exact same check as scoped file capabilities.
 - **`with` is literally a callback desugaring:**
   - `with f(args)` followed by `rest` means **`f(args, fn() { rest })`**.
   - `with x <- f(args)` followed by `rest` means **`f(args, fn(x) { rest })`**.
@@ -175,22 +168,20 @@ Side effects appear after `!` in a function's signature (`fn greet(s: String) ! 
 ### Four operation kinds
 
 ```ker
-effect Meter {
-  tick() -> Unit                        // plain: call-like (tail-resumptive by default)
-}
+// plain: call-like (tail-resumptive by default)
+effect Meter { tick() -> Unit }
 
-effect Yield[a] {
-  ctl yield(value: a) -> Unit           // ctl: one-shot control (may skip or run code after resume)
-}
+// ctl: one-shot control (may skip or run code after resume)
+effect Yield[a] { ctl yield(value: a) -> Unit }
 
+// multi: may resume more than once; `-> Never`: abortive (unwinds + runs finally)
 effect Choice {
-  multi choose() -> Bool                // multi: may resume more than once
-  fail() -> Never                       // -> Never: abortive (unwinds + runs finally; no resume)
+  multi choose() -> Bool
+  fail() -> Never
 }
 
-cap effect Vault {                      // cap: must hold an explicit handle `v: Vault@s`
-  read_secret(name: String) -> Result[String, String]
-}
+// cap: must hold an explicit handle `v: Vault@s`
+cap effect Vault { read_secret(name: String) -> Result[String, String] }
 ```
 
 - **Plain operations (the 95% case):** Every path in a plain op's handler clause must end in **either a tail `resume(...)` or a `Never` expression** (such as `throw(...)`). Forgetting `resume()` is caught at compile time.
@@ -202,9 +193,7 @@ cap effect Vault {                      // cap: must hold an explicit handle `v:
 ### Handler state & deterministic `finally`
 
 ```ker
-effect Tick {
-  tick() -> Unit
-}
+effect Tick { tick() -> Unit }
 
 total fn counted(body: () -> a ! {Tick | e}) -> (a, Int) ! e {
   handle body() state n = 0 {
@@ -236,6 +225,7 @@ The cleanup callback below runs in the caller's row `e`, and an outer `-> Never`
 
 ```ker
 effect Tick { tick() -> Unit }
+
 effect Stop { stop() -> Never }
 
 fn metered(body: () -> a ! {Tick | e}, cleanup: (Int) -> Unit ! e) -> a ! e where OneShot[e] {
@@ -252,7 +242,12 @@ fn metered(body: () -> a ! {Tick | e}, cleanup: (Int) -> Unit ! e) -> a ! e wher
 test "inner `finally` runs before the outer `-> Never` clause" {
   var log = []
   let code = handle {
-    let _ = metered(fn() { tick(); stop() }, fn(n) { log = log.push("cleanup {n}") })
+    let _ = metered(fn() {
+      tick()
+      stop()
+    }, fn(n) {
+      log = log.push("cleanup {n}")
+    })
     0
   } {
     return(x) => x,
@@ -298,7 +293,7 @@ test "attempt inverts ?" {
 
 ## 5. Contracts, Mathematical `total fn`, and Unified `test`
 
-- **`requires` / `ensures` / `invariant`:** Non-recursive $O(1)$ pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound contextually inside `ensures`).
+- **`requires` / `ensures` / `invariant`:** Non-recursive O(1) pure predicates verified statically where possible and checked at runtime otherwise (`result` is bound contextually inside `ensures`).
 - **`spec requires` / `spec ensures` / `spec invariant`:** Arbitrary (even recursive) specifications checked in `ker test` and debug builds, erased in `--release`.
 - **Mathematical `total fn`:** Marking a function `total fn` is a real mathematical guarantee:
   1. **Termination is proved statically** (structural recursion or a proved decreasing measure — no hidden runtime termination traps).
@@ -325,3 +320,19 @@ test "abs_val is non-negative" (x: Int) {
   x <= -1000000 or abs(x) >= 0
 }
 ```
+
+---
+
+## Next Steps
+
+- **Read [The Ker Book](docs/book/README.md):**
+  - [How to Think in Ker](docs/book/00-how-to-think-in-ker.md) — value semantics, Perceus reuse, Law Zero, `total fn`, and effect handlers in depth.
+  - [Cookbook](docs/book/01-cookbook.md) — five complete recipes: JSON/CSV CLI, confined file I/O + `ker audit`, deterministic replay, `par_map`/isolates/`Shared`, and CPU tensors + `ad::grad` + StableHLO + DLPack.
+  - Migration guides: [Coming from Python](docs/book/02-coming-from-python.md), [Coming from Rust](docs/book/03-coming-from-rust.md), and [Coming from Haskell](docs/book/04-coming-from-haskell.md).
+- **Consult the Reference Manual (`docs/reference/`):**
+  - [Chapter 1: Surface, Values, Effects, and Contracts](docs/reference/01-surface-and-effects.md)
+  - [Chapter 2: Memory, In-Place Reuse, and Native Embedding](docs/reference/02-memory-fbip-ffi.md)
+  - [Chapter 3: Packages, Builds and Tools](docs/reference/03-packages-and-tools.md)
+  - [Chapter 4: Concurrency and the Standard Library](docs/reference/04-concurrency-and-stdlib.md)
+  - [Chapter 5: Tensors and Automatic Differentiation](docs/reference/05-tensors-and-ad.md)
+- **Explore [`examples/`](examples/)** and **[SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)**.

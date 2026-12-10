@@ -178,7 +178,7 @@ result: 2 passed (1 cached), 0 failed
 
 `ker lsp` (also installed as `kerd`) speaks the Language Server Protocol over stdin and stdout: diagnostics on open and change, hover types and effects, go to definition, completion, formatting, document symbols and code actions. On a typed hole the code action offers the ranked candidates of **`?hole` synthesis**: terms built from the variables and functions in scope whose type and effects fit the hole. `ker check --json` lists every hole under `holes` with its expected type, allowed effects, the variables in scope and ranked `candidates`. The CLI's candidates come from the checker's own search, not the editor's: the two lists can differ, and a CLI candidate is not re-checked before it is reported. Treat it as a hint, and use the code action for fills that are checked.
 
-```ker,ignore
+```ker,compile_fail
 fn area(w: Int, h: Int) -> Int {
   ?answer
 }

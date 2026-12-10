@@ -1,143 +1,145 @@
 # Ker
 
-Ker is a small functional programming language. Version 0.1 has:
+Ker is a statically typed, capability-secure functional programming language built around one rule: nothing ambient. Every side effect, error, and contract a function relies on appears in its signature, while all data is immutable and updated in place by Perceus reference counting when uniquely owned. It ships as a single zero-dependency Rust binary with an instant-start reference evaluator and an ahead-of-time C11 native compiler (`clang`), combining Python-shaped everyday syntax with algebraic effects, totality checking, and shape-typed CPU tensors.
 
-- **Inferred types and plain-English error messages.** Ordinary functions need no type annotations, and errors explain what went wrong and suggest a fix.
-- **Pure by default.** A function can print, read files, use randomness or the clock only if its signature says so (for example `fn main() ! Console`). The checker rejects anything else, and `ker audit` lists exactly which capabilities each function uses.
-- **Effect handlers.** One mechanism (`effect` + `handle`) covers exceptions, state, dependency injection, test doubles and probabilistic inference.
-- **Two ways to run a program.** A reference interpreter (instant start, supports every feature) and a native compiler that emits C and builds it with `clang -O3`. The native backend uses reference counting with in-place reuse: when a list or tree has only one owner, "copying" it actually updates the existing memory.
-- **Tooling for programs and agents.** Machine-readable diagnostics, typed holes (`?name`) that report the expected type and candidate fills, type-based search, content hashes and a canonical formatter.
+```ker
+effect Pricing { price(item: String) -> Int }
 
-It is written in Rust with no external crates.
+/// Total cost in cents for a non-empty order. Pure except for `Pricing` and `Throw[String]`.
+total fn checkout(items: Array[String], discount_pct: Int) -> Int ! {Pricing, Throw[String]}
+  requires len(items) > 0 and discount_pct >= 0 and discount_pct <= 100
+{
+  var subtotal = 0
+  for item in items {
+    let cents = price(item)
+    if cents < 0 { throw("unknown item: {item}") }
+    subtotal += cents
+  }
+  floor_div(subtotal * (100 - discount_pct), 100)
+}
 
-## Build and quick start
+fn with_catalog(catalog: Dict[String, Int], body: () -> a ! {Pricing | e}) -> a ! e {
+  handle body() {
+    price(item) => resume(catalog.get_or(item, -1)),
+  }
+}
 
-Requires Rust (stable) and, for native builds, `clang`.
+fn quote(
+  catalog: Dict[String, Int],
+  items: Array[String],
+  discount_pct: Int,
+) -> Result[Int, String]
+  requires len(items) > 0 and discount_pct >= 0 and discount_pct <= 100
+{
+  with with_catalog(catalog)
+  with attempt()
+  checkout(items, discount_pct)
+}
 
-```sh
-cargo build --release
-alias ker="$PWD/target/release/ker"     # or put target/release on PATH
+test "checkout computes discounted total and rejects unknown items" {
+  let catalog = ["book": 1200, "pen": 300]
+  assert quote(catalog, ["book", "pen"], 10) == Ok(1350)
+  assert quote(catalog, ["stapler"], 0) == Err("unknown item: stapler")
+}
 
-ker run examples/00_hello.ker                   # run with the interpreter
-ker run --native examples/05_reverse_fbip.ker   # compile to C, then run
-ker run --native --stats examples/05_reverse_fbip.ker   # also print allocation counters
-ker build -o hello examples/00_hello.ker        # produce a standalone executable
-ker test examples/02_red_black_fbip.ker         # run `test` and `prop` blocks
-ker repl                                        # interactive session
+fn main() ! Console {
+  let catalog = ["book": 1200, "pen": 300]
+  match quote(catalog, ["book", "pen"], 10) {
+    Ok(cents) => println("total: ${floor_div(cents, 100)}.{cents % 100:02d}"),
+    Err(msg) => println("error: {msg}"),
+  }
+}
 ```
 
-Other commands:
+Running this program prints `total: $13.50` identically on the evaluator and as a native binary built with AddressSanitizer and UndefinedBehaviorSanitizer (`live_bytes=0`), and its `test` block runs hermetically with no mocks or globals.
 
-| Command | What it does |
+## Quick start
+
+Requires stable Rust (zero external crates in `Cargo.toml`) and, for native builds, `clang`.
+
+```sh
+cargo build
+alias ker="$PWD/target/debug/ker"     # or `cargo build --release` and put target/release on PATH
+
+ker check examples/01_bank_effects.ker
+ker test examples/02_red_black_fbip.ker
+ker run examples/00_hello.ker
+ker run --native examples/05_reverse_fbip.ker
+ker build --release -o hello examples/00_hello.ker
+ker doc --test README.md
+ker repl
+ker audit examples/07_security_audit.ker
+ker new my_app
+```
+
+Common commands:
+
+| Command | Purpose |
 |---|---|
-| `ker check FILE` | Type- and effect-check without running. |
-| `ker check --json FILE` | The same, as versioned JSON: diagnostics, spans, suggested repairs and typed holes. |
-| `ker audit FILE` | Capability manifest: which effects each function uses, with the call chain that brings each one in. |
-| `ker iface FILE` | Signatures only (inferred types, effects, contracts). |
-| `ker query '(List[Int], Int) -> Int' FILE` | Find functions by type; `ker query 'exact ! {}' FILE` finds pure functions. |
-| `ker hash FILE` | Content digest of every definition (unchanged by renaming local variables). |
-| `ker fmt [--check\|--write] FILE` | Canonical formatting. |
-| `ker graph FILE`, `ker ir FILE` | Dependency graph; the intermediate representation. |
+| `ker check [--json] [--strict] [--perf] PATH` | Type-, effect-, and contract-check a file or package; `--perf` reports reuse, loop-copy, TCO, and handler-capture advisories. |
+| `ker test [--seed N] [--samples N] PATH` | Run hermetic unit tests, shrinking property tests, executable `law`s, and uncached `itest`s (12-field test cache for packages). |
+| `ker run [--eval\|--native] [--record\|--replay TRACE] PATH` | Execute `main` on the evaluator or native C11 backend, or record/replay host effects as a digest-sealed trace. |
+| `ker build [--release] [--asan] [--shared] [--emit-stablehlo] PATH` | Compile a standalone binary, a C/Python shared library (`--emit-header`, `--emit-python`), or validated StableHLO MLIR for `@kernel` functions. |
+| `ker doc [--format md\|html] [--out DIR] PATH` | Render `///` API docs as Markdown or HTML; `ker doc --test PATH` runs fenced `ker` doctests in source or Markdown files. |
+| `ker repl` | Interactive session preserving declarations, types, effects, and doc comments across inputs. |
+| `ker audit [--json] PATH` | Print the compiler-verified capability manifest, call chains, totality/overflow facts, and foreign-trust summary. |
+| `ker new NAME [--lib]` / `ker init` | Scaffold a declarative package (`ker.toml`, `src/`). |
+| `ker fmt [--check\|--write] PATH` | Canonical source formatter. |
+| `ker lsp` (`kerd`) / `ker mutate` / `ker query` / `ker hash` | Language server with `?hole` synthesis, mutation testing, type/effect search, and three-tier content digests. |
 
-Exit codes: 0 success, 1 errors or failed tests, 2 usage or I/O error, 3 runtime trap (interpreter and native executables alike).
+Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I/O error, `3` runtime trap (overflow, bounds, failed contract; traps skip `finally` and terminate cleanly on both backends).
 
-Start with [TUTORIAL.md](TUTORIAL.md) for the language itself.
+## What is in v1.0 (and what is not)
+
+### Included in v1.0
+
+- **Effects and capabilities.** Functions are pure unless their signature lists effects after `!`. One mechanism (`effect`, `handle`, `with`, `ctl`, `multi`, `-> Never`, `finally` with `OneShot[e]`) covers typed errors (`Throw[e]`, `?`, `attempt`), state, generators, test doubles, probabilistic inference, and reverse-mode autodiff. Directory capabilities (`fs::open_read_dir`, `fs::open_write_dir`) are OS-confined beneath a root directory and cannot escape their scope.
+- **Value semantics with Perceus in-place reuse.** Local `var`, `for`/`while`, and nested updates (`grid[i][j] = v`, `cfg.port = 8080`) never alias. When a heap value has a single owner, the native C11 backend updates it in place; `@fbip(0)` verifies zero fresh allocations at build time, and `ker check --perf` flags copy-on-write regressions.
+- **Law Zero, checked arithmetic, and `total fn`.** Equality and ordering agree for every type (`Float` uses NumPy total order; IEEE comparisons live under `float::ieee_*`). 64-bit `Int` traps on overflow in every build (`std::bigint` for arbitrary precision). Marking a function `total fn` statically checks termination and domain preconditions (`requires`, guards, loop bounds).
+- **Supply-chain-safe packages and tooling.** `ker.toml` is purely declarative (no build scripts, no macros, no network fetches during builds). Dependencies pin source-tree SHA-256 digests in `ker.lock` and receive zero host authority unless explicitly granted by digest in `ker.caps`. Every diagnostic, hole, audit, and build report supports the versioned JSON protocol v2.
+- **Concurrency and standard library.** Deterministic `par_map` over pure functions, `isolate::run` for containing traps across threads, `Shared[a]` cells under the `Sync` effect, cooperative deterministic `task::group`, record/replay of host effects, and stdlib modules for `json`, `csv`, linear-time pure-Ker `regex`, `cli`, `bigint`, `time`, `process`, and TCP `Net`.
+- **CPU tensors, compile-time AD, StableHLO export, and DLPack v1.0.** Pure `Tensor[T, Ix]` values with index sets (`Fin[n]`, `derive(Ix)`, tuples, and scoped `tensor::sized`), compile-time reverse-mode `ad::grad`, `@exact` reproducibility guards, optional Apple Accelerate / OpenBLAS CPU backends, `@kernel` export to validated StableHLO MLIR for XLA or IREE, and a copy-by-default DLPack C-ABI / Python `ctypes` bridge (`ker build --shared`) for NumPy, PyTorch, and JAX.
+
+### Explicitly post-v1.0
+
+- **GPU / accelerator runtime plug-ins.** Tensors execute on the CPU in v1.0. Portable execution plug-ins (`ker-pjrt` / `ker-iree` for CUDA, ROCm, Metal, TPU, and Trainium) are planned after v1.0; today, export `@kernel` functions to StableHLO or exchange tensors with PyTorch/JAX over DLPack.
+- **TLS / HTTPS companion package.** Stdlib `Net` provides TCP to IP literals and `localhost` with no DNS resolution. TLS and HTTP/HTTPS are deferred to an official post-v1.0 companion package (`ker-http`).
+- **Hosted central package registry.** v1.0 resolves dependencies from local paths, local registry mirrors, and vendored git checkouts rather than a central hosted server.
+- **Calling C directly from Ker source.** C and Python can call Ker libraries (`ker build --shared`), and packages can bundle C sources under `[native]` (gated by `NativeFFI` in `ker.caps`), but there is no `extern "C"` declaration syntax in Ker source yet.
+- **Process `argv` for standalone binaries.** `std::cli` parses an `Array[String]` supplied by the caller; reading process arguments from a standalone binary is not yet a host effect.
+- **Higher-kinded types, multi-parameter traits, and `dyn Trait`.** Omitted by design to keep inference, error messages, and monomorphized codegen predictable.
+
+## Documentation
+
+- **[TUTORIAL.md](TUTORIAL.md)** — Five-section walkthrough of everyday syntax, collections, local `var`, effects, contracts, `total fn`, and tests.
+- **[The Ker Book](docs/book/README.md)** — Conceptual guide, five end-to-end recipes, and migration chapters:
+  - [0. How to Think in Ker](docs/book/00-how-to-think-in-ker.md)
+  - [1. Cookbook](docs/book/01-cookbook.md)
+  - [2. Coming from Python](docs/book/02-coming-from-python.md)
+  - [3. Coming from Rust](docs/book/03-coming-from-rust.md)
+  - [4. Coming from Haskell](docs/book/04-coming-from-haskell.md)
+- **Reference manual (`docs/reference/`)** — Subsystem specifications (every `ker` snippet verified in CI):
+  - [Chapter 1: Surface, Values, Effects, and Contracts](docs/reference/01-surface-and-effects.md)
+  - [Chapter 2: Memory, In-Place Reuse, and Native Embedding](docs/reference/02-memory-fbip-ffi.md)
+  - [Chapter 3: Packages, Builds and Tools](docs/reference/03-packages-and-tools.md)
+  - [Chapter 4: Concurrency and the Standard Library](docs/reference/04-concurrency-and-stdlib.md)
+  - [Chapter 5: Tensors and Automatic Differentiation](docs/reference/05-tensors-and-ad.md)
+- **[BENCHMARKS.md](BENCHMARKS.md)** — Reproducible native, reuse, and worst-case aliased performance measurements.
+- **[SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)** — Threat classes T1–T6 covering capability isolation, memory safety, arithmetic/codegen safety, toolchain hardening, confused deputies, and FFI buffer boundaries.
 
 ## Examples
 
-All nine pass `ker check`, `ker fmt --check` and `ker test`.
+All ten programs under [`examples/`](examples/) pass `ker fmt --check` and `ker check`. The nine runnable examples (`00`–`05` and `07`–`09`) pass `ker test` and produce identical stdout under `ker run --eval` and `ker run --native-only --asan --stats` with `live_bytes=0`.
 
-| File | Shows | Tests | `ker run` | `--native-only` |
-|---|---|---|---|---|
-| `00_hello.ker` | Inferred types, pipelines, data types, exhaustive `match` | 1 | exit 0 | same output |
-| `01_bank_effects.ker` | Effects, test doubles via handlers, rollback depends on handler order | 1 | exit 0 | same output |
-| `02_red_black_fbip.ker` | Red-black tree, contracts, property tests, in-place rotations | 2 | exit 0 | same output |
-| `03_bayesian_inference.ker` | One model, two inference handlers (exact enumeration and seeded Monte Carlo) | 2 | exit 0 | not supported (see below) |
-| `04_autodiff.ker` | Forward-mode differentiation through one generic function | 1 | exit 0 | same output |
-| `05_reverse_fbip.ker` | List reversal that reuses every cell in place | 2 | exit 0 | same output |
-| `06_typed_hole_demo.ker` | A typed hole; run `ker check --json` on it | 0 | exit 1 (no `main`, by design) | — |
-| `07_security_audit.ker` | Capabilities, a sandboxed file-system handler, `ker audit` | 1 | exit 0 | same output |
-| `08_reverse_ad_ml.ker` | Reverse-mode differentiation (backpropagation) as an effect handler; fits a line | 2 | exit 0 | same output |
-
-"Same output" means `ker run --native-only` printed byte-for-byte the same stdout as the interpreter. The native backend does not support multi-shot handlers (a continuation resumed more than once). Example 03's `flip` clause is one, so `--native` and `--native-only` stop with `E_NATIVE_UNSUPPORTED`; run it with the interpreter (the default), or pass `--native --allow-eval-fallback` to fall back to the interpreter explicitly.
-
-## Benchmarks
-
-Measured on 2026-12-07 on an Apple-silicon Mac (arm64, macOS 27.2.1), Apple clang 21.0.0, rustc 1.100.1, Python 3.15.2, with `python3 benches/run_benchmarks.py --ker target/release/ker`. Every implementation computes the same checksum, and the harness checks it.
-
-### Time per operation
-
-| Workload | Ker native, reuse on | Ker native, `--no-reuse` | Handwritten C11 `-O3` | Python 3 |
-|---|---|---|---|---|
-| Reverse a 100,000-element linked list | 0.12 ms | 0.72 ms | **0.093 ms** (in place, pointer rewiring)<br>0.36 ms (allocating a new list) | 4.49 ms (linked list of tuples)<br>0.17 ms (`list[::-1]` on an array) |
-| 1,000,000 steps of a state effect (C: a function updating a struct field) | 2.2 ms | 2.4 ms | **0.705 ms** | 37.1 ms |
-
-How these were measured:
-
-- **Ker:** the program times its own kernel with `now_ms()` (1 ms resolution) over 50 reversals or 10 loops, and the table divides by that count. The harness run reported 6 ms (reuse on) and 36 ms (`--no-reuse`) for 50 reversals, and 22 ms and 24 ms for 10 state loops. Fifteen further runs of the same binaries gave medians of 6 ms (range 6–7), 37 ms (35–44), 22 ms (21–25) and 22 ms (21–24).
-- **C:** median of 50 (reversal) or 30 (state) timed repetitions with `clock_gettime`.
-- **Python:** median of 25 (reversal) or 15 (state) repetitions with `time.perf_counter_ns`.
-
-What this shows:
-
-- **Handwritten C is faster on both workloads**: about 1.3× on in-place reversal and about 3× on the state loop. The C versions mutate memory directly and have no reference counts, overflow checks or effect machinery.
-- In-place reuse makes Ker's reversal about 6× faster than the same Ker code with reuse turned off, and about 3× faster than C that allocates a fresh list.
-- Reuse makes no difference to the state loop, which allocates nothing.
-- Ker is about 17× (state loop) and 37× (linked-list reversal) faster than Python on the linked-list and loop versions. Python's built-in array reversal (`[::-1]`, 0.17 ms) operates on a contiguous array rather than a linked list, and Ker's in-place linked-list reversal (0.12 ms) still beats it slightly.
-
-Whole-process wall time (median, including process start-up) and compile time are in the harness JSON. Compiling a benchmark to a native binary took 124–571 ms in this run, mostly in `clang`.
-
-### Allocation counters
-
-From `--stats` in the same run (`allocs` = fresh heap cells, `reuses` = cells updated in place):
-
-| Benchmark | Reuse on | `--no-reuse` |
-|---|---|---|
-| Reverse a uniquely owned 100,000-element list | allocs=0, reuses=100000 | allocs=100000, reuses=0 |
-| Reverse a 10,000-element list that is still referenced elsewhere | allocs=10000, reuses=0 | allocs=10000, reuses=0 |
-| Reverse a list whose first 6,000 cells are unique and last 4,000 are shared | allocs=4000, reuses=6000 | allocs=10000, reuses=0 |
-| 54 reversals of a 100,000-element list (whole program) | allocs=100011, reuses=5400000 | allocs=5500011, reuses=0 |
-| 1,000,000-step state effect | continuation_allocs=0 | continuation_allocs=0 |
-
-Every benchmark ends with `live_bytes=0`: all memory is freed. Shared cells are never reused, which is what keeps in-place updates invisible to the program.
-
-Output of `ker run --native --stats examples/05_reverse_fbip.ker`:
-
-```text
-STATS label=unique_reverse_10000 allocs=0 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=0 live_bytes=640000 continuation_allocs=0
-sum = 50005000
-STATS label=exit allocs=2 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=10002 live_bytes=0 continuation_allocs=0
-```
-
-The first line is taken while the reversed list is still in use (640,000 bytes live); the last is at exit. With `--no-reuse` the same reversal reports `allocs=10000, reuses=0`.
-
-## Security and testing
-
-- **Effects are checked.** Functions are pure unless their signature lists effects. Tests must be hermetic: a `test` that uses `Rand`, `Clock` or `FS` without a handler is rejected at compile time. Contracts (`requires`, `ensures`, `assert`) must be pure.
-- **Arithmetic is checked.** Integer overflow and division by zero stop the program with an error instead of wrapping, and array access is bounds-checked. This is exit code 3 under the interpreter and in native executables, and no `finally` clause runs. `/` is not defined on `Int`; use `quot` and `rem`.
-- **The generated C is checked with sanitizers.** `--asan` builds with `-fsanitize=address,undefined`; the test suite runs examples 01, 02, 05 and 07 that way and requires identical output.
-- **No external crates.** `Cargo.toml` has no dependencies.
-- **Tests.** `cargo test` runs 196 tests, all passing, with zero compiler warnings:
-
-| Suite | Tests |
-|---|---|
-| unit tests (`--lib`) | 19 |
-| `frontend` (parsing, types, effects, diagnostics) | 51 |
-| `eval_and_cli` (interpreter and command line) | 54 |
-| `native_gates` (C backend, reference counting, reuse) | 25 |
-| `differential` (interpreter and native output must match) | 10 |
-| `security_regressions` (fixes for review findings) | 37 |
-| **Total** | **196** |
-
-## Documents
-
-- [TUTORIAL.md](TUTORIAL.md): the language in four layers, starting from Python-like basics.
-- [DESIGN.md](DESIGN.md): syntax, type and effect system, the intermediate representation, the native backend, the agent protocol, and known limitations of v0.1.
-- [PLAN.md](PLAN.md): goals, milestones, and the v0.2+ roadmap for portable GPU and accelerator support (lowering pure tensor code to StableHLO/MLIR and running it through XLA/PJRT or IREE on NVIDIA, AMD, AWS Trainium, Google TPU and Apple hardware). None of that exists yet.
-- [SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md): what the capability system does and does not protect against.
-- [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md): findings from the security review and how each was fixed.
-- [SWARM_RUNBOOK.md](SWARM_RUNBOOK.md): the staged build plan used to develop v0.1.
-
-## Known limitations
-
-From [DESIGN.md §10](DESIGN.md): no pattern parameters in function heads, no effect subsumption past labels, no user-defined `Show`/`Eq`/`Ord` instances, and 64-bit integers only (no bignums). The native backend does not support handlers that resume more than once or in non-tail position.
+| File | Demonstrates | Tests | Notes |
+|---|---|---|---|
+| [`examples/00_hello.ker`](examples/00_hello.ker) | Inferred types, pipelines, ADTs, exhaustive `match` | 1 | Eval == native + ASan |
+| [`examples/01_bank_effects.ker`](examples/01_bank_effects.ker) | Effects, handler state, rollback controlled by handler order | 1 | Eval == native + ASan |
+| [`examples/02_red_black_fbip.ker`](examples/02_red_black_fbip.ker) | Red-black tree, contracts, Law Zero `NaN` keys, property test, FBIP | 3 | Eval == native + ASan |
+| [`examples/03_bayesian_inference.ker`](examples/03_bayesian_inference.ker) | One model, two handlers: exact `multi` enumeration and seeded Monte Carlo | 2 | Eval == native + ASan |
+| [`examples/04_autodiff.ker`](examples/04_autodiff.ker) | Forward-mode AD via single-parameter traits and polymorphic literals | 2 | Eval == native + ASan |
+| [`examples/05_reverse_fbip.ker`](examples/05_reverse_fbip.ker) | In-place list reversal with `--stats` reuse counters | 2 | Eval == native + ASan |
+| [`examples/06_typed_hole_demo.ker`](examples/06_typed_hole_demo.ker) | Typed hole `?base_case` synthesis (`ker check --json`) | — | Intentional hole (no `main`) |
+| [`examples/07_security_audit.ker`](examples/07_security_audit.ker) | Sandboxed in-memory FS handler and `ker audit` manifest | 1 | Eval == native + ASan |
+| [`examples/08_reverse_ad_ml.ker`](examples/08_reverse_ad_ml.ker) | Reverse-mode backpropagation as a pure `ctl` effect handler | 2 | Eval == native + ASan |
+| [`examples/09_v02a_showcase.ker`](examples/09_v02a_showcase.ker) | Structs, nested places, `Dict`/`SortedDict`, `Throw[Error]`, `finally` | 0 | Eval == native + ASan |
