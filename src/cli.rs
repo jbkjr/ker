@@ -674,16 +674,16 @@ fn with_lowered_opts(path: Option<&str>, check_opts: CheckOptions, err: &mut dyn
     })
 }
 
-/// rc2: whether an output path names an existing Ker source (a `.ker` file) or a
-/// package manifest, which no build output may overwrite (a package's
-/// sources are loaded under display names, so this checks the file itself).
-/// The names compare without case (v0.8-final): on a case-insensitive file
-/// system (macOS APFS, Windows) `-o KER.TOML` or `SRC/MAIN.KER` opens the
-/// existing `ker.toml` or `src/main.ker`.
+/// rc2: whether an output path names a Ker source (`.ker`) or a package
+/// manifest (`ker.toml`), which no build/binding output may write to.
+/// Compared case-insensitively and regardless of whether the exact casing
+/// already exists, so behaviour is identical on case-sensitive (Linux) and
+/// case-insensitive (macOS/Windows) file systems.
 pub(super) fn clobbers_source(target: &Path) -> bool {
-    target.is_file()
-        && (target.extension().is_some_and(|e| e.eq_ignore_ascii_case("ker"))
-            || target.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::pkg::manifest::MANIFEST_FILE)))
+    target.extension().is_some_and(|e| e.eq_ignore_ascii_case("ker"))
+        || target
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(crate::pkg::manifest::MANIFEST_FILE))
 }
 
 /// Do two paths name the same file? Existing files are compared by identity
