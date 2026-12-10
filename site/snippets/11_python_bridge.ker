@@ -1,0 +1,28 @@
+// Coming from Python: familiar loops, dicts, interpolation, and floor division,
+// backed by static types, value semantics, and explicit effects.
+
+fn word_lengths(text: String) -> Dict[String, Int] {
+  var out: Dict[String, Int] = [:]
+  for w in str::split(text, " ") {
+    out[w] = str::len(w)
+  }
+  out
+}
+
+test "word_lengths and Python-matching floor division" {
+  let lengths = word_lengths("nothing is ambient")
+  assert lengths["ambient"] == 7
+  assert lengths.get("missing") == None
+  assert lengths.get_or("missing", 0) == 0
+  assert -7 % 3 == 2
+  assert floor_div(-7, 2) == -4
+}
+
+fn main() ! Console {
+  let lengths = word_lengths("nothing is ambient")
+  for (word, n) in lengths {
+    println("{word:>8}: {n}")
+  }
+  println("{-7 % 3} {floor_div(-7, 2)} {7.0 / 2.0}")
+  println("missing = {show(lengths.get("missing"))}, default = {lengths.get_or("missing", 0)}")
+}

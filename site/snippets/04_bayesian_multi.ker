@@ -1,0 +1,80 @@
+// One probabilistic model, two inference algorithms as effect handlers.
+// Bayesian Sprinkler network: P(rain | grass is wet) = 0.16038 / 0.44838 ~= 0.35769.
+
+effect Dist {
+  multi flip(p: Float) -> Bool
+  reject() -> Never
+}
+
+pub total fn model() -> Bool ! Dist {
+  let rain = flip(0.2)
+  let sprinkler = flip(if rain { 0.01 } else { 0.4 })
+  let p_wet = if sprinkler and rain {
+    0.99
+  } else if sprinkler {
+    0.9
+  } else if rain {
+    0.8
+  } else {
+    0.0
+  }
+  if flip(p_wet) { rain } else { reject() }
+}
+
+/// Exact inference: multi-shot resume explores both branches of every flip.
+pub total fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
+  handle body() {
+    return(q) => (if q { 1.0 } else { 0.0 }, 1.0),
+    flip(p) => {
+      let (hit1, mass1) = resume(true)
+      let (hit0, mass0) = resume(false)
+      (p * hit1 + (1.0 - p) * hit0, p * mass1 + (1.0 - p) * mass0)
+    }
+    reject() => (0.0, 0.0),
+  }
+}
+
+pub total fn posterior(body: () -> Bool ! {Dist | e}) -> Float ! e {
+  let (hit, mass) = enumerate(body)
+  hit / mass
+}
+
+/// Rejection sampling: same model, different handler; randomness is a typed effect.
+pub total fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} {
+  handle body() {
+    return(q) => Some(q),
+    flip(p) => resume(uniform() < p),
+    reject() => None,
+  }
+}
+
+pub total fn estimate(n: Int, body: () -> Bool ! {Dist, Rand | e}) -> Float ! {Rand | e}
+  requires n > 0
+{
+  let (hits, kept) = range(0, n) |> fold((0, 0), fn(acc, _) {
+    let (h, k) = acc
+    match sample(body) {
+      Some(true) => (h + 1, k + 1),
+      Some(false) => (h, k + 1),
+      None => (h, k),
+    }
+  })
+  to_float(hits) / to_float(kept)
+}
+
+test "exact Bayesian posterior" {
+  assert approx(posterior(model), 0.35769, 0.0001)
+}
+
+test "deterministic seeded Monte Carlo sampler agrees" {
+  with seeded(42)
+  let p = estimate(20000, model)
+  assert approx(p, 0.35769, 0.02)
+}
+
+fn main() ! Console {
+  let exact = posterior(model)
+  let mc = seeded(42, fn() { estimate(20000, model) })
+  println("Exact P(rain | wet)   = {exact:.5f}")
+  println("Monte Carlo (seed=42) = {mc:.5f}")
+}

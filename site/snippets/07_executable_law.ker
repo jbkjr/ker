@@ -1,0 +1,38 @@
+// L1 Executable Laws: trait laws are checked against every impl by `ker test` with shrinking.
+
+trait Combine[a] {
+  fn unit() -> a
+  fn combine(x: a, y: a) -> a
+
+  law left_unit(x: a) { combine(unit(), x) == x }
+  law right_unit(x: a) { combine(x, unit()) == x }
+  law assoc(x: a, y: a, z: a) { combine(combine(x, y), z) == combine(x, combine(y, z)) }
+}
+
+/// Keep the longer word; on a tie, keep the left one.
+struct Longest { word: String }
+
+impl Combine[Longest] {
+  fn unit() -> Longest = Longest { word: "" }
+
+  fn combine(x: Longest, y: Longest) -> Longest {
+    if str::len(y.word) > str::len(x.word) { y } else { x }
+  }
+}
+
+test "longest picks the longest word with left-bias on ties" {
+  let a = Longest { word: "ab" }
+  let b = Longest { word: "abcd" }
+  let c = Longest { word: "xyzw" }
+  let w = combine(combine(a, b), c)
+  assert w.word == "abcd"
+}
+
+fn main() ! Console {
+  let words = ["ker", "algebraic", "effects", "perceus"]
+  var best: Longest = unit()
+  for w in words {
+    best = combine(best, Longest { word: w })
+  }
+  println("longest: {best.word}")
+}

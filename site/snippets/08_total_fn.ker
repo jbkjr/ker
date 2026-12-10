@@ -1,0 +1,41 @@
+// `fn` checks domain preconditions at run time (trapping cleanly on failure).
+// `total fn` proves termination, divisors, and array bounds before running.
+
+fn mean_plain(xs: Array[Int]) -> Int {
+  floor_div(sum(xs), len(xs))
+}
+
+/// Caller must prove `len(xs) > 0`; no division-by-zero trap is possible.
+total fn mean(xs: Array[Int]) -> Int
+  requires len(xs) > 0
+{
+  floor_div(sum(xs), len(xs))
+}
+
+/// Guard discharges the divisor obligation locally.
+total fn mean_or(xs: Array[Int], fallback: Int) -> Int {
+  if len(xs) == 0 { fallback } else { floor_div(sum(xs), len(xs)) }
+}
+
+/// Loop range `0..len(xs)` proves `xs[i]` is always in bounds: zero bounds traps.
+total fn indexed_sum(xs: Array[Int]) -> Int {
+  var total = 0
+  for i in range(0, len(xs)) {
+    total += xs[i]
+  }
+  total
+}
+
+test "total functions discharge divisor and bounds obligations statically" {
+  assert mean([2, 4, 9]) == 5
+  assert mean_or([], -1) == -1
+  assert mean_plain([1, 2]) == 1
+  assert indexed_sum([10, 20, 30]) == 60
+}
+
+fn main() ! Console {
+  let samples = [2, 4, 9]
+  println("mean([2, 4, 9])      = {mean(samples)}")
+  println("mean_or([], -1)      = {mean_or([], -1)}")
+  println("indexed_sum(samples) = {indexed_sum(samples)}")
+}

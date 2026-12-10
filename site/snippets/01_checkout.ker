@@ -1,0 +1,46 @@
+effect Pricing { price(item: String) -> Int }
+
+/// Total cost in cents for a non-empty order. Pure except for `Pricing` and `Throw[String]`.
+total fn checkout(items: Array[String], discount_pct: Int) -> Int ! {Pricing, Throw[String]}
+  requires len(items) > 0 and discount_pct >= 0 and discount_pct <= 100
+{
+  var subtotal = 0
+  for item in items {
+    let cents = price(item)
+    if cents < 0 { throw("unknown item: {item}") }
+    subtotal += cents
+  }
+  floor_div(subtotal * (100 - discount_pct), 100)
+}
+
+fn with_catalog(catalog: Dict[String, Int], body: () -> a ! {Pricing | e}) -> a ! e {
+  handle body() {
+    price(item) => resume(catalog.get_or(item, -1)),
+  }
+}
+
+fn quote(
+  catalog: Dict[String, Int],
+  items: Array[String],
+  discount_pct: Int,
+) -> Result[Int, String]
+  requires len(items) > 0 and discount_pct >= 0 and discount_pct <= 100
+{
+  with with_catalog(catalog)
+  with attempt()
+  checkout(items, discount_pct)
+}
+
+test "checkout computes discounted total and rejects unknown items" {
+  let catalog = ["book": 1200, "pen": 300]
+  assert quote(catalog, ["book", "pen"], 10) == Ok(1350)
+  assert quote(catalog, ["stapler"], 0) == Err("unknown item: stapler")
+}
+
+fn main() ! Console {
+  let catalog = ["book": 1200, "pen": 300]
+  match quote(catalog, ["book", "pen"], 10) {
+    Ok(cents) => println("total: ${floor_div(cents, 100)}.{cents % 100:02d}"),
+    Err(msg) => println("error: {msg}"),
+  }
+}

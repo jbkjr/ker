@@ -1,0 +1,49 @@
+// L4 Typed Index Sets (`Fin[4]`), compile-time `ad::value_and_grad`, `@kernel`,
+// and scoped `std::device` sessions with statically checked buffer donation.
+
+total fn mse_loss(w: Tensor[F32, Fin[4]]) -> F32 {
+  let target: Tensor[F32, Fin[4]] = tensor::cast_f32(tensor::from_array([1.0, 2.0, 3.0, 4.0]))
+  let diff = w - target
+  tensor::reduce_sum(diff * diff)
+}
+
+@kernel
+total fn sgd_step(w: Tensor[F32, Fin[4]], g: Tensor[F32, Fin[4]]) -> Tensor[F32, Fin[4]] {
+  let lr: Tensor[F32, Fin[4]] = tensor::cast_f32(tensor::full(0.1))
+  w - lr * g
+}
+
+fn train_on_device() -> (F32, Tensor[F32, Fin[4]]) ! {DeviceOpen, Throw[DeviceError]} {
+  let w0: Tensor[F32, Fin[4]] = tensor::zeros()
+  with dev <- device::open("reference")
+  let vg = device::compile(dev, ad::value_and_grad(mse_loss))
+  let upd = device::compile(dev, sgd_step)
+  var w = device::to_device(dev, w0)
+  var last_loss = tensor::reduce_sum(tensor::cast_f32(tensor::from_array([0.0])))
+  for i in range(0, 10) {
+    let (lv, g) = vg(w)
+    w = upd(device::donate(w), g)
+    if i == 9 {
+      last_loss = tensor::reduce_sum(device::to_host(dev, lv))
+    }
+  }
+  (last_loss, device::to_host(dev, w))
+}
+
+test "device session trains F32 weights with donated buffers" {
+  let res = attempt(train_on_device)
+  assert match res {
+    Ok((_, w)) => tensor::shape(w) == [4],
+    Err(_) => false,
+  }
+}
+
+fn main() ! {Console, DeviceOpen} {
+  match attempt(train_on_device) {
+    Ok((loss, w)) => {
+      println("loss = {show(loss)}")
+      println("w    = {show(w)}")
+    }
+    Err(e) => println("error: {show(e)}"),
+  }
+}

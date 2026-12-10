@@ -1,0 +1,41 @@
+// Ker v1.2 `Args` & `Env` effects with declarative `std::cli` parsing.
+// Hermetic tests supply arguments and environment variables via handlers.
+
+use std::cli
+use std::cli::{Parsed, Help, Failed}
+
+fn build_spec() -> cli::CliSpec {
+  cli::spec("report", "generate a summary report") |> cli::with_arg(cli::flag("verbose", "v", "show detailed output")) |> cli::with_arg(cli::option("out", "o", "output path", Some("report.txt"))) |> cli::with_arg(cli::positional("target", "target name", false))
+}
+
+fn run_cli() -> String ! {Args, Env} {
+  let mode = match env_var("KER_SITE_MODE") {
+    Ok(Some(v)) => v,
+    _ => "dev",
+  }
+  match cli::parse_args(build_spec()) {
+    Parsed(m) => {
+      let out = match cli::value(m, "out") {
+        Some(p) => p,
+        None => "report.txt",
+      }
+      let target = match cli::value(m, "target") {
+        Some(t) => t,
+        None => "default",
+      }
+      let verb = cli::has_flag(m, "verbose")
+      "mode={mode} target={target} out={out} verbose={show(verb)}"
+    }
+    Help(_) => "help",
+    Failed(code, msg) => "error {code}: {msg}",
+  }
+}
+
+test "cli::with_args and cli::with_env test CLI code hermetically" {
+  let summary = cli::with_args(["-v", "--out=summary.json", "metrics"], fn() { cli::with_env(["KER_SITE_MODE": "prod"], run_cli) })
+  assert summary == "mode=prod target=metrics out=summary.json verbose=true"
+}
+
+fn main() ! {Console, Args, Env} {
+  println(run_cli())
+}

@@ -1,0 +1,46 @@
+// Coming from Rust: in-place array updates without `&mut` or lifetimes,
+// plus typed `Throw[ParseError]` errors recovered with `attempt`.
+
+struct Vec2 { x: Float, y: Float }
+
+struct Particle { pos: Vec2, vel: Vec2 }
+
+/// Advance every particle by `dt`; uniquely owned input is updated in place.
+fn step(ps: Array[Particle], dt: Float) -> Array[Particle] {
+  var out = ps
+  for i in range(0, len(out)) {
+    out[i].pos.x += out[i].vel.x * dt
+    out[i].pos.y += out[i].vel.y * dt
+  }
+  out
+}
+
+type ParseError = Empty | NotANumber(String)
+
+fn parse_age(s: String) -> Int ! Throw[ParseError] {
+  let t = str::trim(s)
+  if t == "" { throw(Empty) }
+  match str::parse_int(t) {
+    Ok(n) => n,
+    Err(_) => throw(NotANumber(t)),
+  }
+}
+
+test "step preserves start snapshot and parse_age reports typed errors" {
+  let start = [Particle { pos: Vec2 { x: 0.0, y: 0.0 }, vel: Vec2 { x: 1.0, y: 2.0 } }]
+  let later = step(step(start, 0.5), 0.5)
+  assert later[0].pos.x == 1.0 and later[0].pos.y == 2.0
+  assert start[0].pos.x == 0.0
+  assert attempt(fn() { parse_age(" 42 ") }) == Ok(42)
+  assert attempt(fn() { parse_age("") }) == Err(Empty)
+  assert attempt(fn() { parse_age("forty") }) == Err(NotANumber("forty"))
+}
+
+fn main() ! Console {
+  let start = [Particle { pos: Vec2 { x: 0.0, y: 0.0 }, vel: Vec2 { x: 1.0, y: 2.0 } }]
+  let later = step(step(start, 0.5), 0.5)
+  println("pos=({later[0].pos.x}, {later[0].pos.y}); start.x={start[0].pos.x}")
+  println("age(42)    = {show(attempt(fn() { parse_age(" 42 ") }))}")
+  println("age(empty) = {show(attempt(fn() { parse_age("") }))}")
+  println("age(forty) = {show(attempt(fn() { parse_age("forty") }))}")
+}

@@ -1,0 +1,59 @@
+// Coming from Haskell: unbounded `ctl` producers replace lazy lists,
+// and handler nesting replaces `StateT` / `ExceptT` transformer stacks.
+
+effect Yield { ctl yield(value: Int) -> Unit }
+
+fn powers_of_two() ! Yield {
+  var x = 1
+  while true {
+    yield(x)
+    x *= 2
+  }
+}
+
+fn take_while(keep: (Int) -> Bool, body: () -> Unit ! {Yield | e}) -> Array[Int] ! e {
+  handle body() state got = [] {
+    return(_) => got,
+    yield(v) => {
+      if keep(v) {
+        got = got.push(v)
+        resume()
+      } else {
+        got
+      }
+    }
+  }
+}
+
+effect Counter { bump() -> Unit }
+
+fn count(body: () -> a ! {Counter | e}) -> (a, Int) ! e {
+  handle body() state n = 0 {
+    return(x) => (x, n),
+    bump() => {
+      n += 1
+      resume()
+    }
+  }
+}
+
+fn work() -> Int ! {Counter, Throw[String]} {
+  bump()
+  bump()
+  throw("gave up")
+}
+
+test "ctl stops infinite producer and handler order matches mtl" {
+  let powers = take_while(fn(v) { v < 100 }, powers_of_two)
+  let lost = attempt(fn() { count(work) })
+  let kept = count(fn() { attempt(work) })
+  assert powers == [1, 2, 4, 8, 16, 32, 64]
+  assert lost == Err("gave up")
+  assert kept == (Err("gave up"), 2)
+}
+
+fn main() ! Console {
+  println("powers < 100 = {show(take_while(fn(v) { v < 100 }, powers_of_two))}")
+  println("state lost   = {show(attempt(fn() { count(work) }))}")
+  println("state kept   = {show(count(fn() { attempt(work) }))}")
+}

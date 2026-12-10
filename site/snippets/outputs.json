@@ -1,0 +1,287 @@
+{
+  "ker_version": "ker 1.2.0",
+  "snippet_count": 14,
+  "snippets": {
+    "01_checkout.ker": {
+      "file": "01_checkout.ker",
+      "path": "site/snippets/01_checkout.ker",
+      "lines": 46,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/01_checkout.ker (seed 42, 100 samples per prop)\n  ok    test \"checkout computes discounted total and rejects unknown items\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "total: $13.50\n",
+      "native_stdout": "total: $13.50\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=27 adt_allocs=7 reuses=2 adt_reuses=0 frees=27 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=27 adt_allocs=7 reuses=2 adt_reuses=0 frees=27 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/01_checkout.ker\nsource digest: 890bd5d13058b3566d4f157639d9f402c60dae8ad6b67dacfa9b45de69f32c12 (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  checkout      Pricing, Throw\n                  termination: proved, may_trap: true, may_overflow: true\n                  obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n                  leaf sinks: Pricing.price, Throw.throw\n                  Pricing: checkout -> Pricing.price\n                  Throw: checkout -> Throw.throw\n  main          Stderr, Stdin, Stdout\n                  termination: proved, may_trap: true, may_overflow: true\n                  obligations: 0 proved, 3 unproved; ensures: 0/0 proved\n                  leaf sinks: Stdout.println\n                  Stderr: main -> (declared in the signature)\n                  Stdin: main -> (declared in the signature)\n                  Stdout: main -> Stdout.println\n  quote         PURE/TOTAL\n                  termination: proved, may_trap: true, may_overflow: true\n                  obligations: 0 proved, 1 unproved; ensures: 0/0 proved\n  with_catalog  effects of its function arguments\n                  termination: proved, may_trap: true, may_overflow: true"
+    },
+    "02_value_mutation.ker": {
+      "file": "02_value_mutation.ker",
+      "path": "site/snippets/02_value_mutation.ker",
+      "lines": 34,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/02_value_mutation.ker (seed 42, 100 samples per prop)\n  ok    test \"updates never alias earlier bindings\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "a = [10, 20, 30]\nb = [99, 88, 30]\nbefore = [[0, 0], [0, 0]]\ngrid   = [[0, 0], [7, 0]]\n",
+      "native_stdout": "a = [10, 20, 30]\nb = [99, 88, 30]\nbefore = [[0, 0], [0, 0]]\ngrid   = [[0, 0], [7, 0]]\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=97 adt_allocs=2 reuses=6 adt_reuses=0 frees=97 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=97 adt_allocs=2 reuses=6 adt_reuses=0 frees=97 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/02_value_mutation.ker\nsource digest: 26cdce60476b2c3765214014dc63a48763d1f440032b21ccbc913b1e66de771c (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  grid_demo    PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: false\n                 obligations: 0 proved, 2 unproved; ensures: 0/0 proved\n  main         Stderr, Stdin, Stdout\n                 termination: proved, may_trap: true, may_overflow: false\n                 leaf sinks: Stdout.println\n                 Stderr: main -> (declared in the signature)\n                 Stdin: main -> (declared in the signature)\n                 Stdout: main -> Stdout.println\n  update_demo  PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: false\n                 obligations: 2 proved, 0 unproved; ensures: 0/0 proved"
+    },
+    "03_bank_effects.ker": {
+      "file": "03_bank_effects.ker",
+      "path": "site/snippets/03_bank_effects.ker",
+      "lines": 73,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/03_bank_effects.ker (seed 42, 100 samples per prop)\n  ok    test \"handler order decides whether a failed transfer rolls back\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "leaky(140)  = Err(\"overdraft: alice\"), alice=-40, bob=140\natomic(140) = Err(\"overdraft: alice\")\natomic(60)  = Ok(alice=40, bob=60)\n",
+      "native_stdout": "leaky(140)  = Err(\"overdraft: alice\"), alice=-40, bob=140\natomic(140) = Err(\"overdraft: alice\")\natomic(60)  = Ok(alice=40, bob=60)\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=87 adt_allocs=28 reuses=1 adt_reuses=0 frees=87 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=87 adt_allocs=28 reuses=1 adt_reuses=0 frees=87 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/03_bank_effects.ker\nsource digest: 18848684947d117401ba3dcabedd13be4c75598887334f87d6f7e5216b6179ca (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  atomic     PURE/TOTAL\n               termination: proved, may_trap: true, may_overflow: true\n               obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  in_memory  effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: false\n  leaky      PURE/TOTAL\n               termination: proved, may_trap: true, may_overflow: true\n               obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  main       Stderr, Stdin, Stdout\n               termination: proved, may_trap: true, may_overflow: true\n               obligations: 0 proved, 7 unproved; ensures: 0/0 proved\n               leaf sinks: Stdout.println\n               Stderr: main -> (declared in the signature)\n               Stdin: main -> (declared in the signature)\n               Stdout: main -> Stdout.println\n  refusable  effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: false\n  transfer   Fail, Store\n               termination: proved, may_trap: true, may_overflow: true\n               leaf sinks: Fail.fail, Store.load, Store.save\n               Fail: transfer -> Fail.fail\n               Store: transfer -> Store.save"
+    },
+    "04_bayesian_multi.ker": {
+      "file": "04_bayesian_multi.ker",
+      "path": "site/snippets/04_bayesian_multi.ker",
+      "lines": 80,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 2,
+      "test_output": "running 2 test(s) from site/snippets/04_bayesian_multi.ker (seed 42, 100 samples per prop)\n  ok    test \"exact Bayesian posterior\"\n  ok    test \"deterministic seeded Monte Carlo sampler agrees\"\n\nresult: 2 passed, 0 failed",
+      "eval_stdout": "Exact P(rain | wet)   = 0.35769\nMonte Carlo (seed=42) = 0.36072\n",
+      "native_stdout": "Exact P(rain | wet)   = 0.35769\nMonte Carlo (seed=42) = 0.36072\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=8972 adt_allocs=8936 reuses=0 adt_reuses=0 frees=8972 live_bytes=0 continuation_allocs=28"
+      ],
+      "exit_stats": "STATS label=exit allocs=8972 adt_allocs=8936 reuses=0 adt_reuses=0 frees=8972 live_bytes=0 continuation_allocs=28",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/04_bayesian_multi.ker\nsource digest: 3d8faab062780932b07c09317ba47b6cf01b418c5c1c984a9d2b2de4d2b0da45 (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  enumerate  effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: false\n  estimate   Rand + effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: true\n               leaf sinks: Rand.uniform\n               Rand: estimate -> sample -> Rand.uniform\n  main       Stderr, Stdin, Stdout\n               termination: proved, may_trap: true, may_overflow: true\n               obligations: 0 proved, 1 unproved; ensures: 0/0 proved\n               leaf sinks: Stdout.println\n               Stderr: main -> (declared in the signature)\n               Stdin: main -> (declared in the signature)\n               Stdout: main -> Stdout.println\n  model      Dist\n               termination: proved, may_trap: true, may_overflow: false\n               leaf sinks: Dist.flip, Dist.reject\n               Dist: model -> Dist.flip\n  posterior  effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: false\n  sample     Rand + effects of its function arguments\n               termination: proved, may_trap: true, may_overflow: false\n               leaf sinks: Rand.uniform\n               Rand: sample -> Rand.uniform"
+    },
+    "05_reverse_ad.ker": {
+      "file": "05_reverse_ad.ker",
+      "path": "site/snippets/05_reverse_ad.ker",
+      "lines": 97,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 2,
+      "test_output": "running 2 test(s) from site/snippets/05_reverse_ad.ker (seed 42, 100 samples per prop)\n  ok    test \"reverse-mode AD matches exact derivatives on fan-out\"\n  ok    test \"gradient descent with effect-based backprop converges\"\n\nresult: 2 passed, 0 failed",
+      "eval_stdout": "w    = 2.4995 (true: 2.5000)\nb    = -0.9989 (true: -1.0000)\nloss = 0.000000\n",
+      "native_stdout": "w    = 2.4995 (true: 2.5000)\nb    = -0.9989 (true: -1.0000)\nloss = 0.000000\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=18527 adt_allocs=14639 reuses=2420 adt_reuses=2420 frees=18527 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=18527 adt_allocs=14639 reuses=2420 adt_reuses=2420 frees=18527 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/05_reverse_ad.ker\nsource digest: a91e516cf08507643e92e1ca5c3161ca8250462770515cc165847693c8f69e7c (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  add_grad  PURE/TOTAL\n              termination: proved, may_trap: true, may_overflow: false\n  backprop  effects of its function arguments\n              termination: proved, may_trap: true, may_overflow: true\n  loss_fn   RevAD\n              termination: proved, may_trap: true, may_overflow: true\n              leaf sinks: RevAD.vadd, RevAD.vmul, RevAD.vsub\n              RevAD: loss_fn -> RevAD.vadd\n  main      Stderr, Stdin, Stdout\n              termination: guarded, may_trap: true, may_overflow: true\n              leaf sinks: Stdout.println\n              Stderr: main -> (declared in the signature)\n              Stdin: main -> (declared in the signature)\n              Stdout: main -> Stdout.println\n  sq_err    RevAD\n              termination: proved, may_trap: true, may_overflow: true\n              leaf sinks: RevAD.vadd, RevAD.vmul, RevAD.vsub\n              RevAD: sq_err -> RevAD.vadd\n  train     PURE/TOTAL\n              termination: guarded, may_trap: true, may_overflow: true"
+    },
+    "06_law_zero.ker": {
+      "file": "06_law_zero.ker",
+      "path": "site/snippets/06_law_zero.ker",
+      "lines": 44,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/06_law_zero.ker (seed 42, 100 samples per prop)\n  ok    test \"Law Zero gives total order on Float and clear collection equality\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "nan == nan         : true\n-0.0 == 0.0        : true\nsort with NaN      : [-1.0, 0.0, 3.0, NaN]\nfloat::ieee_eq     : false\nDict a == b        : false\nsame_bindings(a,b) : true\nSortedDict sa == sb: true\nSet s1 == s2       : true\n",
+      "native_stdout": "nan == nan         : true\n-0.0 == 0.0        : true\nsort with NaN      : [-1.0, 0.0, 3.0, NaN]\nfloat::ieee_eq     : false\nDict a == b        : false\nsame_bindings(a,b) : true\nSortedDict sa == sb: true\nSet s1 == s2       : true\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=86 adt_allocs=8 reuses=7 adt_reuses=0 frees=86 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=86 adt_allocs=8 reuses=7 adt_reuses=0 frees=86 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/06_law_zero.ker\nsource digest: ae814c87935e8fbad3e6532b45798c47e5c11304fa2de1057bb3e50f2decd3b7 (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  main  Stderr, Stdin, Stdout\n          termination: proved, may_trap: true, may_overflow: false\n          leaf sinks: Stdout.println\n          Stderr: main -> (declared in the signature)\n          Stdin: main -> (declared in the signature)\n          Stdout: main -> Stdout.println"
+    },
+    "07_executable_law.ker": {
+      "file": "07_executable_law.ker",
+      "path": "site/snippets/07_executable_law.ker",
+      "lines": 38,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 4,
+      "test_output": "running 4 test(s) from site/snippets/07_executable_law.ker (seed 42, 100 samples per prop)\n  ok    test \"longest picks the longest word with left-bias on ties\"\n  ok    law Combine[Longest]::left_unit (100 samples, tested)\n  ok    law Combine[Longest]::right_unit (100 samples, tested)\n  ok    law Combine[Longest]::assoc (100 samples, tested)\n\nresult: 4 passed, 0 failed",
+      "eval_stdout": "longest: algebraic\n",
+      "native_stdout": "longest: algebraic\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=15 adt_allocs=6 reuses=3 adt_reuses=0 frees=15 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=15 adt_allocs=6 reuses=3 adt_reuses=0 frees=15 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/07_executable_law.ker\nsource digest: a902e9c2929952ed6b5c47e841a3845c3c0e9f9d6878c85614aefc053ad2061b (ker 1.2.0)\nprogram (main) needs: Diverge, Stderr, Stdin, Stdout\n\n  Combine[Longest].combine  Diverge\n                              termination: may-diverge, may_trap: false, may_overflow: false\n                              Diverge: Combine[Longest].combine -> (effect from a function argument or handler)\n  Combine[Longest].unit     Diverge\n                              termination: may-diverge, may_trap: false, may_overflow: false\n                              Diverge: Combine[Longest].unit -> (effect from a function argument or handler)\n  main                      Diverge, Stderr, Stdin, Stdout\n                              termination: may-diverge, may_trap: true, may_overflow: false\n                              leaf sinks: Stdout.println\n                              Diverge: main -> (declared in the signature)\n                              Stderr: main -> (declared in the signature)\n                              Stdin: main -> (declared in the signature)\n                              Stdout: main -> Stdout.println\n\nlaws (3 total, 0 @unlawful; only proved laws license rewrites):\n  Combine[Longest]::assoc       tested by `ker test` (sampled, not proved)  (site/snippets/07_executable_law.ker:15)\n  Combine[Longest]::left_unit   tested by `ker test` (sampled, not proved)  (site/snippets/07_executable_law.ker:15)\n  Combine[Longest]::right_unit  tested by `ker test` (sampled, not proved)  (site/snippets/07_executable_law.ker:15)"
+    },
+    "08_total_fn.ker": {
+      "file": "08_total_fn.ker",
+      "path": "site/snippets/08_total_fn.ker",
+      "lines": 41,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/08_total_fn.ker (seed 42, 100 samples per prop)\n  ok    test \"total functions discharge divisor and bounds obligations statically\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "mean([2, 4, 9])      = 5\nmean_or([], -1)      = -1\nindexed_sum(samples) = 15\n",
+      "native_stdout": "mean([2, 4, 9])      = 5\nmean_or([], -1)      = -1\nindexed_sum(samples) = 15\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=12 adt_allocs=0 reuses=2 adt_reuses=0 frees=12 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=12 adt_allocs=0 reuses=2 adt_reuses=0 frees=12 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/08_total_fn.ker\nsource digest: dfcce6a71e763dbeb05cd2e03a388161c96c8a48c3390a271731df14fbb178ff (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  indexed_sum  PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: false\n                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  main         Stderr, Stdin, Stdout\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 0 proved, 1 unproved; ensures: 0/0 proved\n                 leaf sinks: Stdout.println\n                 Stderr: main -> (declared in the signature)\n                 Stdin: main -> (declared in the signature)\n                 Stdout: main -> Stdout.println\n  mean         PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  mean_or      PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  mean_plain   PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 0 proved, 1 unproved; ensures: 0/0 proved"
+    },
+    "09_fbip_reverse.ker": {
+      "file": "09_fbip_reverse.ker",
+      "path": "site/snippets/09_fbip_reverse.ker",
+      "lines": 52,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 2,
+      "test_output": "running 2 test(s) from site/snippets/09_fbip_reverse.ker (seed 42, 100 samples per prop)\n  ok    test \"reverse is an involution\"\n  ok    test \"reverse twice is identity\" (100 samples)\n\nresult: 2 passed, 0 failed",
+      "eval_stdout": "sum = 50005000\n",
+      "native_stdout": "sum = 50005000\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=unique_reverse_10000 allocs=1 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=0 live_bytes=640128 continuation_allocs=0",
+        "STATS label=exit allocs=4 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=10004 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=4 adt_allocs=0 reuses=10000 adt_reuses=10000 frees=10004 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/09_fbip_reverse.ker\nsource digest: 03d6376cef9711e768df31da0aafa4b449fde2bee12952c7429d4cfa05ecbf5e (ker 1.2.0)\nprogram (main) needs: RuntimeStats, Stderr, Stdin, Stdout\n\n  build_list   PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 1 proved, 0 unproved; ensures: 0/0 proved\n  list_sum     PURE/TOTAL\n                 termination: proved, may_trap: true, may_overflow: true\n  main         RuntimeStats, Stderr, Stdin, Stdout\n                 termination: proved, may_trap: true, may_overflow: true\n                 obligations: 0 proved, 1 unproved; ensures: 0/0 proved\n                 leaf sinks: RuntimeStats.bench_report_stats, RuntimeStats.bench_reset_stats, Stdout.println\n                 RuntimeStats: main -> RuntimeStats.bench_reset_stats\n                 Stderr: main -> (declared in the signature)\n                 Stdin: main -> (declared in the signature)\n                 Stdout: main -> Stdout.println\n  reverse      PURE/TOTAL\n                 termination: proved, may_trap: false, may_overflow: false\n  reverse_acc  PURE/TOTAL\n                 termination: proved, may_trap: false, may_overflow: false"
+    },
+    "10_tensor_ad_device.ker": {
+      "file": "10_tensor_ad_device.ker",
+      "path": "site/snippets/10_tensor_ad_device.ker",
+      "lines": 49,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/10_tensor_ad_device.ker (seed 42, 100 samples per prop)\n  ok    test \"device session trains F32 weights with donated buffers\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "loss = 0.54043204\nw    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])\n",
+      "native_stdout": "loss = 0.54043204\nw    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=161 adt_allocs=16 reuses=20 adt_reuses=0 frees=161 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=10 device_donation_misses=10"
+      ],
+      "exit_stats": "STATS label=exit allocs=161 adt_allocs=16 reuses=20 adt_reuses=0 frees=161 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=10 device_donation_misses=10",
+      "live_bytes": 0,
+      "device_live_bytes": 0,
+      "audit": "capability audit: site/snippets/10_tensor_ad_device.ker\nsource digest: 32bcc2377553d075f022e6980cdc295e779744ccbb819066fd8c09f1381e5212 (ker 1.2.0)\nprogram (main) needs: DeviceOpen, Stderr, Stdin, Stdout\n\n  main             DeviceOpen, Stderr, Stdin, Stdout\n                     termination: proved, may_trap: true, may_overflow: false\n                     leaf sinks: Stdout.println\n                     DeviceOpen: main -> (declared in the signature)\n                     Stderr: main -> (declared in the signature)\n                     Stdin: main -> (declared in the signature)\n                     Stdout: main -> Stdout.println\n  mse_loss         PURE/TOTAL\n                     termination: proved, may_trap: true, may_overflow: false\n  sgd_step         PURE/TOTAL\n                     termination: proved, may_trap: true, may_overflow: false\n  train_on_device  DeviceOpen, Throw\n                     termination: proved, may_trap: true, may_overflow: false\n                     DeviceOpen: train_on_device -> (declared in the signature)\n                     Throw: train_on_device -> (declared in the signature)\n\nnumerical backend: reference (fast contractions run here; strict sums and @exact code never do)\n  fast contractions (3):\n    mse_loss  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:7)\n    train_on_device  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:22)\n    train_on_device  tensor::reduce_sum (main, site/snippets/10_tensor_ad_device.ker:27)\n  @exact: none\n  @kernel: sgd_step\n\ndevice: Device (Foreign TCB, non-erasable)\n  reference: built-in deterministic CPU oracle (accel ABI 1)\n  kernel sgd_step sha256:366e460e84cb4ccad318ba6e3d061285740a751d216c6b177db812aeb550d58f\n  kernel value_and_grad:mse_loss sha256:80ceed5ab4639fb4cc8a91cc70d5413ea5e4d2587a656741091c64618f56e4b7\n  note: system frameworks / transitive dynamic deps: unpinned"
+    },
+    "11_python_bridge.ker": {
+      "file": "11_python_bridge.ker",
+      "path": "site/snippets/11_python_bridge.ker",
+      "lines": 28,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/11_python_bridge.ker (seed 42, 100 samples per prop)\n  ok    test \"word_lengths and Python-matching floor division\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": " nothing: 7\n      is: 2\n ambient: 7\n2 -4 3.5\nmissing = None, default = 0\n",
+      "native_stdout": " nothing: 7\n      is: 2\n ambient: 7\n2 -4 3.5\nmissing = None, default = 0\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=57 adt_allocs=4 reuses=6 adt_reuses=0 frees=57 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=57 adt_allocs=4 reuses=6 adt_reuses=0 frees=57 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/11_python_bridge.ker\nsource digest: 8b8c00a90c8d53693d94a24d115b2396bd111d5ed0bf64c01d054dd8364e160f (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  main          Stderr, Stdin, Stdout\n                  termination: proved, may_trap: true, may_overflow: true\n                  obligations: 0 proved, 2 unproved; ensures: 0/0 proved\n                  leaf sinks: Stdout.println\n                  Stderr: main -> (declared in the signature)\n                  Stdin: main -> (declared in the signature)\n                  Stdout: main -> Stdout.println\n  word_lengths  PURE/TOTAL\n                  termination: proved, may_trap: true, may_overflow: false\n                  obligations: 0 proved, 1 unproved; ensures: 0/0 proved"
+    },
+    "12_rust_bridge.ker": {
+      "file": "12_rust_bridge.ker",
+      "path": "site/snippets/12_rust_bridge.ker",
+      "lines": 46,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/12_rust_bridge.ker (seed 42, 100 samples per prop)\n  ok    test \"step preserves start snapshot and parse_age reports typed errors\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "pos=(1.0, 2.0); start.x=0.0\nage(42)    = Ok(42)\nage(empty) = Err(Empty)\nage(forty) = Err(NotANumber(\"forty\"))\n",
+      "native_stdout": "pos=(1.0, 2.0); start.x=0.0\nage(42)    = Ok(42)\nage(empty) = Err(Empty)\nage(forty) = Err(NotANumber(\"forty\"))\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=68 adt_allocs=17 reuses=0 adt_reuses=0 frees=68 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=68 adt_allocs=17 reuses=0 adt_reuses=0 frees=68 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/12_rust_bridge.ker\nsource digest: ea435552248c74eb95ff836798eea8aa6f156f6ebf55447057e0ff8c9839ba7b (ker 1.2.0)\nprogram (main) needs: Stderr, Stdin, Stdout\n\n  main       Stderr, Stdin, Stdout\n               termination: proved, may_trap: true, may_overflow: false\n               obligations: 0 proved, 3 unproved; ensures: 0/0 proved\n               leaf sinks: Stdout.println\n               Stderr: main -> (declared in the signature)\n               Stdin: main -> (declared in the signature)\n               Stdout: main -> Stdout.println\n  parse_age  Throw\n               termination: proved, may_trap: true, may_overflow: false\n               leaf sinks: Throw.throw\n               Throw: parse_age -> Throw.throw\n  step       PURE/TOTAL\n               termination: proved, may_trap: true, may_overflow: false\n               obligations: 0 proved, 4 unproved; ensures: 0/0 proved"
+    },
+    "13_haskell_bridge.ker": {
+      "file": "13_haskell_bridge.ker",
+      "path": "site/snippets/13_haskell_bridge.ker",
+      "lines": 59,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/13_haskell_bridge.ker (seed 42, 100 samples per prop)\n  ok    test \"ctl stops infinite producer and handler order matches mtl\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "powers < 100 = [1, 2, 4, 8, 16, 32, 64]\nstate lost   = Err(\"gave up\")\nstate kept   = (Err(\"gave up\"), 2)\n",
+      "native_stdout": "powers < 100 = [1, 2, 4, 8, 16, 32, 64]\nstate lost   = Err(\"gave up\")\nstate kept   = (Err(\"gave up\"), 2)\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=100 adt_allocs=5 reuses=0 adt_reuses=0 frees=100 live_bytes=0 continuation_allocs=32"
+      ],
+      "exit_stats": "STATS label=exit allocs=100 adt_allocs=5 reuses=0 adt_reuses=0 frees=100 live_bytes=0 continuation_allocs=32",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/13_haskell_bridge.ker\nsource digest: 81eb91fea1c80d4c1fafc64e8d517e88835f1949e27061ef6e3f3d758ac224cf (ker 1.2.0)\nprogram (main) needs: Diverge, Stderr, Stdin, Stdout\n\n  count          effects of its function arguments\n                   termination: proved, may_trap: true, may_overflow: true\n  main           Diverge, Stderr, Stdin, Stdout\n                   termination: may-diverge, may_trap: true, may_overflow: true\n                   leaf sinks: Stdout.println\n                   Diverge: main -> powers_of_two -> possible non-termination\n                   Stderr: main -> (declared in the signature)\n                   Stdin: main -> (declared in the signature)\n                   Stdout: main -> Stdout.println\n  powers_of_two  Diverge, Yield\n                   termination: may-diverge, may_trap: true, may_overflow: false\n                   leaf sinks: Yield.yield\n                   Diverge: powers_of_two -> possible non-termination\n                   Yield: powers_of_two -> Yield.yield\n  take_while     Diverge + effects of its function arguments\n                   termination: may-diverge, may_trap: true, may_overflow: false\n                   Diverge: take_while -> (effect from a function argument or handler)\n  work           Counter, Throw\n                   termination: proved, may_trap: true, may_overflow: false\n                   leaf sinks: Counter.bump, Throw.throw\n                   Counter: work -> Counter.bump\n                   Throw: work -> Throw.throw"
+    },
+    "14_cli_args_env.ker": {
+      "file": "14_cli_args_env.ker",
+      "path": "site/snippets/14_cli_args_env.ker",
+      "lines": 41,
+      "fmt": true,
+      "check_strict": true,
+      "has_tests": true,
+      "tests_passed": 1,
+      "test_output": "running 1 test(s) from site/snippets/14_cli_args_env.ker (seed 42, 100 samples per prop)\n  ok    test \"cli::with_args and cli::with_env test CLI code hermetically\"\n\nresult: 1 passed, 0 failed",
+      "eval_stdout": "mode=dev target=default out=report.txt verbose=false\n",
+      "native_stdout": "mode=dev target=default out=report.txt verbose=false\n",
+      "eval_native_match": true,
+      "stats_lines": [
+        "STATS label=exit allocs=61 adt_allocs=14 reuses=3 adt_reuses=3 frees=61 live_bytes=0 continuation_allocs=0"
+      ],
+      "exit_stats": "STATS label=exit allocs=61 adt_allocs=14 reuses=3 adt_reuses=3 frees=61 live_bytes=0 continuation_allocs=0",
+      "live_bytes": 0,
+      "device_live_bytes": null,
+      "audit": "capability audit: site/snippets/14_cli_args_env.ker\nsource digest: 1051dac5b9c5245a87970164425d13cfb52529d50f16b91bee41fcdb5709229a (ker 1.2.0)\nprogram (main) needs: Args, Diverge, Env, Stderr, Stdin, Stdout\n\n  build_spec    Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: build_spec -> (effect from a function argument or handler)\n  code          PURE/TOTAL\n                  termination: proved, may_trap: false, may_overflow: false\n  find_long     PURE/TOTAL\n                  termination: proved, may_trap: true, may_overflow: false\n  find_short    PURE/TOTAL\n                  termination: proved, may_trap: true, may_overflow: false\n  finish_parse  Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  obligations: 0 proved, 3 unproved; ensures: 0/0 proved\n                  Diverge: finish_parse -> possible non-termination\n  flag          Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: flag -> (effect from a function argument or handler)\n  got           Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: got -> (effect from a function argument or handler)\n  has_flag      Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: has_flag -> (effect from a function argument or handler)\n  help          Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: help -> pad_right -> possible non-termination\n  is_pos        PURE/TOTAL\n                  termination: proved, may_trap: false, may_overflow: false\n  main          Args, Diverge, Env, Stderr, Stdin, Stdout\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  leaf sinks: Args.args, Env.env_var, Stdout.println\n                  Args: main -> run_cli -> parse_args -> Args.args\n                  Diverge: main -> run_cli -> parse_args -> parse -> possible non-termination\n                  Env: main -> run_cli -> Env.env_var\n                  Stderr: main -> (declared in the signature)\n                  Stdin: main -> (declared in the signature)\n                  Stdout: main -> Stdout.println\n  option        Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: option -> (effect from a function argument or handler)\n  pad_right     Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: pad_right -> possible non-termination\n  parse         Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  obligations: 0 proved, 8 unproved; ensures: 0/0 proved\n                  Diverge: parse -> possible non-termination\n  parse_args    Args, Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  leaf sinks: Args.args\n                  Args: parse_args -> Args.args\n                  Diverge: parse_args -> parse -> possible non-termination\n  positional    Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: positional -> (effect from a function argument or handler)\n  run_cli       Args, Diverge, Env\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  leaf sinks: Args.args, Env.env_var\n                  Args: run_cli -> parse_args -> Args.args\n                  Diverge: run_cli -> parse_args -> parse -> possible non-termination\n                  Env: run_cli -> Env.env_var\n  spec          Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: spec -> (effect from a function argument or handler)\n  tool          Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: tool -> (effect from a function argument or handler)\n  upper_name    PURE/TOTAL\n                  termination: proved, may_trap: true, may_overflow: false\n                  obligations: 0 proved, 2 unproved; ensures: 0/0 proved\n  value         Diverge\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: value -> (effect from a function argument or handler)\n  with_arg      Diverge\n                  termination: may-diverge, may_trap: false, may_overflow: false\n                  Diverge: with_arg -> (effect from a function argument or handler)\n  with_args     Diverge + effects of its function arguments\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  intercepts host: Args\n                  Diverge: with_args -> (declared in the signature)\n  with_env      Diverge + effects of its function arguments\n                  termination: may-diverge, may_trap: true, may_overflow: false\n                  Diverge: with_env -> (declared in the signature)"
+    }
+  }
+}

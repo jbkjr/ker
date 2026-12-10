@@ -1,0 +1,73 @@
+alias Bank = Dict[String, Int]
+
+effect Store {
+  load(key: String) -> Int
+  save(key: String, value: Int) -> Unit
+}
+
+/// An operation returning `Never` never resumes, ending the handled computation.
+effect Fail { fail(msg: String) -> Never }
+
+/// The effect row is the function's entire authority: `Store` and `Fail`, nothing else.
+pub total fn transfer(from: String, to: String, amount: Int) ! {Store, Fail}
+  requires amount > 0
+{
+  save(from, load(from) - amount)
+  save(to, load(to) + amount)
+  if load(from) < 0 { fail("overdraft: {from}") }
+}
+
+pub total fn in_memory(bank0: Bank, body: () -> a ! {Store | e}) -> (a, Bank) ! e {
+  handle body() state bank = bank0 {
+    return(x) => (x, bank),
+    load(k) => resume(bank.get_or(k, 0)),
+    save(k, v) => {
+      bank = dict::insert(bank, k, v)
+      resume()
+    }
+  }
+}
+
+pub total fn refusable(body: () -> a ! {Fail | e}) -> Result[a, String] ! e {
+  handle body() {
+    return(x) => Ok(x),
+    fail(msg) => Err(msg),
+  }
+}
+
+/// Fail handled inside Store: a failed transfer keeps its partial writes.
+pub total fn leaky(bank: Bank, amount: Int) -> (Result[Unit, String], Bank)
+  requires amount > 0
+{
+  with in_memory(bank)
+  with refusable()
+  transfer("alice", "bob", amount)
+}
+
+/// Fail handled outside Store: the store state dies with the failed run.
+pub total fn atomic(bank: Bank, amount: Int) -> Result[Bank, String]
+  requires amount > 0
+{
+  with refusable()
+  let (_, after) = in_memory(bank, fn() { transfer("alice", "bob", amount) })
+  after
+}
+
+test "handler order decides whether a failed transfer rolls back" {
+  let bank = ["alice": 100, "bob": 0]
+  let (r, after) = leaky(bank, 140)
+  assert r == Err("overdraft: alice")
+  assert after["alice"] == -40
+  assert atomic(bank, 140) == Err("overdraft: alice")
+}
+
+fn main() ! Console {
+  let bank = ["alice": 100, "bob": 0]
+  let (r, leaked) = leaky(bank, 140)
+  println("leaky(140)  = {show(r)}, alice={leaked["alice"]}, bob={leaked["bob"]}")
+  println("atomic(140) = {show(atomic(bank, 140))}")
+  match atomic(bank, 60) {
+    Ok(after) => println("atomic(60)  = Ok(alice={after["alice"]}, bob={after["bob"]})"),
+    Err(msg) => println("refused: {msg}"),
+  }
+}

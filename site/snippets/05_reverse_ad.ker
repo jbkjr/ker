@@ -1,0 +1,97 @@
+// Reverse-mode Automatic Differentiation as a pure `ctl` effect handler.
+// Forward pass runs before `resume`; backward chain-rule pass runs after `resume`.
+
+type Var = Var(Int, Float)
+
+effect RevAD {
+  ctl vadd(a: Var, b: Var) -> Var
+  ctl vsub(a: Var, b: Var) -> Var
+  ctl vmul(a: Var, b: Var) -> Var
+}
+
+fn add_grad(g: Dict[Int, Float], id: Int, delta: Float) -> Dict[Int, Float] {
+  dict::insert(g, id, g.get_or(id, 0.0) + delta)
+}
+
+/// Pure reverse-mode backpropagation handler over any `RevAD` computation.
+pub total fn backprop(
+  n_inputs: Int,
+  body: () -> Var ! {RevAD | e},
+) -> (Float, Dict[Int, Float]) ! e {
+  handle body() state next_id = n_inputs {
+    return(Var(loss_id, loss_val)) => (loss_val, [loss_id: 1.0]),
+    vadd(Var(ia, va), Var(ib, vb)) => {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va + vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy), ib, dy))
+    }
+    vsub(Var(ia, va), Var(ib, vb)) => {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va - vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy), ib, 0.0 - dy))
+    }
+    vmul(Var(ia, va), Var(ib, vb)) => {
+      let id = next_id
+      next_id = id + 1
+      let (loss, g) = resume(Var(id, va * vb))
+      let dy = g.get_or(id, 0.0)
+      (loss, add_grad(add_grad(g, ia, dy * vb), ib, dy * va))
+    }
+  }
+}
+
+fn sq_err(w: Var, b: Var, x: Float, y: Float) -> Var ! RevAD {
+  let pred = vadd(vmul(w, Var(-1, x)), b)
+  let diff = vsub(pred, Var(-2, y))
+  vmul(diff, diff)
+}
+
+fn loss_fn(w: Var, b: Var) -> Var ! RevAD {
+  let e0 = sq_err(w, b, 0.0, -1.0)
+  let e1 = sq_err(w, b, 1.0, 1.5)
+  let e2 = sq_err(w, b, 2.0, 4.0)
+  let e3 = sq_err(w, b, 3.0, 6.5)
+  let total = vadd(vadd(e0, e1), vadd(e2, e3))
+  vmul(total, Var(-3, 0.25))
+}
+
+fn train(steps: Int, lr: Float, w: Float, b: Float) -> (Float, Float, Float)
+  decreases steps
+{
+  let (loss, grads) = backprop(2, fn() { loss_fn(Var(0, w), Var(1, b)) })
+  if steps <= 0 {
+    (w, b, loss)
+  } else {
+    let dw = grads.get_or(0, 0.0)
+    let db = grads.get_or(1, 0.0)
+    train(steps - 1, lr, w - lr * dw, b - lr * db)
+  }
+}
+
+test "reverse-mode AD matches exact derivatives on fan-out" {
+  // f(x) = x*x + x  =>  f(3) = 12, f'(3) = 7
+  let (val, grads) = backprop(1, fn() {
+    let x = Var(0, 3.0)
+    vadd(vmul(x, x), x)
+  })
+  assert approx(val, 12.0, 1e-6)
+  assert approx(grads[0], 7.0, 1e-6)
+}
+
+test "gradient descent with effect-based backprop converges" {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0)
+  assert loss < 0.0001
+  assert approx(w, 2.5, 0.01)
+  assert approx(b, -1.0, 0.01)
+}
+
+fn main() ! Console {
+  let (w, b, loss) = train(120, 0.1, 0.0, 0.0)
+  println("w    = {w:.4f} (true: 2.5000)")
+  println("b    = {b:.4f} (true: -1.0000)")
+  println("loss = {loss:.6f}")
+}

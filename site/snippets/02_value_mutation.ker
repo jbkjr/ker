@@ -1,0 +1,34 @@
+/// Value semantics without aliasing: updates change only the variable you wrote.
+/// When uniquely owned (`rc == 1`), the native backend mutates storage in place.
+total fn update_demo() -> (Array[Int], Array[Int]) {
+  let a = [10, 20, 30]
+  var b = a
+  b[0] = 99
+  b[1] = 88
+  (a, b)
+}
+
+fn grid_demo() -> (Array[Array[Int]], Array[Array[Int]]) {
+  var grid = [[0, 0], [0, 0]]
+  let before = grid
+  grid[1][0] = 7
+  (before, grid)
+}
+
+test "updates never alias earlier bindings" {
+  let (a, b) = update_demo()
+  assert a == [10, 20, 30]
+  assert b == [99, 88, 30]
+  let (before, after) = grid_demo()
+  assert before == [[0, 0], [0, 0]]
+  assert after == [[0, 0], [7, 0]]
+}
+
+fn main() ! Console {
+  let (a, b) = update_demo()
+  println("a = {show(a)}")
+  println("b = {show(b)}")
+  let (before, after) = grid_demo()
+  println("before = {show(before)}")
+  println("grid   = {show(after)}")
+}

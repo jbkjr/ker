@@ -1,0 +1,44 @@
+// Law Zero: `==` and `<` always agree with `cmp` for built-in and derived types.
+// Floats use NumPy total order; explicit IEEE comparisons live under `float::ieee_*`.
+
+test "Law Zero gives total order on Float and clear collection equality" {
+  let nan = 0.0 / 0.0
+  assert nan == nan
+  assert -0.0 == 0.0
+  assert sort([3.0, nan, -1.0, 0.0]) == [-1.0, 0.0, 3.0, nan]
+  assert not float::ieee_eq(nan, nan)
+  assert float::is_nan(nan)
+
+  let a = ["x": 1, "y": 2]
+  let b = ["y": 2, "x": 1]
+  assert a != b
+  assert dict::same_bindings(a, b)
+
+  let sa: SortedDict[String, Int] = ["x": 1, "y": 2]
+  let sb: SortedDict[String, Int] = ["y": 2, "x": 1]
+  assert sa == sb
+
+  let s1 = set::insert(set::insert(set::empty(), 2), 1)
+  let s2 = set::insert(set::insert(set::empty(), 1), 2)
+  assert s1 == s2
+}
+
+fn main() ! Console {
+  let nan = 0.0 / 0.0
+  println("nan == nan         : {show(nan == nan)}")
+  println("-0.0 == 0.0        : {show(-0.0 == 0.0)}")
+  println("sort with NaN      : {show(sort([3.0, nan, -1.0, 0.0]))}")
+  println("float::ieee_eq     : {show(float::ieee_eq(nan, nan))}")
+
+  let a = ["x": 1, "y": 2]
+  let b = ["y": 2, "x": 1]
+  println("Dict a == b        : {show(a == b)}")
+  println("same_bindings(a,b) : {show(dict::same_bindings(a, b))}")
+
+  let sa: SortedDict[String, Int] = ["x": 1, "y": 2]
+  let sb: SortedDict[String, Int] = ["y": 2, "x": 1]
+  let s1 = set::insert(set::insert(set::empty(), 2), 1)
+  let s2 = set::insert(set::insert(set::empty(), 1), 2)
+  println("SortedDict sa == sb: {show(sa == sb)}")
+  println("Set s1 == s2       : {show(s1 == s2)}")
+}
