@@ -1200,3 +1200,464 @@ fn main() -> Unit ! Console {
         }
     }
 }
+
+// ===========================================================================
+// 4. v1.1-rc2 Regression Suite: Metal F16/BF16 Specials, NaN Propagation,
+//    f64 Round-Once Parity, Native O(1) scatter_add K=4096 & INT64_MAX Traps
+// ===========================================================================
+
+fn run_native_asan(label: &str, dir: &Path, file: &str) -> (String, ExitStats) {
+    let nat = ker_cmd(&["run", "--native-only", "--asan", "--stats", file], dir);
+    let (nat_raw, nat_err) = text(&nat);
+    assert_no_sanitizer(label, &nat_err);
+    assert!(
+        nat.status.success(),
+        "{label}: `ker run --native-only --asan --stats` failed ({:?}):\nstdout:\n{nat_raw}\nstderr:\n{nat_err}",
+        nat.status.code()
+    );
+    let (nat_out, stats) = parse_exit_stats(&nat_raw);
+    assert_eq!(
+        stats.live_bytes, 0,
+        "{label}: host heap leak (live_bytes={})",
+        stats.live_bytes
+    );
+    assert_eq!(
+        stats.device_live_bytes, 0,
+        "{label}: device memory leak (device_live_bytes={})",
+        stats.device_live_bytes
+    );
+    (nat_out, stats)
+}
+
+#[cfg(target_os = "macos")]
+fn stage_metal_and_pjrt_caps(t: &Temp) {
+    let bp = built_plugins();
+    let metal_plugin = copy_owned_0644(
+        &bp.dir.join("libker_metal.dylib"),
+        &t.path("plugins/libker_metal.dylib"),
+    );
+    let metal_manifest = copy_owned_0644(
+        &repo_root().join("plugins/ker_metal/ker_metal.accel.toml"),
+        &t.path("plugins/ker_metal.accel.toml"),
+    );
+    let pjrt_plugin = copy_owned_0644(
+        &bp.dir.join("libker_pjrt.dylib"),
+        &t.path("plugins/libker_pjrt.dylib"),
+    );
+    let pjrt_provider = copy_owned_0644(
+        &bp.dir.join("libker_pjrt_cpu_ref.dylib"),
+        &t.path("plugins/libker_pjrt_cpu_ref.dylib"),
+    );
+    let pjrt_manifest = copy_owned_0644(
+        &repo_root().join("plugins/ker_pjrt/ker_pjrt_cpu_ref.accel.toml"),
+        &t.path("plugins/ker_pjrt_cpu_ref.accel.toml"),
+    );
+    let caps = format!(
+        "[device.metal]\n\
+         plugin = \"{}\"\n\
+         digest = \"sha256:{}\"\n\
+         manifest = \"{}\"\n\
+         manifest_digest = \"sha256:{}\"\n\
+         abi = 1\n\
+         target = \"metal:0\"\n\n\
+         [device.pjrt_ref]\n\
+         plugin = \"{}\"\n\
+         digest = \"sha256:{}\"\n\
+         manifest = \"{}\"\n\
+         manifest_digest = \"sha256:{}\"\n\
+         provider = \"{}\"\n\
+         provider_digest = \"sha256:{}\"\n\
+         abi = 1\n\
+         target = \"pjrt:cpu_ref\"\n",
+        metal_plugin.display(),
+        sha256_path(&metal_plugin),
+        metal_manifest.display(),
+        sha256_path(&metal_manifest),
+        pjrt_plugin.display(),
+        sha256_path(&pjrt_plugin),
+        pjrt_manifest.display(),
+        sha256_path(&pjrt_manifest),
+        pjrt_provider.display(),
+        sha256_path(&pjrt_provider),
+    );
+    t.file("ker.caps", &caps);
+}
+
+fn oob_scatter_program(device: &str, bad_idx: i64) -> String {
+    format!(
+        r#"@kernel
+total fn scat(
+  base: Tensor[F32, (Fin[4], Fin[2])],
+  ix: Tensor[Int, Fin[3]],
+  upd: Tensor[F32, (Fin[3], Fin[2])],
+) -> Tensor[F32, (Fin[4], Fin[2])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+fn run_one(i: Int) -> Tensor[F32, (Fin[4], Fin[2])] ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let base: Tensor[F32, (Fin[4], Fin[2])] = tensor::zeros()
+  let ix: Tensor[Int, Fin[3]] = tensor::from_array([0, i, 3])
+  let upd: Tensor[F32, (Fin[3], Fin[2])] = tensor::ones()
+  with dev <- device::open("{device}")
+  let k = device::compile(dev, scat)
+  let out = k(
+    device::to_device(dev, base),
+    device::to_device(dev, ix),
+    device::to_device(dev, upd),
+  )
+  println("AFTER")
+  device::to_host(dev, out)
+}}
+
+fn main() -> Unit ! {{Console, DeviceOpen}} {{
+  handle {{
+    println("BEFORE")
+    println(show(run_one(2)))
+    println(show(run_one({bad_idx})))
+    println("AFTER_MAIN")
+  }} {{
+    throw(e) => println("ERROR: {{show(e)}}"),
+  }}
+}}
+"#
+    )
+}
+
+fn verify_oob_scatter(label: &str, dir: &Path, device: &str, bad_indices: &[i64]) {
+    for &bad_idx in bad_indices {
+        let fname = format!("oob_scat_{device}_{bad_idx}.ker");
+        let src = oob_scatter_program(device, bad_idx);
+        std::fs::write(dir.join(&fname), &src).unwrap();
+
+        let nat = ker_cmd(&["run", "--native-only", "--asan", "--stats", &fname], dir);
+        let (nat_raw, nat_err) = text(&nat);
+        assert_no_sanitizer(&format!("{label}(idx={bad_idx})"), &nat_err);
+        assert_eq!(
+            nat.status.code(),
+            Some(3),
+            "{label} (idx={bad_idx}): --native-only expected exit 3, got {:?}\nstdout:\n{nat_raw}\nstderr:\n{nat_err}",
+            nat.status.code()
+        );
+        assert!(
+            nat_err.contains("bounds: tensor index"),
+            "{label} (idx={bad_idx}): --native-only stderr missing bounds message:\n{nat_err}"
+        );
+        let (nat_out, stats) = parse_exit_stats(&nat_raw);
+        assert_eq!(stats.live_bytes, 0, "{label} (idx={bad_idx}): leaked host bytes on trap");
+        assert_eq!(stats.device_live_bytes, 0, "{label} (idx={bad_idx}): leaked device bytes on trap");
+        assert_eq!(
+            nat_out.matches("AFTER").count(),
+            1,
+            "{label} (idx={bad_idx}): OOB scatter printed AFTER!\nstdout:\n{nat_out}"
+        );
+        assert!(
+            !nat_out.contains("AFTER_MAIN"),
+            "{label} (idx={bad_idx}): printed AFTER_MAIN!\nstdout:\n{nat_out}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_f16_bf16_specials_nan_prop_and_f64_parity_e2e() {
+    let t = Temp::new("metal-rc2-numerics");
+    stage_metal_and_pjrt_caps(&t);
+    let src = r#"@kernel
+total fn sum_f16_4096(x: Tensor[F16, Fin[4096]]) -> F16 {
+  tensor::reduce_sum(x)
+}
+
+@kernel
+total fn sum_bf16_512(x: Tensor[BF16, Fin[512]]) -> BF16 {
+  tensor::reduce_sum(x)
+}
+
+@kernel
+total fn dot_f16_4096(
+  a: Tensor[F16, (Fin[1], Fin[4096])],
+  b: Tensor[F16, (Fin[4096], Fin[1])],
+) -> Tensor[F16, (Fin[1], Fin[1])] {
+  a @ b
+}
+
+@kernel
+total fn f16_select_k(
+  c: Tensor[Bool, Fin[3]],
+  a: Tensor[F16, Fin[3]],
+  b: Tensor[F16, Fin[3]],
+) -> Tensor[F16, Fin[3]] {
+  tensor::select(c, a, b)
+}
+
+@kernel
+total fn f16_reshape_k(x: Tensor[F16, Fin[4]]) -> Tensor[F16, (Fin[2], Fin[2])] {
+  tensor::reshape(x)
+}
+
+@kernel
+total fn f16_neg_k(x: Tensor[F16, Fin[4]]) -> Tensor[F16, Fin[4]] {
+  tensor::neg(x)
+}
+
+@kernel
+total fn f16_div_k(a: Tensor[F16, Fin[2]], b: Tensor[F16, Fin[2]]) -> Tensor[F16, Fin[2]] {
+  tensor::div(a, b)
+}
+
+@kernel
+total fn f32_relu_k(x: Tensor[F32, Fin[3]]) -> Tensor[F32, Fin[3]] {
+  tensor::relu(x)
+}
+
+@kernel
+total fn f32_tanh_k(x: Tensor[F32, Fin[3]]) -> Tensor[F32, Fin[3]] {
+  tensor::tanh(x)
+}
+
+@kernel
+total fn f32_softmax_k(x: Tensor[F32, Fin[3]]) -> Tensor[F32, Fin[3]] {
+  tensor::softmax(x)
+}
+
+fn is_nan(v: Float) -> Bool {
+  not float::ieee_eq(v, v)
+}
+
+fn run_parity_and_specials() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  let ones4096: Tensor[F16, Fin[4096]] = tensor::ones()
+  let pt1_4096: Tensor[F16, Fin[4096]] = tensor::cast_f16(tensor::full(0.1))
+  let bf512: Tensor[BF16, Fin[512]] = tensor::ones()
+  let row4096: Tensor[F16, (Fin[1], Fin[4096])] = tensor::ones()
+  let col4096: Tensor[F16, (Fin[4096], Fin[1])] = tensor::ones()
+
+  // Host native baseline
+  let h_s1 = tensor::reduce_sum(ones4096)
+  let h_s01 = tensor::reduce_sum(pt1_4096)
+  let h_bf = tensor::reduce_sum(bf512)
+  let h_dot = tensor::reduce_sum(tensor::cast_f64(row4096 @ col4096))
+  println("HOST=s1:{show(h_s1)}:s01:{show(h_s01)}:bf:{show(h_bf)}:dot:{show(h_dot)}")
+
+  // Reference device
+  with rdev <- device::open("reference")
+  let rs1 = tensor::reduce_sum(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, sum_f16_4096)(device::to_device(rdev, ones4096)))))
+  let rs01 = tensor::reduce_sum(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, sum_f16_4096)(device::to_device(rdev, pt1_4096)))))
+  let rbf = tensor::reduce_sum(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, sum_bf16_512)(device::to_device(rdev, bf512)))))
+  let rdot = tensor::reduce_sum(tensor::cast_f64(device::to_host(rdev, device::compile(rdev, dot_f16_4096)(device::to_device(rdev, row4096), device::to_device(rdev, col4096)))))
+  println("REF=s1:{show(rs1)}:s01:{show(rs01)}:bf:{show(rbf)}:dot:{show(rdot)}")
+
+  // PJRT ref device
+  with pdev <- device::open("pjrt_ref")
+  let ps1 = tensor::reduce_sum(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, sum_f16_4096)(device::to_device(pdev, ones4096)))))
+  let ps01 = tensor::reduce_sum(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, sum_f16_4096)(device::to_device(pdev, pt1_4096)))))
+  let pbf = tensor::reduce_sum(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, sum_bf16_512)(device::to_device(pdev, bf512)))))
+  let pdot = tensor::reduce_sum(tensor::cast_f64(device::to_host(pdev, device::compile(pdev, dot_f16_4096)(device::to_device(pdev, row4096), device::to_device(pdev, col4096)))))
+  println("PJRT=s1:{show(ps1)}:s01:{show(ps01)}:bf:{show(pbf)}:dot:{show(pdot)}")
+
+  // Live Metal GPU
+  with gpu <- device::open("metal")
+  let ms1 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, sum_f16_4096)(device::to_device(gpu, ones4096)))))
+  let ms01 = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, sum_f16_4096)(device::to_device(gpu, pt1_4096)))))
+  let mbf = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, sum_bf16_512)(device::to_device(gpu, bf512)))))
+  let mdot = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, dot_f16_4096)(device::to_device(gpu, row4096), device::to_device(gpu, col4096)))))
+  println("METAL=s1:{show(ms1)}:s01:{show(ms01)}:bf:{show(mbf)}:dot:{show(mdot)}")
+
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let ninf = -1.0 / 0.0
+
+  // Metal F16 select([-0, NaN, NaN], [NaN, -0, 1]) with [true, false, true] -> [-0, -0, NaN]
+  let sc: Tensor[Bool, Fin[3]] = tensor::from_array([true, false, true])
+  let sa: Tensor[F16, Fin[3]] = tensor::cast_f16(tensor::from_array([-0.0, nan, nan]))
+  let sb: Tensor[F16, Fin[3]] = tensor::cast_f16(tensor::from_array([nan, -0.0, 1.0]))
+  let sel_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f16_select_k)(device::to_device(gpu, sc), device::to_device(gpu, sa), device::to_device(gpu, sb)))))
+  println("SEL={show((float::same_bits(sel_out[0], -0.0), float::same_bits(sel_out[1], -0.0), is_nan(sel_out[2])))}")
+
+  // Metal F16 reshape([NaN, -0.0, inf, -1.0]) -> [[NaN, -0.0], [inf, -1.0]]
+  let rx: Tensor[F16, Fin[4]] = tensor::cast_f16(tensor::from_array([nan, -0.0, inf, -1.0]))
+  let r_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f16_reshape_k)(device::to_device(gpu, rx)))))
+  println("RESHAPE={show((is_nan(r_out[0]), float::same_bits(r_out[1], -0.0), float::same_bits(r_out[2], inf), float::same_bits(r_out[3], -1.0)))}")
+
+  // Metal F16 neg([NaN, -0.0, inf, 1.0]) -> [NaN, +0.0, -inf, -1.0]
+  let nx: Tensor[F16, Fin[4]] = tensor::cast_f16(tensor::from_array([nan, -0.0, inf, 1.0]))
+  let n_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f16_neg_k)(device::to_device(gpu, nx)))))
+  println("NEG={show((is_nan(n_out[0]), float::same_bits(n_out[1], 0.0), float::same_bits(n_out[2], ninf), float::same_bits(n_out[3], -1.0)))}")
+
+  // Metal F16 [inf, -inf] / [2.0, 2.0] -> [inf, -inf] (NOT 32768.0)
+  let da: Tensor[F16, Fin[2]] = tensor::cast_f16(tensor::from_array([inf, ninf]))
+  let db: Tensor[F16, Fin[2]] = tensor::cast_f16(tensor::from_array([2.0, 2.0]))
+  let d_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f16_div_k)(device::to_device(gpu, da), device::to_device(gpu, db)))))
+  println("DIV={show((float::same_bits(d_out[0], inf), float::same_bits(d_out[1], ninf)))}")
+
+  // Metal F32 NaN propagation: relu, tanh, softmax
+  let fx: Tensor[F32, Fin[3]] = tensor::cast_f32(tensor::from_array([nan, -2.0, 3.0]))
+  let relu_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f32_relu_k)(device::to_device(gpu, fx)))))
+  println("RELU={show((is_nan(relu_out[0]), relu_out[1] == 0.0, relu_out[2] == 3.0))}")
+
+  let tx: Tensor[F32, Fin[3]] = tensor::cast_f32(tensor::from_array([nan, 0.0, 1.0]))
+  let tanh_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f32_tanh_k)(device::to_device(gpu, tx)))))
+  println("TANH={show((is_nan(tanh_out[0]), tanh_out[1] == 0.0, tanh_out[2] > 0.7))}")
+
+  let sm_out = tensor::to_array(tensor::cast_f64(device::to_host(gpu, device::compile(gpu, f32_softmax_k)(device::to_device(gpu, tx)))))
+  println("SOFTMAX={show((is_nan(sm_out[0]), is_nan(sm_out[1]), is_nan(sm_out[2])))}")
+  device::sync(gpu)
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  handle {
+    run_parity_and_specials()
+  } {
+    throw(e) => println("ERROR: {show(e)}"),
+  }
+}
+"#;
+    t.file("rc2_numerics.ker", src);
+    let (out, _stats) = run_native_asan("metal-rc2-numerics", &t.0, "rc2_numerics.ker");
+    assert!(!out.contains("ERROR:"), "{out}");
+    let expected = "\
+HOST=s1:4096.0:s01:409.5:bf:512.0:dot:4096.0
+REF=s1:4096.0:s01:409.5:bf:512.0:dot:4096.0
+PJRT=s1:4096.0:s01:409.5:bf:512.0:dot:4096.0
+METAL=s1:4096.0:s01:409.5:bf:512.0:dot:4096.0
+SEL=(true, true, true)
+RESHAPE=(true, true, true, true)
+NEG=(true, true, true, true)
+DIV=(true, true)
+RELU=(true, true, true)
+TANH=(true, true, true)
+SOFTMAX=(true, true, true)
+";
+    assert_eq!(out, expected, "unexpected Metal rc2 numerics output:\n{out}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_native_scatter_add_k4096_gather_grad_and_oob_traps() {
+    let t = Temp::new("metal-scatter-k4096");
+    stage_metal_caps(&t);
+
+    // Deterministic K=4096 indices mapping each of 64 rows exactly 64 times:
+    // (i * 7) % 64 is a bijection on Z/64Z per block of 64 -> every row hit 64 times.
+    let ids_lit = (0..4096)
+        .map(|i| ((i * 7) % 64).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let src = format!(
+        r#"@kernel
+total fn scat4096(
+  base: Tensor[F32, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[4096]],
+  upd: Tensor[F32, (Fin[4096], Fin[4])],
+) -> Tensor[F32, (Fin[64], Fin[4])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+@kernel
+total fn scat4096_f16(
+  base: Tensor[F16, (Fin[64], Fin[4])],
+  ix: Tensor[Int, Fin[4096]],
+  upd: Tensor[F16, (Fin[4096], Fin[4])],
+) -> Tensor[F16, (Fin[64], Fin[4])] {{
+  tensor::scatter_add(base, ix, upd)
+}}
+
+total fn gather4096_loss(emb: Tensor[F32, (Fin[64], Fin[4])]) -> F32 {{
+  let ix: Tensor[Int, Fin[4096]] = tensor::from_array([{ids_lit}])
+  tensor::reduce_sum(tensor::gather(emb, ix))
+}}
+
+fn run() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let ix: Tensor[Int, Fin[4096]] = tensor::from_array([{ids_lit}])
+  let base: Tensor[F32, (Fin[64], Fin[4])] = tensor::ones()
+  let upd: Tensor[F32, (Fin[4096], Fin[4])] = tensor::ones()
+  let base16: Tensor[F16, (Fin[64], Fin[4])] = tensor::ones()
+  let upd16: Tensor[F16, (Fin[4096], Fin[4])] = tensor::ones()
+  let emb: Tensor[F32, (Fin[64], Fin[4])] = tensor::zeros()
+
+  with gpu <- device::open("metal")
+  let ks = device::compile(gpu, scat4096)
+  let ks16 = device::compile(gpu, scat4096_f16)
+  let kg = device::compile(gpu, ad::grad(gather4096_loss))
+
+  let out32 = device::to_host(gpu, ks(device::to_device(gpu, base), device::to_device(gpu, ix), device::to_device(gpu, upd)))
+  let out16 = device::to_host(gpu, ks16(device::to_device(gpu, base16), device::to_device(gpu, ix), device::to_device(gpu, upd16)))
+  let grad = device::to_host(gpu, kg(device::to_device(gpu, emb)))
+  device::sync(gpu)
+
+  // Every cell of out32/out16 is 1 + 64 = 65; 256 cells -> sum = 16640.
+  // Every cell of gather grad is 64; 256 cells -> sum = 16384.
+  let s32 = tensor::reduce_sum(tensor::cast_f64(out32))
+  let s16 = tensor::reduce_sum(tensor::cast_f64(out16))
+  let sg = tensor::reduce_sum(tensor::cast_f64(grad))
+  let a32 = tensor::to_array(tensor::cast_f64(out32))
+  let ag = tensor::to_array(tensor::cast_f64(grad))
+  println("SCAT32={{show(s32)}}:r0={{show(a32[0])}}:rlast={{show(a32[255])}}")
+  println("SCAT16={{show(s16)}}")
+  println("GATHER_GRAD={{show(sg)}}:r0={{show(ag[0])}}:rlast={{show(ag[255])}}")
+}}
+
+fn main() -> Unit ! {{Console, DeviceOpen}} {{
+  handle {{
+    run()
+  }} {{
+    throw(e) => println("ERROR: {{show(e)}}"),
+  }}
+}}
+"#
+    );
+    t.file("scat4096.ker", &src);
+
+    // Build once and time runtime execution (< 2.0 s) on live Metal GPU.
+    let bin = t.path("scat4096_bin");
+    let build = ker_cmd(&["build", "--asan", "-o", bin.to_str().unwrap(), "scat4096.ker"], &t.0);
+    let (bout, berr) = text(&build);
+    assert!(build.status.success(), "build scat4096 failed:\n{bout}\n{berr}");
+
+    let t0 = std::time::Instant::now();
+    let run = Command::new(&bin)
+        .current_dir(&t.0)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .output()
+        .expect("run scat4096_bin");
+    let elapsed = t0.elapsed();
+    let (rout, rerr) = text(&run);
+    assert_no_sanitizer("metal-scatter-k4096", &rerr);
+    assert!(run.status.success(), "scat4096_bin failed:\n{rout}\n{rerr}");
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "Metal native scatter_add + gather grad at K=4096 took {:.3}s (>= 2.0s)!\n{rout}",
+        elapsed.as_secs_f64()
+    );
+    assert_eq!(
+        rout,
+        "SCAT32=16640.0:r0=65.0:rlast=65.0\nSCAT16=16640.0\nGATHER_GRAD=16384.0:r0=64.0:rlast=64.0\n",
+        "unexpected K=4096 scatter/gather_grad output:\n{rout}"
+    );
+
+    // OOB scatter on Metal: 2^32 + 1, INT64_MAX, INT64_MAX - 1 -> clean exit 3.
+    verify_oob_scatter(
+        "metal-oob-scatter",
+        &t.0,
+        "metal",
+        &[4294967297_i64, i64::MAX, i64::MAX - 1],
+    );
+}
+
+#[test]
+fn reference_and_pjrt_ref_int64_max_scatter_oob_traps_exit_3() {
+    let t = Temp::new("pjrt-oob-scatter");
+    stage_pjrt_ref_caps(&t);
+    verify_oob_scatter(
+        "ref-oob-scatter",
+        &t.0,
+        "reference",
+        &[i64::MAX, i64::MAX - 1],
+    );
+    verify_oob_scatter(
+        "pjrt-oob-scatter",
+        &t.0,
+        "pjrt_ref",
+        &[i64::MAX, i64::MAX - 1],
+    );
+}
