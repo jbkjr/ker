@@ -1,0 +1,2 @@
+# `python3 course/check.py --reset NN` keeps the learner's previous version here.
+.backup/

@@ -1,0 +1,120 @@
+// 02 · Pipelines and local `var`
+// Unit 1 · Values & Processes (the Python bridge)
+//
+// THE SHIFT
+//   Think of a computation as values flowing through steps, not as objects
+//   being poked. `x |> f(a, _)` means `f(a, x)`: the value on the left goes
+//   where the `_` is (or first, if there is no `_`), so a pipeline reads in
+//   the order it runs, like a shell pipe or a chain of NumPy calls.
+//
+//   Loops still look like Python. `var x = 0` and `x += 1` are allowed, but
+//   each update gives the name `x` a NEW value; nothing is overwritten that
+//   anyone else could see. (Compilers call this SSA form.) A function full
+//   of `var`s and loops is therefore still pure: its signature has no `!`,
+//   and calling it twice gives the same answer. One more difference from
+//   Python: `for x in xs` walks the value `xs` had when the loop started, so
+//   appending to `xs` inside the loop is safe. In Python it never stops.
+//
+// YOUR TASK
+//   Fill every `?todo` hole, then make your prediction in the last test by
+//   filling `?prediction`. Run:
+//     python3 course/check.py --lesson 02
+//
+// HINT 1: `band` is one pipeline: `raw |> clamp(0, 100, _) |> floor_div(_, 10)`.
+//   `odd_square_sum` pipes through `filter`, then `map`, then `sum`; a
+//   closure is written `fn(x) { x % 2 == 1 }`.
+// HINT 2: The Collatz loop runs `while x != 1`. Inside, `if` is an
+//   expression with a value: `x = if x % 2 == 0 { ... } else { ... }`.
+// HINT 3: In `running_max`, the best value so far is `x` itself when `out`
+//   is still empty, else `max(last(out), x)`. For `echo_twice`, the loop
+//   sees only the two elements `out` had on entry.
+
+/// Clamp `x` into `[lo, hi]`.
+fn clamp(lo: Int, hi: Int, x: Int) -> Int {
+  max(lo, min(hi, x))
+}
+
+/// A raw exam score as a band from 0 to 10: clamp it into 0..100, then keep
+/// the tens digit.
+fn band(raw: Int) -> Int {
+  ?todo
+}
+
+/// The sum of the squares of the odd numbers in `xs`.
+fn odd_square_sum(xs: Array[Int]) -> Int {
+  ?todo
+}
+
+/// How many Collatz steps take `n` to 1 (halve when even, else 3n + 1).
+fn collatz_steps(n: Int) -> Int {
+  var x = n
+  var steps = 0
+  while ?todo {
+    x = ?todo
+    steps += 1
+  }
+  steps
+}
+
+/// The largest value seen so far, at every position of `xs`.
+fn running_max(xs: Array[Int]) -> Array[Int] {
+  var out = []
+  for x in xs {
+    let best = ?todo
+    out = out.push(best)
+  }
+  out
+}
+
+/// Append a copy of every element of `xs` to itself, inside one loop.
+fn echo_twice(xs: Array[String]) -> Array[String] {
+  var out = xs
+  for x in out {
+    out = out.push(x)
+  }
+  out
+}
+
+test "pipelines put the value where `_` is" {
+  assert band(87) == 8
+  assert band(100) == 10
+  assert band(140) == 10
+  assert band(-5) == 0
+  assert (10 |> clamp(0, 5, _)) == 5
+}
+
+test "a data pipeline reads in the order it runs" {
+  assert odd_square_sum([1, 2, 3, 4, 5]) == 35
+  assert odd_square_sum([]) == 0
+  assert odd_square_sum([-3, 2]) == 9
+}
+
+test "while loops with local state are still pure functions" {
+  // A `while` loop might never stop, so Ker records that `collatz_steps` may
+  // diverge. An `assert` must terminate, so compute the values first.
+  let steps = map([1, 6, 27], collatz_steps)
+  assert steps == [0, 8, 111]
+  // Same input, same output, every time: there is nothing else to depend on.
+  let again = map([1, 6, 27], collatz_steps)
+  assert again == steps
+}
+
+test "running_max carries a value through a for loop" {
+  assert running_max([3, 1, 4, 1, 5, 9, 2, 6]) == [3, 3, 4, 4, 5, 9, 9, 9]
+  assert running_max([-2, -5, -1]) == [-2, -2, -1]
+  assert running_max([]) == []
+}
+
+test "a for loop walks a snapshot, so growing the array is safe" {
+  // Predict: what does Ker return here? (Python's version never returns.)
+  assert echo_twice(["a", "b"]) == ?prediction
+  assert echo_twice([]) == []
+}
+
+fn main() ! Console {
+  println("band(87) = {band(87)}")
+  println("odd squares of 1..5 sum to {odd_square_sum([1, 2, 3, 4, 5])}")
+  println("27 takes {collatz_steps(27)} Collatz steps")
+  println(show(running_max([3, 1, 4, 1, 5, 9, 2, 6])))
+  println(show(echo_twice(["tick", "tock"])))
+}

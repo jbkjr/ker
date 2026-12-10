@@ -1,0 +1,117 @@
+// Lesson 05 · Option, Result, Throw and `?` (reference solution)
+// Unit 2 · Algebraic Structure & Laws
+//
+// Why it works: absence is a value (`None`), failure is a value
+// (`Err(e)`), and `?` is the one-character bridge between "a value that
+// might be an error" and "a computation that might throw". `Throw[e]` sits
+// in the signature, so every caller can see it, and `attempt` turns it back
+// into a `Result` at whatever boundary you choose. `ToError` converts your
+// own error type into `Error` where a function promises `Throw[Error]`.
+
+/// A configuration problem, with the line it was found on.
+struct ConfigError { line: Int, reason: String }
+
+impl ToError[ConfigError] {
+  fn to_error(e: ConfigError) -> Error {
+    error::new("line {e.line}: {e.reason}")
+  }
+}
+
+/// The name for `id`, if there is one.
+fn find_user(users: Dict[Int, String], id: Int) -> Option[String] {
+  users.get(id)
+}
+
+/// A greeting that copes with a missing user.
+fn greet(user: Option[String]) -> String {
+  match user {
+    Some(name) => "hello, {name}",
+    None => "hello, stranger",
+  }
+}
+
+/// One `key = value` line, numbered `n`, with an integer value.
+fn parse_line(n: Int, line: String) -> Result[(String, Int), ConfigError] {
+  let parts = str::split(line, "=")
+  if len(parts) != 2 {
+    return Err(ConfigError { line: n, reason: "expected `key = value`" })
+  }
+  let key = str::trim(parts[0])
+  match str::parse_int(str::trim(parts[1])) {
+    Ok(v) => Ok((key, v)),
+    Err(_) => Err(ConfigError { line: n, reason: "`{key}` is not a whole number" }),
+  }
+}
+
+/// Every non-blank line of `text` as a key and its value; the first bad line
+/// is thrown.
+fn parse_config(text: String) -> Dict[String, Int] ! Throw[ConfigError] {
+  var out: Dict[String, Int] = [:]
+  var n = 0
+  for line in str::split(text, "\n") {
+    n += 1
+    if str::trim(line) != "" {
+      let (key, value) = parse_line(n, line)?
+      out[key] = value
+    }
+  }
+  out
+}
+
+/// The `port` setting. `parse_config`'s `ConfigError` becomes an `Error` at
+/// this boundary through `ToError`.
+fn port_of(text: String) -> Int ! Throw[Error] {
+  let cfg = parse_config(text)
+  match cfg.get("port") {
+    Some(p) => p,
+    None => throw(error::new("no `port` setting")),
+  }
+}
+
+/// `port_of` with its error turned back into a value.
+fn load_port(text: String) -> Result[Int, Error] {
+  attempt(fn() { port_of(text) })
+}
+
+/// The message of an error result, or "ok".
+fn describe(r: Result[Int, Error]) -> String {
+  match r {
+    Ok(p) => "port {p}",
+    Err(e) => "error: {e.message()}",
+  }
+}
+
+test "Option makes absence a value you must handle" {
+  let users = [1: "ada", 2: "grace"]
+  assert find_user(users, 2) == Some("grace")
+  assert find_user(users, 7) == None
+  assert greet(find_user(users, 1)) == "hello, ada"
+  assert greet(find_user(users, 7)) == "hello, stranger"
+  assert option::map(find_user(users, 1), str::len) == Some(3)
+}
+
+test "parse_line reports problems as values" {
+  assert parse_line(1, "port = 8080") == Ok(("port", 8080))
+  assert parse_line(2, "workers=4") == Ok(("workers", 4))
+  assert parse_line(3, "debug") == Err(ConfigError { line: 3, reason: "expected `key = value`" })
+  assert parse_line(4, "port = eighty") == Err(ConfigError { line: 4, reason: "`port` is not a whole number" })
+}
+
+test "? threads the first error out; attempt catches it" {
+  let good = attempt(fn() { parse_config("port = 8080\n\nworkers = 4\n") })
+  assert good == Ok(["port": 8080, "workers": 4])
+  let bad = attempt(fn() { parse_config("port = 8080\nworkers = many\n") })
+  assert bad == Err(ConfigError { line: 2, reason: "`workers` is not a whole number" })
+}
+
+test "ToError converts at the Throw[Error] boundary" {
+  assert describe(load_port("port = 443")) == "port 443"
+  assert describe(load_port("workers = 2")) == "error: no `port` setting"
+  assert describe(load_port("port 443")) == "error: line 1: expected `key = value`"
+}
+
+fn main() ! Console {
+  for text in ["port = 8080", "host = 1\nport = x", "workers = 2"] {
+    println(describe(load_port(text)))
+  }
+}

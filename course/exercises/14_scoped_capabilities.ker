@@ -1,0 +1,200 @@
+// 14 · Scoped capabilities
+// Unit 4 · Nothing Ambient: Capabilities, Totality & Proof
+//
+// THE SHIFT
+//   Python's `with open(path) as f:` guarantees `f.close()` runs, but
+//   nothing stops `f` from escaping the block (return it, stash it in a
+//   closure) and being used after it is closed. And any line of any module
+//   may call `open()` on any path: authority is ambient.
+//
+//   In Ker a resource bracket is an ordinary function. It acquires, runs
+//   the body inside a handler, and puts the release in that handler's
+//   `finally` clause. `finally` runs exactly once, in reverse order of
+//   acquisition, whether the body returns or a `throw` unwinds through it.
+//   "Exactly once" needs a promise: the caller's effects `e` might include
+//   a `multi` operation (lesson 12) that resumes the body twice, which
+//   would close the resource twice. `where OneShot[e]` rules that out, and
+//   the compiler asks for it.
+//
+//   A `cap effect` goes further: it cannot be performed anonymously. Its
+//   handler is named (`handle ... as w`), and only code that can see the
+//   name `w` can use it. The name cannot leave its block: returning `w`,
+//   or a closure that uses it, is E_SKOLEM_ESCAPE. Authority becomes
+//   lexical scope. The standard library's `with dir <- fs::open_read_dir(p)`
+//   works this way: `dir` reaches only files under `p`, and only inside the
+//   block that opened it.
+//
+// YOUR TASK
+//   1. `with_conn` does not compile yet. Read the NOT ONESHOT error and
+//      add the missing promise, then make `finally` close the connection.
+//   2. Fill the condition in the wallet's `spend` clause.
+//   3. Replace the two prediction holes in the tests with what you expect,
+//      then check yourself against `ker test`.
+//   Run:
+//     python3 course/check.py --lesson 14
+//
+// HINT 1: The error's own hint is the fix: append `where OneShot[e]` to the
+//   signature of `with_conn`. The `finally` clause mirrors the opening
+//   line: `finally => log("close {name}")`.
+// HINT 2: The wallet may pay when the price fits what is left:
+//   `if cents <= left { ... }`.
+// HINT 3: Cleanup runs innermost first, even on a `throw`, and the
+//   rejected copy never logs its "copy" line, so the log is
+//   `["open src", "open dst", "close dst", "close src"]`. In `split_bill`
+//   with budgets 60 and 10, I pay twice and you never can: `(2, 0)`.
+
+effect Log { log(msg: String) -> Unit }
+
+/// Run `body`, collecting every `log` line it performs, in order.
+fn collect(body: () -> a ! {Log | e}) -> (a, Array[String]) ! e {
+  handle body() state lines = [] {
+    return(x) => (x, lines),
+    log(msg) => {
+      lines = lines.push(msg)
+      resume()
+    }
+  }
+}
+
+struct Conn { name: String }
+
+/// Open a connection, hand it to `body`, and always close it afterwards.
+fn with_conn(name: String, body: (Conn) -> a ! {Log | e}) -> a ! {Log | e} {
+  log("open {name}")
+  handle body(Conn { name }) {
+    finally => log(?todo),
+  }
+}
+
+/// Two connections at once, written with `with` so it reads top to bottom.
+fn copy_rows(n: Int) -> Int ! Log {
+  with src <- with_conn("src")
+  with dst <- with_conn("dst")
+  log("copy {n} rows {src.name} -> {dst.name}")
+  n
+}
+
+/// The same copy, but the destination rejects big batches with a `throw`.
+fn copy_checked(n: Int) -> Int ! {Log, Throw[String]} {
+  with src <- with_conn("src")
+  with dst <- with_conn("dst")
+  if n > 100 { throw("{dst.name} refused {n} rows") }
+  log("copy {n} rows {src.name} -> {dst.name}")
+  n
+}
+
+cap effect Wallet { spend(cents: Int) -> Bool }
+
+/// Buy items in order while the budget lasts; return how many were bought.
+/// Only code inside this block holds `w`, so only it can spend.
+fn shopping(budget: Int, prices: Array[Int]) -> Int {
+  handle {
+    var bought = 0
+    for p in prices {
+      if w.spend(p) {
+        bought += 1
+      }
+    }
+    bought
+  } as w state left = budget {
+    spend(cents) => if ?todo {
+      left -= cents
+      resume(true)
+    } else {
+      resume(false)
+    },
+  }
+}
+
+/// Two wallets in scope at once: each `spend` names the wallet it draws on.
+fn split_bill(mine: Int, yours: Int) -> (Int, Int) {
+  handle {
+    handle {
+      let a = if me.spend(30) { 1 } else { 0 }
+      let b = if you.spend(30) { 1 } else { 0 }
+      let c = if me.spend(30) { 1 } else { 0 }
+      (a + c, b)
+    } as you state left = yours {
+      spend(cents) => if cents <= left {
+        left -= cents
+        resume(true)
+      } else {
+        resume(false)
+      },
+    }
+  } as me state left = mine {
+    spend(cents) => if cents <= left {
+      left -= cents
+      resume(true)
+    } else {
+      resume(false)
+    },
+  }
+}
+
+test "a bracket opens, runs, and closes" {
+  let (n, lines) = collect(fn() {
+    with_conn("db", fn(c) {
+      log("query {c.name}")
+      7
+    })
+  })
+  assert n == 7
+  assert lines == ["open db", "query db", "close db"]
+}
+
+test "nested brackets close in reverse order" {
+  let (n, lines) = collect(fn() { copy_rows(5) })
+  assert n == 5
+  assert lines == ["open src", "open dst", "copy 5 rows src -> dst", "close dst", "close src"]
+}
+
+test "a throw still runs every finally, innermost first" {
+  let (r, lines) = collect(fn() { attempt(fn() { copy_checked(500) }) })
+  assert r == Err("dst refused 500 rows")
+  assert lines == ?close_order
+}
+
+test "the happy path is unchanged by the check" {
+  let (r, lines) = collect(fn() { attempt(fn() { copy_checked(3) }) })
+  assert r == Ok(3)
+  assert len(lines) == 5
+}
+
+test "a wallet only pays while the budget lasts" {
+  assert shopping(10, [3, 4, 5, 2]) == 3
+  assert shopping(0, [1, 2]) == 0
+  assert shopping(100, []) == 0
+}
+
+test "two wallets stay apart" {
+  assert split_bill(60, 10) == ?split
+  assert split_bill(40, 40) == (1, 1)
+}
+
+/// The same rule with a plain `var`, as a model to test the wallet against.
+fn bought_by_hand(budget: Int, prices: Array[Int]) -> Int {
+  var left = budget
+  var bought = 0
+  for p in prices {
+    if p <= left {
+      left -= p
+      bought += 1
+    }
+  }
+  bought
+}
+
+test "the wallet agrees with the plain model" (budget: Int, a: Int, b: Int, c: Int) {
+  // `%` is floored, so `x % 50` is always in 0..50, even for negative x.
+  let prices = [a % 50, b % 50, c % 50]
+  shopping(budget % 100, prices) == bought_by_hand(budget % 100, prices)
+}
+
+fn main() ! Console {
+  let (_, lines) = collect(fn() { attempt(fn() { copy_checked(500) }) })
+  for line in lines {
+    println(line)
+  }
+  println("bought {shopping(10, [3, 4, 5, 2])} of 4 items")
+}

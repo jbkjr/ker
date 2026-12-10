@@ -1,0 +1,110 @@
+// 03 · Collections and snapshots
+// Unit 1 · Values & Processes (the Python bridge)
+//
+// THE SHIFT
+//   In Python, `snaps.append(sheet)` stores a reference to the same dict,
+//   so the next `sheet[k] = v` silently rewrites every "snapshot" you took.
+//   The usual cure is defensive copying, and the usual bug is forgetting it.
+//
+//   In Ker every collection is a value. `sheet[name] = v` changes the
+//   variable `sheet` and nothing else: a copy taken earlier keeps its old
+//   contents forever. You stop asking "who else can see this object?"
+//   because the answer is always "nobody". It is not slow, either: the
+//   compiler updates in place when nothing else holds the old value, and
+//   copies only the part a live snapshot still needs (copy-on-write).
+//
+//   The three map types say what their order means. `Dict` remembers
+//   insertion order (like a Python dict), so `==` compares order too, and
+//   `dict::same_bindings` asks the order-free question. `SortedDict` and
+//   `Set` keep their keys sorted, so their order is a function of contents.
+//
+// YOUR TASK
+//   Fill the `?todo` holes so the tests pass. Run:
+//     python3 course/check.py --lesson 03
+//
+// HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a
+//   `var` writes one. So a count goes up with
+//   `counts[w] = counts.get_or(w, 0) + 1`.
+// HINT 2: In `history`, update `sheet` first, then record it with
+//   `snaps = snaps.push(sheet)`. The push takes a snapshot for free.
+// HINT 3: In `by_score`, `out.get_or(score, [])` is the list so far; push
+//   `name` onto it and store it back under `score`.
+
+/// Count the words of `text`, in the order each word first appears.
+fn word_counts(text: String) -> Dict[String, Int] {
+  var counts: Dict[String, Int] = [:]
+  for w in str::split(text, " ") {
+    if w != "" {
+      counts[w] = ?todo
+    }
+  }
+  counts
+}
+
+/// Apply each `(name, delta)` update to a balance sheet, and return the sheet
+/// as it stood at the start and after every update.
+fn history(start: Dict[String, Int], updates: Array[(String, Int)]) -> Array[Dict[String, Int]] {
+  var sheet = start
+  var snaps = [start]
+  for (name, delta) in updates {
+    sheet[name] = ?todo
+    snaps = ?todo
+  }
+  snaps
+}
+
+/// Every name with each score, scores in ascending order.
+fn by_score(scores: Dict[String, Int]) -> SortedDict[Int, Array[String]] {
+  var out: SortedDict[Int, Array[String]] = sorted_dict::empty()
+  for (name, score) in scores {
+    out[score] = ?todo
+  }
+  out
+}
+
+test "word_counts keeps first-seen order, like a Python dict" {
+  let c = word_counts("the cat saw the other cat  the end")
+  assert c == ["the": 3, "cat": 2, "saw": 1, "other": 1, "end": 1]
+  assert c.keys() == ["the", "cat", "saw", "other", "end"]
+  assert c.get("dog") == None
+  assert c.get_or("dog", 0) == 0
+}
+
+test "Dict equality sees order; same_bindings does not" {
+  let a = ["x": 1, "y": 2]
+  let b = ["y": 2, "x": 1]
+  assert a != b
+  assert dict::same_bindings(a, b)
+}
+
+test "updating a copy never rewrites history" {
+  let h = history(["alice": 10], [("alice", 5), ("bob", 3), ("alice", -15)])
+  assert len(h) == 4
+  assert h[0] == ["alice": 10]
+  assert h[1] == ["alice": 15]
+  assert h[2] == ["alice": 15, "bob": 3]
+  assert h[3] == ["alice": 0, "bob": 3]
+}
+
+test "array snapshots are values too" {
+  var grid = [[0, 0], [0, 0]]
+  let before = grid
+  grid[1][0] = 7
+  assert before == [[0, 0], [0, 0]]
+  assert grid == [[0, 0], [7, 0]]
+}
+
+test "a SortedDict orders by key, whatever the insertion order" {
+  let s = by_score(["ann": 3, "bo": 1, "cy": 3, "di": 2])
+  assert s.keys() == [1, 2, 3]
+  assert s[3] == ["ann", "cy"]
+  assert s.min_entry() == Some((1, ["bo"]))
+}
+
+fn main() ! Console {
+  println(show(word_counts("to be or not to be")))
+  for snap in history(["alice": 10], [("alice", 5), ("bob", 3)]) {
+    println(show(snap))
+  }
+  println(show(by_score(["ann": 3, "bo": 1, "cy": 3])))
+}

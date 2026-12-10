@@ -1,0 +1,113 @@
+// Lesson 07 · Traits and Law Zero (reference solution)
+// Unit 2 · Algebraic Structure & Laws
+//
+// Why it works: a trait names an ability (`Describe`), an `impl` gives one
+// type that ability, and `where Describe[a]` lets generic code ask for it.
+// Equality and ordering are traits too, and Ker keeps them coherent: for
+// the built-in and derived instances `a == b` exactly when `cmp(a, b)` is
+// `Equal`, even for floats and NaN. A hand-written `Ord` must keep that
+// promise itself, which is what makes it safe as a `SortedDict` key.
+// Declaring the trait method `total` makes every impl promise to
+// terminate, so `describe` may be called inside an `assert`.
+
+trait Describe[a] {
+  total fn describe(x: a) -> String
+}
+
+impl Describe[Int] {
+  fn describe(x: Int) -> String {
+    if x % 2 == 0 { "{x} (even)" } else { "{x} (odd)" }
+  }
+}
+
+struct Point { x: Float, y: Float }
+
+impl Describe[Point] {
+  fn describe(p: Point) -> String {
+    "({p.x:.1f}, {p.y:.1f})"
+  }
+}
+
+/// Generic over every type that can describe itself.
+total fn describe_all(xs: Array[a]) -> String where Describe[a] {
+  str::join(map(xs, describe), "; ")
+}
+
+/// Derived order: field by field, in declaration order.
+struct Version { major: Int, minor: Int, patch: Int }
+
+fn v(major: Int, minor: Int, patch: Int) -> Version {
+  Version { major, minor, patch }
+}
+
+/// A task with a priority. More urgent tasks sort first; equal priorities
+/// sort by name. Equality agrees with the ordering, as Law Zero requires.
+struct Task { priority: Int, name: String }
+
+impl Eq[Task] {
+  fn eq(a: Task, b: Task) -> Bool {
+    a.priority == b.priority and a.name == b.name
+  }
+}
+
+impl Ord[Task] {
+  fn cmp(a: Task, b: Task) -> Ordering {
+    match cmp(b.priority, a.priority) {
+      Equal => cmp(a.name, b.name),
+      other => other,
+    }
+  }
+}
+
+/// A queue keyed by task, so its iteration order is the work order.
+fn schedule(tasks: Array[Task]) -> Array[String] {
+  var q: SortedDict[Task, Bool] = sorted_dict::empty()
+  for t in tasks {
+    q[t] = true
+  }
+  map(q.keys(), fn(t) { t.name })
+}
+
+test "one trait, many types" {
+  assert describe(4) == "4 (even)"
+  assert describe(Point { x: 1.0, y: -2.5 }) == "(1.0, -2.5)"
+  assert describe_all([1, 2, 3]) == "1 (odd); 2 (even); 3 (odd)"
+}
+
+test "derived ordering compares fields in order" {
+  let versions = [v(1, 10, 0), v(1, 2, 3), v(0, 9, 9), v(1, 2, 0)]
+  assert sort(versions) == [v(0, 9, 9), v(1, 2, 0), v(1, 2, 3), v(1, 10, 0)]
+  assert v(2, 0, 0) > v(1, 99, 99)
+}
+
+test "a hand-written Ord drives a SortedDict" {
+  let work = [Task { priority: 1, name: "tidy" }, Task { priority: 5, name: "deploy" }, Task { priority: 5, name: "backup" }]
+  assert schedule(work) == ["backup", "deploy", "tidy"]
+  assert cmp(work[1], work[2]) == Greater
+  assert work[0] != work[1]
+}
+
+test "Law Zero: == and < agree, even for NaN" {
+  let nan = 0.0 / 0.0
+  let other = 0.0 * (1.0 / 0.0)
+  assert nan == other
+  assert cmp(nan, other) == Equal
+  assert -0.0 == 0.0
+  assert sort([3.0, nan, -1.0, 0.0]) == [-1.0, 0.0, 3.0, nan]
+  // IEEE-754's "NaN is never equal to anything" is still there, by name.
+  assert not float::ieee_eq(nan, other)
+  assert float::is_nan(nan)
+  // So a NaN key cannot be inserted twice.
+  var seen: SortedDict[Float, Int] = sorted_dict::empty()
+  seen[nan] = 1
+  seen[0.0 / 0.0] = 2
+  assert len(seen) == 1
+  assert seen[nan] == 2
+}
+
+fn main() ! Console {
+  println(describe_all([Point { x: 0.0, y: 1.0 }, Point { x: 2.5, y: 3.0 }]))
+  println(show(sort([v(1, 10, 0), v(1, 2, 3), v(0, 9, 9)])))
+  println(show(schedule([Task { priority: 1, name: "tidy" }, Task { priority: 5, name: "deploy" }])))
+  println(show(sort([3.0, 0.0 / 0.0, -1.0])))
+}

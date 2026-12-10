@@ -1,0 +1,167 @@
+// Lesson 14 · Scoped capabilities (reference solution)
+// Unit 4 · Nothing Ambient: Capabilities, Totality & Proof
+//
+// Why it works: `with_conn` is a bracket. It logs "open", runs the body
+// inside a handler whose `finally` logs "close", and `where OneShot[e]`
+// promises that nothing in the caller's effects can resume the body twice,
+// so the cleanup runs exactly once whether the body returns or a `throw`
+// unwinds through it. Nested brackets close in reverse order. A `cap effect`
+// handler is named (`as w`), and that name is the only way to reach it: it
+// cannot be returned, captured in a closure that outlives the block, or
+// confused with a second wallet.
+
+effect Log { log(msg: String) -> Unit }
+
+/// Run `body`, collecting every `log` line it performs, in order.
+fn collect(body: () -> a ! {Log | e}) -> (a, Array[String]) ! e {
+  handle body() state lines = [] {
+    return(x) => (x, lines),
+    log(msg) => {
+      lines = lines.push(msg)
+      resume()
+    }
+  }
+}
+
+struct Conn { name: String }
+
+/// Open a connection, hand it to `body`, and always close it afterwards.
+fn with_conn(name: String, body: (Conn) -> a ! {Log | e}) -> a ! {Log | e} where OneShot[e] {
+  log("open {name}")
+  handle body(Conn { name }) {
+    finally => log("close {name}"),
+  }
+}
+
+/// Two connections at once, written with `with` so it reads top to bottom.
+fn copy_rows(n: Int) -> Int ! Log {
+  with src <- with_conn("src")
+  with dst <- with_conn("dst")
+  log("copy {n} rows {src.name} -> {dst.name}")
+  n
+}
+
+/// The same copy, but the destination rejects big batches with a `throw`.
+fn copy_checked(n: Int) -> Int ! {Log, Throw[String]} {
+  with src <- with_conn("src")
+  with dst <- with_conn("dst")
+  if n > 100 { throw("{dst.name} refused {n} rows") }
+  log("copy {n} rows {src.name} -> {dst.name}")
+  n
+}
+
+cap effect Wallet { spend(cents: Int) -> Bool }
+
+/// Buy items in order while the budget lasts; return how many were bought.
+/// Only code inside this block holds `w`, so only it can spend.
+fn shopping(budget: Int, prices: Array[Int]) -> Int {
+  handle {
+    var bought = 0
+    for p in prices {
+      if w.spend(p) {
+        bought += 1
+      }
+    }
+    bought
+  } as w state left = budget {
+    spend(cents) => if cents <= left {
+      left -= cents
+      resume(true)
+    } else {
+      resume(false)
+    },
+  }
+}
+
+/// Two wallets in scope at once: each `spend` names the wallet it draws on.
+fn split_bill(mine: Int, yours: Int) -> (Int, Int) {
+  handle {
+    handle {
+      let a = if me.spend(30) { 1 } else { 0 }
+      let b = if you.spend(30) { 1 } else { 0 }
+      let c = if me.spend(30) { 1 } else { 0 }
+      (a + c, b)
+    } as you state left = yours {
+      spend(cents) => if cents <= left {
+        left -= cents
+        resume(true)
+      } else {
+        resume(false)
+      },
+    }
+  } as me state left = mine {
+    spend(cents) => if cents <= left {
+      left -= cents
+      resume(true)
+    } else {
+      resume(false)
+    },
+  }
+}
+
+test "a bracket opens, runs, and closes" {
+  let (n, lines) = collect(fn() {
+    with_conn("db", fn(c) {
+      log("query {c.name}")
+      7
+    })
+  })
+  assert n == 7
+  assert lines == ["open db", "query db", "close db"]
+}
+
+test "nested brackets close in reverse order" {
+  let (n, lines) = collect(fn() { copy_rows(5) })
+  assert n == 5
+  assert lines == ["open src", "open dst", "copy 5 rows src -> dst", "close dst", "close src"]
+}
+
+test "a throw still runs every finally, innermost first" {
+  let (r, lines) = collect(fn() { attempt(fn() { copy_checked(500) }) })
+  assert r == Err("dst refused 500 rows")
+  assert lines == ["open src", "open dst", "close dst", "close src"]
+}
+
+test "the happy path is unchanged by the check" {
+  let (r, lines) = collect(fn() { attempt(fn() { copy_checked(3) }) })
+  assert r == Ok(3)
+  assert len(lines) == 5
+}
+
+test "a wallet only pays while the budget lasts" {
+  assert shopping(10, [3, 4, 5, 2]) == 3
+  assert shopping(0, [1, 2]) == 0
+  assert shopping(100, []) == 0
+}
+
+test "two wallets stay apart" {
+  assert split_bill(60, 10) == (2, 0)
+  assert split_bill(40, 40) == (1, 1)
+}
+
+/// The same rule with a plain `var`, as a model to test the wallet against.
+fn bought_by_hand(budget: Int, prices: Array[Int]) -> Int {
+  var left = budget
+  var bought = 0
+  for p in prices {
+    if p <= left {
+      left -= p
+      bought += 1
+    }
+  }
+  bought
+}
+
+test "the wallet agrees with the plain model" (budget: Int, a: Int, b: Int, c: Int) {
+  // `%` is floored, so `x % 50` is always in 0..50, even for negative x.
+  let prices = [a % 50, b % 50, c % 50]
+  shopping(budget % 100, prices) == bought_by_hand(budget % 100, prices)
+}
+
+fn main() ! Console {
+  let (_, lines) = collect(fn() { attempt(fn() { copy_checked(500) }) })
+  for line in lines {
+    println(line)
+  }
+  println("bought {shopping(10, [3, 4, 5, 2])} of 4 items")
+}

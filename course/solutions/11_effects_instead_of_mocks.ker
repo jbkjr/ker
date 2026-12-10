@@ -1,0 +1,124 @@
+// Lesson 11 · Effects instead of mocks (reference solution)
+// Unit 3 · Algebraic Effects & Handlers
+//
+// Why it works: `remind` declares exactly what it needs from the world
+// (`Users`, `Mailer`, `Clock`) and nothing else. A test answers those
+// questions with plain handlers: a `Dict` for the user table, a frozen
+// clock, and an outbox that records mail instead of sending it. The same
+// `remind` runs unchanged under `console_mailer` in `main`. Nothing was
+// patched, and a test cannot reach the real clock by accident, because
+// tests in Ker must handle every host effect they use.
+
+struct User { id: Int, email: String, renews_on: Int }
+
+effect Users { find(id: Int) -> Option[User] }
+
+effect Mailer { send(to: String, subject: String) -> Unit }
+
+/// Milliseconds in a day.
+fn day_ms() -> Int {
+  86400000
+}
+
+/// Email every listed user whose subscription renews within `days` days
+/// from today; return how many were sent.
+fn remind(ids: Array[Int], days: Int) -> Int ! {Users, Mailer, Clock} {
+  let today = floor_div(now_ms(), day_ms())
+  var sent = 0
+  for id in ids {
+    match find(id) {
+      Some(u) => {
+        let left = u.renews_on - today
+        if left >= 0 and left <= days {
+          send(u.email, "your plan renews in {left} day(s)")
+          sent += 1
+        }
+      }
+      None => {}
+    }
+  }
+  sent
+}
+
+/// Answer `find` from an in-memory table.
+fn table(db: Dict[Int, User], body: () -> a ! {Users | e}) -> a ! e {
+  handle body() {
+    find(id) => resume(db.get(id)),
+  }
+}
+
+/// Record every message instead of sending it.
+fn outbox(body: () -> a ! {Mailer | e}) -> (a, Array[String]) ! e {
+  handle body() state sent = [] {
+    return(x) => (x, sent),
+    send(to, subject) => {
+      sent = sent.push("{to}: {subject}")
+      resume()
+    }
+  }
+}
+
+/// Answer every clock question with the same instant.
+fn frozen_clock(at_ms: Int, body: () -> a ! {Clock | e}) -> a ! e {
+  handle body() {
+    now_ms() => resume(at_ms),
+  }
+}
+
+/// The production mailer for this demo: print the message.
+fn console_mailer(body: () -> a ! {Mailer | e}) -> a ! {Console | e} {
+  handle body() {
+    send(to, subject) => {
+      println("to {to}: {subject}")
+      resume()
+    }
+  }
+}
+
+fn users() -> Dict[Int, User] {
+  let ada = User { id: 1, email: "ada@example.org", renews_on: 20003 }
+  let bo = User { id: 2, email: "bo@example.org", renews_on: 20030 }
+  let cy = User { id: 3, email: "cy@example.org", renews_on: 19990 }
+  [1: ada, 2: bo, 3: cy]
+}
+
+/// The whole test harness: a fixed day, a fixed user table and an outbox.
+fn simulate(
+  day: Int,
+  db: Dict[Int, User],
+  body: () -> a ! {Users, Mailer, Clock},
+) -> (a, Array[String]) {
+  with frozen_clock(day * day_ms())
+  with table(db)
+  with outbox()
+  body()
+}
+
+test "reminders go to the users who renew soon" {
+  let (n, mail) = simulate(20000, users(), fn() { remind([1, 2, 3, 4], 7) })
+  assert n == 1
+  assert mail == ["ada@example.org: your plan renews in 3 day(s)"]
+}
+
+test "a wider window, a later day" {
+  let (n, mail) = simulate(20025, users(), fn() { remind([2, 1], 7) })
+  assert n == 1
+  assert mail == ["bo@example.org: your plan renews in 5 day(s)"]
+  let (all, _) = simulate(19990, users(), fn() { remind([1, 2, 3], 40) })
+  assert all == 3
+}
+
+test "no users, no mail" {
+  let (n, mail) = simulate(0, [:], fn() { remind([1, 2], 30) })
+  assert n == 0 and mail == []
+}
+
+fn main() ! Console {
+  // In production `Clock` would come from the host and `Users` from a
+  // database; this demo pins both so its output never changes.
+  with frozen_clock(20000 * day_ms())
+  with table(users())
+  with console_mailer()
+  let n = remind([1, 2, 3], 7)
+  println("{n} reminder(s) sent")
+}

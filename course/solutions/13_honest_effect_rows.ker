@@ -1,0 +1,87 @@
+// Lesson 13 · Honest effect rows (reference solution)
+// Unit 4 · Nothing Ambient: Capabilities, Totality & Proof
+//
+// Why it works: every function says, after `!`, which effects it may
+// perform. `greeting`, `hour_of` and `summarise` say nothing, so they are
+// pure: they can be tested with plain values and property tests, cached,
+// run in parallel and reasoned about like maths. `greet_now` admits it
+// reads the clock and `roll` admits it uses randomness. The effects live in
+// a thin shell at the edge, and `ker audit` can list every one of them.
+
+/// Pure: the greeting for an hour of the day (0 to 23).
+fn greeting(hour: Int) -> String {
+  if hour < 12 {
+    "good morning"
+  } else if hour < 18 {
+    "good afternoon"
+  } else {
+    "good evening"
+  }
+}
+
+/// Pure: the hour of the day (UTC) of a time in milliseconds.
+fn hour_of(ms: Int) -> Int {
+  floor_div(ms, 3600000) % 24
+}
+
+/// Shell: the same greeting, for whenever "now" is.
+fn greet_now(name: String) -> String ! Clock {
+  "{greeting(hour_of(now_ms()))}, {name}"
+}
+
+/// Shell: `n` rolls of a die.
+fn roll(n: Int) -> Array[Int] ! Rand {
+  range(0, n).map(fn(_) { rand_int(1, 6) })
+}
+
+/// Pure: a one-line summary of some rolls.
+fn summarise(rolls: Array[Int]) -> String {
+  let sixes = len(rolls.filter(fn(r) { r == 6 }))
+  "{len(rolls)} rolls, total {sum(rolls)}, {sixes} six(es)"
+}
+
+/// The program's shell: ask the world, then hand plain values to the core.
+fn report(name: String) ! {Console, Clock, Rand} {
+  println(greet_now(name))
+  println(summarise(roll(10)))
+}
+
+/// Answer every clock question with the same instant.
+fn frozen_clock(at_ms: Int, body: () -> a ! {Clock | e}) -> a ! e {
+  handle body() {
+    now_ms() => resume(at_ms),
+  }
+}
+
+test "the pure core needs no world at all" {
+  assert greeting(9) == "good morning"
+  assert greeting(15) == "good afternoon"
+  assert greeting(21) == "good evening"
+  assert hour_of(0) == 0
+  assert hour_of(13 * 3600000 + 59) == 13
+  assert hour_of(-1) == 23
+  assert summarise([6, 1, 6]) == "3 rolls, total 13, 2 six(es)"
+}
+
+test "every instant has an hour, even before 1970" (ms: Int) {
+  let h = hour_of(ms)
+  h >= 0 and h < 24
+}
+
+test "the shell is tested by answering its questions" {
+  let g = frozen_clock(20 * 3600000, fn() { greet_now("ada") })
+  assert g == "good evening, ada"
+  let rolls = seeded(1, fn() { roll(50) })
+  assert len(rolls) == 50
+  assert all(rolls, fn(r) { r >= 1 and r <= 6 })
+  assert seeded(1, fn() { roll(50) }) == rolls
+}
+
+fn main() ! Console {
+  // A real program would declare `! {Console, Clock, Rand}` and call
+  // `report` directly. Pinning the clock and the seed keeps this demo's
+  // output the same on every run.
+  with frozen_clock(9 * 3600000)
+  with seeded(42)
+  report("ada")
+}

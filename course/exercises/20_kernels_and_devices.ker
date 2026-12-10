@@ -1,0 +1,205 @@
+// 20 · Kernels and devices
+// Unit 6 · Tensors, Gradients & Devices
+//
+// THE SHIFT
+//   In PyTorch any line, in your code or a library's, can move a tensor to
+//   the GPU with `x.to("cuda")`. Mixing devices is a run-time error
+//   ("Expected all tensors to be on the same device"), and GPU memory is
+//   freed when the garbage collector and the caching allocator get to it.
+//   JAX compiles with `jax.jit` and can donate an input's buffer to an
+//   output, but reading a donated array afterwards fails at run time.
+//
+//   In Ker a device is a capability, opened for a scope:
+//     with dev <- device::open("reference")
+//   The session ends with the block, however the block ends, and releases
+//   everything still on the device. Opening one performs the `DeviceOpen`
+//   effect, so a signature says whether a function touches an accelerator,
+//   and a dependency may open only the devices `ker.caps` grants it. Inside
+//   the session:
+//     device::compile(dev, k)     compiles the `@kernel` k for the device
+//     device::to_device(dev, t)   uploads t; its type names the session,
+//                                 so it cannot leave the block
+//     device::to_host(dev, t)     downloads a result
+//     device::donate(t)           lets the next kernel reuse t's buffer
+//   Donation is checked when the program is compiled: using `t` after
+//   donating it is DEVICE DONATE NOT LAST USE. A failed device operation
+//   throws `DeviceError`, an effect you handle like any other (Lesson 05).
+//
+//   A `@kernel` is a pure `total fn` with static shapes. The compiler
+//   exports it as a StableHLO program, the format XLA and IREE compile. It
+//   may call `ad::grad`, so a whole training step (loss, gradient, update)
+//   becomes one device program. StableHLO has no fixed-order sum, so a
+//   kernel, and everything it calls, adds with `reduce_sum`, never a strict
+//   sum. A kernel is still an ordinary function, and runs on the host too.
+//
+//   "reference" is the device built into Ker: an exact CPU oracle that
+//   needs no plugin and no pin, so this lesson runs anywhere. On an Apple
+//   Silicon Mac the same code runs on the GPU through the Metal plugin.
+//   Build it with `python3 plugins/build_plugins.py`, copy this file into a
+//   directory of its own, and pin the plugin by digest in a `ker.caps`
+//   beside it (`shasum -a 256` gives both digests):
+//     [device.metal]
+//     plugin = "/path/to/plugins/build/libker_metal.dylib"
+//     digest = "sha256:<digest of the .dylib>"
+//     manifest = "/path/to/plugins/ker_metal/ker_metal.accel.toml"
+//     manifest_digest = "sha256:<digest of the manifest>"
+//     abi = 1
+//     target = "metal:0"
+//   Then change "reference" to "metal" in the three `device::open` calls.
+//   Nothing else changes. Metal takes `F32`, which is why this lesson
+//   computes in `F32`, and its arithmetic is fast rather than exact, so
+//   there the device and the host agree to a tolerance, not bit for bit.
+//   `ker audit` lists the pinned device and every kernel.
+//
+// YOUR TASK
+//   1. Read KERNEL STRICT SUM: `loss` was written with Lesson 18's strict
+//      sum, and the kernel `sgd_step` calls it. Make it a kernel-friendly
+//      sum.
+//   2. Fill `?todo` in `train_on_device`: one compiled step, donating the
+//      weights it replaces.
+//   3. Read DEVICE DONATE NOT LAST USE in `forecast`, and donate `w` only
+//      where it is used for the last time.
+//   Run:
+//     python3 course/check.py --lesson 20
+//   Afterwards, compare the counters: device_donations counts buffers that
+//   were reused in place.
+//     ker run --native-only --stats course/exercises/20_kernels_and_devices.ker
+//
+// HINT 1: In `loss`, `tensor::sum_strict(r * r)` becomes
+//   `tensor::reduce_sum(r * r)`.
+// HINT 2: The loop body is `w = step(device::donate(w))`. The old weights
+//   go into the kernel and the new ones come back under the same name, so
+//   the donation is the old value's last use. Plain `w = step(w)` also
+//   compiles, and `ker check --perf` reports it as DEVICE NO DONATE.
+// HINT 3: `forecast` reads `w` in both calls, so the first call passes
+//   plain `w` and the second passes `device::donate(w)`. Donation is an
+//   optimisation, never a requirement: passing `w` plainly to both also
+//   compiles.
+
+/// Four points `(x1, x2)`.
+total fn inputs() -> Tensor[F32, (Fin[4], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, -1.0]))
+}
+
+/// Their targets, which `3 x1 - x2` fits exactly.
+total fn targets() -> Tensor[F32, (Fin[4], Fin[1])] {
+  tensor::cast_f32(tensor::from_array([3.0, -1.0, 2.0, 7.0]))
+}
+
+/// Mean squared error of the linear model `inputs() @ w`.
+total fn loss(w: Tensor[F32, (Fin[2], Fin[1])]) -> F32 {
+  let r = inputs() @ w - targets()
+  tensor::sum_strict(r * r) / 4.0
+}
+
+/// One step of gradient descent, compiled whole for the device: the loss,
+/// its gradient and the update.
+@kernel
+total fn sgd_step(w: Tensor[F32, (Fin[2], Fin[1])]) -> Tensor[F32, (Fin[2], Fin[1])] {
+  let lr: F32 = 0.1
+  w - tensor::scale(lr, ad::grad(loss)(w))
+}
+
+/// The model's predictions for three new points.
+@kernel
+total fn predict(
+  w: Tensor[F32, (Fin[2], Fin[1])],
+  x: Tensor[F32, (Fin[3], Fin[2])],
+) -> Tensor[F32, (Fin[3], Fin[1])] {
+  x @ w
+}
+
+/// The device's own description of itself.
+fn describe() -> String ! {DeviceOpen, Throw[DeviceError]} {
+  with dev <- device::open("reference")
+  device::info(dev)
+}
+
+/// Train on the device: upload once, run `steps` compiled steps, download
+/// once.
+fn train_on_device(
+  steps: Int,
+) -> Tensor[F32, (Fin[2], Fin[1])] ! {DeviceOpen, Throw[DeviceError]} {
+  let w0: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  with dev <- device::open("reference")
+  let step = device::compile(dev, sgd_step)
+  var w = device::to_device(dev, w0)
+  for _ in range(0, steps) {
+    w = ?todo
+  }
+  device::to_host(dev, w)
+}
+
+/// Predictions for two batches with the same weights.
+fn forecast(
+  w_host: Tensor[F32, (Fin[2], Fin[1])],
+  a_host: Tensor[F32, (Fin[3], Fin[2])],
+  b_host: Tensor[F32, (Fin[3], Fin[2])],
+) -> (Tensor[F32, (Fin[3], Fin[1])], Tensor[F32, (Fin[3], Fin[1])]) ! {DeviceOpen, Throw[DeviceError]} {
+  with dev <- device::open("reference")
+  let run = device::compile(dev, predict)
+  let w = device::to_device(dev, w_host)
+  let ya = run(device::donate(w), device::to_device(dev, a_host))
+  let yb = run(w, device::to_device(dev, b_host))
+  (device::to_host(dev, ya), device::to_host(dev, yb))
+}
+
+/// The same training on the host. A kernel is an ordinary `total fn`, so it
+/// runs here too.
+fn train_on_host(steps: Int) -> Tensor[F32, (Fin[2], Fin[1])] {
+  var w: Tensor[F32, (Fin[2], Fin[1])] = tensor::zeros()
+  for _ in range(0, steps) {
+    w = sgd_step(w)
+  }
+  w
+}
+
+/// `train_on_device`, with a device error turned into `None`.
+fn trained(steps: Int) -> Option[Tensor[F32, (Fin[2], Fin[1])]] ! DeviceOpen {
+  handle { Some(train_on_device(steps)) } {
+    throw(e) => None,
+  }
+}
+
+total fn batch_a() -> Tensor[F32, (Fin[3], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([1.0, 1.0, 0.0, 2.0, 3.0, 0.0]))
+}
+
+total fn batch_b() -> Tensor[F32, (Fin[3], Fin[2])] {
+  tensor::cast_f32(tensor::from_array([2.0, 2.0, 1.0, 0.0, 0.0, 1.0]))
+}
+
+test "the device computes what the host computes" {
+  let on_device = trained(50)
+  let on_host = train_on_host(50)
+  assert on_device == Some(on_host)
+}
+
+test "training recovers the line" {
+  let w = train_on_host(100)
+  let truth: Tensor[F32, (Fin[2], Fin[1])] = tensor::cast_f32(tensor::from_array([3.0, -1.0]))
+  let err = tensor::reduce_sum(tensor::abs(w - truth))
+  assert err < 0.001
+}
+
+test "both batches are forecast with the same weights" {
+  let w: Tensor[F32, (Fin[2], Fin[1])] = tensor::cast_f32(tensor::from_array([3.0, -1.0]))
+  let r = handle { Some(forecast(w, batch_a(), batch_b())) } {
+    throw(e) => None,
+  }
+  assert r == Some((predict(w, batch_a()), predict(w, batch_b())))
+}
+
+fn main() ! {Console, DeviceOpen} {
+  handle {
+    println("device: {describe()}")
+    let w = train_on_device(100)
+    println("w = {show(w)}")
+    println("same as on the host: {show(w == train_on_host(100))}")
+    let (ya, yb) = forecast(w, batch_a(), batch_b())
+    println("batch a: {show(ya)}")
+    println("batch b: {show(yb)}")
+  } {
+    throw(e) => println("device error: {show(e)}"),
+  }
+}

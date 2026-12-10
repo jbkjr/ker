@@ -1,0 +1,133 @@
+// 12 · Multi-shot effects and probability
+// Unit 3 · Algebraic Effects & Handlers (one primitive for everything)
+//
+// THE SHIFT
+//   A probabilistic model is usually tangled up with how you compute with
+//   it: one script for exact enumeration, another for Monte Carlo, a third
+//   for a library like PyMC. With handlers, the model only says WHAT is
+//   uncertain: `pick(6)` is "some number from 0 to 5", and `reject()` is
+//   "this world is impossible, given what we observed".
+//
+//   An operation declared `multi` may be resumed MORE than once. Calling
+//   `resume(i)` runs the rest of the model as if `pick` had answered `i`,
+//   and hands back how that future turned out, so a handler can try every
+//   answer and combine the futures. That turns the program into a tree of
+//   possible worlds, and the handler is a fold over the tree: weight each
+//   branch by 1/n and add, and you have exact Bayesian inference.
+//
+//   Answer each `pick` once, at random, and the same model becomes a
+//   sampler. Inference is no longer something you write into the model;
+//   it is a handler you choose. (`rand_int` comes from the `Rand` effect,
+//   which `seeded(42, ...)` answers deterministically.)
+//
+// YOUR TASK
+//   1. Write the observation in `six_given_high`.
+//   2. Finish the `pick` clause of `enumerate` (resume once per answer).
+//   3. Finish the `pick` clause of `sample` (resume once, at random). Run:
+//     python3 course/check.py --lesson 12
+//
+// HINT 1: Conditioning is `if a + b < 10 { reject() }`. Every run that
+//   rejects is a world ruled out by the evidence.
+// HINT 2: In `enumerate`, `let (h, m) = resume(i)` gives the probability
+//   of "true" and of "accepted" in the world where `pick` answered `i`;
+//   add them up over `range(0, n)`, then divide both sums by `to_float(n)`.
+// HINT 3: In `sample`, `rand_int(lo, hi)` includes both ends, so the
+//   answer is `resume(rand_int(0, n - 1))`.
+
+effect Dist {
+  multi pick(n: Int) -> Int
+  reject() -> Never
+}
+
+/// A fair die.
+fn die() -> Int ! Dist {
+  pick(6) + 1
+}
+
+/// Two dice are rolled and we learn their sum is at least 10. Is either a
+/// six?
+fn six_given_high() -> Bool ! Dist {
+  let a = die()
+  let b = die()
+  ?todo
+  a == 6 or b == 6
+}
+
+/// The chance a fair coin flipped three times shows exactly two heads.
+fn two_heads() -> Bool ! Dist {
+  let heads = pick(2) + pick(2) + pick(2)
+  heads == 2
+}
+
+/// Exact inference: `(probability of true, probability of not rejecting)`.
+fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
+  handle body() {
+    return(q) => (if q { 1.0 } else { 0.0 }, 1.0),
+    pick(n) => {
+      var hit = 0.0
+      var mass = 0.0
+      for i in range(0, n) {
+        let (h, m): (Float, Float) = ?todo
+        hit += h
+        mass += m
+      }
+      ?todo
+    }
+    reject() => (0.0, 0.0),
+  }
+}
+
+/// P(body is true | body does not reject), exactly.
+fn exact(body: () -> Bool ! {Dist | e}) -> Float ! e {
+  let (hit, mass) = enumerate(body)
+  hit / mass
+}
+
+/// One random run: `Some(answer)`, or `None` when it rejects.
+fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} {
+  handle body() {
+    return(q) => Some(q),
+    pick(n) => resume(?todo),
+    reject() => None,
+  }
+}
+
+/// Rejection sampling: the share of accepted runs that come out true.
+fn estimate(runs: Int, body: () -> Bool ! {Dist, Rand | e}) -> Float ! {Rand | e} {
+  var hits = 0
+  var kept = 0
+  for _ in range(0, runs) {
+    match sample(body) {
+      Some(true) => {
+        hits += 1
+        kept += 1
+      }
+      Some(false) => {
+        kept += 1
+      }
+      None => {}
+    }
+  }
+  to_float(hits) / to_float(kept)
+}
+
+test "exact enumeration walks every branch" {
+  assert approx(exact(two_heads), 0.375, 1e-12)
+  assert approx(exact(six_given_high), 5.0 / 6.0, 1e-12)
+  let (_, accepted) = enumerate(six_given_high)
+  assert approx(accepted, 6.0 / 36.0, 1e-12)
+}
+
+test "sampling the same model agrees, within noise" {
+  let p = seeded(42, fn() { estimate(20000, six_given_high) })
+  assert approx(p, 5.0 / 6.0, 0.02)
+  let q = seeded(7, fn() { estimate(20000, two_heads) })
+  assert approx(q, 0.375, 0.02)
+}
+
+fn main() ! Console {
+  let p = exact(six_given_high)
+  let mc = seeded(42, fn() { estimate(20000, six_given_high) })
+  println("P(a six | sum >= 10): exact {p:.4f}, sampled {mc:.2f}")
+  println("P(two heads in three flips): exact {exact(two_heads):.4f}")
+}

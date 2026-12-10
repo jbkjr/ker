@@ -1,0 +1,107 @@
+// Lesson 12 · Multi-shot effects and probability (reference solution)
+// Unit 3 · Algebraic Effects & Handlers
+//
+// Why it works: `model` only says WHAT is random (`pick`) and what must be
+// true (`reject` otherwise). A `multi` operation may be resumed many times,
+// so `exact` answers each `pick(n)` with every possible value in turn,
+// weights each future by 1/n and adds them up: exact enumeration of the
+// whole tree of outcomes. `sample` answers each `pick` once, at random,
+// which is Monte Carlo. The model is written once; inference is a handler.
+
+effect Dist {
+  multi pick(n: Int) -> Int
+  reject() -> Never
+}
+
+/// A fair die.
+fn die() -> Int ! Dist {
+  pick(6) + 1
+}
+
+/// Two dice are rolled and we learn their sum is at least 10. Is either a
+/// six?
+fn six_given_high() -> Bool ! Dist {
+  let a = die()
+  let b = die()
+  if a + b < 10 { reject() }
+  a == 6 or b == 6
+}
+
+/// The chance a fair coin flipped three times shows exactly two heads.
+fn two_heads() -> Bool ! Dist {
+  let heads = pick(2) + pick(2) + pick(2)
+  heads == 2
+}
+
+/// Exact inference: `(probability of true, probability of not rejecting)`.
+fn enumerate(body: () -> Bool ! {Dist | e}) -> (Float, Float) ! e {
+  handle body() {
+    return(q) => (if q { 1.0 } else { 0.0 }, 1.0),
+    pick(n) => {
+      var hit = 0.0
+      var mass = 0.0
+      for i in range(0, n) {
+        let (h, m) = resume(i)
+        hit += h
+        mass += m
+      }
+      (hit / to_float(n), mass / to_float(n))
+    }
+    reject() => (0.0, 0.0),
+  }
+}
+
+/// P(body is true | body does not reject), exactly.
+fn exact(body: () -> Bool ! {Dist | e}) -> Float ! e {
+  let (hit, mass) = enumerate(body)
+  hit / mass
+}
+
+/// One random run: `Some(answer)`, or `None` when it rejects.
+fn sample(body: () -> Bool ! {Dist, Rand | e}) -> Option[Bool] ! {Rand | e} {
+  handle body() {
+    return(q) => Some(q),
+    pick(n) => resume(rand_int(0, n - 1)),
+    reject() => None,
+  }
+}
+
+/// Rejection sampling: the share of accepted runs that come out true.
+fn estimate(runs: Int, body: () -> Bool ! {Dist, Rand | e}) -> Float ! {Rand | e} {
+  var hits = 0
+  var kept = 0
+  for _ in range(0, runs) {
+    match sample(body) {
+      Some(true) => {
+        hits += 1
+        kept += 1
+      }
+      Some(false) => {
+        kept += 1
+      }
+      None => {}
+    }
+  }
+  to_float(hits) / to_float(kept)
+}
+
+test "exact enumeration walks every branch" {
+  assert approx(exact(two_heads), 0.375, 1e-12)
+  assert approx(exact(six_given_high), 5.0 / 6.0, 1e-12)
+  let (_, accepted) = enumerate(six_given_high)
+  assert approx(accepted, 6.0 / 36.0, 1e-12)
+}
+
+test "sampling the same model agrees, within noise" {
+  let p = seeded(42, fn() { estimate(20000, six_given_high) })
+  assert approx(p, 5.0 / 6.0, 0.02)
+  let q = seeded(7, fn() { estimate(20000, two_heads) })
+  assert approx(q, 0.375, 0.02)
+}
+
+fn main() ! Console {
+  let p = exact(six_given_high)
+  let mc = seeded(42, fn() { estimate(20000, six_given_high) })
+  println("P(a six | sum >= 10): exact {p:.4f}, sampled {mc:.2f}")
+  println("P(two heads in three flips): exact {exact(two_heads):.4f}")
+}

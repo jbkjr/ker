@@ -1,0 +1,135 @@
+// 07 · Traits and Law Zero
+// Unit 2 · Algebraic Structure & Laws
+//
+// THE SHIFT
+//   Python's duck typing says "if it has a `describe` method, call it" and
+//   finds out at run time. A Ker trait says the same thing in the type:
+//   `trait Describe[a]` names an ability, `impl Describe[Point]` grants it
+//   to one type, and `fn f(xs: Array[a]) where Describe[a]` accepts any type
+//   that has it. Forgetting an impl is a compile error, not an
+//   AttributeError in production.
+//
+//   Equality and ordering are traits as well (`Eq`, `Ord`), and Ker holds
+//   them to Law Zero: `a == b` exactly when `cmp(a, b) == Equal`. That
+//   sounds obvious until you meet IEEE floats, where `NaN != NaN` and every
+//   comparison with NaN is false, so sorting a list with a NaN in it gives
+//   an order that depends on where the NaN started, and a NaN key can go
+//   into a hash map many times. Ker's `==` and `<` on floats use one total
+//   order instead (NaN equals NaN and sorts last; -0.0 == 0.0), and IEEE's
+//   comparisons are still there by name (`float::ieee_eq`). Sorting,
+//   deduplication and ordered maps then just work. A hand-written `Ord`
+//   must keep the same promise, so a `SortedDict` keyed by it stays sound.
+//
+// YOUR TASK
+//   Fill the `?todo` holes, then fill `?sorted` and `?count` with your
+//   predictions of what Law Zero gives. Run:
+//     python3 course/check.py --lesson 07
+//
+// HINT 1: `describe` for a point formats each field with one decimal:
+//   "({p.x:.1f}, {p.y:.1f})". `describe_all` maps `describe` over `xs` and
+//   joins with `str::join(parts, "; ")`.
+// HINT 2: For tasks, compare priorities in REVERSE (`cmp(b.priority,
+//   a.priority)`) so urgent ones come first; when that is `Equal`, fall back
+//   to `cmp(a.name, b.name)`. Any other result is the answer.
+// HINT 3: NaN sorts after every number, and all NaNs are one key in a
+//   `SortedDict`, so the second insert replaces the first.
+
+trait Describe[a] {
+  total fn describe(x: a) -> String
+}
+
+impl Describe[Int] {
+  fn describe(x: Int) -> String {
+    if x % 2 == 0 { "{x} (even)" } else { "{x} (odd)" }
+  }
+}
+
+struct Point { x: Float, y: Float }
+
+impl Describe[Point] {
+  fn describe(p: Point) -> String {
+    ?todo
+  }
+}
+
+/// Generic over every type that can describe itself.
+total fn describe_all(xs: Array[a]) -> String where Describe[a] {
+  ?todo
+}
+
+/// Derived order: field by field, in declaration order.
+struct Version { major: Int, minor: Int, patch: Int }
+
+fn v(major: Int, minor: Int, patch: Int) -> Version {
+  Version { major, minor, patch }
+}
+
+/// A task with a priority. More urgent tasks sort first; equal priorities
+/// sort by name. Equality agrees with the ordering, as Law Zero requires.
+struct Task { priority: Int, name: String }
+
+impl Eq[Task] {
+  fn eq(a: Task, b: Task) -> Bool {
+    a.priority == b.priority and a.name == b.name
+  }
+}
+
+impl Ord[Task] {
+  fn cmp(a: Task, b: Task) -> Ordering {
+    ?todo
+  }
+}
+
+/// A queue keyed by task, so its iteration order is the work order.
+fn schedule(tasks: Array[Task]) -> Array[String] {
+  var q: SortedDict[Task, Bool] = sorted_dict::empty()
+  for t in tasks {
+    q[t] = true
+  }
+  map(q.keys(), fn(t) { t.name })
+}
+
+test "one trait, many types" {
+  assert describe(4) == "4 (even)"
+  assert describe(Point { x: 1.0, y: -2.5 }) == "(1.0, -2.5)"
+  assert describe_all([1, 2, 3]) == "1 (odd); 2 (even); 3 (odd)"
+}
+
+test "derived ordering compares fields in order" {
+  let versions = [v(1, 10, 0), v(1, 2, 3), v(0, 9, 9), v(1, 2, 0)]
+  assert sort(versions) == [v(0, 9, 9), v(1, 2, 0), v(1, 2, 3), v(1, 10, 0)]
+  assert v(2, 0, 0) > v(1, 99, 99)
+}
+
+test "a hand-written Ord drives a SortedDict" {
+  let work = [Task { priority: 1, name: "tidy" }, Task { priority: 5, name: "deploy" }, Task { priority: 5, name: "backup" }]
+  assert schedule(work) == ["backup", "deploy", "tidy"]
+  assert cmp(work[1], work[2]) == Greater
+  assert work[0] != work[1]
+}
+
+test "Law Zero: == and < agree, even for NaN" {
+  let nan = 0.0 / 0.0
+  let other = 0.0 * (1.0 / 0.0)
+  assert nan == other
+  assert cmp(nan, other) == Equal
+  assert -0.0 == 0.0
+  // Predict the sorted order.
+  assert sort([3.0, nan, -1.0, 0.0]) == ?sorted
+  // IEEE-754's "NaN is never equal to anything" is still there, by name.
+  assert not float::ieee_eq(nan, other)
+  assert float::is_nan(nan)
+  // Predict how many keys survive two NaN inserts.
+  var seen: SortedDict[Float, Int] = sorted_dict::empty()
+  seen[nan] = 1
+  seen[0.0 / 0.0] = 2
+  assert len(seen) == ?count
+  assert seen[nan] == 2
+}
+
+fn main() ! Console {
+  println(describe_all([Point { x: 0.0, y: 1.0 }, Point { x: 2.5, y: 3.0 }]))
+  println(show(sort([v(1, 10, 0), v(1, 2, 3), v(0, 9, 9)])))
+  println(show(schedule([Task { priority: 1, name: "tidy" }, Task { priority: 5, name: "deploy" }])))
+  println(show(sort([3.0, 0.0 / 0.0, -1.0])))
+}

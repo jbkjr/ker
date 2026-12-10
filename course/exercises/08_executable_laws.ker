@@ -1,0 +1,144 @@
+// 08 · Executable laws
+// Unit 2 · Algebraic Structure & Laws
+//
+// THE SHIFT
+//   A mathematician does not say "this function combines things"; they say
+//   "this operation is associative and has an identity", because those two
+//   laws are what make it safe to regroup the work. If `combine` is
+//   associative, you can sum a list in any chunking: per core, per machine,
+//   per day of logs, and the answer cannot change. That structure is called
+//   a monoid, and it is the reason MapReduce, parallel prefix sums and
+//   streaming statistics work at all.
+//
+//   In Ker the laws are not comments. A `law` inside a trait is executable:
+//   `ker test` generates hundreds of inputs for every `impl`, checks each
+//   law, and shrinks any failure to a small counterexample. You state the
+//   algebra once; the tooling holds every implementation to it.
+//
+//   The classic trap: the mean of the chunk means is not the mean. Keep
+//   what combines (a total and a count) and divide only at the end.
+//
+// YOUR TASK
+//   1. Fill the two `?todo` holes so `Tally` is a lawful monoid.
+//   2. Run the tests. `Monoid[Best]` has a bug that no single example in
+//      the tests below would catch, but the generated law checks do. Read
+//      the counterexample and fix `Best`'s `combine`.
+//     python3 course/check.py --lesson 08
+//
+// HINT 1: The identity tally has seen nothing: `Tally { total: 0, count: 0 }`.
+//   Combining two tallies adds both fields.
+// HINT 2: The failing law is an identity law. `combine(empty(), x)` must be
+//   `x`, but when one side is `None` the buggy `combine` throws the other
+//   side's value away.
+// HINT 3: Replace the catch-all arm with two arms: `(None, _) => y` and
+//   `(_, None) => x`. `None` then works as the identity that `max` lacks.
+
+trait Monoid[a] {
+  total fn empty() -> a
+  total fn combine(x: a, y: a) -> a
+
+  law left_identity(x: a) { combine(empty(), x) == x }
+  law right_identity(x: a) { combine(x, empty()) == x }
+  law associative(x: a, y: a, z: a) { combine(combine(x, y), z) == combine(x, combine(y, z)) }
+}
+
+impl Monoid[Int] {
+  fn empty() -> Int = 0
+
+  fn combine(x: Int, y: Int) -> Int = x + y
+}
+
+impl Monoid[String] {
+  fn empty() -> String = ""
+
+  fn combine(x: String, y: String) -> String = x ++ y
+}
+
+/// Everything you need to compute a mean, in a form that combines.
+struct Tally { total: Int, count: Int }
+
+impl Monoid[Tally] {
+  fn empty() -> Tally = ?todo
+
+  fn combine(x: Tally, y: Tally) -> Tally {
+    ?todo
+  }
+}
+
+/// The largest value seen, if any. `None` means "nothing seen yet", and it
+/// is exactly the identity `max` lacks on its own: adding `None` to any
+/// associative operation makes it a monoid.
+struct Best { value: Option[Int] }
+
+impl Monoid[Best] {
+  fn empty() -> Best = Best { value: None }
+
+  fn combine(x: Best, y: Best) -> Best {
+    match (x.value, y.value) {
+      (Some(a), Some(b)) => Best { value: Some(max(a, b)) },
+      _ => Best { value: None },
+    }
+  }
+}
+
+/// Combine everything, left to right.
+total fn concat_all(xs: Array[a]) -> a where Monoid[a] {
+  fold(xs, empty(), combine)
+}
+
+/// Combine in chunks of `size`, then combine the chunk results: the shape a
+/// parallel or distributed reduction takes.
+fn fold_chunks(xs: Array[a], size: Int) -> a where Monoid[a] {
+  var partials = []
+  var chunk = empty()
+  var n = 0
+  for x in xs {
+    chunk = combine(chunk, x)
+    n += 1
+    if n == size {
+      partials = partials.push(chunk)
+      chunk = empty()
+      n = 0
+    }
+  }
+  concat_all(partials.push(chunk))
+}
+
+fn tally(x: Int) -> Tally {
+  Tally { total: x, count: 1 }
+}
+
+fn best(x: Int) -> Best {
+  Best { value: Some(x) }
+}
+
+/// The mean of a tally, if it has seen anything.
+fn mean(t: Tally) -> Option[Float] {
+  if t.count == 0 { None } else { Some(to_float(t.total) / to_float(t.count)) }
+}
+
+test "concat_all works for every lawful monoid" {
+  assert concat_all([1, 2, 3, 4]) == 10
+  assert concat_all(["ab", "c", "", "de"]) == "abcde"
+  assert concat_all(map([2, 4, 9], tally)) == Tally { total: 15, count: 3 }
+  let none: Array[Tally] = []
+  assert mean(concat_all(none)) == None
+}
+
+test "the mean of chunk means is wrong; the tally of tallies is right" {
+  let xs = [1, 2, 3, 4, 100]
+  let t = fold_chunks(map(xs, tally), 2)
+  assert mean(t) == Some(22.0)
+  // Averaging the averages of [1, 2], [3, 4] and [100] would give 35.0.
+}
+
+fn main() ! Console {
+  let xs = [1, 2, 3, 4, 100]
+  let t = fold_chunks(map(xs, tally), 2)
+  println("total {t.total} over {t.count} values")
+  match mean(t) {
+    Some(m) => println("mean {m:.1f}"),
+    None => println("no data"),
+  }
+  println("best of {xs}: {show(fold_chunks(map(xs, best), 2).value)}")
+}
