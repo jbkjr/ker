@@ -1,0 +1,12 @@
+# Ker v1.1 Accelerator Plugin Manifest: Apple Silicon Metal / MPSGraph
+name = "metal"
+abi_major = 1
+abi_minor = 0
+target = "metal:0"
+caps = "ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32"
+dtypes = ["F32", "F16", "BF16", "I64", "I32", "Bool"]
+numerics = "fast-v1"
+acc_f16 = "f32"
+acc_bf16 = "f32"
+deterministic_cpu = false
+dlpack_device = "kDLMetal"

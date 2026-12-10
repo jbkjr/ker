@@ -78,6 +78,10 @@ struct KtCtx {
      * and the host has not dropped yet, with a count each (kt_handle_issue).
      * A heap handle needs no entry: its live slab block is its record. */
     struct KtImmHandle *imm_handles; size_t imm_handles_len, imm_handles_cap;
+    /* v1.1 (appended): optional device runtime hook registered ONLY when rt_device.o is linked.
+     * Keeps libkerrt.a 100% free of dlopen or GPU symbols! */
+    void *device_state;
+    void (*device_drain_fn)(KtCtx *);
 };
 /* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
  * e.g. a parallel map's workers. A borrowed storage is never updated in

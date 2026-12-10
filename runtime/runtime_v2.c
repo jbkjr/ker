@@ -299,7 +299,9 @@ void kt_ctx_free(KtCtx *c) {
         free(c->globals); c->globals=NULL; c->nglobals=0;
     }
     free(c->imm_handles);
-    kt_resource_drain(c); bulk_free(c); free(c->slab); free(c);
+    kt_resource_drain(c); bulk_free(c); free(c->slab); c->slab=NULL;
+    if (c->device_drain_fn) c->device_drain_fn(c);
+    free(c);
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
 int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span,const char **message) {
@@ -398,6 +400,7 @@ int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,si
         if (c->status==K_YIELD) kt_trap(c,KT_ERR_INVALID,0,"unhandled yield reached the run boundary");
     } else {
         unpoison_abandoned_stack(KT_RT_FRAME());
+        if (c->device_drain_fn) c->device_drain_fn(c);
     }
     c->boundary=b.outer; c->active=0;
     if (c->stack_auto) { c->stack_low=0; c->stack_auto=0; }
