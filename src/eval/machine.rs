@@ -429,6 +429,45 @@ pub(crate) struct Machine<'p, 'h> {
     class_ids: HashMap<String, u32>,
     /// v0.6: the `std::shared` cells (`prim::shared_new` returns an index).
     pub(super) shared_cells: Vec<Value<'p>>,
+    /// v1.0-final (Fable H1): the prelude's `par_map` instances (the
+    /// functions native lowering replaces with `kt_par_map`), whose
+    /// arguments may not hold a continuation, as on native.
+    par_map_fns: Vec<FnId>,
+}
+
+/// v1.0-final (Fable H1): whether `v` holds a continuation anywhere, through
+/// data and closures' captures: what native `kt_header_mark_shared` refuses
+/// to publish to another thread. Each shared node is visited once.
+fn holds_continuation(v: &Value) -> bool {
+    let mut seen: HashSet<*const ()> = HashSet::new();
+    let mut work: Vec<&Value> = vec![v];
+    while let Some(v) = work.pop() {
+        match v {
+            Value::Cont(_) => return true,
+            Value::Tuple(xs) | Value::Ctor(_, _, xs) => {
+                if seen.insert(Rc::as_ptr(xs) as *const ()) {
+                    work.extend(xs.iter());
+                }
+            }
+            Value::Array(xs) => {
+                if seen.insert(Rc::as_ptr(xs) as *const ()) {
+                    work.extend(xs.iter());
+                }
+            }
+            Value::Record(fs) => {
+                if seen.insert(Rc::as_ptr(fs) as *const ()) {
+                    work.extend(fs.iter().map(|(_, x)| x));
+                }
+            }
+            Value::Closure(c) => {
+                if seen.insert(Rc::as_ptr(c) as *const ()) {
+                    work.extend(c.captures.iter());
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The evaluator intrinsics of the effect-law harness (v0.4-rc3, Fable
@@ -500,6 +539,18 @@ impl<'p, 'h> Machine<'p, 'h> {
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
             shared_cells: Vec::new(),
+            // The same test as native `par_map_prim`.
+            par_map_fns: prog
+                .functions
+                .iter()
+                .filter(|f| {
+                    f.captures.is_empty()
+                        && f.params.len() == 2
+                        && f.name.split('<').next() == Some("par_map")
+                        && prog.sources.get(f.source as usize).map(String::as_str) == Some(crate::driver::PRELUDE_NAME)
+                })
+                .map(|f| f.id)
+                .collect(),
         }
     }
 
@@ -509,6 +560,12 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// machine's own stack is restored either way.
     pub(super) fn isolate_call(&mut self, f: &Value<'p>) -> R<Result<Value<'p>, (String, String)>> {
         let Value::Closure(c) = f else { return Err(self.internal("isolate::run: not a closure")) };
+        // v1.0-final (Fable H1): a continuation the checker could not see
+        // (smuggled through a destructuring `let`) cannot cross to the
+        // isolate, as native `kt_xfer_pack` refuses it.
+        if holds_continuation(f) {
+            return Ok(Err(("internal".to_string(), "the input cannot cross the isolate boundary".to_string())));
+        }
         let (func, caps) = (c.func, c.captures.clone());
         match self.call_nested(func, caps) {
             Ok(v) => Ok(Ok(v)),
@@ -1180,6 +1237,13 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.stats.calls += 1;
                 return self.law_intrinsic(k);
             }
+        }
+        // v1.0-final (Fable H1): `par_map`'s elements and closure cross to
+        // pool threads on native, which refuses a continuation among them
+        // (a non-empty input only, as `kt_par_map`); the evaluator traps
+        // the same way instead of resuming it in place.
+        if self.par_map_fns.contains(&func) && matches!(args.first(), Some(Value::Array(xs)) if !xs.is_empty()) && args.iter().any(holds_continuation) {
+            return Err(self.trap(TrapCategory::Continuation, "E_CONT_THREAD", "par_map: a continuation cannot cross threads"));
         }
         let mut env = vec![Value::Poison; f.num_locals as usize];
         for ((l, _), v) in f.captures.iter().chain(&f.params).zip(args) {

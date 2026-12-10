@@ -371,6 +371,7 @@ limit 100 -> 250
 Boundaries worth knowing:
 
 - Values that cross into a native `par_map` or isolate must be transferable: numbers, strings, arrays, tuples, records, structs, `Dict`, `SortedDict`, `Set` and tensors. Closures and handles (files, sockets, processes) are not.
+- The checker tracks this as `Send`. Generic code that calls `par_map`, `isolate::run` or `task::spawn` passes the obligation on with a bound: `fn par_apply(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b] { par_map(xs, f) }`. Without it, `ker check` reports `E_NOT_SEND` and suggests the bound. `KER_THREADS=N` (1 to 64) sets the native pool's worker count.
 - A `par_map` callback and an isolate thunk must be pure, so neither can touch a `Shared` cell. Shared state lives in the effectful code that coordinates the work.
 - For structured concurrency with cancellation and cleanup (`task::group`, `task::spawn`, `task::join`, `task::cancel`), see [reference chapter 4](../reference/04-concurrency-and-stdlib.md#14-structured-task-groups). Task groups are cooperative and deterministic, so their output is the same on every run and both backends.
 

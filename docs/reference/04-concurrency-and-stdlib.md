@@ -33,6 +33,23 @@ fn main() ! Console {
 
 A trap inside `f` ends the program on both backends. Contain it with `isolate::run` (section 1.2). On the native backend, inputs, captured values and results cross threads, so they must be transferable: numbers, strings, arrays, tuples, records and structs of those, and `Dict`, `SortedDict` and `Set` (deep-copied with their key order). Closures and handles (`Net`, `Process`, directories) are not transferable.
 
+The checker enforces this with the built-in `Send` predicate: `par_map` requires `Send[a]` and `Send[b]` of its element and result types, `isolate::run` requires `Send[a]` of its result, and `task::spawn` and `task::spawn_finally` require `Send[a]` of a task's result. Concrete types are checked directly. A continuation (`resume`) is never `Send`, and neither is a closure that captures one or performs an effect that is not thread-safe. A type parameter is `Send` only when the enclosing function says so, so generic code that calls these functions passes the obligation on to its own callers with `where Send[a]`. Without the bound, `ker check` reports `E_NOT_SEND` with the hint to add it.
+
+```ker
+fn par_apply(xs: Array[a], f: (a) -> b) -> Array[b] where Send[a], Send[b] {
+  par_map(xs, f)
+}
+
+fn main() ! Console {
+  println(show(par_apply([1, 2, 3], fn(x) { x * x })))
+  println(show(par_apply(["a", "bb", "ccc"], str::len)))
+}
+```
+
+A continuation that reaches the pool at run time anyway (one the checker cannot see, hidden behind a destructuring `let`) traps with `par_map: a continuation cannot cross threads` on both backends, and `isolate::run` returns it as `Err(TrapInfo)` with category `"internal"`.
+
+The native pool starts one worker per online core. Set the `KER_THREADS` environment variable to an integer from 1 to 64 to choose the number of workers instead: values below 1 mean 1, values above 64 mean 64, and an empty or non-integer value falls back to the core count. The worker count changes only the schedule, never a `par_map` result.
+
 ### 1.2 `isolate::run`
 
 `isolate::run(f)` runs the thunk `f` in a fresh isolate. On the native backend, that is its own context and thread, sharing no mutable state with the caller. A trap inside `f` is contained and returned as `Err(TrapInfo)`, and the caller carries on. This covers division by zero, an out-of-bounds index, `panic` and stack overflow. `TrapInfo.category` is the same on both backends: `"arithmetic"`, `"bounds"`, `"panic"`, `"stack-overflow"`, `"key"`, `"conversion"`, `"contract"` and so on. The `message` text may differ between backends.
@@ -384,7 +401,7 @@ kill rate: 100.0% (212/212)
 
 | Option | Effect |
 |--------|--------|
-| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 0.6.0) |
+| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 1.0.0) |
 | `--min-kill N` | fails when the kill rate is below N percent |
 | `--timeout SECS` | bounds each test run |
 | `--list` | shows the mutants without running anything |

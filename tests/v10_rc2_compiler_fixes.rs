@@ -372,3 +372,139 @@ fn item07_version_is_1_0_0() {
     assert_eq!(code(&o), 0, "{}", both(&o));
     assert!(text(&o.stdout).contains("\"tool_version\": \"1.0.0\""), "{}", text(&o.stdout));
 }
+
+// ============================================================================
+// v1.0-final FB-1: `main`'s uncaught-`Throw` boundary wraps the entry, not
+// `main` itself, so a caller of `main` still catches what it declares
+// ============================================================================
+
+/// `ker` in `dir` with `input` on stdin.
+fn ker_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(KER)
+        .args(args)
+        .current_dir(dir)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn final_fb1_attempt_and_handlers_catch_mains_own_errors() {
+    let t = TempDir::new("fb1");
+    // The audit's repro: `main` converted `Throw[Fault]` to text before
+    // `attempt` could catch it (`Uncaught error: Bad(7)`).
+    t.write("attempt.ker", "type Fault = Bad(Int)\nfn main() ! Throw[Fault] { throw(Bad(7)) }\n\ntest \"attempt main\" {\n  let r = attempt(main)\n  assert r == Err(Bad(7))\n}\n");
+    // A `Throw[Fault]` handler around `main()` inside a `Throw[String]`
+    // one: the inner handler gets the `Fault`.
+    t.write("nested.ker", "type Fault = Bad(Int)\nfn main() ! Throw[Fault] { throw(Bad(7)) }\nfn outer() -> String ! Throw[String] {\n  handle {\n    handle {\n      main()\n      \"none\"\n    } { throw(e) => match e { Bad(n) => \"fault {n}\" } }\n  } { throw(s) => \"string \" ++ s }\n}\n\ntest \"handled\" {\n  assert attempt(outer) == Ok(\"fault 7\")\n}\n");
+    for f in ["attempt.ker", "nested.ker"] {
+        let o = ker_in(&t.0, &["test", "--no-cache", f]);
+        assert_eq!(code(&o), 0, "ker test {f}:\n{}", both(&o));
+        assert!(text(&o.stdout).contains("1 passed, 0 failed"), "ker test {f}:\n{}", both(&o));
+    }
+    // The same calls from a running program, on both back ends: `main`
+    // re-entered under `attempt` and under nested handlers.
+    let reentry = "type Fault = Bad(Int)\n\
+                   fn main() ! {Console, Throw[Fault]} {\n  let mode = read_line()\n  if mode == \"outer\" {\n    println(show(attempt(main)))\n    let h = handle {\n      handle {\n        main()\n        \"none\"\n      } { throw(e) => match e { Bad(n) => \"fault {n}\" } }\n    } { throw(s) => \"string \" ++ s }\n    println(h)\n  } else {\n    throw(Bad(7))\n  }\n}\n";
+    t.write("reentry.ker", reentry);
+    let ev = ker_stdin(&t.0, &["run", "--eval", "reentry.ker"], "outer\ninner\ninner\n");
+    let nat = ker_stdin(&t.0, &["run", "--native-only", "--asan", "--stats", "reentry.ker"], "outer\ninner\ninner\n");
+    assert_clean_sanitizers("reentry", &text(&nat.stderr));
+    assert_eq!((code(&ev), text(&ev.stdout).as_str()), (0, "Err(Bad(7))\nfault 7\n"), "eval:\n{}", both(&ev));
+    assert_eq!((code(&nat), program_output(&text(&nat.stdout))), (0, text(&ev.stdout)), "native:\n{}", both(&nat));
+    assert_eq!(stats_for(&text(&nat.stdout), "exit")["live_bytes"], 0, "native heap leaked:\n{}", both(&nat));
+    // Uncaught at the top it is still the error's text on stderr, exit 1.
+    let ev = ker_stdin(&t.0, &["run", "--eval", "reentry.ker"], "inner\n");
+    let nat = ker_stdin(&t.0, &["run", "--native-only", "reentry.ker"], "inner\n");
+    for (o, which) in [(&ev, "eval"), (&nat, "native")] {
+        assert_eq!(code(o), 1, "{which}:\n{}", both(o));
+        assert!(text(&o.stderr).contains("Uncaught error: Bad(7)"), "{which}:\n{}", both(o));
+    }
+    let display = "type Fault = Bad(Int)\nimpl Display[Fault] {\n  fn display(e) {\n    match e { Bad(n) => \"bad {n}\" }\n  }\n}\nfn main() ! Throw[Fault] { throw(Bad(7)) }\n";
+    let (out, ee, ne) = parity_code(&t.0, "display", display, 1);
+    assert_eq!(out, "");
+    assert!(ee.contains("Uncaught error: bad 7"), "eval stderr:\n{ee}");
+    assert!(ne.contains("Uncaught error: bad 7"), "native stderr:\n{ne}");
+}
+
+// ============================================================================
+// v1.0-final H1: `Send` hint, aliased-continuation results, and the same
+// runtime refusal of a smuggled continuation on both back ends
+// ============================================================================
+
+#[test]
+fn final_h1_send_hint_names_the_bound() {
+    let t = TempDir::new("send-hint");
+    let src = "fn double_all(xs: Array[a], f: (a) -> a) -> Array[a] {\n  par_map(xs, f)\n}\n\nfn main() { () }\n";
+    t.write("g.ker", src);
+    let o = ker_in(&t.0, &["check", "--json", "g.ker"]);
+    assert_ne!(code(&o), 0, "{}", both(&o));
+    let out = text(&o.stdout);
+    assert!(out.contains("\"code\": \"E_NOT_SEND\""), "{out}");
+    assert!(out.contains("\"hint\": \"Add `where Send[a]` to the enclosing function's signature.\""), "{out}");
+    assert!(out.contains("\"protocol\": 2"), "{out}");
+    let o = ker_in(&t.0, &["check", "g.ker"]);
+    assert!(both(&o).contains("hint: Add `where Send[a]` to the enclosing function's signature."), "{}", both(&o));
+    // With the bound the same function checks.
+    check_ok(&t.0, "bounded", &src.replace("-> Array[a] {", "-> Array[a] where Send[a] {"));
+}
+
+/// A `yield` handler of result type `Option[Int]` whose clause runs `body`.
+fn yield_option_clause(body: &str) -> String {
+    format!(
+        "effect Yield {{ ctl yield() -> Unit }}\n\
+         fn control() -> Option[Int] {{\n  handle {{\n    yield()\n    Some(7)\n  }} {{\n    yield() => {{\n      {body}\n    }}\n  }}\n}}\n\
+         fn main() ! Console {{ println(show(control())) }}\n"
+    )
+}
+
+#[test]
+fn final_h1_captured_result_of_an_aliased_continuation_is_send() {
+    let t = TempDir::new("send-alias-result");
+    // `finished` is the handler's result (`Option[Int]`), not a continuation.
+    let src = yield_option_clause("let k = resume\n      let finished = k(())\n      let xs = par_map([1], fn(_) { finished })\n      xs[0]");
+    check_ok(&t.0, "alias_result", &src);
+    assert_eq!(parity(&t.0, "alias_result", &src), "Some(7)\n");
+    // As with `resume(())` written directly.
+    check_ok(&t.0, "direct_result", &yield_option_clause("let finished = resume(())\n      let xs = par_map([1], fn(_) { finished })\n      xs[0]"));
+    // The continuation itself is still refused.
+    check_err(&t.0, "alias_itself", &yield_option_clause("let k = resume\n      let xs = par_map([1], fn(_) { k(()) })\n      xs[0]"), "E_NOT_SEND");
+}
+
+#[test]
+fn final_h1_smuggled_continuation_is_refused_on_both_back_ends() {
+    let t = TempDir::new("send-smuggle");
+    // A destructuring `let` hides the `resume`-capturing closure from the
+    // checker; native refuses it at run time, and now so does the evaluator.
+    let par = "effect Yield { ctl yield() -> Unit }\n\
+               fn control() -> Int {\n  handle {\n    yield()\n    7\n  } {\n    yield() => {\n      let (g, _) = (fn() { resume(()) }, 1)\n      let xs = par_map([1], fn(_) { g() })\n      xs[0]\n    }\n  }\n}\n\
+               fn main() ! Console { println(show(control())) }\n";
+    check_ok(&t.0, "smuggle_par", par);
+    let ev = ker_in(&t.0, &["run", "--eval", "smuggle_par.ker"]);
+    let nat = ker_in(&t.0, &["run", "--native-only", "--asan", "smuggle_par.ker"]);
+    assert_clean_sanitizers("smuggle_par", &text(&nat.stderr));
+    for (o, which) in [(&ev, "eval"), (&nat, "native")] {
+        assert_eq!(code(o), 3, "{which}:\n{}", both(o));
+        assert_eq!(text(&o.stdout), "", "{which}:\n{}", both(o));
+        assert!(text(&o.stderr).contains("par_map: a continuation cannot cross threads"), "{which}:\n{}", both(o));
+    }
+    assert!(text(&ev.stderr).contains("E_CONT_THREAD"), "{}", both(&ev));
+    // An empty input crosses nothing, on both.
+    let empty = par.replace("par_map([1], fn(_) { g() })\n      xs[0]", "par_map([], fn(_) { g() })\n      xs.len()");
+    assert_eq!(parity(&t.0, "smuggle_empty", &empty), "0\n");
+    // `isolate::run` returns the refusal as a value on both.
+    let iso = "effect Yield { ctl yield() -> Unit }\n\
+               fn control() -> String {\n  handle {\n    yield()\n    \"seven\"\n  } {\n    yield() => {\n      let (g, _) = (fn() { resume(()) }, 1)\n      match isolate::run(fn() { g() }) {\n        Ok(v) => v,\n        Err(e) => \"{e.category}: {e.message}\",\n      }\n    }\n  }\n}\n\
+               fn main() ! Console { println(control()) }\n";
+    check_ok(&t.0, "smuggle_iso", iso);
+    assert_eq!(parity(&t.0, "smuggle_iso", iso), "internal: the input cannot cross the isolate boundary\n");
+}

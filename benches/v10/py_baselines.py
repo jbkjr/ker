@@ -175,7 +175,8 @@ def build_mat_np(n: int, mult_i: int, mult_j: int) -> np.ndarray:
     return raw.astype(np.float64) * 0.01
 
 
-def bench_matmul(n: int, reps: int) -> None:
+def bench_matmul(n: int, reps: int, reps32: int | None = None) -> None:
+    reps32 = reps if reps32 is None else reps32
     a64 = build_mat_np(n, 31, 17)
     b64 = build_mat_np(n, 13, 29)
     _ = a64 @ b64
@@ -194,12 +195,12 @@ def bench_matmul(n: int, reps: int) -> None:
     _ = a32 @ b32
     t1 = time.perf_counter_ns()
     c32 = a32 @ b32
-    for _ in range(1, reps):
+    for _ in range(1, reps32):
         c32 = a32 @ b32
     ms32 = (time.perf_counter_ns() - t1) / 1e6
     c32_64 = c32.astype(np.float64)
     print(
-        f"BENCH case=numpy_matmul_f32 n={n} reps={reps} elapsed_ms={ms32:.3f} "
+        f"BENCH case=numpy_matmul_f32 n={n} reps={reps32} elapsed_ms={ms32:.3f} "
         f"sum={float(c32_64.sum()):.12g} trace={float(np.trace(c32_64)):.12g} corner={float(c32_64[-1, -1]):.12g}"
     )
 
@@ -319,7 +320,7 @@ def main() -> None:
     elif mode == "tail_state":
         bench_tail_state(int(sys.argv[2]))
     elif mode == "matmul":
-        bench_matmul(int(sys.argv[2]), int(sys.argv[3]))
+        bench_matmul(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else None)
     elif mode == "mlp_ad":
         bench_mlp_ad(
             int(sys.argv[2]),

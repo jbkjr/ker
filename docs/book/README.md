@@ -2,7 +2,7 @@
 
 This book explains Ker as a whole: the ideas it is built on, how to use them on real tasks, and how they compare to the languages you already know. It sits between the [tutorial](../../TUTORIAL.md), which teaches the syntax in five short sections, and the [reference chapters](../reference/), which specify each subsystem in full.
 
-Every fenced `ker` code block in this book is a complete program. CI (`tests/v10_docs_and_book.rs`) checks that each one type-checks, is canonically formatted, passes its tests, and prints the same output on the reference evaluator and as a native binary built with AddressSanitizer and UndefinedBehaviorSanitizer, with every byte of heap memory freed at exit. Blocks marked `ker,compile_fail` are programs that must be rejected, and CI checks that they are. Output shown in `text` blocks was produced by Ker 1.0. You can run the same checks yourself:
+Every fenced `ker` code block in this book is a complete program. CI (`tests/v10_docs_and_book.rs`) checks that each one type-checks, is canonically formatted, passes its tests, and prints the same output on the reference evaluator and as a native binary built with AddressSanitizer and UndefinedBehaviorSanitizer, with every byte of heap memory freed at exit. Blocks marked `ker,compile_fail` are programs that must be rejected, and CI checks that they are. Output shown in `text` blocks was produced by Ker 1.0, with `...` marking where a long line or output (a digest, a trace) was cut; CI does not compare `text` blocks, only the programs. You can run the same checks yourself:
 
 ```sh
 ker doc --test docs/book/00-how-to-think-in-ker.md

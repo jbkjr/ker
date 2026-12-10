@@ -250,7 +250,8 @@ fn reference_ch3_passes_ker_doc_test() {
 /// runs on both backends with identical stdout.
 #[test]
 fn reference_ch4_ker_snippets_check_test_and_run_natively() {
-    check_doc_snippets("docs/reference/04-concurrency-and-stdlib.md", 7, true);
+    // v1.0-final: 8 with the `where Send[a]` example (section 1.1).
+    check_doc_snippets("docs/reference/04-concurrency-and-stdlib.md", 8, true);
 }
 
 #[test]
@@ -262,7 +263,7 @@ fn reference_ch4_passes_ker_doc_test() {
         .expect("spawn ker doc --test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
-    assert!(stdout.contains("7 passed, 0 failed"), "{}", stdout);
+    assert!(stdout.contains("8 passed, 0 failed"), "{}", stdout);
 }
 
 /// Chapter 5 (v0.8): typed index sets, pure tensors, comprehensions,

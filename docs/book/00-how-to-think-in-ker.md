@@ -2,7 +2,7 @@
 
 In his 1979 Turing Award lecture, *Notation as a Tool of Thought*, Kenneth Iverson argued that a good notation does more than record ideas you already had: it makes some ideas easy to have. Ker tries to be that kind of notation for programs that compute, talk to the outside world and must be trusted afterwards. This chapter covers the five ideas the rest of the language is built from, and the habits of thought each one rewards.
 
-Every fenced `ker` block in this chapter is a complete program. CI runs each one on the reference evaluator and as a native binary under the address and undefined-behaviour sanitizers, and requires the same output from both.
+Every fenced `ker` block in this chapter is a complete program. CI runs each one on the reference evaluator and as a native binary under the address and undefined-behaviour sanitizers, and requires the same output from both. Output quoted in the text and in `text` blocks was produced by Ker 1.0, with `...` where a long output is cut.
 
 ---
 
@@ -11,6 +11,8 @@ Every fenced `ker` block in this chapter is a complete program. CI runs each one
 Most languages let any function reach things that are not in its signature: global variables, the file system, the clock, the network, exceptions thrown from deep inside a library. Those things are *ambient*: always there, never declared. Ker has one rule against them:
 
 > **Everything a function can do, need, assume and guarantee appears in its signature. Everything else is an immutable value.**
+
+There is one deliberate exception, for development only: `debug_trace(label, v)` prints `label` and `v` to standard error and returns `v` without declaring an effect, so you can trace a pure function without changing its signature. It is a compile error in a `--release` build (`ker build --release`, `ker check --release`), and `ker audit` marks every function that reaches it.
 
 Five primitives carry that rule:
 
@@ -54,7 +56,7 @@ fn main() ! Console {
 
 Sorting, deduplication, dictionaries and search trees all depend on equality and ordering agreeing with each other. In most languages they do not, for floating-point numbers: under IEEE-754, `NaN != NaN`, and every comparison with `NaN` is false. Sorting a list that contains a `NaN` gives an order that depends on where the `NaN` started, and a `NaN` key can be inserted into a hash map many times.
 
-Ker's first law, called Law Zero, rules this out for every type: `a == b` exactly when `cmp(a, b) == Equal`, and `a < b` exactly when `cmp(a, b) == Less`. For `Float` and `F32` this means comparisons use the total order NumPy's sort uses: `-0.0 == 0.0`, every `NaN` equals every other `NaN`, and `NaN` sorts after everything else. Arithmetic is unchanged IEEE-754 (`1.0 / 0.0` is infinity), so numeric results match the hardware, BLAS and accelerator compilers.
+Ker's first law, called Law Zero, rules this out for the built-in and derived `Eq` and `Ord` instances: those of the primitive types and collections, and the structural ones every tuple, record, struct and sum type gets without a hand-written `impl`. For them, `a == b` exactly when `cmp(a, b) == Equal`, `a < b` exactly when `cmp(a, b) == Less`, and `==` is an equivalence. For `Float` and `F32` this means comparisons use the total order NumPy's sort uses: `-0.0 == 0.0`, every `NaN` equals every other `NaN`, and `NaN` sorts after everything else. Arithmetic is unchanged IEEE-754 (`1.0 / 0.0` is infinity), so numeric results match the hardware, BLAS and accelerator compilers. A hand-written `impl Eq[T]` or `impl Ord[T]` can define any behaviour, as in Haskell or Rust; the law covers the instances Ker provides.
 
 ```ker
 fn main() ! Console {
@@ -371,6 +373,6 @@ Every effect `E` gets `E::record(body)`, which runs `body` and returns its resul
 | Defensive copies and aliasing bugs | Values never alias; check `--perf` for cost. |
 | Catching every exception | `Throw[e]` and `?` for errors you expect; isolates for traps you don't. |
 | "It's probably never empty" | `total fn` and `requires`: prove it, or guard it. |
-| Hoping `==` and `sort` agree | Law Zero: they always do. |
+| Hoping `==` and `sort` agree | Law Zero: for built-in and derived instances, they always do. |
 
 Next: [the cookbook](01-cookbook.md) puts these ideas to work on five end-to-end tasks.

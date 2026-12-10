@@ -515,9 +515,13 @@ impl<'r> Lowerer<'r> {
         let plocals: Vec<LocalId> = params.iter().map(|(l, _)| *l).collect();
         let witnesses: Vec<Ty> = self.t.throw_witnesses.get(&d).map(|ws| ws.iter().map(|t| self.conc(&cx, t)).collect()).unwrap_or_default();
         // v1.0-rc2 (Sol task 03): the errors `main` lets escape end the
-        // program with their `Display` text on both back ends.
+        // program with their `Display` text on both back ends. v1.0-final
+        // (Fable FB-1): that conversion lives in a synthetic entry function
+        // around `main` (below), never in `main`'s own body, so a caller of
+        // `main` (`attempt(main)`, a `handle main() { throw(e) => ... }`)
+        // still sees the errors `main` declares.
         let shown: Vec<Ty> = if self.prog.entry == Some(p.fid) { self.uncaught_throw_types(&cx, &fty) } else { Vec::new() };
-        let body = if witnesses.is_empty() && shown.is_empty() {
+        let body = if witnesses.is_empty() {
             self.fn_body(&mut cx, f, &plocals, &params, &ret, RecTarget::Def(d), Some(d), &[])
         } else {
             let ids: Vec<NodeId> = f.params.iter().map(|p| p.id).collect();
@@ -533,19 +537,37 @@ impl<'r> Lowerer<'r> {
                 s.fn_body(c, f, &pl, &ps, &ret2, RecTarget::Def(d), Some(d), &[])
             };
             // Fable Twist C: one `Throw[t]` → `Throw[Error]` conversion
-            // handler per witness, at this function's boundary; around
-            // them, `main`'s `Throw[t]` → `Throw[String]` (display) ones.
-            let (ids3, ret3, span) = (ids.clone(), ret.clone(), f.span);
-            let converted: Box<dyn FnOnce(&mut Lowerer<'r>, &mut FnCx) -> IrExpr + 'r> =
-                Box::new(move |s: &mut Lowerer<'r>, c: &mut FnCx| s.throw_boundary(c, witnesses, ThrowAs::Error, ids3, ret3, span, Box::new(body_in)));
-            self.throw_boundary(&mut cx, shown, ThrowAs::Text, ids, ret.clone(), f.span, converted)
+            // handler per witness, at this function's boundary.
+            self.throw_boundary(&mut cx, witnesses, ThrowAs::Error, ids, ret.clone(), f.span, Box::new(body_in))
         };
         let kind = if r.def(d).kind == DefKind::ImplMethod { FnKind::Method } else { FnKind::Def };
         let origin = Some(r.def(d).qualified.clone());
         let span = f.span;
-        self.set_fn(p.fid, name, origin, kind, vec![], params, ret, body, &cx, span);
+        self.set_fn(p.fid, name, origin, kind, vec![], params, ret.clone(), body, &cx, span);
         self.prog.functions[p.fid.index()].fbip = fbip_of(&f.attrs);
         self.prog.functions[p.fid.index()].tco = crate::core_ir::tco_of(&f.attrs);
+        if !shown.is_empty() {
+            self.entry_wrapper(p.fid, d, shown, ret, span);
+        }
+    }
+
+    /// v1.0-final (Fable FB-1): the program's entry when `main` lets
+    /// non-text errors escape: a zero-parameter function that calls `main`
+    /// under one [`ThrowAs::Text`] boundary per such error type, so an
+    /// uncaught `Throw[t]` ends the program with its `Display` text while
+    /// `main` itself keeps throwing `t` to any caller that handles it.
+    fn entry_wrapper(&mut self, main: FnId, d: DefId, shown: Vec<Ty>, ret: IrType, span: Span) {
+        let fid = self.alloc_fn();
+        let name = self.unique("main#entry");
+        let mut cx = self.root_cx(d, &name);
+        let ret2 = ret.clone();
+        let call = move |_: &mut Lowerer<'r>, c: &mut FnCx| {
+            let l = c.fresh();
+            IrExpr::Let { var: l, ty: ret2, rhs: IrRhs::CallDirect { func: main, args: vec![] }, body: Box::new(IrExpr::Atom(Atom::Local(l))) }
+        };
+        let body = self.throw_boundary(&mut cx, shown, ThrowAs::Text, vec![], ret.clone(), span, Box::new(call));
+        self.set_fn(fid, name, None, FnKind::Def, vec![], vec![], ret, body, &cx, span);
+        self.prog.entry = Some(fid);
     }
 
     /// v1.0-rc2 (Sol task 03): the error types `main` (of type `fty`) may

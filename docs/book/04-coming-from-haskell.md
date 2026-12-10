@@ -106,7 +106,7 @@ What they cost: there is no `Monad` class, so no generic `traverse`, `mapM` or `
 
 ## 3. Law Zero, totality and executable laws
 
-**Equality.** In Haskell, `(0/0 :: Double) == 0/0` is `False`, so `Eq Double` breaks reflexivity, and `compare` on a `NaN` disagrees with `==`. Ker's *Law Zero* makes `==` and `<` agree with `cmp` for every type; floats compare in the total order NumPy's sort uses, with every `NaN` equal and sorted last ([How to Think in Ker, section 2](00-how-to-think-in-ker.md#2-law-zero-one-meaning-for--and-)).
+**Equality.** In Haskell, `(0/0 :: Double) == 0/0` is `False`, so `Eq Double` breaks reflexivity, and `compare` on a `NaN` disagrees with `==`. Ker's *Law Zero* makes `==` and `<` agree with `cmp` for every built-in and derived `Eq` and `Ord` instance; floats compare in the total order NumPy's sort uses, with every `NaN` equal and sorted last ([How to Think in Ker, section 2](00-how-to-think-in-ker.md#2-law-zero-one-meaning-for--and-)). A hand-written `impl Eq[T]` can still define any behaviour, as a hand-written `instance Eq` can in Haskell.
 
 **Partiality.** `head []` type-checks in Haskell and fails at run time. In Ker a plain `fn` checks such things when it runs; a `total fn` must prove, before the program runs, that it terminates and that every index, key, divisor and callee precondition is valid. It is closer to a Liquid Haskell refinement than to a type-class constraint, but it is built in and limited to what the checker can prove from guards, `requires` clauses and loop bounds.
 
@@ -203,4 +203,4 @@ Indexing a tensor with a value of its own index set cannot go out of range, so i
 - **Laziness when you want it.** Some algorithms (dynamic programming over lazy arrays, infinite structures shared between consumers) are simpler lazily.
 - **Runtime and ecosystem.** GHC's optimizer and fusion, green threads with STM, and Hackage. Ker 1.0 has no software transactional memory, no hosted package registry and no GPU runtime of its own.
 
-What Ker offers in return: effects without transformer stacks, cleanup that cannot run twice, value semantics with in-place updates and predictable memory, laws that run, equality that is always an equivalence, and a capability manifest (`ker audit`) for every program.
+What Ker offers in return: effects without transformer stacks, cleanup that cannot run twice, value semantics with in-place updates and predictable memory, laws that run, equality that is an equivalence for every built-in and derived instance, and a capability manifest (`ker audit`) for every program.

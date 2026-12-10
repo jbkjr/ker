@@ -1,4 +1,4 @@
-# Ker v0.1 — Security Threat Model & Red-Team Checklist (M4 / Daybreak Blue)
+# Ker v1.0 — Security Threat Model & Red-Team Checklist (M4 / Daybreak Blue)
 
 Ker is designed to run untrusted libraries and AI-generated modules safely at native speed. This document enumerates the concrete threat classes and invariants that **Daybreak Blue** will actively attempt to break during Stage M4, and that must be covered by regression tests before release.
 
@@ -81,12 +81,17 @@ Ker is designed to run untrusted libraries and AI-generated modules safely at na
 
 ## T6. Foreign / FFI & Cross-Runtime Buffer Trust Boundary
 
-**Security Invariant:** Foreign code (`extern "C"`, embedders using the `--shared` C ABI, DLPack peers such as NumPy or PyTorch) is part of the trusted computing base. That trust is explicit and auditable, it is never erased by wrappers, and foreign code cannot change a pure Ker value or leak host resources.
+**Ker 1.0's foreign boundary.** Ker source has no syntax for declaring or calling a foreign C function (no `extern "C"`). Foreign code meets Ker in exactly three places:
+- **Packaged C sources.** A package's `[native]` table in `ker.toml` lists C sources, include directories, headers, libraries and `pkg-config` names as data (never compiler flags or commands). Such a package needs the `NativeFFI` capability, which every consumer must grant in `ker.caps` pinned to the package's exact `ker.lock` digest, so editing the C code voids the grant.
+- **`trust.ker`.** The root package's audited `trusted pure` foreign wrappers, each pinned to the wrapper's source digest (checked: `E_TRUST_DIGEST_MISMATCH`), the wrapped C symbol and the foreign library's digest (recorded, not yet checkable against code), with a reviewer and a note.
+- **Embedders.** `ker build --shared` exports a file's `pub fn`s as a C library with a generated header and Python module; tensors cross through the DLPack v1.0 bridge (`<m>_tensor_*`), by copy or as a read-only view.
+
+**Security Invariant:** Foreign code (packaged `[native]` C, embedders using the `--shared` C ABI, DLPack peers such as NumPy or PyTorch) is part of the trusted computing base. That trust is explicit and auditable (a digest-pinned `NativeFFI` grant or `trust.ker` entry), it is never erased by wrappers, and foreign code cannot change a pure Ker value or leak host resources.
 
 **Adversarial attack vectors to test:**
-1. **Taint erasure:** Wrapping an `extern "C"` call in a Ker function that looks pure; the `Foreign` taint must survive every wrapper, and only `trust.ker` entries pinned by digest may declare `trusted pure` (for example audited BLAS wrappers). `ker audit` reports Ker LOC against foreign symbols.
-2. **Buffer aliasing across runtimes:** Mutating a NumPy/PyTorch array after zero-copy import must not alter a pure Ker `Tensor`; foreign-writable buffers are copied, or borrowed under a lease/fence that forbids Perceus in-place reuse while shared.
+1. **Taint and grant erasure:** A dependency with a `[native]` table building without a `NativeFFI` grant, or keeping its grant after its C sources change; a `trust.ker` entry surviving an edit to its wrapper's source; `ker audit` under-reporting what reaches foreign code.
+2. **Buffer aliasing across runtimes:** Mutating a NumPy/PyTorch array after zero-copy import must not alter a pure Ker `Tensor`; foreign-writable buffers are copied, or borrowed under a lease/fence that forbids Perceus in-place reuse while shared. A read-only DLPack v1.0 export must carry `DLPACK_FLAG_BITMASK_READ_ONLY`.
 3. **Lease and lifetime misuse:** Foreign code retaining a borrowed `KtStorage` past its lease, double-releasing it, or racing a donated buffer; checked under ASan/TSan.
-4. **Thread-affinity smuggling:** Foreign callbacks, context-bound RNG, and thread-affine handles crossing threads via `spawn`/`par_map`; each `extern "C"` declaration carries explicit `ThreadSafe` metadata and is not `ThreadSafe` unless certified.
+4. **Thread-affinity smuggling:** Embedder callbacks, context-bound RNG, and thread-affine handles crossing threads via `task::spawn`/`par_map`/`isolate::run`, or a `KtCtx` called from a thread other than its creator (refused with `KT_ERR_THREAD` without poisoning the context).
 5. **Trap cleanup in embedded hosts:** A Ker trap inside a `--shared` embedding must run the runtime's emergency unwinder (close file descriptors, release foreign leases, unlock runtime locks, poison the `KtCtx`) so no host resource leaks back to the embedder.
 6. **ABI and cache integrity:** Foreign library digests and the runtime ABI hash must be part of test-cache keys, so a swapped foreign library is never served a stale cached result.

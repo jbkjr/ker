@@ -1589,3 +1589,61 @@ os.execvp(real_cc[0], real_cc + args)
     );
     assert_no_temp_leftovers(&r_outside, "stablehlo_doc_race");
 }
+
+// ============================================================================
+// v1.0-final (Fable audit): `ker run --record PATH` publishes its trace
+// through a pinned parent `dirfd` and refuses a symlinked leaf or parent
+// with `E_TREE_SYMLINK`, before `main` runs
+// ============================================================================
+
+#[test]
+fn final_record_trace_refuses_symlinks_and_leaves_victim_intact() {
+    use std::os::unix::fs::symlink;
+    let t = TempDir::new("record-symlink");
+    t.write("rec.ker", "fn main() ! Console { println(\"ran\") }\n");
+    let victim = t.write("victim.txt", "DO NOT OVERWRITE");
+    symlink(&victim, t.0.join("leaf.ndjson")).unwrap();
+    std::fs::create_dir_all(t.0.join("real")).unwrap();
+    symlink(t.0.join("real"), t.0.join("dirlink")).unwrap();
+    for target in ["leaf.ndjson", "dirlink/t.ndjson"] {
+        let o = ker_in(&t.0, &["run", "--record", target, "rec.ker"]);
+        assert_eq!(code(&o), 2, "--record {target}:\n{}", both(&o));
+        assert!(
+            text(&o.stderr).contains("E_TREE_SYMLINK"),
+            "--record {target}:\n{}",
+            both(&o)
+        );
+        assert!(
+            !text(&o.stdout).contains("ran"),
+            "--record {target} ran `main` before refusing:\n{}",
+            both(&o)
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "DO NOT OVERWRITE"
+    );
+    assert!(std::fs::symlink_metadata(t.0.join("leaf.ndjson"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!t.0.join("real/t.ndjson").exists());
+    // A plain path still records, and the trace replays.
+    let o = ker_in(&t.0, &["run", "--record", "ok.ndjson", "rec.ker"]);
+    assert_eq!(code(&o), 0, "{}", both(&o));
+    assert_eq!(text(&o.stdout), "ran\n");
+    assert!(std::fs::read_to_string(t.0.join("ok.ndjson"))
+        .unwrap()
+        .starts_with("{\"kind\":\"header\""));
+    let o = ker_in(&t.0, &["run", "--replay", "ok.ndjson", "rec.ker"]);
+    assert_eq!(code(&o), 0, "{}", both(&o));
+    assert_eq!(text(&o.stdout), "ran\n");
+    let names: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with(".ker-") && !n.contains(".tmp")),
+        "temporary trace files left behind: {names:?}"
+    );
+}

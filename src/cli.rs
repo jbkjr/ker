@@ -1031,13 +1031,23 @@ fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn 
             let _ = writeln!(err, "error: the trace output `{path}` would overwrite the source file `{src}`.\nhint: choose another path for `--record`.");
             return 2;
         }
+        // v1.0-final (Fable audit): pin the trace's parent directory (no
+        // symlink along it or at the leaf, `E_TREE_SYMLINK`) before the
+        // program runs, then publish through that `dirfd` atomically.
+        let pinned = match crate::fs_atomic::PinnedOutputTarget::pin_existing(Path::new(path), "refusing to write the --record trace through a symlink") {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot write the trace to {path}: {e}");
+                return 2;
+            }
+        };
         let name = c.sources.get(c.entry).name.clone();
         let ph = program_hash(c);
         let mut host = RecordingHost::new_with_hash(StdHost::new(), &name, ph, &policy);
         let result = eval::run_main_with(p, &mut host);
         let (_, trace) = host.finish();
         let _ = std::io::stdout().flush();
-        if let Err(e) = std::fs::write(path, trace.to_ndjson()) {
+        if let Err(e) = pinned.write_bytes_atomic(trace.to_ndjson().as_bytes(), 0o644) {
             let _ = writeln!(err, "error: cannot write the trace to {path}: {e}");
             return 2;
         }

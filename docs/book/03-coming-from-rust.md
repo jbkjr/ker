@@ -213,7 +213,7 @@ Such a package requires the `NativeFFI` capability, and every consumer must gran
 
 ## 6. Where Rust still wins
 
-- **Control over cost.** No reference counting, no checked arithmetic unless you ask, `#[repr(C)]` layouts, raw pointers and `unsafe` when you need them, and zero-cost static borrowing. In Ker's own measurements, handwritten C beat Ker's native code on both of its first benchmarks (about 1.3x on in-place list reversal and 3x on a loop of state-effect operations, December 2026); see [BENCHMARKS.md](../../BENCHMARKS.md). Well-written Rust would be in the same place as the C.
+- **Control over cost.** No reference counting, no checked arithmetic unless you ask, `#[repr(C)]` layouts, raw pointers and `unsafe` when you need them, and zero-cost static borrowing. Ker's own benchmark report, [BENCHMARKS.md](../../BENCHMARKS.md), measures this on one machine: Rust's `slice::sort` beats Ker's native `Array::sort` on random input, Rust's `HashMap` beats Ker's `Dict` on inserts and lookups, and a handwritten C natural merge sort beats Ker's `list::sort`. Ker's sorts and dictionaries also keep value semantics (an aliased collection is copied, never mutated), which the Rust and C versions do not pay for.
 - **Ecosystem and platforms.** crates.io, mature async I/O (Tokio), GPU and SIMD crates, embedded targets and Windows. Ker 1.0 targets macOS and Linux through a C compiler, has no hosted package registry, and runs tensors on the CPU only (with StableHLO export and DLPack for accelerators).
 - **Calling C.** Rust can declare and call any C function today; Ker can be called from C but cannot yet call C from Ker source.
 

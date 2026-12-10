@@ -22,6 +22,7 @@ fn main() ! {Console, Clock, RuntimeStats} {
   let l_f32 = "tensor_matmul_f32"
   let n = 16 // @PARAM:N
   let reps = 2 // @PARAM:REPS
+  let reps32 = 2 // @PARAM:REPS32
 
   let a_arr = build_mat_data(n, 31, 17)
   let b_arr = build_mat_data(n, 13, 29)
@@ -62,7 +63,7 @@ fn main() ! {Console, Clock, RuntimeStats} {
   let t2 = now_ms()
   var c32: Tensor[F32, (Fin[16], Fin[16])] = a32 @ b32 // @DIM:N
   var r2 = 1
-  while r2 < reps {
+  while r2 < reps32 {
     c32 = a32 @ b32
     r2 += 1
   }
@@ -77,5 +78,5 @@ fn main() ! {Console, Clock, RuntimeStats} {
     tr32 = tr32 + c32_arr[d2 * n + d2]
     d2 += 1
   }
-  println("BENCH case=matmul_f32 n={n} reps={reps} elapsed_ms={t3 - t2} sum={sum32} trace={tr32} corner={c32_arr[n * n - 1]}")
+  println("BENCH case=matmul_f32 n={n} reps={reps32} elapsed_ms={t3 - t2} sum={sum32} trace={tr32} corner={c32_arr[n * n - 1]}")
 }

@@ -1002,7 +1002,15 @@ def run_suite_par_map(
 def run_suite_tensor_ad(
     ker_bin: Path, tmp: Path, *, smoke: bool, warmup: int, runs: int
 ) -> dict[str, Any]:
-    mm_configs = [(16, 2)] if smoke else [(512, 3), (1024, 2)]
+    # v1.0-final (Fable H2): Ker's `now_ms()` ticks in whole milliseconds,
+    # so a fast backend batches enough repetitions per dtype to run for
+    # ~30-60 ms (NumPy runs the same batches); the slow `reference` backend
+    # keeps a few. Each entry: (n, reference reps, fast F64 reps, fast F32 reps).
+    mm_configs = [(16, 2, 2, 2)] if smoke else [(512, 3, 60, 200), (1024, 2, 15, 40)]
+
+    def mm_reps(backend: str, cfg: tuple[int, int, int, int]) -> dict[str, int]:
+        _, ref, fast64, fast32 = cfg
+        return {"f64": ref, "f32": ref} if backend == "reference" else {"f64": fast64, "f32": fast32}
     mlp_cfg = (
         {"batch": 4, "in_d": 8, "hid_d": 8, "out_d": 2, "steps": 3}
         if smoke
@@ -1040,13 +1048,15 @@ def run_suite_tensor_ad(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         futs = {}
-        for n, reps in mm_configs:
-            mm_src = render_ker_template(
-                V10_DIR / "ker_tensor_matmul.ker",
-                {"N": n, "REPS": reps},
-                dims={"DIM:N": str(n)},
-            )
+        for cfg in mm_configs:
+            n = cfg[0]
             for b in backends:
+                reps = mm_reps(b, cfg)
+                mm_src = render_ker_template(
+                    V10_DIR / "ker_tensor_matmul.ker",
+                    {"N": n, "REPS": reps["f64"], "REPS32": reps["f32"]},
+                    dims={"DIM:N": str(n)},
+                )
                 futs[("mm", n, b, False)] = ex.submit(
                     build_ker_package, ker_bin, mm_src, tmp, f"mm_{n}", b, stats=False
                 )
@@ -1057,7 +1067,7 @@ def run_suite_tensor_ad(
             futs[("mlp", b, False)] = ex.submit(build_ker_package, ker_bin, mlp_src, tmp, "mlp_ad", b, stats=False)
             futs[("mlp", b, True)] = ex.submit(build_ker_package, ker_bin, mlp_src, tmp, "mlp_ad", b, stats=True)
 
-        for n, _ in mm_configs:
+        for n, *_ in mm_configs:
             for b in backends:
                 mm_bins[(n, b, False)] = futs[("mm", n, b, False)].result()[0]
                 mm_bins[(n, b, True)] = futs[("mm", n, b, True)].result()[0]
@@ -1066,13 +1076,20 @@ def run_suite_tensor_ad(
             mlp_bins[(b, True)] = futs[("mlp", b, True)].result()[0]
 
     # 8a. Run matmul benchmarks + verify checksums across reference, accelerate, NumPy
-    for n, reps in mm_configs:
+    for cfg in mm_configs:
+        n = cfg[0]
+        np_reps = mm_reps("numpy", cfg)
         np_m = measure_runs(
-            ["python3", str(V10_DIR / "py_baselines.py"), "matmul", str(n), str(reps)],
+            ["python3", str(V10_DIR / "py_baselines.py"), "matmul", str(n), str(np_reps["f64"]), str(np_reps["f32"])],
             warmup=warmup,
             runs=runs,
         )
-        entry: dict[str, Any] = {"reps": reps, "numpy": np_m, "ker": {}, "ker_stats": {}}
+        entry: dict[str, Any] = {
+            "reps": {"numpy": np_reps, **{b: mm_reps(b, cfg) for b in backends}},
+            "numpy": np_m,
+            "ker": {},
+            "ker_stats": {},
+        }
         for b in backends:
             km = measure_runs([str(mm_bins[(n, b, False)])], warmup=warmup, runs=runs)
             kst = collect_stats(mm_bins[(n, b, True)])
@@ -1146,7 +1163,21 @@ def run_suite_tensor_ad(
 # Publication-grade Markdown report generator (--out BENCHMARKS.md)
 
 def _fmt_ms(v: float) -> str:
+    """A time from a sub-millisecond clock (C, Rust, Python, NumPy)."""
+    if v < 0.0005:
+        return "<0.001 ms"
     return f"{v:.3f} ms" if v < 10.0 else f"{v:.2f} ms"
+
+
+def _fmt_ker_ms(v: float) -> str:
+    """A Ker time: `now_ms()` ticks in whole milliseconds (v1.0-final, Fable
+    H2), so a run within one tick reads 0, shown as "<1 ms", never "0.000 ms"."""
+    return "<1 ms" if v <= 0.0 else _fmt_ms(v)
+
+
+def _fmt_ker_per(total_ms: float, k: int) -> str:
+    """A Ker time per unit of `k` units that took `total_ms` in all."""
+    return f"<{_fmt_ms(1.0 / k)}" if total_ms <= 0.0 else _fmt_ms(total_ms / k)
 
 
 def _fmt_gflops(n: int, reps: int, ms: float) -> str:
@@ -1154,6 +1185,14 @@ def _fmt_gflops(n: int, reps: int, ms: float) -> str:
         return "n/a"
     gflops = (2.0 * (n ** 3) * reps) / (ms * 1e-3) / 1e9
     return f"{gflops:.2f} GF/s"
+
+
+def _fmt_matmul(n: int, reps: int, total_ms: float) -> str:
+    """Per-matmul time and throughput of a batch of `reps` taking `total_ms`."""
+    if total_ms <= 0.0:
+        # A Ker batch that finished within one tick of its whole-millisecond clock.
+        return f"{_fmt_ker_per(total_ms, reps)}/op (>{_fmt_gflops(n, reps, 1.0)}, x{reps})"
+    return f"{_fmt_ms(total_ms / reps)}/op ({_fmt_gflops(n, reps, total_ms)}, x{reps})"
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
@@ -1171,6 +1210,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.append(
         "> Every figure reports the median of sequential runs with verified cross-language checksums, "
         "peak RSS, and `--stats` allocation/reuse counters (`live_bytes=0` verified on every Ker binary)."
+    )
+    lines.append(">")
+    lines.append(
+        "> Ker times itself with `std::time::now_ms()`, which has 1 ms integer resolution, so Ker figures are "
+        "whole milliseconds (`<1 ms` when a run finished within one tick) and fast loops such as `matmul` are "
+        "batched over many repetitions to keep the quantization error small."
     )
     lines.append("")
     lines.append("## Hardware & Toolchain")
@@ -1204,9 +1249,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append("| Distribution | Ker Unique | Ker Aliased (COW) | C `qsort` | C Stable Merge | Rust `slice::sort` | Python `sorted` |")
             lines.append("|---|---:|---:|---:|---:|---:|---:|")
             for dist in ["random", "sorted", "reverse", "duplicates"]:
-                ku = _fmt_ms(data["ker"]["cases"][f"array_sort_unique_{dist}"]["median_ms"])
+                ku = _fmt_ker_ms(data["ker"]["cases"][f"array_sort_unique_{dist}"]["median_ms"])
                 ka = (
-                    _fmt_ms(data["ker"]["cases"][f"array_sort_aliased_{dist}"]["median_ms"])
+                    _fmt_ker_ms(data["ker"]["cases"][f"array_sort_aliased_{dist}"]["median_ms"])
                     if f"array_sort_aliased_{dist}" in data["ker"]["cases"]
                     else "—"
                 )
@@ -1237,9 +1282,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("| Distribution | Ker Unique | Ker Aliased | C Natural Merge (In-Place) | C Natural Merge (Copy) | Rust `Vec::sort` | Python `sorted` |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for dist in ["random", "sorted", "reverse"]:
-            ku = _fmt_ms(d["ker"]["cases"][f"list_sort_unique_{dist}"]["median_ms"])
+            ku = _fmt_ker_ms(d["ker"]["cases"][f"list_sort_unique_{dist}"]["median_ms"])
             ka = (
-                _fmt_ms(d["ker"]["cases"][f"list_sort_aliased_{dist}"]["median_ms"])
+                _fmt_ker_ms(d["ker"]["cases"][f"list_sort_aliased_{dist}"]["median_ms"])
                 if f"list_sort_aliased_{dist}" in d["ker"]["cases"]
                 else "—"
             )
@@ -1280,70 +1325,70 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             rows = [
                 (
                     "Int insert (random)",
-                    _fmt_ms(d["ker"]["cases"]["dict_int_insert_random"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_int_insert_random"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_int_insert_random"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_int_insert_random"]["median_ms"]),
                     "Insertion-ordered + SipHash-1-3",
                 ),
                 (
                     "Int lookup (random)",
-                    _fmt_ms(d["ker"]["cases"]["dict_int_lookup_random"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_int_lookup_random"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_int_lookup_random"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_int_lookup_random"]["median_ms"]),
                     "",
                 ),
                 (
                     "Int insert (adversarial `i << 32`)",
-                    _fmt_ms(d["ker"]["cases"]["dict_int_insert_adversarial"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_int_insert_adversarial"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_int_insert_adversarial"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_int_insert_adversarial"]["median_ms"]),
                     "Identical low 32 bits; SipHash resilience",
                 ),
                 (
                     "Int lookup (adversarial `i << 32`)",
-                    _fmt_ms(d["ker"]["cases"]["dict_int_lookup_adversarial"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_int_lookup_adversarial"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_int_lookup_adversarial"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_int_lookup_adversarial"]["median_ms"]),
                     "",
                 ),
                 (
                     "Int unique overwrite",
-                    _fmt_ms(d["ker"]["cases"]["dict_int_unique_overwrite"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_int_unique_overwrite"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_int_overwrite"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_int_overwrite"]["median_ms"]),
                     f"`allocs={u_int_st.get('allocs', 'n/a')}` across {ops:,} overwrites (in-place COW)",
                 ),
                 (
                     "Int shared COW overwrite",
-                    f"{_fmt_ms(d['ker']['cases']['dict_int_shared_overwrite']['median_ms'])} ({d['ker_shared_int_us_per_op']:.2f} us/op)",
+                    f"{_fmt_ker_ms(d['ker']['cases']['dict_int_shared_overwrite']['median_ms'])} ({d['ker_shared_int_us_per_op']:.2f} us/op)",
                     "n/a (mutable; full clone O(N))",
                     "n/a (mutable; full copy O(N))",
                     "Persistent snapshot preserved (`PLAN_V1` <= 5 us/op)",
                 ),
                 (
                     "String insert",
-                    _fmt_ms(d["ker"]["cases"]["dict_str_insert"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_str_insert"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_str_insert"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_str_insert"]["median_ms"]),
                     "",
                 ),
                 (
                     "String lookup",
-                    _fmt_ms(d["ker"]["cases"]["dict_str_lookup"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_str_lookup"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_str_lookup"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_str_lookup"]["median_ms"]),
                     "",
                 ),
                 (
                     "String unique overwrite",
-                    _fmt_ms(d["ker"]["cases"]["dict_str_unique_overwrite"]["median_ms"]),
+                    _fmt_ker_ms(d["ker"]["cases"]["dict_str_unique_overwrite"]["median_ms"]),
                     _fmt_ms(d["rust"]["cases"]["rust_hashmap_str_overwrite"]["median_ms"]),
                     _fmt_ms(d["python"]["cases"]["py_dict_str_overwrite"]["median_ms"]),
                     f"`allocs={u_str_st.get('allocs', 'n/a')}` across {ops:,} overwrites",
                 ),
                 (
                     "String shared COW overwrite",
-                    f"{_fmt_ms(d['ker']['cases']['dict_str_shared_overwrite']['median_ms'])} ({d['ker_shared_str_us_per_op']:.2f} us/op)",
+                    f"{_fmt_ker_ms(d['ker']['cases']['dict_str_shared_overwrite']['median_ms'])} ({d['ker_shared_str_us_per_op']:.2f} us/op)",
                     "n/a (mutable)",
                     "n/a (mutable)",
                     "Persistent snapshot preserved",
@@ -1371,11 +1416,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append("|---|---:|---:|---|")
             for kind, label in [("int", "Int"), ("str", "String")]:
                 for op in ["insert", "lookup", "iterate"]:
-                    km = _fmt_ms(d["ker"]["cases"][f"sdict_{kind}_{op}"]["median_ms"])
+                    km = _fmt_ker_ms(d["ker"]["cases"][f"sdict_{kind}_{op}"]["median_ms"])
                     rm = _fmt_ms(d["rust"]["cases"][f"rust_btreemap_{kind}_{op}"]["median_ms"])
                     lines.append(f"| {label} {op} | {km} | {rm} | |")
                 us = d["ker_shared_int_us_per_op"] if kind == "int" else d["ker_shared_str_us_per_op"]
-                sm = _fmt_ms(d["ker"]["cases"][f"sdict_{kind}_shared_overwrite"]["median_ms"])
+                sm = _fmt_ker_ms(d["ker"]["cases"][f"sdict_{kind}_shared_overwrite"]["median_ms"])
                 lines.append(f"| {label} shared snapshot overwrite | {sm} ({us:.2f} us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |")
             lines.append("")
 
@@ -1388,13 +1433,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("|---|---:|---:|---|")
         lines.append(
             f"| Normal email scan ({d['lines']:,} lines) | "
-            f"{_fmt_ms(d['ker']['cases']['regex_normal']['median_ms'])} | "
+            f"{_fmt_ker_ms(d['ker']['cases']['regex_normal']['median_ms'])} | "
             f"{_fmt_ms(d['python_normal']['cases']['py_regex_normal']['median_ms'])} | "
             "C-implemented Python `re` is faster on simple non-backtracking scans |"
         )
         lines.append(
             f"| ReDoS `(a+)+b` on `a^{d['redos_small']:,}c` | "
-            f"{_fmt_ms(d['ker']['cases']['regex_redos_small']['median_ms'])} | "
+            f"{_fmt_ker_ms(d['ker']['cases']['regex_redos_small']['median_ms'])} | "
             + (
                 f"TIMEOUT (>{d['python_redos'][str(d['redos_small'])]['timeout_ms']} ms)"
                 if str(d["redos_small"]) in d["python_redos"] and d["python_redos"][str(d["redos_small"])]["timed_out"]
@@ -1408,7 +1453,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         )
         lines.append(
             f"| ReDoS `(a+)+b` on `a^{d['redos_big']:,}c` | "
-            f"{_fmt_ms(d['ker']['cases']['regex_redos_big']['median_ms'])} | "
+            f"{_fmt_ker_ms(d['ker']['cases']['regex_redos_big']['median_ms'])} | "
             + (
                 f"TIMEOUT (>{d['python_redos'][str(d['redos_big'])]['timeout_ms']} ms)"
                 if str(d["redos_big"]) in d["python_redos"] and d["python_redos"][str(d["redos_big"])]["timed_out"]
@@ -1434,7 +1479,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         tail_st = st.get("tail_state", {})
         lines.append(
             f"| `Tail` state loop ({p['TAIL_N']:,} steps) | "
-            f"{_fmt_ms(d['ker']['cases']['tail_state']['median_ms'])} | "
+            f"{_fmt_ker_ms(d['ker']['cases']['tail_state']['median_ms'])} | "
             f"C: {_fmt_ms(d['c_tail']['cases']['c_tail_state']['median_ms'])}, "
             f"Py: {_fmt_ms(d['python_tail']['cases']['py_tail_state']['median_ms'])} | "
             f"`continuation_allocs={tail_st.get('continuation_allocs', 'n/a')}` |"
@@ -1450,39 +1495,39 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             ns_op = (ms * 1e6) / ops if ops else 0.0
             cs = st.get(cname, {})
             lines.append(
-                f"| {label} ({ops:,} ops) | {_fmt_ms(ms)} ({ns_op:.1f} ns/op) | — | "
+                f"| {label} ({ops:,} ops) | {_fmt_ker_ms(ms)} ({ns_op:.1f} ns/op) | — | "
                 f"`continuation_allocs={cs.get('continuation_allocs', 'n/a')}` |"
             )
         revu = st.get("fbip_rev_unique", {})
         reva = st.get("fbip_rev_aliased", {})
         lines.append(
             f"| `@fbip(0)` List reverse unique ({p['REV_N']:,} cells) | "
-            f"{_fmt_ms(d['ker']['cases']['fbip_rev_unique']['median_ms'])} | — | "
+            f"{_fmt_ker_ms(d['ker']['cases']['fbip_rev_unique']['median_ms'])} | — | "
             f"`adt_allocs={revu.get('adt_allocs', 'n/a')}`, `adt_reuses={revu.get('adt_reuses', 'n/a')}` |"
         )
         lines.append(
             f"| List reverse aliased worst-case ({p['REV_N']:,} cells) | "
-            f"{_fmt_ms(d['ker']['cases']['fbip_rev_aliased']['median_ms'])} | — | "
+            f"{_fmt_ker_ms(d['ker']['cases']['fbip_rev_aliased']['median_ms'])} | — | "
             f"`adt_allocs={reva.get('adt_allocs', 'n/a')}`, `adt_reuses={reva.get('adt_reuses', 'n/a')}` |"
         )
         rbu = st.get("rb_unique", {})
         rba = st.get("rb_aliased", {})
         lines.append(
             f"| Red-Black Tree FBIP unique ({p['RB_N']:,} inserts) | "
-            f"{_fmt_ms(d['ker']['cases']['rb_unique']['median_ms'])} | "
+            f"{_fmt_ker_ms(d['ker']['cases']['rb_unique']['median_ms'])} | "
             f"Rust `BTreeSet`: {_fmt_ms(d['rust_rb']['cases']['rust_btreeset']['median_ms'])} | "
             f"`adt_reuses={rbu.get('adt_reuses', 'n/a')}`, `adt_allocs={rbu.get('adt_allocs', 'n/a')}` |"
         )
         lines.append(
             f"| Red-Black Tree FBIP aliased ({p['RB_N']:,} inserts, all snapshots kept) | "
-            f"{_fmt_ms(d['ker']['cases']['rb_aliased']['median_ms'])} | — | "
+            f"{_fmt_ker_ms(d['ker']['cases']['rb_aliased']['median_ms'])} | — | "
             f"`adt_reuses={rba.get('adt_reuses', 'n/a')}`, `adt_allocs={rba.get('adt_allocs', 'n/a')}` |"
         )
         for cname, key in [("revad_effects_small", "REVAD_N1"), ("revad_effects_large", "REVAD_N2")]:
             rs = st.get(cname, {})
             lines.append(
                 f"| Effect-based Reverse AD tape ({p[key]:,} ops) | "
-                f"{_fmt_ms(d['ker']['cases'][cname]['median_ms'])} | constant stack | "
+                f"{_fmt_ker_ms(d['ker']['cases'][cname]['median_ms'])} | constant stack | "
                 f"`allocs={rs.get('allocs', 'n/a')}`, `live_bytes=0` at exit |"
             )
         lines.append("")
@@ -1504,14 +1549,14 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             k_sp = f"{k_1t / k_ms:.2f}x" if k_ms > 0 else "n/a"
             rt_sp = f"{rt_1t / rt_ms:.2f}x" if rt_ms > 0 else "n/a"
             rs_sp = f"{rs_1t / rs_ms:.2f}x" if rs_ms > 0 else "n/a"
-            lines.append(f"| {th} | {_fmt_ms(k_ms)} | {k_sp} | {_fmt_ms(rt_ms)} | {rt_sp} | {_fmt_ms(rs_ms)} | {rs_sp} |")
+            lines.append(f"| {th} | {_fmt_ker_ms(k_ms)} | {k_sp} | {_fmt_ms(rt_ms)} | {rt_sp} | {_fmt_ms(rs_ms)} | {rs_sp} |")
         lines.append("")
         k_seq = d["ker"]["cases"]["ker_map_1t"]["median_ms"]
         k_par = d["ker"]["cases"]["ker_par_map_all"]["median_ms"]
         k_sp = f"{k_seq / k_par:.2f}x" if k_par > 0 else "n/a"
         lines.append(
             f"**End-to-end Ker binary (`map` vs `par_map` on {d['cpu_count']} online cores):** "
-            f"`map` = {_fmt_ms(k_seq)}, `par_map` = {_fmt_ms(k_par)} ({k_sp} speedup)."
+            f"`map` = {_fmt_ker_ms(k_seq)}, `par_map` = {_fmt_ker_ms(k_par)} ({k_sp} speedup)."
         )
         lines.append("")
 
@@ -1522,6 +1567,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("## 8. CPU `Tensor` `matmul` & Compile-Time Reverse AD")
         lines.append("")
         lines.append("### 8a. Matrix Multiplication (`A @ B`)")
+        lines.append("")
+        lines.append(
+            "Each cell is one batch of `xN` products timed together, divided by `N`: time per product and "
+            "throughput. The `reference` backend runs a few products; `accelerate` and NumPy run batches long "
+            "enough (about 30-60 ms) for Ker's 1 ms clock."
+        )
         lines.append("")
         header_cols = ["Size / Dtype", "Ker `reference`"]
         if "accelerate" in backends:
@@ -1536,13 +1587,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 ref_ms = mdata["ker"]["reference"]["cases"][f"matmul_{dtype}"]["median_ms"]
                 np_ms = mdata["numpy"]["cases"][f"numpy_matmul_{dtype}"]["median_ms"]
                 row = [
-                    f"{n}x{n} {dtype.upper()} (x{reps})",
-                    f"{_fmt_ms(ref_ms)} ({_fmt_gflops(n, reps, ref_ms)})",
+                    f"{n}x{n} {dtype.upper()}",
+                    _fmt_matmul(n, reps["reference"][dtype], ref_ms),
                 ]
                 if "accelerate" in backends:
                     acc_ms = mdata["ker"]["accelerate"]["cases"][f"matmul_{dtype}"]["median_ms"]
-                    row.append(f"{_fmt_ms(acc_ms)} ({_fmt_gflops(n, reps, acc_ms)})")
-                row.append(f"{_fmt_ms(np_ms)} ({_fmt_gflops(n, reps, np_ms)})")
+                    row.append(_fmt_matmul(n, reps["accelerate"][dtype], acc_ms))
+                row.append(_fmt_matmul(n, reps["numpy"][dtype], np_ms))
                 lines.append("| " + " | ".join(row) + " |")
         lines.append("")
 
@@ -1558,7 +1609,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         for b in backends:
             ms = mlp["ker"][b]["cases"]["mlp_ad"]["median_ms"]
             rss = mlp["ker"][b]["peak_rss_mib"]
-            lines.append(f"| Ker `ad::value_and_grad` (`{b}`) | {_fmt_ms(ms)} | {_fmt_ms(ms / cfg['steps'])} | {rss} MiB |")
+            lines.append(f"| Ker `ad::value_and_grad` (`{b}`) | {_fmt_ker_ms(ms)} | {_fmt_ker_per(ms, cfg['steps'])} | {rss} MiB |")
         np_ms = mlp["python"]["cases"]["numpy_mlp_ad"]["median_ms"]
         lines.append(
             f"| NumPy hand-written backprop | {_fmt_ms(np_ms)} | {_fmt_ms(np_ms / cfg['steps'])} | "

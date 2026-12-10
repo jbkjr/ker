@@ -45,7 +45,7 @@
 //! | `unhandled-effect` | `E_UNHANDLED_EFFECT` |
 //! | `io` | `E_IO` (a failed `Stdin` read; file-system failures are `Err(IoError)` values, never traps) |
 //! | `key` | `E_KEY_NOT_FOUND` (`d[k]` of a missing `Dict`/`SortedDict` key) |
-//! | `continuation` | `E_ONESHOT_VIOLATED`, `E_PROMPT_EXITED` |
+//! | `continuation` | `E_ONESHOT_VIOLATED`, `E_PROMPT_EXITED`, `E_CONT_THREAD` (a continuation reaching `par_map`'s pool threads) |
 //! | `internal` | `E_TRAP` (IR `Trap`), `E_TRAP_INTERNAL`, `E_NO_MAIN`, `E_PROP_GEN` |
 //!
 //! Builtin traps carry the source and span of the enclosing IR function (the

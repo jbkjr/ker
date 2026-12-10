@@ -899,9 +899,9 @@ impl<'r> Infer<'r> {
             }
             Pred::Send(t) => {
                 let z = self.s.zonk(t);
-                if let Some(why) = self.not_send(&z) {
+                if let Some((why, hint)) = self.not_send(&z) {
                     let msg = format!("This value must be `Send` (safe to move to another thread), but {}.", why);
-                    self.error("E_NOT_SEND", span, msg);
+                    self.error("E_NOT_SEND", span, msg).hint = Some(hint);
                 }
             }
             Pred::Data(t) => {
@@ -1039,7 +1039,14 @@ impl<'r> Infer<'r> {
                     self.s.zonk(t).walk(&mut |x| may_hide |= matches!(x, Ty::Fn(..) | Ty::Var(_) | Ty::Rigid(_) | Ty::Con(TyCon::Adt(_), _)));
                 }
                 if may_hide {
-                    self.value_refs(c, out);
+                    // v1.0-final (Fable H1): calling a first-class
+                    // continuation (`let k = resume; let v = k(x)`) gives
+                    // the handler's result, as `resume(x)` does; it never
+                    // holds `k` itself.
+                    let cont_callee = self.out.expr_types.get(&c.id).is_some_and(|t| matches!(self.s.zonk(t), Ty::Con(TyCon::Cont, _)));
+                    if !cont_callee {
+                        self.value_refs(c, out);
+                    }
                     args.iter().for_each(|a| self.value_refs(a, out));
                 }
             }
@@ -1076,8 +1083,10 @@ impl<'r> Infer<'r> {
         }
     }
 
-    /// Why a type is not `Send` (sealed auto-trait), if it isn't.
-    fn not_send(&self, t: &Ty) -> Option<String> {
+    /// Why a type is not `Send` (sealed auto-trait), if it isn't, and the
+    /// repair to suggest (v1.0-final, Fable H1: a type parameter without
+    /// the bound gets `where Send[a]`).
+    fn not_send(&self, t: &Ty) -> Option<(String, String)> {
         // rc2 (Neon M9): a tensor's shape is a phantom index-set type (a
         // runtime set is a skolem); only its element decides `Send`.
         fn erase_shapes(t: &Ty) -> Ty {
@@ -1098,18 +1107,22 @@ impl<'r> Infer<'r> {
             if why.is_some() {
                 return;
             }
+            let handle_first = "Handle the effect before crossing the thread boundary.";
             match x {
-                Ty::Con(TyCon::Cont, _) => why = Some("it contains a continuation (`resume`)".to_string()),
-                Ty::Con(TyCon::Cap(e), _) if !self.r.effect(*e).thread_safe => why = Some(format!("it contains the thread-affine capability `{}`", self.r.effect(*e).name)),
+                Ty::Con(TyCon::Cont, _) => why = Some(("it contains a continuation (`resume`)".to_string(), "Resume inside the handler clause instead of capturing the continuation.".to_string())),
+                Ty::Con(TyCon::Cap(e), _) if !self.r.effect(*e).thread_safe => why = Some((format!("it contains the thread-affine capability `{}`", self.r.effect(*e).name), handle_first.to_string())),
                 Ty::Fn(_, _, row) => {
                     for (l, _) in self.s.zonk(row).row_parts().0 {
                         if !self.thread_safe_label(&l) {
-                            why = Some(format!("it is a closure performing `{}`, which is not thread-safe", label_name(&l)));
+                            why = Some((format!("it is a closure performing `{}`, which is not thread-safe", label_name(&l)), handle_first.to_string()));
                             break;
                         }
                     }
                 }
-                Ty::Rigid(_) if !self.pred_given(&Pred::Send(x.clone())) => why = Some(format!("`{}` is a type parameter without a `Send` bound", self.s.rigid_name(match x { Ty::Rigid(v) => *v, _ => 0 }))),
+                Ty::Rigid(v) if !self.pred_given(&Pred::Send(x.clone())) => {
+                    let name = self.s.rigid_name(*v);
+                    why = Some((format!("`{}` is a type parameter without a `Send` bound", name), format!("Add `where Send[{}]` to the enclosing function's signature.", name)));
+                }
                 _ => {}
             }
         });
@@ -1147,9 +1160,9 @@ impl<'r> Infer<'r> {
                         Some("Resume inside the handler clause instead of capturing the continuation.".into());
                     break;
                 }
-                if let Some(why) = self.not_send(&bt) {
+                if let Some((why, hint)) = self.not_send(&bt) {
                     let msg = format!("This value must be `Send` (safe to move to another thread), but it captures `{}`, and {}.", name.unwrap_or_default(), why);
-                    self.error("E_NOT_SEND", a.span, msg);
+                    self.error("E_NOT_SEND", a.span, msg).hint = Some(hint);
                     break;
                 }
             }
