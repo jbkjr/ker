@@ -330,6 +330,9 @@ pub struct Lir {
     /// v0.8-rc2b: expected `(dtype, dims)` for shared-library exported tensor
     /// parameters (`(export Sym, user_param_index) -> ExportTensorSpec`).
     pub export_tensor_params: BTreeMap<(Sym, usize), ExportTensorSpec>,
+    /// v1.1: the unit's `std::device` pins and kernel specs (emission bakes
+    /// them into static tables; unused when `device.used` is false).
+    pub device: crate::device::DeviceUnit,
 }
 /// Expected tensor parameter metadata at a shared-library export boundary
 /// (`dtype` is a `KT_DTYPE_*` code; each dim is `>= 0` for a static axis or
@@ -354,6 +357,7 @@ impl Default for Lir {
             tco: BTreeSet::new(),
             tail_cycles: BTreeMap::new(),
             export_tensor_params: BTreeMap::new(),
+            device: Default::default(),
         }
     }
 }
@@ -1014,6 +1018,34 @@ pub enum RtOp {
     DirRename,
     /// v0.8 tensor primitives (`tensor_spec`).
     Tensor(TRt),
+    /// v1.1 `std::device` primitives (`device_spec`), through the generated
+    /// `kt_c11_dev_*` wrappers over `rt_device.h`.
+    Device(DevRt),
+}
+/// v1.1 `std::device` primitives. Each status-returning one gives `0` or a
+/// `DeviceError` tag (1..6) and leaves its result in a take slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DevRt {
+    /// `(name) -> status`; the session handle via `TakeHandle`.
+    Open,
+    /// `(session) -> ()`.
+    Close,
+    TakeHandle,
+    TakeErr,
+    TakeTensor,
+    TakeOutputs,
+    /// `(session, host tensor) -> status`; the tensor handle via `TakeHandle`.
+    Upload,
+    /// `(session, tensor handle) -> status`; the tensor via `TakeTensor`.
+    Download,
+    Sync,
+    Info,
+    /// `(session, kernel spec index) -> status`; the program via `TakeHandle`.
+    Compile,
+    /// `(session, program, input handles) -> status`; outputs via `TakeOutputs`.
+    Run,
+    /// `(tensor handle) -> tensor handle`, marked owned by its next run.
+    Donate,
 }
 impl RtOp {
     /// Observable host / filesystem interaction (never pure, never reordered).
@@ -1046,7 +1078,37 @@ impl RtOp {
                 | DirRemoveFile
                 | DirRemoveDir
                 | DirRename
+                | Device(_)
         )
+    }
+}
+
+/// Ownership/effect table and C template of each device primitive.
+pub fn device_spec(op: DevRt) -> RtSpec {
+    use Mode::{Borrowed as Bw, Copy as Cp, Owned as Ow};
+    let i = (RtTy::I64, Cp);
+    let u = (RtTy::Unit, Cp);
+    let s_b = (RtTy::Obj(RtObj::String), Bw);
+    let s_o = (RtTy::Obj(RtObj::String), Ow);
+    let t_b = (RtTy::Obj(RtObj::Tensor), Bw);
+    let t_o = (RtTy::Obj(RtObj::Tensor), Ow);
+    let ai_b = (RtTy::Obj(RtObj::ArrayI64), Bw);
+    let ai_o = (RtTy::Obj(RtObj::ArrayI64), Ow);
+    let sp = |p: Vec<(RtTy, Mode)>, r: (RtTy, Mode), c: &str| rt_spec(p, vec![r], true, true, c);
+    match op {
+        DevRt::Open => sp(vec![s_b], i, "kt_c11_dev_open($c, $0)"),
+        DevRt::Close => sp(vec![i], u, "kt_c11_dev_close($c, $0)"),
+        DevRt::TakeHandle => sp(vec![], i, "kt_c11_dev_take_handle($c)"),
+        DevRt::TakeErr => sp(vec![], s_o, "kt_c11_dev_take_err($c)"),
+        DevRt::TakeTensor => sp(vec![], t_o, "kt_c11_dev_take_tensor($c)"),
+        DevRt::TakeOutputs => sp(vec![], ai_o, "kt_c11_dev_take_outputs($c)"),
+        DevRt::Upload => sp(vec![i, t_b], i, "kt_c11_dev_upload($c, $0, $1)"),
+        DevRt::Download => sp(vec![i, i], i, "kt_c11_dev_download($c, $0, $1)"),
+        DevRt::Sync => sp(vec![i], i, "kt_c11_dev_sync($c, $0)"),
+        DevRt::Info => sp(vec![i], s_o, "kt_c11_dev_info($c, $0)"),
+        DevRt::Compile => sp(vec![i, i], i, "kt_c11_dev_compile($c, $0, $1)"),
+        DevRt::Run => sp(vec![i, i, ai_b], i, "kt_c11_dev_run($c, $0, $1, $2)"),
+        DevRt::Donate => sp(vec![i], i, "kt_c11_dev_donate($c, $0)"),
     }
 }
 /// Abstract runtime-call operand type, resolved against a `Lir` by `rt_op_sig`.
@@ -1152,6 +1214,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::ValCast => rt_spec(vec![val_o], vec![val_o], false, false, "$0"),
         RtOp::Num(nop, k) => return num_spec(nop, k),
         RtOp::Tensor(t) => tensor_spec(t),
+        RtOp::Device(d) => device_spec(d),
         RtOp::Cmp(cop, k) => {
             let s = c(T::Scalar(k));
             let tmpl = if k == ScalarKind::F32 {

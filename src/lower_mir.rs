@@ -4202,6 +4202,20 @@ impl<'p> Lx<'p> {
             B::Tensor(_) | B::FloatSameBits | B::AdGrad | B::AdValueAndGrad | B::AdJvp | B::AdVjp | B::AdStopGradient => {
                 return self.tensor_builtin(sc, op, vals, vty);
             }
+            B::DeviceOpen
+            | B::DeviceClose
+            | B::DeviceTakeHandle
+            | B::DeviceTakeErr
+            | B::DeviceTakeTensor
+            | B::DeviceTakeOutputs
+            | B::DeviceUpload
+            | B::DeviceDownload
+            | B::DeviceSync
+            | B::DeviceInfo
+            | B::DeviceKernel
+            | B::DeviceCompile
+            | B::DeviceRun
+            | B::DeviceDonate => return self.device_builtin(sc, op, args, vals, vty),
             B::IntAdd | B::IntSub | B::IntMul => {
                 let n = match op {
                     B::IntAdd => "add_i64",
@@ -6133,6 +6147,82 @@ impl<'p> Lx<'p> {
         let nn = self.mk(omt, M::Construct(none, vec![]), sp);
         let body = self.if_(cond, s, nn, sp);
         Ok((self.wrap_lets(lets, body, sp), ot))
+    }
+
+    /// A v1.1 `std::device` primitive: a call of a generated
+    /// `kt_c11_dev_*` wrapper (effectful; handles are `Int`s). A kernel
+    /// (`prim::device_kernel`) is its baked spec's index.
+    fn device_builtin(&mut self, sc: &mut Scope, op: ir::BuiltinOp, args: &[Atom], vals: Vec<(E, IrType)>, vty: &IrType) -> R<(E, IrType)> {
+        use ir::BuiltinOp as B;
+        use lir::DevRt as D;
+        let sp = sc.sp;
+        let it = self.t_prim("Int");
+        let st = self.t_prim("String");
+        let int = |me: &mut Self, sc: &mut Scope, i: usize| -> R<E> {
+            let (e, t) = vals[i].clone();
+            me.coerce(sc, e, &t, &IrType::Int)
+        };
+        let dev = |me: &mut Self, k: D, t: T, xs: Vec<E>| me.rt(RtOp::Device(k), t, xs, sp);
+        Ok(match op {
+            B::DeviceOpen => {
+                let (e, t) = vals[0].clone();
+                let s = self.coerce(sc, e, &t, &IrType::String)?;
+                (dev(self, D::Open, it, vec![s]), IrType::Int)
+            }
+            B::DeviceClose => {
+                let h = int(self, sc, 0)?;
+                let ut = self.t_unit();
+                (dev(self, D::Close, ut, vec![h]), IrType::Unit)
+            }
+            B::DeviceTakeHandle => (dev(self, D::TakeHandle, it, vec![]), IrType::Int),
+            B::DeviceTakeErr => (dev(self, D::TakeErr, st, vec![]), IrType::String),
+            B::DeviceTakeTensor => {
+                let tt = self.t_prim("Tensor");
+                (dev(self, D::TakeTensor, tt, vec![]), vty.clone())
+            }
+            B::DeviceTakeOutputs => {
+                let ai = IrType::Array(Box::new(IrType::Int));
+                let mt = self.tyx(sc, &ai)?;
+                (dev(self, D::TakeOutputs, mt, vec![]), ai)
+            }
+            B::DeviceUpload => {
+                let h = int(self, sc, 0)?;
+                (dev(self, D::Upload, it, vec![h, vals[1].0]), IrType::Int)
+            }
+            B::DeviceDownload | B::DeviceCompile => {
+                let h = int(self, sc, 0)?;
+                let x = int(self, sc, if op == B::DeviceCompile { 2 } else { 1 })?;
+                let k = if op == B::DeviceCompile { D::Compile } else { D::Download };
+                (dev(self, k, it, vec![h, x]), IrType::Int)
+            }
+            B::DeviceSync | B::DeviceDonate => {
+                let h = int(self, sc, 0)?;
+                let k = if op == B::DeviceSync { D::Sync } else { D::Donate };
+                (dev(self, k, it, vec![h]), IrType::Int)
+            }
+            B::DeviceInfo => {
+                let h = int(self, sc, 0)?;
+                (dev(self, D::Info, st, vec![h]), IrType::String)
+            }
+            B::DeviceRun => {
+                let (h, p) = (int(self, sc, 0)?, int(self, sc, 1)?);
+                let ai = IrType::Array(Box::new(IrType::Int));
+                let (e, t) = vals[2].clone();
+                let ins = self.coerce(sc, e, &t, &ai)?;
+                (dev(self, D::Run, it, vec![h, p, ins]), IrType::Int)
+            }
+            B::DeviceKernel => {
+                let key = match args.get(1) {
+                    Some(Atom::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                let Some(ix) = self.p.device.kernels.iter().position(|k| k.key == key) else {
+                    return Err(self.uns(sc, format!("device kernel `{key}` has no exported StableHLO")));
+                };
+                (self.int(ix as i64, sp), IrType::Int)
+            }
+            _ => return Err(self.uns(sc, format!("`{}` is not a device primitive", op.name()))),
+        })
     }
 
     /// A `std::tensor` primitive, `float::same_bits` or `ad::stop_gradient`.

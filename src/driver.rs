@@ -147,6 +147,10 @@ pub struct Checked {
     pub opts: CheckOptions,
     /// All diagnostics, stamped with source digests and sorted.
     pub diagnostics: Vec<Diagnostic>,
+    /// The device names the program opens (`device::open("...")`), sorted.
+    pub device_names: Vec<String>,
+    /// The verified `ker.caps` pins of its non-reference devices.
+    pub device_pins: Vec<crate::device::DevicePin>,
 }
 
 impl Checked {
@@ -225,6 +229,8 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     diags.append(&mut typed.diagnostics);
     let contracts::ContractsResult { reports: contract_reports, obligations, diagnostics: mut cdiags } = contracts::analyze(&resolved, &typed, &sources);
     diags.append(&mut cdiags);
+    let dev = crate::device_checks::check(&resolved, &typed, Path::new(&sources.get(entry).name));
+    diags.extend(dev.diagnostics);
     if opts.strict && !typed.holes.is_empty() {
         for h in &typed.holes {
             diags.push(
@@ -246,7 +252,7 @@ pub fn check_with(front: Frontend, opts: CheckOptions) -> Checked {
     }
     diag::sort_diagnostics(&mut diags);
     diags.dedup_by(|a, b| a.code == b.code && a.source == b.source && a.span == b.span && a.message == b.message);
-    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, obligations, opts, diagnostics: diags }
+    Checked { sources, entry, resolved, div, typed, contracts: contract_reports, obligations, opts, diagnostics: diags, device_names: dev.names, device_pins: dev.pins }
 }
 
 /// `ker check`'s back-end `@tco` check (rc2 Fable H5): a program that

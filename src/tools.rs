@@ -157,6 +157,111 @@ pub struct Audit {
     /// v0.8 tensor numerics: the backend, the fast contractions, and the
     /// `@exact` / `@kernel` functions.
     pub numerical: NumericalAudit,
+    /// v1.1 `std::device`: the accelerator trusted computing base.
+    pub device: DeviceAudit,
+}
+
+/// v1.1 `ker audit` device section. `Device` is a non-erasable `Foreign`
+/// trusted computing base: the plugins (and the OS frameworks they load)
+/// run with the process's authority, and trust.ker cannot vouch for them.
+#[derive(Clone, Debug, Default)]
+pub struct DeviceAudit {
+    /// The program opens a device (or its functions perform `Device`).
+    pub used: bool,
+    /// Every device name opened.
+    pub names: Vec<String>,
+    /// The verified pins of the non-reference ones.
+    pub pins: Vec<crate::device::DevicePin>,
+    /// Compiled kernels: name, StableHLO SHA-256 (empty when the program
+    /// does not lower), and whether its index accesses are guarded.
+    pub kernels: Vec<(String, String, bool)>,
+}
+
+/// What `ker audit` says the device TCB leaves unpinned.
+pub const DEVICE_UNPINNED_NOTE: &str = "system frameworks / transitive dynamic deps: unpinned";
+
+impl DeviceAudit {
+    fn of(c: &Checked, effects_use_device: bool) -> DeviceAudit {
+        let used = !c.device_names.is_empty() || effects_use_device;
+        if !used {
+            return DeviceAudit::default();
+        }
+        let mut kernels: Vec<(String, String, bool)> = Vec::new();
+        if c.ok() {
+            if let Ok(p) = crate::lower::lower_program(c) {
+                kernels = p.device.kernels.iter().map(|k| (k.key.clone(), k.sha256.clone(), k.has_guard)).collect();
+            }
+        }
+        if kernels.is_empty() {
+            let mut keys: Vec<String> = c.typed.device_kernels.values().map(|k| k.key(&c.resolved)).collect();
+            keys.sort();
+            keys.dedup();
+            kernels = keys.into_iter().map(|k| (k, String::new(), false)).collect();
+        }
+        DeviceAudit { used, names: c.device_names.clone(), pins: c.device_pins.clone(), kernels }
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::from("\ndevice: Device (Foreign TCB, non-erasable)\n");
+        for n in &self.names {
+            match self.pins.iter().find(|p| &p.name == n) {
+                Some(p) => {
+                    let numerics = p.manifest.numerics.as_deref().unwrap_or("strict");
+                    out.push_str(&format!("  {n}: target {}, numerics {numerics}, dtypes [{}]\n", p.target, p.manifest.dtypes.join(", ")));
+                    out.push_str(&format!("    plugin   {} sha256:{}\n", p.plugin_path, p.plugin_sha256));
+                    out.push_str(&format!("    manifest {} sha256:{}\n", p.manifest_path, p.manifest_sha256));
+                    if let (Some(pp), Some(pd)) = (&p.provider_path, &p.provider_sha256) {
+                        out.push_str(&format!("    provider {pp} sha256:{pd}\n"));
+                    }
+                }
+                None if n == crate::device::REFERENCE_DEVICE => out.push_str(&format!("  {n}: built-in deterministic CPU oracle (accel ABI {})\n", crate::device::ACCEL_ABI_VERSION)),
+                None => out.push_str(&format!("  {n}: UNPINNED\n")),
+            }
+        }
+        for (k, sha, guarded) in &self.kernels {
+            let sha = if sha.is_empty() { String::new() } else { format!(" sha256:{sha}") };
+            out.push_str(&format!("  kernel {k}{sha}{}\n", if *guarded { " (guarded: index-checked)" } else { "" }));
+        }
+        out.push_str(&format!("  note: {DEVICE_UNPINNED_NOTE}\n"));
+        out
+    }
+
+    pub fn to_json(&self) -> Json {
+        if !self.used {
+            return Json::Null;
+        }
+        let devices: Vec<Json> = self
+            .names
+            .iter()
+            .map(|n| {
+                let o = Json::obj().with("name", n.as_str());
+                match self.pins.iter().find(|p| &p.name == n) {
+                    Some(p) => o
+                        .with("builtin", false)
+                        .with("target", p.target.as_str())
+                        .with("numerics", p.manifest.numerics.as_deref().map(Json::from).unwrap_or(Json::Null))
+                        .with("dtypes", p.manifest.dtypes.clone())
+                        .with("plugin", p.plugin_path.as_str())
+                        .with("plugin_sha256", p.plugin_sha256.as_str())
+                        .with("manifest", p.manifest_path.as_str())
+                        .with("manifest_sha256", p.manifest_sha256.as_str())
+                        .with("provider", p.provider_path.as_deref().map(Json::from).unwrap_or(Json::Null))
+                        .with("provider_sha256", p.provider_sha256.as_deref().map(Json::from).unwrap_or(Json::Null))
+                        .with("abi", p.abi_major as i64),
+                    None => o.with("builtin", n == crate::device::REFERENCE_DEVICE).with("target", if n == crate::device::REFERENCE_DEVICE { "reference:0" } else { "" }),
+                }
+            })
+            .collect();
+        let kernels: Vec<Json> = self.kernels.iter().map(|(k, sha, g)| Json::obj().with("name", k.as_str()).with("sha256", sha.as_str()).with("guarded", *g)).collect();
+        Json::obj()
+            .with("capability", "Device")
+            .with("tcb", "Foreign")
+            .with("erasable", false)
+            .with("accel_abi_version", crate::device::ACCEL_ABI_VERSION as i64)
+            .with("devices", Json::Array(devices))
+            .with("kernels", Json::Array(kernels))
+            .with("note", DEVICE_UNPINNED_NOTE)
+    }
 }
 
 /// v0.8 `ker audit` numerics section.
@@ -1218,6 +1323,7 @@ pub fn audit(c: &Checked) -> Audit {
         _ => vec![],
     };
     let entry_file = c.sources.get(c.entry);
+    let effects_use_device = entries.iter().any(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "DeviceOpen" || l.starts_with("Device")));
     Audit {
         file: entry_file.name.clone(),
         source_digest: entry_file.sha256_digest().to_string(),
@@ -1226,6 +1332,7 @@ pub fn audit(c: &Checked) -> Audit {
         program,
         laws: law_entries(c),
         numerical: NumericalAudit::of(c),
+        device: DeviceAudit::of(c, effects_use_device),
     }
 }
 
@@ -1319,6 +1426,9 @@ impl Audit {
         if self.numerical.is_interesting() {
             out.push_str(&self.numerical.render());
         }
+        if self.device.used {
+            out.push_str(&self.device.render());
+        }
         out
     }
 
@@ -1331,6 +1441,7 @@ impl Audit {
             .with("source_digest", self.source_digest.as_str())
             .with("program", self.program.clone())
             .with("numerical", self.numerical.to_json())
+            .with("device", self.device.to_json())
             .with(
                 "definitions",
                 Json::Array(

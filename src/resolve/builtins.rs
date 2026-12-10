@@ -107,19 +107,51 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("__reduce_sum_for1", Some("tensor"), "((i) -> t ! e) -> t ! e", &[("Ix", "i")], "Internal: `reduce_sum(for i => e)`."),
     ("__reduce_sum_for2", Some("tensor"), "((i, j) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j")], "Internal: `reduce_sum(for i, j => e)`."),
     ("__reduce_sum_for3", Some("tensor"), "((i, j, k) -> t ! e) -> t ! e", &[("Ix", "i"), ("Ix", "j"), ("Ix", "k")], "Internal: `reduce_sum(for i, j, k => e)`."),
-    ("grad", Some("ad"), "((p) -> Float ! e) -> total (p) -> p", &[], "The gradient of a scalar function of tensors (compile-time reverse mode)."),
-    ("value_and_grad", Some("ad"), "((p) -> Float ! e) -> total (p) -> (Float, p)", &[], "The value and the gradient."),
+    ("grad", Some("ad"), "((p) -> l ! e) -> total (p) -> p", &[], "The gradient of a scalar function of tensors (compile-time reverse mode); the loss is a `Float`, `F32`, `F16` or `BF16` scalar."),
+    ("value_and_grad", Some("ad"), "((p) -> l ! e) -> total (p) -> (l, p)", &[], "The value (at the loss's own scalar dtype) and the gradient."),
     ("jvp", Some("ad"), "((p) -> q ! e, p, p) -> (q, q)", &[], "jvp(f, x, v): f(x) and the forward-mode derivative along v."),
     ("vjp", Some("ad"), "((p) -> q ! e, p, q) -> (q, p)", &[], "vjp(f, x, ct): f(x) and the reverse-mode cotangent pullback."),
     ("stop_gradient", Some("ad"), "(a) -> a", &[], "The identity, with no gradient flowing through it."),
     ("ordinal", Some("ix"), "(i) -> Int", &[("Ix", "i")], "The position of an index in its index set."),
     ("from_int", Some("ix"), "(Int) -> Option[i]", &[("Ix", "i")], "The index at a position, `None` when out of range."),
     ("same_bits", Some("float"), "(Float, Float) -> Bool", &[], "Bitwise equality (tells -0.0 from 0.0 and NaN payloads apart)."),
+    // ---- v1.1: std::device ------------------------------------------------
+    // The surface operations are typed by the checker itself (the session
+    // handle `Device[d]` and the scoped effect `Device@d` have no surface
+    // syntax); these signatures only name their arity and are never used
+    // for a first-class value (`E_DEVICE_VALUE`).
+    ("open", Some("device"), "(String, (Unit) -> a) -> a", &[], "with gpu <- device::open(\"metal\"): a scoped accelerator session `Device@d` (the name is a string literal; anything but the built-in \"reference\" is pinned in `ker.caps`)."),
+    ("compile", Some("device"), "(a, b) -> c", &[], "device::compile(gpu, k): the `@kernel` `k` (or `ad::grad` / `ad::value_and_grad` of a kernel-eligible `total fn`) as a callable over `DeviceTensor`s on `gpu`."),
+    ("to_device", Some("device"), "(a, Tensor[t, s]) -> b", &[], "device::to_device(gpu, t): a copy of a host tensor on the device."),
+    ("to_host", Some("device"), "(a, b) -> Tensor[t, s]", &[], "device::to_host(gpu, dt): a host copy of a device tensor (waits for it)."),
+    ("sync", Some("device"), "(a) -> Unit", &[], "device::sync(gpu): wait for every pending command on the session."),
+    ("info", Some("device"), "(a) -> String", &[], "device::info(gpu): the session's verified capability string."),
+    // The host primitives behind them (status-returning: 0 is success, 1..6
+    // a `DeviceError` tag whose message `device_take_err` returns).
+    ("device_open", Some("prim"), "(String) -> Int ! {DeviceOpen}", &[], "Internal: open a device session (status)."),
+    ("device_close", Some("prim"), "(Int) -> Unit", &[], "Internal: close a device session (releasing what is still on it)."),
+    ("device_take_handle", Some("prim"), "() -> Int", &[], "Internal: the handle the last device primitive produced."),
+    ("device_take_err", Some("prim"), "() -> String", &[], "Internal: the message of the last device failure."),
+    ("device_take_tensor", Some("prim"), "() -> Tensor[t, s]", &[], "Internal: the host tensor the last download produced."),
+    ("device_take_outputs", Some("prim"), "() -> Array[Int]", &[], "Internal: the output handles of the last kernel run."),
+    ("device_upload", Some("prim"), "(Int, Tensor[t, s]) -> Int", &[], "Internal: copy a host tensor to a session (status)."),
+    ("device_download", Some("prim"), "(Int, Int) -> Int", &[], "Internal: copy a device tensor to the host (status)."),
+    ("device_sync", Some("prim"), "(Int) -> Int", &[], "Internal: drain a session (status)."),
+    ("device_info", Some("prim"), "(Int) -> String", &[], "Internal: a session's capability string."),
+    ("device_kernel", Some("prim"), "(a, String) -> Int", &[], "Internal: the evaluator's handle on a compiled kernel's function (0 natively)."),
+    ("device_compile", Some("prim"), "(Int, String, Int) -> Int", &[], "Internal: compile a baked kernel spec on a session (status)."),
+    ("device_run", Some("prim"), "(Int, Int, Array[Int]) -> Int", &[], "Internal: run a compiled kernel on input handles (status); a donated input is consumed."),
+    ("device_donate", Some("prim"), "(Int) -> Int", &[], "Internal: mark a device tensor handle for donation to the next kernel run."),
 ];
+
+/// v1.1: the `std::device` operations the checker types itself.
+pub fn is_device_op(module: Option<&str>, name: &str) -> bool {
+    module == Some("device") && matches!(name, "open" | "compile" | "to_device" | "to_host" | "sync" | "info")
+}
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix", "device"];
 
 /// Prelude types (with their constructors) that live in a `std` sub-module
 /// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.

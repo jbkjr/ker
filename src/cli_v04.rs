@@ -669,7 +669,10 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
     let defs: Vec<_> = c.resolved.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Test | DefKind::Prop) && scope.modules.contains(&d.module)).map(|d| (d.id, d.source, d.name.clone(), d.kind)).collect();
     for (id, source, name, kind) in defs {
         let ident = (c.sources.get(source).name.clone(), name);
-        let is_itest = kind == DefKind::Test && live.contains(&ident);
+        // v1.1: a test on a live device is an itest (never cached); one on
+        // the deterministic oracle keys on the accelerator ABI and digests.
+        let (accel_key, live_device) = crate::device_checks::test_device_key(&c.resolved, id, &c.device_pins);
+        let is_itest = (kind == DefKind::Test && live.contains(&ident)) || live_device;
         let key = HermeticTestKey {
             semantic_dep_hash: test_behaviour_hash(&mut engine, c, id),
             compiler_build_id: crate::pkg::compiler_build_id().to_string(),
@@ -679,7 +682,7 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
             profile_opt_level: profile.to_string(),
             cc_id_and_flags_incl_sanitizers: "none".to_string(),
             contract_mode: contract_mode.to_string(),
-            foreign_lib_digests: Vec::new(),
+            foreign_lib_digests: accel_key,
             fixture_digests: Vec::new(),
             seed,
             samples,
@@ -752,7 +755,7 @@ fn package_test(opts: &Opts, root: &Path, wb: &WorkspaceBuild, c: &Checked, scop
     let mut itest_ran = 0usize;
     for o in &report.outcomes {
         let ident = crate::eval::test_identity(&p, o.source, &o.name);
-        if live.contains(&ident) {
+        if live.contains(&ident) || keys.get(&ident).is_some_and(|(_, itest)| *itest) {
             itest_ran += 1;
             continue;
         }

@@ -429,6 +429,8 @@ pub(crate) struct Machine<'p, 'h> {
     class_ids: HashMap<String, u32>,
     /// v0.6: the `std::shared` cells (`prim::shared_new` returns an index).
     pub(super) shared_cells: Vec<Value<'p>>,
+    /// v1.1: the `std::device` sessions, tensors and kernels.
+    pub(super) device: super::device::DeviceState<'p>,
     /// v1.0-final (Fable H1): the prelude's `par_map` instances (the
     /// functions native lowering replaces with `kt_par_map`), whose
     /// arguments may not hold a continuation, as on native.
@@ -539,6 +541,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             fn_class: vec![u32::MAX; prog.functions.len()],
             class_ids: HashMap::new(),
             shared_cells: Vec::new(),
+            device: Default::default(),
             // The same test as native `par_map_prim`.
             par_map_fns: prog
                 .functions
@@ -645,7 +648,7 @@ impl<'p, 'h> Machine<'p, 'h> {
 
     /// Call `func(args)` from inside a builtin, on a stack of its own (the
     /// current activation is restored afterwards).
-    fn call_nested(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
+    pub(super) fn call_nested(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
         let stack = std::mem::take(&mut self.stack);
         let env = std::mem::take(&mut self.env);
         let ev = std::mem::take(&mut self.pending_ev);

@@ -953,6 +953,9 @@ impl ValidatedModule {
 struct RegionInfo {
     args: Vec<TType>,
     returns: Option<Vec<TType>>,
+    /// v1.1: the values the region's `stablehlo.return` names (so a guard
+    /// `reduce` can be checked to combine with `and`).
+    ret_names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -977,6 +980,9 @@ struct OpRec {
     name: String,
     operands: Vec<String>,
     attrs: String,
+    /// v1.1: for an op with a region (`reduce`), the op that computes the
+    /// first region's returned value (`stablehlo.and` for a guard).
+    body: Option<String>,
 }
 
 #[derive(Default)]
@@ -1825,12 +1831,13 @@ impl Validator {
             self.err(line, "stablehlo.return outside a region");
             return;
         }
-        if let Some((_, types)) = self.operands_and_types(line, rest) {
+        if let Some((names, types)) = self.operands_and_types(line, rest) {
             if let Some(Frame::Region(p)) = self.frames.last_mut() {
                 if let Some(r) = p.regions.last_mut() {
                     if r.returns.replace(types).is_some() {
                         self.errors.push(format!("line {}: region returns twice", line));
                     }
+                    r.ret_names = names;
                 }
             }
         }
@@ -1933,7 +1940,8 @@ impl Validator {
         if let Err(e) = check_op(name, &actual, &results, attrs, regions) {
             self.err(line, e);
         }
-        let rec = OpRec { name: name.to_string(), operands: operands.to_vec(), attrs: attrs.to_string() };
+        let body = regions.first().and_then(|r| r.ret_names.first()).and_then(|v| self.defs.get(v)).map(|d| d.name.clone());
+        let rec = OpRec { name: name.to_string(), operands: operands.to_vec(), attrs: attrs.to_string(), body };
         if count == 1 {
             self.define(line, base, results[0].clone());
             self.defs.insert(base.to_string(), rec);
@@ -1965,30 +1973,53 @@ impl Validator {
     }
 
     /// Every gather's (and scatter's) indices must feed `compare GE 0` and
-    /// `compare LT dim` ops in the dataflow of a returned `tensor<i1>`.
+    /// `compare LT dim` ops that the *trailing* returned `tensor<i1>` is a
+    /// conjunction of (v1.1): from that flag down to each compare, the only
+    /// ops allowed are `stablehlo.and`, a `stablehlo.reduce` whose body is
+    /// `stablehlo.and` with a `dense<true>` init, and `dense<true>`
+    /// constants. A compare reached through `or`, `xor`, `not`, `select` or
+    /// anything else guards nothing (`or` is true when either side is), so
+    /// such a flag is rejected rather than counted.
     fn check_guards(&mut self) {
         if self.indexed.is_empty() {
             return;
         }
         let i1 = TType { dims: vec![], elem: "i1".into() };
-        let roots: Vec<String> = self.returned.iter().filter(|v| self.types.get(*v) == Some(&i1)).cloned().collect();
-        if roots.is_empty() {
-            self.errors.push("stablehlo.gather/scatter is emitted but the function returns no tensor<i1> index-validity guard".into());
+        let Some(root) = self.returned.last().filter(|v| self.types.get(*v) == Some(&i1)).cloned() else {
+            self.errors.push("stablehlo.gather/scatter is emitted but the function returns no trailing tensor<i1> index-validity guard".into());
             return;
-        }
+        };
         let mut seen: HashSet<String> = HashSet::new();
-        let mut stack = roots;
+        let mut stack = vec![root];
         let mut compares: Vec<OpRec> = Vec::new();
+        let mut broken: Option<String> = None;
+        let is_true = |defs: &HashMap<String, OpRec>, v: &str| defs.get(v).is_some_and(|r| r.name == "stablehlo.constant" && r.attrs.contains("dense<true>"));
         while let Some(v) = stack.pop() {
             if !seen.insert(v.clone()) {
                 continue;
             }
-            if let Some(rec) = self.defs.get(&v) {
-                if rec.name == "stablehlo.compare" {
-                    compares.push(rec.clone());
+            let Some(rec) = self.defs.get(&v) else {
+                // A function argument or block argument: not a conjunction
+                // of index checks.
+                broken.get_or_insert_with(|| format!("{} (not computed by a guard op)", v));
+                continue;
+            };
+            match rec.name.as_str() {
+                "stablehlo.compare" => compares.push(rec.clone()),
+                "stablehlo.and" => stack.extend(rec.operands.iter().cloned()),
+                "stablehlo.reduce" if rec.body.as_deref() == Some("stablehlo.and") && rec.operands.get(1).is_some_and(|i| is_true(&self.defs, i)) => {
+                    stack.extend(rec.operands.first().cloned());
                 }
-                stack.extend(rec.operands.iter().cloned());
+                "stablehlo.constant" if rec.attrs.contains("dense<true>") => {}
+                other => {
+                    let what = if other == "stablehlo.reduce" { format!("{} (a reduce that is not an `and` from `dense<true>`)", other) } else { other.to_string() };
+                    broken.get_or_insert(what);
+                }
             }
+        }
+        if let Some(op) = broken {
+            self.errors.push(format!("the trailing tensor<i1> index-validity guard must be a conjunction (`stablehlo.and` / an `and` reduce) of `0 <= idx` and `idx < dim` compares, but it is combined through {}", op));
+            return;
         }
         let defs = &self.defs;
         let is_const = |v: &str, val: usize| {
@@ -2244,6 +2275,11 @@ mod tests {
         rejects(&GOLDEN.replace("return %3, %12, %11 : tensor<2xf32>, tensor<4x3xf32>, tensor<i1>", "return %3, %12, %3 : tensor<2xf32>, tensor<4x3xf32>, tensor<2xf32>"), "guard");
         rejects(&GOLDEN.replace("%7 = \"stablehlo.compare\"(%arg2, %5) {comparison_direction = #stablehlo<comparison_direction GE>}", "%7 = \"stablehlo.compare\"(%arg2, %5) {comparison_direction = #stablehlo<comparison_direction NE>}"), "guard");
         rejects(&GOLDEN.replace("return %3, %12, %11", "return %12, %3, %11"), "type");
+        // v1.1: the guard must be a conjunction: `or` (elementwise or as the
+        // reduce combiner) and a `false` reduce init guard nothing.
+        rejects(&GOLDEN.replace("%9 = stablehlo.and %7, %8", "%9 = stablehlo.or %7, %8"), "conjunction");
+        rejects(&GOLDEN.replace("%r = stablehlo.and %p, %q", "%r = stablehlo.or %p, %q"), "conjunction");
+        rejects(&GOLDEN.replace("%10 = stablehlo.constant dense<true>", "%10 = stablehlo.constant dense<false>"), "conjunction");
         rejects(GOLDEN.trim_end().trim_end_matches('}'), "unclosed");
         rejects(&GOLDEN.replace("%1 = stablehlo.add", "%1 = stablehlo.frobnicate"), "unknown");
         rejects(&GOLDEN.replace("stablehlo.return %c : tensor<f32>", "stablehlo.return %c, %c : tensor<f32>, tensor<f32>"), "reduce");

@@ -3386,6 +3386,7 @@ impl<'a> LowerCtx<'a> {
             tco: self.mir.tco_defs.clone(),
             tail_cycles: self.tail_loops.looped,
             export_tensor_params: BTreeMap::new(),
+            device: Default::default(),
         }
     }
 }

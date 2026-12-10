@@ -661,6 +661,14 @@ fn compile_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> 
     }
     flags.push("-I".into());
     flags.push(tc.rt.include_dir.clone().into());
+    // v1.1: a `Device` unit (or the device runtime itself) also sees
+    // `rt_device.h` / `ker_accel_abi.h`.
+    if c.contains("#include \"rt_device.h\"") {
+        if let Some(d) = super::device_runtime_dir() {
+            flags.push("-I".into());
+            flags.push(d.into());
+        }
+    }
     flags.push("-c".into());
     flags.push(c_path.clone().into());
     flags.push("-o".into());
@@ -684,7 +692,10 @@ fn compile_object(tc: &Toolchain, opts: &NativeOptions, c: &str, obj: &Path) -> 
 fn lower(program: &Program, opts: &NativeOptions) -> Result<(crate::lir::Lir, crate::lower_mir::LoweredProgram), NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
-    let lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| super::fbip_error(program, &e).unwrap_or_else(|| super::lir_errors("lowering", e)))?;
+    let mut lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| super::fbip_error(program, &e).unwrap_or_else(|| super::lir_errors("lowering", e)))?;
+    if program.device.used {
+        lir.device = program.device.clone();
+    }
     if let Some(e) = tco_errors(program, &lir).into_iter().next() {
         return Err(e);
     }
@@ -745,6 +756,7 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
     .map_err(crate::fs_atomic::FsAtomicError::into_native_error)?;
     let native_flags = native.link_flags()?;
     let tc = toolchain(opts)?;
+    let device_dir = super::device_runtime(program)?;
     let (lir, lowered) = lower(program, opts)?;
     let Some(entry) = lowered.entry.clone() else {
         return Err(NativeError::new("E_NATIVE_UNSUPPORTED", "the program has no `main` function to build"));
@@ -794,6 +806,18 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
             flags.push(obj.clone().into());
         }
     }
+    // v1.1: only a `Device` program links the device runtime.
+    if let Some(d) = &device_dir {
+        let src = std::fs::read_to_string(d.join("rt_device.c")).map_err(io)?;
+        let key = crate::sha256::sha256_hex(format!("{}\n{}", profile_key(opts, &tc), src).as_bytes());
+        let dev_obj = cache_dir.join(format!("rt_device-{}.o", &key[..24]));
+        if !dev_obj.is_file() {
+            let (ms, w) = compile_object(&tc, opts, &src, &dev_obj)?;
+            compile_ms += ms;
+            warnings.extend(w);
+        }
+        flags.push(dev_obj.into());
+    }
     let n_objects = native.objects.len();
     flags.extend(native_flags.iter().take(n_objects).cloned());
     flags.push(tc.rt.archive_path.clone().into());
@@ -831,6 +855,9 @@ pub fn build_linked_binary_with_native(program: &Program, opts: &NativeOptions, 
     flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&tc.rt_opts).into_iter().map(Into::into));
     flags.push("-lm".into());
+    if device_dir.is_some() && !cfg!(target_os = "macos") {
+        flags.push("-ldl".into());
+    }
     let start = std::time::Instant::now();
     let cc = tc.argv.join(" ");
     let result = Command::new(&tc.argv[0]).args(&tc.argv[1..]).args(&flags).output().map_err(|e| {

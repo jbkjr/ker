@@ -260,12 +260,40 @@ fn kt_tensor_dtype_code(d: crate::tensor::DType) -> u16 {
     }
 }
 
+/// v1.1: the device runtime's sources (`rt_device.{h,c}` and
+/// `ker_accel_abi.h` in the `runtime/` directory of the source tree this
+/// `ker` was built from), when present. Only a unit that uses `Device`
+/// compiles and links `rt_device.c` (plus `-ldl` on Linux); no other unit
+/// ever includes `rt_device.h` or references `dlopen`.
+pub fn device_runtime_dir() -> Option<PathBuf> {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+    (d.join("rt_device.c").is_file() && d.join("rt_device.h").is_file() && d.join("ker_accel_abi.h").is_file()).then_some(d)
+}
+
+/// [`device_runtime_dir`] for a program that uses `Device` (`None` for one
+/// that does not).
+pub fn device_runtime(program: &Program) -> Result<Option<PathBuf>, NativeError> {
+    if !program.device.used {
+        return Ok(None);
+    }
+    match device_runtime_dir() {
+        Some(d) => Ok(Some(d)),
+        None => Err(NativeError::new(
+            "E_NATIVE_UNSUPPORTED",
+            "this program uses `std::device`, but this `ker` has no device runtime (runtime/rt_device.c): run it with `ker run --eval`",
+        )),
+    }
+}
+
 /// Core IR → MIR → LIR → C11 (`runtime_v2.h`).
 fn lower(program: &Program, opts: &NativeOptions) -> Result<Lowered, NativeError> {
     crate::core_ir::verify(program).map_err(|e| NativeError::new("E_INTERNAL_IR", e.join("; ")))?;
     let lowered = crate::lower_mir::lower_core_to_mir_full(program, opts)?;
     let functions = lowered.mir.defs.len();
     let mut lir = crate::lower_lir::lower_mir_to_lir(&lowered.mir).map_err(|e| fbip_error(program, &e).unwrap_or_else(|| lir_errors("lowering", e)))?;
+    if program.device.used {
+        lir.device = program.device.clone();
+    }
     if opts.shared {
         for &fid in &program.exports {
             if let (Some(Some(sym)), Some(func)) = (lowered.fn_syms.get(fid.index()), program.functions.get(fid.index())) {
@@ -385,6 +413,7 @@ pub fn build_binary(
     if (opts.emit_header.is_some() || opts.emit_python.is_some()) && !opts.shared {
         return Err(NativeError::new("E_NATIVE_UNSUPPORTED", "`--emit-header` / `--emit-python` need `--shared`"));
     }
+    let device_dir = device_runtime(program)?;
     let io = |e: std::io::Error| NativeError::new("E_IO", e.to_string());
     // A shared library gets the platform extension unless one was given.
     let out_path = if opts.shared && opts.output.extension().is_none() {
@@ -504,7 +533,15 @@ pub fn build_binary(
     flags.push("-Wno-tautological-compare".into());
     flags.push("-I".into());
     flags.push(rt.include_dir.clone().into());
+    if let Some(d) = &device_dir {
+        flags.push("-I".into());
+        flags.push(d.clone().into());
+    }
     flags.push(path.clone().into());
+    // v1.1: only a `Device` unit compiles in the device runtime.
+    if let Some(d) = &device_dir {
+        flags.push(d.join("rt_device.c").into());
+    }
     flags.push("-x".into());
     flags.push("none".into());
     flags.push(rt.archive_path.clone().into());
@@ -529,6 +566,9 @@ pub fn build_binary(
     flags.push(link_tmp.clone().into());
     flags.extend(crate::native_rt::link_args(&rt_opts).into_iter().map(Into::into));
     flags.push("-lm".into());
+    if device_dir.is_some() && !cfg!(target_os = "macos") {
+        flags.push("-ldl".into());
+    }
     let argv = rt_opts.cc.clone();
     let version_text = Command::new(&argv[0])
         .args(&argv[1..])

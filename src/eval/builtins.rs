@@ -295,6 +295,9 @@ impl<'p, 'h> Machine<'p, 'h> {
             }
         }
         Ok(match op {
+            DeviceOpen | DeviceClose | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceUpload | DeviceDownload | DeviceSync | DeviceInfo | DeviceKernel | DeviceCompile | DeviceRun | DeviceDonate => {
+                return self.device_builtin(op, a, b, c);
+            }
             Tensor(t) => {
                 let _ = c;
                 return self.tensor_builtin(t, args, mv);

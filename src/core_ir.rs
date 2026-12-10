@@ -332,6 +332,8 @@ pub struct Program {
     /// Functions a shared library exports (`ker build --shared`): the
     /// entry module's non-generic functions. Empty otherwise.
     pub exports: Vec<FnId>,
+    /// v1.1: the program's `std::device` use (pins and baked kernels).
+    pub device: crate::device::DeviceUnit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -880,6 +882,53 @@ pub enum BuiltinOp {
     /// `ad::stop_gradient(x)`: the identity at run time; a gradient barrier
     /// for the AD pass.
     AdStopGradient,
+    // ---- v1.1 `std::device` (IR additive) --------------------------------
+    // The host primitives behind `device::*` (status-returning: 0 is
+    // success, 1..6 a `DeviceError` tag; `DeviceTake*` fetch the result
+    // or the failure message of the last one). Every one is effectful.
+    /// `prim::device_open(name)`: open the session `name` (status).
+    DeviceOpen,
+    /// `prim::device_close(h)`: close session `h`, releasing what is still on it.
+    DeviceClose,
+    /// `prim::device_take_handle()`: the handle the last primitive produced.
+    DeviceTakeHandle,
+    /// `prim::device_take_err()`: the message of the last failure.
+    DeviceTakeErr,
+    /// `prim::device_take_tensor()`: the host tensor the last download produced.
+    DeviceTakeTensor,
+    /// `prim::device_take_outputs()`: the output handles of the last run.
+    DeviceTakeOutputs,
+    /// `prim::device_upload(h, t)`: copy host tensor `t` to session `h` (status).
+    DeviceUpload,
+    /// `prim::device_download(h, x)`: copy device tensor `x` to the host (status).
+    DeviceDownload,
+    /// `prim::device_sync(h)`: wait for session `h` (status).
+    DeviceSync,
+    /// `prim::device_info(h)`: the session's capability string.
+    DeviceInfo,
+    /// `prim::device_kernel(k, key)`: the evaluator's handle on kernel
+    /// function value `k`, whose spec is `key` in `Program::device` (`0`
+    /// natively, where kernels are baked StableHLO).
+    DeviceKernel,
+    /// `prim::device_compile(h, key, k)`: compile the kernel spec `key`
+    /// (`Program::device`) on session `h` (status; the program follows).
+    DeviceCompile,
+    /// `prim::device_run(h, p, ins)`: run program `p` on input handles
+    /// `ins` (status; the outputs follow). A donated input is consumed.
+    DeviceRun,
+    /// `prim::device_donate(x)`: mark handle `x` for donation (returns `x`).
+    DeviceDonate,
+}
+
+impl BuiltinOp {
+    /// v1.1: a `std::device` host primitive.
+    pub fn is_device(self) -> bool {
+        use BuiltinOp::*;
+        matches!(
+            self,
+            DeviceOpen | DeviceClose | DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceUpload | DeviceDownload | DeviceSync | DeviceInfo | DeviceKernel | DeviceCompile | DeviceRun | DeviceDonate
+        )
+    }
 }
 
 /// v0.8 `std::tensor` primitives. Shapes and axes travel as `Array[Int]`
@@ -1015,6 +1064,9 @@ impl BuiltinOp {
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
+            DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs => 0,
+            DeviceOpen | DeviceClose | DeviceSync | DeviceInfo | DeviceDonate => 1,
+            DeviceCompile | DeviceRun => 3,
             Tensor(op) => op.arity(),
             AdGrad | AdValueAndGrad | AdStopGradient => 1,
             AdJvp | AdVjp => 3,

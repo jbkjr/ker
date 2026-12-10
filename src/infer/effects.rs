@@ -907,8 +907,16 @@ impl<'r> Infer<'r> {
             Pred::Data(t) => {
                 let z = self.s.zonk(t);
                 let mut bad = false;
-                z.walk(&mut |x| bad |= matches!(x, Ty::Fn(..) | Ty::Con(TyCon::Cont | TyCon::Cap(_), _)));
-                if bad {
+                let mut device = false;
+                z.walk(&mut |x| {
+                    bad |= matches!(x, Ty::Fn(..) | Ty::Con(TyCon::Cont | TyCon::Cap(_), _));
+                    device |= self.is_device_tensor(x);
+                });
+                if device && !bad {
+                    // v1.1: a device tensor is a handle into its session.
+                    let msg = format!("This needs plain data, but `{}` contains a device tensor (copy it back with `device::to_host` first).", self.show(&z));
+                    self.error("E_NOT_DATA", span, msg);
+                } else if bad {
                     let msg = format!("This needs plain data, but `{}` contains functions, continuations or capabilities.", self.show(&z));
                     self.error("E_NOT_DATA", span, msg);
                 }
@@ -1111,6 +1119,8 @@ impl<'r> Infer<'r> {
             match x {
                 Ty::Con(TyCon::Cont, _) => why = Some(("it contains a continuation (`resume`)".to_string(), "Resume inside the handler clause instead of capturing the continuation.".to_string())),
                 Ty::Con(TyCon::Cap(e), _) if !self.r.effect(*e).thread_safe => why = Some((format!("it contains the thread-affine capability `{}`", self.r.effect(*e).name), handle_first.to_string())),
+                // v1.1: a device tensor belongs to its session's thread.
+                _ if self.is_device_tensor(x) => why = Some(("it contains a `DeviceTensor`, which belongs to the device session (and thread) that made it".to_string(), "Copy it to the host with `device::to_host` and send the host tensor.".to_string())),
                 Ty::Fn(_, _, row) => {
                     for (l, _) in self.s.zonk(row).row_parts().0 {
                         if !self.thread_safe_label(&l) {

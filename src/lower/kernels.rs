@@ -82,7 +82,7 @@ pub fn emit_kernels_in(c: &Checked, scope: Option<&BTreeSet<usize>>) -> Result<V
     if !generic.is_empty() {
         return Err(generic);
     }
-    let prog = super::lower_program_rooted(c, c.opts.release, c.opts.contracts_verify_proved, &defs)?;
+    let (prog, halves) = super::lower_program_halves(c, c.opts.release, c.opts.contracts_verify_proved, &defs)?;
     // Module names: the kernel's name, qualified by its module path when two
     // kernels share a name (`mod__fn`), so `module @name` never collides.
     let module_name = |d: DefId| -> String {
@@ -106,8 +106,10 @@ pub fn emit_kernels_in(c: &Checked, scope: Option<&BTreeSet<usize>>) -> Result<V
             continue;
         };
         let f = &prog.functions[fid.0 as usize];
-        let trees: Result<Vec<_>, String> = f.params.iter().map(|(_, t)| super::ad_pass::arg_tree(t)).collect();
-        let ret = super::ad_pass::arg_tree(&f.ret);
+        // v1.1: `F16` / `BF16` scalar parameters and results keep their dtype.
+        let fh = halves.get(&fid).cloned().unwrap_or_default();
+        let trees: Result<Vec<_>, String> = f.params.iter().enumerate().map(|(k, (_, t))| super::ad_pass::arg_tree_h(t, fh.param(k))).collect();
+        let ret = super::ad_pass::arg_tree_h(&f.ret, &fh.ret);
         let (args, ret) = match (trees, ret) {
             (Ok(a), Ok(r)) => (a, r),
             (Err(m), _) | (_, Err(m)) => {

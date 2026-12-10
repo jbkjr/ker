@@ -1870,3 +1870,111 @@ total fn net__close_listener(l: Listener) -> Unit ! Net {
   let Listener(h) = l
   net_close(h)
 }
+
+// ---------------------------------------------------------------------------
+// `std::device` (v1.1): accelerator sessions. `with gpu <- device::open("metal")`
+// mints a scoped session `Device[d]` (the capability `Device@d`); the scope's
+// end closes it (normally or not), draining every pending command and
+// releasing every tensor still on the device. The `device::` operations are
+// typed by the checker; these are the host primitives behind them.
+
+/// Opening an accelerator session (`device::open`). The runtime provides
+/// it; `ker.caps` grants it (and `Device@d`) as the `Device` capability.
+pub effect DeviceOpen {}
+
+/// An open accelerator session (`Device[d]`): its effect `Device@d` is
+/// running on the device. Thread-affine, never `Send` or `Data`.
+pub cap effect Device {}
+
+/// A tensor resident on session `d`'s device: an immutable value that
+/// `device::to_host` copies back. Neither `Send` nor `Data`.
+pub opaque type DeviceTensor[t, s, d] = DeviceTensorRepr(Int)
+
+/// Why a device operation failed.
+pub type DeviceError =
+  | Unavailable(String)
+  | Oom(String)
+  | DtypeUnsupported(String)
+  | OpUnsupported(String)
+  | Lost(String)
+  | PluginError(String)
+
+impl ToError[DeviceError] {
+  fn to_error(x) {
+    Error("device error: {show(x)}")
+  }
+}
+
+/// Internal: the `DeviceError` of a failed device primitive (status 1..6).
+total fn prim__device_error(status: Int) -> DeviceError {
+  let m = prim::device_take_err()
+  match status {
+    1 => Unavailable(m),
+    2 => Oom(m),
+    3 => DtypeUnsupported(m),
+    4 => OpUnsupported(m),
+    5 => Lost(m),
+    _ => PluginError(m),
+  }
+}
+
+/// Internal: throw unless a device primitive succeeded (status 0).
+total fn prim__device_check(status: Int) -> Unit ! Throw[DeviceError] {
+  if status != 0 {
+    throw(prim__device_error(status))
+  }
+}
+
+/// Internal: `device::open(name, body)`: open the session, run `body` on
+/// its handle and close it when the scope ends, however it ends.
+fn prim__device_session(name: String, body: (Int) -> r ! e) -> r ! {DeviceOpen, Throw[DeviceError] | e} where OneShot[e] {
+  prim__device_check(prim::device_open(name))
+  let h = prim::device_take_handle()
+  handle {
+    body(h)
+  } {
+    finally => prim::device_close(h),
+  }
+}
+
+/// Internal: `device::to_device`.
+total fn prim__device_upload(h: Int, x: Tensor[a, s]) -> DeviceTensor[a, s, d] ! Throw[DeviceError] {
+  prim__device_check(prim::device_upload(h, x))
+  DeviceTensorRepr(prim::device_take_handle())
+}
+
+/// Internal: `device::to_host`.
+total fn prim__device_download(h: Int, t: DeviceTensor[a, s, d]) -> Tensor[a, s] ! Throw[DeviceError] {
+  let DeviceTensorRepr(x) = t
+  prim__device_check(prim::device_download(h, x))
+  prim::device_take_tensor()
+}
+
+/// Internal: `device::sync`.
+total fn prim__device_sync(h: Int) -> Unit ! Throw[DeviceError] {
+  prim__device_check(prim::device_sync(h))
+}
+
+/// Internal: `device::info`.
+total fn prim__device_info(h: Int) -> String {
+  prim::device_info(h)
+}
+
+/// Internal: `device::compile`: the session's program for kernel spec `key`.
+total fn prim__device_compile(h: Int, key: String, k: Int) -> Int ! Throw[DeviceError] {
+  prim__device_check(prim::device_compile(h, key, k))
+  prim::device_take_handle()
+}
+
+/// Internal: run program `p` on the input handles; the output handles.
+total fn prim__device_run(h: Int, p: Int, ins: Array[Int]) -> Array[Int] ! Throw[DeviceError] {
+  prim__device_check(prim::device_run(h, p, ins))
+  prim::device_take_outputs()
+}
+
+/// `device::donate(t)`: `t` itself, which the next kernel run consumes (so
+/// it may reuse its buffer); the checker asserts `t` is not used again.
+total fn device__donate(t: DeviceTensor[a, s, d]) -> DeviceTensor[a, s, d] {
+  let DeviceTensorRepr(x) = t
+  DeviceTensorRepr(prim::device_donate(x))
+}
