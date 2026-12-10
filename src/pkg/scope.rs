@@ -24,8 +24,23 @@
 //! layer refuses with `E_NET_DENIED` before any socket is created. A
 //! dependency without a `Net` grant, or with no `net_hosts`, reaches no
 //! host (deny by default).
+//!
+//! v1.2: scopes follow the call chain, not just the package whose code
+//! performs the operation (the confused deputy: `app -> dep_a -> dep_b`,
+//! where `dep_b` is granted more than `dep_a`). Every function a
+//! restricted package reaches is instrumented for the *set* of restricted
+//! packages on the static call chain (cloned per chain, as standard-library
+//! code is cloned per package), and an operation needs the grant of every
+//! one of them: a file or `net_connect` / `net_listen` operation probes
+//! once per package in the chain (a path the first refuses stays refused);
+//! `Env.env_var`, `Net.net_dial` and `Process.spawn` ask the synthetic
+//! host effect `CapsScope` (never handled, never recorded), whose answer
+//! carries the whole chain's `env_vars` / `net_hosts` (see
+//! [`crate::host::caps_scope_env`], [`crate::host::caps_scope_dial`] and
+//! [`crate::host::caps_scope_spawn`]). Environment names never go into a
+//! `ReadFS` probe path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::caps::{Capability, CapsFile, CAPS_FILE};
@@ -111,6 +126,13 @@ impl ScopePolicy {
                 _ => Vec::new(),
             };
             scopes.insert(Capability::Net, Some(hosts));
+            // v1.2 `Env`: only the grant's exact `env_vars` (deny by
+            // default, as `net_hosts`).
+            let vars = match grant {
+                Some(g) if g.caps.contains(&Capability::Env) => caps.env_vars(name).to_vec(),
+                _ => Vec::new(),
+            };
+            scopes.insert(Capability::Env, Some(vars));
             packages.insert(name.clone(), DirScope { scopes });
         }
         Ok(ScopePolicy { packages })
@@ -119,7 +141,7 @@ impl ScopePolicy {
     /// A digest of the policy (part of a dependency object's stamp, since
     /// the object carries the probes).
     pub fn digest(&self) -> String {
-        let mut h = super::HashBuf::new("ker.caps.scope/v1");
+        let mut h = super::HashBuf::new("ker.caps.scope/v2");
         h.u64(self.packages.len() as u64);
         for (name, s) in &self.packages {
             h.str(name);
@@ -174,23 +196,42 @@ struct Probe {
     ok_tag: u32,
     err_tag: u32,
     ioe_ty: IrType,
+    /// The synthetic `CapsScope` effect (`scope_env`, `scope_dial`,
+    /// `scope_spawn`).
+    scope: EffectIdx,
 }
 
-/// The file-system operation `rhs` performs, if any: its capability.
-fn site(p: &Program, probe: EffectIdx, rhs: &IrRhs) -> Option<Capability> {
+/// What a scoped operation needs before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    /// A `ReadFS` probe of the path (or host) argument per package.
+    Probe(Capability),
+    /// `CapsScope.scope_env` on the name argument.
+    Env,
+    /// `CapsScope.scope_dial` on the host argument.
+    Dial,
+    /// `CapsScope.scope_spawn` before the spawn.
+    Spawn,
+}
+
+/// The scoped operation `rhs` performs, if any.
+fn site(p: &Program, probe: &[EffectIdx], rhs: &IrRhs) -> Option<Site> {
     match rhs {
-        IrRhs::Perform { effect, op, target: None, args, .. } if *effect != probe && !args.is_empty() => {
+        IrRhs::Perform { effect, op, target: None, args, .. } if !probe.contains(effect) && !args.is_empty() => {
             let ed = p.effects.get(effect.index())?;
             let name = ed.ops.get(*op as usize).map(|o| o.name.as_str());
             match (ed.host, ed.name.as_str(), name) {
-                (true, "ReadFS", Some("read_file")) => Some(Capability::ReadFS),
-                (true, "WriteFS", Some("write_file")) => Some(Capability::WriteFS),
-                (true, "Net", Some("net_connect" | "net_listen")) => Some(Capability::Net),
+                (true, "ReadFS", Some("read_file")) => Some(Site::Probe(Capability::ReadFS)),
+                (true, "WriteFS", Some("write_file")) => Some(Site::Probe(Capability::WriteFS)),
+                (true, "Net", Some("net_connect" | "net_listen")) => Some(Site::Probe(Capability::Net)),
+                (true, "Net", Some("net_dial")) => Some(Site::Dial),
+                (true, "Env", Some("env_var")) => Some(Site::Env),
+                (true, "Process", Some("spawn")) => Some(Site::Spawn),
                 _ => None,
             }
         }
-        IrRhs::Builtin { op: BuiltinOp::OpenReadDir, args, .. } if !args.is_empty() => Some(Capability::ReadDir),
-        IrRhs::Builtin { op: BuiltinOp::OpenWriteDir, args, .. } if !args.is_empty() => Some(Capability::WriteDir),
+        IrRhs::Builtin { op: BuiltinOp::OpenReadDir, args, .. } if !args.is_empty() => Some(Site::Probe(Capability::ReadDir)),
+        IrRhs::Builtin { op: BuiltinOp::OpenWriteDir, args, .. } if !args.is_empty() => Some(Site::Probe(Capability::WriteDir)),
         IrRhs::Mask { body, .. } | IrRhs::Dup { body, .. } => site(p, probe, body),
         _ => None,
     }
@@ -205,7 +246,8 @@ fn net_listen_site(p: &Program, rhs: &IrRhs) -> bool {
     }
 }
 
-/// The path argument of the operation in `rhs` (see [`site`]).
+/// The path (or host, or variable name) argument of the operation in
+/// `rhs` (see [`site`]).
 fn path_arg(rhs: &mut IrRhs) -> Option<&mut Atom> {
     match rhs {
         IrRhs::Perform { args, .. } | IrRhs::Builtin { args, .. } => args.first_mut(),
@@ -246,8 +288,8 @@ fn expr_refs(e: &IrExpr, out: &mut Vec<FnId>) {
     }
 }
 
-fn expr_has_site(p: &Program, probe: EffectIdx, e: &IrExpr) -> bool {
-    fn rhs_has(p: &Program, probe: EffectIdx, r: &IrRhs) -> bool {
+fn expr_has_site(p: &Program, probe: &[EffectIdx], e: &IrExpr) -> bool {
+    fn rhs_has(p: &Program, probe: &[EffectIdx], r: &IrRhs) -> bool {
         site(p, probe, r).is_some()
             || match r {
                 IrRhs::Expr(e) | IrRhs::Loop { body: e, .. } => expr_has_site(p, probe, e),
@@ -262,8 +304,11 @@ fn expr_has_site(p: &Program, probe: EffectIdx, e: &IrExpr) -> bool {
     }
 }
 
+/// A set of restricted packages on a static call chain (sorted).
+type Chain = Vec<String>;
+
 /// Instrument `p` for `policy` (see the module documentation). Returns the
-/// number of probes inserted.
+/// number of scope checks inserted.
 pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
     let restricted: BTreeMap<&str, &DirScope> = policy.packages.iter().filter(|(_, s)| s.restricted()).map(|(n, s)| (n.as_str(), s)).collect();
     if restricted.is_empty() {
@@ -275,21 +320,31 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
     let ioe_ty = IrType::Adt(ioe, vec![]);
     let res_ty = IrType::Adt(res, vec![IrType::String, ioe_ty.clone()]);
     let effect = EffectIdx(p.effects.len() as u32);
-    let probe = Probe { effect, res, res_ty: res_ty.clone(), ok_tag, err_tag, ioe_ty };
-    // Which functions belong to a restricted package, and which others (the
-    // standard library) reach a file operation.
-    let owner: Vec<Option<String>> = p.functions.iter().map(|f| p.sources.get(f.source as usize).and_then(|s| source_package(s)).filter(|n| restricted.contains_key(n)).map(str::to_string)).collect();
-    let is_pkg: Vec<bool> = p.functions.iter().map(|f| p.sources.get(f.source as usize).and_then(|s| source_package(s)).is_some()).collect();
-    let refs: Vec<Vec<FnId>> = p.functions.iter().map(|f| {
-        let mut v = Vec::new();
-        expr_refs(&f.body, &mut v);
-        v
-    }).collect();
-    let mut reach: Vec<bool> = p.functions.iter().enumerate().map(|(i, f)| !is_pkg[i] && expr_has_site(p, effect, &f.body)).collect();
+    let scope_eff = EffectIdx(p.effects.len() as u32 + 1);
+    let synthetic = [effect, scope_eff];
+    let probe = Probe { effect, res, res_ty: res_ty.clone(), ok_tag, err_tag, ioe_ty, scope: scope_eff };
+    // The restricted package each function belongs to (its home chain),
+    // and which functions reach a scoped operation (directly, or through
+    // functions they refer to).
+    let home: Vec<Chain> = p
+        .functions
+        .iter()
+        .map(|f| p.sources.get(f.source as usize).and_then(|s| source_package(s)).filter(|n| restricted.contains_key(n)).map(|n| vec![n.to_string()]).unwrap_or_default())
+        .collect();
+    let refs: Vec<Vec<FnId>> = p
+        .functions
+        .iter()
+        .map(|f| {
+            let mut v = Vec::new();
+            expr_refs(&f.body, &mut v);
+            v
+        })
+        .collect();
+    let mut reach: Vec<bool> = p.functions.iter().map(|f| expr_has_site(p, &synthetic, &f.body)).collect();
     loop {
         let mut changed = false;
         for i in 0..reach.len() {
-            if !reach[i] && !is_pkg[i] && refs[i].iter().any(|g| reach.get(g.index()).copied().unwrap_or(false)) {
+            if !reach[i] && refs[i].iter().any(|g| reach.get(g.index()).copied().unwrap_or(false)) {
                 reach[i] = true;
                 changed = true;
             }
@@ -306,45 +361,67 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
         host: true,
         cap: false,
     });
-    let mut clones: BTreeMap<(String, u32), FnId> = BTreeMap::new();
-    let mut work: Vec<(FnId, String)> = Vec::new();
-    for (i, o) in owner.iter().enumerate() {
-        if let Some(pkg) = o {
-            work.push((FnId(i as u32), pkg.clone()));
+    p.effects.push(EffectDef {
+        id: scope_eff,
+        name: "CapsScope".to_string(),
+        params: vec![],
+        ops: vec![
+            OpDef { name: "scope_env".to_string(), params: vec![IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
+            OpDef { name: "scope_dial".to_string(), params: vec![IrType::String, IrType::String], ret: IrType::String, multi: false, abort: false },
+            OpDef { name: "scope_spawn".to_string(), params: vec![IrType::String], ret: IrType::Unit, multi: false, abort: false },
+        ],
+        host: true,
+        cap: false,
+    });
+    // Clones start from the functions as lowered (a package's own functions
+    // are instrumented in place for their home chain below).
+    let originals: BTreeMap<u32, crate::core_ir::Function> = reach.iter().enumerate().filter(|(_, r)| **r).map(|(i, _)| (i as u32, p.functions[i].clone())).collect();
+    let mut clones: BTreeMap<(Chain, u32), FnId> = BTreeMap::new();
+    let mut work: Vec<(FnId, Chain)> = Vec::new();
+    for (i, h) in home.iter().enumerate() {
+        if !h.is_empty() && reach[i] {
+            work.push((FnId(i as u32), h.clone()));
         }
     }
     let mut probes = 0;
-    while let Some((fid, pkg)) = work.pop() {
-        let scope = restricted[pkg.as_str()];
+    while let Some((fid, chain)) = work.pop() {
         let mut f = std::mem::replace(&mut p.functions[fid.index()].body, IrExpr::Atom(Atom::Unit));
         let mut next = p.functions[fid.index()].num_locals;
-        // Redirect references to standard-library functions that reach a
-        // file operation to this package's instrumented clones.
+        // Redirect references to functions that reach a scoped operation to
+        // their clones for the chain they would run under: this chain plus
+        // their own package.
         let mut wanted = Vec::new();
         expr_refs(&f, &mut wanted);
-        wanted.retain(|g| reach.get(g.index()).copied().unwrap_or(false));
+        wanted.retain(|g| originals.contains_key(&g.0));
         let mut map: BTreeMap<u32, FnId> = BTreeMap::new();
         for g in wanted {
-            let key = (pkg.clone(), g.0);
+            let own = &home[g.index()];
+            let mut set: BTreeSet<String> = chain.iter().cloned().collect();
+            set.extend(own.iter().cloned());
+            let target: Chain = set.into_iter().collect();
+            if target == *own {
+                // `g` itself, instrumented in place for its own package.
+                continue;
+            }
+            let key = (target.clone(), g.0);
             let id = match clones.get(&key) {
                 Some(id) => *id,
                 None => {
                     let id = FnId(p.functions.len() as u32);
-                    let mut c = p.functions[g.index()].clone();
+                    let mut c = originals[&g.0].clone();
                     c.id = id;
-                    c.name = format!("{}#caps_{}", c.name, pkg);
+                    c.name = format!("{}#caps_{}", c.name, target.join("+"));
                     c.origin = None;
                     p.functions.push(c);
-                    reach.push(false);
                     clones.insert(key, id);
-                    work.push((id, pkg.clone()));
+                    work.push((id, target));
                     id
                 }
             };
             map.insert(g.0, id);
         }
         let mut redirect = |g: FnId| map.get(&g.0).copied().unwrap_or(g);
-        let mut cx = Rewriter { p, probe: &probe, scope, pkg: &pkg, next_local: &mut next, probes: 0, redirect: &mut redirect };
+        let mut cx = Rewriter { p, probe: &probe, synthetic: &synthetic, restricted: &restricted, chain: &chain, next_local: &mut next, probes: 0, redirect: &mut redirect };
         f = cx.expr(f);
         probes += cx.probes;
         let func = &mut p.functions[fid.index()];
@@ -357,8 +434,9 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
 struct Rewriter<'a> {
     p: &'a Program,
     probe: &'a Probe,
-    scope: &'a DirScope,
-    pkg: &'a str,
+    synthetic: &'a [EffectIdx],
+    restricted: &'a BTreeMap<&'a str, &'a DirScope>,
+    chain: &'a [String],
     next_local: &'a mut u32,
     probes: usize,
     redirect: &'a mut dyn FnMut(FnId) -> FnId,
@@ -371,51 +449,90 @@ impl Rewriter<'_> {
         l
     }
 
+    /// The chain's grants of a scoped capability for a `CapsScope` check:
+    /// `pkg\1item\2item...` per package, joined by `\3`.
+    fn chain_spec(&self, cap: Capability) -> String {
+        let mut out = Vec::new();
+        for pkg in self.chain {
+            let items = self.restricted.get(pkg.as_str()).and_then(|s| s.of(cap)).map(|v| v.join("\u{2}")).unwrap_or_default();
+            out.push(format!("{}\u{1}{}", pkg, items));
+        }
+        out.join("\u{3}")
+    }
+
     fn expr(&mut self, e: IrExpr) -> IrExpr {
         match e {
             IrExpr::Let { var, ty, rhs, body } => {
                 let mut rhs = self.rhs(rhs);
                 let body = Box::new(self.expr(*body));
-                let Some(cap) = site(self.p, self.probe.effect, &rhs) else { return IrExpr::Let { var, ty, rhs, body } };
-                let Some(dirs) = self.scope.of(cap) else { return IrExpr::Let { var, ty, rhs, body } };
-                let Some(path) = path_arg(&mut rhs) else { return IrExpr::Let { var, ty, rhs, body } };
-                let orig = std::mem::replace(path, Atom::Unit);
-                let (s, r, x, err, p2) = (self.local(), self.local(), self.local(), self.local(), self.local());
-                *path_arg(&mut rhs).expect("path argument") = Atom::Local(p2);
-                self.probes += 1;
-                let mode = if cap == Capability::Net {
-                    if net_listen_site(self.p, &rhs) { "listen on" } else { "connect to" }
-                } else if cap.writes() {
-                    "write"
-                } else {
-                    "read"
-                };
-                let prefix = format!("{}{}\u{1}{}\u{1}{}\u{1}", CAPS_PROBE_MAGIC, self.pkg, mode, dirs.join("\u{2}"));
-                let denied = format!("{}dependency `{}`: the scope probe failed", CAPS_DENIED_PREFIX, self.pkg);
+                let Some(site) = site(self.p, self.synthetic, &rhs) else { return IrExpr::Let { var, ty, rhs, body } };
+                // Bindings evaluated before the operation, innermost last.
+                let mut pre: Vec<(LocalId, IrType, IrRhs)> = Vec::new();
                 let pr = self.probe;
-                let switch = IrExpr::Switch {
-                    scrut: Atom::Local(r),
-                    ty: pr.res_ty.clone(),
-                    arms: vec![
-                        SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.ok_tag }, bindings: vec![(x, IrType::String)], body: IrExpr::Atom(Atom::Local(x)) },
-                        SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.err_tag }, bindings: vec![(err, pr.ioe_ty.clone())], body: IrExpr::Atom(Atom::Str(denied)) },
-                    ],
-                    default: None,
-                };
-                let op = IrExpr::Let { var, ty, rhs, body };
-                let resolved = IrExpr::Let { var: p2, ty: IrType::String, rhs: IrRhs::Expr(Box::new(switch)), body: Box::new(op) };
-                let probe = IrExpr::Let {
-                    var: r,
-                    ty: pr.res_ty.clone(),
-                    rhs: IrRhs::Perform { effect: pr.effect, op: 0, args: vec![Atom::Local(s)], effect_args: vec![], target: None },
-                    body: Box::new(resolved),
-                };
-                IrExpr::Let {
-                    var: s,
-                    ty: IrType::String,
-                    rhs: IrRhs::Builtin { op: BuiltinOp::StrConcat, args: vec![Atom::Str(prefix), orig], arg_types: vec![IrType::String, IrType::String] },
-                    body: Box::new(probe),
+                match site {
+                    Site::Probe(cap) => {
+                        let scoped: Vec<(&str, &Vec<String>)> = self.chain.iter().filter_map(|pkg| self.restricted.get(pkg.as_str()).and_then(|s| s.of(cap)).map(|d| (pkg.as_str(), d))).collect();
+                        if scoped.is_empty() {
+                            return IrExpr::Let { var, ty, rhs, body };
+                        }
+                        let Some(path) = path_arg(&mut rhs) else { return IrExpr::Let { var, ty, rhs, body } };
+                        let mut cur = std::mem::replace(path, Atom::Unit);
+                        let mode = if cap == Capability::Net {
+                            if net_listen_site(self.p, &rhs) { "listen on" } else { "connect to" }
+                        } else if cap.writes() {
+                            "write"
+                        } else {
+                            "read"
+                        };
+                        for (pkg, dirs) in scoped {
+                            let (s, r, x, err, p2) = (self.local(), self.local(), self.local(), self.local(), self.local());
+                            self.probes += 1;
+                            let prefix = format!("{}{}\u{1}{}\u{1}{}\u{1}", CAPS_PROBE_MAGIC, pkg, mode, dirs.join("\u{2}"));
+                            let denied = format!("{}dependency `{}`: the scope probe failed", CAPS_DENIED_PREFIX, pkg);
+                            let switch = IrExpr::Switch {
+                                scrut: Atom::Local(r),
+                                ty: pr.res_ty.clone(),
+                                arms: vec![
+                                    SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.ok_tag }, bindings: vec![(x, IrType::String)], body: IrExpr::Atom(Atom::Local(x)) },
+                                    SwitchArm { pat: SwitchPat::Ctor { ty: pr.res, tag: pr.err_tag }, bindings: vec![(err, pr.ioe_ty.clone())], body: IrExpr::Atom(Atom::Str(denied)) },
+                                ],
+                                default: None,
+                            };
+                            pre.push((s, IrType::String, IrRhs::Builtin { op: BuiltinOp::StrConcat, args: vec![Atom::Str(prefix), cur], arg_types: vec![IrType::String, IrType::String] }));
+                            pre.push((r, pr.res_ty.clone(), IrRhs::Perform { effect: pr.effect, op: 0, args: vec![Atom::Local(s)], effect_args: vec![], target: None }));
+                            pre.push((p2, IrType::String, IrRhs::Expr(Box::new(switch))));
+                            cur = Atom::Local(p2);
+                        }
+                        *path_arg(&mut rhs).expect("path argument") = cur;
+                    }
+                    Site::Env | Site::Dial => {
+                        if self.chain.is_empty() {
+                            return IrExpr::Let { var, ty, rhs, body };
+                        }
+                        let (cap, op) = if site == Site::Env { (Capability::Env, 0) } else { (Capability::Net, 1) };
+                        let spec = self.chain_spec(cap);
+                        let Some(arg) = path_arg(&mut rhs) else { return IrExpr::Let { var, ty, rhs, body } };
+                        let orig = std::mem::replace(arg, Atom::Unit);
+                        let checked = self.local();
+                        *path_arg(&mut rhs).expect("scoped argument") = Atom::Local(checked);
+                        self.probes += 1;
+                        pre.push((checked, IrType::String, IrRhs::Perform { effect: pr.scope, op, args: vec![Atom::Str(spec), orig], effect_args: vec![], target: None }));
+                    }
+                    Site::Spawn => {
+                        if self.chain.is_empty() {
+                            return IrExpr::Let { var, ty, rhs, body };
+                        }
+                        let spec = self.chain_spec(Capability::Env);
+                        let u = self.local();
+                        self.probes += 1;
+                        pre.push((u, IrType::Unit, IrRhs::Perform { effect: pr.scope, op: 2, args: vec![Atom::Str(spec)], effect_args: vec![], target: None }));
+                    }
                 }
+                let mut out = IrExpr::Let { var, ty, rhs, body };
+                for (v, t, r) in pre.into_iter().rev() {
+                    out = IrExpr::Let { var: v, ty: t, rhs: r, body: Box::new(out) };
+                }
+                out
             }
             IrExpr::Switch { scrut, ty, arms, default } => IrExpr::Switch {
                 scrut,

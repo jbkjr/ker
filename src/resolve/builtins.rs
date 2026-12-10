@@ -46,6 +46,12 @@ pub const BUILTINS: &[(&str, Option<&str>, &str, &[(&str, &str)], &str)] = &[
     ("push", None, "(Array[a], a) -> Array[a]", &[], "Copy with one element appended (in place when unique)."),
     ("codepoint_str", Some("prim"), "(Int) -> String", &[], "Internal: the one-character string of a Unicode scalar value, or \"\" (behind `str::from_codepoint`)."),
     ("panic", Some("prim"), "(String) -> Unit", &[], "Internal: trap with category `panic` (behind `panic`)."),
+    // ---- v1.2: `Bytes` ------------------------------------------------------
+    ("bytes_from_array", Some("prim"), "(Array[Int]) -> Bytes", &[], "Internal: the bytes of an array of byte values (behind `bytes::from_array`, which checks the range)."),
+    ("bytes_to_array", Some("prim"), "(Bytes) -> Array[Int]", &[], "Internal: the byte values (behind `bytes::to_array`)."),
+    ("bytes_from_str", Some("prim"), "(String) -> Bytes", &[], "Internal: the UTF-8 bytes of a string (behind `bytes::from_string`)."),
+    ("bytes_is_utf8", Some("prim"), "(Bytes) -> Bool", &[], "Internal: whether the bytes are valid UTF-8 (behind `bytes::to_string`)."),
+    ("bytes_to_str", Some("prim"), "(Bytes) -> String", &[], "Internal: valid UTF-8 bytes as text (behind `bytes::to_string`)."),
     ("isolate_run", Some("prim"), "(() -> a) -> Result[a, (String, String)]", &[], "Internal: run the thunk under a trap boundary; a trap becomes `Err((category, message))` (behind `isolate::run`)."),
     ("shared_new", Some("prim"), "(a) -> Int ! {Sync}", &[], "Internal: a new RCU cell holding the value; its handle (behind `shared::new`)."),
     ("shared_read", Some("prim"), "(Int) -> a ! {Sync}", &[], "Internal: the current value of an RCU cell (behind `shared::read`)."),
@@ -151,7 +157,7 @@ pub fn is_device_op(module: Option<&str>, name: &str) -> bool {
 
 /// The `std` sub-modules. Their functions are prelude definitions named
 /// `<sub>__<name>` (or builtins with `module: Some(sub)`).
-pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix", "device"];
+pub const STD_SUBS: &[&str] = &["array", "dict", "set", "sorted_dict", "fs", "float", "int", "list", "option", "result", "range", "runtime_stats", "str", "error", "io_error", "isolate", "shared", "task", "net", "tensor", "ad", "ix", "device", "bytes", "env"];
 
 /// Prelude types (with their constructors) that live in a `std` sub-module
 /// rather than the bare prelude: `use std::list::{List, Cons, Nil}`.

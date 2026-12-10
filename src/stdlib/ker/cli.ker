@@ -244,6 +244,27 @@ fn finish_parse(s: CliSpec, flags: Array[String], values0: Dict[String, String],
   }
 }
 
+/// Parse the program's own command-line arguments: those after `--` in
+/// `ker run prog.ker -- ARGS`, or a built binary's arguments (never the
+/// program name). `with_args` supplies them in a test.
+pub fn parse_args(s: CliSpec) -> CliResult ! Args {
+  parse(s, args())
+}
+
+/// Run `body` with `args()` answering `xs`, so a test of code that reads
+/// its command line stays hermetic.
+pub fn with_args(xs: Array[String], body: () -> a ! {Args | e}) -> a ! e {
+  handle body() {
+    args() => resume(xs),
+  }
+}
+
+/// Run `body` with `env_var(name)` answering from `vars` (`Ok(None)` for a
+/// name not in it); the same as `env::with_vars`.
+pub fn with_env(vars: Dict[String, String], body: () -> a ! {Env | e}) -> a ! e {
+  env::with_vars(vars, body)
+}
+
 fn tool() -> CliSpec {
   with_arg(with_arg(with_arg(with_arg(spec("tool", "does things"), flag("verbose", "v", "say more")), option("out", "o", "output file", Some("a.out"))), positional("input", "input file", true)), positional("extra", "extra file", false))
 }
@@ -289,4 +310,15 @@ test "cli help" {
   let h = match parse(tool(), ["--help"]) { Help(t) => t, _ => "" }
   let ok = str::starts_with(h, "tool - does things\n\nusage: tool [OPTIONS] <input> [extra]\n") and str::contains(h, "-o, --out <OUT>") and str::contains(h, "[default: a.out]") and str::contains(h, "-h, --help")
   assert ok
+}
+
+test "cli parse_args reads the arguments with_args supplies" {
+  let r = with_args(["-v", "in.txt"], fn() { parse_args(tool()) })
+  let ok = got(r, "input") == Some("in.txt") and match r { Parsed(m) => has_flag(m, "verbose"), _ => false }
+  assert ok
+}
+
+test "cli with_env answers env_var from a dictionary" {
+  let r = with_env(["HOME_T": "/h"], fn() { (env::get("HOME_T"), env::get("NOPE_T")) })
+  assert r == (Ok(Some("/h")), Ok(None))
 }

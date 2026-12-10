@@ -551,3 +551,460 @@ int kt_conn_write_async(KtAsyncTask *t, KtConn *k, const void *buf, size_t n, si
     int waited = kt_async_take_wait(t);
     return async_wait(t, kt_conn_write(k, buf, n, put), waited, k->fd, KT_EV_WRITE, deadline_ms);
 }
+
+/* ======================================================================
+ * v1.2 `net_dial`: the invariants shared with src/host.rs
+ * (dial_host, ip_is_public, caps_scope_dial, net_dial_addrs):
+ *   1. the host is an IP literal or a lowercase LDH name (labels of 1..63
+ *      [a-z0-9-] bytes, not starting or ending with `-`, at most 253 bytes,
+ *      a last label that is not all digits: `0x7f.1`, `2130706433`);
+ *   2. the scope chain's `net_hosts` are checked before any DNS query
+ *      (`*.suffix` matches proper subdomains only);
+ *   3. the name is resolved once (KER_TEST_RESOLVE: a deterministic test
+ *      resolver; KER_TEST_RESOLVE_LOG: a file each query is appended to);
+ *   4. every address is classified, unwrapping ::ffff:0:0/96 and
+ *      64:ff9b::/96; with public_only a non-public one refuses the whole
+ *      dial (no connect), and a scoped dial needs a non-public one granted
+ *      literally by every package on the chain;
+ *   5. the approved addresses are connected to as they are, never
+ *      resolved again.
+ * ====================================================================== */
+#include <netdb.h>
+
+static const char kt_dial_denied[] = "\000ker.caps: ";
+#define KT_DIAL_DENIED_LEN (sizeof kt_dial_denied - 1)
+
+/* Strict dotted quad (no leading zeros, as Rust's Ipv4Addr parser). */
+static int dial_ipv4(const char *h, size_t n, uint8_t out[4]) {
+    size_t i = 0;
+    for (int part = 0; part < 4; part++) {
+        if (i >= n || h[i] < '0' || h[i] > '9') return 0;
+        size_t st = i;
+        unsigned v = 0;
+        while (i < n && h[i] >= '0' && h[i] <= '9' && i - st < 4) { v = v * 10 + (unsigned)(h[i] - '0'); i++; }
+        size_t len = i - st;
+        if (len > 3 || v > 255 || (len > 1 && h[st] == '0')) return 0;
+        out[part] = (uint8_t)v;
+        if (part < 3) {
+            if (i >= n || h[i] != '.') return 0;
+            i++;
+        }
+    }
+    return i == n;
+}
+
+/* An IP literal (dotted quad, bare or bracketed IPv6 without a zone):
+ * family 4 or 6 and the address; 0 when `h` is not one. */
+static int dial_ip_literal(const char *h, size_t n, int *family, uint8_t addr[16]) {
+    memset(addr, 0, 16);
+    if (n && memchr(h, '\0', n)) return 0;
+    if (dial_ipv4(h, n, addr)) { *family = 4; return 1; }
+    const char *s = h;
+    size_t sl = n;
+    if (n >= 2 && h[0] == '[' && h[n - 1] == ']') { s = h + 1; sl = n - 2; }
+    if (!sl || sl > 63 || !memchr(s, ':', sl) || memchr(s, '%', sl)) return 0;
+    if (memchr(s, '.', sl)) {
+        /* an embedded dotted quad is as strict as a bare one */
+        const char *col = s + sl;
+        while (col > s && col[-1] != ':') col--;
+        uint8_t tail[4];
+        if (!dial_ipv4(col, (size_t)(s + sl - col), tail)) return 0;
+    }
+    char buf[64];
+    memcpy(buf, s, sl);
+    buf[sl] = '\0';
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, buf, &a6) != 1) return 0;
+    memcpy(addr, &a6, 16);
+    *family = 6;
+    return 1;
+}
+
+static int dial_ldh(const char *h, size_t n) {
+    if (n == 0 || n > 253) return 0;
+    size_t st = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || h[i] == '.') {
+            size_t len = i - st;
+            if (len == 0 || len > 63 || h[st] == '-' || h[i - 1] == '-') return 0;
+            if (i == n) {
+                int digits = 1;
+                for (size_t j = st; j < i; j++) if (h[j] < '0' || h[j] > '9') digits = 0;
+                if (digits) return 0;
+            }
+            st = i + 1;
+            continue;
+        }
+        char ch = h[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')) return 0;
+    }
+    return 1;
+}
+
+/* The IPv4 address an IPv6 one embeds (mapped or NAT64 well-known). */
+static int dial_embedded_v4(const uint8_t a[16], uint8_t out[4]) {
+    static const uint8_t nat64[12] = { 0, 0x64, 0xff, 0x9b, 0,0,0,0, 0,0,0,0 };
+    if (!memcmp(a, v4_mapped_prefix, 12) || !memcmp(a, nat64, 12)) { memcpy(out, a + 12, 4); return 1; }
+    return 0;
+}
+
+static int dial_public(int family, const uint8_t a[16]) {
+    if (family == 4) {
+        uint8_t o0 = a[0], o1 = a[1];
+        return !(o0 == 0 || o0 == 10 || (o0 == 100 && (o1 & 0xc0) == 64) || o0 == 127 || (o0 == 169 && o1 == 254)
+                 || (o0 == 172 && (o1 & 0xf0) == 16) || (o0 == 192 && o1 == 168) || o0 >= 224);
+    }
+    uint8_t v4[16] = {0};
+    if (dial_embedded_v4(a, v4)) return dial_public(4, v4);
+    static const uint8_t zero[16] = {0};
+    static const uint8_t one[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    if (!memcmp(a, zero, 16) || !memcmp(a, one, 16)) return 0;
+    if ((a[0] & 0xfe) == 0xfc) return 0;                  /* fc00::/7 */
+    if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return 0;  /* fe80::/10 */
+    if (a[0] == 0xff) return 0;                           /* ff00::/8 */
+    return 1;
+}
+
+static int dial_ascii_ieq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+/* host_matches in src/pkg/caps.rs: IP literals compare as addresses; a
+ * `*.suffix` pattern matches a proper subdomain of a name (never an IP);
+ * anything else is equal ignoring ASCII case. */
+static int dial_pattern_matches(const char *p, size_t pl, const char *h, size_t hl) {
+    int pf = 0, hf = 0;
+    uint8_t pa[16], ha[16];
+    int pip = dial_ip_literal(p, pl, &pf, pa), hip = dial_ip_literal(h, hl, &hf, ha);
+    if (pip && hip) return pf == hf && !memcmp(pa, ha, 16);
+    if (hip) return 0;
+    if (pl >= 2 && p[0] == '*' && p[1] == '.') {
+        size_t sl = pl - 2;
+        return hl > sl + 1 && h[hl - sl - 1] == '.' && dial_ascii_ieq(h + hl - sl, p + 2, sl);
+    }
+    return pl == hl && dial_ascii_ieq(p, h, pl);
+}
+
+/* Whether pattern `p` names the address literally (an embedded IPv4
+ * address also matches its IPv4 pattern). */
+static int dial_pattern_names_ip(const char *p, size_t pl, int family, const uint8_t a[16]) {
+    int pf = 0;
+    uint8_t pa[16];
+    if (!dial_ip_literal(p, pl, &pf, pa)) return 0;
+    if (pf == family && !memcmp(pa, a, 16)) return 1;
+    uint8_t v4[16] = {0};
+    return family == 6 && pf == 4 && dial_embedded_v4(a, v4) && !memcmp(pa, v4, 4);
+}
+
+/* The pending dial scope of this thread (kt_caps_check_dial). */
+static _Thread_local char *tl_dial_host;
+static _Thread_local size_t tl_dial_host_len;
+static _Thread_local char *tl_dial_spec;
+static _Thread_local size_t tl_dial_spec_len;
+
+static void dial_ticket_clear(void) {
+    free(tl_dial_host); tl_dial_host = NULL; tl_dial_host_len = 0;
+    free(tl_dial_spec); tl_dial_spec = NULL; tl_dial_spec_len = 0;
+}
+
+/* Each chain entry ("pkg\1pat\2pat", entries joined by \3) through `f`;
+ * stops at the first entry `f` refuses and returns it (0 when all pass). */
+typedef int (*DialEntryFn)(const char *pkg, size_t pl, const char *pats, size_t tl, void *arg);
+static const char *dial_chain_each(const char *spec, size_t n, DialEntryFn f, void *arg, size_t *pkg_len) {
+    const char *s = spec, *end = spec + n;
+    while (s < end) {
+        const char *e = memchr(s, '\003', (size_t)(end - s));
+        if (!e) e = end;
+        if (e > s) {
+            const char *sep = memchr(s, '\001', (size_t)(e - s));
+            size_t pl = sep ? (size_t)(sep - s) : (size_t)(e - s);
+            const char *pats = sep ? sep + 1 : e;
+            if (!f(s, pl, pats, (size_t)(e - pats), arg)) { *pkg_len = pl; return s; }
+        }
+        s = e + 1;
+    }
+    return NULL;
+}
+
+typedef struct { const char *h; size_t hl; int family; const uint8_t *addr; } DialArg;
+
+static int dial_entry_host(const char *pkg, size_t pl, const char *pats, size_t tl, void *arg) {
+    (void)pkg; (void)pl;
+    const DialArg *a = arg;
+    const char *d = pats, *end = pats + tl;
+    while (d < end) {
+        const char *e = memchr(d, '\002', (size_t)(end - d));
+        if (!e) e = end;
+        if (e > d && dial_pattern_matches(d, (size_t)(e - d), a->h, a->hl)) return 1;
+        d = e + 1;
+    }
+    return 0;
+}
+
+static int dial_entry_ip(const char *pkg, size_t pl, const char *pats, size_t tl, void *arg) {
+    (void)pkg; (void)pl;
+    const DialArg *a = arg;
+    const char *d = pats, *end = pats + tl;
+    while (d < end) {
+        const char *e = memchr(d, '\002', (size_t)(end - d));
+        if (!e) e = end;
+        if (e > d && dial_pattern_names_ip(d, (size_t)(e - d), a->family, a->addr)) return 1;
+        d = e + 1;
+    }
+    return 0;
+}
+
+KtStorage *kt_caps_check_dial(KtCtx *c, const KtStorage *spec, const KtStorage *host) {
+    const char *h = (const char *)host->data;
+    size_t hl = (size_t)host->bytes;
+    dial_ticket_clear();
+    if (hl >= KT_DIAL_DENIED_LEN && !memcmp(h, kt_dial_denied, KT_DIAL_DENIED_LEN)) return kt_str_new(c, h, hl);
+    DialArg a = { h, hl, 0, NULL };
+    size_t pl = 0;
+    int bad = hl == 0 || memchr(h, '\0', hl) || memchr(h, '\001', hl) || memchr(h, '\002', hl) || memchr(h, '\003', hl);
+    const char *pkg = NULL;
+    if (bad) {
+        /* the first package of the chain refuses it */
+        const char *s = (const char *)spec->data;
+        size_t n = (size_t)spec->bytes;
+        const char *sep = memchr(s, '\001', n);
+        const char *e = memchr(s, '\003', n);
+        pkg = s;
+        pl = sep && (!e || sep < e) ? (size_t)(sep - s) : (e ? (size_t)(e - s) : n);
+    } else {
+        pkg = dial_chain_each((const char *)spec->data, (size_t)spec->bytes, dial_entry_host, &a, &pl);
+    }
+    if (pkg) {
+        /* "dependency `P` may dial only `A`, `B` (not `HOST`)" */
+        const char *s = (const char *)spec->data, *end = s + spec->bytes;
+        const char *pats = pkg + pl < end && pkg[pl] == '\001' ? pkg + pl + 1 : pkg + pl;
+        const char *pe = memchr(pats, '\003', (size_t)(end - pats));
+        if (!pe) pe = end;
+        size_t cap = KT_DIAL_DENIED_LEN + 64 + pl + 4 * (size_t)(pe - pats) + 2 * hl;
+        char *m = malloc(cap);
+        if (!m) return kt_str_new(c, kt_dial_denied, KT_DIAL_DENIED_LEN);
+        size_t o = 0;
+        memcpy(m, kt_dial_denied, KT_DIAL_DENIED_LEN); o = KT_DIAL_DENIED_LEN;
+        memcpy(m + o, "dependency `", 12); o += 12;
+        memcpy(m + o, pkg, pl); o += pl;
+        memcpy(m + o, "` may dial ", 11); o += 11;
+        int any = 0;
+        const char *d = pats;
+        while (d < pe) {
+            const char *e = memchr(d, '\002', (size_t)(pe - d));
+            if (!e) e = pe;
+            if (e > d) {
+                if (any) { memcpy(m + o, ", `", 3); o += 3; } else { memcpy(m + o, "only `", 6); o += 6; }
+                memcpy(m + o, d, (size_t)(e - d)); o += (size_t)(e - d);
+                m[o++] = '`';
+                any = 1;
+            }
+            d = e + 1;
+        }
+        if (!any) { memcpy(m + o, "no host", 7); o += 7; }
+        memcpy(m + o, " (not `", 7); o += 7;
+        for (size_t i = 0; i < hl; i++) {
+            if (h[i] == '\0') { m[o++] = '\\'; m[o++] = '0'; }
+            else m[o++] = h[i];
+        }
+        memcpy(m + o, "`)", 2); o += 2;
+        fprintf(stderr, "ker.caps: denied: %.*s\n", (int)(o - KT_DIAL_DENIED_LEN), m + KT_DIAL_DENIED_LEN);
+        KtStorage *out = kt_str_new(c, m, o);
+        free(m);
+        return out;
+    }
+    tl_dial_host = malloc(hl + 1);
+    tl_dial_spec = malloc((size_t)spec->bytes + 1);
+    if (!tl_dial_host || !tl_dial_spec) {
+        /* Fail closed: a dial with no recorded chain is refused below. */
+        dial_ticket_clear();
+        tl_dial_host = malloc(1);
+        if (tl_dial_host) tl_dial_host[0] = '\0';
+        return kt_str_new(c, kt_dial_denied, KT_DIAL_DENIED_LEN);
+    }
+    memcpy(tl_dial_host, h, hl); tl_dial_host[hl] = '\0'; tl_dial_host_len = hl;
+    memcpy(tl_dial_spec, spec->data, (size_t)spec->bytes); tl_dial_spec[spec->bytes] = '\0'; tl_dial_spec_len = (size_t)spec->bytes;
+    return kt_str_new(c, h, hl);
+}
+
+/* KER_TEST_RESOLVE: "name=ip|ip;name=ip" (names it does not list fail). */
+static int dial_test_resolve(const char *map, const char *name, size_t nl, uint16_t port, struct sockaddr_storage *out, socklen_t *lens, size_t max, size_t *count) {
+    const char *s = map;
+    while (*s) {
+        const char *semi = strchr(s, ';');
+        size_t el = semi ? (size_t)(semi - s) : strlen(s);
+        const char *eq = memchr(s, '=', el);
+        if (eq && (size_t)(eq - s) == nl && !memcmp(s, name, nl)) {
+            const char *ip = eq + 1, *iend = s + el;
+            while (ip < iend && *count < max) {
+                const char *bar = memchr(ip, '|', (size_t)(iend - ip));
+                if (!bar) bar = iend;
+                int fam = 0;
+                uint8_t a[16];
+                if (dial_ip_literal(ip, (size_t)(bar - ip), &fam, a)) {
+                    lens[*count] = make_addr(&out[*count], (uint8_t)fam, a, port);
+                    (*count)++;
+                }
+                ip = bar + 1;
+            }
+            return *count > 0;
+        }
+        if (!semi) break;
+        s = semi + 1;
+    }
+    return 0;
+}
+
+static void dial_ntop(const struct sockaddr_storage *ss, char *buf, size_t n) {
+    if (ss->ss_family == AF_INET) inet_ntop(AF_INET, &((const struct sockaddr_in *)(const void *)ss)->sin_addr, buf, (socklen_t)n);
+    else inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)(const void *)ss)->sin6_addr, buf, (socklen_t)n);
+}
+
+#define KT_DIAL_MAX_ADDRS 32
+
+int32_t kt_net_dial_connect(const KtStorage *host, int64_t port, int public_only, int *out_fd, char *msg, size_t msgcap) {
+    *out_fd = -1;
+    msg[0] = '\0';
+    const char *h = (const char *)host->data;
+    size_t hl = (size_t)host->bytes;
+    /* The scope of this dial: only the chain checked for this very host. */
+    char *spec = NULL;
+    size_t spec_len = 0;
+    int scoped = tl_dial_host != NULL;
+    if (scoped && tl_dial_host_len == hl && !memcmp(tl_dial_host, h, hl) && tl_dial_spec) {
+        spec = tl_dial_spec; spec_len = tl_dial_spec_len; tl_dial_spec = NULL;
+    } else {
+        scoped = 0;
+    }
+    dial_ticket_clear();
+    int32_t rc = KT_IO_OK;
+    if (hl >= KT_DIAL_DENIED_LEN && !memcmp(h, kt_dial_denied, KT_DIAL_DENIED_LEN)) {
+        snprintf(msg, msgcap, "E_NET_DENIED: ker.caps: %.*s", (int)(hl - KT_DIAL_DENIED_LEN > 400 ? 400 : hl - KT_DIAL_DENIED_LEN), h + KT_DIAL_DENIED_LEN);
+        rc = KT_IO_PERMISSION_DENIED;
+        goto out;
+    }
+    if (port < 1 || port > 65535) {
+        snprintf(msg, msgcap, "E_NET_INVALID: port %lld is out of range", (long long)port);
+        rc = KT_IO_INVALID_INPUT;
+        goto out;
+    }
+    int fam = 0;
+    uint8_t lit[16];
+    int is_ip = dial_ip_literal(h, hl, &fam, lit);
+    if (!is_ip && (memchr(h, '\0', hl) || !dial_ldh(h, hl))) {
+        snprintf(msg, msgcap, "E_NET_INVALID: `%.*s` is not an IP literal or a lowercase DNS name", (int)(hl > 300 ? 300 : hl), h);
+        rc = KT_IO_INVALID_INPUT;
+        goto out;
+    }
+    if (scoped) {
+        DialArg a = { h, hl, 0, NULL };
+        size_t pl = 0;
+        const char *pkg = dial_chain_each(spec, spec_len, dial_entry_host, &a, &pl);
+        if (pkg) {
+            snprintf(msg, msgcap, "E_NET_DENIED: ker.caps: dependency `%.*s` may not dial `%.*s`", (int)pl, pkg, (int)(hl > 300 ? 300 : hl), h);
+            rc = KT_IO_PERMISSION_DENIED;
+            goto out;
+        }
+    }
+    struct sockaddr_storage addrs[KT_DIAL_MAX_ADDRS];
+    socklen_t lens[KT_DIAL_MAX_ADDRS];
+    size_t count = 0;
+    if (is_ip) {
+        lens[0] = make_addr(&addrs[0], (uint8_t)fam, lit, (uint16_t)port);
+        count = 1;
+    } else {
+        char name[256];
+        memcpy(name, h, hl);
+        name[hl] = '\0';
+        const char *log = getenv("KER_TEST_RESOLVE_LOG");
+        if (log && *log) {
+            FILE *lf = fopen(log, "a");
+            if (lf) { fprintf(lf, "%s\n", name); fclose(lf); }
+        }
+        const char *map = getenv("KER_TEST_RESOLVE");
+        int ok = 0;
+        if (map) {
+            ok = dial_test_resolve(map, name, hl, (uint16_t)port, addrs, lens, KT_DIAL_MAX_ADDRS, &count);
+        } else {
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof hints);
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(name, NULL, &hints, &res) == 0) {
+                for (struct addrinfo *ai = res; ai && count < KT_DIAL_MAX_ADDRS; ai = ai->ai_next) {
+                    uint8_t a[16] = {0};
+                    if (ai->ai_family == AF_INET) {
+                        memcpy(a, &((const struct sockaddr_in *)(const void *)ai->ai_addr)->sin_addr, 4);
+                        lens[count] = make_addr(&addrs[count], 4, a, (uint16_t)port);
+                        count++;
+                    } else if (ai->ai_family == AF_INET6) {
+                        memcpy(a, &((const struct sockaddr_in6 *)(const void *)ai->ai_addr)->sin6_addr, 16);
+                        lens[count] = make_addr(&addrs[count], 6, a, (uint16_t)port);
+                        count++;
+                    }
+                }
+                freeaddrinfo(res);
+            }
+            ok = count > 0;
+        }
+        if (!ok) {
+            snprintf(msg, msgcap, "E_NET_RESOLVE: `%s` does not resolve", name);
+            rc = KT_IO_NOT_FOUND;
+            goto out;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        uint8_t a[16] = {0};
+        int f = addrs[i].ss_family == AF_INET ? 4 : 6;
+        if (f == 4) memcpy(a, &((const struct sockaddr_in *)(const void *)&addrs[i])->sin_addr, 4);
+        else memcpy(a, &((const struct sockaddr_in6 *)(const void *)&addrs[i])->sin6_addr, 16);
+        if (dial_public(f, a)) continue;
+        char shown[INET6_ADDRSTRLEN + 1];
+        dial_ntop(&addrs[i], shown, sizeof shown);
+        if (public_only) {
+            snprintf(msg, msgcap, "E_NET_DENIED: `%.*s` resolves to the non-public address %s", (int)(hl > 300 ? 300 : hl), h, shown);
+            rc = KT_IO_PERMISSION_DENIED;
+            goto out;
+        }
+        if (scoped) {
+            DialArg ia = { h, hl, f, a };
+            size_t pl = 0;
+            const char *pkg = dial_chain_each(spec, spec_len, dial_entry_ip, &ia, &pl);
+            if (pkg) {
+                snprintf(msg, msgcap, "E_NET_DENIED: ker.caps: dependency `%.*s` may not dial `%.*s`: it resolves to the non-public address %s, which its grant does not list", (int)pl, pkg, (int)(hl > 200 ? 200 : hl), h, shown);
+                rc = KT_IO_PERMISSION_DENIED;
+                goto out;
+            }
+        }
+    }
+    int last = ECONNREFUSED;
+    for (size_t i = 0; i < count; i++) {
+        int fd = socket(addrs[i].ss_family, SOCK_STREAM, 0);
+        if (fd < 0) { last = errno; continue; }
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int r;
+        r = connect(fd, (struct sockaddr *)(void *)&addrs[i], lens[i]);
+        if (r != 0 && errno == EINTR) {
+            struct pollfd p = { fd, POLLOUT, 0 };
+            int pr, se = 0;
+            socklen_t sl = (socklen_t)sizeof se;
+            do { pr = poll(&p, 1, -1); } while (pr < 0 && errno == EINTR);
+            if (pr >= 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &se, &sl) == 0 && se == 0) r = 0;
+            else errno = se ? se : errno;
+        }
+        if (r == 0) { *out_fd = fd; rc = KT_IO_OK; goto out; }
+        last = errno;
+        close(fd);
+    }
+    errno = last;
+    rc = -1; /* an OS error: errno holds it */
+out:
+    free(spec);
+    return rc;
+}

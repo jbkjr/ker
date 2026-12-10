@@ -1932,6 +1932,16 @@ pub fn verify_trust(root: &ResolvedPackage, c: &Checked, scope: &PackageScope) -
                 format!("trust.ker records `{}` as `trusted pure`, but it runs device code or returns a function that does: `Device` is a foreign trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
             ));
         }
+        // v1.2: `Foreign` is non-erasable for the same reason.
+        if crate::tools::foreign_use_or_latent(c, def.id) {
+            return Err(PkgError::at(
+                "E_TRUST_FOREIGN",
+                TRUST_FILE,
+                rec.line,
+                1,
+                format!("trust.ker records `{}` as `trusted pure`, but it performs `Foreign` or returns a function that does: foreign code is a trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
+            ));
+        }
         let text = &c.sources.get(def.source).text;
         let src = text.get(def.span.start..def.span.end).unwrap_or("");
         let digest = digest_of(src.as_bytes());

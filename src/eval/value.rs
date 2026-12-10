@@ -32,6 +32,8 @@ pub enum Value<'p> {
     /// `fs::open_write_dir`), routed through [`crate::host::HostEnv`].
     Dir(DirValue),
     Str(Rc<str>),
+    /// v1.2 `Bytes`: an immutable byte string (any byte values).
+    Bytes(Rc<[u8]>),
     Tuple(Rc<[Value<'p>]>),
     /// Fields sorted by label.
     Record(Rc<[(&'p str, Value<'p>)]>),
@@ -193,6 +195,7 @@ fn compare_at(a: &Value, b: &Value, total: bool, depth: usize) -> Result<Option<
             (Value::Tensor(x), Value::Tensor(y)) => return Ok(Some(x.as_ref().cmp(y.as_ref()))),
             (Value::Unit, Value::Unit) => return Ok(Some(Ordering::Equal)),
             (Value::Str(x), Value::Str(y)) => return Ok(Some(x.as_bytes().cmp(y.as_bytes()))),
+            (Value::Bytes(x), Value::Bytes(y)) => return Ok(Some(x.as_ref().cmp(y.as_ref()))),
             (Value::Tuple(xs), Value::Tuple(ys)) => return compare_seq(xs, ys, total, depth),
             (Value::Array(xs), Value::Array(ys)) => return compare_seq(xs, ys, total, depth),
             (Value::Record(xs), Value::Record(ys)) => {
@@ -411,6 +414,24 @@ fn quote_into(out: &mut String, s: &str) {
 
 /// `Show` (DESIGN.md §6.3.1): render a value structurally as Ker-like
 /// source. Iterative, so very long lists render without deep recursion.
+/// v1.2 `show` of a `Bytes` value: `b"..."` with printable ASCII as is
+/// (`"` and `\\` escaped) and every other byte as `\xHH` (the native
+/// runtime prints the same text).
+pub fn show_bytes(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() + 3);
+    out.push_str("b\"");
+    for &x in b {
+        match x {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(x as char),
+            _ => out.push_str(&format!("\\x{:02x}", x)),
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub fn show(prog: &Program, v: &Value) -> String {
     enum W<'a, 'p> {
         V(&'a Value<'p>),
@@ -441,6 +462,7 @@ pub fn show(prog: &Program, v: &Value) -> String {
                 Value::Prompt(_) => out.push_str("<handle>"),
                 Value::Shown(s) => out.push_str(s),
                 Value::Dir(_) => out.push_str("<dir>"),
+                Value::Bytes(b) => out.push_str(&show_bytes(b)),
                 Value::Tensor(t) => show_tensor(&mut out, t),
                 Value::Traced(_) => out.push_str("<traced>"),
                 Value::Ctor(ty, _, fields) if collection_kind(*ty).is_some() && matches!(fields.first(), Some(Value::Array(_))) => {

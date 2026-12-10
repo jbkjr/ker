@@ -247,6 +247,11 @@ pub fn caps_probe(arg: &str) -> Option<String> {
     let mut parts = rest.splitn(4, '\u{1}');
     let (pkg, mode, dirs, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let dirs: Vec<&str> = dirs.split('\u{2}').filter(|d| !d.is_empty()).collect();
+    // v1.2: a call chain probes once per restricted package; a path an
+    // earlier package already refused stays refused, with its message.
+    if path.starts_with(CAPS_DENIED_PREFIX) {
+        return Some(path.to_string());
+    }
     if mode == "connect to" || mode == "listen on" {
         // v0.6 `net_hosts`: the "dirs" are host patterns (`api.example.com`,
         // `*.cdn.example.com`, `127.0.0.1`); deny by default.
@@ -432,12 +437,342 @@ pub trait HostEnv: Send {
         let _ = req;
         Err(HostIoError { kind: IoKind::PermissionDenied, message: "E_PROCESS_UNAVAILABLE: this host cannot start programs".into() })
     }
+    /// v1.2 `Args.args`: the program's command-line arguments (after the
+    /// first `--` of `ker run`, without the program name). A host without
+    /// arguments answers `[]`.
+    fn args(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// v1.2 `Env.env_var`: `Ok(None)` for an unset variable, `Ok(Some(v))`
+    /// for a set one (possibly empty), `E_ENV_NAME` (`InvalidInput`) for an
+    /// empty name or one with `=` or NUL, `E_ENV_NOT_UTF8` (`InvalidInput`,
+    /// never `None`) for a value that is not UTF-8, and `E_ENV_DENIED`
+    /// (`PermissionDenied`) for a name a `ker.caps` scope check replaced by
+    /// its denial marker. A hermetic host has no variables.
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
+        env_precheck(name)?;
+        Ok(None)
+    }
+    /// v1.2 `ker.caps` `env_vars` check a restricted dependency's
+    /// `env_var(name)` runs first (see [`crate::pkg::scope`]): the name to
+    /// look up, or a denial marker. Pure policy over `spec`, run before any
+    /// lookup and never recorded or replayed.
+    fn check_env_scope(&mut self, spec: &str, name: &str) -> String {
+        caps_scope_env(spec, name)
+    }
+    /// v1.2 `ker.caps` `net_hosts` check a restricted dependency's
+    /// `net_dial(host, ..)` runs first, before any DNS query: the host, or a
+    /// denial marker. A host with a network also keeps the chain's patterns
+    /// for the dial that follows (a resolved non-public address must be
+    /// granted too). Never recorded or replayed.
+    fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
+        caps_scope_dial(spec, host).0
+    }
+    /// v1.2: a restricted dependency is about to spawn a process; its child
+    /// inherits only the environment variables every package on the call
+    /// chain may read (see [`caps_scope_spawn`]). Never recorded.
+    fn check_spawn_scope(&mut self, spec: &str) {
+        let _ = spec;
+    }
     /// Non-recoverable host failure (e.g. strict L5 replay divergence) that
     /// must abort evaluation immediately rather than letting the program keep
     /// running on placeholder values.
     fn fatal_error(&self) -> Option<(&'static str, String)> {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 `Env`, `ker.caps` scope checks and `net_dial`
+
+/// The checks every `env_var` lookup makes before reading anything: a
+/// `ker.caps` denial marker is `E_ENV_DENIED` (whether or not the variable
+/// exists), and an empty name or one with `=` or NUL is `E_ENV_NAME`.
+pub fn env_precheck(name: &str) -> Result<(), HostIoError> {
+    if let Some(m) = name.strip_prefix(CAPS_DENIED_PREFIX) {
+        return Err(HostIoError { kind: IoKind::PermissionDenied, message: m.to_string() });
+    }
+    if name.is_empty() || name.contains(['=', '\0']) {
+        return Err(HostIoError { kind: IoKind::InvalidInput, message: "E_ENV_NAME: an environment variable name must be non-empty and contain no `=` or NUL".into() });
+    }
+    Ok(())
+}
+
+/// A non-UTF-8 value is an error (`E_ENV_NOT_UTF8`), never `None`.
+pub fn env_value(name: &str, v: Option<std::ffi::OsString>) -> Result<Option<String>, HostIoError> {
+    match v {
+        None => Ok(None),
+        Some(v) => v.into_string().map(Some).map_err(|_| HostIoError { kind: IoKind::InvalidInput, message: format!("E_ENV_NOT_UTF8: the value of `{}` is not valid UTF-8", name) }),
+    }
+}
+
+/// `env_var` against the process environment.
+pub fn env_lookup(name: &str) -> Result<Option<String>, HostIoError> {
+    env_precheck(name)?;
+    env_value(name, std::env::var_os(name))
+}
+
+/// The call chain of a v1.2 scope check: every restricted package the
+/// operation runs on behalf of, each with its granted items (`env_vars`
+/// names or `net_hosts` patterns). Encoded as `pkg \1 item \2 item ...`,
+/// packages separated by `\3`.
+pub fn caps_scope_chain(spec: &str) -> Vec<(&str, Vec<&str>)> {
+    spec.split('\u{3}')
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let (pkg, items) = e.split_once('\u{1}').unwrap_or((e, ""));
+            (pkg, items.split('\u{2}').filter(|i| !i.is_empty()).collect())
+        })
+        .collect()
+}
+
+/// The `env_vars` check: `name` when every package on the chain grants
+/// exactly that name, else a denial marker (`E_ENV_DENIED`), the same
+/// whether or not the variable exists.
+pub fn caps_scope_env(spec: &str, name: &str) -> String {
+    if name.starts_with(CAPS_DENIED_PREFIX) {
+        return name.to_string();
+    }
+    for (pkg, names) in caps_scope_chain(spec) {
+        if !names.iter().any(|n| *n == name) {
+            eprintln!("ker.caps: denied: dependency `{}` may not read environment variable `{}`", pkg, name.replace('\0', "\\0"));
+            return format!("{}E_ENV_DENIED: ker.caps: dependency `{}` may not read this environment variable", CAPS_DENIED_PREFIX, pkg);
+        }
+    }
+    name.to_string()
+}
+
+/// The `net_hosts` of every package on a `net_dial`'s call chain, kept by
+/// the host between the scope check and the dial it guards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialTicket {
+    pub host: String,
+    pub sets: Vec<(String, Vec<String>)>,
+}
+
+/// The `net_dial` scope check (before any DNS): `host` when every package
+/// on the chain grants it ([`crate::pkg::caps::host_matches`]: IP literals
+/// by address, `*.suffix` for proper subdomains only), else a denial marker
+/// (`E_NET_DENIED`). The ticket carries the chain's patterns to the dial.
+pub fn caps_scope_dial(spec: &str, host: &str) -> (String, Option<DialTicket>) {
+    if host.starts_with(CAPS_DENIED_PREFIX) {
+        return (host.to_string(), None);
+    }
+    let chain = caps_scope_chain(spec);
+    for (pkg, pats) in &chain {
+        if host.is_empty() || host.contains(['\0', '\u{1}', '\u{2}', '\u{3}']) || !pats.iter().any(|p| crate::pkg::caps::host_matches(p, host)) {
+            let shown = if pats.is_empty() { "no host".to_string() } else { format!("only {}", pats.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
+            let msg = format!("dependency `{}` may dial {} (not `{}`)", pkg, shown, host.replace('\0', "\\0"));
+            eprintln!("ker.caps: denied: {}", msg);
+            return (format!("{}{}", CAPS_DENIED_PREFIX, msg), None);
+        }
+    }
+    let sets = chain.iter().map(|(p, pats)| (p.to_string(), pats.iter().map(|s| s.to_string()).collect())).collect();
+    (host.to_string(), Some(DialTicket { host: host.to_string(), sets }))
+}
+
+/// The environment variables a restricted dependency's child process
+/// inherits: those every package on the chain may read (none when one of
+/// them has no `Env` grant).
+pub fn caps_scope_spawn(spec: &str) -> Vec<String> {
+    let chain = caps_scope_chain(spec);
+    let Some(((_, first), rest)) = chain.split_first() else { return Vec::new() };
+    first.iter().filter(|n| rest.iter().all(|(_, ns)| ns.contains(n))).map(|s| s.to_string()).collect()
+}
+
+/// A `net_dial` host: an IP literal, or a DNS name to resolve once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialHost {
+    Ip(std::net::IpAddr),
+    Name(String),
+}
+
+/// Strict `net_dial` host validation (shared with `runtime/rt_net.c`): an
+/// IPv4 dotted quad, an IPv6 literal (bare or bracketed), or a lowercase
+/// LDH name (at most 253 bytes; labels of 1..63 `[a-z0-9-]` bytes that
+/// neither start nor end with `-`; a last label that is not all digits, so
+/// `0x7f.1` and `2130706433` are not names a resolver may read as numbers).
+pub fn dial_host(host: &str) -> Result<DialHost, HostIoError> {
+    let invalid = || HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: `{}` is not an IP literal or a lowercase DNS name", host.replace('\0', "\\0")) };
+    if let Some(inner) = host.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().map(|a| DialHost::Ip(std::net::IpAddr::V6(a))).map_err(|_| invalid());
+    }
+    if host.contains(':') {
+        return host.parse::<std::net::Ipv6Addr>().map(|a| DialHost::Ip(std::net::IpAddr::V6(a))).map_err(|_| invalid());
+    }
+    if let Ok(a) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok(DialHost::Ip(std::net::IpAddr::V4(a)));
+    }
+    if host.is_empty() || host.len() > 253 {
+        return Err(invalid());
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    for l in &labels {
+        let b = l.as_bytes();
+        if b.is_empty() || b.len() > 63 || b[0] == b'-' || b[b.len() - 1] == b'-' || !b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') {
+            return Err(invalid());
+        }
+    }
+    if labels.last().is_some_and(|l| l.bytes().all(|c| c.is_ascii_digit())) {
+        return Err(invalid());
+    }
+    Ok(DialHost::Name(host.to_string()))
+}
+
+/// The IPv4 address an IPv6 address embeds: IPv4-mapped (`::ffff:0:0/96`)
+/// or the NAT64 well-known prefix (`64:ff9b::/96`).
+pub fn embedded_v4(a: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = a.segments();
+    let tail = std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    if s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
+        return Some(tail);
+    }
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(tail);
+    }
+    None
+}
+
+/// Whether `ip` is a public unicast address (shared with
+/// `runtime/rt_net.c`). Non-public: IPv4 `0/8`, `10/8`, `100.64/10`,
+/// `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`;
+/// IPv6 `::/128`, `::1/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`; and any
+/// IPv6 address embedding a non-public IPv4 one ([`embedded_v4`]).
+pub fn ip_is_public(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(a) => {
+            let o = a.octets();
+            !(o[0] == 0
+                || o[0] == 10
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xf0) == 16)
+                || (o[0] == 192 && o[1] == 168)
+                || o[0] >= 224)
+        }
+        std::net::IpAddr::V6(a) => {
+            if let Some(v4) = embedded_v4(a) {
+                return ip_is_public(&std::net::IpAddr::V4(v4));
+            }
+            let s = a.segments();
+            !(a.is_unspecified() || a.is_loopback() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
+        }
+    }
+}
+
+/// Whether a granted `net_hosts` pattern names `ip` literally (an
+/// embedded IPv4 address matches its IPv4 pattern too).
+fn pattern_names_ip(pattern: &str, ip: &std::net::IpAddr) -> bool {
+    let lit = |s: &str| -> Option<std::net::IpAddr> {
+        match s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(std::net::IpAddr::V6),
+            None => s.parse().ok(),
+        }
+    };
+    let Some(p) = lit(pattern) else { return false };
+    if p == *ip {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(a) => embedded_v4(a).is_some_and(|v4| p == std::net::IpAddr::V4(v4)),
+        _ => false,
+    }
+}
+
+/// Resolve `name` once. `KER_TEST_RESOLVE` (`name=ip|ip;name=ip`) is a
+/// deterministic test hook that replaces the system resolver (names it
+/// does not list do not resolve); `KER_TEST_RESOLVE_LOG` names a file each
+/// query is appended to, so a test can prove a denied host made none.
+pub fn resolve_once(name: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, HostIoError> {
+    if let Some(log) = std::env::var_os("KER_TEST_RESOLVE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            let _ = writeln!(f, "{}", name);
+        }
+    }
+    let fail = || HostIoError { kind: IoKind::NotFound, message: format!("E_NET_RESOLVE: `{}` does not resolve", name) };
+    if let Some(map) = std::env::var("KER_TEST_RESOLVE").ok() {
+        for entry in map.split(';') {
+            if let Some((n, ips)) = entry.split_once('=') {
+                if n == name {
+                    let out: Vec<std::net::SocketAddr> = ips.split('|').filter_map(|s| s.parse::<std::net::IpAddr>().ok()).map(|ip| std::net::SocketAddr::new(ip, port)).collect();
+                    return if out.is_empty() { Err(fail()) } else { Ok(out) };
+                }
+            }
+        }
+        return Err(fail());
+    }
+    use std::net::ToSocketAddrs;
+    let out: Vec<std::net::SocketAddr> = (name, port).to_socket_addrs().map_err(|_| fail())?.collect();
+    if out.is_empty() {
+        Err(fail())
+    } else {
+        Ok(out)
+    }
+}
+
+/// The approved socket addresses of a `net_dial` (the invariants shared
+/// with `runtime/rt_net.c`): a denial marker is refused; the host is
+/// validated ([`dial_host`]); the chain's `net_hosts` are checked before
+/// any DNS query; the name is resolved once; every resolved address is
+/// classified ([`ip_is_public`]) and, when `public_only`, a non-public one
+/// refuses the whole dial before any connection, while for a restricted
+/// dependency a non-public one must also be granted literally. The caller
+/// connects to these exact addresses without resolving again.
+pub fn net_dial_addrs(host: &str, port: i64, public_only: bool, ticket: Option<&DialTicket>) -> Result<Vec<std::net::SocketAddr>, HostIoError> {
+    if let Some(m) = host.strip_prefix(CAPS_DENIED_PREFIX) {
+        return Err(HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: ker.caps: {}", m) });
+    }
+    let port = u16::try_from(port).ok().filter(|p| *p != 0).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: format!("E_NET_INVALID: port {} is out of range", port) })?;
+    let kind = dial_host(host)?;
+    let denied = |why: String| HostIoError { kind: IoKind::PermissionDenied, message: format!("E_NET_DENIED: {}", why) };
+    if let Some(t) = ticket {
+        for (pkg, pats) in &t.sets {
+            if !pats.iter().any(|p| crate::pkg::caps::host_matches(p, host)) {
+                return Err(denied(format!("ker.caps: dependency `{}` may not dial `{}`", pkg, host)));
+            }
+        }
+    }
+    let addrs = match kind {
+        DialHost::Ip(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        DialHost::Name(n) => resolve_once(&n, port)?,
+    };
+    for a in &addrs {
+        let ip = a.ip();
+        if ip_is_public(&ip) {
+            continue;
+        }
+        if public_only {
+            return Err(denied(format!("`{}` resolves to the non-public address {}", host, ip)));
+        }
+        if let Some(t) = ticket {
+            for (pkg, pats) in &t.sets {
+                if !pats.iter().any(|p| pattern_names_ip(p, &ip)) {
+                    return Err(denied(format!("ker.caps: dependency `{}` may not dial `{}`: it resolves to the non-public address {}, which its grant does not list", pkg, host, ip)));
+                }
+            }
+        }
+    }
+    Ok(addrs)
+}
+
+/// Hex text of bytes (how `Bytes` travel through [`HostEnv::net`] and the
+/// L5 trace).
+pub fn bytes_hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{:02x}", x));
+    }
+    s
+}
+
+/// The bytes of [`bytes_hex`] text.
+pub fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
 /// The real network behind `StdHost` (v0.6 `Net`): blocking TCP sockets
@@ -509,6 +844,24 @@ impl NetTable {
         }
     }
 
+    /// v1.2 `net_dial(host, port, public_only)` (see [`net_dial_addrs`]):
+    /// connects to the approved addresses in order, never resolving again.
+    pub fn dial(&mut self, host: &str, port: i64, public_only: bool, ticket: Option<&DialTicket>) -> Result<i64, HostIoError> {
+        let addrs = net_dial_addrs(host, port, public_only, ticket)?;
+        let mut last = None;
+        for a in &addrs {
+            match std::net::TcpStream::connect(a) {
+                Ok(c) => {
+                    let h = self.handle();
+                    self.conns.insert(h, c);
+                    return Ok(h);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(Self::io(last.unwrap_or_else(|| std::io::Error::other("no address"))))
+    }
+
     /// Perform one `Net` operation (see [`HostEnv::net`]).
     pub fn op(&mut self, op: &str, args: &[crate::json::Json]) -> Result<crate::json::Json, HostIoError> {
         use crate::json::Json;
@@ -549,6 +902,23 @@ impl NetTable {
                 c.write_all(s(1).as_bytes()).map_err(Self::io)?;
                 Ok(Json::Int(s(1).len() as i64))
             }
+            "net_dial" => {
+                let public_only = !matches!(args.get(2), Some(Json::Bool(false)));
+                self.dial(s(0), n(1), public_only, None).map(Json::Int)
+            }
+            "net_read_bytes" => {
+                let c = self.conns.get_mut(&n(0)).ok_or_else(closed)?;
+                let mut buf = vec![0u8; n(1).clamp(0, 1 << 20) as usize];
+                let got = if buf.is_empty() { 0 } else { c.read(&mut buf).map_err(Self::io)? };
+                buf.truncate(got);
+                Ok(Json::Str(bytes_hex(&buf)))
+            }
+            "net_write_bytes" => {
+                let data = hex_bytes(s(1)).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "E_NET_INVALID: malformed byte data".into() })?;
+                let c = self.conns.get_mut(&n(0)).ok_or_else(closed)?;
+                c.write_all(&data).map_err(Self::io)?;
+                Ok(Json::Int(data.len() as i64))
+            }
             "net_close" => {
                 self.listeners.remove(&n(0));
                 self.conns.remove(&n(0));
@@ -588,6 +958,13 @@ fn kill_process_group(pid: u32) {
 
 /// Run a `std::process` spec on the real host (argv only: no shell).
 pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
+    run_process_scoped(req, None)
+}
+
+/// [`run_process`] for a restricted dependency (v1.2): unless the spec
+/// clears the environment anyway, the child inherits only the variables in
+/// `inherit` (`Some(&[])`: none), then gets the spec's explicit `env`.
+pub fn run_process_scoped(req: &crate::json::Json, inherit: Option<&[String]>) -> Result<crate::json::Json, HostIoError> {
     use crate::json::Json;
     use std::io::Write;
     use std::sync::mpsc;
@@ -616,6 +993,13 @@ pub fn run_process(req: &crate::json::Json) -> Result<crate::json::Json, HostIoE
     }
     if req.get("clear_env").and_then(Json::as_bool).unwrap_or(false) {
         cmd.env_clear();
+    } else if let Some(names) = inherit {
+        cmd.env_clear();
+        for n in names {
+            if let Some(v) = std::env::var_os(n) {
+                cmd.env(n, v);
+            }
+        }
     }
     for kv in req.get("env").and_then(Json::as_array).unwrap_or(&[]) {
         if let Some([k, v]) = kv.as_array() {
@@ -803,12 +1187,31 @@ pub struct StdHost {
     stdout_to_stderr: bool,
     net: NetTable,
     dirs: DirTable,
+    /// v1.2 `Args`: the program's arguments.
+    args: Vec<String>,
+    /// v1.2: the scope check guarding the next `net_dial`.
+    dial_ticket: Option<DialTicket>,
+    /// v1.2: the variables the next `Process.spawn` may inherit.
+    spawn_inherit: Option<Vec<String>>,
 }
 
 impl StdHost {
     pub fn new() -> StdHost {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        StdHost { rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)), stdout_to_stderr: false, net: NetTable::default(), dirs: DirTable::default() }
+        StdHost {
+            rng: SplitMix64(nanos ^ ((std::process::id() as u64) << 32)),
+            stdout_to_stderr: false,
+            net: NetTable::default(),
+            dirs: DirTable::default(),
+            args: Vec::new(),
+            dial_ticket: None,
+            spawn_inherit: None,
+        }
+    }
+
+    /// The real host with the program's command-line arguments (`Args`).
+    pub fn with_args(args: Vec<String>) -> StdHost {
+        StdHost { args, ..StdHost::new() }
     }
 
     /// The real host with the program's stdout sent to stderr: `itest`s run
@@ -924,11 +1327,38 @@ impl HostEnv for StdHost {
     }
 
     fn net(&mut self, op: &str, args: &[crate::json::Json]) -> Result<crate::json::Json, HostIoError> {
+        if op == "net_dial" {
+            use crate::json::Json;
+            let host = args.first().and_then(Json::as_str).unwrap_or("");
+            let ticket = self.dial_ticket.take().filter(|t| t.host == host);
+            let port = args.get(1).and_then(Json::as_i64).unwrap_or(-1);
+            let public_only = !matches!(args.get(2), Some(Json::Bool(false)));
+            return self.net.dial(host, port, public_only, ticket.as_ref()).map(Json::Int);
+        }
         self.net.op(op, args)
     }
 
     fn process(&mut self, req: &crate::json::Json) -> Result<crate::json::Json, HostIoError> {
-        run_process(req)
+        let inherit = self.spawn_inherit.take();
+        run_process_scoped(req, inherit.as_deref())
+    }
+
+    fn args(&mut self) -> Vec<String> {
+        self.args.clone()
+    }
+
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
+        env_lookup(name)
+    }
+
+    fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
+        let (h, ticket) = caps_scope_dial(spec, host);
+        self.dial_ticket = ticket;
+        h
+    }
+
+    fn check_spawn_scope(&mut self, spec: &str) {
+        self.spawn_inherit = Some(caps_scope_spawn(spec));
     }
 }
 
@@ -959,6 +1389,10 @@ pub struct CaptureHost {
     pub files: BTreeMap<String, String>,
     pub clock_ms: i64,
     pub rng: SplitMix64,
+    /// v1.2 `Args`.
+    pub args: Vec<String>,
+    /// v1.2 `Env`: the hermetic environment.
+    pub env: BTreeMap<String, String>,
     dirs: Arc<Mutex<DirTable>>,
 }
 
@@ -972,6 +1406,8 @@ impl CaptureHost {
             files: BTreeMap::new(),
             clock_ms: 0,
             rng: SplitMix64(DEFAULT_SEED),
+            args: Vec::new(),
+            env: BTreeMap::new(),
             dirs: Arc::new(Mutex::new(DirTable::default())),
         }
     }
@@ -1061,5 +1497,14 @@ impl HostEnv for CaptureHost {
 
     fn rand_int(&mut self, lo: i64, hi: i64) -> i64 {
         self.rng.range_i64(lo, hi)
+    }
+
+    fn args(&mut self) -> Vec<String> {
+        self.args.clone()
+    }
+
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
+        env_precheck(name)?;
+        Ok(self.env.get(name).cloned())
     }
 }

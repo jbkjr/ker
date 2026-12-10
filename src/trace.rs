@@ -27,15 +27,27 @@
 //! (`E_REPLAY_MASKED`) rather than allowed to answer it. `ker.caps` scope
 //! probes are never recorded or replayed; they always run live against the
 //! policy host.
+//!
+//! **v2** (`ker-trace/v2`, v1.2) adds `Args` and `Env`. Replies are exact:
+//! `env_var` records `{"ok":null}` (unset), `{"ok":{"some":v}}` (set, maybe
+//! empty) or `{"err":..}`. The v1.2 `ker.caps` checks (`env_vars`,
+//! `net_dial` hosts) run live before replay answers, and a lookup they deny
+//! is never recorded or answered from a trace, so a revoked grant makes the
+//! replay diverge (fail closed). A masked `Args` or `Env` is never served
+//! live on replay: it fails with `E_REPLAY_MASKED` rather than reading the
+//! replaying machine's arguments or secrets. v1 traces still load.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::host::{EvalStats, HostEnv, HostIoError, IoKind, CAPS_PROBE_MAGIC};
+use crate::host::{EvalStats, HostEnv, HostIoError, IoKind, CAPS_DENIED_PREFIX, CAPS_PROBE_MAGIC};
 use crate::json::Json;
 use crate::stdlib::json_codec;
 
-pub const TRACE_FORMAT: &str = "ker-trace/v1";
+/// The format new traces are written in.
+pub const TRACE_FORMAT: &str = "ker-trace/v2";
+/// The v1.0 format (no `Args` / `Env`), still read.
+pub const TRACE_FORMAT_V1: &str = "ker-trace/v1";
 
 /// Tag bit distinguishing live (masked) directory handles from virtual
 /// trace-recorded directory handles so `dir_close` never confuses them.
@@ -53,10 +65,26 @@ pub enum EffectKind {
     Rand,
     Net,
     Process,
+    /// v1.2 (trace v2): the command-line arguments.
+    Args,
+    /// v1.2 (trace v2): environment variable lookups.
+    Env,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 9] = [EffectKind::Stdout, EffectKind::Stderr, EffectKind::Stdin, EffectKind::ReadFS, EffectKind::WriteFS, EffectKind::Clock, EffectKind::Rand, EffectKind::Net, EffectKind::Process];
+    pub const ALL: [EffectKind; 11] = [
+        EffectKind::Stdout,
+        EffectKind::Stderr,
+        EffectKind::Stdin,
+        EffectKind::ReadFS,
+        EffectKind::WriteFS,
+        EffectKind::Clock,
+        EffectKind::Rand,
+        EffectKind::Net,
+        EffectKind::Process,
+        EffectKind::Args,
+        EffectKind::Env,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -69,6 +97,8 @@ impl EffectKind {
             EffectKind::Rand => "Rand",
             EffectKind::Net => "Net",
             EffectKind::Process => "Process",
+            EffectKind::Args => "Args",
+            EffectKind::Env => "Env",
         }
     }
 
@@ -143,6 +173,9 @@ impl TracePolicy {
 /// A recorded run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {
+    /// The format the trace was written in ([`TRACE_FORMAT`] for new ones,
+    /// [`TRACE_FORMAT_V1`] for a loaded v1 trace; part of its digest).
+    pub format: &'static str,
     /// Identifies the program the trace belongs to (e.g. its entry path).
     pub program: String,
     /// SHA-256 digest of the source/package input (`sha256:...`), when known.
@@ -190,11 +223,11 @@ fn format_mask_set(s: &BTreeSet<EffectKind>) -> String {
 
 impl Trace {
     pub fn new(program: &str, policy: &TracePolicy) -> Trace {
-        Trace { program: program.to_string(), program_hash: None, masked: policy.masked.clone(), events: Vec::new() }
+        Trace { format: TRACE_FORMAT, program: program.to_string(), program_hash: None, masked: policy.masked.clone(), events: Vec::new() }
     }
 
     pub fn new_with_hash(program: &str, program_hash: impl Into<String>, policy: &TracePolicy) -> Trace {
-        Trace { program: program.to_string(), program_hash: Some(program_hash.into()), masked: policy.masked.clone(), events: Vec::new() }
+        Trace { format: TRACE_FORMAT, program: program.to_string(), program_hash: Some(program_hash.into()), masked: policy.masked.clone(), events: Vec::new() }
     }
 
     /// Verify that the replay CLI's `--trace-mask` policy matches the trace
@@ -234,7 +267,7 @@ impl Trace {
     fn header(&self) -> Json {
         let mut h = Json::obj()
             .with("kind", "header")
-            .with("format", TRACE_FORMAT)
+            .with("format", self.format)
             .with("program", self.program.as_str())
             .with("masked", Json::Array(self.masked.iter().map(|k| Json::Str(k.as_str().into())).collect()));
         if let Some(ph) = &self.program_hash {
@@ -279,7 +312,12 @@ impl Trace {
     }
 
     fn from_parts(header: &Json, events: &[Json], digest: &str, line_of: impl Fn(usize) -> usize) -> Result<Trace, TraceError> {
-        if header.get("kind").and_then(Json::as_str) != Some("header") || header.get("format").and_then(Json::as_str) != Some(TRACE_FORMAT) {
+        let format = match header.get("format").and_then(Json::as_str) {
+            Some(f) if f == TRACE_FORMAT => TRACE_FORMAT,
+            Some(f) if f == TRACE_FORMAT_V1 => TRACE_FORMAT_V1,
+            _ => return Err(TraceError::new("E_TRACE_FORMAT", None, format!("not a {TRACE_FORMAT} (or {TRACE_FORMAT_V1}) trace"))),
+        };
+        if header.get("kind").and_then(Json::as_str) != Some("header") {
             return Err(TraceError::new("E_TRACE_FORMAT", None, format!("not a {TRACE_FORMAT} trace")));
         }
         let program = header.get("program").and_then(Json::as_str).ok_or_else(|| syntax(1, "header has no program"))?.to_string();
@@ -292,13 +330,19 @@ impl Trace {
         for m in header.get("masked").and_then(Json::as_array).ok_or_else(|| syntax(1, "header has no masked list"))? {
             masked.insert(m.as_str().and_then(EffectKind::parse).ok_or_else(|| syntax(1, "unknown masked effect"))?);
         }
-        let mut out = Trace { program, program_hash, masked, events: Vec::new() };
+        if format == TRACE_FORMAT_V1 && masked.iter().any(|k| matches!(k, EffectKind::Args | EffectKind::Env)) {
+            return Err(syntax(1, "a ker-trace/v1 trace cannot mask Args or Env"));
+        }
+        let mut out = Trace { format, program, program_hash, masked, events: Vec::new() };
         for (i, e) in events.iter().enumerate() {
             let line = line_of(i);
             let seq = e.get("seq").and_then(Json::as_i64).filter(|s| *s >= 0).ok_or_else(|| syntax(line, "event without a sequence number"))? as u64;
             match e.get("kind").and_then(Json::as_str) {
                 Some("call") => {
                     let effect = e.get("effect").and_then(Json::as_str).and_then(EffectKind::parse).ok_or_else(|| syntax(line, "unknown effect"))?;
+                    if format == TRACE_FORMAT_V1 && matches!(effect, EffectKind::Args | EffectKind::Env) {
+                        return Err(syntax(line, "a ker-trace/v1 trace cannot hold Args or Env events"));
+                    }
                     let op = e.get("op").and_then(Json::as_str).ok_or_else(|| syntax(line, "call without op"))?.to_string();
                     let args = e.get("args").and_then(Json::as_array).ok_or_else(|| syntax(line, "call without args"))?.to_vec();
                     out.events.push(Event::Call { seq, effect, op, args });
@@ -331,6 +375,9 @@ impl Trace {
                         && args.first().and_then(Json::as_str).is_some_and(|s| s.starts_with(CAPS_PROBE_MAGIC))
                     {
                         return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), "the trace holds a `ker.caps` scope probe, which is never recorded or replayed"));
+                    }
+                    if *effect == EffectKind::Env && args.first().and_then(Json::as_str).is_some_and(|s| s.starts_with(CAPS_DENIED_PREFIX)) {
+                        return Err(TraceError::new("E_REPLAY_MASKED", Some(*seq), "the trace answers an `env_var` lookup `ker.caps` denied, which is never recorded or replayed"));
                     }
                     if open.is_some() || *seq != want {
                         return Err(TraceError::new("E_TRACE_SYNTAX", Some(*seq), format!("expected call #{want}")));
@@ -771,6 +818,51 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
         });
         out
     }
+
+    fn args(&mut self) -> Vec<String> {
+        let inner = &mut self.inner;
+        let mut out = Vec::new();
+        self.recorder.call(EffectKind::Args, "args", vec![], || {
+            out = inner.args();
+            Json::Array(out.iter().map(|a| Json::Str(a.clone())).collect())
+        });
+        out
+    }
+
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
+        // A lookup `ker.caps` denied is policy, not a host answer: it is
+        // never recorded (and never reaches the environment).
+        if name.starts_with(CAPS_DENIED_PREFIX) {
+            return crate::host::env_precheck(name).map(|()| None);
+        }
+        let inner = &mut self.inner;
+        let mut out = Ok(None);
+        self.recorder.call(EffectKind::Env, "env_var", vec![Json::Str(name.into())], || {
+            out = inner.env_var(name);
+            io_result(&out, env_reply)
+        });
+        out
+    }
+
+    fn check_env_scope(&mut self, spec: &str, name: &str) -> String {
+        self.inner.check_env_scope(spec, name)
+    }
+
+    fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
+        self.inner.check_dial_scope(spec, host)
+    }
+
+    fn check_spawn_scope(&mut self, spec: &str) {
+        self.inner.check_spawn_scope(spec)
+    }
+}
+
+/// The exact JSON of an `env_var` answer: `null` (unset) or `{"some": v}`.
+fn env_reply(v: &Option<String>) -> Json {
+    match v {
+        None => Json::Null,
+        Some(s) => Json::obj().with("some", s.as_str()),
+    }
 }
 
 /// A host that answers every recorded effect from a trace. Masked effects
@@ -1004,6 +1096,42 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
         }
         let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
         self.answer(EffectKind::Process, "spawn", vec![req.clone()]).as_ref().and_then(result_from).unwrap_or_else(|| Err(failed()))
+    }
+
+    // A masked `Args` / `Env` fails closed (`E_REPLAY_MASKED` from the
+    // replayer) instead of reading the replaying machine's arguments or
+    // environment.
+    fn args(&mut self) -> Vec<String> {
+        self.answer(EffectKind::Args, "args", vec![])
+            .and_then(|v| v.as_array().and_then(|xs| xs.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()))
+            .unwrap_or_default()
+    }
+
+    fn env_var(&mut self, name: &str) -> Result<Option<String>, HostIoError> {
+        // The live grant check ran first; a denied lookup is answered by the
+        // policy, never by the trace (which then diverges: fail closed).
+        if name.starts_with(CAPS_DENIED_PREFIX) {
+            return crate::host::env_precheck(name).map(|()| None);
+        }
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::Env, "env_var", vec![Json::Str(name.into())]).as_ref().and_then(result_from) {
+            Some(Ok(Json::Null)) => Ok(None),
+            Some(Ok(v)) => v.get("some").and_then(Json::as_str).map(|s| Some(s.to_string())).ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
+    fn check_env_scope(&mut self, spec: &str, name: &str) -> String {
+        self.live.check_env_scope(spec, name)
+    }
+
+    fn check_dial_scope(&mut self, spec: &str, host: &str) -> String {
+        self.live.check_dial_scope(spec, host)
+    }
+
+    fn check_spawn_scope(&mut self, spec: &str) {
+        self.live.check_spawn_scope(spec)
     }
 
     fn fatal_error(&self) -> Option<(&'static str, String)> {

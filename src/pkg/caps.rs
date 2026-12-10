@@ -14,7 +14,16 @@
 //! net_hosts = ["api.example.com", "*.cdn.example.com"]
 //! read_dirs = ["data"]
 //! write_dirs = ["out/cache"]
+//!
+//! [grant.config_loader]
+//! digest = "sha256:..."
+//! caps = ["Env", "Args"]
+//! env_vars = ["HOME", "APP_MODE"]
 //! ```
+//!
+//! v1.2: `Env` is scoped by `env_vars`, exact case-sensitive names (no
+//! wildcards); an `Env` grant without names reads no variable. `Args` is a
+//! plain boolean grant.
 //!
 //! **trust.ker.** Each `trusted pure` foreign wrapper is pinned to the
 //! symbol it wraps, the digest of the foreign library, the digest of the
@@ -77,10 +86,13 @@ pub enum Capability {
     /// so `ker audit` reports it as non-erasable `Foreign` TCB; any device
     /// but the built-in "reference" oracle is pinned in `[device.<name>]`.
     Device,
+    /// `Args` (v1.2): reading the command-line arguments. Not scoped; the
+    /// grant is all-or-nothing and `ker audit` lists it.
+    Args,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 15] = [
+    pub const ALL: [Capability; 16] = [
         Capability::ReadFS,
         Capability::WriteFS,
         Capability::ReadDir,
@@ -96,6 +108,7 @@ impl Capability {
         Capability::Process,
         Capability::Sync,
         Capability::Device,
+        Capability::Args,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -115,6 +128,7 @@ impl Capability {
             Capability::Process => "Process",
             Capability::Sync => "Sync",
             Capability::Device => "Device",
+            Capability::Args => "Args",
         }
     }
 
@@ -195,6 +209,10 @@ pub struct CapsFile {
     /// v1.1: each grant's `devices = [...]` (the pinned devices the
     /// dependency may open), by dependency.
     pub grant_devices: BTreeMap<String, Vec<String>>,
+    /// v1.2: each `Env` grant's `env_vars = [...]` (the exact variable
+    /// names the dependency may read), by dependency. An `Env` grant with
+    /// no entry here reads nothing (deny by default).
+    pub grant_env_vars: BTreeMap<String, Vec<String>>,
 }
 
 /// v1.1: one `[device.<name>]` section: the accelerator plugin a device
@@ -430,6 +448,7 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
     let mut grants = BTreeMap::new();
     let mut devices = BTreeMap::new();
     let mut grant_devices: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut grant_env_vars: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut device_lists = Vec::new();
     for (sec_name, sec) in &doc.sections {
         if sec_name.is_empty() {
@@ -450,7 +469,7 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, sec.line, sec.col, format!("invalid dependency name `{}`", dep)));
         }
         for (k, e) in &sec.entries {
-            if !matches!(k.as_str(), "digest" | "caps" | "read_dirs" | "write_dirs" | "net_hosts" | "devices") {
+            if !matches!(k.as_str(), "digest" | "caps" | "read_dirs" | "write_dirs" | "net_hosts" | "devices" | "env_vars") {
                 return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, format!("unknown key `{}` in [{}]", k, sec_name)));
             }
         }
@@ -507,6 +526,27 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             device_lists.push((ds.clone(), e.line, e.col));
             grant_devices.insert(dep.to_string(), ds);
         }
+        // v1.2: `env_vars` scopes `Env` to exact, case-sensitive names.
+        if let Some(e) = sec.entries.get("env_vars") {
+            let mut vs = want_str_array(&doc, e, "env_vars")?;
+            if !caps.contains(&Capability::Env) {
+                return Err(PkgError::at("E_CAPS_SYNTAX", CAPS_FILE, e.key_line, e.key_col, "`env_vars` scopes `Env`, which this grant does not list"));
+            }
+            for v in &vs {
+                if !valid_env_var_name(v) {
+                    return Err(PkgError::at(
+                        "E_CAPS_SYNTAX",
+                        CAPS_FILE,
+                        e.line,
+                        e.col,
+                        format!("`env_vars` entry {:?} must be an exact variable name (non-empty; no `=`, NUL or wildcard such as `*`)", v),
+                    ));
+                }
+            }
+            vs.sort();
+            vs.dedup();
+            grant_env_vars.insert(dep.to_string(), vs);
+        }
         read_dirs.sort();
         read_dirs.dedup();
         write_dirs.sort();
@@ -521,7 +561,14 @@ pub fn parse_caps(text: &str) -> PkgResult<CapsFile> {
             return Err(PkgError::at("E_DEVICE_PLUGIN_UNPINNED", CAPS_FILE, line, col, format!("device `{}` is granted but not pinned: add a [device.{}] section with its plugin and digests", d, d)));
         }
     }
-    Ok(CapsFile { grants, devices, grant_devices })
+    Ok(CapsFile { grants, devices, grant_devices, grant_env_vars })
+}
+
+/// A valid `env_vars` entry: an exact environment variable name. Names are
+/// matched byte-for-byte (case-sensitive), so wildcard and glob characters
+/// are refused rather than given a meaning.
+pub fn valid_env_var_name(v: &str) -> bool {
+    !v.is_empty() && !v.chars().any(|c| matches!(c, '=' | '\0' | '*' | '?' | '[' | ']'))
 }
 
 impl CapsFile {
@@ -548,6 +595,9 @@ impl CapsFile {
             }
             if let Some(ds) = self.grant_devices.get(&g.dep) {
                 s.push_str(&format!("devices = {}\n", toml_str_array(ds)));
+            }
+            if let Some(vs) = self.grant_env_vars.get(&g.dep) {
+                s.push_str(&format!("env_vars = {}\n", toml_str_array(vs)));
             }
         }
         for d in self.devices.values() {
@@ -581,6 +631,11 @@ impl CapsFile {
             return Err(PkgError::new("E_CAPS_UNGRANTED", format!("dependency `{}` opens device `{}`, which its ker.caps grant does not list in `devices`", dep, name)));
         }
         Ok(())
+    }
+
+    /// v1.2: the environment variables `dep` may read (empty: none).
+    pub fn env_vars(&self, dep: &str) -> &[String] {
+        self.grant_env_vars.get(dep).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// The grant for `dep`, after checking it pins `actual_digest`.

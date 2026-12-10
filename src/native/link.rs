@@ -696,6 +696,7 @@ fn lower(program: &Program, opts: &NativeOptions) -> Result<(crate::lir::Lir, cr
     if program.device.used {
         lir.device = program.device.clone();
     }
+    lir.entry_reads_args = program.entry_reads_args;
     if let Some(e) = tco_errors(program, &lir).into_iter().next() {
         return Err(e);
     }

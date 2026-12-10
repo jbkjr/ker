@@ -261,6 +261,23 @@ static KtCtx *ctx_alloc(int seed) {
     c->next_generation=1; c->embedded=1;
     return c;
 }
+/* v1.2: a malloc'd, NULL-terminated copy of n strings (outside the slab). */
+static void host_strv_free(char **v, size_t n) {
+    if (!v) return;
+    for (size_t i=0;i<n;i++) free(v[i]);
+    free(v);
+}
+static char **host_strv_dup(const char *const *src, size_t n) {
+    char **v=calloc(n+1,sizeof *v);
+    if (!v) return NULL;
+    for (size_t i=0;i<n;i++) {
+        const char *s=src && src[i] ? src[i] : "";
+        size_t l=strlen(s);
+        if (!(v[i]=malloc(l+1))) { host_strv_free(v,i); return NULL; }
+        memcpy(v[i],s,l+1);
+    }
+    return v;
+}
 KtCtx *kt_ctx_new(void) { return ctx_alloc(1); }
 KtCtx *kt_ctx_new_child(const KtCtx *parent) {
     if (!parent) return NULL;
@@ -271,6 +288,12 @@ KtCtx *kt_ctx_new_child(const KtCtx *parent) {
     memcpy(c->rng,parent->rng,sizeof c->rng);
     c->slab->max_bytes=parent->slab->max_bytes;
     c->storage_reuse_off=parent->storage_reuse_off;
+    /* v1.2: an isolate sees the same arguments and environment. */
+    if (kt_ctx_set_args(c,parent->host_argc,(const char *const *)parent->host_argv)!=0 ||
+        (parent->host_env && kt_ctx_set_env(c,(const char *const *)parent->host_env,parent->host_env_len)!=0)) {
+        kt_ctx_free(c); return NULL;
+    }
+    c->host_env_isolated=parent->host_env_isolated;
     return c;
 }
 void kt_ctx_adopt(KtCtx *c) {
@@ -301,6 +324,8 @@ void kt_ctx_free(KtCtx *c) {
     free(c->imm_handles);
     kt_resource_drain(c); bulk_free(c); free(c->slab); c->slab=NULL;
     if (c->device_drain_fn) c->device_drain_fn(c);
+    host_strv_free(c->host_argv,(size_t)(c->host_argc>0?c->host_argc:0));
+    host_strv_free(c->host_env,c->host_env_len);
     free(c);
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
@@ -2747,6 +2772,60 @@ KtStorage *kt_bytes_new(KtCtx *c, const uint8_t *data, size_t len) {
     return kt_storage_new(c, KT_DTYPE_BYTES, data, len);
 }
 
+KtStorage *kt_bytes_from_i64_array(KtCtx *c, const KtStorage *a) {
+    if (!a || a->dtype != KT_DTYPE_I64) kt_trap(c, KT_ERR_INVALID, 0, "bytes_from_array dtype");
+    size_t n = kt_array_len(a);
+    KtStorage *b = storage_alloc(c, KT_DTYPE_BYTES, n, n, 0);
+    const int64_t *src = (const int64_t *)a->data;
+    unsigned char *dst = (unsigned char *)b->data;
+    for (size_t i = 0; i < n; i++) dst[i] = (unsigned char)((uint64_t)src[i] & 0xffu);
+    return b;
+}
+
+KtStorage *kt_bytes_to_i64_array(KtCtx *c, const KtStorage *b) {
+    if (!b || b->dtype != KT_DTYPE_BYTES) kt_trap(c, KT_ERR_INVALID, 0, "bytes_to_array dtype");
+    size_t n = (size_t)b->bytes;
+    KtStorage *a = kt_array_new_i64(c, NULL, 0U);
+    for (size_t i = 0; i < n; i++) a = kt_array_push_i64(c, a, (int64_t)((const unsigned char *)b->data)[i]);
+    return a;
+}
+
+KtStorage *kt_bytes_from_str(KtCtx *c, const KtStorage *s) {
+    if (!s || s->dtype != KT_DTYPE_STRING) kt_trap(c, KT_ERR_INVALID, 0, "bytes_from_str dtype");
+    return kt_bytes_new(c, (const uint8_t *)s->data, (size_t)s->bytes);
+}
+
+uint8_t kt_bytes_is_utf8(const KtStorage *b) {
+    if (!b || !b->bytes) return 1;
+    return (uint8_t)(utf8((const unsigned char *)b->data, (size_t)b->bytes) != 0);
+}
+
+KtStorage *kt_show_bytes(KtCtx *c, const KtStorage *b) {
+    if (!b || b->dtype != KT_DTYPE_BYTES) kt_trap(c, KT_ERR_INVALID, 0, "show bytes dtype");
+    size_t n = (size_t)b->bytes;
+    if (n > (SIZE_MAX - 3U) / 4U) kt_trap(c, KT_ERR_OOM, 0, "show bytes too large");
+    char *tmp = (char *)malloc(n * 4U + 3U);
+    if (!tmp) kt_trap(c, KT_ERR_OOM, 0, "show bytes");
+    static const char hx[] = "0123456789abcdef";
+    size_t o = 0;
+    tmp[o++] = 'b'; tmp[o++] = '"';
+    for (size_t i = 0; i < n; i++) {
+        unsigned char u = ((const unsigned char *)b->data)[i];
+        if (u == '"' || u == '\\') { tmp[o++] = '\\'; tmp[o++] = (char)u; }
+        else if (u >= 0x20 && u <= 0x7e) tmp[o++] = (char)u;
+        else { tmp[o++] = '\\'; tmp[o++] = 'x'; tmp[o++] = hx[u >> 4]; tmp[o++] = hx[u & 15u]; }
+    }
+    tmp[o++] = '"';
+    KtStorage *s = kt_str_new(c, tmp, o);
+    free(tmp);
+    return s;
+}
+
+KtStorage *kt_bytes_to_str(KtCtx *c, const KtStorage *b) {
+    if (!b || b->dtype != KT_DTYPE_BYTES) kt_trap(c, KT_ERR_INVALID, 0, "bytes_to_str dtype");
+    return kt_str_new(c, (const char *)b->data, (size_t)b->bytes);
+}
+
 KtStorage *kt_str_concat(KtCtx *c, const KtStorage *a, const KtStorage *b) {
     if (!a || !b || a->dtype != KT_DTYPE_STRING || b->dtype != KT_DTYPE_STRING)
         kt_trap(c, KT_ERR_INVALID, 0, "str_concat dtype");
@@ -4462,6 +4541,238 @@ static int caps_denied_err(KtCtx *c, const KtStorage *path, KtStorage **out_err)
     return KT_IO_PERMISSION_DENIED;
 }
 
+/* ---- v1.2 `Args` / `Env` ------------------------------------------------ */
+static size_t caps_put(char *buf, size_t at, const char *s, size_t n);
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#define host_environ (*_NSGetEnviron())
+#else
+extern char **environ;
+#define host_environ environ
+#endif
+
+int kt_ctx_set_args(KtCtx *c, int argc, const char *const *argv) {
+    if (!c) return -1;
+    size_t n=argc>0?(size_t)argc:0U;
+    char **v=host_strv_dup(argv,n);
+    if (!v) return -1;
+    host_strv_free(c->host_argv,(size_t)(c->host_argc>0?c->host_argc:0));
+    c->host_argv=v; c->host_argc=(int)n;
+    return 0;
+}
+
+int kt_ctx_set_env(KtCtx *c, const char *const *entries, size_t n) {
+    if (!c) return -1;
+    char **v=host_strv_dup(entries,n);
+    if (!v) return -1;
+    host_strv_free(c->host_env,c->host_env_len);
+    c->host_env=v; c->host_env_len=n; c->host_env_isolated=1;
+    return 0;
+}
+
+static pthread_mutex_t host_env_snap_mu=PTHREAD_MUTEX_INITIALIZER;
+static char **host_env_snap;
+static size_t host_env_snap_len;
+
+int kt_env_snapshot_process(void) {
+    int rc=0;
+    pthread_mutex_lock(&host_env_snap_mu);
+    if (!host_env_snap) {
+        size_t n=0;
+        for (char **e=host_environ;e && *e;e++) n++;
+        host_env_snap=host_strv_dup((const char *const *)host_environ,n);
+        if (host_env_snap) host_env_snap_len=n; else rc=-1;
+    }
+    pthread_mutex_unlock(&host_env_snap_mu);
+    return rc;
+}
+
+int kt_ctx_inherit_env(KtCtx *c) {
+    if (!c || kt_env_snapshot_process()!=0) return -1;
+    pthread_mutex_lock(&host_env_snap_mu);
+    char **v=host_strv_dup((const char *const *)host_env_snap,host_env_snap_len);
+    size_t n=host_env_snap_len;
+    pthread_mutex_unlock(&host_env_snap_mu);
+    if (!v) return -1;
+    host_strv_free(c->host_env,c->host_env_len);
+    c->host_env=v; c->host_env_len=n; c->host_env_isolated=0;
+    return 0;
+}
+
+int kt_args_first_invalid_utf8(int argc, char *const *argv) {
+    for (int i=1;i<argc;i++) {
+        const char *a=argv[i] ? argv[i] : "";
+        if (!utf8((const unsigned char *)a,strlen(a))) return i-1;
+    }
+    return -1;
+}
+
+KtStorage *kt_host_args(KtCtx *c) {
+    size_t n=c->host_argc>0?(size_t)c->host_argc:0U;
+    KtStorage *arr=storage_alloc(c,KT_DTYPE_VAL,0,mul(c,n,sizeof(KtValue)),0);
+    KtValue *dst=(KtValue *)arr->data;
+    for (size_t i=0;i<n;i++) {
+        const char *a=c->host_argv[i];
+        size_t l=strlen(a);
+        /* kt_args_first_invalid_utf8 ran before main; an embedder's
+         * non-UTF-8 argument reads as "" rather than invalid string data. */
+        KtStorage *s=utf8((const unsigned char *)a,l)?str_alloc_unchecked(c,a,l):str_alloc_unchecked(c,"",0);
+        dst[i]=kt_ref(&s->h);
+        arr->bytes=(uint64_t)(i+1)*sizeof(KtValue);
+    }
+    return arr;
+}
+
+static const char kt_env_name_msg[]="E_ENV_NAME: an environment variable name must be non-empty and contain no `=` or NUL";
+
+int32_t kt_host_env_var(KtCtx *c, const KtStorage *name, uint8_t *present, KtStorage **value, KtStorage **err, KtStorage **path) {
+    *present=0;
+    *value=str_alloc_unchecked(c,"",0);
+    *err=str_alloc_unchecked(c,"",0);
+    *path=str_alloc_unchecked(c,"",0);
+    const char *nm=name?(const char *)name->data:"";
+    size_t nl=name?(size_t)name->bytes:0U;
+    if (name && caps_has_prefix(name,kt_caps_denied,KT_CAPS_DENIED_LEN)) {
+        kt_drop(c,&(*err)->h);
+        *err=str_alloc_unchecked(c,nm+KT_CAPS_DENIED_LEN,nl-KT_CAPS_DENIED_LEN);
+        return KT_IO_PERMISSION_DENIED;
+    }
+    kt_drop(c,&(*path)->h);
+    *path=str_alloc_unchecked(c,nm,nl);
+    if (nl==0 || memchr(nm,'=',nl) || memchr(nm,'\0',nl)) {
+        kt_drop(c,&(*err)->h);
+        *err=str_alloc_unchecked(c,kt_env_name_msg,sizeof kt_env_name_msg-1);
+        return KT_IO_INVALID_INPUT;
+    }
+    for (size_t i=0;c->host_env && i<c->host_env_len;i++) {
+        const char *e=c->host_env[i];
+        if (strncmp(e,nm,nl)==0 && e[nl]=='=') {
+            const char *v=e+nl+1;
+            size_t vl=strlen(v);
+            if (!utf8((const unsigned char *)v,vl)) {
+                static const char pre[]="E_ENV_NOT_UTF8: the value of `", post[]="` is not valid UTF-8";
+                char *m=malloc(sizeof pre+nl+sizeof post);
+                kt_drop(c,&(*err)->h);
+                if (m) {
+                    size_t o=0;
+                    memcpy(m,pre,sizeof pre-1); o+=sizeof pre-1;
+                    memcpy(m+o,nm,nl); o+=nl;
+                    memcpy(m+o,post,sizeof post-1); o+=sizeof post-1;
+                    *err=str_alloc_unchecked(c,m,o);
+                    free(m);
+                } else {
+                    *err=str_alloc_unchecked(c,"E_ENV_NOT_UTF8",14);
+                }
+                return KT_IO_INVALID_INPUT;
+            }
+            kt_drop(c,&(*value)->h);
+            *value=str_alloc_unchecked(c,v,vl);
+            *present=1;
+            return KT_IO_OK;
+        }
+    }
+    return KT_IO_OK;
+}
+
+/* Whether `item` is one of the \2-separated items of a chain entry. */
+static int caps_chain_has(const char *items, size_t il, const char *item, size_t n) {
+    const char *d=items, *end=items+il;
+    while (d<end) {
+        const char *e=memchr(d,'\002',(size_t)(end-d));
+        if (!e) e=end;
+        if ((size_t)(e-d)==n && memcmp(d,item,n)==0) return 1;
+        d=e+1;
+    }
+    return 0;
+}
+
+KtStorage *kt_caps_check_env(KtCtx *c, const KtStorage *spec, const KtStorage *name) {
+    const char *nm=(const char *)name->data;
+    size_t nl=(size_t)name->bytes;
+    if (caps_has_prefix(name,kt_caps_denied,KT_CAPS_DENIED_LEN)) return str_alloc_unchecked(c,nm,nl);
+    const char *s=(const char *)spec->data, *end=s+spec->bytes;
+    while (s<end) {
+        const char *e=memchr(s,'\003',(size_t)(end-s));
+        if (!e) e=end;
+        if (e>s) {
+            const char *sep=memchr(s,'\001',(size_t)(e-s));
+            const char *pkg=s;
+            size_t pl=sep?(size_t)(sep-s):(size_t)(e-s);
+            const char *items=sep?sep+1:e;
+            size_t il=(size_t)(e-items);
+            if (!caps_chain_has(items,il,nm,nl)) {
+                fprintf(stderr,"ker.caps: denied: dependency `%.*s` may not read environment variable `",(int)pl,pkg);
+                for (size_t i=0;i<nl;i++) {
+                    if (nm[i]=='\0') fputs("\\0",stderr);
+                    else fputc(nm[i],stderr);
+                }
+                fputs("`\n",stderr);
+                static const char pre[]="E_ENV_DENIED: ker.caps: dependency `", post[]="` may not read this environment variable";
+                size_t cap=KT_CAPS_DENIED_LEN+sizeof pre+pl+sizeof post;
+                char *m=malloc(cap);
+                if (!m) return str_alloc_unchecked(c,kt_caps_denied,KT_CAPS_DENIED_LEN);
+                size_t o=caps_put(m,0,kt_caps_denied,KT_CAPS_DENIED_LEN);
+                o=caps_put(m,o,pre,sizeof pre-1);
+                o=caps_put(m,o,pkg,pl);
+                o=caps_put(m,o,post,sizeof post-1);
+                KtStorage *out=str_alloc_unchecked(c,m,o);
+                free(m);
+                return out;
+            }
+        }
+        s=e+1;
+    }
+    return str_alloc_unchecked(c,nm,nl);
+}
+
+/* The pending spawn scope of this thread: the \2-separated names a
+ * restricted dependency's next child may inherit (kt_caps_check_spawn). */
+static _Thread_local char *tl_spawn_allow;
+static _Thread_local int tl_spawn_scoped;
+
+void kt_caps_check_spawn(KtCtx *c, const KtStorage *spec) {
+    (void)c;
+    free(tl_spawn_allow); tl_spawn_allow=NULL;
+    tl_spawn_scoped=1;
+    /* The intersection: the first package's names every other one grants. */
+    const char *s=(const char *)spec->data, *end=s+spec->bytes;
+    const char *first=NULL; size_t fl=0;
+    {
+        const char *e=memchr(s,'\003',(size_t)(end-s));
+        if (!e) e=end;
+        const char *sep=memchr(s,'\001',(size_t)(e-s));
+        if (sep) { first=sep+1; fl=(size_t)(e-first); }
+    }
+    char *out=malloc(fl+1);
+    if (!out) return; /* scoped with no names: the child inherits nothing */
+    size_t o=0;
+    const char *d=first, *dend=first?first+fl:NULL;
+    while (d && d<dend) {
+        const char *ne=memchr(d,'\002',(size_t)(dend-d));
+        if (!ne) ne=dend;
+        size_t n=(size_t)(ne-d);
+        int all=n>0;
+        const char *q=s;
+        while (all && q<end) {
+            const char *qe=memchr(q,'\003',(size_t)(end-q));
+            if (!qe) qe=end;
+            if (qe>q) {
+                const char *sep=memchr(q,'\001',(size_t)(qe-q));
+                const char *items=sep?sep+1:qe;
+                if (!caps_chain_has(items,(size_t)(qe-items),d,n)) all=0;
+            }
+            q=qe+1;
+        }
+        if (all) {
+            if (o) out[o++]='\002';
+            memcpy(out+o,d,n); o+=n;
+        }
+        d=ne+1;
+    }
+    out[o]='\0';
+    tl_spawn_allow=out;
+}
+
 static char *caps_dup(const char *p, size_t n) {
     char *s = malloc(n + 1);
     if (!s) return NULL;
@@ -4746,6 +5057,14 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
             k++;
             start = i + 1;
         }
+    }
+    /* v1.2: a call chain probes once per restricted package; a path an
+     * earlier package already refused stays refused, with its message. */
+    if (k == 4 && fl[3] >= KT_CAPS_DENIED_LEN && memcmp(f[3], kt_caps_denied, KT_CAPS_DENIED_LEN) == 0) {
+        KtStorage *same = str_alloc_unchecked(c, f[3], fl[3]);
+        if (out_content) *out_content = same;
+        else kt_drop(c, &same->h);
+        return KT_IO_OK;
     }
     if (k == 4 && ((fl[1] == 10 && memcmp(f[1], "connect to", 10) == 0) || (fl[1] == 9 && memcmp(f[1], "listen on", 9) == 0)))
         return caps_probe_net(c, f, fl, out_content);
@@ -5088,11 +5407,48 @@ static int ps_ended(pid_t pid) {
     return si.si_pid == pid;
 }
 
+static int ps_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
+                    const KtStorage *env, int clear_env,
+                    const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
+                    int64_t *status, KtStorage **out, KtStorage **err,
+                    KtStorage **code, KtStorage **msg, int scoped, const char *allow);
+
+/* v1.2: whether environment entry `e` ("NAME=VALUE") is one of the
+ * \2-separated names in `allow`. */
+static int ps_env_allowed(const char *e, const char *allow) {
+    size_t kl = ps_keylen(e);
+    const char *d = allow ? allow : "";
+    while (*d) {
+        const char *x = strchr(d, '\002');
+        size_t n = x ? (size_t)(x - d) : strlen(d);
+        if (n == kl && memcmp(d, e, kl) == 0) return 1;
+        if (!x) break;
+        d = x + 1;
+    }
+    return 0;
+}
+
 int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
                           const KtStorage *env, int clear_env,
                           const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
                           int64_t *status, KtStorage **out, KtStorage **err,
                           KtStorage **code, KtStorage **msg) {
+    /* v1.2: take this thread's pending spawn scope (a restricted
+     * dependency's child inherits only its granted variables). */
+    int scoped = tl_spawn_scoped;
+    char *allow = tl_spawn_allow;
+    tl_spawn_scoped = 0;
+    tl_spawn_allow = NULL;
+    int r = ps_spawn(c, program, args, env, clear_env, cwd, stdin_text, timeout_ms, status, out, err, code, msg, scoped, allow);
+    free(allow);
+    return r;
+}
+
+static int ps_spawn(KtCtx *c, const KtStorage *program, const KtStorage *args,
+                    const KtStorage *env, int clear_env,
+                    const KtStorage *cwd, const KtStorage *stdin_text, int64_t timeout_ms,
+                    int64_t *status, KtStorage **out, KtStorage **err,
+                    KtStorage **code, KtStorage **msg, int scoped, const char *allow) {
     *status = -1;
     *out = str_alloc_unchecked(c, "", 0);
     *err = str_alloc_unchecked(c, "", 0);
@@ -5141,15 +5497,21 @@ int kt_host_process_spawn(KtCtx *c, const KtStorage *program, const KtStorage *a
 
     /* The environment, when changed: sorted by name, the last value wins. */
     const char *user_path = NULL;
-    if (clear_env || nk > 0) {
+    /* v1.2: an isolated context's environment replaces the process's, and
+     * a scoped (restricted dependency's) child inherits only the granted
+     * variables of it. */
+    char **base_env = c->host_env_isolated ? c->host_env : ps_environ;
+    if (clear_env || nk > 0 || scoped || c->host_env_isolated) {
         size_t base = 0;
-        if (!clear_env) for (char **e = ps_environ; e && *e; e++) base++;
+        if (!clear_env) for (char **e = base_env; e && *e; e++) base++;
         envp = calloc(base + nk + 1, sizeof *envp);
         if (!envp) goto oom;
         size_t ne = 0;
         if (!clear_env)
-            for (char **e = ps_environ; e && *e; e++)
+            for (char **e = base_env; e && *e; e++) {
+                if (scoped && !ps_env_allowed(*e, allow)) continue;
                 if (!(envp[ne++] = strdup(*e))) goto oom;
+            }
         for (size_t i = 0; i < nk; i++) {
             char *kv = ps_kv(env_k[i], env_v[i]);
             if (!kv) goto oom;

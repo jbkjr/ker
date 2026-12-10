@@ -518,6 +518,10 @@ impl<'r> Infer<'r> {
                 "Clock" => "reads the clock",
                 "Rand" => "uses randomness",
                 "Sync" => "uses a shared cell (`std::shared`), whose value depends on the schedule",
+                "Args" => "reads the command-line arguments",
+                "Env" => "reads environment variables",
+                "Foreign" => "calls foreign C code",
+                "Net" => "uses the network",
                 "Diverge" => "might not terminate",
                 _ => "performs this effect",
             }
@@ -576,6 +580,8 @@ impl<'r> Infer<'r> {
                     "Wrap the random part in `seeded(42, fn() { ... })` (or `with seeded(42);`) to make it deterministic.".to_string()
                 } else if missing.iter().any(|m| m == "Sync") {
                     "Use `itest` for tests that use runtime-provided `Sync` cells (which cannot be handled locally).".to_string()
+                } else if missing.iter().any(|m| m == "Args" || m == "Env") {
+                    "Fake the command line with `cli::with_args([...], fn() { ... })` and the environment with `env::with_vars([\"NAME\": \"value\"], fn() { ... })`, or use `itest` for a live run.".to_string()
                 } else {
                     format!("Handle {} inside the test with a `handle` block that fakes it.", list)
                 };

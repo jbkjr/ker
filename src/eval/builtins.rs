@@ -93,6 +93,39 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
                 Ok(Value::Int(self.host.rand_int(lo, hi)))
             }
+            // v1.2: the command-line arguments (never the program name).
+            ("Args", "args") => {
+                let xs: Vec<Value<'p>> = self.host.args().into_iter().map(|a| Value::Str(Rc::from(a))).collect();
+                Ok(Value::Array(Rc::new(xs)))
+            }
+            // v1.2: `Ok(None)` / `Ok(Some(v))` / `Err(IoError)` exactly as the
+            // host answers (see `HostEnv::env_var`).
+            ("Env", "env_var") => {
+                let name = str_arg(0).ok_or_else(|| bad(self))?;
+                let r = self.host.env_var(&name);
+                let Some(ot) = self.prog.std_type("Option") else { return Err(self.internal("std Option is missing")) };
+                let r = r.map(|v| match v {
+                    None => Value::Ctor(ot, 0, self.empty.clone()),
+                    Some(s) => Value::Ctor(ot, 1, Rc::from(vec![Value::Str(Rc::from(s))])),
+                });
+                let shown = if name.starts_with(crate::host::CAPS_DENIED_PREFIX) { String::new() } else { name.to_string() };
+                self.io_result(r, &shown)
+            }
+            // v1.2 `ker.caps` scope checks (synthetic, never handled or
+            // recorded; see `crate::pkg::scope`).
+            ("CapsScope", "scope_env") => {
+                let (spec, name) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
+                Ok(Value::Str(Rc::from(self.host.check_env_scope(&spec, &name))))
+            }
+            ("CapsScope", "scope_dial") => {
+                let (spec, host) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?);
+                Ok(Value::Str(Rc::from(self.host.check_dial_scope(&spec, &host))))
+            }
+            ("CapsScope", "scope_spawn") => {
+                let spec = str_arg(0).ok_or_else(|| bad(self))?;
+                self.host.check_spawn_scope(&spec);
+                Ok(Value::Unit)
+            }
             ("Net", _) => {
                 use crate::json::Json;
                 let jargs: Vec<Json> = args
@@ -100,6 +133,8 @@ impl<'p, 'h> Machine<'p, 'h> {
                     .map(|v| match v {
                         Value::Str(s) => Json::Str(s.to_string()),
                         Value::Int(n) => Json::Int(*n),
+                        Value::Bool(b) => Json::Bool(*b),
+                        Value::Bytes(b) => Json::Str(crate::host::bytes_hex(b)),
                         _ => Json::Null,
                     })
                     .collect();
@@ -108,6 +143,15 @@ impl<'p, 'h> Machine<'p, 'h> {
                     "net_port" => Ok(Value::Int(r.ok().and_then(|j| j.as_i64()).unwrap_or(-1))),
                     "net_close" => Ok(Value::Unit),
                     "net_read" => self.io_result(r.map(|j| Value::Str(Rc::from(j.as_str().unwrap_or("")))), ""),
+                    "net_read_bytes" => {
+                        let r = r.and_then(|j| {
+                            crate::host::hex_bytes(j.as_str().unwrap_or("x"))
+                                .map(|b| Value::Bytes(Rc::from(b)))
+                                .ok_or_else(|| crate::host::HostIoError { kind: crate::host::IoKind::Other, message: "E_NET_IO: malformed byte reply".into() })
+                        });
+                        self.io_result(r, "")
+                    }
+                    "net_write_bytes" => self.io_result(r.map(|j| Value::Int(j.as_i64().unwrap_or(-1))), ""),
                     _ => {
                         let host = str_arg(0).map(|s| s.to_string()).unwrap_or_default();
                         let host = if host.starts_with(crate::host::CAPS_DENIED_PREFIX) { String::new() } else { host };
@@ -408,6 +452,27 @@ impl<'p, 'h> Machine<'p, 'h> {
             StrEndsWith => Value::Bool(self.string(&a)?.ends_with(&*self.string(&b)?)),
             StrContains => Value::Bool(self.string(&a)?.contains(&*self.string(&b)?)),
             StrTrim => Value::Str(Rc::from(self.string(&a)?.trim())),
+            BytesFromArray => {
+                let xs = self.array(a)?;
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs.iter() {
+                    out.push((self.int(x)? & 0xff) as u8);
+                }
+                Value::Bytes(Rc::from(out))
+            }
+            BytesToArray => match &a {
+                Value::Bytes(b) => Value::Array(Rc::new(b.iter().map(|x| Value::Int(*x as i64)).collect())),
+                _ => return Err(self.internal("expected Bytes")),
+            },
+            BytesFromStr => Value::Bytes(Rc::from(self.string(&a)?.as_bytes())),
+            BytesIsUtf8 => match &a {
+                Value::Bytes(b) => Value::Bool(std::str::from_utf8(b).is_ok()),
+                _ => return Err(self.internal("expected Bytes")),
+            },
+            BytesToStr => match &a {
+                Value::Bytes(b) => Value::Str(Rc::from(String::from_utf8_lossy(b).as_ref())),
+                _ => return Err(self.internal("expected Bytes")),
+            },
             StrFromCodepoint => {
                 let n = self.int(&a)?;
                 let c = u32::try_from(n).ok().and_then(char::from_u32);
@@ -543,7 +608,11 @@ impl<'p, 'h> Machine<'p, 'h> {
                 Value::Array(Rc::new(out))
             }
             Num(op, kind) => self.num(op, kind, a, b)?,
-            StrByteLen => Value::Int(self.string(&a)?.len() as i64),
+            StrByteLen => match &a {
+                // v1.2: `len(b)` on `Bytes` (the `Len` instance lowers like `String`'s).
+                Value::Bytes(b) => Value::Int(b.len() as i64),
+                _ => Value::Int(self.string(&a)?.len() as i64),
+            },
             StrCharLen => Value::Int(self.string(&a)?.chars().count() as i64),
             StrChars => {
                 let s = self.string(&a)?;

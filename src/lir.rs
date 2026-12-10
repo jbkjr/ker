@@ -337,6 +337,10 @@ pub struct Lir {
     /// v1.1: the unit's `std::device` pins and kernel specs (emission bakes
     /// them into static tables; unused when `device.used` is false).
     pub device: crate::device::DeviceUnit,
+    /// v1.2: `main`'s effect row includes `Args`, so the entry point refuses
+    /// a non-UTF-8 program argument (`E_ARGS_NOT_UTF8`, exit 2) before
+    /// `main` runs, as the evaluator does.
+    pub entry_reads_args: bool,
 }
 /// Expected tensor parameter metadata at a shared-library export boundary
 /// (`dtype` is a `KT_DTYPE_*` code; each dim is `>= 0` for a static axis or
@@ -362,6 +366,7 @@ impl Default for Lir {
             tail_cycles: BTreeMap::new(),
             export_tensor_params: BTreeMap::new(),
             device: Default::default(),
+            entry_reads_args: false,
         }
     }
 }
@@ -927,11 +932,45 @@ pub enum RtOp {
     /// timeout_ms)`, results `(ran: Bool, status: I64, stdout, stderr,
     /// code, message)`.
     ProcessSpawn,
+    /// v1.2 host `Net.net_dial(host, port, public_only)` (`kt_net_dial_connect`
+    /// in runtime/rt_net.c, the invariants of `net_dial_addrs` in
+    /// src/host.rs): results as `NetConnect`.
+    NetDial,
+    /// v1.2 `Net.net_read_bytes(conn, max)`: results `(status, Bytes, error
+    /// message, error path)`.
+    NetReadBytes,
+    /// v1.2 `Net.net_write_bytes(conn, data)`: results as `NetWrite`.
+    NetWriteBytes,
+    /// v1.2 host `Args.args()`: the program arguments the context holds.
+    HostArgs,
+    /// v1.2 host `Env.env_var(name)` (`kt_host_env_var`): results `(status,
+    /// present: Bool, value, error message, error path)`.
+    HostEnvVar,
+    /// v1.2 `ker.caps` scope checks of the synthetic `CapsScope` effect
+    /// (src/pkg/scope.rs): `scope_env(chain, name)` and `scope_dial(chain,
+    /// host)` give the argument or a denial marker; `scope_spawn(chain)`
+    /// leaves the environment allowlist for the next spawn.
+    CapsScopeEnv,
+    CapsScopeDial,
+    CapsScopeSpawn,
     StrSplit,
     StrJoin,
     StrCmp,
     StrEq,
     BytesLen,
+    /// v1.2 `prim::bytes_from_array` (an `Array[Int]` of byte values, each
+    /// reduced mod 256), `bytes_to_array`, `bytes_from_str` (UTF-8),
+    /// `bytes_is_utf8` and `bytes_to_str`.
+    /// `show` of a `Bytes` value: `b"..."` with `\xHH` escapes (as the evaluator).
+    ShowBytes,
+    /// Byte-wise three-way comparison and equality of two `Bytes` values.
+    BytesCmp,
+    BytesEq,
+    BytesFromArray,
+    BytesToArray,
+    BytesFromStr,
+    BytesIsUtf8,
+    BytesToStr,
     /// Results `(ok: Bool, value: I64)`.
     ParseInt,
     /// Results `(ok: Bool, value: F64)`.
@@ -1088,6 +1127,14 @@ impl RtOp {
                 | DirRemoveDir
                 | DirRename
                 | Device(_)
+                | NetDial
+                | NetReadBytes
+                | NetWriteBytes
+                | HostArgs
+                | HostEnvVar
+                | CapsScopeEnv
+                | CapsScopeDial
+                | CapsScopeSpawn
         )
     }
 }
@@ -1297,6 +1344,14 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::NetAccept => rt_spec(vec![i], vec![i32t, i, s_o, s_o], true, false, ""),
         RtOp::NetRead => rt_spec(vec![i, i], vec![i32t, s_o, s_o, s_o], true, false, ""),
         RtOp::NetWrite => rt_spec(vec![i, s_b], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::NetDial => rt_spec(vec![s_b, i, bl], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::NetReadBytes => rt_spec(vec![i, i], vec![i32t, o(T::Obj(O::Bytes)), s_o, s_o], true, false, ""),
+        RtOp::NetWriteBytes => rt_spec(vec![i, b(T::Obj(O::Bytes))], vec![i32t, i, s_o, s_o], true, false, ""),
+        RtOp::HostArgs => rt_spec(vec![], vec![arr(O::ArrayVal, Ow)], true, true, "kt_host_args($c)"),
+        RtOp::HostEnvVar => rt_spec(vec![s_b], vec![i32t, bl, s_o, s_o, s_o], true, false, ""),
+        RtOp::CapsScopeEnv => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_caps_check_env($c, $0, $1)"),
+        RtOp::CapsScopeDial => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_caps_check_dial($c, $0, $1)"),
+        RtOp::CapsScopeSpawn => rt_spec(vec![s_b], vec![u], false, false, "(kt_caps_check_spawn($c, $0), (uint8_t)0)"),
         RtOp::NetPort => rt_spec(vec![i], vec![i], false, false, "kt_c6_net_port($0)"),
         RtOp::NetClose => rt_spec(vec![i], vec![u], false, false, "(kt_c6_net_close($0), (uint8_t)0)"),
         RtOp::ProcessSpawn => rt_spec(
@@ -1319,6 +1374,14 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::StrCmp => rt_spec(vec![s_b, s_b], vec![i], false, false, "(int64_t)kt_str_cmp($0, $1)"),
         RtOp::StrEq => rt_spec(vec![s_b, s_b], vec![bl], false, false, "kt_str_eq($0, $1)"),
         RtOp::BytesLen => rt_spec(vec![b(T::Obj(O::Bytes))], vec![i], false, false, "(int64_t)kt_str_byte_len($0)"),
+        RtOp::BytesCmp => rt_spec(vec![b(T::Obj(O::Bytes)), b(T::Obj(O::Bytes))], vec![i], false, false, "(int64_t)kt_str_cmp($0, $1)"),
+        RtOp::BytesEq => rt_spec(vec![b(T::Obj(O::Bytes)), b(T::Obj(O::Bytes))], vec![bl], false, false, "kt_str_eq($0, $1)"),
+        RtOp::ShowBytes => rt_spec(vec![b(T::Obj(O::Bytes))], vec![s_o], true, true, "kt_show_bytes($c, $0)"),
+        RtOp::BytesFromArray => rt_spec(vec![arr(O::ArrayI64, Bw)], vec![o(T::Obj(O::Bytes))], true, true, "kt_bytes_from_i64_array($c, $0)"),
+        RtOp::BytesToArray => rt_spec(vec![b(T::Obj(O::Bytes))], vec![arr(O::ArrayI64, Ow)], true, true, "kt_bytes_to_i64_array($c, $0)"),
+        RtOp::BytesFromStr => rt_spec(vec![s_b], vec![o(T::Obj(O::Bytes))], true, true, "kt_bytes_from_str($c, $0)"),
+        RtOp::BytesIsUtf8 => rt_spec(vec![b(T::Obj(O::Bytes))], vec![bl], false, false, "kt_bytes_is_utf8($0)"),
+        RtOp::BytesToStr => rt_spec(vec![b(T::Obj(O::Bytes))], vec![s_o], true, true, "kt_bytes_to_str($c, $0)"),
         RtOp::ParseInt => rt_spec(vec![s_b], vec![bl, i], false, false, ""),
         RtOp::ParseFloat => rt_spec(vec![s_b], vec![bl, f], false, false, ""),
         RtOp::ShowInt => rt_spec(vec![i], vec![s_o], true, true, "kt_show_int($c, $0)"),

@@ -159,6 +159,11 @@ pub struct Audit {
     pub numerical: NumericalAudit,
     /// v1.1 `std::device`: the accelerator trusted computing base.
     pub device: DeviceAudit,
+    /// v1.2: definitions that perform (or return closures that perform)
+    /// the operation-less `Foreign` effect. Foreign code is a trusted
+    /// computing base no handler and no trust.ker record can erase, so the
+    /// audit always lists it.
+    pub foreign: Vec<String>,
 }
 
 /// v1.1 `ker audit` device section. `Device` is a non-erasable `Foreign`
@@ -416,6 +421,27 @@ impl LawEntry {
             },
         }
     }
+}
+
+/// v1.2: the effects `main` of the entry module performs (empty when
+/// there is none).
+pub(crate) fn main_effects(c: &Checked) -> Vec<String> {
+    let r = &c.resolved;
+    match r.scopes[r.entry_module()].values.get("main") {
+        Some(ValueRef::Def(m)) => row_of(c, *m).map(|(l, _)| l).unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+/// v1.2: whether `d` performs `Foreign`, or returns a closure that does.
+/// `Foreign` is operation-less and non-erasable: no handler discharges it
+/// and trust.ker cannot vouch for it.
+pub(crate) fn foreign_use_or_latent(c: &Checked, d: DefId) -> bool {
+    if row_of(c, d).is_some_and(|(ls, _)| ls.iter().any(|l| l == "Foreign")) {
+        return true;
+    }
+    let used = adt_used_params(c);
+    latent_effects(c, d, &used).0.iter().any(|l| l == "Foreign")
 }
 
 fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
@@ -1324,6 +1350,7 @@ pub fn audit(c: &Checked) -> Audit {
     };
     let entry_file = c.sources.get(c.entry);
     let effects_use_device = entries.iter().any(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "DeviceOpen" || l.starts_with("Device")));
+    let foreign: Vec<String> = entries.iter().filter(|e| e.effects.iter().chain(&e.latent_effects).any(|l| l == "Foreign")).map(|e| e.name.clone()).collect();
     Audit {
         file: entry_file.name.clone(),
         source_digest: entry_file.sha256_digest().to_string(),
@@ -1333,6 +1360,7 @@ pub fn audit(c: &Checked) -> Audit {
         laws: law_entries(c),
         numerical: NumericalAudit::of(c),
         device: DeviceAudit::of(c, effects_use_device),
+        foreign,
     }
 }
 
@@ -1429,6 +1457,9 @@ impl Audit {
         if self.device.used {
             out.push_str(&self.device.render());
         }
+        if !self.foreign.is_empty() {
+            out.push_str(&format!("\nforeign: Foreign (TCB, non-erasable): {}\n", self.foreign.join(", ")));
+        }
         out
     }
 
@@ -1442,6 +1473,14 @@ impl Audit {
             .with("program", self.program.clone())
             .with("numerical", self.numerical.to_json())
             .with("device", self.device.to_json())
+            .with(
+                "foreign",
+                if self.foreign.is_empty() {
+                    Json::Null
+                } else {
+                    Json::obj().with("capability", "Foreign").with("tcb", "Foreign").with("erasable", false).with("definitions", self.foreign.clone())
+                },
+            )
             .with(
                 "definitions",
                 Json::Array(

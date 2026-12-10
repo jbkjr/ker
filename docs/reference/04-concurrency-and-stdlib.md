@@ -156,8 +156,9 @@ Task bodies are thunks, so the scope that spawns them owns them. A task cannot l
 - `net::accept(listener)` and `net::connect(host, port)`
 - `net::read(conn, max)` and `net::write(conn, data)`
 - `net::close(conn)` and `net::close_listener(listener)`
+- `net::dial(host, port, public_only)`, `net::read_bytes(conn, max)` and `net::write_bytes(conn, data: Bytes)` (v1.2)
 
-Each operation returns `Result[_, IoError]`, except `port` and the two closes. Hosts are IP literals or `localhost`, and there is no name resolution. An IPv4 literal is four decimal numbers from 0 to 255 with no leading zeros (`010.0.0.1` is refused rather than read as octal), and an IPv6 literal may be written bare or in brackets (`::1` or `[::1]`). A handle names one socket and nothing else: closing it twice does nothing, and a closed or made-up handle fails with `E_NET_CLOSED`. Each failure has a code at the start of its message:
+Each operation returns `Result[_, IoError]`, except `port` and the two closes. For `listen` and `connect`, hosts are IP literals or `localhost`, and there is no name resolution. An IPv4 literal is four decimal numbers from 0 to 255 with no leading zeros (`010.0.0.1` is refused rather than read as octal), and an IPv6 literal may be written bare or in brackets (`::1` or `[::1]`). A handle names one socket and nothing else: closing it twice does nothing, and a closed or made-up handle fails with `E_NET_CLOSED`. Each failure has a code at the start of its message:
 
 | Code | Meaning |
 |------|---------|
@@ -165,8 +166,11 @@ Each operation returns `Result[_, IoError]`, except `port` and the two closes. H
 | `E_NET_INVALID` | the port is out of range, or the host is not an IP literal or `localhost` |
 | `E_NET_IO` | the read or write failed |
 | `E_NET_CLOSED` | the handle is already closed |
+| `E_NET_RESOLVE` | `net::dial`: the name does not resolve |
 
-Because `Net` is an effect, code that talks to the network can be tested against a handler, with no sockets at all:
+**`net::dial` (v1.2)** resolves a DNS name once and connects to an address it approved, so a check and the connection can never see different answers. The host is an IP literal or a lowercase LDH name (labels of 1 to 63 bytes of `[a-z0-9-]`, not starting or ending with `-`, at most 253 bytes, and a last label that is not all digits, so `0x7f.1` and `2130706433` are refused rather than read as numbers by a resolver). For a dependency, its `net_hosts` (and those of every package on its call chain) are checked before any DNS query. Every resolved address is then classified, looking through IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) forms. With `public_only = true`, an address in `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`, `::`, `::1`, `fc00::/7`, `fe80::/10` or `ff00::/8` refuses the whole dial with `E_NET_DENIED` and nothing is connected. For a restricted dependency with `public_only = false`, a non-public address must also be listed literally in `net_hosts`. `read_bytes` and `write_bytes` carry arbitrary binary data (NULs included) as `Bytes`.
+
+Because `Net` is an effect, code that talks to the network can be tested against a handler, with no sockets at all. A handler covers every operation of `Net`, including the v1.2 `net_dial`, `net_read_bytes` and `net_write_bytes`:
 
 ```ker
 /// Send `msg` and return the reply.
@@ -191,7 +195,10 @@ fn fake_peer(body: () -> a ! {Net | e}) -> a ! e {
     net_port(l) => resume(4000),
     net_accept(l) => resume(Ok(2)),
     net_connect(h, p) => resume(Ok(3)),
+    net_dial(h, p, public_only) => resume(Ok(3)),
     net_read(c, max) => resume(Ok("echo: {last}")),
+    net_read_bytes(c, max) => resume(Ok(bytes::from_string("echo: {last}"))),
+    net_write_bytes(c, data) => resume(Ok(len(data))),
     net_write(c, data) => {
       last = data
       resume(Ok(str::len(data)))
@@ -297,6 +304,7 @@ On the native backend, `process::run` mirrors the evaluator in each of these:
 | `ReadFS`, `WriteFS` | files |
 | `Clock`, `Rand` | time and randomness |
 | `Net`, `Process` | the network and other processes |
+| `Args`, `Env` | the command line and environment variables (v1.2) |
 
 `ker run --replay trace.ndjson FILE` runs the program again with no host access for recorded effects (live `ker.caps` scope checks and any effects explicitly passed to `--trace-mask` still run against the host). Every recorded effect is answered from the trace, so a failure reproduces bit for bit, including a trap. Both flags work on a single file and on a package (`ker run --record t.ndjson app/`).
 
@@ -309,7 +317,7 @@ roll 407386 at 1796829070809
 
 A trace is canonical NDJSON:
 
-- a header naming the format (`ker-trace/v1`), the program and the masked effects
+- a header naming the format (`ker-trace/v2`; `ker-trace/v1` traces still replay), the program and the masked effects
 - one line per call and one per reply
 - a trailer carrying the SHA-256 of everything before it
 
@@ -322,6 +330,8 @@ Floats are stored as their IEEE-754 bits. Replay is strict and stops at the firs
 | `E_REPLAY_UNCONSUMED` | the run ended with recorded calls left over |
 
 `--trace-mask Clock,Rand` leaves effects outside the trace. A masked effect is passed to the live host while recording, is never written to the trace, and is served live again on replay. A trace that contains an event for a masked effect is refused, so a trace can neither observe nor inject an answer for a masked effect. A replay needs the same `--trace-mask` the recording used (`ker run --replay t.ndjson --trace-mask Clock,Rand FILE`): the mask decides which effects reach the live host, so it comes from the command line, never from the trace file, and a replay whose mask differs from the trace's is refused. Recording and replay run on the evaluator: `--record` and `--replay` cannot be combined with the native-only options.
+
+A trace records the exact replies of `Args` and `Env`, so a replay sees the recorded command line and environment whatever the live ones are; `--replay` therefore takes no program arguments after `--` (exit 2). Trace files are created with mode `0600`. `ker.caps` grant checks run live before a replayed answer is used, so a grant revoked since the recording fails closed, and a lookup `ker.caps` denied is never written to a trace. A masked `Args` or `Env` is refused on replay (`E_REPLAY_MASKED`) rather than read live.
 
 ---
 
@@ -340,7 +350,7 @@ Floats are stored as their IEEE-754 bits. Replay is strict and stops at the firs
 | `std::fs` | path algebra (`normalize`, `join_within`, `extension`, ...) and text-file helpers |
 | `std::time` | `Instant`, `Duration`, ISO 8601 / RFC 3339 formatting and parsing |
 | `std::process` | argv-only processes (section 1.6) |
-| `std::cli` | declarative command-line parsing with generated help |
+| `std::cli` | declarative command-line parsing with generated help; `parse_args` reads the program's own arguments (`Args`), and `with_args` / `with_env` fake them in tests |
 
 ```ker
 use std::bigint
@@ -401,7 +411,7 @@ kill rate: 100.0% (212/212)
 
 | Option | Effect |
 |--------|--------|
-| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 1.1.0) |
+| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 1.2.0) |
 | `--min-kill N` | fails when the kill rate is below N percent |
 | `--timeout SECS` | bounds each test run |
 | `--list` | shows the mutants without running anything |

@@ -288,13 +288,17 @@ fn collect_effect(r: &mut Resolved, own: &mut ModScope, cx: &ItemCx, item: &Item
     // `std::shared` cells) is provided by the runtime too; it has no
     // operations, so nothing ever reaches the host through it.
     // v1.1: `DeviceOpen` (opening an accelerator session) too.
-    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net" | "Sync" | "DeviceOpen"))
+    // v1.2: `Args` and `Env` (the command line and the environment,
+    // snapshotted once at startup) and the operation-less `Foreign` (the
+    // runtime's C trusted computing base).
+    let host = (is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Rand" | "RuntimeStats" | "Net" | "Sync" | "DeviceOpen" | "Args" | "Env" | "Foreign"))
         || (e.name == "Process" && r.modules[m].path == ["std", "process"]);
     // Thread-safety metadata: the host console streams, file
     // system and clock are certified thread-safe, and so are the
-    // RCU cells behind `Sync`; the context-bound RNG, the runtime
-    // counters, user effects and capability handles are not.
-    let thread_safe = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Sync");
+    // RCU cells behind `Sync` and the immutable startup snapshots behind
+    // `Args` and `Env`; the context-bound RNG, the runtime counters,
+    // `Foreign` C code, user effects and capability handles are not.
+    let thread_safe = is_std && matches!(e.name.as_str(), "Stdout" | "Stderr" | "Stdin" | "ReadFS" | "WriteFS" | "Clock" | "Sync" | "Args" | "Env");
     // Row labels identify effects, so they must be unique:
     // an entry-module `Throw` next to std's `Throw` gets its
     // own label (shown as `Throw`; see `types::label_name`).

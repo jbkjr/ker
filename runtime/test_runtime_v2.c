@@ -2442,6 +2442,80 @@ static void caps_probe_test(KtCtx *c) {
     assert(rmdir(base) == 0);
 }
 
+/* v1.2 `Args` / `Env`: a context's argument and environment copies are
+ * malloc-owned outside its slab, so a trap's bulk free leaves them;
+ * kt_ctx_new_child copies them and kt_ctx_free frees them. */
+static void v12_args_trap_entry(KtCtx *c, void *arg) {
+    (void)arg;
+    KtStorage *a=kt_host_args(c); (void)a;
+    kt_fail_after(c,0); (void)kt_cons(c,NULL,1);
+    abort();
+}
+static int v12_env_is(KtCtx *c, const char *name, int32_t want_st, int want_present, const char *want) {
+    uint8_t pr=9; KtStorage *v=NULL,*e=NULL,*p=NULL;
+    KtStorage *n=kt_str_new(c,name,strlen(name));
+    int32_t st=kt_host_env_var(c,n,&pr,&v,&e,&p);
+    int ok=st==want_st && (int)pr==want_present && v && e && p;
+    if (ok && want) ok=v->bytes==strlen(want) && !memcmp(v->data,want,strlen(want));
+    if (ok && st!=KT_IO_OK) ok=e->bytes>0;
+    kt_drop(c,&n->h); kt_drop(c,&v->h); kt_drop(c,&e->h); kt_drop(c,&p->h);
+    return ok;
+}
+static void v12_host_args_env_test(void) {
+    KtCtx *c=kt_ctx_new(); assert(c);
+    KtStorage *none=kt_host_args(c); assert(kt_array_len(none)==0); kt_drop(c,&none->h);
+    assert(v12_env_is(c,"PATH",KT_IO_OK,0,NULL)); /* no environment until one is set */
+    const char *argv[]={"", "--flag", "x"};
+    assert(kt_ctx_set_args(c,3,argv)==0);
+    const char *env[]={"A=1","EMPTY=","BAD=\xff","NOEQ"};
+    assert(kt_ctx_set_env(c,env,4)==0);
+    KtStorage *a=kt_host_args(c);
+    assert(kt_array_len(a)==3);
+    KtValue v1=kt_array_get_val(c,a,1);
+    KtStorage *s1=(KtStorage *)(void *)v1.u.p;
+    assert(s1->bytes==6 && !memcmp(s1->data,"--flag",6));
+    kt_value_drop(c,v1); kt_drop(c,&a->h);
+    assert(v12_env_is(c,"A",KT_IO_OK,1,"1"));
+    assert(v12_env_is(c,"EMPTY",KT_IO_OK,1,""));
+    assert(v12_env_is(c,"UNSET",KT_IO_OK,0,NULL));
+    assert(v12_env_is(c,"NOEQ",KT_IO_OK,0,NULL));
+    assert(v12_env_is(c,"BAD",KT_IO_INVALID_INPUT,0,NULL));
+    assert(v12_env_is(c,"",KT_IO_INVALID_INPUT,0,NULL));
+    assert(v12_env_is(c,"A=1",KT_IO_INVALID_INPUT,0,NULL));
+    /* the env_vars scope check: exact names, a marker otherwise */
+    KtStorage *spec=kt_str_new(c,"dep\001A\002EMPTY",11), *nm=kt_str_new(c,"A",1), *nm2=kt_str_new(c,"a",1);
+    KtStorage *ok=kt_caps_check_env(c,spec,nm), *no=kt_caps_check_env(c,spec,nm2);
+    assert(ok->bytes==1 && ((const char *)ok->data)[0]=='A');
+    assert(no->bytes>11 && !memcmp(no->data,"\000ker.caps: E_ENV_DENIED",23));
+    uint8_t pr=9; KtStorage *v=NULL,*e=NULL,*p=NULL;
+    assert(kt_host_env_var(c,no,&pr,&v,&e,&p)==KT_IO_PERMISSION_DENIED && pr==0 && p->bytes==0);
+    assert(e->bytes>12 && !memcmp(e->data,"E_ENV_DENIED",12));
+    kt_drop(c,&v->h); kt_drop(c,&e->h); kt_drop(c,&p->h);
+    kt_drop(c,&spec->h); kt_drop(c,&nm->h); kt_drop(c,&nm2->h); kt_drop(c,&ok->h); kt_drop(c,&no->h);
+    no_leaks(c);
+    /* a child context carries copies */
+    KtCtx *k=kt_ctx_new_child(c); assert(k);
+    assert(k->host_argc==3 && k->host_argv[1]!=c->host_argv[1] && !strcmp(k->host_argv[1],"--flag"));
+    assert(k->host_env_isolated==1 && k->host_env_len==4 && !strcmp(k->host_env[0],"A=1") && k->host_env[4]==NULL);
+    assert(v12_env_is(k,"A",KT_IO_OK,1,"1"));
+    kt_ctx_free(k);
+    /* a trap's bulk free leaves them */
+    assert(kt_ctx_run(c,v12_args_trap_entry,NULL)==K_TRAP);
+    assert(c->host_argc==3 && !strcmp(c->host_argv[2],"x") && c->host_env_len==4 && !strcmp(c->host_env[1],"EMPTY="));
+    no_leaks(c);
+    kt_ctx_free(c);
+    /* the process environment is snapshotted once */
+    assert(setenv("KER_V12_C_TEST","first",1)==0);
+    KtCtx *d=kt_ctx_new(); assert(d);
+    assert(kt_ctx_inherit_env(d)==0 && d->host_env_isolated==0);
+    assert(setenv("KER_V12_C_TEST","second",1)==0);
+    assert(v12_env_is(d,"KER_V12_C_TEST",KT_IO_OK,1,"first"));
+    KtCtx *d2=kt_ctx_new(); assert(d2 && kt_ctx_inherit_env(d2)==0);
+    assert(v12_env_is(d2,"KER_V12_C_TEST",KT_IO_OK,1,"first"));
+    kt_ctx_free(d2); kt_ctx_free(d);
+    puts("PASS v1.2 Args/Env: context copies outside the slab (child copy, trap, free), env_var results, env_vars check, process snapshot");
+}
+
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
     uint64_t key[]={UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908)};
@@ -2460,6 +2534,7 @@ int main(void) {
     rc2_audit_test();
     v03_wave1_tests();
     caps_probe_test(c);
+    v12_host_args_env_test();
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

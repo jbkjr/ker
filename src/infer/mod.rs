@@ -1142,7 +1142,10 @@ impl<'r> Infer<'r> {
                     // v0.4-rc2 A14: an `itest` is a live integration test. It
                     // runs on the real host (under the root's `ker.caps`), is
                     // never cached, and may use the host effects.
-                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats", "Sync"].iter().map(|l| (l.to_string(), vec![])));
+                    // v1.2: and read the command line and the environment
+                    // (`Args`, `Env`); a plain `test` or `prop` stays
+                    // hermetic (`cli::with_args`, `env::with_vars`).
+                    labels.extend(["Stdout", "Stderr", "Stdin", "ReadFS", "WriteFS", "Clock", "Rand", "RuntimeStats", "Sync", "Args", "Env"].iter().map(|l| (l.to_string(), vec![])));
                 }
                 self.ambient = Ty::row(labels, Ty::RowEmpty);
                 self.ctx.push(EffCtx::Test(t.name.clone()));

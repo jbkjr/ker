@@ -50,6 +50,25 @@ pub effect RuntimeStats {
 /// Wall-clock time.
 pub effect Clock { now_ms() -> Int }
 
+/// The program's command-line arguments (v1.2): the user arguments after
+/// `ker run FILE --` (or a native binary's `argv[1..]`), never the program
+/// name. The runtime snapshots them once at startup. Every argument must be
+/// UTF-8: when `main` performs `Args`, a non-UTF-8 argument stops the run
+/// with `E_ARGS_NOT_UTF8` (exit 2) before `main` starts. A dependency needs
+/// the `Args` capability granted in `ker.caps`; tests fake it with
+/// `cli::with_args`.
+pub effect Args { args() -> Array[String] }
+
+/// The process environment (v1.2), read one variable at a time: never
+/// enumerated, never changed. `Ok(None)` when the variable is unset;
+/// `Err(IoError)` of kind `InvalidInput` for a value that is not UTF-8
+/// (`E_ENV_NOT_UTF8`) or a name that is empty or contains `=` or NUL
+/// (`E_ENV_NAME`), and of kind `PermissionDenied` (`E_ENV_DENIED`) for a
+/// dependency reading a variable its `ker.caps` grant does not list in
+/// `env_vars` (whether or not the variable exists). Tests fake it with
+/// `env::with_vars` (or `cli::with_env`).
+pub effect Env { env_var(name: String) -> Result[Option[String], IoError] }
+
 /// Randomness. Use `seeded` to make it deterministic (and hermetic).
 pub effect Rand {
   uniform() -> Float
@@ -1573,6 +1592,12 @@ pub opaque type Shared[a] = SharedCell(Int)
 /// it, so `par_map`'s `f` never reads a value that depends on the schedule.
 pub effect Sync {}
 
+/// Foreign code (v1.2): calling C through the runtime's trusted computing
+/// base. The runtime provides it (`main` may perform it), it has no
+/// operations a program can call or handle, it is not thread-safe, and
+/// `ker audit` always reports it as non-erasable `Foreign` TCB.
+pub effect Foreign {}
+
 /// A new cell holding `v`.
 total fn shared__new(v: a) -> Shared[a] ! Sync {
   SharedCell(prim::shared_new(v))
@@ -1798,8 +1823,19 @@ fn task_outcomes(slots: Array[TaskSlot[a]]) -> Array[Outcome[a]] {
 
 /// The host network capability (deny by default for a dependency: `ker.caps`
 /// grants `Net` and lists the hosts it may reach in `net_hosts`). Hosts are
-/// IP literals or `localhost` (no name resolution). Prefer the `net::`
-/// wrappers, which work on `Listener` and `Conn` handles.
+/// IP literals or `localhost` (no name resolution), except for `net_dial`.
+/// Prefer the `net::` wrappers, which work on `Listener` and `Conn` handles.
+///
+/// v1.2 `net_dial(host, port, public_only)` resolves a strict lowercase DNS
+/// name (or takes an IP literal) exactly once and connects to the very
+/// address it approved, never resolving again (no DNS-rebinding window):
+/// a dependency's `net_hosts` are checked before any DNS query, every
+/// resolved address is classified (IPv4-mapped and NAT64 addresses as the
+/// IPv4 address inside), and with `public_only` any loopback, private,
+/// link-local, shared, multicast or reserved address is refused with
+/// `E_NET_DENIED` before any `connect`. There is no separate resolve
+/// operation. `net_read_bytes` / `net_write_bytes` move raw `Bytes`
+/// (embedded NULs and any byte values).
 pub effect Net {
   net_listen(host: String, port: Int) -> Result[Int, IoError]
   net_port(listener: Int) -> Int
@@ -1808,6 +1844,9 @@ pub effect Net {
   net_read(conn: Int, max: Int) -> Result[String, IoError]
   net_write(conn: Int, data: String) -> Result[Int, IoError]
   net_close(id: Int) -> Unit
+  net_dial(host: String, port: Int, public_only: Bool) -> Result[Int, IoError]
+  net_read_bytes(conn: Int, max: Int) -> Result[Bytes, IoError]
+  net_write_bytes(conn: Int, data: Bytes) -> Result[Int, IoError]
 }
 
 /// A listening TCP socket.
@@ -1857,6 +1896,30 @@ total fn net__read(c: Conn, max: Int) -> Result[String, IoError] ! Net {
 total fn net__write(c: Conn, data: String) -> Result[Int, IoError] ! Net {
   let Conn(h) = c
   net_write(h, data)
+}
+
+/// Resolve `host` once (a strict lowercase DNS name or an IP literal) and
+/// connect to the address it approved. With `public_only`, a host that
+/// resolves to any non-public address (loopback, private, link-local,
+/// shared, multicast, reserved; IPv4-mapped and NAT64 forms included) is
+/// refused with `E_NET_DENIED` and nothing is connected.
+total fn net__dial(host: String, port: Int, public_only: Bool) -> Result[Conn, IoError] ! Net {
+  match net_dial(host, port, public_only) {
+    Ok(c) => Ok(Conn(c)),
+    Err(e) => Err(e),
+  }
+}
+
+/// Read up to `max` raw bytes (empty at the end of the stream).
+total fn net__read_bytes(c: Conn, max: Int) -> Result[Bytes, IoError] ! Net {
+  let Conn(h) = c
+  net_read_bytes(h, max)
+}
+
+/// Write all of `data`; returns the number of bytes written.
+total fn net__write_bytes(c: Conn, data: Bytes) -> Result[Int, IoError] ! Net {
+  let Conn(h) = c
+  net_write_bytes(h, data)
 }
 
 /// Close a connection.
@@ -1982,4 +2045,57 @@ total fn prim__device_run(h: Int, p: Int, ins: Array[a]) -> Array[a] ! Throw[Dev
 /// to, so an alias made earlier (`let saved = t`) stays readable.
 total fn device__donate(t: DeviceTensor[a, s, d]) -> DeviceTensor[a, s, d] {
   t
+}
+
+// ---------------------------------------------------------------------------
+// `Bytes` (v1.2): an immutable byte string (any byte values, embedded NULs
+// included). `len(b)` is its length in bytes.
+
+/// The bytes of `xs`, or `None` when an element is outside `0..255`.
+total fn bytes__from_array(xs: Array[Int]) -> Option[Bytes] {
+  if all(xs, fn(x) { x >= 0 and x <= 255 }) { Some(prim::bytes_from_array(xs)) } else { None }
+}
+
+/// The byte values of `b` (each `0..255`).
+total fn bytes__to_array(b: Bytes) -> Array[Int] {
+  prim::bytes_to_array(b)
+}
+
+/// The UTF-8 encoding of `s`.
+total fn bytes__from_string(s: String) -> Bytes {
+  prim::bytes_from_str(s)
+}
+
+/// `b` as text when it is valid UTF-8 (never lossy), else `None`.
+total fn bytes__to_string(b: Bytes) -> Option[String] {
+  if prim::bytes_is_utf8(b) { Some(prim::bytes_to_str(b)) } else { None }
+}
+
+// ---------------------------------------------------------------------------
+// `std::env` helpers (v1.2) over the `Env` effect.
+
+/// The value of environment variable `name` (`env::get`, the same as the
+/// `Env` operation `env_var`).
+total fn env__get(name: String) -> Result[Option[String], IoError] ! Env {
+  env_var(name)
+}
+
+/// Run `body` with a fake environment: `env_var(name)` answers from `vars`
+/// (`Ok(None)` for a name not in it), so a test of code that reads the
+/// environment stays hermetic. A malformed name is still `E_ENV_NAME`, and
+/// a name a dependency's `ker.caps` grant does not list is still refused
+/// (`E_ENV_DENIED`).
+pub fn env__with_vars(vars: Dict[String, String], body: () -> a ! {Env | e}) -> a ! e {
+  handle body() {
+    env_var(name) => {
+      let denied = prim::codepoint_str(0) ++ "ker.caps: "
+      if str::starts_with(name, denied) {
+        resume(Err(IoError(PermissionDenied, "", str::slice(name, 11, str::char_len(name)))))
+      } else if name == "" or str::contains(name, "=") or str::contains(name, prim::codepoint_str(0)) {
+        resume(Err(IoError(InvalidInput, "", "E_ENV_NAME: an environment variable name must be non-empty and contain no `=` or NUL")))
+      } else {
+        resume(Ok(dict::get(vars, name)))
+      }
+    },
+  }
 }

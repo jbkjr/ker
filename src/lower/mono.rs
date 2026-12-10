@@ -340,7 +340,10 @@ impl<'r> Lowerer<'r> {
                     // v1.1: a device session handle (`Device[d]`) is the
                     // runtime's session number.
                     TyCon::Cap(e) if self.r.effect(*e).name == "Device" && self.r.modules[self.r.effect(*e).module].is_std() => IrType::Int,
-                    TyCon::Bytes | TyCon::Never | TyCon::Cap(_) => IrType::Erased,
+                    // v1.2: `Bytes` is a runtime byte string (`Value::Bytes`
+                    // in the evaluator, a `KT_DTYPE_BYTES` storage natively).
+                    TyCon::Bytes => IrType::Bytes,
+                    TyCon::Never | TyCon::Cap(_) => IrType::Erased,
                     // v0.8: index values are ordinals; BF16/F16 scalars are
                     // carried at F32 precision; tensors keep their dtype
                     // and static dims (`-1` for a runtime axis).

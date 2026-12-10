@@ -2719,6 +2719,61 @@ KT_MAYBE_UNUSED static int32_t kt_c6_net_write(KtCtx *kt_ctx, int64_t kt_c, cons
     *kt_out = (int64_t)kt_data->bytes;
     return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
 }
+/* v1.2 `net_dial(host, port, public_only)`: the checks, the one name
+ * resolution and the connect are kt_net_dial_connect (runtime/rt_net.c,
+ * the invariants of net_dial_addrs in src/host.rs); the socket it opens
+ * is armed and published here like a `net_connect` one. */
+KT_MAYBE_UNUSED static int32_t kt_c6_net_dial(KtCtx *kt_ctx, const KtStorage *kt_host, int64_t kt_port, uint8_t kt_public_only, int64_t *kt_out, KtStorage **kt_err, KtStorage **kt_opath) {
+    *kt_out = 0;
+    const char *kt_h = (const char *)kt_host->data;
+    size_t kt_hl = (size_t)kt_host->bytes;
+    int kt_marker = kt_hl >= KT_C6_NET_DENIED_LEN && memcmp(kt_h, kt_c6_net_denied, KT_C6_NET_DENIED_LEN) == 0;
+    const KtStorage *kt_ep = kt_marker ? NULL : kt_host;
+    KtC6NetRes *kt_a = NULL;
+    KtResource *kt_res = kt_c6_net_arm(kt_ctx, &kt_a);
+    if (!kt_res) return kt_c6_net_os(kt_ctx, ENOMEM, kt_ep, kt_err, kt_opath);
+    char kt_m[1024];
+    int kt_fd = -1;
+    errno = 0;
+    int32_t kt_st = kt_net_dial_connect(kt_host, kt_port, kt_public_only != 0, &kt_fd, kt_m, sizeof kt_m);
+    int kt_e = errno;
+    if (kt_st != KT_IO_OK) {
+        kt_c6_net_unarm(kt_ctx, kt_res, kt_a);
+        if (kt_st < 0) return kt_c6_net_os(kt_ctx, kt_e ? kt_e : ECONNREFUSED, kt_ep, kt_err, kt_opath);
+        return kt_c6_net_fail(kt_ctx, kt_st, kt_m, kt_ep, kt_err, kt_opath);
+    }
+    kt_a->fd = kt_fd;
+    kt_c6_net_nosigpipe(kt_fd);
+    int64_t kt_hd = kt_c6_net_add(kt_ctx, kt_res, kt_a, 2);
+    if (kt_hd < 0) {
+        kt_c6_net_unarm(kt_ctx, kt_res, kt_a);
+        return kt_c6_net_os(kt_ctx, ENOMEM, kt_ep, kt_err, kt_opath);
+    }
+    *kt_out = kt_hd;
+    return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
+}
+/* v1.2 `net_read_bytes(conn, max)`: as kt_c6_net_read without the UTF-8
+ * check. */
+KT_MAYBE_UNUSED static int32_t kt_c6_net_read_bytes(KtCtx *kt_ctx, int64_t kt_c, int64_t kt_max, KtStorage **kt_out, KtStorage **kt_err, KtStorage **kt_opath) {
+    *kt_out = kt_bytes_new(kt_ctx, NULL, 0U);
+    int kt_fd = kt_c6_net_get(kt_c, 2);
+    if (kt_fd < 0) return kt_c6_net_fail(kt_ctx, KT_IO_NOT_FOUND, "E_NET_CLOSED: no such open socket", NULL, kt_err, kt_opath);
+    size_t kt_n = kt_max < 0 ? 0U : (kt_max > (INT64_C(1) << 20) ? (size_t)1 << 20 : (size_t)kt_max);
+    if (kt_n == 0) return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
+    unsigned char *kt_buf = malloc(kt_n);
+    if (!kt_buf) return kt_c6_net_os(kt_ctx, ENOMEM, NULL, kt_err, kt_opath);
+    ssize_t kt_got;
+    do { kt_got = recv(kt_fd, kt_buf, kt_n, 0); } while (kt_got < 0 && errno == EINTR);
+    if (kt_got < 0) {
+        int kt_e = errno;
+        free(kt_buf);
+        return kt_c6_net_os(kt_ctx, kt_e, NULL, kt_err, kt_opath);
+    }
+    kt_drop(kt_ctx, &(*kt_out)->h);
+    *kt_out = kt_bytes_new(kt_ctx, kt_buf, (size_t)kt_got);
+    free(kt_buf);
+    return kt_c6_net_ok(kt_ctx, kt_err, kt_opath);
+}
 /* The local port of listener l, or -1. */
 KT_MAYBE_UNUSED static int64_t kt_c6_net_port(int64_t kt_l) {
     int kt_fd = kt_c6_net_get(kt_l, 1);
@@ -6544,6 +6599,25 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                     o[0], o[1], o[2], o[3]
                 )
             }
+            RtOp::NetDial | RtOp::NetReadBytes | RtOp::NetWriteBytes => {
+                let (decl, call, val) = match op {
+                    RtOp::NetDial => ("int64_t kt_nv = 0;", format!("kt_c6_net_dial(kt_ctx, {}, {}, {}, &kt_nv", a[0], a[1], a[2]), "kt_nv"),
+                    RtOp::NetReadBytes => (
+                        "KtStorage *kt_nv = NULL;",
+                        format!("kt_c6_net_read_bytes(kt_ctx, {}, {}, &kt_nv", a[0], a[1]),
+                        "(KtHeader *)(void *)kt_nv",
+                    ),
+                    _ => ("int64_t kt_nv = 0;", format!("kt_c6_net_write(kt_ctx, {}, {}, &kt_nv", a[0], a[1]), "kt_nv"),
+                };
+                format!(
+                    "    {{\n        {decl}\n        KtStorage *kt_ne = NULL, *kt_np = NULL;\n        int32_t kt_nst = {call}, &kt_ne, &kt_np);\n        kt_v_{} = kt_nst;\n        kt_v_{} = {val};\n        kt_v_{} = (KtHeader *)(void *)kt_ne;\n        kt_v_{} = (KtHeader *)(void *)kt_np;\n    }}\n",
+                    o[0], o[1], o[2], o[3]
+                )
+            }
+            RtOp::HostEnvVar => format!(
+                "    {{\n        uint8_t kt_pr = 0;\n        KtStorage *kt_ev = NULL, *kt_ne = NULL, *kt_np = NULL;\n        int32_t kt_nst = kt_host_env_var(kt_ctx, {}, &kt_pr, &kt_ev, &kt_ne, &kt_np);\n        kt_v_{} = kt_nst;\n        kt_v_{} = kt_pr;\n        kt_v_{} = (KtHeader *)(void *)kt_ev;\n        kt_v_{} = (KtHeader *)(void *)kt_ne;\n        kt_v_{} = (KtHeader *)(void *)kt_np;\n    }}\n",
+                a[0], o[0], o[1], o[2], o[3], o[4]
+            ),
             RtOp::ProcessSpawn => format!(
                 "    {{\n        int64_t kt_ps = -1;\n        KtStorage *kt_so = NULL, *kt_se = NULL, *kt_sc = NULL, *kt_sm = NULL;\n        int kt_ran = kt_host_process_spawn(kt_ctx, {}, {}, {}, {}, ({}) ? {} : NULL, {}, {}, &kt_ps, &kt_so, &kt_se, &kt_sc, &kt_sm);\n        kt_v_{} = (uint8_t)(kt_ran != 0);\n        kt_v_{} = kt_ps;\n        kt_v_{} = (KtHeader *)(void *)kt_so;\n        kt_v_{} = (KtHeader *)(void *)kt_se;\n        kt_v_{} = (KtHeader *)(void *)kt_sc;\n        kt_v_{} = (KtHeader *)(void *)kt_sm;\n    }}\n",
                 a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], o[0], o[1], o[2], o[3], o[4], o[5]
@@ -7108,6 +7182,13 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         };
         // v1.1: a `Device` unit registers its baked pins on the main context
         // and reports the device runtime's counters on the exit stats line.
+        // v1.2: a `main` that reads `Args` refuses a non-UTF-8 argument
+        // before it runs (the evaluator's E_ARGS_NOT_UTF8, exit 2).
+        let args_check = if self.lir.entry_reads_args {
+            "    {\n        int kt_bad = kt_args_first_invalid_utf8(argc, argv);\n        if (kt_bad >= 0) {\n            fprintf(stderr, \"error[E_ARGS_NOT_UTF8]: program argument %d is not valid UTF-8\\n\", kt_bad);\n            return 2;\n        }\n    }\n"
+        } else {
+            ""
+        };
         let device = self.lir.device.used;
         let device_init = if device { "    kt_device_register_pins(kt_ctx, kt_c11_device_pins, KT_C11_NPINS);\n    kt_c11_dev.ctx = kt_ctx;\n" } else { "" };
         let stats_print = match (stats, device) {
@@ -7185,10 +7266,21 @@ static void kt_stack_init(size_t kt_size) {{
     kt_stack_limit_value = kt_top > kt_usable ? kt_top - kt_usable : kt_top;
 }}
 
+/* v1.2: the program arguments (argv[1..]) and the environment snapshot
+ * `main` took before any thread started; `Args` / `Env` read the main
+ * context's copies. */
+static int kt_host_argc;
+static char **kt_host_argv;
+
 static int kt_main_body(void) {{
     KtCtx *kt_ctx = kt_ctx_new();
     if (!kt_ctx) {{
         fprintf(stderr, "internal: failed to allocate context\n");
+        return 1;
+    }}
+    if (kt_ctx_set_args(kt_ctx, kt_host_argc > 1 ? kt_host_argc - 1 : 0, (const char *const *)(kt_host_argc > 1 ? kt_host_argv + 1 : NULL)) != 0 || kt_ctx_inherit_env(kt_ctx) != 0) {{
+        fprintf(stderr, "internal: failed to allocate context\n");
+        kt_ctx_free(kt_ctx);
         return 1;
     }}
 {stats_on}{reuse_off}{device_init}    kt_ctx->stack_low = kt_stack_limit_value;
@@ -7223,7 +7315,13 @@ static void *kt_main_thread(void *kt_arg) {{
 }}
 #endif
 
-int main(void) {{
+int main(int argc, char **argv) {{
+    kt_host_argc = argc;
+    kt_host_argv = argv;
+{args_check}    if (kt_env_snapshot_process() != 0) {{
+        fputs("internal: cannot copy the environment\n", stderr);
+        return 1;
+    }}
 #if KT_STACK_THREAD
     pthread_attr_t kt_attr;
     if (pthread_attr_init(&kt_attr) == 0) {{
@@ -7366,10 +7464,11 @@ int main(void) {{
              \x20   kt_finalizer_finish(kt_ctx);\n\
              }}\n\
              \n\
-             int main(void) {{\n\
+             int main(int argc, char **argv) {{\n\
              \x20   KtCtx *kt_ctx = kt_ctx_new();\n\
-             \x20   if (!kt_ctx) {{\n\
+             \x20   if (!kt_ctx || kt_ctx_set_args(kt_ctx, argc > 1 ? argc - 1 : 0, (const char *const *)(argc > 1 ? argv + 1 : NULL)) != 0 || kt_ctx_inherit_env(kt_ctx) != 0) {{\n\
              \x20       fprintf(stderr, \"Ker: failed to allocate context\\n\");\n\
+             \x20       if (kt_ctx) kt_ctx_free(kt_ctx);\n\
              \x20       return 3;\n\
              \x20   }}\n\
              \x20   KtMainFrame kt_frame;\n\

@@ -1403,6 +1403,10 @@ impl<'a> Refine<'a> {
         let t = match op {
             B::IntAdd | B::IntSub | B::IntMul | B::IntNeg | B::IntQuot | B::IntRem | B::WrappingAdd | B::WrappingSub | B::WrappingMul | B::BitXor | B::BitAnd | B::BitShr | B::BitShl | B::ToInt | B::ArrayLen => IrType::Int,
             B::FloorMod | B::StrByteLen | B::StrCharLen => IrType::Int,
+            B::BytesFromArray | B::BytesFromStr => IrType::Bytes,
+            B::BytesToArray => IrType::Array(Box::new(IrType::Int)),
+            B::BytesIsUtf8 => IrType::Bool,
+            B::BytesToStr => IrType::String,
             B::FloatAdd | B::FloatSub | B::FloatMul | B::FloatDiv | B::FloatNeg | B::Sqrt | B::Exp | B::Log | B::ToFloat | B::Dot => IrType::Float,
             B::Approx | B::Compare(_) | B::StrStartsWith | B::StrEndsWith | B::StrContains => IrType::Bool,
             B::Show | B::StrConcat | B::StrSlice | B::FormatSpec | B::StrTrim | B::StrFromCodepoint | B::StrJoin => IrType::String,
@@ -3474,6 +3478,18 @@ impl<'p> Lx<'p> {
                 if ed.host && ed.name == "Net" && !self.handled_effects.contains(&(effect.index() as u32)) {
                     return self.host_net_perform(sc, effect, op, args);
                 }
+                if ed.host && matches!(ed.name.as_str(), "Args" | "Env" | "CapsScope") && !self.handled_effects.contains(&(effect.index() as u32)) {
+                    let (pts, _) = self.op_types(effect, &[], op);
+                    let mut lets = Vec::new();
+                    let mut ls = Vec::with_capacity(args.len());
+                    for (a, t) in args.iter().zip(&pts) {
+                        let e = self.atom_as(sc, a, t)?;
+                        let (l, _) = self.tmp(&mut lets, e);
+                        ls.push(l);
+                    }
+                    let (m, res_ty) = self.host_ctx_call(sc, effect, op, &ls)?;
+                    return Ok((self.wrap_lets(lets, m, sp), res_ty));
+                }
                 if ed.host && ed.name == "Process" && !self.handled_effects.contains(&(effect.index() as u32)) {
                     let (pts, _) = self.op_types(effect, &[], op);
                     let mut es = Vec::with_capacity(args.len());
@@ -3612,22 +3628,34 @@ impl<'p> Lx<'p> {
         let res_ty = od.ret.clone();
         let strt = self.t_prim("String");
         let it = self.t_prim("Int");
-        let (rop, string_args): (RtOp, &[bool]) = match name.as_str() {
-            "net_listen" => (RtOp::NetListen, &[true, false]),
-            "net_connect" => (RtOp::NetConnect, &[true, false]),
-            "net_accept" => (RtOp::NetAccept, &[false]),
-            "net_read" => (RtOp::NetRead, &[false, false]),
-            "net_write" => (RtOp::NetWrite, &[false, true]),
-            "net_port" => (RtOp::NetPort, &[false]),
-            "net_close" => (RtOp::NetClose, &[false]),
+        let bt = self.t_prim("Bool");
+        let byt = self.tyx(sc, &IrType::Bytes)?;
+        // Argument kinds: `s` String, `i` Int, `b` Bool, `y` Bytes.
+        let (rop, kinds): (RtOp, &[u8]) = match name.as_str() {
+            "net_listen" => (RtOp::NetListen, b"si"),
+            "net_connect" => (RtOp::NetConnect, b"si"),
+            "net_accept" => (RtOp::NetAccept, b"i"),
+            "net_read" => (RtOp::NetRead, b"ii"),
+            "net_write" => (RtOp::NetWrite, b"is"),
+            "net_port" => (RtOp::NetPort, b"i"),
+            "net_close" => (RtOp::NetClose, b"i"),
+            "net_dial" => (RtOp::NetDial, b"sib"),
+            "net_read_bytes" => (RtOp::NetReadBytes, b"ii"),
+            "net_write_bytes" => (RtOp::NetWriteBytes, b"iy"),
             other => return Err(self.uns(sc, format!("native code has no host `Net.{other}`"))),
         };
-        if args.len() != string_args.len() {
+        if args.len() != kinds.len() {
             return Err(self.internal(sc.src, sc.span, "native lowering: bad `Net` operation arity"));
         }
         let mut rargs = Vec::with_capacity(args.len());
-        for (l, s) in args.iter().zip(string_args) {
-            rargs.push(self.var(*l, if *s { strt } else { it }, sp));
+        for (l, k) in args.iter().zip(kinds) {
+            let t = match k {
+                b's' => strt,
+                b'b' => bt,
+                b'y' => byt,
+                _ => it,
+            };
+            rargs.push(self.var(*l, t, sp));
         }
         match rop {
             RtOp::NetPort => return Ok((self.rt(rop, it, rargs, sp), res_ty)),
@@ -3638,7 +3666,11 @@ impl<'p> Lx<'p> {
             _ => {}
         }
         let st_t = self.t_prim("I32");
-        let vt = if rop == RtOp::NetRead { strt } else { it };
+        let vt = match rop {
+            RtOp::NetRead => strt,
+            RtOp::NetReadBytes => byt,
+            _ => it,
+        };
         let (st, v, err, path) = (self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local());
         let tt = self.intern(Ty::Tuple(vec![st_t, vt, strt, strt]));
         let call = self.rt(rop, tt, rargs, sp);
@@ -3647,6 +3679,56 @@ impl<'p> Lx<'p> {
         let rt = self.ety(body);
         let pat = Pattern::Tuple(vec![Pattern::Bind(st), Pattern::Bind(v), Pattern::Bind(err), Pattern::Bind(path)]);
         Ok((self.mk(rt, M::Match(call, vec![(pat, body)]), sp), res_ty))
+    }
+
+    /// v1.2 host `Args.args()`, `Env.env_var(name)` and the synthetic
+    /// `CapsScope` checks (src/pkg/scope.rs) on the argument locals `args`,
+    /// as runtime calls on the context's argument and environment snapshot.
+    /// `env_var` builds its `Result[Option[String], IoError]` from the
+    /// runtime's status, presence, value, message and error path.
+    fn host_ctx_call(&mut self, sc: &Scope, eff: ir::EffectIdx, op: u32, args: &[Local]) -> R<(E, IrType)> {
+        let sp = sc.sp;
+        let ed = &self.p.effects[eff.index()];
+        let od = &ed.ops[op as usize];
+        let (ename, name, res_ty) = (ed.name.clone(), od.name.clone(), od.ret.clone());
+        let strt = self.t_prim("String");
+        let sv = |me: &mut Self, i: usize| me.var(args[i], strt, sp);
+        let simple = |me: &mut Self, rop: RtOp, n: usize, rt: &IrType| -> R<(E, IrType)> {
+            if args.len() != n {
+                return Err(me.internal(sc.src, sc.span, "native lowering: bad host operation arity"));
+            }
+            let rargs: Vec<E> = (0..n).map(|i| me.var(args[i], strt, sp)).collect();
+            let mt = me.tyx(sc, rt)?;
+            Ok((me.rt(rop, mt, rargs, sp), rt.clone()))
+        };
+        match (ename.as_str(), name.as_str()) {
+            ("Args", "args") => simple(self, RtOp::HostArgs, 0, &res_ty),
+            ("CapsScope", "scope_env") => simple(self, RtOp::CapsScopeEnv, 2, &res_ty),
+            ("CapsScope", "scope_dial") => simple(self, RtOp::CapsScopeDial, 2, &res_ty),
+            ("CapsScope", "scope_spawn") => simple(self, RtOp::CapsScopeSpawn, 1, &res_ty),
+            ("Env", "env_var") if args.len() == 1 => {
+                let IrType::Adt(_, rargs) = &res_ty else { return Err(self.internal(sc.src, sc.span, "native lowering: bad `env_var` result type")) };
+                let opt_ty = rargs.first().cloned().unwrap_or(IrType::Erased);
+                let (st_t, bt) = (self.t_prim("I32"), self.t_prim("Bool"));
+                let (st, pr, v, err, path) = (self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local(), self.fresh_local());
+                let tt = self.intern(Ty::Tuple(vec![st_t, bt, strt, strt, strt]));
+                let nv = sv(self, 0);
+                let call = self.rt(RtOp::HostEnvVar, tt, vec![nv], sp);
+                let ot = self.tyx(sc, &opt_ty)?;
+                let none = self.ctor_sym(&opt_ty, 0).map_err(|m| self.uns(sc, m))?;
+                let some = self.ctor_sym(&opt_ty, 1).map_err(|m| self.uns(sc, m))?;
+                let vv = self.var(v, strt, sp);
+                let somev = self.mk(ot, M::Construct(some, vec![vv]), sp);
+                let nonev = self.mk(ot, M::Construct(none, vec![]), sp);
+                let prv = self.var(pr, bt, sp);
+                let okv = self.if_(prv, somev, nonev, sp);
+                let body = self.io_result(sc, &res_ty, st, okv, err, path, false)?;
+                let rt = self.ety(body);
+                let pat = Pattern::Tuple(vec![Pattern::Bind(st), Pattern::Bind(pr), Pattern::Bind(v), Pattern::Bind(err), Pattern::Bind(path)]);
+                Ok((self.mk(rt, M::Match(call, vec![(pat, body)]), sp), res_ty))
+            }
+            _ => Err(self.uns(sc, format!("native code has no host `{ename}.{name}`"))),
+        }
     }
 
     /// The host's `std::process` `Process.spawn(spec, timeout_ms)` as a
@@ -3722,7 +3804,7 @@ impl<'p> Lx<'p> {
             let fs_op = match ed.name.as_str() {
                 "ReadFS" => Some("read_file"),
                 "WriteFS" => Some("write_file"),
-                "Net" | "Process" => None,
+                "Net" | "Process" | "Args" | "Env" | "CapsScope" => None,
                 _ => continue,
             };
             if !ed.host || !self.handled_effects.contains(&(ei as u32)) {
@@ -3740,6 +3822,8 @@ impl<'p> Lx<'p> {
                 if fs_op.is_none() {
                     let (call, _) = if ed.name == "Net" {
                         self.host_net_call(sc, eff, oi as u32, &args)?
+                    } else if ed.name != "Process" {
+                        self.host_ctx_call(sc, eff, oi as u32, &args)?
                     } else {
                         let mut es = Vec::with_capacity(args.len());
                         for (l, t) in args.iter().zip(&pts) {
@@ -4322,10 +4406,40 @@ impl<'p> Lx<'p> {
                 let (x, y, z) = (a!(0, IrType::String), a!(1, IrType::Int), a!(2, IrType::Int));
                 (self.rt(RtOp::StrSlice, strt, vec![x, y, z], sp), IrType::String)
             }
+            // v1.2: `len(b)` on `Bytes`.
+            B::StrByteLen if vals[0].1 == IrType::Bytes => {
+                let x = a!(0, IrType::Bytes);
+                (self.rt(RtOp::BytesLen, it, vec![x], sp), IrType::Int)
+            }
             B::StrByteLen | B::StrCharLen => {
                 let x = a!(0, IrType::String);
                 let o = if op == B::StrByteLen { RtOp::StrByteLen } else { RtOp::StrCharLen };
                 (self.rt(o, it, vec![x], sp), IrType::Int)
+            }
+            B::BytesFromArray => {
+                let at = IrType::Array(Box::new(IrType::Int));
+                let x = a!(0, at);
+                let bty = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::BytesFromArray, bty, vec![x], sp), IrType::Bytes)
+            }
+            B::BytesToArray => {
+                let x = a!(0, IrType::Bytes);
+                let at = IrType::Array(Box::new(IrType::Int));
+                let mt = self.tyx(sc, &at)?;
+                (self.rt(RtOp::BytesToArray, mt, vec![x], sp), at)
+            }
+            B::BytesFromStr => {
+                let x = a!(0, IrType::String);
+                let bty = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::BytesFromStr, bty, vec![x], sp), IrType::Bytes)
+            }
+            B::BytesIsUtf8 => {
+                let x = a!(0, IrType::Bytes);
+                (self.rt(RtOp::BytesIsUtf8, bt, vec![x], sp), IrType::Bool)
+            }
+            B::BytesToStr => {
+                let x = a!(0, IrType::Bytes);
+                (self.rt(RtOp::BytesToStr, strt, vec![x], sp), IrType::String)
             }
             B::StrChars => {
                 let x = a!(0, IrType::String);
@@ -4782,6 +4896,18 @@ impl<'p> Lx<'p> {
                     self.prim(&cmp_prim(c, "i64"), bt, vec![r, zero], sp)
                 }
             },
+            _ if *t == IrType::Bytes => match c {
+                ir::CmpOp::Eq => self.rt(RtOp::BytesEq, bt, vec![x, y], sp),
+                ir::CmpOp::Ne => {
+                    let e = self.rt(RtOp::BytesEq, bt, vec![x, y], sp);
+                    self.prim("not", bt, vec![e], sp)
+                }
+                _ => {
+                    let r = self.rt(RtOp::BytesCmp, it, vec![x, y], sp);
+                    let zero = self.int(0, sp);
+                    self.prim(&cmp_prim(c, "i64"), bt, vec![r, zero], sp)
+                }
+            },
             Class::Val => return Err(self.uns(sc, "native code cannot compare dynamically typed values")),
             _ => {
                 let kind = if matches!(c, ir::CmpOp::Eq | ir::CmpOp::Ne) { Helper::Eq } else { Helper::Cmp };
@@ -4842,6 +4968,7 @@ impl<'p> Lx<'p> {
             IrType::Int => self.rt(RtOp::ShowInt, st, vec![x], sp),
             IrType::Float => self.rt(RtOp::ShowFloat, st, vec![x], sp),
             IrType::String => self.rt(RtOp::ShowStr, st, vec![x], sp),
+            IrType::Bytes => self.rt(RtOp::ShowBytes, st, vec![x], sp),
             IrType::U64 => self.rt(RtOp::ShowU64, st, vec![x], sp),
             IrType::F32 => self.rt(RtOp::ShowF32, st, vec![x], sp),
             IrType::Tensor(..) => self.rt(RtOp::Tensor(lir::TRt::Show), st, vec![x], sp),

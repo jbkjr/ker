@@ -334,6 +334,9 @@ pub struct Program {
     pub exports: Vec<FnId>,
     /// v1.1: the program's `std::device` use (pins and baked kernels).
     pub device: crate::device::DeviceUnit,
+    /// v1.2: `main` performs `Args`, so the program's arguments must be
+    /// UTF-8 before it starts (`E_ARGS_NOT_UTF8`, exit 2).
+    pub entry_reads_args: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -847,6 +850,20 @@ pub enum BuiltinOp {
     /// `prim::codepoint_str(n)`: the one-character string of Unicode scalar
     /// value `n`, or `""` when `n` is not one (behind `str::from_codepoint`).
     StrFromCodepoint,
+    /// v1.2 `prim::bytes_from_array(xs)`: the bytes of `xs` (each element
+    /// already checked to be `0..255` by `bytes::from_array`; reduced mod
+    /// 256 defensively).
+    BytesFromArray,
+    /// v1.2 `prim::bytes_to_array(b)`: the byte values of `b`.
+    BytesToArray,
+    /// v1.2 `prim::bytes_from_str(s)`: the UTF-8 bytes of `s`.
+    BytesFromStr,
+    /// v1.2 `prim::bytes_is_utf8(b)`: whether `b` is valid UTF-8.
+    BytesIsUtf8,
+    /// v1.2 `prim::bytes_to_str(b)`: `b` as text (behind `bytes::to_string`,
+    /// which checks `bytes_is_utf8` first; invalid sequences would become
+    /// U+FFFD, never reached).
+    BytesToStr,
     /// `prim::panic(msg)`: a trap of category `panic` (v0.6).
     Panic,
     /// `prim::isolate_run(f)`: `f()` under a trap boundary, a trap becoming
@@ -1066,6 +1083,7 @@ impl BuiltinOp {
             IntNeg | FloatNeg | Sqrt | Exp | Log | ToFloat | ToInt | Show | ArrayLen | Sum => 1,
             StrByteLen | StrCharLen | StrChars | OpenReadDir | OpenWriteDir | StrTrim | StrFromCodepoint | ParseInt | ParseFloat => 1,
             Panic | IsolateRun | SharedNew | SharedRead => 1,
+            BytesFromArray | BytesToArray | BytesFromStr | BytesIsUtf8 | BytesToStr => 1,
             DeviceTakeHandle | DeviceTakeErr | DeviceTakeTensor | DeviceTakeOutputs | DeviceTakeDev => 0,
             DeviceOpen | DeviceClose | DeviceSync | DeviceInfo => 1,
             DeviceCompile | DeviceRun => 3,

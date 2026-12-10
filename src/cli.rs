@@ -29,12 +29,12 @@ use crate::trace::{EffectKind, RecordingHost, ReplayHost, Trace, TracePolicy};
 #[path = "cli_v04.rs"]
 mod v04;
 
-/// The toolchain version `ker --version` reports (the v1.1 language and
+/// The toolchain version `ker --version` reports (the v1.2 language and
 /// tools, equal to the crate version in `Cargo.toml`). It equals
 /// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
 macro_rules! ker_version {
     () => {
-        "1.1.0"
+        "1.2.0"
     };
 }
 
@@ -111,9 +111,35 @@ exit codes: 0 ok, 1 errors / failed tests, 2 usage or I/O, 3 runtime trap\n"
 
 /// Entry point used by `main.rs`.
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // Unlocked handles: the evaluator thread writes program output to stdout.
-    run(&args, &mut std::io::stdout(), &mut std::io::stderr())
+    run_os(&args, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+/// v1.2: run a command from raw (OS) arguments. For `ker run`, everything
+/// after the first `--` belongs to the program (`Args`) and is split off
+/// before Ker validates its own options, byte for byte: empty, flag-shaped,
+/// repeated and non-UTF-8 arguments pass through unchanged. Ker's own
+/// arguments must be UTF-8.
+pub fn run_os(args: &[std::ffi::OsString], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (own, passthrough) = match args.first() {
+        Some(cmd) if cmd == "run" => match args.iter().position(|a| a == "--") {
+            Some(i) => (&args[..i], Some(args[i + 1..].to_vec())),
+            None => (args, None),
+        },
+        _ => (args, None),
+    };
+    let mut strs = Vec::with_capacity(own.len());
+    for (i, a) in own.iter().enumerate() {
+        match a.to_str() {
+            Some(s) => strs.push(s.to_string()),
+            None => {
+                let _ = writeln!(err, "error: argument {} to `ker` is not valid UTF-8 (pass program arguments after `--`)", i + 1);
+                return 2;
+            }
+        }
+    }
+    run_with(&strs, passthrough, out, err)
 }
 
 /// Parsed command-line options of one command.
@@ -121,6 +147,10 @@ struct Opts {
     flags: Vec<String>,
     values: HashMap<String, Vec<String>>,
     positional: Vec<String>,
+    /// v1.2 `ker run ... -- ARGS`: the program's arguments, verbatim.
+    passthrough: Vec<std::ffi::OsString>,
+    /// Whether the command line had that `--` at all.
+    dashdash: bool,
 }
 
 impl Opts {
@@ -142,7 +172,7 @@ impl Opts {
 }
 
 fn parse_opts(args: &[String], bools: &[&str], valued: &[&str]) -> Result<Opts, String> {
-    let mut o = Opts { flags: Vec::new(), values: HashMap::new(), positional: Vec::new() };
+    let mut o = Opts { flags: Vec::new(), values: HashMap::new(), positional: Vec::new(), passthrough: Vec::new(), dashdash: false };
     let mut i = 0;
     let mut only_positional = false;
     while i < args.len() {
@@ -197,6 +227,11 @@ fn parse_opts(args: &[String], bools: &[&str], valued: &[&str]) -> Result<Opts, 
 
 /// Run a command; returns the exit code.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let os: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+    run_os(&os, out, err)
+}
+
+fn run_with(args: &[String], passthrough: Option<Vec<std::ffi::OsString>>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(cmd) = args.first() else {
         let _ = write!(err, "{}", USAGE);
         return 2;
@@ -242,13 +277,17 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return 2;
         }
     };
-    let opts = match parse_opts(rest, spec.0, spec.1) {
+    let mut opts = match parse_opts(rest, spec.0, spec.1) {
         Ok(o) => o,
         Err(e) => {
             let _ = writeln!(err, "error: {} (for `ker {}`)\n\n{}", e, cmd, USAGE);
             return 2;
         }
     };
+    if let Some(pt) = passthrough {
+        opts.passthrough = pt;
+        opts.dashdash = true;
+    }
     if opts.has("--help") {
         let _ = write!(out, "{}", USAGE);
         return 0;
@@ -902,10 +941,39 @@ fn native_exit(e: &NativeError) -> i32 {
     }
 }
 
-fn run_on_evaluator(c: &Checked, p: &Program, stats: bool, err: &mut dyn Write) -> i32 {
-    let mut host = StdHost::new();
+fn run_on_evaluator(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn Write) -> i32 {
+    let args = match program_args(c, opts, err) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    let mut host = StdHost::with_args(args);
     let result = eval::run_main_with(p, &mut host);
     report_eval(c, p, result, stats, err)
+}
+
+/// v1.2: the program's arguments for the evaluator's `Args`. When `main`
+/// performs `Args`, a non-UTF-8 argument stops the run before `main` starts
+/// (`E_ARGS_NOT_UTF8`, exit 2, naming its index only), as the native entry
+/// point does.
+fn program_args(c: &Checked, opts: &Opts, err: &mut dyn Write) -> Result<Vec<String>, i32> {
+    let uses_args = crate::tools::main_effects(c).iter().any(|l| l == "Args");
+    let mut out = Vec::with_capacity(opts.passthrough.len());
+    for (i, a) in opts.passthrough.iter().enumerate() {
+        match a.to_str() {
+            Some(s) => out.push(s.to_string()),
+            None if uses_args => {
+                let _ = writeln!(err, "{}", args_not_utf8_message(i));
+                return Err(2);
+            }
+            None => out.push(String::new()),
+        }
+    }
+    Ok(out)
+}
+
+/// The `E_ARGS_NOT_UTF8` line (the native entry point prints the same).
+pub fn args_not_utf8_message(index: usize) -> String {
+    format!("error[E_ARGS_NOT_UTF8]: program argument {} is not valid UTF-8", index)
 }
 
 /// `--record` / `--replay` / `--trace-mask` (L5): rejected up front when
@@ -913,6 +981,10 @@ fn run_on_evaluator(c: &Checked, p: &Program, stats: bool, err: &mut dyn Write) 
 /// trace is taken at the reference evaluator's host boundary.
 fn check_trace_options(opts: &Opts, err: &mut dyn Write) -> Result<(), i32> {
     let (record, replay) = (opts.value("--record").is_some(), opts.value("--replay").is_some());
+    if replay && opts.dashdash {
+        let _ = writeln!(err, "error: --replay answers `Args` from the trace, so it cannot take program arguments after `--`");
+        return Err(2);
+    }
     if record && replay {
         let _ = writeln!(err, "error: --record and --replay cannot be combined: record a run first, then replay its trace");
         return Err(2);
@@ -1044,17 +1116,23 @@ fn run_traced(c: &Checked, p: &Program, opts: &Opts, stats: bool, err: &mut dyn 
         };
         let name = c.sources.get(c.entry).name.clone();
         let ph = program_hash(c);
-        let mut host = RecordingHost::new_with_hash(StdHost::new(), &name, ph, &policy);
+        let args = match program_args(c, opts, err) {
+            Ok(a) => a,
+            Err(code) => return code,
+        };
+        let mut host = RecordingHost::new_with_hash(StdHost::with_args(args), &name, ph, &policy);
         let result = eval::run_main_with(p, &mut host);
         let (_, trace) = host.finish();
         let _ = std::io::stdout().flush();
-        if let Err(e) = pinned.write_bytes_atomic(trace.to_ndjson().as_bytes(), 0o644) {
+        // v1.2: a trace may hold arguments and environment values, so it is
+        // private to its owner (0600).
+        if let Err(e) = pinned.write_bytes_atomic(trace.to_ndjson().as_bytes(), 0o600) {
             let _ = writeln!(err, "error: cannot write the trace to {path}: {e}");
             return 2;
         }
         return report_eval(c, p, result, stats, err);
     }
-    let Some(path) = opts.value("--replay") else { return run_on_evaluator(c, p, stats, err) };
+    let Some(path) = opts.value("--replay") else { return run_on_evaluator(c, p, opts, stats, err) };
     let cli_policy = match trace_policy(opts, err) {
         Ok(p) => p,
         Err(code) => return code,
@@ -1190,7 +1268,7 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
     // Review C3: native-only options select the native back end on their own
     // (`--eval` with any of them is rejected up front in `run`).
     if !wants_native(opts) {
-        return run_on_evaluator(c, p, stats, err);
+        return run_on_evaluator(c, p, opts, stats, err);
     }
     let opt = match opt_level(opts, err) {
         Ok(o) => o,
@@ -1212,7 +1290,7 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
             for w in &report.warnings {
                 let _ = writeln!(err, "warning: {}", w);
             }
-            let status = std::process::Command::new(&report.binary_path).status();
+            let status = std::process::Command::new(&report.binary_path).args(&opts.passthrough).status();
             drop(dir);
             match status {
                 Ok(s) => exit_code(s),
@@ -1225,7 +1303,7 @@ fn cmd_run(c: &Checked, p: &Program, opts: &Opts, err: &mut dyn Write) -> i32 {
         Err(e) if opts.has("--allow-eval-fallback") && !opts.has("--native-only") && (e.code == "E_NATIVE_UNSUPPORTED" || e.code == "E_UNIMPL") => {
             let _ = write!(err, "{}", render_native_error(&e, c));
             let _ = writeln!(err, "note: falling back to the reference evaluator because `--allow-eval-fallback` was passed.");
-            run_on_evaluator(c, p, stats, err)
+            run_on_evaluator(c, p, opts, stats, err)
         }
         Err(e) => {
             let _ = write!(err, "{}", render_native_error(&e, c));
@@ -1293,15 +1371,28 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
         if let Some(row) = c.typed.fn_rows.get(&d.id) {
             let mut labels = Vec::new();
             let mut t = c.typed.subst.zonk(row);
+            let mut process_inputs = Vec::new();
             while let Ty::RowExt(l, _, rest) = t {
                 // Divergence and host effects (Console, FS, Clock, Rand, ...)
                 // run on the runtime's own handlers; any other effect would
                 // reach an export boundary with nothing to handle it.
                 let host = l == "Diverge" || p.effects.iter().any(|e| e.name == l && e.host);
-                if !host {
+                // v1.2: `Args` and `Env` read the *executable's* arguments
+                // and environment, which a library loaded into another
+                // process does not own.
+                if l == "Args" || l == "Env" {
+                    process_inputs.push(l);
+                } else if !host {
                     labels.push(l);
                 }
                 t = *rest;
+            }
+            if !process_inputs.is_empty() {
+                errors.push(format!(
+                    "`pub fn {}` performs {{{}}}: a --shared export cannot read the host process's command-line arguments or environment (take them as parameters instead)",
+                    d.name,
+                    process_inputs.join(", ")
+                ));
             }
             if !labels.is_empty() {
                 errors.push(format!(

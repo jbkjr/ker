@@ -627,7 +627,7 @@ fn ker_mutate_json_speaks_protocol_2() {
     assert_ok("ker mutate --json", &o);
     let j = ker::json::Json::parse(&text(&o.stdout)).unwrap();
     assert_eq!(j.get("protocol").and_then(|v| v.as_i64()), Some(2), "{}", text(&o.stdout));
-    assert_eq!(j.get("tool_version").and_then(|v| v.as_str()), Some("1.1.0"));
+    assert_eq!(j.get("tool_version").and_then(|v| v.as_str()), Some("1.2.0"));
     match j.get("kill_rate") {
         Some(ker::json::Json::Float(f)) => assert!(*f >= 0.8, "{f}"),
         other => panic!("kill_rate: {other:?}"),

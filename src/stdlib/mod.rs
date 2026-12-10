@@ -55,7 +55,7 @@ pub const MODULES: &[StdModule] = &[
     StdModule { path: "std::fs", file: "std/fs.ker", source: include_str!("ker/fs.ker"), effects: &["ReadFS", "WriteFS"], summary: "path helpers and typed-error file reads and writes over ReadFS / WriteFS" },
     StdModule { path: "std::time", file: "std/time.ker", source: include_str!("ker/time.ker"), effects: &["Clock"], summary: "instants, durations and ISO-8601 UTC formatting and parsing" },
     StdModule { path: "std::process", file: "std/process.ker", source: include_str!("ker/process.ker"), effects: &[], summary: "capability-gated argv-only process specifications (no shell)" },
-    StdModule { path: "std::cli", file: "std/cli.ker", source: include_str!("ker/cli.ker"), effects: &[], summary: "declarative command-line parsing and --help" },
+    StdModule { path: "std::cli", file: "std/cli.ker", source: include_str!("ker/cli.ker"), effects: &["Args", "Env"], summary: "declarative command-line parsing and --help (parse_args, with_args, with_env)" },
 ];
 
 /// The module imported as `path` (`std::bigint`), or a bare name (`bigint`).

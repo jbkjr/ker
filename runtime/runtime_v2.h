@@ -82,6 +82,17 @@ struct KtCtx {
      * Keeps libkerrt.a 100% free of dlopen or GPU symbols! */
     void *device_state;
     void (*device_drain_fn)(KtCtx *);
+    /* v1.2 (appended): the program's `Args` and `Env`, malloc-owned outside
+     * the KtSlab: a trap's bulk_free never touches them, kt_ctx_free frees
+     * them and kt_ctx_new_child copies them for isolates. host_argv holds
+     * host_argc NUL-terminated copies of argv[1..] (kt_ctx_set_args);
+     * host_env holds host_env_len "NAME=VALUE" copies, NULL-terminated
+     * (kt_ctx_inherit_env snapshots the process environment;
+     * kt_ctx_set_env installs an embedder's, host_env_isolated = 1, which
+     * spawned children then start from instead of the process's). With no
+     * environment set, every variable reads as unset. */
+    int host_argc; char **host_argv;
+    char **host_env; size_t host_env_len; int host_env_isolated;
 };
 /* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
  * e.g. a parallel map's workers. A borrowed storage is never updated in
@@ -598,6 +609,17 @@ void kt_array_put_slot_val(KtCtx *ctx, KtStorage *unique_arr, int64_t idx, KtVal
  * while keeping bytes == byte_len. Traps KT_ERR_INVALID on invalid UTF-8. */
 KtStorage *kt_str_new(KtCtx *ctx, const char *utf8, size_t byte_len);
 KtStorage *kt_bytes_new(KtCtx *ctx, const uint8_t *data, size_t len);
+/* v1.2 `Bytes`: from an I64 array of byte values (each reduced mod 256),
+ * to an I64 array, from a string's UTF-8 bytes, whether the bytes are valid
+ * UTF-8, and valid UTF-8 bytes as a string (traps KT_ERR_INVALID if not). */
+KtStorage *kt_bytes_from_i64_array(KtCtx *ctx, const KtStorage *arr_i64);
+KtStorage *kt_bytes_to_i64_array(KtCtx *ctx, const KtStorage *bytes);
+KtStorage *kt_bytes_from_str(KtCtx *ctx, const KtStorage *s);
+uint8_t kt_bytes_is_utf8(const KtStorage *bytes);
+KtStorage *kt_bytes_to_str(KtCtx *ctx, const KtStorage *bytes);
+/* `show` of Bytes: b"..." with printable ASCII kept, \" and \\ escaped and
+ * every other byte as \xHH (the reference evaluator's format). */
+KtStorage *kt_show_bytes(KtCtx *ctx, const KtStorage *bytes);
 KtStorage *kt_str_concat(KtCtx *ctx, const KtStorage *a, const KtStorage *b);
 size_t kt_str_byte_len(const KtStorage *s);
 size_t kt_str_char_len(const KtStorage *s);
@@ -784,6 +806,54 @@ uint32_t kt_storage_borrow_count(const KtStorage *);
  * key (same hashing and dict order), memory limit and storage policy, and no
  * other state; no entropy read. Owned by the calling thread; NULL on OOM. */
 KtCtx *kt_ctx_new_child(const KtCtx *parent);
+
+/* ---- v1.2 `Args` / `Env` / `ker.caps` env scopes ------------------------ */
+/* The program's arguments (argv[0..argc), without the program name),
+ * copied into the context. 0 on success, -1 when out of memory (the
+ * context keeps its previous arguments). */
+int kt_ctx_set_args(KtCtx *ctx, int argc, const char *const *argv);
+/* An isolated environment of n "NAME=VALUE" entries, copied: `env_var`
+ * reads only these, and spawned children start from them. 0 or -1. */
+int kt_ctx_set_env(KtCtx *ctx, const char *const *entries, size_t n);
+/* The process environment, copied from the snapshot kt_env_snapshot_process
+ * took (taking it now if none was). 0 or -1. */
+int kt_ctx_inherit_env(KtCtx *ctx);
+/* Snapshot `environ` once per process (the native entry point calls it
+ * before any thread starts). 0 or -1. */
+int kt_env_snapshot_process(void);
+/* The index (into argv[1..argc)) of the first argument that is not valid
+ * UTF-8, or -1 (the native entry point's E_ARGS_NOT_UTF8 check). */
+int kt_args_first_invalid_utf8(int argc, char *const *argv);
+/* `Args.args`: a fresh Array[String] of the context's arguments. */
+KtStorage *kt_host_args(KtCtx *ctx);
+/* `Env.env_var(name)` (env_var in src/host.rs): KT_IO_OK with *present and
+ * *value (owned) for a set variable, *present = 0 for an unset one; a
+ * `ker.caps` denial marker is KT_IO_PERMISSION_DENIED (E_ENV_DENIED), an
+ * empty name or one with `=` or NUL KT_IO_INVALID_INPUT (E_ENV_NAME), a
+ * non-UTF-8 value KT_IO_INVALID_INPUT (E_ENV_NOT_UTF8). Every out-string is
+ * set (owned; empty when unused); *path is the name (empty for a marker). */
+int32_t kt_host_env_var(KtCtx *ctx, const KtStorage *name, uint8_t *present, KtStorage **value, KtStorage **err, KtStorage **path);
+/* The v1.2 `env_vars` scope check (caps_scope_env in src/host.rs): `name`
+ * when every package of the chain `spec` ("pkg\1name\2name..." entries
+ * joined by \3) grants exactly that name, else a denial marker. Runs
+ * before any lookup; never reads the environment. Returns an owned string. */
+KtStorage *kt_caps_check_env(KtCtx *ctx, const KtStorage *spec, const KtStorage *name);
+/* The v1.2 spawn scope: the next kt_host_process_spawn on this thread
+ * gives its child only the variables every package of `spec` grants. */
+void kt_caps_check_spawn(KtCtx *ctx, const KtStorage *spec);
+/* The v1.2 `net_dial` scope check (rt_net.c; caps_scope_dial in
+ * src/host.rs): `host` when every package of `spec` grants it (before any
+ * DNS query), else a denial marker; keeps the chain for the next
+ * kt_net_dial_connect on this thread. Returns an owned string. */
+KtStorage *kt_caps_check_dial(KtCtx *ctx, const KtStorage *spec, const KtStorage *host);
+/* v1.2 `net_dial` (rt_net.c; net_dial_addrs in src/host.rs): validate the
+ * host (IP literal or lowercase LDH name), check the pending scope chain
+ * before any DNS query, resolve once (KER_TEST_RESOLVE replaces the
+ * resolver for tests), classify every address (public_only refuses any
+ * non-public one before connecting; a scoped dial needs a non-public one
+ * granted literally) and connect to the approved addresses only. Returns
+ * KT_IO_OK with *out_fd, or a KT_IO_* status with a message in msg. */
+int32_t kt_net_dial_connect(const KtStorage *host, int64_t port, int public_only, int *out_fd, char *msg, size_t msgcap);
 /* Hands c to the calling thread (it then owns c for kt_ctx_run and
  * kt_ctx_free). The caller guarantees no other thread uses c any more (it
  * was joined or handed over through a lock) and that no run is active. */
