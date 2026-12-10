@@ -1,4 +1,4 @@
-// L1 Executable Laws: trait laws are checked against every impl by `ker test` with shrinking.
+// L1 Executable Laws: trait laws are checked against every concrete impl (generic impls report unchecked) by `ker test` with shrinking.
 
 trait Combine[a] {
   fn unit() -> a

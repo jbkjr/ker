@@ -64,7 +64,21 @@
     }
   }
 
-  function applyLens(lens, animate) {
+  function syncUrlLens(resolved) {
+    try {
+      const url = new URL(window.location.href);
+      if (resolved === "deep") {
+        url.searchParams.set("lens", "fp");
+      } else {
+        url.searchParams.delete("lens");
+      }
+      window.history.replaceState(null, "", url.toString());
+    } catch (_) {
+      // Ignore restricted file:// or sandboxed history contexts
+    }
+  }
+
+  function applyLens(lens, animate, syncUrl) {
     const resolved = lens === "deep" ? "deep" : "simple";
     const root = document.documentElement;
     root.setAttribute("data-lens", resolved);
@@ -87,6 +101,10 @@
     document.querySelectorAll("[data-lens-label]").forEach((el) => {
       el.textContent = resolved === "deep" ? "Go Deep · PLT & FP" : "Start Simple";
     });
+
+    if (syncUrl) {
+      syncUrlLens(resolved);
+    }
   }
 
   function initLens() {
@@ -95,21 +113,12 @@
       normalizeLens(safeGet(STORAGE_LENS)) ||
       normalizeLens(document.documentElement.getAttribute("data-lens")) ||
       "simple";
-    applyLens(initial, false);
+    applyLens(initial, false, false);
 
     document.querySelectorAll("[data-lens-btn]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = normalizeLens(btn.getAttribute("data-lens-btn")) || "simple";
-        applyLens(next, true);
-        try {
-          const url = new URL(window.location.href);
-          if (url.protocol === "http:" || url.protocol === "https:") {
-            url.searchParams.set("lens", next === "deep" ? "fp" : "simple");
-            window.history.replaceState(null, "", url.toString());
-          }
-        } catch (_) {
-          // Ignore on file://
-        }
+        applyLens(next, true, true);
       });
     });
   }
@@ -183,7 +192,7 @@
   ]);
 
   const KER_CTX_KW = new Set([
-    "total", "state", "law", "derive", "spec", "invariant", "pkg",
+    "state", "law", "derive", "spec", "invariant", "pkg",
     "result", "itest", "trusted", "pure",
   ]);
 
@@ -271,6 +280,8 @@
     const n = src.length;
     let i = 0;
     let prevEndsValue = false;
+    let prevEndsValueOnLine = false;
+    let lastValueEnd = -1;
     let inEffectRow = 0;
     let afterBang = false;
 
@@ -289,11 +300,15 @@
       // Whitespace
       if (c === " " || c === "\t" || c === "\r" || c === "\n") {
         let j = i + 1;
+        let sawNewline = c === "\n";
         while (j < n && (src[j] === " " || src[j] === "\t" || src[j] === "\r" || src[j] === "\n")) {
-          if (src[j] === "\n") afterBang = false;
+          if (src[j] === "\n") sawNewline = true;
           j += 1;
         }
-        if (c === "\n") afterBang = false;
+        if (sawNewline) {
+          afterBang = false;
+          prevEndsValueOnLine = false;
+        }
         out.push(src.slice(i, j));
         i = j;
         continue;
@@ -308,6 +323,7 @@
         out.push('<span class="' + cls + '">' + escapeHtml(text) + "</span>");
         i = j;
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         continue;
       }
 
@@ -332,6 +348,8 @@
           out.push('<span class="tok-str">' + escapeHtml(src.slice(i, k)) + "</span>");
           i = k;
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = k;
           afterBang = false;
           continue;
         }
@@ -384,33 +402,43 @@
         }
         i = k;
         prevEndsValue = true;
+        prevEndsValueOnLine = true;
+        lastValueEnd = k;
         afterBang = false;
         continue;
       }
 
-      // Attributes (`@fbip`, `@kernel`, `@exact`, `@tco`, `@unlawful`) vs matrix `@`
-      if (c === "@" && i + 1 < n && isAlpha(src[i + 1])) {
+      // Attributes (`@fbip`, `@kernel`, `@exact`, `@tco`, `@unlawful`) vs infix matrix `@`
+      // After an identifier/number/)/]/string on the same line (`A@B`, `a @ b`), `@` is matmul!
+      if (c === "@" && !prevEndsValueOnLine && i + 1 < n && isAlpha(src[i + 1])) {
         let j = i + 1;
         while (j < n && isAlnum(src[j])) j += 1;
         out.push('<span class="tok-attr">' + escapeHtml(src.slice(i, j)) + "</span>");
         i = j;
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         afterBang = false;
         continue;
       }
 
-      // Typed holes `?name` vs postfix `?`
+      // Typed holes `?name` vs postfix `?` (matches src/lexer.rs: adjacent `expr?` only)
       if (c === "?") {
-        if (!prevEndsValue && i + 1 < n && isLower(src[i + 1])) {
+        const adjacentToValue = prevEndsValue && lastValueEnd === i;
+        const namesHole = i + 1 < n && isLower(src[i + 1]);
+        if (!adjacentToValue && namesHole) {
           let j = i + 1;
           while (j < n && isAlnum(src[j])) j += 1;
           out.push('<span class="tok-hole">' + escapeHtml(src.slice(i, j)) + "</span>");
           i = j;
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         } else {
           out.push('<span class="tok-op">?</span>');
           i += 1;
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = i;
         }
         afterBang = false;
         continue;
@@ -435,6 +463,8 @@
         out.push('<span class="tok-num">' + escapeHtml(src.slice(i, j)) + "</span>");
         i = j;
         prevEndsValue = true;
+        prevEndsValueOnLine = true;
+        lastValueEnd = j;
         afterBang = false;
         continue;
       }
@@ -444,30 +474,51 @@
         let j = i + 1;
         while (j < n && isAlnum(src[j])) j += 1;
         const word = src.slice(i, j);
-        const nextNonWs = src.slice(j).match(/^\s*(.)/)?.[1] || "";
+        const rest = src.slice(j);
+        const nextNonWs = rest.match(/^\s*(.)/)?.[1] || "";
+        // Contextual `total`: only a keyword before `fn` (e.g. `total fn`) or in `total (...) ->`
+        const isTotalKw =
+          word === "total" &&
+          (/^[ \t]+fn(?![A-Za-z0-9_])/.test(rest) || /^[ \t]+\([^)\n]*\)\s*->/.test(rest));
 
         if (KER_EFF_KW.has(word)) {
           out.push('<span class="tok-eff">' + escapeHtml(word) + "</span>");
           prevEndsValue = false;
-        } else if (KER_HARD_KW.has(word) || KER_CTX_KW.has(word)) {
+          prevEndsValueOnLine = false;
+        } else if (KER_HARD_KW.has(word) || isTotalKw) {
           out.push('<span class="tok-kw">' + escapeHtml(word) + "</span>");
           prevEndsValue = false;
+          prevEndsValueOnLine = false;
+        } else if (KER_CTX_KW.has(word) && src[j] !== "(") {
+          out.push('<span class="tok-kw">' + escapeHtml(word) + "</span>");
+          prevEndsValue = false;
+          prevEndsValueOnLine = false;
         } else if (KER_BOOL.has(word)) {
           out.push('<span class="tok-num">' + escapeHtml(word) + "</span>");
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         } else if (isUpper(word[0])) {
           const cls = afterBang || inEffectRow > 0 ? "tok-eff" : "tok-ty";
           out.push('<span class="' + cls + '">' + escapeHtml(word) + "</span>");
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         } else if (src[j] === "(") {
           out.push('<span class="tok-fn">' + escapeHtml(word) + "</span>");
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         } else if (nextNonWs === "(" && src[j] === ":") {
           out.push(escapeHtml(word));
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         } else {
           out.push(escapeHtml(word));
           prevEndsValue = true;
+          prevEndsValueOnLine = true;
+          lastValueEnd = j;
         }
         afterBang = false;
         i = j;
@@ -485,6 +536,7 @@
         out.push('<span class="tok-op">' + escapeHtml(two) + "</span>");
         i += 2;
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         afterBang = false;
         continue;
       }
@@ -494,6 +546,7 @@
         out.push('<span class="tok-eff">!</span>');
         afterBang = true;
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         i += 1;
         continue;
       }
@@ -507,6 +560,7 @@
         }
         out.push('<span class="tok-punct">{</span>');
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         i += 1;
         continue;
       }
@@ -515,13 +569,17 @@
         if (inEffectRow > 0) inEffectRow -= 1;
         out.push('<span class="tok-punct">}</span>');
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         i += 1;
         continue;
       }
 
       if ("()[].,;:".includes(c)) {
         out.push('<span class="tok-punct">' + escapeHtml(c) + "</span>");
-        prevEndsValue = c === ")" || c === "]";
+        const ends = c === ")" || c === "]";
+        prevEndsValue = ends;
+        prevEndsValueOnLine = ends;
+        if (ends) lastValueEnd = i + 1;
         if (c === "," || c === ")" || c === ";") afterBang = false;
         i += 1;
         continue;
@@ -530,6 +588,7 @@
       if ("+-*/=<>|@%".includes(c)) {
         out.push('<span class="tok-op">' + escapeHtml(c) + "</span>");
         prevEndsValue = false;
+        prevEndsValueOnLine = false;
         afterBang = false;
         i += 1;
         continue;
@@ -537,6 +596,7 @@
 
       out.push(escapeHtml(c));
       prevEndsValue = false;
+      prevEndsValueOnLine = false;
       i += 1;
     }
 
@@ -701,6 +761,11 @@
       }
 
       if (pre && pre.classList.contains("has-lines")) {
+        const startRaw = parseInt(pre.dataset.lineStart || "1", 10);
+        const startLine = Number.isFinite(startRaw) && startRaw > 0 ? startRaw : 1;
+        if (startLine !== 1) {
+          pre.style.counterReset = "line " + (startLine - 1);
+        }
         const trimmed = html.endsWith("\n") ? html.slice(0, -1) : html;
         code.innerHTML = trimmed
           .split("\n")
@@ -717,7 +782,11 @@
   // 4. Generic Accessible Tab Controller (`[data-tabs]`)
   // =========================================================================
 
+  const FOCUSABLE_SEL =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
   function initTabs() {
+    let groupIdx = 0;
     document.querySelectorAll("[data-tabs]").forEach((container) => {
       // Scope buttons and panels strictly to THIS container (supporting nested tabs!)
       const buttons = Array.from(container.querySelectorAll("[data-tab]")).filter(
@@ -727,6 +796,44 @@
         (el) => el.closest("[data-tabs]") === container
       );
       if (!buttons.length || !panels.length) return;
+
+      const groupPrefix = container.id
+        ? container.id.replace(/[^a-zA-Z0-9_-]/g, "-")
+        : "ker-tabs-" + groupIdx;
+      groupIdx += 1;
+
+      const tabListEl = buttons[0].parentElement;
+      if (tabListEl && !tabListEl.hasAttribute("role")) {
+        tabListEl.setAttribute("role", "tablist");
+      }
+
+      const panelByKey = new Map();
+      panels.forEach((panel, pIdx) => {
+        const key = panel.getAttribute("data-tab-panel") || String(pIdx);
+        panelByKey.set(key, panel);
+      });
+
+      buttons.forEach((btn, idx) => {
+        const tabKey = btn.getAttribute("data-tab") || String(idx);
+        const safeKey = tabKey.replace(/[^a-zA-Z0-9_-]/g, "-");
+        if (!btn.id) {
+          btn.id = groupPrefix + "-tab-" + safeKey + "-" + idx;
+        }
+        btn.setAttribute("role", "tab");
+
+        const panel = panelByKey.get(tabKey);
+        if (panel) {
+          if (!panel.id) {
+            panel.id = groupPrefix + "-panel-" + safeKey + "-" + idx;
+          }
+          btn.setAttribute("aria-controls", panel.id);
+          panel.setAttribute("role", "tabpanel");
+          panel.setAttribute("aria-labelledby", btn.id);
+          if (!panel.hasAttribute("tabindex") && !panel.querySelector(FOCUSABLE_SEL)) {
+            panel.setAttribute("tabindex", "0");
+          }
+        }
+      });
 
       function activate(tabId, focusBtn) {
         buttons.forEach((btn) => {
@@ -769,47 +876,54 @@
   // 5. Interactive Perceus Memory / Aliasing Visualizer
   // =========================================================================
 
-  const MEMORY_STEPS = [
+  const MEMORY_STEP_LABELS = [
+    "1. let a = [10, 20, 30]",
+    "2. var b = a",
+    "3. b[0] = 99",
+    "4. b[1] = 88",
+  ];
+
+  const MEMORY_STEPS_ALIASED = [
     {
-      label: "1. let a = [10, 20, 30]",
       stmt: "let a = [10, 20, 30]",
-      note: "One heap allocation in both languages. `a` is the sole owner (`rc = 1`).",
+      noteHtml: "One array in both languages. <code>a</code> is the sole owner (<code>rc = 1</code>).",
+      liveText: "Step 1: let a = [10, 20, 30]. One array in both languages; a is sole owner with rc = 1.",
       pyVars: [{ name: "a", ptr: "0x7f1a" }],
       pyCells: [{ addr: "0x7f1a", vals: [10, 20, 30], badge: "mutable list", state: "", changed: [] }],
-      pyVerdict: { cls: "", text: "Fresh mutable list allocated at 0x7f1a." },
+      pyVerdict: { cls: "", html: "Fresh mutable list allocated at <code>0x7f1a</code>." },
       kerVars: [{ name: "a", ptr: "0x40a0" }],
       kerCells: [{ addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [10, 20, 30], badge: "unique owner", state: "", changed: [] }],
-      kerVerdict: { cls: "is-ok", text: "Immutable array allocated at 0x40a0 with refcount rc=1." },
-      stats: { allocs: 1, cows: 0, reuses: 0, aVal: "[10, 20, 30]" },
+      kerVerdict: { cls: "is-ok", html: "Immutable array allocated at <code>0x40a0</code> with refcount <code>rc = 1</code>." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 0, aVal: "[10, 20, 30]" },
     },
     {
-      label: "2. var b = a",
       stmt: "var b = a",
-      note: "Zero copy on binding in both languages. Ker shares the pointer and bumps `rc` to 2.",
+      noteHtml: "Zero copy on binding in both languages. Ker shares the pointer and bumps <code>rc</code> to 2 because <code>a</code> stays live.",
+      liveText: "Step 2 (aliased): var b = a. Zero copy on binding; Ker shares 0x40a0 and sets rc = 2.",
       pyVars: [
         { name: "a", ptr: "0x7f1a" },
         { name: "b", ptr: "0x7f1a" },
       ],
       pyCells: [{ addr: "0x7f1a", vals: [10, 20, 30], badge: "aliased (2 refs)", state: "", changed: [] }],
-      pyVerdict: { cls: "", text: "`a` and `b` point to the exact same mutable list object." },
+      pyVerdict: { cls: "", html: "<code>a</code> and <code>b</code> point to the same mutable list object." },
       kerVars: [
         { name: "a", ptr: "0x40a0" },
         { name: "b", ptr: "0x40a0" },
       ],
       kerCells: [{ addr: "0x40a0", rc: 2, rcCls: "rc-shared", vals: [10, 20, 30], badge: "O(1) pointer share", state: "", changed: [] }],
-      kerVerdict: { cls: "is-ok", text: "O(1) snapshot: zero bytes copied; Perceus increments rc -> 2." },
-      stats: { allocs: 1, cows: 0, reuses: 0, aVal: "[10, 20, 30]" },
+      kerVerdict: { cls: "is-ok", html: "O(1) snapshot: zero bytes copied; Perceus increments <code>rc</code> to 2." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 0, aVal: "[10, 20, 30]" },
     },
     {
-      label: "3. b[0] = 99",
       stmt: "b[0] = 99",
-      note: "Divergence! Python mutates through the alias. Ker sees `rc == 2` and copies once (COW).",
+      noteHtml: "Python mutates through the alias. Ker sees <code>rc == 2</code> and performs one COW copy because <code>a</code> is still live.",
+      liveText: "Step 3 (aliased): b[0] = 99. Python mutates a through the alias; Ker sees rc = 2 and makes 1 COW copy.",
       pyVars: [
         { name: "a", ptr: "0x7f1a" },
         { name: "b", ptr: "0x7f1a" },
       ],
-      pyCells: [{ addr: "0x7f1a", vals: [99, 20, 30], badge: "mutated via alias!", state: "is-mutated", changed: [0], isBug: true }],
-      pyVerdict: { cls: "is-warn", text: "Aliasing bug: `a` silently mutated to [99, 20, 30] even though only `b` was written." },
+      pyCells: [{ addr: "0x7f1a", vals: [99, 20, 30], badge: "mutated via alias", state: "is-mutated", changed: [0], isBug: true }],
+      pyVerdict: { cls: "is-warn", html: "Aliasing bug: <code>a</code> silently changed to <code>[99, 20, 30]</code> even though only <code>b</code> was written." },
       kerVars: [
         { name: "a", ptr: "0x40a0" },
         { name: "b", ptr: "0x40e8" },
@@ -818,29 +932,102 @@
         { addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [10, 20, 30], badge: "untouched (rc -> 1)", state: "", changed: [] },
         { addr: "0x40e8", rc: 1, rcCls: "rc-unique", vals: [99, 20, 30], badge: "COW copy (was rc=2)", state: "is-copied", changed: [0] },
       ],
-      kerVerdict: { cls: "is-ok", text: "Copy-on-write fires once because `a` still needs [10, 20, 30]. Both arrays are now rc=1." },
-      stats: { allocs: 2, cows: 1, reuses: 0, aVal: "[10, 20, 30]" },
+      kerVerdict: { cls: "is-ok", html: "Copy-on-write fires once because <code>a</code> still holds <code>[10, 20, 30]</code>. Both arrays now have <code>rc = 1</code>." },
+      stats: { liveArrays: 2, cows: 1, inPlace: 0, aVal: "[10, 20, 30]" },
     },
     {
-      label: "4. b[1] = 88",
       stmt: "b[1] = 88",
-      note: "Now `b` is uniquely owned (`rc == 1`): Perceus updates 0x40e8 in place with 0 allocations!",
+      noteHtml: "Now <code>b</code> is uniquely owned (<code>rc == 1</code>): Perceus updates <code>0x40e8</code> in place with no allocation.",
+      liveText: "Step 4 (aliased): b[1] = 88. b now has rc = 1, so Ker updates 0x40e8 in place with no allocation while a stays [10, 20, 30].",
       pyVars: [
         { name: "a", ptr: "0x7f1a" },
         { name: "b", ptr: "0x7f1a" },
       ],
       pyCells: [{ addr: "0x7f1a", vals: [99, 88, 30], badge: "both mutated", state: "is-mutated", changed: [0, 1], isBug: true }],
-      pyVerdict: { cls: "is-warn", text: "`a` is now [99, 88, 30]. Defensive `.copy()` was required everywhere." },
+      pyVerdict: { cls: "is-warn", html: "<code>a</code> is now <code>[99, 88, 30]</code>. Defensive <code>.copy()</code> was required everywhere." },
       kerVars: [
         { name: "a", ptr: "0x40a0" },
         { name: "b", ptr: "0x40e8" },
       ],
       kerCells: [
         { addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [10, 20, 30], badge: "still untouched", state: "", changed: [] },
-        { addr: "0x40e8", rc: 1, rcCls: "rc-unique", vals: [99, 88, 30], badge: "IN-PLACE REUSE (0 allocs)", state: "is-reused", changed: [1] },
+        { addr: "0x40e8", rc: 1, rcCls: "rc-unique", vals: [99, 88, 30], badge: "written in place, no allocation", state: "is-reused", changed: [1] },
       ],
-      kerVerdict: { cls: "is-ok", text: "rc == 1 -> mutated in place at 0x40e8 with zero heap allocations. Value semantics at C speed." },
-      stats: { allocs: 2, cows: 1, reuses: 1, aVal: "[10, 20, 30]" },
+      kerVerdict: { cls: "is-ok", html: "<code>rc == 1</code>: updated in place at <code>0x40e8</code> with no allocation, while <code>a</code> remains <code>[10, 20, 30]</code>." },
+      stats: { liveArrays: 2, cows: 1, inPlace: 1, aVal: "[10, 20, 30]" },
+    },
+  ];
+
+  const MEMORY_STEPS_UNIQUE = [
+    {
+      stmt: "let a = [10, 20, 30]",
+      noteHtml: "One array in both languages. <code>a</code> is the sole owner (<code>rc = 1</code>).",
+      liveText: "Step 1 (sole owner): let a = [10, 20, 30]. One array in both languages; a is sole owner with rc = 1.",
+      pyVars: [{ name: "a", ptr: "0x7f1a" }],
+      pyCells: [{ addr: "0x7f1a", vals: [10, 20, 30], badge: "mutable list", state: "", changed: [] }],
+      pyVerdict: { cls: "", html: "Fresh mutable list allocated at <code>0x7f1a</code>." },
+      kerVars: [{ name: "a", ptr: "0x40a0" }],
+      kerCells: [{ addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [10, 20, 30], badge: "unique owner", state: "", changed: [] }],
+      kerVerdict: { cls: "is-ok", html: "Immutable array allocated at <code>0x40a0</code> with refcount <code>rc = 1</code>." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 0, aVal: "[10, 20, 30]" },
+    },
+    {
+      stmt: "var b = a",
+      noteHtml: "<code>a</code> is not used after this binding: Perceus transfers sole ownership directly to <code>b</code> (<code>rc</code> stays 1).",
+      liveText: "Step 2 (sole owner): var b = a. Last use of a transfers unique ownership directly to b with rc = 1.",
+      pyVars: [
+        { name: "a", ptr: "0x7f1a" },
+        { name: "b", ptr: "0x7f1a" },
+      ],
+      pyCells: [{ addr: "0x7f1a", vals: [10, 20, 30], badge: "aliased (2 refs)", state: "", changed: [] }],
+      pyVerdict: { cls: "", html: "Python still keeps both <code>a</code> and <code>b</code> pointing to <code>0x7f1a</code> until unbound." },
+      kerVars: [
+        { name: "a", ptr: "moved (last use)", muted: true },
+        { name: "b", ptr: "0x40a0" },
+      ],
+      kerCells: [{ addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [10, 20, 30], badge: "sole owner transferred", state: "is-reused", changed: [] }],
+      kerVerdict: { cls: "is-ok", html: "Last use of <code>a</code>: zero copy, no refcount bump, and <code>b</code> holds <code>0x40a0</code> uniquely with <code>rc = 1</code>." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 0, aVal: "moved (not kept)" },
+    },
+    {
+      stmt: "b[0] = 99",
+      noteHtml: "<code>b</code> is already the sole owner (<code>rc == 1</code>): Ker writes directly in place on the first write (0 COW copies, 0 extra arrays).",
+      liveText: "Step 3 (sole owner): b[0] = 99. Because rc = 1, Ker writes directly in place at 0x40a0 with 0 COW copies and 0 extra arrays.",
+      pyVars: [
+        { name: "a", ptr: "0x7f1a" },
+        { name: "b", ptr: "0x7f1a" },
+      ],
+      pyCells: [{ addr: "0x7f1a", vals: [99, 20, 30], badge: "mutated via alias", state: "is-mutated", changed: [0], isBug: true }],
+      pyVerdict: { cls: "is-warn", html: "Python mutates <code>0x7f1a</code> in place; any surviving alias to <code>a</code> observes <code>[99, 20, 30]</code>." },
+      kerVars: [
+        { name: "a", ptr: "moved (last use)", muted: true },
+        { name: "b", ptr: "0x40a0" },
+      ],
+      kerCells: [
+        { addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [99, 20, 30], badge: "written in place, no allocation", state: "is-reused", changed: [0] },
+      ],
+      kerVerdict: { cls: "is-ok", html: "<code>rc == 1</code> on the first write: updated directly in place at <code>0x40a0</code> with 0 COW copies and 0 extra arrays." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 1, aVal: "moved (not kept)" },
+    },
+    {
+      stmt: "b[1] = 88",
+      noteHtml: "Still uniquely owned (<code>rc == 1</code>): the second write also updates <code>0x40a0</code> in place with no allocation.",
+      liveText: "Step 4 (sole owner): b[1] = 88. Still rc = 1: two writes, one array, zero COW copies.",
+      pyVars: [
+        { name: "a", ptr: "0x7f1a" },
+        { name: "b", ptr: "0x7f1a" },
+      ],
+      pyCells: [{ addr: "0x7f1a", vals: [99, 88, 30], badge: "both mutated", state: "is-mutated", changed: [0, 1], isBug: true }],
+      pyVerdict: { cls: "is-warn", html: "<code>a</code> and <code>b</code> both see <code>[99, 88, 30]</code> through the shared mutable list." },
+      kerVars: [
+        { name: "a", ptr: "moved (last use)", muted: true },
+        { name: "b", ptr: "0x40a0" },
+      ],
+      kerCells: [
+        { addr: "0x40a0", rc: 1, rcCls: "rc-unique", vals: [99, 88, 30], badge: "written in place, no allocation", state: "is-reused", changed: [1] },
+      ],
+      kerVerdict: { cls: "is-ok", html: "Two writes, one live array, zero copies: <code>0x40a0</code> is updated in place throughout because <code>rc == 1</code>." },
+      stats: { liveArrays: 1, cows: 0, inPlace: 2, aVal: "moved (not kept)" },
     },
   ];
 
@@ -863,87 +1050,127 @@
     );
   }
 
+  function renderMemVars(vars) {
+    return vars
+      .map((v) =>
+        v.muted
+          ? '<span class="mem-var" style="opacity:.62;border-style:dashed"><span class="mem-var-name">' +
+            escapeHtml(v.name) +
+            '</span><span class="mem-var-ptr" style="color:var(--ink-muted)">' +
+            escapeHtml(v.ptr) +
+            "</span></span>"
+          : '<span class="mem-var"><span class="mem-var-name">' +
+            escapeHtml(v.name) +
+            '</span><span class="mem-var-ptr">-&gt; ' +
+            escapeHtml(v.ptr) +
+            "</span></span>"
+      )
+      .join("");
+  }
+
   function initMemoryDemo() {
     document.querySelectorAll("[data-memory-demo]").forEach((root) => {
       let stepIdx = 0;
+      let keepSnapshot = true; // default ON: Aliased (rc = 2)
       let timer = null;
+
+      // Mount controls ONCE so clicking never destroys buttons or drops focus
+      const stepBtnsHtml = MEMORY_STEP_LABELS.map(
+        (label, idx) =>
+          '<button type="button" class="viz-step-btn' +
+          (idx === 0 ? " is-active" : "") +
+          '" data-mem-step="' +
+          idx +
+          '" aria-pressed="' +
+          (idx === 0 ? "true" : "false") +
+          '">' +
+          escapeHtml(label) +
+          "</button>"
+      ).join("");
+
+      root.innerHTML =
+        '<div class="viz-shell">' +
+        '<div class="viz-toolbar">' +
+        '<div class="viz-steps" role="group" aria-label="Execution steps">' +
+        stepBtnsHtml +
+        "</div>" +
+        '<div class="viz-actions">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-mem-play aria-pressed="false">Play</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-mem-reset>Reset</button>' +
+        "</div>" +
+        "</div>" +
+        '<div class="viz-mode-bar">' +
+        '<button type="button" role="switch" aria-checked="true" class="viz-toggle-btn" data-mem-alias-toggle>' +
+        '<span class="viz-toggle-track" aria-hidden="true"><span class="viz-toggle-thumb"></span></span>' +
+        '<span>Keep original snapshot <code>a</code></span>' +
+        '<span class="viz-toggle-state" data-mem-alias-state>Aliased (rc = 2)</span>' +
+        "</button>" +
+        '<span class="viz-mode-hint" data-mem-alias-hint></span>' +
+        "</div>" +
+        '<div class="sr-only" aria-live="polite" aria-atomic="true" data-mem-live></div>' +
+        '<div data-mem-stage></div>' +
+        "</div>";
+
+      const stepBtns = Array.from(root.querySelectorAll("[data-mem-step]"));
+      const playBtn = root.querySelector("[data-mem-play]");
+      const resetBtn = root.querySelector("[data-mem-reset]");
+      const aliasToggle = root.querySelector("[data-mem-alias-toggle]");
+      const aliasState = root.querySelector("[data-mem-alias-state]");
+      const aliasHint = root.querySelector("[data-mem-alias-hint]");
+      const liveRegion = root.querySelector("[data-mem-live]");
+      const stage = root.querySelector("[data-mem-stage]");
+
+      function updatePlayUi() {
+        if (!playBtn) return;
+        const playing = timer !== null;
+        playBtn.textContent = playing ? "Pause" : "Play";
+        playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
+      }
 
       function stopPlay() {
         if (timer !== null) {
           window.clearInterval(timer);
           timer = null;
         }
-        const playBtn = root.querySelector("[data-mem-play]");
-        if (playBtn) {
-          playBtn.textContent = "Play";
-          playBtn.setAttribute("aria-pressed", "false");
-        }
+        updatePlayUi();
       }
 
-      function render() {
-        const s = MEMORY_STEPS[stepIdx];
-        const stepsHtml = MEMORY_STEPS.map(
-          (st, idx) =>
-            '<button type="button" class="viz-step-btn' +
-            (idx === stepIdx ? " is-active" : "") +
-            '" data-mem-step="' +
-            idx +
-            '" aria-pressed="' +
-            (idx === stepIdx ? "true" : "false") +
-            '">' +
-            escapeHtml(st.label) +
-            "</button>"
-        ).join("");
+      function updateStage(announce) {
+        const seq = keepSnapshot ? MEMORY_STEPS_ALIASED : MEMORY_STEPS_UNIQUE;
+        const s = seq[stepIdx];
 
-        const pyVarsHtml = s.pyVars
-          .map(
-            (v) =>
-              '<span class="mem-var"><span class="mem-var-name">' +
-              v.name +
-              '</span><span class="mem-var-ptr">-&gt; ' +
-              v.ptr +
-              "</span></span>"
-          )
-          .join("");
-        const kerVarsHtml = s.kerVars
-          .map(
-            (v) =>
-              '<span class="mem-var"><span class="mem-var-name">' +
-              v.name +
-              '</span><span class="mem-var-ptr">-&gt; ' +
-              v.ptr +
-              "</span></span>"
-          )
-          .join("");
+        stepBtns.forEach((btn, idx) => {
+          const active = idx === stepIdx;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
 
-        root.innerHTML =
-          '<div class="viz-shell">' +
-          '<div class="viz-toolbar">' +
-          '<div class="viz-steps" role="group" aria-label="Execution steps">' +
-          stepsHtml +
-          "</div>" +
-          '<div class="viz-actions">' +
-          '<button type="button" class="btn btn-primary btn-sm" data-mem-play aria-pressed="' +
-          (timer !== null ? "true" : "false") +
-          '">' +
-          (timer !== null ? "Pause" : "Play") +
-          "</button>" +
-          '<button type="button" class="btn btn-secondary btn-sm" data-mem-reset>Reset</button>' +
-          "</div>" +
-          "</div>" +
+        if (aliasToggle) {
+          aliasToggle.setAttribute("aria-checked", keepSnapshot ? "true" : "false");
+        }
+        if (aliasState) {
+          aliasState.textContent = keepSnapshot ? "Aliased (rc = 2)" : "Sole owner (rc = 1)";
+        }
+        if (aliasHint) {
+          aliasHint.innerHTML = keepSnapshot
+            ? "<code>a</code> is read later, so step 3 copies once before writing."
+            : "<code>a</code> is not kept after step 2, so step 3 writes directly in place (0 copies).";
+        }
+
+        stage.innerHTML =
           '<div class="mem-stmt-bar">' +
           "<span>" +
           highlightKer(s.stmt) +
           "</span>" +
           '<span class="mem-stmt-note">' +
-          escapeHtml(s.note) +
+          s.noteHtml +
           "</span>" +
           "</div>" +
           '<div class="mem-grid">' +
           '<div class="mem-panel is-alias">' +
           '<div class="mem-panel-head"><span class="mem-panel-title">Python / JavaScript</span><span class="pill pill-warn">Shared Mutable Ref</span></div>' +
           '<div class="mem-bindings">' +
-          pyVarsHtml +
+          renderMemVars(s.pyVars) +
           "</div>" +
           '<div class="mem-heap-list">' +
           s.pyCells.map((c) => renderHeapCell(c, false)).join("") +
@@ -951,13 +1178,13 @@
           '<div class="mem-verdict ' +
           s.pyVerdict.cls +
           '">' +
-          escapeHtml(s.pyVerdict.text) +
+          s.pyVerdict.html +
           "</div>" +
           "</div>" +
           '<div class="mem-panel is-perceus">' +
           '<div class="mem-panel-head"><span class="mem-panel-title">Ker (Perceus RC)</span><span class="pill pill-ok">Value Semantics + FBIP</span></div>' +
           '<div class="mem-bindings">' +
-          kerVarsHtml +
+          renderMemVars(s.kerVars) +
           "</div>" +
           '<div class="mem-heap-list">' +
           s.kerCells.map((c) => renderHeapCell(c, true)).join("") +
@@ -965,65 +1192,75 @@
           '<div class="mem-verdict ' +
           s.kerVerdict.cls +
           '">' +
-          escapeHtml(s.kerVerdict.text) +
+          s.kerVerdict.html +
           "</div>" +
           "</div>" +
           "</div>" +
           '<div class="mem-counters">' +
-          "<span>Ker heap allocs: <strong>" +
-          s.stats.allocs +
+          "<span>Live arrays: <strong>" +
+          s.stats.liveArrays +
           "</strong></span>" +
           "<span>COW copies: <strong>" +
           s.stats.cows +
           "</strong></span>" +
-          "<span>In-place reuses: <strong>" +
-          s.stats.reuses +
+          "<span>In-place writes: <strong>" +
+          s.stats.inPlace +
           "</strong></span>" +
           "<span>Snapshot <code>a</code>: <strong>" +
-          s.stats.aVal +
+          escapeHtml(s.stats.aVal) +
           "</strong></span>" +
-          "</div>" +
           "</div>";
 
-        root.querySelectorAll("[data-mem-step]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            stopPlay();
-            stepIdx = Number(btn.getAttribute("data-mem-step")) || 0;
-            render();
-          });
-        });
-
-        const playBtn = root.querySelector("[data-mem-play]");
-        if (playBtn) {
-          playBtn.addEventListener("click", () => {
-            if (timer !== null) {
-              stopPlay();
-              return;
-            }
-            if (stepIdx === MEMORY_STEPS.length - 1) stepIdx = 0;
-            timer = window.setInterval(() => {
-              if (stepIdx < MEMORY_STEPS.length - 1) {
-                stepIdx += 1;
-                render();
-              } else {
-                stopPlay();
-              }
-            }, 1500);
-            render();
-          });
-        }
-
-        const resetBtn = root.querySelector("[data-mem-reset]");
-        if (resetBtn) {
-          resetBtn.addEventListener("click", () => {
-            stopPlay();
-            stepIdx = 0;
-            render();
-          });
+        if (announce && liveRegion) {
+          liveRegion.textContent = s.liveText;
         }
       }
 
-      render();
+      stepBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          stopPlay();
+          stepIdx = Number(btn.getAttribute("data-mem-step")) || 0;
+          updateStage(true);
+        });
+      });
+
+      if (aliasToggle) {
+        aliasToggle.addEventListener("click", () => {
+          stopPlay();
+          keepSnapshot = !keepSnapshot;
+          updateStage(true);
+        });
+      }
+
+      if (playBtn) {
+        playBtn.addEventListener("click", () => {
+          if (timer !== null) {
+            stopPlay();
+            return;
+          }
+          if (stepIdx === MEMORY_STEP_LABELS.length - 1) stepIdx = 0;
+          updateStage(true);
+          timer = window.setInterval(() => {
+            if (stepIdx < MEMORY_STEP_LABELS.length - 1) {
+              stepIdx += 1;
+              updateStage(true);
+            } else {
+              stopPlay();
+            }
+          }, 1500);
+          updatePlayUi();
+        });
+      }
+
+      if (resetBtn) {
+        resetBtn.addEventListener("click", () => {
+          stopPlay();
+          stepIdx = 0;
+          updateStage(true);
+        });
+      }
+
+      updateStage(false);
     });
   }
 
@@ -1036,11 +1273,44 @@
       let mode = "atomic"; // "atomic" | "leaky"
       let amount = 140; // 140 (overdraft) | 60 (valid)
 
-      function render() {
+      // Mount controls ONCE so clicking never destroys buttons or drops focus
+      root.innerHTML =
+        '<div class="viz-shell">' +
+        '<div class="viz-toolbar">' +
+        '<div class="viz-steps" role="group" aria-label="Handler nesting order">' +
+        '<button type="button" class="viz-step-btn is-active" data-h-mode="atomic" aria-pressed="true">Fail outer -&gt; Store inner (atomic)</button>' +
+        '<button type="button" class="viz-step-btn" data-h-mode="leaky" aria-pressed="false">Store outer -&gt; Fail inner (leaky)</button>' +
+        "</div>" +
+        '<div class="viz-actions" role="group" aria-label="Transfer amount">' +
+        '<button type="button" class="viz-step-btn is-active" data-h-amt="140" aria-pressed="true">Transfer 140 (overdraft)</button>' +
+        '<button type="button" class="viz-step-btn" data-h-amt="60" aria-pressed="false">Transfer 60 (ok)</button>' +
+        "</div>" +
+        "</div>" +
+        '<div class="sr-only" aria-live="polite" aria-atomic="true" data-h-live></div>' +
+        '<div class="handler-grid" data-h-stage></div>' +
+        "</div>";
+
+      const modeBtns = Array.from(root.querySelectorAll("[data-h-mode]"));
+      const amtBtns = Array.from(root.querySelectorAll("[data-h-amt]"));
+      const liveRegion = root.querySelector("[data-h-live]");
+      const stage = root.querySelector("[data-h-stage]");
+
+      function updateStage(announce) {
         const isAtomic = mode === "atomic";
         const isOverdraft = amount > 100;
         const aliceAfterWrite = 100 - amount;
         const bobAfterWrite = amount;
+
+        modeBtns.forEach((btn) => {
+          const active = btn.getAttribute("data-h-mode") === mode;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        amtBtns.forEach((btn) => {
+          const active = Number(btn.getAttribute("data-h-amt")) === amount;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
 
         const coreBlock =
           '<div class="stack-layer layer-core">' +
@@ -1099,7 +1369,7 @@
             { cls: "", text: 'save("alice", -40) updates the inner in_memory state (tentative).' },
             { cls: "", text: 'save("bob", 140) updates the inner in_memory state (tentative).' },
             { cls: "is-abort", text: 'load("alice") is -40 < 0 -> performs fail("overdraft: alice") -> Never.' },
-            { cls: "is-ok", text: "Unwinds straight past inner in_memory to outer refusable: tentative state dies automatically. Atomic rollback!" },
+            { cls: "is-ok", text: "Unwinds past inner in_memory to outer refusable: tentative state is discarded (atomic rollback)." },
           ];
           resultVal = 'Err("overdraft: alice")';
           bankVal = "rolled back (alice = 100, bob = 0)";
@@ -1109,7 +1379,7 @@
             { cls: "", text: 'save("alice", -40) writes directly into outer in_memory state.' },
             { cls: "", text: 'save("bob", 140) writes directly into outer in_memory state.' },
             { cls: "is-abort", text: 'load("alice") is -40 < 0 -> inner refusable catches fail() and returns Err("overdraft: alice").' },
-            { cls: "is-abort", text: "Outer in_memory never unwound! Partial writes leak out: alice = -40, bob = 140." },
+            { cls: "is-abort", text: "Outer in_memory never unwound, so partial writes persist: alice = -40, bob = 140." },
           ];
           resultVal = '(Err("overdraft: alice"), bank)';
           bankVal = "LEAKED: alice = -40, bob = 140";
@@ -1117,40 +1387,12 @@
         }
 
         const mtlNote = isAtomic
-          ? "Equivalent to Haskell <code>runExcept (runStateT transfer bank)</code> -> <code>Either String ((), Bank)</code>, chosen at the call site without monad transformers or <code>lift</code>."
-          : "Equivalent to Haskell <code>runState (runExceptT transfer) bank</code> -> <code>(Either String (), Bank)</code>: state persists across failure because <code>Store</code> sits outside <code>Fail</code>.";
+          ? "Same composition as <code>runExcept (runStateT m s)</code> vs <code>runState (runExceptT m) s</code> in Haskell — and defining your own effect takes one declaration instead of an mtl class plus instances per transformer. Here <code>Fail</code> sits outside <code>Store</code>, so aborting discards tentative state."
+          : "Same composition as <code>runExcept (runStateT m s)</code> vs <code>runState (runExceptT m) s</code> in Haskell — and defining your own effect takes one declaration instead of an mtl class plus instances per transformer. Here <code>Store</code> sits outside <code>Fail</code>, so state persists across failure.";
 
-        root.innerHTML =
-          '<div class="viz-shell">' +
-          '<div class="viz-toolbar">' +
-          '<div class="viz-steps" role="group" aria-label="Handler nesting order">' +
-          '<button type="button" class="viz-step-btn' +
-          (isAtomic ? " is-active" : "") +
-          '" data-h-mode="atomic" aria-pressed="' +
-          (isAtomic ? "true" : "false") +
-          '">Fail outer -&gt; Store inner (atomic)</button>' +
-          '<button type="button" class="viz-step-btn' +
-          (!isAtomic ? " is-active" : "") +
-          '" data-h-mode="leaky" aria-pressed="' +
-          (!isAtomic ? "true" : "false") +
-          '">Store outer -&gt; Fail inner (leaky)</button>' +
-          "</div>" +
-          '<div class="viz-actions" role="group" aria-label="Transfer amount">' +
-          '<button type="button" class="viz-step-btn' +
-          (amount === 140 ? " is-active" : "") +
-          '" data-h-amt="140" aria-pressed="' +
-          (amount === 140 ? "true" : "false") +
-          '">Transfer 140 (overdraft)</button>' +
-          '<button type="button" class="viz-step-btn' +
-          (amount === 60 ? " is-active" : "") +
-          '" data-h-amt="60" aria-pressed="' +
-          (amount === 60 ? "true" : "false") +
-          '">Transfer 60 (ok)</button>' +
-          "</div>" +
-          "</div>" +
-          '<div class="handler-grid">' +
+        stage.innerHTML =
           "<div>" +
-          '<div class="outcome-label" style="margin-bottom:.6rem">Active Handler Stack (same <code>transfer</code> function!)</div>' +
+          '<div class="outcome-label" style="margin-bottom:.6rem">Active Handler Stack (same <code>transfer</code> function)</div>' +
           stackHtml +
           '<div class="callout callout-accent lens-deep" style="margin-top:.9rem;font-size:.84rem">' +
           '<div class="callout-title">PLT / Haskell mtl Correspondence</div>' +
@@ -1185,25 +1427,35 @@
           escapeHtml(bankVal) +
           "</div></div>" +
           "</div>" +
-          "</div>" +
-          "</div>" +
           "</div>";
 
-        root.querySelectorAll("[data-h-mode]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            mode = btn.getAttribute("data-h-mode") || "atomic";
-            render();
-          });
-        });
-        root.querySelectorAll("[data-h-amt]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            amount = Number(btn.getAttribute("data-h-amt")) || 140;
-            render();
-          });
-        });
+        if (announce && liveRegion) {
+          liveRegion.textContent =
+            (isAtomic ? "Atomic order (Fail outer, Store inner)" : "Leaky order (Store outer, Fail inner)") +
+            ", transfer " +
+            amount +
+            ": return " +
+            resultVal +
+            ", bank state " +
+            bankVal +
+            ".";
+        }
       }
 
-      render();
+      modeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          mode = btn.getAttribute("data-h-mode") || "atomic";
+          updateStage(true);
+        });
+      });
+      amtBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          amount = Number(btn.getAttribute("data-h-amt")) || 140;
+          updateStage(true);
+        });
+      });
+
+      updateStage(false);
     });
   }
 
@@ -1211,65 +1463,171 @@
   // 7. Interactive SVG Benchmark Chart Renderer (exact BENCHMARKS.md figures)
   // =========================================================================
 
-  const BENCH_DATASETS = {
+  const BENCH_CHARTS = {
     gpu: {
       title: "Apple M5 Max Metal GPU vs. CPU Accelerate & NumPy",
-      subtitle: "Verified SHA-256-pinned libker_metal.dylib (dlopen), live_bytes=0, device_live_bytes=0",
+      method: "Apple M5 Max · 15/11/9 differenced trials (Ker 1.1) · resident excludes host↔GPU transfer",
+      subtitle: "SHA-256-pinned libker_metal.dylib via dlopen · live_bytes=0, device_live_bytes=0 · resident excludes host↔GPU transfer",
       charts: [
         {
           title: "4096 × 4096 F32 Matrix Multiply Throughput",
-          unit: "TF/s (higher is better)",
+          unit: "TF/s (higher is better · resident GPU)",
           maxVal: 15.0,
           bars: [
-            { label: "Ker Metal GPU (Resident)", value: 13.95, display: "13.95 TF/s  (9.85 ms · 5.38× vs CPU)", kind: "ker" },
-            { label: "Ker CPU Accelerate", value: 2.59, display: "2.59 TF/s  (53.00 ms)", kind: "ker-alt" },
-            { label: "NumPy 2.5.5 (Accelerate)", value: 1.34, display: "1.34 TF/s  (102.9 ms)", kind: "other" },
+            {
+              label: "Ker Metal GPU (Resident)",
+              value: 13.95,
+              display: "13.95 TF/s (9.85 ms · 5.38× vs CPU)",
+              benchRef: "13.95 TF/s",
+              benchRefs: ["9.85 ms", "5.38x"],
+              kind: "ker",
+            },
+            {
+              label: "Ker CPU Accelerate",
+              value: 2.59,
+              display: "2.59 TF/s (53.00 ms)",
+              benchRef: "2.59 TF/s",
+              benchRefs: ["53.00 ms"],
+              kind: "ker-alt",
+            },
+            {
+              label: "NumPy 2.5.5 (Accelerate)",
+              value: 1.34,
+              display: "1.34 TF/s (102.9 ms)",
+              benchRef: "1.34 TF/s",
+              benchRefs: ["102.9 ms"],
+              kind: "other",
+            },
           ],
         },
         {
           title: "20-Step Resident MLP Training (B=256, D=1024, F32 ad::value_and_grad)",
-          unit: "Total ms (lower is better · 55.79× GPU speedup)",
+          unit: "Total ms (lower is better · 55.79× vs Ker CPU)",
           maxVal: 820,
           bars: [
-            { label: "Ker Metal GPU (88 donations)", value: 14.0, display: "14.0 ms  (0.70 ms/step · 55.79×)", kind: "ker" },
-            { label: "Ker CPU Accelerate", value: 781.0, display: "781.0 ms  (39.05 ms/step)", kind: "other" },
+            {
+              label: "Ker Metal GPU (88 donations)",
+              value: 14.0,
+              display: "14.0 ms (0.70 ms/step · 55.79×)",
+              benchRef: "14.0 ms",
+              benchRefs: ["0.70 ms", "55.79x"],
+              kind: "ker",
+            },
+            {
+              label: "Ker CPU Accelerate",
+              value: 781.0,
+              display: "781.0 ms (39.05 ms/step)",
+              benchRef: "781.0 ms",
+              benchRefs: ["39.05 ms"],
+              kind: "other",
+            },
           ],
         },
       ],
       honestNote:
-        "Honest tradeoffs: Apple Silicon Metal has no native F64, so Ker rejects F64 cleanly on Metal with DtypeUnsupported (live_bytes=0). On small 512×512 matrices, end-to-end Metal dispatch (0.800 ms) is slower than CPU AMX/BLAS (0.167 ms); resident batches win cleanly (0.039 ms, 6.82 TF/s).",
+        "55.79× vs Ker CPU backend (no MLX/PyTorch baseline; NumPy is ~38× faster than Ker CPU on small MLP: 0.574 ms vs 22.00 ms in §8b). Resident GPU timings exclude host↔GPU transfer; end-to-end 512×512 Metal dispatch (0.800 ms) is slower than CPU AMX/BLAS (0.167 ms). Apple Silicon Metal lacks native F64, so Ker rejects F64 cleanly with DtypeUnsupported (live_bytes=0).",
     },
     effects: {
       title: "Algebraic Effects & Perceus FBIP Reuse",
+      method: "Apple M5 Max · median of 5 (Ker 1.0.0 · 1 ms clock)",
       subtitle: "Direct-call compilation for tail-resumptive handlers (continuation_allocs=0) & compile-time @fbip(0)",
       charts: [
         {
           title: "Tail-Resumptive State Effect Loop (1,000,000 steps)",
-          unit: "ms (lower is better)",
+          unit: "ms (lower is better · Ker uses 1 ms integer clock)",
           maxVal: 40,
           bars: [
-            { label: "C (-O2 baseline)", value: 0.872, display: "0.872 ms", kind: "other" },
-            { label: "Ker Native (Tail effect)", value: 2.0, display: "2.000 ms  (continuation_allocs=0)", kind: "ker" },
-            { label: "Python 3.15", value: 36.03, display: "36.03 ms  (18× slower than Ker)", kind: "muted" },
+            {
+              label: "C (-O2 baseline)",
+              value: 0.872,
+              display: "0.872 ms",
+              benchRef: "0.872 ms",
+              kind: "other",
+            },
+            {
+              label: "Ker Native (Tail effect)",
+              value: 2.0,
+              display: "2 ms (1 ms clock · continuation_allocs=0)",
+              benchRef: "2.000 ms",
+              benchRefs: ["continuation_allocs=0"],
+              kind: "ker",
+            },
+            {
+              label: "Python 3.15",
+              value: 36.03,
+              display: "36.03 ms (~18× slower than Ker)",
+              benchRef: "36.03 ms",
+              kind: "muted",
+            },
           ],
         },
         {
           title: "Per-Operation Handler Dispatch Cost (Native)",
-          unit: "ns/op (lower is better · cost scales transparently with handler shape)",
+          unit: "ns/op (lower is better · cost scales with handler shape)",
           maxVal: 1050,
           bars: [
-            { label: "Once (ctl) depth 1", value: 11.0, display: "11.0 ns/op  (continuation_allocs=0)", kind: "ker" },
-            { label: "Once (ctl) depth 32", value: 40.0, display: "40.0 ns/op  (continuation_allocs=0)", kind: "ker" },
-            { label: "Many (multi) depth 1", value: 70.0, display: "70.0 ns/op  (heap continuation)", kind: "ker-alt" },
-            { label: "Many (multi) depth 32", value: 966.7, display: "966.7 ns/op  (deep multi-shot capture)", kind: "cow" },
+            {
+              label: "Once (ctl) depth 1",
+              value: 11.0,
+              display: "11.0 ns/op (continuation_allocs=0)",
+              benchRef: "11.0 ns/op",
+              benchRefs: ["continuation_allocs=0"],
+              kind: "ker",
+            },
+            {
+              label: "Once (ctl) depth 32",
+              value: 40.0,
+              display: "40.0 ns/op (continuation_allocs=0)",
+              benchRef: "40.0 ns/op",
+              benchRefs: ["continuation_allocs=0"],
+              kind: "ker",
+            },
+            {
+              label: "Many (multi) depth 1",
+              value: 70.0,
+              display: "70.0 ns/op (heap continuation)",
+              benchRef: "70.0 ns/op",
+              kind: "ker-alt",
+            },
+            {
+              label: "Many (multi) depth 32",
+              value: 966.7,
+              display: "966.7 ns/op (deep multi-shot capture)",
+              benchRef: "966.7 ns/op",
+              kind: "cow",
+            },
+          ],
+        },
+        {
+          title: "List Reverse: @fbip(0) Unique vs. Unannotated Aliased COW (100,000 cells)",
+          unit: "ms (lower is better · 1 ms clock · rev_cow_acc aliased)",
+          maxVal: 2.5,
+          bars: [
+            {
+              label: "@fbip(0) unique (in-place)",
+              value: 0.5,
+              display: "<1 ms (adt_allocs=0, adt_reuses=100000)",
+              benchRef: "<1 ms",
+              benchRefs: ["adt_allocs=0", "adt_reuses=100000"],
+              kind: "ker",
+            },
+            {
+              label: "Aliased COW (rev_cow_acc)",
+              value: 2.0,
+              display: "2 ms (adt_allocs=100000, adt_reuses=0)",
+              benchRef: "2.000 ms",
+              benchRefs: ["adt_allocs=100000", "adt_reuses=0"],
+              kind: "cow",
+            },
           ],
         },
       ],
       honestNote:
-        "Honest worst-case: @fbip(0) list reverse (100,000 cells) runs in <1 ms with adt_allocs=0, adt_reuses=100,000 when unique, vs 2.000 ms (adt_allocs=100,000) when aliased. Red-Black Tree FBIP (50,000 inserts) takes 28.00 ms unique (35.00 ms keeping every snapshot) vs Rust mutable BTreeSet at 3.125 ms.",
+        "Honest worst-case: @fbip(0) list reverse verifies zero fresh allocations at build time when unique (adt_allocs=0, adt_reuses=10000 in site/snippets/09_fbip_reverse.ker; <1 ms and adt_reuses=100000 at 100,000 cells), whereas unannotated aliased COW (rev_cow_acc) allocates every cell (2 ms on 1 ms clock, adt_allocs=100000). Red-Black Tree FBIP (50,000 inserts) takes 28.00 ms unique (35.00 ms keeping every snapshot) vs Rust mutable BTreeSet at 3.125 ms.",
     },
     multicore: {
       title: "Deterministic Multi-Core par_map Scaling",
+      method: "Apple M5 Max · median of 5 (Ker 1.0.0)",
       subtitle: "N = 2,048 items × 25,000 iters on Apple M5 Max (18 logical cores) — pure functions only, order-preserving",
       charts: [
         {
@@ -1277,11 +1635,46 @@
           unit: "ms (lower is better · up to 15.91× end-to-end on 18 cores)",
           maxVal: 190,
           bars: [
-            { label: "1 thread (baseline)", value: 176.0, display: "176.00 ms  (1.00×)", kind: "muted" },
-            { label: "2 threads", value: 89.0, display: "89.00 ms  (1.98×)", kind: "ker-alt" },
-            { label: "4 threads", value: 47.0, display: "47.00 ms  (3.74×)", kind: "ker-alt" },
-            { label: "8 threads", value: 24.0, display: "24.00 ms  (7.33× · Rust 8T: 20.09 ms)", kind: "ker" },
-            { label: "18 cores (end-to-end)", value: 11.0, display: "11.00 ms  (15.91× vs sequential map)", kind: "ker" },
+            {
+              label: "1 thread (baseline)",
+              value: 176.0,
+              display: "176.00 ms (1.00×)",
+              benchRef: "176.00 ms",
+              benchRefs: ["1.00x"],
+              kind: "muted",
+            },
+            {
+              label: "2 threads",
+              value: 89.0,
+              display: "89.00 ms (1.98×)",
+              benchRef: "89.00 ms",
+              benchRefs: ["1.98x"],
+              kind: "ker-alt",
+            },
+            {
+              label: "4 threads",
+              value: 47.0,
+              display: "47.00 ms (3.74×)",
+              benchRef: "47.00 ms",
+              benchRefs: ["3.74x"],
+              kind: "ker-alt",
+            },
+            {
+              label: "8 threads",
+              value: 24.0,
+              display: "24.00 ms (7.33× · Rust 8T: 20.09 ms)",
+              benchRef: "24.00 ms",
+              benchRefs: ["7.33x", "20.09 ms"],
+              kind: "ker",
+            },
+            {
+              label: "18 cores (end-to-end)",
+              value: 11.0,
+              display: "11.00 ms (15.91× vs sequential map)",
+              benchRef: "11.00 ms",
+              benchRefs: ["15.91x"],
+              kind: "ker",
+            },
           ],
         },
       ],
@@ -1290,6 +1683,7 @@
     },
     collections: {
       title: "Persistent Value-Semantics Collections vs. Mutable C, Rust & Python",
+      method: "Apple M5 Max · median of 5 (Ker 1.0.0)",
       subtitle: "N = 1,000,000 items · Ker preserves immutable snapshots via wide-paged COW and SipHash-1-3",
       charts: [
         {
@@ -1297,12 +1691,48 @@
           unit: "ms (lower is better · striped bar = aliased COW worst-case)",
           maxVal: 190,
           bars: [
-            { label: "Rust slice::sort (mutable)", value: 10.45, display: "10.45 ms", kind: "other" },
-            { label: "C Stable Merge (mutable)", value: 34.67, display: "34.67 ms", kind: "other" },
-            { label: "Ker Aliased (COW snapshot)", value: 54.0, display: "54.00 ms  (snapshot preserved)", kind: "cow" },
-            { label: "Ker Unique (in-place)", value: 55.0, display: "55.00 ms  (Timsort)", kind: "ker" },
-            { label: "C qsort (mutable)", value: 60.03, display: "60.03 ms", kind: "muted" },
-            { label: "Python sorted", value: 176.04, display: "176.04 ms", kind: "muted" },
+            {
+              label: "Rust slice::sort (mutable)",
+              value: 10.45,
+              display: "10.45 ms",
+              benchRef: "10.45 ms",
+              kind: "other",
+            },
+            {
+              label: "C Stable Merge (mutable)",
+              value: 34.67,
+              display: "34.67 ms",
+              benchRef: "34.67 ms",
+              kind: "other",
+            },
+            {
+              label: "Ker Aliased (COW snapshot)",
+              value: 54.0,
+              display: "54.00 ms (snapshot preserved)",
+              benchRef: "54.00 ms",
+              kind: "cow",
+            },
+            {
+              label: "Ker Unique (in-place)",
+              value: 55.0,
+              display: "55.00 ms (Timsort)",
+              benchRef: "55.00 ms",
+              kind: "ker",
+            },
+            {
+              label: "C qsort (mutable)",
+              value: 60.03,
+              display: "60.03 ms",
+              benchRef: "60.03 ms",
+              kind: "muted",
+            },
+            {
+              label: "Python sorted",
+              value: 176.04,
+              display: "176.04 ms",
+              benchRef: "176.04 ms",
+              kind: "muted",
+            },
           ],
         },
         {
@@ -1310,9 +1740,28 @@
           unit: "ms (lower is better · SipHash-1-3 resilience + O(1) snapshots)",
           maxVal: 345,
           bars: [
-            { label: "Rust HashMap (unordered)", value: 31.94, display: "31.94 ms", kind: "other" },
-            { label: "Ker Dict (ordered + COW)", value: 49.0, display: "49.00 ms  (0.45 µs/op shared overwrite)", kind: "ker" },
-            { label: "Python dict", value: 321.55, display: "321.55 ms", kind: "muted" },
+            {
+              label: "Rust HashMap (unordered)",
+              value: 31.94,
+              display: "31.94 ms",
+              benchRef: "31.94 ms",
+              kind: "other",
+            },
+            {
+              label: "Ker Dict (ordered + COW)",
+              value: 49.0,
+              display: "49.00 ms (0.45 µs/op shared)",
+              benchRef: "49.00 ms",
+              benchRefs: ["0.45 us/op"],
+              kind: "ker",
+            },
+            {
+              label: "Python dict",
+              value: 321.55,
+              display: "321.55 ms",
+              benchRef: "321.55 ms",
+              kind: "muted",
+            },
           ],
         },
       ],
@@ -1321,11 +1770,20 @@
     },
   };
 
+  const BENCH_DATASETS = BENCH_CHARTS;
+
+  const BENCH_CATEGORIES = [
+    ["gpu", "Metal GPU & AD"],
+    ["effects", "Effects & FBIP"],
+    ["multicore", "Multi-Core par_map"],
+    ["collections", "Collections & Regex"],
+  ];
+
   function buildBenchSvg(chart, uid) {
-    const labelW = 205;
-    const barAreaW = 285;
-    const rightTextW = 230;
-    const width = labelW + barAreaW + rightTextW;
+    const labelW = 225;
+    const barAreaW = 250;
+    const rightTextW = 325;
+    const width = labelW + barAreaW + rightTextW; // 800px viewBox: >= 24px right margin on longest label
     const rowH = 34;
     const topPad = 12;
     const bottomPad = 14;
@@ -1436,91 +1894,155 @@
     );
   }
 
-  function renderBenchDataset(root, key) {
-    const ds = BENCH_DATASETS[key] || BENCH_DATASETS.gpu;
-    const uidBase = key + "-" + Math.floor(Math.random() * 10000);
-
-    const tabsHtml = [
-      ["gpu", "Metal GPU & AD"],
-      ["effects", "Effects & FBIP"],
-      ["multicore", "Multi-Core par_map"],
-      ["collections", "Collections & Regex"],
-    ]
-      .map(
-        ([k, label]) =>
-          '<button type="button" class="viz-step-btn' +
-          (k === key ? " is-active" : "") +
-          '" data-bench-key="' +
-          k +
-          '" aria-pressed="' +
-          (k === key ? "true" : "false") +
-          '">' +
-          label +
-          "</button>"
-      )
+  function buildBenchTable(chart) {
+    const rows = chart.bars
+      .map((bar) => {
+        const dotCls = "cmt-dot cmt-dot-" + (bar.kind || "muted");
+        return (
+          "<tr>" +
+          '<th scope="row" class="cmt-label"><span class="' +
+          dotCls +
+          '" aria-hidden="true"></span>' +
+          escapeHtml(bar.label) +
+          "</th>" +
+          '<td class="cmt-val">' +
+          escapeHtml(bar.display) +
+          "</td>" +
+          "</tr>"
+        );
+      })
       .join("");
+    return (
+      '<table class="chart-mobile-table">' +
+      "<caption>" +
+      escapeHtml(chart.title + " — " + chart.unit) +
+      "</caption>" +
+      '<thead><tr><th scope="col">Benchmark</th><th scope="col" style="text-align:right">Result</th></tr></thead>' +
+      "<tbody>" +
+      rows +
+      "</tbody>" +
+      "</table>"
+    );
+  }
 
-    const chartsHtml = ds.charts
-      .map(
-        (chart, idx) =>
-          '<div class="bench-chart-card">' +
-          '<div class="bench-chart-head">' +
-          '<span class="bench-chart-title">' +
-          escapeHtml(chart.title) +
-          "</span>" +
-          '<span class="bench-chart-unit">' +
-          escapeHtml(chart.unit) +
-          "</span>" +
-          "</div>" +
-          '<div class="bench-svg-wrap">' +
-          buildBenchSvg(chart, uidBase + "-" + idx) +
-          "</div>" +
-          "</div>"
-      )
-      .join("");
+  const benchControllers = new WeakMap();
+  let benchUidCounter = 0;
 
+  function mountBenchChartRoot(root, initialKey) {
+    const tabsHtml = BENCH_CATEGORIES.map(
+      ([k, label]) =>
+        '<button type="button" class="viz-step-btn" data-bench-key="' +
+        k +
+        '" aria-pressed="false">' +
+        escapeHtml(label) +
+        "</button>"
+    ).join("");
+
+    // Mount toolbar ONCE so clicking category buttons never destroys them or drops focus
     root.innerHTML =
       '<div class="bench-panel">' +
       '<div class="viz-toolbar">' +
       '<div class="viz-steps" role="group" aria-label="Benchmark category">' +
       tabsHtml +
       "</div>" +
-      '<span class="pill pill-mono">Apple M5 Max · 64 GiB · median of 5</span>' +
+      '<span class="pill pill-mono bench-method-pill" data-bench-method></span>' +
       "</div>" +
-      '<div class="bench-chart-body">' +
-      "<div>" +
-      "<h3>" +
-      escapeHtml(ds.title) +
-      "</h3>" +
-      '<p class="muted" style="font-size:.88rem">' +
-      escapeHtml(ds.subtitle) +
-      "</p>" +
-      "</div>" +
-      chartsHtml +
-      '<div class="bench-legend">' +
-      '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--accent)"></span>Ker primary</span>' +
-      '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--ok)"></span>Ker secondary / scaling</span>' +
-      '<span class="bench-legend-item"><span class="bench-swatch bench-swatch-striped"></span>Aliased COW / deep multi-shot</span>' +
-      '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--ink-muted)"></span>C / Rust / NumPy / Python baseline</span>' +
-      "</div>" +
-      '<div class="bench-honest"><strong>Methodology &amp; honest worst-case:</strong> ' +
-      escapeHtml(ds.honestNote) +
-      "</div>" +
-      "</div>" +
+      '<div class="sr-only" aria-live="polite" aria-atomic="true" data-bench-live></div>' +
+      '<div class="bench-chart-body" data-bench-stage></div>' +
       "</div>";
 
-    root.querySelectorAll("[data-bench-key]").forEach((btn) => {
+    const keyBtns = Array.from(root.querySelectorAll("[data-bench-key]"));
+    const methodEl = root.querySelector("[data-bench-method]");
+    const liveRegion = root.querySelector("[data-bench-live]");
+    const stage = root.querySelector("[data-bench-stage]");
+
+    function selectKey(key, announce) {
+      const resolvedKey = BENCH_CHARTS[key] ? key : "gpu";
+      const ds = BENCH_CHARTS[resolvedKey];
+      benchUidCounter += 1;
+      const uidBase = resolvedKey + "-" + benchUidCounter;
+
+      keyBtns.forEach((btn) => {
+        const active = btn.getAttribute("data-bench-key") === resolvedKey;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+
+      if (methodEl) {
+        methodEl.textContent = ds.method;
+      }
+
+      const chartsHtml = ds.charts
+        .map(
+          (chart, idx) =>
+            '<div class="bench-chart-card">' +
+            '<div class="bench-chart-head">' +
+            '<span class="bench-chart-title">' +
+            escapeHtml(chart.title) +
+            "</span>" +
+            '<span class="bench-chart-unit">' +
+            escapeHtml(chart.unit) +
+            "</span>" +
+            "</div>" +
+            '<div class="bench-svg-wrap">' +
+            buildBenchSvg(chart, uidBase + "-" + idx) +
+            "</div>" +
+            buildBenchTable(chart) +
+            "</div>"
+        )
+        .join("");
+
+      stage.innerHTML =
+        "<div>" +
+        "<h3>" +
+        escapeHtml(ds.title) +
+        "</h3>" +
+        '<p class="muted" style="font-size:.88rem">' +
+        escapeHtml(ds.subtitle) +
+        "</p>" +
+        "</div>" +
+        chartsHtml +
+        '<div class="bench-legend">' +
+        '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--accent)"></span>Ker primary</span>' +
+        '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--ok)"></span>Ker secondary / scaling</span>' +
+        '<span class="bench-legend-item"><span class="bench-swatch bench-swatch-striped"></span>Aliased COW / deep multi-shot</span>' +
+        '<span class="bench-legend-item"><span class="bench-swatch" style="background:var(--ink-muted)"></span>C / Rust / NumPy / Python baseline</span>' +
+        "</div>" +
+        '<div class="bench-honest"><strong>Methodology &amp; honest worst-case:</strong> ' +
+        escapeHtml(ds.honestNote) +
+        "</div>";
+
+      if (announce && liveRegion) {
+        liveRegion.textContent = ds.title + " (" + ds.method + ").";
+      }
+    }
+
+    keyBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextKey = btn.getAttribute("data-bench-key") || "gpu";
-        renderBenchDataset(root, nextKey);
+        selectKey(nextKey, true);
       });
     });
+
+    const controller = { selectKey };
+    benchControllers.set(root, controller);
+    selectKey(initialKey, false);
+    return controller;
+  }
+
+  function renderBenchDataset(root, key) {
+    const existing = benchControllers.get(root);
+    if (existing) {
+      existing.selectKey(key, false);
+    } else {
+      mountBenchChartRoot(root, key);
+    }
   }
 
   function initBenchCharts() {
     document.querySelectorAll("[data-bench-charts]").forEach((root) => {
       const initial = root.getAttribute("data-bench-default") || "gpu";
-      renderBenchDataset(root, initial);
+      mountBenchChartRoot(root, initial);
     });
   }
 
@@ -1537,30 +2059,84 @@
 
   function fallbackCopy(text) {
     return new Promise((resolve, reject) => {
+      const prevFocus = document.activeElement;
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
       try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.top = "-9999px";
-        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
         ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-        resolve();
+        const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+        if (ok) {
+          resolve();
+        } else {
+          reject(new Error("document.execCommand('copy') returned false"));
+        }
       } catch (err) {
         reject(err);
+      } finally {
+        if (ta.parentNode) {
+          ta.parentNode.removeChild(ta);
+        }
+        if (prevFocus && typeof prevFocus.focus === "function") {
+          try {
+            prevFocus.focus({ preventScroll: true });
+          } catch (_) {
+            // Ignore focus restore errors
+          }
+        }
       }
     });
   }
 
+  function selectCodeElement(codeEl) {
+    if (!codeEl || typeof window.getSelection !== "function") return;
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(codeEl);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (_) {
+      // Ignore selection errors
+    }
+  }
+
   function initCopyButtons() {
+    const copyTimers = new WeakMap();
+
     document.querySelectorAll("[data-copy], [data-copy-code]").forEach((btn) => {
+      if (!btn.dataset.origLabel) {
+        btn.dataset.origLabel = btn.textContent || "Copy";
+      }
+
+      function flashStatus(label, cls, durationMs) {
+        const prevTimer = copyTimers.get(btn);
+        if (prevTimer) {
+          window.clearTimeout(prevTimer);
+        }
+        btn.classList.remove("is-copied", "is-copy-error");
+        if (cls) btn.classList.add(cls);
+        btn.textContent = label;
+        const id = window.setTimeout(() => {
+          btn.classList.remove("is-copied", "is-copy-error");
+          btn.textContent = btn.dataset.origLabel || "Copy";
+          copyTimers.delete(btn);
+        }, durationMs);
+        copyTimers.set(btn, id);
+      }
+
       btn.addEventListener("click", () => {
+        let codeEl = null;
         let text = btn.getAttribute("data-copy");
         if (!text) {
           const targetSel = btn.getAttribute("data-copy-code");
-          let codeEl = null;
           if (targetSel && targetSel !== "true" && targetSel !== "") {
             codeEl = document.querySelector(targetSel);
           } else {
@@ -1571,18 +2147,21 @@
             }
           }
           text = codeEl ? codeEl.dataset.rawCode || codeEl.textContent || "" : "";
+        } else {
+          const bar = btn.closest(".install-bar");
+          if (bar) codeEl = bar.querySelector("code");
         }
         if (!text) return;
 
-        const original = btn.textContent;
-        copyText(text.trimEnd() + "\n").then(() => {
-          btn.classList.add("is-copied");
-          btn.textContent = "Copied";
-          window.setTimeout(() => {
-            btn.classList.remove("is-copied");
-            btn.textContent = original;
-          }, 1600);
-        });
+        copyText(text.trimEnd() + "\n").then(
+          () => {
+            flashStatus("Copied", "is-copied", 1600);
+          },
+          () => {
+            selectCodeElement(codeEl);
+            flashStatus("Copy failed", "is-copy-error", 2400);
+          }
+        );
       });
     });
   }
@@ -1611,6 +2190,20 @@
         toggle.focus();
       }
     });
+
+    if (typeof window.matchMedia === "function") {
+      const desktopMq = window.matchMedia("(min-width: 861px)");
+      const handleDesktop = (e) => {
+        if (e.matches && drawer.classList.contains("is-open")) {
+          setOpen(false);
+        }
+      };
+      if (typeof desktopMq.addEventListener === "function") {
+        desktopMq.addEventListener("change", handleDesktop);
+      } else if (typeof desktopMq.addListener === "function") {
+        desktopMq.addListener(handleDesktop);
+      }
+    }
   }
 
   // =========================================================================
@@ -1632,7 +2225,7 @@
   if (typeof window !== "undefined") {
     window.KerSite = {
       version: "1.2.0",
-      setLens: (l) => applyLens(normalizeLens(l) || "simple", true),
+      setLens: (l) => applyLens(normalizeLens(l) || "simple", true, true),
       setTheme: (t) => applyTheme(t, true),
       highlightKer,
       renderBenchChart: renderBenchDataset,

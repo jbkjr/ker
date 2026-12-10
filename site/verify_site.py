@@ -13,13 +13,16 @@ Checks:
      - All invocations bounded by KER_MEM_LIMIT_MB=1024 and 30s timeout.
   2. With `--emit-outputs`, writes verbatim compiler outputs, `ker audit`,
      and native `--stats` lines to `site/snippets/outputs.json`.
-  3. When `site/*.html` files exist:
+  3. When `site/*.html` files exist (unless `--skip-html` is passed):
      - Every `<pre data-snippet="NAME.ker"><code>...</code></pre>` is an exact
        contiguous slice (or full copy) of `site/snippets/NAME.ker`.
      - Every local `href` / `src` resolves to a real file and `#id` anchor.
-     - Zero `TODO` / `TBD` / `Lorem ipsum` placeholders.
-     - Every `data-bench` datum appears verbatim in `BENCHMARKS.md`.
-  4. When `site/assets/app.js` exists, verifies syntax with `node --check`.
+     - Zero `TODO` / `TBD` / `FIXME` / `Lorem ipsum` placeholders in decoded HTML
+       (exempting Ker's exact lowercase typed-hole token `?todo`).
+     - Every `data-bench` datum appears verbatim in `BENCHMARKS.md` AND matches
+       the element's normalized visible text.
+  4. When `site/assets/app.js` exists, verifies syntax with `node --check` AND
+     verifies every chart bar in `BENCH_CHARTS` against `BENCHMARKS.md`.
 """
 
 from __future__ import annotations
@@ -52,7 +55,8 @@ SANITIZER_MARKERS = (
     "UndefinedBehaviorSanitizer",
     "runtime error:",
 )
-PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD)\b|lorem\s+ipsum", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b|lorem\s+ipsum", re.IGNORECASE)
+FIRST_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 HAS_TESTS_RE = re.compile(r'^(?:test\s+"|test\s+laws\s+|itest\s+"|\s*law\s+)', re.M)
 HAS_MAIN_RE = re.compile(r"^fn\s+main\s*\(", re.M)
 TEST_RESULT_RE = re.compile(r"^result:\s+(\d+)\s+passed,\s+(\d+)\s+failed", re.M)
@@ -372,7 +376,8 @@ class BenchTagParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.items: list[tuple[str | None, str, int]] = []
+        # (attr_val, visible_text, line, is_void)
+        self.items: list[tuple[str | None, str, int, bool]] = []
         self._stack: list[tuple[str, str | None, int, list[str]]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -380,7 +385,7 @@ class BenchTagParser(HTMLParser):
         if "data-bench" in attr_map:
             line = self.getpos()[0]
             if tag in self.VOID_TAGS:
-                self.items.append((attr_map["data-bench"], "", line))
+                self.items.append((attr_map["data-bench"], "", line, True))
             else:
                 self._stack.append((tag, attr_map["data-bench"], line, []))
 
@@ -388,7 +393,7 @@ class BenchTagParser(HTMLParser):
         for idx in range(len(self._stack) - 1, -1, -1):
             if self._stack[idx][0] == tag:
                 _, attr_val, line, buf = self._stack.pop(idx)
-                self.items.append((attr_val, "".join(buf).strip(), line))
+                self.items.append((attr_val, "".join(buf).strip(), line, False))
                 break
 
     def handle_data(self, data: str) -> None:
@@ -405,6 +410,74 @@ def normalize_code_block(text: str) -> str:
     return text
 
 
+def _is_word_char(ch: str) -> bool:
+    return bool(ch) and (ch.isalnum() or ch == "_")
+
+
+def find_forbidden_placeholders(raw_html: str) -> list[tuple[int, str]]:
+    """Scan decoded HTML text for forbidden placeholders (`TODO`, `TBD`, `FIXME`,
+    `lorem ipsum`), cleanly exempting Ker's exact lowercase typed-hole token
+    `?todo` when preceded by start/non-word and followed by end/non-word.
+    """
+    decoded = html.unescape(raw_html)
+    hits: list[tuple[int, str]] = []
+    for m in PLACEHOLDER_RE.finditer(decoded):
+        token = m.group(0)
+        if token == "todo":
+            start = m.start()
+            end = m.end()
+            if start > 0 and decoded[start - 1] == "?":
+                before_q = decoded[start - 2] if start >= 2 else ""
+                after_t = decoded[end] if end < len(decoded) else ""
+                if not _is_word_char(before_q) and not _is_word_char(after_t):
+                    continue
+        line_no = decoded.count("\n", 0, m.start()) + 1
+        hits.append((line_no, token))
+    return hits
+
+
+def normalize_bench_text(text: str) -> str:
+    """Normalize visible text and `data-bench` values for comparison
+    (Markdown code/bold delimiters, whitespace, ×↔x, −↔-, –↔-, µ↔u).
+    """
+    s = text.replace("`", "").replace("**", "")
+    s = (
+        s.replace("\u00d7", "x")   # × -> x
+         .replace("\u2212", "-")   # − -> -
+         .replace("\u2013", "-")   # – -> -
+         .replace("\u00b5", "u")   # µ -> u
+         .replace("\u03bc", "u")   # μ -> u
+         .replace("\u00a0", " ")   # nbsp -> space
+    )
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def verify_html_bench_tags(raw_html: str, source_name: str, bench_text: str) -> list[str]:
+    errors: list[str] = []
+    bp = BenchTagParser()
+    bp.feed(raw_html)
+    bp.close()
+    for attr_val, text_val, line_no, is_void in bp.items:
+        attr_clean = (attr_val or "").strip()
+        vis_clean = text_val.strip()
+        needle = attr_clean or vis_clean
+        if not needle:
+            errors.append(f"{source_name}:{line_no}: empty data-bench tag")
+            continue
+        if needle not in bench_text:
+            errors.append(
+                f"{source_name}:{line_no}: data-bench `{needle}` not found verbatim in BENCHMARKS.md"
+            )
+        if attr_clean and not is_void:
+            norm_attr = normalize_bench_text(attr_clean)
+            norm_vis = normalize_bench_text(vis_clean)
+            if not norm_vis or (norm_attr != norm_vis and norm_attr not in norm_vis):
+                errors.append(
+                    f"{source_name}:{line_no}: data-bench `{attr_clean}` does not match visible text `{vis_clean}`"
+                )
+    return errors
+
+
 def verify_html_files(html_files: list[Path]) -> list[str]:
     errors: list[str] = []
     parsed: dict[Path, SiteHTMLParser] = {}
@@ -417,10 +490,9 @@ def verify_html_files(html_files: list[Path]) -> list[str]:
         p.close()
         parsed[html_path] = p
 
-        # Placeholder check
-        for m in PLACEHOLDER_RE.finditer(raw):
-            line_no = raw.count("\n", 0, m.start()) + 1
-            errors.append(f"{html_path.name}:{line_no}: forbidden placeholder `{m.group(0)}`")
+        # Placeholder check (decoded HTML, exempting exact lowercase `?todo`)
+        for line_no, token in find_forbidden_placeholders(raw):
+            errors.append(f"{html_path.name}:{line_no}: forbidden placeholder `{token}`")
 
         # Snippet exactness check
         for snippet_name, code_raw, line_no in p.snippets:
@@ -438,18 +510,8 @@ def verify_html_files(html_files: list[Path]) -> list[str]:
                     f"{html_path.name}:{line_no}: snippet `{snippet_name}` drifted from site/snippets/{snippet_name}"
                 )
 
-        # Benchmark data verification
-        bp = BenchTagParser()
-        bp.feed(raw)
-        bp.close()
-        for attr_val, text_val, line_no in bp.items:
-            needle = (attr_val or "").strip() or text_val.strip()
-            if not needle:
-                errors.append(f"{html_path.name}:{line_no}: empty data-bench tag")
-            elif needle not in bench_text:
-                errors.append(
-                    f"{html_path.name}:{line_no}: data-bench `{needle}` not found verbatim in BENCHMARKS.md"
-                )
+        # Benchmark data verification (verbatim in BENCHMARKS.md + visible text check)
+        errors.extend(verify_html_bench_tags(raw, html_path.name, bench_text))
 
     # Link & anchor check
     for html_path, p in parsed.items():
@@ -479,6 +541,95 @@ def verify_html_files(html_files: list[Path]) -> list[str]:
     return errors
 
 
+def verify_bench_datasets_obj(datasets: object, bench_text: str) -> list[str]:
+    """Verify every bar in `BENCH_CHARTS` (`window.KerSite.datasets`) against `BENCHMARKS.md`."""
+    errors: list[str] = []
+    if not isinstance(datasets, dict) or not datasets:
+        return ["BENCH_CHARTS in app.js is missing or empty"]
+
+    bar_count = 0
+    for cat_key, cat in datasets.items():
+        charts = cat.get("charts") if isinstance(cat, dict) else None
+        if not isinstance(charts, list) or not charts:
+            errors.append(f"BENCH_CHARTS.{cat_key}: missing or empty charts list")
+            continue
+        for c_idx, chart in enumerate(charts):
+            bars = chart.get("bars") if isinstance(chart, dict) else None
+            if not isinstance(bars, list) or not bars:
+                errors.append(f"BENCH_CHARTS.{cat_key}.charts[{c_idx}]: missing or empty bars")
+                continue
+            for b_idx, bar in enumerate(bars):
+                bar_count += 1
+                loc = f"BENCH_CHARTS.{cat_key}.charts[{c_idx}].bars[{b_idx}]"
+                if not isinstance(bar, dict):
+                    errors.append(f"{loc}: bar is not an object")
+                    continue
+                bench_ref = bar.get("benchRef")
+                extra_refs = bar.get("benchRefs")
+                if not isinstance(bench_ref, str) or not bench_ref.strip():
+                    errors.append(f"{loc} ({bar.get('label', '?')}): missing non-empty `benchRef`")
+                    continue
+                refs = [bench_ref]
+                if isinstance(extra_refs, list):
+                    refs.extend(r for r in extra_refs if isinstance(r, str) and r.strip())
+                for ref in refs:
+                    if ref not in bench_text:
+                        errors.append(
+                            f"{loc} ({bar.get('label', '?')}): benchRef `{ref}` not found verbatim in BENCHMARKS.md"
+                        )
+                val = bar.get("value")
+                disp = str(bar.get("display", ""))
+                if not isinstance(val, (int, float)):
+                    errors.append(f"{loc} ({bar.get('label', '?')}): numeric `value` missing")
+                    continue
+                ref_s = bench_ref.strip()
+                if ref_s.startswith("<"):
+                    m_ref = FIRST_NUM_RE.search(ref_s)
+                    if m_ref and not (0 < float(val) <= float(m_ref.group(0))):
+                        errors.append(
+                            f"{loc}: value {val} out of range for benchRef `{ref_s}`"
+                        )
+                    if "<" not in disp:
+                        errors.append(
+                            f"{loc}: display `{disp}` does not reflect `<` bound in benchRef `{ref_s}`"
+                        )
+                else:
+                    m_ref = FIRST_NUM_RE.search(ref_s)
+                    if m_ref:
+                        expected = float(m_ref.group(0))
+                        if abs(float(val) - expected) > 1e-6:
+                            errors.append(
+                                f"{loc} ({bar.get('label', '?')}): value {val} disagrees with benchRef `{ref_s}` ({expected})"
+                            )
+                        disp_nums = [float(x) for x in FIRST_NUM_RE.findall(disp)]
+                        if not any(abs(d - expected) <= 1e-6 for d in disp_nums):
+                            errors.append(
+                                f"{loc} ({bar.get('label', '?')}): display `{disp}` does not contain numeric value {expected} from benchRef `{ref_s}`"
+                            )
+    if bar_count == 0:
+        errors.append("BENCH_CHARTS contains zero bars")
+    return errors
+
+
+def load_bench_charts_from_js(app_js: Path, node: str) -> tuple[object | None, str | None]:
+    loader = (
+        "const fs=require('fs'), vm=require('vm');"
+        "const src=fs.readFileSync(process.argv[1],'utf8');"
+        "const window={};"
+        "const document={readyState:'loading',addEventListener(){}};"
+        "vm.runInNewContext(src,{window,document,console});"
+        "if(!window.KerSite||!window.KerSite.datasets){process.stderr.write('missing KerSite.datasets');process.exit(2);}"
+        "process.stdout.write(JSON.stringify(window.KerSite.datasets));"
+    )
+    code, out, err = run_bounded([node, "-e", loader, str(app_js)], 15.0, cwd=REPO_ROOT, env=dict(os.environ))
+    if code != 0:
+        return None, (err or out or f"node exited {code}").strip()
+    try:
+        return json.loads(out), None
+    except json.JSONDecodeError as exc:
+        return None, f"failed to parse BENCH_CHARTS JSON: {exc}"
+
+
 def verify_assets() -> list[str]:
     errors: list[str] = []
     if APP_JS.is_file():
@@ -487,18 +638,124 @@ def verify_assets() -> list[str]:
             code, out, err = run_bounded([node, "--check", str(APP_JS)], 15.0, cwd=REPO_ROOT, env=dict(os.environ))
             if code != 0:
                 errors.append(f"node --check {APP_JS.relative_to(REPO_ROOT)} failed:\n{(out + err).strip()}")
+            elif BENCHMARKS_MD.is_file():
+                bench_text = BENCHMARKS_MD.read_text(encoding="utf-8")
+                datasets, load_err = load_bench_charts_from_js(APP_JS, node)
+                if load_err:
+                    errors.append(f"failed to inspect BENCH_CHARTS in app.js: {load_err}")
+                else:
+                    errors.extend(verify_bench_datasets_obj(datasets, bench_text))
         else:
             errors.append("`node` not found on PATH; cannot run `node --check site/assets/app.js`")
     return errors
+
+
+def run_self_test() -> int:
+    """Self-test placeholder exemption (`?todo` vs `TODO`/`TBD`/`FIXME`),
+    `data-bench` visible-cell verification, and `BENCH_CHARTS` datum validation.
+    """
+    failures: list[str] = []
+
+    # 1. Placeholder checks
+    must_fail = [
+        ("TODO prose", "<p>TODO: fill this in</p>"),
+        ("lowercase bare todo", "<p>todo: fill this in</p>"),
+        ("TBD prose", "<p>Results are TBD.</p>"),
+        ("FIXME prose", "<p>FIXME later</p>"),
+        ("lorem ipsum", "<p>Lorem ipsum dolor sit amet</p>"),
+        ("HTML entity TODO", "<p>&#84;ODO: hidden</p>"),
+        ("uppercase ?TODO", "<code>?TODO</code>"),
+        ("word-attached foo?todo", "<code>foo?todo</code>"),
+    ]
+    for label, sample in must_fail:
+        hits = find_forbidden_placeholders(sample)
+        if not hits:
+            failures.append(f"placeholder self-test expected FAIL for {label}: {sample!r}")
+
+    must_pass = [
+        ("bare ?todo", "?todo"),
+        ("inline code ?todo", "<p>Use <code>?todo</code> as a typed hole.</p>"),
+        ("expr ?todo", "<pre><code>let x = ?todo</code></pre>"),
+        ("entity-encoded ?todo", "<p><code>?to&#100;o</code></p>"),
+        ("backtick ?todo", "Replace each `?todo` typed hole."),
+        ("unrelated word todos", "<p>Manage your todos cleanly.</p>"),
+    ]
+    for label, sample in must_pass:
+        hits = find_forbidden_placeholders(sample)
+        if hits:
+            failures.append(f"placeholder self-test expected PASS for {label}, got {hits}: {sample!r}")
+
+    # 2. data-bench visible cell verification
+    bench_sample = "| 4096 | F32 | 9.85 ms | 13.95 TF/s | 55.79x | `2026-12-10 05:03:25 UTC` | <1 ms | 2.000 ms |"
+    ok_html = (
+        '<div data-bench="13.95 TF/s">13.95 TF/s</div>'
+        '<span data-bench="55.79x">55.79\u00d7</span>'
+        '<td data-bench="`2026-12-10 05:03:25 UTC`"><code>2026-12-10 05:03:25 UTC</code></td>'
+    )
+    ok_errs = verify_html_bench_tags(ok_html, "self-test-ok.html", bench_sample)
+    if ok_errs:
+        failures.append(f"data-bench self-test expected PASS, got: {ok_errs}")
+
+    bad_vis_html = '<div data-bench="13.95 TF/s">99 TF/s</div>'
+    if not verify_html_bench_tags(bad_vis_html, "self-test-mismatch.html", bench_sample):
+        failures.append("data-bench self-test expected FAIL when visible text `99 TF/s` != data-bench `13.95 TF/s`")
+
+    bad_ref_html = '<div data-bench="999 TF/s">999 TF/s</div>'
+    if not verify_html_bench_tags(bad_ref_html, "self-test-missing.html", bench_sample):
+        failures.append("data-bench self-test expected FAIL when data-bench is absent from BENCHMARKS.md")
+
+    # 3. BENCH_CHARTS verification
+    good_ds = {
+        "gpu": {
+            "charts": [
+                {
+                    "bars": [
+                        {"label": "Metal", "value": 13.95, "display": "13.95 TF/s", "benchRef": "13.95 TF/s"},
+                        {"label": "Tail", "value": 2.0, "display": "2 ms (1 ms clock)", "benchRef": "2.000 ms"},
+                        {"label": "FBIP", "value": 0.5, "display": "<1 ms", "benchRef": "<1 ms"},
+                    ]
+                }
+            ]
+        }
+    }
+    good_ds_errs = verify_bench_datasets_obj(good_ds, bench_sample)
+    if good_ds_errs:
+        failures.append(f"BENCH_CHARTS self-test expected PASS, got: {good_ds_errs}")
+
+    bad_ds = {
+        "gpu": {
+            "charts": [
+                {
+                    "bars": [
+                        {"label": "Stale", "value": 99.0, "display": "99 TF/s", "benchRef": "13.95 TF/s"},
+                    ]
+                }
+            ]
+        }
+    }
+    if not verify_bench_datasets_obj(bad_ds, bench_sample):
+        failures.append("BENCH_CHARTS self-test expected FAIL when value/display disagree with benchRef")
+
+    if failures:
+        for f in failures:
+            print(f"FAIL  {f}", file=sys.stderr)
+        return 1
+    print("verify_site --self-test: PASSED (placeholders, ?todo exemption, data-bench visible cell, BENCH_CHARTS)")
+    return 0
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Verify Ker v1.2 website snippets, links, benchmarks, and assets.")
     ap.add_argument("--ker", default="target/debug/ker", help="Path to ker binary (default: target/debug/ker)")
     ap.add_argument("--emit-outputs", action="store_true", help="Write verified outputs to site/snippets/outputs.json")
+    ap.add_argument("--skip-html", action="store_true", help="Skip site/*.html verification checks")
+    ap.add_argument("--self-test", action="store_true", help="Run verifier self-tests and exit")
     ap.add_argument("--timeout", type=float, default=30.0, help="Per-command timeout in seconds (default: 30)")
     ap.add_argument("--jobs", type=int, default=4, help="Parallel snippet workers (default: 4)")
     args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
 
     ker_bin = resolve_ker_binary(args.ker)
     ker = KerRunner(ker_bin, timeout=args.timeout)
@@ -543,7 +800,9 @@ def main(argv: list[str]) -> int:
         print(f"\nWrote verified outputs to {OUTPUTS_JSON.relative_to(REPO_ROOT)}")
 
     html_files = sorted(SITE_DIR.glob("*.html"))
-    if html_files:
+    if args.skip_html:
+        print("INFO  Skipped HTML checks (--skip-html).")
+    elif html_files:
         html_errs = verify_html_files(html_files)
         if html_errs:
             for e in html_errs:
@@ -560,7 +819,7 @@ def main(argv: list[str]) -> int:
             print(f"FAIL  ASSET: {e}")
             all_errors.append(f"ASSET: {e}")
     elif APP_JS.is_file():
-        print("OK    node --check site/assets/app.js")
+        print("OK    node --check site/assets/app.js + BENCH_CHARTS verified against BENCHMARKS.md")
 
     print()
     if all_errors:

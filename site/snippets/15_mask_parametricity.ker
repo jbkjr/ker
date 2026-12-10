@@ -1,0 +1,30 @@
+// Effect parametricity via compiler-inserted `Mask[Ask]`:
+// a private handler cannot capture a callback's `Ask` hidden in `e`.
+
+effect Ask { ask() -> Int }
+
+/// Handles `Ask` privately with `7`. Because `f` is polymorphic in `e`, Ker inserts
+/// `Mask[Ask]` around `f()` while a direct `ask()` in the same scope still sees `7`.
+fn with_inner(f: () -> Int ! e) -> (Int, Int) ! e {
+  handle { (ask(), f()) } {
+    ask() => resume(7),
+  }
+}
+
+fn run_outer() -> (Int, Int) {
+  handle { with_inner(fn() { ask() }) } {
+    ask() => resume(1),
+  }
+}
+
+test "Mask[Ask] prevents inner handler from capturing callback's Ask" {
+  let (inner_direct, callback) = run_outer()
+  assert inner_direct == 7
+  assert callback == 1
+}
+
+fn main() ! Console {
+  let (inner_direct, callback) = run_outer()
+  println("direct ask() in with_inner = {inner_direct}")
+  println("callback f() via Mask[Ask] = {callback}")
+}
