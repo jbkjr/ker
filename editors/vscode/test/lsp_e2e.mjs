@@ -11,7 +11,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { createClient, frameReader } = require("../extension.js");
+const { createClient, frameReader, resolveExecutable } = require("../extension.js");
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const KER = process.env.KER_BIN || path.join(repo, "target/debug/ker");
 process.env.KER_MEM_LIMIT_MB ||= "1024";
@@ -55,15 +55,23 @@ const event = () => {
   on.fire = (e) => ls.forEach((l) => l(e));
   return on;
 };
-const disposable = { dispose() {} };
 
-function fakeVscode(root) {
+function fakeVscode(root, serverPath = KER) {
   const providers = {};
+  // Live (registered, not yet disposed) registrations per provider kind.
+  const active = {};
   const published = new Map();
   const sets = new Map();
   const reg = (name) => (_selector, provider, ...rest) => {
     providers[name] = { provider, rest };
-    return disposable;
+    active[name] = (active[name] || 0) + 1;
+    let live = true;
+    return {
+      dispose: () => {
+        if (live) active[name] -= 1;
+        live = false;
+      },
+    };
   };
   const workspace = {
     workspaceFolders: [{ uri: Uri.file(root), name: "ws" }],
@@ -72,7 +80,7 @@ function fakeVscode(root) {
     settings: { "inlayHints.enable": true, formatOnSave: false },
     getConfiguration: () => ({
       get: (k, d) => (k in workspace.settings ? workspace.settings[k] : d),
-      inspect: (k) => (k === "server.path" ? { globalValue: KER, workspaceValue: "/tmp/evil-ker", defaultValue: "ker" } : undefined),
+      inspect: (k) => (k === "server.path" ? { globalValue: serverPath, workspaceValue: "/tmp/evil-ker", defaultValue: "ker" } : undefined),
     }),
     onDidOpenTextDocument: event(),
     onDidChangeTextDocument: event(),
@@ -85,6 +93,7 @@ function fakeVscode(root) {
   const errors = [];
   return {
     providers,
+    active,
     published,
     sets,
     logs,
@@ -396,9 +405,15 @@ test("extension.js drives ker lsp through the whole v1.2 lifecycle", async (t) =
   });
 
   await t.test("quick fixes: ?hole fills and RepairEdits", async () => {
+    // Several fills: offered, none preferred (auto fix must not guess).
     const [hole] = await open("app/hole.ker", "fn f(x: Int) -> Int { ?answer }\n");
     const fills = await provider("codeActions").provideCodeActions(hole, new Range(pos(0, 0), hole.end), { diagnostics: [] });
-    assert.ok(fills.some((a) => a.title.startsWith("Fill ?answer") && a.isPreferred), fills.map((a) => a.title).join(" | "));
+    const answers = fills.filter((a) => a.title.startsWith("Fill ?answer"));
+    assert.ok(answers.length > 1 && answers.every((a) => !a.isPreferred), fills.map((a) => `${a.title} ${a.isPreferred}`).join(" | "));
+    // The unique fill of a complete search is preferred.
+    const [one] = await open("app/one.ker", "struct H { g: (Int) -> Int }\n\nfn f(h: H) -> H { ?answer }\n");
+    const only = (await provider("codeActions").provideCodeActions(one, new Range(pos(0, 0), one.end), { diagnostics: [] })).filter((a) => a.title.startsWith("Fill ?answer"));
+    assert.deepEqual(only.map((a) => [a.title, a.isPreferred]), [["Fill ?answer with `h` : H", true]]);
     const [fix, fixCodes] = await open("app/fix.ker", "fn half(n: Int) -> Float { n }\n");
     assert.deepEqual(fixCodes, ["E_TYPE_MISMATCH"]);
     const acts = await provider("codeActions").provideCodeActions(fix, new Range(pos(0, 0), fix.end), { diagnostics: [] });
@@ -473,6 +488,8 @@ test("extension.js drives ker lsp through the whole v1.2 lifecycle", async (t) =
     await waitFor(() => client.ready && client.process !== first && client.restarts === 1, "a restart");
     const h = await provider("hover").provideHover(main, pos(2, 4));
     assert.match(h.contents.value, /fn twice/);
+    // Re-registered for the new server, never stacked.
+    assert.ok(Object.values(vscode.active).every((n) => n === 1), JSON.stringify(vscode.active));
   });
 
   await t.test("shutdown and exit 0", async () => {
@@ -511,4 +528,69 @@ test("oversized frames are refused without being drained", async () => {
   assert.notEqual(code, 0);
   assert.match(out, /-32700/);
   assert.match(out, /too large/);
+});
+
+// A7: a server that dies before answering `initialize` is restarted once,
+// and the client ends up serving through exactly one set of providers.
+test("a crash before initialize recovers with one set of providers", async (t) => {
+  const root = workspaceDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const vscode = fakeVscode(root);
+  const spawned = [];
+  const client = createClient(vscode, (cmd, args, opts) => {
+    spawned.push(cmd);
+    // The first server exits at once, before reading its `initialize`.
+    return spawned.length === 1 ? spawn(process.execPath, ["-e", "process.exit(3)"], opts) : spawn(cmd, args, opts);
+  });
+  t.after(() => client.stop());
+  const init = await client.start();
+  assert.equal(init.serverInfo.name, "kerd");
+  assert.equal(client.restarts, 1);
+  assert.deepEqual(spawned, [KER, KER]);
+  const kinds = ["hover", "definition", "references", "completion", "formatting", "symbols", "codeActions", "semanticTokens", "inlayHints", "signatureHelp"];
+  assert.deepEqual(Object.keys(vscode.active).sort(), [...kinds].sort());
+  assert.ok(Object.values(vscode.active).every((n) => n === 1), JSON.stringify(vscode.active));
+  const main = new Doc(path.join(root, "app/main.ker"), MAIN);
+  vscode.workspace.textDocuments.push(main);
+  vscode.workspace.onDidOpenTextDocument.fire(main);
+  const h = await vscode.providers.hover.provider.provideHover(main, pos(2, 4));
+  assert.match(h.contents.value, /fn twice/);
+  // A manual restart re-registers in place too.
+  await client.restart();
+  assert.ok(Object.values(vscode.active).every((n) => n === 1), JSON.stringify(vscode.active));
+  assert.deepEqual(vscode.errors, []);
+});
+
+// F13: the server starts in the workspace folder, so a bare `ker` is found on
+// the absolute PATH entries only, never as a `ker` planted in the workspace.
+test("a bare server name resolves to an absolute path outside the workspace", async (t) => {
+  const root = workspaceDir();
+  const bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ker-vscode-bin-")));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(bin, { recursive: true, force: true });
+  });
+  const planted = path.join(root, "planted-ran");
+  fs.writeFileSync(path.join(root, "ker"), `#!/bin/sh\necho planted > "${planted}"\nexit 1\n`, { mode: 0o755 });
+  fs.symlinkSync(KER, path.join(bin, "ker"));
+  const env = { PATH: [".", "", "relative/bin", bin].join(path.delimiter) };
+  assert.equal(resolveExecutable("ker", env, "linux"), path.join(bin, "ker"));
+  assert.equal(resolveExecutable(KER, env, "linux"), KER);
+  assert.throws(() => resolveExecutable("./ker", env, "linux"), /absolute path or a bare command name/);
+  assert.throws(() => resolveExecutable("ker", { PATH: ["."].join(path.delimiter) }, "linux"), /not found on PATH/);
+  // Through the client, with the default setting (`ker`).
+  const saved = process.env.PATH;
+  process.env.PATH = env.PATH;
+  t.after(() => (process.env.PATH = saved));
+  const vscode = fakeVscode(root, null);
+  const spawned = [];
+  const client = createClient(vscode, (cmd, args, opts) => {
+    spawned.push({ cmd, cwd: opts.cwd });
+    return spawn(cmd, args, opts);
+  });
+  t.after(() => client.stop());
+  await client.start();
+  assert.deepEqual(spawned, [{ cmd: path.join(bin, "ker"), cwd: root }]);
+  assert.equal(client.restarts, 0);
+  assert.ok(!fs.existsSync(planted), "the workspace's own `ker` never runs");
 });

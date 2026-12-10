@@ -102,6 +102,12 @@ struct KtCtx {
     void *ffi_table;
     void (*ffi_release_fn)(KtCtx *, KtHeader *);
     void (*ffi_free_fn)(KtCtx *);
+    /* v1.2 Wave 6A (appended): the dynamic `ker.caps` scope
+     * (src/pkg/scope.rs), the restricted packages whose code is active on
+     * this context's stack, \1-separated in the order they joined
+     * (kt_caps_dyn_*). malloc-owned outside the KtSlab; NULL when empty. A
+     * child context (isolate, pool worker) starts with a copy. */
+    char *caps_dyn; size_t caps_dyn_len;
 };
 /* borrows (v0.6: atomic, same size and offset): outstanding read borrows,
  * e.g. a parallel map's workers. A borrowed storage is never updated in
@@ -868,6 +874,20 @@ KtStorage *kt_caps_check_env(KtCtx *ctx, const KtStorage *spec, const KtStorage 
 /* The v1.2 spawn scope: the next kt_host_process_spawn on this thread
  * gives its child only the variables every package of `spec` grants. */
 void kt_caps_check_spawn(KtCtx *ctx, const KtStorage *spec);
+/* v1.2 Wave 6A (DB-1) dynamic scope (src/pkg/scope.rs; the evaluator's
+ * CapsScope ops and caps_dyn_* in src/host.rs compute the same strings).
+ * kt_caps_dyn_enter adds the \1-separated packages `pkgs` to the context's
+ * active set and returns the previous set (owned); kt_caps_dyn_leave
+ * restores a set enter returned. kt_caps_dyn_path probes `path` (mode
+ * "read", "write", "connect to" or "listen on") once per active package
+ * that `table` ("pkg\1items" entries joined by \3) restricts, returning
+ * the checked path or a denial marker (owned); kt_caps_dyn_view returns
+ * "\3pkg\1items" for each such package (owned), appended to a site's
+ * static chain spec. */
+KtStorage *kt_caps_dyn_enter(KtCtx *ctx, const KtStorage *pkgs);
+void kt_caps_dyn_leave(KtCtx *ctx, const KtStorage *prev);
+KtStorage *kt_caps_dyn_path(KtCtx *ctx, const KtStorage *table, const KtStorage *mode, const KtStorage *path);
+KtStorage *kt_caps_dyn_view(KtCtx *ctx, const KtStorage *table);
 /* The v1.2 `net_dial` scope check (rt_net.c; caps_scope_dial in
  * src/host.rs): `host` when every package of `spec` grants it (before any
  * DNS query), else a denial marker; keeps the chain for the next

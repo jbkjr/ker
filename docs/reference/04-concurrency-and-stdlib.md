@@ -168,7 +168,7 @@ Each operation returns `Result[_, IoError]`, except `port` and the two closes. F
 | `E_NET_CLOSED` | the handle is already closed |
 | `E_NET_RESOLVE` | `net::dial`: the name does not resolve |
 
-**`net::dial` (v1.2)** resolves a DNS name once and connects to an address it approved, so a check and the connection can never see different answers. The host is an IP literal or a lowercase LDH name (labels of 1 to 63 bytes of `[a-z0-9-]`, not starting or ending with `-`, at most 253 bytes, and a last label that is not all digits, so `0x7f.1` and `2130706433` are refused rather than read as numbers by a resolver). For a dependency, its `net_hosts` (and those of every package on its call chain) are checked before any DNS query. Every resolved address is then classified, looking through IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) forms. With `public_only = true`, an address in `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`, `::`, `::1`, `fc00::/7`, `fe80::/10` or `ff00::/8` refuses the whole dial with `E_NET_DENIED` and nothing is connected. For a restricted dependency with `public_only = false`, a non-public address must also be listed literally in `net_hosts`. `read_bytes` and `write_bytes` carry arbitrary binary data (NULs included) as `Bytes`.
+**`net::dial` (v1.2)** resolves a DNS name once and connects to an address it approved, so a check and the connection can never see different answers. The host is an IP literal or a lowercase LDH name (labels of 1 to 63 bytes of `[a-z0-9-]`, not starting or ending with `-`, at most 253 bytes, and a last label that is not all digits, so `0x7f.1` and `2130706433` are refused rather than read as numbers by a resolver). For a dependency, its `net_hosts` (and those of every package on its call chain, static and dynamic: Chapter 3, section 1.3) are checked before any DNS query. Every resolved address is then classified, looking through IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) forms. With `public_only = true`, an address in `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `224/4`, `240/4`, `::`, `::1`, `fc00::/7`, `fe80::/10` or `ff00::/8` refuses the whole dial with `E_NET_DENIED` and nothing is connected. For a restricted dependency with `public_only = false`, a non-public address must also be listed literally in `net_hosts`. `read_bytes` and `write_bytes` carry arbitrary binary data (NULs included) as `Bytes`.
 
 Because `Net` is an effect, code that talks to the network can be tested against a handler, with no sockets at all. A handler covers every operation of `Net`, including the v1.2 `net_dial`, `net_read_bytes` and `net_write_bytes`:
 
@@ -214,7 +214,7 @@ test "ask writes the message and returns the reply" {
 }
 ```
 
-**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched textually and case-insensitively (so an IPv6 host in a call must use the same spelling as its grant, e.g. `::1` or `[::1]`). Access is denied by default: a granted dependency with no `net_hosts` reaches no host. The check runs before any socket is created, on both backends:
+**Capabilities.** The root package may use `Net` freely. A dependency may use it only when the root's `ker.caps` grants `Net` and lists the hosts it may reach in `net_hosts`. A pattern is an exact host or `*.suffix`, matched textually and case-insensitively (so an IPv6 host in a call must use the same spelling as its grant, e.g. `::1` or `[::1]`). Access is denied by default: a granted dependency with no `net_hosts` reaches no host. A connection made on a dependency's behalf, directly or by a more trusted package running its callback, must be allowed by the `net_hosts` of every restricted package on the chain (Chapter 3, section 1.3). The check runs before any socket is created, on both backends:
 
 ```toml
 [grant.netlib]
@@ -294,7 +294,7 @@ On the native backend, `process::run` mirrors the evaluator in each of these:
 
 ### 1.7 HTTP and HTTPS: the `ker_http` package (v1.2)
 
-HTTP is not in the standard library. The companion package `packages/ker-http` (`ker_http`) provides an HTTP/1.1 client and a one-connection server written in Ker, with HTTPS through a small OpenSSL 3 shim in its `[native]` sources. The shim works only on in-memory buffers: every socket, DNS lookup and `net_hosts` check goes through `net::dial`, so the SSRF rules of section 1.5 and the grants of every package on the call chain apply to each request and each redirect hop. A client adds it as a path dependency in `ker.toml`:
+HTTP is not in the standard library. The companion package `packages/ker-http` (`ker_http`) provides an HTTP/1.1 client and a one-connection server written in Ker, with HTTPS through a small OpenSSL 3 shim in its `[native]` sources. The shim works only on in-memory buffers: every socket, DNS lookup and `net_hosts` check goes through `net::dial`, so the SSRF rules of section 1.5 and the grants of every package on the call chain (including the packages whose closures a request runs under, Chapter 3, section 1.3) apply to each request and each redirect hop. A client adds it as a path dependency in `ker.toml`:
 
 ```toml
 [dependencies]

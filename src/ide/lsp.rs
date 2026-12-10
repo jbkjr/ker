@@ -750,12 +750,16 @@ impl LspServer {
         };
         let mut actions = Vec::new();
         for h in self.db.holes_in(uri, lo, hi) {
+            // Preferred (applied by "auto fix") only when it is the one
+            // candidate of a search that finished: the best-ranked of several,
+            // or the only one found before the budget ran out, is a guess.
+            let unique = h.candidates.len() == 1 && !h.truncated;
             for cand in &h.candidates {
                 actions.push(
                     Json::obj()
                         .with("title", format!("Fill ?{} with `{}` : {}", h.name, cand.expr, cand.ty))
                         .with("kind", "quickfix")
-                        .with("isPreferred", cand.rank == 1)
+                        .with("isPreferred", unique)
                         .with("edit", edit(h.span, &cand.expr)),
                 );
             }

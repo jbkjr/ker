@@ -331,6 +331,31 @@ fn inlay_hints_signature_help_references_hover_completion() {
     assert_eq!((local.get("kind").and_then(Json::as_i64), s(local, "detail")), (Some(6), "String"));
 }
 
+/// A9: parameter ranges are the byte spans recorded as the label is built,
+/// converted to UTF-16, so a default holding a comma and an astral
+/// character neither splits a parameter nor shifts the ones after it.
+#[test]
+fn signature_help_parameter_ranges_are_utf16_spans_of_each_parameter() {
+    let t = Temp::new("sigutf16");
+    let main = "fn tag(label: String = \"a,🚀\", n: Int = 1, z: Int = 2) -> Int { n + z }\n\nfn main() -> Int { tag(\"b\", 3, 4) }\n";
+    let mu = t.uri("main.ker");
+    t.file("main.ker", main);
+    let mut srv = server(Some(&t.0));
+    srv.handle(open(&mu, 1, main));
+    let help = request(&mut srv, 2, "textDocument/signatureHelp", at(&mu, 2, 28));
+    let sig = &arr(help.get("signatures").unwrap())[0];
+    let label: Vec<u16> = s(sig, "label").encode_utf16().collect();
+    let params: Vec<String> = arr(sig.get("parameters").unwrap())
+        .iter()
+        .map(|p| {
+            let r: Vec<usize> = arr(p.get("label").unwrap()).iter().map(|x| x.as_i64().unwrap() as usize).collect();
+            String::from_utf16(&label[r[0]..r[1]]).unwrap()
+        })
+        .collect();
+    assert_eq!(params, ["label: String = \"a,🚀\"", "n: Int = 1", "z: Int = 2"], "{help:?}");
+    assert_eq!(help.get("activeParameter").and_then(Json::as_i64), Some(1), "{help:?}");
+}
+
 // ---------------------------------------------------------------------------
 // 2. RepairEdit code actions
 // ---------------------------------------------------------------------------
@@ -415,12 +440,22 @@ fn repair_edits_are_code_actions_labelled_by_applicability() {
     let w = acts.iter().find(|a| s(a, "title") == "add the bound `Show[a]` [widens API]").unwrap_or_else(|| panic!("{acts:?}"));
     assert_eq!(w.get("isPreferred").and_then(Json::as_bool), Some(false));
 
-    // Holes keep their ranked fills alongside.
+    // Holes keep their ranked fills alongside. F13: with several
+    // candidates none is preferred (an editor's auto fix applies a
+    // preferred action unasked); only the unique candidate of a complete
+    // search is.
     let uri = "file:///v12/hole.ker";
     let text = "fn f(x: Int) -> Int { ?answer }\n";
     srv.handle(open(uri, 1, text));
     let acts = actions(&mut srv, 7, uri, text);
-    assert!(acts.iter().any(|a| s(a, "title").starts_with("Fill ?answer") && a.get("isPreferred").and_then(Json::as_bool) == Some(true)), "{acts:?}");
+    let fills: Vec<&Json> = acts.iter().filter(|a| s(a, "title").starts_with("Fill ?answer")).collect();
+    assert!(fills.len() > 1 && fills.iter().all(|a| a.get("isPreferred").and_then(Json::as_bool) == Some(false)), "{acts:?}");
+    let uri = "file:///v12/one.ker";
+    let text = "struct H { g: (Int) -> Int }\n\nfn f(h: H) -> H { ?answer }\n";
+    srv.handle(open(uri, 1, text));
+    let acts = actions(&mut srv, 8, uri, text);
+    let fills: Vec<(&str, Option<bool>)> = acts.iter().filter(|a| s(a, "title").starts_with("Fill ?answer")).map(|a| (s(a, "title"), a.get("isPreferred").and_then(Json::as_bool))).collect();
+    assert_eq!(fills, [("Fill ?answer with `h` : H", Some(true))], "{acts:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +684,68 @@ fn documents_outside_authorized_roots_are_overlay_only() {
     assert_eq!(codes(&mut grows, "ws/p/loose/main.ker", loose), Vec::<String>::new());
 }
 
+/// DB-4: a confined disk read is re-resolved from a descriptor on the
+/// authorized root with every symlink refused, so a file (or directory)
+/// swapped for a link out of the workspace between the confinement check
+/// and the read is never followed.
+#[test]
+fn confined_disk_reads_survive_a_live_symlink_swap() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let t = Temp::new("toctou");
+    let inside = "pub fn inside() -> Int { 1 }\n";
+    t.file("ws/m.ker", inside);
+    t.file("ws/d/m.ker", inside);
+    t.file("ws/real.ker", inside);
+    t.file("outside/m.ker", "SECRET\n");
+    let (ws, out) = (t.0.join("ws"), t.0.join("outside"));
+    std::os::unix::fs::symlink(ws.join("real.ker"), ws.join("alias.ker")).unwrap();
+    std::os::unix::fs::symlink(out.join("m.ker"), ws.join("evil.ker")).unwrap();
+    let mut db = ker::ide::kerd::KerdDb::new();
+    db.set_confine(ker::ide::kerd::Confine::roots(&[ws.clone()]));
+    // A link that stays inside the root still reads; one out of it never does.
+    assert_eq!(db.disk_text(&t.uri("ws/alias.ker")).as_deref(), Some(inside));
+    assert_eq!(db.disk_text(&t.uri("ws/evil.ker")), None);
+    assert_eq!(db.disk_text(&t.uri("ws/d/m.ker")).as_deref(), Some(inside));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, ws, out) = (stop.clone(), ws.clone(), out.clone());
+        std::thread::spawn(move || {
+            let mut swaps = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                // The file: atomically a regular file, then a link out.
+                std::fs::write(ws.join("m.reg"), inside).unwrap();
+                std::fs::rename(ws.join("m.reg"), ws.join("m.ker")).unwrap();
+                std::os::unix::fs::symlink(out.join("m.ker"), ws.join("m.lnk")).unwrap();
+                std::fs::rename(ws.join("m.lnk"), ws.join("m.ker")).unwrap();
+                // The directory: briefly a link to the outside directory.
+                std::fs::rename(ws.join("d"), ws.join("d.real")).unwrap();
+                std::os::unix::fs::symlink(&out, ws.join("d")).unwrap();
+                std::fs::remove_file(ws.join("d")).unwrap();
+                std::fs::rename(ws.join("d.real"), ws.join("d")).unwrap();
+                swaps += 1;
+            }
+            swaps
+        })
+    };
+    let (file, dir) = (t.uri("ws/m.ker"), t.uri("ws/d/m.ker"));
+    let mut read = 0u64;
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    while Instant::now() < deadline {
+        for uri in [&file, &dir] {
+            if let Some(text) = db.disk_text(uri) {
+                assert_eq!(text, inside, "{uri}: read through a symlink swapped in after the check");
+                read += 1;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let swaps = swapper.join().unwrap();
+    assert!(swaps > 100 && read > 100, "the race never ran: {swaps} swaps, {read} reads");
+}
+
 #[test]
 fn lsp_never_starts_child_processes() {
     use std::os::unix::fs::PermissionsExt;
@@ -823,14 +920,16 @@ fn editor_manifests_and_grammars_match_the_lexer() {
     assert_eq!(s(trust, "supported"), "limited");
     assert!(arr(trust.get("restrictedConfigurations").unwrap()).iter().any(|x| x.as_str() == Some("ker.server.path")));
     let ext = read("editors/vscode/extension.js");
-    // The server starts from an argument vector: no shell, no exec family.
-    assert!(ext.contains("spawnFn(serverPath(), [\"lsp\"], { shell: false"), "argv-only spawn");
+    // The server starts from an argument vector (no shell, no exec family),
+    // at an absolute path: a bare name is resolved on absolute PATH entries
+    // first (F13), never left to the OS in the workspace directory.
+    assert!(ext.contains("const cmd = resolveExecutable(serverPath());") && ext.contains("spawnFn(cmd, [\"lsp\"], { shell: false"), "argv-only spawn of a resolved path");
     for banned in ["shell: true", "childProcess.exec", "execSync", "execFile", "fork(", "eval(", "new Function"] {
         assert!(!ext.contains(banned), "extension.js uses {banned}");
     }
     assert!(ext.contains("createClient(vscode, spawnFn") && ext.contains("module.exports = { activate, deactivate, createClient"));
     let requires: Vec<&str> = ext.match_indices("require(\"").map(|(i, _)| ext[i + 9..].split('"').next().unwrap()).collect();
-    assert_eq!(requires, ["child_process", "url", "vscode"], "only Node built-ins and the host API");
+    assert_eq!(requires, ["child_process", "fs", "path", "url", "vscode"], "only Node built-ins and the host API");
     let lc = Json::parse(&read("editors/vscode/language-configuration.json")).unwrap();
     assert_eq!(s(lc.get("comments").unwrap(), "lineComment"), "//");
     let pairs: Vec<String> = arr(lc.get("brackets").unwrap()).iter().map(|b| arr(b).iter().filter_map(Json::as_str).collect()).collect();

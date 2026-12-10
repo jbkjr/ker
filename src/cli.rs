@@ -1421,7 +1421,9 @@ fn shared_exports(c: &Checked, p: &Program) -> Result<Program, Vec<String>> {
                 // Divergence and host effects (Console, FS, Clock, Rand, ...)
                 // run on the runtime's own handlers; any other effect would
                 // reach an export boundary with nothing to handle it.
-                let host = l == "Diverge" || p.effects.iter().any(|e| e.name == l && e.host);
+                // The hidden `Foreign~unsync` (Wave 6A F2) is a typing
+                // marker with no runtime presence.
+                let host = l == "Diverge" || l == crate::types::FOREIGN_UNSYNC || p.effects.iter().any(|e| e.name == l && e.host);
                 // v1.2: `Args` and `Env` read the *executable's* arguments
                 // and environment, which a library loaded into another
                 // process does not own.

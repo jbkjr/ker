@@ -1010,6 +1010,162 @@ fn thread_safe_certificate_admits_par_map() {
 }
 
 // ---------------------------------------------------------------------------
+// Wave 6A: audit fixes (A1, F2, F3, F4, F10)
+
+/// A1: one `out` buffer per extern, so the length the C side writes back
+/// always belongs to the one `Bytes` it filled.
+#[test]
+fn extern_rejects_a_second_out_parameter() {
+    let t = Temp::new("twoout");
+    let h = "#include <stddef.h>\n#include <stdint.h>\nvoid cm_pair(uint8_t *a, size_t acap, size_t *alen, uint8_t *b, size_t bcap, size_t *blen);\n";
+    let c = "#include \"x.h\"\nvoid cm_pair(uint8_t *a, size_t acap, size_t *alen, uint8_t *b, size_t bcap, size_t *blen) {\n    (void)a; (void)acap; (void)b; (void)bcap;\n    *alen = 0;\n    *blen = 0;\n}\n";
+    write_native_pkg(&t, "pair", "pub extern \"C\" {\n  fn cm_pair(out a: Bytes, out b: Bytes) ! Foreign\n}\n", h, c);
+    ker(&t.path("pair"), &["check", "."]).fails(1, "E_EXTERN_TYPE").mentions("at most one `out` parameter").mentions("`out b`");
+}
+
+/// The single-threaded uses of a wrapper `trust.ker` certifies pure but not
+/// `thread_safe` (F2): none of them changes.
+const UNSYNC_SINGLE_THREADED: &str = r#"use c_math
+
+total fn halve_total(x: Float) -> Float {
+  c_math::fast_half(x)
+}
+
+pub fn halve_pub(x: Float) -> Float {
+  halve_total(x)
+}
+
+fn twice(f: (Float) -> Float ! e, x: Float) -> Float ! e {
+  f(f(x))
+}
+
+fn main() -> () ! {Console, Diverge} {
+  let ys = map([3.0, 5.0], c_math::fast_half)
+  let zs = map([7.0], fn(x) { c_math::fast_half(x) + 0.5 })
+  println("{halve_total(9.0)} {halve_pub(5.0)} {twice(c_math::fast_half, 18.0)} {ys} {zs}")
+}
+
+test "single-threaded" {
+  assert(c_math::fast_half(9.0) == 4.5)
+  assert(halve_total(5.0) == 2.5)
+}
+"#;
+
+/// F2: thread safety is type-directed. A `trusted pure` wrapper without
+/// `thread_safe = true` carries a hidden marker in its type, so no route to
+/// a thread (a direct argument, method syntax, an alias of `par_map`, a
+/// named function, a parameter, a record field, a closure, an isolate)
+/// accepts it; with `thread_safe = true` every route runs.
+#[test]
+fn non_thread_safe_wrappers_reach_no_thread_by_any_route() {
+    let t = Temp::new("unsync");
+    write_c_math(&t, CM_CERTIFIED);
+    let mut certs = certify_c_math(&t);
+    write_app(&t, "app", &["c_math"], UNSYNC_SINGLE_THREADED);
+    grant(&t, "app", &[("c_math", FFI)]);
+    assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "4.5 2.5 4.5 [1.5, 2.5] [4.0]\n");
+    ker(&t.path("app"), &["test", "."]).ok().mentions("1 passed");
+
+    let routes: &[(&str, &str, &str)] = &[
+        ("direct", "par_map(xs, c_math::fast_half)", "[1.5, 2.5, 4.5]"),
+        ("method", "xs.par_map(c_math::fast_half)", "[1.5, 2.5, 4.5]"),
+        ("alias", "{\n    let pm = par_map\n    pm(xs, c_math::fast_half)\n  }", "[1.5, 2.5, 4.5]"),
+        ("named", "par_map(xs, halve)", "[1.5, 2.5, 4.5]"),
+        ("param", "apply(xs, c_math::fast_half)", "[1.5, 2.5, 4.5]"),
+        ("field", "{\n    let f = c_math::fast_half\n    par_map(xs, { f: f }.f)\n  }", "[1.5, 2.5, 4.5]"),
+        ("closure", "par_map(xs, fn(x) { halve(x) })", "[1.5, 2.5, 4.5]"),
+        ("isolate", "match isolate::run(fn() { c_math::fast_half(9.0) }) {\n    Ok(v) => [v],\n    Err(_) => [],\n  }", "[4.5]"),
+        ("isolate var", "{\n    let g = fn() { halve(9.0) }\n    match isolate::run(g) {\n      Ok(v) => [v],\n      Err(_) => [],\n    }\n  }", "[4.5]"),
+    ];
+    let program = |body: &str| {
+        format!(
+            "use c_math\n\nfn halve(x: Float) -> Float {{\n  c_math::fast_half(x)\n}}\n\nfn apply(xs: Array[Float], f) -> Array[Float] {{\n  par_map(xs, f)\n}}\n\nfn main() -> () ! {{Console, Diverge}} {{\n  let xs = [3.0, 5.0, 9.0]\n  let ys = {body}\n  println(\"{{ys}}\")\n}}\n"
+        )
+    };
+    for (route, body, _) in routes {
+        t.write("app/src/main.ker", &program(body));
+        let r = ker(&t.path("app"), &["check", "."]);
+        assert!(r.code == 1 && r.has_code("E_FOREIGN_NOT_THREAD_SAFE"), "route `{route}` must be refused:\n{}", r.dump());
+    }
+
+    // Certified `thread_safe = true`, every route checks and runs.
+    certs[1].thread_safe = true;
+    t.write("c_math/trust.ker", &trust_text(&certs));
+    grant(&t, "app", &[("c_math", FFI)]);
+    for (route, body, want) in routes {
+        t.write("app/src/main.ker", &program(body));
+        let r = ker(&t.path("app"), &["run", "."]);
+        assert!(r.code == 0 && r.out == format!("{want}\n"), "route `{route}` must run:\n{}", r.dump());
+    }
+}
+
+/// F3: a certificate covers the wrapper's one call of its extern, never a
+/// callback it takes (whose `Foreign` would be laundered) or the extern
+/// handed out as a value.
+#[test]
+fn certificates_never_absorb_callbacks() {
+    let t = Temp::new("launder");
+    write_app(&t, "app", &["c_math"], "use c_math\n\nfn main() {}\n");
+    let launder = "\npub total fn launder(f: () -> Int ! Foreign, x: Int) -> Int {\n  cm_add(f(), x)\n}\n";
+    write_c_math(&t, launder);
+    let record = |w: &'static str| vec![Cert { wrapper: w, symbol: "cm_add", thread_safe: true, native: native_digest_of(&t, "app", "c_math"), source: UNREVIEWED.into() }];
+    // The callback's `Foreign` is not absorbed by the wrapper's review ...
+    let r = ker(&t.path("c_math"), &["check", "."]);
+    assert!(r.code == 1 && r.has_code("E_UNHANDLED_EFFECT"), "an uncertified wrapper must not absorb its callback's Foreign:\n{}", r.dump());
+    t.write("c_math/trust.ker", &trust_text(&record("launder")));
+    ker(&t.path("c_math"), &["check", "."]).fails(1, "E_TRUST_FOREIGN").mentions("cannot certify `launder`: it takes or returns a function");
+    // ... and the extern itself never escapes as a value.
+    write_c_math(&t, "\npub total fn leak() -> (Int, Int) -> Int {\n  cm_add\n}\n");
+    t.write("c_math/trust.ker", &trust_text(&record("leak")));
+    ker(&t.path("c_math"), &["check", "."]).fails(1, "E_TRUST_FOREIGN").mentions("cannot certify `leak`");
+}
+
+/// F4: certifying a wrapper drops `Diverge` only for the wrapper's own call;
+/// the raw extern may still diverge for every other caller.
+#[test]
+fn certified_externs_keep_diverge_outside_their_wrapper() {
+    let t = Temp::new("spin");
+    let h = "#include <stdint.h>\nint64_t cm_spin(int64_t n);\n";
+    let c = "#include \"x.h\"\nint64_t cm_spin(int64_t n) {\n    volatile int64_t i = 0;\n    while (i != n) i++;\n    return i;\n}\n";
+    let lib = "pub extern \"C\" {\n  fn cm_spin(n: Int) -> Int ! Foreign\n}\n\npub total fn spin_to(n: Int) -> Int {\n  cm_spin(n)\n}\n";
+    write_native_pkg(&t, "spin", lib, h, c);
+    write_app(&t, "app", &["spin"], "use spin\n\ntotal fn three() -> Int {\n  spin::spin_to(3)\n}\n\nfn main() -> () ! {Console, Diverge} {\n  println(\"{three()}\")\n}\n");
+    certify(&t, "spin", &[("spin_to", "cm_spin", true)]);
+    grant(&t, "app", &[("spin", FFI)]);
+    assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "3\n");
+    // The raw extern from a client's `total fn` ...
+    t.write("app/src/main.ker", "use spin\n\ntotal fn hang() -> Int ! Foreign {\n  spin::cm_spin(-1)\n}\n\nfn main() -> () ! {Console, Foreign, Diverge} {\n  println(\"{hang()}\")\n}\n");
+    ker(&t.path("app"), &["check", "."]).fails(1, "E_DIVERGENCE");
+    // ... and next to its certified wrapper.
+    t.write("spin/src/lib.ker", &format!("{lib}\ntotal fn hang() -> Int ! Foreign {{\n  cm_spin(-1)\n}}\n"));
+    ker(&t.path("spin"), &["check", "."]).fails(1, "E_DIVERGENCE");
+}
+
+/// F10: a wrapper's source digest covers the same-package helpers it
+/// reaches, so editing a helper invalidates the review; a wrapper without
+/// helpers keeps the digest of its own text (existing records stay valid).
+#[test]
+fn trust_digest_covers_same_package_helpers() {
+    let t = Temp::new("helpers");
+    let extra = format!("{CM_CERTIFIED}\ntotal fn prescale(x: Float) -> Float {{\n  x * 1.0\n}}\n\npub total fn helped_half(x: Float) -> Float {{\n  cm_half(prescale(x))\n}}\n");
+    write_c_math(&t, &extra);
+    write_app(&t, "app", &["c_math"], "use c_math\n\nfn main() -> () ! {Console, Diverge} {\n  println(\"{c_math::helped_half(9.0)}\")\n}\n");
+    let certs = certify(&t, "c_math", &[("safe_add", "cm_add", true), ("fast_half", "cm_half", false), ("helped_half", "cm_half", false)]);
+    let own = |s: &str| ker::pkg::digest_of(s.as_bytes());
+    let fast_half = "total fn fast_half(x: Float) -> Float {\n  cm_half(x)\n}";
+    assert!(certs[1].source == own(fast_half) || certs[1].source == own(&format!("pub {fast_half}")), "a wrapper without helpers keeps its own text's digest");
+    let helped = "total fn helped_half(x: Float) -> Float {\n  cm_half(prescale(x))\n}";
+    assert!(certs[2].source != own(helped) && certs[2].source != own(&format!("pub {helped}")), "a wrapper's digest covers its helpers");
+    grant(&t, "app", &[("c_math", FFI)]);
+    assert_eq!(ker(&t.path("app"), &["run", "."]).ok().out, "4.5\n");
+    // Editing the helper invalidates the review, on both sides.
+    t.edit("c_math/src/lib.ker", "  x * 1.0\n", "  x * 2.0\n");
+    ker(&t.path("c_math"), &["check", "."]).fails(1, "E_TRUST_DIGEST_MISMATCH").mentions("`helped_half`").mentions("prescale");
+    let r = ker(&t.path("app"), &["run", "."]);
+    assert!(r.code != 0 && r.has_code("E_TRUST_DIGEST_MISMATCH"), "{}", r.dump());
+}
+
+// ---------------------------------------------------------------------------
 // 7. Audit
 
 #[test]

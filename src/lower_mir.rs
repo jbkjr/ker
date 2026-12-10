@@ -3768,6 +3768,10 @@ impl<'p> Lx<'p> {
             ("CapsScope", "scope_env") => simple(self, RtOp::CapsScopeEnv, 2, &res_ty),
             ("CapsScope", "scope_dial") => simple(self, RtOp::CapsScopeDial, 2, &res_ty),
             ("CapsScope", "scope_spawn") => simple(self, RtOp::CapsScopeSpawn, 1, &res_ty),
+            ("CapsScope", "scope_enter") => simple(self, RtOp::CapsScopeEnter, 1, &res_ty),
+            ("CapsScope", "scope_leave") => simple(self, RtOp::CapsScopeLeave, 1, &res_ty),
+            ("CapsScope", "scope_path") => simple(self, RtOp::CapsScopePath, 3, &res_ty),
+            ("CapsScope", "scope_view") => simple(self, RtOp::CapsScopeView, 1, &res_ty),
             ("Env", "env_var") if args.len() == 1 => {
                 let IrType::Adt(_, rargs) = &res_ty else { return Err(self.internal(sc.src, sc.span, "native lowering: bad `env_var` result type")) };
                 let opt_ty = rargs.first().cloned().unwrap_or(IrType::Erased);

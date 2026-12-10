@@ -526,6 +526,43 @@ pub fn caps_scope_chain(spec: &str) -> Vec<(&str, Vec<&str>)> {
         .collect()
 }
 
+/// v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope `cur` (the restricted
+/// packages whose code is active on the stack, `\u{1}`-separated, in the
+/// order they joined) with the packages of `spec` (same encoding) added.
+/// The native runtime's `kt_caps_dyn_enter` computes the same string.
+pub fn caps_dyn_union(cur: &str, spec: &str) -> String {
+    let mut out = cur.to_string();
+    for p in spec.split('\u{1}').filter(|p| !p.is_empty()) {
+        if !out.split('\u{1}').any(|q| q == p) {
+            if !out.is_empty() {
+                out.push('\u{1}');
+            }
+            out.push_str(p);
+        }
+    }
+    out
+}
+
+/// The grant entry (`pkg \1 items`) of `pkg` in a scope table (entries
+/// separated by `\3`, as a chain spec), if it restricts `pkg`.
+pub fn caps_table_entry<'a>(table: &'a str, pkg: &str) -> Option<&'a str> {
+    table.split('\u{3}').find(|e| e.split_once('\u{1}').map_or(*e, |(p, _)| p) == pkg && !e.is_empty())
+}
+
+/// The chain-spec entries (`\3pkg\1items` each) of the dynamic scope `cur`
+/// that `table` restricts, appended to an instrumented site's static spec
+/// (`scope_env`, `scope_dial`, `scope_spawn`).
+pub fn caps_dyn_view(cur: &str, table: &str) -> String {
+    let mut out = String::new();
+    for p in cur.split('\u{1}').filter(|p| !p.is_empty()) {
+        if let Some(e) = caps_table_entry(table, p) {
+            out.push('\u{3}');
+            out.push_str(e);
+        }
+    }
+    out
+}
+
 /// The `env_vars` check: `name` when every package on the chain grants
 /// exactly that name, else a denial marker (`E_ENV_DENIED`), the same
 /// whether or not the variable exists.

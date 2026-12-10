@@ -2223,6 +2223,24 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
                 ));
             }
             let ext = *direct.iter().next().unwrap();
+            // Wave 6A (F3): a wrapper taking a function could run a
+            // callback's `Foreign` (or anything else) under the review, and
+            // one returning a function could hand out the extern itself.
+            let takes_fn = crate::ffi::wrapper_takes_function(r, def)
+                || c.typed.schemes.get(&def).is_some_and(|sc| match &sc.ty {
+                    crate::types::Ty::Fn(ps, ret, _) => ps.iter().chain(std::iter::once(&**ret)).any(|p| {
+                        let mut f = false;
+                        p.walk(&mut |x| f |= matches!(x, crate::types::Ty::Fn(..)));
+                        f
+                    }),
+                    _ => false,
+                });
+            if takes_fn {
+                return Err(err(
+                    "E_TRUST_FOREIGN",
+                    format!("trust.ker cannot certify `{}`: it takes or returns a function, and the certificate covers only its own call of `{}`, never a callback's effects or the extern as a value", name, r.def(ext).qualified),
+                ));
+            }
             if c.typed.schemes.get(&def).is_some_and(|sc| crate::ffi::mentions_foreign(r, &sc.ty)) {
                 return Err(err(
                     "E_TRUST_FOREIGN_HANDLE",
@@ -2251,11 +2269,15 @@ pub fn verify_trust(pkg: &ResolvedPackage, c: &Checked, scope: &PackageScope) ->
                 format!("trust.ker records `{}` as `trusted pure`, but it performs `Foreign` or returns a function that does: foreign code is a trusted computing base that `ker audit` always reports and trust.ker cannot erase", name),
             ));
         }
-        let digest = crate::ffi::wrapper_source_digest(r, &c.sources, def);
+        let digest = crate::ffi::wrapper_source_digest(r, policy, &c.sources, def);
         if digest != rec.source_digest {
+            // Wave 6A (F10): the digest covers the same-package helpers a
+            // wrapper of foreign code reaches; name them.
+            let helpers: Vec<String> = if all.is_empty() { Vec::new() } else { crate::ffi::wrapper_helpers(r, policy, def).into_iter().map(|(n, _)| format!("`{}`", n)).collect() };
+            let covers = if helpers.is_empty() { String::new() } else { format!(" (the digest covers the wrapper and the helpers it reaches: {})", helpers.join(", ")) };
             return Err(err(
                 "E_TRUST_DIGEST_MISMATCH",
-                format!("the source of `{}` changed since {} reviewed it: it is now {} (reviewed {})", name, rec.reviewer, digest, rec.source_digest),
+                format!("the source of `{}` changed since {} reviewed it: it is now {} (reviewed {}){}", name, rec.reviewer, digest, rec.source_digest, covers),
             ));
         }
         if !all.is_empty() && c.ok() && crate::tools::latent_foreign(c, def) {

@@ -2,9 +2,12 @@
 //!
 //! An extern has no body to check: its Ker type comes from its annotations
 //! and its C ABI from [`crate::ffi`]. `out x: Bytes` takes the buffer's
-//! capacity (`Int`) and adds the filled `Bytes` to the result. Its row is
-//! `{Foreign, Diverge}`, or just `{Foreign}` when a verified `trusted pure`
-//! wrapper certifies it (`crate::ffi::prepare`).
+//! capacity (`Int`) and adds the filled `Bytes` to the result (at most one
+//! `out` parameter). Its row is always `{Foreign, Diverge}`; inside a
+//! verified `trusted pure` wrapper (`crate::ffi::prepare`), and only there,
+//! the wrapper's own calls of its certified extern perform neither
+//! ([`Infer::certified_call`]), so the certificate never absorbs `Foreign`
+//! from anything else the wrapper's body runs (a callback, say).
 
 use std::collections::HashMap;
 
@@ -76,6 +79,25 @@ impl<'r> Infer<'r> {
         format!("`{}` is {}", shown, what)
     }
 
+    /// Wave 6A (F3/F4): a reference to extern `d` inside the verified
+    /// `trusted pure` wrapper that certifies it performs neither `Foreign`
+    /// nor `Diverge` (the review vouches for exactly that call). Everywhere
+    /// else, and for anything else the wrapper runs, the row is unchanged.
+    pub(super) fn certified_call(&self, d: DefId, ty: Ty) -> Ty {
+        let Some(w) = self.def else { return ty };
+        if !self.r.foreign.trusted.get(&w).is_some_and(|c| c.extern_def == d) {
+            return ty;
+        }
+        match ty {
+            Ty::Fn(p, ret, row) => {
+                let (labels, tail) = self.s.zonk(&row).row_parts();
+                let kept: Vec<(String, Vec<Ty>)> = labels.into_iter().filter(|(l, _)| l != FOREIGN && l != DIVERGE).collect();
+                Ty::Fn(p, ret, Box::new(Ty::row(kept, tail)))
+            }
+            other => other,
+        }
+    }
+
     /// The type and C ABI of extern `d` (no body is checked).
     pub(super) fn prepare_extern(&mut self, d: DefId, f: &'r FnDecl) {
         let r = self.r;
@@ -84,12 +106,21 @@ impl<'r> Infer<'r> {
         let mut ok = true;
         let mut params: Vec<Ty> = Vec::new();
         let mut ffi_params: Vec<FfiParam> = Vec::new();
+        let mut outs = 0usize;
         for p in &f.params {
             let t = match &p.ty {
                 Some(te) => self.texpr_in(te, m, &mut scope, Mode::Rigid),
                 None => Ty::Error,
             };
             if p.out {
+                // Wave 6A (A1): the filled buffer is the one `Bytes` added to
+                // the result, so a second `out` would be silently dropped.
+                outs += 1;
+                if outs > 1 {
+                    let msg = format!("extern \"C\" functions support at most one `out` parameter, but `{}` declares `out {}` as well.", f.name, p.name);
+                    self.error("E_EXTERN_TYPE", p.span, msg).hint = Some("Split the C function, or return the second buffer through a foreign handle.".into());
+                    ok = false;
+                }
                 if t != Ty::Con(TyCon::Bytes, vec![]) && t != Ty::Error {
                     let msg = format!("An `out` parameter is a `Bytes` buffer C fills, not `{}`.", self.show(&t));
                     self.error("E_EXTERN_TYPE", p.span, msg);
@@ -153,11 +184,12 @@ impl<'r> Infer<'r> {
         } else {
             ret_ty.clone()
         };
-        let certified = r.foreign.certified.contains_key(&d);
-        let mut row = Ty::RowExt(FOREIGN.into(), vec![], Box::new(Ty::RowEmpty));
-        if !certified {
-            row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
-        }
+        // Wave 6A (F4): the raw extern always performs `Foreign` and may
+        // diverge, for every caller. Only the certified wrapper's own call
+        // of it drops both (`Infer::certified_call`), so a `total fn` that
+        // calls the extern directly, skipping the wrapper's domain guard, is
+        // still `E_DIVERGENCE`.
+        let row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(Ty::RowExt(FOREIGN.into(), vec![], Box::new(Ty::RowEmpty))));
         let fty = Ty::Fn(params.clone(), Box::new(ret.clone()), Box::new(row.clone()));
         let sc = Scheme { kinds: vec![], names: vec![], bounds: vec![], preds: vec![], ty: fty };
         self.pre_schemes.insert(d, (sc.clone(), vec![]));

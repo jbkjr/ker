@@ -426,12 +426,73 @@ pub fn qualified_in(r: &Resolved, policy: &ForeignPolicy, d: DefId) -> String {
     }
 }
 
-/// The source text a `trust.ker` record's `source_digest` covers.
-pub fn wrapper_source_digest(r: &Resolved, sources: &SourceMap, d: DefId) -> String {
-    let di = r.def(d);
-    let text = &sources.get(di.source).text;
-    let src = text.get(di.span.start..di.span.end).unwrap_or("");
-    crate::pkg::digest_of(src.as_bytes())
+/// The source text a `trust.ker` record's `source_digest` covers: the
+/// wrapper's own text and (Wave 6A, F10) every definition of its own
+/// package it reaches (helpers, constants, methods, transitively), so
+/// editing a helper the wrapper relies on (a domain guard, say) voids the
+/// review just as editing the wrapper does. A wrapper that reaches no
+/// helper keeps exactly the digest of its own text.
+pub fn wrapper_source_digest(r: &Resolved, policy: &ForeignPolicy, sources: &SourceMap, d: DefId) -> String {
+    let text_of = |x: DefId| -> &str {
+        let di = r.def(x);
+        sources.get(di.source).text.get(di.span.start..di.span.end).unwrap_or("")
+    };
+    // Only a wrapper of foreign code covers its helpers (an A17 record of a
+    // plain Ker function keeps the digest of its own text).
+    let helpers = if reachable_externs(r, &[d]).is_empty() { Vec::new() } else { wrapper_helpers(r, policy, d) };
+    if helpers.is_empty() {
+        return crate::pkg::digest_of(text_of(d).as_bytes());
+    }
+    let mut buf = String::from(text_of(d));
+    buf.push_str("\n\0ker.trust.helpers/v1\0");
+    for (name, h) in &helpers {
+        buf.push_str(name);
+        buf.push('\0');
+        buf.push_str(text_of(*h));
+        buf.push('\0');
+    }
+    crate::pkg::digest_of(buf.as_bytes())
+}
+
+/// The definitions of the wrapper's own package that it reaches (through
+/// calls, references and trait dispatch, transitively), externs and the
+/// wrapper itself excluded, sorted by qualified name.
+pub fn wrapper_helpers(r: &Resolved, policy: &ForeignPolicy, d: DefId) -> Vec<(String, DefId)> {
+    let pkg = module_package(r, policy, r.def(d).module);
+    let g = r.graph_with_dispatch();
+    let mut seen: BTreeSet<DefId> = BTreeSet::new();
+    let mut work: Vec<DefId> = g.deps(d).to_vec();
+    let mut out: BTreeMap<String, DefId> = BTreeMap::new();
+    while let Some(x) = work.pop() {
+        if x == d || !seen.insert(x) {
+            continue;
+        }
+        let di = r.def(x);
+        if di.is_std || is_extern(r, x) || module_package(r, policy, di.module) != pkg {
+            continue;
+        }
+        out.insert(qualified_in(r, policy, x), x);
+        work.extend(g.deps(x).iter().copied());
+    }
+    out.into_iter().collect()
+}
+
+/// Wave 6A (F3): whether a wrapper's declared parameters or result can
+/// carry a function: a callback whose effects the certificate must never
+/// absorb, or the certified extern handed out as a value (escaping the one
+/// reviewed call).
+pub fn wrapper_takes_function(r: &Resolved, d: DefId) -> bool {
+    fn has_fn(t: &crate::ast::TypeExpr) -> bool {
+        use crate::ast::TypeExpr as T;
+        match t {
+            T::Fn { .. } => true,
+            T::Named { args, .. } => args.iter().any(has_fn),
+            T::Tuple(xs, _) => xs.iter().any(has_fn),
+            T::Record { fields, .. } => fields.iter().any(|(_, t)| has_fn(t)),
+            _ => false,
+        }
+    }
+    r.fn_decl(d).is_some_and(|f| f.params.iter().any(|p| p.ty.as_ref().is_none_or(has_fn)) || f.ret.as_ref().is_some_and(has_fn))
 }
 
 /// The externs a wrapper calls directly, and every extern it reaches.
@@ -443,7 +504,11 @@ pub fn wrapper_externs(r: &Resolved, d: DefId) -> (BTreeSet<DefId>, BTreeSet<Def
 
 fn bind_record(r: &Resolved, policy: &ForeignPolicy, sources: &SourceMap, pkg: &str, rec: &TrustRecord) -> Option<TrustCert> {
     let w = wrapper_def(r, policy, pkg, &rec.wrapper)?;
-    if wrapper_source_digest(r, sources, w) != rec.source_digest {
+    if wrapper_source_digest(r, policy, sources, w) != rec.source_digest {
+        return None;
+    }
+    // Wave 6A (F3): a callback parameter is never certified.
+    if wrapper_takes_function(r, w) {
         return None;
     }
     let (direct, all) = wrapper_externs(r, w);

@@ -586,6 +586,9 @@ pub struct Infer<'r> {
     pub(super) total_kw: Option<Span>,
     /// Unmarked private definitions whose body needs `Diverge`.
     pub(super) needs_div: HashSet<DefId>,
+    /// Wave 6A (F2): named functions whose body reaches a `trusted pure`
+    /// wrapper not certified `thread_safe` (hidden `Foreign~unsync`).
+    pub(super) needs_unsync: HashSet<DefId>,
     /// Restrict `Flex` type expressions to type variables already in scope
     /// (local annotations: `_` asks for inference).
     pub(super) strict_tvs: bool,
@@ -667,6 +670,7 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         total: false,
         total_kw: None,
         needs_div: HashSet::new(),
+        needs_unsync: HashSet::new(),
         strict_tvs: false,
         ret_stack: Vec::new(),
         assoc_givens: Vec::new(),
@@ -800,6 +804,13 @@ impl<'r> Infer<'r> {
             UnifyError::Occurs(..) => ("E_INFINITE_TYPE", format!("This expression would need an infinite type: `{}` would have to contain itself.", a)),
             UnifyError::Arity(x, y) => ("E_ARITY", format!("I expected a function taking {} argument(s), but this one takes {}.", x, y)),
             UnifyError::MissingLabel(l, _) if l.starts_with(FIELD_PREFIX) => ("E_RECORD_FIELD", format!("The record field `{}` is missing: expected `{}`, but this is `{}`.", label_display(l), e, a)),
+            // Wave 6A F2: a function value reaching a wrapper that trust.ker
+            // doesn't certify `thread_safe` (hidden `Foreign~unsync`) where
+            // a closed function type is expected (a thread boundary).
+            UnifyError::MissingLabel(l, _) if l == FOREIGN_UNSYNC => (
+                "E_FOREIGN_NOT_THREAD_SAFE",
+                format!("This function calls foreign code through a `trusted pure` wrapper that trust.ker does not certify `thread_safe = true` (pure is not thread-safe), so it can't be used as `{}`: a function of that type may run on another thread (`par_map`, `isolate::run`, `task::spawn`). It is `{}`.", e, a),
+            ),
             UnifyError::MissingLabel(l, _) => ("E_EFFECT_MISMATCH", format!("The effect `{}` doesn't fit here: expected `{}`, but this is `{}`.", l, e, a)),
             _ => ("E_TYPE_MISMATCH", format!("I expected this to be `{}`, but it is `{}`.", e, a)),
         };
@@ -831,6 +842,9 @@ impl<'r> Infer<'r> {
                 d.hint = Some("Function types must agree on parameters, result and effects (`! {...}`).".into());
             }
             _ => {}
+        }
+        if code == "E_FOREIGN_NOT_THREAD_SAFE" {
+            d.hint = Some("Review the C code and certify the wrapper with `thread_safe = true` in trust.ker, or call it from a named function on this thread instead.".into());
         }
         self.diags.push(d);
     }
@@ -930,6 +944,13 @@ impl<'r> Infer<'r> {
                 let div_infer = !total && !di.is_pub;
                 if !total && di.is_pub {
                     row = Ty::RowExt(DIVERGE.into(), vec![], Box::new(row));
+                }
+                // Wave 6A F2: a certified `trusted pure` wrapper that
+                // trust.ker doesn't certify `thread_safe = true` carries the
+                // hidden `Foreign~unsync` label, so it never reaches another
+                // thread by any route the type of a function value takes.
+                if r.foreign.trusted.get(&d).is_some_and(|c| !c.thread_safe) {
+                    row = Ty::RowExt(FOREIGN_UNSYNC.into(), vec![], Box::new(row));
                 }
                 let mut givens = Vec::new();
                 let mut wanted_bounds = Vec::new();
@@ -1093,10 +1114,12 @@ impl<'r> Infer<'r> {
                     return;
                 }
                 let Some(sig) = self.sigs.get(&d).cloned() else { return };
-                // v1.2: a verified `trusted pure` wrapper's body may perform
-                // the `Foreign` its certificate erases from its row.
-                let trusted = r.foreign.trusted.contains_key(&d);
-                let body_row = if trusted { Ty::RowExt(ffi::FOREIGN.into(), vec![], Box::new(sig.row.clone())) } else { sig.row.clone() };
+                // v1.2 Wave 6A (F3): a verified `trusted pure` wrapper's body
+                // checks against its declared row. Its calls of the one
+                // certified extern perform no `Foreign` (or `Diverge`) there
+                // (`certified_call`); `Foreign` from anything else it runs,
+                // a callback above all, is never absorbed.
+                let body_row = sig.row.clone();
                 if f.row.is_some() {
                     self.boundary_row = Some(body_row.clone());
                 }
@@ -1305,6 +1328,30 @@ impl<'r> Infer<'r> {
                     let others: Vec<String> = scc.iter().filter(|x| self.needs_div.contains(x)).map(|x| format!("`{}`", r.def(*x).name)).collect();
                     let msg = format!("`{}` is declared `total fn`, but it is mutually recursive with {}, which might not terminate.", r.def(*d).name, others.join(", "));
                     self.error("E_DIVERGENCE", span, msg);
+                }
+            }
+        }
+        // Wave 6A F2: hidden `Foreign~unsync` inferred for named functions
+        // (public or private, `total` or not) that reach a wrapper not
+        // certified `thread_safe`; one such member taints the whole
+        // recursive group, like `Diverge`.
+        if scc.iter().any(|d| self.needs_unsync.contains(d)) {
+            let add = |t: &Ty| match t {
+                Ty::Fn(p, r, row) if !t.row_parts_fn_has(FOREIGN_UNSYNC) => Ty::Fn(p.clone(), r.clone(), Box::new(Ty::RowExt(FOREIGN_UNSYNC.into(), vec![], row.clone()))),
+                other => other.clone(),
+            };
+            for d in scc {
+                if self.r.def(*d).kind != DefKind::Fn {
+                    continue;
+                }
+                self.needs_unsync.insert(*d);
+                if let Some((sc, rigid)) = self.pre_schemes.get(d).cloned() {
+                    let sc2 = Scheme { ty: add(&sc.ty), ..sc };
+                    self.out.schemes.insert(*d, sc2.clone());
+                    self.pre_schemes.insert(*d, (sc2, rigid));
+                } else if let Some(m) = self.mono.get(d).cloned() {
+                    let z = self.s.zonk(&m);
+                    self.mono.insert(*d, add(&z));
                 }
             }
         }
@@ -1549,6 +1596,7 @@ impl<'r> Infer<'r> {
                         .map(|(l, _)| l)
                         .filter(|l| {
                             l != DIVERGE
+                                && l != FOREIGN_UNSYNC
                                 && label_name(l) != "Throw"
                                 && !r.effect_by_label(l).map(|e| r.effect(e).host).unwrap_or(false)
                         })

@@ -960,6 +960,15 @@ pub enum RtOp {
     CapsScopeEnv,
     CapsScopeDial,
     CapsScopeSpawn,
+    /// Wave 6A (DB-1) dynamic scope (src/pkg/scope.rs): `scope_enter(pkgs)`
+    /// adds packages to the context's active set and gives the previous
+    /// set, `scope_leave(prev)` restores it, `scope_path(table, mode,
+    /// path)` probes `path` for each active package the table restricts,
+    /// `scope_view(table)` gives their chain-spec entries.
+    CapsScopeEnter,
+    CapsScopeLeave,
+    CapsScopePath,
+    CapsScopeView,
     StrSplit,
     StrJoin,
     StrCmp,
@@ -1157,6 +1166,10 @@ impl RtOp {
                 | CapsScopeEnv
                 | CapsScopeDial
                 | CapsScopeSpawn
+                | CapsScopeEnter
+                | CapsScopeLeave
+                | CapsScopePath
+                | CapsScopeView
         )
     }
 }
@@ -1385,6 +1398,10 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::CapsScopeEnv => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_caps_check_env($c, $0, $1)"),
         RtOp::CapsScopeDial => rt_spec(vec![s_b, s_b], vec![s_o], true, true, "kt_caps_check_dial($c, $0, $1)"),
         RtOp::CapsScopeSpawn => rt_spec(vec![s_b], vec![u], false, false, "(kt_caps_check_spawn($c, $0), (uint8_t)0)"),
+        RtOp::CapsScopeEnter => rt_spec(vec![s_b], vec![s_o], true, true, "kt_caps_dyn_enter($c, $0)"),
+        RtOp::CapsScopeLeave => rt_spec(vec![s_b], vec![u], false, false, "(kt_caps_dyn_leave($c, $0), (uint8_t)0)"),
+        RtOp::CapsScopePath => rt_spec(vec![s_b, s_b, s_b], vec![s_o], true, true, "kt_caps_dyn_path($c, $0, $1, $2)"),
+        RtOp::CapsScopeView => rt_spec(vec![s_b], vec![s_o], true, true, "kt_caps_dyn_view($c, $0)"),
         RtOp::NetPort => rt_spec(vec![i], vec![i], false, false, "kt_c6_net_port($0)"),
         RtOp::NetClose => rt_spec(vec![i], vec![u], false, false, "(kt_c6_net_close($0), (uint8_t)0)"),
         RtOp::ProcessSpawn => rt_spec(

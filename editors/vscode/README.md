@@ -11,7 +11,7 @@ starts the server as `ker lsp` with an argument vector (`shell: false`).
 |---|---|
 | Highlighting | `syntaxes/ker.tmLanguage.json` (every keyword in `src/lexer.rs`, raw strings `r#"…"#`, `"{…}"` interpolation, `?hole` vs postfix `?`, `@attr`, `///` docs), refined by the server's semantic tokens |
 | Diagnostics | published per document version; stale ones are dropped and a closed document's are cleared |
-| Quick fixes | every `RepairEdit` and every ranked `?hole` fill. `machine-applicable` repairs are preferred; `[authority change]` and `[widens API]` ones are labelled and never preferred; an edit computed for an older version is not applied |
+| Quick fixes | every `RepairEdit` and every ranked `?hole` fill. `machine-applicable` repairs are preferred, and so is a hole fill only when it is the unique candidate of a complete search; `[authority change]` and `[widens API]` ones are labelled and never preferred; an edit computed for an older version is not applied |
 | Hover | signature, effect row, totality, and for `extern "C"` items the C symbol and trust status |
 | Go to definition, find references, document symbols | across open buffers and the authorized workspace |
 | Completion | on `.`, `:` and `?`, with kinds and Markdown documentation |
@@ -33,7 +33,7 @@ starts the server as `ker lsp` with an argument vector (`shell: false`).
 
 | Setting | Default | |
 |---|---|---|
-| `ker.server.path` | `ker` | The `ker` executable. **Machine-scoped:** the extension reads only your user value, so a workspace's `.vscode/settings.json` can never choose the binary that runs. |
+| `ker.server.path` | `ker` | The `ker` executable: an absolute path, or a bare name the extension looks up on the absolute `PATH` entries (relative ones are skipped, so a `ker` in the workspace never runs). **Machine-scoped:** the extension reads only your user value, so a workspace's `.vscode/settings.json` can never choose the binary that runs. |
 | `ker.inlayHints.enable` | `true` | Inferred types and effect rows. |
 | `ker.formatOnSave` | `false` | Format through the server when saving. |
 

@@ -2516,6 +2516,75 @@ static void v12_host_args_env_test(void) {
     puts("PASS v1.2 Args/Env: context copies outside the slab (child copy, trap, free), env_var results, env_vars check, process snapshot");
 }
 
+/* v1.2 Wave 6A (DB-1): the dynamic ker.caps scope. Entering adds packages
+ * (in order, once each) and returns the previous set; leaving restores it;
+ * a child context starts in its parent's scope; view lists the active
+ * packages a table restricts; path probes once per such package, and the
+ * first refusal stands. Everything is outside the slab (no leak on free). */
+static int v12_has(const KtStorage *s, const char *needle) {
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= (size_t)s->bytes; i++)
+        if (memcmp((const char *)s->data + i, needle, n) == 0) return 1;
+    return 0;
+}
+static void v12_caps_dyn_test(void) {
+    KtCtx *c=kt_ctx_new(); assert(c);
+    char base[128], adir[160], bdir[160], fa[192], fb[192];
+    snprintf(base,sizeof base,"/tmp/ker_caps_dyn_%ld",(long)getpid());
+    snprintf(adir,sizeof adir,"%s/a",base); snprintf(bdir,sizeof bdir,"%s/b",base);
+    (void)mkdir(base,0700); (void)mkdir(adir,0700); (void)mkdir(bdir,0700);
+    snprintf(fa,sizeof fa,"%s/x.txt",adir); snprintf(fb,sizeof fb,"%s/y.txt",bdir);
+    FILE *f=fopen(fa,"w"); assert(f); fputs("a\n",f); fclose(f);
+    f=fopen(fb,"w"); assert(f); fputs("b\n",f); fclose(f);
+    char *ra=realpath(adir,NULL), *rb=realpath(bdir,NULL); assert(ra && rb);
+    char table[1024], real_fa[256], real_fb[256], view_b[600], view_ba[1024];
+    int tn=snprintf(table,sizeof table,"pa\001%s\003pb\001%s\002%s",ra,ra,rb); assert(tn>0 && (size_t)tn<sizeof table);
+    snprintf(real_fa,sizeof real_fa,"%s/x.txt",ra); snprintf(real_fb,sizeof real_fb,"%s/y.txt",rb);
+    snprintf(view_b,sizeof view_b,"\003pb\001%s\002%s",ra,rb);
+    snprintf(view_ba,sizeof view_ba,"\003pb\001%s\002%s\003pa\001%s",ra,rb,ra);
+    KtStorage *t=kt_str_new(c,table,(size_t)tn), *mode=kt_str_new(c,"read",4);
+    KtStorage *pa_path=kt_str_new(c,fa,strlen(fa)), *pb_path=kt_str_new(c,fb,strlen(fb));
+
+    /* No active package: paths pass through unprobed, the view is empty. */
+    KtStorage *r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,fb); kt_drop(c,&r->h);
+    r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,""); kt_drop(c,&r->h);
+
+    KtStorage *b=kt_str_new(c,"pb",2), *abz=kt_str_new(c,"pa\001pb\001pz",8);
+    KtStorage *prev0=kt_caps_dyn_enter(c,b); assert_str_eq_c(prev0,"");
+    r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,real_fb); kt_drop(c,&r->h);
+    r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_b); kt_drop(c,&r->h);
+    /* pb is already active; pa joins after it; pz restricts nothing here. */
+    KtStorage *prev1=kt_caps_dyn_enter(c,abz); assert_str_eq_c(prev1,"pb");
+    r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_ba); kt_drop(c,&r->h);
+    r=kt_caps_dyn_path(c,t,mode,pa_path); assert_str_eq_c(r,real_fa); kt_drop(c,&r->h);
+    r=kt_caps_dyn_path(c,t,mode,pb_path);
+    assert(r->bytes>11 && memcmp(r->data,"\000ker.caps: ",11)==0 && v12_has(r,"`pa`") && !v12_has(r,"`pb`"));
+    KtStorage *content=NULL,*err=NULL;
+    assert(kt_host_read_file(c,r,&content,&err)==KT_IO_PERMISSION_DENIED && !content && err);
+    kt_drop(c,&err->h); kt_drop(c,&r->h);
+    /* A child (an isolate's context) starts in the same scope, and owns its copy. */
+    KtCtx *k=kt_ctx_new_child(c); assert(k);
+    KtStorage *kt=kt_str_new(k,table,(size_t)tn);
+    r=kt_caps_dyn_view(k,kt); assert_str_eq_c(r,view_ba); kt_drop(k,&r->h); kt_drop(k,&kt->h);
+    kt_ctx_free(k);
+    /* Leaving restores each enclosing scope in turn. */
+    kt_caps_dyn_leave(c,prev1); kt_drop(c,&prev1->h);
+    r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,view_b); kt_drop(c,&r->h);
+    r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,real_fb); kt_drop(c,&r->h);
+    kt_caps_dyn_leave(c,prev0); kt_drop(c,&prev0->h);
+    r=kt_caps_dyn_view(c,t); assert_str_eq_c(r,""); kt_drop(c,&r->h);
+    r=kt_caps_dyn_path(c,t,mode,pb_path); assert_str_eq_c(r,fb); kt_drop(c,&r->h);
+    /* A scope still active when its context is freed is freed with it. */
+    KtStorage *prev2=kt_caps_dyn_enter(c,abz); kt_drop(c,&prev2->h);
+
+    kt_drop(c,&b->h); kt_drop(c,&abz->h); kt_drop(c,&t->h); kt_drop(c,&mode->h);
+    kt_drop(c,&pa_path->h); kt_drop(c,&pb_path->h);
+    kt_ctx_free(c);
+    free(ra); free(rb);
+    assert(unlink(fa)==0 && unlink(fb)==0 && rmdir(adir)==0 && rmdir(bdir)==0 && rmdir(base)==0);
+    puts("PASS v1.2 Wave 6A dynamic ker.caps scope: enter/leave union and restore, per-package probes (first refusal stands), view, child copy");
+}
+
 int main(void) {
     KtCtx *c=kt_ctx_new(); assert(c);
     uint64_t key[]={UINT64_C(0x0706050403020100),UINT64_C(0x0f0e0d0c0b0a0908)};
@@ -2535,6 +2604,7 @@ int main(void) {
     v03_wave1_tests();
     caps_probe_test(c);
     v12_host_args_env_test();
+    v12_caps_dyn_test();
     kt_ctx_free(c);
     puts("ALL RUNTIME V2 TESTS PASSED");
     return 0;

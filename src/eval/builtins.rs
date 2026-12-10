@@ -126,6 +126,38 @@ impl<'p, 'h> Machine<'p, 'h> {
                 self.host.check_spawn_scope(&spec);
                 Ok(Value::Unit)
             }
+            // Wave 6A (DB-1): the dynamic scope (`crate::pkg::scope`).
+            ("CapsScope", "scope_enter") => {
+                let spec = str_arg(0).ok_or_else(|| bad(self))?;
+                let next = crate::host::caps_dyn_union(&self.caps_dyn, &spec);
+                Ok(Value::Str(Rc::from(std::mem::replace(&mut self.caps_dyn, next))))
+            }
+            ("CapsScope", "scope_leave") => {
+                self.caps_dyn = str_arg(0).ok_or_else(|| bad(self))?.to_string();
+                Ok(Value::Unit)
+            }
+            ("CapsScope", "scope_path") => {
+                let (table, mode, path) = (str_arg(0).ok_or_else(|| bad(self))?, str_arg(1).ok_or_else(|| bad(self))?, str_arg(2).ok_or_else(|| bad(self))?);
+                // One probe per active restricted package, as the static
+                // probes of an instrumented site (a refused path stays
+                // refused).
+                let mut cur = path.to_string();
+                let active: Vec<String> = self.caps_dyn.split('\u{1}').filter(|p| !p.is_empty()).map(str::to_string).collect();
+                for pkg in active {
+                    let Some(entry) = crate::host::caps_table_entry(&table, &pkg) else { continue };
+                    let dirs = entry.split_once('\u{1}').map_or("", |(_, d)| d);
+                    let probe = format!("{}{}\u{1}{}\u{1}{}\u{1}{}", crate::host::CAPS_PROBE_MAGIC, pkg, mode, dirs, cur);
+                    cur = match self.host.read_file(&probe) {
+                        Ok(s) => s,
+                        Err(_) => format!("{}dependency `{}`: the scope probe failed", crate::host::CAPS_DENIED_PREFIX, pkg),
+                    };
+                }
+                Ok(Value::Str(Rc::from(cur)))
+            }
+            ("CapsScope", "scope_view") => {
+                let table = str_arg(0).ok_or_else(|| bad(self))?;
+                Ok(Value::Str(Rc::from(crate::host::caps_dyn_view(&self.caps_dyn, &table))))
+            }
             ("Net", _) => {
                 use crate::json::Json;
                 let jargs: Vec<Json> = args

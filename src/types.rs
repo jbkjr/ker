@@ -147,6 +147,19 @@ impl crate::resolve::BuiltinType {
 /// legacy spelling in source rows).
 pub const DIVERGE: &str = "Diverge";
 
+/// Wave 6A (F2): the hidden row label of code that calls a certified
+/// `trusted pure` wrapper which trust.ker does not certify
+/// `thread_safe = true`. Like `Diverge` it never has to be written: a named
+/// function, a test or a constant absorbs it (a named function's scheme
+/// gains it), so single-threaded callers are unaffected. It is not an
+/// identifier, so source can't name it, and no effect carries it, so it has
+/// no runtime presence (its mask evidence is dropped). Every function type
+/// that crosses a thread (`par_map`'s `f`, `isolate::run`, `task::spawn`)
+/// has a closed row without it, so a non-thread-safe wrapper reaching one
+/// by any route (a variable, a field, a parameter) is a type error,
+/// reported as `E_FOREIGN_NOT_THREAD_SAFE`.
+pub const FOREIGN_UNSYNC: &str = "Foreign~unsync";
+
 /// Row label of an instanced effect `E@s`: the effect's label followed by
 /// `@`; its arguments are the effect's type arguments plus the instance.
 pub fn instanced_label(label: &str) -> String {

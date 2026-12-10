@@ -17,17 +17,25 @@ use crate::types::{label_name, Kind, Scheme, Subst, Ty, TyCon, TyPrinter};
 
 /// `fn name(p: T, ...) -> R ! {row} where Tr[a]` from a definition's scheme.
 pub fn signature(c: &Checked, d: DefId) -> String {
+    signature_params(c, d).0
+}
+
+/// [`signature`] and, for a function, the byte range of each parameter
+/// within it, recorded as the label is built (a default such as
+/// `label: String = "a,🚀"` may itself hold commas and brackets).
+pub fn signature_params(c: &Checked, d: DefId) -> (String, Vec<(usize, usize)>) {
     let r = &c.resolved;
     let di = r.def(d);
     let Some(sc) = c.typed.schemes.get(&d) else {
-        return match c.typed.def_types.get(&d) {
+        let s = match c.typed.def_types.get(&d) {
             Some(t) => format!("{} {}: {}", di.kind.as_str(), di.name, TyPrinter::new(r, &c.typed.subst).ty(t)),
             None => format!("{} {}", di.kind.as_str(), di.name),
         };
+        return (s, Vec::new());
     };
     let mut pr = TyPrinter::new(r, &c.typed.subst).with_gen_names(sc.names.clone());
     let Ty::Fn(params, ret, row) = &sc.ty else {
-        return format!("{} {}: {}", di.kind.as_str(), di.name, pr.ty(&sc.ty));
+        return (format!("{} {}: {}", di.kind.as_str(), di.name, pr.ty(&sc.ty)), Vec::new());
     };
     let (names, defaults): (Vec<String>, Vec<Option<String>>) = match r.fn_decl(d) {
         Some(f) => f.params.iter().map(|p| (p.name.clone(), p.default.as_ref().map(crate::fmt::expr_to_string))).unzip(),
@@ -43,7 +51,17 @@ pub fn signature(c: &Checked, d: DefId) -> String {
         })
         .collect();
     let row_s = pr.row(row);
-    let mut s = format!("fn {}({}) -> {}", di.name, ps.join(", "), pr.ty(ret));
+    let mut s = format!("fn {}(", di.name);
+    let mut spans = Vec::with_capacity(ps.len());
+    for (i, p) in ps.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        spans.push((s.len(), s.len() + p.len()));
+        s.push_str(p);
+    }
+    s.push_str(") -> ");
+    s.push_str(&pr.ty(ret));
     if row_s != "{}" {
         s.push_str(" ! ");
         s.push_str(&row_s);
@@ -53,7 +71,7 @@ pub fn signature(c: &Checked, d: DefId) -> String {
         s.push_str(" where ");
         s.push_str(&bs.join(", "));
     }
-    s
+    (s, spans)
 }
 
 fn location(c: &Checked, d: DefId) -> (String, usize, usize) {
@@ -524,7 +542,9 @@ pub(crate) fn latent_foreign(c: &Checked, d: DefId) -> bool {
 fn row_of(c: &Checked, d: DefId) -> Option<(Vec<String>, bool)> {
     let row = c.typed.fn_rows.get(&d)?;
     let (labels, tail) = row.row_parts();
-    let mut ls: Vec<String> = labels.into_iter().map(|(l, _)| l).collect();
+    // The hidden `Foreign~unsync` (Wave 6A F2) is a typing marker; the audit
+    // reports the certified wrapper behind it as `Foreign` TCB.
+    let mut ls: Vec<String> = labels.into_iter().map(|(l, _)| l).filter(|l| l != crate::types::FOREIGN_UNSYNC).collect();
     ls.sort();
     ls.dedup();
     Some((ls, !matches!(tail, Ty::RowEmpty)))
@@ -621,7 +641,7 @@ pub(crate) fn latent_effects(c: &Checked, d: DefId, used_params: &[Vec<bool>]) -
         match t {
             Ty::Fn(_, r, row) => {
                 let (ls, tail) = row.row_parts();
-                labels.extend(ls.into_iter().map(|(l, _)| l));
+                labels.extend(ls.into_iter().map(|(l, _)| l).filter(|l| l != crate::types::FOREIGN_UNSYNC));
                 if !matches!(tail, Ty::RowEmpty) {
                     latent_poly = true;
                 }

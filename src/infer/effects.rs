@@ -66,6 +66,26 @@ impl<'r> Infer<'r> {
         self.div_infer && matches!(self.ctx.last(), Some(EffCtx::Fn { local: false, .. }))
     }
 
+    /// Wave 6A F2: may a missing hidden `Foreign~unsync` be absorbed here?
+    /// A named function (at its own top level, through contracts and
+    /// asserts) gains it in its scheme (`finish_scc`); a test, a property
+    /// and a constant run on the calling thread and absorb it. A lambda, a
+    /// local `fn` or a trait method whose row is fixed cannot: its type is
+    /// what a thread boundary sees.
+    fn absorb_unsync(&mut self) -> bool {
+        match self.ctx.iter().rev().find(|c| !matches!(c, EffCtx::Contract(_) | EffCtx::Assert)) {
+            Some(EffCtx::Fn { local: false, .. }) => match self.def {
+                Some(d) if self.r.def(d).kind == DefKind::Fn => {
+                    self.needs_unsync.insert(d);
+                    true
+                }
+                _ => false,
+            },
+            Some(EffCtx::Test(_) | EffCtx::Prop(_) | EffCtx::Let(_)) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn require_div(&mut self, message: &str, span: Span, fix: &str) {
         let z = self.s.zonk(&self.ambient);
         let (labels, tail) = z.row_parts();
@@ -261,9 +281,9 @@ impl<'r> Infer<'r> {
         let error_ty = self.std_type("Error").map(|t| Ty::Con(TyCon::Adt(t), vec![]));
         for (l, args) in &cl {
             let args: Vec<Ty> = args.iter().map(|a| self.s.zonk(a)).collect();
-            if l == DIVERGE {
-                // `Diverge` is idempotent.
-                if al.iter().any(|(x, _)| x == DIVERGE) {
+            if l == DIVERGE || l == FOREIGN_UNSYNC {
+                // `Diverge` (and the hidden `Foreign~unsync`) is idempotent.
+                if al.iter().any(|(x, _)| x == l) {
                     continue;
                 }
             } else {
@@ -349,9 +369,12 @@ impl<'r> Infer<'r> {
                 }
                 continue;
             }
+            if l == FOREIGN_UNSYNC && self.absorb_unsync() {
+                continue;
+            }
             missing.push(label_name(l).to_string());
         }
-        let front: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE).map(|(x, _)| x.clone()).collect();
+        let front: Vec<(String, Vec<Ty>)> = al.iter().zip(&consumed).filter(|((l, _), c)| !**c && l != DIVERGE && l != FOREIGN_UNSYNC).map(|(x, _)| x.clone()).collect();
         // Fable B1 / rc3: an unconsumed ambient label the callee also carries
         // sits *behind* the callee's own `k` occurrences (`{L | e}` weakened
         // into `{L, L | e}`, e.g. a forwarding `handle body() { op() => op() }`
@@ -504,6 +527,17 @@ impl<'r> Infer<'r> {
             sites.all(|s| s.is_some_and(|x| x.0 == first.0)).then_some(first)
         });
         let (span, callee) = blamed.unwrap_or((span, callee));
+        // Wave 6A F2: a wrapper not certified `thread_safe` inside a lambda,
+        // a local `fn` or a trait method whose row is fixed.
+        if let Some(i) = missing.iter().position(|m| m == FOREIGN_UNSYNC) {
+            missing.remove(i);
+            let msg = format!("{} calls foreign code through a `trusted pure` wrapper that trust.ker does not certify `thread_safe = true` (pure is not thread-safe), so it can't run in this function, whose type is fixed and may cross a thread (`par_map`, `isolate::run`, `task::spawn`).", callee);
+            self.error("E_FOREIGN_NOT_THREAD_SAFE", span, msg).hint =
+                Some("Review the C code and certify the wrapper with `thread_safe = true` in trust.ker, or call it from a named function on this thread instead.".into());
+            if missing.is_empty() {
+                return;
+            }
+        }
         let missing: Vec<String> = missing.into_iter().map(|m| if m == DIVERGE { "Diverge".to_string() } else { m }).collect();
         let list = missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(" and ");
         let ctx = self.ctx.last().cloned();

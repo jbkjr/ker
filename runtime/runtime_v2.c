@@ -294,6 +294,12 @@ KtCtx *kt_ctx_new_child(const KtCtx *parent) {
         kt_ctx_free(c); return NULL;
     }
     c->host_env_isolated=parent->host_env_isolated;
+    /* v1.2 Wave 6A: and runs under the caller's dynamic ker.caps scope. */
+    if (parent->caps_dyn && parent->caps_dyn_len) {
+        if (!(c->caps_dyn=malloc(parent->caps_dyn_len))) { kt_ctx_free(c); return NULL; }
+        memcpy(c->caps_dyn,parent->caps_dyn,parent->caps_dyn_len);
+        c->caps_dyn_len=parent->caps_dyn_len;
+    }
     return c;
 }
 void kt_ctx_adopt(KtCtx *c) {
@@ -327,6 +333,7 @@ void kt_ctx_free(KtCtx *c) {
     if (c->device_drain_fn) c->device_drain_fn(c);
     host_strv_free(c->host_argv,(size_t)(c->host_argc>0?c->host_argc:0));
     host_strv_free(c->host_env,c->host_env_len);
+    free(c->caps_dyn);
     free(c);
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
@@ -5151,6 +5158,142 @@ static int caps_probe(KtCtx *c, const KtStorage *path, KtStorage **out_content) 
     if (out_content) *out_content = out;
     else kt_drop(c, &out->h);
     return KT_IO_OK;
+}
+
+/* v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope (runtime_v2.h). The
+ * strings match the evaluator's (caps_dyn_union / caps_dyn_view in
+ * src/host.rs), so both backends refuse the same operations alike. */
+static int caps_dyn_has(const char *s, size_t sl, const char *p, size_t pl) {
+    const char *d = s, *end = s + sl;
+    while (d < end) {
+        const char *e = memchr(d, '\001', (size_t)(end - d));
+        if (!e) e = end;
+        if ((size_t)(e - d) == pl && memcmp(d, p, pl) == 0) return 1;
+        d = e + 1;
+    }
+    return 0;
+}
+/* The entry "pkg\1items" of package `p` in a \3-separated table. */
+static const char *caps_table_entry(const KtStorage *t, const char *p, size_t pl, size_t *el) {
+    const char *d = (const char *)t->data, *end = d + t->bytes;
+    while (d < end) {
+        const char *e = memchr(d, '\003', (size_t)(end - d));
+        if (!e) e = end;
+        if (e > d) {
+            const char *sep = memchr(d, '\001', (size_t)(e - d));
+            size_t nl = sep ? (size_t)(sep - d) : (size_t)(e - d);
+            if (nl == pl && memcmp(d, p, pl) == 0) { *el = (size_t)(e - d); return d; }
+        }
+        d = e + 1;
+    }
+    return NULL;
+}
+KtStorage *kt_caps_dyn_enter(KtCtx *c, const KtStorage *pkgs) {
+    const char *cur = c->caps_dyn ? c->caps_dyn : "";
+    size_t cl = c->caps_dyn_len, nl = cl;
+    const char *s = (const char *)pkgs->data, *end = s + pkgs->bytes;
+    char *next = NULL;
+    while (s < end) {
+        const char *e = memchr(s, '\001', (size_t)(end - s));
+        if (!e) e = end;
+        size_t pl = (size_t)(e - s);
+        if (pl > 0 && !caps_dyn_has(next ? next : cur, nl, s, pl)) {
+            if (!next) {
+                next = malloc(cl + (size_t)pkgs->bytes + 2);
+                if (!next) kt_trap(c, KT_ERR_OOM, 0, "out of memory entering a ker.caps scope");
+                if (cl) memcpy(next, cur, cl);
+            }
+            if (nl > 0) next[nl++] = '\001';
+            memcpy(next + nl, s, pl);
+            nl += pl;
+        }
+        s = e + 1;
+    }
+    KtStorage *prev = str_alloc_unchecked(c, cur, cl);
+    if (next) { free(c->caps_dyn); c->caps_dyn = next; c->caps_dyn_len = nl; }
+    return prev;
+}
+void kt_caps_dyn_leave(KtCtx *c, const KtStorage *prev) {
+    size_t n = (size_t)prev->bytes;
+    if (n == c->caps_dyn_len && (n == 0 || memcmp(c->caps_dyn, prev->data, n) == 0)) return;
+    char *s = NULL;
+    if (n > 0) {
+        /* Out of memory keeps the current (wider) scope: fail closed. */
+        if (!(s = malloc(n))) return;
+        memcpy(s, prev->data, n);
+    }
+    free(c->caps_dyn); c->caps_dyn = s; c->caps_dyn_len = n;
+}
+KtStorage *kt_caps_dyn_path(KtCtx *c, const KtStorage *table, const KtStorage *mode, const KtStorage *path) {
+    KtStorage *cur = str_alloc_unchecked(c, (const char *)path->data, (size_t)path->bytes);
+    const char *s = c->caps_dyn, *end = s ? s + c->caps_dyn_len : NULL;
+    while (s && s < end) {
+        const char *e = memchr(s, '\001', (size_t)(end - s));
+        if (!e) e = end;
+        size_t pl = (size_t)(e - s), el = 0;
+        const char *ent = pl ? caps_table_entry(table, s, pl, &el) : NULL;
+        if (ent) {
+            const char *dirs = el > pl ? ent + pl + 1 : ent + el;
+            size_t dl = el > pl ? el - pl - 1 : 0;
+            size_t n = KT_CAPS_MAGIC_LEN + pl + (size_t)mode->bytes + dl + (size_t)cur->bytes + 3;
+            char *buf = malloc(n);
+            if (!buf) {
+                kt_drop(c, &cur->h);
+                return str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
+            }
+            size_t o = caps_put(buf, 0, kt_caps_magic, KT_CAPS_MAGIC_LEN);
+            o = caps_put(buf, o, s, pl);
+            buf[o++] = '\001';
+            o = caps_put(buf, o, (const char *)mode->data, (size_t)mode->bytes);
+            buf[o++] = '\001';
+            o = caps_put(buf, o, dirs, dl);
+            buf[o++] = '\001';
+            o = caps_put(buf, o, (const char *)cur->data, (size_t)cur->bytes);
+            KtStorage *probe = str_alloc_unchecked(c, buf, o);
+            free(buf);
+            KtStorage *out = NULL;
+            (void)caps_probe(c, probe, &out);
+            kt_drop(c, &probe->h);
+            kt_drop(c, &cur->h);
+            cur = out ? out : str_alloc_unchecked(c, kt_caps_denied, KT_CAPS_DENIED_LEN);
+        }
+        s = e + 1;
+    }
+    return cur;
+}
+KtStorage *kt_caps_dyn_view(KtCtx *c, const KtStorage *table) {
+    size_t total = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        char *buf = NULL;
+        if (pass == 1) {
+            if (total == 0) return str_alloc_unchecked(c, "", 0);
+            if (!(buf = malloc(total))) kt_trap(c, KT_ERR_OOM, 0, "out of memory reading the ker.caps scope");
+        }
+        size_t o = 0;
+        const char *s = c->caps_dyn, *end = s ? s + c->caps_dyn_len : NULL;
+        while (s && s < end) {
+            const char *e = memchr(s, '\001', (size_t)(end - s));
+            if (!e) e = end;
+            size_t pl = (size_t)(e - s), el = 0;
+            const char *ent = pl ? caps_table_entry(table, s, pl, &el) : NULL;
+            if (ent) {
+                if (buf) {
+                    buf[o] = '\003';
+                    memcpy(buf + o + 1, ent, el);
+                }
+                o += el + 1;
+            }
+            s = e + 1;
+        }
+        if (pass == 0) {
+            total = o;
+        } else {
+            KtStorage *out = str_alloc_unchecked(c, buf, o);
+            free(buf);
+            return out;
+        }
+    }
+    return str_alloc_unchecked(c, "", 0);
 }
 
 int kt_host_read_file(KtCtx *c, const KtStorage *path, KtStorage **out_content, KtStorage **out_err) {

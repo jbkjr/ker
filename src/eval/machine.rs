@@ -387,6 +387,10 @@ pub(crate) struct Machine<'p, 'h> {
     pub(crate) prog: &'p Program,
     moves: &'p Moves,
     pub(super) host: &'h mut dyn HostEnv,
+    /// v1.2 Wave 6A (DB-1): the dynamic `ker.caps` scope, the restricted
+    /// packages whose code is active on the stack (`\u{1}`-separated, see
+    /// `crate::pkg::scope` and [`crate::host::caps_dyn_union`]).
+    pub(super) caps_dyn: String,
     /// `None` until the global's initializer has run.
     globals: Vec<Option<Value<'p>>>,
     /// Set when an operand reads a global before its initializer finished
@@ -504,6 +508,7 @@ impl<'p, 'h> Machine<'p, 'h> {
             prog,
             moves,
             host,
+            caps_dyn: String::new(),
             globals: Vec::new(),
             uninit_read: std::cell::Cell::new(None),
             stack: Vec::new(),
@@ -653,7 +658,12 @@ impl<'p, 'h> Machine<'p, 'h> {
         let env = std::mem::take(&mut self.env);
         let ev = std::mem::take(&mut self.pending_ev);
         let (f, tail) = (self.func, self.tail);
+        // The nested call (an isolate, a builtin's callback) starts in the
+        // caller's dynamic `ker.caps` scope; a trap inside it never leaves
+        // its packages behind.
+        let caps_dyn = self.caps_dyn.clone();
         let r = self.enter(func, args).and_then(|s| self.run(s));
+        self.caps_dyn = caps_dyn;
         self.stack = stack;
         self.env = env;
         self.pending_ev = ev;
@@ -943,6 +953,9 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// Run `func(args)` to completion on a fresh stack.
     pub(crate) fn call(&mut self, func: FnId, args: Vec<Value<'p>>) -> R<Value<'p>> {
         self.stack.clear();
+        // Each entry (`main`, a test, a global's initializer) starts with no
+        // restricted package active (a trapped test leaves none behind).
+        self.caps_dyn.clear();
         self.law_base = 0;
         self.depth_limit = MAX_EVAL_FRAMES;
         let r = self.enter(func, args).and_then(|s| self.run(s));

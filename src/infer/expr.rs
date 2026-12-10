@@ -58,7 +58,8 @@ impl<'r> Infer<'r> {
             ValueRef::Def(d) => {
                 if let Some(sc) = self.out.schemes.get(&d).cloned() {
                     let open = matches!(r.def(d).kind, DefKind::Fn | DefKind::ImplMethod);
-                    self.instantiate(&sc, e.span, name, open)
+                    let t = self.instantiate(&sc, e.span, name, open);
+                    self.certified_call(d, t)
                 } else if let Some(t) = self.mono.get(&d).cloned() {
                     t
                 } else if let Some(t) = self.out.def_types.get(&d).cloned() {

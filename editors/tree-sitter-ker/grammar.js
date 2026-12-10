@@ -94,8 +94,12 @@ module.exports = grammar({
     interpolation: ($) => seq("{", repeat($._tt), "}"),
 
     // `r"..."`, `r#"..."#`, `r##"..."##`: no escapes, no interpolation,
-    // may span lines. (More `#`s would need an external scanner.)
-    raw_string: (_) => token(choice(/r"[^"]*"/, /r#"([^"]|"[^#])*"#/, /r##"([^"]|"[^#]|"#[^#])*"##/)),
+    // may span lines, and end at the first `"`, `"#` or `"##`. (More `#`s
+    // would need an external scanner.) Each pattern is the delimiter's
+    // automaton spelled out: a run of quotes is either followed by an
+    // ordinary character (and the body goes on) or closes the string, so
+    // `r#"a""#` and `r##"a"#b"##` parse.
+    raw_string: (_) => token(choice(/r"[^"]*"/, /r#"([^"]|"+[^"#])*"+#/, /r##"([^"]|"("|#")*[^"#]|"("|#")*#[^"#])*"("|#")*##/)),
 
     float: (_) => token(choice(/[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?/, /[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*/)),
     integer: (_) => /[0-9][0-9_]*/,

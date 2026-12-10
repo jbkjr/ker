@@ -1,10 +1,13 @@
 "use strict";
 // Ker for VS Code and Cursor: a zero-dependency LSP client for `ker lsp`.
 //
-// Only Node built-ins (`child_process`, `url`) and the editor's `vscode`
-// API. `createClient(vscodeApi, spawnFn)` takes both as arguments so
-// `test/lsp_e2e.mjs` drives this exact code against the real server.
+// Only Node built-ins (`child_process`, `fs`, `path`, `url`) and the
+// editor's `vscode` API. `createClient(vscodeApi, spawnFn)` takes both as
+// arguments so `test/lsp_e2e.mjs` drives this exact code against the real
+// server.
 const childProcess = require("child_process");
+const fs = require("fs");
+const path = require("path");
 const { fileURLToPath } = require("url");
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -45,10 +48,36 @@ function isKerDocument(doc) {
   return doc.languageId === "ker" || MANIFEST.test(doc.uri.path || "");
 }
 
+/**
+ * The server executable as an absolute path. The server starts in the
+ * workspace folder, so a bare name left to the OS could run a `ker` planted
+ * there (a relative or empty PATH entry, or Windows' current-directory
+ * lookup): it is looked up here on the absolute PATH entries only. A
+ * relative path with a separator would resolve inside the workspace too, and
+ * is refused.
+ */
+function resolveExecutable(cmd, env = process.env, platform = process.platform) {
+  if (path.isAbsolute(cmd)) return cmd;
+  if (cmd.includes("/") || cmd.includes("\\")) throw new Error(`"ker.server.path" must be an absolute path or a bare command name, not ${JSON.stringify(cmd)}`);
+  const exts = platform === "win32" ? ["", ...(env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)] : [""];
+  for (const dir of (env.PATH || "").split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    for (const ext of exts) {
+      const full = path.join(dir, cmd + ext);
+      try {
+        if (!fs.statSync(full).isFile()) continue;
+        if (platform !== "win32") fs.accessSync(full, fs.constants.X_OK);
+        return full;
+      } catch (_) {}
+    }
+  }
+  throw new Error(`\`${cmd}\` was not found on PATH`);
+}
+
 function createClient(vscode, spawnFn = childProcess.spawn) {
   const output = vscode.window.createOutputChannel("Ker");
   const diagnostics = vscode.languages.createDiagnosticCollection("ker");
-  const st = { proc: null, nextId: 1, pending: new Map(), caps: {}, serverInfo: null, restarts: 0, stopping: false, exited: null, docs: new Map(), registered: false };
+  const st = { proc: null, nextId: 1, pending: new Map(), caps: {}, serverInfo: null, restarts: 0, stopping: false, exited: null, docs: new Map(), recovery: null };
   const subs = [];
   const log = (line) => output.appendLine(`[ker] ${line}`);
 
@@ -133,7 +162,8 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
   async function connect() {
     const folders = vscode.workspace.workspaceFolders || [];
     const cwd = folders.length && folders[0].uri.scheme === "file" ? fileURLToPath(folders[0].uri.toString()) : undefined;
-    const proc = spawnFn(serverPath(), ["lsp"], { shell: false, stdio: ["pipe", "pipe", "pipe"], cwd });
+    const cmd = resolveExecutable(serverPath());
+    const proc = spawnFn(cmd, ["lsp"], { shell: false, stdio: ["pipe", "pipe", "pipe"], cwd });
     st.proc = proc;
     st.ready = false;
     st.exited = new Promise((resolve) => {
@@ -146,7 +176,7 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
       };
       proc.on("exit", (code, signal) => finish(code == null ? signal : code));
       proc.on("error", (e) => {
-        log(`could not start ${serverPath()}: ${e.message}`);
+        log(`could not start ${cmd}: ${e.message}`);
         finish(-1);
       });
     });
@@ -154,6 +184,9 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
       log(e.message);
       proc.kill();
     };
+    // A server that dies early closes the pipe under a pending write (EPIPE):
+    // its exit is handled above, and the write error must not throw.
+    proc.stdin.on("error", (e) => log(`ker lsp stdin: ${e.message}`));
     proc.stdout.on("data", frameReader(onMessage, fatal));
     proc.stderr.on("data", (d) => log(String(d).trimEnd()));
     const init = await request("initialize", {
@@ -182,6 +215,11 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
     notify("initialized", {});
     st.docs.clear();
     for (const doc of vscode.workspace.textDocuments) didOpen(doc);
+    // After every successful `initialize` (the first start, a restart, and
+    // the automatic recovery from a crash), so a server that died before
+    // answering still ends up with exactly one set of providers, built from
+    // the live server's capabilities (its semantic-token legend).
+    register();
     st.ready = true;
     return init;
   }
@@ -199,13 +237,20 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
     }
     st.restarts += 1;
     log(`ker lsp exited (${code}); restarting once`);
-    connect().catch((e) => log(`restart failed: ${e.message}`));
+    st.recovery = connect();
+    st.recovery.catch((e) => log(`restart failed: ${e.message}`));
   }
   async function start() {
     st.stopping = false;
-    const init = await connect();
-    if (!st.registered) register();
-    return init;
+    st.recovery = null;
+    try {
+      return await connect();
+    } catch (e) {
+      // The server died before answering `initialize`: its one automatic
+      // restart (already under way) answers for this start.
+      if (st.recovery) return st.recovery;
+      throw e;
+    }
   }
   async function stop() {
     st.stopping = true;
@@ -272,7 +317,8 @@ function createClient(vscode, spawnFn = childProcess.spawn) {
     return out;
   }
   function register() {
-    st.registered = true;
+    // Idempotent: the previous registrations (if any) go first.
+    for (const s of subs.splice(0)) s.dispose();
     const L = vscode.languages;
     const W = vscode.workspace;
     const cfg = () => W.getConfiguration("ker");
@@ -447,4 +493,4 @@ function deactivate() {
   return client ? client.stop() : undefined;
 }
 
-module.exports = { activate, deactivate, createClient, frameReader };
+module.exports = { activate, deactivate, createClient, frameReader, resolveExecutable };

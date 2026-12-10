@@ -97,6 +97,31 @@ test("grammar.js evaluates and references only defined rules", () => {
   }
 });
 
+// A10: the raw-string token, under tree-sitter's longest-match lexing (the
+// longest prefix any of its patterns matches in full), is exactly the
+// literal the Ker lexer reads, so none of these leaves an ERROR node.
+test("raw strings end at their first closing delimiter, and only there", () => {
+  const { g } = loadGrammar();
+  const pats = [];
+  const collect = (x) => {
+    // The grammar runs in its own realm: its RegExps are not `instanceof RegExp` here.
+    if (Object.prototype.toString.call(x) === "[object RegExp]") pats.push(new RegExp(`^(${x.source})$`));
+    else if (x && typeof x === "object") for (const v of Object.values(x)) [].concat(v).forEach(collect);
+  };
+  collect(g.rules.raw_string({}));
+  assert.equal(pats.length, 3);
+  const token = (s) => {
+    for (let n = s.length; n > 0; n--) if (pats.some((p) => p.test(s.slice(0, n)))) return s.slice(0, n);
+    return null;
+  };
+  const whole = ['r"a"', 'r""', 'r#"a""#', 'r#""#', 'r#"a"b"#', 'r#"a"""#', 'r#"say "hi"!"#', 'r#"a\n"b"#', 'r##"a"#b"##', 'r##""##', 'r##"a"#"##', 'r##"""##', 'r##"x"#"#y"##'];
+  for (const s of whole) assert.equal(token(s), s, JSON.stringify(s));
+  // Followed by more text: the token stops at the first delimiter.
+  for (const [s, t] of [['r#"a"#b"#', 'r#"a"#'], ['r#"a""#"#', 'r#"a""#'], ['r##"x"##"##', 'r##"x"##'], ['r"a"b"', 'r"a"']]) assert.equal(token(s), t, JSON.stringify(s));
+  // Unterminated: no raw-string token at all.
+  for (const s of ['r#"a"', 'r##"a"#', 'r#"a']) assert.equal(token(s), null, JSON.stringify(s));
+});
+
 test("the Zed queries name only nodes, literals and fields of the grammar", () => {
   const { named, literals, fields } = loadGrammar();
   for (const file of ["highlights.scm", "brackets.scm", "outline.scm", "indents.scm"]) {

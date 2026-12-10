@@ -659,6 +659,24 @@ impl Confine {
     pub fn allows(&self, uri: &str) -> bool {
         self.path(uri).is_some()
     }
+
+    /// Read `uri`'s text. Unconfined, a plain read. Confined, the canonical
+    /// path checked by [`Confine::root_of`] is re-resolved component by
+    /// component from a descriptor on its authorized root, refusing every
+    /// symlink ([`crate::os_fs::ReadDir`]), and the text is read from the
+    /// descriptor that walk opened: a file swapped for a symlink (or a
+    /// directory for a link out of the workspace) between the check and the
+    /// read fails instead of being followed.
+    fn read(&self, uri: &str) -> Option<String> {
+        let path = self.path(uri)?;
+        let Some(roots) = &self.roots else {
+            return std::fs::read_to_string(path).ok();
+        };
+        let canon = crate::pkg::canonical_path(&lexical_normalize(std::path::Path::new(&path))?)?;
+        let root = roots.iter().filter(|r| canon.starts_with(&r.canonical)).max_by_key(|r| r.canonical.as_os_str().len())?;
+        let rel = canon.strip_prefix(&root.canonical).ok()?.to_str()?;
+        crate::os_fs::ReadDir::open(&root.canonical).ok()?.read_text(rel).ok()
+    }
 }
 
 impl KerdDb {
@@ -703,9 +721,10 @@ impl KerdDb {
         &self.confine
     }
     /// The on-disk text of an unopened `file:` module, as a check reads it
-    /// (never outside the authorized roots).
+    /// (never outside the authorized roots, even if the file is swapped
+    /// for a symlink while it is read).
     pub fn disk_text(&self, uri: &str) -> Option<String> {
-        std::fs::read_to_string(self.confine.path(uri)?).ok()
+        self.confine.read(uri)
     }
     pub fn uris(&self) -> impl Iterator<Item = &str> {
         self.files.keys().map(String::as_str)
@@ -1550,6 +1569,9 @@ impl KerdDb {
         let r = &c.resolved;
         let mut doc = String::new();
         let mut label = None;
+        // A definition's parameter byte ranges, recorded as its label is
+        // built; other labels are printed types, split at top-level commas.
+        let mut spans = Vec::new();
         if segs.len() == 1 {
             if let Some(b) = e.nodes.locals(offset).into_iter().rev().find(|b| b.name == name) {
                 if let Some(ty) = c.typed.binder_types.get(&b.id) {
@@ -1562,8 +1584,10 @@ impl KerdDb {
             match v {
                 ValueRef::Def(d) if r.fn_decl(d).is_some() => {
                     let f = r.fn_decl(d)?;
-                    let sig = crate::tools::signature(c, d);
-                    label = Some(if f.ext.is_some() { format!("extern \"C\" {sig}") } else { sig });
+                    let (sig, ps) = crate::tools::signature_params(c, d);
+                    let prefix = if f.ext.is_some() { "extern \"C\" " } else { "" };
+                    spans = ps.into_iter().map(|(a, z)| (a + prefix.len(), z + prefix.len())).collect();
+                    label = Some(format!("{prefix}{sig}"));
                     let di = r.def(d);
                     let attached = docgen::doc_text(&docgen::attached(c.sources.get(di.source), &r.modules[di.module].comments, r.item(d).span.start));
                     doc = [def_facts(c, d).0, attached].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
@@ -1575,8 +1599,12 @@ impl KerdDb {
             }
         }
         let label = label?;
-        let open_at = label.find(&format!("{last}("))? + last.len();
-        let params = split_params(&label, open_at)?;
+        let params = if spans.is_empty() {
+            let open_at = label.find(&format!("{last}("))? + last.len();
+            split_params(&label, open_at)?
+        } else {
+            spans
+        };
         let active_parameter = commas.min(params.len().saturating_sub(1));
         Some(SignatureHelp { label, params, doc, active_parameter })
     }

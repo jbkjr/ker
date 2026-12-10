@@ -487,6 +487,137 @@ fn every_restricted_package_on_the_call_chain_must_grant_the_scope() {
     assert!(!out.contains("a env secret: Ok"), "{out}");
 }
 
+/// Wave 6A (DB-1, F1): `b` is granted the secret, `a` is not. A closure or
+/// constant of `b` that `a` runs (through a closure call, a std
+/// higher-order function, a public or private package constant) runs
+/// under `a`'s grants too: the scope follows the dynamic call chain, not
+/// only the static one. The root package passing `b`'s closure around is
+/// never restricted, and an effect or trap that leaves `a`'s code early
+/// leaves no restriction behind.
+const DYN_B: &str = r#"pub let reader = fn(p: String) { show_read(p) }
+
+let helper = fn(p: String) { show_read(p) }
+
+total fn show_read(p: String) -> String ! ReadFS {
+  match read_file(p) {
+    Ok(s) => "read {s}",
+    Err(e) => "denied {show(e.kind())}",
+  }
+}
+
+pub fn load(p: String) -> String ! ReadFS {
+  helper(p)
+}
+
+pub fn read_allowed(p: String) -> String ! ReadFS {
+  show_read(p)
+}
+
+pub fn make_reader() -> (String) -> String ! ReadFS {
+  fn(p) { show_read(p) }
+}
+
+pub total fn get_env(n: String) -> String ! Env {
+  show(env_var(n))
+}
+
+pub fn make_env() -> (String) -> String ! Env {
+  fn(n) { get_env(n) }
+}
+
+pub total fn read_total(p: String) -> String ! ReadFS {
+  show_read(p)
+}
+"#;
+
+const DYN_A: &str = r#"use b
+
+pub fn via_global(p: String) -> String ! ReadFS {
+  b::reader(p)
+}
+
+pub fn via_load(p: String) -> String ! ReadFS {
+  b::load(p)
+}
+
+pub total fn invoke(f: (String) -> String ! e, p: String) -> String ! e {
+  f(p)
+}
+
+pub total fn invoke_all(f: (String) -> String ! e, ps: Array[String]) -> Array[String] ! e {
+  map(ps, f)
+}
+
+pub fn make_closure() -> (String) -> String ! ReadFS {
+  fn(p) { b::read_total(p) }
+}
+"#;
+
+const DYN_APP: &str = r#"use a
+use b
+
+fn main() ! {Console, Env, ReadFS} {
+  println("b direct: " ++ b::read_allowed("secret/s.txt"))
+  println("a via b's constant: " ++ a::via_global("secret/s.txt"))
+  println("a via b's private constant: " ++ a::via_load("secret/s.txt"))
+  println("a invokes b's closure: " ++ a::invoke(b::make_reader(), "secret/s.txt"))
+  println("a maps b's closure: " ++ show(a::invoke_all(b::make_reader(), ["pub/p.txt", "secret/s.txt"])))
+  println("a invokes b's env closure: " ++ a::invoke(b::make_env(), "KER_V12_SECRET"))
+  println("a's own closure: " ++ (a::make_closure())("secret/s.txt"))
+  println("app invokes b's closure: " ++ (b::make_reader())("secret/s.txt"))
+  let thrown = attempt(fn() { a::invoke(fn(p) { throw("boom {p}") }, "x") })
+  println("thrown through a: " ++ show(thrown))
+  println("b after the throw: " ++ b::read_allowed("secret/s.txt"))
+  let trapped = isolate::run(fn() {
+    a::invoke(fn(p) {
+      panic("trap in a")
+      p
+    }, "x")
+  })
+  println("trapped in a: " ++ (match trapped {
+    Ok(_) => "ok",
+    Err(_) => "trapped",
+  }))
+  println("b after the trap: " ++ b::read_allowed("secret/s.txt"))
+}
+"#;
+
+#[test]
+fn closures_and_constants_run_under_every_restricted_caller_s_scope() {
+    let t = TempDir::new("dynscope");
+    t.write("b/ker.toml", &manifest("b", &[]));
+    t.write("b/src/lib.ker", DYN_B);
+    t.write("a/ker.toml", &manifest("a", &["b"]));
+    t.write("a/src/lib.ker", DYN_A);
+    t.write("app/ker.toml", &manifest("app", &["a", "b"]));
+    t.write("app/src/main.ker", DYN_APP);
+    t.write("app/pub/p.txt", "P");
+    t.write("app/secret/s.txt", "S");
+    let app = t.path("app");
+    grant_all(
+        &app,
+        &[("a", "caps = [\"ReadFS\"]\nread_dirs = [\"pub\"]"), ("b", "caps = [\"Env\", \"ReadFS\"]\nenv_vars = [\"KER_V12_SECRET\"]\nread_dirs = [\"pub\", \"secret\"]")],
+    );
+    let envs = [("KER_V12_SECRET", OsString::from("s3cr3t"))];
+    let out = parity_env(&app, ".", &envs);
+    let want = [
+        "b direct: read S",
+        "a via b's constant: denied PermissionDenied",
+        "a via b's private constant: denied PermissionDenied",
+        "a invokes b's closure: denied PermissionDenied",
+        "a maps b's closure: [\"read P\", \"denied PermissionDenied\"]",
+        "a invokes b's env closure: Err(IoError(PermissionDenied, \"\", \"E_ENV_DENIED: ker.caps: dependency `a` may not read this environment variable\"))",
+        "a's own closure: denied PermissionDenied",
+        "app invokes b's closure: read S",
+        "thrown through a: Err(\"boom x\")",
+        "b after the throw: read S",
+        "trapped in a: trapped",
+        "b after the trap: read S",
+    ];
+    assert_eq!(out.lines().collect::<Vec<_>>(), want, "{out}");
+    assert!(!out.contains("s3cr3t"), "{out}");
+}
+
 const SPAWNER: &str = r#"use std::process
 
 pub fn env_of() -> String ! {process::Process} {
