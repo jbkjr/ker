@@ -277,7 +277,7 @@ impl<'r> Infer<'r> {
                     .iter()
                     .copied()
                     .find(|j| !consumed[*j] && open_j.is_none_or(|o| *j < o) && self.s.identical(&args, &al[*j].1))
-                    .or(open_j)
+                    .or(open_j.filter(|j| !consumed[*j]))
                     .or_else(|| cands.iter().copied().find(|j| !consumed[*j] && !self.s.args_apart(&args, &al[*j].1)));
                 let dup = if pick.is_none() { cands.iter().copied().find(|j| !self.s.args_apart(&args, &al[*j].1)) } else { None };
                 if let Some(j) = pick.or(dup) {

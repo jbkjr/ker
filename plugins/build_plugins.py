@@ -54,7 +54,9 @@ def verify_manifest_caps(manifest_path: Path, src_path: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build Ker v1.1 accelerator plugins")
     parser.add_argument(
+        "--out",
         "--out-dir",
+        dest="out_dir",
         default=None,
         help="Output directory for compiled plugins (default: plugins/build)",
     )

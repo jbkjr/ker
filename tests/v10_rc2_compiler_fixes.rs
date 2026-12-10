@@ -356,21 +356,21 @@ fn item06_emit_stablehlo_refuses_a_symlinked_output() {
 }
 
 // ============================================================================
-// 7. Release version 1.0.0
+// 7. Release version 1.1.0
 // ============================================================================
 
 #[test]
-fn item07_version_is_1_0_0() {
+fn item07_version_is_1_1_0() {
     let t = TempDir::new("version");
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
-    assert_eq!(ker::pkg::TOOL_VERSION, "1.0.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+    assert_eq!(ker::pkg::TOOL_VERSION, "1.1.0");
     let o = ker_in(&t.0, &["--version"]);
     assert_eq!(code(&o), 0, "{}", both(&o));
-    assert_eq!(text(&o.stdout).trim(), "ker 1.0.0");
+    assert_eq!(text(&o.stdout).trim(), "ker 1.1.0");
     t.write("k.ker", KERNEL);
     let o = ker_in(&t.0, &["check", "--json", "k.ker"]);
     assert_eq!(code(&o), 0, "{}", both(&o));
-    assert!(text(&o.stdout).contains("\"tool_version\": \"1.0.0\""), "{}", text(&o.stdout));
+    assert!(text(&o.stdout).contains("\"tool_version\": \"1.1.0\""), "{}", text(&o.stdout));
 }
 
 // ============================================================================

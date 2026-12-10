@@ -401,7 +401,7 @@ kill rate: 100.0% (212/212)
 
 | Option | Effect |
 |--------|--------|
-| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 1.0.0) |
+| `--json` | prints the report in the tool protocol (protocol 2, `tool_version` 1.1.0) |
 | `--min-kill N` | fails when the kill rate is below N percent |
 | `--timeout SECS` | bounds each test run |
 | `--list` | shows the mutants without running anything |

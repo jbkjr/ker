@@ -328,7 +328,25 @@ impl Donations<'_> {
     fn block(&mut self, b: &Block) {
         for s in &b.stmts {
             match s {
-                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Expr(value) | Stmt::With { expr: value, .. } => self.expr(value),
+                Stmt::Let { pat, value, .. } => {
+                    self.expr(value);
+                    for (id, _) in pat.binders() {
+                        self.live.remove(&id);
+                    }
+                }
+                Stmt::Var { id, value, .. } => {
+                    self.expr(value);
+                    self.live.remove(id);
+                }
+                Stmt::With { pat, expr: value, .. } => {
+                    self.expr(value);
+                    if let Some(p) = pat {
+                        for (id, _) in p.binders() {
+                            self.live.remove(&id);
+                        }
+                    }
+                }
+                Stmt::Expr(value) => self.expr(value),
                 Stmt::Assign { target, value, .. } => {
                     for seg in &target.segs {
                         if let PlaceSeg::Index(i) = seg {

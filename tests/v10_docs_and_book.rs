@@ -244,6 +244,17 @@ fn assert_eval_native_asan_parity(label: &str, cwd: &Path, file: &Path) {
         "{} leaked native heap memory (`live_bytes != 0`):\n{}",
         label, exit_line
     );
+    if let Some(dev_live) = exit_line
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("device_live_bytes="))
+        .and_then(|v| v.parse::<i64>().ok())
+    {
+        assert_eq!(
+            dev_live, 0,
+            "{} leaked device memory (`device_live_bytes != 0`):\n{}",
+            label, exit_line
+        );
+    }
 }
 
 /// Test 1: `ker doc --test` passes with 0 failed and 0 skipped across `README.md`,
@@ -259,7 +270,11 @@ fn test1_ker_doc_test_all_markdown_docs_zero_failed_zero_skipped() {
     assert!(tutorial_pass >= 11, "TUTORIAL.md expected >= 11 doctests, got {}", tutorial_pass);
 
     let ref_files = sorted_markdown_files(&root.join("docs/reference"));
-    assert!(ref_files.len() >= 5, "expected >= 5 reference chapters, got {}", ref_files.len());
+    assert!(ref_files.len() >= 6, "expected >= 6 reference chapters, got {}", ref_files.len());
+    assert!(
+        ref_files.iter().any(|p| p.file_name().and_then(|s| s.to_str()) == Some("06-hardware-acceleration.md")),
+        "missing docs/reference/06-hardware-acceleration.md"
+    );
     let mut ref_total = 0;
     for path in &ref_files {
         let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
@@ -630,4 +645,72 @@ fn test4_all_examples_pass_fmt_check_test_and_native_asan_parity() {
     }
 
     assert!(native_verified >= 9, "expected >= 9 native-verified examples, got {}", native_verified);
+}
+
+/// Test 5 (v1.1): Reference Chapter 6 (`docs/reference/06-hardware-acceleration.md`)
+/// passes `ker doc --test --json` (0 failed, 0 skipped), `ker fmt --check`,
+/// `ker check --strict`, `ker test`, and `--eval == --native-only --asan --stats`
+/// with `live_bytes == 0` and `device_live_bytes == 0`.
+#[test]
+fn test5_reference_ch6_hardware_acceleration_docs_gate() {
+    let root = repo_root();
+    let rel = "docs/reference/06-hardware-acceleration.md";
+    let (passed, _, _) = run_doc_test_json(rel);
+    assert!(passed >= 10, "{} expected >= 10 doctests, got {}", rel, passed);
+
+    let md = std::fs::read_to_string(root.join(rel)).expect("read ch6");
+    let tmp = TempDir::new("ch6-snippets");
+    let mut in_fence: Option<(usize, &str)> = None;
+    let mut buf = String::new();
+    let mut runnable = 0usize;
+    let mut compile_fail = 0usize;
+    for (idx, line) in md.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some((start_line, kind)) = in_fence {
+            if trimmed == "```" {
+                let src = std::mem::take(&mut buf);
+                let label = format!("{}:L{}", rel, start_line);
+                let f = tmp.path().join(format!("ch6_{}.ker", start_line));
+                std::fs::write(&f, &src).expect("write ch6 snippet");
+                let fs = f.to_str().unwrap();
+
+                let fmt = run_ker(tmp.path(), &["fmt", "--check", fs]);
+                assert!(fmt.status.success(), "{} failed `ker fmt --check`:\n{}", label, String::from_utf8_lossy(&fmt.stderr));
+
+                if kind == "compile_fail" {
+                    compile_fail += 1;
+                    let chk = run_ker(tmp.path(), &["check", "--strict", fs]);
+                    assert!(!chk.status.success(), "{} compile_fail passed `ker check --strict`", label);
+                } else if kind == "run" {
+                    runnable += 1;
+                    let chk = run_ker(tmp.path(), &["check", "--strict", fs]);
+                    assert!(chk.status.success(), "{} failed `ker check --strict`:\n{}{}", label, String::from_utf8_lossy(&chk.stdout), String::from_utf8_lossy(&chk.stderr));
+                    if has_tests_or_laws(&src) {
+                        let tst = run_ker(tmp.path(), &["test", fs]);
+                        let tout = String::from_utf8_lossy(&tst.stdout);
+                        assert!(tst.status.success() && tout.contains("0 failed"), "{} failed `ker test`:\n{}{}", label, tout, String::from_utf8_lossy(&tst.stderr));
+                    }
+                    if src.contains("fn main(") {
+                        assert_eval_native_asan_parity(&label, tmp.path(), &f);
+                    }
+                } else if kind == "no_run" {
+                    let chk = run_ker(tmp.path(), &["check", "--strict", fs]);
+                    assert!(chk.status.success(), "{} no_run failed `ker check --strict`:\n{}{}", label, String::from_utf8_lossy(&chk.stdout), String::from_utf8_lossy(&chk.stderr));
+                }
+                in_fence = None;
+            } else {
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        } else if trimmed == "```ker" {
+            in_fence = Some((idx + 1, "run"));
+        } else if trimmed == "```ker,compile_fail" {
+            in_fence = Some((idx + 1, "compile_fail"));
+        } else if trimmed == "```ker,no_run" {
+            in_fence = Some((idx + 1, "no_run"));
+        }
+    }
+    assert!(in_fence.is_none(), "unterminated fence in {}", rel);
+    assert!(runnable >= 4, "expected >= 4 runnable blocks in ch6, got {}", runnable);
+    assert!(compile_fail >= 5, "expected >= 5 compile_fail blocks in ch6, got {}", compile_fail);
 }

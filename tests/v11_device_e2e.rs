@@ -1,0 +1,1202 @@
+//! v1.1 Wave 11-2A: End-to-End Live Metal GPU & OpenXLA PJRT Conformance Suite.
+//!
+//! Builds the real C11 / Objective-C++ accelerator plugins via
+//! `python3 plugins/build_plugins.py --out <tmpdir>`, generates SHA-256-pinned
+//! `ker.caps` files, and compiles & runs real `.ker` programs via
+//! `ker run --native-only --asan --stats` against `ker run --eval`:
+//!   1. Live Apple Silicon Metal / MPSGraph GPU (`#[cfg(target_os = "macos")]`):
+//!      - F32 & F16 MLP forward + `ad::value_and_grad` 50-step training loops
+//!      - F32 CNN (`conv2d` + `ad::grad`) & Transformer attention (`gather` +
+//!        `matmul` + `softmax` + `layernorm` + `ad::grad`)
+//!      - Out-of-bounds `gather` (`-1`, `dim`, `2^32 + 1 = 4294967297`) trapping
+//!        with exit 3 (`bounds: tensor index`) before any subsequent `println`
+//!      - F64 kernel & upload throwing `DeviceError::DtypeUnsupported` identically
+//!        on `--eval` and `--native-only`
+//!      - Loader security: tampered byte (`E_DEVICE_PLUGIN_DIGEST_MISMATCH`),
+//!        symlinked plugin (`E_DEVICE_PLUGIN_SYMLINK`), group/world-writable
+//!        plugin (`E_DEVICE_PLUGIN_MUTABLE`), and unpinned device
+//!        (`E_DEVICE_PLUGIN_UNPINNED`)
+//!   2. Real OpenXLA PJRT C-API v0 (`pjrt_ref`, macOS + Linux):
+//!      - F64, F32, and F16 MLP forward + `ad::value_and_grad` 20-step training loops
+//!      - Out-of-bounds `gather` (`-1`, `dim`, `4294967297`) trapping exit 3
+//!   3. Zero-bloat non-`Device` binary linkage gate (`nm` / `nm -u`).
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+const KER: &str = env!("CARGO_BIN_EXE_ker");
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(tag: &str) -> Self {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let p = base.join(format!(
+            "ker-v11-e2e-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        // Ensure the temp dir itself is owner-only writable (0700) so rt_device's
+        // directory walk never rejects it regardless of process umask.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(p.canonicalize().unwrap())
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let p = self.0.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn dylib_ext() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    }
+}
+
+struct BuiltPlugins {
+    dir: PathBuf,
+}
+
+fn built_plugins() -> &'static BuiltPlugins {
+    static BUILT: OnceLock<BuiltPlugins> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("v11-e2e-plugins-{}", std::process::id()));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = repo_root().join("plugins/build_plugins.py");
+        let o = Command::new("python3")
+            .arg(&script)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .expect("spawn python3 plugins/build_plugins.py");
+        assert!(
+            o.status.success(),
+            "plugins/build_plugins.py failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        BuiltPlugins {
+            dir: out_dir.canonicalize().unwrap(),
+        }
+    })
+}
+
+fn sha256_path(path: &Path) -> String {
+    let bytes = std::fs::read(path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+    ker::sha256::sha256_hex(&bytes)
+}
+
+fn copy_owned_0644(src: &Path, dst: &Path) -> PathBuf {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::copy(src, dst)
+        .unwrap_or_else(|e| panic!("copy {} -> {}: {}", src.display(), dst.display(), e));
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+    dst.canonicalize().unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn stage_metal_caps(t: &Temp) -> (PathBuf, PathBuf) {
+    let bp = built_plugins();
+    let plugin = copy_owned_0644(
+        &bp.dir.join("libker_metal.dylib"),
+        &t.path("plugins/libker_metal.dylib"),
+    );
+    let manifest = copy_owned_0644(
+        &repo_root().join("plugins/ker_metal/ker_metal.accel.toml"),
+        &t.path("plugins/ker_metal.accel.toml"),
+    );
+    let caps = format!(
+        "[device.metal]\n\
+         plugin = \"{}\"\n\
+         digest = \"sha256:{}\"\n\
+         manifest = \"{}\"\n\
+         manifest_digest = \"sha256:{}\"\n\
+         abi = 1\n\
+         target = \"metal:0\"\n",
+        plugin.display(),
+        sha256_path(&plugin),
+        manifest.display(),
+        sha256_path(&manifest),
+    );
+    t.file("ker.caps", &caps);
+    (plugin, manifest)
+}
+
+fn stage_pjrt_ref_caps(t: &Temp) -> (PathBuf, PathBuf, PathBuf) {
+    let bp = built_plugins();
+    let ext = dylib_ext();
+    let plugin = copy_owned_0644(
+        &bp.dir.join(format!("libker_pjrt.{ext}")),
+        &t.path(&format!("plugins/libker_pjrt.{ext}")),
+    );
+    let provider = copy_owned_0644(
+        &bp.dir.join(format!("libker_pjrt_cpu_ref.{ext}")),
+        &t.path(&format!("plugins/libker_pjrt_cpu_ref.{ext}")),
+    );
+    let manifest = copy_owned_0644(
+        &repo_root().join("plugins/ker_pjrt/ker_pjrt_cpu_ref.accel.toml"),
+        &t.path("plugins/ker_pjrt_cpu_ref.accel.toml"),
+    );
+    let caps = format!(
+        "[device.pjrt_ref]\n\
+         plugin = \"{}\"\n\
+         digest = \"sha256:{}\"\n\
+         manifest = \"{}\"\n\
+         manifest_digest = \"sha256:{}\"\n\
+         provider = \"{}\"\n\
+         provider_digest = \"sha256:{}\"\n\
+         abi = 1\n\
+         target = \"pjrt:cpu_ref\"\n",
+        plugin.display(),
+        sha256_path(&plugin),
+        manifest.display(),
+        sha256_path(&manifest),
+        provider.display(),
+        sha256_path(&provider),
+    );
+    t.file("ker.caps", &caps);
+    (plugin, provider, manifest)
+}
+
+fn ker_cmd(args: &[&str], dir: &Path) -> Output {
+    Command::new(KER)
+        .args(args)
+        .current_dir(dir)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .env("KER_CACHE_DIR", std::env::temp_dir().join("ker-v11-e2e-cache"))
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+        .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        .env_remove("KER_TARGET_DIR")
+        .output()
+        .unwrap_or_else(|e| panic!("spawn ker {args:?}: {e}"))
+}
+
+fn text(o: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn assert_no_sanitizer(label: &str, stderr: &str) {
+    for bad in [
+        "AddressSanitizer",
+        "UndefinedBehaviorSanitizer",
+        "LeakSanitizer",
+        "runtime error:",
+        "SUMMARY: AddressSanitizer",
+        "SUMMARY: UndefinedBehaviorSanitizer",
+    ] {
+        assert!(!stderr.contains(bad), "{label}: sanitizer report ({bad}):\n{stderr}");
+    }
+}
+
+#[derive(Debug)]
+struct ExitStats {
+    live_bytes: i64,
+    device_live_bytes: i64,
+    device_donations: i64,
+    #[allow(dead_code)]
+    device_donation_misses: i64,
+}
+
+fn parse_exit_stats(stdout: &str) -> (String, ExitStats) {
+    let mut clean = String::new();
+    let mut exit_line = None;
+    for line in stdout.lines() {
+        if line.starts_with("STATS ") {
+            if line.starts_with("STATS label=exit ") {
+                exit_line = Some(line);
+            }
+        } else {
+            clean.push_str(line);
+            clean.push('\n');
+        }
+    }
+    let line = exit_line
+        .unwrap_or_else(|| panic!("missing `STATS label=exit ` line in stdout:\n{stdout}"));
+    let get = |key: &str| -> i64 {
+        line.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("missing `{key}` in stats line: {line}"))
+    };
+    let stats = ExitStats {
+        live_bytes: get("live_bytes="),
+        device_live_bytes: get("device_live_bytes="),
+        device_donations: get("device_donations="),
+        device_donation_misses: get("device_donation_misses="),
+    };
+    (clean, stats)
+}
+
+fn run_eval_and_native_asan(label: &str, dir: &Path, file: &str) -> (String, String, ExitStats) {
+    let ev = ker_cmd(&["run", "--eval", file], dir);
+    let (ev_out, ev_err) = text(&ev);
+    assert!(
+        ev.status.success(),
+        "{label}: `ker run --eval` failed ({:?}):\nstdout:\n{ev_out}\nstderr:\n{ev_err}",
+        ev.status.code()
+    );
+
+    let nat = ker_cmd(&["run", "--native-only", "--asan", "--stats", file], dir);
+    let (nat_raw, nat_err) = text(&nat);
+    assert_no_sanitizer(label, &nat_err);
+    assert!(
+        nat.status.success(),
+        "{label}: `ker run --native-only --asan --stats` failed ({:?}):\nstdout:\n{nat_raw}\nstderr:\n{nat_err}",
+        nat.status.code()
+    );
+
+    let (nat_out, stats) = parse_exit_stats(&nat_raw);
+    assert_eq!(
+        stats.live_bytes, 0,
+        "{label}: host heap leak (live_bytes={})",
+        stats.live_bytes
+    );
+    assert_eq!(
+        stats.device_live_bytes, 0,
+        "{label}: device memory leak (device_live_bytes={})",
+        stats.device_live_bytes
+    );
+    (ev_out, nat_out, stats)
+}
+
+/// Extract all floating-point numbers from a line (handles `tensor([...])` and `key=val`).
+fn extract_floats(s: &str) -> Vec<f64> {
+    let mut nums = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        let starts_num = c.is_ascii_digit()
+            || ((c == '-' || c == '+')
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] as char).is_ascii_digit());
+        if starts_num {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_digit() || ch == '.' {
+                    i += 1;
+                } else if (ch == 'e' || ch == 'E') && i + 1 < bytes.len() {
+                    i += 1;
+                    if (bytes[i] as char) == '+' || (bytes[i] as char) == '-' {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = s[start..i].parse::<f64>() {
+                nums.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    nums
+}
+
+fn assert_lines_close(label: &str, eval_out: &str, native_out: &str, tol: f64) {
+    let el: Vec<&str> = eval_out.lines().collect();
+    let nl: Vec<&str> = native_out.lines().collect();
+    assert_eq!(
+        el.len(),
+        nl.len(),
+        "{label}: line count mismatch\n--- eval ---\n{eval_out}\n--- native ---\n{native_out}"
+    );
+    for (idx, (a, b)) in el.iter().zip(nl.iter()).enumerate() {
+        if a == b {
+            continue;
+        }
+        let na = extract_floats(a);
+        let nb = extract_floats(b);
+        assert!(
+            !na.is_empty() && na.len() == nb.len(),
+            "{label} line {}: non-numeric mismatch:\n  eval:   {a}\n  native: {b}",
+            idx + 1
+        );
+        for (j, (x, y)) in na.iter().zip(nb.iter()).enumerate() {
+            let diff = (x - y).abs();
+            let scale = x.abs().max(y.abs()).max(1.0);
+            assert!(
+                diff <= tol * scale,
+                "{label} line {} num {}: eval={x} native={y} diff={diff} > tol={tol} (scale={scale})\n  eval:   {a}\n  native: {b}",
+                idx + 1,
+                j
+            );
+        }
+    }
+}
+
+fn parse_key_f64(out: &str, key: &str) -> f64 {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(key))
+        .unwrap_or_else(|| panic!("missing `{key}` in:\n{out}"));
+    line[key.len()..]
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("failed to parse `{line}`: {e}"))
+}
+
+/// Build an MLP forward + `ad::value_and_grad` training-loop program for any
+/// `(device_name, dtype, cast, steps)`.
+fn mlp_training_program(device: &str, dtype: &str, cast: &str, steps: usize) -> String {
+    format!(
+        r#"@kernel
+total fn mlp_fwd(
+  w1: Tensor[{dtype}, (Fin[4], Fin[6])],
+  b1: Tensor[{dtype}, Fin[6]],
+  w2: Tensor[{dtype}, (Fin[6], Fin[2])],
+  b2: Tensor[{dtype}, Fin[2]],
+  x: Tensor[{dtype}, (Fin[4], Fin[4])],
+) -> Tensor[{dtype}, (Fin[4], Fin[2])] {{
+  let b1_b: Tensor[{dtype}, (Fin[4], Fin[6])] = tensor::broadcast(b1)
+  let h = tensor::relu(x @ w1 + b1_b)
+  let b2_b: Tensor[{dtype}, (Fin[4], Fin[2])] = tensor::broadcast(b2)
+  h @ w2 + b2_b
+}}
+
+total fn mlp_loss(
+  p: (
+    Tensor[{dtype}, (Fin[4], Fin[6])],
+    Tensor[{dtype}, Fin[6]],
+    Tensor[{dtype}, (Fin[6], Fin[2])],
+    Tensor[{dtype}, Fin[2]],
+  ),
+) -> {dtype} {{
+  let (w1, b1, w2, b2) = p
+  let xf: Tensor[Float, (Fin[4], Fin[4])] = tensor::from_array([
+    0.5, -0.25, 0.75, 0.1,
+    -0.4, 0.8, -0.2, 0.3,
+    0.2, 0.6, -0.5, 0.4,
+    -0.7, -0.1, 0.9, -0.3,
+  ])
+  let tf: Tensor[Float, (Fin[4], Fin[2])] = tensor::from_array([
+    1.0, -0.5,
+    -0.5, 1.0,
+    0.75, 0.25,
+    -0.25, 0.5,
+  ])
+  let x: Tensor[{dtype}, (Fin[4], Fin[4])] = tensor::{cast}(xf)
+  let target: Tensor[{dtype}, (Fin[4], Fin[2])] = tensor::{cast}(tf)
+  let pred = mlp_fwd(w1, b1, w2, b2, x)
+  let diff = pred - target
+  let invf: Tensor[Float, (Fin[4], Fin[2])] = tensor::full(0.125)
+  let inv: Tensor[{dtype}, (Fin[4], Fin[2])] = tensor::{cast}(invf)
+  tensor::reduce_sum(diff * diff * inv)
+}}
+
+@kernel
+total fn sgd_step(
+  w1: Tensor[{dtype}, (Fin[4], Fin[6])],
+  b1: Tensor[{dtype}, Fin[6]],
+  w2: Tensor[{dtype}, (Fin[6], Fin[2])],
+  b2: Tensor[{dtype}, Fin[2]],
+  gw1: Tensor[{dtype}, (Fin[4], Fin[6])],
+  gb1: Tensor[{dtype}, Fin[6]],
+  gw2: Tensor[{dtype}, (Fin[6], Fin[2])],
+  gb2: Tensor[{dtype}, Fin[2]],
+) -> (
+  Tensor[{dtype}, (Fin[4], Fin[6])],
+  Tensor[{dtype}, Fin[6]],
+  Tensor[{dtype}, (Fin[6], Fin[2])],
+  Tensor[{dtype}, Fin[2]],
+) {{
+  let lr1: Tensor[{dtype}, (Fin[4], Fin[6])] = tensor::{cast}(tensor::full(0.05))
+  let lrb1: Tensor[{dtype}, Fin[6]] = tensor::{cast}(tensor::full(0.05))
+  let lr2: Tensor[{dtype}, (Fin[6], Fin[2])] = tensor::{cast}(tensor::full(0.05))
+  let lrb2: Tensor[{dtype}, Fin[2]] = tensor::{cast}(tensor::full(0.05))
+  (w1 - lr1 * gw1, b1 - lrb1 * gb1, w2 - lr2 * gw2, b2 - lrb2 * gb2)
+}}
+
+fn train() -> Unit ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let w1f: Tensor[Float, (Fin[4], Fin[6])] = tensor::from_array([
+    0.10, -0.20, 0.15, -0.05, 0.25, -0.15,
+    -0.12, 0.18, -0.22, 0.08, -0.10, 0.20,
+    0.05, 0.14, -0.08, 0.19, -0.16, 0.11,
+    -0.18, -0.07, 0.21, -0.13, 0.09, 0.04,
+  ])
+  let b1f: Tensor[Float, Fin[6]] = tensor::from_array([0.02, -0.01, 0.03, -0.02, 0.01, 0.0])
+  let w2f: Tensor[Float, (Fin[6], Fin[2])] = tensor::from_array([
+    0.15, -0.10,
+    -0.20, 0.12,
+    0.08, 0.18,
+    -0.14, 0.09,
+    0.11, -0.16,
+    0.06, 0.13,
+  ])
+  let b2f: Tensor[Float, Fin[2]] = tensor::from_array([0.01, -0.01])
+  let xf: Tensor[Float, (Fin[4], Fin[4])] = tensor::from_array([
+    0.5, -0.25, 0.75, 0.1,
+    -0.4, 0.8, -0.2, 0.3,
+    0.2, 0.6, -0.5, 0.4,
+    -0.7, -0.1, 0.9, -0.3,
+  ])
+  with dev <- device::open("{device}")
+  println("INFO={{device::info(dev)}}")
+  let k_fwd = device::compile(dev, mlp_fwd)
+  let k_vg = device::compile(dev, ad::value_and_grad(mlp_loss))
+  let k_upd = device::compile(dev, sgd_step)
+
+  var w1 = device::to_device(dev, tensor::{cast}(w1f))
+  var b1 = device::to_device(dev, tensor::{cast}(b1f))
+  var w2 = device::to_device(dev, tensor::{cast}(w2f))
+  var b2 = device::to_device(dev, tensor::{cast}(b2f))
+  let x = device::to_device(dev, tensor::{cast}(xf))
+
+  let y0 = device::to_host(dev, k_fwd(w1, b1, w2, b2, x))
+  println("FWD0={{show(tensor::cast_f64(y0))}}")
+
+  let (lv0_d, _) = k_vg((w1, b1, w2, b2))
+  let lv0 = tensor::reduce_sum(tensor::cast_f64(device::to_host(dev, lv0_d)))
+  println("LOSS0={{show(lv0)}}")
+
+  var last_lv = lv0
+  for i in range(0, {steps}) {{
+    let (lv_d, (gw1, gb1, gw2, gb2)) = k_vg((w1, b1, w2, b2))
+    let (nw1, nb1, nw2, nb2) = k_upd(
+      device::donate(w1),
+      device::donate(b1),
+      device::donate(w2),
+      device::donate(b2),
+      gw1,
+      gb1,
+      gw2,
+      gb2,
+    )
+    w1 = nw1
+    b1 = nb1
+    w2 = nw2
+    b2 = nb2
+    if i == {last_idx} {{
+      last_lv = tensor::reduce_sum(tensor::cast_f64(device::to_host(dev, lv_d)))
+    }}
+  }}
+
+  let y1 = device::to_host(dev, k_fwd(w1, b1, w2, b2, x))
+  device::sync(dev)
+  println("LOSS_END={{show(last_lv)}}")
+  println("FWD1={{show(tensor::cast_f64(y1))}}")
+  println("W2={{show(tensor::cast_f64(device::to_host(dev, w2)))}}")
+}}
+
+fn main() -> Unit ! {{Console, DeviceOpen}} {{
+  handle {{
+    train()
+  }} {{
+    throw(e) => println("ERROR: {{show(e)}}"),
+  }}
+}}
+"#,
+        last_idx = steps - 1
+    )
+}
+
+fn oob_gather_program(device: &str, bad_idx: i64) -> String {
+    format!(
+        r#"@kernel
+total fn embed(
+  table: Tensor[F32, (Fin[4], Fin[2])],
+  ix: Tensor[Int, Fin[3]],
+) -> Tensor[F32, (Fin[3], Fin[2])] {{
+  tensor::gather(table, ix)
+}}
+
+fn run_one(i: Int) -> Tensor[F32, (Fin[3], Fin[2])] ! {{Console, DeviceOpen, Throw[DeviceError]}} {{
+  let tf: Tensor[Float, (Fin[4], Fin[2])] = tensor::from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+  let ix: Tensor[Int, Fin[3]] = tensor::from_array([0, i, 3])
+  with dev <- device::open("{device}")
+  let k = device::compile(dev, embed)
+  let out = k(device::to_device(dev, tensor::cast_f32(tf)), device::to_device(dev, ix))
+  println("AFTER")
+  device::to_host(dev, out)
+}}
+
+fn main() -> Unit ! {{Console, DeviceOpen}} {{
+  handle {{
+    println("BEFORE")
+    println(show(run_one(2)))
+    println(show(run_one({bad_idx})))
+    println("AFTER_MAIN")
+  }} {{
+    throw(e) => println("ERROR: {{show(e)}}"),
+  }}
+}}
+"#
+    )
+}
+
+fn verify_oob_gather(label: &str, dir: &Path, device: &str) {
+    for bad_idx in [-1_i64, 4_i64, 4294967297_i64] {
+        let fname = format!("oob_{}.ker", bad_idx);
+        let src = oob_gather_program(device, bad_idx);
+        std::fs::write(dir.join(&fname), &src).unwrap();
+
+        let ev = ker_cmd(&["run", "--eval", &fname], dir);
+        let (ev_out, ev_err) = text(&ev);
+        assert_eq!(
+            ev.status.code(),
+            Some(3),
+            "{label} (idx={bad_idx}): --eval expected exit 3, got {:?}\nstdout:\n{ev_out}\nstderr:\n{ev_err}",
+            ev.status.code()
+        );
+        assert!(
+            ev_err.contains("bounds: tensor index"),
+            "{label} (idx={bad_idx}): --eval stderr missing bounds message:\n{ev_err}"
+        );
+
+        let nat = ker_cmd(&["run", "--native-only", "--asan", "--stats", &fname], dir);
+        let (nat_raw, nat_err) = text(&nat);
+        assert_no_sanitizer(&format!("{label}(idx={bad_idx})"), &nat_err);
+        assert_eq!(
+            nat.status.code(),
+            Some(3),
+            "{label} (idx={bad_idx}): --native-only expected exit 3, got {:?}\nstdout:\n{nat_raw}\nstderr:\n{nat_err}",
+            nat.status.code()
+        );
+        assert!(
+            nat_err.contains("bounds: tensor index"),
+            "{label} (idx={bad_idx}): --native-only stderr missing bounds message:\n{nat_err}"
+        );
+        let (nat_out, stats) = parse_exit_stats(&nat_raw);
+        assert_eq!(stats.live_bytes, 0, "{label} (idx={bad_idx}): leaked host bytes on trap");
+        assert_eq!(stats.device_live_bytes, 0, "{label} (idx={bad_idx}): leaked device bytes on trap");
+        // The first (in-bounds) run prints AFTER once; the second (OOB) run MUST trap
+        // before its println("AFTER") and before println("AFTER_MAIN").
+        assert_eq!(
+            nat_out.matches("AFTER").count(),
+            1,
+            "{label} (idx={bad_idx}): OOB run printed AFTER!\nstdout:\n{nat_out}"
+        );
+        assert!(
+            !nat_out.contains("AFTER_MAIN"),
+            "{label} (idx={bad_idx}): printed AFTER_MAIN!\nstdout:\n{nat_out}"
+        );
+        assert_eq!(
+            nat_out, ev_out,
+            "{label} (idx={bad_idx}): native stdout not byte-identical to --eval"
+        );
+    }
+}
+
+// ===========================================================================
+// 1. Live Apple Silicon Metal / MPSGraph GPU (macOS only)
+// ===========================================================================
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_f32_mlp_forward_and_50_step_training_loop() {
+    let t = Temp::new("metal-mlp-f32");
+    stage_metal_caps(&t);
+    t.file("mlp_f32.ker", &mlp_training_program("metal", "F32", "cast_f32", 50));
+
+    let (ev_out, nat_out, stats) = run_eval_and_native_asan("metal-mlp-f32", &t.0, "mlp_f32.ker");
+    assert!(!nat_out.contains("ERROR:"), "{nat_out}");
+    assert!(
+        nat_out.contains("INFO=ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32"),
+        "unexpected Metal device::info:\n{nat_out}"
+    );
+    assert!(
+        stats.device_donations >= 49,
+        "expected device_donations >= 49, got {:?}",
+        stats
+    );
+    let loss0 = parse_key_f64(&nat_out, "LOSS0=");
+    let loss_end = parse_key_f64(&nat_out, "LOSS_END=");
+    assert!(
+        loss_end < loss0,
+        "expected Metal F32 training loss to decrease: {loss0} -> {loss_end}"
+    );
+    assert_lines_close("metal-mlp-f32", &ev_out, &nat_out, 1e-4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_f16_mlp_forward_and_50_step_training_loop() {
+    let t = Temp::new("metal-mlp-f16");
+    stage_metal_caps(&t);
+    t.file("mlp_f16.ker", &mlp_training_program("metal", "F16", "cast_f16", 50));
+
+    let (ev_out, nat_out, stats) = run_eval_and_native_asan("metal-mlp-f16", &t.0, "mlp_f16.ker");
+    assert!(!nat_out.contains("ERROR:"), "{nat_out}");
+    assert!(
+        stats.device_donations >= 49,
+        "expected device_donations >= 49, got {:?}",
+        stats
+    );
+    let loss0 = parse_key_f64(&nat_out, "LOSS0=");
+    let loss_end = parse_key_f64(&nat_out, "LOSS_END=");
+    assert!(
+        loss_end < loss0,
+        "expected Metal F16 training loss to decrease: {loss0} -> {loss_end}"
+    );
+    assert_lines_close("metal-mlp-f16", &ev_out, &nat_out, 5e-3);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_f32_cnn_and_transformer_attention_match_eval() {
+    let t = Temp::new("metal-cnn-attn");
+    stage_metal_caps(&t);
+    let src = r#"total fn cnn_loss(w: Tensor[F32, (Fin[2], Fin[1], Fin[2], Fin[2])]) -> F32 {
+  let xf: Tensor[Float, (Fin[1], Fin[1], Fin[4], Fin[4])] = tensor::from_array([
+    0.5, -0.25, 1.0, 0.75,
+    0.1, -0.6, 0.2, 0.3,
+    -0.4, 0.9, 0.05, -0.15,
+    0.6, -0.7, 0.35, 0.45,
+  ])
+  let x: Tensor[F32, (Fin[1], Fin[1], Fin[4], Fin[4])] = tensor::cast_f32(xf)
+  let y: Tensor[F32, (Fin[1], Fin[2], Fin[3], Fin[3])] = tensor::conv2d(x, w)
+  tensor::reduce_sum(tensor::tanh(y) * y)
+}
+
+@kernel
+total fn cnn_fwd(
+  x: Tensor[F32, (Fin[1], Fin[1], Fin[4], Fin[4])],
+  w: Tensor[F32, (Fin[2], Fin[1], Fin[2], Fin[2])],
+) -> Tensor[F32, (Fin[1], Fin[2], Fin[3], Fin[3])] {
+  tensor::conv2d(x, w)
+}
+
+total fn eps_f32() -> F32 {
+  let ef: Tensor[Float, Fin[1]] = tensor::from_array([0.001])
+  tensor::reduce_sum(tensor::cast_f32(ef))
+}
+
+total fn attn_loss(emb: Tensor[F32, (Fin[6], Fin[4])]) -> F32 {
+  let ids: Tensor[Int, Fin[4]] = tensor::from_array([5, 1, 3, 0])
+  let x = tensor::gather(emb, ids)
+  let scores = x @ tensor::transpose(x)
+  let probs = tensor::softmax(scores)
+  let ctx = probs @ x
+  let gamma: Tensor[F32, Fin[4]] = tensor::ones()
+  let beta: Tensor[F32, Fin[4]] = tensor::zeros()
+  let normed = tensor::layernorm(ctx, gamma, beta, eps_f32())
+  tensor::reduce_sum(normed * x)
+}
+
+@kernel
+total fn attn_fwd(
+  emb: Tensor[F32, (Fin[6], Fin[4])],
+  ids: Tensor[Int, Fin[4]],
+) -> Tensor[F32, (Fin[4], Fin[4])] {
+  let x = tensor::gather(emb, ids)
+  let probs = tensor::softmax(x @ tensor::transpose(x))
+  let ctx = probs @ x
+  let gamma: Tensor[F32, Fin[4]] = tensor::ones()
+  let beta: Tensor[F32, Fin[4]] = tensor::zeros()
+  tensor::layernorm(ctx, gamma, beta, eps_f32())
+}
+
+fn run() -> Unit ! {Console, DeviceOpen, Throw[DeviceError]} {
+  let xf: Tensor[Float, (Fin[1], Fin[1], Fin[4], Fin[4])] = tensor::from_array([
+    0.5, -0.25, 1.0, 0.75,
+    0.1, -0.6, 0.2, 0.3,
+    -0.4, 0.9, 0.05, -0.15,
+    0.6, -0.7, 0.35, 0.45,
+  ])
+  let wf: Tensor[Float, (Fin[2], Fin[1], Fin[2], Fin[2])] = tensor::from_array([
+    0.2, -0.3, 0.4, 0.1,
+    -0.25, 0.35, -0.15, 0.5,
+  ])
+  let embf: Tensor[Float, (Fin[6], Fin[4])] = tensor::from_array([
+    0.1, -0.2, 0.3, 0.4,
+    -0.5, 0.25, 0.15, -0.1,
+    0.35, 0.05, -0.45, 0.2,
+    -0.15, 0.4, -0.2, 0.3,
+    0.25, -0.35, 0.5, -0.05,
+    0.45, 0.1, -0.3, 0.25,
+  ])
+  let ids: Tensor[Int, Fin[4]] = tensor::from_array([5, 1, 3, 0])
+
+  with gpu <- device::open("metal")
+  let kc_fwd = device::compile(gpu, cnn_fwd)
+  let kc_grad = device::compile(gpu, ad::grad(cnn_loss))
+  let ka_fwd = device::compile(gpu, attn_fwd)
+  let ka_grad = device::compile(gpu, ad::grad(attn_loss))
+
+  let dx = device::to_device(gpu, tensor::cast_f32(xf))
+  let dw = device::to_device(gpu, tensor::cast_f32(wf))
+  let demb = device::to_device(gpu, tensor::cast_f32(embf))
+  let dids = device::to_device(gpu, ids)
+
+  let cy = device::to_host(gpu, kc_fwd(dx, dw))
+  let cg = device::to_host(gpu, kc_grad(dw))
+  let ay = device::to_host(gpu, ka_fwd(demb, dids))
+  let ag = device::to_host(gpu, ka_grad(demb))
+  device::sync(gpu)
+
+  println("CNN_FWD={show(tensor::cast_f64(cy))}")
+  println("CNN_GRAD={show(tensor::cast_f64(cg))}")
+  println("ATTN_FWD={show(tensor::cast_f64(ay))}")
+  println("ATTN_GRAD={show(tensor::cast_f64(ag))}")
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  handle {
+    run()
+  } {
+    throw(e) => println("ERROR: {show(e)}"),
+  }
+}
+"#;
+    t.file("cnn_attn.ker", src);
+    let (ev_out, nat_out, _stats) = run_eval_and_native_asan("metal-cnn-attn", &t.0, "cnn_attn.ker");
+    assert!(!nat_out.contains("ERROR:"), "{nat_out}");
+    assert_lines_close("metal-cnn-attn", &ev_out, &nat_out, 1e-4);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_oob_gather_traps_exit_3_before_after_println() {
+    let t = Temp::new("metal-oob");
+    stage_metal_caps(&t);
+    verify_oob_gather("metal-oob", &t.0, "metal");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_f64_kernel_and_upload_throw_dtype_unsupported_identically() {
+    let t = Temp::new("metal-f64");
+    stage_metal_caps(&t);
+    let src = r#"@kernel
+total fn sq64(x: Tensor[Float, (Fin[2],)]) -> Tensor[Float, (Fin[2],)] {
+  x * x
+}
+
+fn try_compile_f64() -> String ! {DeviceOpen} {
+  handle {
+    with gpu <- device::open("metal")
+    let _k = device::compile(gpu, sq64)
+    "UNEXPECTED_OK"
+  } {
+    throw(e) => match e {
+      DtypeUnsupported(_) => "DtypeUnsupported",
+      _ => "OTHER:{show(e)}",
+    },
+  }
+}
+
+fn try_upload_f64() -> String ! {DeviceOpen} {
+  let x: Tensor[Float, (Fin[2],)] = tensor::from_array([1.5, -2.0])
+  handle {
+    with gpu <- device::open("metal")
+    let _d = device::to_device(gpu, x)
+    "UNEXPECTED_OK"
+  } {
+    throw(e) => match e {
+      DtypeUnsupported(_) => "DtypeUnsupported",
+      _ => "OTHER:{show(e)}",
+    },
+  }
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  println("COMPILE={try_compile_f64()}")
+  println("UPLOAD={try_upload_f64()}")
+}
+"#;
+    t.file("f64.ker", src);
+    let (ev_out, nat_out, _stats) = run_eval_and_native_asan("metal-f64", &t.0, "f64.ker");
+    assert_eq!(ev_out, "COMPILE=DtypeUnsupported\nUPLOAD=DtypeUnsupported\n");
+    assert_eq!(nat_out, ev_out);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_loader_security_from_real_ker_run() {
+    let prog = r#"fn run() -> String ! {DeviceOpen} {
+  handle {
+    with gpu <- device::open("metal")
+    device::info(gpu)
+  } {
+    throw(e) => "THREW:{show(e)}",
+  }
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  println(run())
+}
+"#;
+
+    // 1. Unpinned device -> E_DEVICE_PLUGIN_UNPINNED at compile time
+    {
+        let t = Temp::new("sec-unpinned");
+        t.file("u.ker", prog);
+        let o = ker_cmd(&["run", "--native-only", "u.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert!(!o.status.success(), "expected unpinned failure:\n{out}\n{err}");
+        assert!(
+            err.contains("DEVICE PLUGIN UNPINNED"),
+            "missing DEVICE PLUGIN UNPINNED:\n{out}\n{err}"
+        );
+        let cj = ker_cmd(&["check", "--json", "u.ker"], &t.0);
+        let (jout, jerr) = text(&cj);
+        assert!(!cj.status.success(), "expected check --json failure:\n{jout}\n{jerr}");
+        assert!(
+            jout.contains("E_DEVICE_PLUGIN_UNPINNED"),
+            "missing E_DEVICE_PLUGIN_UNPINNED in check --json:\n{jout}\n{jerr}"
+        );
+    }
+
+    // 2a. Tampered plugin byte -> E_DEVICE_PLUGIN_DIGEST_MISMATCH at check/compile time
+    // 2b. Post-build tampered plugin byte -> E_DEVICE_PLUGIN_DIGEST_MISMATCH inside rt_device.c!
+    {
+        let t = Temp::new("sec-tamper");
+        let (plugin, _manifest) = stage_metal_caps(&t);
+        t.file("m.ker", prog);
+
+        // First build a valid binary while digest matches
+        let b = ker_cmd(&["build", "--asan", "-o", "m_bin", "m.ker"], &t.0);
+        assert!(
+            b.status.success(),
+            "build failed:\n{}\n{}",
+            String::from_utf8_lossy(&b.stdout),
+            String::from_utf8_lossy(&b.stderr)
+        );
+
+        // Now flip one byte in the plugin on disk
+        let mut bytes = std::fs::read(&plugin).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&plugin, &bytes).unwrap();
+
+        // 2a: `ker run --native-only` catches tampered byte at check time
+        let o = ker_cmd(&["run", "--native-only", "m.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert!(!o.status.success(), "expected tampered failure:\n{out}\n{err}");
+        assert!(
+            err.contains("DEVICE PLUGIN DIGEST MISMATCH"),
+            "missing DEVICE PLUGIN DIGEST MISMATCH:\n{out}\n{err}"
+        );
+        let cj = ker_cmd(&["check", "--json", "m.ker"], &t.0);
+        let (jout, jerr) = text(&cj);
+        assert!(!cj.status.success(), "expected check --json failure:\n{jout}\n{jerr}");
+        assert!(
+            jout.contains("E_DEVICE_PLUGIN_DIGEST_MISMATCH"),
+            "missing E_DEVICE_PLUGIN_DIGEST_MISMATCH in check --json:\n{jout}\n{jerr}"
+        );
+
+        // 2b: running the already-built binary catches tampered byte in rt_device's verified loader
+        let r = Command::new(t.path("m_bin"))
+            .current_dir(&t.0)
+            .env("KER_MEM_LIMIT_MB", "1024")
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run m_bin");
+        let (rout, rerr) = text(&r);
+        assert_no_sanitizer("sec-tamper-runtime", &rerr);
+        assert!(r.status.success(), "{rout}\n{rerr}");
+        assert!(
+            rout.contains("E_DEVICE_PLUGIN_DIGEST_MISMATCH"),
+            "runtime loader missed tampered plugin:\n{rout}\n{rerr}"
+        );
+    }
+
+    // 3. Symlinked plugin -> E_DEVICE_PLUGIN_SYMLINK from real `ker run --native-only --asan`
+    {
+        let t = Temp::new("sec-symlink");
+        let bp = built_plugins();
+        let real_plugin = copy_owned_0644(
+            &bp.dir.join("libker_metal.dylib"),
+            &t.path("plugins/real_metal.dylib"),
+        );
+        let link_plugin = t.path("plugins/link_metal.dylib");
+        std::os::unix::fs::symlink(&real_plugin, &link_plugin).unwrap();
+        let manifest = copy_owned_0644(
+            &repo_root().join("plugins/ker_metal/ker_metal.accel.toml"),
+            &t.path("plugins/ker_metal.accel.toml"),
+        );
+        let caps = format!(
+            "[device.metal]\n\
+             plugin = \"{}\"\n\
+             digest = \"sha256:{}\"\n\
+             manifest = \"{}\"\n\
+             manifest_digest = \"sha256:{}\"\n\
+             abi = 1\n\
+             target = \"metal:0\"\n",
+            link_plugin.display(),
+            sha256_path(&real_plugin),
+            manifest.display(),
+            sha256_path(&manifest),
+        );
+        t.file("ker.caps", &caps);
+        t.file("s.ker", prog);
+
+        let o = ker_cmd(&["run", "--native-only", "--asan", "s.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert_no_sanitizer("sec-symlink", &err);
+        assert!(o.status.success(), "{out}\n{err}");
+        assert!(
+            out.contains("E_DEVICE_PLUGIN_SYMLINK"),
+            "expected E_DEVICE_PLUGIN_SYMLINK:\n{out}\n{err}"
+        );
+    }
+
+    // 4. Group/world-writable plugin -> E_DEVICE_PLUGIN_MUTABLE from real `ker run --native-only --asan`
+    {
+        let t = Temp::new("sec-mutable");
+        let (plugin, _manifest) = stage_metal_caps(&t);
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o666)).unwrap();
+        t.file("w.ker", prog);
+
+        let o = ker_cmd(&["run", "--native-only", "--asan", "w.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert_no_sanitizer("sec-mutable", &err);
+        assert!(o.status.success(), "{out}\n{err}");
+        assert!(
+            out.contains("E_DEVICE_PLUGIN_MUTABLE"),
+            "expected E_DEVICE_PLUGIN_MUTABLE:\n{out}\n{err}"
+        );
+    }
+}
+
+// ===========================================================================
+// 2. Real OpenXLA PJRT C-API v0 (`pjrt_ref`, runs on BOTH macOS AND Linux!)
+// ===========================================================================
+
+#[test]
+fn pjrt_ref_f64_f32_f16_mlp_20_step_training_loops() {
+    let t = Temp::new("pjrt-mlp");
+    stage_pjrt_ref_caps(&t);
+
+    for (dtype, cast, tol) in [
+        ("Float", "cast_f64", 1e-9),
+        ("F32", "cast_f32", 1e-5),
+        ("F16", "cast_f16", 5e-3),
+    ] {
+        let fname = format!("pjrt_mlp_{dtype}.ker");
+        t.file(&fname, &mlp_training_program("pjrt_ref", dtype, cast, 20));
+
+        let label = format!("pjrt-mlp-{dtype}");
+        let (ev_out, nat_out, stats) = run_eval_and_native_asan(&label, &t.0, &fname);
+        assert!(!nat_out.contains("ERROR:"), "{label}:\n{nat_out}");
+        assert!(
+            nat_out.contains("INFO=ker-pjrt-v0;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64"),
+            "{label}: unexpected PJRT device::info:\n{nat_out}"
+        );
+        assert!(
+            stats.device_donations >= 19,
+            "{label}: expected device_donations >= 19, got {:?}",
+            stats
+        );
+        let loss0 = parse_key_f64(&nat_out, "LOSS0=");
+        let loss_end = parse_key_f64(&nat_out, "LOSS_END=");
+        assert!(
+            loss_end < loss0,
+            "{label}: expected PJRT training loss to decrease: {loss0} -> {loss_end}"
+        );
+        assert_lines_close(&label, &ev_out, &nat_out, tol);
+    }
+}
+
+#[test]
+fn pjrt_ref_oob_gather_traps_exit_3_before_after_println() {
+    let t = Temp::new("pjrt-oob");
+    stage_pjrt_ref_caps(&t);
+    verify_oob_gather("pjrt-oob", &t.0, "pjrt_ref");
+}
+
+
+#[test]
+fn pjrt_ref_loader_security_from_real_ker_run() {
+    let prog = r#"fn run() -> String ! {DeviceOpen} {
+  handle {
+    with dev <- device::open("pjrt_ref")
+    device::info(dev)
+  } {
+    throw(e) => "THREW:{show(e)}",
+  }
+}
+
+fn main() -> Unit ! {Console, DeviceOpen} {
+  println(run())
+}
+"#;
+
+    // 1. Unpinned -> E_DEVICE_PLUGIN_UNPINNED
+    {
+        let t = Temp::new("pjrt-sec-unpinned");
+        t.file("u.ker", prog);
+        let o = ker_cmd(&["run", "--native-only", "u.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert!(!o.status.success(), "{out}\n{err}");
+        assert!(err.contains("DEVICE PLUGIN UNPINNED"), "{out}\n{err}");
+        let cj = ker_cmd(&["check", "--json", "u.ker"], &t.0);
+        assert!(String::from_utf8_lossy(&cj.stdout).contains("E_DEVICE_PLUGIN_UNPINNED"));
+    }
+
+    // 2. Post-build tampered PJRT provider byte -> E_DEVICE_PLUGIN_DIGEST_MISMATCH
+    {
+        let t = Temp::new("pjrt-sec-tamper");
+        let (_plugin, provider, _manifest) = stage_pjrt_ref_caps(&t);
+        t.file("p.ker", prog);
+        let b = ker_cmd(&["build", "--asan", "-o", "p_bin", "p.ker"], &t.0);
+        assert!(b.status.success(), "{}\n{}", String::from_utf8_lossy(&b.stdout), String::from_utf8_lossy(&b.stderr));
+        let mut bytes = std::fs::read(&provider).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&provider, &bytes).unwrap();
+        let r = Command::new(t.path("p_bin"))
+            .current_dir(&t.0)
+            .env("KER_MEM_LIMIT_MB", "1024")
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0")
+            .env("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+            .output()
+            .expect("run p_bin");
+        let (rout, rerr) = text(&r);
+        assert_no_sanitizer("pjrt-sec-tamper-runtime", &rerr);
+        assert!(r.status.success(), "{rout}\n{rerr}");
+        assert!(rout.contains("E_DEVICE_PLUGIN_DIGEST_MISMATCH"), "{rout}\n{rerr}");
+    }
+
+    // 3. Symlinked plugin -> E_DEVICE_PLUGIN_SYMLINK
+    {
+        let t = Temp::new("pjrt-sec-symlink");
+        let bp = built_plugins();
+        let ext = dylib_ext();
+        let real_plugin = copy_owned_0644(
+            &bp.dir.join(format!("libker_pjrt.{ext}")),
+            &t.path(&format!("plugins/real_pjrt.{ext}")),
+        );
+        let link_plugin = t.path(&format!("plugins/link_pjrt.{ext}"));
+        std::os::unix::fs::symlink(&real_plugin, &link_plugin).unwrap();
+        let provider = copy_owned_0644(
+            &bp.dir.join(format!("libker_pjrt_cpu_ref.{ext}")),
+            &t.path(&format!("plugins/libker_pjrt_cpu_ref.{ext}")),
+        );
+        let manifest = copy_owned_0644(
+            &repo_root().join("plugins/ker_pjrt/ker_pjrt_cpu_ref.accel.toml"),
+            &t.path("plugins/ker_pjrt_cpu_ref.accel.toml"),
+        );
+        let caps = format!(
+            "[device.pjrt_ref]\nplugin = \"{}\"\ndigest = \"sha256:{}\"\nmanifest = \"{}\"\nmanifest_digest = \"sha256:{}\"\nprovider = \"{}\"\nprovider_digest = \"sha256:{}\"\nabi = 1\ntarget = \"pjrt:cpu_ref\"\n",
+            link_plugin.display(),
+            sha256_path(&real_plugin),
+            manifest.display(),
+            sha256_path(&manifest),
+            provider.display(),
+            sha256_path(&provider),
+        );
+        t.file("ker.caps", &caps);
+        t.file("s.ker", prog);
+        let o = ker_cmd(&["run", "--native-only", "--asan", "s.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert_no_sanitizer("pjrt-sec-symlink", &err);
+        assert!(o.status.success(), "{out}\n{err}");
+        assert!(out.contains("E_DEVICE_PLUGIN_SYMLINK"), "{out}\n{err}");
+    }
+
+    // 4. Group/world-writable plugin -> E_DEVICE_PLUGIN_MUTABLE
+    {
+        let t = Temp::new("pjrt-sec-mutable");
+        let (plugin, _provider, _manifest) = stage_pjrt_ref_caps(&t);
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o666)).unwrap();
+        t.file("w.ker", prog);
+        let o = ker_cmd(&["run", "--native-only", "--asan", "w.ker"], &t.0);
+        let (out, err) = text(&o);
+        assert_no_sanitizer("pjrt-sec-mutable", &err);
+        assert!(o.status.success(), "{out}\n{err}");
+        assert!(out.contains("E_DEVICE_PLUGIN_MUTABLE"), "{out}\n{err}");
+    }
+}
+
+// ===========================================================================
+// 3. Zero-Bloat Non-Device Binary Linkage Gate (macOS + Linux)
+// ===========================================================================
+
+#[test]
+fn non_device_binary_has_zero_device_or_dlopen_symbols() {
+    let t = Temp::new("zero-bloat");
+    t.file(
+        "plain.ker",
+        r#"total fn sq(x: Tensor[F32, (Fin[2], Fin[2])]) -> F32 {
+  tensor::reduce_sum(x * x)
+}
+
+fn main() -> Unit ! Console {
+  let x: Tensor[F32, (Fin[2], Fin[2])] = tensor::cast_f32(tensor::from_array([1.0, 2.0, 3.0, 4.0]))
+  println(show(ad::grad(sq)(x)))
+}
+"#,
+    );
+    let bin = t.path("plain_bin");
+    let build = ker_cmd(&["build", "--release", "-o", bin.to_str().unwrap(), "plain.ker"], &t.0);
+    let (bout, berr) = text(&build);
+    assert!(
+        build.status.success(),
+        "ker build --release failed:\nstdout:\n{bout}\nstderr:\n{berr}"
+    );
+
+    // Sanity check that the compiled binary actually runs cleanly.
+    let run = Command::new(&bin)
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .output()
+        .expect("run plain_bin");
+    assert!(run.status.success(), "plain_bin failed: {}", String::from_utf8_lossy(&run.stderr));
+
+    for nm_args in [&[][..], &["-u"][..]] {
+        let nm = Command::new("nm")
+            .args(nm_args)
+            .arg(&bin)
+            .output()
+            .expect("spawn nm");
+        let (nout, nerr) = text(&nm);
+        assert!(
+            nm.status.success(),
+            "nm {nm_args:?} failed:\nstdout:\n{nout}\nstderr:\n{nerr}"
+        );
+        for forbidden in [
+            "kt_device_",
+            "dlopen",
+            "MTLCreateSystemDefaultDevice",
+            "MPSGraph",
+        ] {
+            let hits: Vec<&str> = nout.lines().filter(|l| l.contains(forbidden)).collect();
+            assert!(
+                hits.is_empty(),
+                "non-Device binary linked forbidden symbol `{forbidden}` (nm {nm_args:?}):\n{}",
+                hits.join("\n")
+            );
+        }
+    }
+}

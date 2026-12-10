@@ -29,12 +29,12 @@ use crate::trace::{EffectKind, RecordingHost, ReplayHost, Trace, TracePolicy};
 #[path = "cli_v04.rs"]
 mod v04;
 
-/// The toolchain version `ker --version` reports (the v1.0 language and
+/// The toolchain version `ker --version` reports (the v1.1 language and
 /// tools, equal to the crate version in `Cargo.toml`). It equals
 /// [`crate::pkg::TOOL_VERSION`], the `tool_version` of every JSON report.
 macro_rules! ker_version {
     () => {
-        "1.0.0"
+        "1.1.0"
     };
 }
 

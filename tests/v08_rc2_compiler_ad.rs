@@ -929,7 +929,7 @@ fn main() ! Console {
 fn item13_version_iface_audit_and_output_guard() {
     let t = TempDir::new("cli");
     let o = ker_in(&t.0, &["--version"]);
-    assert_eq!(text(&o.stdout).trim(), "ker 1.0.0");
+    assert_eq!(text(&o.stdout).trim(), "ker 1.1.0");
 
     // `ker iface --json` hashes under the package's numerical backend, as
     // `ker hash` does.

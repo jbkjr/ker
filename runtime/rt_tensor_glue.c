@@ -1058,6 +1058,24 @@ int64_t kt_tg_dot_i(KtCtx *c, KtTensor *a, KtTensor *b) {
 
 KtTensor *kt_tg_dot_general(KtCtx *c, KtTensor *a, KtTensor *b, KtStorage *lc, KtStorage *rc, KtStorage *lb, KtStorage *rb) {
     if (arr_len(lc) != arr_len(rc) || arr_len(lb) != arr_len(rb)) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: dot_general dims");
+#if (defined(__APPLE__) && defined(KT_USE_ACCELERATE)) || defined(KT_USE_OPENBLAS)
+    if (kt_tensor_get_backend() != KT_BACKEND_REFERENCE &&
+        arr_len(lb) == 0 && arr_len(lc) == 1 &&
+        kt_tensor_ndim(a) == 2 && kt_tensor_ndim(b) == 2 &&
+        kt_tensor_dtype(a) == kt_tensor_dtype(b) &&
+        (kt_tensor_dtype(a) == KT_DTYPE_F64 || kt_tensor_dtype(a) == KT_DTYPE_F32)) {
+        int64_t lca = arr_i64(lc)[0];
+        int64_t rca = arr_i64(rc)[0];
+        if ((lca == 0 || lca == 1) && (rca == 0 || rca == 1)) {
+            KtTensor *ta = (lca == 0) ? kt_tensor_view_transpose(c, a, 0u, 1u) : NULL;
+            KtTensor *tb = (rca == 1) ? kt_tensor_view_transpose(c, b, 0u, 1u) : NULL;
+            KtTensor *res = kt_tensor_matmul(c, ta ? ta : a, tb ? tb : b);
+            if (ta) kt_drop(c, &ta->h);
+            if (tb) kt_drop(c, &tb->h);
+            return res;
+        }
+    }
+#endif
     return dg(c, a, b, (uint32_t)arr_len(lb), arr_i64(lb), arr_i64(rb), (uint32_t)arr_len(lc), arr_i64(lc), arr_i64(rc));
 }
 

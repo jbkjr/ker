@@ -1,6 +1,6 @@
 # Ker
 
-Ker is a statically typed, capability-secure functional programming language built around one rule: nothing ambient. Every side effect, error, and contract a function relies on appears in its signature, while all data is immutable and updated in place by Perceus reference counting when uniquely owned. It ships as a single zero-dependency Rust binary with an instant-start reference evaluator and an ahead-of-time C11 native compiler (`clang`), combining Python-shaped everyday syntax with algebraic effects, totality checking, and shape-typed CPU tensors.
+Ker is a statically typed, capability-secure functional programming language built around one rule: nothing ambient. Every side effect, error, and contract a function relies on appears in its signature, while all data is immutable and updated in place by Perceus reference counting when uniquely owned. It ships as a single zero-dependency Rust binary with an instant-start reference evaluator and an ahead-of-time C11 native compiler (`clang`), combining Python-shaped everyday syntax with algebraic effects, totality checking, shape-typed tensors, and capability-pinned hardware acceleration (`std::device`).
 
 ```ker
 effect Pricing { price(item: String) -> Int }
@@ -89,20 +89,21 @@ Common commands:
 
 Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I/O error, `3` runtime trap (overflow, bounds, failed contract; traps skip `finally` and terminate cleanly on both backends).
 
-## What is in v1.0 (and what is not)
+## What is in v1.1 (and what is not)
 
-### Included in v1.0
+### Included in v1.1
 
 - **Effects and capabilities.** Functions are pure unless their signature lists effects after `!`. One mechanism (`effect`, `handle`, `with`, `ctl`, `multi`, `-> Never`, `finally` with `OneShot[e]`) covers typed errors (`Throw[e]`, `?`, `attempt`), state, generators, test doubles, probabilistic inference, and reverse-mode autodiff. Directory capabilities (`fs::open_read_dir`, `fs::open_write_dir`) are OS-confined beneath a root directory and cannot escape their scope.
 - **Value semantics with Perceus in-place reuse.** Local `var`, `for`/`while`, and nested updates (`grid[i][j] = v`, `cfg.port = 8080`) never alias. When a heap value has a single owner, the native C11 backend updates it in place; `@fbip(0)` verifies zero fresh allocations at build time, and `ker check --perf` flags copy-on-write regressions.
 - **Law Zero, checked arithmetic, and `total fn`.** Equality and ordering agree for every type (`Float` uses NumPy total order; IEEE comparisons live under `float::ieee_*`). 64-bit `Int` traps on overflow in every build (`std::bigint` for arbitrary precision). Marking a function `total fn` statically checks termination and domain preconditions (`requires`, guards, loop bounds).
 - **Supply-chain-safe packages and tooling.** `ker.toml` is purely declarative (no build scripts, no macros, no network fetches during builds). Dependencies pin source-tree SHA-256 digests in `ker.lock` and receive zero host authority unless explicitly granted by digest in `ker.caps`. Every diagnostic, hole, audit, and build report supports the versioned JSON protocol v2.
 - **Concurrency and standard library.** Deterministic `par_map` over pure functions, `isolate::run` for containing traps across threads, `Shared[a]` cells under the `Sync` effect, cooperative deterministic `task::group`, record/replay of host effects, and stdlib modules for `json`, `csv`, linear-time pure-Ker `regex`, `cli`, `bigint`, `time`, `process`, and TCP `Net`.
-- **CPU tensors, compile-time AD, StableHLO export, and DLPack v1.0.** Pure `Tensor[T, Ix]` values with index sets (`Fin[n]`, `derive(Ix)`, tuples, and scoped `tensor::sized`), compile-time reverse-mode `ad::grad`, `@exact` reproducibility guards, optional Apple Accelerate / OpenBLAS CPU backends, `@kernel` export to validated StableHLO MLIR for XLA or IREE, and a copy-by-default DLPack C-ABI / Python `ctypes` bridge (`ker build --shared`) for NumPy, PyTorch, and JAX.
+- **Tensors, compile-time AD, StableHLO export, and DLPack v1.0.** Pure `Tensor[T, Ix]` values with index sets (`Fin[n]`, `derive(Ix)`, tuples, and scoped `tensor::sized`), compile-time reverse-mode `ad::grad` / `ad::value_and_grad` (preserving F32/F16/BF16 as well as F64), `@exact` reproducibility guards, optional Apple Accelerate / OpenBLAS CPU backends, `@kernel` export to validated StableHLO MLIR, and a copy-by-default DLPack C-ABI / Python `ctypes` bridge (`ker build --shared`) for NumPy, PyTorch, and JAX.
+- **Hardware acceleration (`std::device`, v1.1).** Zero-bloat C11 accelerator plugin ABI (`ker_accel_abi.h`, linked only when `Device` is used), scoped `Device[d]` / `DeviceTensor[T, S, d]` capabilities (skolem-checked, `!Send`, `OneShot`, banned in `@exact` and `trust.ker`), buffer donation (`device::donate`), synchronous 64-bit gather/scatter bounds guards with mandatory `2^32 + 1` open-time canary, SHA-256 `[device.*]` pinning in `ker.caps` verified by an in-place `openat(O_NOFOLLOW)` loader, and Foreign TCB reporting in `ker audit`. Ships with the built-in `"reference"` CPU oracle, live Apple Silicon `libker_metal.dylib` (Metal / MPSGraph, F32/F16/BF16, `kDLMetal` DLPack v1.0), and `libker_pjrt` speaking OpenXLA PJRT C-API v0 (CI-verified via `libker_pjrt_cpu_ref`, compatible with standard CUDA, ROCm, TPU, and CPU PJRT providers).
 
-### Explicitly post-v1.0
+### Explicitly post-v1.1
 
-- **GPU / accelerator runtime plug-ins.** Tensors execute on the CPU in v1.0. Portable execution plug-ins (`ker-pjrt` / `ker-iree` for CUDA, ROCm, Metal, TPU, and Trainium) are planned after v1.0; today, export `@kernel` functions to StableHLO or exchange tensors with PyTorch/JAX over DLPack.
+- **Prebuilt CUDA / ROCm / TPU PJRT provider binaries.** `libker_pjrt` speaks OpenXLA PJRT C-API v0 and is CI-verified end-to-end via `libker_pjrt_cpu_ref`; external vendor PJRT providers (CUDA, ROCm, TPU) are brought and SHA-256-pinned by the user in `ker.caps` rather than bundled in this repository.
 - **TLS / HTTPS companion package.** Stdlib `Net` provides TCP to IP literals and `localhost` with no DNS resolution. TLS and HTTP/HTTPS are deferred to an official post-v1.0 companion package (`ker-http`).
 - **Hosted central package registry.** v1.0 resolves dependencies from local paths, local registry mirrors, and vendored git checkouts rather than a central hosted server.
 - **Calling C directly from Ker source.** C and Python can call Ker libraries (`ker build --shared`), and packages can bundle C sources under `[native]` (gated by `NativeFFI` in `ker.caps`), but there is no `extern "C"` declaration syntax in Ker source yet.
@@ -124,6 +125,7 @@ Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I
   - [Chapter 3: Packages, Builds and Tools](docs/reference/03-packages-and-tools.md)
   - [Chapter 4: Concurrency and the Standard Library](docs/reference/04-concurrency-and-stdlib.md)
   - [Chapter 5: Tensors and Automatic Differentiation](docs/reference/05-tensors-and-ad.md)
+  - [Chapter 6: Hardware Acceleration](docs/reference/06-hardware-acceleration.md)
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Reproducible native, reuse, and worst-case aliased performance measurements.
 - **[SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)** — Threat classes T1–T6 covering capability isolation, memory safety, arithmetic/codegen safety, toolchain hardening, confused deputies, and FFI buffer boundaries.
 

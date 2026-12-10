@@ -593,8 +593,8 @@ fn ker_version_reports_0_4_0() {
     let t = TempDir::new("version");
     let o = ker(&t.0, &["--version"]);
     assert_eq!(code(&o), 0);
-    assert_eq!(stdout(&o).trim(), "ker 1.0.0");
-    assert!(stdout(&ker(&t.0, &["--help"])).starts_with("ker 1.0.0"));
+    assert_eq!(stdout(&o).trim(), "ker 1.1.0");
+    assert!(stdout(&ker(&t.0, &["--help"])).starts_with("ker 1.1.0"));
 }
 
 #[test]

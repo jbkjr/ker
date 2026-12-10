@@ -163,6 +163,13 @@ fn check_doc_snippets_inner(rel_path: &str, min_blocks: usize, native_parity: bo
                         .and_then(|v| v.parse().ok())
                         .unwrap_or_else(|| panic!("doc snippet {} missing live_bytes in: {}", label, exit_line));
                     assert_eq!(live_bytes, 0, "doc snippet {} leaked native heap bytes:\n{}", label, exit_line);
+                    if let Some(dev_live) = exit_line
+                        .split_whitespace()
+                        .find_map(|kv| kv.strip_prefix("device_live_bytes="))
+                        .and_then(|v| v.parse::<i64>().ok())
+                    {
+                        assert_eq!(dev_live, 0, "doc snippet {} leaked device bytes:\n{}", label, exit_line);
+                    }
                 } else {
                     let report = native::build_binary(
                         &prog,
@@ -285,6 +292,29 @@ fn reference_ch5_passes_ker_doc_test() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("10 passed, 0 failed"), "{}", stdout);
+}
+
+/// Chapter 6 (v1.1): hardware acceleration, scoped `Device@d` sessions,
+/// F32/F16/BF16/F64 AD kernels, buffer donation, synchronous bounds guards,
+/// and `ker.caps` SHA-256 plugin pinning. Every runnable block is canonically
+/// formatted and passes `--eval == --native-only --asan --stats` with
+/// `live_bytes == 0` and `device_live_bytes == 0`.
+#[test]
+fn reference_ch6_ker_snippets_check_test_and_run_natively() {
+    check_doc_snippets_inner("docs/reference/06-hardware-acceleration.md", 4, true, true);
+}
+
+#[test]
+fn reference_ch6_passes_ker_doc_test() {
+    let out = Command::new(ker_bin())
+        .args(["doc", "--test", "docs/reference/06-hardware-acceleration.md"])
+        .current_dir(repo_root())
+        .env("KER_MEM_LIMIT_MB", "1024")
+        .output()
+        .expect("spawn ker doc --test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "ker doc --test failed:\n{}\n{}", stdout, String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("10 passed, 0 failed, 0 skipped"), "{}", stdout);
 }
 
 #[test]
