@@ -184,3 +184,41 @@ Each cell is one batch of `xN` products timed together, divided by `N`: time per
 
 **Honest note:** NumPy delegates directly to Apple Accelerate / OpenBLAS for GEMM and avoids per-tensor reference-counting wrapper overhead on small intermediate buffers; Ker's `accelerate` backend reaches BLAS parity on large matmuls while giving static typed shapes and compile-time AD.
 
+---
+
+## 9. Hardware Acceleration: Apple M5 Max Metal GPU vs. CPU Accelerate & NumPy (v1.1)
+
+> Reproducible via `python3 benches/v11_gpu_bench.py --full --ker target/release/ker` (zero vendor links in `ker` or `libkerrt.a`; loads SHA-256-pinned `libker_metal.dylib` via `dlopen`).
+
+
+- **Date (UTC):** 2026-12-10 07:49 UTC
+- **Host:** Apple M5 Max (64 GiB, Darwin 27.2.0 (arm64))
+- **Python:** 3.15.2
+- **Build flags:** `ker build --release --opt 2 --stats`, `KER_MEM_LIMIT_MB=1024`, 30 s timeout / 4 GiB RSS watchdog
+- **F64 Metal check:** rejected cleanly (`DtypeUnsupported:E_DEVICE_DTYPE_UNSUPPORTED: Metal/MPSGraph does not support F64`, `live_bytes=0`, `device_live_bytes=0`)
+
+### 9a. Square Matrix Multiplication (`N x N`)
+
+| N | Dtype | Ker Metal (Resident) | Metal Throughput | Ker Metal (E2E) | Metal Cold Compile | Ker CPU `accelerate` | NumPy | Metal vs CPU | Verified |
+|---:|:---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 512 | F32 | 0.067 ms | 4.03 TF/s | 1.00 ms | 5 ms | 0.167 ms (1.61 TF/s) | 0.188 ms (1.43 TF/s) | 2.50x | ok |
+| 512 | F16 | 0.067 ms | 4.03 TF/s | 0.750 ms | 6 ms | 1956.0 ms (0.1 GF/s) (non-BLAS) | 119.7 ms (2.2 GF/s) (non-BLAS) | 29340.00x | ok |
+| 512 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 0.567 ms (473.7 GF/s) | 0.697 ms (384.9 GF/s) | — | ok |
+| 1024 | F32 | 0.200 ms | 10.74 TF/s | 1.50 ms | 6 ms | 0.833 ms (2.58 TF/s) | 1.27 ms (1.69 TF/s) | 4.17x | ok |
+| 1024 | F16 | 0.100 ms | 21.47 TF/s | 1.00 ms | 7 ms | 16082.0 ms (0.1 GF/s) (non-BLAS) | 981.2 ms (2.2 GF/s) (non-BLAS) | 160820.00x | ok |
+| 1024 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 3.33 ms (644.2 GF/s) | 3.06 ms (702.6 GF/s) | — | ok |
+| 2048 | F32 | 1.67 ms | 10.31 TF/s | 5.00 ms | 12 ms | 6.50 ms (2.64 TF/s) | 24.51 ms (701.1 GF/s) | 3.90x | ok |
+| 2048 | F16 | 0.667 ms | 25.77 TF/s | 3.00 ms | 9 ms | >30s timeout (non-BLAS) | 8427.8 ms (2.0 GF/s) (non-BLAS) | >30s / GPU | ok |
+| 2048 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 26.00 ms (660.8 GF/s) | 22.77 ms (754.6 GF/s) | — | ok |
+| 4096 | F32 | 11.00 ms | 12.49 TF/s | 23.00 ms | 31 ms | 53.00 ms (2.59 TF/s) | 91.31 ms (1.51 TF/s) | 4.82x | ok |
+| 4096 | F16 | 3.00 ms | 45.81 TF/s | 9.00 ms | 19 ms | >30s timeout (non-BLAS) | >30s timeout (non-BLAS) | >30s / GPU | ok |
+| 4096 | F64 | n/a on Metal (`DtypeUnsupported`) | — | n/a | n/a | 217.5 ms (631.9 GF/s) | 167.1 ms (822.3 GF/s) | — | ok |
+
+### 9b. 20-Step Resident MLP Training (`B=256, D=1024`, F32 `ad::value_and_grad`)
+
+| Backend | Total Time | Per Step | Cold Compile + Warmup | Device Donations | `device_live_bytes` | `live_bytes` | Loss (`step 0 -> end`) | Speedup vs CPU |
+|:---|---:|---:|---:|---:|---:|---:|:---|---:|
+| Ker Metal GPU | 14.0 ms | 0.70 ms | 184 ms | 88 | 0 | 0 | `2.403642 -> 1.697358` | 56.57x |
+| Ker CPU `accelerate` | 792.0 ms | 39.60 ms | — | — | — | 0 | `2.403642 -> 1.697358` | 1.00x |
+
+*Note: Every row is published verbatim, including small matrix sizes where Metal command-buffer launch overhead exceeds CPU AMX/BLAS. Both NumPy `float16` matmul and Ker CPU `F16` matmul (which accumulates in `f64` via generic `dot_general`) are non-BLAS and labeled accordingly.*

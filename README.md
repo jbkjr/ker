@@ -112,6 +112,7 @@ Exit codes: `0` ok, `1` compile/test/unhandled-`Throw` error, `2` CLI usage or I
 
 ## Documentation
 
+- **[Interactive Ker Course (`course/`)](course/README.md)** — 20 hands-on Rustlings-style `.ker` exercises across 6 units with tiered hints, a zero-dependency local checker (`python3 course/check.py`), and CI-verified canonical solutions.
 - **[TUTORIAL.md](TUTORIAL.md)** — Five-section walkthrough of everyday syntax, collections, local `var`, effects, contracts, `total fn`, and tests.
 - **[The Ker Book](docs/book/README.md)** — Conceptual guide, five end-to-end recipes, and migration chapters:
   - [0. How to Think in Ker](docs/book/00-how-to-think-in-ker.md)

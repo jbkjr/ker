@@ -759,6 +759,22 @@ impl Emitter {
         let shape = t.shape().to_vec();
         let dims = self.ints(&shape);
         let dt = t.dtype();
+        let n = t.numel();
+        // Uniform (splat) constant tensors — e.g. relu's zero mask or broadcast
+        // scale factors in large AD graphs — emit a single `TensorOp::Full(dt)`
+        // instead of an N-element `ArrayLit`, keeping large models O(1) to emit.
+        if n > 0 && (1..n).all(|i| t.bits(i) == t.bits(0)) {
+            let v = if let Some(b) = t.bool_data() {
+                Atom::Bool(b[0])
+            } else if let Some(i) = t.i64_data() {
+                Atom::Int(i[0])
+            } else if dt.is_int() {
+                Atom::Int(t.to_f64_vec()[0] as i64)
+            } else {
+                Atom::Float(t.to_f64_vec()[0])
+            };
+            return self.op(tensor_ty(dt, &shape), TensorOp::Full(dt), vec![v, dims]);
+        }
         let (elems, ety) = if let Some(b) = t.bool_data() {
             (b.iter().map(|x| Atom::Bool(*x)).collect::<Vec<_>>(), IrType::Bool)
         } else if let Some(i) = t.i64_data() {
