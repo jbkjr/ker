@@ -226,12 +226,61 @@ struct Prover<'r> {
     /// bodies carry the `total fn` obligations whether or not the impl
     /// repeats `total` (callers rely on the trait's promise).
     total_impl_methods: HashSet<DefId>,
+    /// v0.8-final (Fable H3): the declarations (`FnDecl` ids) of the
+    /// `@kernel` functions and of the functions used only inside them (see
+    /// [`kernel_only_fns`]), whose gathers and scatters report index
+    /// validity through the kernel's exported guard.
+    kernel_only: HashSet<NodeId>,
     /// The definition the main walk is checking (sites are attributed to it).
     cur_def: Option<DefId>,
     /// Domain obligation sites the main walk met: whether each was proved
     /// (on every visit) and its definition, plus first-visit order.
     sites: HashMap<SiteKey, (DefId, bool)>,
     site_order: Vec<SiteKey>,
+}
+
+/// v0.8-final (Fable H3): the `@kernel` functions plus every user function
+/// used only inside them, directly or through other such functions (a
+/// helper the kernel calls, the target of its `ad::grad`). Their bodies are
+/// traced into the kernel's export, which reports gather / scatter index
+/// validity as its guard result. A function also used anywhere else (by
+/// `main`, a test, any non-kernel function) is not one: called from there,
+/// an index out of range traps, so its `total fn` obligation stands.
+/// Computed as a greatest fixpoint, so helpers that call each other
+/// recursively stay in the set.
+fn kernel_only_fns(r: &Resolved) -> HashSet<NodeId> {
+    let is_kernel = |d: DefId| r.fn_decl(d).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel));
+    let n = r.graph.edges.len();
+    let mut users: Vec<Vec<DefId>> = vec![Vec::new(); n];
+    for (i, deps) in r.graph.edges.iter().enumerate() {
+        for x in deps {
+            if let Some(u) = users.get_mut(x.index()) {
+                u.push(DefId(i as u32));
+            }
+        }
+    }
+    // Candidates: user functions reachable from a kernel.
+    let mut set: HashSet<DefId> = HashSet::new();
+    let mut work: Vec<DefId> = r.defs.iter().filter(|d| !d.is_std && d.kind == DefKind::Fn && is_kernel(d.id)).map(|d| d.id).collect();
+    while let Some(d) = work.pop() {
+        if set.insert(d) {
+            work.extend(r.graph.edges[d.index()].iter().copied().filter(|x| {
+                let info = r.def(*x);
+                !info.is_std && info.kind == DefKind::Fn
+            }));
+        }
+    }
+    // Drop every non-kernel candidate used outside the set, until stable.
+    loop {
+        let outside: Vec<DefId> = set.iter().copied().filter(|d| !is_kernel(*d) && users[d.index()].iter().any(|u| !set.contains(u))).collect();
+        if outside.is_empty() {
+            break;
+        }
+        for d in outside {
+            set.remove(&d);
+        }
+    }
+    set.into_iter().filter_map(|d| r.fn_decl(d).map(|f| f.id)).collect()
 }
 
 pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsResult {
@@ -279,6 +328,7 @@ pub fn analyze(r: &Resolved, typed: &Typed, sources: &SourceMap) -> ContractsRes
         domain_probing: Vec::new(),
         domain_cycle: false,
         total_impl_methods,
+        kernel_only: kernel_only_fns(r),
         cur_def: None,
         sites: HashMap::new(),
         site_order: Vec::new(),

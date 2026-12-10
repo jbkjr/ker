@@ -1018,3 +1018,370 @@ fn item13_diagnostics() {
     let all = check_err(&t.0, "comp", "fn main() ! Console {\n  let t = [i => 1.0]\n  println(\"x\")\n}\n", "E_COMPREHENSION_SHAPE");
     assert!(!all.contains("impl"), "an uninferable comprehension suggests an impl:\n{all}");
 }
+
+// ============================================================================
+// v0.8-final (Fable Round 2): traced containers, runtime shapes in
+// `concatenate` / `conv2d`, `window` / kernel / shape obligations in a
+// `total fn`, inherited default methods under `@exact`, output guard
+// ============================================================================
+
+/// `ker run --eval` and `ker run --native-only --asan` both trap (exit 3)
+/// with `want` on stderr, and nothing forged reaches stdout.
+fn trap_both(dir: &Path, name: &str, src: &str, want: &str) {
+    let file = format!("{name}.ker");
+    std::fs::write(dir.join(&file), src).unwrap();
+    for args in [vec!["run", "--eval", file.as_str()], vec!["run", "--native-only", "--asan", file.as_str()]] {
+        let o = ker_in(dir, &args);
+        assert_clean_sanitizers(name, &text(&o.stderr));
+        assert_eq!(code(&o), 3, "{name} {args:?}: expected a trap:\n{}", both(&o));
+        assert!(both(&o).contains(want), "{name} {args:?}: expected `{want}`:\n{}", both(&o));
+        assert!(!text(&o.stdout).contains("tensor("), "{name} {args:?}: a tensor was printed:\n{}", both(&o));
+    }
+}
+
+const TRACED_CONTAINERS: &str = r#"struct P { a: Float }
+
+total fn f(x: Float) -> Float {
+  if Some(x) < Some(0.0) { x * x } else { x }
+}
+
+total fn g(x: Float) -> Float {
+  if [P { a: x }] < [P { a: 0.0 }] { x * x } else { x }
+}
+
+fn s(x: Float) -> Float {
+  let v = sort([Some(x), Some(0.0)])
+  match v[0] {
+    Some(m) => m * 10.0,
+    None => 0.0,
+  }
+}
+
+fn main() ! Console {
+  println(show(ad::grad(CALL)(-2.0)))
+}
+"#;
+
+#[test]
+fn final_fb2_traced_values_inside_containers_are_ad_unsupported() {
+    let t = TempDir::new("fb2");
+    // A differentiated value compared inside a constructor, an array of
+    // records, or by `sort` used to take one branch silently.
+    for f in ["f", "g", "s"] {
+        run_err_both(&t.0, &format!("cmp_{f}"), &TRACED_CONTAINERS.replace("CALL", f), "E_AD_UNSUPPORTED");
+    }
+    // An array `sum` over differentiated values.
+    run_err_both(
+        &t.0,
+        "arr_sum",
+        "fn f(x: Float) -> Float {\n  let xs = [x, x * x]\n  xs.sum()\n}\n\nfn main() ! Console {\n  println(show(ad::value_and_grad(f)(1.5)))\n}\n",
+        "E_AD_UNSUPPORTED",
+    );
+    // The same comparison of a kernel input cannot be exported, but the
+    // kernel still runs on the CPU.
+    let kernel = "@kernel\ntotal fn kk(x: Tensor[Float, Fin[2]]) -> Tensor[Float, Fin[2]] {\n  if Some(x[0]) < Some(0.0) { x * x } else { x }\n}\n\nfn main() ! Console {\n  let x: Tensor[Float, Fin[2]] = tensor::from_array([-2.0, 3.0])\n  println(show(kk(x)))\n}\n";
+    assert_eq!(parity(&t.0, "kernel", kernel), "tensor([4.0, 9.0])\n");
+    let o = ker_in(&t.0, &["build", "--emit-stablehlo", "kernel.ker", "-o", "kernel.mlir"]);
+    assert_ne!(code(&o), 0, "{}", both(&o));
+    assert!(both(&o).contains("STABLEHLO UNSUPPORTED") || both(&o).contains("E_STABLEHLO_UNSUPPORTED"), "{}", both(&o));
+    assert!(!t.path("kernel.mlir").exists());
+}
+
+#[test]
+fn final_h1_concatenate_checks_runtime_shapes_when_it_runs() {
+    let t = TempDir::new("h1");
+    // Different runtime sets whose sizes add up are accepted and checked
+    // when the program runs.
+    let out = parity(
+        &t.0,
+        "mixed",
+        "fn main() ! Console {\n  with m <- tensor::refine_shape([1, 2, 3, 4, 5, 6], (3, 2))\n  with w <- tensor::refine_shape([7, 8, 9, 10], (2, 2))\n  let c: Tensor[Int, (Fin[5], Fin[2])] = tensor::concatenate(m, w)\n  println(show(c))\n}\n",
+    );
+    assert_eq!(out, "tensor([[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]])\n");
+    let out = parity(
+        &t.0,
+        "same",
+        "fn main() ! Console {\n  with m <- tensor::refine_shape([1, 2, 3, 4, 5, 6], (3, 2))\n  let c: Tensor[Int, (Fin[6], Fin[2])] = tensor::concatenate(m, m)\n  println(show(c))\n}\n",
+    );
+    assert_eq!(out, "tensor([[1, 2], [3, 4], [5, 6], [1, 2], [3, 4], [5, 6]])\n");
+    let out = parity(
+        &t.0,
+        "unannotated",
+        "fn main() ! Console {\n  with x <- tensor::sized([1.0, 2.0, 3.0])\n  with y <- tensor::sized([7.0, 8.0])\n  let all = tensor::to_array(tensor::concatenate(x, y))\n  println(show(all))\n  with z <- tensor::sized(all)\n  println(show(sum(for i => z[i])))\n}\n",
+    );
+    assert_eq!(out, "[1.0, 2.0, 3.0, 7.0, 8.0]\n21.0\n");
+    // Trailing axes that disagree at run time trap.
+    trap_both(
+        &t.0,
+        "trailing",
+        "fn main() ! Console {\n  with m <- tensor::refine_shape([1, 2, 3, 4, 5, 6], (3, 2))\n  with w <- tensor::refine_shape([7, 8, 9, 10, 11, 12], (2, 3))\n  let c: Tensor[Int, (Fin[5], Fin[2])] = tensor::concatenate(m, w)\n  println(show(c))\n}\n",
+        "E_TENSOR_SHAPE",
+    );
+    // A static mismatch is still a check-time error, and two runtime sets
+    // with the same display name are told apart.
+    let all = check_err(
+        &t.0,
+        "names",
+        "fn main() ! Console {\n  with m <- tensor::refine_shape([1, 2, 3, 4, 5, 6], (3, 2))\n  with w <- tensor::refine_shape([7, 8, 9, 10], (2, 2))\n  let c: Tensor[Int, (Fin[5], Fin[2], Fin[1])] = tensor::concatenate(m, w)\n  println(show(c))\n}\n",
+        "E_TYPE_MISMATCH",
+    );
+    assert!(all.contains("r#1") && all.contains("r#2") && all.contains("c#1") && all.contains("c#2"), "{all}");
+}
+
+const WINDOW_REQUIRES: &str = "total fn win(xs: Array[Float]) -> Float\n  requires len(xs) >= MIN\n{\n  with x <- tensor::sized(xs)\n  with w <- tensor::window(x, 0, 2)\n  sum(for i => w[i])\n}\n\nfn f() -> Float {\n  win([1.0, 2.0, 3.0])\n}\n\nfn main() ! Console {\n  println(show(f()))\n}\n";
+
+#[test]
+fn final_h2_window_over_runtime_sizes_in_a_total_fn() {
+    let t = TempDir::new("h2");
+    check_ok(&t.0, "req", &WINDOW_REQUIRES.replace("MIN", "2"));
+    assert_eq!(parity(&t.0, "req_run", &WINDOW_REQUIRES.replace("MIN", "2")), "3.0\n");
+    let guarded = "total fn win(xs: Array[Float]) -> Float {\n  with x <- tensor::sized(xs)\n  if 0 + 2 <= tensor::len(x) {\n    with w <- tensor::window(x, 0, 2)\n    sum(for i => w[i])\n  } else {\n    0.0\n  }\n}\n\nfn main() ! Console {\n  println(show(win([1.0, 2.0, 3.0])))\n  println(show(win([1.0])))\n}\n";
+    check_ok(&t.0, "tlen", guarded);
+    assert_eq!(parity(&t.0, "tlen_run", guarded), "3.0\n0.0\n");
+    // A weaker fact proves nothing.
+    check_err(&t.0, "weak", &WINDOW_REQUIRES.replace("MIN", "1"), "E_TOTAL_OBLIGATION");
+}
+
+const KERNEL_HELPER: &str = r#"total fn helper(t: Tensor[Float, (Fin[5], Fin[2])], ids: Tensor[Int, Fin[3]]) -> Tensor[Float, (Fin[3], Fin[2])] {
+  tensor::gather(t, ids)
+}
+
+@kernel
+total fn gk(t: Tensor[Float, (Fin[5], Fin[2])], ids: Tensor[Int, Fin[3]]) -> Tensor[Float, (Fin[3], Fin[2])] {
+  helper(t, ids) * tensor::full(2.0)
+}
+
+fn main() ! Console {
+  let a: Tensor[Float, (Fin[5], Fin[2])] = tensor::from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+  let ids: Tensor[Int, Fin[3]] = tensor::from_array([4, 4, 0])
+  println(show(tensor::to_array(gk(a, ids))))
+  EXTRA
+}
+"#;
+
+#[test]
+fn final_h3_kernel_gather_exemption_reaches_helpers_and_grad_targets() {
+    let t = TempDir::new("h3");
+    // A helper reached only from a kernel shares its exemption.
+    assert_eq!(parity(&t.0, "helper", &KERNEL_HELPER.replace("EXTRA", "()")), "[16.0, 18.0, 16.0, 18.0, 0.0, 2.0]\n");
+    // A helper also called from outside a kernel must discharge it itself.
+    let all = check_err(&t.0, "helper_main", &KERNEL_HELPER.replace("EXTRA", "println(show(tensor::to_array(helper(a, ids))))"), "E_TOTAL_OBLIGATION");
+    assert!(all.contains("gather"), "{all}");
+    // An `ad::grad` target inside a kernel, total or not.
+    let grad = r#"QUALfn loss(p: (Tensor[Float, (Fin[4], Fin[2])], Tensor[Int, Fin[3]])) -> Float {
+  let (x, ids) = p
+  let g = tensor::gather(x, ids)
+  tensor::reduce_sum(g * g)
+}
+
+@kernel
+total fn kg(x: Tensor[Float, (Fin[4], Fin[2])], ids: Tensor[Int, Fin[3]]) -> Tensor[Float, (Fin[4], Fin[2])] {
+  let (gx, gi) = ad::grad(loss)((x, ids))
+  gx
+}
+
+fn main() ! Console {
+  let x: Tensor[Float, (Fin[4], Fin[2])] = tensor::from_array([0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
+  let ids: Tensor[Int, Fin[3]] = tensor::from_array([3, 3, 1])
+  println(show(tensor::to_array(kg(x, ids))))
+}
+"#;
+    for (name, qual) in [("grad_total", "total "), ("grad_plain", "")] {
+        let src = grad.replace("QUAL", qual);
+        check_ok(&t.0, name, &src);
+        let out = parity(&t.0, &format!("{name}_run"), &src);
+        assert!(out.starts_with("[0.0, 0.0, 0.4, 0.6"), "{out}");
+        let o = ker_in(&t.0, &["build", "--emit-stablehlo", &format!("{name}.ker"), "-o", &format!("{name}.mlir")]);
+        assert_ok(&format!("emit-stablehlo {name}"), &o);
+        let mlir = std::fs::read_to_string(t.path(&format!("{name}.mlir"))).unwrap();
+        assert!(mlir.contains("tensor<i1>"), "{mlir}");
+    }
+    // A standalone `total fn` still owes the obligation.
+    check_err(
+        &t.0,
+        "standalone",
+        "total fn pick(t: Tensor[Float, Fin[4]], ids: Tensor[Int, Fin[2]]) -> Tensor[Float, Fin[2]] {\n  tensor::gather(t, ids)\n}\n\nfn main() { () }\n",
+        "E_TOTAL_OBLIGATION",
+    );
+}
+
+const DEFAULT_METHOD: &str = r#"trait Op[a] {
+  fn go(self: a, m: Tensor[Float, (Fin[2], Fin[2])]) -> Tensor[Float, (Fin[2], Fin[2])] {
+    m @ m
+  }
+}
+
+struct Slow { k: Int }
+
+impl Op[Slow] {IMPL}
+
+@exact
+fn f(m: Tensor[Float, (Fin[2], Fin[2])]) -> Tensor[Float, (Fin[2], Fin[2])] {
+  CALL
+}
+
+fn main() ! Console {
+  let m: Tensor[Float, (Fin[2], Fin[2])] = tensor::from_array([1.0, 2.0, 3.0, 4.0])
+  println(show(f(m)))
+}
+"#;
+
+#[test]
+fn final_h4_exact_and_audit_follow_inherited_default_methods() {
+    let t = TempDir::new("h4");
+    for (name, call) in [("plain", "go(Slow { k: 1 }, m)"), ("dot", "Slow { k: 1 }.go(m)")] {
+        let src = DEFAULT_METHOD.replace("IMPL", "").replace("CALL", call);
+        let all = check_err(&t.0, name, &src, "E_EXACT_FAST_OP");
+        assert!(all.contains("Op.go"), "{all}");
+    }
+    // The audit still reports (and exits 1 for the `@exact` error).
+    let a = ker_in(&t.0, &["audit", "--json", "plain.ker"]);
+    let ad = Json::parse(&text(&a.stdout)).unwrap_or_else(|e| panic!("ker audit --json: {e:?}\n{}", both(&a)));
+    let fast = ad.get("numerical").and_then(|n| n.get("fast_contractions")).and_then(|f| f.as_array()).unwrap();
+    assert!(
+        fast.iter().any(|r| r.get("function").and_then(|v| v.as_str()) == Some("Op.go")),
+        "audit misses the default method's contraction:\n{}",
+        text(&a.stdout)
+    );
+    // An impl that overrides the default with a strict body passes.
+    let ok = DEFAULT_METHOD
+        .replace("IMPL", "\n  fn go(self: Slow, m: Tensor[Float, (Fin[2], Fin[2])]) -> Tensor[Float, (Fin[2], Fin[2])] {\n    m + m\n  }\n")
+        .replace("CALL", "go(Slow { k: 1 }, m)");
+    assert_eq!(parity(&t.0, "override", &ok), "tensor([[2.0, 4.0], [6.0, 8.0]])\n");
+}
+
+#[test]
+fn final_h5_conv2d_checks_runtime_shapes_when_it_runs() {
+    let t = TempDir::new("h5");
+    // A 3x3 image under a 3x3 kernel gives 1x1, not the claimed 3x3.
+    trap_both(
+        &t.0,
+        "same",
+        r#"fn conv_same(m: Tensor[Float, (r, c)]) -> Tensor[Float, (r, c)] where Ix[r], Ix[c] {
+  let img: Tensor[Float, (Fin[1], Fin[1], r, c)] = tensor::reshape(m)
+  let k: Tensor[Float, (Fin[1], Fin[1], Fin[3], Fin[3])] = tensor::ones()
+  let y: Tensor[Float, (Fin[1], Fin[1], r, c)] = tensor::conv2d(img, k)
+  let z: Tensor[Float, (Fin[1], Fin[1], r, c)] = y + img
+  tensor::reshape(z)
+}
+
+fn main() ! Console {
+  with m <- tensor::refine_shape([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], (3, 3))
+  let out = conv_same(m)
+  println(show(out))
+  println(show(sum(for i, j => out[i, j])))
+}
+"#,
+        "E_TENSOR_SHAPE",
+    );
+    let out = parity(
+        &t.0,
+        "valid",
+        r#"fn conv_valid(m: Tensor[Float, (r, c)]) -> Float where Ix[r], Ix[c] {
+  let img: Tensor[Float, (Fin[1], Fin[1], r, c)] = tensor::reshape(m)
+  let k: Tensor[Float, (Fin[1], Fin[1], Fin[3], Fin[3])] = tensor::ones()
+  let y: Tensor[Float, (Fin[1], Fin[1], Fin[2], Fin[2])] = tensor::conv2d(img, k)
+  tensor::sum_strict(y)
+}
+
+fn main() ! Console {
+  with m <- tensor::refine_shape([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0], (4, 4))
+  println(show(conv_valid(m)))
+}
+"#,
+    );
+    assert_eq!(out, "306.0\n");
+}
+
+#[test]
+fn final_h6_shape_builtins_are_total_obligations() {
+    let t = TempDir::new("h6");
+    for (name, body) in [
+        ("reshape", "  with x <- tensor::sized(xs)\n  let m: Tensor[Float, (Fin[2], Fin[2])] = tensor::reshape(x)\n  m[1, 1]"),
+        ("concat", "  let a: Tensor[Float, Fin[2]] = tensor::from_array([1.0, 2.0])\n  with x <- tensor::sized(xs)\n  let m: Tensor[Float, Fin[4]] = tensor::concatenate(x, a)\n  m[3]"),
+        ("broadcast", "  with x <- tensor::sized(xs)\n  let m: Tensor[Float, (Fin[2], Fin[3])] = tensor::broadcast(x)\n  m[1, 2]"),
+    ] {
+        let src = format!("total fn r(xs: Array[Float]) -> Float {{\n{body}\n}}\n\nfn main() ! Console {{\n  println(show(r([1.0, 2.0, 3.0])))\n}}\n");
+        let all = check_err(&t.0, name, &src, "E_TOTAL_OBLIGATION");
+        assert!(all.contains(&format!("tensor::{}", if name == "concat" { "concatenate" } else { name })), "{all}");
+    }
+    // Static sizes and shared index sets discharge the obligations.
+    let out = parity(
+        &t.0,
+        "ok",
+        r#"total fn rs(x: Tensor[Float, (Fin[2], Fin[3])]) -> Tensor[Float, Fin[6]] {
+  tensor::reshape(x)
+}
+
+total fn rs_gen(m: Tensor[Float, (r, c)]) -> Tensor[Float, (Fin[1], c, r, Fin[1])] where Ix[r], Ix[c] {
+  tensor::reshape(m)
+}
+
+total fn bc(x: Tensor[Float, Fin[3]]) -> Tensor[Float, (Fin[2], Fin[3])] {
+  tensor::broadcast(x)
+}
+
+total fn bc1(x: Tensor[Float, (Fin[1], c)]) -> Tensor[Float, (Fin[4], c)] where Ix[c] {
+  tensor::broadcast(x)
+}
+
+total fn cat_rows(a: Tensor[Float, (Fin[1], c)], b: Tensor[Float, (Fin[2], c)]) -> Tensor[Float, (Fin[3], c)] where Ix[c] {
+  tensor::concatenate(a, b)
+}
+
+total fn ln(x: Tensor[Float, (Fin[2], Fin[3])], g: Tensor[Float, Fin[3]]) -> Tensor[Float, (Fin[2], Fin[3])] {
+  tensor::layernorm(x, g, g, 0.00001)
+}
+
+total fn cv(x: Tensor[Float, (Fin[1], Fin[1], Fin[4], Fin[4])], k: Tensor[Float, (Fin[1], Fin[1], Fin[3], Fin[3])]) -> Tensor[Float, (Fin[1], Fin[1], Fin[2], Fin[2])] {
+  tensor::conv2d(x, k)
+}
+
+fn main() ! Console {
+  let x: Tensor[Float, (Fin[2], Fin[3])] = tensor::from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+  println(show(rs(x)))
+  println(show(tensor::shape(rs_gen(x))))
+  let v: Tensor[Float, Fin[3]] = tensor::from_array([1.0, 2.0, 3.0])
+  println(show(bc(v)))
+  let row: Tensor[Float, (Fin[1], Fin[3])] = tensor::from_array([7.0, 8.0, 9.0])
+  println(show(tensor::shape(bc1(row))))
+  println(show(cat_rows(row, x)))
+  println(show(tensor::shape(ln(x, v))))
+  let img: Tensor[Float, (Fin[1], Fin[1], Fin[4], Fin[4])] = tensor::ones()
+  let k: Tensor[Float, (Fin[1], Fin[1], Fin[3], Fin[3])] = tensor::ones()
+  println(show(cv(img, k)))
+}
+"#,
+    );
+    assert!(out.starts_with("tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])\n"), "{out}");
+    assert!(out.contains("tensor([[7.0, 8.0, 9.0], [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])"), "{out}");
+    assert!(out.contains("tensor([[[[9.0, 9.0], [9.0, 9.0]]]])"), "{out}");
+}
+
+#[test]
+fn final_output_guard_covers_bindings_and_case() {
+    let t = TempDir::new("clobber");
+    let src = "pub fn f(x: Int) -> Int {\n  x + 1\n}\n\nfn main() ! Console {\n  println(\"hi\")\n}\n";
+    let toml = "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+    let lib = if cfg!(target_os = "macos") { "libp.dylib" } else { "libp.so" };
+    for (args, victim) in [
+        (vec!["build", "--shared", "prog.ker", "-o", lib, "--emit-header", "prog.ker"], "prog.ker"),
+        (vec!["build", "--shared", "prog.ker", "-o", lib, "--emit-python", "ker.toml"], "ker.toml"),
+        (vec!["build", "--shared", "prog.ker", "-o", lib, "--emit-header", "PROG.KER"], "prog.ker"),
+        (vec!["build", "--shared", "prog.ker", "-o", lib, "--emit-python", "Ker.Toml"], "ker.toml"),
+        (vec!["build", ".", "-o", "KER.TOML"], "ker.toml"),
+        (vec!["build", "prog.ker", "-o", "SRC/MAIN.KER"], "src/main.ker"),
+    ] {
+        t.write("prog.ker", src);
+        t.write("src/main.ker", src);
+        t.write("ker.toml", toml);
+        let before = std::fs::read(t.path(victim)).unwrap();
+        let o = ker_in(&t.0, &args);
+        assert_ne!(code(&o), 0, "{args:?} was accepted:\n{}", both(&o));
+        assert!(both(&o).contains("would overwrite"), "{args:?}:\n{}", both(&o));
+        assert_eq!(std::fs::read(t.path(victim)).unwrap(), before, "{args:?} changed {victim}");
+    }
+    let o = ker_in(&t.0, &["build", "--shared", "prog.ker", "-o", lib, "--emit-header", "p.h", "--emit-python", "p.py"]);
+    assert_ok("ker build --shared with bindings", &o);
+    assert!(t.path("p.h").exists() && t.path("p.py").exists());
+}

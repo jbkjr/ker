@@ -247,7 +247,41 @@ with tmod.KerContext() as ctx:
     dlm.deleter = None
     DELETER_T(fn)(ptr)
     assert float(np.from_dlpack(big)[0]) == 3.5
+
+    # FB-1: the legacy C exports `tmod_tensor_to_dlpack[_copy]` (DLManagedTensor has no
+    # read-only flag) must always copy: writing through them never mutates the live outline tensor.
+    raw_big = big._raw_tensor_for(ctx)
+    for export in (ctx._lib.tmod_tensor_to_dlpack, ctx._lib.tmod_tensor_to_dlpack_copy):
+        out_dlm = ctypes.c_void_p(0)
+        assert export(ctx._ctx, raw_big, ctypes.byref(out_dlm)) == 0 and out_dlm.value
+        cdlm = ctypes.cast(out_dlm.value, ctypes.POINTER(tmod._DLManagedTensor)).contents
+        cdata = ctypes.cast(cdlm.dl_tensor.data, ctypes.POINTER(ctypes.c_double))
+        assert cdata[0] == 3.5 and cdata[599] == 3.5
+        for k in range(600):
+            cdata[k] = -4242.0
+        DELETER_T(cdlm.deleter)(out_dlm.value)
+        assert float(np.from_dlpack(big)[0]) == 3.5 and float(np.from_dlpack(big)[599]) == 3.5
+    assert float(np.from_dlpack(big, copy=True).sum()) == 3.5 * 600
     big.close()
+
+    # A KtCtx is pinned to its creating thread: a call from another thread is refused with a
+    # clear KT_ERR_THREAD message (not a bare "trap") and leaves the context usable.
+    import threading
+    cross = []
+    def other_thread():
+        try:
+            ctx.sum10(tx)
+            cross.append("no error")
+        except tmod.KerTrapError as e:
+            cross.append(str(e))
+        except BaseException as e:
+            cross.append("unexpected " + repr(e))
+    th = threading.Thread(target=other_thread)
+    th.start()
+    th.join()
+    assert len(cross) == 1 and "pinned to the thread that created it" in cross[0], cross
+    assert not ctx.poisoned
+    assert abs(ctx.sum10(tx) - 45.0) < 1e-12
 
     # (d) Export boundary dtype & static shape validation (must raise KerError, NOT reinterpret or poison ctx!)
     t_int = ctx.tensor_from_dlpack(np.arange(10, dtype=np.int64))

@@ -411,7 +411,7 @@ Status 2 (`K_YIELD` / `KT_STATUS_YIELD`) is how a native program carries a captu
 
 ### 4.1 Context lifecycle
 
-Each opaque `KtCtx` owns its own heap, globals, and error state. Only use a context on its creating thread, one call at a time, and free it on that thread when no call is running (the runtime does not detect misuse). Do not share pointers or handles between contexts. If Ker actually traps (overflow, failed contract, out of memory, etc.), it poisons that context, drains registered resources (including file descriptors and locks), and frees its managed heap. Other contexts remain healthy. Free the poisoned context and create a new one; there is no reset to a usable state.
+Each opaque `KtCtx` owns its own heap, globals, and error state. Only use a context on its creating thread, one call at a time, and free it on that thread when no call is running. A call from another thread runs nothing and returns `KT_STATUS_TRAP`; `kt_ctx_error` on that thread then reports code 4 (`KT_ERR_THREAD`) with a message saying the context is pinned to its creating thread, and the context is not poisoned. `kt_ctx_free` from another thread does nothing. The runtime does not detect other misuse. Do not share pointers or handles between contexts. If Ker actually traps (overflow, failed contract, out of memory, etc.), it poisons that context, drains registered resources (including file descriptors and locks), and frees its managed heap. Other contexts remain healthy. Free the poisoned context and create a new one; there is no reset to a usable state.
 
 | C function | Purpose |
 |---|---|

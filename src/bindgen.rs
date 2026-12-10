@@ -382,7 +382,11 @@ fn emit_dlpack_header_decls(s: &mut String, pfx: &str) {
     let _ = writeln!(s, " * {pfx}_tensor_from_dlpack[_versioned] copies into Ker-owned storage and calls");
     let _ = writeln!(s, " * src->deleter exactly once (even on error or trap). Export functions return a");
     let _ = writeln!(s, " * slab-decoupled contiguous DLManagedTensor[Versioned] safe to destroy on any");
-    let _ = writeln!(s, " * thread even after kt_ctx_free(ctx). */");
+    let _ = writeln!(s, " * thread even after kt_ctx_free(ctx). The legacy exports {pfx}_tensor_to_dlpack");
+    let _ = writeln!(s, " * and {pfx}_tensor_to_dlpack_copy always return a private writable copy");
+    let _ = writeln!(s, " * (DLManagedTensor has no read-only flag). Only {pfx}_tensor_to_dlpack_versioned");
+    let _ = writeln!(s, " * with force_copy == 0 may share Ker storage; it then sets");
+    let _ = writeln!(s, " * DLPACK_FLAG_BITMASK_READ_ONLY, so never write through that export. */");
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack(KtCtx *ctx, DLManagedTensor *src, KtHandle *out_handle);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_from_dlpack_versioned(KtCtx *ctx, DLManagedTensorVersioned *src, KtHandle *out_handle);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);");
@@ -399,8 +403,9 @@ fn emit_dlpack_header_decls(s: &mut String, pfx: &str) {
 /// C ABI entry points declared by [`emit_c_header`]:
 /// - `<pfx>_tensor_from_dlpack`: copy-by-default import via `kt_tensor_try_from_dlpack_copy(ctx, src, 1)`
 ///   with guaranteed exactly-once foreign deleter invocation on every path.
-/// - `<pfx>_tensor_to_dlpack`: slab-decoupled, atomically refcounted, read-only contiguous export
-///   safe to read and destroy on any thread even after `kt_ctx_free(ctx)`.
+/// - `<pfx>_tensor_to_dlpack`: legacy export that always copies (a `DLManagedTensor` has no
+///   read-only flag), slab-decoupled and safe to destroy on any thread even after `kt_ctx_free(ctx)`.
+///   `<pfx>_tensor_to_dlpack_versioned` with `force_copy == 0` is the zero-copy, read-only path.
 /// - `<pfx>_tensor_meta`: non-copying dtype/ndim/shape inspection.
 /// - `<pfx>_tensor_drop`: safe context-validated tensor handle release.
 pub fn emit_dlpack_c_shim(module: &str) -> String {
@@ -602,7 +607,9 @@ pub fn emit_dlpack_c_shim(module: &str) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);");
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm) {{");
-    let _ = writeln!(s, "    return {pfx}_tensor_to_dlpack_impl(ctx, h, 0, out_dlm);");
+    // A legacy DLManagedTensor has no read-only flag, so this export always copies: a
+    // zero-copy alias of an outline tensor would let C writes mutate a live Ker value.
+    let _ = writeln!(s, "    return {pfx}_tensor_to_dlpack_impl(ctx, h, 1, out_dlm);");
     let _ = writeln!(s, "}}");
     let _ = writeln!(s);
     let _ = writeln!(s, "int32_t {pfx}_tensor_to_dlpack_copy(KtCtx *ctx, KtHandle h, DLManagedTensor **out_dlm);");
@@ -840,8 +847,11 @@ pub fn emit_c_header(module: &str, abi_hash: &str, exports: &[ExportSig]) -> Str
     let _ = writeln!(s, "#endif");
     let _ = writeln!(s);
     let _ = writeln!(s, "KtCtx *kt_ctx_new(void);");
-    let _ = writeln!(s, "/* A context is single-threaded: call into it, and free it, from one thread");
-    let _ = writeln!(s, " * at a time, never while another thread is inside a call on it. */");
+    let _ = writeln!(s, "/* A KtCtx is pinned to the thread that created it: call into it, and free it,");
+    let _ = writeln!(s, " * only from that thread. A call from any other thread runs nothing and returns");
+    let _ = writeln!(s, " * KT_STATUS_TRAP; kt_ctx_error on that thread then reports code 4 (KT_ERR_THREAD)");
+    let _ = writeln!(s, " * with a message naming the cause, and the context is not poisoned. kt_ctx_free from");
+    let _ = writeln!(s, " * another thread does nothing. Exported DLPack capsules are not pinned. */");
     let _ = writeln!(s, "void kt_ctx_free(KtCtx *ctx);");
     let _ = writeln!(s, "int32_t kt_ctx_poisoned(const KtCtx *ctx);");
     let _ = writeln!(s, "int32_t kt_ctx_error(const KtCtx *ctx, uint32_t *code, uint32_t *span, const char **message);");

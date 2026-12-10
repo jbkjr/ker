@@ -1349,8 +1349,13 @@ impl<'r> Prover<'r> {
         let dims_of = |e: &Expr| tensor_parts(ty_of(e)).map(|(_, s)| crate::tensor::lang::static_dims(self.r, &s));
         let is_float = |e: &Expr| tensor_parts(ty_of(e)).and_then(|(d, _)| crate::tensor::lang::dtype_of_ty(&d)).is_some_and(|d| d.is_float());
         let is_int = |e: &Expr| tensor_parts(ty_of(e)).and_then(|(d, _)| crate::tensor::lang::dtype_of_ty(&d)).is_some_and(|d| d.is_int());
-        let in_kernel = self.domain_probing.is_empty()
-            && self.cur_def.is_some_and(|d| self.r.fn_decl(d).is_some_and(|f| f.attrs.iter().any(|a| a.kind == AttrKind::Kernel)));
+        // A `@kernel` body, or a function used only inside kernels (Fable
+        // H3): the body being probed for domain traps, else the definition
+        // the main walk is checking.
+        let in_kernel = match self.domain_probing.last() {
+            Some(f) => self.kernel_only.contains(f),
+            None => self.cur_def.and_then(|d| self.r.fn_decl(d)).is_some_and(|f| self.kernel_only.contains(&f.id)),
+        };
         let missing: Option<String> = match (name, args.len()) {
             ("from_array", 1) => {
                 let want = tensor_parts(self.typed.expr_types.get(&site).map(|t| self.typed.subst.zonk(t)))
@@ -1377,7 +1382,15 @@ impl<'r> Prover<'r> {
             }
             ("window", 3 | 4) => {
                 let (start, len) = (args[1], args[2]);
-                let dim = dims_of(args[0]).filter(|d| d.len() == 1).map(|d| d[0]).filter(|d| *d >= 0);
+                let rank1 = dims_of(args[0]).filter(|d| d.len() == 1).map(|d| d[0]);
+                let dim = rank1.filter(|d| *d >= 0);
+                // v0.8-final (Fable H2): a runtime-sized axis is bounded by
+                // the tensor's length atom (`tensor::len(x)`, equal to
+                // `len(xs)` for `with x <- tensor::sized(xs)`).
+                let dyn_len = rank1
+                    .filter(|d| *d < 0)
+                    .and_then(|_| self.local(unwrap_trivial(args[0])))
+                    .map(|id| Linear::Single(Atom::Len(id), 1));
                 let mut miss = Vec::new();
                 if !self.prove_nonneg(start, &av(1), env) {
                     miss.push(format!("0 <= {}", s_of(start)));
@@ -1385,19 +1398,19 @@ impl<'r> Prover<'r> {
                 if !self.prove_nonneg(len, &av(2), env) {
                     miss.push(format!("0 <= {}", s_of(len)));
                 }
-                let fits = dim.is_some_and(|d| {
-                    let by_iv = matches!((av(1).iv().hi, av(2).iv().hi), (Some(a), Some(b)) if (a as i128) + (b as i128) <= d as i128);
-                    by_iv
-                        || self
-                            .eval_linear(start, env)
-                            .zip(self.eval_linear(len, env))
-                            .and_then(|(a, b)| a.add(b))
-                            .is_some_and(|l| self.prove_linear_lt(l, Linear::Const(d as i128 + 1), env))
-                });
+                let end = || self.eval_linear(start, env).zip(self.eval_linear(len, env)).and_then(|(a, b)| a.add(b));
+                let fits = match (dim, dyn_len) {
+                    (Some(d), _) => {
+                        let by_iv = matches!((av(1).iv().hi, av(2).iv().hi), (Some(a), Some(b)) if (a as i128) + (b as i128) <= d as i128);
+                        by_iv || end().is_some_and(|l| self.prove_linear_lt(l, Linear::Const(d as i128 + 1), env))
+                    }
+                    (None, Some(bound)) => end().is_some_and(|l| self.prove_linear_lt(l, bound, env)),
+                    (None, None) => false,
+                };
                 if !fits {
                     let d = match dim {
                         Some(d) => d.to_string(),
-                        None => format!("the length of {}", s_of(args[0])),
+                        None => format!("tensor::len({})", s_of(args[0])),
                     };
                     miss.push(format!("{} + {} <= {}", s_of(start), s_of(len), d));
                 }
@@ -1419,6 +1432,7 @@ impl<'r> Prover<'r> {
                 });
                 (!ok).then(|| format!("every element of {} is finite and fits {}", s_of(args[0]), if name == "cast_i64" { "Int" } else { "I32" }))
             }
+            ("reshape" | "broadcast", 1) | ("concatenate", 2) | ("layernorm", 4) | ("conv2d", 2) => self.shape_obligation(site, name, args),
             _ => None,
         };
         let Some(miss) = missing else { return };
@@ -1436,9 +1450,102 @@ impl<'r> Prover<'r> {
             .with_hint(match name {
                 "gather" | "scatter_add" => "Index with literal rows (`tensor::from_array([...])`), export the function as a `@kernel` (whose module reports index validity), or drop `total`.".to_string(),
                 "from_array" => "Give the array a literal length that matches the shape, use `with x <- tensor::sized(xs)` for a size from data, or drop `total`.".to_string(),
+                "reshape" | "broadcast" | "concatenate" | "layernorm" | "conv2d" => {
+                    "Use shapes whose sizes the checker can match (static sizes, or the same index sets on both sides), or drop `total`.".to_string()
+                }
                 _ => format!("Guard the call (`if {miss} {{ ... }}`) where the prover can see it, compute in a form it can check, or drop `total`."),
             }),
         );
+    }
+
+    /// v0.8-final (Fable H6): the shape builtins whose result shape the
+    /// type leaves free trap at run time unless the shapes agree, so inside
+    /// a `total fn` they are obligations. Discharge is syntactic: an axis
+    /// matches another of the same static size or the very same index set
+    /// (`r` and `r`), never two different runtime sets. (Two static shapes
+    /// that disagree are compile errors.) `None` when proved, else the
+    /// missing fact.
+    fn shape_obligation(&self, site: NodeId, name: &str, args: &[&Expr]) -> Option<String> {
+        use crate::tensor::lang::{shape_axes, static_size};
+        use crate::types::{Ty, TyCon};
+        let r = self.r;
+        let shape = |t: Option<&Ty>| match t.map(|t| self.typed.subst.zonk(t)) {
+            Some(Ty::Con(TyCon::Tensor, a)) if a.len() == 2 => Some(a[1].clone()),
+            _ => None,
+        };
+        let arg_shape = |i: usize| shape(args.get(i).and_then(|e| self.typed.expr_types.get(&e.id)));
+        let result = shape(self.typed.expr_types.get(&site));
+        // An unannotated result nothing constrains claims no dims.
+        let free = matches!(result, Some(Ty::Var(_)));
+        let text = |s: &Option<Ty>| match s {
+            Some(t) => crate::types::TyPrinter::new(r, &self.typed.subst).ty(t),
+            None => "?".to_string(),
+        };
+        let axes = |s: &Option<Ty>| s.as_ref().map(shape_axes);
+        let size = |a: &Ty| static_size(r, a);
+        let same = |a: &Ty, b: &Ty| a == b || matches!((size(a), size(b)), (Some(m), Some(n)) if m == n);
+        let (x, s_x) = (arg_shape(0), crate::fmt::expr_to_string(args[0]));
+        match name {
+            "reshape" => {
+                // Equal sizes: the static axes multiply to the same number
+                // and the other axes are the same sets, as multisets.
+                let ok = axes(&x).zip(axes(&result)).is_some_and(|(xa, za)| {
+                    let prod = |v: &[Ty]| v.iter().filter_map(|a| size(a)).try_fold(1u128, |p, n| p.checked_mul(n as u128));
+                    let mut rest: Vec<&Ty> = za.iter().filter(|a| size(a).is_none()).collect();
+                    let matched = xa.iter().filter(|a| size(a).is_none()).all(|a| match rest.iter().position(|b| *b == a) {
+                        Some(k) => {
+                            rest.swap_remove(k);
+                            true
+                        }
+                        None => false,
+                    });
+                    !free && matched && rest.is_empty() && prod(&xa).is_some() && prod(&xa) == prod(&za)
+                });
+                (!ok).then(|| format!("the size of {}'s shape {} equals the size of the result shape {}", s_x, text(&x), text(&result)))
+            }
+            "broadcast" => {
+                // NumPy right alignment: each operand axis is the result's
+                // axis or a static 1.
+                let ok = !free
+                    && axes(&x).zip(axes(&result)).is_some_and(|(xa, za)| xa.len() <= za.len() && xa.iter().rev().zip(za.iter().rev()).all(|(a, b)| same(a, b) || size(a) == Some(1)));
+                (!ok).then(|| format!("{}'s shape {} broadcasts to the result shape {}", s_x, text(&x), text(&result)))
+            }
+            "concatenate" => {
+                let y = arg_shape(1);
+                let ok = axes(&x).zip(axes(&y)).is_some_and(|(xa, ya)| {
+                    if xa.is_empty() || xa.len() != ya.len() {
+                        return false;
+                    }
+                    if free {
+                        return (1..xa.len()).all(|k| same(&xa[k], &ya[k]));
+                    }
+                    let Some(za) = axes(&result).filter(|za| za.len() == xa.len()) else { return false };
+                    (1..xa.len()).all(|k| same(&xa[k], &ya[k]) && same(&xa[k], &za[k])) && [&xa[0], &ya[0], &za[0]].iter().all(|a| size(a).is_some())
+                });
+                (!ok).then(|| format!("{} and {} (shapes {} and {}) join along the first axis to the result shape {}", s_x, crate::fmt::expr_to_string(args[1]), text(&x), text(&y), text(&result)))
+            }
+            "layernorm" => {
+                let g = arg_shape(1);
+                let ok = axes(&x).zip(axes(&g)).is_some_and(|(xa, ga)| ga.len() == 1 && xa.last().is_some_and(|l| same(l, &ga[0])));
+                (!ok).then(|| format!("gamma and beta have the shape of the last axis of {} (shape {}), not {}", s_x, text(&x), text(&g)))
+            }
+            _ => {
+                // conv2d (stride 1, no padding): the types tie the batch and
+                // channel axes; height and width must be static, the kernel
+                // must fit, and a declared output must be the valid size.
+                let w = arg_shape(1);
+                let ok = axes(&x).zip(axes(&w)).is_some_and(|(xa, wa)| {
+                    let za = axes(&result);
+                    xa.len() == 4
+                        && wa.len() == 4
+                        && (2..4).all(|k| match (size(&xa[k]), size(&wa[k])) {
+                            (Some(h), Some(kh)) if h >= kh => free || za.as_ref().is_some_and(|za| za.len() == 4 && size(&za[k]) == Some(h - kh + 1)),
+                            _ => false,
+                        })
+                });
+                (!ok).then(|| format!("the kernel {} (shape {}) fits the input {} (shape {}) and gives the result shape {}", crate::fmt::expr_to_string(args[1]), text(&w), s_x, text(&x), text(&result)))
+            }
+        }
     }
 
     /// An integer `/` on tensors: the divisor tensor has no zero element.

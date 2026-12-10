@@ -177,13 +177,13 @@ impl NumericalAudit {
     fn of(c: &Checked) -> NumericalAudit {
         let r = &c.resolved;
         let line = |d: DefId, sp: crate::span::Span| c.sources.files().get(r.def(d).source.0 as usize).map(|f| f.line_col(sp.start).line).unwrap_or(0);
-        let fast = crate::tensor_attrs::fast_contractions(r)
+        let fast = crate::tensor_attrs::fast_contractions(r, &c.typed)
             .into_iter()
-            .map(|(d, op, sp)| {
+            .map(|(d, function, op, sp)| {
                 let info = r.def(d);
                 let path = &r.modules[info.module].path;
                 FastContraction {
-                    function: info.name.clone(),
+                    function,
                     op: op.replace('`', ""),
                     line: line(d, sp),
                     module: if path.is_empty() { "main".to_string() } else { path.join("::") },

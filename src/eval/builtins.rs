@@ -273,6 +273,19 @@ impl<'p, 'h> Machine<'p, 'h> {
                 };
                 return Err(self.ad_unsupported(format!("`{}` compares a differentiated value: data-dependent control flow cannot be differentiated", what)));
             }
+            // v0.8-final (Fable B1): the array reductions read their
+            // elements as plain Floats; over differentiated elements they
+            // would fail with an internal error.
+            if matches!(op, Sum | Dot | Scale) && (super::trace::has_traced(&a) || super::trace::has_traced(&b)) {
+                let what = match op {
+                    Sum => "sum",
+                    Dot => "dot",
+                    _ => "scale",
+                };
+                return Err(self.ad_unsupported(format!(
+                    "array `{what}` over differentiated values cannot be differentiated: build a tensor with `tensor::from_array` and use the `tensor::` reductions"
+                )));
+            }
             // rc2 (Neon H3 / Fable H2): building an array of differentiated
             // values (a comprehension, `reduce_sum(for ...)`) just stores
             // them; `tensor::from_array` turns them into graph nodes.

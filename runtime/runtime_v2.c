@@ -277,6 +277,13 @@ void kt_ctx_adopt(KtCtx *c) {
     if (c && !c->active) c->slab->owner=pthread_self();
 }
 static int owner(const KtCtx *c) { return pthread_equal(c->slab->owner,pthread_self()); }
+/* A context is pinned to the thread that created (or last adopted) it. A call
+ * from any other thread must not write to the context, whose owner may be
+ * running in it, so the refusal is recorded per calling thread and
+ * kt_ctx_error reports it to that thread in place of the context's error. */
+static _Thread_local const KtCtx *tl_foreign_ctx;
+static const char KT_FOREIGN_THREAD_MSG[]=
+    "KtCtx is pinned to the thread that created it; call into it only from that thread";
 #define KT_GLOBAL_UNINIT UINT64_MAX
 void kt_ctx_free(KtCtx *c) {
     if (!c) return;
@@ -296,6 +303,12 @@ void kt_ctx_free(KtCtx *c) {
 }
 int32_t kt_ctx_poisoned(const KtCtx *c) { return c->poisoned; }
 int32_t kt_ctx_error(const KtCtx *c,uint32_t *code,uint32_t *span,const char **message) {
+    if (c && tl_foreign_ctx==c && !owner(c)) {
+        if (code) *code=KT_ERR_THREAD;
+        if (span) *span=0;
+        if (message) *message=KT_FOREIGN_THREAD_MSG;
+        return 1;
+    }
     if (code) *code=c->error.code;
     if (span) *span=c->error.span;
     if (message) *message=c->error.static_message;
@@ -367,8 +380,10 @@ static void unpoison_abandoned_stack(uintptr_t fp) {
 #endif
 }
 int32_t kt_ctx_run_margin(KtCtx *c,KtEntry entry,void *arg,size_t want_margin,size_t min_margin) {
-    if (!c || !owner(c) || c->active || c->poisoned || c->draining || c->status!=K_OK)
+    if (c && !owner(c)) { tl_foreign_ctx=c; return K_TRAP; }
+    if (!c || c->active || c->poisoned || c->draining || c->status!=K_OK)
         return K_TRAP;
+    tl_foreign_ctx=NULL;
     KtBoundary b; b.outer=c->boundary; b.saved_prompts=c->prompts;
     if (c->stack_low==0) {
         /* Shared-library entry: guard the host thread's own stack. */

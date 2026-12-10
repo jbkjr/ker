@@ -12,7 +12,7 @@ A tensor's shape is a type. Each axis is an *index set*: a type whose values are
 
 * `Fin[n]` for a literal `n`: the positions `0` to `n - 1`. `Fin[0]` is empty. An integer appears in a type only as the size of a `Fin` (`E_INDEX_SET_LITERAL` elsewhere), and sizes are never computed: there is no type-level arithmetic.
 * A fieldless enum that writes `derive(Ix)`. Its constructors are its positions, in declaration order.
-* A flat tuple of index sets, `(Fin[2], Fin[3])`, ordered row-major (the last axis varies fastest). A tuple shape is a matrix; a three-element tuple is a rank-3 tensor.
+* A flat tuple of index sets, `(Fin[2], Fin[3])`, ordered row-major (the last axis varies fastest). A tuple shape is a matrix; a three-element tuple is a rank-3 tensor. A tuple nested inside a shape, `((Fin[2], Fin[3]), Fin[4])`, is not an axis (`E_NESTED_INDEX_SET`): flatten it to `(Fin[2], Fin[3], Fin[4])`.
 * A runtime index set, opened by `with x <- tensor::sized(xs)` (section 2.4). Its size is known only when the program runs.
 
 `ix::ordinal(i)` is the position of index `i` as an `Int`. `ix::from_int(n)` goes the other way and returns `None` when `n` is out of range.
@@ -104,9 +104,9 @@ fn main() ! Console {
 
 ### 2.4 Sizes known at run time
 
-When a size comes from data, `with x <- tensor::sized(xs)` turns an array into a rank-1 tensor over a fresh index set, valid for the rest of the block. `tensor::refine_shape(xs, (r, c))` makes a matrix (and traps unless `r * c` is the array's length), and `tensor::window(t, start, len)` views part of a rank-1 tensor (trapping when it does not fit). Each fresh index set is a distinct type, and it cannot escape its block: a function that tried to return `x` would expose a type with no name outside it. Two tensors opened separately never share an index set, so their elements cannot be mixed up by index.
+When a size comes from data, `with x <- tensor::sized(xs)` turns an array into a rank-1 tensor over a fresh index set, valid for the rest of the block. `tensor::refine_shape(xs, (r, c))` makes a matrix (and traps unless `r * c` is the array's length), and `tensor::window(t, start, len)` views part of a rank-1 tensor (trapping when it does not fit). Each fresh index set is a distinct type, and it cannot escape its block: a function that tried to return `x` would expose a type with no name outside it. Two tensors opened separately never share an index set, so their elements cannot be mixed up by index. For the same reason `tensor::sized`, `refine_shape` and `window` must be called directly: storing, passing or calling one indirectly is `E_TENSOR_SET_VALUE`.
 
-Inside a `total fn`, every tensor builtin that can trap is a proof obligation (`E_TOTAL_OBLIGATION`), like an array index. The checker proves `tensor::from_array(xs)` when `xs` has a known length equal to the shape's size, and `tensor::window(t, start, len)` when it can prove `0 <= start`, `0 <= len` and `start + len <= dim`, for instance from a `requires`. `tensor::refine_shape`, `gather`, `scatter_add`, integer `tensor::div` and `tensor::cast_i64` from a float tensor need literal arguments it can check. A `@kernel` may `gather` and `scatter_add` with any indices, because its exported module reports their validity (section 5).
+Inside a `total fn`, every tensor builtin that can trap is a proof obligation (`E_TOTAL_OBLIGATION`), like an array index. The checker proves `tensor::from_array(xs)` when `xs` has a known length equal to the shape's size, and `tensor::window(t, start, len)` when it can prove `0 <= start`, `0 <= len` and `start + len <= dim`. For a runtime-sized `t`, `dim` is `tensor::len(t)`, and the facts can come from a `requires` (`len(xs) >= 2` when `t` was opened by `tensor::sized(xs)`) or from an enclosing `if start + len <= tensor::len(t)`. `tensor::reshape`, `broadcast`, `concatenate`, `layernorm` and `conv2d` are proved when the checker can match their shapes: static sizes that agree, or the same index set on both sides. Runtime sizes that merely happen to agree are not enough; outside a `total fn` such a call checks the sizes when it runs and traps with `E_TENSOR_SHAPE` when they disagree. `tensor::refine_shape`, `gather`, `scatter_add`, integer `tensor::div` and `tensor::cast_i64` from a float tensor need literal arguments it can check. A `@kernel` may `gather` and `scatter_add` with any indices, because its exported module reports their validity (section 5). So may a `total fn` reached only from kernels, such as a helper a kernel calls or the target of an `ad::grad` inside one; a function also called from outside a kernel must discharge the obligation itself.
 
 ```ker
 fn main() ! Console {
@@ -124,7 +124,7 @@ fn main() ! Console {
 
 ## 3. Comprehensions and reductions
 
-`[i => e]` builds a tensor by evaluating `e` once for each index `i` of the result's index set. `[i, j => e]` and `[i, j, k => e]` build rank-2 and rank-3 tensors, visiting indices in row-major order. The index set comes from the expected type, or from the tensors `e` reads with `i`.
+`[i => e]` builds a tensor by evaluating `e` once for each index `i` of the result's index set. `[i, j => e]` and `[i, j, k => e]` build rank-2 and rank-3 tensors, visiting indices in row-major order. The index set comes from the expected type, or from the tensors `e` reads with `i`. A comprehension binds one index per axis: a binder over a whole tuple shape (`[p => m[p]]` on a matrix), or an index whose set nothing determines, is `E_COMPREHENSION_SHAPE`. Annotate the result or index a tensor with the binder.
 
 `sum(for i => e)` adds `e` over every index, strictly from left to right in row-major order, starting from `-0.0` when non-empty (and `+0.0` when empty). The result is bit-reproducible on every backend and does not depend on the size of the machine. Starting a non-empty sum from `-0.0` preserves `-0.0` when every element is `-0.0`, while adding it changes nothing else (`-0.0 + x` is `x` for every `x`, including `0.0`). No intermediate tensor is built.
 
@@ -156,7 +156,7 @@ fn main() ! Console {
 
 ### 3.1 `@exact`
 
-A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead. A call the checker cannot follow, through a function value or a trait method at a type parameter, is `E_EXACT_INDIRECT_CALL`; `ad::grad(f)` is followed into `f`, and a derivative whose graph needs a fast contraction (that of `softmax`, say) is `E_EXACT_FAST_OP` when the program is compiled.
+A function marked `@exact` promises a bit-reproducible result. No fast contraction may run inside it or in any function it calls: `@`, `tensor::matmul`, `bmm`, `dot`, `conv2d`, `reduce_sum` and `reduce_sum(for ...)` are `E_EXACT_FAST_OP` there, with the call named. Write the contraction as a strict `sum(for ...)` instead. A call the checker cannot follow, through a function value or a trait method at a type parameter, is `E_EXACT_INDIRECT_CALL`; `ad::grad(f)` is followed into `f`, a trait method an impl inherits is followed into the trait's default body (`ker audit` lists a fast contraction there as `Trait.method`), and a derivative whose graph needs a fast contraction (that of `softmax`, say) is `E_EXACT_FAST_OP` when the program is compiled.
 
 ```ker
 @exact
@@ -186,7 +186,7 @@ fn main() ! Console {
 
 Broadcasts sum their gradient back over the axes they expanded, so a bias added to every row gets the sum of the rows' gradients. `ad::grad(ad::grad(f))` is the second derivative.
 
-The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`) is `E_AD_UNSUPPORTED`, and so is a tensor whose size is known only at run time. Use `tensor::select` for a data-dependent choice.
+The traced graph is straight-line, so the function's control flow must not depend on the values being differentiated. An `if`, `match` or `while` that tests a differentiated value (or compares one with `==` or `<`, directly or inside a tuple, record, constructor or array) is `E_AD_UNSUPPORTED`, and so are an array `sum` over differentiated values (build a tensor with `tensor::from_array` and reduce it instead) and a tensor whose size is known only at run time. Use `tensor::select` for a data-dependent choice.
 
 ```ker
 total fn loss(p: (Tensor[Float, (Fin[3], Fin[2])], Tensor[Float, Fin[2]])) -> Float {
@@ -344,3 +344,54 @@ A BLAS library sums in its own order, so `@` may differ from the reference resul
 Tensors behave the same on the evaluator and the native backend: the same values, the same traps and the same printed output, which CI checks for every program in this chapter. On the native backend, an elementwise operation on a tensor nothing else refers to writes into its storage in place (Perceus reuse), and `ker run --native --stats` reports those reuses. Every tensor is freed when its last reference goes, so `--stats` ends with `live_bytes=0`.
 
 BF16 and F16 elements are stored in their own format and computed in f64. Each result is rounded once to nearest even. Integer tensors trap on overflow, like `Int`. Casting a float tensor to `Int` with `tensor::cast_i64` truncates toward zero and traps on `NaN` or a value out of range.
+
+## 8. DLPack and `--shared` C/Python interop
+
+`ker build --shared` turns the `pub fn`s of a file into a C library (chapter 2, section 4), and exports that take or return tensors exchange them through [DLPack](https://dmlc.github.io/dlpack/latest/), the tensor format NumPy, PyTorch and JAX share:
+
+```sh
+ker build --shared -o libmodel --emit-header model.h --emit-python model.py model.ker
+```
+
+The header declares a DLPack bridge named after the library, `<m>_tensor_*` with `<m>` the output name without `lib` (`model_tensor_to_dlpack` here). Every tensor crosses the boundary by copy unless a read-only view is asked for:
+
+* **Import copies.** `<m>_tensor_from_dlpack` and `<m>_tensor_from_dlpack_versioned` copy the producer's data into Ker storage and call its deleter exactly once, even on error. An export refuses a tensor argument whose dtype, rank or static shape differs from its parameter (`KerError` in Python), without poisoning the context.
+* **Legacy export copies.** `<m>_tensor_to_dlpack` and `<m>_tensor_to_dlpack_copy` always return a private, writable `DLManagedTensor`: the legacy struct has no read-only flag, so writing through it can never change a Ker tensor.
+* **DLPack v1.0 export can share.** `<m>_tensor_to_dlpack_versioned(ctx, h, force_copy, &out)` with `force_copy == 0` shares Ker's storage and sets `DLPACK_FLAG_BITMASK_READ_ONLY`; never write through it. `force_copy == 1` returns a writable copy.
+* An exported tensor no longer depends on its context: its deleter may run on any thread, even after `kt_ctx_free`.
+
+The Python module wraps these. An export taking a tensor accepts a `KerTensor`, made with `ctx.tensor_from_dlpack(obj)` (a copy) from any object with `__dlpack__`, and an export returning one gives a `KerTensor`, which implements `__dlpack__`:
+
+| Call | Result |
+| --- | --- |
+| `np.from_dlpack(t)`, from a consumer that asks for DLPack v1.0 (current NumPy does) | zero-copy view, read-only |
+| `np.from_dlpack(t, copy=False)` | zero-copy view, read-only |
+| `np.from_dlpack(t, copy=True)` | private writable copy |
+| `t.__dlpack__()` with no `max_version` (older consumers) | private writable copy |
+| `t.__dlpack__(copy=False)` with no `max_version` | `BufferError`: a legacy capsule cannot be read-only |
+
+A context is pinned to the thread that created it. A call from another thread runs no Ker code and is refused: C sees `KT_STATUS_TRAP` with error code 4 (`KT_ERR_THREAD`), and Python raises `KerTrapError` saying the context is pinned to its creating thread. The refusal does not poison the context, so its own thread can keep using it. Give each thread its own `KerContext`; exported DLPack capsules are not pinned and may move between threads.
+
+## 9. Error codes
+
+The diagnostics this chapter introduces, in the order they appear:
+
+| Code | Raised when |
+| --- | --- |
+| `E_SEALED_TRAIT` | an `impl Ix[...]` is written by hand |
+| `E_INDEX_SET_LITERAL` | an integer appears in a type other than as the size of a `Fin` |
+| `E_NESTED_INDEX_SET` | a tuple is nested inside a tensor shape |
+| `E_TENSOR_SET_VALUE` | `tensor::sized`, `refine_shape` or `window` is used as a value instead of called directly |
+| `E_TOTAL_OBLIGATION` | a `total fn` calls a tensor builtin that can trap and the checker cannot prove it won't |
+| `E_COMPREHENSION_SHAPE` | a comprehension binder ranges over a whole tuple shape, or nothing fixes its index set |
+| `E_EXACT_FAST_OP` | an `@exact` function, or anything it calls or differentiates, uses a fast contraction |
+| `E_EXACT_INDIRECT_CALL` | an `@exact` function makes a call the checker cannot follow |
+| `E_AD_UNSUPPORTED` | differentiated values steer control flow, are compared, are summed as an array, or have a runtime size |
+| `E_AD_OUTER_EFFECT` | the differentiated function's own row has an effect |
+| `E_AD_UNBOUNDED_MULTI` | a `multi` operation inside the differentiated function has an infinite result type |
+| `E_KERNEL_NOT_PURE` | a `@kernel` is not a `total fn` or performs effects |
+| `E_KERNEL_STRICT_SUM` | a kernel, or anything it calls, uses a strict sum |
+| `E_KERNEL_SIGNATURE` | a kernel is generic, takes or returns a function, or is an `impl` method |
+| `E_STABLEHLO_UNSUPPORTED` | a kernel uses something StableHLO cannot express, such as integer arithmetic or comparing a kernel input |
+
+`E_TENSOR_SHAPE` is the trap, not a check-time error, of a tensor operation whose runtime sizes disagree.

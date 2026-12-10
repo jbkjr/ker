@@ -779,6 +779,24 @@ impl<'r> Prover<'r> {
         }
     }
 
+    /// v0.8-final (Fable H2): `with x <- tensor::sized(xs)` opens a rank-1
+    /// tensor of `len(xs)` elements, so `tensor::len(x) == len(xs)`: a
+    /// `requires` or guard on either length bounds `tensor::window(x, ..)`.
+    fn bind_sized_len(&self, id: NodeId, expr: &Expr, env: &mut Env) {
+        let Some((callee, args)) = unwrap_trivial(expr).call_parts() else { return };
+        let Some(Res::Value(ValueRef::Builtin(b))) = self.r.res.get(&callee.id) else { return };
+        let bi = &self.r.builtins[b.index()];
+        if bi.module != Some("tensor") || bi.name != "sized" || args.len() != 1 {
+            return;
+        }
+        let xs = unwrap_trivial(args[0]);
+        if let Some(src) = self.local(xs) {
+            env.add_eq(Atom::Len(id), Atom::Len(src), 0);
+        } else if let ExprKind::Array(items) = &xs.kind {
+            env.add_eq(Atom::Len(id), Atom::Zero, items.len() as i128);
+        }
+    }
+
     /// Record relational facts for `id = rhs` (from `let`, `var`, or whole `=`).
     pub(super) fn bind_expr_facts(&self, id: NodeId, rhs: &Expr, env: &mut Env) {
         let rhs = unwrap_trivial(rhs);
@@ -1323,6 +1341,9 @@ impl<'r> Prover<'r> {
                     self.eval(expr, env2);
                     if let Some(p) = pat {
                         bind_top(p, env2);
+                        if matches!(p.kind, PatKind::Var(_)) {
+                            self.bind_sized_len(p.id, expr, env2);
+                        }
                     }
                     if let Some(wc) = self.r.with_crossings.get(&expr.id) {
                         for &v in &wc.vars {

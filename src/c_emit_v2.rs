@@ -8525,7 +8525,7 @@ mod tests {
         }
 
         let gen_obj = dir.join("gen.o");
-        let mut compile_gen_cmd = Command::new("clang");
+        let mut compile_gen_cmd = crate::native_rt::test_cc_command();
         compile_gen_cmd
             .args([
                 "-c",
@@ -8556,7 +8556,7 @@ mod tests {
         );
 
         let bin = dir.join("prog");
-        let mut cmd = Command::new("clang");
+        let mut cmd = crate::native_rt::test_cc_command();
         cmd.args([
             "-std=c11",
             "-O2",
@@ -9862,7 +9862,7 @@ int main(void) {
         };
         let dylib_path = dir.join(format!("libker_test.{dylib_ext}"));
 
-        let build = Command::new("clang")
+        let build = crate::native_rt::test_cc_command()
             .args([
                 "-shared",
                 "-fPIC",

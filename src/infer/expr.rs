@@ -961,11 +961,11 @@ impl<'r> Infer<'r> {
         if !bad {
             for k in 1..xa.len() {
                 for (p, q) in [(&xa[k], &ya[k]), (&xa[k], &za[k]), (&ya[k], &za[k])] {
-                    match (size(p), size(q)) {
-                        (Some(m), Some(n)) => bad |= m != n,
-                        // Runtime sets: the same set, or not comparable here.
-                        (None, None) => bad |= matches!((p, q), (Ty::Con(TyCon::DynFin, a), Ty::Con(TyCon::DynFin, b)) if a != b),
-                        _ => {}
+                    // v0.8-final (Fable H1): only two static sizes can be
+                    // told apart; a runtime set (the same one, another one,
+                    // or against a static size) is checked at run time.
+                    if let (Some(m), Some(n)) = (size(p), size(q)) {
+                        bad |= m != n;
                     }
                 }
             }
@@ -974,8 +974,8 @@ impl<'r> Infer<'r> {
             }
         }
         if bad {
-            let shown = |this: &Self, axes: &[Ty]| format!("({})", axes.iter().map(|x| this.show(x)).collect::<Vec<_>>().join(", "));
-            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", shown(self, &xa), shown(self, &ya), shown(self, &za));
+            let t = crate::tensor::lang::shapes_text(&[&xa, &ya, &za], &mut |x| self.show(x));
+            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", t[0], t[1], t[2]);
             self.error("E_TYPE_MISMATCH", e.span, msg);
         }
     }

@@ -9188,26 +9188,7 @@ mod tests {
     ///   Mir -> verify_mir -> lower_mir_to_lir -> verify_lir_for_emission -> emit_c11 ->
     ///   clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wshadow -fsanitize=address,undefined -> run!
     fn test_cc_cmd() -> Command {
-        if let Ok(spec) = std::env::var("CC") {
-            let trimmed = spec.trim();
-            if !trimmed.is_empty() {
-                if Path::new(trimmed).is_file() {
-                    return Command::new(trimmed);
-                }
-                let mut parts = trimmed.split_ascii_whitespace();
-                if let Some(prog) = parts.next() {
-                    let mut cmd = Command::new(prog);
-                    cmd.args(parts);
-                    return cmd;
-                }
-            }
-        }
-        for cand in ["cc", "clang", "gcc"] {
-            if Command::new(cand).arg("--version").output().is_ok() {
-                return Command::new(cand);
-            }
-        }
-        Command::new("cc")
+        crate::native_rt::test_cc_command()
     }
 
     fn compile_and_run_mir(

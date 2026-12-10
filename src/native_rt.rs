@@ -78,6 +78,39 @@ impl Default for RtBuildOpts {
     }
 }
 
+/// The C compiler argv the crate's own unit tests use: `$CC` (a path to an
+/// existing file as is, else split on whitespace), otherwise the first of
+/// `cc`, `clang`, `gcc` that runs, so `cargo test --lib` also passes on a
+/// GCC-only Linux machine.
+#[cfg(test)]
+pub(crate) fn test_cc_argv() -> Vec<String> {
+    if let Ok(spec) = std::env::var("CC") {
+        let spec = spec.trim();
+        if Path::new(spec).is_file() {
+            return vec![spec.to_owned()];
+        }
+        let parts: Vec<String> = spec.split_ascii_whitespace().map(str::to_owned).collect();
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    for cand in ["cc", "clang", "gcc"] {
+        if Command::new(cand).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return vec![cand.to_owned()];
+        }
+    }
+    vec!["cc".to_owned()]
+}
+
+/// [`test_cc_argv`] as a ready [`Command`].
+#[cfg(test)]
+pub(crate) fn test_cc_command() -> Command {
+    let argv = test_cc_argv();
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd
+}
+
 /// A ready-to-link runtime build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtArtifact {
@@ -400,7 +433,7 @@ mod tests {
 
     fn clang_opts(opt_level: u8, sanitize: bool, pic: bool) -> RtBuildOpts {
         RtBuildOpts {
-            cc: vec!["clang".into()],
+            cc: test_cc_argv(),
             opt_level,
             sanitize,
             pic,

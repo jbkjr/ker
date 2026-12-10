@@ -415,14 +415,21 @@ impl<'p, 'h> Machine<'p, 'h> {
     }
 }
 
-/// Whether `v` holds a traced node (inside arrays and tuples too).
+/// Whether `v` holds a traced node at any depth: inside arrays, tuples,
+/// records and constructors (`Some(x)`, `P { a: x }`, list cells, maps).
+/// Iterative, so a long constructor chain cannot exhaust the host stack.
 pub(super) fn has_traced(v: &Value) -> bool {
-    match v {
-        Value::Traced(_) => true,
-        Value::Array(xs) => xs.iter().any(has_traced),
-        Value::Tuple(xs) => xs.iter().any(has_traced),
-        _ => false,
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Traced(_) => return true,
+            Value::Array(xs) => stack.extend(xs.iter()),
+            Value::Tuple(xs) | Value::Ctor(_, _, xs) => stack.extend(xs.iter()),
+            Value::Record(fs) => stack.extend(fs.iter().map(|(_, x)| x)),
+            _ => {}
+        }
     }
+    false
 }
 
 fn unravel_ix(mut k: usize, shape: &[usize]) -> Vec<usize> {

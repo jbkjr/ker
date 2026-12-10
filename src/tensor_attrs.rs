@@ -17,8 +17,8 @@ use std::collections::HashSet;
 
 use crate::ast::{AttrKind, Block, Expr, ExprKind, ItemKind, NodeId, PatKind, Stmt};
 use crate::diag::Diagnostic;
-use crate::infer::Typed;
-use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, ValueRef};
+use crate::infer::{Inst, Target, Typed};
+use crate::resolve::{DefId, DefKind, LocalId, Res, Resolved, TraitId, ValueRef};
 use crate::span::Span;
 use crate::types::Ty;
 
@@ -45,17 +45,77 @@ fn strict_sum(name: &str) -> Option<&'static str> {
     })
 }
 
-/// A tensor builtin a body calls: its name and the call's span; or a user
-/// function it calls.
-enum Callee {
-    Builtin(&'static str, Span),
-    User(DefId, Span),
+/// A body of code a function may run: a function or impl method, or
+/// (v0.8-final, Fable H4) a trait's default method, which an impl that
+/// does not define the method inherits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Body {
+    Def(DefId),
+    Default(TraitId, u32),
 }
 
-fn callees(r: &Resolved, d: DefId) -> Vec<Callee> {
-    let Some(f) = r.fn_decl(d) else { return vec![] };
+impl Body {
+    fn block(self, r: &Resolved) -> Option<&Block> {
+        match self {
+            Body::Def(d) => r.fn_decl(d).map(|f| &f.body),
+            Body::Default(tr, i) => r.trait_(tr).methods.get(i as usize)?.default_body.as_ref(),
+        }
+    }
+
+    fn is_std(self, r: &Resolved) -> bool {
+        match self {
+            Body::Def(d) => r.def(d).is_std,
+            Body::Default(tr, _) => r.modules[r.trait_(tr).module].is_std(),
+        }
+    }
+
+    /// The definition that holds the body (the trait, for a default).
+    fn def(self, r: &Resolved) -> Option<DefId> {
+        match self {
+            Body::Def(d) => Some(d),
+            Body::Default(tr, _) => r.trait_(tr).def,
+        }
+    }
+
+    /// `name` for a function, `Trait.method` for a default method.
+    fn name(self, r: &Resolved) -> String {
+        match self {
+            Body::Def(d) => r.def(d).name.clone(),
+            Body::Default(tr, i) => {
+                let t = r.trait_(tr);
+                format!("{}.{}", t.name, t.methods.get(i as usize).map(|m| m.name.as_str()).unwrap_or("?"))
+            }
+        }
+    }
+
+    /// How a diagnostic names the body.
+    fn describe(self, r: &Resolved) -> String {
+        match self {
+            Body::Def(d) => format!("`{}`", r.def(d).name),
+            Body::Default(..) => format!("the default method `{}`", self.name(r)),
+        }
+    }
+}
+
+/// A tensor builtin a body calls: its name and the call's span; or a user
+/// body it runs.
+enum Callee {
+    Builtin(&'static str, Span),
+    User(Body, Span),
+}
+
+fn callees(r: &Resolved, t: &Typed, body: Body) -> Vec<Callee> {
+    let Some(block) = body.block(r) else { return vec![] };
     let mut out = Vec::new();
-    crate::totality::visit_block(&f.body, &mut |e| {
+    crate::totality::visit_block(block, &mut |e| {
+        // v0.8-final (Fable H4): a trait method use that does not select an
+        // impl's own method may run the trait's default body.
+        if let Some(Inst { target: Target::Value(ValueRef::Method(tr, i)), .. }) = t.insts.get(&e.id) {
+            let has_default = r.trait_(*tr).methods.get(*i as usize).is_some_and(|m| m.default_body.is_some());
+            if has_default && r.dispatch_uses.get(&e.id).is_none_or(|u| u.direct.is_none()) {
+                out.push(Callee::User(Body::Default(*tr, *i), e.span));
+            }
+        }
         // rc2 (Fable H1): every impl method an expression may run through
         // trait dispatch (operators and dot-calls included, and what a
         // generic callee's bounds select), not only named uses.
@@ -63,7 +123,7 @@ fn callees(r: &Resolved, d: DefId) -> Vec<Callee> {
             let mut any = false;
             for x in u.direct.iter().chain(&u.all) {
                 any = true;
-                out.push(Callee::User(*x, e.span));
+                out.push(Callee::User(Body::Def(*x), e.span));
             }
             if any && matches!(e.kind, ExprKind::Var(_)) {
                 return;
@@ -79,19 +139,19 @@ fn callees(r: &Resolved, d: DefId) -> Vec<Callee> {
                     out.push(Callee::Builtin(bi.name, e.span));
                 }
             }
-            Some(Res::Value(ValueRef::Def(x))) if matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod) => out.push(Callee::User(*x, e.span)),
+            Some(Res::Value(ValueRef::Def(x))) if matches!(r.def(*x).kind, DefKind::Fn | DefKind::ImplMethod) => out.push(Callee::User(Body::Def(*x), e.span)),
             _ => {}
         }
     });
     out
 }
 
-/// The first offending builtin reachable from `d` through user (non-std)
-/// functions: its description and the span in `d` where it is reached,
-/// plus the user function it sits in when that is not `d`.
-fn find(r: &Resolved, d: DefId, bad: fn(&str) -> Option<&'static str>, seen: &mut HashSet<DefId>) -> Vec<(&'static str, Span, Option<DefId>)> {
+/// The first offending builtin reachable from `body` through user (non-std)
+/// bodies: its description and the span in `body` where it is reached,
+/// plus the user body it sits in when that is not `body`.
+fn find(r: &Resolved, t: &Typed, body: Body, bad: fn(&str) -> Option<&'static str>, seen: &mut HashSet<Body>) -> Vec<(&'static str, Span, Option<Body>)> {
     let mut out = Vec::new();
-    for c in callees(r, d) {
+    for c in callees(r, t, body) {
         match c {
             Callee::Builtin(n, sp) => {
                 if let Some(what) = bad(n) {
@@ -99,10 +159,10 @@ fn find(r: &Resolved, d: DefId, bad: fn(&str) -> Option<&'static str>, seen: &mu
                 }
             }
             Callee::User(x, sp) => {
-                if r.def(x).is_std || !seen.insert(x) {
+                if x.is_std(r) || !seen.insert(x) {
                     continue;
                 }
-                if let Some((what, _, via)) = find(r, x, bad, seen).into_iter().next() {
+                if let Some((what, _, via)) = find(r, t, x, bad, seen).into_iter().next() {
                     out.push((what, sp, Some(via.unwrap_or(x))));
                 }
             }
@@ -124,11 +184,11 @@ fn row_is_empty(t: &Ty) -> bool {
 /// statically: a function value (a parameter, a closure, a record field,
 /// a call's result) and a trait method used at a type parameter that no
 /// dispatch resolves. What each does and where.
-fn indirect(r: &Resolved, t: &Typed, d: DefId) -> Vec<(String, Span)> {
-    let Some(f) = r.fn_decl(d) else { return vec![] };
-    let known = known_fn_locals(r, &f.body);
+fn indirect(r: &Resolved, t: &Typed, body: Body) -> Vec<(String, Span)> {
+    let Some(block) = body.block(r) else { return vec![] };
+    let known = known_fn_locals(r, block);
     let mut out = Vec::new();
-    crate::totality::visit_block(&f.body, &mut |e| match &e.kind {
+    crate::totality::visit_block(block, &mut |e| match &e.kind {
         ExprKind::Call(callee, _) => {
             let direct = match &callee.kind {
                 ExprKind::Var(_) | ExprKind::Lambda(..) => true,
@@ -215,16 +275,16 @@ fn known_fn_locals(r: &Resolved, body: &Block) -> HashSet<NodeId> {
     out
 }
 
-/// The user functions `d` reaches (itself first), through calls, function
-/// values and trait dispatch.
-fn reach(r: &Resolved, d: DefId) -> Vec<DefId> {
-    let mut seen = HashSet::from([d]);
-    let mut order = vec![d];
+/// The user bodies `d` reaches (itself first), through calls, function
+/// values, trait dispatch and inherited default methods.
+fn reach(r: &Resolved, t: &Typed, d: DefId) -> Vec<Body> {
+    let mut seen = HashSet::from([Body::Def(d)]);
+    let mut order = vec![Body::Def(d)];
     let mut k = 0;
     while k < order.len() {
-        for c in callees(r, order[k]) {
+        for c in callees(r, t, order[k]) {
             if let Callee::User(x, _) = c {
-                if !r.def(x).is_std && seen.insert(x) {
+                if !x.is_std(r) && seen.insert(x) {
                     order.push(x);
                 }
             }
@@ -259,14 +319,25 @@ fn kernel_signature(r: &Resolved, t: &Typed, d: DefId) -> Option<String> {
 }
 
 /// Every fast (reassociating) contraction user code calls directly: the
-/// function, the operation and the call's span (`ker audit`).
-pub fn fast_contractions(r: &Resolved) -> Vec<(DefId, &'static str, Span)> {
+/// definition holding it (the trait, for a default method), the function's
+/// name (`Trait.method` for a default method), the operation and the
+/// call's span (`ker audit`).
+pub fn fast_contractions(r: &Resolved, t: &Typed) -> Vec<(DefId, String, &'static str, Span)> {
+    let defs = r.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Fn | DefKind::ImplMethod)).map(|d| Body::Def(d.id));
+    // v0.8-final (Fable H4): trait default methods run too (in every impl
+    // that inherits them).
+    let defaults = r
+        .traits
+        .iter()
+        .filter(|tr| !r.modules[tr.module].is_std())
+        .flat_map(|tr| tr.methods.iter().enumerate().filter(|(_, m)| m.default_body.is_some()).map(move |(i, _)| Body::Default(tr.id, i as u32)));
     let mut out = Vec::new();
-    for d in r.defs.iter().filter(|d| !d.is_std && matches!(d.kind, DefKind::Fn | DefKind::ImplMethod)) {
-        for c in callees(r, d.id) {
+    for body in defs.chain(defaults) {
+        let Some(def) = body.def(r) else { continue };
+        for c in callees(r, t, body) {
             if let Callee::Builtin(n, sp) = c {
                 if let Some(what) = fast_op(n) {
-                    out.push((d.id, what, sp));
+                    out.push((def, body.name(r), what, sp));
                 }
             }
         }
@@ -318,8 +389,8 @@ pub fn check_program(r: &Resolved, t: &Typed) -> Vec<Diagnostic> {
         let exact = f.attrs.iter().find(|a| a.kind == AttrKind::Exact);
         let kernel = f.attrs.iter().find(|a| a.kind == AttrKind::Kernel);
         if let Some(_a) = exact {
-            for (what, sp, via) in find(r, d.id, fast_op, &mut HashSet::from([d.id])) {
-                let through = via.map(|v| format!(" (through `{}`)", r.def(v).name)).unwrap_or_default();
+            for (what, sp, via) in find(r, t, Body::Def(d.id), fast_op, &mut HashSet::from([Body::Def(d.id)])) {
+                let through = via.map(|v| format!(" (through {})", v.describe(r))).unwrap_or_default();
                 out.push(
                     Diagnostic::error(
                         "E_EXACT_FAST_OP",
@@ -332,11 +403,12 @@ pub fn check_program(r: &Resolved, t: &Typed) -> Vec<Diagnostic> {
             }
             // rc2 (Fable H1): the promise covers every function it runs, so
             // each callee must be known statically.
-            for x in reach(r, d.id) {
+            for x in reach(r, t, d.id) {
                 for (what, sp) in indirect(r, t, x) {
-                    let within = if x == d.id { String::new() } else { format!(" (in `{}`, which it calls)", r.def(x).name) };
+                    let within = if x == Body::Def(d.id) { String::new() } else { format!(" (in {}, which it calls)", x.describe(r)) };
+                    let source = x.def(r).map_or(d.source, |xd| r.def(xd).source);
                     out.push(
-                        Diagnostic::error("E_EXACT_INDIRECT_CALL", r.def(x).source, sp, format!("`{}` is marked `@exact`, but it {what}{within}: `@exact` checks every function it runs for fast contractions.", f.name))
+                        Diagnostic::error("E_EXACT_INDIRECT_CALL", source, sp, format!("`{}` is marked `@exact`, but it {what}{within}: `@exact` checks every function it runs for fast contractions.", f.name))
                             .with_hint("Call a named function directly (or write the computation inline), or remove `@exact`."),
                     );
                 }
@@ -358,8 +430,8 @@ pub fn check_program(r: &Resolved, t: &Typed) -> Vec<Diagnostic> {
                         .with_hint("Declare it `total fn` with no effects (move printing, state and other effects to the caller), or remove `@kernel`."),
                 );
             }
-            for (what, sp, via) in find(r, d.id, strict_sum, &mut HashSet::from([d.id])) {
-                let through = via.map(|v| format!(" (through `{}`)", r.def(v).name)).unwrap_or_default();
+            for (what, sp, via) in find(r, t, Body::Def(d.id), strict_sum, &mut HashSet::from([Body::Def(d.id)])) {
+                let through = via.map(|v| format!(" (through {})", v.describe(r))).unwrap_or_default();
                 out.push(
                     Diagnostic::error(
                         "E_KERNEL_STRICT_SUM",

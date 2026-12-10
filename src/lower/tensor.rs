@@ -267,6 +267,16 @@ impl<'r> Lowerer<'r> {
         shape_axes(&Self::shape_of(t)).iter().map(|a| static_size(self.r, a)).collect()
     }
 
+    /// Whether the result shape of a builtin instantiated at `inst` is a
+    /// type variable nothing constrained (which `conc` defaults to `()`).
+    fn free_result_shape(&self, cx: &FnCx, inst: &Ty) -> bool {
+        let Ty::Fn(_, rt, _) = self.t.subst.zonk(inst) else { return false };
+        match &*rt {
+            Ty::Con(TyCon::Tensor, a) => matches!(a.get(1), Some(Ty::Var(v)) if !cx.mono.contains_key(&(false, *v))),
+            _ => false,
+        }
+    }
+
     fn mismatch(&mut self, cx: &FnCx, span: Span, msg: String) {
         self.terr(cx, "E_TYPE_MISMATCH", span, msg);
     }
@@ -407,7 +417,10 @@ impl<'r> Lowerer<'r> {
                 let dims = self.dims_atom(cx, &Self::shape_of(&rt), &extra, span, b);
                 op!(TensorOp::BroadcastTo, vec![a(0), dims])
             }
-            (_, "concatenate") => self.concatenate(cx, &ps, &rt, a(0), a(1), &extra, ret, span, b),
+            (_, "concatenate") => {
+                let free = self.free_result_shape(cx, inst);
+                self.concatenate(cx, &ps, &rt, free, a(0), a(1), &extra, ret, span, b)
+            }
             (_, "gather") => op!(TensorOp::Gather, vec![a(0), a(1), Atom::Int(0)]),
             (_, "scatter_add") => op!(TensorOp::ScatterAddInto, vec![a(0), a(1), a(2), Atom::Int(0)]),
             (_, "select") => op!(TensorOp::Select, vec![a(0), a(1), a(2)]),
@@ -442,7 +455,9 @@ impl<'r> Lowerer<'r> {
             (_, "bmm") => op!(TensorOp::Bmm, vec![a(0), a(1)]),
             (_, "dot") => op!(TensorOp::Dot, vec![a(0), a(1)]),
             (_, "conv2d") => {
-                if let (Some(x), Some(w), Some(y)) = (self.static_shape(&ps[0]), self.static_shape(&ps[1]), self.static_shape(&rt)) {
+                let free = self.free_result_shape(cx, inst);
+                let statics = (self.static_shape(&ps[0]), self.static_shape(&ps[1]), self.static_shape(&rt));
+                if let (Some(x), Some(w), Some(y)) = &statics {
                     let ok = x.len() == 4 && w.len() == 4 && y.len() == 4 && x[2] >= w[2] && x[3] >= w[3] && y[2] == x[2] - w[2] + 1 && y[3] == x[3] - w[3] + 1;
                     if !ok {
                         let msg = format!("`tensor::conv2d` of input {:?} and kernel {:?} (stride 1, no padding) does not give {:?}.", x, w, y);
@@ -450,7 +465,22 @@ impl<'r> Lowerer<'r> {
                     }
                 }
                 let cfg = self.consts(cx, &[1, 1, 0, 0, 0, 0], b);
-                op!(TensorOp::Conv2d, vec![a(0), a(1), cfg])
+                let all_static = matches!(statics, (Some(_), Some(_), Some(_)));
+                if all_static || free {
+                    op!(TensorOp::Conv2d, vec![a(0), a(1), cfg])
+                } else {
+                    // v0.8-final (Fable H5): some size is known only at run
+                    // time, so the declared result shape is checked when the
+                    // program runs (`E_TENSOR_SHAPE` on a mismatch).
+                    let rank = shape_axes(&Self::shape_of(&rt)).len();
+                    if rank != 4 {
+                        let msg = format!("`tensor::conv2d` gives a rank-4 tensor (batch, channels, height, width), not one of shape {}.", self.ty_text(&Self::shape_of(&rt)));
+                        self.mismatch(cx, span, msg);
+                        return Atom::Unit;
+                    }
+                    let c = self.top(cx, TensorOp::Conv2d, vec![a(0), a(1), cfg], ret.clone(), b);
+                    self.checked_dims(cx, c, &rt, &extra, ret, span, b)
+                }
             }
             (_, "sum_strict") => op!(TensorOp::SumStrict, vec![a(0)]),
             (_, "reduce_sum") => op!(TensorOp::ReduceSum, vec![a(0)]),
@@ -532,38 +562,46 @@ impl<'r> Lowerer<'r> {
     /// size is known, and otherwise at run time, trapping `E_TENSOR_SHAPE`
     /// before a tensor whose dims contradict its type can exist.
     #[allow(clippy::too_many_arguments)]
-    fn concatenate(&mut self, cx: &mut FnCx, ps: &[Ty], rt: &Ty, x: Atom, y: Atom, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
+    fn concatenate(&mut self, cx: &mut FnCx, ps: &[Ty], rt: &Ty, free: bool, x: Atom, y: Atom, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
         let ax = |t: &Ty| shape_axes(&Self::shape_of(t));
         let (xa, ya, za) = (ax(ps.first().unwrap_or(&Ty::Error)), ax(ps.get(1).unwrap_or(&Ty::Error)), ax(rt));
-        let shown = |s: &Self, axes: &[Ty]| format!("({})", axes.iter().map(|t| s.ty_text(t)).collect::<Vec<_>>().join(", "));
-        if xa.is_empty() || xa.len() != ya.len() || xa.len() != za.len() {
+        let shown = |s: &Self, shapes: &[&[Ty]]| crate::tensor::lang::shapes_text(shapes, &mut |t| s.ty_text(t));
+        if xa.is_empty() || xa.len() != ya.len() || (!free && xa.len() != za.len()) {
+            let t = shown(self, &[&xa, &ya, &za]);
             let msg = format!(
                 "`tensor::concatenate` joins two tensors of the same rank (at least 1) into one of that rank, but here the shapes are {}, {} and the result {} (annotate the result's type).",
-                shown(self, &xa),
-                shown(self, &ya),
-                shown(self, &za)
+                t[0], t[1], t[2]
             );
             self.mismatch(cx, span, msg);
             return Atom::Unit;
         }
-        let (xd, yd, zd): (Vec<i64>, Vec<i64>, Vec<i64>) = (xa.iter().map(|t| axis_dim(self.r, t)).collect(), ya.iter().map(|t| axis_dim(self.r, t)).collect(), za.iter().map(|t| axis_dim(self.r, t)).collect());
-        // A known size is a static one (`>= 0`) or a runtime set opened by a
-        // `with` (`<= -2`, equal exactly when it is the same set).
-        let known = |d: i64| d != -1;
-        let mut bad = false;
-        for k in 1..xd.len() {
-            for (p, q) in [(xd[k], yd[k]), (xd[k], zd[k]), (yd[k], zd[k])] {
-                if known(p) && known(q) && p != q {
-                    bad = true;
-                }
+        let dims = |s: &Self, axes: &[Ty]| -> Vec<i64> { axes.iter().map(|t| axis_dim(s.r, t)).collect() };
+        let (xd, yd) = (dims(self, &xa), dims(self, &ya));
+        // v0.8-final (Fable H1): only two static sizes can be told apart
+        // here. A runtime set may have any size, also when it is another
+        // set or a static one, so those are checked when the program runs.
+        let differ = |p: i64, q: i64| p >= 0 && q >= 0 && p != q;
+        if free {
+            // Nothing constrains the result's shape (it is never annotated
+            // or used at a known shape), so its type claims nothing about
+            // its dims: the runtime op checks that the other axes agree.
+            if (1..xd.len()).any(|k| differ(xd[k], yd[k])) {
+                let t = shown(self, &[&xa, &ya]);
+                let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis: the other axes differ.", t[0], t[1]);
+                self.mismatch(cx, span, msg);
+                return Atom::Unit;
             }
+            return self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret, b);
         }
+        let zd = dims(self, &za);
+        let mut bad = (1..xd.len()).any(|k| differ(xd[k], yd[k]) || differ(xd[k], zd[k]) || differ(yd[k], zd[k]));
         let all_static = xd.iter().chain(&yd).chain(&zd).all(|d| *d >= 0);
         if all_static && xd[0] + yd[0] != zd[0] {
             bad = true;
         }
         if bad {
-            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", shown(self, &xa), shown(self, &ya), shown(self, &za));
+            let t = shown(self, &[&xa, &ya, &za]);
+            let msg = format!("`tensor::concatenate` of shapes {} and {} along the first axis does not give {}.", t[0], t[1], t[2]);
             self.mismatch(cx, span, msg);
             return Atom::Unit;
         }
@@ -575,17 +613,28 @@ impl<'r> Lowerer<'r> {
         // (The witnesses for runtime sizes come from the operands and the
         // locals, never from the joined tensor itself.)
         let c = self.top(cx, TensorOp::Concat, vec![x, y, Atom::Int(0)], ret.clone(), b);
+        self.checked_dims(cx, c, rt, extra, ret, span, b)
+    }
+
+    /// `c`, the result of a tensor op whose type leaves the result shape
+    /// free (`concatenate`, `conv2d`), checked against the declared result
+    /// type `rt` at run time: equal dims pass `c` through; any other dims
+    /// trap `E_TENSOR_SHAPE` before a tensor whose dims contradict its type
+    /// can exist. (The witnesses for runtime sizes come from the operands
+    /// and the locals, never from `c` itself.)
+    #[allow(clippy::too_many_arguments)]
+    fn checked_dims(&mut self, cx: &mut FnCx, c: Atom, rt: &Ty, extra: &[(Atom, IrType)], ret: IrType, span: Span, b: &mut Binds) -> Atom {
         let want = self.dims_atom(cx, &Self::shape_of(rt), extra, span, b);
         let ints = IrType::Array(Box::new(IrType::Int));
         let got = self.top(cx, TensorOp::Shape, vec![c.clone()], ints.clone(), b);
-        let same = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![got, want.clone()], arg_types: vec![ints.clone(), ints] }, IrType::Bool, b);
-        // Mismatch: broadcasting to the declared dims traps (`E_TENSOR_SHAPE:
-        // cannot broadcast ...`) unless the joined dims broadcast to them; a
-        // reshape to a negative dim traps (`E_TENSOR_SHAPE`) in that case.
+        let same = self.bind_rhs(cx, IrRhs::Builtin { op: BuiltinOp::Compare(CmpOp::Eq), args: vec![got.clone(), want.clone()], arg_types: vec![ints.clone(), ints] }, IrType::Bool, b);
+        // Mismatch (the ranks agree): broadcasting the actual dims to the
+        // declared ones and back traps `E_TENSOR_SHAPE: cannot broadcast
+        // ...`, since two shapes of one rank that broadcast both ways are
+        // equal.
         let mut fb: Binds = Vec::new();
         let bc = self.top(cx, TensorOp::BroadcastTo, vec![c.clone(), want], ret.clone(), &mut fb);
-        let neg = self.consts(cx, &[-1], &mut fb);
-        let trap = self.top(cx, TensorOp::Reshape, vec![bc, neg], ret.clone(), &mut fb);
+        let trap = self.top(cx, TensorOp::BroadcastTo, vec![bc, got], ret.clone(), &mut fb);
         let sw = IrExpr::Switch {
             scrut: same,
             ty: IrType::Bool,

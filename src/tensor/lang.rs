@@ -98,6 +98,50 @@ pub fn static_dims(r: &Resolved, shape: &Ty) -> Vec<i64> {
     shape_axes(shape).iter().map(|a| axis_dim(r, a)).collect()
 }
 
+/// The shapes of one diagnostic, each as `(a, b, ...)`. Distinct runtime
+/// index sets opened under the same name (two `with`s both binding `r`)
+/// are told apart as `r#1`, `r#2`, so a message never reads `(r, c) and
+/// (r, c)` for two different sets.
+pub fn shapes_text(shapes: &[&[Ty]], show: &mut dyn FnMut(&Ty) -> String) -> Vec<String> {
+    let rigid = |t: &Ty| match t {
+        Ty::Con(TyCon::DynFin, args) => match args.first() {
+            Some(Ty::Rigid(v)) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Each display name's distinct runtime sets, in order of appearance.
+    let mut seen: Vec<(String, Vec<u32>)> = Vec::new();
+    for t in shapes.iter().flat_map(|s| s.iter()) {
+        if let Some(v) = rigid(t) {
+            let name = show(t);
+            match seen.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, vs)) if !vs.contains(&v) => vs.push(v),
+                Some(_) => {}
+                None => seen.push((name, vec![v])),
+            }
+        }
+    }
+    shapes
+        .iter()
+        .map(|s| {
+            let axes: Vec<String> = s
+                .iter()
+                .map(|t| {
+                    let name = show(t);
+                    match (rigid(t), seen.iter().find(|(n, _)| *n == name)) {
+                        (Some(v), Some((_, vs))) if vs.len() > 1 => {
+                            format!("{}#{}", name, vs.iter().position(|x| *x == v).map_or(0, |k| k + 1))
+                        }
+                        _ => name,
+                    }
+                })
+                .collect();
+            format!("({})", axes.join(", "))
+        })
+        .collect()
+}
+
 /// [`static_dims`] of one axis.
 pub fn axis_dim(r: &Resolved, a: &Ty) -> i64 {
     match (static_size(r, a), a) {

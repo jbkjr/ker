@@ -674,17 +674,22 @@ fn with_lowered_opts(path: Option<&str>, check_opts: CheckOptions, err: &mut dyn
     })
 }
 
+/// rc2: whether an output path names an existing Ker source (a `.ker` file) or a
+/// package manifest, which no build output may overwrite (a package's
+/// sources are loaded under display names, so this checks the file itself).
+/// The names compare without case (v0.8-final): on a case-insensitive file
+/// system (macOS APFS, Windows) `-o KER.TOML` or `SRC/MAIN.KER` opens the
+/// existing `ker.toml` or `src/main.ker`.
+pub(super) fn clobbers_source(target: &Path) -> bool {
+    target.is_file()
+        && (target.extension().is_some_and(|e| e.eq_ignore_ascii_case("ker"))
+            || target.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::pkg::manifest::MANIFEST_FILE)))
+}
+
 /// Do two paths name the same file? Existing files are compared by identity
 /// (device and inode on Unix, which also sees through case-insensitive file
 /// systems, symlinks and `./`); otherwise by canonicalized parent directory
 /// plus file name.
-/// rc2: whether an output path names an existing Ker source (a `.ker` file) or a
-/// package manifest, which no build output may overwrite (a package's
-/// sources are loaded under display names, so this checks the file itself).
-pub(super) fn clobbers_source(target: &Path) -> bool {
-    target.is_file() && (target.extension().is_some_and(|e| e == "ker") || target.file_name().is_some_and(|n| n == crate::pkg::manifest::MANIFEST_FILE))
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -1422,15 +1427,28 @@ fn cmd_build(c: &Checked, p: &Program, opts: &Opts, out: &mut dyn Write, err: &m
         p.push(".c");
         PathBuf::from(p)
     };
-    for (target, what) in [(&output, "the output binary"), (&kept_c, "the kept C file")] {
-        if (what == "the output binary" || opts.has("--keep-c")) && (same_file(Path::new(path), target) || clobbers_source(target)) {
-            let _ = writeln!(
-                err,
-                "error: {} `{}` would overwrite the source file `{}`.\nhint: choose another output with `--out PATH` (or give the source a `.ker` extension).",
-                what,
-                target.display(),
-                path
-            );
+    // v0.8-final: the same holds for the `--shared` binding files.
+    let mut targets: Vec<(PathBuf, &str, &str)> = vec![(output.clone(), "the output binary", "--out PATH")];
+    if opts.has("--keep-c") {
+        targets.push((kept_c, "the kept C file", "--out PATH"));
+    }
+    if let Some(h) = opts.value("--emit-header") {
+        targets.push((PathBuf::from(h), "the C header", "--emit-header PATH"));
+    }
+    if let Some(p) = opts.value("--emit-python") {
+        targets.push((PathBuf::from(p), "the Python wrapper", "--emit-python PATH"));
+    }
+    for (target, what, flag) in &targets {
+        let victim = if same_file(Path::new(path), target) {
+            Some(path.to_string())
+        } else if clobbers_source(target) {
+            Some(target.display().to_string())
+        } else {
+            None
+        };
+        if let Some(victim) = victim {
+            let also = if *flag == "--out PATH" { " (or give the source a `.ker` extension)" } else { "" };
+            let _ = writeln!(err, "error: {what} `{}` would overwrite the source file `{victim}`.\nhint: choose another output with `{flag}`{also}.", target.display());
             return 2;
         }
     }
