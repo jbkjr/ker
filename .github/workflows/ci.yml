@@ -11,12 +11,13 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, shard ${{ matrix.shard }}/3)
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        shard: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     env:
       KER_MEM_LIMIT_MB: "1024"
@@ -38,10 +39,8 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release compiler and test targets
-        run: cargo build --release --all-targets
-
       - name: Verify zero external crates
+        if: matrix.shard == 1
         run: |
           python3 -c '
           import tomllib, pathlib
@@ -52,26 +51,38 @@ jobs:
           '
 
       - name: Verify GCC strict C11 runtime portability (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard == 1
         run: |
           gcc -std=c11 -O2 -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -Wpedantic -Iruntime -c runtime/runtime_v2.c -o /tmp/rt_v2_gcc.o
           gcc -std=c11 -O2 -D_FORTIFY_SOURCE=2 -Wall -Wextra -Werror -Wpedantic -Iruntime -c runtime/rt_net.c -o /tmp/rt_net_gcc.o
 
-      - name: Run Rust and native integration suite
-        run: cargo test --release --no-fail-fast
+      - name: Build release compiler binary
+        run: cargo build --release --bin ker
 
-      - name: Verify README doctests
-        run: ./target/release/ker doc --test README.md
-
-      - name: Verify 20-lesson course solutions and starters
-        run: python3 course/check.py --verify-solutions --ker target/release/ker
-
-      - name: Verify website snippets, benchmarks, links, and charts
+      - name: Run Rust unit and sharded integration tests
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
+          python3 -c '
+          import os, pathlib, subprocess, sys
+          shard = int(os.environ["SHARD"]) - 1
+          targets = sorted(p.stem for p in pathlib.Path("tests").glob("*.rs"))
+          mine = [t for i, t in enumerate(targets) if i % 3 == shard]
+          cmd = ["cargo", "test", "--release", "--no-fail-fast"]
+          if shard == 0:
+              cmd += ["--lib", "--bins"]
+          for t in mine:
+              cmd += ["--test", t]
+          print(f"Shard {shard + 1}/3 running {len(mine)} integration targets: {mine}", flush=True)
+          sys.exit(subprocess.call(cmd))
+          '
+
+      - name: Verify README doctests, 20-lesson course, website, and portable demos
+        if: matrix.shard == 3
+        run: |
+          ./target/release/ker doc --test README.md
+          python3 course/check.py --verify-solutions --ker target/release/ker
           python3 site/verify_site.py --ker target/release/ker
           python3 site/verify_site.py --self-test
-
-      - name: Verify portable flagship demos (supply chain + time-travel replay)
-        run: |
           python3 demos/run_all.py --ker target/release/ker --only 1
           python3 demos/run_all.py --ker target/release/ker --only 3
