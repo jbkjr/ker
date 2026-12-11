@@ -2865,3 +2865,7 @@ a.card h3 {
   color: var(--accent);
   font-weight: 600;
 }
+
+[data-style="editorial"] .jbkjr-only {
+  display: none !important;
+}

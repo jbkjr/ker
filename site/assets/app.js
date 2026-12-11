@@ -2409,7 +2409,7 @@
       fromUrl ||
       saved ||
       normalizeStyle(document.documentElement.getAttribute("data-style")) ||
-      "editorial";
+      "jbkjr";
     applyStyle(initial, Boolean(fromUrl || saved));
 
     document.querySelectorAll("[data-style-btn]").forEach((btn) => {

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-lens="simple" data-theme="light" data-style="editorial">
+<html lang="en" data-lens="simple" data-theme="light" data-style="jbkjr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -27,7 +27,7 @@
     } catch (e) {
       /* storage unavailable */
     }
-    d.setAttribute("data-style", s || style(d.getAttribute("data-style")) || "editorial");
+    d.setAttribute("data-style", s || style(d.getAttribute("data-style")) || "jbkjr");
     try {
       var t = window.localStorage.getItem("ker-site-theme");
       if (t !== "light" && t !== "dark") {
@@ -61,7 +61,7 @@
         <span>Ker</span>
         <span class="nav-version">v1.2</span>
       </a>
-      <a class="nav-home-link jbkjr-only" href="https://jbkjr.me/" title="Back to jbkjr.me" hidden><span class="home-arrow" aria-hidden="true">←</span>jbkjr.me</a>
+      <a class="nav-home-link jbkjr-only" href="https://jbkjr.me/" title="Back to jbkjr.me"><span class="home-arrow" aria-hidden="true">←</span>jbkjr.me</a>
     </div>
     <nav aria-label="Primary">
       <ul class="nav-links">
@@ -88,7 +88,7 @@
       <a href="fp.html">FP &amp; Design</a>
       <a href="learn.html">Learn &amp; Course</a>
       <a href="benchmarks.html">Benchmarks</a>
-      <a class="nav-drawer-home jbkjr-only" href="https://jbkjr.me/" hidden><span class="home-arrow" aria-hidden="true">←</span> jbkjr.me</a>
+      <a class="nav-drawer-home jbkjr-only" href="https://jbkjr.me/"><span class="home-arrow" aria-hidden="true">←</span> jbkjr.me</a>
     </nav>
   </div>
 </header>
@@ -2128,7 +2128,7 @@ hello from my_app</div>
         </ul>
       </div>
     </div>
-    <nav class="footer-subsite jbkjr-only" aria-label="More from jbkjr.me" hidden>
+    <nav class="footer-subsite jbkjr-only" aria-label="More from jbkjr.me">
       <span class="footer-subsite-label">Part of</span>
       <a href="https://jbkjr.me/">jbkjr.me</a>
       <a href="https://jbkjr.me/posts/">Writing</a>
@@ -2137,7 +2137,7 @@ hello from my_app</div>
     </nav>
     <div class="footer-bottom">
       <span>Ker 1.2.0 · one Rust binary, zero external crates · <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-MIT">MIT</a> OR <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-APACHE">Apache-2.0</a></span>
-      <span class="style-switch" role="group" aria-label="Appearance">Appearance: <button type="button" class="style-switch-btn" data-style-btn="editorial" aria-pressed="true">Editorial</button><span aria-hidden="true">·</span><button type="button" class="style-switch-btn" data-style-btn="jbkjr" aria-pressed="false">jbkjr.me</button></span>
+      <span class="style-switch" role="group" aria-label="Appearance">Appearance: <button type="button" class="style-switch-btn" data-style-btn="jbkjr" aria-pressed="true">jbkjr.me</button><span aria-hidden="true">·</span><button type="button" class="style-switch-btn" data-style-btn="editorial" aria-pressed="false">Editorial</button></span>
       <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>
