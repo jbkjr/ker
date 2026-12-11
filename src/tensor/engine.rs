@@ -1206,7 +1206,18 @@ impl TensorVal {
                 }
                 Data::I(v.clone())
             }
-            (Data::F(v), d) if d.is_float() => Data::F(v.clone()),
+            (Data::F(v), d) if d.is_float() => Data::F(
+                v.iter()
+                    .map(|&x| {
+                        if x.is_nan() {
+                            // Cross-dtype float casts quiet signaling NaNs, matching IEEE hardware conversions.
+                            f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000)
+                        } else {
+                            x
+                        }
+                    })
+                    .collect(),
+            ),
             (Data::F(v), DType::Bool) => Data::B(v.iter().map(|&x| x != 0.0).collect()),
             (Data::F(v), _) => {
                 let (lo, hi) = dtype.int_range();
@@ -1247,7 +1258,7 @@ impl TensorVal {
         let r = self.rank();
         let mut seen = vec![false; r];
         if perm.len() != r || perm.iter().any(|&p| p >= r || std::mem::replace(&mut seen[p], true)) {
-            return shape_err(format!("transpose: {:?} is not a permutation of rank {}", perm, r));
+            return shape_err(format!("tensor::permute: {:?} is not a permutation of rank {}", perm, r));
         }
         let shape: Vec<usize> = perm.iter().map(|&p| self.shape[p]).collect();
         let st = row_major_strides(&self.shape);
@@ -1265,7 +1276,7 @@ impl TensorVal {
     pub fn window(&self, starts: &[usize], lens: &[usize]) -> TResult<Self> {
         let r = self.rank();
         if starts.len() != r || lens.len() != r {
-            return shape_err(format!("window: rank mismatch for shape {:?}", self.shape));
+            return shape_err(format!("tensor::slice: rank mismatch for shape {:?}", self.shape));
         }
         for a in 0..r {
             if starts[a].checked_add(lens[a]).map_or(true, |e| e > self.shape[a]) {

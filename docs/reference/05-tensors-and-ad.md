@@ -47,7 +47,7 @@ Tensors follow Law Zero like every other value. `==` and `<` compare them struct
 
 ### 2.1 Building and reading
 
-`tensor::zeros()`, `tensor::ones()` and `tensor::full(x)` take their dtype and shape from the expected type. `tensor::from_array(xs)` takes the elements in row-major order and traps unless there are exactly as many as the shape holds. `tensor::to_array(t)` and `tensor::shape(t)` read a tensor back.
+`tensor::zeros()`, `tensor::ones()` and `tensor::full(x)` take their dtype and shape from the expected type. `tensor::from_array(xs)` takes the elements in row-major order and traps unless there are exactly as many as the shape holds. `tensor::to_array(t)` and `tensor::shape(t)` read a tensor back. `tensor::from_bytes(b)` and `tensor::to_bytes(t)` decode and encode row-major little-endian wire bytes directly for all seven dtypes (preserving `-0.0` and NaN payloads, validating `Bool` bytes are `0`/`1`, and trapping with `E_TENSOR_SHAPE` on byte-length mismatches).
 
 `t[i]` reads one element. The index is a value of the axis's index set, so the read cannot go out of range: it is total, and needs no proof obligation even inside a `total fn`. A matrix takes one index per axis, `m[i, j]`. A literal position must fit the axis when the program is checked.
 
@@ -79,7 +79,7 @@ let b: Tensor[Float, Fin[4]] = tensor::zeros()
 a + b    // E_TYPE_MISMATCH: `Fin[3]` is not `Fin[4]`
 ```
 
-`tensor::reshape` (same number of elements), `tensor::broadcast` (NumPy's right-aligned rule) and `tensor::transpose` change a shape. `tensor::concatenate` joins two tensors along the first axis.
+`tensor::reshape` (same number of elements), `tensor::broadcast` (NumPy's right-aligned rule), `tensor::transpose`, `tensor::permute(t, axes)` (arbitrary rank-N axis permutation), and `tensor::slice(t, starts, lens)` (rank-N strided sub-tensor) change a shape; `permute` and `slice` differentiate through `ad::grad` and lower to `@kernel` StableHLO. `tensor::concatenate` joins two tensors along the first axis.
 
 ### 2.3 Operations
 

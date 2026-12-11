@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsFsErrorKind {
     InvalidPath,
+    InvalidRange,
     SymlinkEscape,
     MountCrossing,
     NotFound,
@@ -462,7 +463,7 @@ impl Root {
     }
 
     fn read_range(&self, rel: &str, offset: i64, len: i64) -> Result<Vec<u8>> {
-        let bad_range = || error(InvalidPath, "byte range is outside the file");
+        let bad_range = || error(InvalidRange, "byte range is outside the file");
         let end = offset.checked_add(len).filter(|_| offset >= 0 && len >= 0).ok_or_else(bad_range)?;
         let (file, metadata) = self.open_regular(rel)?;
         if end as u64 > metadata.len() {

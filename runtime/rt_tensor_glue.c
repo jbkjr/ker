@@ -405,6 +405,9 @@ int kt_tg_item_b(KtCtx *c, KtTensor *t) {
 /* ---- layout ----------------------------------------------------------- */
 
 KtTensor *kt_tg_cast(KtCtx *c, KtTensor *t, uint16_t dtype) {
+    if (kt_tensor_dtype(t) == dtype) {
+        return kt_tensor_contiguous(c, t);
+    }
     D x, y;
     d_load(c, t, &x);
     d_init(c, &y, dtype, x.nd, x.d);
@@ -442,20 +445,13 @@ KtTensor *kt_tg_cast(KtCtx *c, KtTensor *t, uint16_t dtype) {
 }
 
 static KtTensor *reshape_dense(KtCtx *c, KtTensor *t, uint32_t nd, const int64_t *d) {
-    D x, y;
-    d_load(c, t, &x);
     size_t dn = 0u;
     int nr = numel_try(nd, d, &dn);
-    if (nr != 0 || dn != x.n) {
-        d_free(&x);
+    if (nr != 0 || (uint64_t)dn != kt_tensor_numel(t)) {
         if (nr == -2) kt_trap(c, KT_ERR_OVERFLOW, 0, "E_TENSOR_OVERFLOW: reshape element count overflows");
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: reshape changes the number of elements");
     }
-    d_init(c, &y, x.dt, nd, d);
-    if (x.isint) memcpy(y.i, x.i, x.n * 8);
-    else memcpy(y.f, x.f, x.n * 8);
-    d_free(&x);
-    return d_store(c, &y);
+    return kt_tensor_reshape(c, t, nd, d);
 }
 
 KtTensor *kt_tg_reshape(KtCtx *c, KtTensor *t, KtStorage *dims) {

@@ -368,7 +368,7 @@ fn losses(out: &str) -> Vec<f64> {
     assert_eq!(losses.len(), 50);
     assert!(losses.iter().all(|n| n.is_finite() && *n >= 0.0), "{out}");
     assert!(losses[49] < losses[0] * 0.5, "{out}");
-    assert!(stat(out, "device_donations") > 0, "{out}");
+    assert_eq!(stat(out, "device_donations"), 150, "{out}");
     empty_heap(out);
     losses
 }
@@ -384,6 +384,7 @@ fn ker_gpt_nanogpt_adamw_training_convergence_and_metal_parity() {
         fs::write(gpt.join("src/main.ker"), TRAIN.replace("BACKEND", "metal")).unwrap();
         let metal = fixture.ker(&["run", "--native-only", "--stats"], &gpt, &[]);
         if let Some(metal) = metal_output(&metal) {
+            assert_eq!(stat(&metal, "device_donation_misses"), 0, "{metal}");
             let metal = losses(&metal);
             let difference = max_diff(&reference[..3], &metal[..3]);
             assert!(

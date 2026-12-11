@@ -30,12 +30,29 @@ TOKENIZER_CASES = (
     "  leading\t next\nline\f\u0085  ",
     "<|endoftext|> Numbers 12٣４ and फ़.",
 )
-# Exact model snapshot used by both the Metal and PyTorch runs.
+# Exact model snapshot and pinned SHA-256 digests used by both the Metal and PyTorch runs.
 REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e"
+EXPECTED_DIGESTS = {
+    "config.json": "sha256:0daed7749b4f02b8f76240d5444551d7b08712dab4d0adb8239c56ba823bb7b4",
+    "model.safetensors": "sha256:248dfc3911869ec493c76e65bf2fcf7f615828b0254c12b473182f0f81d3a707",
+    "vocab.json": "sha256:196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783",
+    "merges.txt": "sha256:1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+}
+
+
+def verify_digests(weights: Path) -> None:
+    for name, expected in EXPECTED_DIGESTS.items():
+        path = weights / name
+        if not path.is_file():
+            raise RuntimeError(f"missing {path}")
+        actual = digest(path)
+        if actual != expected:
+            raise RuntimeError(f"digest mismatch for {path}: expected {expected}, got {actual}")
 
 
 def download(weights: Path) -> None:
     if all((weights / file).is_file() for file in FILES):
+        verify_digests(weights)
         return
     from huggingface_hub import snapshot_download
 
@@ -45,6 +62,7 @@ def download(weights: Path) -> None:
         allow_patterns=list(FILES),
         local_dir=weights,
     )
+    verify_digests(weights)
 
 
 def digest(file: Path) -> str:
@@ -158,7 +176,7 @@ def compare(ker: Path, package: Path, weights: Path, prompt: str, count: int, li
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights-dir", type=Path, default=Path("/tmp/ker-gpt2-weights"))
+    parser.add_argument("--weights-dir", type=Path, default=Path.home() / ".cache" / "ker-gpt2")
     parser.add_argument("--ker", type=Path, default=ROOT / "target/release/ker")
     parser.add_argument("--metal-plugin", type=Path)
     parser.add_argument("--prompt", default=PROMPT)

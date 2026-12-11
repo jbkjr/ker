@@ -659,3 +659,80 @@ fn causal_attention_and_value_and_grad_on_cpu_and_devices() {
     #[cfg(not(target_os = "macos"))]
     drop(reference);
 }
+
+#[test]
+fn signaling_nan_bit_parity_and_3cycle_permute_grad_and_range_error_kind() {
+    let snan_src = r#"
+fn main() ! Console {
+  let b = match bytes::from_array([1, 0, 128, 127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+    Some(x) => x,
+    None => bytes::from_string(""),
+  }
+  let t: Tensor[F32, (Fin[2], Fin[2])] = tensor::from_bytes(b)
+  let r: Tensor[F32, Fin[4]] = tensor::reshape(t)
+  let tr: Tensor[F32, (Fin[2], Fin[2])] = tensor::transpose(t)
+  let p: Tensor[F32, (Fin[2], Fin[2])] = tensor::permute(t, [1, 0])
+  let s: Tensor[F32, (Fin[1], Fin[2])] = tensor::slice(t, [0, 0], [1, 2])
+  let c32: Tensor[F32, (Fin[2], Fin[2])] = tensor::cast_f32(t)
+  let c64: Tensor[Float, (Fin[2], Fin[2])] = tensor::cast_f64(t)
+  let idx: Tensor[Int, Fin[1]] = tensor::from_array([0])
+  let g: Tensor[F32, (Fin[1], Fin[2])] = tensor::gather(t, idx)
+  println("raw={show(bytes::to_array(tensor::to_bytes(t)))}")
+  println("rsh={show(bytes::to_array(tensor::to_bytes(r)))}")
+  println("tr={show(bytes::to_array(tensor::to_bytes(tr)))}")
+  println("prm={show(bytes::to_array(tensor::to_bytes(p)))}")
+  println("slc={show(bytes::to_array(tensor::to_bytes(s)))}")
+  println("c32={show(bytes::to_array(tensor::to_bytes(c32)))}")
+  println("c64={show(bytes::to_array(tensor::to_bytes(c64)))}")
+  println("gat={show(bytes::to_array(tensor::to_bytes(g)))}")
+}
+"#;
+    let out = parity(&Fixture::new(snan_src));
+    assert!(out.contains("rsh=[1, 0, 128, 127,"), "{out}");
+    assert!(out.contains("c32=[1, 0, 128, 127,"), "{out}");
+    assert!(out.contains("c64=[0, 0, 0, 32, 0, 0, 248, 127,"), "{out}");
+
+    // Non-self-inverse 3-cycle permutation [2, 0, 1] grad parity with finite differences.
+    let cycle_src = r#"
+total fn loss(x: Tensor[Float, (Fin[2], Fin[3], Fin[2])]) -> Float {
+  let p: Tensor[Float, (Fin[2], Fin[2], Fin[3])] = tensor::permute(x, [2, 0, 1])
+  let w: Tensor[Float, (Fin[2], Fin[2], Fin[3])] = tensor::from_array([
+    1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 0.5, -1.5, 2.5, -3.5, 4.5, -5.5,
+  ])
+  tensor::reduce_sum(p * w)
+}
+
+fn main() ! Console {
+  let xs = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.1, -0.2, -0.3, -0.4, -0.5, -0.6]
+  let x: Tensor[Float, (Fin[2], Fin[3], Fin[2])] = tensor::from_array(xs)
+  let g = tensor::to_array(ad::grad(loss)(x))
+  var maxerr = 0.0
+  for i in range(0, 12) {
+    var plus = xs
+    var minus = xs
+    plus[i] = xs[i] + 0.00001
+    minus[i] = xs[i] - 0.00001
+    let p: Tensor[Float, (Fin[2], Fin[3], Fin[2])] = tensor::from_array(plus)
+    let n: Tensor[Float, (Fin[2], Fin[3], Fin[2])] = tensor::from_array(minus)
+    let err = (loss(p) - loss(n)) / 0.00002 - g[i]
+    let mag = if err < 0.0 { -err } else { err }
+    if mag > maxerr { maxerr = mag }
+  }
+  println(show(maxerr < 0.00000001))
+}
+"#;
+    assert_eq!(parity(&Fixture::new(cycle_src)), "true");
+
+    // Negative range on an escaping-looking path must report InvalidInput on both backends.
+    let range_src = r#"
+fn main() ! {Console, ReadFS, Throw[IoError]} {
+  with dir <- fs::open_read_dir(".")
+  match dir.read_range_at("../outside", -1, 0) {
+    Ok(_) => println("unexpected"),
+    Err(e) => println(show(e)),
+  }
+}
+"#;
+    let range_out = parity(&Fixture::new(range_src));
+    assert!(range_out.contains("InvalidInput"), "{range_out}");
+}

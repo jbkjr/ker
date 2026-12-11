@@ -463,7 +463,11 @@ impl<'r> Lowerer<'r> {
                     (TensorOp::Slice, first.is_some() && lengths.is_some() && input.iter().chain(&output).all(Option::is_some), bad_starts || bad_lengths)
                 };
                 if bad {
-                    self.mismatch(cx, span, format!("`tensor::{name}` arguments are inconsistent with input shape {input:?} and result shape {output:?}."));
+                    let fmt_dims = |ds: &[Option<u64>]| {
+                        let inner: Vec<String> = ds.iter().map(|d| d.map_or_else(|| "?".to_string(), |n| n.to_string())).collect();
+                        format!("[{}]", inner.join(", "))
+                    };
+                    self.mismatch(cx, span, format!("`tensor::{name}` arguments are inconsistent with input shape {} and result shape {}.", fmt_dims(&input), fmt_dims(&output)));
                     return Atom::Unit;
                 }
                 let x = op!(op, args);
