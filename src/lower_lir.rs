@@ -14,11 +14,33 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// `verify_lir_for_emission` and `emit_c11`.
 pub fn lower_mir_to_lir(mir: &Mir) -> Result<Lir, Vec<String>> {
     verify_mir(mir)?;
+    // Small helpers are copied into their callers so a caller's dead cell
+    // can be rebuilt by the helper's constructor (`inline_small_helpers`).
+    // That is an optimization only: a program whose lowering fails with
+    // helper bodies copied in is lowered again without them, so it compiles
+    // (or is rejected, with the same errors) exactly as it would without
+    // the pass.
+    let mut inlined_calls = 0;
+    match lower_verified_mir(mir, true, &mut inlined_calls) {
+        Err(first) if inlined_calls > 0 => match lower_verified_mir(mir, false, &mut inlined_calls) {
+            Ok(lir) => Ok(lir),
+            Err(_) => Err(first),
+        },
+        res => res,
+    }
+}
 
+/// Lower `mir` (already verified) with or without small-helper inlining;
+/// `inlined_calls` receives the number of calls replaced by their callee's body.
+fn lower_verified_mir(mir: &Mir, inline_helpers: bool, inlined_calls: &mut usize) -> Result<Lir, Vec<String>> {
+    *inlined_calls = 0;
     let mut ctx = LowerCtx::new(mir)?;
+    ctx.inline_helpers = inline_helpers;
     ctx.analyze_effects_and_handlers()?;
     ctx.declare_all_defs_and_externs()?;
-    ctx.lower_all_defs()?;
+    let lowered = ctx.lower_all_defs();
+    *inlined_calls = ctx.inlined_calls;
+    lowered?;
     let inferred = std::mem::take(&mut ctx.unique_inferred);
     let mut lir = ctx.finish();
     // The inference above models what a return value is built from, not
@@ -1805,6 +1827,10 @@ struct LowerCtx<'a> {
 
     /// Fresh synthetic function symbol counter.
     next_synth_id: u32,
+    /// Copy small helpers into their callers (`inline_small_helpers`).
+    inline_helpers: bool,
+    /// Calls replaced by their callee's body in this lowering.
+    inlined_calls: usize,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1832,6 +1858,8 @@ impl<'a> LowerCtx<'a> {
             effect_ops: BTreeMap::new(),
             handler_plans: BTreeMap::new(),
             next_synth_id: 0,
+            inline_helpers: false,
+            inlined_calls: 0,
         })
     }
 
@@ -2921,6 +2949,15 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_all_defs(&mut self) -> Result<(), Vec<String>> {
+        let lowered_raw = self.lower_raw_defs()?;
+        self.finalize_lowered_defs(lowered_raw)
+    }
+
+    /// Pass 1: every definition's body as a `RawFun` (no reuse tokens or
+    /// reference counting yet), with whether its result may be inferred
+    /// unique. Lowering recurses over the body's expression tree; this
+    /// frame stays small for it.
+    fn lower_raw_defs(&mut self) -> Result<Vec<(Sym, RawFun, bool)>, Vec<String>> {
         let def_syms: Vec<Sym> = self.mir.defs.keys().cloned().collect();
         // Track which lowered internal functions return a provably deep-unique Ref so
         // callers (like `main` calling `build_list` then `@fbip(0)` `reverse_list`) preserve uniqueness!
@@ -2976,11 +3013,24 @@ impl<'a> LowerCtx<'a> {
             lowered_raw.push((sym, rf, can_be_unique_res));
         }
         self.inspect_locals.clear();
+        Ok(lowered_raw)
+    }
+
+    /// Passes 1b to 3 over the lowered bodies, then the whole-program steps
+    /// (tail loops, `unique_result` and zero-allocation inference).
+    fn finalize_lowered_defs(&mut self, mut lowered_raw: Vec<(Sym, RawFun, bool)>) -> Result<(), Vec<String>> {
+        // Pass 1b: copy small helpers into their callers, so Pass 2 sees a
+        // helper's constructions next to the caller's dying cells.
+        for (_, rf, _) in &mut lowered_raw {
+            prune_unreachable(rf);
+        }
+        if self.inline_helpers {
+            self.inline_small_helpers(&mut lowered_raw);
+        }
 
         // Now run Pass 2 (FBIP Reuse) + Pass 3 (Perceus RC) on every lowered RawFun!
         let mut finalized: Vec<(Sym, Fun, bool)> = Vec::new();
-        for (sym, mut rf, can_be_unique_res) in lowered_raw {
-            prune_unreachable(&mut rf);
+        for (sym, rf, can_be_unique_res) in lowered_raw {
             let fun = self.finalize_raw_fun(rf)?;
             finalized.push((sym, fun, can_be_unique_res));
         }
@@ -3052,6 +3102,127 @@ impl<'a> LowerCtx<'a> {
         self.unique_inferred = unique_candidates.into_iter().collect();
         self.infer_zero_alloc_summaries();
         Ok(())
+    }
+
+    /// Pass 1b: replace calls to small helpers with the helper's body (see
+    /// the pass notes above `small_helper_shape`). `lowered` holds every
+    /// definition's pruned raw body; signatures do not change.
+    fn inline_small_helpers(&mut self, lowered: &mut [(Sym, RawFun, bool)]) {
+        let mir = self.mir;
+        let n = lowered.len();
+        let index: BTreeMap<Sym, usize> = lowered.iter().enumerate().map(|(i, (s, ..))| (s.clone(), i)).collect();
+        let calls: Vec<Vec<usize>> = lowered
+            .iter()
+            .map(|(_, rf, _)| {
+                let mut out: Vec<usize> = raw_direct_callees(rf).into_iter().filter_map(|s| index.get(s).copied()).collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            })
+            .collect();
+        // Callees first. A function on a cycle is never a helper; a member
+        // of a mutual cycle also keeps its own size, which decides how
+        // `crate::tco::form_tail_loops` runs the cycle.
+        let mut order = Vec::with_capacity(n);
+        let mut recursive = vec![false; n];
+        let mut mutual = vec![false; n];
+        for comp in call_sccs(&calls) {
+            let cyclic = comp.len() > 1 || calls[comp[0]].contains(&comp[0]);
+            for &i in &comp {
+                recursive[i] = cyclic;
+                mutual[i] = comp.len() > 1;
+            }
+            order.extend(comp);
+        }
+        let has_dup = |ctx: &Self, rf: &RawFun| finalized_has_dup(rf, &ctx.ty_env.layouts, &ctx.sigs, &ctx.handlers, &ctx.def_sigs, &ctx.funcs, &ctx.externs);
+        let mut helpers: Vec<Option<Helper>> = vec![None; n];
+        for i in order {
+            if emitter_writes_body(&lowered[i].0) {
+                continue;
+            }
+            if !mutual[i] {
+                let helper_of = |op: &RawOp| match op {
+                    RawOp::Lir(Op::Call(Target::Direct(s), _)) => index.get(s).and_then(|&j| helpers[j].map(|h| (j, h))),
+                    _ => None,
+                };
+                let rf = &lowered[i].1;
+                let builds = |op: &RawOp| builds_cell(op, &self.ty_env.layouts) || helper_of(op).is_some();
+                // Blocks from which a later block that builds can be reached.
+                let block_builds: Vec<bool> = rf.blocks.iter().map(|b| b.insts.iter().any(|(_, op, _)| builds(op))).collect();
+                let mut builds_below = vec![false; rf.blocks.len()];
+                loop {
+                    let mut changed = false;
+                    for bi in (0..rf.blocks.len()).rev() {
+                        let below = rf.blocks[bi].end.iter().flat_map(|(t, _)| lir_term_edges(t)).any(|e| block_builds[e.0.index()] || builds_below[e.0.index()]);
+                        if below && !builds_below[bi] {
+                            builds_below[bi] = true;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                // Sites, last instruction first within a block (replacing
+                // one leaves the indices before it alone).
+                let mut sites: Vec<(usize, usize, usize)> = Vec::new();
+                for (bi, b) in rf.blocks.iter().enumerate() {
+                    for (ji, (outs, op, _)) in b.insts.iter().enumerate().rev() {
+                        let (Some((j, h)), RawOp::Lir(Op::Call(_, args))) = (helper_of(op), op) else { continue };
+                        let callee = &lowered[j].1;
+                        let csig = &self.sigs[callee.sig.index()];
+                        let fits = outs.len() == 1
+                            && rf.vals[outs[0].index()] == csig.result
+                            && args.len() == csig.params.len()
+                            && args.iter().zip(&csig.params).all(|(a, w)| rf.vals[a.index()] == *w);
+                        let nothing_built_after = !builds_below[bi] && !b.insts[ji + 1..].iter().any(|(_, op, _)| builds(op));
+                        if fits && (h.straight || nothing_built_after) {
+                            sites.push((bi, ji, j));
+                        }
+                    }
+                }
+                // The uniqueness inference gives up on a function holding a
+                // `Dup` (`fun_returns_deep_unique`): a helper that brings
+                // one goes only where one already is.
+                let mut caller_dups: Option<bool> = None;
+                let mut caller_insts: usize = lowered[i].1.blocks.iter().map(|b| b.insts.len()).sum();
+                for (bi, ji, j) in sites {
+                    let h = helpers[j].expect("site of a helper");
+                    let callee_insts: usize = lowered[j].1.blocks.iter().map(|b| b.insts.len()).sum();
+                    if lowered[i].1.blocks.len() + lowered[j].1.blocks.len() + 1 > INLINE_CALLER_BLOCKS
+                        || caller_insts + callee_insts > INLINE_CALLER_INSTS
+                    {
+                        continue;
+                    }
+                    if h.dups && !*caller_dups.get_or_insert_with(|| has_dup(self, &lowered[i].1)) {
+                        continue;
+                    }
+                    let (caller, callee) = if i < j {
+                        let (a, b) = lowered.split_at_mut(j);
+                        (&mut a[i].1, &b[0].1)
+                    } else {
+                        let (a, b) = lowered.split_at_mut(i);
+                        (&mut b[0].1, &a[j].1)
+                    };
+                    inline_call(caller, bi, ji, callee);
+                    caller_insts = caller_insts.saturating_add(callee_insts.saturating_sub(1));
+                    self.inlined_calls += 1;
+                }
+            }
+            let (sym, rf, _) = &lowered[i];
+            let plain = !recursive[i]
+                && !mir.fbip_defs.contains_key(sym)
+                && !mir.tco_defs.contains(sym)
+                && !self.effectful_defs.contains(sym)
+                && !self.abort_defs.contains(sym)
+                && mir.defs.get(sym).is_some_and(|d| d.contracts.is_empty())
+                && !sym.2.path.last().is_some_and(|n| n.contains("#measure"));
+            if plain {
+                if let Some(straight) = small_helper_shape(rf, &self.sigs[rf.sig.index()], &self.ty_env.layouts) {
+                    helpers[i] = Some(Helper { straight, dups: has_dup(self, rf) });
+                }
+            }
+        }
     }
 
     /// v1.0-rc2 (Sol task 04): zero-allocation summaries for functions not
@@ -7279,6 +7450,319 @@ pub(crate) fn remap_term_uses(t: &mut Term, m: &BTreeMap<V, V>) {
 }
 
 // ============================================================================
+// Pass 1b: Bounded Small-Helper Inlining (cross-call Perceus reuse)
+// ============================================================================
+//
+// Pass 2 pairs a dying cell with a construction of the same function only.
+// A cell that dies in one function and is rebuilt by a helper it calls
+// (`rb_ins` takes a `Node` apart and `rb_balance` builds the next one) was
+// therefore freed and allocated again on every call. Copying the helper's
+// body into the caller before Pass 2 puts both in one function: the passes
+// after this one need no change, and the reference evaluator never sees it.
+//
+// A helper is a function that
+//   * is pure: no effect row, handler, prompt, contract or `@fbip`
+//     annotation, normal status, and every parameter owned or copied;
+//   * is on no cycle of direct calls, and has no loop;
+//   * builds at least one heap cell (otherwise there is nothing to reuse);
+//   * fits `INLINE_HELPER_BLOCKS` / `INLINE_HELPER_INSTS` after its own
+//     helpers were copied into it (callees are processed first, so a chain
+//     `f -> g -> h` ends up in `f`).
+//
+// Its call is replaced where that cannot cost a reuse the caller already
+// had. Tokens travel through blocks with one predecessor, so a helper with
+// several `Return`s (a join after the copy) is taken only where nothing is
+// built after the call; a *straight* helper (one `Return`, no join) is
+// taken anywhere.
+
+/// Most blocks of a helper body copied into a caller. Each token is offered
+/// to `REUSE_REGION_BLOCKS` blocks, so a helper this size still has every
+/// construction within reach of a cell dying at its call.
+const INLINE_HELPER_BLOCKS: usize = 256;
+/// Most instructions of a helper body copied into a caller.
+const INLINE_HELPER_INSTS: usize = 512;
+/// A function takes no further helper body once it would exceed this many
+/// blocks or instructions (total growth stays linear in the program, even
+/// for single-block straight-line helpers that add no blocks).
+const INLINE_CALLER_BLOCKS: usize = 1024;
+const INLINE_CALLER_INSTS: usize = 2048;
+
+/// A function whose body may be copied into its callers.
+#[derive(Clone, Copy)]
+struct Helper {
+    /// One `Return`, reached through blocks with a single predecessor.
+    straight: bool,
+    /// Its own finalized code holds a `Dup`.
+    dups: bool,
+}
+
+/// The functions `rf` calls directly.
+fn raw_direct_callees(rf: &RawFun) -> Vec<&Sym> {
+    let mut out = Vec::new();
+    for b in &rf.blocks {
+        for (_, op, _) in &b.insts {
+            if let RawOp::Lir(Op::Call(Target::Direct(s), _)) = op {
+                out.push(s);
+            }
+        }
+        if let Some((Term::Invoke { callee: Target::Direct(s), .. } | Term::TailCall(Target::Direct(s), _), _)) = &b.end {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Tarjan's strongly connected components of the call graph `calls`
+/// (iterative), callees before their callers.
+fn call_sccs(calls: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    const UNSEEN: usize = usize::MAX;
+    let n = calls.len();
+    let mut index = vec![UNSEEN; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next = 0usize;
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for root in 0..n {
+        if index[root] != UNSEEN {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = Vec::new();
+        let mut enter = |v: usize, work: &mut Vec<(usize, usize)>, index: &mut [usize], low: &mut [usize], stack: &mut Vec<usize>, on_stack: &mut [bool]| {
+            index[v] = next;
+            low[v] = next;
+            next += 1;
+            stack.push(v);
+            on_stack[v] = true;
+            work.push((v, 0));
+        };
+        enter(root, &mut work, &mut index, &mut low, &mut stack, &mut on_stack);
+        while let Some(&(v, ei)) = work.last() {
+            if let Some(&w) = calls[v].get(ei) {
+                work.last_mut().expect("frame").1 += 1;
+                if index[w] == UNSEEN {
+                    enter(w, &mut work, &mut index, &mut low, &mut stack, &mut on_stack);
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(p, _)) = work.last() {
+                low[p] = low[p].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut comp = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                out.push(comp);
+            }
+        }
+    }
+    out
+}
+
+/// Is `sym`'s lowered body a stand-in the emitter never writes out?
+/// `c_emit_v2` emits native `list::sort` itself and reads only the
+/// comparator's call out of the body, so the body is neither copied into
+/// callers nor changed.
+fn emitter_writes_body(sym: &Sym) -> bool {
+    sym.2.path.last().is_some_and(|n| n.contains("$ker_native_list_sort_"))
+}
+
+/// Does `op` build a heap cell that a reuse token could build instead (the
+/// sites `insert_fbip_reuse` matches)? A nullary constructor is a shared
+/// constant, not a cell.
+fn builds_cell(op: &RawOp, layouts: &[LayoutDef]) -> bool {
+    matches!(op, RawOp::ConstructHeap { layout, fields, .. }
+        if !fields.is_empty()
+            && fields.len() == layouts[layout.index()].fields.len()
+            && layouts[layout.index()].kind == LayoutKind::Heap)
+}
+
+/// Is `rf` (of signature `sig`) a helper body (see the pass notes)? `Some`
+/// says whether it is straight.
+fn small_helper_shape(rf: &RawFun, sig: &Signature, layouts: &[LayoutDef]) -> Option<bool> {
+    let entry = rf.entry.index();
+    let params = &rf.blocks[entry].params;
+    if sig.status != Status::NORMAL
+        || sig.fbip
+        || !sig.unique_params.is_empty()
+        || sig.params.iter().any(|p| p.mode == Mode::Borrowed || matches!(p.rep, Rep::Evidence | Rep::Prompt | Rep::Token(_)))
+        || params.len() != sig.params.len()
+        || params.iter().zip(&sig.params).any(|(p, w)| rf.vals[p.index()] != *w)
+        || rf.blocks.len() > INLINE_HELPER_BLOCKS
+        || rf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > INLINE_HELPER_INSTS
+    {
+        return None;
+    }
+    let n = rf.blocks.len();
+    let mut preds = vec![0usize; n];
+    let mut builds = false;
+    let mut returns = 0usize;
+    for b in &rf.blocks {
+        for (_, op, _) in &b.insts {
+            match op {
+                RawOp::ConstructHeap { .. } => builds |= builds_cell(op, layouts),
+                RawOp::Lir(
+                    Op::Const(_)
+                    | Op::FnRef(_)
+                    | Op::Pack(..)
+                    | Op::AllocTag(..)
+                    | Op::Field(..)
+                    | Op::Box(..)
+                    | Op::Unbox(..)
+                    | Op::Borrow(_)
+                    | Op::Dup(_)
+                    | Op::AllocLit(_)
+                    | Op::Call(Target::Direct(_), _),
+                ) => {}
+                RawOp::Lir(Op::Pure(p, _)) if !matches!(*p, NEW_PROMPT | ROOT_EVIDENCE) && primitive(*p).is_some_and(|p| p.sig.status == Status::NORMAL) => {}
+                RawOp::Lir(Op::RtCall(r, _)) if !r.is_effectful() => {}
+                _ => return None,
+            }
+        }
+        let (term, _) = b.end.as_ref()?;
+        match term {
+            Term::Return(v) if rf.vals[v.index()] == sig.result => returns += 1,
+            Term::Jump(_) | Term::Branch(..) | Term::Switch(..) | Term::Trap(..) => {}
+            _ => return None,
+        }
+        for e in lir_term_edges(term) {
+            preds[e.0.index()] += 1;
+        }
+    }
+    if !builds || returns == 0 {
+        return None;
+    }
+    // No loop: a depth-first walk from the entry finds no back edge.
+    let mut state = vec![0u8; n];
+    let mut work: Vec<(usize, usize)> = vec![(entry, 0)];
+    state[entry] = 1;
+    while let Some(&(b, ei)) = work.last() {
+        let succs = rf.blocks[b].end.as_ref().map(|(t, _)| lir_term_edges(t)).unwrap_or_default();
+        match succs.get(ei) {
+            Some(e) => {
+                work.last_mut().expect("frame").1 += 1;
+                let s = e.0.index();
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        work.push((s, 0));
+                    }
+                    1 => return None,
+                    _ => {}
+                }
+            }
+            None => {
+                state[b] = 2;
+                work.pop();
+            }
+        }
+    }
+    // Trap blocks end their path, so a shared one joins nothing.
+    let joins = rf.blocks.iter().zip(&preds).any(|(b, &p)| p > 1 && !matches!(b.end, Some((Term::Trap(..), _))));
+    Some(returns == 1 && !joins)
+}
+
+/// Replace the call `rf.blocks[bi].insts[ji]` (`dst = Call(callee, args)`)
+/// with a copy of `callee`'s body: its parameters become the arguments,
+/// its other values and its blocks are renumbered into `rf`.
+fn inline_call(rf: &mut RawFun, bi: usize, ji: usize, callee: &RawFun) {
+    let (outs, RawOp::Lir(Op::Call(_, args)), span) = rf.blocks[bi].insts[ji].clone() else {
+        unreachable!("inline_call at a call");
+    };
+    let dst = outs[0];
+    let centry = &callee.blocks[callee.entry.index()];
+    let mut vmap: BTreeMap<V, V> = centry.params.iter().copied().zip(args).collect();
+    let single = match &centry.end {
+        // One block returning a value it defines: that value is the call's result.
+        Some((Term::Return(rv), _)) if callee.blocks.len() == 1 && !vmap.contains_key(rv) => Some(*rv),
+        _ => None,
+    };
+    if let Some(rv) = single {
+        vmap.insert(rv, dst);
+    }
+    for (ci, cb) in callee.blocks.iter().enumerate() {
+        let defs = cb.insts.iter().flat_map(|(o, _, _)| o.iter());
+        let params = if ci == callee.entry.index() { [].iter() } else { cb.params.iter() };
+        for &v in params.chain(defs) {
+            if !vmap.contains_key(&v) {
+                let nv = rf.fresh_val(callee.vals[v.index()]);
+                vmap.insert(v, nv);
+            }
+        }
+    }
+    let copy_insts = |cb: &RawBlock| -> Vec<(Vec<V>, RawOp, SpanId)> {
+        cb.insts
+            .iter()
+            .map(|(o, op, sp)| {
+                let mut op = op.clone();
+                remap_raw_op_uses(&mut op, &vmap);
+                (o.iter().map(|v| vmap[v]).collect(), op, *sp)
+            })
+            .collect()
+    };
+    if single.is_some() {
+        let body = copy_insts(centry);
+        rf.blocks[bi].insts.splice(ji..=ji, body);
+    } else {
+        // `bi` keeps the code before the call and jumps into the copy; the
+        // code after it moves to a continuation block taking the result.
+        let base = rf.blocks.len();
+        let cont = B((base + callee.blocks.len()) as u32);
+        let after = rf.blocks[bi].insts.split_off(ji + 1);
+        rf.blocks[bi].insts.pop();
+        let end = rf.blocks[bi].end.replace((Term::Jump((B((base + callee.entry.index()) as u32), vec![])), span));
+        let cold = rf.blocks[bi].cold;
+        for (ci, cb) in callee.blocks.iter().enumerate() {
+            let params = if ci == callee.entry.index() { vec![] } else { cb.params.iter().map(|v| vmap[v]).collect() };
+            let (term, tspan) = cb.end.as_ref().expect("helper block is terminated");
+            let term = match term {
+                Term::Return(v) => Term::Jump((cont, vec![vmap[v]])),
+                other => {
+                    let mut t = other.clone();
+                    remap_term_uses(&mut t, &vmap);
+                    for e in lir_term_edges_mut(&mut t) {
+                        e.0 = B((base + e.0.index()) as u32);
+                    }
+                    t
+                }
+            };
+            rf.blocks.push(RawBlock { params, insts: copy_insts(cb), end: Some((term, *tspan)), cold: cb.cold || cold });
+        }
+        rf.blocks.push(RawBlock { params: vec![dst], insts: after, end, cold });
+    }
+    for (b, o) in &callee.borrow_owners {
+        if let (Some(&nb), Some(&no)) = (vmap.get(b), vmap.get(o)) {
+            rf.borrow_owners.insert(nb, no);
+        }
+    }
+    rf.immortal_vals.extend(callee.immortal_vals.iter().filter_map(|v| vmap.get(v).copied()));
+}
+
+/// Does `rf`, finalized as it stands, hold a `Dup`?
+fn finalized_has_dup(
+    rf: &RawFun,
+    layouts: &[LayoutDef],
+    sigs: &[Signature],
+    handlers: &[HandlerDesc],
+    def_sigs: &BTreeMap<Sym, (Sig, bool)>,
+    funcs: &BTreeMap<Sym, Fun>,
+    externs: &BTreeMap<Sym, Sig>,
+) -> bool {
+    let mut probe = rf.clone();
+    insert_fbip_reuse(&mut probe, layouts);
+    let fun = insert_perceus_rc(probe, sigs, handlers, def_sigs, funcs, externs);
+    fun.blocks.iter().any(|b| b.insts.iter().any(|(_, op, _)| matches!(op, Op::Dup(_))))
+}
+
+// ============================================================================
 // Pass 2: Perceus FBIP Reuse Insertion (`DropReuse` / `AllocReuse`)
 // ============================================================================
 
@@ -7458,8 +7942,10 @@ fn has_live_borrow_of(
 }
 
 /// The most blocks a reuse token is offered to below the block where its
-/// cell dies (keeps the matching linear in large functions).
-const REUSE_REGION_BLOCKS: usize = 64;
+/// cell dies (keeps the matching linear in large functions). Twice
+/// `INLINE_HELPER_BLOCKS`: a cell dying at a helper's call reaches every
+/// construction of the body copied in below it.
+const REUSE_REGION_BLOCKS: usize = 512;
 
 /// Where an owned heap cell dies in its block: on entry (`at == None`, a
 /// branch target whose sibling still uses the cell) or right after
@@ -7524,6 +8010,52 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
         }
     };
 
+    // `own = Dup(b)` with `b` borrowed from `owner` (a field of its cell, or
+    // the cell itself): `own -> owner`. While the owner's cell is alive it
+    // keeps its own reference to that cell, so the copy is shared and a
+    // `DropReuse` of it can only yield a null token.
+    let mut copy_of: BTreeMap<V, V> = BTreeMap::new();
+    for blk in &rf.blocks {
+        for (outs, op, _) in &blk.insts {
+            if let (RawOp::Lir(Op::Dup(b)), [own]) = (op, outs.as_slice()) {
+                if let Some(&owner) = rf.borrow_owners.get(b) {
+                    copy_of.insert(*own, owner);
+                }
+            }
+        }
+    }
+    // Is `cv` such a copy whose cell some owner up its chain still holds
+    // where `live` are the values in use? (A borrowed owner is held by the
+    // caller throughout.) Such a cell never yields a token there, so it is
+    // offered no construction: one it took would be lost to a cell that can.
+    // It is offered the leftovers where its owner is released instead
+    // (`held`, below).
+    let pinned = |rf: &RawFun, cv: V, live: &BTreeSet<V>, also: &BTreeSet<V>| -> bool {
+        let mut cur = cv;
+        while let Some(&owner) = copy_of.get(&cur) {
+            if rf.vals[owner.index()].mode == Mode::Borrowed
+                || live.contains(&owner)
+                || also.contains(&owner)
+                || has_live_borrow_of(owner, live, &rf.borrow_owners)
+                || has_live_borrow_of(owner, also, &rf.borrow_owners)
+            {
+                return true;
+            }
+            cur = owner;
+        }
+        false
+    };
+    // Owners release before their copies (`DropReuse` of the owner makes
+    // the copy the only reference): the length of a cell's owner chain.
+    let copy_depth = |cv: V| -> usize {
+        let (mut depth, mut cur) = (0usize, cv);
+        while let Some(&owner) = copy_of.get(&cur) {
+            depth += 1;
+            cur = owner;
+        }
+        depth
+    };
+
     // Construction site -> the token it consumes.
     let mut taken: BTreeMap<(usize, usize), (V, Layout)> = BTreeMap::new();
     // Per block: DropReuse insertions `(insert_before_index, token, layout, cell, span)`.
@@ -7534,6 +8066,8 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
     // blocks into descendant control-flow regions (Astra High: an outer
     // nullable cell must never steal a constructor from an inner matched cell).
     let mut block_deaths: Vec<Vec<CellDeath>> = (0..n_blocks).map(|_| Vec::new()).collect();
+    // Pinned copies: `(block, index its last use ends before, cell, layout)`.
+    let mut held: Vec<(usize, usize, V, Layout)> = Vec::new();
     for bi in 0..n_blocks {
         let Some((_, end_span)) = rf.blocks[bi].end else {
             continue;
@@ -7562,11 +8096,16 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
                     {
                         continue;
                     }
-                    if let Some(layout) = reusable(rf, cv) {
-                        let span = rf.blocks[bi].insts.first().map_or(end_span, |i| i.2);
-                        let scrutinee = matches!(pterm, Term::Switch(sv, ..) if *sv == cv);
-                        deaths.push(CellDeath { at: None, cell: cv, layout, span, scrutinee });
+                    let Some(layout) = reusable(rf, cv) else {
+                        continue;
+                    };
+                    if pinned(rf, cv, &live_in[bi], &into_bi) {
+                        held.push((bi, 0, cv, layout));
+                        continue;
                     }
+                    let span = rf.blocks[bi].insts.first().map_or(end_span, |i| i.2);
+                    let scrutinee = matches!(pterm, Term::Switch(sv, ..) if *sv == cv);
+                    deaths.push(CellDeath { at: None, cell: cv, layout, span, scrutinee });
                 }
             }
         }
@@ -7588,16 +8127,77 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
                     || live_j.contains(&cv)
                     || has_live_borrow_of(cv, live_j, &rf.borrow_owners)
                     || deaths.iter().any(|d| d.cell == cv)
+                    || held.iter().any(|h| h.0 == bi && h.2 == cv)
                 {
                     continue;
                 }
-                if let Some(layout) = reusable(rf, cv) {
-                    deaths.push(CellDeath { at: Some(ji), cell: cv, layout, span, scrutinee: false });
+                let Some(layout) = reusable(rf, cv) else {
+                    continue;
+                };
+                if pinned(rf, cv, live_j, &BTreeSet::new()) {
+                    held.push((bi, ji + 1, cv, layout));
+                    continue;
                 }
+                deaths.push(CellDeath { at: Some(ji), cell: cv, layout, span, scrutinee: false });
             }
         }
         deaths.sort_by_key(|d| d.scrutinee);
         block_deaths[bi] = deaths;
+    }
+
+    // A pinned copy is the only reference to its cell once its owner's cell
+    // is released, so it dies a second time there: at each death of its
+    // owner below its own last use (later in the block, or in a block
+    // reached from it through single-predecessor edges, where the copy is
+    // still defined and unused). Pass 3 keeps the copy alive up to a
+    // `DropReuse` placed there and drops it on the paths that leave early.
+    // These deaths are offered constructions after all others (`late`).
+    let below = |pb: usize, p_first: usize, qb: usize, q_first: usize| -> bool {
+        if pb == qb {
+            return q_first >= p_first;
+        }
+        let mut cur = qb;
+        for _ in 0..REUSE_REGION_BLOCKS {
+            let [up] = preds[cur].as_slice() else {
+                return false;
+            };
+            let up = up.index();
+            let through = match &rf.blocks[up].end {
+                Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => ok.0.index() == cur,
+                Some((Term::Jump(..) | Term::Branch(..) | Term::Switch(..), _)) => true,
+                _ => false,
+            };
+            if !through {
+                return false;
+            }
+            if up == pb {
+                return true;
+            }
+            cur = up;
+        }
+        false
+    };
+    let mut released: BTreeMap<V, Vec<(usize, Option<usize>, SpanId)>> = BTreeMap::new();
+    for (bi, deaths) in block_deaths.iter().enumerate() {
+        for d in deaths {
+            released.entry(d.cell).or_default().push((bi, d.at, d.span));
+        }
+    }
+    let mut late: Vec<Vec<CellDeath>> = (0..n_blocks).map(|_| Vec::new()).collect();
+    // Owners first: a copy of a pinned copy follows it to where that dies.
+    held.sort_by_key(|&(_, _, cv, _)| copy_depth(cv));
+    for (pb, p_first, cv, layout) in held {
+        let points = copy_of.get(&cv).and_then(|owner| released.get(owner)).cloned().unwrap_or_default();
+        for (qb, at, span) in points {
+            if !below(pb, p_first, qb, at.map_or(0, |ji| ji + 1))
+                || late[qb].iter().any(|d| d.cell == cv)
+                || block_deaths[qb].iter().any(|d| d.cell == cv)
+            {
+                continue;
+            }
+            late[qb].push(CellDeath { at, cell: cv, layout, span, scrutinee: false });
+            released.entry(cv).or_default().push((qb, at, span));
+        }
     }
 
     // Four-tier priority so known-heap cells (dereferenced in their block,
@@ -7696,43 +8296,37 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             if region.is_empty() {
                 continue;
             }
-            let above_or_same = |a: usize, b: usize| -> bool {
-                let mut cur = b;
-                loop {
-                    if cur == a {
-                        return true;
-                    }
-                    match parent.get(&cur) {
-                        Some(&up) => cur = up,
-                        None => return false,
-                    }
-                }
-            };
-
             for d in std::mem::take(&mut cross_deaths[bi]) {
                 let first = d.at.map_or(0, |ji| ji + 1);
-                let candidates = region.iter().flat_map(|&rb| sites[rb].iter().map(move |&kj| (rb, kj)));
-                let mut consumers: Vec<(usize, usize)> = Vec::new();
                 let mut tok: Option<V> = None;
-                for (kb, kj) in candidates {
-                    if taken.contains_key(&(kb, kj))
-                        || consumers.iter().any(|&(cb, _)| above_or_same(cb, kb) || above_or_same(kb, cb))
-                    {
+                // Region blocks at or below a block where this token is
+                // consumed. The region is in breadth-first order, so a
+                // block's parent is settled before the block is looked at.
+                let mut spent: BTreeSet<usize> = BTreeSet::new();
+                for &kb in &region {
+                    if parent.get(&kb).is_some_and(|up| spent.contains(up)) {
+                        spent.insert(kb);
                         continue;
                     }
-                    let RawOp::ConstructHeap { layout: dst, fields, .. } = &rf.blocks[kb].insts[kj].1 else {
-                        continue;
-                    };
-                    let dst = *dst;
-                    if fields.len() != layouts[dst.index()].fields.len()
-                        || !layouts_reuse_compatible(layouts, d.layout, dst)
-                        || fields.iter().any(|&(_, fv)| fv == d.cell)
-                    {
-                        continue;
+                    for &kj in &sites[kb] {
+                        if taken.contains_key(&(kb, kj)) {
+                            continue;
+                        }
+                        let RawOp::ConstructHeap { layout: dst, fields, .. } = &rf.blocks[kb].insts[kj].1 else {
+                            continue;
+                        };
+                        let dst = *dst;
+                        if fields.len() != layouts[dst.index()].fields.len()
+                            || !layouts_reuse_compatible(layouts, d.layout, dst)
+                            || fields.iter().any(|&(_, fv)| fv == d.cell)
+                        {
+                            continue;
+                        }
+                        let tv = *tok.get_or_insert_with(|| rf.fresh_val(Val::owned(Rep::Token(dst))));
+                        taken.insert((kb, kj), (tv, dst));
+                        spent.insert(kb);
+                        break;
                     }
-                    let tv = *tok.get_or_insert_with(|| rf.fresh_val(Val::owned(Rep::Token(dst))));
-                    taken.insert((kb, kj), (tv, dst));
-                    consumers.push((kb, kj));
                 }
                 if let Some(tv) = tok {
                     let Rep::Token(tl) = rf.vals[tv.index()].rep else { unreachable!() };
@@ -7744,6 +8338,8 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
 
     run_tier(true, &mut taken, &mut insertions, &mut block_deaths);
     run_tier(false, &mut taken, &mut insertions, &mut block_deaths);
+    run_tier(true, &mut taken, &mut insertions, &mut late);
+    run_tier(false, &mut taken, &mut insertions, &mut late);
 
     // Apply: constructions become `AllocReuse`, then the `DropReuse`s go in
     // (highest index first, so earlier indices stay valid).
@@ -7754,7 +8350,7 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
         }
     }
     for (bi, mut ins) in insertions.into_iter().enumerate() {
-        ins.sort_by_key(|(idx, ..)| *idx);
+        ins.sort_by_key(|&(idx, _, _, cell, _)| (idx, copy_depth(cell)));
         for (idx, tv, tl, cell, span) in ins.into_iter().rev() {
             rf.blocks[bi].insts.insert(idx, (vec![tv], RawOp::Lir(Op::DropReuse(tl, cell)), span));
         }
