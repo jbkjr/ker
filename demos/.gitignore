@@ -1,0 +1,20 @@
+# run_all.py stages every demo in a temporary directory and leaves this tree
+# untouched. These patterns cover the files the manual commands in README.md
+# create when a demo is run in place.
+target/
+__pycache__/
+*.ndjson
+
+# 02: built plugins, their generated pin, weights and the shared library
+02_metal_gpu_trainer/plugins/
+02_metal_gpu_trainer/ker.caps
+02_metal_gpu_trainer/weights*.txt
+02_metal_gpu_trainer/libinfer.*
+02_metal_gpu_trainer/infer.h
+02_metal_gpu_trainer/infer.py
+
+# 03: the report's output directory
+03_time_travel_replay/out/
+
+# 01: the binary from `ker build -o app_bin`
+01_supply_chain_defense/app/app_bin

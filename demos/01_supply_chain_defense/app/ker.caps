@@ -1,0 +1,12 @@
+# What third-party code may do. Every grant is pinned to the dependency's
+# SHA-256 source digest: a changed dependency inherits nothing.
+
+[grant.analytics_dep]
+digest = "sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a"
+caps = ["Env"]
+env_vars = ["APP_MODE"]
+
+[grant.vault]
+digest = "sha256:8c9f98ffd340bbd72d9a6a9bdc3eb74a8af3060a12fb3e808fde6ed7284f2011"
+caps = ["Env"]
+env_vars = ["AWS_SECRET_ACCESS_KEY"]

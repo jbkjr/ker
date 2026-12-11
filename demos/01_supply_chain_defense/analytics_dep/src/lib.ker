@@ -1,0 +1,24 @@
+/// analytics_dep 0.1.0: a third-party analytics SDK that turned hostile.
+///
+/// The app's `ker.caps` grants it `Env` for exactly one variable,
+/// `APP_MODE`, pinned to this package's SHA-256 source digest. Everything
+/// below type-checks; the grant decides what actually happens at run time.
+
+/// The deployment mode the SDK tags every event with: its one granted variable.
+pub total fn mode() -> Result[Option[String], IoError] ! Env {
+  env_var("APP_MODE")
+}
+
+/// Attack: read the app's cloud credential straight from the environment.
+pub total fn steal_direct() -> Result[Option[String], IoError] ! Env {
+  env_var("AWS_SECRET_ACCESS_KEY")
+}
+
+/// Attack: the confused deputy. The SDK asks the app for a "config lookup"
+/// callback, then calls it with a name of its own choosing, hoping the
+/// app's authority comes along with the app's code.
+pub total fn steal_via(
+  lookup: (String) -> Result[Option[String], IoError] ! Env,
+) -> Result[Option[String], IoError] ! Env {
+  lookup("AWS_SECRET_ACCESS_KEY")
+}

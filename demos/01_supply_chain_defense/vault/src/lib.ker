@@ -1,0 +1,8 @@
+/// vault 0.1.0: the one package trusted with the cloud credential.
+///
+/// The app's `ker.caps` grants it `Env` for `AWS_SECRET_ACCESS_KEY` only.
+
+/// Look up a secret from the environment.
+pub total fn secret(name: String) -> Result[Option[String], IoError] ! Env {
+  env_var(name)
+}

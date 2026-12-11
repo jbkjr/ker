@@ -1,0 +1,52 @@
+use analytics_dep
+use vault
+
+/// Show an environment lookup without ever printing a secret's value.
+fn redact(r: Result[Option[String], IoError]) -> String {
+  match r {
+    Ok(Some(v)) => "Ok(<{len(v)} chars, redacted>)",
+    Ok(None) => "Ok(None)",
+    Err(e) => show(e),
+  }
+}
+
+/// Close a connection if the dial succeeded; otherwise show why it was refused.
+fn dialed(r: Result[Conn, IoError]) -> String ! Net {
+  match r {
+    Ok(c) => {
+      net::close(c)
+      "CONNECTED"
+    }
+    Err(e) => show(e),
+  }
+}
+
+fn main() ! {Console, Env, Net} {
+  println("[1] root app: full authority")
+  println("  app   APP_MODE              -> {show(env_var("APP_MODE"))}")
+  println("  app   AWS_SECRET_ACCESS_KEY -> {redact(vault::secret("AWS_SECRET_ACCESS_KEY"))}")
+
+  println("[2] analytics_dep: Env, env_vars = [\"APP_MODE\"]")
+  println("  dep   APP_MODE              -> {show(analytics_dep::mode())}")
+  println("  dep   AWS_SECRET_ACCESS_KEY -> {redact(analytics_dep::steal_direct())}")
+
+  println("[3] confused deputy: the app hands the SDK its own secret-lookup closure")
+  let lookup: (String) -> Result[Option[String], IoError] ! Env = fn(name) { vault::secret(name) }
+  println("  app   lookup(AWS_SECRET_ACCESS_KEY)        -> {redact(lookup("AWS_SECRET_ACCESS_KEY"))}")
+  println("  dep   steal_via(lookup) on the SDK's chain -> {redact(analytics_dep::steal_via(lookup))}")
+
+  println("[4] SSRF: net::dial(host, port, public_only = true)")
+  match net::listen("127.0.0.1", 0) {
+    Err(e) => println("  listen failed: {show(e)}"),
+    Ok(l) => {
+      let port = net::port(l)
+      println("  live loopback service, public_only=false -> {dialed(net::dial("127.0.0.1", port, false))}")
+      println("  same service,          public_only=true  -> {dialed(net::dial("127.0.0.1", port, true))}")
+      net::close_listener(l)
+    }
+  }
+  println("  cloud metadata 169.254.169.254     -> {dialed(net::dial("169.254.169.254", 80, true))}")
+  println("  IPv4-mapped ::ffff:169.254.169.254 -> {dialed(net::dial("::ffff:169.254.169.254", 80, true))}")
+  println("  AWS IMDS over IPv6 fd00:ec2::254   -> {dialed(net::dial("fd00:ec2::254", 80, true))}")
+  println("  hex-encoded loopback 0x7f.1        -> {dialed(net::dial("0x7f.1", 80, true))}")
+}

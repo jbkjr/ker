@@ -1,0 +1,9 @@
+region,item,qty,cents
+east,widget,4,1250
+west,gizmo,2,4999
+east,gadget,1,15000
+north,widget,10,1250
+west,widget,3,1250
+north,sprocket,6,375
+east,gizmo,1,4999
+south,gadget,2,15000

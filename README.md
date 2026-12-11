@@ -124,6 +124,7 @@ New in v1.2:
 
 ## Documentation
 
+- **[Flagship demos (`demos/`)](demos/README.md)** — Three verified end-to-end runs: supply-chain and confused-deputy defense, a Metal GPU trainer served to Python over DLPack, and byte-identical time-travel replay (`python3 demos/run_all.py`).
 - **[Interactive Ker Course (`course/`)](course/README.md)** — 20 hands-on Rustlings-style `.ker` exercises across 6 units with tiered hints, a zero-dependency local checker (`python3 course/check.py`), and CI-verified canonical solutions.
 - **[TUTORIAL.md](TUTORIAL.md)** — Five-section walkthrough of everyday syntax, collections, local `var`, effects, contracts, `total fn`, and tests.
 - **[The Ker Book](docs/book/README.md)** — Conceptual guide, five end-to-end recipes, and migration chapters:

@@ -1,0 +1,207 @@
+// Train a 2 -> 256 -> 1 MLP to find a ring in 1,024 grid points, on a
+// pinned accelerator. train_metal.ker and train_reference.ker are the same
+// program except for the device name passed to `device::open`.
+//
+// Index sets (`Fin[n]`) type every axis, `ad::value_and_grad` differentiates
+// the loss at compile time, the whole SGD-with-momentum step is one
+// `@kernel` compiled to StableHLO, and `device::donate` (checked statically)
+// hands each step's buffers to the next.
+
+alias W1 = Tensor[F32, (Fin[2], Fin[256])]
+
+alias B1 = Tensor[F32, Fin[256]]
+
+alias W2 = Tensor[F32, (Fin[256], Fin[1])]
+
+alias B2 = Tensor[F32, Fin[1]]
+
+alias Points = Tensor[F32, (Fin[1024], Fin[2])]
+
+alias Scores = Tensor[F32, (Fin[1024], Fin[1])]
+
+/// Grid coordinate `k` of 32, mapped onto [-1, 1].
+total fn coord(k: Int) -> Float {
+  -1.0 + 2.0 * to_float(k) / 31.0
+}
+
+/// The 32 x 32 grid, one point per row.
+total fn points() -> Points {
+  let xs: Tensor[Float, (Fin[1024], Fin[2])] = [i, j => if ix::ordinal(j) == 0 {
+    coord(floor_div(ix::ordinal(i), 32))
+  } else {
+    coord(ix::ordinal(i) % 32)
+  }]
+  tensor::cast_f32(xs)
+}
+
+/// +1 on the ring 0.15 < x^2 + y^2 < 0.55, -1 elsewhere.
+total fn labels() -> Scores {
+  let ys: Tensor[Float, (Fin[1024], Fin[1])] = [i, j => {
+    let a = coord(floor_div(ix::ordinal(i), 32))
+    let b = coord(ix::ordinal(i) % 32)
+    let r2 = a * a + b * b
+    if r2 < 0.55 and r2 > 0.15 { 1.0 } else { -1.0 }
+  }]
+  tensor::cast_f32(ys)
+}
+
+/// The network: tanh(x W1 + b1) W2 + b2.
+@kernel
+total fn forward(w1: W1, b1: B1, w2: W2, b2: B2, x: Points) -> Scores {
+  let b1b: Tensor[F32, (Fin[1024], Fin[256])] = tensor::broadcast(b1)
+  let h = tensor::tanh(x @ w1 + b1b)
+  let b2b: Scores = tensor::broadcast(b2)
+  h @ w2 + b2b
+}
+
+/// Mean squared error against the labels.
+total fn loss(p: (W1, B1, W2, B2, Points, Scores)) -> F32 {
+  let (w1, b1, w2, b2, x, y) = p
+  let d = forward(w1, b1, w2, b2, x) - y
+  let inv: Scores = tensor::cast_f32(tensor::full(1.0 / 1024.0))
+  tensor::reduce_sum(d * d * inv)
+}
+
+/// One full training step on the device: loss, gradients (compile-time
+/// reverse-mode AD) and an SGD-with-momentum update, fused into one kernel.
+@kernel
+total fn train_step(
+  w1: W1,
+  b1: B1,
+  w2: W2,
+  b2: B2,
+  v1: W1,
+  vb1: B1,
+  v2: W2,
+  vb2: B2,
+  x: Points,
+  y: Scores,
+) -> (W1, B1, W2, B2, W1, B1, W2, B2, F32) {
+  let (lv, (g1, gb1, g2, gb2, _gx, _gy)) = ad::value_and_grad(loss)((w1, b1, w2, b2, x, y))
+  let m1: W1 = tensor::cast_f32(tensor::full(0.9))
+  let mb1: B1 = tensor::cast_f32(tensor::full(0.9))
+  let m2: W2 = tensor::cast_f32(tensor::full(0.9))
+  let mb2: B2 = tensor::cast_f32(tensor::full(0.9))
+  let lr1: W1 = tensor::cast_f32(tensor::full(3.0))
+  let lrb1: B1 = tensor::cast_f32(tensor::full(3.0))
+  let lr2: W2 = tensor::cast_f32(tensor::full(0.006))
+  let lrb2: B2 = tensor::cast_f32(tensor::full(0.006))
+  let n1 = m1 * v1 + lr1 * g1
+  let nb1 = mb1 * vb1 + lrb1 * gb1
+  let n2 = m2 * v2 + lr2 * g2
+  let nb2 = mb2 * vb2 + lrb2 * gb2
+  (w1 - n1, b1 - nb1, w2 - n2, b2 - nb2, n1, nb1, n2, nb2, lv)
+}
+
+/// `n` deterministic pseudo-random values in [-amp, amp].
+fn init(seed: Int, n: Int, amp: Float) -> Array[Float] {
+  var s = seed
+  var out = []
+  for _ in range(0, n) {
+    s = (s * 1103515245 + 12345) % 2147483648
+    out = out.push(amp * (2.0 * to_float(s) / 2147483648.0 - 1.0))
+  }
+  out
+}
+
+fn signed(v: Float) -> String {
+  if v >= 0.0 { "+{v:.2f}" } else { "{v:.2f}" }
+}
+
+/// One tensor as a line of text, exact (each F32 printed through F64).
+fn line(name: String, xs: Array[Float]) -> String {
+  "{name} {len(xs)} {str::join(xs.map(fn(v) { show(v) }), " ")}\n"
+}
+
+fn host(t: Tensor[F32, s]) -> Array[Float] {
+  tensor::to_array(tensor::cast_f64(t))
+}
+
+fn report(pred: Array[Float]) ! Console {
+  let truth = host(labels())
+  var correct = 0
+  for k in range(0, 1024) {
+    if (pred[k] > 0.0) == (truth[k] > 0.0) {
+      correct += 1
+    }
+  }
+  println("accuracy {correct}/1024 ({to_float(correct) * 100.0 / 1024.0:.1f}%)")
+  for k in [16 * 32 + 16, 16 * 32 + 8, 16 * 32 + 26, 0] {
+    let x0 = coord(floor_div(k, 32))
+    let x1 = coord(k % 32)
+    println("sample   x=({signed(x0)}, {signed(x1)})  target {signed(truth[k])}  predicted {signed(pred[k])}")
+  }
+  println("target                             prediction")
+  for r in range(0, 16) {
+    var row = ""
+    for c in range(0, 32) {
+      row = row ++ (if truth[64 * r + c] > 0.0 { "#" } else { "." })
+    }
+    row = row ++ "   "
+    for c in range(0, 32) {
+      row = row ++ (if pred[64 * r + c] > 0.0 { "#" } else { "." })
+    }
+    println(row)
+  }
+}
+
+fn train() ! {Console, Clock, WriteFS, DeviceOpen, Throw[DeviceError]} {
+  let w1h: Tensor[Float, (Fin[2], Fin[256])] = tensor::from_array(init(1, 512, 3.0))
+  let b1h: Tensor[Float, Fin[256]] = tensor::from_array(init(2, 256, 2.0))
+  let w2h: Tensor[Float, (Fin[256], Fin[1])] = tensor::from_array(init(3, 256, 0.05))
+  let b2h: Tensor[Float, Fin[1]] = tensor::zeros()
+  let z1: W1 = tensor::zeros()
+  let zb1: B1 = tensor::zeros()
+  let z2: W2 = tensor::zeros()
+  let zb2: B2 = tensor::zeros()
+
+  with dev <- device::open("reference")
+  println("device   {device::info(dev)}")
+  println("model    2 -> 256 (tanh) -> 1, F32, 1024 points, SGD + momentum 0.9, 500 steps")
+  let step = device::compile(dev, train_step)
+  let fwd = device::compile(dev, forward)
+  var w1 = device::to_device(dev, tensor::cast_f32(w1h))
+  var b1 = device::to_device(dev, tensor::cast_f32(b1h))
+  var w2 = device::to_device(dev, tensor::cast_f32(w2h))
+  var b2 = device::to_device(dev, tensor::cast_f32(b2h))
+  var v1 = device::to_device(dev, z1)
+  var vb1 = device::to_device(dev, zb1)
+  var v2 = device::to_device(dev, z2)
+  var vb2 = device::to_device(dev, zb2)
+  let x = device::to_device(dev, points())
+  let y = device::to_device(dev, labels())
+  device::sync(dev)
+
+  let t0 = now_ms()
+  for i in range(0, 500) {
+    let (n1, nb1, n2, nb2, u1, ub1, u2, ub2, lv) = step(device::donate(w1), device::donate(b1), device::donate(w2), device::donate(b2), device::donate(v1), device::donate(vb1), device::donate(v2), device::donate(vb2), x, y)
+    w1 = n1
+    b1 = nb1
+    w2 = n2
+    b2 = nb2
+    v1 = u1
+    vb1 = ub1
+    v2 = u2
+    vb2 = ub2
+    if i % 50 == 0 or i == 499 {
+      let l = tensor::reduce_sum(tensor::cast_f64(device::to_host(dev, lv)))
+      println("step {i:>3}  loss {l:.6f}")
+    }
+  }
+  device::sync(dev)
+  let t1 = now_ms()
+  println("trained  500 steps in {t1 - t0} ms")
+
+  report(host(device::to_host(dev, fwd(w1, b1, w2, b2, x))))
+  let text = line("w1", host(device::to_host(dev, w1))) ++ line("b1", host(device::to_host(dev, b1))) ++ line("w2", host(device::to_host(dev, w2))) ++ line("b2", host(device::to_host(dev, b2)))
+  match write_file("weights.txt", text) {
+    Ok(_) => println("saved    weights.txt ({str::len(text)} bytes)"),
+    Err(e) => println("saving weights failed: {show(e)}"),
+  }
+}
+
+fn main() ! {Console, Clock, WriteFS, DeviceOpen} {
+  handle { train() } {
+    throw(e) => println("device error: {show(e)}"),
+  }
+}

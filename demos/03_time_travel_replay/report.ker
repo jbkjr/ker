@@ -1,0 +1,114 @@
+// report.ker: summarise data/orders.csv into out/summary.txt.
+//
+// Every host effect is in `main`'s signature: Args, Env, Clock, a ReadDir
+// confined to `data/`, a WriteDir confined to `out/`, and Console. That is
+// exactly what `ker run --record` captures and `ker run --replay` answers.
+
+use std::cli
+use std::cli::{Parsed, Help, Failed}
+use std::csv
+use std::time
+
+struct Order { region: String, qty: Int, cents: Int }
+
+struct Totals { region: String, orders: Int, units: Int, cents: Int }
+
+fn spec() -> cli::CliSpec {
+  var s = cli::spec("report", "Summarise data/orders.csv into out/summary.txt.")
+  s = cli::with_arg(s, cli::option("env", "e", "Deployment environment.", Some("dev")))
+  s = cli::with_arg(s, cli::option("tag", "t", "Release tag.", Some("untagged")))
+  s
+}
+
+fn opt(m: cli::Matches, name: String) -> String {
+  match cli::value(m, name) {
+    Some(v) => v,
+    None => "",
+  }
+}
+
+fn money(cents: Int) -> String {
+  "${floor_div(cents, 100)}.{cents % 100:02d}"
+}
+
+fn parse_orders(text: String) -> Array[Order] ! Throw[Error] {
+  let rows = match csv::parse(text) {
+    Ok(rows) => rows,
+    Err(e) => throw(error::new("orders.csv line {e.line}: {e.message}")),
+  }
+  var out = []
+  for i in range(1, len(rows)) {
+    let row = rows[i]
+    if len(row) != 4 {
+      throw(error::new("orders.csv row {i}: expected region,item,qty,cents"))
+    }
+    let qty = str::parse_int(row[2])?
+    let cents = str::parse_int(row[3])?
+    out = out.push(Order { region: row[0], qty, cents: qty * cents })
+  }
+  out
+}
+
+/// Per-region totals, regions in order of first appearance.
+fn by_region(orders: Array[Order]) -> Array[Totals] {
+  var regions = []
+  for o in orders {
+    if not any(regions, fn(r) { r == o.region }) {
+      regions = regions.push(o.region)
+    }
+  }
+  regions.map(fn(r) {
+    var t = Totals { region: r, orders: 0, units: 0, cents: 0 }
+    for o in orders {
+      if o.region == r {
+        t = Totals { region: r, orders: t.orders + 1, units: t.units + o.qty, cents: t.cents + o.cents }
+      }
+    }
+    t
+  })
+}
+
+/// Read the input through a handle that can only name paths under `data/`.
+fn read_input() -> String ! {ReadFS, Throw[IoError]} {
+  with data <- fs::open_read_dir("data")
+  data.read_at("orders.csv")?
+}
+
+/// Write the summary through a handle that can only name paths under `out/`.
+fn write_summary(text: String) ! {WriteFS, Throw[IoError]} {
+  with out <- fs::open_write_dir("out")
+  out.write_at("summary.txt", text)?
+}
+
+fn run() -> String ! {Args, Env, Clock, ReadFS, WriteFS, Throw[Error]} {
+  let m = match cli::parse_args(spec()) {
+    Parsed(m) => m,
+    Help(text) => return text,
+    Failed(code, msg) => throw(error::new("{code}: {msg}")),
+  }
+  let author = match env_var("REPORT_AUTHOR") {
+    Ok(Some(a)) => a,
+    _ => "(unset)",
+  }
+  let generated = time::format_iso8601(time::now())
+  let orders = parse_orders(read_input())
+  var lines = ["order report {opt(m, "tag")} ({opt(m, "env")})", "generated  {generated}", "args       {show(args())}", "author     {author}", "input      data/orders.csv ({len(orders)} orders)", "  region   orders  units     revenue"]
+  var units = 0
+  var cents = 0
+  for t in by_region(orders) {
+    lines = lines.push("  {t.region:<8} {t.orders:>6} {t.units:>6}  {money(t.cents):>10}")
+    units += t.units
+    cents += t.cents
+  }
+  lines = lines.push("total      {len(orders)} orders, {units} units, {money(cents)}")
+  let summary = str::join(lines, "\n") ++ "\n"
+  write_summary(summary)
+  summary ++ "wrote      out/summary.txt ({str::len(summary)} bytes)\n"
+}
+
+fn main() ! {Console, Args, Env, Clock, ReadFS, WriteFS} {
+  match attempt(fn() { run() }) {
+    Ok(text) => print(text),
+    Err(e) => println("error: {e.message()}"),
+  }
+}

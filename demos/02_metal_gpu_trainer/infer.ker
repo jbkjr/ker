@@ -1,0 +1,30 @@
+// infer.ker: the trained ring classifier's forward pass as a C/Python library.
+//
+//   ker build --shared -o libinfer.dylib --emit-header infer.h --emit-python infer.py infer.ker
+//
+// `forward` is exported twice: as a host function (`ctx.forward` in Python,
+// CPU) and, because it is a `@kernel`, as a device kernel
+// (`dev.kernel_forward`) that runs on any device the root ker.caps pins.
+// Tensors cross the boundary as DLPack v1.0, copied unless a read-only view
+// is asked for.
+
+pub alias W1 = Tensor[F32, (Fin[2], Fin[256])]
+
+pub alias B1 = Tensor[F32, Fin[256]]
+
+pub alias W2 = Tensor[F32, (Fin[256], Fin[1])]
+
+pub alias B2 = Tensor[F32, Fin[1]]
+
+pub alias Points = Tensor[F32, (Fin[1024], Fin[2])]
+
+pub alias Scores = Tensor[F32, (Fin[1024], Fin[1])]
+
+/// The network: tanh(x W1 + b1) W2 + b2 (the same kernel the trainer used).
+@kernel
+pub total fn forward(w1: W1, b1: B1, w2: W2, b2: B2, x: Points) -> Scores {
+  let b1b: Tensor[F32, (Fin[1024], Fin[256])] = tensor::broadcast(b1)
+  let h = tensor::tanh(x @ w1 + b1b)
+  let b2b: Scores = tensor::broadcast(b2)
+  h @ w2 + b2b
+}

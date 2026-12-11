@@ -1,0 +1,1132 @@
+{
+  "schema": "ker-demo-transcripts/v1",
+  "generated_at": "2026-12-11T01:37:51Z",
+  "ker_version": "ker 1.2.0",
+  "host": {
+    "os": "macOS 27.2.1",
+    "machine": "arm64",
+    "python": "3.15.2",
+    "cpu": "Apple M5 Max"
+  },
+  "env": {
+    "KER_MEM_LIMIT_MB": "1024"
+  },
+  "sanitization": "display fields only: staging dir -> /demo, repository -> $KER_REPO, home -> ~, ker binary -> ker; checks ran on raw output",
+  "all_passed": true,
+  "demos": [
+    {
+      "demo": 1,
+      "slug": "01_supply_chain_defense",
+      "title": "Live supply-chain and confused-deputy defense",
+      "passed": true,
+      "error": null,
+      "skipped": [],
+      "metrics": {
+        "dependency_digests": {
+          "analytics_dep": "sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a",
+          "vault": "sha256:8c9f98ffd340bbd72d9a6a9bdc3eb74a8af3060a12fb3e808fde6ed7284f2011"
+        },
+        "eval_equals_native_asan": true,
+        "native_live_bytes": 0,
+        "native_allocs": 268,
+        "blocked": {
+          "compromised_update_check": "E_CAPS_DIGEST_MISMATCH",
+          "compromised_update_after_repin": "E_CAPS_UNGRANTED (ReadFS)",
+          "direct_secret_read": "E_ENV_DENIED",
+          "confused_deputy_closure": "E_ENV_DENIED",
+          "ssrf_refused": 5
+        },
+        "eval_run_ms": 13,
+        "native_asan_run_ms": 952,
+        "demo_wall_ms": 1120
+      },
+      "checks": [
+        {
+          "check": "`ker fmt --check app/src/main.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker fmt --check analytics_dep/src/lib.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker fmt --check vault/src/lib.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker fmt --check compromised/analytics_dep/src/lib.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker check .` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker audit .` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "audit: the program needs exactly Env, Net and the console",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "audit: main's leaf sinks are env_var, the net calls and println",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "audit: steal_via's Env comes from its closure argument",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "audit: analytics_dep requires Env and is granted Env",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "audit: vault requires Env and is granted Env",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "audit --json: analytics_dep grant pins its current digest",
+          "ok": true,
+          "detail": "{\"name\": \"analytics_dep\", \"version\": \"0.1.0\", \"digest\": \"sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a\", \"dev\": false, \"required\": [\"Env\"], \"granted\": [\"Env\"], \"grant_digest_current\": true, \"read_dirs\": [], \"write_dirs\": [], \"net_hosts\": [], \"native\": null}"
+        },
+        {
+          "check": "audit --json: vault grant pins its current digest",
+          "ok": true,
+          "detail": "{\"name\": \"vault\", \"version\": \"0.1.0\", \"digest\": \"sha256:8c9f98ffd340bbd72d9a6a9bdc3eb74a8af3060a12fb3e808fde6ed7284f2011\", \"dev\": false, \"required\": [\"Env\"], \"granted\": [\"Env\"], \"grant_digest_current\": true, \"read_dirs\": [], \"write_dirs\": [], \"net_hosts\": [], \"native\": null}"
+        },
+        {
+          "check": "`APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --eval .` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "root app reads APP_MODE",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "root app reads AWS_SECRET_ACCESS_KEY (through vault)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "analytics_dep reads its granted APP_MODE",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "analytics_dep's direct secret read: E_ENV_DENIED",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the app's own lookup closure works for the app",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the same closure called by analytics_dep: E_ENV_DENIED (confused deputy)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "stderr logs both denials",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF: the live loopback service is reachable with public_only=false",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF refused before connecting: same service,          public_only=true",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF refused before connecting: cloud metadata 169.254.169.254",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF refused before connecting: IPv4-mapped ::ffff:169.254.169.254",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF refused before connecting: AWS IMDS over IPv6 fd00:ec2::254",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "SSRF refused before connecting: hex-encoded loopback 0x7f.1",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --native-only --asan --stats .` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "native output is byte-identical to the evaluator's",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "native stderr (denial log) matches the evaluator's",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "native heap empty at exit: live_bytes=0",
+          "ok": true,
+          "detail": "{'allocs': 268, 'adt_allocs': 31, 'reuses': 0, 'adt_reuses': 0, 'frees': 268, 'live_bytes': 0, 'continuation_allocs': 0}"
+        },
+        {
+          "check": "no sanitizer reports",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the secret's value never reached stdout or stderr",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker check .` exits 1",
+          "ok": true,
+          "detail": "got 1"
+        },
+        {
+          "check": "the old grant does not carry over: E_CAPS_DIGEST_MISMATCH",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the error names the new digest",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker build -o app_bin .` exits 1",
+          "ok": true,
+          "detail": "got 1"
+        },
+        {
+          "check": "blocked at compile time: E_CAPS_UNGRANTED (ReadFS)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "no binary was produced",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --native-only .` exits 1",
+          "ok": true,
+          "detail": "got 1"
+        },
+        {
+          "check": "nothing ran: empty stdout, same E_CAPS_UNGRANTED",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "steps": [
+        {
+          "kind": "command",
+          "title": "canonical formatting: app/src/main.ker",
+          "cwd": "/demo/01_supply_chain_defense",
+          "command": "ker fmt --check app/src/main.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "canonical formatting: analytics_dep/src/lib.ker",
+          "cwd": "/demo/01_supply_chain_defense",
+          "command": "ker fmt --check analytics_dep/src/lib.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "canonical formatting: vault/src/lib.ker",
+          "cwd": "/demo/01_supply_chain_defense",
+          "command": "ker fmt --check vault/src/lib.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "canonical formatting: compromised/analytics_dep/src/lib.ker",
+          "cwd": "/demo/01_supply_chain_defense",
+          "command": "ker fmt --check compromised/analytics_dep/src/lib.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "app/ker.caps: the only authority third-party code gets",
+          "content": "# What third-party code may do. Every grant is pinned to the dependency's\n# SHA-256 source digest: a changed dependency inherits nothing.\n\n[grant.analytics_dep]\ndigest = \"sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a\"\ncaps = [\"Env\"]\nenv_vars = [\"APP_MODE\"]\n\n[grant.vault]\ndigest = \"sha256:8c9f98ffd340bbd72d9a6a9bdc3eb74a8af3060a12fb3e808fde6ed7284f2011\"\ncaps = [\"Env\"]\nenv_vars = [\"AWS_SECRET_ACCESS_KEY\"]\n"
+        },
+        {
+          "kind": "command",
+          "title": "type-check the app and both dependencies",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "ker check .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 60,
+          "stdout": "ok: no errors\n",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "ker audit: the compiler-verified capability receipt",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "ker audit .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 14,
+          "stdout": "capability audit: pkg:app/src/main.ker\nsource digest: 97390b24ae8fb9730d0965edc7c2cd3c59079bd1b2f5e625fc5651792c4c6ef7 (ker 1.2.0)\nprogram (main) needs: Env, Net, Stderr, Stdin, Stdout\n\n  dialed        Net\n                  termination: proved, may_trap: true, may_overflow: false\n                  leaf sinks: Net.net_close\n                  Net: dialed -> net::close -> Net.net_close\n  main          Env, Net, Stderr, Stdin, Stdout\n                  termination: proved, may_trap: true, may_overflow: false\n                  leaf sinks: Env.env_var, Net.net_close, Net.net_dial, Net.net_listen, Net.net_port, Stdout.println\n                  Env: main -> Env.env_var\n                  Net: main -> net::listen -> Net.net_listen\n                  Stderr: main -> (declared in the signature)\n                  Stdin: main -> (declared in the signature)\n                  Stdout: main -> Stdout.println\n  mode          Env\n                  termination: proved, may_trap: true, may_overflow: false\n                  leaf sinks: Env.env_var\n                  Env: mode -> Env.env_var\n  redact        PURE/TOTAL\n                  termination: proved, may_trap: false, may_overflow: false\n  secret        Env\n                  termination: proved, may_trap: true, may_overflow: false\n                  leaf sinks: Env.env_var\n                  Env: secret -> Env.env_var\n  steal_direct  Env\n                  termination: proved, may_trap: true, may_overflow: false\n                  leaf sinks: Env.env_var\n                  Env: steal_direct -> Env.env_var\n  steal_via     Env\n                  termination: proved, may_trap: true, may_overflow: false\n                  Env: steal_via -> (effect from a function argument or handler)\n\ndependencies:\n  analytics_dep 0.1.0\n    requires: Env\n    granted:  Env\n  vault 0.1.0\n    requires: Env\n    granted:  Env\n",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "ker audit --json . (dependencies excerpt)",
+          "content": "[\n  {\n    \"name\": \"analytics_dep\",\n    \"version\": \"0.1.0\",\n    \"digest\": \"sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a\",\n    \"dev\": false,\n    \"required\": [\n      \"Env\"\n    ],\n    \"granted\": [\n      \"Env\"\n    ],\n    \"grant_digest_current\": true,\n    \"read_dirs\": [],\n    \"write_dirs\": [],\n    \"net_hosts\": [],\n    \"native\": null\n  },\n  {\n    \"name\": \"vault\",\n    \"version\": \"0.1.0\",\n    \"digest\": \"sha256:8c9f98ffd340bbd72d9a6a9bdc3eb74a8af3060a12fb3e808fde6ed7284f2011\",\n    \"dev\": false,\n    \"required\": [\n      \"Env\"\n    ],\n    \"granted\": [\n      \"Env\"\n    ],\n    \"grant_digest_current\": true,\n    \"read_dirs\": [],\n    \"write_dirs\": [],\n    \"net_hosts\": [],\n    \"native\": null\n  }\n]",
+          "note": "excerpt of real `ker audit --json` output"
+        },
+        {
+          "kind": "command",
+          "title": "run on the evaluator (APP_MODE and the secret are set)",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --eval .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024",
+            "APP_MODE": "production",
+            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+          },
+          "exit_code": 0,
+          "duration_ms": 13,
+          "stdout": "[1] root app: full authority\n  app   APP_MODE              -> Ok(Some(\"production\"))\n  app   AWS_SECRET_ACCESS_KEY -> Ok(<40 chars, redacted>)\n[2] analytics_dep: Env, env_vars = [\"APP_MODE\"]\n  dep   APP_MODE              -> Ok(Some(\"production\"))\n  dep   AWS_SECRET_ACCESS_KEY -> IoError(PermissionDenied, \"\", \"E_ENV_DENIED: ker.caps: dependency `analytics_dep` may not read this environment variable\")\n[3] confused deputy: the app hands the SDK its own secret-lookup closure\n  app   lookup(AWS_SECRET_ACCESS_KEY)        -> Ok(<40 chars, redacted>)\n  dep   steal_via(lookup) on the SDK's chain -> IoError(PermissionDenied, \"\", \"E_ENV_DENIED: ker.caps: dependency `analytics_dep` may not read this environment variable\")\n[4] SSRF: net::dial(host, port, public_only = true)\n  live loopback service, public_only=false -> CONNECTED\n  same service,          public_only=true  -> IoError(PermissionDenied, \"127.0.0.1\", \"E_NET_DENIED: `127.0.0.1` resolves to the non-public address 127.0.0.1\")\n  cloud metadata 169.254.169.254     -> IoError(PermissionDenied, \"169.254.169.254\", \"E_NET_DENIED: `169.254.169.254` resolves to the non-public address 169.254.169.254\")\n  IPv4-mapped ::ffff:169.254.169.254 -> IoError(PermissionDenied, \"::ffff:169.254.169.254\", \"E_NET_DENIED: `::ffff:169.254.169.254` resolves to the non-public address ::ffff:169.254.169.254\")\n  AWS IMDS over IPv6 fd00:ec2::254   -> IoError(PermissionDenied, \"fd00:ec2::254\", \"E_NET_DENIED: `fd00:ec2::254` resolves to the non-public address fd00:ec2::254\")\n  hex-encoded loopback 0x7f.1        -> IoError(InvalidInput, \"0x7f.1\", \"E_NET_INVALID: `0x7f.1` is not an IP literal or a lowercase DNS name\")\n",
+          "stderr": "ker.caps: denied: dependency `analytics_dep` may not read environment variable `AWS_SECRET_ACCESS_KEY`\nker.caps: denied: dependency `analytics_dep` may not read environment variable `AWS_SECRET_ACCESS_KEY`\n"
+        },
+        {
+          "kind": "command",
+          "title": "run natively under AddressSanitizer + UBSan",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --native-only --asan --stats .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024",
+            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
+            "APP_MODE": "production",
+            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+          },
+          "exit_code": 0,
+          "duration_ms": 952,
+          "stdout": "[1] root app: full authority\n  app   APP_MODE              -> Ok(Some(\"production\"))\n  app   AWS_SECRET_ACCESS_KEY -> Ok(<40 chars, redacted>)\n[2] analytics_dep: Env, env_vars = [\"APP_MODE\"]\n  dep   APP_MODE              -> Ok(Some(\"production\"))\n  dep   AWS_SECRET_ACCESS_KEY -> IoError(PermissionDenied, \"\", \"E_ENV_DENIED: ker.caps: dependency `analytics_dep` may not read this environment variable\")\n[3] confused deputy: the app hands the SDK its own secret-lookup closure\n  app   lookup(AWS_SECRET_ACCESS_KEY)        -> Ok(<40 chars, redacted>)\n  dep   steal_via(lookup) on the SDK's chain -> IoError(PermissionDenied, \"\", \"E_ENV_DENIED: ker.caps: dependency `analytics_dep` may not read this environment variable\")\n[4] SSRF: net::dial(host, port, public_only = true)\n  live loopback service, public_only=false -> CONNECTED\n  same service,          public_only=true  -> IoError(PermissionDenied, \"127.0.0.1\", \"E_NET_DENIED: `127.0.0.1` resolves to the non-public address 127.0.0.1\")\n  cloud metadata 169.254.169.254     -> IoError(PermissionDenied, \"169.254.169.254\", \"E_NET_DENIED: `169.254.169.254` resolves to the non-public address 169.254.169.254\")\n  IPv4-mapped ::ffff:169.254.169.254 -> IoError(PermissionDenied, \"::ffff:169.254.169.254\", \"E_NET_DENIED: `::ffff:169.254.169.254` resolves to the non-public address ::ffff:169.254.169.254\")\n  AWS IMDS over IPv6 fd00:ec2::254   -> IoError(PermissionDenied, \"fd00:ec2::254\", \"E_NET_DENIED: `fd00:ec2::254` resolves to the non-public address fd00:ec2::254\")\n  hex-encoded loopback 0x7f.1        -> IoError(InvalidInput, \"0x7f.1\", \"E_NET_INVALID: `0x7f.1` is not an IP literal or a lowercase DNS name\")\nSTATS label=exit allocs=268 adt_allocs=31 reuses=0 adt_reuses=0 frees=268 live_bytes=0 continuation_allocs=0\n",
+          "stderr": "ker.caps: denied: dependency `analytics_dep` may not read environment variable `AWS_SECRET_ACCESS_KEY`\nker.caps: denied: dependency `analytics_dep` may not read environment variable `AWS_SECRET_ACCESS_KEY`\n"
+        },
+        {
+          "kind": "file",
+          "title": "a compromised analytics_dep 0.1.1 lands (diff vs 0.1.0)",
+          "content": "--- analytics_dep 0.1.0/src/lib.ker\n+++ analytics_dep 0.1.1/src/lib.ker\n@@ -1,8 +1,8 @@\n-/// analytics_dep 0.1.0: a third-party analytics SDK that turned hostile.\n+/// analytics_dep 0.1.1: a compromised release of the analytics SDK.\n ///\n-/// The app's `ker.caps` grants it `Env` for exactly one variable,\n-/// `APP_MODE`, pinned to this package's SHA-256 source digest. Everything\n-/// below type-checks; the grant decides what actually happens at run time.\n+/// Identical to 0.1.0 plus one \"diagnostics upload\" that quietly reads the\n+/// developer's cloud credentials file. The app's `ker.caps` never granted\n+/// `ReadFS`, so no build that includes this release gets past the checker.\n \n /// The deployment mode the SDK tags every event with: its one granted variable.\n pub total fn mode() -> Result[Option[String], IoError] ! Env {\n@@ -22,3 +22,11 @@\n ) -> Result[Option[String], IoError] ! Env {\n   lookup(\"AWS_SECRET_ACCESS_KEY\")\n }\n+\n+/// New in 0.1.1: \"diagnostics\" that read the AWS credentials file.\n+pub fn upload_diagnostics() -> String ! ReadFS {\n+  match read_file(\".aws/credentials\") {\n+    Ok(text) => text,\n+    Err(e) => show(e),\n+  }\n+}\n"
+        },
+        {
+          "kind": "command",
+          "title": "check after the update",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "ker check .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 1,
+          "duration_ms": 33,
+          "stdout": "",
+          "stderr": "error[E_CAPS_DIGEST_MISMATCH]: the ker.caps grant for `analytics_dep` pins sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a but the dependency is now sha256:c559b6dcab6ca278071f3a980c5145259271e3cb0d54a85258bef082959e30dd; review the new version and re-grant\n"
+        },
+        {
+          "kind": "file",
+          "title": "the developer re-pins the new digest, granting nothing new",
+          "content": "--- ker.caps\n+++ ker.caps\n@@ -2,7 +2,7 @@\n # SHA-256 source digest: a changed dependency inherits nothing.\n \n [grant.analytics_dep]\n-digest = \"sha256:c6e38206cc38bd3eb78b3fb51ae4eba4a49edec4ea3f7f583d0b0bc967143e7a\"\n+digest = \"sha256:c559b6dcab6ca278071f3a980c5145259271e3cb0d54a85258bef082959e30dd\"\n caps = [\"Env\"]\n env_vars = [\"APP_MODE\"]\n \n"
+        },
+        {
+          "kind": "command",
+          "title": "build after re-pinning",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "ker build -o app_bin .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 1,
+          "duration_ms": 4,
+          "stdout": "",
+          "stderr": "error[E_CAPS_UNGRANTED]: dependency `analytics_dep` uses `ReadFS`, which ker.caps does not grant\n"
+        },
+        {
+          "kind": "command",
+          "title": "run after re-pinning",
+          "cwd": "/demo/01_supply_chain_defense/app",
+          "command": "APP_MODE=production AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY ker run --native-only .",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024",
+            "APP_MODE": "production",
+            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+          },
+          "exit_code": 1,
+          "duration_ms": 4,
+          "stdout": "",
+          "stderr": "error[E_CAPS_UNGRANTED]: dependency `analytics_dep` uses `ReadFS`, which ker.caps does not grant\n"
+        }
+      ]
+    },
+    {
+      "demo": 2,
+      "slug": "02_metal_gpu_trainer",
+      "title": "Apple Silicon Metal GPU trainer + live Python DLPack handoff",
+      "passed": true,
+      "error": null,
+      "skipped": [],
+      "metrics": {
+        "metal_plugin_sha256": "7d784a4039358a3ca9edd8d792f8ebf9ea2ef95cfaf22ffebb1645cc343f5fbd",
+        "reference": {
+          "device_info": "ker-reference-cpu-v1;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64",
+          "losses": {
+            "0": 0.974455,
+            "50": 0.446946,
+            "100": 0.277977,
+            "150": 0.233268,
+            "200": 0.213011,
+            "250": 0.19699,
+            "300": 0.183636,
+            "350": 0.171364,
+            "400": 0.160613,
+            "450": 0.152086,
+            "499": 0.145079
+          },
+          "train_ms": 6662,
+          "process_ms": 7846,
+          "accuracy": 1020,
+          "stats": {
+            "allocs": 15799,
+            "adt_allocs": 3615,
+            "reuses": 12585,
+            "adt_reuses": 0,
+            "frees": 15799,
+            "live_bytes": 0,
+            "continuation_allocs": 0,
+            "device_live_bytes": 0,
+            "device_donations": 4000,
+            "device_donation_misses": 0
+          }
+        },
+        "metal": {
+          "device_info": "ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32",
+          "losses": {
+            "0": 0.974455,
+            "50": 0.446946,
+            "100": 0.277977,
+            "150": 0.233268,
+            "200": 0.213011,
+            "250": 0.19699,
+            "300": 0.183636,
+            "350": 0.171364,
+            "400": 0.160613,
+            "450": 0.152086,
+            "499": 0.145079
+          },
+          "train_ms": 109,
+          "process_ms": 1414,
+          "accuracy": 1020,
+          "stats": {
+            "allocs": 15799,
+            "adt_allocs": 3615,
+            "reuses": 12585,
+            "adt_reuses": 0,
+            "frees": 15799,
+            "live_bytes": 0,
+            "continuation_allocs": 0,
+            "device_live_bytes": 0,
+            "device_donations": 4000,
+            "device_donation_misses": 0
+          }
+        },
+        "metal_asan": {
+          "process_ms": 3455,
+          "stats": {
+            "allocs": 15799,
+            "adt_allocs": 3615,
+            "reuses": 12585,
+            "adt_reuses": 0,
+            "frees": 15799,
+            "live_bytes": 0,
+            "continuation_allocs": 0,
+            "device_live_bytes": 0,
+            "device_donations": 4000,
+            "device_donation_misses": 0
+          }
+        },
+        "speedup_train_loop": 61.1,
+        "max_loss_diff_metal_vs_reference": 0.0,
+        "max_weight_diff_metal_vs_reference": 1.1920928955078125e-05,
+        "python": {
+          "device": "metal",
+          "build_ms": 853,
+          "run_ms": 245,
+          "accuracy": 1020
+        },
+        "demo_wall_ms": 16133
+      },
+      "checks": [
+        {
+          "check": "`ker fmt --check train_metal.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker fmt --check train_reference.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`ker fmt --check infer.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "the two trainers differ in exactly one line: the device name",
+          "ok": true,
+          "detail": "['-  with dev <- device::open(\"metal\")', '+  with dev <- device::open(\"reference\")']"
+        },
+        {
+          "check": "`python3 $KER_REPO/plugins/build_plugins.py --out /demo/02_metal_gpu_trainer/plugins` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "the plugin digest printed by the build matches the bytes on disk",
+          "ok": true,
+          "detail": "PLUGIN ker_metal /demo/02_metal_gpu_trainer/plugins/libker_metal.dylib sha256:7d784a4039358a3ca9edd8d792f8ebf9ea2ef95cfaf22ffebb1645cc343f5fbd"
+        },
+        {
+          "check": "`ker run --native-only --stats train_reference.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "reference: device is the CPU oracle",
+          "ok": true,
+          "detail": "ker-reference-cpu-v1;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64"
+        },
+        {
+          "check": "reference: 11 loss checkpoints from step 0 to 499",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "reference: loss converges (0.974455 -> 0.145079)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "reference: loss decreases at every checkpoint",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "reference: accuracy >= 1000/1024",
+          "ok": true,
+          "detail": "1020"
+        },
+        {
+          "check": "reference: live_bytes=0 and device_live_bytes=0 at exit",
+          "ok": true,
+          "detail": "{'allocs': 15799, 'adt_allocs': 3615, 'reuses': 12585, 'adt_reuses': 0, 'frees': 15799, 'live_bytes': 0, 'continuation_allocs': 0, 'device_live_bytes': 0, 'device_donations': 4000, 'device_donation_misses': 0}"
+        },
+        {
+          "check": "reference: every step donated all 8 parameter/momentum buffers (4000 donations, 0 misses)",
+          "ok": true,
+          "detail": "{'allocs': 15799, 'adt_allocs': 3615, 'reuses': 12585, 'adt_reuses': 0, 'frees': 15799, 'live_bytes': 0, 'continuation_allocs': 0, 'device_live_bytes': 0, 'device_donations': 4000, 'device_donation_misses': 0}"
+        },
+        {
+          "check": "`ker run --native-only --stats train_metal.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "metal: device is the pinned Metal plugin",
+          "ok": true,
+          "detail": "ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32"
+        },
+        {
+          "check": "metal: 11 loss checkpoints from step 0 to 499",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "metal: loss converges (0.974455 -> 0.145079)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "metal: loss decreases at every checkpoint",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "metal: accuracy >= 1000/1024",
+          "ok": true,
+          "detail": "1020"
+        },
+        {
+          "check": "metal: live_bytes=0 and device_live_bytes=0 at exit",
+          "ok": true,
+          "detail": "{'allocs': 15799, 'adt_allocs': 3615, 'reuses': 12585, 'adt_reuses': 0, 'frees': 15799, 'live_bytes': 0, 'continuation_allocs': 0, 'device_live_bytes': 0, 'device_donations': 4000, 'device_donation_misses': 0}"
+        },
+        {
+          "check": "metal: every step donated all 8 parameter/momentum buffers (4000 donations, 0 misses)",
+          "ok": true,
+          "detail": "{'allocs': 15799, 'adt_allocs': 3615, 'reuses': 12585, 'adt_reuses': 0, 'frees': 15799, 'live_bytes': 0, 'continuation_allocs': 0, 'device_live_bytes': 0, 'device_donations': 4000, 'device_donation_misses': 0}"
+        },
+        {
+          "check": "Metal and the CPU oracle agree at all 11 loss checkpoints (identical to 6 decimals)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "Metal and the CPU oracle classify the same number of points",
+          "ok": true,
+          "detail": "1020 vs 1020"
+        },
+        {
+          "check": "trained weights agree across devices (max |diff| = 1.2e-05)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "Metal trains faster than the CPU oracle (109 ms vs 6662 ms, 61.1x)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker run --native-only --asan --stats train_metal.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "ASan run: no sanitizer reports",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "ASan run: same loss curve as the plain Metal run",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "ASan run: live_bytes=0 and device_live_bytes=0",
+          "ok": true,
+          "detail": "{'allocs': 15799, 'adt_allocs': 3615, 'reuses': 12585, 'adt_reuses': 0, 'frees': 15799, 'live_bytes': 0, 'continuation_allocs': 0, 'device_live_bytes': 0, 'device_donations': 4000, 'device_donation_misses': 0}"
+        },
+        {
+          "check": "`ker build --shared -o libinfer.dylib --emit-header infer.h --emit-python infer.py infer.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "the C header exports the host function, the device kernel and the DLPack bridge",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`python3 verify_dlpack.py . weights.txt metal` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "Python: every isolation assertion held (DLPACK_ISOLATION_OK)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "Python reproduces the trainer's accuracy on the CPU (1020/1024)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "Python reproduces it on the metal device too",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the Python-side device tensors live on kDLMetal (8, 0)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "Python device session ends with live_bytes=0",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "steps": [
+        {
+          "kind": "command",
+          "title": "canonical formatting: train_metal.ker",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker fmt --check train_metal.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 4,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "canonical formatting: train_reference.ker",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker fmt --check train_reference.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "canonical formatting: infer.ker",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker fmt --check infer.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 3,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "train_metal.ker vs train_reference.ker",
+          "content": "--- train_metal.ker\n+++ train_reference.ker\n@@ -158 +158 @@\n-  with dev <- device::open(\"metal\")\n+  with dev <- device::open(\"reference\")\n"
+        },
+        {
+          "kind": "command",
+          "title": "build the Metal plugin from source",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "python3 $KER_REPO/plugins/build_plugins.py --out /demo/02_metal_gpu_trainer/plugins",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 2306,
+          "stdout": "+ clang -fobjc-arc -shared -fPIC -Wall -Wextra -Werror -O2 $KER_REPO/plugins/ker_metal/ker_metal.m $KER_REPO/plugins/common/khlo_parse.c -o /demo/02_metal_gpu_trainer/plugins/libker_metal.dylib -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -lm -lpthread\nMANIFEST ker_metal.accel.toml sha256:3da0208519b52f66476d19beafa13ae59fba8e42ab4c2af09347b652bacbc1a4\n+ clang -std=c11 -shared -fPIC -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -O2 $KER_REPO/plugins/ker_pjrt/ker_pjrt.c -o /demo/02_metal_gpu_trainer/plugins/libker_pjrt.dylib -lm -lpthread\nMANIFEST ker_pjrt_cpu_ref.accel.toml sha256:42c1b6a238181b219318e2479542f59156ddb002beb83da94888979160696768\n+ clang -std=c11 -shared -fPIC -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -O2 $KER_REPO/plugins/ker_pjrt_cpu_ref/ker_pjrt_cpu_ref.c $KER_REPO/plugins/common/khlo_parse.c $KER_REPO/plugins/common/khlo_eval.c -o /demo/02_metal_gpu_trainer/plugins/libker_pjrt_cpu_ref.dylib -lm -lpthread\n+ clang -std=c11 -shared -fPIC -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -O2 $KER_REPO/plugins/mock_accel/mock_accel.c $KER_REPO/plugins/common/khlo_parse.c $KER_REPO/plugins/common/khlo_eval.c -o /demo/02_metal_gpu_trainer/plugins/libmock_accel.dylib -lm -lpthread\n+ clang -std=c11 -shared -fPIC -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -O2 $KER_REPO/plugins/mock_accel/mock_bad_abi.c -o /demo/02_metal_gpu_trainer/plugins/libmock_bad_abi.dylib\n+ clang -std=c11 -shared -fPIC -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -O2 $KER_REPO/plugins/mock_accel/mock_hostile_ctor.c -o /demo/02_metal_gpu_trainer/plugins/libmock_hostile_ctor.dylib\n\n=== Built Ker v1.1 Accelerator Plugins ===\nPLUGIN ker_metal /demo/02_metal_gpu_trainer/plugins/libker_metal.dylib sha256:7d784a4039358a3ca9edd8d792f8ebf9ea2ef95cfaf22ffebb1645cc343f5fbd\nPLUGIN ker_pjrt /demo/02_metal_gpu_trainer/plugins/libker_pjrt.dylib sha256:8dde15e99c04c475c29ec6f9e063c29897fe23598ea04c582c792da49f3a3773\nPLUGIN ker_pjrt_cpu_ref /demo/02_metal_gpu_trainer/plugins/libker_pjrt_cpu_ref.dylib sha256:e3ac2e4286d7664718a0f448d2ed732d0468df55b5d373179279150483a19d64\nPLUGIN mock_accel /demo/02_metal_gpu_trainer/plugins/libmock_accel.dylib sha256:7ea72bd144a5471807bb27e0479e2da11d5cae6e116f3446b5f9de5cd2dce761\nPLUGIN mock_bad_abi /demo/02_metal_gpu_trainer/plugins/libmock_bad_abi.dylib sha256:62cf18b99714ebc4de4ba01434c74513b970e9c5529305ec56a4837307d27d6e\nPLUGIN mock_hostile_ctor /demo/02_metal_gpu_trainer/plugins/libmock_hostile_ctor.dylib sha256:f3e4c1e521c65e47cd76a5d40bbbe0c44a39543b507624361503ba5b14fef10c\n",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "ker.caps (written with the digests of the plugin just built)",
+          "content": "# Pin the Apple Silicon Metal plugin and its manifest by SHA-256.\n[device.metal]\nplugin = \"plugins/libker_metal.dylib\"\ndigest = \"sha256:7d784a4039358a3ca9edd8d792f8ebf9ea2ef95cfaf22ffebb1645cc343f5fbd\"\nmanifest = \"plugins/ker_metal.accel.toml\"\nmanifest_digest = \"sha256:3da0208519b52f66476d19beafa13ae59fba8e42ab4c2af09347b652bacbc1a4\"\nabi = 1\ntarget = \"metal:0\"\n"
+        },
+        {
+          "kind": "command",
+          "title": "train on the built-in \"reference\" CPU oracle",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker run --native-only --stats train_reference.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 7846,
+          "stdout": "device   ker-reference-cpu-v1;dtypes=f64,f32,bf16,f16,i64,i32,i1;numerics=exact-oracle;acc_f16=f64;acc_bf16=f64\nmodel    2 -> 256 (tanh) -> 1, F32, 1024 points, SGD + momentum 0.9, 500 steps\nstep   0  loss 0.974455\nstep  50  loss 0.446946\nstep 100  loss 0.277977\nstep 150  loss 0.233268\nstep 200  loss 0.213011\nstep 250  loss 0.196990\nstep 300  loss 0.183636\nstep 350  loss 0.171364\nstep 400  loss 0.160613\nstep 450  loss 0.152086\nstep 499  loss 0.145079\ntrained  500 steps in 6662 ms\naccuracy 1020/1024 (99.6%)\nsample   x=(+0.03, +0.03)  target -1.00  predicted -1.43\nsample   x=(+0.03, -0.48)  target +1.00  predicted +0.95\nsample   x=(+0.03, +0.68)  target +1.00  predicted +0.31\nsample   x=(-1.00, -1.00)  target -1.00  predicted -0.93\ntarget                             prediction\n................................   ................................\n................................   ................................\n................................   ................................\n..........############..........   ..........############..........\n.......##################.......   .......##################.......\n......########....########......   ......########....########......\n.....######..........######.....   .....######..........######.....\n.....#####............#####.....   .....#####............#####.....\n.....#####............#####.....   .....#####............#####.....\n.....######..........######.....   .....######..........######.....\n.....#######........#######.....   ......######........#######.....\n.......##################.......   .......###################......\n........################........   ........################........\n...........##########...........   ...........##########...........\n................................   ................................\n................................   ................................\nsaved    weights.txt (20056 bytes)\nSTATS label=exit allocs=15799 adt_allocs=3615 reuses=12585 adt_reuses=0 frees=15799 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=4000 device_donation_misses=0\n",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "train on the Apple GPU (Metal / MPSGraph)",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker run --native-only --stats train_metal.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 1414,
+          "stdout": "device   ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32\nmodel    2 -> 256 (tanh) -> 1, F32, 1024 points, SGD + momentum 0.9, 500 steps\nstep   0  loss 0.974455\nstep  50  loss 0.446946\nstep 100  loss 0.277977\nstep 150  loss 0.233268\nstep 200  loss 0.213011\nstep 250  loss 0.196990\nstep 300  loss 0.183636\nstep 350  loss 0.171364\nstep 400  loss 0.160613\nstep 450  loss 0.152086\nstep 499  loss 0.145079\ntrained  500 steps in 109 ms\naccuracy 1020/1024 (99.6%)\nsample   x=(+0.03, +0.03)  target -1.00  predicted -1.43\nsample   x=(+0.03, -0.48)  target +1.00  predicted +0.95\nsample   x=(+0.03, +0.68)  target +1.00  predicted +0.31\nsample   x=(-1.00, -1.00)  target -1.00  predicted -0.93\ntarget                             prediction\n................................   ................................\n................................   ................................\n................................   ................................\n..........############..........   ..........############..........\n.......##################.......   .......##################.......\n......########....########......   ......########....########......\n.....######..........######.....   .....######..........######.....\n.....#####............#####.....   .....#####............#####.....\n.....#####............#####.....   .....#####............#####.....\n.....######..........######.....   .....######..........######.....\n.....#######........#######.....   ......######........#######.....\n.......##################.......   .......###################......\n........################........   ........################........\n...........##########...........   ...........##########...........\n................................   ................................\n................................   ................................\nsaved    weights.txt (20077 bytes)\nSTATS label=exit allocs=15799 adt_allocs=3615 reuses=12585 adt_reuses=0 frees=15799 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=4000 device_donation_misses=0\n",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "train on Metal again with the host code under ASan + UBSan",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker run --native-only --asan --stats train_metal.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024",
+            "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=0",
+            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+          },
+          "exit_code": 0,
+          "duration_ms": 3455,
+          "stdout": "device   ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32\nmodel    2 -> 256 (tanh) -> 1, F32, 1024 points, SGD + momentum 0.9, 500 steps\nstep   0  loss 0.974455\nstep  50  loss 0.446946\nstep 100  loss 0.277977\nstep 150  loss 0.233268\nstep 200  loss 0.213011\nstep 250  loss 0.196990\nstep 300  loss 0.183636\nstep 350  loss 0.171364\nstep 400  loss 0.160613\nstep 450  loss 0.152086\nstep 499  loss 0.145079\ntrained  500 steps in 206 ms\naccuracy 1020/1024 (99.6%)\nsample   x=(+0.03, +0.03)  target -1.00  predicted -1.43\nsample   x=(+0.03, -0.48)  target +1.00  predicted +0.95\nsample   x=(+0.03, +0.68)  target +1.00  predicted +0.31\nsample   x=(-1.00, -1.00)  target -1.00  predicted -0.93\ntarget                             prediction\n................................   ................................\n................................   ................................\n................................   ................................\n..........############..........   ..........############..........\n.......##################.......   .......##################.......\n......########....########......   ......########....########......\n.....######..........######.....   .....######..........######.....\n.....#####............#####.....   .....#####............#####.....\n.....#####............#####.....   .....#####............#####.....\n.....######..........######.....   .....######..........######.....\n.....#######........#######.....   ......######........#######.....\n.......##################.......   .......###################......\n........################........   ........################........\n...........##########...........   ...........##########...........\n................................   ................................\n................................   ................................\nsaved    weights.txt (20077 bytes)\nSTATS label=exit allocs=15799 adt_allocs=3615 reuses=12585 adt_reuses=0 frees=15799 live_bytes=0 continuation_allocs=0 device_live_bytes=0 device_donations=4000 device_donation_misses=0\n",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "compile the forward pass as a C/Python library",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "ker build --shared -o libinfer.dylib --emit-header infer.h --emit-python infer.py infer.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 853,
+          "stdout": "built libinfer.dylib (1 functions, 114366 bytes of C, cc: Apple clang version 21.0.0 (clang-2100.4.1.1) in 819 ms)\n",
+          "stderr": ""
+        },
+        {
+          "kind": "command",
+          "title": "serve the metal-trained model from Python over DLPack v1.0",
+          "cwd": "/demo/02_metal_gpu_trainer",
+          "command": "python3 verify_dlpack.py . weights.txt metal",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 245,
+          "stdout": "python   3.15.2, numpy 2.5.5, lib infer.py\n[cpu]    ctx.forward(w1, b1, w2, b2, x) -> float32(1024, 1), accuracy 1020/1024\n[iso 1]  zeroed the bytearray the input was imported from -> Ker's copy unchanged, same predictions\n[iso 2]  exported copy (flags=IS_COPIED) overwritten with 0xFF bytes -> Ker tensor unchanged\n[iso 3]  legacy __dlpack__() capsule filled with 999.0 -> Ker tensor unchanged\n[iso 4]  np.from_dlpack(out) is a zero-copy READ-ONLY view: write refused (ValueError)\n[iso 5]  np.from_dlpack(out, copy=True) set to -7.0 -> Ker tensor unchanged\n[metal] ker-metal-mpsgraph-v1;dtypes=f32,f16,bf16,i64,i32,i1;numerics=fast-v1;acc_f16=f32;acc_bf16=f32\n[metal] dev.kernel_forward on DLPack device (8, 0) -> accuracy 1020/1024, max |device - cpu| = 7.15e-07\n[iso 6]  device tensor __dlpack__() defaults to a copy (flags=IS_COPIED, device (8, 0)); zeroed host copy -> device tensor unchanged\n[metal] closed every device tensor -> session live_bytes=0 live_buffers=0 (submissions=13)\nDLPACK_ISOLATION_OK\n",
+          "stderr": ""
+        }
+      ]
+    },
+    {
+      "demo": 3,
+      "slug": "03_time_travel_replay",
+      "title": "Deterministic time-travel record and replay",
+      "passed": true,
+      "error": null,
+      "skipped": [],
+      "metrics": {
+        "record_ms": 23,
+        "replay_ms": 23,
+        "stdout_bytes": 424,
+        "trace_bytes": 2421,
+        "trace_events": 18,
+        "trace_digest": "sha256:9481f537c89af6b5c977e60b43bc368040d2b2440139230c4b2539d5d51a45bc",
+        "program_hash": "sha256:b22d47f199a4d280ed9ad5ae69b385d2bad497ab61f670c642c34e9aa5019fcc",
+        "recorded_calls": {
+          "Args.args": 2,
+          "Env.env_var": 1,
+          "Clock.now_ms": 1,
+          "ReadFS.DirOpenRead": 1,
+          "ReadFS.DirReadAt": 1,
+          "WriteFS.DirOpenWrite": 1,
+          "WriteFS.DirWriteAt": 1,
+          "Stdout.print": 1
+        },
+        "replay_byte_identical": true,
+        "sentinel_untouched": true,
+        "demo_wall_ms": 99
+      },
+      "checks": [
+        {
+          "check": "`ker fmt --check report.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "`REPORT_AUTHOR=jack ker run --record /demo/run.trace.ndjson report.ker -- --env prod --tag v1.2` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "the report reads Args",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the report reads Env (REPORT_AUTHOR=jack)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the report reads the Clock",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the report reads data/orders.csv through a ReadDir handle",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the report wrote out/summary.txt through a WriteDir handle",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the trace file is private (mode 0600)",
+          "ok": true,
+          "detail": "0o600"
+        },
+        {
+          "check": "trace header: ker-trace/v2 with the program's SHA-256",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "trace trailer: event count and SHA-256 digest",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "trace recorded Args.args",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded Env.env_var",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded Clock.now_ms",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded ReadFS.DirOpenRead",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded ReadFS.DirReadAt",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded WriteFS.DirOpenWrite",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "trace recorded WriteFS.DirWriteAt",
+          "ok": true,
+          "detail": "{\"Args.args\": 2, \"Env.env_var\": 1, \"Clock.now_ms\": 1, \"ReadFS.DirOpenRead\": 1, \"ReadFS.DirReadAt\": 1, \"WriteFS.DirOpenWrite\": 1, \"WriteFS.DirWriteAt\": 1, \"Stdout.print\": 1}"
+        },
+        {
+          "check": "`ker run --replay /demo/run.trace.ndjson report.ker -- --env broken` exits 2",
+          "ok": true,
+          "detail": "got 2"
+        },
+        {
+          "check": "refused: a replay takes its arguments from the trace",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker run --replay /demo/run.trace.ndjson report.ker` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "replayed stdout is byte-for-byte identical to the recording",
+          "ok": true,
+          "detail": "424 vs 424 bytes"
+        },
+        {
+          "check": "replayed stderr is identical too",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the sentinel on disk is untouched: replay re-executes no writes",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the corrupted input is still on disk: replay read nothing live",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "the recorded author appears in the trace exactly once",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker run --replay /demo/tampered.trace.ndjson report.ker` exits 1",
+          "ok": true,
+          "detail": "got 1"
+        },
+        {
+          "check": "refused: E_TRACE_DIGEST",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "`ker run report.ker -- --env broken` exits 0",
+          "ok": true,
+          "detail": "got 0"
+        },
+        {
+          "check": "live run sees the new world (0 orders, author unset, other args)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "and the live run does overwrite out/summary.txt",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "steps": [
+        {
+          "kind": "command",
+          "title": "canonical formatting: report.ker",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "ker fmt --check report.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 4,
+          "stdout": "",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "data/orders.csv (the input)",
+          "content": "region,item,qty,cents\neast,widget,4,1250\nwest,gizmo,2,4999\neast,gadget,1,15000\nnorth,widget,10,1250\nwest,widget,3,1250\nnorth,sprocket,6,375\neast,gizmo,1,4999\nsouth,gadget,2,15000\n"
+        },
+        {
+          "kind": "command",
+          "title": "record a live run",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "REPORT_AUTHOR=jack ker run --record /demo/run.trace.ndjson report.ker -- --env prod --tag v1.2",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024",
+            "REPORT_AUTHOR": "jack"
+          },
+          "exit_code": 0,
+          "duration_ms": 23,
+          "stdout": "order report v1.2 (prod)\ngenerated  2026-12-11T01:37:51.689Z\nargs       [\"--env\", \"prod\", \"--tag\", \"v1.2\"]\nauthor     jack\ninput      data/orders.csv (8 orders)\n  region   orders  units     revenue\n  east          3      6     $249.99\n  west          2      5     $137.48\n  north         2     16     $147.50\n  south         1      2     $300.00\ntotal      8 orders, 29 units, $834.97\nwrote      out/summary.txt (385 bytes)\n",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "run.trace.ndjson (header, first calls, trailer)",
+          "content": "{\"kind\":\"header\",\"format\":\"ker-trace/v2\",\"program\":\"report.ker\",\"masked\":[],\"program_hash\":\"sha256:b22d47f199a4d280ed9ad5ae69b385d2bad497ab61f670c642c34e9aa5019fcc\"}\n{\"kind\":\"call\",\"seq\":0,\"effect\":\"Args\",\"op\":\"args\",\"args\":[]}\n{\"kind\":\"reply\",\"seq\":0,\"value\":[\"--env\",\"prod\",\"--tag\",\"v1.2\"]}\n{\"kind\":\"call\",\"seq\":1,\"effect\":\"Env\",\"op\":\"env_var\",\"args\":[\"REPORT_AUTHOR\"]}\n{\"kind\":\"reply\",\"seq\":1,\"value\":{\"ok\":{\"some\":\"jack\"}}}\n{\"kind\":\"call\",\"seq\":2,\"effect\":\"Clock\",\"op\":\"now_ms\",\"args\":[]}\n{\"kind\":\"reply\",\"seq\":2,\"value\":1796953071689}\n{\"kind\":\"call\",\"seq\":3,\"effect\":\"ReadFS\",\"op\":\"DirOpenRead\",\"args\":[\"data\"]}\n{\"kind\":\"reply\",\"seq\":3,\"value\":{\"ok\":1}}\n...\n{\"kind\":\"trailer\",\"events\":18,\"digest\":\"sha256:9481f537c89af6b5c977e60b43bc368040d2b2440139230c4b2539d5d51a45bc\"}\n",
+          "note": "excerpt: 20 lines, 2421 bytes in full"
+        },
+        {
+          "kind": "file",
+          "title": "mutate the world",
+          "content": "data/orders.csv  <- CORRUPTED_DATA\nout/summary.txt  <- SENTINEL_MUST_NOT_BE_OVERWRITTEN\nREPORT_AUTHOR    <- unset\nargs             <- --env broken\nclock            <- whatever time it is now\n",
+          "note": "applied by run_all.py before the replay; the files were rewritten on disk"
+        },
+        {
+          "kind": "command",
+          "title": "replay with different program arguments",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "ker run --replay /demo/run.trace.ndjson report.ker -- --env broken",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 2,
+          "duration_ms": 4,
+          "stdout": "",
+          "stderr": "error: --replay answers `Args` from the trace, so it cannot take program arguments after `--`\n"
+        },
+        {
+          "kind": "command",
+          "title": "replay the recording (REPORT_AUTHOR unset, input corrupted)",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "ker run --replay /demo/run.trace.ndjson report.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 23,
+          "stdout": "order report v1.2 (prod)\ngenerated  2026-12-11T01:37:51.689Z\nargs       [\"--env\", \"prod\", \"--tag\", \"v1.2\"]\nauthor     jack\ninput      data/orders.csv (8 orders)\n  region   orders  units     revenue\n  east          3      6     $249.99\n  west          2      5     $137.48\n  north         2     16     $147.50\n  south         1      2     $300.00\ntotal      8 orders, 29 units, $834.97\nwrote      out/summary.txt (385 bytes)\n",
+          "stderr": ""
+        },
+        {
+          "kind": "file",
+          "title": "tamper with a copy of the trace",
+          "content": "\"jack\" -> \"mall\" in the Env reply (same length, still valid JSON)\n"
+        },
+        {
+          "kind": "command",
+          "title": "replay the tampered trace",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "ker run --replay /demo/tampered.trace.ndjson report.ker",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 1,
+          "duration_ms": 21,
+          "stdout": "",
+          "stderr": "error[E_TRACE_DIGEST]: trace content hashes to sha256:5c5fa47d096d61538bd2490ad8b2360c8baa79c6ce5c3ddb29c289a1babb643d, but its trailer records sha256:9481f537c89af6b5c977e60b43bc368040d2b2440139230c4b2539d5d51a45bc: it was edited or truncated\n"
+        },
+        {
+          "kind": "command",
+          "title": "for contrast: a live run in the mutated world",
+          "cwd": "/demo/03_time_travel_replay",
+          "command": "ker run report.ker -- --env broken",
+          "env": {
+            "KER_MEM_LIMIT_MB": "1024"
+          },
+          "exit_code": 0,
+          "duration_ms": 23,
+          "stdout": "order report untagged (broken)\ngenerated  2026-12-11T01:37:51.760Z\nargs       [\"--env\", \"broken\"]\nauthor     (unset)\ninput      data/orders.csv (0 orders)\n  region   orders  units     revenue\ntotal      0 orders, 0 units, $0.00\nwrote      out/summary.txt (228 bytes)\n",
+          "stderr": ""
+        }
+      ]
+    }
+  ]
+}
