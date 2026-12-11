@@ -113,7 +113,7 @@ Every bug below was reproduced directly against M1's `ker` binary:
 
 ## Part D: Stage M4 Adversarial Security, Soundness & Hardening Findings (Fable 5.2 + Astra 6.2 + Neon)
 
-> Note: Daybreak Blue (`gpt-daybreak-blue-latest`) required a refreshed T3 Codex hardware-key session; Stage M4 was executed in full across **Claude Fable 5.2 (`xhigh`)** (T2/T3/T4 C11/Perceus/UB/CLI), **GPT-6.2 Astra (`xhigh`)** (T1/T4 type/effect/totality/contract conformance), and **Gemini 4 Neon** (runtime/tools/JSON audit).
+> Note: Stage M4 was executed across **Claude Fable 5.2 (`xhigh`)** (T2/T3/T4 C11/Perceus/UB/CLI), **GPT-6.2 Astra (`xhigh`)** (T1/T4 type/effect/totality/contract conformance), and **Gemini 4 Neon** (runtime/tools/JSON audit), with the dedicated cyber-audit pass recorded in Part E below.
 
 ### M4B — Frontend, Contracts, Totality & CLI (Astra 6.2)
 - **S1 (Critical — `infer.rs:664`):** Malformed type arity (`alias X = List`) silently returns `Ty::Error` wildcard instead of emitting `E_TYPE_ARITY`, allowing `fn get(x: X) -> Bool = x` to print `7` as a `Bool`.

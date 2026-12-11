@@ -1,6 +1,6 @@
-# Ker v1.2 — Security Threat Model & Red-Team Checklist (M4 / Daybreak Blue)
+# Ker v1.2 — Security Threat Model & Red-Team Checklist
 
-Ker is designed to run untrusted libraries and AI-generated modules safely at native speed. This document enumerates the concrete threat classes and invariants that **Daybreak Blue** will actively attempt to break during Stage M4, and that must be covered by regression tests before release.
+Ker is designed to run untrusted libraries and AI-generated modules safely at native speed. This document enumerates the concrete threat classes and invariants tested by automated red-team runs and regression suites before each release.
 
 ---
 
@@ -71,12 +71,12 @@ Ker is designed to run untrusted libraries and AI-generated modules safely at na
 **Security Invariant:** A capability is used only for the purpose and scope it was granted. Code holding authority cannot be steered by less-trusted inputs or modules into exercising that authority on their behalf, outside its scope, or in an order that breaks a policy the program states. `ker audit` reports every place authority flows, including authority carried by returned or captured closures.
 
 **Adversarial attack vectors to test:**
-1. **Confused deputy:** A trusted function holding `FS` takes a caller-chosen path or callback and performs the operation for an untrusted caller, or a pure-looking API returns an `FS`-capable closure (`EXECUTION-PURE; RETURNS CLOSURE WITH FS` must appear in `ker audit`; Daybreak Blue D3).
+1. **Confused deputy:** A trusted function holding `FS` takes a caller-chosen path or callback and performs the operation for an untrusted caller, or a pure-looking API returns an `FS`-capable closure (`EXECUTION-PURE; RETURNS CLOSURE WITH FS` must appear in `ker audit`; regression `D3`).
 2. **Path traversal and scope escape:** `../`, absolute paths, symlinks, and TOCTOU swaps against scoped `ReadDir`/`WriteDir` handles; confinement must be OS-level beneath-root, not string prefix checks.
 3. **Handler hijacking:** A downstream handler intercepting a scoped capability (`ReadDir@s`) it was not given; scoped named handlers must mint a fresh, unforgeable instance.
 4. **Handler-order inversion:** Reordering nested handlers so a policy silently weakens (the `01_bank_effects.ker` `atomic` vs `leaky` rollback); named policy combinators (`transactional`, `with_timeout`, `with_temp_dir`) must keep their documented order.
 5. **Authority-widening repairs:** A repair edit that adds `! {FS}`, weakens `@total`, or widens a `pub` bound must be classified `authority-change` / `widens-api`, never applied automatically, and ranked below boundary-preserving alternatives.
-6. **Audit under-reporting through dispatch:** Trait dispatch, generic bounds, and long impl chains must never drop an edge from totality, contracts, `ker audit`, or `dep_digest` (Daybreak Blue D1/D2: fail with `E_TRAIT_TOO_COMPLEX` rather than omit).
+6. **Audit under-reporting through dispatch:** Trait dispatch, generic bounds, and long impl chains must never drop an edge from totality, contracts, `ker audit`, or `dep_digest` (regressions `D1`/`D2`: fail with `E_TRAIT_TOO_COMPLEX` rather than omit).
 7. **Dependency confused deputies (v1.2):** `read_dirs`, `write_dirs`, `net_hosts` and `env_vars` scopes apply to every restricted package on an operation's call chain, on both back ends, so a narrowly granted dependency A cannot reach a file, host or variable through a more trusted dependency B. The chain is tracked **statically** along direct calls (functions are compiled once per chain, and so is the initializer of every top-level `let` such a function reads, so a constant is never served from a value computed under a wider scope) and **dynamically** for calls the compiler cannot follow: while restricted code calls a function value or performs one of the program's own effects, its packages stay in force for everything that call runs, including B's code receiving A's closure or A calling a closure B handed it. Attack with closures passed down and returned up, callbacks stored in records and lists, higher-order standard-library functions (`map`), constants whose initializers read files, user effects whose handlers live in a trusted package, and aborts or `throw`s caught mid-call (a handler must restore the scope it was installed under, so a denied operation never leaves a narrower or wider scope behind). A process a dependency spawns inherits only the variables every package on the chain lists in `env_vars`; an `Env` lookup outside the list is `E_ENV_DENIED` whether or not the variable is set, before the environment or a replayed trace is consulted. `Args` is granted whole.
 
 ---

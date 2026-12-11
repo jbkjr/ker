@@ -6,7 +6,8 @@ type Color = Red | Black
 
 type Tree[k] = Leaf | Node(Color, Tree[k], k, Tree[k])
 
-// Okasaki's four rotations. On an unshared tree, Perceus reuses the matched Node cells.
+// Okasaki's four rotations. Perceus reuses the two matched Red Node cells in each rotation;
+// crossing the ins -> balance call boundary still allocates the ancestor Node.
 fn balance(color: Color, l: Tree[k], v: k, r: Tree[k]) -> Tree[k] {
   match (color, l, v, r) {
     (Black, Node(Red, Node(Red, a, x, b), y, c), z, d) => Node(Red, Node(Black, a, x, b), y, Node(Black, c, z, d)),

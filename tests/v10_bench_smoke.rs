@@ -99,7 +99,7 @@ fn v10_benchmark_harness_smoke_all_8_suites_verified() {
 
     let md = std::fs::read_to_string(&md_out).expect("read generated smoke Markdown report");
     for heading in [
-        "# Ker v1.0 Adversarial Benchmark Report",
+        "# Ker v1.2 Adversarial Benchmark Report",
         "## 1. `Array::sort`",
         "## 2. `List::sort`",
         "## 3. `Dict[Int, Int]`",

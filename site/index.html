@@ -1540,7 +1540,7 @@ age(forty) = Err(NotANumber("forty"))</div>
           </div>
           <div class="callout callout-warn">
             <div class="callout-title">What you give up</div>
-            Raw speed on mutation-heavy code: Rust's <code>slice::sort</code> sorts 1,000,000 random integers in 10.45 ms to Ker's 55.00 ms. Reference counts cost something on every share. No <code>unsafe</code>, no raw pointers, no control over layout, no <code>dyn Trait</code>, and C is reached only through declared <code>extern "C"</code> packages.
+            Raw speed on mutation-heavy code: Rust's <code>slice::sort</code> sorts 1,000,000 random integers in 10.36 ms to Ker's 53.00 ms. Reference counts cost something on every share. No <code>unsafe</code>, no raw pointers, no control over layout, no <code>dyn Trait</code>, and C is reached only through declared <code>extern "C"</code> packages.
           </div>
         </div>
       </div>
@@ -1674,28 +1674,28 @@ main = do
     <div class="section-header">
       <p class="eyebrow">06 · Performance</p>
       <h2>Measured performance, worst cases included</h2>
-      <p class="lead lens-simple">Value semantics and safety checks are not free, so we publish what they cost. Every number below comes from <a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>, measured on one Apple M5 Max with Ker 1.0.0 (sections 1–8) and Ker 1.1 (section 9), including the rows where Rust, C or NumPy are faster.</p>
-      <p class="lead lens-deep">Measured on Ker 1.0.0 (sections 1–8) and Ker 1.1 (section 9). Sections 1–8 are medians of five timed rounds with cross-language checksums, peak RSS and <code>--stats</code> counters; the section 9 resident GPU timings are medians of 15, 11 or 9 differenced trials. <code>live_bytes=0</code> is verified on every Ker binary, and unique and aliased (copy-on-write) variants are reported side by side. Ker's clock has 1 ms resolution, so fast Ker rows are whole milliseconds.</p>
+      <p class="lead lens-simple">Value semantics and safety checks are not free, so we publish what they cost. Every number below comes from <a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>, measured on one Apple M5 Max with Ker 1.2.0 (sections 1–9), including the rows where Rust, C or NumPy are faster.</p>
+      <p class="lead lens-deep">Measured on Ker 1.2.0 across all nine sections. Sections 1–8 are medians of five timed rounds with cross-language checksums, peak RSS and <code>--stats</code> counters; the section 9 resident GPU timings are medians of 15, 11 or 9 differenced trials. <code>live_bytes=0</code> is verified on every Ker binary, and unique and aliased (copy-on-write) variants are reported side by side. Ker's clock has 1 ms resolution, so fast Ker rows are whole milliseconds.</p>
     </div>
 
     <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="13.95 TF/s">13.95 TF/s</div>
+        <div class="kpi-value accent" data-bench="14.02 TF/s">14.02 TF/s</div>
         <div class="kpi-label">4096² F32 matmul, Metal GPU, resident (excludes host↔GPU transfers)</div>
-        <div class="kpi-sub"><span data-bench="9.85 ms">9.85 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end. MLP step: <span data-bench="55.79x">55.79x</span> vs Ker's CPU backend (no external MLX/PyTorch baseline measured; NumPy is ~38x faster than that CPU backend on the small MLP)</div>
+        <div class="kpi-sub"><span data-bench="9.80 ms">9.80 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end. MLP step: <span data-bench="52.20x">52.20x</span> vs Ker's CPU backend (no external MLX/PyTorch baseline measured; NumPy is ~7x faster than Ker's CPU <code>accelerate</code> backend on the small MLP)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-value accent" data-bench="2.000 ms">2.000 ms</div>
         <div class="kpi-label">1,000,000 effect operations</div>
-        <div class="kpi-sub"><span data-bench="continuation_allocs=0">continuation_allocs=0</span> (1 ms clock resolution; C baseline <span data-bench="0.872 ms">0.872 ms</span>)</div>
+        <div class="kpi-sub"><span data-bench="continuation_allocs=0">continuation_allocs=0</span> (1 ms clock resolution; C baseline <span data-bench="0.783 ms">0.783 ms</span>)</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="7.33x">7.33x</div>
+        <div class="kpi-value accent" data-bench="7.08x">7.08x</div>
         <div class="kpi-label"><code>par_map</code> on 8 threads</div>
-        <div class="kpi-sub"><span data-bench="15.91x speedup">15.91x speedup</span> on 18 cores</div>
+        <div class="kpi-sub"><span data-bench="14.83x speedup">14.83x speedup</span> on 18 cores</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-value ok" data-bench="69.00 ms">69.00 ms</div>
+        <div class="kpi-value ok" data-bench="79.00 ms">79.00 ms</div>
         <div class="kpi-label">ReDoS <code>(a+)+b</code> on a<sup>50,000</sup>c</div>
         <div class="kpi-sub">Python <code>re</code>: <span data-bench="TIMEOUT (>3000 ms)">TIMEOUT (&gt;3000 ms)</span></div>
       </div>
@@ -1706,7 +1706,7 @@ main = do
     <div class="grid-2 mt-2">
       <div class="callout callout-warn">
         <div class="callout-title">Where Ker is slower, today</div>
-        Rust leads on raw mutable throughput: <code>slice::sort</code> 10.45 ms vs Ker 55.00 ms on a million random integers; <code>HashMap</code> looks up a million random keys in 31.78 ms vs Ker's 127.00 ms. C-backed Python <code>re</code> scans ordinary text in 0.723 ms vs 59.00 ms for pure-Ker <code>std::regex</code>. NumPy's hand-written backprop beats Ker's compile-time AD on a small CPU MLP (0.574 ms vs 21.00 ms).
+        Rust leads on raw mutable throughput: <code>slice::sort</code> 10.36 ms vs Ker 53.00 ms on a million random integers; <code>HashMap</code> looks up a million random keys in 28.52 ms vs Ker's 123.00 ms. C-backed Python <code>re</code> scans ordinary text in 0.739 ms vs 67.00 ms for pure-Ker <code>std::regex</code>. NumPy's hand-written backprop beats Ker's compile-time AD on a small CPU MLP (0.568 ms vs 4.000 ms on <code>accelerate</code>, 17.00 ms on <code>reference</code>).
       </div>
       <div class="callout callout-ok">
         <div class="callout-title">What the cost buys</div>
@@ -1934,8 +1934,8 @@ mode=dev target=default out=report.txt verbose=false</div>
     <div class="kpi-grid cols-5 mt-2">
       <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">external Rust crates</div><div class="kpi-sub">empty [dependencies]; one package in Cargo.lock</div></div>
       <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">build scripts or macros</div><div class="kpi-sub">E_BUILD_SCRIPT_FORBIDDEN</div></div>
-      <div class="kpi-card"><div class="kpi-value">1,305/1,305</div><div class="kpi-label">macOS tests</div><div class="kpi-sub">+ 86/86 on Linux, GCC 13</div></div>
-      <div class="kpi-card"><div class="kpi-value ok">PASS</div><div class="kpi-label">Daybreak Blue T1–T6</div><div class="kpi-sub">0 Critical / High / Medium</div></div>
+      <div class="kpi-card"><div class="kpi-value">1,316/1,316</div><div class="kpi-label">macOS tests</div><div class="kpi-sub">+ 86/86 on Linux, GCC 13</div></div>
+      <div class="kpi-card"><div class="kpi-value ok">PASS</div><div class="kpi-label">Automated T1–T6 red team</div><div class="kpi-sub">0 Critical / High / Medium</div></div>
       <div class="kpi-card"><div class="kpi-value accent">15/15</div><div class="kpi-label">site programs</div><div class="kpi-sub">re-verified on every site build</div></div>
     </div>
     <p class="code-caption">The macOS suite and the 15/15 site check were re-run when this site was built; the Linux and red-team figures are from the v1.2 release gate. Details in the <a href="benchmarks.html#verification">verification matrix</a>.</p>

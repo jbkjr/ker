@@ -182,12 +182,12 @@ atomic(60)  = Ok(alice=40, bob=60)
             <tbody>
               <tr><td><code>load(k) -> Int</code></td><td>must end in a tail <code>resume</code> or a <code>Never</code> expression</td><td>evidence passing; a direct call when the handler is statically resolved; no continuation</td></tr>
               <tr><td><code>ctl yield(v) -> Unit</code></td><td>resume at most once, drop, or post-process</td><td>one-shot; a tail resume compiles to a direct/evidence call; a non-tail resume with a pure postlude is tape-recorded (one heap tape record per op, not counted by <code>continuation_allocs</code>) or captured as a heap continuation (counted)</td></tr>
-              <tr><td><code>multi flip(p) -> Bool</code></td><td>resume zero, one or many times</td><td>heap continuation per capture</td></tr>
+              <tr><td><code>multi flip(p) -> Bool</code></td><td>resume zero, one or many times</td><td>follows handler clause shape: a tail-resumptive clause still compiles to a direct/evidence call with zero continuation allocation; a multi-shot clause captures a heap continuation per capture</td></tr>
               <tr><td><code>fail(m) -> Never</code></td><td>no <code>resume</code>; runs after inner <code>finally</code> clauses unwind</td><td>abortive unwind</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="lens-deep">Forgetting <code>resume()</code> in a plain clause is a compile error, not a silent abort. The measured costs on an M5 Max (<a href="benchmarks.html#effects">§6 of the benchmarks</a>): a tail-resumptive state loop runs 1,000,000 steps in <span data-bench="2.000 ms">2.000 ms</span> (1 ms clock resolution; C baseline <span data-bench="0.872 ms">0.872 ms</span>); <code>ctl</code> at handler depth 1 costs <span data-bench="11.00 ms (11.0 ns/op)">11.00 ms (11.0 ns/op)</span> per million; <code>multi</code> costs <span data-bench="21.00 ms (70.0 ns/op)">21.00 ms (70.0 ns/op)</span> per 300,000 with <span data-bench="continuation_allocs=1200000">continuation_allocs=1200000</span>. You pay for multi-shot only where you declared it.</p>
+        <p class="lens-deep">Forgetting <code>resume()</code> in a plain clause is a compile error, not a silent abort. Declared kinds are a typing contract that governs which handler clause shapes are legal and keeps <code>multi</code> out of <code>OneShot[e]</code> scopes such as <code>finally</code>; native lowering follows each handler clause's shape. The measured costs on an M5 Max (<a href="benchmarks.html#effects">§6 of the benchmarks</a>): a tail-resumptive state loop runs 1,000,000 steps in <span data-bench="2.000 ms">2.000 ms</span> (1 ms clock resolution; C baseline <span data-bench="0.783 ms">0.783 ms</span>); <code>ctl</code> at call depth 1 costs <span data-bench="11.00 ms (11.0 ns/op)">11.00 ms (11.0 ns/op)</span> per million; <code>multi</code> at call depth 1 costs <span data-bench="23.00 ms (76.7 ns/op)">23.00 ms (76.7 ns/op)</span> per 300,000 with <span data-bench="continuation_allocs=1200000">continuation_allocs=1200000</span>.</p>
         <p class="lens-simple">Most questions (like <code>load</code>) are answered on the spot, and the compiler turns them into ordinary function calls: the program above reports <code>continuation_allocs=0</code>. Only the rarer "answer more than once" kind, used for things like probability, costs extra, and you have to ask for it by name with <code>multi</code>.</p>
       </div>
     </div>
@@ -239,7 +239,7 @@ Monte Carlo (seed=42) = 0.36072
       <div class="stack">
         <h3>Backpropagation as a <code>ctl</code> handler</h3>
         <p class="lens-simple">Training a model needs the "backward pass": walking the calculation in reverse to see how each input affected the error. Here the forward step happens before <code>resume</code> and the backward step after it, so the handler is the whole algorithm in 20 lines.</p>
-        <p class="lens-deep">Each clause computes the primal, resumes with a fresh tape id, and applies the chain rule to the gradient map on the way out: conceptually, the continuation is the tape. All three operations are <code>ctl</code>, resume exactly once and run a pure postlude. The handler qualifies for the tape transform, so <code>continuation_allocs=0</code>, while each operation still allocates a tape record (<code>allocs=18527</code> on this run's exit line; 197 ns/op in the benchmark, <span data-bench="197.00 ms">197.00 ms</span> for 1,000,000 ops). Gradient dictionaries are updated in place (<code>adt_reuses=2420</code>). The production path is compile-time AD (§4); this is the same idea expressed as a library.</p>
+        <p class="lens-deep">Each clause computes the primal, resumes with a fresh tape id, and applies the chain rule to the gradient map on the way out: conceptually, the continuation is the tape. All three operations are <code>ctl</code>, resume exactly once and run a pure postlude. The handler qualifies for the tape transform, so <code>continuation_allocs=0</code>, while each operation still allocates a tape record (<code>allocs=18527</code> on this run's exit line; 210 ns/op in the benchmark, <span data-bench="210.00 ms">210.00 ms</span> for 1,000,000 ops). Gradient dictionaries are updated in place (<code>adt_reuses=2420</code>). The production path is compile-time AD (§4); this is the same idea expressed as a library.</p>
         <div class="code-card">
           <div class="code-header">
             <div class="code-header-left"><span class="code-filename">site/snippets/05_reverse_ad.ker · lines 16–45</span><span class="code-badge">verified</span></div>
@@ -504,15 +504,15 @@ sum = 50005000
           <table class="data-table">
             <thead><tr><th>Workload (BENCHMARKS.md §6, §3)</th><th class="num">Unique</th><th class="num">Aliased</th></tr></thead>
             <tbody>
-              <tr><td>List reverse, 100,000 cells (aliased: unannotated <code>rev_cow_acc</code>)</td><td class="num cell-ker" data-bench="&lt;1 ms">&lt;1 ms</td><td class="num" data-bench="2.000 ms">2.000 ms</td></tr>
+              <tr><td>List reverse, 100,000 cells (aliased: unannotated <code>rev_cow_acc</code>)</td><td class="num cell-ker" data-bench="1.000 ms">1.000 ms</td><td class="num" data-bench="2.000 ms">2.000 ms</td></tr>
               <tr><td>└ <code>--stats</code></td><td class="num" data-bench="`adt_allocs=0`, `adt_reuses=100000`"><code>adt_allocs=0</code>, <code>adt_reuses=100000</code></td><td class="num" data-bench="`adt_allocs=100000`, `adt_reuses=0`"><code>adt_allocs=100000</code>, <code>adt_reuses=0</code></td></tr>
-              <tr><td>Red-black tree, 50,000 inserts (aliased keeps every snapshot)</td><td class="num cell-ker" data-bench="28.00 ms">28.00 ms</td><td class="num" data-bench="35.00 ms">35.00 ms</td></tr>
-              <tr><td>└ <code>--stats</code> (both runs)</td><td class="num" data-bench="`adt_reuses=50000`, `adt_allocs=1592641`"><code>adt_reuses=50000</code>, <code>adt_allocs=1592641</code></td><td class="num" data-bench="Rust `BTreeSet`: 3.125 ms">Rust <code>BTreeSet</code>: 3.125 ms</td></tr>
-              <tr><td><code>Dict</code> overwrite ×100,000 (N = 1,000,000)</td><td class="num cell-ker" data-bench="10.00 ms">10.00 ms</td><td class="num" data-bench="45.00 ms (0.45 us/op)">45.00 ms (0.45 us/op)</td></tr>
+              <tr><td>Red-black tree, 50,000 inserts (aliased keeps every snapshot)</td><td class="num cell-ker" data-bench="23.00 ms">23.00 ms</td><td class="num" data-bench="27.00 ms">27.00 ms</td></tr>
+              <tr><td>└ <code>--stats</code> (both runs)</td><td class="num" data-bench="`adt_reuses=99414`, `adt_allocs=804701`"><code>adt_reuses=99414</code>, <code>adt_allocs=804701</code></td><td class="num" data-bench="Rust `BTreeSet`: 3.250 ms">Rust <code>BTreeSet</code>: 3.250 ms</td></tr>
+              <tr><td><code>Dict</code> overwrite ×100,000 (N = 1,000,000)</td><td class="num cell-ker" data-bench="10.00 ms">10.00 ms</td><td class="num" data-bench="47.00 ms (0.47 us/op)">47.00 ms (0.47 us/op)</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="code-caption">The red-black tree is the honest counterexample: Rust's mutable <code>BTreeSet</code> takes 3.125 ms for the same inserts. Reuse currently fires on direct match-and-rebuild; rebalancing through helper functions mostly allocates.</p>
+        <p class="code-caption">The red-black tree is the honest counterexample: Rust's mutable <code>BTreeSet</code> takes 3.250 ms for the same inserts. Intraprocedural reuse now reuses both matched red nodes in every rotation (<code>adt_reuses=99414</code>), while crossing the <code>rb_ins</code> → <code>rb_balance</code> call boundary still drops the matched ancestor node and allocates a fresh one.</p>
       </div>
     </div>
 
@@ -826,14 +826,14 @@ w    = tensor([0.8926258, 1.7852516, 2.6778774, 3.5705032])
 
     <div class="kpi-grid cols-3 mt-2">
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="13.95 TF/s">13.95 TF/s</div>
+        <div class="kpi-value accent" data-bench="14.02 TF/s">14.02 TF/s</div>
         <div class="kpi-label">Metal F32 matmul, 4096², resident (excludes host↔GPU transfers)</div>
-        <div class="kpi-sub"><span data-bench="9.85 ms">9.85 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end; CPU <code>accelerate</code>: <span data-bench="53.00 ms (2.59 TF/s)">53.00 ms (2.59 TF/s)</span></div>
+        <div class="kpi-sub"><span data-bench="9.80 ms">9.80 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end; CPU <code>accelerate</code>: <span data-bench="55.50 ms (2.48 TF/s)">55.50 ms (2.48 TF/s)</span></div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="55.79x">55.79x</div>
+        <div class="kpi-value accent" data-bench="52.20x">52.20x</div>
         <div class="kpi-label">20-step MLP training vs Ker's CPU backend</div>
-        <div class="kpi-sub"><span data-bench="14.0 ms">14.0 ms</span> on Metal vs <span data-bench="781.0 ms">781.0 ms</span>, <code>device_live_bytes</code> 0. No external MLX/PyTorch baseline measured; NumPy is ~38x faster than that CPU backend on the small MLP.</div>
+        <div class="kpi-sub"><span data-bench="15.0 ms">15.0 ms</span> on Metal vs <span data-bench="783.0 ms">783.0 ms</span>, <code>device_live_bytes</code> 0. No external MLX/PyTorch baseline measured; NumPy is ~7x faster than Ker's CPU <code>accelerate</code> backend on the small MLP.</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-value" data-bench="0.800 ms">0.800 ms</div>
