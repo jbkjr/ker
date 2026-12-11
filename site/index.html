@@ -1139,7 +1139,7 @@ program (main) needs: Stderr, Stdin, Stdout
           <h3>Division by zero, caught before it runs</h3>
           <p class="lens-simple">Remove the <code>requires len(xs) > 0</code> line and Ker refuses to compile, pointing at the exact expression that could divide by zero. A plain <code>fn</code> like <code>mean_plain</code> still compiles; it checks at run time and stops cleanly instead. Ker proves termination and discharges domain conditions like nonzero divisors and in-bounds indices. Checked integer arithmetic can still trap on overflow (shown as <code>may_overflow: true</code> in <code>ker audit</code>).</p>
           <p class="lens-deep">Every partial primitive carries its domain as a <code>requires</code>; inside <code>total fn</code> each becomes a proof obligation discharged from <code>requires</code>, guards (<code>mean_or</code>) or loop ranges (<code>indexed_sum</code>). The audit counts them: <code>mean</code> 1 proved, <code>mean_plain</code> 1 unproved. <code>PURE/TOTAL</code> in audit output means an empty effect row with termination proved; domain checks live on the obligations line, and <code>may_trap</code> covers checked integer overflow, boundary <code>requires</code> checks, and builtins. Overflow is reported separately: <code>indexed_sum</code>'s <code>total += xs[i]</code> can overflow, so it says <code>may_overflow: true</code>.</p>
-          <p class="lens-deep">Domain and contract obligations are discharged by a small interval and linear-arithmetic abstract interpreter (no SMT solver, no proof terms). A <code>total fn</code> vouches for named callees, not arbitrary function parameters. Proved checks are erased by default, and <code>--contracts=verify-proved</code> re-checks every proved fact at run time, aborting with <code>E_PROVER_SOUNDNESS_BUG</code> if the prover ever disagrees with reality.</p>
+          <p class="lens-deep">Domain and contract obligations are discharged by a small interval and difference-logic abstract interpreter (no runtime SMT solver, no proof terms). Its 64-bit arithmetic transfer functions are machine-checked in Lean 4 (62 theorems, 0 <code>sorry</code>) and Z3 (201 checks), while the Rust compiler, type system, and C runtime are tested rather than formally verified. A <code>total fn</code> vouches for named callees, not arbitrary function parameters. Proved checks are erased by default, and <code>--contracts=verify-proved</code> re-checks every proved fact at run time, aborting with <code>E_PROVER_SOUNDNESS_BUG</code> if the prover ever disagrees with reality.</p>
           <div class="code-card">
             <div class="code-header"><div class="code-header-left"><span class="code-filename">mean.ker, without the requires line</span></div></div>
 <div class="terminal-output"><span class="term-prompt">$ </span>ker check --strict mean.ker
@@ -1306,7 +1306,7 @@ sum = 50005000
         <div class="stack">
           <h3>A performance promise the compiler holds you to</h3>
           <p class="lens-simple">Reversing a 10,000-element list here allocates nothing: each cell of the old list becomes a cell of the new one. <code>@fbip(0)</code> turns that into a promise. If a later edit makes the function allocate, or a caller passes a list that something else still holds, the build fails instead of the program quietly getting slower.</p>
-          <p class="lens-deep">The <code>unique_reverse_10000</code> window reports <code>adt_allocs=0 adt_reuses=10000</code>; the list is still live there (<code>live_bytes=640128</code>), and the exit line returns to <code>live_bytes=0</code>. <code>@fbip(0)</code> is a static contract on both the function and its callers: the build fails with <code>E_FBIP</code> if the body could allocate or if any call site cannot be shown to pass a uniquely owned argument. Remove <code>@fbip(0)</code> and the exact same code accepts shared input and falls back to copy-on-write (the benchmark's aliased row uses unannotated <code>rev_cow_acc</code>: <a href="benchmarks.html#effects">2.000 ms vs &lt;1 ms</a> at 100,000 cells). The only run-time fallback inside <code>@fbip</code> is a multi-shot resume.</p>
+          <p class="lens-deep">The <code>unique_reverse_10000</code> window reports <code>adt_allocs=0 adt_reuses=10000</code>; the list is still live there (<code>live_bytes=640128</code>), and the exit line returns to <code>live_bytes=0</code>. <code>@fbip(0)</code> is a static contract on both the function and its callers: the build fails with <code>E_FBIP</code> if the body could allocate or if any call site cannot be shown to pass a uniquely owned argument. Remove <code>@fbip(0)</code> and the exact same code accepts shared input and falls back to copy-on-write (the benchmark's aliased row uses unannotated <code>rev_cow_acc</code>: <a href="benchmarks.html#effects">2.000 ms vs 1.000 ms</a> at 100,000 cells). The only run-time fallback inside <code>@fbip</code> is a multi-shot resume.</p>
           <div class="code-card">
             <div class="code-header"><div class="code-header-left"><span class="code-filename">push_front.ker: one fresh cell</span></div></div>
 <div class="terminal-output"><span class="term-prompt">$ </span>ker build -o push_front push_front.ker
@@ -1540,7 +1540,7 @@ age(forty) = Err(NotANumber("forty"))</div>
           </div>
           <div class="callout callout-warn">
             <div class="callout-title">What you give up</div>
-            Raw speed on mutation-heavy code: Rust's <code>slice::sort</code> sorts 1,000,000 random integers in 10.36 ms to Ker's 53.00 ms. Reference counts cost something on every share. No <code>unsafe</code>, no raw pointers, no control over layout, no <code>dyn Trait</code>, and C is reached only through declared <code>extern "C"</code> packages.
+            Raw speed on mutation-heavy code: Rust's <code>slice::sort</code> sorts 1,000,000 random integers in 10.85 ms to Ker's 54.00 ms. Reference counts cost something on every share. No <code>unsafe</code>, no raw pointers, no control over layout, no <code>dyn Trait</code>, and C is reached only through declared <code>extern "C"</code> packages.
           </div>
         </div>
       </div>
@@ -1680,22 +1680,22 @@ main = do
 
     <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="14.02 TF/s">14.02 TF/s</div>
-        <div class="kpi-label">4096² F32 matmul, Metal GPU, resident (excludes host↔GPU transfers)</div>
-        <div class="kpi-sub"><span data-bench="9.80 ms">9.80 ms</span> resident, <span data-bench="23.00 ms">23.00 ms</span> end to end. MLP step: <span data-bench="52.20x">52.20x</span> vs Ker's CPU backend (no external MLX/PyTorch baseline measured; NumPy is ~7x faster than Ker's CPU <code>accelerate</code> backend on the small MLP)</div>
+        <div class="kpi-value accent" data-bench="145.0 tok/s">145.0 tok/s</div>
+        <div class="kpi-label">Pure-Ker GPT-2 124M on Metal GPU (T=64, no KV cache)</div>
+        <div class="kpi-sub"><span data-bench="6.89 ms/tok">6.89 ms/tok</span> vs PyTorch MPS <span data-bench="5.42 ms/tok">5.42 ms/tok</span> &amp; MLX <span data-bench="3.32 ms/tok">3.32 ms/tok</span>; 4096² F32 <span data-bench="14.02 TF/s">14.02 TF/s</span> (<span data-bench="9.80 ms">9.80 ms</span> resident)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-value accent" data-bench="2.000 ms">2.000 ms</div>
         <div class="kpi-label">1,000,000 effect operations</div>
-        <div class="kpi-sub"><span data-bench="continuation_allocs=0">continuation_allocs=0</span> (1 ms clock resolution; C baseline <span data-bench="0.783 ms">0.783 ms</span>)</div>
+        <div class="kpi-sub"><span data-bench="continuation_allocs=0">continuation_allocs=0</span> (1 ms clock resolution; C baseline <span data-bench="0.781 ms">0.781 ms</span>)</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-value accent" data-bench="7.08x">7.08x</div>
+        <div class="kpi-value accent" data-bench="7.46x">7.46x</div>
         <div class="kpi-label"><code>par_map</code> on 8 threads</div>
-        <div class="kpi-sub"><span data-bench="14.83x speedup">14.83x speedup</span> on 18 cores</div>
+        <div class="kpi-sub"><span data-bench="13.77x speedup">13.77x speedup</span> on 18 cores</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-value ok" data-bench="79.00 ms">79.00 ms</div>
+        <div class="kpi-value ok" data-bench="83.00 ms">83.00 ms</div>
         <div class="kpi-label">ReDoS <code>(a+)+b</code> on a<sup>50,000</sup>c</div>
         <div class="kpi-sub">Python <code>re</code>: <span data-bench="TIMEOUT (>3000 ms)">TIMEOUT (&gt;3000 ms)</span></div>
       </div>
@@ -1706,7 +1706,7 @@ main = do
     <div class="grid-2 mt-2">
       <div class="callout callout-warn">
         <div class="callout-title">Where Ker is slower, today</div>
-        Rust leads on raw mutable throughput: <code>slice::sort</code> 10.36 ms vs Ker 53.00 ms on a million random integers; <code>HashMap</code> looks up a million random keys in 28.52 ms vs Ker's 123.00 ms. C-backed Python <code>re</code> scans ordinary text in 0.739 ms vs 67.00 ms for pure-Ker <code>std::regex</code>. NumPy's hand-written backprop beats Ker's compile-time AD on a small CPU MLP (0.568 ms vs 4.000 ms on <code>accelerate</code>, 17.00 ms on <code>reference</code>).
+        Rust leads on raw mutable throughput: <code>slice::sort</code> 10.85 ms vs Ker 54.00 ms on a million random integers; <code>HashMap</code> looks up a million random keys in 43.25 ms vs Ker's 182.00 ms. C-backed Python <code>re</code> scans ordinary text in 0.712 ms vs 69.00 ms for pure-Ker <code>std::regex</code>. On Apple Silicon GPUs, hand-tuned MLX (<code>@mx.compile</code>) and PyTorch MPS beat Ker's portable MPSGraph path on GPT-2 124M (3.32 and 5.42 vs 6.89 ms/tok), 2-layer NanoGPT training (1.212 and 2.841 vs 5.82 ms/step), and native F16 matmul (54.7–57.0 vs 13.62 TF/s). NumPy's hand-written backprop beats Ker's compile-time AD on a small CPU MLP (0.596 ms vs 2.000 ms on <code>accelerate</code>, 16.00 ms on <code>reference</code>).
       </div>
       <div class="callout callout-ok">
         <div class="callout-title">What the cost buys</div>
@@ -1934,7 +1934,7 @@ mode=dev target=default out=report.txt verbose=false</div>
     <div class="kpi-grid cols-5 mt-2">
       <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">external Rust crates</div><div class="kpi-sub">empty [dependencies]; one package in Cargo.lock</div></div>
       <div class="kpi-card"><div class="kpi-value ok">0</div><div class="kpi-label">build scripts or macros</div><div class="kpi-sub">E_BUILD_SCRIPT_FORBIDDEN</div></div>
-      <div class="kpi-card"><div class="kpi-value">1,316/1,316</div><div class="kpi-label">macOS tests</div><div class="kpi-sub">+ 86/86 on Linux, GCC 13</div></div>
+      <div class="kpi-card"><div class="kpi-value">1,362/1,362</div><div class="kpi-label">macOS tests</div><div class="kpi-sub">60 binaries, 0 ignored + CI Linux</div></div>
       <div class="kpi-card"><div class="kpi-value ok">PASS</div><div class="kpi-label">Automated T1–T6 red team</div><div class="kpi-sub">0 Critical / High / Medium</div></div>
       <div class="kpi-card"><div class="kpi-value accent">15/15</div><div class="kpi-label">site programs</div><div class="kpi-sub">re-verified on every site build</div></div>
     </div>

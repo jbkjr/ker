@@ -9,14 +9,14 @@
 
 | Property | Value |
 |---|---|
-| Timestamp | `2026-12-11 15:31:02 UTC` |
+| Timestamp | `2026-12-11 22:54:43 UTC` |
 | OS / Arch | `macOS-27.2.1-arm64-arm-64bit-Mach-O` (`arm64`) |
 | CPU | `Apple M5 Max` (18 logical cores) |
 | RAM | `64 GiB` |
 | Ker | `ker 1.2.0` (`ker build --release --opt 2`) |
 | C compiler | `Apple clang version 21.0.0 (clang-2100.4.1.1)` (`cc -std=c11 -O2`) |
 | Rust compiler | `rustc 1.100.1 (20ddd0171 2026-11-25)` (`rustc -O`) |
-| Python / NumPy | `Python 3.15.2`, NumPy `2.5.5` |
+| Python / NumPy | `Python 3.15.3`, NumPy `2.5.5` |
 
 ### Exact Reproduction Command
 
@@ -31,23 +31,23 @@ python3 benches/run_benchmarks.py --full --out BENCHMARKS.md
 
 | Distribution | Ker Unique | Ker Aliased (COW) | C `qsort` | C Stable Merge | Rust `slice::sort` | Python `sorted` |
 |---|---:|---:|---:|---:|---:|---:|
-| random | 4.000 ms | 4.000 ms | 5.234 ms | 2.930 ms | 1.512 ms | 12.60 ms |
-| sorted | <1 ms | <1 ms | 0.166 ms | 0.044 ms | 0.035 ms | 0.884 ms |
-| reverse | <1 ms | <1 ms | 0.795 ms | 1.385 ms | 0.051 ms | 0.573 ms |
-| duplicates | 3.000 ms | 3.000 ms | 0.966 ms | 2.747 ms | 0.298 ms | 4.037 ms |
+| random | 5.000 ms | 5.000 ms | 5.407 ms | 3.477 ms | 1.348 ms | 12.93 ms |
+| sorted | <1 ms | <1 ms | 0.178 ms | 0.045 ms | 0.036 ms | 1.161 ms |
+| reverse | <1 ms | <1 ms | 0.937 ms | 1.497 ms | 0.061 ms | 0.612 ms |
+| duplicates | 2.000 ms | 2.000 ms | 1.014 ms | 2.943 ms | 0.360 ms | 4.272 ms |
 
-*Peak RSS (N=100,000): Ker `4.88 MiB`, C `4.17 MiB`, Rust `3.67 MiB`, Python `39.09 MiB`.*
+*Peak RSS (N=100,000): Ker `4.88 MiB`, C `4.17 MiB`, Rust `5.22 MiB`, Python `39.17 MiB`.*
 
 ### N = 1,000,000
 
 | Distribution | Ker Unique | Ker Aliased (COW) | C `qsort` | C Stable Merge | Rust `slice::sort` | Python `sorted` |
 |---|---:|---:|---:|---:|---:|---:|
-| random | 53.00 ms | 53.00 ms | 59.17 ms | 34.30 ms | 10.36 ms | 172.59 ms |
-| sorted | <1 ms | <1 ms | 1.522 ms | 0.407 ms | 0.219 ms | 21.46 ms |
-| reverse | 1.000 ms | <1 ms | 7.522 ms | 15.82 ms | 0.321 ms | 6.229 ms |
-| duplicates | 25.00 ms | 24.00 ms | 9.342 ms | 32.94 ms | 1.790 ms | 42.07 ms |
+| random | 54.00 ms | 54.00 ms | 61.26 ms | 35.49 ms | 10.85 ms | 199.28 ms |
+| sorted | <1 ms | <1 ms | 1.773 ms | 0.412 ms | 0.235 ms | 23.61 ms |
+| reverse | 1.000 ms | 1.000 ms | 9.277 ms | 16.34 ms | 0.341 ms | 6.324 ms |
+| duplicates | 26.00 ms | 26.00 ms | 10.24 ms | 34.30 ms | 1.888 ms | 43.01 ms |
 
-*Peak RSS (N=1,000,000): Ker `26.11 MiB`, C `24.81 MiB`, Rust `17.44 MiB`, Python `133.83 MiB`.*
+*Peak RSS (N=1,000,000): Ker `26.11 MiB`, C `24.81 MiB`, Rust `17.44 MiB`, Python `133.5 MiB`.*
 
 **Honest note:** Rust's `slice::sort` (driftsort) and C `qsort` mutate raw buffers directly without reference-count checks or copy-on-write fallback; Ker's `Array::sort` gives persistent value semantics, sorting in place when unique (`rc == 1`) and transparently copying when aliased.
 
@@ -55,9 +55,9 @@ python3 benches/run_benchmarks.py --full --out BENCHMARKS.md
 
 | Distribution | Ker Unique | Ker Aliased | C Natural Merge (In-Place) | C Natural Merge (Copy) | Rust `Vec::sort` | Python `sorted` |
 |---|---:|---:|---:|---:|---:|---:|
-| random | 9.000 ms | 13.00 ms | 5.062 ms | 5.589 ms | 1.177 ms | 12.09 ms |
-| sorted | 1.000 ms | 3.000 ms | 0.089 ms | — | 0.028 ms | 0.887 ms |
-| reverse | 1.000 ms | 3.000 ms | 0.081 ms | — | 0.040 ms | 0.596 ms |
+| random | 15.00 ms | 25.00 ms | 5.159 ms | 5.713 ms | 1.199 ms | 12.80 ms |
+| sorted | 3.000 ms | 8.000 ms | 0.086 ms | — | 0.022 ms | 1.319 ms |
+| reverse | 2.000 ms | 8.000 ms | 0.086 ms | — | 0.032 ms | 0.615 ms |
 
 *Ker `--stats` (`list_sort_unique_random`): `allocs=0`, `adt_allocs=0`, `adt_reuses=0`.*
 **FBIP note:** Ker's `list::sort` dispatches directly to `kt_v6_list_sort` (stable bottom-up natural merge sort), relinking uniquely owned cons cells in place with `adt_allocs=0` and transparently copying from the first shared cell onward when aliased.
@@ -68,31 +68,31 @@ python3 benches/run_benchmarks.py --full --out BENCHMARKS.md
 
 | Workload | Ker `Dict` | Rust `HashMap` | Python `dict` | Notes / `--stats` |
 |---|---:|---:|---:|---|
-| Int insert (random) | 4.000 ms | 2.527 ms | 4.436 ms | Insertion-ordered + SipHash-1-3 |
-| Int lookup (random) | 4.000 ms | 1.033 ms | 11.65 ms |  |
-| Int insert (adversarial `i << 32`) | 4.000 ms | 2.274 ms | 12.67 ms | Identical low 32 bits; SipHash resilience |
-| Int lookup (adversarial `i << 32`) | 4.000 ms | 1.002 ms | 11.67 ms |  |
-| Int unique overwrite | 3.000 ms | 1.388 ms | 8.005 ms | `allocs=1` across 100,000 overwrites (in-place COW) |
-| Int shared COW overwrite | 29.00 ms (0.29 us/op) | n/a (mutable; full clone O(N)) | n/a (mutable; full copy O(N)) | Persistent snapshot preserved (`PLAN_V1` <= 5 us/op) |
-| String insert | 4.000 ms | 3.279 ms | 4.744 ms |  |
-| String lookup | 9.000 ms | 2.077 ms | 10.49 ms |  |
-| String unique overwrite | 6.000 ms | 2.831 ms | 7.999 ms | `allocs=1` across 100,000 overwrites |
-| String shared COW overwrite | 50.00 ms (0.50 us/op) | n/a (mutable) | n/a (mutable) | Persistent snapshot preserved |
+| Int insert (random) | 4.000 ms | 2.543 ms | 4.510 ms | Insertion-ordered + SipHash-1-3 |
+| Int lookup (random) | 5.000 ms | 1.098 ms | 25.19 ms |  |
+| Int insert (adversarial `i << 32`) | 4.000 ms | 2.336 ms | 11.81 ms | Identical low 32 bits; SipHash resilience |
+| Int lookup (adversarial `i << 32`) | 5.000 ms | 1.071 ms | 21.30 ms |  |
+| Int unique overwrite | 4.000 ms | 1.375 ms | 15.93 ms | `allocs=1` across 100,000 overwrites (in-place COW) |
+| Int shared COW overwrite | 35.00 ms (0.35 us/op) | n/a (mutable; full clone O(N)) | n/a (mutable; full copy O(N)) | Persistent snapshot preserved (`PLAN_V1` <= 5 us/op) |
+| String insert | 5.000 ms | 3.463 ms | 5.130 ms |  |
+| String lookup | 17.00 ms | 3.462 ms | 27.13 ms |  |
+| String unique overwrite | 12.00 ms | 3.523 ms | 18.41 ms | `allocs=1` across 100,000 overwrites |
+| String shared COW overwrite | 76.00 ms (0.76 us/op) | n/a (mutable) | n/a (mutable) | Persistent snapshot preserved |
 
 ### N = 1,000,000 (overwrite ops = 100,000)
 
 | Workload | Ker `Dict` | Rust `HashMap` | Python `dict` | Notes / `--stats` |
 |---|---:|---:|---:|---|
-| Int insert (random) | 51.00 ms | 34.77 ms | 58.20 ms | Insertion-ordered + SipHash-1-3 |
-| Int lookup (random) | 123.00 ms | 28.52 ms | 463.05 ms |  |
-| Int insert (adversarial `i << 32`) | 49.00 ms | 31.59 ms | 316.90 ms | Identical low 32 bits; SipHash resilience |
-| Int lookup (adversarial `i << 32`) | 124.00 ms | 26.04 ms | 530.44 ms |  |
-| Int unique overwrite | 10.00 ms | 2.471 ms | 40.93 ms | `allocs=1` across 100,000 overwrites (in-place COW) |
-| Int shared COW overwrite | 47.00 ms (0.47 us/op) | n/a (mutable; full clone O(N)) | n/a (mutable; full copy O(N)) | Persistent snapshot preserved (`PLAN_V1` <= 5 us/op) |
-| String insert | 62.00 ms | 59.25 ms | 88.31 ms |  |
-| String lookup | 230.00 ms | 99.03 ms | 467.24 ms |  |
-| String unique overwrite | 22.00 ms | 13.97 ms | 41.34 ms | `allocs=1` across 100,000 overwrites |
-| String shared COW overwrite | 92.00 ms (0.92 us/op) | n/a (mutable) | n/a (mutable) | Persistent snapshot preserved |
+| Int insert (random) | 67.00 ms | 36.66 ms | 82.91 ms | Insertion-ordered + SipHash-1-3 |
+| Int lookup (random) | 182.00 ms | 43.25 ms | 602.70 ms |  |
+| Int insert (adversarial `i << 32`) | 66.00 ms | 33.46 ms | 297.92 ms | Identical low 32 bits; SipHash resilience |
+| Int lookup (adversarial `i << 32`) | 182.00 ms | 42.70 ms | 606.29 ms |  |
+| Int unique overwrite | 15.00 ms | 4.424 ms | 54.01 ms | `allocs=1` across 100,000 overwrites (in-place COW) |
+| Int shared COW overwrite | 61.00 ms (0.61 us/op) | n/a (mutable; full clone O(N)) | n/a (mutable; full copy O(N)) | Persistent snapshot preserved (`PLAN_V1` <= 5 us/op) |
+| String insert | 76.00 ms | 76.51 ms | 130.51 ms |  |
+| String lookup | 289.00 ms | 126.03 ms | 617.26 ms |  |
+| String unique overwrite | 27.00 ms | 18.97 ms | 54.81 ms | `allocs=1` across 100,000 overwrites |
+| String shared COW overwrite | 109.00 ms (1.09 us/op) | n/a (mutable) | n/a (mutable) | Persistent snapshot preserved |
 
 **Honest note:** Rust `HashMap` is an unordered mutable flat SwissTable and typically leads on raw mutable insert/lookup throughput; Ker's `Dict` maintains Python insertion order AND O(1) persistent snapshots via wide-paged COW.
 
@@ -102,63 +102,63 @@ python3 benches/run_benchmarks.py --full --out BENCHMARKS.md
 
 | Workload | Ker `SortedDict` | Rust `BTreeMap` | Notes |
 |---|---:|---:|---|
-| Int insert | 7.000 ms | 6.856 ms | |
-| Int lookup | 7.000 ms | 6.309 ms | |
-| Int iterate | 1.000 ms | 0.215 ms | |
-| Int shared snapshot overwrite | 38.00 ms (0.38 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
-| String insert | 13.00 ms | 13.80 ms | |
-| String lookup | 18.00 ms | 15.18 ms | |
-| String iterate | 1.000 ms | 0.289 ms | |
-| String shared snapshot overwrite | 66.00 ms (0.66 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
+| Int insert | 8.000 ms | 6.830 ms | |
+| Int lookup | 7.000 ms | 6.665 ms | |
+| Int iterate | 1.000 ms | 0.214 ms | |
+| Int shared snapshot overwrite | 44.00 ms (0.44 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
+| String insert | 15.00 ms | 14.22 ms | |
+| String lookup | 28.00 ms | 23.40 ms | |
+| String iterate | 2.000 ms | 0.512 ms | |
+| String shared snapshot overwrite | 94.00 ms (0.94 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
 
 ### N = 1,000,000 (shared snapshot ops = 100,000)
 
 | Workload | Ker `SortedDict` | Rust `BTreeMap` | Notes |
 |---|---:|---:|---|
-| Int insert | 121.00 ms | 97.25 ms | |
-| Int lookup | 140.00 ms | 123.34 ms | |
-| Int iterate | 13.00 ms | 5.195 ms | |
-| Int shared snapshot overwrite | 67.00 ms (0.67 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
-| String insert | 253.00 ms | 280.99 ms | |
-| String lookup | 388.00 ms | 488.50 ms | |
-| String iterate | 18.00 ms | 12.73 ms | |
-| String shared snapshot overwrite | 123.00 ms (1.23 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
+| Int insert | 182.00 ms | 113.35 ms | |
+| Int lookup | 215.00 ms | 168.81 ms | |
+| Int iterate | 15.00 ms | 7.898 ms | |
+| Int shared snapshot overwrite | 76.00 ms (0.76 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
+| String insert | 368.00 ms | 356.35 ms | |
+| String lookup | 476.00 ms | 586.46 ms | |
+| String iterate | 20.00 ms | 14.71 ms | |
+| String shared snapshot overwrite | 142.00 ms (1.42 us/op) | n/a (mutable; clone O(N)) | O(log N) COW path copy |
 
 ## 5. `std::regex` (Pure-Ker Thompson NFA / PikeVM vs. Python `re`)
 
 | Workload | Ker `std::regex` | Python `re` | Notes |
 |---|---:|---:|---|
-| Normal email scan (2,000 lines) | 67.00 ms | 0.739 ms | C-implemented Python `re` is faster on simple non-backtracking scans |
+| Normal email scan (2,000 lines) | 69.00 ms | 0.712 ms | C-implemented Python `re` is faster on simple non-backtracking scans |
 | ReDoS `(a+)+b` on `a^10,000c` | 16.00 ms | TIMEOUT (>3000 ms) | Linear-time NFA vs backtracking |
-| ReDoS `(a+)+b` on `a^50,000c` | 79.00 ms | TIMEOUT (>3000 ms) | Linear scaling; immune to ReDoS |
-| Python `re` reference `(a+)+b` on `a^24c` | — | 595.73 ms | Shows exponential onset |
+| ReDoS `(a+)+b` on `a^50,000c` | 83.00 ms | TIMEOUT (>3000 ms) | Linear scaling; immune to ReDoS |
+| Python `re` reference `(a+)+b` on `a^24c` | — | 625.96 ms | Shows exponential onset |
 
 ## 6. Algebraic Effects & Perceus FBIP
 
 | Workload | Ker Native | Baseline | `--stats` Evidence |
 |---|---:|---:|---|
-| `Tail` state loop (1,000,000 steps) | 2.000 ms | C: 0.783 ms, Py: 36.40 ms | `continuation_allocs=0` |
+| `Tail` state loop (1,000,000 steps) | 2.000 ms | C: 0.781 ms, Py: 38.61 ms | `continuation_allocs=0` |
 | `Once` (`ctl`) depth 1 (1,000,000 ops) | 11.00 ms (11.0 ns/op) | — | `continuation_allocs=0` |
 | `Once` (`ctl`) depth 32 (200,000 ops) | 8.000 ms (40.0 ns/op) | — | `continuation_allocs=0` |
-| `Many` (`multi`) depth 1 (300,000 ops) | 23.00 ms (76.7 ns/op) | — | `continuation_allocs=1200000` |
-| `Many` (`multi`) depth 32 (30,000 ops) | 32.00 ms (1066.7 ns/op) | — | `continuation_allocs=1050000` |
+| `Many` (`multi`) depth 1 (300,000 ops) | 22.00 ms (73.3 ns/op) | — | `continuation_allocs=1200000` |
+| `Many` (`multi`) depth 32 (30,000 ops) | 31.00 ms (1033.3 ns/op) | — | `continuation_allocs=1050000` |
 | `@fbip(0)` List reverse unique (100,000 cells) | 1.000 ms | — | `adt_allocs=0`, `adt_reuses=100000` |
 | List reverse aliased worst-case (100,000 cells) | 2.000 ms | — | `adt_allocs=100000`, `adt_reuses=0` |
-| Red-Black Tree FBIP unique (50,000 inserts) | 23.00 ms | Rust `BTreeSet`: 3.250 ms | `adt_reuses=99414`, `adt_allocs=804701` |
-| Red-Black Tree FBIP aliased (50,000 inserts, all snapshots kept) | 27.00 ms | — | `adt_reuses=99414`, `adt_allocs=804701` |
-| Effect-based Reverse AD tape (100,000 ops) | 17.00 ms | constant stack | `allocs=703823`, `live_bytes=0` at exit |
-| Effect-based Reverse AD tape (1,000,000 ops) | 210.00 ms | constant stack | `allocs=7033874`, `live_bytes=0` at exit |
+| Red-Black Tree FBIP unique (50,000 inserts) | 20.00 ms | Rust `BTreeSet`: 2.982 ms | `adt_reuses=854114`, `adt_allocs=50001` |
+| Red-Black Tree FBIP aliased (50,000 inserts, all snapshots kept) | 27.00 ms | — | `adt_reuses=115588`, `adt_allocs=788527` |
+| Effect-based Reverse AD tape (100,000 ops) | 18.00 ms | constant stack | `allocs=703823`, `live_bytes=0` at exit |
+| Effect-based Reverse AD tape (1,000,000 ops) | 241.00 ms | constant stack | `allocs=7033874`, `live_bytes=0` at exit |
 
 ## 7. Multi-Core `par_map` Scaling (N = 2,048 items x 25,000 iters)
 
 | Threads | Ker `par_map` (`KER_THREADS`) | Ker Speedup | `libkerrt` `kt_par_map` | Runtime Speedup | Rust `std::thread::scope` | Rust Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 | 177.00 ms | 1.00x | 151.94 ms | 1.00x | 148.69 ms | 1.00x |
-| 2 | 90.00 ms | 1.97x | 76.06 ms | 2.00x | 75.41 ms | 1.97x |
-| 4 | 47.00 ms | 3.77x | 39.63 ms | 3.83x | 39.60 ms | 3.75x |
-| 8 | 25.00 ms | 7.08x | 21.15 ms | 7.18x | 20.07 ms | 7.41x |
+| 1 | 179.00 ms | 1.00x | 150.19 ms | 1.00x | 150.30 ms | 1.00x |
+| 2 | 92.00 ms | 1.95x | 76.60 ms | 1.96x | 76.75 ms | 1.96x |
+| 4 | 47.00 ms | 3.81x | 39.50 ms | 3.80x | 39.47 ms | 3.81x |
+| 8 | 24.00 ms | 7.46x | 20.11 ms | 7.47x | 20.15 ms | 7.46x |
 
-**End-to-end Ker binary (`map` vs `par_map` on 18 online cores):** `map` = 178.00 ms, `par_map` = 12.00 ms (14.83x speedup).
+**End-to-end Ker binary (`map` vs `par_map` on 18 online cores):** `map` = 179.00 ms, `par_map` = 13.00 ms (13.77x speedup).
 
 ## 8. CPU `Tensor` `matmul` & Compile-Time Reverse AD
 
@@ -168,19 +168,19 @@ Each cell is one batch of `xN` products timed together, divided by `N`: time per
 
 | Size / Dtype | Ker `reference` | Ker `accelerate` | NumPy |
 |---|---:|---:|---:|
-| 512x512 F64 | 221.67 ms/op (1.21 GF/s, x3) | 0.567 ms/op (473.71 GF/s, x60) | 0.468 ms/op (573.64 GF/s, x60) |
-| 512x512 F32 | 219.67 ms/op (1.22 GF/s, x3) | 0.160 ms/op (1677.72 GF/s, x200) | 0.190 ms/op (1410.59 GF/s, x200) |
-| 1024x1024 F64 | 1825.00 ms/op (1.18 GF/s, x2) | 3.267 ms/op (657.39 GF/s, x15) | 3.154 ms/op (680.80 GF/s, x15) |
-| 1024x1024 F32 | 1878.00 ms/op (1.14 GF/s, x2) | 0.800 ms/op (2684.35 GF/s, x40) | 1.287 ms/op (1668.76 GF/s, x40) |
+| 512x512 F64 | 224.33 ms/op (1.20 GF/s, x3) | 0.583 ms/op (460.18 GF/s, x60) | 0.698 ms/op (384.72 GF/s, x60) |
+| 512x512 F32 | 221.00 ms/op (1.21 GF/s, x3) | 0.165 ms/op (1626.88 GF/s, x200) | 0.192 ms/op (1399.81 GF/s, x200) |
+| 1024x1024 F64 | 1877.00 ms/op (1.14 GF/s, x2) | 3.400 ms/op (631.61 GF/s, x15) | 4.553 ms/op (471.64 GF/s, x15) |
+| 1024x1024 F32 | 1891.50 ms/op (1.14 GF/s, x2) | 0.825 ms/op (2603.01 GF/s, x40) | 1.373 ms/op (1564.57 GF/s, x40) |
 
 ### 8b. Compile-Time Reverse AD MLP Training Step (batch=32, 64->128->16, 10 SGD steps)
 
 | Engine | Total Time | Time / Step | Peak RSS |
 |---|---:|---:|---:|
-| Ker `ad::value_and_grad` (`reference`) | 17.00 ms | 1.700 ms | 3.38 MiB |
-| Ker `ad::value_and_grad` (`accelerate`) | 4.000 ms | 0.400 ms | 7.64 MiB |
-| NumPy hand-written backprop | 0.568 ms | 0.057 ms | 31.31 MiB |
-| Pure Python loops (3 steps) | 59.44 ms | 19.81 ms | — |
+| Ker `ad::value_and_grad` (`reference`) | 16.00 ms | 1.600 ms | 3.38 MiB |
+| Ker `ad::value_and_grad` (`accelerate`) | 2.000 ms | 0.200 ms | 7.17 MiB |
+| NumPy hand-written backprop | 0.596 ms | 0.060 ms | 31.23 MiB |
+| Pure Python loops (3 steps) | 60.28 ms | 20.09 ms | — |
 
 **Honest note:** NumPy delegates directly to Apple Accelerate / OpenBLAS for GEMM and avoids per-tensor reference-counting wrapper overhead on small intermediate buffers; Ker's `accelerate` backend reaches BLAS parity on large matmuls while giving static typed shapes and compile-time AD.
 
@@ -224,3 +224,31 @@ Each cell is one batch of `xN` products timed together, divided by `N`: time per
 1. *Every row is published verbatim, including small matrix sizes where Metal command-buffer dispatch overhead exceeds CPU AMX/BLAS. Resident GPU timings use differencing of two larger repetition batches (`rep_hi - rep_lo`, targeting >= 100 ms batch delta per trial) so integer-millisecond clock quantization typically stays below 1% (up to ~3.4% on the smallest 512/1024 matrices).*
 2. *Accumulation semantics: Ker CPU `F16` matmul is non-BLAS generic `dot_general` using Ker's locked `f64` round-once accumulation rule (bit-identical to the reference oracle), whereas Metal `F16` GEMM upcasts operands to `f32` for true hardware `f32` accumulation and exact IEEE-754 RNE downcast (preventing MPSGraph native `f16` partial-sum overflow and silent NaN loss, verified at open time by `4096x1.0`, `4096x0.1`, `[30000,30000,0]·[1,1,1]==60000`, and `[NaN,1,0]·[1,1,1]==NaN` probes). NumPy `float16` matmul is non-BLAS and accumulates in `f16`.*
 3. *MLP CPU effective throughput: the 20-step `ad::value_and_grad` MLP CPU baseline exhibits lower effective GFLOP/s than raw isolated single-GEMM Accelerate in section 9a because each step executes the full forward+backward AD graph (ReLU/mask, broadcast biases, elementwise scaling/loss, SGD updates, and intermediate host tensor allocations) around the GEMM calls, whereas Metal compiles the entire step into one fused MPSGraph executable with donated ping-pong device buffers.*
+
+### 9c. External Apple Silicon GPU Baselines: Ker Metal vs. MLX & PyTorch MPS (v1.2+)
+
+> Reproducible via:
+> ```sh
+> uv run --python 3.12 --with mlx --with torch --with transformers --with safetensors --with numpy \
+>   python3 benches/v12_mlx_torch_bench.py --ker target/release/ker --gpt2-dir ~/.cache/ker-gpt2
+> ```
+> Measured on the same Apple M5 Max (`MLX 0.32.5`, `PyTorch 2.15.0` MPS, `ker 1.2.0` `--release --opt 2`). Every Ker binary verifies `live_bytes=0` and `device_live_bytes=0`.
+
+#### Square GEMM (`4096 x 4096`, Resident / Chained)
+
+| Dtype | Ker Metal (Resident) | PyTorch MPS | MLX (Chained) | Notes |
+|:---|---:|---:|---:|---|
+| F32 | 9.80 ms (14.02 TF/s) | 10.36 ms (13.26 TF/s) | 3.59 ms (38.32 TF/s) | MLX defaults to M5 reduced-precision F32 (`1.47e-3` max abs diff vs NumPy; PyTorch MPS `0.0`) |
+| F16 | 10.09 ms (13.62 TF/s) | 2.41 ms (56.98 TF/s) | 2.51 ms (54.68 TF/s) | Ker upcasts F16 operands to F32 for hardware F32 accumulation + exact RNE downcast (prevents MPSGraph F16 overflow/NaN bugs) |
+
+#### End-to-End Neural Workloads (F32, Apple M5 Max)
+
+| Workload | Ker Metal | PyTorch MPS | MLX (`@mx.compile`) | MLX (Eager) | Verification & `--stats` |
+|:---|---:|---:|---:|---:|---|
+| 20-step MLP training (`B=256, D=1024`) | 15.0 ms (0.75 ms/step) | 11.60 ms (0.580 ms/step) | 12.81 ms (0.640 ms/step) | 15.49 ms (0.774 ms/step) | Ker loss `2.403642 -> 1.697358` matches PyTorch (`1.697357`); MLX `2.394538 -> 1.692744`; `device_donations=88` |
+| GPT-2 124M forward (`T=64`, no KV cache) | 6.89 ms/tok (145.0 tok/s) | 5.42 ms/tok (184.5 tok/s) | 3.32 ms/tok (301.4 tok/s) | 4.24 ms/tok (236.0 tok/s) | Pure Ker `packages/ker-nn` + `packages/ker-gpt`, 0 Python; top-5 IDs & 20 greedy tokens identical to PyTorch (max logit diff `4.58e-5`); `device_donations=240`, `live_bytes=0`, `device_live_bytes=0` |
+| NanoGPT 2-layer training (50 steps AdamW, `B=8, T=16, H=4, D=64, V=64`) | 291.0 ms (5.82 ms/step) | 142.06 ms (2.841 ms/step) | 60.61 ms (1.212 ms/step) | — | Compile-time `ad::value_and_grad` + `device::donate`; Ker loss `4.205897 -> 0.041992` vs PyTorch `0.041990` (MLX `0.038990`); `device_donations=150`, `0` misses, `live_bytes=0`, `device_live_bytes=0` |
+
+*Notes on §9c:*
+1. *Honest tradeoffs:* MLX (`@mx.compile`) leads by `2.08x` on GPT-2 124M forward (`3.32` vs `6.89 ms/tok`) and `4.80x` on 2-layer NanoGPT training (`1.212` vs `5.82 ms/step`), and PyTorch MPS leads by `1.27x` on GPT-2 (`5.42 ms/tok`) and `2.05x` on NanoGPT (`2.841 ms/step`). Both frameworks ship hand-tuned Metal kernels and native F16 matmul (`54.7–57.0 TF/s` vs Ker Metal `13.62 TF/s`), whereas Ker lowers portable StableHLO graphs through MPSGraph with zero vendor SDK links in `ker` or `libkerrt.a`.
+2. *Precision nuance:* On Apple M5 Max, `MLX 0.32.5` uses reduced-precision Metal 4 matmul by default on `float32` (`1.47e-3` max abs diff vs NumPy on a `256x1024 @ 1024x1024` probe, shifting the §9b MLP loss from `2.403642` to `2.394538`), while NumPy, PyTorch MPS (`0.0` diff), Ker CPU `accelerate`, and Ker Metal MPSGraph agree on full IEEE F32.
