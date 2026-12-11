@@ -340,6 +340,28 @@ impl<'r> Prover<'r> {
         hit
     }
 
+    /// Whether `e` may read a local in `mutated` (conservatively true for any
+    /// block or lambda body when `mutated` is non-empty).
+    pub(super) fn expr_mentions_any(&self, e: &Expr, mutated: &[NodeId]) -> bool {
+        if mutated.is_empty() {
+            return false;
+        }
+        if self.local(e).is_some_and(|id| mutated.contains(&id)) {
+            return true;
+        }
+        let mut hit = false;
+        crate::totality::for_each_child(e, &mut |c| match c {
+            Child::Expr(x) => hit = hit || self.expr_mentions_any(x, mutated),
+            Child::Block(_) => hit = true,
+        });
+        hit
+    }
+
+    /// Whether `e` may read a local mutated since mutation-log index `since`.
+    pub(super) fn expr_stale_since(&self, e: &Expr, env: &Env, since: usize) -> bool {
+        self.expr_mentions_any(e, &env.mutations[since..])
+    }
+
     /// Evaluate a contract condition: its abstract value and whether
     /// evaluating it may trap.
     pub(super) fn eval_cond(&mut self, e: &'r Expr, env: &mut Env) -> (AV, bool) {
@@ -793,8 +815,8 @@ impl<'r> Prover<'r> {
     }
 
     /// Extract `m` as a [`Linear`] expression after substituting formal `params`
-    /// with actual call `args`.
-    pub(super) fn eval_linear_subst(&self, e: &Expr, params: &[Param], args: &[&Expr], env: &Env) -> Option<Linear> {
+    /// with actual call `args` (skipping any argument marked stale in `arg_stale`).
+    pub(super) fn eval_linear_subst(&self, e: &Expr, params: &[Param], args: &[&Expr], arg_stale: &[bool], env: &Env) -> Option<Linear> {
         let e = unwrap_trivial(e);
         if !self.is_int(e) {
             return None;
@@ -803,6 +825,9 @@ impl<'r> Prover<'r> {
             let target = unwrap_trivial(target);
             if let Some(pid) = self.local(target) {
                 if let Some(idx) = params.iter().position(|p| p.id == pid) {
+                    if arg_stale.get(idx).copied().unwrap_or(false) {
+                        return None;
+                    }
                     let arg = unwrap_trivial(args[idx]);
                     if let Some(aid) = self.local(arg) {
                         return Some(Linear::Single(Atom::Len(aid), 0));
@@ -820,20 +845,23 @@ impl<'r> Prover<'r> {
             ExprKind::Var(_) => {
                 if let Some(pid) = self.local(e) {
                     if let Some(idx) = params.iter().position(|p| p.id == pid) {
+                        if arg_stale.get(idx).copied().unwrap_or(false) {
+                            return None;
+                        }
                         return self.eval_linear(args[idx], env);
                     }
                 }
                 self.eval_linear(e, env)
             }
-            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear_subst(x, params, args, env).and_then(Linear::neg),
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear_subst(x, params, args, arg_stale, env).and_then(Linear::neg),
             ExprKind::Binary(BinOp::Add, a, b) => {
-                let la = self.eval_linear_subst(a, params, args, env)?;
-                let lb = self.eval_linear_subst(b, params, args, env)?;
+                let la = self.eval_linear_subst(a, params, args, arg_stale, env)?;
+                let lb = self.eval_linear_subst(b, params, args, arg_stale, env)?;
                 la.add(lb)
             }
             ExprKind::Binary(BinOp::Sub, a, b) => {
-                let la = self.eval_linear_subst(a, params, args, env)?;
-                let lb = self.eval_linear_subst(b, params, args, env)?;
+                let la = self.eval_linear_subst(a, params, args, arg_stale, env)?;
+                let lb = self.eval_linear_subst(b, params, args, arg_stale, env)?;
                 la.sub(lb)
             }
             _ => self.eval_linear(e, env),
@@ -843,7 +871,7 @@ impl<'r> Prover<'r> {
     /// v0.8-final (Fable H2): `with x <- tensor::sized(xs)` opens a rank-1
     /// tensor of `len(xs)` elements, so `tensor::len(x) == len(xs)`: a
     /// `requires` or guard on either length bounds `tensor::window(x, ..)`.
-    fn bind_sized_len(&self, id: NodeId, expr: &Expr, env: &mut Env) {
+    fn bind_sized_len(&self, id: NodeId, expr: &Expr, expr_mut: &HashSet<NodeId>, env: &mut Env) {
         let Some((callee, args)) = unwrap_trivial(expr).call_parts() else { return };
         let Some(Res::Value(ValueRef::Builtin(b))) = self.r.res.get(&callee.id) else { return };
         let bi = &self.r.builtins[b.index()];
@@ -852,15 +880,20 @@ impl<'r> Prover<'r> {
         }
         let xs = unwrap_trivial(args[0]);
         if let Some(src) = self.local(xs) {
-            env.add_eq(Atom::Len(id), Atom::Len(src), 0);
+            if !expr_mut.contains(&src) {
+                env.add_eq(Atom::Len(id), Atom::Len(src), 0);
+            }
         } else if let ExprKind::Array(items) = &xs.kind {
             env.add_eq(Atom::Len(id), Atom::Zero, items.len() as i128);
         }
     }
 
     /// Record relational facts for `id = rhs` (from `let`, `var`, or whole `=`).
-    pub(super) fn bind_expr_facts(&self, id: NodeId, rhs: &Expr, env: &mut Env) {
+    /// `rhs_since` is `env.mutations.len()` before evaluating `rhs`, so facts
+    /// mentioning any local mutated while evaluating `rhs` are skipped.
+    pub(super) fn bind_expr_facts(&self, id: NodeId, rhs: &Expr, rhs_since: usize, env: &mut Env) {
         let rhs = unwrap_trivial(rhs);
+        let rhs_stale = self.expr_stale_since(rhs, env, rhs_since);
         // Transfer any synthetic Expr-atom bounds computed during evaluation of `rhs`.
         let expr_atom = Atom::Expr(rhs.id);
         let to_copy: Vec<(Atom, Atom, i128)> = env
@@ -880,7 +913,7 @@ impl<'r> Prover<'r> {
         for (u, v, w) in to_copy {
             env.add_edge(u, v, w);
         }
-        if !copied_expr_bounds {
+        if !copied_expr_bounds && !rhs_stale {
             if let Some(Linear::Single(a, c)) = self.eval_linear(rhs, env) {
                 if a != Atom::Local(id) {
                     env.add_eq(Atom::Local(id), a, c);
@@ -907,33 +940,41 @@ impl<'r> Prover<'r> {
             env.add_eq(Atom::Len(id), Atom::Zero, elems.len() as i128);
         } else if let ExprKind::Dict(entries) = &rhs.kind {
             for (k, _) in entries {
-                if let Some(ka) = self.key_atom(k) {
-                    env.add_has_key(id, ka);
-                }
-            }
-        } else if let Some(arr) = self.array_push_target(rhs) {
-            env.add_edge(Atom::Zero, Atom::Len(id), -1);
-            if let Some(arr_id) = self.local(arr) {
-                if arr_id != id {
-                    env.add_eq(Atom::Len(id), Atom::Len(arr_id), 1);
-                }
-            }
-        } else if let Some((d_expr, k_expr)) = self.dict_insert_target(rhs) {
-            env.add_edge(Atom::Zero, Atom::Len(id), -1);
-            if let Some(d_id) = self.local(d_expr) {
-                if d_id != id {
-                    let keys: Vec<KeyAtom> = env
-                        .has_key
-                        .iter()
-                        .filter_map(|(c_id, ka)| if *c_id == d_id { Some(ka.clone()) } else { None })
-                        .collect();
-                    for ka in keys {
+                if !self.expr_stale_since(k, env, rhs_since) {
+                    if let Some(ka) = self.key_atom(k) {
                         env.add_has_key(id, ka);
                     }
                 }
             }
-            if let Some(ka) = self.key_atom(k_expr) {
-                env.add_has_key(id, ka);
+        } else if let Some(arr) = self.array_push_target(rhs) {
+            env.add_edge(Atom::Zero, Atom::Len(id), -1);
+            if !self.expr_stale_since(arr, env, rhs_since) {
+                if let Some(arr_id) = self.local(arr) {
+                    if arr_id != id {
+                        env.add_eq(Atom::Len(id), Atom::Len(arr_id), 1);
+                    }
+                }
+            }
+        } else if let Some((d_expr, k_expr)) = self.dict_insert_target(rhs) {
+            env.add_edge(Atom::Zero, Atom::Len(id), -1);
+            if !self.expr_stale_since(d_expr, env, rhs_since) {
+                if let Some(d_id) = self.local(d_expr) {
+                    if d_id != id {
+                        let keys: Vec<KeyAtom> = env
+                            .has_key
+                            .iter()
+                            .filter_map(|(c_id, ka)| if *c_id == d_id { Some(ka.clone()) } else { None })
+                            .collect();
+                        for ka in keys {
+                            env.add_has_key(id, ka);
+                        }
+                    }
+                }
+            }
+            if !self.expr_stale_since(k_expr, env, rhs_since) {
+                if let Some(ka) = self.key_atom(k_expr) {
+                    env.add_has_key(id, ka);
+                }
             }
         }
     }
@@ -1074,6 +1115,16 @@ impl<'r> Prover<'r> {
         }
     }
 
+    pub(super) fn prove_lt_len_iv(&self, idx_av: &AV, base: &Expr, env: &Env) -> bool {
+        let Some(hi) = idx_av.iv().hi else { return false };
+        let base = unwrap_trivial(base);
+        if let ExprKind::Array(elems) = &base.kind {
+            return (hi as i128) < elems.len() as i128;
+        }
+        let Some(bid) = self.local(base) else { return false };
+        env.diff_ub(Atom::Zero, Atom::Len(bid)).is_some_and(|w| w <= -(hi as i128) - 1)
+    }
+
     pub(super) fn prove_lt_len(&self, idx: &Expr, idx_av: &AV, base: &Expr, env: &Env) -> bool {
         let base = unwrap_trivial(base);
         if let ExprKind::Array(elems) = &base.kind {
@@ -1199,23 +1250,25 @@ impl<'r> Prover<'r> {
     }
 
     /// Check `for` loop iterator pattern (`range(lo, hi)`, `xs.indices()`, `xs.enumerate()`)
-    /// and inject sound loop-variable bounds into `env`.
+    /// and inject sound loop-variable bounds into `env`. Any local mutated while
+    /// evaluating `iter` itself (`iter_mut`) is excluded from symbolic bounds.
     pub(super) fn inject_for_bounds(
         &self,
         pat: &Pat,
         iter: &Expr,
         mut_val: &HashSet<NodeId>,
         mut_len: &HashSet<NodeId>,
+        iter_mut: &HashSet<NodeId>,
         env: &mut Env,
     ) {
         let iter = unwrap_trivial(iter);
         let Some((callee, args)) = iter.call_parts() else { return };
         let atom_invariant = |a: Atom| match a {
             Atom::Zero => true,
-            Atom::Local(id) => !mut_val.contains(&id),
-            Atom::Len(id) => !mut_len.contains(&id),
+            Atom::Local(id) => !mut_val.contains(&id) && !iter_mut.contains(&id),
+            Atom::Len(id) => !mut_len.contains(&id) && !iter_mut.contains(&id),
             // Any assignment to a `String` local changes its `char_len`.
-            Atom::CharLen(id) => !mut_val.contains(&id) && !mut_len.contains(&id),
+            Atom::CharLen(id) => !mut_val.contains(&id) && !mut_len.contains(&id) && !iter_mut.contains(&id),
             Atom::Expr(_) => false,
         };
         let first_var_in_pat = |p: &Pat| -> Option<NodeId> {
@@ -1263,7 +1316,7 @@ impl<'r> Prover<'r> {
                 env.insert(idx_id, AV::Int(Iv { lo: Some(0), hi: None }));
                 env.add_edge(Atom::Zero, Atom::Local(idx_id), 0);
                 if let Some(aid) = self.local(arr) {
-                    if !mut_len.contains(&aid) {
+                    if !mut_len.contains(&aid) && !iter_mut.contains(&aid) {
                         env.add_edge(Atom::Local(idx_id), Atom::Len(aid), -1);
                     }
                 } else if let ExprKind::Array(xs) = &unwrap_trivial(arr).kind {
@@ -1277,7 +1330,7 @@ impl<'r> Prover<'r> {
                 env.insert(idx_id, AV::Int(Iv { lo: Some(0), hi: None }));
                 env.add_edge(Atom::Zero, Atom::Local(idx_id), 0);
                 if let Some(aid) = self.local(arr) {
-                    if !mut_len.contains(&aid) {
+                    if !mut_len.contains(&aid) && !iter_mut.contains(&aid) {
                         env.add_edge(Atom::Local(idx_id), Atom::Len(aid), -1);
                     }
                 } else if let ExprKind::Array(xs) = &unwrap_trivial(arr).kind {
@@ -1403,21 +1456,22 @@ impl<'r> Prover<'r> {
             }
             match s {
                 Stmt::Let { pat, value, .. } => {
+                    let m_val = env2.mutations.len();
                     let v = self.eval(value, env2);
                     match &pat.kind {
                         PatKind::Var(_) => {
                             env2.insert(pat.id, v);
-                            self.bind_expr_facts(pat.id, value, env2);
+                            self.bind_expr_facts(pat.id, value, m_val, env2);
                         }
                         _ => bind_top(pat, env2),
                     }
                 }
                 Stmt::With { pat, expr, .. } => {
-                    self.eval(expr, env2);
+                    let (_, expr_mut) = self.eval_tracked(expr, env2);
                     if let Some(p) = pat {
                         bind_top(p, env2);
                         if matches!(p.kind, PatKind::Var(_)) {
-                            self.bind_sized_len(p.id, expr, env2);
+                            self.bind_sized_len(p.id, expr, &expr_mut, env2);
                         }
                     }
                     if let Some(wc) = self.r.with_crossings.get(&expr.id) {
@@ -1433,18 +1487,21 @@ impl<'r> Prover<'r> {
                     after_with = true;
                 }
                 Stmt::Var { id, value, .. } => {
+                    let m_val = env2.mutations.len();
                     let v = self.eval(value, env2);
                     env2.insert(*id, v);
-                    self.bind_expr_facts(*id, value, env2);
+                    self.bind_expr_facts(*id, value, m_val, env2);
                 }
                 Stmt::Assign { target, op, value, span } => {
-                    let mut seg_idx_vals: Vec<(usize, &Expr, AV)> = Vec::new();
+                    let mut seg_idx_vals: Vec<(usize, &Expr, AV, usize)> = Vec::new();
                     for (si, seg) in target.segs.iter().enumerate() {
                         if let PlaceSeg::Index(i) = seg {
+                            let m_i = env2.mutations.len();
                             let iv = self.eval(i, env2);
-                            seg_idx_vals.push((si, i, iv));
+                            seg_idx_vals.push((si, i, iv, m_i));
                         }
                     }
+                    let m_val = env2.mutations.len();
                     let v = self.eval(value, env2);
                     let root_base = match self.r.res.get(&target.id) {
                         Some(Res::Local(LocalId(base))) => Some(*base),
@@ -1457,8 +1514,9 @@ impl<'r> Prover<'r> {
                     let is_root_dict = matches!(&root_ty, Some(crate::types::Ty::Con(crate::types::TyCon::Adt(tid), _)) if self.r.modules[self.r.ty(*tid).module].is_std() && matches!(self.r.ty(*tid).name.as_str(), "Dict" | "SortedDict"));
                     // Check indexing obligations for place assignments inside
                     // `total fn` (and record every index site for `ker audit`).
+                    // Runtime evaluates index operands first, then `value`, then reads `root`.
                     if self.report_calls && !seg_idx_vals.is_empty() {
-                        for (si, ix, iv) in &seg_idx_vals {
+                        for (si, ix, iv, m_i) in &seg_idx_vals {
                             if *si == 0 {
                                 if root_base.is_some() {
                                     // `d[k] = v` on Dict/SortedDict is a total upsert!
@@ -1469,7 +1527,8 @@ impl<'r> Prover<'r> {
                                             kind: ExprKind::Var(Path::simple(target.name.clone(), target.name_span)),
                                             span: target.name_span,
                                         };
-                                        self.check_index_obligation(target.id, 1 + *si as u32, *span, &synthetic_base, root_ty.clone(), ix, iv, env2);
+                                        let idx_stale = self.expr_stale_since(ix, env2, *m_i);
+                                        self.check_index_obligation(target.id, 1 + *si as u32, *span, &synthetic_base, root_ty.clone(), ix, iv, false, idx_stale, env2);
                                     }
                                 }
                             } else {
@@ -1508,7 +1567,8 @@ impl<'r> Prover<'r> {
                                 env2.invalidate_keys(base);
                                 env2.add_edge(Atom::Zero, Atom::Len(base), -1);
                             } else if let Some(k_expr) = ins_self {
-                                let ka = self.key_atom(k_expr);
+                                let k_stale = self.expr_stale_since(k_expr, env2, m_val);
+                                let ka = if k_stale { None } else { self.key_atom(k_expr) };
                                 env2.insert(base, AV::Top);
                                 env2.invalidate_local(base);
                                 env2.invalidate_len(base);
@@ -1519,7 +1579,7 @@ impl<'r> Prover<'r> {
                             } else {
                                 env2.invalidate_var_full(base);
                                 env2.insert(base, v);
-                                self.bind_expr_facts(base, value, env2);
+                                self.bind_expr_facts(base, value, m_val, env2);
                             }
                         } else if op.is_none() && target.segs.len() == 1 && matches!(target.segs[0], PlaceSeg::Index(_)) {
                             if is_root_array {
@@ -1527,9 +1587,12 @@ impl<'r> Prover<'r> {
                                 env2.insert(base, AV::Top);
                                 env2.invalidate_local(base);
                             } else if is_root_dict {
-                                // `d[k] = v` preserves existing keys and establishes `d.contains(k)` & `len(d) >= 1`!
-                                let ka = match &target.segs[0] {
-                                    PlaceSeg::Index(k_expr) => self.key_atom(k_expr),
+                                // `d[k] = v` preserves existing keys and establishes `d.contains(k)` & `len(d) >= 1`
+                                // unless `value` mutated a local referenced by `k` (or `k` itself mutated it).
+                                let ka = match (&target.segs[0], seg_idx_vals.first()) {
+                                    (PlaceSeg::Index(k_expr), Some((_, _, _, m_k))) if !self.expr_stale_since(k_expr, env2, *m_k) => {
+                                        self.key_atom(k_expr)
+                                    }
                                     _ => None,
                                 };
                                 env2.insert(base, AV::Top);
@@ -1659,25 +1722,31 @@ impl<'r> Prover<'r> {
                 _ => AV::Top,
             },
             ExprKind::Binary(BinOp::Pipe, ..) | ExprKind::Call(..) => {
-                let (callee, args) = self.call_args(e);
-                self.call(e, callee, &args, env)
+                self.call(e, env)
             }
             ExprKind::Binary(op, a, b) => {
                 match op {
                     BinOp::And | BinOp::Or => return self.eval_short_circuit(op, a, b, env),
                     _ => {}
                 }
+                let m_a = env.mutations.len();
                 let x = self.eval(a, env);
+                let m_b = env.mutations.len();
                 let y = self.eval(b, env);
+                let a_stale = self.expr_stale_since(a, env, m_a);
+                let b_stale = self.expr_stale_since(b, env, m_b);
                 if *op == BinOp::Mod {
-                    self.check_nonzero_divisor(e.id, e.span, "%", b, &y, env);
+                    self.check_nonzero_divisor(e.id, e.span, "%", b, &y, b_stale, env);
                     // Floored `%` by a positive `Int` is in `0..b` and cannot
                     // trap (only `b == 0` and `MIN % -1` could).
-                    if self.is_int(e) && self.prove_pos(b, &y, env) {
+                    let b_pos = if b_stale { y.iv().lo.is_some_and(|l| l > 0) } else { self.prove_pos(b, &y, env) };
+                    if self.is_int(e) && b_pos {
                         env.add_edge(Atom::Zero, Atom::Expr(e.id), 0);
-                        let below_b = self.eval_linear(b, env).and_then(Linear::as_atom_offset).and_then(|(ba, bc)| Some((ba, bc.checked_sub(1)?)));
-                        if let Some((ba, bc1)) = below_b {
-                            env.add_edge(Atom::Expr(e.id), ba, bc1);
+                        if !b_stale {
+                            let below_b = self.eval_linear(b, env).and_then(Linear::as_atom_offset).and_then(|(ba, bc)| Some((ba, bc.checked_sub(1)?)));
+                            if let Some((ba, bc1)) = below_b {
+                                env.add_edge(Atom::Expr(e.id), ba, bc1);
+                            }
                         }
                         return AV::Int(Iv { lo: Some(0), hi: y.iv().hi.and_then(|h| h.checked_sub(1)) });
                     }
@@ -1685,7 +1754,7 @@ impl<'r> Prover<'r> {
                     self.trap = true;
                     return AV::Top;
                 }
-                if *op == BinOp::Add {
+                if *op == BinOp::Add && env.mutations.len() == m_a {
                     self.record_midpoint_add_bounds(e, a, b, env);
                 }
                 if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne)
@@ -1709,17 +1778,18 @@ impl<'r> Prover<'r> {
                         _ => self.trap = true,
                     }
                 }
+                let sym = !a_stale && !b_stale;
                 match (op, x, y) {
                     (BinOp::Add, AV::Int(p), AV::Int(q)) => AV::Int(p.add(q)),
                     (BinOp::Sub, AV::Int(p), AV::Int(q)) => AV::Int(p.sub(q)),
                     (BinOp::Mul, AV::Int(p), AV::Int(q)) => AV::Int(p.mul(q)),
                     (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, AV::Int(p), AV::Int(q)) => {
-                        AV::Bool(compare(*op, p, q).or_else(|| self.compare_symbolic(*op, a, b, env)))
+                        AV::Bool(compare(*op, p, q).or_else(|| if sym { self.compare_symbolic(*op, a, b, env) } else { None }))
                     }
                     (BinOp::Eq, AV::Bool(Some(p)), AV::Bool(Some(q))) => AV::Bool(Some(p == q)),
                     (BinOp::Ne, AV::Bool(Some(p)), AV::Bool(Some(q))) => AV::Bool(Some(p != q)),
                     (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne, _, _) => {
-                        AV::Bool(self.compare_symbolic(*op, a, b, env))
+                        AV::Bool(if sym { self.compare_symbolic(*op, a, b, env) } else { None })
                     }
                     _ => AV::Top,
                 }
@@ -1797,10 +1867,14 @@ impl<'r> Prover<'r> {
                 AV::Top
             }
             ExprKind::Index(a, i) => {
+                let m_a = env.mutations.len();
                 self.eval(a, env);
+                let m_i = env.mutations.len();
                 let iv = self.eval(i, env);
+                let a_stale = self.expr_stale_since(a, env, m_a);
+                let i_stale = self.expr_stale_since(i, env, m_i);
                 let base_ty = self.typed.expr_types.get(&a.id).map(|t| self.typed.subst.zonk(t));
-                self.check_index_obligation(e.id, 0, e.span, a, base_ty, i, &iv, env);
+                self.check_index_obligation(e.id, 0, e.span, a, base_ty, i, &iv, a_stale, i_stale, env);
                 // Out-of-bounds indexing traps.
                 self.trap = true;
                 AV::Top
@@ -1853,7 +1927,7 @@ impl<'r> Prover<'r> {
             }
             ExprKind::While { cond, body } => self.eval_while(cond, body, env),
             ExprKind::For { pat, iter, body } => {
-                self.eval(iter, env);
+                let (_, iter_mut) = self.eval_tracked(iter, env);
                 if self.diverged {
                     return AV::Top;
                 }
@@ -1875,7 +1949,7 @@ impl<'r> Prover<'r> {
                 invalidate_loop_vars(env);
                 let m = env.mark();
                 bind_top(pat, env);
-                self.inject_for_bounds(pat, iter, &mut_val, &mut_len, env);
+                self.inject_for_bounds(pat, iter, &mut_val, &mut_len, &iter_mut, env);
                 self.diverged = false;
                 self.eval_block(body, env);
                 env.undo(m);
@@ -2201,72 +2275,196 @@ impl<'r> Prover<'r> {
         AV::Top
     }
 
-    /// The callee and arguments of a call or pipe. A placeholder pipe
-    /// (`x |> f(_, y)`) passes `x` in the placeholder's position (Neon H4:
-    /// `call_parts` would prepend it, so `int::quot`/`array::dot` behind a
-    /// placeholder pipe recorded no obligation at all).
-    fn call_args(&self, e: &'r Expr) -> (&'r Expr, Vec<&'r Expr>) {
-        if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
-            if let (true, ExprKind::Call(f, args)) = (self.r.pipe_placeholders.contains(&e.id), &rhs.kind) {
-                let all = args.iter().map(|a| if matches!(a.kind, ExprKind::Placeholder) { &**lhs } else { a }).collect();
-                return (f, all);
-            }
-        }
-        e.call_parts().unwrap()
-    }
+    pub(super) fn call(&mut self, e: &'r Expr, env: &mut Env) -> AV {
+        // Evaluate callee and arguments in the exact runtime order of
+        // `src/lower/{expr,desugar}.rs`, tracking per-argument mutation marks so
+        // an earlier argument is never queried symbolically after a later
+        // subexpression mutates a local it mentions.
+        let mut all_args: Vec<&'r Expr> = Vec::new();
+        let mut vals: Vec<AV> = Vec::new();
+        let mut arg_marks: Vec<usize> = Vec::new();
+        let callee: &'r Expr;
+        let mut local_fn_id: Option<NodeId> = None;
+        let target: Option<ValueRef>;
 
-    pub(super) fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], env: &mut Env) -> AV {
+        if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
+            let (c, args) = e.call_parts().unwrap();
+            callee = c;
+            if let ExprKind::Field(base, _, _) = &callee.kind {
+                let m = env.mutations.len();
+                all_args.push(base);
+                vals.push(self.eval(base, env));
+                arg_marks.push(m);
+            }
+            for &a in &args {
+                let m = env.mutations.len();
+                all_args.push(a);
+                vals.push(self.eval(a, env));
+                arg_marks.push(m);
+            }
+            target = match dc {
+                crate::infer::DotCall::Fn(v) => Some(v),
+                crate::infer::DotCall::Method(tr, idx) => Some(ValueRef::Method(tr, idx)),
+            };
+        } else if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
+            if self.r.pipe_placeholders.contains(&e.id) {
+                if let ExprKind::Call(f, rhs_args) = &rhs.kind {
+                    callee = f;
+                    // `src/lower/desugar.rs`: evaluate `lhs` first, then non-name `f`, then non-placeholder args.
+                    let m_lhs = env.mutations.len();
+                    let lhs_v = self.eval(lhs, env);
+                    let f_is_name = matches!(f.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+                    if !f_is_name {
+                        self.eval(f, env);
+                        self.trap = true;
+                    }
+                    for a in rhs_args {
+                        if matches!(a.kind, ExprKind::Placeholder) {
+                            all_args.push(lhs);
+                            vals.push(lhs_v.clone());
+                            arg_marks.push(m_lhs);
+                        } else {
+                            let m = env.mutations.len();
+                            all_args.push(a);
+                            vals.push(self.eval(a, env));
+                            arg_marks.push(m);
+                        }
+                    }
+                    target = if !f_is_name {
+                        None
+                    } else {
+                        match self.r.res.get(&f.id) {
+                            Some(Res::Value(v)) => Some(*v),
+                            Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
+                                local_fn_id = Some(*b);
+                                None
+                            }
+                            _ => {
+                                self.trap = true;
+                                None
+                            }
+                        }
+                    };
+                } else {
+                    let (c, args) = e.call_parts().unwrap();
+                    callee = c;
+                    let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+                    if !callee_is_name {
+                        self.eval(callee, env);
+                        self.trap = true;
+                    }
+                    for &a in &args {
+                        let m = env.mutations.len();
+                        all_args.push(a);
+                        vals.push(self.eval(a, env));
+                        arg_marks.push(m);
+                    }
+                    target = if !callee_is_name {
+                        None
+                    } else {
+                        match self.r.res.get(&callee.id) {
+                            Some(Res::Value(v)) => Some(*v),
+                            Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
+                                local_fn_id = Some(*b);
+                                None
+                            }
+                            _ => {
+                                self.trap = true;
+                                None
+                            }
+                        }
+                    };
+                }
+            } else {
+                // Non-placeholder pipe lowers through `src/lower/expr.rs`: non-name callee first, then `lhs` and remaining args.
+                let (c, args) = e.call_parts().unwrap();
+                callee = c;
+                let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+                if !callee_is_name {
+                    self.eval(callee, env);
+                    self.trap = true;
+                }
+                for &a in &args {
+                    let m = env.mutations.len();
+                    all_args.push(a);
+                    vals.push(self.eval(a, env));
+                    arg_marks.push(m);
+                }
+                target = if !callee_is_name {
+                    None
+                } else {
+                    match self.r.res.get(&callee.id) {
+                        Some(Res::Value(v)) => Some(*v),
+                        Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
+                            local_fn_id = Some(*b);
+                            None
+                        }
+                        _ => {
+                            self.trap = true;
+                            None
+                        }
+                    }
+                };
+            }
+        } else {
+            let (c, args) = e.call_parts().unwrap();
+            callee = c;
+            // `src/lower/expr.rs`: evaluate non-name `callee` BEFORE `args`.
+            let callee_is_name = matches!(callee.kind, ExprKind::Var(_) | ExprKind::Ctor(_));
+            if !callee_is_name {
+                self.eval(callee, env);
+                self.trap = true;
+            }
+            for &a in &args {
+                let m = env.mutations.len();
+                all_args.push(a);
+                vals.push(self.eval(a, env));
+                arg_marks.push(m);
+            }
+            target = if !callee_is_name {
+                None
+            } else {
+                match self.r.res.get(&callee.id) {
+                    Some(Res::Value(v)) => Some(*v),
+                    Some(Res::Local(LocalId(b))) if self.local_fns.contains_key(b) => {
+                        local_fn_id = Some(*b);
+                        None
+                    }
+                    _ => {
+                        self.trap = true;
+                        None
+                    }
+                }
+            };
+        }
+
         // A generic `std` function at a user type runs that type's impls
         // (`dict::insert` at a user key type runs its `Eq`/`Ord`), which may trap.
         if self.dispatches_user_impl(e.id) || self.dispatches_user_impl(callee.id) {
             self.trap = true;
         }
-        // Resolve receiver dot-calls (`x.foo(a, b)`) into `(target, all_args)` first.
-        let mut all_args: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
-        let mut vals: Vec<AV> = Vec::with_capacity(args.len() + 1);
-        let target: Option<ValueRef> = if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
-            if let ExprKind::Field(base, _, _) = &callee.kind {
-                all_args.push(base);
-                vals.push(self.eval(base, env));
-            }
-            for &a in args {
-                all_args.push(a);
-                vals.push(self.eval(a, env));
-            }
-            match dc {
-                crate::infer::DotCall::Fn(v) => Some(v),
-                crate::infer::DotCall::Method(tr, idx) => Some(ValueRef::Method(tr, idx)),
-            }
-        } else {
-            for &a in args {
-                all_args.push(a);
-                vals.push(self.eval(a, env));
-            }
-            match (&callee.kind, self.r.res.get(&callee.id)) {
-                (ExprKind::Var(_) | ExprKind::Ctor(_), Some(Res::Value(v))) => Some(*v),
-                (ExprKind::Var(_), Some(Res::Local(LocalId(b)))) if self.local_fns.contains_key(b) => {
-                    if let Some(dec) = self.cur_decreases.clone() {
-                        if dec.local_id == Some(*b) {
-                            self.check_total_decreases_call(e.span, &dec, &all_args, env);
-                        }
-                    }
-                    // Review S14: call-site checks for local functions too.
-                    let (f, f_src) = self.local_fns[b];
-                    self.check_call_site(e, f, f_src, &all_args, &vals, env);
-                    self.check_total_callee(e.span, f, f_src);
-                    self.invalidate_captured_vars(env);
-                    // Its body is not summarized (it may capture); assume a trap.
-                    self.trap = true;
-                    return AV::Top;
-                }
-                _ => {
-                    self.eval(callee, env);
-                    // An unknown (first-class) callee may do anything.
-                    self.trap = true;
-                    None
+
+        let arg_stale: Vec<bool> = all_args
+            .iter()
+            .zip(&arg_marks)
+            .map(|(a, &m)| self.expr_stale_since(a, env, m))
+            .collect();
+
+        if let Some(b) = local_fn_id {
+            if let Some(dec) = self.cur_decreases.clone() {
+                if dec.local_id == Some(b) {
+                    self.check_total_decreases_call(e.span, &dec, &all_args, &arg_stale, env);
                 }
             }
-        };
+            // Review S14: call-site checks for local functions too.
+            let (f, f_src) = self.local_fns[&b];
+            self.check_call_site(e, f, f_src, &all_args, &vals, &arg_stale, env);
+            self.check_total_callee(e.span, f, f_src);
+            self.invalidate_captured_vars(env);
+            // Its body is not summarized (it may capture); assume a trap.
+            self.trap = true;
+            return AV::Top;
+        }
 
         // Check collection membership predicates (`d.contains(k)`, `c.has(k)`, `xs.has(i)`).
         if let Some((coll, key, is_array_has)) = self.membership_call(e) {
@@ -2276,15 +2474,28 @@ impl<'r> Prover<'r> {
                 self.invalidate_captured_vars(env);
                 self.trap = true;
             }
-            if is_array_has {
-                let key_av = vals.get(1).cloned().unwrap_or(AV::Top);
-                if self.prove_has_key(coll, key, env)
-                    || (self.prove_nonneg(key, &key_av, env) && self.prove_lt_len(key, &key_av, coll, env))
-                {
+            let coll_stale = arg_stale.first().copied().unwrap_or(false);
+            let key_stale = arg_stale.get(1).copied().unwrap_or(false);
+            if !coll_stale {
+                if is_array_has {
+                    let key_av = vals.get(1).cloned().unwrap_or(AV::Top);
+                    let has_key = !key_stale && self.prove_has_key(coll, key, env);
+                    let nonneg = if key_stale {
+                        key_av.iv().lo.is_some_and(|l| l >= 0)
+                    } else {
+                        self.prove_nonneg(key, &key_av, env)
+                    };
+                    let lt_len = if key_stale {
+                        self.prove_lt_len_iv(&key_av, coll, env)
+                    } else {
+                        self.prove_lt_len(key, &key_av, coll, env)
+                    };
+                    if has_key || (nonneg && lt_len) {
+                        return AV::Bool(Some(true));
+                    }
+                } else if !key_stale && self.prove_has_key(coll, key, env) {
                     return AV::Bool(Some(true));
                 }
-            } else if self.prove_has_key(coll, key, env) {
-                return AV::Bool(Some(true));
             }
             return AV::Bool(None);
         }
@@ -2292,11 +2503,11 @@ impl<'r> Prover<'r> {
         match target {
             Some(ValueRef::Builtin(b)) => {
                 let (name, module) = (self.r.builtins[b.index()].name, self.r.builtins[b.index()].module);
-                self.check_builtin_domain(e.id, e.span, module, name, &all_args, &vals, env);
+                self.check_builtin_domain(e.id, e.span, module, name, &all_args, &vals, &arg_stale, env);
                 if module == Some("int") && matches!(name, "quot" | "rem") && all_args.len() == 2 {
                     let op_lbl = if name == "quot" { "int::quot" } else { "int::rem" };
-                    self.check_nonzero_divisor(e.id, e.span, op_lbl, all_args[1], &vals[1], env);
-                    if name == "quot" {
+                    self.check_nonzero_divisor(e.id, e.span, op_lbl, all_args[1], &vals[1], arg_stale[1], env);
+                    if name == "quot" && !arg_stale[0] && !arg_stale[1] {
                         self.record_div_expr_bounds(e, all_args[0], all_args[1], false, env);
                     }
                 }
@@ -2304,15 +2515,19 @@ impl<'r> Prover<'r> {
                     self.note_site(e.id, DomainKind::DotLength, 0, false);
                 }
                 if module == Some("array") && name == "dot" && all_args.len() == 2 && self.report_calls && self.in_total {
-                    let proved = match (self.local(all_args[0]), self.local(all_args[1])) {
-                        (Some(a), Some(b)) => {
-                            env.diff_ub(Atom::Len(a), Atom::Len(b)).is_some_and(|w| w <= 0)
-                                && env.diff_ub(Atom::Len(b), Atom::Len(a)).is_some_and(|w| w <= 0)
+                    let proved = if arg_stale[0] || arg_stale[1] {
+                        false
+                    } else {
+                        match (self.local(all_args[0]), self.local(all_args[1])) {
+                            (Some(a), Some(b)) => {
+                                env.diff_ub(Atom::Len(a), Atom::Len(b)).is_some_and(|w| w <= 0)
+                                    && env.diff_ub(Atom::Len(b), Atom::Len(a)).is_some_and(|w| w <= 0)
+                            }
+                            _ => match (&unwrap_trivial(all_args[0]).kind, &unwrap_trivial(all_args[1]).kind) {
+                                (ExprKind::Array(xs), ExprKind::Array(ys)) => xs.len() == ys.len(),
+                                _ => false,
+                            },
                         }
-                        _ => match (&unwrap_trivial(all_args[0]).kind, &unwrap_trivial(all_args[1]).kind) {
-                            (ExprKind::Array(xs), ExprKind::Array(ys)) => xs.len() == ys.len(),
-                            _ => false,
-                        },
                     };
                     self.note_site(e.id, DomainKind::DotLength, 0, proved);
                     if !proved {
@@ -2376,7 +2591,7 @@ impl<'r> Prover<'r> {
                     && all_args.len() == 2
                 {
                     let base_ty = self.typed.expr_types.get(&all_args[0].id).map(|t| self.typed.subst.zonk(t));
-                    self.check_index_obligation(e.id, 0, e.span, all_args[0], base_ty, all_args[1], &vals[1], env);
+                    self.check_index_obligation(e.id, 0, e.span, all_args[0], base_ty, all_args[1], &vals[1], arg_stale[0], arg_stale[1], env);
                 }
                 self.invalidate_captured_vars(env);
                 self.trap = true;
@@ -2385,7 +2600,7 @@ impl<'r> Prover<'r> {
             Some(ValueRef::Def(d)) if matches!(self.r.def(d).kind, DefKind::Fn) => {
                 if let Some(dec) = self.cur_decreases.clone() {
                     if dec.def == Some(d) {
-                        self.check_total_decreases_call(e.span, &dec, &all_args, env);
+                        self.check_total_decreases_call(e.span, &dec, &all_args, &arg_stale, env);
                     }
                 }
                 let Some(f) = self.r.fn_decl(d) else {
@@ -2398,9 +2613,9 @@ impl<'r> Prover<'r> {
                     self.trap = true;
                     return AV::Top;
                 }
-                self.check_call_site(e, f, self.r.def(d).source, &all_args, &vals, env);
+                self.check_call_site(e, f, self.r.def(d).source, &all_args, &vals, &arg_stale, env);
                 self.check_total_callee(e.span, f, self.r.def(d).source);
-                if self.r.def(d).is_std && self.r.def(d).name == "floor_div" && all_args.len() == 2 {
+                if self.r.def(d).is_std && self.r.def(d).name == "floor_div" && all_args.len() == 2 && !arg_stale[0] && !arg_stale[1] {
                     self.record_div_expr_bounds(e, all_args[0], all_args[1], true, env);
                 }
                 if self.r.def(d).is_std

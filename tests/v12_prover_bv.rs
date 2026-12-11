@@ -700,3 +700,98 @@ fn edge_boundaries_outside_the_contracts_fail_ordinarily() {
         assert_ordinary_failure(&format!("edge-{tag}"), &src, "E_CONTRACT_REQUIRES", "contract requires");
     }
 }
+
+#[test]
+fn callee_and_placeholder_pipe_evaluation_order_match_runtime() {
+    let callee_src = r#"
+fn id(n: Int) -> Int { n }
+fn bad() -> Int ensures result == 0 {
+  var x = 0
+  var r = 0
+  let _ = ({ x = 1; id })({ r = x; 0 })
+  r
+}
+fn main() ! Console { println(show(bad())) }
+"#;
+    let c = check(callee_src);
+    assert!(!c.ok() && c.diagnostics.iter().any(|d| d.code == "E_CONTRACT_FAILS"), "{}", c.render());
+
+    let pipe_src = r#"
+fn take2(a: Int, b: Int) -> Int { a + b }
+fn bad() -> Int ensures result == 0 {
+  var x = 0
+  var r = 0
+  let _ = { x = 1; 0 } |> take2({ r = x; 0 }, _)
+  r
+}
+fn main() ! Console { println(show(bad())) }
+"#;
+    let c2 = check(pipe_src);
+    assert!(!c2.ok() && c2.diagnostics.iter().any(|d| d.code == "E_CONTRACT_FAILS"), "{}", c2.render());
+}
+
+#[test]
+fn later_subexpression_mutations_do_not_make_earlier_operands_soundly_proved() {
+    let arg_mut_has = r#"
+fn bad() -> Bool ensures result {
+  var xs: Array[Int] = []
+  xs.has({ xs = [1, 2]; 0 })
+}
+fn main() ! Console { println(show(bad())) }
+"#;
+    assert_eq!(statuses(&check(arg_mut_has), "bad", ContractKind::Ensures), vec![ContractStatus::RuntimeCheck]);
+    assert_ordinary_failure("arg-mut-has", arg_mut_has, "E_CONTRACT_ENSURES", "contract ensures");
+
+    let bin_mut_mod = r#"
+fn bad(n: Int) -> Bool ensures result {
+  var x = n
+  x == (({ x = 0; 10 }) % 1)
+}
+fn main() ! Console { println(show(bad(42))) }
+"#;
+    assert_eq!(statuses(&check(bin_mut_mod), "bad", ContractKind::Ensures), vec![ContractStatus::RuntimeCheck]);
+    assert_ordinary_failure("bin-mut-mod", bin_mut_mod, "E_CONTRACT_ENSURES", "contract ensures");
+
+    let dict_assign_mut_key = r#"
+fn bad() -> Bool ensures result {
+  var d: Dict[String, Int] = [:]
+  var k = "a"
+  d[k] = { k = "b"; 1 }
+  d.contains(k)
+}
+fn main() ! Console { println(show(bad())) }
+"#;
+    assert_eq!(statuses(&check(dict_assign_mut_key), "bad", ContractKind::Ensures), vec![ContractStatus::RuntimeCheck]);
+    assert_ordinary_failure("dict-assign-mut-key", dict_assign_mut_key, "E_CONTRACT_ENSURES", "contract ensures");
+
+    let call_site_mut = r#"
+fn need_pos(a: Int, b: Int) -> Int requires a > 0 { a + b }
+total fn bad(n: Int) -> Int {
+  var x = n
+  need_pos(x, { x = 1; 0 })
+}
+"#;
+    let c_call = check(call_site_mut);
+    assert!(!c_call.ok() && c_call.diagnostics.iter().any(|d| d.code == "E_TOTAL_OBLIGATION"), "{}", c_call.render());
+
+    let index_mut_base = r#"
+total fn bad() -> Int {
+  var xs: Array[Int] = []
+  xs[{ xs = [1, 2]; 0 }]
+}
+"#;
+    let c_idx = check(index_mut_base);
+    assert!(!c_idx.ok() && c_idx.diagnostics.iter().any(|d| d.code == "E_TOTAL_OBLIGATION"), "{}", c_idx.render());
+
+    let for_range_mut = r#"
+total fn bad() -> Int {
+  var lo = 5
+  for i in range(lo, { lo = 10; 6 }) {
+    assert i >= 10
+  }
+  0
+}
+"#;
+    let c_for = check(for_range_mut);
+    assert!(!c_for.ok() && c_for.diagnostics.iter().any(|d| d.code == "E_TOTAL_OBLIGATION"), "{}", c_for.render());
+}

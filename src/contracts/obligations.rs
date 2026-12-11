@@ -1109,7 +1109,19 @@ impl<'r> Prover<'r> {
     /// Enforce indexing domain obligation inside a `total fn`, and record
     /// the site (`site`, `sub`: see [`DomainSite`]).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_index_obligation(&mut self, site: NodeId, sub: u32, span: Span, base: &Expr, base_ty: Option<crate::types::Ty>, idx: &Expr, idx_av: &AV, env: &Env) {
+    pub(super) fn check_index_obligation(
+        &mut self,
+        site: NodeId,
+        sub: u32,
+        span: Span,
+        base: &Expr,
+        base_ty: Option<crate::types::Ty>,
+        idx: &Expr,
+        idx_av: &AV,
+        base_stale: bool,
+        idx_stale: bool,
+        env: &Env,
+    ) {
         if !self.report_calls {
             return;
         }
@@ -1121,6 +1133,7 @@ impl<'r> Prover<'r> {
         }
         let b_s = crate::fmt::expr_to_string(base);
         let i_s = crate::fmt::expr_to_string(idx);
+        let has_key = !base_stale && !idx_stale && self.prove_has_key(base, idx, env);
         match base_ty {
             // v0.8: a tensor index is in range by its type (`Fin[n]`, a
             // `derive(Ix)` enum, or the runtime set the tensor is over).
@@ -1128,12 +1141,22 @@ impl<'r> Prover<'r> {
                 self.note_site(site, kind, sub, true);
             }
             Some(Ty::Con(TyCon::Array, _)) => {
-                if self.prove_has_key(base, idx, env) {
+                if has_key {
                     self.note_site(site, kind, sub, true);
                     return;
                 }
-                let nonneg = self.prove_nonneg(idx, idx_av, env);
-                let upper = self.prove_lt_len(idx, idx_av, base, env);
+                let nonneg = if idx_stale {
+                    idx_av.iv().lo.is_some_and(|l| l >= 0)
+                } else {
+                    self.prove_nonneg(idx, idx_av, env)
+                };
+                let upper = if base_stale {
+                    false
+                } else if idx_stale {
+                    self.prove_lt_len_iv(idx_av, base, env)
+                } else {
+                    self.prove_lt_len(idx, idx_av, base, env)
+                };
                 if nonneg && upper {
                     self.note_site(site, kind, sub, true);
                     return;
@@ -1164,7 +1187,7 @@ impl<'r> Prover<'r> {
                 if self.r.modules[self.r.ty(tid).module].is_std()
                     && matches!(self.r.ty(tid).name.as_str(), "Dict" | "SortedDict") =>
             {
-                if self.prove_has_key(base, idx, env) {
+                if has_key {
                     self.note_site(site, kind, sub, true);
                     return;
                 }
@@ -1185,7 +1208,7 @@ impl<'r> Prover<'r> {
                 );
             }
             _ => {
-                if self.prove_has_key(base, idx, env) {
+                if has_key {
                     self.note_site(site, kind, sub, true);
                     return;
                 }
@@ -1211,11 +1234,17 @@ impl<'r> Prover<'r> {
     /// Enforce non-zero divisor obligation inside a `total fn`, and record
     /// the site (the `%` or `int::quot`/`int::rem` call expression).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn check_nonzero_divisor(&mut self, site: NodeId, span: Span, op_label: &str, denom: &Expr, denom_av: &AV, env: &Env) {
+    pub(super) fn check_nonzero_divisor(&mut self, site: NodeId, span: Span, op_label: &str, denom: &Expr, denom_av: &AV, denom_stale: bool, env: &Env) {
         if !self.report_calls {
             return;
         }
-        let proved = self.in_total && self.prove_neq_zero(denom, denom_av, env);
+        let nz = if denom_stale {
+            let iv = denom_av.iv();
+            iv.lo.is_some_and(|l| l > 0) || iv.hi.is_some_and(|h| h < 0)
+        } else {
+            self.prove_neq_zero(denom, denom_av, env)
+        };
+        let proved = self.in_total && nz;
         self.note_site(site, DomainKind::Divisor, 0, proved);
         if proved || !self.in_total {
             return;
@@ -1238,11 +1267,14 @@ impl<'r> Prover<'r> {
     }
 
     /// `a <= b` from intervals or difference constraints.
-    fn prove_le(&self, a: &Expr, a_av: &AV, b: &Expr, b_av: &AV, env: &Env) -> bool {
+    fn prove_le(&self, a: &Expr, a_av: &AV, a_stale: bool, b: &Expr, b_av: &AV, b_stale: bool, env: &Env) -> bool {
         if let (Some(ah), Some(bl)) = (a_av.iv().hi, b_av.iv().lo) {
             if ah <= bl {
                 return true;
             }
+        }
+        if a_stale || b_stale {
+            return false;
         }
         match (self.eval_linear(a, env), self.eval_linear(b, env).and_then(|l| l.add(Linear::Const(1)))) {
             (Some(la), Some(lb)) => self.prove_linear_lt(la, lb, env),
@@ -1255,12 +1287,23 @@ impl<'r> Prover<'r> {
     /// `str::slice(s, a, b)` needs `0 <= a <= b <= str::char_len(s)`,
     /// `str::split(s, sep)` a non-empty `sep`, `bit_shl` / `bit_shr` a shift
     /// amount in `0..64`.
-    pub(super) fn check_builtin_domain(&mut self, site: NodeId, span: Span, module: Option<&str>, name: &str, args: &[&Expr], vals: &[AV], env: &Env) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_builtin_domain(
+        &mut self,
+        site: NodeId,
+        span: Span,
+        module: Option<&str>,
+        name: &str,
+        args: &[&Expr],
+        vals: &[AV],
+        arg_stale: &[bool],
+        env: &Env,
+    ) {
         if !self.report_calls {
             return;
         }
         if module == Some("tensor") {
-            return self.check_tensor_domain(site, span, name, args, vals, env);
+            return self.check_tensor_domain(site, span, name, args, vals, arg_stale, env);
         }
         let kind = match (module, name, args.len()) {
             (Some("str"), "slice", 3) => DomainKind::StrSlice,
@@ -1273,28 +1316,31 @@ impl<'r> Prover<'r> {
             return;
         }
         let av = |i: usize| vals.get(i).cloned().unwrap_or(AV::Top);
+        let stale = |i: usize| arg_stale.get(i).copied().unwrap_or(false);
         let s_of = |e: &Expr| crate::fmt::expr_to_string(e);
         let missing: Vec<String> = match kind {
             DomainKind::StrSlice => {
                 let (s, a, b) = (unwrap_trivial(args[0]), args[1], args[2]);
                 let mut miss = Vec::new();
-                if !self.prove_nonneg(a, &av(1), env) {
+                let a_nonneg = if stale(1) { av(1).iv().lo.is_some_and(|l| l >= 0) } else { self.prove_nonneg(a, &av(1), env) };
+                if !a_nonneg {
                     miss.push(format!("0 <= {}", s_of(a)));
                 }
-                if !self.prove_le(a, &av(1), b, &av(2), env) {
+                if !self.prove_le(a, &av(1), stale(1), b, &av(2), stale(2), env) {
                     miss.push(format!("{} <= {}", s_of(a), s_of(b)));
                 }
                 let chars = match (&s.kind, self.local(s)) {
                     (ExprKind::Str(lit), _) => Some(Linear::Const(lit.chars().count() as i128)),
-                    (_, Some(id)) => Some(Linear::Single(Atom::CharLen(id), 0)),
+                    (_, Some(id)) if !stale(0) => Some(Linear::Single(Atom::CharLen(id), 0)),
                     _ => None,
                 };
                 let upper = match (&s.kind, av(2).iv().hi) {
                     (ExprKind::Str(lit), Some(h)) if (h as i128) <= lit.chars().count() as i128 => true,
-                    _ => match (self.eval_linear(b, env), chars.and_then(|c| c.add(Linear::Const(1)))) {
+                    _ if !stale(2) => match (self.eval_linear(b, env), chars.and_then(|c| c.add(Linear::Const(1)))) {
                         (Some(lb), Some(lc)) => self.prove_linear_lt(lb, lc, env),
                         _ => false,
                     },
+                    _ => false,
                 };
                 if !upper {
                     miss.push(format!("{} <= str::char_len({})", s_of(b), s_of(s)));
@@ -1305,7 +1351,7 @@ impl<'r> Prover<'r> {
                 let sep = unwrap_trivial(args[1]);
                 let ok = match (&sep.kind, self.local(sep)) {
                     (ExprKind::Str(lit), _) => !lit.is_empty(),
-                    (_, Some(id)) => env.is_neq_zero(Atom::Len(id)) || self.prove_linear_pos(Linear::Single(Atom::Len(id), 0), env),
+                    (_, Some(id)) if !stale(1) => env.is_neq_zero(Atom::Len(id)) || self.prove_linear_pos(Linear::Single(Atom::Len(id), 0), env),
                     _ => false,
                 };
                 if ok {
@@ -1317,10 +1363,12 @@ impl<'r> Prover<'r> {
             _ => {
                 let n = args[1];
                 let mut miss = Vec::new();
-                if !self.prove_nonneg(n, &av(1), env) {
+                let n_nonneg = if stale(1) { av(1).iv().lo.is_some_and(|l| l >= 0) } else { self.prove_nonneg(n, &av(1), env) };
+                if !n_nonneg {
                     miss.push(format!("0 <= {}", s_of(n)));
                 }
-                let below = av(1).iv().hi.is_some_and(|h| h <= 63) || self.eval_linear(n, env).is_some_and(|l| self.prove_linear_lt(l, Linear::Const(64), env));
+                let below = av(1).iv().hi.is_some_and(|h| h <= 63)
+                    || (!stale(1) && self.eval_linear(n, env).is_some_and(|l| self.prove_linear_lt(l, Linear::Const(64), env)));
                 if !below {
                     miss.push(format!("{} < 64", s_of(n)));
                 }
@@ -1364,9 +1412,11 @@ impl<'r> Prover<'r> {
     /// Discharge is syntactic: literal arrays (inline, or a `let`-bound
     /// local), lengths the environment knows exactly, and the prover's
     /// interval and difference facts for `window` bounds.
-    pub(super) fn check_tensor_domain(&mut self, site: NodeId, span: Span, name: &str, args: &[&Expr], vals: &[AV], env: &Env) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_tensor_domain(&mut self, site: NodeId, span: Span, name: &str, args: &[&Expr], vals: &[AV], arg_stale: &[bool], env: &Env) {
         use crate::types::Ty;
         let av = |i: usize| vals.get(i).cloned().unwrap_or(AV::Top);
+        let stale = |i: usize| arg_stale.get(i).copied().unwrap_or(false);
         let s_of = |e: &Expr| crate::fmt::expr_to_string(e);
         let ty_of = |e: &Expr| self.typed.expr_types.get(&e.id).map(|t| self.typed.subst.zonk(t));
         let tensor_parts = |t: Option<Ty>| match t {
@@ -1387,7 +1437,7 @@ impl<'r> Prover<'r> {
             ("from_array", 1) => {
                 let want = tensor_parts(self.typed.expr_types.get(&site).map(|t| self.typed.subst.zonk(t)))
                     .and_then(|(_, s)| crate::tensor::lang::shape_axes(&s).iter().try_fold(1u64, |acc, a| acc.checked_mul(crate::tensor::lang::static_size(self.r, a)?)));
-                let ok = want.is_some_and(|n| self.array_len_is(args[0], n as i128, env));
+                let ok = !stale(0) && want.is_some_and(|n| self.array_len_is(args[0], n as i128, env));
                 (!ok).then(|| match want {
                     Some(n) => format!("len({}) == {}", s_of(args[0]), n),
                     None => format!("len({}) == the size of a shape known only at run time", s_of(args[0])),
@@ -1404,7 +1454,7 @@ impl<'r> Prover<'r> {
                     }
                     _ => None,
                 };
-                let ok = dims.and_then(|(r, c)| (r as i128).checked_mul(c as i128)).is_some_and(|n| self.array_len_is(args[0], n, env));
+                let ok = !stale(0) && dims.and_then(|(r, c)| (r as i128).checked_mul(c as i128)).is_some_and(|n| self.array_len_is(args[0], n, env));
                 (!ok).then(|| format!("the dims of {} multiply to len({})", s_of(args[1]), s_of(args[0])))
             }
             ("window", 3 | 4) => {
@@ -1414,18 +1464,29 @@ impl<'r> Prover<'r> {
                 // v0.8-final (Fable H2): a runtime-sized axis is bounded by
                 // the tensor's length atom (`tensor::len(x)`, equal to
                 // `len(xs)` for `with x <- tensor::sized(xs)`).
-                let dyn_len = rank1
-                    .filter(|d| *d < 0)
-                    .and_then(|_| self.local(unwrap_trivial(args[0])))
-                    .map(|id| Linear::Single(Atom::Len(id), 1));
+                let dyn_len = if stale(0) {
+                    None
+                } else {
+                    rank1
+                        .filter(|d| *d < 0)
+                        .and_then(|_| self.local(unwrap_trivial(args[0])))
+                        .map(|id| Linear::Single(Atom::Len(id), 1))
+                };
                 let mut miss = Vec::new();
-                if !self.prove_nonneg(start, &av(1), env) {
+                let start_nonneg = if stale(1) { av(1).iv().lo.is_some_and(|l| l >= 0) } else { self.prove_nonneg(start, &av(1), env) };
+                if !start_nonneg {
                     miss.push(format!("0 <= {}", s_of(start)));
                 }
-                if !self.prove_nonneg(len, &av(2), env) {
+                let len_nonneg = if stale(2) { av(2).iv().lo.is_some_and(|l| l >= 0) } else { self.prove_nonneg(len, &av(2), env) };
+                if !len_nonneg {
                     miss.push(format!("0 <= {}", s_of(len)));
                 }
-                let end = || self.eval_linear(start, env).zip(self.eval_linear(len, env)).and_then(|(a, b)| a.add(b));
+                let end = || {
+                    if stale(1) || stale(2) {
+                        return None;
+                    }
+                    self.eval_linear(start, env).zip(self.eval_linear(len, env)).and_then(|(a, b)| a.add(b))
+                };
                 let fits = match (dim, dyn_len) {
                     (Some(d), _) => {
                         let by_iv = matches!((av(1).iv().hi, av(2).iv().hi), (Some(a), Some(b)) if (a as i128) + (b as i128) <= d as i128);
@@ -1630,7 +1691,7 @@ impl<'r> Prover<'r> {
     }
 
     /// Enforce static `decreases` proof on a recursive call inside a `total fn`.
-    pub(super) fn check_total_decreases_call(&mut self, span: Span, dec: &TotalDecreases<'r>, args: &[&Expr], env: &Env) {
+    pub(super) fn check_total_decreases_call(&mut self, span: Span, dec: &TotalDecreases<'r>, args: &[&Expr], arg_stale: &[bool], env: &Env) {
         if !(self.report_calls && self.in_total) {
             return;
         }
@@ -1639,7 +1700,7 @@ impl<'r> Prover<'r> {
             return;
         }
         let m_entry = self.eval_linear(dec.measure, env);
-        let m_call = self.eval_linear_subst(dec.measure, dec.params, args, env);
+        let m_call = self.eval_linear_subst(dec.measure, dec.params, args, arg_stale, env);
         let ok = match (m_entry, m_call) {
             (Some(me), Some(mc)) => self.prove_linear_nonneg(mc, env) && self.prove_linear_lt(mc, me, env),
             _ => false,
@@ -1666,7 +1727,8 @@ impl<'r> Prover<'r> {
     /// report a certain violation (during the main walk) and record that the
     /// call may trap unless every precondition is known to hold. A callee
     /// with postconditions may trap on them too.
-    pub(super) fn check_call_site(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_call_site(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], arg_stale: &[bool], caller_env: &Env) {
         // An arity mismatch (already a type error) proves nothing; it used
         // to index past the argument list.
         if self.checking.contains(&f.id) || self.checking.len() > 16 || args.len() < f.params.len() || vals.len() < f.params.len() {
@@ -1674,25 +1736,39 @@ impl<'r> Prover<'r> {
             return;
         }
         self.checking.push(f.id);
-        self.check_call_site_inner(e, f, callee_source, args, vals, caller_env);
+        self.check_call_site_inner(e, f, callee_source, args, vals, arg_stale, caller_env);
         self.checking.pop();
     }
 
-    pub(super) fn check_call_site_inner(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], caller_env: &Env) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_call_site_inner(&mut self, e: &'r Expr, f: &'r FnDecl, callee_source: SourceId, args: &[&'r Expr], vals: &[AV], arg_stale: &[bool], caller_env: &Env) {
         let mut callee_env = Env::new();
         for (p, v) in f.params.iter().zip(vals) {
             callee_env.insert(p.id, v.clone());
         }
+        let stale = |j: usize| arg_stale.get(j).copied().unwrap_or(false);
         // Transfer symbolic relational, length, non-zero, and membership facts
-        // from the caller's arguments to the callee's parameters.
+        // from the caller's arguments to the callee's parameters, skipping any
+        // argument whose locals were mutated after it was evaluated.
         let arg_lins: Vec<Option<(Atom, i128)>> = args
             .iter()
-            .map(|a| self.eval_linear(a, caller_env).and_then(Linear::as_atom_offset))
+            .enumerate()
+            .map(|(j, a)| if stale(j) { None } else { self.eval_linear(a, caller_env).and_then(Linear::as_atom_offset) })
             .collect();
-        let arg_locals: Vec<Option<NodeId>> = args.iter().map(|a| self.local(a)).collect();
+        let arg_locals: Vec<Option<NodeId>> = args
+            .iter()
+            .enumerate()
+            .map(|(j, a)| if stale(j) { None } else { self.local(a) })
+            .collect();
         for (j, p) in f.params.iter().enumerate() {
             let arg = unwrap_trivial(args[j]);
-            if self.prove_neq_zero(arg, &vals[j], caller_env) {
+            let arg_nz = if stale(j) {
+                let iv = vals[j].iv();
+                iv.lo.is_some_and(|l| l > 0) || iv.hi.is_some_and(|h| h < 0)
+            } else {
+                self.prove_neq_zero(arg, &vals[j], caller_env)
+            };
+            if arg_nz {
                 callee_env.add_neq_zero(Atom::Local(p.id));
             }
             if let Some((u, c)) = arg_lins[j] {
@@ -1764,9 +1840,11 @@ impl<'r> Prover<'r> {
                         callee_env.add_has_key(pj, KeyAtom::Local(pk));
                     }
                 }
-                if let (Some(aj), Some(ka)) = (arg_locals[j], self.key_atom(args[k])) {
-                    if caller_env.has_membership(aj, &ka) {
-                        callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                if !stale(k) {
+                    if let (Some(aj), Some(ka)) = (arg_locals[j], self.key_atom(args[k])) {
+                        if caller_env.has_membership(aj, &ka) {
+                            callee_env.add_has_key(pj, KeyAtom::Local(pk));
+                        }
                     }
                 }
             }
