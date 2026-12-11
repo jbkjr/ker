@@ -7457,12 +7457,40 @@ fn has_live_borrow_of(
         .any(|bv| borrow_owners.get(bv) == Some(&owner))
 }
 
+/// The most blocks a reuse token is offered to below the block where its
+/// cell dies (keeps the matching linear in large functions).
+const REUSE_REGION_BLOCKS: usize = 64;
+
+/// Where an owned heap cell dies in its block: on entry (`at == None`, a
+/// branch target whose sibling still uses the cell) or right after
+/// instruction `at`.
+struct CellDeath {
+    at: Option<usize>,
+    cell: V,
+    layout: Layout,
+    span: SpanId,
+    /// Dies on entry to an arm of a `match` on it: when the arm is a
+    /// nullary constructor's, the cell is a shared singleton that never
+    /// yields a token, so it is offered constructions last.
+    scrutinee: bool,
+}
+
+/// Perceus reuse: turn each owned heap cell that dies into a reuse token
+/// (`DropReuse`) and build later same-sized cells from it (`AllocReuse`).
+///
+/// A token is offered to the rest of the block where its cell dies and to
+/// that block's region: the blocks below it entered only from it (through
+/// `if`/`match` branches, jumps, and the `ok` edge of calls and performs),
+/// a tree rooted at the block. Each `ConstructHeap` takes at most one
+/// token, and a token goes to constructions on pairwise disjoint paths
+/// only (no two in one block, none in a block below another's), so every
+/// dynamic path consumes it at most once. Pass 3 frees it (`FreeToken`) on
+/// every path that does not consume it: a branch that returns the old
+/// value, builds nothing, throws or aborts.
 fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
     let (live_in, live_after) = compute_raw_liveness(rf);
     let n_blocks = rf.blocks.len();
 
-    // Precompute single-predecessor map to also enable cross-Invoke/Perform reuse
-    // (where DropReuse precedes Invoke/Perform and Pass 3 emits FreeToken on abort!).
     let mut preds: Vec<Vec<B>> = vec![vec![]; n_blocks];
     for (bi, blk) in rf.blocks.iter().enumerate() {
         if let Some((term, _)) = &blk.end {
@@ -7471,139 +7499,82 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             }
         }
     }
+    // Construction sites per block (instruction indices).
+    let sites: Vec<Vec<usize>> = rf
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, op, _))| matches!(op, RawOp::ConstructHeap { .. }))
+                .map(|(j, _)| j)
+                .collect()
+        })
+        .collect();
 
-    // Track cells already turned into reuse tokens so a dead cell is consumed at most once.
-    let mut reused_cells: BTreeSet<V> = BTreeSet::new();
+    let reusable = |rf: &RawFun, cv: V| -> Option<Layout> {
+        if rf.immortal_vals.contains(&cv) {
+            return None;
+        }
+        let val = rf.vals[cv.index()];
+        match (val.mode, val.rep) {
+            (Mode::Owned, Rep::Ref(l)) => Some(l),
+            _ => None,
+        }
+    };
 
-    // 1. Same-block reuse matching (covers reverse_list Cons arm, in-place cell updates, etc.).
+    // Construction site -> the token it consumes.
+    let mut taken: BTreeMap<(usize, usize), (V, Layout)> = BTreeMap::new();
+    // Per block: DropReuse insertions `(insert_before_index, token, layout, cell, span)`.
+    let mut insertions: Vec<Vec<(usize, V, Layout, V, SpanId)>> = vec![vec![]; n_blocks];
+
+    // Collect cell deaths for every block first so Pass 1 can reserve all
+    // same-block rebuilds before Pass 2 propagates tokens from ancestor
+    // blocks into descendant control-flow regions (Astra High: an outer
+    // nullable cell must never steal a constructor from an inner matched cell).
+    let mut block_deaths: Vec<Vec<CellDeath>> = (0..n_blocks).map(|_| Vec::new()).collect();
     for bi in 0..n_blocks {
-        let inst_count = rf.blocks[bi].insts.len();
-        let mut insertions: Vec<(usize, V, Layout, V, SpanId)> = Vec::new();
-        let mut rewrites: BTreeMap<usize, Op> = BTreeMap::new();
-        // Candidate dead cells in this block: `(ready_after_idx, cell_v, layout, span)`.
-        let mut candidates: Vec<(usize, V, Layout, SpanId)> = Vec::new();
-
-        for ji in 0..inst_count {
-            let op = rf.blocks[bi].insts[ji].1.clone();
-            let span = rf.blocks[bi].insts[ji].2;
-            let live_after_j = &live_after[bi][ji];
-
-            // Check if this instruction is a ConstructHeap that can reuse an already-dead cell!
-            if let RawOp::ConstructHeap {
-                layout: dst_layout,
-                tag,
-                fields,
-            } = &op
-            {
-                let dst_layout = *dst_layout;
-                let tag = *tag;
-                let d = &layouts[dst_layout.index()];
-                if fields.len() == d.fields.len() {
-                    if let Some(pos) = candidates.iter().position(|&(_, cv, src_layout, _)| {
-                        !reused_cells.contains(&cv)
-                            && layouts_reuse_compatible(layouts, src_layout, dst_layout)
-                            && !fields.iter().any(|&(_, fv)| fv == cv)
-                    }) {
-                        let (ready_idx, dead_v, _, dspan) = candidates.remove(pos);
-                        reused_cells.insert(dead_v);
-                        let tok_v = rf.fresh_val(Val::owned(Rep::Token(dst_layout)));
-                        insertions.push((ready_idx, tok_v, dst_layout, dead_v, dspan));
-                        let ordered_vs: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
-                        rewrites.insert(
-                            ji,
-                            Op::AllocReuse(dst_layout, tok_v, tag, ordered_vs),
-                        );
-                    }
-                }
-            }
-
-            // Collect any owned Heap cell that became dead right after instruction `ji`!
-            // (Specifically cells read via Field/Dup whose last use + last borrow just ended.)
-            let op_used_vs = raw_op_uses(&op);
-            let mut potential_owners = Vec::new();
-            for uv in op_used_vs {
-                if let Some(&ov) = rf.borrow_owners.get(&uv) {
-                    potential_owners.push(ov);
-                }
-                potential_owners.push(uv);
-            }
-            // Note: do NOT treat an operand already consumed by `op` as a candidate for DropReuse.
-            let consumed_here = raw_op_consumed_set(&op, layouts);
-            for cv in potential_owners {
-                if consumed_here.contains(&cv)
-                    || reused_cells.contains(&cv)
-                    || rf.immortal_vals.contains(&cv)
-                {
-                    continue;
-                }
-                let val = rf.vals[cv.index()];
-                if val.mode == Mode::Owned {
-                    if let Rep::Ref(src_layout) = val.rep {
-                        if !live_after_j.contains(&cv)
-                            && !has_live_borrow_of(cv, live_after_j, &rf.borrow_owners)
-                            && !candidates.iter().any(|c| c.1 == cv)
-                        {
-                            candidates.push((ji, cv, src_layout, span));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Apply rewrites and DropReuse insertions (in reverse index order to keep indices valid).
-        for (ji, new_op) in rewrites {
-            rf.blocks[bi].insts[ji].1 = RawOp::Lir(new_op);
-        }
-        insertions.sort_by_key(|(idx, _, _, _, _)| *idx);
-        for (after_idx, tok_v, dst_layout, dead_v, dspan) in insertions.into_iter().rev() {
-            rf.blocks[bi].insts.insert(
-                after_idx + 1,
-                (
-                    vec![tok_v],
-                    RawOp::Lir(Op::DropReuse(dst_layout, dead_v)),
-                    dspan,
-                ),
-            );
-        }
-    }
-
-    // 2. Cross-Invoke / Cross-Perform reuse matching (dead cell in `b0` before Invoke/Perform,
-    //    matched against ConstructHeap in unique-predecessor `ok` block `b1`; Pass 3 inserts
-    //    `Op::FreeToken(tok)` automatically on the `abort` path!).
-    let (live_in2, live_after2) = compute_raw_liveness(rf);
-    for bi in 0..n_blocks {
-        // The chain of `ok` successors, each entered only from the one
-        // before (v0.3: `Cons(f(x), map(rest, f))` reuses `xs` across both
-        // the callback and the recursive call).
-        // Breadth first through normal-flow successors each entered only
-        // from the one before (an `if keep(x)` in `filter` sits between the
-        // cell's death and the `Cons`); Pass 3 frees the token on every path
-        // that does not use it.
-        let mut chain: Vec<B> = Vec::new();
-        let mut frontier: VecDeque<usize> = VecDeque::from([bi]);
-        while let Some(cur) = frontier.pop_front() {
-            let nexts: Vec<B> = match &rf.blocks[cur].end {
-                Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => vec![ok.0],
-                Some((Term::Jump(e), _)) if cur != bi => vec![e.0],
-                Some((Term::Branch(_, a, b), _)) if cur != bi => vec![a.0, b.0],
-                _ => vec![],
-            };
-            for next in nexts {
-                if chain.len() >= 8 || preds[next.index()].len() != 1 || next.index() == bi || chain.contains(&next) {
-                    continue;
-                }
-                chain.push(next);
-                frontier.push_back(next.index());
-            }
-        }
-        let Some(&ok_b) = chain.first() else {
+        let Some((_, end_span)) = rf.blocks[bi].end else {
             continue;
         };
-        // Find cells that died inside `bi` (not live on ANY successor of `bi`!).
-        let mut dead_in_bi: Vec<(usize, V, Layout, SpanId)> = Vec::new();
+        let mut deaths: Vec<CellDeath> = Vec::new();
+
+        // Cells live at the end of the only predecessor (an `if`/`match`)
+        // that this branch never uses: they die on entry.
+        if let [p] = preds[bi].as_slice() {
+            if let Some((pterm @ (Term::Branch(..) | Term::Switch(..)), _)) = &rf.blocks[p.index()].end {
+                let mut avail: BTreeSet<V> = BTreeSet::new();
+                for e in lir_term_edges(pterm) {
+                    avail.extend(&live_in[e.0.index()]);
+                    avail.extend(&e.1);
+                }
+                let into_bi: BTreeSet<V> = lir_term_edges(pterm)
+                    .into_iter()
+                    .filter(|e| e.0.index() == bi)
+                    .flat_map(|e| e.1.iter().copied())
+                    .collect();
+                for cv in avail {
+                    if live_in[bi].contains(&cv)
+                        || into_bi.contains(&cv)
+                        || has_live_borrow_of(cv, &live_in[bi], &rf.borrow_owners)
+                        || has_live_borrow_of(cv, &into_bi, &rf.borrow_owners)
+                    {
+                        continue;
+                    }
+                    if let Some(layout) = reusable(rf, cv) {
+                        let span = rf.blocks[bi].insts.first().map_or(end_span, |i| i.2);
+                        let scrutinee = matches!(pterm, Term::Switch(sv, ..) if *sv == cv);
+                        deaths.push(CellDeath { at: None, cell: cv, layout, span, scrutinee });
+                    }
+                }
+            }
+        }
+
+        // Cells whose last use (or last borrow) is an instruction of `bi`.
         for ji in 0..rf.blocks[bi].insts.len() {
             let (_, ref op, span) = rf.blocks[bi].insts[ji];
-            let live_j = &live_after2[bi][ji];
+            let live_j = &live_after[bi][ji];
             let consumed_here = raw_op_consumed_set(op, layouts);
             let mut potential_owners = Vec::new();
             for uv in raw_op_uses(op) {
@@ -7614,76 +7585,182 @@ fn insert_fbip_reuse(rf: &mut RawFun, layouts: &[LayoutDef]) {
             }
             for cv in potential_owners {
                 if consumed_here.contains(&cv)
-                    || reused_cells.contains(&cv)
-                    || rf.immortal_vals.contains(&cv)
+                    || live_j.contains(&cv)
+                    || has_live_borrow_of(cv, live_j, &rf.borrow_owners)
+                    || deaths.iter().any(|d| d.cell == cv)
                 {
                     continue;
                 }
-                let val = rf.vals[cv.index()];
-                if val.mode == Mode::Owned {
-                    if let Rep::Ref(src_layout) = val.rep {
-                        if !live_j.contains(&cv)
-                            && !has_live_borrow_of(cv, live_j, &rf.borrow_owners)
-                            && !live_in2[ok_b.index()].contains(&cv)
-                            && !dead_in_bi.iter().any(|c| c.1 == cv)
-                        {
-                            dead_in_bi.push((ji, cv, src_layout, span));
-                        }
-                    }
+                if let Some(layout) = reusable(rf, cv) {
+                    deaths.push(CellDeath { at: Some(ji), cell: cv, layout, span, scrutinee: false });
                 }
             }
         }
-        if dead_in_bi.is_empty() {
-            continue;
+        deaths.sort_by_key(|d| d.scrutinee);
+        block_deaths[bi] = deaths;
+    }
+
+    // Four-tier priority so known-heap cells (dereferenced in their block,
+    // `d.at.is_some()`) always claim reuse sites before unused entry deaths
+    // (`d.at.is_none()`, which may be unit/immortal tags like `Nil` or
+    // nullable outer variables), and within each tier same-block reuse runs
+    // before innermost-first descendant propagation:
+    //   Tier A1: `d.at.is_some()` same-block
+    //   Tier A2: `d.at.is_some()` cross-block (innermost first)
+    //   Tier B1: `d.at.is_none()` same-block
+    //   Tier B2: `d.at.is_none()` cross-block (innermost first)
+    let single_pred_depth = |mut cur: usize| -> usize {
+        let mut depth = 0usize;
+        let mut seen = BTreeSet::new();
+        while preds[cur].len() == 1 {
+            let p = preds[cur][0].index();
+            if !seen.insert(p) {
+                break;
+            }
+            depth += 1;
+            cur = p;
         }
-        let mut insertions = Vec::new();
-        let mut rewrites = BTreeMap::new();
-        let positions: Vec<(B, usize)> = chain.iter().flat_map(|&cb| (0..rf.blocks[cb.index()].insts.len()).map(move |kj| (cb, kj))).collect();
-        for (kb, kj) in positions {
-            let op_ok = rf.blocks[kb.index()].insts[kj].1.clone();
-            if let RawOp::ConstructHeap {
-                layout: dst_layout,
-                tag,
-                fields,
-            } = op_ok
-            {
-                let d = &layouts[dst_layout.index()];
-                if fields.len() == d.fields.len() {
-                    if let Some(pos) = dead_in_bi.iter().position(|&(_, cv, src_layout, _)| {
-                        !reused_cells.contains(&cv)
-                            && layouts_reuse_compatible(layouts, src_layout, dst_layout)
-                    }) {
-                        let (ready_idx, dead_v, _, dspan) = dead_in_bi.remove(pos);
-                        reused_cells.insert(dead_v);
-                        let tok_v = rf.fresh_val(Val::owned(Rep::Token(dst_layout)));
-                        insertions.push((ready_idx, tok_v, dst_layout, dead_v, dspan));
-                        let ordered_vs: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
-                        rewrites.insert(
-                            (kb, kj),
-                            Op::AllocReuse(dst_layout, tok_v, tag, ordered_vs),
-                        );
+        depth
+    };
+
+    let mut run_tier = |want_used: bool, taken: &mut BTreeMap<(usize, usize), (V, Layout)>, insertions: &mut [Vec<(usize, V, Layout, V, SpanId)>], block_deaths: &mut [Vec<CellDeath>]| {
+        // Same-block pass for this tier across all blocks first.
+        let mut cross_deaths: Vec<Vec<CellDeath>> = (0..n_blocks).map(|_| Vec::new()).collect();
+        for bi in 0..n_blocks {
+            let mut keep = Vec::new();
+            for d in std::mem::take(&mut block_deaths[bi]) {
+                if d.at.is_some() != want_used {
+                    keep.push(d);
+                    continue;
+                }
+                let first = d.at.map_or(0, |ji| ji + 1);
+                let mut matched_same = false;
+                for &kj in sites[bi].iter().filter(|&&kj| kj >= first) {
+                    if taken.contains_key(&(bi, kj)) {
+                        continue;
                     }
+                    let RawOp::ConstructHeap { layout: dst, fields, .. } = &rf.blocks[bi].insts[kj].1 else {
+                        continue;
+                    };
+                    let dst = *dst;
+                    if fields.len() != layouts[dst.index()].fields.len()
+                        || !layouts_reuse_compatible(layouts, d.layout, dst)
+                        || fields.iter().any(|&(_, fv)| fv == d.cell)
+                    {
+                        continue;
+                    }
+                    let tv = rf.fresh_val(Val::owned(Rep::Token(dst)));
+                    taken.insert((bi, kj), (tv, dst));
+                    insertions[bi].push((first, tv, dst, d.cell, d.span));
+                    matched_same = true;
+                    break;
+                }
+                if !matched_same {
+                    cross_deaths[bi].push(d);
+                }
+            }
+            block_deaths[bi] = keep;
+        }
+
+        // Cross-block descendant propagation for this tier, innermost blocks first.
+        let mut order: Vec<usize> = (0..n_blocks).filter(|&bi| !cross_deaths[bi].is_empty()).collect();
+        order.sort_by_key(|&bi| (std::cmp::Reverse(single_pred_depth(bi)), std::cmp::Reverse(bi)));
+
+        for bi in order {
+            let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut region: Vec<usize> = Vec::new();
+            let mut frontier: VecDeque<usize> = VecDeque::from([bi]);
+            while let Some(cur) = frontier.pop_front() {
+                let nexts: Vec<B> = match &rf.blocks[cur].end {
+                    Some((Term::Invoke { ok, .. }, _)) | Some((Term::Perform { ok, .. }, _)) => vec![ok.0],
+                    Some((Term::Jump(e), _)) => vec![e.0],
+                    Some((Term::Branch(_, a, b), _)) => vec![a.0, b.0],
+                    Some((Term::Switch(_, arms, def), _)) => arms.iter().map(|(_, e)| e.0).chain(std::iter::once(def.0)).collect(),
+                    _ => vec![],
+                };
+                for next in nexts {
+                    let ni = next.index();
+                    if region.len() >= REUSE_REGION_BLOCKS
+                        || ni == bi
+                        || preds[ni].len() != 1
+                        || parent.contains_key(&ni)
+                        || rf.blocks[ni].end.is_none()
+                    {
+                        continue;
+                    }
+                    parent.insert(ni, cur);
+                    region.push(ni);
+                    frontier.push_back(ni);
+                }
+            }
+            if region.is_empty() {
+                continue;
+            }
+            let above_or_same = |a: usize, b: usize| -> bool {
+                let mut cur = b;
+                loop {
+                    if cur == a {
+                        return true;
+                    }
+                    match parent.get(&cur) {
+                        Some(&up) => cur = up,
+                        None => return false,
+                    }
+                }
+            };
+
+            for d in std::mem::take(&mut cross_deaths[bi]) {
+                let first = d.at.map_or(0, |ji| ji + 1);
+                let candidates = region.iter().flat_map(|&rb| sites[rb].iter().map(move |&kj| (rb, kj)));
+                let mut consumers: Vec<(usize, usize)> = Vec::new();
+                let mut tok: Option<V> = None;
+                for (kb, kj) in candidates {
+                    if taken.contains_key(&(kb, kj))
+                        || consumers.iter().any(|&(cb, _)| above_or_same(cb, kb) || above_or_same(kb, cb))
+                    {
+                        continue;
+                    }
+                    let RawOp::ConstructHeap { layout: dst, fields, .. } = &rf.blocks[kb].insts[kj].1 else {
+                        continue;
+                    };
+                    let dst = *dst;
+                    if fields.len() != layouts[dst.index()].fields.len()
+                        || !layouts_reuse_compatible(layouts, d.layout, dst)
+                        || fields.iter().any(|&(_, fv)| fv == d.cell)
+                    {
+                        continue;
+                    }
+                    let tv = *tok.get_or_insert_with(|| rf.fresh_val(Val::owned(Rep::Token(dst))));
+                    taken.insert((kb, kj), (tv, dst));
+                    consumers.push((kb, kj));
+                }
+                if let Some(tv) = tok {
+                    let Rep::Token(tl) = rf.vals[tv.index()].rep else { unreachable!() };
+                    insertions[bi].push((first, tv, tl, d.cell, d.span));
                 }
             }
         }
-        for ((kb, kj), new_op) in rewrites {
-            rf.blocks[kb.index()].insts[kj].1 = RawOp::Lir(new_op);
+    };
+
+    run_tier(true, &mut taken, &mut insertions, &mut block_deaths);
+    run_tier(false, &mut taken, &mut insertions, &mut block_deaths);
+
+    // Apply: constructions become `AllocReuse`, then the `DropReuse`s go in
+    // (highest index first, so earlier indices stay valid).
+    for (&(kb, kj), &(tv, dst)) in &taken {
+        if let RawOp::ConstructHeap { tag, fields, .. } = &rf.blocks[kb].insts[kj].1 {
+            let ordered: Vec<V> = fields.iter().map(|&(_, v)| v).collect();
+            rf.blocks[kb].insts[kj].1 = RawOp::Lir(Op::AllocReuse(dst, tv, *tag, ordered));
         }
-        insertions.sort_by_key(|(idx, _, _, _, _)| *idx);
-        for (after_idx, tok_v, dst_layout, dead_v, dspan) in insertions.into_iter().rev() {
-            rf.blocks[bi].insts.insert(
-                after_idx + 1,
-                (
-                    vec![tok_v],
-                    RawOp::Lir(Op::DropReuse(dst_layout, dead_v)),
-                    dspan,
-                ),
-            );
+    }
+    for (bi, mut ins) in insertions.into_iter().enumerate() {
+        ins.sort_by_key(|(idx, ..)| *idx);
+        for (idx, tv, tl, cell, span) in ins.into_iter().rev() {
+            rf.blocks[bi].insts.insert(idx, (vec![tv], RawOp::Lir(Op::DropReuse(tl, cell)), span));
         }
     }
 
-    // 3. Lower any remaining unmatched RawOp::ConstructHeap into Op::Pack or Op::AllocTag!
-    let _ = live_in;
+    // Lower any remaining unmatched RawOp::ConstructHeap into Op::Pack or Op::AllocTag!
     for blk in &mut rf.blocks {
         for (_, op, _) in &mut blk.insts {
             if let RawOp::ConstructHeap {

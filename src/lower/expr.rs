@@ -241,6 +241,23 @@ impl<'r> Lowerer<'r> {
             }
             ExprKind::Match(s, arms) => {
                 let mut b = Vec::new();
+                // `match (e1, .., ek)`: evaluate the components left to
+                // right and match on them directly, never building the
+                // tuple (unless an arm binds all of it).
+                if let ExprKind::Tuple(items) = &s.kind {
+                    let sty = self.ety_surface(cx, s);
+                    let k = items.len();
+                    let split: Option<Vec<_>> = arms.iter().map(|arm| super::matching::split_tuple_pat(&arm.pat, k)).collect();
+                    if let (Ty::Tuple(ts), Some(split)) = (&sty, split) {
+                        if k > 0 && k == ts.len() {
+                            let atoms: Vec<Atom> = items.iter().map(|x| self.atom(cx, x, &mut b)).collect();
+                            let comps: Vec<(LocalId, Ty)> = atoms.into_iter().zip(ts).map(|(a, t)| (self.as_local(cx, a, self.ir(t), &mut b), t.clone())).collect();
+                            let rows: Vec<(&'r Pat, Option<&'r Expr>, ArmBody<'r>)> = arms.iter().map(|arm| (&arm.pat, arm.guard.as_ref(), ArmBody::Expr(&arm.body))).collect();
+                            let m = self.compile_match_tuple(cx, comps, sty.clone(), split, rows);
+                            return wrap(b, m);
+                        }
+                    }
+                }
                 let a = self.atom(cx, s, &mut b);
                 let sty = self.ety_surface(cx, s);
                 let l = self.as_local(cx, a, self.ir(&sty), &mut b);
