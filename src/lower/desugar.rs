@@ -745,6 +745,8 @@ pub(super) fn builtin_op(name: &str, module: Option<&str>) -> BuiltinOp {
         (Some("str"), "trim") => StrTrim,
         (Some("prim"), "codepoint_str") => StrFromCodepoint,
         (Some("prim"), "bytes_from_array") => BytesFromArray,
+        (Some("prim"), "bytes_get") => BytesGet,
+        (Some("prim"), "bytes_slice") => BytesSlice,
         (Some("prim"), "bytes_to_array") => BytesToArray,
         (Some("prim"), "bytes_from_str") => BytesFromStr,
         (Some("prim"), "bytes_is_utf8") => BytesIsUtf8,

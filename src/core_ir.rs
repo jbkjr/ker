@@ -859,6 +859,8 @@ pub enum BuiltinOp {
     BytesFromArray,
     /// v1.2 `prim::bytes_to_array(b)`: the byte values of `b`.
     BytesToArray,
+    BytesGet,
+    BytesSlice,
     /// v1.2 `prim::bytes_from_str(s)`: the UTF-8 bytes of `s`.
     BytesFromStr,
     /// v1.2 `prim::bytes_is_utf8(b)`: whether `b` is valid UTF-8.
@@ -981,6 +983,10 @@ pub enum TensorOp {
     FromArray(crate::tensor::DType),
     /// `(t) -> Array[e]`: the elements in row-major order.
     ToArray,
+    /// `(bytes, dims)` decodes the dtype's little-endian wire representation.
+    FromBytes(crate::tensor::DType),
+    /// `(tensor)` encodes contiguous row-major elements as little-endian bytes.
+    ToBytes,
     /// `(v: e, dims)`: every element `v`.
     Full(crate::tensor::DType),
     /// `(t) -> Array[Int]`.
@@ -1060,9 +1066,9 @@ impl TensorOp {
     pub fn arity(self) -> usize {
         use TensorOp::*;
         match self {
-            ToArray | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | ToScalar | FromScalar(_) => 1,
+            ToArray | ToBytes | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | ToScalar | FromScalar(_) => 1,
             Get(r) => 1 + r as usize,
-            FromArray(_) | Full(_) | Dim | Reshape | Permute | BroadcastTo | UnbroadcastTo | Binary(_) | Compare(_) | Scale | Softmax | MatMul | Bmm | Dot | SumAxes(_) => 2,
+            FromArray(_) | FromBytes(_) | Full(_) | Dim | Reshape | Permute | BroadcastTo | UnbroadcastTo | Binary(_) | Compare(_) | Scale | Softmax | MatMul | Bmm | Dot | SumAxes(_) => 2,
             Concat | Slice | Pad | Gather | Select | Conv2d => 3,
             ScatterAdd | ScatterAddInto | LayerNorm | Conv2dBackInput | Conv2dBackWeight => 4,
             DotGeneral => 6,
@@ -1112,7 +1118,7 @@ impl BuiltinOp {
             AdGrad | AdValueAndGrad | AdStopGradient => 1,
             AdJvp | AdVjp => 3,
             FloatSameBits => 2,
-            Approx | StrSlice | ArraySet => 3,
+            Approx | StrSlice | ArraySet | BytesSlice => 3,
             // v1.2 Wave 3: an extern's arity is its own (the validator reads
             // it from `Program::ffi`); the primitives around it take one.
             FfiOutAlloc | FfiIsNull | FfiClose => 1,

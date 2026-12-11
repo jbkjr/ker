@@ -192,6 +192,16 @@ impl DirTable {
         d.read_text(rel).map_err(|e| HostIoError::from_os_fs(&e, rel))
     }
 
+    pub fn dir_read_bytes(&mut self, handle: u64, rel: &str) -> Result<Vec<u8>, HostIoError> {
+        let d = self.reads.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() })?;
+        d.read_bytes(rel).map_err(|e| HostIoError::from_os_fs(&e, rel))
+    }
+
+    pub fn dir_read_range(&mut self, handle: u64, rel: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        let d = self.reads.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() })?;
+        d.read_range(rel, offset, len).map_err(|e| HostIoError::from_os_fs(&e, rel))
+    }
+
     pub fn dir_list_dir(&mut self, handle: u64, rel: &str) -> Result<Vec<String>, HostIoError> {
         let d = self.reads.get(&handle).ok_or_else(|| HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() })?;
         d.list_dir(rel).map_err(|e| HostIoError::from_os_fs(&e, rel))
@@ -398,6 +408,16 @@ pub trait HostEnv: Send {
     /// Read a UTF-8 file relative to an open `ReadDir` capability handle.
     fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
         let _ = (handle, path);
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Read the entire file as bytes relative to an open `ReadDir` handle.
+    fn dir_read_bytes(&mut self, handle: u64, path: &str) -> Result<Vec<u8>, HostIoError> {
+        let _ = (handle, path);
+        Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
+    }
+    /// Read exactly `len` bytes from `offset` relative to an open `ReadDir` handle.
+    fn dir_read_range(&mut self, handle: u64, path: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        let _ = (handle, path, offset, len);
         Err(HostIoError { kind: IoKind::PermissionDenied, message: "this host does not provide directory capabilities".into() })
     }
     /// List entries of a subdirectory relative to an open `ReadDir` handle.
@@ -1399,6 +1419,14 @@ impl HostEnv for StdHost {
         self.dirs.dir_read_text(handle, path)
     }
 
+    fn dir_read_bytes(&mut self, handle: u64, path: &str) -> Result<Vec<u8>, HostIoError> {
+        self.dirs.dir_read_bytes(handle, path)
+    }
+
+    fn dir_read_range(&mut self, handle: u64, path: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        self.dirs.dir_read_range(handle, path, offset, len)
+    }
+
     fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
         self.dirs.dir_list_dir(handle, path)
     }
@@ -1572,6 +1600,14 @@ impl HostEnv for CaptureHost {
 
     fn dir_read_text(&mut self, handle: u64, path: &str) -> Result<String, HostIoError> {
         self.dirs.lock().unwrap().dir_read_text(handle, path)
+    }
+
+    fn dir_read_bytes(&mut self, handle: u64, path: &str) -> Result<Vec<u8>, HostIoError> {
+        self.dirs.lock().unwrap().dir_read_bytes(handle, path)
+    }
+
+    fn dir_read_range(&mut self, handle: u64, path: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        self.dirs.lock().unwrap().dir_read_range(handle, path, offset, len)
     }
 
     fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {

@@ -83,6 +83,15 @@ impl DType {
         }
     }
 
+    fn byte_width(self) -> usize {
+        match self {
+            DType::F64 | DType::I64 => 8,
+            DType::F32 | DType::I32 => 4,
+            DType::BF16 | DType::F16 => 2,
+            DType::Bool => 1,
+        }
+    }
+
     /// Unit roundoff `u = 2^-p` (`p` counts the implicit bit); `0` for exact
     /// integer and boolean dtypes.
     pub fn unit_roundoff(self) -> f64 {
@@ -656,6 +665,22 @@ enum Nums {
     I(Vec<i64>),
 }
 
+// Widen a narrow IEEE NaN by shifting the sign and fraction directly.
+// A floating-point cast can quiet signaling NaNs and change their wire bits.
+fn widen_wire_nan(raw: u64, fraction_bits: u32, sign_bit: u32) -> f64 {
+    let sign = (raw >> sign_bit) << 63;
+    let fraction = (raw & ((1 << fraction_bits) - 1)) << (52 - fraction_bits);
+    f64::from_bits(sign | 0x7ff0_0000_0000_0000 | fraction)
+}
+
+fn narrow_wire_nan(value: f64, fraction_bits: u32, sign_bit: u32) -> u64 {
+    let raw = value.to_bits();
+    let sign = (raw >> 63) << sign_bit;
+    let fraction = ((raw & 0x000f_ffff_ffff_ffff) >> (52 - fraction_bits)).max(1);
+    let exponent = ((1 << (sign_bit - fraction_bits)) - 1) << fraction_bits;
+    sign | exponent | fraction
+}
+
 /// An immutable tensor value with canonical row-major storage.
 #[derive(Clone, Debug)]
 pub struct TensorVal {
@@ -683,6 +708,58 @@ impl TensorVal {
             (dt, _) => return Err(TensorError::DType(format!("storage does not match dtype {}", dt))),
         };
         Ok(TensorVal { dtype, shape, data })
+    }
+
+    /// Decode exact row-major bits in the little-endian wire representation.
+    pub fn from_le_bytes(dtype: DType, shape: &[usize], bytes: &[u8]) -> TResult<Self> {
+        let n = numel(shape)?;
+        let width = dtype.byte_width();
+        if n.checked_mul(width) != Some(bytes.len()) {
+            return shape_err(format!("shape {shape:?} with dtype {dtype} needs {n} elements of {width} bytes, got {} bytes", bytes.len()));
+        }
+        alloc_numel(shape)?;
+        let chunks = bytes.chunks_exact(width);
+        let data = match dtype {
+            DType::F64 => Data::F(chunks.map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect()),
+            DType::F32 => Data::F(chunks.map(|b| {
+                let bits = u32::from_le_bytes(b.try_into().unwrap());
+                if bits & 0x7fff_ffff > 0x7f80_0000 {
+                    widen_wire_nan(u64::from(bits), 23, 31)
+                } else {
+                    f32::from_bits(bits) as f64
+                }
+            }).collect()),
+            DType::BF16 | DType::F16 => Data::F(chunks.map(|b| {
+                let bits = u16::from_le_bytes(b.try_into().unwrap());
+                if dtype == DType::BF16 {
+                    if bits & 0x7fff > 0x7f80 { widen_wire_nan(u64::from(bits), 7, 15) } else { bf16_to_f32(bits) as f64 }
+                } else if bits & 0x7fff > 0x7c00 {
+                    widen_wire_nan(u64::from(bits), 10, 15)
+                } else {
+                    f16_to_f32(bits) as f64
+                }
+            }).collect()),
+            DType::I64 => Data::I(chunks.map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()),
+            DType::I32 => Data::I(chunks.map(|b| i64::from(i32::from_le_bytes(b.try_into().unwrap()))).collect()),
+            DType::Bool => {
+                if bytes.iter().any(|&b| b > 1) {
+                    return shape_err("Bool tensor bytes must be 0 or 1".into());
+                }
+                Data::B(bytes.iter().map(|&b| b == 1).collect())
+            }
+        };
+        // `build` rounds arithmetic results, which would quiet wire NaNs.
+        Ok(Self { dtype, shape: shape.to_vec(), data })
+    }
+
+    /// Encode exact row-major bits in the little-endian wire representation.
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        let width = self.dtype.byte_width();
+        let mut bytes = Vec::with_capacity(self.numel() * width);
+        for i in 0..self.numel() {
+            bytes.extend_from_slice(&self.bits(i).to_le_bytes()[..width]);
+        }
+        bytes
     }
 
     /// An `F64` tensor.
@@ -858,6 +935,9 @@ impl TensorVal {
     pub fn bits(&self, i: usize) -> u64 {
         match (&self.data, self.dtype) {
             (Data::F(v), DType::F64) => v[i].to_bits(),
+            (Data::F(v), DType::F32) if v[i].is_nan() => narrow_wire_nan(v[i], 23, 31),
+            (Data::F(v), DType::BF16) if v[i].is_nan() => narrow_wire_nan(v[i], 7, 15),
+            (Data::F(v), DType::F16) if v[i].is_nan() => narrow_wire_nan(v[i], 10, 15),
             (Data::F(v), DType::F32) => (v[i] as f32).to_bits() as u64,
             (Data::F(v), DType::BF16) => f64_to_bf16(v[i]) as u64,
             (Data::F(v), _) => f64_to_f16(v[i]) as u64,

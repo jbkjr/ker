@@ -12,7 +12,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,16 +445,34 @@ impl Root {
         Ok((self.directory(&parts)?, leaf))
     }
 
-    fn read_bytes(&self, rel: &str) -> Result<Vec<u8>> {
+    fn open_regular(&self, rel: &str) -> Result<(File, Metadata)> {
         let (parent, leaf) = self.parent(rel)?;
         leaf_info(parent.as_raw_fd(), &leaf, self.dev)?.require_regular()?;
-        let mut f = open_relative(parent.as_raw_fd(), &leaf, O_NONBLOCK, 0)?;
-        LeafInfo {
-            mode: self.checked_metadata(&f)?.mode(),
-        }
-        .require_regular()?;
+        let file = open_relative(parent.as_raw_fd(), &leaf, O_NONBLOCK, 0)?;
+        let metadata = self.checked_metadata(&file)?;
+        LeafInfo { mode: metadata.mode() }.require_regular()?;
+        Ok((file, metadata))
+    }
+
+    fn read_bytes(&self, rel: &str) -> Result<Vec<u8>> {
+        let (mut f, _) = self.open_regular(rel)?;
         let mut data = Vec::new();
         f.read_to_end(&mut data).map_err(io_error)?;
+        Ok(data)
+    }
+
+    fn read_range(&self, rel: &str, offset: i64, len: i64) -> Result<Vec<u8>> {
+        let bad_range = || error(InvalidPath, "byte range is outside the file");
+        let end = offset.checked_add(len).filter(|_| offset >= 0 && len >= 0).ok_or_else(bad_range)?;
+        let (file, metadata) = self.open_regular(rel)?;
+        if end as u64 > metadata.len() {
+            return Err(bad_range());
+        }
+        let len = usize::try_from(len).map_err(|_| bad_range())?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| error(Other(12), "cannot allocate byte range"))?;
+        data.resize(len, 0);
+        file.read_exact_at(&mut data, offset as u64).map_err(io_error)?;
         Ok(data)
     }
 
@@ -551,6 +569,12 @@ macro_rules! read_operations {
 }
 read_operations!(ReadDir);
 read_operations!(WriteDir);
+
+impl ReadDir {
+    pub fn read_range(&self, rel: &str, offset: i64, len: i64) -> Result<Vec<u8>> {
+        self.0.read_range(rel, offset, len)
+    }
+}
 
 fn syscall_result(status: c_int) -> Result<()> {
     if status < 0 {

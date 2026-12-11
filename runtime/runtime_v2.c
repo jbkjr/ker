@@ -18,6 +18,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
@@ -2808,6 +2809,18 @@ KtStorage *kt_bytes_from_i64_array(KtCtx *c, const KtStorage *a) {
     unsigned char *dst = (unsigned char *)b->data;
     for (size_t i = 0; i < n; i++) dst[i] = (unsigned char)((uint64_t)src[i] & 0xffu);
     return b;
+}
+
+int64_t kt_bytes_get(const KtStorage *b, int64_t i) {
+    if (!b || b->dtype != KT_DTYPE_BYTES || i < 0 || (uint64_t)i >= b->bytes) return -1;
+    return ((const uint8_t *)b->data)[(size_t)i];
+}
+
+KtStorage *kt_bytes_slice(KtCtx *c, const KtStorage *b, int64_t start, int64_t len) {
+    if (!b || b->dtype != KT_DTYPE_BYTES || start < 0 || len <= 0 ||
+        (uint64_t)start > b->bytes || (uint64_t)len > b->bytes - (uint64_t)start)
+        return kt_bytes_new(c, NULL, 0);
+    return kt_bytes_new(c, (const uint8_t *)b->data + (size_t)start, (size_t)len);
 }
 
 KtStorage *kt_bytes_to_i64_array(KtCtx *c, const KtStorage *b) {
@@ -6162,64 +6175,108 @@ static int dir_walk(const KtDir *dir, const KtStorage *rel, int walk_all,
     return KT_IO_OK;
 }
 
-static int dir_read_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
-                           int as_text, KtStorage **out_val, KtStorage **out_err) {
-    if (out_val) *out_val = NULL;
-    if (out_err) *out_err = NULL;
+static int dir_open_regular(const KtDir *dir, const KtStorage *rel_path,
+                            int *out_fd, struct stat *st, const char **msg) {
     int parent_fd = -1;
     const char *leaf = NULL;
-    const char *msg = "io error";
-    int rc = dir_walk(dir, rel_path, 0, &parent_fd, &leaf, &msg);
-    if (rc != KT_IO_OK) {
-        set_io_err(c, out_err, msg);
-        return rc;
-    }
-    struct stat st;
-    rc = dir_check_leaf(parent_fd, leaf, dir->dev, &st, &msg);
-    if (rc == KT_IO_OK) rc = dir_require_regular(st.st_mode, &msg);
+    int rc = dir_walk(dir, rel_path, 0, &parent_fd, &leaf, msg);
+    if (rc != KT_IO_OK) return rc;
+    rc = dir_check_leaf(parent_fd, leaf, dir->dev, st, msg);
+    if (rc == KT_IO_OK) rc = dir_require_regular(st->st_mode, msg);
     if (rc != KT_IO_OK) {
         (void)close(parent_fd);
-        set_io_err(c, out_err, msg);
         return rc;
     }
-    int ffd = openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    int oerr = ffd < 0 ? errno : 0;
+    int fd = openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = fd < 0 ? errno : 0;
     (void)close(parent_fd);
-    if (ffd < 0) {
-        set_io_err(c, out_err, os_err_msg(oerr));
+    if (fd < 0) {
+        *msg = os_err_msg(oerr);
         return errno_to_io_kind(oerr);
     }
-    if (fstat(ffd, &st) < 0) {
+    if (fstat(fd, st) < 0) {
         int e = errno;
-        (void)close(ffd);
-        set_io_err(c, out_err, os_err_msg(e));
+        (void)close(fd);
+        *msg = os_err_msg(e);
         return errno_to_io_kind(e);
     }
-    if ((uint64_t)st.st_dev != dir->dev) {
-        (void)close(ffd);
-        set_io_err(c, out_err, "directory capability cannot cross devices");
+    if ((uint64_t)st->st_dev != dir->dev) {
+        (void)close(fd);
+        *msg = "directory capability cannot cross devices";
         return KT_IO_PATH_ESCAPE;
     }
-    rc = dir_require_regular(st.st_mode, &msg);
+    rc = dir_require_regular(st->st_mode, msg);
     if (rc != KT_IO_OK) {
-        (void)close(ffd);
+        (void)close(fd);
+        return rc;
+    }
+    *out_fd = fd;
+    return KT_IO_OK;
+}
+
+static int pread_exact(int fd, unsigned char *buf, size_t len, int64_t offset) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t left = len - pos;
+        size_t count = left > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : left;
+        ssize_t got = pread(fd, buf + pos, count, (off_t)(offset + (int64_t)pos));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        if (got == 0) return EIO;
+        pos += (size_t)got;
+    }
+    return 0;
+}
+
+static int dir_read_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
+                           int as_text, const int64_t *range, KtStorage **out_val, KtStorage **out_err) {
+    if (out_val) *out_val = NULL;
+    if (out_err) *out_err = NULL;
+    const char *bad_range = "byte range is outside the file";
+    if (range && (range[0] < 0 || range[1] < 0 || range[1] > INT64_MAX - range[0])) {
+        set_io_err(c, out_err, bad_range);
+        return KT_IO_INVALID_INPUT;
+    }
+    /* Reserve before acquiring the descriptor or any temporary buffer. */
+    KtResource *res = kt_resource_reserve(c);
+    int fd = -1;
+    const char *msg = "io error";
+    struct stat st;
+    int rc = dir_open_regular(dir, rel_path, &fd, &st, &msg);
+    if (rc != KT_IO_OK) {
+        kt_resource_disarm(c, res);
         set_io_err(c, out_err, msg);
         return rc;
     }
+
     unsigned char *buf = NULL;
     size_t len = 0;
-    int rerr = read_all_fd(ffd, &buf, &len);
-    (void)close(ffd);
-    if (rerr != 0) {
-        set_io_err(c, out_err, os_err_msg(rerr));
-        return errno_to_io_kind(rerr);
+    int rerr = 0;
+    if (range) {
+        if (st.st_size < 0 || (uint64_t)(range[0] + range[1]) > (uint64_t)st.st_size ||
+            (uint64_t)range[1] > SIZE_MAX) {
+            (void)close(fd);
+            kt_resource_disarm(c, res);
+            set_io_err(c, out_err, bad_range);
+            return KT_IO_INVALID_INPUT;
+        }
+        len = (size_t)range[1];
+        if (len) {
+            buf = malloc(len);
+            rerr = buf ? pread_exact(fd, buf, len, range[0]) : ENOMEM;
+        }
+    } else {
+        rerr = read_all_fd(fd, &buf, &len);
     }
-    if (as_text && len && !utf8(buf, len)) {
+    (void)close(fd);
+    if (rerr != 0 || (as_text && len && !utf8(buf, len))) {
         free(buf);
-        set_io_err(c, out_err, "invalid UTF-8");
-        return KT_IO_INVALID_INPUT;
+        kt_resource_disarm(c, res);
+        set_io_err(c, out_err, rerr ? os_err_msg(rerr) : "invalid UTF-8");
+        return rerr ? errno_to_io_kind(rerr) : KT_IO_INVALID_INPUT;
     }
-    KtResource *res = kt_resource_reserve(c);
     kt_resource_arm(c, res, free_heap_buf, buf);
     KtStorage *s = as_text ? str_alloc_unchecked(c, (const char *)buf, len)
                            : kt_bytes_new(c, buf, len);
@@ -6232,12 +6289,18 @@ static int dir_read_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path
 
 int kt_dir_read_text(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
                      KtStorage **out_text, KtStorage **out_err) {
-    return dir_read_common(c, dir, rel_path, 1, out_text, out_err);
+    return dir_read_common(c, dir, rel_path, 1, NULL, out_text, out_err);
 }
 
 int kt_dir_read_bytes(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,
                       KtStorage **out_bytes, KtStorage **out_err) {
-    return dir_read_common(c, dir, rel_path, 0, out_bytes, out_err);
+    return dir_read_common(c, dir, rel_path, 0, NULL, out_bytes, out_err);
+}
+
+int kt_dir_read_range(KtCtx *c, const KtDir *dir, const KtStorage *rel_path, int64_t offset, int64_t len,
+                      KtStorage **out_bytes, KtStorage **out_err) {
+    const int64_t range[] = {offset, len};
+    return dir_read_common(c, dir, rel_path, 0, range, out_bytes, out_err);
 }
 
 static int dir_write_common(KtCtx *c, const KtDir *dir, const KtStorage *rel_path,

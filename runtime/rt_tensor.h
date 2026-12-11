@@ -111,6 +111,9 @@ KtTensor *kt_tensor_full_bool(KtCtx *c, uint32_t ndim, const int64_t *dims, int 
 /* Copies nbytes == numel * kt_dtype_size(dtype) into 64B-aligned KtStorage. */
 KtTensor *kt_tensor_from_data(KtCtx *c, uint16_t dtype, uint32_t ndim, const int64_t *dims,
                               const void *data, size_t nbytes);
+/* Raw little-endian wire layout, including exact floating-point bits. */
+KtTensor *kt_tensor_from_bytes(KtCtx *c, uint16_t dtype, const KtStorage *bytes, const KtStorage *dims);
+KtStorage *kt_tensor_to_bytes(KtCtx *c, const KtTensor *t);
 /* Zero-copy 1D Tensor wrapping an existing KtStorage (retains arr). */
 KtTensor *kt_tensor_from_array_storage(KtCtx *c, KtStorage *arr);
 /* Contiguous 1D KtStorage view (zero-copy retain if canonical, else copy). */

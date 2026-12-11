@@ -1466,6 +1466,8 @@ impl<'a> Refine<'a> {
             B::FloorMod | B::StrByteLen | B::StrCharLen => IrType::Int,
             B::BytesFromArray | B::BytesFromStr => IrType::Bytes,
             B::BytesToArray => IrType::Array(Box::new(IrType::Int)),
+            B::BytesGet => IrType::Int,
+            B::BytesSlice => IrType::Bytes,
             B::BytesIsUtf8 => IrType::Bool,
             B::BytesToStr => IrType::String,
             B::FloatAdd | B::FloatSub | B::FloatMul | B::FloatDiv | B::FloatNeg | B::Sqrt | B::Exp | B::Log | B::ToFloat | B::Dot => IrType::Float,
@@ -3941,13 +3943,20 @@ impl<'p> Lx<'p> {
         let (path, strt) = self.tmp(&mut lets, pe);
         let (rop, okty) = match name.as_str() {
             "read_at" => (RtOp::DirReadText, Some(IrType::String)),
+            "read_bytes_at" => (RtOp::DirReadBytes, Some(IrType::Bytes)),
+            "read_range_at" => (RtOp::DirReadRange, Some(IrType::Bytes)),
             "list_at" => (RtOp::DirList, Some(IrType::Array(Box::new(IrType::String)))),
             "write_at" => (RtOp::DirWriteText, None),
             _ => return Err(self.uns(sc, format!("native code does not support the directory operation `{name}`"))),
         };
         let mut rargs = vec![dir, self.var(path, strt, sp)];
-        if name == "write_at" {
-            rargs.push(self.atom_as(sc, &args[1], &IrType::String)?);
+        match rop {
+            RtOp::DirWriteText => rargs.push(self.atom_as(sc, &args[1], &IrType::String)?),
+            RtOp::DirReadRange => {
+                rargs.push(self.atom_as(sc, &args[1], &IrType::Int)?);
+                rargs.push(self.atom_as(sc, &args[2], &IrType::Int)?);
+            }
+            _ => {}
         }
         let st_t = self.t_prim("I32");
         let st = self.fresh_local();
@@ -4488,6 +4497,15 @@ impl<'p> Lx<'p> {
                 let x = a!(0, at);
                 let bty = self.tyx(sc, &IrType::Bytes)?;
                 (self.rt(RtOp::BytesFromArray, bty, vec![x], sp), IrType::Bytes)
+            }
+            B::BytesGet => {
+                let (x, idx) = (a!(0, IrType::Bytes), a!(1, IrType::Int));
+                (self.rt(RtOp::BytesGet, it, vec![x, idx], sp), IrType::Int)
+            }
+            B::BytesSlice => {
+                let (x, start, len) = (a!(0, IrType::Bytes), a!(1, IrType::Int), a!(2, IrType::Int));
+                let bty = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::BytesSlice, bty, vec![x, start, len], sp), IrType::Bytes)
             }
             B::BytesToArray => {
                 let x = a!(0, IrType::Bytes);
@@ -6528,6 +6546,11 @@ impl<'p> Lx<'p> {
                     ArrKind::Val => TRt::FromArrayV(kt_dtype(d)),
                 };
                 (out(self, k, ev), vty.clone())
+            }
+            O::FromBytes(d) => (out(self, TRt::FromBytes(kt_dtype(d)), ev), vty.clone()),
+            O::ToBytes => {
+                let mt = self.tyx(sc, &IrType::Bytes)?;
+                (self.rt(RtOp::Tensor(TRt::ToBytes), mt, ev, sp), IrType::Bytes)
             }
             O::ToArray => {
                 let d = self.tensor_dtype(sc, &vals[0].1)?;

@@ -196,6 +196,55 @@ static int numpy_cmp(double a, double b) {
 
 /* ---- construction and inspection ------------------------------------- */
 
+static int host_is_little_endian(void) {
+    const uint16_t one = 1;
+    return *(const unsigned char *)&one == 1;
+}
+
+static KtStorage *bytes_reverse_elements(KtCtx *c, const KtStorage *source, size_t width) {
+    size_t n = (size_t)source->bytes;
+    KtStorage *out = kt_bytes_new_zeroed(c, n);
+    const uint8_t *src = source->data;
+    uint8_t *dst = out->data;
+    for (size_t i = 0; i < n; i += width) {
+        for (size_t j = 0; j < width; j++) dst[i + j] = src[i + width - 1 - j];
+    }
+    return out;
+}
+
+KtTensor *kt_tensor_from_bytes(KtCtx *c, uint16_t dtype, const KtStorage *bytes, const KtStorage *dims) {
+    if (!kt_tensor_dtype_valid(dtype) || !bytes || bytes->dtype != KT_DTYPE_BYTES)
+        kt_trap(c, KT_ERR_INVALID, 0, "invalid tensor from_bytes arguments");
+    int64_t d[TG_MAX] = {0};
+    uint32_t nd = dims_of(c, dims, d);
+    size_t n = numel_checked(c, nd, d), width = kt_dtype_size(dtype);
+    if (n > SIZE_MAX / width || bytes->bytes != n * width)
+        kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: tensor byte length does not match shape and dtype");
+    if (dtype == KT_DTYPE_BOOL) {
+        const uint8_t *raw = bytes->data;
+        for (size_t i = 0; i < n; i++) {
+            if (raw[i] > 1) kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: Bool tensor bytes must be 0 or 1");
+        }
+    }
+    if (width == 1 || host_is_little_endian())
+        return kt_tensor_from_data(c, dtype, nd, d, bytes->data, n * width);
+    KtStorage *swapped = bytes_reverse_elements(c, bytes, width);
+    KtTensor *out = kt_tensor_from_data(c, dtype, nd, d, swapped->data, n * width);
+    kt_drop(c, &swapped->h);
+    return out;
+}
+
+KtStorage *kt_tensor_to_bytes(KtCtx *c, const KtTensor *t) {
+    /* Retains exact storage if canonical, copies logical row-major data otherwise. */
+    KtStorage *storage = kt_tensor_to_array_storage(c, t);
+    size_t width = kt_dtype_size(storage->dtype);
+    KtStorage *out = width == 1 || host_is_little_endian()
+        ? kt_bytes_new(c, storage->data, (size_t)storage->bytes)
+        : bytes_reverse_elements(c, storage, width);
+    kt_drop(c, &storage->h);
+    return out;
+}
+
 KtTensor *kt_tg_from_array(KtCtx *c, KtStorage *xs, uint16_t dtype, KtStorage *dims) {
     int64_t d[TG_MAX] = {0};
     uint32_t nd = dims_of(c, dims, d);
@@ -416,39 +465,19 @@ KtTensor *kt_tg_reshape(KtCtx *c, KtTensor *t, KtStorage *dims) {
 }
 
 KtTensor *kt_tg_permute(KtCtx *c, KtTensor *t, KtStorage *perm) {
-    D x, y;
-    d_load(c, t, &x);
-    size_t r = arr_len(perm);
-    if (r != x.nd) {
-        d_free(&x);
+    size_t rank = kt_tensor_ndim(t);
+    if (arr_len(perm) != rank)
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: permutation has the wrong rank");
-    }
-    int64_t od[TG_MAX] = {0}, st[TG_MAX] = {0};
+    uint32_t axes[TG_MAX] = {0};
     int seen[TG_MAX] = {0};
     const int64_t *p = arr_i64(perm);
-    for (size_t k = 0; k < r; k++) {
-        if (p[k] < 0 || (size_t)p[k] >= r || seen[p[k]]) {
-            d_free(&x);
+    for (size_t i = 0; i < rank; i++) {
+        if (p[i] < 0 || (uint64_t)p[i] >= rank || seen[p[i]])
             kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: invalid permutation");
-        }
-        seen[p[k]] = 1;
-        od[k] = x.d[p[k]];
+        seen[p[i]] = 1;
+        axes[i] = (uint32_t)p[i];
     }
-    int64_t s = 1;
-    for (size_t k = r; k-- > 0;) {
-        st[k] = s;
-        s *= x.d[k];
-    }
-    d_init(c, &y, x.dt, (uint32_t)r, od);
-    int64_t idx[TG_MAX] = {0};
-    for (size_t k = 0; k < y.n; k++) {
-        int64_t f = 0;
-        for (size_t a = 0; a < r; a++) f += idx[a] * st[p[a]];
-        if (y.isint) y.i[k] = x.i[f]; else y.f[k] = x.f[f];
-        bump((uint32_t)r, od, idx);
-    }
-    d_free(&x);
-    return d_store(c, &y);
+    return kt_tensor_view_permute(c, t, axes);
 }
 
 /* flat source index of out position `idx` under NumPy right-aligned broadcast */
@@ -614,34 +643,19 @@ KtTensor *kt_tg_concat(KtCtx *c, KtTensor *a, KtTensor *b, int64_t axis) {
 }
 
 KtTensor *kt_tg_slice(KtCtx *c, KtTensor *t, KtStorage *starts, KtStorage *lens) {
-    D x, y;
-    d_load(c, t, &x);
-    if (arr_len(starts) != x.nd || arr_len(lens) != x.nd) {
-        d_free(&x);
+    uint32_t rank = kt_tensor_ndim(t);
+    if (arr_len(starts) != rank || arr_len(lens) != rank)
         kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: window has the wrong rank");
-    }
-    int64_t od[TG_MAX] = {0};
-    const int64_t *s0 = arr_i64(starts), *ln = arr_i64(lens);
-    for (uint32_t k = 0; k < x.nd; k++) {
-        if (s0[k] < 0 || ln[k] < 0 || s0[k] > x.d[k] || ln[k] > x.d[k] - s0[k]) {
-            d_free(&x);
+    int64_t ends[TG_MAX] = {0};
+    const int64_t *start = arr_i64(starts), *len = arr_i64(lens), *dims = kt_tensor_dims(t);
+    for (uint32_t i = 0; i < rank; i++) {
+        if (start[i] < 0 || len[i] < 0)
+            kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_SHAPE: negative size or axis");
+        if (start[i] > dims[i] || len[i] > dims[i] - start[i])
             kt_trap(c, KT_ERR_BOUNDS, 0, "E_TENSOR_BOUNDS: window out of range");
-        }
-        od[k] = ln[k];
+        ends[i] = start[i] + len[i];
     }
-    d_init(c, &y, x.dt, x.nd, od);
-    int64_t idx[TG_MAX] = {0};
-    for (size_t k = 0; k < y.n; k++) {
-        int64_t f = 0, s = 1;
-        for (uint32_t q = x.nd; q-- > 0;) {
-            f += (idx[q] + s0[q]) * s;
-            s *= x.d[q];
-        }
-        if (y.isint) y.i[k] = x.i[f]; else y.f[k] = x.f[f];
-        bump(y.nd, od, idx);
-    }
-    d_free(&x);
-    return d_store(c, &y);
+    return kt_tensor_view_slice(c, t, start, ends, NULL);
 }
 
 KtTensor *kt_tg_pad(KtCtx *c, KtTensor *t, KtStorage *lo, KtStorage *hi) {

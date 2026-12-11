@@ -6726,6 +6726,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 format!("kt_dir_read_bytes(kt_ctx, {}, {}", a[0], a[1]),
                 Payload::Obj("KtStorage", "kt_bytes_new(kt_ctx, NULL, 0U)"),
             ),
+            RtOp::DirReadRange => io(
+                format!("kt_dir_read_range(kt_ctx, {}, {}, {}, {}", a[0], a[1], a[2], a[3]),
+                Payload::Obj("KtStorage", "kt_bytes_new(kt_ctx, NULL, 0U)"),
+            ),
             RtOp::DirList => io(
                 format!("kt_dir_list(kt_ctx, {}, {}", a[0], a[1]),
                 Payload::Obj("KtStorage", "kt_array_new_val(kt_ctx, NULL, 0U)"),

@@ -114,6 +114,10 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// A tensor primitive applied while tracing.
     pub(super) fn trace_tensor_op(&mut self, op: TensorOp, v: Vec<Value<'p>>) -> R<Value<'p>> {
         use TensorOp::*;
+        if matches!(op, FromBytes(_) | ToBytes) {
+            let name = if matches!(op, FromBytes(_)) { "from_bytes" } else { "to_bytes" };
+            return Err(self.ad_unsupported(format!("`tensor::{name}` cannot be used in a traced function")));
+        }
         if !v.iter().any(has_traced) {
             return self.tensor_apply(op, &v);
         }

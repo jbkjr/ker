@@ -8,7 +8,7 @@
 /// nearest even for `F32`; NaN becomes the canonical quiet NaN).
 /// `use std::bytes` binds `bytes::` to this module, so it re-exports the
 /// prelude's `Bytes` conversions (v1.2) under the same names.
-pub use std::bytes::{from_array, to_array, from_string, to_string}
+pub use std::bytes::{from_array, to_array, from_string, to_string, get, slice}
 
 pub type Width = I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64
 

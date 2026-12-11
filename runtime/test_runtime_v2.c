@@ -1371,6 +1371,19 @@ static void dir_trap_entry(KtCtx *c, void *arg) {
     assert(fcntl(a->recorded_fd, F_GETFD) >= 0);
     kt_trap(c, KT_ERR_EXPLICIT, 99, "dirfd trap cleanup test");
 }
+static void dir_range_oom_entry(KtCtx *c, void *arg) {
+    DirTrapArg *a = arg;
+    KtStorage *root = kt_str_new(c, a->dir_path, strlen(a->dir_path));
+    KtStorage *path = kt_str_new(c, "sub/weights", 11);
+    KtDir *dir = NULL;
+    assert(kt_dir_open(c, root, 0, &dir, NULL) == KT_IO_OK && dir);
+    a->recorded_fd = kt_dir_fd(dir);
+    /* The range read can reserve its cleanup entry, then fail to allocate Bytes. */
+    kt_fail_after(c, 1);
+    KtStorage *out = NULL;
+    (void)kt_dir_read_range(c, dir, path, 1, 2, &out, NULL);
+    assert(!"expected range read to trap on allocation");
+}
 static void host_and_dir_test(KtCtx *c) {
     assert(kt_host_now_ms() > 0);
     kt_rng_seed(c, 12345);
@@ -1446,6 +1459,42 @@ static void host_and_dir_test(KtCtx *c) {
     assert(kt_dir_read_text(c, rdir, f1, &got, &err) == KT_IO_OK);
     assert_str_eq_c(got, "hello confined!");
     kt_drop(c, &got->h);
+    const uint8_t raw[] = {0, 255, 128, 1};
+    KtStorage *binary_path = kt_str_new(c, "sub/weights", 11);
+    KtStorage *binary = kt_bytes_new(c, raw, sizeof raw);
+    assert(kt_dir_write_bytes(c, wdir, binary_path, binary, &err) == KT_IO_OK && !err);
+    assert(kt_dir_read_bytes(c, rdir, binary_path, &got, &err) == KT_IO_OK && !err);
+    assert(got->dtype == KT_DTYPE_BYTES && got->bytes == sizeof raw && memcmp(got->data, raw, sizeof raw) == 0);
+    kt_drop(c, &got->h);
+    assert(kt_dir_read_range(c, rdir, binary_path, 1, 2, &got, &err) == KT_IO_OK && !err);
+    assert(got->dtype == KT_DTYPE_BYTES && got->bytes == 2 && memcmp(got->data, raw + 1, 2) == 0);
+    kt_drop(c, &got->h);
+    assert(kt_dir_read_range(c, rdir, binary_path, 2, 2, &got, &err) == KT_IO_OK && !err);
+    assert(got->bytes == 2 && memcmp(got->data, raw + 2, 2) == 0);
+    kt_drop(c, &got->h);
+    assert(kt_dir_read_range(c, rdir, binary_path, 4, 0, &got, &err) == KT_IO_OK && !err);
+    assert(got->dtype == KT_DTYPE_BYTES && got->bytes == 0);
+    kt_drop(c, &got->h);
+    const int64_t invalid_ranges[][2] = {{3, 2}, {5, 0}, {-1, 0}, {0, -1}, {INT64_MAX, 1}};
+    for (size_t i = 0; i < sizeof invalid_ranges / sizeof invalid_ranges[0]; i++) {
+        assert(kt_dir_read_range(c, rdir, binary_path, invalid_ranges[i][0], invalid_ranges[i][1],
+                                 &got, &err) == KT_IO_INVALID_INPUT && !got && err);
+        kt_drop(c, &err->h);
+    }
+    {
+        KtCtx *tc = kt_ctx_new(); assert(tc);
+        DirTrapArg arg = { root, -1 };
+        assert(kt_ctx_run(tc, dir_range_oom_entry, &arg) == K_TRAP);
+        uint32_t code = 0;
+        assert(kt_ctx_error(tc, &code, NULL, NULL) && code == KT_ERR_OOM);
+        assert(arg.recorded_fd >= 0 && fcntl(arg.recorded_fd, F_GETFD) == -1 && errno == EBADF);
+        assert(kt_stats(tc).live_blocks == 0 && kt_stats(tc).live_bytes == 0);
+        kt_ctx_free(tc);
+    }
+    assert(kt_dir_remove_file(c, wdir, binary_path, &err) == KT_IO_OK && !err);
+    kt_drop(c, &binary->h);
+    kt_drop(c, &binary_path->h);
+
     /* Rename & list */
     assert(kt_dir_rename(c, wdir, f1, f2, &err) == KT_IO_OK);
     KtStorage *entries_arr = NULL;
@@ -1470,6 +1519,12 @@ static void host_and_dir_test(KtCtx *c) {
     assert(kt_dir_read_text(c, rdir, esc_nul, &got, &err) == KT_IO_INVALID_INPUT); kt_drop(c, &err->h);
     assert(kt_dir_read_text(c, rdir, esc_sym, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
     assert(kt_dir_read_text(c, rdir, esc_sdir, &got, &err) == KT_IO_PATH_ESCAPE); kt_drop(c, &err->h);
+    assert(kt_dir_read_bytes(c, rdir, esc_sym, &got, &err) == KT_IO_PATH_ESCAPE && !got && err);
+    kt_drop(c, &err->h);
+    assert(kt_dir_read_range(c, rdir, esc_sym, 0, 0, &got, &err) == KT_IO_PATH_ESCAPE && !got && err);
+    kt_drop(c, &err->h);
+    assert(kt_dir_read_range(c, rdir, esc_dotdot, 0, 0, &got, &err) == KT_IO_PATH_ESCAPE && !got && err);
+    kt_drop(c, &err->h);
     kt_drop(c, &esc_abs->h); kt_drop(c, &esc_dotdot->h); kt_drop(c, &esc_mid->h);
     kt_drop(c, &esc_nul->h); kt_drop(c, &esc_sym->h); kt_drop(c, &esc_sdir->h);
 
@@ -1494,7 +1549,7 @@ static void host_and_dir_test(KtCtx *c) {
     (void)unlink(sym_file); (void)unlink(sym_dir); (void)unlink(outside);
     (void)rmdir(root); (void)rmdir(base);
     assert(kt_stats(c).live_blocks == 0 && kt_stats(c).live_bytes == 0);
-    puts("PASS host effects, non-trapping file I/O, confined KtDir symlink rejection & trap fd cleanup");
+    puts("PASS host effects, scoped binary/range reads, symlink rejection & trap cleanup");
 }
 
 /* 7. Canonical Set wrappers over KtSortedDict */

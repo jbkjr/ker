@@ -984,6 +984,8 @@ pub enum RtOp {
     BytesEq,
     BytesFromArray,
     BytesToArray,
+    BytesGet,
+    BytesSlice,
     BytesFromStr,
     BytesIsUtf8,
     BytesToStr,
@@ -1066,6 +1068,7 @@ pub enum RtOp {
     DirClose,
     DirReadText,
     DirReadBytes,
+    DirReadRange,
     DirWriteText,
     DirWriteBytes,
     DirList,
@@ -1148,6 +1151,7 @@ impl RtOp {
                 | DirClose
                 | DirReadText
                 | DirReadBytes
+                | DirReadRange
                 | DirWriteText
                 | DirWriteBytes
                 | DirList
@@ -1428,6 +1432,8 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::BytesEq => rt_spec(vec![b(T::Obj(O::Bytes)), b(T::Obj(O::Bytes))], vec![bl], false, false, "kt_str_eq($0, $1)"),
         RtOp::ShowBytes => rt_spec(vec![b(T::Obj(O::Bytes))], vec![s_o], true, true, "kt_show_bytes($c, $0)"),
         RtOp::BytesFromArray => rt_spec(vec![arr(O::ArrayI64, Bw)], vec![o(T::Obj(O::Bytes))], true, true, "kt_bytes_from_i64_array($c, $0)"),
+        RtOp::BytesGet => rt_spec(vec![b(T::Obj(O::Bytes)), i], vec![i], false, false, "kt_bytes_get($0, $1)"),
+        RtOp::BytesSlice => rt_spec(vec![b(T::Obj(O::Bytes)), i, i], vec![o(T::Obj(O::Bytes))], true, true, "kt_bytes_slice($c, $0, $1, $2)"),
         RtOp::BytesToArray => rt_spec(vec![b(T::Obj(O::Bytes))], vec![arr(O::ArrayI64, Ow)], true, true, "kt_bytes_to_i64_array($c, $0)"),
         RtOp::BytesFromStr => rt_spec(vec![s_b], vec![o(T::Obj(O::Bytes))], true, true, "kt_bytes_from_str($c, $0)"),
         RtOp::BytesIsUtf8 => rt_spec(vec![b(T::Obj(O::Bytes))], vec![bl], false, false, "kt_bytes_is_utf8($0)"),
@@ -1516,6 +1522,7 @@ pub fn rt_op_spec(op: RtOp) -> Option<RtSpec> {
         RtOp::DirClose => rt_spec(vec![o(T::Obj(O::Dir))], vec![u], false, false, "(kt_dir_close($c, $0), (uint8_t)0)"),
         RtOp::DirReadText => rt_spec(vec![dir_b, s_b], vec![i32t, s_o, io_err], true, false, ""),
         RtOp::DirReadBytes => rt_spec(vec![dir_b, s_b], vec![i32t, o(T::Obj(O::Bytes)), io_err], true, false, ""),
+        RtOp::DirReadRange => rt_spec(vec![dir_b, s_b, i, i], vec![i32t, o(T::Obj(O::Bytes)), io_err], true, false, ""),
         RtOp::DirWriteText => rt_spec(vec![dir_b, s_b, s_b], vec![i32t, io_err], true, false, ""),
         RtOp::DirWriteBytes => rt_spec(vec![dir_b, s_b, b(T::Obj(O::Bytes))], vec![i32t, io_err], true, false, ""),
         RtOp::DirList => rt_spec(vec![dir_b, s_b], vec![i32t, arr(O::ArrayVal, Ow), io_err], true, false, ""),
@@ -1533,6 +1540,8 @@ pub enum TRt {
     FromArrayF(u16),
     FromArrayI(u16),
     FromArrayV(u16),
+    FromBytes(u16),
+    ToBytes,
     ToArrayF,
     ToArrayI,
     ToArrayV,
@@ -1604,6 +1613,8 @@ pub fn tensor_spec(op: TRt) -> RtSpec {
         TRt::FromArrayF(d) => sp(vec![af, ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
         TRt::FromArrayI(d) => sp(vec![ai, ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
         TRt::FromArrayV(d) => sp(vec![(RtTy::Obj(RtObj::ArrayVal), Bw), ai], to, &format!("kt_tg_from_array($c, $0, {d}, $1)")),
+        TRt::FromBytes(d) => sp(vec![(RtTy::Obj(RtObj::Bytes), Bw), ai], to, &format!("kt_tensor_from_bytes($c, {d}, $0, $1)")),
+        TRt::ToBytes => sp(vec![t], (RtTy::Obj(RtObj::Bytes), Ow), "kt_tensor_to_bytes($c, $0)"),
         TRt::ToArrayV => sp(vec![t], (RtTy::Obj(RtObj::ArrayVal), Ow), "kt_tg_to_array_val($c, $0)"),
         TRt::ToArrayF => sp(vec![t], af_o, "kt_tg_to_array_f64($c, $0)"),
         TRt::ToArrayI => sp(vec![t], ai_o, "kt_tg_to_array_i64($c, $0)"),

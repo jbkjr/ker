@@ -142,7 +142,7 @@ impl<'p, 'h> Machine<'p, 'h> {
     /// Run one `std::tensor` primitive.
     pub(super) fn tensor_builtin(&mut self, op: TensorOp, args: &'p [Atom], mv: Option<&[u32]>) -> R<Value<'p>> {
         let v: Vec<Value<'p>> = args.iter().map(|x| self.arg(x, mv)).collect();
-        if self.tracing() && v.iter().any(super::trace::has_traced) {
+        if self.tracing() && (matches!(op, TensorOp::FromBytes(_) | TensorOp::ToBytes) || v.iter().any(super::trace::has_traced)) {
             return self.trace_tensor_op(op, v);
         }
         self.tensor_apply(op, &v)
@@ -160,6 +160,12 @@ impl<'p, 'h> Machine<'p, 'h> {
                 let t = self.tensor_of(dt, &dims, xs)?;
                 self.t(Ok(t))?
             }
+            FromBytes(dt) => {
+                let dims = self.usizes(&v[1])?;
+                let Value::Bytes(bytes) = &v[0] else { return Err(self.internal("expected Bytes")) };
+                self.t(TensorVal::from_le_bytes(dt, &dims, bytes))?
+            }
+            ToBytes => Value::Bytes(Rc::from(self.tval(&v[0])?.to_le_bytes())),
             ToArray => {
                 let t = self.tval(&v[0])?;
                 let dt = t.dtype();

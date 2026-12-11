@@ -1311,6 +1311,8 @@ total fn array__group_by(xs: Array[a], key: (a) -> k ! e) -> Dict[k, Array[a]] !
 pub cap effect ReadDir {
   read_at(path: String) -> Result[String, IoError]
   list_at(path: String) -> Result[Array[String], IoError]
+  read_bytes_at(path: String) -> Result[Bytes, IoError]
+  read_range_at(path: String, offset: Int, len: Int) -> Result[Bytes, IoError]
 }
 
 /// A writable directory handle (create/replace files beneath it).
@@ -2059,6 +2061,22 @@ total fn bytes__from_array(xs: Array[Int]) -> Option[Bytes] {
 /// The byte values of `b` (each `0..255`).
 total fn bytes__to_array(b: Bytes) -> Array[Int] {
   prim::bytes_to_array(b)
+}
+
+/// The byte at `i` (0..255), or `None` when out of bounds.
+total fn bytes__get(b: Bytes, i: Int) -> Option[Int] {
+  let byte = prim::bytes_get(b, i)
+  if byte < 0 { None } else { Some(byte) }
+}
+
+/// `count` bytes from `start`, or `None` when the range is out of bounds.
+total fn bytes__slice(b: Bytes, start: Int, count: Int) -> Option[Bytes] {
+  let n = len(b)
+  if start < 0 or count < 0 or count > n or start > n - count {
+    None
+  } else {
+    Some(prim::bytes_slice(b, start, count))
+  }
 }
 
 /// The UTF-8 encoding of `s`.

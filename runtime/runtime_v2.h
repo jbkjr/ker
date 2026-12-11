@@ -644,6 +644,8 @@ KtStorage *kt_bytes_new(KtCtx *ctx, const uint8_t *data, size_t len);
  * to an I64 array, from a string's UTF-8 bytes, whether the bytes are valid
  * UTF-8, and valid UTF-8 bytes as a string (traps KT_ERR_INVALID if not). */
 KtStorage *kt_bytes_from_i64_array(KtCtx *ctx, const KtStorage *arr_i64);
+int64_t kt_bytes_get(const KtStorage *bytes, int64_t i);
+KtStorage *kt_bytes_slice(KtCtx *ctx, const KtStorage *bytes, int64_t start, int64_t len);
 KtStorage *kt_bytes_to_i64_array(KtCtx *ctx, const KtStorage *bytes);
 KtStorage *kt_bytes_from_str(KtCtx *ctx, const KtStorage *s);
 uint8_t kt_bytes_is_utf8(const KtStorage *bytes);
@@ -781,6 +783,8 @@ void kt_dir_close(KtCtx *ctx, KtDir *dir);
 int kt_dir_fd(const KtDir *dir);
 int kt_dir_read_text(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_text, KtStorage **out_err);
 int kt_dir_read_bytes(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_bytes, KtStorage **out_err);
+int kt_dir_read_range(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, int64_t offset, int64_t len,
+                      KtStorage **out_bytes, KtStorage **out_err);
 int kt_dir_write_text(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, const KtStorage *text, KtStorage **out_err);
 int kt_dir_write_bytes(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, const KtStorage *bytes, KtStorage **out_err);
 int kt_dir_list(KtCtx *ctx, const KtDir *dir, const KtStorage *rel_path, KtStorage **out_arr, KtStorage **out_err);

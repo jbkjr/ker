@@ -281,6 +281,20 @@ impl<'r> Lowerer<'r> {
         self.terr(cx, "E_TYPE_MISMATCH", span, msg);
     }
 
+    // Inspect literal arrays in this binding list. Atom bindings can read
+    // mutable slots, so their initializers do not establish a constant.
+    fn const_int_array(atom: &Atom, binds: &Binds) -> Option<Vec<i64>> {
+        let Atom::Local(id) = atom else { return None };
+        let (_, _, rhs) = binds.iter().rev().find(|(bound, _, _)| bound == id)?;
+        match rhs {
+            IrRhs::ArrayLit(xs) => xs.iter().map(|x| match x {
+                Atom::Int(n) => Some(*n),
+                _ => None,
+            }).collect(),
+            _ => None,
+        }
+    }
+
     /// A call of a tensor builtin `bi` at the instantiated type `inst`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tensor_call(&mut self, cx: &mut FnCx, bi: crate::resolve::BuiltinId, inst: &Ty, args: Vec<Atom>, arg_tys: Vec<IrType>, ret: IrType, span: Span, b: &mut Binds) -> Atom {
@@ -341,11 +355,13 @@ impl<'r> Lowerer<'r> {
                 let dims = self.dims_atom(cx, &Self::shape_of(&rt), &extra, span, b);
                 op!(TensorOp::Full(dt), vec![a(0), dims])
             }
-            (_, "from_array") => {
+            (_, "from_array" | "from_bytes") => {
                 let dt = rt_dt(self, cx);
                 let dims = self.dims_atom(cx, &Self::shape_of(&rt), &extra, span, b);
-                op!(TensorOp::FromArray(dt), vec![a(0), dims])
+                let op = if name == "from_bytes" { TensorOp::FromBytes(dt) } else { TensorOp::FromArray(dt) };
+                op!(op, vec![a(0), dims])
             }
+            (_, "to_bytes") => op!(TensorOp::ToBytes, vec![a(0)]),
             (_, "to_array") => op!(TensorOp::ToArray, vec![a(0)]),
             (_, "shape") => op!(TensorOp::Shape, vec![a(0)]),
             (_, "len") => op!(TensorOp::Numel, vec![a(0)]),
@@ -404,6 +420,58 @@ impl<'r> Lowerer<'r> {
             (_, "transpose") => {
                 let p = self.consts(cx, &[1, 0], b);
                 op!(TensorOp::Permute, vec![a(0), p])
+            }
+            (_, "permute" | "slice") => {
+                let free = self.free_result_shape(cx, inst);
+                let input = shape_axes(&Self::shape_of(&ps[0]));
+                let output = shape_axes(&Self::shape_of(&rt));
+                let rank = input.len();
+                if !free && output.len() != rank {
+                    self.mismatch(cx, span, format!("`tensor::{name}` preserves rank, but the input rank is {rank} and the result rank is {}.", output.len()));
+                    return Atom::Unit;
+                }
+                let first = Self::const_int_array(&a(1), b);
+                let static_dims = |axes: &[Ty]| axes.iter().map(|ax| static_size(self.r, ax)).collect::<Vec<_>>();
+                let (input, output) = (static_dims(&input), static_dims(&output));
+                let (op, proven, bad) = if name == "permute" {
+                    let mut seen = vec![false; rank];
+                    let bad = first.as_ref().is_some_and(|perm| {
+                        perm.len() != rank || perm.iter().enumerate().any(|(i, &p)| {
+                            let Ok(p) = usize::try_from(p) else { return true };
+                            p >= rank || std::mem::replace(&mut seen[p], true) ||
+                                (!free && input[p].zip(output[i]).is_some_and(|(x, y)| x != y))
+                        })
+                    });
+                    (TensorOp::Permute, first.is_some() && input.iter().chain(&output).all(Option::is_some), bad)
+                } else {
+                    let lengths = Self::const_int_array(&a(2), b);
+                    let bad_starts = first.as_ref().is_some_and(|starts| {
+                        starts.len() != rank || starts.iter().enumerate().any(|(i, &start)| {
+                            start < 0 || input[i].is_some_and(|d| start as u64 > d)
+                        })
+                    });
+                    let bad_lengths = lengths.as_ref().is_some_and(|lens| {
+                        lens.len() != rank || lens.iter().enumerate().any(|(i, &len)| {
+                            if len < 0 { return true }
+                            let len = len as u64;
+                            input[i].is_some_and(|d| {
+                                let start = first.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(0) as u64;
+                                start.checked_add(len).is_none_or(|end| end > d)
+                            }) || (!free && output[i].is_some_and(|d| len != d))
+                        })
+                    });
+                    (TensorOp::Slice, first.is_some() && lengths.is_some() && input.iter().chain(&output).all(Option::is_some), bad_starts || bad_lengths)
+                };
+                if bad {
+                    self.mismatch(cx, span, format!("`tensor::{name}` arguments are inconsistent with input shape {input:?} and result shape {output:?}."));
+                    return Atom::Unit;
+                }
+                let x = op!(op, args);
+                if free || proven {
+                    x
+                } else {
+                    self.checked_dims(cx, x, &rt, &extra, ret, span, b)
+                }
             }
             (_, "broadcast") => {
                 if let (Some(x), Some(y)) = (self.static_shape(&ps[0]), self.static_shape(&rt)) {

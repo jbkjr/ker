@@ -498,6 +498,19 @@ impl<'p, 'h> Machine<'p, 'h> {
                 }
                 Value::Bytes(Rc::from(out))
             }
+            BytesGet => {
+                let Value::Bytes(bytes) = &a else { return Err(self.internal("expected Bytes")) };
+                let byte = usize::try_from(self.int(&b)?).ok().and_then(|i| bytes.get(i));
+                Value::Int(byte.map_or(-1, |&v| i64::from(v)))
+            }
+            BytesSlice => {
+                let Value::Bytes(bytes) = &a else { return Err(self.internal("expected Bytes")) };
+                let start = self.int(&b)?;
+                let len = self.int(&c)?;
+                let span = usize::try_from(start).ok().zip(usize::try_from(len).ok())
+                    .and_then(|(start, len)| start.checked_add(len).and_then(|end| bytes.get(start..end)));
+                Value::Bytes(Rc::from(span.unwrap_or_default()))
+            }
             BytesToArray => match &a {
                 Value::Bytes(b) => Value::Array(Rc::new(b.iter().map(|x| Value::Int(*x as i64)).collect())),
                 _ => return Err(self.internal("expected Bytes")),
@@ -849,6 +862,12 @@ impl<'p, 'h> Machine<'p, 'h> {
         let p = s(0)?;
         let r = match (d, op) {
             (DirValue::Read(h), "read_at") => self.host.dir_read_text(h, &p).map(|t| Value::Str(Rc::from(t))),
+            (DirValue::Read(h), "read_bytes_at") => self.host.dir_read_bytes(h, &p).map(|b| Value::Bytes(Rc::from(b))),
+            (DirValue::Read(h), "read_range_at") => {
+                let offset = self.int(&args[1])?;
+                let len = self.int(&args[2])?;
+                self.host.dir_read_range(h, &p, offset, len).map(|b| Value::Bytes(Rc::from(b)))
+            }
             (DirValue::Read(h), "list_at") => self.host.dir_list_dir(h, &p).map(|xs| Value::Array(Rc::new(xs.into_iter().map(|x| Value::Str(Rc::from(x))).collect()))),
             (DirValue::Write(h), "write_at") => {
                 let c = s(1)?;

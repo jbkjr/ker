@@ -586,6 +586,24 @@ pub struct RecordingHost<H: HostEnv> {
     dir_to_inner: BTreeMap<u64, u64>,
 }
 
+fn binary_read_call(handle: u64, path: &str, range: Option<(i64, i64)>) -> (&'static str, Vec<Json>) {
+    let mut args = vec![Json::Int(handle as i64), Json::Str(path.into())];
+    let op = if let Some((offset, len)) = range {
+        args.extend([Json::Int(offset), Json::Int(len)]);
+        "DirReadRangeAt"
+    } else {
+        "DirReadBytesAt"
+    };
+    (op, args)
+}
+
+fn read_dir_binary(host: &mut impl HostEnv, handle: u64, path: &str, range: Option<(i64, i64)>) -> Result<Vec<u8>, HostIoError> {
+    match range {
+        Some((offset, len)) => host.dir_read_range(handle, path, offset, len),
+        None => host.dir_read_bytes(handle, path),
+    }
+}
+
 impl<H: HostEnv> RecordingHost<H> {
     pub fn new(inner: H, program: &str, policy: &TracePolicy) -> RecordingHost<H> {
         RecordingHost { inner, recorder: Recorder::new(program, policy), next_dir_id: 1, dir_to_inner: BTreeMap::new() }
@@ -593,6 +611,23 @@ impl<H: HostEnv> RecordingHost<H> {
 
     pub fn new_with_hash(inner: H, program: &str, program_hash: impl Into<String>, policy: &TracePolicy) -> RecordingHost<H> {
         RecordingHost { inner, recorder: Recorder::new_with_hash(program, program_hash, policy), next_dir_id: 1, dir_to_inner: BTreeMap::new() }
+    }
+
+    fn dir_binary(&mut self, handle: u64, path: &str, range: Option<(i64, i64)>) -> Result<Vec<u8>, HostIoError> {
+        if self.recorder.is_masked(EffectKind::ReadFS) {
+            return read_dir_binary(&mut self.inner, handle & !MASKED_DIR_BIT, path, range);
+        }
+        let (op, args) = binary_read_call(handle, path, range);
+        let inner_h = self.dir_to_inner.get(&handle).copied();
+        let inner = &mut self.inner;
+        let mut out = Err(HostIoError { kind: IoKind::InvalidInput, message: "unknown or closed read directory handle".into() });
+        self.recorder.call(EffectKind::ReadFS, op, args, || {
+            if let Some(h) = inner_h {
+                out = read_dir_binary(inner, h, path, range);
+            }
+            io_result(&out, |b| Json::Str(crate::host::bytes_hex(b)))
+        });
+        out
     }
 
     pub fn finish(self) -> (H, Trace) {
@@ -725,6 +760,14 @@ impl<H: HostEnv> HostEnv for RecordingHost<H> {
             io_result(&out, |s| Json::Str(s.clone()))
         });
         out
+    }
+
+    fn dir_read_bytes(&mut self, handle: u64, path: &str) -> Result<Vec<u8>, HostIoError> {
+        self.dir_binary(handle, path, None)
+    }
+
+    fn dir_read_range(&mut self, handle: u64, path: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        self.dir_binary(handle, path, Some((offset, len)))
     }
 
     fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
@@ -896,6 +939,19 @@ impl<H: HostEnv> ReplayHost<H> {
         self.replayer.finish()
     }
 
+    fn dir_binary(&mut self, handle: u64, path: &str, range: Option<(i64, i64)>) -> Result<Vec<u8>, HostIoError> {
+        if self.replayer.is_masked(EffectKind::ReadFS) {
+            return read_dir_binary(&mut self.live, handle & !MASKED_DIR_BIT, path, range);
+        }
+        let (op, args) = binary_read_call(handle, path, range);
+        let failed = || HostIoError { kind: IoKind::Other, message: "replay mismatch".into() };
+        match self.answer(EffectKind::ReadFS, op, args).as_ref().and_then(result_from) {
+            Some(Ok(v)) => v.as_str().and_then(crate::host::hex_bytes).ok_or_else(failed),
+            Some(Err(e)) => Err(e),
+            None => Err(failed()),
+        }
+    }
+
     fn answer(&mut self, effect: EffectKind, op: &str, args: Vec<Json>) -> Option<Json> {
         self.replayer.call(effect, op, &args).ok()
     }
@@ -1023,6 +1079,14 @@ impl<H: HostEnv> HostEnv for ReplayHost<H> {
             Some(Err(e)) => Err(e),
             None => Err(failed()),
         }
+    }
+
+    fn dir_read_bytes(&mut self, handle: u64, path: &str) -> Result<Vec<u8>, HostIoError> {
+        self.dir_binary(handle, path, None)
+    }
+
+    fn dir_read_range(&mut self, handle: u64, path: &str, offset: i64, len: i64) -> Result<Vec<u8>, HostIoError> {
+        self.dir_binary(handle, path, Some((offset, len)))
     }
 
     fn dir_list_dir(&mut self, handle: u64, path: &str) -> Result<Vec<String>, HostIoError> {
