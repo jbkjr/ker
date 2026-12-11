@@ -1,0 +1,127 @@
+// A cursor over immutable UTF-8 bytes. String fragments are copied once when
+// decoded, so scanning never walks back through the prefix of the document.
+pub(pkg) fn at(b: Bytes, i: Int) -> Int {
+  match bytes::get(b, i) {
+    Some(x) => x,
+    None => -1,
+  }
+}
+
+pub(pkg) fn ws(b: Bytes, start: Int) -> Int {
+  var i = start
+  while at(b, i) == 32 or at(b, i) == 9 or at(b, i) == 10 or at(b, i) == 13 {
+    i += 1
+  }
+  i
+}
+
+pub(pkg) fn expect(b: Bytes, start: Int, byte: Int) -> Int ! Throw[String] {
+  let i = ws(b, start)
+  if at(b, i) == byte { i + 1 } else { throw("expected byte {byte} at {i}") }
+}
+
+fn hex4(b: Bytes, start: Int) -> Int ! Throw[String] {
+  var out = 0
+  for i in range(start, start + 4) {
+    let x = at(b, i)
+    let d = if 48 <= x and x <= 57 {
+      x - 48
+    } else if 65 <= x and x <= 70 {
+      x - 55
+    } else if 97 <= x and x <= 102 {
+      x - 87
+    } else {
+      throw("invalid hexadecimal escape at {i}")
+    }
+    out = 16 * out + d
+  }
+  out
+}
+
+fn scalar(b: Bytes, i: Int) -> (Int, Int) ! Throw[String] {
+  let high = hex4(b, i)
+  let next = i + 4
+  if 55296 <= high and high <= 56319 {
+    if at(b, next) != 92 or at(b, next + 1) != 117 {
+      throw("missing low surrogate at {next}")
+    }
+    let low = hex4(b, next + 2)
+    if low < 56320 or low > 57343 { throw("invalid low surrogate at {next}") }
+    (65536 + (high - 55296) * 1024 + low - 56320, next + 6)
+  } else if 56320 <= high and high <= 57343 {
+    throw("unpaired low surrogate at {i}")
+  } else {
+    (high, next)
+  }
+}
+
+fn fragment(b: Bytes, i: Int, end: Int) -> String ! Throw[String] {
+  match bytes::slice(b, i, end - i) {
+    Some(part) => match bytes::to_string(part) {
+      Some(s) => s,
+      None => throw("invalid UTF-8 at {i}"),
+    },
+    None => throw("invalid string span at {i}"),
+  }
+}
+
+fn escape(b: Bytes, i: Int) -> (String, Int) ! Throw[String] {
+  let e = at(b, i)
+  let (cp, end) = match e {
+    34 => (34, i + 1),
+    92 => (92, i + 1),
+    47 => (47, i + 1),
+    98 => (8, i + 1),
+    102 => (12, i + 1),
+    110 => (10, i + 1),
+    114 => (13, i + 1),
+    116 => (9, i + 1),
+    117 => scalar(b, i + 1),
+    _ => throw("invalid string escape at {i}"),
+  }
+  match str::from_codepoint(cp) {
+    Some(s) => (s, end),
+    None => throw("invalid Unicode scalar at {i}"),
+  }
+}
+
+pub(pkg) fn string(b: Bytes, start: Int) -> (String, Int) ! Throw[String] {
+  var i = expect(b, start, 34)
+  var chunk = i
+  var parts: Array[String] = []
+  while at(b, i) != 34 {
+    let byte = at(b, i)
+    if byte < 32 { throw("unterminated string or control byte at {i}") }
+    if byte == 92 {
+      let (s, next) = escape(b, i + 1)
+      parts = push(parts, fragment(b, chunk, i))
+      parts = push(parts, s)
+      i = next
+      chunk = i
+    } else {
+      i += 1
+    }
+  }
+  let tail = fragment(b, chunk, i)
+  (if len(parts) == 0 { tail } else { str::join(push(parts, tail), "") }, i + 1)
+}
+
+fn digit(n: Int) -> Bool {
+  48 <= n and n <= 57
+}
+
+pub(pkg) fn natural(b: Bytes, start: Int) -> (Int, Int) ! Throw[String] {
+  var i = ws(b, start)
+  if not digit(at(b, i)) { throw("expected a nonnegative integer at {i}") }
+  if at(b, i) == 48 and digit(at(b, i + 1)) { throw("leading zero at {i}") }
+  var value = 0
+  while digit(at(b, i)) {
+    let d = at(b, i) - 48
+    if value > int::quot(9223372036854775807 - d, 10) {
+      throw("integer overflow at {i}")
+    }
+    value = value * 10 + d
+    i += 1
+  }
+  (value, i)
+}

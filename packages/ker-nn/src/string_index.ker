@@ -1,0 +1,31 @@
+// The prelude Dict preserves insertion order and implements linear lookup.
+// Store entry positions in an open-addressed table beside the Dict so callers
+// can look up keys without walking it. A half-full table leaves an empty slot.
+fn hash(key: String) -> Int {
+  let b = bytes::from_string(key)
+  var h = 2166136261
+  for i in range(0, len(b)) {
+    let digit = match bytes::get(b, i) {
+      Some(n) => n,
+      None => 0,
+    }
+    h = bit_xor(h, digit) * 16777619 % 4294967296
+  }
+  h
+}
+
+pub(pkg) fn empty(count: Int) -> Array[Int] {
+  tabulate(2 * count + 1, fn(_) { -1 })
+}
+
+pub(pkg) fn slot(keys: Array[String], slots: Array[Int], key: String) -> Int {
+  var s = hash(key) % len(slots)
+  while slots[s] >= 0 and keys[slots[s]] != key {
+    s = (s + 1) % len(slots)
+  }
+  s
+}
+
+pub(pkg) fn get(keys: Array[String], slots: Array[Int], key: String) -> Int {
+  slots[slot(keys, slots, key)]
+}

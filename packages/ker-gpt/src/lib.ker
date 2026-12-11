@@ -1,0 +1,114 @@
+use ker_nn::ops
+
+pub alias Hidden = Tensor[F32, (Fin[1], Fin[64], Fin[768])]
+
+pub alias Embed = Tensor[F32, (Fin[50257], Fin[768])]
+
+pub alias Position = Tensor[F32, (Fin[1024], Fin[768])]
+
+pub alias Norm = Tensor[F32, Fin[768]]
+
+pub alias QkvWeight = Tensor[F32, (Fin[768], Fin[2304])]
+
+pub alias QkvBias = Tensor[F32, Fin[2304]]
+
+pub alias Project = Tensor[F32, (Fin[768], Fin[768])]
+
+pub alias Expand = Tensor[F32, (Fin[768], Fin[3072])]
+
+pub alias WideBias = Tensor[F32, Fin[3072]]
+
+pub alias Contract = Tensor[F32, (Fin[3072], Fin[768])]
+
+alias Heads = Tensor[F32, (Fin[12], Fin[64], Fin[64])]
+
+pub alias Mask = Tensor[F32, (Fin[12], Fin[64], Fin[64])]
+
+pub alias Logits = Tensor[F32, (Fin[1], Fin[50257])]
+
+pub total fn as_f32(x: Float) -> F32 {
+  let s: Tensor[Float, Fin[1]] = tensor::full(x)
+  tensor::reduce_sum(tensor::cast_f32(s))
+}
+
+@kernel
+pub total fn gpt2_embed(
+  ids: Tensor[Int, Fin[64]],
+  pos: Tensor[Int, Fin[64]],
+  wte: Embed,
+  wpe: Position,
+) -> Hidden {
+  tensor::reshape(tensor::gather(wte, ids) + tensor::gather(wpe, pos))
+}
+
+total fn heads(x: Hidden) -> Tensor[F32, (Fin[12], Fin[64], Fin[64])] {
+  let split: Tensor[F32, (Fin[1], Fin[64], Fin[12], Fin[64])] = tensor::reshape(x)
+  let reordered: Tensor[F32, (Fin[1], Fin[12], Fin[64], Fin[64])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(reordered)
+}
+
+total fn split_qkv(
+  qkv: Tensor[F32, (Fin[1], Fin[64], Fin[2304])],
+) -> (Heads, Tensor[F32, (Fin[12], Fin[64], Fin[64])], Heads) {
+  let q: Hidden = tensor::slice(qkv, [0, 0, 0], [1, 64, 768])
+  let k: Hidden = tensor::slice(qkv, [0, 0, 768], [1, 64, 768])
+  let v: Hidden = tensor::slice(qkv, [0, 0, 1536], [1, 64, 768])
+  let kt: Tensor[F32, (Fin[12], Fin[64], Fin[64])] = tensor::permute(heads(k), [0, 2, 1])
+  (heads(q), kt, heads(v))
+}
+
+total fn merge_heads(attended: Heads) -> Hidden {
+  let split: Tensor[F32, (Fin[1], Fin[12], Fin[64], Fin[64])] = tensor::reshape(attended)
+  let ordered: Tensor[F32, (Fin[1], Fin[64], Fin[12], Fin[64])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(ordered)
+}
+
+@kernel
+pub total fn gpt2_block(
+  x: Hidden,
+  mask: Mask,
+  ln1_g: Norm,
+  ln1_b: Norm,
+  qkv_w: QkvWeight,
+  qkv_b: QkvBias,
+  proj_w: Project,
+  proj_b: Norm,
+  ln2_g: Norm,
+  ln2_b: Norm,
+  fc_w: Expand,
+  fc_b: WideBias,
+  mlp_w: Contract,
+  mlp_b: Norm,
+) -> Hidden {
+  ops::transformer_block(x, mask, ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b, as_f32(1e-5), as_f32(0.125), split_qkv, merge_heads)
+}
+
+@kernel
+pub total fn gpt2_lm_head(
+  x: Hidden,
+  last_pos: Tensor[Int, Fin[1]],
+  ln_f_g: Norm,
+  ln_f_b: Norm,
+  wte: Embed,
+) -> Logits {
+  let flat: Tensor[F32, (Fin[64], Fin[768])] = tensor::reshape(x)
+  let row = tensor::gather(flat, last_pos)
+  ops::layernorm(row, ln_f_g, ln_f_b, as_f32(1e-5)) @ tensor::transpose(wte)
+}
+
+pub fn top_tokens(logits: Array[Float], count: Int) -> Array[Int] {
+  var top: Array[Int] = []
+  for _ in range(0, count) {
+    var score = -1.0 / 0.0
+    var best = -1
+    for i in range(0, len(logits)) {
+      if float::is_finite(logits[i]) and logits[i] > score and not any(top, fn(id) { id == i }) {
+        score = logits[i]
+        best = i
+      }
+    }
+    if best < 0 { break }
+    top = push(top, best)
+  }
+  top
+}

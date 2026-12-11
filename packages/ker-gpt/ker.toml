@@ -1,0 +1,8 @@
+[package]
+name = "ker_gpt"
+version = "0.1.0"
+edition = "2026"
+description = "GPT-2 inference and NanoGPT training on Ker devices"
+
+[dependencies]
+ker_nn = { path = "../ker-nn" }

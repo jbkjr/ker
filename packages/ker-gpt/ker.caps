@@ -1,0 +1,3 @@
+# The root executable uses Console, Clock, Args, ReadDir and Device.
+# ker_nn is pure and receives no capability grant. The launcher uses a
+# temporary package copy to install the local, digest-pinned [device.metal].

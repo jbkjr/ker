@@ -1,0 +1,175 @@
+use ker_gpt::{Embed, Position, Norm, QkvWeight, QkvBias, Project, Expand, WideBias, Contract, Mask, gpt2_embed, gpt2_block, gpt2_lm_head, top_tokens}
+use ker_nn::{parse_header_len, parse_header, expect_span, from_vocab_and_merges, encode, decode}
+use ker_nn::ops
+use std::json
+
+fn print_text(key: String, text: String) {
+  let encoded = match json::format(json::JStr(text)) {
+    Ok(s) => s,
+    Err(e) => throw(e.message),
+  }
+  println("{key}={encoded}")
+}
+
+pub fn run(gpu, weights_dir: String, prompt: String, max_new: Int) {
+  if max_new < 1 { throw("max_new_tokens must be positive") }
+  println("device={device::info(gpu)}")
+  let start_compile = now_ms()
+  let embed = device::compile(gpu, gpt2_embed)
+  let block = device::compile(gpu, gpt2_block)
+  let head = device::compile(gpu, gpt2_lm_head)
+  device::sync(gpu)
+  println("cold_compile_ms={now_ms() - start_compile}")
+
+  with dir <- fs::open_read_dir(weights_dir)
+  let tokenizer = from_vocab_and_merges(dir.read_at("vocab.json")?, dir.read_at("merges.txt")?)?
+  var ids = encode(tokenizer, prompt)?
+  if len(ids) == 0 { throw("empty prompt") }
+  println("prompt_ids={show(ids)}")
+  if len(ids) > 64 or max_new > 65 - len(ids) {
+    throw("prompt plus prediction context exceeds 64 tokens")
+  }
+
+  let header_len = parse_header_len(dir.read_range_at("model.safetensors", 0, 8)?)?
+  let index = parse_header(dir.read_range_at("model.safetensors", 8, header_len)?, header_len)?
+  let wte = {
+    let (off, size) = expect_span(index, "wte.weight", "F32", [50257, 768])?
+    let t: Embed = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    device::to_device(gpu, t)
+  }
+  let wpe = {
+    let (off, size) = expect_span(index, "wpe.weight", "F32", [1024, 768])?
+    let t: Position = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    device::to_device(gpu, t)
+  }
+  let ln_f_g = {
+    let (off, size) = expect_span(index, "ln_f.weight", "F32", [768])?
+    let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    device::to_device(gpu, t)
+  }
+  let ln_f_b = {
+    let (off, size) = expect_span(index, "ln_f.bias", "F32", [768])?
+    let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    device::to_device(gpu, t)
+  }
+  var layers = []
+  for i in range(0, 12) {
+    let ln1_g = {
+      let (off, size) = expect_span(index, "h.{i}.ln_1.weight", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let ln1_b = {
+      let (off, size) = expect_span(index, "h.{i}.ln_1.bias", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let qkv_w = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_attn.weight", "F32", [768, 2304])?
+      let t: QkvWeight = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let qkv_b = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_attn.bias", "F32", [2304])?
+      let t: QkvBias = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let proj_w = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_proj.weight", "F32", [768, 768])?
+      let t: Project = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let proj_b = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_proj.bias", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let ln2_g = {
+      let (off, size) = expect_span(index, "h.{i}.ln_2.weight", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let ln2_b = {
+      let (off, size) = expect_span(index, "h.{i}.ln_2.bias", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let fc_w = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_fc.weight", "F32", [768, 3072])?
+      let t: Expand = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let fc_b = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_fc.bias", "F32", [3072])?
+      let t: WideBias = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let mlp_w = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_proj.weight", "F32", [3072, 768])?
+      let t: Contract = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    let mlp_b = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_proj.bias", "F32", [768])?
+      let t: Norm = tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+      device::to_device(gpu, t)
+    }
+    layers = push(layers, (ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b))
+  }
+  let positions: Tensor[Int, Fin[64]] = tensor::from_array(tabulate(64, fn(i) { i }))
+  let pos = device::to_device(gpu, positions)
+  let mask_host: Mask = ops::causal_mask_3d()
+  let mask = device::to_device(gpu, mask_host)
+  device::sync(gpu)
+
+  let mut_start = len(ids)
+  var warm_ms = 0
+  for step in range(0, max_new) {
+    let t0 = now_ms()
+    let tokens = ids
+    let length = len(tokens)
+    let input: Tensor[Int, Fin[64]] = tensor::from_array(tabulate(64, fn(i) {
+      if i < length { tokens[i] } else { 0 }
+    }))
+    let last: Tensor[Int, Fin[1]] = tensor::from_array([length - 1])
+    var x = embed(device::to_device(gpu, input), pos, wte, wpe)
+    for (ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b) in layers {
+      x = block(x, mask, ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b)
+    }
+    let last_pos = device::to_device(gpu, last)
+    let logits = tensor::to_array(tensor::cast_f64(device::to_host(gpu, head(x, last_pos, ln_f_g, ln_f_b, wte))))
+    let elapsed = now_ms() - t0
+    if step == 0 {
+      println("first_forward_ms={elapsed}")
+      let top = top_tokens(logits, 5)
+      println("top5_ids={show(top)}")
+      println("top5_logits={show(map(top, fn(i) { logits[i] }))}")
+      if len(top) == 0 { throw("no finite logits") }
+      ids = push(ids, top[0])
+    } else {
+      warm_ms += elapsed
+      let top = top_tokens(logits, 1)
+      if len(top) == 0 { throw("no finite logits") }
+      ids = push(ids, top[0])
+    }
+  }
+  if max_new > 1 {
+    println("warm_forward_ms_per_token={show(to_float(warm_ms) / to_float(max_new - 1))}")
+  }
+  let tokens = ids
+  println("generated_ids={show(tabulate(max_new, fn(i) { tokens[mut_start + i] }))}")
+  let generated = decode(tokenizer, ids)?
+  print_text("generated_text", generated)
+}
+
+/// Emit token IDs and decoded text for an external tokenizer comparison.
+pub fn tokenize(weights_dir: String, samples: Array[String]) {
+  with dir <- fs::open_read_dir(weights_dir)
+  let tokenizer = from_vocab_and_merges(dir.read_at("vocab.json")?, dir.read_at("merges.txt")?)?
+  for text in samples {
+    let ids = encode(tokenizer, text)?
+    let decoded = decode(tokenizer, ids)?
+    println("token_ids={show(ids)}")
+    print_text("decoded", decoded)
+  }
+}

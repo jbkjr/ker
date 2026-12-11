@@ -1,0 +1,363 @@
+use ker_nn::json_scan
+use ker_nn::string_index
+use ker_nn::unicode_categories
+
+pub opaque struct BpeTokenizer {
+  encoder: Dict[String, Int],
+  keys: Array[String],
+  key_slots: Array[Int],
+  decoder: Array[String],
+  merges: Dict[String, Int],
+  merge_keys: Array[String],
+  merge_slots: Array[Int],
+  alphabet: Array[String],
+}
+
+fn direct(b: Int) -> Bool {
+  (33 <= b and b <= 126) or (161 <= b and b <= 172) or (174 <= b and b <= 255)
+}
+
+fn codepoint_string(cp: Int) -> String {
+  match str::from_codepoint(cp) {
+    Some(c) => c,
+    None => "",
+  }
+}
+
+fn alphabet() -> Array[String] {
+  var next = 256
+  var out: Array[String] = []
+  for b in range(0, 256) {
+    let cp = if direct(b) { b } else { next }
+    if not direct(b) {
+      next += 1
+    }
+    let ch = codepoint_string(cp)
+    out = push(out, ch)
+  }
+  out
+}
+
+fn vocab(text: String) -> Array[(String, Int)] ! Throw[String] {
+  let b = bytes::from_string(text)
+  var i = json_scan::ws(b, json_scan::expect(b, 0, 123))
+  var entries: Array[(String, Int)] = []
+  if json_scan::at(b, i) != 125 {
+    while true {
+      let (key, colon) = json_scan::string(b, i)
+      let (id, end) = json_scan::natural(b, json_scan::expect(b, colon, 58))
+      entries = push(entries, (key, id))
+      i = json_scan::ws(b, end)
+      if json_scan::at(b, i) != 44 { break }
+      i += 1
+    }
+  }
+  if json_scan::ws(b, json_scan::expect(b, i, 125)) != len(b) {
+    throw("trailing data in vocabulary")
+  }
+  entries
+}
+
+fn merges(text: String) -> Array[String] ! Throw[String] {
+  var out: Array[String] = []
+  var first = true
+  for raw in str::split(text, "\n") {
+    let line = if str::ends_with(raw, "\r") {
+      str::slice(raw, 0, str::char_len(raw) - 1)
+    } else {
+      raw
+    }
+    if line != "" and not (first and str::starts_with(line, "#version:")) {
+      let pair = str::split(line, " ")
+      if len(pair) != 2 or pair[0] == "" or pair[1] == "" {
+        throw("invalid BPE merge: {line}")
+      }
+      out = push(out, line)
+    }
+    first = false
+  }
+  out
+}
+
+pub fn from_vocab_and_merges(
+  vocab_json: String,
+  merges_txt: String,
+) -> Result[BpeTokenizer, String] {
+  handle {
+    let entries = vocab(vocab_json)
+    let merge_keys = merges(merges_txt)
+    let keys = map(entries, fn(e) {
+      let (key, _) = e
+      key
+    })
+    var decoder = tabulate(len(entries), fn(_) { "" })
+    var occupied = tabulate(len(entries), fn(_) { false })
+    var key_slots = string_index::empty(len(keys))
+    var encoder: Dict[String, Int] = dict::empty()
+    for i in range(0, len(entries)) {
+      let (key, id) = entries[i]
+      if id >= len(entries) or occupied[id] {
+        throw("invalid or duplicate token ID {id}")
+      }
+      let slot = string_index::slot(keys, key_slots, key)
+      if key_slots[slot] >= 0 { throw("duplicate vocabulary token: {key}") }
+      key_slots[slot] = i
+      decoder[id] = key
+      occupied[id] = true
+      encoder = dict::insert_new(encoder, key, id)
+    }
+    var merge_slots = string_index::empty(len(merge_keys))
+    var ranks: Dict[String, Int] = dict::empty()
+    for i in range(0, len(merge_keys)) {
+      let key = merge_keys[i]
+      let slot = string_index::slot(merge_keys, merge_slots, key)
+      if merge_slots[slot] >= 0 { throw("duplicate BPE merge: {key}") }
+      merge_slots[slot] = i
+      ranks = dict::insert_new(ranks, key, i)
+    }
+    Ok(BpeTokenizer { encoder, keys, key_slots, decoder, merges: ranks, merge_keys, merge_slots, alphabet: alphabet() })
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+fn codepoint(c: String) -> Int {
+  let b = bytes::to_array(bytes::from_string(c))
+  let m = match len(b) {
+    1 => 127,
+    2 => 31,
+    3 => 15,
+    _ => 7,
+  }
+  var cp = bit_and(b[0], m)
+  for i in range(1, len(b)) {
+    cp = 64 * cp + bit_and(b[i], 63)
+  }
+  cp
+}
+
+fn category(ranges: Array[(Int, Int, Int)], cp: Int) -> Int {
+  if (9 <= cp and cp <= 13) or cp == 32 or cp == 133 or cp == 160 or cp == 5760 or (8192 <= cp and cp <= 8202) or cp == 8232 or cp == 8233 or cp == 8239 or cp == 8287 or cp == 12288 {
+    0
+  } else {
+    unicode_categories::category(ranges, cp)
+  }
+}
+
+fn contraction(cs: Array[String], i: Int) -> Int {
+  if cs[i] != "'" or i + 1 >= len(cs) {
+    0
+  } else if cs[i + 1] == "s" or cs[i + 1] == "t" or cs[i + 1] == "m" or cs[i + 1] == "d" {
+    2
+  } else if i + 2 < len(cs) {
+    let s = cs[i + 1] ++ cs[i + 2]
+    if s == "re" or s == "ve" or s == "ll" { 3 } else { 0 }
+  } else {
+    0
+  }
+}
+
+fn end_of_piece(cs: Array[String], cats: Array[Int], i: Int) -> Int {
+  let suffix = contraction(cs, i)
+  if suffix > 0 {
+    i + suffix
+  } else {
+    let start = if cs[i] == " " and i + 1 < len(cs) and cats[i + 1] != 0 { i + 1 } else { i }
+    let c = cats[start]
+    var end = start + 1
+    while end < len(cs) and cats[end] == c {
+      end += 1
+    }
+    // The whitespace lookahead leaves the final space for the next token.
+    if c == 0 and end < len(cs) and end - i > 1 { end - 1 } else { end }
+  }
+}
+
+fn merge_piece(tok: BpeTokenizer, piece: Array[String]) -> Array[String] {
+  let unranked = dict::len(tok.merges)
+  var word = piece
+  while len(word) > 1 {
+    var best = unranked
+    var left = ""
+    var right = ""
+    for i in range(0, len(word) - 1) {
+      let a = word[i]
+      let b = word[i + 1]
+      let rank = string_index::get(tok.merge_keys, tok.merge_slots, a ++ " " ++ b)
+      if rank >= 0 and rank < best {
+        best = rank
+        left = a
+        right = b
+      }
+    }
+    if best == unranked { break }
+    var next: Array[String] = []
+    var i = 0
+    while i < len(word) {
+      if i + 1 < len(word) and word[i] == left and word[i + 1] == right {
+        next = push(next, left ++ right)
+        i += 2
+      } else {
+        next = push(next, word[i])
+        i += 1
+      }
+    }
+    word = next
+  }
+  word
+}
+
+fn encode_text(tok: BpeTokenizer, text: String) -> Result[Array[Int], String] {
+  handle {
+    let cs = str::chars(text)
+    let ranges = unicode_categories::letter_and_number_ranges()
+    let cats = map(cs, fn(c) { category(ranges, codepoint(c)) })
+    let entries = dict::entries(tok.encoder)
+    var ids: Array[Int] = []
+    var i = 0
+    while i < len(cs) {
+      let end = end_of_piece(cs, cats, i)
+      var piece: Array[String] = []
+      for j in range(i, end) {
+        for b in bytes::to_array(bytes::from_string(cs[j])) {
+          piece = push(piece, tok.alphabet[b])
+        }
+      }
+      for symbol in merge_piece(tok, piece) {
+        let pos = string_index::get(tok.keys, tok.key_slots, symbol)
+        if pos < 0 { throw("BPE vocabulary has no token for {symbol}") }
+        let (_, id) = entries[pos]
+        ids = push(ids, id)
+      }
+      i = end
+    }
+    Ok(ids)
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+/// Encode ordinary byte-BPE text and GPT-2's reserved end-of-text token.
+pub fn encode(tok: BpeTokenizer, text: String) -> Result[Array[Int], String] {
+  let special = "<|endoftext|>"
+  let pos = string_index::get(tok.keys, tok.key_slots, special)
+  if pos < 0 or not str::contains(text, special) { return encode_text(tok, text) }
+  let (_, special_id) = dict::entries(tok.encoder)[pos]
+  handle {
+    let parts = str::split(text, special)
+    var ids: Array[Int] = []
+    for i in range(0, len(parts)) {
+      if i > 0 {
+        ids = push(ids, special_id)
+      }
+      let ordinary = encode_text(tok, parts[i])?
+      for id in ordinary {
+        ids = push(ids, id)
+      }
+    }
+    Ok(ids)
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+fn replacement_decode(raw: Array[Int]) -> String {
+  var parts: Array[String] = []
+  var i = 0
+  while i < len(raw) {
+    let b = raw[i]
+    let width = if b < 128 {
+      1
+    } else if 194 <= b and b <= 223 {
+      2
+    } else if 224 <= b and b <= 239 {
+      3
+    } else if 240 <= b and b <= 244 {
+      4
+    } else {
+      0
+    }
+    let lo = if b == 224 { 160 } else if b == 240 { 144 } else { 128 }
+    let hi = if b == 237 { 159 } else if b == 244 { 143 } else { 191 }
+    var n = 1
+    var cp = bit_and(b, match width {
+      1 => 127,
+      2 => 31,
+      3 => 15,
+      _ => 7,
+    })
+    while n < width and i + n < len(raw) {
+      let c = raw[i + n]
+      if c < (if n == 1 { lo } else { 128 }) or c > (if n == 1 { hi } else { 191 }) {
+        break
+      }
+      cp = 64 * cp + c - 128
+      n += 1
+    }
+    let decoded = if n == width { str::from_codepoint(cp) } else { None }
+    parts = push(parts, match decoded {
+      Some(c) => c,
+      None => "�",
+    })
+    i += n
+  }
+  str::join(parts, "")
+}
+
+pub fn decode(tok: BpeTokenizer, ids: Array[Int]) -> Result[String, String] {
+  handle {
+    var slots = string_index::empty(256)
+    for i in range(0, 256) {
+      slots[string_index::slot(tok.alphabet, slots, tok.alphabet[i])] = i
+    }
+    var raw: Array[Int] = []
+    for id in ids {
+      if id < 0 or id >= len(tok.decoder) { throw("unknown token ID {id}") }
+      for ch in str::chars(tok.decoder[id]) {
+        let b = string_index::get(tok.alphabet, slots, ch)
+        if b < 0 {
+          throw("token {id} contains a character outside the GPT-2 alphabet")
+        }
+        raw = push(raw, b)
+      }
+    }
+    Ok(replacement_decode(raw))
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+pub(pkg) fn check_json_escapes() {
+  let parsed = handle {
+    Ok(vocab("{{\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00C9\\uD83D\\uDE00\":0}}"))
+  } {
+    throw(e) => Err(e),
+  }
+  assert parsed == Ok([("a\"\\/{codepoint_string(8)}{codepoint_string(12)}\n\r\tÉ😀", 0)])
+}
+
+pub(pkg) fn check_byte_mapping() {
+  let ok = handle {
+    let tokenizer = from_vocab_and_merges("{{\"a\":0,\"b\":1,\"ab\":2,\"Ġ\":3,\"Ġab\":4}}", "#version: 0.2\na b\nĠ ab\n")?
+    let ids = encode(tokenizer, "ab ab")?
+    let decoded = decode(tokenizer, [2, 4])?
+    ids == [2, 4] and decoded == "ab ab"
+  } {
+    throw(_) => false,
+  }
+  assert ok
+  assert len(alphabet()) == 256
+  let duplicate = from_vocab_and_merges("{{\"a\":0,\"\\u0061\":1}}", "")
+  assert match duplicate {
+    Err(e) => e == "duplicate vocabulary token: a",
+    Ok(_) => false,
+  }
+}
+
+test "vocabulary scanner handles all JSON escapes and surrogate pairs" {
+  check_json_escapes()
+}
+
+test "byte mapping and merge order" {
+  check_byte_mapping()
+}

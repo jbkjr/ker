@@ -1,0 +1,366 @@
+use ker_nn::json_scan
+use ker_nn::string_index
+use std::json
+
+pub struct TensorMeta {
+  dtype: String,
+  shape: Array[Int],
+  data_offset: Int,
+  byte_len: Int,
+}
+
+pub opaque struct SafetensorsIndex {
+  tensors: Dict[String, TensorMeta],
+  names: Array[String],
+  slots: Array[Int],
+  payload_start: Int,
+  payload_len: Int,
+}
+
+fn max_header_len() -> Int {
+  67108864
+}
+
+fn max_int() -> Int {
+  9223372036854775807
+}
+
+/// Decode the little-endian eight-byte length prefix before allocating a header.
+pub fn parse_header_len(first8: Bytes) -> Result[Int, String] {
+  if len(first8) != 8 {
+    return Err("safetensors length prefix must be eight bytes")
+  }
+  var n = 0
+  for k in range(0, 8) {
+    n = 256 * n + json_scan::at(first8, 7 - k)
+    if n > max_header_len() { return Err("safetensors header exceeds 64 MiB") }
+  }
+  if n < 2 { Err("safetensors header is too short") } else { Ok(n) }
+}
+
+fn dtype_size(dtype: String) -> Int ! Throw[String] {
+  match dtype {
+    "BOOL" => 1,
+    "U8" => 1,
+    "I8" => 1,
+    "F8_E4M3" => 1,
+    "F8_E5M2" => 1,
+    "F8_E8M0" => 1,
+    "I16" => 2,
+    "U16" => 2,
+    "F16" => 2,
+    "BF16" => 2,
+    "I32" => 4,
+    "U32" => 4,
+    "F32" => 4,
+    "I64" => 8,
+    "U64" => 8,
+    "F64" => 8,
+    _ => throw("unknown safetensors dtype {dtype}"),
+  }
+}
+
+fn shape_bytes(dtype: String, dims: Array[Int]) -> Int ! Throw[String] {
+  var n = dtype_size(dtype)
+  var empty = false
+  for d in dims {
+    if d < 0 { throw("negative tensor dimension") }
+    if d == 0 {
+      empty = true
+    }
+  }
+  if empty { return 0 }
+  for d in dims {
+    if n > int::quot(max_int(), d) { throw("tensor byte size overflows Int") }
+    n *= d
+  }
+  n
+}
+
+fn dimensions(b: Bytes, start: Int) -> (Array[Int], Int) ! Throw[String] {
+  var i = json_scan::ws(b, json_scan::expect(b, start, 91))
+  var out: Array[Int] = []
+  if json_scan::at(b, i) != 93 {
+    while true {
+      let (dim, end) = json_scan::natural(b, i)
+      out = push(out, dim)
+      i = json_scan::ws(b, end)
+      if json_scan::at(b, i) != 44 { break }
+      i += 1
+    }
+  }
+  (out, json_scan::expect(b, i, 93))
+}
+
+fn tensor_meta(b: Bytes, start: Int, payload_start: Int) -> (TensorMeta, Int) ! Throw[String] {
+  var i = json_scan::expect(b, start, 123)
+  var dtype: Option[String] = None
+  var shape: Option[Array[Int]] = None
+  var offsets: Option[(Int, Int)] = None
+  while true {
+    let (name, colon) = json_scan::string(b, i)
+    let value = json_scan::expect(b, colon, 58)
+    if name == "dtype" and dtype == None {
+      let (s, end) = json_scan::string(b, value)
+      dtype = Some(s)
+      i = end
+    } else if name == "shape" and shape == None {
+      let (dims, end) = dimensions(b, value)
+      shape = Some(dims)
+      i = end
+    } else if name == "data_offsets" and offsets == None {
+      let (begin, sep) = json_scan::natural(b, json_scan::expect(b, value, 91))
+      let (end, close) = json_scan::natural(b, json_scan::expect(b, sep, 44))
+      offsets = Some((begin, end))
+      i = json_scan::expect(b, close, 93)
+    } else {
+      throw("unknown or repeated tensor field {name}")
+    }
+    i = json_scan::ws(b, i)
+    if json_scan::at(b, i) != 44 { break }
+    i += 1
+  }
+  let after = json_scan::expect(b, i, 125)
+  match (dtype, shape, offsets) {
+    (Some(t), Some(s), Some((begin, end))) => {
+      if begin > end or end > max_int() - payload_start {
+        throw("invalid safetensors offsets")
+      }
+      let size = end - begin
+      if size != shape_bytes(t, s) {
+        throw("tensor byte length disagrees with dtype and shape")
+      }
+      (TensorMeta { dtype: t, shape: s, data_offset: payload_start + begin, byte_len: size }, after)
+    }
+    _ => throw("tensor is missing dtype, shape or data_offsets"),
+  }
+}
+
+fn metadata(b: Bytes, start: Int) -> Int ! Throw[String] {
+  var i = json_scan::ws(b, json_scan::expect(b, start, 123))
+  var keys: Array[String] = []
+  if json_scan::at(b, i) != 125 {
+    while true {
+      let (key, colon) = json_scan::string(b, i)
+      let (_, end) = json_scan::string(b, json_scan::expect(b, colon, 58))
+      keys = push(keys, key)
+      i = json_scan::ws(b, end)
+      if json_scan::at(b, i) != 44 { break }
+      i += 1
+    }
+  }
+  var slots = string_index::empty(len(keys))
+  for k in range(0, len(keys)) {
+    let slot = string_index::slot(keys, slots, keys[k])
+    if slots[slot] >= 0 { throw("repeated safetensors metadata key") }
+    slots[slot] = k
+  }
+  json_scan::expect(b, i, 125)
+}
+
+/// Parse the JSON header and validate that data spans cover one contiguous
+/// payload. A scoped reader still verifies that the requested bytes exist.
+pub fn parse_header(header_bytes: Bytes, header_len: Int) -> Result[SafetensorsIndex, String] {
+  handle {
+    let b = header_bytes
+    if header_len < 2 or header_len > max_header_len() or header_len != len(b) {
+      throw("invalid safetensors header length")
+    }
+    if json_scan::at(b, 0) != 123 {
+      throw("safetensors header must start with a JSON object")
+    }
+    let payload_start = 8 + header_len
+    var i = json_scan::ws(b, 1)
+    var have_metadata = false
+    var staged: Array[(String, TensorMeta)] = []
+    if json_scan::at(b, i) != 125 {
+      while true {
+        let (name, colon) = json_scan::string(b, i)
+        let value = json_scan::expect(b, colon, 58)
+        if name == "__metadata__" {
+          if have_metadata { throw("repeated __metadata__") }
+          i = metadata(b, value)
+          have_metadata = true
+        } else {
+          let (m, end) = tensor_meta(b, value, payload_start)
+          staged = push(staged, (name, m))
+          i = end
+        }
+        i = json_scan::ws(b, i)
+        if json_scan::at(b, i) != 44 { break }
+        i += 1
+      }
+    }
+    i = json_scan::expect(b, i, 125)
+    while json_scan::at(b, i) == 32 {
+      i += 1
+    }
+    if i != header_len { throw("unexpected bytes after safetensors header") }
+
+    let names = map(staged, fn(p) {
+      let (name, _) = p
+      name
+    })
+    let starts = map(staged, fn(p) {
+      let (_, m) = p
+      show(m.data_offset)
+    })
+    var slots = string_index::empty(len(names))
+    var spans = string_index::empty(len(names))
+    var tensors: Dict[String, TensorMeta] = dict::empty()
+    var extent = 0
+    var nonempty = 0
+    for k in range(0, len(staged)) {
+      let (name, m) = staged[k]
+      let s = string_index::slot(names, slots, name)
+      if slots[s] >= 0 { throw("repeated safetensors tensor {name}") }
+      slots[s] = k
+      tensors = dict::insert_new(tensors, name, m)
+      if m.byte_len > 0 {
+        let at = string_index::slot(starts, spans, starts[k])
+        if spans[at] >= 0 { throw("overlapping safetensors data") }
+        spans[at] = k
+        nonempty += 1
+      }
+      let end = m.data_offset - payload_start + m.byte_len
+      if end > extent {
+        extent = end
+      }
+    }
+    var cursor = payload_start
+    for _ in range(0, nonempty) {
+      let k = string_index::get(starts, spans, show(cursor))
+      if k < 0 { throw("safetensors data has a hole or an overlap") }
+      let (_, m) = staged[k]
+      cursor += m.byte_len
+    }
+    if cursor - payload_start != extent {
+      throw("tensor span is outside safetensors payload")
+    }
+    for (_, m) in staged {
+      if m.byte_len == 0 and m.data_offset != cursor and string_index::get(starts, spans, show(m.data_offset)) < 0 {
+        throw("empty tensor must start at a safetensors data boundary")
+      }
+    }
+    Ok(SafetensorsIndex { tensors, names, slots, payload_start, payload_len: extent })
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+pub fn expect_span(
+  idx: SafetensorsIndex,
+  name: String,
+  want_dtype: String,
+  want_shape: Array[Int],
+) -> Result[(Int, Int), String] {
+  let k = string_index::get(idx.names, idx.slots, name)
+  if k < 0 { return Err("missing safetensors tensor {name}") }
+  let (_, m) = dict::entries(idx.tensors)[k]
+  if m.dtype != want_dtype or m.shape != want_shape {
+    Err("tensor {name}: expected {want_dtype} {show(want_shape)}, got {m.dtype} {show(m.shape)}")
+  } else if m.data_offset < idx.payload_start or m.byte_len > idx.payload_len - (m.data_offset - idx.payload_start) {
+    Err("tensor {name}: span outside safetensors payload")
+  } else {
+    Ok((m.data_offset, m.byte_len))
+  }
+}
+
+/// Build an in-memory file from little-endian tensor payloads, such as
+/// those returned by tensor::to_bytes.
+pub fn encode_safetensors(
+  entries: Array[(String, String, Array[Int], Bytes)],
+) -> Result[Bytes, String] {
+  handle {
+    let names = map(entries, fn(e) {
+      let (name, _, _, _) = e
+      name
+    })
+    var slots = string_index::empty(len(names))
+    var parts: Array[String] = []
+    var offset = 0
+    for i in range(0, len(entries)) {
+      let (name, dtype, shape, raw) = entries[i]
+      let at = string_index::slot(names, slots, name)
+      if name == "__metadata__" or slots[at] >= 0 {
+        throw("reserved or repeated tensor name {name}")
+      }
+      slots[at] = i
+      if len(raw) != shape_bytes(dtype, shape) or len(raw) > max_int() - offset {
+        throw("invalid data length for {name}")
+      }
+      let key = match json::format(json::JStr(name)) {
+        Ok(s) => s,
+        Err(_) => throw("invalid tensor name"),
+      }
+      let end = offset + len(raw)
+      parts = push(parts, "{key}:{{\"dtype\":\"{dtype}\",\"shape\":{show(shape)},\"data_offsets\":[{offset},{end}]}}")
+      offset = end
+    }
+    let body = "{{" ++ str::join(parts, ",") ++ "}}"
+    let pad = (8 - len(body) % 8) % 8
+    let header = body ++ str::join(tabulate(pad, fn(_) { " " }), "")
+    if len(header) > max_header_len() { throw("safetensors header exceeds 64 MiB") }
+    var raw: Array[Int] = []
+    for i in range(0, 8) {
+      raw = push(raw, bit_and(bit_shr(len(header), 8 * i), 255))
+    }
+    for b in bytes::to_array(bytes::from_string(header)) {
+      raw = push(raw, b)
+    }
+    for (_, _, _, data) in entries {
+      for b in bytes::to_array(data) {
+        raw = push(raw, b)
+      }
+    }
+    match bytes::from_array(raw) {
+      Some(b) => Ok(b),
+      None => Err("invalid byte in safetensors"),
+    }
+  } {
+    throw(e) => Err(e),
+  }
+}
+
+fn need(o: Option[a]) -> a ! Throw[String] {
+  match o {
+    Some(a) => a,
+    None => throw("missing test bytes"),
+  }
+}
+
+pub(pkg) fn check_safetensors() {
+  let ok = handle {
+    let t: Tensor[Float, Fin[2]] = tensor::from_array([0.5, -9.0])
+    let raw = tensor::to_bytes(tensor::cast_f32(t))
+    let file = encode_safetensors([("w", "F32", [2], raw)])?
+    let n = parse_header_len(need(bytes::slice(file, 0, 8)))?
+    let idx = parse_header(need(bytes::slice(file, 8, n)), n)?
+    let span = expect_span(idx, "w", "F32", [2])?
+    let wrong = expect_span(idx, "w", "F32", [1, 2])
+    span == (8 + n, 8) and bytes::slice(file, 8 + n, 8) == Some(raw) and wrong != Ok(span)
+  } {
+    throw(_) => false,
+  }
+  assert ok
+  let oversized = parse_header_len(need_for_test([0, 0, 0, 5, 0, 0, 0, 0]))
+  assert oversized == Err("safetensors header exceeds 64 MiB")
+  for header in ["{{\"w\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[-1,0]}}}}", "{{\"w\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,0]}}}}", "{{\"w\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,9223372036854775808]}}}}", "{{\"w\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}}}", "{{\"w\":{{\"dtype\":\"unknown\",\"shape\":[1],\"data_offsets\":[0,1]}}}}", "{{\"w\":{{\"dtype\":\"F64\",\"shape\":[9223372036854775807,2],\"data_offsets\":[0,0]}}}}"] {
+    let rejected = parse_header(bytes::from_string(header), len(header))
+    assert match rejected {
+      Ok(_) => false,
+      Err(_) => true,
+    }
+  }
+}
+
+test "safetensors round trip validates exact shape and offsets" {
+  check_safetensors()
+}
+
+fn need_for_test(raw: Array[Int]) -> Bytes {
+  match bytes::from_array(raw) {
+    Some(b) => b,
+    None => bytes::from_string(""),
+  }
+}

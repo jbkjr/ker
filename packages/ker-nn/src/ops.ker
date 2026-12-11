@@ -1,0 +1,165 @@
+/// GPT-2's tanh approximation to GELU.
+pub total fn gelu_new(x: Tensor[F32, s]) -> Tensor[F32, s] {
+  let a: Tensor[F32, s] = tensor::cast_f32(tensor::full(0.044715))
+  let c: Tensor[F32, s] = tensor::cast_f32(tensor::full(0.7978845608028654))
+  let half: Tensor[F32, s] = tensor::cast_f32(tensor::full(0.5))
+  half * x * (tensor::ones() + tensor::tanh(c * (x + a * x * x * x)))
+}
+
+pub total fn linear_2d(
+  x: Tensor[F32, (m, k)],
+  w: Tensor[F32, (k, n)],
+  b: Tensor[F32, n],
+) -> Tensor[F32, (m, n)] where Ix[m], Ix[k], Ix[n] {
+  let bias: Tensor[F32, (m, n)] = tensor::broadcast(b)
+  x @ w + bias
+}
+
+pub total fn linear_3d(
+  x: Tensor[F32, (batch, m, k)],
+  w: Tensor[F32, (k, n)],
+  b: Tensor[F32, n],
+) -> Tensor[F32, (batch, m, n)] where Ix[batch], Ix[m], Ix[k], Ix[n] {
+  let weight: Tensor[F32, (batch, k, n)] = tensor::broadcast(w)
+  let bias: Tensor[F32, (batch, m, n)] = tensor::broadcast(b)
+  tensor::bmm(x, weight) + bias
+}
+
+pub total fn layernorm(
+  x: Tensor[F32, (m, d)],
+  g: Tensor[F32, d],
+  b: Tensor[F32, d],
+  eps: F32,
+) -> Tensor[F32, (m, d)] where Ix[m], Ix[d] {
+  tensor::layernorm(x, g, b, eps)
+}
+
+pub total fn layernorm_3d(
+  x: Tensor[F32, (batch, t, d)],
+  g: Tensor[F32, d],
+  b: Tensor[F32, d],
+  eps: F32,
+) -> Tensor[F32, (batch, t, d)] where Ix[batch], Ix[t], Ix[d] {
+  tensor::layernorm(x, g, b, eps)
+}
+
+pub total fn causal_mask_2d() -> Tensor[F32, (t, t)] where Ix[t] {
+  let mask: Tensor[Float, (t, t)] = [i, j => if ix::ordinal(j) <= ix::ordinal(i) { 0.0 } else { -1000000000.0 }]
+  tensor::cast_f32(mask)
+}
+
+pub total fn causal_mask_3d() -> Tensor[F32, (bh, t, t)] where Ix[bh], Ix[t] {
+  let mask: Tensor[F32, (t, t)] = causal_mask_2d()
+  tensor::broadcast(mask)
+}
+
+/// GPT-2 causal self-attention with a fused QKV projection. The static
+/// layout functions split the projected width and pack batch and heads, then
+/// undo that packing. Each layout specializes for its kernel's dimensions.
+pub total fn causal_self_attention(
+  x: Tensor[F32, (batch, t, d)],
+  qkv_w: Tensor[F32, (d, qkv)],
+  qkv_b: Tensor[F32, qkv],
+  proj_w: Tensor[F32, (d, d)],
+  proj_b: Tensor[F32, d],
+  mask: Tensor[F32, (bh, t, t)],
+  scale: F32,
+  split: total (Tensor[F32, (batch, t, qkv)]) -> (Tensor[F32, (bh, t, h)], Tensor[F32, (bh, h, t)], Tensor[F32, (bh, t, h)]),
+  merge: total (Tensor[F32, (bh, t, h)]) -> Tensor[F32, (batch, t, d)],
+) -> Tensor[F32, (batch, t, d)] where Ix[batch], Ix[t], Ix[d], Ix[qkv], Ix[bh], Ix[h] {
+  let (q, kt, v) = split(linear_3d(x, qkv_w, qkv_b))
+  let scores = tensor::scale(scale, tensor::bmm(q, kt)) + mask
+  let attended = tensor::bmm(tensor::softmax(scores), v)
+  linear_3d(merge(attended), proj_w, proj_b)
+}
+
+pub total fn mlp_block(
+  x: Tensor[F32, (batch, t, d)],
+  up: Tensor[F32, (d, f)],
+  up_b: Tensor[F32, f],
+  down: Tensor[F32, (f, d)],
+  down_b: Tensor[F32, d],
+) -> Tensor[F32, (batch, t, d)] where Ix[batch], Ix[t], Ix[d], Ix[f] {
+  linear_3d(gelu_new(linear_3d(x, up, up_b)), down, down_b)
+}
+
+/// One pre-norm GPT-2 block, including both residual connections.
+pub total fn transformer_block(
+  x: Tensor[F32, (batch, t, d)],
+  mask: Tensor[F32, (bh, t, t)],
+  ln1_g: Tensor[F32, d],
+  ln1_b: Tensor[F32, d],
+  qkv_w: Tensor[F32, (d, qkv)],
+  qkv_b: Tensor[F32, qkv],
+  proj_w: Tensor[F32, (d, d)],
+  proj_b: Tensor[F32, d],
+  ln2_g: Tensor[F32, d],
+  ln2_b: Tensor[F32, d],
+  up: Tensor[F32, (d, f)],
+  up_b: Tensor[F32, f],
+  down: Tensor[F32, (f, d)],
+  down_b: Tensor[F32, d],
+  eps: F32,
+  scale: F32,
+  split: total (Tensor[F32, (batch, t, qkv)]) -> (Tensor[F32, (bh, t, h)], Tensor[F32, (bh, h, t)], Tensor[F32, (bh, t, h)]),
+  merge: total (Tensor[F32, (bh, t, h)]) -> Tensor[F32, (batch, t, d)],
+) -> Tensor[F32, (batch, t, d)] where Ix[batch], Ix[t], Ix[d], Ix[qkv], Ix[bh], Ix[h], Ix[f] {
+  let normalized = layernorm_3d(x, ln1_g, ln1_b, eps)
+  let attended = causal_self_attention(normalized, qkv_w, qkv_b, proj_w, proj_b, mask, scale, split, merge)
+  let h = x + attended
+  h + mlp_block(layernorm_3d(h, ln2_g, ln2_b, eps), up, up_b, down, down_b)
+}
+
+/// Mean NLL for one-hot targets. The softmax-weighted row mean is a stable
+/// shift: logsumexp(x) - dot(softmax(x), x) is entropy, bounded by log(V).
+/// The gradient is independent of the choice of shift.
+pub total fn cross_entropy_loss(
+  logits: Tensor[F32, (r, v)],
+  targets: Tensor[F32, (r, v)],
+  inv_rows: F32,
+) -> F32 where Ix[r], Ix[v] {
+  let weights = ad::stop_gradient(tensor::softmax(logits))
+  let ones: Tensor[F32, (v, Fin[1])] = tensor::ones()
+  let shift: Tensor[F32, (r, v)] = tensor::broadcast(weights * logits @ ones)
+  let centered = logits - ad::stop_gradient(shift)
+  let lse: Tensor[F32, (r, Fin[1])] = tensor::log(tensor::exp(centered) @ ones)
+  let nll: Tensor[F32, (r, Fin[1])] = lse - centered * targets @ ones
+  tensor::reduce_sum(tensor::scale(inv_rows, nll))
+}
+
+/// AdamW with decoupled weight decay. The caller supplies 1/(1-beta^step)
+/// for each moment as scalars, keeping the optimizer kernel shape stable.
+pub total fn adamw_update(
+  p: Tensor[F32, s],
+  grad: Tensor[F32, s],
+  m: Tensor[F32, s],
+  v: Tensor[F32, s],
+  lr: F32,
+  decay_factor: F32,
+  inv_m: F32,
+  inv_v: F32,
+) -> (Tensor[F32, s], Tensor[F32, s], Tensor[F32, s]) {
+  let b1: Tensor[F32, s] = tensor::cast_f32(tensor::full(0.9))
+  let b2: Tensor[F32, s] = tensor::cast_f32(tensor::full(0.999))
+  let epsilon: Tensor[F32, s] = tensor::cast_f32(tensor::full(1e-8))
+  let one: Tensor[F32, s] = tensor::ones()
+  let next_m = b1 * m + (one - b1) * grad
+  let next_v = b2 * v + (one - b2) * grad * grad
+  let normalized = tensor::scale(inv_m, next_m) / (tensor::sqrt(tensor::scale(inv_v, next_v)) + epsilon)
+  (tensor::scale(decay_factor, p) - tensor::scale(lr, normalized), next_m, next_v)
+}
+
+pub(pkg) fn check_causal_loss() {
+  let mask: Tensor[F32, (Fin[2], Fin[2])] = causal_mask_2d()
+  assert tensor::to_array(tensor::cast_f64(mask)) == [0.0, -1000000000.0, 0.0, 0.0]
+  let x: Tensor[Float, (Fin[1], Fin[2])] = tensor::from_array([800.0, -800.0])
+  let y: Tensor[Float, (Fin[1], Fin[2])] = tensor::from_array([0.0, 1.0])
+  let inv: Tensor[F32, Fin[1]] = tensor::ones()
+  let value = cross_entropy_loss(tensor::cast_f32(x), tensor::cast_f32(y), tensor::reduce_sum(inv))
+  let out: Tensor[F32, Fin[1]] = tensor::from_array([value])
+  assert tensor::to_array(tensor::cast_f64(out)) == [1600.0]
+}
+
+test "causal mask and stable loss" {
+  check_causal_loss()
+}

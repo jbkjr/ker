@@ -1,0 +1,5 @@
+[package]
+name = "ker_nn"
+version = "0.1.0"
+edition = "2026"
+description = "Pure safetensors, byte-level BPE and neural-network tensor operations"

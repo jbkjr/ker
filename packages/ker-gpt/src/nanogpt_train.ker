@@ -1,0 +1,209 @@
+use ker_gpt::{as_f32}
+use ker_nn::ops
+
+alias Params = Tensor[F32, Fin[105216]]
+
+alias Block = Tensor[F32, Fin[49984]]
+
+alias Norm = Tensor[F32, Fin[64]]
+
+alias QkvWeight = Tensor[F32, (Fin[64], Fin[192])]
+
+alias QkvBias = Tensor[F32, Fin[192]]
+
+alias Project = Tensor[F32, (Fin[64], Fin[64])]
+
+alias Expand = Tensor[F32, (Fin[64], Fin[256])]
+
+alias WideBias = Tensor[F32, Fin[256]]
+
+alias Contract = Tensor[F32, (Fin[256], Fin[64])]
+
+alias Hidden = Tensor[F32, (Fin[8], Fin[16], Fin[64])]
+
+alias Heads = Tensor[F32, (Fin[32], Fin[16], Fin[16])]
+
+alias Batch = Tensor[F32, (Fin[128], Fin[64])]
+
+alias Mask = Tensor[F32, (Fin[32], Fin[16], Fin[16])]
+
+alias Ids = Tensor[Int, Fin[128]]
+
+alias Rates = Tensor[F32, Fin[4]]
+
+// B=8, T=16, H=4, D=64, V=64. The flat state gives AdamW one
+// parameter buffer and two moment buffers, all eligible for donation.
+total fn heads(x: Hidden) -> Heads {
+  let split: Tensor[F32, (Fin[8], Fin[16], Fin[4], Fin[16])] = tensor::reshape(x)
+  let ordered: Tensor[F32, (Fin[8], Fin[4], Fin[16], Fin[16])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(ordered)
+}
+
+total fn split_qkv(
+  qkv: Tensor[F32, (Fin[8], Fin[16], Fin[192])],
+) -> (Heads, Tensor[F32, (Fin[32], Fin[16], Fin[16])], Heads) {
+  let q: Hidden = tensor::slice(qkv, [0, 0, 0], [8, 16, 64])
+  let k: Hidden = tensor::slice(qkv, [0, 0, 64], [8, 16, 64])
+  let v: Hidden = tensor::slice(qkv, [0, 0, 128], [8, 16, 64])
+  let kt: Tensor[F32, (Fin[32], Fin[16], Fin[16])] = tensor::permute(heads(k), [0, 2, 1])
+  (heads(q), kt, heads(v))
+}
+
+total fn merge_heads(attended: Heads) -> Hidden {
+  let split: Tensor[F32, (Fin[8], Fin[4], Fin[16], Fin[16])] = tensor::reshape(attended)
+  let ordered: Tensor[F32, (Fin[8], Fin[16], Fin[4], Fin[16])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(ordered)
+}
+
+total fn layer(x: Hidden, p: Block, mask: Mask) -> Hidden {
+  let ln1_g_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [0], [64])
+  let ln1_g: Norm = ln1_g_flat
+  let ln1_b_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [64], [64])
+  let ln1_b: Norm = ln1_b_flat
+  let qkv_w_flat: Tensor[F32, Fin[12288]] = tensor::slice(p, [128], [12288])
+  let qkv_w: QkvWeight = tensor::reshape(qkv_w_flat)
+  let qkv_b_flat: Tensor[F32, Fin[192]] = tensor::slice(p, [12416], [192])
+  let qkv_b: QkvBias = qkv_b_flat
+  let proj_w_flat: Tensor[F32, Fin[4096]] = tensor::slice(p, [12608], [4096])
+  let proj_w: Project = tensor::reshape(proj_w_flat)
+  let proj_b_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [16704], [64])
+  let proj_b: Norm = proj_b_flat
+  let ln2_g_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [16768], [64])
+  let ln2_g: Norm = ln2_g_flat
+  let ln2_b_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [16832], [64])
+  let ln2_b: Norm = ln2_b_flat
+  let fc_w_flat: Tensor[F32, Fin[16384]] = tensor::slice(p, [16896], [16384])
+  let fc_w: Expand = tensor::reshape(fc_w_flat)
+  let fc_b_flat: Tensor[F32, Fin[256]] = tensor::slice(p, [33280], [256])
+  let fc_b: WideBias = fc_b_flat
+  let mlp_w_flat: Tensor[F32, Fin[16384]] = tensor::slice(p, [33536], [16384])
+  let mlp_w: Contract = tensor::reshape(mlp_w_flat)
+  let mlp_b_flat: Tensor[F32, Fin[64]] = tensor::slice(p, [49920], [64])
+  let mlp_b: Norm = mlp_b_flat
+  ops::transformer_block(x, mask, ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b, as_f32(1e-5), as_f32(0.25), split_qkv, merge_heads)
+}
+
+total fn loss(inputs: (Params, Ids, Batch, Mask)) -> F32 {
+  let (p, ids, targets, mask) = inputs
+  let embedding: Tensor[F32, Fin[4096]] = tensor::slice(p, [0], [4096])
+  let wte: Project = tensor::reshape(embedding)
+  let position: Tensor[F32, Fin[1024]] = tensor::slice(p, [4096], [1024])
+  let wpe: Tensor[F32, (Fin[16], Fin[64])] = tensor::reshape(position)
+  let pos: Hidden = tensor::broadcast(wpe)
+  let tokens: Hidden = tensor::reshape(tensor::gather(wte, ids))
+  let first: Block = tensor::slice(p, [5120], [49984])
+  let second: Block = tensor::slice(p, [55104], [49984])
+  let gamma: Norm = tensor::slice(p, [105088], [64])
+  let beta: Norm = tensor::slice(p, [105152], [64])
+  let features: Batch = tensor::reshape(layer(layer(tokens + pos, first, mask), second, mask))
+  let logits = ops::layernorm(features, gamma, beta, as_f32(1e-5)) @ tensor::transpose(wte)
+  ops::cross_entropy_loss(logits, targets, as_f32(1.0 / 128.0))
+}
+
+@kernel
+total fn train_step(
+  p: Params,
+  m: Params,
+  v: Params,
+  ids: Ids,
+  targets: Batch,
+  mask: Mask,
+  rates: Rates,
+) -> (Params, Params, Params, F32) {
+  let (value, (grad, _, _, _)) = ad::value_and_grad(loss)((p, ids, targets, mask))
+  let lr_rate: Tensor[F32, Fin[1]] = tensor::slice(rates, [0], [1])
+  let lr = tensor::reduce_sum(lr_rate)
+  let decay_rate: Tensor[F32, Fin[1]] = tensor::slice(rates, [1], [1])
+  let decay = tensor::reduce_sum(decay_rate)
+  let inv_m_rate: Tensor[F32, Fin[1]] = tensor::slice(rates, [2], [1])
+  let inv_m = tensor::reduce_sum(inv_m_rate)
+  let inv_v_rate: Tensor[F32, Fin[1]] = tensor::slice(rates, [3], [1])
+  let inv_v = tensor::reduce_sum(inv_v_rate)
+  let (np, nm, nv) = ops::adamw_update(p, grad, m, v, lr, decay, inv_m, inv_v)
+  (np, nm, nv, value)
+}
+
+fn initial_parameters() -> Params {
+  var seed = 17
+  var values: Array[Float] = []
+  for i in range(0, 105216) {
+    let k = (i - 5120) % 49984
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    let uniform = 0.04 * (2.0 * to_float(seed) / 2147483648.0 - 1.0)
+    let value = if i < 5120 {
+      uniform
+    } else if i >= 105088 {
+      if i < 105152 { 1.0 } else { 0.0 }
+    } else if (0 <= k and k < 64) or (16768 <= k and k < 16832) {
+      1.0
+    } else if (64 <= k and k < 128) or (12416 <= k and k < 12608) or (16704 <= k and k < 16768) or (16832 <= k and k < 16896) or (33280 <= k and k < 33536) or (49920 <= k and k < 49984) {
+      0.0
+    } else {
+      uniform
+    }
+    values = push(values, value)
+  }
+  let host: Tensor[Float, Fin[105216]] = tensor::from_array(values)
+  tensor::cast_f32(host)
+}
+
+fn batch() -> (Ids, Batch) {
+  let excerpt = "From fairest creatures we desire increase,\nThat thereby beauty's rose might never die,\nBut as the riper should by time decease,\nHis tender heir might bear his memory:\nBut thou, contracted to thine own bright eyes,\nFeed'st thy light's flame with self-substantial fuel,\nMaking a famine where abundance lies,\nThyself thy foe, to thy sweet self too cruel."
+  let alphabet = bytes::to_array(bytes::from_string("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ ,:'-.!\n?;()"))
+  let tokens = map(bytes::to_array(bytes::from_string(excerpt)), fn(b) {
+    var id = 0
+    for i in range(0, len(alphabet)) {
+      if alphabet[i] == b {
+        id = i
+        break
+      }
+    }
+    id
+  })
+  let ids: Ids = tensor::from_array(tabulate(128, fn(i) { tokens[int::quot(i, 16) * 31 + i % 16] }))
+  let expected = tabulate(128, fn(i) { tokens[int::quot(i, 16) * 31 + i % 16 + 1] })
+  let hot: Tensor[Float, (Fin[128], Fin[64])] = [r, v => if expected[ix::ordinal(r)] == ix::ordinal(v) { 1.0 } else { 0.0 }]
+  (ids, tensor::cast_f32(hot))
+}
+
+pub fn run(gpu) {
+  let (ids_host, targets_host) = batch()
+  let mask_host: Mask = ops::causal_mask_3d()
+  let params = initial_parameters()
+  let zero: Params = tensor::zeros()
+  println("device={device::info(gpu)}")
+  let step = device::compile(gpu, train_step)
+  let ids = device::to_device(gpu, ids_host)
+  let targets = device::to_device(gpu, targets_host)
+  let mask = device::to_device(gpu, mask_host)
+  var p = device::to_device(gpu, params)
+  var m = device::to_device(gpu, zero)
+  var v = device::to_device(gpu, zero)
+  device::sync(gpu)
+
+  var beta1 = 1.0
+  var beta2 = 1.0
+  var loss0 = 0.0
+  var loss_end = 0.0
+  let start = now_ms()
+  for i in range(0, 50) {
+    beta1 *= 0.9
+    beta2 *= 0.999
+    let lr = 0.005
+    let rates_h: Tensor[Float, Fin[4]] = tensor::from_array([lr, 1.0 - lr * 0.01, 1.0 / (1.0 - beta1), 1.0 / (1.0 - beta2)])
+    let rates = device::to_device(gpu, tensor::cast_f32(rates_h))
+    let (np, nm, nv, loss_tensor) = step(device::donate(p), device::donate(m), device::donate(v), ids, targets, mask, rates)
+    p = np
+    m = nm
+    v = nv
+    let current = tensor::reduce_sum(tensor::cast_f64(device::to_host(gpu, loss_tensor)))
+    if i == 0 {
+      loss0 = current
+    }
+    loss_end = current
+    println("step {i} loss {show(current)}")
+  }
+  device::sync(gpu)
+  println("ms_per_step={show(to_float(now_ms() - start) / 50.0)}")
+  if not (loss_end < 0.5 * loss0) { throw("NanoGPT loss failed to halve") }
+}

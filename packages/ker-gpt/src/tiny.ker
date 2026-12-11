@@ -1,0 +1,231 @@
+use ker_gpt::{as_f32, top_tokens}
+use ker_nn::{BpeTokenizer, decode, encode, expect_span, from_vocab_and_merges, parse_header, parse_header_len}
+use ker_nn::ops
+
+alias Hidden = Tensor[F32, (Fin[1], Fin[8], Fin[16])]
+
+alias Embed = Tensor[F32, (Fin[64], Fin[16])]
+
+alias Position = Tensor[F32, (Fin[8], Fin[16])]
+
+alias Norm = Tensor[F32, Fin[16]]
+
+alias QkvWeight = Tensor[F32, (Fin[16], Fin[48])]
+
+alias QkvBias = Tensor[F32, Fin[48]]
+
+alias Project = Tensor[F32, (Fin[16], Fin[16])]
+
+alias Expand = Tensor[F32, (Fin[16], Fin[64])]
+
+alias WideBias = Tensor[F32, Fin[64]]
+
+alias Contract = Tensor[F32, (Fin[64], Fin[16])]
+
+alias Mask = Tensor[F32, (Fin[2], Fin[8], Fin[8])]
+
+alias Heads = Tensor[F32, (Fin[2], Fin[8], Fin[8])]
+
+alias Logits = Tensor[F32, (Fin[1], Fin[64])]
+
+alias Ids = Tensor[Int, Fin[8]]
+
+alias Last = Tensor[Int, Fin[1]]
+
+alias Layer = (Norm, Norm, QkvWeight, QkvBias, Project, Norm, Norm, Norm, Expand, WideBias, Contract, Norm)
+
+@kernel
+total fn embed(ids: Ids, pos: Ids, wte: Embed, wpe: Position) -> Hidden {
+  tensor::reshape(tensor::gather(wte, ids) + tensor::gather(wpe, pos))
+}
+
+total fn heads(x: Hidden) -> Heads {
+  let split: Tensor[F32, (Fin[1], Fin[8], Fin[2], Fin[8])] = tensor::reshape(x)
+  let ordered: Tensor[F32, (Fin[1], Fin[2], Fin[8], Fin[8])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(ordered)
+}
+
+total fn split_qkv(
+  qkv: Tensor[F32, (Fin[1], Fin[8], Fin[48])],
+) -> (Heads, Tensor[F32, (Fin[2], Fin[8], Fin[8])], Heads) {
+  let q: Hidden = tensor::slice(qkv, [0, 0, 0], [1, 8, 16])
+  let k: Hidden = tensor::slice(qkv, [0, 0, 16], [1, 8, 16])
+  let v: Hidden = tensor::slice(qkv, [0, 0, 32], [1, 8, 16])
+  let kt: Tensor[F32, (Fin[2], Fin[8], Fin[8])] = tensor::permute(heads(k), [0, 2, 1])
+  (heads(q), kt, heads(v))
+}
+
+total fn merge_heads(attended: Heads) -> Hidden {
+  let split: Tensor[F32, (Fin[1], Fin[2], Fin[8], Fin[8])] = tensor::reshape(attended)
+  let ordered: Tensor[F32, (Fin[1], Fin[8], Fin[2], Fin[8])] = tensor::permute(split, [0, 2, 1, 3])
+  tensor::reshape(ordered)
+}
+
+@kernel
+total fn block(
+  x: Hidden,
+  mask: Mask,
+  ln1_g: Norm,
+  ln1_b: Norm,
+  qkv_w: QkvWeight,
+  qkv_b: QkvBias,
+  proj_w: Project,
+  proj_b: Norm,
+  ln2_g: Norm,
+  ln2_b: Norm,
+  fc_w: Expand,
+  fc_b: WideBias,
+  mlp_w: Contract,
+  mlp_b: Norm,
+) -> Hidden {
+  ops::transformer_block(x, mask, ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b, as_f32(1e-5), as_f32(0.3535533905932738), split_qkv, merge_heads)
+}
+
+@kernel
+total fn head(x: Hidden, last: Last, g: Norm, b: Norm, wte: Embed) -> Logits {
+  let rows: Position = tensor::reshape(x)
+  let selected = tensor::gather(rows, last)
+  ops::layernorm(selected, g, b, as_f32(1e-5)) @ tensor::transpose(wte)
+}
+
+fn load(weights: String) {
+  with dir <- fs::open_read_dir(weights)
+  let tokenizer = from_vocab_and_merges(dir.read_at("vocab.json")?, dir.read_at("merges.txt")?)?
+  let n = parse_header_len(dir.read_range_at("model.safetensors", 0, 8)?)?
+  let index = parse_header(dir.read_range_at("model.safetensors", 8, n)?, n)?
+  let wte: Embed = {
+    let (off, size) = expect_span(index, "wte.weight", "F32", [64, 16])?
+    tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+  }
+  let wpe: Position = {
+    let (off, size) = expect_span(index, "wpe.weight", "F32", [8, 16])?
+    tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+  }
+  let g: Norm = {
+    let (off, size) = expect_span(index, "ln_f.weight", "F32", [16])?
+    tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+  }
+  let b: Norm = {
+    let (off, size) = expect_span(index, "ln_f.bias", "F32", [16])?
+    tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+  }
+  var layers: Array[Layer] = []
+  for i in range(0, 2) {
+    let ln1_g: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.ln_1.weight", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let ln1_b: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.ln_1.bias", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let qkv_w: QkvWeight = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_attn.weight", "F32", [16, 48])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let qkv_b: QkvBias = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_attn.bias", "F32", [48])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let proj_w: Project = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_proj.weight", "F32", [16, 16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let proj_b: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.attn.c_proj.bias", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let ln2_g: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.ln_2.weight", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let ln2_b: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.ln_2.bias", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let fc_w: Expand = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_fc.weight", "F32", [16, 64])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let fc_b: WideBias = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_fc.bias", "F32", [64])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let mlp_w: Contract = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_proj.weight", "F32", [64, 16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    let mlp_b: Norm = {
+      let (off, size) = expect_span(index, "h.{i}.mlp.c_proj.bias", "F32", [16])?
+      tensor::from_bytes(dir.read_range_at("model.safetensors", off, size)?)
+    }
+    layers = push(layers, (ln1_g, ln1_b, qkv_w, qkv_b, proj_w, proj_b, ln2_g, ln2_b, fc_w, fc_b, mlp_w, mlp_b))
+  }
+  (tokenizer, wte, wpe, g, b, layers)
+}
+
+fn generate(tokenizer: BpeTokenizer, prompt: String, forward) {
+  var ids = encode(tokenizer, prompt)?
+  let original = len(ids)
+  if original == 0 or original > 6 {
+    throw("tiny fixture prompt needs 1–6 tokens")
+  }
+  println("prompt_ids={show(ids)}")
+  for step in range(0, 3) {
+    let tokens = ids
+    let n = len(tokens)
+    let x: Ids = tensor::from_array(tabulate(8, fn(i) {
+      if i < n { tokens[i] } else { 0 }
+    }))
+    let last: Last = tensor::from_array([n - 1])
+    let logits = tensor::to_array(tensor::cast_f64(forward(x, last)))
+    if step == 0 { println("logits={show(logits)}") }
+    let best = top_tokens(logits, 1)
+    if len(best) == 0 { throw("no finite logits") }
+    ids = push(ids, best[0])
+  }
+  let tokens = ids
+  println("generated_ids={show(tabulate(3, fn(i) { tokens[original + i] }))}")
+  let text = decode(tokenizer, ids)?
+  println("generated_text={show(text)}")
+}
+
+pub fn run_host(weights: String, prompt: String) {
+  let (tokenizer, wte, wpe, g, b, layers) = load(weights)
+  let pos: Ids = tensor::from_array([0, 1, 2, 3, 4, 5, 6, 7])
+  let mask: Mask = ops::causal_mask_3d()
+  generate(tokenizer, prompt, fn(ids, last) {
+    var x = embed(ids, pos, wte, wpe)
+    for (g1, b1, qw, qb, pw, pb, g2, b2, up, ub, down, db) in layers {
+      x = block(x, mask, g1, b1, qw, qb, pw, pb, g2, b2, up, ub, down, db)
+    }
+    head(x, last, g, b, wte)
+  })
+}
+
+pub fn run_device(gpu, weights: String, prompt: String) {
+  let (tokenizer, wte, wpe, g, b, layers) = load(weights)
+  let pos: Ids = tensor::from_array([0, 1, 2, 3, 4, 5, 6, 7])
+  let mask: Mask = ops::causal_mask_3d()
+  let de = device::compile(gpu, embed)
+  let dbk = device::compile(gpu, block)
+  let dh = device::compile(gpu, head)
+  let dwte = device::to_device(gpu, wte)
+  let dwpe = device::to_device(gpu, wpe)
+  let dg = device::to_device(gpu, g)
+  let db = device::to_device(gpu, b)
+  let dp = device::to_device(gpu, pos)
+  let dm = device::to_device(gpu, mask)
+  let dlayers = map(layers, fn(layer) {
+    let (g1, b1, qw, qb, pw, pb, g2, b2, up, ub, down, out_b) = layer
+    (device::to_device(gpu, g1), device::to_device(gpu, b1), device::to_device(gpu, qw), device::to_device(gpu, qb), device::to_device(gpu, pw), device::to_device(gpu, pb), device::to_device(gpu, g2), device::to_device(gpu, b2), device::to_device(gpu, up), device::to_device(gpu, ub), device::to_device(gpu, down), device::to_device(gpu, out_b))
+  })
+  println("device={device::info(gpu)}")
+  generate(tokenizer, prompt, fn(ids, last) {
+    var x = de(device::to_device(gpu, ids), dp, dwte, dwpe)
+    for (g1, b1, qw, qb, pw, pb, g2, b2, up, ub, down, out_b) in dlayers {
+      x = dbk(x, dm, g1, b1, qw, qb, pw, pb, g2, b2, up, ub, down, out_b)
+    }
+    device::to_host(gpu, dh(x, device::to_device(gpu, last), dg, db, dwte))
+  })
+}
