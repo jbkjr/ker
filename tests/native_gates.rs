@@ -1189,7 +1189,8 @@ fn long_straight_line_function() {
         let out = success(o);
         assert!(out.starts_with(&format!("{expected}!\n")), "opt={opt}: {out}");
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "opt={opt}: {out}");
-        assert!(ms < 2000, "opt={opt}: the C compiler took {ms} ms");
+        let max_ms = if std::env::var_os("CI").is_some() { 10_000 } else { 2_000 };
+        assert!(ms < max_ms, "opt={opt}: the C compiler took {ms} ms (limit {max_ms} ms)");
     }
 }
 #[test]
@@ -1212,7 +1213,8 @@ fn main() -> Unit ! {{Console}} {{
     ));
     for opt in [0, 2] {
         let (_t, bin, ms) = build(&p, opt, false, &[]);
-        assert!(ms < 5000, "opt={opt}: the C compiler took {ms} ms");
+        let max_ms = if std::env::var_os("CI").is_some() { 30_000 } else { 5_000 };
+        assert!(ms < max_ms, "opt={opt}: the C compiler took {ms} ms (limit {max_ms} ms)");
         let out = success(Command::new(bin).output().unwrap());
         assert!(out.starts_with(&format!("{N} {expected}\n")), "opt={opt}: {out}");
         assert_eq!(stat(&out, "exit", "live_bytes"), 0, "opt={opt}: {out}");

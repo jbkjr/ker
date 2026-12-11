@@ -596,6 +596,9 @@ pub fn caps_scope_dial(spec: &str, host: &str) -> (String, Option<DialTicket>) {
         return (host.to_string(), None);
     }
     let chain = caps_scope_chain(spec);
+    if chain.is_empty() {
+        return (host.to_string(), None);
+    }
     for (pkg, pats) in &chain {
         if host.is_empty() || host.contains(['\0', '\u{1}', '\u{2}', '\u{3}']) || !pats.iter().any(|p| crate::pkg::caps::host_matches(p, host)) {
             let shown = if pats.is_empty() { "no host".to_string() } else { format!("only {}", pats.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", ")) };
@@ -1452,7 +1455,11 @@ impl HostEnv for StdHost {
     }
 
     fn check_spawn_scope(&mut self, spec: &str) {
-        self.spawn_inherit = Some(caps_scope_spawn(spec));
+        if caps_scope_chain(spec).is_empty() {
+            self.spawn_inherit = None;
+        } else {
+            self.spawn_inherit = Some(caps_scope_spawn(spec));
+        }
     }
 }
 

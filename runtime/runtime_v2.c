@@ -3099,6 +3099,7 @@ static int dp_to_dot(char *buf, int n) {
 __attribute__((format(printf, 3, 4)))
 #endif
 static int snprintf_c(char *buf, size_t n, const char *fmt, ...) {
+    if (!fmt) return -1;
     va_list ap;
     va_start(ap, fmt);
     locale_t cl = c_locale();
@@ -4761,9 +4762,11 @@ static _Thread_local int tl_spawn_scoped;
 void kt_caps_check_spawn(KtCtx *c, const KtStorage *spec) {
     (void)c;
     free(tl_spawn_allow); tl_spawn_allow=NULL;
-    tl_spawn_scoped=1;
     /* The intersection: the first package's names every other one grants. */
     const char *s=(const char *)spec->data, *end=s+spec->bytes;
+    while (s<end && *s=='\003') s++;
+    if (s>=end) { tl_spawn_scoped=0; return; }
+    tl_spawn_scoped=1;
     const char *first=NULL; size_t fl=0;
     {
         const char *e=memchr(s,'\003',(size_t)(end-s));

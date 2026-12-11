@@ -777,20 +777,23 @@ KtStorage *kt_caps_check_dial(KtCtx *c, const KtStorage *spec, const KtStorage *
     size_t hl = (size_t)host->bytes;
     dial_ticket_clear();
     if (hl >= KT_DIAL_DENIED_LEN && !memcmp(h, kt_dial_denied, KT_DIAL_DENIED_LEN)) return kt_str_new(c, h, hl);
+    const char *sp = (const char *)spec->data, *sp_end = sp + spec->bytes;
+    while (sp < sp_end && *sp == '\003') sp++;
+    if (sp >= sp_end) return kt_str_new(c, h, hl);
     DialArg a = { h, hl, 0, NULL };
     size_t pl = 0;
     int bad = hl == 0 || memchr(h, '\0', hl) || memchr(h, '\001', hl) || memchr(h, '\002', hl) || memchr(h, '\003', hl);
     const char *pkg = NULL;
     if (bad) {
         /* the first package of the chain refuses it */
-        const char *s = (const char *)spec->data;
-        size_t n = (size_t)spec->bytes;
+        const char *s = sp;
+        size_t n = (size_t)(sp_end - sp);
         const char *sep = memchr(s, '\001', n);
         const char *e = memchr(s, '\003', n);
         pkg = s;
         pl = sep && (!e || sep < e) ? (size_t)(sep - s) : (e ? (size_t)(e - s) : n);
     } else {
-        pkg = dial_chain_each((const char *)spec->data, (size_t)spec->bytes, dial_entry_host, &a, &pl);
+        pkg = dial_chain_each(sp, (size_t)(sp_end - sp), dial_entry_host, &a, &pl);
     }
     if (pkg) {
         /* "dependency `P` may dial only `A`, `B` (not `HOST`)" */

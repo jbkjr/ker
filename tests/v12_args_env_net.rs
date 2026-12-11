@@ -1325,3 +1325,72 @@ fn release_binaries_and_ker_run_ignore_ker_test_resolve_env_hooks() {
     let _ = bg.join();
     assert_eq!(hits.load(Ordering::Relaxed), 0, "ambient KER_TEST_RESOLVE must never redirect a dial!");
 }
+
+#[test]
+fn root_callbacks_and_fns_passed_to_restricted_dep_cannot_launder_authority() {
+    let t = TempDir::new("root-cb-scope");
+    t.write("dep/ker.toml", &manifest("dep", &[]));
+    t.write(
+        "dep/src/lib.ker",
+        r#"pub fn call_env(f: (String) -> Result[Option[String], IoError] ! e, name: String) -> String ! e {
+  match f(name) {
+    Ok(v) => "ok:" ++ show(v),
+    Err(err) => "err:" ++ show(err),
+  }
+}
+
+pub fn call_read(f: (String) -> Result[String, IoError] ! e, path: String) -> String ! e {
+  match f(path) {
+    Ok(s) => "ok:" ++ s,
+    Err(err) => "err:" ++ show(err),
+  }
+}
+"#,
+    );
+    t.write("app/ker.toml", &manifest("app", &["dep"]));
+    t.write(
+        "app/src/main.ker",
+        r#"use dep
+
+fn root_env(name: String) -> Result[Option[String], IoError] ! Env {
+  env_var(name)
+}
+
+fn main() ! {Console, Env, ReadFS} {
+  println("root env before: " ++ show(env_var("KER_ROOT_SECRET")))
+  println("dep closure allowed: " ++ dep::call_env(fn(k: String) { env_var(k) }, "KER_PUBLIC_MODE"))
+  println("dep closure secret: " ++ dep::call_env(fn(k: String) { env_var(k) }, "KER_ROOT_SECRET"))
+  println("dep named fn secret: " ++ dep::call_env(root_env, "KER_ROOT_SECRET"))
+  println("dep read pub: " ++ dep::call_read(fn(p: String) { read_file(p) }, "pub/ok.txt"))
+  println("dep read secret: " ++ dep::call_read(fn(p: String) { read_file(p) }, "secret/k.txt"))
+  println("root env after: " ++ show(env_var("KER_ROOT_SECRET")))
+  println("root read after: " ++ show(read_file("secret/k.txt")))
+}
+"#,
+    );
+    t.write("app/pub/ok.txt", "PUB");
+    t.write("app/secret/k.txt", "TOPSECRET");
+    let app = t.path("app");
+    grant_all(
+        &app,
+        &[(
+            "dep",
+            "caps = [\"Env\", \"ReadFS\"]\nenv_vars = [\"KER_PUBLIC_MODE\"]\nread_dirs = [\"pub\"]",
+        )],
+    );
+    let envs = [
+        ("KER_PUBLIC_MODE", OsString::from("demo")),
+        ("KER_ROOT_SECRET", OsString::from("s3cr3t_val")),
+    ];
+    let out = parity_env(&app, ".", &envs);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 8, "{out}");
+    assert_eq!(lines[0], "root env before: Ok(Some(\"s3cr3t_val\"))", "{out}");
+    assert_eq!(lines[1], "dep closure allowed: ok:Some(\"demo\")", "{out}");
+    assert!(lines[2].starts_with("dep closure secret: err:") && lines[2].contains("E_ENV_DENIED") && !lines[2].contains("s3cr3t_val"), "{out}");
+    assert!(lines[3].starts_with("dep named fn secret: err:") && lines[3].contains("E_ENV_DENIED") && !lines[3].contains("s3cr3t_val"), "{out}");
+    assert_eq!(lines[4], "dep read pub: ok:PUB", "{out}");
+    assert!(lines[5].starts_with("dep read secret: err:") && lines[5].contains("PermissionDenied") && !lines[5].contains("TOPSECRET"), "{out}");
+    assert_eq!(lines[6], "root env after: Ok(Some(\"s3cr3t_val\"))", "{out}");
+    assert_eq!(lines[7], "root read after: Ok(\"TOPSECRET\")", "{out}");
+}

@@ -468,7 +468,8 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
             v
         })
         .collect();
-    let mut reach: Vec<bool> = p.functions.iter().map(|f| expr_has_site(p, &synthetic, &f.body)).collect();
+    let direct_site: Vec<bool> = p.functions.iter().map(|f| expr_has_site(p, &synthetic, &f.body)).collect();
+    let mut reach: Vec<bool> = direct_site.clone();
     loop {
         let mut changed = false;
         for i in 0..reach.len() {
@@ -525,7 +526,7 @@ pub fn instrument(p: &mut Program, policy: &ScopePolicy) -> usize {
     let mut clones: BTreeMap<(Chain, u32), FnId> = BTreeMap::new();
     let mut work: Vec<(FnId, Chain)> = Vec::new();
     for (i, h) in home.iter().enumerate() {
-        if !h.is_empty() && reach[i] {
+        if (!h.is_empty() && reach[i]) || direct_site[i] {
             work.push((FnId(i as u32), h.clone()));
         }
     }
@@ -744,7 +745,7 @@ impl Rewriter<'_> {
                 // no mark (its clause returns right away).
                 let tail = matches!(&body, IrExpr::Atom(Atom::Local(x)) if *x == var);
                 let out = match dyn_site(self.p, self.synthetic, &rhs) {
-                    Some(Dyn::Enter) => scoped_let(self.probe.scope, self.chain.join("\u{1}"), self.next_local, var, ty, rhs, body),
+                    Some(Dyn::Enter) if !self.chain.is_empty() => scoped_let(self.probe.scope, self.chain.join("\u{1}"), self.next_local, var, ty, rhs, body),
                     Some(Dyn::Mark) if !tail => scoped_let(self.probe.scope, String::new(), self.next_local, var, ty, rhs, body),
                     _ => IrExpr::Let { var, ty, rhs, body: Box::new(body) },
                 };
@@ -823,18 +824,18 @@ impl Rewriter<'_> {
                 *path_arg(rhs).expect("path argument") = cur;
             }
             Site::Env | Site::Dial | Site::Spawn => {
-                if self.chain.is_empty() {
-                    return;
-                }
                 let (cap, op) = match site {
                     Site::Env => (Capability::Env, 0),
                     Site::Dial => (Capability::Net, 1),
                     _ => (Capability::Env, 2),
                 };
+                let dyn_table = table(self, cap);
+                if self.chain.is_empty() && dyn_table.is_empty() {
+                    return;
+                }
                 // The static chain's grants, then (DB-1) those of every
                 // package active on the stack.
                 let mut spec = Atom::Str(self.chain_spec(cap));
-                let dyn_table = table(self, cap);
                 if !dyn_table.is_empty() {
                     let (v, s) = (self.local(), self.local());
                     pre.push((v, IrType::String, IrRhs::Perform { effect: pr.scope, op: 6, args: vec![Atom::Str(dyn_table)], effect_args: vec![], target: None }));

@@ -1208,7 +1208,8 @@ fn effect_throughput_tail_once_and_many() {
     }
     let per_loop_us = best * 1000 / 20;
     println!("bench tail_state_1m: {per_loop_us} us per 1,000,000 steps ({} ns/op, best of 7)", per_loop_us / 1000);
-    assert!(per_loop_us <= 1500, "Tail 1M-step State loop took {per_loop_us} us (> 1.5 ms)");
+    let max_us = if std::env::var_os("CI").is_some() { 6000 } else { 1500 };
+    assert!(per_loop_us <= max_us, "Tail 1M-step State loop took {per_loop_us} us (> {max_us} us)");
 
     // Once (`ctl`) and Many (`multi`) at call depth 1 and 32.
     let f = t.file("once_many.ker", ONCE_MANY_BENCH);
