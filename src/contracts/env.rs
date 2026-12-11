@@ -129,6 +129,10 @@ pub(super) enum KeyAtom {
 }
 
 /// Linear integer expression over [`Atom`]s: `c`, `a + c`, or `a - b + c`.
+///
+/// Constants are exact: every operation uses checked `i128` arithmetic and
+/// gives up (`None`) rather than saturate, since a saturated constant is a
+/// different number and could turn a false comparison into a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Linear {
     Const(i128),
@@ -145,52 +149,47 @@ impl Linear {
         }
     }
 
-    pub(super) fn neg(self) -> Linear {
-        match self {
-            Linear::Const(c) => Linear::Const(-c),
-            Linear::Single(a, c) => Linear::Diff(Atom::Zero, a, -c),
-            Linear::Diff(a, b, c) => Linear::Diff(b, a, -c),
-        }
+    pub(super) fn neg(self) -> Option<Linear> {
+        Some(match self {
+            Linear::Const(c) => Linear::Const(c.checked_neg()?),
+            Linear::Single(a, c) => Linear::Diff(Atom::Zero, a, c.checked_neg()?),
+            Linear::Diff(a, b, c) => Linear::Diff(b, a, c.checked_neg()?),
+        })
     }
 
-    pub(super) fn add_const(self, k: i128) -> Linear {
-        match self {
-            Linear::Const(c) => Linear::Const(c.saturating_add(k)),
-            Linear::Single(a, c) => Linear::Single(a, c.saturating_add(k)),
-            Linear::Diff(a, b, c) => Linear::Diff(a, b, c.saturating_add(k)),
-        }
+    pub(super) fn add_const(self, k: i128) -> Option<Linear> {
+        Some(match self {
+            Linear::Const(c) => Linear::Const(c.checked_add(k)?),
+            Linear::Single(a, c) => Linear::Single(a, c.checked_add(k)?),
+            Linear::Diff(a, b, c) => Linear::Diff(a, b, c.checked_add(k)?),
+        })
+    }
+
+    fn sub_const(self, k: i128) -> Option<Linear> {
+        Some(match self {
+            Linear::Const(c) => Linear::Const(c.checked_sub(k)?),
+            Linear::Single(a, c) => Linear::Single(a, c.checked_sub(k)?),
+            Linear::Diff(a, b, c) => Linear::Diff(a, b, c.checked_sub(k)?),
+        })
     }
 
     pub(super) fn add(self, o: Linear) -> Option<Linear> {
         match (self, o) {
-            (x, Linear::Const(k)) | (Linear::Const(k), x) => Some(x.add_const(k)),
-            (Linear::Single(a, c1), Linear::Diff(x, b, c2)) if a == b => {
-                Some(Linear::Single(x, c1.saturating_add(c2)))
-            }
-            (Linear::Diff(x, b, c2), Linear::Single(a, c1)) if a == b => {
-                Some(Linear::Single(x, c1.saturating_add(c2)))
-            }
-            (Linear::Single(a, c1), Linear::Diff(Atom::Zero, b, c2)) => {
-                if a == b {
-                    Some(Linear::Const(c1.saturating_add(c2)))
-                } else {
-                    Some(Linear::Diff(a, b, c1.saturating_add(c2)))
-                }
-            }
-            (Linear::Diff(Atom::Zero, b, c2), Linear::Single(a, c1)) => {
-                if a == b {
-                    Some(Linear::Const(c1.saturating_add(c2)))
-                } else {
-                    Some(Linear::Diff(a, b, c1.saturating_add(c2)))
-                }
+            (x, Linear::Const(k)) | (Linear::Const(k), x) => x.add_const(k),
+            (Linear::Single(a, c1), Linear::Diff(x, b, c2)) if a == b => Some(Linear::Single(x, c1.checked_add(c2)?)),
+            (Linear::Diff(x, b, c2), Linear::Single(a, c1)) if a == b => Some(Linear::Single(x, c1.checked_add(c2)?)),
+            (Linear::Single(a, c1), Linear::Diff(Atom::Zero, b, c2)) | (Linear::Diff(Atom::Zero, b, c2), Linear::Single(a, c1)) => {
+                let c = c1.checked_add(c2)?;
+                Some(if a == b { Linear::Const(c) } else { Linear::Diff(a, b, c) })
             }
             (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) => {
+                let c = c1.checked_add(c2)?;
                 if a1 == b2 && a2 == b1 {
-                    Some(Linear::Const(c1.saturating_add(c2)))
+                    Some(Linear::Const(c))
                 } else if a1 == b2 {
-                    Some(Linear::Diff(a2, b1, c1.saturating_add(c2)))
+                    Some(Linear::Diff(a2, b1, c))
                 } else if a2 == b1 {
-                    Some(Linear::Diff(a1, b2, c1.saturating_add(c2)))
+                    Some(Linear::Diff(a1, b2, c))
                 } else {
                     None
                 }
@@ -201,28 +200,22 @@ impl Linear {
 
     pub(super) fn sub(self, o: Linear) -> Option<Linear> {
         match (self, o) {
-            (x, Linear::Const(k)) => Some(x.add_const(-k)),
-            (Linear::Const(k), x) => Some(x.neg().add_const(k)),
+            (x, Linear::Const(k)) => x.sub_const(k),
+            (Linear::Const(k), x) => x.neg()?.add_const(k),
             (Linear::Single(a, c1), Linear::Single(b, c2)) => {
-                if a == b {
-                    Some(Linear::Const(c1.saturating_sub(c2)))
-                } else {
-                    Some(Linear::Diff(a, b, c1.saturating_sub(c2)))
-                }
+                let c = c1.checked_sub(c2)?;
+                Some(if a == b { Linear::Const(c) } else { Linear::Diff(a, b, c) })
             }
-            (Linear::Diff(a, b, c1), Linear::Single(x, c2)) if a == x => {
-                Some(Linear::Diff(Atom::Zero, b, c1.saturating_sub(c2)))
-            }
-            (Linear::Single(x, c1), Linear::Diff(a, b, c2)) if x == a => {
-                Some(Linear::Single(b, c1.saturating_sub(c2)))
-            }
+            (Linear::Diff(a, b, c1), Linear::Single(x, c2)) if a == x => Some(Linear::Diff(Atom::Zero, b, c1.checked_sub(c2)?)),
+            (Linear::Single(x, c1), Linear::Diff(a, b, c2)) if x == a => Some(Linear::Single(b, c1.checked_sub(c2)?)),
             (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) => {
+                let c = c1.checked_sub(c2)?;
                 if a1 == a2 && b1 == b2 {
-                    Some(Linear::Const(c1.saturating_sub(c2)))
+                    Some(Linear::Const(c))
                 } else if a1 == a2 {
-                    Some(Linear::Diff(b2, b1, c1.saturating_sub(c2)))
+                    Some(Linear::Diff(b2, b1, c))
                 } else if b1 == b2 {
-                    Some(Linear::Diff(a1, a2, c1.saturating_sub(c2)))
+                    Some(Linear::Diff(a1, a2, c))
                 } else {
                     None
                 }
@@ -295,7 +288,9 @@ impl Env {
 
     pub(super) fn add_eq(&mut self, u: Atom, v: Atom, offset: i128) {
         self.add_edge(u, v, offset);
-        self.add_edge(v, u, -offset);
+        if let Some(back) = offset.checked_neg() {
+            self.add_edge(v, u, back);
+        }
     }
 
     pub(super) fn add_neq_zero(&mut self, a: Atom) {
@@ -345,7 +340,8 @@ impl Env {
 
     pub(super) fn invalidate_local(&mut self, id: NodeId) {
         let target = Atom::Local(id);
-        // A reassigned `String` local has a new `char_len` too.
+        // A reassigned `String` local has a new `char_len` too (its edges
+        // and its `char_len != 0` fact both go).
         let chars = Atom::CharLen(id);
         let drop_edges: Vec<(Atom, Atom)> = self
             .edges
@@ -358,9 +354,7 @@ impl Env {
                 self.journal.push(EnvUndo::Edge(k, Some(prev)));
             }
         }
-        if self.neq_zero.remove(&target) {
-            self.journal.push(EnvUndo::NeqZero(target, true));
-        }
+        self.drop_neq_zero(&[target, chars]);
         let drop_keys: Vec<(NodeId, KeyAtom)> = self
             .has_key
             .iter()
@@ -389,10 +383,18 @@ impl Env {
                 self.journal.push(EnvUndo::Edge(k, Some(prev)));
             }
         }
-        if self.neq_zero.remove(&target) {
-            self.journal.push(EnvUndo::NeqZero(target, true));
-        }
+        self.drop_neq_zero(&[target, chars]);
         self.invalidate_expr_atoms();
+    }
+
+    /// Forget `a != 0` for each atom (a reassigned local, length or
+    /// `char_len`: the fact described the old value).
+    fn drop_neq_zero(&mut self, atoms: &[Atom]) {
+        for &a in atoms {
+            if self.neq_zero.remove(&a) {
+                self.journal.push(EnvUndo::NeqZero(a, true));
+            }
+        }
     }
 
     pub(super) fn invalidate_keys(&mut self, id: NodeId) {
@@ -466,7 +468,11 @@ impl Env {
             let mut changed = false;
             for &(u, v, w) in &edge_list {
                 if let Some(&du) = dist.get(&u) {
-                    let cand = du.saturating_add(w);
+                    // Every distance is the exact weight of a real path, so
+                    // it stays a sound bound; a sum that leaves `i128` is
+                    // skipped (saturating would understate one above
+                    // `i128::MAX`, a bound tighter than the facts give).
+                    let Some(cand) = du.checked_add(w) else { continue };
                     if dist.get(&v).is_none_or(|&dv| cand < dv) {
                         dist.insert(v, cand);
                         changed = true;
@@ -650,5 +656,83 @@ pub(super) fn compare(op: BinOp, a: Iv, b: Iv) -> Option<bool> {
         }
         BinOp::Ne => compare(BinOp::Eq, a, b).map(|v| !v),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Atom = Atom::Local(NodeId(1));
+    const B: Atom = Atom::Local(NodeId(2));
+    const C: Atom = Atom::Local(NodeId(3));
+
+    #[test]
+    fn linear_constants_are_exact_or_none() {
+        // A constant that leaves `i128` is dropped, never saturated.
+        assert_eq!(Linear::Const(i128::MAX).add_const(1), None);
+        assert_eq!(Linear::Const(i128::MIN).sub(Linear::Const(1)), None);
+        assert_eq!(Linear::Const(i128::MIN).neg(), None);
+        assert_eq!(Linear::Single(A, i128::MIN).neg(), None);
+        assert_eq!(Linear::Diff(A, B, i128::MIN).neg(), None);
+        assert_eq!(Linear::Single(A, i128::MAX).add(Linear::Diff(B, A, 1)), None);
+        assert_eq!(Linear::Diff(A, B, i128::MIN).sub(Linear::Diff(A, B, 1)), None);
+        assert_eq!(Linear::Const(0).sub(Linear::Single(A, i128::MIN)), None);
+        // In range, they are exact.
+        assert_eq!(Linear::Single(A, 5).sub(Linear::Single(A, 2)), Some(Linear::Const(3)));
+        assert_eq!(Linear::Single(A, 5).sub(Linear::Single(B, 2)), Some(Linear::Diff(A, B, 3)));
+        assert_eq!(Linear::Single(A, i128::MAX).add(Linear::Diff(B, A, -1)), Some(Linear::Single(B, i128::MAX - 1)));
+        assert_eq!(Linear::Const(7).sub(Linear::Single(A, 2)), Some(Linear::Diff(Atom::Zero, A, 5)));
+    }
+
+    #[test]
+    fn add_eq_keeps_only_the_direction_it_can_represent() {
+        let mut env = Env::new();
+        env.add_eq(A, B, i128::MIN);
+        assert_eq!(env.edges.get(&(A, B)), Some(&i128::MIN));
+        assert_eq!(env.edges.get(&(B, A)), None, "`-i128::MIN` does not exist");
+    }
+
+    #[test]
+    fn diff_ub_skips_paths_whose_weight_leaves_i128() {
+        let mut env = Env::new();
+        env.add_edge(A, B, i128::MAX);
+        env.add_edge(B, C, 1);
+        // The only path weighs `i128::MAX + 1`: no bound, rather than the
+        // saturated (too tight) `i128::MAX`.
+        assert_eq!(env.diff_ub(A, C), None);
+        assert_eq!(env.diff_ub(A, B), Some(i128::MAX));
+        // A real shorter path is still found.
+        env.add_edge(A, C, 10);
+        assert_eq!(env.diff_ub(A, C), Some(10));
+    }
+
+    #[test]
+    fn reassigning_a_string_drops_its_char_len_facts() {
+        let s = NodeId(4);
+        let chars = Atom::CharLen(s);
+        let mut env = Env::new();
+        env.add_neq_zero(chars);
+        assert!(env.is_neq_zero(chars));
+        assert_eq!(env.diff_ub(Atom::Zero, chars), Some(-1));
+        env.invalidate_local(s);
+        assert!(!env.is_neq_zero(chars), "`s = \"\"` may make `char_len(s)` zero");
+        assert_eq!(env.diff_ub(Atom::Zero, chars), Some(0), "only `char_len >= 0` remains");
+        env.add_neq_zero(Atom::Len(s));
+        env.invalidate_len(s);
+        assert!(!env.is_neq_zero(Atom::Len(s)));
+    }
+
+    #[test]
+    fn interval_transfer_at_the_i64_boundaries() {
+        let top_half = Iv { lo: Some(i64::MAX - 1), hi: Some(i64::MAX) };
+        // `x + 1` may overflow: the bound that would leave i64 is dropped.
+        assert_eq!(top_half.add(Iv::konst(1)), Iv { lo: Some(i64::MAX), hi: None });
+        assert_eq!(Iv { lo: Some(i64::MIN), hi: Some(0) }.neg(), Iv { lo: Some(0), hi: None });
+        assert_eq!(Iv { lo: Some(-3), hi: Some(2) }.mul(Iv { lo: Some(i64::MIN), hi: Some(1) }), Iv::TOP);
+        assert!(int_may_overflow(BinOp::Mul, Iv { lo: Some(-3037000500), hi: Some(0) }, Iv { lo: Some(-3037000500), hi: Some(0) }));
+        assert!(!int_may_overflow(BinOp::Mul, Iv { lo: Some(-3037000499), hi: Some(0) }, Iv { lo: Some(-3037000499), hi: Some(0) }));
+        assert!(Iv { lo: Some(0), hi: Some(i64::MIN) }.is_empty());
+        assert_eq!(compare(BinOp::Lt, Iv { lo: Some(0), hi: Some(i64::MIN) }, Iv::konst(5)), None, "an empty interval decides nothing");
     }
 }

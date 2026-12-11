@@ -412,11 +412,24 @@ pub(super) fn collect_compare_impl_defs(
     out: &mut Vec<DefId>,
     visiting: &mut HashSet<crate::resolve::TypeId>,
 ) {
+    collect_trait_impl_defs(r, typed, ty, &["Eq", "Ord"], out, visiting)
+}
+
+/// Collect the impl methods of `traits` reachable through a structural use
+/// (comparison, `show`, ...) on `ty`.
+pub(super) fn collect_trait_impl_defs(
+    r: &Resolved,
+    typed: &Typed,
+    ty: &crate::types::Ty,
+    traits: &[&str],
+    out: &mut Vec<DefId>,
+    visiting: &mut HashSet<crate::resolve::TypeId>,
+) {
     use crate::types::{Ty, TyCon};
     let z = typed.subst.zonk(ty);
     match &z {
         Ty::Con(TyCon::Adt(tid), args) => {
-            for tr_name in ["Eq", "Ord"] {
+            for tr_name in traits {
                 if let Some(tr) = r.trait_named(tr_name) {
                     if let Some(crate::infer::Instance::Impl(imp, _)) = typed.instance_for(r, tr, &z) {
                         out.extend(r.impls[imp.index()].methods.iter().map(|(_, md)| *md));
@@ -424,7 +437,7 @@ pub(super) fn collect_compare_impl_defs(
                 }
             }
             for a in args {
-                collect_compare_impl_defs(r, typed, a, out, visiting);
+                collect_trait_impl_defs(r, typed, a, traits, out, visiting);
             }
             if visiting.insert(*tid) {
                 for cid in &r.ty(*tid).ctors {
@@ -432,7 +445,7 @@ pub(super) fn collect_compare_impl_defs(
                         if let Ty::Fn(fields, _, _) = &sc.ty {
                             for ft in fields {
                                 let inst = ft.instantiate(args);
-                                collect_compare_impl_defs(r, typed, &inst, out, visiting);
+                                collect_trait_impl_defs(r, typed, &inst, traits, out, visiting);
                             }
                         }
                     }
@@ -442,18 +455,32 @@ pub(super) fn collect_compare_impl_defs(
         }
         Ty::Con(_, args) | Ty::Tuple(args) => {
             for a in args {
-                collect_compare_impl_defs(r, typed, a, out, visiting);
+                collect_trait_impl_defs(r, typed, a, traits, out, visiting);
             }
         }
         Ty::Record(row) => {
             let (fields, _) = row.row_parts();
             for (_, fts) in fields {
                 for ft in fts {
-                    collect_compare_impl_defs(r, typed, &ft, out, visiting);
+                    collect_trait_impl_defs(r, typed, &ft, traits, out, visiting);
                 }
             }
         }
         _ => {}
+    }
+}
+
+/// Whether `ty` mentions a type variable (an instantiation may fill it
+/// with any type, including one whose impls may trap).
+pub(super) fn has_type_var(ty: &crate::types::Ty) -> bool {
+    use crate::types::Ty;
+    match ty {
+        Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) => true,
+        Ty::Con(_, args) | Ty::Tuple(args) => args.iter().any(has_type_var),
+        Ty::Fn(ps, r, e) => ps.iter().any(has_type_var) || has_type_var(r) || has_type_var(e),
+        Ty::Record(row) => has_type_var(row),
+        Ty::RowExt(_, args, rest) => args.iter().any(has_type_var) || has_type_var(rest),
+        Ty::RowEmpty | Ty::Error => false,
     }
 }
 
@@ -1669,13 +1696,15 @@ impl<'r> Prover<'r> {
                 callee_env.add_neq_zero(Atom::Local(p.id));
             }
             if let Some((u, c)) = arg_lins[j] {
-                if let Some(w) = caller_env.diff_ub(Atom::Zero, u) {
+                // Exact (checked) weights: a saturated `w - c` would claim a
+                // tighter bound than the true one; skip the edge instead.
+                if let Some(w) = caller_env.diff_ub(Atom::Zero, u).and_then(|w| w.checked_sub(c)) {
                     // `0 - u <= w` => `0 - (u + c) <= w - c`.
-                    callee_env.add_edge(Atom::Zero, Atom::Local(p.id), w.saturating_sub(c));
+                    callee_env.add_edge(Atom::Zero, Atom::Local(p.id), w);
                 }
-                if let Some(w) = caller_env.diff_ub(u, Atom::Zero) {
+                if let Some(w) = caller_env.diff_ub(u, Atom::Zero).and_then(|w| w.checked_add(c)) {
                     // `u - 0 <= w` => `(u + c) - 0 <= w + c`.
-                    callee_env.add_edge(Atom::Local(p.id), Atom::Zero, w.saturating_add(c));
+                    callee_env.add_edge(Atom::Local(p.id), Atom::Zero, w);
                 }
             }
             if let Some(aid) = arg_locals[j] {
@@ -1714,17 +1743,17 @@ impl<'r> Prover<'r> {
                 let pj = f.params[j].id;
                 let pk = f.params[k].id;
                 if let (Some((uj, cj)), Some((uk, ck))) = (arg_lins[j], arg_lins[k]) {
-                    if let Some(w) = caller_env.diff_ub(uj, uk) {
+                    if let Some(w) = caller_env.diff_ub(uj, uk).and_then(|w| w.checked_add(cj.checked_sub(ck)?)) {
                         // `(uj + cj) - (uk + ck) <= w + cj - ck`.
-                        callee_env.add_edge(Atom::Local(pj), Atom::Local(pk), w.saturating_add(cj - ck));
+                        callee_env.add_edge(Atom::Local(pj), Atom::Local(pk), w);
                     }
                 }
                 if let (Some((uj, cj)), Some(ak)) = (arg_lins[j], arg_locals[k]) {
-                    if let Some(w) = caller_env.diff_ub(uj, Atom::Len(ak)) {
-                        callee_env.add_edge(Atom::Local(pj), Atom::Len(pk), w.saturating_add(cj));
+                    if let Some(w) = caller_env.diff_ub(uj, Atom::Len(ak)).and_then(|w| w.checked_add(cj)) {
+                        callee_env.add_edge(Atom::Local(pj), Atom::Len(pk), w);
                     }
-                    if let Some(w) = caller_env.diff_ub(Atom::Len(ak), uj) {
-                        callee_env.add_edge(Atom::Len(pk), Atom::Local(pj), w.saturating_sub(cj));
+                    if let Some(w) = caller_env.diff_ub(Atom::Len(ak), uj).and_then(|w| w.checked_sub(cj)) {
+                        callee_env.add_edge(Atom::Len(pk), Atom::Local(pj), w);
                     }
                 }
                 if let (Some(aj), Some(ak)) = (arg_locals[j], arg_locals[k]) {

@@ -126,11 +126,18 @@ pub(super) fn collect_assigned_vars_block(r: &Resolved, b: &Block, out: &mut Has
     }
 }
 
+/// Whether evaluating `e` itself may run code that writes an in-scope
+/// captured `var`: a call (also through a pipe, `x |> f`), a handler, or a
+/// `resume` (which runs the rest of the handled body).
+pub(super) fn may_write_captured(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Call(..) | ExprKind::Binary(BinOp::Pipe, ..) | ExprKind::Handle(..) | ExprKind::Resume(..))
+}
+
 pub(super) fn collect_assigned_vars_expr(r: &Resolved, e: &Expr, out: &mut HashSet<NodeId>) {
     if matches!(e.kind, ExprKind::Lambda(..)) {
         return;
     }
-    if matches!(e.kind, ExprKind::Call(..) | ExprKind::Handle(..)) {
+    if may_write_captured(e) {
         out.extend(r.captured_vars.iter().copied());
     }
     crate::totality::for_each_child(e, &mut |c| match c {
@@ -211,7 +218,7 @@ pub(super) fn collect_mutated_kinds_block(r: &Resolved, typed: &Typed, b: &Block
         if matches!(e.kind, ExprKind::Lambda(..)) {
             return;
         }
-        if matches!(e.kind, ExprKind::Call(..) | ExprKind::Handle(..)) {
+        if may_write_captured(e) {
             for &v in &r.captured_vars {
                 mv.insert(v);
                 ml.insert(v);
@@ -252,6 +259,44 @@ impl<'r> Prover<'r> {
             Some(Res::Local(LocalId(b))) => Some(*b),
             _ => None,
         }
+    }
+
+    /// Whether `e` has type `Int`. Intervals ([`Iv`]) and difference
+    /// constraints ([`Linear`]) model exact 64-bit integers, so only `Int`
+    /// expressions get them: an integer literal at another type (`1` at
+    /// `Float`, or at a user type through `FromInt`) is not such a number,
+    /// and `x > 1` on a `Float` does not give `x >= 2`.
+    pub(super) fn is_int(&self, e: &Expr) -> bool {
+        self.typed.expr_types.get(&e.id).is_some_and(|t| self.typed.subst.zonk(t) == crate::types::Ty::int())
+    }
+
+    /// Whether a structural use of `traits` (`==`/`<`/`cmp` for `Eq`/`Ord`,
+    /// `show` for `Show`) on values of type `ty` may run a hand-written
+    /// impl: one outside `std` anywhere in the type, or a type variable
+    /// some instantiation fills with such a type. That code may trap (Int
+    /// overflow), so a condition using it is never `Proved` (erasing it
+    /// would erase the trap).
+    pub(super) fn user_impl_may_run(&self, ty: Option<&crate::types::Ty>, traits: &[&str]) -> bool {
+        let Some(ty) = ty else { return true };
+        let ty = self.typed.subst.zonk(ty);
+        if has_type_var(&ty) {
+            return true;
+        }
+        let mut impls = Vec::new();
+        collect_trait_impl_defs(self.r, self.typed, &ty, traits, &mut impls, &mut HashSet::new());
+        impls.iter().any(|d| !self.r.def(*d).is_std)
+    }
+
+    /// [`Prover::user_impl_may_run`] for `Eq`/`Ord` (comparison operators, `cmp`).
+    pub(super) fn compare_may_trap(&self, ty: Option<&crate::types::Ty>) -> bool {
+        self.user_impl_may_run(ty, &["Eq", "Ord"])
+    }
+
+    /// Whether the use at `id` dispatches into an impl method outside `std`
+    /// (a generic `std` function such as `dict::insert` at a user key type
+    /// runs the key's `Eq`/`Ord` impl), which may trap.
+    fn dispatches_user_impl(&self, id: NodeId) -> bool {
+        self.r.dispatch_uses.get(&id).is_some_and(|u| u.all.iter().any(|d| !self.r.def(*d).is_std))
     }
 
     /// Evaluate `e`, also returning every outer local the evaluation may
@@ -388,6 +433,10 @@ impl<'r> Prover<'r> {
                 let bv = self.eval(b, env).iv();
                 env.undo(m);
                 self.report_calls = quiet;
+                if !self.is_int(a) {
+                    // Only `Int` values get intervals (see [`Prover::is_int`]).
+                    return;
+                }
                 if let Some(x) = self.local(a) {
                     let cur = env.get(&x).cloned().unwrap_or(AV::Top);
                     if let Some(r) = refine_with_cur(op, cur.iv(), bv) {
@@ -435,13 +484,19 @@ impl<'r> Prover<'r> {
             Linear::Single(u, c) => (u, Atom::Zero, c),
             Linear::Diff(u, v, c) => (u, v, c),
         };
-        // `(u - v) + c op 0`  <==>  `u - v op -c`.
-        let rhs = -c;
+        // `(u - v) + c op 0`  <==>  `u - v op -c`  <==>  `v - u flip(op) c`.
+        // Constants are exact: a bound that leaves `i128` is not recorded.
+        let Some(rhs) = c.checked_neg() else { return };
+        let edge = |env: &mut Env, x: Atom, y: Atom, w: Option<i128>| {
+            if let Some(w) = w {
+                env.add_edge(x, y, w);
+            }
+        };
         match op {
-            BinOp::Lt => env.add_edge(u, v, rhs.saturating_sub(1)),
-            BinOp::Le => env.add_edge(u, v, rhs),
-            BinOp::Gt => env.add_edge(v, u, (-rhs).saturating_sub(1)),
-            BinOp::Ge => env.add_edge(v, u, -rhs),
+            BinOp::Lt => edge(env, u, v, rhs.checked_sub(1)),
+            BinOp::Le => edge(env, u, v, Some(rhs)),
+            BinOp::Gt => edge(env, v, u, c.checked_sub(1)),
+            BinOp::Ge => edge(env, v, u, Some(c)),
             BinOp::Eq => env.add_eq(u, v, rhs),
             BinOp::Ne => {
                 if v == Atom::Zero && rhs == 0 {
@@ -449,11 +504,11 @@ impl<'r> Prover<'r> {
                 } else if u == Atom::Zero && rhs == 0 {
                     env.add_neq_zero(v);
                 } else {
-                    if env.diff_ub(u, v).is_some_and(|w| w == rhs) {
-                        env.add_edge(u, v, rhs.saturating_sub(1));
+                    if env.diff_ub(u, v) == Some(rhs) {
+                        edge(env, u, v, rhs.checked_sub(1));
                     }
-                    if env.diff_ub(v, u).is_some_and(|w| w == -rhs) {
-                        env.add_edge(v, u, (-rhs).saturating_sub(1));
+                    if env.diff_ub(v, u) == Some(c) {
+                        edge(env, v, u, c.checked_sub(1));
                     }
                 }
             }
@@ -690,6 +745,9 @@ impl<'r> Prover<'r> {
     /// Extract a linear integer expression over [`Atom`]s, if representable.
     pub(super) fn eval_linear(&self, e: &Expr, env: &Env) -> Option<Linear> {
         let e = unwrap_trivial(e);
+        if !self.is_int(e) {
+            return None;
+        }
         if env.edges.keys().any(|(u, v)| *u == Atom::Expr(e.id) || *v == Atom::Expr(e.id)) {
             return Some(Linear::Single(Atom::Expr(e.id), 0));
         }
@@ -719,7 +777,7 @@ impl<'r> Prover<'r> {
         match &e.kind {
             ExprKind::Int(n) => Some(Linear::Const(*n as i128)),
             ExprKind::Var(_) => self.local(e).map(|id| Linear::Single(Atom::Local(id), 0)),
-            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear(x, env).map(Linear::neg),
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear(x, env).and_then(Linear::neg),
             ExprKind::Binary(BinOp::Add, a, b) => {
                 let la = self.eval_linear(a, env)?;
                 let lb = self.eval_linear(b, env)?;
@@ -738,6 +796,9 @@ impl<'r> Prover<'r> {
     /// with actual call `args`.
     pub(super) fn eval_linear_subst(&self, e: &Expr, params: &[Param], args: &[&Expr], env: &Env) -> Option<Linear> {
         let e = unwrap_trivial(e);
+        if !self.is_int(e) {
+            return None;
+        }
         if let Some(target) = self.len_target(e) {
             let target = unwrap_trivial(target);
             if let Some(pid) = self.local(target) {
@@ -764,7 +825,7 @@ impl<'r> Prover<'r> {
                 }
                 self.eval_linear(e, env)
             }
-            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear_subst(x, params, args, env).map(Linear::neg),
+            ExprKind::Unary(UnOp::Neg, x) => self.eval_linear_subst(x, params, args, env).and_then(Linear::neg),
             ExprKind::Binary(BinOp::Add, a, b) => {
                 let la = self.eval_linear_subst(a, params, args, env)?;
                 let lb = self.eval_linear_subst(b, params, args, env)?;
@@ -823,22 +884,22 @@ impl<'r> Prover<'r> {
             if let Some(Linear::Single(a, c)) = self.eval_linear(rhs, env) {
                 if a != Atom::Local(id) {
                     env.add_eq(Atom::Local(id), a, c);
-                    if c == 0 {
-                        if env.is_neq_zero(a) {
-                            env.add_neq_zero(Atom::Local(id));
-                        }
-                        if let Atom::Local(src_id) = a {
-                            env.add_eq(Atom::Len(id), Atom::Len(src_id), 0);
-                            let keys: Vec<KeyAtom> = env
-                                .has_key
-                                .iter()
-                                .filter_map(|(c_id, ka)| if *c_id == src_id { Some(ka.clone()) } else { None })
-                                .collect();
-                            for ka in keys {
-                                env.add_has_key(id, ka);
-                            }
-                        }
+                    if c == 0 && env.is_neq_zero(a) {
+                        env.add_neq_zero(Atom::Local(id));
                     }
+                }
+            }
+            // `let ys = xs` aliases a value of any type: its length and
+            // known keys carry over (its value is an Int fact only for Int).
+            if let Some(src_id) = self.local(rhs).filter(|&s| s != id) {
+                env.add_eq(Atom::Len(id), Atom::Len(src_id), 0);
+                let keys: Vec<KeyAtom> = env
+                    .has_key
+                    .iter()
+                    .filter_map(|(c_id, ka)| if *c_id == src_id { Some(ka.clone()) } else { None })
+                    .collect();
+                for ka in keys {
+                    env.add_has_key(id, ka);
                 }
             }
         }
@@ -896,13 +957,13 @@ impl<'r> Prover<'r> {
                     self.eval_linear(lo_e, env).and_then(Linear::as_atom_offset),
                     self.eval_linear(hi_e, env).and_then(Linear::as_atom_offset),
                 ) {
-                    // Check `lo < hi` (i.e. `u - v <= cv - cu - 1`).
-                    let lo_lt_hi = env.diff_ub(u, v).is_some_and(|w| w <= cv - cu - 1);
+                    // `lo < hi`: `u - v <= cv - cu - 1`, i.e. `u - v < cv - cu`.
+                    let lo_lt_hi = cv.checked_sub(cu).is_some_and(|d| env.diff_ub(u, v).is_some_and(|w| w < d));
                     let lo_nonneg = is_floor || env.diff_ub(Atom::Zero, u).is_some_and(|w| w <= cu);
-                    if lo_lt_hi && lo_nonneg {
+                    if let (true, true, Some(neg_cu), Some(cv1)) = (lo_lt_hi, lo_nonneg, cu.checked_neg(), cv.checked_sub(1)) {
                         // `lo <= mid` and `mid < hi`.
-                        env.add_edge(u, Atom::Expr(e.id), -cu);
-                        env.add_edge(Atom::Expr(e.id), v, cv - 1);
+                        env.add_edge(u, Atom::Expr(e.id), neg_cu);
+                        env.add_edge(Atom::Expr(e.id), v, cv1);
                         return;
                     }
                 }
@@ -910,9 +971,10 @@ impl<'r> Prover<'r> {
         }
         // General `floor_div(n, k)` / `int::quot(n, k)` with `k >= 2` and `n > 0` -> `0 <= q < n`.
         if let Some((u, cu)) = self.eval_linear(num_u, env).and_then(Linear::as_atom_offset) {
-            if env.diff_ub(Atom::Zero, u).is_some_and(|w| w <= cu - 1) {
+            // `n > 0`: `0 - u <= cu - 1`, i.e. `0 - u < cu`.
+            if let (true, Some(cu1)) = (env.diff_ub(Atom::Zero, u).is_some_and(|w| w < cu), cu.checked_sub(1)) {
                 env.add_edge(Atom::Zero, Atom::Expr(e.id), 0);
-                env.add_edge(Atom::Expr(e.id), u, cu - 1);
+                env.add_edge(Atom::Expr(e.id), u, cu1);
             }
         }
     }
@@ -933,12 +995,19 @@ impl<'r> Prover<'r> {
         ) else {
             return;
         };
-        if u1 == u2 && cu1 == cu2 && env.diff_ub(u1, v).is_some_and(|w| w <= cv - cu1 - 1) {
+        // `lo < hi`: `u1 - v <= cv - cu1 - 1`, i.e. `u1 - v < cv - cu1`.
+        let lo_lt_hi = cv.checked_sub(cu1).is_some_and(|d| env.diff_ub(u1, v).is_some_and(|w| w < d));
+        if let (true, true, Some(neg_cu1), Some(cv1)) = (u1 == u2 && cu1 == cu2, lo_lt_hi, cu1.checked_neg(), cv.checked_sub(1)) {
             // `lo <= mid < hi`!
-            env.add_edge(u1, Atom::Expr(e.id), -cu1);
-            env.add_edge(Atom::Expr(e.id), v, cv - 1);
+            env.add_edge(u1, Atom::Expr(e.id), neg_cu1);
+            env.add_edge(Atom::Expr(e.id), v, cv1);
         }
     }
+
+    // The `prove_*` queries compare a shortest-path bound `w` with a
+    // constant using only forms that cannot leave `i128` (`w <= c - 1` is
+    // written `w < c`, and `-1 - c` never overflows), so no saturated or
+    // wrapped constant can turn into a proof.
 
     pub(super) fn prove_linear_nonneg(&self, lin: Linear, env: &Env) -> bool {
         match lin {
@@ -951,8 +1020,8 @@ impl<'r> Prover<'r> {
     pub(super) fn prove_linear_pos(&self, lin: Linear, env: &Env) -> bool {
         match lin {
             Linear::Const(c) => c > 0,
-            Linear::Single(a, c) => env.diff_ub(Atom::Zero, a).is_some_and(|w| w <= c - 1),
-            Linear::Diff(a, b, c) => env.diff_ub(b, a).is_some_and(|w| w <= c - 1),
+            Linear::Single(a, c) => env.diff_ub(Atom::Zero, a).is_some_and(|w| w < c),
+            Linear::Diff(a, b, c) => env.diff_ub(b, a).is_some_and(|w| w < c),
         }
     }
 
@@ -967,7 +1036,8 @@ impl<'r> Prover<'r> {
         // Two 4-atom diffs: `(a1 - b1 + c1) < (a2 - b2 + c2)`  <==>  `(a1 - a2) + (b2 - b1) + (c1 - c2) <= -1`.
         if let (Linear::Diff(a1, b1, c1), Linear::Diff(a2, b2, c2)) = (lhs, rhs) {
             if let (Some(d1), Some(d2)) = (env.diff_ub(a1, a2), env.diff_ub(b2, b1)) {
-                return d1.saturating_add(d2).saturating_add(c1 - c2) <= -1;
+                let total = c1.checked_sub(c2).and_then(|c| d1.checked_add(d2)?.checked_add(c));
+                return total.is_some_and(|t| t <= -1);
             }
         }
         false
@@ -996,14 +1066,11 @@ impl<'r> Prover<'r> {
         match lin {
             Linear::Const(c) => c != 0,
             Linear::Single(a, 0) => env.is_neq_zero(a),
+            // `a + c >= 1` (`0 - a <= c - 1`) or `a + c <= -1` (`a <= -1 - c`).
             Linear::Single(a, c) => {
-                env.diff_ub(Atom::Zero, a).is_some_and(|w| w <= c - 1)
-                    || env.diff_ub(a, Atom::Zero).is_some_and(|w| w <= -c - 1)
+                env.diff_ub(Atom::Zero, a).is_some_and(|w| w < c) || env.diff_ub(a, Atom::Zero).is_some_and(|w| w <= -1 - c)
             }
-            Linear::Diff(a, b, c) => {
-                env.diff_ub(b, a).is_some_and(|w| w <= c - 1)
-                    || env.diff_ub(a, b).is_some_and(|w| w <= -c - 1)
-            }
+            Linear::Diff(a, b, c) => env.diff_ub(b, a).is_some_and(|w| w < c) || env.diff_ub(a, b).is_some_and(|w| w <= -1 - c),
         }
     }
 
@@ -1065,52 +1132,59 @@ impl<'r> Prover<'r> {
             Linear::Single(u, c) => (u, Atom::Zero, c),
             Linear::Diff(u, v, c) => (u, v, c),
         };
-        let rhs = -c;
-        let ub_uv = env.diff_ub(u, v); // u - v <= ub_uv
-        let ub_vu = env.diff_ub(v, u); // v - u <= ub_vu  <==>  u - v >= -ub_vu
-        let lb_uv = ub_vu.map(|w| -w);
+        // `a op b`  <==>  `u - v op rhs` with `rhs = -c`. The facts give
+        // `u - v <= ub_uv` and `v - u <= ub_vu` (so `u - v >= -ub_vu`); the
+        // lower bound is compared as `-ub_vu >= rhs  <==>  ub_vu <= c`, and
+        // `w <= rhs - 1` as `w < rhs`, so nothing here leaves `i128`.
+        let rhs = c.checked_neg()?;
+        let ub_uv = env.diff_ub(u, v);
+        let ub_vu = env.diff_ub(v, u);
+        let le_rhs = ub_uv.is_some_and(|w| w <= rhs); // u - v <= rhs
+        let lt_rhs = ub_uv.is_some_and(|w| w < rhs); // u - v < rhs
+        let ge_rhs = ub_vu.is_some_and(|w| w <= c); // u - v >= rhs
+        let gt_rhs = ub_vu.is_some_and(|w| w < c); // u - v > rhs
         match op {
             BinOp::Lt => {
-                if ub_uv.is_some_and(|w| w <= rhs - 1) {
+                if lt_rhs {
                     Some(true)
-                } else if lb_uv.is_some_and(|l| l >= rhs) {
+                } else if ge_rhs {
                     Some(false)
                 } else {
                     None
                 }
             }
             BinOp::Le => {
-                if ub_uv.is_some_and(|w| w <= rhs) {
+                if le_rhs {
                     Some(true)
-                } else if lb_uv.is_some_and(|l| l >= rhs + 1) {
+                } else if gt_rhs {
                     Some(false)
                 } else {
                     None
                 }
             }
             BinOp::Gt => {
-                if lb_uv.is_some_and(|l| l >= rhs + 1) {
+                if gt_rhs {
                     Some(true)
-                } else if ub_uv.is_some_and(|w| w <= rhs) {
+                } else if le_rhs {
                     Some(false)
                 } else {
                     None
                 }
             }
             BinOp::Ge => {
-                if lb_uv.is_some_and(|l| l >= rhs) {
+                if ge_rhs {
                     Some(true)
-                } else if ub_uv.is_some_and(|w| w <= rhs - 1) {
+                } else if lt_rhs {
                     Some(false)
                 } else {
                     None
                 }
             }
             BinOp::Eq => {
-                if ub_uv.is_some_and(|w| w <= rhs) && lb_uv.is_some_and(|l| l >= rhs) {
+                if le_rhs && ge_rhs {
                     Some(true)
-                } else if ub_uv.is_some_and(|w| w <= rhs - 1)
-                    || lb_uv.is_some_and(|l| l >= rhs + 1)
+                } else if lt_rhs
+                    || gt_rhs
                     || (v == Atom::Zero && rhs == 0 && env.is_neq_zero(u))
                     || (u == Atom::Zero && rhs == 0 && env.is_neq_zero(v))
                 {
@@ -1227,25 +1301,26 @@ impl<'r> Prover<'r> {
                 let mut iv_lo: Option<i64> = None;
                 let mut iv_hi: Option<i64> = None;
                 if let Some((u, cu)) = self.eval_linear(args[0], env).and_then(Linear::as_atom_offset) {
-                    if atom_invariant(u) {
+                    if let (true, Some(neg_cu)) = (atom_invariant(u), cu.checked_neg()) {
                         // `u + cu <= i`  <==>  `u - i <= -cu`.
-                        env.add_edge(u, Atom::Local(idx_id), -cu);
+                        env.add_edge(u, Atom::Local(idx_id), neg_cu);
                         if u == Atom::Zero {
                             iv_lo = i64::try_from(cu).ok();
                         } else if let Some(w) = env.diff_ub(Atom::Zero, u) {
                             // `0 - u <= w` => `u >= -w` => `u + cu >= cu - w`.
-                            iv_lo = i64::try_from(cu.saturating_sub(w)).ok();
+                            iv_lo = cu.checked_sub(w).and_then(|l| i64::try_from(l).ok());
                         }
                     }
                 }
                 if let Some((v, cv)) = self.eval_linear(args[1], env).and_then(Linear::as_atom_offset) {
-                    if atom_invariant(v) {
+                    if let (true, Some(cv1)) = (atom_invariant(v), cv.checked_sub(1)) {
                         // `i < v + cv`  <==>  `i - v <= cv - 1`.
-                        env.add_edge(Atom::Local(idx_id), v, cv - 1);
+                        env.add_edge(Atom::Local(idx_id), v, cv1);
                         if v == Atom::Zero {
-                            iv_hi = i64::try_from(cv - 1).ok();
+                            iv_hi = i64::try_from(cv1).ok();
                         } else if let Some(w) = env.diff_ub(v, Atom::Zero) {
-                            iv_hi = i64::try_from(w.saturating_add(cv).saturating_sub(1)).ok();
+                            // `v <= w` => `i <= w + cv - 1`.
+                            iv_hi = w.checked_add(cv1).and_then(|h| i64::try_from(h).ok());
                         }
                     }
                 }
@@ -1543,7 +1618,10 @@ impl<'r> Prover<'r> {
 
     pub(super) fn eval(&mut self, e: &'r Expr, env: &mut Env) -> AV {
         match &e.kind {
-            ExprKind::Int(n) => AV::Int(Iv::konst(*n)),
+            // An integer literal at another type (`1` at `Float`, a user
+            // `FromInt` type) is not an `Int` (see [`Prover::is_int`]).
+            ExprKind::Int(n) if self.is_int(e) => AV::Int(Iv::konst(*n)),
+            ExprKind::Int(_) => AV::Top,
             ExprKind::Bool(b) => AV::Bool(Some(*b)),
             ExprKind::BigInt(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Unit | ExprKind::Comprehension { .. } => AV::Top,
             ExprKind::Hole(_) => {
@@ -1593,10 +1671,13 @@ impl<'r> Prover<'r> {
                 let y = self.eval(b, env);
                 if *op == BinOp::Mod {
                     self.check_nonzero_divisor(e.id, e.span, "%", b, &y, env);
-                    if self.prove_pos(b, &y, env) {
+                    // Floored `%` by a positive `Int` is in `0..b` and cannot
+                    // trap (only `b == 0` and `MIN % -1` could).
+                    if self.is_int(e) && self.prove_pos(b, &y, env) {
                         env.add_edge(Atom::Zero, Atom::Expr(e.id), 0);
-                        if let Some((ba, bc)) = self.eval_linear(b, env).and_then(Linear::as_atom_offset) {
-                            env.add_edge(Atom::Expr(e.id), ba, bc.saturating_sub(1));
+                        let below_b = self.eval_linear(b, env).and_then(Linear::as_atom_offset).and_then(|(ba, bc)| Some((ba, bc.checked_sub(1)?)));
+                        if let Some((ba, bc1)) = below_b {
+                            env.add_edge(Atom::Expr(e.id), ba, bc1);
                         }
                         return AV::Int(Iv { lo: Some(0), hi: y.iv().hi.and_then(|h| h.checked_sub(1)) });
                     }
@@ -1607,7 +1688,13 @@ impl<'r> Prover<'r> {
                 if *op == BinOp::Add {
                     self.record_midpoint_add_bounds(e, a, b, env);
                 }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat) {
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne)
+                    && self.compare_may_trap(self.typed.expr_types.get(&a.id))
+                {
+                    self.trap = true;
+                }
+                // `@` is `tensor::matmul`, which traps on a shape mismatch.
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Concat | BinOp::MatMul) {
                     use crate::types::{Ty, TyCon};
                     match self.operand_ty(e) {
                         // Checked Int arithmetic traps on overflow.
@@ -1736,6 +1823,9 @@ impl<'r> Prover<'r> {
                     self.eval(x, env);
                 }
                 if matches!(e.kind, ExprKind::Resume(_)) {
+                    // `resume` runs the rest of the handled body, which may
+                    // assign any `var` captured across the handler.
+                    self.invalidate_captured_vars(env);
                     self.trap = true;
                 }
                 AV::Top
@@ -1995,12 +2085,17 @@ impl<'r> Prover<'r> {
         if self.diverged {
             return AV::Top;
         }
-        let scrut_local = self.local(s);
         let mut mutated = HashSet::new();
         for a in arms {
             if let Some(g) = &a.guard {
                 collect_assigned_vars_expr(self.r, g, &mut mutated);
             }
+        }
+        // An integer-literal arm pins the scrutinee local to its literal
+        // (and a failed one excludes it), unless a guard may reassign the
+        // local before a later arm matches the value it held.
+        let scrut_local = self.local(s).filter(|id| self.is_int(s) && !mutated.contains(id));
+        for a in arms {
             collect_assigned_vars_expr(self.r, &a.body, &mut mutated);
         }
         let outer_mut: Vec<NodeId> = mutated.into_iter().filter(|id| env.get(id).is_some()).collect();
@@ -2121,6 +2216,11 @@ impl<'r> Prover<'r> {
     }
 
     pub(super) fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], env: &mut Env) -> AV {
+        // A generic `std` function at a user type runs that type's impls
+        // (`dict::insert` at a user key type runs its `Eq`/`Ord`), which may trap.
+        if self.dispatches_user_impl(e.id) || self.dispatches_user_impl(callee.id) {
+            self.trap = true;
+        }
         // Resolve receiver dot-calls (`x.foo(a, b)`) into `(target, all_args)` first.
         let mut all_args: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
         let mut vals: Vec<AV> = Vec::with_capacity(args.len() + 1);
@@ -2236,6 +2336,17 @@ impl<'r> Prover<'r> {
                 }
                 if builtin_may_trap(name, module, &vals) {
                     self.trap = true;
+                }
+                // `cmp` and `show` run the argument type's `Ord` / `Show` impl.
+                let bound = match (module, name) {
+                    (None, "cmp") => Some(&["Eq", "Ord"][..]),
+                    (None, "show") => Some(&["Show"][..]),
+                    _ => None,
+                };
+                if let Some(traits) = bound {
+                    if all_args.iter().any(|a| self.user_impl_may_run(self.typed.expr_types.get(&a.id), traits)) {
+                        self.trap = true;
+                    }
                 }
                 if (name == "str_len" || (module.is_some() && name == "len")) && all_args.len() == 1 {
                     match &unwrap_trivial(all_args[0]).kind {
@@ -2379,7 +2490,10 @@ pub(super) fn builtin(name: &str, module: Option<&str>, vals: &[AV]) -> AV {
         (None, "abs_int") => {
             let a = iv(0);
             match a.lo {
-                Some(l) if l > i64::MIN => {
+                // Non-empty with `lo > MIN` gives `hi >= lo > MIN`, so
+                // `hi.abs()` and `-hi` cannot overflow (an empty interval
+                // such as `[0, MIN]` from a dead branch used to panic here).
+                Some(l) if l > i64::MIN && !a.is_empty() => {
                     let hi = match (a.lo, a.hi) {
                         (Some(l), Some(h)) => Some(l.abs().max(h.abs())),
                         _ => None,
@@ -2463,5 +2577,19 @@ pub(super) fn builtin_may_trap(name: &str, module: Option<&str>, vals: &[AV]) ->
         "show" | "cmp" | "approx" | "to_float" | "sqrt" | "exp" | "log" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "bit_xor" | "bit_and" | "len" | "push" => false,
         // `to_int`, `abs` (i64::MIN overflows), `range`, `dot`, `set`, and anything unknown.
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abs_int_of_an_empty_interval_is_top_not_a_panic() {
+        // `[0, MIN]` (a dead branch) used to reach `i64::MIN.abs()`.
+        assert_eq!(builtin("abs_int", None, &[AV::Int(Iv { lo: Some(0), hi: Some(i64::MIN) })]), AV::Top);
+        assert_eq!(builtin("abs_int", None, &[AV::Int(Iv { lo: Some(i64::MIN), hi: Some(0) })]), AV::Top);
+        assert_eq!(builtin("abs_int", None, &[AV::Int(Iv { lo: Some(-5), hi: Some(3) })]), AV::Int(Iv { lo: Some(0), hi: Some(5) }));
+        assert_eq!(builtin("abs_int", None, &[AV::Int(Iv { lo: Some(i64::MIN + 1), hi: Some(-2) })]), AV::Int(Iv { lo: Some(2), hi: Some(i64::MAX) }));
     }
 }
