@@ -16,7 +16,10 @@ Checks:
   3. When `site/*.html` files exist (unless `--skip-html` is passed):
      - Every `<pre data-snippet="NAME.ker"><code>...</code></pre>` is an exact
        contiguous slice (or full copy) of `site/snippets/NAME.ker`.
-     - Every local `href` / `src` resolves to a real file and `#id` anchor.
+     - Every local `href` / `src` resolves to a real file and `#id` anchor, and
+       stays inside `site/` (GitHub Pages serves only that folder).
+     - Every `https://github.com/jbkjr/ker/blob|tree/main/PATH` link names a
+       real file (`blob`) or directory (`tree`) in this repository.
      - Zero `TODO` / `TBD` / `FIXME` / `Lorem ipsum` placeholders in decoded HTML
        (exempting Ker's exact lowercase typed-hole token `?todo`).
      - Every `data-bench` datum appears verbatim in `BENCHMARKS.md` AND matches
@@ -40,7 +43,7 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 SITE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SITE_DIR.parent
@@ -56,6 +59,8 @@ SANITIZER_MARKERS = (
     "runtime error:",
 )
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b|lorem\s+ipsum", re.IGNORECASE)
+# Public-repository links the site uses for docs outside site/.
+REPO_LINK_RE = re.compile(r"^https://github\.com/jbkjr/ker/(blob|tree)/main/([^?#]+)")
 FIRST_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 HAS_TESTS_RE = re.compile(r'^(?:test\s+"|test\s+laws\s+|itest\s+"|\s*law\s+)', re.M)
 HAS_MAIN_RE = re.compile(r"^fn\s+main\s*\(", re.M)
@@ -478,6 +483,29 @@ def verify_html_bench_tags(raw_html: str, source_name: str, bench_text: str) -> 
     return errors
 
 
+def leaves_site(target: Path) -> bool:
+    """True when a resolved local link target sits outside `site/`, which is all
+    GitHub Pages serves (`https://jbkjr.me/ker/`)."""
+    return target != SITE_DIR and SITE_DIR not in target.parents
+
+
+def check_repo_link(url: str) -> str | None:
+    """Return why a `github.com/jbkjr/ker/(blob|tree)/main/PATH` link is dead in
+    this checkout, or None when it is fine or not a repository link."""
+    m = REPO_LINK_RE.match(url)
+    if not m:
+        return None
+    kind, rel = m.group(1), unquote(m.group(2)).rstrip("/")
+    target = (REPO_ROOT / rel).resolve()
+    if target != REPO_ROOT and REPO_ROOT not in target.parents:
+        return f"`{rel}` is outside the repository"
+    if kind == "blob" and not target.is_file():
+        return f"no file `{rel}` in the repository"
+    if kind == "tree" and not target.is_dir():
+        return f"no directory `{rel}` in the repository"
+    return None
+
+
 def verify_html_files(html_files: list[Path]) -> list[str]:
     errors: list[str] = []
     parsed: dict[Path, SiteHTMLParser] = {}
@@ -516,10 +544,20 @@ def verify_html_files(html_files: list[Path]) -> list[str]:
     # Link & anchor check
     for html_path, p in parsed.items():
         for attr, url, line_no in p.links:
+            repo_err = check_repo_link(url)
+            if repo_err:
+                errors.append(f"{html_path.name}:{line_no}: dead repository {attr}=`{url}`: {repo_err}")
+                continue
             if not url or url.startswith(("http://", "https://", "mailto:", "tel:", "data:", "javascript:")):
                 continue
             parts = urlsplit(url)
             target_path = html_path if not parts.path else (html_path.parent / parts.path).resolve()
+            if leaves_site(target_path):
+                errors.append(
+                    f"{html_path.name}:{line_no}: local {attr}=`{url}` leaves site/ and breaks on GitHub Pages; "
+                    "link https://github.com/jbkjr/ker/blob/main/... instead"
+                )
+                continue
             if not target_path.exists():
                 errors.append(f"{html_path.name}:{line_no}: broken local {attr}=`{url}`")
                 continue
@@ -736,11 +774,39 @@ def run_self_test() -> int:
     if not verify_bench_datasets_obj(bad_ds, bench_sample):
         failures.append("BENCH_CHARTS self-test expected FAIL when value/display disagree with benchRef")
 
+    # 4. Links: public-repository targets exist; local links stay inside site/
+    repo = "https://github.com/jbkjr/ker"
+    for label, url in [
+        ("blob file", f"{repo}/blob/main/site/verify_site.py"),
+        ("blob file with fragment", f"{repo}/blob/main/site/verify_site.py#L1"),
+        ("tree directory", f"{repo}/tree/main/site/snippets"),
+        ("repository root", repo),
+        ("unrelated https", "https://jbkjr.me/"),
+    ]:
+        err = check_repo_link(url)
+        if err:
+            failures.append(f"repo-link self-test expected PASS for {label}, got: {err}")
+    for label, url in [
+        ("missing file", f"{repo}/blob/main/site/no-such-file.md"),
+        ("blob on a directory", f"{repo}/blob/main/site/snippets"),
+        ("tree on a file", f"{repo}/tree/main/site/verify_site.py"),
+        ("escape via ..", f"{repo}/blob/main/../etc/passwd"),
+    ]:
+        if not check_repo_link(url):
+            failures.append(f"repo-link self-test expected FAIL for {label}: {url}")
+    if not leaves_site((SITE_DIR / "../README.md").resolve()):
+        failures.append("leaves_site self-test expected `../README.md` to leave site/")
+    if leaves_site((SITE_DIR / "snippets/outputs.json").resolve()):
+        failures.append("leaves_site self-test expected `snippets/outputs.json` to stay in site/")
+
     if failures:
         for f in failures:
             print(f"FAIL  {f}", file=sys.stderr)
         return 1
-    print("verify_site --self-test: PASSED (placeholders, ?todo exemption, data-bench visible cell, BENCH_CHARTS)")
+    print(
+        "verify_site --self-test: PASSED (placeholders, ?todo exemption, data-bench visible cell, BENCH_CHARTS, "
+        "repository links, site/ confinement)"
+    )
     return 0
 
 

@@ -1,15 +1,33 @@
 <!doctype html>
-<html lang="en" data-lens="deep" data-theme="light">
+<html lang="en" data-lens="deep" data-theme="light" data-style="editorial">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/ker-mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/theme-jbkjr.css">
 <script>
-  // Apply the saved theme and reading lens before first paint (app.js keeps them in sync afterwards).
+  // Apply the saved theme, reading lens and appearance before first paint (app.js keeps them in sync afterwards).
   (function () {
     var d = document.documentElement;
+    // Appearance: ?style= wins, then the saved choice, then this page's default (<html data-style>).
+    function style(v) {
+      v = String(v || "").toLowerCase();
+      return v === "jbkjr" || v === "jbkjr.me" ? "jbkjr" : v === "editorial" ? "editorial" : null;
+    }
+    var s = null;
+    try {
+      s = style(new URLSearchParams(window.location.search).get("style"));
+    } catch (e) {
+      /* no URLSearchParams: fall through */
+    }
+    try {
+      s = s || style(window.localStorage.getItem("ker-style"));
+    } catch (e) {
+      /* storage unavailable */
+    }
+    d.setAttribute("data-style", s || style(d.getAttribute("data-style")) || "editorial");
     try {
       var t = window.localStorage.getItem("ker-site-theme");
       if (t !== "light" && t !== "dark") {
@@ -32,16 +50,19 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-nav">
   <div class="container nav-inner">
-    <a class="nav-brand" href="index.html" aria-label="Ker overview">
-      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
-        <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
-        <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
-        <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
-        <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
-      </svg>
-      <span>Ker</span>
-      <span class="nav-version">v1.2</span>
-    </a>
+    <div class="nav-brand-group">
+      <a class="nav-brand" href="index.html" aria-label="Ker overview">
+        <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+          <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+          <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+          <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+          <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+        </svg>
+        <span>Ker</span>
+        <span class="nav-version">v1.2</span>
+      </a>
+      <a class="nav-home-link jbkjr-only" href="https://jbkjr.me/" title="Back to jbkjr.me" hidden><span class="home-arrow" aria-hidden="true">←</span>jbkjr.me</a>
+    </div>
     <nav aria-label="Primary">
       <ul class="nav-links">
         <li><a href="index.html">Overview</a></li>
@@ -67,6 +88,7 @@
       <a href="fp.html" aria-current="page">FP &amp; Design</a>
       <a href="learn.html">Learn &amp; Course</a>
       <a href="benchmarks.html">Benchmarks</a>
+      <a class="nav-drawer-home jbkjr-only" href="https://jbkjr.me/" hidden><span class="home-arrow" aria-hidden="true">←</span> jbkjr.me</a>
     </nav>
   </div>
 </header>
@@ -1035,6 +1057,11 @@ target = "metal:0"</code></pre>
           <span>Ker</span>
         </a>
         <p class="muted mt-1" style="font-size:.88rem;max-width:34ch">A statically typed, capability-secure functional language. Nothing ambient: what a function may do is in its signature.</p>
+        <p class="muted" style="font-size:.8rem;max-width:36ch">Ker v1.2 — early public release, seeking language-design critique.</p>
+        <ul>
+          <li><a href="https://github.com/jbkjr/ker">GitHub</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/CRITIQUE.md">Design Critique Brief</a></li>
+        </ul>
       </div>
       <div class="footer-col">
         <h4>Site</h4>
@@ -1048,26 +1075,33 @@ target = "metal:0"</code></pre>
       <div class="footer-col">
         <h4>Documentation</h4>
         <ul>
-          <li><a href="../README.md">README</a></li>
-          <li><a href="../TUTORIAL.md">Tutorial</a></li>
-          <li><a href="../docs/book/README.md">The Ker Book</a></li>
-          <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
-          <li><a href="../course/README.md">The 20-lesson course</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/README.md">README</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/TUTORIAL.md">Tutorial</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/book/README.md">The Ker Book</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/reference/01-surface-and-effects.md">Reference manual</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/course/README.md">The 20-lesson course</a></li>
         </ul>
-        <p class="muted" style="font-size:.8rem">These links open Markdown files in a local Ker repository checkout.</p>
       </div>
       <div class="footer-col">
         <h4>Receipts</h4>
         <ul>
-          <li><a href="../BENCHMARKS.md">BENCHMARKS.md</a></li>
-          <li><a href="../SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
           <li><a href="verify_site.py">site/verify_site.py</a></li>
           <li><a href="snippets/outputs.json">Verified snippet outputs</a></li>
         </ul>
       </div>
     </div>
+    <nav class="footer-subsite jbkjr-only" aria-label="More from jbkjr.me" hidden>
+      <span class="footer-subsite-label">Part of</span>
+      <a href="https://jbkjr.me/">jbkjr.me</a>
+      <a href="https://jbkjr.me/posts/">Writing</a>
+      <a href="https://jbkjr.me/dhamma/glossary">Dhamma Glossary</a>
+      <a href="https://github.com/jbkjr">GitHub</a>
+    </nav>
     <div class="footer-bottom">
-      <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
+      <span>Ker 1.2.0 · one Rust binary, zero external crates · <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-MIT">MIT</a> OR <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-APACHE">Apache-2.0</a></span>
+      <span class="style-switch" role="group" aria-label="Appearance">Appearance: <button type="button" class="style-switch-btn" data-style-btn="editorial" aria-pressed="true">Editorial</button><span aria-hidden="true">·</span><button type="button" class="style-switch-btn" data-style-btn="jbkjr" aria-pressed="false">jbkjr.me</button></span>
       <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>

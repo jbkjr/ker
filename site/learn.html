@@ -1,15 +1,33 @@
 <!doctype html>
-<html lang="en" data-lens="simple" data-theme="light">
+<html lang="en" data-lens="simple" data-theme="light" data-style="editorial">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/ker-mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/theme-jbkjr.css">
 <script>
-  // Apply the saved theme and reading lens before first paint (app.js keeps them in sync afterwards).
+  // Apply the saved theme, reading lens and appearance before first paint (app.js keeps them in sync afterwards).
   (function () {
     var d = document.documentElement;
+    // Appearance: ?style= wins, then the saved choice, then this page's default (<html data-style>).
+    function style(v) {
+      v = String(v || "").toLowerCase();
+      return v === "jbkjr" || v === "jbkjr.me" ? "jbkjr" : v === "editorial" ? "editorial" : null;
+    }
+    var s = null;
+    try {
+      s = style(new URLSearchParams(window.location.search).get("style"));
+    } catch (e) {
+      /* no URLSearchParams: fall through */
+    }
+    try {
+      s = s || style(window.localStorage.getItem("ker-style"));
+    } catch (e) {
+      /* storage unavailable */
+    }
+    d.setAttribute("data-style", s || style(d.getAttribute("data-style")) || "editorial");
     try {
       var t = window.localStorage.getItem("ker-site-theme");
       if (t !== "light" && t !== "dark") {
@@ -32,16 +50,19 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-nav">
   <div class="container nav-inner">
-    <a class="nav-brand" href="index.html" aria-label="Ker overview">
-      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
-        <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
-        <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
-        <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
-        <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
-      </svg>
-      <span>Ker</span>
-      <span class="nav-version">v1.2</span>
-    </a>
+    <div class="nav-brand-group">
+      <a class="nav-brand" href="index.html" aria-label="Ker overview">
+        <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+          <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+          <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+          <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+          <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+        </svg>
+        <span>Ker</span>
+        <span class="nav-version">v1.2</span>
+      </a>
+      <a class="nav-home-link jbkjr-only" href="https://jbkjr.me/" title="Back to jbkjr.me" hidden><span class="home-arrow" aria-hidden="true">←</span>jbkjr.me</a>
+    </div>
     <nav aria-label="Primary">
       <ul class="nav-links">
         <li><a href="index.html">Overview</a></li>
@@ -67,6 +88,7 @@
       <a href="fp.html">FP &amp; Design</a>
       <a href="learn.html" aria-current="page">Learn &amp; Course</a>
       <a href="benchmarks.html">Benchmarks</a>
+      <a class="nav-drawer-home jbkjr-only" href="https://jbkjr.me/" hidden><span class="home-arrow" aria-hidden="true">←</span> jbkjr.me</a>
     </nav>
   </div>
 </header>
@@ -103,11 +125,12 @@
       <div class="callout callout-accent stack-sm">
         <div class="callout-title">Start Lesson 01 in 60 seconds</div>
         <p>You need <strong>Rust and Cargo</strong> (stable), <strong>Python 3</strong> for the course checker (standard library only), and <strong><code>clang</code></strong> for native builds and Lesson 16.</p>
-        <p><strong>From a local Ker checkout</strong>, run these at its root. Once a public release URL is published, a <code>git clone</code> line goes above step 1.</p>
+        <p>Ker builds and runs on <strong>macOS and Linux</strong> (on Windows, use WSL2). Clone the repository, then run the rest at its root:</p>
+        <div class="install-bar"><code>git clone https://github.com/jbkjr/ker.git &amp;&amp; cd ker</code><button type="button" class="copy-btn" data-copy="git clone https://github.com/jbkjr/ker.git &amp;&amp; cd ker">Copy</button></div>
         <div class="install-bar"><code>cargo build --release</code><button type="button" class="copy-btn" data-copy="cargo build --release">Copy</button></div>
         <div class="install-bar"><code>export PATH="$PWD/target/release:$PATH"</code><button type="button" class="copy-btn" data-copy="export PATH=&quot;$PWD/target/release:$PATH&quot;">Copy</button></div>
         <div class="install-bar"><code>python3 course/check.py --lesson 01</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --lesson 01">Copy</button></div>
-        <p>The checker finds <code>./target/release/ker</code> by itself; the <code>PATH</code> line lets you type <code>ker</code> too. Open <code>course/exercises/01_values_and_arithmetic.ker</code>, replace each <code>?todo</code>, and run step 3 again. Stuck?</p>
+        <p>The checker finds <code>./target/release/ker</code> by itself; the <code>PATH</code> line lets you type <code>ker</code> too. Open <code>course/exercises/01_values_and_arithmetic.ker</code>, replace each <code>?todo</code>, and run the <code>check.py</code> line again. Stuck?</p>
         <div class="install-bar"><code>python3 course/check.py --hint 01</code><button type="button" class="copy-btn" data-copy="python3 course/check.py --hint 01">Copy</button></div>
       </div>
       <div class="code-card">
@@ -624,7 +647,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
         </div>
       </details>
     </div>
-    <p class="code-caption">Reference solutions live in <a href="../course/solutions/01_values_and_arithmetic.ker"><code>course/solutions/</code></a>, each with a short "Why it works" note. <code>python3 course/check.py --verify-solutions</code> is the course's own CI gate: every solution must pass strict checks and tests and print identical bytes under the evaluator and an ASan native build, and every starter must fail as distributed.</p>
+    <p class="code-caption">Reference solutions live in <a href="https://github.com/jbkjr/ker/blob/main/course/solutions/01_values_and_arithmetic.ker"><code>course/solutions/</code></a>, each with a short "Why it works" note. <code>python3 course/check.py --verify-solutions</code> is the course's own CI gate: every solution must pass strict checks and tests and print identical bytes under the evaluator and an ASan native build, and every starter must fail as distributed.</p>
   </div>
 </section>
 
@@ -658,7 +681,7 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
         <div class="install-bar"><code>(cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate)</code><button type="button" class="copy-btn" data-copy="(cd editors/tree-sitter-ker &amp;&amp; npx tree-sitter-cli generate)">Copy</button></div>
         <div class="install-bar"><code>git switch -c zed-grammar &amp;&amp; git add editors/tree-sitter-ker/src &amp;&amp; git commit -m "tree-sitter-ker: generated parser"</code><button type="button" class="copy-btn" data-copy="git switch -c zed-grammar &amp;&amp; git add editors/tree-sitter-ker/src &amp;&amp; git commit -m &quot;tree-sitter-ker: generated parser&quot;">Copy</button></div>
         <div class="install-bar"><code>echo "file://$PWD" &amp;&amp; git rev-parse HEAD</code><button type="button" class="copy-btn" data-copy="echo &quot;file://$PWD&quot; &amp;&amp; git rev-parse HEAD">Copy</button></div>
-        <p>Put those two values into <code>[grammars.ker]</code> as <code>repository</code> and <code>rev</code> in <a href="../editors/zed/extension.toml"><code>editors/zed/extension.toml</code></a>, then choose <strong>Extensions → Install Dev Extension</strong> in Zed and pick the <code>editors/zed</code> folder. The extension downloads nothing; it runs <code>ker lsp</code> from your <code>PATH</code>. Full steps: <a href="../editors/zed/README.md"><code>editors/zed/README.md</code></a>.</p>
+        <p>Put those two values into <code>[grammars.ker]</code> as <code>repository</code> and <code>rev</code> in <a href="https://github.com/jbkjr/ker/blob/main/editors/zed/extension.toml"><code>editors/zed/extension.toml</code></a>, then choose <strong>Extensions → Install Dev Extension</strong> in Zed and pick the <code>editors/zed</code> folder. The extension downloads nothing; it runs <code>ker lsp</code> from your <code>PATH</code>. Full steps: <a href="https://github.com/jbkjr/ker/blob/main/editors/zed/README.md"><code>editors/zed/README.md</code></a>.</p>
       </div>
     </div>
     <div class="callout mt-2">
@@ -676,22 +699,22 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
     <div class="section-header">
       <p class="eyebrow">4 · What to read next</p>
       <h2>Reading map</h2>
-      <p class="lead">The documentation lives in the repository as Markdown. Pick an entry point by where you're coming from. These links (<code>../docs/</code>, <code>../course/</code> and the rest) resolve inside a local Ker repository checkout.</p>
+      <p class="lead">The documentation lives in the repository as Markdown. Pick an entry point by where you're coming from; each link opens the file in the <a href="https://github.com/jbkjr/ker">public repository</a>.</p>
     </div>
 
     <h3>Start here</h3>
     <div class="grid-3 mt-1">
-      <a class="card card-interactive" href="../TUTORIAL.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/TUTORIAL.md">
         <div class="card-kicker">Tutorial</div>
         <h3>Notation as a tool of thought</h3>
         <p>The five primitives (values, functions, questions, answers, propositions), built up from small examples.</p>
       </a>
-      <a class="card card-interactive" href="../docs/book/00-how-to-think-in-ker.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/book/00-how-to-think-in-ker.md">
         <div class="card-kicker">Book · 00</div>
         <h3>How to think in Ker</h3>
         <p>The habits that change: nothing ambient, Law Zero, <code>total fn</code> vs plain <code>fn</code>, values without aliasing, and effects as questions with handlers as answers.</p>
       </a>
-      <a class="card card-interactive" href="../docs/book/01-cookbook.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/book/01-cookbook.md">
         <div class="card-kicker">Book · 01</div>
         <h3>Cookbook</h3>
         <p>Five recipes: a CLI over JSON and CSV, capability-confined file I/O, deterministic testing and replay, multi-core work, and tensors with the Python bridge.</p>
@@ -700,17 +723,17 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
 
     <h3 class="mt-3">Coming from another language</h3>
     <div class="grid-3 mt-1">
-      <a class="card card-interactive" href="../docs/book/02-coming-from-python.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/book/02-coming-from-python.md">
         <div class="card-kicker">Book · 02</div>
         <h3>Coming from Python</h3>
         <p>What carries over, what changes (static types, integers that trap on overflow, effects in signatures), and what you give up.</p>
       </a>
-      <a class="card card-interactive" href="../docs/book/03-coming-from-rust.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/book/03-coming-from-rust.md">
         <div class="card-kicker">Book · 03</div>
         <h3>Coming from Rust</h3>
         <p>In-place updates without <code>&amp;mut</code>, <code>@fbip(0)</code>, single-parameter traits, and what replaces <code>dyn Trait</code>.</p>
       </a>
-      <a class="card card-interactive" href="../docs/book/04-coming-from-haskell.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/book/04-coming-from-haskell.md">
         <div class="card-kicker">Book · 04</div>
         <h3>Coming from Haskell</h3>
         <p>Effects instead of transformer stacks, strictness instead of laziness, and the type-level features Ker leaves out.</p>
@@ -719,32 +742,32 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
 
     <h3 class="mt-3">Reference</h3>
     <div class="grid-3 mt-1">
-      <a class="card card-interactive" href="../docs/reference/01-surface-and-effects.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/01-surface-and-effects.md">
         <div class="card-kicker">Reference · 01</div>
         <h3>Surface and effects</h3>
         <p>Types and collections, operation kinds, handlers, <code>finally</code>, <code>Mask</code>, <code>OneShot</code>, contracts and <code>total fn</code>.</p>
       </a>
-      <a class="card card-interactive" href="../docs/reference/02-memory-fbip-ffi.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/02-memory-fbip-ffi.md">
         <div class="card-kicker">Reference · 02</div>
         <h3>Memory, FBIP and FFI</h3>
         <p>Perceus, reuse, TRMC, borrowed parameters, effect lowering, <code>extern "C"</code> and the prover oracle.</p>
       </a>
-      <a class="card card-interactive" href="../docs/reference/03-packages-and-tools.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/03-packages-and-tools.md">
         <div class="card-kicker">Reference · 03</div>
         <h3>Packages and tools</h3>
         <p><code>ker.toml</code>, <code>ker.lock</code>, <code>ker.caps</code>, <code>trust.ker</code>, native packages, <code>ker lsp</code> and the CLI.</p>
       </a>
-      <a class="card card-interactive" href="../docs/reference/04-concurrency-and-stdlib.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/04-concurrency-and-stdlib.md">
         <div class="card-kicker">Reference · 04</div>
         <h3>Concurrency and stdlib</h3>
         <p><code>par_map</code>, isolates, structured task groups, and the standard library modules.</p>
       </a>
-      <a class="card card-interactive" href="../docs/reference/05-tensors-and-ad.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/05-tensors-and-ad.md">
         <div class="card-kicker">Reference · 05</div>
         <h3>Tensors and AD</h3>
         <p>Index sets, tensors as values, compile-time differentiation, <code>@kernel</code> and StableHLO export.</p>
       </a>
-      <a class="card card-interactive" href="../docs/reference/06-hardware-acceleration.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/docs/reference/06-hardware-acceleration.md">
         <div class="card-kicker">Reference · 06</div>
         <h3>Hardware acceleration</h3>
         <p><code>std::device</code>, the plugin ABI, Metal and PJRT plugins, donation, and the DLPack bridge.</p>
@@ -753,12 +776,12 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
 
     <h3 class="mt-3">A real package</h3>
     <div class="grid-2 mt-1">
-      <a class="card card-interactive" href="../packages/ker-http/README.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/packages/ker-http/README.md">
         <div class="card-kicker">packages/ker-http</div>
         <h3>HTTP/1.1 and TLS over OpenSSL 3</h3>
         <p>A complete package with a Sans-I/O C shim, a <code>Transport</code> effect with network and mock handlers, and its own tests. A good model for writing a package that wraps C.</p>
       </a>
-      <a class="card card-interactive" href="../course/README.md">
+      <a class="card card-interactive" href="https://github.com/jbkjr/ker/blob/main/course/README.md">
         <div class="card-kicker">course/</div>
         <h3>Course README</h3>
         <p>How lessons are built, the three task types, the checker's exact sequence of checks, and the maintainers' verification gate.</p>
@@ -783,6 +806,11 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
           <span>Ker</span>
         </a>
         <p class="muted mt-1" style="font-size:.88rem;max-width:34ch">A statically typed, capability-secure functional language. Nothing ambient: what a function may do is in its signature.</p>
+        <p class="muted" style="font-size:.8rem;max-width:36ch">Ker v1.2 — early public release, seeking language-design critique.</p>
+        <ul>
+          <li><a href="https://github.com/jbkjr/ker">GitHub</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/CRITIQUE.md">Design Critique Brief</a></li>
+        </ul>
       </div>
       <div class="footer-col">
         <h4>Site</h4>
@@ -796,26 +824,33 @@ HINT 1: `d.get_or(k, 0)` reads a key with a default, and `d[k] = v` on a `var` w
       <div class="footer-col">
         <h4>Documentation</h4>
         <ul>
-          <li><a href="../README.md">README</a></li>
-          <li><a href="../TUTORIAL.md">Tutorial</a></li>
-          <li><a href="../docs/book/README.md">The Ker Book</a></li>
-          <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
-          <li><a href="../course/README.md">The 20-lesson course</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/README.md">README</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/TUTORIAL.md">Tutorial</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/book/README.md">The Ker Book</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/reference/01-surface-and-effects.md">Reference manual</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/course/README.md">The 20-lesson course</a></li>
         </ul>
-        <p class="muted" style="font-size:.8rem">These links open Markdown files in a local Ker repository checkout.</p>
       </div>
       <div class="footer-col">
         <h4>Receipts</h4>
         <ul>
-          <li><a href="../BENCHMARKS.md">BENCHMARKS.md</a></li>
-          <li><a href="../SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
           <li><a href="verify_site.py">site/verify_site.py</a></li>
           <li><a href="snippets/outputs.json">Verified snippet outputs</a></li>
         </ul>
       </div>
     </div>
+    <nav class="footer-subsite jbkjr-only" aria-label="More from jbkjr.me" hidden>
+      <span class="footer-subsite-label">Part of</span>
+      <a href="https://jbkjr.me/">jbkjr.me</a>
+      <a href="https://jbkjr.me/posts/">Writing</a>
+      <a href="https://jbkjr.me/dhamma/glossary">Dhamma Glossary</a>
+      <a href="https://github.com/jbkjr">GitHub</a>
+    </nav>
     <div class="footer-bottom">
-      <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
+      <span>Ker 1.2.0 · one Rust binary, zero external crates · <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-MIT">MIT</a> OR <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-APACHE">Apache-2.0</a></span>
+      <span class="style-switch" role="group" aria-label="Appearance">Appearance: <button type="button" class="style-switch-btn" data-style-btn="editorial" aria-pressed="true">Editorial</button><span aria-hidden="true">·</span><button type="button" class="style-switch-btn" data-style-btn="jbkjr" aria-pressed="false">jbkjr.me</button></span>
       <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>

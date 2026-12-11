@@ -1,15 +1,33 @@
 <!doctype html>
-<html lang="en" data-lens="simple" data-theme="light">
+<html lang="en" data-lens="simple" data-theme="light" data-style="editorial">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="assets/ker-mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/theme-jbkjr.css">
 <script>
-  // Apply the saved theme and reading lens before first paint (app.js keeps them in sync afterwards).
+  // Apply the saved theme, reading lens and appearance before first paint (app.js keeps them in sync afterwards).
   (function () {
     var d = document.documentElement;
+    // Appearance: ?style= wins, then the saved choice, then this page's default (<html data-style>).
+    function style(v) {
+      v = String(v || "").toLowerCase();
+      return v === "jbkjr" || v === "jbkjr.me" ? "jbkjr" : v === "editorial" ? "editorial" : null;
+    }
+    var s = null;
+    try {
+      s = style(new URLSearchParams(window.location.search).get("style"));
+    } catch (e) {
+      /* no URLSearchParams: fall through */
+    }
+    try {
+      s = s || style(window.localStorage.getItem("ker-style"));
+    } catch (e) {
+      /* storage unavailable */
+    }
+    d.setAttribute("data-style", s || style(d.getAttribute("data-style")) || "editorial");
     try {
       var t = window.localStorage.getItem("ker-site-theme");
       if (t !== "light" && t !== "dark") {
@@ -32,16 +50,19 @@
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="site-nav">
   <div class="container nav-inner">
-    <a class="nav-brand" href="index.html" aria-label="Ker overview">
-      <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
-        <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
-        <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
-        <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
-        <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
-      </svg>
-      <span>Ker</span>
-      <span class="nav-version">v1.2</span>
-    </a>
+    <div class="nav-brand-group">
+      <a class="nav-brand" href="index.html" aria-label="Ker overview">
+        <svg viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+          <rect x="5" y="4" width="4.5" height="24" rx="1" fill="currentColor"/>
+          <path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="currentColor"/>
+          <path class="mark-accent" d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z"/>
+          <circle class="mark-accent" cx="11.8" cy="16" r="1.6"/>
+        </svg>
+        <span>Ker</span>
+        <span class="nav-version">v1.2</span>
+      </a>
+      <a class="nav-home-link jbkjr-only" href="https://jbkjr.me/" title="Back to jbkjr.me" hidden><span class="home-arrow" aria-hidden="true">←</span>jbkjr.me</a>
+    </div>
     <nav aria-label="Primary">
       <ul class="nav-links">
         <li><a href="index.html">Overview</a></li>
@@ -67,6 +88,7 @@
       <a href="fp.html">FP &amp; Design</a>
       <a href="learn.html">Learn &amp; Course</a>
       <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+      <a class="nav-drawer-home jbkjr-only" href="https://jbkjr.me/" hidden><span class="home-arrow" aria-hidden="true">←</span> jbkjr.me</a>
     </nav>
   </div>
 </header>
@@ -77,7 +99,7 @@
   <div class="container">
     <p class="eyebrow">Benchmarks &amp; Security</p>
     <h1 class="display-title">Measured, <em>including where Ker loses</em></h1>
-    <p class="lead lens-simple">These are the full results of Ker's benchmark suite, copied cell for cell from <a href="../BENCHMARKS.md">BENCHMARKS.md</a> and measured with Ker 1.0.0 (sections 1–8) and Ker 1.1 (section 9). Ker is compared with C, Rust, Python and NumPy on the same machine. It wins some rows and loses others, and both kinds are here, with a short note on why.</p>
+    <p class="lead lens-simple">These are the full results of Ker's benchmark suite, copied cell for cell from <a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a> and measured with Ker 1.0.0 (sections 1–8) and Ker 1.1 (section 9). Ker is compared with C, Rust, Python and NumPy on the same machine. It wins some rows and loses others, and both kinds are here, with a short note on why.</p>
     <p class="lead lens-deep">Each benchmark cell carries a <code>data-bench</code> attribute holding the raw Markdown cell. <code>site/verify_site.py</code> requires every one to appear verbatim in <code>BENCHMARKS.md</code> and to match the cell's visible text, and checks every chart bar the same way. Sections 1–8 (Ker 1.0.0) are medians of five timed rounds after one warmup, with cross-language checksums, peak RSS, and <code>--stats</code> counters with <code>live_bytes=0</code> verified on every Ker binary; section 9 (Ker 1.1) reports resident GPU timings as medians of 15, 11 or 9 differenced trials.</p>
     <nav class="section-nav" aria-label="On this page">
       <a href="#hardware">Hardware</a>
@@ -151,6 +173,7 @@
         </table>
       </div>
       <div class="stack-sm">
+        <div class="install-bar"><code>git clone https://github.com/jbkjr/ker.git &amp;&amp; cd ker</code><button type="button" class="copy-btn" data-copy="git clone https://github.com/jbkjr/ker.git &amp;&amp; cd ker">Copy</button></div>
         <div class="install-bar"><code>cargo build --release --bin ker</code><button type="button" class="copy-btn" data-copy="cargo build --release --bin ker">Copy</button></div>
         <div class="install-bar"><code>python3 benches/run_benchmarks.py --full --ker target/release/ker --out /tmp/bench-cpu.md</code><button type="button" class="copy-btn" data-copy="python3 benches/run_benchmarks.py --full --ker target/release/ker --out /tmp/bench-cpu.md">Copy</button></div>
         <div class="install-bar"><code>python3 benches/v11_gpu_bench.py --full --ker target/release/ker --out /tmp/bench-gpu.md</code><button type="button" class="copy-btn" data-copy="python3 benches/v11_gpu_bench.py --full --ker target/release/ker --out /tmp/bench-gpu.md">Copy</button></div>
@@ -355,7 +378,7 @@
     <div class="section-header">
       <p class="eyebrow">Security</p>
       <h2>Threat model: T1–T6</h2>
-      <p class="lead">The red-team checklist Ker's releases are tested against, summarized from <a href="../SECURITY_THREAT_MODEL.md">SECURITY_THREAT_MODEL.md</a>. Each class has concrete attack cases there; fixed findings get permanent regression tests in <code>tests/</code>.</p>
+      <p class="lead">The red-team checklist Ker's releases are tested against, summarized from <a href="https://github.com/jbkjr/ker/blob/main/SECURITY_THREAT_MODEL.md">SECURITY_THREAT_MODEL.md</a>. Each class has concrete attack cases there; fixed findings get permanent regression tests in <code>tests/</code>.</p>
     </div>
     <div class="threat-grid">
       <div class="threat-card">
@@ -418,7 +441,7 @@
         </tbody>
       </table>
     </div>
-    <p class="code-caption"><a href="verify_site.py"><code>site/verify_site.py</code></a> checks every visible <code>data-bench</code> cell and every JS chart bar verbatim against <a href="../BENCHMARKS.md">BENCHMARKS.md</a>, and every code listing on the site against <a href="snippets/01_checkout.ker"><code>site/snippets/</code></a>. Prose sentences that restate a number (the "Reading it" notes) are not machine-checked.</p>
+    <p class="code-caption"><a href="verify_site.py"><code>site/verify_site.py</code></a> checks every visible <code>data-bench</code> cell and every JS chart bar verbatim against <a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>, and every code listing on the site against <a href="snippets/01_checkout.ker"><code>site/snippets/</code></a>. Prose sentences that restate a number (the "Reading it" notes) are not machine-checked.</p>
   </div>
 </section>
 
@@ -438,6 +461,11 @@
           <span>Ker</span>
         </a>
         <p class="muted mt-1" style="font-size:.88rem;max-width:34ch">A statically typed, capability-secure functional language. Nothing ambient: what a function may do is in its signature.</p>
+        <p class="muted" style="font-size:.8rem;max-width:36ch">Ker v1.2 — early public release, seeking language-design critique.</p>
+        <ul>
+          <li><a href="https://github.com/jbkjr/ker">GitHub</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/CRITIQUE.md">Design Critique Brief</a></li>
+        </ul>
       </div>
       <div class="footer-col">
         <h4>Site</h4>
@@ -451,26 +479,33 @@
       <div class="footer-col">
         <h4>Documentation</h4>
         <ul>
-          <li><a href="../README.md">README</a></li>
-          <li><a href="../TUTORIAL.md">Tutorial</a></li>
-          <li><a href="../docs/book/README.md">The Ker Book</a></li>
-          <li><a href="../docs/reference/01-surface-and-effects.md">Reference manual</a></li>
-          <li><a href="../course/README.md">The 20-lesson course</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/README.md">README</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/TUTORIAL.md">Tutorial</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/book/README.md">The Ker Book</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/docs/reference/01-surface-and-effects.md">Reference manual</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/course/README.md">The 20-lesson course</a></li>
         </ul>
-        <p class="muted" style="font-size:.8rem">These links open Markdown files in a local Ker repository checkout.</p>
       </div>
       <div class="footer-col">
         <h4>Receipts</h4>
         <ul>
-          <li><a href="../BENCHMARKS.md">BENCHMARKS.md</a></li>
-          <li><a href="../SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/BENCHMARKS.md">BENCHMARKS.md</a></li>
+          <li><a href="https://github.com/jbkjr/ker/blob/main/SECURITY_THREAT_MODEL.md">Threat model T1–T6</a></li>
           <li><a href="verify_site.py">site/verify_site.py</a></li>
           <li><a href="snippets/outputs.json">Verified snippet outputs</a></li>
         </ul>
       </div>
     </div>
+    <nav class="footer-subsite jbkjr-only" aria-label="More from jbkjr.me" hidden>
+      <span class="footer-subsite-label">Part of</span>
+      <a href="https://jbkjr.me/">jbkjr.me</a>
+      <a href="https://jbkjr.me/posts/">Writing</a>
+      <a href="https://jbkjr.me/dhamma/glossary">Dhamma Glossary</a>
+      <a href="https://github.com/jbkjr">GitHub</a>
+    </nav>
     <div class="footer-bottom">
-      <span>Ker 1.2.0 · one Rust binary, zero external crates · MIT OR Apache-2.0</span>
+      <span>Ker 1.2.0 · one Rust binary, zero external crates · <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-MIT">MIT</a> OR <a href="https://github.com/jbkjr/ker/blob/main/LICENSE-APACHE">Apache-2.0</a></span>
+      <span class="style-switch" role="group" aria-label="Appearance">Appearance: <button type="button" class="style-switch-btn" data-style-btn="editorial" aria-pressed="true">Editorial</button><span aria-hidden="true">·</span><button type="button" class="style-switch-btn" data-style-btn="jbkjr" aria-pressed="false">jbkjr.me</button></span>
       <span class="footer-stamp">15/15 site programs re-verified by site/verify_site.py</span>
     </div>
   </div>

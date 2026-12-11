@@ -11,6 +11,8 @@
  *  6. Interactive Handler-Order Transaction Simulator (`[data-handler-demo]`)
  *  7. Interactive SVG Benchmark Chart Renderer (`[data-bench-charts]`, exact BENCHMARKS.md data)
  *  8. Copy-to-clipboard & mobile navigation drawer
+ *  9. Appearance (`editorial` | `jbkjr`, URL `?style=`, localStorage `ker-style`):
+ *     jbkjr.me subsite look (assets/theme-jbkjr.css), scroll aids, wayfinding
  */
 
 (function () {
@@ -18,6 +20,7 @@
 
   const STORAGE_LENS = "ker-site-lens";
   const STORAGE_THEME = "ker-site-theme";
+  const STORAGE_STYLE = "ker-style";
 
   function safeGet(key) {
     try {
@@ -2207,11 +2210,222 @@
   }
 
   // =========================================================================
+  // 9. Appearance: editorial (default) ⇄ jbkjr.me subsite style
+  // =========================================================================
+  //
+  // The page default is <html data-style>; the inline pre-paint script has
+  // already applied ?style= or the saved choice before this runs. Charts need
+  // no re-render on a switch: their bars fill with var(--accent), which the
+  // cascade recolors for both style and theme.
+
+  const SITE_PAGE_RE = /^(?:\.\/)?(?:index|fp|learn|benchmarks)\.html(?:[?#]|$)/;
+
+  const ICON_ARROW_UP =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>' +
+    "</svg>";
+
+  // assets/ker-mark.svg with the accent leg in jbkjr.me violet, for the tab icon.
+  const KER_MARK_JBKJR =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">' +
+    '<rect x="5" y="4" width="4.5" height="24" rx="1" fill="#111827"/>' +
+    '<path d="M10.5 16L21.5 4.5H27L16 16H10.5Z" fill="#111827"/>' +
+    '<path d="M14.2 17.5H19.6L27.2 27.5H21.7L14.2 17.5Z" fill="#9333ea"/>' +
+    '<circle cx="11.8" cy="16" r="1.6" fill="#9333ea"/>' +
+    "</svg>";
+
+  function normalizeStyle(raw) {
+    if (!raw) return null;
+    const v = String(raw).toLowerCase().trim();
+    if (v === "jbkjr" || v === "jbkjr.me") return "jbkjr";
+    if (v === "editorial") return "editorial";
+    return null;
+  }
+
+  function readUrlStyle() {
+    try {
+      return normalizeStyle(new URLSearchParams(window.location.search).get("style"));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function syncUrlStyle(style) {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("style") === style) return;
+      url.searchParams.set("style", style);
+      window.history.replaceState(null, "", url.toString());
+    } catch (_) {
+      // Ignore restricted file:// or sandboxed history contexts
+    }
+  }
+
+  // Sets ?style= on a relative page link, keeping its other params and fragment.
+  function withStyleParam(href, style) {
+    const hashAt = href.indexOf("#");
+    const hash = hashAt >= 0 ? href.slice(hashAt) : "";
+    const rest = hashAt >= 0 ? href.slice(0, hashAt) : href;
+    const queryAt = rest.indexOf("?");
+    const path = queryAt >= 0 ? rest.slice(0, queryAt) : rest;
+    const params = new URLSearchParams(queryAt >= 0 ? rest.slice(queryAt + 1) : "");
+    params.set("style", style);
+    return path + "?" + params.toString() + hash;
+  }
+
+  // Carries an explicit choice to the other pages even where file:// pages
+  // cannot share localStorage.
+  function decorateSiteLinks(style) {
+    document.querySelectorAll("a[href]").forEach((a) => {
+      const href = a.getAttribute("href");
+      if (href && SITE_PAGE_RE.test(href)) {
+        a.setAttribute("href", withStyleParam(href, style));
+      }
+    });
+  }
+
+  let faviconHref = null;
+
+  function syncFavicon(style) {
+    const link = document.querySelector('link[rel="icon"]');
+    if (!link) return;
+    if (faviconHref === null) faviconHref = link.getAttribute("href");
+    link.setAttribute(
+      "href",
+      style === "jbkjr" ? "data:image/svg+xml," + encodeURIComponent(KER_MARK_JBKJR) : faviconHref
+    );
+  }
+
+  // jbkjr.me ScrollAids: a 2px reading-progress bar and a back-to-top button.
+  // Active only on pages with more than one extra viewport to scroll; the
+  // button appears once the reader is past the first viewport.
+  function createScrollAids() {
+    const container = document.createElement("div");
+    container.className = "ker-scroll-aids";
+    container.hidden = true;
+    container.innerHTML =
+      '<div class="reading-progress" aria-hidden="true"><div class="reading-progress-bar"></div></div>' +
+      '<button type="button" class="back-to-top" aria-label="Scroll back to top" title="Back to top">' +
+      ICON_ARROW_UP +
+      "</button>";
+    document.body.appendChild(container);
+
+    const bar = container.querySelector(".reading-progress-bar");
+    const button = container.querySelector(".back-to-top");
+    let enabled = false;
+    let scrollable = 0;
+    let frame = 0;
+
+    function update() {
+      frame = 0;
+      if (!enabled) return;
+      const y = window.scrollY || window.pageYOffset || 0;
+      const progress = scrollable > 0 ? Math.min(1, Math.max(0, y / scrollable)) : 0;
+      bar.style.transform = "scaleX(" + progress.toFixed(4) + ")";
+      button.classList.toggle("is-visible", y > window.innerHeight);
+    }
+
+    function schedule() {
+      if (!enabled || frame) return;
+      frame = window.requestAnimationFrame(update);
+    }
+
+    function measure() {
+      if (!enabled) return;
+      scrollable = document.documentElement.scrollHeight - window.innerHeight;
+      container.classList.toggle("is-active", scrollable > window.innerHeight);
+      schedule();
+    }
+
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", measure, { passive: true });
+    // Lens switches and late font loads change the page height.
+    if (typeof window.ResizeObserver === "function") {
+      new window.ResizeObserver(measure).observe(document.body);
+    }
+
+    button.addEventListener("click", () => {
+      const reduce =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      // style.css forces scroll-behavior: auto under reduced motion, so "auto" jumps.
+      window.scrollTo({ top: 0, behavior: reduce ? "auto" : "smooth" });
+    });
+
+    return {
+      setEnabled(on) {
+        enabled = on;
+        container.hidden = !on;
+        if (on) {
+          measure();
+        } else {
+          button.classList.remove("is-visible");
+        }
+      },
+    };
+  }
+
+  let scrollAids = null;
+  let styleExplicit = false;
+
+  function applyStyle(style, explicit) {
+    const resolved = style === "jbkjr" ? "jbkjr" : "editorial";
+    document.documentElement.setAttribute("data-style", resolved);
+
+    // An explicit choice (?style=, a saved one, or a click) persists and
+    // travels with the page links; the page default leaves URLs untouched.
+    if (explicit) {
+      styleExplicit = true;
+      safeSet(STORAGE_STYLE, resolved);
+    }
+    if (styleExplicit) {
+      syncUrlStyle(resolved);
+      decorateSiteLinks(resolved);
+    }
+
+    document.querySelectorAll("[data-style-btn]").forEach((btn) => {
+      const active = normalizeStyle(btn.getAttribute("data-style-btn")) === resolved;
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+
+    document.querySelectorAll(".jbkjr-only").forEach((el) => {
+      el.hidden = resolved !== "jbkjr";
+    });
+
+    if (resolved === "jbkjr" && !scrollAids) {
+      scrollAids = createScrollAids();
+    }
+    if (scrollAids) {
+      scrollAids.setEnabled(resolved === "jbkjr");
+    }
+
+    syncFavicon(resolved);
+  }
+
+  function initStyle() {
+    const fromUrl = readUrlStyle();
+    const saved = normalizeStyle(safeGet(STORAGE_STYLE));
+    const initial =
+      fromUrl ||
+      saved ||
+      normalizeStyle(document.documentElement.getAttribute("data-style")) ||
+      "editorial";
+    applyStyle(initial, Boolean(fromUrl || saved));
+
+    document.querySelectorAll("[data-style-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyStyle(normalizeStyle(btn.getAttribute("data-style-btn")) || "editorial", true);
+      });
+    });
+  }
+
+  // =========================================================================
   // Boot
   // =========================================================================
 
   function boot() {
     initTheme();
+    initStyle();
     initLens();
     initHighlighting();
     initTabs();
@@ -2227,6 +2441,7 @@
       version: "1.2.0",
       setLens: (l) => applyLens(normalizeLens(l) || "simple", true, true),
       setTheme: (t) => applyTheme(t, true),
+      setStyle: (s) => applyStyle(normalizeStyle(s) || "editorial", true),
       highlightKer,
       renderBenchChart: renderBenchDataset,
       datasets: BENCH_DATASETS,
