@@ -1,5 +1,7 @@
 # Ker
 
+> **Status:** Early public release (`v1.2`), dual-licensed under **MIT OR Apache-2.0**, supporting **macOS and Linux** (Windows via WSL2). Website: **[jbkjr.me/ker](https://jbkjr.me/ker/)** · Looking to critique or break the language design? Start with **[CRITIQUE.md](CRITIQUE.md)**.
+
 Ker is a statically typed, capability-secure functional programming language built around one rule: nothing ambient. Every side effect, error, and contract a function relies on appears in its signature, while all data is immutable and updated in place by Perceus reference counting when uniquely owned. It ships as a single zero-dependency Rust binary with an instant-start reference evaluator and an ahead-of-time C11 native compiler (`clang`), combining Python-shaped everyday syntax with algebraic effects, totality checking, shape-typed tensors, and capability-pinned hardware acceleration (`std::device`).
 
 ```ker
@@ -55,9 +57,11 @@ Running this program prints `total: $13.50` identically on the evaluator and as 
 
 ## Quick start
 
-Requires stable Rust (zero external crates in `Cargo.toml`) and, for native builds, `clang`.
+Supported platforms: **macOS and Linux** (Windows via WSL2). Requires stable Rust (zero external crates in `Cargo.toml`), Python 3 (for the interactive course checker), and `clang` for native builds.
 
 ```sh
+git clone https://github.com/jbkjr/ker.git
+cd ker
 cargo build
 alias ker="$PWD/target/debug/ker"     # or `cargo build --release` and put target/release on PATH
 
@@ -138,6 +142,14 @@ New in v1.2:
 - **Editor extensions (`editors/`)** — [VS Code and Cursor](editors/vscode/README.md), [Zed](editors/zed/README.md), and the [tree-sitter grammar](editors/tree-sitter-ker/README.md), all running `ker lsp`.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Reproducible native, reuse, and worst-case aliased performance measurements.
 - **[SECURITY_THREAT_MODEL.md](SECURITY_THREAT_MODEL.md)** — Threat classes T1–T6 covering capability isolation, memory safety, arithmetic/codegen safety, toolchain hardening, confused deputies, and FFI buffer boundaries.
+- **[CRITIQUE.md](CRITIQUE.md)** — One-page design and soundness critique brief for functional-programming and compiler researchers.
+- **[Website (`site/`)](https://jbkjr.me/ker/)** — Interactive overview, FP & language-design deep dive, course landing page, and verified benchmark tables.
+
+## Provenance & License
+
+Ker v1.2 was designed and directed by John B. Koch Jr. (`jack@jbkjr.me`) using an intensive multi-agent AI engineering and adversarial cross-family verification workflow (evaluator-vs-native ASan/UBSan parity, differential fuzzing, and threat-model audits). Feedback, bug reports, and soundness counterexamples are welcome.
+
+Dual-licensed under **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)** at your option.
 
 ## Examples
 

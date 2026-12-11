@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      KER_MEM_LIMIT_MB: "1024"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libssl-dev pkg-config python3
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build compiler
+        run: cargo build --all-targets
+
+      - name: Verify zero external crates
+        run: |
+          python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          deps = data.get("dependencies", {})
+          assert not deps, f"Expected 0 dependencies in Cargo.toml, found: {deps}"
+          print("OK: 0 external crates in Cargo.toml")
+          '
+
+      - name: Run Rust and native integration suite
+        run: cargo test --no-fail-fast
+
+      - name: Verify README doctests
+        run: ./target/debug/ker doc --test README.md
+
+      - name: Verify 20-lesson course solutions and starters
+        run: python3 course/check.py --verify-solutions --ker target/debug/ker
+
+      - name: Verify website snippets, benchmarks, links, and charts
+        run: |
+          python3 site/verify_site.py --ker target/debug/ker
+          python3 site/verify_site.py --self-test

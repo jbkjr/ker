@@ -4,6 +4,11 @@ version = "1.2.0"
 edition = "2021"
 description = "Ker: a small, capability-secure, effect-typed functional language"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/jbkjr/ker"
+homepage = "https://jbkjr.me/ker/"
+readme = "README.md"
+keywords = ["language", "compiler", "algebraic-effects", "perceus", "capabilities"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
 
