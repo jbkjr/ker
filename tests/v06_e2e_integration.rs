@@ -231,6 +231,64 @@ fn native_collections_sort_and_search_agree_with_the_evaluator() {
 // ---------------------------------------------------------------------------
 // `use std::...` everywhere
 
+#[test]
+fn std_json_csv_and_bigint_boundaries_agree_across_backends() {
+    use ker::stdlib::{bigint::BigInt, json_codec};
+
+    let t = TempDir::new("stdlib-boundaries");
+    let program = r#"use std::json
+use std::csv
+use std::bigint
+
+fn main() ! Console {
+  for s in ["-9223372036854775808", "9223372036854775807", "-9223372036854775809", "9223372036854775808", "1.0", "1e0"] {
+    match json::parse(s) {
+      Err(e) => println(e.code),
+      Ok(j) => match json::as_int(j) {
+        Ok(i) => println(show(i)),
+        Err(e) => println(e.code),
+      },
+    }
+  }
+  match json::format_strict(json::to_json_schema(json::SInt)) {
+    Ok(s) => println(s),
+    Err(e) => println(e.code),
+  }
+  let dup = json::JObj([("x", json::JNull), ("x", json::JInt(1))])
+  match json::format_strict(json::JArr([dup])) {
+    Err(e) => println(e.code),
+    Ok(s) => println(s),
+  }
+  let row = ["a🙂b", "猫", ""]
+  let line = csv::format_record(row, "🙂")
+  let rows = csv::fold_records(str::chars(line), "🙂", [], fn(acc, r) { push(acc, r) })
+  println(show(rows == Ok([row])))
+  match csv::try_format_record(row, "||") {
+    Err(e) => println(show(str::starts_with(e.message, "E_CSV_DELIMITER"))),
+    Ok(s) => println(s),
+  }
+  var xs = []
+  for s in BIGINT_INPUT {
+    match bigint::parse(s) {
+      Some(x) => { xs = push(xs, x) }
+      None => panic("invalid fixture")
+    }
+  }
+  println(str::join(map(bigint::sort_numeric(xs), bigint::to_string), ","))
+}
+"#;
+    let numbers = ["1000000000", "-1", "999999999", "0", "-1000000000", "1", "-2", "1", "123456789012345678901234567890", "-123456789012345678901234567890"];
+    t.write("bounds.ker", &program.replace("BIGINT_INPUT", &format!("{numbers:?}")));
+    let out = parity(&t.0, "bounds.ker");
+    let mut xs = numbers.map(|n| BigInt::parse(n).unwrap());
+    xs.sort();
+    let sorted = xs.map(|n| n.to_string()).join(",");
+    let bounds = json_codec::to_json_schema(&json_codec::Schema::Int, &[]);
+    let schema = json_codec::format_strict(&bounds).unwrap();
+    let (lo, hi) = (i64::MIN, i64::MAX);
+    assert_eq!(out, format!("{lo}\n{hi}\nE_JSON_NUMBER\nE_JSON_NUMBER\nE_DECODE_TYPE\nE_DECODE_TYPE\n{schema}\nE_JSON_DUPLICATE_KEY\ntrue\ntrue\n{sorted}\n"));
+}
+
 const STD_MAIN: &str = r#"use std::bigint
 use std::regex::{compile, is_match}
 use std::time
