@@ -36,19 +36,26 @@ pub struct Inst {
     pub ty: Ty,
 }
 
-/// Check the instantiated builtin, including uses as a function value.
-/// Generic element types are checked again when lowering each specialization.
-pub(crate) fn tensor_dtype_error(b: &BuiltinFn, ty: &Ty, r: &Resolved, s: &Subst) -> Option<String> {
-    if b.module != Some("tensor") || !matches!(b.name, "exp" | "log" | "sqrt" | "tanh" | "softmax" | "layernorm") {
+/// The constrained type argument, including when the builtin is a value.
+fn float_element<'a>(b: &BuiltinFn, ty: &'a Ty) -> Option<&'a Ty> {
+    if b.module != Some("tensor") || !matches!(b.name, "exp" | "log" | "sqrt" | "tanh" | "row_max_detached" | "softmax" | "layernorm" | "mean_opt") {
         return None;
     }
     let Ty::Fn(params, _, _) = ty else { return None };
     let Ty::Con(TyCon::Tensor, args) = params.first()? else { return None };
-    let elem = args.first()?;
+    args.first()
+}
+
+fn float_error(b: &BuiltinFn, elem: &Ty, r: &Resolved, s: &Subst) -> Option<String> {
     if matches!(elem, Ty::Var(_) | Ty::Rigid(_) | Ty::Gen(_) | Ty::Error) || crate::tensor::lang::dtype_of_ty(elem).is_some_and(|d| d.is_float()) {
         return None;
     }
     Some(format!("`tensor::{}` needs a floating-point tensor (Float, F32, BF16 or F16), but its element type is `{}`.", b.name, TyPrinter::new(r, s).ty(elem)))
+}
+
+/// Lowering also checks the final specialization, e.g. after trait dispatch.
+pub(crate) fn tensor_dtype_error(b: &BuiltinFn, ty: &Ty, r: &Resolved, s: &Subst) -> Option<String> {
+    float_error(b, float_element(b, ty)?, r, s)
 }
 
 /// How a receiver dot-call `x.f(args)` was resolved (PLAN_V1 §2.1).
@@ -616,6 +623,11 @@ pub struct Infer<'r> {
     pub(super) self_cmps: Vec<(Ty, Span, SourceId, bool)>,
     /// Context can fix a tensor builtin's element type after its use.
     tensor_sites: Vec<(NodeId, Span, SourceId)>,
+    /// Slice output shapes can be fixed by a later use.
+    slice_sites: Vec<(&'r Expr, [&'r Expr; 3], SourceId)>,
+    /// Quantified variable -> fresh type at a reference to a generic fn.
+    /// Keep the use span for constraints that become concrete there.
+    generic_uses: Vec<(Ty, Ty, Span, SourceId)>,
     /// `ThreadSafe`/`OneShot` obligations on the definition's own flexible
     /// row: checked (and the row closed) when the definition is done.
     pub(super) deferred_rows: Vec<(Pred, Span, SourceId)>,
@@ -712,6 +724,8 @@ pub fn infer_program(r: &Resolved, div: &HashMap<DivKey, DivReason>) -> Typed {
         diverging: HashSet::new(),
         self_cmps: Vec::new(),
         tensor_sites: Vec::new(),
+        slice_sites: Vec::new(),
+        generic_uses: Vec::new(),
         deferred_rows: Vec::new(),
         oneshot_tails: Vec::new(),
         pending_preds: Vec::new(),
@@ -1593,6 +1607,42 @@ impl<'r> Infer<'r> {
     // -----------------------------------------------------------------------
     // Program completion
 
+    /// Follow only the quantified variable used as the element type.
+    /// A wrapper can pass it to another generic wrapper, in either
+    /// declaration order. Shared variables also cover aliases and
+    /// higher-order uses. Stop at concrete types or an unconstrained leaf.
+    fn tensor_dtype_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut work = Vec::new();
+        for &(id, span, source) in &self.tensor_sites {
+            let Some(Inst { target: Target::Value(ValueRef::Builtin(b)), ty }) = self.out.insts.get(&id) else { continue };
+            if let Some(elem) = float_element(&self.r.builtins[b.index()], ty) {
+                work.push((elem.clone(), *b, span, source));
+            }
+        }
+        let mut uses = HashMap::<&Ty, Vec<_>>::new();
+        if work.iter().any(|(t, ..)| matches!(t, Ty::Var(_) | Ty::Rigid(_))) {
+            for (var, arg, span, source) in &self.generic_uses {
+                uses.entry(var).or_default().push((arg, *span, *source));
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut errors = Vec::new();
+        while let Some((elem, b, span, source)) = work.pop() {
+            if matches!(elem, Ty::Var(_) | Ty::Rigid(_)) {
+                if seen.insert((elem.clone(), b)) {
+                    if let Some(sites) = uses.get(&elem) {
+                        for &(arg, span, source) in sites {
+                            work.push((self.s.zonk(arg), b, span, source));
+                        }
+                    }
+                }
+            } else if let Some(msg) = float_error(&self.r.builtins[b.index()], &elem, self.r, &self.s) {
+                errors.push(Diagnostic::error("E_TENSOR_DTYPE", source, span, msg));
+            }
+        }
+        errors
+    }
+
     fn finish_program(&mut self) {
         self.default_residual(&|_| false);
         // Zonk every recorded type (sizes memoized: no binding changes now).
@@ -1618,10 +1668,10 @@ impl<'r> Infer<'r> {
         for i in self.out.insts.values_mut() {
             i.ty = z(&i.ty);
         }
-        for &(id, span, source) in &self.tensor_sites {
-            let Some(Inst { target: Target::Value(ValueRef::Builtin(b)), ty }) = self.out.insts.get(&id) else { continue };
-            if let Some(msg) = tensor_dtype_error(&self.r.builtins[b.index()], ty, self.r, s) {
-                self.diags.push(Diagnostic::error("E_TENSOR_DTYPE", source, span, msg));
+        self.diags.extend(self.tensor_dtype_diagnostics());
+        for &(site, args, source) in &self.slice_sites {
+            if let Some(msg) = self.slice_error(site, args) {
+                self.diags.push(Diagnostic::error("E_TYPE_MISMATCH", source, site.span, msg));
             }
         }
         for t in self.out.def_types.values_mut() {

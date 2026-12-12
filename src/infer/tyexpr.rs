@@ -379,6 +379,10 @@ impl<'r> Infer<'r> {
 
 
     pub(super) fn instantiate(&mut self, sc: &Scheme, span: Span, origin: &str, open: bool) -> Ty {
+        self.instantiate_with_args(sc, span, origin, open).0
+    }
+
+    pub(super) fn instantiate_with_args(&mut self, sc: &Scheme, span: Span, origin: &str, open: bool) -> (Ty, Vec<Ty>) {
         let args: Vec<Ty> = sc.kinds.iter().map(|k| self.s.fresh(*k)).collect();
         for (tr, t) in &sc.bounds {
             self.wanted.push(Wanted { tr: *tr, ty: t.instantiate(&args), span, source: self.source, origin: Origin::Use(origin.to_string()) });
@@ -387,11 +391,7 @@ impl<'r> Infer<'r> {
             self.pending_preds.push((p.map(&mut |t| t.instantiate(&args)), span, self.source));
         }
         let ty = sc.ty.instantiate(&args);
-        if open {
-            self.open_row(ty)
-        } else {
-            ty
-        }
+        (if open { self.open_row(ty) } else { ty }, args)
     }
 
     /// Open-at-use: a function checked at a closed row `{L}` can be called

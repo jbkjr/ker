@@ -1576,6 +1576,7 @@ pub enum TRt {
     /// Consumes both operands (in place when one is unique and full-shape).
     Binary(u8),
     Compare(u8),
+    RowMaxDetached,
     Softmax,
     LayerNorm,
     MatMul,
@@ -1662,6 +1663,7 @@ pub fn tensor_spec(op: TRt) -> RtSpec {
         TRt::Unary(k) => sp(vec![to], to, &format!("kt_tg_unary($c, $0, {k})")),
         TRt::Binary(k) => sp(vec![to, to], to, &format!("kt_tg_binary($c, $0, $1, {k})")),
         TRt::Compare(k) => sp(vec![t, t], to, &format!("kt_tg_compare($c, $0, $1, {k})")),
+        TRt::RowMaxDetached => sp(vec![t], to, "kt_tg_row_max_detached($c, $0)"),
         TRt::Softmax => sp(vec![t, i], to, "kt_tg_softmax($c, $0, $1)"),
         TRt::LayerNorm => sp(vec![t, t, t, f], to, "kt_tg_layernorm($c, $0, $1, $2, $3)"),
         TRt::MatMul => sp(vec![t, t], to, "kt_tg_matmul($c, $0, $1)"),

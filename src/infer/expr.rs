@@ -63,7 +63,11 @@ impl<'r> Infer<'r> {
             ValueRef::Def(d) => {
                 if let Some(sc) = self.out.schemes.get(&d).cloned() {
                     let open = matches!(r.def(d).kind, DefKind::Fn | DefKind::ImplMethod);
-                    let t = self.instantiate(&sc, e.span, name, open);
+                    let (t, args) = self.instantiate_with_args(&sc, e.span, name, open);
+                    // Annotated schemes can be referenced before their bodies.
+                    if let Some(vars) = self.out.generic_vars.get(&d).or_else(|| self.pre_schemes.get(&d).map(|(_, vs)| vs)) {
+                        self.generic_uses.extend(vars.iter().cloned().zip(args).map(|(v, a)| (v, a, e.span, self.source)));
+                    }
                     self.certified_call(d, t)
                 } else if let Some(t) = self.mono.get(&d).cloned() {
                     t
@@ -888,12 +892,63 @@ impl<'r> Infer<'r> {
         None
     }
 
+    // Follow only immutable, simple names. A var may change even while
+    // evaluating the arguments of the call.
+    fn immutable_expr(&self, mut e: &'r Expr) -> &'r Expr {
+        loop {
+            match &e.kind {
+                ExprKind::Block(b) if b.stmts.is_empty() => match b.tail.as_deref() {
+                    Some(t) => e = t,
+                    None => return e,
+                },
+                _ => {
+                    let Some(Res::Local(LocalId(id))) = self.r.res.get(&e.id) else { return e };
+                    let Some(value) = self.let_values.get(id) else { return e };
+                    e = value;
+                }
+            }
+        }
+    }
+
+    pub(super) fn slice_error(&self, site: &Expr, [x, starts, lengths]: [&'r Expr; 3]) -> Option<String> {
+        use crate::tensor::lang::{shape_axes, slice_error, static_size};
+        let dims = |e: &Expr| {
+            let Ty::Con(TyCon::Tensor, args) = self.out.expr_types.get(&e.id)? else { return None };
+            let shape = args.get(1)?;
+            // A whole shape parameter may still become a tuple.
+            if !matches!(shape, Ty::Con(..) | Ty::Tuple(_)) {
+                return None;
+            }
+            Some(shape_axes(shape).iter().map(|axis| static_size(self.r, axis)).collect::<Vec<_>>())
+        };
+        let entries = |e: &'r Expr| {
+            let ExprKind::Array(items) = &self.immutable_expr(e).kind else { return None };
+            Some(items.iter().map(|item| match &self.immutable_expr(item).kind {
+                ExprKind::Int(n) => Some(*n),
+                ExprKind::Unary(UnOp::Neg, inner) => match self.immutable_expr(inner).kind {
+                    ExprKind::Int(n) => n.checked_neg(),
+                    _ => None,
+                },
+                _ => None,
+            }).collect::<Vec<_>>())
+        };
+        slice_error(dims(x).as_deref(), dims(site).as_deref(), entries(starts).as_deref(), entries(lengths).as_deref())
+    }
+
     fn call(&mut self, e: &'r Expr, callee: &'r Expr, args: &[&'r Expr], expected: Option<&Ty>) -> Ty {
         let r = self.r;
         let callee_v = match r.res.get(&callee.id) {
             Some(Res::Value(v)) => Some(*v),
             _ => None,
         };
+        if let &[x, starts, lengths] = args {
+            if let Some(Res::Value(ValueRef::Builtin(b))) = r.res.get(&self.immutable_expr(callee).id) {
+                let op = &r.builtins[b.index()];
+                if op.module == Some("tensor") && op.name == "slice" {
+                    self.slice_sites.push((e, [x, starts, lengths], self.source));
+                }
+            }
+        }
         // `fs::open_read_dir`, `device::*`, `tensor::sized` and kin.
         if let Some(t) = self.special_builtin_call(e, callee, callee_v, args, expected) {
             return t;
@@ -1540,6 +1595,7 @@ impl<'r> Infer<'r> {
             Ty::Var(v) => gens.iter().position(|g| g == v).map(|i| fresh[i].clone()),
             _ => None,
         });
+        self.generic_uses.extend(gens.into_iter().zip(fresh.iter().cloned()).map(|(v, a)| (Ty::Var(v), a, e.span, self.source)));
         self.out.local_insts.insert(e.id, fresh);
         inst
     }

@@ -45,12 +45,26 @@ pub enum DType {
     Bool,
 }
 
+// Large BF16 magnitudes move from [2^48, 2^128) to [2^-40, 2^40).
+// Even squared, with a full tensor's worth of terms, these fit in F32.
+// Small rows with tiny eps use the reciprocal scale.
+pub(super) const LN_BIG: f64 = (1u64 << 48) as f64;
+pub(super) const LN_SCALE: f64 = (1u128 << 88) as f64;
+
 impl DType {
     /// Every dtype, in total-order rank.
     pub const ALL: [DType; 7] = [DType::F64, DType::F32, DType::BF16, DType::F16, DType::I64, DType::I32, DType::Bool];
 
     pub fn is_float(self) -> bool {
         matches!(self, DType::F64 | DType::F32 | DType::BF16 | DType::F16)
+    }
+
+    /// Keep half-precision kernels portable to devices without f64.
+    pub(super) fn layernorm_compute(self) -> Self {
+        match self {
+            DType::F16 | DType::BF16 => DType::F32,
+            other => other,
+        }
     }
 
     pub fn is_int(self) -> bool {
@@ -1556,6 +1570,23 @@ impl TensorVal {
         self.transpose(&perm)
     }
 
+    /// Row maxima broadcast back to the input. Match StableHLO maximum:
+    /// NaN propagates, and +0 wins a tie with -0.
+    pub fn row_max_detached(&self) -> TResult<Self> {
+        let xs = self.floats("row_max_detached")?;
+        let [_, width] = self.shape[..] else {
+            return shape_err("row_max_detached needs a matrix".into());
+        };
+        let mut out = Vec::with_capacity(xs.len());
+        for row in xs.chunks(width.max(1)) {
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, |m, x| {
+                if x.is_nan() || x > m || (x == 0.0 && m == 0.0 && x.is_sign_positive()) { x } else { m }
+            });
+            out.extend(std::iter::repeat_n(m, width));
+        }
+        Self::from_f64_as(self.dtype, &self.shape, out)
+    }
+
     /// Numerically stable softmax along `axis`: `exp(x - max) / sum`, with the
     /// sum under the locked pairwise rule (`f64`, rounded once; see
     /// `Ring`), as every backend's StableHLO `reduce` computes it.
@@ -1577,6 +1608,51 @@ impl TensorVal {
     /// and optional `gamma`/`beta` of shape `[D]`.
     pub fn layernorm(&self, eps: f64, gamma: Option<&TensorVal>, beta: Option<&TensorVal>) -> TResult<Self> {
         self.floats("layernorm")?;
+        let compute = self.dtype.layernorm_compute();
+        if compute == self.dtype {
+            return self.layernorm_inner(&Self::scalar(compute, eps)?, gamma, beta);
+        }
+
+        let widen = |p: &TensorVal| {
+            self.same_dtype(p, "layernorm")?;
+            p.cast(compute)
+        };
+        let g = gamma.map(widen).transpose()?;
+        let b = beta.map(widen).transpose()?;
+        let mut x = self.cast(compute)?;
+        let eps = self.dtype.round(eps);
+        let ep = if self.dtype == DType::BF16 && !self.is_empty() && self.rank() > 0 {
+            // Match DiffGraph::bf16_layernorm, including the detached
+            // shift for large constant rows. Keep one epsilon per row.
+            let width = self.shape[self.rank() - 1];
+            let mut keep = self.shape.clone();
+            keep[self.rank() - 1] = 1;
+            let mut adjusted = Vec::with_capacity(self.numel() / width);
+            let Data::F(xs) = &mut x.data else { unreachable!() };
+            for row in xs.chunks_exact_mut(width) {
+                let peak = row.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                let constant = peak > LN_BIG && row.iter().all(|&v| v == row[0]);
+                let shift = if constant { row[0] } else { 0.0 };
+                let scale = if peak > LN_BIG && !constant {
+                    LN_SCALE
+                } else if peak < 1.0 / LN_BIG && eps.abs() < 1.0 / (LN_BIG * LN_BIG) {
+                    1.0 / LN_SCALE
+                } else {
+                    1.0
+                };
+                for v in row {
+                    *v = compute.round((*v - shift) / scale);
+                }
+                adjusted.push(eps / scale / scale);
+            }
+            Self::from_f64_as(compute, &keep, adjusted)?
+        } else {
+            Self::scalar(compute, eps)?
+        };
+        x.layernorm_inner(&ep, g.as_ref(), b.as_ref())?.cast(self.dtype)
+    }
+
+    fn layernorm_inner(&self, eps: &Self, gamma: Option<&Self>, beta: Option<&Self>) -> TResult<Self> {
         let r = self.rank();
         if r == 0 {
             return shape_err("layernorm needs rank >= 1".into());
@@ -1588,7 +1664,7 @@ impl TensorVal {
         let mu = self.sum_axes(&[r - 1], SumMode::Pairwise)?.reshape(&keep)?.div(&dn)?;
         let xc = self.sub(&mu)?;
         let var = xc.mul(&xc)?.sum_axes(&[r - 1], SumMode::Pairwise)?.reshape(&keep)?.div(&dn)?;
-        let den = var.add(&TensorVal::scalar(self.dtype, eps)?)?.sqrt()?;
+        let den = var.add(eps)?.sqrt()?;
         let mut y = xc.div(&den)?;
         for (p, what) in [(gamma, "gamma"), (beta, "beta")] {
             if let Some(p) = p {

@@ -134,3 +134,151 @@ fn main() ! Console {
         "{report}"
     );
 }
+
+#[test]
+fn half_layernorm_host_and_reference_match_the_rounded_derivative() {
+    // For [a,-a] and eps=64, y0=a/sqrt(a²+64), dy0/dx0=32/(a²+64)^(3/2).
+    parity(
+        r#"@kernel
+total fn norm(x: Tensor[F16, Fin[2]]) -> Tensor[F16, Fin[2]] {
+  let ep: Tensor[F16, Fin[1]] = tensor::cast_f16(tensor::full(64.0))
+  let gamma: Tensor[F16, Fin[2]] = tensor::ones()
+  tensor::layernorm(x, gamma, tensor::zeros(), ep[0])
+}
+total fn loss(x: Tensor[F16, Fin[2]]) -> F16 { norm(x)[0] }
+@kernel
+total fn grad(x: Tensor[F16, Fin[2]]) -> Tensor[F16, Fin[2]] { ad::grad(loss)(x) }
+fn reference(x: Tensor[F16, Fin[2]]) ! {DeviceOpen, Throw[DeviceError], Console} {
+  with cpu <- device::open("reference")
+  let f = device::compile(cpu, norm)
+  let g = device::compile(cpu, grad)
+  let dx = device::to_device(cpu, x)
+  println(show(device::to_host(cpu, f(dx))))
+  println(show(device::to_host(cpu, g(dx))))
+}
+fn main() ! {DeviceOpen, Console} {
+  let x: Tensor[F16, Fin[2]] = tensor::cast_f16(tensor::from_array([200.0, -200.0]))
+  let v: Tensor[F16, Fin[2]] = tensor::cast_f16(tensor::from_array([1.0, 0.0]))
+  println(show(norm(x)))
+  println(show(grad(x)))
+  println(show(ad::jvp(norm, x, v)))
+  handle { reference(x) } { throw(e) => println(show(e)), }
+}
+"#,
+        "tensor([0.99902344, -0.99902344])\ntensor([3.993511e-6, -3.993511e-6])\n(tensor([0.99902344, -0.99902344]), tensor([3.993511e-6, -3.993511e-6]))\ntensor([0.99902344, -0.99902344])\ntensor([3.993511e-6, -3.993511e-6])\n",
+    );
+}
+
+#[test]
+fn negative_zero_broadcast_gradient_survives_device_reduction() {
+    // Equality merges the two zeros. Rendering observes their sign.
+    parity(
+        r#"total fn loss(b: Tensor[Float, Fin[1]]) -> Float {
+  let w: Tensor[Float, (Fin[5], Fin[1])] = tensor::ones()
+  let bb: Tensor[Float, (Fin[5], Fin[1])] = tensor::broadcast(b)
+  tensor::reduce_sum(bb * bb)
+}
+@kernel
+total fn grad(b: Tensor[Float, Fin[1]]) -> Tensor[Float, Fin[1]] { ad::grad(loss)(b) }
+fn run_ref(x: Tensor[Float, Fin[1]]) ! {DeviceOpen, Throw[DeviceError],Console} {
+  with cpu <- device::open("reference")
+  let op = device::compile(cpu, grad)
+  let dx = device::to_device(cpu, x)
+  println(show(device::to_host(cpu, op(dx))))
+}
+fn main() ! {DeviceOpen,Console} {
+  let x: Tensor[Float, Fin[1]] = tensor::full(-0.0)
+  println(show(ad::value_and_grad(loss)(x)))
+  println(show(ad::jvp(loss, x, x)))
+  println(show(grad(x)))
+  handle { run_ref(x) } { throw(e) => println(show(e)), }
+}
+"#,
+        "(0.0, tensor([-0.0]))\n(0.0, 0.0)\ntensor([-0.0])\ntensor([-0.0])\n",
+    );
+}
+
+#[test]
+fn half_layernorm_matches_wide_jacobian_including_affine_terms() {
+    use ker::tensor::{ad, DiffGraph};
+    for (dt, a) in [(DType::F16, 200.0), (DType::BF16, 2.0_f64.powi(70))] {
+        let packed = |v: Vec<f64>| TensorVal::from_f64_as(dt, &[3], v).unwrap();
+        let args = [
+            packed(vec![a, -a, 0.0]),
+            packed(vec![1.5, -2.0, 0.5]),
+            packed(vec![0.25, 0.5, -0.25]),
+        ];
+        let v = [
+            packed(vec![1.0, 3.0, 2.5]),
+            packed(vec![0.25, -1.0, 1.0]),
+            packed(vec![-1.0, 2.0, 3.0]),
+        ];
+        let w = packed(vec![3.0, 1.0, -2.0]);
+        let [x, gamma, beta] = args.each_ref().map(|t| t.to_f64_vec());
+        let [dx, dg, db] = v.each_ref().map(|t| t.to_f64_vec());
+        let ct = w.to_f64_vec();
+        let den = (2.0 * a * a / 3.0 + 1.0).sqrt();
+        let h = |i: usize| x[i] / den;
+        // Form the full Jacobian explicitly, independently of the AD rules.
+        let jac = |i: usize, j: usize| {
+            let delta = if i == j { 1.0 } else { 0.0 };
+            gamma[i] / den * (delta - (1.0 + h(i) * h(j)) / 3.0)
+        };
+        let mut g = DiffGraph::new("ln");
+        let [xi, gi, bi] = ["x", "g", "b"].map(|name| g.input(name, dt, &[3]));
+        let y = g.layernorm(xi, gi, bi, 1.0).unwrap();
+        g.set_outputs(&[y]).unwrap();
+        let (p, t) = ad::jvp(&g, &args, &v).unwrap();
+        let (_, r) = ad::vjp(&g, &args, &[w]).unwrap();
+        let expected = packed((0..3).map(|i| gamma[i] * h(i) + beta[i]).collect());
+        assert_eq!(args[0].layernorm(1.0, Some(&args[1]), Some(&args[2])).unwrap(), expected);
+        assert_eq!(p[0], expected);
+        assert_eq!(t[0], packed((0..3).map(|i| {
+            (0..3).map(|j| jac(i, j) * dx[j]).sum::<f64>() + h(i) * dg[i] + db[i]
+        }).collect()));
+        assert_eq!(r[0], packed((0..3).map(|j| (0..3).map(|i| ct[i] * jac(i, j)).sum()).collect()));
+        assert_eq!(r[1], packed((0..3).map(|i| ct[i] * h(i)).collect()));
+        assert_eq!(r[2], packed(ct));
+    }
+}
+
+#[test]
+fn bf16_layernorm_scales_rows_independently_and_preserves_epsilon() {
+    // Squaring the first row overflows F32. Even summing the second
+    // overflows, but its first-output derivative is [2,-1,-1]/3.
+    let y = "tensor([[1.2265625, -1.2265625, 0.0], [0.0, 0.0, 0.0], [0.7734375, -0.7734375, 0.0]])";
+    let dx = "tensor([[2.0497762e-26, 2.0497762e-26, -4.0995524e-26], [0.66796875, -0.33398438, -0.33398438], [0.36132813, -0.103515625, -0.2578125]])";
+    parity(
+        r#"@kernel
+total fn ln(x: Tensor[BF16, (Fin[3], Fin[3])]) -> Tensor[BF16, (Fin[3], Fin[3])] {
+  let eps: Tensor[BF16, Fin[1]] = tensor::cast_bf16(tensor::full(1.0))
+  let g: Tensor[BF16, Fin[3]] = tensor::ones()
+  tensor::layernorm(x, g, tensor::zeros(), eps[0])
+}
+total fn loss(x: Tensor[BF16, (Fin[3], Fin[3])]) -> BF16 {
+  let y = ln(x)
+  let first: Tensor[BF16, (Fin[3], Fin[1])] = tensor::slice(y, [0, 0], [3, 1])
+  tensor::reduce_sum(first)
+}
+@kernel
+total fn grad(x: Tensor[BF16, (Fin[3], Fin[3])]) -> Tensor[BF16, (Fin[3], Fin[3])] { ad::grad(loss)(x) }
+fn run() ! {DeviceOpen, Console, Throw[DeviceError]} {
+  let x: Tensor[BF16, (Fin[3], Fin[3])] = tensor::cast_bf16(tensor::from_array([
+    1e25, -1e25, 0.0, 3e38, 3e38, 3e38, 1.0, -1.0, 0.0,
+  ]))
+  println(show(ln(x)))
+  println(show(grad(x)))
+  with cpu <- device::open("reference")
+  let f = device::compile(cpu, ln)
+  let g = device::compile(cpu, grad)
+  let dx = device::to_device(cpu, x)
+  println(show(device::to_host(cpu, f(dx))))
+  println(show(device::to_host(cpu, g(dx))))
+}
+fn main() ! {DeviceOpen, Console} {
+  handle { run() } { throw(e) => println(show(e)), }
+}
+"#,
+        &format!("{y}\n{dx}\n{y}\n{dx}\n"),
+    );
+}

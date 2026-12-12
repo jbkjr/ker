@@ -885,6 +885,25 @@ KtTensor *kt_tg_compare(KtCtx *c, KtTensor *a, KtTensor *b, int dir) {
 
 /* ---- softmax, layernorm ---------------------------------------------- */
 
+KtTensor *kt_tg_row_max_detached(KtCtx *c, KtTensor *t) {
+    D x;
+    d_load(c, t, &x);
+    if (x.isint || x.nd != 2) {
+        d_free(&x);
+        kt_trap(c, KT_ERR_INVALID, 0, "row_max_detached needs a floating-point matrix");
+    }
+    size_t width = (size_t)x.d[1];
+    for (size_t i = 0; i < x.n; i += width) {
+        double m = -INFINITY;
+        for (size_t j = 0; j < width; j++) {
+            double v = x.f[i + j];
+            if (isnan(v) || v > m || (v == 0.0 && m == 0.0 && !signbit(v))) m = v;
+        }
+        for (size_t j = 0; j < width; j++) x.f[i + j] = m;
+    }
+    return d_store(c, &x);
+}
+
 KtTensor *kt_tg_softmax(KtCtx *c, KtTensor *t, int64_t axis) {
     D x;
     d_load(c, t, &x);
@@ -931,23 +950,42 @@ KtTensor *kt_tg_layernorm(KtCtx *c, KtTensor *t, KtTensor *gt, KtTensor *bt, dou
     }
     size_t d = (size_t)x.d[x.nd - 1];
     size_t rows = d ? x.n / d : 0;
-    double dn = dt_round(x.dt, (double)d), ep = dt_round(x.dt, eps);
+    /* Match DType::layernorm_compute. Epsilon arrives in the input
+     * dtype, and d_store rounds the final affine result to that dtype. */
+    uint16_t compute = (x.dt == KT_DTYPE_F16 || x.dt == KT_DTYPE_BF16) ? KT_DTYPE_F32 : x.dt;
+    double dn = dt_round(compute, (double)d), ep = dt_round(x.dt, eps);
     double *xc = (double *)tg_alloc(c, d, sizeof(double));
     double *sq = (double *)tg_alloc(c, d, sizeof(double));
     for (size_t r = 0; r < rows; r++) {
         double *row = x.f + r * d;
-        /* FB-2: Pairwise f64 round-once sums matching engine.rs and khlo_eval.c. */
-        double mu = dt_round(x.dt, sum_seq(row, d, x.dt, 0) / dn);
-        for (size_t k = 0; k < d; k++) {
-            xc[k] = dt_round(x.dt, row[k] - mu);
-            sq[k] = dt_round(x.dt, xc[k] * xc[k]);
+        double row_eps = ep;
+        if (x.dt == KT_DTYPE_BF16) {
+            /* Match DiffGraph::bf16_layernorm. Scaling by a power of
+             * two avoids rounding ordinary values before centering. */
+            double peak = 0.0;
+            int same = 1;
+            for (size_t k = 0; k < d; k++) {
+                peak = fmax(peak, fabs(row[k]));
+                if (row[k] != row[0]) same = 0;
+            }
+            double shift = peak > 0x1p48 && same ? row[0] : 0.0;
+            double scale = peak > 0x1p48 && !same ? 0x1p88 :
+                (peak < 0x1p-48 && fabs(ep) < 0x1p-96 ? 0x1p-88 : 1.0);
+            for (size_t k = 0; k < d; k++) row[k] = dt_round(compute, (row[k] - shift) / scale);
+            row_eps = dt_round(compute, ep / scale / scale);
         }
-        double var = dt_round(x.dt, sum_seq(sq, d, x.dt, 0) / dn);
-        double den = dt_round(x.dt, sqrt(dt_round(x.dt, var + ep)));
+        /* FB-2: Pairwise f64 round-once sums matching engine.rs and khlo_eval.c. */
+        double mu = dt_round(compute, sum_seq(row, d, compute, 0) / dn);
         for (size_t k = 0; k < d; k++) {
-            double y = dt_round(x.dt, xc[k] / den);
-            y = dt_round(x.dt, y * g.f[k]);
-            row[k] = dt_round(x.dt, y + b.f[k]);
+            xc[k] = dt_round(compute, row[k] - mu);
+            sq[k] = dt_round(compute, xc[k] * xc[k]);
+        }
+        double var = dt_round(compute, sum_seq(sq, d, compute, 0) / dn);
+        double den = dt_round(compute, sqrt(dt_round(compute, var + row_eps)));
+        for (size_t k = 0; k < d; k++) {
+            double y = dt_round(compute, xc[k] / den);
+            y = dt_round(compute, y * g.f[k]);
+            row[k] = dt_round(compute, y + b.f[k]);
         }
     }
     free(xc);

@@ -235,6 +235,14 @@ impl Emitter {
         self.op(format!("stablehlo.reshape {} : ({}) -> {}", v, tensor_type(dt, from), tensor_type(dt, to)))
     }
 
+    // The host pairwise tree starts at its first element. Use -0 for
+    // nonempty float slices to preserve an all-negative-zero sum, and
+    // +0 for empty slices (the result is the initializer itself).
+    fn sum_init(&mut self, dt: DType, from: &[usize], axes: &[usize]) -> String {
+        let negative = dt.is_float() && axes.iter().all(|&a| from[a] != 0);
+        self.splat(dt, &[], if negative { -0.0 } else { 0.0 })
+    }
+
     /// `stablehlo.reduce` with an explicit `^bb0` region applying `kind`.
     fn reduce(&mut self, v: &str, dt: DType, from: &[usize], axes: &[usize], kind: &str, init: &str) -> String {
         let to: Vec<usize> = from.iter().enumerate().filter(|(i, _)| !axes.contains(i)).map(|(_, &d)| d).collect();
@@ -500,7 +508,7 @@ impl Emitter {
                 let from = &ish[0];
                 let off = from.len() - target.len();
                 let axes: Vec<usize> = (0..from.len()).filter(|&a| a < off || (target[a - off] == 1 && from[a] != 1)).collect();
-                let z = self.splat(dt, &[], 0.0);
+                let z = self.sum_init(dt, from, &axes);
                 let r = self.reduce(&ins[0], dt, from, &axes, "add", &z);
                 let mid: Vec<usize> = from.iter().enumerate().filter(|(i, _)| !axes.contains(i)).map(|(_, &d)| d).collect();
                 self.reshape(&r, dt, &mid, target)
@@ -517,8 +525,13 @@ impl Emitter {
             }
             DiffOp::SumStrict { .. } => return Err(StableHloError::StrictSumInKernel { graph: g.name.clone(), node: id }),
             DiffOp::ReduceSum { axes } => {
-                let z = self.splat(dt, &[], 0.0);
+                let z = self.sum_init(dt, &ish[0], axes);
                 self.reduce(&ins[0], dt, &ish[0], axes, "add", &z)
+            }
+            DiffOp::RowMaxDetached => {
+                let init = self.splat(dt, &[], f64::NEG_INFINITY);
+                let m = self.reduce(&ins[0], dt, &shape, &[1], "maximum", &init);
+                self.bcast_dims(&m, dt, &shape[..1], &[0], &shape)
             }
             DiffOp::Softmax { axis } => {
                 let s = &ish[0];
@@ -540,7 +553,7 @@ impl Emitter {
                 let keep: Vec<usize> = (0..last).collect();
                 let red: Vec<usize> = s[..last].to_vec();
                 let tr = tensor_type(dt, &red);
-                let z = self.splat(dt, &[], 0.0);
+                let z = self.sum_init(dt, s, &[last]);
                 let s1 = self.reduce(&ins[0], dt, s, &[last], "add", &z);
                 let dn = self.splat(dt, &red, s[last] as f64);
                 let mu = self.bin("divide", &s1, &dn, &tr);

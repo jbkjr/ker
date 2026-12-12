@@ -6653,6 +6653,7 @@ impl<'p> Lx<'p> {
                     O::Unary(u) => TRt::Unary(u as u8),
                     O::Binary(b) => TRt::Binary(b as u8),
                     O::Compare(c) => TRt::Compare(c as u8),
+                    O::RowMaxDetached => TRt::RowMaxDetached,
                     O::Softmax => TRt::Softmax,
                     O::MatMul => TRt::MatMul,
                     O::Bmm => TRt::Bmm,

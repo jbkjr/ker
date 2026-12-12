@@ -711,6 +711,7 @@ impl Emitter {
                     let d = self.ints(axes);
                     self.op(ty, TensorOp::SumAxes(false), vec![x(0, &at), d])
                 }
+                DiffOp::RowMaxDetached => self.op(ty, TensorOp::RowMaxDetached, vec![x(0, &at)]),
                 DiffOp::Softmax { axis } => self.op(ty, TensorOp::Softmax, vec![x(0, &at), Atom::Int(*axis as i64)]),
                 DiffOp::LayerNorm { eps } => self.op(ty, TensorOp::LayerNorm, vec![x(0, &at), x(1, &at), x(2, &at), Atom::Float(*eps)]),
                 DiffOp::DotGeneral(d) => {

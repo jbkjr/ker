@@ -1031,6 +1031,8 @@ pub enum TensorOp {
     Compare(crate::tensor::CmpDir),
     /// `(s: Float, t)`.
     Scale,
+    /// Each matrix row filled with its maximum. No gradient flows through it.
+    RowMaxDetached,
     /// `(t, axis)`: numerically stable softmax.
     Softmax,
     /// `(x, gamma, beta, eps: Float)`: over the last axis.
@@ -1068,7 +1070,7 @@ impl TensorOp {
     pub fn arity(self) -> usize {
         use TensorOp::*;
         match self {
-            ToArray | ToBytes | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | ToScalar | FromScalar(_) => 1,
+            ToArray | ToBytes | Shape | Numel | Cast(_) | Unary(_) | SumStrict | ReduceSum | MaxOpt | ArgmaxOpt | MeanOpt | RowMaxDetached | ToScalar | FromScalar(_) => 1,
             Get(r) => 1 + r as usize,
             FromArray(_) | FromBytes(_) | Full(_) | Dim | Reshape | Permute | BroadcastTo | UnbroadcastTo | Binary(_) | Compare(_) | Scale | Softmax | MatMul | Bmm | Dot | SumAxes(_) => 2,
             Concat | Slice | Pad | Gather | Select | Conv2d => 3,

@@ -81,9 +81,17 @@ a + b    // E_TYPE_MISMATCH: `Fin[3]` is not `Fin[4]`
 
 `tensor::reshape` (same number of elements), `tensor::broadcast` (NumPy's right-aligned rule), `tensor::transpose`, `tensor::permute(t, axes)` (arbitrary rank-N axis permutation), and `tensor::slice(t, starts, lens)` (rank-N strided sub-tensor) change a shape; `permute` and `slice` differentiate through `ad::grad` and lower to `@kernel` StableHLO. `tensor::concatenate` joins two tensors along the first axis.
 
+`ker check` rejects a statically impossible slice with `E_TYPE_MISMATCH`, even outside a `total fn`. Each axis needs a nonnegative start and length, their sum must fit the input, and the length must match the result dimension. Literal entries and simple immutable bindings can establish a contradiction even if other entries are dynamic. A zero-length slice at the end is valid. Unknown sizes are checked at specialization or runtime. A total function still needs a proof.
+
 ### 2.3 Operations
 
 The arithmetic operators work elementwise on tensors of the same shape and dtype, as do `tensor::neg`, `abs`, `exp`, `log`, `sqrt`, `tanh` and `relu`. `tensor::scale(k, t)` multiplies every element by a scalar. `tensor::lt` and `tensor::gt` compare elementwise into a `Bool` tensor, and `tensor::select(c, a, b)` takes `a` where `c` holds and `b` elsewhere. The side not selected never reaches the result, so `select` keeps a `NaN` or infinity out of the other branch. `tensor::softmax` and `tensor::layernorm(x, gamma, beta, eps)` work over the last axis. `tensor::gather(table, ids)` picks rows by index (an embedding lookup) and traps on an out-of-range id; `tensor::scatter_add` adds rows back.
+
+`tensor::exp`, `log`, `sqrt`, `tanh`, `softmax`, `layernorm`, `row_max_detached` and `mean_opt` require Float, F32, F16 or BF16 elements. A helper may leave that type generic. The checker follows the constraint through function values and wrappers and reports `E_TENSOR_DTYPE` at an incompatible use. Lowering checks the concrete implementation again. `mean_opt` uses the strict sum and returns `None` for an empty tensor.
+
+`tensor::row_max_detached(x)` fills each row of a floating-point matrix with its maximum. It preserves shape, including empty dimensions. NaN propagates and +0 wins a tie with −0. Its JVP and VJP are zero even at ties. Use it to shift logits before exponentiation.
+
+For F16 and BF16, layer normalization uses F32 internally, including centering, population variance, the affine transformation and the forward and reverse derivative calculations. Inputs and epsilon retain their declared precision. Results and each input gradient round back to that precision. Extreme BF16 rows use a power-of-two scale with correspondingly adjusted epsilon to keep the variance in range. Large constant rows shift to zero so epsilon survives. These kernels run on devices without f64. Intermediate arithmetic and final conversion can still overflow, and small gradients can round to zero. Float and F32 keep their existing arithmetic. Layer normalization follows IEEE arithmetic for nonfinite inputs and invalid denominators. For instance, a constant row with zero epsilon produces NaNs.
 
 ```ker
 fn main() ! Console {
@@ -131,6 +139,8 @@ fn main() ! Console {
 `reduce_sum(for i => e)` and `tensor::reduce_sum(t)` are the fast sums. They may reassociate the additions (pairwise on the CPU, a tree on an accelerator), so their low bits can differ from the strict sum. `tensor::sum_strict(t)` is the strict sum of a whole tensor.
 
 `a @ b` is `tensor::matmul(a, b)`. It binds like `*`. Matrix multiplication, `tensor::bmm`, `tensor::dot` and `tensor::conv2d` are fast contractions: they also may reassociate. On the CPU (the evaluator, the native backend and the `"reference"` device), float contractions, `reduce_sum`, the sums inside `softmax` and `layernorm`, and each destination of `scatter_add` accumulate in `f64` and round to the result dtype once.
+
+On these CPU paths, a nonempty fast sum of all `-0.0` values, including the reverse of a broadcast, preserves `-0.0`. An empty sum returns `+0.0`. Equality identifies the two zeros, while rendering and tensor bytes can distinguish them. This sign guarantee does not extend to third-party fast reductions.
 
 ```ker
 total fn dot(a: Tensor[Float, Fin[3]], b: Tensor[Float, Fin[3]]) -> Float {

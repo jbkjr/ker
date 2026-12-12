@@ -19,6 +19,17 @@ zero host capabilities and has no native dependencies.
   stage, stable mean cross entropy and decoupled AdamW. Kernels supply the
   static QKV slices and attention head layout for their shape.
 
+`cross_entropy_loss` expects nonempty rows of F32 logits, fixed one-hot
+labels and the reciprocal row count. It subtracts a detached row maximum
+and computes both log-sum-exp and the target term in those coordinates.
+The logit gradient is (softmax − target) times the reciprocal row count.
+Zero labels mask their logits before multiplication, even when a finite
+difference overflows to minus infinity. A masked minus infinity is allowed.
+A target at minus infinity with a finite row maximum gives infinite loss.
+NaN, positive infinity, or an all-minus-infinity row gives NaN. Losses
+outside F32 range can still overflow. Labels are data, and derivatives with
+respect to labels are outside this contract.
+
 ```sh
 ker fmt --check packages/ker-nn
 ker check --strict packages/ker-nn

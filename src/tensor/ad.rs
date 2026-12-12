@@ -108,6 +108,7 @@ pub enum DiffOp {
     SumStrict { axes: Vec<usize> },
     /// Explicitly reassociating parallel sum.
     ReduceSum { axes: Vec<usize> },
+    RowMaxDetached,
     Softmax { axis: usize },
     /// Inputs `x, gamma, beta`; normalizes the last axis.
     LayerNorm { eps: f64 },
@@ -170,6 +171,7 @@ impl DiffOp {
             DiffOp::Concatenate { .. } => "concatenate",
             DiffOp::SumStrict { .. } => "sum",
             DiffOp::ReduceSum { .. } => "reduce_sum",
+            DiffOp::RowMaxDetached => "row_max_detached",
             DiffOp::Softmax { .. } => "softmax",
             DiffOp::LayerNorm { .. } => "layernorm",
             DiffOp::DotGeneral(_) => "dot_general",
@@ -210,7 +212,7 @@ impl DiffOp {
     /// dtype filter).
     fn diff_positions(&self, n_inputs: usize) -> Vec<usize> {
         match self {
-            DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => vec![],
+            DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::RowMaxDetached | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => vec![],
             DiffOp::Select => vec![1, 2],
             DiffOp::Gather { .. } => vec![0],
             DiffOp::ScatterAdd { .. } => vec![1],
@@ -695,6 +697,14 @@ impl DiffGraph {
         self.div(s, dn)
     }
 
+    pub fn row_max_detached(&mut self, x: NodeId) -> AResult<NodeId> {
+        self.float(x, "row_max_detached")?;
+        if self.shape(x).len() != 2 {
+            return gerr("row_max_detached needs a matrix".into());
+        }
+        Ok(self.push(DiffOp::RowMaxDetached, vec![x], self.shape(x).to_vec(), self.dtype(x)))
+    }
+
     pub fn softmax(&mut self, x: NodeId, axis: usize) -> AResult<NodeId> {
         self.float(x, "softmax")?;
         if axis >= self.shape(x).len() {
@@ -715,7 +725,71 @@ impl DiffGraph {
             return gerr(format!("layernorm gamma/beta must have shape [{}]", d));
         }
         let dt = self.dtype(x);
+        // Put the casts in the graph so the primal, JVP and VJP (including
+        // affine terms and their reductions) all use the same wide math.
+        let compute = dt.layernorm_compute();
+        if compute != dt {
+            let x = self.cast(x, compute)?;
+            let gamma = self.cast(gamma, compute)?;
+            let beta = self.cast(beta, compute)?;
+            let eps = dt.round(eps);
+            let y = if dt == DType::BF16 && !sh.contains(&0) {
+                self.bf16_layernorm(x, gamma, beta, eps)?
+            } else {
+                self.push(DiffOp::LayerNorm { eps }, vec![x, gamma, beta], sh, compute)
+            };
+            return self.cast(y, dt);
+        }
         Ok(self.push(DiffOp::LayerNorm { eps }, vec![x, gamma, beta], sh, dt))
+    }
+
+    /// BF16 shares F32's exponent range. Rescale extreme rows before
+    /// squaring and adjust epsilon by the square of the same factor.
+    /// The shift and scale are detached: they only change coordinates.
+    fn bf16_layernorm(&mut self, x: NodeId, gamma: NodeId, beta: NodeId, eps: f64) -> AResult<NodeId> {
+        use super::engine::{LN_BIG, LN_SCALE};
+        let sh = self.shape(x).to_vec();
+        let last = sh.len() - 1;
+        let matrix = self.reshape(x, &[numel(&sh[..last])?, sh[last]])?;
+        let max = self.row_max_detached(matrix)?;
+        let neg = self.neg(matrix)?;
+        let neg_min = self.row_max_detached(neg)?;
+        let min = self.neg(neg_min)?;
+        let positive = self.gt(max, neg_min)?;
+        let peak = self.select(positive, max, neg_min)?;
+        let big = self.scalar(DType::F32, LN_BIG)?;
+        let large = self.gt(peak, big)?;
+        // Shift large constant rows to zero instead: scaling would lose
+        // epsilon, yet their derivative depends entirely on epsilon.
+        let same = self.eq(max, min)?;
+        let zero = self.scalar(DType::F32, 0.0)?;
+        let shift = self.select(same, max, zero)?;
+        let shift = self.select(large, shift, zero)?;
+        let shifted = self.sub(matrix, shift)?;
+        let one = self.scalar(DType::F32, 1.0)?;
+        let high = self.scalar(DType::F32, LN_SCALE)?;
+        let high = self.select(same, one, high)?;
+        let mut scale = self.select(large, high, one)?;
+        if eps.abs() < 1.0 / (LN_BIG * LN_BIG) {
+            let threshold = self.scalar(DType::F32, 1.0 / LN_BIG)?;
+            let small = self.lt(peak, threshold)?;
+            let low = self.scalar(DType::F32, 1.0 / LN_SCALE)?;
+            scale = self.select(small, low, scale)?;
+        }
+        let scaled = self.div(shifted, scale)?;
+        let mu = self.mean_keep(scaled, &[1])?;
+        let xc = self.sub(scaled, mu)?;
+        let sq = self.mul(xc, xc)?;
+        let var = self.mean_keep(sq, &[1])?;
+        let eps = self.scalar(DType::F32, eps)?;
+        let eps = self.div(eps, scale)?;
+        let eps = self.div(eps, scale)?;
+        let ve = self.add(var, eps)?;
+        let den = self.sqrt(ve)?;
+        let norm = self.div(xc, den)?;
+        let affine = self.mul(norm, gamma)?;
+        let y = self.add(affine, beta)?;
+        self.reshape(y, &sh)
     }
 
     // -- contractions -----------------------------------------------------
@@ -1095,6 +1169,7 @@ impl DiffGraph {
             }
             DiffOp::SumStrict { axes } => x(0)?.sum_axes(axes, SumMode::Strict)?,
             DiffOp::ReduceSum { axes } => x(0)?.sum_axes(axes, SumMode::Pairwise)?,
+            DiffOp::RowMaxDetached => x(0)?.row_max_detached()?,
             DiffOp::Softmax { axis } => x(0)?.softmax(*axis)?,
             DiffOp::LayerNorm { eps } => x(0)?.layernorm(*eps, Some(x(1)?), Some(x(2)?))?,
             DiffOp::DotGeneral(d) => x(0)?.dot_general(x(1)?, d)?,
@@ -1305,7 +1380,7 @@ fn jvp_rule(g: &DiffGraph, d: &mut DiffGraph, id: usize, map: &[Option<NodeId>],
     let dt = n.dtype;
     let out_shape = n.shape.clone();
     Ok(match &n.op {
-        DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => None,
+        DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::RowMaxDetached | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => None,
         DiffOp::Unary(u) => {
             let Some(tx) = t(0) else { return Ok(None) };
             let x = p(0)?;
@@ -1859,7 +1934,7 @@ fn vjp_rule(
     let dt = n.dtype;
     let mut out: Vec<(usize, NodeId)> = Vec::new();
     match &n.op {
-        DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => {}
+        DiffOp::Input { .. } | DiffOp::Const(_) | DiffOp::Compare(_) | DiffOp::RowMaxDetached | DiffOp::StopGradient | DiffOp::OuterEffect { .. } => {}
         DiffOp::Unary(u) => {
             if act(0) {
                 let x = p(0)?;
