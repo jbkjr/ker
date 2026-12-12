@@ -1,4 +1,4 @@
-//! Check-only regressions for pipe arguments, dictionary facts and trait defaults.
+//! Regressions for pipe arguments, dictionary facts and trait defaults.
 //! In particular, never execute the non-decreasing recursive examples.
 
 use ker::contracts::ContractStatus;
@@ -35,6 +35,59 @@ fn piped_membership_proves_only_the_guarded_index() {
     checks(src);
     checks(&src.replace("array::has(xs, _)", "xs.has(_)"));
     rejects(&src.replace("xs[i]", "xs[i + 1]"), "E_TOTAL_OBLIGATION");
+}
+
+#[test]
+fn piped_methods_evaluate_input_then_receiver_then_arguments_once() {
+    let c = checks(r#"
+total fn pick(xs: Array[Int], i: Int) -> Int {
+    if i |> xs.has(_) { i |> xs.index(_) } else { 0 }
+}
+struct Boxed { f: (Int) -> Int }
+trait Digits[a] { fn digits(x: a, y: Int, z: Int, w: Int) -> Int }
+impl Digits[Int] { fn digits(x, y, z, w) { 1000 * x + 100 * y + 10 * z + w } }
+fn mark(n: Int) -> Int ! Console { println(show(n)); n }
+fn main() ! Console {
+    let xs = [7]
+    println(show(pick(xs, 0)))
+    println(show(pick(xs, 1)))
+    println(show(3 |> xs.push(_)))
+    println(show(mark(1) |> mark(2).digits(mark(3), _, mark(4))))
+    println(show(mark(5) |> mark(6).digits(7, 8)))
+    let boxed = Boxed { f: fn(x: Int) { x + 1 } }
+    println(show(4 |> (boxed.f)(_)))
+}
+"#);
+    for verify in [false, true] {
+        let p = ker::lower::lower_program_with(&c, false, verify).unwrap();
+        let mut host = ker::eval::CaptureHost::default();
+        ker::eval::run_main_with(&p, &mut host).unwrap();
+        assert_eq!(host.stdout, "7\n0\n[7, 3]\n1\n2\n3\n4\n2314\n5\n6\n6578\n5\n");
+    }
+}
+
+#[test]
+fn implicit_method_pipe_also_proves_input_before_receiver() {
+    let src = "fn order() -> Int ensures result == 2 {
+    var x = 0
+    let _ = { x = 1; 0 } |> { x = 2; [7] }.has()
+    x
+}";
+    checks(src);
+    rejects(&src.replace("result == 2", "result == 1"), "E_CONTRACT_FAILS");
+}
+
+#[test]
+fn verify_proved_guards_piped_method_arguments() {
+    let mut c = checks("fn at(xs: Array[Int], i: Int) -> Int { i |> xs.index(_) }
+fn main() ! Console { println(show(at([7], 1))) }");
+    // A false proof must trigger the proved guard before the ordinary bounds trap.
+    for site in &mut c.obligations.sites {
+        site.proved = true;
+    }
+    let p = ker::lower::lower_program_with(&c, false, true).unwrap();
+    let err = ker::eval::run_main_with(&p, &mut ker::eval::CaptureHost::default()).expect_err("out of bounds");
+    assert_eq!(err.code, "E_PROVER_SOUNDNESS_BUG", "{err}");
 }
 
 #[test]

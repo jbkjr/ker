@@ -2301,12 +2301,10 @@ impl<'r> Prover<'r> {
         if let Some(dc) = self.typed.dot_calls.get(&e.id).copied() {
             let (c, args) = e.resolved_call_parts(self.r).unwrap();
             callee = c;
-            // Evaluate a placeholder's input once, before the receiver,
+            // Evaluate a pipe's input once, before the receiver,
             // and save its mutation mark for the actual argument slot.
             let piped = match &e.kind {
-                ExprKind::Binary(BinOp::Pipe, lhs, _) if self.r.pipe_placeholders.contains(&e.id) => {
-                    Some((lhs.id, env.mutations.len(), self.eval(lhs, env)))
-                }
+                ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, env.mutations.len(), self.eval(lhs, env))),
                 _ => None,
             };
             if let ExprKind::Field(base, _, _) = &callee.kind {

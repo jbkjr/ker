@@ -668,6 +668,35 @@ impl<'r> Lowerer<'r> {
     /// `x.f(args)`.
     pub(super) fn special_call(&mut self, cx: &mut FnCx, e: &'r Expr, b: &mut Binds) -> Option<Atom> {
         let r = self.r;
+        // A method is resolved on the whole call (or pipe), whereas
+        // `(x.f)(...)` reads a function field and stays indirect.
+        if let Some(dc) = self.t.dot_calls.get(&e.id).copied() {
+            let (callee, mut srcs) = e.resolved_call_parts(r)?;
+            let ExprKind::Field(base, ..) = &callee.kind else { return None };
+            // Evaluate the input once before the receiver, then reuse it
+            // in its parameter slot, as in the contract prover.
+            let piped = match &e.kind {
+                ExprKind::Binary(BinOp::Pipe, lhs, _) => Some((lhs.id, self.atom(cx, lhs, b))),
+                _ => None,
+            };
+            srcs.insert(0, base);
+            let mut atoms = Vec::with_capacity(srcs.len());
+            let mut tys = Vec::with_capacity(srcs.len());
+            for a in &srcs {
+                atoms.push(match &piped {
+                    Some((id, atom)) if *id == a.id => atom.clone(),
+                    _ => self.atom(cx, a, b),
+                });
+                tys.push(self.ety(cx, a));
+            }
+            self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
+            let ret = self.ety(cx, e);
+            let v = match dc {
+                crate::infer::DotCall::Fn(v) => v,
+                crate::infer::DotCall::Method(tr, i) => ValueRef::Method(tr, i),
+            };
+            return Some(self.call_value(cx, callee, v, atoms, tys, ret, e.span, b));
+        }
         if let ExprKind::Binary(BinOp::Pipe, lhs, rhs) = &e.kind {
             if !r.pipe_placeholders.contains(&e.id) {
                 return None;
@@ -711,24 +740,7 @@ impl<'r> Lowerer<'r> {
             let ret = self.ety(cx, e);
             return Some(self.bind_rhs(cx, IrRhs::Perform { effect, op: op.index as u32, args: atoms, effect_args, target: Some(h) }, ret, b));
         }
-        let dc = self.t.dot_calls.get(&e.id).copied()?;
-        let mut atoms = vec![self.atom(cx, base, b)];
-        let mut tys = vec![self.ety(cx, base)];
-        let mut srcs: Vec<&'r Expr> = vec![&**base];
-        for a in args {
-            atoms.push(self.atom(cx, a, b));
-            tys.push(self.ety(cx, a));
-            srcs.push(a);
-        }
-        // Neon H4: a dot-call's proved obligation (`a.dot(b)`,
-        // `xs.index(i)`) gets its `verify-proved` guard too.
-        self.verify_proved_call(cx, e, &srcs, &atoms, &tys, b);
-        let ret = self.ety(cx, e);
-        let v = match dc {
-            crate::infer::DotCall::Fn(v) => v,
-            crate::infer::DotCall::Method(tr, i) => ValueRef::Method(tr, i),
-        };
-        Some(self.call_value(cx, callee, v, atoms, tys, ret, e.span, b))
+        None
     }
 }
 
