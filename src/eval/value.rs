@@ -604,7 +604,7 @@ pub fn show(prog: &Program, v: &Value) -> String {
                 Value::Str(s) => quote_into(&mut out, s),
                 Value::Tuple(xs) => {
                     out.push('(');
-                    work.push(W::S(")"));
+                    work.push(W::S(crate::fmt::tuple_end(xs.len())));
                     items(&mut work, xs);
                 }
                 Value::Array(xs) => {
@@ -650,7 +650,7 @@ pub fn type_name(prog: &Program, t: &IrType) -> String {
         IrType::String => "String".into(),
         IrType::Unit => "Unit".into(),
         IrType::Array(t) => format!("Array[{}]", type_name(prog, t)),
-        IrType::Tuple(ts) => format!("({})", list(ts)),
+        IrType::Tuple(ts) => format!("({}{}", list(ts), crate::fmt::tuple_end(ts.len())),
         IrType::Record(fs) => format!("{{{}}}", fs.iter().map(|(n, t)| format!("{}: {}", n, type_name(prog, t))).collect::<Vec<_>>().join(", ")),
         IrType::Adt(i, args) => {
             let name = prog.types.get(i.index()).map(|t| t.name.clone()).unwrap_or_else(|| format!("T{}", i.0));

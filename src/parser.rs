@@ -1692,9 +1692,11 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.bump();
                 let mut items = Vec::new();
+                let mut trailing = false;
                 while !self.at(&Tok::RParen) {
                     items.push(self.ty()?);
-                    if !self.eat(&Tok::Comma) {
+                    trailing = self.eat(&Tok::Comma);
+                    if !trailing {
                         break;
                     }
                 }
@@ -1704,7 +1706,9 @@ impl<'a> Parser<'a> {
                     let row = if self.eat(&Tok::Bang) { Some(self.row()?) } else { None };
                     return Ok(TypeExpr::Fn { params: items, ret: Box::new(ret), row, span: Span::new(start, self.prev_end()), is_total: false });
                 }
-                if items.len() == 1 {
+                // Before an arrow these were parameters, so (T,) -> U
+                // stays unary. A singleton tuple parameter is ((T,)) -> U.
+                if items.len() == 1 && !trailing {
                     Ok(items.pop().unwrap())
                 } else {
                     Ok(TypeExpr::Tuple(items, Span::new(start, self.prev_end())))

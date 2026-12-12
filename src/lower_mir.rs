@@ -5193,7 +5193,7 @@ impl<'p> Lx<'p> {
                             let f = self.mk(xt, M::Field(av, i as u32), sp);
                             parts.push(self.show(&sc, f, x)?);
                         }
-                        parts.push(self.str_lit(")", sp));
+                        parts.push(self.str_lit(crate::fmt::tuple_end(ts.len()), sp));
                         self.cat_all(parts, sp)
                     }
                     IrType::Record(fs) => {

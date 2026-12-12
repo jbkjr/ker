@@ -1588,7 +1588,7 @@ impl fmt::Display for IrType {
             IrType::Tuple(ts) => {
                 write!(f, "(")?;
                 list(f, ts)?;
-                write!(f, ")")
+                f.write_str(crate::fmt::tuple_end(ts.len()))
             }
             IrType::Record(fs) => {
                 write!(f, "{{")?;
@@ -1660,7 +1660,7 @@ impl Program {
                 let name = self.types.get(ty.index()).and_then(|t| t.ctors.get(*tag as usize)).map(|c| c.name.clone()).unwrap_or_else(|| format!("{}/{}", ty.0, tag));
                 write!(out, "{}({})", name, atoms(args)).unwrap()
             }
-            IrRhs::Tuple(xs) => write!(out, "({})", atoms(xs)).unwrap(),
+            IrRhs::Tuple(xs) => write!(out, "({}{}", atoms(xs), crate::fmt::tuple_end(xs.len())).unwrap(),
             IrRhs::Record(fs) => write!(out, "{{{}}}", fs.iter().map(|(n, a)| format!("{} = {}", n, a)).collect::<Vec<_>>().join(", ")).unwrap(),
             IrRhs::RecordUpdate { base, fields } => write!(out, "{{{} | {}}}", base, fields.iter().map(|(n, a)| format!("{} = {}", n, a)).collect::<Vec<_>>().join(", ")).unwrap(),
             IrRhs::ArrayLit(xs) => write!(out, "[{}]", atoms(xs)).unwrap(),
