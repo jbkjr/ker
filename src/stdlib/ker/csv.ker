@@ -60,10 +60,23 @@ fn has_error(p: Parser) -> Bool {
   }
 }
 
-/// Feed one chunk; returns the parser and the records it completed.
+// Parser fields are public. Preserve the first error and check a delimiter
+// that may have changed since construction or the previous chunk.
+fn parser_error(p: Parser) -> Option[CsvError] {
+  match p.err {
+    Some(e) => Some(e),
+    None => match delimiter_error(p.delim) {
+      Some(e) => Some(CsvError { ..e, line: p.line, record: p.records + 1 }),
+      None => None,
+    },
+  }
+}
+
+/// Feed one chunk and return the parser and the records it completed.
 pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
   var q = p
   var done = []
+  q.err = parser_error(p)
   if has_error(q) { return (q, done) }
   let cs = str::chars(chunk)
   var i = 0
@@ -116,7 +129,7 @@ pub fn feed(p: Parser, chunk: String) -> (Parser, Array[Array[String]]) {
 
 /// End of input: the last record (if unterminated), or the error.
 pub fn finish(p: Parser) -> Result[Array[Array[String]], CsvError] {
-  match p.err {
+  match parser_error(p) {
     Some(e) => Err(e),
     None => {
       if p.state == st_quoted() {
@@ -325,6 +338,20 @@ test "csv invalid delimiters fail even without input" {
     let write = try_format_record(["a", "b"], d) == Err(e) and try_quote_field("a", d) == Err(e) and try_format_record([], d) == Err(e)
     assert write
   }
+}
+
+test "csv checks a changed delimiter before another chunk or finish" {
+  let (p, first) = feed(new_parser(","), "a,b\n")
+  assert first == [["a", "b"]]
+  var changed = p
+  changed.delim = "||"
+  let (q, recs) = feed(changed, "x||y\n")
+  assert recs == []
+  let rejected = match (finish(changed), finish(q)) {
+    (Err(e), Err(f)) => e == f and e.line == 2 and e.record == 2 and str::starts_with(e.message, "E_CSV_DELIMITER"),
+    _ => false,
+  }
+  assert rejected
 }
 
 test "csv Unicode scalar delimiter across chunks" {
