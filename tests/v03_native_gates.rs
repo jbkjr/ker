@@ -1063,6 +1063,35 @@ fn trmc_map_filter_append_reuse_unique_cells_in_constant_stack() {
     deep_everywhere(&big, &program_output(&out));
 }
 
+#[test]
+fn trmc_preserves_evaluation_order_at_a_trap() {
+    let t = Temp::new("trmc_order");
+    let src = r#"use std::list::{List, Cons, Nil}
+
+@tco
+fn build(n: Int) -> List[Int] ! Console {
+  println("enter {n}")
+  if n == 0 { Nil } else { Cons(int::quot(12, n - 2), build(n - 1)) }
+}
+
+fn main() ! Console { println(show(build(4))) }
+"#;
+    // The head traps with two cells already linked. No deeper call runs.
+    let (out, _, err) = same(&t.file("before.ker", src), 3);
+    assert_eq!(out, "enter 4\nenter 3\nenter 2\n");
+    assert!(err.contains("division by zero"), "{err}");
+
+    // Moving the division after the call disqualifies the rewrite. Even
+    // though its result is stored in the same field, the descent must finish.
+    let after = src.replace("@tco", "").replace(
+        "Cons(int::quot(12, n - 2), build(n - 1))",
+        "\n    let rest = build(n - 1)\n    Cons(int::quot(12, n - 2), rest)\n  ",
+    );
+    let (out, _, err) = same(&t.file("after.ker", &after), 3);
+    assert_eq!(out, "enter 4\nenter 3\nenter 2\nenter 1\nenter 0\n");
+    assert!(err.contains("division by zero"), "{err}");
+}
+
 const BORROW: &str = r#"use std::list::{List, Cons, Nil}
 
 type Tree = Leaf | Node(Tree, Int, Tree)

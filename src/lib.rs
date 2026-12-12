@@ -38,6 +38,7 @@ pub mod mir;
 pub mod mutate;
 pub mod native;
 pub mod native_rt;
+mod native_tail;
 pub mod os_fs;
 pub mod parser;
 pub mod perf;

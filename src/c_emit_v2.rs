@@ -1,13 +1,17 @@
 //! Ker v0.2b Verified LIR -> Strict C11 Emitter.
 //!
 //! Consumes ONLY verified, non-suspending LIR (enforced by calling
-//! `verify_lir_for_emission(lir)?` before any emission). Emits strict ISO C11
+//! `verify_lir_for_emission(lir)?` before any emission). The final native
+//! backedges and trampoline membership come from `native_tail::TailPlan`.
+//! Emits strict ISO C11
 //! compiling warning-free under:
 //!   `clang -std=c11 -O2 -Wall -Wextra -Werror -fstrict-aliasing -fsanitize=address,undefined`
 //!   `gcc -std=c11 -O2 -Wall -Wextra -Werror -Wmisleading-indentation -fstrict-aliasing`
 
 use crate::lir::*;
 use crate::mir::{Instance, Label, Literal, Sym};
+pub use crate::native_tail::tco_violations;
+use crate::native_tail::{Backedge, TailPlan};
 use crate::verify_lir::verify_lir_for_emission;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -315,7 +319,8 @@ fn emit_c11_core(
         return Err(errors);
     }
 
-    let mut emitter = Emitter::new(lir, extern_cnames, export_names, mode);
+    let plan = TailPlan::build(lir)?;
+    let mut emitter = Emitter::new(&plan, extern_cnames, export_names, mode);
     emitter.config = config;
     emitter.resolve_linkage();
     emitter.emit_unit()?;
@@ -1493,10 +1498,7 @@ struct Emitter<'a> {
     /// v0.3: some handler claims yields (`Term::ClaimYield`), so functions
     /// that may see one pass save continuation frames.
     yield_program: bool,
-    /// v0.3 rc3: the functions a yield may be raised in or pass out of
-    /// (`crate::tco::yielding_funcs`); only those (and claiming handlers)
-    /// keep continuation frames.
-    yielding: BTreeSet<Sym>,
+    plan: &'a TailPlan<'a>,
     /// Closure signatures continuations are called through (`KT_D_CONT`).
     cont_sigs: BTreeSet<Sig>,
     /// The frame sites of the function being emitted, with its index.
@@ -1505,15 +1507,7 @@ struct Emitter<'a> {
     cur_block: usize,
     /// The function being emitted saves continuation frames.
     frame_active: bool,
-    /// v0.3: the tail-recursion-modulo-cons sites of the function being
-    /// emitted, by block (see `crate::tco::trmc_sites`).
-    trmc_cur: BTreeMap<usize, crate::tco::TrmcSite>,
-    /// v0.3 indirect tail calls: functions emitted as a `_tb` body that
-    /// returns tail calls as requests to the driver under their own name.
-    tail_bounce: BTreeSet<Sym>,
-    /// Closure signatures a tail request may dispatch through.
-    tail_clo_sigs: BTreeSet<Sig>,
-    /// Whether the function being emitted is in `tail_bounce`.
+    /// Whether this body returns tail requests.
     tb_cur: bool,
     /// v0.4: functions defined here with external linkage: `(C name, prototype)`.
     link_provided: BTreeMap<Sym, (String, String)>,
@@ -1539,11 +1533,12 @@ fn collect_handler_caps(lir: &Lir) -> BTreeMap<HandlerId, Vec<Rep>> {
 
 impl<'a> Emitter<'a> {
     fn new(
-        lir: &'a Lir,
+        plan: &'a TailPlan<'a>,
         extern_names: BTreeMap<Sym, String>,
         exports: Vec<(Sym, String)>,
         mode: EmitMode,
     ) -> Self {
+        let lir = plan.lir();
         let mut fn_names = BTreeMap::new();
         for (idx, sym) in lir.funcs.keys().enumerate() {
             let short = sym
@@ -1663,8 +1658,6 @@ impl<'a> Emitter<'a> {
 
         let (sig_order, cyclic_sigs) = compute_sig_order(lir);
         let pod_order = compute_pod_order(lir);
-        let yielding = crate::tco::yielding_funcs(&lir.funcs, &lir.layouts, &lir.handlers);
-        let (tail_bounce, tail_clo_sigs) = compute_tail_bounce(lir, &yielding);
 
         Self {
             lir,
@@ -1689,14 +1682,11 @@ impl<'a> Emitter<'a> {
             run: 0,
             handler_caps: collect_handler_caps(lir),
             yield_program,
-            yielding,
+            plan,
             cont_sigs,
             frames: None,
             cur_block: 0,
             frame_active: false,
-            trmc_cur: BTreeMap::new(),
-            tail_bounce,
-            tail_clo_sigs,
             tb_cur: false,
             link_provided: BTreeMap::new(),
             link_imported: BTreeMap::new(),
@@ -1716,10 +1706,9 @@ impl<'a> Emitter<'a> {
     /// Whether this unit would emit `sym` as one plain C function under its
     /// own name (no frames, tail-request or TRMC variant, not inlined).
     fn plain_shape(&self, sym: &Sym) -> bool {
-        let fun = &self.lir.funcs[sym];
-        !self.tail_bounce.contains(sym)
-            && !(self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym))
-            && crate::tco::emitter_loop_sites(fun, sym, &self.lir.sigs, &self.lir.layouts).iter().all(|s| s.cons.is_none())
+        !self.plan.bounce().contains(sym)
+            && !self.plan.framed(sym)
+            && !self.plan.has_hole(sym)
             && !inline_clause(self.lir, sym)
     }
 
@@ -3499,7 +3488,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             };
             let _ = writeln!(self.out, "{linkage}{ret} {cname}({params});");
         }
-        if !self.tail_bounce.is_empty() {
+        if !self.plan.bounce().is_empty() {
             // v0.3 tail requests: a `_tb` body returns a tail call as a
             // request (the step to run, its arguments, and a closure to
             // drop after it) to the driver loop under the function's name.
@@ -3507,18 +3496,18 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             // or a plain struct (Pod) by value too, and the request has a
             // word for every argument of the widest step (rc2 Fable H5).
             let mut reps: Vec<Rep> = Vec::new();
-            for sym in &self.tail_bounce {
+            for sym in self.plan.bounce() {
                 let fun = &self.lir.funcs[sym];
                 reps.extend(self.lir.sigs[fun.sig.index()].params.iter().map(|p| p.rep));
             }
-            for cs in &self.tail_clo_sigs {
+            for cs in self.plan.closures() {
                 reps.extend(self.lir.sigs[cs.index()].params.iter().map(|p| p.rep));
             }
             let width = self
-                .tail_bounce
+                .plan.bounce()
                 .iter()
                 .map(|s| self.lir.sigs[self.lir.funcs[s].sig.index()].params.len())
-                .chain(self.tail_clo_sigs.iter().map(|cs| self.lir.sigs[cs.index()].params.len()))
+                .chain(self.plan.closures().iter().map(|cs| self.lir.sigs[cs.index()].params.len()))
                 .max()
                 .unwrap_or(0)
                 .max(1);
@@ -3539,9 +3528,9 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                  typedef void (*KtTailStep)(KtCtx *, KtTailReq *, KtTailReq *, void *);\n\
                  struct KtTailReq {{ KtTailStep step; KtHeader *env; int drop_env; KtTailWord a[{width}]; }};\n",
             );
-            for sym in self.tail_bounce.clone() {
-                let fun = &self.lir.funcs[&sym];
-                let (fn_idx, cname) = self.fn_names[&sym].clone();
+            for sym in self.plan.bounce() {
+                let fun = &self.lir.funcs[sym];
+                let (fn_idx, cname) = self.fn_names[sym].clone();
                 let sig = &self.lir.sigs[fun.sig.index()];
                 let ret = self.c_type(sig.result.rep);
                 let mut params = String::from("KtCtx *kt_ctx");
@@ -3554,7 +3543,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                      KT_MAYBE_UNUSED static void kt_tstep_{fn_idx}(KtCtx *kt_ctx, KtTailReq *kt_cur, KtTailReq *kt_next, void *kt_out);"
                 );
             }
-            for cs in self.tail_clo_sigs.clone() {
+            for &cs in self.plan.closures() {
                 let _ = writeln!(
                     self.out,
                     "KT_MAYBE_UNUSED static void kt_tstepclo_{}(KtCtx *kt_ctx, KtTailReq *kt_cur, KtTailReq *kt_next, void *kt_out);",
@@ -3593,12 +3582,12 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
     /// request dispatches through (the trampolined thunk bound to the env's
     /// descriptor, or the ordinary dispatcher).
     fn emit_tail_steps(&mut self) {
-        if self.tail_bounce.is_empty() {
+        if self.plan.bounce().is_empty() {
             return;
         }
-        for sym in self.tail_bounce.clone() {
-            let fun = &self.lir.funcs[&sym];
-            let (fn_idx, cname) = self.fn_names[&sym].clone();
+        for sym in self.plan.bounce() {
+            let fun = &self.lir.funcs[sym];
+            let (fn_idx, cname) = self.fn_names[sym].clone();
             let sig = self.lir.sigs[fun.sig.index()].clone();
             let ret = self.c_type(sig.result.rep);
             let mut args = String::from("kt_ctx");
@@ -3613,7 +3602,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                  }}"
             );
         }
-        for cs in self.tail_clo_sigs.clone() {
+        for &cs in self.plan.closures() {
             let sig = self.lir.sigs[cs.index()].clone();
             let ret = self.c_type(sig.result.rep);
             let mut args = String::new();
@@ -3630,7 +3619,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             );
             let bindings = self.closure_envs.get(&cs).cloned().unwrap_or_default();
             for (env, code) in &bindings {
-                if self.tail_bounce.contains(code) {
+                if self.plan.bounce().contains(code) {
                     let cname = &self.fn_names[code].1;
                     let _ = writeln!(
                         self.out,
@@ -4166,9 +4155,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         let fun = &self.lir.funcs[sym];
         let sig = &self.lir.sigs[fun.sig.index()];
         let (fn_idx, cname) = self.fn_names[sym].clone();
-        if self.tail_bounce.contains(sym)
-            || (self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym))
-        {
+        if self.plan.bounce().contains(sym) || self.plan.framed(sym) {
             return Err(vec![format!("native list::sort `{cname}` cannot bounce or yield")]);
         }
         let has_ev = sig.params.first() == Some(&Val::copy(Rep::Evidence));
@@ -4234,7 +4221,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 .funcs
                 .get(&cmp_sym)
                 .ok_or_else(|| vec![format!("native list::sort `{cname}` missing comparator")])?;
-            if self.yield_program && needs_frames(self.lir, cmp_fun, &self.yielding, &cmp_sym) {
+            if self.plan.framed(&cmp_sym) {
                 return Err(vec![format!("native list::sort `{cname}` comparator may yield")]);
             }
             let cmp_sig = &self.lir.sigs[cmp_fun.sig.index()];
@@ -4440,24 +4427,14 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 _ => None,
             })
             .collect();
-        let frames = if self.yield_program && needs_frames(self.lir, fun, &self.yielding, sym) {
+        let frames = if self.plan.framed(sym) {
             Some(analyze_frames(self.lir, fun, &own_prompts)?)
         } else {
             None
         };
-        // v0.3 tail recursion modulo cons: the body runs as a loop that
-        // writes each recursive result through `*kt_holep`; a wrapper under
-        // the function's own name owns the result under construction.
-        // A trampoline step gives its loop sites up (`compute_tail_bounce`).
-        let trmc_sites = if frames.is_none() && !self.tail_bounce.contains(sym) {
-            crate::tco::emitter_loop_sites(fun, sym, &self.lir.sigs, &self.lir.layouts)
-        } else {
-            vec![]
-        };
-        let trmc = trmc_sites.iter().any(|s| s.cons.is_some());
-        let looping = !trmc_sites.is_empty();
-        self.trmc_cur = trmc_sites.into_iter().map(|s| (s.block.index(), s)).collect();
-        let tb = self.tail_bounce.contains(sym);
+        let loops = self.plan.loops(sym);
+        let trmc = self.plan.has_hole(sym);
+        let tb = self.plan.bounce().contains(sym);
         self.tb_cur = tb;
         let impl_name = if frames.is_some() {
             format!("{cname}_impl")
@@ -4639,7 +4616,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             &arm_site_map,
             &fin_prompts,
             &block_prompts[fun.entry.index()],
-            looping,
+            loops.is_some(),
+            loops.and_then(|sites| sites.get(&fun.entry.index())),
         )?;
 
         // Emit all remaining blocks with labels.
@@ -4655,6 +4633,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 &fin_prompts,
                 &block_prompts[bi],
                 true,
+                loops.and_then(|sites| sites.get(&bi)),
             )?;
         }
 
@@ -4728,7 +4707,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
             );
         }
         if trmc {
-            self.trmc_cur.clear();
             // The result under construction: `kt_root`, with `*kt_hole` the
             // one field still waiting for a value (always NULL meanwhile, so
             // an abort or trap drops a well-formed prefix).
@@ -4752,45 +4730,6 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 args = args.join(", "),
             );
         }
-        Ok(())
-    }
-
-    /// v0.3 TRMC: a recursive call wrapped in a constructor. The cell is
-    /// built now with the call's field NULL, linked where the previous
-    /// result goes, and the call becomes a jump back to the entry.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_trmc_block(
-        &mut self,
-        fun: &Fun,
-        fn_idx: usize,
-        bi: usize,
-        site: &crate::tco::TrmcSite,
-        arm_site_map: &BTreeMap<(usize, usize), usize>,
-        fin_prompts: &BTreeSet<V>,
-        active_prompts: &mut Vec<(V, HandlerId)>,
-    ) -> Result<(), Vec<String>> {
-        let block = &fun.blocks[bi];
-        let upto = site.inst.unwrap_or(block.insts.len());
-        for (ii, (outs, op, span)) in block.insts[..upto].iter().enumerate() {
-            self.emit_op(fun, fn_idx, bi, ii, outs, op, span.0, arm_site_map, fin_prompts, active_prompts)?;
-            self.statement_boundary();
-        }
-        for (outs, op, span) in &site.hoist {
-            self.emit_op(fun, fn_idx, bi, upto, outs, op, span.0, arm_site_map, fin_prompts, active_prompts)?;
-        }
-        if let Some(cons) = &site.cons {
-            let _ = writeln!(self.out, "    kt_v_{} = NULL;", cons.result.0);
-            let (outs, op, span) = &cons.alloc;
-            self.emit_op(fun, fn_idx, bi, upto, outs, op, span.0, arm_site_map, fin_prompts, active_prompts)?;
-            let _ = writeln!(
-                self.out,
-                "    **kt_holep = kt_v_{c};\n    *kt_holep = &((KtHeap_{l} *)kt_v_{c})->f{s};",
-                c = cons.cell.0,
-                l = cons.layout.0,
-                s = cons.slot
-            );
-        }
-        self.emit_edge(fun, &(fun.entry, site.args.clone()), &[], "    ");
         Ok(())
     }
 
@@ -4880,6 +4819,7 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         fin_prompts: &BTreeSet<V>,
         entry_prompts: &[(V, HandlerId)],
         emit_label: bool,
+        step: Option<&Backedge>,
     ) -> Result<(), Vec<String>> {
         let block = &fun.blocks[bi];
         if emit_label {
@@ -4887,12 +4827,8 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
         }
         self.run = 0;
         let mut active_prompts = entry_prompts.to_vec();
-        if let Some(site) = self.trmc_cur.get(&bi).cloned() {
-            if entry_prompts.is_empty() {
-                return self.emit_trmc_block(fun, fn_idx, bi, &site, arm_site_map, fin_prompts, &mut active_prompts);
-            }
-        }
-        for (ii, (outs, op, span)) in block.insts.iter().enumerate() {
+        let upto = step.map_or(block.insts.len(), |s| s.prefix);
+        for (ii, (outs, op, span)) in block.insts[..upto].iter().enumerate() {
             self.emit_op(
                 fun,
                 fn_idx,
@@ -4906,6 +4842,30 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 &mut active_prompts,
             )?;
             self.statement_boundary();
+        }
+        if let Some(step) = step {
+            // The checked suffix reaches a balanced exit without prompt
+            // operations, so the stack must be empty at the cut itself.
+            if !active_prompts.is_empty() {
+                return Err(vec![format!("active prompt at native backedge in block {bi}")]);
+            }
+            for (outs, op, span) in &step.cleanup {
+                self.emit_op(fun, fn_idx, bi, upto, outs, op, span.0, arm_site_map, fin_prompts, &mut active_prompts)?;
+            }
+            if let Some(cons) = &step.hole {
+                let _ = writeln!(self.out, "    kt_v_{} = NULL;", cons.result.0);
+                let (outs, op, span) = &cons.alloc;
+                self.emit_op(fun, fn_idx, bi, upto, outs, op, span.0, arm_site_map, fin_prompts, &mut active_prompts)?;
+                let _ = writeln!(
+                    self.out,
+                    "    **kt_holep = kt_v_{c};\n    *kt_holep = &((KtHeap_{l} *)kt_v_{c})->f{s};",
+                    c = cons.cell.0,
+                    l = cons.layout.0,
+                    s = cons.slot
+                );
+            }
+            self.emit_edge(fun, &step.jump, &[], "    ");
+            return Ok(());
         }
         self.cur_block = bi;
         self.emit_term(fun, &block.end.0, block.end.1 .0, &active_prompts, fin_prompts)?;
@@ -6405,10 +6365,10 @@ KT_MAYBE_UNUSED static uint32_t kt_char_from_i64(KtCtx *kt_ctx, int64_t kt_x) {
                 // trampoline (a member, or any closure of a dispatchable
                 // signature) is returned to the driver as a request.
                 let step = match target {
-                    Target::Direct(g) if self.tb_cur && self.tail_bounce.contains(g) => {
+                    Target::Direct(g) if self.tb_cur && self.plan.bounce().contains(g) => {
                         Some((format!("kt_tstep_{}", self.fn_names[g].0), "NULL".to_string(), false))
                     }
-                    Target::Closure(cv, cs) if self.tb_cur && self.tail_clo_sigs.contains(cs) => Some((
+                    Target::Closure(cv, cs) if self.tb_cur && self.plan.closures().contains(cs) => Some((
                         format!("kt_tstepclo_{}", cs.0),
                         format!("kt_v_{}", cv.0),
                         fun.vals[cv.index()].mode == Mode::Owned,
@@ -8416,242 +8376,6 @@ fn perform_ic(fun: &Fun, bi: usize, frames: bool) -> bool {
     !frames
         && matches!(&fun.blocks[bi].end.0, Term::Perform { evidence, .. }
             if fun.blocks[fun.entry.index()].params.contains(evidence))
-}
-
-/// v0.3 indirect tail calls. A function joins the trampoline set when it
-/// makes a tail call through a closure, or a direct tail call into a member;
-/// each such call then returns a request to the driver loop instead of
-/// growing the C stack. Frame (yield) functions, TRMC functions and those
-/// whose parameters don't fit a request word stay plain.
-/// rc2 (Fable H5): the single check behind `@tco`, on the LIR the emitter
-/// compiles. Every call an `@tco` function makes to a function of its own
-/// recursive cycle must have become a loop: a jump (`form_tail_loops`), a
-/// tail-recursion-modulo-cons or unique-parameter self loop
-/// (`emitter_loop_sites`), or a tail request of the trampoline
-/// (`compute_tail_bounce`). rc4 (Fable H2): so must every such call made by
-/// the other members of that cycle. Returns each violating `@tco` function,
-/// the cycle member whose call is not a loop (when it is not the function
-/// itself), and a reason.
-pub fn tco_violations(lir: &Lir) -> Vec<(Sym, Option<Sym>, String)> {
-    if lir.tco.is_empty() {
-        return Vec::new();
-    }
-    let yielding = crate::tco::yielding_funcs(&lir.funcs, &lir.layouts, &lir.handlers);
-    let (bounce, _) = compute_tail_bounce(lir, &yielding);
-    let callees = |fun: &Fun| -> BTreeSet<Sym> {
-        let mut out = BTreeSet::new();
-        for b in &fun.blocks {
-            for (_, op, _) in &b.insts {
-                if let Op::Call(Target::Direct(g), _) = op {
-                    out.insert(g.clone());
-                }
-            }
-            match &b.end.0 {
-                Term::Invoke { callee: Target::Direct(g), .. } | Term::TailCall(Target::Direct(g), _) => {
-                    out.insert(g.clone());
-                }
-                _ => {}
-            }
-        }
-        out
-    };
-    let graph: BTreeMap<&Sym, BTreeSet<Sym>> = lir.funcs.iter().map(|(s, f)| (s, callees(f))).collect();
-    let reach = |from: &Sym| -> BTreeSet<Sym> {
-        let mut seen = BTreeSet::new();
-        let mut stack: Vec<Sym> = graph.get(from).map(|c| c.iter().cloned().collect()).unwrap_or_default();
-        while let Some(s) = stack.pop() {
-            if seen.insert(s.clone()) {
-                stack.extend(graph.get(&s).into_iter().flatten().cloned());
-            }
-        }
-        seen
-    };
-    // The loop sites `emit_function` keeps: none in a function that saves
-    // continuation frames or is a trampoline step.
-    let yield_program = lir.funcs.values().any(|fun| fun.blocks.iter().any(|b| matches!(b.end.0, Term::ClaimYield { .. })));
-    // Why `m` (an `@tco` function or a member of its recursive cycle, as
-    // judged by `cycle`) makes a call into the cycle that is not a loop.
-    let violation = |m: &Sym, fun: &Fun, cycle: &dyn Fn(&Sym) -> bool| -> Option<&'static str> {
-        let looped = if bounce.contains(m) || (yield_program && needs_frames(lir, fun, &yielding, m)) {
-            Vec::new()
-        } else {
-            crate::tco::emitter_loop_sites(fun, m, &lir.sigs, &lir.layouts)
-        };
-        let covered = |b: usize, inst: Option<usize>| looped.iter().any(|s| s.block.index() == b && s.inst == inst);
-        for (bi, b) in fun.blocks.iter().enumerate() {
-            for (ii, (_, op, _)) in b.insts.iter().enumerate() {
-                if let Op::Call(Target::Direct(g), _) = op {
-                    if cycle(g) && !covered(bi, Some(ii)) {
-                        return Some("a recursive call was not compiled as a loop");
-                    }
-                }
-            }
-            match &b.end.0 {
-                Term::Invoke { callee: Target::Direct(g), .. } if cycle(g) && !covered(bi, None) => {
-                    return Some("a recursive call was not compiled as a loop");
-                }
-                // rc3 (Fable H1): a tail request needs both ends in the
-                // trampoline; a callee outside it is a plain C call.
-                Term::TailCall(Target::Direct(g), _) if cycle(g) && !(bounce.contains(m) && bounce.contains(g)) => {
-                    return Some("a recursive tail call could not be compiled as a loop or a trampoline step");
-                }
-                _ => {}
-            }
-        }
-        None
-    };
-    let mut out = Vec::new();
-    for f in &lir.tco {
-        let Some(fun) = lir.funcs.get(f) else { continue };
-        // Its recursive cycle: in the call graph, or merged into it (rc4).
-        let merged = lir.tail_cycles.get(f).cloned().unwrap_or_default();
-        let from_f: BTreeSet<Sym> = reach(f).into_iter().chain(merged.iter().cloned()).collect();
-        let cycle = |g: &Sym| merged.contains(g) || (from_f.contains(g) && reach(g).contains(f));
-        if let Some(w) = violation(f, fun, &cycle) {
-            out.push((f.clone(), None, w.to_string()));
-            continue;
-        }
-        // rc4 (Fable H2): the guarantee covers the whole cycle. A member
-        // that joins the trampoline gives its own TRMC or self loop up
-        // (`compute_tail_bounce`), so that call would be plain C recursion.
-        for g in from_f.iter().filter(|g| *g != f && cycle(g)) {
-            let Some(gfun) = lir.funcs.get(g) else { continue };
-            if let Some(w) = violation(g, gfun, &cycle) {
-                out.push((f.clone(), Some(g.clone()), w.to_string()));
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn compute_tail_bounce(lir: &Lir, yielding: &BTreeSet<Sym>) -> (BTreeSet<Sym>, BTreeSet<Sig>) {
-    let packs = |reps: &mut dyn Iterator<Item = Rep>| -> bool {
-        let reps: Vec<Rep> = reps.collect();
-        reps.len() <= crate::tco::TAIL_REQ_MAX_ARGS && reps.iter().all(|r| crate::tco::word_packable(*r))
-    };
-    let fits = |sym: &Sym, fun: &Fun| -> bool {
-        let sig = &lir.sigs[fun.sig.index()];
-        !needs_frames(lir, fun, yielding, sym) && packs(&mut sig.params.iter().map(|p| p.rep))
-    };
-    let clo_ok = |cs: &Sig| packs(&mut lir.sigs[cs.index()].params.iter().map(|p| p.rep));
-    // Plain candidates have no loop sites of their own. A function with
-    // loop sites (a TRMC or unique-parameter self loop) joins only a direct
-    // tail cycle through an `@tco` function, and then gives its loop sites
-    // up (rc3, Fable H1: the cycle's guarantee wins over a self loop).
-    let mut cands: BTreeSet<Sym> = BTreeSet::new();
-    let mut loopers: BTreeSet<Sym> = BTreeSet::new();
-    for (s, f) in &lir.funcs {
-        if !fits(s, f) {
-            continue;
-        }
-        if crate::tco::emitter_loop_sites(f, s, &lir.sigs, &lir.layouts).is_empty() {
-            cands.insert(s.clone());
-        } else {
-            loopers.insert(s.clone());
-        }
-    }
-    let mut set: BTreeSet<Sym> = BTreeSet::new();
-    let mut clo_sigs = BTreeSet::new();
-    // A cycle of direct tail calls (a component `form_tail_loops` left
-    // unmerged) runs through the trampoline: seed its members.
-    let all: BTreeSet<&Sym> = cands.iter().chain(loopers.iter()).collect();
-    let direct: BTreeMap<&Sym, BTreeSet<&Sym>> = all
-        .iter()
-        .map(|&s| {
-            let gs = lir.funcs[s]
-                .blocks
-                .iter()
-                .filter_map(|b| match &b.end.0 {
-                    Term::TailCall(Target::Direct(g), _) if all.contains(g) => Some(g),
-                    _ => None,
-                })
-                .collect();
-            (s, gs)
-        })
-        .collect();
-    let reach: BTreeMap<&Sym, BTreeSet<&Sym>> = all
-        .iter()
-        .map(|&s| {
-            let mut seen: BTreeSet<&Sym> = BTreeSet::new();
-            let mut stack: Vec<&Sym> = direct[s].iter().copied().collect();
-            while let Some(g) = stack.pop() {
-                if seen.insert(g) {
-                    stack.extend(direct[g].iter().copied());
-                }
-            }
-            (s, seen)
-        })
-        .collect();
-    for &s in &all {
-        if !reach[s].contains(s) {
-            continue;
-        }
-        let tco_cycle = || reach[s].iter().any(|g| lir.tco.contains(*g) && reach[g].contains(s));
-        if cands.contains(s) || tco_cycle() {
-            set.insert(s.clone());
-        }
-    }
-    // A looper left out cuts its cycle: members reached only through it
-    // are no longer in a trampolined cycle.
-    loop {
-        let before = set.len();
-        let keep: BTreeSet<Sym> = set
-            .iter()
-            .filter(|s| {
-                let mut seen: BTreeSet<&Sym> = BTreeSet::new();
-                let mut stack: Vec<&Sym> = direct[*s].iter().copied().filter(|g| set.contains(*g)).collect();
-                while let Some(g) = stack.pop() {
-                    if seen.insert(g) {
-                        stack.extend(direct[g].iter().copied().filter(|h| set.contains(*h)));
-                    }
-                }
-                seen.contains(*s) || cands.contains(*s)
-            })
-            .cloned()
-            .collect();
-        set = keep;
-        if set.len() == before {
-            break;
-        }
-    }
-    for s in &cands {
-        for b in &lir.funcs[s].blocks {
-            if let Term::TailCall(Target::Closure(_, cs), _) = &b.end.0 {
-                if clo_ok(cs) {
-                    set.insert(s.clone());
-                    clo_sigs.insert(*cs);
-                }
-            }
-        }
-    }
-    loop {
-        let mut changed = false;
-        for s in &cands {
-            if set.contains(s) {
-                continue;
-            }
-            if lir.funcs[s].blocks.iter().any(|b| matches!(&b.end.0, Term::TailCall(Target::Direct(g), _) if set.contains(g))) {
-                set.insert(s.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    // A closure thunk joins only through its own tail calls; one that
-    // does not is still reached through `kt_clo_call_<sig>`.
-    (set, clo_sigs)
-}
-
-fn needs_frames(lir: &Lir, fun: &Fun, yielding: &BTreeSet<Sym>, me: &Sym) -> bool {
-    // A function suspends when a yield can pass through it: either it can
-    // abort and one of its calls may yield (the yield escapes to a caller's
-    // handler), or it claims yields of its own prompt (a handler whose
-    // `abort` status is fully discharged still captures its own body's
-    // frame into the continuation).
-    crate::tco::needs_frames(&lir.sigs, fun, yielding, me)
 }
 
 fn analyze_frames(lir: &Lir, fun: &Fun, own_prompts: &BTreeSet<V>) -> Result<FrameFn, Vec<String>> {
