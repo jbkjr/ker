@@ -463,6 +463,42 @@ static void par_map_trap_body(KtCtx *c) {
     (void)kt_par_map(c, g_pool8, in, div_at, NULL, NULL, KT_DTYPE_I64);
     CHECK(!"unreachable: the worker's trap is re-raised in the parent");
 }
+/* A nested map runs sequentially. Its input belongs to a surviving context,
+ * so a leaked borrow remains observable after the worker's trap. */
+static KtValue inner_trap(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
+    (void)env; (void)aux;
+    CHECK(elem.u.i < 2); /* no callback after the sequential failure */
+    if (elem.u.i == 1) kt_trap(w, KT_ERR_DIVZERO, 42, "inner");
+    return elem;
+}
+typedef struct { KtStorage *input; KtPool *pool; } TrapMap;
+static KtValue outer_trap(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
+    if (elem.u.i != 0) kt_trap(w, KT_ERR_BOUNDS, 99, "later");
+    return kt_ref(&kt_par_map(w, aux, (KtStorage *)env, inner_trap, NULL, NULL, KT_DTYPE_I64)->h);
+}
+static void ordered_trap_entry(KtCtx *c, void *arg) {
+    TrapMap *m = arg;
+    (void)kt_par_map(c, m->pool, m->input, outer_trap, &m->input->h, m->pool, KT_DTYPE_VAL);
+}
+static void ordered_trap_tests(KtCtx *owner) {
+    int64_t xs[] = { 0, 1, 2 };
+    KtStorage *input = kt_array_new_i64(owner, xs, 3);
+    KtPool *one = kt_pool_new(1);
+    CHECK(one && kt_header_mark_shared(owner, &input->h));
+    KtPool *pools[] = { NULL, one, g_pool8 };
+    for (size_t i = 0; i < sizeof pools / sizeof *pools; i++) {
+        TrapMap m = { input, pools[i] };
+        KtCtx *c = new_ctx();
+        uint32_t code, span; const char *msg;
+        CHECK(kt_ctx_run(c, ordered_trap_entry, &m) == K_TRAP);
+        CHECK(kt_ctx_error(c, &code, &span, &msg) && code == KT_ERR_DIVZERO && span == 42 && !strcmp(msg, "inner"));
+        CHECK(kt_storage_borrow_count(input) == 0 && live(c) == 0);
+        if (m.pool == one) CHECK(kt_pool_last_stats(one).workers_used == 1);
+        kt_ctx_free(c);
+    }
+    kt_pool_free(one);
+    kt_drop(owner, &input->h);
+}
 /* H9: workers (and isolates) borrow the parent's initialized globals,
  * published shared, instead of each initializing its own copy. */
 static KtValue read_globals(KtCtx *w, KtValue elem, KtHeader *env, void *aux) {
@@ -500,6 +536,7 @@ static void par_map_tests(void) {
     g_pool8 = kt_pool_new(8); g_pool4 = kt_pool_new(4);
     CHECK(g_pool8 && g_pool4 && kt_pool_workers(g_pool8) == 8 && kt_pool_workers(g_pool4) == 4);
     KtCtx *c = new_ctx();
+    ordered_trap_tests(c);
     CHECK(run(c, par_map_body) == K_OK && live(c) == 0);
     kt_ctx_free(c);
     KtCtx *t = new_ctx();

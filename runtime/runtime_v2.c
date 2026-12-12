@@ -3392,7 +3392,9 @@ static size_t float_show_buf_prec(char *out, size_t cap, double f, int f32) {
     }
     while (n > 1 && digits[n - 1] == '0') n--;
     if (signbit(f) && pos < cap) out[pos++] = '-';
-    if (a >= 1e-4 && a < 1e16) {
+    /* Use the shortest decimal's exponent: widening 1e-4f to double
+     * would put it just below the positional formatting threshold. */
+    if (exp >= -4 && exp < 16) {
         int point = exp + 1;
         if (point <= 0) {
             out[pos++] = '0';

@@ -843,15 +843,14 @@ static void ctx_free_lent(KtCtx *w, int lend) {
 
 typedef struct { uint64_t tag, bits; KtXfer *x; } ParRes;
 typedef struct {
-    const KtCtx *parent; const KtStorage *input; size_t n; uint16_t out_dtype;
+    const KtCtx *parent; KtStorage *input; size_t n; uint16_t out_dtype;
     int lend;                       /* workers borrow parent's globals */
     KtParMapFn fn; KtHeader *env; void *aux;
     size_t nchunks, csize;
     ParRes *res;
     void *tmp;                      /* collection scratch */
-    _Atomic int cancel;
-    _Atomic uint32_t trap_code;
-    uint32_t trap_span;
+    _Atomic size_t stop;            /* exclusive upper bound on work still needed */
+    uint32_t trap_code, trap_span;  /* trap record protected by pool->mu */
     char trap_msg[160];
     _Atomic uint64_t steals;
     _Atomic unsigned used;
@@ -893,13 +892,14 @@ static void check_result(KtCtx *c, uint16_t out_dtype, KtValue r) {
                                                                   : "par_map: a result is not a Float");
     }
 }
-typedef struct { ParJob *job; size_t chunk; } ChunkArgs;
+typedef struct { ParJob *job; size_t lo, index; } ChunkArgs;
 static void chunk_entry(KtCtx *w, void *arg) {
     ChunkArgs *a = arg; ParJob *j = a->job;
-    size_t lo = a->chunk * j->csize, hi = lo + j->csize;
+    size_t hi = a->lo + j->csize;
     if (hi > j->n) hi = j->n;
-    for (size_t i = lo; i < hi; i++) {
-        if (atomic_load_explicit(&j->cancel, memory_order_relaxed)) return;
+    for (size_t i = a->lo; i < hi; i++) {
+        if (i >= atomic_load_explicit(&j->stop, memory_order_relaxed)) return;
+        a->index = i; /* survives a trap back to kt_ctx_run */
         KtValue r = j->fn(w, in_elem(j->input, i), j->env, j->aux);
         if (w->status != K_OK) kt_trap(w, KT_ERR_INVALID, 0, "par_map: body ended with an effect in flight");
         check_result(w, j->out_dtype, r);
@@ -914,21 +914,28 @@ static void chunk_entry(KtCtx *w, void *arg) {
         }
     }
 }
-static void job_fail(ParJob *j, uint32_t code, uint32_t span, const char *msg) {
-    uint32_t none = 0;
-    if (atomic_compare_exchange_strong_explicit(&j->trap_code, &none, code ? code : KT_ERR_INVALID,
-                                                memory_order_acq_rel, memory_order_relaxed)) {
+/* Only failures take the lock. Workers read just the cutoff; the submitter
+ * reads the whole record after joining them under this same mutex. A worker
+ * setup failure (SIZE_MAX) has no input index and stops the entire job. */
+static void job_fail(KtPool *p, size_t index, uint32_t code, uint32_t span, const char *msg) {
+    pthread_mutex_lock(&p->mu);
+    ParJob *j = p->job;
+    if (index == SIZE_MAX || index < atomic_load_explicit(&j->stop, memory_order_relaxed)) {
+        j->trap_code = code ? code : KT_ERR_INVALID;
         j->trap_span = span;
         copy_msg(j->trap_msg, sizeof j->trap_msg, msg);
+        atomic_store_explicit(&j->stop, index == SIZE_MAX ? 0 : index, memory_order_relaxed);
     }
-    atomic_store_explicit(&j->cancel, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&p->mu);
 }
 static void run_job(KtWorker *me, ParJob *j) {
     KtPool *p = me->pool;
     KtCtx *w = NULL;
+    unsigned used = 0;
     uint64_t steals = 0;
     for (;;) {
-        if (atomic_load_explicit(&j->cancel, memory_order_relaxed)) break;
+        size_t stop = atomic_load_explicit(&j->stop, memory_order_relaxed);
+        if (!stop) break;
         int64_t ch = dq_pop(&me->dq);
         if (ch < 0) {
             for (unsigned k = 1; k < p->n && ch < 0; k++) {
@@ -939,22 +946,26 @@ static void run_job(KtWorker *me, ParJob *j) {
             }
             if (ch < 0) break; /* every deque is empty: no work is left to take */
         }
+        size_t lo = (size_t)ch * j->csize;
+        if (lo >= stop) continue; /* earlier chunks may still be queued */
         if (!w) {
             w = ctx_new_lent(j->parent, j->lend);
-            if (!w) { job_fail(j, KT_ERR_OOM, 0, "par_map: worker context allocation"); break; }
-            atomic_fetch_add_explicit(&j->used, 1u, memory_order_relaxed);
+            if (!w) { job_fail(p, SIZE_MAX, KT_ERR_OOM, 0, "par_map: worker context allocation"); break; }
+            used = 1;
         }
-        ChunkArgs a = { j, (size_t)ch };
+        ChunkArgs a = { j, lo, SIZE_MAX };
         int32_t st = kt_ctx_run(w, chunk_entry, &a);
         if (st != K_OK) {
             uint32_t code = 0, span = 0; const char *msg = NULL;
             (void)kt_ctx_error(w, &code, &span, &msg);
-            job_fail(j, code, span, msg);
+            job_fail(p, a.index, code, span, msg);
+            /* This context is poisoned. Keep taking earlier chunks with
+             * a fresh one, even if we are the pool's only worker. */
             ctx_free_lent(w, j->lend); w = NULL;
-            break;
         }
     }
     if (w) ctx_free_lent(w, j->lend);
+    if (used) atomic_fetch_add_explicit(&j->used, used, memory_order_relaxed);
     atomic_fetch_add_explicit(&j->steals, steals, memory_order_relaxed);
 }
 static void *worker_main(void *arg) {
@@ -1048,9 +1059,14 @@ KtPoolStats kt_pool_last_stats(KtPool *p) {
     return s;
 }
 
+static void job_unborrow(ParJob *j) {
+    if (j->input && is_heap(&j->input->h)) kt_storage_unborrow(j->input);
+    j->input = NULL;
+}
 static void job_release(void *arg) {
     ParJob *j = arg;
     if (!j) return;
+    job_unborrow(j); /* a sequential callback may have trapped on borrowed input */
     if (j->res) for (size_t i = 0; i < j->n; i++) kt_xfer_free(j->res[i].x);
     free(j->res); free(j->tmp); free(j);
 }
@@ -1084,8 +1100,8 @@ static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeade
     if (j) j->tmp = alloc_tmp(n);
     if (!j || !j->tmp) { job_release(j); kt_resource_disarm(c, res); kt_trap(c, KT_ERR_OOM, 0, "par_map: scratch allocation"); }
     kt_resource_arm(c, res, job_release, j);
-    int borrowed = is_heap(&input->h);
-    if (borrowed) kt_storage_borrow(input);
+    j->input = input;
+    if (is_heap(&input->h)) kt_storage_borrow(input);
     KtValue *vals = j->tmp;
     for (size_t i = 0; i < n; i++) {
         KtValue r = fn(c, in_elem(input, i), env, aux);
@@ -1093,7 +1109,7 @@ static KtStorage *par_map_seq(KtCtx *c, KtStorage *input, KtParMapFn fn, KtHeade
         check_result(c, out_dtype, r);
         vals[i] = r;
     }
-    if (borrowed) kt_storage_unborrow(input);
+    job_unborrow(j);
     KtStorage *out = build_output(c, out_dtype, vals, n, (KtValue *)j->tmp + n);
     kt_resource_disarm(c, res);
     job_release(j);
@@ -1131,14 +1147,13 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
     kt_resource_arm(c, res, job_release, j);
     j->parent = c; j->input = input; j->n = n; j->out_dtype = out_dtype; j->lend = lend;
     j->fn = fn; j->env = env; j->aux = aux;
-    atomic_init(&j->cancel, 0); atomic_init(&j->trap_code, 0u);
+    atomic_init(&j->stop, n);
     atomic_init(&j->steals, 0u); atomic_init(&j->used, 0u);
     size_t nchunks = (size_t)pool->n * CHUNKS_PER_WORKER;
     if (nchunks > n) nchunks = n;
     j->csize = (n + nchunks - 1) / nchunks;
     j->nchunks = (n + j->csize - 1) / j->csize;
-    int borrowed = is_heap(&input->h);
-    if (borrowed) kt_storage_borrow(input);
+    if (is_heap(&input->h)) kt_storage_borrow(input);
 
     pthread_mutex_lock(&pool->mu);
     /* Deal contiguous runs of chunks; the workers are idle (active == 0). */
@@ -1158,9 +1173,9 @@ KtStorage *kt_par_map(KtCtx *c, KtPool *pool, KtStorage *input, KtParMapFn fn,
     pool->last.workers_used = atomic_load_explicit(&j->used, memory_order_relaxed);
     pthread_mutex_unlock(&pool->mu);
     pthread_mutex_unlock(&pool->submit);
-    if (borrowed) kt_storage_unborrow(input);
+    job_unborrow(j);
 
-    uint32_t code = atomic_load_explicit(&j->trap_code, memory_order_acquire);
+    uint32_t code = j->trap_code;
     if (code) {
         /* The trap message must outlive the job (a trap keeps it). */
         static _Thread_local char msg[160];

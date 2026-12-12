@@ -738,6 +738,72 @@ fn float_show_matches_rust() {
     }
     assert_eq!(got, expected);
 }
+
+#[test]
+fn float_show_boundaries_at_each_precision() {
+    // The nearest F32 to 1e-4 is slightly below the F64 literal.
+    let mut singles = Vec::new();
+    let mut doubles = Vec::new();
+    for x in [1e-4_f64, 1e16] {
+        let b = (x as f32).to_bits();
+        for f in [b - 1, b, b + 1].map(f32::from_bits) {
+            singles.extend([f, -f]);
+        }
+        let b = x.to_bits();
+        for f in [b - 1, b, b + 1].map(f64::from_bits) {
+            doubles.extend([f, -f]);
+        }
+    }
+    let p = source(&format!(
+        r#"fn main() ! Console {{
+  let xs: Array[F32] = {singles:?}
+  let ys: Array[Float] = {doubles:?}
+  println(show(xs))
+  println(show(ys))
+  println(show(show(xs[2]) == "0.0001"))
+}}"#
+    ));
+    let mut host = ker::eval::CaptureHost::new();
+    ker::eval::run_main_with(&p, &mut host).unwrap();
+    assert_eq!(host.stdout, format!("{singles:?}\n{doubles:?}\ntrue\n"));
+    assert_eq!(run(&p, true, true, false), host.stdout);
+}
+
+#[test]
+fn par_map_traps_in_input_order() {
+    // One worker takes chunks from the back, encountering all three failures
+    // in reverse order. Multiple workers may race to report different traps.
+    let p = source(
+        r#"
+fn work(i: Int) -> String {
+  let xs = [0]
+  if i == 5 { panic("lower"); "bad" }
+  else if i == 17 { show(xs[i]) }
+  else if i == 49 { panic("higher"); "bad" }
+  else { "ok{i}" }
+}
+fn main() ! Console {
+  match isolate::run(fn() { par_map(array::range(0, 64), work) }) {
+    Err(t) => println("{t.category} {t.message}"), Ok(_) => println("ok")
+  }
+  match isolate::run(fn() { par_map([5, 17], fn(i) { par_map([0, i], work) }) }) {
+    Err(t) => println("{t.category} {t.message}"), Ok(_) => println("ok")
+  }
+  println(show(par_map([1, 2], work)))
+}
+"#,
+    );
+    let mut host = ker::eval::CaptureHost::new();
+    ker::eval::run_main_with(&p, &mut host).unwrap();
+    assert_eq!(host.stdout, "panic lower\npanic lower\n[\"ok1\", \"ok2\"]\n");
+    let (_tmp, bin, _) = build(&p, 2, true, &[]);
+    for workers in ["1", "2", "4"] {
+        let out = success(sanitizers(Command::new(&bin).env("KER_THREADS", workers)).output().unwrap());
+        assert_eq!(stat(&out, "exit", "live_bytes"), 0, "{out}");
+        assert!(out.starts_with(&host.stdout), "KER_THREADS={workers}: {out}");
+    }
+}
+
 #[test]
 fn int_min_remainder() {
     let p = source(
